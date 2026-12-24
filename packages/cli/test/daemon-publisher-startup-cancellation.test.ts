@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RpcEndpointsExhaustedError } from '@origintrail-official/dkg-chain';
 import { DashboardDB } from '@origintrail-official/dkg-node-ui';
 import type { DkgConfig } from '../src/config.js';
 import type { PublisherRuntime, PublisherStartupOutcome, PublisherState } from '../src/publisher-runner.js';
@@ -230,6 +231,9 @@ describe('runDaemonInner publisher startup cancellation', () => {
     expect(aborted).toHaveBeenCalledTimes(1);
     expect(mocks.beginGracefulShutdown).toHaveBeenCalledTimes(1);
     expect(aborted.mock.invocationCallOrder[0]).toBeLessThan(mocks.beginGracefulShutdown.mock.invocationCallOrder[0]);
+    // GH#3052: the daemon hands graceful shutdown the agent's end of the share admission waits,
+    // which runs before the first teardown await.
+    expect(agent.beginShutdown).toHaveBeenCalledTimes(1);
     await publisherStopEntered.promise;
     await vi.advanceTimersByTimeAsync(0);
     expect(mocks.publisherStopFinished).not.toHaveBeenCalled();
@@ -295,6 +299,101 @@ describe('runDaemonInner publisher startup cancellation', () => {
     await beginShutdown();
     expect(late.runtime.stop).toHaveBeenCalledTimes(1);
     expect(late.runtime.stop.mock.invocationCallOrder[0]).toBeLessThan(agent.stop.mock.invocationCallOrder[0]);
+    expect(process.exit).toHaveBeenCalledExactlyOnceWith(0);
+  });
+
+  function chainUnavailableOutcome(): PublisherStartupOutcome {
+    return {
+      runtime: null,
+      availability: { available: false, reason: 'publisher_startup_failed', retryable: false, operatorActionRequired: true },
+      error: new RpcEndpointsExhaustedError(
+        'IdentityStorage.getIdentityId read failed on all configured RPC endpoints (rpc-1.example, rpc-2.example): fetch failed',
+      ),
+    };
+  }
+
+  it('retries a chain-unavailable startup failure while serving publisher_starting, then publishes the runtime', async () => {
+    const late = lateRuntime();
+    late.stopRelease.resolve();
+    mocks.startPublisherRuntimeWithOutcome
+      .mockResolvedValueOnce(chainUnavailableOutcome())
+      .mockResolvedValueOnce(late.outcome);
+    const { readState } = await boot();
+    const initialState = readState();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.startPublisherRuntimeWithOutcome).toHaveBeenCalledTimes(1);
+    expect(readState()).toBe(initialState);
+    expect(readState().availability).toEqual({
+      available: false, reason: 'publisher_starting', retryable: true, operatorActionRequired: false,
+    });
+
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(mocks.startPublisherRuntimeWithOutcome).toHaveBeenCalledTimes(1);
+    expect(readState()).toBe(initialState);
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.startPublisherRuntimeWithOutcome).toHaveBeenCalledTimes(2);
+    const [first, second] = mocks.startPublisherRuntimeWithOutcome.mock.calls.map(([args]) => args);
+    expect(second.startupSignal).toBe(first.startupSignal);
+    expect(second.store).toBe(agent.store);
+    expect(readState()).toBe(late.outcome);
+
+    await beginShutdown();
+    expect(late.runtime.stop).toHaveBeenCalledTimes(1);
+    expect(process.exit).toHaveBeenCalledExactlyOnceWith(0);
+  });
+
+  it('ends a pending startup retry on shutdown without another attempt', async () => {
+    mocks.startPublisherRuntimeWithOutcome.mockResolvedValue(chainUnavailableOutcome());
+    const { readState } = await boot();
+    const initialState = readState();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.startPublisherRuntimeWithOutcome).toHaveBeenCalledTimes(1);
+
+    // Teardown awaits the startup promise with the retry still 15 s away and no timer advanced.
+    await beginShutdown();
+    expect(mocks.publisherStopFinished).toHaveBeenCalledTimes(1);
+    expect(agent.stop).toHaveBeenCalledTimes(1);
+    expect(process.exit).toHaveBeenCalledExactlyOnceWith(0);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(mocks.startPublisherRuntimeWithOutcome).toHaveBeenCalledTimes(1);
+    expect(readState()).toBe(initialState);
+  });
+
+  it('synchronously closes the active publisher controller from the installed shutdown handler before HTTP drains', async () => {
+    const late = lateRuntime();
+    const control = { close: vi.fn(() => late.stopRelease.promise) };
+    Object.assign(late.runtime, { control });
+    mocks.startPublisherRuntimeWithOutcome.mockResolvedValue(late.outcome);
+    const httpEntered = deferred<void>();
+    const httpRelease = deferred<void>();
+    releasePending.push(() => httpRelease.resolve());
+    const server = createFakeDaemonHttpServer();
+    server.close.mockImplementation(callback => {
+      httpEntered.resolve();
+      void httpRelease.promise.then(() => callback?.());
+      return server;
+    });
+    mocks.createServer.mockReturnValue(server);
+    const { readState } = await boot();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(readState().runtime).toBe(late.runtime);
+
+    void beginShutdown();
+    // No await before this assertion: production lifecycle wiring must fence the active
+    // controller synchronously, not when runtime.stop eventually runs after HTTP draining.
+    expect(control.close).toHaveBeenCalledOnce();
+    await httpEntered.promise;
+    expect(control.close.mock.invocationCallOrder[0]).toBeLessThan(server.close.mock.invocationCallOrder[0]);
+    expect(late.runtime.stop).not.toHaveBeenCalled();
+    expect(agent.stop).not.toHaveBeenCalled();
+    // Pending controller persistence must not prevent the daemon from starting HTTP drain.
+    httpRelease.resolve();
+    await late.stopEntered.promise;
+    expect(agent.stop).not.toHaveBeenCalled();
+    late.stopRelease.resolve();
+    await shutdown;
+    expect(agent.stop).toHaveBeenCalledOnce();
     expect(process.exit).toHaveBeenCalledExactlyOnceWith(0);
   });
 });

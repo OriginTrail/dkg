@@ -1,5 +1,6 @@
 export * from './types.js';
 export { gzipBounded, gunzipBounded, BoundedGzipLimitError, BoundedGzipCapacityError, type BoundedGzipOptions } from './bounded-gzip.js';
+export { workerThreadEnv } from './worker-thread-env.js';
 export * from './constants.js';
 export * from './storage-ack-protocols.js';
 export * from './context-graph-storage-uri.js';
@@ -14,6 +15,9 @@ export * from './context-graph-join-policy.js';
 export * from './catalog.js';
 export { parseDotenvValue } from './dotenv.js';
 export * from './memory-model.js';
+export * from './read-graph-names.js';
+export * from './memory-view-selection.js';
+export * from './working-memory-identity.js';
 export * from './ka-content-scope.js';
 export * from './rfc64-shared-projection-address-v1.js';
 export * from './graph-knowledge-asset-metadata.js';
@@ -135,6 +139,7 @@ export {
   getTracer, withSpan, linkedSpan, currentTraceIds, activeSpanContext,
   getMetrics, rebuildMetrics, type WithSpanOpts, type DkgMetrics,
 } from './telemetry-api.js';
+export { recordViewSemanticsDelta } from './view-semantics-delta-metric.js';
 export * from './crypto/index.js';
 export * from './proto/index.js';
 export {
@@ -147,6 +152,7 @@ export {
   RELAY_RESERVATION_TTL_MS,
   EDGE_NODE_MAX_CONNECTIONS,
   deriveRelayCaps,
+  resolveRelayServer,
   validateRelayServerCapacity,
   type RelayCapacityValidation,
   type DerivedRelayCaps,
@@ -313,7 +319,7 @@ export {
   type RetryOptions,
 } from './retry.js';
 export { resolveWithinAbort } from './abort-boundary.js';
-export { isTransportTimeoutError } from './request-abort-lifecycle.js';
+export { isTransportTimeoutError, startRequestAbortLifecycle, type RequestAbortLifecycle } from './request-abort-lifecycle.js';
 export {
   RetryQueue,
   type RetryEntry,
@@ -406,12 +412,20 @@ export {
 export {
   formatIriPrefix,
   formatSparqlTerm,
+  isSparqlTermValidationError,
+  SPARQL_TERM_VALIDATION_ERROR_CODE,
   SparqlTermValidationError,
   unwrapIri,
   type SparqlTermContext,
   type SparqlTermKind,
   type SparqlTermPosition,
 } from './sparql-terms.js';
+export {
+  classifySparqlTermIri,
+  inspectWritableSparqlTerm,
+  type InspectedWritableSparqlTerm,
+  type SparqlTermIriFailure,
+} from './writable-sparql-term.js';
 export {
   JAVA_WRITE_UTF_MAX_BYTES,
   DKG_RDF_LITERAL_SAFE_MUTF8_BYTES,
@@ -442,10 +456,24 @@ export {
   AMBIGUOUS_ASSERTION_AUTHOR_CODE,
   ASSERTION_AUTHOR_NOT_RESIDENT_CODE,
   PUBLISH_AUTHOR_SELECTION_CONFLICT_CODE,
+  CG_NOT_REGISTERED_CODE,
+  PUBLISH_NOT_FULL_SHARE_CODE,
+  KA_VM_RECOVERY_INCONSISTENT_CODE,
+
+  ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE,
   RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE,
+  SWM_INVENTORY_HANDOFF_PENDING_CODE,
   isRfc64LegacySwmBoundaryRetirementInProgressError,
+  QUERY_ACCESS_DENIED_CODE,
+  QUERY_ACCESS_DENIED_MESSAGE,
+  QueryAccessDeniedError,
+  isQueryAccessDeniedError,
   UNSCOPED_QUERY_INVALIDATED_CODE,
   UNSCOPED_QUERY_INVALIDATED_MESSAGE,
+  UNSCOPED_QUERY_DENIED_CODE,
+  UNSCOPED_QUERY_DENIED_MESSAGE,
+  UNSCOPED_QUERY_UNCHECKED_MESSAGE,
+  UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH_CODE,
   messageIndicatesNoFundedPublisherWallet,
   messageIndicatesPublishAuthorNotCustodial,
   formatPublishAuthorNotCustodialMessage,
@@ -460,10 +488,12 @@ export {
   readDaemonPid,
   isProcessAlive,
   readDkgApiPort,
+  readDkgApiPortSync,
   loadAuthTokenSync,
   loadAuthToken,
   toEip55Checksum,
 } from './dkg-home.js';
+export * from './node-key-store.js';
 export {
   type Quad as ExtractionQuad,
   type ExtractionInput,
@@ -480,6 +510,7 @@ export {
   buildAssertionPublishReceiptQuads,
   parseAssertionSealQuads,
   parseGraphScopedAssertionSealCandidate,
+  parseGraphScopedAssertionSealStructure,
   type GraphScopedAssertionSealCandidate,
   type AssertionSealBuildArgs,
   type AssertionSeal,
@@ -529,5 +560,21 @@ export {
 } from './node-timer.js';
 export * from './query-catalog-parameters.js';
 export * from './query-catalog.js';
-
 export { checkFdLimit, type FdLimitLogLevel } from './fd-limit.js';
+export { canonicalizeJson, type CanonicalJsonValue } from './canonical-json.js';
+
+export * from './bulk-graph-wire.js';
+export * from './bulk-graph-transport.js';
+
+export { ProtocolReadLimitError } from './bounded-stream-read.js';
+
+export * from './async-admission-usage.js';
+export * from './async-admission-diagnostic-context.js';
+
+// Exact store readback form; unlike the hash canonicalizer, rejects precision loss.
+export { canonicalizeAuthorSealStoreXsdDateTimeValue as canonicalizeExactStoreDateTime } from './xsd-date-time.js';
+export { canonicalContextGraphAgentDid, contextGraphBelongsToAgent, type ContextGraphMembership } from './context-graph-membership.js';
+
+export { observeSafely } from './observe-safely.js';
+
+export { recordStoreInternalLimit, STORE_GRAPH_CATALOG_LIMIT_NAME, QUERY_CATALOG_LIMIT_NAME } from './query-internal-limit-metric.js';

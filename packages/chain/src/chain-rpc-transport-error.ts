@@ -13,8 +13,10 @@
  *   - `RPC_RECEIPT_LOOKUP_FAILED` — receipt lookup failed on every endpoint
  *   - `RPC_REQUEST_GOVERNOR_QUEUE_FULL` — local admission queue has no capacity
  *   - `RPC_TIMEOUT`               — receipt wait / bounded RPC request timed out
+ *   - `RPC_ENDPOINT_MAJORITY_UNAVAILABLE` — a read that needs more than half of
+ *     the configured endpoints got fewer answers (never raised for a transaction)
  *
- * All four are chain-OWNED, namespaced codes — only the chain/CLI failover
+ * All of them are chain-OWNED, namespaced codes — only the chain/CLI failover
  * stack ever stamps them — so the guard is ONE simple structural check (`code`),
  * with no `instanceof`/prototype coupling and identical behaviour for every
  * transport case (each survives a plain-object re-wrap that preserves `.code`).
@@ -33,6 +35,7 @@ export const CHAIN_RPC_TRANSPORT_CODES = [
   'RPC_RECEIPT_LOOKUP_FAILED',
   'RPC_REQUEST_GOVERNOR_QUEUE_FULL',
   'RPC_TIMEOUT',
+  'RPC_ENDPOINT_MAJORITY_UNAVAILABLE',
 ] as const;
 
 export type ChainRpcTransportCode = (typeof CHAIN_RPC_TRANSPORT_CODES)[number];
@@ -61,6 +64,8 @@ export interface RpcEndpointsExhaustedErrorLike extends ChainRpcTransportErrorLi
   code: 'RPC_ENDPOINTS_EXHAUSTED';
   exhaustionKind?: RpcEndpointExhaustionKind;
   retryAfterMs?: number;
+  /** Broadcasts only: an endpoint in this pass may have accepted the transaction and lost its answer. */
+  mayHaveBeenAccepted?: boolean;
 }
 
 export class ChainRpcTransportError extends Error {
@@ -96,6 +101,7 @@ export class RpcEndpointsExhaustedError
   declare readonly code: 'RPC_ENDPOINTS_EXHAUSTED';
   readonly exhaustionKind?: RpcEndpointExhaustionKind;
   readonly retryAfterMs?: number;
+  readonly mayHaveBeenAccepted?: boolean;
 
   constructor(
     message: string,
@@ -105,11 +111,13 @@ export class RpcEndpointsExhaustedError
       txHash?: string;
       exhaustionKind?: RpcEndpointExhaustionKind;
       retryAfterMs?: number;
+      mayHaveBeenAccepted?: boolean;
     },
   ) {
     super('RPC_ENDPOINTS_EXHAUSTED', message, opts);
     if (opts?.exhaustionKind) this.exhaustionKind = opts.exhaustionKind;
     if (opts?.retryAfterMs !== undefined) this.retryAfterMs = opts.retryAfterMs;
+    if (opts?.mayHaveBeenAccepted !== undefined) this.mayHaveBeenAccepted = opts.mayHaveBeenAccepted;
   }
 }
 
@@ -122,10 +130,11 @@ export function isRpcEndpointsExhaustedError(
 /**
  * GH#2942 — a TRANSIENT transport failure that names no transaction.
  *
- * The three codes are the ones a lookup, estimate or admission wait raises while a transaction is
+ * The codes are the ones a lookup, estimate or admission wait raises while a transaction is
  * still being PREPARED: every endpoint failed over (`RPC_ENDPOINTS_EXHAUSTED`), the local request
- * governor had no capacity (`RPC_REQUEST_GOVERNOR_QUEUE_FULL`), or a bounded request ran out of time
- * (`RPC_TIMEOUT`). Each of them is also what a failure AFTER a send looks like — a broadcast that
+ * governor had no capacity (`RPC_REQUEST_GOVERNOR_QUEUE_FULL`), a bounded request ran out of time
+ * (`RPC_TIMEOUT`), or too few endpoints answered the Context Graph name lookup
+ * (`RPC_ENDPOINT_MAJORITY_UNAVAILABLE`, only ever a lookup). Each of the first three is also what a failure AFTER a send looks like — a broadcast that
  * exhausted every endpoint, a receipt wait that timed out — and the field that tells the two apart
  * is `txHash`: the broadcast and receipt emitters always stamp the hash they were handling, so an
  * error that carries one is about a transaction and never qualifies. `RPC_RECEIPT_LOOKUP_FAILED` is
@@ -143,7 +152,8 @@ export function isTransientRpcTransportFailureWithoutTransaction(err: unknown): 
     if (err.txHash) return false;
     return err.code === 'RPC_ENDPOINTS_EXHAUSTED'
       || err.code === 'RPC_REQUEST_GOVERNOR_QUEUE_FULL'
-      || err.code === 'RPC_TIMEOUT';
+      || err.code === 'RPC_TIMEOUT'
+      || err.code === 'RPC_ENDPOINT_MAJORITY_UNAVAILABLE';
   } catch {
     return false;
   }

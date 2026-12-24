@@ -49,7 +49,6 @@ function makeAdapter(providers: unknown[], overrides: Partial<EVMAdapterConfig> 
   const a: any = new EVMChainAdapter(minimalConfig(overrides));
   a.initialized = true;
   a.init = async () => { a.initialized = true; };
-  a.ensureConfiguredStaticChainIdValidated = async () => 31337n;
   a.providers = providers;
   a.rpcUrls = providers.map((_, index) => `https://endpoint-${index}.example`);
   return a;
@@ -132,12 +131,46 @@ describe('resolveContractDeployBlockNumber: the immutable deploy block needs no 
     expect(pruned.getCode.calls.length).toBeGreaterThan(searches);
   });
 
+  it('the authority lookup says whether it pinned the block, and a cache hit stays request-free', async () => {
+    const primary = archiveProvider();
+    const a = makeAdapter([primary]);
+    expect(await a.resolveContractDeployBlockLookup(CONTRACT, 'unit', 'Contract'))
+      .toEqual({ blockNumber: DEPLOY_BLOCK, pinned: true });
+    const reads = primary.getBlockNumber.calls.length + primary.getCode.calls.length;
+    expect(await a.resolveContractDeployBlockLookup(MIXED_CASE_CONTRACT, 'unit', 'Contract'))
+      .toEqual({ blockNumber: DEPLOY_BLOCK, pinned: true });
+    expect(primary.getBlockNumber.calls.length + primary.getCode.calls.length).toBe(reads);
+
+    const pruned = {
+      getBlockNumber: recorder(async () => HEAD),
+      getCode: recorder(async (_address: string, block?: number) => {
+        if (block !== undefined) throw new Error('missing trie node (pruned node)');
+        return '0x6000';
+      }),
+    };
+    expect(await makeAdapter([pruned]).resolveContractDeployBlockLookup(CONTRACT, 'unit', 'Contract'))
+      .toEqual({ blockNumber: 0, pinned: false });
+  });
+
+  it.each(['event', 'self-heal'])('keeps address deployment evidence across Hub %s invalidation', async mode => {
+    const primary = archiveProvider();
+    const a = makeAdapter([primary]);
+    expect(await a.resolveContractDeployBlockNumber(CONTRACT, 'unit', 'Contract')).toBe(DEPLOY_BLOCK);
+    const reads = primary.getCode.calls.length;
+    if (mode === 'event') a.applyHubRotationEventName('Token');
+    else a.invalidateAllBoundContracts();
+    expect(await a.resolveContractDeployBlockNumber(MIXED_CASE_CONTRACT, 'unit', 'Contract')).toBe(DEPLOY_BLOCK);
+    expect(primary.getCode.calls).toHaveLength(reads);
+    // New addresses still need their own search; a preserved old key cannot authorize them.
+    await a.resolveContractDeployBlockNumber('0x00000000000000000000000000000000000000bb', 'unit', 'Contract');
+    expect(primary.getCode.calls.length).toBeGreaterThan(reads);
+  });
+
   it('invalidatePublishPreflightCache drops the cached deploy block, so the next call re-resolves', async () => {
     const primary = archiveProvider();
     const a = makeAdapter([primary]);
     await a.resolveContractDeployBlockNumber(CONTRACT, 'unit', 'Contract');
     a.invalidatePublishPreflightCache();
-    a.ensureConfiguredStaticChainIdValidated = async () => 31337n;
 
     expect(await a.resolveContractDeployBlockNumber(CONTRACT, 'unit', 'Contract')).toBe(DEPLOY_BLOCK);
     expect(primary.getBlockNumber.calls).toHaveLength(2);
@@ -412,7 +445,6 @@ describe('getFinalizedBlockTimestamp reuses the finality check\'s hash-bound hea
     const a = makeAdapter([p]);
     await a.isReceiptBlockFinalAndCanonical(RECEIPT);
     a.invalidatePublishPreflightCache();
-    a.ensureConfiguredStaticChainIdValidated = async () => 31337n;
 
     await a.getFinalizedBlockTimestamp(123, BLOCK_HASH);
     expect(p.getBlock.calls).toHaveLength(2);

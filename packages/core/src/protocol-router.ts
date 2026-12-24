@@ -1,3 +1,4 @@
+import { readBoundedStream as readAll } from './bounded-stream-read.js';
 import type { PeerId, Stream } from '@libp2p/interface';
 import type { StreamHandler as DKGStreamHandler } from './types.js';
 import type { DKGNode } from './node.js';
@@ -11,6 +12,7 @@ import {
   type MessageStreamPoolOptions,
 } from './message-stream-pool.js';
 import { withSpan, getMetrics } from './telemetry-api.js';
+import { RelayOnlyPeerMemory } from './relay-only-peer-memory.js';
 import { boundDuplexStreamBuffers, notifyInboundFailure, notifyInboundOpen,
   validateDuplexStreamOptions, type InboundDuplexDiagnostics, type InboundDuplexStage } from './duplex-stream-support.js';
 
@@ -115,6 +117,12 @@ export interface SendOptions {
   /** Optional caller cancellation signal composed with timeout and node stop. */
   signal?: AbortSignal;
   /**
+   * Told as an attempt writes the payload to a stream to the peer: past
+   * admission, the dial and any wait behind an earlier pooled request to it.
+   * Told again for each retry's write. Its errors are ignored.
+   */
+  onPayloadSubmitted?: () => void;
+  /**
    * Per-call ceiling on the RESPONSE bytes read back from the peer. Clamped
    * to the router-wide {@link ProtocolRouter.maxReadBytes} (it can only
    * tighten that value, never widen it). Lets a small fixed-size protocol
@@ -205,6 +213,8 @@ export interface ProtocolRouterOptions {
    */
   isPeerKnownRejected?: (peerId: string, protocolId: string) => boolean;
   admissionExemptProtocols?: Iterable<string>;
+  /** Count only a peer's public addresses and DNS names as its direct route (see `relay-only-peer-memory.ts`). */
+  publicDirectAddressesOnly?: boolean;
 }
 
 /** Per-protocol overrides applied to an inbound registration. */
@@ -231,7 +241,7 @@ export interface DuplexStreamRequest<T> {
   dispose?: () => Promise<void>;
 }
 
-interface OutboundStreamOpenOptions {
+interface OutboundStreamOpenOptions extends Pick<TryReuseExistingConnectionOptions, 'isConclusiveFailure'> {
   resolverTimeoutMs: number;
   excludeConnections?: WeakSet<ReusableConnection>;
   /** Ordinary sends enable this on a later retry after a normal dial failed. */
@@ -318,9 +328,11 @@ export class ProtocolRouter {
    * anyway.
    */
   private readonly peerWireVariant = new Map<string, Map<string, 'pooled' | 'one-shot'>>();
+  private readonly relayOnlyPeers: RelayOnlyPeerMemory;
 
   constructor(node: DKGNode, options?: ProtocolRouterOptions) {
     this.node = node;
+    this.relayOnlyPeers = new RelayOnlyPeerMemory({ publicDirectAddressesOnly: options?.publicDirectAddressesOnly });
     this.network = options?.network ?? new LibP2PNetwork(node);
     this.peerResolver = options?.peerResolver;
     this.isPeerAccepted = options?.isPeerAccepted;
@@ -705,19 +717,18 @@ export class ProtocolRouter {
   /**
    * Check a peer's current protocol capability without sending an application
    * request. Identify records can lag a handler registered after connection;
-   * multistream negotiation reflects the live handler table. A successful
-   * probe opens and immediately aborts the stream before any payload bytes.
+   * multistream negotiation reflects the live handler table. The stream opens
+   * as a duplex stream's does, on an open relay circuit too once a dial found
+   * no direct route; a refusal on an open connection is the answer. A
+   * successful probe aborts the stream before any payload bytes.
    */
-  async probeProtocol(peerIdStr: string, protocolId: string, timeoutMs = 3_000, externalSignal?: AbortSignal): Promise<ProtocolProbeOutcome> {
-    const lifecycle = startRequestAbortLifecycle(timeoutMs, [externalSignal, this.node.stopSignal]);
+  async probeProtocol(peerIdStr: string, protocolId: string, timeoutMs = 3_000, parentSignal?: AbortSignal): Promise<ProtocolProbeOutcome> {
+    const lifecycle = startRequestAbortLifecycle(timeoutMs, [parentSignal, this.node.stopSignal]);
     const signal = lifecycle.signal;
     try {
-      await this.requirePeerAccepted(peerIdStr, protocolId, 'outbound', { signal, timeoutMs });
-      // Match send()'s resolver contract before opening a stream. For the
-      // connected peers this probe targets, its live-connection step is fast;
-      // it also primes a route if the connection closes during admission.
-      await this.peerResolver?.resolve(peerIdStr, { signal, perStepTimeoutMs: timeoutMs });
-      const stream = await this.network.dialProtocol(peerIdStr, protocolId, { signal, timeoutMs });
+      const openStream = await this.createAdmittedPeerStreamOperation(peerIdStr, protocolId, signal, timeoutMs);
+      const { stream } = await openStream({ resolverTimeoutMs: timeoutMs, afterDialFailure: 'reuse-limited',
+        cancelledResolution: 'throw', isConclusiveFailure: isProtocolUnsupportedError });
       try {
         stream.abort(new Error('protocol capability probe complete'));
       } catch {
@@ -726,7 +737,7 @@ export class ProtocolRouter {
       }
       return 'supported';
     } catch (error) {
-      if (this.node.stopSignal?.aborted || externalSignal?.aborted) throw error;
+      if (parentSignal?.aborted || this.node.stopSignal?.aborted) throw error;
       return isProtocolUnsupportedError(error) ? 'unsupported' : 'unavailable';
     } finally {
       lifecycle.release();
@@ -876,16 +887,13 @@ export class ProtocolRouter {
         for (const connection of connections) considered.add(connection);
         return connections;
       };
+      const route = this.relayOnlyPeers.routeFor(peerIdStr, () => libp2p.peerStore.get(targetPeer));
       const reuseOptions: TryReuseExistingConnectionOptions = {
-        peerHasDirectAddrs: async () => {
-          const peer = await libp2p.peerStore.get(targetPeer);
-          return (peer.addresses ?? []).some(({ multiaddr }) => {
-            const address = multiaddr?.toString?.() ?? '';
-            return Boolean(address) && !address.includes('/p2p-circuit');
-          });
-        },
+        peerHasDirectAddrs: route.peerHasDirectAddrs,
+        reuseLimitedDespiteDirectAddrs: (connection) => route.reuseLimited(connection, options.resolverTimeoutMs),
         allowLimitedWithDirectAddrs: options.allowLimitedWithDirectAddrs,
         excludeConnections: options.excludeConnections,
+        isConclusiveFailure: options.isConclusiveFailure,
       };
       let reused = await tryReuseExistingConnection(getConnections, protocolId, signal, reuseOptions);
       if (!reused && this.peerResolver && !signal.aborted) {
@@ -928,6 +936,8 @@ export class ProtocolRouter {
             { ...reuseOptions, allowLimitedWithDirectAddrs: true });
           if (!reused) throw error;
           stream = reused.stream;
+        } finally {
+          route.afterNormalDial(rawGetConnectionsFor(libp2p, targetPeer), signal);
         }
       }
       if (signal.aborted) {
@@ -978,6 +988,7 @@ export class ProtocolRouter {
     const stopSignal = this.node.stopSignal;
     const overallSignal = lifecycle.signal;
     const openStream = await this.createAdmittedPeerStreamOperation(peerIdStr, protocolId, overallSignal, timeoutMs);
+    const tellSubmitted = () => { try { opts.onPayloadSubmitted?.(); } catch { /* a caller's hook never fails the send */ } };
 
     // Pooled overlay short-circuit. When `enablePooling(protocolId)`
     // has been called for this logical protocol AND the peer hasn't
@@ -993,15 +1004,10 @@ export class ProtocolRouter {
     // substrate outbox can retry; without bubbling we'd convert a
     // genuine transport failure into a phantom one-shot fallback and
     // mask the underlying issue.
-    // Overall wall-clock budget guard. Codex PR #560 round-4 caught
-    // that the pool branch and the one-shot fallback each got a
-    // FRESH `timeoutMs` budget — a slow pool failure followed by a
-    // slow one-shot retry could blow the API contract by ~2x. We
-    // now stamp the start, share a single AbortSignal across both
-    // branches, and compute a remaining-budget that the one-shot
-    // fallback honors. The shared signal aborts BOTH the pool
-    // attempt and any one-shot retry as soon as the overall budget
-    // is exhausted.
+    // Overall wall-clock budget (#560): the pool branch and the one-shot
+    // fallback share one start stamp and one AbortSignal, so a slow pool
+    // failure followed by a slow one-shot retry cannot take twice
+    // `timeoutMs`; the shared signal aborts both once the budget is spent.
     const overlay = this.pooledByLogical.get(protocolId);
     const memoizedVariant = this.peerWireVariantFor(peerIdStr, protocolId);
     // Relay-only gate for the pooled wire. The pooled variant
@@ -1038,12 +1044,11 @@ export class ProtocolRouter {
       try {
         const remainingForPool = Math.max(0, timeoutMs - (Date.now() - overallStartedAt));
         const response = await overlay.pool.send(peerIdStr, data, {
-          // Share the OVERALL deadline so a fall-through to one-shot
-          // doesn't get a fresh budget. Codex PR #560 round 4.
+          // The OVERALL deadline: a fall-through to one-shot gets no fresh budget.
           signal: overallSignal,
-          // Thread the remaining wall-clock into the pool's own
-          // request timer so it lines up with the shared deadline.
+          // The pool's own request timer ends at that shared deadline.
           timeoutMs: remainingForPool,
+          onSubmitted: tellSubmitted,
         });
         this.memoizePeerWire(peerIdStr, protocolId, 'pooled');
         return response;
@@ -1131,6 +1136,7 @@ export class ProtocolRouter {
         parallelPaths,
         signal: multipathSignalWithStop,
         maxReadBytes,
+        onSubmitted: tellSubmitted,
       });
       if (multipathResult !== null) {
         const totalDurationMs = Date.now() - startedAt;
@@ -1141,10 +1147,7 @@ export class ProtocolRouter {
         }
         return multipathResult.response;
       }
-      // All multi-path candidates failed (or fewer than 2 existed) —
-      // fall through to the single-path retry loop. The single-path
-      // does resolver-prime + dialProtocol with the full 3x retry
-      // budget, so we get cold-peer recovery for free.
+      // Cold peers and exhausted races fall back to the normal dial and retry loop.
     }
 
     if (!this.peerResolver && !this.warnedMissingResolver) {
@@ -1201,10 +1204,8 @@ export class ProtocolRouter {
       // budget does, so every attempt shares the request signal.
       const attemptSignal = overallSignal;
       if (attemptSignal.aborted) throw asAbortError(attemptSignal.reason);
-      // Track which connection (if any) the fast path picked this
-      // attempt so the catch block can blacklist it on failure
-      // without needing to inspect stream/connection internals from
-      // the error.
+      // The connection (if any) the fast path picked this attempt, so the catch
+      // block can exclude it on failure without reading it from the error.
       let pickedConnection: ReusableConnection | null = null;
       let attemptedNormalDial = false;
       try {
@@ -1229,6 +1230,7 @@ export class ProtocolRouter {
 
         const sendStartedAt = Date.now();
         stream.send(data);
+        tellSubmitted();
         await stream.close({ signal: attemptSignal });
         const sendDurationMs = Date.now() - sendStartedAt;
 
@@ -1423,14 +1425,12 @@ interface ReusableConnection {
 /**
  * Options for {@link tryReuseExistingConnection}.
  *
- * `peerHasDirectAddrs` is async + lazy because the fast path only
- * needs it when considering a limited (circuit-relay) candidate;
- * resolving it eagerly would charge a peerStore hop to every
- * fast-path attempt including the common warm-direct-connection
- * happy path. The implementation in `send()` does
- * `peerStore.get(pid).then(p => p.addresses.some(non-circuit))`,
- * defensively returning `false` on miss so the Window D shape
- * (cold-cache, single inbound circuit) still benefits.
+ * `peerHasDirectAddrs` is async + lazy because the fast path only needs it
+ * when considering a limited (circuit-relay) candidate; resolving it eagerly
+ * would charge a peerStore hop to every fast-path attempt including the common
+ * warm-direct-connection happy path. The router reads the peer store through
+ * `RelayOnlyPeerRoute`; a miss counts as no direct address so the Window D
+ * shape (cold-cache, single inbound circuit) still benefits.
  */
 interface TryReuseExistingConnectionOptions {
   peerHasDirectAddrs: () => Promise<boolean>;
@@ -1440,6 +1440,8 @@ interface TryReuseExistingConnectionOptions {
    * failed, proving that the cached direct route is not currently usable.
    */
   allowLimitedWithDirectAddrs?: boolean;
+  /** Reuse this limited connection anyway: a recent dial with those direct addresses ended on a relay. */
+  reuseLimitedDespiteDirectAddrs?: (connection: ReusableConnection) => boolean;
   /**
    * Connections to skip when iterating candidates.
    *
@@ -1456,6 +1458,8 @@ interface TryReuseExistingConnectionOptions {
    * latched a half-dead connection for the whole retry budget.
    */
   excludeConnections?: WeakSet<ReusableConnection>;
+  /** A negotiation failure that ends the open instead of trying another connection or the dial. */
+  isConclusiveFailure?: (error: unknown) => boolean;
 }
 
 /**
@@ -1512,13 +1516,13 @@ export async function tryReuseExistingConnection(
   // dialProtocol returning "no valid addresses for peer". CM
   // cannot auto-upgrade when there's nothing to upgrade to. So
   // the right guard is: skip limited candidates only when
-  // peerStore would tell CM to upgrade.
+  // peerStore would tell CM to upgrade, unless a recent normal dial
+  // showed those addresses end on a relay (relay-only-peer-memory.ts).
   //
-  // For non-limited candidates (direct connections), no upgrade
-  // race exists — use them directly without consulting peerStore.
-  // For limited candidates, defer the peerStore.get until needed
-  // and memoize so we pay at most one async hop per fast-path
-  // attempt regardless of how many limited candidates exist.
+  // For non-limited candidates (direct connections), no upgrade race exists:
+  // use them directly without consulting peerStore. For limited candidates,
+  // defer the peerStore.get until needed and memoize so we pay at most one
+  // async hop per fast-path attempt regardless of how many limited ones exist.
   let peerStoreHasDirectAddrsMemo: boolean | null = null;
   const peerStoreHasDirectAddrs = async (): Promise<boolean> => {
     if (peerStoreHasDirectAddrsMemo !== null) return peerStoreHasDirectAddrsMemo;
@@ -1543,11 +1547,8 @@ export async function tryReuseExistingConnection(
   for (const conn of orderedCandidates) {
     if (conn.status && conn.status !== 'open') continue;
     if (exclude?.has(conn)) continue;
-    if ((conn as unknown as { limits?: unknown }).limits) {
-      if (!options.allowLimitedWithDirectAddrs && await peerStoreHasDirectAddrs()) {
-        continue;
-      }
-    }
+    if (conn.limits && !options.allowLimitedWithDirectAddrs && await peerStoreHasDirectAddrs()
+      && options.reuseLimitedDespiteDirectAddrs?.(conn) !== true) continue;
     try {
       const s = await conn.newStream(protocolId, {
         runOnLimitedConnection: true,
@@ -1579,13 +1580,11 @@ export async function tryReuseExistingConnection(
         continue;
       }
       return { stream: s, connection: conn };
-    } catch {
-      // Try the next candidate connection (if any), then fall
-      // through to dialProtocol on overall miss. Swallowing here is
-      // safe — every error class that's actually fatal to the send
-      // (transport down, peer gone) will surface again on
-      // dialProtocol, which has the full address-resolution +
-      // backoff path to handle it correctly.
+    } catch (error) {
+      // A probe ends on its answer. Otherwise try the next connection, then
+      // dialProtocol: an error fatal to a send (transport down, peer gone)
+      // surfaces again there, with address resolution and backoff.
+      if (options.isConclusiveFailure?.(error)) throw error;
       continue;
     }
   }
@@ -1710,6 +1709,7 @@ export async function raceMultiPath(args: {
   parallelPaths: number;
   signal: AbortSignal;
   maxReadBytes: number;
+  onSubmitted?: () => void;
 }): Promise<MultiPathResult | null> {
   const { protocolId, data, parallelPaths, signal, maxReadBytes } = args;
   if (signal.aborted) throw asAbortError(signal.reason);
@@ -1777,6 +1777,7 @@ export async function raceMultiPath(args: {
       throw new Error('multipath: stream returned in closed state');
     }
     stream.send(data);
+    args.onSubmitted?.();
     await stream.close({ signal: pathSignal });
     return await readAllWithSignal(stream, maxReadBytes, pathSignal);
   });
@@ -2032,25 +2033,6 @@ function isBenignStreamClosure(err: unknown): boolean {
   );
 }
 
-async function readAll(
-  stream: Stream | AsyncIterable<Uint8Array>,
-  maxBytes = DEFAULT_MAX_READ_BYTES,
-): Promise<Uint8Array> {
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for await (const chunk of stream) {
-    const buf = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk.subarray());
-    total += buf.length;
-    if (total > maxBytes) {
-      if ('abort' in stream && typeof (stream as Stream).abort === 'function') {
-        (stream as Stream).abort(new Error('read limit exceeded'));
-      }
-      throw new Error(`Read limit exceeded (${maxBytes} bytes)`);
-    }
-    chunks.push(buf);
-  }
-  return concat(chunks);
-}
 
 /**
  * Per-(peer, logical-protocol) wire variant memo. Persists across
@@ -2119,16 +2101,3 @@ ProtocolRouter.prototype.memoizePeerWire = function (
   }
   inner.set(logicalProtocolId, variant);
 };
-
-function concat(arrays: Uint8Array[]): Uint8Array {
-  if (arrays.length === 0) return new Uint8Array(0);
-  if (arrays.length === 1) return arrays[0];
-  const total = arrays.reduce((sum, a) => sum + a.length, 0);
-  const result = new Uint8Array(total);
-  let offset = 0;
-  for (const a of arrays) {
-    result.set(a, offset);
-    offset += a.length;
-  }
-  return result;
-}

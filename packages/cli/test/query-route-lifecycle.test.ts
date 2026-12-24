@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CclResourceNotFoundError,
   ContextGraphPolicyAuthorizationError,
+  QueryResultTooLargeError,
 } from '@origintrail-official/dkg-agent';
 import {
   OxigraphStore,
@@ -13,10 +14,13 @@ import {
   StoreSchedulerBusyError,
 } from '@origintrail-official/dkg-storage';
 import { captureUnscopedQueryConsistency } from '../../agent/src/unscoped-query-consistency.js';
+import { UnscopedReadGraphQueryError } from '../../query/src/unscoped-read-graph-scope.js';
+import { SemanticsUnsupportedError, VIEW_NOT_READY_RETRY_AFTER_SECONDS, ViewNotReadyError } from '../../query/src/view-dataset-plan.js';
 import {
   configureApiQueryPriority,
   createApiQueryRequestLifecycle,
   handleQueryRoutes,
+  API_QUERY_MAX_STORE_RESPONSE_BYTES,
   normalizePublicApiQueryResult,
   resolveApiQueryPriority,
 } from '../src/daemon/routes/query.js';
@@ -104,6 +108,19 @@ function cclRouteContext(
 }
 
 describe('/api/query request lifecycle', () => {
+  it('forwards metadata opt-in as an explicit boolean under the normal guarded query route', async () => {
+    for (const value of [true, false, 'true']) {
+      const req = new RequestStub({ sparql: 'SELECT ?g WHERE { GRAPH ?g { ?s ?p ?o } }',
+        contextGraphId: 'parent', includeContextGraphPartitions: true, includeSharedMemoryMeta: value });
+      const res = new ResponseStub(), query = vi.fn(async (_sparql: string, _options: Record<string, unknown>) => ({ bindings: [] }));
+      const tracker = { start() {}, startPhase() {}, completePhase() {}, complete() {}, fail() {}, cancel() {} };
+      await handleQueryRoutes(queryRouteContext(req, res, { query }, tracker));
+      expect(res.statusCode).toBe(200);
+      expect(query.mock.calls[0][1]).toMatchObject({ contextGraphId: 'parent', includeContextGraphPartitions: true,
+        includeSharedMemoryMeta: value === true });
+    }
+  });
+
   it.each([
     {
       path: '/api/ccl/policy/approve',
@@ -340,6 +357,17 @@ describe('/api/query request lifecycle', () => {
     expect(res.writableEnded).toBe(false);
   });
 
+  it.each([undefined, 'core-cache', 'rpc-only', 'auto', null, 1])('validates query evidence mode %s before execution', async chainEvidenceMode => {
+    const res = new ResponseStub();
+    const agent = { query: vi.fn(async (_sparql: string, _options: unknown) => ({ type: 'bindings', bindings: [] })) };
+    const tracker = { start: vi.fn(), startPhase: vi.fn(), completePhase: vi.fn(), complete: vi.fn(), fail: vi.fn(), cancel: vi.fn() };
+    await handleQueryRoutes(queryRouteContext(new RequestStub({ sparql: 'SELECT ?s WHERE { ?s ?p ?o }', chainEvidenceMode }), res, agent, tracker));
+    const valid = chainEvidenceMode === undefined || chainEvidenceMode === 'core-cache' || chainEvidenceMode === 'rpc-only';
+    expect(res.statusCode).toBe(valid ? 200 : 400);
+    expect(agent.query).toHaveBeenCalledTimes(valid ? 1 : 0);
+    if (valid) expect(agent.query.mock.calls[0]?.[1]).toMatchObject({ chainEvidenceMode });
+  });
+
   it('passes the lifecycle admission options through the actual route handoff', async () => {
     const req = new RequestStub();
     const res = new ResponseStub();
@@ -365,12 +393,37 @@ describe('/api/query request lifecycle', () => {
     expect(receivedOptions).toMatchObject({
       priority: 'background',
       source: 'api.query',
+      maxResponseBytes: API_QUERY_MAX_STORE_RESPONSE_BYTES,
     });
     expect(receivedOptions?.signal).toBeInstanceOf(AbortSignal);
     expect((receivedOptions?.signal as AbortSignal).aborted).toBe(false);
     expect(res.statusCode).toBe(200);
     expect(tracker.complete).toHaveBeenCalledTimes(1);
     expect(tracker.fail).not.toHaveBeenCalled();
+  });
+
+  it('reports the canonical agent byte overflow as a stable 413 response', async () => {
+    const error = new QueryResultTooLargeError(
+      1_024,
+      2_048,
+    );
+    const req = new RequestStub();
+    const res = new ResponseStub();
+    const agent = { query: vi.fn(async () => { throw error; }) };
+    const tracker = {
+      start: vi.fn(), startPhase: vi.fn(), completePhase: vi.fn(),
+      complete: vi.fn(), fail: vi.fn(), cancel: vi.fn(),
+    };
+
+    await handleQueryRoutes(queryRouteContext(req, res, agent, tracker));
+
+    expect(res.statusCode).toBe(413);
+    expect(JSON.parse(res.body)).toEqual(expect.objectContaining({
+      code: 'QUERY_RESULT_TOO_LARGE',
+      limitBytes: 1_024,
+      actualBytes: 2_048,
+    }));
+    expect(tracker.fail).toHaveBeenCalledWith(expect.anything(), error);
   });
 
   it('normalizes the legacy all sentinel before the agent query boundary', async () => {
@@ -742,9 +795,25 @@ describe('/api/query request lifecycle', () => {
   });
 
   it.each([
+    ['whose store cannot certify all writers', thrownBy(() => captureUnscopedQueryConsistency({}, () => 0)),
+      'Unscoped query requires a store with all-writer consistency coverage; specify contextGraphId to scope the query'],
+    ['that the store cannot keep out of the read graphs', new UnscopedReadGraphQueryError('A property path'),
+      'Scoped query violation: A property path cannot be answered without a context graph on this store; '
+      + 'give the query a context graph'],
+  ])('answers an unscoped query %s with a coded 400 that offers no retry', async (_label, error, sentence) => {
+    const res = new ResponseStub();
+    await handleQueryRoutes(queryRouteContext(new RequestStub(), res, {
+      query: vi.fn(async () => { throw error; }),
+    }, {
+      start: vi.fn(), startPhase: vi.fn(), completePhase: vi.fn(), complete: vi.fn(), fail: vi.fn(), cancel: vi.fn(),
+    }));
+    expect(res.statusCode).toBe(400);
+    expect(res.headers['Retry-After']).toBeUndefined();
+    expect(JSON.parse(res.body)).toEqual({ error: sentence, code: 'UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH' });
+  });
+
+  it.each([
     ['the same code without the retryable mark', { code: 'UNSCOPED_QUERY_INVALIDATED' }],
-    // Retrying cannot give a store the coverage an unscoped query needs.
-    ['a store that can never serve an unscoped query', thrownBy(() => captureUnscopedQueryConsistency({}, () => 0))],
     ['no error object at all', undefined],
   ])('leaves %s to the top-level mapping, which offers no retry', async (_label, error) => {
     const unanswered = new ResponseStub();
@@ -762,5 +831,94 @@ describe('/api/query request lifecycle', () => {
     respondWithDaemonError(res as unknown as ServerResponse, thrown);
     expect(res.statusCode).toBe(500);
     expect(res.headers['Retry-After']).toBeUndefined();
+  });
+});
+
+it('the shared query responder renders the public result-size contract as 413', () => {
+  const res = new ResponseStub();
+  const error = { code: 'QUERY_RESULT_TOO_LARGE', message: 'Query result exceeds byte limit', maxBytes: 100, actualBytes: 101 };
+  expect(respondToQueryFailure(res as unknown as ServerResponse, error)).toBe(true);
+  expect(res.statusCode).toBe(413);
+  expect(JSON.parse(res.body)).toEqual({ code: error.code, error: error.message, limitBytes: 100, actualBytes: 101 });
+});
+
+describe('/api/query view semantics', () => {
+  const routeTracker = () => ({
+    start: vi.fn(), startPhase: vi.fn(), completePhase: vi.fn(), complete: vi.fn(), fail: vi.fn(), cancel: vi.fn(),
+  });
+  const scoped = { sparql: 'SELECT ?s WHERE { ?s ?p ?o }', contextGraphId: 'cg-semantics', view: 'verifiable-memory' };
+
+  it('refuses an unknown semantics before the agent runs', async () => {
+    for (const semantics of ['merge', 1, null]) {
+      const res = new ResponseStub();
+      const agent = { query: vi.fn() };
+      await handleQueryRoutes(queryRouteContext(new RequestStub({ ...scoped, semantics }), res, agent, routeTracker()));
+      expect(res.statusCode).toBe(400);
+      expect(JSON.parse(res.body).error).toBe(`Invalid semantics ${JSON.stringify(semantics)}. Supported: merged, per-asset`);
+      expect(agent.query).not.toHaveBeenCalled();
+    }
+  });
+
+  it('passes semantics to the agent and reports how the query matched', async () => {
+    const res = new ResponseStub();
+    const agent = { query: vi.fn(async (_sparql: string, options: Record<string, unknown>) => ({ bindings: [], semantics: options.semantics })) };
+    await handleQueryRoutes(queryRouteContext(new RequestStub({ ...scoped, semantics: 'merged' }), res, agent, routeTracker()));
+    expect(agent.query).toHaveBeenCalledWith(scoped.sparql, expect.objectContaining({ view: 'verifiable-memory', semantics: 'merged' }));
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toMatchObject({ result: { type: 'bindings', bindings: [] }, semantics: 'merged' });
+  });
+
+  it('reports the semantics the engine answered with over the request\'s fallback', async () => {
+    const res = new ResponseStub();
+    // A node whose default for the context graph is merged answers a request that did not ask.
+    const agent = { query: vi.fn(async () => ({ bindings: [], semantics: 'merged' })) };
+    await handleQueryRoutes(queryRouteContext(new RequestStub(scoped), res, agent, routeTracker()));
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body).semantics).toBe('merged');
+  });
+
+  it('reports a scoped answer without its own semantics as asked, or per asset, and none for an unscoped query', async () => {
+    for (const [body, expected] of [
+      [{ ...scoped, semantics: 'merged' }, 'merged'],
+      [scoped, 'per-asset'],
+      [{ sparql: scoped.sparql }, undefined],
+    ] as const) {
+      const res = new ResponseStub();
+      const agent = { query: vi.fn(async () => ({ bindings: [] })) };
+      await handleQueryRoutes(queryRouteContext(new RequestStub(body), res, agent, routeTracker()));
+      expect(res.statusCode).toBe(200);
+      expect(JSON.parse(res.body).semantics).toBe(expected);
+    }
+  });
+
+  it('answers a view that is not ready with a retryable 503 and Retry-After', async () => {
+    const error = new ViewNotReadyError();
+    const res = new ResponseStub();
+    const tracker = routeTracker();
+    await handleQueryRoutes(queryRouteContext(new RequestStub({ ...scoped, semantics: 'merged' }), res,
+      { query: vi.fn(async () => { throw error; }) }, tracker));
+    expect(res.statusCode).toBe(503);
+    expect(res.headers['Retry-After']).toBe(String(VIEW_NOT_READY_RETRY_AFTER_SECONDS));
+    expect(JSON.parse(res.body)).toEqual({ error: error.message, code: 'VIEW_NOT_READY', retryable: true, hint: error.hint });
+    expect(tracker.fail).toHaveBeenCalledWith(expect.anything(), error);
+  });
+
+  it('answers merged where it does not apply with 400 SEMANTICS_UNSUPPORTED', async () => {
+    const error = new SemanticsUnsupportedError('minTrust above SelfAttested');
+    const res = new ResponseStub();
+    await handleQueryRoutes(queryRouteContext(new RequestStub({ ...scoped, semantics: 'merged', minTrust: 'Endorsed' }), res,
+      { query: vi.fn(async () => { throw error; }) }, routeTracker()));
+    expect(res.statusCode).toBe(400);
+    expect(JSON.parse(res.body)).toEqual({ error: 'semantics "merged" does not apply to minTrust above SelfAttested',
+      code: 'SEMANTICS_UNSUPPORTED', hint: error.hint });
+  });
+
+  it('answers a not-ready shape without a usable interval with Retry-After 1', () => {
+    const res = new ResponseStub();
+    expect(respondToQueryFailure(res as unknown as ServerResponse,
+      { code: 'VIEW_NOT_READY', message: 'not ready', retryAfterSeconds: -5 })).toBe(true);
+    expect(res.statusCode).toBe(503);
+    expect(res.headers['Retry-After']).toBe('1');
+    expect(JSON.parse(res.body)).toEqual({ error: 'not ready', code: 'VIEW_NOT_READY', retryable: true });
   });
 });

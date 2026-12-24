@@ -1,12 +1,18 @@
+import { traceShareStoreCall } from './share-store-timing.js';
+import { noteStoreRequestFailure } from './store-request-failure.js';
 import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
 import { performance } from 'node:perf_hooks';
 import { availableParallelism } from 'node:os';
 import {
+  MAX_NODE_TIMER_DELAY_MS,
+  resolveNodeTimerDelayMs,
   backpressureRegistry,
+  currentAsyncAdmissionDiagnosticContext,
   getMetrics,
   ObservableScheduler,
   type SchedulerPressureOutcome,
   type SchedulerPressureTicket,
+  type AsyncAdmissionDiagnosticContext,
 } from '@origintrail-official/dkg-core';
 import {
   isStoreWorkPriority,
@@ -23,16 +29,18 @@ import {
 } from './store-operation-outcome.js';
 import {
   createRateLimitedStoreTimeoutDiagnosticReporter,
+  activeStoreAdmissionsSnapshot,
+  type StoreSchedulerPriority,
   type StoreSchedulerTimeoutDiagnostic,
 } from './store-scheduler-timeout-diagnostics.js';
+import { StoreSchedulerObserver, metricOperation, type StoreSchedulerStats } from './store-scheduler-stats.js';
 
 const defaultStoreWorkPriority = new AsyncLocalStorage<StoreWorkPriority>();
 
 /**
- * Run `fn` with a default admission lane for store work that names none.
- * Explicit per-call priorities still win. Long background walks use this so
- * every store call they make stays out of the normal lane without threading
- * a priority through each helper.
+ * Run `fn` with a default admission lane for store work that names none. Explicit per-call priorities still
+ * win. Long background walks use this so every store call they make stays out of the normal lane without
+ * threading a priority through each helper.
  */
 export function withDefaultStoreWorkPriority<T>(priority: StoreWorkPriority, fn: () => T): T {
   return defaultStoreWorkPriority.run(priority, fn);
@@ -44,11 +52,19 @@ export function activeDefaultStoreWorkPriority(): StoreWorkPriority | undefined 
 }
 
 /**
- * How many operations of one shared lane `store` admits at once, or undefined
- * when the store does not say. Without `priority` it answers for the lane that
- * unprioritised work started here runs in. A caller that fans out reads uses
- * it as its width: a wider fan-out only queues the surplus behind its own
- * siblings, where each read waits against the queue deadline.
+ * Run `fn` with no ambient default lane, whatever its caller scoped. Work `fn` starts, however long it outlives
+ * the call, resolves its lane as if no caller had set one. A wake that starts a long-lived worker from inside a
+ * caller's scope runs through it, so the worker inherits no lane from whoever happened to trigger it.
+ */
+export function withoutDefaultStoreWorkPriority<T>(fn: () => T): T {
+  return defaultStoreWorkPriority.exit(fn);
+}
+
+/**
+ * How many operations of one shared lane `store` admits at once, or undefined when the store does not say.
+ * Without `priority` it answers for the lane that unprioritised work started here runs in. A caller that fans
+ * out reads uses it as its width: a wider fan-out only queues the surplus behind its own siblings, where each
+ * read waits against the queue deadline.
  */
 export function storeLaneInflightLimit(
   store: Pick<TripleStore, 'getPressureSnapshot'>,
@@ -93,10 +109,7 @@ export interface StoreSchedulerBusyErrorOptions extends ErrorOptions {
   storeOperation?: StoreOperation;
 }
 
-/**
- * A retry-safe overload rejection emitted only while work is still queued.
- * Callers may retry because the operation closure has not started.
- */
+/** A retry-safe overload rejection: emitted only while the work is queued, before its closure starts. */
 export class StoreSchedulerBusyError extends Error implements StoreOperationOutcomeTagged {
   readonly code = 'STORE_SCHEDULER_BUSY' as const;
   readonly retryable = true as const;
@@ -106,7 +119,7 @@ export class StoreSchedulerBusyError extends Error implements StoreOperationOutc
 
   constructor(
     readonly reason: StoreSchedulerBusyReason,
-    readonly priority: StoreWorkPriority,
+    readonly priority: StoreSchedulerPriority,
     readonly operation: string,
     options?: StoreSchedulerBusyErrorOptions,
   ) {
@@ -125,7 +138,7 @@ export interface StoreSchedulerBusyErrorLike extends StoreOperationOutcomeTagged
   readonly retryable: true;
   readonly outcome: 'not_started';
   readonly reason: StoreSchedulerBusyReason;
-  readonly priority: StoreWorkPriority;
+  readonly priority: StoreSchedulerPriority;
   readonly operation: string;
 }
 
@@ -141,7 +154,7 @@ export function isStoreSchedulerBusyError(
     && shaped.outcome === 'not_started'
     && shaped.storeOperationOutcomeTag === STORE_OPERATION_OUTCOME_TAG
     && (shaped.reason === 'queue_full' || shaped.reason === 'queue_wait_timeout')
-    && isStoreWorkPriority(shaped.priority)
+    && (shaped.priority === 'control' || isStoreWorkPriority(shaped.priority))
     && typeof shaped.operation === 'string'
     && (shaped.storeOperation === undefined || isStoreOperation(shaped.storeOperation));
 }
@@ -159,13 +172,24 @@ export interface StorePrioritySchedulerOptions {
   now?: () => number;
   /** Observability only. Failures here cannot alter admission outcomes. */
   timeoutDiagnosticSink?: (diagnostic: StoreSchedulerTimeoutDiagnostic) => void | Promise<void>;
+  /**
+   * Makes this a queue-control instance (store-control-path.ts) registered under this id. It runs every call in
+   * one fixed lane (`normal` inside, whatever priority or ambient lane the caller names) that it reports as
+   * `control`: in busy errors, metric attributes, its single pressure lane and its stats, and it samples no
+   * shared ACK or sync depth.
+   */
+  controlId?: string;
 }
 
 interface QueueEntry<T> {
   priority: StoreWorkPriority;
+  /** The lane reported for this entry: its priority, or `control` on a control instance. */
+  lane: StoreSchedulerPriority;
   operation: string;
   storeOperation?: StoreOperation;
   queuedAt: number;
+  admission?: AsyncAdmissionDiagnosticContext;
+  timing?: ReturnType<typeof traceShareStoreCall>;
   pressureTicket: SchedulerPressureTicket;
   work: () => Promise<T>;
   resolve: (value: T) => void;
@@ -207,6 +231,7 @@ const MIN_ACK_SAFE_MAX_CONCURRENT = DEFAULT_ACK_RESERVED_SLOTS + 1;
 const DEFAULT_HEALTH_RESERVED_SLOTS = 1;
 const DEFAULT_NORMAL_RESERVED_SLOTS = 1;
 const DEFAULT_BACKGROUND_RESERVED_SLOTS = 1;
+const MAX_CONTENDED_NORMAL_DISPATCHES = 8;
 export const DEFAULT_STORE_QUEUE_LIMIT = 64;
 export const DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS = 10_000;
 
@@ -229,16 +254,20 @@ function resolveMaxConcurrentFromEnv(): number {
     'DKG_STORE_MAX_CONCURRENT',
     DEFAULT_MAX_CONCURRENT,
   );
-  // One admitted SPARQL request can use several Oxigraph/Rayon worker threads.
-  // Letting an operator's stale tuning admit more store jobs than the host has
-  // logical CPUs multiplies runnable work and can starve the reserved ACK lane
-  // even while the JS scheduler reports empty queues. Keep explicit constructor
-  // options available to tests/embedded callers, but make the process-level
-  // environment setting a hardware-aware ceiling.
-  // A one-slot automatic ceiling would normalize the default ACK reservation
-  // to zero. Keep one ordinary slot plus the default reserved ACK slot even on
-  // a single-vCPU runtime. An explicitly lower process setting is still
-  // honored because it remains the first operand of Math.min().
+  // External HTTP stores can be limited by request latency before CPU capacity.
+  // Operators may qualify a larger budget without surrendering ACK/health
+  // reservations. Keep the existing CPU ceiling unless explicitly opted out.
+  if (process.env.DKG_STORE_CONCURRENCY_POLICY?.trim() === 'configured' && Number.isSafeInteger(configured)) {
+    return configured;
+  }
+  // One admitted SPARQL request can use several Oxigraph/Rayon worker threads. Letting an operator's stale
+  // tuning admit more store jobs than the host has logical CPUs multiplies runnable work and can starve the
+  // reserved ACK lane even while the JS scheduler reports empty queues. Keep explicit constructor options
+  // available to tests/embedded callers, but make the process-level environment setting a hardware-aware
+  // ceiling.
+  // A one-slot automatic ceiling would normalize the default ACK reservation to zero. Keep one ordinary slot
+  // plus the default reserved ACK slot even on a single-vCPU runtime. An explicitly lower process setting is
+  // still honored because it remains the first operand of Math.min().
   return Math.min(
     configured,
     Math.max(MIN_ACK_SAFE_MAX_CONCURRENT, availableParallelism()),
@@ -323,23 +352,12 @@ function normalizeNonAckLanePolicy(
   };
 }
 
-function metricOperation(operation: string): string {
-  const trimmed = operation.trim();
-  if (!trimmed) return 'unknown';
-  return trimmed.replace(/[^\w:./-]/g, '_').slice(0, 80) || 'unknown';
-}
-
 export function storeWorkPriorityRank(priority: StoreWorkPriority): number {
   return STORE_WORK_PRIORITIES.indexOf(priority);
 }
 
 export class StorePriorityScheduler extends ObservableScheduler {
-  private readonly queues: Record<StoreWorkPriority, Array<QueueEntry<unknown>>> = {
-    ack: [],
-    health: [],
-    normal: [],
-    background: [],
-  };
+  private readonly queues: Record<StoreWorkPriority, Array<QueueEntry<unknown>>>;
 
   private ackInflight = 0;
   private healthInflight = 0;
@@ -353,6 +371,13 @@ export class StorePriorityScheduler extends ObservableScheduler {
   private readonly reportTimeout?: ReturnType<typeof createRateLimitedStoreTimeoutDiagnosticReporter>;
   private readonly queueLimits: StorePriorityQueueLimits;
   private readonly nonAckLanePolicy: NonAckLanePolicy;
+  private readonly shareSingleOrdinarySlot: boolean;
+  private readonly controlId?: string;
+  private contendedNormalDispatches = 0;
+  private readonly activeAdmissions = new Map<QueueEntry<unknown>, number>();
+  // Wait and rejection figures for the periodic line. The lanes come from `queues`:
+  // STORE_WORK_PRIORITIES can still be uninitialised when the singleton below is built.
+  readonly stats: StoreSchedulerStats;
 
   constructor(options?: StorePrioritySchedulerOptions);
   /** @deprecated Use the named options object. Retained for package compatibility. */
@@ -384,19 +409,29 @@ export class StorePriorityScheduler extends ObservableScheduler {
       healthReservedSlots: legacyHealthReservedSlots,
     });
     const resolvedNow = options.now ?? (() => performance.now());
-    const resolvedQueueWaitTimeoutMs = options.queueWaitTimeoutMs
+    const waitMs = options.queueWaitTimeoutMs
       ?? parsePositiveIntegerEnv(
         'DKG_STORE_QUEUE_WAIT_TIMEOUT_MS',
         DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS,
       );
+    // Keep Node’s 1 ms floor for finite constructor delays. Check overflow before truncation.
+    const delay = Number.isFinite(waitMs) && waitMs <= MAX_NODE_TIMER_DELAY_MS
+      ? Math.max(1, Math.trunc(waitMs)) : waitMs;
+    const resolvedQueueWaitTimeoutMs = resolveNodeTimerDelayMs(delay, DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS);
+    const queues: Record<StoreWorkPriority, Array<QueueEntry<unknown>>> = { ack: [], health: [], normal: [], background: [] };
+    const stats = new StoreSchedulerObserver(options.controlId === undefined ? Object.keys(queues) : ['control']);
     super({
-      scheduler: 'store',
+      intervalStats: stats,
+      scheduler: options.controlId ?? 'store',
       now: resolvedNow,
       thresholds: {
         degradedQueueAgeMs: Math.max(1, Math.floor(resolvedQueueWaitTimeoutMs / 2)),
         stalledActiveAgeMs: 30_000,
       },
     });
+    this.controlId = options.controlId;
+    this.queues = queues;
+    this.stats = stats;
     this.maxConcurrent = options.maxConcurrent ?? resolveMaxConcurrentFromEnv();
     const requestedAckReservedSlots = options.ackReservedSlots
       ?? parsePositiveIntegerEnv('DKG_STORE_ACK_RESERVED_SLOTS', DEFAULT_ACK_RESERVED_SLOTS);
@@ -425,12 +460,22 @@ export class StorePriorityScheduler extends ObservableScheduler {
       requestedNormalFloor,
       requestedBackgroundFloor,
     );
+    // A physical background reserve would exclude normal work from the sole
+    // ordinary slot. Preserve requested background progress by sharing turns.
+    this.shareSingleOrdinarySlot = this.nonAckLanePolicy.totalLimit === 1
+      && requestedBackgroundFloor > 0;
     this.queueWaitTimeoutMs = resolvedQueueWaitTimeoutMs;
     this.now = resolvedNow;
     this.reportTimeout = options.timeoutDiagnosticSink
       ? createRateLimitedStoreTimeoutDiagnosticReporter({ emit: options.timeoutDiagnosticSink })
       : undefined;
     this.queueLimits = normalizeQueueLimits(options.queueLimits ?? resolveQueueLimitsFromEnv());
+    if (this.controlId !== undefined) {
+      // One lane with real limits, and totals taken from it, instead of four empty shared lanes.
+      const control = { queueLimit: this.queueLimits.normal, inflightLimit: this.maxConcurrent };
+      this.updatePressureCapacity({ ...control, lanes: { control } });
+      return;
+    }
     const nonAckLimit = Math.max(1, this.maxConcurrent - this.ackReservedSlots);
     this.updatePressureCapacity({
       queueLimit: Object.values(this.queueLimits).reduce((sum, value) => sum + value, 0),
@@ -488,37 +533,46 @@ export class StorePriorityScheduler extends ObservableScheduler {
     signal?: AbortSignal,
     metadata?: StoreSchedulerOperationMetadata,
   ): Promise<T> {
-    const normalizedPriority = priority ?? defaultStoreWorkPriority.getStore() ?? 'normal';
+    const normalizedPriority = this.controlId === undefined
+      ? priority ?? defaultStoreWorkPriority.getStore() ?? 'normal'
+      : 'normal';
+    const lane: StoreSchedulerPriority = this.controlId === undefined ? normalizedPriority : 'control';
+    const busy = this.normalInflight + this.ackInflight + this.healthInflight + this.backgroundInflight > 0;
+    const timing = traceShareStoreCall(operation, metadata?.storeOperation, lane, this.controlId,
+      busy ? () => this.getBackpressureSnapshot() : undefined);
     if (signal?.aborted) {
+      timing?.finish('aborted');
       const reason = signal.reason;
       throw reason instanceof Error ? reason : new Error(String(reason ?? 'aborted'));
     }
     if (this.queues[normalizedPriority].length >= this.queueLimits[normalizedPriority]) {
+      timing?.finish('queue_full');
       const error = new StoreSchedulerBusyError(
         'queue_full',
-        normalizedPriority,
+        lane,
         operation,
         metadata,
       );
       this.pressureReject(
-        { lane: normalizedPriority, operation },
+        { lane, operation },
         error.reason,
       );
-      this.observeRejection(error);
       throw error;
     }
     return new Promise<T>((resolve, reject) => {
       const pressureTicket = this.pressureEnqueue({
-        lane: normalizedPriority,
+        lane,
         operation,
       });
       const entry: QueueEntry<T> = {
         priority: normalizedPriority,
+        lane,
         operation,
         storeOperation: metadata?.storeOperation,
         queuedAt: this.now(),
-        pressureTicket,
-        work: AsyncResource.bind(work),
+        admission: currentAsyncAdmissionDiagnosticContext(),
+        pressureTicket, timing,
+        work: AsyncResource.bind(timing ? () => timing.run(work) : work),
         resolve,
         reject,
         signal,
@@ -526,9 +580,10 @@ export class StorePriorityScheduler extends ObservableScheduler {
       const onAbort = () => {
         if (this.removeQueued(entry as QueueEntry<unknown>)) {
           this.cleanupQueuedEntry(entry as QueueEntry<unknown>);
+          timing?.finish('aborted');
           this.pressureCancelQueued(entry.pressureTicket, 'aborted');
           const reason = signal?.reason;
-          reject(reason instanceof Error ? reason : new Error(String(reason ?? 'aborted')));
+          reject(this.noted(entry, reason instanceof Error ? reason : new Error(String(reason ?? 'aborted'))));
           this.observeDepths();
           this.drain();
         }
@@ -541,17 +596,18 @@ export class StorePriorityScheduler extends ObservableScheduler {
         this.cleanupQueuedEntry(entry as QueueEntry<unknown>);
         const error = new StoreSchedulerBusyError(
           'queue_wait_timeout',
-          normalizedPriority,
+          lane,
           operation,
           entry.storeOperation === undefined ? undefined : { storeOperation: entry.storeOperation },
         );
         this.reportTimeout?.(
-          { priority: normalizedPriority, operation },
+          { priority: lane, operation, ...(entry.admission ? { admission: entry.admission } : {}) },
           () => this.getBackpressureSnapshot(),
+          () => activeStoreAdmissionsSnapshot(this.activeAdmissions, this.now()),
         );
+        timing?.finish('queue_wait_timeout');
         this.pressureRejectQueued(entry.pressureTicket, error.reason);
-        this.observeRejection(error);
-        reject(error);
+        reject(this.noted(entry, error));
         this.observeDepths();
         this.drain();
       }, this.queueWaitTimeoutMs);
@@ -571,9 +627,15 @@ export class StorePriorityScheduler extends ObservableScheduler {
   }
 
   private nextRunnable(): QueueEntry<unknown> | undefined {
+    if (this.queues.background.length === 0) this.contendedNormalDispatches = 0;
     for (const priority of STORE_WORK_PRIORITIES) {
       const queue = this.queues[priority];
       if (queue.length === 0) continue;
+      if (priority === 'normal' && this.shareSingleOrdinarySlot
+        && this.contendedNormalDispatches >= MAX_CONTENDED_NORMAL_DISPATCHES
+        && this.queues.background.length > 0 && this.canStart('background')) {
+        return this.queues.background.shift();
+      }
       if (!this.canStart(priority)) continue;
       return queue.shift();
     }
@@ -602,13 +664,17 @@ export class StorePriorityScheduler extends ObservableScheduler {
   }
 
   private start(entry: QueueEntry<unknown>): void {
+    if (entry.priority === 'background') this.contendedNormalDispatches = 0;
+    else if (entry.priority === 'normal' && this.shareSingleOrdinarySlot
+      && this.queues.background.length > 0) this.contendedNormalDispatches += 1;
     this.cleanupQueuedEntry(entry);
     this.increment(entry.priority);
     const startedAt = this.now();
+    if (entry.admission) this.activeAdmissions.set(entry, startedAt);
     this.pressureStart(entry.pressureTicket);
     const waitMs = Math.max(0, startedAt - entry.queuedAt);
     const attributes = {
-      priority: entry.priority,
+      priority: entry.lane,
       operation: metricOperation(entry.operation),
     };
     getMetrics().storeSchedulerActive.add(1, attributes);
@@ -625,21 +691,32 @@ export class StorePriorityScheduler extends ObservableScheduler {
     let pressureOutcome: SchedulerPressureOutcome = 'completed';
     result
       .then((value) => {
+        entry.timing?.finish('ok');
         this.observeDuration(entry, startedAt, 'ok');
         entry.resolve(value);
       })
       .catch((err) => {
         pressureOutcome = 'failed';
+        entry.timing?.finish('error');
         this.observeDuration(entry, startedAt, 'error');
-        entry.reject(err);
+        entry.reject(this.noted(entry, err, startedAt));
       })
       .finally(() => {
+        this.activeAdmissions.delete(entry);
         getMetrics().storeSchedulerActive.add(-1, attributes);
         this.pressureFinish(entry.pressureTicket, pressureOutcome);
         this.decrement(entry.priority);
         this.observeDepths();
         this.drain();
       });
+  }
+
+  /** `error`, with how long its request waited in the queue and ran noted for whoever logs it (`./store-request-failure.ts`). */
+  private noted<E>(entry: Pick<QueueEntry<unknown>, 'storeOperation' | 'queuedAt'>, error: E, startedAt?: number): E {
+    const [now, operation] = [this.now(), entry.storeOperation === undefined ? {} : { storeOperation: entry.storeOperation }];
+    const ran = startedAt === undefined ? {} : { ranMs: Math.round(now - startedAt) };
+    noteStoreRequestFailure(error, { ...operation, queuedMs: Math.round((startedAt ?? now) - entry.queuedAt), ...ran });
+    return error;
   }
 
   private removeQueued(entry: QueueEntry<unknown>): boolean {
@@ -677,7 +754,7 @@ export class StorePriorityScheduler extends ObservableScheduler {
 
   private observeQueueWait(entry: QueueEntry<unknown>, waitMs: number): void {
     getMetrics().storeSchedulerQueueWaitMs.record(waitMs, {
-      priority: entry.priority,
+      priority: entry.lane,
       operation: metricOperation(entry.operation),
     });
     if (entry.priority !== 'ack') return;
@@ -687,21 +764,21 @@ export class StorePriorityScheduler extends ObservableScheduler {
   }
 
   private observeDuration(entry: QueueEntry<unknown>, startedAt: number, outcome: 'ok' | 'error'): void {
+    const durationMs = Math.max(0, this.now() - startedAt);
+    getMetrics().storeSchedulerOperationDurationMs.record(durationMs, {
+      priority: entry.lane,
+      operation: metricOperation(entry.operation),
+      outcome,
+    });
     if (entry.priority !== 'ack') return;
-    getMetrics().storageAckStoreOpDurationMs.record(Math.max(0, this.now() - startedAt), {
+    getMetrics().storageAckStoreOpDurationMs.record(durationMs, {
       operation: metricOperation(entry.operation),
       outcome,
     });
   }
 
-  private observeRejection(error: StoreSchedulerBusyError): void {
-    getMetrics().storeSchedulerRejectionsTotal.add(1, {
-      priority: error.priority,
-      reason: error.reason,
-    });
-  }
-
   private observeDepths(): void {
+    if (this.controlId !== undefined) return;
     const snapshot = this.snapshot;
     getMetrics().storageAckPriorityQueueDepth.record(snapshot.ackQueued);
     getMetrics().storageAckInflight.record(snapshot.ackInflight);
@@ -709,9 +786,11 @@ export class StorePriorityScheduler extends ObservableScheduler {
   }
 }
 
+export const storeTimeoutDiagnosticSink = (diagnostic: StoreSchedulerTimeoutDiagnostic): void =>
+  console.warn('[store scheduler] queue wait timeout', diagnostic);
+
 export const externalStorePriorityScheduler = new StorePriorityScheduler({
-  timeoutDiagnosticSink: (diagnostic) =>
-    console.warn('[store scheduler] queue wait timeout', diagnostic),
+  timeoutDiagnosticSink: storeTimeoutDiagnosticSink,
 });
 backpressureRegistry.register(externalStorePriorityScheduler);
 

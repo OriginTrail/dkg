@@ -177,6 +177,28 @@ describe('requester per-CG priority admission', () => {
     expect(summary.complete).toBe(false);
   });
 
+  it.each([
+    ['summary with diagnostics', 'summary', 'queue_full', 'slots=full', 0],
+    ['summary without diagnostics', 'summary', 'queue_full', undefined, 0],
+    ['logged without diagnostics', 'logged', 'queue_full', undefined, 0],
+    ['unreported with diagnostics', 'not-reported', 'queue_full', 'slots=full', 1],
+    ['displaced with diagnostics', 'not-reported', 'displaced', 'slots=full', 1],
+    ['timed out', 'not-reported', 'queue_timeout', undefined, 1],
+  ] as const)('logs a durable deferral %s according to its reporting disposition', async (_case, reported, reason, state, count) => {
+    const lines: string[] = [];
+    const refusal = Object.assign(new SyncBackpressureBusyError('busy', reason, state), { reported });
+    const agent = lifecycleAgent({}, async (contextGraphId, work) => {
+      if (contextGraphId === 'second') throw new Error('wrapped refusal', { cause: refusal });
+      return work();
+    });
+    (agent.log as { info: (ctx: unknown, message: string) => void }).info = (_ctx, message) => { lines.push(message); };
+    const summary = await (LifecycleSyncMethods.prototype.runLegacyDurableSync as any).call(agent, ctx, 'peer', ['first', 'second']);
+    expect(summary.deferredBackpressure).toBe(1);
+    expect(lines.filter((line) => line.startsWith('Deferring'))).toEqual(count === 0 ? [] : [
+      'Deferring durable sync at CG second due to local backpressure: busy',
+    ]);
+  });
+
   it('marks changelog admission pressure deferred without routing that graph to legacy', async () => {
     const admissions: string[] = [];
     const emptyResult = {

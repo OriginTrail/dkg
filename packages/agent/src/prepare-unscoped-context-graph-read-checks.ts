@@ -11,7 +11,9 @@ import {
 } from './context-graph-registration-read-plan.js';
 import type { RegisteredContextGraphAuthority } from
   './registered-context-graph-authority.js';
+import { UnscopedReadAuthorityUnavailableError } from './unscoped-query-admission.js';
 
+/** Throws {@link UnscopedReadAuthorityUnavailableError} for a graph whose read authority cannot answer. */
 export type ContextGraphReadCheck = (id: string, signal: AbortSignal) => Promise<boolean>;
 
 export interface UnscopedContextGraphReadCheckDependencies {
@@ -124,6 +126,7 @@ export async function prepareUnscopedContextGraphReadChecks(
     let metadataAbsenceEligible = false;
     const preparedInput: ContextGraphReadAuthorityInput = {
       ...input,
+      signal: readSignal,
       getRegisteredAuthority: registration
         ? async () => {
             const prepared = await registration.resolve(id, liveRegistration, readSignal);
@@ -143,6 +146,7 @@ export async function prepareUnscopedContextGraphReadChecks(
     const result = await resolveContextGraphReadAuthorityDecision(preparedInput);
     signal.throwIfAborted();
     readSignal.throwIfAborted();
+    if (result.outcome === 'unavailable') throw new UnscopedReadAuthorityUnavailableError(result);
     return result.outcome === 'allowed';
   };
   const plan = await deps.prepareRegistrationReadPlan(ids, signal);

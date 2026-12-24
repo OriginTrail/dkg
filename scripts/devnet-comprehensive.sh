@@ -10,7 +10,9 @@
 #   5. rc.12 feature probes (hub-rotation, multi-RPC failover, libp2p tunables,
 #      CG-phonebook agent discovery, structured ACK rejection reasons)
 #   6. node-ui smoke
-#   7. soak suite (libp2p / SWM / RS)
+#   7. large graph catalog (scoped queries on a node of about 100,000 graphs)
+#   8. private share inventory growth (pages, restart, rollback refusal)
+#   9. soak suite (libp2p / SWM / RS)
 #
 # Bash 3.2 compatible (uses parallel indexed arrays instead of
 # `declare -A`).
@@ -213,6 +215,15 @@ if [ "${SKIP_RFC38_EXTRAS:-0}" != "1" ]; then
   register "rfc38-all" "rfc38-extras" "$REPO_ROOT/scripts/devnet-test-rfc38-all.sh"
 fi
 
+# Group: issue-3251 — in a context graph whose members reach only its owner
+# (through a relay; no link between the members, no Core carrying the graph),
+# every subscribed member must hold every write within a bound, whoever wrote
+# it: live, at subscribe, after restarts, minutes later, with a member's only
+# sync slot busy, on unregistered, registered and private graphs. It adds three
+# or four temporary nodes (7 to 10) and removes them again. It runs before the
+# rc.12 probes, one of which adds a node 7 of its own, and before the soak.
+register "issue-3251-member-sharing" "issue-3251" "$REPO_ROOT/scripts/devnet-test-issue-3251-member-sharing.mjs"
+
 # Group: rc.12 feature probes
 if [ "${SKIP_PROBES:-0}" != "1" ]; then
   for p in hub-rotation multi-rpc-failover libp2p-tunables cg-phonebook ack-rejection-reasons; do
@@ -224,6 +235,20 @@ fi
 if [ "${SKIP_UI:-0}" != "1" ]; then
   register "node-ui-smoke" "node-ui" "$REPO_ROOT/scripts/devnet-test-node-ui-smoke.sh"
 fi
+
+# Group: large-catalog — scoped queries on a small context graph of a node whose
+# store holds about 100,000 graphs, a graph catalog larger than any caller's
+# limit, and the answer to a node-side limit. It loads the graphs into one
+# node's store, restarts that node, and removes the graphs again, so the suites
+# after it meet that node with its usual store.
+register "large-catalog" "large-catalog" "$REPO_ROOT/scripts/devnet-test-large-catalog.sh"
+
+# Group: private-inventory — an author's share inventory in a registered private
+# graph only grows. With a lowered paging threshold on node 2, it shares past the
+# threshold, checks that the node moved the inventory to pages, restarts the node
+# and shares again, then checks that a rollback to a release without pages is
+# refused. It restarts node 2 with its usual settings at the end.
+register "private-inventory-growth" "private-inventory" "$REPO_ROOT/scripts/devnet-test-private-inventory-growth.sh"
 
 # Group: soak (LONG)
 if [ "${SKIP_SOAK:-0}" != "1" ]; then

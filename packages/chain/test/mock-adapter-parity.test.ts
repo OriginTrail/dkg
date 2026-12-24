@@ -68,10 +68,11 @@ const EVM_METHODS = collectMethodNames(EVMChainAdapter);
 const MOCK_METHODS = collectMethodNames(MockChainAdapter);
 const NO_CHAIN_METHODS = collectMethodNames(NoChainAdapter);
 
-// Normal protected prototype methods that are deliberately outside the
+// Normal protected/private prototype methods that are deliberately outside the
 // ChainAdapter API. Keeping this boundary explicit prevents production method
 // shape from being chosen merely to evade the runtime parity audit.
 const EVM_INTERNAL_METHODS = new Set<string>([
+  'readContractView',
   'getContextGraphNameHashResolver',
   // Shared protected transport dispatcher behind the two public browser-wallet
   // RPC capabilities. MockChainAdapter mirrors those public methods directly;
@@ -81,6 +82,11 @@ const EVM_INTERNAL_METHODS = new Set<string>([
   // The mock implements that public reader directly from its in-memory event
   // state and has no ethers TransactionReceipt to project.
   'projectCanonicalFinalizationReceipt',
+  // TS-private receipt facts/history beneath the verifier and confirmation reader.
+  // TypeScript erases private visibility on the prototype; the mock implements
+  // the public capabilities from its event state without ethers logs or root history.
+  'firstMatchingUpdateReceiptFacts',
+  'authenticateUpdateReceipt',
   // Physical EVM contract-binding and one-log generation fences. These are
   // protected implementation details rather than ChainAdapter capabilities;
   // the mock has neither Hub-bound contract handles nor a persisted one-log.
@@ -92,6 +98,9 @@ const EVM_INTERNAL_METHODS = new Set<string>([
   // its in-memory membership state and has no contract handle to bind.
   'readRandomSamplingLifecycleMembership',
   'contractBindingAddress',
+  // TS-private plan of the two marketplace `BuyerAdded` scans, behind the public `listBuyerAccounts` and
+  // `grantDigest`. The mock answers both from its in-memory grants and has no event logs to page through.
+  'buyerAddedPlan',
 ]);
 
 // Methods that are *intentionally* absent from the mock or from NoChainAdapter.
@@ -117,12 +126,19 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'signMessageAs',          // pool-specific wallet-key signing; mock has no adapter-held private keys
   'getOperationalPrivateKey', // mock has no wallet keys
   'operationalSigning',     // optional; absent, an adapter is taken to sign with local wallets, as the mock's do
+  // #3591 — the async publisher's claim gate reads a refused wallet's balances through this. The
+  // mock holds no wallet balances; the publisher's reader treats the absent method as unreadable,
+  // which never keeps a wallet out.
+  'readPublisherWalletBalances',
   'getRequiredPublishTokenAmount', // TODO: missing on mock, cross-check below
   // Snapshot reuse requires a finalized block hash plus the exact physical
   // DKGKnowledgeAssets address and binding generation. Mock snapshots
   // intentionally carry none of that EVM evidence, so absence preserves the
   // caller's live-read path instead of manufacturing a true lease.
   'knowledgeAssetVersionSnapshotIsCurrent',
+  // Optional finalized snapshot capability requires a canonical block hash and
+  // deployment addresses. Fixtures opt in explicitly; the mock must not invent evidence.
+  'readPublicGraphSnapshot',
   // TypeScript `private` is erased at runtime; these are adapter-internal
   // helpers that survived into the prototype and are not part of the
   // ChainAdapter contract. They must remain EVM-only.
@@ -154,6 +170,9 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'isWalletFundable',
   'nextRandomSamplingSigner',
   'sendRandomSamplingTx',
+  // The stale-eligibility self-heal shared by the RS send and the marketplace
+  // receipt batch: TS-protected, the same category as the two above.
+  'sendFromRegisteredSigner',
   // Funding-aware publish wallet selection internals (native+TRAC balance
   // reads, the fundability gate, the cache, and the insufficient-funds error
   // enrichment). EVM-only — the mock has no provider/ERC-20 balance surface
@@ -194,6 +213,9 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'getTransactionReceiptWithFailover',
   'getTransactionWithFailover',
   'waitForReceiptWithFailover',
+  // Protected same-nonce speed-up behind that receipt wait; the mock mines
+  // nothing it could re-price.
+  'createStuckTransactionRecovery',
   'prepareSignerTransaction',
   'signPreparedTransaction',
   // #1336 read-facade + populate plumbing: the chain-concept read facades over
@@ -289,6 +311,10 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'requireConvictionNFT',
   'pcaWrite',
   'pcaWriteAndInvalidate',
+  // The send behind the marketplace writes (evm-adapter-marketplace.ts): the
+  // wallet `opts.from`, the Hub self-heal retry and the revert decoding. The
+  // writes it sends are mirrored on MockChainAdapter (mock-adapter-marketplace.ts).
+  'marketplaceSend',
   // Identity read-cache helpers are EVM-only: the mock's identity registry is
   // in-memory and its writes are already immediately visible.
   'invalidateIdentityStorageBinding',
@@ -306,7 +332,7 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // round-trips to cache in the first place; a no-op shim would just
   // pad parity for no behavioural reason.
   'invalidatePublishPreflightCache',
-  'ensureConfiguredStaticChainIdValidated',
+  'validatedRpcEndpoint',
   // #820 (RFC-39 ciphertext/immutable ACK binding): EVM-only surfaces.
   //  - `computeV10UpdateAckDigest` mirrors the on-chain
   //    `KnowledgeAssetsLifecycle._executeUpdateCore` ACK-digest packing for
@@ -346,6 +372,9 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'resolveContractDeployBlock',
   // probe-free accessor over the same immutable deploy-block cache — EVM-only.
   'resolveContractDeployBlockNumber',
+  // the same lookup, saying whether it pinned the block or fell back to genesis
+  // (the authority index reader's lower bound) — EVM-only, same rationale.
+  'resolveContractDeployBlockLookup',
   'resolveLogScanHead',
   // companion retry-wrapper for the deploy-block binary search's historical
   // eth_getCode probes — EVM-only, same rationale as resolveKaStorageDeployBlock.

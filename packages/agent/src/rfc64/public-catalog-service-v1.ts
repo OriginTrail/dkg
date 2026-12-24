@@ -143,6 +143,13 @@ import {
   snapshotRfc64PublicCatalogAnnouncementPeersV1,
   snapshotRfc64RemoteCatalogAnnouncementPeersV1,
 } from './catalog-peers-v1.js';
+import {
+  DEFAULT_ANNOUNCED_CURRENT_HEAD_MAX_PULL_ATTEMPTS_V1,
+  DEFAULT_ANNOUNCED_CURRENT_HEAD_RETRY_INTERVAL_MS_V1,
+  Rfc64AnnouncedCurrentHeadLaneV1,
+  exactHeadIdentityV1,
+  type AnnouncedHeadFailureV1,
+} from './announced-current-head-retry-v1.js';
 import { CoalescingRecurringTask } from '../coalescing-recurring-task.js';
 import { everyWithConcurrency, mapWithConcurrency } from '../map-with-concurrency.js';
 
@@ -162,25 +169,6 @@ const MAX_CONCURRENT_PROVIDER_DISCOVERIES_V1 = 4;
  * never an entry the lane has not pulled yet.
  */
 const MAX_ANNOUNCED_CURRENT_HEAD_SCOPES_V1 = 1_024;
-/**
- * Delay armed AFTER a re-pull pass completes, before the next pass may start.
- * Not a period: successive passes for a retained head are separated by the
- * pass duration plus this interval.
- */
-const DEFAULT_ANNOUNCED_CURRENT_HEAD_RETRY_INTERVAL_MS_V1 = 5_000;
-/**
- * Passes that leave an announced head unapplied before the target is dropped.
- * This bounds attempts, not wall-clock time: abandonment takes
- * `maxAttempts x (pass duration + interval)`, and a pass is cheap only when it
- * fails fast. Against unreachable providers discovery alone spans up to
- * ceil(MAX_FAILOVER_PROVIDERS_V1 / MAX_CONCURRENT_PROVIDER_DISCOVERIES_V1)
- * waves of `transportTimeoutMs` (20 s at the defaults), and a discovered but
- * not-found head then awaits the receiver's whole failover chain
- * (`maxProvidersPerHead x maxAttempts` reconciles with exponential backoff).
- * With the defaults that is ~1 min only when every pass fails instantly and
- * several minutes otherwise; size alerting on the abandoned record accordingly.
- */
-const DEFAULT_ANNOUNCED_CURRENT_HEAD_MAX_PULL_ATTEMPTS_V1 = 12;
 
 /**
  * Policy-less seed serving for wallet-namespaced unregistered graphs. The
@@ -226,9 +214,9 @@ export interface Rfc64PublicCatalogServiceOptionsV1 {
    * failed, found no provider head, or applied nothing while the announced
    * version is still ahead of the durable applied head. Only WHEN a fully
    * verified pull is retried changes; verification itself never does.
-   * Defaults: 12 passes, 5 s armed after each pass completes. The budget is a
-   * pass count, not a wall-clock deadline: see
-   * `DEFAULT_ANNOUNCED_CURRENT_HEAD_MAX_PULL_ATTEMPTS_V1`.
+   * Defaults: 12 passes, 5 s before the first re-pull, doubling up to 2 min.
+   * The budget is a pass count, not a wall-clock deadline, and a head that
+   * spends it stays quiet for a while: see `announced-current-head-retry-v1.ts`.
    */
   readonly announcedCurrentHeadRetry?: Rfc64AnnouncedCurrentHeadRetryOptionsV1;
   /**
@@ -319,13 +307,13 @@ export interface Rfc64PublicCatalogServiceNativeOptionsV1 extends Pick<
 export interface Rfc64AnnouncedCurrentHeadRetryOptionsV1 {
   /**
    * Positive integer milliseconds armed after a re-pull pass completes before
-   * the next pass may start (not a fixed period). Default 5000.
+   * the next pass may start (not a fixed period), and the delay before a
+   * head's first re-pull; each later one doubles it. Default 5000.
    */
   readonly intervalMs?: number;
   /**
    * Positive integer re-pull passes before the announced head is dropped. A
-   * pass bound, not a deadline: wall-clock abandonment is
-   * `maxAttempts x (pass duration + intervalMs)`. Default 12.
+   * pass bound, not a deadline. Default 12.
    */
   readonly maxAttempts?: number;
 }
@@ -441,21 +429,6 @@ export interface SynchronizedRfc64CatalogCurrentHeadProvidersV1 {
   readonly providerAttempts: number;
 }
 
-interface AnnouncedCurrentHeadTargetV1 {
-  readonly scope: Readonly<Rfc64PublicCatalogCurrentHeadScopeV1>;
-  readonly remotePeerIds: Set<string>;
-  /** Highest policy-admitted announcement for the scope; drives the applied check. */
-  announcement: Rfc64PublicCatalogHeadAnnouncementV1;
-  /** Completed acceleration passes that left `announcement` unapplied. */
-  attempts: number;
-  /**
-   * A hint has asked for a pull this target has not had yet. Cleared when a
-   * pass takes the target, and NOT set again when the pass retains it: the
-   * timed re-pull is the lane's own business, not work a caller is waiting on.
-   */
-  pullRequested: boolean;
-}
-
 /** One parked per-context-graph acceleration wait; `dirty` closes the lost-wakeup gap. */
 interface AnnouncedCurrentHeadWatchV1 {
   dirty: boolean;
@@ -499,17 +472,9 @@ export class Rfc64PublicCatalogServiceV1 {
     direction: Rfc64CatalogAuthorityDirectionV1,
   ) => Rfc64CatalogAuthorityPolicyV1;
   readonly #localPeerId: string | undefined;
-  readonly #announcedCurrentHeadTargets = new Map<string, AnnouncedCurrentHeadTargetV1>();
-  /**
-   * Targets a running pass has taken out of the map and not yet settled, by
-   * scope key; a key is present only while it holds a target. The pass
-   * empties the map on entry, so without this a target being pulled would be
-   * recorded nowhere until its admission lands at the receiver.
-   */
-  readonly #announcedCurrentHeadInFlight = new Map<string, Set<AnnouncedCurrentHeadTargetV1>>();
+  readonly #announcedCurrentHeadLane: Rfc64AnnouncedCurrentHeadLaneV1;
   readonly #announcedCurrentHeadWatches = new Map<string, Set<AnnouncedCurrentHeadWatchV1>>();
   readonly #announcedCurrentHeadSupervisor: CoalescingRecurringTask | undefined;
-  readonly #announcedCurrentHeadMaxPullAttempts: number;
   readonly #isAnnouncedHeadSatisfied: Rfc64PublicCatalogHeadSatisfactionCheckV1;
   readonly #isAnnouncedHeadKnownSatisfied:
     ((announcement: Rfc64PublicCatalogHeadAnnouncementV1) => boolean) | undefined;
@@ -645,18 +610,20 @@ export class Rfc64PublicCatalogServiceV1 {
           transportTimeoutMs: this.#transportTimeoutMs,
         })),
       );
-    const reconciler: Rfc64PublicCatalogReceiverReconcilerV1 = nativeReconciler === undefined
+    const nativeKnownSatisfied = nativeReconciler?.isHeadKnownSatisfied;
+    const canSatisfyHead = (announcement: Rfc64PublicCatalogHeadAnnouncementV1) =>
+      this.#resolveContextGraphAuthority(announcement.contextGraphId, 'receiving').reconciliationLane === 'catalog-apply';
+    const reconciler = normalizeRfc64PublicCatalogReceiverReconcilerV1(nativeReconciler === undefined
       ? stagingReconciler
       : {
-        isHeadSatisfied: (announcement) => (
-          this.#resolveContextGraphAuthority(
-            announcement.contextGraphId,
-            'receiving',
-          ).reconciliationLane
-            === 'catalog-apply'
-            ? nativeReconciler.isHeadSatisfied(announcement)
-            : Promise.resolve(false)
-        ),
+        isHeadSatisfied: announcement => canSatisfyHead(announcement)
+          ? nativeReconciler.isHeadSatisfied(announcement) : Promise.resolve(false),
+        isHeadDurablySatisfied: announcement => canSatisfyHead(announcement)
+          ? nativeReconciler.isHeadDurablySatisfied(announcement) : Promise.resolve(false),
+        ...(nativeKnownSatisfied === undefined ? {} : {
+          isHeadKnownSatisfied: (announcement: Rfc64PublicCatalogHeadAnnouncementV1) =>
+            canSatisfyHead(announcement) && nativeKnownSatisfied(announcement),
+        }),
         reconcileHead: (remotePeerId, announcement, signal) => {
           const lane = this.#resolveContextGraphAuthority(
             announcement.contextGraphId,
@@ -690,7 +657,7 @@ export class Rfc64PublicCatalogServiceV1 {
               signal,
             );
         },
-      };
+      });
     this.#receiver = new Rfc64PublicCatalogReceiverV1(reconciler, {
       ...options.receiver,
       onTerminalEvent: (event) => {
@@ -701,22 +668,21 @@ export class Rfc64PublicCatalogServiceV1 {
         options.receiver?.onTerminalEvent?.(event);
       },
     });
-    this.#isAnnouncedHeadSatisfied =
-      normalizeRfc64PublicCatalogReceiverReconcilerV1(reconciler).isHeadSatisfied;
-    // Same lane rule as the wrapped `isHeadSatisfied` above: only the
-    // catalog-apply lane can ever report a head satisfied.
-    this.#isAnnouncedHeadKnownSatisfied = nativeReconciler?.isHeadKnownSatisfied === undefined
-      ? undefined
-      : (announcement) => this.#resolveContextGraphAuthority(
-        announcement.contextGraphId,
-        'receiving',
-      ).reconciliationLane === 'catalog-apply'
-        && nativeReconciler.isHeadKnownSatisfied?.(announcement) === true;
+    this.#isAnnouncedHeadSatisfied = reconciler.isHeadDurablySatisfied;
+    this.#isAnnouncedHeadKnownSatisfied = reconciler.isHeadKnownSatisfied;
     this.#onAccelerationFailed = options.onAccelerationFailed;
-    this.#announcedCurrentHeadMaxPullAttempts = rfc64ReceiverPositiveIntV1(
+    const maxPullAttempts = rfc64ReceiverPositiveIntV1(
       options.announcedCurrentHeadRetry?.maxAttempts,
       DEFAULT_ANNOUNCED_CURRENT_HEAD_MAX_PULL_ATTEMPTS_V1,
     );
+    const retryIntervalMs = rfc64ReceiverPositiveIntV1(
+      options.announcedCurrentHeadRetry?.intervalMs,
+      DEFAULT_ANNOUNCED_CURRENT_HEAD_RETRY_INTERVAL_MS_V1,
+    );
+    this.#announcedCurrentHeadLane = new Rfc64AnnouncedCurrentHeadLaneV1({
+      intervalMs: retryIntervalMs, maxAttempts: maxPullAttempts,
+      maxScopes: MAX_ANNOUNCED_CURRENT_HEAD_SCOPES_V1, maxProviders: MAX_FAILOVER_PROVIDERS_V1,
+    });
     this.#announcedCurrentHeadSupervisor = (
       this.#currentHeadDiscoveryTransport === undefined || nativeReconciler === undefined
     )
@@ -728,11 +694,9 @@ export class Rfc64PublicCatalogServiceV1 {
         // follow-up pass), and a retained target has no announcement coming to
         // do that. Now a pass that retains any target returns `rearm`, so the
         // supervisor arms exactly one re-pull deadline once the pass
-        // completes; `idle` clears it.
-        retryIntervalMs: rfc64ReceiverPositiveIntV1(
-          options.announcedCurrentHeadRetry?.intervalMs,
-          DEFAULT_ANNOUNCED_CURRENT_HEAD_RETRY_INTERVAL_MS_V1,
-        ),
+        // completes; `idle` clears it. A pass pulls only the targets that are
+        // due (see `#synchronizeAnnouncedCurrentHeads`).
+        retryIntervalMs,
         runPass: (signal) => this.#synchronizeAnnouncedCurrentHeads(signal),
         onError: () => undefined,
         closingMessage: 'RFC-64 announced current-head synchronization closing',
@@ -833,19 +797,14 @@ export class Rfc64PublicCatalogServiceV1 {
   /** Fence receiver scheduling and drain applied-head callbacks; keep authoring live. */
   async closeReceiverAdmissionAndDrain(): Promise<void> {
     await this.#announcedCurrentHeadSupervisor?.close();
-    this.#announcedCurrentHeadTargets.clear();
-    this.#announcedCurrentHeadInFlight.clear();
+    this.#announcedCurrentHeadLane.clear();
     this.#notifyAnnouncedCurrentHeadProgress();
     await this.#receiver.close();
   }
 
   /** Abort receiver work for a graph while retaining verified served data. */
   deactivateReceiverContextGraph(contextGraphId: string): void {
-    for (const [key, target] of this.#announcedCurrentHeadTargets) {
-      if (target.scope.contextGraphId === contextGraphId) {
-        this.#announcedCurrentHeadTargets.delete(key);
-      }
-    }
+    this.#announcedCurrentHeadLane.forget(contextGraphId);
     this.#notifyAnnouncedCurrentHeadProgress(contextGraphId);
     this.#receiver.cancelContextGraph(contextGraphId);
   }
@@ -1373,7 +1332,7 @@ export class Rfc64PublicCatalogServiceV1 {
   ): Promise<boolean> {
     signal?.throwIfAborted();
     if (this.#closed) return false;
-    const outstanding = this.#outstandingAnnouncedCurrentHeadTargets(contextGraphId);
+    const outstanding = this.#announcedCurrentHeadLane.outstanding(contextGraphId);
     if (outstanding.length === 0) return false;
     // Registered BEFORE the durable reads: progress that lands while they run
     // marks the watch dirty instead of being lost.
@@ -1386,9 +1345,9 @@ export class Rfc64PublicCatalogServiceV1 {
     watches.add(watch);
     try {
       let unsatisfied = false;
-      for (const target of outstanding) {
+      for (const announcement of outstanding) {
         signal?.throwIfAborted();
-        if (!(await this.#isAnnouncedHeadApplied(target.announcement))) {
+        if (!(await this.#isAnnouncedHeadApplied(announcement))) {
           unsatisfied = true;
           break;
         }
@@ -1431,23 +1390,6 @@ export class Rfc64PublicCatalogServiceV1 {
     }
   }
 
-  #outstandingAnnouncedCurrentHeadTargets(
-    contextGraphId: string,
-  ): AnnouncedCurrentHeadTargetV1[] {
-    const outstanding: AnnouncedCurrentHeadTargetV1[] = [];
-    for (const targets of this.#announcedCurrentHeadInFlight.values()) {
-      for (const target of targets) {
-        if (target.scope.contextGraphId === contextGraphId) outstanding.push(target);
-      }
-    }
-    for (const target of this.#announcedCurrentHeadTargets.values()) {
-      if (target.pullRequested && target.scope.contextGraphId === contextGraphId) {
-        outstanding.push(target);
-      }
-    }
-    return outstanding;
-  }
-
   /**
    * Something a parked per-context-graph wait depends on moved for this graph
    * (every graph when omitted): a pull settled, a target was dropped, or one of
@@ -1472,7 +1414,7 @@ export class Rfc64PublicCatalogServiceV1 {
       acceptedPolicies: this.#policies.size,
       receiver: this.#receiver.stats(),
       nativeReceiver: this.#readNativeResourceStats(),
-      announcedCurrentHeadPendingScopes: this.#announcedCurrentHeadTargets.size,
+      announcedCurrentHeadPendingScopes: this.#announcedCurrentHeadLane.size,
       announcedCurrentHeadRetryArmed: this.#announcedCurrentHeadSupervisor?.scheduled === true,
       announcedHeadsAlreadySatisfied: this.#announcedHeadsAlreadySatisfied,
     });
@@ -1498,8 +1440,11 @@ export class Rfc64PublicCatalogServiceV1 {
    *   decision the receiver task makes, so an unapplied, newer, or
    *   equal-version conflicting head always takes the full path;
    * - a pending receiver task for the exact head would gain a provider or a
-   *   fresh hint, and a pending or in-flight pull for the scope would gain a
-   *   provider or an earlier re-pull, so either keeps the full path;
+   *   fresh hint, and a pull a hint asked for or one in flight would gain a
+   *   provider, so either keeps the full path;
+   * - a target retained for its timed re-pull that this head supersedes, or
+   *   that names this very head, is satisfied too: it is dropped here, as its
+   *   re-pull would have found;
    * - a closing service or closed receiver keeps the full path, which reports
    *   the hint closed.
    */
@@ -1509,27 +1454,24 @@ export class Rfc64PublicCatalogServiceV1 {
     const isKnownSatisfied = this.#isAnnouncedHeadKnownSatisfied;
     if (isKnownSatisfied === undefined || this.#closed) return false;
     if (!this.#receiver.hasNoPendingTaskForHead(announcement)) return false;
-    if (this.#hasAnnouncedCurrentHeadTarget(announcement)) return false;
+    let satisfied: boolean;
     try {
-      return isKnownSatisfied(announcement);
-    } catch {
-      return false;
-    }
-  }
-
-  /** A pull for this scope is waiting in the map or running in a pass. */
-  #hasAnnouncedCurrentHeadTarget(
-    announcement: Rfc64PublicCatalogHeadAnnouncementV1,
-  ): boolean {
-    const key = announcedCurrentHeadScopeKeyV1(announcement);
-    return this.#announcedCurrentHeadTargets.has(key)
-      || this.#announcedCurrentHeadInFlight.has(key);
+      satisfied = this.#announcedCurrentHeadLane.settleSatisfied(announcement, () => isKnownSatisfied(announcement));
+    } catch { return false; }
+    if (satisfied) this.#notifyAnnouncedCurrentHeadProgress(announcement.contextGraphId);
+    return satisfied;
   }
 
   /**
    * Turn a policy-admitted availability hint into a bounded pull request. The
    * announcement itself never gains priority: only discovery's exact-fetch and
    * signature/scope checks may schedule the verified-current-head lane.
+   *
+   * Peers repeat their hints on each connect and scoped replay. A hint asks
+   * for a pull now only when it brings a newer head or a provider the lane
+   * has not tried; a repeat leaves a retained target to its re-pull delay, and
+   * a head whose budget ran out stays quiet for a while from the providers
+   * the lane tried.
    */
   #requestAnnouncedCurrentHeadSynchronization(
     announcement: Rfc64PublicCatalogHeadAnnouncementV1,
@@ -1537,69 +1479,24 @@ export class Rfc64PublicCatalogServiceV1 {
   ): void {
     const supervisor = this.#announcedCurrentHeadSupervisor;
     if (supervisor === undefined || supervisor.closed || this.#closed) return;
-    const key = announcedCurrentHeadScopeKeyV1(announcement);
-    let target = this.#announcedCurrentHeadTargets.get(key);
-    if (target === undefined) {
-      if (this.#announcedCurrentHeadTargets.size >= MAX_ANNOUNCED_CURRENT_HEAD_SCOPES_V1) {
-        return;
-      }
-      target = {
-        scope: Object.freeze({
-          networkId: announcement.networkId,
-          contextGraphId: announcement.contextGraphId,
-          subGraphName: announcement.subGraphName,
-          authorAddress: announcement.authorAddress,
-          catalogEra: announcement.catalogEra,
-        }),
-        remotePeerIds: new Set<string>(),
-        announcement,
-        attempts: 0,
-        pullRequested: true,
-      };
-      this.#announcedCurrentHeadTargets.set(key, target);
-    } else if (
-      compareCatalogVersionsV1(announcement.catalogVersion, target.announcement.catalogVersion)
-        > 0
-    ) {
-      // A strictly newer head is new work: it earns a fresh bounded budget.
-      target.announcement = announcement;
-      target.attempts = 0;
-    }
-    if (target.remotePeerIds.size < MAX_FAILOVER_PROVIDERS_V1) {
-      target.remotePeerIds.add(remotePeerId);
-    }
-    // Also for a target retained from an earlier pass: this hint coalesces a
-    // pass that pulls it now, so a caller waiting on this graph waits for it.
-    target.pullRequested = true;
-    supervisor.request();
+    if (this.#announcedCurrentHeadLane.request(announcement, remotePeerId)) supervisor.request();
   }
 
   /**
    * One globally bounded pass; requests arriving during it coalesce into the
    * next pass. A target whose pull threw, found no provider head, or applied
    * nothing that satisfies the announced head is retained for one bounded
-   * re-pull (`rearm`) and dropped, observably, after the attempt budget or
-   * when retaining it would breach the scope cap. No step after the pull may
-   * throw: `mapWithConcurrency` settles on its first rejection while its other
-   * workers run on unsupervised, so one target's bad read would report the
-   * pass complete early, swallow the rejection, and hide its siblings' fates.
+   * re-pull (`rearm`), due after a delay that doubles with each such pass,
+   * and dropped, observably, after the attempt budget or when retaining it
+   * would breach the scope cap. A pass leaves a target that is not due in the
+   * map and keeps the lane armed for it. The lane owns the lifetime of the whole pass.
    */
   async #synchronizeAnnouncedCurrentHeads(signal: AbortSignal): Promise<'rearm' | 'idle'> {
-    const targets = [...this.#announcedCurrentHeadTargets.entries()];
-    this.#announcedCurrentHeadTargets.clear();
-    // Same synchronous block as the clear, so a target is never recorded
-    // nowhere: a per-context-graph wait finds it here until its worker settles.
-    for (const [key, target] of targets) {
-      target.pullRequested = false;
-      const inFlight = this.#announcedCurrentHeadInFlight.get(key);
-      if (inFlight === undefined) this.#announcedCurrentHeadInFlight.set(key, new Set([target]));
-      else inFlight.add(target);
-    }
-    let retained = false;
-    await mapWithConcurrency(
-      targets,
-      MAX_CONCURRENT_PROVIDER_DISCOVERIES_V1,
-      this.#settlingAnnouncedCurrentHeadTarget(async ([key, target]) => {
+    const next = await this.#announcedCurrentHeadLane.runPass({
+      concurrency: MAX_CONCURRENT_PROVIDER_DISCOVERIES_V1,
+      progress: id => this.#notifyAnnouncedCurrentHeadProgress(id),
+      failure: (target, abandoned, error) => this.#observeAccelerationFailure(target, abandoned, error),
+      pull: async target => {
         const { scope, remotePeerIds } = target;
         if (signal.aborted || remotePeerIds.size === 0) return;
         let error: unknown = null;
@@ -1618,53 +1515,12 @@ export class Rfc64PublicCatalogServiceV1 {
         if (await this.#isAnnouncedHeadApplied(target.announcement)) return;
         const retryability = this.#announcedHeadRetryability(scope);
         if (retryability === 'inactive') return;
-        target.attempts += 1;
-        if (retryability !== 'retryable') {
-          this.#observeAccelerationFailure(target, true, retryability.error);
-          return;
-        }
-        if (target.attempts >= this.#announcedCurrentHeadMaxPullAttempts) {
-          this.#observeAccelerationFailure(target, true, error);
-          return;
-        }
-        if (!this.#retainAnnouncedCurrentHeadTarget(key, target)) {
-          this.#observeAccelerationFailure(
-            target,
-            true,
-            announcedCurrentHeadRetainCapacityErrorV1(error),
-          );
-          return;
-        }
-        this.#observeAccelerationFailure(target, false, error);
-        retained = true;
-      }),
-    ).finally(() => {
-      // No step of a worker may throw, but a target stranded in flight would
-      // park its graph's replay pass for good, so the pass never leaves one.
-      for (const [, target] of targets) this.#settleAnnouncedCurrentHeadTarget(target);
+        return retryability === 'retryable'
+          ? { retryable: true, error }
+          : { retryable: false, error: retryability.error };
+      },
     });
-    return retained && !this.#closed ? 'rearm' : 'idle';
-  }
-
-  /** A pass worker whose target leaves the in-flight set however the worker ends. */
-  #settlingAnnouncedCurrentHeadTarget(
-    worker: (entry: [string, AnnouncedCurrentHeadTargetV1]) => Promise<void>,
-  ): (entry: [string, AnnouncedCurrentHeadTargetV1]) => Promise<void> {
-    return async (entry) => {
-      try {
-        await worker(entry);
-      } finally {
-        this.#settleAnnouncedCurrentHeadTarget(entry[1]);
-      }
-    };
-  }
-
-  #settleAnnouncedCurrentHeadTarget(target: AnnouncedCurrentHeadTargetV1): void {
-    const key = announcedCurrentHeadScopeKeyV1(target.scope);
-    const inFlight = this.#announcedCurrentHeadInFlight.get(key);
-    if (inFlight?.delete(target) !== true) return;
-    if (inFlight.size === 0) this.#announcedCurrentHeadInFlight.delete(key);
-    this.#notifyAnnouncedCurrentHeadProgress(target.scope.contextGraphId);
+    return this.#closed ? 'idle' : next;
   }
 
   /** Applied-head truth for the retry decision; a failing read is "not applied". */
@@ -1698,62 +1554,8 @@ export class Rfc64PublicCatalogServiceV1 {
     }
   }
 
-  /**
-   * Re-insert a target the pass left unapplied. It merges into any fresher
-   * hint that arrived during the pass; otherwise it must fit under
-   * `MAX_ANNOUNCED_CURRENT_HEAD_SCOPES_V1`, which admission enforced only
-   * against the map this pass cleared on entry, so fresh hints may have
-   * refilled it meanwhile. Retained work is older than any fresh hint: when
-   * the map is full the most-attempted retained entry yields (dropped
-   * observably), and an entry the lane has not pulled yet never does. Returns
-   * false when this target is the one that yields.
-   */
-  #retainAnnouncedCurrentHeadTarget(key: string, target: AnnouncedCurrentHeadTargetV1): boolean {
-    const targets = this.#announcedCurrentHeadTargets;
-    const current = targets.get(key);
-    if (current !== undefined) {
-      for (const remotePeerId of target.remotePeerIds) {
-        if (current.remotePeerIds.size >= MAX_FAILOVER_PROVIDERS_V1) break;
-        current.remotePeerIds.add(remotePeerId);
-      }
-      const order = compareCatalogVersionsV1(
-        current.announcement.catalogVersion,
-        target.announcement.catalogVersion,
-      );
-      if (order < 0) {
-        current.announcement = target.announcement;
-        current.attempts = target.attempts;
-      } else if (order === 0) {
-        current.attempts = Math.max(current.attempts, target.attempts);
-      }
-      return true;
-    }
-    if (targets.size >= MAX_ANNOUNCED_CURRENT_HEAD_SCOPES_V1) {
-      // `attempts` is 0 exactly for an entry never pulled, and this target has
-      // at least one, so a fresh hint can never be selected here.
-      let victim: [string, AnnouncedCurrentHeadTargetV1] | undefined;
-      let victimAttempts = target.attempts;
-      for (const entry of targets) {
-        if (entry[1].attempts > victimAttempts) {
-          victim = entry;
-          victimAttempts = entry[1].attempts;
-        }
-      }
-      if (victim === undefined) return false;
-      targets.delete(victim[0]);
-      this.#notifyAnnouncedCurrentHeadProgress(victim[1].scope.contextGraphId);
-      this.#observeAccelerationFailure(
-        victim[1],
-        true,
-        announcedCurrentHeadRetainCapacityErrorV1(null),
-      );
-    }
-    targets.set(key, target);
-    return true;
-  }
-
   #observeAccelerationFailure(
-    target: AnnouncedCurrentHeadTargetV1,
+    target: AnnouncedHeadFailureV1,
     abandoned: boolean,
     error: unknown,
   ): void {
@@ -1766,7 +1568,7 @@ export class Rfc64PublicCatalogServiceV1 {
         announcedCatalogVersion: target.announcement.catalogVersion,
         catalogHeadObjectDigest: target.announcement.catalogHeadObjectDigest,
         attempt: target.attempts,
-        maxAttempts: this.#announcedCurrentHeadMaxPullAttempts,
+        maxAttempts: this.#announcedCurrentHeadLane.maxAttempts,
         abandoned,
         error,
       }));
@@ -1953,49 +1755,6 @@ export class Rfc64PublicCatalogServiceV1 {
       throw new Error('RFC-64 public catalog service is not started');
     }
   }
-}
-
-function exactHeadIdentityV1(
-  announcement: Readonly<Rfc64PublicCatalogHeadAnnouncementV1>,
-): string {
-  return [
-    announcement.networkId,
-    announcement.contextGraphId,
-    announcement.subGraphName ?? '',
-    announcement.authorAddress,
-    announcement.catalogEra,
-    announcement.catalogVersion,
-    announcement.policyDigest,
-    announcement.catalogHeadObjectDigest,
-    announcement.signatureVariantDigest,
-  ].join('\n');
-}
-
-/** A retained re-pull target dropped so the announced-scope map stays under its cap. */
-function announcedCurrentHeadRetainCapacityErrorV1(cause: unknown): Error {
-  return new Error(
-    'RFC-64 announced current-head re-pull dropped: retained-scope capacity exhausted',
-    cause === null ? {} : { cause },
-  );
-}
-
-/** Numeric order of two validated decimal catalog versions. */
-function compareCatalogVersionsV1(left: string, right: string): -1 | 0 | 1 {
-  const l = BigInt(left);
-  const r = BigInt(right);
-  return l < r ? -1 : l > r ? 1 : 0;
-}
-
-function announcedCurrentHeadScopeKeyV1(
-  scope: Readonly<Rfc64PublicCatalogCurrentHeadScopeV1>,
-): string {
-  return [
-    scope.networkId,
-    scope.contextGraphId,
-    scope.subGraphName ?? '',
-    scope.authorAddress,
-    scope.catalogEra,
-  ].join('\n');
 }
 
 function assertSupportedCatalogFanout(

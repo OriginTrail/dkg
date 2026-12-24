@@ -90,6 +90,8 @@ export type ChainEventLogEventScanIdentity =
  */
 export interface ChainEventLogEventScanLease {
   readonly throughBlockNumber: number;
+  /** How far that is below the last head the log saw. For log lines only. */
+  readonly blocksBehindHead?: number;
   holds(): Promise<boolean>;
 }
 

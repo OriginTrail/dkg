@@ -2,28 +2,82 @@
 
 import { ethers } from 'ethers';
 import {
+  CurrentFinalizedEvmCallErrorV1,
   createStrictCurrentFinalizedEvmSnapshotScopeV1,
   isFinalizedChainAdmissionContention,
+  isTransientRpcTransportFailureWithoutTransaction,
   numericChainIdOf,
   resolveRpcUrls,
 } from '@origintrail-official/dkg-chain';
 import {
   assertCanonicalChainId, assertCanonicalEvmAddress,
 } from '@origintrail-official/dkg-core';
+import { isStoreOperationTimeoutError, isStoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from './dkg-agent.js';
 import { finalizedContextGraphSnapshotMismatchV1 } from './internal/context-graph-authority/finalized-context-graph-binding.js';
+import { isRfc64AuthorityRpcCircuitOpenErrorV1 } from './rfc64/authority-rpc-circuit-breaker-v1.js';
 import { proveRegisteredPrivateEmptyVmV1 } from './rfc64/registered-private-empty-vm-proof-v1.js';
 
+/**
+ * An attempt that proved nothing grants nothing, and says only when it is worth
+ * making again. The proof below still needs every condition on every attempt.
+ *
+ * - `soon`: the cause passes in moments; the caller may ask again within
+ *   its own deadline.
+ * - `never`: nothing a later attempt can see changes the answer.
+ * - `later`: a later settlement may answer differently.
+ *
+ * `stage` says where the attempt ended, for the settlement's log line.
+ */
 export type RegisteredPrivateEmptyVmAttemptV1 =
-  | { readonly proven: false; readonly retryable?: boolean }
+  | {
+      readonly proven: false;
+      readonly retry: 'soon' | 'later' | 'never';
+      readonly stage?: string;
+    }
   | { readonly proven: true; readonly metadataRevision: string; readonly onChainId: bigint };
 
-export const UNPROVEN_PRIVATE_EMPTY_VM = { proven: false } as const;
-export const RETRYABLE_PRIVATE_EMPTY_VM = { proven: false, retryable: true } as const;
+export const UNPROVEN_PRIVATE_EMPTY_VM = { proven: false, retry: 'later' } as const;
+export const RETRYABLE_PRIVATE_EMPTY_VM = { proven: false, retry: 'soon' } as const;
+
+const unproven = (stage: string, retry: 'soon' | 'later' | 'never' = 'later'): RegisteredPrivateEmptyVmAttemptV1 => {
+  tracePrivateEmptyVm(stage);
+  return { proven: false, stage, retry };
+};
+
+/** Finalized-read failures that say the endpoints could not answer, not what the chain holds. */
+const TRANSIENT_FINALIZED_READ_CODES = new Set<CurrentFinalizedEvmCallErrorV1['code']>([
+  'finalized-state-unavailable', 'rpc-unavailable', 'rpc-timeout',
+]);
+
+/**
+ * A failure that says nothing about the graph: the store was busy, the node's
+ * own request budget or admission refused the read, every endpoint failed, or the
+ * attempt's own timeout passed. Callers wrap these, so the chain of causes is
+ * walked. An `Error` with a matching code alone is not enough for the finalized
+ * lane's contention, which only its own module can recognize.
+ */
+function isTransientAttemptFailure(error: unknown): boolean {
+  if (isFinalizedChainAdmissionContention(error)) return true;
+  for (let cause = error, depth = 0; cause !== undefined && cause !== null && depth < 8; depth += 1) {
+    if (
+      isStoreSchedulerBusyError(cause)
+      || isStoreOperationTimeoutError(cause)
+      || isTransientRpcTransportFailureWithoutTransaction(cause)
+      || isRfc64AuthorityRpcCircuitOpenErrorV1(cause)
+      || (cause instanceof CurrentFinalizedEvmCallErrorV1 && TRANSIENT_FINALIZED_READ_CODES.has(cause.code))
+      || (cause as { name?: unknown }).name === 'TimeoutError'
+    ) return true;
+    cause = (cause as { cause?: unknown }).cause;
+  }
+  return false;
+}
 
 /** Read only the agent's protected bindings through its owning mixin method. */
 export interface PrivateEmptyVmAgentBindingsV1 {
   isSubscribed(): boolean;
+  /** This node holds the curator's approval of the caller, by its own record. */
+  holdsLocalApproval(): boolean;
   readMetadataRevision(): string;
   readChainConfig(): {
     rpcUrl?: string;
@@ -53,46 +107,46 @@ export async function attemptRegisteredPrivateEmptyVmV1(
   try {
     if (signal?.aborted) return UNPROVEN_PRIVATE_EMPTY_VM;
     const caller = callerAgentAddress.toLowerCase();
-    if (!ethers.isAddress(caller) || !bindings.isSubscribed()) {
-      tracePrivateEmptyVm('not-subscribed'); return UNPROVEN_PRIVATE_EMPTY_VM;
-    }
+    if (!ethers.isAddress(caller) || !bindings.isSubscribed()) return unproven('not-subscribed', 'never');
     const metadataRevision = bindings.readMetadataRevision();
     const confirmedBefore = await agent.hasConfirmedMetaState(contextGraphId, { signal }).catch(() => false);
-    if (!confirmedBefore) {
-      tracePrivateEmptyVm('metadata-not-yet-confirmed'); return RETRYABLE_PRIVATE_EMPTY_VM;
-    }
-    const privateBefore = await agent.isPrivateContextGraph(contextGraphId).catch(() => false);
-    if (!privateBefore) { tracePrivateEmptyVm('not-private'); return UNPROVEN_PRIVATE_EMPTY_VM; }
+    if (!confirmedBefore) return unproven('metadata-not-yet-confirmed', 'soon');
+    const privateBefore = await agent.isPrivateContextGraph(contextGraphId).catch(() => undefined);
+    if (privateBefore === undefined) return unproven('private-policy-unavailable', 'soon');
+    if (!privateBefore) return unproven('not-private', 'never');
     if (bindings.readMetadataRevision() !== metadataRevision) {
-      tracePrivateEmptyVm('metadata-not-stable-before-proof'); return RETRYABLE_PRIVATE_EMPTY_VM;
+      return unproven('metadata-not-stable-before-proof', 'soon');
     }
     const before = await agent.resolveContextGraphSubscriptionBootstrapAuthority(contextGraphId, {
       callerAgentAddress: caller, allowSubscriptionFallback: false, signal,
     });
-    if (before.outcome === 'unavailable') {
-      tracePrivateEmptyVm('authority-unavailable-before-proof'); return RETRYABLE_PRIVATE_EMPTY_VM;
-    }
+    if (before.outcome === 'unavailable') return unproven('authority-unavailable-before-proof', 'soon');
     if (before.outcome !== 'allowed' || before.source !== 'registered-chain'
       || before.onChainId === undefined || before.registration === 'unregistered') {
-      tracePrivateEmptyVm('authority-not-registered-allowed'); return UNPROVEN_PRIVATE_EMPTY_VM;
+      // Without the curator's approval this answer is the caller's. With it, the
+      // approval can have reached this node before the chain's roster reached its
+      // index, and only asking again tells the two apart. A graph that is not
+      // registered may stay so, so that answer waits for the later attempts.
+      if (!bindings.holdsLocalApproval()) return unproven('authority-not-registered-allowed', 'never');
+      return unproven('authority-not-registered-allowed', before.registration === 'unregistered' ? undefined : 'soon');
     }
     const chainConfig = bindings.readChainConfig();
     if (chainConfig === undefined || !bindings.hasAuthorityReader()) {
-      tracePrivateEmptyVm('chain-capability-absent'); return UNPROVEN_PRIVATE_EMPTY_VM;
+      return unproven('chain-capability-absent', 'never');
     }
     const endpoints = resolveRpcUrls(chainConfig.rpcUrl ?? '', chainConfig.rpcUrls);
-    if (endpoints.length === 0) { tracePrivateEmptyVm('rpc-endpoints-absent'); return UNPROVEN_PRIVATE_EMPTY_VM; }
+    if (endpoints.length === 0) return unproven('rpc-endpoints-absent', 'never');
     // The adapter's own reading of a configured chain: a decimal id behind any
     // namespace. The network files name theirs `base:8453`, `gnosis:100`, and
     // so on; only a local chain is `evm:31337`.
     const configuredChainId = numericChainIdOf(chainConfig.chainId);
     if ((chainConfig.chainId !== undefined && configuredChainId === undefined)
       || !ethers.isAddress(chainConfig.hubAddress)) {
-      tracePrivateEmptyVm('chain-binding-absent'); return UNPROVEN_PRIVATE_EMPTY_VM;
+      return unproven('chain-binding-absent', 'never');
     }
     const adapterChainId = await bindings.readAdapterEvmChainId();
     if (configuredChainId !== undefined && configuredChainId !== adapterChainId) {
-      tracePrivateEmptyVm('chain-binding-mismatch'); return UNPROVEN_PRIVATE_EMPTY_VM;
+      return unproven('chain-binding-mismatch', 'never');
     }
     const chainId = adapterChainId.toString();
     // Normalize external bindings once. The registry supplies the graph name;
@@ -101,10 +155,11 @@ export async function attemptRegisteredPrivateEmptyVmV1(
     assertCanonicalChainId(chainId);
     assertCanonicalEvmAddress(caller);
     assertCanonicalEvmAddress(hubAddress);
+    const indexAbsent = () => unproven(
+      'indexed-private-authority-absent', bindings.holdsLocalApproval() ? 'soon' : undefined,
+    );
     const registered = await agent.readRfc64RegisteredAuthoritySnapshotV1(contextGraphId, signal);
-    if (registered === null || registered.expectedOnChainId !== before.onChainId) {
-      tracePrivateEmptyVm('indexed-private-authority-absent'); return UNPROVEN_PRIVATE_EMPTY_VM;
-    }
+    if (registered === null || registered.expectedOnChainId !== before.onChainId) return indexAbsent();
     const indexed = registered.snapshot;
     if (indexed.chainId !== chainId
       || indexed.accessPolicy !== 1
@@ -112,10 +167,10 @@ export async function attemptRegisteredPrivateEmptyVmV1(
         onChainId: registered.expectedOnChainId,
         nameHash: registered.expectedNameHash,
       }) !== undefined) {
-      tracePrivateEmptyVm('indexed-private-authority-absent'); return UNPROVEN_PRIVATE_EMPTY_VM;
+      return indexAbsent();
     }
     const depth = bindings.readResolvedFinalityConfirmations();
-    const proven = await proveRegisteredPrivateEmptyVmV1({
+    const proof = await proveRegisteredPrivateEmptyVmV1({
       contextGraphId,
       onChainContextGraphId: indexed.contextGraphId,
       callerAgentAddress: caller,
@@ -129,11 +184,11 @@ export async function attemptRegisteredPrivateEmptyVmV1(
       }),
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(45_000)]) : AbortSignal.timeout(45_000),
     });
-    if (!proven) { tracePrivateEmptyVm('finalized-zero-proof-false'); return UNPROVEN_PRIVATE_EMPTY_VM; }
+    if (proof === 'not-empty') return unproven('finalized-not-empty', 'never');
+    if (proof !== 'proven') return unproven('finalized-zero-proof-false');
     return { proven: true, metadataRevision, onChainId: before.onChainId };
   } catch (error) {
-    tracePrivateEmptyVm(`proof-error:${error instanceof Error ? error.name : 'unknown'}`);
-    return signal?.aborted || !isFinalizedChainAdmissionContention(error)
-      ? UNPROVEN_PRIVATE_EMPTY_VM : RETRYABLE_PRIVATE_EMPTY_VM;
+    const stage = `proof-error:${error instanceof Error ? error.name : 'unknown'}`;
+    return unproven(stage, !signal?.aborted && isTransientAttemptFailure(error) ? 'soon' : undefined);
   }
 }

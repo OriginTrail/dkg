@@ -10,12 +10,14 @@ import {
   createTripleStore,
   getExternalStorePrioritySchedulerSnapshot,
   isSparqlHttpResponseError,
+  supportsAtomicSparqlModify,
   tryReplaceGraphAtomically,
   tryReplaceSubjectAtomically,
   type Quad,
   type SparqlHttpResponseErrorLike,
   type SparqlHttpSlowQueryEvent,
 } from '../src/index.js';
+import { SparqlTermValidationError } from '@origintrail-official/dkg-core';
 import { observeInvalidSparqlTerms } from './helpers/invalid-sparql-term-observer.js';
 
 let server: Server;
@@ -209,7 +211,7 @@ describe('SparqlHttpStore (test server)', () => {
       });
       const result = await prefixedStore.query(sparql);
       expect(result.type).toBe('quads');
-      expect(accept).toBe('application/n-quads, text/n-quads');
+      expect(accept).toBe('application/n-quads, text/n-quads, text/x-nquads');
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -2249,6 +2251,77 @@ describe('SparqlHttpStore (test server)', () => {
   });
 });
 
+describe('SparqlHttpStore managed compact SELECT transport', () => {
+  it('streams TSV for managed SELECT, keeps ASK on JSON, and preserves JSON fallback', async () => {
+    const originalFetch = globalThis.fetch;
+    const accepts: string[] = [];
+    let selectCalls = 0;
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const accept = ((init?.headers ?? {}) as Record<string, string>).Accept ?? '';
+      accepts.push(accept);
+      if (accept === 'text/tab-separated-values') {
+        selectCalls += 1;
+        if (selectCalls === 1) {
+          return new Response('?v\n<urn:v>\n', {
+            status: 200,
+            headers: { 'Content-Type': 'text/tab-separated-values; charset=utf-8' },
+          });
+        }
+        return new Response(
+          '{"head":{"vars":["v"]},"results":{"bindings":[{"v":{"type":"uri","value":"urn:fallback"}}]}}',
+          { status: 200, headers: { 'Content-Type': 'application/sparql-results+json' } },
+        );
+      }
+      return new Response('{"head":{},"boolean":true}', {
+        status: 200,
+        headers: { 'Content-Type': 'application/sparql-results+json' },
+      });
+    }) as typeof fetch;
+    const managed = createManagedOxigraphSparqlStoreV1({
+      queryEndpoint: 'http://127.0.0.1:7878/query',
+    });
+    try {
+      await expect(managed.query('SELECT ?v WHERE { ?s ?p ?v }')).resolves.toEqual({
+        type: 'bindings', variables: ['v'], bindings: [{ v: 'urn:v' }],
+      });
+      await expect(managed.query('ASK { ?s ?p ?o }')).resolves.toEqual({
+        type: 'boolean', value: true,
+      });
+      await expect(managed.query('SELECT ?v WHERE { ?s ?p ?v }')).resolves.toEqual({
+        type: 'bindings', variables: ['v'], bindings: [{ v: 'urn:fallback' }],
+      });
+      expect(accepts).toEqual([
+        'text/tab-separated-values',
+        'application/sparql-results+json',
+        'text/tab-separated-values',
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await managed.close();
+    }
+  });
+
+  it('leaves generic SPARQL endpoints on JSON', async () => {
+    const originalFetch = globalThis.fetch;
+    let accept = '';
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      accept = ((init?.headers ?? {}) as Record<string, string>).Accept ?? '';
+      return new Response('{"head":{"vars":[]},"results":{"bindings":[]}}', {
+        status: 200,
+        headers: { 'Content-Type': 'application/sparql-results+json' },
+      });
+    }) as typeof fetch;
+    const generic = new SparqlHttpStore({ queryEndpoint: 'http://generic.test/query' });
+    try {
+      await generic.query('SELECT * WHERE { ?s ?p ?o }');
+      expect(accept).toBe('application/sparql-results+json');
+    } finally {
+      globalThis.fetch = originalFetch;
+      await generic.close();
+    }
+  });
+});
+
 describe('SparqlHttpStore RDF term formatting', () => {
   /** Run `work` against a fetch stub and return every request body, in order. */
   async function captureSparql(work: (store: SparqlHttpStore) => Promise<unknown>): Promise<string[]> {
@@ -2331,23 +2404,22 @@ describe('SparqlHttpStore RDF term formatting', () => {
     }
   });
 
-  it('logs and counts a malformed IRI instead of silently stripping it', async () => {
+  it('refuses a malformed IRI before sending anything, and logs and counts it', async () => {
     const observed = observeInvalidSparqlTerms();
     try {
-      const bodies = await captureSparql((store) => store.insert([
-        { subject: 'http://ex.org/s', predicate: 'http://ex.org/p', object: '"v"', graph: 'http://ex.org/g^x' },
-      ]));
-      // Observe mode: the pre-validation (stripped) update is still sent.
-      expect(bodies).toEqual([
-        'INSERT DATA {\n  GRAPH <http://ex.org/gx> {\n    <http://ex.org/s> <http://ex.org/p> "v" .\n  }\n}',
-      ]);
+      const bodies = await captureSparql(async (store) => {
+        await expect(store.insert([
+          { subject: 'http://ex.org/s', predicate: 'http://ex.org/p', object: '"v"', graph: 'http://ex.org/g^x' },
+        ])).rejects.toThrow(SparqlTermValidationError);
+      });
+      expect(bodies).toEqual([]);
       expect(observed.counted).toEqual([{
         value: 1,
         adapter: 'sparql-http',
         operation: 'insert',
         position: 'graph',
         kind: 'iri',
-        enforcement: 'observe',
+        enforcement: 'reject',
       }]);
       expect(observed.warnings).toEqual([
         expect.stringContaining('sparql-http.insert: invalid iri in SPARQL graph position (17 chars, fingerprint '),
@@ -2358,47 +2430,40 @@ describe('SparqlHttpStore RDF term formatting', () => {
     }
   });
 
-  it('logs a blank-node pattern object, which a DELETE template cannot hold', async () => {
+  it('refuses a blank-node pattern object, which a DELETE template cannot hold', async () => {
     const observed = observeInvalidSparqlTerms();
     try {
-      const bodies = await captureSparql((store) => store.deleteByPatternWithoutCount({
-        graph: 'http://ex.org/g',
-        object: '_:b0',
-      }));
-      expect(bodies).toEqual([
-        'DELETE { GRAPH <http://ex.org/g> { ?s ?p _:b0 } } WHERE { GRAPH <http://ex.org/g> { ?s ?p _:b0 } }',
-      ]);
+      const bodies = await captureSparql(async (store) => {
+        await expect(store.deleteByPatternWithoutCount({ graph: 'http://ex.org/g', object: '_:b0' }))
+          .rejects.toThrow(SparqlTermValidationError);
+      });
+      expect(bodies).toEqual([]);
       expect(observed.counted).toEqual([expect.objectContaining({
         operation: 'deleteByPattern',
         position: 'object',
         kind: 'blank-node',
+        enforcement: 'reject',
       })]);
     } finally {
       observed.restore();
     }
   });
 
-  it('counts a subject prefix no IRI can start with and sends it as before', async () => {
+  it('refuses a subject prefix no IRI can start with, sending only the count query', async () => {
     const observed = observeInvalidSparqlTerms();
     try {
       const bodies = await captureSparql(async (store) => {
-        await store.deleteBySubjectPrefix('http://ex.org/g', 'urn:a\r\nb');
-        await store.deleteBySubjectPrefix('http://ex.org/g', 'urn:"q"');
+        await expect(store.deleteBySubjectPrefix('http://ex.org/g', 'urn:a\r\nb')).rejects.toThrow(SparqlTermValidationError);
+        await expect(store.deleteBySubjectPrefix('http://ex.org/g', 'urn:"q"')).rejects.toThrow(SparqlTermValidationError);
       });
-      // The line break stays raw, so a real endpoint still rejects the update
-      // rather than reporting that nothing matched.
-      expect(bodies[1]).toBe(
-        'DELETE { GRAPH <http://ex.org/g> { ?s ?p ?o } } '
-          + 'WHERE { GRAPH <http://ex.org/g> { ?s ?p ?o . FILTER(STRSTARTS(STR(?s), "urn:a\r\nb")) } }',
-      );
-      expect(bodies[4]).toContain('FILTER(STRSTARTS(STR(?s), "urn:\\"q\\""))');
+      expect(bodies).toEqual(Array(2).fill('SELECT (COUNT(*) AS ?c) WHERE { GRAPH <http://ex.org/g> { ?s ?p ?o } }'));
       expect(observed.counted).toEqual(Array(2).fill({
         value: 1,
         adapter: 'sparql-http',
         operation: 'deleteBySubjectPrefix',
         position: 'subject-prefix',
         kind: 'iri',
-        enforcement: 'observe',
+        enforcement: 'reject',
       }));
     } finally {
       observed.restore();
@@ -2411,19 +2476,19 @@ describe('SparqlHttpStore RDF term formatting', () => {
       await captureSparql(async (store) => {
         await store.hasGraph('http://g{x}');
         await store.countQuads('http://g{x}');
-        await store.deleteBySubjectPrefix('http://g{x}', 'urn:ok/');
-        await store.dropGraph('http://g{x}');
+        await expect(store.deleteBySubjectPrefix('http://g{x}', 'urn:ok/')).rejects.toThrow(SparqlTermValidationError);
+        await expect(store.dropGraph('http://g{x}')).rejects.toThrow(SparqlTermValidationError);
       });
-      const graphPoint = (operation: string) => ({
-        value: 1, adapter: 'sparql-http', operation, position: 'graph', kind: 'iri', enforcement: 'observe',
+      // Queries keep observe mode; every update refuses the term.
+      const graphPoint = (operation: string, enforcement: string) => ({
+        value: 1, adapter: 'sparql-http', operation, position: 'graph', kind: 'iri', enforcement,
       });
       expect(observed.counted).toEqual([
-        graphPoint('hasGraph'),
-        graphPoint('countQuads'),
-        graphPoint('countQuads'),
-        graphPoint('deleteBySubjectPrefix'),
-        graphPoint('countQuads'),
-        graphPoint('dropGraph'),
+        graphPoint('hasGraph', 'observe'),
+        graphPoint('countQuads', 'observe'),
+        graphPoint('countQuads', 'observe'),
+        graphPoint('deleteBySubjectPrefix', 'reject'),
+        graphPoint('dropGraph', 'reject'),
       ]);
     } finally {
       observed.restore();
@@ -2614,5 +2679,27 @@ describe('managed update cancellation and queued maintenance admission', () => {
       await Promise.allSettled([continuation, ...(blocker ? [blocker] : [])]);
       await store.close(); fetchSpy.mockRestore();
     }
+  });
+});
+
+
+describe('SPARQL HTTP declared atomic modify', () => {
+  it.each([
+    { options: {}, expected: false },
+    { options: { consistencyProfile: 'best-effort' as const }, expected: false },
+    { options: { consistencyProfile: 'atomic-update' as const }, expected: true },
+    { options: { consistencyProfile: 'atomic-readback' as const }, expected: true },
+    { options: { atomicUpdates: true }, expected: true },
+    { options: { managedByDkg: true, managedOxigraph: true }, expected: false },
+  ])('uses only certified consistency guarantees: $options', async ({ options, expected }) => {
+    const store = new SparqlHttpStore({ queryEndpoint: 'http://127.0.0.1:1/query', ...options });
+    try { expect(supportsAtomicSparqlModify(store)).toBe(expected); }
+    finally { await store.close(); }
+  });
+
+  it('declares atomic modify for a daemon-certified native Oxigraph store', async () => {
+    const store = createManagedOxigraphSparqlStoreV1({ queryEndpoint: 'http://127.0.0.1:1/query' });
+    try { expect(supportsAtomicSparqlModify(store)).toBe(true); }
+    finally { await store.close(); }
   });
 });

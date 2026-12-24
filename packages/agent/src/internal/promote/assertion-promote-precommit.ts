@@ -10,9 +10,9 @@ import {
 } from '@origintrail-official/dkg-publisher';
 
 import {
-  isContextGraphAuthorityUnavailableMarker,
-  isRetryableContextGraphAuthorityUnavailableReason,
+  isRetryableContextGraphAuthorityUnavailableError as isRetryableAuthorityUnavailable,
 } from '../context-graph-authority/context-graph-authority.js';
+import { isTransientInventorySignerFailure } from './share-inventory-signing-capability.js';
 import type { DKGAgent } from '../../dkg-agent.js';
 import type { AssertionPromoteOptions } from '../../dkg-agent-types.js';
 type GossipSigner = Awaited<
@@ -22,6 +22,7 @@ type GossipSigner = Awaited<
 type AssertionPromotePreCommitOptions = Pick<
   AssertionPromoteOptions,
   | 'subGraphName'
+  | 'authorAgentAddress'
   | 'awaitCuratorAck'
   | 'curatorAckTimeoutMs'
   | 'accessPolicy'
@@ -32,6 +33,7 @@ type AssertionPromotePreCommitHostMethod =
   | 'resolveWorkspaceGossipSigningAgent'
   | 'buildCuratorAckConfirmer'
   | 'resolveWorkspaceRecipientsGated'
+  | 'encryptWorkspacePayloadWithSenderKey'
   | 'getContextGraphOnChainPolicy'
   | 'readLocalAccessPolicyEnum';
 
@@ -49,12 +51,6 @@ type AssertionPromotePreCommitResult = {
   gossipSigner: GossipSigner;
   publisherOptions: PublisherAssertionPromoteOptions;
 };
-
-/** An authority failure that can heal on its own (the shared classification). */
-function isRetryableAuthorityUnavailable(error: unknown): boolean {
-  return isContextGraphAuthorityUnavailableMarker(error)
-    && isRetryableContextGraphAuthorityUnavailableReason(error.reason);
-}
 
 /**
  * Retry translation belongs to these concrete agent prerequisite callbacks;
@@ -163,7 +159,11 @@ export async function prepareAssertionPromote(
   recipientRetryTiming?: PromoteRecipientRetryTiming,
 ): Promise<AssertionPromotePreCommitResult> {
   return resolvePromoteAuthority(async () => {
-    const gossipSigner = await host.resolveWorkspaceGossipSigningAgent(input.contextGraphId);
+    const gossipSigner = await host.resolveWorkspaceGossipSigningAgent(input.contextGraphId).catch(error => {
+      // Account discovery is read-only and precedes curator dispatch and publisher mutation.
+      if (isTransientInventorySignerFailure(error)) throw createPromoteRetryableFailure(error);
+      throw error;
+    });
     const confirmBeforeCommit = await host.buildCuratorAckConfirmer(
       input.contextGraphId,
       gossipSigner,
@@ -191,6 +191,7 @@ export async function prepareAssertionPromote(
           ? { subGraphName: input.options.subGraphName }
           : {}),
         publisherPeerId: input.publisherPeerId,
+        authorAgentAddress: input.options?.authorAgentAddress,
         senderAgentAddress: gossipSigner?.agentAddress,
         confirmBeforeCommit: confirmBeforeCommit === undefined
           ? undefined
@@ -200,6 +201,12 @@ export async function prepareAssertionPromote(
             () => host.resolveWorkspaceRecipientsGated(request),
             recipientRetryTiming,
           ),
+        ),
+        // Sender Key setup reads the agent gate again for this node's own agents
+        // among the recipients. It runs right after the recipient read, before
+        // the promote records its operation or writes Shared Memory.
+        encryptWorkspacePayload: (request) => resolvePromoteAuthority(
+          () => host.encryptWorkspacePayloadWithSenderKey(request),
         ),
         ...(shareAccessPolicy !== undefined ? { accessPolicy: shareAccessPolicy } : {}),
         ...(input.options?.allowedPeers !== undefined

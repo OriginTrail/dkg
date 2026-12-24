@@ -1,15 +1,16 @@
-import { useMemo, useState, useCallback, useEffect, useRef } from 'react';
-import { useFetch } from '../hooks.js';
+import { useMemo, useState, useCallback, useEffect, useLayoutEffect, useRef } from 'react';
+import { refreshContextGraphInventory, useContextGraphInventory } from '../hooks/useContextGraphInventory.js';
+import { ProgramEditorDialog } from '../components/Programs/ProgramEditorDialog.js';
+import { useMemoryEntityDetails } from '../hooks/useMemoryEntityDetails.js';
 import { api } from '../api-wrapper.js';
 import { useMemoryGraphEvents } from '../hooks/useNodeEvents.js';
-import { isUserFacingSubGraph, ROOT_SLUG_SENTINEL } from '../lib/subGraphs.js';
+import { VmReceiptsProvider, useVmReceiptsResource } from '../hooks/useVmReceipts.js';
+import { isUserFacingSubGraph } from '../lib/subGraphs.js';
 import { ImportFilesModal } from '../components/Modals/ImportFilesModal.js';
 import { ShareProjectModal } from '../components/Modals/ShareProjectModal.js';
 import {
-  buildMemoryEntities,
   canonicalEntityUri,
   useMemoryEntities,
-  type LayeredTriple,
   type TrustLevel,
 } from '../hooks/useMemoryEntities.js';
 import { useProjectProfile, ProjectProfileContext } from '../hooks/useProjectProfile.js';
@@ -18,9 +19,10 @@ import { useCurrentAgent } from '../hooks/useCurrentAgent.js';
 import { useSwmAttributions } from '../hooks/useSwmAttributions.js';
 import { useAssertionLifecycleEvents } from '../hooks/useAssertionLifecycleEvents.js';
 import { ActivityFeed } from '../components/ActivityFeed.js';
+import { MemoryReadStatus } from '../components/MemoryReadStatus.js';
 import { SubGraphBar } from '../components/SubGraphBar.js';
 import { CONTEXT_GRAPH_PRIMER_TAB } from '../lib/contextGraphPrimer.js';
-import { useTabsStore } from '../stores/tabs.js';
+import { chooseTab as openTab } from '../lib/shellNavigation.js';
 import { shouldFetchSwmAttribution, useCanonicalTriples, type LayerView, type LayerContentTab, type SubGraphTab } from './project/helpers.js';
 import {
   ProjectHeaderStrip,
@@ -36,10 +38,14 @@ import {
   ContextGraphQueryView,
   LayerDetailView,
 } from './project/components.js';
+import { RefreshCw } from 'lucide-react';
+import { Loading } from '../components/ds/Loading.js';
+import { RetryButton } from '../components/ds/RetryButton.js';
 
 interface ProjectViewProps {
   contextGraphId: string;
 }
+
 
 type MemoryLayerView = Extract<LayerView, 'wm' | 'swm' | 'vm'>;
 type ParticipantsStatus = 'loading' | 'ok' | 'error';
@@ -84,23 +90,6 @@ function isMemoryLayerView(layer: LayerView): layer is MemoryLayerView {
   return layer === 'wm' || layer === 'swm' || layer === 'vm';
 }
 
-function dedupeTriplesBySpo<T extends { subject: string; predicate: string; object: string }>(triples: T[]): T[] {
-  const seen = new Set<string>();
-  return triples.filter(t => {
-    // Canonicalise wrapped/bare IRIs so this dedup agrees with
-    // `buildEntities`' per-entity `tripleCount` dedup
-    // (`useMemoryEntities.ts` builds its SPO key from canonical
-    // subject/object). Daemon sometimes ships wrapped `<urn:...>`
-    // for the same triple it returns bare elsewhere; without
-    // canonicalisation here the detail-page Triples tab would show
-    // two rows for what the badge counts as one.
-    const key = `${canonicalEntityUri(t.subject)}|${t.predicate}|${canonicalEntityUri(t.object)}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-}
-
 function scrollElementFor(key: string, fallback: HTMLElement | null): HTMLElement | null {
   if (typeof document === 'undefined') return fallback;
   const elements = document.querySelectorAll<HTMLElement>('[data-cg-scroll-key]');
@@ -111,22 +100,26 @@ function scrollElementFor(key: string, fallback: HTMLElement | null): HTMLElemen
 }
 
 export function ProjectView({ contextGraphId }: ProjectViewProps) {
-  // GH #905: consume `error`/`loading`/`refresh` — not just `data`. Gating the
-  // render on `cgData` alone meant a failed `fetchContextGraphs` left `cg`
-  // undefined and the view stuck on "Loading context graph…" forever, with no
-  // way to tell loading from error and no retry.
-  const { data: cgData, error: cgError, loading: cgLoading, refresh: refreshContextGraphs } = useFetch(
-    api.fetchContextGraphs,
-    [],
-    30_000,
-  );
+  // Revalidate on entry even when the sidebar has a warm list. Join a pending
+  // list read without cancelling it or hiding the last good snapshot.
+  // This comes before the inventory hook: its first read may be a cached one,
+  // and whichever effect runs first starts the request that the other joins.
+  useEffect(() => { void refreshContextGraphInventory(false, { revalidate: true }); }, [contextGraphId]);
+  // Reuse the sidebar's inventory. An already listed graph can open immediately
+  // while metadata and subsequent refreshes are still in flight.
+  const { contextGraphs, loading: cgLoading, error: cgError } = useContextGraphInventory();
+  const refreshContextGraphs = () => refreshContextGraphInventory(true);
+  // One receipt load per graph, shared by the VM header facts and graph anchors.
+  const vmReceipts = useVmReceiptsResource(contextGraphId);
   const [showImport, setShowImport] = useState(false);
+  const [showProgramEditor, setShowProgramEditor] = useState(false);
   const [showShare, setShowShare] = useState(false);
   const [activeLayer, setActiveLayer] = useState<LayerView>('overview');
   const [showQueryCatalog, setShowQueryCatalog] = useState(false);
   const [selectedUri, setSelectedUri] = useState<string | null>(null);
   useEffect(() => {
     setShowQueryCatalog(false);
+    setShowProgramEditor(false);
   }, [contextGraphId]);
   const [participantsState, setParticipantsState] = useState<ParticipantsState>({
     contextGraphId: null,
@@ -227,13 +220,12 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
     DEFAULT_LAYER_TABS,
   );
   const [subGraphTabs, setSubGraphTabs] = useState<Record<string, SubGraphTab>>({});
-  const pageRef = useRef<HTMLElement | null>(null);
+  const pageRef = useRef<HTMLDivElement | null>(null);
   const detailOriginRef = useRef<DetailOrigin | null>(null);
   const pendingScrollRestoreRef = useRef<DetailOrigin['scroll'] | null>(null);
   const participantsRequestRef = useRef(0);
   const profile = useProjectProfile(contextGraphId);
   const agentsData = useAgents(contextGraphId);
-  const openTab = useTabsStore((s) => s.openTab);
   const { data: currentAgent, loading: currentAgentLoading, error: currentAgentError } = useCurrentAgent();
 
   const currentScrollKey = useCallback(() => {
@@ -294,7 +286,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
     if (!selectedUriRef.current || !detailOriginRef.current) {
       detailOriginRef.current = captureDetailOrigin(originScrollKey);
     }
-    setSelectedUri(uri);
+    setSelectedUri(canonicalEntityUri(uri));
   }, [captureDetailOrigin]);
 
   const clearDetailOrigin = useCallback(() => {
@@ -353,8 +345,8 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
   );
 
   const cg = useMemo(
-    () => cgData?.contextGraphs?.find((c: any) => c.id === contextGraphId),
-    [cgData, contextGraphId]
+    () => contextGraphs.find(c => c.id === contextGraphId),
+    [contextGraphs, contextGraphId]
   );
 
   // `signalErrors: true` flips `rawMemory.error` to a real string
@@ -483,34 +475,28 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
   }, [refreshSubGraphCount]);
   useMemoryGraphEvents(contextGraphId, refreshSubGraphCount);
 
-  const selectedLayerTrust = selectedLayerContext ? TRUST_FOR_LAYER[selectedLayerContext] : null;
-  const detailEntityTriples = useMemo(
-    () => selectedLayerTrust
-      ? rawMemory.allTriples.filter(t => t.layer === selectedLayerTrust)
-      : rawMemory.graphTriples,
-    [rawMemory.allTriples, rawMemory.graphTriples, selectedLayerTrust],
-  );
-  const detailTriples = useMemo(
-    () => selectedLayerTrust ? dedupeTriplesBySpo(detailEntityTriples) : detailEntityTriples,
-    [detailEntityTriples, selectedLayerTrust],
-  );
-  const detailEntities = useMemo(
-    () => selectedLayerTrust
-      ? buildMemoryEntities(detailEntityTriples as LayeredTriple[])
-      : rawMemory.entities,
-    [detailEntityTriples, rawMemory.entities, selectedLayerTrust],
-  );
-  const selectedEntity = useMemo(
-    () => selectedUri ? detailEntities.get(selectedUri) ?? null : null,
-    [selectedUri, detailEntities]
-  );
+  const detailRead = useMemoryEntityDetails(contextGraphId, selectedUri, selectedLayerContext, includeQueryCatalogInMemory, rawMemory);
+  const { entity: selectedEntity, entities: detailEntities, triples: detailTriples } = detailRead;
 
-  useEffect(() => {
-    if (!selectedUri || selectedEntity || rawMemory.loading) return;
-    setSelectedUri(null);
-    setSelectedLayerContext(null);
-    clearDetailOrigin();
-  }, [selectedUri, selectedEntity, rawMemory.loading, clearDetailOrigin]);
+  // Context Graph navigation happens inside one persistent ProjectView, so the
+  // shell-level page transition cannot distinguish its layers, subgraphs,
+  // entities, or content tabs. Replay a scoped animation on the existing page
+  // element instead of keying/remounting it; graph state and scroll restoration
+  // remain intact while each internal destination gets a visual transition.
+  const contextPageTransitionKey = selectedEntity
+    ? `entity:${selectedUri ?? selectedEntity.uri}`
+    : activeSubGraph
+      ? `subgraph:${activeSubGraph}:${subGraphTabs[activeSubGraph] ?? 'items'}`
+      : isMemoryLayerView(activeLayer)
+        ? `layer:${activeLayer}:${layerContentTabs[activeLayer]}`
+        : `layer:${activeLayer}`;
+  useLayoutEffect(() => {
+    const page = pageRef.current;
+    if (!page) return;
+    page.classList.remove('v10-context-page-enter');
+    void page.offsetWidth;
+    page.classList.add('v10-context-page-enter');
+  }, [contextPageTransitionKey]);
 
   // Route a sub-graph chip click to the sub-graph page. Selecting "All"
   // (null) exits the page back to the current layer view, or overview if
@@ -710,43 +696,36 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
     openTab(CONTEXT_GRAPH_PRIMER_TAB);
   }, [openTab]);
 
-  // A 401 surfaces from useFetch as a specific auth-expiry message whose
+  // A 401 surfaces from the inventory as a specific auth-expiry message whose
   // remediation is re-authentication (a page refresh), NOT retrying the fetch —
   // a refetch just 401s again. Detect it so the auth copy + correct affordance
   // isn't buried behind the generic "Failed to load" + Retry path (Codex, #905).
   const cgAuthError = !!cgError && /authentication|unauthor|expired|sign in|log in/i.test(cgError);
 
   if (!cg) {
-    // GH #905: a failed fetch must surface an error + retry, not masquerade as
-    // a perpetual loading state. `useFetch` keeps last-good data, so once the
-    // list has loaded at least once `cgError` only trips on a genuine refetch
-    // failure; `cgData && !cgLoading` covers "loaded fine but this id isn't in
-    // the list" (also previously stuck on "Loading…").
-    if (cgError || (cgData && !cgLoading)) {
+    if (cgError || !cgLoading) {
       return (
         <div className="v10-view-placeholder">
-          <p style={{ color: 'var(--text-tertiary)', fontSize: 12, marginBottom: 10 }}>
+          <p className="v10-project-note">
             {cgError
               ? cgAuthError
                 ? cgError
-                : 'Failed to load context graph.'
+                : 'Couldn’t load context graph.'
               : 'Context graph not found.'}
           </p>
           {cgAuthError ? (
-            <button type="button" className="v10-retry-btn" onClick={() => window.location.reload()}>
-              Refresh page
+            <button type="button" className="v10-retry-btn ds-btn ds-sm" onClick={() => window.location.reload()}>
+              <RefreshCw size={12} />Refresh page
             </button>
           ) : (
-            <button type="button" className="v10-retry-btn" onClick={refreshContextGraphs}>
-              Retry
-            </button>
+            <RetryButton className="v10-retry-btn" onClick={() => { void refreshContextGraphs(); }} />
           )}
         </div>
       );
     }
     return (
       <div className="v10-view-placeholder">
-        <p style={{ color: 'var(--text-tertiary)', fontSize: 12 }}>Loading context graph...</p>
+        <Loading label="Loading context graph…" />
       </div>
     );
   }
@@ -782,28 +761,24 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
 
   return (
     <ProjectProfileContext.Provider value={profile}>
+    <VmReceiptsProvider value={vmReceipts}>
     <AgentsContext.Provider value={agentsContextValue}>
     <div className="v10-memory-explorer">
-      {/* GH #905: when a project is already open, `useFetch` keeps the
-          last-good `cgData`, so a failing 30s refresh leaves `cg` truthy and
-          the view would silently show stale data. Surface an inline,
-          non-blocking banner + retry while keeping the content visible
-          (Codex). Clears automatically once a refresh succeeds. */}
+      <MemoryReadStatus memory={rawMemory} />
+      {/* Keep the last good inventory visible on a failed refresh. */}
       {cgError && (
         <div className="v10-stale-banner" role="status">
           {cgAuthError ? (
             <>
               <span>{cgError}</span>
-              <button type="button" className="v10-retry-btn" onClick={() => window.location.reload()}>
-                Refresh page
+              <button type="button" className="v10-retry-btn ds-btn ds-sm" onClick={() => window.location.reload()}>
+                <RefreshCw size={12} />Refresh page
               </button>
             </>
           ) : (
             <>
-              <span>Couldn’t refresh context-graph data — showing last known values.</span>
-              <button type="button" className="v10-retry-btn" onClick={refreshContextGraphs}>
-                Retry
-              </button>
+              <span>Couldn’t load the latest context graph. Showing what was last loaded.</span>
+              <RetryButton className="v10-retry-btn" onClick={() => { void refreshContextGraphs(); }} />
             </>
           )}
         </div>
@@ -827,10 +802,20 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
         onSwitch={handleLayerSwitch}
         onShare={() => setShowShare(true)}
         onImport={() => setShowImport(true)}
-        onRefresh={rawMemory.refresh}
+        onNewProgram={() => setShowProgramEditor(true)}
+        onRefresh={() => { rawMemory.refresh(); vmReceipts.refresh(); }}
       />
 
-      <main className="v10-memory-explorer-page" data-view={activePage} data-cg-scroll-key="page" ref={pageRef}>
+      <div className="v10-memory-explorer-page v10-context-page-enter" data-view={activePage} data-cg-scroll-key="page" ref={pageRef}>
+      {selectedUri && (detailRead.loading || detailRead.error || detailRead.partial || !selectedEntity) && (
+        <div className="v10-layer-action-note" role="status">
+          {detailRead.loading ? 'Loading resource details…' : detailRead.error ?? (detailRead.partial
+            ? 'The resource detail read reached its limit. Some relationships may be missing. Use a narrower query to inspect them.'
+            : 'This resource is referenced here, but has no details in this view.')}
+          {detailRead.error && <RetryButton onClick={() => { void detailRead.refresh(); }} />}
+          {!selectedEntity && <button type="button" className="ds-btn ds-ghost ds-sm" onClick={handleDetailClose}>Close resource</button>}
+        </div>
+      )}
       {/* Drilldown overlay */}
       {selectedEntity && (
         <KADetailView
@@ -840,7 +825,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
           onNavigate={handleNavigate}
           onClose={handleDetailClose}
           contextGraphId={contextGraphId}
-          onRefresh={rawMemory.refresh}
+          onRefresh={() => { rawMemory.refresh(); detailRead.refresh(); vmReceipts.refresh(); }}
         />
       )}
 
@@ -885,7 +870,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
       )}
 
       {/* Overview View — S2 finalize section order (§4.2.1):
-          identity row + At a glance + Knowledge Pipeline + Participant
+          identity row + At a glance + Knowledge pipeline + Participant
           agents live inside ProjectOverviewCard. Pending join requests
           is a peer section below it (curator-only). Recent activity
           moves to the last content row before the primer escape hatch
@@ -895,6 +880,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
           <ProjectOverviewCard
             cg={cg}
             memory={rawMemory}
+            noProfile={profile.hasProfileRoot === false && !profile.error && rawMemory.counts.total > 0}
             subGraphCount={subGraphCount}
             subGraphFetchFailed={subGraphFetchFailed}
             participants={participantsForCurrentGraph}
@@ -914,7 +900,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
             onParticipantsChanged={refreshParticipants}
           />
           {rawMemory.loading && (
-            <div className="v10-me-loading"><div className="v10-me-loading-text">Loading memory...</div></div>
+            <Loading block label="Loading memory…" />
           )}
           {rawMemory.error && (
             <div className="v10-me-error">Error: {rawMemory.error}</div>
@@ -989,7 +975,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
         </>
       )}
 
-      </main>
+      </div>
 
       <ImportFilesModal
         open={showImport}
@@ -997,6 +983,8 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
         contextGraphId={cg.id}
         contextGraphName={cg.name}
       />
+      <ProgramEditorDialog open={showProgramEditor} contextGraphId={contextGraphId} onClose={() => setShowProgramEditor(false)}
+        onSaved={rawMemory.refresh} onExecution={(iri, layer) => { setShowProgramEditor(false); handleNavigate(iri, undefined, layer); }} />
       <ShareProjectModal
         open={showShare}
         onClose={() => setShowShare(false)}
@@ -1005,6 +993,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
       />
     </div>
     </AgentsContext.Provider>
+    </VmReceiptsProvider>
     </ProjectProfileContext.Provider>
   );
 }

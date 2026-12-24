@@ -1,18 +1,14 @@
-import type { SharedMemoryPublicSnapshotStorageConfig } from '@origintrail-official/dkg-publisher';
 import { normalizeOxigraphMemoryLimits, oxigraphMemorySupportError } from './oxigraph-memory-limits.js';
+import { programConfigurationForFile } from './semantic-runtime-configuration.js';
 import { resolveBooleanEnvOverride } from './boolean-env-override.js';
 import { readFile, writeFile, mkdir, symlink, rename, unlink, readlink } from 'node:fs/promises';
-import { resolveAsyncLiftRetryTuning, type AsyncLiftRetryTuning } from '@origintrail-official/dkg-publisher';
+import { resolveAsyncLiftRetryTuning, type AsyncLiftRetryTuning, type SharedMemoryPublicSnapshotStorageConfig } from '@origintrail-official/dkg-publisher';
 import { join, dirname, basename } from 'node:path';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import yaml from 'js-yaml';
-import type {
-  DKGAgentConfig,
-  SyncAdmissionConfig,
-  SyncContextGraphPriorityConfig,
-  SyncResponderSnapshotLimitsConfig,
-} from '@origintrail-official/dkg-agent';
+import { configFileSources, parseConfigText, savedRpcUrls } from './config-file-source.js';
+import { inConfigSaveTurn, newConfigAccess, withAccess } from './config-saves.js';
+import type { DKGAgentConfig, SyncAdmissionConfig, SyncContextGraphPriorityConfig } from '@origintrail-official/dkg-agent';
 // The config loader must stay off the agent package ROOT at runtime: that entry
 // loads the whole agent runtime (libp2p, sync lanes, the process-wide
 // `sync-global` backpressure registration) into every config-only command, and
@@ -54,12 +50,12 @@ import {
   DEFAULT_REPLENISH_TARGET_MULTIPLE,
   resolveRpcRequestGovernorPolicy,
   resolveContextGraphAuthorityIndexTickMs,
-  resolveFinalityConfirmations,
-  resolveReceiptTimeoutMs,
+  resolveFinalityConfirmations, resolveReceiptTimeoutMs,
   type ApprovalPolicy, type ChainSignerSettings,
   type RpcRequestGovernorPolicyInput,
 } from '@origintrail-official/dkg-chain';
 import { runtimeAssetRoots } from './runtime-assets.js';
+import type { SemanticRuntimeNodeSettings } from './semantic-runtime-node-settings.js';
 
 /**
  * Per-step build timeouts (milliseconds) used by the git-based auto-update
@@ -594,23 +590,14 @@ export interface LocalAgentIntegrationConfig {
   updatedAt?: string;
 }
 
-export interface QueryAccessConfig {
-  defaultPolicy: 'deny' | 'public';
-  contextGraphs?: Record<string, {
-    policy: 'deny' | 'public' | 'allowList';
-    allowedPeers?: string[];
-    allowedLookupTypes?: Array<'ENTITY_BY_UAL' | 'ENTITIES_BY_TYPE' | 'ENTITY_TRIPLES' | 'SPARQL_QUERY'>;
-    sparqlEnabled?: boolean;
-    sparqlTimeout?: number;
-    sparqlMaxResults?: number;
-  }>;
-  rateLimitPerMinute?: number;
-}
+export type { QueryAccessConfig } from './read-graphs-config.js';
 
 export interface GraphSetIndexConfig {
   enabled?: boolean;
   /** Revalidate the named-graph index after this many milliseconds. 0 means every read. */
   revalidateMs?: number;
+  /** `blocking` (the default) makes the caller that finds the index due wait for it; `background` answers from a warm index while it revalidates. */
+  revalidate?: 'background' | 'blocking';
 }
 
 /**
@@ -634,8 +621,10 @@ export interface LoggingConfig {
   /** Emit detailed KA publish lifecycle logs. Default: false. */
   kaPublishLifecycleDebug?: boolean;
 }
-
-export interface DkgConfig {
+export interface DkgConfig extends Pick<DKGAgentConfig, 'syncResponderSnapshotLimits' | 'preparedContentCache'>, SemanticRuntimeNodeSettings {
+  /** Lower RPC usage by using the DKG Core chain cache. Core service defaults on. Edge use is opt-in. */
+  DKG_Core_chain_cache?: boolean;
+  publicSnapshotBootstrap?: import('./daemon/public-checkpoint-config.js').DaemonPublicCheckpointConfig;
   name: string;
   /**
    * Selects which bundled network/<name>.json overlay this node should use.
@@ -654,8 +643,8 @@ export interface DkgConfig {
    * Opt an edge into authority snapshots from explicitly trusted core PeerIDs.
    * Local operator config only: network discovery/relay lists do not establish
    * authority trust. Omission preserves the independent historical index.
-   * The edge scans at most maxTailBlocks after the snapshot (default 2,000;
-   * minimum 200, maximum 10,000), refreshing from a core when farther behind.
+   * The edge scans at most maxTailBlocks after the snapshot (200 to 10,000,
+   * default 10,000), refreshing from a core when farther behind.
    * Increment cacheEpoch to discard an old trusted snapshot without changing peers.
    */
   authorityIndex?: DKGAgentConfig['authorityIndex'];
@@ -681,19 +670,10 @@ export interface DkgConfig {
      */
     allowDegradedRelay?: boolean;
   };
-  /**
-   * Core Node relay-server capacity tuning. Forwarded into the libp2p
-   * relay configuration via `DKGNodeConfig.relayServerCapacity`. Sets
-   * the maximum number of simultaneous circuit-relay v2 reservations
-   * this node will hold; HOP/STOP stream caps and
-   * `connectionManager.maxConnections` are derived at a 1:2 ratio
-   * (capacity=1024 → 2048 streams + 2048 max conns).
-   *
-   * Default: 1024 when omitted on a Core Node. Ignored on edge nodes
-   * (with a startup warning if set there). Invalid values (0,
-   * negative, fractional, NaN) fall back to the default with a
-   * warning. See packages/core/src/types.ts and packages/cli/README.md
-   * for the full rationale + ulimit -n requirements.
+  /** Serve circuit relay v2 independently of role. Defaults on for Core and off for Edge. */
+  enableRelayServer?: boolean;
+  /** Maximum concurrent relay reservations. Defaults to 1024 when serving.
+   * Ignored when disabled. See packages/cli/README.md for resource sizing.
    */
   relayServerCapacity?: number;
   /**
@@ -702,7 +682,7 @@ export interface DkgConfig {
    * when relayPeers are configured (N-2 tolerance to relay blackouts).
    * Capped at 16. Ignored (with a warning when set explicitly) in two
    * cases: no relayPeers configured, or the node itself runs a relay
-   * server (core / `enableRelayServer: true` — relay servers don't
+   * server (relay servers don't
    * multi-reserve through other relays). Invalid values
    * (0/neg/NaN/fractional/non-numeric/over-cap) fall back to the
    * default with a warning. See packages/core/src/types.ts for the
@@ -727,15 +707,15 @@ export interface DkgConfig {
    */
   preferredRelays?: string[];
   /**
-   * Transport-level network peer isolation: refuse to dial, store or accept
-   * the relays of the other bundled DKG networks and peers that failed the
-   * network-identity proof. Defaults to true. Set false (or
-   * DKG_NETWORK_PEER_ISOLATION_ENABLED=0, which wins) to fall back to
-   * admission-only isolation without a new release.
+   * Transport-level network peer isolation: refuse to dial, store or accept the relays of the other bundled
+   * DKG networks and peers that failed the network-identity proof. Defaults to true. Set false (or
+   * DKG_NETWORK_PEER_ISOLATION_ENABLED=0, which wins) to fall back to admission-only isolation without a new release.
    */
   networkPeerIsolationEnabled?: boolean;
   /** Public multiaddrs to announce (for VPS/cloud nodes where the public IP is not on the interface). */
   announceAddresses?: string[];
+  /** Keep LAN and VPN addresses in use on an Edge with public relays; see `lan-addresses.ts`. Default false. */
+  lanAddressesEnabled?: boolean;
   /** Bootstrap peer multiaddrs to connect to on startup (for direct peer discovery without relay). */
   bootstrapPeers?: string[];
   /** V10: context graphs to subscribe. */
@@ -762,23 +742,22 @@ export interface DkgConfig {
   /** Local daemon logging controls. */
   logging?: LoggingConfig;
   /** Cross-agent query access policy for inbound query-remote requests. */
-  queryAccess?: QueryAccessConfig;
+  queryAccess?: import('./read-graphs-config.js').QueryAccessConfig;
+  query?: import('./read-graphs-config.js').QueryConfigInput; // OT-RFC-74 read graphs (default off) and view matching (default per-asset)
+  marketplace?: { enabled?: boolean; seller?: { enabled?: boolean }; [setting: string]: unknown }; // OT-RFC-27; packages/marketplace reads it.
   autoUpdate?: AutoUpdateConfig;
   /**
-   * Chain config. Field-merged on top of `network/<env>.json#chain` via
-   * `resolveChainConfig()`, so an operator can override individual fields
-   * (e.g. just `rpcUrl` to point at a private RPC) without having to
-   * restate `hubAddress` and `chainId`. Fields omitted here inherit the
-   * network defaults — including future hub rotations propagated by the
-   * auto-updater pulling a fresh network/<env>.json.
+   * Field-merged over network/<env>.json#chain by resolveChainConfig().
+   * Operators can override one field; omitted fields follow updated defaults.
    */
   chain?: Partial<ChainConfig>;
   /** Optional LLM for the Node UI chatbot (natural language → SPARQL, answers). */
   llm?: LlmConfig;
+  entitySearch?: { embedding: import('./entity-search/types.js').EntityEmbeddingConfig };
   /** Block explorer URL for TX links (default: derived from chainId). */
   blockExplorerUrl?: string;
-  /** Triple store backend override (default: oxigraph-worker with file persistence). */
-  store?: { backend: string; options?: Record<string, unknown>; graphSetIndex?: boolean | GraphSetIndexConfig; changelog?: boolean };
+  /** Triple store backend override (default: oxigraph-worker with file persistence). `controlReservedSlots`: the async queues' store control path (OT-RFC-73 P14), the values of DKG_STORE_CONTROL_RESERVED_SLOTS, which wins when set; absent = the default (on for blazegraph and oxigraph-server on more than 2 CPUs). `graphCatalog.maxBytes`: the graph catalog's bound, the values of DKG_STORE_GRAPH_CATALOG_MAX_BYTES, which wins when set (graph-catalog-config.ts). */
+  store?: { backend: string; options?: Record<string, unknown>; graphSetIndex?: boolean | GraphSetIndexConfig; changelog?: boolean; controlReservedSlots?: string | number; graphCatalog?: import('./graph-catalog-config.js').GraphCatalogConfig };
   /**
    * Intentional cap on how many persisted context-graph subscriptions a node
    * ACTIVATES on boot (gossip + sync). A large stale backlog otherwise fans out
@@ -852,8 +831,6 @@ export interface DkgConfig {
   syncGlobalQueueLimit?: number;
   /** Optional partitioned fast/slow sync admission. Omit for the legacy shared limiter. */
   syncAdmission?: SyncAdmissionConfig;
-  /** Retained sync responder snapshot limits (rows and estimated bytes). */
-  syncResponderSnapshotLimits?: SyncResponderSnapshotLimitsConfig;
   /**
    * Local sync scheduling priority by Context Graph ID. Higher runs first.
    * System Context Graphs default to a deprioritized priority so they run
@@ -893,10 +870,10 @@ export interface DkgConfig {
   localAgentIntegrations?: Record<string, LocalAgentIntegrationConfig>;
   /**
    * API authentication. When enabled, all non-public endpoints require
-   * a Bearer token in the Authorization header. A token is auto-generated
-   * on first start and stored in `<DKG_HOME>/auth.token`.
+   * a verified agent-key signature or a Bearer token. A legacy token is
+   * auto-generated on first start and stored in `<DKG_HOME>/auth.token`.
    */
-  auth?: { enabled?: boolean; tokens?: string[] };
+  auth?: { enabled?: boolean; tokens?: string[]; operatorAgentAddresses?: string[]; dashboardAutoSignIn?: boolean };
   /**
    * Opt-in telemetry streaming to a central network dashboard.
    * `enabled` is the master gate: when false, NOTHING is forwarded off the
@@ -1033,7 +1010,7 @@ export interface DkgConfig {
     /** GH#2270 — hard ceiling on the (jittered) retry delay. Default 60000. */
     retryBackoffMaxMs?: number;
   };
-  /** WM → SWM worker, enabled by default; see docs/promote-queue-operations.md. */
+  /** WM → SWM worker, enabled by default; see docs/use-dkg/async-queue-operations.md. */
   promoteQueue?: {
     /** Default 5. Attempt budget; typed prerequisites also retain their retry window. */
     maxRetries?: number;
@@ -1060,6 +1037,7 @@ export interface DkgConfig {
      */
     postCommitRecoveryIntervalMs?: number;
   };
+  queueRetention?: import('./retention-config.js').RetentionConfigInput; // async queue retention, default off; docs/use-dkg/async-queue-operations.md
   /**
    * Allowed CORS origins. When unset, only the API port's loopback origins
    * (`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`)
@@ -1838,9 +1816,10 @@ export function resolveChainConfig(
       isLoopbackRpcUrl(cfg.rpcUrl) ||
       (cfg?.chainId !== undefined && net?.chainId !== undefined && cfg.chainId !== net.chainId)
     );
-  const suppressInheritedBackups = cfg?.rpcUrls === undefined && operatorPinnedOffOverlayPrimary;
+  const ownRpcUrls = savedRpcUrls(cfg?.rpcUrls, net);
+  const suppressInheritedBackups = ownRpcUrls === undefined && operatorPinnedOffOverlayPrimary;
   const backupRpcUrls =
-    cfg?.rpcUrls ?? (suppressInheritedBackups ? [] : net?.rpcUrls) ?? [];
+    ownRpcUrls ?? (suppressInheritedBackups ? [] : net?.rpcUrls) ?? [];
   const orderedRpcUrls: string[] = [];
   for (const candidate of [primaryRpcUrl, ...backupRpcUrls]) {
     if (typeof candidate !== 'string') continue;
@@ -1849,7 +1828,7 @@ export function resolveChainConfig(
     orderedRpcUrls.push(trimmed);
   }
   if (orderedRpcUrls[0] !== undefined) merged.rpcUrl = orderedRpcUrls[0];
-  if (orderedRpcUrls.length > 1 || cfg?.rpcUrls !== undefined || net?.rpcUrls !== undefined) {
+  if (orderedRpcUrls.length > 1 || ownRpcUrls !== undefined || net?.rpcUrls !== undefined) {
     merged.rpcUrls = orderedRpcUrls.slice(1);
   }
   const walletRpcUrls = cfg?.walletRpcUrls ?? (operatorPinnedOffOverlayPrimary ? undefined : net?.walletRpcUrls);
@@ -2006,7 +1985,7 @@ export async function loadNetworkConfig(network?: string): Promise<NetworkConfig
   }
 }
 
-function loadBundledNetworkRegistry(): Readonly<Record<string, NetworkConfig>> {
+export function loadBundledNetworkRegistry(): Readonly<Record<string, NetworkConfig>> {
   if (_bundledNetworkRegistry) return _bundledNetworkRegistry;
 
   _bundledNetworkRegistry = loadNetworkRegistryFromRoots(runtimeAssetRoots());
@@ -2431,31 +2410,35 @@ export class DkgHomeFiles {
   get apiPortPath(): string { return join(this.home, 'api.port'); }
   get tokenPath(): string { return dkgAuthTokenPath(this.home); }
 
-  configExists(): boolean { return existsSync(this.configPath) || existsSync(this.configYamlPath); }
+  configExists(): boolean { return configFileSources(this.home).some((source) => existsSync(source.path)); }
 
   readConfigSync(): unknown {
-    if (existsSync(this.configPath)) return JSON.parse(readFileSync(this.configPath, 'utf-8'));
-    if (existsSync(this.configYamlPath)) return yaml.load(readFileSync(this.configYamlPath, 'utf-8'));
+    for (const source of configFileSources(this.home)) {
+      if (existsSync(source.path)) return parseConfigText(source, readFileSync(source.path, 'utf-8'));
+    }
     return null;
   }
 
   async loadConfig(): Promise<DkgConfig> {
-    try {
-      return mergePersistedConfig(JSON.parse(await readFile(this.configPath, 'utf-8')));
-    } catch (err) {
-      if (!isEnoent(err)) throw err;
-    }
-    try {
-      return mergePersistedConfig(yaml.load(await readFile(this.configYamlPath, 'utf-8')));
-    } catch (err) {
-      if (!isEnoent(err)) throw err;
+    for (const source of configFileSources(this.home)) {
+      try {
+        return mergePersistedConfig(parseConfigText(source, await readFile(source.path, 'utf-8')));
+      } catch (err) {
+        if (!isEnoent(err)) throw err;
+      }
     }
     return { ...DEFAULT_CONFIG };
   }
 
   async saveConfig(config: DkgConfig): Promise<void> {
-    await mkdir(this.home, { recursive: true });
-    await writeFile(this.configPath, JSON.stringify(config, null, 2) + '\n');
+    await inConfigSaveTurn(async () => {
+      await mkdir(this.home, { recursive: true });
+      // A config.json made on a node set up from config.yaml takes its owner, group and permissions (newConfigAccess).
+      const yaml = existsSync(this.configPath) ? undefined : await newConfigAccess([this.configYamlPath]);
+      const persisted = config.semanticRuntime ? { ...config, semanticRuntime: programConfigurationForFile(config.semanticRuntime) } : config;
+      await writeFile(this.configPath, JSON.stringify(persisted, null, 2) + '\n', yaml ? { mode: 0o600 } : undefined);
+      if (yaml) await withAccess(this.configPath, yaml);
+    });
   }
 
   readPid(): Promise<number | null> { return this.readControlNumber(this.pidPath); }
@@ -2486,7 +2469,7 @@ export function logPath(): string { return join(dkgDir(), 'daemon.log'); }
 export async function ensureDkgDir(): Promise<void> { await mkdir(dkgDir(), { recursive: true }); }
 
 /** Reject a misplaced trust policy instead of silently ignoring it. */
-export function assertAuthorityIndexConfigPlacement(config: Pick<DkgConfig, 'core'>): void {
+export function assertAuthorityIndexConfigPlacement(config: { core?: unknown }): void {
   if (config.core !== null && typeof config.core === 'object'
     && Object.hasOwn(config.core, 'authorityIndex')) {
     throw new TypeError(
@@ -2500,6 +2483,9 @@ function mergePersistedConfig(raw: unknown): DkgConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_CONFIG };
   const config = { ...DEFAULT_CONFIG, ...(raw as Partial<DkgConfig>) };
   assertAuthorityIndexConfigPlacement(config);
+  // `"autoUpdate": false` (or true) is short for `{ "enabled": false }`; read as an object, it was ignored.
+  const autoUpdate: unknown = config.autoUpdate;
+  if (typeof autoUpdate === 'boolean') config.autoUpdate = { enabled: autoUpdate };
   return config;
 }
 

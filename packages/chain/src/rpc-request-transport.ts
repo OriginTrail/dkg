@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { captureRpcActivityObserver, notifyRpcActivity, withRpcActivityObserver, type RpcActivityObserver } from './rpc-activity-observer.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { chainRpcFetch } from './rpc-http1-dispatcher.js';
 import {
   FetchRequest,
   JsonRpcProvider,
+  Transaction,
 } from 'ethers';
 import type {
   FetchCancelSignal,
@@ -13,6 +16,8 @@ import type {
   JsonRpcResult,
   Network,
   Networkish,
+  TransactionResponse,
+  TransactionResponseParams,
 } from 'ethers';
 import { errorCode, errorMessage } from './evm-adapter-errors.js';
 import {
@@ -25,7 +30,6 @@ import {
   type RpcUsageIssuerContext,
 } from './rpc-usage.js';
 import { rpcRequestAbortReason } from './rpc-request-abort.js';
-import { chainRpcFetch } from './rpc-http1-dispatcher.js';
 import { recordRpcAdmissionWait, recordFailedRpcAdmissionWait, recordRpcEndpointLatency } from './rpc-request-timing.js';
 
 export type RpcRequestClass = 'foreground' | 'background';
@@ -48,8 +52,22 @@ export type RpcRequestAdmissionPriority = 'authority';
 interface RpcAttemptProgress {
   waitingForAdmission: number;
   inFlight: number;
+  /** Time spent only waiting for admission, up to `changedAt`. */
+  localWaitMs: number;
+  changedAt: number;
   readonly timeoutSignal: AbortSignal;
   readonly enclosing?: RpcAttemptProgress;
+}
+
+/** Requests are queued locally and no endpoint has one: whatever time passes now is this node's own. */
+function onlyWaitsForAdmission(attempt: RpcAttemptProgress): boolean {
+  return attempt.inFlight === 0 && attempt.waitingForAdmission > 0;
+}
+
+function settleLocalWait(attempt: RpcAttemptProgress): void {
+  const now = performance.now();
+  if (onlyWaitsForAdmission(attempt)) attempt.localWaitMs += now - attempt.changedAt;
+  attempt.changedAt = now;
 }
 
 function noteAttemptProgress(
@@ -57,8 +75,17 @@ function noteAttemptProgress(
   update: (attempt: RpcAttemptProgress) => void,
 ): void {
   for (let attempt = progress; attempt !== undefined; attempt = attempt.enclosing) {
+    settleLocalWait(attempt);
     update(attempt);
   }
+}
+
+/** How one {@link withRpcRequestTimeout} window ended. */
+export interface RpcRequestWindow {
+  /** Its own deadline ended it, not a nested or enclosing deadline and not the caller. */
+  readonly expired: boolean;
+  /** How long its requests only waited for local admission, with none at an endpoint. */
+  readonly localWaitMs: number;
 }
 
 /** A response deadline starts after admission and includes the complete body. */
@@ -72,8 +99,6 @@ export interface RpcRequestContext {
   readonly requestClass: RpcRequestClass;
   readonly admissionPriority?: RpcRequestAdmissionPriority;
   readonly signal?: AbortSignal;
-  /** Transient caller observer, notified only after its raw RPC succeeds. */
-  readonly onProgress?: () => void;
   readonly responseStallPolicy?: RpcResponseStallPolicy;
   /** Set by {@link withRpcRequestTimeout}; nested scopes inherit it. */
   readonly attemptProgress?: RpcAttemptProgress;
@@ -83,7 +108,8 @@ export interface RpcRequestContextInput {
   readonly requestClass?: RpcRequestClass;
   readonly admissionPriority?: RpcRequestAdmissionPriority;
   readonly signal?: AbortSignal;
-  readonly onProgress?: () => void;
+  /** Compatibility input; normalized into the separate activity scope. Null explicitly clears it. */
+  readonly onProgress?: RpcActivityObserver | null;
   readonly responseStallPolicy?: RpcResponseStallPolicy;
 }
 
@@ -106,16 +132,15 @@ export function withRpcRequestContext<T>(input: RpcRequestContextInput, fn: () =
     : input.signal === undefined || input.signal === inheritedSignal
       ? inheritedSignal
       : AbortSignal.any([inheritedSignal, input.signal]);
-  const onProgress = input.onProgress ?? parent.onProgress;
+  const observer = input.onProgress === undefined ? captureRpcActivityObserver() : input.onProgress ?? undefined;
   const responseStallPolicy = input.responseStallPolicy ?? parent.responseStallPolicy;
-  return rpcRequestContext.run({
+  return withRpcActivityObserver(observer, () => rpcRequestContext.run({
     requestClass: input.requestClass ?? parent.requestClass,
     ...(admissionPriority === undefined ? {} : { admissionPriority }),
     ...(signal === undefined ? {} : { signal }),
-    ...(onProgress === undefined ? {} : { onProgress }),
     ...(responseStallPolicy === undefined ? {} : { responseStallPolicy }),
     ...(parent.attemptProgress === undefined ? {} : { attemptProgress: parent.attemptProgress }),
-  }, fn);
+  }, fn));
 }
 
 /**
@@ -137,17 +162,17 @@ function runOwnedRpcRequestContext<T>(
 ): T {
   const parent = activeRpcRequestContext();
   const admissionPriority = input.admissionPriority ?? parent.admissionPriority;
-  return rpcRequestContext.run({
+  const observer = input.onProgress ?? undefined;
+  return withRpcActivityObserver(observer, () => rpcRequestContext.run({
     requestClass: input.requestClass ?? parent.requestClass,
     ...(admissionPriority === undefined ? {} : { admissionPriority }),
     ...(input.signal === undefined ? {} : { signal: input.signal }),
     // Owned physical/background work cannot keep a first waiter's observer.
-    ...(input.onProgress === undefined ? {} : { onProgress: input.onProgress }),
     // Shared owners must explicitly choose their own response policy; never
     // inherit a first waiter's endpoint controller or physical deadline.
     ...(input.responseStallPolicy === undefined ? {} : { responseStallPolicy: input.responseStallPolicy }),
     ...(attemptProgress === undefined ? {} : { attemptProgress }),
-  }, fn);
+  }, fn));
 }
 
 /**
@@ -157,7 +182,8 @@ function runOwnedRpcRequestContext<T>(
  * theirs; each of them waits for it under its own.
  */
 export function withDetachedRpcRequestContext<T>(requestClass: RpcRequestClass, fn: () => T): T {
-  return rpcRequestContext.run({ requestClass }, () => withRpcUsageIssuerContext({}, fn));
+  return withRpcActivityObserver(undefined, () =>
+    rpcRequestContext.run({ requestClass }, () => withRpcUsageIssuerContext({}, fn)));
 }
 
 /**
@@ -167,7 +193,9 @@ export function withDetachedRpcRequestContext<T>(requestClass: RpcRequestClass, 
 export function bindActiveRpcRequestScope<T>(fn: () => T): () => T {
   const request = activeRpcRequestContext();
   const usage = captureRpcUsageIssuerContext();
-  return () => rpcRequestContext.run(request, () => withRpcUsageIssuerContext(usage, fn));
+  const observer = captureRpcActivityObserver();
+  return () => withRpcActivityObserver(observer, () =>
+    rpcRequestContext.run(request, () => withRpcUsageIssuerContext(usage, fn)));
 }
 
 export function activeRpcRequestAbortSignal(): AbortSignal | undefined {
@@ -194,11 +222,16 @@ export function isRpcRequestTimeout(error: unknown): boolean {
  * governor admission, with no endpoint request still in flight, says nothing about the endpoint:
  * it rejects with the local-capacity code instead of a timeout, so failover
  * neither blames this endpoint nor queues again behind the same governor.
+ *
+ * A request admitted shortly before the deadline does time out at the endpoint.
+ * `onEnd` reports the local wait, so the caller can tell whether that endpoint
+ * had a fair chance to answer.
  */
 export async function withRpcRequestTimeout<T>(
   timeoutMs: number,
   label: string,
   fn: () => Promise<T>,
+  onEnd?: (window: RpcRequestWindow) => void,
 ): Promise<T> {
   const timeoutController = new AbortController();
   const parentSignal = activeRpcRequestAbortSignal();
@@ -210,6 +243,8 @@ export async function withRpcRequestTimeout<T>(
   const progress: RpcAttemptProgress = {
     waitingForAdmission: 0,
     inFlight: 0,
+    localWaitMs: 0,
+    changedAt: performance.now(),
     timeoutSignal: timeoutController.signal,
     ...(enclosing === undefined ? {} : { enclosing }),
   };
@@ -218,11 +253,7 @@ export async function withRpcRequestTimeout<T>(
   let onAbort: (() => void) | undefined;
   const aborted = new Promise<never>((_resolve, reject) => {
     onAbort = () => {
-      if (
-        timeoutController.signal.aborted
-        && progress.inFlight === 0
-        && progress.waitingForAdmission > 0
-      ) {
+      if (timeoutController.signal.aborted && onlyWaitsForAdmission(progress)) {
         reject(createRpcAdmissionTimeoutError(
           `${label} exhausted its ${timeoutMs}ms deadline waiting for local RPC admission with no endpoint request in flight`,
           { cause: timeoutError },
@@ -241,12 +272,14 @@ export async function withRpcRequestTimeout<T>(
   try {
     const attempt = Promise.resolve(runOwnedRpcRequestContext({
       signal,
-      onProgress: activeRpcRequestContext().onProgress,
+      onProgress: captureRpcActivityObserver(),
     }, progress, fn));
     return await Promise.race([attempt, aborted]);
   } finally {
     clearTimeout(timer);
     if (onAbort) signal.removeEventListener('abort', onAbort);
+    settleLocalWait(progress);
+    onEnd?.({ expired: timeoutController.signal.aborted, localWaitMs: progress.localWaitMs });
   }
 }
 
@@ -550,6 +583,7 @@ class RequestContextJsonRpcProvider extends JsonRpcProvider {
   readonly #pendingRequestContexts: Array<{
     readonly request: RpcRequestContext;
     readonly usage: RpcUsageIssuerContext;
+    readonly observer: RpcActivityObserver | undefined;
   }> = [];
 
   override destroy(): void {
@@ -568,10 +602,10 @@ class RequestContextJsonRpcProvider extends JsonRpcProvider {
     // retrying forever inside an already-aborted context (or billing a shared
     // `eth_chainId` probe to that caller). Its own signal retires admission,
     // HTTP, and retry backoff when the provider is destroyed.
-    return rpcRequestContext.run(
+    return withRpcActivityObserver(undefined, () => rpcRequestContext.run(
       { requestClass: 'foreground', signal: this.#discoveryAbortController.signal },
       () => withRpcUsageIssuerContext({}, () => super._detectNetwork()),
-    );
+    ));
   }
 
   override async getNetwork(): Promise<Network> {
@@ -582,6 +616,22 @@ class RequestContextJsonRpcProvider extends JsonRpcProvider {
     return waitForActiveRpcRequest(super.getNetwork());
   }
 
+  /**
+   * #3591 — the send and nothing else. ethers' version starts `eth_blockNumber` and a network lookup
+   * beside `eth_sendRawTransaction`, each its own request here, and any of them failing rejects the
+   * call. A throttled read would then pass for a throttled send although the endpoint took the
+   * transaction, and the broadcast loop reads a throttled send as proof that it did not.
+   *
+   * The response is not replaceable, because that needs the block number: every caller here waits by
+   * hash and handles replacements itself.
+   */
+  override async broadcastTransaction(signedTx: string): Promise<TransactionResponse> {
+    const hash: unknown = await this._perform({ method: 'broadcastTransaction', signedTransaction: signedTx });
+    const tx = Transaction.from(signedTx);
+    if (tx.hash !== hash) throw new Error('the hash the endpoint returned did not match the signed transaction');
+    return this._wrapTransactionResponse(tx as unknown as TransactionResponseParams, this._network);
+  }
+
   override async send(
     method: string,
     params: Array<unknown> | Record<string, unknown>,
@@ -589,6 +639,7 @@ class RequestContextJsonRpcProvider extends JsonRpcProvider {
     const pending = {
       request: activeRpcRequestContext(),
       usage: captureRpcUsageIssuerContext(),
+      observer: captureRpcActivityObserver(),
     };
     // JsonRpcProvider.send performs this same lazy start before delegating. Do
     // it first so bootstrap network detection cannot consume a user payload's
@@ -597,9 +648,7 @@ class RequestContextJsonRpcProvider extends JsonRpcProvider {
     this.#pendingRequestContexts.push(pending);
     try {
       const result = await super.send(method, params);
-      if (!pending.request.signal?.aborted) {
-        try { pending.request.onProgress?.(); } catch { /* observer cannot change RPC outcome */ }
-      }
+      notifyRpcActivity(pending.observer, pending.request.signal);
       return result;
     } finally {
       // Destruction can reject a queued request before `_send` consumes it.
@@ -613,10 +662,10 @@ class RequestContextJsonRpcProvider extends JsonRpcProvider {
   ): Promise<Array<JsonRpcResult>> {
     const pending = this.#pendingRequestContexts.shift();
     if (!pending) return super._send(payload);
-    return rpcRequestContext.run(
+    return withRpcActivityObserver(pending.observer, () => rpcRequestContext.run(
       pending.request,
       () => withRpcUsageIssuerContext(pending.usage, () => super._send(payload)),
-    );
+    ));
   }
 }
 

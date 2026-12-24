@@ -1,3 +1,4 @@
+import { mapWithConcurrencyAbortAndDrain } from '../map-with-concurrency.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -12,20 +13,19 @@
 
 import {
   MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
-  assertSwmAuthorInventorySnapshotBindingV1,
+  assertLocalSwmInventoryBinding,
   canonicalizeCanonicalGraphScopedAuthorSealV1,
-  canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1,
-  canonicalizeSwmAuthorInventoryRowsBytesV1,
+  encodeSignedLocalSwmInventoryHead,
   computeCanonicalGraphScopedAuthorSealDigestV1,
   computeKaProjectionDigestV1,
   deriveSwmAuthorInventoryScopeFromHeadV1,
   parseCanonicalGraphScopedAuthorSealV1,
-  parseCanonicalSignedSwmAuthorInventoryHeadEnvelopeV1,
-  parseCanonicalSwmAuthorInventoryRowsV1,
+  parseSignedLocalSwmInventoryHead,
+  snapshotLocalSwmInventoryRows,
   type AuthorCatalogScopeV1,
   type SwmAuthorInventoryRowV1,
   type SwmAuthorInventoryScopeV1,
-  type SwmAuthorInventorySnapshotV1,
+  type LocalSwmInventorySnapshot,
 } from '@origintrail-official/dkg-core';
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 
@@ -35,6 +35,10 @@ import {
   assertExactFieldSetV1,
   snapshotPlainDataRecordV1,
 } from './inventory-v1/exact-record.js';
+
+import type { PagedCatalogEvidence } from './inventory-v1/swm-author-inventory-contracts.js';
+import { parsePagedInventoryHead } from './inventory-v1/paged-inventory-head.js';
+import { verifyPagedCatalogRows } from './inventory-v1/paged-inventory.js';
 
 export const RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1 =
   MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1;
@@ -68,7 +72,7 @@ export class Rfc64SwmInventoryCatalogReconcilerErrorV1 extends Error {
 }
 
 export interface PrepareRfc64SwmInventoryCatalogTargetInputV1 {
-  readonly snapshot: SwmAuthorInventorySnapshotV1;
+  readonly snapshot: LocalSwmInventorySnapshot | PagedCatalogEvidence;
   readonly signal?: AbortSignal;
   /**
    * Most rows resolved at once, at most 8 (the default). A caller whose
@@ -99,36 +103,18 @@ export interface PreparedRfc64SwmInventoryCatalogTargetV1 {
 export async function prepareRfc64SwmInventoryCatalogTargetV1(
   input: PrepareRfc64SwmInventoryCatalogTargetInputV1,
 ): Promise<PreparedRfc64SwmInventoryCatalogTargetV1> {
-  const snapshot = snapshotInventory(input?.snapshot);
-  if (snapshot.rows.length > RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1) {
-    fail(
-      'swm-catalog-reconcile-capacity',
-      `bounded R1.1 catalog target exceeds ${RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1} rows`,
-    );
-  }
+  const { rows, inventoryScope, inventoryHeadObjectDigest } = await authenticateCatalogSnapshot(input?.snapshot);
   if (typeof input?.resolveAsset !== 'function') {
     fail('swm-catalog-reconcile-input', 'resolveAsset must be a function');
   }
-  try {
-    await verifyControlEnvelopeIssuerSignatureV1(snapshot.head);
-  } catch (cause) {
-    fail(
-      'swm-catalog-reconcile-signature',
-      'SWM inventory head issuer signature is invalid',
-      cause,
-    );
-  }
-
-  const inventoryScope = Object.freeze(
-    deriveSwmAuthorInventoryScopeFromHeadV1(snapshot.head.payload),
-  );
   const catalogScope = Object.freeze({
     ...inventoryScope,
     bucketCount: '1',
   }) as AuthorCatalogScopeV1;
-  const assets = await resolveCatalogAssetsWithDrainV1(
-    snapshot.rows,
-    async (row, signal): Promise<Rfc64PublicCatalogSuccessorAssetInputV1> => {
+  const assets = await mapWithConcurrencyAbortAndDrain(
+    rows,
+    resolveConcurrencyV1(input.resolveConcurrency),
+    async (row, _index, signal): Promise<Rfc64PublicCatalogSuccessorAssetInputV1> => {
       let resolved: Rfc64PublicCatalogSuccessorAssetInputV1;
       try {
         signal.throwIfAborted();
@@ -145,60 +131,50 @@ export async function prepareRfc64SwmInventoryCatalogTargetV1(
       assertAssetBindsInventoryRow(asset, row);
       return asset;
     },
-    resolveConcurrencyV1(input.resolveConcurrency),
     input.signal,
   );
 
   return Object.freeze({
-    inventoryHeadObjectDigest: snapshot.head.objectDigest,
+    inventoryHeadObjectDigest,
     inventoryScope,
     catalogScope,
     assets: Object.freeze(assets),
   });
 }
 
-/** Failed repairs retain ownership of admitted reads until physical retirement. */
-async function resolveCatalogAssetsWithDrainV1<T>(
-  rows: readonly SwmAuthorInventoryRowV1[],
-  resolve: (row: Readonly<SwmAuthorInventoryRowV1>, signal: AbortSignal) => Promise<T>,
-  concurrency: number,
-  externalSignal?: AbortSignal,
-): Promise<T[]> {
-  externalSignal?.throwIfAborted();
-  const controller = new AbortController();
-  const results: T[] = [];
-  let next = 0;
-  let failed = false;
-  let failure: unknown;
-  const stop = (error: unknown) => {
-    if (failed) return;
-    failed = true;
-    failure = error;
-    controller.abort(error);
-  };
-  const onAbort = () => stop(externalSignal!.reason);
-  externalSignal?.addEventListener('abort', onAbort, { once: true });
-  try {
-    await Promise.all(Array.from({
-      length: Math.min(rows.length, concurrency),
-    }, async () => {
-      while (!failed && next < rows.length) {
-        const index = next++;
-        try {
-          results[index] = await resolve(rows[index]!, controller.signal);
-        } catch (error) {
-          stop(error);
-        }
-      }
-    }));
-  } finally {
-    externalSignal?.removeEventListener('abort', onAbort);
+function checkCatalogCapacity(count: number): void {
+  if (count > RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1) {
+    fail('swm-catalog-reconcile-capacity',
+      `bounded R1.1 catalog target exceeds ${RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1} rows`);
   }
-  if (failed) throw failure;
-  return results;
 }
 
-function snapshotInventory(input: unknown): SwmAuthorInventorySnapshotV1 {
+async function authenticateCatalogSnapshot(source: PrepareRfc64SwmInventoryCatalogTargetInputV1['snapshot']) {
+  if (source && typeof source === 'object' && 'pages' in source) {
+    const head = parsePagedInventoryHead(source.head);
+    const { pages } = source;
+    checkCatalogCapacity(head.payload.root?.count ?? 0);
+    return {
+      rows: verifyPagedCatalogRows(head.payload.namespace, head.payload.root, pages),
+      inventoryScope: Object.freeze({ ...head.payload.scope }),
+      inventoryHeadObjectDigest: head.objectDigest,
+    };
+  }
+  const { head, rows } = snapshotInventory(source);
+  checkCatalogCapacity(rows.length);
+  try {
+    await verifyControlEnvelopeIssuerSignatureV1(head);
+  } catch (cause) {
+    fail('swm-catalog-reconcile-signature', 'SWM inventory head issuer signature is invalid', cause);
+  }
+  return {
+    rows,
+    inventoryScope: Object.freeze(deriveSwmAuthorInventoryScopeFromHeadV1(head.payload)),
+    inventoryHeadObjectDigest: head.objectDigest,
+  };
+}
+
+function snapshotInventory(input: unknown): LocalSwmInventorySnapshot {
   try {
     const record = snapshotPlainDataRecordV1(input, 'R1.1 SWM inventory snapshot');
     assertExactFieldSetV1(
@@ -206,14 +182,12 @@ function snapshotInventory(input: unknown): SwmAuthorInventorySnapshotV1 {
       ['head', 'rows'],
       'R1.1 SWM inventory snapshot',
     );
-    const head = parseCanonicalSignedSwmAuthorInventoryHeadEnvelopeV1(
-      canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1(record.head as never),
+    const head = parseSignedLocalSwmInventoryHead(
+      encodeSignedLocalSwmInventoryHead(record.head as never),
     );
-    const rows = parseCanonicalSwmAuthorInventoryRowsV1(
-      canonicalizeSwmAuthorInventoryRowsBytesV1(record.rows as never),
-    );
+    const rows = snapshotLocalSwmInventoryRows(record.rows as LocalSwmInventorySnapshot['rows']);
     const snapshot = Object.freeze({ head, rows });
-    assertSwmAuthorInventorySnapshotBindingV1(snapshot);
+    assertLocalSwmInventoryBinding(snapshot);
     return snapshot;
   } catch (cause) {
     fail(

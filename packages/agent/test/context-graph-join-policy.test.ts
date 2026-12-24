@@ -2,16 +2,21 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { resolveWorkspaceAgentRecipientKeys } from '@origintrail-official/dkg-publisher';
+import { StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import {
   DKGEvent,
+  DKG_ONTOLOGY,
   PROTOCOL_JOIN_REQUEST,
+  SYSTEM_CONTEXT_GRAPHS,
   WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519,
   computeWorkspaceAgentEncryptionKeyProofPayload,
+  contextGraphDataGraphUri,
   encodeWorkspaceEncryptionKey,
   generateWorkspaceRecipientEncryptionKey,
 } from '@origintrail-official/dkg-core';
 import {
   DKGAgent,
+  agentFromPrivateKey,
   computeWorkspaceEncryptionKeysAttestationDigest,
   signAgentDelegation,
   type ContextGraphJoinPolicyAuditEvent,
@@ -926,6 +931,54 @@ describe('context graph open enrollment policy', () => {
     );
   }, 30_000);
 
+  it('answers a repeated request of an admitted member of a registered public graph as already a member (#3421)', async () => {
+    const { agent, owner } = await boot();
+    const contextGraphId = 'public-registered-member-repeat';
+    await agent.createContextGraph({
+      id: contextGraphId,
+      name: 'Registered public graph',
+      description: '',
+      accessPolicy: 0,
+      callerAgentAddress: owner.agentAddress,
+    });
+    const joiner = await agent.registerAgent('public-member', { framework: 'test' });
+    const first = await agent.signJoinRequest(contextGraphId, joiner.agentAddress);
+    await expect(agent.processIncomingJoinRequest(contextGraphId, first, joiner.name, agent.peerId))
+      .resolves.toMatchObject({ status: 'pending' });
+    await agent.approveJoinRequest(contextGraphId, joiner.agentAddress, owner.agentAddress);
+
+    // Registered on chain as public: its chain record names no participants,
+    // so the member recovery roster has none. The curator's allowlist does.
+    const registered = vi.spyOn(agent, 'resolveSwmRegisteredAuthority')
+      .mockResolvedValue({ kind: 'public', onChainId: 7n });
+    await expect(agent.getMemberRecoveryRosterSource(contextGraphId)).resolves.toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const repeat = await agent.signJoinRequest(contextGraphId, joiner.agentAddress);
+    await expect(agent.processIncomingJoinRequest(contextGraphId, repeat, joiner.name, agent.peerId))
+      .resolves.toMatchObject({ status: 'approved', alreadyMember: true });
+
+    expect(registered).toHaveBeenCalled();
+    expect(await agent.getJoinRequestStatus(contextGraphId, joiner.agentAddress)).toBe('approved');
+    expect(await agent.listPendingJoinRequests(contextGraphId)).toEqual([]);
+
+    // Only the graph's own metadata names its members: an agent that the
+    // replicated system graphs list as allowed still waits for the approver.
+    const listedElsewhere = await agent.registerAgent('listed-elsewhere', { framework: 'test' });
+    await (agent as any).store.insert([SYSTEM_CONTEXT_GRAPHS.ONTOLOGY, SYSTEM_CONTEXT_GRAPHS.AGENTS].map((systemGraph) => ({
+      subject: contextGraphDataGraphUri(contextGraphId),
+      predicate: DKG_ONTOLOGY.DKG_ALLOWED_AGENT,
+      object: JSON.stringify(listedElsewhere.agentAddress),
+      graph: contextGraphDataGraphUri(systemGraph),
+    })));
+    (agent as any).contextGraphMetaProjection.markDirty(contextGraphId);
+    expect((await agent.getCgMeta(contextGraphId)).allowedAgents.map((address: string) => address.toLowerCase()))
+      .not.toContain(listedElsewhere.agentAddress.toLowerCase());
+    const request = await agent.signJoinRequest(contextGraphId, listedElsewhere.agentAddress);
+    await expect(agent.processIncomingJoinRequest(contextGraphId, request, listedElsewhere.name, agent.peerId))
+      .resolves.toMatchObject({ status: 'pending' });
+    expect(await agent.getJoinRequestStatus(contextGraphId, listedElsewhere.agentAddress)).toBe('pending');
+  }, 30_000);
+
   it('requires a carrier-matched replay to cache keys before private manual approval', async () => {
     const { agent, owner, chain } = await boot();
     const contextGraphId = 'private-policy-cold-carrier-replay';
@@ -1010,6 +1063,7 @@ describe('context graph open enrollment policy', () => {
     await createPrivateCg(agent, contextGraphId, owner.agentAddress);
 
     const member = ethers.Wallet.createRandom();
+    await (agent as any).persistAgentToStore(agentFromPrivateKey(member.privateKey, 'member'));
     await agent.inviteAgentToContextGraph(contextGraphId, member.address, owner.agentAddress);
     const delegateePeerId = '12D3KooWOpenEnrollmentMemberPeer';
     const delegateeOpKey = ethers.Wallet.createRandom().address;
@@ -1398,6 +1452,39 @@ describe('context graph open enrollment policy', () => {
       second.name,
       agent.peerId,
     )).resolves.toMatchObject({ status: 'pending', reason: 'context-graph-rate-limit' });
+  }, 30_000);
+
+  it('defers an admission whose key the store cannot read, without waiving the join limits for its retry (#3366)', async () => {
+    const { agent, owner, policyStore } = await boot();
+    const contextGraphId = 'private-policy-store-busy';
+    await createPrivateCg(agent, contextGraphId, owner.agentAddress);
+    await agent.setContextGraphJoinPolicy(contextGraphId, {
+      mode: 'open',
+      maxMembers: 20,
+      maxApprovalsPerHour: 5,
+      acknowledgeOpenEnrollment: true,
+    }, owner.agentAddress);
+    const joiner = await agent.registerAgent('busy-store-joiner', { framework: 'test' });
+    const delegation = await agent.signJoinRequest(contextGraphId, joiner.agentAddress);
+    const store = (agent as any).store;
+    const query = store.query.bind(store);
+    let storeBusy = true;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql: unknown, options: any) => {
+      if (storeBusy && options?.source === 'publisher.workspaceRecipients.completeKeyCollect') {
+        throw new StoreSchedulerBusyError('queue_full', 'normal', 'publisher.workspaceRecipients.completeKeyCollect');
+      }
+      return query(sparql, options);
+    });
+
+    await expect(agent.processIncomingJoinRequest(contextGraphId, delegation, joiner.name, agent.peerId))
+      .rejects.toMatchObject({ name: 'RetryableJoinAdmissionError' });
+    // Only a membership repair waives the ingress limits; a deferred request pays them on every attempt.
+    expect(agent.hasRetryableContextGraphJoinAdmission(contextGraphId, delegation)).toBe(false);
+    expect(policyStore.audit.filter((event) => event.outcome === 'pending')).toEqual([]);
+
+    storeBusy = false;
+    await expect(agent.processIncomingJoinRequest(contextGraphId, delegation, joiner.name, agent.peerId))
+      .resolves.toMatchObject({ status: 'approved', autoApproved: true });
   }, 30_000);
 
   it('invalidates the sender-key epoch before a failing roster-version update', async () => {

@@ -1,19 +1,26 @@
-import React, { useMemo, useState, Suspense } from 'react';
-import { api } from '../../../api-wrapper.js';
-import { promoteAssertion, describePromoteResult, describePromoteError, knowledgeAssetPublish, partialPublishWarning, PARTIAL_PUBLISH_STATUS_SUFFIX, type PromoteOutcome, type PublishResult } from '../../../api.js';
-import { useMemoryEntities, canonicalEntityUri, isFirstClassEntity, type MemoryEntity, type Triple } from '../../../hooks/useMemoryEntities.js';
+import React, { lazy, useEffect, useMemo, useState, Suspense } from 'react';
+import { promoteAssertion, describePromoteResult, describePromoteError, knowledgeAssetPublish, partialPublishWarning, PARTIAL_PUBLISH_STATUS_SUFFIX, type SemanticMemoryLayer, type PromoteOutcome, type PublishResult } from '../../../api.js';
+import { canonicalEntityUri, isFirstClassEntity, type MemoryEntity, type Triple } from '../../../hooks/useMemoryEntities.js';
 import { decodeRdfStringLiteral } from '../../../../rdf-literal.js';
 import { useProjectProfileContext } from '../../../hooks/useProjectProfile.js';
 import { useAgentsContext, type AgentSummary } from '../../../hooks/useAgents.js';
+import { useProvenanceRecord } from '../../../hooks/useProvenanceRecord.js';
 import { AgentChip } from '../../../components/AgentChip.js';
+import { JsonViewer, parseJsonContainer } from '../../../components/common/JsonViewer.js';
+import { CodeBlock } from '../../../components/chat/CodeBlock.js';
 import { VerifiedIdentityBanner } from '../../../components/VerifiedIdentityBanner.js';
 import { GenUIEntityPanel } from '../../../genui/index.js';
 import { memoryGraphLabels } from '../../../lib/memoryLabels.js';
-import { useLayoutStore } from '../../../stores/layout.js';
-import { TRUST_COLORS, entityAuthorUri, transitionAgentUri, transitionAtISO, shortPred, entityMeta, getDescription, neighborhoodTriples, neutraliseBuiltinNamespaces, layerNoun, filterTriplesToEntities, formatTrailTimestamp, type KAPane } from '../helpers.js';
+import { trustColors, entityAuthorUri, transitionAgentUri, transitionAtISO, shortPred, entityMeta, getDescription, neighborhoodTriples, neutraliseBuiltinNamespaces, layerNoun, filterTriplesToEntities, formatTrailTimestamp, type KAPane } from '../helpers.js';
 import { GraphSurface, RdfGraph } from './graph.js';
+import { useGraphPalette } from '../../../hooks/useGraphPalette.js';
+import { LayerBadge, LayerGlyph, StatusGlyph } from '../../../components/ds/Badge.js';
+import { Loading } from '../../../components/ds/Loading.js';
+import { Breadcrumbs } from '../../../components/ds/Breadcrumbs.js';
+import { useContextGraphCrumb } from '../../../hooks/useContextGraphCrumb.js';
+import { SR_PROGRAM, SemanticProgramPanel } from './semantic-program-panel.js';
 
-// ─── KA Detail View (split-pane: content+triples+graph | provenance) ─────
+export const ProgramEditor = lazy(() => import('../../../components/Programs/ProgramEditor.js'));
 
 
 // Small sub-graph badge rendered next to cross-references so the user
@@ -36,7 +43,7 @@ export function SubGraphBadge({
   }, [entity.subGraphs]);
   if (!slug || !profile) return null;
   const binding = profile.forSubGraph(slug);
-  const color = binding?.color ?? '#64748b';
+  const color = binding?.color ?? 'var(--text-tertiary)';
   const icon = binding?.icon ?? '•';
   const label = binding?.displayName ?? slug;
   return (
@@ -204,7 +211,7 @@ export function VerifyOnDkgButton({
     <div className={`v10-ka-verify v10-ka-verify-${action.kind}`}>
       <div className="v10-ka-verify-head">
         <span className="v10-ka-verify-arrow">
-          {action.kind === 'promote' ? '◈' : '◉'}
+          <LayerGlyph layer={action.kind === 'promote' ? 'swm' : 'vm'} />
         </span>
         <span className="v10-ka-verify-title">{action.label}</span>
       </div>
@@ -214,23 +221,23 @@ export function VerifyOnDkgButton({
       )}
       {!result && (
         <button
-          className={`v10-ka-verify-btn ${action.kind}`}
+          className={`v10-ka-verify-btn ${action.kind} ds-btn ${action.kind === 'publish' ? 'ds-vm' : 'ds-swm'}`}
           onClick={handle}
           disabled={busy || action.disabled}
         >
           {busy ? action.busyCopy : action.label}
         </button>
       )}
-      {error && <div className="v10-ka-verify-err">✕ {error}</div>}
+      {error && <div className="v10-ka-verify-err"><StatusGlyph tone="danger" /> {error}</div>}
       {result && resultKind === 'promote' && isPromoteOutcome(result) && result.kind === 'success' && (
         <div className="v10-ka-verify-ok">
           <div className="v10-ka-verify-ok-row">
             <span className="v10-ka-verify-ok-lbl">Promoted</span>
             <span className="v10-ka-verify-ok-val">
-              ✓ {result.promotedCount} triple{result.promotedCount === 1 ? '' : 's'} now in Shared Memory
+              <StatusGlyph tone="success" /> {result.promotedCount} triple{result.promotedCount === 1 ? '' : 's'} now in Shared Memory
             </span>
           </div>
-          <div className="v10-ka-verify-hint" style={{ marginTop: 6 }}>
+          <div className="v10-ka-verify-hint v10-ka-verify-hint-gap">
             Refresh the entity to see the next step appear.
           </div>
         </div>
@@ -257,11 +264,11 @@ export function VerifyOnDkgButton({
             <div className="v10-ka-verify-ok-row">
               <span className="v10-ka-verify-ok-lbl">Status</span>
               <span className="v10-ka-verify-ok-val">
-                {!confirmed ? '✕' : partial ? '⚠' : '✓'} {result.status}{!confirmed ? ' (NOT on-chain)' : partial ? ` (${PARTIAL_PUBLISH_STATUS_SUFFIX})` : ''}
+                <StatusGlyph tone={!confirmed ? 'danger' : partial ? 'warning' : 'success'} /> {result.status}{!confirmed ? ' (NOT on-chain)' : partial ? ` (${PARTIAL_PUBLISH_STATUS_SUFFIX})` : ''}
               </span>
             </div>
             {partial && (
-              <div className="v10-ka-verify-hint" style={{ marginTop: 6 }}>
+              <div className="v10-ka-verify-hint v10-ka-verify-hint-gap">
                 {partialPublishWarning(result.contextGraphError)}
               </div>
             )}
@@ -275,7 +282,7 @@ export function VerifyOnDkgButton({
             ) : (
               <div className="v10-ka-verify-ok-row">
                 <span className="v10-ka-verify-ok-lbl">TX hash</span>
-                <span className="v10-ka-verify-ok-val">none — on-chain submission skipped</span>
+                <span className="v10-ka-verify-ok-val">None: on-chain submission skipped</span>
               </div>
             )}
             {result.blockNumber != null && (
@@ -301,14 +308,23 @@ export function KADetailView({ entity, allEntities, allTriples, onNavigate, onCl
   entity: MemoryEntity;
   allEntities: Map<string, MemoryEntity>;
   allTriples: Triple[];
-  onNavigate: (uri: string) => void;
+  onNavigate: (
+    uri: string,
+    originScrollKey?: string,
+    layerContext?: SemanticMemoryLayer,
+  ) => void;
   onClose: () => void;
   contextGraphId: string;
   onRefresh: () => void;
   onOpenAgent?: (uri: string) => void;
 }) {
   const [pane, setPane] = useState<KAPane>('content');
-  const theme = useLayoutStore(s => s.theme);
+  const palette = useGraphPalette();
+  const theme = palette.theme;
+  const [showProgramEditor, setShowProgramEditor] = useState(false);
+  const isTypeScriptProgram = entity.properties.get('https://origintrail.io/semantic-runtime/v1#language')
+    ?.some(value => decodeRdfStringLiteral(value) === 'typescript-v1');
+  useEffect(() => { setShowProgramEditor(false); }, [entity.uri]);
   const profile = useProjectProfileContext();
   const agents = useAgentsContext();
   const { icon, type } = entityMeta(entity, profile);
@@ -386,7 +402,7 @@ export function KADetailView({ entity, allEntities, allTriples, onNavigate, onCl
   );
 
   const graphOptions = useMemo(() => {
-    const focalColor = TRUST_COLORS[entity.trustLevel];
+    const focalColor = trustColors(palette)[entity.trustLevel];
     return {
       labelMode: 'humanized' as const,
       renderer: '2d' as const,
@@ -394,14 +410,14 @@ export function KADetailView({ entity, allEntities, allTriples, onNavigate, onCl
       style: {
         namespaceColors: neutraliseBuiltinNamespaces(focalColor),
         defaultNodeColor: focalColor,
-        defaultEdgeColor: '#475569',
+        defaultEdgeColor: palette.neutral.edge,
         edgeWidth: 1.0,
-        fontSize: 11,
+        fontSize: 11 /* px: the canvas renderer takes a number */,
       },
       hexagon: { baseSize: 7, minSize: 4, maxSize: 10, scaleWithDegree: true },
       focus: { maxNodes: 500, hops: 999 },
     };
-  }, [entity.trustLevel]);
+  }, [entity.trustLevel, palette]);
 
   // ViewConfig makes the opened entity visually focal (bigger hexagon)
   // and drives the `<CenterOnEntity>` child to pan the camera to it
@@ -422,18 +438,19 @@ export function KADetailView({ entity, allEntities, allTriples, onNavigate, onCl
   // disagree with the tab on overview-scoped opens. `entityTriples`
   // is already the filtered set the Triples tab counts rows from.
   const tripleCount = entityTriples.length;
+  const graphName = useContextGraphCrumb(contextGraphId).label;
 
   return (
     <div className="v10-ka-detail">
       <div className="v10-ka-header">
-        <button className="v10-ka-back" onClick={onClose}>← Back to Context Graph</button>
+        <Breadcrumbs items={[{ label: graphName, onClick: onClose }, { label: 'Knowledge Asset' }]} />
         <div className="v10-ka-header-left">
           <div className="v10-ka-label">{detailNoun}</div>
           <div className="v10-ka-name">
             {icon} {entity.label}
-            <span className={`v10-trust-badge ${layerBadge}`}>{layerLabel}</span>
+            <LayerBadge layer={layerBadge} label={layerLabel} size="sm" className={`v10-trust-badge ${layerBadge}`} />
           </div>
-          <div className="v10-ka-ual">{entity.uri} · {type} · {tripleCount} triples</div>
+          <div className="v10-ka-ual">{entity.uri}, {type}, {tripleCount} triples</div>
         </div>
         {(author || authorUri) && (
           <div className="v10-ka-header-author">
@@ -452,10 +469,10 @@ export function KADetailView({ entity, allEntities, allTriples, onNavigate, onCl
       <div className="v10-ka-split">
         {/* Left pane: Content / Triples / Graph */}
         <div className="v10-ka-left">
-          <div className="v10-content-tabs" style={{ margin: '0 -20px', padding: '0 20px', background: 'transparent' }}>
-            <button className={`v10-content-tab ${pane === 'content' ? 'active' : ''}`} onClick={() => setPane('content')}>Content</button>
-            <button className={`v10-content-tab ${pane === 'triples' ? 'active' : ''}`} onClick={() => setPane('triples')}>Triples</button>
-            <button className={`v10-content-tab ${pane === 'graph' ? 'active' : ''}`} onClick={() => setPane('graph')}>Graph</button>
+          <div className="v10-content-tabs v10-ka-tabs-flush">
+            <button className={`v10-content-tab ds-tab ${pane === 'content' ? 'active' : ''}`} onClick={() => setPane('content')}>Content</button>
+            <button className={`v10-content-tab ds-tab ${pane === 'triples' ? 'active' : ''}`} onClick={() => setPane('triples')}>Triples</button>
+            <button className={`v10-content-tab ds-tab ${pane === 'graph' ? 'active' : ''}`} onClick={() => setPane('graph')}>Graph</button>
           </div>
 
           {pane === 'content' && (
@@ -482,15 +499,45 @@ export function KADetailView({ entity, allEntities, allTriples, onNavigate, onCl
                 </div>
               )}
 
+              {entity.types.includes(SR_PROGRAM) && (
+                isTypeScriptProgram ? <div className="v10-ka-section">
+                  <div className="v10-ka-section-title">TypeScript Program</div>
+                  <button type="button" className="ds-btn ds-sm" onClick={() => setShowProgramEditor(true)}>Edit TypeScript Program</button>
+                  {showProgramEditor && <Suspense fallback={<p>Loading Program editor…</p>}>
+                    <ProgramEditor contextGraphId={contextGraphId}
+                      existing={{ label: entity.label, programIri: entity.uri, programLayer: entity.trustLevel === 'verified' ? 'vm' : entity.trustLevel === 'shared' ? 'swm' : 'wm' }}
+                      onClose={() => setShowProgramEditor(false)} onSaved={onRefresh}
+                      onExecution={(iri, layer) => { setShowProgramEditor(false); onNavigate(iri, undefined, layer); }} />
+                  </Suspense>}
+                </div> : <SemanticProgramPanel
+                  contextGraphId={contextGraphId}
+                  programIri={entity.uri}
+                  programLayer={entity.trustLevel === 'verified'
+                    ? 'vm'
+                    : entity.trustLevel === 'shared' ? 'swm' : 'wm'}
+                  onRefresh={onRefresh}
+                  onNavigate={onNavigate}
+                />
+              )}
+
               {entity.properties.size > 0 && (
                 <div className="v10-ka-section">
                   <div className="v10-ka-section-title">Properties</div>
-                  {[...entity.properties].map(([pred, vals]) => (
-                    <div key={pred} className="v10-ka-prop">
+                  {[...entity.properties].map(([pred, vals]) => {
+                    const programSource = entity.types.includes(SR_PROGRAM) && pred === 'https://origintrail.io/semantic-runtime/v1#source';
+                    const parsed = vals.map(parseJsonContainer);
+                    const structured = programSource || parsed.some(value => value !== undefined);
+                    return <div key={pred} className={`v10-ka-prop${structured ? ' v10-ka-prop-structured' : ''}`}>
                       <span className="v10-ka-prop-key">{shortPred(pred)}</span>
-                      <span className="v10-ka-prop-val">{vals.join(', ')}</span>
-                    </div>
-                  ))}
+                      <div className="v10-ka-prop-val">{programSource
+                        ? vals.map((code, index) => <div className="v10-ka-program-source" key={index} aria-label="Program source"><CodeBlock code={code} lang={isTypeScriptProgram ? 'typescript' : undefined} /></div>)
+                        : structured
+                        ? vals.map((text, index) => parsed[index] === undefined
+                          ? <div key={index}>{text}</div>
+                          : <JsonViewer key={index} value={parsed[index]!} label={`${shortPred(pred)} JSON`} />)
+                        : vals.join(', ')}</div>
+                    </div>;
+                  })}
                 </div>
               )}
 
@@ -534,10 +581,10 @@ export function KADetailView({ entity, allEntities, allTriples, onNavigate, onCl
           )}
 
           {pane === 'triples' && (
-            <div style={{ marginTop: 8, overflowX: 'auto', border: '1px solid var(--border-default)', borderRadius: 6 }}>
-              <table className="v10-ka-triples-table">
+            <div className="v10-ka-table-wrap">
+              <div className="ds-table-scroll"><table className="v10-ka-triples-table">
                 <thead>
-                  <tr><th>Subject</th><th>Predicate</th><th>Object</th></tr>
+                  <tr><th className="ds-table-head">Subject</th><th className="ds-table-head">Predicate</th><th className="ds-table-head">Object</th></tr>
                 </thead>
                 <tbody>
                   {entityTriples.slice(0, 50).map((t, i) => (
@@ -548,8 +595,8 @@ export function KADetailView({ entity, allEntities, allTriples, onNavigate, onCl
                     </tr>
                   ))}
                 </tbody>
-              </table>
-              <div style={{ fontSize: 10, color: 'var(--text-tertiary)', fontFamily: 'var(--font-mono)', padding: '6px 8px' }}>
+              </table></div>
+              <div className="v10-ka-table-note">
                 {Math.min(entityTriples.length, 50)} of {entityTriples.length} triples shown
               </div>
             </div>
@@ -563,14 +610,14 @@ export function KADetailView({ entity, allEntities, allTriples, onNavigate, onCl
               className="v10-ka-graph-shell"
               renderGraph={(expanded) => (
                 renderHoodTriples.length > 0 ? (
-                  <Suspense fallback={<span className="v10-graph-placeholder">Loading graph...</span>}>
+                  <Suspense fallback={<Loading label="Loading graph…" block className="v10-graph-placeholder" />}>
                     <RdfGraph
                       key={`${entity.uri}:${expanded ? 'expanded' : 'inline'}`}
                       data={renderHoodTriples}
                       format="triples"
                       options={graphOptions}
                       viewConfig={entityViewConfig}
-                      style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
+                      className="v10-graph-fill"
                       onNodeClick={(n: any) => n?.id && n.id !== entity.uri && onNavigate(n.id)}
                       initialFit
                       initialFocus={entity.uri}
@@ -594,8 +641,8 @@ export function KADetailView({ entity, allEntities, allTriples, onNavigate, onCl
             entityUri={entity.uri}
             enabled={entity.trustLevel === 'verified'}
           />
-          <div className="v10-ka-section-title">Provenance Trail</div>
-          <ProvenanceTrail entity={entity} />
+          <div className="v10-ka-section-title">Provenance trail</div>
+          <ProvenanceTrail entity={entity} contextGraphId={contextGraphId} />
 
           {/* Verify on DKG — prominent CTA for WM/SWM entities */}
           <VerifyOnDkgButton
@@ -605,24 +652,24 @@ export function KADetailView({ entity, allEntities, allTriples, onNavigate, onCl
           />
 
           {/* Trust Summary */}
-          <div style={{ marginTop: 16, padding: '10px 12px', borderRadius: 6, background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)' }}>
-            <div className="v10-ka-section-title" style={{ marginBottom: 6 }}>Entity Summary</div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4, fontSize: 10 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ color: 'var(--text-tertiary)' }}>Type</span>
-                <span style={{ color: 'var(--text-primary)', fontWeight: 600, fontFamily: 'var(--font-mono)' }}>{type}</span>
+          <div className="v10-ka-meta-line">
+            <div className="v10-ka-section-title v10-ka-meta-title">Entity summary</div>
+            <div className="v10-ka-meta-grid">
+              <div className="v10-ka-meta-row">
+                <span className="v10-ka-meta-label">Type</span>
+                <span className="v10-ka-meta-value">{type}</span>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ color: 'var(--text-tertiary)' }}>Triples</span>
-                <span style={{ color: 'var(--text-primary)', fontWeight: 600, fontFamily: 'var(--font-mono)' }}>{tripleCount}</span>
+              <div className="v10-ka-meta-row">
+                <span className="v10-ka-meta-label">Triples</span>
+                <span className="v10-ka-meta-value">{tripleCount}</span>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ color: 'var(--text-tertiary)' }}>Links</span>
-                <span style={{ color: 'var(--text-primary)', fontWeight: 600, fontFamily: 'var(--font-mono)' }}>{entity.connections.length}</span>
+              <div className="v10-ka-meta-row">
+                <span className="v10-ka-meta-label">Links</span>
+                <span className="v10-ka-meta-value">{entity.connections.length}</span>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ color: 'var(--text-tertiary)' }}>Layer</span>
-                <span style={{ color: 'var(--text-primary)', fontWeight: 600, fontFamily: 'var(--font-mono)' }}>{layerLabel.split(' ')[0]}</span>
+              <div className="v10-ka-meta-row">
+                <span className="v10-ka-meta-label">Layer</span>
+                <span className="v10-ka-meta-value">{layerLabel.split(' ')[0]}</span>
               </div>
             </div>
           </div>
@@ -633,21 +680,19 @@ export function KADetailView({ entity, allEntities, allTriples, onNavigate, onCl
 }
 
 // ─── Provenance Trail ───────────────────────────────────────
-// Layer-by-layer history with per-step agent attribution. Each step
-// shows which agent fired the transition plus (when present) the
-// timestamp. In the absence of per-transition predicates the step
-// falls back to the entity's `prov:wasAttributedTo` so the trail
-// always names *someone* — the demo data relies on this fallback
-// because our seed scripts promote / publish in bulk without writing
-// per-step attribution. When live agents start calling the write
-// path they'll emit agent:promotedBy / agent:publishedBy and the
-// fallback stops firing.
-export function ProvenanceTrail({ entity }: { entity: MemoryEntity }) {
+// Layer-by-layer history: who fired each transition, and when. What the
+// entity itself states about a step comes first (seeded data), whole, so its
+// agent is never paired with another source's time. Otherwise the step shows
+// what the node recorded. A step with neither shows only that it happened:
+// the entity's author is in the header, and need not be who promoted or
+// published it.
+export function ProvenanceTrail({ entity, contextGraphId }: { entity: MemoryEntity; contextGraphId: string }) {
   const agents = useAgentsContext();
+  const recorded = useProvenanceRecord(contextGraphId, entity);
 
   const step = (kind: 'created' | 'promoted' | 'published') => {
-    const uri = transitionAgentUri(entity, kind);
-    const at  = transitionAtISO(entity, kind);
+    const stated = { agentUri: transitionAgentUri(entity, kind), at: transitionAtISO(entity, kind) };
+    const { agentUri: uri, at } = stated.agentUri || stated.at ? stated : recorded[kind] ?? stated;
     const agent = uri ? agents?.get(uri) : null;
     return { uri, at, agent };
   };

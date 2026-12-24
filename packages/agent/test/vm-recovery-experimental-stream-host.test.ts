@@ -86,7 +86,7 @@ describe('experimental public Core streaming recovery host', () => {
       onChainCgId: h.contextGraphId,
       peerId: older,
       attempts: [{
-        entry: { index: 0, target: h.targets[0]!, prepared: { slotKey: 'fixture', suppressed: false } },
+        entry: { target: h.targets[0]!, record: undefined },
         installedRecord: undefined,
         candidatePeerIds: [older, core],
       }],
@@ -132,7 +132,7 @@ describe('experimental public Core streaming recovery host', () => {
       onChainCgId: h.contextGraphId,
       peerId: older,
       attempts: [{
-        entry: { index: 0, target: h.targets[0]!, prepared: { slotKey: 'fixture', suppressed: false } },
+        entry: { target: h.targets[0]!, record: undefined },
         installedRecord: undefined,
         candidatePeerIds: [older, core],
       }],
@@ -162,7 +162,7 @@ describe('experimental public Core streaming recovery host', () => {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       h.internals.vmReconcileTransportBudgetPolicy.recordAdmitted(h.targets[1]!, older);
     }
-    h.internals.vmReconcileRotationState.clear();
+    h.internals.vmReconcileRotationPolicy.clear();
     expect(h.internals.vmReconcileTransportBudgetPolicy.attemptOrdinal(h.targets[1]!, older)).toBe(3);
     await h.run();
     expect(h.attemptTimeouts.some((attempt) => attempt.peerId === older
@@ -190,8 +190,7 @@ describe('experimental public Core streaming recovery host', () => {
     for (let pass = 0; pass < 4; pass += 1) {
       // The absence-proof record can expire or be evicted between sweeps; the
       // admitted physical-attempt cadence remains independent of that record.
-      h.internals.vmReconcileRotationState.clear();
-      h.internals.vmReconcileRotationAdmissionCursorByCg.set(cg, 0);
+      h.internals.vmReconcileRotationPolicy.clear();
       h.internals.clearVmReconcileActiveFetchCooldown(cg);
       await h.run();
     }
@@ -218,7 +217,7 @@ describe('experimental public Core streaming recovery host', () => {
     expect(result.outcomes.size).toBe(11); expect(result.continuationOrdinal).toBe(11);
     expect(h.internals.preferredSyncPeers.get(cg)).toBe(older);
     for (const ordinal of [11, 12]) {
-      const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[ordinal]!))!;
+      const record = h.internals.vmReconcileRotationPolicy.inspection.get(h.internals.vmReconcileRotationPolicy.slotKey(h.targets[ordinal]!))!;
       expect([...record.candidatePeerIds]).toEqual([older, core]);
       expect(record.attemptedPeerIds.size).toBe(0); expect(record.cleanAbsentPeerIds.size).toBe(0);
     }
@@ -233,8 +232,17 @@ describe('experimental public Core streaming recovery host', () => {
     expect(h.transportModes).toEqual(['stream-preferred', 'stream-required']);
   });
 
-  it.each(['unset', '0', 'private', 'unknown-authority', 'no-protocol', 'not-core'] as const)('retains ordinary ordering/large-KA singleton limits when %s', async guard => {
-    vi.stubEnv('DKG_EXACT_BATCH_STREAM_ENABLED', guard === 'unset' ? undefined : guard === '0' ? '0' : '1');
+  it('selects a public capable core without a stream environment override', async () => {
+    vi.stubEnv('DKG_EXACT_BATCH_STREAM_ENABLED', undefined);
+    vi.stubEnv('DKG_EXPERIMENTAL_EXACT_BATCH_STREAM', undefined);
+    const h = await harness();
+    await h.run();
+    expect(h.fetched[0]!.peerId).toBe(core);
+    expect(h.transportModes).toContain('stream-preferred');
+  });
+
+  it.each(['0', 'private', 'unknown-authority', 'no-protocol', 'not-core'] as const)('retains ordinary ordering/large-KA singleton limits when %s', async guard => {
+    vi.stubEnv('DKG_EXACT_BATCH_STREAM_ENABLED', guard === '0' ? '0' : '1');
     const h = await harness({ public: guard !== 'private', core: guard !== 'not-core', advertised: guard !== 'no-protocol' });
     if (guard === 'unknown-authority') h.authority.mockResolvedValue({ kind: 'unknown' } as never);
     await h.run();
@@ -242,7 +250,7 @@ describe('experimental public Core streaming recovery host', () => {
     expect(h.fetched.every(({ uals }) => uals.length === 1)).toBe(true);
     expect(h.transportModes.every(mode => mode === 'legacy')).toBe(true);
     expect(h.attemptTimeouts.every((attempt) => attempt.totalTimeoutMs === undefined)).toBe(true);
-    if (guard === 'unset' || guard === '0' || guard === 'not-core' || guard === 'no-protocol') expect(h.authority).not.toHaveBeenCalled();
+    if (guard === '0' || guard === 'not-core' || guard === 'no-protocol') expect(h.authority).not.toHaveBeenCalled();
   });
 
   it.each(['unknown', 'oversize'] as const)('retains legacy singleton wire for %s footprints even on a public supported Core', async footprint => {
@@ -351,8 +359,8 @@ async function streamHolderHarness(options: {
         h.targets.filter(target => !h.recovered.has(target.ordinal)), 100, () => true);
       return asked.slice(before);
     },
-    record: (ordinal: number) => h.internals.vmReconcileRotationState.get(
-      h.internals.vmReconcileRotationSlotKey(h.targets[ordinal]!)),
+    record: (ordinal: number) => h.internals.vmReconcileRotationPolicy.inspection.get(
+      h.internals.vmReconcileRotationPolicy.slotKey(h.targets[ordinal]!)),
     /** The peers asked for one target, in order. */
     askedFor: (ordinal: number) => h.fetched.filter(({ uals }) => uals.includes(h.targets[ordinal]!.ual)).map(({ peerId }) => peerId),
     setbackLines: () => info.mock.calls.map(([, message]) => String(message))
@@ -530,8 +538,8 @@ describe('a stream Core whose attempt ended without a verdict on its data', () =
       expect(peersOf(await h.runPending())).toEqual([core, older, olderB]);
 
       if (boundary === 'recovery is closed') {
-        h.internals.closeVmReconcileRotationState();
-        h.internals.openVmReconcileRotationState();
+        h.internals.workLifetime.close(); h.internals.closeVmReconcileRotationState();
+        h.internals.workLifetime.open(); h.internals.openVmReconcileRotationState();
       } else {
         h.internals.clearVmReconcileRotationStateForContextGraph(cg);
       }

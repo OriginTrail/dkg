@@ -103,11 +103,16 @@ describe('handleEventsQuery', () => {
     expect(event.readPoint).toEqual({ id: 'urn:epc:id:sgln:4012345.00001.0' });
     expect(event.bizLocation).toEqual({ id: 'urn:epc:id:sgln:4012345.00001.0' });
 
-    expect(calls).toHaveLength(1);
-    expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:test-cg>');
-    // The events query references the CG's `_private` partition, so the
-    // engine must be told to allow it (else the scope guard rejects it).
-    expect(calls[0].opts).toEqual({ contextGraphId: CONTEXT_GRAPH_ID, includePrivate: true });
+    // One query finds the events of the page and one reads their fields.
+    expect(calls).toHaveLength(2);
+    for (const { sparql, opts } of calls) {
+      expect(sparql).toContain('GRAPH <did:dkg:context-graph:test-cg>');
+      // The events query reads the CG's `_private` partition, so the engine
+      // must be told to allow it, and no private graph of a single asset.
+      expect(opts).toEqual({ contextGraphId: CONTEXT_GRAPH_ID, includePrivate: 'root-graph' });
+    }
+    const graphs = calls.map(({ sparql }) => [...new Set(sparql.match(/GRAPH <[^>]+>/g))].sort());
+    expect(graphs[0]).toEqual(graphs[1]);
   });
 
   it('returns multiple events in eventList', async () => {
@@ -199,23 +204,18 @@ describe('handleEventsQuery', () => {
         'dkg:ual': 'did:dkg:mock:no-filter-2',
       }),
     ]);
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(2);
   });
 
   it('throws EpcisQueryError with 400 when date range is invalid', async () => {
     const { engine } = createTrackingQueryEngine();
 
-    try {
-      await handleEventsQuery(
-        new URLSearchParams('epc=urn:test&from=2024-12-31T00:00:00Z&to=2024-01-01T00:00:00Z'),
-        { contextGraphId: CONTEXT_GRAPH_ID, queryEngine: engine, basePath: BASE_PATH },
-      );
-      expect.fail('should have thrown');
-    } catch (err) {
-      expect(err).toBeInstanceOf(EpcisQueryError);
-      expect((err as EpcisQueryError).statusCode).toBe(400);
-      expect((err as EpcisQueryError).message).toMatch(/date range/i);
-    }
+    const result = handleEventsQuery(
+      new URLSearchParams('epc=urn:test&from=2024-12-31T00:00:00Z&to=2024-01-01T00:00:00Z'),
+      { contextGraphId: CONTEXT_GRAPH_ID, queryEngine: engine, basePath: BASE_PATH },
+    );
+    await expect(result).rejects.toBeInstanceOf(EpcisQueryError);
+    await expect(result).rejects.toMatchObject({ statusCode: 400, message: expect.stringMatching(/date range/i) });
   });
 
   it('passes eventType filter through to SPARQL query', async () => {
@@ -259,7 +259,7 @@ describe('handleEventsQuery', () => {
       { contextGraphId: CONTEXT_GRAPH_ID, queryEngine: engine, basePath: BASE_PATH },
     );
 
-    expect(calls[0].sparql).toContain('epcis:readPoint <urn:epc:id:sgln:4012345.00001.0>');
+    expect(calls[0].sparql).toContain('?event ?_epcis_readPoint_filter <urn:epc:id:sgln:4012345.00001.0>');
   });
 
   it('passes extension configurationId and shipmentId filters through to SPARQL', async () => {
@@ -321,7 +321,7 @@ describe('handleEventsQuery', () => {
   });
 
   it('defaults to perPage=30 (requests 31 from SPARQL)', async () => {
-    const { engine, calls } = createTrackingQueryEngine([]);
+    const { engine, calls } = createTrackingQueryEngine([makeBindings()]);
 
     await handleEventsQuery(
       new URLSearchParams(''),
@@ -329,7 +329,8 @@ describe('handleEventsQuery', () => {
     );
 
     expect(calls[0].sparql).toContain('LIMIT 31');
-    expect(calls[0].sparql).toContain('OFFSET 0');
+    expect(calls[1].sparql).toContain('LIMIT 31');
+    expect(calls[1].sparql).toContain('OFFSET 0');
   });
 
   it('queries finalized canonical partition by default', async () => {
@@ -342,7 +343,7 @@ describe('handleEventsQuery', () => {
 
     expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:test-cg>');
     expect(calls[0].sparql).not.toContain('GRAPH <did:dkg:context-graph:test-cg/_shared_memory>');
-    expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:test-cg/_private>');
+    expect(calls[0].sparql).toContain('?dataGraph = <did:dkg:context-graph:test-cg/_private>');
   });
 
   it('queries shared memory partition when finalized=false', async () => {
@@ -354,7 +355,7 @@ describe('handleEventsQuery', () => {
     );
 
     expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:test-cg/_shared_memory>');
-    expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:test-cg/_private>');
+    expect(calls[0].sparql).toContain('?dataGraph = <did:dkg:context-graph:test-cg/_private>');
     expect(calls[0].sparql).toContain('dkg:privateDataAnchor "true"');
   });
 
@@ -377,7 +378,7 @@ describe('handleEventsQuery', () => {
     );
 
     expect(calls[0].sparql).toContain('dkg:privateDataAnchor "true"');
-    expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:test-cg/_private>');
+    expect(calls[0].sparql).toContain('?dataGraph = <did:dkg:context-graph:test-cg/_private>');
     expect(body.epcisBody.queryResults.resultsBody.eventList).toEqual([
       expect.objectContaining({
         type: 'ObjectEvent',
@@ -397,14 +398,11 @@ describe('handleEventsQuery', () => {
     );
 
     // Orphan exclusion: the private event subject must equal the public
-    // anchor subject. We express the join by reusing `?event` across both
-    // graphs (SPARQL native bind-by-name) instead of `FILTER(?event = ?root)`,
-    // because some triplestores fail to bridge URI bindings across graph
-    // contexts via FILTER and the anchored payload otherwise stays empty
-    // on live data.
+    // anchor subject. Both patterns use `?event` for it. A comparison like
+    // `FILTER(?event = ?root)` left the payload out on some stores.
     expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:test-cg/_shared_memory>');
     expect(calls[0].sparql).toContain('?event dkg:privateDataAnchor "true" .');
-    expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:test-cg/_private>');
+    expect(calls[0].sparql).toContain('?dataGraph = <did:dkg:context-graph:test-cg/_private>');
     expect(calls[0].sparql).not.toContain('FILTER(?event = ?root)');
   });
 
@@ -594,9 +592,9 @@ describe('handleEventsQuery — per-request sub-graph', () => {
     // never populates — finalized sub-graph queries returned zero rows.
     expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:test-cg/research>');
     expect(calls[0].sparql).not.toContain('GRAPH <did:dkg:context-graph:test-cg/context/research>');
-    expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:test-cg/research/_private>');
+    expect(calls[0].sparql).toContain('?dataGraph = <did:dkg:context-graph:test-cg/research/_private>');
     expect(calls[0].sparql).not.toContain('GRAPH <did:dkg:context-graph:test-cg>');
-    expect(calls[0].sparql).not.toContain('GRAPH <did:dkg:context-graph:test-cg/_private>');
+    expect(calls[0].sparql).not.toContain('?dataGraph = <did:dkg:context-graph:test-cg/_private>');
     // Bug 3: the handler MUST thread `subGraphName` into the engine options so
     // the scope guard admits `<cg>/<sub>` (+ `<cg>/<sub>/_private`). Without it
     // every sub-graph events request fails with "Scoped query violation".
@@ -604,7 +602,7 @@ describe('handleEventsQuery — per-request sub-graph', () => {
     expect(calls[0].opts).toMatchObject({
       contextGraphId: CONTEXT_GRAPH_ID,
       subGraphName: 'research',
-      includePrivate: true,
+      includePrivate: 'root-graph',
     });
     expect(calls[0].opts.graphSuffix).toBeUndefined();
   });
@@ -623,9 +621,9 @@ describe('handleEventsQuery — per-request sub-graph', () => {
     );
 
     expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:test-cg/research/_shared_memory>');
-    expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:test-cg/research/_private>');
+    expect(calls[0].sparql).toContain('?dataGraph = <did:dkg:context-graph:test-cg/research/_private>');
     expect(calls[0].sparql).not.toContain('GRAPH <did:dkg:context-graph:test-cg/_shared_memory>');
-    expect(calls[0].sparql).not.toContain('GRAPH <did:dkg:context-graph:test-cg/_private>');
+    expect(calls[0].sparql).not.toContain('?dataGraph = <did:dkg:context-graph:test-cg/_private>');
     // Bug 3: finalized=false routes the read to the SWM partition, so the
     // handler must thread BOTH `subGraphName` and `graphSuffix:'_shared_memory'`
     // (else the guard rejects `<cg>/<sub>/_shared_memory[_meta]`).
@@ -633,7 +631,7 @@ describe('handleEventsQuery — per-request sub-graph', () => {
       contextGraphId: CONTEXT_GRAPH_ID,
       subGraphName: 'research',
       graphSuffix: '_shared_memory',
-      includePrivate: true,
+      includePrivate: 'root-graph',
     });
   });
 
@@ -650,10 +648,10 @@ describe('handleEventsQuery — per-request sub-graph', () => {
     );
 
     expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:test-cg>');
-    expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:test-cg/_private>');
+    expect(calls[0].sparql).toContain('?dataGraph = <did:dkg:context-graph:test-cg/_private>');
     expect(calls[0].sparql).not.toContain('test-cg/research');
     // Finalized canonical root route: no sub-graph, no SWM suffix.
-    expect(calls[0].opts).toMatchObject({ contextGraphId: CONTEXT_GRAPH_ID, includePrivate: true });
+    expect(calls[0].opts).toMatchObject({ contextGraphId: CONTEXT_GRAPH_ID, includePrivate: 'root-graph' });
     expect(calls[0].opts.subGraphName).toBeUndefined();
     expect(calls[0].opts.graphSuffix).toBeUndefined();
   });
@@ -673,7 +671,7 @@ describe('handleEventsQuery — per-request sub-graph', () => {
     expect(calls[0].opts).toMatchObject({
       contextGraphId: CONTEXT_GRAPH_ID,
       graphSuffix: '_shared_memory',
-      includePrivate: true,
+      includePrivate: 'root-graph',
     });
     expect(calls[0].opts.subGraphName).toBeUndefined();
   });

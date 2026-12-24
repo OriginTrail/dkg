@@ -106,14 +106,23 @@ export function contextGraphSubscriptionSyncPremisesEqual(
   current: ContextGraphSub | undefined,
 ): boolean {
   if (captured === undefined || current === undefined) return false;
+  return contextGraphSubscriptionAdmissionPremisesEqual(captured, current)
+    // `metaSynced === false` and an absent value are read differently.
+    && captured.metaSynced === current.metaSynced
+    && (captured.pendingMeta === true) === (current.pendingMeta === true);
+}
+
+/** Admission and chain binding, before metadata readiness has been established. */
+export function contextGraphSubscriptionAdmissionPremisesEqual(
+  captured: ContextGraphSub | undefined,
+  current: ContextGraphSub | undefined,
+): boolean {
+  if (captured === undefined || current === undefined) return false;
   return captured.subscribed === current.subscribed
     && (captured.coreHosted === true) === (current.coreHosted === true)
     && captured.syncMode === current.syncMode
     && captured.onChainId === current.onChainId
-    && captured.onChainHash === current.onChainHash
-    // `metaSynced === false` and an absent value are read differently.
-    && captured.metaSynced === current.metaSynced
-    && (captured.pendingMeta === true) === (current.pendingMeta === true);
+    && captured.onChainHash === current.onChainHash;
 }
 
 /**
@@ -139,6 +148,22 @@ export function mayAdoptContextGraphWireSubscription(
 ): boolean {
   return next.subscribed === true || next.coreHosted === true
     || (wire.subscribed !== true && wire.coreHosted !== true);
+}
+
+/** One projection owns verified wire adoption for both ordinary writes and activation. */
+export function projectContextGraphWireAdoption(
+  next: ContextGraphSubInput, wire: ContextGraphSub | undefined,
+  localWireId: string, explicitNextWireId: string | undefined,
+): { adopts: boolean; next: ContextGraphSubInput } {
+  const adopts = wire !== undefined && mayAdoptContextGraphWireSubscription(next, wire)
+    && (explicitNextWireId === undefined || explicitNextWireId === localWireId)
+    && (next.onChainId === undefined || wire.onChainId === undefined || next.onChainId === wire.onChainId);
+  return { adopts, next: {
+    ...next,
+    ...(adopts && next.onChainId === undefined ? { onChainId: wire.onChainId } : {}),
+    ...(adopts && next.onChainHash === undefined ? { onChainHash: localWireId } : {}),
+    ...(adopts && wire.coreHosted === true ? { coreHosted: true } : {}),
+  } };
 }
 
 export function resolveContextGraphSyncMode(input: {
@@ -232,19 +257,9 @@ export function projectContextGraphSubscriptionPersistence(input: {
   return {
     action: 'save',
     persistMemberIntent,
-    record: {
-      id: input.contextGraphId,
-      name: sub.name,
-      subscribed: persistMemberIntent && sub.subscribed,
-      synced: persistMemberIntent && sub.synced,
-      sharedMemorySynced: persistMemberIntent ? sub.sharedMemorySynced : false,
-      metaSynced: persistMemberIntent ? sub.metaSynced : false,
-      onChainId: sub.onChainId,
-      onChainHash: sub.onChainHash,
-      lastReconciledOrdinal: sub.lastReconciledOrdinal,
-      coreHosted: sub.coreHosted,
-      syncScoped: persistMemberIntent && input.syncScoped,
-    },
+    record: projectContextGraphSubscriptionRecord(input.contextGraphId, sub, {
+      persistMemberIntent, syncScoped: input.syncScoped,
+    }),
   };
 }
 
@@ -253,18 +268,29 @@ export function projectContextGraphJoinSubscriptionRecord(
   contextGraphId: string,
   subscription: ContextGraphSub,
 ): ContextGraphSubscriptionRecord {
+  return projectContextGraphSubscriptionRecord(contextGraphId, subscription, {
+    persistMemberIntent: true, syncScoped: true,
+  });
+}
+
+/** One field projection; callers own which member intent is durable. */
+function projectContextGraphSubscriptionRecord(
+  contextGraphId: string,
+  sub: ContextGraphSub,
+  { persistMemberIntent, syncScoped }: { persistMemberIntent: boolean; syncScoped: boolean },
+): ContextGraphSubscriptionRecord {
   return {
     id: contextGraphId,
-    name: subscription.name,
-    subscribed: subscription.subscribed,
-    synced: subscription.synced,
-    sharedMemorySynced: subscription.sharedMemorySynced,
-    metaSynced: subscription.metaSynced,
-    onChainId: subscription.onChainId,
-    onChainHash: subscription.onChainHash,
-    lastReconciledOrdinal: subscription.lastReconciledOrdinal,
-    coreHosted: subscription.coreHosted,
-    syncScoped: true,
+    name: sub.name,
+    subscribed: persistMemberIntent && sub.subscribed,
+    synced: persistMemberIntent && sub.synced,
+    sharedMemorySynced: persistMemberIntent ? sub.sharedMemorySynced : false,
+    metaSynced: persistMemberIntent ? sub.metaSynced : false,
+    onChainId: sub.onChainId,
+    onChainHash: sub.onChainHash,
+    lastReconciledOrdinal: sub.lastReconciledOrdinal,
+    coreHosted: sub.coreHosted,
+    syncScoped: persistMemberIntent && syncScoped,
   };
 }
 
@@ -331,4 +357,13 @@ export async function projectContextGraphSubscriptionPersistenceWithSavedHosting
     ...hosted.record, coreHosted: input.subscription.coreHosted,
   });
   return record.coreHosted === true ? { ...hosted, record } : projection;
+}
+
+/** Readiness is transient; these fields identify the persisted membership intent. */
+export function sameSubscriptionIntent(left: ContextGraphSubscriptionRecord, right: ContextGraphSubscriptionRecord): boolean {
+  return left.id === right.id && left.subscribed === right.subscribed
+    && (left.coreHosted === true) === (right.coreHosted === true) && left.syncScoped === right.syncScoped;
+}
+export function sameDurableSubscriptionIntent(left: ContextGraphSubscriptionRecord, right: ContextGraphSubscriptionRecord): boolean {
+  return sameSubscriptionIntent(left, right) && left.onChainId === right.onChainId && left.onChainHash === right.onChainHash;
 }

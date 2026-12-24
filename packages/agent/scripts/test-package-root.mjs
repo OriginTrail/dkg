@@ -25,6 +25,19 @@ const publicCatalogActivation = await import(
 const chainAuthorityReadBudgets = await import(
   '@origintrail-official/dkg-agent/chain-authority-read-budgets'
 );
+const inventoryRollback = await import('@origintrail-official/dkg-agent/rfc64/inventory-v1/rollback');
+const inventoryOpener = await import('@origintrail-official/dkg-agent/dist/rfc64/inventory-v1/open.js');
+for (const name of [
+  'acquireInventoryLease', 'releaseInventoryLease', 'readIdentity', 'schemaMatches',
+  'isBusySqliteError', 'readValidSqliteHeaderIdentity', 'prepareSecureDirectory',
+  'assertOwnedUnitOwners', 'rejectOwnedFileSymlinks', 'rejectOrphanedSqliteSidecars',
+  'assertOwnedRegularFile', 'fsyncRegularFile', 'pathEntryExists', 'recoveryMarkerPath',
+  'fsyncDirectory', 'assertTargetJournalModeCoherence',
+]) {
+  if (typeof inventoryOpener[name] !== 'function') {
+    throw new Error(`published inventory opener lost compatibility export ${name}`);
+  }
+}
 const registeredAuthorityContract = await import(
   '@origintrail-official/dkg-agent/dist/registered-context-graph-authority.js'
 );
@@ -244,6 +257,13 @@ if (
 if (typeof publicCatalogActivation.resolveRfc64PublicCatalogControlsV1 !== 'function') {
   throw new Error('public RFC-64 activation subpath did not expose catalog-control normalization');
 }
+if (
+  typeof inventoryRollback.planRfc64InventoryRollbackV1 !== 'function'
+  || typeof inventoryRollback.prepareRfc64InventoryForRollbackV1 !== 'function'
+  || !inventoryRollback.INVENTORY_SCHEMA_FIRST_RELEASES_V1?.length
+) {
+  throw new Error('RFC-64 inventory rollback subpath did not expose its rollback preparation');
+}
 
 const digestAuthor = '0x1111111111111111111111111111111111111111';
 const digestRows = [10, 2].map((number) => ({
@@ -275,11 +295,27 @@ const publicRfc64Modules = [
   'swm-author-inventory-producer-v1.js',
 ];
 const blockedRfc64Modules = [
+  'private-placement-failure-state-v1.js',
+  'inventory-v1/finalized-private-repair-persistence.js',
+  'inventory-v1/schema-migrations.js',
+  'inventory-v1/candidate-swm-author-inventory.js',
+  'inventory-v1/paged-inventory-authority.js',
+  'inventory-v1/paged-inventory-head.js',
+  'inventory-v1/paged-inventory-sql.js',
+  'inventory-v1/paged-inventory.js',
+  'swm-author-inventory-input-v1.js',
+  'swm-inventory-lane-writer-v1.js',
+  'swm-author-inventory-coordinator-v1.js',
+  'swm-author-inventory-paged-producer-v1.js',
+  'inventory-v1/pre-migration-copy.js',
+  'inventory-v1/rollback.js',
+  'catalog-projection-discovery-v1.js',
   'catalog-repair-diagnostics-v1.js',
   'catalog-repair-retry-v1.js',
   'catalog-synchronization-error-v1.js',
   'catalog-access-policy-v1.js',
   'catalog-authority-config-v1.js',
+  'manual-catalog-authority-scope-v1.js',
   'catalog-authority-refresh-binding-v1.js',
   'catalog-authority-refresh-loop-v1.js',
   'catalog-authority-revision-projection-v1.js',
@@ -316,15 +352,24 @@ const blockedRfc64Modules = [
   'control-object-store-v1.js',
   'durable-file-store-v1.js',
   'inventory-v1/exact-record.js',
+  'inventory-persistence-failure.js',
+  'inventory-v1/open-error.js',
+  'inventory-v1/sqlite-header.js',
+  'inventory-v1/database-identity.js',
+  'inventory-v1/lease.js',
+  'inventory-v1/owned-files.js',
   'inventory-v1/swm-author-inventory-auth-v1.js',
   'inventory-v1/swm-author-inventory-commit-plan.js',
   'inventory-v1/swm-author-inventory-contracts.js',
   'inventory-v1/swm-author-inventory-mutation.js',
   'inventory-v1/swm-author-inventory-persistence.js',
   'inventory-v1/swm-author-inventory-sql-codec.js',
+  'inventory-v1/swm-author-inventory-stored-rows.js',
+  'inventory-v1/swm-inventory-summary-v1.js',
   'finalized-policy-agent-precommit-v1.js',
   'finalized-policy-verifier-v1.js',
   'finalized-private-placement-repair-store-v1.js',
+  'owed-share-inventory-store-v1.js',
   'catalog-synchronization-evidence-v1.js',
   'finalized-swm-retirement-lifecycle-receipt-v1.js',
   'finalized-vm-agent-precommit-v1.js',
@@ -342,13 +387,17 @@ const blockedRfc64Modules = [
   'public-catalog-inventory-completeness-v1.js',
   'public-catalog-native-reconciler-v1.js',
   'public-catalog-native-committed-head-token-v1.js',
+  'public-catalog-native-precommit-v1.js',
   'public-catalog-native-receiver-v1.js',
   'public-catalog-native-transport-v1.js',
   'public-open-catalog-scope-v1.js',
   'public-catalog-reconciliation-failure-v1.js',
   'public-catalog-reconciliation-outcome-v1.js',
   'public-catalog-receiver-task-lifecycle-v1.js',
+  'announced-current-head-retry-v1.js',
+  'applied-head-replay-budget-v1.js',
   'public-catalog-receiver-v1.js',
+  'public-catalog-reconciler-contract-v1.js',
   'public-catalog-service-v1.js',
   'public-catalog-head-delivery-v1.js',
   'public-catalog-head-fanout-v1.js',
@@ -362,15 +411,29 @@ const blockedRfc64Modules = [
   'swm-recovery-coordinator-v1.js',
   'swm-recovery-plan-v1.js',
   'swm-inventory-catalog-reconciler-v1.js',
+  'swm-inventory-size-v1.js',
   'swm-catalog-durable-asset-resolver-v1.js',
   'swm-inventory-shadow-runtime-v1.js',
+  'swm-inventory-observation-retry-v1.js',
   'swm-inventory-settlement-outlook-v1.js',
   'abort-v1.js',
   'catalog-mutation-runtime-v1.js',
   'catalog-replay-connection-runtime-v1.js',
+  'catalog-replay-connection-adapter-v1.js',
+  'catalog-replay-evidence-v1.js',
+  'catalog-replay-peer-work-v1.js',
+  'catalog-replay-selection-v1.js',
+  'catalog-replay-types-v1.js',
+  'catalog-selection-types-v1.js',
+  'catalog-replay-run-reporter-v1.js',
+  'catalog-replay-scope-lifecycle-v1.js',
   'catalog-replay-generation-v1.js',
   'catalog-replay-recovery-runtime-v1.js',
+  'catalog-replay-peer-worklist-v1.js',
+  'catalog-replay-peer-lane-v1.js',
+  'catalog-replay-transport-v1.js',
   'catalog-replay-snapshot-runtime-v1.js',
+  'catalog-replay-provider-contract-v1.js',
   'catalog-operational-applied-heads-v1.js',
   'catalog-operational-reads-v1.js',
   'catalog-completion-evidence-v1.js',

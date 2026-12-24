@@ -1,270 +1,19 @@
+import { verifiedDurableBoundaryOf } from '../src/sync/durable-recovery-boundary-seed.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  MemoryLayer,
-  createGraphKnowledgeAssetScope,
-  knowledgeAssetLayerGraphUri,
-  type OperationContext,
-} from '@origintrail-official/dkg-core';
-import {
-  computeFlatKCRootV10,
-  generateGraphKnowledgeAssetMetadata,
-} from '@origintrail-official/dkg-publisher';
-import type { Quad } from '@origintrail-official/dkg-storage';
-import { SYNC_PAGE_SIZE } from '../src/dkg-agent-constants.js';
-import {
-  createGraphScopedDurableManifestPlan,
-} from '../src/sync/durable-integrity.js';
-import {
-  getSyncCheckpointKey,
-  MemorySyncCheckpointStore,
-  type DurableManifestDigest,
-} from '../src/sync/checkpoint/state.js';
+import { createGraphScopedDurableManifestPlan, graphScopedDurableManifestPrefixAtOffset } from '../src/sync/durable-integrity.js';
+import { getSyncCheckpointKey, MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
 import { exactAssetFilterKey } from '../src/sync/exact-assets.js';
-import {
-  deleteSyncPageCheckpoint,
-  fetchSyncPages,
-  type SyncPageResult,
-} from '../src/sync/requester/page-fetch.js';
-import {
-  runDurableSync,
-  type DurableMetaContinuation,
-  type DurableSyncFetchRequest,
-  type DurableSyncGraphScopedStoreRequest,
-} from '../src/sync/requester/durable-sync.js';
-import { processDurableBatchForWire } from '../src/sync-verify-worker-impl.js';
-import type { DurableBatchVerificationMode } from '../src/sync-verify-worker.js';
+import { deleteSyncPageCheckpoint } from '../src/sync/requester/page-fetch.js';
+import { runDurableSync, runGraphOwnedDurableSyncDetailed, type DurableMetaContinuation } from '../src/sync/requester/durable-sync.js';
 import { uniformDurableSyncBudget } from './durable-sync-test-helpers.js';
-
-const ctx = { operationId: 'manifest-continuation', operationName: 'sync' } as OperationContext;
-let scenarioSequence = 0;
-
-interface AssetFixture {
-  ual: string;
-  graph: string;
-  payload: Quad[];
-  meta: Quad[];
-}
-
-function asset(
-  contextGraphId: string,
-  kaNumber: number,
-  options: {
-    tripleCount?: number;
-    valuePrefix?: string;
-    subGraphName?: string;
-  } = {},
-): AssetFixture {
-  const tripleCount = options.tripleCount ?? 4;
-  const ual = `did:dkg:hardhat:31337/0x00000000000000000000000000000000000000ef/${kaNumber}`;
-  const scope = createGraphKnowledgeAssetScope(ual, '1');
-  const graph = knowledgeAssetLayerGraphUri(
-    contextGraphId,
-    MemoryLayer.VerifiableMemory,
-    scope,
-    options.subGraphName,
-  );
-  const payload = Array.from({ length: tripleCount }, (_, index): Quad => ({
-    subject: `urn:continuation:${kaNumber}:${index}`,
-    predicate: 'urn:continuation:value',
-    object: `"${options.valuePrefix ?? 'value'}-${index}"`,
-    graph,
-  }));
-  const meta = generateGraphKnowledgeAssetMetadata({
-    ual,
-    contextGraphId,
-    merkleRoot: computeFlatKCRootV10(payload, []),
-    publisherPeerId: 'publisher-peer',
-    accessPolicy: 'public',
-    timestamp: new Date(0),
-    assertionVersion: '1',
-    publicTripleCount: payload.length,
-    privateTripleCount: 0,
-    assertionGraph: graph,
-    ...(options.subGraphName ? { subGraphName: options.subGraphName } : {}),
-  }, { status: 'tentative' });
-  return { ual, graph, payload, meta };
-}
-
-function ordered(fixtures: readonly AssetFixture[]): AssetFixture[] {
-  return [...fixtures].sort((left, right) => left.graph.localeCompare(right.graph));
-}
-
-function processBatch(
-  dataQuads: Quad[],
-  metaQuads: Quad[],
-  _ctx: OperationContext,
-  acceptUnverified: boolean,
-  mode: DurableBatchVerificationMode,
-) {
-  const wire = processDurableBatchForWire(dataQuads, metaQuads, acceptUnverified, mode);
-  return {
-    verifiedData: wire.verifiedDataIndexes.map((index) => dataQuads[index]!),
-    verifiedMeta: wire.verifiedMetaIndexes.map((index) => metaQuads[index]!),
-    verifiedGraphScopedDataGraphs: wire.verifiedGraphScopedDataGraphs,
-    consumedUnpersistedMetaTriples: wire.consumedUnpersistedMetaTriples,
-    verifiedPrivateOnlyResponses: wire.verifiedPrivateOnlyResponses,
-    totalFetchedDataQuads: wire.totalFetchedDataQuads,
-    totalFetchedMetaQuads: wire.totalFetchedMetaQuads,
-    rejectedKcs: wire.rejectedKcs,
-    emptyResponses: wire.emptyResponses,
-    metaOnlyResponses: wire.metaOnlyResponses,
-    dataRejectedMissingMeta: wire.dataRejectedMissingMeta,
-  };
-}
-
-interface Round {
-  readonly meta: Quad[];
-  readonly dataPage: (offset: number) => Quad[] | Error;
-}
-
-interface DataRequestEvidence {
-  readonly offset: number;
-  readonly syncSessionId: string | undefined;
-  readonly manifestDigest: DurableManifestDigest | undefined;
-}
-
-function createTwoRoundHarness(
-  contextGraphId: string,
-  remotePeerId: string,
-  checkpointStore = new MemorySyncCheckpointStore(),
-  exactAssetUals?: string[],
-) {
-  let currentRound: Round;
-  let pendingRequest: {
-    phase: 'data' | 'meta';
-    offset: number;
-    syncSessionId: string | undefined;
-    manifestDigest: DurableManifestDigest | undefined;
-  } | undefined;
-  let responseSequence = 0;
-  const parsedResponses = new Map<string, Quad[]>();
-  const dataRequests: DataRequestEvidence[] = [];
-  const storedAssetUals: string[] = [];
-
-  const fetch = async (request: DurableSyncFetchRequest): Promise<SyncPageResult> => fetchSyncPages({
-    ctx: request.ctx,
-    remotePeerId: request.remotePeerId,
-    contextGraphId: request.contextGraphId,
-    includeSharedMemory: false,
-    phase: request.phase,
-    graphUri: request.graphUri,
-    deadline: request.fetchContext.deadline,
-    syncPageTimeoutMs: 5_000,
-    syncRouterAttempts: 1,
-    syncPageRetryAttempts: 1,
-    syncPageSize: SYNC_PAGE_SIZE,
-    syncDeniedResponse: '#DENIED',
-    debugSyncProgress: false,
-    protocolSync: '/test/durable-manifest-continuation',
-    checkpointStore,
-    forceFreshSession: request.forceFreshSession,
-    manifestDigest: request.manifestDigest,
-    manifestPrefixDigestAtOffset: request.manifestPrefixDigestAtOffset,
-    assetUals: request.exactAssetUals,
-    buildSyncRequest: async (
-      _contextGraphId,
-      offset,
-      _limit,
-      _includeSharedMemory,
-      _remotePeerId,
-      phase,
-      _snapshotRef,
-      _sinceBatchId,
-      syncSessionId,
-    ) => {
-      pendingRequest = {
-        phase: phase as 'data' | 'meta',
-        offset,
-        syncSessionId,
-        manifestDigest: request.manifestDigest,
-      };
-      if (phase === 'data') {
-        dataRequests.push({ offset, syncSessionId, manifestDigest: request.manifestDigest });
-      }
-      return new TextEncoder().encode('request');
-    },
-    send: async () => {
-      const pending = pendingRequest!;
-      const page = pending.phase === 'meta'
-        ? currentRound.meta
-        : currentRound.dataPage(pending.offset);
-      if (page instanceof Error) throw page;
-      const quads = page;
-      if (quads.length === 0) return new Uint8Array();
-      const responseId = `response-${responseSequence++}`;
-      parsedResponses.set(responseId, quads);
-      return new TextEncoder().encode(responseId);
-    },
-    parseAndFilter: async (body) => {
-      const quads = parsedResponses.get(body) ?? [];
-      return { quads, totalQuads: quads.length };
-    },
-    logWarn: () => {},
-    logInfo: () => {},
-    logDebug: () => {},
-  });
-
-  const run = async (round: Round) => {
-    currentRound = round;
-    return runDurableSync({
-      ctx,
-      remotePeerId,
-      contextGraphIds: [contextGraphId],
-      durableSyncBudget: uniformDurableSyncBudget(() => Date.now() + 60_000),
-      fetchSyncPages: fetch,
-      exactAssetSelectionFor: exactAssetUals
-        ? () => ({ kind: 'ual-only', assetUals: exactAssetUals })
-        : undefined,
-      processDurableBatchInWorker: processBatch,
-      storeInsert: async () => {},
-      storeGraphScopedAsset: async (request: DurableSyncGraphScopedStoreRequest) => {
-        storedAssetUals.push(request.asset.ual);
-        return 'applied';
-      },
-      deleteCheckpoint: (key) => deleteSyncPageCheckpoint(checkpointStore, key),
-      setCheckpoint: (key, checkpoint) => {
-        if (checkpoint.binding) {
-          checkpointStore.setManifestBoundOffset(
-            key,
-            checkpoint.offset,
-            checkpoint.binding.manifestDigest,
-            Date.now(),
-            checkpoint.binding.manifestPrefixDigest,
-            checkpoint.binding.terminal,
-            checkpoint.responderSessionOffset,
-          );
-        }
-        else checkpointStore.set(
-          key,
-          checkpoint.offset,
-          Date.now(),
-          checkpoint.responderSessionOffset,
-        );
-      },
-      logInfo: () => {},
-      logWarn: () => {},
-      logDebug: () => {},
-    });
-  };
-
-  return { checkpointStore, dataRequests, storedAssetUals, run };
-}
-
-function makeScenario(
-  name: string,
-  makeGenerations: (contextGraphId: string) => { x: AssetFixture[]; y: AssetFixture[] },
-) {
-  const contextGraphId = `manifest-${name}-${scenarioSequence++}`;
-  const remotePeerId = `peer-${name}-${scenarioSequence}`;
-  const generations = makeGenerations(contextGraphId);
-  return { contextGraphId, remotePeerId, ...generations };
-}
+import { ctx, nextScenarioId, asset, ordered, processBatch, createTwoRoundHarness, makeScenario } from './_helpers/durable-manifest-continuation.js';
 
 afterEach(() => {
   vi.useRealTimers();
 });
 
 describe('manifest-bound durable DATA continuation', () => {
+
   it('resumes the same responder session for an unchanged manifest and completes', async () => {
     const { contextGraphId, remotePeerId, x } = makeScenario('unchanged', (cg) => ({
       x: ordered([asset(cg, 1), asset(cg, 3), asset(cg, 5)]),
@@ -304,6 +53,7 @@ describe('manifest-bound durable DATA continuation', () => {
       terminal: true,
     });
   });
+
 
   it.each([
     ['equal-width replacement', (cg: string) => ({
@@ -364,6 +114,7 @@ describe('manifest-bound durable DATA continuation', () => {
     });
   });
 
+
   it.each([
     ['insertion before the prefix', (cg: string) => ({
       x: ordered([asset(cg, 1), asset(cg, 3)]),
@@ -412,6 +163,7 @@ describe('manifest-bound durable DATA continuation', () => {
     expect(second.complete).toBe(false);
   });
 
+
   it('fails safe for a legacy checkpoint without a digest', async () => {
     const { contextGraphId, remotePeerId, x } = makeScenario('legacy-or-restart', (cg) => ({
       x: ordered([asset(cg, 1), asset(cg, 3)]),
@@ -440,7 +192,73 @@ describe('manifest-bound durable DATA continuation', () => {
     expect(second.complete).toBe(false);
   });
 
-  it('restarts safely after the responder forgets a session coordinate', async () => {
+
+  it.each([false, true])('preserves the peer checkpoint when a shared seed is incompatible (same stored generation: %s)', async (sameStoredGeneration) => {
+    const { contextGraphId, remotePeerId, x, y } = makeScenario('incompatible-seed', (cg) => ({
+      x: ordered([asset(cg, 1), asset(cg, 3), asset(cg, 5)]),
+      y: ordered([asset(cg, 1), asset(cg, 4), asset(cg, 5)]),
+    }));
+    const harness = createTwoRoundHarness(contextGraphId, remotePeerId);
+    const meta = x.flatMap(a => a.meta);
+    await harness.run({ meta: sameStoredGeneration ? y.flatMap(a => a.meta) : meta, dataPage: () => x[0]!.payload });
+    const key = getSyncCheckpointKey(remotePeerId, contextGraphId, false, 'data');
+    const original = harness.checkpointStore.get(key)!;
+    const other = createGraphScopedDurableManifestPlan(y.flatMap(a => a.meta), contextGraphId)!;
+    const sourceKey = getSyncCheckpointKey('other-peer', contextGraphId, false, 'data');
+    const offset = y[0]!.payload.length + y[1]!.payload.length;
+    harness.checkpointStore.setManifestBoundOffset(sourceKey, offset,
+      other.manifestDigest, Date.now(),
+      graphScopedDurableManifestPrefixAtOffset(other, offset)!.prefixDigest);
+    const candidate = verifiedDurableBoundaryOf(harness.checkpointStore.get(sourceKey), sourceKey);
+    harness.dataRequests.length = 0;
+    const result = await harness.run({ meta, dataPage: () => x.slice(1).flatMap(a => a.payload) }, undefined, candidate);
+    if (sameStoredGeneration) {
+      expect(harness.dataRequests.map(r => r.offset)).toEqual([0, original.offset]);
+      expect(harness.dataRequests[0]!.syncSessionId).not.toBe(original.responderSessionId);
+    } else {
+      expect(harness.dataRequests[0]).toMatchObject({ offset: original.offset, syncSessionId: original.responderSessionId });
+    }
+    expect(result.complete).toBe(true);
+  });
+
+
+  it.each([false, true])('seeds over a live destination session directly into current META (cross generation: %s)', async crossGeneration => {
+    const { contextGraphId, remotePeerId, x } = makeScenario('live-session-seed', cg => ({
+      x: ordered([asset(cg, 1), asset(cg, 3), asset(cg, 5)]), y: [],
+    }));
+    const harness = createTwoRoundHarness(contextGraphId, remotePeerId);
+    const meta = x.flatMap(a => a.meta);
+    await harness.run({ meta, dataPage: () => x[0]!.payload });
+    const key = getSyncCheckpointKey(remotePeerId, contextGraphId, false, 'data');
+    const original = harness.checkpointStore.get(key)!;
+    expect(original.responderSessionId).toEqual(expect.any(String));
+    const manifest = createGraphScopedDurableManifestPlan(meta, contextGraphId)!;
+    const sourceManifest = crossGeneration
+      ? createGraphScopedDurableManifestPlan([...meta, ...asset(contextGraphId, 7).meta], contextGraphId)!
+      : manifest;
+    const offset = x[0]!.payload.length + x[1]!.payload.length;
+    // Model the second assertion already stored by the source peer.
+    harness.heldAssetUals.add(x[1]!.ual);
+    const sourceKey = getSyncCheckpointKey('source-peer', contextGraphId, false, 'data');
+    harness.checkpointStore.setManifestBoundOffset(sourceKey, offset, sourceManifest.manifestDigest, Date.now() - 60_000,
+      graphScopedDurableManifestPrefixAtOffset(manifest, offset)!.prefixDigest);
+    const candidate = verifiedDurableBoundaryOf(harness.checkpointStore.get(sourceKey), sourceKey);
+    const writes = vi.spyOn(harness.checkpointStore, 'setManifestBoundOffset');
+    harness.dataRequests.length = 0;
+    const result = await harness.run({ meta, dataPage: rawOffset => rawOffset === 0
+      ? x.flatMap(a => a.payload) : x[2]!.payload }, undefined, candidate);
+    expect(harness.dataRequests.map(r => r.offset)).toEqual([0, offset]);
+    expect(harness.dataRequests[0]!.syncSessionId).not.toBe(original.responderSessionId);
+    expect(harness.dataRequests[1]!.syncSessionId).toBe(harness.dataRequests[0]!.syncSessionId);
+    expect(result.complete).toBe(true);
+    const installed = writes.mock.calls.filter(([target, at]) => target === key && at === offset);
+    expect(installed.length).toBeGreaterThan(0);
+    expect(installed[0]!.slice(2, 5)).toEqual([manifest.manifestDigest, candidate!.updatedAtMs, candidate!.manifestPrefixDigest]);
+    expect(writes.mock.calls.filter(([target]) => target === key).every(([, , digest]) => digest === manifest.manifestDigest)).toBe(true);
+  });
+
+
+  it('continues a proven prefix through a primed session after the responder forgets a session coordinate', async () => {
     const { contextGraphId, remotePeerId, x } = makeScenario('responder-restart', (cg) => ({
       x: ordered([asset(cg, 1), asset(cg, 3)]),
       y: [],
@@ -462,23 +280,28 @@ describe('manifest-bound durable DATA continuation', () => {
     );
 
     harness.dataRequests.length = 0;
+    harness.storedAssetUals.length = 0;
     const second = await harness.run({
       meta,
       dataPage: (offset) => offset === 0
         ? [...prefix, ...x[1]!.payload]
-        : [],
+        : offset === prefix.length ? x[1]!.payload : [],
     });
 
-    expect(harness.dataRequests.map(({ offset }) => offset)).toEqual([0]);
+    // One discarded prime page on a fresh session, then the proven boundary.
+    expect(harness.dataRequests.map(({ offset }) => offset)).toEqual([0, prefix.length]);
     expect(harness.dataRequests[0]?.syncSessionId)
       .not.toBe(established.responderSessionId);
+    expect(harness.dataRequests[1]?.syncSessionId).toBe(harness.dataRequests[0]?.syncSessionId);
+    expect(harness.storedAssetUals).toEqual([x[1]!.ual]);
     expect(second.complete).toBe(true);
   });
+
 
   it.each([
     ['declared session expiry', 'sync session expired'],
     ['opaque transport reset before any resumed page', 'stream reset'],
-  ])('restarts safely after %s', async (_name, failureMessage) => {
+  ])('continues a proven prefix through a primed session after %s', async (_name, failureMessage) => {
     const { contextGraphId, remotePeerId, x } = makeScenario('responder-expired', (cg) => ({
       x: ordered([asset(cg, 1), asset(cg, 3)]),
       y: [],
@@ -512,17 +335,19 @@ describe('manifest-bound durable DATA continuation', () => {
       meta,
       dataPage: (offset) => offset === 0
         ? [...prefix, ...x[1]!.payload]
-        : [],
+        : offset === prefix.length ? x[1]!.payload : [],
     });
 
-    expect(harness.dataRequests.map(({ offset }) => offset)).toEqual([0]);
+    // The forgotten token is never reused; the verified prefix is.
+    expect(harness.dataRequests.map(({ offset }) => offset)).toEqual([0, prefix.length]);
     expect(harness.dataRequests[0]?.syncSessionId)
       .not.toBe(established.responderSessionId);
     expect(recovered.complete).toBe(true);
   });
 
+
   it('scopes the manifest before exact recovery when an old responder over-returns', async () => {
-    const contextGraphId = `manifest-exact-over-return-${scenarioSequence++}`;
+    const contextGraphId = `manifest-exact-over-return-${nextScenarioId()}`;
     const remotePeerId = 'peer-exact-over-return';
     const [unrequested, requested] = ordered([
       asset(contextGraphId, 1),
@@ -553,8 +378,9 @@ describe('manifest-bound durable DATA continuation', () => {
     expect(result.complete).toBe(true);
   });
 
+
   it('restarts exact recovery at zero after its page-only responder session is rejected', async () => {
-    const contextGraphId = `manifest-exact-session-loss-${scenarioSequence++}`;
+    const contextGraphId = `manifest-exact-session-loss-${nextScenarioId()}`;
     const remotePeerId = 'peer-exact-session-loss';
     const requested = ordered([
       asset(contextGraphId, 7),
@@ -602,8 +428,9 @@ describe('manifest-bound durable DATA continuation', () => {
     expect(result.complete).toBe(true);
   });
 
+
   it('does not issue DATA or complete when META transport is incomplete', async () => {
-    const contextGraphId = `manifest-incomplete-meta-${scenarioSequence++}`;
+    const contextGraphId = `manifest-incomplete-meta-${nextScenarioId()}`;
     let dataFetches = 0;
     const result = await runDurableSync({
       ctx,
@@ -636,8 +463,9 @@ describe('manifest-bound durable DATA continuation', () => {
     expect(result.failedPhases).toBe(1);
   });
 
+
   it('retains bounded META across owner slices and authorizes DATA only after completion', async () => {
-    const contextGraphId = `manifest-bounded-meta-${scenarioSequence++}`;
+    const contextGraphId = `manifest-bounded-meta-${nextScenarioId()}`;
     const remotePeerId = 'peer-bounded-meta';
     const fixtures = ordered([
       asset(contextGraphId, 1),
@@ -654,11 +482,11 @@ describe('manifest-bound durable DATA continuation', () => {
     let round = 0;
     let dataFetches = 0;
 
-    const run = () => runDurableSync({
+    const run = async () => (await runGraphOwnedDurableSyncDetailed({
       ctx,
       remotePeerId,
-      contextGraphIds: [contextGraphId],
-      durableMetaContinuation: continuation,
+      contextGraphId,
+      recovery: { meta: continuation, holdings: {} },
       durableSyncBudget: uniformDurableSyncBudget(() => Date.now() + 60_000),
       fetchSyncPages: async ({ phase, manifestDigest }) => {
         if (phase === 'meta') {
@@ -711,7 +539,7 @@ describe('manifest-bound durable DATA continuation', () => {
       logInfo: () => {},
       logWarn: () => {},
       logDebug: () => {},
-    });
+    })).result;
 
     const first = await run();
     expect(first.complete).toBe(false);
@@ -733,8 +561,9 @@ describe('manifest-bound durable DATA continuation', () => {
     expect(checkpoints).toContainEqual([`${contextGraphId}:data`, data.length]);
   });
 
+
   it('deletes a resumed META suffix checkpoint before refusing DATA', async () => {
-    const contextGraphId = `manifest-resumed-meta-${scenarioSequence++}`;
+    const contextGraphId = `manifest-resumed-meta-${nextScenarioId()}`;
     const deleteCheckpoint = vi.fn();
     let dataFetches = 0;
     const result = await runDurableSync({
@@ -768,8 +597,9 @@ describe('manifest-bound durable DATA continuation', () => {
     expect(result.complete).toBe(false);
   });
 
+
   it('deletes a manifest-bound DATA checkpoint when verification rejects a graph', async () => {
-    const contextGraphId = `manifest-rejected-data-${scenarioSequence++}`;
+    const contextGraphId = `manifest-rejected-data-${nextScenarioId()}`;
     const remotePeerId = 'peer-rejected-data';
     const fixture = asset(contextGraphId, 1);
     const checkpointKey = getSyncCheckpointKey(

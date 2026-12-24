@@ -1,4 +1,12 @@
+import { classifyStoreReadTransport, StoreReadHttpResponseError } from '../store-read-transport-failure.js';
+import { withAdmittedReadCancellation, type AdmittedReadDeadline } from '../admitted-read-cancellation.js';
+import { refuseWithheldGraphQuery } from '../withheld-graph-query.js';
+import { executeReceiptConfirmedPublication } from '../receipt-confirmed-execution.js';
+import { buildBulkAssetGroupPlan } from './bulk-asset-group.js';
+import { buildAtomicAssetGroupUpdate, type AtomicAssetReplacement } from '../atomic-asset-group.js';
+import { prepareAtomicGraphReplace, prepareAtomicGraphAndSubjectReplace, prepareAtomicSubjectReplace, prepareAtomicSubjectAndInsert } from './atomic-write-plans.js';
 import { performance } from 'node:perf_hooks';
+import { QueryReadAdmission } from '../query-read-admission.js';
 import type {
   TripleStore,
   BoundedQueryResponseCapability,
@@ -8,11 +16,12 @@ import type {
   StorePressureSnapshot,
   TripleStoreQueryOptions,
   QueryResult,
+  SelectResult,
   ConstructResult,
 } from '../triple-store.js';
 import { registerTripleStoreAdapter } from '../triple-store.js';
 import { decodeSparqlJsonQueryResult } from '../sparql-json-query-result.js';
-import { toBlazegraphAsciiSafeNQuads } from './blazegraph-nquads.js';
+import { quadToBlazegraphNQuad } from './blazegraph-nquads.js';
 import { SPARQL_QUERY_CONTENT_TYPE, SPARQL_UPDATE_CONTENT_TYPE } from './sparql-content-types.js';
 import {
   assertQuadLiteralsMutf8Safe,
@@ -26,32 +35,31 @@ import {
   executeRfc64SemanticReadCapabilityV1,
   type Rfc64ExactBindingsReadOperationV1,
 } from '../rfc64-exact-bindings-read-capability.js';
-import {
-  externalStorePriorityScheduler,
-  type StorePriorityScheduler,
-} from '../store-priority-scheduler.js';
-import {
-  buildAtomicGraphAndSubjectReplaceUpdate,
-  buildAtomicGraphReplaceUpdate,
-  buildAtomicSubjectReplaceUpdate,
-  isAtomicGraphReplaceStagingGraph,
-} from '../atomic-graph-replace.js';
+import { blazegraphSchedulers, type BlazegraphStoreOptions } from './blazegraph-scheduler.js';
+export type { BlazegraphStoreOptions } from './blazegraph-scheduler.js';
+import { storeGraphEnumerationVisibility } from '../graph-enumeration-visibility.js';
 import {
   buildRfc64AuthorCommitCasUpdateV1,
   executeRfc64AuthorCommitCasV1,
   type Rfc64AuthorCommitCasInputV1,
   type Rfc64AuthorCommitCasResultV1,
 } from '../rfc64-author-commit-cas.js';
-import { quadToNQuad } from '../bounded-rdf.js';
 import {
   sparqlStatements,
   type SparqlQueryPlan,
   type SparqlUpdatePlan,
 } from './sparql-statements.js';
 import { readResponseTextBounded } from '../http-response-limit.js';
-import { scanNQuadLines, type NQuadLineScan } from '../nquads-text.js';
+import { parseBlazegraphConstructNQuads } from './blazegraph-construct-nquads.js';
+import { readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
+import { operationsOf, withReadGraphOperations, withReadGraphOperationsAroundCallerUpdate } from './read-graph-request.js';
+import type { ReadGraphAdapterCapabilities, ReadGraphCapableAdapter, SelectRowStream } from '../read-graph/adapter-contract.js';
+import { BLAZEGRAPH_GRAPH_LIST_QUERY, decodeBlazegraphGraphList, GRAPH_LIST_ACCEPT } from './blazegraph-graph-list.js';
 import { StoreOperationTimeoutError } from '../store-operation-timeout.js';
-import type { StoreOperation, StoreOperationOutcome } from '../store-operation-outcome.js';
+import { openBlazegraphSelectStream, readBlazegraphLongSelect, type BlazegraphSelectRequest } from './blazegraph-select-stream.js';
+import { blazegraphUpdateRequest, cancelBlazegraphUpdate } from './blazegraph-update-cancel.js';
+import { noteStoreRequestFailure } from '../store-request-failure.js';
+import { isReadOnlyStoreOperation, type StoreOperation, type StoreOperationOutcome } from '../store-operation-outcome.js';
 import {
   createRfc64HttpSharedProjectionRunnerV1,
   RFC64_BLAZEGRAPH_PROJECTION_RESPONSE_STRATEGY_V1,
@@ -60,8 +68,27 @@ import {
 
 /** Every SPARQL statement this adapter builds by interpolation. */
 const statements = sparqlStatements('blazegraph');
+// Stock Blazegraph 2.1.5 recognizes this MIME type for both native write paths.
+const NQUADS_CONTENT_TYPE = 'text/x-nquads';
 
 export const DEFAULT_BLAZEGRAPH_OPERATION_TIMEOUT_MS = 30_000;
+
+/**
+ * Every planned write sends its read-graph operations in one request; the engine runs one update at a time, and those
+ * that wait for it in the order they came (the lock its journal gives a writer, `AccessSemaphore`, is fair). A build
+ * copies a large member graph from one streamed read of it (`streamSelect`): the engine keeps no position in a graph.
+ * Batches aim at one second: one member graph's count and copy take Blazegraph about 80 ms, more than a quarter of the
+ * default 200 ms, so at that target a build copies one member graph a batch and drops 500 triples a batch.
+ */
+const READ_GRAPH_CAPABILITIES: ReadGraphAdapterCapabilities = Object.freeze({
+  methods: Object.freeze([
+    'insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'replaceAssetGroup',
+    'replaceGraph', 'replaceGraphAndSubject', 'replaceSubject', 'replaceSubjectAndInsert', 'rfc64AuthorCommitCasV1', 'update',
+  ] as const),
+  serialUpdates: true,
+  memberPages: 'stream',
+  batchTargetMs: 1_000,
+});
 
 /**
  * Blazegraph's per-request server-side query deadline. The deployed 2.1.x
@@ -72,47 +99,46 @@ export const DEFAULT_BLAZEGRAPH_OPERATION_TIMEOUT_MS = 30_000;
 const MAX_QUERY_MILLIS_HEADER = 'X-BIGDATA-MAX-QUERY-MILLIS';
 
 /**
- * Multiplier applied to the client deadline to derive the server-side bound.
+ * Slack added to the client deadline to derive the server-side bound.
  *
- * This is deliberately > 1: the server deadline must be WIDER than the
- * client's, never tighter. Two reasons, and the second is a correctness trap:
+ * The server deadline must be WIDER than the client's, never tighter. Two
+ * reasons, and the second is a correctness trap:
  *
  * 1. The problem being solved is *abandoned* work. When the client aborts at
  *    its deadline the HTTP connection goes away but Blazegraph keeps executing
  *    the query — observed on mainnet running 10-32+ minutes past a 30s client
  *    abort, with `queryErrorCount = 0` across 20,953 queries confirming the
  *    server never cancelled anything. A handful of these saturate a core. Any
- *    finite server bound fixes that; it does not need to be tight.
+ *    finite server bound caps that work.
  *
  * 2. A tight bound introduces silent data loss. Blazegraph commits `200 OK`
  *    and begins streaming before the deadline fires, then appends its error
  *    into the already-committed body. A CONSTRUCT killed mid-stream therefore
- *    returns a SHORT BUT STRUCTURALLY VALID n-quads document. Since the client
- *    is still reading at that point, it parses the truncated result as a
- *    complete one — a sync page that looks whole and is not. Keeping the
- *    server bound comfortably above the client deadline means the client
- *    always aborts first, so no caller is ever parsing a truncated body.
+ *    returns a SHORT BUT STRUCTURALLY VALID n-quads document. If the client
+ *    were still reading at that point, it would parse the truncated result as
+ *    a complete one — a sync page that looks whole and is not. The server
+ *    bound must therefore expire after the client deadline, so the client
+ *    always aborts first and no caller ever parses a truncated body.
  *    ({@link parseBlazegraphConstructNQuads} is the belt-and-braces guard for the
  *    residual case.)
  *
- * With the 30s default this yields a 120s server bound: orphan lifetime drops
- * from unbounded to at most 2 minutes, while the truncation path stays
- * unreachable.
+ * A fixed slack is enough for that ordering. The client deadline starts before
+ * store admission and covers every request sent under it, while Blazegraph
+ * starts its own clock only when a request arrives, so any server bound of at
+ * least the client budget expires after the client has aborted; a body that
+ * completes later is rejected by the deadline check. Width beyond that only
+ * buys abandoned work: a read the client gave up on keeps running until the
+ * server bound, and under overload those reads pile up behind the retries
+ * that replace them (a loop retrying the same read every 30s can keep up to
+ * four copies running under a 4x bound), which can keep a degraded store
+ * saturated. With the slack, an abandoned read outlives its client by roughly
+ * its admission wait plus five seconds, whatever the configured timeout; the
+ * 30s default yields a 35s server bound.
  */
-const SERVER_QUERY_DEADLINE_FACTOR = 4;
+const SERVER_QUERY_DEADLINE_SLACK_MS = 5_000;
 
-export interface BlazegraphStoreOptions {
-  /** End-to-end timeout including scheduler wait, HTTP work, and response decoding. */
-  timeout?: number;
-  /** Optional scheduler injection for embedded callers and adapter-boundary tests. */
-  scheduler?: StorePriorityScheduler;
-}
-
-interface StoreOperationDeadline {
-  readonly signal: AbortSignal;
+interface StoreOperationDeadline extends AdmittedReadDeadline {
   markStarted(): void;
-  waitFor<T>(work: Promise<T>): Promise<T>;
-  check(): void;
   dispose(): void;
 }
 
@@ -229,27 +255,36 @@ function createStoreOperationDeadline(
 
 /**
  * BlazegraphStore — TripleStore adapter backed by a remote Blazegraph
- * SPARQL endpoint over HTTP.  Works with any Blazegraph 2.x instance
- * (standalone JAR, Docker, or embedded NanoSparqlServer).
+ * SPARQL endpoint over HTTP.  Works with any Blazegraph 2.x instance (standalone JAR, Docker, or embedded NanoSparqlServer).
  *
  * All operations are translated to standard SPARQL 1.1 Query / Update
  * plus Blazegraph's N-Quads bulk-insert endpoint.
  */
-export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapability {
+export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapability, ReadGraphCapableAdapter {
+  readonly sparqlEngine = 'blazegraph' as const;
+  readonly atomicSparqlModify = true as const;
+  private readonly queryAdmission = new QueryReadAdmission<AdmittedReadDeadline>();
+
+  withQueryReadAdmission<T>(work: () => Promise<T>, options?: QueryOptions): Promise<T> {
+    if (this.queryAdmission.active) return Promise.reject(new Error('Nested query read admission is not supported'));
+    return this.runStoreWork('query', options, deadline => this.queryAdmission.run(deadline, work));
+  }
   readonly queryResponseLimitMode = 'pre-materialization' as const;
+  readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
+  readonly defaultGraphIsGraphUnion = true as const;
   readonly queryCancellation = 'interruptible' as const;
+  readonly readGraphCapabilities = READ_GRAPH_CAPABILITIES;
   readonly rfc64ExactBindingsReadCertifiedV1 = true as const;
   readonly rfc64SemanticReadCertifiedV1 = true as const;
   readonly rfc64SharedProjectionStreamCertifiedV1 = true as const;
   readonly rfc64SharedProjectionStreamV1;
   private readonly url: string;
   private readonly operationTimeoutMs: number;
-  private readonly scheduler: StorePriorityScheduler;
-
+  private readonly schedulers: ReturnType<typeof blazegraphSchedulers>;
   constructor(url: string, options: BlazegraphStoreOptions = {}) {
     this.url = url.replace(/\/$/, '');
     this.operationTimeoutMs = resolveOperationTimeout(options.timeout);
-    this.scheduler = options.scheduler ?? externalStorePriorityScheduler;
+    this.schedulers = blazegraphSchedulers(options);
     this.rfc64SharedProjectionStreamV1 = createRfc64HttpSharedProjectionRunnerV1({
       runConstruct: (request, consume) => this.runStreamingConstruct(request, consume),
       responseError: (status, excerpt) => new Error(
@@ -300,24 +335,41 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   private runStoreWork<T>(
     operation: StoreOperation,
     options: QueryOptions | undefined,
+    work: (deadline: AdmittedReadDeadline) => Promise<T>,
+  ): Promise<T> {
+    if (this.queryAdmission.active && isReadOnlyStoreOperation(operation)) {
+      return this.queryAdmission.read(deadline => withAdmittedReadCancellation(deadline, options?.signal, work));
+    }
+    return this.withStoreAdmission(operation, options, async deadline => {
+      const result = await work(deadline);
+      deadline.check();
+      return result;
+    });
+  }
+
+  /** Own physical admission independently of the bounded operation outcome. */
+  private withStoreAdmission<T>(
+    operation: StoreOperation,
+    options: QueryOptions | undefined,
     work: (deadline: StoreOperationDeadline) => Promise<T>,
   ): Promise<T> {
+    if (this.queryAdmission.active) {
+      return Promise.reject(new Error('Mutations are not allowed inside a query read admission'));
+    }
     const deadline = createStoreOperationDeadline(
       this.operationTimeoutMs,
       options?.signal,
       operation,
     );
     const source = options?.source ?? `blazegraph.${operation}`;
-    const scheduled = this.scheduler.run(
+    const scheduled = this.schedulers.select(options).run(
       options?.priority,
       source,
       async () => {
         deadline.markStarted();
         try {
           deadline.check();
-          const result = await work(deadline);
-          deadline.check();
-          return result;
+          return await work(deadline);
         } finally {
           // The admitted transport/body promise has settled before this metric
           // and before the scheduler releases its slot.
@@ -333,7 +385,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   }
 
   getPressureSnapshot(): StorePressureSnapshot {
-    return this.scheduler.snapshot;
+    return this.schedulers.shared.snapshot;
   }
 
   // -------------------------------------------------------------------
@@ -342,8 +394,8 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
 
   async insert(quads: DKGQuad[], options?: QueryOptions): Promise<void> {
     if (quads.length === 0) return;
-    // The N-Quads body bypasses the SPARQL builders. Blazegraph rejects a
-    // relative IRI here but stores an RFC 3987-invalid one verbatim.
+    // The N-Quads body bypasses the SPARQL builders, and Blazegraph stores an
+    // RFC 3987-invalid IRI verbatim: every term is checked before admission.
     statements.checkIris.insert(quads);
     await this.runStoreWork('insert', {
       ...options,
@@ -356,18 +408,10 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       // Serialize only after scheduler admission. A blocked store therefore
       // retains the caller's quad array, not an additional potentially-large
       // N-Quads copy for every waiting insert.
-      const nquads = quads.map(quadToBlazegraphNQuad).join('\n') + '\n';
-      deadline.check();
-      const res = await deadline.waitFor(fetch(this.url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/x-nquads' },
-        body: nquads,
-        signal: deadline.signal,
-      }));
-      if (!res.ok) {
-        const text = await deadline.waitFor(res.text().catch(() => ''));
-        throw new Error(`Blazegraph insert failed (${res.status}): ${text.slice(0, 200)}`);
-      }
+      const planned = operationsOf(options);
+      const body = planned ? withReadGraphOperations(statements.insertData(quads).update!, options)
+        : quads.map(quadToBlazegraphNQuad).join('\n') + '\n';
+      await this.postWriteRequest(body, planned ? SPARQL_UPDATE_CONTENT_TYPE : NQUADS_CONTENT_TYPE, deadline, 'insert');
     });
   }
 
@@ -431,7 +475,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
    */
   async update(sparql: string, options?: UpdateOptions): Promise<void> {
     await this.sparqlUpdate(
-      sparql,
+      withReadGraphOperationsAroundCallerUpdate(sparql, options),
       { ...options, source: options?.source ?? 'blazegraph.update' },
       'update',
     );
@@ -442,15 +486,10 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     quads: DKGQuad[],
     options?: QueryOptions,
   ): Promise<void> {
-    assertQuadLiteralsMutf8Safe(quads, {
-      maxBytes: JAVA_WRITE_UTF_MAX_BYTES,
-      label: 'BlazegraphStore.replaceGraph',
-    });
-    const plan = buildAtomicGraphReplaceUpdate(graphUri, quads);
-    statements.checkIris.replaceGraph(graphUri, quads);
+    const plan = prepareAtomicGraphReplace('blazegraph', graphUri, quads);
     try {
       await this.sparqlUpdate(
-        plan.update,
+        withReadGraphOperations(plan.update, options),
         { ...options, source: options?.source ?? 'blazegraph.replaceGraph' },
         'replaceGraph',
       );
@@ -466,6 +505,40 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     }
   }
 
+  async replaceAssetGroup(assets: readonly AtomicAssetReplacement[], options?: QueryOptions): Promise<void> {
+    statements.checkIris.replaceAssetGroup(assets);
+    await this.withStoreAdmission('replaceAssetGroup', options, async deadline => {
+      // Choose the write strategy after admission. Receipt confirmation ends
+      // publication; reclamation drains under the same physical scheduler slot.
+      const bulk = buildBulkAssetGroupPlan(assets);
+      if (!bulk) return deadline.waitFor(this.postWriteRequest(withReadGraphOperations(buildAtomicAssetGroupUpdate(assets).update, options),
+        SPARQL_UPDATE_CONTENT_TYPE, deadline, 'bulk group'));
+      await executeReceiptConfirmedPublication({
+        publish: async () => {
+          await this.postWriteRequest(bulk.nquads, NQUADS_CONTENT_TYPE, deadline, 'bulk group');
+          await this.postWriteRequest(withReadGraphOperations(bulk.update, options), SPARQL_UPDATE_CONTENT_TYPE, deadline, 'bulk group');
+        },
+        readReceipt: async () => {
+          const response = await this.postReadQuery(bulk.receiptQuery,
+            'application/sparql-results+json', deadline, 64 * 1024, 'query');
+          const receipt = decodeSparqlJsonQueryResult(
+            await deadline.waitFor(readResponseTextBounded(response, 64 * 1024)), 'ask');
+          if (receipt.type !== 'boolean' || !receipt.value) throw new Error('Bulk group publication receipt missing');
+          deadline.check();
+        },
+        cleanup: async () => {
+          // The publication outcome has settled (success or failure). Detach its
+          // caller and timer before best-effort reclamation under a fresh bound.
+          deadline.dispose();
+          const cleanupDeadline = createStoreOperationDeadline(this.operationTimeoutMs, undefined, 'replaceAssetGroup');
+          try {
+            await this.postWriteRequest(bulk.cleanup, SPARQL_UPDATE_CONTENT_TYPE, cleanupDeadline, 'bulk group');
+          } finally { cleanupDeadline.dispose(); }
+        },
+      });
+    });
+  }
+
   async replaceGraphAndSubject(
     graphUri: string,
     graphQuads: DKGQuad[],
@@ -474,32 +547,17 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     metadataQuads: DKGQuad[],
     options?: QueryOptions,
   ): Promise<void> {
-    assertQuadLiteralsMutf8Safe([...graphQuads, ...metadataQuads], {
-      maxBytes: JAVA_WRITE_UTF_MAX_BYTES,
-      label: 'BlazegraphStore.replaceGraphAndSubject',
-    });
-    const plan = buildAtomicGraphAndSubjectReplaceUpdate(
-      graphUri,
-      graphQuads,
-      metaGraphUri,
-      metadataSubject,
-      metadataQuads,
-    );
-    statements.checkIris.replaceGraphAndSubject(
-      graphUri,
-      graphQuads,
-      metaGraphUri,
-      metadataSubject,
-      metadataQuads,
+    const plan = prepareAtomicGraphAndSubjectReplace(
+      'blazegraph', graphUri, graphQuads, metaGraphUri, metadataSubject, metadataQuads,
     );
     try {
       await this.sparqlUpdate(
-        plan.update,
+        withReadGraphOperations(plan.update, options),
         { ...options, source: options?.source ?? 'blazegraph.replaceGraphAndSubject' },
         'replaceGraphAndSubject',
       );
     } catch (error) {
-      await this.sparqlUpdate(
+      if (plan.cleanup) await this.sparqlUpdate(
         plan.cleanup,
         { ...options, source: 'blazegraph.replaceGraphAndSubject.cleanup' },
         'replaceGraphAndSubject',
@@ -514,19 +572,31 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     quads: DKGQuad[],
     options?: QueryOptions,
   ): Promise<void> {
-    assertQuadLiteralsMutf8Safe(quads, {
-      maxBytes: JAVA_WRITE_UTF_MAX_BYTES,
-      label: 'BlazegraphStore.replaceSubject',
-    });
     // Blazegraph runs one UPDATE request (DELETE WHERE + INSERT DATA) as a single
     // transaction, so the subject is replaced atomically. No staging/cleanup: a
     // failed request commits nothing.
-    const update = buildAtomicSubjectReplaceUpdate(graphUri, subject, quads);
-    statements.checkIris.replaceSubject(graphUri, subject, quads);
+    const update = prepareAtomicSubjectReplace('blazegraph', graphUri, subject, quads);
     await this.sparqlUpdate(
-      update,
+      withReadGraphOperations(update, options),
       { ...options, source: options?.source ?? 'blazegraph.replaceSubject' },
       'replaceSubject',
+    );
+  }
+
+  async replaceSubjectAndInsert(
+    graphUri: string,
+    subject: string,
+    replacementQuads: DKGQuad[],
+    insertQuads: DKGQuad[],
+    options?: QueryOptions,
+  ): Promise<void> {
+    const update = prepareAtomicSubjectAndInsert(
+      'blazegraph', graphUri, subject, replacementQuads, insertQuads,
+    );
+    await this.sparqlUpdate(
+      withReadGraphOperations(update, options),
+      { ...options, source: options?.source ?? 'blazegraph.replaceSubjectAndInsert' },
+      'replaceSubjectAndInsert',
     );
   }
 
@@ -543,14 +613,14 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     statements.checkIris.rfc64AuthorCommitCasV1(plan);
     return executeRfc64AuthorCommitCasV1({
       executeUpdate: () => this.sparqlUpdate(
-        plan.update,
+        withReadGraphOperations(plan.update, options),
         { ...options, source: options?.source ?? 'blazegraph.rfc64AuthorCommitCasV1' },
         'rfc64AuthorCommitCasV1',
       ),
-      readReceipt: () => this.query(plan.receiptAsk, {
+      readReceipt: () => this.queryWithOperation(plan.receiptAsk, {
         ...options,
         source: 'blazegraph.rfc64AuthorCommitCasV1.receipt',
-      }),
+      }, 'rfc64AuthorCommitCasV1'),
       cleanup: () => this.sparqlUpdate(
         plan.cleanup,
         { ...cleanupOptions, source: 'blazegraph.rfc64AuthorCommitCasV1.cleanup' },
@@ -564,7 +634,27 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   // -------------------------------------------------------------------
 
   async query(sparql: string, options?: TripleStoreQueryOptions): Promise<QueryResult> {
+    refuseWithheldGraphQuery(options, 'BlazegraphStore');
     return this.queryWithOperation(sparql, options);
+  }
+
+  async streamSelect(sparql: string, options?: QueryOptions): Promise<SelectRowStream> {
+    return openBlazegraphSelectStream(this.selectRequest(sparql, options, 'headers'));
+  }
+
+  /** Admission checks the ordinary deadline before dispatch. Only the count timer and caller apply after dispatch. */
+  async longSelect(sparql: string, options?: QueryOptions): Promise<SelectResult> {
+    return readBlazegraphLongSelect(this.selectRequest(sparql, options, 'dispatch'), this.operationTimeoutMs);
+  }
+
+  private selectRequest(sparql: string, options: QueryOptions | undefined, releaseAt: 'dispatch' | 'headers'): BlazegraphSelectRequest {
+    refuseWithheldGraphQuery(options, 'BlazegraphStore');
+    // Such a read goes on once its slot is back, and an admission promises that its reads have ended when it does.
+    if (this.queryAdmission.active) throw new Error('Streamed reads are not supported inside a query read admission');
+    return { url: this.url, sparql, signal: options?.signal, maxResponseBytes: options?.maxResponseBytes,
+      admit: send => releaseAt === 'dispatch'
+        ? this.withStoreAdmission('query', options, deadline => send(deadline.signal))
+        : this.runStoreWork('query', options, deadline => send(deadline.signal)) };
   }
 
   private async queryWithOperation(
@@ -577,10 +667,11 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     // shared scanner so graph-producing queries still negotiate N-Quads
     // instead of being sent with the SELECT/ASK JSON Accept header.
     const operation = classifySparqlOperation(trimmed);
+    if (this.queryAdmission.active && operation.kind !== 'read') throw new Error('Mutations are not allowed inside a query read admission');
     const isAsk = operation.kind === 'read' && operation.form === 'ASK';
     const isConstruct = operation.kind === 'read'
       && (operation.form === 'CONSTRUCT' || operation.form === 'DESCRIBE');
-    return this.runStoreWork(
+    const result = this.runStoreWork(
       storeOperation ?? (isConstruct ? 'construct' : 'query'),
       options,
       async (deadline) => {
@@ -611,15 +702,16 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       return decodeSparqlJsonQueryResult(text, isAsk ? 'ask' : 'select');
       },
     );
+    return operation.kind === 'read' && (storeOperation === undefined || isReadOnlyStoreOperation(storeOperation)) ? classifyStoreReadTransport(result) : result;
   }
 
   /**
    * Server-side query bound sent with every read. See
-   * {@link SERVER_QUERY_DEADLINE_FACTOR} for why this is wider than the
-   * client deadline rather than tighter.
+   * {@link SERVER_QUERY_DEADLINE_SLACK_MS} for why this is wider than the
+   * client deadline, and by a fixed slack rather than a multiple.
    */
   private serverQueryDeadlineMs(): number {
-    return this.operationTimeoutMs * SERVER_QUERY_DEADLINE_FACTOR;
+    return this.operationTimeoutMs + SERVER_QUERY_DEADLINE_SLACK_MS;
   }
 
   /**
@@ -631,7 +723,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   private async postReadQuery(
     sparql: string,
     accept: string,
-    deadline: StoreOperationDeadline,
+    deadline: AdmittedReadDeadline,
     errorResponseByteCeiling: number | undefined,
     failureLabel: 'query' | 'construct',
   ): Promise<Response> {
@@ -641,7 +733,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
         ? res.text()
         : readResponseTextBounded(res, errorResponseByteCeiling)
       ).catch(() => ''));
-      throw new Error(`Blazegraph ${failureLabel} failed (${res.status}): ${text.slice(0, 300)}`);
+      throw new StoreReadHttpResponseError(res.status, `Blazegraph ${failureLabel} failed (${res.status}): ${text.slice(0, 300)}`);
     }
     return res;
   }
@@ -649,7 +741,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   private async postReadRequest(
     sparql: string,
     accept: string,
-    deadline: StoreOperationDeadline,
+    deadline: AdmittedReadDeadline,
   ): Promise<Response> {
     return deadline.waitFor(fetch(this.url, {
       method: 'POST',
@@ -665,7 +757,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
 
   private async queryConstruct(
     sparql: string,
-    deadline: StoreOperationDeadline,
+    deadline: AdmittedReadDeadline,
     options?: TripleStoreQueryOptions,
   ): Promise<ConstructResult> {
     const res = await this.postReadQuery(
@@ -701,15 +793,11 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   }
 
   async listGraphs(options?: TripleStoreQueryOptions): Promise<string[]> {
-    const r = await this.queryWithOperation(
-      'SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } }',
-      options,
-      'listGraphs',
-    );
-    if (r.type !== 'bindings') return [];
-    return r.bindings
-      .map((b) => b.g)
-      .filter((graph) => Boolean(graph) && !isAtomicGraphReplaceStagingGraph(graph));
+    // The complete list is node state: the internal catalog ceiling bounds the read, not a caller's limit.
+    // It is read one graph per line and decoded as a stream (blazegraph-graph-list.ts).
+    return readCompleteGraphCatalog(options, internal => classifyStoreReadTransport(this.runStoreWork('listGraphs', internal,
+      async (deadline) => decodeBlazegraphGraphList(await this.postReadQuery(BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT,
+        deadline, internal.maxResponseBytes, 'query'), deadline, internal.maxResponseBytes, this.graphEnumerationVisibility))));
   }
 
   // -------------------------------------------------------------------
@@ -746,7 +834,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   private async runUpdatePlan(plan: SparqlUpdatePlan | null, options?: QueryOptions): Promise<void> {
     if (plan === null) return;
     await this.sparqlUpdate(
-      plan.update,
+      withReadGraphOperations(plan.update, options),
       { ...options, source: options?.source ?? `blazegraph.${plan.operation}` },
       plan.operation,
     );
@@ -759,6 +847,41 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       { ...options, source: options?.source ?? `blazegraph.${plan.operation}` },
       plan.operation,
     );
+  }
+
+  /** One HTTP write boundary under an existing scheduler slot and original deadline. */
+  private async postWriteRequest(
+    body: string,
+    contentType: string,
+    deadline: AdmittedReadDeadline,
+    responsePolicy: 'insert' | 'update' | 'bulk group',
+  ): Promise<void> {
+    deadline.check();
+    // A SPARQL update carries an ID, so that one given up on before its response can be cancelled (./blazegraph-update-cancel.ts).
+    const update = contentType === SPARQL_UPDATE_CONTENT_TYPE ? blazegraphUpdateRequest(this.url) : undefined;
+    const sent = performance.now();
+    let response: Response;
+    try {
+      response = await deadline.waitFor(fetch(update?.url ?? this.url, {
+        method: 'POST', headers: { 'Content-Type': contentType }, body, signal: deadline.signal,
+      }));
+    } catch (error) {
+      if (update) {
+        // For the log of whoever gave up on it: how long it ran, its ID and how its cancel went (../store-request-failure.ts).
+        const ranMs = Math.round(performance.now() - sent);
+        noteStoreRequestFailure(error, { ranMs, queryId: update.id, cancel: await cancelBlazegraphUpdate(this.url, update.id) });
+      }
+      throw error;
+    }
+    if (responsePolicy === 'bulk group') {
+      // Bulk staging bounds and drains every response before the next write.
+      await deadline.waitFor(readResponseTextBounded(response, 64 * 1024));
+      if (!response.ok) throw new Error(`Blazegraph bulk group failed (${response.status})`);
+    } else if (!response.ok) {
+      const text = await deadline.waitFor(response.text().catch(() => ''));
+      const excerpt = text.slice(0, responsePolicy === 'insert' ? 200 : 300);
+      throw new Error(`Blazegraph ${responsePolicy} failed (${response.status}): ${excerpt}`);
+    }
   }
 
   private async sparqlUpdate(
@@ -776,174 +899,9 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     //
     // SPARQL_UPDATE_CONTENT_TYPE carries charset=utf-8 (see sparql-content-types.ts).
     await this.runStoreWork(operation, options, async (deadline) => {
-      const res = await deadline.waitFor(fetch(this.url, {
-        method: 'POST',
-        headers: { 'Content-Type': SPARQL_UPDATE_CONTENT_TYPE },
-        body: update,
-        signal: deadline.signal,
-      }));
-      if (!res.ok) {
-        const text = await deadline.waitFor(res.text().catch(() => ''));
-        throw new Error(`Blazegraph update failed (${res.status}): ${text.slice(0, 300)}`);
-      }
+      await this.postWriteRequest(update, SPARQL_UPDATE_CONTENT_TYPE, deadline, 'update');
     });
   }
-}
-
-// =====================================================================
-// Blazegraph JSON result types
-// =====================================================================
-
-// =====================================================================
-// N-Quad serialisation / parsing helpers (shared with oxigraph adapter)
-// =====================================================================
-
-/**
- * N-Quads serializer for Blazegraph's bulk-insert wire format: a standard
- * N-Quads line ({@link quadToNQuad}) made ASCII-safe
- * ({@link toBlazegraphAsciiSafeNQuads}). This is the single serialization
- * entry point for the adapter's write path, so the Blazegraph wire-format
- * invariant lives at the serialization boundary rather than as a separate
- * post-processing pass a caller must remember to apply. The ASCII-safe pass
- * operates on the assembled line by design: it normalizes `\U` escapes and
- * relies on backslash parity across the whole line, both of which are
- * line-level properties of the rendered N-Quads, not of an individual term.
- */
-function quadToBlazegraphNQuad(q: DKGQuad): string {
-  return toBlazegraphAsciiSafeNQuads(quadToNQuad(q));
-}
-
-/**
- * Parse a Blazegraph CONSTRUCT body and reject one that the engine cut short.
- *
- * Blazegraph commits `200 OK` and starts streaming before it knows whether the
- * query will finish. If the query is then killed — by the server-side deadline,
- * or by an engine error mid-result — the error text is appended to the
- * already-committed body. The historical parser skips any line it cannot
- * match, so without an integrity check that body parses into a short,
- * structurally valid, silently-incomplete quad set: a sync page that looks
- * whole and is not.
- *
- * The check is deliberately narrow — it looks for *truncation*, not for any
- * unparseable line — so it cannot start rejecting the odd-but-harmless
- * serialisations the tolerant parser has always accepted:
- *
- *  - the final non-comment line must parse as a complete N-Quad statement
- *  - Blazegraph's appended failure text carries a Java exception marker
- *
- * Parsing and final-line validation consume {@link scanNQuadLines}, so line
- * normalization and parse-failure metadata have one shared definition.
- * Interior unparseable lines retain the adapter's historical tolerant
- * behaviour; an unparseable final statement is the truncation signal that
- * must fail closed.
- */
-function parseBlazegraphConstructNQuads(text: string): DKGQuad[] {
-  const quads: DKGQuad[] = [];
-  let finalStatement: NQuadLineScan | undefined;
-
-  for (const scanned of scanNQuadLines(text)) {
-    const { line } = scanned;
-
-    // Both alternatives are line-start anchored on purpose. The engine
-    // appends failure text as standalone lines, while the same words inside a
-    // stored literal occur after the subject and predicate on a valid N-Quad.
-    const javaError = /^(?:[\w.$]+\.)?(?:\w*Exception|\w*Error)\b|^\s*at com\.bigdata\./.exec(line);
-    if (javaError) {
-      throw new Error(
-        'Blazegraph returned a truncated CONSTRUCT result: the response body carries an engine '
-        + `error (${javaError[0].slice(0, 120)}). Treating this as a failure rather than as an `
-        + 'empty/partial result — see parseBlazegraphConstructNQuads.',
-      );
-    }
-
-    finalStatement = scanned;
-    if (scanned.parsed) quads.push(scanned.quad);
-  }
-
-  if (finalStatement && !finalStatement.parsed) {
-    throw new Error(
-      'Blazegraph returned a truncated CONSTRUCT result: the final statement is incomplete '
-      + `(${JSON.stringify(finalStatement.line.slice(-120))}). Treating this as a failure rather `
-      + 'than as a partial result — see parseBlazegraphConstructNQuads.',
-    );
-  }
-
-  return quads;
-}
-
-// =====================================================================
-// Oversized-literal guard
-// =====================================================================
-
-/**
- * Java Modified UTF-8 byte length of a string.
- *
- * Blazegraph uses `DataOutputStream.writeUTF()` for index keys, which
- * encodes strings in Java's Modified UTF-8 (MUTF-8).  The key
- * differences from standard UTF-8:
- *   - U+0000 (NUL) is encoded as 2 bytes (0xC0, 0x80) instead of 1
- *   - Supplementary codepoints (U+10000–U+10FFFF) are encoded as a
- *     UTF-16 surrogate pair, each surrogate taking 3 MUTF-8 bytes =
- *     6 bytes total (vs 4 in standard UTF-8)
- *
- * `writeUTF()` hard-caps the encoded length at 65 535 bytes.
- * Exceeding this triggers `java.io.UTFDataFormatException` and causes
- * the entire batch to fail with HTTP 500.
- */
-const BLAZEGRAPH_MUTF8_LIMIT = 65_535;
-
-function javaModifiedUtf8Length(str: string): number {
-  let len = 0;
-  for (let i = 0; i < str.length; i++) {
-    const code = str.charCodeAt(i);
-    if (code === 0) {
-      len += 2;
-    } else if (code <= 0x7f) {
-      len += 1;
-    } else if (code <= 0x7ff) {
-      len += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      // High surrogate — the low surrogate at i+1 will add another 3
-      len += 3;
-    } else {
-      len += 3;
-    }
-  }
-  return len;
-}
-
-/**
- * Check quads for literal objects that would exceed Blazegraph's
- * MUTF-8 index key limit.  Throws with details about the offending
- * quads so callers know the batch was NOT fully persisted.
- */
-function rejectOversizedLiterals(quads: DKGQuad[], maxBytes: number): DKGQuad[] {
-  const rejected: Array<{ subject: string; predicate: string; mutf8Len: number }> = [];
-  const out: DKGQuad[] = [];
-  for (const q of quads) {
-    if (q.object.startsWith('"')) {
-      const mutf8Len = javaModifiedUtf8Length(q.object);
-      if (mutf8Len > maxBytes) {
-        rejected.push({
-          subject: q.subject.slice(0, 120),
-          predicate: q.predicate.slice(0, 120),
-          mutf8Len,
-        });
-        continue;
-      }
-    }
-    out.push(q);
-  }
-  if (rejected.length > 0) {
-    const details = rejected
-      .map((r) => `  subject=${r.subject} predicate=${r.predicate} (${r.mutf8Len} MUTF-8 bytes)`)
-      .join('\n');
-    throw new Error(
-      `[BlazegraphStore] ${rejected.length} quad(s) exceed Blazegraph's ${maxBytes}-byte MUTF-8 limit ` +
-      `and would cause UTFDataFormatException. Rejected quads:\n${details}`,
-    );
-  }
-  return out;
 }
 
 // =====================================================================

@@ -9,13 +9,11 @@ import type {
   ContextGraphSubscriptionRehydrationInternalStatus,
   ContextGraphSubscriptionStore,
 } from './dkg-agent-types.js';
-import {
-  contextGraphDormancyAfterAuthority,
-  type ContextGraphDormancyReason,
-} from './context-graph-subscription-dormancy.js';
+import type { ContextGraphDormancyReason } from './context-graph-subscription-dormancy.js';
 import { mapWithConcurrency } from './map-with-concurrency.js';
 import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
 import { CoalescingRecurringTask } from './coalescing-recurring-task.js';
+import { recoverUnavailableSubscriptionRow, type SubscriptionRecoveryRowPorts } from './context-graph-subscription-recover-row.js';
 import type { RollingSubscriptionChecks } from './context-graph-subscription-rolling-checks.js';
 
 const MAX_CONCURRENT_DEFERRED_ROW_LOADS = 4;
@@ -90,7 +88,6 @@ export interface PersistedContextGraphSubscriptionActivationPorts {
       updateRehydrationStatus: boolean;
     }>,
   ): ContextGraphSub;
-  current(contextGraphId: string): ContextGraphSub | undefined;
   remove(contextGraphId: string): void;
   /** Restore the captured identity-only state after compensating activation. */
   restoreInactive?(contextGraphId: string, subscription: ContextGraphSub): void;
@@ -99,97 +96,34 @@ export interface PersistedContextGraphSubscriptionActivationPorts {
   trackSync(contextGraphId: string): void;
   subscribe(contextGraphId: string): void;
   persistMembership(contextGraphId: string): void;
+  /** Canonical strict writer; undefined retains the storeless activation path. */
+  persistBinding(id: string, subscription: ContextGraphSub, syncScoped: boolean, isCurrent: () => boolean): Promise<ContextGraphSubscriptionRecord | undefined>;
   /** Retire/adopt wire custody only after all speculative effects succeed. */
-  commit?(contextGraphId: string): ContextGraphSub;
+  commit(contextGraphId: string): ContextGraphSub;
 }
 
+/** Attempt-owned durability boundary; successful repair acknowledgement stays internal. */
+export type PersistSubscriptionActivationRepair = (isCurrent?: () => boolean) => Promise<void>;
+
 export interface PersistedContextGraphSubscriptionActivationOptions {
+  /** Reserve recovery capacity synchronously before installing a provisional row. */
+  readonly respectActivationCap?: boolean;
   readonly onChainId?: string;
   readonly restorePendingMeta?: boolean;
   readonly rollbackSlotRelease?: ContextGraphSubscriptionRollbackSlotRelease;
   readonly updateRehydrationStatus?: boolean;
-  readonly prepare?: (subscription: ContextGraphSub) => Promise<void>;
+  readonly prepare?: (subscription: ContextGraphSub, persistRepair: PersistSubscriptionActivationRepair) => Promise<void>;
   readonly isCurrent?: (subscription: ContextGraphSub) => boolean;
-}
-
-/** Canonical install/prepare/network-side-effect transaction for durable rows. */
-export async function activatePersistedContextGraphSubscription(
-  row: ContextGraphSubscriptionRecord,
-  ports: PersistedContextGraphSubscriptionActivationPorts,
-  options: PersistedContextGraphSubscriptionActivationOptions = {},
-): Promise<ContextGraphSub> {
-  const previous = ports.current(row.id);
-  const restorePendingMeta = options.restorePendingMeta === true;
-  const subscription = ports.install(row, {
-    onChainId: options.onChainId,
-    restorePendingMeta,
-    updateRehydrationStatus: options.updateRehydrationStatus !== false,
-  });
-  let networkEffectsStarted = false;
-  const rollback = (): void => {
-    // Before network activation, preserve a concurrently replaced generation.
-    // After it begins, every port is synchronous: any changed object is the
-    // activation's own transition and must be compensated as part of this call.
-    if (!networkEffectsStarted && ports.current(row.id) !== subscription) return;
-    try {
-      ports.rollbackNetworkEffects(row.id, options.rollbackSlotRelease ?? 'activation-rollback');
-    } finally {
-      ports.remove(row.id);
-      if (previous && !previous.subscribed && previous.coreHosted !== true) {
-        ports.restoreInactive?.(row.id, previous);
-      }
-    }
-  };
-
-  try {
-    await options.prepare?.(subscription);
-    if (options.isCurrent && !options.isCurrent(subscription)) {
-      throw new Error(`Persisted subscription activation for "${row.id}" became stale`);
-    }
-    if (!restorePendingMeta) {
-      networkEffectsStarted = true;
-      if (row.syncScoped) ports.trackSync(row.id);
-      if (row.subscribed) {
-        ports.subscribe(row.id);
-        ports.persistMembership(row.id);
-      }
-    }
-    return ports.commit?.(row.id) ?? subscription;
-  } catch (error) {
-    rollback();
-    throw error;
-  }
 }
 
 export interface DeferredContextGraphSubscriptionAuthorityRecoveryPorts {
   readonly store: ContextGraphSubscriptionStore;
-  readonly dormancyById: Map<string, ContextGraphDormancyReason>;
-  readonly persistRevisions: ReadonlyMap<string, number>;
-  readonly subscriptions: ReadonlyMap<string, ContextGraphSub>;
-  /** Process-local, runtime-owned cursor; never persisted as subscription state. */
+  readonly dormancyById: ReadonlyMap<string, ContextGraphDormancyReason>;
   readonly coldCursor?: DeferredContextGraphSubscriptionAuthorityRecoveryCursor;
+  readonly row: SubscriptionRecoveryRowPorts;
   getStatus(): ContextGraphSubscriptionRehydrationInternalStatus | null;
-  isCurrent(): boolean;
-  touchStatus(): void;
-  clearStatus(contextGraphId: string): void;
-  resolveAuthority(
-    row: ContextGraphSubscriptionRecord,
-    signal: AbortSignal,
-  ): Promise<ContextGraphReadAuthorityDecision>;
-  activate(
-    row: ContextGraphSubscriptionRecord,
-    onChainId: string | undefined,
-    revision: number,
-  ): Promise<void>;
-  warn(contextGraphId: string, error: unknown): void;
-  activated(contextGraphId: string): void;
-  /**
-   * The activation cap has no room for this user row, now dormant as
-   * `activationCap`. Rolling activation takes it over, as it does a row the
-   * startup pass capped; without that hand-off the row would wait for a
-   * restart.
-   */
-  capped(contextGraphId: string): void;
+  warn(id: string, error: unknown): void;
+  heldElsewhere?(id: string): boolean;
 }
 
 /** Executes one fenced pass over only the authority-unavailable durable rows. */
@@ -198,9 +132,9 @@ export async function recoverDeferredContextGraphSubscriptionAuthorities(
   ports: DeferredContextGraphSubscriptionAuthorityRecoveryPorts,
 ): Promise<void> {
   const status = ports.getStatus();
-  if (!status?.rehydrationEnabled || !ports.isCurrent()) return;
+  if (!status?.rehydrationEnabled || !ports.row.isCurrent()) return;
   const candidateIds = [...ports.dormancyById]
-    .filter(([, reason]) => reason === 'authorityUnavailable')
+    .filter(([id, reason]) => reason === 'authorityUnavailable' && ports.heldElsewhere?.(id) !== true)
     .map(([id]) => id)
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const snapshotRows = async (): Promise<ReadonlyMap<string, ContextGraphSubscriptionRecord>> => (
@@ -209,7 +143,7 @@ export async function recoverDeferredContextGraphSubscriptionAuthorities(
   const discoverySnapshot = ports.store.load === undefined
     ? await snapshotRows()
     : null;
-  if (!ports.isCurrent()) return;
+  if (!ports.row.isCurrent()) return;
 
   // Snapshot every durable row before issuing authority reads. A persisted
   // canonical on-chain id owns the same authoritative zero-RPC binding that it
@@ -223,7 +157,7 @@ export async function recoverDeferredContextGraphSubscriptionAuthorities(
     MAX_CONCURRENT_DEFERRED_ROW_LOADS,
     async (contextGraphId) => ({
       contextGraphId,
-      revision: ports.persistRevisions.get(contextGraphId) ?? 0,
+      revision: ports.row.revision(contextGraphId),
       candidate: ports.store.load === undefined
         ? discoverySnapshot!.get(contextGraphId) ?? null
         : await ports.store.load(contextGraphId),
@@ -250,114 +184,29 @@ export async function recoverDeferredContextGraphSubscriptionAuthorities(
   const candidates = coldCandidate === undefined
     ? boundCandidates
     : [...boundCandidates, coldCandidate];
-  if (!ports.isCurrent()) return;
+  if (!ports.row.isCurrent()) return;
 
   // Every discovery performs a fail-closed live-authority read whose 1s
   // per-endpoint budget includes process-wide RPC governor admission. Resolve
   // and commit one candidate at a time: distinct graphs cannot share a flight,
   // and collecting every result before activation would make a ready bound row
   // wait behind later cold rows for up to 120s each.
-  for (const { contextGraphId, revision, candidate } of candidates) {
-    if (
-      !ports.isCurrent()
-      || ports.dormancyById.get(contextGraphId) !== 'authorityUnavailable'
-    ) continue;
-    if (candidate === null) {
-      ports.clearStatus(contextGraphId);
-      continue;
-    }
-    if (!candidate.subscribed && candidate.coreHosted !== true) {
-      ports.clearStatus(contextGraphId);
-      continue;
-    }
-    const coldCandidate = !hasCanonicalDurableBinding(candidate);
-
-    const authority = await ports.resolveAuthority(candidate, signal);
-    if (!ports.isCurrent()) return;
-    // One cold lookup may consume the full finalized-name discovery budget.
-    // Advance even when it remains unavailable so a stable prefix cannot
-    // starve later rows across recurring passes. Bound rows are attempted
-    // first and do not consume this per-pass cold budget.
-    if (coldCandidate && ports.coldCursor !== undefined) {
-      ports.coldCursor.afterContextGraphId = advanceColdCursor(
-        ports.coldCursor.afterContextGraphId,
-        contextGraphId,
-      );
-    }
-    if (
-      ports.dormancyById.get(contextGraphId) !== 'authorityUnavailable'
-      || (ports.persistRevisions.get(contextGraphId) ?? 0) !== revision
-    ) continue;
-    if (authority.outcome !== 'allowed') {
-      // A denial and a chain-unknown id retire the row for this process;
-      // anything else stays unavailable and is asked again on a later pass.
-      const { outcome, reason } = authority;
-      const dormancy = contextGraphDormancyAfterAuthority({ outcome, reason });
-      if (dormancy !== 'authorityUnavailable') {
-        ports.dormancyById.set(contextGraphId, dormancy);
-        ports.touchStatus();
+  const rowPorts: SubscriptionRecoveryRowPorts = {
+    ...ports.row,
+    resolveAuthority: async (row, readSignal) => {
+      const answer = await ports.row.resolveAuthority(row, readSignal);
+      if (!hasCanonicalDurableBinding(row) && ports.coldCursor) {
+        ports.coldCursor.afterContextGraphId = advanceColdCursor(ports.coldCursor.afterContextGraphId, row.id);
       }
-      continue;
-    }
-
-    // Built-in stores expose indexed load(). A custom loadAll-only store must
-    // perform this fresh scan after each asynchronous authority decision: the
-    // scan is the only available fence against an external row replacement,
-    // and reusing the pre-read snapshot could resurrect stale intent.
-    const currentRow = ports.store.load === undefined
-      ? (await snapshotRows()).get(contextGraphId) ?? null
-      : await ports.store.load(contextGraphId);
-    if (!ports.isCurrent()) return;
-    if (currentRow === null) {
-      ports.clearStatus(contextGraphId);
-      continue;
-    }
-    if (!currentRow.subscribed && currentRow.coreHosted !== true) {
-      ports.clearStatus(contextGraphId);
-      continue;
-    }
-    const currentSubscription = ports.subscriptions.get(contextGraphId);
-    if (
-      ports.dormancyById.get(contextGraphId) !== 'authorityUnavailable'
-      || (ports.persistRevisions.get(contextGraphId) ?? 0) !== revision
-      || currentSubscription?.subscribed === true
-      || currentSubscription?.coreHosted === true
-      || currentRow.id !== candidate.id
-      || currentRow.onChainId !== candidate.onChainId
-      || currentRow.onChainHash !== candidate.onChainHash
-    ) {
-      continue;
-    }
-
-    const currentStatus = ports.getStatus();
-    const activatedUserRows = currentStatus === null
-      ? 0
-      : Math.max(0, currentStatus.activated - currentStatus.hostedActivated);
-    if (
-      currentRow.coreHosted !== true
-      && currentStatus !== null
-      && currentStatus.activationCap > 0
-      && activatedUserRows >= currentStatus.activationCap
-    ) {
-      ports.dormancyById.set(contextGraphId, 'activationCap');
-      ports.capped(contextGraphId);
-      ports.touchStatus();
-      continue;
-    }
-
-    try {
-      await ports.activate(
-        currentRow,
-        authority.onChainId?.toString() ?? currentRow.onChainId,
-        revision,
-      );
-    } catch (error) {
-      if (ports.isCurrent()) ports.warn(contextGraphId, error);
-      continue;
-    }
-    if (!ports.isCurrent()) return;
-    ports.activated(contextGraphId);
+      return answer;
+    },
+  };
+  for (const { contextGraphId, revision, candidate } of candidates) {
+    const outcome = await recoverUnavailableSubscriptionRow(contextGraphId, rowPorts, signal, { row: candidate, revision });
+    if (outcome.kind === 'activation-failed') ports.warn(contextGraphId, outcome.error);
+    if (!ports.row.isCurrent()) return;
   }
+
 }
 
 export function rehydratedSubscriptionReachedSafeState(
@@ -385,7 +234,6 @@ export function createRollingSubscriptionPromotionRuntime(callbacks: {
 /** Binding repair and responsibility preparation for one subscription generation. */
 export interface RollingSubscriptionActivationPorts {
   activate(row: ContextGraphSubscriptionRecord, options: PersistedContextGraphSubscriptionActivationOptions): Promise<unknown>;
-  persistBinding(id: string, subscription: ContextGraphSub, syncScoped: boolean, isCurrent: () => boolean): Promise<void>;
   reconcile(id: string): Promise<unknown>;
 }
 
@@ -397,11 +245,11 @@ export async function activateRollingSubscriptionPromotion(
 ): Promise<void> {
   await ports.activate(row, {
     onChainId, updateRehydrationStatus: false, rollbackSlotRelease: 'rolling-rollback',
-    prepare: async (subscription) => {
+    prepare: async (subscription, persistRepair) => {
       if (!isCurrent(subscription)) throw new Error('Persisted subscription promotion became stale');
       if (onChainId !== undefined && onChainId !== row.onChainId) {
         // A repaired binding must be durable before responsibility or network effects.
-        await ports.persistBinding(row.id, subscription, row.syncScoped, () => isCurrent(subscription));
+        await persistRepair(() => isCurrent(subscription));
       }
       if (!isCurrent(subscription)) throw new Error('Persisted subscription promotion became stale');
       await ports.reconcile(row.id);
@@ -416,15 +264,15 @@ export interface RollingSubscriptionPromotionPorts {
   getStatus(): Pick<ContextGraphSubscriptionRehydrationInternalStatus, 'rehydrationEnabled' | 'activationCap'> | null;
   isCurrent(signal: AbortSignal): boolean;
   readonly contextGraphSubscriptionRollingChecks: RollingSubscriptionChecks;
-  readonly contextGraphSubscriptionRehydrationPendingIds: Set<string>;
-  readonly contextGraphSubscriptionRehydrationSlotIds: Set<string>;
-  readonly contextGraphSubscriptionDormancyById: Map<string, ContextGraphDormancyReason>;
+  readonly contextGraphSubscriptionRehydrationPendingIds: ReadonlySet<string>;
+  readonly contextGraphSubscriptionRehydrationSlotIds: ReadonlySet<string>;
+  readonly contextGraphSubscriptionDormancyById: ReadonlyMap<string, ContextGraphDormancyReason>;
   readonly contextGraphSubscriptionPersistRevisions: ReadonlyMap<string, number>;
   readonly subscribedContextGraphs: ReadonlyMap<string, ContextGraphSub>;
   readonly log: { warn(ctx: OperationContext, message: string): void; info(ctx: OperationContext, message: string): void; debug(ctx: OperationContext, message: string): void };
+  transitionDormancy(id: string, reason: ContextGraphDormancyReason | undefined): void;
   touchStatus(): void;
-  updateContextGraphSubscriptionRehydrationStatusAfterClear(removed: readonly string[], revoked?: readonly string[]): void;
-  updateContextGraphSubscriptionRehydrationStatusAfterPersist(id: string, intent: Pick<ContextGraphSubscriptionRecord, 'subscribed' | 'coreHosted'>): void;
+  recordContextGraphSubscriptionClear(removed: readonly string[], revoked?: readonly string[]): void;
   resolveAuthority(binding: Readonly<DurableContextGraphSubscriptionBinding>, signal: AbortSignal): Promise<ContextGraphReadAuthorityDecision>;
   activate(row: ContextGraphSubscriptionRecord, onChainId: string | undefined, isCurrent: (subscription: ContextGraphSub) => boolean): Promise<void>;
   wakeAuthorityRecovery(): void;
@@ -472,22 +320,19 @@ export async function promoteDormantContextGraphSubscriptions(
       signal.throwIfAborted();
       if (!ports.isCurrent(signal)) return 'idle';
       if (row === null) {
-        ports.contextGraphSubscriptionRehydrationPendingIds.delete(contextGraphId);
-        ports.updateContextGraphSubscriptionRehydrationStatusAfterClear([contextGraphId]);
+        ports.recordContextGraphSubscriptionClear([contextGraphId]);
         continue;
       }
       // Rows without durable subscription or hosting intent are not eligible
       // for activation.  A concurrent write may have removed that intent
       // after startup even when the row still exists in a custom store.
       if (!row.subscribed && !row.coreHosted) {
-        ports.contextGraphSubscriptionRehydrationPendingIds.delete(contextGraphId);
-        ports.updateContextGraphSubscriptionRehydrationStatusAfterClear([], [contextGraphId]);
+        ports.recordContextGraphSubscriptionClear([], [contextGraphId]);
         continue;
       }
       const currentSubscription = ports.subscribedContextGraphs.get(contextGraphId);
       if (currentSubscription?.subscribed || currentSubscription?.coreHosted) {
-        ports.contextGraphSubscriptionRehydrationPendingIds.delete(contextGraphId);
-        ports.contextGraphSubscriptionDormancyById.delete(contextGraphId);
+        ports.transitionDormancy(contextGraphId, undefined);
         continue;
       }
 
@@ -515,13 +360,11 @@ export async function promoteDormantContextGraphSubscriptions(
       signal.throwIfAborted();
       if (!ports.isCurrent(signal)) return 'idle';
       if (freshRow === null) {
-        ports.contextGraphSubscriptionRehydrationPendingIds.delete(contextGraphId);
-        ports.updateContextGraphSubscriptionRehydrationStatusAfterClear([contextGraphId]);
+        ports.recordContextGraphSubscriptionClear([contextGraphId]);
         continue;
       }
       if (!freshRow.subscribed && !freshRow.coreHosted) {
-        ports.contextGraphSubscriptionRehydrationPendingIds.delete(contextGraphId);
-        ports.updateContextGraphSubscriptionRehydrationStatusAfterClear([], [contextGraphId]);
+        ports.recordContextGraphSubscriptionClear([], [contextGraphId]);
         continue;
       }
       if (
@@ -532,8 +375,7 @@ export async function promoteDormantContextGraphSubscriptions(
       }
       const freshSubscription = ports.subscribedContextGraphs.get(contextGraphId);
       if (freshSubscription?.subscribed || freshSubscription?.coreHosted) {
-        ports.contextGraphSubscriptionRehydrationPendingIds.delete(contextGraphId);
-        ports.contextGraphSubscriptionDormancyById.delete(contextGraphId);
+        ports.transitionDormancy(contextGraphId, undefined);
         continue;
       }
       if (
@@ -550,10 +392,9 @@ export async function promoteDormantContextGraphSubscriptions(
         continue;
       }
       if (authority.outcome !== 'allowed') {
-        ports.contextGraphSubscriptionRehydrationPendingIds.delete(contextGraphId);
         const { outcome, source, reason } = authority;
         const dormancy = pass.leftDormant(contextGraphId, { outcome, source, reason });
-        ports.contextGraphSubscriptionDormancyById.set(contextGraphId, dormancy);
+        ports.transitionDormancy(contextGraphId, dormancy);
         if (dormancy === 'authorityUnavailable') ports.wakeAuthorityRecovery();
         ports.touchStatus();
         continue;
@@ -586,19 +427,6 @@ export async function promoteDormantContextGraphSubscriptions(
       if (!ports.isCurrent(signal)) return 'idle';
 
       pass.activated();
-      ports.contextGraphSubscriptionRehydrationPendingIds.delete(contextGraphId);
-      ports.updateContextGraphSubscriptionRehydrationStatusAfterPersist(contextGraphId, {
-        subscribed: row.subscribed,
-        coreHosted: row.coreHosted,
-      });
-      const activated = ports.subscribedContextGraphs.get(contextGraphId);
-      if (
-        !row.coreHosted
-        && activated
-        && !rehydratedSubscriptionReachedSafeState(activated)
-      ) {
-        ports.contextGraphSubscriptionRehydrationSlotIds.add(contextGraphId);
-      }
       ports.log.info(
         ctx,
         `Promoted pending persisted context-graph subscription "${contextGraphId}"; ` +

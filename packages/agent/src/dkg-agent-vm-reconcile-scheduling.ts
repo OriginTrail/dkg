@@ -4,7 +4,8 @@
 
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
-import { SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
+import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
+import { SYSTEM_CONTEXT_GRAPHS, createOperationContext } from '@origintrail-official/dkg-core';
 
 const VM_RECONCILE_SYSTEM_CONTEXT_GRAPH_IDS = new Set<string>(
   Object.values(SYSTEM_CONTEXT_GRAPHS),
@@ -87,11 +88,11 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
 
   protected prepareVmReconcileSweep(this: DKGAgent) {
     if (this.started && !this.vmReconcileRuntimeReady) return;
-    const lifecycleGeneration = this.vmReconcileLifecycleGeneration;
-    const lifecycleSignal = this.vmReconcileLifecycleController?.signal;
+    const lifecycleGeneration = this.workLifetime.generation;
+    const lifecycleSignal = this.workLifetime?.signal;
     const isLifecycleCurrent = () => !this.vmReconcileRotationClosed
       && !lifecycleSignal?.aborted
-      && this.vmReconcileLifecycleGeneration === lifecycleGeneration;
+      && this.workLifetime.generation === lifecycleGeneration;
     const scheduling = this.vmReconcileScheduling;
     if (!isLifecycleCurrent() || !this.vmReconcileEnabled() || !scheduling) return;
     return { scheduling, isLifecycleCurrent, lifecycleSignal, ...this.selectVmReconcileTargets() };
@@ -114,6 +115,45 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
       sweep.isLifecycleCurrent,
       sweep.lifecycleSignal,
     );
+  }
+
+  /**
+   * #2858 — ask for a pass of the graphs with a due refresh target, at most as
+   * many as there are free refresh workers; the passes start the workers. Asked
+   * when a retry or a delayed target falls due; when a worker ends, for a graph
+   * past its per-run bound or one that found every worker taken; and when the
+   * pass of a graph with a due target fails, as it may have started no worker.
+   * Never throws: the queue asks from a timer. A graph whose pass is not granted
+   * (its last one failed, or the queue is full) is left to the sweep, and the
+   * next due graph is asked for instead. A graph whose passes a snapshot has
+   * paused takes no turn either: its pass runs once the snapshot ends.
+   */
+  triggerDueVmRefreshPasses(this: DKGAgent): void {
+    if (this.vmReconcileRotationClosed) return;
+    try {
+      let free = DKGAgentBase.VM_REFRESH_MAX_WORKERS - this.vmRefreshWorkers.size;
+      const due = free > 0 ? this.vmRefreshQueue.dueContextGraphIds() : [];
+      if (due.length === 0) return;
+      const { bound, unbound } = this.selectVmReconcileTargets();
+      const selected = new Set([...bound, ...unbound]);
+      for (const localCgId of due) {
+        if (free <= 0) break;
+        if (this.vmRefreshWorkers.has(localCgId)) continue;
+        if (!selected.has(localCgId)) {
+          // The graph left VM reconciliation; no pass will work its targets.
+          this.vmRefreshQueue.clearContextGraph(localCgId);
+          continue;
+        }
+        if (this.vmReconcileScheduling?.triggerLive(localCgId)
+          && !vmReconcilePausesFor(this).isPaused(localCgId)) free -= 1;
+      }
+    } catch (err) {
+      this.log.warn(
+        createOperationContext('system'),
+        'VM refresh: due targets wait for the periodic sweep: '
+          + `${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   /**

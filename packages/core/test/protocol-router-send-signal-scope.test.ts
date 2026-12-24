@@ -192,7 +192,11 @@ describe('ProtocolRouter releases per-send abort signals (#2812)', () => {
     (node.libp2p as unknown as { getConnections: () => unknown[] }).getConnections = () => [hungLoser, winner];
     const router = new ProtocolRouter(node, { peerResolver });
 
-    const response = await router.send(FAKE_PEER_ID, PROTOCOL, new Uint8Array([1]), { timeoutMs: 60_000, parallelPaths: 2 });
+    const submitted = vi.fn(() => { throw new Error('observer failed'); });
+    const response = await router.send(FAKE_PEER_ID, PROTOCOL, new Uint8Array([1]), {
+      timeoutMs: 60_000, parallelPaths: 2, onPayloadSubmitted: submitted,
+    });
+    expect(submitted).toHaveBeenCalledTimes(1);
 
     expect(response).toEqual(new Uint8Array([0xab]));
     // Not left to the 60 s deadline or to a node stop that can no longer reach it.
@@ -201,11 +205,13 @@ describe('ProtocolRouter releases per-send abort signals (#2812)', () => {
     expect(attachedTo(stop.signal)).toEqual({ listeners: 0, dependants: 0 });
   });
 
-  it('leaves nothing on node.stopSignal after a protocol probe', async () => {
+  it('leaves nothing on node.stopSignal or the caller signal after a protocol probe', async () => {
     const stop = new AbortController();
+    const caller = new AbortController();
     const router = new ProtocolRouter(makeNode(stop.signal, async () => respondingStream()), { peerResolver });
 
-    await expect(router.probeProtocol(FAKE_PEER_ID, PROTOCOL, 60_000)).resolves.toBe('supported');
+    await expect(router.probeProtocol(FAKE_PEER_ID, PROTOCOL, 60_000, caller.signal)).resolves.toBe('supported');
     expect(attachedTo(stop.signal)).toEqual({ listeners: 0, dependants: 0 });
+    expect(attachedTo(caller.signal)).toEqual({ listeners: 0, dependants: 0 });
   });
 });

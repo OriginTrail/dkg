@@ -1,18 +1,17 @@
+import { createVmUpdateAuthorCheck } from './knowledge-asset-vm-admission.js';
+import { createPublisherLiveControl } from './publisher-live-control.js';
+import type { PublisherRuntime, PublisherRuntimeWallet } from './publisher-runtime-types.js';
+export type { PublisherRuntime, PublisherRuntimeWallet } from './publisher-runtime-types.js';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { DKGAgentWallet } from '@origintrail-official/dkg-agent';
 import {
-  EVMChainAdapter,
-  NoChainAdapter,
   RpcRequestGovernor,
   buildKnowledgeAssetUal,
   mergeRpcUsageWindows,
-  withRpcUsageAdapterRole,
   type CanonicalFinalizationReceipt,
-  type ChainAdapter,
   type ChainEventLogBindingSource,
   type OnChainPublishResult,
-  type RpcUsageWindow,
 } from '@origintrail-official/dkg-chain';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION,
@@ -48,8 +47,10 @@ import {
   type V10ACKProviderParams,
   type SnapshotPageIndexStore,
   type WorkspacePublicSnapshotStore,
+  type StorageAckCopyCleanupWriter,
 } from '@origintrail-official/dkg-publisher';
-import { createTripleStore, type TripleStore } from '@origintrail-official/dkg-storage';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { createPublisherStore } from './publisher-store.js';
 import {
   loadNetworkConfig,
   loadResolvedNetworkConfig,
@@ -79,48 +80,12 @@ import {
   verifyCanonicalUpdateFacts,
   type PublisherChainAdapters,
 } from './publisher-chain-proof.js';
+import { createPublisherWalletBalanceReader } from './publisher-wallet-balances.js';
 
 export type { ACKTransportFactory } from '@origintrail-official/dkg-publisher';
 
-/** Single construction boundary for every async-publisher wallet adapter. */
-export function createPublisherWalletChain(
-  chainBase: RuntimeEvmChainConfig | undefined,
-  privateKey: string,
-  chainEventLogBindingSource?: ChainEventLogBindingSource,
-): ChainAdapter {
-  return chainBase
-    ? withRpcUsageAdapterRole('publisher_wallet', () => new EVMChainAdapter({
-      ...chainBase,
-      privateKey,
-      allowNoAdminSigner: true,
-      chainEventLogBindingSource,
-    }))
-    : new NoChainAdapter();
-}
-
-export interface PublisherRuntime {
-  readonly runner: AsyncLiftRunner;
-  readonly publisher: AsyncLiftPublisher;
-  readonly walletIds: string[];
-  readonly wallets: readonly PublisherRuntimeWallet[];
-  readonly stop: () => Promise<void>;
-  /** RpcUsageDrainable: merged window across every per-wallet chain adapter. */
-  readonly drainRpcUsage: () => RpcUsageWindow;
-  /**
-   * GH#2270 follow-up (🔴 3822987482) — can THIS runtime settle a held job signed by this
-   * wallet, for this operation kind? The daemon's ADMISSION instance is a separate, deliberately
-   * resolver-less publisher (it runs no scheduler), so asking it whether an automatic exit exists
-   * always answered "no" — every pending-chain-proof rejection claimed there was no automatic
-   * recovery even on a node where recovery was configured and running. Admission now asks the
-   * live runtime through this probe instead of inferring from its own wiring.
-   */
-  readonly canSettleHeldJob: (walletId: string, operationKind: 'create' | 'update' | undefined) => boolean;
-}
-
-export interface PublisherRuntimeWallet {
-  readonly address: string;
-  readonly identityId: bigint;
-}
+import { acquirePublisherWalletResources, type PublisherWalletResources } from './publisher-wallet-resources.js';
+export { createPublisherWalletChain } from './publisher-wallet-resources.js';
 
 export type AsyncPublisherUnavailableReason =
   | 'publisher_disabled'
@@ -212,7 +177,7 @@ export interface PublisherInspector {
    * knobs, so its `autoRetryEligible` could contradict the lane that actually runs. The
    * detailed retry counts carry no such dependency (the manual path ignores the kill-switch).
    */
-  readonly publisher: AsyncLiftPublisher & AsyncLiftDetailedRetrier;
+  readonly publisher: AsyncLiftPublisher & AsyncLiftDetailedRetrier & Pick<VmPublisherControl, 'listPage'>;
   readonly stop: () => Promise<void>;
 }
 
@@ -220,12 +185,6 @@ type PublishEncryptionFactory = (publishOptions: PublishOptions) =>
   | Promise<Pick<PublishOptions, 'encryptInlinePayload' | 'encryptInlineChunked'> | undefined>
   | Pick<PublishOptions, 'encryptInlinePayload' | 'encryptInlineChunked'>
   | undefined;
-
-interface ConfiguredPublisherWallet extends PublisherRuntimeWallet {
-  readonly publisher: DKGPublisher;
-  /** The wallet's own chain adapter — also the wallet's RpcUsageDrainable source. */
-  readonly chain: ChainAdapter;
-}
 
 /** Resolve the operator maintenance switch once at a CLI/daemon boundary. */
 export function resolvePublisherStartPaused(value: string | undefined): boolean {
@@ -257,6 +216,7 @@ export async function startPublisherRuntimeIfEnabled(args: {
   publishEncryptionFactory?: PublishEncryptionFactory;
   knowledgeAssetVmPublishHandler?: AsyncLiftPublisherConfig['knowledgeAssetVmPublishHandler'];
   publicSnapshotStore?: WorkspacePublicSnapshotStore;
+  storageAckCopyCleanup?: StorageAckCopyCleanupWriter;
   startupSignal?: AbortSignal;
 }): Promise<PublisherRuntime | null> {
   if (!isPublisherRuntimeEnabled(args.config.publisher)) {
@@ -265,9 +225,9 @@ export async function startPublisherRuntimeIfEnabled(args: {
 
   let runtime: PublisherRuntime | undefined;
   const stopStartingRunner = () => {
-    // stop() latches stopping synchronously, including during start's recovery
-    // await. Final stop/adapter cleanup follows once start has settled.
-    void runtime?.runner.stop().catch(() => {});
+    // Cancellation only fences claims here. The startup owner awaits recovery
+    // before the runtime's one memoized stop drains and releases resources.
+    runtime?.runner.beginShutdown();
   };
   try {
     args.startupSignal?.throwIfAborted();
@@ -300,6 +260,7 @@ export async function startPublisherRuntimeIfEnabled(args: {
       publishEncryptionFactory: args.publishEncryptionFactory,
       knowledgeAssetVmPublishHandler: args.knowledgeAssetVmPublishHandler,
       publicSnapshotStore: args.publicSnapshotStore,
+      storageAckCopyCleanup: args.storageAckCopyCleanup,
       startPaused: resolvePublisherStartPaused(process.env.DKG_PUBLISHER_START_PAUSED),
       startupSignal: args.startupSignal,
     });
@@ -417,6 +378,7 @@ interface PublisherRuntimeBaseArgs {
   publishEncryptionFactory?: PublishEncryptionFactory;
   knowledgeAssetVmPublishHandler?: AsyncLiftPublisherConfig['knowledgeAssetVmPublishHandler'];
   publicSnapshotStore?: WorkspacePublicSnapshotStore;
+  storageAckCopyCleanup?: StorageAckCopyCleanupWriter;
   closeStoreOnStop: boolean;
   // #1829 — daemon-only append-only journal writes (OFF for standalone `dkg publisher run`).
   journalWrites?: boolean;
@@ -476,11 +438,9 @@ export async function createPublisherRuntime(args: {
   });
 }
 
-export async function createPublisherInspector(args: {
-  dataDir: string;
-  config: DkgConfig;
-}): Promise<PublisherInspector> {
-  const store = await createPublisherStore(args.dataDir, args.config);
+/** `readOnly`: an embedded Oxigraph store is opened read-only and its file is never written (#3551). */
+export async function createPublisherInspector(args: { dataDir: string; config: DkgConfig; readOnly?: boolean }): Promise<PublisherInspector> {
+  const store = await createPublisherStore(args.dataDir, args.config, args.readOnly === true);
   return createPublisherInspectorFromStore(store, true, createPublicSnapshotStore(args.dataDir, args.config, { store }));
 }
 
@@ -590,6 +550,7 @@ export async function createPublisherRuntimeFromAgent(args: {
   publishEncryptionFactory?: PublishEncryptionFactory;
   knowledgeAssetVmPublishHandler?: AsyncLiftPublisherConfig['knowledgeAssetVmPublishHandler'];
   publicSnapshotStore?: WorkspacePublicSnapshotStore;
+  storageAckCopyCleanup?: StorageAckCopyCleanupWriter;
   startPaused?: boolean;
   startupSignal?: AbortSignal;
 }): Promise<PublisherRuntime> {
@@ -606,6 +567,7 @@ export async function createPublisherRuntimeFromAgent(args: {
     v10ACKProviderFactory: args.v10ACKProviderFactory,
     publishEncryptionFactory: args.publishEncryptionFactory,
     knowledgeAssetVmPublishHandler: args.knowledgeAssetVmPublishHandler,
+    storageAckCopyCleanup: args.storageAckCopyCleanup,
     publicSnapshotStore: args.publicSnapshotStore
       ?? createPublicSnapshotStore(args.dataDir, args.config, { store: args.store }),
     closeStoreOnStop: false,
@@ -645,7 +607,7 @@ export function scopeKnowledgeAssetVmPublishHandler(
 
 async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): Promise<PublisherRuntime> {
   const startup = new PublisherStartupAdmission(args.startupSignal);
-  const ownedChains: ChainAdapter[] = [];
+  let resources: PublisherWalletResources<DKGPublisher> | undefined;
   try {
     startup.assertActive();
     const publisherWallets = await loadPublisherWallets(args.dataDir);
@@ -654,58 +616,39 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
     }
 
     const eventBus = new TypedEventBus();
-    const wallets: ConfiguredPublisherWallet[] = [];
-
-    for (const wallet of publisherWallets.wallets) {
-      startup.assertActive();
-      const chain = createPublisherWalletChain(
-        args.chainBase,
-        wallet.privateKey,
-        args.chainEventLogBindingSource,
-      );
-      ownedChains.push(chain);
-      const identityId = await startup.readIdentity(() => chain.getIdentityId());
-      wallets.push({
-        address: wallet.address,
-        identityId,
+    resources = await acquirePublisherWalletResources({
+      wallets: publisherWallets.wallets,
+      startup,
+      chainBase: args.chainBase,
+      chainEventLogBindingSource: args.chainEventLogBindingSource,
+      createPublisher: (wallet, chain, identityId) => new DKGPublisher({
+        store: args.store,
         chain,
-        publisher: new DKGPublisher({
-          store: args.store,
-          chain,
-          eventBus,
-          keypair: args.keypair,
-          publisherNodeIdentityId: identityId,
-          publisherPrivateKey: wallet.privateKey,
-          publicSnapshotStore: args.publicSnapshotStore,
-        }),
-      });
-    }
+        eventBus,
+        keypair: args.keypair,
+        publisherNodeIdentityId: identityId,
+        publisherPrivateKey: wallet.privateKey,
+        publicSnapshotStore: args.publicSnapshotStore,
+        storageAckCopyCleanupWriter: args.storageAckCopyCleanup,
+      }),
+    });
+    const { wallets, dispose } = resources;
 
-    const publishers = new Map<string, DKGPublisher>(
-      wallets.map((wallet) => [wallet.address, wallet.publisher]),
-    );
-    // GH#2270 PR-3 r2 — the recovery factories take adapters, not publishers. Built here, from the
-    // wallets, where `chain` is a public field rather than something to assert through.
+    const publishers = new Map<string, DKGPublisher>(wallets.map((wallet) => [wallet.address, wallet.publisher]));
+    // Recovery factories use the adapters owned by these wallet runtimes.
     const chainAdapters = chainAdaptersForWallets(wallets);
     const hasChainRecovery = [...chainAdapters.values()].some(hasChainPublishLookup);
-    // GH#2270 follow-up (🟡 3823952723) — ONE closure, used by both the runtime's own publisher and
-    // the runtime handle the daemon's admission instance asks. These two answers are required to be
-    // identical; computing them twice is precisely the drift this bridge exists to prevent, so they
-    // share function identity rather than a copied body.
+    // Runtime and daemon admission share one recovery-capability closure.
     const canSettleHeldJob = createRuntimeRecoveryCapability(chainAdapters);
 
     const scopedKnowledgeAssetVmPublishHandler = scopeKnowledgeAssetVmPublishHandler(
       publishers,
       args.knowledgeAssetVmPublishHandler,
     );
-    // PR #2300 r2 (🟡 3809616683) — no shared verifier instance: the `recovered` verdict CARRIES
-    // its canonical update evidence to the finalizer, so a recognized update is verified once per
-    // recovery by construction, with no cache and no temporal coupling between the factories.
+    // Recovered verdicts carry canonical evidence so the finalizer never repeats verification.
     const asyncPublisher = new TripleStoreAsyncLiftPublisher(args.store, {
       chainProofResolver: hasChainRecovery ? createChainProofResolver(chainAdapters) : undefined,
-      // Receipt waiting is detached only when this runtime has the independent chain-proof lane
-      // that can move the resulting tx-bearing `broadcast` record. Direct library consumers retain
-      // the historical blocking `processNext()` contract by default.
+      // Detach only with independent chain proof; library processNext() remains blocking by default.
       detachReceiptReconciliation: hasChainRecovery,
       // r20 (🔴 3815617109) — `hasChainRecovery` is `.some(...)`, so on a node mixing a capable
       // adapter with a legacy one the resolvers are installed for the whole node. The honesty
@@ -721,6 +664,7 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       ...args.retryTuning,
       publicSnapshotStore: args.publicSnapshotStore,
       journalWrites: args.journalWrites ?? false,
+      walletBalanceReader: createPublisherWalletBalanceReader(chainAdapters),
       knowledgeAssetVmPublishHandler: scopedKnowledgeAssetVmPublishHandler,
       publishExecutor: async ({ walletId, publishOptions }: AsyncLiftPublishExecutionInput) => {
         const publisher = publishers.get(walletId);
@@ -769,56 +713,46 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       walletIds: validWalletIds,
       // The boundary-resolved scheduling options land here INTACT — no per-field relay to forget.
       ...args.runnerOptions,
-      // Operator-only maintenance seam. Recovery still reconciles signed transactions, but wallet
-      // loops cannot claim released jobs while a closed run is being removed from the queue.
-      startPaused: args.startPaused ?? false,
       hasIncludedRecoveryResolver: hasChainRecovery,
     });
 
+    const control = await createPublisherLiveControl(runner.claimControl, validWalletIds, args.dataDir, args.startPaused);
     startup.assertActive();
+    let stopping: Promise<void> | undefined;
     return {
       runner,
+      control,
       publisher: asyncPublisher,
       walletIds: validWalletIds,
       wallets: wallets.map(({ address, identityId }) => ({ address, identityId })),
+      checkVmUpdateAuthor: createVmUpdateAuthorCheck(publishers),
       drainRpcUsage: () => mergeRpcUsageWindows(
         ...wallets.map((w) => w.chain.drainRpcUsage?.()),
       ),
       // The SAME question the runtime's own publisher answers, from the same adapter map, so the
       // daemon's admission instance and the lane that would do the work cannot disagree.
       canSettleHeldJob,
-      stop: async () => {
-        try {
-          await runner.stop();
-        } finally {
-          // Wallet adapters borrow the agent's binding but own their own Hub
-          // pollers and providers. Stopping one releases only those local
-          // resources; it cannot stop the borrowed runtime or close its store.
-          destroyPublisherChains(ownedChains);
-          if (args.closeStoreOnStop) {
-            await args.store.close();
-          }
+      stop: () => stopping ??= (async () => {
+        // Stop every owner even if an earlier cleanup fails. Normal shutdown
+        // reports failures; startup rollback below preserves its original error.
+        const errors: unknown[] = [];
+        for (const release of [
+          () => control.close(),
+          () => runner.stop(),
+          dispose,
+          ...args.closeStoreOnStop ? [() => args.store.close()] : [],
+        ]) {
+          try { await release(); } catch (error) { errors.push(error); }
         }
-      },
+        if (errors.length > 0) throw new AggregateError(errors, 'Publisher runtime cleanup failed');
+      })(),
     };
   } catch (error) {
-    destroyPublisherChains(ownedChains);
+    try { resources?.dispose(); } catch { /* Preserve the startup failure. */ }
     if (args.closeStoreOnStop) await args.store.close().catch(() => {});
     throw error;
   } finally {
     startup.dispose();
-  }
-}
-
-function destroyPublisherChains(chains: readonly ChainAdapter[]): void {
-  for (const chain of chains) {
-    try {
-      const destroy = (chain as { destroy?: () => void }).destroy;
-      if (typeof destroy === 'function') destroy.call(chain);
-    } catch {
-      // Retire every owned adapter even if one cleanup fails. In particular,
-      // preserve the original bootstrap error and the daemon's borrowed store.
-    }
   }
 }
 
@@ -856,10 +790,10 @@ function createV10ACKProviderForPublisher(
   const chain = (publisher as unknown as {
     chain?: {
       isV10Ready?: () => boolean;
-      verifyACKIdentity?: (recoveredAddress: string, claimedIdentityId: bigint) => Promise<boolean>;
+      verifyACKIdentity?: (recoveredAddress: string, claimedIdentityId: bigint, options?: { signal?: AbortSignal }) => Promise<boolean>;
       verifyACKIdentityDetailed?: (
         recoveredAddress: string,
-        claimedIdentityId: bigint,
+        claimedIdentityId: bigint, options?: { signal?: AbortSignal },
       ) => Promise<{ valid: boolean; reason?: 'key-not-registered' | 'not-in-sharding-table' | 'rpc-error' }>;
       getMinimumRequiredSignatures?: () => Promise<number>;
       getEvmChainId?: () => Promise<bigint>;
@@ -880,12 +814,12 @@ function createV10ACKProviderForPublisher(
     gossipPublish: transport.gossipPublish,
     sendP2P: transport.sendP2P,
     getConnectedCorePeers: transport.getConnectedCorePeers,
-    verifyIdentity: async (recoveredAddress: string, claimedIdentityId: bigint) => chain.verifyACKIdentity!(recoveredAddress, claimedIdentityId),
+    verifyIdentity: async (recoveredAddress: string, claimedIdentityId: bigint, options) => chain.verifyACKIdentity!(recoveredAddress, claimedIdentityId, options),
     // Prefer the structured verifier when the chain adapter exposes it
     // so the rejection log can report the specific failing gate.
     ...(typeof chain.verifyACKIdentityDetailed === 'function' ? {
-      verifyIdentityDetailed: async (recoveredAddress: string, claimedIdentityId: bigint) =>
-        chain.verifyACKIdentityDetailed!(recoveredAddress, claimedIdentityId),
+      verifyIdentityDetailed: async (recoveredAddress: string, claimedIdentityId: bigint, options) =>
+        chain.verifyACKIdentityDetailed!(recoveredAddress, claimedIdentityId, options),
     } : {}),
     log: transport.log,
   });
@@ -1302,41 +1236,6 @@ function mapCanonicalFinalizationReceiptToKnowledgeAssetVmRecovery(
   };
 }
 
-
-async function createPublisherStore(dataDir: string, config: DkgConfig): Promise<TripleStore> {
-  if (config.store) {
-    const storeConfig = config.store as any;
-    return await createTripleStore({
-      ...storeConfig,
-      // OT-RFC-59 §5.3: the daemon-down CLI publisher is a SECOND writer against
-      // the same store. It MUST NOT maintain the change log — a second in-memory
-      // seq allocator would fork the log (commit order ≠ seq order across
-      // processes). Only the single-writer daemon owns the changelog; force it
-      // off here regardless of config.store.changelog.
-      changelog: false,
-      largeLiteralStorage: config.largeLiteralStorage ?? (
-        isLocalOxigraphStoreConfig(storeConfig)
-          ? defaultLargeLiteralStorage(dataDir, config)
-          : undefined
-      ),
-    });
-  }
-
-  return await createTripleStore({
-    backend: 'oxigraph-worker',
-    options: { path: join(dataDir, 'store.nq') },
-    largeLiteralStorage: defaultLargeLiteralStorage(dataDir, config),
-  });
-}
-
-function defaultLargeLiteralStorage(dataDir: string, config: DkgConfig) {
-  return {
-    enabled: config.largeLiteralStorage?.enabled ?? true,
-    thresholdBytes: config.largeLiteralStorage?.thresholdBytes,
-    directory: config.largeLiteralStorage?.directory ?? join(dataDir, 'literal-blobs'),
-  };
-}
-
 export function createPublicSnapshotStore(
   dataDir: string,
   config?: Pick<DkgConfig, 'sharedMemoryPublicSnapshotStorage'>,
@@ -1356,12 +1255,6 @@ export function createPublicSnapshotStore(
     { gc: snapshotConfig?.gc, log: options.log,
       isSnapshotReferenced: options.store ? snapshotReferenceCheck(options.store) : undefined },
   );
-}
-
-function isLocalOxigraphStoreConfig(storeConfig: { backend?: unknown }): boolean {
-  return storeConfig.backend === 'oxigraph'
-    || storeConfig.backend === 'oxigraph-worker'
-    || storeConfig.backend === 'oxigraph-persistent';
 }
 
 async function loadOrCreateAgentWallet(dataDir: string): Promise<DKGAgentWallet> {

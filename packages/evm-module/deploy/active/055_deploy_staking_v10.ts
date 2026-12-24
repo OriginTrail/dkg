@@ -30,6 +30,10 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
 export default func;
 func.tags = ['StakingV10', 'v10'];
 func.dependencies = [
+  // 10.2.0 — 000 first: once the Hub names a `ServiceSpendingStorage`,
+  // no StakingV10 older than 10.2.0 may be left, and the run is refused before
+  // anything deploys when it would.
+  'ServiceSpendingBuilds',
   'Hub',
   'StakingStorage',
   'ConvictionStakingStorage',
@@ -46,4 +50,16 @@ func.dependencies = [
   'IdentityStorage',
   'Token',
   'EpochStorage',
+  // 10.0.6 — `StakingV10.initialize()` resolves `StakingV10Ledger`, which
+  // runs the operator-fee withdrawal and the V8 drains.
+  'StakingV10Ledger',
+  // 10.1.0 — a claim reads `QueryInferenceSettlement` (OT-RFC-27) from the
+  // Hub, and the activation epoch from the storage it uses, where the Hub
+  // holds a settlement, and skips the pool where it does not. They are not
+  // dependencies here: a staking-only deploy runs without the pool, as on a
+  // mainnet network other than Base and Gnosis, where 052c to 052f are
+  // skipped. `998b` activates the pool once this contract reads it.
+  // 10.2.0 — a claim reads `ServiceSpendingStorage` (052g) from the
+  // Hub the same way, and reads each epoch's publishing pool net of it where
+  // the Hub holds it. Not a dependency, for the same reason.
 ];

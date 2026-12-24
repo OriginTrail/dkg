@@ -1,0 +1,95 @@
+name: Nightly CI (testnet-canary)
+
+# GitHub schedules run on the default branch. Dispatching gives CI the canary
+# workflow, github.sha and ref together; changing checkout alone would not.
+on:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: nightly-ci-dispatch-testnet-canary
+  cancel-in-progress: false
+
+jobs:
+  nightly:
+    name: Run full nightly CI on testnet-canary
+    if: github.repository == 'OriginTrail/dkg'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    # This job only calls GitHub's API; it never checks out or executes repo code.
+    # The dispatched CI retains its own contents: read permissions.
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the canary nightly profile
+        id: dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id="$(gh api --method POST \
+            -H 'Accept: application/vnd.github+json' \
+            -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" \
+            -f ref=testnet-canary -f 'inputs[profile]=nightly-equivalent' \
+            --jq '.workflow_run_id')"
+          if [[ ! "$run_id" =~ ^[1-9][0-9]*$ ]]; then
+            echo 'Dispatch did not return a workflow run ID' >&2
+            exit 1
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "Full nightly CI: [testnet-canary run $run_id]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id)." >> "$GITHUB_STEP_SUMMARY"
+          echo 'The linked run owns the tested commit, CI gate, browser reports and property receipts. This dispatcher waits for its result.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Require the canary CI result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN_ID: ${{ steps.dispatch.outputs.run_id }}
+        # Poll only the run we just created. A transient read must never replay the POST.
+        shell: bash
+        run: |
+          set -u
+          url="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID"
+          response="$RUNNER_TEMP/nightly-run.json"
+          retries=(5 10 20 40 60)
+          failures=0
+          while true; do
+            if ! code=$(curl --silent --show-error --max-time 30 --output "$response" --write-out '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'X-GitHub-Api-Version: 2026-03-10' "$url"); then
+              code=transport
+            fi
+            case "$code" in
+              200)
+                result=$(jq -er --arg id "$CI_RUN_ID" '
+                  select((.id | tostring) == $id) |
+                  if .status == "completed" then .conclusion
+                  elif .status == "queued" or .status == "in_progress" or .status == "waiting" or
+                       .status == "requested" or .status == "pending" then "pending"
+                  else error("Unexpected run status") end' "$response")
+                failures=0
+                if [[ "$result" != pending ]]; then
+                  echo "Canary CI $CI_RUN_ID concluded with $result"
+                  [[ "$result" == success ]] || exit 1
+                  exit 0
+                fi
+                sleep 60
+                ;;
+              404|408|429|5??|transport)
+                if (( failures >= ${#retries[@]} )); then
+                  echo "::error::Cannot read CI run $CI_RUN_ID after retries ($code)"
+                  exit 1
+                fi
+                delay=${retries[failures]}
+                if [[ "$code" == 429 ]]; then delay=60; fi
+                echo "::warning::Reading CI run $CI_RUN_ID failed ($code). Retrying in ${delay}s."
+                sleep "$delay"
+                failures=$((failures + 1))
+                ;;
+              *)
+                echo "::error::Cannot read CI run $CI_RUN_ID (HTTP $code)"
+                exit 1
+                ;;
+            esac
+          done

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { SqliteChainEventLogStore } from '@origintrail-official/dkg-node-store';
 import { DashboardDB, SqliteContextGraphAuthorityIndexStore, SqliteSyncCheckpointStore, buildActivityDigestKey, ACTIVITY_DIGEST_WINDOW_MS, ASSERTION_ACTIVITY_TYPE, SCHEMA_VERSION } from '../src/db.js';
+import { shouldVacuumNodeUiDb } from '../src/db-vacuum-policy.js';
 
 let db: DashboardDB;
 let dir: string;
@@ -18,6 +19,71 @@ afterEach(() => {
   db.close();
   rmSync(dir, { recursive: true, force: true });
 });
+
+// A node-ui.db from before incremental auto-vacuum: SQLite fixed its mode
+// (none) when the first table was written.
+function createLegacyNodeUiDb(dataDir: string): void {
+  const raw = new Database(join(dataDir, 'node-ui.db'));
+  raw.pragma('journal_mode = WAL');
+  raw.exec(`CREATE TABLE legacy_marker (id INTEGER PRIMARY KEY)`);
+  raw.close();
+}
+
+// About `livePages` live pages and `freedPages` free ones (one 4 KiB blob row
+// needs an overflow page of its own).
+function fillAndFreeFixture(raw: Database.Database, livePages: number, freedPages: number): void {
+  raw.exec(`
+    CREATE TABLE live_fixture (payload BLOB NOT NULL);
+    CREATE TABLE freed_fixture (payload BLOB NOT NULL);
+  `);
+  const live = raw.prepare(`INSERT INTO live_fixture (payload) VALUES (zeroblob(4096))`);
+  const freed = raw.prepare(`INSERT INTO freed_fixture (payload) VALUES (zeroblob(4096))`);
+  raw.transaction(() => {
+    for (let i = 0; i < livePages; i += 1) live.run();
+    for (let i = 0; i < freedPages; i += 1) freed.run();
+  })();
+  raw.exec(`DROP TABLE freed_fixture;`);
+  raw.pragma('wal_checkpoint(TRUNCATE)');
+}
+
+function pragmaNumber(raw: Database.Database, name: string): number {
+  return Number(raw.pragma(name, { simple: true }));
+}
+
+// Records each value `read()` returns on every turn of the event loop until
+// `work` settles. A step that holds the loop is seen only before and after.
+async function observeTurns<T>(work: Promise<unknown> | unknown, read: () => T): Promise<T[]> {
+  const seen: T[] = [read()];
+  let settled = false;
+  const done = Promise.resolve(work).finally(() => { settled = true; });
+  while (!settled) {
+    await new Promise((resolve) => setImmediate(resolve));
+    seen.push(read());
+  }
+  await done;
+  return seen;
+}
+
+// The longest the event loop went without running a 1 ms timer while `work` ran.
+async function longestStallMs(work: () => Promise<unknown> | unknown): Promise<number> {
+  let last = performance.now();
+  let longest = 0;
+  const ticker = setInterval(() => {
+    const now = performance.now();
+    longest = Math.max(longest, now - last);
+    last = now;
+  }, 1);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    last = performance.now();
+    longest = 0;
+    await work();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  } finally {
+    clearInterval(ticker);
+  }
+  return longest;
+}
 
 describe('DashboardDB — metric snapshots', () => {
   it('inserts and retrieves the latest snapshot', () => {
@@ -354,14 +420,14 @@ describe('DashboardDB — retention', () => {
     expect(count).toBe(1);
   });
 
-  it('prunes data older than retention period', () => {
+  it('prunes data older than retention period', async () => {
     const db2 = new DashboardDB({ dataDir: dir, retentionDays: 0 });
 
     db2.insertSnapshot({ ts: Date.now() - 100_000, cpu_percent: 10, mem_used_bytes: null, mem_total_bytes: null, disk_used_bytes: null, disk_total_bytes: null, heap_used_bytes: null, uptime_seconds: null, peer_count: null, direct_peers: null, relayed_peers: null, mesh_peers: null, contextGraph_count: null, total_triples: null, total_kcs: null, total_kas: null, store_bytes: null, confirmed_kcs: null, tentative_kcs: null, rpc_latency_ms: null, rpc_healthy: null, relay_capacity: null, relay_reservation_count: null, relay_active_circuits: null, relay_bytes_in: null, relay_bytes_out: null });
     db2.insertLog({ ts: Date.now() - 100_000, level: 'info', module: 'A', message: 'old' });
     db2.insertOperation({ operation_id: 'old-op', operation_name: 'query', started_at: Date.now() - 100_000 });
 
-    db2.prune();
+    await db2.prune();
 
     expect(db2.getLatestSnapshot()).toBeUndefined();
     const remainingLogs = (db2.db.prepare(`SELECT COUNT(*) AS c FROM logs`).get() as { c: number }).c;
@@ -927,7 +993,7 @@ describe('DashboardDB — V15 migration: drop FTS5 logs index', () => {
     }
   });
 
-  it('prune vacuums a large freelist even when retained logs are not deleted', () => {
+  it('prune vacuums a large freelist even when retained logs are not deleted', async () => {
     const mkdtempSync = require('node:fs').mkdtempSync;
     const { tmpdir } = require('node:os');
     const { join } = require('node:path');
@@ -952,13 +1018,90 @@ describe('DashboardDB — V15 migration: drop FTS5 logs index', () => {
       const beforePrune = Number(vacuumDb.db.pragma('freelist_count', { simple: true }));
       expect(beforePrune).toBeGreaterThan(1_000);
 
-      vacuumDb.prune();
+      await vacuumDb.prune();
 
       const afterPrune = Number(vacuumDb.db.pragma('freelist_count', { simple: true }));
       expect(afterPrune).toBeLessThan(1_000);
     } finally {
       vacuumDb.close();
     }
+  });
+
+  it('the open leaves a small free share of a large legacy database in place instead of rewriting it', () => {
+    const vacuumDir = mkdtempSync(join(tmpdir(), 'dkg-dashboard-db-no-vacuum-'));
+    const dbPath = join(vacuumDir, 'node-ui.db');
+    createLegacyNodeUiDb(vacuumDir);
+    let vacuumDb = new DashboardDB({ dataDir: vacuumDir, retentionDays: 365 });
+    try {
+      // A large live table and a dropped one: more free pages than the floor, but
+      // a small share of the file, as when a routine prune frees a few MB of a 2 GB
+      // node-ui.db. A VACUUM would copy every live page to give those few back.
+      fillAndFreeFixture(vacuumDb.db, 6_000, 1_000);
+      const freeBefore = Number(vacuumDb.db.pragma('freelist_count', { simple: true }));
+      const totalBefore = Number(vacuumDb.db.pragma('page_count', { simple: true }));
+      expect(freeBefore).toBeGreaterThan(1_000);
+      expect(freeBefore / totalBefore).toBeLessThan(0.25);
+      const bytesBefore = statSync(dbPath).size;
+
+      vacuumDb.close();
+      vacuumDb = new DashboardDB({ dataDir: vacuumDir, retentionDays: 365 });
+
+      // No VACUUM: the free pages stay in the file for SQLite to reuse.
+      expect(Number(vacuumDb.db.pragma('auto_vacuum', { simple: true }))).toBe(0);
+      expect(Number(vacuumDb.db.pragma('freelist_count', { simple: true }))).toBeGreaterThan(1_000);
+      expect(statSync(dbPath).size).toBeGreaterThanOrEqual(bytesBefore);
+    } finally {
+      vacuumDb.close();
+      rmSync(vacuumDir, { recursive: true, force: true });
+    }
+  });
+
+  it('a log-volume delete that frees fewer pages than the floor leaves them for reuse', () => {
+    const vacuumDir = mkdtempSync(join(tmpdir(), 'dkg-dashboard-db-forced-no-vacuum-'));
+    const vacuumDb = new DashboardDB({
+      dataDir: vacuumDir,
+      retentionDays: 365,
+      routineLogRowCap: 1,
+      logVolumePruneBatchRows: 20_000,
+    });
+    try {
+      vacuumDb.db.exec(`CREATE TABLE live_fixture (payload BLOB NOT NULL);`);
+      const live = vacuumDb.db.prepare(`INSERT INTO live_fixture (payload) VALUES (zeroblob(4096))`);
+      const log = vacuumDb.db.prepare(
+        `INSERT INTO logs (ts, level, module, message) VALUES (?, 'debug', 'sync', 'routine row')`,
+      );
+      vacuumDb.db.transaction(() => {
+        for (let i = 0; i < 6_000; i += 1) live.run();
+        for (let i = 0; i < 10_002; i += 1) log.run(1_000 + i);
+      })();
+
+      const result = vacuumDb.pruneLogVolumeBatch();
+
+      // Over 10,000 small rows went, but they freed fewer pages than the
+      // 1,000-page floor, so nothing is returned to the OS.
+      expect(result.deleted).toBeGreaterThan(10_000);
+      expect(result.status).toBe('done');
+      expect(Number(vacuumDb.db.pragma('freelist_count', { simple: true }))).toBeGreaterThan(0);
+    } finally {
+      vacuumDb.close();
+      rmSync(vacuumDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('shouldVacuumNodeUiDb', () => {
+  it('compacts only when a large share of the file is free', () => {
+    expect(shouldVacuumNodeUiDb(0, 1_000, false)).toBe(false);
+    expect(shouldVacuumNodeUiDb(900, 1_000, false)).toBe(false);
+    expect(shouldVacuumNodeUiDb(2_000, 3_000, false)).toBe(true);
+    // A 2 GB file (about 500,000 pages of 4 KiB) after a routine prune freed about 6 MB.
+    expect(shouldVacuumNodeUiDb(1_500, 500_000, false)).toBe(false);
+    expect(shouldVacuumNodeUiDb(125_000, 500_000, false)).toBe(true);
+  });
+
+  it('lets a large delete waive the page floor but not the free share', () => {
+    expect(shouldVacuumNodeUiDb(200, 400, true)).toBe(true);
+    expect(shouldVacuumNodeUiDb(300, 500_000, true)).toBe(false);
   });
 });
 
@@ -1390,7 +1533,7 @@ describe('DashboardDB — V27 join-approval ledger migration', () => {
     })).toMatchObject({ allowed: false, reason: 'context-graph-rate-limit' });
   });
 
-  it('still applies time retention to volume-cap-exempt proof events', () => {
+  it('still applies time retention to volume-cap-exempt proof events', async () => {
     expect(db.reserveContextGraphAutomaticApproval({
       timestamp: 1,
       contextGraphId: 'cg-expired-proof',
@@ -1415,7 +1558,7 @@ describe('DashboardDB — V27 join-approval ledger migration', () => {
       outcome: 'manual',
     });
 
-    db.prune();
+    await db.prune();
     expect(db.listContextGraphJoinPolicyAudit('cg-expired-proof')).toHaveLength(0);
     expect(db.db.prepare(`
       SELECT COUNT(*) AS count FROM context_graph_join_approval_ledger
@@ -1436,7 +1579,7 @@ describe('DashboardDB — WAL reclaim', () => {
     }
   });
 
-  it('truncates the -wal file on prune() even when the VACUUM gate stays closed', () => {
+  it('truncates the -wal file on prune() even when the VACUUM gate stays closed', async () => {
     const walDir = mkdtempSync(join(tmpdir(), 'dkg-db-wal-trunc-'));
     // retentionDays high so prune() deletes no rows and the VACUUM gate
     // (logsDeleted / freelist thresholds) never trips — isolating the
@@ -1459,7 +1602,7 @@ describe('DashboardDB — WAL reclaim', () => {
       const beforeWal = statSync(walPath).size;
       expect(beforeWal).toBeGreaterThan(5 * 1024 * 1024);
 
-      walDb.prune();
+      await walDb.prune();
 
       // No competing readers in this test, so wal_checkpoint(TRUNCATE)
       // must fully reclaim the file (busy = 0). Assert it is truncated to
@@ -1475,7 +1618,258 @@ describe('DashboardDB — WAL reclaim', () => {
   });
 });
 
-describe('DashboardDB — context graph subscriptions', () => {
+describe('DashboardDB — maintenance in short steps', () => {
+  const DAY = 86_400_000;
+  let stepDir: string;
+
+  beforeEach(() => {
+    stepDir = mkdtempSync(join(tmpdir(), 'dkg-db-maintenance-'));
+  });
+
+  afterEach(() => {
+    rmSync(stepDir, { recursive: true, force: true });
+  });
+
+  it('creates node-ui.db with incremental auto-vacuum, so free pages can go back a few at a time', () => {
+    expect(pragmaNumber(db.db, 'auto_vacuum')).toBe(2);
+  });
+
+  it('deletes expired rows over several turns of the event loop', async () => {
+    const sliced = new DashboardDB({
+      dataDir: stepDir,
+      retentionDays: 1,
+      maintenance: { batchRows: 100, sliceMs: 0, pauseMs: 1 },
+    });
+    try {
+      const insert = sliced.db.prepare(
+        `INSERT INTO logs (ts, level, module, message) VALUES (?, 'warn', 'test', 'row')`,
+      );
+      sliced.db.transaction(() => {
+        for (let i = 0; i < 1_000; i += 1) insert.run(Date.now() - 2 * DAY);
+        for (let i = 0; i < 10; i += 1) insert.run(Date.now());
+      })();
+      const expired = () => (sliced.db.prepare(
+        `SELECT COUNT(*) AS n FROM logs WHERE ts < ?`,
+      ).get(Date.now() - DAY) as { n: number }).n;
+
+      const seen = await observeTurns(sliced.prune(), expired);
+
+      expect(expired()).toBe(0);
+      expect((sliced.db.prepare(`SELECT COUNT(*) AS n FROM logs`).get() as { n: number }).n).toBe(10);
+      // The event loop ran between batches, and a batch is at most 100 rows.
+      expect(seen.some((n) => n > 0 && n < 1_000)).toBe(true);
+      for (let i = 1; i < seen.length; i += 1) expect(seen[i - 1] - seen[i]).toBeLessThanOrEqual(100);
+    } finally {
+      sliced.close();
+    }
+  });
+
+  it('returns free pages of an incremental file a slice at a time, without a rewrite', async () => {
+    const sliced = new DashboardDB({
+      dataDir: stepDir,
+      retentionDays: 365,
+      maintenance: { vacuumPages: 100, sliceMs: 0, pauseMs: 1 },
+    });
+    try {
+      fillAndFreeFixture(sliced.db, 500, 3_000);
+      const freeBefore = pragmaNumber(sliced.db, 'freelist_count');
+      const pagesBefore = pragmaNumber(sliced.db, 'page_count');
+      expect(freeBefore).toBeGreaterThan(3_000);
+
+      const seen = await observeTurns(sliced.prune(), () => pragmaNumber(sliced.db, 'freelist_count'));
+
+      expect(pragmaNumber(sliced.db, 'freelist_count')).toBe(0);
+      // Every free page left the file (and, past the new end, the pointer-map pages that tracked them).
+      const pagesAfter = pragmaNumber(sliced.db, 'page_count');
+      expect(pagesAfter).toBeLessThanOrEqual(pagesBefore - freeBefore);
+      expect(pagesAfter).toBeGreaterThan(pagesBefore - freeBefore - 10);
+      expect(seen.some((n) => n > 0 && n < freeBefore)).toBe(true);
+      for (let i = 1; i < seen.length; i += 1) expect(seen[i - 1] - seen[i]).toBeLessThanOrEqual(100);
+      expect(statSync(join(stepDir, 'node-ui.db')).size).toBe(pagesAfter * 4096);
+    } finally {
+      sliced.close();
+    }
+  });
+
+  it('never rewrites a legacy file while running; the next open does once a quarter is free, and converts it', async () => {
+    createLegacyNodeUiDb(stepDir);
+    let legacy = new DashboardDB({ dataDir: stepDir, retentionDays: 365 });
+    try {
+      expect(pragmaNumber(legacy.db, 'auto_vacuum')).toBe(0);
+      fillAndFreeFixture(legacy.db, 2_000, 2_000);
+      const freeBefore = pragmaNumber(legacy.db, 'freelist_count');
+      const pagesBefore = pragmaNumber(legacy.db, 'page_count');
+      expect(freeBefore / pagesBefore).toBeGreaterThan(0.25);
+
+      await legacy.prune();
+      // A VACUUM would copy every live page on the daemon's thread.
+      expect(pragmaNumber(legacy.db, 'page_count')).toBe(pagesBefore);
+      expect(pragmaNumber(legacy.db, 'freelist_count')).toBe(freeBefore);
+
+      legacy.close();
+      legacy = new DashboardDB({ dataDir: stepDir, retentionDays: 365 });
+      expect(pragmaNumber(legacy.db, 'auto_vacuum')).toBe(2);
+      expect(pragmaNumber(legacy.db, 'freelist_count')).toBe(0);
+      expect(pragmaNumber(legacy.db, 'page_count')).toBeLessThan(pagesBefore - freeBefore / 2);
+    } finally {
+      legacy.close();
+    }
+  });
+
+  it("truncates the WAL without waiting for another connection's open read", async () => {
+    db.insertLog({ ts: Date.now(), level: 'warn', module: 'test', message: 'row for the reader' });
+    const reader = new Database(join(dir, 'node-ui.db'), { readonly: true });
+    const rows = reader.prepare(`SELECT id FROM logs`).iterate();
+    rows.next();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      // The TRUNCATE checkpoint cannot finish while the read is open. Waiting
+      // for it used the busy timeout: 5 s with the event loop blocked.
+      const stall = await longestStallMs(() => db.prune());
+      expect(stall).toBeLessThan(1_000);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('wal_checkpoint(TRUNCATE) busy'));
+      expect(pragmaNumber(db.db, 'busy_timeout')).toBe(5_000);
+    } finally {
+      warn.mockRestore();
+      rows.return?.();
+      reader.close();
+    }
+  });
+
+  it('removes at most one short batch of routine logs per log-volume step', () => {
+    const capped = new DashboardDB({ dataDir: stepDir, retentionDays: 365, routineLogRowCap: 0 });
+    try {
+      const insert = capped.db.prepare(
+        `INSERT INTO logs (ts, level, module, message) VALUES (?, 'info', 'compat', 'routine row')`,
+      );
+      capped.db.transaction(() => {
+        for (let i = 0; i < 2_500; i += 1) insert.run(Date.now());
+      })();
+
+      expect(capped.pruneLogVolumeBatch()).toEqual({ deleted: 250, status: 'more' });
+    } finally {
+      capped.close();
+    }
+  });
+
+  it('returns the pages a log-volume cleanup freed one slice per step, then reports the compaction', () => {
+    const capped = new DashboardDB({
+      dataDir: stepDir,
+      retentionDays: 365,
+      routineLogRowCap: 2,
+      logVolumePruneBatchRows: 100,
+      maintenance: { vacuumPages: 50, sliceMs: 0 },
+    });
+    try {
+      const insert = capped.db.prepare(
+        `INSERT INTO logs (ts, level, module, message) VALUES (?, 'debug', 'sync', ?)`,
+      );
+      const payload = 'x'.repeat(256 * 1024);
+      for (let i = 0; i < 30; i += 1) insert.run(1_000 + i, `${i}:${payload}`);
+      const pagesBefore = pragmaNumber(capped.db, 'page_count');
+
+      const steps: Array<{ deleted: number; status: string }> = [];
+      for (let i = 0; i < 200; i += 1) {
+        const step = capped.pruneLogVolumeBatch();
+        steps.push(step);
+        if (step.status === 'done' || step.status === 'done-compacted') break;
+      }
+
+      expect(steps[0]).toEqual({ deleted: 28, status: 'more' });
+      expect(steps.at(-1)).toEqual({ deleted: 0, status: 'done-compacted' });
+      expect(steps.filter((step) => step.status === 'more').length).toBeGreaterThan(10);
+      expect(pragmaNumber(capped.db, 'freelist_count')).toBe(0);
+      expect(pragmaNumber(capped.db, 'page_count')).toBeLessThan(pagesBefore / 4);
+    } finally {
+      capped.close();
+    }
+  });
+
+  it('deletes exactly the rows past retention in every table, a few rows at a time', async () => {
+    const pruned = new DashboardDB({
+      dataDir: stepDir,
+      retentionDays: 30,
+      maintenance: { batchRows: 3, sliceMs: 0, pauseMs: 0 },
+    });
+    try {
+      const raw = pruned.db;
+      const now = Date.now();
+      const old = now - 31 * DAY;
+      const recent = now - 29 * DAY;
+      raw.transaction(() => {
+        for (let i = 0; i < 10; i += 1) {
+          for (const [ts, tag] of [[old, 'old'], [recent, 'recent']] as const) {
+            raw.prepare(`INSERT INTO logs (ts, level, module, message) VALUES (?, 'warn', 'test', ?)`).run(ts, tag);
+            raw.prepare(`INSERT INTO metric_snapshots (ts) VALUES (?)`).run(ts);
+            raw.prepare(`INSERT INTO operation_phases (operation_id, phase, started_at) VALUES (?, 'p', ?)`).run(tag, ts);
+            raw.prepare(`INSERT INTO operations (operation_id, operation_name, started_at) VALUES (?, 'q', ?)`).run(tag, ts);
+            raw.prepare(`INSERT INTO query_history (ts, sparql) VALUES (?, ?)`).run(ts, tag);
+            raw.prepare(`INSERT INTO chat_messages (ts, direction, peer, text) VALUES (?, 'in', 'peer', ?)`).run(ts, tag);
+            raw.prepare(`INSERT INTO notifications (ts, type, title, message) VALUES (?, 't', 't', ?)`).run(ts, tag);
+            raw.prepare(
+              `INSERT INTO replication_events (ts, context_graph_id, action, detail) VALUES (?, 'cg', 'sweep', ?)`,
+            ).run(ts, tag);
+            raw.prepare(`
+              INSERT INTO context_graph_join_policy_audit (ts, context_graph_id, event_type, outcome, reason)
+              VALUES (?, 'cg', 'join_requested', 'ok', ?)
+            `).run(ts, tag);
+          }
+        }
+        const job = raw.prepare(`
+          INSERT INTO chat_persistence_jobs
+            (turn_id, session_id, user_message, assistant_reply, status, next_attempt_at, queued_at, updated_at)
+          VALUES (?, 's', 'u', 'a', ?, 0, 0, ?)
+        `);
+        job.run('old-stored', 'stored', old);
+        job.run('old-failed', 'failed', old);
+        job.run('old-pending', 'pending', old);
+        job.run('recent-stored', 'stored', recent);
+        const ledger = raw.prepare(`
+          INSERT INTO context_graph_join_approval_ledger
+            (context_graph_id, request_digest, policy_epoch, reserved_at, state, committed_at, actor, agent_address, policy_version)
+          VALUES ('cg', ?, 1, ?, ?, ?, 'actor', '0xa', 1)
+        `);
+        ledger.run('old-reserved', old, 'reserved', null);
+        ledger.run('old-committed-old', old, 'committed', old);
+        ledger.run('old-committed-recent', old, 'committed', recent);
+        ledger.run('recent-reserved', recent, 'reserved', null);
+        const checkpoint = raw.prepare(
+          `INSERT INTO sync_checkpoints (key, offset, updated_at, expires_at) VALUES (?, 0, ?, ?)`,
+        );
+        checkpoint.run('expired', now, now - 1_000);
+        checkpoint.run('live', now, now + DAY);
+        const idempotency = raw.prepare(`
+          INSERT INTO message_idempotency (peer_id, protocol, message_id, direction, ts)
+          VALUES ('peer', 'proto', ?, 'in', ?)
+        `);
+        idempotency.run('two-days', now - 2 * DAY);
+        idempotency.run('one-hour', now - 3_600_000);
+      })();
+
+      await pruned.prune();
+
+      const column = (table: string) => (table.startsWith('operation') ? 'started_at' : 'ts');
+      for (const table of [
+        'logs', 'metric_snapshots', 'operation_phases', 'operations', 'query_history',
+        'chat_messages', 'notifications', 'replication_events', 'context_graph_join_policy_audit',
+      ]) {
+        const rows = raw.prepare(`SELECT ${column(table)} AS ts FROM ${table}`).all() as Array<{ ts: number }>;
+        expect(rows, table).toHaveLength(10);
+        expect(rows.every((row) => row.ts === recent), table).toBe(true);
+      }
+      const ids = (sql: string) => (raw.prepare(sql).pluck().all() as string[]).sort();
+      expect(ids(`SELECT turn_id FROM chat_persistence_jobs`)).toEqual(['old-pending', 'recent-stored']);
+      expect(ids(`SELECT request_digest FROM context_graph_join_approval_ledger`))
+        .toEqual(['old-committed-recent', 'recent-reserved']);
+      expect(ids(`SELECT key FROM sync_checkpoints`)).toEqual(['live']);
+      expect(ids(`SELECT message_id FROM message_idempotency`)).toEqual(['one-hour']);
+    } finally {
+      pruned.close();
+    }
+  });
+});
+
+describe('DashboardDB — Context Graph subscriptions', () => {
   it('persists shared-memory sync state across upserts', () => {
     db.upsertContextGraphSubscription({
       context_graph_id: 'project-a',
@@ -1547,7 +1941,7 @@ describe('DashboardDB — context graph subscriptions', () => {
     }]);
   });
 
-  it('loads one context graph subscription by id', () => {
+  it('loads one Context Graph subscription by id', () => {
     db.upsertContextGraphSubscription({
       context_graph_id: 'project-a',
       subscribed: 1,
@@ -1573,13 +1967,13 @@ describe('DashboardDB — context graph subscriptions', () => {
 });
 
 describe('DashboardDB — legacy VM reconcile negative records', () => {
-  it('opens and prunes an older database without decoding obsolete records', () => {
+  it('opens and prunes an older database without decoding obsolete records', async () => {
     (db as any).db.exec(`INSERT INTO vm_reconcile_negative_cache VALUES (
       'old', 'cg', 1, 0, 'obsolete', 'unparseable', 'unparseable', 0
     )`);
     db.close();
     db = new DashboardDB({ dataDir: dir });
-    expect(() => db.prune()).not.toThrow();
+    await expect(db.prune()).resolves.toBeUndefined();
     // The inactive legacy table is ignored, including malformed encodings.
     expect((db as any).db.prepare('SELECT COUNT(*) AS n FROM vm_reconcile_negative_cache')
       .get().n).toBe(1);
@@ -2044,7 +2438,7 @@ describe('DashboardDB — authority index schema migration', () => {
   });
 });
 
-describe('DashboardDB — context graph memberships', () => {
+describe('DashboardDB — Context Graph memberships', () => {
   it('upserts, lists, and deletes node/agent membership rows', () => {
     db.upsertContextGraphMember({
       context_graph_id: 'project-a',
@@ -2646,7 +3040,7 @@ describe('DashboardDB — resolveActivityDigestRowIds (CR-3 digest read-marking)
     expect(db.resolveActivityDigestRowIds('activity:cg-1:created:notanumber')).toEqual([]);
   });
 
-  it('handles a context graph id containing colons (URI form)', () => {
+  it('handles a Context Graph id containing colons (URI form)', () => {
     const cgId = 'did:dkg:context-graph:abc123';
     const baseTs = 7 * ACTIVITY_DIGEST_WINDOW_MS + 500; // bucket = 7
     const id1 = activityRow(cgId, 'published', baseTs);

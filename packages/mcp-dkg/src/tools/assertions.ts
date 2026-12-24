@@ -24,6 +24,7 @@ import { z } from 'zod';
 import type { DkgClient } from '../client.js';
 import { DkgHttpError, DkgOutcomeUnknownError } from '../client.js';
 import type { DkgConfig } from '../config.js';
+import { describeCompletedShare } from '../knowledge-asset-share.js';
 import { EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION } from './context-graph-description.js';
 
 type ToolResult = {
@@ -193,9 +194,10 @@ export function registerAssertionTools(
       inputSchema: {
         name: z
           .string()
-          .refine((n) => validateAssertionName(n).valid, (n) => ({
-            message: validateAssertionName(n).reason ?? 'Invalid assertion name',
-          }))
+          .superRefine((name, ctx) => {
+            const result = validateAssertionName(name);
+            if (!result.valid) ctx.addIssue({ code: 'custom', message: result.reason ?? 'Invalid assertion name' });
+          })
           .describe('Assertion name. Any IRI-safe name up to 256 chars (e.g. "session-2026-04-30", "My_Asset.v2") — no "/", whitespace, or <>"{}|^`\\ characters.'),
         // [D3] optional one-shot quads. Same triple shape as dkg_knowledge_asset_write:
         // subjects/predicates are URIs (angle brackets tolerated + stripped); objects are
@@ -542,10 +544,7 @@ export function registerAssertionTools(
             `${warning}`,
           );
         }
-        return ok(
-          `Shared complete knowledge asset '${name}' (project '${pid}') to SWM ` +
-          `(sealed:true, publish-ready).`,
-        );
+        return ok(describeCompletedShare(name, pid, result));
       } catch (e) {
         const unknown = outcomeUnknownResult(e, `Share of knowledge asset '${name}' (project '${pid}')`);
         if (unknown) return unknown;

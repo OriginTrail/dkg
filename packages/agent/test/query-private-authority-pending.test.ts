@@ -3,6 +3,7 @@ import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import {
   DKG_ONTOLOGY,
   SYSTEM_CONTEXT_GRAPHS,
+  UNSCOPED_QUERY_UNCHECKED_MESSAGE,
   contextGraphDataGraphUri,
   contextGraphMetaGraphUri,
   contextGraphVerifiableMemoryUri,
@@ -26,6 +27,15 @@ const privatePrefix = contextGraphDataGraphUri(PRIVATE_CG);
 const markerQuery = (prefix: string) =>
   `SELECT ?g ?s WHERE { GRAPH ?g { ?s a <${MARKER_CLASS}> } FILTER(STRSTARTS(STR(?g), "${prefix}")) } LIMIT 20`;
 const anyMarkerQuery = `SELECT ?g ?s WHERE { GRAPH ?g { ?s a <${MARKER_CLASS}> } } LIMIT 20`;
+// What an unscoped denial adds to the empty result. A query that names a graph never gets it.
+const UNSCOPED_DENIAL = {
+  denied: {
+    code: 'UNSCOPED_QUERY_DENIED',
+    message: 'The query names no context graph, and you may not read every context graph this node knows of, '
+      + 'so it was not run. Name one context graph (contextGraphId) to query it.',
+  },
+};
+const AUTHORITY_UNAVAILABLE = { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true };
 
 interface Registration {
   onChainId: bigint;
@@ -208,7 +218,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
 
   it.each(reportedForms)('denies probe row $row ($form) before executing SPARQL', async ({ sparql, empty }) => {
     const { agent, queryExecution } = await fixture();
-    await expect(agent.query(sparql, { callerAgentAddress: OUTSIDER })).resolves.toEqual(empty);
+    await expect(agent.query(sparql, { callerAgentAddress: OUTSIDER })).resolves.toEqual({ ...empty, ...UNSCOPED_DENIAL });
     expect(queryExecution).not.toHaveBeenCalled();
   });
 
@@ -249,9 +259,9 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
       callerAgentAddress,
     })).resolves.toEqual({ bindings: [] });
     await expect(agent.query(markerQuery(privatePrefix), { callerAgentAddress }))
-      .resolves.toEqual({ bindings: [] });
+      .resolves.toEqual({ bindings: [], ...UNSCOPED_DENIAL });
     await expect(agent.query(reportedForms[2].sparql, { callerAgentAddress }))
-      .resolves.toEqual({ bindings: [{ result: 'false' }] });
+      .resolves.toEqual({ bindings: [{ result: 'false' }], ...UNSCOPED_DENIAL });
     expect(queryExecution).not.toHaveBeenCalled();
   });
 
@@ -269,7 +279,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     await expect(agent.isPrivateContextGraph(PRIVATE_CG)).resolves.toBe(true);
 
     await expect(agent.query(anyMarkerQuery, { callerAgentAddress: OUTSIDER }))
-      .resolves.toEqual({ bindings: [] });
+      .resolves.toEqual({ bindings: [], ...UNSCOPED_DENIAL });
     expect(queryExecution).not.toHaveBeenCalled();
     const owner = await agent.query(markerQuery(privatePrefix), { callerAgentAddress: OWNER });
     expect(owner.bindings).toHaveLength(2);
@@ -295,7 +305,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     await expect(agent.getExplicitAccessPolicy(PRIVATE_CG)).resolves.toBeNull();
     await expect(agent.isPrivateContextGraph(PRIVATE_CG)).resolves.toBe(true);
     await expect(agent.query(anyMarkerQuery, { callerAgentAddress: OUTSIDER }))
-      .resolves.toEqual({ bindings: [] });
+      .resolves.toEqual({ bindings: [], ...UNSCOPED_DENIAL });
     expect(queryExecution).not.toHaveBeenCalled();
   });
 
@@ -316,7 +326,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     }]);
     await expect(agent.isPrivateContextGraph(PRIVATE_CG)).resolves.toBe(false);
     await expect(agent.query(anyMarkerQuery, { callerAgentAddress: OUTSIDER }))
-      .resolves.toEqual({ bindings: [] });
+      .resolves.toEqual({ bindings: [], ...UNSCOPED_DENIAL });
     expect(queryExecution).not.toHaveBeenCalled();
   });
 
@@ -360,7 +370,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     queryExecution.mockClear();
 
     await expect(agent.query(markerQuery(privatePrefix), { callerAgentAddress: OUTSIDER }))
-      .resolves.toEqual({ bindings: [] });
+      .resolves.toEqual({ bindings: [], ...UNSCOPED_DENIAL });
     expect(queryExecution).not.toHaveBeenCalled();
   });
 
@@ -509,7 +519,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     const bulkLookup = vi.spyOn(chain, 'resolveContextGraphIdsByNameHashes');
     const scalarLookup = vi.spyOn(chain, 'resolveContextGraphIdByNameHash').mockResolvedValue(null);
     await expect(agent.query(anyMarkerQuery, { callerAgentAddress: OUTSIDER }))
-      .resolves.toEqual({ bindings: [] });
+      .rejects.toMatchObject(AUTHORITY_UNAVAILABLE);
     expect(queryExecution).not.toHaveBeenCalled();
     expect(bulkLookup).toHaveBeenCalledOnce();
     expect((await bulkLookup.mock.results[0].value).get(nameHash)).toBe(registered.contextGraphId);
@@ -526,15 +536,15 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
       expect(rosterRead).toHaveBeenCalled();
       queryExecution.mockClear();
       await expect(agent.query(anyMarkerQuery, { callerAgentAddress: OUTSIDER }))
-        .resolves.toEqual({ bindings: [] });
+        .resolves.toEqual({ bindings: [], ...UNSCOPED_DENIAL });
       expect(queryExecution).not.toHaveBeenCalled();
     }
   });
 
   it('requires an explicit scope when the store cannot certify all writers', async () => {
     const { agent, queryExecution } = await fixture({ privateGraph: false, processLocalStore: true });
-    await expect(agent.query(anyMarkerQuery, { callerAgentAddress: OUTSIDER }))
-      .rejects.toThrow(/contextGraphId/);
+    const refused = await agent.query(anyMarkerQuery, { callerAgentAddress: OUTSIDER }).catch((error: unknown) => error);
+    expect(refused).toMatchObject({ code: 'UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH', message: expect.stringMatching(/contextGraphId/) });
     expect(queryExecution).not.toHaveBeenCalled();
     const scoped = await agent.query(anyMarkerQuery, {
       contextGraphId: PUBLIC_CG, callerAgentAddress: OUTSIDER,
@@ -565,7 +575,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     const lookup = vi.spyOn(chain, 'resolveContextGraphIdsByNameHashes');
 
     await expect(agent.query(anyMarkerQuery, { callerAgentAddress: OUTSIDER }))
-      .resolves.toEqual({ bindings: [] });
+      .resolves.toEqual({ bindings: [], ...UNSCOPED_DENIAL });
     expect(queryExecution).not.toHaveBeenCalled();
     expect(lookup.mock.calls.flatMap(([names]) => [...names]))
       .toContain(agent.contextGraphNameCommitment(privateAlias));
@@ -577,11 +587,11 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     expect(ownerResult.bindings).toContainEqual({ s: PRIVATE_MARKER });
   });
 
-  it.each(['policy', 'roster'] as const)('denies even the owner when registered %s authority is unavailable', async (source) => {
+  it.each(['policy', 'roster'] as const)('asks even the owner to retry when registered %s authority is unavailable', async (source) => {
     const { agent, policyRead, rosterRead, queryExecution } = await fixture({ publicGraph: false });
     (source === 'policy' ? policyRead : rosterRead).mockRejectedValue(new Error('RPC authority unavailable'));
     await expect(agent.query(anyMarkerQuery, { callerAgentAddress: OWNER }))
-      .resolves.toEqual({ bindings: [] });
+      .rejects.toMatchObject(AUTHORITY_UNAVAILABLE);
     expect(queryExecution).not.toHaveBeenCalled();
   });
 
@@ -636,11 +646,11 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     queryExecution.mockClear();
 
     await expect(agent.query(markerQuery(rootPrefix), { callerAgentAddress: OUTSIDER }))
-      .resolves.toEqual({ bindings: [] });
+      .resolves.toEqual({ bindings: [], ...UNSCOPED_DENIAL });
     expect(queryExecution).not.toHaveBeenCalled();
   });
 
-  it('denies a runtime graph whose authenticated metadata is pending', async () => {
+  it('asks to retry while the authenticated metadata of a runtime graph is pending, as a scoped query does', async () => {
     const { agent, queryExecution } = await fixture({ privateGraph: false, publicGraph: false });
     agent.setContextGraphSubscription(PRIVATE_CG, {
       subscribed: true,
@@ -648,8 +658,10 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
       metaSynced: false,
       pendingMeta: true,
     }, { persist: false });
-    await expect(agent.query('ASK { GRAPH ?g { ?s ?p ?o } }', { callerAgentAddress: OUTSIDER }))
-      .resolves.toEqual({ bindings: [{ result: 'false' }] });
+    for (const scope of [{}, { contextGraphId: PRIVATE_CG }]) {
+      await expect(agent.query('ASK { GRAPH ?g { ?s ?p ?o } }', { ...scope, callerAgentAddress: OUTSIDER }))
+        .rejects.toMatchObject({ ...AUTHORITY_UNAVAILABLE, reason: 'pending-authoritative-metadata' });
+    }
     expect(queryExecution).not.toHaveBeenCalled();
   });
 
@@ -678,7 +690,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     registrations.set(id, { onChainId: 8n, accessPolicy: 1, participantAgents: [OWNER] });
     queryExecution.mockClear();
     await expect(agent.query(anyMarkerQuery, { callerAgentAddress: OUTSIDER }))
-      .resolves.toEqual({ bindings: [] });
+      .resolves.toEqual({ bindings: [], ...UNSCOPED_DENIAL });
     expect(queryExecution).not.toHaveBeenCalled();
     await expect(agent.query(anyMarkerQuery, { callerAgentAddress: OWNER }))
       .resolves.toEqual({ bindings: [{ g: graph, s: PUBLIC_MARKER }] });
@@ -744,7 +756,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     expect(queryExecution).toHaveBeenCalledOnce();
   });
 
-  it('denies unscoped reads when another possible metadata owner is unavailable but preserves scoped public reads', async () => {
+  it('asks to retry unscoped reads when another possible metadata owner is unavailable but preserves scoped public reads', async () => {
     const { agent, chain, queryExecution } = await fixture({ privateGraph: false });
     vi.spyOn(chain, 'resolveContextGraphIdByNameHash')
       .mockRejectedValue(new Error('unknown graph registration unavailable'));
@@ -756,8 +768,11 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
       object: '"complete"',
       graph: `${contextGraphDataGraphUri(PUBLIC_CG)}/tasks/_meta`,
     }]);
-    await expect(agent.query(anyMarkerQuery, { callerAgentAddress: OUTSIDER }))
-      .resolves.toEqual({ bindings: [] });
+    const failure = await agent.query(anyMarkerQuery, { callerAgentAddress: OUTSIDER }).catch((error: unknown) => error);
+    expect(failure).toMatchObject(AUTHORITY_UNAVAILABLE);
+    // The query named no graph, so the error names none either: some callers print its message.
+    expect(failure).not.toHaveProperty('contextGraphId');
+    expect((failure as Error).message).not.toContain(PUBLIC_CG);
     expect(queryExecution).not.toHaveBeenCalled();
     const publicRead = await agent.query(markerQuery(contextGraphDataGraphUri(PUBLIC_CG)), {
       contextGraphId: PUBLIC_CG,
@@ -765,6 +780,57 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     });
     expect(publicRead.bindings).toEqual([expect.objectContaining({ s: PUBLIC_MARKER })]);
     expect(queryExecution).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('denies an outsider for good although other owners cannot be checked (strict: %s)', async (strict) => {
+    const { agent, chain, queryExecution } = await fixture();
+    vi.spyOn(chain, 'resolveContextGraphIdsByNameHashes')
+      .mockRejectedValue(new Error('unknown graph registration unavailable'));
+    await agent.store.insert(Array.from({ length: 12 }, (_, index) => ({
+      subject: 'urn:public:task:1',
+      predicate: 'urn:public:task:status',
+      object: '"complete"',
+      graph: `${contextGraphDataGraphUri(PUBLIC_CG)}/tasks-${index}/_meta`,
+    })));
+    // Without the denied graph the same candidates leave the answer open.
+    await expect(agent.query(anyMarkerQuery, { callerAgentAddress: OWNER })).rejects.toMatchObject(AUTHORITY_UNAVAILABLE);
+    const denied = agent.query(anyMarkerQuery, {
+      callerAgentAddress: OUTSIDER, ...(strict ? { accessDenied: 'error' as const } : {}),
+    });
+    if (strict) await expect(denied).rejects.toMatchObject({ code: 'QUERY_ACCESS_DENIED' });
+    else await expect(denied).resolves.toEqual({ bindings: [], ...UNSCOPED_DENIAL });
+    expect(queryExecution).not.toHaveBeenCalled();
+  });
+
+  // The chain has no final answer for these graphs, so the retryable answer can last. Its sentence has to
+  // name the way out, and the mark tells the daemon to give that sentence.
+  it.each([
+    ['was deactivated on chain', 'chain-access-policy-unknown', async () => {
+      const setup = await fixture({ privateGraph: false });
+      vi.spyOn(setup.chain, 'isContextGraphActiveOnChain').mockResolvedValue(false);
+      return setup;
+    }],
+    ['somebody else created and never registered', 'finalized-name-absence-unaccepted', async () => {
+      const setup = await fixture({ privateGraph: false, publicGraph: false });
+      Reflect.set(setup.chain, 'contextGraphAuthorityIndexRevisionReader', {
+        resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes: async () => new Map(),
+        readContextGraphAuthorityIndexSnapshots: async () => new Map(),
+        readContextGraphAuthorityIndexRevisions: async () => new Map(),
+        whenIdle: async () => undefined,
+      });
+      setup.agent.setContextGraphSubscription('never-registered', {
+        subscribed: true, synced: true, syncMode: 'on-demand',
+      }, { persist: false });
+      return setup;
+    }],
+  ] as const)('names the way out each time while it knows a graph that %s', async (_label, reason, setup) => {
+    const { agent, queryExecution } = await setup();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const failure = await agent.query(anyMarkerQuery, { callerAgentAddress: OWNER }).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ ...AUTHORITY_UNAVAILABLE, unscoped: true, reason });
+      expect((failure as Error).message).toBe(`${UNSCOPED_QUERY_UNCHECKED_MESSAGE} (registered-chain/${reason}/chain)`);
+    }
+    expect(queryExecution).not.toHaveBeenCalled();
   });
 
   it('discovers a namespaced private graph known only by its own catalog declaration', async () => {
@@ -776,7 +842,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
       graph: `${privatePrefix}/_catalog`,
     }]);
     await expect(agent.query(reportedForms[0].sparql, { callerAgentAddress: OUTSIDER }))
-      .resolves.toEqual({ bindings: [] });
+      .resolves.toEqual({ bindings: [], ...UNSCOPED_DENIAL });
     expect(queryExecution).not.toHaveBeenCalled();
   });
 
@@ -784,10 +850,11 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     const { agent, runtime, queryExecution } = await fixture({ publicGraph: false });
     runtime.subscribedContextGraphs.clear();
     runtime.config.syncContextGraphs = [];
+    Object.defineProperty(agent.store, 'readGraphInventory', { configurable: true, value: undefined });
     Object.defineProperty(agent.store, 'listGraphsByPrefix', { configurable: true, value: undefined });
     const inventory = vi.spyOn(agent.store, 'listGraphs');
     await expect(agent.query(anyMarkerQuery, { callerAgentAddress: OUTSIDER }))
-      .resolves.toEqual({ bindings: [] });
+      .resolves.toEqual({ bindings: [], ...UNSCOPED_DENIAL });
     expect(inventory).toHaveBeenCalled();
     expect(queryExecution).not.toHaveBeenCalled();
   });
@@ -829,9 +896,11 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     const readAuthority = vi.spyOn(agent, 'getContextGraphAgentGateAddresses');
 
     await expect(agent.query(anyMarkerQuery, { callerAgentAddress: OUTSIDER }))
-      .resolves.toEqual({ bindings: [] });
+      .resolves.toEqual({ bindings: [], ...UNSCOPED_DENIAL });
     expect(queryExecution).not.toHaveBeenCalled();
-    expect(readAuthority).toHaveBeenCalledWith(lastPrivateId);
+    expect(readAuthority).toHaveBeenCalledWith(lastPrivateId, {
+      signal: expect.any(AbortSignal),
+    });
 
     const owner = await agent.query(markerQuery(lastPrivatePrefix), { callerAgentAddress: OWNER });
     expect(owner.bindings).toEqual([{ g: contextGraphMetaGraphUri(lastPrivateId), s: PRIVATE_MARKER }]);
@@ -854,7 +923,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     if (source === 'metadata') {
       vi.spyOn(agent.store, 'query').mockRejectedValue(new Error('metadata discovery unavailable'));
     } else {
-      vi.spyOn(agent.store, 'listGraphsByPrefix').mockRejectedValue(new Error('graph inventory discovery unavailable'));
+      vi.spyOn(agent.store, 'readGraphInventory').mockRejectedValue(new Error('graph inventory discovery unavailable'));
     }
     await expect(agent.query(anyMarkerQuery, { callerAgentAddress: OUTSIDER }))
       .rejects.toThrow('discovery unavailable');

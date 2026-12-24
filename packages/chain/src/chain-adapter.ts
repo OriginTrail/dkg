@@ -1,3 +1,7 @@
+import type { CanonicalFinalizationReceiptReadOptions } from './canonical-finalization-receipt-options.js';
+export type { CanonicalFinalizationReceiptReadOptions } from './canonical-finalization-receipt-options.js';
+import type { PreBroadcastSignal, ReplacementBroadcastSignal } from './transaction-broadcast-types.js';
+export type { PreBroadcastSignal, ReplacementBroadcastSignal } from './transaction-broadcast-types.js';
 import type { ChainEvent } from './knowledge-asset-update-identity.js';
 export type { ChainEvent } from './knowledge-asset-update-identity.js';
 import type { ContextGraphAuthorityIndexRevisionReader } from './context-graph-authority-index-reader.js';
@@ -10,6 +14,7 @@ import type { KnowledgeAssetVersionSnapshotReadOptions } from './ka-version-snap
 import type { ethers } from 'ethers';
 import type { RpcRequestClass } from './rpc-request-transport.js';
 import type { RpcUsageWindow } from './rpc-usage.js';
+import type { MarketplaceCapability } from './marketplace.js';
 import type { ContextGraphAuthorityIndexSnapshots } from './context-graph-authority-index-snapshot.js';
 import type { ContextGraphAuthorityProjectionServedEvidence } from
   './context-graph-authority-index-projection.js';
@@ -345,6 +350,8 @@ export interface CanonicalFinalizationReceipt {
   startKAId: bigint;
   endKAId: bigint;
   knowledgeAssetsContract?: string;
+  /** Receipt-block root-history position; opt-in V10 updates require an unambiguous append. */
+  assertionVersion?: bigint;
 }
 
 export type CanonicalFinalizationReceiptResolution =
@@ -426,11 +433,6 @@ export function isPendingPublishTransactionStatus(status: string): boolean {
   return status === 'pending-mempool' || status === 'pending-awaiting-confirmation';
 }
 
-export interface CanonicalFinalizationReceiptReadOptions extends ChainReadOptions {
-  /** Persisted block identity supplied during replay canonicality checks. */
-  expectedBlockHash?: string;
-  expectedBlockNumber?: number;
-}
 
 export interface UpdateKAParams {
   batchId: bigint;
@@ -506,13 +508,13 @@ export interface KAUpdateVerification {
 }
 
 /**
- * A process-local, non-serializable lease over one conservative background
- * event-scan boundary. It has no chain-head, finality or authorization
- * meaning. Consumers must re-check `holds()` after every awaited dispatch and
- * immediately before advancing or persisting their cursor.
+ * A process-local lease over one conservative background event-scan boundary, with no chain-head,
+ * finality or authorization meaning (`blocksBehindHead` is for log lines only). Consumers must re-check
+ * `holds()` after every awaited dispatch and immediately before advancing or persisting their cursor.
  */
 export interface EventScanHorizonLease {
   readonly throughBlockNumber: number;
+  readonly blocksBehindHead?: number;
   holds(): Promise<boolean>;
 }
 
@@ -1103,6 +1105,15 @@ export interface V10PublishParams {
    * undo an accepted transaction and therefore must not fail the chain write.
    */
   onBroadcastAccepted?: (signal: PreBroadcastSignal) => Promise<void> | void;
+  /**
+   * Opts this write into stuck-transaction speed-up (stuck-transaction-recovery.ts): re-signing
+   * it at the same nonce with higher fees. Awaited before each replacement is broadcast, never for
+   * the original; **fail-closed**: a throw means that replacement is not sent. The call resolves
+   * with whichever hash is mined, which may differ from the one {@link onBroadcast} saw, so a
+   * caller whose durable record holds one hash per transaction must omit it. Neither this hook
+   * nor a failed replacement ever becomes the call's error.
+   */
+  onBeforeReplacementBroadcast?: (signal: ReplacementBroadcastSignal) => Promise<void> | void;
 }
 
 export interface V10UpdateKAParams {
@@ -1156,6 +1167,8 @@ export interface V10UpdateKAParams {
   onBroadcast?: (signal: PreBroadcastSignal) => Promise<void> | void;
   /** Post-send counterpart to {@link onBroadcast}; see V10PublishParams. */
   onBroadcastAccepted?: (signal: PreBroadcastSignal) => Promise<void> | void;
+  /** Stuck-transaction speed-up opt-in; see {@link V10PublishParams.onBeforeReplacementBroadcast}. */
+  onBeforeReplacementBroadcast?: (signal: ReplacementBroadcastSignal) => Promise<void> | void;
 }
 
 /**
@@ -1354,18 +1367,14 @@ export interface SignedTransactionEnvelope {
   readonly nonce?: number;
 }
 
-export interface PreBroadcastSignal {
-  /** The signed transaction's hash, known before it is sent. */
-  readonly txHash: string;
-  /**
-   * The account nonce the signed transaction reserved. Absent only when it could not be read —
-   * recovery treats that as "no proof of absence available" rather than guessing.
-   */
-  readonly nonce?: number;
-}
-
 export interface ChainReadOptions {
   signal?: AbortSignal;
+}
+
+/** Select identity-read ownership explicitly; cancellation never selects a cache policy. */
+export interface IdentityReadOptions extends ChainReadOptions {
+  /** Shared cached reads are the default; independent reads belong to this request. */
+  ownership?: 'shared' | 'independent';
 }
 
 /** Read options for resolving one publish transaction's receipt. */
@@ -1516,7 +1525,10 @@ export function operationalSigningOf(
  * V9 introduces publisher-namespaced UALs: did:dkg:{chainId}/{publisherAddress}/{localKAId}
  * Publishers reserve ID ranges via their signer address, then batch-mint KAs from those ranges.
  */
-export interface ChainAdapter {
+export interface ChainAdapter extends MarketplaceCapability {
+  /** Complete coherent public chain evidence for explicit snapshot recovery. */
+  readPublicGraphSnapshot?(contextGraphId: string, onChainId: string, options?: ChainReadOptions): Promise<import('./public-graph-snapshot.js').PublicGraphSnapshot>;
+
   chainType: 'evm' | 'solana';
   chainId: string;
   /**
@@ -1554,7 +1566,7 @@ export interface ChainAdapter {
 
   // Identity
   registerIdentity(proof: IdentityProof): Promise<bigint>;
-  getIdentityId(): Promise<bigint>;
+  getIdentityId(options?: IdentityReadOptions): Promise<bigint>;
   /**
    * OT-RFC-39 — resolve an arbitrary operational EOA to its on-chain
    * identityId. Returns 0n for addresses that are not registered
@@ -1864,7 +1876,7 @@ export interface ChainAdapter {
   registerPublishingConvictionAgents?(accountId: bigint, agents: string[]): Promise<TxResult>;
   isPublishingConvictionAgent?(accountId: bigint, agent: string): Promise<boolean>;
   settlePublishingConvictionAccount?(accountId: bigint): Promise<TxResult>;
-  getPublishingConvictionAccountInfo?(accountId: bigint, opts?: { extended?: boolean }): Promise<V10PublishingConvictionAccountInfo | null>;
+  getPublishingConvictionAccountInfo?(accountId: bigint, opts?: { extended?: boolean; strict?: boolean }): Promise<V10PublishingConvictionAccountInfo | null>;
 
   /**
    * OT-RFC-51 designated primary node for a PCA — `accounts(accountId).primaryNode`.
@@ -1915,7 +1927,7 @@ export interface ChainAdapter {
    * Sign an arbitrary message hash using the node's primary operational key.
    * Used for self-signing as receiver or context graph participant.
    */
-  signMessage?(messageHash: Uint8Array): Promise<{ r: Uint8Array; vs: Uint8Array }>;
+  signMessage?(messageHash: Uint8Array, options?: ChainReadOptions): Promise<{ r: Uint8Array; vs: Uint8Array }>;
 
   /**
    * Sign EIP-712 typed data with the adapter's primary signer. Used by
@@ -2089,7 +2101,7 @@ export interface ChainAdapter {
   isShardingTableMember?(identityId: bigint): Promise<boolean>;
 
   /** Verify that a recovered signer address is a registered operational key for the given identity. */
-  verifyACKIdentity?(recoveredAddress: string, claimedIdentityId: bigint): Promise<boolean>;
+  verifyACKIdentity?(recoveredAddress: string, claimedIdentityId: bigint, options?: ChainReadOptions): Promise<boolean>;
 
   /**
    * Same gate as `verifyACKIdentity`, but returns the FAILING gate so callers
@@ -2105,6 +2117,7 @@ export interface ChainAdapter {
   verifyACKIdentityDetailed?(
     recoveredAddress: string,
     claimedIdentityId: bigint,
+    options?: ChainReadOptions,
   ): Promise<VerifyACKIdentityResult>;
 
   /** Idempotently register local operational wallets for an existing identity. */
@@ -2259,19 +2272,19 @@ export interface ChainAdapter {
   getEvmChainId(): Promise<bigint>;
 
   /**
-   * The RESOLVED `chain.finalityConfirmations` this adapter is using — the
-   * node's single definition of finality (see evm-finality-anchor.ts).
-   *
-   * Exposed because callers that hold an adapter must not re-derive the depth
-   * from a raw config they may not have. `DKGAgent` accepts a PRE-BUILT
-   * `chainAdapter`, in which case `chainConfig` is ignored entirely, so an
-   * RFC-64 precommit reading `chainConfig?.finalityConfirmations` would anchor
-   * at the default while the adapter's own authority reads honoured the
-   * operator — two anchors in one process, with no error anywhere. Optional so
-   * out-of-tree and mock adapters need not implement it; absent means "no
-   * opinion", and the caller falls back to its configured value.
+   * The RESOLVED `chain.finalityConfirmations` this adapter is using — the node's single
+   * definition of finality (see evm-finality-anchor.ts). Exposed because callers that hold an
+   * adapter must not re-derive the depth from a raw config they may not have. `DKGAgent` accepts
+   * a PRE-BUILT `chainAdapter`, in which case `chainConfig` is ignored entirely, so an RFC-64
+   * precommit reading `chainConfig?.finalityConfirmations` would anchor at the default while the
+   * adapter's own authority reads honoured the operator — two anchors in one process, with no
+   * error anywhere. Optional so out-of-tree and mock adapters need not implement it; absent
+   * means "no opinion", and the caller falls back to its configured value.
    */
   getFinalityConfirmations?(): number;
+
+  /** The RPC endpoints this adapter reads through, primary first; optional for the same reason. */
+  getRpcUrls?(): readonly string[];
 
   // V8 backward compatibility (used by mock adapter, will be removed)
   createKnowledgeAsset?(params: CreateKCParams): Promise<TxResult>;

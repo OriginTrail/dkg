@@ -10,31 +10,17 @@ import {
   EXACT_BATCH_STREAM_WINDOW_SIZE, ExactBatchSendWindow, type ExactBatchFrame,
 } from '../exact-batch-stream-contract.js';
 import type { ExactBatchAgentSession } from '../requester/exact-batch-stream.js';
-import { ExactBatchAssetMissingError, type ExactAssetExportCache, type ExactAssetExportFallbackReason,
-  type ExactAssetExportStage } from './exact-asset-export-cache.js';
-import type { SyncRowSnapshotBudgetError } from './snapshot-budget.js';
-import type { ExperimentalExactBatchResponderResources } from './sync-handler.js';
+
+import { ExactBatchAssetMissingError, type ExactAssetEncodedExportLease } from './exact-asset-export-cache.js';
+import type { PublicAssetResponderOptions } from './public-asset-responder.js';
 
 const EMPTY = new Uint8Array(0);
-export interface ExactBatchResponderBindingOptions {
+export interface ExactBatchResponderBindingOptions extends Omit<PublicAssetResponderOptions, 'isPublicContextGraph'> {
+  readonly resolvePublicContextGraphAuthority: (contextGraphId: string, signal: AbortSignal) => Promise<'public' | 'non-public' | 'unavailable'>;
+  readonly onRefusal?: (stage: 'authorization' | 'public-authority' | 'serving' | 'export', code: 'BUSY' | 'DENIED' | 'ASSET_MISSING') => void;
   readonly localPeerId: string;
   readonly store: TripleStore;
-  /** Shared existing responder budget/cache, not a second unaccounted cache. */
-  readonly exportCache: ExactAssetExportCache;
-  readonly admission: Pick<ExperimentalExactBatchResponderResources, 'withPreAuthorizationAdmission' | 'withAuthorizedResponseAdmission'>;
   readonly parseSyncRequest: (bytes: Uint8Array) => SyncRequestEnvelope;
-  readonly authorizeSyncRequest: (request: SyncRequestEnvelope, peerId: string, options: { signal?: AbortSignal }) => Promise<boolean>;
-  /** Positive normal CG policy read: the experimental pilot serves public CGs only. */
-  readonly resolvePublicContextGraphAuthority: (contextGraphId: string, signal: AbortSignal) => Promise<'public' | 'non-public' | 'unavailable'>;
-  readonly servingWithheld?: (contextGraphId: string) => boolean;
-  /** Closed, request-free reason for a pre-export refusal. */
-  readonly onRefusal?: (stage: 'authorization' | 'public-authority' | 'serving' | 'export', code: 'BUSY' | 'DENIED' | 'ASSET_MISSING') => void;
-  readonly onStage?: (stage: 'metadata' | 'export' | 'encode' | 'send' | 'source-fence' | 'ack-wait' | ExactAssetExportStage, assetIndex: number, durationMs: number, context: OperationContext) => void;
-  /** Successful cache lease export count, never a peer/body authority claim. */
-  readonly onExport?: (assetIndex: number, wholePayloadExports: 0 | 1, context: OperationContext) => void;
-  readonly onPayload?: (assetIndex: number, plainBytes: number, encodedBytes: number, context: OperationContext) => void;
-  /** Local closed reason bound to the request's operation and canonical asset index. */
-  readonly onFallback?: (reason: ExactAssetExportFallbackReason, assetIndex: number, context: OperationContext, budgetReason?: SyncRowSnapshotBudgetError['reason']) => unknown;
 }
 type Authorized = { readonly request: SyncRequestEnvelope; readonly assetUals: readonly string[]; readonly context: OperationContext };
 class AuthorizedExactBatchContext {
@@ -71,14 +57,21 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
     noteRefusal(stage, code);
     throw new ExactBatchResponderRefusal(code);
   };
+  // Authorization and authority preserve their existing pressure refusals.
+  // Response work has a cancellation fence: aborts must not become wire refusals.
+  const rethrowAtStage = (stage: 'authorization' | 'public-authority' | 'export', error: unknown, signal?: AbortSignal): never => {
+    if (signal?.aborted) throw error;
+    if (stage === 'export' && error instanceof ExactBatchAssetMissingError) refuse(stage, 'ASSET_MISSING');
+    if (isStoreSchedulerBusyError(error) || isStoreOperationTimeoutError(error)) refuse(stage, 'BUSY');
+    throw error;
+  };
   const readPublicAuthority = async (contextGraphId: string, signal: AbortSignal): Promise<boolean> => {
     try {
       const authority = await options.resolvePublicContextGraphAuthority(contextGraphId, signal);
       if (authority === 'unavailable') refuse('public-authority', 'BUSY');
       return authority === 'public';
     } catch (error) {
-      if (isStoreSchedulerBusyError(error) || isStoreOperationTimeoutError(error)) refuse('public-authority', 'BUSY');
-      throw error;
+      return rethrowAtStage('public-authority', error);
     }
   };
   const requirePublicAuthority = async (contextGraphId: string, signal: AbortSignal): Promise<void> => {
@@ -103,8 +96,7 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
     try {
       authorized = await options.authorizeSyncRequest(request, peerId, { signal });
     } catch (error) {
-      if (isStoreSchedulerBusyError(error) || isStoreOperationTimeoutError(error)) refuse('authorization', 'BUSY');
-      throw error;
+      return rethrowAtStage('authorization', error);
     }
     if (!authorized) refuse('authorization', 'DENIED');
     signal.throwIfAborted();
@@ -132,36 +124,51 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
       for (const [assetIndex, assetUal] of assetUals.entries()) {
         session.signal.throwIfAborted();
         if (options.servingWithheld?.(request.contextGraphId)) refuse('serving', 'BUSY');
-        while (!window.canStartAsset) await readAck();
+        const awaitingCredit = !window.canStartAsset;
         // A long batch must stop before the next KA if normal CG authority
         // becomes private. This never enters the private/member join lane.
         await requirePublicAuthority(request.contextGraphId, session.signal);
         let started = performance.now();
-        const lease = await options.exportCache.acquireEncoded({ contextGraphId: request.contextGraphId, assetUal,
-          signal: session.signal,
-          // A definitive policy change during an already prepared export is
-          // fenced by the cache as a changed source, before ASSET_END.
-          authorizeMissingAccessPolicy: () => readPublicAuthority(request.contextGraphId, session.signal),
-          onStage: (stage, durationMs) => options.onStage?.(stage, assetIndex, durationMs, context),
-          onFallback: (reason, budgetReason) => observeExactBatch(() => options.onFallback?.(reason, assetIndex, context, budgetReason)) });
-        observeExactBatch(() => options.onStage?.('export', assetIndex,
-          Math.max(0, performance.now() - started - (lease?.encodingDurationMs ?? 0)), context));
-        if (!lease) {
-          session.signal.throwIfAborted();
-          throw new ExactBatchResponderRefusal('RESOURCE_LIMIT');
-        }
+        let lease: ExactAssetEncodedExportLease | null = null;
         try {
+          let preparation: { kind: 'ready' } | { kind: 'failed'; error: unknown };
+          try {
+            // Prepare one bounded lease while prior assets await commit credit.
+            lease = await options.exportCache.acquireEncoded({ contextGraphId: request.contextGraphId, assetUal, readPriority: 'normal',
+              signal: session.signal,
+              // The source fence also protects the final ASSET_END.
+              authorizeMissingAccessPolicy: () => readPublicAuthority(request.contextGraphId, session.signal),
+              onStage: (stage, durationMs) => options.onStage?.(stage, assetIndex, durationMs, context),
+              onFallback: (reason, budgetReason) => observeExactBatch(() => options.onFallback?.(reason, assetIndex, context, budgetReason)) });
+            const encodingMs = lease?.encodingDurationMs ?? 0;
+            observeExactBatch(() => options.onStage?.('export', assetIndex,
+              Math.max(0, performance.now() - started - encodingMs), context));
+            preparation = { kind: 'ready' };
+          } catch (error) { preparation = { kind: 'failed', error }; }
+          // Prepared bytes and explicit preparation failures both wait for wire credit.
+          session.signal.throwIfAborted();
+          while (!window.canStartAsset) await readAck();
+          if (preparation.kind === 'failed') throw preparation.error;
+          const prepared = lease;
+          if (!prepared) throw new ExactBatchResponderRefusal('RESOURCE_LIMIT');
+          session.signal.throwIfAborted();
+          if (awaitingCredit) {
+            if (options.servingWithheld?.(request.contextGraphId)) refuse('serving', 'BUSY');
+            await requirePublicAuthority(request.contextGraphId, session.signal);
+            await prepared.assertCurrent();
+            session.signal.throwIfAborted();
+          }
           // Bounded observation cannot affect exporter ownership or response.
-          if (lease.wholePayloadExports !== undefined) {
-            observeExactBatch(() => options.onExport?.(assetIndex, lease.wholePayloadExports!, context));
+          if (prepared.wholePayloadExports !== undefined) {
+            observeExactBatch(() => options.onExport?.(assetIndex, prepared.wholePayloadExports!, context));
           }
           // A lease owns the unchanged bounded gzip/plain representation. A
           // warm lease reuses only verified bytes, never cached read authority.
-          const { body, plainBytes } = lease;
-          observeExactBatch(() => options.onStage?.('encode', assetIndex, lease.encodingDurationMs, context));
+          const { body, plainBytes } = prepared;
+          observeExactBatch(() => options.onStage?.('encode', assetIndex, prepared.encodingDurationMs, context));
           observeExactBatch(() => options.onPayload?.(assetIndex, plainBytes, body.byteLength, context));
           started = performance.now();
-          await send({ kind: K.META, assetIndex, sequence: 0, payload: lease.metadata });
+          await send({ kind: K.META, assetIndex, sequence: 0, payload: prepared.metadata });
           let sequence = 0;
           for (let offset = 0; offset < body.byteLength; offset += EXACT_BATCH_MAX_FRAME_BYTES) {
             await send({ kind: K.DATA, assetIndex, sequence: sequence++, payload: body.subarray(offset, offset + EXACT_BATCH_MAX_FRAME_BYTES) });
@@ -172,11 +179,11 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
           // immutable assertion, not proof that present physical DATA remains
           // unchanged. Fresh metadata/public profile and available revisions
           // fence every serve. Receiver chain authentication remains required.
-          await lease.assertCurrent();
+          await prepared.assertCurrent();
           session.signal.throwIfAborted();
           observeExactBatch(() => options.onStage?.('source-fence', assetIndex, performance.now() - started, context));
           await send({ kind: K.ASSET_END, assetIndex, sequence, payload: EMPTY });
-        } finally { lease.release(); }
+        } finally { lease?.release(); }
       }
       await send({ kind: K.BATCH_END, assetIndex: EXACT_BATCH_BATCH_INDEX, sequence: assetUals.length, payload: EMPTY });
       while (window.acknowledgedCount < assetUals.length) await readAck();
@@ -184,13 +191,7 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
     } catch (error) {
       // Core serializes all closed refusals on the same stream, including a
       // late refusal after DATA. Integrity and source-change errors abort.
-      if (!session.signal.aborted && error instanceof ExactBatchAssetMissingError) {
-        refuse('export', 'ASSET_MISSING');
-      }
-      if (!session.signal.aborted && (isStoreSchedulerBusyError(error) || isStoreOperationTimeoutError(error))) {
-        refuse('export', 'BUSY');
-      }
-      throw error;
+      return rethrowAtStage('export', error, session.signal);
     } finally { window.close(); }
     });
   };

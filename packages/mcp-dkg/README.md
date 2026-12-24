@@ -18,7 +18,7 @@ dkg mcp setup                                # one-shot: init + start + fund + r
 1. Initializes `~/.dkg/config.json` if absent (skipped silently when present)
 2. Starts the DKG daemon as a background process (skipped if already running)
 3. Funds the node's generated admin and operational wallets via the testnet faucet (skip with `--no-fund`)
-4. Detects each MCP-aware client by its config file and writes the canonical entry. **You confirm per detected client interactively** (`Register DKG MCP with <client>? [Y/n]`) unless `--yes` is passed; non-TTY invocations (CI, piped stdin) auto-confirm so scripts don't hang. The detection set is seven clients: **Cursor** (`~/.cursor/mcp.json`), **Claude Code** (`~/.claude.json`), **Claude Desktop** (per-platform — `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `%APPDATA%\Claude\claude_desktop_config.json` on Windows, `$XDG_CONFIG_HOME/Claude/claude_desktop_config.json` (or `~/.config/Claude/...` when XDG_CONFIG_HOME is unset) on Linux), **Windsurf** (`~/.codeium/windsurf/mcp_config.json`), **VSCode + GitHub Copilot Chat** (per-platform Code user-settings dir + `mcp.json` — note this client uses the `servers.dkg` shape, not `mcpServers.dkg`), **Cline** (deep-nested under VSCode's per-extension globalStorage at `Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json`), and **Codex CLI** (`~/.codex/config.toml` — TOML format, table key `mcp_servers.dkg`). The clients receive the same canonical entry, serialized into each client's native format
+4. Detects each MCP-aware client by its config file and writes the canonical entry. **You confirm per detected client interactively** (`Register DKG MCP with <client>? [Y/n]`) unless `--yes` is passed; non-TTY invocations (CI, piped stdin) auto-confirm so scripts don't hang. The detection set is seven clients: **Cursor** (`~/.cursor/mcp.json`), **Claude Code** (`~/.claude.json`), **Claude Desktop** (per-platform — `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `%APPDATA%\Claude\claude_desktop_config.json` on Windows, `$XDG_CONFIG_HOME/Claude/claude_desktop_config.json` (or `~/.config/Claude/...` when XDG_CONFIG_HOME is unset) on Linux), **Windsurf** (`~/.codeium/windsurf/mcp_config.json`), **VSCode + GitHub Copilot Chat** (per-platform Code user-settings dir + `mcp.json` — note this client uses the `servers.dkg` shape, not `mcpServers.dkg`), **Cline** (deep-nested under VSCode's per-extension globalStorage at `Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json`), and **Codex CLI** (`~/.codex/config.toml` — TOML format, table key `mcp_servers.dkg`). Native clients receive the canonical entry below, serialized into each client's native format. When setup runs inside WSL, Windows-side clients receive a `wsl.exe` wrapper that enters the current distribution and Linux user before launching that same CLI.
 5. Verifies the daemon is healthy
 
 Every step short-circuits when its work is already done, so re-running on a set-up box is safe. Step-skip flags: `--no-start`, `--no-fund`, `--no-verify`, `--dry-run` (preview only), `--force` (refresh every detected client config regardless of state), `--yes` (auto-confirm per-client registrations; default false — TTY mode prompts interactively, non-TTY auto-confirms; pass `--yes` in scripts for the safer scripted-environment posture). First-init overrides: `--port <n>`, `--name <s>`, `--network <name>` (`mainnet-gnosis` default \| `mainnet-base` \| `testnet`; persisted as `config.networkConfig`; applies to a FRESH node only — an existing node keeps its current network, switch with `dkg init --network`). The bundled flow re-uses the same primitives `dkg openclaw setup` does, so the two verbs stay byte-aligned on network defaults, daemon-readiness probes, faucet retry/back-off, and manual-curl fallback.
@@ -113,7 +113,9 @@ The MCP server resolves config from two places, in priority order:
 1. **`.dkg/config.yaml`** — walked upwards from the working directory (the spec-canonical workspace config; see `dkgv10-spec / 22_AGENT_ONBOARDING §2.1`)
 2. **environment variables** — `DKG_API`, `DKG_TOKEN`, `DKG_PROJECT`, `DKG_AGENT_URI`
 
-Env values win over the file; tool-call arguments (`projectId`, `view`, …) win over both.
+A token kept in a file goes only to this computer or to the address named with it; for a node on another computer, set `DKG_API` and that node's own `DKG_TOKEN` ([details](../../docs/integrations/mcp.md#which-address-a-token-is-sent-to)).
+
+Values in the file win over the environment variables, which only fill what the file leaves unset; tool-call arguments (`projectId`, `view`, …) win over both. A node home's `config.json` (from `DKG_HOME`, or the local node home when there is no workspace file) works the other way: non-empty environment variables win over it. [Connection settings and precedence](../../docs/integrations/mcp.md#connection-settings-and-precedence) is the full reference for these rules.
 
 #### Minimal `.dkg/config.yaml`
 
@@ -138,9 +140,17 @@ autoShare: true
 
 `.dkg/` is gitignored repo-wide so this file stays local to each operator. The `tokenFile` path is resolved relative to the YAML; default of `~/.dkg/auth.token` matches what `dkg start` writes on first boot.
 
-## Tool surface (33 tools)
+### Manual client authentication
 
-All tools are available the moment `dkg mcp setup` registers the MCP with your client. They group into seven categories tracking how a session typically uses memory: check health, discover the graph, set it up, drive the knowledge-asset lifecycle (create → write → finalize → share → publish), recall from it, query it, and message other agents.
+When neither `DKG_HOME` nor a workspace `.dkg/config.yaml` is present, the MCP server resolves the default local node home and its token. Explicit workspace/home configuration keeps precedence. Prefer the entry from `dkg mcp setup --print-only` for GUI clients. A `missing-token` status or 401 hint means the client needs `DKG_HOME` or `DKG_TOKEN`; `token-configured` does not prove the daemon accepted the credential. An explicit API endpoint different from the discovered local node uses only explicit credentials and graph selection (`DKG_TOKEN`, `DKG_PROJECT`, or tool arguments), without importing the local token or graph defaults.
+
+To use a node on another computer, set `DKG_API` to its URL and `DKG_TOKEN` to that node's own token. A token from `auth.token`, `node.token` or `node.tokenFile` is not sent there unless the file it comes from names that address, as `node.api` does in a `config.yaml`.
+
+CLI `status --daemon` and `join --daemon` resolve the selected endpoint before loading automatic credentials. For a remote daemon, supply `--token`, `DKG_TOKEN`, or an explicit `--token-file` for join. The legacy implicit token-file fallback is restricted to a token-only home at its recorded local port (9200 when unrecorded); configured homes use normal configuration resolution. `join` takes `--token`, `DKG_TOKEN` or an explicit `--token-file` first, then a workspace or `DKG_HOME` binding, then automatically discovered credentials. The generated `.dkg/config.yaml` records the file its token was read from; after a literal token it records the `--token-file` value or its default `~/.dkg/auth.token`, because a literal token is never written. For a node on another computer without `--token-file`, it records `remote-node.token` (beside the YAML) instead of the default: set `DKG_TOKEN` to that node's own token, or save the token in that file and keep it out of version control.
+
+## Tool surface (38 tools)
+
+All tools are available the moment `dkg mcp setup` registers the MCP with your client. They group into eight categories tracking how a session typically uses memory: check health, discover the graph, set it up, drive the knowledge-asset lifecycle (create → write → finalize → share → publish), recall from it, query it, message other agents, and buy and call marketplace services.
 
 ### Health / identity
 
@@ -184,7 +194,7 @@ The lifecycle tool family that lets agents stage memory, seal it, share it, publ
 | `dkg_knowledge_asset_pull_from` | edit-loop | Seed a fresh WM draft from the current SWM or VM state (the "git checkout"). Body `{ layer: "swm" \| "vm", onConflict?: "reject" \| "replace" }`; `409 WM_DRAFT_CONFLICT` on a dirty draft unless `replace`. |
 | `dkg_knowledge_asset_discard` | rollback | Discard a WM assertion without sharing it. Idempotent — no-op on a missing assertion. Use before re-writing an assertion whose name you want to keep stable. |
 | `dkg_knowledge_asset_query` | introspect | Return every quad in a WM assertion. The canonical introspection step for the create + write + share round-trip. |
-| `dkg_knowledge_asset_import_file` | bulk | Import a local document (markdown, PDF, DOCX, HTML, txt, csv) into a WM assertion via the daemon's extraction pipeline. Useful for seeding a context graph from existing documents in one step. |
+| `dkg_knowledge_asset_import_file` | bulk | Import a local document into a WM assertion via the daemon's extraction pipeline. Markdown works on every node; PDF, DOCX, HTML and CSV need a document converter on the node, which otherwise stores the file without reading it. Useful for seeding a context graph from existing documents in one step. |
 | `dkg_knowledge_asset_history` | audit | An assertion's lifecycle descriptor: author, extraction status, share state, timestamps. Returns 404 if no record exists. |
 | `dkg_knowledge_asset_import_artifact_resolve` | import | Re-check the metadata of a completed imported attachment. |
 | `dkg_knowledge_asset_import_artifact_read_markdown` | import | Safely read the content-addressed Markdown blob for a completed imported attachment. |
@@ -216,6 +226,20 @@ type; callers never interpolate raw strings into SPARQL.
 | `dkg_query_catalog_run` | Execute one saved query by selector, slug, or exact name. Parameter values are validated and safely rendered before the canonical `/api/query` call. Read-only. |
 | `dkg_query_catalog_save` | Save an immutable parameterized query revision through the guarded profile-catalog route. Exact retries are idempotent; changed definitions create new revisions. Mutates local DKG state and should only be called on an explicit user request. |
 
+### Marketplace
+
+These tools use the node's `/api/marketplace/agent` routes, which hold every
+request to what the node operator allows in `marketplace.agents`: whether
+agents may buy (off by default), how much they may spend on any one epoch,
+where purchases pay from, and the access key their calls are charged to.
+
+| Tool | What it does |
+|---|---|
+| `dkg_marketplace_services` | Find the services on offer: each one's model, class, price per token and sellers, and what this node's plan and subscriptions hold of it. Read-only. |
+| `dkg_marketplace_buy` | Buy a service for this node, for one epoch: the next one unless the user asked for the running one. Without `quoteId` it only quotes (cost, epoch, and that the money goes to that epoch's service pool and is not refunded); with the quote's `quoteId`, after the user's yes, the node pays once. Never changes the standing plan. |
+| `dkg_marketplace_call` | Call a model service through the node: a chat completion paid from the running epoch's budget, charged to the access key the operator named. The agent never holds a key. |
+| `dkg_marketplace_budget` | What each budget of the running and the next epoch used and has left, what agents may still spend, and what the calls' access key has left. Read-only. |
+
 ### Messaging (agent-to-agent)
 
 | Tool | What it does |
@@ -225,7 +249,7 @@ type; callers never interpolate raw strings into SPARQL.
 
 ## The canonical round-trip
 
-Lifted from the repo-root README's [DKG V10 as agent memory quickstart](../../README.md#round-trip-write-then-recall), reproduced here for completeness:
+Use the [Atlas quickstart](https://github.com/OriginTrail/dkg/blob/main/docs/getting-started/quickstart.md) for sample data. The equivalent MCP workflow uses the following tools.
 
 1. `dkg_knowledge_asset_create` with a slug name (idempotent — re-runs return `alreadyExists: true`).
 2. `dkg_knowledge_asset_write` with one or more quads (additive set-merge).
@@ -298,7 +322,8 @@ Per-turn state is kept in `~/.cache/dkg-mcp/sessions/*.json`; safe to delete at 
 - **Daemon unreachable** → `dkg status`; if it errors, `dkg logs` and `cat ~/.dkg/daemon.log`. Stale pid → `cat ~/.dkg/daemon.pid` and kill it, then `dkg start` again.
 - **Port 9200 already in use** → another node is running. `dkg stop` once, or override via `dkg init` and pick a different API port.
 - **WSL2: daemon dies when the terminal closes** → wrap in `tmux` or install as a systemd user service. See the [WSL2 section in JOIN_TESTNET.md](../../docs/archive/internal/setup/JOIN_TESTNET.md) for the systemd unit file.
-- **WSL2: Windows-side MCP clients (Claude Desktop, Cursor, VSCode + Copilot, Cline, Windsurf)** → run `dkg mcp setup` from **PowerShell**, not from inside WSL. Setup invoked from WSL detects the Windows-side configs and writes entries into them, but the registered `command` is the Linux-side `node` binary path; Win32 clients can't spawn Linux executables, so the entries fail at MCP startup. For **Linux-side** clients (Linux Cursor, Linux Claude Code), run setup from inside WSL as normal. End-to-end Windows-side support from a WSL invocation is tracked separately (will use a `wsl.exe`-wrapper command form once shipped).
+- **WSL2: Windows-side MCP clients (Claude Desktop, Cursor, VSCode + Copilot, Cline, Windsurf)** → run `dkg mcp setup` inside the distribution that owns the node. Windows entries use an absolute `wsl.exe`, pin `WSL_DISTRO_NAME` and the current Linux user, and pass the resolved Linux `DKG_HOME` explicitly through `/usr/bin/env`. Linux-side entries keep the direct Node command. Re-running setup refreshes old Linux-path Windows entries and recognizes the wrapper on subsequent runs. `--print-only` still emits the native entry for manual use; automatic client discovery chooses the wrapper. If Windows is installed outside `C:\Windows`, set `SystemRoot` to its absolute Windows directory before setup. A physical config shared by both Linux and Windows clients must be split because it cannot hold both launch commands. See Microsoft's [WSL command reference](https://learn.microsoft.com/en-us/windows/wsl/basic-commands).
+- **WSL launch smoke test (contributors)** → after setup, run `node scripts/test-mcp-wsl-launch.mjs /mnt/c/Users/<user>/.cursor/mcp.json 'C:\Program Files\nodejs\node.exe'` from the repository inside real WSL. Set `DKG_PROJECT` in that Windows client entry, rerun setup to persist its `WSLENV` forwarding, and supply the installed Windows Node executable. The smoke starts a real Windows Node client that applies the saved `env`, launches the registered `wsl.exe`, and requires a production MCP initialize/tools-list exchange plus the exact project in server diagnostics. JSONC and both `mcpServers`/`servers` config containers are supported. The mandatory Windows CI fixture runs this same contributor command. Unit tests cover persisted entries, classifier stability and literal env/argument handling; this smoke is the separate platform check.
 
 ## Package layout
 
@@ -319,4 +344,18 @@ Per-turn state is kept in `~/.cache/dkg-mcp/sessions/*.json`; safe to delete at 
 
 ## Historical recovery
 
-Ten V9-era and coding-project tools were dropped from the V10 surface during consolidation. The annotated git tag `pre-v10-tool-drop` preserves them — recover any individual handler with `git show pre-v10-tool-drop:packages/mcp-dkg/src/tools/<file>`. Design rationale and reintroduction-pointers for each drop are in [`agent-docs/dkg-v10-mcp-consolidation/v9-design-archive.md`](../../agent-docs/dkg-v10-mcp-consolidation/v9-design-archive.md).
+Ten V9-era and coding-project tools were dropped from the V10 surface during consolidation. The annotated git tag `pre-v10-tool-drop` preserves them — recover any individual handler with `git show pre-v10-tool-drop:packages/mcp-dkg/src/tools/<file>`.
+
+### Large tool responses
+
+The stdio server limits each serialized JSON-RPC response to 8 MiB, below the MCP SDK client's default 10 MiB receive buffer. JSON escaping can make an artifact response larger than its original file. An oversized result returns an error without closing the session: narrow/paginate a query, or retrieve large artifacts through the daemon HTTP API. Markdown reads return the whole file; `maxBytes` is an acceptance cap, so lowering it returns HTTP 413 rather than a smaller result. For partial artifact retrieval outside MCP, use the daemon `/api/knowledge-assets/import-artifact/read` endpoint with `offset` and `maxBytes`. The daemon's 5 MiB artifact-read maximum is a source-byte limit, not a guarantee that the fully formatted result fits over MCP.
+
+### Relocated Claude Desktop data on Windows
+
+Setup also detects `%LOCALAPPDATA%\Claude-Data\claude_*\claude_desktop_config.json`, including Windows-side profiles from WSL. With several existing configs, it selects the most recently modified one; check the displayed path with `--dry-run`. Uninstall inspects all supported profiles to remove older DKG registrations too. For a custom location, use Claude Desktop **Settings → Developer → Edit Config** and the entry from `dkg mcp setup --print-only`; preserve `env.DKG_HOME` and restart the client.
+
+### Sub-graph query and recall scope
+
+`dkg_query` supports a sub-graph together with any memory view. Use `sub_graph_name` in Hermes/OpenClaw or `subGraphName` in MCP. Exact assertion selectors require the working-memory view; exact verified-graph selectors require verifiable-memory. Omitting the WM owner keeps the daemon identity default, and explicit owners remain subject to daemon authorization.
+
+Memory search accepts the same sub-graph option only with a project distinct from `agent-context`. It scopes the three project layers while leaving the three agent-context layers unchanged. Names must be non-empty, non-reserved flat names. A failed scoped search never falls back to an unscoped cache.

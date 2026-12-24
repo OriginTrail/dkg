@@ -27,6 +27,9 @@ const REGISTERED_CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE_REASONS = Object.freeze(
 export const CONTEXT_GRAPH_AGENT_GATE_UNAVAILABLE_REASONS = Object.freeze([
   ...REGISTERED_CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE_REASONS,
   'rfc64-private-read-roster-unavailable',
+  // The curator approved a local agent's join, and the member list naming it
+  // has not reached this node yet (#3421).
+  'approved-member-metadata-pending',
 ] as const);
 
 export type ContextGraphAgentGateUnavailableReason =
@@ -53,6 +56,8 @@ const CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE_RETRYABLE = Object.freeze({
   'chain-participant-authority-unavailable': true,
   'chain-participant-authority-invalid': false,
   'rfc64-private-read-roster-unavailable': true,
+  // The member's metadata recovery keeps fetching it.
+  'approved-member-metadata-pending': true,
 } as const satisfies Record<ContextGraphAgentGateUnavailableReason, boolean>);
 
 export function isRetryableContextGraphAuthorityUnavailableReason(
@@ -63,7 +68,11 @@ export function isRetryableContextGraphAuthorityUnavailableReason(
 
 export type ContextGraphAgentGateAuthority =
   | { kind: 'ungated' }
-  | { kind: 'available'; agentAddresses: string[] }
+  /**
+   * `conclusive`: the addresses are the graph's authoritative roster (its chain
+   * roster, or an accepted owner-signed one), which local metadata cannot widen.
+   */
+  | { kind: 'available'; agentAddresses: string[]; conclusive?: true }
   | {
       kind: 'unavailable';
       reason: ContextGraphAgentGateUnavailableReason;
@@ -124,6 +133,15 @@ export function isContextGraphAuthorityUnavailableMarker(
   } catch {
     return false;
   }
+}
+
+/**
+ * An authority failure that can heal on its own, so the same request may be
+ * sent again: the shared retry classification applied to a thrown value.
+ */
+export function isRetryableContextGraphAuthorityUnavailableError(error: unknown): error is ContextGraphAuthorityUnavailableMarker {
+  return isContextGraphAuthorityUnavailableMarker(error)
+    && isRetryableContextGraphAuthorityUnavailableReason(error.reason);
 }
 
 export function createContextGraphAuthorityError(

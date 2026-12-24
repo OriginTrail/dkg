@@ -1,3 +1,4 @@
+import { isPublicSnapshotMode } from '@origintrail-official/dkg-agent/public-snapshot-mode';
 import { handleGenuiRender } from './query-genui.js';
 // daemon/routes/query.ts
 //
@@ -59,7 +60,7 @@ const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 import { enrichEvmError, MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent, loadOpWallets } from '@origintrail-official/dkg-agent';
-import { computeNetworkId, createOperationContext, DKGEvent, Logger, PayloadTooLargeError, GET_VIEWS, TrustLevel, validateSubGraphName, validateAssertionName, validateContextGraphId, isSafeIri, assertSafeIri, contextGraphSharedMemoryUri, contextGraphAssertionUri, contextGraphMetaUri, classifySparqlOperation } from '@origintrail-official/dkg-core';
+import { computeNetworkId, createOperationContext, DKGEvent, Logger, PayloadTooLargeError, GET_VIEWS, VIEW_QUERY_SEMANTICS, TrustLevel, validateSubGraphName, validateAssertionName, validateContextGraphId, isSafeIri, assertSafeIri, contextGraphSharedMemoryUri, contextGraphAssertionUri, contextGraphMetaUri, classifySparqlOperation } from '@origintrail-official/dkg-core';
 import {
   findReservedSubjectPrefix,
   isSkolemizedUri,
@@ -228,6 +229,9 @@ import {
   isContextGraphReadAuthorityUnavailable,
   respondIfContextGraphReadAuthorityUnavailable,
 } from '../http-utils.js';
+
+/** Keep an arbitrary public query from materializing an unbounded remote result. */
+export const API_QUERY_MAX_STORE_RESPONSE_BYTES = 10 * 1024 * 1024;
 import {
   normalizeRepo,
   isValidRepoSpec,
@@ -520,10 +524,14 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
     const contextGraphId = parsed.contextGraphId === 'all'
       ? undefined
       : parsed.contextGraphId;
+    if (parsed.chainEvidenceMode !== undefined && !isPublicSnapshotMode(parsed.chainEvidenceMode)) {
+      return jsonResponse(res, 400, { error: 'Invalid chainEvidenceMode; expected core-cache or rpc-only' });
+    }
     const graphSuffix = parsed.graphSuffix;
     const includeSharedMemory =
       parsed.includeSharedMemory ?? parsed.includeWorkspace;
     const includeContextGraphPartitions = parsed.includeContextGraphPartitions === true;
+    const includeSharedMemoryMeta = parsed.includeSharedMemoryMeta === true;
     const view = parsed.view;
     const agentAddress = parsed.agentAddress;
     // the
@@ -571,6 +579,10 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
       return jsonResponse(res, 400, {
         error: `Invalid view "${view}". Supported: ${GET_VIEWS.join(", ")}`,
       });
+    }
+    const semantics = parsed.semantics;
+    if (semantics !== undefined && !(VIEW_QUERY_SEMANTICS as readonly unknown[]).includes(semantics)) {
+      return jsonResponse(res, 400, { error: `Invalid semantics ${JSON.stringify(semantics)}. Supported: ${VIEW_QUERY_SEMANTICS.join(", ")}` });
     }
     // PR #239 Codex iter-7: gate minTrust normalization/validation behind
     // view === 'verifiable-memory'. Upstream `resolveViewGraphs()` already
@@ -666,10 +678,13 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
       try {
         result = await agent.query(sparql, {
           contextGraphId,
+          chainEvidenceMode: parsed.chainEvidenceMode,
           graphSuffix,
           includeSharedMemory,
           includeContextGraphPartitions,
+          includeSharedMemoryMeta,
           view,
+          semantics,
           agentAddress,
           verifiedGraph,
           assertionName,
@@ -678,6 +693,7 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
           signal: queryLifecycle.signal,
           priority: queryLifecycle.priority,
           source: queryLifecycle.source,
+          maxResponseBytes: API_QUERY_MAX_STORE_RESPONSE_BYTES,
           // the daemon admin
           // token is the authorisation anchor for cross-agent WM reads
           // (adapter-openclaw and the CLI rely on this). Pass it through
@@ -706,6 +722,9 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
       tracker.complete(ctx, { tripleCount: resultCount });
       return jsonResponse(res, 200, {
         result: publicResult,
+        // A scoped answer says how it matched: merged when the engine marks it, otherwise as asked, or per asset.
+        semantics: result.semantics ?? (contextGraphId ? semantics ?? 'per-asset' : undefined),
+        denied: result.denied,
         phases: { execute: execDur, serverTotal: Date.now() - serverT0 },
       });
     } catch (err: any) {

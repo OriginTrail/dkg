@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { captureRpcActivityObserver, notifyRpcActivity } from './rpc-activity-observer.js';
 /**
  * Background contract views through Multicall3.
  *
@@ -9,7 +10,7 @@
  * `aggregate3` call: one request, every inner view evaluated at one block.
  *
  * What is batched is deliberately narrow:
- * - only the views named in {@link BATCHABLE_BACKGROUND_READ_LABELS}: plain
+ * - only descriptors with an explicit batchable capability: plain
  *   storage reads that do not depend on the caller's address;
  * - only in the background request class, so a foreground read (a publish, an
  *   API request) is issued exactly as before;
@@ -27,10 +28,13 @@
  * A background caller whose reads cannot share a batch (they are pinned to a
  * block, or carry their own request policy) sends one aggregate request of its
  * own through {@link BackgroundContractReadBatching.aggregateAtBlock}, behind
- * the same kill switch and bytecode check.
+ * the same kill switch and bytecode check. A caller that asks every endpoint
+ * on its own, in any request class, takes the checked contract from
+ * {@link BackgroundContractReadBatching.checkedMulticall3}.
  */
 
-import { Contract, ethers } from 'ethers';
+import { type Contract, ethers } from 'ethers';
+import type { ContractViewDescriptor } from './evm-contract-view.js';
 import type { JsonRpcProvider } from 'ethers';
 
 import {
@@ -44,42 +48,22 @@ import {
   type ReadOpts,
   type RpcReadDescriptor,
 } from './rpc-failover-client.js';
+import { PAST_REFUSING_ENDPOINTS } from './evm-context-graph-name-hash-batch.js';
 import { isRpcRequestGovernorQueueFullError } from './rpc-request-governor.js';
 import {
   activeRpcRequestContext,
   bindActiveRpcRequestScope,
   waitForActiveRpcRequest,
   withDetachedRpcRequestContext,
+  type RpcRequestClass,
 } from './rpc-request-transport.js';
 
-/** Multicall3 is deployed at this address on every chain that has it. */
-export const MULTICALL3_ADDRESS = '0xcA11bde05977b3631167028862bE2a173976CA11';
-
-/** keccak256 of the canonical Multicall3 runtime bytecode (3,808 bytes). */
-export const MULTICALL3_RUNTIME_CODE_HASH =
-  '0xd5c15df687b16f2ff992fc8d767b4216323184a2bbc6ee2f9c398c318e770891';
-
-const MULTICALL3_ABI = [
-  'function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)',
-] as const;
+import { MULTICALL3_ADDRESS, MULTICALL3_RUNTIME_CODE_HASH, createMulticall3, staticAggregate3, decodeContractResult } from './evm-multicall-wire.js';
+export { MULTICALL3_ADDRESS, MULTICALL3_RUNTIME_CODE_HASH } from './evm-multicall-wire.js';
 
 /** The physical request's label and usage consumer. */
 export const MULTICALL3_AGGREGATE_READ = 'multicall3.aggregate3';
 const MULTICALL3_CODE_READ = 'multicall3.getCode';
-
-/**
- * Views that may leave in a batch: plain per-asset and per-graph storage
- * reads, each a bounded read label the direct path already uses.
- */
-export const BATCHABLE_BACKGROUND_READ_LABELS: ReadonlySet<string> = new Set([
-  'cgStorage.kaToContextGraph',
-  'cgStorage.getContextGraphKaAt',
-  'cgStorage.getContextGraphKaCount',
-  'kas.getLatestMerkleRoot',
-  'kas.getKnowledgeAssetUpdateContext',
-  'kas.getLatestMerkleRootPublisher',
-  'kas.getLatestMerkleRootAuthor',
-]);
 
 /** How long a bytecode check that could not be read waits before the next one. */
 const MULTICALL3_CHECK_RETRY_MS = 60_000;
@@ -192,9 +176,7 @@ export interface BackgroundContractReadBatchingDeps {
 }
 
 export interface BackgroundContractRead<T> {
-  readonly contract: Contract;
-  readonly label: string;
-  readonly method: string;
+  readonly view: ContractViewDescriptor;
   readonly args: readonly unknown[];
   readonly opts?: ReadOpts;
   /** The read as the adapter issues it without batching. */
@@ -211,8 +193,10 @@ const MULTICALL3_AGGREGATE_READ_OPTS: ReadOpts = Object.freeze({ policy: 'watchd
  * check there, unsent, and a caller waiting for the answer would be turned
  * away. This cap outlasts an ordinary wait, and holds on every node, so that
  * caller is not held by one stuck connection either.
+ *
+ * An endpoint that refuses the read says nothing about the contract: the next is asked.
  */
-const MULTICALL3_CODE_READ_OPTS: ReadOpts = Object.freeze({ policy: 'watchdogWideLogScan' });
+const MULTICALL3_CODE_READ_OPTS: ReadOpts = Object.freeze({ ...PAST_REFUSING_ENDPOINTS, policy: 'watchdogWideLogScan' });
 
 /**
  * Issues a caller-owned aggregate request: `request` run against the
@@ -223,35 +207,20 @@ export type AggregateRequestSender = (
   request: (multicall3: Contract) => Promise<readonly BatchedContractCallResult[]>,
 ) => Promise<readonly BatchedContractCallResult[]>;
 
-/** `aggregate3` as a view, every inner call allowed to fail on its own. */
-async function staticAggregate3(
-  multicall3: Contract,
-  calls: readonly BatchedContractCall[],
-  blockTag?: number,
-): Promise<readonly BatchedContractCallResult[]> {
-  const innerCalls = calls.map(({ target, callData }) => ({ target, allowFailure: true, callData }));
-  const results = await (blockTag === undefined
-    ? multicall3.aggregate3.staticCall(innerCalls)
-    : multicall3.aggregate3.staticCall(innerCalls, { blockTag })
-  ) as ReadonlyArray<{ success: unknown; returnData: unknown }>;
-  return results.map(({ success, returnData }) => ({
-    success: success === true,
-    returnData: String(returnData),
-  }));
-}
-
-type Multicall3State = 'unchecked' | 'checking' | 'present';
-
 export class BackgroundContractReadBatching {
   readonly #deps: BackgroundContractReadBatchingDeps;
   readonly #now: () => number;
-  readonly #multicall3 = new Contract(MULTICALL3_ADDRESS, MULTICALL3_ABI);
+  readonly #multicall3 = createMulticall3();
   readonly #descriptor = createRpcReadDescriptor(MULTICALL3_AGGREGATE_READ);
   readonly #batcher: ContractReadBatcher;
-  #multicall3State: Multicall3State = 'unchecked';
+  #multicall3IsPresent = false;
   #checkNotBefore = 0;
-  /** The bytecode check, while it is out. */
-  #multicall3Check: Promise<void> | undefined;
+  /**
+   * The bytecode check of each request class, while it is out. A foreground
+   * caller does not wait for a background check, which the closed background
+   * budget can hold for half a minute after start.
+   */
+  readonly #multicall3Checks: Partial<Record<RpcRequestClass, Promise<void>>> = {};
 
   constructor(deps: BackgroundContractReadBatchingDeps) {
     this.#deps = deps;
@@ -269,39 +238,40 @@ export class BackgroundContractReadBatching {
    * its own: the caller then runs `direct` itself, exactly as before.
    */
   tryRead<T>(read: BackgroundContractRead<T>): Promise<T> | undefined {
-    if (!BATCHABLE_BACKGROUND_READ_LABELS.has(read.label)) return undefined;
+    const { view } = read;
+    if (!view.batchable) return undefined;
     const request = activeRpcRequestContext();
     if (request.requestClass !== 'background') return undefined;
     if (!hasDefaultReadPolicy(read.opts) || !this.#deps.isEnabled()) return undefined;
     if (!this.#multicall3Present() || !this.#batcher.accepting) return undefined;
-    const { target } = read.contract;
+    const { target } = view.contract;
     if (typeof target !== 'string') return undefined;
     let fragment: ethers.FunctionFragment | null;
     let callData: string;
     try {
-      fragment = read.contract.interface.getFunction(read.method);
+      fragment = view.contract.interface.getFunction(view.method);
       if (fragment === null) return undefined;
-      callData = read.contract.interface.encodeFunctionData(fragment, read.args);
+      callData = view.contract.interface.encodeFunctionData(fragment, read.args);
     } catch {
       // The direct read reports a bad method or argument as it always has.
       return undefined;
     }
-    const contractInterface = read.contract.interface;
+    const observer = captureRpcActivityObserver();
+    const contractInterface = view.contract.interface;
     const method = fragment;
     return this.#batcher.read<T>({
-      label: read.label,
+      label: view.label,
       target,
       callData,
       decode: (returnData) => {
         // A contract method call unwraps a single output; so does this.
-        const result = contractInterface.decodeFunctionResult(method, returnData);
-        return (result.length === 1 ? result[0] : result) as T;
+        return decodeContractResult(contractInterface, method, returnData) as T;
       },
       // A fallback runs under its caller's own request policy and attribution.
       direct: bindActiveRpcRequestScope(read.direct),
       signals: [request.signal, read.opts?.signal],
       onBatched: () => {
-        if (!request.signal?.aborted) request.onProgress?.();
+        notifyRpcActivity(observer, request.signal);
       },
     });
   }
@@ -327,7 +297,7 @@ export class BackgroundContractReadBatching {
     if (activeRpcRequestContext().requestClass !== 'background' || !this.#deps.isEnabled()) {
       return undefined;
     }
-    if (!(await this.#multicall3Checked())) return undefined;
+    if (!(await this.#multicall3Checked('background'))) return undefined;
     const calls = buildCalls();
     const results = await send(
       this.#multicall3,
@@ -339,44 +309,56 @@ export class BackgroundContractReadBatching {
     return results;
   }
 
+  /**
+   * The canonical Multicall3 for a caller of any request class that binds it
+   * to each endpoint itself. `undefined` with batching switched off, or where
+   * the contract is not deployed. Like {@link aggregateAtBlock} it waits for
+   * a bytecode check that has not answered yet.
+   */
+  async checkedMulticall3(): Promise<Contract | undefined> {
+    if (!this.#deps.isEnabled()) return undefined;
+    const { requestClass, admissionPriority } = activeRpcRequestContext();
+    // A read with a security deadline is not held by the start-up delay either.
+    const checkClass = admissionPriority === 'authority' ? 'foreground' : requestClass;
+    return await this.#multicall3Checked(checkClass) ? this.#multicall3 : undefined;
+  }
+
   #multicall3Present(): boolean {
-    if (this.#multicall3State === 'present') return true;
-    this.#startMulticall3Check();
+    if (this.#multicall3IsPresent) return true;
+    this.#startMulticall3Check('background');
     return false;
   }
 
   /** Present, once a check that is due or already out has answered. */
-  async #multicall3Checked(): Promise<boolean> {
-    const check = this.#multicall3State === 'present' ? undefined : this.#startMulticall3Check();
+  async #multicall3Checked(requestClass: RpcRequestClass): Promise<boolean> {
+    const check = this.#multicall3IsPresent ? undefined : this.#startMulticall3Check(requestClass);
     // The check is shared: this caller may stop waiting, but not cancel it.
     if (check !== undefined) await waitForActiveRpcRequest(check);
-    return this.#multicall3State === 'present';
+    return this.#multicall3IsPresent;
   }
 
   /** Start the bytecode check when one is due. Returns the check that is out, if any. */
-  #startMulticall3Check(): Promise<void> | undefined {
-    if (this.#multicall3State === 'unchecked' && this.#now() >= this.#checkNotBefore) {
-      this.#multicall3State = 'checking';
-      const check = this.#checkMulticall3();
-      this.#multicall3Check = check;
-      void check.then(() => {
-        if (this.#multicall3Check === check) this.#multicall3Check = undefined;
-      });
+  #startMulticall3Check(requestClass: RpcRequestClass): Promise<void> | undefined {
+    const checks = this.#multicall3Checks;
+    if (checks[requestClass] === undefined && this.#now() >= this.#checkNotBefore) {
+      const check = this.#checkMulticall3(requestClass);
+      checks[requestClass] = check;
+      void check.then(() => { checks[requestClass] = undefined; });
     }
-    return this.#multicall3Check;
+    return checks[requestClass];
   }
 
-  async #checkMulticall3(): Promise<void> {
+  async #checkMulticall3(requestClass: RpcRequestClass): Promise<void> {
     let retryAfterMs = MULTICALL3_CHECK_RETRY_MS;
     try {
       // Adapter-owned: the check outlives, and is not cancelled by, the read that started it.
-      const code = await withDetachedRpcRequestContext('background', () => this.#deps.readProvider(
+      const code = await withDetachedRpcRequestContext(requestClass, () => this.#deps.readProvider(
         MULTICALL3_CODE_READ,
         (provider) => provider.getCode(MULTICALL3_ADDRESS),
         MULTICALL3_CODE_READ_OPTS,
       ));
       if (isCanonicalMulticall3Code(code)) {
-        this.#multicall3State = 'present';
+        this.#multicall3IsPresent = true;
         return;
       }
       retryAfterMs = MULTICALL3_ABSENT_RECHECK_MS;
@@ -386,7 +368,6 @@ export class BackgroundContractReadBatching {
       // sparing: the next read may ask again at once.
       if (isRpcRequestGovernorQueueFullError(error)) retryAfterMs = 0;
     }
-    this.#multicall3State = 'unchecked';
     this.#checkNotBefore = this.#now() + retryAfterMs;
   }
 

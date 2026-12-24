@@ -15,6 +15,7 @@ function recorder<A extends unknown[], R>(impl: (...a: A) => R) {
 }
 import {
   DKGAgent,
+  agentFromPrivateKey,
   type ContextGraphMembershipRecord,
   type ContextGraphMembershipStore,
   type ContextGraphSub,
@@ -194,7 +195,7 @@ describe('ensureContextGraphLocal', () => {
     await expect(agent.contextGraphExists('workspace-only')).resolves.toBe(true);
   }, 15000);
 
-  it('probes write preflight policy and curator declarations from the AGENTS graph', async () => {
+  it('probes write preflight policy from the AGENTS graph, and no curator', async () => {
     const store = new OxigraphStore();
     const result = await createTestAgent({ store });
     agent = result.agent;
@@ -224,9 +225,7 @@ describe('ensureContextGraphLocal', () => {
       },
     ]);
 
-    const allowlistSpy = recorder(async () => {
-      throw new Error('allowlist lookup should be skipped for curator');
-    });
+    const allowlistSpy = recorder(async () => false);
     (agent as any).callerIsAllowlistedAgentParticipant = allowlistSpy;
 
     const probe = await agent.probeContextGraphWritePreflight(contextGraphId, {
@@ -237,9 +236,10 @@ describe('ensureContextGraphLocal', () => {
       exists: true,
       declarationFound: true,
       accessPolicy: 'private',
-      callerAuthorized: true,
+      callerAuthorized: false,
     });
-    expect(allowlistSpy.calls).toEqual([]);
+    expect(probe.curator).toBeUndefined();
+    expect(allowlistSpy.calls).toHaveLength(1);
   }, 15000);
 
   it('does not scan loadAll during exact write preflight when indexed subscription load is unavailable', async () => {
@@ -1902,7 +1902,7 @@ describe('listContextGraphs merge', () => {
       });
 
       await expect(agent.listContextGraphs({ callerAgentAddress: null }))
-        .rejects.toThrow('ontology/agents definition scan');
+        .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_LIST_BUDGET_EXCEEDED', retryable: true, timeoutMs: 1 });
       await scanSettled;
       expect(sawAbort).toBe(true);
     } finally {
@@ -2231,7 +2231,9 @@ describe('listContextGraphs merge', () => {
     await agent.start();
 
     const owner = agent.getDefaultAgentAddress()!;
-    const member = ethers.Wallet.createRandom().address;
+    const memberRecord = agentFromPrivateKey(ethers.Wallet.createRandom().privateKey, 'member');
+    const member = memberRecord.agentAddress;
+    await (agent as any).persistAgentToStore(memberRecord);
     await agent.createContextGraph({
       id: 'cached-invite-cg',
       name: 'Cached Invite',
@@ -2897,6 +2899,56 @@ describe('discoverContextGraphsFromChain', () => {
     expect(agent.getSubscribedContextGraphs().get('legacy-list-seed')?.subscribed).toBe(false);
   }, 15000);
 
+  it('bounds the legacy cursor fallback and never full-lists live tail or repair without the paged scanner', async () => {
+    const chain = createEVMAdapter(HARDHAT_KEYS.CORE_OP);
+    const listCalls: unknown[] = [];
+    (chain as any).listContextGraphsFromChain = async (_fromBlock?: number, options?: unknown) => {
+      listCalls.push(options);
+      return [];
+    };
+    (chain as any).scanContextGraphRegistryPages = undefined;
+
+    const result = await createTestAgent({ chainAdapter: chain });
+    agent = result.agent;
+    await agent.start();
+
+    expect(await agent.discoverContextGraphsFromChain({ mode: 'seedFromCursor', pageBudget: 2 })).toBe(0);
+    expect(await agent.discoverContextGraphsFromChain({ mode: 'seedLiveTail', pageBudget: 1 })).toBe(0);
+    expect(await agent.discoverContextGraphsFromChain({
+      mode: 'repair',
+      pageBudget: 5,
+      minimumIntervalMs: 100,
+    })).toBe(0);
+    expect(await agent.repairContextGraphRegistry({ pageBudget: 3, minimumIntervalMs: 1234 })).toBe(0);
+
+    // Only the cursor seed may use the legacy list, and only within its page budget.
+    expect(listCalls).toEqual([
+      { seedIncrementalWatermark: true, resumeFromCursor: true, pageBudget: 2 },
+    ]);
+  }, 15000);
+
+  it('skips list-all discovery instead of paging when the adapter cannot list', async () => {
+    const chain = createEVMAdapter(HARDHAT_KEYS.CORE_OP);
+    const scanCalls: unknown[] = [];
+    (chain as any).listContextGraphsFromChain = undefined;
+    (chain as any).scanContextGraphRegistryPages = async function* (options: unknown) {
+      scanCalls.push(options);
+      yield* []; // record the call; no pages
+    };
+
+    const result = await createTestAgent({ chainAdapter: chain });
+    agent = result.agent;
+    await agent.start();
+
+    expect(await agent.discoverContextGraphsFromChain()).toBe(0);
+    expect(await agent.discoverContextGraphsFromChain({ mode: 'listAll' })).toBe(0);
+    expect(scanCalls).toEqual([]);
+
+    // The paged modes still use the scanner.
+    expect(await agent.discoverContextGraphsFromChain({ mode: 'incremental', pageBudget: 2 })).toBe(0);
+    expect(scanCalls).toEqual([{ mode: 'incremental', pageBudget: 2 }]);
+  }, 15000);
+
   it('applies cursor scan pages once and acknowledges after local discovery work', async () => {
     const chain = createEVMAdapter(HARDHAT_KEYS.CORE_OP);
     const contextGraphId = '821';
@@ -3013,6 +3065,14 @@ describe('discoverContextGraphsFromChain', () => {
       yield {
         contextGraphs: [revealed],
         ack: async () => {
+          // Acknowledgement must observe the binding, not merely see it later.
+          const binding = await agent!.store.query(`ASK WHERE {
+            GRAPH <${contextGraphDataGraphUri(SYSTEM_CONTEXT_GRAPHS.ONTOLOGY)}> {
+              <${contextGraphDataGraphUri(revealed.name!)}>
+                <${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainId> "${contextGraphId}" .
+            }
+          }`);
+          expect(binding).toMatchObject({ type: 'boolean', value: true });
           acked += 1;
         },
       };

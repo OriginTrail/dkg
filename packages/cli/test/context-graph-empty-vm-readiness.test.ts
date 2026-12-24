@@ -1,3 +1,4 @@
+import { recoverApprovedMemberReadinessAtStartup } from '../src/context-graph-empty-vm-startup.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   DKGAgent,
@@ -5,6 +6,7 @@ import type {
   PreparedPrivateEmptyVmReadinessV1,
   SynchronousReadinessCommitResult,
 } from '@origintrail-official/dkg-agent';
+import * as core from '@origintrail-official/dkg-core';
 import { DKGEvent, TypedEventBus } from '@origintrail-official/dkg-core';
 import type { DashboardDB } from '@origintrail-official/dkg-node-ui';
 import {
@@ -37,11 +39,13 @@ type LegacyProof = (
   callerAgentAddress: string,
   commit: () => void,
   signal: AbortSignal | undefined,
-) => Promise<{ readonly proven: false; readonly retryable?: boolean } | { readonly proven: true; readonly value?: unknown }>;
+) => Promise<{ readonly proven: false; readonly retry: 'soon' | 'later' | 'never' } | { readonly proven: true; readonly value?: unknown }>;
 
 /** Adapt concise proof scenarios to the production prepare-then-finalize shape. */
 function preparedProofAgent(proof: LegacyProof) {
   return {
+    // Not subscribed: these scenarios end at their one settlement, with no repeat.
+    getSubscribedContextGraphs: () => new Map(),
     prepareContextGraphReadinessWithPrivateEmptyVmV1: async (input: {
       contextGraphId: string; callerAgentAddress?: string; signal?: AbortSignal;
     }): Promise<PreparedPrivateEmptyVmReadinessV1> => {
@@ -61,8 +65,7 @@ function preparedProofAgent(proof: LegacyProof) {
         ) => commit(result.proven && proofCommitted
           ? { proven: true, inspection: CURRENT_PRIVATE_INSPECTION }
           : {
-              proven: false,
-              ...(result.retryable === undefined ? {} : { retryable: result.retryable }),
+              proven: false, retry: result.proven ? 'later' : result.retry,
               inspection: CURRENT_PRIVATE_INSPECTION,
             }),
       };
@@ -71,11 +74,63 @@ function preparedProofAgent(proof: LegacyProof) {
 }
 
 describe('private empty-VM subscribe settlement', () => {
+  it('starts no subscribe proof once the node is stopping', async () => {
+    const stop = new AbortController();
+    stop.abort();
+    const proof = vi.fn(async () => ({ proven: false as const, retry: 'later' as const }));
+    const agent = { ...preparedProofAgent(proof), node: { stopSignal: stop.signal } } as unknown as DKGAgent;
+    expect(await settlePrivateEmptyVmAtSubscribe(agent, {} as DashboardDB, 'graph', PRIVATE_AUTHORITY, CALLER))
+      .toBe(false);
+    expect(proof).not.toHaveBeenCalled();
+  });
+
+  it('cancels an in-flight subscribe proof on node stop and never commits its late success', async () => {
+    const stop = new AbortController();
+    let answerLate!: () => void;
+    const delayed = new Promise<void>((resolve) => { answerLate = resolve; });
+    const writeReadiness = vi.fn();
+    const markSubscription = vi.fn();
+    const proof = vi.fn<LegacyProof>(async (_id, _caller, commit) => {
+      await delayed;
+      commit();
+      return { proven: true as const };
+    });
+    const agent = {
+      ...preparedProofAgent(proof), node: { stopSignal: stop.signal },
+      markContextGraphSubscriptionState: markSubscription,
+    } as unknown as DKGAgent;
+    const dashboard = {
+      getContextGraphReadinessProvenance: () => null,
+      setContextGraphReadinessProvenance: writeReadiness,
+    } as unknown as DashboardDB;
+    const settlement = settlePrivateEmptyVmAtSubscribe(agent, dashboard, 'graph', PRIVATE_AUTHORITY, CALLER);
+    await vi.waitFor(() => expect(proof).toHaveBeenCalledOnce());
+    stop.abort();
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const outcome = await Promise.race([
+        settlement,
+        new Promise((resolve) => { watchdog = setTimeout(() => resolve('still running'), 250); }),
+      ]);
+      expect(outcome).toBe(false);
+      expect(proof.mock.calls[0]?.[3]?.aborted).toBe(true);
+    } finally {
+      clearTimeout(watchdog);
+      answerLate();
+      await settlement;
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(writeReadiness).not.toHaveBeenCalled();
+    expect(markSubscription).not.toHaveBeenCalled();
+  });
+
   it('does not start an agent proof when the deadline is already aborted', async () => {
     const deadline = new AbortController();
     deadline.abort();
-    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
-    const proof = vi.fn(async () => ({ proven: false as const }));
+    vi.spyOn(core, 'startRequestAbortLifecycle').mockReturnValue({
+      signal: deadline.signal, deadline: deadline.signal, release: () => {},
+    });
+    const proof = vi.fn(async () => ({ proven: false as const, retry: 'later' as const }));
     const agent = preparedProofAgent(proof) as unknown as DKGAgent;
     expect(await settlePrivateEmptyVmAtSubscribe(
       agent, {} as DashboardDB, 'graph',
@@ -88,7 +143,7 @@ describe('private empty-VM subscribe settlement', () => {
   it('delegates metadata and private-policy prerequisites to the agent proof', async () => {
     const metadataRead = vi.fn();
     const privateRead = vi.fn();
-    const proof = vi.fn(async () => ({ proven: false as const }));
+    const proof = vi.fn(async () => ({ proven: false as const, retry: 'later' as const }));
     const agent = {
       hasConfirmedMetaState: metadataRead,
       isPrivateContextGraph: privateRead,
@@ -105,7 +160,7 @@ describe('private empty-VM subscribe settlement', () => {
   });
 
   it('skips chain-public admission without starting a private proof', async () => {
-    const proof = vi.fn(async () => ({ proven: false as const }));
+    const proof = vi.fn(async () => ({ proven: false as const, retry: 'later' as const }));
     const agent = preparedProofAgent(proof) as unknown as DKGAgent;
     expect(await settlePrivateEmptyVmAtSubscribe(
       agent, {} as DashboardDB, 'graph',
@@ -119,7 +174,7 @@ describe('private empty-VM subscribe settlement', () => {
     const writeReadiness = vi.fn();
     const markSubscription = vi.fn();
     const proof = vi.fn(async (_id: string, _caller: string, commit: () => void) => {
-      if (proof.mock.calls.length === 1) return { proven: false as const, retryable: true as const };
+      if (proof.mock.calls.length === 1) return { proven: false as const, retry: 'soon' as const };
       commit();
       return { proven: true as const, value: undefined };
     });
@@ -144,7 +199,7 @@ describe('private empty-VM subscribe settlement', () => {
   });
 
   it('does not retry a terminal private-authority denial', async () => {
-    const proof = vi.fn(async () => ({ proven: false as const }));
+    const proof = vi.fn(async () => ({ proven: false as const, retry: 'later' as const }));
     const agent = {
       hasConfirmedMetaState: async () => true,
       isPrivateContextGraph: async () => true,
@@ -163,8 +218,8 @@ describe('private empty-VM subscribe settlement', () => {
     const markSubscription = vi.fn();
     const proof = vi.fn(async () => (
       proof.mock.calls.length === 1
-        ? { proven: false as const, retryable: true as const }
-        : { proven: false as const }
+        ? { proven: false as const, retry: 'soon' as const }
+        : { proven: false as const, retry: 'later' as const }
     ));
     const agent = {
       hasConfirmedMetaState: async () => true,
@@ -185,7 +240,9 @@ describe('private empty-VM subscribe settlement', () => {
 
   it('returns at its deadline even when a proof backend has not settled', async () => {
     const deadline = new AbortController();
-    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+    vi.spyOn(core, 'startRequestAbortLifecycle').mockReturnValue({
+      signal: deadline.signal, deadline: deadline.signal, release: () => {},
+    });
     let proofStarted!: () => void;
     const started = new Promise<void>((resolve) => { proofStarted = resolve; });
     let releaseProof!: () => void;
@@ -194,7 +251,7 @@ describe('private empty-VM subscribe settlement', () => {
       expect(signal).toBe(deadline.signal);
       proofStarted();
       await pendingProof;
-      return { proven: false as const };
+      return { proven: false as const, retry: 'later' as const };
     });
     const agent = {
       hasConfirmedMetaState: async () => true,
@@ -218,7 +275,9 @@ describe('private empty-VM subscribe settlement', () => {
 
   it('does not block catalog readiness while a proof backend remains pending', async () => {
     const deadline = new AbortController();
-    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+    vi.spyOn(core, 'startRequestAbortLifecycle').mockReturnValue({
+      signal: deadline.signal, deadline: deadline.signal, release: () => {},
+    });
     let proofStarted!: () => void;
     const started = new Promise<void>((resolve) => { proofStarted = resolve; });
     let releaseProof!: () => void;
@@ -264,12 +323,14 @@ describe('private empty-VM subscribe settlement', () => {
 
   it('settles a timed-out waiter before acquiring a busy readiness lock', async () => {
     const deadline = new AbortController();
-    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+    vi.spyOn(core, 'startRequestAbortLifecycle').mockReturnValue({
+      signal: deadline.signal, deadline: deadline.signal, release: () => {},
+    });
     let releaseOwner!: () => void;
     const ownerHeld = new Promise<void>((resolve) => { releaseOwner = resolve; });
     let ownerStarted!: () => void;
     const started = new Promise<void>((resolve) => { ownerStarted = resolve; });
-    const proof = vi.fn(async () => ({ proven: false as const }));
+    const proof = vi.fn(async () => ({ proven: false as const, retry: 'later' as const }));
     const agent = preparedProofAgent(proof) as unknown as DKGAgent;
     const owner = withContextGraphReadinessMutationLock(agent, 'graph', async () => {
       ownerStarted();
@@ -316,7 +377,7 @@ describe('private empty-VM subscribe settlement', () => {
     expect(await withProvenEmptyPrivateVmReadiness({
       agent, contextGraphId: 'graph', callerAgentAddress: CALLER,
       commit, signal: deadline.signal,
-    })).toEqual({ proven: false });
+    })).toEqual({ proven: false, retry: 'later' });
     expect(proof).not.toHaveBeenCalled();
     expect(commit).not.toHaveBeenCalled();
   });
@@ -331,7 +392,7 @@ describe('private empty-VM subscribe settlement', () => {
     const agent = preparedProofAgent(async () => {
       started();
       await pendingProof;
-      return { proven: false as const };
+      return { proven: false as const, retry: 'later' as const };
     }) as unknown as DKGAgent;
     const settlement = withProvenEmptyPrivateVmReadiness({
       agent, contextGraphId: 'graph', callerAgentAddress: CALLER,
@@ -339,7 +400,7 @@ describe('private empty-VM subscribe settlement', () => {
     });
     await proofStarted;
     deadline.abort();
-    await expect(settlement).resolves.toEqual({ proven: false });
+    await expect(settlement).resolves.toEqual({ proven: false, retry: 'later' });
     await expect(withContextGraphReadinessMutationLock(agent, 'graph', async () => 'next')).resolves.toBe('next');
     rejectProof(new Error('backend stopped after deadline'));
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -356,7 +417,7 @@ describe('private empty-VM subscribe settlement', () => {
     expect(await withProvenEmptyPrivateVmReadiness({
       agent, contextGraphId: 'graph', callerAgentAddress: CALLER,
       commit, signal: deadline.signal,
-    })).toEqual({ proven: false });
+    })).toEqual({ proven: false, retry: 'later' });
     expect(commit).not.toHaveBeenCalled();
   });
 });
@@ -381,13 +442,13 @@ describe('private empty-VM settlement after join metadata', () => {
     let readiness: Record<string, unknown> | null = null;
     const proof = vi.fn(options.proof ?? provenProof);
     const agent = {
+      ...preparedProofAgent(proof),
       eventBus,
       node: { stopSignal: options.stopSignal },
       getSubscribedContextGraphs: () => subscriptions,
       markContextGraphSubscriptionState: (id: string, patch: Record<string, unknown>) => {
         subscriptions.set(id, { ...subscriptions.get(id), ...patch });
       },
-      ...preparedProofAgent(proof),
     } as unknown as DKGAgent;
     const dashboard = {
       getContextGraphReadinessProvenance: () => readiness,
@@ -438,10 +499,10 @@ describe('private empty-VM settlement after join metadata', () => {
   });
 
   it('retries a transient refusal inside its own deadline, longer than a subscribe request has', async () => {
-    const deadlines = vi.spyOn(AbortSignal, 'timeout');
+    const deadlines = vi.spyOn(core, 'startRequestAbortLifecycle');
     const proof = vi.fn<LegacyProof>(async (id, caller, commit, signal) => (
       proof.mock.calls.length === 1
-        ? { proven: false as const, retryable: true as const }
+        ? { proven: false as const, retry: 'soon' as const }
         : provenProof(id, caller, commit, signal)
     ));
     const node = memberNode({ proof });
@@ -451,11 +512,11 @@ describe('private empty-VM settlement after join metadata', () => {
 
     expect(proof).toHaveBeenCalledTimes(2);
     expect(node.subscription()).toMatchObject({ synced: true });
-    expect(deadlines).toHaveBeenCalledWith(30_000);
+    expect(deadlines).toHaveBeenCalledWith(30_000, [undefined]);
 
     deadlines.mockClear();
     await settlePrivateEmptyVmAtSubscribe(node.agent, node.dashboard, 'graph', PRIVATE_AUTHORITY, CALLER);
-    expect(deadlines).toHaveBeenCalledWith(8_000);
+    expect(deadlines).toHaveBeenCalledWith(8_000, [undefined]);
   });
 
   it.each([
@@ -476,7 +537,7 @@ describe('private empty-VM settlement after join metadata', () => {
   });
 
   it('leaves the graph unready, and says nothing, when the proof does not hold', async () => {
-    const node = memberNode({ proof: async () => ({ proven: false as const }) });
+    const node = memberNode({ proof: async () => ({ proven: false as const, retry: 'later' as const }) });
 
     await expect(settlePrivateEmptyVmAfterJoinMetadata(node.agent, node.dashboard, 'graph', CALLER))
       .resolves.toBe(false);
@@ -580,4 +641,60 @@ describe('private empty-VM settlement after join metadata', () => {
       expect(node.announcedReady).not.toHaveBeenCalled();
     },
   );
+  it('recovers confirmed metadata after restart without a new metadata event', async () => {
+    const node = memberNode();
+    node.agent.getPendingApprovedMemberReadiness = () => [{ contextGraphId: 'graph', agentAddress: CALLER }];
+    await recoverApprovedMemberReadinessAtStartup({ ...node });
+    expect(node.proof).toHaveBeenCalledOnce();
+    expect(node.subscription()).toMatchObject({ synced: true });
+    expect(node.readiness()).toMatchObject({ durableVerified: true, sharedMemoryVerified: false });
+    expect(node.announcedReady).toHaveBeenCalledOnce();
+  });
+
+  it('starts no restored proof after shutdown', async () => {
+    const stop = new AbortController(); stop.abort();
+    const node = memberNode({ stopSignal: stop.signal });
+    node.agent.getPendingApprovedMemberReadiness = () => [{ contextGraphId: 'graph', agentAddress: CALLER }];
+    await recoverApprovedMemberReadinessAtStartup({ ...node });
+    expect(node.proof).not.toHaveBeenCalled();
+  });
+
+  it('continues the bounded startup pass after one graph fails', async () => {
+    const node = memberNode({ proof: async (id, caller, commit, signal) => {
+      if (id === 'failed') throw new Error('store unavailable');
+      return provenProof(id, caller, commit, signal);
+    } });
+    const subscriptions = node.agent.getSubscribedContextGraphs() as Map<string, any>;
+    subscriptions.set('failed', { subscribed: true, synced: false });
+    node.agent.getPendingApprovedMemberReadiness = () => [
+      { contextGraphId: 'failed', agentAddress: CALLER }, { contextGraphId: 'graph', agentAddress: CALLER },
+    ];
+    await recoverApprovedMemberReadinessAtStartup({ ...node });
+    expect(node.proof.mock.calls.map(call => call[0])).toEqual(['failed', 'graph']);
+    expect(node.log).toHaveBeenCalledWith(expect.stringContaining('Startup readiness proof for "failed" failed'));
+    expect(node.subscription()).toMatchObject({ synced: true });
+  });
+
+  it('serializes restored graphs and stops before the next graph when shutdown interrupts one', async () => {
+    const stop = new AbortController();
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const node = memberNode({ stopSignal: stop.signal, proof: async () => {
+      await hold; return { proven: false };
+    } });
+    const subscriptions = node.agent.getSubscribedContextGraphs() as Map<string, any>;
+    subscriptions.set('next', { subscribed: true, synced: false });
+    node.agent.getPendingApprovedMemberReadiness = () => [
+      { contextGraphId: 'graph', agentAddress: CALLER }, { contextGraphId: 'next', agentAddress: CALLER },
+    ];
+    const pass = recoverApprovedMemberReadinessAtStartup({ ...node });
+    await vi.waitFor(() => expect(node.proof).toHaveBeenCalledOnce());
+    expect(node.proof.mock.calls[0]?.[0]).toBe('graph');
+    stop.abort();
+    await pass;
+    release();
+    expect(node.proof).toHaveBeenCalledOnce();
+    expect(node.announcedReady).not.toHaveBeenCalled();
+  });
+
 });

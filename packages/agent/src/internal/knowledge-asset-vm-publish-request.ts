@@ -1,9 +1,26 @@
+import type { LiftJobTailStepObserver } from '@origintrail-official/dkg-publisher';
 // SPDX-License-Identifier: Apache-2.0
 
 import { createHash } from 'node:crypto';
-import { type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
-import { type PublishOptions, type KnowledgeAssetVmPublishRequest, assertPublicationPricingPolicyApplicable } from '@origintrail-official/dkg-publisher';
+import { type AssertionSeal, type OperationContext, GRAPH_KA_CONTENT_SCOPE_VERSION, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
+import { type PublishOptions, type DKGPublisher, type PhaseCallback, type KnowledgeAssetVmPublishRequest, assertPublicationPricingPolicyApplicable } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
+
+/** Author overrides exclude resolution hints; a caller hint and resident selection may coexist. */
+export type PublishAuthorSelection =
+  | { agentAddress: string; callerAgentAddress?: never; selectedAuthorAgentAddress?: never }
+  | { agentAddress?: never; callerAgentAddress?: string; selectedAuthorAgentAddress?: string };
+
+export type FinalizedAssertionVmPublishOptions = PublishAuthorSelection & {
+  subGraphName?: string;
+  operationCtx?: OperationContext;
+  onPhase?: PhaseCallback;
+  publisherNodeIdentityIdOverride?: bigint;
+  publishEpochs?: number;
+  pricingPolicy?: PublishOptions['pricingPolicy'];
+  clearSharedMemoryAfter?: boolean;
+  publisherOverride?: DKGPublisher;
+};
 
 type KnowledgeAssetVmPublicationOperationPlan =
   | {
@@ -130,3 +147,23 @@ export function createKnowledgeAssetVmPublishIntentKey(
   };
   return `sha256:${createHash('sha256').update(JSON.stringify(canonicalIntent)).digest('hex')}`;
 }
+
+export type FinalizedAssertionVmPublishIntentOptions = PublishAuthorSelection & {
+  subGraphName?: string;
+  publishEpochs?: number;
+  pricingPolicy?: PublishOptions['pricingPolicy'];
+  clearSharedMemoryAfter?: boolean;
+  accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
+  allowedPeers?: readonly string[];
+  entityProofs?: boolean;
+  publisherNodeIdentityIdOverride?: bigint | `${bigint}`;
+  publisherOverride?: DKGPublisher;
+};
+
+export interface QueuedKnowledgeAssetVmPublishExecutionOptions {
+      operationCtx?: OperationContext;
+      onPhase?: PhaseCallback;
+      publisherOverride?: DKGPublisher;
+      /** GH#3081 — observation only: where the queue hears of each step that ends after the confirmation. */
+      onPostConfirmationStep?: LiftJobTailStepObserver;
+    }

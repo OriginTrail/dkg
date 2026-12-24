@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Reference for the dkg okf commands, which import Google Open Knowledge Format bundles, export them again and verify that they're complete."
 ---
 
 # OKF Import, Export, and Verify
@@ -17,6 +18,8 @@ flowchart LR
   WM --> SWM["optional --share to SWM"]
   SWM --> VM["explicit dkg ka publish or publish-async"]
 ```
+
+Start with the [worked OKF tutorial](../build/okf-tutorial.md) for a supplied bundle, expected query result, and export workflow. The commands below are the detailed reference for this source revision; inspect `dkg okf <command> --help` on an older installed release.
 
 ## Import
 

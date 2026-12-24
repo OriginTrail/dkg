@@ -5,7 +5,8 @@
  * split into focused sibling modules to stay within AI context windows:
  *   - evm-adapter-base.ts        shared state + constructor + plumbing
  *   - evm-adapter-{identity,publish,context-graph,conviction,ack-sign,
- *     random-sampling,storage-reads,events}.ts   per-domain method groups
+ *     random-sampling,storage-reads,events,marketplace,
+ *     marketplace-operator-fee}.ts   per-domain method groups
  *   - evm-adapter-{abi,errors,rpc,allowance,types,constants}.ts  free helpers
  *
  * The class is assembled below from EVMChainAdapterBase + the holder mixins
@@ -23,7 +24,10 @@ import { ContextGraphMethods } from './evm-adapter-context-graph.js';
 import { ConvictionMethods } from './evm-adapter-conviction.js';
 import { AckSignMethods } from './evm-adapter-ack-sign.js';
 import { RandomSamplingMethods } from './evm-adapter-random-sampling.js';
+import { MarketplaceMethods } from './evm-adapter-marketplace.js';
+import { MarketplaceOperatorFeeMethods } from './evm-adapter-marketplace-operator-fee.js';
 import { StorageReadMethods } from './evm-adapter-storage-reads.js';
+import { PublicGraphSnapshotMethods } from './evm-adapter-public-graph-snapshot.js';
 import { EventsMethods } from './evm-adapter-events.js';
 
 // --- Re-exports preserving the previously module-local public API. ---
@@ -59,5 +63,5 @@ export type { EVMAdapterConfig, EVMAdapterOptions } from './evm-adapter-types.js
  */
 export class EVMChainAdapter extends EVMChainAdapterBase implements ChainAdapter {}
 type PublicConvictionMethods = Pick<ConvictionMethods, keyof ConvictionMethods>;
-export interface EVMChainAdapter extends IdentityMethods, PublishMethods, ContextGraphMethods, PublicConvictionMethods, AckSignMethods, RandomSamplingMethods, StorageReadMethods, EventsMethods {}
-applyMixins(EVMChainAdapter, [IdentityMethods, PublishMethods, ContextGraphMethods, ConvictionMethods, AckSignMethods, RandomSamplingMethods, StorageReadMethods, EventsMethods]);
+export interface EVMChainAdapter extends IdentityMethods, PublishMethods, ContextGraphMethods, PublicConvictionMethods, AckSignMethods, RandomSamplingMethods, StorageReadMethods, EventsMethods, PublicGraphSnapshotMethods, MarketplaceMethods, MarketplaceOperatorFeeMethods {}
+applyMixins(EVMChainAdapter, [IdentityMethods, PublishMethods, ContextGraphMethods, ConvictionMethods, AckSignMethods, RandomSamplingMethods, StorageReadMethods, EventsMethods, PublicGraphSnapshotMethods, MarketplaceMethods, MarketplaceOperatorFeeMethods]);

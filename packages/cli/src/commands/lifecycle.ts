@@ -1,3 +1,4 @@
+import { DEFAULT_STARTUP_TIMEOUT_MS, waitForDaemonReady, describeDaemonStartupFailure } from '../daemon/startup-wait.js';
 import { Command } from 'commander';
 import { readFileSync, existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -29,6 +30,8 @@ import {
   readNodeRoleFromConfigSync,
   type AutoUpdateConfig,
 } from '../config.js';
+import { resolveRetentionConfigOrExit } from '../retention-config.js';
+import { resolveQueryConfigOrExit } from '../update/read-graph-rollback-target.js';
 import { ApiClient, type DaemonStatusResponse } from '../api-client.js';
 import {
   STORE_QUADS_REFRESH_AFTER_MS,
@@ -39,16 +42,6 @@ import { parsePositiveIntegerOption, parsePositiveMsOption } from '../cli-option
 import { promptStoreBackend, applyStoreFlagsToConfig } from '../store-wizard.js';
 import { runConfiguredSourceWorker } from '../source-worker-runner.js';
 import { batchEntityQuads } from '../batching.js';
-import {
-  runDaemon,
-  checkForNpmVersionUpdate,
-  performNpmUpdate,
-  performNpmUpdateEdge,
-  getCurrentCliVersion,
-  DAEMON_EXIT_CODE_RESTART,
-  resolveStandaloneInstall,
-  decodeForcedExitCode,
-} from '../daemon.js';
 import {
   isLivenessProbeEnabled,
   startLivenessWatcher,
@@ -81,7 +74,6 @@ import {
   formatPublisherJobValue,
   stripQuotes,
   formatQuadObject,
-  sleep,
   stopDaemonIfRunning,
 } from '../cli-helpers.js';
 import type { ActionOpts, CatchupStatusCommandOptions } from '../cli-helpers.js';
@@ -108,6 +100,7 @@ import {
   daemonShutdownCoordinator,
   reportDaemonShutdownResult,
   type DaemonShutdownCoordinator,
+  type DaemonShutdownResult,
 } from '../daemon/shutdown-wait.js';
 
 interface StopCommandDependencies {
@@ -124,15 +117,36 @@ const defaultStopCommandDependencies: StopCommandDependencies = {
   error: (message) => console.error(message),
 };
 
+/**
+ * Whether `error` says that this home's API is not up, rather than that it
+ * refused the request: the daemon has published no API port, or a public
+ * bootstrap still answers in place of the API. A port that is published but
+ * does not answer is not taken as proof, and neither is anything said by the
+ * API that DKG_API_PORT names, which can be another node's.
+ */
+async function isApiNotUp(error: unknown): Promise<boolean> {
+  if ((process.env.DKG_API_PORT || 'home') !== 'home') return false;
+  const { httpStatus, responseBody } = error as { httpStatus?: number; responseBody?: { state?: unknown } };
+  if (httpStatus !== undefined) return httpStatus === 503 && responseBody?.state === 'public-bootstrap-starting';
+  return await readApiPort() === null;
+}
+
 /** Executable boundary for the user-facing `dkg stop` lifecycle. */
 export async function executeStopCommand(
   dependencies: StopCommandDependencies = defaultStopCommandDependencies,
 ): Promise<boolean> {
-  const client = await dependencies.connectApi();
-  const result = await dependencies.coordinator.stopViaApi(async () => {
-    await client.shutdown();
-    dependencies.log('Daemon stopping...');
-  });
+  let result: DaemonShutdownResult;
+  try {
+    const client = await dependencies.connectApi();
+    result = await dependencies.coordinator.stopViaApi(async () => {
+      await client.shutdown();
+      dependencies.log('Daemon stopping...');
+    });
+  } catch (error) {
+    if (!await isApiNotUp(error)) throw error;
+    result = await dependencies.coordinator.stopViaRequest();
+    if (result.status === 'not-running') throw error;
+  }
   return reportDaemonShutdownResult(result, dependencies);
 }
 
@@ -263,6 +277,7 @@ program
   .command('daemon-worker', { hidden: true })
   .description('Internal: run daemon worker process')
   .action(async () => {
+    const { runDaemon } = await import('../daemon.js');
     await runDaemon(false);
   });
 
@@ -270,6 +285,7 @@ program
   .command('daemon-foreground-worker', { hidden: true })
   .description('Internal: run foreground daemon worker process')
   .action(async () => {
+    const { runDaemon } = await import('../daemon.js');
     await runDaemon(true);
   });
 
@@ -277,12 +293,13 @@ program
   .command('daemon-supervisor', { hidden: true })
   .description('Internal: supervise daemon worker restarts')
   .action(async () => {
-    await runDaemonSupervisor();
+    process.exitCode = await runDaemonSupervisor();
   });
 
 program
   .command('start')
   .description('Start the DKG daemon')
+  .option('--timeout <ms>', 'Maximum wait for detached daemon API readiness', value => parsePositiveIntegerOption(value, '--timeout'), DEFAULT_STARTUP_TIMEOUT_MS)
   .option('-f, --foreground', 'Run in the foreground (don\'t daemonize)')
   .option(
     '--relay-preferred <multiaddr>',
@@ -300,7 +317,13 @@ program
       process.exit(1);
     }
 
-    exitOnStoreConfigErrors(await loadConfig(), (message) => console.error(message));
+    if (Number(opts.timeout) > 2_147_483_647) throw new Error('--timeout must not exceed 2147483647 milliseconds');
+    const bootConfig = await loadConfig();
+    exitOnStoreConfigErrors(bootConfig, (message) => console.error(message));
+    // OT-RFC-73 P10b: a bad queue-retention value is refused here, naming the key, before a detached daemon could hide it.
+    resolveRetentionConfigOrExit(bootConfig.queueRetention, (message) => console.error(message));
+    // OT-RFC-74: so is a bad `query` value, and read graphs that the rollback target would not recognize.
+    await resolveQueryConfigOrExit(bootConfig, (message) => console.error(message));
 
     const pid = await readPid();
     if (pid && isProcessRunning(pid)) {
@@ -370,22 +393,12 @@ program
     );
     child.unref();
 
-    // Wait for daemon to write its PID file and API port
-    let startedPid: number | null = null;
-    for (let i = 0; i < 30; i++) {
-      await sleep(500);
-      const newPid = await readPid();
-      if (newPid && isProcessRunning(newPid)) {
-        startedPid = newPid;
-        const rawPort = await readApiPort().catch(() => null);
-        if (Number.isFinite(rawPort) && rawPort! > 0) break;
-      }
-    }
-    if (startedPid && isProcessRunning(startedPid)) {
-      const config = await loadConfig();
-      const rawPort = await readApiPort().catch(() => null);
-      const port = (Number.isFinite(rawPort) && rawPort! > 0) ? rawPort : (config.apiPort ?? 9200);
-      const host = config.apiHost && config.apiHost !== '0.0.0.0' ? config.apiHost : '127.0.0.1';
+    const ready = await waitForDaemonReady(child, probeHostForApiHost(bootConfig.apiHost), Number(opts.timeout));
+    if (ready.status === 'ready') {
+      const config = bootConfig;
+      const startedPid = ready.pid;
+      const port = ready.port;
+      const host = probeHostForApiHost(config.apiHost);
       const hostDisplay = host.includes(':') ? `[${host}]` : host;
       const isTTY = process.stdout.isTTY;
       const cyan = (s: string) => isTTY ? `\x1b[4m\x1b[36m${s}\x1b[0m` : s;
@@ -399,7 +412,7 @@ program
       console.log('');
       return;
     }
-    console.error('Daemon did not start within 15s. Check logs:', logPath());
+    console.error(`${describeDaemonStartupFailure(ready)} Check logs: ${logPath()}`);
     process.exit(1);
   });
 
@@ -410,7 +423,7 @@ program
   .description('Stop the DKG daemon')
   .action(async () => {
     try {
-      await executeStopCommand();
+      if (!await executeStopCommand()) process.exit(1);
     } catch (err) {
       console.error(toErrorMessage(err));
       process.exit(1);
@@ -433,6 +446,8 @@ program
       console.log(`  Network:   ${s.networkId ?? '—'}`);
       console.log(`  PeerId:    ${s.peerId}`);
       console.log(`  Uptime:    ${uptime}`);
+      // Sent only to a node-operator token: the Node.js release the daemon runs on.
+      if (s.runtime?.nodeVersion) console.log(`  Runtime:   Node.js ${s.runtime.nodeVersion}`);
       console.log(`  Peers:     ${s.connectedPeers}`);
       console.log(`  Relay:     ${s.relayConnected ? 'connected' : 'not connected'}`);
       // Backend visibility: local backends print just the name (file

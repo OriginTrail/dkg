@@ -4,7 +4,7 @@ import {
   DKG_ONTOLOGY, SYSTEM_CONTEXT_GRAPHS, contextGraphCatalogUri,
   contextGraphDataUri, contextGraphMetaUri,
 } from '@origintrail-official/dkg-core';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, withDefaultStoreWorkPriority, type QueryOptions, type TripleStore, type StorePressureSnapshot } from '@origintrail-official/dkg-storage';
 import { ContextGraphMetaProjection } from '../src/context-graph-meta-projection.js';
 import { createListContextGraphsCacheInvalidatingStore } from '../src/dkg-agent-base.js';
 import { createProjectionMutationObserver } from '../src/internal/projection-mutation-observer.js';
@@ -15,12 +15,19 @@ import {
   resolveContextGraphReadAuthorityDecision,
   type ContextGraphReadAuthorityInput,
 } from '../src/context-graph-read-authority.js';
+import { UnscopedReadAuthorityUnavailableError } from '../src/unscoped-query-admission.js';
 import {
   prepareUnscopedContextGraphReadChecks,
   type UnscopedContextGraphReadCheckDependencies,
 } from '../src/prepare-unscoped-context-graph-read-checks.js';
 
 const commitment = (id: string) => ethers.keccak256(ethers.toUtf8Bytes(id));
+
+/** A check's answer, with `unavailable` for a graph whose authority cannot answer. */
+const answer = (check: Promise<boolean>) => check.catch((error: unknown) => {
+  if (!(error instanceof UnscopedReadAuthorityUnavailableError)) throw error;
+  return 'unavailable' as const;
+});
 
 function dependencies() {
   const inputs = new Map<string, Partial<ContextGraphReadAuthorityInput>>();
@@ -114,13 +121,13 @@ describe('prepared unscoped Context Graph read checks', () => {
       const signal = new AbortController().signal;
       const check = await prepareUnscopedContextGraphReadChecks(deps, ['private'], signal);
 
-      expect(await check('private', signal)).toBe(false);
+      expect(await answer(check('private', signal))).toBe(change === 'rejected' ? 'unavailable' : false);
       expect(deps.getRegisteredAuthority).toHaveBeenCalledTimes(2);
     },
   );
 
   it.each(['unchanged', 'local-route', 'changed-hash'])(
-    'denies a stale scalar miss after a positive batch despite %s routing', async (route) => {
+    'cannot check a stale scalar miss after a positive batch despite %s routing', async (route) => {
       const deps = dependencies();
       deps.resolveContextGraphIdsByNameHashes.mockResolvedValue(new Map([[commitment('registered'), 7n]]));
       deps.isPrivateLocalGraph.mockResolvedValue(false);
@@ -129,13 +136,13 @@ describe('prepared unscoped Context Graph read checks', () => {
       const check = await prepareUnscopedContextGraphReadChecks(deps, ['registered'], signal);
       if (route === 'local-route') deps.registrationNameHash.mockReturnValue(undefined);
       if (route === 'changed-hash') deps.registrationNameHash.mockReturnValue(commitment('other'));
-      expect(await check('registered', signal)).toBe(false);
+      expect(await answer(check('registered', signal))).toBe('unavailable');
       expect(deps.getRegisteredAuthority).toHaveBeenCalledOnce();
       expect(deps.isPrivateLocalGraph).not.toHaveBeenCalled();
     },
   );
 
-  it.each(['public', 'private'] as const)('denies a conflicting scalar %s binding after a positive batch', async (kind) => {
+  it.each(['public', 'private'] as const)('cannot check a conflicting scalar %s binding after a positive batch', async (kind) => {
     const deps = dependencies();
     deps.resolveContextGraphIdsByNameHashes.mockResolvedValue(new Map([[commitment('registered'), 7n]]));
     deps.getRegisteredAuthority.mockResolvedValue(kind === 'public'
@@ -143,7 +150,7 @@ describe('prepared unscoped Context Graph read checks', () => {
       : { kind, onChainId: 8n, participantAgents: ['outsider'] });
     const signal = new AbortController().signal;
     const check = await prepareUnscopedContextGraphReadChecks(deps, ['registered'], signal);
-    expect(await check('registered', signal)).toBe(false);
+    expect(await answer(check('registered', signal))).toBe('unavailable');
   });
 
   it.each(['public', 'member', 'outsider', 'unavailable'] as const)(
@@ -157,7 +164,8 @@ describe('prepared unscoped Context Graph read checks', () => {
           : { kind: 'private', onChainId: 7n, participantAgents: [authority === 'member' ? 'outsider' : 'owner'] });
       const signal = new AbortController().signal;
       const check = await prepareUnscopedContextGraphReadChecks(deps, ['registered'], signal);
-      expect(await check('registered', signal)).toBe(authority === 'public' || authority === 'member');
+      expect(await answer(check('registered', signal)))
+        .toBe(authority === 'unavailable' ? authority : authority === 'public' || authority === 'member');
       expect(deps.getRegisteredAuthority).toHaveBeenCalledOnce();
       expect(deps.isPrivateLocalGraph).not.toHaveBeenCalled();
     },
@@ -351,7 +359,7 @@ describe('prepared unscoped Context Graph read checks', () => {
     deps.inputs.set('a', input);
     const ordinary = await resolveContextGraphReadAuthorityDecision(deps.createReadAuthorityInput('a', signal));
     expect(ordinary.outcome === 'allowed').toBe(allowed);
-    expect(await check('a', signal)).toBe(allowed);
+    expect(await answer(check('a', signal))).toBe(ordinary.outcome === 'unavailable' ? 'unavailable' : allowed);
   });
 
   it('checks metadata absence at its canonical use after the registration await', async () => {
@@ -456,7 +464,7 @@ describe('prepared unscoped Context Graph read checks', () => {
     const signal = new AbortController().signal;
     const check = await prepareUnscopedContextGraphReadChecks(deps, ['a'], signal);
     result.set(commitment('a'), null);
-    expect(await check('a', signal)).toBe(false);
+    expect(await answer(check('a', signal))).toBe('unavailable');
     expect(deps.getRegisteredAuthority).toHaveBeenCalledWith('a');
   });
 
@@ -480,7 +488,7 @@ describe('prepared unscoped Context Graph read checks', () => {
     expect(deps.getRegisteredAuthority).not.toHaveBeenCalled();
   });
 
-  it('denies unavailable registration promptly and aborts hanging metadata work', async () => {
+  it('reports unavailable registration promptly and aborts hanging metadata work', async () => {
     const deps = dependencies();
     let metadataSignal!: AbortSignal;
     deps.findContextGraphIdsWithReadAuthorityFacts.mockImplementation(async (_ids, signal) => {
@@ -491,7 +499,7 @@ describe('prepared unscoped Context Graph read checks', () => {
     const signal = new AbortController().signal;
     const check = await prepareUnscopedContextGraphReadChecks(deps, ['a'], signal);
     expect(metadataSignal.aborted).toBe(true);
-    expect(await check('a', signal)).toBe(false);
+    expect(await answer(check('a', signal))).toBe('unavailable');
     expect(deps.getRegisteredAuthority).not.toHaveBeenCalled();
   });
 
@@ -578,7 +586,7 @@ describe('prepared unscoped Context Graph read checks', () => {
     rejectRegistration(new Error('RPC unavailable'));
     const check = await pending;
     expect(activeSignals.every((activeSignal) => activeSignal.aborted)).toBe(true);
-    expect(await check('candidate-799', signal)).toBe(false);
+    expect(await answer(check('candidate-799', signal))).toBe('unavailable');
     for (const release of releases) release();
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(query).toHaveBeenCalledTimes(4);
@@ -664,6 +672,33 @@ describe('batched local read-authority facts', () => {
     expect(query).toHaveBeenCalledTimes(5);
     for (const [sparql] of query.mock.calls) expect((sparql.match(/\(<did:dkg:context-graph:/g) ?? []).length).toBeLessThanOrEqual(128);
     await store.close();
+  });
+
+  it.each([
+    ['normal', undefined, undefined, 2], ['background', undefined, undefined, 1],
+    ['background', 'normal', undefined, 2], ['normal', 'background', undefined, 1],
+    ['background', undefined, 'share', 4],
+  ] as const)('uses the %s ambient lane with %s priority and %s control queue for metadata batches', async (ambient, priority, controlQueue, expected) => {
+    let active = 0;
+    let peak = 0;
+    const seen: QueryOptions[] = [];
+    const query = vi.fn<TripleStore['query']>(async (_sparql, options) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      seen.push(options!);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      active -= 1;
+      return { type: 'bindings', bindings: [] };
+    });
+    const store = { query, getPressureSnapshot: () => ({ normalInflightLimit: 2, backgroundInflightLimit: 1 } as StorePressureSnapshot) } as unknown as TripleStore;
+    const projection = new ContextGraphMetaProjection(store);
+    const ids = Array.from({ length: 1024 }, (_, i) => `candidate-${i}`);
+    const signal = new AbortController().signal;
+    await expect(withDefaultStoreWorkPriority(ambient, () => projection.findContextGraphIdsWithReadAuthorityFacts(ids, { priority, controlQueue, signal })))
+      .resolves.toEqual(new Set());
+    expect(peak).toBe(expected);
+    expect(query).toHaveBeenCalledTimes(8);
+    expect(seen.every(options => options.signal === signal && options.priority === priority && options.controlQueue === controlQueue)).toBe(true);
   });
 
   it('retains cached restrictive authority even if its original store facts have disappeared', async () => {

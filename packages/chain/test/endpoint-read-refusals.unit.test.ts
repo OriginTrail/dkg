@@ -198,6 +198,119 @@ describe('EndpointStickiness complete refusal-aware plan', () => {
     });
   });
 
+  describe('when an endpoint had no fair chance to answer', () => {
+    const INCONCLUSIVE = 'inconclusive' as const;
+    /** Settle the plan's attempts with `outcomes`, in order. */
+    function settle(
+      order: ReturnType<typeof stickyOrder>, intent: 'stickyRead' | 'receiptRead',
+      outcomes: ReadonlyArray<Error | 'inconclusive' | 'served'>, memory = new EndpointReadRefusals({ now: () => 0 }),
+    ) {
+      const attempts = order.owner.readAttempts(order.endpoints, intent, { label: LABEL, memory });
+      outcomes.forEach((outcome, position) => {
+        if (outcome === 'served') attempts[position]!.recordSuccess();
+        else if (outcome === INCONCLUSIVE) attempts[position]!.recordInconclusive();
+        else attempts[position]!.recordFailure(outcome);
+      });
+      return urlsOf(attempts).slice(0, outcomes.length);
+    }
+
+    it('keeps its place at the front although another one served', () => {
+      const order = stickyOrder(PRIMARY, REFUSER, THIRD);
+      expect(settle(order, 'stickyRead', [INCONCLUSIVE, 'served'])).toEqual([PRIMARY, REFUSER]);
+      expect(order.owner.hasPreference()).toBe(false);
+    });
+
+    it('does not protect a first endpoint that did fail', () => {
+      const order = stickyOrder(PRIMARY, REFUSER, THIRD);
+      settle(order, 'stickyRead', [retryable429(), INCONCLUSIVE, 'served']);
+      expect(urlsOf(order.owner.attempts(order.endpoints, 'write'))).toEqual([THIRD, PRIMARY, REFUSER]);
+    });
+
+    it('still follows the endpoint that returned the receipt', () => {
+      const order = stickyOrder(PRIMARY, REFUSER, THIRD);
+      settle(order, 'receiptRead', [INCONCLUSIVE, 'served']);
+      expect(urlsOf(order.owner.attempts(order.endpoints, 'write'))).toEqual([REFUSER, PRIMARY, THIRD]);
+    });
+
+    it('changes the order after a returned receipt as if its timeout had counted, whoever was preferred', () => {
+      const pool = [PRIMARY, REFUSER, THIRD];
+      const orders = (
+        { preferred, writeProven, refusing, heldUp, servedBy }:
+        { preferred: number; writeProven: boolean; refusing?: number; heldUp: number; servedBy: number },
+        counted: boolean,
+      ) => {
+        const order = stickyOrder(...pool);
+        const memory = new EndpointReadRefusals({ now: () => 0 });
+        if (refusing !== undefined) memory.recordFailure(LABEL, pool[refusing]!, refused403(), 'ordinary');
+        if (preferred > 0 && writeProven) order.owner.attempts(order.endpoints, 'nonceWrite')[preferred]!.recordSuccess();
+        else if (preferred > 0) settle(order, 'receiptRead', [...Array(preferred).fill(retryable429()), 'served']);
+        for (const attempt of order.owner.readAttempts(order.endpoints, 'receiptRead', { label: LABEL, memory })) {
+          if (attempt.endpoint.rpcUrl === pool[servedBy]) { attempt.recordSuccess(); break; }
+          if (attempt.endpoint.rpcUrl !== pool[heldUp]) attempt.recordFailure(retryable429());
+          else if (counted) attempt.recordFailure(retryable429());
+          else attempt.recordInconclusive();
+        }
+        return {
+          sameRead: urlsOf(readAttempts(memory, LABEL, order)),
+          otherReads: urlsOf(readAttempts(memory, 'another read', order)),
+          nonces: urlsOf(order.owner.attempts(order.endpoints, 'nonceWrite')),
+          broadcasts: urlsOf(order.owner.attempts(order.endpoints, 'write')),
+        };
+      };
+      for (const preferred of [0, 1, 2]) for (const writeProven of [false, true]) for (const refusing of [undefined, 0, 1, 2]) {
+        for (const heldUp of [0, 1, 2]) for (const servedBy of [0, 1, 2].filter(other => other !== heldUp)) {
+          const row = { preferred, writeProven, refusing, heldUp, servedBy };
+          expect(orders(row, false), JSON.stringify(row)).toEqual(orders(row, true));
+        }
+      }
+      // A write-proven backup was held up and the primary returned the receipt.
+      expect(orders({ preferred: 1, writeProven: true, heldUp: 1, servedBy: 0 }, false))
+        .toEqual({ sameRead: pool, otherReads: pool, nonces: pool, broadcasts: pool });
+    });
+
+    describe('while the primary is probed again', () => {
+      /** The backup is preferred and the primary is due: the read goes primary, backup, third. */
+      function dueProbe() {
+        let clock = 0;
+        const owner = new EndpointStickiness({ now: () => clock, ttlMs: 30_000, isEnabled: () => true });
+        const order = { owner, endpoints: [PRIMARY, REFUSER, THIRD].map(rpcUrl => ({ rpcUrl })) };
+        settle(order, 'stickyRead', [retryable429(), 'served']);
+        clock = 30_000;
+        return order;
+      }
+      const preferredOf = (order: ReturnType<typeof dueProbe>) => urlsOf(order.owner.attempts(order.endpoints, 'write'))[0];
+
+      it('keeps the preferred backup that had no fair chance either', () => {
+        const order = dueProbe();
+        expect(settle(order, 'stickyRead', [retryable429(), INCONCLUSIVE, 'served'])).toEqual([PRIMARY, REFUSER, THIRD]);
+        expect(preferredOf(order)).toBe(REFUSER);
+      });
+
+      it('replaces the preferred backup that failed, whatever became of the probe', () => {
+        const order = dueProbe();
+        settle(order, 'stickyRead', [INCONCLUSIVE, retryable429(), 'served']);
+        expect(preferredOf(order)).toBe(THIRD);
+      });
+    });
+
+    it('keeps its place among the substitutes for a refusing endpoint', () => {
+      const memory = new EndpointReadRefusals({ now: () => 0 });
+      memory.recordFailure(LABEL, REFUSER, refused403(), 'ordinary');
+      const order = stickyOrder(REFUSER, PRIMARY, THIRD);
+      expect(settle(order, 'stickyRead', [INCONCLUSIVE, 'served'], memory)).toEqual([PRIMARY, THIRD]);
+      expect(settle(order, 'stickyRead', ['served'], memory)).toEqual([PRIMARY]);
+    });
+
+    it('gives that place to a substitute that returned the receipt', () => {
+      const memory = new EndpointReadRefusals({ now: () => 0 });
+      memory.recordFailure(LABEL, REFUSER, refused403(), 'ordinary');
+      const order = stickyOrder(REFUSER, PRIMARY, THIRD);
+      expect(settle(order, 'receiptRead', [INCONCLUSIVE, 'served'], memory)).toEqual([PRIMARY, THIRD]);
+      expect(settle(order, 'receiptRead', ['served'], memory)).toEqual([THIRD]);
+      expect(order.owner.hasPreference()).toBe(false); // other reads keep their order
+    });
+  });
+
   it('moves a refusing endpoint further down last and keeps every recorder as bound', () => {
     const refusals = new EndpointReadRefusals({ now: () => 0 });
     runPass(refusals, LABEL, stickyOrder(PRIMARY, REFUSER, THIRD), {
@@ -492,16 +605,19 @@ describe('RpcFailoverClient with an endpoint that refuses receipt lookups', () =
     const primary = {};
     const backup = {};
     const validateEndpoint = vi.fn(async (_endpoint: RpcEndpoint) => undefined);
+    const endpoints: RpcEndpoint[] = [primary, backup].map((provider, i) => ({
+      rpcUrl: [PRIMARY, REFUSER][i],
+      async providerForRequest() {
+        if (withValidation) await validateEndpoint(this);
+        return provider as Awaited<ReturnType<RpcEndpoint['providerForRequest']>>;
+      },
+    }));
     const client = new RpcFailoverClient(
-      () => [
-        { rpcUrl: PRIMARY, provider: primary as RpcEndpoint['provider'] },
-        { rpcUrl: REFUSER, provider: backup as RpcEndpoint['provider'] },
-      ],
+      () => endpoints,
       () => 'evm:31337',
       {
         prepareForSigning: NEVER_PREPARE,
         stickiness: { enabled: true, ttlMs: 30_000, now: () => clock },
-        ...(withValidation ? { validateEndpoint } : {}),
       },
     );
     await expect(client.read('warm backup', async provider => {
@@ -510,7 +626,7 @@ describe('RpcFailoverClient with an endpoint that refuses receipt lookups', () =
     })).resolves.toBe('backup');
     validateEndpoint.mockClear();
     clock = 35_000;
-    const transport = vi.fn(async (provider: RpcEndpoint['provider']) => provider === primary ? 'primary' : 'backup');
+    const transport = vi.fn(async (provider: Awaited<ReturnType<RpcEndpoint['providerForRequest']>>) => provider === primary ? 'primary' : 'backup');
     // Budget preparation sees one remaining millisecond; the checked stage sees
     // expiry. The stickiness clock remains due throughout this wall-clock seam.
     const wallClock = vi.spyOn(Date, 'now').mockReturnValueOnce(35_000).mockReturnValue(35_001);

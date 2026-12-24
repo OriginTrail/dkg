@@ -16,6 +16,9 @@
  *     prior installs.
  *  4. Durable, bounded storage — persist the journal in a named volume and
  *     retain at most 4 GB of compressed local-driver container logs.
+ *  5. Bounded heap — a new container's JVM gets a heap limit and exits on its
+ *     first out-of-memory error, so the restart policy recovers it
+ *     (blazegraph-jvm.ts). Existing containers keep the options they had.
  *
  * Every external dependency (docker CLI, fetch, port-free check) is
  * injectable so the unit tests run in <50 ms without spawning real
@@ -31,6 +34,7 @@
  */
 import { spawn } from 'node:child_process';
 import * as net from 'node:net';
+import * as os from 'node:os';
 import blazegraphRuntimeContract from
   '@origintrail-official/dkg/blazegraph-runtime-contract';
 import {
@@ -40,6 +44,15 @@ import {
   type BlazegraphNamespaceEnsureResult,
 } from '@origintrail-official/dkg-storage';
 import { runtimeAssetPaths } from '../runtime-assets.js';
+import {
+  BLAZEGRAPH_HEAP_MB_VARIABLE,
+  BLAZEGRAPH_JAVA_OPTS_VARIABLE,
+  blazegraphHeapMbForMemory,
+  blazegraphJavaOptions,
+  parseBlazegraphHeapOverride,
+  parseDockerMemTotal,
+} from './blazegraph-jvm.js';
+import { blazegraphRunArgs, type BlazegraphContainerSettings } from './blazegraph-container-settings.js';
 
 const {
   BLAZEGRAPH_NAMESPACE_XML_TEMPLATE: NAMESPACE_XML_TEMPLATE,
@@ -134,6 +147,10 @@ export interface ProvisionBlazegraphDockerOptions {
   pollIntervalMs?: number;
   /** Total time to wait for Blazegraph to come up. */
   pollTimeoutMs?: number;
+  /** Where `DKG_BLAZEGRAPH_HEAP_MB` is read from. Default: `process.env`. */
+  env?: NodeJS.ProcessEnv;
+  /** Memory to size the heap from when Docker does not report its own. Default: `os.totalmem`. */
+  totalMemoryBytes?: () => number;
 }
 
 export interface ProvisionBlazegraphDockerResult {
@@ -161,7 +178,7 @@ export interface ProvisionBlazegraphDockerResult {
 // Default real-world implementations of the injectables.
 // --------------------------------------------------------------------
 
-function defaultDockerRunner(): DockerRunner {
+export function defaultDockerRunner(): DockerRunner {
   return {
     run(args, opts) {
       return new Promise<DockerCommandResult>((resolve, reject) => {
@@ -187,9 +204,11 @@ function defaultDockerRunner(): DockerRunner {
           }
           reject(err);
         });
-        child.once('close', (exitCode) => {
+        child.once('close', (exitCode, signal) => {
           if (timer) clearTimeout(timer);
-          resolve({ stdout, stderr, exitCode: exitCode ?? 0 });
+          // Killed by its timeout or another signal, the command has no exit code: that is a failure, not a 0.
+          if (exitCode === null) stderr += `${stderr && !stderr.endsWith('\n') ? '\n' : ''}docker ${args[0] ?? ''} was killed (${signal ?? 'signal'})`;
+          resolve({ stdout, stderr, exitCode: exitCode ?? 1 });
         });
       });
     },
@@ -219,7 +238,7 @@ async function defaultIsPortFree(port: number): Promise<boolean> {
 // Internals
 // --------------------------------------------------------------------
 
-function sanitiseContainerName(namespace: string): string {
+export function sanitiseContainerName(namespace: string): string {
   // Docker container names: [a-zA-Z0-9_.-]+. Slugify so user-provided
   // node names like "Bob's Node" don't blow up `docker run`.
   const slug = namespace
@@ -252,19 +271,44 @@ async function findFreePort(
   );
 }
 
-interface BlazegraphContainerPolicyStatus {
+/**
+ * The heap of a new container: `DKG_BLAZEGRAPH_HEAP_MB` when it is set, else
+ * 40% of the memory Docker reports (this host's memory when it reports none),
+ * kept within 2–8 GiB. `basis` says which, for the provisioning log.
+ */
+export async function chooseBlazegraphHeap(
+  docker: DockerRunner,
+  heapOverrideMb: number | undefined,
+  totalMemoryBytes: () => number,
+): Promise<{ heapMb: number; basis: string }> {
+  if (heapOverrideMb !== undefined) {
+    return { heapMb: heapOverrideMb, basis: `set by ${BLAZEGRAPH_HEAP_MB_VARIABLE}` };
+  }
+  const info = await docker.run(['info', '--format', '{{json .MemTotal}}'], { timeoutMs: 10_000 })
+    .catch(() => undefined);
+  const dockerMemoryBytes = info?.exitCode === 0 ? parseDockerMemTotal(info.stdout) : undefined;
+  const memoryBytes = dockerMemoryBytes ?? totalMemoryBytes();
+  const reporter = dockerMemoryBytes === undefined ? 'this host has' : 'Docker reports';
+  return {
+    heapMb: blazegraphHeapMbForMemory(memoryBytes),
+    basis: `40% of the ${(memoryBytes / 2 ** 30).toFixed(1)} GiB ${reporter}, kept within 2–8 GiB`,
+  };
+}
+
+export interface BlazegraphContainerPolicyStatus {
   durableStorage: boolean;
   boundedLogs: boolean;
 }
 
-interface BlazegraphContainerSpec {
+export interface BlazegraphContainerSpec {
   containerName: string;
   volumeName: string;
   dataPath: string;
   mountSpec: string;
   logDriver: string;
   logOptions: readonly { name: string; value: string }[];
-  dockerRunArgs(hostPort: number): readonly string[];
+  settings(hostPort: number, javaOptions: string): BlazegraphContainerSettings;
+  dockerRunArgs(hostPort: number, javaOptions: string): readonly string[];
   inspectPolicy(info: unknown): BlazegraphContainerPolicyStatus;
   warningMessages(status: BlazegraphContainerPolicyStatus): string[];
 }
@@ -273,7 +317,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function createBlazegraphContainerSpec(containerName: string): BlazegraphContainerSpec {
+export function createBlazegraphContainerSpec(containerName: string): BlazegraphContainerSpec {
   const volumeName = `${containerName}-data`;
   const dataPath = BLAZEGRAPH_DATA_PATH;
   const mountSpec = `type=volume,source=${volumeName},target=${dataPath}`;
@@ -282,6 +326,21 @@ function createBlazegraphContainerSpec(containerName: string): BlazegraphContain
     { name: 'max-size', value: BLAZEGRAPH_LOG_MAX_SIZE },
     { name: 'max-file', value: BLAZEGRAPH_LOG_MAX_FILE },
   ] as const;
+  const settings = (hostPort: number, javaOptions: string): BlazegraphContainerSettings => ({
+    name: containerName,
+    image: BLAZEGRAPH_IMAGE,
+    restartPolicy: 'unless-stopped',
+    // Blazegraph is an implementation detail of the local node. Do not
+    // publish its unauthenticated SPARQL/update endpoint on every interface.
+    publish: { hostIp: '127.0.0.1', hostPort, containerPort: BLAZEGRAPH_CONTAINER_PORT },
+    // A bounded heap, and an exit on running out of it, which the restart
+    // policy above then recovers.
+    env: { [BLAZEGRAPH_JAVA_OPTS_VARIABLE]: javaOptions },
+    volume: { source: volumeName, target: dataPath },
+    // The local driver rotates and compresses logs. Explicit options keep
+    // the bound independent of host-wide Docker daemon defaults.
+    log: { driver: logDriver, options: Object.fromEntries(logOptions.map(({ name, value }) => [name, value])) },
+  });
 
   return {
     containerName,
@@ -290,22 +349,9 @@ function createBlazegraphContainerSpec(containerName: string): BlazegraphContain
     mountSpec,
     logDriver,
     logOptions,
-    dockerRunArgs(hostPort) {
-      return [
-        'run',
-        '-d',
-        '--restart', 'unless-stopped',
-        '--name', containerName,
-        // Blazegraph is an implementation detail of the local node. Do not
-        // publish its unauthenticated SPARQL/update endpoint on every interface.
-        '-p', `127.0.0.1:${hostPort}:${BLAZEGRAPH_CONTAINER_PORT}`,
-        '--mount', mountSpec,
-        // The local driver rotates and compresses logs. Explicit options keep
-        // the bound independent of host-wide Docker daemon defaults.
-        '--log-driver', logDriver,
-        ...logOptions.flatMap(({ name, value }) => ['--log-opt', `${name}=${value}`]),
-        BLAZEGRAPH_IMAGE,
-      ];
+    settings,
+    dockerRunArgs(hostPort, javaOptions) {
+      return blazegraphRunArgs(settings(hostPort, javaOptions));
     },
     inspectPolicy(info) {
       if (!isRecord(info)) return { durableStorage: false, boundedLogs: false };
@@ -348,6 +394,63 @@ interface ContainerInspectInfo extends BlazegraphContainerPolicyStatus {
   exists: boolean;
   running: boolean;
   hostPort?: number;
+  /**
+   * Where the container publishes a port beyond this host's loopback interface:
+   * `address:port` for each such binding, configured or live, and `the host's
+   * network` when it shares it. Empty when it publishes on loopback only.
+   */
+  publicBindings: string[];
+}
+
+/** Whether a Docker port binding's `HostIp` is a loopback address. An empty one means every interface. */
+function isLoopbackHostIp(hostIp: string): boolean {
+  return hostIp === '::1' || (net.isIPv4(hostIp) && hostIp.startsWith('127.'));
+}
+
+/**
+ * The container's port bindings beyond loopback: its configured ones
+ * (`HostConfig.PortBindings`, also set while it is stopped) and its live ones
+ * (`NetworkSettings.Ports`), and host networking, which publishes every port
+ * the container listens on.
+ */
+function publicBindingsOf(info: Record<string, unknown>): string[] {
+  const found = new Set<string>();
+  const hostConfig = isRecord(info.HostConfig) ? info.HostConfig : undefined;
+  if (hostConfig?.NetworkMode === 'host') found.add("the host's network");
+  const networkSettings = isRecord(info.NetworkSettings) ? info.NetworkSettings : undefined;
+  for (const bindings of [hostConfig?.PortBindings, networkSettings?.Ports]) {
+    if (!isRecord(bindings)) continue;
+    for (const list of Object.values(bindings)) {
+      if (!Array.isArray(list)) continue;
+      for (const binding of list) {
+        if (!isRecord(binding)) continue;
+        const hostIp = typeof binding.HostIp === 'string' ? binding.HostIp : '';
+        if (isLoopbackHostIp(hostIp)) continue;
+        const address = hostIp === '' ? '0.0.0.0' : hostIp.includes(':') ? `[${hostIp}]` : hostIp;
+        found.add(`${address}:${typeof binding.HostPort === 'string' ? binding.HostPort : '?'}`);
+      }
+    }
+  }
+  return [...found];
+}
+
+/**
+ * Refuse to use a container that publishes Blazegraph beyond this host's
+ * loopback interface. DKG creates the container on 127.0.0.1 only; one created
+ * otherwise (before 7 Aug 2026, or by hand) must be recreated, not reused.
+ */
+function refusePublicContainer(info: ContainerInspectInfo, spec: BlazegraphContainerSpec): void {
+  if (info.publicBindings.length === 0) return;
+  const recreate = info.durableStorage
+    ? `Its journal is in the named volume "${spec.volumeName}", so it can be recreated on loopback with the same `
+      + `data: run "docker rm -f ${spec.containerName}" and this setup again.`
+    : `Back up its Blazegraph journal first: it is not confirmed to be in the named volume "${spec.volumeName}", `
+      + 'so removing the container may discard it.';
+  throw new Error(
+    `Container "${spec.containerName}" publishes Blazegraph's SPARQL endpoint, which takes reads and updates `
+    + `without authentication, beyond this host's loopback interface (${info.publicBindings.join(', ')}). `
+    + `DKG reuses it only when it publishes on 127.0.0.1. ${recreate}`,
+  );
 }
 
 async function inspectContainer(
@@ -364,6 +467,7 @@ async function inspectContainer(
       running: false,
       durableStorage: false,
       boundedLogs: false,
+      publicBindings: [],
     };
   }
   try {
@@ -375,6 +479,7 @@ async function inspectContainer(
         running: false,
         durableStorage: false,
         boundedLogs: false,
+        publicBindings: [],
       };
     }
     const running = info.State?.Running === true;
@@ -392,6 +497,7 @@ async function inspectContainer(
       exists: true,
       running,
       hostPort,
+      publicBindings: isRecord(info) ? publicBindingsOf(info) : [],
       ...spec.inspectPolicy(info),
     };
   } catch {
@@ -400,6 +506,7 @@ async function inspectContainer(
       running: false,
       durableStorage: false,
       boundedLogs: false,
+      publicBindings: [],
     };
   }
 }
@@ -417,7 +524,7 @@ function warnForLegacyContainerConfiguration(
  * timeout elapses. Mirrors the 30-attempt loop in devnet.sh but
  * surfaces the failure as a thrown error.
  */
-async function waitForBlazegraphReady(opts: {
+export async function waitForBlazegraphReady(opts: {
   url: string;
   fetch: typeof globalThis.fetch;
   intervalMs: number;
@@ -475,6 +582,7 @@ async function finaliseReusedContainer(opts: {
   log: (msg: string) => void;
   announceReuse: boolean;
 }): Promise<ProvisionBlazegraphDockerResult> {
+  refusePublicContainer(opts.inspectInfo, opts.spec);
   const port = opts.inspectInfo.hostPort ?? opts.fallbackPort;
   const url = `http://127.0.0.1:${port}`;
   if (opts.announceReuse) {
@@ -524,6 +632,8 @@ export async function provisionBlazegraphDocker(
   }
   const containerName = opts.containerName ?? sanitiseContainerName(namespace);
   const containerSpec = createBlazegraphContainerSpec(containerName);
+  // An invalid heap setting fails before any container is started or removed.
+  const heapOverrideMb = parseBlazegraphHeapOverride((opts.env ?? process.env)[BLAZEGRAPH_HEAP_MB_VARIABLE]);
 
   // 1. Pre-flight: is docker installed?
   const versionResult = await docker.run(['--version'], { timeoutMs: 5000 });
@@ -553,6 +663,8 @@ export async function provisionBlazegraphDocker(
 
   // 3. Stopped-but-exists path — start it back up before re-creating.
   if (inspectInfo.exists && !inspectInfo.running) {
+    // Starting it would publish it again: refuse before that.
+    refusePublicContainer(inspectInfo, containerSpec);
     log(`  Container "${containerName}" exists but is stopped; starting it.`);
     const startResult = await docker.run(['start', containerName]);
     if (startResult.exitCode !== 0) {
@@ -584,11 +696,13 @@ export async function provisionBlazegraphDocker(
     }
   }
 
-  // 4. Fresh create path — choose a port and run.
+  // 4. Fresh create path — choose a port and a heap, and run.
   const portStart = opts.port ?? DEFAULT_HOST_PORT_START;
   const chosenPort = await findFreePort(portStart, portRange, isPortFree, log);
+  const heap = await chooseBlazegraphHeap(docker, heapOverrideMb, opts.totalMemoryBytes ?? os.totalmem);
   log(`  Starting Blazegraph container "${containerName}" on port ${chosenPort}…`);
-  const runResult = await docker.run(containerSpec.dockerRunArgs(chosenPort));
+  log(`  Blazegraph heap: ${heap.heapMb} MiB (${heap.basis}). The container restarts if it runs out.`);
+  const runResult = await docker.run(containerSpec.dockerRunArgs(chosenPort, blazegraphJavaOptions(heap.heapMb)));
   if (runResult.exitCode !== 0) {
     throw new Error(
       `Failed to start Blazegraph container — docker run exited ${runResult.exitCode}. ` +

@@ -106,6 +106,8 @@ program
   .option('-p, --context-graph <id>', 'Target context graph', 'dev-coordination')
   .option('--shared-memory', 'Stage indexed quads as a named WM knowledge asset instead of publishing')
   .option('--workspace', 'Stage indexed quads as a named WM knowledge asset instead of publishing (legacy alias)')
+  .option('--repository-id <id>', 'Stable root namespace across checkouts. Use a distinct ID for each repository')
+  .option('--legacy-root-ids', 'Keep previously published unprefixed root and document IDs in a dedicated graph')
   .option('--include-content', 'Index docs/content files in addition to source code')
   .option('--solidity-ast', 'Use Hardhat build-info ASTs for Solidity indexing (adds StateVariable/Event/Error/Modifier and a call-graph). Falls back to regex for packages without artifacts/build-info/.')
   .option('--dry-run', 'Print statistics without publishing')
@@ -121,6 +123,8 @@ program
       const { indexRepository } = await import('../indexer.js');
       const result = await indexRepository(repoRoot, {
         includeContent: Boolean(opts.includeContent),
+        repositoryId: opts.repositoryId,
+        legacyRootIds: Boolean(opts.legacyRootIds),
         solidityAst: Boolean(opts.solidityAst),
         contextGraphId: targetContextGraph,
       });
@@ -176,6 +180,11 @@ program
         await client.knowledgeAssetShare(targetContextGraph, indexAssertionName);
         process.stdout.write(`\n  Publishing "${indexAssertionName}" to VM...`);
         const published = await client.publishFromFinalizedAssertion(targetContextGraph, indexAssertionName);
+        if (published.catalogObligationPending) {
+          console.error(JSON.stringify(published, null, 2));
+          process.exitCode = 1;
+          return;
+        }
         console.log(`\n\n  Published ${result.quads.length} quads as knowledge asset "${indexAssertionName}" in context graph "${targetContextGraph}".`);
         console.log(`  Status: ${published.status}`);
         console.log(`  KA ID:  ${published.kaId}`);

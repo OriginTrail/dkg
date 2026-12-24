@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION,
+  Logger,
   MemoryLayer,
+  SPARQL_TERM_VALIDATION_ERROR_CODE,
   TypedEventBus,
   createGraphKnowledgeAssetScope,
   encodeWorkspacePublishRequest,
@@ -24,6 +26,7 @@ import {
   storeKnowledgeAssetOperationPublicQuads,
   storageAckLedgerEntryQuads,
   workspacePublicQuadsDigest,
+  OWNER_TIE_OFFER_OPERATION_PREFIX,
 } from '../src/index.js';
 import { workspaceOperationSubject } from '../src/workspace-metadata-subjects.js';
 import { SharedMemoryHandler } from '../src/workspace-handler.js';
@@ -566,6 +569,69 @@ describe('SharedMemoryHandler graph-scoped KA receiver', () => {
     expect(afterRetry.bindings).toEqual([{ s: 'urn:entity:2', o: '"two"' }]);
   });
 
+  it.each([
+    ['a language tag with a character a tag may not hold', '"refused value"@en_GB'],
+    ['a relative object IRI', '<relative-object>'],
+    ['a literal with a relative datatype', '"42"^^<integer>'],
+  ])('permanently rejects %s and writes nothing to SWM', async (_label, object) => {
+    const store = new OxigraphStore();
+    const handler = new SharedMemoryHandler(store, new TypedEventBus());
+    const outcome = await handler.handle(v2Request({
+      nquads: new TextEncoder().encode(`<urn:entity:1> <urn:predicate:value> ${object} <${DATA_GRAPH}> .`),
+      shareOperationId: 'rootless-op-malformed-term',
+    }), PEER_ID);
+    expect(outcome).toMatchObject({ applied: false, retryable: false });
+    const swmGraph = knowledgeAssetLayerGraphUri(
+      CONTEXT_GRAPH,
+      MemoryLayer.SharedWorkingMemory,
+      createGraphKnowledgeAssetScope(UAL, 1),
+    );
+    expect(await graphCount(store, swmGraph)).toBe(0);
+    expect(await resolveKnowledgeAssetWorkspaceHead({
+      store,
+      graphManager: new GraphManager(store),
+      contextGraphId: CONTEXT_GRAPH,
+      kaUal: UAL,
+    })).toBeUndefined();
+  });
+
+  it.each([
+    ['a subject in a reserved namespace', `<urn:dkg:file:shared> <urn:predicate:value> "v" <${DATA_GRAPH}> .`],
+    ['a trust-level row', `<urn:entity:1> <http://dkg.io/ontology/trustLevel> "3" <${DATA_GRAPH}> .`],
+  ])('permanently rejects %s and writes nothing to SWM', async (_label, line) => {
+    const store = new OxigraphStore();
+    const handler = new SharedMemoryHandler(store, new TypedEventBus());
+    const outcome = await handler.handle(v2Request({
+      nquads: new TextEncoder().encode(line),
+      shareOperationId: 'rootless-op-protocol-metadata',
+    }), PEER_ID);
+    expect(outcome).toMatchObject({ applied: false, retryable: false });
+    const swmGraph = knowledgeAssetLayerGraphUri(
+      CONTEXT_GRAPH,
+      MemoryLayer.SharedWorkingMemory,
+      createGraphKnowledgeAssetScope(UAL, 1),
+    );
+    expect(await graphCount(store, swmGraph)).toBe(0);
+  });
+
+  it('permanently rejects a write the store refuses for a malformed term, unlike a store failure', async () => {
+    const store = new OxigraphStore();
+    const refusedTerm = async (): Promise<never> => {
+      // As the store worker passes a refused term back: name, message and code.
+      throw Object.assign(new Error('oxigraph.replaceGraph: invalid literal in SPARQL object position'), {
+        name: 'SparqlTermValidationError',
+        code: SPARQL_TERM_VALIDATION_ERROR_CODE,
+      });
+    };
+    store.replaceGraph = refusedTerm;
+    store.replaceGraphAndSubject = refusedTerm;
+    store.insert = refusedTerm;
+    const outcome = await new SharedMemoryHandler(store, new TypedEventBus()).handle(v2Request(), PEER_ID);
+    expect(outcome).toMatchObject({ applied: false, retryable: false });
+    if (outcome.applied) throw new Error('unreachable');
+    expect(outcome.reason).toContain('invalid literal');
+  });
+
   it('accepts a fully private KA with an empty public graph', async () => {
     const store = new OxigraphStore();
     const handler = new SharedMemoryHandler(store, new TypedEventBus());
@@ -619,6 +685,41 @@ describe('SharedMemoryHandler graph-scoped KA receiver', () => {
     if (mixedOutcome.applied) throw new Error('unreachable');
     expect(mixedOutcome.retryable).toBe(false);
     expect(mixedOutcome.reason).toContain('MIXED_KA_CONTENT_SCOPE');
+  });
+
+  it('refuses an owner tie offer like any request without a content scope, but warns only of one that carries content', async () => {
+    const handler = new SharedMemoryHandler(new OxigraphStore(), new TypedEventBus());
+    const offer: WorkspacePublishRequestMsg = {
+      contextGraphId: CONTEXT_GRAPH,
+      nquads: new Uint8Array(),
+      manifest: [],
+      publisherPeerId: PEER_ID,
+      shareOperationId: `${OWNER_TIE_OFFER_OPERATION_PREFIX}1`,
+      timestampMs: 1,
+    };
+    const refused = async (fields: Partial<WorkspacePublishRequestMsg>) => {
+      const levels: string[] = [];
+      Logger.setSink((entry) => { if (entry.message.startsWith('SWM write ') && entry.level !== 'info') levels.push(entry.level); });
+      try {
+        const outcome = await handler.handle(encodeWorkspacePublishRequest({ ...offer, ...fields }), PEER_ID);
+        expect(outcome).toMatchObject({ applied: false, retryable: false, reason: expect.stringContaining('LEGACY_KA_READ_ONLY') });
+        return levels;
+      } finally {
+        Logger.setSink(null);
+      }
+    };
+    await expect(refused({})).resolves.toEqual(['debug']);
+    for (const fields of [
+      { shareOperationId: 'op-1' },
+      { nquads: new TextEncoder().encode(nquad('urn:legacy:1', 'legacy')) },
+      { manifest: [{ rootEntity: 'urn:legacy:1', privateTripleCount: 0 }] },
+      { contentScopeVersion: 1 },
+      { kaUal: 'did:dkg:evm:31337/0x0000000000000000000000000000000000000001/7' },
+      { privateTripleCount: 1 },
+      { subGraphName: 'reports' },
+    ] satisfies Partial<WorkspacePublishRequestMsg>[]) {
+      await expect(refused(fields), Object.keys(fields)[0]).resolves.toEqual(['warn']);
+    }
   });
 
   it('permanently rejects identity, count, blank-node, and private-commitment mismatches', async () => {

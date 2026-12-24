@@ -1,3 +1,6 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+export type { SyncPageFetchOptions } from './sync-page-fetch-options.js';
+import { eligibleDurableBoundarySource, type VerifiedDurableBoundary } from '../durable-recovery-boundary-seed.js';
 import {
   assertSyncWorkAdmission,
   composeSyncWorkAdmission,
@@ -15,6 +18,7 @@ import {
   isSyncBackoffWorthyError,
   isSyncTransportFailure,
   isSyncValidationRejection,
+  toSyncFailedAfterAnswerError,
   toSyncPeerRespondedError,
 } from '../error-tags.js';
 import { syncPlaneFor } from '../attempt-telemetry.js';
@@ -30,8 +34,7 @@ import {
   type SyncCheckpointStore,
 } from '../checkpoint/state.js';
 import {
-  resolveManifestCheckpointDecision,
-  resolveResponderResumeDecision,
+  resolveManifestResumePlan,
   resolveResponderSessionLossCleanup,
 } from './manifest-resume-policy.js';
 import {
@@ -159,7 +162,7 @@ export function deleteSyncPageCheckpoint(
   checkpointStore.delete(checkpointKey);
 }
 
-function isSyncResponderSessionInvalidError(err: unknown): boolean {
+export function isSyncResponderSessionInvalidError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   const message = err.message.toLowerCase();
   return message.includes('sync session') && (
@@ -201,6 +204,13 @@ interface SyncPageResultFields {
   /** Raw responder-session coordinate after the last accepted page. */
   rawNextOffset?: number;
   checkpointKey: string;
+  /**
+   * Retryable transport interruptions this fetch went through: page attempts
+   * that were sent again, and the one that ended the fetch with an accepted
+   * prefix. Omitted when there were none, so a fetch that ran into its
+   * deadline on a quiet transport and one whose stream kept breaking differ.
+   */
+  transportInterruptions?: number;
 }
 
 /**
@@ -212,6 +222,8 @@ export type SyncPageResult = SyncPageResultFields & SharedMemoryCompletionFields
 export interface SyncPageProgress {
   readonly resumedFromOffset: number;
   readonly nextOffset: number;
+  readonly acceptedQuads: number; readonly acceptedHeapBytesEstimate: number;
+  readonly pageQuads: readonly Quad[];
 }
 
 function acceptedIncompletePrefixResult(
@@ -403,47 +415,6 @@ class AdaptiveSyncPageSizer {
   }
 }
 
-/**
- * Optional modifiers for one Agent-owned page fetch.
- *
- * Keep these named: checkpoint identity, cancellation, recovery semantics and
- * accumulation ceilings are independent concerns. A positional tail made it
- * too easy for a new modifier to occupy an older modifier's slot.
- */
-export interface SyncPageFetchOptions {
-  readonly workAdmission?: SyncWorkAdmission;
-  readonly snapshotRef?: string;
-  readonly sinceBatchId?: string;
-  readonly signal?: AbortSignal;
-  readonly recovery?: boolean;
-  readonly forceFreshSession?: boolean;
-  /** Completed canonical META generation that defines a durable DATA plan. */
-  readonly manifestDigest?: DurableManifestDigest;
-  /** Canonical prefix proof for any candidate checkpoint offset. */
-  readonly manifestPrefixDigestAtOffset?: (
-    offset: number,
-  ) => DurableManifestPrefixDigest | undefined;
-  readonly assetUals?: string[];
-  /**
-   * Permit the selected-SWM transfer owner to retain a validated metadata
-   * prefix after a retryable transport interruption. Checkpoint identity is
-   * intentionally independent of this transfer policy.
-   */
-  readonly returnAcceptedPrefixOnRetryableTransportFailure?: boolean;
-  readonly requesterScope?: SyncCheckpointScope;
-  /** Override used by proof-only callers that own a private in-memory store. */
-  readonly checkpointStore?: SyncCheckpointStore;
-  /** Proof-only requester state is invocation-local and must not survive this call. */
-  readonly ephemeralRequesterState?: boolean;
-  readonly maxAcceptedQuads?: number;
-  readonly maxAcceptedHeapBytesEstimate?: number;
-  /**
-   * Soft owner boundary evaluated only after a page made forward progress.
-   * Returning true yields an incomplete prefix without classifying the peer as
-   * timed out; callers must still verify and checkpoint a safe graph boundary.
-   */
-  readonly shouldStopAfterPage?: (progress: SyncPageProgress) => boolean;
-}
 
 export class SyncPageAccumulationLimitError extends Error {
   readonly code = 'SYNC_PAGE_ACCUMULATION_LIMIT' as const;
@@ -501,6 +472,7 @@ interface FetchSyncPagesParams {
   forceFreshSession?: boolean;
   /** Enforces generation identity for durable DATA continuation state. */
   manifestDigest?: DurableManifestDigest;
+  durableResumeBoundary?: VerifiedDurableBoundary;
   /** Allows a changed generation to retain a cryptographically identical prefix. */
   manifestPrefixDigestAtOffset?: (
     offset: number,
@@ -538,6 +510,15 @@ interface FetchSyncPagesParams {
   maxAcceptedHeapBytesEstimate?: number;
   /** Soft, progress-only page boundary; never interrupts an in-flight request. */
   shouldStopAfterPage?: (progress: SyncPageProgress) => boolean;
+  /** Told the rows of each page as it is accepted; it cannot stop the fetch. */
+  onRowsAccepted?: (rows: number) => void;
+  /**
+   * Told as the transport writes each attempt of a page request to a stream
+   * to the peer; the call it returns is told when that attempt ends, answered
+   * or not. Building a request, admitting, routing, dialing or queueing it
+   * here, and the pause before a retry are this node's time, and are never told.
+   */
+  onRequestSent?: () => () => void;
   /** Optional bounded agent-local profiles keyed inside the requester. */
   pageSizeProfileCache?: SyncPageSizeProfileCache;
   parseAndFilter: (nquadsText: string, graphUri: string, contextGraphId: string) => Promise<{ quads: Quad[]; totalQuads: number }>;
@@ -664,7 +645,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     checkpointStore,
     forceFreshSession,
     manifestDigest,
-    manifestPrefixDigestAtOffset,
+    manifestPrefixDigestAtOffset, durableResumeBoundary,
     recovery,
     buildSyncRequest,
     sinceBatchId,
@@ -675,6 +656,8 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     maxAcceptedQuads,
     maxAcceptedHeapBytesEstimate,
     shouldStopAfterPage,
+    onRowsAccepted,
+    onRequestSent,
     pageSizeProfileCache,
     parseAndFilter,
     send,
@@ -692,87 +675,47 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
 
   const allQuads: Quad[] = [];
   const allQuadRawOffsets: number[] = [];
-  let hasCompleteQuadRawOffsetMapping = true;
+  // Only durable DATA uses row coordinates for a partial checkpoint.
+  // Metadata and shared-memory fetches retain the phase cursor alone.
+  let hasCompleteQuadRawOffsetMapping = !includeSharedMemory && phase === 'data';
   // Check for a pre-aborted signal BEFORE starting phase telemetry so a caller
   // that passes an already-aborted signal never records a phase_start without a
   // terminal outcome. Every started phase is guaranteed a finish() below.
   throwIfAborted(signal);
   const phaseTelemetry = createRequesterPhaseTelemetry({ includeSharedMemory, phase });
   const checkpointKey = checkpointKeyForFetch(params);
-  if (forceFreshSession) {
-    checkpointStore.delete(checkpointKey);
-    unfinishedSyncResponderSessions.delete(checkpointKey);
-  }
-  let checkpoint = checkpointStore.get(checkpointKey);
-  const savedPrefixDigest = checkpoint && manifestDigest
-    ? manifestPrefixDigestAtOffset?.(checkpoint.offset)
-    : undefined;
-  const manifestCheckpointDecision = resolveManifestCheckpointDecision({
-    checkpoint,
-    manifestDigest,
-    prefixDigestAtOffset: savedPrefixDigest,
-    hasExactAssetFilter: assetUals !== undefined,
-  });
-  if (manifestCheckpointDecision.kind === 'reset') {
-    // OFFSET has meaning only inside the exact META generation that produced
-    // it. A missing/changed prefix or a store that cannot persist the binding
-    // restarts both the verified and raw responder coordinates.
-    deleteSyncPageCheckpoint(checkpointStore, checkpointKey);
-    checkpoint = undefined;
-  } else if (manifestCheckpointDecision.kind === 'rebind-and-prime') {
-    checkpointStore.setManifestBoundOffset(
-      checkpointKey,
-      checkpoint!.offset,
-      manifestDigest!,
-      Date.now(),
-      manifestCheckpointDecision.prefixDigest,
-    );
-    unfinishedSyncResponderSessions.delete(checkpointKey);
-    checkpoint = checkpointStore.get(checkpointKey);
-    logInfo(
-      ctx,
-      `Reusing verified durable prefix for "${contextGraphId}" through offset ${checkpoint?.offset ?? 0} after META generation change`,
-    );
-  } else if (manifestCheckpointDecision.prefixUpgrade) {
-    // Upgrade an otherwise generation-bound checkpoint so a later suffix
-    // change or responder restart can reuse its verified prefix safely.
-    checkpointStore.setManifestBoundOffset(
-      checkpointKey,
-      checkpoint!.offset,
-      manifestDigest!,
-      Date.now(),
-      manifestCheckpointDecision.prefixUpgrade,
-    );
-    checkpoint = checkpointStore.get(checkpointKey);
-  }
+  const existingCheckpoint = checkpointStore.get(checkpointKey);
+  const proposedCheckpoint = !forceFreshSession && !includeSharedMemory && phase === 'data' && assetUals === undefined
+    ? eligibleDurableBoundarySource(checkpointStore, checkpointKey, durableResumeBoundary) : undefined;
   const usesPageSession = usesResponderSession(includeSharedMemory, phase);
   const sessionStartedAt = Date.now();
-  // A successful caller deletes the checkpoint after verification/storage.
-  // The process-local cache can outlive that synchronous delete, so never let
-  // a cache-only token resurrect a completed snapshot at offset zero.
-  if (!checkpoint) unfinishedSyncResponderSessions.delete(checkpointKey);
-  const savedResponderSession = usesPageSession
-    ? (
-        getPersistedSyncResponderSession(checkpoint, manifestDigest, sessionStartedAt)
-        ?? (checkpoint
-          ? getUnfinishedSyncResponderSession(checkpointKey, manifestDigest, sessionStartedAt)
-          : undefined)
-      )
+  // A cache-only token cannot resurrect a completed snapshot at offset zero.
+  const existingSession = usesPageSession && existingCheckpoint
+    ? getPersistedSyncResponderSession(existingCheckpoint, manifestDigest, sessionStartedAt)
+      ?? getUnfinishedSyncResponderSession(checkpointKey, manifestDigest, sessionStartedAt)
     : undefined;
-  const responderSessionStartedFresh = savedResponderSession === undefined;
-  const responderResumeDecision = resolveResponderResumeDecision({
-    checkpoint,
-    usesPageSession,
-    savedResponderSessionOffset: savedResponderSession?.responderSessionOffset,
-    manifestRebindNeedsPriming: manifestCheckpointDecision.kind === 'rebind-and-prime',
-  });
-  if (responderResumeDecision.kind === 'reset-unmappable') {
-    // A verified manifest coordinate is not necessarily a raw responder
-    // coordinate. Once the immutable token is gone, restart instead of
-    // guessing that both coordinate spaces match.
+  const plan = resolveManifestResumePlan({ checkpoint: existingCheckpoint, proposedCheckpoint,
+    manifestDigest, prefixDigestAtOffset: manifestPrefixDigestAtOffset,
+    hasExactAssetFilter: assetUals !== undefined, usesPageSession, forceFreshSession,
+    savedResponderSessionOffset: existingSession?.responderSessionOffset, nowMs: sessionStartedAt });
+  // Apply the final binding exactly once. A proposed source never becomes an
+  // intermediate persisted checkpoint, and cannot carry another peer's token.
+  if (plan.checkpointAction === 'reset' || plan.checkpointAction === 'replace') {
     deleteSyncPageCheckpoint(checkpointStore, checkpointKey);
-    checkpoint = undefined;
   }
+  if (plan.checkpointAction === 'replace' || plan.checkpointAction === 'upgrade') {
+    const update = plan.update;
+    checkpointStore.setManifestBoundOffset(checkpointKey, update.offset, update.manifestDigest,
+      update.nowMs, update.manifestPrefixDigest);
+    if (existingCheckpoint?.manifestDigest !== update.manifestDigest) logInfo(ctx,
+      `Reusing verified durable prefix for "${contextGraphId}" through offset ${update.offset} after META generation change`);
+  }
+  const checkpoint = checkpointStore.get(checkpointKey);
+  if (!checkpoint) unfinishedSyncResponderSessions.delete(checkpointKey);
+  const savedResponderSession = plan.checkpointAction === 'reset' || plan.checkpointAction === 'replace'
+    ? undefined : existingSession;
+  const responderSessionStartedFresh = savedResponderSession === undefined;
+  const responderResumeDecision = plan.resume;
   const verifiedOffset = responderResumeDecision.verifiedOffset;
   let offset = responderResumeDecision.rawOffset;
   const responderSessionNeedsPriming = responderResumeDecision.kind === 'prime';
@@ -813,6 +756,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
   };
   let acceptedHeapBytesEstimate = 0;
   let responsePages = 0;
+  let transportInterruptions = 0;
   let admissionOutcome: SyncAdmissionTerminalOutcome | undefined;
   let yielded = false;
   // Ordinary unknown paths start conservatively; a bounded exact singleton
@@ -863,6 +807,42 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     }
     : undefined;
 
+  const retainResponderSession = () => {
+    if (!responderSession) return;
+    // Fetch owns the token's liveness, not durable progress. Keep its raw
+    // coordinate paired with the verified starting boundary until settlement
+    // commits a new boundary. Fetched progress belongs only to the result.
+    persistUnfinishedSyncResponderSession(checkpointStore, checkpointKey, {
+      ...responderSession,
+      expiresAt: responsePages > 0
+        ? Date.now() + DURABLE_DATA_SYNC_SESSION_TTL_MS : responderSession.expiresAt,
+    }, manifestDigest, manifestPrefixDigestAtOffset?.(resumedFromOffset),
+    !includeSharedMemory && phase === 'data' && manifestDigest !== undefined
+      ? rawResumedFromOffset : offset);
+  };
+
+  // The transport calls this once per physical attempt, and tells it once it
+  // writes the attempt's request to a stream to the peer: each attempt is told
+  // on its own, from that write until its send settles, and nothing is told
+  // while this node still admits, routes, dials or queues it, or after the send
+  // settled.
+  // A pooled write can run in the previous request's async context.
+  const submitted = onRequestSent && AsyncLocalStorage.bind(onRequestSent);
+  const sendTellingEachAttempt: SingleUseSyncSender = submitted
+    ? async (peerId, protocolId, data, timeoutMs, messageId, signal) => {
+      let attemptEnded: (() => void) | undefined;
+      let settled = false;
+      try {
+        return await send(peerId, protocolId, data, timeoutMs, messageId, signal, {
+          onSubmitted: () => { if (!settled) attemptEnded ??= submitted(); },
+        });
+      } finally {
+        settled = true;
+        attemptEnded?.();
+      }
+    }
+    : send;
+
   const requestPage = async (
     requestOffset: number,
     selectPageSize: () => number,
@@ -909,7 +889,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         throwIfAborted(signal);
         return request;
       },
-      send,
+      send: sendTellingEachAttempt,
       validateResponse: (responseBytes) => {
         decodedBody = decodeSyncResponse(responseBytes);
         if (decodedBody === LEGACY_SYNC_BUSY_RESPONSE) {
@@ -1005,6 +985,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         curOffset,
         () => adaptivePageSizer.current(),
         (attempt, delay, err) => {
+          if (isKnownRetryableSyncTransportInterruption(err)) transportInterruptions += 1;
           const adjustment = adaptivePageSizer.onRetryFailure(err, signal);
           const pageSizeNote = adjustment.currentPageSize < adjustment.previousPageSize
             ? `; reducing page size ${adjustment.previousPageSize}->${adjustment.currentPageSize}`
@@ -1075,22 +1056,22 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
           );
         }
         acceptedHeapBytesEstimate = nextAcceptedHeapBytesEstimate;
-        const sourceIndexes = parsed.sourceIndexes;
-        if (
-          sourceIndexes !== undefined
-          && sourceIndexes.length === parsed.quads.length
-          && sourceIndexes.every(
-            (index, position) => Number.isSafeInteger(index)
-              && index >= 0
-              && index < parsed.totalQuads
-              && (position === 0 || index > sourceIndexes[position - 1]!),
-          )
-        ) {
-          allQuadRawOffsets.push(...sourceIndexes.map((index) => curOffset + index));
-        } else if (parsed.totalQuads === parsed.quads.length) {
-          allQuadRawOffsets.push(...parsed.quads.map((_, index) => curOffset + index));
-        } else if (parsed.quads.length > 0) {
-          hasCompleteQuadRawOffsetMapping = false;
+        if (hasCompleteQuadRawOffsetMapping) {
+          const indexes = parsed.sourceIndexes;
+          const dense = parsed.totalQuads === parsed.quads.length;
+          const start = allQuadRawOffsets.length;
+          for (let i = 0; i < parsed.quads.length; i++) {
+            const index = dense ? i : indexes?.[i];
+            if (index === undefined || (!dense && indexes?.length !== parsed.quads.length)
+              || !Number.isSafeInteger(index) || index < 0 || index >= parsed.totalQuads
+              || (i > 0 && index + curOffset <= allQuadRawOffsets[start + i - 1]!)) {
+              // A later page cannot repair a missing raw coordinate.
+              hasCompleteQuadRawOffsetMapping = false;
+              allQuadRawOffsets.length = 0;
+              break;
+            }
+            allQuadRawOffsets.push(curOffset + index);
+          }
         }
       } catch (error) {
         throw toSyncPeerRespondedError(error);
@@ -1105,17 +1086,21 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       }
 
       if (parsed.totalQuads === 0) {
-        if (parsed.quads.length > 0) appendInPlace(allQuads, parsed.quads);
+        if (parsed.quads.length > 0) {
+          appendInPlace(allQuads, parsed.quads);
+          onRowsAccepted?.(parsed.quads.length);
+        }
         break;
       }
 
       appendInPlace(allQuads, parsed.quads);
       offset += parsed.totalQuads;
+      if (parsed.quads.length > 0) onRowsAccepted?.(parsed.quads.length);
       // Keep the size that actually crossed the path. The requester policy
       // probes upward only after sustained success, at most doubling each time.
       adaptivePageSizer.onPageSuccess();
 
-      if (shouldStopAfterPage?.({ resumedFromOffset, nextOffset: offset })) {
+      if (shouldStopAfterPage?.({ resumedFromOffset, nextOffset: offset, acceptedQuads: allQuads.length, acceptedHeapBytesEstimate, pageQuads: parsed.quads })) {
         yielded = true;
         break;
       }
@@ -1210,24 +1195,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         // one page with this token: keep the session so a retry can resume from
         // the last certified checkpoint. Recovery never persists a responder
         // session to resume (see the timeout branch below + Codex #1173).
-        const refreshedResponderSession = responsePages > 0
-          ? {
-              ...responderSession,
-              // The responder touches both its token and immutable row-list
-              // TTL on every successfully served page. Mirror that sliding
-              // expiry locally so a long, progressing snapshot is not forced
-              // back to offset zero merely because it crossed ten minutes.
-              expiresAt: Date.now() + DURABLE_DATA_SYNC_SESSION_TTL_MS,
-            }
-          : responderSession;
-        persistUnfinishedSyncResponderSession(
-          checkpointStore,
-          checkpointKey,
-          refreshedResponderSession,
-          manifestDigest,
-          manifestPrefixDigestAtOffset?.(resumedFromOffset),
-          offset,
-        );
+        retainResponderSession();
       }
     }
     if (
@@ -1321,6 +1289,8 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         nextOffset: offset,
         rawNextOffset: offset,
         checkpointKey,
+        // The attempts that were sent again, and this last one.
+        transportInterruptions: transportInterruptions + 1,
       });
     }
 
@@ -1333,6 +1303,22 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     }
 
     phaseTelemetry.finish('error', allQuads.length);
+    // A shared-memory phase whose transport broke off after the peer began to
+    // answer it (a page accepted here, or this peer's responder session resumed
+    // past its start) did not fail before its first page. Say so: the requester
+    // then counts a failed phase of a peer that answered, not a peer it never
+    // reached (`shared-memory-sync.ts`), and only the second may stand aside
+    // from a catch-up's empty verdict. Durable phases keep the plain transport
+    // tag, by which a sub-graph lookup asks a peer again.
+    if (includeSharedMemory && (responsePages > 0 || rawResumedFromOffset > 0) && isSyncTransportFailure(err)) {
+      throw toSyncPeerRespondedError(err);
+    }
+    // A durable phase keeps that plain tag and only notes that the responder had
+    // answered a page of it, for exact recovery to tell an interrupted transfer
+    // from a peer it never reached.
+    if (!includeSharedMemory && responsePages > 0 && isSyncTransportFailure(err)) {
+      throw toSyncFailedAfterAnswerError(err);
+    }
     throw err;
     }
   }
@@ -1356,20 +1342,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       // even without a process restart. Persistent stores additionally write
       // the token through setResponderSession(); the process-local path keeps
       // older/custom checkpoint stores correct within one daemon lifetime.
-      const refreshedResponderSession = responsePages > 0
-        ? {
-            ...responderSession,
-            expiresAt: Date.now() + DURABLE_DATA_SYNC_SESSION_TTL_MS,
-          }
-        : responderSession;
-      persistUnfinishedSyncResponderSession(
-        checkpointStore,
-        checkpointKey,
-        refreshedResponderSession,
-        manifestDigest,
-        manifestPrefixDigestAtOffset?.(resumedFromOffset),
-        offset,
-      );
+      retainResponderSession();
     } else {
       forgetUnfinishedSyncResponderSession(checkpointStore, checkpointKey);
     }
@@ -1394,9 +1367,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
 
   return {
     quads: allQuads,
-    ...(hasCompleteQuadRawOffsetMapping
-      ? { quadRawOffsets: allQuadRawOffsets }
-      : {}),
+    ...(hasCompleteQuadRawOffsetMapping ? { quadRawOffsets: allQuadRawOffsets } : {}),
     bytesReceived,
     decodedBytesReceived,
     resumedFromOffset,
@@ -1406,6 +1377,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     nextOffset: offset,
     rawNextOffset: offset,
     checkpointKey,
+    ...(transportInterruptions > 0 ? { transportInterruptions } : {}),
     ...sharedMemoryCompletionFields(
       admissionOutcome ?? (yielded ? 'incomplete' : 'completed'),
     ),

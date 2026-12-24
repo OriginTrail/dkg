@@ -18,7 +18,9 @@
  *  - one fetch tries at most `maxPeers` connected, network-admitted peers
  *    (known Cores first) inside one shared wall-clock budget;
  *  - a cooldown after every fetch that reached a peer, longer after one that
- *    obtained data than after one that failed;
+ *    completed (or found everything it was asked for), or after a second
+ *    partial fetch in a row, than after one that failed, obtained nothing, or
+ *    first left a wanted owner or wallet unresolved;
  *  - a graph whose curator a complete Core phonebook did not contain stops
  *    asking for hours (live `agents` gossip still delivers later profiles);
  *    an empty or near-empty "complete" answer does not count as one;
@@ -46,6 +48,12 @@ export type AgentsPhonebookFetchTrigger = 'subscribe' | 'vm-reconcile' | 'share-
 
 export type AgentsPhonebookAccessPolicy = 'public' | 'not-public' | 'unknown';
 
+/**
+ * What a wallet's entry must give a caller that waits for the phonebook: `key`,
+ * a usable encryption key for a private share; `peer`, a peer to route to.
+ */
+export type AgentsPhonebookWalletNeed = 'key' | 'peer';
+
 export interface OnDemandAgentsPhonebookPolicyOptions extends AutomaticSystemContextGraphSyncOptions {
   /** `DKGAgentConfig.onDemandAgentsPhonebook`. */
   onDemandConfigValue?: boolean;
@@ -71,15 +79,24 @@ export function resolveOnDemandAgentsPhonebookFetch(
 }
 
 /**
- * Minimum spacing between fetches that obtained data. A full fetch is one
- * durable sync of the whole `agents` graph (~75k triples, ~24 s from one Core
- * on Base mainnet in September 2026). Profiles are re-published every 20
- * minutes and arrive over live `agents` gossip while the node is online, so a
- * phonebook fetched less than 30 minutes ago is not meaningfully stale; this
- * caps the worst case at two full fetches per hour per node.
+ * Minimum spacing after a fetch that completed, that found every owner and
+ * wallet it was asked for, or that was the second partial one in a row. A
+ * full fetch is one durable sync of the whole `agents` graph (~75k triples,
+ * ~24 s from one Core on Base mainnet in September 2026). Profiles are
+ * re-published every 20 minutes and arrive over live `agents` gossip while the
+ * node is online, so a phonebook fetched less than 30 minutes ago is not
+ * meaningfully stale; this caps the worst case at two full fetches per hour
+ * per node, after the first partial one.
  */
 export const AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS = 30 * 60_000;
-/** Spacing after a fetch that reached peers but obtained nothing. */
+/**
+ * Spacing after a fetch that reached peers but obtained nothing, or only part
+ * of a phonebook that left a wanted owner or wallet unresolved: overloaded
+ * Cores answer in part, and the share that asked for its graph's owner cannot
+ * wait half an hour for the next try. Only the first partial fetch in a row
+ * is spaced this way: partial answers that repeat come from Cores that stay
+ * overloaded, and each full fetch adds to their load.
+ */
 export const AGENTS_PHONEBOOK_FETCH_FAILURE_COOLDOWN_MS = 10 * 60_000;
 /** Wall-clock budget one fetch shares across every peer it tries. */
 export const AGENTS_PHONEBOOK_FETCH_BUDGET_MS = 120_000;
@@ -105,6 +122,14 @@ export const AGENTS_PHONEBOOK_CURATOR_MISS_SUPPRESSION_MS = 6 * 60 * 60_000;
 export const AGENTS_PHONEBOOK_MIN_NETWORK_TRIPLES = 1_000;
 /** Re-check cadence while wanted graphs wait for a first usable peer. */
 export const AGENTS_PHONEBOOK_NO_PEER_RETRY_MS = 30_000;
+/**
+ * Pause before a peer is asked again when this node's own sync scheduler
+ * turned the request away (every slot busy, for example with a subscribe's
+ * catch-up). The peer was not asked, so its answer is still to come.
+ */
+export const AGENTS_PHONEBOOK_LOCAL_DEFERRAL_RETRY_MS = 1_000;
+/** Times one fetch asks again after such a refusal before it waits for the re-check. */
+export const AGENTS_PHONEBOOK_LOCAL_DEFERRAL_MAX_RETRIES = 30;
 /** No-peer re-checks one wait may use before waiting for the next trigger. */
 export const AGENTS_PHONEBOOK_NO_PEER_MAX_RETRIES = 20;
 /** Reuse window for an on-chain access-policy answer. */
@@ -132,6 +157,8 @@ export interface AgentsPhonebookPeerSyncResult {
   readonly insertedTriples: number;
   /** Every requested graph reached a verified terminal state. */
   readonly complete: boolean;
+  /** This node's sync scheduler turned the request away before it reached the peer. */
+  readonly deferred?: boolean;
 }
 
 export interface OnDemandAgentsPhonebookDeps {
@@ -144,7 +171,12 @@ export interface OnDemandAgentsPhonebookDeps {
   remoteCuratorWallet(contextGraphId: string): string | null;
   /** The graph is still an active subscription (or hosting obligation). */
   isActiveSubscription(contextGraphId: string): boolean;
-  /** The local phonebook maps the wallet to at least one peer. */
+  /**
+   * The local phonebook maps the wallet to at least one current peer: a
+   * connected one, or one whose `dkg:lastSeen` is within the staleness bound and
+   * to which a connection did not fail lately. A wallet listed only with others
+   * is not resolved.
+   */
   phonebookHasWallet(wallet: string, signal: AbortSignal): Promise<boolean>;
   /**
    * The local store holds a usable authenticated encryption key for the
@@ -179,6 +211,8 @@ export interface OnDemandAgentsPhonebookOptions {
   minNetworkTriples?: number;
   noPeerRetryMs?: number;
   noPeerMaxRetries?: number;
+  localDeferralRetryMs?: number;
+  localDeferralMaxRetries?: number;
   policyVerdictTtlMs?: number;
   maxStateEntries?: number;
 }
@@ -232,6 +266,8 @@ export class OnDemandAgentsPhonebookFetcher {
   readonly #minNetworkTriples: number;
   readonly #noPeerRetryMs: number;
   readonly #noPeerMaxRetries: number;
+  readonly #localDeferralRetryMs: number;
+  readonly #localDeferralMaxRetries: number;
   readonly #policyVerdictTtlMs: number;
   readonly #maxStateEntries: number;
 
@@ -239,13 +275,17 @@ export class OnDemandAgentsPhonebookFetcher {
   #lifetime = new AbortController();
   #inFlight: Promise<void> | undefined;
   #nextEligibleAt = 0;
+  /** Partial fetches in a row; any other outcome resets it. */
+  #partialsInRow = 0;
   /** Graph -> first trigger that wanted it; drained by the next fetch. */
   readonly #wants = new Map<string, AgentsPhonebookFetchTrigger>();
-  /** Lower-cased wallets a waiting share needs; drained by the next fetch. */
-  readonly #wantedWallets = new Set<string>();
+  /** Lower-cased wallets a waiting caller needs; drained by the next fetch. */
+  readonly #wantedWallets = new Map<string, Set<AgentsPhonebookWalletNeed>>();
   readonly #evaluating = new Set<string>();
   readonly #evaluations = new Set<Promise<void>>();
   readonly #curatorMissUntil = new Map<string, number>();
+  /** The same for a wallet a caller wants a peer of. */
+  readonly #walletPeerMissUntil = new Map<string, number>();
   readonly #policyVerdicts = new Map<string, { publicPolicy: boolean; expiresAt: number }>();
   #recheckTimer: ReturnType<typeof setTimeout> | undefined;
   #rechecks = 0;
@@ -263,6 +303,9 @@ export class OnDemandAgentsPhonebookFetcher {
     this.#minNetworkTriples = options.minNetworkTriples ?? AGENTS_PHONEBOOK_MIN_NETWORK_TRIPLES;
     this.#noPeerRetryMs = options.noPeerRetryMs ?? AGENTS_PHONEBOOK_NO_PEER_RETRY_MS;
     this.#noPeerMaxRetries = options.noPeerMaxRetries ?? AGENTS_PHONEBOOK_NO_PEER_MAX_RETRIES;
+    this.#localDeferralRetryMs = options.localDeferralRetryMs ?? AGENTS_PHONEBOOK_LOCAL_DEFERRAL_RETRY_MS;
+    this.#localDeferralMaxRetries = options.localDeferralMaxRetries
+      ?? AGENTS_PHONEBOOK_LOCAL_DEFERRAL_MAX_RETRIES;
     this.#policyVerdictTtlMs = options.policyVerdictTtlMs ?? AGENTS_PHONEBOOK_POLICY_VERDICT_TTL_MS;
     this.#maxStateEntries = options.maxStateEntries ?? AGENTS_PHONEBOOK_STATE_MAX_ENTRIES;
   }
@@ -311,34 +354,32 @@ export class OnDemandAgentsPhonebookFetcher {
    * fetches nothing and only reports, so the cost stays within the existing
    * cooldowns. The share is judged on the keys it then finds, never on this
    * answer alone. Never throws; aborting `signal` stops the wait, not a fetch
-   * other callers share.
+   * other callers share. With `need` at `peer` the same holds for a current peer
+   * of each wallet, and a complete Core phonebook that gave none stops the wallet
+   * from asking for {@link AGENTS_PHONEBOOK_CURATOR_MISS_SUPPRESSION_MS}.
    */
   async ensureWallets(
     wallets: readonly string[],
     signal?: AbortSignal,
+    need: AgentsPhonebookWalletNeed = 'key',
   ): Promise<ReadonlySet<string>> {
     const wanted = [...new Set(wallets.map((wallet) => wallet.toLowerCase()))];
     const known = new Set<string>();
     const refresh = async (): Promise<void> => {
       for (const wallet of wanted) {
         if (known.has(wallet)) continue;
-        const present = await this.#deps
-          .recipientKeyKnown(wallet, signal ?? this.#lifetime.signal)
-          .catch(() => false);
-        if (present) known.add(wallet);
+        if (await this.#walletResolved(wallet, need, signal ?? this.#lifetime.signal)) known.add(wallet);
       }
     };
     try {
       await refresh();
       if (known.size === wanted.length || this.#closed || !this.#deps.isEnabled()) return known;
+      const now = this.#now();
       for (const wallet of wanted) {
-        if (known.has(wallet)) continue;
-        this.#wantedWallets.add(wallet);
-        while (this.#wantedWallets.size > this.#maxStateEntries) {
-          const oldest = this.#wantedWallets.values().next().value;
-          if (oldest === undefined) break;
-          this.#wantedWallets.delete(oldest);
-        }
+        if (known.has(wallet) || (need === 'peer' && (this.#walletPeerMissUntil.get(wallet) ?? 0) > now)) continue;
+        const needs = this.#wantedWallets.get(wallet) ?? new Set<AgentsPhonebookWalletNeed>();
+        needs.add(need);
+        setBounded(this.#wantedWallets, wallet, needs, this.#maxStateEntries);
       }
       this.#maybeStart();
       const inFlight = this.#inFlight;
@@ -463,6 +504,7 @@ export class OnDemandAgentsPhonebookFetcher {
     let fetchedTriples = 0;
     let insertedTriples = 0;
     let answeredEmpty = false;
+    let deferredLocally = false;
     // A known Core's complete answer that carried a real phonebook. Only this
     // ends the walk early or suppresses a graph whose owner it lacks.
     let networkPhonebook = false;
@@ -482,10 +524,15 @@ export class OnDemandAgentsPhonebookFetcher {
         attemptedPeers += 1;
         const role = core ? 'core' : 'peer';
         try {
-          const result = await this.#deps.syncAgentsFromPeer(peerId, {
-            signal: budget.signal,
-            totalTimeoutMs: remainingMs,
-          });
+          const result = await this.#syncAgentsFrom(peerId, budget.signal, startedAt);
+          if (result === 'deferred') {
+            // The peer was never asked: this node's own sync slots stayed busy.
+            // No answer, so no cooldown; the re-check below asks again.
+            attemptedPeers -= 1;
+            deferredLocally = true;
+            peerSummaries.push(`${shortPeerId(peerId)}:${role}:deferred`);
+            break;
+          }
           fetchedTriples += result.fetchedTriples;
           insertedTriples += result.insertedTriples;
           if (result.fetchedTriples === 0) answeredEmpty = true;
@@ -507,7 +554,7 @@ export class OnDemandAgentsPhonebookFetcher {
         if (networkPhonebook || budget.signal.aborted) break;
         if (
           (await this.#unresolvedWants(budget.signal)).length === 0
-          && (await this.#unresolvedWallets(budget.signal)).length === 0
+          && (await this.#unresolvedWallets(budget.signal)).size === 0
         ) break;
       }
     } finally {
@@ -523,7 +570,8 @@ export class OnDemandAgentsPhonebookFetcher {
       this.#wantedWallets.clear();
       this.#recordMetrics(trigger, 'no-peers', false, this.#now() - startedAt);
       this.#deps.logDebug(
-        `On-demand agents phonebook fetch deferred: no usable connected peer `
+        `On-demand agents phonebook fetch deferred: `
+          + `${deferredLocally ? "this node's sync slots stayed busy" : 'no usable connected peer'} `
           + `(trigger=${trigger} candidates=${candidates.length} wanted=${this.#wants.size})`,
       );
       this.#scheduleRecheck();
@@ -533,7 +581,7 @@ export class OnDemandAgentsPhonebookFetcher {
     // Graphs that asked while this fetch ran are served by the same phonebook.
     const wanted = [...this.#wants.keys()];
     this.#wants.clear();
-    const wantedWallets = [...this.#wantedWallets];
+    const wantedWallets = new Map(this.#wantedWallets);
     this.#wantedWallets.clear();
     const unresolved = new Set(await this.#unresolvedWantsOf(wanted, lifetime));
     const unresolvedWallets = await this.#unresolvedWalletsOf(wantedWallets, lifetime);
@@ -545,12 +593,11 @@ export class OnDemandAgentsPhonebookFetcher {
     // `empty`: peers answered but served no rows (a just-started or lean Core);
     // like `failed`, it keeps the short cooldown so another peer is asked soon.
     const outcome: FetchOutcome = networkPhonebook
-      || (fetchedTriples > 0 && unresolved.size === 0 && unresolvedWallets.length === 0)
+      || (fetchedTriples > 0 && unresolved.size === 0 && unresolvedWallets.size === 0)
       ? 'complete'
       : fetchedTriples > 0 ? 'partial' : answeredEmpty ? 'empty' : 'failed';
-    this.#nextEligibleAt = now + (outcome === 'failed' || outcome === 'empty'
-      ? this.#failureCooldownMs
-      : this.#cooldownMs);
+    this.#partialsInRow = outcome === 'partial' ? this.#partialsInRow + 1 : 0;
+    this.#nextEligibleAt = now + (outcome === 'complete' || this.#partialsInRow > 1 ? this.#cooldownMs : this.#failureCooldownMs);
     if (networkPhonebook) {
       for (const contextGraphId of unresolved) {
         setBounded(
@@ -559,6 +606,10 @@ export class OnDemandAgentsPhonebookFetcher {
           now + this.#curatorMissSuppressionMs,
           this.#maxStateEntries,
         );
+      }
+      for (const [wallet, needs] of unresolvedWallets) {
+        if (!needs.has('peer')) continue;
+        setBounded(this.#walletPeerMissUntil, wallet, now + this.#curatorMissSuppressionMs, this.#maxStateEntries);
       }
     }
     const durationMs = now - startedAt;
@@ -571,27 +622,54 @@ export class OnDemandAgentsPhonebookFetcher {
         + `durationMs=${durationMs} `
         + `curatorResolved=${resolved.length}/${wanted.length} outcome=${outcome} `
         + `nextFetchInMs=${this.#nextEligibleAt - now}`
-        + (wantedWallets.length > 0
-          ? ` recipientsResolved=${wantedWallets.length - unresolvedWallets.length}/${wantedWallets.length}`
+        + (wantedWallets.size > 0
+          ? ` recipientsResolved=${wantedWallets.size - unresolvedWallets.size}/${wantedWallets.size}`
           : ''),
     );
     if (resolved.length > 0) this.#deps.onCuratorsResolved(resolved);
   }
 
-  async #unresolvedWallets(signal: AbortSignal): Promise<string[]> {
-    return this.#unresolvedWalletsOf([...this.#wantedWallets], signal);
+  /**
+   * The peer's answer. While this node's own sync scheduler turns the request
+   * away, the peer is asked again after a short pause, within the budget.
+   */
+  async #syncAgentsFrom(
+    peerId: string,
+    signal: AbortSignal,
+    startedAt: number,
+  ): Promise<AgentsPhonebookPeerSyncResult | 'deferred'> {
+    for (let retries = 0; ; retries += 1) {
+      const totalTimeoutMs = startedAt + this.#budgetMs - this.#now();
+      if (totalTimeoutMs <= 0) return 'deferred';
+      const result = await this.#deps.syncAgentsFromPeer(peerId, { signal, totalTimeoutMs });
+      if (result.deferred !== true) return result;
+      if (retries >= this.#localDeferralMaxRetries || signal.aborted) return 'deferred';
+      await waitUnlessAborted(new Promise<void>((resolve) => {
+        setTimeout(resolve, this.#localDeferralRetryMs).unref?.();
+      }), signal);
+    }
+  }
+
+  async #unresolvedWallets(signal: AbortSignal): Promise<ReadonlyMap<string, ReadonlySet<AgentsPhonebookWalletNeed>>> {
+    return this.#unresolvedWalletsOf(this.#wantedWallets, signal);
   }
 
   async #unresolvedWalletsOf(
-    wallets: readonly string[],
+    wallets: ReadonlyMap<string, ReadonlySet<AgentsPhonebookWalletNeed>>,
     signal: AbortSignal,
-  ): Promise<string[]> {
-    const unresolved: string[] = [];
-    for (const wallet of wallets) {
-      const known = await this.#deps.recipientKeyKnown(wallet, signal).catch(() => false);
-      if (!known) unresolved.push(wallet);
+  ): Promise<ReadonlyMap<string, ReadonlySet<AgentsPhonebookWalletNeed>>> {
+    const unresolved = new Map<string, Set<AgentsPhonebookWalletNeed>>();
+    for (const [wallet, needs] of wallets) {
+      const missing = new Set<AgentsPhonebookWalletNeed>();
+      for (const need of needs) if (!await this.#walletResolved(wallet, need, signal)) missing.add(need);
+      if (missing.size > 0) unresolved.set(wallet, missing);
     }
     return unresolved;
+  }
+
+  #walletResolved(wallet: string, need: AgentsPhonebookWalletNeed, signal: AbortSignal): Promise<boolean> {
+    const read = need === 'key' ? this.#deps.recipientKeyKnown(wallet, signal) : this.#deps.phonebookHasWallet(wallet, signal);
+    return read.catch(() => false);
   }
 
   async #unresolvedWants(signal: AbortSignal): Promise<string[]> {

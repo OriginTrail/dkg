@@ -1,3 +1,4 @@
+import { preparedCacheFailureCause, createPreparedContentCache, resolvePreparedContentCacheConfig, type PreparedContentCacheConfig } from './prepared-content-cache.js';
 import {
   createOperationContext,
   DEFAULT_MAX_READ_BYTES,
@@ -55,6 +56,9 @@ import {
 } from '../priority-admission-queue.js';
 import { resolveSyncResponderRequestProfile } from './page-framing-policy.js';
 import { createBoundedExactAssetExportCache, type ExactAssetExportLease, type ExactAssetExportCache } from './exact-asset-export-cache.js';
+import { createResponderDurableMetaPlanMemo } from './durable-meta-plan.js';
+import { createSyncResponderCooling } from './serve-cooling.js';
+import { raceAgainstAbort, throwIfAborted } from './responder-row-page.js';
 import { encodeResolvedExactSyncResponse } from '../wire-compression.js';
 
 const MAX_SYNC_SESSION_TOKENS = 256;
@@ -107,6 +111,8 @@ interface RegisterSyncHandlerParams {
   sharedMemoryTtlMs: number;
   store: TripleStore;
   publicSnapshotStore?: WorkspacePublicSnapshotStore;
+  preparedContentCache?: PreparedContentCacheConfig;
+  dataDir?: string;
   peerId: string;
   parseSyncRequest: (data: Uint8Array) => SyncRequestEnvelope;
   authorizeSyncRequest: (
@@ -129,6 +135,8 @@ interface RegisterSyncHandlerParams {
    * caller reads `process.env` fresh per call, keeping the switch runtime-hot.
    */
   shouldWithholdDurableMeta?: (contextGraphId: string) => boolean;
+  /** Awaited before the first page of a durable `_meta` snapshot is read (a Core refreshes a hosted graph's definition). Must not throw. */
+  beforeServingDurableMeta?: (contextGraphId: string, signal?: AbortSignal) => Promise<void>;
   /**
    * Return `true` while `contextGraphId` must not be served in any phase yet
    * (production: `ontology` until the startup metadata relocation finishes).
@@ -294,7 +302,7 @@ function createSyncResponderLimiter() {
       activePeerPlanes.size < SYNC_RESPONDER_GLOBAL_CONCURRENCY
       && !activePeerPlanes.has(peerPlaneKey(entry.payload.peerId, entry.payload.plane))
     ),
-    onStart: (entry) => {
+    claim: (entry) => {
       const { peerId, plane } = entry.payload;
       const planeKey = peerPlaneKey(peerId, plane);
       activePeerPlanes.add(planeKey);
@@ -415,27 +423,7 @@ function createSyncResponderLimiter() {
   };
 }
 
-function asAbortError(reason: unknown): Error {
-  return reason instanceof Error ? reason : new Error(String(reason ?? 'aborted'));
-}
-
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) throw asAbortError(signal.reason);
-}
-
-function raceAgainstAbort<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (!signal) return work;
-  throwIfAborted(signal);
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(asAbortError(signal.reason));
-    signal.addEventListener('abort', onAbort, { once: true });
-    work.then(resolve, reject).finally(() => {
-      signal.removeEventListener('abort', onAbort);
-    });
-  });
-}
-
-export function registerSyncHandler(params: RegisterSyncHandlerParams): void {
+export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeAndDrain(): Promise<void> } {
   const {
     register,
     protocolSync,
@@ -475,6 +463,9 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): void {
     SYNC_RESPONDER_SHARED_MEMORY_SNAPSHOT_LIMIT,
     { phase: 'shared_memory', budget: responderSnapshotBudget },
   );
+  const durableMetaPlanMemo = createResponderDurableMetaPlanMemo(
+    DURABLE_DATA_SYNC_SESSION_TTL_MS, SYNC_RESPONDER_DURABLE_META_SNAPSHOT_LIMIT, responderSnapshotBudget,
+  );
   const freshSwmDataGraphPlanMemo = createResponderFreshSwmDataGraphPlanMemo(
     DURABLE_DATA_SYNC_SESSION_TTL_MS,
     SYNC_RESPONDER_SHARED_MEMORY_SNAPSHOT_LIMIT,
@@ -496,7 +487,14 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): void {
     SYNC_RESPONDER_DURABLE_DATA_SNAPSHOT_LIMIT,
     responderSnapshotBudget,
   );
-  const exactAssetExportCache = createBoundedExactAssetExportCache({ store, budget: responderSnapshotBudget });
+  const preparedOptions = resolvePreparedContentCacheConfig(params.preparedContentCache, params.dataDir);
+  let cacheWarned = false;
+  const preparedContentCache = preparedOptions ? createPreparedContentCache(preparedOptions, (error, operation) => {
+    if (cacheWarned) return;
+    cacheWarned = true;
+    params.logWarn(createOperationContext('sync'), `Prepared content cache ${operation} failed (${preparedCacheFailureCause(error)}); using verified export`);
+  }) : undefined;
+  const exactAssetExportCache = createBoundedExactAssetExportCache({ store, budget: responderSnapshotBudget, preparedContentCache });
   const swmDataExactGraphPlanMemo = createResponderExactGraphPagePlanMemo(
     DURABLE_DATA_SYNC_SESSION_TTL_MS,
     SYNC_RESPONDER_SHARED_MEMORY_SNAPSHOT_LIMIT,
@@ -505,6 +503,10 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): void {
   const subGraphRegistrationMemo = createResponderSubGraphRegistrationMemo(store);
   const swmAdmissionMemo = createResponderSwmAdmissionMemo(store);
   const limiter = createSyncResponderLimiter();
+  const cooling = createSyncResponderCooling({
+    busyError: (message) => new SyncResponderBusyError(message),
+    logWarn: (message) => logWarn(createOperationContext('sync'), message),
+  });
   // Preserve the original one-admission auth+serve path unless an operator
   // actually configures a non-zero priority. An empty/all-zero map is a true
   // compatibility no-op for responder scheduling.
@@ -714,7 +716,9 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): void {
       return { kind: 'authorized', authDurationMs };
     };
 
-    const serveAuthorizedStage = async (authDurationMs: number): Promise<Uint8Array> => {
+    const serveAuthorizedStage = async (
+      authDurationMs: number, reportDetachedFailure?: (error: unknown) => void,
+    ): Promise<Uint8Array> => {
       throwIfAborted(signal);
 
       if (store.queryCancellation === 'pre-dispatch' && !warnedPreDispatchCancellation) {
@@ -849,6 +853,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): void {
             `Sync responder withholding durable meta for "${contextGraphId}" (serve-skip policy)`,
           );
         } else {
+          if (offset === 0 && assetUals === undefined) await params.beforeServingDurableMeta?.(contextGraphId, signal);
           const queryStartedAt = Date.now();
           const session = prepareResponderSession(
             'Durable meta',
@@ -874,6 +879,8 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): void {
             rowListCacheKey: session?.rowListCacheKey,
             refreshRowList: session?.refreshRowList,
             refreshGeneration: session?.refreshGeneration,
+            metaPlanMemo: durableMetaPlanMemo,
+            onSessionPlanFailure: reportDetachedFailure,
             assetUals,
             maxResponseBytes: pageFraming.maxPageBytes,
             // NON-NEGOTIATED legacy requesters (no wire `pageMode`) must fail
@@ -975,6 +982,11 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): void {
     };
 
     const plane: SyncResponderPlane = isWorkspace ? 'shared-memory' : 'durable';
+    const serveCooled = (authDurationMs: number) => cooling.run({
+      contextGraphId, plane, phase,
+      selection: assetUals !== undefined ? `exact:${assetSelectionKey}` : sinceBatchId == null ? 'full' : 'delta',
+      stage: offset > 0 && request.syncSessionId ? 'continuation' : 'start',
+    }, (reportDetachedFailure) => serveAuthorizedStage(authDurationMs, reportDetachedFailure));
     const preAuthorizationScheduling: SyncResponderScheduling = {
       plane,
       lane: 'pre_authorization',
@@ -998,7 +1010,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): void {
                 priority,
                 priorityClass: syncPriorityClass(priority),
               },
-              work: () => serveAuthorizedStage(prepared.authDurationMs),
+              work: () => serveCooled(prepared.authDurationMs),
             };
           },
         ).then((result) => {
@@ -1014,7 +1026,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): void {
             const prepared = await prepareResponderStage();
             return prepared.kind === 'respond'
               ? prepared.bytes
-              : serveAuthorizedStage(prepared.authDurationMs);
+              : serveCooled(prepared.authDurationMs);
           },
         );
 
@@ -1088,4 +1100,5 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): void {
       throw preLimiterErr;
     }
   }));
+  return { closeAndDrain: () => preparedContentCache?.closeAndDrain() ?? Promise.resolve() };
 }

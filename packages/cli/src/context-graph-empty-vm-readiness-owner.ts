@@ -7,9 +7,9 @@ import { withContextGraphReadinessMutationLock, type ContextGraphSubscriptionSta
 import { reduceContextGraphPlaneEvidence, type ContextGraphReadinessPatch } from './context-graph-readiness-policy.js';
 
 type FencedProof<T> =
-  | { readonly proven: false; readonly retryable?: boolean }
+  | { readonly proven: false; readonly retry: 'soon' | 'later' | 'never'; readonly stage?: string }
   | { readonly proven: true; readonly value: T };
-const UNPROVEN = { proven: false } as const;
+const UNPROVEN = { proven: false, retry: 'later' } as const;
 
 /** A finalized zero-VM proof grants durable readiness only, never SWM. */
 export function classifyEmptyPrivateVmReadiness(
@@ -61,7 +61,8 @@ export async function withProvenEmptyPrivateVmReadiness<T>(input: {
         if (!completion.proven) {
           return {
             proven: false as const,
-            ...(completion.retryable === undefined ? {} : { retryable: completion.retryable }),
+            retry: completion.retry,
+            ...(completion.stage === undefined ? {} : { stage: completion.stage }),
           };
         }
         // A backend may ignore its abort signal and invoke this much later.

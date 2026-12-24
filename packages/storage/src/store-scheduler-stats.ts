@@ -1,0 +1,168 @@
+import {
+  backpressureRegistry,
+  getMetrics,
+  SCHEDULER_QUEUE_WAIT_BUCKET_UPPER_MS as STORE_QUEUE_WAIT_BUCKET_UPPER_MS,
+  type SchedulerIntervalStats,
+  type SchedulerLaneWait as StoreSchedulerLaneWait,
+  type SchedulerRejectionTotal as StoreSchedulerRejectionTotal,
+  type SchedulerIntervalStatsReport as StoreSchedulerStatsReport,
+} from '@origintrail-official/dkg-core';
+
+/**
+ * In-process figures a store scheduler keeps beside its OTel metrics. OTel is
+ * opt-in and write-only, so the periodic admission log line reads these
+ * instead: the longest queue wait of each lane over the interval, how many
+ * waits fell in each fixed bucket (enough to estimate a P95 within about 10 %),
+ * and the cumulative rejections by lane, operation family and reason.
+ *
+ * One `StoreSchedulerStats` belongs to one scheduler instance and is keyed by
+ * lane name, so a further scheduler (the queue control path) brings its own
+ * and registers it under its own id.
+ */
+
+const MAX_FAMILIES = 64;
+const OTHER_FAMILY = 'other';
+
+/** Bounded metric label for a scheduler operation (the caller's `source`). */
+export function metricOperation(operation: string): string {
+  const trimmed = operation.trim();
+  if (!trimmed) return 'unknown';
+  return trimmed.replace(/[^\w:./-]/g, '_').slice(0, 80) || 'unknown';
+}
+
+/**
+ * Coarse grouping of an operation label: its first two dot-separated segments
+ * (`publisher.asyncLift.claimCandidates` -> `publisher.asyncLift`). Never throws.
+ */
+export function storeOperationFamily(operation: string): string {
+  return metricOperation(String(operation ?? '')).split('.', 2).join('.');
+}
+
+/** Compatibility name for the canonical interval histogram schema in core. */
+export { STORE_QUEUE_WAIT_BUCKET_UPPER_MS };
+
+/** Index of the bucket a wait falls in: the first whose upper bound it does not exceed, else the overflow bucket. */
+function queueWaitBucketIndex(waitMs: number): number {
+  let low = 0;
+  let high = STORE_QUEUE_WAIT_BUCKET_UPPER_MS.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (waitMs <= STORE_QUEUE_WAIT_BUCKET_UPPER_MS[mid]) high = mid;
+    else low = mid + 1;
+  }
+  return low;
+}
+
+/**
+ * Estimate a percentile (`0 < percentile <= 1`, default P95) of queue waits from
+ * bucket counts. It is the upper bound of the bucket holding that rank, so the
+ * true value is at most this and can be up to one bucket width lower. It is 0
+ * when no wait was counted, and `overflowMs` (the interval max, else Infinity)
+ * when the rank falls in the overflow bucket.
+ */
+export function estimateQueueWaitPercentileMs(buckets: readonly number[], percentile = 0.95, overflowMs = Infinity): number {
+  const total = buckets.reduce((sum, count) => sum + count, 0);
+  if (total <= 0) return 0;
+  const rank = Math.max(1, Math.ceil(total * Math.min(1, percentile)));
+  let seen = 0;
+  for (let i = 0; i < buckets.length; i++) {
+    seen += buckets[i];
+    if (seen >= rank) return STORE_QUEUE_WAIT_BUCKET_UPPER_MS[i] ?? overflowMs;
+  }
+  return overflowMs;
+}
+
+/** Existing storage names alias the canonical interval boundary in core. */
+export type { StoreSchedulerLaneWait, StoreSchedulerRejectionTotal, StoreSchedulerStatsReport };
+
+const emptyLaneWaits = () => ({ maxMs: 0, buckets: Array.from({ length: STORE_QUEUE_WAIT_BUCKET_UPPER_MS.length + 1 }, () => 0) });
+
+export class StoreSchedulerStats implements SchedulerIntervalStats {
+  private readonly laneWaits = new Map<string, ReturnType<typeof emptyLaneWaits>>();
+  private readonly rejections = new Map<string, StoreSchedulerRejectionTotal>();
+  private readonly families = new Set<string>();
+
+  /** `lanes` are reported in this order, with 0 when no wait ended in the interval. */
+  constructor(lanes: readonly string[]) {
+    for (const lane of lanes) this.laneWaits.set(lane, emptyLaneWaits());
+  }
+
+  /**
+   * A queue wait ended: the entry started, timed out or was cancelled while queued. Work that starts at
+   * once counts too, as a wait of about 0 ms.
+   */
+  recordQueueWait(lane: string, waitMs: number): void {
+    if (!Number.isFinite(waitMs)) return;
+    let waits = this.laneWaits.get(lane);
+    if (!waits) this.laneWaits.set(lane, (waits = emptyLaneWaits()));
+    waits.maxMs = Math.max(waits.maxMs, waitMs);
+    waits.buckets[queueWaitBucketIndex(waitMs)] += 1;
+  }
+
+  /**
+   * Count one rejection, and the time it queued (omitted when it never queued,
+   * so a full queue does not count as a zero-length wait).
+   * Returns the bounded family it was counted under: the first
+   * `MAX_FAMILIES` distinct families keep their name, later ones count as `other`.
+   */
+  recordRejection(lane: string, operation: string, reason: string, waitMs?: number): string {
+    let family = storeOperationFamily(operation);
+    if (!this.families.has(family)) {
+      if (this.families.size >= MAX_FAMILIES) family = OTHER_FAMILY;
+      else this.families.add(family);
+    }
+    const key = `${lane}\u0000${family}\u0000${reason}`;
+    const total = this.rejections.get(key);
+    if (total) total.count += 1;
+    else this.rejections.set(key, { lane, family, reason, count: 1 });
+    if (waitMs !== undefined) this.recordQueueWait(lane, waitMs);
+    return family;
+  }
+
+  /** Longest queue wait and per-bucket wait counts per lane since the previous call; starts a new interval. */
+  takeIntervalQueueWaits(): StoreSchedulerLaneWait[] {
+    const taken = [...this.laneWaits].map(([lane, { maxMs, buckets }]) => ({
+      lane,
+      maxQueueWaitMs: maxMs,
+      queueWaitCount: buckets.reduce((sum, count) => sum + count, 0),
+      queueWaitBuckets: buckets,
+    }));
+    for (const lane of this.laneWaits.keys()) this.laneWaits.set(lane, emptyLaneWaits());
+    return taken;
+  }
+
+  /** Rejections since the scheduler was built, ordered by lane, family and reason. */
+  rejectionTotals(): StoreSchedulerRejectionTotal[] {
+    return [...this.rejections.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([, total]) => ({ ...total }));
+  }
+}
+
+export interface StoreSchedulerStatsSource {
+  /** The scheduler's backpressure id (`store` for the shared scheduler). */
+  readonly backpressureId: string;
+  readonly stats: StoreSchedulerStats;
+}
+
+/** Storage owns both the bounded family and the metric emitted for its rejection. */
+export class StoreSchedulerObserver extends StoreSchedulerStats {
+  override recordRejection(lane: string, operation: string, reason: string, waitMs?: number): string {
+    const family = super.recordRejection(lane, operation, reason, waitMs);
+    getMetrics().storeSchedulerRejectionsTotal.add(1, { priority: lane, reason, operation_family: family });
+    return family;
+  }
+}
+
+/** Compatibility entry point; both diagnostics now share the canonical registration. */
+export function registerStoreSchedulerStats(source: StoreSchedulerStatsSource): () => void {
+  return backpressureRegistry.register(source);
+}
+
+/**
+ * One report per registered scheduler, ordered by id. Taking a report ends the
+ * interval of its queue waits (the max and the bucket counts), so call it from one place only (the periodic line).
+ */
+export function takeStoreSchedulerStatsReports(): StoreSchedulerStatsReport[] {
+  return backpressureRegistry.takeIntervalStatsReports();
+}

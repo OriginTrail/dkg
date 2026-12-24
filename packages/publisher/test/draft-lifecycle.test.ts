@@ -790,6 +790,7 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(resolverCalls).toBe(1);
     expect(result.gossipPayload).toEqual({
       message: expect.any(Uint8Array),
+      scope: { kind: 'known', subGraphName: null },
       fanout: {
         kind: 'captured',
         snapshot: {
@@ -1806,6 +1807,59 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(await readShareOperationId()).toBeTruthy();
   });
 
+  it.each([
+    ['missing',   'match',     'inconclusive'],
+    ['unbound',   'match',     'inconclusive'],
+    ['different', 'match',     'conflicting'],
+    ['multiple',  'match',     'conflicting'],
+    ['malformed', 'match',     'corrupt'],
+    ['match',     'missing',   'inconclusive'],
+    ['match',     'different', 'conflicting'],
+    ['match',     'malformed', 'corrupt'],
+    ['different', 'malformed', 'corrupt'],
+  ] as const)('reports claim id=%s and intent=%s before any external effect', async (id, intent, outcome) => {
+    await publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
+    await publisher.assertionWrite(CG_ID, ASSERTION_NAME, AGENT, TRIPLES);
+    const finalized = await finalizeAssertion();
+    const query = store.query.bind(store);
+    const confirm = vi.fn(async () => ({ applied: true }));
+    const reads: string[] = [];
+    store.query = async (sparql, options) => {
+      const column = sparql.includes('SELECT ?id WHERE') && sparql.includes(SHARE_OPERATION_ID_PREDICATE) ? 'id'
+        : sparql.includes('SELECT ?intent WHERE') && sparql.includes(PROMOTE_OPERATION_INTENT_PREDICATE) ? 'intent'
+        : undefined;
+      if (!column) return query(sparql, options);
+      reads.push(column);
+      const state = column === 'id' ? id : intent;
+      if (state === 'match') return query(sparql, options);
+      const other = { [column]: '"private-other-value"' };
+      const bindings = state === 'missing' ? [] : state === 'unbound' ? [{}]
+        : state === 'multiple' ? [other, { [column]: '"second"' }]
+        : state === 'malformed' ? [{ [column]: 'private-bad-literal' }] : [other];
+      return { type: 'bindings', bindings };
+    };
+    try {
+      const error = await publisher.assertionPromote(CG_ID, ASSERTION_NAME, AGENT, {
+        publisherPeerId: PEER, confirmBeforeCommit: confirm,
+      }).then(() => undefined, cause => cause);
+      expect(error).toMatchObject({
+        code: id === 'malformed' ? 'KA_SHARE_OPERATION_ID_CORRUPT'
+          : intent === 'malformed' ? 'KA_PROMOTE_OPERATION_INTENT_CORRUPT' : 'KA_SHARE_OPERATION_ID_CONFLICT',
+        readback: { outcome, id, intent },
+      });
+      expect(error.message).not.toContain('private-');
+      expect(error.message).not.toContain(ASSERTION_NAME);
+    } finally {
+      store.query = query;
+    }
+    expect(reads.sort()).toEqual(['id', 'intent']);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(Boolean(await readShareOperationId())).toBe(outcome === 'corrupt');
+    expect(await hasPromoteOperationIntent()).toBe(outcome === 'corrupt');
+    expect(await store.query(`ASK { GRAPH <${finalized.sharedGraphUri}> { ?s ?p ?o } }`))
+      .toEqual({ type: 'boolean', value: false });
+  });
+
   it('allows at most one cross-instance promote claim to reach confirmation', async () => {
     await publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
     await publisher.assertionWrite(CG_ID, ASSERTION_NAME, AGENT, TRIPLES);
@@ -1834,12 +1888,12 @@ describe('Working Memory Assertion Lifecycle', () => {
     const bothClaimsInserted = new Promise<void>((resolve) => {
       releaseClaims = resolve;
     });
-    const shareOperationIdPredicateToken = `<${SHARE_OPERATION_ID_PREDICATE}>`;
     store.query = async (sparql) => {
       const result = await query(sparql);
       if (
-        sparql.includes('SELECT ?shareOperationId')
-        && sparql.split(/\s+/u).some((token) => token === shareOperationIdPredicateToken)
+        sparql.includes('CONSTRUCT { ?s ?p ?o }')
+        && sparql.includes('VALUES ?s')
+        && sparql.includes(assertionLifecycleUri(CG_ID, AGENT, ASSERTION_NAME))
       ) {
         initialClaimReads += 1;
         if (initialClaimReads === 2) releaseInitialReads();
@@ -1936,7 +1990,7 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(await publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, AGENT)).toBe(true);
   });
 
-  it('fails closed when a legacy durable operation ID has no immutable intent', async () => {
+  it.each(['ordinary', 'durable'])('fails closed when a legacy durable operation ID has no immutable intent (%s)', async path => {
     await publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
     await publisher.assertionWrite(CG_ID, ASSERTION_NAME, AGENT, TRIPLES);
     await finalizeAssertion();
@@ -1956,14 +2010,16 @@ describe('Working Memory Assertion Lifecycle', () => {
       subject: lifecycle,
       predicate: PROMOTE_OPERATION_INTENT_PREDICATE,
     });
+    await publisher.markSwmShareComplete(CG_ID, ASSERTION_NAME, AGENT);
     await expect(
-      publisher.assertionPromote(CG_ID, ASSERTION_NAME, AGENT, { publisherPeerId: PEER }),
-    ).rejects.toMatchObject({ code: 'KA_PROMOTE_OPERATION_INTENT_MISSING' });
+      path === 'ordinary' ? publisher.assertionPromote(CG_ID, ASSERTION_NAME, AGENT, { publisherPeerId: PEER })
+        : publisher.prepareAssertionPromoteRecovery(CG_ID, ASSERTION_NAME, AGENT, { publisherPeerId: PEER }, false),
+    ).rejects.toMatchObject({ code: path === 'ordinary' ? 'KA_PROMOTE_OPERATION_INTENT_MISSING' : 'KA_PROMOTE_RECOVERY_BINDING_CONFLICT' });
     expect(await readShareOperationId()).toBeTruthy();
     expect(await publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, AGENT)).toBe(false);
   });
 
-  it('clears a stale completion marker before rejecting corrupt recovery intent', async () => {
+  it.each(['ordinary', 'durable'])('clears a stale completion marker before rejecting corrupt recovery intent (%s)', async path => {
     await publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
     await publisher.assertionWrite(CG_ID, ASSERTION_NAME, AGENT, TRIPLES);
     await finalizeAssertion();
@@ -1993,7 +2049,8 @@ describe('Working Memory Assertion Lifecycle', () => {
     }]);
 
     await expect(
-      publisher.assertionPromote(CG_ID, ASSERTION_NAME, AGENT, { publisherPeerId: PEER }),
+      path === 'ordinary' ? publisher.assertionPromote(CG_ID, ASSERTION_NAME, AGENT, { publisherPeerId: PEER })
+        : publisher.prepareAssertionPromoteRecovery(CG_ID, ASSERTION_NAME, AGENT, { publisherPeerId: PEER }, false),
     ).rejects.toMatchObject({ code: 'KA_PROMOTE_OPERATION_INTENT_CORRUPT' });
     expect(await publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, AGENT)).toBe(false);
   });

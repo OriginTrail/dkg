@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
+import { workspaceCatalog } from './ci-execution-graph.mjs';
 import {
   CI_LANES,
   EVM_SCOPES,
@@ -43,12 +44,14 @@ test('parses NUL-delimited git name-status output without shell-splitting file n
 });
 
 test('non-PR events run every lane while full-PR overrides preserve the Solidity gate', () => {
-  // Every trigger the planning workflows declare other than pull_request,
-  // the nightly schedule included: these full runs are the post-merge net.
+  // Every trigger the planning workflows declare other than pull_request.
+  // The nightly dispatcher enters through workflow_dispatch; keep checking
+  // legacy schedule events too while the default branch is being promoted.
   const triggers = new Set(['ci.yml', 'evm-integration.yml'].flatMap((name) => Object.keys(
     parse(fs.readFileSync(path.join(REPO_ROOT, '.github/workflows', name), 'utf8')).on,
   )));
-  assert.ok(triggers.has('schedule'), 'ci.yml runs nightly');
+  assert.ok(triggers.has('workflow_dispatch'), 'ci.yml accepts the nightly dispatcher');
+  triggers.add('schedule');
   triggers.delete('pull_request');
   for (const eventName of triggers) {
     const plan = planCi({ eventName });
@@ -187,12 +190,25 @@ test('documentation-only PRs select no test lane or shared build', () => {
   const plan = pullRequestPlan([
     change('CHANGELOG.md'),
     change('docs/ci/overview.md'),
+    change('examples/README.md'),
     change('packages/agent/README.md'),
   ]);
   assert.equal(plan.mode, 'docs-only');
   assert.equal(needsSharedBuild(plan), false);
   assert.deepEqual(selectedLanes(plan), []);
   assert.deepEqual(plan.evmScopes, []);
+});
+
+test('workspace documentation is relative to the owning workspace', () => {
+  for (const [workspace, lane] of [['packages/okf', 'kosava_supporting'], ['examples/demo', 'kosava_supporting']]) {
+    for (const doc of ['README.md', 'CHANGELOG.md', 'CONTRIBUTING.mdx', 'LICENSE', 'docs/setup.md']) {
+      const file = `${workspace}/${doc}`;
+      assert.equal(pullRequestPlan([change(file)]).mode, 'docs-only', file);
+    }
+    const script = pullRequestPlan([change(`${workspace}/docs/check.sh`)]);
+    assert.equal(script.mode, 'delta');
+    assert.ok(script.lanes[lane]);
+  }
 });
 
 test('markdown test fixtures are code inputs, not documentation-only changes', () => {
@@ -205,9 +221,6 @@ test('code and config files under documentation trees fail closed', () => {
   for (const filePath of ['docs/tool.mjs', 'docs/archive/input.json']) {
     assert.equal(pullRequestPlan([change(filePath)]).fullCi, true, filePath);
   }
-  const demoScript = pullRequestPlan([change('demo/docs/check.sh')]);
-  assert.equal(demoScript.mode, 'delta');
-  assert.ok(demoScript.lanes.kosava_supporting);
   assert.equal(pullRequestPlan([change('docs/diagram.png')]).mode, 'docs-only');
 });
 
@@ -225,6 +238,10 @@ test('leaf and shared package snapshots include conservative downstream consumer
   const networkSim = pullRequestPlan([change('packages/network-sim/src/index.ts')]);
   assert.deepEqual(selectedLanes(networkSim), ['kosava_supporting']);
   assert.deepEqual(networkSim.evmScopes, []);
+
+  const marketplace = pullRequestPlan([change('packages/marketplace/src/buyer.ts')]);
+  assert.deepEqual(selectedLanes(marketplace), ['bura_cli', 'kosava_supporting', 'kosava_hardhat_plugins']);
+  assert.deepEqual(marketplace.evmScopes, []);
 
   const localLlm = pullRequestPlan([change('packages/local-llm/src/runtime.ts')]);
   assert.deepEqual(selectedLanes(localLlm), [
@@ -347,19 +364,27 @@ test('ordinary network-sim changes remain a narrow delta after the trust hardeni
   assert.deepEqual(plan.evmScopes, []);
 });
 
-test('every tested workspace is represented by the routing manifest', () => {
-  const manifests = [
-    ...fs.readdirSync(path.join(REPO_ROOT, 'packages'), { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => `packages/${entry.name}`),
-    'demo',
-  ];
+test('Kafka source edits select the supporting test lane and shared build', () => {
+  const plan = pullRequestPlan([change('packages/kafka-source/src/kafka.mjs')]);
+  assert.equal(plan.mode, 'delta');
+  assert.deepEqual(selectedLanes(plan), ['kosava_supporting']);
+  assert.equal(needsSharedBuild(plan), true);
+  assert.deepEqual(plan.evmScopes, []);
+});
 
-  const testedWorkspaces = manifests.filter((workspace) => {
-    const manifestPath = path.join(REPO_ROOT, workspace, 'package.json');
-    if (!fs.existsSync(manifestPath)) return false;
-    return Boolean(JSON.parse(fs.readFileSync(manifestPath, 'utf8')).scripts?.test);
-  });
+test('both runnable examples select the demo test lane', () => {
+  for (const file of ['examples/demo/epcis-bike/run.mjs', 'examples/demo/kafka-streams/run.mjs']) {
+    const plan = pullRequestPlan([change(file)]);
+    assert.equal(plan.mode, 'delta', file);
+    assert.deepEqual(selectedLanes(plan), ['kosava_supporting'], file);
+  }
+});
+
+test('every tested workspace is represented by the routing manifest', () => {
+  // Devnets and nested CLI fixtures run through their parent suites.
+  const testedWorkspaces = [...workspaceCatalog().manifests]
+    .filter(([workspace, manifest]) => /^(?:packages|examples)\/[^/]+$/.test(workspace) && manifest.scripts?.test)
+    .map(([workspace]) => workspace);
 
   assert.deepEqual(
     testedWorkspaces.filter((workspace) => !WORKSPACE_RULES[workspace]),

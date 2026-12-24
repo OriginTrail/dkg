@@ -1,9 +1,18 @@
 import {
+  finalizedPublishOptionsPayload,
+  normalizeContextGraphId,
+  outcomeUnknownMessage,
+  type KnowledgeAssetFinalizedPublishOptions,
+  type ConvictionCostCovered,
+} from './knowledge-asset-publish.js';
+import { NODE_STATUS_POLL_MS } from './lib/nodeStatusPolicy.js';
+import { randomUUID } from './lib/randomUUID.js';
+import { executeQuery, invalidateQueryCache, fetchContextGraphs } from './query-api.js';
+export * from './query-api.js';
+import {
   BASE,
   authHeaders,
   HttpError,
-  LONG_MUTATION_TIMEOUT_MS,
-  OutcomeUnknownError,
   fetchWithTimeout,
   get,
   getWithTimeout,
@@ -13,13 +22,6 @@ import {
   del,
   requestLongMutation,
 } from './http.js';
-import type { GetView } from '@origintrail-official/dkg-core';
-import { classifySparqlOperation } from '@origintrail-official/dkg-core/dist/sparql-operation.js';
-import type {
-  PublicQueryQuad,
-  PublicQueryResponse,
-  PublicQueryResult,
-} from '@origintrail-official/dkg-core/query-result';
 import type { QueryCatalogReadResponse } from '@origintrail-official/dkg-core/query-catalog';
 
 // Re-export the shared transport so existing `../api.js` consumers of these
@@ -27,23 +29,21 @@ import type { QueryCatalogReadResponse } from '@origintrail-official/dkg-core/qu
 export { authHeaders, HttpError, OutcomeUnknownError } from './http.js';
 export * from './pca-api.js';
 export * from './identity-wallet-api.js';
+export {
+  knowledgeAssetPublish,
+  knowledgeAssetPublishWithSeal,
+  publishAssertionsToVm,
+  outcomeUnknownPublishNote,
+  partialPublishWarning,
+  PARTIAL_PUBLISH_STATUS_SUFFIX,
+  type BatchPublishResult,
+  type ConvictionCostCovered,
+  type KnowledgeAssetFinalizedPublishOptions,
+  type KnowledgeAssetPublishResult,
+  type PublishResult,
+} from './knowledge-asset-publish.js';
 
-const CONTEXT_GRAPH_URI_PREFIX = 'did:dkg:context-graph:';
 const CONTEXT_GRAPH_LOAD_TIMEOUT_MS = 60000;
-
-/** Message for a long Knowledge Asset mutation whose response never arrived. */
-function outcomeUnknownMessage(action: string): string {
-  return `${action} got no response within ${LONG_MUTATION_TIMEOUT_MS / 60_000} minutes. ` +
-    'The outcome is unknown: the node keeps working after the page stops waiting, so it may still complete. ' +
-    "Check the Knowledge Asset's history before retrying.";
-}
-
-function normalizeContextGraphId(contextGraphIdOrUri: string): string {
-  const trimmed = contextGraphIdOrUri.trim();
-  return trimmed.startsWith(CONTEXT_GRAPH_URI_PREFIX)
-    ? trimmed.slice(CONTEXT_GRAPH_URI_PREFIX.length)
-    : trimmed;
-}
 
 function assertExclusiveAuthorFields(args: {
   authorAgentAddress?: string;
@@ -98,7 +98,110 @@ export class LocalAgentApiError extends Error {
 }
 
 // --- Status ---
-export const fetchStatus = () => get<any>('/api/status');
+/** The fields of `/api/status` the UI reads. Every field is optional: older nodes omit some. */
+export interface NodeStatus {
+  name?: string;
+  peerId?: string;
+  nodeRole?: string;
+  networkId?: string | number;
+  networkName?: string;
+  storeBackend?: string;
+  /** Unique remote peers; older nodes report `peerCount` instead. */
+  connectedPeers?: number;
+  peerCount?: number;
+  /** libp2p connections: one peer can hold both a direct and a relayed link. */
+  connections?: { direct?: number; relayed?: number };
+  uptimeMs?: number;
+  blockExplorerUrl?: string | null;
+  hasIdentity?: boolean;
+  identityId?: string;
+}
+
+export const fetchStatus = () => getWithTimeout<NodeStatus>('/api/status', NODE_STATUS_POLL_MS);
+
+// --- DKG-native semantic runtime ---
+export interface SemanticToolResolution {
+  toolIri: string;
+  operation: string | null;
+  semanticVersion: string | null;
+  witInterface: string | null;
+  requested: true;
+  offered: boolean;
+  policyAllowed: boolean;
+  locallyInstalled: boolean;
+  locallyEnabled: boolean;
+  adapterVersion: string | null;
+  adapterHash: string | null;
+  effective: boolean;
+  unavailableReason: string | null;
+}
+
+export interface SemanticProgramResolution {
+  contextGraphId: string;
+  programIri: string;
+  programLayer: SemanticMemoryLayer;
+  executingNode: string;
+  selectedPolicy: { iri: string; version: string; hash: string };
+  requiredTools: SemanticToolResolution[];
+  previousExecutions: string[];
+  executable: boolean;
+}
+
+export type SemanticMemoryLayer = 'wm' | 'swm' | 'vm';
+
+export interface SemanticInvocationResult {
+  invocationId: string;
+  executionIri: string;
+  executionLayer: SemanticMemoryLayer;
+  executionUal?: string;
+  persisted: true;
+}
+
+export interface SemanticProgramForkResult {
+  programIri: string;
+  programLayer: SemanticMemoryLayer;
+  programUal?: string;
+  authorAgentAddress: string;
+  derivedFrom: string;
+  persisted: true;
+}
+
+export const resolveSemanticProgram = (
+  contextGraphId: string,
+  programIri: string,
+  programLayer: SemanticMemoryLayer,
+) => {
+  const query = new URLSearchParams({ contextGraphId, programIri, programLayer });
+  return get<SemanticProgramResolution>(`/api/semantic-runtime/resolve?${query}`);
+};
+
+export const invokeSemanticProgram = (
+  contextGraphId: string,
+  programIri: string,
+  invocationId: string,
+  programLayer: SemanticMemoryLayer,
+  executionLayer: SemanticMemoryLayer,
+) => post<SemanticInvocationResult>('/api/programs/execute', {
+  contextGraphId,
+  programIri,
+  invocationId,
+  programLayer,
+  executionLayer,
+});
+
+export const forkSemanticProgram = (
+  contextGraphId: string,
+  sourceProgramIri: string,
+  newProgramIri: string,
+  sourceLayer: SemanticMemoryLayer,
+  targetLayer: SemanticMemoryLayer,
+) => post<SemanticProgramForkResult>('/api/semantic-runtime/programs/fork', {
+  contextGraphId,
+  sourceProgramIri,
+  newProgramIri,
+  sourceLayer,
+  targetLayer,
+});
 
 // --- LLM Settings ---
 export interface LlmSettingsResponse {
@@ -166,7 +269,7 @@ export const fetchOperation = (id: string) =>
   get<{ operation: any; logs: any[]; phases: any[] }>(`/api/operations/${id}`);
 export const fetchErrorHotspots = (periodMs?: number) => {
   const qs = periodMs ? `?periodMs=${periodMs}` : '';
-  return get<{ hotspots: Array<{ phase: string; error_count: number; last_error: string | null; last_occurred: number | null }> }>(`/api/error-hotspots${qs}`);
+  return get<{ hotspots: Array<{ phase: string; operation_name: string; error_count: number; last_error: string | null; last_occurred: number | null }> }>(`/api/error-hotspots${qs}`);
 };
 export const fetchFailedOperations = (params: { phase?: string; operationName?: string; periodMs?: number; q?: string; limit?: number } = {}) => {
   const qs = new URLSearchParams();
@@ -286,16 +389,6 @@ export const fetchNodeLog = (params: { lines?: number; q?: string } = {}) => {
   return get<{ lines: string[]; totalSize: number }>(`/api/node-log${q ? '?' + q : ''}`);
 };
 
-// --- Context graphs (V10) — legacy daemon paths keep working server-side redirects.
-export async function fetchContextGraphs(): Promise<{ contextGraphs: any[] }> {
-  const data = await getWithTimeout<{ contextGraphs?: any[] }>(
-    '/api/context-graph/list',
-    CONTEXT_GRAPH_LOAD_TIMEOUT_MS,
-  );
-  const list = data.contextGraphs ?? [];
-  return { contextGraphs: list.filter((p: any) => !p.isSystem) };
-}
-
 // --- Agent Identity ---
 export interface AgentIdentity {
   agentAddress: string;
@@ -306,7 +399,7 @@ export interface AgentIdentity {
   nodeIdentityId: string;
 }
 
-export const fetchCurrentAgent = () => get<AgentIdentity>('/api/agent/identity');
+export { fetchCurrentAgent } from './agent-identity-api.js';
 
 export async function createContextGraph(
   id: string,
@@ -342,7 +435,9 @@ export async function createContextGraph(
       const errBody = await res.json().catch(() => ({}));
       throw new Error((errBody as { error?: string })?.error ?? `HTTP ${res.status}`);
     }
-    return res.json() as Promise<{ created: string; uri: string; registered?: boolean; onChainId?: string; registerError?: string }>;
+    const result = await res.json() as { created: string; uri: string; registered?: boolean; onChainId?: string; registerError?: string };
+    invalidateQueryCache(id);
+    return result;
   } catch (err: any) {
     if (err.name === 'AbortError') {
       throw new Error('Creating project is taking longer than expected — it may still complete in the background. Refresh the page in a moment.');
@@ -470,7 +565,7 @@ export const submitJoinRequest = (
   }>(
     `/api/context-graph/${encodeURIComponent(contextGraphId)}/request-join`,
     req,
-  );
+  ).then(result => { invalidateQueryCache(contextGraphId); return result; });
 
 export const listJoinRequests = (contextGraphId: string) =>
   get<{ contextGraphId: string; requests: PendingJoinRequest[] }>(`/api/context-graph/${encodeURIComponent(contextGraphId)}/join-requests`);
@@ -605,112 +700,6 @@ export async function importFile(
   );
 }
 
-// --- Query ---
-
-// In-flight POST /api/query dedup. Coalesces concurrent identical
-// requests so React strict-mode double-mounts and sibling views asking
-// the same SPARQL against the same CG share one underlying fetch.
-//
-// Scope is *strictly inflight*: the entry is deleted as soon as the
-// promise settles (success OR failure), so the next call always issues
-// a fresh request. No caching, no staleness window — this is purely
-// concurrent-coalescing, drop-in safe for every existing caller.
-//
-// Motivation: opening a project on the dashboard fires `useMemoryEntities`
-// from two mounted instances (Dashboard card + ProjectView), giving 6
-// identical `/api/query` POSTs for the WM/SWM/VM fan-out against a
-// multi-GB Oxigraph store. Each duplicate adds seconds of wall time on
-// large stores. Inflight dedup collapses the dupes to one.
-export type QueryExecutionResult = PublicQueryResult;
-export type QueryExecutionResponse = PublicQueryResponse;
-
-export function normalizeQueryExecutionResponse(
-  response: unknown,
-  sparql: string,
-): QueryExecutionResponse {
-  const envelope = response && typeof response === 'object' && !Array.isArray(response)
-    ? response as Record<string, unknown>
-    : {};
-  const candidate = envelope.result ?? envelope.results;
-  const raw = candidate && typeof candidate === 'object' && !Array.isArray(candidate)
-    ? candidate as Record<string, unknown>
-    : {};
-
-  if (raw.type === 'boolean' && typeof raw.value === 'boolean') {
-    return { result: { type: 'boolean', value: raw.value } };
-  }
-  if (raw.type === 'quads' && Array.isArray(raw.quads)) {
-    return { result: { type: 'quads', quads: raw.quads as PublicQueryQuad[] } };
-  }
-  if (raw.type === 'bindings' && Array.isArray(raw.bindings)) {
-    return { result: { type: 'bindings', bindings: raw.bindings as Array<Record<string, unknown>> } };
-  }
-
-  const operation = classifySparqlOperation(sparql);
-  const bindings = Array.isArray(raw.bindings)
-    ? raw.bindings as Array<Record<string, unknown>>
-    : [];
-  if (operation.kind === 'read' && operation.form === 'ASK') {
-    const term = bindings[0]?.result;
-    const value = term && typeof term === 'object' && !Array.isArray(term)
-      ? (term as { value?: unknown }).value
-      : term;
-    return { result: { type: 'boolean', value: String(value).toLowerCase() === 'true' } };
-  }
-  if (operation.kind === 'read' && (operation.form === 'CONSTRUCT' || operation.form === 'DESCRIBE')) {
-    return {
-      result: {
-        type: 'quads',
-        quads: Array.isArray(raw.quads) ? raw.quads as PublicQueryQuad[] : [],
-      },
-    };
-  }
-  return { result: { type: 'bindings', bindings } };
-}
-
-const inflightQuery = new Map<string, Promise<QueryExecutionResponse>>();
-
-export function postQueryDeduped(body: Record<string, unknown>): Promise<QueryExecutionResponse> {
-  const key = JSON.stringify(body);
-  const existing = inflightQuery.get(key);
-  if (existing) return existing;
-  const promise = (async () => {
-    const res = await fetch(`${BASE}/api/query`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: key,
-    });
-    if (!res.ok) {
-      const errBody = await res.json().catch(() => ({}));
-      const msg = (errBody as { error?: string })?.error ?? `HTTP ${res.status}`;
-      throw new HttpError(res.status, msg, errBody);
-    }
-    return normalizeQueryExecutionResponse(await res.json(), String(body.sparql ?? ''));
-  })().finally(() => {
-    inflightQuery.delete(key);
-  });
-  inflightQuery.set(key, promise);
-  return promise;
-}
-
-export type QueryExecutionView = GetView;
-
-export interface QueryExecutionOptions {
-  contextGraphId?: string;
-  subGraphName?: string;
-  includeSharedMemory?: boolean;
-  graphSuffix?: '_shared_memory';
-  view?: QueryExecutionView;
-  /** Include assertion partitions for callers whose query constrains them. */
-  includeContextGraphPartitions?: boolean;
-}
-
-export const executeQuery = (
-  sparql: string,
-  options: QueryExecutionOptions = {},
-) =>
-  postQueryDeduped({ sparql, ...options });
-
 /**
  * Map of assertion name → deterministic Option-1 UAL (`dkg:reservedUal`,
  * `did:dkg:evm:<chainId>/<author>/<number>`). Stamped on the lifecycle URN at
@@ -781,58 +770,6 @@ export interface PreSignedAuthorAttestationPayload {
   address: string;
   signature: { r: string; vs: string };
 }
-
-/**
- * VM-publish controls for the finalized-assertion publish path. Mirrors
- * `KnowledgeAssetFinalizedPublishOptions` in `packages/cli/src/api-client.ts`.
- * Browser callers must pass large node identity ids as decimal strings rather
- * than JavaScript numbers, which can lose uint64 precision before serialization.
- */
-export interface KnowledgeAssetFinalizedPublishOptions {
-  /**
-   * SDK-friendly spelling for the finalized publish cleanup flag. The
-   * knowledge-assets daemon route forwards `clearSharedMemoryAfter` to
-   * `publishFromFinalizedAssertion`, so the client translates before POST.
-   */
-  clearAfter?: boolean;
-  publishEpochs?: number;
-  publisherNodeIdentityIdOverride?: string;
-}
-
-const FINALIZED_PUBLISH_OPTION_KEYS = new Set([
-  'clearAfter',
-  'publishEpochs',
-  'publisherNodeIdentityIdOverride',
-]);
-
-const publisherNodeIdentityOverridePayload = (value: unknown): string => {
-  if (typeof value === 'string' && /^\d+$/.test(value)) return value;
-  throw new Error('publisherNodeIdentityIdOverride must be passed as a decimal string');
-}
-
-/** Translate {@link KnowledgeAssetFinalizedPublishOptions} into the daemon body. */
-const finalizedPublishOptionsPayload = (
-  options?: KnowledgeAssetFinalizedPublishOptions,
-  allowedExtraKeys: readonly string[] = [],
-): Record<string, unknown> | undefined => {
-  if (!options) return undefined;
-  const unsupportedKeys = Object.keys(options).filter(
-    (key) => !FINALIZED_PUBLISH_OPTION_KEYS.has(key) && !allowedExtraKeys.includes(key),
-  );
-  if (unsupportedKeys.length > 0) {
-    throw new Error(`Unsupported finalized publish option(s): ${unsupportedKeys.join(', ')}`);
-  }
-  const payload: Record<string, unknown> = {};
-  if (options.clearAfter !== undefined) payload.clearSharedMemoryAfter = options.clearAfter;
-  if (options.publishEpochs !== undefined) payload.publishEpochs = options.publishEpochs;
-  const publisherNodeIdentityIdOverride =
-    (options as Record<string, unknown>).publisherNodeIdentityIdOverride;
-  if (publisherNodeIdentityIdOverride !== undefined) {
-    payload.publisherNodeIdentityIdOverride =
-      publisherNodeIdentityOverridePayload(publisherNodeIdentityIdOverride);
-  }
-  return Object.keys(payload).length > 0 ? payload : undefined;
-};
 
 const createAlsoPublishVmPayload = (value: unknown): boolean | Record<string, unknown> => {
   if (typeof value === 'boolean') return value;
@@ -995,12 +932,12 @@ export interface AtomicShareResult {
 function normalizeAtomicShareOptions(raw: AtomicShareOptions): AtomicShareOptions {
   const opts = raw as LegacyAtomicShareOptions;
   if (Array.isArray(opts.entities)) {
-    throw Object.assign(new Error('Knowledge Assets are shared atomically; root-entity selection is not supported'), {
+    throw Object.assign(new Error('A Knowledge Asset is shared whole, so you can’t share only some of its entities.'), {
       code: 'KA_ATOMIC_SHARE_REQUIRED',
     });
   }
   if (opts.entities !== undefined && opts.entities !== 'all') {
-    throw Object.assign(new Error('Knowledge Assets are shared atomically; omit entities to share the complete asset'), {
+    throw Object.assign(new Error('A Knowledge Asset is shared whole. Clear the entity selection to share it.'), {
       code: 'KA_ATOMIC_SHARE_REQUIRED',
     });
   }
@@ -1042,169 +979,6 @@ export const knowledgeAssetShare = (
   );
 };
 
-/** Publish to VM — mint or update on chain (git push origin main). */
-export type KnowledgeAssetPublishResult = Record<string, unknown> & { contextGraphError?: string };
-
-export const knowledgeAssetPublish = (
-  contextGraphId: string,
-  name: string,
-  opts: { subGraphName?: string } & KnowledgeAssetFinalizedPublishOptions = {},
-) => {
-  const publishOptions = finalizedPublishOptionsPayload(opts, ['subGraphName']);
-  return postLongMutation<KnowledgeAssetPublishResult>(
-    `/api/knowledge-assets/${encodeURIComponent(name)}/vm/publish`,
-    {
-      contextGraphId: normalizeContextGraphId(contextGraphId),
-      ...(opts.subGraphName ? { subGraphName: opts.subGraphName } : {}),
-      ...(publishOptions ? { options: publishOptions } : {}),
-    },
-    outcomeUnknownMessage(`Publishing "${name}"`),
-  );
-};
-
-/**
- * Publish a named, already-sealed SWM Knowledge Asset to VM.
- *
- * A daemon HTTP-207 partial publish (KA minted on-chain but the context-graph
- * binding failed) comes back as `res.ok`, so it is NOT thrown — the body
- * carries `contextGraphError`. Callers MUST check that field and surface a
- * partial/warning state rather than treating it as a clean success.
- *
- * The historical function name is retained for UI source compatibility. It no
- * longer finalizes or mutates SWM: legacy root-scoped SWM assets are read-only,
- * and a publish precondition is surfaced to the caller without retrying.
- */
-/** @deprecated Use `knowledgeAssetPublish`; retained only as an external source alias. */
-export const knowledgeAssetPublishWithSeal = knowledgeAssetPublish;
-
-/**
- * Aggregate result of a batch SWM→VM publish. Shared so every batch-publish CTA reports
- * the partial/sample/error accounting identically (no per-component drift).
- */
-export interface BatchPublishResult {
-  published: number;
-  total: number;
-  partial: number;       // how many minted on-chain but failed the CG binding (207)
-  partialError?: string; // a sample contextGraphError detail (the first 207's reason)
-  // Every per-KA failure (not just the last), so callers can report the count + the
-  // name/reason of each — `failures.length` is the failed count.
-  failures: Array<{ name: string; subGraph?: string; error: string }>;
-  // Publishes that got no response before the client deadline: the node may still
-  // mint them, so they are neither published nor failed. Absent when there are none.
-  outcomeUnknown?: Array<{ name: string; subGraph?: string; error: string }>;
-  sample: PublishResult | null; // a representative confirmed result for the headline
-  // B8 (#1365 round-3) — the CONFIRMED discount aggregated across the batch, NOT a
-  // property of the headline `sample` (which is picked for cleanliness, not discount).
-  // baseCost/discountedCost are SUMMED over every item that drew on a PCA, so the badge
-  // derives the blended % + the TRUE total saved; absent when no item drew one (→ badge
-  // hidden, #9). accountId/epoch name the first drawing item (single-PCA is the norm).
-  convictionCostCovered?: ConvictionCostCovered;
-}
-
-/**
- * Publish each named SWM assertion to Verifiable Memory through
- * `knowledgeAssetPublish` (direct publish + 207 partial handling), aggregating
- * into ONE `BatchPublishResult`. The canonical batch-publish loop reused by every CTA
- * (MemoryLayerView / entities / layer-widgets) so the partial-detail, sample, and per-KA
- * error accounting cannot drift between them. Per-KA failures are collected into
- * the `failures[]` array (never thrown); the caller renders the aggregate.
- */
-export async function publishAssertionsToVm(
-  contextGraphId: string,
-  items: Array<{ name: string; subGraph?: string }>,
-): Promise<BatchPublishResult> {
-  let published = 0;
-  let partial = 0;
-  let firstPartialError: string | undefined;
-  const failures: BatchPublishResult['failures'] = [];
-  const outcomeUnknown: NonNullable<BatchPublishResult['outcomeUnknown']> = [];
-  let sample: PublishResult | null = null;
-  // B8 (#1365 round-3) — aggregate the CONFIRMED discount across the BATCH (the headline
-  // `sample` is picked for cleanliness, not discount, so a mixed batch could hide a real
-  // draw if the badge read it off `sample`). Sum baseCost/discountedCost over every item
-  // that drew on a PCA → blended % + true total saved; the first drawing item names the
-  // account/epoch.
-  let aggBase = 0n;
-  let aggDiscounted = 0n;
-  let aggDrawnEpoch = 0n;
-  let aggDrawnTopUp = 0n;
-  let firstCovered: ConvictionCostCovered | undefined;
-  let sameCoveredAccount = true;
-  let sameCoveredEpoch = true;
-  for (const a of items) {
-    try {
-      const res = await knowledgeAssetPublish(
-        contextGraphId,
-        a.name,
-        a.subGraph ? { subGraphName: a.subGraph } : {},
-      );
-      published += 1;
-      // PR #972 — a 207 partial: minted on-chain but the CG binding failed.
-      if (res.contextGraphError) {
-        partial += 1;
-        if (firstPartialError === undefined) firstPartialError = res.contextGraphError;
-      }
-      const pr = res as unknown as PublishResult;
-      // Prefer a fully-clean sample (confirmed + txHash + no binding error) for the
-      // headline; fall back to the first result otherwise.
-      if (!sample || (pr.status === 'confirmed' && !!pr.txHash && !pr.contextGraphError)) sample = pr;
-      const cc = pr.convictionCostCovered;
-      if (cc) {
-        try {
-          aggBase += BigInt(cc.baseCost);
-          aggDiscounted += BigInt(cc.discountedCost);
-          aggDrawnEpoch += BigInt(cc.drawnFromEpoch);
-          aggDrawnTopUp += BigInt(cc.drawnFromTopUp);
-          if (!firstCovered) {
-            firstCovered = cc;
-          } else {
-            if (cc.accountId !== firstCovered.accountId) sameCoveredAccount = false;
-            if (cc.epoch !== firstCovered.epoch) sameCoveredEpoch = false;
-          }
-        } catch {
-          // skip an un-parseable per-item event; never let it break the batch accounting.
-        }
-      }
-    } catch (err: unknown) {
-      const message = (err as { message?: string })?.message ?? 'publish failed';
-      const entry = { name: a.name, ...(a.subGraph ? { subGraph: a.subGraph } : {}), error: message };
-      if (err instanceof OutcomeUnknownError) outcomeUnknown.push(entry);
-      else failures.push(entry);
-    }
-  }
-  const convictionCostCovered: ConvictionCostCovered | undefined = firstCovered
-    ? {
-        ...(sameCoveredAccount && firstCovered.accountId ? { accountId: firstCovered.accountId } : {}),
-        ...(sameCoveredEpoch && firstCovered.epoch != null ? { epoch: firstCovered.epoch } : {}),
-        baseCost: aggBase.toString(),
-        discountedCost: aggDiscounted.toString(),
-        drawnFromEpoch: aggDrawnEpoch.toString(),
-        drawnFromTopUp: aggDrawnTopUp.toString(),
-      }
-    : undefined;
-  return {
-    published,
-    total: items.length,
-    partial,
-    partialError: firstPartialError,
-    failures,
-    ...(outcomeUnknown.length > 0 ? { outcomeUnknown } : {}),
-    sample,
-    convictionCostCovered,
-  };
-}
-
-/**
- * One-line note for a batch's publishes whose outcome is unknown (see
- * {@link BatchPublishResult.outcomeUnknown}); `undefined` when there are none.
- */
-export function outcomeUnknownPublishNote(result: Pick<BatchPublishResult, 'outcomeUnknown'>): string | undefined {
-  const count = result.outcomeUnknown?.length ?? 0;
-  if (count === 0) return undefined;
-  return `${count} knowledge asset${count === 1 ? '' : 's'}: publish outcome unknown — the node may still publish ` +
-    `${count === 1 ? 'it' : 'them'}. Check the history before publishing again.`;
-}
-
 // --- Assertions (WM objects) ---
 
 export interface AssertionInfo {
@@ -1222,332 +996,7 @@ export interface AssertionInfo {
   subGraph?: string;
 }
 
-/**
- * Discover assertions in a given memory layer.
- *
- * WM uses a cheap graph-listing query: the assertion graph URI shape is
- * `did:dkg:context-graph:<cg>/assertion/<agent>/<name>` and a WM assertion
- * still carries its triples there.
- *
- * SWM is different. When an assertion is promoted its triples move into
- * the single `/_shared_memory` graph, so the assertion graph itself becomes
- * empty and the WM-style listing returns nothing. The authoring node's
- * `_meta` graph also records full lifecycle entities (`dkg:state`,
- * `dkg:memoryLayer`, `prov:Activity` events). NOTE: `_meta` rows for a shared
- * (non-WM) assertion DO replicate to peers over the durable `_meta` sync lane —
- * that is how a curator learns a member-shared KA's name and seal (see GH#1778).
- * The context graph's data graphs and `_shared_memory_meta` partitions also
- * propagate over sync.
- *
- * What DOES land on every replica is one `dkg:ShareTransition` entity per
- * promote, authored by `generateShareTransitionMetadata()` in
- * `@origintrail-official/dkg-publisher`:
- *
- *   GRAPH <did:dkg:context-graph:<cg>[/<sg>]/_shared_memory_meta> {
- *     <urn:dkg:share:<opId>> a dkg:ShareTransition ;
- *                            dkg:source   "assertion/<agent>/<name>" ;
- *                            dkg:agent    did:dkg:agent:<address> ;
- *                            dkg:timestamp "…"^^xsd:dateTime .
- *   }
- *
- * So on every node — authoring or replica — we can enumerate promoted
- * assertions by listing ShareTransitions and reconstructing the lifecycle
- * URN that the UI already uses as `graphUri` elsewhere. We parse the
- * sub-graph suffix (if any) from the meta graph IRI itself so this keeps
- * working for sub-graph-scoped shares.
- */
-export async function listAssertions(
-  contextGraphId: string,
-  layer: 'wm' | 'swm' = 'wm',
-  opts: { includeQueryCatalog?: boolean } = {},
-): Promise<AssertionInfo[]> {
-  const includeQueryCatalog = opts.includeQueryCatalog ?? false;
-  const shouldIncludeMetaAssertion = (subGraph: string | undefined, name: string): boolean =>
-    subGraph !== 'meta' || (includeQueryCatalog && name.startsWith('query-catalog-'));
-  if (layer === 'swm') {
-    // SWM membership comes from the canonical `dkg:memoryLayer "SWM"` lifecycle
-    // marker in `<cg>/_meta` (flipped from "WM" by promote) — NOT from
-    // `dkg:ShareTransition` records in `_shared_memory_meta`. ShareTransitions
-    // are written by the ASYNC SWM share (key-setup/gossip) and therefore LAG
-    // the promote, so a publish fired right after promoting saw zero shared
-    // assertions ("nothing to publish") even though the content was already in
-    // SWM. The marker is synchronous and is the same source the WM listing uses.
-    // Parsing mirrors the WM branch: accept BOTH the lifecycle-URN and the
-    // data-graph-URI marker forms, dedupe by (subGraph, name), and exclude the
-    // reserved `meta` sub-graph.
-    const metaGraph = `did:dkg:context-graph:${contextGraphId}/_meta`;
-    const cgPrefix = `did:dkg:context-graph:${contextGraphId}/`;
-    const urnPrefix = `urn:dkg:assertion:${contextGraphId}:`;
-    // Exclude assertions already PUBLISHED to VM. Publish records a
-    // `dkg:vmCurrentAssertion` pointer but (a backend gap — the
-    // generateAssertionPublishedMetadata flip's SPARQL gate never matches the
-    // lifecycle record) does NOT flip `dkg:memoryLayer` off "SWM", so published
-    // assertions would otherwise linger in the Shared-Memory list. The pointer
-    // lives on the lifecycle-URN form; key the exclusion by (subGraph, name) so
-    // the data-graph-URI marker row for the same assertion is dropped too.
-    const metaFilter = includeQueryCatalog
-      ? ''
-      : 'FILTER(!CONTAINS(STR(?g), "/meta/assertion/"))';
-    const sparql = `SELECT ?g ?vm WHERE {
-      GRAPH <${metaGraph}> {
-        ?g <http://dkg.io/ontology/memoryLayer> "SWM"
-        OPTIONAL { ?g <http://dkg.io/ontology/vmCurrentAssertion> ?vm }
-      }
-      ${metaFilter}
-    }`;
-    const data = await executeQuery(sparql, { contextGraphId });
-    const bindings: any[] = data?.result?.bindings ?? [];
-    const published = new Set<string>();
-    const rows: Array<{ key: string; name: string; subGraph?: string; g: string }> = [];
-    for (const b of bindings) {
-      const g = typeof b.g === 'string' ? b.g : b.g?.value;
-      if (!g) continue;
-      const vm = typeof b.vm === 'string' ? b.vm : b.vm?.value;
-      let subGraph: string | undefined;
-      let name: string | undefined;
-      if (g.startsWith(cgPrefix)) {
-        const segments = g.slice(cgPrefix.length).split('/');
-        if (segments.length === 3 && segments[0] === 'assertion') {
-          name = segments[2];
-        } else if (segments.length === 4 && segments[1] === 'assertion') {
-          subGraph = segments[0];
-          name = segments[3];
-        } else {
-          continue;
-        }
-      } else if (g.startsWith(urnPrefix)) {
-        const rest = g.slice(urnPrefix.length);
-        let m = /^(0x[0-9a-fA-F]{40}):(.+)$/.exec(rest);
-        if (m) {
-          name = m[2];
-        } else {
-          m = /^([^:]+):(0x[0-9a-fA-F]{40}):(.+)$/.exec(rest);
-          if (m) { subGraph = m[1]; name = m[3]; }
-        }
-      } else {
-        continue;
-      }
-      if (!name) continue;
-      if (!shouldIncludeMetaAssertion(subGraph, name)) continue;
-      const key = `${subGraph ?? ''} ${name}`;
-      rows.push({ key, name, subGraph, g });
-      if (vm) published.add(key);
-    }
-    const seen = new Set<string>();
-    const result: AssertionInfo[] = [];
-    for (const r of rows) {
-      if (published.has(r.key) || seen.has(r.key)) continue;
-      seen.add(r.key);
-      result.push({ name: r.name, graphUri: r.g, subGraph: r.subGraph });
-    }
-    return result;
-  }
-
-  // layer === 'wm'
-  //
-  // #864 rc.12 follow-up — without `includeContextGraphPartitions`, the
-  // daemon's contextGraphId-scoped routing (DKGQueryEngine.query, the
-  // `effectiveContextGraphId && !options?.view` branch) restricts
-  // `GRAPH ?g { … }` reads to the static allow-list
-  //   { <cg>, <cg>/_meta, <cg>/_shared_memory_meta }
-  // via `constrainGraphVariablesToAllowedSet`. Every WM assertion lives
-  // in a content partition (`<cg>/assertion/<agent>/<name>` or the
-  // sub-graph variant `<cg>/<sg>/assertion/<agent>/<name>`) — none of
-  // which are in that allow-list — so this enumeration came back empty
-  // for any CG no matter how many assertions actually existed.
-  // Downstream that surfaced as:
-  //   - `AssertionsList` rendered "no assertions" right after import.
-  //   - `PromoteWidget` showed the correct "Promote N to SWM" badge
-  //     (the count comes from `useMemoryEntities`, which already opts
-  //     into `includeContextGraphPartitions`), but on click its promote
-  //     loop iterated zero times and hit the no-op
-  //     bulk-promote branch — the exact "0 triples promoted" symptom
-  //     the rc.12 issue reported even after the publisher-side
-  //     `AssertionNotPersistedError` fix landed.
-  // Opting into the same partition-aware scope `useMemoryEntities`
-  // already uses brings the assertion partitions back into `GRAPH ?g`
-  // expansion. Same `/api/query` route, same `postQueryDeduped` cache,
-  // same privacy/cost envelope as the dashboard counters.
-  // Codex review on #898 — listing WM by raw `GRAPH ?g { ?s ?p ?o }`
-  // counts re-listed promoted assertions because `assertionPromote`
-  // intentionally leaves daemon-owned `urn:dkg:file:*` /
-  // `urn:dkg:extraction:*` quads behind in the assertion data graph
-  // (publisher Bug 8 / Round 9 Bug 25 import-bookkeeping filter), so
-  // those graphs stay non-empty after promote even though the
-  // lifecycle in `_meta` has flipped to `dkg:memoryLayer "SWM"`. The
-  // UI was therefore offering Promote on assertions that were no
-  // longer in WM. Derive WM membership from the lifecycle marker the
-  // publisher itself owns: `<assertionGraphUri> dkg:memoryLayer "WM"`
-  // in `<cg>/_meta` (set by `assertionCreate`, flipped to "SWM" by
-  // `assertionPromote`). The OPTIONAL keeps WM rows visible even when
-  // the data graph is genuinely empty (fresh create with no writes
-  // yet), matching the prior listing semantics for that case.
-  const metaGraph = `did:dkg:context-graph:${contextGraphId}/_meta`;
-  const cgPrefix = `did:dkg:context-graph:${contextGraphId}/`;
-  // Two scoped queries instead of a single `OPTIONAL { GRAPH ?g { … } }`.
-  // The OPTIONAL nested a GRAPH *variable* below the top level of the
-  // WHERE block, which the scoped local-query path
-  // (`constrainGraphVariablesToAllowedSet`, PR #749) rejects with
-  // "GRAPH variables must appear at the top level of scoped local
-  // queries". Split the concern:
-  //   • `listSparql`  — authoritative WM membership from the fixed
-  //     `_meta` graph (no GRAPH variable at all). Includes assertions
-  //     whose data partition is still empty (fresh create, no writes),
-  //     preserving the prior listing semantics the OPTIONAL existed for.
-  //   • `countSparql` — per-partition triple counts with the GRAPH
-  //     variable at the top level (guard-safe). Both GRAPH clauses are
-  //     siblings at the top of the WHERE block, so the `?g` variable
-  //     stays top-level and the guard passes. The leading fixed-graph
-  //     join restricts counting to the WM-marked assertion graphs only —
-  //     without it the count fanned out over *every* partition under the
-  //     CG (SWM/VM/meta included), turning a small WM listing into a full
-  //     CG scan. In the UI `includeContextGraphPartitions: true` expands
-  //     the allow-list to the assertion partitions so these counts populate.
-  // Counts are merged by graph URI; a WM graph with no count row simply
-  // renders without a triple badge (the badge is `!= null`-guarded).
-  // The two queries fire in parallel, but the count is BEST-EFFORT: it feeds
-  // only the triple-count badge, so a count failure (timeout, a future
-  // scoped-query edge case) must not reject the whole listing and regress the
-  // promote flow back to "no assertions". Its rejection is swallowed to `null`
-  // (rows then render with `tripleCount: undefined`); the membership query
-  // stays authoritative and its rejection still propagates.
-  // Exclude the reserved `meta` namespace. Profile / query-catalog artifacts
-  // (prof:Profile, prof:SavedQuery, …) are published as WM-marked assertions
-  // under `<cg>/meta/assertion/<addr>/<name>`, so a bare `memoryLayer "WM"`
-  // join scoops them in alongside real user knowledge. Since this listing
-  // feeds the assertions table + bulk-promote, those UI-config drafts would
-  // otherwise be promotable into SWM. Match the reserved bucket by its path
-  // SHAPE (`/meta/assertion/`) rather than a `/_meta` suffix: a raw suffix
-  // match would also drop a perfectly valid WM assertion whose *name* is
-  // `_meta` (names may start with `_`). The parser below keys on the parsed
-  // sub-graph segment (`=== 'meta'`), which is fully name-safe.
-  const metaFilter = includeQueryCatalog
-    ? ''
-    : `FILTER(!CONTAINS(STR(?g), "/meta/assertion/"))`;
-  const listSparql = `SELECT ?g WHERE {
-    GRAPH <${metaGraph}> { ?g <http://dkg.io/ontology/memoryLayer> "WM" }
-    ${metaFilter}
-  }`;
-  // rc.17 per-KA WM: the data graph is …/_working_memory/{addr}/{number} (number-keyed),
-  // but the surviving list row is the lifecycle URN (name-keyed). Count the URN's data
-  // graph via its dkg:assertionGraph pointer and key by the URN too — else
-  // countByGraph.get(urn) is undefined and the triple-count badge is lost for every WM KA.
-  //
-  // The pointer (`dkg:assertionGraph`) is stamped ONLY on the lifecycle-URN
-  // subject form (`urn:dkg:assertion:…`), never on the data-graph-URI form, so
-  // a straight INNER join `?g assertionGraph ?dg . GRAPH ?dg { … }` yields exactly
-  // one count row per WM KA, already keyed by the URN that the parser keeps below.
-  // (The earlier `OPTIONAL { GRAPH <_meta> { … } } BIND(COALESCE(…)) GRAPH ?countGraph`
-  // shape was rejected 400 "expected OPTIONAL" by the node's SPARQL engine — the
-  // whole count query failed and every WM KA lost its triple badge.) A freshly
-  // created WM KA with no data graph yet simply produces no count row and renders
-  // without a badge — the badge is `!= null`-guarded, matching prior semantics.
-  const countSparql = `SELECT ?g (COUNT(*) AS ?cnt) WHERE {
-    GRAPH <${metaGraph}> {
-      ?g <http://dkg.io/ontology/memoryLayer> "WM" ;
-         <http://dkg.io/ontology/assertionGraph> ?dg
-    }
-    GRAPH ?dg { ?s ?p ?o }
-    ${metaFilter}
-  } GROUP BY ?g`;
-  const [listData, countData] = await Promise.all([
-    postQueryDeduped({ sparql: listSparql, contextGraphId, includeContextGraphPartitions: true }),
-    postQueryDeduped({ sparql: countSparql, contextGraphId, includeContextGraphPartitions: true })
-      .catch(() => null),
-  ]);
-  const bindings: any[] = listData?.result?.bindings ?? [];
-  const countByGraph = new Map<string, number>();
-  for (const b of (countData?.result?.bindings ?? [])) {
-    const g = bv(b.g);
-    const cntRaw = bv(b.cnt);
-    // The aggregate comes back as a typed RDF literal whose lexical form can be
-    // wrapped: `"21"^^<http://www.w3.org/2001/XMLSchema#integer>`. A bare
-    // `parseInt('"21"^^…')` reads the leading quote and yields NaN, which the
-    // `isFinite` guard then drops — losing the badge even when the query
-    // succeeds. Pull the leading digits past an optional quote, mirroring
-    // `listSwmEntities`' `^"?(\d+)` handling of the same value shape.
-    const cntMatch = typeof cntRaw === 'string' ? cntRaw.match(/^"?(\d+)/) : null;
-    const cnt = cntMatch ? parseInt(cntMatch[1], 10) : NaN;
-    if (g && Number.isFinite(cnt)) countByGraph.set(g, cnt);
-  }
-  // #706 fix — the prior `startsWith('did:dkg:context-graph:<cg>/assertion/')`
-  // shape silently dropped sub-graph-scoped WM assertions, whose graph
-  // URI is `did:dkg:context-graph:<cg>/<sg>/assertion/<agent>/<name>`
-  // (the sub-graph segment sits between `<cg>/` and `/assertion/`).
-  // We accept exactly two shapes, post-cgPrefix:
-  //   root-bucket : ['assertion', <agent>, <name>]            (3 segs)
-  //   sub-graph   : [<subGraphName>, 'assertion', <agent>, <name>] (4 segs)
-  // Anything else (extra segments on either side, internal meta
-  // graphs sharing the prefix, etc.) is silently dropped. The parse
-  // is deliberately strict so a row never gets admitted with a
-  // mis-derived name — promote/preview lookups key on `name` and
-  // would silently miss otherwise. The cgId itself is treated as
-  // opaque (it may contain `/assertion/` as a literal substring,
-  // per `validateContextGraphId`).
-  // The `dkg:memoryLayer "WM"` marker can sit on EITHER subject form:
-  //   • data-graph URI : did:dkg:context-graph:<cg>/[<sg>/]assertion/<agent>/<name>
-  //   • lifecycle URN  : urn:dkg:assertion:<cg>:[<sg>:]<agent>:<name>   (canonical,
-  //                      `assertionLifecycleUri`, written by every create path)
-  // Regular `create` writes BOTH; a FILE IMPORT writes ONLY the URN (the data-URI
-  // stamp is import-path-specific). The previous parser accepted only the data-URI
-  // form, so it silently dropped every file-imported WM assertion → the bulk-promote
-  // loop iterated zero times → "0 triples promoted" even though the content was
-  // fully promotable. Accept BOTH forms and dedupe by (subGraph, name).
-  const result: AssertionInfo[] = [];
-  const seen = new Set<string>();
-  const urnPrefix = `urn:dkg:assertion:${contextGraphId}:`;
-  // Data-URI rows first: the triple-count badge is keyed on the data graph in
-  // `countByGraph`, so preferring that form when both are present keeps the count.
-  const ordered = [...bindings].sort((a, b) => {
-    const ga = (typeof a.g === 'string' ? a.g : a.g?.value) ?? '';
-    const gb = (typeof b.g === 'string' ? b.g : b.g?.value) ?? '';
-    return (ga.startsWith(cgPrefix) ? 0 : 1) - (gb.startsWith(cgPrefix) ? 0 : 1);
-  });
-  for (const b of ordered) {
-    const g = typeof b.g === 'string' ? b.g : b.g?.value;
-    if (!g) continue;
-    let subGraph: string | undefined;
-    let name: string | undefined;
-    if (g.startsWith(cgPrefix)) {
-      const segments = g.slice(cgPrefix.length).split('/');
-      if (segments.length === 3 && segments[0] === 'assertion') {
-        name = segments[2];
-      } else if (segments.length === 4 && segments[1] === 'assertion') {
-        subGraph = segments[0];
-        name = segments[3];
-      } else {
-        continue;
-      }
-    } else if (g.startsWith(urnPrefix)) {
-      // `<agent>` is a 0x EVM address (no colons); `<name>` MAY contain ':'.
-      // Peel the agent deterministically — whatever precedes it (if anything)
-      // is the sub-graph segment, the greedy remainder is the name.
-      const rest = g.slice(urnPrefix.length);
-      let m = /^(0x[0-9a-fA-F]{40}):(.+)$/.exec(rest);
-      if (m) {
-        name = m[2];
-      } else {
-        m = /^([^:]+):(0x[0-9a-fA-F]{40}):(.+)$/.exec(rest);
-        if (m) { subGraph = m[1]; name = m[3]; }
-      }
-    } else {
-      continue;
-    }
-    if (!name) continue;
-    // Defense-in-depth for the meta-namespace exclusion above: the reserved
-    // `meta` sub-graph (`<cg>/meta/assertion/…` profile/query-catalog drafts)
-    // is UI configuration, not user knowledge, and must never reach the
-    // assertions table or the bulk-promote flow. The SPARQL `metaFilter`
-    // already drops these daemon-side; this guards the parser too.
-    if (!shouldIncludeMetaAssertion(subGraph, name)) continue;
-    const key = `${subGraph ?? ''}\0${name}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const cnt = countByGraph.get(g);
-    result.push({ name, graphUri: g, tripleCount: cnt, subGraph });
-  }
-  return result;
-}
+export { listAssertions } from './assertions-page.js';
 
 /**
  * @deprecated Use `knowledgeAssetShare`; retained as a positional compatibility adapter.
@@ -1567,12 +1016,12 @@ export const promoteAssertion = (
   legacySubGraphName?: string,
 ) => {
   if (Array.isArray(optionsOrLegacyEntities)) {
-    throw Object.assign(new Error('Knowledge Assets are shared atomically; root-entity selection is not supported'), {
+    throw Object.assign(new Error('A Knowledge Asset is shared whole, so you can’t share only some of its entities.'), {
       code: 'KA_ATOMIC_SHARE_REQUIRED',
     });
   }
   if (typeof optionsOrLegacyEntities === 'string' && optionsOrLegacyEntities !== 'all') {
-    throw Object.assign(new Error('Knowledge Assets are shared atomically; omit entities to share the complete asset'), {
+    throw Object.assign(new Error('A Knowledge Asset is shared whole. Clear the entity selection to share it.'), {
       code: 'KA_ATOMIC_SHARE_REQUIRED',
     });
   }
@@ -1641,7 +1090,7 @@ export function describePromoteError(
         kind: 'payload-too-large',
         actualBytes: typeof body.actualBytes === 'number' ? body.actualBytes : undefined,
         limitBytes: typeof body.limitBytes === 'number' ? body.limitBytes : undefined,
-        message: `${assertionName} is too large to share atomically. Split its content into smaller Knowledge Assets before sharing.`,
+        message: `${assertionName} is too large to share in one go. Split its content into smaller Knowledge Assets before sharing.`,
       };
     }
   }
@@ -1703,63 +1152,6 @@ export function fileUrl(hash: string, contentType?: string): string {
     : `sha256:${hash}`;
   const params = contentType ? `?contentType=${encodeURIComponent(contentType)}` : '';
   return `${BASE}/api/file/${encodeURIComponent(normalizedHash)}${params}`;
-}
-
-/**
- * The post-publish CostCovered signal (B8) — decoded by the daemon from the on-chain
- * `CostCovered(accountId, epoch, baseCost, discountedCost, drawnFromEpoch, drawnFromTopUp)`
- * event and attached to the publish response when the publish drew on a PCA (absent
- * otherwise → the badge degrades to hidden, #9). Lives at the api boundary so both the
- * publish response and the `pca_cost_covered` bell meta reuse it. Wei amounts are decimal
- * strings; `epoch` is a JSON number (uint40, fits safely in Number).
- */
-export interface ConvictionCostCovered {
-  accountId?: string;
-  epoch?: number;
-  baseCost: string;
-  discountedCost: string;
-  drawnFromEpoch: string;
-  drawnFromTopUp: string;
-}
-
-export interface PublishResult {
-  kaId: string;
-  status: string;
-  kas: { tokenId: string; rootEntity: string }[];
-  txHash?: string;
-  blockNumber?: number;
-  // B8 — the CONFIRMED post-publish discount, attached when this publish drew on a
-  // PCA (absent otherwise → DiscountAppliedBadge renders nothing, #9). Distinct from
-  // S5's pre-spend PREDICTION; the badge derives bps from baseCost/discountedCost.
-  convictionCostCovered?: ConvictionCostCovered;
-  // Set when the daemon returned HTTP 207 (PR #972): the KA minted on-chain
-  // (status "confirmed", txHash present) BUT the context-graph binding failed.
-  // A PARTIAL publish — the asset is permanently on-chain, but it isn't linked
-  // into the context graph, so CG-scoped views may be incomplete. Re-publishing
-  // does NOT repair the binding (the KA is already minted); this is a node-side
-  // condition for the operator. Callers must surface it, not treat the
-  // confirmed/txHash result as a clean success.
-  contextGraphError?: string;
-}
-
-/**
- * Short status suffix for a 207 partial publish — appended to a "confirmed"
- * status so the row reads as a warning, not a clean success.
- */
-export const PARTIAL_PUBLISH_STATUS_SUFFIX = 'binding incomplete';
-
-/**
- * The single, canonical explanation for a 207 partial publish, shared by every
- * publish CTA so the copy can't drift. Accurate to the contract: the asset is
- * already on-chain and re-publishing will NOT repair the context-graph binding
- * — so this surfaces the condition to the node operator WITHOUT suggesting a
- * republish. The daemon's `contextGraphError` detail is appended when present.
- */
-export function partialPublishWarning(contextGraphError?: string): string {
-  const base =
-    'Published on-chain, but linking it into the context graph did not complete, ' +
-    'so context-graph views may be incomplete.';
-  return contextGraphError ? `${base} (${contextGraphError})` : base;
 }
 
 // --- Query history ---
@@ -2040,7 +1432,7 @@ function buildLocalAgentChatBody(
 ): Record<string, unknown> {
   return {
     text,
-    correlationId: opts?.correlationId ?? crypto.randomUUID(),
+    correlationId: opts?.correlationId ?? randomUUID(),
     ...(opts?.identity ? { identity: opts.identity } : {}),
     ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
     ...(opts?.profile ? { profile: opts.profile } : {}),
@@ -2363,7 +1755,7 @@ export async function sendLocalLlmChat(
   text: string,
   opts?: LocalAgentChatRequestOptions,
 ): Promise<LocalAgentChatResponse> {
-  const correlationId = opts?.correlationId ?? crypto.randomUUID();
+  const correlationId = opts?.correlationId ?? randomUUID();
   const res = await fetch('/api/local-llm/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -2920,19 +2312,19 @@ async function mapLocalAgentIntegrationRecord(
   let detail: string;
   if (persistentChat && degraded) {
     status = 'degraded';
-    statusLabel = 'Degraded';
+    statusLabel = 'Partial';
     detail = hermesRuntimeDetail
       ?? health?.error
       ?? record.runtime?.lastError
-      ?? `${record.name} is attached to this node, but one capability is degraded.`;
-  } else if (persistentChat && record.runtime?.status === 'connecting') {
+      ?? 'One capability is unavailable.';
+  } else if (persistentChat && record.runtime?.status === 'connecting' && !record.runtime.lastError) {
+    // With an error recorded the node has stopped waiting: the agent is ready if it answers after all, or else offline.
     status = 'connecting';
     statusLabel = 'Connecting';
-    detail = record.runtime?.lastError
-      ?? `${record.name} is registered and still starting up.`;
+    detail = `${record.name} is registered and still starting up.`;
   } else if (bridgeOnline) {
     status = 'chat_ready';
-    statusLabel = primeTurnDetached ? 'Still working' : health?.busy ? 'Working' : 'Chat ready';
+    statusLabel = primeTurnDetached ? 'Still working' : health?.busy ? 'Working' : 'Ready';
     detail = primeTurnDetached
       ? `${record.name} is still working after the browser stream disconnected. Wait for it to finish before sending another message.`
       : health?.busy
@@ -2965,7 +2357,7 @@ async function mapLocalAgentIntegrationRecord(
     : status === 'connecting'
       ? 'Connecting'
       : status === 'degraded'
-        ? 'Degraded'
+        ? 'Partial'
       : persistentChat
         ? 'Unavailable'
         : connectSupported
@@ -3282,7 +2674,7 @@ export const subscribeToContextGraph = (
   }>('/api/subscribe', {
     contextGraphId,
     syncMode: options?.syncMode ?? 'on-demand',
-  });
+  }).then(result => { invalidateQueryCache(contextGraphId); return result; });
 
 // --- Notifications (scoped pane wire contract — implementation-plan §3) ---
 //
@@ -3387,7 +2779,7 @@ export interface NotificationsFeedResponse {
 
 /** Fetch the scoped notifications feed (`GET /api/notifications`). */
 export const fetchNotificationsFeed = () =>
-  get<NotificationsFeedResponse>('/api/notifications');
+  getWithTimeout<NotificationsFeedResponse>('/api/notifications', 60_000);
 
 /** Mark notifications read by id. Accepts numeric row ids AND string
  *  `digestKey`s (the daemon resolves a digestKey to its underlying atomic

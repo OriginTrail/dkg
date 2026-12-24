@@ -1,6 +1,8 @@
+import { isPromoteRecoveryReason } from '@origintrail-official/dkg-publisher';
+import type { AssertionFailureResponse } from './assertion-failure-response.js';
 import type { RequestContext } from './context.js';
 import { jsonResponse, sanitizeRpcMessage } from '../http-utils.js';
-import { diagnosticPromoteStage } from '../promote-stage-diagnostics.js';
+import { diagnosticPromoteStage, formatPromoteMessage } from '../promote-stage-diagnostics.js';
 
 export interface PromoteRecoveryContext {
   contextGraphId: string;
@@ -11,6 +13,10 @@ export interface PromoteRecoveryContext {
 
 /** Seconds a client waits before repeating a share whose prerequisite was unavailable. */
 const PROMOTE_PREREQUISITE_RETRY_AFTER_SECONDS = '1';
+
+export const RECIPIENT_AUTHORITY_SITES: ReadonlySet<string> = new Set([
+  'transport-unavailable', 'transport-changed', 'revision-moved', 'recipient-set-changed',
+]);
 
 const ATTRIBUTION_TOKEN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
@@ -28,7 +34,7 @@ function attributionToken(source: unknown, field: string): string | undefined {
 function promoteRecoveryResponseBody(e: any, context?: PromoteRecoveryContext) {
   return {
     code: e.code,
-    error: sanitizeRpcMessage(e.message ?? String(e)),
+    error: sanitizeRpcMessage(formatPromoteMessage(e, e.message ?? String(e))),
     retryAction: 'resume_existing_knowledge_asset',
     retryPhase: 'swm-share',
     ...(context ? {
@@ -39,14 +45,12 @@ function promoteRecoveryResponseBody(e: any, context?: PromoteRecoveryContext) {
   };
 }
 
-export function respondPromoteRecoveryError(
-  res: RequestContext["res"],
+export function classifyPromoteRecoveryError(
   e: any,
   context?: PromoteRecoveryContext,
-): boolean {
+): AssertionFailureResponse | undefined {
   if (e?.code === 'PROMOTE_POST_COMMIT_FAILURE') {
-    jsonResponse(res, 503, { ...promoteRecoveryResponseBody(e, context), retryable: true });
-    return true;
+    return { status: 503, body: { ...promoteRecoveryResponseBody(e, context), retryable: true } };
   }
   if (e?.code === 'PROMOTE_RETRYABLE_FAILURE') {
     // A prerequisite of the share could not be read just now. The same share is
@@ -59,30 +63,37 @@ export function respondPromoteRecoveryError(
     const cause: unknown = e.cause;
     const causeCode = attributionToken(cause, 'code');
     const causeReason = attributionToken(cause, 'reason');
+    const site = attributionToken(cause, 'site');
+    const causeSite = causeCode === 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE'
+      && site && RECIPIENT_AUTHORITY_SITES.has(site) ? site : undefined;
     process.stderr.write(`[DKG-Daemon] ${JSON.stringify({
       event: 'knowledge_asset_share_prerequisite_unavailable',
       code: e.code,
-      step: diagnosticPromoteStage(typeof e.message === 'string' ? e.message : ''),
+      step: diagnosticPromoteStage(e),
       ...(causeCode ? { causeCode } : {}),
       ...(causeReason ? { causeReason } : {}),
+      ...(causeSite ? { causeSite } : {}),
       ...context,
     })}\n`);
-    jsonResponse(
-      res,
-      503,
-      { ...promoteRecoveryResponseBody(e, context), retryable: true },
-      undefined,
-      { 'Retry-After': PROMOTE_PREREQUISITE_RETRY_AFTER_SECONDS },
-    );
-    return true;
+    return { status: 503, body: { ...promoteRecoveryResponseBody(e, context), retryable: true },
+      headers: { 'Retry-After': PROMOTE_PREREQUISITE_RETRY_AFTER_SECONDS } };
   }
-  if (e?.code !== 'KA_PROMOTE_RECOVERY_REQUIRED') return false;
+  if (e?.code !== 'KA_PROMOTE_RECOVERY_REQUIRED') return undefined;
+  // Which recovery check refused the change; only a known reason leaves the process.
+  const reason = isPromoteRecoveryReason(e.recoveryReason) ? { recoveryReason: e.recoveryReason } : {};
   process.stderr.write(`[DKG-Daemon] ${JSON.stringify({
     event: 'knowledge_asset_recovery_required',
     code: e.code,
+    ...reason,
     ...context,
   })}\n`);
-  jsonResponse(res, 409, promoteRecoveryResponseBody(e, context));
-  return true;
+  return { status: 409, body: { ...promoteRecoveryResponseBody(e, context), ...reason } };
 }
 
+
+export function respondPromoteRecoveryError(res: RequestContext["res"], e: any, context?: PromoteRecoveryContext): boolean {
+  const failure = classifyPromoteRecoveryError(e, context);
+  if (!failure) return false;
+  jsonResponse(res, failure.status, failure.body, undefined, failure.headers);
+  return true;
+}

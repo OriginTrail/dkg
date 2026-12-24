@@ -115,7 +115,7 @@ function walletUnavailableReason(): string | null {
     return 'Connect the PCA owner wallet before signing.';
   }
   if (!walletState.bootstrap || walletState.expectedChainId == null) {
-    return 'PCA contract addresses are not bootstrapped yet.';
+    return 'The node hasn’t sent the PCA contract details yet. Reload the page and try again.';
   }
   if (walletState.chainId !== walletState.expectedChainId) {
     return "Switch the connected wallet to this node's PCA network.";
@@ -147,7 +147,7 @@ export function resolveOwnerActionSubmitterKind({
   primaryWallet?: string | null;
   connectedWallet?: string | null;
 }): OwnerActionSubmitterKind {
-  return submitterKindForOwnerMode(resolvePcaOwnerAccess({ owner, primaryWallet, connectedWallet }).mode);
+  return submitterKindForOwnerMode(resolvePcaOwnerAccess({ owner, walletRead: { state: 'ready', primaryWallet }, connectedWallet }).mode);
 }
 
 /**
@@ -186,7 +186,7 @@ export async function resolveSignerKindForAccount(opts: {
   if (!snapshot?.owner) return undefined;
   const access = resolvePcaOwnerAccess({
     owner: snapshot.owner,
-    primaryWallet: primaryWallet ?? null,
+    walletRead: { state: 'ready', primaryWallet },
     connectedWallet,
     walletWrongNetwork,
   });

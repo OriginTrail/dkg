@@ -64,7 +64,7 @@ async function subscribedHost(script: readonly LiveAuthorityRead[]) {
   internals.subscribedContextGraphs.set(localCgId, {
     subscribed: true, synced: false, syncMode: 'always-on', onChainId: h.contextGraphId.toString(),
   });
-  internals.hasConfirmedSharedMemoryMetaState = async () => true;
+  internals.resolveMetadataConfirmation = async () => ({ outcome: 'confirmed' });
   /** The request class each authority read was issued in. */
   const readClasses: string[] = [];
   const authorityReads = vi.fn<LiveAuthorityRead>();
@@ -119,6 +119,26 @@ function useFakeClock(): void {
 afterEach(() => { vi.useRealTimers(); });
 
 describe('shared-memory gossip reconcile whose authority check gets no answer', () => {
+  it('keeps its subscription when metadata confirmation fails and recovers on the next check', async () => {
+    const host = await subscribedHost([publicGraph]);
+    try {
+      await host.reconcile();
+      expect(host.subscribed()).toBe(true);
+      const failure = new Error('STORE_UNAVAILABLE');
+      const confirmation = vi.fn(async () => { throw failure; });
+      host.internals.resolveMetadataConfirmation = confirmation;
+      await expect(host.reconcile()).rejects.toBe(failure);
+      expect(confirmation).toHaveBeenCalledTimes(1);
+      expect(host.subscribed()).toBe(true);
+      expect(host.manager.unsubscribe).not.toHaveBeenCalled();
+      const recovered = vi.fn(async () => ({ outcome: 'confirmed' as const }));
+      host.internals.resolveMetadataConfirmation = recovered;
+      await host.reconcile();
+      expect(recovered).toHaveBeenCalledTimes(1);
+      expect(host.subscribed()).toBe(true);
+    } finally { await host.close(); }
+  });
+
   it('keeps a subscription it holds and asks again on its own', async () => {
     const host = await subscribedHost([publicGraph, notAdmitted, publicGraph]);
     const { authorityReads, manager, logged } = host;
@@ -298,6 +318,41 @@ describe('shared-memory gossip reconcile whose authority check gets no answer', 
     }
   });
 
+  it.each([false, true])('does not reinstall a withdrawn subscription after a late positive authority answer (previously wired: %s)', async previouslyWired => {
+    let entered!: () => void, release!: () => void;
+    const waiting = new Promise<void>(done => { entered = done; });
+    const held = new Promise<void>(done => { release = done; });
+    const latePublic: LiveAuthorityRead = async () => { entered(); await held; return publicGraph(); };
+    const host = await subscribedHost(previouslyWired ? [publicGraph, latePublic, publicGraph] : [latePublic, publicGraph]);
+    let reconcile: Promise<void> | undefined;
+    try {
+      if (previouslyWired) await host.reconcile();
+      reconcile = host.reconcile();
+      await waiting;
+      host.h.agent.unsubscribeFromContextGraph(localCgId, { persist: false });
+      host.manager.subscribe.mockClear();
+      host.manager.onMessage.mockClear();
+      release();
+      await reconcile;
+      expect(host.subscribed()).toBe(false);
+      expect(host.manager.subscribe).not.toHaveBeenCalled();
+      expect(host.manager.onMessage).not.toHaveBeenCalled();
+      expect(host.waiting()).toBe(0);
+      // A later explicit subscription still wires its own fresh authority result.
+      host.internals.subscribedContextGraphs.set(localCgId, {
+        ...host.internals.subscribedContextGraphs.get(localCgId), subscribed: true,
+      });
+      await host.reconcile();
+      expect(host.subscribed()).toBe(true);
+      expect(host.manager.subscribe).toHaveBeenCalledTimes(1);
+      expect(host.manager.onMessage).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+      await reconcile;
+      await host.close();
+    }
+  });
+
   it('does not ask again, or subscribe, a graph whose subscription was withdrawn before its turn', async () => {
     const host = await subscribedHost([publicGraph, notAdmitted, publicGraph]);
     const { authorityReads, manager, h } = host;
@@ -433,6 +488,89 @@ describe('shared-memory gossip reconcile whose authority check gets no answer', 
       expect(authorityReads).toHaveBeenCalledTimes(2);
     } finally {
       await host.close();
+    }
+  });
+});
+
+
+/** Hold a real stop() before network teardown while its other owners drain. */
+function holdShutdown(host: Awaited<ReturnType<typeof subscribedHost>>) {
+  const { internals, h } = host;
+  let release!: () => void;
+  const held = new Promise<void>((done) => { release = done; });
+  const runtime = internals.storageACKRegistrationRuntime;
+  const closeAndDrain = runtime.closeAndDrain.bind(runtime);
+  vi.spyOn(runtime, 'closeAndDrain').mockImplementation(async () => {
+    await closeAndDrain();
+    await held;
+  });
+  Object.assign(internals, {
+    started: true,
+    chainPoller: null,
+    messenger: { stopOutboxDrain: async () => {} },
+    router: { closePooling: async () => {} },
+    node: { ...internals.node, stop: async () => {},
+      libp2p: { ...internals.node.libp2p, getPeers: () => [] } },
+  });
+  const stopping = h.agent.stop();
+  // Observe errors immediately, without obscuring the await in cleanup.
+  void stopping.catch(() => {});
+  return { release, stopping };
+}
+
+describe('gossip authority work during shutdown drain', () => {
+  it('clears queued repeats before the gossip session is retired', async () => {
+    const host = await subscribedHost([notAdmitted, publicGraph]);
+    useFakeClock();
+    await host.reconcile();
+    expect(host.waiting()).toBe(1);
+    const { release, stopping } = holdShutdown(host);
+    try {
+      expect(host.internals.gossipSession.active).toBe(true);
+      expect(host.waiting()).toBe(0);
+      await vi.advanceTimersByTimeAsync(RECHECK_MS);
+      await host.settled();
+      expect(host.authorityReads).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers(); release(); await stopping;
+    }
+  });
+
+  it('refuses new direct and queued checks while stop is still draining', async () => {
+    const host = await subscribedHost([publicGraph]);
+    useFakeClock();
+    const { release, stopping } = holdShutdown(host);
+    try {
+      await host.reconcile();
+      host.internals.queueSharedMemoryGossipSubscription(localCgId);
+      await host.settled();
+      expect(host.authorityReads).not.toHaveBeenCalled();
+      expect(host.manager.subscribe).not.toHaveBeenCalled();
+      expect(host.manager.onMessage).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers(); release(); await stopping;
+    }
+  });
+
+  it('does not install a handler when an outstanding check answers during shutdown', async () => {
+    let answer!: (value: ContextGraphLiveAuthority) => void;
+    const held = new Promise<ContextGraphLiveAuthority>((done) => { answer = done; });
+    const host = await subscribedHost([() => held]);
+    useFakeClock();
+    const checking = host.reconcile();
+    await host.settled();
+    expect(host.authorityReads).toHaveBeenCalledOnce();
+    const { release, stopping } = holdShutdown(host);
+    try {
+      answer({ active: true, accessPolicy: 0, participantAgents: [] });
+      await checking;
+      expect(host.manager.subscribe).not.toHaveBeenCalled();
+      expect(host.manager.onMessage).not.toHaveBeenCalled();
+      expect(host.hostModeReconciles).not.toHaveBeenCalled();
+      expect(host.waiting()).toBe(0);
+    } finally {
+      answer({ active: false, accessPolicy: 0, participantAgents: [] });
+      vi.useRealTimers(); release(); await stopping;
     }
   });
 });

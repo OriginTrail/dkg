@@ -716,7 +716,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
           principalId: this.normalizeMembershipPrincipal('node', this.peerId),
           destinationCurrent,
           queueSubscription: (sourceId, write) => this.enqueueContextGraphSubscriptionPersistWrite(sourceId, write),
-          queueMembership: (key, write) => this.enqueueContextGraphMembershipPersistWrite(key, write, { strict: true }),
+          queueMembership: (key, write) => this.enqueueContextGraphMembershipPersistWrite(key, write, { strict: true }).then(() => undefined),
           captureSource: (row) => captureInactiveContextGraphNamePredecessor(row, destination, {
             current: (sourceId) => this.subscribedContextGraphs.get(sourceId),
             binding: this.contextGraphBindingState,
@@ -724,7 +724,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
             claimRevision: this.claimContextGraphSubscriptionPersistRevision.bind(this),
             retireRuntime: this.deleteContextGraphSubscription.bind(this),
             refreshMembership: (sourceId) => this.scheduleRfc64CatalogResponsibilityReconciliationV1(sourceId),
-            clearStatus: (sourceId) => this.updateContextGraphSubscriptionRehydrationStatusAfterClear([sourceId]),
+            clearStatus: (sourceId) => this.recordContextGraphSubscriptionClear([sourceId]),
           }),
         });
     } catch (error) {

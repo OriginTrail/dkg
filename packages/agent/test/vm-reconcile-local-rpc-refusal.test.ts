@@ -149,6 +149,26 @@ function useFakeClock(): void {
 afterEach(() => { vi.useRealTimers(); });
 
 describe('VM reconcile whose asset-count read the node did not send', () => {
+  it('retires a parked refused-read retry when its graph is unsubscribed', async () => {
+    const host = await subscribedHost({ count: scripted<[bigint], bigint>(refuse('cgStorage.getContextGraphKaCount'), () => 0n) });
+    const execute = vi.spyOn(host.h.agent, 'executeVmReconcileForCg');
+    useFakeClock();
+    try {
+      host.runtime.triggerLive(localCgId);
+      await host.runtime.waitForIdle();
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(host.logged.info()).toHaveLength(1);
+      host.seams.subscribedContextGraphs.delete(localCgId);
+      await vi.advanceTimersByTimeAsync(10 * RETRY_MS);
+      await host.runtime.waitForIdle();
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(host.logged.warn()).toEqual([]);
+    } finally {
+      execute.mockRestore();
+      await host.close();
+    }
+  });
+
   it('asks again after one delay, without the periodic sweep', async () => {
     const host = await subscribedHost({
       count: scripted<[bigint], bigint>(refuse('cgStorage.getContextGraphKaCount'), () => 0n),
@@ -444,6 +464,37 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
       await runtime.waitForIdle();
       expect(head).toHaveBeenCalledTimes(2);
     } finally {
+      await host.close();
+    }
+  });
+
+  it.each([false, true])('admits timer sweeps after real pending passes, mixed refusal=%s', async mixed => {
+    const host = await subscribedHost({
+      assets: 2,
+      count: scripted<[bigint], bigint>(() => 2n),
+      ordinal: async (_id, index) => {
+        if (mixed && index === 1n) throw notSent('cgStorage.getContextGraphKaAt');
+        throw reverted();
+      },
+    });
+    let now = 1_000;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const sweep = async () => {
+      host.runtime.scheduleSweep([localCgId], [], () => true);
+      await host.runtime.waitForIdle();
+    };
+    try {
+      await sweep();
+      await sweep();
+      expect(host.ordinal).toHaveBeenCalledTimes(4);
+      now += 119_999;
+      await sweep();
+      expect(host.ordinal).toHaveBeenCalledTimes(mixed ? 6 : 4);
+      now += 1;
+      await sweep();
+      expect(host.ordinal).toHaveBeenCalledTimes(mixed ? 8 : 6);
+    } finally {
+      clock.mockRestore();
       await host.close();
     }
   });

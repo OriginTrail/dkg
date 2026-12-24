@@ -38,6 +38,8 @@ import type { AdmissionStatsView } from '../http-utils.js';
 import type { EventLoopDelayView } from '../event-loop-delay-monitor.js';
 import type { DaemonLocalLlmService } from '../local-llm-service.js';
 import type { DaemonRouteRpcTransport } from '../rpc-runtime.js';
+import type { ConfiguredSemanticRuntimeService } from '../../semantic-runtime.js';
+import type { Buyer, Gateway, Seller } from '@origintrail-official/dkg-marketplace';
 
 export type MemoryGraphLayer = 'wm' | 'swm' | 'vm';
 
@@ -111,69 +113,90 @@ export function actorFromRequestContext(ctx: RequestContext): RequestActor {
   );
 }
 
-export interface RequestContext {
-  /** Opaque: daemon request contexts are assembled only by the dispatch boundary. */
-  readonly [REQUEST_CONTEXT_BRAND]: true;
-  req: IncomingMessage;
-  res: ServerResponse;
-  agent: DKGAgent;
-  publisherControl: VmPublisherControl;
+/**
+ * Public fields shared by daemon routes and plugins. ES2022 class fields
+ * supply both the structural type and the runtime projection, including
+ * optional keys. Keep daemon-only fields on RequestContext below.
+ */
+export class PublicRouteRequestContext {
+  req!: IncomingMessage;
+  res!: ServerResponse;
+  agent!: DKGAgent;
+  publisherControl!: VmPublisherControl;
   /** Lifecycle-owned runtime and readiness as one correlated state. */
-  publisherState: PublisherState;
-  config: DkgConfig;
+  publisherState!: PublisherState;
+  config!: DkgConfig;
   /** Immutable RFC-64 activation resolved once during daemon startup. */
   rfc64Catalog?: ResolvedRfc64CatalogActivationConfig;
   /** Canonical activation precedence and execution fallback for this boot. */
-  rfc64CatalogActivationState: Rfc64CatalogNormalizedActivationState;
+  rfc64CatalogActivationState!: Rfc64CatalogNormalizedActivationState;
   /** Compatibility projection for the selected-public operator surface. */
-  rfc64PublicCatalog: ResolvedRfc64PublicCatalogActivationConfig;
-  startedAt: number;
-  dashDb: DashboardDB;
+  rfc64PublicCatalog!: ResolvedRfc64PublicCatalogActivationConfig;
+  startedAt!: number;
+  dashDb!: DashboardDB;
   /** Wallet addresses only; with an external signer, the payer accounts it serves. */
-  opWallets: OperationalWalletAddresses;
-  network: Awaited<ReturnType<typeof loadNetworkConfig>>;
-  tracker: OperationTracker;
-  memoryManager: ChatMemoryManager;
-  bridgeAuthToken: string | undefined;
-  nodeVersion: string;
-  nodeCommit: string;
-  catchupTracker: CatchupTracker;
-  extractionRegistry: ExtractionPipelineRegistry;
-  fileStore: FileStore;
-  extractionStatus: Map<string, ExtractionStatusRecord>;
-  assertionImportLocks: Map<string, Promise<void>>;
-  vectorStore: VectorStore;
-  embeddingProvider: EmbeddingProvider | null;
-  validTokens: Set<string>;
+  opWallets!: OperationalWalletAddresses;
+  network!: Awaited<ReturnType<typeof loadNetworkConfig>>;
+  tracker!: OperationTracker;
+  memoryManager!: ChatMemoryManager;
+  bridgeAuthToken!: string | undefined;
+  nodeVersion!: string;
+  nodeCommit!: string;
+  catchupTracker!: CatchupTracker;
+  extractionRegistry!: ExtractionPipelineRegistry;
+  fileStore!: FileStore;
+  extractionStatus!: Map<string, ExtractionStatusRecord>;
+  assertionImportLocks!: Map<string, Promise<void>>;
+  vectorStore!: VectorStore;
+  embeddingProvider!: EmbeddingProvider | null;
+  entitySearch?: import('../../entity-search/service.js').EntitySearchService;
+  validTokens!: Set<string>;
   // API socket identity — trusted server-side state for manifestSelfClient
   // SSRF defence.
-  apiHost: string;
-  apiPortRef: { value: number };
+  apiHost!: string;
+  apiPortRef!: { value: number };
   // Route plugins; dispatched by `handlePluginRoutes` before the trailing 404.
-  routePlugins: RoutePlugin[];
+  routePlugins!: RoutePlugin[];
   // Concurrency admission stats (read-only view); `/api/status` surfaces its
   // inFlight/max/rejectedTotal so operators can see whether the daemon is
   // shedding load. Deliberately the read-only `AdmissionStatsView`, not the
   // concrete limiter — plugin-facing routes must not reach tryAcquire()/release().
-  admission: AdmissionStatsView;
+  admission!: AdmissionStatsView;
   /** Daemon-owned event-loop delay gauge (read-only); `/api/status` reports it. */
   eventLoopDelay?: EventLoopDelayView;
   /** Daemon-owned, read-only local LLM session used by the Node UI. */
   localLlm?: DaemonLocalLlmService;
   /** Daemon-owned admission + accounting shared by every direct route provider. */
   routeRpcTransport?: DaemonRouteRpcTransport;
+  /** Opt-in WASM semantic runtime owned by the daemon lifecycle. */
+  semanticRuntimeHost?: ConfiguredSemanticRuntimeService | null;
+  /** Lifecycle-owned lazy start; management routes authenticate before calling. */
+  ensureSemanticRuntime?: () => Promise<ConfiguredSemanticRuntimeService | null>;
+  /** The marketplace buyer (OT-RFC-27), whose job the daemon runs; absent while the marketplace is off. */
+  marketplace?: Buyer;
+  /** The buyer's OpenAI-compatible gateway and its access keys; absent while the marketplace is off. */
+  marketplaceGateway?: Gateway;
+  /** The marketplace seller, whose job the daemon runs; absent while selling is off. */
+  marketplaceSeller?: Seller;
   // Derived per-request. The correlated authentication decision is carried unchanged; identity
   // and capabilities are pure projections from it rather than separately mutable context fields.
-  url: URL;
-  path: string;
-  actor: RequestActor;
+  url!: URL;
+  path!: string;
+  actor!: RequestActor;
   /** @deprecated Built-in routes should use `actor.authentication`. Runtime getter only. */
-  readonly authentication: AllowedHttpAuthentication;
+  readonly authentication!: AllowedHttpAuthentication;
   /** @deprecated Built-in routes should use `actor.effectiveAgentAddress`. Runtime getter only. */
-  readonly requestAgentAddress: string;
+  readonly requestAgentAddress!: string;
   emitMemoryGraphChanged?: (event: MemoryGraphChangedEvent) => void;
   /** A5: broadcast a generic `notification` SSE refresh for the bell pane. */
   emitNotification?: (event: NotificationSseEvent) => void;
+}
+
+export interface RequestContext extends PublicRouteRequestContext {
+  /** Stops this daemon through its graceful shutdown. Ends the process, so answer the request first. */
+  requestShutdown: () => void;
+  /** Opaque: daemon request contexts are assembled only by the dispatch boundary. */
+  readonly [REQUEST_CONTEXT_BRAND]: true;
 }
 
 /** Unbranded input fields accepted only by the daemon's request-context factory. */

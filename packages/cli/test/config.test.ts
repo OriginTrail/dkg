@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { existsSync } from 'node:fs';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, chown, mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
@@ -9,6 +9,7 @@ import { computeNetworkId } from '../../core/src/genesis.js';
 import {
   loadNetworkConfig,
   loadConfig,
+  assertAuthorityIndexConfigPlacement,
   DkgHomeFiles,
   removePid,
   removeApiPort,
@@ -44,7 +45,21 @@ import {
   resolveRfc64PublicCatalogActivationChainIdentityV1,
   resolveStorageAckTiming,
 } from '../src/config.js';
+import { daemonState, resolveAutoUpdateEnabled } from '../src/daemon/state.js';
 import { rfc64PublicCatalogPolicy as policy } from './helpers/rfc64-public-catalog.js';
+import { anotherGroup } from './_helpers/file-groups.js';
+
+describe('raw authority index placement', () => {
+  it.each([undefined, null, false, 3, 'core', []])('preserves non-mapping core behavior for %j', (core) => {
+    expect(() => assertAuthorityIndexConfigPlacement({ core })).not.toThrow();
+  });
+
+  it('rejects an own misplaced policy before config validation', () => {
+    expect(() => assertAuthorityIndexConfigPlacement({ core: { authorityIndex: {} } }))
+      .toThrow('core.authorityIndex is not supported');
+    expect(() => assertAuthorityIndexConfigPlacement({ core: {} })).not.toThrow();
+  });
+});
 
 describe('resolveContextGraphSubscriptionRehydrationEnabled', () => {
   it('defaults to enabled and preserves explicit config values', () => {
@@ -478,6 +493,21 @@ describe('loadNetworkConfig', () => {
     expect((config as any).genesisId).toBe('base-testnet');
     expect(config.networkId).toBe('7449c543ff04a550b2dafa999fe8ee577a00b212023bb4d4244e8d58a4792c7b');
     expect(config.defaultContextGraphs).toEqual([]);
+    // OT-RFC-27: the testnet Marketplace Context Graph, the default for a node whose config names none.
+    expect((config as any).marketplace).toEqual({ contextGraphId: 'testnet-marketplace' });
+  });
+
+  it('names a testnet Marketplace Context Graph id, not the placeholder', async () => {
+    const { _resetNetworkConfigCache } = await import('../src/config.js');
+    _resetNetworkConfigCache();
+    const config = await loadNetworkConfig('testnet');
+    if (!config) {
+      expect(config).toBeNull();
+      return;
+    }
+    // A format check only: the placeholder cannot ship. Whether the graph exists and admits nodes is a fact of the
+    // live testnet, checked when the id is filled in, not something a unit test can show.
+    expect((config as any).marketplace?.contextGraphId).not.toMatch(/^FILL_IN_/);
   });
 
   it('loads mainnet prep configs without activating testnet genesis or relays', async () => {
@@ -517,11 +547,13 @@ describe('loadNetworkConfig', () => {
         chainId: 'base:8453',
         rpcUrl: 'https://mainnet.base.org',
         // Default multi-RPC backups shipped with the overlay (failover engine).
-        rpcUrls: ['https://base-rpc.publicnode.com', 'https://base.drpc.org'],
+        rpcUrls: ['https://base-rpc.publicnode.com', 'https://base.gateway.tenderly.co'],
         walletRpcUrls: ['https://mainnet.base.org', 'https://base-rpc.publicnode.com', 'https://base.drpc.org'],
         hubAddress: '0x99Aa571fD5e681c2D27ee08A7b7989DB02541d13',
         // Relays populated + pre-deployment gate lifted (#1292).
         pending: false,
+        // OT-RFC-27: the Base mainnet Marketplace Context Graph, the default for a node whose config names none.
+        marketplace: { contextGraphId: 'mainnet-base-marketplace' },
       },
       {
         name: 'mainnet-gnosis',
@@ -563,6 +595,8 @@ describe('loadNetworkConfig', () => {
       // must match the committed values.
       expect(cfg.networkId).not.toBe(testnetNetworkId);
       expect(cfg.relays).not.toEqual(testnetRelays);
+      // OT-RFC-27: Base mainnet names its Marketplace Context Graph; the other mainnets name none yet.
+      expect(cfg.marketplace).toEqual(expected.marketplace);
       expect(cfg.networkName).toBe(expected.networkName);
       expect(cfg.genesisId).toBe(expected.genesisId);
       expect(cfg.networkId).toBe(expected.networkId);
@@ -695,6 +729,67 @@ describe('dkgDir', () => {
     } finally {
       await rm(tempHome, { recursive: true, force: true });
     }
+  });
+});
+
+describe('saveConfig file access', () => {
+  const origHome = process.env.DKG_HOME;
+  let tempDir = '';
+
+  beforeEach(async () => {
+    tempDir = join(tmpdir(), `dkg-config-access-${randomBytes(4).toString('hex')}`);
+    await mkdir(tempDir, { recursive: true });
+    process.env.DKG_HOME = tempDir;
+  });
+
+  afterEach(async () => {
+    if (origHome === undefined) delete process.env.DKG_HOME;
+    else process.env.DKG_HOME = origHome;
+    if (tempDir) await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it("makes config.json on a node set up from config.yaml with config.yaml's owner, group and permissions", async () => {
+    const files = new DkgHomeFiles();
+    const group = await anotherGroup(tempDir);
+    // Readable by its owner alone, or by its group too. The permissions are given once the file has its owner and
+    // group, so the process's umask takes none of them away.
+    for (const mode of [0o600, 0o640]) {
+      await rm(files.configPath, { force: true });
+      await writeFile(files.configYamlPath, 'nodeRole: core\n');
+      await chmod(files.configYamlPath, mode);
+      const { uid } = await stat(files.configYamlPath);
+      await chown(files.configYamlPath, uid, group);
+      await files.saveConfig({ ...await files.loadConfig(), name: `from-yaml-${mode.toString(8)}` });
+      const made = await stat(files.configPath);
+      expect({ uid: made.uid, gid: made.gid, mode: made.mode & 0o777 }).toEqual({ uid, gid: group, mode });
+      expect((await files.loadConfig()).name).toBe(`from-yaml-${mode.toString(8)}`);
+    }
+  });
+
+  it('lets its owner write a config.json made beside a read-only config.yaml, so the saves after it can', async () => {
+    const files = new DkgHomeFiles();
+    for (const [mode, made] of [[0o400, 0o600], [0o440, 0o640]] as const) {
+      await rm(files.configPath, { force: true });
+      await rm(files.configYamlPath, { force: true });
+      await writeFile(files.configYamlPath, 'nodeRole: core\n');
+      await chmod(files.configYamlPath, mode);
+      await files.saveConfig({ ...await files.loadConfig(), name: 'first' });
+      expect((await stat(files.configPath)).mode & 0o777).toBe(made);
+      // The next save writes config.json in place.
+      await files.saveConfig({ ...await files.loadConfig(), name: 'second' });
+      expect((await files.loadConfig()).name).toBe('second');
+    }
+  });
+
+  it('writes a config.json that is there in place, with the permissions it has', async () => {
+    const files = new DkgHomeFiles();
+    await writeFile(files.configYamlPath, 'nodeRole: core\n');
+    await chmod(files.configYamlPath, 0o600);
+    await writeFile(files.configPath, '{}\n');
+    await chmod(files.configPath, 0o644);
+    await files.saveConfig({ ...await files.loadConfig(), name: 'kept' });
+    expect((await stat(files.configPath)).mode & 0o777).toBe(0o644);
+    expect((await files.loadConfig()).name).toBe('kept');
   });
 });
 
@@ -973,11 +1068,13 @@ describe('localAgentIntegrations config round-trip', () => {
       apiPort: 9200,
       listenPort: 0,
       nodeRole: 'core',
+      enableRelayServer: false,
       relayServerCapacity: 2048,
     });
 
     const loaded = await loadConfig();
     expect(loaded.nodeRole).toBe('core');
+    expect(loaded.enableRelayServer).toBe(false);
     expect(loaded.relayServerCapacity).toBe(2048);
   });
 
@@ -1593,11 +1690,17 @@ describe('resolveChainConfig (field-level merge)', () => {
   it('threads the shipped network rpcUrls defaults through to the failover engine (real overlays)', async () => {
     const { _resetNetworkConfigCache } = await import('../src/config.js');
     const overlays = [
-      { name: 'mainnet-base', primary: 'https://mainnet.base.org', backups: ['https://base-rpc.publicnode.com', 'https://base.drpc.org'] },
+      {
+        name: 'mainnet-base',
+        primary: 'https://mainnet.base.org',
+        // The second one serves logs of any age, which browser wallets don't read.
+        backups: ['https://base-rpc.publicnode.com', 'https://base.gateway.tenderly.co'],
+        wallet: ['https://mainnet.base.org', 'https://base-rpc.publicnode.com', 'https://base.drpc.org'],
+      },
       { name: 'mainnet-gnosis', primary: 'https://rpc.gnosischain.com', backups: ['https://gnosis-rpc.publicnode.com', 'https://gnosis.drpc.org'] },
-      { name: 'testnet', primary: 'https://sepolia.base.org', backups: ['https://base-sepolia-rpc.publicnode.com', 'https://base-sepolia.drpc.org'] },
+      { name: 'testnet', primary: 'https://sepolia.base.org', backups: ['https://base-sepolia-rpc.publicnode.com', 'https://base-testnet.api.pocket.network'] },
     ];
-    for (const { name, primary, backups } of overlays) {
+    for (const { name, primary, backups, wallet = [primary, ...backups] } of overlays) {
       _resetNetworkConfigCache();
       const network = await loadNetworkConfig(name);
       const merged = resolveChainConfig({}, network);
@@ -1605,8 +1708,38 @@ describe('resolveChainConfig (field-level merge)', () => {
       // inherited so the adapter builds a multi-RPC FallbackProvider.
       expect(merged?.rpcUrl).toBe(primary);
       expect(merged?.rpcUrls).toEqual(backups);
-      expect(merged?.walletRpcUrls).toEqual([primary, ...backups]);
+      expect(merged?.walletRpcUrls).toEqual(wallet);
     }
+  });
+
+  describe('a backup list that an earlier `dkg init` saved', () => {
+    // What init wrote into config.json when these were the networks' lists.
+    const BASE = ['https://base-rpc.publicnode.com', 'https://base.drpc.org'];
+    const BASE_SEPOLIA = ['https://base-sepolia-rpc.publicnode.com', 'https://base-sepolia.drpc.org'];
+    const BASE_NOW = ['https://base-rpc.publicnode.com', 'https://base.gateway.tenderly.co'];
+    const BASE_SEPOLIA_NOW = ['https://base-sepolia-rpc.publicnode.com', 'https://base-testnet.api.pocket.network'];
+    const PRIVATE = 'https://private.example/rpc';
+    const LOCAL = 'http://127.0.0.1:8545';
+
+    it.each([
+      // An exact copy may be one that nobody chose, so the node follows its network.
+      ['an exact copy', 'mainnet-base', { rpcUrls: BASE }, BASE_NOW],
+      ['an exact copy on the testnet', 'testnet', { rpcUrls: BASE_SEPOLIA }, BASE_SEPOLIA_NOW],
+      ['an exact copy beside a private endpoint', 'mainnet-base', { rpcUrl: PRIVATE, rpcUrls: BASE }, BASE_NOW],
+      ['an exact copy beside a chain node on the same machine', 'mainnet-base', { rpcUrl: LOCAL, rpcUrls: BASE }, BASE_NOW],
+      // Anything else is a choice and stays.
+      ['another order', 'mainnet-base', { rpcUrls: [...BASE].reverse() }, [...BASE].reverse()],
+      ['one more entry', 'mainnet-base', { rpcUrls: [...BASE, PRIVATE] }, [...BASE, PRIVATE]],
+      ['one entry less', 'mainnet-base', { rpcUrls: [BASE[0]!] }, [BASE[0]!]],
+      ['no backups at all', 'mainnet-base', { rpcUrls: [] }, []],
+      ['the former list of another network', 'mainnet-base', { rpcUrls: BASE_SEPOLIA }, BASE_SEPOLIA],
+    ])('%s', async (_case, name, chain: { rpcUrl?: string; rpcUrls: string[] }, expected) => {
+      const network = await loadNetworkConfig(name);
+      const merged = resolveChainConfig({ chain }, network);
+
+      expect(merged?.rpcUrls).toEqual(expected);
+      expect(merged?.rpcUrl).toBe(chain.rpcUrl ?? network?.chain?.rpcUrl);
+    });
   });
 
   it('keeps wallet-public RPCs separate from operator private RPC overrides', () => {
@@ -2331,5 +2464,54 @@ describe('resolveApprovalPolicy (YAML/JSON config → runtime ApprovalPolicy)', 
     })).toBeUndefined();
     expect(approvalPolicyMigrationWarning({ mode: 'per-publish' })).toBeUndefined();
     expect(approvalPolicyMigrationWarning(undefined)).toBeUndefined();
+  });
+});
+
+describe('"autoUpdate": true/false in config.json', () => {
+  const origHome = process.env.DKG_HOME;
+  const origStandalone = daemonState.standaloneCache;
+  let tempDir = '';
+  // Auto-update is on for the network (as on mainnet and testnet); the node's own config opts out.
+  const network = { autoUpdate: { enabled: true, checkIntervalMinutes: 5, channel: 'mainnet' } };
+
+  beforeEach(async () => {
+    tempDir = join(tmpdir(), `dkg-config-autoupdate-${randomBytes(4).toString('hex')}`);
+    await mkdir(tempDir, { recursive: true });
+    process.env.DKG_HOME = tempDir;
+  });
+
+  afterEach(async () => {
+    daemonState.standaloneCache = origStandalone;
+    if (origHome === undefined) delete process.env.DKG_HOME;
+    else process.env.DKG_HOME = origHome;
+    if (tempDir) await rm(tempDir, { recursive: true, force: true });
+  });
+
+  const loadWith = async (autoUpdate: unknown) => {
+    const files = new DkgHomeFiles();
+    await writeFile(files.configPath, JSON.stringify({ name: 'node', autoUpdate }));
+    return files.loadConfig();
+  };
+
+  it('loads "autoUpdate": false as { enabled: false }, so auto-update stays off', async () => {
+    const config = await loadWith(false);
+    expect(config.autoUpdate).toEqual({ enabled: false });
+    expect(resolveAutoUpdateConfig(config, network)).toBeNull();
+    // An npm install treats auto-update as on unless the config says enabled: false.
+    daemonState.standaloneCache = true;
+    expect(resolveAutoUpdateEnabled(config)).toBe(false);
+  });
+
+  it('loads "autoUpdate": true as { enabled: true }', async () => {
+    const config = await loadWith(true);
+    expect(config.autoUpdate).toEqual({ enabled: true });
+    expect(resolveAutoUpdateConfig(config, network)).toMatchObject({ enabled: true, channel: 'mainnet', checkIntervalMinutes: 5 });
+  });
+
+  it('leaves the object form as it is', async () => {
+    const config = await loadWith({ enabled: false, channel: 'testnet' });
+    expect(config.autoUpdate).toEqual({ enabled: false, channel: 'testnet' });
+    daemonState.standaloneCache = true;
+    expect(resolveAutoUpdateEnabled(config)).toBe(false);
   });
 });

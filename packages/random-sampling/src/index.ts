@@ -31,6 +31,8 @@ export {
   type KCExtractionResult,
 } from './ka-extractor.js';
 
+export { type RootReadMode } from './root-read.js';
+
 export {
   extractCatalogLeavesFromStore,
   CatalogLeavesMissingError,
@@ -57,6 +59,8 @@ export {
   type RandomSamplingRepairMaterial,
   type ProverLogger,
   type TickOutcome,
+  type ChallengePeriod,
+  type TickFailureKind,
 } from './prover.js';
 
 export {

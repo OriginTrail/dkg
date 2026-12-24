@@ -27,6 +27,7 @@ import {
   serializeResponderRowsWithinByteBudget,
   type SyncRow,
 } from '../src/sync/responder/graph-plan.js';
+import { serializedResponderRowByteLength } from '../src/sync/responder/row-serialization.js';
 import { resolveSyncResponderRequestProfile } from '../src/sync/responder/page-framing-policy.js';
 import * as wireCompression from '../src/sync/wire-compression.js';
 import {
@@ -91,6 +92,26 @@ function pageFetchParams(overrides: Partial<PageFetchParams> = {}): PageFetchPar
 }
 
 describe('byte-budget sync pagination', () => {
+  it.each([
+    { shared: true, phase: 'data' }, { shared: true, phase: 'meta' },
+    { shared: false, phase: 'meta' }, { shared: false, phase: 'data' },
+  ] as const)('keeps per-row positions only for durable DATA ($shared, $phase)', async ({ shared, phase }) => {
+    const quad = { subject: 'urn:s', predicate: 'urn:p', object: '"o"', graph: 'urn:g' };
+    let sent = false;
+    const page = await fetchSyncPages(pageFetchParams({
+      phase, includeSharedMemory: shared,
+      send: async () => {
+        if (sent) return new Uint8Array();
+        sent = true;
+        return new TextEncoder().encode('rows');
+      },
+      parseAndFilter: async () => ({ quads: [quad, quad], totalQuads: 5, sourceIndexes: [1, 4] }),
+    }));
+    expect(page.quads).toEqual([quad, quad]);
+    expect(page.nextOffset).toBe(5);
+    expect(page.quadRawOffsets).toEqual(!shared && phase === 'data' ? [1, 4] : undefined);
+  });
+
   it.each(['data', 'meta'] as const)('negotiates shared-memory %s paging above the legacy cap', async (phase) => {
     const encoded = await buildSyncRequestEnvelope({
       contextGraphId: CG_ID, offset: 0, limit: SYNC_REQUEST_PAGE_SIZE,
@@ -495,11 +516,13 @@ describe('byte-budget sync pagination', () => {
   it('returns a soft page boundary as incomplete progress without a timeout', async () => {
     let sends = 0;
     const observedProgress: Array<{ resumedFromOffset: number; nextOffset: number }> = [];
+    const retained = { subject: 'urn:s', predicate: 'urn:p', object: 'urn:o', graph: 'urn:g' };
     const result = await fetchSyncPages(pageFetchParams({
       includeSharedMemory: false,
       phase: 'data',
       graphUri: `did:dkg:context-graph:${CG_ID}`,
-      parseAndFilter: async () => ({ quads: [], totalQuads: SYNC_PAGE_SIZE }),
+      // The responder sent a full page; one of its rows survived filtering.
+      parseAndFilter: async () => ({ quads: [retained], totalQuads: SYNC_PAGE_SIZE }),
       send: async () => {
         sends += 1;
         return new TextEncoder().encode('<urn:s> <urn:p> <urn:o> <urn:g> .');
@@ -514,6 +537,9 @@ describe('byte-budget sync pagination', () => {
     expect(observedProgress).toEqual([{
       resumedFromOffset: 0,
       nextOffset: SYNC_PAGE_SIZE,
+      acceptedQuads: 1,
+      acceptedHeapBytesEstimate: expect.any(Number),
+      pageQuads: [retained],
     }]);
     expect(result).toMatchObject({
       nextOffset: SYNC_PAGE_SIZE,
@@ -683,6 +709,18 @@ describe('byte-budget sync pagination', () => {
     writeRefreshed.remember(pageSizeScope('write-refreshed'), 128, 99);
     expect(writeRefreshed.preferred(pageSizeScope('write-refreshed'), 198)).toBe(128);
     expect(() => writeRefreshed.remember(pageSizeScope('invalid'), 0)).toThrow(RangeError);
+  });
+
+  it('counts the exact UTF-8 boundary including the newline, even for unpaired surrogates', () => {
+    const rows = ['"ž🌍"', '"漢\uD800"'].map(o => ({ s: 'urn:s', p: 'urn:p', o, g: 'urn:g' }));
+    const lines = rows.map(row => `<urn:s> <urn:p> ${row.o} <urn:g> .`);
+    const encoder = new TextEncoder();
+    const page = lines.join('\n');
+    const bytes = encoder.encode(page).byteLength;
+    expect(rows.map(serializedResponderRowByteLength)).toEqual(lines.map(line => encoder.encode(line).byteLength));
+    expect(serializeResponderRowsWithinByteBudget(rows, bytes)).toBe(page);
+    expect(serializeResponderRowsWithinByteBudget(rows, bytes - 1)).toBe(lines[0]);
+    expect(serializeResponderRowsWithinByteBudget(rows, 1)).toBe(lines[0]);
   });
 
   it('serializes a UTF-8-correct prefix inside the response target', () => {

@@ -55,12 +55,21 @@ npm install -g @origintrail-official/dkg
 dkg hermes setup
 ```
 
-Enable Hermes' API server and start the gateway:
+Setup also prepares Hermes' API server in the profile `.env` (here
+`~/.hermes/.env`). It sets `API_SERVER_ENABLED=true` and generates an
+`API_SERVER_KEY` if the file has none. Start or restart the gateway so Hermes
+picks them up:
 
 ```bash
-echo 'API_SERVER_ENABLED=true' >> ~/.hermes/.env
 hermes gateway run --replace -v
 ```
+
+To have Hermes listen somewhere other than its default `127.0.0.1:8642`, pass
+that address as the gateway URL, for example
+`dkg hermes setup --gateway-url http://127.0.0.1:8652`. Setup then also writes
+`API_SERVER_HOST=127.0.0.1` and `API_SERVER_PORT=8652` to the `.env`, so Hermes
+listens where the node calls it. See [Local-Agent Routes](#local-agent-routes)
+for when setup writes these and when it leaves them alone.
 
 Then open the DKG Node UI at `http://127.0.0.1:9200/ui`, choose **Agents** in
 the right panel, and connect Hermes. A healthy setup lets Hermes run
@@ -82,7 +91,7 @@ is set, setup uses that exact profile home.
 | --- | --- | --- |
 | `--profile <name>` | default profile | Target `~/.hermes/profiles/<name>` instead of `~/.hermes`. |
 | `--daemon-url <url>` | `http://127.0.0.1:9200` | DKG daemon URL. First-wins over `--port` when both are set. |
-| `--gateway-url <url>` | `http://127.0.0.1:8642` | Hermes OpenAI-compatible API server URL for Node UI chat. |
+| `--gateway-url <url>` | `http://127.0.0.1:8642` | Hermes OpenAI-compatible API server URL for Node UI chat. A loopback `http://host:port` URL other than the default also sets Hermes' `API_SERVER_HOST` and `API_SERVER_PORT`. |
 | `--bridge-url <url>` | unset | Custom same-host Hermes bridge URL. Loopback only; use `--gateway-url` for WSL2 or remote transports. |
 | `--bridge-health-url <url>` | derived from transport | Optional health URL override. Must belong to the configured bridge/gateway base. |
 | `--port <port>` | `9200` | Shortcut for `--daemon-url http://127.0.0.1:<port>`. |
@@ -237,6 +246,20 @@ forwards `Authorization: Bearer <API_SERVER_KEY>` to `/v1/chat/completions`.
 You only need to restart `hermes gateway run --replace -v` so Hermes picks up
 the key — the same restart the provider install already requires.
 
+Hermes must also listen where the node calls it. With the default gateway URL
+nothing more is needed: Hermes listens on `127.0.0.1:8642` by default, so setup
+adds no listen settings. For any other loopback URL of the form
+`http://host:port`, setup also writes `API_SERVER_HOST` and `API_SERVER_PORT`
+from the URL into the same `.env`. For example,
+`--gateway-url http://127.0.0.1:8652` writes `API_SERVER_HOST=127.0.0.1` and
+`API_SERVER_PORT=8652`, and `http://[::1]:8652` writes `API_SERVER_HOST=::1`.
+Setup never changes a host or port the `.env` already sets. When one differs
+from the URL, setup keeps it, adds neither setting, and prints a warning,
+because something such as a port mapping may sit between the node and Hermes.
+Setup also leaves the listen address to you when the URL uses `https`, has a
+path or query, or has no explicit port, because something such as a proxy then
+sits in front of Hermes.
+
 Use `dkg hermes setup --gateway-url <url>` when the Hermes API server is
 reachable through WSL2 or a remote gateway. In that case Hermes' `.env` lives on
 another host, so DKG does not write it; set `DKG_HERMES_API_SERVER_KEY` in the
@@ -367,10 +390,9 @@ returns a `HermesSetupResult` with:
 
 `restoreHermesProfile({ profile, hermesHome, signal? })` returns
 `{ ok, path: 'surgical' | 'backup-file' | 'noop' | 'failed', restoredFrom?,
-restoredProvider?, restoreError? }`. See
-[`agent-docs/hermes-parity/setup-entrypoint-contract.md`](../../agent-docs/hermes-parity/setup-entrypoint-contract.md)
-for the full shape, including `dryRun: true` strict side-effect-freeness and
-the `AbortSignal` cancellation semantics.
+restoredProvider?, restoreError? }`. See the exported types and implementation in
+[`src/setup.ts`](src/setup.ts) for the full shape, including `dryRun: true`
+strict side-effect-freeness and the `AbortSignal` cancellation semantics.
 
 ### SIGINT-safe intent semantics
 
@@ -399,3 +421,9 @@ See [Hermes setup](../../docs/archive/internal/setup/SETUP_HERMES.md).
 ## License
 
 Apache-2.0
+
+### Sub-graph query and recall scope
+
+`dkg_query` supports a sub-graph together with any memory view. Use `sub_graph_name` in Hermes/OpenClaw or `subGraphName` in MCP. Exact assertion selectors require the working-memory view; exact verified-graph selectors target verifiable-memory; the legacy no-view selector remains supported. Omitting the WM owner keeps the daemon identity default, and explicit owners remain subject to daemon authorization.
+
+Memory search accepts the same sub-graph option only with a project distinct from `agent-context`. It scopes the three project layers while leaving the three agent-context layers unchanged. Names must be non-empty, non-reserved flat names. A failed scoped search never falls back to an unscoped cache.

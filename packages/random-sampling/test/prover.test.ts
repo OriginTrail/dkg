@@ -19,24 +19,15 @@ import {
   MerkleRootMismatchError,
   NoEligibleContextGraphError,
   NoEligibleKnowledgeCollectionError,
-  type ChainAdapter,
-  type CreateChallengeResult,
-  type NodeChallenge,
-  type ProofPeriodStatus,
-  type RandomSamplingReadContextReader,
-  type TxResult,
 } from '@origintrail-official/dkg-chain';
 import {
-  V10MerkleTree,
-  contextGraphCatalogUri,
   contextGraphDataUri,
-  contextGraphMetaUri,
   hashTripleV10,
   structuredKARootV10,
   tripleContentV10,
   keccak256Hex,
 } from '@origintrail-official/dkg-core';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import {
   createRandomSamplingRepairOperation,
   InMemoryProverWal,
@@ -45,182 +36,18 @@ import {
   type RandomSamplingRepairMaterial,
 } from '../src/index.js';
 import { SOLVED_PERIOD_MAX_SKIP_MS } from '../src/solved-period-skip.js';
-
-const DKG = 'http://dkg.io/ontology/';
-const XSD = 'http://www.w3.org/2001/XMLSchema#';
-
-interface FakeChainState {
-  status: ProofPeriodStatus;
-  challengeForNode: NodeChallenge | null;
-  createChallenge: () => Promise<CreateChallengeResult>;
-  expectedRoot: Uint8Array;
-  expectedLeafCount: number;
-  cgIdForKc: bigint;
-  submitProof: (leaf: Uint8Array, proof: Uint8Array[]) => Promise<TxResult>;
-  /** When set, exposes `chain.getBlockNumber` so the wall-clock stale
-   *  check inside the prover engages. Tests that omit this fall back
-   *  to "stale check always false" (the production-safe default). */
-  blockNumber?: number;
-  /** When set, exposes `chain.isRandomSamplingReady` (read live, so a test
-   *  can flip it to simulate a Hub rotation clearing the RS bindings). */
-  randomSamplingReady?: boolean;
-  /** When set, exposes the derived identity of the live RS/RSS pair. */
-  bindingId?: string;
-  /** When set, exposes the current Chronos epoch. */
-  currentEpoch?: bigint;
-  contextGraphNameHash?: string;
-}
-
-type TestChain = ChainAdapter;
-
-function makeChain(state: FakeChainState): TestChain {
-  // OT-RFC-49 WS-B proof-race snapshot: the on-chain `createChallenge` PINS the
-  // current (root, leafCount) onto the Challenge struct, and `submitProof` (and
-  // the prover) verify against THOSE pinned values, not a live re-read. Mirror
-  // that here — pin the snapshot from the chain's reported (root, leafCount)
-  // onto any surfaced challenge that doesn't already carry it. Without this the
-  // prover reads `challenge.challengeRoot`/`challengeLeafCount` as undefined and
-  // every build fails `leaf-count-mismatch`.
-  const pin = (ch: NodeChallenge | null): NodeChallenge | null =>
-    ch === null
-      ? null
-      : {
-          ...ch,
-          challengeRoot: ch.challengeRoot ?? state.expectedRoot,
-          challengeLeafCount:
-            ch.challengeLeafCount ?? BigInt(state.expectedLeafCount),
-        };
-  // Only the methods the prover touches need to be implemented.
-  const partial: Partial<ChainAdapter> = {
-    chainType: 'evm',
-    chainId: '31337',
-    getActiveProofPeriodStatus: vi.fn(async () => state.status),
-    getNodeChallenge: vi.fn(async () => pin(state.challengeForNode)),
-    createChallenge: vi.fn(async () => {
-      const r = await state.createChallenge();
-      return { ...r, challenge: pin(r.challenge)! };
-    }),
-    getLatestMerkleRoot: vi.fn(async () => state.expectedRoot),
-    getMerkleLeafCount: vi.fn(async () => state.expectedLeafCount),
-    getKAContextGraphId: vi.fn(async () => state.cgIdForKc),
-    submitProof: vi.fn(state.submitProof),
-  };
-  if (state.blockNumber !== undefined) {
-    partial.getBlockNumber = vi.fn(async () => state.blockNumber!);
-  }
-  if (state.contextGraphNameHash !== undefined) {
-    partial.getContextGraphNameHash = vi.fn(async () => state.contextGraphNameHash!);
-  }
-  if (state.randomSamplingReady !== undefined) {
-    partial.isRandomSamplingReady = vi.fn(() => state.randomSamplingReady!);
-  }
-  const chain = partial as TestChain;
-  if (
-    state.randomSamplingReady !== undefined
-    && state.bindingId !== undefined
-    && state.currentEpoch !== undefined
-  ) {
-    const contextReader: RandomSamplingReadContextReader = {
-      getRandomSamplingBindingId: vi.fn(() =>
-        state.randomSamplingReady ? state.bindingId : undefined),
-      readRandomSamplingContext: vi.fn(async () =>
-        state.randomSamplingReady && state.bindingId !== undefined && state.currentEpoch !== undefined
-          ? Object.freeze({ bindingId: state.bindingId, chronosEpoch: state.currentEpoch })
-          : undefined),
-      isRandomSamplingBindingCurrent: vi.fn((bindingId) =>
-        state.randomSamplingReady === true && state.bindingId === bindingId),
-    };
-    chain.getRandomSamplingReadContextReader = vi.fn(() => contextReader);
-  }
-  return chain;
-}
-
-interface KCFixture {
-  cgId: bigint;
-  kaId: bigint;
-  ual: string;
-  rootEntities: string[];
-  publicTriples: { subject: string; predicate: string; object: string }[];
-}
-
-async function seedKCMetadata(store: OxigraphStore, fixture: KCFixture): Promise<void> {
-  const cgIdStr = fixture.cgId.toString();
-  // Mirror the agent's CG name → on-chain id mapping the extractor
-  // looks up. `cg-<n>` is a synthetic name; in production the name is
-  // human-chosen (e.g. "devnet-test"), but the URI shape is identical.
-  const cgName = `cg-${cgIdStr}`;
-  await store.insert([
-    {
-      subject: `did:dkg:context-graph:${cgName}`,
-      predicate: 'https://dkg.network/ontology#ContextGraphOnChainId',
-      object: `"${cgIdStr}"`,
-      graph: 'did:dkg:context-graph:ontology',
-    },
-  ]);
-  const metaGraph = contextGraphMetaUri(cgName, cgIdStr);
-
-  const metaQuads: Quad[] = [
-    { subject: fixture.ual, predicate: `${DKG}batchId`, object: `"${fixture.kaId}"^^<${XSD}integer>`, graph: metaGraph },
-  ];
-  for (let i = 0; i < fixture.rootEntities.length; i++) {
-    const kaUri = `${fixture.ual}/${i + 1}`;
-    metaQuads.push(
-      { subject: kaUri, predicate: `${DKG}partOf`, object: fixture.ual, graph: metaGraph },
-      { subject: kaUri, predicate: `${DKG}rootEntity`, object: fixture.rootEntities[i], graph: metaGraph },
-    );
-  }
-  await store.insert(metaQuads);
-}
-
-async function seedKC(store: OxigraphStore, fixture: KCFixture): Promise<{ root: Uint8Array; leafCount: number }> {
-  await seedKCMetadata(store, fixture);
-  const cgIdStr = fixture.cgId.toString();
-  const cgName = `cg-${cgIdStr}`;
-  const dataGraph = contextGraphDataUri(cgName, cgIdStr);
-  await store.insert(fixture.publicTriples.map((t) => ({ ...t, graph: dataGraph })));
-
-  // PUBLIC path is structured: hashPair(publicRoot, privateDataHash). The fixture
-  // seeds no private data, so the prover extracts privateRoots=[] -> sentinel sibling.
-  const leaves = fixture.publicTriples.map((t) => hashTripleV10(t.subject, t.predicate, t.object));
-  const { root, leafCount } = structuredKARootV10(leaves, []);
-  return { root, leafCount };
-}
-
-/**
- * Seed the PUBLIC `_catalog` named graph for a curated CG (OT-RFC-49 WS-C).
- * The graph URI is keyed by the NUMERIC on-chain id (no name mapping), exactly
- * what `extractCatalogLeavesFromStore` reads back. Returns the committed
- * (root, leafCount) the prover must rebuild to satisfy the builder guard.
- */
-async function seedCatalog(
-  store: OxigraphStore,
-  cgId: bigint,
-  triples: { subject: string; predicate: string; object: string }[],
-): Promise<{ root: Uint8Array; leafCount: number }> {
-  const catalogGraph = contextGraphCatalogUri(String(cgId));
-  await store.insert(triples.map((t) => ({ ...t, graph: catalogGraph })));
-  const leaves = triples.map((t) =>
-    hashTripleV10(t.subject, t.predicate, t.object),
-  );
-  const tree = new V10MerkleTree(leaves);
-  return { root: tree.root, leafCount: tree.leafCount };
-}
-
-const IDENTITY_ID = 42n;
-
-function makeChallenge(overrides: Partial<NodeChallenge> = {}): NodeChallenge {
-  return {
-    knowledgeAssetId: 7n,
-    chunkId: 0n,
-    knowledgeAssetStorageContract: '0x0',
-    epoch: 1n,
-    activeProofPeriodStartBlock: 1000n,
-    proofingPeriodDurationInBlocks: 50n,
-    solved: false,
-    isCurated: false,
-    ...overrides,
-  };
-}
+import {
+  DEFAULT_PERIOD,
+  IDENTITY_ID,
+  makeChain,
+  makeChallenge,
+  seedCatalog,
+  seedKC,
+  seedKCMetadata,
+  type FakeChainState,
+  type KCFixture,
+  type TestChain,
+} from './prover-fixtures.js';
 
 describe('RandomSamplingProver — happy path', () => {
   let store: OxigraphStore;
@@ -273,6 +100,7 @@ describe('RandomSamplingProver — happy path', () => {
       kaId: fixture.kaId,
       cgId: fixture.cgId,
       chunkId: 1n,
+      period: DEFAULT_PERIOD,
     });
     expect(submitProof).toHaveBeenCalledTimes(1);
 
@@ -455,7 +283,7 @@ describe('RandomSamplingProver — mid-period update (content pinning)', () => {
     const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID });
 
     await expect(prover.tick()).resolves.toMatchObject({
-      kind: 'data-corrupted',
+      kind: 'data-corrupted', period: DEFAULT_PERIOD,
       reason: 'root-mismatch',
     });
     await store.delete([
@@ -473,11 +301,12 @@ describe('RandomSamplingProver — mid-period update (content pinning)', () => {
         kind: 'kc-not-synced',
         kaId: fixture.kaId,
         cgId: fixture.cgId,
+        period: DEFAULT_PERIOD,
       });
     }
 
     await expect(prover.tick()).resolves.toMatchObject({
-      kind: 'data-corrupted',
+      kind: 'data-corrupted', period: DEFAULT_PERIOD,
       reason: 'root-mismatch',
     });
     expect(submitProof).toHaveBeenCalledTimes(1);
@@ -532,7 +361,7 @@ describe('RandomSamplingProver — data-corruption retry cooldown', () => {
     const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID });
 
     await expect(prover.tick()).resolves.toMatchObject({
-      kind: 'data-corrupted',
+      kind: 'data-corrupted', period: DEFAULT_PERIOD,
       kaId: fixture.kaId,
       cgId: fixture.cgId,
       reason: 'leaf-count-mismatch',
@@ -545,6 +374,7 @@ describe('RandomSamplingProver — data-corruption retry cooldown', () => {
         kind: 'kc-not-synced',
         kaId: fixture.kaId,
         cgId: fixture.cgId,
+        period: DEFAULT_PERIOD,
       });
     }
     expect(querySpy.mock.calls.length).toBe(firstExtractQueries);
@@ -552,7 +382,7 @@ describe('RandomSamplingProver — data-corruption retry cooldown', () => {
     // The cooldown is finite: the next tick attempts extraction again and
     // surfaces the mismatch instead of suppressing it forever.
     await expect(prover.tick()).resolves.toMatchObject({
-      kind: 'data-corrupted',
+      kind: 'data-corrupted', period: DEFAULT_PERIOD,
       reason: 'leaf-count-mismatch',
     });
     expect(querySpy.mock.calls.length).toBeGreaterThan(firstExtractQueries);
@@ -623,6 +453,7 @@ describe('RandomSamplingProver — curated catalog (OT-RFC-49 WS-C)', () => {
       kaId,
       cgId,
       chunkId: 1n,
+      period: DEFAULT_PERIOD,
     });
     expect(submitProof).toHaveBeenCalledTimes(1);
     // Same transition trail as the public flat-kc path — confirms the curated
@@ -674,7 +505,7 @@ describe('RandomSamplingProver — curated catalog (OT-RFC-49 WS-C)', () => {
     });
     const outcome = await prover.tick();
 
-    expect(outcome).toEqual({ kind: 'kc-not-synced', kaId, cgId });
+    expect(outcome).toEqual({ kind: 'kc-not-synced', kaId, cgId, period: DEFAULT_PERIOD });
     expect(submitProof).not.toHaveBeenCalled();
     await prover.close();
   });
@@ -984,7 +815,7 @@ describe('RandomSamplingProver — short-circuits', () => {
       submitProof: submitProof as never,
     });
     const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID });
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual({ kind: 'already-solved', period: DEFAULT_PERIOD });
     expect(submitProof).not.toHaveBeenCalled();
     await prover.close();
   });
@@ -1141,7 +972,7 @@ describe('RandomSamplingProver — short-circuits', () => {
     });
     const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID });
     const outcome = await prover.tick();
-    expect(outcome).toEqual({ kind: 'cg-not-found', kaId: 7n });
+    expect(outcome).toEqual({ kind: 'cg-not-found', kaId: 7n, period: DEFAULT_PERIOD });
     await prover.close();
   });
 
@@ -1546,6 +1377,41 @@ describe('RandomSamplingProver — short-circuits', () => {
     await prover.close();
   });
 
+  it.each(['existing-cg-lookup', 'proof-submit'] as const)(
+    'preserves the received period when %s throws', async (stage) => {
+      const fixture: KCFixture = {
+        cgId: 11n, kaId: 7n, ual: 'did:dkg:hardhat:31337/0xpub/7',
+        rootEntities: ['urn:e:1'],
+        publicTriples: [{ subject: 'urn:e:1', predicate: 'urn:p:k', object: '"a"' }],
+      };
+      const { root, leafCount } = await seedKC(store, fixture);
+      const failure = new Error('unmapped challenge failure');
+      const challenge = makeChallenge({ knowledgeAssetId: fixture.kaId, chunkId: 0n });
+      const chain = makeChain({
+        status: { activeProofPeriodStartBlock: 1000n, isValid: true },
+        challengeForNode: stage === 'existing-cg-lookup' ? challenge : null,
+        createChallenge: async () => ({ challenge, contextGraphId: fixture.cgId,
+          hash: '0x', blockNumber: 1, success: true }),
+        expectedRoot: root, expectedLeafCount: leafCount, cgIdForKc: fixture.cgId,
+        submitProof: async () => {
+          if (stage === 'proof-submit') throw failure;
+          return { hash: '0xproof', blockNumber: 1, success: true };
+        },
+      });
+      if (stage === 'existing-cg-lookup') {
+        vi.spyOn(chain, 'getKAContextGraphId').mockRejectedValue(failure);
+      }
+      const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID });
+      try {
+        await expect(prover.tick()).rejects.toMatchObject({
+          message: failure.message, cause: failure, period: DEFAULT_PERIOD,
+        });
+      } finally {
+        await prover.close();
+      }
+    },
+  );
+
   it('returns submit-stale when submitProof throws ChallengeNoLongerActiveError', async () => {
     const fixture: KCFixture = {
       cgId: 11n, kaId: 7n, ual: 'did:dkg:hardhat:31337/0xpub/7',
@@ -1571,7 +1437,7 @@ describe('RandomSamplingProver — short-circuits', () => {
     const wal = new InMemoryProverWal();
     const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID, wal });
     const outcome = await prover.tick();
-    expect(outcome).toEqual({ kind: 'submit-stale' });
+    expect(outcome).toEqual({ kind: 'submit-stale', period: DEFAULT_PERIOD });
     expect(submitProof).toHaveBeenCalledTimes(1);
     const trail = (await wal.readAll()).map((e) => e.status);
     expect(trail).toEqual(['challenge', 'extracted', 'built', 'failed']);
@@ -1632,6 +1498,11 @@ describe('RandomSamplingProver — solved-period read skip', () => {
   // Default recording head. The half-period bound would land after the period;
   // the late-observation cap therefore forces a safety read at block 1049.
   const RECORD_HEAD = 1030;
+  // Every solved-state challenge below is epoch 3 / PERIOD_START. Pinning the
+  // period on both the live and the reused-record path proves they report one
+  // identity for one challenge, which the loop's health window relies on.
+  const CHALLENGE_PERIOD = { epoch: 3n, periodStartBlock: PERIOD_START };
+  const ALREADY_SOLVED = { kind: 'already-solved', period: CHALLENGE_PERIOD } as const;
 
   function makeSolvedState(overrides: Partial<FakeChainState> = {}): FakeChainState {
     return {
@@ -1687,20 +1558,20 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     });
 
     // Tick 1 learns "solved" from the chain — the full pre-existing read.
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toEqual({ status: 1, challenge: 1, head: 1, epoch: 1 });
 
     // Ticks inside the safe window spend one head plus one Chronos read each,
     // with no status or challenge read.
     for (const head of [1031, 1040]) {
       state.blockNumber = head;
-      expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+      expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     }
     expect(chainReads(chain)).toEqual({ status: 1, challenge: 1, head: 3, epoch: 3 });
 
     // A late observation is always revalidated on the last open-period block.
     state.blockNumber = 1049;
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toEqual({ status: 2, challenge: 2, head: 5, epoch: 5 });
     expect(info.mock.calls).toEqual(
       Array.from({ length: 4 }, () => [
@@ -1721,14 +1592,14 @@ describe('RandomSamplingProver — solved-period read skip', () => {
       identityId: IDENTITY_ID,
     });
 
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     state.challengeForNode = { ...state.challengeForNode!, solved: false };
     state.blockNumber = 1048;
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toEqual({ status: 1, challenge: 1, head: 2, epoch: 2 });
 
     state.blockNumber = 1049;
-    expect(await prover.tick()).toEqual({ kind: 'cg-not-found', kaId: 7n });
+    expect(await prover.tick()).toEqual({ kind: 'cg-not-found', kaId: 7n, period: CHALLENGE_PERIOD });
     // The live reread found an unsolved challenge, so it deliberately skipped
     // the final Chronos epoch RPC.
     expect(chainReads(chain)).toEqual({ status: 2, challenge: 2, head: 4, epoch: 3 });
@@ -1740,7 +1611,7 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     const chain = makeChain(state);
     const prover = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
 
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     // head == start + duration is the first block of the NEXT period.
     state.blockNumber = 1050;
     expect(await prover.tick()).toEqual({ kind: 'no-challenge', reason: 'no-eligible-cg' });
@@ -1770,7 +1641,7 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     const chain = makeChain(state);
     const prover = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
 
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual({ kind: 'already-solved', period: DEFAULT_PERIOD });
     state.blockNumber = 1060;
     expect(await prover.tick()).toEqual({ kind: 'no-challenge', reason: 'no-eligible-cg' });
     expect(chainReads(chain)).toMatchObject({ status: 2, challenge: 2 });
@@ -1800,7 +1671,7 @@ describe('RandomSamplingProver — solved-period read skip', () => {
       identityId: IDENTITY_ID,
     });
 
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 1, challenge: 1 });
 
     // Governance duration changes take effect at an epoch boundary. The old
@@ -1828,14 +1699,14 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     const chain = makeChain(state);
     const prover = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
 
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 2, challenge: 2 });
 
     // The probe answers on tick 3: that tick records, tick 4 skips.
     state.status = { ...state.status, proofingPeriodDurationInBlocks: LIVE_DURATION };
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 3, challenge: 3 });
     await prover.close();
   });
@@ -1849,10 +1720,10 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     const prover = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
 
     vi.mocked(chain.getBlockNumber!).mockRejectedValueOnce(new Error('rpc down'));
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 2, challenge: 2 });
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 2, challenge: 2 });
     await prover.close();
   });
@@ -1862,7 +1733,7 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     const chain = makeChain(state);
     const prover = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
 
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     // Devnet redeployed under a live process: fresh chain, empty slot.
     state.blockNumber = 12;
     state.status = { activeProofPeriodStartBlock: 0n, isValid: true, proofingPeriodDurationInBlocks: LIVE_DURATION };
@@ -1878,9 +1749,9 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     const chain = makeChain(state);
     const prover = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
 
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     state.blockNumber = 1035;
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 1, challenge: 1 });
 
     // `invalidateRandomSamplingPair()` drops the handles; the rotated
@@ -1900,7 +1771,7 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     const chain = makeChain(state);
     const prover = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
 
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     vi.mocked(chain.getBlockNumber!).mockImplementationOnce(async () => {
       state.randomSamplingReady = false;
       state.challengeForNode = null;
@@ -1922,7 +1793,7 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     const chain = makeChain(state);
     const prover = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
 
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 1, challenge: 1 });
 
     // Hub poller observes the rotation: invalidateRandomSamplingPair().
@@ -1948,7 +1819,7 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     const chain = makeChain(state);
     const prover = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
 
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 1, challenge: 1 });
 
     const readHead = vi.mocked(chain.getBlockNumber!).getMockImplementation()!;
@@ -1975,7 +1846,7 @@ describe('RandomSamplingProver — solved-period read skip', () => {
       state.bindingId = 'rs-b:rss-b';
       return state.status;
     });
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     state.challengeForNode = null;
     expect(await prover.tick()).toEqual({ kind: 'no-challenge', reason: 'no-eligible-cg' });
     expect(chainReads(chain)).toMatchObject({ status: 2, challenge: 2 });
@@ -1999,7 +1870,7 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     const prover = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
 
     for (let i = 0; i < 3; i += 1) {
-      expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+      expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     }
     expect(chainReads(chain)).toMatchObject({ status: 3, challenge: 3 });
     await prover.close();
@@ -2016,7 +1887,7 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     });
 
     for (let i = 0; i < 3; i += 1) {
-      expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+      expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     }
     expect(chainReads(chain)).toMatchObject({ status: 3, challenge: 3 });
     await prover.close();
@@ -2033,8 +1904,8 @@ describe('RandomSamplingProver — solved-period read skip', () => {
       identityId: IDENTITY_ID,
     });
 
-    await expect(prover.tick()).resolves.toEqual({ kind: 'already-solved' });
-    await expect(prover.tick()).resolves.toEqual({ kind: 'already-solved' });
+    await expect(prover.tick()).resolves.toEqual(ALREADY_SOLVED);
+    await expect(prover.tick()).resolves.toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 2, challenge: 2, epoch: 2 });
     await prover.close();
   });
@@ -2046,23 +1917,23 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     const chain = makeChain(state);
     const prover = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
 
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     state.blockNumber = 1034;
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 1, challenge: 1 });
 
     state.blockNumber = 1035;
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 2, challenge: 2 });
 
     // Still solved on chain -> re-recorded from head 1035 and skipped again
     // until the in-period late-observation cap.
     state.blockNumber = 1048;
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 2, challenge: 2 });
 
     state.blockNumber = 1049;
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 3, challenge: 3 });
     await prover.close();
   });
@@ -2077,10 +1948,10 @@ describe('RandomSamplingProver — solved-period read skip', () => {
       const chain = makeChain(state);
       const prover = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
 
-      expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+      expect(await prover.tick()).toEqual(ALREADY_SOLVED);
       state.challengeForNode = null;
       vi.advanceTimersByTime(SOLVED_PERIOD_MAX_SKIP_MS - 1);
-      expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+      expect(await prover.tick()).toEqual(ALREADY_SOLVED);
       expect(chainReads(chain)).toMatchObject({ status: 1, challenge: 1 });
 
       vi.advanceTimersByTime(1);
@@ -2100,7 +1971,7 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     const prover = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
 
     for (let i = 0; i < 3; i += 1) {
-      expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+      expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     }
     expect(chainReads(chain)).toMatchObject({ status: 3, challenge: 3 });
     await prover.close();
@@ -2113,7 +1984,7 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     const prover = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
 
     for (let i = 0; i < 3; i += 1) {
-      expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+      expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     }
     expect(chainReads(chain)).toMatchObject({ status: 3, challenge: 3 });
     await prover.close();
@@ -2124,14 +1995,17 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     const chain = makeChain(state);
     const prover = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
 
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     vi.mocked(chain.getBlockNumber!).mockRejectedValueOnce(new Error('rpc down'));
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 2, challenge: 2 });
     await prover.close();
   });
 
-  it('reuses a binding-checked confirmed submission without re-reading its challenge', async () => {
+  it.each([
+    ['', []],
+    [' whose submitted WAL entry could not be written', ['submitted']],
+  ])('reuses a binding-checked confirmed submission%s without re-reading its challenge', async (_, unwritten) => {
     const store = new OxigraphStore();
     const fixture: KCFixture = {
       cgId: 11n, kaId: 7n, ual: 'did:dkg:hardhat:31337/0xpub/7',
@@ -2156,16 +2030,24 @@ describe('RandomSamplingProver — solved-period read skip', () => {
       submitProof: vi.fn(async () => ({ hash: '0xs', blockNumber: 1002, success: true })) as never,
     });
     const chain = makeChain(state);
-    const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID });
+    const wal = new InMemoryProverWal();
+    const append = wal.append.bind(wal);
+    vi.spyOn(wal, 'append').mockImplementation(async (entry) => {
+      if (unwritten.includes(entry.status)) throw new Error('ENOSPC: no space left on device, write');
+      await append(entry);
+    });
+    const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID, wal });
 
-    expect((await prover.tick()).kind).toBe('submitted');
+    expect(await prover.tick()).toMatchObject({ kind: 'submitted', period: CHALLENGE_PERIOD });
+    expect((await wal.readAll()).map((entry) => entry.status))
+      .toEqual(['challenge', 'extracted', 'built', 'submitted'].filter((status) => !unwritten.includes(status)));
     expect(chainReads(chain)).toEqual({ status: 1, challenge: 1, head: 1, epoch: 1 });
 
     state.challengeForNode = { ...challenge, solved: true };
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 1, challenge: 1 });
 
-    expect(await prover.tick()).toEqual({ kind: 'already-solved' });
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 1, challenge: 1 });
     await prover.close();
   });
@@ -2174,11 +2056,11 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     const state = makeSolvedState();
     const chain = makeChain(state);
     const first = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
-    expect(await first.tick()).toEqual({ kind: 'already-solved' });
+    expect(await first.tick()).toEqual(ALREADY_SOLVED);
     await first.close();
 
     const restarted = new RandomSamplingProver({ chain, store: new OxigraphStore(), identityId: IDENTITY_ID });
-    expect(await restarted.tick()).toEqual({ kind: 'already-solved' });
+    expect(await restarted.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 2, challenge: 2 });
     await restarted.close();
   });

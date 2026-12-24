@@ -1,3 +1,4 @@
+import { validateSubGraphName, validateAssertionName } from '@origintrail-official/dkg-core';
 /**
  * DKG MCP read-tool registrations. Every tool:
  *   - Takes a `DkgClient` + resolved `DkgConfig` so it can honour the
@@ -31,8 +32,10 @@ import {
   type EntitySource,
 } from './sparql.js';
 import { EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION } from './tools/context-graph-description.js';
-import { filterContextGraphsForScope } from './tools/context-graph-scope.js';
-import { resolveWorkingMemoryAgentAddress } from './tools/working-memory-identity.js';
+import { concreteContextGraphId, listContextGraphsForScope } from './tools/context-graph-scope.js';
+import { resolveWorkingMemoryAgentAddress, normalizeRequestedAgentAddress } from './tools/working-memory-identity.js';
+import { readEntityScopes } from './tools/entity-scope-reads.js';
+import { contextGraphDisplayName } from './project-row.js';
 
 type ToolResult = {
   content: Array<{ type: 'text'; text: string }>;
@@ -80,7 +83,7 @@ export function registerReadTools(
       // terminology); the follow-up sentence is the existing
       // mcp-dkg per-row payload notes.
       description:
-        "List context graphs (called 'projects' in the DKG node UI). " +
+        "List context graphs (shown as 'Context Graphs' in the DKG node UI). " +
         "Defaults to this caller's created/joined context graphs so agents " +
         'do not have to sift through noisy discovered public graphs. Pass ' +
         'scope: "all" to inspect every known graph.',
@@ -93,7 +96,7 @@ export function registerReadTools(
     },
     async ({ scope = 'mine' }): Promise<ToolResult> => {
       try {
-        const rows = filterContextGraphsForScope(await client.listProjects(), scope);
+        const rows = await listContextGraphsForScope(client, scope);
         if (!rows.length) return ok('No context graphs found on this DKG node.');
         const pinned = config.defaultProject;
         const table = rows
@@ -101,7 +104,8 @@ export function registerReadTools(
             const star = pinned && r.id === pinned ? ' ★' : '';
             const role = r.role ? ` · ${r.role}` : '';
             const layer = r.layer ? ` · ${r.layer}` : '';
-            return `- **${r.id}**${star} — ${r.name ?? '(unnamed)'}${role}${layer}${
+            const name = contextGraphDisplayName(r);
+            return `- **${r.id}**${star} — ${name ?? '(name unresolved)'}${role}${layer}${
               r.description ? `\n    ${r.description}` : ''
             }`;
           })
@@ -196,36 +200,52 @@ export function registerReadTools(
           .optional()
           .describe(`${EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION} Defaults to .dkg/config.yaml.`),
         subGraphName: z.string().optional().describe('Limit the query to a single sub-graph'),
+        assertionName: z.string().optional().describe('Exact assertion within working-memory view.'),
+        verifiedGraph: z.string().optional().describe('Exact graph within verifiable-memory view.'),
+        agentAddress: z.string().optional().describe('Optional WM owner; defaults to the daemon identity.'),
         view: z
           .enum(['working-memory', 'shared-working-memory', 'verifiable-memory'])
           .optional()
           .describe('Memory tier: working-memory (default, private), shared-working-memory (team), verifiable-memory (on-chain).'),
+        semantics: z.enum(['merged', 'per-asset']).optional()
+          .describe('With a view: "merged" matches patterns outside GRAPH across the view\'s assets; "per-asset" (the default) inside one asset at a time.'),
         includeSharedMemory: z
           .boolean()
           .optional()
           .describe('When set with view: "working-memory", include SWM in the result set (the legacy `layer: "union"` semantics).'),
+        includeContextGraphPartitions: z.boolean().optional().describe('Without view, expand scoped GRAPH variables to registered content partitions.'),
+        includeSharedMemoryMeta: z.boolean().optional().describe('With includeContextGraphPartitions and no view, also read registered subgraph SWM attribution metadata; child context graphs remain excluded.'),
         limit: z.number().optional().describe('Row cap when rendering to markdown; does NOT modify the query'),
       },
     },
-    async ({ sparql, projectId, subGraphName, view, includeSharedMemory, limit }): Promise<ToolResult> => {
+    async ({ sparql, projectId, subGraphName, assertionName, verifiedGraph, agentAddress: requestedAgentAddress, view, semantics, includeSharedMemory, includeContextGraphPartitions, includeSharedMemoryMeta, limit }): Promise<ToolResult> => {
       const pid = resolveProject(projectId, config);
       if (!pid) return projectErr();
+      if (subGraphName !== undefined && !validateSubGraphName(subGraphName).valid) return err('Invalid subGraphName');
+      if (subGraphName !== undefined && !concreteContextGraphId(pid)) return err('subGraphName requires a concrete projectId, not "all" or an empty id');
+      if (assertionName !== undefined && (view !== 'working-memory' || !validateAssertionName(assertionName).valid)) return err('assertionName requires working-memory and a valid name');
+      if (verifiedGraph !== undefined && (view !== 'verifiable-memory' || !verifiedGraph.trim())) return err('verifiedGraph requires verifiable-memory and a non-empty graph');
       const fullSparql = sparql.startsWith('PREFIX') ? sparql : `${PREFIXES}\n${sparql}`;
       try {
+        const normalizedRequestedAgentAddress = normalizeRequestedAgentAddress(requestedAgentAddress);
         const agentAddress = view === 'working-memory'
-          ? await resolveWorkingMemoryAgentAddress(client)
+          ? normalizedRequestedAgentAddress === undefined ? await resolveWorkingMemoryAgentAddress(client) : normalizedRequestedAgentAddress
           : undefined;
         const result = await client.query({
           sparql: fullSparql,
           contextGraphId: pid,
           subGraphName,
+          assertionName,
+          verifiedGraph,
           view,
+          semantics,
           includeSharedMemory,
+          includeContextGraphPartitions,
+          includeSharedMemoryMeta,
           agentAddress,
         });
-        if (result.type === 'boolean') {
-          return ok(String(result.value));
-        }
+        if (result.denied) return ok(result.denied.message); // Not run: "false" or "no results" would mislead.
+        if (result.type === 'boolean') return ok(String(result.value));
         if (result.type === 'quads') {
           const allQuads = result.quads;
           const cappedQuads = typeof limit === 'number' ? allQuads.slice(0, limit) : allQuads;
@@ -318,12 +338,11 @@ export function registerReadTools(
         const agentAddress = scopes.some((scope) => 'view' in scope && scope.view === 'working-memory')
           ? await resolveWorkingMemoryAgentAddress(client)
           : undefined;
-        // NOTE: no explicit `GRAPH ?g { … }` wrapper here — the query
-        // engine injects one that scopes to the requested CG. Adding our
-        // own skips that scoping and lets results bleed across other
-        // context graphs on the same node. See `wrapWithGraph` in
-        // `@origintrail-official/dkg-query/dkg-query-engine.ts`.
-        const resultPairs = await Promise.all(scopes.map((scope) => Promise.all([
+        // NOTE: no explicit `GRAPH ?g { … }` wrapper here — the query engine
+        // injects one that scopes to the requested CG. Adding our own skips that
+        // scoping and lets results bleed across other context graphs on the same
+        // node. See `wrapWithGraph` in `packages/query/src/dkg-query-engine.ts`.
+        const { results: resultPairs, note } = await readEntityScopes(scopes, (scope) => Promise.all([
             client.query({
               sparql: `${PREFIXES}
 SELECT DISTINCT ?p ?o WHERE { <${uri}> ?p ?o }`,
@@ -340,7 +359,7 @@ SELECT DISTINCT ?s ?p WHERE { ?s ?p <${uri}> } LIMIT 50`,
               ...scope,
               ...('view' in scope && scope.view === 'working-memory' ? { agentAddress } : {}),
             }),
-          ])));
+          ]));
         const dedupeBindings = <T>(bindings: T[]): T[] =>
           [...new Map(bindings.map((binding) => [JSON.stringify(binding), binding])).values()];
         const out = dedupeBindings(resultPairs.flatMap(([outgoing]) => outgoing.bindings ?? []));
@@ -354,7 +373,7 @@ SELECT DISTINCT ?s ?p WHERE { ?s ?p <${uri}> } LIMIT 50`,
               : subGraphName && includeSharedMemory === false
                 ? 'working-memory'
                 : 'working-memory∪swm';
-          return ok(`No triples found for <${uri}> in '${pid}' (view=${scopeLabel}).`);
+          return ok(`No triples found for <${uri}> in '${pid}' (view=${scopeLabel}).${note}`);
         }
         const parts: string[] = [`# ${prettyTerm(uri)}`, `<${uri}>`, ''];
         if (out.length) {
@@ -376,7 +395,7 @@ SELECT DISTINCT ?s ?p WHERE { ?s ?p <${uri}> } LIMIT 50`,
               .join('\n'),
           );
         }
-        return ok(parts.join('\n'));
+        return ok(parts.join('\n') + note);
       } catch (e) {
         return err(`Failed to describe entity: ${formatError(e)}`);
       }

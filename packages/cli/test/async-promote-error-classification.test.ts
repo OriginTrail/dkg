@@ -2,14 +2,15 @@
 
 import { describe, expect, it, vi } from 'vitest';
 vi.mock('@origintrail-official/dkg-publisher', () => import('../../publisher/src/index.js'));
-import { StoreOperationTimeoutError, StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
+import { StoreReadTransportFailure, StoreOperationTimeoutError, StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import {
+  CuratorRejectedError, CuratorUnconfirmedError,
   createPromotePostCommitFailure,
   createPromoteRetryableFailure,
-  PROMOTE_STEP_NAMES,
+  PROMOTE_STEP_NAMES, tagPromoteError, type PromoteStepName,
 } from '@origintrail-official/dkg-publisher';
 import { classifyExactSwmGraphReplaceFailure } from '../../publisher/test/_helpers/promote-replay-safety.js';
-import { diagnosticPromoteStage, untagPromoteMessage } from '../src/daemon/promote-stage-diagnostics.js';
+import { diagnosticPromoteStage, formatPromoteMessage } from '../src/daemon/promote-stage-diagnostics.js';
 import {
   classifyPromoteError,
   safePromoteErrorIdentity,
@@ -27,6 +28,7 @@ describe('diagnosticPromoteStage', () => {
   const EXPECTED_STAGES = [
     'ensureSubGraphRegistered',
     'assertGraphScopedLifecycleWritable',
+    'assertNoUnfinishedBoundShare',
     'knowledgeAssetPrivateQuads',
     'assertionScopedQuads',
     'assertTrustedCatalogTriplesAllowed',
@@ -38,7 +40,7 @@ describe('diagnosticPromoteStage', () => {
   });
 
   it.each(EXPECTED_STAGES)('retains the producer-owned %s stage without its message', (stage) => {
-    expect(diagnosticPromoteStage(`[promote:${stage}] opaque secret-sentinel failure`)).toBe(stage);
+    expect(diagnosticPromoteStage(tagPromoteError(stage as PromoteStepName, new Error(`opaque secret-sentinel failure`)))).toBe(stage);
   });
 
   it.each([
@@ -51,22 +53,13 @@ describe('diagnosticPromoteStage', () => {
   });
 });
 
-describe('untagPromoteMessage', () => {
-  it.each([
-    ['[promote:assertionScopedQuads] store timeout', 'store timeout'],
-    // The tag is removed whoever chose the label: it is a label, never message text.
-    ['[promote:callerControlled]   network failure', 'network failure'],
-    ['[promote:] failure', 'failure'],
-  ])('removes a leading stage tag: %s', (message, untagged) => {
-    expect(untagPromoteMessage(message)).toBe(untagged);
-  });
-
-  it.each([
-    'untagged failure',
-    'prefix [promote:assertionScopedQuads] failure',
-    '',
-  ])('leaves a message without a leading tag as it is: %j', (message) => {
-    expect(untagPromoteMessage(message)).toBe(message);
+describe('formatPromoteMessage', () => {
+  it('formats typed metadata only at the output boundary, leaving classification text intact', () => {
+    const error = new Error('rate limit exceeded — request timed out');
+    tagPromoteError('encodeWorkspaceGossipPayload', error);
+    expect(formatPromoteMessage(error)).toBe('[promote:encodeWorkspaceGossipPayload] rate limit exceeded — request timed out');
+    expect(error.message).toBe('rate limit exceeded — request timed out');
+    expect(formatPromoteMessage(error, 'safe response')).toBe('[promote:encodeWorkspaceGossipPayload] safe response');
   });
 });
 
@@ -105,6 +98,17 @@ describe('safePromoteErrorIdentity', () => {
 });
 
 describe('classifyPromoteError', () => {
+  it.each(['network-cg', 'timeout', 'ECONNRESET'])('does not retry a typed curator rejection named %s', graph => {
+    for (const boundRecovery of [false, true]) {
+      expect(classifyPromoteError(new CuratorRejectedError(graph), { boundRecovery }))
+        .toEqual({ classification: 'fatal', retryable: false });
+    }
+    expect(classifyPromoteError(new CuratorUnconfirmedError(graph), { boundRecovery: true }))
+      .toEqual({ classification: 'transient', retryable: true });
+    expect(classifyPromoteError(new Error(graph), { boundRecovery: true }))
+      .toEqual({ classification: 'fatal', retryable: false });
+  });
+
   // RFC §10 / plan §10.3 — the three patterns surfaced by the rc.10 Graphify import
   // (`INTEGRATION_NOTES_GRAPHIFY.md`), plus the fatal default.
 
@@ -150,21 +154,10 @@ describe('classifyPromoteError', () => {
     });
   });
 
-  // #1464 — the publisher tags a promote error's message with a "[promote:<step>] " prefix so the
-  // failing step is NAMED. The step LABEL must never change the retry classification: the classifier
-  // strips the tag before substring-matching. Regression for the gate-caught collision where the
-  // step label "encodeWorkspaceGossipPayload" injected the "gossip" trigger token, flipping a
-  // transient error to non-retryable cap_exceeded. Fails without the tag-strip.
-  it('#1464 — strips the [promote:<step>] tag before classifying (label tokens do not change the verdict)', () => {
-    // A transient error tagged at the gossip-encode step (label contains "gossip") stays retryable.
-    expect(classifyPromoteError(new Error('[promote:encodeWorkspaceGossipPayload] rate limit exceeded — request timed out')))
+  it('classifies original text independently of the typed step, including the gossip label', () => {
+    expect(classifyPromoteError(tagPromoteError('encodeWorkspaceGossipPayload', new Error('rate limit exceeded — request timed out'))))
       .toEqual({ classification: 'transient', retryable: true });
-    // Identical to the same error untagged.
-    expect(classifyPromoteError(new Error('rate limit exceeded — request timed out')))
-      .toEqual({ classification: 'transient', retryable: true });
-    // A GENUINE gossip-cap error (token in the ORIGINAL message) still classifies cap_exceeded even
-    // when tagged — stripping removes only the injected prefix, never real tokens.
-    expect(classifyPromoteError(new Error('[promote:assertionScopedQuads] Promoted assertion too large for gossip (limit 4 MB)')))
+    expect(classifyPromoteError(tagPromoteError('assertionScopedQuads', new Error('Promoted assertion too large for gossip (limit 4 MB)'))))
       .toEqual({ classification: 'cap_exceeded', retryable: false });
   });
 
@@ -360,3 +353,12 @@ describe('classifyPromoteError', () => {
     expect(classifyPromoteError(undefined).classification).toBe('fatal');
   });
 });
+
+// A typed read remains safe even when a dependency returns cap-like diagnostic text.
+it.each(['payload too large', 'gossip limit', 'promoted assertion too large'])(
+  'retains bound recovery for proven read failure: %s', message => {
+    expect(classifyPromoteError(new StoreReadTransportFailure(new Error(message)), { boundRecovery: true }))
+      .toEqual({ classification: 'transient', retryable: true });
+    expect(classifyPromoteError(new Error(message), { boundRecovery: true }).retryable).toBe(false);
+  },
+);

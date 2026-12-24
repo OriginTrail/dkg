@@ -1,21 +1,75 @@
-import { respondPromoteRecoveryError, type PromoteRecoveryContext } from './promote-recovery-response.js';
+import { formatPromoteMessage } from '../promote-stage-diagnostics.js';
+import { AsyncLiftJobConflictError, LiftJobPendingChainProofError, isKnowledgeAssetWorkspaceHeadCorruptError } from '@origintrail-official/dkg-publisher';
+import { CATALOG_PUBLICATION_ADMISSION_CODE, isRetryableContextGraphAuthorityUnavailableError } from '@origintrail-official/dkg-agent';
+import { classifyPromoteAdmissionError } from './promote-admission-response.js';
+import type { AssertionFailureResponse } from './assertion-failure-response.js';
+import {
+  RECIPIENT_AUTHORITY_SITES,
+  classifyPromoteRecoveryError,
+  type PromoteRecoveryContext,
+} from './promote-recovery-response.js';
 export { respondPromoteRecoveryError } from './promote-recovery-response.js';
 import type { RequestContext } from './context.js';
 import {
   AMBIGUOUS_ASSERTION_AUTHOR_CODE,
   ASSERTION_AUTHOR_NOT_RESIDENT_CODE,
+  ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE,
   PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE,
+  USER_AUTHORED_TRUST_LEVEL_CODE,
 } from '@origintrail-official/dkg-core';
-import { PUBLISH_PRICING_POLICY_UPDATE_UNSUPPORTED_CODE } from '@origintrail-official/dkg-publisher';
+import { PUBLISH_PRICING_POLICY_UPDATE_UNSUPPORTED_CODE, SUB_GRAPH_NOT_FOUND_CODE } from '@origintrail-official/dkg-publisher';
 import {
   isPayloadTooLargeError,
   jsonResponse,
   oversizedRdfLiteralResponseBody,
   payloadTooLargeResponseBody,
-  respondIfReconcileUnavailable,
-  respondIfStoreUnavailable,
-  respondIfChainRpcTransportError,
+  classifyReconcileUnavailable,
+  classifyStoreUnavailable,
+  classifyChainRpcTransportStatus,
+  sanitizeRpcMessage,
 } from '../http-utils.js';
+
+/** Seconds a client waits before sending a publish whose graph authority was briefly unavailable again. */
+const PUBLISH_AUTHORITY_RETRY_AFTER_SECONDS = '1';
+
+/**
+ * GH#3044 — the graph's authority could not be read, or did not hold still
+ * while the recipient keys of a private graph resolved, although the publish
+ * read it again within its bound. This happens before anything is signed or
+ * sent, so the same publish may be sent again (the async lane retries it as
+ * `authority_unavailable`): a retryable 503, not a server error. The reason
+ * and the check that refused go to the daemon log as closed-set tokens.
+ */
+export function respondRetryablePublishAuthorityError(
+  res: RequestContext["res"],
+  e: unknown,
+  context: { contextGraphId: string; name: string; subGraphName?: string },
+): boolean {
+  if (!isRetryableContextGraphAuthorityUnavailableError(e)) return false;
+  const rawSite = optionalErrorString(e, 'site');
+  const site = rawSite && RECIPIENT_AUTHORITY_SITES.has(rawSite) ? rawSite : undefined;
+  const message = optionalErrorString(e, 'message') ?? 'Context graph authority is temporarily unavailable';
+  process.stderr.write(`[DKG-Daemon] ${JSON.stringify({
+    event: 'knowledge_asset_publish_authority_unavailable',
+    code: e.code,
+    causeReason: e.reason,
+    ...(site ? { causeSite: site } : {}),
+    ...context,
+  })}\n`);
+  jsonResponse(res, 503, { code: e.code, error: sanitizeRpcMessage(message), retryable: true },
+    undefined, { 'Retry-After': PUBLISH_AUTHORITY_RETRY_AFTER_SECONDS });
+  return true;
+}
+
+/** Serialized markers may carry malformed or unreadable optional diagnostics. */
+function optionalErrorString(error: object, field: 'site' | 'message'): string | undefined {
+  try {
+    const value: unknown = Reflect.get(error, field);
+    return typeof value === 'string' ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * GH#1778 — shared 409 mapping for the ambiguous-author VM-publish error, used
@@ -45,11 +99,14 @@ export function respondAmbiguousAssertionAuthor(res: RequestContext["res"], e: a
  *    can retry without a second round-trip.
  *  - `PUBLISH_AUTHOR_NOT_CUSTODIAL`: the selected author's KA needs an UPDATE,
  *    which the node cannot re-sign without that author's custodial key.
+ *  - `ASYNC_PUBLISH_FOREIGN_AUTHOR` (GH#3294): the queued lane cannot take
+ *    another node's KA; the synchronous `vm/publish` can.
  */
 export function respondAuthorSelectionError(res: RequestContext["res"], e: any): boolean {
   if (
     e?.code !== ASSERTION_AUTHOR_NOT_RESIDENT_CODE
     && e?.code !== PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE
+    && e?.code !== ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE
   ) {
     return false;
   }
@@ -72,11 +129,19 @@ export function respondPublicationPricingPolicyError(res: RequestContext["res"],
 
 const ASSERTION_CODE_STATUS: ReadonlyMap<string, number> = new Map([
   ['KA_ASSERTION_ALREADY_FINALIZED', 409],
+  ['FINALIZE_PRECONDITION_FAILED', 409],
+  ['KA_PROMOTE_ACK_REQUIREMENT_CONFLICT', 409],
+  ['KA_SHARE_AUTHOR_MISMATCH', 409],
+  ['KA_SHARE_INVENTORY_SIGNER_UNAVAILABLE', 422],
   ['KA_SLOT_ALREADY_CLAIMED', 409],
   ['KA_RESERVED_ID_MISMATCH', 409],
   ['ASSERTION_EMPTY', 409],
   ['KA_WM_LIFECYCLE_REQUIRED', 409],
   ['KA_WM_LIFECYCLE_CORRUPT', 500],
+  // A write into a sub-graph that neither this node nor the graph's peers it asked hold (#3293).
+  [SUB_GRAPH_NOT_FOUND_CODE, 400],
+  // Trust metadata is protocol-generated; a write that carries it is the caller's error.
+  [USER_AUTHORED_TRUST_LEVEL_CODE, 400],
 ]);
 
 /** Shared typed lifecycle classification; callers retain route-specific recovery. */
@@ -91,70 +156,144 @@ export function respondAssertionCodeError(res: RequestContext["res"], e: any): b
  * Map typed WM/SWM preconditions and integrity failures before message fallbacks.
  * VM publishing keeps its own mapping so chain failures remain server errors.
  */
-export function respondAssertionError(res: RequestContext["res"], e: any, context?: PromoteRecoveryContext): void {
-  if (respondPromoteRecoveryError(res, e, context)) return;
-  if (e?.code === "OVERSIZED_RDF_LITERAL") {
-    jsonResponse(res, 400, oversizedRdfLiteralResponseBody(e));
-    return;
-  }
-  if (isPayloadTooLargeError(e)) {
-    jsonResponse(res, 413, payloadTooLargeResponseBody(e));
-    return;
-  }
-  if (respondIfStoreUnavailable(res, e)) return;
+export function classifyAssertionError(e: any, context?: PromoteRecoveryContext): AssertionFailureResponse {
+  const recovery = classifyPromoteRecoveryError(e, context);
+  if (recovery) return recovery;
+  const failure = classifyAssertionErrorBody(e);
+  return typeof failure.body.error === 'string'
+    ? { ...failure, body: { ...failure.body, error: formatPromoteMessage(e, failure.body.error) } } : failure;
+}
+
+function classifyAssertionErrorBody(e: any): AssertionFailureResponse {
+  const admission = classifyPromoteAdmissionError(e);
+  if (admission) return admission;
+  if (e?.code === "OVERSIZED_RDF_LITERAL") return { status: 400, body: oversizedRdfLiteralResponseBody(e) };
+  if (isPayloadTooLargeError(e)) return { status: 413, body: payloadTooLargeResponseBody(e) };
+  const store = classifyStoreUnavailable(e);
+  if (store) return { status: 503, partialDisposition: 'unavailable', body: store.body, headers: { 'Retry-After': '1' } };
   if (e?.name === "AssertionNotPersistedError" || e?.code === "ASSERTION_NOT_PERSISTED") {
-    jsonResponse(res, 409, {
-      error: e.message,
-      code: "ASSERTION_NOT_PERSISTED",
-      contextGraphId: e.contextGraphId,
-      assertionGraph: e.assertionGraph,
-      expectedTripleCount: e.expectedTripleCount,
-    });
-    return;
+    return { status: 409, body: {
+      error: e.message, code: "ASSERTION_NOT_PERSISTED", contextGraphId: e.contextGraphId,
+      assertionGraph: e.assertionGraph, expectedTripleCount: e.expectedTripleCount,
+    } };
   }
-  // Strict curator-ack gate (OT-RFC-49 curator-leader) on the WM→SWM promote
-  // (swm/share). The curator (authoritative replica) did not confirm, so the
-  // promote was aborted with WM left intact — surface a distinct, actionable
-  // status instead of a 500. The client is TOLD, never silently led to success.
-  if (e?.code === "CURATOR_UNCONFIRMED") {
-    jsonResponse(res, 503, {
-      error: e.message,
-      code: "CURATOR_UNCONFIRMED",
-      curatorDelivery: "unconfirmed",
-      contextGraphId: e.contextGraphId,
-    });
-    return;
+  if (e?.code === "CURATOR_UNCONFIRMED" || e?.code === "CURATOR_REJECTED") {
+    const unconfirmed = e.code === 'CURATOR_UNCONFIRMED';
+    return { status: unconfirmed ? 503 : 409, body: { error: e.message, code: e.code,
+      curatorDelivery: unconfirmed ? 'unconfirmed' : 'rejected', contextGraphId: e.contextGraphId } };
   }
-  if (e?.code === "CURATOR_REJECTED") {
-    jsonResponse(res, 409, {
-      error: e.message,
-      code: "CURATOR_REJECTED",
-      curatorDelivery: "rejected",
-      contextGraphId: e.contextGraphId,
-    });
-    return;
-  }
-  if (respondAssertionCodeError(res, e)) return;
-  // KA-number-floor reconcile couldn't reach the chain (e.g. a rate-limited RPC
-  // 429'd the one-time-per-author read) -> retryable 503, not 500.
-  if (respondIfReconcileUnavailable(res, e)) return;
-  // Transient chain-RPC transport failure (all endpoints exhausted / receipt
-  // lookup failed / timeout) -> retryable 503/504, keyed on err.code so a
-  // genuine on-chain revert (no transport code) still falls through to the
-  // 4xx/500 mapping below. Code-keyed check precedes the message-keyed 400
-  // branch so an exhaustion message that happens to contain "not found"
-  // (e.g. "header not found") is not mis-mapped to a 400.
-  if (respondIfChainRpcTransportError(res, e)) return;
+  const status = ASSERTION_CODE_STATUS.get(e?.code);
+  if (status !== undefined) return { status, body: { error: e.message, code: e.code } };
+  const reconcile = classifyReconcileUnavailable(e);
+  if (reconcile) return { status: 503, body: reconcile };
+  const transport = classifyChainRpcTransportStatus(e);
+  if (transport) return { ...transport, ...(transport.body.code === 'RPC_REQUEST_GOVERNOR_QUEUE_FULL'
+    ? { headers: { 'Retry-After': '1' } } : {}) };
   const msg = e?.message ?? String(e);
-  if (
-    e?.name === "ReservedNamespaceError" ||
-    msg.includes("not found") ||
-    msg.includes("Invalid") ||
-    msg.includes("Unsafe") ||
-    msg.includes("reserved namespace")
-  ) {
-    jsonResponse(res, 400, { error: msg });
-    return;
+  const invalid = e?.name === "ReservedNamespaceError" || msg.includes("not found")
+    || msg.includes("Invalid") || msg.includes("Unsafe") || msg.includes("reserved namespace");
+  return { status: invalid ? 400 : 500, body: { error: msg } };
+}
+
+export function respondAssertionError(res: RequestContext["res"], e: any, context?: PromoteRecoveryContext): void {
+  const failure = classifyAssertionError(e, context);
+  jsonResponse(res, failure.status, failure.body, undefined, failure.headers);
+}
+
+/** Only pre-publication immutable-identity failures receive this client classification. */
+export function respondCatalogPublicationAdmissionError(res: RequestContext['res'], error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error) || error.code !== CATALOG_PUBLICATION_ADMISSION_CODE) return false;
+  jsonResponse(res, 400, { code: CATALOG_PUBLICATION_ADMISSION_CODE, error: error instanceof Error ? error.message : String(error) });
+  return true;
+}
+
+/** Only pre-enqueue failures can attest that this request created no job. */
+export function respondAsyncVmPublishError(
+  res: RequestContext['res'], err: any, phase: 'pre-enqueue' | 'enqueue',
+): void {
+  const noJob = phase === 'pre-enqueue' ? { jobCreated: false } : {};
+  // A store read may have an indeterminate outcome while this request has
+  // not created a publish job. Keep these separate; enqueue itself may
+  // persist a job before throwing, so never make a no-job claim then.
+  const storeUnavailable = classifyStoreUnavailable(err);
+  if (storeUnavailable) {
+    return jsonResponse(res, 503, {
+      ...storeUnavailable.body,
+      ...noJob,
+    }, undefined, { 'Retry-After': '1' });
   }
-  jsonResponse(res, 500, { error: msg });
+  if (phase === 'pre-enqueue' && respondCatalogPublicationAdmissionError(res, err)) return;
+  if (respondPublicationPricingPolicyError(res, err)) return;
+  if (err instanceof AsyncLiftJobConflictError) {
+    return jsonResponse(res, 409, {
+      error: err.message,
+      existingJobId: err.existingJobId,
+    });
+  }
+  // GH#2270 — admission refused to republish a job that may already have sent a
+  // transaction. Deliberately NOT the 409 below: nothing is wrong with the client's
+  // request, and the job KEEPS its lifecycle subject (`existingJobId`).
+  //
+  // PR #2300 r1 (🟡 3809054821) — `retryable` is JOB-SPECIFIC, carried on the error from
+  // the policy module's hasAutomaticRecoveryExit: `true` means an automatic lane exists
+  // that can move THIS job (the proof-first dispatcher re-checks it every recover() tick —
+  // canonical recognition, or the create-only absence release), so re-submitting converges
+  // without an operator; it is still not a deadline — while the chain stays silent the 503
+  // keeps coming. `false` means the record has no automatic exit (a legacy no-nonce create,
+  // an update with no formable recognition question): retrying will 503 forever, and the
+  // by-id clear is the only move.
+  if (err instanceof LiftJobPendingChainProofError) {
+    return jsonResponse(res, 503, {
+      code: err.code,
+      error: `${err.message}. ${err.retryable
+        ? 'Chain recovery re-checks this job every tick and releases it once the chain can '
+          + 'account for the transaction: if it mined, recovery finalizes this job; if it is '
+          + 'provably absent and this job may safely re-run, recovery puts it back on the '
+          + 'queue. A dropped transaction on a job recovery may not re-run blind stays held '
+          + 'until you check it yourself and clear the job with '
+        : 'This job\'s record gives chain recovery no automatic exit (no provable absence '
+          + 'and no formable recognition), so retrying will not release it. Check the '
+          + 'transaction yourself, then clear the job with '
+      }POST /api/publisher/clear-job {"jobId":"${err.existingJobId}","allowPendingTransaction":true}, as the agent that ENQUEUED that job (an agent's override covers only its own admission lane) or with the node-operator token. Without the flag the clear refuses this job.`,
+      retryable: err.retryable,
+      existingJobId: err.existingJobId,
+      // GH#2942 - WHY this job is held (what its record lacks, or whether this node can act on
+      // it), in the vocabulary `retryState.blocker` uses. Additive: the prose above and
+      // `retryable` keep their meaning, and a thrower with no blocker simply omits the key.
+      ...(err.blocker ? { blocker: err.blocker } : {}),
+    });
+  }
+  if (err?.code === "PUBLISH_NOT_FULL_SHARE" || err?.code === "PUBLISH_INTENT_STALE") {
+    return jsonResponse(res, 409, {
+      code: err.code,
+      error: err.message ?? String(err),
+      ...noJob,
+    });
+  }
+  // GH#2273 — a multi-valued SWM head now fails closed in the resolver. That is
+  // transient SERVER-side corruption the sync repair heals, not a stale client
+  // intent, so it must not read as the 409 above (the client would re-share for
+  // nothing) or fall through to a generic 500: 503 + retryable tells the caller to
+  // retry the same enqueue after catch-up converges the head.
+  if (isKnowledgeAssetWorkspaceHeadCorruptError(err)) {
+    return jsonResponse(res, 503, {
+      code: err.code,
+      error: err.message ?? String(err),
+      retryable: true,
+    });
+  }
+  // GH#1778 — several authors share this KA name; the caller must
+  // disambiguate. Surface the candidate authors so the UI/CLI can pick.
+  if (respondAmbiguousAssertionAuthor(res, err)) return;
+  // GH#1786 — must precede the message-keyed 400 below, which would otherwise
+  // capture any author-selection message containing "Invalid"/"must be".
+  if (respondAuthorSelectionError(res, err)) return;
+  if (
+    err.message?.includes("required") ||
+    err.message?.includes("Invalid") ||
+    err.message?.includes("must be")
+  ) {
+    return jsonResponse(res, 400, { error: err.message });
+  }
+  throw err;
 }

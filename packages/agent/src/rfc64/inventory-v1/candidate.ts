@@ -1,4 +1,9 @@
+import type { PagedSwmInventoryCapabilityV1 } from './swm-author-inventory-contracts.js';
+import { CandidateSwmAuthorInventoryV1 } from './candidate-swm-author-inventory.js';
+import { FinalizedPrivateRepairPersistenceV1 } from './finalized-private-repair-persistence.js';
+import { inventoryPersistenceFailure, inheritInventoryPersistenceFailure } from '../inventory-persistence-failure.js';
 import { type Rfc64SwmAuthorInventoryOperationsV1 } from './swm-author-inventory-contracts.js';
+import type { Rfc64SwmInventorySummaryOperationsV1 } from './swm-inventory-summary-v1.js';
 export { createRfc64SwmAuthorInventoryOperationsViewV1, type Rfc64SwmAuthorInventoryOperationsV1 } from './swm-author-inventory-contracts.js';
 import { randomBytes } from 'node:crypto';
 
@@ -50,7 +55,6 @@ import {
   type SignedAuthorCatalogBucketEnvelopeV1,
   type SignedAuthorCatalogHeadEnvelopeV1,
   type SubGraphNameV1,
-  type SwmAuthorInventorySnapshotV1,
   type SwmAuthorInventoryRowV1,
   type VerifiedAuthorCatalogDirectoryPathV1,
   type VerifiedCgSharedProjectionV1,
@@ -72,21 +76,6 @@ import {
 } from './scalars.js';
 import { INVENTORY_V1_STATEMENT_SQL } from './statements.js';
 import {
-  prepareVerifiedMergeSwmAuthorInventoryCommitInputV1,
-  prepareVerifiedSwmAuthorInventoryCommitInputV1,
-} from './swm-author-inventory-auth-v1.js';
-import {
-  encodeSwmAuthorInventoryKeyV1,
-  prepareMergeSwmAuthorInventoryCommitV1,
-  prepareSwmAuthorInventoryCommitV1,
-} from './swm-author-inventory-commit-plan.js';
-import { SwmAuthorInventoryPersistenceV1 } from './swm-author-inventory-persistence.js';
-import {
-  digestRfc64FinalizedPrivatePlacementRepairV1,
-  encodeRfc64FinalizedPrivatePlacementRepairV1,
-  parseRfc64FinalizedPrivatePlacementRepairV1,
-  snapshotRfc64FinalizedPrivatePlacementRepairV1,
-  type Rfc64FinalizedPrivatePlacementRepairV1,
   type Rfc64FinalizedPrivatePlacementRepairOperationsV1,
 } from '../finalized-private-placement-repair-store-v1.js';
 import {
@@ -98,7 +87,6 @@ import type {
   CompareAndSwapMergeSwmAuthorInventoryInputV1,
   CompareAndSwapSwmAuthorInventoryInputV1,
   DeleteSwmAuthorInventoryInputV1,
-  SwmAuthorInventoryCasResultV1,
   SwmAuthorInventoryErrorCodeV1,
 } from './swm-author-inventory-contracts.js';
 export type {
@@ -334,8 +322,10 @@ export class InventoryV1CandidateError extends Error {
 
 export interface Rfc64InventoryV1CandidateApi
   extends Rfc64SwmAuthorInventoryOperationsV1,
+    Rfc64SwmInventorySummaryOperationsV1,
     Rfc64FinalizedPrivatePlacementRepairOperationsV1,
     Rfc64UnregisteredAuthoritySeedOperationsV1 {
+  readonly pagedInventory: PagedSwmInventoryCapabilityV1;
   purgeNextStartupStaleCandidateBatch(): CandidateSessionGcBatchResultV1;
   createCandidateSession(): CandidateSessionV1;
   putVerifiedCandidateBucket(load: VerifiedCandidateBucketLoadV1): CandidateBucketPutResultV1;
@@ -583,7 +573,7 @@ interface DeleteTargetV1 {
 
 type IndeterminateCommitResolutionV1 = 'committed' | 'not-committed';
 
-interface IndeterminateCommitStrategyV1<T> {
+export interface IndeterminateCommitStrategyV1<T> {
   readonly resolve: (result: T) => IndeterminateCommitResolutionV1;
   readonly retry: (result: T) => T;
   readonly resolvedCommittedResult?: (result: T) => T;
@@ -648,9 +638,21 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
   readonly #traversals = new WeakMap<object, TraversalRecordV1>();
   readonly #verifiedRows = new WeakMap<object, VerifiedCandidateCatalogRowRecordV1>();
   readonly #pins = new Map<string, number>();
+  readonly #swm = new CandidateSwmAuthorInventoryV1({
+    assertOpen: () => this.assertOpen(),
+    db: () => this.database,
+    prepare: sql => this.prepare(sql),
+    statement: operation => this.statement(operation),
+    read: operation => this.readTransaction(operation),
+    write: (label, operation, indeterminate) => this.writeTransaction(label, operation, indeterminate),
+    error: swmAuthorInventoryErrorV1,
+    failure: (message, cause) => cause instanceof InventoryV1CandidateError ? cause : databaseError(message, cause),
+  });
+  readonly pagedInventory: PagedSwmInventoryCapabilityV1 = this.#swm.paged;
   #startupPurgeDone = false;
   #committedOverruns = 0;
   #available = true;
+  #unavailableCause: unknown;
   #closed = false;
   #activeWriteDeadline: number | null = null;
   /** Cleared by every applied-head write attempt and every reopen. */
@@ -660,7 +662,7 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
     private database: DatabaseSync,
     private readonly onRequireReopen: (database: DatabaseSync) => DatabaseSync,
     private readonly monotonicNow: () => number = () => performance.now(),
-    private readonly onRejectReopened: (database: DatabaseSync) => void = closeRejectedDatabase,
+    private readonly onRejectReopened: (database: DatabaseSync, cause?: unknown) => void = closeRejectedDatabase,
   ) {}
 
   /** Number of committed write operations whose successful COMMIT crossed a hard budget. */
@@ -853,147 +855,14 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
     }
   }
 
-  readSwmAuthorInventoryHeadDigestV1(
-    inventoryScopeDigest: Digest32V1,
-    authorAddress: EvmAddressV1,
-  ): Digest32V1 | null {
-    this.assertOpen();
-    const persistence = this.swmAuthorInventoryPersistenceV1();
-    const key = encodeSwmAuthorInventoryKeyV1(
-      inventoryScopeDigest, authorAddress, swmAuthorInventoryErrorV1,
-    );
-    return this.readTransaction(() => persistence.readHeadDigest(key));
-  }
-
-  readSwmAuthorInventoryRowV1(
-    inventoryScopeDigest: Digest32V1,
-    authorAddress: EvmAddressV1,
-    kaUal: SwmAuthorInventoryRowV1['kaUal'],
-  ): Readonly<SwmAuthorInventoryRowV1> | null {
-    this.assertOpen();
-    const persistence = this.swmAuthorInventoryPersistenceV1();
-    const key = encodeSwmAuthorInventoryKeyV1(
-      inventoryScopeDigest, authorAddress, swmAuthorInventoryErrorV1,
-    );
-    return this.readTransaction(() => persistence.readRow(key, kaUal));
-  }
-
-  readSwmAuthorInventorySnapshotV1(
-    inventoryScopeDigest: Digest32V1,
-    authorAddress: EvmAddressV1,
-  ): SwmAuthorInventorySnapshotV1 | null {
-    this.assertOpen();
-    const persistence = this.swmAuthorInventoryPersistenceV1();
-    const key = encodeSwmAuthorInventoryKeyV1(
-      inventoryScopeDigest,
-      authorAddress,
-      swmAuthorInventoryErrorV1,
-    );
-    return this.readTransaction(() => persistence.read(key));
-  }
-
-  deleteSwmAuthorInventoryV1(input: DeleteSwmAuthorInventoryInputV1): void {
-    this.assertOpen();
-    const persistence = this.swmAuthorInventoryPersistenceV1();
-    const key = encodeSwmAuthorInventoryKeyV1(
-      input.inventoryScopeDigest,
-      input.authorAddress,
-      swmAuthorInventoryErrorV1,
-    );
-    const expectedHead = digest32ToSqlBlobV1(input.expectedCurrentHeadDigest);
-    const deleteExact = (): void => {
-      const current = persistence.read(key);
-      if (current === null) return;
-      if (current.head.objectDigest !== input.expectedCurrentHeadDigest) {
-        throw swmAuthorInventoryErrorV1(
-          'swm-inventory-cas-conflict',
-          `SWM inventory deletion expected ${input.expectedCurrentHeadDigest}`
-            + ` but found ${current.head.objectDigest}`,
-        );
-      }
-      const statement = this.prepare(INVENTORY_V1_STATEMENT_SQL.deleteSwmAuthorHeadCas);
-      const result = this.statement(() => statement.run({
-        scope: key.scope,
-        author: key.author,
-        expectedHead,
-      }));
-      if (Number(result.changes) !== 1 || persistence.read(key) !== null) {
-        throw swmAuthorInventoryErrorV1(
-          'swm-inventory-database-corrupt',
-          'SWM inventory deletion did not remove exactly the expected head and rows',
-        );
-      }
-    };
-    this.writeTransaction('delete SWM author inventory', deleteExact, {
-      resolve: () => persistence.read(key) === null ? 'committed' : 'not-committed',
-      retry: deleteExact,
-      resolvedCommittedResult: () => undefined,
-    });
-  }
-
-  compareAndSwapSwmAuthorInventoryV1(
-    input: CompareAndSwapSwmAuthorInventoryInputV1,
-  ): SwmAuthorInventoryCasResultV1 {
-    this.assertOpen();
-    const persistence = this.swmAuthorInventoryPersistenceV1();
-    const verified = prepareVerifiedSwmAuthorInventoryCommitInputV1(
-      input,
-      swmAuthorInventoryErrorV1,
-    );
-    const prepared = prepareSwmAuthorInventoryCommitV1(
-      verified,
-      swmAuthorInventoryErrorV1,
-    );
-    try {
-      return this.writeTransaction(
-        'compare-and-swap SWM author inventory',
-        () => persistence.apply(prepared),
-        {
-          resolve: () => persistence.resolve(prepared),
-          retry: () => persistence.apply(prepared),
-          resolvedCommittedResult: () => Object.freeze({
-            status: 'applied' as const,
-            snapshot: prepared.snapshot,
-          }),
-        },
-      );
-    } catch (cause) {
-      if (cause instanceof InventoryV1CandidateError) throw cause;
-      throw databaseError('failed to compare-and-swap SWM author inventory', cause);
-    }
-  }
-
-  compareAndSwapMergeSwmAuthorInventoryV1(
-    input: CompareAndSwapMergeSwmAuthorInventoryInputV1,
-  ): SwmAuthorInventoryCasResultV1 {
-    this.assertOpen();
-    const persistence = this.swmAuthorInventoryPersistenceV1();
-    const verified = prepareVerifiedMergeSwmAuthorInventoryCommitInputV1(
-      input,
-      swmAuthorInventoryErrorV1,
-    );
-    const prepared = prepareMergeSwmAuthorInventoryCommitV1(
-      verified,
-      swmAuthorInventoryErrorV1,
-    );
-    try {
-      return this.writeTransaction(
-        'compare-and-swap exact-merge SWM author inventory',
-        () => persistence.applyExactMerge(prepared),
-        {
-          resolve: () => persistence.resolveExactMerge(prepared),
-          retry: () => persistence.applyExactMerge(prepared),
-          resolvedCommittedResult: () => Object.freeze({
-            status: 'applied' as const,
-            snapshot: prepared.snapshot,
-          }),
-        },
-      );
-    } catch (cause) {
-      if (cause instanceof InventoryV1CandidateError) throw cause;
-      throw databaseError('failed to exact-merge SWM author inventory', cause);
-    }
-  }
+  listSwmAuthorInventoryScopesV1() { return this.#swm.listSwmAuthorInventoryScopesV1(); }
+  listSwmAuthorInventorySummariesV1() { return this.#swm.listSwmAuthorInventorySummariesV1(); }
+  readSwmAuthorInventoryHeadDigestV1(scope: Digest32V1, author: EvmAddressV1) { return this.#swm.readSwmAuthorInventoryHeadDigestV1(scope, author); }
+  readSwmAuthorInventoryRowV1(scope: Digest32V1, author: EvmAddressV1, kaUal: SwmAuthorInventoryRowV1['kaUal']) { return this.#swm.readSwmAuthorInventoryRowV1(scope, author, kaUal); }
+  readSwmAuthorInventorySnapshotV1(scope: Digest32V1, author: EvmAddressV1) { return this.#swm.readSwmAuthorInventorySnapshotV1(scope, author); }
+  deleteSwmAuthorInventoryV1(input: DeleteSwmAuthorInventoryInputV1): void { this.#swm.deleteSwmAuthorInventoryV1(input); }
+  compareAndSwapSwmAuthorInventoryV1(input: CompareAndSwapSwmAuthorInventoryInputV1) { return this.#swm.compareAndSwapSwmAuthorInventoryV1(input); }
+  compareAndSwapMergeSwmAuthorInventoryV1(input: CompareAndSwapMergeSwmAuthorInventoryInputV1) { return this.#swm.compareAndSwapMergeSwmAuthorInventoryV1(input); }
 
   putVerifiedCandidateBucket(load: VerifiedCandidateBucketLoadV1): CandidateBucketPutResultV1 {
     this.assertOpen();
@@ -1327,98 +1196,24 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
     }
   }
 
-  listFinalizedPrivatePlacementRepairs(): readonly Readonly<Rfc64FinalizedPrivatePlacementRepairV1>[] {
-    this.assertOpen();
-    return this.readTransaction(() => {
-      const query = this.prepare(INVENTORY_V1_STATEMENT_SQL.listFinalizedPrivatePlacementRepairs);
-      const rows = this.statement(() => query.all() as SqlRowV1[]);
-      return Object.freeze(rows.map((row) => this.decodeFinalizedPrivatePlacementRepair(row)));
-    });
-  }
-
-  putFinalizedPrivatePlacementRepair(
-    input: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
-  ): void {
-    this.assertOpen();
-    const repair = snapshotRfc64FinalizedPrivatePlacementRepairV1(input);
-    const bytes = encodeRfc64FinalizedPrivatePlacementRepairV1(repair);
-    const digest = digestRfc64FinalizedPrivatePlacementRepairV1(bytes);
-    const repairJson = new TextDecoder().decode(bytes);
-    this.writeTransaction('put finalized-private placement repair', () => {
-      const statement = this.prepare(
-        INVENTORY_V1_STATEMENT_SQL.insertFinalizedPrivatePlacementRepair,
-      );
-      const result = this.statement(() => statement.run({ repairDigest: digest, repairJson }));
-      if (Number(result.changes) === 0) {
-        const existing = this.readFinalizedPrivatePlacementRepairRow(digest);
-        if (existing?.repair_json !== repairJson) {
-          throw new InventoryV1CandidateError(
-            'candidate-database-corrupt',
-            'finalized-private placement repair digest is not bound to its bytes',
-          );
-        }
-      }
-    }, {
-      resolve: () => this.readFinalizedPrivatePlacementRepairRow(digest) === null
-        ? 'not-committed' : 'committed',
-      retry: () => {
-        const statement = this.prepare(
-          INVENTORY_V1_STATEMENT_SQL.insertFinalizedPrivatePlacementRepair,
-        );
-        this.statement(() => statement.run({ repairDigest: digest, repairJson }));
-      },
-    });
-  }
-
-  deleteFinalizedPrivatePlacementRepair(
-    input: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
-  ): void {
-    this.assertOpen();
-    const repair = snapshotRfc64FinalizedPrivatePlacementRepairV1(input);
-    const bytes = encodeRfc64FinalizedPrivatePlacementRepairV1(repair);
-    const digest = digestRfc64FinalizedPrivatePlacementRepairV1(bytes);
-    const repairJson = new TextDecoder().decode(bytes);
-    this.writeTransaction('delete finalized-private placement repair', () => {
-      const current = this.readFinalizedPrivatePlacementRepairRow(digest);
-      if (current === null) return;
-      if (current.repair_json !== repairJson) {
-        throw new InventoryV1CandidateError(
-          'candidate-database-corrupt',
-          'finalized-private placement repair changed before deletion',
-        );
-      }
-      const statement = this.prepare(
-        INVENTORY_V1_STATEMENT_SQL.deleteFinalizedPrivatePlacementRepair,
-      );
-      const result = this.statement(() => statement.run({ repairDigest: digest, repairJson }));
-      if (Number(result.changes) !== 1) {
-        throw new InventoryV1CandidateError(
-          'candidate-database-corrupt',
-          'finalized-private placement repair deletion did not remove exactly one row',
-        );
-      }
-    }, {
-      resolve: () => this.readFinalizedPrivatePlacementRepairRow(digest) === null
-        ? 'committed' : 'not-committed',
-      retry: () => {
-        const statement = this.prepare(
-          INVENTORY_V1_STATEMENT_SQL.deleteFinalizedPrivatePlacementRepair,
-        );
-        this.statement(() => statement.run({ repairDigest: digest, repairJson }));
-      },
-    });
-  }
-
-  private readFinalizedPrivatePlacementRepairRow(
-    digest: Uint8Array,
-  ): SqlRowV1 | null {
-    const query = this.prepare(
-      `SELECT repair_digest, repair_json
-       FROM rfc64_finalized_private_placement_repairs_v1
-       WHERE repair_digest = :repairDigest;`,
-    );
-    return (this.statement(() => query.get({ repairDigest: digest })) as SqlRowV1 | undefined) ?? null;
-  }
+  private readonly finalizedRepairPersistence = new FinalizedPrivateRepairPersistenceV1({
+    assertOpen: () => this.assertOpen(), prepare: (sql) => this.prepare(sql),
+    statement: (run) => this.statement(run), read: (run) => this.readTransaction(run),
+    write: (label, run, strategy) => this.writeTransaction(label, run, strategy),
+    corrupt: (message) => new InventoryV1CandidateError('candidate-database-corrupt', message),
+  });
+  readonly listFinalizedPrivatePlacementRepairsAsync =
+    this.finalizedRepairPersistence.listFinalizedPrivatePlacementRepairsAsync.bind(this.finalizedRepairPersistence);
+  readonly listFinalizedPrivatePlacementRepairs =
+    this.finalizedRepairPersistence.listFinalizedPrivatePlacementRepairs.bind(this.finalizedRepairPersistence);
+  readonly putFinalizedPrivatePlacementRepair =
+    this.finalizedRepairPersistence.putFinalizedPrivatePlacementRepair.bind(this.finalizedRepairPersistence);
+  readonly deleteFinalizedPrivatePlacementRepair =
+    this.finalizedRepairPersistence.deleteFinalizedPrivatePlacementRepair.bind(this.finalizedRepairPersistence);
+  readonly readFinalizedPrivatePlacementFailure =
+    this.finalizedRepairPersistence.readFinalizedPrivatePlacementFailure.bind(this.finalizedRepairPersistence);
+  readonly writeFinalizedPrivatePlacementFailures =
+    this.finalizedRepairPersistence.writeFinalizedPrivatePlacementFailures.bind(this.finalizedRepairPersistence);
 
   readUnregisteredAuthoritySeedV1(
     networkId: NetworkIdV1,
@@ -1520,34 +1315,6 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
         { cause },
       );
     }
-  }
-
-  private decodeFinalizedPrivatePlacementRepair(
-    row: SqlRowV1,
-  ): Readonly<Rfc64FinalizedPrivatePlacementRepairV1> {
-    if (!(row.repair_digest instanceof Uint8Array)
-      || row.repair_digest.byteLength !== 32
-      || typeof row.repair_json !== 'string') {
-      throw new InventoryV1CandidateError(
-        'candidate-database-corrupt',
-        'finalized-private placement repair row has invalid storage types',
-      );
-    }
-    const bytes = new TextEncoder().encode(row.repair_json);
-    const repair = parseRfc64FinalizedPrivatePlacementRepairV1(bytes);
-    if (!sqlBlobsEqualV1(
-      row.repair_digest,
-      digestRfc64FinalizedPrivatePlacementRepairV1(bytes),
-    ) || !sqlBlobsEqualV1(
-      bytes,
-      encodeRfc64FinalizedPrivatePlacementRepairV1(repair),
-    )) {
-      throw new InventoryV1CandidateError(
-        'candidate-database-corrupt',
-        'finalized-private placement repair row is not canonical or digest-bound',
-      );
-    }
-    return repair;
   }
 
   private assertCandidateHeadBinding(
@@ -1686,6 +1453,7 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#swm.flat.clearVerifiedRows();
     this.#available = false;
     this.invalidateTraversals();
     this.#sessionRecords.clear();
@@ -2208,14 +1976,6 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
     );
   }
 
-  private swmAuthorInventoryPersistenceV1(): SwmAuthorInventoryPersistenceV1 {
-    return new SwmAuthorInventoryPersistenceV1({
-      prepare: (sql) => this.prepare(sql),
-      statement: <T>(operation: () => T): T => this.statement(operation),
-      error: swmAuthorInventoryErrorV1,
-    });
-  }
-
   private captureDeleteTarget(row: SqlRowV1): DeleteTargetV1 {
     const key: EncodedLoadKeyV1 = {
       session: assertSqlKeyBlob(row.session_id, 32, 'selected session_id'),
@@ -2422,7 +2182,7 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
         const overBudget = cause instanceof LatencyBudgetSignal || rollback.overran;
         if (rollback.failed || overBudget) {
           try {
-            this.requireReopen(writeDeadline);
+            this.requireReopen();
           } catch (reopenCause) {
             if (overBudget) throw latencyBudgetError(cause);
             throw reopenCause;
@@ -2442,7 +2202,7 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
         const overBudget = cause instanceof LatencyBudgetSignal || rollback.overran;
         if (rollback.failed || overBudget) {
           try {
-            this.requireReopen(writeDeadline);
+            this.requireReopen();
           } catch (reopenCause) {
             if (overBudget) throw latencyBudgetError(cause);
             throw reopenCause;
@@ -2468,13 +2228,13 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
           // post-call budget check failed. Its durable outcome is therefore
           // known committed even if the mandatory verified reopen later fails.
           this.#committedOverruns += 1;
-          this.reopenAfterKnownCommit(writeDeadline);
+          this.reopenAfterKnownCommit();
           return result;
         }
         // Never issue ROLLBACK after an indeterminate COMMIT. Close the low-level
         // handle, perform the foundation's full verified reopen, and inspect only
         // the immutable key set captured by the failed attempt.
-        this.requireReopen(writeDeadline);
+        this.requireReopen();
         if (indeterminate === undefined) {
           throw databaseError(
             `${label} COMMIT failed without an exact-key outcome resolver`,
@@ -2482,13 +2242,15 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
           );
         }
         let resolution: IndeterminateCommitResolutionV1;
+        let resolutionStarted = false;
         try {
           this.assertWriteDeadline('before indeterminate COMMIT resolution');
+          resolutionStarted = true;
           resolution = indeterminate.resolve(result);
           this.assertWriteDeadline('after indeterminate COMMIT resolution');
         } catch (resolutionCause) {
           if (resolutionCause instanceof LatencyBudgetSignal) {
-            this.requireReopen(writeDeadline);
+            if (resolutionStarted) this.requireReopen();
             throw latencyBudgetError(resolutionCause);
           }
           throw resolutionCause;
@@ -2524,7 +2286,7 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
         || transactionElapsed >= WRITE_TRANSACTION_LATENCY_BUDGET_MS
       ) {
         this.#committedOverruns += 1;
-        this.reopenAfterKnownCommit(writeDeadline);
+        this.reopenAfterKnownCommit();
       }
       return result;
     } finally {
@@ -2559,14 +2321,14 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
     return this.statement(() => this.database.prepare(sql));
   }
 
-  private requireReopen(writeDeadline = this.#activeWriteDeadline): void {
+  private requireReopen(): void {
     if (this.#closed || !this.#available) {
-      throw new InventoryV1CandidateError(
-        'candidate-database-error',
-        'candidate inventory is unavailable and cannot reopen',
-      );
+      throw inheritInventoryPersistenceFailure(new InventoryV1CandidateError(
+        'candidate-database-error', 'candidate inventory is unavailable and cannot reopen',
+        { cause: this.#unavailableCause }), this.#closed ? undefined : this.#unavailableCause);
     }
     this.invalidateTraversals();
+    this.#swm.flat.clearVerifiedRows();
     // A new low-level handle: nothing listed through the old one is reused.
     this.#appliedCatalogHeadsSnapshot = null;
     const previous = this.database;
@@ -2576,23 +2338,28 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
     this.#available = false;
     let reopened: DatabaseSync | null = null;
     try {
+      // Repair has its own bounded lifetime. The failed operation's deadline
+      // remains unchanged for its outcome, exact-key resolution and retry.
       const beforeReopen = this.monotonicNow();
+      const repairDeadline = beforeReopen + WRITE_TRANSACTION_LATENCY_BUDGET_MS;
       reopened = this.onRequireReopen(previous);
       if (reopened === previous) {
         throw new Error('verified reopen provider returned the abandoned low-level handle');
       }
       const afterReopen = this.monotonicNow();
-      assertReopenDeadline(beforeReopen, writeDeadline, 'before verified reopen');
-      assertReopenDeadline(afterReopen, writeDeadline, 'after verified reopen');
-      assertUsableReopenedDatabase(reopened, this.monotonicNow, writeDeadline);
+      assertReopenDeadline(beforeReopen, repairDeadline, 'before verified reopen');
+      assertReopenDeadline(afterReopen, repairDeadline, 'after verified reopen');
+      assertUsableReopenedDatabase(reopened, this.monotonicNow, repairDeadline);
       this.database = reopened;
       this.#available = true;
+      this.#unavailableCause = undefined;
     } catch (cause) {
+      this.#unavailableCause = cause instanceof LatencyBudgetSignal ? latencyBudgetError(cause) : cause;
       // A lifecycle owner may attach the replacement before returning it.
       // Detach first and close second so a rejected identity/probe/deadline
       // result can never leave the foundation pointing at a stale handle.
       if (reopened !== null) {
-        try { this.onRejectReopened(reopened); } catch { /* remain unavailable */ }
+        try { this.onRejectReopened(reopened, this.#unavailableCause); } catch { /* remain unavailable */ }
       }
       // Direct/internal providers are required to abandon the prior handle,
       // but a malformed provider might return before doing so.
@@ -2604,11 +2371,9 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
       ) {
         throw cause;
       }
-      throw new InventoryV1CandidateError(
-        'candidate-database-error',
-        'verified low-level inventory reopen failed; the foundation remains unavailable',
-        { cause },
-      );
+      throw inheritInventoryPersistenceFailure(new InventoryV1CandidateError(
+        'candidate-database-error', 'verified low-level inventory reopen failed; the foundation remains unavailable',
+        { cause }), this.#unavailableCause);
     }
   }
 
@@ -2617,9 +2382,9 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
    * reopen fails. Preserve its result, but make every subsequent API fail
    * closed through #available/the owning foundation's closed connection.
    */
-  private reopenAfterKnownCommit(writeDeadline: number): void {
+  private reopenAfterKnownCommit(): void {
     try {
-      this.requireReopen(writeDeadline);
+      this.requireReopen();
     } catch {
       // requireReopen already marked the candidate adapter unavailable and the
       // foundation callback closed/detached the low-level connection.
@@ -2690,12 +2455,10 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
 
   private assertOpen(): void {
     if (this.#closed || !this.#available) {
-      throw new InventoryV1CandidateError(
-        'candidate-database-error',
-        this.#closed
-          ? 'candidate inventory adapter is closed'
+      throw inheritInventoryPersistenceFailure(new InventoryV1CandidateError(
+        'candidate-database-error', this.#closed ? 'candidate inventory adapter is closed'
           : 'candidate inventory adapter is unavailable after failed verified reopen',
-      );
+        { cause: this.#unavailableCause }), this.#closed ? undefined : this.#unavailableCause);
     }
   }
 
@@ -2873,12 +2636,7 @@ function appliedHeadCasConflict(
 }
 
 function swmAuthorInventoryErrorV1(
-  code: Extract<
-    InventoryV1CandidateErrorCode,
-    | 'swm-inventory-input'
-    | 'swm-inventory-cas-conflict'
-    | 'swm-inventory-database-corrupt'
-  >,
+  code: SwmAuthorInventoryErrorCodeV1,
   message: string,
   options: ErrorOptions = {},
 ): InventoryV1CandidateError {
@@ -3315,7 +3073,7 @@ function isSqliteUniqueOrPrimaryKeyConstraint(cause: unknown): boolean {
 function assertUsableReopenedDatabase(
   value: unknown,
   monotonicNow: () => number,
-  writeDeadline: number | null,
+  repairDeadline: number,
 ): asserts value is DatabaseSync {
   if (
     typeof value !== 'object'
@@ -3327,7 +3085,7 @@ function assertUsableReopenedDatabase(
     throw new Error('verified reopen provider returned an invalid low-level handle');
   }
   const startedAt = monotonicNow();
-  assertReopenDeadline(startedAt, writeDeadline, 'before verified reopen SQL probe');
+  assertReopenDeadline(startedAt, repairDeadline, 'before verified reopen SQL probe');
   const probe = (value as DatabaseSync).prepare(
     'SELECT 1 AS rfc64_verified_reopen_probe',
   ).get() as Record<string, unknown> | undefined;
@@ -3337,7 +3095,7 @@ function assertUsableReopenedDatabase(
       callCompleted: true,
     });
   }
-  assertReopenDeadline(completedAt, writeDeadline, 'after verified reopen SQL probe');
+  assertReopenDeadline(completedAt, repairDeadline, 'after verified reopen SQL probe');
   if (probe?.rfc64_verified_reopen_probe !== 1) {
     throw new Error('verified reopen provider returned a nonfunctional low-level handle');
   }
@@ -3345,11 +3103,11 @@ function assertUsableReopenedDatabase(
 
 function assertReopenDeadline(
   now: number,
-  writeDeadline: number | null,
+  repairDeadline: number,
   label: string,
 ): void {
-  if (writeDeadline !== null && now >= writeDeadline) {
-    throw new LatencyBudgetSignal(`${label} reached the absolute 30000 ms write deadline`);
+  if (now >= repairDeadline) {
+    throw new LatencyBudgetSignal(`${label} reached the absolute 30000 ms repair deadline`);
   }
 }
 
@@ -3363,15 +3121,15 @@ function normalizeCandidateError(message: string, cause: unknown): InventoryV1Ca
 }
 
 function databaseError(message: string, cause: unknown): InventoryV1CandidateError {
-  return new InventoryV1CandidateError('candidate-database-error', message, { cause });
+  return inventoryPersistenceFailure(new InventoryV1CandidateError('candidate-database-error', message, { cause }));
 }
 
 function latencyBudgetError(cause: unknown): InventoryV1CandidateError {
-  return new InventoryV1CandidateError(
+  return inventoryPersistenceFailure(new InventoryV1CandidateError(
     'latency-budget-exceeded',
     'SQL-1 latency budget was exceeded; the result was discarded and verified reopen is required',
     { cause },
-  );
+  ));
 }
 
 function invalidLoad(message: string): never {

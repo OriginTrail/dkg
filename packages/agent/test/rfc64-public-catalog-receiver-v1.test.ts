@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   Rfc64PublicCatalogReceiverV1,
+  normalizeRfc64PublicCatalogReceiverReconcilerV1,
   type Rfc64PublicCatalogLegacyReceiverReconcilerV1,
   type Rfc64PublicCatalogReceiverTerminalEventV1,
   type Rfc64PublicCatalogReceiverReconcilerV1,
@@ -1689,5 +1690,29 @@ describe('RFC-64 public catalog receiver scheduler v1', () => {
       [postCloseAmbientHead, 'closed'],
       [postCloseAwaitedHead, 'closed'],
     ]);
+  });
+});
+
+describe('normalized receiver satisfaction capabilities', () => {
+  it.each(['current', 'legacy'] as const)('defaults durable satisfaction to the %s contract and retains its receiver', async kind => {
+    const source = { marker: true, reconcileHead: vi.fn(),
+      ...(kind === 'current' ? { async isHeadSatisfied() { return this.marker; } }
+        : { async isHeadApplied() { return this.marker; } }) };
+    const normalized = normalizeRfc64PublicCatalogReceiverReconcilerV1(source as Rfc64PublicCatalogReceiverReconcilerV1);
+    expect(normalized.isHeadDurablySatisfied).toBe(normalized.isHeadSatisfied);
+    expect(await normalized.isHeadDurablySatisfied(announcement())).toBe(true);
+    source.marker = false;
+    expect(await normalized.isHeadSatisfied(announcement())).toBe(false);
+  });
+  it('preserves distinct durable and known checks with their receiver', async () => {
+    const source = { durable: true, reconcileHead: vi.fn(), isHeadSatisfied: async () => false,
+      async isHeadDurablySatisfied() { return this.durable; },
+      isHeadKnownSatisfied() { return this.durable; } };
+    const normalized = normalizeRfc64PublicCatalogReceiverReconcilerV1(source);
+    expect(await normalized.isHeadSatisfied(announcement())).toBe(false);
+    expect(await normalized.isHeadDurablySatisfied(announcement())).toBe(true);
+    expect(normalized.isHeadKnownSatisfied?.(announcement())).toBe(true);
+    source.durable = false;
+    expect(await normalized.isHeadDurablySatisfied(announcement())).toBe(false);
   });
 });

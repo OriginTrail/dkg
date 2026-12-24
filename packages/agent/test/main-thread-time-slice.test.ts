@@ -50,7 +50,12 @@ describe('main-thread turn', () => {
     spin(50);
     expect(read).toBe(false);
 
-    for (let turn = 0; turn < 50 && !read; turn += 1) await yieldMainThread();
+    // The read takes several thread-pool steps (open, stat, read, close), and
+    // a turn can end before the pool finishes the next one. So bound the wait
+    // by time, not by a count of turns: a yield that never reaches the I/O
+    // phase still leaves the read undelivered.
+    const until = performance.now() + 5_000;
+    while (!read && performance.now() < until) await yieldMainThread();
 
     expect(read).toBe(true);
   });
@@ -110,6 +115,37 @@ describe('main-thread time slice', () => {
     // Nothing is awaited after the loop, so the timer can only have run in a
     // turn the loop gave up.
     expect(timerRanAtIteration).toBeGreaterThan(0);
+  });
+
+  it('returns no promise until the iteration budget is reached, then resets it', async () => {
+    vi.spyOn(performance, 'now').mockReturnValue(1_000);
+    const checkpoint = createMainThreadTimeSlice({ sliceMs: 8, maxIterations: 3 });
+    const probe = macrotaskProbe();
+    expect(checkpoint()).toBeUndefined();
+    expect(checkpoint()).toBeUndefined();
+    expect(probe.reached).toBe(false);
+    const turn = checkpoint();
+    expect(turn).toBeInstanceOf(Promise);
+    await turn;
+    expect(probe.reached).toBe(true);
+    expect(checkpoint()).toBeUndefined();
+    expect(checkpoint()).toBeUndefined();
+    await checkpoint();
+  });
+
+  it('yields on the time budget before the iteration limit and resets both budgets', async () => {
+    const now = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const checkpoint = createMainThreadTimeSlice({ sliceMs: 8, maxIterations: 32 });
+    now.mockReturnValue(7.9);
+    expect(checkpoint()).toBeUndefined();
+    now.mockReturnValue(8);
+    const probe = macrotaskProbe();
+    await checkpoint();
+    expect(probe.reached).toBe(true);
+    for (let i = 0; i < 31; i++) expect(checkpoint()).toBeUndefined();
+    const turn = checkpoint();
+    expect(turn).toBeInstanceOf(Promise);
+    await turn;
   });
 
   it('honours a caller-chosen slice length', async () => {

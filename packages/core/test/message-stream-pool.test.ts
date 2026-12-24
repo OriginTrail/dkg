@@ -279,6 +279,50 @@ describe('MessageStreamPool', () => {
     await pool.close();
   });
 
+  it('tells a request submitted as its frame is written: not while its stream opens, nor behind an earlier request, and ignores a throwing hook', async () => {
+    let finishDial!: () => void;
+    const dialHeld = new Promise<void>((resolve) => { finishDial = resolve; });
+    const node = makeFakeNode({
+      onDial: async () => {
+        await dialHeld;
+        return new FakeStream();
+      },
+    });
+    const pool = new MessageStreamPool(node, {
+      peerIdFromString: stubPeerIdFromString,
+      keepaliveIntervalMs: 0,
+      idleTimeoutMs: 0,
+    });
+    const told: string[] = [];
+    const tell = (name: string) => () => {
+      told.push(name);
+      throw new Error('a failing hook');
+    };
+
+    const a = pool.send(PEER_A, new TextEncoder().encode('a'), { onSubmitted: tell('a') });
+    const b = pool.send(PEER_A, new TextEncoder().encode('b'), { onSubmitted: tell('b') });
+    await flush();
+    await flush();
+    expect(node.state.dials.get(PEER_A)).toBe(1);
+    expect(told).toEqual([]);
+
+    finishDial();
+    await flush();
+    await flush();
+    expect(told).toEqual(['a']);
+    const s = node.state.streams.get(PEER_A)!;
+    s.feed(encodeFrame(FrameType.RESPONSE, new TextEncoder().encode('A')));
+    expect(new TextDecoder().decode(await a)).toBe('A');
+
+    await flush();
+    await flush();
+    expect(told).toEqual(['a', 'b']);
+    s.feed(encodeFrame(FrameType.RESPONSE, new TextEncoder().encode('B')));
+    expect(new TextDecoder().decode(await b)).toBe('B');
+
+    await pool.close();
+  });
+
   it('opens separate streams per peer (no cross-contamination)', async () => {
     const node = makeFakeNode();
     const pool = new MessageStreamPool(node, {
@@ -637,6 +681,39 @@ describe('MessageStreamPool', () => {
       .feed(encodeFrame(FrameType.RESPONSE, new TextEncoder().encode('ok2')));
     expect(new TextDecoder().decode(await second)).toBe('ok2');
 
+    await pool.close();
+  });
+
+  // The relay-only gate retires the stream on a later send's pass. A request
+  // that `send()` took but that still awaits the open sits neither in flight
+  // nor in the queue; retiring the stream under it would fail it with "pool
+  // closed" although the pool is open.
+  it('closePeerIfIdle leaves a stream alone while a request sent to it is on its way to the queue', async () => {
+    const node = makeFakeNode();
+    const pool = new MessageStreamPool(node, {
+      peerIdFromString: stubPeerIdFromString,
+      keepaliveIntervalMs: 0,
+      idleTimeoutMs: 0,
+    });
+    const encode = (text: string) => new TextEncoder().encode(text);
+    const first = pool.send(PEER_A, encode('one'));
+    await flush();
+    await flush();
+    const stream = node.state.streams.get(PEER_A)!;
+    stream.feed(encodeFrame(FrameType.RESPONSE, encode('ok1')));
+    await first;
+    await flush();
+
+    const second = pool.send(PEER_A, encode('two'));
+    await expect(pool.closePeerIfIdle(PEER_A)).resolves.toBe(false);
+    await flush();
+    stream.feed(encodeFrame(FrameType.RESPONSE, encode('ok2')));
+    expect(new TextDecoder().decode(await second)).toBe('ok2');
+    expect(node.state.dials.get(PEER_A)).toBe(1);
+
+    // Answered, the stream is quiescent again and the retire lands.
+    await flush();
+    await expect(pool.closePeerIfIdle(PEER_A)).resolves.toBe(true);
     await pool.close();
   });
 

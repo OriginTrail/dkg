@@ -1,3 +1,4 @@
+import { ValidatedRpcEndpoint } from '../src/validated-rpc-endpoint.js';
 import { ethers } from 'ethers';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -379,19 +380,20 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
   });
 
   it.each([
-    ['zero observed ids', 0n, ethers.ZeroHash],
-    ['a stale null result', 1n, ethers.ZeroHash],
-    ['a stale positive result', 1n, NAME_HASH],
-  ])('fails closed before returning %s while a current backend high-water is unknown', async (
+    ['zero observed ids', 0n, ethers.ZeroHash, null],
+    ['a null result', 1n, ethers.ZeroHash, null],
+    ['a positive result', 1n, NAME_HASH, 1n],
+  ])('returns %s from two of three backends while the high-water of the third is unknown', async (
     _scenario,
     respondingHighWater,
     slotHash,
+    expected,
   ) => {
-    const unavailable = { id: 'unavailable-current-backend' };
-    const laggingA = { id: 'lagging-a' };
-    const laggingB = { id: 'lagging-b' };
-    const { adapter, fence } = providerQuorumFixture({
-      providers: [unavailable, laggingA, laggingB],
+    const unavailable = { id: 'unavailable' };
+    const respondingA = { id: 'responding-a' };
+    const respondingB = { id: 'responding-b' };
+    const { adapter } = providerQuorumFixture({
+      providers: [unavailable, respondingA, respondingB],
       readHighWater: async (provider) => {
         if (provider === unavailable) {
           throw Object.assign(new Error('high-water timed out'), { code: 'RPC_TIMEOUT' });
@@ -401,10 +403,7 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
       readNameHash: async () => slotHash,
     });
 
-    await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(
-      /incomplete registry high-water coverage during current-slot resolution; 2 of 3/i,
-    );
-    expect(fence.currentSlotRevision).toBe(0);
+    await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).resolves.toBe(expected);
   });
 
   it('keeps the unavailable-provider count attached to the typed high-water snapshot', async () => {
@@ -439,7 +438,7 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     });
 
     await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(
-      /insufficient covering RPC quorum.*1 of 3 backends responded, need 2/i,
+      /incomplete registry high-water coverage.*1 of 3 backends responded, need 2/i,
     );
     expect(fence.currentSlotRevision).toBe(0);
   });
@@ -479,7 +478,7 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     const second = { id: 'second' };
     adapter.providers = [first, second];
     adapter.rpcUrls = ['http://first.invalid', 'http://second.invalid'];
-    adapter.ensureConfiguredStaticChainIdValidated = vi.fn(async () => 31337n);
+    adapter.validatedRpcEndpoint = vi.fn((provider) => new ValidatedRpcEndpoint(provider, 'https://fixture.invalid'));
     adapter.contracts = {
       contextGraphStorage: {
         getAddress: vi.fn(async () => '0x00000000000000000000000000000000000000c6'),
@@ -577,7 +576,7 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     const current = { id: 'current' };
     adapter.providers = [lagging, current];
     adapter.rpcUrls = ['http://lagging.invalid', 'http://current.invalid'];
-    adapter.ensureConfiguredStaticChainIdValidated = vi.fn(async () => 31337n);
+    adapter.validatedRpcEndpoint = vi.fn((provider) => new ValidatedRpcEndpoint(provider, 'https://fixture.invalid'));
     adapter.contracts = {
       contextGraphStorage: {
         getAddress: vi.fn(async () => '0x00000000000000000000000000000000000000c6'),
@@ -606,8 +605,8 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     );
     expect(getLatestContextGraphId).toHaveBeenCalledTimes(2);
     expect(getNameHash).toHaveBeenCalledWith(current, 2n);
-    expect(adapter.ensureConfiguredStaticChainIdValidated).toHaveBeenCalledWith(lagging);
-    expect(adapter.ensureConfiguredStaticChainIdValidated).toHaveBeenCalledWith(current);
+    expect(adapter.validatedRpcEndpoint).toHaveBeenCalledWith(lagging);
+    expect(adapter.validatedRpcEndpoint).toHaveBeenCalledWith(current);
   });
 
   it('never exceeds four concurrent getNameHash reads and still scans the full range', async () => {

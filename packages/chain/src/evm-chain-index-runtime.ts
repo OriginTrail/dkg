@@ -29,6 +29,7 @@ import type {
   ChainEventLogAuthoritySource,
   ChainEventLogBinding,
   ChainEventLogEventScanIdentity,
+  ChainEventLogEventScanLease,
   ChainEventLogHubRotationWindow,
 } from './chain-event-log-binding.js';
 import {
@@ -37,7 +38,6 @@ import {
   ChainIndexTick,
   chainEventLogFloorKey,
   chainEventLogStateReadRefusal,
-  chainEventLogTopicSetVersion,
   chainIndexAuthorityAnchorHolds,
   createChainEventLogSubscription,
   createChainIndexAuthorityPageSource,
@@ -320,7 +320,7 @@ export function createEvmChainIndexRuntime(
   options: EvmChainIndexRuntimeOptions,
 ): EvmChainIndexRuntime {
   const registry = chainIndexRegistry(options);
-  const eventScanTopicSetVersion = chainEventLogTopicSetVersion(registry.topicSet());
+  const eventScanTopicSetVersion = registry.topicSetVersion();
   const readTip = options.readTipProvider;
   const now = options.now ?? (() => Date.now());
 
@@ -414,6 +414,7 @@ export function createEvmChainIndexRuntime(
 
   const runner = new ChainIndexRunner(tick, {
     intervalMs: options.intervalMs,
+    reorgHoldbackBlocks: options.reorgHoldbackBlocks,
     // The authority anchor is provably the binding reader bound: it is the Hub
     // window's `max(3T, 15s)` with an additional 5-minute ceiling, so it can
     // never be wider and becomes strictly narrower for large T. Passing it
@@ -547,10 +548,7 @@ export function createEvmChainIndexRuntime(
    */
   async function readEventScanLease(
     identity: ChainEventLogEventScanIdentity,
-  ): Promise<Readonly<{
-    throughBlockNumber: number;
-    holds(): Promise<boolean>;
-  }> | undefined> {
+  ): Promise<ChainEventLogEventScanLease | undefined> {
     const event = identity.eventType === 'ContextGraphCreated'
       ? {
           family: 'context-graph-authority' as const,
@@ -608,6 +606,7 @@ export function createEvmChainIndexRuntime(
     const revision = state.cursor.revision;
     return Object.freeze({
       throughBlockNumber: horizon,
+      blocksBehindHead: state.cursor.head.number - horizon,
       async holds(): Promise<boolean> {
         const current = await options.store.load(options.scope);
         if (

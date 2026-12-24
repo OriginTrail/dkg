@@ -2277,9 +2277,12 @@ describe('EVMChainAdapter constructor / getters (no init)', () => {
     };
     await expect(a.startHubRotationListener()).resolves.toBeUndefined();
 
-    expect(provider.getBlockNumber.calls).toEqual([[]]);
-    expect(provider.getLogs.calls).toEqual([]);
-    expect(a.hubRotationPoller.isStarted).toBe(true);
+    try {
+      // The optional indexed source is consulted asynchronously before live fallback.
+      await vi.waitFor(() => expect(provider.getBlockNumber.calls).toEqual([[]]));
+      expect(provider.getLogs.calls).toEqual([]);
+      expect(a.hubRotationPoller.isStarted).toBe(true);
+    } finally { a.hubRotationPoller.stop(); }
   });
 
   it('startHubRotationListener refuses partial Hub rotation event ABI', async () => {
@@ -4807,6 +4810,14 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
     expect((a as any).provider.getBalance.calls.length).toBeGreaterThan(afterFirst); // forceRefresh re-reads
   });
 
+  it('readPublisherWalletBalances reads fresh native and TRAC balances past the cache (#3591)', async () => {
+    const { a, walletA, nativeByAddr, tracByAddr } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+    nativeByAddr.set(lc(walletA.address), 5n); tracByAddr.set(lc(walletA.address), 7n);
+    expect(await a.readPublisherWalletBalances(walletA.address)).toEqual({ native: 5n, trac: 7n });
+    nativeByAddr.set(lc(walletA.address), 9n);
+    expect(await a.readPublisherWalletBalances(walletA.address)).toEqual({ native: 9n, trac: 7n });
+  });
+
   it('rotates among the FUNDED subset when a middle wallet is unfunded (preserves #953 concurrency)', async () => {
     const { a, wallets, nativeByAddr, tracByAddr } = makeMultiWalletV10Adapter(makeAllowanceByOwner(), undefined, [THIRD_PK]);
     expect(wallets.length).toBe(3);
@@ -4973,6 +4984,50 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
       explicitPublishEpochs: 12,
       defaultPublishEpochs: 12,
     })).rejects.toMatchObject({ code: 'PCA_FUNDING_UNKNOWN', readCode });
+    },
+  );
+
+  it.each(['agentToAccountId', 'accounts', 'getAccountInfo', 'getRemainingAllowance'])(
+    'keeps a real PCA %s CALL_EXCEPTION unknown through publisher planning', async (failedMethod) => {
+      const { a, walletA, walletB, nativeByAddr, tracByAddr, sendSpy, signSpy } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+      for (const wallet of [walletA, walletB]) {
+        nativeByAddr.set(lc(wallet.address), ONE);
+        tracByAddr.set(lc(wallet.address), 0n);
+      }
+      (a as any).contracts.dkgPublishingConvictionNFT = {};
+      const failure = Object.assign(new Error('PCA read failed'), { code: 'CALL_EXCEPTION' });
+      const originalRead = (a as any).readContract.bind(a);
+      const read = recorder(async (contract: unknown, label: string, method: string, ...args: unknown[]) => {
+        if (method === failedMethod) throw failure;
+        if (method === 'agentToAccountId') return 7n;
+        if (method === 'accounts') return [0n, 0n, 0n, 0n, 0n, 12n];
+        if (method === 'getAccountInfo') return [walletA.address, 1000n, 1000n, 0n, 100n, 0n, 0n, 0n, 0n, 2n, 0n, false];
+        if (method === 'getRemainingAllowance') return 1000n;
+        return originalRead(contract, label, method, ...args);
+      });
+      (a as any).readContract = read;
+      (a as any).getCurrentEpoch = async () => 1n;
+      (a as any).quoteRequiredPublishTokenAmount = async () => 1000n;
+      const account = vi.spyOn(a, 'getConvictionAgentAccountId');
+      const lock = vi.spyOn(a, 'getConvictionAccountLockDurationEpochs');
+      const coverage = vi.spyOn(a, 'convictionAccountCanCover');
+      const info = vi.spyOn(a, 'getPublishingConvictionAccountInfo');
+
+      await expect(a.resolvePublisherPublishPlan({
+        contextGraphId: CG, billableByteSize: 100n, effectiveByteSize: 100n,
+        explicitPublishEpochs: 12, defaultPublishEpochs: 12,
+      })).rejects.toMatchObject({ code: 'PCA_FUNDING_UNKNOWN', readCode: 'CALL_EXCEPTION' });
+      expect(read.calls.some(([, , method]) => method === failedMethod)).toBe(true);
+      expect(account.mock.calls.some(([, opts]) => opts?.strict === true)).toBe(true);
+      if (failedMethod !== 'agentToAccountId') {
+        expect(lock.mock.calls.some(([, opts]) => opts?.strict === true)).toBe(true);
+      }
+      if (failedMethod === 'getAccountInfo' || failedMethod === 'getRemainingAllowance') {
+        expect(coverage.mock.calls.some(([, , opts]) => opts?.strict === true)).toBe(true);
+        expect(info.mock.calls.some(([, opts]) => opts?.strict === true)).toBe(true);
+      }
+      expect(sendSpy.calls).toHaveLength(0);
+      expect(signSpy.calls).toHaveLength(0);
     },
   );
 

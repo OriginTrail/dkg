@@ -8,6 +8,7 @@ import {
   BlazegraphStore,
   GraphSetIndexStore,
   OxigraphStore,
+  OxigraphWorkerStore,
   SparqlHttpStore,
   StoreSchedulerBusyError,
   StorePriorityScheduler,
@@ -29,6 +30,13 @@ import {
   emptyBindings,
   q,
 } from './graph-set-index-store-harness.js';
+import { ATOMIC_GRAPH_REPLACE_STAGING_PREFIX } from '../src/atomic-graph-replace.js';
+import { DEFAULT_STORE_GRAPH_CATALOG_MAX_BYTES } from '../src/graph-catalog-internal-limit.js';
+
+const INTERNAL_CATALOG_LIMITS = {
+  maxResponseBytes: DEFAULT_STORE_GRAPH_CATALOG_MAX_BYTES,
+  maxLiteralHydrationBytes: DEFAULT_STORE_GRAPH_CATALOG_MAX_BYTES,
+};
 
 class FailingMaintenanceStore extends CountingStore {
   failHasGraph = false;
@@ -146,6 +154,7 @@ async function exhaustTouchedGraphProbeRetries(
     const graph = `did:dkg:context-graph:churn-${attempt}`;
     expectedGraphs.push(graph);
     await store.insert([q(graph)]);
+    await store.dropGraph(probed);
     controlled.releaseProbe();
   }
   await mutation;
@@ -277,6 +286,52 @@ describe('GraphSetIndexStore', () => {
     ]));
     expect(backend.listGraphsCalls).toBe(2);
     await inner.close();
+  });
+
+  it('serves a one-graph prefix from a full catalog larger than the caller limit, warm and cold', async () => {
+    const inner = new OxigraphStore();
+    const target = 'did:dkg:context-graph:target';
+    await inner.insert([
+      q(target),
+      ...Array.from({ length: 80 }, (_, index) => q(`did:dkg:context-graph:unrelated-${index}`)),
+    ]);
+    try {
+      const warm = new GraphSetIndexStore(inner);
+      await expect(warm.listGraphs()).resolves.toHaveLength(81);
+      await expect(warm.listGraphsByPrefix(target, { maxResponseBytes: 256 })).resolves.toEqual([target]);
+
+      const cold = new GraphSetIndexStore(inner);
+      await expect(cold.listGraphsByPrefix(target, { maxResponseBytes: 256 })).resolves.toEqual([target]);
+    } finally {
+      await inner.close();
+    }
+  });
+
+  it('bounds and filters sorted catalogs when the in-memory index is disabled', async () => {
+    const inner = new OxigraphStore();
+    const visible = 'did:dkg:context-graph:visible';
+    const staging = `${ATOMIC_GRAPH_REPLACE_STAGING_PREFIX}orphan`;
+    await inner.insert([q(visible), q(staging)]);
+    try {
+      const store = new GraphSetIndexStore(inner, { enabled: false });
+      await expect(store.listGraphsSorted()).resolves.toEqual([visible]);
+      await expect(store.listGraphsSorted({ maxResponseBytes: 2 }))
+        .rejects.toMatchObject({ code: 'STORE_RESPONSE_TOO_LARGE' });
+    } finally {
+      await inner.close();
+    }
+  });
+
+  it("returns a worker's complete graph catalog whatever a caller's own byte limit", async () => {
+    const worker = new OxigraphWorkerStore();
+    try {
+      await worker.insert(Array.from({ length: 80 }, (_, index) =>
+        q(`did:dkg:context-graph:worker-${index}`)));
+      // The complete list is node work, bounded by the internal catalog ceiling.
+      await expect(worker.listGraphs({ maxResponseBytes: 256 })).resolves.toHaveLength(80);
+    } finally {
+      await worker.close();
+    }
   });
 
   it('seeds from one listGraphs scan and serves prefix lookups from memory', async () => {
@@ -486,7 +541,7 @@ describe('GraphSetIndexStore', () => {
     });
   });
 
-  it('concurrent mutation during an in-flight touched-graph probe re-probes instead of scheduling a full rebuild', async () => {
+  it('keeps a touched-graph probe valid across a write to a different graph', async () => {
     const probed = 'did:dkg:context-graph:probe-under-race';
     const concurrent = 'did:dkg:context-graph:concurrent-writer';
     const inner = new OxigraphStore();
@@ -511,14 +566,49 @@ describe('GraphSetIndexStore', () => {
     gated.releaseProbe();
     await racedDelete;
 
-    // The maintenance RE-PROBED (second hasGraph call) and applied the result
-    // incrementally. Pre-fix this race demoted to scheduleFullRefresh and the
-    // read below would re-scan (listGraphsCalls = 2).
-    expect(gated.hasGraphOptions).toHaveLength(2);
+    // The unrelated insert cannot change the pending read of the deleted graph.
+    expect(gated.hasGraphOptions).toHaveLength(1);
     await expect(store.listGraphs()).resolves.toEqual([concurrent]);
     expect(gated.listGraphsCalls).toBe(1);
     expect(events).toContainEqual({ type: 'graph-removed', graph: probed, source: 'delete' });
     expect(events).toContainEqual({ type: 'graph-added', graph: concurrent, source: 'insert' });
+  });
+
+  it('preserves newly discovered membership across a pending presence read', async () => {
+    const graph = 'urn:probe:external-change';
+    let now = 0;
+    const inner = new ControlledProbeStore(new OxigraphStore());
+    const store = new GraphSetIndexStore(inner, { revalidate: 'blocking', revalidateMs: 100, now: () => now });
+    await store.insert([q(graph)]);
+    await store.listGraphs();
+    inner.enableProbeGates();
+    const deleting = store.delete([q(graph)]);
+    await inner.waitForProbe();
+    await inner.insert([q(graph)]);
+    now = 1_000;
+    await expect(store.listGraphs()).resolves.toEqual([graph]);
+    inner.disableProbeGates();
+    inner.releaseProbe();
+    await deleting;
+    await expect(store.listGraphs()).resolves.toEqual([graph]);
+    expect(inner.hasGraphOptions).toHaveLength(2);
+  });
+
+  it('invalidates a pending presence read when a write has unknown scope', async () => {
+    const graph = 'urn:probe:unknown-scope';
+    const inner = new ControlledProbeStore(new OxigraphStore());
+    const store = new GraphSetIndexStore(inner);
+    await store.insert([q(graph)]);
+    await store.listGraphs();
+    inner.enableProbeGates();
+    const deleting = store.delete([q(graph)]);
+    await inner.waitForProbe();
+    await store.update(`INSERT DATA { GRAPH <${graph}> { <urn:s> <urn:p> "new" } }`);
+    inner.disableProbeGates();
+    inner.releaseProbe();
+    await deleting;
+    expect(inner.hasGraphOptions).toHaveLength(2);
+    await expect(store.listGraphs()).resolves.toEqual([graph]);
   });
 
   it('falls back to one background full rebuild when the generation stays unstable past the probe-retry cap', async () => {
@@ -624,6 +714,83 @@ describe('GraphSetIndexStore', () => {
     expect(counting.listGraphsCalls).toBe(2);
   });
 
+  it('answers exact presence while a dirty full inventory is unavailable', async () => {
+    const removed = 'did:dkg:context-graph:dirty-removed';
+    const retained = 'did:dkg:context-graph:dirty-retained';
+    const counting = new CountingStore(new OxigraphStore());
+    const store = new GraphSetIndexStore(counting);
+    await store.insert([q(removed, 'urn:remove'), q(retained, 'urn:keep')]);
+    await store.listGraphs();
+    await store.deleteByPattern({ subject: 'urn:remove' });
+    counting.failListGraphs = true;
+    const options = { priority: 'normal' as const, source: 'presence-test', signal: new AbortController().signal };
+
+    await expect(store.hasGraph(removed, options)).resolves.toBe(false);
+    await expect(store.hasGraph(retained, options)).resolves.toBe(true);
+    expect(counting.hasGraphOptions.slice(-2)).toEqual([options, options]);
+    expect(counting.listGraphsCalls).toBe(1);
+    // Point answers cannot certify or clear an otherwise dirty catalog.
+    await expect(store.listGraphs()).rejects.toThrow('listGraphs failed');
+    counting.failListGraphs = false;
+    await expect(store.listGraphs()).resolves.toEqual([retained]);
+  });
+
+  it('propagates exact presence failures while the catalog is dirty', async () => {
+    const inner = new FailingMaintenanceStore(new OxigraphStore());
+    const store = new GraphSetIndexStore(inner);
+    const graph = 'did:dkg:context-graph:dirty-presence-error';
+    await store.insert([q(graph)]);
+    await store.listGraphs();
+    await store.deleteByPattern({ predicate: 'urn:p' });
+    inner.failHasGraph = true;
+
+    await expect(store.hasGraph(graph)).rejects.toThrow('hasGraph failed');
+    expect(inner.listGraphsCalls).toBe(1);
+    inner.failHasGraph = false;
+    await expect(store.listGraphs()).resolves.toEqual([]);
+  });
+
+  it('rejects an aborted dirty presence probe without starting backend work', async () => {
+    const counting = new CountingStore(new OxigraphStore());
+    const store = new GraphSetIndexStore(counting);
+    const graph = 'did:dkg:context-graph:dirty-aborted';
+    await store.insert([q(graph)]);
+    await store.listGraphs();
+    await store.deleteByPattern({ predicate: 'urn:p' });
+    const controller = new AbortController();
+    const reason = new Error('caller stopped');
+    controller.abort(reason);
+
+    await expect(store.hasGraph(graph, { signal: controller.signal })).rejects.toBe(reason);
+    expect(counting.hasGraphOptions).toEqual([]);
+    expect(counting.listGraphsCalls).toBe(1);
+  });
+
+  it('cancels a dirty presence wait without trusting a late backend answer', async () => {
+    const inner = new ControlledProbeStore(new OxigraphStore());
+    const store = new GraphSetIndexStore(inner);
+    const graph = 'did:dkg:context-graph:dirty-late-answer';
+    await store.insert([q(graph)]);
+    await store.listGraphs();
+    await store.deleteByPattern({ predicate: 'urn:p' });
+    inner.enableProbeGates();
+    const controller = new AbortController();
+    const probe = store.hasGraph(graph, { signal: controller.signal });
+    await inner.waitForProbe();
+    const reason = new Error('caller stopped waiting');
+    const rejected = expect(probe).rejects.toBe(reason);
+    controller.abort(reason);
+    try {
+      await rejected;
+      expect(inner.listGraphsCalls).toBe(1);
+    } finally {
+      inner.releaseProbe();
+      inner.disableProbeGates();
+    }
+    await expect(store.listGraphs()).resolves.toEqual([]);
+    expect(inner.listGraphsCalls).toBe(2);
+  });
+
   it('preserves deferred mutation source when hasGraph reads before listGraphs', async () => {
     const graph = 'did:dkg:context-graph:has-before-list';
     const counting = new CountingStore(new OxigraphStore());
@@ -637,7 +804,7 @@ describe('GraphSetIndexStore', () => {
     expect(counting.listGraphsCalls).toBe(1);
 
     await expect(store.hasGraph(graph)).resolves.toBe(false);
-    expect(counting.listGraphsCalls).toBe(2);
+    expect(counting.listGraphsCalls).toBe(1);
     await expect(store.listGraphs()).resolves.toEqual([]);
     expect(counting.listGraphsCalls).toBe(2);
     expect(events).toContainEqual({
@@ -675,7 +842,8 @@ describe('GraphSetIndexStore', () => {
     let now = 1_000;
     const inner = new OxigraphStore();
     const counting = new CountingStore(inner);
-    const store = new GraphSetIndexStore(counting, { revalidateMs: 100, now: () => now });
+    // The caller that finds the catalog due waits for the refresh: the behaviour kept for one release.
+    const store = new GraphSetIndexStore(counting, { revalidateMs: 100, revalidate: 'blocking', now: () => now });
 
     await expect(store.listGraphs()).resolves.toEqual([]);
     await inner.insert([q('did:dkg:context-graph:external')]);
@@ -698,6 +866,7 @@ describe('GraphSetIndexStore', () => {
     const counting = new CountingStore(inner);
     const store = new GraphSetIndexStore(counting, {
       revalidateMs: 100,
+      revalidate: 'blocking',
       revalidateFailureBackoffMs: 10,
       revalidateFailureMaxBackoffMs: 40,
       now: () => now,
@@ -868,14 +1037,17 @@ describe('GraphSetIndexStore', () => {
       await Promise.resolve();
 
       expect(scheduled.listGraphsCalls).toBe(2);
+      // Each scan keeps its caller's lane and label and runs under the internal catalog ceiling.
       expect(scheduled.listGraphsOptions).toEqual([
         {
           priority: 'background',
           source: 'agent.finalization.sharedMemorySlice',
+          ...INTERNAL_CATALOG_LIMITS,
         },
         {
           priority: 'ack',
           source: 'publisher.storageACK.sharedMemorySlice',
+          ...INTERNAL_CATALOG_LIMITS,
         },
       ]);
       expect(scheduler.snapshot).toMatchObject({
@@ -955,14 +1127,17 @@ describe('GraphSetIndexStore', () => {
       await Promise.resolve();
 
       expect(scheduled.listGraphsCalls).toBe(2);
+      // Each scan keeps its caller's lane and label and runs under the internal catalog ceiling.
       expect(scheduled.listGraphsOptions).toEqual([
         {
           priority: 'background',
           source: 'agent.finalization.sharedMemorySlice',
+          ...INTERNAL_CATALOG_LIMITS,
         },
         {
           priority: 'normal',
           source: 'agent.query.sharedMemorySlice',
+          ...INTERNAL_CATALOG_LIMITS,
         },
       ]);
       expect(scheduler.snapshot).toMatchObject({
@@ -1013,6 +1188,7 @@ describe('GraphSetIndexStore', () => {
     scheduled.listGraphsResults.normal = [cachedGraph];
     const store = new GraphSetIndexStore(scheduled, {
       revalidateMs: 100,
+      revalidate: 'blocking',
       revalidateFailureBackoffMs: 1_000,
       now: () => now,
     });
@@ -1064,7 +1240,7 @@ describe('GraphSetIndexStore', () => {
     }
   });
 
-  it('restarts an in-flight refresh when a local write lands during the scan', async () => {
+  it('keeps an in-flight refresh, with the written graph in it, when a local write lands during the scan', async () => {
     const inner = new OxigraphStore();
     await inner.insert([q('did:dkg:context-graph:before')]);
     const counting = new CountingStore(inner);
@@ -1083,7 +1259,46 @@ describe('GraphSetIndexStore', () => {
     await expect(listed).resolves.toEqual(
       expect.arrayContaining(['did:dkg:context-graph:before', 'did:dkg:context-graph:after']),
     );
-    expect(counting.listGraphsCalls).toBe(2);
+    expect(counting.listGraphsCalls).toBe(1);
+  });
+
+  it('finishes with one scan although writes overlap it, with the graphs written meanwhile', async () => {
+    const inner = new OxigraphStore();
+    await inner.insert([q('did:dkg:context-graph:kept'), q('did:dkg:context-graph:dropped')]);
+    const counting = new CountingStore(inner);
+    const store = new GraphSetIndexStore(counting);
+    // The answer of the scan is older than the writes that end before the scan does.
+    const scan = counting.listGraphs.bind(counting);
+    let scans = 0;
+    counting.listGraphs = async (options) => {
+      const graphs = await scan(options);
+      scans += 1;
+      if (scans > 20) throw new Error('the listing never ends');
+      await store.insert([q(`did:dkg:context-graph:during-${scans}`)]);
+      await store.dropGraph('did:dkg:context-graph:dropped');
+      return graphs;
+    };
+
+    expect([...await store.listGraphs()].sort()).toEqual([
+      'did:dkg:context-graph:during-1', 'did:dkg:context-graph:kept',
+    ]);
+    expect(scans).toBe(1);
+  });
+
+  it('scans again while a write that names no graphs overlaps', async () => {
+    const counting = new CountingStore(new OxigraphStore());
+    const store = new GraphSetIndexStore(counting);
+    const scan = counting.listGraphs.bind(counting);
+    let scans = 0;
+    counting.listGraphs = async (options) => {
+      const graphs = await scan(options);
+      scans += 1;
+      if (scans <= 3) await store.update(`INSERT DATA { GRAPH <did:dkg:context-graph:opaque-${scans}> { <urn:s> <urn:p> "v" } }`);
+      return graphs;
+    };
+
+    expect(await store.listGraphs()).toHaveLength(3);
+    expect(scans).toBe(4);
   });
 
   it('restarts an in-flight refresh when a deferred SPARQL mutation lands during the scan', async () => {
@@ -1541,6 +1756,22 @@ describe('GraphSetIndexStore', () => {
     });
     expect(typeof optedInStore.listGraphsByPrefix).toBe('function');
     await optedInStore.close();
+  });
+
+  it('indexes a Blazegraph configured by hand only when graphSetIndex switches it on', async () => {
+    const url = 'http://example.invalid/blazegraph/namespace/kb/sparql';
+    const byHand = await createTripleStore({ backend: 'blazegraph', options: { url, managedByDkg: false } });
+    expect(byHand).not.toBeInstanceOf(GraphSetIndexStore);
+    expect(byHand.listGraphsByPrefix).toBeUndefined();
+    await byHand.close();
+
+    const soleWriter = await createTripleStore({ backend: 'blazegraph', options: { url }, graphSetIndex: true });
+    expect(soleWriter).toBeInstanceOf(GraphSetIndexStore);
+    await soleWriter.close();
+
+    const managed = await createTripleStore({ backend: 'blazegraph', options: { url, managedByDkg: true } });
+    expect(managed).toBeInstanceOf(GraphSetIndexStore);
+    await managed.close();
   });
 
   it('preserves atomic graph replacement when a managed SPARQL store is index-wrapped', async () => {

@@ -8,7 +8,10 @@ import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import {
   externalStorePriorityScheduler,
   getExternalStorePrioritySchedulerSnapshot,
+  StorePriorityScheduler,
 } from '../src/store-priority-scheduler.js';
+import { storeRequestFailureOf } from '../src/store-request-failure.js';
+import { SparqlTermValidationError } from '@origintrail-official/dkg-core';
 import { observeInvalidSparqlTerms } from './helpers/invalid-sparql-term-observer.js';
 
 async function waitForCondition(
@@ -271,15 +274,15 @@ describe('BlazegraphStore (mocked HTTP)', () => {
     // Without a server-side bound, a client abort leaves the query executing
     // on Blazegraph indefinitely (observed on mainnet: 10-32+ min past a 30s
     // abort, queryErrorCount=0 across 20,953 queries). The bound must be
-    // WIDER than the client deadline so the client always aborts first —
-    // The wire-level 120s expectation below independently documents the
+    // WIDER than the client deadline so the client always aborts first.
+    // The wire-level 35s expectation below independently documents the
     // operational contract for the default 30s client deadline.
     setFetch(async () => blazeSelectResponse());
     const s = new BlazegraphStore(baseUrl, { timeout: 30_000 });
     await s.query('SELECT ?s WHERE { ?s ?p ?o }');
     const selectHeaders = fetchCalls[0][1]?.headers as Record<string, string>;
     const sent = Number(selectHeaders['X-BIGDATA-MAX-QUERY-MILLIS']);
-    expect(sent).toBe(120_000);
+    expect(sent).toBe(35_000);
     expect(sent).toBeGreaterThan(30_000);
 
     fetchCalls.length = 0;
@@ -290,16 +293,59 @@ describe('BlazegraphStore (mocked HTTP)', () => {
     await s.query('CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }');
     const constructHeaders = fetchCalls[0][1]?.headers as Record<string, string>;
     expect(Number(constructHeaders['X-BIGDATA-MAX-QUERY-MILLIS']))
-      .toBe(120_000);
+      .toBe(35_000);
   });
 
-  it('scales the server-side deadline with a custom client timeout', async () => {
-    setFetch(async () => blazeSelectResponse());
-    const s = new BlazegraphStore(baseUrl, { timeout: 5_000 });
-    await s.query('SELECT ?s WHERE { ?s ?p ?o }');
-    const headers = fetchCalls[0][1]?.headers as Record<string, string>;
-    expect(Number(headers['X-BIGDATA-MAX-QUERY-MILLIS']))
-      .toBe(20_000);
+  it.each([100, 5_000, 30_000, 300_000])(
+    'keeps abandoned server work to a fixed slack past a %ims client timeout',
+    async (timeout) => {
+      // A read the client abandons keeps running on Blazegraph until this
+      // bound. Under overload, retries of the same read stack on top of
+      // those copies, so the window past the client deadline must stay small
+      // and must not grow with the configured timeout.
+      setFetch(async () => blazeSelectResponse());
+      const s = new BlazegraphStore(baseUrl, { timeout });
+      await s.query('SELECT ?s WHERE { ?s ?p ?o }');
+      const headers = fetchCalls[0][1]?.headers as Record<string, string>;
+      expect(Number(headers['X-BIGDATA-MAX-QUERY-MILLIS']) - timeout).toBe(5_000);
+    },
+  );
+
+  it.each([
+    {
+      name: 'CONSTRUCT',
+      operation: 'construct',
+      sparql: 'CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }',
+      body: '<http://ex.org/s> <http://ex.org/p> <http://ex.org/o> <http://ctx/1> .\n',
+    },
+    {
+      name: 'SELECT',
+      operation: 'query',
+      sparql: 'SELECT ?s WHERE { ?s ?p ?o }',
+      body: JSON.stringify({ head: { vars: ['s'] }, results: { bindings: [] } }),
+    },
+  ])('rejects a well-formed $name body that completes after the client deadline', async ({ operation, sparql, body }) => {
+    // The server bound only expires after the client deadline, so a body the
+    // engine cuts short can only finish after it. Even when the cut lands on
+    // a statement boundary and parses cleanly, the read must report the
+    // deadline rather than return what arrived.
+    setFetch(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => {
+        blockEventLoopFor(25);
+        return body;
+      },
+    }) as Response);
+    const s = new BlazegraphStore(baseUrl, { timeout: 5 });
+
+    const outcome = await outcomeWithin(s.query(sparql), 200);
+    expect(outcome).toMatchObject({
+      name: 'TimeoutError',
+      code: 'STORE_OPERATION_TIMEOUT',
+      operation,
+      outcome: 'indeterminate',
+    });
   });
 
   it('rejects a CONSTRUCT body truncated by an engine error instead of parsing it as partial data', async () => {
@@ -405,7 +451,8 @@ describe('BlazegraphStore (mocked HTTP)', () => {
     },
   ])('applies its end-to-end timeout to an in-flight $name fetch', async ({ operation, run }) => {
     let seenSignal: AbortSignal | undefined;
-    setFetch(async (_url, init) => {
+    setFetch(async (url, init) => {
+      if (String(url).includes('cancelQuery')) return new Response(null, { status: 200 });
       seenSignal = init?.signal ?? undefined;
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
@@ -792,6 +839,150 @@ describe('BlazegraphStore (mocked HTTP)', () => {
     expect((call?.[1]?.headers as Record<string, string>)['Content-Type']).toBe('application/sparql-update; charset=utf-8');
   });
 
+  describe('an update it gives up on', () => {
+    /** A Blazegraph that holds every update until its request is aborted, and answers the cancel at once. */
+    function holdUpdates(): { readonly cancelled: string[] } {
+      const cancelled: string[] = [];
+      setFetch(async (url, init) => {
+        const target = new URL(String(url));
+        if (target.searchParams.has('cancelQuery')) {
+          cancelled.push(target.searchParams.get('queryId')!);
+          return new Response(null, { status: 200 });
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+        });
+      });
+      return { cancelled };
+    }
+    const sentId = () => new URL(String(fetchCalls[0]![0])).searchParams.get('queryId');
+
+    it('is cancelled by its ID when its deadline passes, before the timeout returns', async () => {
+      const { cancelled } = holdUpdates();
+      const s = new BlazegraphStore(baseUrl, { timeout: 20 });
+      const outcome = await outcomeWithin(s.update('INSERT { GRAPH <http://g> { ?s ?p ?o } } WHERE { ?s ?p ?o }'), 1_000);
+      expect(outcome).toMatchObject({ name: 'TimeoutError', operation: 'update', outcome: 'indeterminate' });
+      expect(sentId()).toMatch(/^[0-9a-f-]{36}$/);
+      expect(cancelled).toEqual([sentId()]);
+      expect(fetchCalls[1]![1]?.method).toBe('POST');
+      // For the log of whoever gave up on it: how long it waited and ran, its ID, and the answer to its cancel.
+      expect(storeRequestFailureOf(outcome)).toEqual({
+        storeOperation: 'update', queuedMs: expect.any(Number), ranMs: expect.any(Number), queryId: sentId(),
+        cancel: { outcome: 'answered', status: 200, ms: expect.any(Number) },
+      });
+    });
+
+    it('is cancelled by its ID when the caller aborts it', async () => {
+      const { cancelled } = holdUpdates();
+      const controller = new AbortController();
+      const reason = new Error('caller gave up');
+      const s = new BlazegraphStore(baseUrl);
+      const update = s.update('INSERT { GRAPH <http://g> { ?s ?p ?o } } WHERE { ?s ?p ?o }', { signal: controller.signal });
+      await waitForCondition(() => fetchCalls.length === 1, 'update fetch did not start');
+      controller.abort(reason);
+      await expect(update).rejects.toBe(reason);
+      expect(cancelled).toEqual([sentId()]);
+    });
+
+    /**
+     * Two stores on one single-slot scheduler, as one Blazegraph's requests share their admission: the first gives up
+     * on an update after 20 ms, and the second has an update waiting for the slot. Blazegraph holds the first update
+     * until its request is aborted, answers the cancel as `cancel` says, and answers the waiting update at once.
+     */
+    function oneSlot(cancel: (init?: RequestInit) => Promise<Response>) {
+      const slot = new StorePriorityScheduler({ maxConcurrent: 1, queueWaitTimeoutMs: 10_000 });
+      const waiting = 'INSERT DATA { GRAPH <http://g> { <http://s> <http://p> "waiting" } }';
+      setFetch(async (url, init) => {
+        if (new URL(String(url)).searchParams.has('cancelQuery')) return cancel(init);
+        if (String(init?.body) === waiting) return new Response(null, { status: 200 });
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+        });
+      });
+      const giving = new BlazegraphStore(baseUrl, { isolatedScheduler: slot, timeout: 20 });
+      const other = new BlazegraphStore(baseUrl, { isolatedScheduler: slot, timeout: 10_000 });
+      const sent = (body: string) => fetchCalls.some(([, init]) => String(init?.body) === body);
+      return { giving, waits: () => other.update(waiting), waitingSent: () => sent(waiting) };
+    }
+
+    it('keeps its slot until the cancel is answered, and still fails when the cancel cannot be sent', async () => {
+      let answerCancel!: () => void;
+      const cancelAnswered = new Promise<void>((resolve) => { answerCancel = resolve; });
+      const { giving, waits, waitingSent } = oneSlot(async () => {
+        await cancelAnswered;
+        throw new Error('connection refused');
+      });
+      const update = giving.update('DELETE WHERE { ?s ?p ?o }');
+      await waitForCondition(() => fetchCalls.length === 2, 'the cancel was not sent');
+      const waiting = waits();
+      // The slot is still the abandoned update's: the waiting update is not sent while the cancel is unanswered.
+      expect(await outcomeWithin(update, 50)).toBe('still-pending');
+      expect(await outcomeWithin(waiting, 50)).toBe('still-pending');
+      expect(waitingSent()).toBe(false);
+      answerCancel();
+      const failed = await outcomeWithin(update, 1_000);
+      expect(failed).toMatchObject({ name: 'TimeoutError', operation: 'update', outcome: 'indeterminate' });
+      expect(storeRequestFailureOf(failed)).toMatchObject({ queryId: sentId(), cancel: { outcome: 'failed', reason: 'connection refused' } });
+      // Then it frees the slot, and the waiting update goes.
+      expect(await outcomeWithin(waiting, 1_000)).toBe('resolved');
+      expect(fetchCalls).toHaveLength(3);
+    });
+
+    it('stops waiting for a cancel that never answers at the cancel deadline, keeps its error and frees its slot', async () => {
+      // The cancel's own deadline: five seconds of real time, so the test fires it by hand.
+      const cancelDeadlines: number[] = [];
+      const cancelDeadline = new AbortController();
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      const spy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+        if (ms !== 5_000) return timeout(ms);
+        cancelDeadlines.push(ms);
+        return cancelDeadline.signal;
+      });
+      try {
+        // A cancel that is never answered: its request ends only when its own signal aborts.
+        const { giving, waits, waitingSent } = oneSlot((init) => new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+        }));
+        const update = giving.update('DELETE WHERE { ?s ?p ?o }');
+        await waitForCondition(() => fetchCalls.length === 2, 'the cancel was not sent');
+        expect(new URL(String(fetchCalls[1]![0])).searchParams.has('cancelQuery')).toBe(true);
+        expect(cancelDeadlines).toEqual([5_000]);
+        const waiting = waits();
+        expect(await outcomeWithin(update, 50)).toBe('still-pending');
+        expect(await outcomeWithin(waiting, 50)).toBe('still-pending');
+        expect(waitingSent()).toBe(false);
+        cancelDeadline.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+        const failed = await outcomeWithin(update, 1_000);
+        expect(failed).toMatchObject({ name: 'TimeoutError', operation: 'update', outcome: 'indeterminate' });
+        expect(storeRequestFailureOf(failed)).toMatchObject({ queryId: sentId(), cancel: { outcome: 'unanswered', ms: expect.any(Number) } });
+        expect(await outcomeWithin(waiting, 1_000)).toBe('resolved');
+        expect(fetchCalls).toHaveLength(3);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('is not cancelled once Blazegraph answered it, even with an error', async () => {
+      setFetch(async () => new Response('MALFORMED QUERY', { status: 400 }));
+      const s = new BlazegraphStore(baseUrl);
+      const failed = await s.update('DELETE WHERE { ?s ?p ?o }').catch((error: unknown) => error);
+      expect(failed).toMatchObject({ message: expect.stringMatching(/Blazegraph update failed \(400\)/) });
+      expect(fetchCalls).toHaveLength(1);
+      // Its log has no ID and no cancel to name.
+      expect(storeRequestFailureOf(failed)).toEqual({ storeOperation: 'update', queuedMs: expect.any(Number), ranMs: expect.any(Number) });
+    });
+
+    it('sends N-Quads without an ID, and sends no cancel for them', async () => {
+      setFetch(async (_url, init) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      }));
+      const s = new BlazegraphStore(baseUrl, { timeout: 20 });
+      const outcome = await outcomeWithin(s.insert([{ subject: 'http://s', predicate: 'http://p', object: '"o"', graph: 'http://g' }]), 1_000);
+      expect(outcome).toMatchObject({ name: 'TimeoutError', operation: 'insert' });
+      expect(fetchCalls.map(([url]) => String(url))).toEqual([baseUrl]);
+    });
+  });
+
   it('update POSTs raw SPARQL to the endpoint with application/sparql-update and no COUNT scans', async () => {
     setFetch(async () => new Response(null, { status: 200 }));
     const s = new BlazegraphStore(baseUrl);
@@ -806,7 +997,8 @@ describe('BlazegraphStore (mocked HTTP)', () => {
     // (which would add SELECT COUNT round-trips, as deleteByPattern/prefix do).
     expect(fetchCalls).toHaveLength(1);
     const [url, init] = fetchCalls[0];
-    expect(url).toBe(baseUrl);
+    // The update carries an ID it can be cancelled by, and nothing else in the URL.
+    expect(String(url)).toMatch(new RegExp(`^${baseUrl}\\?queryId=[0-9a-f-]{36}$`));
     expect(init?.method).toBe('POST');
     // Direct POST: raw update body with application/sparql-update (not form-encoded).
     // charset=utf-8 keeps Jetty from ISO-8859-1-decoding non-ASCII literals.
@@ -1142,21 +1334,20 @@ describe('BlazegraphStore (mocked HTTP)', () => {
       }
     });
 
-    it('logs and counts a malformed IRI instead of silently stripping it', async () => {
+    it('refuses a malformed IRI before sending anything, and logs and counts it', async () => {
       const observed = observeInvalidSparqlTerms();
       try {
         respondToSparql();
         const s = new BlazegraphStore(baseUrl);
-        await s.dropGraph('http://g{x}');
-        // Observe mode: the pre-validation (stripped) update is still sent.
-        expect(bodies()).toEqual(['DROP SILENT GRAPH <http://gx>']);
+        await expect(s.dropGraph('http://g{x}')).rejects.toThrow(SparqlTermValidationError);
+        expect(bodies()).toEqual([]);
         expect(observed.counted).toEqual([{
           value: 1,
           adapter: 'blazegraph',
           operation: 'dropGraph',
           position: 'graph',
           kind: 'iri',
-          enforcement: 'observe',
+          enforcement: 'reject',
         }]);
         expect(observed.warnings).toEqual([
           expect.stringContaining('blazegraph.dropGraph: invalid iri in SPARQL graph position (11 chars, fingerprint '),
@@ -1167,16 +1358,16 @@ describe('BlazegraphStore (mocked HTTP)', () => {
       }
     });
 
-    it('labels blank-node-safe deletes and counts subject prefixes no IRI can start with', async () => {
+    it('refuses blank-node-safe deletes and subject prefixes no IRI can start with', async () => {
       const observed = observeInvalidSparqlTerms();
       try {
         respondToSparql();
         const s = new BlazegraphStore(baseUrl);
-        await s.delete([{ subject: 'http://s', predicate: 'http://p q', object: '"v"', graph: 'http://g' }]);
-        await s.deleteBySubjectPrefix('http://g', 'http://s/\n"x"');
-        expect(bodies()[0]).toBe('DELETE DATA {\nGRAPH <http://g> { <http://s> <http://p q> "v" . }\n}');
-        // Sent as before: the quote is escaped and the line break stays raw.
-        expect(bodies()[2]).toContain('FILTER(STRSTARTS(STR(?s), "http://s/\n\\"x\\""))');
+        await expect(s.delete([{ subject: 'http://s', predicate: 'http://p q', object: '"v"', graph: 'http://g' }]))
+          .rejects.toThrow(SparqlTermValidationError);
+        await expect(s.deleteBySubjectPrefix('http://g', 'http://s/\n"x"')).rejects.toThrow(SparqlTermValidationError);
+        // Only the prefix delete's count query went out; neither delete was sent.
+        expect(bodies()).toEqual(['SELECT (COUNT(*) AS ?c) WHERE { GRAPH <http://g> { ?s ?p ?o } }']);
         expect(observed.counted).toEqual([
           expect.objectContaining({ adapter: 'blazegraph', operation: 'delete', position: 'predicate' }),
           expect.objectContaining({
@@ -1195,20 +1386,20 @@ describe('BlazegraphStore (mocked HTTP)', () => {
         const s = new BlazegraphStore(baseUrl);
         await s.hasGraph('http://g{x}');
         await s.countQuads('http://g{x}');
-        await s.deleteBySubjectPrefix('http://g{x}', 'urn:ok/');
-        await s.deleteByPatternWithoutCount({ graph: 'http://g{x}' });
-        await s.dropGraph('http://g{x}');
-        const graphPoint = (operation: string) => ({
-          value: 1, adapter: 'blazegraph', operation, position: 'graph', kind: 'iri', enforcement: 'observe',
+        await expect(s.deleteBySubjectPrefix('http://g{x}', 'urn:ok/')).rejects.toThrow(SparqlTermValidationError);
+        await expect(s.deleteByPatternWithoutCount({ graph: 'http://g{x}' })).rejects.toThrow(SparqlTermValidationError);
+        await expect(s.dropGraph('http://g{x}')).rejects.toThrow(SparqlTermValidationError);
+        // Queries keep observe mode; every update refuses the term.
+        const graphPoint = (operation: string, enforcement: string) => ({
+          value: 1, adapter: 'blazegraph', operation, position: 'graph', kind: 'iri', enforcement,
         });
         expect(observed.counted).toEqual([
-          graphPoint('hasGraph'),
-          graphPoint('countQuads'),
-          graphPoint('countQuads'),
-          graphPoint('deleteBySubjectPrefix'),
-          graphPoint('countQuads'),
-          graphPoint('deleteByPattern'),
-          graphPoint('dropGraph'),
+          graphPoint('hasGraph', 'observe'),
+          graphPoint('countQuads', 'observe'),
+          graphPoint('countQuads', 'observe'),
+          graphPoint('deleteBySubjectPrefix', 'reject'),
+          graphPoint('deleteByPattern', 'reject'),
+          graphPoint('dropGraph', 'reject'),
         ]);
       } finally {
         observed.restore();

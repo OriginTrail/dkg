@@ -29,10 +29,12 @@ import {
   shouldApplyMaterialization,
   withMaterializationLock,
   writeMaterializedVersion,
-  validatePublishRequest, parseSimpleNQuads, generateSubGraphRegistration,
+  validatePublishRequest, parseSimpleNQuads, ensureSubGraphRegistration, assertWritableQuadTerms, assertNoReceivedProtocolMetadata,
   type KAMetadata,
 } from '@origintrail-official/dkg-publisher';
+import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
 import { ethers } from 'ethers';
+import { gossipedAgentProfileQuads, storeAgentProfileQuads } from './agent-profile-updates.js';
 import type { ContextGraphMetaRecord } from './context-graph-meta-projection.js';
 import type {
   ContextGraphDiscoveryMetadata,
@@ -281,7 +283,8 @@ export class GossipPublishHandler {
       }
 
       const nquadsStr = new TextDecoder().decode(request.nquads);
-      const quads = parseSimpleNQuads(nquadsStr);
+      const quads = assertWritableQuadTerms(parseSimpleNQuads(nquadsStr), request.kas?.map((ka) => ka.rootEntity));
+      assertNoReceivedProtocolMetadata(quads);
       const graphPublish = resolveGraphScopedPublishRequest(request);
 
       if (quads.length === 0 && !request.ual) {
@@ -481,7 +484,10 @@ export class GossipPublishHandler {
             this.log.warn(ctx, `Gossip structural validation rejected publish ${request.ual}: ${validation.errors.join('; ')}`);
             return;
           }
-          this.log.info(ctx, `Gossip replay detected for ${request.ual}, skipping data insert but running verification`);
+          // In the agents registry a known subject is an update of its profile, not a replay.
+          if (!isAgentRegistryContextGraph(request.contextGraphId)) {
+            this.log.info(ctx, `Gossip replay detected for ${request.ual}, skipping data insert but running verification`);
+          }
           isReplay = true;
         }
       }
@@ -491,25 +497,14 @@ export class GossipPublishHandler {
       // Auto-register sub-graph in _meta AFTER validation passes.
       // This prevents polluting metadata when invalid messages are rejected.
       if (subGraphName) {
-        const sgUri = contextGraphSubGraphUri(request.contextGraphId, subGraphName);
-        const metaGraph = `did:dkg:context-graph:${assertSafeIri(request.contextGraphId)}/_meta`;
-        const alreadyRegistered = await this.store.query(
-          `ASK { GRAPH <${metaGraph}> {
-            <${assertSafeIri(sgUri)}> a <http://dkg.io/ontology/SubGraph> ;
-              <http://schema.org/name> ${JSON.stringify(subGraphName)} ;
-              <http://dkg.io/ontology/createdBy> ?createdBy .
-          } }`,
-          { source: 'agent.gossipPublish.subGraphRegistration' },
-        );
-        if (alreadyRegistered.type !== 'boolean' || !alreadyRegistered.value) {
-          const regQuads = generateSubGraphRegistration({
-            contextGraphId: request.contextGraphId,
-            subGraphName,
-            createdBy: request.publisherAddress || 'gossip-discovery',
-            timestamp: new Date(),
-          });
-          await this.store.insert(regQuads);
-          this.callbacks.markCgMetaDirtyFromQuads?.(regQuads);
+        const registration = await ensureSubGraphRegistration(this.store, {
+          contextGraphId: request.contextGraphId,
+          subGraphName,
+          createdBy: request.publisherAddress || 'gossip-discovery',
+          timestamp: new Date(),
+        }, { source: 'agent.gossipPublish.subGraphRegistration' });
+        if (registration.registered) {
+          this.callbacks.markCgMetaDirtyFromQuads?.(registration.quads);
           this.log.info(ctx, `Auto-registered sub-graph "${subGraphName}" in context graph "${request.contextGraphId}" from gossip`);
         }
       }
@@ -709,7 +704,15 @@ export class GossipPublishHandler {
       }
 
       phase?.('store', 'start');
-      if (normalized.length > 0 && !isReplay) {
+      if (isAgentRegistryContextGraph(request.contextGraphId)) {
+        const stored = await storeAgentProfileQuads(
+          this.store,
+          gossipedAgentProfileQuads(normalized, { fromPeerId, knownAgent: isReplay }),
+          async (quads) => { await this.store.insert(quads); return quads; },
+          { listedPeersOnly: true },
+        );
+        if (stored.length > 0) this.callbacks.markCgMetaDirtyFromQuads?.(stored);
+      } else if (normalized.length > 0 && !isReplay) {
         await this.store.insert(normalized);
         this.callbacks.markCgMetaDirtyFromQuads?.(normalized);
       }
@@ -1053,8 +1056,5 @@ export class GossipPublishHandler {
 }
 
 function stripLiteral(s: string): string {
-  if (s.startsWith('"') && s.endsWith('"')) return s.slice(1, -1);
-  const match = s.match(/^"(.*)"(\^\^.*|@.*)?$/);
-  if (match) return match[1];
-  return s;
+  return rdfLiteralBody(s, { plainQuoted: true }) ?? s;
 }

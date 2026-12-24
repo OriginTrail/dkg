@@ -55,8 +55,8 @@ export const RPC_READ_STALL_TIMEOUT_MS = 4_000;
 export const RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS = 1_000;
 
 /**
- * Per-attempt deadline for the configured-chainId identity gate
- * (`ensureConfiguredStaticChainIdValidated`) and its caller-side wrappers.
+ * Per-attempt deadline for the configured-chainId identity gate owned by
+ * ValidatedRpcEndpoint and enforced during provider acquisition.
  *
  * Deliberately ALWAYS capped: unlike the `pointRead` policy this does NOT
  * relax to uncapped on a single-RPC node (`resolveCapMs`,
@@ -93,6 +93,15 @@ export const CG_REGISTRY_MAX_SCAN_PAGES = Math.ceil(
   (CG_REGISTRY_LEGACY_PAGE_SIZE * CG_REGISTRY_LEGACY_MAX_SCAN_PAGES) /
   CG_REGISTRY_DEFAULT_PAGE_SIZE,
 );
+
+/**
+ * Most blocks one pass of the chain index climbs while it is behind and few
+ * logs come in: the page the event lanes already ask the same endpoints for. A
+ * pass also reads the head and two block hashes, so a narrower one would spend
+ * most of its requests on those. The reader fits the range to each provider's
+ * span cap.
+ */
+export const CHAIN_INDEX_CATCH_UP_BLOCKS = 9_000;
 
 /**
  * TTL (ms) for the `RpcFailoverClient` endpoint-stickiness "primary re-probe"
@@ -152,6 +161,9 @@ export const DEFAULT_FINALITY_CONFIRMATIONS = 1;
  * imports the reader.
  */
 export const CG_REGISTRY_REORG_BUFFER_BLOCKS = 50;
+
+/** Blocks per `eth_getLogs` page of the marketplace's buyer scans; the reader fits a page to each RPC's span cap. */
+export const BUYER_SCAN_PAGE_BLOCKS = 10_000;
 
 /**
  * Normalize the operator-selected finality depth — the node's SINGLE definition

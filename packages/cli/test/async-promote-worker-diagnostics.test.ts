@@ -7,6 +7,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('@origintrail-official/dkg-publisher', () => import('../../publisher/src/index.js'));
 import {
+  tagPromoteError,
   type AsyncPromoteQueue,
   type PromoteTerminalJobClearer,
 } from '@origintrail-official/dkg-publisher';
@@ -33,11 +34,29 @@ describe('runPromoteJob diagnostics', () => {
     ({ queue, logs, enqueueAndClaim } = fixture);
   });
 
+  it('persists one stage prefix on a retryable timeout without changing classification', async () => {
+    const job = await enqueueAndClaim();
+    const error = new Error('rate limit exceeded — request timed out');
+    tagPromoteError('encodeWorkspaceGossipPayload', error);
+    tagPromoteError('assertionScopedQuads', error);
+    const result = await runPromoteJob({ job, queue, workerId: 'worker-test',
+      runPromote: async () => { throw error; }, now: fixture.clock.now,
+      heartbeatIntervalMs: 0, log: message => { logs.push(message); } });
+    expect(result).toMatchObject({ outcome: 'failed_retrying', error: { classification: 'transient', retryable: true } });
+    const stored = await queue.getStatus(job.jobId);
+    expect(stored).toMatchObject({ state: 'failed_retrying', attempt: { lastError: {
+      classification: 'transient', retryable: true,
+      message: '[promote:encodeWorkspaceGossipPayload] rate limit exceeded — request timed out',
+    } } });
+    expect(error.message).toBe('rate limit exceeded — request timed out');
+    expect(promoteFailureDiagnostics(logs)[0]).toMatchObject({ stage: 'encodeWorkspaceGossipPayload' });
+  });
+
   it('logs bounded tagged failure evidence that survives terminal cleanup without leaking the message', async () => {
     const job = await enqueueAndClaim();
     const sensitiveMessage = 'query failed for secret-sentinel and https://rpc.example/private-key';
     const failure = Object.assign(
-      new Error(`[promote:assertionScopedQuads] ${sensitiveMessage}`),
+      tagPromoteError('assertionScopedQuads', new Error(sensitiveMessage)),
       { name: 'CuratorRejectedError', code: 'CURATOR_REJECTED' },
     );
     const order: string[] = [];
@@ -55,8 +74,8 @@ describe('runPromoteJob diagnostics', () => {
       job,
       queue,
       workerId: 'worker-test',
-      runPromote: async (_request, markPromoteStarted) => {
-        await markPromoteStarted();
+      runPromote: async (_request) => {
+
         throw failure;
       },
       now: fixture.clock.now,
@@ -108,8 +127,8 @@ describe('runPromoteJob diagnostics', () => {
       job,
       queue,
       workerId: 'worker-test',
-      runPromote: async (_request, markPromoteStarted) => {
-        await markPromoteStarted();
+      runPromote: async (_request) => {
+
         throw failure;
       },
       now: fixture.clock.now,
@@ -136,9 +155,9 @@ describe('runPromoteJob diagnostics', () => {
       job,
       queue,
       workerId: 'worker-test',
-      runPromote: async (_request, markPromoteStarted) => {
-        await markPromoteStarted();
-        throw new Error('[promote:assertionScopedQuads] unknown fatal failure');
+      runPromote: async (_request) => {
+
+        throw tagPromoteError('assertionScopedQuads', new Error('unknown fatal failure'));
       },
       now: fixture.clock.now,
       heartbeatIntervalMs: 0,
@@ -174,9 +193,9 @@ describe('runPromoteJob diagnostics', () => {
       job,
       queue,
       workerId: 'worker-test',
-      runPromote: async (_request, markPromoteStarted) => {
-        await markPromoteStarted();
-        throw new Error('[promote:assertionScopedQuads] unknown fatal failure');
+      runPromote: async (_request) => {
+
+        throw tagPromoteError('assertionScopedQuads', new Error('unknown fatal failure'));
       },
       now: fixture.clock.now,
       heartbeatIntervalMs: 0,
@@ -221,9 +240,9 @@ describe('runPromoteJob diagnostics', () => {
         job,
         queue,
         workerId: 'worker-test',
-        runPromote: async (_request, markPromoteStarted) => {
-          await markPromoteStarted();
-          throw new Error('[promote:assertionScopedQuads] unknown fatal failure');
+        runPromote: async (_request) => {
+
+          throw tagPromoteError('assertionScopedQuads', new Error('unknown fatal failure'));
         },
         now: fixture.clock.now,
         heartbeatIntervalMs: 0,
@@ -251,8 +270,8 @@ describe('runPromoteJob diagnostics', () => {
       job,
       queue,
       workerId: 'worker-test',
-      runPromote: async (_request, markPromoteStarted) => {
-        await markPromoteStarted();
+      runPromote: async (_request) => {
+
         return { promotedCount: 2 };
       },
       now: fixture.clock.now,
@@ -263,7 +282,7 @@ describe('runPromoteJob diagnostics', () => {
       },
     });
 
-    expect(result).toEqual({ outcome: 'succeeded' });
+    expect(result).toEqual({ outcome: 'succeeded', result: { promotedCount: 2 } });
     expect(logs).toContain(`memoryGraphChanged emit failed for ${job.jobId}: event stream closed`);
   });
 
@@ -280,8 +299,8 @@ describe('runPromoteJob diagnostics', () => {
       job,
       queue: failingQueue,
       workerId: 'worker-test',
-      runPromote: async (_request, markPromoteStarted) => {
-        await markPromoteStarted();
+      runPromote: async (_request) => {
+
         // Hold the promote open until one heartbeat has failed.
         await heartbeatFailed.promise;
         return { promotedCount: 1 };
@@ -291,7 +310,7 @@ describe('runPromoteJob diagnostics', () => {
       log: (message) => { logs.push(message); },
     });
 
-    expect(result).toEqual({ outcome: 'succeeded' });
+    expect(result).toEqual({ outcome: 'succeeded', result: { promotedCount: 1 } });
     expect(logs).toContain(`Heartbeat error for ${job.jobId}: store unavailable`);
   });
 

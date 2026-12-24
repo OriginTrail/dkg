@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Work out how many blockchain RPC requests your DKG node needs, set its request budget to match your provider, and find out what uses it up."
 ---
 
 # Size and diagnose the RPC request budget
@@ -52,9 +53,9 @@ not guarantees: ACK collection, store admission, nonce lanes and chain finality
 can dominate even when RPC admission is fast. More wallets improve throughput
 only while these resources have capacity.
 
-For a worked example, the six-wallet, 57-job report in
-[#2949](https://github.com/OriginTrail/dkg/issues/2949) observed roughly 5,300
-extra requests, or about **93 per publish**, over about 2 rps of quiet traffic.
+For a worked example, one reported run on 10.0.20 with six wallets and 57 jobs
+observed roughly 5,300 extra requests, or about **93 per publish**, over about
+2 rps of quiet traffic.
 That cost includes re-driven passes; it is an aggregate from that run, not a
 universal per-publish constant. With `W=6`, `N=57`, `M=6`, `C=93` and `B=2`, the
 10 rps default leaves 8 rps for publishing: roughly 5.2 publishes/minute and a
@@ -62,7 +63,7 @@ request-only burst drain time of at least 663 seconds. A target of `D=30` second
 per executing publish requires about `2 + 6*93/30 = 20.6` rps before headroom.
 Re-measure `C` on the current build before choosing an override. This calculation
 does not validate a higher rate on a particular provider or reproduce that
-incident's job outcomes.
+run's job outcomes.
 
 A larger queue does not raise throughput. Increase it only if instantaneous
 queue saturation rejects useful work; it can otherwise add wait and cancellation.
@@ -121,3 +122,11 @@ time out. Enclosing operation deadlines and caller cancellation remain binding.
 The local-capacity code does not prove an enclosing publish never sent an earlier
 transaction: the publisher's persisted hash/write-ahead gates still determine
 whether retry is safe. See [Held jobs](async-publisher-wallets.md#held-jobs).
+
+A read or receipt lookup can also be admitted just before its attempt deadline
+and time out because the endpoint had almost no time left to answer. If waiting
+for permits took more than three quarters of the attempt, the next endpoint is
+tried as usual, but the timeout is not held against this one: it is not
+de-preferred, and the failover counters in `/api/status` do not include it. An
+endpoint that then returns the receipt still moves ahead of it, because it is
+known to have the transaction's block.

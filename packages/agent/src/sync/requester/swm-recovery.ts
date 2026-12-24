@@ -1,3 +1,5 @@
+import { quarantineUnusableSwmHistory } from './swm-history-admission.js';
+import { planSwmAggregateData } from './public-swm-data-phase.js';
 import { snapshotOperation, type WorkspaceSnapshotScope } from '@origintrail-official/dkg-publisher';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import {
@@ -396,7 +398,7 @@ async function recoverContextGraphSwmUnlocked(
       completed: false,
     };
   }
-  const metaQuads = deps.includeRootScope === false
+  let metaQuads = deps.includeRootScope === false
     ? meta.quads.filter((quad) => (
       isNamedSubgraphSharedMemoryMetaGraph(deps.contextGraphId, quad.graph)
     ))
@@ -426,6 +428,10 @@ async function recoverContextGraphSwmUnlocked(
     excludedSubGraphNames: excluded,
   });
 
+  // Admit history before any incremental or final apply can replace active heads.
+  metaQuads = quarantineUnusableSwmHistory(metaQuads, graphScopedDescriptors.flatMap(descriptor =>
+    descriptor.equivalentOperationSubjects.map(subject => ({ graph: descriptor.metaGraph, subject }))));
+
   // Classify legacy roots from metadata alone. The verifier does not need data
   // rows to derive entityCreators, and this lets a rootless-only CG avoid the
   // expensive aggregate `_shared_memory` query entirely. That query is both
@@ -434,10 +440,7 @@ async function recoverContextGraphSwmUnlocked(
   const metadataOnlyProcessed = await boundary.read(() => deps.processSharedMemoryBatch(
     [], metaQuads, deps.contextGraphId, recoveryRegistered, excluded,
   ));
-  const hasLegacyRoots = metadataOnlyProcessed.entityCreators.length > 0;
-  const hasGraphBackedSnapshots = graphScopedDescriptors.some(
-    (descriptor) => descriptor.snapshotSource.locator.kind === 'graph',
-  );
+  const aggregateData = planSwmAggregateData(metadataOnlyProcessed.entityCreators.length > 0, graphScopedDescriptors);
   let snapshotProgress: Pick<RecoverContextGraphSwmResult, 'readySnapshots' | 'totalSnapshots' | 'cumulativeResolvedSnapshots'> = {
     readySnapshots: 0, totalSnapshots: 0,
   };
@@ -445,6 +448,8 @@ async function recoverContextGraphSwmUnlocked(
   const incrementallyReadyGraphs = new Set<string>();
   /** Graph keys whose ASSERTION GRAPH was actually (re)written this run. */
   const rewrittenGraphKeys = new Set<string>();
+  /** Graph keys whose exact content the store already held, so this run wrote none of it. */
+  const heldGraphKeys = new Set<string>();
   let incrementallyReplacedGraphs = 0;
   let incrementallyInsertedDataQuads = 0;
   let incrementallyInsertedMetaQuads = 0;
@@ -501,6 +506,7 @@ async function recoverContextGraphSwmUnlocked(
           incrementallyInsertedMetaQuads += insertableMeta.length;
           rewrittenGraphKeys.add(graphKey);
         }
+        heldGraphKeys.add(graphKey);
         incrementallyReadyGraphs.add(graphKey);
         continue;
       }
@@ -652,7 +658,7 @@ async function recoverContextGraphSwmUnlocked(
   // Only legacy roots and old graph-backed snapshot rows require the aggregate
   // data phase. New rootless KAs use immutable snapshot refs and never enter
   // this path.
-  const needsAggregateData = hasLegacyRoots || hasGraphBackedSnapshots;
+  const needsAggregateData = aggregateData.fetch;
   const data = needsAggregateData
     ? await fetchPhaseFully(deps, boundary, 'data', wsGraph)
     : { quads: [] as Quad[], outcome: 'completed' as const };
@@ -687,15 +693,8 @@ async function recoverContextGraphSwmUnlocked(
   // Rootless exact graphs and graph-backed immutable snapshots are verified
   // per KA below. Keep them out of the legacy rootEntity worker path so they
   // are not counted as invalid root subjects or inserted by union.
-  const graphScopedTransportGraphs = new Set<string>();
-  for (const descriptor of graphScopedDescriptors) {
-    graphScopedTransportGraphs.add(descriptor.assertionGraph);
-    if (descriptor.snapshotSource.locator.kind === 'graph') {
-      graphScopedTransportGraphs.add(descriptor.snapshotSource.locator.graph);
-    }
-  }
   const legacyDataQuads = dataQuads.filter(
-    (quad) => !graphScopedTransportGraphs.has(quad.graph),
+    (quad) => !aggregateData.transportGraphs.has(quad.graph),
   );
 
   const processed = needsAggregateData
@@ -713,6 +712,9 @@ async function recoverContextGraphSwmUnlocked(
     const retainedReady = retainedSnapshotRef !== undefined
       && snapshotWalkProgress?.isResolved(retainedSnapshotRef) === true;
     if (incrementallyReadyGraphs.has(graphKey) || retainedReady) {
+      // A ref an earlier round resolved was re-validated as still materialized
+      // before this round's walk, which then skipped it.
+      if (!incrementallyReadyGraphs.has(graphKey)) heldGraphKeys.add(graphKey);
       graphAssets.push(Object.freeze({
         descriptor,
         kind: rewrittenGraphKeys.has(graphKey)
@@ -777,6 +779,7 @@ async function recoverContextGraphSwmUnlocked(
     insertedDataQuads: applied.insertedRootQuads + applied.insertedGraphQuads,
     insertedMetaQuads: applied.insertedMetaQuads,
     droppedDataTriples: processed.droppedDataTriples,
+    alreadyHeldGraphs: heldGraphKeys.size,
     ...snapshotProgress,
     completed: true,
   };

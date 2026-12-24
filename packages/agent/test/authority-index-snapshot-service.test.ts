@@ -47,7 +47,7 @@ describe('explicit authority-index snapshot trust', () => {
     const routed = `${address(UNTRUSTED)}/p2p-circuit/p2p/${FIRST}`;
     const normalized = normalizeAuthorityIndexSnapshotConfig({ trustedCorePeers: [routed] });
     expect(normalized.trustedCorePeers).toEqual([{ peerId: FIRST, multiaddr: routed }]);
-    expect(normalized.maxTailBlocks).toBe(2_000);
+    expect(normalized.maxTailBlocks).toBe(10_000);
   });
 
   it.each([
@@ -282,6 +282,15 @@ describe('bounded snapshot client failover', () => {
     expect(send).toHaveBeenCalledTimes(2);
   });
 
+  it('accepts a request over as many blocks as the default allows', async () => {
+    const send = vi.fn().mockResolvedValue(response());
+    const client = createAuthorityIndexSnapshotClient({ config, request: send });
+    const widest = { ...request, maxThroughBlockNumber: request.minThroughBlockNumber + 10_000 };
+    await expect(client.fetchSnapshot(widest)).resolves.toEqual(snapshot);
+    expect(send).toHaveBeenCalledOnce();
+    expect(decode(send.mock.calls[0][1]).request).toEqual(widest);
+  });
+
   it('rejects caller scope/bounds errors before transport', async () => {
     const send = vi.fn();
     const client = createAuthorityIndexSnapshotClient({ config, request: send });
@@ -291,7 +300,7 @@ describe('bounded snapshot client failover', () => {
       { ...request, deploymentBlockNumber: -1 },
       { ...request, minThroughBlockNumber: 99 },
       { ...request, maxThroughBlockNumber: 499 },
-      { ...request, maxThroughBlockNumber: 2_501 },
+      { ...request, maxThroughBlockNumber: 10_501 },
       { ...request, maxThroughBlockNumber: Infinity },
     ]) await expect(client.fetchSnapshot(invalid)).rejects.toThrow(/request/);
     expect(send).not.toHaveBeenCalled();

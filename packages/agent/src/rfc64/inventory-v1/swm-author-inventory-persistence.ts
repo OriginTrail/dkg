@@ -2,15 +2,14 @@ import type { StatementSync } from 'node:sqlite';
 
 import {
   assertCanonicalDeterministicUalV1,
-  assertSwmAuthorInventorySnapshotBindingV1,
-  canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1,
-  canonicalizeSwmAuthorInventoryRowsBytesV1,
+  assertLocalSwmInventoryBinding,
+  encodeSignedLocalSwmInventoryHead,
   compareSwmAuthorInventoryRowsV1,
   computeSwmAuthorInventoryScopeDigestV1,
   deriveSwmAuthorInventoryScopeFromHeadV1,
-  parseCanonicalSignedSwmAuthorInventoryHeadEnvelopeV1,
+  parseSignedLocalSwmInventoryHead,
   type Digest32V1,
-  type SwmAuthorInventorySnapshotV1,
+  type LocalSwmInventorySnapshot,
   type SwmAuthorInventoryRowV1,
 } from '@origintrail-official/dkg-core';
 
@@ -44,6 +43,7 @@ import {
   swmAuthorRowParametersV1,
   type SqlRowV1,
 } from './swm-author-inventory-sql-codec.js';
+import { StoredSwmRowsCacheV1 } from './swm-author-inventory-stored-rows.js';
 
 type SwmInventoryErrorCodeV1 = SwmAuthorInventoryErrorCodeV1;
 
@@ -60,7 +60,7 @@ export interface SwmAuthorInventoryPersistenceHostV1 {
 export type SwmAuthorInventoryCommitResolutionV1 = 'committed' | 'not-committed';
 
 interface StoredSwmAuthorInventoryCommitV1 {
-  readonly snapshot: SwmAuthorInventorySnapshotV1;
+  readonly snapshot: LocalSwmInventorySnapshot;
   readonly expectedHead: Uint8Array | null;
   readonly mutationKind: 'upsert' | 'remove';
   readonly mutationKaUal: string;
@@ -87,6 +87,29 @@ type SwmAuthorInventoryCommitPlanV1 =
       state: 'apply-writes';
       current: StoredSwmAuthorInventoryCommitV1 | null;
     }>;
+
+/** Validate indexed identity before using a durable head as a discovery hint. */
+function decodeStoredHead(row: SqlRowV1, scopeDigest: Uint8Array, author: Uint8Array) {
+  const envelopeBytes = assertBoundedSqlBlobV1(
+    row.signed_head_envelope,
+    1,
+    4 * 1024,
+    'stored SWM author inventory head envelope',
+  );
+  const head = parseSignedLocalSwmInventoryHead(envelopeBytes);
+  const scope = deriveSwmAuthorInventoryScopeFromHeadV1(head.payload);
+  if (
+    computeSwmAuthorInventoryScopeDigestV1(scope) !== sqlBlobToDigest32V1(scopeDigest)
+    || head.payload.authorAddress !== sqlBlobToEvmAddressV1(author)
+    || head.objectDigest !== sqlBlobToDigest32V1(row.current_head_digest)
+    || head.payload.version !== sqlBlobToDecimalU64V1(row.inventory_version_u64be)
+    || head.payload.totalRows !== sqlBlobToDecimalU64V1(row.total_rows_u64be)
+    || head.payload.rowsDigest !== sqlBlobToDigest32V1(row.rows_digest)
+  ) {
+    throw new Error('stored head columns do not match the signed envelope');
+  }
+  return { head, scope };
+}
 
 /** Pure, shared state machine for normal apply and indeterminate-COMMIT recovery. */
 function planSwmAuthorInventoryCommitV1(
@@ -142,9 +165,15 @@ function planSwmAuthorInventoryCommitV1(
  * @internal
  */
 export class SwmAuthorInventoryPersistenceV1 {
+  private readonly verifiedRows = new StoredSwmRowsCacheV1();
+
   constructor(private readonly host: SwmAuthorInventoryPersistenceHostV1) {}
 
-  read(key: EncodedSwmAuthorInventoryKeyV1): SwmAuthorInventorySnapshotV1 | null {
+  clearVerifiedRows(): void {
+    this.verifiedRows.clear();
+  }
+
+  read(key: EncodedSwmAuthorInventoryKeyV1): LocalSwmInventorySnapshot | null {
     return this.readStored(key)?.snapshot ?? null;
   }
 
@@ -182,6 +211,24 @@ export class SwmAuthorInventoryPersistenceV1 {
     }
   }
 
+  listScopes() {
+    return Object.freeze(this.listHeads().map(({ scope }) => scope));
+  }
+
+  /** Every stored head with its scope, without reading any rows. */
+  listHeads() {
+    const query = this.host.prepare(INVENTORY_V1_STATEMENT_SQL.listSwmAuthorHeads);
+    const rows = this.host.statement(() => query.all() as SqlRowV1[]);
+    try {
+      return Object.freeze(rows.map(row => decodeStoredHead(row,
+        assertBoundedSqlBlobV1(row.inventory_scope_digest, 32, 32, 'inventory scope'),
+        assertBoundedSqlBlobV1(row.author_address, 20, 20, 'inventory author'),
+      )));
+    } catch (cause) {
+      throw this.host.error('swm-inventory-database-corrupt', 'stored SWM author discovery head is invalid', { cause });
+    }
+  }
+
   private readStored(
     key: EncodedSwmAuthorInventoryKeyV1,
   ): StoredSwmAuthorInventoryCommitV1 | null {
@@ -190,38 +237,20 @@ export class SwmAuthorInventoryPersistenceV1 {
       scope: key.scope,
       author: key.author,
     }) as SqlRowV1 | undefined);
-    if (headRow === undefined) return null;
+    if (headRow === undefined) {
+      this.verifiedRows.remember(key);
+      return null;
+    }
     const rowsQuery = this.host.prepare(INVENTORY_V1_STATEMENT_SQL.getSwmAuthorRows);
     const storedRows = this.host.statement(() => rowsQuery.all({
       scope: key.scope,
       author: key.author,
     }) as SqlRowV1[]);
     try {
-      const envelopeBytes = assertBoundedSqlBlobV1(
-        headRow.signed_head_envelope,
-        1,
-        4 * 1024,
-        'stored SWM author inventory head envelope',
-      );
-      const head = parseCanonicalSignedSwmAuthorInventoryHeadEnvelopeV1(envelopeBytes);
-      const scope = deriveSwmAuthorInventoryScopeFromHeadV1(head.payload);
-      if (
-        computeSwmAuthorInventoryScopeDigestV1(scope) !== sqlBlobToDigest32V1(key.scope)
-        || head.payload.authorAddress !== sqlBlobToEvmAddressV1(key.author)
-        || head.objectDigest !== sqlBlobToDigest32V1(headRow.current_head_digest)
-        || head.payload.version !== sqlBlobToDecimalU64V1(headRow.inventory_version_u64be)
-        || head.payload.totalRows !== sqlBlobToDecimalU64V1(headRow.total_rows_u64be)
-        || head.payload.rowsDigest !== sqlBlobToDigest32V1(headRow.rows_digest)
-      ) {
-        throw new Error('stored head columns do not match the signed envelope');
-      }
-      const rows = Object.freeze(
-        storedRows
-          .map(decodeStoredSwmAuthorInventoryRowV1)
-          .sort(compareSwmAuthorInventoryRowsV1),
-      );
+      const { head } = decodeStoredHead(headRow, key.scope, key.author);
+      const { rows, cache } = this.verifiedRows.decode(key, storedRows);
       const snapshot = Object.freeze({ head, rows });
-      assertSwmAuthorInventorySnapshotBindingV1(snapshot);
+      assertLocalSwmInventoryBinding(snapshot);
       const expectedHead = headRow.expected_head_digest === null
         ? null
         : assertBoundedSqlBlobV1(
@@ -247,6 +276,7 @@ export class SwmAuthorInventoryPersistenceV1 {
         && rows.some(({ kaUal }) => kaUal === mutationKaUal)
         ? 'exact-merge' as const
         : 'mutation' as const;
+      this.verifiedRows.remember(key, cache);
       return Object.freeze({
         snapshot,
         expectedHead,
@@ -496,7 +526,7 @@ export class SwmAuthorInventoryPersistenceV1 {
   }
 
   private assertMutationTransition(
-    current: SwmAuthorInventorySnapshotV1 | null,
+    current: LocalSwmInventorySnapshot | null,
     next: PreparedSwmAuthorInventoryCommitV1,
   ): void {
     this.assertSuccessor(current, next);
@@ -531,7 +561,7 @@ export class SwmAuthorInventoryPersistenceV1 {
   }
 
   private assertExactMergeTransition(
-    current: SwmAuthorInventorySnapshotV1 | null,
+    current: LocalSwmInventorySnapshot | null,
     next: PreparedMergeSwmAuthorInventoryCommitV1,
   ): void {
     this.assertSuccessor(current, next);
@@ -545,7 +575,7 @@ export class SwmAuthorInventoryPersistenceV1 {
   }
 
   private assertSuccessor(
-    current: SwmAuthorInventorySnapshotV1 | null,
+    current: LocalSwmInventorySnapshot | null,
     next: PreparedReplayableSwmAuthorInventoryCommitV1,
   ): void {
     const nextHead = next.snapshot.head.payload;
@@ -575,24 +605,46 @@ export class SwmAuthorInventoryPersistenceV1 {
   }
 }
 
+const SWM_ROW_FIELDS = Object.keys({
+  assertionCoordinate: true,
+  assertionVersion: true,
+  kaUal: true,
+  shareOperationId: true,
+  projectionDigest: true,
+  publicTripleCount: true,
+  privateTripleCount: true,
+  sealDigest: true,
+  sharedAt: true,
+  expiresAt: true,
+} satisfies Record<keyof SwmAuthorInventoryRowV1, true>) as (keyof SwmAuthorInventoryRowV1)[];
+
+/**
+ * Rows come from validated, privately owned snapshots or their projection.
+ * Exact equality to the bound next snapshot also rejects invalid merged sets.
+ */
 function swmAuthorInventoryRowsEqualV1(
-  left: SwmAuthorInventorySnapshotV1['rows'],
-  right: SwmAuthorInventorySnapshotV1['rows'],
+  left: LocalSwmInventorySnapshot['rows'],
+  right: LocalSwmInventorySnapshot['rows'],
 ): boolean {
-  return sqlBlobsEqualV1(
-    canonicalizeSwmAuthorInventoryRowsBytesV1(left),
-    canonicalizeSwmAuthorInventoryRowsBytesV1(right),
-  );
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    const leftRow = left[index]!;
+    const rightRow = right[index]!;
+    for (const field of SWM_ROW_FIELDS) {
+      if (leftRow[field] !== rightRow[field]) return false;
+    }
+  }
+  return true;
 }
 
 function swmAuthorInventorySnapshotsEqualV1(
-  left: SwmAuthorInventorySnapshotV1,
-  right: SwmAuthorInventorySnapshotV1,
+  left: LocalSwmInventorySnapshot,
+  right: LocalSwmInventorySnapshot,
 ): boolean {
   return left.head.objectDigest === right.head.objectDigest
     && sqlBlobsEqualV1(
-      canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1(left.head),
-      canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1(right.head),
+      encodeSignedLocalSwmInventoryHead(left.head),
+      encodeSignedLocalSwmInventoryHead(right.head),
     )
     && swmAuthorInventoryRowsEqualV1(left.rows, right.rows);
 }
@@ -608,10 +660,10 @@ function swmAuthorInventoryReplayEvidenceEqualV1(
 
 /** Linear merge of two canonical, strictly ordered row sets; incoming wins by UAL. */
 function mergeSwmAuthorInventoryRowsV1(
-  current: SwmAuthorInventorySnapshotV1['rows'],
-  incoming: SwmAuthorInventorySnapshotV1['rows'],
-): readonly SwmAuthorInventorySnapshotV1['rows'][number][] {
-  const merged: SwmAuthorInventorySnapshotV1['rows'][number][] = [];
+  current: LocalSwmInventorySnapshot['rows'],
+  incoming: LocalSwmInventorySnapshot['rows'],
+): readonly LocalSwmInventorySnapshot['rows'][number][] {
+  const merged: LocalSwmInventorySnapshot['rows'][number][] = [];
   let currentIndex = 0;
   let incomingIndex = 0;
   while (currentIndex < current.length || incomingIndex < incoming.length) {

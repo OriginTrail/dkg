@@ -1,29 +1,11 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
 import { QueryHandler } from '../src/query-handler.js';
-import type { QueryRequest, QueryAccessConfig } from '../src/query-types.js';
-
-const CONTEXT_GRAPH = 'test-contextGraph';
-const GRAPH = `did:dkg:context-graph:${CONTEXT_GRAPH}`;
-const ENTITY_A = 'did:dkg:entity:alice';
-const ENTITY_B = 'did:dkg:entity:bob';
-const SCHEMA_NAME = 'https://schema.org/name';
-const SCHEMA_PERSON = 'https://schema.org/Person';
-const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
-
-function q(s: string, p: string, o: string, g = GRAPH): Quad {
-  return { subject: s, predicate: p, object: o, graph: g };
-}
-
-function makeRequest(overrides: Partial<QueryRequest> = {}): QueryRequest {
-  return {
-    operationId: 'test-op-1',
-    lookupType: 'ENTITY_TRIPLES',
-    contextGraphId: CONTEXT_GRAPH,
-    ...overrides,
-  };
-}
+import type { QueryAccessConfig } from '../src/query-types.js';
+import {
+  CONTEXT_GRAPH, ENTITY_A, ENTITY_B, SCHEMA_NAME, SCHEMA_PERSON, insertPeople, makeRequest, q,
+} from './helpers/query-handler-fixture.js';
 
 describe('QueryHandler', () => {
   let store: OxigraphStore;
@@ -33,14 +15,44 @@ describe('QueryHandler', () => {
     store = new OxigraphStore();
     engine = new DKGQueryEngine(store);
 
-    await store.insert([
-      q(ENTITY_A, RDF_TYPE, SCHEMA_PERSON),
-      q(ENTITY_A, SCHEMA_NAME, '"Alice"'),
-      q(ENTITY_B, RDF_TYPE, SCHEMA_PERSON),
-      q(ENTITY_B, SCHEMA_NAME, '"Bob"'),
-    ]);
+    await insertPeople(store);
   });
 
+
+  it.each(['SPARQL_QUERY', 'ENTITY_TRIPLES', 'ENTITIES_BY_TYPE', 'ENTITY_BY_UAL'] as const)(
+    'guards remote %s reads before dispatch', async lookupType => {
+      const dispatch = vi.spyOn(engine, 'query');
+      const resolve = vi.spyOn(engine, 'resolveKnowledgeAsset');
+      const guard = vi.fn(async () => { throw new Error('Explicit evidence acceptance required'); });
+      const handler = new QueryHandler(engine, {defaultPolicy:'public'}, {assertReadEvidence:guard});
+      const response = await handler.handle(makeRequest({lookupType,sparql:'SELECT ?s WHERE {?s ?p ?o}',entityUri:ENTITY_A,rdfType:SCHEMA_PERSON,ual:'did:dkg:evm:31337/0x1111111111111111111111111111111111111111/1'}),'peer');
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(resolve).not.toHaveBeenCalled();
+      dispatch.mockRestore(); resolve.mockRestore();
+      expect(response.status).toBe('ERROR');
+      expect(response.bindings).toBeUndefined();
+      expect(response.ntriples).toBeUndefined();
+      expect(guard).toHaveBeenCalledWith(lookupType === 'ENTITY_BY_UAL' ? undefined : CONTEXT_GRAPH);
+    },
+  );
+  it('withholds remote results when evidence changes during execution', async () => {
+    let changed = false;
+    const execute = engine.query.bind(engine);
+    const dispatch = vi.spyOn(engine, 'query').mockImplementation(async (...args) => {
+      const result = await execute(...args);
+      changed = true;
+      return result;
+    });
+    const guard = vi.fn(async () => { if (changed) throw new Error('Evidence changed'); });
+    const handler = new QueryHandler(engine, { defaultPolicy: 'public' }, { assertReadEvidence: guard });
+    try {
+      const response = await handler.handle(makeRequest({ lookupType: 'SPARQL_QUERY', sparql: 'SELECT ?s WHERE {?s ?p ?o}' }), 'peer');
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(response.status).toBe('ERROR');
+      expect(response.bindings).toBeUndefined();
+      expect(response.ntriples).toBeUndefined();
+    } finally { dispatch.mockRestore(); }
+  });
   describe('with public access policy', () => {
     let handler: QueryHandler;
 
@@ -217,67 +229,6 @@ describe('QueryHandler', () => {
       );
 
       expect(response.status).toBe('UNSUPPORTED_LOOKUP');
-    });
-  });
-
-  describe('SPARQL policy limits', () => {
-    it('caps SPARQL results using the context-graph sparqlMaxResults policy', async () => {
-      const handler = new QueryHandler(engine, {
-        defaultPolicy: 'deny',
-        contextGraphs: {
-          [CONTEXT_GRAPH]: {
-            policy: 'public',
-            allowedLookupTypes: ['SPARQL_QUERY'],
-            sparqlEnabled: true,
-            sparqlMaxResults: 1,
-          },
-        },
-      });
-
-      const response = await handler.handle(
-        makeRequest({
-          lookupType: 'SPARQL_QUERY',
-          limit: 100,
-          sparql: `SELECT ?name WHERE { ?s <${SCHEMA_NAME}> ?name } ORDER BY ?name`,
-        }),
-        'peer-1',
-      );
-
-      expect(response.status).toBe('OK');
-      expect(JSON.parse(response.bindings!)).toHaveLength(1);
-      expect(response.resultCount).toBe(2);
-      expect(response.truncated).toBe(true);
-    });
-
-    it('caps SPARQL execution time using the context-graph sparqlTimeout policy', async () => {
-      const slowEngine = {
-        query: () => new Promise((resolve) => {
-          setTimeout(() => resolve({ bindings: [{ s: 'late' }] }), 50);
-        }),
-      } as unknown as DKGQueryEngine;
-      const handler = new QueryHandler(slowEngine, {
-        defaultPolicy: 'deny',
-        contextGraphs: {
-          [CONTEXT_GRAPH]: {
-            policy: 'public',
-            allowedLookupTypes: ['SPARQL_QUERY'],
-            sparqlEnabled: true,
-            sparqlTimeout: 1,
-          },
-        },
-      });
-
-      const response = await handler.handle(
-        makeRequest({
-          lookupType: 'SPARQL_QUERY',
-          timeout: 30_000,
-          sparql: `SELECT ?name WHERE { ?s <${SCHEMA_NAME}> ?name }`,
-        }),
-        'peer-1',
-      );
-
-      expect(response.status).toBe('GAS_LIMIT_EXCEEDED');
-      expect(response.error).toContain('time limit');
     });
   });
 

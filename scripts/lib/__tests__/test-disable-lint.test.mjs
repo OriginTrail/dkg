@@ -8,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { analyzeD1Source, analyzeD2Source } from '../../test-disable-lint.mjs';
+import { analyzeTestSource } from '../disabled-test-scanner.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const LINT_SCRIPT = path.join(REPO_ROOT, 'scripts/test-disable-lint.mjs');
@@ -234,6 +235,8 @@ test('diff mode fails only for net-new static D2 exclusions', (t) => {
   git('init', '-q');
   git('config', 'user.email', 'diff@example.invalid');
   git('config', 'user.name', 'diff');
+  // Commits otherwise start detached Git maintenance, which can outlive the test and race the fixture's removal.
+  git('config', 'maintenance.auto', 'false');
   fs.writeFileSync(path.join(fixtureRoot, 'vitest.config.ts'), [
     "import { defineConfig } from 'vitest/config';",
     'export default defineConfig({',
@@ -459,6 +462,7 @@ function semanticMoveSelfTest() {
     git('init', '-q');
     git('config', 'user.email', 'selftest@example.invalid');
     git('config', 'user.name', 'test-disable-lint-selftest');
+    git('config', 'maintenance.auto', 'false');
     mkdirSync(path.join(fixtureRoot, 'test'), { recursive: true });
     writeFileSync(
       path.join(fixtureRoot, 'test/original.test.ts'),
@@ -512,6 +516,7 @@ function semanticGrowthSelfTest() {
     git('init', '-q');
     git('config', 'user.email', 'selftest@example.invalid');
     git('config', 'user.name', 'test-disable-lint-selftest');
+    git('config', 'maintenance.auto', 'false');
     mkdirSync(path.join(fixtureRoot, 'test'), { recursive: true });
     const fixturePath = path.join(fixtureRoot, 'test/original.test.ts');
     const disabledTest = "test.skip('copied debt', () => {});\n";
@@ -655,6 +660,7 @@ function opaqueD2RatchetSelfTest() {
     git('init', '-q');
     git('config', 'user.email', 'selftest@example.invalid');
     git('config', 'user.name', 'test-disable-lint-selftest');
+    git('config', 'maintenance.auto', 'false');
     const configPath = path.join(fixtureRoot, 'vitest.config.ts');
     writeFileSync(configPath, [
       'export default {',
@@ -733,6 +739,7 @@ function destructuredD2RatchetSelfTest() {
     git('init', '-q');
     git('config', 'user.email', 'selftest@example.invalid');
     git('config', 'user.name', 'test-disable-lint-selftest');
+    git('config', 'maintenance.auto', 'false');
     const configPath = path.join(fixtureRoot, 'vitest.config.ts');
     const configSource = (exclusion) => [
       'const [legacyExclusion, replacementExclusion] = loadExclusions();',
@@ -818,4 +825,104 @@ test('the repository debt gate rejects a newly disabled aliased test', () => {
     assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.match(result.stderr, /new disabled test.*test\.skip/);
   } finally { fs.rmSync(fixture, { recursive: true, force: true }); }
+});
+
+test('a lapsed exception review fails locally, warns in CI and is counted for the nightly gate', () => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'disabled-expiry-gate-'));
+  const day = (offset) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
+  // Concatenated, not a template: the audit's comment scanner must not read
+  // these fixture strings in this file as real exceptions.
+  const waiver = (expires) => '// test-disable-allow: D1 #433 -- owner=cli lane=cli-unit-linux expires=' + expires + ' POSIX-only case.';
+  try {
+    fs.mkdirSync(path.join(fixture, 'test-policy'));
+    fs.mkdirSync(path.join(fixture, 'test'));
+    fs.writeFileSync(path.join(fixture, 'test-policy/disabled-tests.json'), '[]');
+    fs.writeFileSync(path.join(fixture, 'test/platform.test.ts'), [
+      "import { it } from 'vitest';",
+      waiver(day(-2)),
+      "it.skipIf(process.platform === 'win32')('expired review', () => {});",
+      waiver(day(3)),
+      "it.skipIf(process.platform === 'win32')('review due soon', () => {});",
+    ].join('\n'));
+    execFileSync('git', ['init', '-q'], { cwd: fixture });
+    const run = (overrides) => {
+      const env = { ...process.env, GITHUB_ACTIONS: '', GITHUB_OUTPUT: '', ...overrides };
+      if (!overrides.DKG_TEST_EXCEPTION_EXPIRY) delete env.DKG_TEST_EXCEPTION_EXPIRY;
+      return spawnSync(process.execPath, [path.join(REPO_ROOT, 'scripts/ci/check-disabled-tests.mjs')], { cwd: fixture, encoding: 'utf8', env });
+    };
+
+    const local = run({});
+    assert.equal(local.status, 1, local.stdout + local.stderr);
+    assert.match(local.stderr, new RegExp(`test/platform\\.test\\.ts:2: test exception expired on ${day(-2)}; confirm lane=cli-unit-linux`));
+
+    const output = path.join(fixture, 'github-output');
+    const ci = run({ DKG_TEST_EXCEPTION_EXPIRY: 'warn', GITHUB_ACTIONS: 'true', GITHUB_OUTPUT: output });
+    assert.equal(ci.status, 0, ci.stdout + ci.stderr);
+    assert.match(ci.stdout, new RegExp(`::warning file=test/platform\\.test\\.ts,line=2::test exception expired on ${day(-2)}`));
+    assert.match(ci.stdout, new RegExp(`::warning file=test/platform\\.test\\.ts,line=4::test exception expires on ${day(3)} \\(3 day\\(s\\) left\\)`));
+    assert.equal(fs.readFileSync(output, 'utf8'), 'expired_test_exceptions=1\nexpiring_test_exceptions=1\n');
+
+    fs.writeFileSync(path.join(fixture, 'test/platform.test.ts'), ["import { it } from 'vitest';", '// test-disable-allow: D1 #433 -- owner=cli expires=' + day(3), "it.skipIf(process.platform === 'win32')('no lane', () => {});"].join('\n'));
+    const malformed = run({ DKG_TEST_EXCEPTION_EXPIRY: 'warn' });
+    assert.equal(malformed.status, 1, malformed.stdout + malformed.stderr);
+    assert.match(malformed.stderr, /requires owner=NAME, lane=EXECUTION-OBLIGATION/);
+    assert.equal(run({ DKG_TEST_EXCEPTION_EXPIRY: 'off' }).status, 1);
+  } finally { fs.rmSync(fixture, { recursive: true, force: true }); }
+});
+
+test('parsed template boundaries preserve real exception comments without accepting literal text', () => {
+  const waiver = '// test-disable-allow: D1 #3276 -- owner=ci lane=unit expires=2026-12-21 Backend obligation.';
+  const disabled = "describe.skipIf(!process.env.BACKEND)('backend', () => {});";
+  const analyze = (source, file = 'test/template.test.ts') => analyzeTestSource(source, file, {
+    now: new Date('2026-12-01T00:00:00Z'),
+  });
+  for (const expression of [
+    '`SELECT ${name}`',
+    '`SELECT ${{ name: value }.name}`',
+    '`SELECT ${first} and ${second}`',
+    '`SELECT ${`nested ${name}`} tail`',
+    '`SELECT ${(() => ({ name: { value } }))().name.value} tail`',
+    '/[{}]/.test(name) ? `SELECT ${name}` : ""',
+  ]) {
+    for (const source of [
+      `const query = ${expression};\n${waiver}\n${disabled}`,
+      `${waiver}\n${disabled}\nconst query = ${expression};`,
+    ]) {
+      const result = analyze(source);
+      assert.deepEqual(result.disabled, [], source);
+      assert.deepEqual(result.invalidExceptions, [], source);
+      assert.equal(result.exceptions.length, 1, source);
+    }
+  }
+
+  const insideInterpolation = 'const query = `SELECT ${(() => {\n' + waiver + '\n' + disabled + '\nreturn name;\n})()}`;';
+  assert.deepEqual(analyze(insideInterpolation).disabled, []);
+  for (const [source, file] of [
+    ['const text = `\n' + waiver + '\n`;\n' + disabled, 'test/literal.test.ts'],
+    ['const text = `${name}\n' + waiver + '\n`;\n' + disabled, 'test/literal.test.ts'],
+    ['const text = ' + JSON.stringify(waiver) + ';\n' + disabled, 'test/literal.test.ts'],
+    ['const text = <div>\n' + waiver + '\n</div>;\n' + disabled, 'test/literal.test.tsx'],
+  ]) {
+    const result = analyze(source, file);
+    assert.equal(result.disabled.length, 1, source);
+    assert.deepEqual(result.exceptions, [], source);
+  }
+});
+
+test('file audit honors an exception after an interpolated template', (t) => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'test-disable-template-'));
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const file = path.join(fixture, 'template.test.ts');
+  const expires = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
+  fs.writeFileSync(file, [
+    'const query = `SELECT ${name}`;',
+    '// test-disable-allow: D1 #3276 -- owner=ci lane=unit expires=' + expires + ' Backend obligation.',
+    "describe.skipIf(!process.env.BACKEND)('backend', () => {});",
+    "it.skip('still a finding', () => {});",
+  ].join('\n\n'));
+  const result = spawnSync(process.execPath, [LINT_SCRIPT, '--files', file], {
+    cwd: REPO_ROOT, encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), `${file}:7:1: D1 it.skip`);
 });

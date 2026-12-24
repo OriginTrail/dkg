@@ -1,11 +1,13 @@
 import { type IncomingMessage, type ServerResponse } from 'node:http';
 import { join, resolve, relative, sep, isAbsolute } from 'node:path';
-import { createReadStream, existsSync } from 'node:fs';
+import { streamStaticAsset } from './static-asset.js';
+import { existsSync } from 'node:fs';
 import { readFile, stat, realpath } from 'node:fs/promises';
 import { PayloadTooLargeError, type RelayStats } from '@origintrail-official/dkg-core';
 import type { DashboardDB } from './db.js';
 import { type ChatMemoryManager } from './chat-memory.js';
 import type { MetricsCollector } from './metrics-collector.js';
+import { MIME } from './static-content-types.js';
 
 /**
  * Live relay-stats provider — wraps `DKGNode.getRelayStats()`. Returns
@@ -17,28 +19,16 @@ import type { MetricsCollector } from './metrics-collector.js';
  */
 export type RelayStatsProvider = () => RelayStats | null;
 
-const MIME: Record<string, string> = {
-  '.html': 'text/html',
-  '.js': 'application/javascript',
-  '.css': 'text/css',
-  '.json': 'application/json',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2',
-  '.woff': 'font/woff',
-};
-
 /**
  * Per-request CORS origin — stored on the ServerResponse to avoid
  * global state races in concurrent async handlers and long-lived SSE streams.
  */
 
-const SESSION_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+export const SESSION_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
-const PERIOD_UNITS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
+export const PERIOD_UNITS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
 
-function parsePeriodMs(input: string): number {
+export function parsePeriodMs(input: string): number {
   const num = parseInt(input, 10);
   if (!isNaN(num) && num > 0 && /^\d+$/.test(input)) return num;
   const match = input.match(/^(\d+)\s*([mhdw])$/i);
@@ -50,7 +40,7 @@ function parsePeriodMs(input: string): number {
   return 86_400_000;
 }
 
-function autoBucketMs(periodMs: number): number {
+export function autoBucketMs(periodMs: number): number {
   if (periodMs <= 15 * 60_000) return 60_000;          // <=15min  → 1-min buckets
   if (periodMs <= 60 * 60_000) return 5 * 60_000;      // <=1h     → 5-min buckets
   if (periodMs <= 6 * 3_600_000) return 15 * 60_000;   // <=6h     → 15-min buckets
@@ -59,14 +49,14 @@ function autoBucketMs(periodMs: number): number {
   return 86_400_000;                                     // >7d      → daily buckets
 }
 
-function normalizeSessionId(raw: unknown): string | null {
+export function normalizeSessionId(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const value = raw.trim();
   if (!value) return null;
   return SESSION_ID_PATTERN.test(value) ? value : null;
 }
 
-function normalizeTurnId(raw: unknown): string | null {
+export function normalizeTurnId(raw: unknown): string | null {
   return normalizeSessionId(raw);
 }
 
@@ -149,7 +139,7 @@ export async function handleNodeUIRequest(
 
   // --- Relay observability ---
   //
-  // Live relay-server stats. Always 404 on edge nodes (no relay).
+  // Live relay-server stats. Always 404 on nodes that don't serve relay.
   // Per-reservee detail is included here but NOT in the periodic
   // snapshot table — the array is unbounded with reservation count
   // and not useful for time-series graphing.
@@ -157,11 +147,8 @@ export async function handleNodeUIRequest(
     if (!relayStatsProvider) {
       return json(res, 404, {
         error: 'relay-stats-not-available',
-        // nodeRole: "core" alone is sufficient — `DKGNode.start()`
-        // defaults `enableRelayServer` to true when role is core.
-        // `enableRelayServer: true` is only required to override the
-        // default on a non-core node, which is unusual.
-        message: 'This node is not running a relay server (set nodeRole: "core" in config.json).',
+        // Core serves by default, but `enableRelayServer` overrides either role.
+        message: 'This node is not running a relay server (set "enableRelayServer": true in config.json and restart to serve).',
       });
     }
     const stats = relayStatsProvider();
@@ -415,7 +402,8 @@ export async function handleNodeUIRequest(
       return json(res, 400, { error: 'retentionDays must be an integer 1-365' });
     }
     db.setRetentionDays(days as number);
-    db.prune();
+    // Short steps after the reply; a failed run is retried by the 6-hourly prune.
+    db.prune().catch(() => undefined);
     return json(res, 200, { ok: true, retentionDays: db.getRetentionDays() });
   }
 
@@ -693,13 +681,13 @@ export async function handleNodeUIRequest(
   // --- Static UI files ---
 
   if (path === '/ui' || path.startsWith('/ui/')) {
-    return serveStatic(res, staticDir, path, authToken);
+    return serveStatic(res, staticDir, path, authToken, req.headers['accept-encoding']);
   }
 
   return false;
 }
 
-async function serveStatic(res: ServerResponse, staticDir: string, urlPath: string, authToken?: string): Promise<true> {
+export async function serveStatic(res: ServerResponse, staticDir: string, urlPath: string, authToken?: string, acceptEncoding?: string): Promise<true> {
   let filePath = urlPath === '/ui' || urlPath === '/ui/'
     ? join(staticDir, 'index.html')
     : join(staticDir, urlPath.slice('/ui/'.length));
@@ -758,23 +746,7 @@ async function serveStatic(res: ServerResponse, staticDir: string, urlPath: stri
       });
       res.end(buf);
     } else {
-      const s = await stat(filePath);
-      const contentType = MIME[mimeExt] ?? 'application/octet-stream';
-      res.writeHead(200, {
-        'Content-Type': contentType,
-        'Content-Length': s.size,
-        'Cache-Control': isHtml ? 'no-cache' : 'public, max-age=31536000, immutable',
-      });
-      const stream = createReadStream(filePath);
-      stream.on('error', (err) => {
-        if (!res.headersSent) {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Stream read error' }));
-        } else {
-          res.destroy(err);
-        }
-      });
-      stream.pipe(res);
+      await streamStaticAsset(res, filePath, mimeExt, acceptEncoding);
     }
   } catch {
     res.writeHead(200, { 'Content-Type': 'text/html' });
@@ -784,13 +756,13 @@ async function serveStatic(res: ServerResponse, staticDir: string, urlPath: stri
   return true;
 }
 
-function nodeAdminRequired(res: ServerResponse, route: string, action: string): true {
+export function nodeAdminRequired(res: ServerResponse, route: string, action: string): true {
   return json(res, 403, {
     error: `${route} requires a node-level admin token; agent-scoped tokens cannot ${action}.`,
   });
 }
 
-function json(res: ServerResponse, status: number, data: unknown): true {
+export function json(res: ServerResponse, status: number, data: unknown): true {
   const origin = (res as any).__corsOrigin as string | null ?? null;
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (origin) {
@@ -802,7 +774,7 @@ function json(res: ServerResponse, status: number, data: unknown): true {
   return true;
 }
 
-function readBody(req: IncomingMessage, maxBytes?: number): Promise<string> {
+export function readBody(req: IncomingMessage, maxBytes?: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let totalBytes = 0;

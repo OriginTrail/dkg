@@ -1,18 +1,14 @@
+import { resolvePrivateRootLegacyApply, resolvePrivateRootLegacyLaneAdmission, type PrivateRootLegacyLaneAdmission } from './swm-read-admission.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
  * SWM substrate / shared-memory subsystem extracted from dkg-agent.ts as a
  * mixin holder: CG gossip subscription reconcile, SWM share-ACK handling and
  * quorum tracking, substrate top-up + fan-out bookkeeping/eviction, and the
- * lazily-constructed gossip/shared-memory/update/finalization handlers. 1:1
- * move; methods take `this: DKGAgent` so cross-calls resolve against the
- * composed class.
+ * lazily-constructed gossip/shared-memory/update/finalization handlers.
+ * Methods take `this: DKGAgent` and resolve cross-calls on the composed class.
  */
-
-
-import type { ContextGraphSubscriptionRollbackSlotRelease } from './context-graph-subscription-authority-recovery.js';
 import { isLocalPrivateMember } from './internal/local-private-member.js';
-import { createHash, randomUUID } from 'node:crypto';
 import {
   DKGNode, ProtocolRouter, GossipSubManager, TypedEventBus, DKGEvent,
   LibP2PNetwork, PeerResolver, StubNetworkStateRegistry,
@@ -75,8 +71,7 @@ import {
   ratchetSwmSenderChainKey,
   uint64ForProto,
   SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT,
-  type DKGNodeConfig, type OperationContext, type GetView, type AssertionDescriptor, type AssertionEvent, type AssertionState,
-  type SwmSenderKeyMessageMsg,
+  type DKGNodeConfig, type GetView, type AssertionDescriptor, type AssertionEvent, type AssertionState,
   type SwmSenderKeyPackageAckReasonCode,
   type SwmSenderKeyPackageMsg,
   type WorkspaceRecipientEncryptionKey,
@@ -180,6 +175,8 @@ import {
 import { SwmHostModeStore, type SwmHostModeStoreLimits } from './swm/host-mode-store.js';
 import { connectionCarriesShareDelivery } from './swm/relayed-connection-allowance.js';
 import { sharedMemoryFollowersOf } from './swm/shared-memory-followers.js';
+import { publicAllowlistPeersOf } from './swm/public-allowlist-peers.js';
+import { coreHostsPublicGraph } from './swm/relay-only-share-routes.js';
 import {
   BEACON_ACCESS_POLICY_CURATED,
   BEACON_REANNOUNCE_INTERVAL_MS,
@@ -247,7 +244,7 @@ import { GossipPublishHandler } from './gossip-publish-handler.js';
 import { FinalizationHandler } from './finalization-handler.js';
 import {
   createRetireConfirmedGraphScopedSwmTwinIfOrphaned,
-  reconcileFinalizedSwmTwinFromCatalogProjection,
+  reconcileFinalizedSwmTwinFromProjection,
 } from
   './sync/requester/finalized-swm-twin-reconciliation.js';
 import { reconcileContextGraph, RecentUalSet, type ChainReconcilerDeps, type OrdinalOutcome } from './chain-reconciler.js';
@@ -401,29 +398,18 @@ import {
   withRpcUsageSite,
 } from '@origintrail-official/dkg-chain';
 import { SharedMemoryGossipAuthorityRead } from './internal/swm-gossip-authority-read.js';
+import { createSwmWriteGateRefreshOracle } from './internal/context-graph-authority/swm-write-gate-refresh.js';
 import { rfc64ExecutionPlanAllowsLegacySyncV1 } from
   './rfc64/public-catalog-activation-config-v1.js';
 import { projectRfc64CatalogTransportStateV1 } from
   './rfc64/catalog-rollout-authority-v1.js';
+import { rfc64CatalogAuthorityRetainedDuringRefreshV1 } from './dkg-agent-rfc64-catalog.js';
 
-/** Options for subscribing this node to one context graph. */
-export interface ContextGraphSubscribeOptions {
-  trackSyncScope?: boolean;
-  persist?: boolean;
-  deferSharedMemoryGossipSubscribe?: boolean;
-  /** Internal activation transaction: wire retirement belongs to its commit. */
-  deferWireAdoption?: boolean;
-  syncMode?: 'on-demand' | 'always-on';
-  /** Authoritative numeric slot established by the admission owner. */
-  onChainId?: string;
-}
+import type { ContextGraphSubscribeOptions, ContextGraphUnsubscribeOptions } from './context-graph-subscription-writer.js';
+export type { ContextGraphSubscribeOptions } from './context-graph-subscription-writer.js';
 
 export class SwmSubstrateMethods extends DKGAgentBase {
-  subscribeToContextGraph(
-    this: DKGAgent,
-    contextGraphId: string,
-    options?: ContextGraphSubscribeOptions,
-  ): ContextGraphSub {
+  subscribeToContextGraph(this: DKGAgent, contextGraphId: string, options?: ContextGraphSubscribeOptions): ContextGraphSub {
     // A name hash this node already resolved (and holds no row for) is the
     // verified cleartext graph: never mint a second, empty identity for it.
     const adoptedCleartextId = this.resolveContextGraphIdAlias(contextGraphId);
@@ -432,12 +418,9 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     // the subscription: nothing may keep running under the hash id.
     if (options?.deferWireAdoption !== true) this.retireLiveContextGraphNamePlaceholderFor(contextGraphId);
     const subscription = this.installContextGraphSubscription(contextGraphId, options);
-    // The row is installed, so the phonebook check sees the subscription it
-    // qualifies against. An Edge keeps no durable `agents` phonebook, so the
-    // curator tier of a public wallet-scoped graph cannot reach its owner's
-    // holders: ask for one bounded fetch. Startup rehydration subscribes
-    // through here too. The request is O(1) and does its checks detached.
-    this.requestOnDemandAgentsPhonebook(contextGraphId, 'subscribe');
+    this.contextGraphSubscriptionActivations.replaceLiveIntent(contextGraphId, subscription);
+    // An explicit subscribe, not a start-up restore: the graph is in use here (#3251).
+    if (options?.persist !== false) this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
     return subscription;
   }
 
@@ -451,7 +434,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       if (!session.active || subscription?.subscribed !== true || subscription.pendingMeta
         || systemContextGraphs.has(contextGraphId) || session.gossipRegistered.has(contextGraphId)) continue;
       try {
-        this.subscribeToContextGraph(contextGraphId, {
+        this.installContextGraphSubscription(contextGraphId, {
           trackSyncScope: false,
           persist: false,
           syncMode: intent.syncMode,
@@ -472,7 +455,19 @@ export class SwmSubstrateMethods extends DKGAgentBase {
    * Install one subscription after alias adoption: the row, its sync scope
    * and its gossip handlers, or the RFC-64 catalog-owned equivalent.
    */
-  protected installContextGraphSubscription(
+  /** Internal activation/startup primitive: installs effects without replacing user intent. */
+  installContextGraphSubscription(this: DKGAgent, contextGraphId: string, options?: ContextGraphSubscribeOptions): ContextGraphSub {
+    const subscription = this.installContextGraphSubscriptionState(contextGraphId, options);
+    // The row is installed, so the phonebook check sees the subscription it
+    // qualifies against. An Edge keeps no durable `agents` phonebook, so the
+    // curator tier of a public wallet-scoped graph cannot reach its owner's
+    // holders: ask for one bounded fetch. Startup rehydration subscribes
+    // through here too. The request is O(1) and does its checks detached.
+    this.requestOnDemandAgentsPhonebook(contextGraphId, 'subscribe');
+    return subscription;
+  }
+
+  protected installContextGraphSubscriptionState(
     this: DKGAgent,
     contextGraphId: string,
     options?: ContextGraphSubscribeOptions,
@@ -488,6 +483,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       if (options?.onChainId !== undefined) {
         this.bindSubscriptionOnChainId(contextGraphId, next, options.onChainId);
       }
+      if (options?.onChainHash !== undefined) next.onChainHash = options.onChainHash;
       return next;
     };
     // Opening an already durable graph must never silently downgrade it to a
@@ -499,7 +495,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       requested: options?.syncMode,
       hasDormantDurableIntent: this.contextGraphSubscriptionDormancyById.has(contextGraphId),
     });
-    const persist = syncMode === 'on-demand' ? false : options?.persist;
+    const persist = options?.persist; // The canonical projection owns durable versus on-demand intent.
     if (!this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId)) {
       // Preserve the user's durable selection and VM intent without installing
       // legacy publish/update/finalization authority. The 10.0.16 catalog owns
@@ -543,6 +539,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         !existing?.subscribed
         || existing.syncMode !== syncMode
         || (options?.onChainId !== undefined && existing.onChainId !== options.onChainId)
+        || (options?.onChainHash !== undefined && existing.onChainHash !== options.onChainHash)
       ) {
         return this.setContextGraphSubscription(
           contextGraphId,
@@ -609,16 +606,13 @@ export class SwmSubstrateMethods extends DKGAgentBase {
    * devnet where storage cores otherwise auto-subscribe to everything they
    * host, masking the host-only fill path.
    */
-  unsubscribeFromContextGraph(this: DKGAgent,
-    contextGraphId: string,
-    options?: {
-      persist?: boolean;
-      updateRehydrationStatus?: boolean;
-      rollbackSlotRelease?: ContextGraphSubscriptionRollbackSlotRelease;
-      /** The cleartext id that supersedes this name-hash id (adoption). */
-      supersededBy?: string;
-    },
-  ): void {
+  unsubscribeFromContextGraph(this: DKGAgent, contextGraphId: string, options?: ContextGraphUnsubscribeOptions): void {
+    this.removeContextGraphSubscriptionNetwork(contextGraphId, options);
+    this.contextGraphSubscriptionActivations.unsubscribe(contextGraphId);
+  }
+
+  /** Internal rollback primitive: removes network effects while retaining the activation owner. */
+  removeContextGraphSubscriptionNetwork(this: DKGAgent, contextGraphId: string, options?: ContextGraphUnsubscribeOptions): void {
     const existing = this.subscribedContextGraphs.get(contextGraphId);
     if (!existing) return;
 
@@ -690,6 +684,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
   }
 
   queueSharedMemoryGossipSubscription(this: DKGAgent, contextGraphId: string): void {
+    if (this.graphScopedStoreClosed) return;
     void this.reconcileSharedMemoryGossipSubscription(contextGraphId).catch((err) => {
       this.log.warn(
         createOperationContext('system'),
@@ -735,8 +730,9 @@ export class SwmSubstrateMethods extends DKGAgentBase {
   /**
    * Scope-aware materialization authority for the shared legacy wire.
    * Catalog mode owns only the root scope in 10.0.16; a valid named subgraph
-   * is therefore non-overlapping legacy traffic. Validation still belongs to
-   * SharedMemoryHandler, so this predicate makes only the null-vs-named split.
+   * is therefore non-overlapping legacy traffic, applied by a subscriber and by
+   * a Core that hosts the graph (`swm/relay-only-share-routes.ts`). Validation
+   * still belongs to SharedMemoryHandler; this makes only the null-vs-named split.
    */
   rfc64LegacySwmApplyAllowedForScope(
     this: DKGAgent,
@@ -746,7 +742,9 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     return this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId)
       || (
         subGraphName !== null
-        && this.rfc64LegacySwmMemberTransportAllowedForContextGraph(contextGraphId)
+        && (this.rfc64LegacySwmMemberTransportAllowedForContextGraph(contextGraphId)
+          || coreHostsPublicGraph(this.config.nodeRole, this.subscribedContextGraphs.get(
+            this.rfc64AuthorityContextGraphIdV1(contextGraphId))))
       );
   }
 
@@ -799,42 +797,32 @@ export class SwmSubstrateMethods extends DKGAgentBase {
    * or accepted graphs, and nodes with private access-policy authority keep
    * their RFC-64 behaviour.
    */
-  async rfc64PrivateRootSwmOnLegacyLaneV1(
-    this: DKGAgent,
-    contextGraphId: string,
-  ): Promise<boolean> {
-    const authorityContextGraphId = this.rfc64PrivateRootLegacyLaneAuthorityIdV1(contextGraphId);
-    if (authorityContextGraphId === null) return false;
-    const localAgents = [
-      this.defaultAgentAddress,
-      ...this.listLocalAgents().map(({ agentAddress }) => agentAddress),
-    ];
-    // The cached merged projection only screens out the common case cheaply;
-    // it also holds replicated ONTOLOGY and AGENTS facts, so the decision is
-    // taken from the graph's own `_meta` alone.
-    try {
-      if (!isLocalPrivateMember(await this.getCgMeta(authorityContextGraphId), localAgents)) {
-        return false;
-      }
-      if (!isLocalPrivateMember(await this.getOwnCgMetaFacts(authorityContextGraphId), localAgents)) {
-        return false;
-      }
-    } catch {
-      return false;
-    }
-    // RFC-64 authority can change while the metadata is read: decide on the
-    // authority as it stands now, not as it stood before the reads.
-    return this.rfc64PrivateRootLegacyLaneAuthorityIdV1(contextGraphId) === authorityContextGraphId;
+  async rfc64PrivateRootSwmOnLegacyLaneV1(this: DKGAgent, contextGraphId: string,
+    options: { signal?: AbortSignal } = {}): Promise<boolean> {
+    return (await this.resolvePrivateRootSwmLegacyLaneV1(contextGraphId, options)).outcome === 'allowed';
+  }
+
+  async resolvePrivateRootSwmLegacyLaneV1(this: DKGAgent, contextGraphId: string,
+    options: { signal?: AbortSignal } = {}, orHeldByRefresh = false): Promise<PrivateRootLegacyLaneAdmission> {
+    const localAgents = [this.defaultAgentAddress, ...this.listLocalAgents().map(({ agentAddress }) => agentAddress)];
+    return resolvePrivateRootLegacyLaneAdmission({
+      signal: options.signal,
+      authorityId: () => this.rfc64PrivateRootLegacyLaneAuthorityIdV1(contextGraphId, orHeldByRefresh),
+      mergedMembership: async id => isLocalPrivateMember(await this.getCgMeta(id, options), localAgents),
+      ownMembership: async id => isLocalPrivateMember(await this.getOwnCgMetaFacts(id, options), localAgents),
+    });
   }
 
   /**
    * The RFC-64 half of {@link rfc64PrivateRootSwmOnLegacyLaneV1}: the graph's
    * authority id when RFC-64 cannot deliver its private root SWM on this node,
    * otherwise `null`. Synchronous, so the caller can repeat it after an await.
+   * With `orHeldByRefresh`: the id also while just an authority kept through an unfinished refresh closes it.
    */
   protected rfc64PrivateRootLegacyLaneAuthorityIdV1(
     this: DKGAgent,
     contextGraphId: string,
+    orHeldByRefresh = false,
   ): string | null {
     if (this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId)) return null;
     const authorityContextGraphId = this.rfc64AuthorityContextGraphIdV1(contextGraphId);
@@ -854,14 +842,14 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       this.resolveRfc64CatalogReceiverAuthorityV1(authorityContextGraphId),
     );
     if (transport === 'legacy') return null;
-    if (
-      transport === 'catalog-active'
-      && this.config.rfc64CatalogAccessPolicyAuthority !== undefined
-    ) return null;
-    return authorityContextGraphId;
+    const closedByCatalog = transport === 'catalog-active'
+      && this.config.rfc64CatalogAccessPolicyAuthority !== undefined;
+    return !closedByCatalog || (orHeldByRefresh && rfc64CatalogAuthorityRetainedDuringRefreshV1(this, authorityContextGraphId))
+      ? authorityContextGraphId : null;
   }
 
   async reconcileSharedMemoryGossipSubscription(this: DKGAgent, contextGraphId: string): Promise<void> {
+    if (this.graphScopedStoreClosed) return;
     const session = this.gossipSession;
     const live = session.live();
     if (live === null) return;
@@ -915,8 +903,8 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       contextGraphId,
       () => this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true,
     );
-    const canUseSharedMemory = await authorityRead.run(() => this.canUseSharedMemoryForContextGraph(contextGraphId));
-    if (!session.active || this.gossipSession !== session) return;
+    const canUseSharedMemory = await authorityRead.run(() => this.canUseSharedMemoryForContextGraph(contextGraphId, { onAuthorityWait: authorityRead.onAuthorityWait }));
+    if (this.graphScopedStoreClosed || !session.active || this.gossipSession !== session) return;
     if (authorityRead.deferIfUnanswered({
       session, canUseSharedMemory, isRegistered, log: this.log, ctx,
       askAgain: () => this.queueSharedMemoryGossipSubscription(contextGraphId),
@@ -926,6 +914,8 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       if (!isRegistered) await this.reconcileSwmHostModeSubscription(contextGraphId);
       return;
     }
+    if (authorityRead.subscriptionWithdrawn()) return;
+    authorityRead.logAnswer({ session, canUseSharedMemory, isRegistered, log: this.log, ctx });
     if (!canUseSharedMemory) {
       if (isRegistered) {
         // `gossip.unsubscribe()` drops EVERY handler on the topic,
@@ -970,9 +960,6 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         session.swmHostModeCurated.delete(hostKey);
         session.swmHostModeHandlers.delete(hostKey);
         this.enqueueHostModePersistence(contextGraphId, false);
-        this.log.warn(ctx, `SWM gossip unsubscribed for "${contextGraphId}": local node is no longer authorized`);
-      } else {
-        this.log.warn(ctx, `SWM gossip subscription denied for "${contextGraphId}": local node is not authorized`);
       }
       // OT-RFC-38 LU-6: even if the local node is not a CG member,
       // a CORE node may still serve as a ciphertext host for the
@@ -1017,6 +1004,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       // requirement.
       if (!outcome.applied) return;
       this.maybeEmitSwmShareAck(outcome).catch(() => { /* swallowed; logged inside */ });
+      this.noticeSwmFollowersAfterApplyV1(outcome, from, data);
     });
   }
 
@@ -1292,6 +1280,9 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         sharedMemoryOwnedEntities: this.workspaceOwnedEntities,
         writeLocks: this.writeLocks,
         localAgentAddresses: () => [...this.localAgents.keys()],
+        // GH#3294 — the graph's curator publishes its members' shared assets,
+        // so it keeps the author seals their shares carry; other nodes do not.
+        keepsAuthorSeals: (cgId: string) => this.isCuratorOf(cgId),
         contextGraphMetaOracle: async (cgId: string) => {
           // The approved-private proof authorizes this receiver only. Another
           // member can be revoked after the metadata snapshot but before that
@@ -1316,6 +1307,13 @@ export class SwmSubstrateMethods extends DKGAgentBase {
             `Context graph "${cgId}" metadata authority kept changing while resolving its SWM gate`,
           );
         },
+        // A verified signer the projected gate lacked gets one bounded look at
+        // the canonical gate (chain roster for a registered graph) after a
+        // curator metadata refresh, as sync authorization already does.
+        agentGateRefreshOracle: createSwmWriteGateRefreshOracle({
+          resolveAgentGate: (cgId, options) => this.resolveContextGraphAgentGateAuthority(cgId, options),
+          refreshMetaFromCurator: (cgId, options) => this.refreshMetaFromCurator(cgId, options),
+        }),
         // Same predicate the SENDER uses to decide plaintext vs encrypted SWM
         // (`resolveWorkspaceRecipientsGated`), so both sides of the wire stay
         // on one authority. Without it the receiver judged from local
@@ -1333,10 +1331,14 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         // delivery so a partial ambient generation cannot race ahead of an
         // authenticated exact catalog head and make cold bootstrap fail closed.
         // A private graph's root scope keeps the legacy member lane while its
-        // RFC-64 authority is not active (#2858).
+        // RFC-64 authority is not active (#2858). A member's root write that only
+        // an unfinished authority refresh keeps out is declined for now (`null`).
         legacyApplyAllowedOracle: async (cgId: string, subGraphName: string | null) => (
           this.rfc64LegacySwmApplyAllowedForScope(cgId, subGraphName)
-          || (subGraphName === null && await this.rfc64PrivateRootSwmOnLegacyLaneV1(cgId))
+          || (subGraphName === null && await resolvePrivateRootLegacyApply(
+            () => this.resolvePrivateRootSwmLegacyLaneV1(cgId, {}, true),
+            (orHeldByRefresh) => this.rfc64PrivateRootLegacyLaneAuthorityIdV1(cgId, orHeldByRefresh) !== null,
+          ))
         ),
         resolveDurableRootAtomicCompanion: (input) => {
           if (this.config.dataDir === undefined) return;
@@ -1368,8 +1370,8 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         // safe. See `resolveBeaconPinnedCuratorEoa`.
         beaconCuratorOracle: (cgId: string) => this.resolveBeaconPinnedCuratorEoa(cgId),
         workspaceRecipientPrivateKeys: () => this.getLocalWorkspaceRecipientPrivateKeys(),
-        workspaceSenderKeyDecryptor: (message: SwmSenderKeyMessageMsg, contextGraphId: string, ctx: OperationContext) =>
-          this.decryptWorkspacePayloadWithSenderKey(message, contextGraphId, ctx),
+        workspaceSenderKeyReceiver: (message, contextGraphId, ctx, apply) =>
+          this.receiveWorkspacePayloadWithSenderKey(message, contextGraphId, ctx, apply),
         lifecycleLogOptions: {
           localPeerId: () => this.peerId,
           localNodeIdentityId: () => this.identityId.toString(),
@@ -1535,6 +1537,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         isPrivateContextGraph: (cgId) => this.isPrivateContextGraph(cgId),
         getTopicSubscribers: (topic) => this.gossip.getSubscribers(topic),
         getSharedMemoryFollowers: (cgId) => sharedMemoryFollowersOf(this).followers(cgId),
+        getAllowlistedAgentPeers: (cgId) => publicAllowlistPeersOf(this).connected(cgId),
         // OT-RFC-38 / LU-6 Phase B — substrate caller passes the local
         // cleartext id; resolver derives the wire-form topic for the
         // peer-subscriber probe so the substrate doesn't query the
@@ -1567,13 +1570,10 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         // first; on parse failure (malformed gossipsub entry)
         // fall through to the catch → false → safe drop.
         //
-        // Pre-start: if libp2p hasn't booted, `getPeers()` throws
-        // → caught → return false → substrate target subset
-        // becomes empty for this CG → substrate fan-out is a
-        // no-op (gossip leg still runs). The pre-start GossipSub
-        // subscriber list is normally empty anyway since we
-        // haven't joined the mesh yet, so this path is rare in
-        // practice.
+        // Pre-start: if libp2p hasn't booted, `getPeers()` throws → caught → return false → substrate target
+        // subset becomes empty for this CG → substrate fan-out is a no-op (gossip leg still runs). The pre-start
+        // GossipSub subscriber list is normally empty anyway since we haven't joined the mesh yet, so this path
+        // is rare in practice.
         isPeerDialable: (peerId) => this.isPeerDialable(peerId),
       });
     }
@@ -1638,9 +1638,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
    *     top-up never moves the peer into `acked` and the
    *     share stays `pending` until `deadlineHardMs` even
    *     after the actual delivery succeeded.
-   *   - `retryable` (0x02 sentinel) → no-op; next watchdog
-   *     tick fires another top-up, giving upstream state more
-   *     time to converge.
+   *   - `retryable` (0x02 sentinel) → noted as declined for now; the next tick sends again.
    *   - `rejected` (0x01 sentinel) → no-op; receiver
    *     permanently rejected the share, retrying won't help.
    *     (Pre-PR-D receivers that fell back to the throw path
@@ -1658,6 +1656,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     missingPeers: readonly string[];
   }): Promise<void> {
     const ctx = createOperationContext('share', shareOperationId);
+    const noteDeclinedForNow = this.swmAckQuorum?.declinedForNowNoter(shareOperationId);
     // PR-J round 2: ackQuorum's `expectedMembers` is now the FULL
     // enumerated set (gossip-eligible) per codex RED #3 on #584.
     // `missingPeers` therefore includes peers ackQuorum tracks but
@@ -1774,6 +1773,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
           case 'retryable':
           case 'queued':
           case 'inFlight':
+            if (classified.outcome === 'retryable') noteDeclinedForNow?.(peerId);
             rearmCount += 1;
             break;
         }
@@ -2133,7 +2133,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
             };
           })(),
           reconcileConfirmedGraphScopedSwmTwin: async (evidence, ctx) => {
-            const retirement = await reconcileFinalizedSwmTwinFromCatalogProjection({
+            const retirement = await reconcileFinalizedSwmTwinFromProjection({
               store: this.store,
               writeLocks: this.writeLocks,
               evidence,

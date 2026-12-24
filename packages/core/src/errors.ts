@@ -53,6 +53,13 @@ export const PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE = 'PUBLISH_AUTHOR_NOT_CUSTODIAL';
 export const AMBIGUOUS_ASSERTION_AUTHOR_CODE = 'AMBIGUOUS_ASSERTION_AUTHOR';
 export const ASSERTION_AUTHOR_NOT_RESIDENT_CODE = 'ASSERTION_AUTHOR_NOT_RESIDENT';
 export const PUBLISH_AUTHOR_SELECTION_CONFLICT_CODE = 'PUBLISH_AUTHOR_SELECTION_CONFLICT';
+/**
+ * GH#3294 — the queued VM publish lane cannot take another node's KA. A node
+ * that holds an author's seal and share (a curator keeps both from the share)
+ * does not hold the author's lifecycle record, which the queued lane checks;
+ * the synchronous `vm/publish` publishes from the seal and the share.
+ */
+export const ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE = 'ASYNC_PUBLISH_FOREIGN_AUTHOR';
 
 /** The literal prefix every InsufficientPublisherFundsError message starts with.
  *  The chain formatter builds the message from this; consumers that only have a
@@ -126,6 +133,14 @@ export function isRfc64LegacySwmBoundaryRetirementInProgressError(error: unknown
 }
 
 /**
+ * A committed synchronous share whose signed author-inventory handoff has not completed yet. The
+ * agent makes it the typed cause of a retryable promote failure, and the daemon names it in its
+ * share route and promote worker logs. Shared here because it crosses those packages; the wire
+ * value is part of the contract.
+ */
+export const SWM_INVENTORY_HANDOFF_PENDING_CODE = 'SWM_INVENTORY_HANDOFF_PENDING';
+
+/**
  * An unscoped query whose dataset or read-authority facts changed while it ran: the agent
  * withholds the result and raises this code with `retryable: true`, and the daemon answers a
  * retryable 503 that carries the same sentence. Shared here because it crosses those packages:
@@ -135,6 +150,29 @@ export function isRfc64LegacySwmBoundaryRetirementInProgressError(error: unknown
 export const UNSCOPED_QUERY_INVALIDATED_CODE = 'UNSCOPED_QUERY_INVALIDATED';
 export const UNSCOPED_QUERY_INVALIDATED_MESSAGE =
   'Unscoped query dataset or read authority changed; retry the query or specify contextGraphId';
+
+/**
+ * An unscoped query that was not run because the caller may not read every context graph it could
+ * reach: the reason beside its empty result (`denied` in the answer). It never says which graph or
+ * how many, and an empty answer to a query that names a context graph never carries it.
+ */
+export const UNSCOPED_QUERY_DENIED_CODE = 'UNSCOPED_QUERY_DENIED';
+export const UNSCOPED_QUERY_DENIED_MESSAGE =
+  'The query names no context graph, and you may not read every context graph this node knows of, '
+  + 'so it was not run. Name one context graph (contextGraphId) to query it.';
+
+/**
+ * Said for an unscoped query while no context graph refuses the caller but at least one cannot be
+ * checked: the agent's error starts with it, and the daemon's retryable 503 carries it alone. That
+ * can last, when the chain has no final answer for a graph, so it names the way out first.
+ */
+export const UNSCOPED_QUERY_UNCHECKED_MESSAGE =
+  'The query names no context graph, and this node could not check yet whether you may read every '
+  + 'context graph it knows of, so it was not run. Name one context graph (contextGraphId) to query it, '
+  + 'or try again in a moment.';
+
+/** An unscoped query that this node's store cannot answer: 400, and naming a context graph is the way out. */
+export const UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH_CODE = 'UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH';
 
 /**
  * An error caused by invalid user input or a pre-condition that the user
@@ -218,3 +256,18 @@ export function hasErrorCode(err: unknown, code: string): boolean {
     (err as NodeJS.ErrnoException).code === code
   );
 }
+
+/** Strict query denial is opt-in; legacy callers retain empty-per-form results. */
+export const QUERY_ACCESS_DENIED_CODE = 'QUERY_ACCESS_DENIED';
+export const QUERY_ACCESS_DENIED_MESSAGE = 'Context Graph read denied';
+export class QueryAccessDeniedError extends Error {
+  readonly code = QUERY_ACCESS_DENIED_CODE;
+  constructor() { super(QUERY_ACCESS_DENIED_MESSAGE); this.name = 'QueryAccessDeniedError'; }
+}
+export function isQueryAccessDeniedError(error: unknown): error is { code: typeof QUERY_ACCESS_DENIED_CODE } {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === QUERY_ACCESS_DENIED_CODE;
+}
+
+export const CG_NOT_REGISTERED_CODE = 'CG_NOT_REGISTERED';
+export const PUBLISH_NOT_FULL_SHARE_CODE = 'PUBLISH_NOT_FULL_SHARE';
+export const KA_VM_RECOVERY_INCONSISTENT_CODE = 'KA_VM_RECOVERY_INCONSISTENT';

@@ -9,6 +9,8 @@
  * via applyMixins(); see evm-adapter.ts for the assembly.
  */
 
+import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
+import { numericChainIdOf } from './configured-chain-id.js';
 import { EVMChainAdapterBase } from './evm-adapter-base.js';
 import { Contract, ethers, type JsonRpcProvider } from 'ethers';
 import type {
@@ -33,27 +35,7 @@ import { withRpcUsageConsumer } from './rpc-usage.js';
 /** One in-place retry per endpoint for transient transport blips before fallback. */
 const VERSION_SNAPSHOT_TRANSIENT_RETRY_DELAY_MS = 250;
 
-/**
- * The numeric chain id this adapter is configured for, parsed from ids like `evm:31337`. Returns
- * undefined for a configuration that names no numeric chain, where no comparison is possible.
- */
-/**
- * r17 (3814893080) / r19 (3816490449) — EXPORTED so every pinned-snapshot reader can perform the
- * same check. `ensureConfiguredStaticChainIdValidated` is a no-op under `staticNetwork: false`,
- * which these readers support, so each reader must compare the endpoint's chain id
- * itself. Sharing the parse is what keeps the two readers from drifting apart again.
- */
-export function numericChainIdOf(chainId: string | undefined): bigint | undefined {
-  if (!chainId) return undefined;
-  const tail = chainId.includes(':') ? chainId.split(':').pop() : chainId;
-  if (!tail || !/^[0-9]+$/.test(tail)) return undefined;
-  try {
-    const numeric = BigInt(tail);
-    return numeric > 0n ? numeric : undefined;
-  } catch {
-    return undefined;
-  }
-}
+export { numericChainIdOf } from './configured-chain-id.js';
 
 export class StorageReadMethods extends EVMChainAdapterBase {
   // =====================================================================
@@ -74,10 +56,8 @@ export class StorageReadMethods extends EVMChainAdapterBase {
   async getLatestMerkleRoot(kaId: bigint, options: ChainReadOptions = {}): Promise<Uint8Array> {
     await this.init();
     const kas = this.requireKCStorage();
-    const rootHex: string = await this.readContractWithOptions(
-      kas,
-      'kas.getLatestMerkleRoot',
-      'getLatestMerkleRoot',
+    const rootHex: string = await this.readContractView(
+      { contract: kas, ...BATCHABLE_CONTRACT_VIEWS.getLatestMerkleRoot },
       [kaId],
       { signal: options.signal },
     );
@@ -96,10 +76,8 @@ export class StorageReadMethods extends EVMChainAdapterBase {
   async getMerkleRootCount(kaId: bigint, options: ChainReadOptions = {}): Promise<bigint> {
     await this.init();
     const kas = this.requireKCStorage();
-    const context = await this.readContractWithOptions(
-      kas,
-      'kas.getKnowledgeAssetUpdateContext',
-      'getKnowledgeAssetUpdateContext',
+    const context = await this.readContractView(
+      { contract: kas, ...BATCHABLE_CONTRACT_VIEWS.getKnowledgeAssetUpdateContext },
       [kaId],
       { signal: options.signal },
     );
@@ -141,12 +119,12 @@ export class StorageReadMethods extends EVMChainAdapterBase {
       // r15 (3814317260) / r17 (3814893080) — every endpoint must prove it is THIS chain before its
       // view is eligible; a configured wrong-chain RPC must not supply a durable version decision.
       //
-      // The shared `ensureConfiguredStaticChainIdValidated` is NOT sufficient here: it returns
+      // The endpoint's cached static validation is NOT sufficient here: it returns
       // immediately when no static chain id is configured, which is exactly the supported
       // `staticNetwork: false` mode — so relying on it alone made this check a no-op in the mode
       // most deployments use. The identity is therefore compared explicitly, against the chain id
       // this adapter was configured with, on every endpoint.
-      await this.ensureConfiguredStaticChainIdValidated(provider);
+      await this.validatedRpcEndpoint(provider).providerForRequest();
       signal.throwIfAborted();
       const expectedChainId = numericChainIdOf(this.chainId);
       if (expectedChainId !== undefined) {
@@ -264,7 +242,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
     const readOne = async (provider: JsonRpcProvider, signal: AbortSignal) => {
       signal.throwIfAborted();
       if (!this.knowledgeAssetStorageBindingIsCurrent(kas, address, generation)) return null;
-      await this.ensureConfiguredStaticChainIdValidated(provider);
+      await this.validatedRpcEndpoint(provider).providerForRequest();
       signal.throwIfAborted();
       const expectedChainId = numericChainIdOf(this.chainId);
       if (expectedChainId !== undefined) {
@@ -345,10 +323,8 @@ export class StorageReadMethods extends EVMChainAdapterBase {
   ): Promise<string> {
     await this.init();
     const kas = this.requireKCStorage();
-    const publisher: string = await this.readContractWithOptions(
-      kas,
-      'kas.getLatestMerkleRootPublisher',
-      'getLatestMerkleRootPublisher',
+    const publisher: string = await this.readContractView(
+      { contract: kas, ...BATCHABLE_CONTRACT_VIEWS.getLatestMerkleRootPublisher },
       [kaId],
       { signal: options.signal },
     );
@@ -358,8 +334,9 @@ export class StorageReadMethods extends EVMChainAdapterBase {
   async getLatestMerkleRootAuthor(kaId: bigint): Promise<string> {
     await this.init();
     const kas = this.requireKCStorage();
-    const author: string = await this.readContract(
-      kas, 'kas.getLatestMerkleRootAuthor', 'getLatestMerkleRootAuthor', kaId,
+    const author: string = await this.readContractView(
+      { contract: kas, ...BATCHABLE_CONTRACT_VIEWS.getLatestMerkleRootAuthor },
+      [kaId],
     );
     return author;
   }

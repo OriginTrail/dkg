@@ -1,3 +1,4 @@
+import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 /**
  * RS-heal content-binding GATE.
  *
@@ -36,7 +37,7 @@
  * hard requirement on NON-symmetric backends (e.g. sparql-http). The negative
  * control below is the honest substitute that proves byte-sensitivity.
  */
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   OxigraphStore,
   StorePriorityScheduler,
@@ -517,7 +518,7 @@ describe('healStrandedScopedKCs — content-binding gate', () => {
     ]]);
     agentLike.contextGraphBindingState = new ContextGraphBindingState();
     agentLike.reconcileCursors = new Map();
-    agentLike.vmReconcilePhysicalRuns = new Set();
+    agentLike.workLifetime = new AgentWorkLifetime();
     agentLike.vmReconcileEnabled = () => true;
     // This fixture isolates reconcile/heal result composition. Production
     // dispatcher entry proves canonical read authority before target lookup;
@@ -569,8 +570,10 @@ describe('healStrandedScopedKCs — content-binding gate', () => {
     ]]);
     agentLike.contextGraphBindingState = new ContextGraphBindingState();
     agentLike.reconcileCursors = new Map();
-    agentLike.vmReconcilePhysicalRuns = new Set();
+    agentLike.workLifetime = new AgentWorkLifetime();
+    const recordSweepOutcome = vi.fn();
     agentLike.vmReconcileScheduling = {
+      recordSweepOutcome,
       dispatch: async <T>(_key: string, source: string): Promise<T> => {
         priorities.push(source === 'periodic' ? 'background' : 'foreground');
         return SwmHostModeMethods.prototype.executeVmReconcileForCg.call(
@@ -617,6 +620,7 @@ describe('healStrandedScopedKCs — content-binding gate', () => {
       watermarkAfter: 0,
     });
     expect(priorities).toEqual(['foreground']);
+    expect(recordSweepOutcome).toHaveBeenCalledWith(result, expect.objectContaining({ processed: 0 }), false);
     expect(ordinalAttempts).toEqual([]);
 
     const ctrl = await extractV10KCFromStore(store, BigInt(CTRL_ONCHAIN), KA_ID);

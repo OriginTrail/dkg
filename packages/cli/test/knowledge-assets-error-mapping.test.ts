@@ -1,10 +1,23 @@
+import { missingRecipient, recipient } from './_helpers/missing-share-recipient.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createPromoteRetryableFailure } from '@origintrail-official/dkg-publisher';
-import { tagPromoteError } from '../../publisher/src/promote-step-tag.js';
+import { PROMOTE_RECOVERY_REASONS, WorkspaceAgentEncryptionKeyMissingError, createPromoteRetryableFailure } from '@origintrail-official/dkg-publisher';
+import { USER_AUTHORED_TRUST_LEVEL_CODE, UserAuthoredTrustLevelError } from '@origintrail-official/dkg-core';
+import { tagPromoteError } from '@origintrail-official/dkg-publisher';
+import { StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import { handleKnowledgeAssetsRoutes } from '../src/daemon/routes/knowledge-assets.js';
 import { respondAssertionCodeError, respondAssertionError } from '../src/daemon/routes/knowledge-assets-error-mapping.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
+import { inventoryHandoffPendingFailure } from '../../agent/src/internal/promote/inventory-recovery-failure.js';
+
+import { withDurableShareOwner } from './_helpers/durable-share-owner.js';
+import { daemonState } from '../src/daemon/state.js';
+import type { OxigraphStore } from '@origintrail-official/dkg-storage';
+const shareStores: OxigraphStore[] = [];
+afterEach(async () => {
+  daemonState.promoteWorkerAvailable = false;
+  await Promise.all(shareStores.splice(0).map(store => store.close()));
+});
 
 function fakeResponse() {
   const record = { status: 0, body: '', ended: false, headers: {} as Record<string, string> };
@@ -49,6 +62,58 @@ describe('knowledge-assets mutation error mapping', () => {
     vi.restoreAllMocks();
   });
 
+  it.each([
+    { failure: () => new Error('ordinary safe failure'), status: 500 },
+    { failure: () => new StoreSchedulerBusyError('queue_wait_timeout', 'normal', 'publisher.promote', { storeOperation: 'query' }), status: 503 },
+  ])('formats one stage at the ordinary $status response boundary while preserving its contract', ({ failure, status }) => {
+    const error = failure();
+    const originalMessage = error.message;
+    const plain = fakeResponse();
+    respondAssertionError(plain.res, error);
+    const expected = JSON.parse(plain.record.body);
+    tagPromoteError('assertionScopedQuads', error);
+    tagPromoteError('encodeWorkspaceGossipPayload', error);
+    const tagged = fakeResponse();
+    respondAssertionError(tagged.res, error);
+    expect(tagged.record.status).toBe(status);
+    expect(tagged.record.headers).toEqual(plain.record.headers);
+    if (status === 503) expect(tagged.record.headers['Retry-After']).toBe('1');
+    expect(JSON.parse(tagged.record.body)).toEqual({ ...expected, error: `[promote:assertionScopedQuads] ${expected.error}` });
+    expect(error.message).toBe(originalMessage);
+  });
+
+  it('preserves one sanitized stage in a terminal one-shot HTTP 207 response', async () => {
+    const error = new Error('Scoped assertion read failed at https://rpc.example/private-token');
+    const originalMessage = error.message;
+    tagPromoteError('assertionScopedQuads', error);
+    const promote = vi.fn(async () => { throw error; });
+    const agent = withDurableShareOwner({
+      probeContextGraphWritePreflight: async () => ({ storeAvailable: true, exists: true,
+        hasLocalContent: true, declarationFound: true, accessPolicy: 'public', callerAuthorized: true }),
+      assertion: {
+        history: async () => null, create: async () => 'urn:assertion', write: async () => {},
+        finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: `0x${'11'.repeat(20)}` }),
+        promote,
+      },
+    }, shareStores);
+    const { record, res } = fakeResponse();
+    const url = new URL('http://localhost/api/knowledge-assets');
+    await handleKnowledgeAssetsRoutes({ url, path: url.pathname, res, agent,
+      req: { method: 'POST', url: url.pathname, __dkgPrebufferedBody: Buffer.from(JSON.stringify({
+        contextGraphId: 'cg-1', name: 'one-shot', alsoShareSwm: true,
+        quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"value"' }],
+      })) }, authentication: requestAuthentication({ kind: 'anonymous' }),
+    } as unknown as RequestContext);
+    expect(promote).toHaveBeenCalledOnce();
+    expect(record.status, record.body).toBe(207);
+    expect(JSON.parse(record.body)).toMatchObject({ status: 'wm-sealed',
+      recoveryState: 'inspection-required', retryable: false,
+      errors: [{ phase: 'swm-share', error: '[promote:assertionScopedQuads] Scoped assertion read failed at [rpc]' }],
+    });
+    expect(record.body).not.toContain('private-token');
+    expect(error.message).toBe(originalMessage);
+  });
+
   it.each(['KA_ASSERTION_ALREADY_FINALIZED', 'ASSERTION_EMPTY', 'KA_SLOT_ALREADY_CLAIMED', 'KA_RESERVED_ID_MISMATCH'])('keeps the %s conflict mapping', (code) => {
     const { record, res } = fakeResponse();
     respondAssertionError(res, { code, message: 'caller precondition' });
@@ -58,6 +123,54 @@ describe('knowledge-assets mutation error mapping', () => {
     expect(respondAssertionCodeError(direct.res, { code, message: 'caller precondition' })).toBe(true);
     expect(direct.record.status).toBe(409);
     expect(JSON.parse(direct.record.body)).toEqual(JSON.parse(record.body));
+  });
+
+  it.each([
+    { scenario: 'extra path segment', suffix: '/extra', status: 404 },
+    { scenario: 'malformed guard', suffix: '', status: 400 },
+    { scenario: 'different author', suffix: '', status: 403 },
+    { scenario: 'stale predecessor', suffix: '', status: 409 },
+  ])('guarded finalize refuses $scenario at the proper boundary', async ({ scenario, suffix, status }) => {
+    const author = '0x' + '11'.repeat(20);
+    const caller = scenario === 'different author' ? '0x' + '22'.repeat(20) : author;
+    const root = '0x' + 'aa'.repeat(32);
+    const guard = {
+      expectedAuthorAddress: author,
+      expectedWmAssertionGraph: 'urn:example:working-graph',
+      expectedPredecessor: { reservedUal: `did:dkg:mock:31337/${author}/1`, swmAssertionRoot: root },
+      expectedTarget: { merkleRoot: root, publicTripleCount: 1, privateTripleCount: 0 },
+    };
+    const finalize = vi.fn().mockRejectedValue(Object.assign(new Error('Finalize preconditions no longer match this draft'),
+      { code: 'FINALIZE_PRECONDITION_FAILED' }));
+    const url = new URL('http://localhost/api/knowledge-assets/asset/wm/finalize-guarded' + suffix);
+    const { record, res } = fakeResponse();
+    await handleKnowledgeAssetsRoutes({
+      url, path: url.pathname, res,
+      req: { method: 'POST', url: url.pathname, __dkgPrebufferedBody: Buffer.from(JSON.stringify({
+        contextGraphId: 'cg-1', ...(scenario === 'malformed guard' ? {} : guard),
+      })) },
+      authentication: requestAuthentication({ kind: 'agent', agentAddress: caller }),
+      agent: {
+        probeContextGraphWritePreflight: async () => ({ storeAvailable: true, exists: true, hasLocalContent: true,
+          declarationFound: true, accessPolicy: 'public', callerAuthorized: true }),
+        assertion: { finalize },
+      },
+    } as unknown as RequestContext);
+    expect(record.status, record.body).toBe(status);
+    if (status === 409) {
+      expect(finalize).toHaveBeenCalledWith('cg-1', 'asset', expect.objectContaining({ guard }));
+      expect(JSON.parse(record.body)).toEqual({ code: 'FINALIZE_PRECONDITION_FAILED', error: 'Finalize preconditions no longer match this draft' });
+    } else {
+      expect(finalize).not.toHaveBeenCalled();
+    }
+  });
+
+  it('answers user-authored trust metadata with 400, not 500', () => {
+    const error = new UserAuthoredTrustLevelError('urn:a');
+    const { record, res } = fakeResponse();
+    respondAssertionError(res, error);
+    expect(record.status).toBe(400);
+    expect(JSON.parse(record.body)).toEqual({ code: USER_AUTHORED_TRUST_LEVEL_CODE, error: error.message });
   });
 
   it('leaves unknown codes to the route-specific fallback without writing a response', () => {
@@ -104,6 +217,33 @@ describe('knowledge-assets mutation error mapping', () => {
     }
   });
 
+  it.each(PROMOTE_RECOVERY_REASONS)('adds the failed recovery check %s to the 409 and the log event', (recoveryReason) => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const { record, res } = fakeResponse();
+    const context = { contextGraphId: 'cg', name: 'same-asset', phase: 'wm-pull-from' };
+    respondAssertionError(res, { code: 'KA_PROMOTE_RECOVERY_REQUIRED', message: 'recovery needed', recoveryReason }, context);
+    expect(record.status).toBe(409);
+    expect(JSON.parse(record.body)).toEqual({
+      code: 'KA_PROMOTE_RECOVERY_REQUIRED', error: 'recovery needed', recoveryReason,
+      retryAction: 'resume_existing_knowledge_asset', retryPhase: 'swm-share',
+      contextGraphId: 'cg', retryKnowledgeAssetName: 'same-asset',
+    });
+    expect(loggedEvents(stderr)).toEqual([
+      { event: 'knowledge_asset_recovery_required', code: 'KA_PROMOTE_RECOVERY_REQUIRED', recoveryReason, ...context },
+    ]);
+  });
+
+  it.each([undefined, 'some-other-check', `0x${'ab'.repeat(32)}`, { toString: () => 'swm-head-missing' }])(
+    'leaves a recovery reason outside the closed set out of the 409 and the log event (%s)', (recoveryReason) => {
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      const { record, res } = fakeResponse();
+      respondAssertionError(res, { code: 'KA_PROMOTE_RECOVERY_REQUIRED', message: 'recovery needed', recoveryReason });
+      expect(record.status).toBe(409);
+      expect(JSON.parse(record.body)).toEqual({ code: 'KA_PROMOTE_RECOVERY_REQUIRED', error: 'recovery needed',
+        retryAction: 'resume_existing_knowledge_asset', retryPhase: 'swm-share' });
+      expect(loggedEvents(stderr)).toEqual([{ event: 'knowledge_asset_recovery_required', code: 'KA_PROMOTE_RECOVERY_REQUIRED' }]);
+    });
+
   it('returns an actionable retry for a committed share whose pointer stamp failed', () => {
     const { record, res } = fakeResponse();
     respondAssertionError(res, {
@@ -132,7 +272,7 @@ describe('knowledge-assets mutation error mapping', () => {
 
       expect(record.status).toBe(503);
       expect(record.headers['Retry-After']).toBe('1');
-      expect(JSON.parse(record.body)).toEqual({
+      expect(JSON.parse(record.body)).toMatchObject({
         code: 'PROMOTE_RETRYABLE_FAILURE',
         error: '[promote:encodeWorkspaceGossipPayload] A promote prerequisite is temporarily unavailable',
         retryable: true,
@@ -199,6 +339,21 @@ describe('knowledge-assets mutation error mapping', () => {
       expect(record.body).not.toContain('chain-participant-authority-unavailable');
     });
 
+    it.each(['inactive-lane', 'authority-transition', 'projection-admission', 'confirmed-ownership'] as const)(
+      'logs the pending inventory handoff step %s as closed-set tokens', (reason) => {
+        const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+        const { record, res } = fakeResponse();
+
+        respondAssertionError(res, inventoryHandoffPendingFailure(reason, `inventory handoff pending: ${reason}`),
+          { contextGraphId: 'cg', name: 'same-asset', phase: 'swm-share' });
+
+        expect(record.status).toBe(503);
+        expect(loggedEvents(stderr)).toEqual([expect.objectContaining({
+          code: 'PROMOTE_RETRYABLE_FAILURE', causeCode: 'SWM_INVENTORY_HANDOFF_PENDING', causeReason: reason,
+        })]);
+        expect(record.body).not.toContain('inventory handoff pending');
+      });
+
     it.each([
       ['no cause', undefined],
       ['a cause that is not an object', 'store connection reset'],
@@ -225,6 +380,46 @@ describe('knowledge-assets mutation error mapping', () => {
       }]);
     });
 
+    it.each([
+      'transport-unavailable', 'transport-changed', 'revision-moved', 'recipient-set-changed',
+    ])('logs the closed recipient authority site %s without changing the response', (site) => {
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      const { failure, cause } = shareRecipientOutage();
+      Object.assign(cause, { site });
+      const { record, res } = fakeResponse();
+      respondAssertionError(res, failure);
+      expect(loggedEvents(stderr)).toEqual([expect.objectContaining({ causeSite: site })]);
+      expect(record.status).toBe(503);
+      expect(record.headers['Retry-After']).toBe('1');
+      expect(record.body).not.toContain(site);
+    });
+
+    it.each([
+      ['an unknown plain token', { site: 'private-recipient-key' }],
+      ['raw dependency text', { site: 'https://rpc.example/SECRET' }],
+      ['a non-string', { site: 42 }],
+      ['a throwing getter', Object.defineProperty({}, 'site', { get() { throw new Error('SECRET'); } })],
+    ])('omits recipient site for %s', (_label, siteFields) => {
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      const { failure, cause } = shareRecipientOutage();
+      Object.defineProperties(cause, Object.getOwnPropertyDescriptors(siteFields));
+      const { record, res } = fakeResponse();
+      respondAssertionError(res, failure);
+      expect(record.status).toBe(503);
+      expect(loggedEvents(stderr)[0]).not.toHaveProperty('causeSite');
+      expect(stderr.mock.calls.map(([line]) => String(line)).join('')).not.toContain('SECRET');
+      expect(record.body).not.toContain('SECRET');
+    });
+    it.each([undefined, 'STORE_SCHEDULER_BUSY'])('omits a recognized site for unrelated cause code %s', (code) => {
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      const { failure, cause } = shareRecipientOutage();
+      Object.assign(cause, { code, site: 'revision-moved' });
+      const { record, res } = fakeResponse();
+      respondAssertionError(res, failure);
+      expect(record.status).toBe(503);
+      expect(loggedEvents(stderr)[0]).not.toHaveProperty('causeSite');
+      expect(record.body).not.toContain('revision-moved');
+    });
     it('reports an untagged or non-text message as an unknown step', () => {
       const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
       const { record, res } = fakeResponse();
@@ -240,9 +435,12 @@ describe('knowledge-assets mutation error mapping', () => {
       }]);
     });
 
-    it('is the answer of POST /api/knowledge-assets/:name/swm/share', async () => {
+    it.each(['outage', 'missing-key'])('serializes %s on POST /api/knowledge-assets/:name/swm/share', async mode => {
       vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-      const promote = vi.fn(async () => { throw shareRecipientOutage().failure; });
+      const promote = vi.fn(async () => {
+        if (mode === 'missing-key') throw new WorkspaceAgentEncryptionKeyMissingError([recipient], missingRecipient);
+        throw shareRecipientOutage().failure;
+      });
       const agent = {
         // A write preflight that accepts the graph, so the route reaches the share.
         probeContextGraphWritePreflight: async () => ({
@@ -255,6 +453,7 @@ describe('knowledge-assets mutation error mapping', () => {
         }),
         assertion: { promote },
       };
+      withDurableShareOwner(agent, shareStores);
       const { record, res } = fakeResponse();
       const rawPath = '/api/knowledge-assets/shared-right-after-registration/swm/share';
       const url = new URL(`http://127.0.0.1${rawPath}`);
@@ -274,9 +473,15 @@ describe('knowledge-assets mutation error mapping', () => {
       } as unknown as RequestContext);
 
       expect(promote).toHaveBeenCalledTimes(1);
+      if (mode === 'missing-key') {
+        const { error } = JSON.parse(record.body);
+        expect(record.status).toBe(500);
+        expect(error).toBe(missingRecipient);
+        return;
+      }
       expect(record.status).toBe(503);
       expect(record.headers['Retry-After']).toBe('1');
-      expect(JSON.parse(record.body)).toEqual({
+      expect(JSON.parse(record.body)).toMatchObject({
         code: 'PROMOTE_RETRYABLE_FAILURE',
         error: '[promote:encodeWorkspaceGossipPayload] A promote prerequisite is temporarily unavailable',
         retryable: true,

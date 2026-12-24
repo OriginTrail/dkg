@@ -1,5 +1,5 @@
-import type { AsyncLiftPublisher } from './async-lift-publisher.js';
-import { assertNodeTimerDelayMs } from '@origintrail-official/dkg-core';
+import type { AsyncLiftPublisher, AsyncLiftClaimControl } from './async-lift-publisher.js';
+import { assertNodeTimerDelayMs, asyncAdmissionUsage } from '@origintrail-official/dkg-core';
 
 export interface AsyncLiftRunnerConfig {
   readonly publisher: AsyncLiftPublisher;
@@ -18,7 +18,7 @@ export interface AsyncLiftRunnerConfig {
    * a consumer that already checks pending transactions faster than 5s keeps that rate.
    */
   readonly activeRecoveryIntervalMs?: number;
-  /** Start recovery, but do not claim accepted jobs until an operator restarts unpaused. */
+  /** Start recovery, but do not claim accepted jobs until the owner releases claims. */
   readonly startPaused?: boolean;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly onError?: (error: unknown) => void | Promise<void>;
@@ -32,6 +32,7 @@ export class AsyncLiftRunner {
   private readonly activeRecoveryIntervalMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly onError?: (error: unknown) => void | Promise<void>;
+  private readonly ownedClaimControl?: AsyncLiftClaimControl;
   private started = false;
   private stopped = false;
   private running?: Promise<void>;
@@ -54,12 +55,22 @@ export class AsyncLiftRunner {
   /** Whether unresolved tx work remains, from the last pass outcome (boot-seeded); selects active vs idle cadence. */
   private pendingReconciliation = false;
   private unsubscribeScheduler?: () => void;
-  /** Wallet wake latch: a release poke landing while its loop is mid-processNext skips the next sleep. */
+  /** Wallet wake latch: work/release pokes during processNext skip the next idle sleep. */
   private readonly walletWakePending = new Set<string>();
-  /** At most one parked idle sleeper per wallet, resolvable by a release poke (or by stop()). */
-  private readonly walletSleepers = new Map<string, () => void>();
+  /** At most one parked idle sleeper per wallet, resolvable by work/release pokes or stop(). */
+  private readonly walletSleepers = new Map<string, (error?: unknown) => void>();
+  /**
+   * #3591 — the order idle wallets are offered work in, least recently used first. A wallet moves
+   * to the back when one of its attempts returns a job. Wakes and polls used to run in configured
+   * order, so sparse work always went to the first free wallet while the others stayed idle.
+   */
+  private readonly walletsByLastUse: string[];
+  /** Polls tick on one shared cadence from this instant, so idle wallets poll in the order above. */
+  private pollEpochMs = 0;
+  private walletPoll?: { timer?: ReturnType<typeof setTimeout> };
 
   constructor(private readonly config: AsyncLiftRunnerConfig) {
+    this.walletsByLastUse = [...config.walletIds];
     this.pollIntervalMs = config.pollIntervalMs ?? 1000;
     this.errorBackoffMs = config.errorBackoffMs ?? 1000;
     this.recoveryIntervalMs = config.recoveryIntervalMs ?? 60_000;
@@ -72,6 +83,22 @@ export class AsyncLiftRunner {
     assertNodeTimerDelayMs(this.activeRecoveryIntervalMs, 'AsyncLiftRunner activeRecoveryIntervalMs');
     this.sleep = config.sleep ?? defaultSleep;
     this.onError = config.onError;
+    const control = config.publisher.claimControl;
+    if (control) this.ownedClaimControl = Object.freeze({
+      get state() { return control.state; },
+      hold: () => control.hold(),
+      close: () => control.close(),
+      release: async () => {
+        if (this.stopped) throw new Error('Publisher runner is stopped');
+        await control.release();
+      },
+    });
+  }
+
+  /** Same publisher control semantics, with this runner's release lifetime enforced. */
+  get claimControl(): AsyncLiftClaimControl {
+    if (!this.ownedClaimControl) throw new Error('Publisher does not support live claim control');
+    return this.ownedClaimControl;
   }
 
   async start(): Promise<void> {
@@ -98,8 +125,11 @@ export class AsyncLiftRunner {
       }
       this.lastRecoveryAt = Date.now();
       if (!this.config.hasIncludedRecoveryResolver) {
-        const includedJobs = await this.config.publisher.list({ status: 'included' });
-        if (includedJobs.length > 0) {
+        const { publisher } = this.config;
+        const included = publisher.hasIncludedJobs
+          ? await publisher.hasIncludedJobs()
+          : (await publisher.list({ status: 'included' })).length > 0;
+        if (included) {
           throw new Error('AsyncLiftRunner requires included-job recovery support when included jobs remain after startup recovery');
         }
       }
@@ -108,18 +138,28 @@ export class AsyncLiftRunner {
       throw error;
     }
 
+    // Startup recovery can outlive a synchronous shutdown fence.
+    if (this.stopped) return;
     this.started = true;
-    // ONE atomic scheduler attachment: reconciliation demand (a tx-bearing job left executor
-    // ownership — pull the next pass forward) and wallet release (the wallet is claimable NOW —
-    // let its loop claim instead of idling out the poll) take over together, so scheduling
-    // ownership can never be split between runner incarnations. Attaching after startup
-    // recovery loses nothing: no in-process work can settle before the wallet loops start.
+    this.pollEpochMs = Date.now();
+    // The usage line's worker-free pick-up needs the wallets that run workers.
+    asyncAdmissionUsage.setLiftWallets(this.config.walletIds);
+    // One atomic attachment for reconciliation demand, wallet release, and accepted work.
+    // Each callback invites its loop to recheck authoritative state; none grants ownership.
+    // All callbacks transfer together, so scheduling cannot split between runner incarnations.
+    // Attaching after startup recovery loses no accepted work: every wallet makes its initial
+    // claim attempt immediately, including for work admitted before this attachment.
     // Optional-chained on the METHOD too: a capability object built against the pre-scheduler
     // contract degrades to cadence-and-poll scheduling instead of failing start().
     this.unsubscribeScheduler = this.config.publisher.reconciliationScheduling
       ?.attachScheduler?.({
         onReconciliationDemand: () => this.demandTransactionReconciliation(),
         onWalletRelease: (walletId) => this.wakeWallet(walletId),
+        // Least recently used first: the woken loops reach the claim in this order, so the
+        // wallet that has waited longest gets the work and the others find what remains.
+        onWorkAvailable: () => {
+          for (const walletId of this.walletsByLastUse) this.wakeWallet(walletId);
+        },
       });
     this.scheduleTransactionReconciliation();
     this.running = Promise.all(
@@ -127,8 +167,10 @@ export class AsyncLiftRunner {
     ).then(() => undefined);
   }
 
-  async stop(): Promise<void> {
+  /** Fence new work synchronously; the startup owner drains recovery before final stop. */
+  beginShutdown(): void {
     this.stopped = true;
+    asyncAdmissionUsage.setLiftWallets([]);
     if (this.recoveryTimer) {
       clearTimeout(this.recoveryTimer);
       this.recoveryTimer = undefined;
@@ -138,10 +180,15 @@ export class AsyncLiftRunner {
     // otherwise poke this corpse on every settle.
     this.unsubscribeScheduler?.();
     this.unsubscribeScheduler = undefined;
+    this.cancelWalletPoll();
     // Wake every parked wallet loop so shutdown does not wait out a poll interval.
     for (const wake of this.walletSleepers.values()) wake();
     this.walletSleepers.clear();
     this.walletWakePending.clear();
+  }
+
+  async stop(): Promise<void> {
+    this.beginShutdown();
     await this.running;
     await this.recoveryInFlight;
     await this.config.publisher.drainDetachedExecutions?.();
@@ -150,7 +197,10 @@ export class AsyncLiftRunner {
   private async walletLoop(walletId: string): Promise<void> {
     while (!this.stopped) {
       try {
+        const gate = this.config.publisher.claimControl;
+        if (gate && gate.state !== 'running') { await this.idleWalletWait(walletId); continue; }
         const processed = await this.config.publisher.processNext(walletId);
+        if (processed) this.markWalletUsed(walletId);
         if (!processed && !this.stopped) {
           // Interruptible idle wait: a wallet-release poke ends it early, and one that landed
           // during processNext is latched and skips it entirely. The error backoff below stays
@@ -170,7 +220,7 @@ export class AsyncLiftRunner {
     }
   }
 
-  /** The publisher's poke that walletId's lock was deleted: its next claim attempt can run now. */
+  /** Work arrived or the wallet was released: invite a claim without bypassing its ownership. */
   private wakeWallet(walletId: string): void {
     if (this.stopped || !this.started) return;
     // A release for a wallet this runner does not drive must not accumulate latch state.
@@ -188,37 +238,15 @@ export class AsyncLiftRunner {
     // Latch consumed on entry: a poke that landed during processNext means claimable work may
     // already exist, so skip the sleep entirely.
     if (this.walletWakePending.delete(walletId)) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
-    let wake!: () => void;
+    let wake!: (error?: unknown) => void;
     const done = new Promise<void>((resolve, reject) => {
-      const settle = (error?: unknown) => {
+      wake = (error?: unknown) => {
         if (settled) return;
         settled = true;
-        // A wake (or stop) must not abandon the losing poll delay: an uncancelled timer would
-        // accumulate per turnover and keep an otherwise-stopped process alive for the full
-        // interval.
-        if (timer !== undefined) {
-          clearTimeout(timer);
-          timer = undefined;
-        }
         if (error === undefined) resolve();
         else reject(error);
       };
-      wake = () => settle();
-      if (this.config.sleep) {
-        // Injected timing seam (tests): the custom sleep cannot be cancelled, only outraced —
-        // but its rejection must settle the wait exceptionally so walletLoop's error path
-        // (onError + backoff) still owns delay failures, exactly as the pre-wake awaited sleep
-        // did (r4 3875113214). A rejection that loses the race to a wake is observed here and
-        // deliberately dropped: the wait already ended.
-        this.config.sleep(this.pollIntervalMs).then(
-          () => settle(),
-          (error) => settle(error ?? new Error('injected sleep rejected')),
-        );
-      } else {
-        timer = setTimeout(() => settle(), this.pollIntervalMs);
-      }
     });
     this.walletSleepers.set(walletId, wake);
     // Re-check AFTER registering: a poke in the gap between the entry check and the
@@ -228,13 +256,54 @@ export class AsyncLiftRunner {
       wake();
       return;
     }
+    this.scheduleWalletPoll();
     try {
       await done;
     } finally {
       if (this.walletSleepers.get(walletId) === wake) {
         this.walletSleepers.delete(walletId);
       }
+      if (this.walletSleepers.size === 0) this.cancelWalletPoll();
     }
+  }
+
+  /** One timer offers parked wallets work in the current least-recently-used order. */
+  private scheduleWalletPoll(): void {
+    if (this.walletPoll || this.stopped || this.walletSleepers.size === 0) return;
+    const interval = this.pollIntervalMs;
+    const phase = interval > 0 ? Math.max(0, Date.now() - this.pollEpochMs) % interval : 0;
+    const waiting: { timer?: ReturnType<typeof setTimeout> } = {};
+    this.walletPoll = waiting;
+    const finish = (error?: unknown) => {
+      // An injected sleep cannot be cancelled. Ignore it after a wake or stop retired it.
+      if (this.walletPoll !== waiting) return;
+      this.walletPoll = undefined;
+      for (const walletId of this.walletsByLastUse) {
+        const wake = this.walletSleepers.get(walletId);
+        if (!wake) continue; // Busy wallets are independent and need no poll latch.
+        this.walletSleepers.delete(walletId);
+        wake(error);
+      }
+    };
+    if (this.config.sleep) {
+      // Preserve injected timing failures: each parked loop reports and backs off normally.
+      Promise.resolve().then(() => this.config.sleep!(interval - phase)).then(
+        () => finish(), (error) => finish(error ?? new Error('injected sleep rejected')),
+      );
+    } else {
+      waiting.timer = setTimeout(() => finish(), interval - phase);
+    }
+  }
+
+  private cancelWalletPoll(): void {
+    if (this.walletPoll?.timer !== undefined) clearTimeout(this.walletPoll.timer);
+    this.walletPoll = undefined;
+  }
+
+  private markWalletUsed(walletId: string): void {
+    const index = this.walletsByLastUse.indexOf(walletId);
+    if (index >= 0) this.walletsByLastUse.splice(index, 1);
+    this.walletsByLastUse.push(walletId);
   }
 
   /**

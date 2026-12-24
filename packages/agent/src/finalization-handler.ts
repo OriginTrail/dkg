@@ -29,6 +29,7 @@ import {
   type PublicFinalizedMaterializationVersionSnapshot,
 } from '@origintrail-official/dkg-chain';
 import {
+  readCurrentAssertionVersion,
   generateGraphKnowledgeAssetMetadata,
   compareMaterializedVersion, readMaterializedVersion,
   writeMaterializedVersion, materializedVersionQuad,
@@ -63,9 +64,10 @@ import {
   type FinalizationRecoveryPreparedMaterialization,
   type FinalizationRecoveryReplayOutcome,
 } from './finalization-recovery.js';
-import {
-  FinalizationRecoveryWorker,
-} from './finalization-recovery-worker.js';
+import { FinalizationRecoveryWorker } from './finalization-recovery-worker.js';
+import type { VerifiedMemoryCopyReader } from './finalization-recovery-verified-memory.js';
+import { resolveExactVerifiedMemoryCopy, reportUnmatchedGraphScopedSwmHead } from './finalization-verified-memory-copy.js';
+import { resolveConfirmedVmBelowWorkspaceHead } from './confirmed-vm-below-workspace-head.js';
 import type {
   FinalizationRecoveryEntry,
   FinalizationRecoveryStore,
@@ -81,12 +83,13 @@ import {
   resolveLocallyConfirmedGraphScopedVm,
 } from './confirmed-graph-scoped-vm-resolver.js';
 import {
+  exceedsExactGraphReadLimit,
   verifyExactGraphContent,
   type ExactGraphContentVerification,
   type VerifiedExactGraphContent,
 } from './exact-graph-content-verifier.js';
 import type {
-  FinalizedSwmTwinCatalogProjectionEvidence,
+  FinalizedSwmTwinProjectionEvidence, FinalizedSwmTwinProjectionAuthority,
   RetireConfirmedGraphScopedSwmTwinIfOrphaned,
 } from
   './sync/requester/finalized-swm-twin-reconciliation.js';
@@ -94,7 +97,6 @@ import {
   createDurableFinalizationRecoveryEligibility,
   type FinalizationRecoveryEligibility,
 } from './finalization-recovery-eligibility.js';
-
 /**
  * Resolves a local context-graph id (the topic/CG name used in gossip) to
  * its on-chain numeric id. Returns `null`/`undefined` for CGs that aren't
@@ -105,9 +107,7 @@ import {
 export type ResolveContextGraphOnChainId = (
   contextGraphId: string,
 ) => Promise<string | null | undefined>;
-
 export type MarkContextGraphMetaDirtyFromQuads = (quads: readonly Quad[]) => void;
-
 function stripOptionalLiteral(value: string | undefined): string | undefined {
   if (!value) return undefined;
   if (value.startsWith('"')) {
@@ -166,7 +166,10 @@ type GraphScopedMaterializationEnvelope = Pick<
 }>;
 
 /** Immutable queued assertion envelope supplied only after receipt/seal validation. */
-type TrustedGraphScopedAssertionEvidence = VerifiedGraphScopedFinalizationEvidence;
+type TrustedGraphScopedAssertionEvidence = VerifiedGraphScopedFinalizationEvidence & {
+  /** Original operation rows, when recovered locally after the queued receipt was verified. */
+  operationSnapshot?: { shareOperationId: string; quads: Quad[] };
+};
 
 function resolveGraphScopedAccessEnvelope(
   head: GraphScopedMaterializationEnvelope,
@@ -194,7 +197,7 @@ export interface FinalizationHandlerOptions {
   retireConfirmedGraphScopedSwmTwinIfOrphaned?:
     RetireConfirmedGraphScopedSwmTwinIfOrphaned;
   reconcileConfirmedGraphScopedSwmTwin?: (
-    evidence: Readonly<FinalizedSwmTwinCatalogProjectionEvidence>,
+    evidence: Readonly<FinalizedSwmTwinProjectionEvidence>,
     ctx: OperationContext,
   ) => Promise<void>;
   lifecycleLogOptions?: FinalizationLifecycleLogOptions;
@@ -241,7 +244,10 @@ export interface ChainReconciledKCInput {
   publisherAddress: string;
   kaId: bigint;
   batchId: bigint;
+  /** Orders this materialization among others. It says nothing about how far the chain was seen. */
   versionBlock: number;
+  /** The oldest finalized block that a later view of the chain may show. Absent when the caller cannot tell. */
+  minFinalizedBlock?: number;
   authorAddress?: string;
   /** Operation-scoped coherent snapshot; never retained across exact fetches. */
   versionSnapshot?: PublicFinalizedMaterializationVersionSnapshot;
@@ -280,6 +286,21 @@ export type ChainReconcileLocalCandidate =
   | { readonly kind: 'present' };
 
 const LOCAL_CANDIDATE_PRESENT: ChainReconcileLocalCandidate = Object.freeze({ kind: 'present' });
+
+type GraphScopedReconcileInput = Omit<ChainReconciledKCInput, 'onChainCgId'> & { onChainCgId?: string };
+
+/** What names the assertion: the caller's evidence, else the head. A head beside evidence only tells which lifecycle to keep. */
+type GraphScopedAssertionSource =
+  | { trustedAssertionEvidence: TrustedGraphScopedAssertionEvidence; workspaceHead?: KnowledgeAssetWorkspaceHead }
+  | { trustedAssertionEvidence?: undefined; workspaceHead: KnowledgeAssetWorkspaceHead };
+
+/** The assertion tried does not settle the KA. That says nothing about a confirmed copy of another version. */
+type GraphScopedUnsettledOutcome = 'no-swm' | 'verified-vm-metadata-pending';
+type GraphScopedReconcileOutcome = 'promoted' | 'already-confirmed' | 'stale-target' | GraphScopedUnsettledOutcome;
+
+function isGraphScopedUnsettled(outcome: GraphScopedReconcileOutcome): outcome is GraphScopedUnsettledOutcome {
+  return outcome === 'no-swm' || outcome === 'verified-vm-metadata-pending';
+}
 
 interface ExactChainReconcileDecision {
   outcome: ChainReconciledKCOutcome;
@@ -401,6 +422,7 @@ export class FinalizationHandler {
         ? createOperationContext('sync', candidate.msg.operationId)
         : createOperationContext('sync')),
       invalidateVerified: (input) => this.invalidateVerifiedGraphScopedFinalization(input),
+      resolveVerifiedMemoryCopy: (query) => resolveExactVerifiedMemoryCopy(this.store, query),
       isRetryableError: (error) => error instanceof StoreSchedulerBusyError,
     };
     this.recovery = new FinalizationRecovery(
@@ -773,7 +795,7 @@ export class FinalizationHandler {
       || (head.privateMerkleRoot?.toLowerCase() ?? undefined)
         !== (privateMerkleRoot ? ethers.hexlify(privateMerkleRoot).toLowerCase() : undefined)
     ) {
-      this.log.warn(ctx, `Finalization: no matching graph-scoped SWM head for ${scope.ual}`);
+      await reportUnmatchedGraphScopedSwmHead(this.store, this.log, ctx, contextGraphId, parsed, input.verifiedMemory);
       return undefined;
     }
     const trustedWireAccess = wireAccessPolicy !== undefined
@@ -1066,28 +1088,15 @@ export class FinalizationHandler {
     contextGraphId: string;
     scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
     layer: MemoryLayer.SharedWorkingMemory | MemoryLayer.VerifiableMemory;
-    publicTripleCount: number;
-    privateMerkleRoot?: Uint8Array;
-    expectedMerkleRoot: Uint8Array;
-    expectedPublicQuadsDigest?: string;
     subGraphName?: string;
-  }): Promise<ExactGraphScopedLayerVerification> {
-    const graphUri = knowledgeAssetLayerGraphUri(
-      input.contextGraphId,
-      input.layer,
-      input.scope,
-      input.subGraphName,
-    );
+  } & Pick<Parameters<typeof verifyExactGraphContent>[1],
+    'publicTripleCount' | 'privateMerkleRoot' | 'expectedMerkleRoot' | 'expectedPublicQuadsDigest' | 'operationQuads'
+  >): Promise<ExactGraphScopedLayerVerification> {
+    const { contextGraphId, layer, scope, subGraphName, ...commitments } = input;
     return verifyExactGraphContent(this.store, {
-      graphUri,
-      publicTripleCount: input.publicTripleCount,
-      ...(input.privateMerkleRoot
-        ? { privateMerkleRoot: input.privateMerkleRoot }
-        : {}),
-      expectedMerkleRoot: input.expectedMerkleRoot,
-      ...(input.expectedPublicQuadsDigest
-        ? { expectedPublicQuadsDigest: input.expectedPublicQuadsDigest }
-        : {}),
+      ...commitments,
+      expectedPublicQuadsDigest: commitments.expectedPublicQuadsDigest || undefined,
+      graphUri: knowledgeAssetLayerGraphUri(contextGraphId, layer, scope, subGraphName),
       source: 'agent.finalization.verifyExactLayer',
     });
   }
@@ -1178,6 +1187,7 @@ export class FinalizationHandler {
 
   /** Recover canonical receipt evidence from an exact, receipt-backed VM assertion. */
   private async recoverVerifiedGraphScopedEvidenceFromConfirmedVm(input: {
+    verifiedMemory: VerifiedMemoryCopyReader;
     replay: {
       contextGraphId: string;
       onChainCgId: string;
@@ -1198,31 +1208,10 @@ export class FinalizationHandler {
       return undefined;
     }
 
-    const resolution = await resolveConfirmedGraphScopedVm(this.store, {
-      contextGraphId: replay.contextGraphId,
-      ual: replay.ual,
-      merkleRoot: ethers.getBytes(replay.merkleRoot),
-      kaId,
-      batchId: candidate.batchId,
-      ...(candidate.msg.subGraphName
-        ? { subGraphName: candidate.msg.subGraphName }
-        : {}),
-    });
-    if (resolution.status !== 'verified') return undefined;
-
+    const copy = await input.verifiedMemory();
+    if (copy.kind !== 'receipt-backed') return undefined;
+    const { resolution } = copy;
     const { envelope } = resolution;
-    if (
-      envelope.transactionHash?.toLowerCase() !== candidate.msg.txHash.toLowerCase()
-      || envelope.assertionVersion !== candidate.assertionVersion
-      || envelope.publicTripleCount !== candidate.publicTripleCount
-      || envelope.privateTripleCount !== candidate.privateTripleCount
-      || (envelope.privateMerkleRoot
-        ? ethers.hexlify(envelope.privateMerkleRoot).toLowerCase()
-        : undefined) !== (candidate.privateMerkleRoot
-        ? ethers.hexlify(candidate.privateMerkleRoot).toLowerCase()
-        : undefined)
-      || envelope.batchId !== candidate.batchId
-    ) return undefined;
 
     const recovery = await recoverReceiptBackedGraphScopedEvidence({
       store: this.store,
@@ -1251,45 +1240,22 @@ export class FinalizationHandler {
 
   /**
    * Resolve and promote the exact graph-scoped SWM assertion for a chain-known
-   * KA. `undefined` means no V2 head exists and the caller answers `no-swm`;
-   * every other result is authoritative for V2.
+   * KA, or recognize the confirmed copy that already is what the chain records.
+   * `undefined` means no V2 head exists and the caller answers `no-swm`; every
+   * other result is authoritative for V2.
    */
-  private async reconcileGraphScopedKC(input: {
-    contextGraphId: string;
-    onChainCgId?: string;
-    ual: string;
-    assertionVersion?: bigint;
-    merkleRoot: Uint8Array;
-    publisherAddress: string;
-    kaId: bigint;
-    batchId: bigint;
-    versionBlock: number;
-    authorAddress?: string;
-    versionSnapshot?: PublicFinalizedMaterializationVersionSnapshot;
-    signal?: AbortSignal;
-    subGraphName?: string;
-    trustedAssertionEvidence?: TrustedGraphScopedAssertionEvidence;
-  }, ctx: OperationContext): Promise<
-    | 'promoted'
-    | 'already-confirmed'
-    | 'no-swm'
-    | 'stale-target'
-    | 'verified-vm-metadata-pending'
-    | undefined
-  > {
+  private async reconcileGraphScopedKC(
+    input: GraphScopedReconcileInput,
+    ctx: OperationContext,
+  ): Promise<GraphScopedReconcileOutcome | undefined> {
     const {
       contextGraphId,
-      onChainCgId,
       ual,
       assertionVersion,
       merkleRoot,
-      publisherAddress,
       kaId,
       batchId,
       versionBlock,
-      authorAddress,
-      versionSnapshot,
-      signal,
       subGraphName,
       trustedAssertionEvidence,
     } = input;
@@ -1338,7 +1304,10 @@ export class FinalizationHandler {
       // Named recovery carries receipt/seal-validated immutable evidence. A
       // torn mutable head must not block exact recovery of that assertion.
     }
-    if (!workspaceHead && !trustedAssertionEvidence) {
+    const source: GraphScopedAssertionSource | undefined = trustedAssertionEvidence
+      ? { trustedAssertionEvidence, workspaceHead }
+      : workspaceHead && { workspaceHead };
+    if (!source) {
       return this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead({
         contextGraphId,
         ual,
@@ -1351,12 +1320,45 @@ export class FinalizationHandler {
       }, ctx);
     }
 
+    let tooLarge: unknown;
+    const outcome = await this.reconcileGraphScopedAssertion(input, source, ctx).catch((error: unknown) => {
+      if (source.trustedAssertionEvidence || !exceedsExactGraphReadLimit(error)) throw error;
+      tooLarge = error;
+      return 'no-swm' as const;
+    });
+    if (!isGraphScopedUnsettled(outcome) || source.trustedAssertionEvidence) return outcome;
+    // The workspace head did not settle the KA, so the confirmed copy beside it answers for itself.
+    // Only this place asks it. If it does not settle the KA either, the outcome or size error above
+    // stands. A caller with its own evidence asked about that version, not the copy.
+    const below = await resolveConfirmedVmBelowWorkspaceHead(this.store, this.chain, {
+      ...input, headAssertionVersion: source.workspaceHead.assertionVersion,
+    });
+    this.log.info(ctx, below.status === 'settled'
+      ? `Chain-reconcile: confirmed VM version ${below.assertionVersion} of ${ual} is current; its workspace head names version ${source.workspaceHead.assertionVersion}`
+      : `Chain-reconcile: confirmed VM does not settle ${ual} in place of its workspace head (${below.reason})`);
+    if (below.status === 'settled') return 'already-confirmed';
+    if (tooLarge) throw tooLarge;
+    return outcome;
+  }
+
+  /**
+   * Reconcile the KA from the one assertion its source names. An unsettled
+   * outcome is about that assertion only; {@link reconcileGraphScopedKC}
+   * decides what it means.
+   */
+  private async reconcileGraphScopedAssertion(
+    input: Omit<GraphScopedReconcileInput, 'trustedAssertionEvidence'>,
+    source: GraphScopedAssertionSource,
+    ctx: OperationContext,
+  ): Promise<GraphScopedReconcileOutcome> {
+    const {
+      contextGraphId, onChainCgId, ual, assertionVersion, merkleRoot, publisherAddress,
+      kaId, batchId, versionBlock, authorAddress, versionSnapshot, signal, subGraphName,
+    } = input;
+    const { trustedAssertionEvidence, workspaceHead } = source;
     let scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
     try {
-      scope = createGraphKnowledgeAssetScope(
-        ual,
-        trustedAssertionEvidence?.assertionVersion ?? workspaceHead!.assertionVersion,
-      );
+      scope = createGraphKnowledgeAssetScope(ual, (trustedAssertionEvidence ?? workspaceHead).assertionVersion);
     } catch (err) {
       this.log.warn(
         ctx,
@@ -1379,11 +1381,11 @@ export class FinalizationHandler {
           },
         }
       : {
-          publicTripleCount: workspaceHead!.publicTripleCount,
-          privateMerkleRoot: workspaceHead!.privateMerkleRoot,
-          privateTripleCount: workspaceHead!.privateTripleCount,
-          publisherPeerId: workspaceHead!.publisherPeerId,
-          access: workspaceHead!.access,
+          publicTripleCount: workspaceHead.publicTripleCount,
+          privateMerkleRoot: workspaceHead.privateMerkleRoot,
+          privateTripleCount: workspaceHead.privateTripleCount,
+          publisherPeerId: workspaceHead.publisherPeerId,
+          access: workspaceHead.access,
         };
     const evidencePublisherAddress = trustedAssertionEvidence?.publisherAddress ?? publisherAddress;
     const evidenceAuthorAddress = trustedAssertionEvidence?.authorAddress ?? authorAddress;
@@ -1424,6 +1426,15 @@ export class FinalizationHandler {
       this.log.warn(ctx, `Chain-reconcile: invalid private commitment for graph-scoped KA ${ual}`);
       return 'no-swm';
     }
+    const reconcileTwin = (verification: VerifiedGraphScopedLayer) => {
+      const snapshot = trustedAssertionEvidence?.operationSnapshot;
+      const digest = verification.equivalentOperationDigest;
+      const authority: FinalizedSwmTwinProjectionAuthority = snapshot && digest
+        ? { arrival: 'recovered-operation', shareOperationId: snapshot.shareOperationId, operationDigest: digest }
+        : { arrival: 'catalog' };
+      return this.reconcileConfirmedSwmTwin({ contextGraphId, scope, head, verification, authority,
+        expectedMerkleRoot: merkleRoot, subGraphName, ctx });
+    };
     const vmVerification = await this.verifyExactGraphScopedLayer({
       contextGraphId,
       scope,
@@ -1433,7 +1444,8 @@ export class FinalizationHandler {
       expectedMerkleRoot: merkleRoot,
       expectedPublicQuadsDigest: trustedAssertionEvidence
         ? trustedAssertionEvidence.publicQuadsDigest
-        : workspaceHead?.publicQuadsDigest,
+        : workspaceHead.publicQuadsDigest,
+      operationQuads: trustedAssertionEvidence?.operationSnapshot?.quads,
       subGraphName,
     });
     if (vmVerification.status === 'verified') {
@@ -1464,15 +1476,7 @@ export class FinalizationHandler {
           scope,
           materializedVersion,
         });
-        await this.reconcileConfirmedSwmTwin({
-          contextGraphId,
-          scope,
-          head,
-          verification: vmVerification,
-          expectedMerkleRoot: merkleRoot,
-          subGraphName,
-          ctx,
-        });
+        await reconcileTwin(vmVerification);
         this.log.info(ctx, `Chain-reconcile: ${ual} already has exact VM content and metadata`);
         return preserveNewerWorkspaceLifecycle ? 'stale-target' : 'already-confirmed';
       }
@@ -1494,15 +1498,7 @@ export class FinalizationHandler {
             scope,
             materializedVersion,
           });
-          await this.reconcileConfirmedSwmTwin({
-            contextGraphId,
-            scope,
-            head,
-            verification: vmVerification,
-            expectedMerkleRoot: merkleRoot,
-            subGraphName,
-            ctx,
-          });
+          await reconcileTwin(vmVerification);
           this.log.info(
             ctx,
             `Chain-reconcile: ${ual} retains fail-closed access without assertion evidence`,
@@ -1529,7 +1525,7 @@ export class FinalizationHandler {
           chain: this.chain,
           contextGraphId,
           scope,
-          head: workspaceHead!,
+          head: workspaceHead,
           merkleRoot,
           publisherAddress,
           kaId,
@@ -1575,11 +1571,8 @@ export class FinalizationHandler {
           ctx,
         });
       }
-      // A confirmed publish may have committed the exact VM graph before its
-      // graph-scoped metadata survived a crash. Reapply only the metadata tail:
-      // SWM writers use a different lock, so this recovery path must not delete
-      // a potentially newer staged assertion.
-      return this.repairExactGraphScopedVmMetadata({
+      // The VM graph may have survived a crash before its metadata was written.
+      const repaired = await this.repairExactGraphScopedVmMetadata({
         contextGraphId,
         scope,
         verifiedQuads: vmVerification.quads,
@@ -1590,6 +1583,10 @@ export class FinalizationHandler {
         preserveNewerWorkspaceLifecycle,
         ctx,
       });
+      if (repaired === 'already-confirmed' && vmVerification.equivalentOperationDigest && !preserveNewerWorkspaceLifecycle) {
+        await reconcileTwin(vmVerification);
+      }
+      return repaired;
     }
 
     const swmVerification = await this.verifyExactGraphScopedLayer({
@@ -1601,7 +1598,8 @@ export class FinalizationHandler {
       expectedMerkleRoot: merkleRoot,
       expectedPublicQuadsDigest: trustedAssertionEvidence
         ? trustedAssertionEvidence.publicQuadsDigest
-        : workspaceHead?.publicQuadsDigest,
+        : workspaceHead.publicQuadsDigest,
+      operationQuads: trustedAssertionEvidence?.operationSnapshot?.quads,
       subGraphName,
     });
     if (swmVerification.status === 'count-mismatch') {
@@ -1670,14 +1668,10 @@ export class FinalizationHandler {
         blockNumber: evidenceBlockNumber,
         materializedVersion,
       },
-      ...(trustedAssertionEvidence
-        ? {
-            access: {
-              accessPolicy: trustedAssertionEvidence.accessPolicy,
-              allowedPeers: trustedAssertionEvidence.allowedPeers,
-            },
-          }
-        : {}),
+      access: {
+        accessPolicy: trustedAssertionEvidence.accessPolicy,
+        allowedPeers: trustedAssertionEvidence.allowedPeers,
+      },
       subGraphName,
       source: 'chain-reconcile',
       ctx,
@@ -1690,6 +1684,7 @@ export class FinalizationHandler {
       );
       return preserveNewerWorkspaceLifecycle ? 'stale-target' : 'already-confirmed';
     }
+    if (swmVerification.equivalentOperationDigest && !preserveNewerWorkspaceLifecycle) await reconcileTwin(swmVerification);
     this.log.info(
       ctx,
       `Chain-reconcile: promoted exact graph-scoped SWM assertion to VM for ${ual} (ka=${kaId})`,
@@ -1886,6 +1881,7 @@ export class FinalizationHandler {
     scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
     head: GraphScopedMaterializationEnvelope;
     verification: VerifiedGraphScopedLayer;
+    authority?: FinalizedSwmTwinProjectionAuthority;
     expectedMerkleRoot: Uint8Array;
     subGraphName?: string;
     ctx: OperationContext;
@@ -1900,6 +1896,7 @@ export class FinalizationHandler {
       kaUal: input.scope.ual,
       assertionVersion: input.scope.assertionVersion,
       publicQuadsDigest: workspacePublicQuadsDigest(input.verification.quads),
+      ...(input.authority ?? { arrival: 'catalog' as const }),
       publicQuadsCount: input.head.publicTripleCount,
       privateTripleCount: input.head.privateTripleCount,
       ...(input.head.privateMerkleRoot === undefined
@@ -2028,6 +2025,8 @@ export class FinalizationHandler {
     const safeAccess = resolveGraphScopedAccessEnvelope(head, requestedAccess);
 
     const outcome = await withMaterializationLock(metaGraph, scope.ual, async () => {
+      const currentAssertion = await readCurrentAssertionVersion(this.store, metaGraph, scope.ual);
+      if (currentAssertion !== undefined && currentAssertion > BigInt(scope.assertionVersion)) return 'stale' as const;
       const currentMaterializedVersion = await readMaterializedVersion(
         this.store,
         metaGraph,
@@ -2582,6 +2581,7 @@ export class FinalizationHandler {
       kaId,
       batchId,
       versionBlock,
+      minFinalizedBlock: input.minFinalizedBlock,
       authorAddress,
       versionSnapshot,
       signal,

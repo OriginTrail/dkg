@@ -6,6 +6,7 @@ import { Logger } from '@origintrail-official/dkg-core';
 import {
   exitAfterFatalLogDrain,
   startDaemonLogController,
+  startupFailureCleanup,
 } from '../src/daemon/log-lifecycle.js';
 import {
   startDaemonLogFileWriter,
@@ -17,8 +18,62 @@ import { createTelemetryRuntime } from '../src/daemon/telemetry-runtime.js';
 
 const noRotation = async () => ({
   rotated: false,
+  trimmed: false,
   previousBytes: 0,
-  keptBytes: 0,
+  removedFiles: 0,
+  newestCutTo: null,
+});
+
+describe('startupFailureCleanup', () => {
+  async function startupFailureLine(error: unknown): Promise<string> {
+    const events: string[] = [];
+    await startupFailureCleanup((line) => events.push(line), async () => { events.push('cleanup'); })(error);
+    expect(events).toHaveLength(2);
+    expect(events[1]).toBe('cleanup');
+    return events[0];
+  }
+
+  it('logs what caused a startup failure, not only its outer message', async () => {
+    const denied = Object.assign(new Error('EPERM: operation not permitted, chmod'), { code: 'EPERM' });
+    const io = new Error('failed to set secure permissions', { cause: denied });
+
+    await expect(startupFailureLine(new Error('could not open the inventory', { cause: io }))).resolves.toBe(
+      '[startup] Failed: could not open the inventory; caused by: failed to set secure permissions; '
+        + 'caused by: EPERM: operation not permitted, chmod',
+    );
+    // Node reports a refused connection to a name with several addresses with an empty message.
+    const refused = Object.assign(new AggregateError([], ''), { code: 'ECONNREFUSED' });
+    await expect(startupFailureLine(new TypeError('fetch failed', { cause: refused })))
+      .resolves.toBe('[startup] Failed: fetch failed; caused by: ECONNREFUSED');
+    await expect(startupFailureLine(new Error('no route', { cause: 'EHOSTUNREACH' })))
+      .resolves.toBe('[startup] Failed: no route; caused by: EHOSTUNREACH');
+  });
+
+  it('names only the host of an RPC endpoint in a cause, never the key in its URL', async () => {
+    // The chain adapter keeps the key out of its own message and leaves the original error as the cause.
+    const response = Object.assign(
+      new Error('server response 401 (requestUrl="https://user:PASSWORD@rpc.example/v2/API-KEY", code=SERVER_ERROR)'),
+      { code: 'SERVER_ERROR' },
+    );
+    const failed = new Error('all RPC endpoints failed (rpc.example)', {
+      cause: new Error('wss://rpc.example/ws/API-KEY did not answer', { cause: response }),
+    });
+    await expect(startupFailureLine(failed)).resolves.toBe(
+      '[startup] Failed: all RPC endpoints failed (rpc.example); caused by: rpc.example did not answer; '
+        + 'caused by: server response 401 (requestUrl="rpc.example", code=SERVER_ERROR)',
+    );
+    await expect(startupFailureLine(new Error('no answer', { cause: 'https://rpc.example/v2/API-KEY' })))
+      .resolves.toBe('[startup] Failed: no answer; caused by: rpc.example');
+  });
+
+  it('keeps a failure without a cause as it was, and ends on a cause that points back', async () => {
+    await expect(startupFailureLine(new Error('no network config'))).resolves.toBe('[startup] Failed: no network config');
+    await expect(startupFailureLine('plain text')).resolves.toBe('[startup] Failed: plain text');
+    await expect(startupFailureLine(undefined)).resolves.toBe('[startup] Failed: undefined');
+    const outer = new Error('outer');
+    outer.cause = new Error('inner', { cause: outer });
+    await expect(startupFailureLine(outer)).resolves.toBe('[startup] Failed: outer; caused by: inner');
+  });
 });
 
 describe('startDaemonLogController', () => {
@@ -494,7 +549,7 @@ describe('startDaemonLogController', () => {
       maxBatchEntries: 1,
       rotate: async () => {
         events.push('rotate');
-        return { rotated: true, previousBytes: 10, keptBytes: 5 };
+        return { rotated: true, trimmed: false, previousBytes: 10, removedFiles: 1, newestCutTo: null };
       },
       append: async (data) => {
         appendCalls += 1;
@@ -531,8 +586,10 @@ describe('startDaemonLogController', () => {
     releaseFirstAppend();
     expect(await rotation).toEqual({
       rotated: true,
+      trimmed: false,
       previousBytes: 10,
-      keptBytes: 5,
+      removedFiles: 1,
+      newestCutTo: null,
     });
     await logFileWriter.shutdown();
 

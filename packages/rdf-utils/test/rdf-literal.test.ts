@@ -1,3 +1,5 @@
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import {
   escapeRdfLiteral,
@@ -8,16 +10,66 @@ import {
   formatCanonicalRdfLiteralTerm,
   isRdfTerm,
   normalizeRdfObject,
+  parseSparqlTsvLiteralTerm,
   parseRdfLiteralLexicalTerm,
   parseRdfLiteralTerm,
   type RdfLiteralTerm,
 } from '../src/index.js';
+
+/** A full garbage collection, as `--expose-gc` offers it: what the heap holds after it is still in use. */
+function garbageCollector(): () => void {
+  setFlagsFromString('--expose-gc');
+  return runInNewContext('gc') as () => void;
+}
+
+/** The wire form of one UTF-16 code unit, written out on its own as an oracle for the generated escaper. */
+function escapedCodeUnit(unit: string): string {
+  const short: Record<string, string> = {
+    '\b': '\\b', '\t': '\\t', '\n': '\\n', '\f': '\\f', '\r': '\\r', '"': '\\"', '\\': '\\\\',
+  };
+  if (short[unit] !== undefined) return short[unit];
+  const code = unit.charCodeAt(0);
+  return code < 32 || code === 127 ? `\\u${code.toString(16).toUpperCase().padStart(4, '0')}` : unit;
+}
 
 describe('escapeRdfLiteral', () => {
   it('escapes quotes, backslashes, ECHAR controls, remaining C0 controls, and DEL', () => {
     expect(escapeRdfLiteral('q"\\b\bt\tn\nf\fr\rnul\u0000vt\u000Bus\u001Fdel\u007F')).toBe(
       'q\\"\\\\b\\bt\\tn\\nf\\fr\\rnul\\u0000vt\\u000Bus\\u001Fdel\\u007F',
     );
+  });
+
+  it('escapes each code unit on its own, whatever stands next to it', () => {
+    const units = [
+      ...Array.from({ length: 128 }, (_, code) => String.fromCharCode(code)),
+      '\u0080', 'é', '\u2028', '\uD83D', '\uDE00', '\uFFFF',
+    ];
+    for (const first of units) {
+      const texts = units.flatMap((second) => [first + second, `${first}plain text${second}`, `a run of text${first}${second}and more`]);
+      expect(texts.map(escapeRdfLiteral)).toEqual(texts.map((text) => (
+        Array.from({ length: text.length }, (_, index) => escapedCodeUnit(text[index])).join('')
+      )));
+    }
+  });
+
+  it('returns text without anything to escape as it is', () => {
+    for (const text of ['', 'plain', 'café 😀', 'lone \uD83D and \uDE00', '\u0080\u2028']) {
+      expect(escapeRdfLiteral(text)).toBe(text);
+    }
+  });
+
+  it('holds text with many escapes in about the heap its characters take', () => {
+    const collect = garbageCollector();
+    const text = Array.from({ length: 1_000 }, (_, line) => `line ${line % 10}`).join('\n');
+    const held: string[] = [];
+    collect();
+    const before = process.memoryUsage().heapUsed;
+    for (let index = 0; index < 500; index += 1) held.push(escapeRdfLiteral(text));
+    collect();
+    const heldBytes = process.memoryUsage().heapUsed - before;
+    const characters = held.reduce((sum, escaped) => sum + escaped.length, 0);
+    // One flat string takes one byte a character here, and a string of one piece per escape more than six.
+    expect(heldBytes / characters).toBeLessThan(2);
   });
 
   it('owns the complete dependency-free RDF object normalization boundary', () => {
@@ -131,6 +183,19 @@ describe('RDF literal term codec', () => {
       .toEqual({ kind: 'language', value: 'a\tb', language: 'en' });
     expect(parseRdfLiteralTerm('"a\tb"^^<urn:test:datatype>'))
       .toEqual({ kind: 'typed', value: 'a\tb', datatype: 'urn:test:datatype' });
+  });
+
+  it('canonicalizes raw wire controls for plain, language, and typed literals', () => {
+    const value = 'a\u0001b\u007F';
+    for (const [input, expected] of [
+      [`"${value}"`, '"a\\u0001b\\u007F"'],
+      [`"${value}"@en`, '"a\\u0001b\\u007F"@en'],
+      [`"${value}"^^<urn:test:type>`, '"a\\u0001b\\u007F"^^<urn:test:type>'],
+    ]) {
+      expect(formatCanonicalRdfLiteralTerm(parseSparqlTsvLiteralTerm(input)!)).toBe(expected);
+    }
+    const ordinary = '"already canonical"';
+    expect(parseSparqlTsvLiteralTerm(ordinary)).toEqual({ kind: 'plain', value: 'already canonical' });
   });
 
   it('rejects non-literal and malformed literal terms', () => {

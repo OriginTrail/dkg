@@ -1,3 +1,4 @@
+import { confirmedCatalogPendingFixture } from './_helpers/confirmed-catalog-response-fixture.js';
 import * as configModule from '../src/config.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { existsSync } from 'node:fs';
@@ -288,12 +289,32 @@ describe('ApiClient', () => {
       expect(existsSync(join(tempDir, 'daemon.pid'))).toBe(false);
     });
 
+    it('connects with explicit home, credentials and port selection without mutating the environment', async () => {
+      process.env.DKG_HOME = '/unused-home'; process.env.DKG_API_PORT = '7777'; process.env.DKG_AUTH_TOKEN = 'environment-token';
+      const before = { ...process.env };
+      await writeFile(join(tempDir, 'config.json'), JSON.stringify({ name: 'explicit-node', apiHost: '192.0.2.30', apiPort: 9200 }));
+      await writeFile(join(tempDir, 'api.port'), '9317\n');
+      await writeFile(join(tempDir, 'auth.token'), 'home-token\n');
+      const { fetch, calls } = createTrackingFetch({ ok: true, status: 200, body: { state: 'succeeded' } });
+      globalThis.fetch = fetch;
+      const connected = await ApiClient.connect({ connection: { home: tempDir, token: 'explicit-token', port: 'home' } });
+      await connected.knowledgeAssetShareJob({ url: '/api/knowledge-assets/swm/share-jobs/job%201' });
+      expect(calls[0].url).toBe('http://192.0.2.30:9317/api/knowledge-assets/swm/share-jobs/job%201');
+      expect((calls[0].opts.headers as Record<string, string>).Authorization).toBe('Bearer explicit-token');
+      const direct = await ApiClient.connect({ connection: { home: tempDir, token: '', port: 7778 } });
+      await direct.knowledgeAssetShareJob('job-2');
+      expect(calls[1].url).toBe('http://127.0.0.1:7778/api/knowledge-assets/swm/share-jobs/job-2');
+      expect((calls[1].opts.headers as Record<string, string>).Authorization).toBe('Bearer home-token');
+      await expect(connected.knowledgeAssetShareJob({ url: 'https://other.example/job-3' })).rejects.toThrow('Invalid share recovery job URL');
+      expect(process.env).toEqual(before);
+    });
+
     it('connect() respects configured apiHost when using the persisted API port', async () => {
       process.env.DKG_HOME = tempDir;
       delete process.env.DKG_API_PORT;
       await writeFile(
         join(tempDir, 'config.json'),
-        JSON.stringify({ name: 'remote-bound', apiHost: '100.65.228.120', apiPort: 9200 }),
+        JSON.stringify({ name: 'remote-bound', apiHost: '192.0.2.30', apiPort: 9200 }),
       );
       await writeFile(join(tempDir, 'api.port'), '9317\n', 'utf8');
       await writeFile(join(tempDir, 'auth.token'), 'local-token\n', 'utf8');
@@ -306,7 +327,7 @@ describe('ApiClient', () => {
 
       expect(result).toEqual(body);
       expect(calls).toHaveLength(1);
-      expect(calls[0].url).toBe('http://100.65.228.120:9317/api/status');
+      expect(calls[0].url).toBe('http://192.0.2.30:9317/api/status');
     });
 
     it.each([
@@ -357,7 +378,7 @@ describe('ApiClient', () => {
       delete process.env.DKG_API_PORT;
       await writeFile(
         join(tempDir, 'config.json'),
-        JSON.stringify({ name: 'remote-bound', apiHost: '100.65.228.120', apiPort: 9317 }),
+        JSON.stringify({ name: 'remote-bound', apiHost: '192.0.2.30', apiPort: 9317 }),
       );
       await writeFile(join(tempDir, 'auth.token'), 'local-token\n', 'utf8');
       const body = { name: 'remote-bound', peerId: 'peer1', uptimeMs: 1000, connectedPeers: 2, relayConnected: true, multiaddrs: [] };
@@ -369,7 +390,7 @@ describe('ApiClient', () => {
 
       expect(result).toEqual(body);
       expect(calls).toHaveLength(1);
-      expect(calls[0].url).toBe('http://100.65.228.120:9317/api/status');
+      expect(calls[0].url).toBe('http://192.0.2.30:9317/api/status');
     });
 
     it('connect() can use a yaml-only selected home config for status when control-plane files are missing', async () => {
@@ -777,12 +798,27 @@ describe('ApiClient', () => {
       globalThis.fetch = fetch;
       await client.query('SELECT * { ?s ?p ?o }', 'my-contextGraph', {
         includeContextGraphPartitions: true,
+        includeSharedMemoryMeta: true,
       });
 
       const body = JSON.parse(calls[0].opts.body as string);
       expect(body.sparql).toBe('SELECT * { ?s ?p ?o }');
       expect(body.contextGraphId).toBe('my-contextGraph');
       expect(body.includeContextGraphPartitions).toBe(true);
+      expect(body.includeSharedMemoryMeta).toBe(true);
+    });
+
+    it('query() sends the view and semantics, and returns the semantics the daemon states', async () => {
+      const { fetch, calls } = createTrackingFetch({ ok: true, status: 200,
+        body: { result: { type: 'bindings', bindings: [] }, semantics: 'merged' } });
+      globalThis.fetch = fetch;
+      const response = await client.query('SELECT ?s WHERE { ?s ?p ?o }', 'my-contextGraph', {
+        view: 'verifiable-memory', semantics: 'merged',
+      });
+
+      const body = JSON.parse(calls[0].opts.body as string);
+      expect(body).toMatchObject({ contextGraphId: 'my-contextGraph', view: 'verifiable-memory', semantics: 'merged' });
+      expect(response.semantics).toBe('merged');
     });
 
     // LU-2 (SPEC_CG_MEMORY_MODEL): the legacy participantIdentityIds /
@@ -1098,6 +1134,24 @@ describe('ApiClient', () => {
       expect(calls[0].url).toBe(`http://127.0.0.1:${PORT}/api/operational-wallets`);
       expect(calls[0].opts.method).toBe('POST');
       expect(JSON.parse(calls[0].opts.body as string)).toEqual({ address: '0x' + '1'.repeat(40) });
+    });
+
+    it('requestJoin() POSTs the signed request, with reRequest only when asked for (#3421)', async () => {
+      const body = { ok: true, status: 'approved', joinState: 'approved-metadata-pending', delivered: 0 };
+      const { fetch, calls } = createTrackingFetch({ ok: true, status: 200, body });
+      globalThis.fetch = fetch;
+      const delegation = { agentAddress: '0x' + '3'.repeat(40) };
+      await expect(client.requestJoin('owner/graph', delegation, '12D3KooWCurator')).resolves.toEqual(body);
+      await client.requestJoin('owner/graph', delegation, '12D3KooWCurator', 'joiner', { reRequest: true });
+      expect(calls[0].url).toBe(`http://127.0.0.1:${PORT}/api/context-graph/owner%2Fgraph/request-join`);
+      expect(calls[0].opts.method).toBe('POST');
+      expect(JSON.parse(calls[0].opts.body as string)).toEqual({ delegation, curatorPeerId: '12D3KooWCurator' });
+      expect(JSON.parse(calls[1].opts.body as string)).toEqual({
+        delegation,
+        curatorPeerId: '12D3KooWCurator',
+        agentName: 'joiner',
+        reRequest: true,
+      });
     });
 
     it('removeOperationalWallet() DELETEs the address route', async () => {
@@ -1626,6 +1680,18 @@ describe('ApiClient — GitHub-shaped knowledge-assets SDK (OT-RFC-43 §10.5)', 
     expect(JSON.parse(calls[0].opts.body as string)).toEqual({ contextGraphId: 'cg' });
   });
 
+  it.each(['publishAssertion', 'publishFromFinalizedAssertion'] as const)('%s retains the complete pending recovery response without republishing', async helper => {
+    const pending = confirmedCatalogPendingFixture();
+    const calls = track({ ...pending, assertionUri: pending.recovery.assertionUri });
+    const result = helper === 'publishAssertion'
+      ? await client.publishAssertion('cg', 'asset', [])
+      : await client.publishFromFinalizedAssertion('cg', 'asset');
+    expect(result).toEqual({ ...pending, assertionUri: pending.recovery.assertionUri });
+    expect(result.catalogObligationPending).toBe(true);
+    expect(calls).toHaveLength(helper === 'publishAssertion' ? 2 : 1);
+    expect(calls.filter(call => call.url.endsWith('/vm/publish'))).toHaveLength(1);
+  });
+
   it('publishAssertion runs the create → per-KA /vm/publish two-call sequence', async () => {
     const calls = track({ kaId: '1', status: 'confirmed', kas: [], assertionUri: 'urn:a' });
     await client.publishAssertion(
@@ -1651,6 +1717,22 @@ describe('ApiClient — GitHub-shaped knowledge-assets SDK (OT-RFC-43 §10.5)', 
       clearSharedMemoryAfter: false,
       pricingPolicy: 'full-content',
     });
+  });
+
+  it.each(['publishAssertion', 'publishFromFinalizedAssertion'] as const)('%s says that the clear it asked for failed', async helper => {
+    // Only the answer of vm/publish can say so, not that of the create before it.
+    const publish = (clearFailure: object) => {
+      const answer = (body: object) => createTrackingFetch({ ok: true, status: 200, body }).fetch;
+      const created = answer({ assertionUri: 'urn:a', status: 'swm-shared' });
+      const published = answer({ kaId: '1', status: 'confirmed', kas: [], ...clearFailure });
+      globalThis.fetch = (url, init) => (String(url).endsWith('/vm/publish') ? published : created)(url, init);
+      return helper === 'publishAssertion'
+        ? client.publishAssertion('cg', 'asset', [], { clearAfter: true })
+        : client.publishFromFinalizedAssertion('cg', 'asset', { clearAfter: true });
+    };
+    expect(await publish({ sharedMemoryClearError: 'store offline' }))
+      .toMatchObject({ status: 'confirmed', sharedMemoryClearError: 'store offline' });
+    expect(await publish({})).not.toHaveProperty('sharedMemoryClearError');
   });
 });
 
@@ -1713,6 +1795,29 @@ describe('ApiClient per-route timeout classes', () => {
     expect(err).toBeInstanceOf(DaemonOutcomeUnknownError);
     expect(err).toMatchObject({ code: 'OUTCOME_UNKNOWN', method: 'POST', path: '/api/knowledge-assets/asset/vm/publish' });
     expect((err as Error).message).toContain('dkg ka history asset --context-graph-id cg --sub-graph-name sg');
+  });
+
+  // #3574: an async admission that gets no answer may still have stored a job, so it is outcome unknown too, and the
+  // hint names the job list rather than a re-run.
+  it.each([
+    ['share', (client: ApiClient) => client.knowledgeAssetShareAsync('cg', 'asset'),
+      '/api/knowledge-assets/asset/swm/share-async', 'dkg ka share-jobs --context-graph-id cg'],
+    ['publish', (client: ApiClient) => client.knowledgeAssetPublishAsync('cg', 'asset'),
+      '/api/knowledge-assets/asset/vm/publish-async', 'dkg publisher jobs --context-graph cg'],
+  ] as const)('an async %s admission past its deadline reports outcome unknown, pointing at the job list', async (kind, send, path, jobList) => {
+    slowDaemon(400);
+    const err = await send(timed(100)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DaemonOutcomeUnknownError);
+    expect(err).toMatchObject({ code: 'OUTCOME_UNKNOWN', method: 'POST', path });
+    expect((err as Error).message).toContain(`A ${kind} job for "asset" may exist: look for it with \`${jobList}\` before retrying.`);
+  });
+
+  it('names the stored context graph ID in the job-list hint when the request used its URI', async () => {
+    // The share-job list compares its filter as given, and jobs are stored under the bare ID.
+    slowDaemon(400);
+    const err = await timed(100).knowledgeAssetShareAsync('did:dkg:context-graph:research', 'asset').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DaemonOutcomeUnknownError);
+    expect((err as Error).message).toContain('`dkg ka share-jobs --context-graph-id research`');
   });
 
   it('other writes past the long deadline keep the plain timeout error', async () => {
@@ -1814,6 +1919,11 @@ describe('ApiClient per-route timeout classes', () => {
       vi.stubEnv('DKG_API_LONG_TIMEOUT_MS', '');
       await readAll(new ApiClient(PORT, 'test-token'));
       expect(deadlines).toEqual([60_000, 60_000, 60_000, 30_000, 30_000, 240_000]);
+    });
+
+    it('bounds a share-job read by the remaining polling budget', async () => {
+      await new ApiClient(PORT, 'test-token').knowledgeAssetShareJob('job-1', { timeoutMs: 125 });
+      expect(deadlines).toEqual([125]);
     });
 
     it('takes the deadlines from the environment unless explicit options win', async () => {

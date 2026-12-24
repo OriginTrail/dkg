@@ -1,16 +1,23 @@
 /** Agent-owned admission and scheduling for chain-driven VM reconciliation. */
+import { DeferredVmSweeps, type SweepSlice } from './internal/vm-reconcile-deferred-sweeps.js';
+import { VmReconcilePauses } from './internal/vm-reconcile-pauses.js';
 
 import {
   VmReconcileLocalAdmissionWait,
   type LocalAdmissionWaitOptions,
 } from './internal/vm-reconcile-local-admission-wait.js';
+import {
+  VmReconcileAbsentTargetBackoff,
+  type VmReconcileAbsentTargetBackoffOptions,
+} from './internal/vm-reconcile-absent-target-backoff.js';
 import { VmReconcileLocalRpcRefusalWindow } from './internal/vm-reconcile-local-rpc-refusal.js';
 import type { VmReconcileSweepAdmission } from './internal/vm-reconcile-sweep-admission.js';
 import { VmReconcileSweepPlanner } from './internal/vm-reconcile-sweep.js';
 import {
+  ContextGraphNameAbsentError,
   VmReconcileQueueClosedError,
   VmReconcileQueueFullError,
-  type VmReconcileSource,
+  type VmReconcileSource, type ContextGraphReconcileResult,
 } from './vm-reconcile-service.js';
 
 /**
@@ -56,6 +63,8 @@ type VmReconcileAdmission<T> =
   | { kind: 'full' | 'closed' };
 
 export interface VmReconcileDispatcherOptions {
+  /** Internal foreground owner; queued work is retained within the existing bounds. */
+  pauses?: VmReconcilePauses;
   concurrency?: number;
   maxPending?: number;
   maxForegroundBurst?: number;
@@ -64,6 +73,8 @@ export interface VmReconcileDispatcherOptions {
 export interface VmReconcileSchedulingOptions extends VmReconcileDispatcherOptions {
   discoveryBatchSize?: number;
   periodicBoundBatchSize?: number;
+  /** How long the sweep's unbound lane leaves a graph the chain does not hold. */
+  absentTargetBackoff?: VmReconcileAbsentTargetBackoffOptions;
 }
 
 function vmReconcileSourceRank(source: VmReconcileSource): number {
@@ -81,6 +92,8 @@ function vmReconcileSourceRank(source: VmReconcileSource): number {
  * looking active to one scheduler while it is only queued in another.
  */
 export class VmReconcileDispatcher<T> {
+  private readonly pauses: VmReconcilePauses;
+  private readonly stopWatchingPauses: () => void;
   private active = 0;
   private queued = 0;
   private sequence = 0;
@@ -120,12 +133,18 @@ export class VmReconcileDispatcher<T> {
     this.maxPending = maxPending;
     this.maxForegroundBurst = maxForegroundBurst;
     this.timerBoundOutstandingLimit = 2 * concurrency;
+    this.pauses = options.pauses ?? new VmReconcilePauses();
+    this.stopWatchingPauses = this.pauses.onResume(() => {
+      this.drain();
+      // A sweep can be waiting for admission with no queued work: a paused
+      // graph cannot use the immediate-run exception to the reserved slot.
+      this.resolvePeriodicStateWaiters();
+    });
   }
 
   /** Enqueue a low-latency chain-event nudge; suppressed until a sweep after failure. */
   triggerLive(key: string): void {
-    if (this.states.get(key)?.hold === 'live-blocked') return;
-    void this.dispatch(key, 'live').catch(() => undefined);
+    void this.tryDispatchLive(key);
   }
 
   /**
@@ -262,6 +281,7 @@ export class VmReconcileDispatcher<T> {
   close(): Promise<void> {
     if (!this.closed) {
       this.closed = true;
+      this.stopWatchingPauses();
       const error = new VmReconcileQueueClosedError();
       for (const work of this.pending.splice(0)) {
         const state = this.states.get(work.key);
@@ -364,7 +384,7 @@ export class VmReconcileDispatcher<T> {
     source: VmReconcileSource,
     placement: 'pending' | 'trailing',
   ): VmReconcileDispatchWork<T> | undefined {
-    const immediatelyRunnable = placement === 'pending' && this.active < this.concurrency;
+    const immediatelyRunnable = placement === 'pending' && this.active < this.concurrency && !this.pauses.isPaused(key);
     const periodicTurn = this.foregroundBurst >= this.maxForegroundBurst;
     const reservePendingSlot = source === 'periodic'
       ? !periodicTurn
@@ -409,9 +429,10 @@ export class VmReconcileDispatcher<T> {
 
   private takeNext(): VmReconcileDispatchWork<T> | undefined {
     if (this.pending.length === 0) return undefined;
-    let index = 0;
+    let index = this.pending.findIndex(work => !this.pauses.isPaused(work.key));
+    if (index < 0) return undefined;
     if (this.foregroundBurst >= this.maxForegroundBurst) {
-      const backgroundIndex = this.pending.findIndex((work) => work.source === 'periodic');
+      const backgroundIndex = this.pending.findIndex((work) => work.source === 'periodic' && !this.pauses.isPaused(work.key));
       if (backgroundIndex >= 0) index = backgroundIndex;
     }
     const [work] = this.pending.splice(index, 1);
@@ -444,6 +465,7 @@ export class VmReconcileDispatcher<T> {
       if (!work) return;
       const state = this.stateFor(work.key);
       state.active = work;
+      this.pauses.started(work.key);
       if (work.periodicRequested) state.hold = 'ready';
       const releaseGeneration = state.releaseGeneration;
       this.active += 1;
@@ -475,6 +497,7 @@ export class VmReconcileDispatcher<T> {
         .finally(() => {
           this.active -= 1;
           state.active = undefined;
+          this.pauses.finished(work.key);
           const trailing = state.trailing;
           state.trailing = undefined;
           if (
@@ -522,7 +545,7 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
     }));
   }
 
-  /** The runtime's nudge for a graph that waited for sync admission. */
+  /** The runtime's nudge for a caller that must know whether it was taken. */
   nudgeLive(key: string): Promise<T> | undefined {
     return this.tryDispatchLive(key);
   }
@@ -543,6 +566,8 @@ export class VmReconcileSchedulingRuntime<T> {
   private readonly sweepAdmission: VmReconcileSweepAdmission<T>;
   private readonly localAdmissionWait: VmReconcileLocalAdmissionWait;
   private readonly localRpcRefusals: VmReconcileLocalRpcRefusalWindow;
+  private readonly deferredSweeps = new DeferredVmSweeps();
+  private readonly absentTargets: VmReconcileAbsentTargetBackoff;
 
   constructor(
     run: (key: string, source: VmReconcileSource) => Promise<T>,
@@ -552,12 +577,18 @@ export class VmReconcileSchedulingRuntime<T> {
     let sweepAdmission!: VmReconcileSweepAdmission<T>;
     this.dispatcher = new VmReconcileRuntimeDispatcher(
       async (key, source) => {
+        if (source !== 'periodic') this.deferredSweeps.clear(key);
         const pass = this.localAdmissionWait.passStarted(key);
         let succeeded = false;
         try {
           const result = await run(key, source);
           succeeded = true;
+          this.absentTargets.clear(key);
           return result;
+        } catch (error) {
+          this.deferredSweeps.clear(key);
+          if (error instanceof ContextGraphNameAbsentError) this.absentTargets.noteAbsent(key);
+          throw error;
         } finally {
           this.localRpcRefusals.passEnded(key, succeeded);
           this.localAdmissionWait.passEnded(pass);
@@ -585,6 +616,7 @@ export class VmReconcileSchedulingRuntime<T> {
       maxWaiters: options.maxPending ?? 256,
     });
     this.localRpcRefusals = new VmReconcileLocalRpcRefusalWindow(options.maxPending ?? 256);
+    this.absentTargets = new VmReconcileAbsentTargetBackoff(options.absentTargetBackoff);
     this.planner = new VmReconcileSweepPlanner({
       discoveryBatchSize: options.discoveryBatchSize ?? 8,
       periodicBoundBatchSize: options.periodicBoundBatchSize ?? 8,
@@ -592,7 +624,13 @@ export class VmReconcileSchedulingRuntime<T> {
     this.sweepAdmission = sweepAdmission;
   }
 
-  triggerLive(key: string): void { this.dispatcher.triggerLive(key); }
+  /**
+   * Ask for a live pass. True when the nudge queued or joined one; false when
+   * the graph waits for the sweep after a failed pass, or the queue is full or
+   * closed.
+   */
+  triggerLive(key: string): boolean { return this.dispatcher.nudgeLive(key) !== undefined; }
+
   /**
    * Local sync pressure earns a bounded retry, rather than peer backoff: the
    * graph waits in arrival order and is nudged once the node's sync admission
@@ -670,7 +708,12 @@ export class VmReconcileSchedulingRuntime<T> {
   ): 'parked' | 'again' | undefined {
     return this.deferForLocalRpcRefusal(key, options);
   }
-  releaseLiveHold(key: string): void { this.dispatcher.releaseLiveHold(key); }
+  /** Fresh evidence for the graph, such as a new binding: no earlier failure holds it back. */
+  releaseLiveHold(key: string): void {
+    this.absentTargets.clear(key);
+    this.deferredSweeps.clear(key);
+    this.dispatcher.releaseLiveHold(key);
+  }
   triggerPeriodic(key: string): void { this.dispatcher.triggerPeriodic(key); }
   tryTriggerPeriodic(key: string): boolean { return this.dispatcher.tryTriggerPeriodic(key); }
   triggerManual(key: string): Promise<T> { return this.dispatcher.triggerManual(key); }
@@ -686,14 +729,19 @@ export class VmReconcileSchedulingRuntime<T> {
   }
   waitForIdle(key?: string): Promise<void> { return this.dispatcher.waitForIdle(key); }
 
+  /** Report completed subscription work without exposing timer eligibility to the host. */
+  recordSweepOutcome(pass: ContextGraphReconcileResult, slice: SweepSlice, metRpcRefusal: boolean): void {
+    this.deferredSweeps.observe(pass, slice, metRpcRefusal);
+  }
+
   scheduleSweep(
     boundKeys: readonly string[],
     unboundKeys: readonly string[],
     isCurrent: () => boolean,
   ): void {
     this.planner.admit(
-      boundKeys,
-      unboundKeys,
+      this.deferredSweeps.due(boundKeys),
+      this.absentTargets.due(unboundKeys),
       {
         tryAdmit: key => isCurrent() ? this.sweepAdmission.tryAdmit(key) : undefined,
         tryAdmitBoundTimer: key => isCurrent()
@@ -710,7 +758,7 @@ export class VmReconcileSchedulingRuntime<T> {
   ): Promise<void> {
     return this.planner.complete(
       boundKeys,
-      unboundKeys,
+      this.absentTargets.due(unboundKeys),
       this.sweepAdmission,
       isCurrent,
       signal,

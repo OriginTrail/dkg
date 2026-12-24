@@ -29,10 +29,10 @@ function uint256ToBytes(value: bigint): Uint8Array {
 }
 
 /**
- * LEGACY 2-field / 6-field ACK digest used by the **verify-proposal** flow
- * (`verify-proposal-handler.ts`, `verify-collector.ts`). NOT used by the
- * V10 publish path — see `computePublishACKDigest` below for the
- * H5-prefixed 8-field layout that matches `KnowledgeAssetsV10.sol:362-373`.
+ * LEGACY 2-field / 6-field ACK digest, which the **verify-proposal** flow
+ * used before `computeVerifyApprovalDigest`. NOT used by the V10 publish
+ * path — see `computePublishACKDigest` below for the H5-prefixed 8-field
+ * layout that matches `KnowledgeAssetsV10.sol:362-373`.
  *
  * This function has two shapes kept for backward compatibility:
  *   - 2-field: `keccak256(abi.encodePacked(contextGraphId, merkleRoot))`
@@ -81,6 +81,56 @@ export function computeACKDigest(
   const packed = new Uint8Array(64);
   packed.set(uint256ToBytes(contextGraphId), 0);
   packed.set(merkleRoot, 32);
+  return keccak256(packed);
+}
+
+/**
+ * The first packed member of the verify-approval digest:
+ * `keccak256("dkg:verify-approval:v1")`. A new layout gets a new tag. A
+ * function rather than a module constant, so a bundle that does not use the
+ * digest does not compute it at load.
+ */
+function verifyApprovalDigestTag(): Uint8Array {
+  return keccak256(new TextEncoder().encode('dkg:verify-approval:v1'));
+}
+
+/**
+ * The digest a VERIFY approver signs (EIP-191) and the proposer's
+ * `VerifyCollector` checks:
+ *
+ *     keccak256(abi.encodePacked(VERIFY_APPROVAL_DIGEST_TAG, chainId,
+ *       contractAddress, contextGraphId, batchId, merkleRoot))
+ *
+ * The tag, the chain and the deployment's `KnowledgeAssetsLifecycle`
+ * address bind an approval to this purpose and network, and the context
+ * graph and batch bind it to the batch it approves. Its 180-byte preimage
+ * shares no layout with an ACK digest. No contract checks these signatures;
+ * they count toward the proposer's quorum only.
+ *
+ * @param chainId - The EVM chain id
+ * @param contractAddress - The deployment's KnowledgeAssetsLifecycle address
+ * @param contextGraphId - The on-chain uint256 context graph id
+ * @param batchId - The batch being verified
+ * @param merkleRoot - The batch's 32-byte merkle root
+ */
+export function computeVerifyApprovalDigest(
+  chainId: bigint,
+  contractAddress: string,
+  contextGraphId: bigint,
+  batchId: bigint,
+  merkleRoot: Uint8Array,
+): Uint8Array {
+  if (merkleRoot.length !== 32) {
+    throw new Error(`merkleRoot must be 32 bytes, got ${merkleRoot.length}`);
+  }
+  const packed = new Uint8Array(180);
+  let offset = 0;
+  packed.set(verifyApprovalDigestTag(), offset); offset += 32;
+  packed.set(uint256ToBytes(chainId), offset); offset += 32;
+  packed.set(addressToBytes(contractAddress), offset); offset += 20;
+  packed.set(uint256ToBytes(contextGraphId), offset); offset += 32;
+  packed.set(uint256ToBytes(batchId), offset); offset += 32;
+  packed.set(merkleRoot, offset);
   return keccak256(packed);
 }
 
@@ -137,22 +187,21 @@ function uint72ToBytes(value: bigint): Uint8Array {
 
 /**
  * Strict-positive `tokenAmount` floor applied at every off-chain boundary
- * that hashes or sends a V10 publish/update payload.
+ * that hashes or sends a V10 publish payload.
  *
  * KAV10 10.1.1 added a `tokenAmount > 0` check inside `_validateTokenAmount`,
- * so `0n` is now an unconditional contract revert. Pre-10.1.1, the contract
+ * so a `0n` publish is now an unconditional contract revert. Pre-10.1.1, the contract
  * silently rounded a 0-cost publish up to 1 wei-TRAC inside the direct-spend
  * branch (`transferFrom(..., 1n)`); free-publish flows on devnets where
  * `ask == 0` relied on that round-up. To keep those flows working without
  * loosening the 10.1.1 hardening, the off-chain stack floors `tokenAmount`
  * to `1n` at two boundaries:
  *
- *   1. Here, inside the canonical ACK-digest helpers, so every signer hashes
- *      the same value the chain will later see in `_executePublishCore` /
- *      `_executeUpdateCore`. Without the floor, an ACK signed over a `0n`
- *      digest would be unverifiable against the on-chain payload (which
+ *   1. Here, inside the canonical publish ACK-digest helper, so every signer
+ *      hashes the value the chain sees in `_executePublishCore`. Without the
+ *      floor, an ACK signed over `0n` would not verify against the payload (which
  *      now carries `1n`).
- *   2. Inside `evm-adapter.ts` at the publish/update struct construction
+ *   2. Inside `evm-adapter.ts` at the publish struct construction
  *      site, so the on-chain `_validateTokenAmount` floor is never tripped
  *      by an integrator who somehow bypasses the digest helpers.
  *
@@ -309,15 +358,8 @@ export function computeUpdateACKDigest(
     throw new Error(`newCatalogRoot must be 32 bytes, got ${newCatalogRoot.length}`);
   }
   const addrBytes = addressToBytes(kav10Address);
-  // KAV10 10.1.1 — kept in lockstep with the adapter's update struct so the
-  // signed digest matches the on-chain `newTokenAmount`. NOTE: this floor is
-  // redundant for any KC that can exist on a V10 chain — the publish-time
-  // floor + on-chain `_validateTokenAmount` guarantee `currentTokenAmount
-  // >= 1`, and metadata-only updates skip `_validateTokenAmount` entirely.
-  // It only changes a legacy `tokenAmount == 0` KC (which a fresh V10 chain
-  // cannot produce). Removing it is tracked as a post-testnet follow-up
-  // (#781; issue #803); see the matching note in evm-adapter.ts.
-  const flooredNewTokenAmount = floorPublishTokenAmount(newTokenAmount);
+  // Updates sign the exact cumulative amount, including zero for a legacy
+  // zero-cost asset. Only publish establishes the strict-positive invariant.
 
   // keccak256(abi.encodePacked(burnTokenIds)) — empty uint256[] encodes to
   // zero bytes, so keccak256("") matches Solidity (verified vs ethers).
@@ -338,7 +380,7 @@ export function computeUpdateACKDigest(
   packed.set(uint256ToBytes(preUpdateMerkleRootCount), offset); offset += 32;
   packed.set(newMerkleRoot, offset); offset += 32;
   packed.set(uint256ToBytes(newByteSize), offset); offset += 32;
-  packed.set(uint256ToBytes(flooredNewTokenAmount), offset); offset += 32;
+  packed.set(uint256ToBytes(newTokenAmount), offset); offset += 32;
   packed.set(uint256ToBytes(mintAmount), offset); offset += 32;
   packed.set(burnHash, offset); offset += 32;
   packed.set(uint256ToBytes(newMerkleLeafCount), offset); offset += 32;

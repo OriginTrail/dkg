@@ -302,7 +302,10 @@ Restart the daemon and inspect `GET /api/status`:
 The public compatibility block lists public targets only. Private provider
 identities stay out of status. The `rfc64Catalog.privateRecovery` array gives
 local aggregate counts, the effective mode, whether VM is required, and safe
-completion reasons. `rfc64Catalog.rollout` exposes `defaultMode`, the per-CG
+completion reasons. In each entry, `failingTargetCount` is the number of targets
+whose last check ended with an error, whatever their outcome, so it also shows
+an applied target whose provider is gone.
+`rfc64Catalog.rollout` exposes `defaultMode`, the per-CG
 mode map, and the kill-switch state. Its `configuration` block repeats the
 privacy-safe effective default and counts overrides without revealing private
 graph identifiers. On edges,
@@ -448,6 +451,13 @@ be empty; gate that lane by exact SWM asset/byte coverage before and after
 receiver restart, plus exact chain-derived VM coverage. In either mode, test
 provider loss/failover explicitly.
 
+An applied target stays `applied` when a later check fails, for example because
+its provider can't be reached. `lastError` then says why and `updatedAtMs` when,
+until a check works again. The head, version and row count stay those of the last
+check that worked. A newer head that the node applied since then, for example
+after an announcement, shows once a check works again. `privateRecovery` counts
+such a target as `applied`, and `failingTargetCount` includes it.
+
 ## Current boundary
 
 This release enables release-native RFC-64 responsibilities from ordinary DKG
@@ -456,3 +466,137 @@ controlled recovery. Authority remains fail-closed: registered graphs use
 finalized chain state, private graphs require verified current membership, and
 only an operator assertion may mark a provider graph-complete. Broad automatic
 provider trust is not inferred from peer discovery.
+
+## Ordinary share observation recovery
+
+On a persistent node, a new local ordinary share records its exact author, seal digest,
+asset coordinate and immutable share operation before its SWM commit. This reuses the
+node-owned `owed-share-inventory-v1` queue with version-2 records (at most 4 KiB each).
+An immutable promote envelope alone cannot represent an unfinished observation: it
+has no acknowledgement state. Existing bound jobs keep their queue ownership and
+version-1 post-commit markers. Retained ordinary shares wake that durable owner after
+commit, including when pointer stamping fails; they do not also start a detached
+observer. Ephemeral nodes retain process-local observation only.
+
+At startup and during bounded background retries, the owner rechecks the exact shared
+workspace head and seal, current signing authority, selected catalog lane, authority
+generation and VM confirmation. An inactive lane retains work for later settlement.
+Reopening WM does not invalidate the previous shared head. A strictly newer head or a
+confirmed public asset excludes the old row; policy exclusion removes its marker.
+A precommit intent with no matching committed head waits for the existing share
+operation to finish; this observer cannot replay a promotion or submit a transaction.
+A discarded or replaced uncommitted intent is retired. Corrupt evidence, permanent
+signer failure and storage errors retain the marker and log bounded-backoff failures
+for inspection. Shutdown drains the running attempt before persistence is closed.
+
+An acknowledged inventory row plus accepted projection scheduling removes the marker.
+If the process stops after the inventory commit but before removal, restart observes
+the existing row and schedules projection without another inventory mutation. Remote
+captures and deliberately legacy/catalog-disabled shares do not create local signing
+obligations. Previously completed shares without a marker are not backfilled by
+scanning stored seals or remote metadata. This cutover applies to new local ordinary
+shares; an existing promote job can acquire ownership when replayed by its own worker.
+Older binaries preserve but cannot consume version-2 files: drain them with this
+version before downgrade. Pending or unreadable files must not be deleted merely
+because they are old; completed and deliberately excluded files are garbage-collected
+by acknowledgement. No chain publication is performed by this recovery owner.
+
+## Confirmed publication obligations
+
+For catalog-enabled root graphs, a confirmed publication records a version-2
+placement obligation in the existing inventory SQLite database before its
+completion tail returns. The record is independent of the currently resolved
+catalog lane and includes the canonical author seal, its digest and the exact
+assertion identity. It stores seal metadata only; private assertion payloads do
+not enter the repair queue. The encoded record is bounded to 8 KiB.
+
+An unavailable or inactive lane leaves that obligation pending. The supervisor
+resolves current authority when it retries. Private finalized-chain lanes prove
+or place the exact sealed asset; public lanes remove only its matching SWM
+inventory row and request ordinary projection. Catalog-disabled and legacy
+rollout modes do not create new obligations. Retained recovery evidence still
+requires a durable marker even if catalog authoring is later disabled. New queued
+requests retain their admission-time selection; older confirmed root requests
+without selection evidence conservatively retain an obligation during recovery.
+
+If the obligation write fails, publication completion fails. A transaction-bearing
+queued job retains its immutable request and is recovered from the same confirmed
+transaction before it can become terminal; it is not admitted for another send.
+A synchronous caller receives `ConfirmedCatalogObligationErrorV1`. It retains
+the immutable canonical seal, confirmed transaction identity and an owned
+`retryInput` for `observeRfc64ConfirmedVmV1`. That retry performs no transaction
+submission. The caller must retain this evidence for manual recovery; this does
+not provide an automatic synchronous recovery journal.
+
+The new reader accepts existing version-1 records with their original strict
+policy-scope fence. Version-2 records survive restart and later edits that replace
+the active/recovery seal slots. An older binary cannot read version-2 records;
+finish pending obligations with this version before downgrading. Pending age
+remains measured from this process's observation, rather than from a persisted
+creation timestamp.
+
+Catalog-enabled root publication validates the immutable graph ID and assertion
+coordinate before synchronous submission or queue admission/execution. Catalog
+coordinates must be NFC and fit the protocol's 256 UTF-8 byte bound; identities
+are rejected, never normalized or renamed. Catalog-excluded publication retains
+its existing named-asset rules. A previously confirmed incompatible identity
+cannot be retroactively admitted or repaired by changing its name. Such existing
+transactions must retain their original evidence for explicit operator recovery.
+## Capacity limits
+
+These limits apply to the current catalog format. When one is reached, the
+node reports it as described below.
+
+- **Rows of one author catalog: 1,024 per author per graph.** An author's
+  catalog for one graph is one signed bucket of at most 1,024 rows. When a new
+  asset finds its author's catalog full, its placement is refused once with the
+  diagnostic kind `catalog_full`, parked, and attempted again when a row is
+  free. On a public graph the share-time projection refuses an inventory of
+  more than 1,024 rows as a whole, so the catalog keeps its last head.
+  `rfc64Catalog.authorCatalogCapacity` in the node status counts the scopes at
+  the limit (`scopesAtCap`) and the parked placements (`parkedPlacements`).
+  Private placement failure diagnostics retain the `catalog_full` count and
+  failure age while capacity parking owns retries. They add no generic cooldown
+  that could delay placement when a row becomes free.
+  Publishing itself is not refused: the asset is finalized as usual and only
+  its catalog row waits. On a private graph registered on chain, a node that
+  applies the graph's catalogs (see the 818 limit below) refuses an author's
+  head while one of the author's finalized assets has no row in it, so a full
+  catalog stops that author's lane on such nodes (completion reason
+  `no-authorized-provider`).
+- **Authors with a catalog in one graph: 64.** A node tracks the catalog heads
+  of at most 64 authors per graph. Catalog replay, which a node uses to catch
+  up on a graph's catalog heads from its peers, covers at most 64 heads per
+  graph: above that a node does not serve the graph's replay, and a node
+  replaying the graph counts the replay as failed. Keep the number of authors
+  who share into one graph at 64 or fewer.
+- **Assets of one private graph registered on chain: 818, all authors
+  together, for nodes that apply the graph's catalogs.** A node applies author
+  catalogs for a private graph itself when the graph is selected in its
+  `rfc64Catalog` configuration with `accessPolicyAuthority` (see the operator
+  shape above). Before such a node applies an author's catalog head, it checks
+  the head against the graph's whole on-chain inventory, read at one finalized
+  block within a fixed read budget. That budget covers 818 assets. Above it the
+  node refuses the head, does not materialize it, and reports the graph's
+  catalog targets in `rfc64Catalog.privateRecovery` as `known-incomplete` with
+  the completion reason `chain-inventory-limit` (counted per outcome in
+  `outcomeCounts`). A member on the default configuration receives a private
+  graph on the legacy member lane and does not run this check, and the
+  graph's authors are not affected. Keep private on-chain graphs that such
+  nodes verify below this size, or split their content across graphs.
+- **An author's local signed inventory holds up to 100,000 rows and 64 MiB of
+  canonical row data per graph and author lane.** The node stores each row
+  individually and signs a head over the complete ordered set. Inventories up
+  to 8 MiB keep the original v1 head and wire encoding. Above that size, the
+  node signs a local v2 head linked to the previous head. Every share reads and
+  hashes the author's complete set, so it takes longer as the set grows.
+  In a registered private graph, assets never leave the inventory, so instead
+  the node moves it to pages once it would pass 8 MiB. A paged inventory holds
+  up to 1,000,000 rows, and a share reads and writes only the pages on its own
+  path (see [Private share inventories](run-node.md#private-share-inventories)).
+  Catalog objects sent to peers keep their existing limits, including the
+  1,024-row catalog bucket. A v1-only node cannot open the larger local head,
+  so plan downgrades before the first such write. A share job with a mandatory
+  inventory handoff can reach Shared Working Memory before a capacity error
+  (`SWM_INVENTORY_TOO_LARGE`). Keep the original job and verify its handoff
+  before treating it as successfully shared.

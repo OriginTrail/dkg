@@ -28,6 +28,13 @@ export function governorQueueFull(): ChainRpcTransportError {
   return new ChainRpcTransportError('RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'RPC request governor queue wait timed out before the request was sent');
 }
 
+/** Too few RPC endpoints answered the lookup of a graph's name, which runs before anything is signed. */
+export function nameLookupWithoutMajority(): ChainRpcTransportError {
+  return new ChainRpcTransportError(
+    'RPC_ENDPOINT_MAJORITY_UNAVAILABLE', 'resolveContextGraphIdByNameHash: 1 of 3 backends responded, need 2',
+  );
+}
+
 /** A bounded request (estimate / fee / nonce read) that ran out of time. */
 export function boundedRequestTimeout(): ChainRpcTransportError {
   return createRpcTimeoutError('eth_estimateGas timed out after 10000ms');

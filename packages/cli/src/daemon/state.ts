@@ -1,3 +1,4 @@
+import { ContextGraphCatchupCoordinator } from './context-graph-catchup-coordinator.js';
 // Shared module-level mutable state for the split `daemon` modules.
 //
 // The original single-file `daemon.ts` kept a handful of module-level
@@ -33,7 +34,7 @@ export interface LastUpdateCheck {
 
 /**
  * Verbose sync-progress tracing. Opt-in via either env var. Referenced
- * from the catch-up job handler (routes/context-graph.ts) plus the
+ * from the catch-up job (context-graph-catchup-job.ts) plus the
  * daemon bootstrap path, so it lives here next to `daemonState` rather
  * than inside any one module.
  */
@@ -43,6 +44,7 @@ export const DEBUG_SYNC_TRACE =
 export const daemonState: {
   /** Populated in `runDaemonInner` once the DKGAgent is ready. */
   catchupRunner: CatchupRunner | null;
+  backgroundCatchups: ContextGraphCatchupCoordinator;
   /** Set to `true` while a package or git slot update is in flight. */
   isUpdating: boolean;
   /** Most recent "is this daemon up to date?" result; polled by `/status`. */
@@ -98,10 +100,12 @@ export const daemonState: {
   catchupAcceptingJobs: boolean;
   /** OpenClaw bridge health cache. Mutated from both `openclaw.ts`
    *  (read) and `handle-request.ts` (write after each /send round
-   *  trip), so it lives here rather than inside openclaw.ts. */
-  openClawBridgeHealth: { ok: boolean; ts: number } | null;
+   *  trip), so it lives here rather than inside openclaw.ts. A failure
+   *  keeps its reason, for everyone who asks while it is cached. */
+  openClawBridgeHealth: { ok: true; ts: number } | { ok: false; ts: number; error: string } | null;
 } = {
   catchupRunner: null,
+  backgroundCatchups: new ContextGraphCatchupCoordinator(),
   isUpdating: false,
   lastUpdateCheck: {
     upToDate: true,

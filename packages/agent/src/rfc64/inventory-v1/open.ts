@@ -1,16 +1,34 @@
+import { inventoryLeasePath, acquireInventoryLease, releaseInventoryLease, type InventoryV1Lease } from './lease.js';
+import { readIdentity, readPragmaInteger, isFreshIdentity, schemaMatches, isBusySqliteError, isCorruptSqliteError,
+  type DatabaseIdentityV1, type DatabaseSyncV1, type SqliteModuleV1 } from './database-identity.js';
+import { prepareSecureDirectory, createSecureEmptyFile, tightenOwnedFileMode,
+  assertOwnedUnitOwners, applySecurePermissions, rejectOwnedFileSymlinks, rejectOrphanedSqliteSidecars,
+  rejectSymlink, assertOwnedRegularFile, assertOwnedDirectory, assertSameFilesystem, fsyncRegularFile,
+  pathEntryExists, fsyncDirectory, assertTargetJournalModeCoherence, recoveryMarkerPath } from './owned-files.js';
+import { readValidSqliteHeaderIdentity } from './sqlite-header.js';
+// Preserve the published opener subpath while implementations stay internal.
+export { acquireInventoryLease, releaseInventoryLease, type InventoryV1Lease } from './lease.js';
+export { readIdentity, schemaMatches, isBusySqliteError,
+  type DatabaseIdentityV1, type DatabaseSyncV1, type SqliteModuleV1 } from './database-identity.js';
+export { prepareSecureDirectory, assertOwnedUnitOwners, rejectOwnedFileSymlinks,
+  rejectOrphanedSqliteSidecars, assertOwnedRegularFile, fsyncRegularFile, pathEntryExists,
+  recoveryMarkerPath, fsyncDirectory, assertTargetJournalModeCoherence } from './owned-files.js';
+export { readValidSqliteHeaderIdentity, type SqliteHeaderIdentityV1 } from './sqlite-header.js';
+import { INVENTORY_SCHEMA_MIGRATIONS_V1, type InventorySchemaMigrationV1 } from './schema-migrations.js';
+import { finishInventoryV1PreMigrationCopy, keepInventoryV1PreMigrationCopy } from './pre-migration-copy.js';
+import { InventoryV1OpenError } from './open-error.js';
+export { InventoryV1OpenError, type InventoryV1OpenErrorCode } from './open-error.js';
 import type { Rfc64SwmAuthorInventoryOperationsV1 } from './swm-author-inventory-contracts.js';
 import {
   closeSync,
   existsSync,
   fstatSync,
-  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -18,20 +36,13 @@ import {
   basename,
   dirname,
   isAbsolute,
-  join,
   relative,
-  resolve,
   sep,
+  join,
+  resolve,
 } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
 import { TextDecoder } from 'node:util';
-import {
-  applyRfc64OwnerOnlyPermissionsSyncV1,
-  assertRfc64FilesystemOwnerSyncV1,
-  fsyncRfc64DirectorySyncV1,
-  rfc64RegularFileFsyncOpenFlagsV1,
-} from '../secure-filesystem-policy-v1.js';
 import {
   resolveRfc64InventoryDatabasePathV1,
   resolveRfc64PersistenceRootV1,
@@ -44,21 +55,7 @@ import {
   INVENTORY_V1_DDL,
   INVENTORY_V1_DIRECTORY_MODE,
   INVENTORY_V1_FILE_MODE,
-  INVENTORY_V1_LEGACY_USER_OBJECTS,
-  INVENTORY_V1_LEGACY_USER_VERSION,
-  INVENTORY_V1_MIGRATE_V1_TO_V2_SQL,
-  INVENTORY_V1_MIGRATE_V2_TO_V3_SQL,
-  INVENTORY_V1_MIGRATE_V3_TO_V4_SQL,
-  INVENTORY_V1_MIGRATE_V4_TO_V5_SQL,
-  INVENTORY_V1_USER_OBJECTS,
   INVENTORY_V1_USER_VERSION,
-  INVENTORY_V1_V2_USER_OBJECTS,
-  INVENTORY_V1_V2_USER_VERSION,
-  INVENTORY_V1_V3_USER_OBJECTS,
-  INVENTORY_V1_V3_USER_VERSION,
-  INVENTORY_V1_V4_USER_OBJECTS,
-  INVENTORY_V1_V4_USER_VERSION,
-  normalizeInventoryV1SchemaSql,
 } from './sql.js';
 import {
   CandidateInventoryV1,
@@ -102,42 +99,8 @@ import {
   type InventoryV1TargetCloseReason,
 } from './lifecycle-adapter.js';
 
-type SqliteModuleV1 = typeof import('node:sqlite');
-type DatabaseSyncV1 = InstanceType<SqliteModuleV1['DatabaseSync']>;
-
-const RECOVERY_MARKER_SUFFIX = '.rebuild-required';
 const QUARANTINE_DIRECTORY = 'quarantine';
-const OWNED_FILE_SUFFIXES = ['', '-journal', '-wal', '-shm'] as const;
-const LEASE_DATABASE_NAME = 'inventory-v1.lease.sqlite3';
-const LEASE_FILE_SUFFIXES = ['', '-journal'] as const;
-const LEASE_APPLICATION_ID = 0x444b364c;
-const LEASE_USER_VERSION = 1;
-const LEASE_CREATION_RACE_TIMEOUT_MS = 1_000;
-const LEASE_CREATION_RACE_RETRY_MS = 10;
 const RECOVERY_MARKER_MAX_BYTES = 4_096;
-
-export type InventoryV1OpenErrorCode =
-  | 'sqlite-unavailable'
-  | 'foreign-database'
-  | 'newer-schema'
-  | 'ambiguous-database'
-  | 'unsafe-path'
-  | 'pragma-mismatch'
-  | 'database-busy'
-  | 'durability-unavailable'
-  | 'database-closed'
-  | 'database-io';
-
-export class InventoryV1OpenError extends Error {
-  constructor(
-    readonly code: InventoryV1OpenErrorCode,
-    message: string,
-    options: ErrorOptions = {},
-  ) {
-    super(`[${code}] ${message}`, options);
-    this.name = 'InventoryV1OpenError';
-  }
-}
 
 class InventoryV1TargetCloseError extends InventoryV1OpenError {
   constructor(
@@ -303,6 +266,7 @@ async function openInventoryV1WithLifecycleAdapter(
 
 class InventoryV1Foundation implements Rfc64InventoryV1Foundation {
   #database: DatabaseSyncV1 | null;
+  #unavailableCause: unknown;
   #candidate: CandidateInventoryV1;
   #lease: InventoryV1Lease | null;
   constructor(
@@ -365,6 +329,7 @@ class InventoryV1Foundation implements Rfc64InventoryV1Foundation {
   }
 
   close(): void {
+    this.#unavailableCause = undefined;
     this.#candidate.close();
     const database = this.#database;
     if (database !== null) {
@@ -530,6 +495,11 @@ class InventoryV1Foundation implements Rfc64InventoryV1Foundation {
     return this.#candidate.compareAndSwapAppliedCatalogHeadV1(input);
   }
 
+  get pagedInventory() { this.requireOpen(); return this.#candidate.pagedInventory; }
+
+  listSwmAuthorInventoryScopesV1(): ReturnType<Rfc64SwmAuthorInventoryOperationsV1['listSwmAuthorInventoryScopesV1']> { this.requireOpen(); return this.#candidate.listSwmAuthorInventoryScopesV1(); }
+  listSwmAuthorInventorySummariesV1() { this.requireOpen(); return this.#candidate.listSwmAuthorInventorySummariesV1(); }
+
   readSwmAuthorInventoryHeadDigestV1(...input: Parameters<Rfc64SwmAuthorInventoryOperationsV1['readSwmAuthorInventoryHeadDigestV1']>): ReturnType<Rfc64SwmAuthorInventoryOperationsV1['readSwmAuthorInventoryHeadDigestV1']> {
     this.requireOpen();
     return this.#candidate.readSwmAuthorInventoryHeadDigestV1(...input);
@@ -583,6 +553,22 @@ class InventoryV1Foundation implements Rfc64InventoryV1Foundation {
     this.#candidate.deleteFinalizedPrivatePlacementRepair(repair);
   }
 
+  readFinalizedPrivatePlacementFailure(...input: Parameters<Rfc64InventoryV1CandidateApi['readFinalizedPrivatePlacementFailure']>) {
+    this.requireOpen();
+    return this.#candidate.readFinalizedPrivatePlacementFailure(...input);
+  }
+  writeFinalizedPrivatePlacementFailures(...input: Parameters<Rfc64InventoryV1CandidateApi['writeFinalizedPrivatePlacementFailures']>): void {
+    this.requireOpen();
+    this.#candidate.writeFinalizedPrivatePlacementFailures(...input);
+  }
+
+  async listFinalizedPrivatePlacementRepairsAsync(signal: AbortSignal) {
+    this.requireOpen();
+    const repairs = await this.#candidate.listFinalizedPrivatePlacementRepairsAsync(signal);
+    this.requireOpen();
+    return repairs;
+  }
+
   readUnregisteredAuthoritySeedV1(
     ...input: Parameters<Rfc64InventoryV1CandidateApi['readUnregisteredAuthoritySeedV1']>
   ) {
@@ -599,7 +585,7 @@ class InventoryV1Foundation implements Rfc64InventoryV1Foundation {
 
   private requireOpen(): DatabaseSyncV1 {
     if (this.#database === null) {
-      throw new InventoryV1OpenError('database-closed', 'inventory database is closed');
+      throw new InventoryV1OpenError('database-closed', 'inventory database is closed', { cause: this.#unavailableCause });
     }
     return this.#database;
   }
@@ -629,8 +615,10 @@ class InventoryV1Foundation implements Rfc64InventoryV1Foundation {
             this.lifecycle,
           );
           this.#database = reopened;
+          this.#unavailableCause = undefined;
           return reopened;
         } catch (cause) {
+          this.#unavailableCause = cause;
           if (cause instanceof InventoryV1TargetCloseError) this.retainFailStop(cause);
           // Never quarantine, rebuild, or manufacture a candidate outcome on the
           // latency/indeterminate-COMMIT path. The live foundation stays closed.
@@ -642,7 +630,8 @@ class InventoryV1Foundation implements Rfc64InventoryV1Foundation {
         }
       },
       undefined,
-      (rejectedDatabase) => {
+      (rejectedDatabase, cause) => {
+        this.#unavailableCause = cause;
         // Candidate validation happens after the provider returns. Detach the
         // adopted replacement before closing it so `closed` and requireOpen()
         // cannot observe a stale closed DatabaseSync handle.
@@ -663,6 +652,7 @@ class InventoryV1Foundation implements Rfc64InventoryV1Foundation {
 
   private retainFailStop(error: unknown): never {
     if (!(error instanceof InventoryV1TargetCloseError)) throw error;
+    this.#unavailableCause = error;
     if (this.#lease !== null) {
       retainInventoryFailStop(this.#lease, error);
       this.#lease = null;
@@ -729,10 +719,6 @@ async function loadSqliteModule(): Promise<SqliteModuleV1> {
   }
 }
 
-interface InventoryV1Lease {
-  readonly database: DatabaseSyncV1;
-}
-
 interface InventoryV1FailStopResources {
   readonly lease: InventoryV1Lease;
   readonly targetCloseError: InventoryV1TargetCloseError;
@@ -761,253 +747,6 @@ function closeInventoryTarget(
   } catch (cause) {
     if (cause instanceof InventoryV1TargetCloseError) throw cause;
     throw new InventoryV1TargetCloseError(target, reason, cause);
-  }
-}
-
-function inventoryLeasePath(databasePath: string): string {
-  return join(dirname(databasePath), LEASE_DATABASE_NAME);
-}
-
-async function acquireInventoryLease(
-  sqlite: SqliteModuleV1,
-  databasePath: string,
-): Promise<InventoryV1Lease> {
-  const path = inventoryLeasePath(databasePath);
-  const existedAtEntry = pathEntryExists(path);
-  if (!existedAtEntry) {
-    rejectOrphanedSqliteSidecars(path, 'inventory lifetime lease');
-  }
-  let createdByThisOpen = false;
-  if (existedAtEntry) {
-    assertLeaseUnitOwnersAndTypes(path);
-    assertCommittedLeaseHeaderBeforeOpen(path);
-  } else {
-    try {
-      createSecureEmptyFile(path);
-      createdByThisOpen = true;
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code !== 'EEXIST') throw cause;
-      // Only an opener that lost this exact wx race may briefly wait for the
-      // winner to publish a committed DK6L/v1 header. A lease that existed at
-      // entry never gets this grace period: headerless and zero/zero remnants
-      // fail closed for offline removal.
-      await waitForCommittedRacingLease(path);
-    }
-  }
-  applySecurePermissions(path, INVENTORY_V1_FILE_MODE, 'file');
-
-  let database: DatabaseSyncV1 | null = null;
-  let transactionOpen = false;
-  try {
-    database = new sqlite.DatabaseSync(path);
-    database.exec(`
-      PRAGMA busy_timeout = 0;
-      PRAGMA synchronous = FULL;
-      PRAGMA locking_mode = EXCLUSIVE;
-    `);
-    const journalMode = database.prepare(
-      createdByThisOpen ? 'PRAGMA journal_mode = DELETE' : 'PRAGMA journal_mode',
-    ).get();
-    if (
-      journalMode === undefined
-      || String(journalMode.journal_mode).toLowerCase() !== 'delete'
-    ) {
-      throw new InventoryV1OpenError(
-        'ambiguous-database',
-        'inventory lifetime lease must use SQLite rollback-journal mode',
-      );
-    }
-    database.exec('BEGIN EXCLUSIVE');
-    transactionOpen = true;
-    const identity = readIdentity(database);
-    if (createdByThisOpen) {
-      if (!isFreshIdentity(identity) || identity.userObjects.length !== 0) {
-        throw new InventoryV1OpenError(
-          'ambiguous-database',
-          'new inventory lease lost its pristine identity before initialization',
-        );
-      }
-      database.exec(`
-        PRAGMA application_id = ${LEASE_APPLICATION_ID};
-        PRAGMA user_version = ${LEASE_USER_VERSION};
-        COMMIT;
-        BEGIN EXCLUSIVE;
-      `);
-    } else {
-      assertLeaseIdentity(identity);
-    }
-    assertLeaseIdentity(readIdentity(database));
-    verifyLeasePragmas(database);
-    if (!database.isTransaction) {
-      throw new InventoryV1OpenError(
-        'database-io',
-        'inventory lifetime lease lost its exclusive transaction before publication',
-      );
-    }
-    tightenOwnedFileMode(path);
-    return { database };
-  } catch (cause) {
-    if (transactionOpen) {
-      try { database?.exec('ROLLBACK'); } catch { /* retain the lease acquisition failure */ }
-    }
-    try { database?.close(); } catch { /* retain the lease acquisition failure */ }
-    if (cause instanceof InventoryV1OpenError) throw cause;
-    if (isBusySqliteError(cause)) {
-      throw new InventoryV1OpenError(
-        'database-busy',
-        'another process holds the RFC-64 inventory lifetime lease',
-        { cause },
-      );
-    }
-    if (isCorruptSqliteError(cause)) {
-      const identity = readValidSqliteHeaderIdentity(path);
-      if (identity?.applicationId === LEASE_APPLICATION_ID && identity.userVersion > LEASE_USER_VERSION) {
-        throw new InventoryV1OpenError(
-          'newer-schema',
-          'corrupt inventory lease has a newer user_version and will not be modified',
-          { cause },
-        );
-      }
-      if (identity !== null && identity.applicationId !== 0 && identity.applicationId !== LEASE_APPLICATION_ID) {
-        throw new InventoryV1OpenError(
-          'foreign-database',
-          'corrupt inventory lease has a foreign application_id and will not be modified',
-          { cause },
-        );
-      }
-      throw new InventoryV1OpenError(
-        'ambiguous-database',
-        'corrupt inventory lifetime lease will not be modified or quarantined',
-        { cause },
-      );
-    }
-    throw new InventoryV1OpenError(
-      'database-io',
-      'failed to acquire the RFC-64 inventory lifetime lease',
-      { cause },
-    );
-  }
-}
-
-function assertLeaseUnitOwnersAndTypes(path: string): void {
-  for (const suffix of LEASE_FILE_SUFFIXES) {
-    const member = `${path}${suffix}`;
-    if (!pathEntryExists(member)) continue;
-    assertOwnedRegularFile(member, `inventory lifetime lease${suffix}`);
-  }
-  for (const suffix of ['-wal', '-shm'] as const) {
-    const member = `${path}${suffix}`;
-    if (!pathEntryExists(member)) continue;
-    assertOwnedRegularFile(member, `inventory lifetime lease${suffix}`);
-    throw new InventoryV1OpenError(
-      'ambiguous-database',
-      'inventory lifetime lease has unexpected WAL sidecars and will not be modified',
-    );
-  }
-}
-
-function assertCommittedLeaseHeaderBeforeOpen(path: string): void {
-  const identity = readValidSqliteHeaderIdentity(path);
-  if (identity === null) {
-    throw new InventoryV1OpenError(
-      'ambiguous-database',
-      'pre-existing headerless inventory lifetime lease will not be initialized or modified',
-    );
-  }
-  if (identity.applicationId !== LEASE_APPLICATION_ID) {
-    throw new InventoryV1OpenError(
-      identity.applicationId === 0 ? 'ambiguous-database' : 'foreign-database',
-      'inventory lifetime lease application_id is not the frozen DK6L identity',
-    );
-  }
-  if (identity.userVersion > LEASE_USER_VERSION) {
-    throw new InventoryV1OpenError(
-      'newer-schema',
-      'inventory lifetime lease user_version is newer than supported version 1',
-    );
-  }
-  if (identity.userVersion !== LEASE_USER_VERSION) {
-    throw new InventoryV1OpenError(
-      'ambiguous-database',
-      'inventory lifetime lease is not a committed v1 lease',
-    );
-  }
-}
-
-async function waitForCommittedRacingLease(path: string): Promise<void> {
-  const deadline = Date.now() + LEASE_CREATION_RACE_TIMEOUT_MS;
-  while (true) {
-    assertLeaseUnitOwnersAndTypes(path);
-    const identity = readValidSqliteHeaderIdentity(path);
-    if (
-      identity?.applicationId === LEASE_APPLICATION_ID
-      && identity.userVersion === LEASE_USER_VERSION
-    ) {
-      return;
-    }
-    if (
-      identity !== null
-      && (
-        identity.applicationId !== 0
-        || identity.userVersion !== 0
-      )
-    ) {
-      assertCommittedLeaseHeaderBeforeOpen(path);
-    }
-    if (Date.now() >= deadline) {
-      throw new InventoryV1OpenError(
-        'ambiguous-database',
-        'racing lease creator did not publish a committed DK6L/v1 identity',
-      );
-    }
-    await delay(LEASE_CREATION_RACE_RETRY_MS);
-  }
-}
-
-function assertLeaseIdentity(identity: DatabaseIdentityV1): void {
-  if (identity.applicationId !== LEASE_APPLICATION_ID) {
-    throw new InventoryV1OpenError(
-      identity.applicationId === 0 ? 'ambiguous-database' : 'foreign-database',
-      'inventory lifetime lease application_id is not the frozen DK6L identity',
-    );
-  }
-  if (identity.userVersion > LEASE_USER_VERSION) {
-    throw new InventoryV1OpenError(
-      'newer-schema',
-      'inventory lifetime lease user_version is newer than supported version 1',
-    );
-  }
-  if (identity.userVersion !== LEASE_USER_VERSION || identity.userObjects.length !== 0) {
-    throw new InventoryV1OpenError(
-      'ambiguous-database',
-      'inventory lifetime lease schema is not the frozen empty v1 schema',
-    );
-  }
-}
-
-function verifyLeasePragmas(database: DatabaseSyncV1): void {
-  const journalMode = database.prepare('PRAGMA journal_mode').get();
-  const lockingMode = database.prepare('PRAGMA locking_mode').get();
-  if (String(journalMode?.journal_mode).toLowerCase() !== 'delete') {
-    throw new InventoryV1OpenError('pragma-mismatch', 'inventory lease refused journal_mode=DELETE');
-  }
-  if (String(lockingMode?.locking_mode).toLowerCase() !== 'exclusive') {
-    throw new InventoryV1OpenError('pragma-mismatch', 'inventory lease refused locking_mode=EXCLUSIVE');
-  }
-  if (readPragmaInteger(database, 'synchronous') !== 2) {
-    throw new InventoryV1OpenError('pragma-mismatch', 'inventory lease refused synchronous=FULL');
-  }
-  if (readPragmaInteger(database, 'busy_timeout') !== 0) {
-    throw new InventoryV1OpenError('pragma-mismatch', 'inventory lease refused busy_timeout=0');
-  }
-}
-
-function releaseInventoryLease(lease: InventoryV1Lease | null): void {
-  if (lease === null) return;
-  try {
-    lease.database.exec('ROLLBACK');
-  } finally {
-    lease.database.close();
   }
 }
 
@@ -1159,21 +898,6 @@ function openOrRebuildOwnedDatabase(
   }
 }
 
-function assertTargetJournalModeCoherence(databasePath: string): void {
-  if (
-    pathEntryExists(`${databasePath}-journal`)
-    && (
-      pathEntryExists(`${databasePath}-wal`)
-      || pathEntryExists(`${databasePath}-shm`)
-    )
-  ) {
-    throw new InventoryV1OpenError(
-      'ambiguous-database',
-      'inventory target mixes rollback-journal and WAL evidence and will not be opened or modified',
-    );
-  }
-}
-
 function assertExistingTargetHeader(databasePath: string): void {
   const identity = readValidSqliteHeaderIdentity(databasePath);
   if (identity === null || identity.applicationId === 0) {
@@ -1215,91 +939,6 @@ function assertCommittedTargetIdentity(identity: DatabaseIdentityV1): void {
   }
 }
 
-interface DatabaseIdentityV1 {
-  applicationId: number;
-  userVersion: number;
-  userObjects: Array<{ name: string; sql: string | null }>;
-}
-
-function readIdentity(database: DatabaseSyncV1): DatabaseIdentityV1 {
-  return {
-    applicationId: readPragmaInteger(database, 'application_id'),
-    userVersion: readPragmaInteger(database, 'user_version'),
-    userObjects: database.prepare(
-      `SELECT name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name`,
-    ).all().map((row) => ({
-      name: assertString(row.name, 'sqlite_schema.name'),
-      sql: row.sql === null ? null : assertString(row.sql, 'sqlite_schema.sql'),
-    })),
-  };
-}
-
-function isFreshIdentity(identity: DatabaseIdentityV1): boolean {
-  return identity.applicationId === 0 && identity.userVersion === 0;
-}
-
-function schemaMatches(
-  objects: DatabaseIdentityV1['userObjects'],
-  expectedObjects: Readonly<Record<string, string>> = INVENTORY_V1_USER_OBJECTS,
-): boolean {
-  if (objects.length !== Object.keys(expectedObjects).length) return false;
-  return objects.every((object) => {
-    const expected = expectedObjects[object.name];
-    return expected !== undefined
-      && object.sql !== null
-      && normalizeInventoryV1SchemaSql(object.sql) === expected;
-  });
-}
-
-interface InventorySchemaMigrationV1 {
-  readonly fromVersion: number;
-  readonly toVersion: number;
-  readonly fromLabel: string;
-  readonly toLabel: string;
-  readonly fromObjects: Readonly<Record<string, string>>;
-  readonly toObjects: Readonly<Record<string, string>>;
-  readonly sql: string;
-}
-
-const INVENTORY_SCHEMA_MIGRATIONS_V1: readonly InventorySchemaMigrationV1[] = Object.freeze([
-  Object.freeze({
-    fromVersion: INVENTORY_V1_LEGACY_USER_VERSION,
-    toVersion: INVENTORY_V1_V2_USER_VERSION,
-    fromLabel: 'v1',
-    toLabel: 'v2',
-    fromObjects: INVENTORY_V1_LEGACY_USER_OBJECTS,
-    toObjects: INVENTORY_V1_V2_USER_OBJECTS,
-    sql: INVENTORY_V1_MIGRATE_V1_TO_V2_SQL,
-  }),
-  Object.freeze({
-    fromVersion: INVENTORY_V1_V2_USER_VERSION,
-    toVersion: INVENTORY_V1_V3_USER_VERSION,
-    fromLabel: 'v2',
-    toLabel: 'v3',
-    fromObjects: INVENTORY_V1_V2_USER_OBJECTS,
-    toObjects: INVENTORY_V1_V3_USER_OBJECTS,
-    sql: INVENTORY_V1_MIGRATE_V2_TO_V3_SQL,
-  }),
-  Object.freeze({
-    fromVersion: INVENTORY_V1_V3_USER_VERSION,
-    toVersion: INVENTORY_V1_V4_USER_VERSION,
-    fromLabel: 'v3',
-    toLabel: 'v4',
-    fromObjects: INVENTORY_V1_V3_USER_OBJECTS,
-    toObjects: INVENTORY_V1_V4_USER_OBJECTS,
-    sql: INVENTORY_V1_MIGRATE_V3_TO_V4_SQL,
-  }),
-  Object.freeze({
-    fromVersion: INVENTORY_V1_V4_USER_VERSION,
-    toVersion: INVENTORY_V1_USER_VERSION,
-    fromLabel: 'v4',
-    toLabel: 'v5',
-    fromObjects: INVENTORY_V1_V4_USER_OBJECTS,
-    toObjects: INVENTORY_V1_USER_OBJECTS,
-    sql: INVENTORY_V1_MIGRATE_V4_TO_V5_SQL,
-  }),
-]);
-
 type InventorySchemaVersionClassV1 =
   | 'current'
   | 'migratable'
@@ -1323,9 +962,10 @@ function migrateInventorySchemaToCurrent(
   database: DatabaseSyncV1,
   databasePath: string,
 ): void {
+  keepInventoryV1PreMigrationCopy(database, databasePath);
   while (true) {
     const identity = readIdentity(database);
-    if (identity.userVersion === INVENTORY_V1_USER_VERSION) return;
+    if (identity.userVersion === INVENTORY_V1_USER_VERSION) return finishInventoryV1PreMigrationCopy(databasePath);
     const migration = INVENTORY_SCHEMA_MIGRATIONS_V1.find(
       (candidate) => candidate.fromVersion === identity.userVersion,
     );
@@ -1581,57 +1221,6 @@ function applyAndVerifyPragmas(database: DatabaseSyncV1): void {
   }
 }
 
-function readPragmaInteger(database: DatabaseSyncV1, pragma: string): number {
-  const row = database.prepare(`PRAGMA ${pragma}`).get();
-  if (row === undefined) throw new InventoryV1OpenError('database-io', `PRAGMA ${pragma} returned no row`);
-  const value = Object.values(row)[0];
-  if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
-    throw new InventoryV1OpenError('database-io', `PRAGMA ${pragma} returned a non-integer value`);
-  }
-  return value;
-}
-
-function prepareSecureDirectory(dataDirectory: string, directoryPath: string): void {
-  const relativeDirectory = relative(dataDirectory, directoryPath);
-  if (
-    relativeDirectory === '..'
-    || relativeDirectory.startsWith(`..${sep}`)
-    || isAbsolute(relativeDirectory)
-  ) {
-    throw new InventoryV1OpenError(
-      'unsafe-path',
-      'inventory database directory must remain within the declared DKG data directory',
-    );
-  }
-
-  if (pathEntryExists(dataDirectory)) {
-    rejectSymlink(dataDirectory, 'DKG data directory');
-    assertFilesystemOwner(dataDirectory);
-  } else {
-    // The declared data-directory boundary may itself be new. Components above
-    // that caller-selected boundary are intentionally outside adapter policy.
-    mkdirSync(dataDirectory, { recursive: true, mode: INVENTORY_V1_DIRECTORY_MODE });
-    rejectSymlink(dataDirectory, 'DKG data directory');
-    assertFilesystemOwner(dataDirectory);
-  }
-
-  let currentDirectory = dataDirectory;
-  for (const component of relativeDirectory.split(sep).filter((value) => value.length !== 0)) {
-    // The current parent was owner-checked before this content mutation.
-    const nextDirectory = join(currentDirectory, component);
-    if (pathEntryExists(nextDirectory)) {
-      rejectSymlink(nextDirectory, 'inventory directory path component');
-      assertFilesystemOwner(nextDirectory);
-    } else {
-      mkdirSync(nextDirectory, { mode: INVENTORY_V1_DIRECTORY_MODE });
-      rejectSymlink(nextDirectory, 'inventory directory path component');
-      assertFilesystemOwner(nextDirectory);
-    }
-    currentDirectory = nextDirectory;
-  }
-  applySecurePermissions(directoryPath, INVENTORY_V1_DIRECTORY_MODE, 'directory');
-}
-
 function preflightExistingRecoveryMarker(
   dataDirectory: string,
   databasePath: string,
@@ -1665,137 +1254,6 @@ function preflightExistingRecoveryMarker(
     readBoundedRecoveryMarker(markerPath),
     inventoryDirectory,
   );
-}
-
-function createSecureEmptyFile(databasePath: string): void {
-  const descriptor = openSync(databasePath, 'wx', INVENTORY_V1_FILE_MODE);
-  try { fsyncSync(descriptor); } finally { closeSync(descriptor); }
-  applySecurePermissions(databasePath, INVENTORY_V1_FILE_MODE, 'file');
-}
-
-function tightenOwnedFileMode(databasePath: string): void {
-  applySecurePermissions(databasePath, INVENTORY_V1_FILE_MODE, 'file');
-}
-
-function assertFilesystemOwner(path: string): void {
-  try {
-    assertRfc64FilesystemOwnerSyncV1(path);
-  } catch (cause) {
-    throw new InventoryV1OpenError(
-      'database-io',
-      `inventory path is not owned by the current process: ${path}`,
-      { cause },
-    );
-  }
-}
-
-function assertOwnedUnitOwners(databasePath: string): void {
-  for (const suffix of OWNED_FILE_SUFFIXES) {
-    const path = `${databasePath}${suffix}`;
-    if (pathEntryExists(path)) {
-      assertOwnedRegularFile(path, `inventory database${suffix}`);
-    }
-  }
-}
-
-function applySecurePermissions(
-  path: string,
-  mode: number,
-  entryKind: 'file' | 'directory',
-): void {
-  // Never let chmod or Set-Acl turn a foreign existing entry into an owned one.
-  // Newly created entries are also checked because they must already be owned
-  // by this process before their permissions are tightened.
-  try {
-    applyRfc64OwnerOnlyPermissionsSyncV1(path, mode, { entryKind });
-  } catch (cause) {
-    throw new InventoryV1OpenError('database-io', `failed to set secure permissions on ${path}`, { cause });
-  }
-}
-
-function rejectOwnedFileSymlinks(databasePath: string): void {
-  for (const suffix of OWNED_FILE_SUFFIXES) {
-    const path = `${databasePath}${suffix}`;
-    if (pathEntryExists(path)) rejectSymlink(path, `inventory database${suffix}`);
-  }
-}
-
-function rejectOrphanedSqliteSidecars(mainPath: string, label: string): void {
-  if (pathEntryExists(mainPath)) return;
-  for (const suffix of ['-journal', '-wal', '-shm'] as const) {
-    if (!pathEntryExists(`${mainPath}${suffix}`)) continue;
-    throw new InventoryV1OpenError(
-      'ambiguous-database',
-      `orphaned ${label} sidecars exist without a main database and will not be modified`,
-    );
-  }
-}
-
-function rejectSymlink(path: string, label: string): void {
-  if (lstatSync(path).isSymbolicLink()) {
-    throw new InventoryV1OpenError('unsafe-path', `${label} must not be a symbolic link`);
-  }
-}
-
-function assertOwnedRegularFile(path: string, label: string): void {
-  rejectSymlink(path, label);
-  if (!lstatSync(path).isFile()) {
-    throw new InventoryV1OpenError('unsafe-path', `${label} must be a regular file`);
-  }
-  assertFilesystemOwner(path);
-}
-
-function assertOwnedDirectory(path: string, label: string): void {
-  rejectSymlink(path, label);
-  if (!lstatSync(path).isDirectory()) {
-    throw new InventoryV1OpenError('unsafe-path', `${label} must be a directory`);
-  }
-  assertFilesystemOwner(path);
-}
-
-function assertSameFilesystem(path: string, directoryPath: string, label: string): void {
-  try {
-    if (statSync(path).dev !== statSync(directoryPath).dev) {
-      throw new InventoryV1OpenError(
-        'unsafe-path',
-        `${label} is not on the quarantine generation filesystem`,
-      );
-    }
-  } catch (cause) {
-    if (cause instanceof InventoryV1OpenError) throw cause;
-    throw new InventoryV1OpenError(
-      'database-io',
-      `failed to verify same-filesystem recovery for ${label}`,
-      { cause },
-    );
-  }
-}
-
-function fsyncRegularFile(path: string, label: string): void {
-  assertOwnedRegularFile(path, label);
-  let descriptor: number | undefined;
-  try {
-    // Windows implements fsync with FlushFileBuffers, which rejects a handle
-    // opened for read-only access with EPERM. The entry is already an owned
-    // regular file; opening r+ grants the required handle access without
-    // changing bytes, while POSIX retains its narrower read-only descriptor.
-    descriptor = openSync(path, rfc64RegularFileFsyncOpenFlagsV1());
-    fsyncSync(descriptor);
-  } catch (cause) {
-    throw new InventoryV1OpenError('database-io', `failed to fsync ${label}`, { cause });
-  } finally {
-    if (descriptor !== undefined) closeSync(descriptor);
-  }
-}
-
-function pathEntryExists(path: string): boolean {
-  try {
-    lstatSync(path);
-    return true;
-  } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return false;
-    throw new InventoryV1OpenError('database-io', `failed to inspect filesystem entry ${path}`, { cause });
-  }
 }
 
 type RecoveryMemberV1 = 'journal' | 'wal' | 'shm' | 'main';
@@ -2390,30 +1848,7 @@ function assertRecoveryMembers(value: readonly unknown[]): RecoveryMembersV1 {
   return [...value] as unknown as RecoveryMembersV1;
 }
 
-function recoveryMarkerPath(databasePath: string): string {
-  return `${databasePath}${RECOVERY_MARKER_SUFFIX}`;
-}
-
-function isCorruptSqliteError(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false;
-  const errcode = (error as { errcode?: unknown }).errcode;
-  return errcode === 11 || errcode === 26;
-}
-
-function isBusySqliteError(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false;
-  const errcode = (error as { errcode?: unknown }).errcode;
-  return errcode === 5 || errcode === 6;
-}
-
 type CorruptDatabaseOwnershipV1 = 'owned' | 'ambiguous' | 'foreign' | 'newer';
-
-interface SqliteHeaderIdentityV1 {
-  applicationId: number;
-  userVersion: number;
-  writeVersion: number;
-  readVersion: number;
-}
 
 function classifyCorruptDatabaseOwnership(databasePath: string): CorruptDatabaseOwnershipV1 {
   const identity = readValidSqliteHeaderIdentity(databasePath);
@@ -2423,41 +1858,4 @@ function classifyCorruptDatabaseOwnership(databasePath: string): CorruptDatabase
   if (versionClass === 'newer') return 'newer';
   return versionClass === 'current' || versionClass === 'migratable'
     ? 'owned' : 'ambiguous';
-}
-
-function readValidSqliteHeaderIdentity(databasePath: string): SqliteHeaderIdentityV1 | null {
-  let descriptor: number | undefined;
-  try {
-    descriptor = openSync(databasePath, 'r');
-    const header = Buffer.alloc(100);
-    const bytesRead = readSync(descriptor, header, 0, header.byteLength, 0);
-    if (bytesRead < header.byteLength || header.subarray(0, 16).toString('binary') !== 'SQLite format 3\u0000') {
-      return null;
-    }
-    return {
-      applicationId: header.readUInt32BE(68),
-      userVersion: header.readUInt32BE(60),
-      writeVersion: header[18],
-      readVersion: header[19],
-    };
-  } catch (cause) {
-    throw new InventoryV1OpenError(
-      'database-io',
-      'failed to read the inventory database header; it will not be quarantined',
-      { cause },
-    );
-  } finally {
-    if (descriptor !== undefined) closeSync(descriptor);
-  }
-}
-
-function fsyncDirectory(path: string): void {
-  fsyncRfc64DirectorySyncV1(path);
-}
-
-function assertString(value: unknown, label: string): string {
-  if (typeof value !== 'string') {
-    throw new InventoryV1OpenError('database-io', `${label} is not text`);
-  }
-  return value;
 }

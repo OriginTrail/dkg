@@ -287,6 +287,37 @@ describe('EVMChainAdapter chain index wiring', () => {
     adapter.destroy();
   });
 
+  it.each([2_000, 20_000])('climbs at least 9,000 blocks a pass after the node was off (registry page %i)', async (cgRegistryScanPageSize) => {
+    const adapter = new EVMChainAdapter({ ...config(new MemoryChainEventLogStore()), cgRegistryScanPageSize });
+    stubHub(adapter);
+    let head = 500;
+    const ranges: Array<{ fromBlock: number; toBlock: number }> = [];
+    const block = (number: number) => ({ number, hash: ethers.toBeHex(number, 32), timestamp: 1_700_000_000 });
+    (adapter as unknown as { readTipProvider: unknown }).readTipProvider = async (
+      _label: string,
+      read: (provider: unknown) => Promise<unknown>,
+    ) => read({
+      getBlock: async (tag: string | number) => block(typeof tag === 'number' ? tag : head),
+      getLogs: async ({ fromBlock, toBlock }: { fromBlock: number; toBlock: number }) => {
+        ranges.push({ fromBlock, toBlock });
+        return [];
+      },
+    });
+    startChainIndex(adapter);
+    await chainIndexOwner(adapter).starting;
+    await vi.waitUntil(() => ranges.length > 0, { timeout: 2_000 });
+    const { tick } = chainIndexOwner(adapter).runtime as { tick: { runOnce(signal: AbortSignal): Promise<unknown> } };
+    await tick.runOnce(new AbortController().signal);
+
+    head = 100_000;
+    ranges.length = 0;
+    await tick.runOnce(new AbortController().signal);
+
+    // 50 blocks below the old head are read again, as after every pass.
+    expect(ranges).toEqual([{ fromBlock: 451, toBlock: 450 + Math.max(9_000, cgRegistryScanPageSize) }]);
+    adapter.destroy();
+  });
+
   it('builds NOTHING for an adapter the composition root gave no store', async () => {
     const adapter = new EVMChainAdapter(config());
     stubHub(adapter);

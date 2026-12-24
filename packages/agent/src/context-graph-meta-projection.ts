@@ -11,10 +11,12 @@ import {
   contextGraphMetaGraphUri,
 } from '@origintrail-official/dkg-core';
 import { resolveWorkspaceAgentRecipientKeys, WORKSPACE_RECIPIENT_AUTHORITY_PREDICATES as RECIPIENT_AUTHORITY_PREDICATES } from '@origintrail-official/dkg-publisher';
-import type { Quad, QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
+import { storeLaneInflightLimit, type Quad, type QueryOptions, type TripleStore } from '@origintrail-official/dkg-storage';
+import { LEGACY_SCHEMA_NS, agentsGraphMayState, ontologyGraphMayState } from './context-graph-meta-sources.js';
 import { strip, stripLiteral } from './dkg-agent-utils.js';
 import { mapWithConcurrency } from './map-with-concurrency.js';
 import { cloneMetaRecord } from './internal/context-graph-meta-record-copy.js';
+import { ContextGraphMetaCacheEntry, throwIfMetaReadAborted } from './internal/context-graph-meta-cache-entry.js';
 import { RecipientKeyCollect } from './internal/recipient-key-collect.js';
 import type { StoreMutation } from './internal/store-mutation.js';
 import { PeerGateRevision } from './internal/peer-gate-revision.js';
@@ -22,13 +24,6 @@ import { RecipientKeyRouteFence } from './internal/recipient-key-route-fence.js'
 
 import type { ContextGraphMetaRecord, ContextGraphSubGraphMeta, ContextGraphDelegationMeta } from './internal/context-graph-meta-record.js';
 export type { ContextGraphMetaRecord, ContextGraphSubGraphMeta, ContextGraphDelegationMeta } from './internal/context-graph-meta-record.js';
-
-interface ProjectionEntry {
-  value?: ContextGraphMetaRecord;
-  inflight?: Promise<ContextGraphMetaRecord>;
-  dirty: boolean;
-  invalidationVersion: number;
-}
 
 export interface ContextGraphReadAuthorityFactsSnapshot {
   /** True only while no projection source has changed since capture began. */
@@ -39,7 +34,6 @@ export interface ContextGraphReadAuthorityFactsSnapshot {
 
 const DKG_NS = 'https://dkg.network/ontology#';
 const LEGACY_DKG_NS = 'http://dkg.io/ontology/';
-const LEGACY_SCHEMA_NS = 'http://schema.org/';
 const CONTEXT_GRAPH_PREFIX = 'did:dkg:context-graph:';
 
 const SUB_GRAPH_TYPE_URIS = new Set([
@@ -109,6 +103,7 @@ const CATALOG_META_PREDICATES = new Set<string>([
   DKG_ONTOLOGY.RDF_TYPE,
   DKG_ONTOLOGY.DCT_ACCESS_RIGHTS,
 ]);
+const isCatalogFact = (predicate: string): boolean => CATALOG_META_PREDICATES.has(predicate);
 const PROJECTION_RECORD_PREDICATES: ReadonlySet<string> = new Set([
   ...DIRECT_META_PREDICATES, ...SUB_GRAPH_META_PREDICATES, ...DELEGATION_META_PREDICATES, ...CATALOG_META_PREDICATES]);
 const AGENT_ROSTER_PREDICATES: ReadonlySet<string> = new Set([
@@ -146,7 +141,7 @@ function emptyContextGraphMetaRecord(
 }
 
 export class ContextGraphMetaProjection {
-  private readonly entries = new Map<string, ProjectionEntry>();
+  private readonly entries = new Map<string, ContextGraphMetaCacheEntry>();
   private authorityFactsRevision = 0;
   private allFactsRevision = 0;
   /** What a recipient resolution depends on: key and route facts, and each graph's peer allowlist (GH#3067). */
@@ -212,7 +207,7 @@ export class ContextGraphMetaProjection {
     for (const id of ids) {
       const entry = this.entries.get(id);
       const value = entry?.value;
-      if (entry?.inflight || (value && (
+      if (entry?.hasInflight || (value && (
         value.accessPolicy !== undefined || value.hasAgentGate || value.hasPeerGate
         || value.onChainId !== undefined
       ))) present.add(id);
@@ -220,7 +215,12 @@ export class ContextGraphMetaProjection {
     const ontologyGraph = contextGraphDataGraphUri(SYSTEM_CONTEXT_GRAPHS.ONTOLOGY);
     const agentsGraph = contextGraphDataGraphUri(SYSTEM_CONTEXT_GRAPHS.AGENTS);
     const batches = [...chunks(ids, 128)];
-    await mapWithConcurrency(batches, 4, async (batch) => {
+    // Ordinary reads should not fill the store queue with their own siblings.
+    // A dedicated control queue has its own admission policy, not this lane's.
+    const readWidth = options.controlQueue === undefined
+      ? Math.min(4, storeLaneInflightLimit(this.store, options.priority) ?? 4)
+      : 4;
+    await mapWithConcurrency(batches, readWidth, async (batch) => {
       options.signal?.throwIfAborted();
       const idsByUri = new Map(batch.map((id) => [contextGraphDataUri(id), id]));
       const values = batch.map((id) => (
@@ -277,37 +277,13 @@ export class ContextGraphMetaProjection {
   }
 
   async get(contextGraphId: string, options: QueryOptions = {}): Promise<ContextGraphMetaRecord> {
-    const existing = this.entries.get(contextGraphId);
-    if (existing?.inflight) {
-      if (!existing.dirty) return cloneMetaRecord(await raceAgainstAbort(existing.inflight, options.signal));
-      await raceAgainstAbort(existing.inflight, options.signal);
-      return this.get(contextGraphId, options);
+    throwIfMetaReadAborted(options.signal);
+    let entry = this.entries.get(contextGraphId);
+    if (!entry) {
+      entry = new ContextGraphMetaCacheEntry();
+      this.entries.set(contextGraphId, entry);
     }
-    if (existing?.value && !existing.dirty) return cloneMetaRecord(existing.value);
-
-    const entry = existing ?? { dirty: true, invalidationVersion: 0 };
-    const rebuildVersion = entry.invalidationVersion;
-    entry.dirty = false;
-    const rebuildOptions = options.source ? { source: options.source } : {};
-    const inflight = this.rebuild(contextGraphId, rebuildOptions)
-      .then((record) => {
-        entry.value = record;
-        entry.inflight = undefined;
-        // A fresh-read request during the rebuild leaves the version as it is.
-        entry.dirty ||= entry.invalidationVersion !== rebuildVersion;
-        this.entries.set(contextGraphId, entry);
-        return record;
-      })
-      .catch((err) => {
-        entry.inflight = undefined;
-        entry.dirty = true;
-        this.entries.set(contextGraphId, entry);
-        throw err;
-      });
-
-    entry.inflight = inflight;
-    this.entries.set(contextGraphId, entry);
-    return cloneMetaRecord(await raceAgainstAbort(inflight, options.signal));
+    return cloneMetaRecord(await entry.get(options, (readOptions) => this.rebuild(contextGraphId, readOptions)));
   }
 
   markDirty(contextGraphId: string, changesPeerGate = true): void {
@@ -315,11 +291,12 @@ export class ContextGraphMetaProjection {
     this.authorityFactsRevision += 1;
     const existing = this.entries.get(contextGraphId);
     if (existing) {
-      existing.dirty = true;
-      existing.invalidationVersion += 1;
+      existing.invalidate();
       return;
     }
-    this.entries.set(contextGraphId, { dirty: true, invalidationVersion: 1 });
+    const entry = new ContextGraphMetaCacheEntry();
+    entry.invalidate();
+    this.entries.set(contextGraphId, entry);
   }
 
   /**
@@ -329,7 +306,7 @@ export class ContextGraphMetaProjection {
    */
   requireFreshRead(contextGraphId: string): void {
     const existing = this.entries.get(contextGraphId);
-    if (existing) existing.dirty = true;
+    if (existing) existing.requireFreshRead();
   }
 
   /** Destructive graph mutations invalidate their target cache and request-local revisions. */
@@ -348,8 +325,18 @@ export class ContextGraphMetaProjection {
     const contextGraphId =
       contextGraphIdFromMetaGraphUri(graphUri) ?? contextGraphIdFromCatalogGraphUri(graphUri);
     if (contextGraphId) {
+      // Lifecycle stamps cannot change this projection. Still fence any fact on the CG
+      // subject: read-authority absence proofs inspect all its predicates, not only this set.
+      if (subject !== undefined && isSafeIri(subject) && subject !== contextGraphDataUri(contextGraphId)
+        && predicate !== undefined && isSafeIri(predicate)
+        && !PROJECTION_RECORD_PREDICATES.has(predicate)
+        && !WORKSPACE_RECIPIENT_AUTHORITY_PREDICATES.has(predicate)) return;
       this.markDirty(contextGraphId, false);
-      this.peerGateRevision.noteRemoval(contextGraphId, { subject, predicate });
+      // Catalog reads admit only the disclosure floor, never peers or roster.
+      // Keep projection/node-wide and recipient-key invalidation independent.
+      if (!isSafeIri(graphUri) || contextGraphIdFromCatalogGraphUri(graphUri) === null) {
+        this.peerGateRevision.noteRemoval(contextGraphId, { subject, predicate });
+      }
       return;
     }
     // Key lookup scans every named graph, and an atomic replacement can delete
@@ -363,8 +350,7 @@ export class ContextGraphMetaProjection {
     this.authorityFactsRevision += 1;
     this.allFactsRevision += 1;
     for (const entry of this.entries.values()) {
-      entry.dirty = true;
-      entry.invalidationVersion += 1;
+      entry.invalidate();
     }
   }
 
@@ -378,7 +364,8 @@ export class ContextGraphMetaProjection {
       const contextGraphId = this.contextGraphIdTouchedByQuad(quad);
       if (!contextGraphId) continue;
       touched.add(contextGraphId);
-      this.markDirty(contextGraphId);
+      this.markDirty(contextGraphId, !isSafeIri(quad.graph)
+        || contextGraphIdFromCatalogGraphUri(quad.graph) !== contextGraphId);
     }
     // Generic update and complete-graph replace paths call markAllDirty(); one
     // conservative bump here closes the recipient-key insertion race.
@@ -493,14 +480,13 @@ export class ContextGraphMetaProjection {
   /**
    * Facts the Context Graph declared about ITSELF in its own `_meta` graph.
    *
-   * `get()` deliberately unions `_meta`, AGENTS, `_catalog` and ONTOLOGY under
-   * first-wins precedence, which is right for privacy and listing reads — an
-   * AGENTS-only declaration can legitimately mark a graph private. It is NOT
-   * right for deciding who speaks for the graph: the merged record discards
-   * WHICH graph supplied each fact, so a creator contributed by AGENTS or
-   * `_catalog` (both of which carry THIRD-PARTY assertions — other agents'
-   * self-declarations and peer-fetchable catalog records) is indistinguishable
-   * from one the Context Graph declared about itself.
+   * `get()` deliberately unions `_meta` with what AGENTS, `_catalog` and ONTOLOGY
+   * may state under first-wins precedence, which is right for privacy and listing
+   * reads — an AGENTS-only declaration can legitimately mark a graph private. It
+   * is NOT right for deciding who speaks for the graph: the merged record discards
+   * WHICH graph supplied each fact, so a creator contributed by ONTOLOGY (which
+   * carries THIRD-PARTY assertions) is indistinguishable from one the Context
+   * Graph declared about itself.
    *
    * Only `<cg>/_meta` is read. ONTOLOGY is deliberately NOT included even
    * though a PUBLIC graph writes its definition there
@@ -554,14 +540,15 @@ export class ContextGraphMetaProjection {
 
     const record = emptyContextGraphMetaRecord(contextGraphId, uri);
 
-    // Authoritative (local, fully trusted) sources first, meta-first so its
-    // scalars win via first-wins (`??=`) precedence. The floor-filtered `_catalog`
-    // source (untrusted, peer-fetchable) sits below them but above the shared
-    // ONTOLOGY seed and can only contribute existence + a private access class.
+    // The graph's own `_meta` first, so its scalars win via first-wins (`??=`)
+    // precedence, and it alone states who may access the graph. The filtered
+    // AGENTS and `_catalog` sources can only contribute existence, description and
+    // a private access class. The shared ONTOLOGY seed keeps a public graph's
+    // definition.
     await this.loadContextGraphFacts(metaGraph, uri, record, options);
-    await this.loadContextGraphFacts(agentsGraph, uri, record, options);
-    await this.loadContextGraphFacts(catalogGraph, uri, record, options, CATALOG_META_PREDICATES);
-    await this.loadContextGraphFacts(ontologyGraph, uri, record, options);
+    await this.loadContextGraphFacts(agentsGraph, uri, record, options, agentsGraphMayState);
+    await this.loadContextGraphFacts(catalogGraph, uri, record, options, isCatalogFact);
+    await this.loadContextGraphFacts(ontologyGraph, uri, record, options, ontologyGraphMayState);
     record.delegations = await this.loadDelegations(contextGraphId, options);
     record.subGraphs = await this.loadSubGraphs(contextGraphId, options);
 
@@ -632,7 +619,7 @@ export class ContextGraphMetaProjection {
     contextGraphUri: string,
     record: ContextGraphMetaRecord,
     options: QueryOptions,
-    allowedPredicates?: ReadonlySet<string>,
+    admits?: (predicate: string, object: string) => boolean,
   ): Promise<void> {
     const result = await this.store.query(
       `SELECT ?p ?o WHERE {
@@ -648,9 +635,9 @@ export class ContextGraphMetaProjection {
       const predicate = typeof row['p'] === 'string' ? strip(row['p']) : undefined;
       const object = typeof row['o'] === 'string' ? stripTerm(row['o']) : undefined;
       if (!predicate || object === undefined) continue;
-      // Untrusted sources (the peer-fetchable `_catalog` graph) are restricted to
-      // their disclosure floor — never let them feed authz-bearing fields.
-      if (allowedPredicates && !allowedPredicates.has(predicate)) continue;
+      // Shared and peer-fetchable sources are restricted to what they may state —
+      // never let them feed authz-bearing fields.
+      if (admits && !admits(predicate, object)) continue;
       this.applyFact(record, predicate, object);
     }
   }
@@ -893,25 +880,4 @@ function contextGraphIdFromCatalogGraphUri(uri: string): string | null {
   const tail = uri.slice(CONTEXT_GRAPH_PREFIX.length, -'/_catalog'.length);
   if (!tail) return null;
   return tail;
-}
-
-function raceAgainstAbort<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (!signal) return work;
-  throwIfAborted(signal);
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      const reason = signal.reason;
-      reject(reason instanceof Error ? reason : new Error(String(reason ?? 'aborted')));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    work.then(resolve, reject).finally(() => {
-      signal.removeEventListener('abort', onAbort);
-    });
-  });
-}
-
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (!signal?.aborted) return;
-  const reason = signal.reason;
-  throw reason instanceof Error ? reason : new Error(String(reason ?? 'aborted'));
 }

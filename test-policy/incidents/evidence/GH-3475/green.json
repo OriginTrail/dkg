@@ -1,0 +1,38 @@
+{
+  "command": [
+    "pnpm",
+    "--dir",
+    "packages/agent",
+    "exec",
+    "vitest",
+    "run",
+    "--config",
+    "vitest.unit.config.ts",
+    "test/peer-profile-follow-up-agent.test.ts",
+    "-t",
+    "follow\\-up\\ pull\\ of\\ a\\ peer's\\ own\\ agent\\ profile\\ a\\ Core\\ pulls\\ the\\ agents\\ graph\\ again\\ when\\ its\\ connect\\-time\\ pull\\ lacked\\ the\\ peer's\\ own\\ profile",
+    "--reporter=json",
+    "--outputFile=<report>"
+  ],
+  "exitCode": 0,
+  "rawReportSha256": "ed84fc315119b147904adc51d48220e75bfef3853187bda156087acac71c30f2",
+  "retainedReport": {
+    "file": "test-policy/incidents/evidence/GH-3475/green-report.json",
+    "sha256": "ca5923dc01cc0154f4f5fd9c5e7bed96f7f1132ad1f90f55d2239846ce8bce7f",
+    "normalization": "checkout paths replaced with <checkout>; JSON formatted"
+  },
+  "assertions": [
+    {
+      "ancestorTitles": [
+        "follow-up pull of a peer's own agent profile"
+      ],
+      "fullName": "follow-up pull of a peer's own agent profile a Core pulls the agents graph again when its connect-time pull lacked the peer's own profile",
+      "status": "passed",
+      "title": "a Core pulls the agents graph again when its connect-time pull lacked the peer's own profile",
+      "duration": 2706.1646660000006,
+      "failureMessages": [],
+      "meta": {},
+      "tags": []
+    }
+  ]
+}
