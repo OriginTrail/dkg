@@ -3,9 +3,9 @@
  * proofs and private access read it there, so a confirmed publish stores its statements once: nothing
  * goes into `<graph>/context/<on-chain id>`, the shared graph that assets of the older layout are
  * proven from (rs-scoped-promotion.test.ts). Releases up to 10.2.5 did put a copy there, so a node can
- * hold both kinds side by side. Real publisher, store and query engine over the mock chain.
+ * hold both kinds side by side; an update then removes the copy of the version it replaces. Real publisher, store and query engine over the mock chain.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import {
@@ -81,9 +81,9 @@ async function fixture() {
     return result;
   };
   /** What a release up to 10.2.5 left beside the asset's own graph. */
-  const addOldCopy = (asset: Asset, quads: Quad[]) => store.insert([
+  const addOldCopy = (asset: Asset, quads: Quad[], manifest: Parameters<typeof buildScopedMinimalMeta>[3] = []) => store.insert([
     ...quads.map(quad => ({ ...quad, graph: scopedData })),
-    ...buildScopedMinimalMeta(asset.ual, asset.kaId, asset.merkleRoot, [], scopedMeta),
+    ...buildScopedMinimalMeta(asset.ual, asset.kaId, asset.merkleRoot, manifest, scopedMeta),
   ]);
   const graphsHolding = async (subject: string) => {
     const result = await store.query(`SELECT DISTINCT ?g WHERE { GRAPH ?g { <${subject}> ?p ?o } }`);
@@ -101,7 +101,7 @@ async function fixture() {
     return computeFlatKCRootV10(rows.map(row => ({ subject: row['s'], predicate: row['p'], object: row['o'], graph: '' })), []);
   };
   const ownGraph = (ual: string) => knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 1));
-  return { store, eventBus, publish, update, addOldCopy, graphsHolding, names, provenRoot, ownGraph, scopedData };
+  return { store, eventBus, publish, update, addOldCopy, graphsHolding, names, provenRoot, ownGraph, scopedData, scopedMeta };
 }
 
 describe('a confirmed publish of a Knowledge Asset with content scope version 2', () => {
@@ -115,7 +115,10 @@ describe('a confirmed publish of a Knowledge Asset with content scope version 2'
     expect(await f.names('urn:asset:one')).toEqual(['"Old name"']);
     expect(await f.provenRoot(asset)).toEqual(asset.merkleRoot);
 
+    const query = vi.spyOn(f.store, 'query');
     const updated = await f.update(asset, [statement('urn:asset:one', NAME, 'New name')]);
+    expect(query.mock.calls.filter(([sparql]) => sparql.includes('/context/')), 'one lookup for an old copy').toHaveLength(1);
+    query.mockRestore();
 
     expect(await f.graphsHolding('urn:asset:one')).toEqual([f.ownGraph(asset.ual)]);
     expect(await f.names('urn:asset:one', 'verifiable-memory')).toEqual(['"New name"']);
@@ -152,8 +155,43 @@ describe('a confirmed publish of a Knowledge Asset with content scope version 2'
 
     const updated = await f.update(asset, [statement('urn:asset:old', NAME, 'Updated')]);
 
-    // The update replaces the asset's own graph. It does not touch the old copy, which the view still reads.
-    expect(await f.names('urn:asset:old', 'verifiable-memory')).toContain('"Updated"');
+    expect(await f.names('urn:asset:old', 'verifiable-memory')).toEqual(['"Updated"']);
+    expect(await f.names('urn:asset:old')).toEqual(['"Updated"']);
+    expect(await f.graphsHolding('urn:asset:old')).toEqual([f.ownGraph(asset.ual)]);
+    expect(await f.graphsHolding(asset.ual)).toEqual([contextGraphMetaUri(CG)]);
+    expect(await f.provenRoot(asset)).toEqual(updated.merkleRoot);
+  });
+
+  it('keeps the statements that an older asset with the same subject is proven from', async () => {
+    const f = await fixture();
+    const shared = [statement('urn:asset:shared', NAME, 'Shared'), statement('urn:asset:shared/.well-known/genid/part', NOTE, 'Part')];
+    const quads = [...shared, statement('urn:asset:shared-not', NAME, 'Own')];
+    const asset = await f.publish(quads);
+    await f.addOldCopy(asset, quads);
+    const older = { ual: 'did:dkg:31337/0x1111111111111111111111111111111111111111/5', kaId: 5n, merkleRoot: computeFlatKCRootV10(shared, []) };
+    await f.addOldCopy(older, shared, [{ rootEntity: 'urn:asset:shared', tokenId: 1n }]);
+
+    await f.update(asset, [statement('urn:asset:shared-not', NAME, 'Own, updated')]);
+
+    expect(await f.names('urn:asset:shared-not', 'verifiable-memory')).toEqual(['"Own, updated"']);
+    const left = await f.store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${f.scopedData}> { ?s ?p ?o } }`);
+    expect(computeFlatKCRootV10(left.type === 'quads' ? left.quads : [], [])).toEqual(older.merkleRoot);
+    expect(await f.graphsHolding(older.ual)).toEqual([f.scopedMeta]);
+    expect(await f.graphsHolding(asset.ual)).toEqual([contextGraphMetaUri(CG)]);
+  });
+
+  it('confirms the update when removing the old copy fails', async () => {
+    const f = await fixture();
+    const quads = [statement('urn:asset:old', NAME, 'Copied')];
+    const asset = await f.publish(quads);
+    await f.addOldCopy(asset, quads);
+    const remove = f.store.delete.bind(f.store);
+    const failing = vi.fn(async () => { throw new Error('store is busy'); });
+    f.store.delete = async rows => (rows.some(row => row.graph === f.scopedData) ? failing() : remove(rows));
+
+    const updated = await f.update(asset, [statement('urn:asset:old', NAME, 'Updated')]);
+
+    expect(failing).toHaveBeenCalledOnce();
     expect(await f.names('urn:asset:old')).toEqual(['"Updated"']);
     expect(await f.provenRoot(asset)).toEqual(updated.merkleRoot);
   });
