@@ -135,13 +135,30 @@ describe('the time limit of the join states', () => {
     try {
       const ids = ['a', 'b', 'c', 'd', 'e', 'f'];
       const host = listingHost(ids, [], async () => { now += 40; return APPROVED; });
+      const memberLists = vi.spyOn(host, 'getOwnCgMetaFacts');
       const rows = ids.map((id) => ({ id, callerInvolved: false }));
 
       const result = await withCallerJoinStates(host, rows, CALLER, { timeoutMs: 100, concurrency: 1 });
 
+      // The time ends during the first read of `c`: its second read and the graphs after it are left out.
       expect(host.readRequesterJoinRequestState).toHaveBeenCalledTimes(3);
-      expect(result.rows.filter((row) => row.joinState).map((row) => row.id)).toEqual(['a', 'b', 'c']);
+      expect(memberLists).toHaveBeenCalledTimes(2);
+      expect(result.rows.filter((row) => row.joinState).map((row) => row.id)).toEqual(['a', 'b']);
       expect(result.complete).toBe(false);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('is checked between the two reads of a single graph', async () => {
+    let now = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const host = listingHost(['a'], [], async () => { now += 120; return APPROVED; });
+      const memberList = vi.spyOn(host, 'getOwnCgMetaFacts');
+      const row = { id: 'a', callerInvolved: false };
+
+      await expect(withCallerJoinStates(host, [row], CALLER, { timeoutMs: 100, concurrency: 1 }))
+        .resolves.toEqual({ rows: [row], complete: false });
+      expect(memberList).not.toHaveBeenCalled();
     } finally { clock.mockRestore(); }
   });
 });

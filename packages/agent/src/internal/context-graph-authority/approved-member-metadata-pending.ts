@@ -125,13 +125,14 @@ async function ownMetadataNamesMember(
  * The approval of `contextGraphId` that waits for its member list: the node's
  * approved agent (`agentAddress`, when given, must be that agent), a durable
  * approval of its request, and the graph's own metadata that does not name the
- * member yet. `undefined` otherwise. A read that fails rejects.
+ * member yet. `undefined` otherwise. A read that fails rejects, and so does the
+ * second read when `deadline` (on the `performance.now()` clock) has passed.
  */
 export async function readApprovedMemberMetadataPending(
   agentObject: object,
   contextGraphId: string,
   agentAddress?: string,
-  options: JoinStateReadOptions = {},
+  { deadline, ...options }: JoinStateReadOptions & { readonly deadline?: number } = {},
 ): Promise<ApprovedMemberMetadataPending | undefined> {
   const agent = agentObject as ApprovedMemberMetadataAgent;
   const approved = agent.localApprovedAgentByCG.get(contextGraphId);
@@ -139,6 +140,9 @@ export async function readApprovedMemberMetadataPending(
   if (agentAddress !== undefined && agentAddress.toLowerCase() !== approved) return undefined;
   const request = await agent.readRequesterJoinRequestState(contextGraphId, approved, options);
   if (request?.status !== 'approved') return undefined;
+  if (deadline !== undefined && performance.now() >= deadline) {
+    throw new Error('No time left to read whether the member list has arrived');
+  }
   if (await ownMetadataNamesMember(agent, contextGraphId, approved, options)) return undefined;
   return {
     agentAddress: approved,
@@ -240,13 +244,13 @@ export async function withCallerJoinStates<Row extends CallerJoinStateRow>(
   let unread = approved.length;
   if (unread === 0) return { rows: listed, complete: true };
 
-  // A store that works in this thread keeps the timer from firing, so the clock is checked too.
+  // A store that works in this thread keeps the timer from firing, so the clock is checked before each read too.
   const deadline = performance.now() + limits.timeoutMs;
   await runBoundedOperation(
     (signal) => mapWithConcurrency(approved, limits.concurrency, async ([index, row]) => {
       if (signal.aborted || performance.now() >= deadline) return;
       try {
-        const pending = await readApprovedMemberMetadataPending(agent, row.id, caller, { signal });
+        const pending = await readApprovedMemberMetadataPending(agent, row.id, caller, { signal, deadline });
         if (signal.aborted) return;
         unread -= 1;
         if (pending !== undefined) listed[index] = { ...row, joinState: APPROVED_METADATA_PENDING_JOIN_STATE };
