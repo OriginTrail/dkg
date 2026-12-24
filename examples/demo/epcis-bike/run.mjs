@@ -14,18 +14,18 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 
+import { detectCli, REPO_ROOT } from './lib/cli-discovery.mjs';
 import * as fmt from './lib/format.mjs';
 import { EPCIS_CONTEXT } from './lib/epc-mapping.mjs';
 import { OPENING, PHASE_INTROS, CLOSING } from './lib/narrative.mjs';
 
 const SELF_DIR = dirname(fileURLToPath(import.meta.url));
 const FIXTURES = join(SELF_DIR, 'fixtures');
-const REPO_ROOT = resolve(SELF_DIR, '..', '..');
-const LOCAL_CLI = join(REPO_ROOT, 'packages/cli/dist/cli.js');
+const ETL_COMMAND = `node "${relative(process.cwd(), join(SELF_DIR, 'lib/etl.mjs'))}"`;
 
 const JSON_MODE = process.argv.includes('--json');
 const NO_PAUSE = process.argv.includes('--no-pause');
@@ -138,32 +138,6 @@ if (SKIP_CG_CREATE && !CG_INPUT.includes('/')) {
 }
 
 let CLI;
-
-async function detectCli() {
-  // Probe the local build the same way as the global CLI rather than
-  // trusting `existsSync` alone. `dist/cli.js` can exist but be stale or
-  // partially generated (incremental tsc fails mid-compile, leaving an
-  // unrunnable bundle); without this probe the demo hard-fails even when
-  // a working global `dkg` is installed. Falling back to the global CLI
-  // when the local build can't even print `--help` keeps the demo
-  // runnable in that scenario.
-  if (existsSync(LOCAL_CLI)) {
-    const localProbe = spawnSync('node', [LOCAL_CLI, 'epcis', '--help'], {
-      stdio: 'pipe',
-    });
-    if (localProbe.status === 0) {
-      return { cmd: 'node', baseArgs: [LOCAL_CLI], displayCmd: 'dkg' };
-    }
-  }
-  const probe = spawnSync('dkg', ['epcis', '--help'], { stdio: 'pipe' });
-  if (probe.status === 0) {
-    return { cmd: 'dkg', baseArgs: [], displayCmd: 'dkg' };
-  }
-  throw new Error(
-    'No CLI with `epcis` subcommand available.\n' +
-      `Build the local CLI: \`pnpm -C ${REPO_ROOT}/packages/cli build\`.`,
-  );
-}
 
 function runCli(args) {
   const fullArgs = [...CLI.baseArgs, ...args];
@@ -582,7 +556,7 @@ async function loadTraceManifest() {
   if (candidates.length === 0) {
     throw new Error(
       `No trace-<id>-bike-line.json manifest found in ${FIXTURES}. ` +
-        'Run `node demo/epcis-bike/lib/etl.mjs` first to generate fixtures.',
+        `Run \`${ETL_COMMAND}\` first to generate fixtures.`,
     );
   }
   if (candidates.length > 1) {
@@ -1010,7 +984,7 @@ async function phase1(trace) {
   if (eventFiles.length === 0) {
     emitFail(
       'phase-1-no-fixtures',
-      `No event-NN-*.json fixture files in ${FIXTURES}. Run \`node demo/epcis-bike/lib/etl.mjs\` to regenerate from the committed source, or check BIKE_SOURCE if you pointed the ETL at an external source.`,
+      `No event-NN-*.json fixture files in ${FIXTURES}. Run \`${ETL_COMMAND}\` to regenerate from the committed source, or check BIKE_SOURCE if you pointed the ETL at an external source.`,
       { fixturesDir: FIXTURES },
     );
     throw new Error(`Phase 1 cannot proceed: no fixture files in ${FIXTURES}`);
@@ -2074,7 +2048,7 @@ async function phase7(trace) {
 }
 
 async function main() {
-  CLI = await detectCli();
+  CLI = detectCli({ probe: spawnSync });
   await showOpening();
   const trace = await phase0();
   const captureIds = await phase1(trace);

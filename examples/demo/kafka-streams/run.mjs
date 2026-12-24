@@ -290,7 +290,7 @@ async function main() {
   if (!NODE2_HOME) {
     throw new Error(
       'NODE2_DKG_HOME is required for the cross-node verification step. ' +
-        'See demo/kafka-streams/README.md for the runbook.',
+        'See examples/demo/kafka-streams/README.md for the runbook.',
     );
   }
 

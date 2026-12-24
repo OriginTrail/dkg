@@ -8,11 +8,11 @@
  * content (double-encrypted: libp2p Noise + XChaCha20-Poly1305).
  *
  * Usage:
- *   node demo/relay-server.mjs [port]
+ *   node examples/demo/relay-server.mjs [port]
  *
  * Deploy on any machine with a public IP (VPS, cloud VM, port-forwarded host).
  * Agents connect to this relay using --relay flag:
- *   node demo/agent-a.mjs --relay /ip4/<PUBLIC_IP>/tcp/<PORT>/p2p/<RELAY_PEER_ID>
+ *   node examples/demo/agent-a.mjs --relay /ip4/<PUBLIC_IP>/tcp/<PORT>/p2p/<RELAY_PEER_ID>
  */
 
 import { DKGNode } from '@origintrail-official/dkg-core';
