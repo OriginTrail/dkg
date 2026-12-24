@@ -14,6 +14,7 @@ vi.mock('../src/config.js', async (importOriginal) => ({
   resolveContextGraphs: configMocks.resolveContextGraphs,
 }));
 
+import { UNSCOPED_QUERY_UNCHECKED_MESSAGE } from '@origintrail-official/dkg-core';
 import { ApiClient } from '../src/api-client.js';
 import { registerKnowledgeCommands } from '../src/commands/knowledge.js';
 
@@ -249,8 +250,10 @@ describe('knowledge query CLI output', () => {
     ['an empty SELECT', { type: 'bindings', bindings: [] }, 'No results.'],
     ['a false ASK', { type: 'boolean', value: false }, JSON.stringify({ type: 'boolean', value: false }, null, 2)],
   ])('prints why %s was not run on stderr, and keeps stdout as it was', async (_label, result, stdout) => {
-    const query = vi.fn().mockResolvedValueOnce({ result, denied }).mockResolvedValueOnce({ result });
-    vi.spyOn(ApiClient, 'connect').mockResolvedValue({ query } as unknown as ApiClient);
+    // Through the real client, which has to pass the reason on.
+    const answer = (body: object) => new Response(JSON.stringify(body), { status: 200 });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(answer({ result, denied })).mockResolvedValueOnce(answer({ result }));
+    vi.spyOn(ApiClient, 'connect').mockResolvedValue(new ApiClient(9200, 'token'));
 
     await commandProgram().parseAsync(['node', 'dkg', 'query', '-q', 'SELECT ?s WHERE { ?s ?p ?o }']);
     expect(vi.mocked(console.log).mock.calls).toEqual([[stdout]]);
@@ -260,5 +263,28 @@ describe('knowledge query CLI output', () => {
     await commandProgram().parseAsync(['node', 'dkg', 'query', 'team', '-q', 'SELECT ?s WHERE { ?s ?p ?o }']);
     expect(vi.mocked(console.log).mock.calls).toEqual([[stdout], [stdout]]);
     expect(console.error).toHaveBeenCalledTimes(1);
+  });
+
+  it('prints what to do, never "No results.", when the node cannot check every context graph', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(process, 'exit').mockImplementation(((code?: string | number | null) => {
+      throw new Error(`process.exit:${code}`);
+    }) as never);
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({
+      error: UNSCOPED_QUERY_UNCHECKED_MESSAGE, code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true,
+    }), { status: 503, headers: { 'Retry-After': '3' } }));
+    vi.spyOn(ApiClient, 'connect').mockResolvedValue(new ApiClient(9200, 'token'));
+    try {
+      const run = commandProgram().parseAsync(['node', 'dkg', 'query', '-q', 'SELECT ?s WHERE { ?s ?p ?o }'])
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await run).toMatchObject({ message: 'process.exit:1' });
+      expect(vi.mocked(console.error).mock.calls).toEqual([[UNSCOPED_QUERY_UNCHECKED_MESSAGE]]);
+      expect(console.log).not.toHaveBeenCalled();
+      // The command asks four more times before it gives up.
+      expect(fetchMock).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -3,6 +3,7 @@ import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import {
   DKG_ONTOLOGY,
   SYSTEM_CONTEXT_GRAPHS,
+  UNSCOPED_QUERY_UNCHECKED_MESSAGE,
   contextGraphDataGraphUri,
   contextGraphMetaGraphUri,
   contextGraphVerifiableMemoryUri,
@@ -798,6 +799,37 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     });
     if (strict) await expect(denied).rejects.toMatchObject({ code: 'QUERY_ACCESS_DENIED' });
     else await expect(denied).resolves.toEqual({ bindings: [], ...UNSCOPED_DENIAL });
+    expect(queryExecution).not.toHaveBeenCalled();
+  });
+
+  // The chain has no final answer for these graphs, so the retryable answer can last. Its sentence has to
+  // name the way out, and the mark tells the daemon to give that sentence.
+  it.each([
+    ['was deactivated on chain', 'chain-access-policy-unknown', async () => {
+      const setup = await fixture({ privateGraph: false });
+      vi.spyOn(setup.chain, 'isContextGraphActiveOnChain').mockResolvedValue(false);
+      return setup;
+    }],
+    ['somebody else created and never registered', 'finalized-name-absence-unaccepted', async () => {
+      const setup = await fixture({ privateGraph: false, publicGraph: false });
+      Reflect.set(setup.chain, 'contextGraphAuthorityIndexRevisionReader', {
+        resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes: async () => new Map(),
+        readContextGraphAuthorityIndexSnapshots: async () => new Map(),
+        readContextGraphAuthorityIndexRevisions: async () => new Map(),
+        whenIdle: async () => undefined,
+      });
+      setup.agent.setContextGraphSubscription('never-registered', {
+        subscribed: true, synced: true, syncMode: 'on-demand',
+      }, { persist: false });
+      return setup;
+    }],
+  ] as const)('names the way out each time while it knows a graph that %s', async (_label, reason, setup) => {
+    const { agent, queryExecution } = await setup();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const failure = await agent.query(anyMarkerQuery, { callerAgentAddress: OWNER }).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ ...AUTHORITY_UNAVAILABLE, unscoped: true, reason });
+      expect((failure as Error).message).toBe(`${UNSCOPED_QUERY_UNCHECKED_MESSAGE} (registered-chain/${reason}/chain)`);
+    }
     expect(queryExecution).not.toHaveBeenCalled();
   });
 

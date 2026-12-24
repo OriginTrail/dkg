@@ -7,6 +7,7 @@ import {
   SYSTEM_CONTEXT_GRAPHS,
   UNSCOPED_QUERY_DENIED_CODE,
   UNSCOPED_QUERY_DENIED_MESSAGE,
+  UNSCOPED_QUERY_UNCHECKED_MESSAGE,
 } from '@origintrail-official/dkg-core';
 import { GraphManager, storeLaneInflightLimit, type TripleStore } from '@origintrail-official/dkg-storage';
 import { QUERY_CATALOG_MAX_RESPONSE_BYTES, readWithinCatalogLimit, type QueryResult } from '@origintrail-official/dkg-query';
@@ -22,11 +23,13 @@ export const UNSCOPED_QUERY_ADMISSION_TIMEOUT_MS = 5_000;
 
 /**
  * No candidate refused the caller, but the read authority of at least one could not answer. It carries
- * the code a query that names the graph fails with. The caller named none, so neither does this error.
+ * the code a query that names the graph fails with. The caller named none, so neither does this error;
+ * `unscoped` tells the daemon to answer with the sentence for such a query.
  */
 export class UnscopedReadAuthorityUnavailableError extends Error {
   readonly code = CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE_CODE;
   readonly retryable = true;
+  readonly unscoped = true;
   readonly source: string;
   readonly reason: string;
   readonly dependency: UnavailableContextGraphReadAuthorityDecision['dependency'];
@@ -37,8 +40,7 @@ export class UnscopedReadAuthorityUnavailableError extends Error {
     options?: ErrorOptions,
   ) {
     super(
-      'Read authority for an unscoped query is temporarily unavailable; retry the query or specify contextGraphId '
-      + `(${decision.source}/${decision.reason}/${decision.dependency})`,
+      `${UNSCOPED_QUERY_UNCHECKED_MESSAGE} (${decision.source}/${decision.reason}/${decision.dependency})`,
       options,
     );
     this.name = 'UnscopedReadAuthorityUnavailableError';
