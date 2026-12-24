@@ -161,6 +161,16 @@ export const UNSCOPED_QUERY_DENIED_MESSAGE =
   'The query names no context graph, and you may not read every context graph this node knows of, '
   + 'so it was not run. Name one context graph (contextGraphId) to query it.';
 
+/**
+ * Said for an unscoped query while no context graph refuses the caller but at least one cannot be
+ * checked: the agent's error starts with it, and the daemon's retryable 503 carries it alone. That
+ * can last, when the chain has no final answer for a graph, so it names the way out first.
+ */
+export const UNSCOPED_QUERY_UNCHECKED_MESSAGE =
+  'The query names no context graph, and this node could not check yet whether you may read every '
+  + 'context graph it knows of, so it was not run. Name one context graph (contextGraphId) to query it, '
+  + 'or try again in a moment.';
+
 /** An unscoped query that this node's store cannot answer: 400, and naming a context graph is the way out. */
 export const UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH_CODE = 'UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH';
 

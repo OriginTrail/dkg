@@ -96,7 +96,7 @@ LIMIT 25
 
 When querying sub-graph-routed data, use named graph patterns with `GRAPH ?g { ... }`. Many empty-query bugs come from asking the default graph while the data lives in named graphs.
 
-Name the Context Graph whenever you can: `dkg query <context graph id> -q "SELECT ..."`, or `contextGraphId` in `POST /api/query`. A query without one runs only if you may read every Context Graph the node knows of. Otherwise the result is empty and the answer says why: `denied` with the code `UNSCOPED_QUERY_DENIED`, which `dkg query` prints. A node whose store runs as a server of its own, such as Oxigraph server or Blazegraph, cannot run such a query and answers `400 UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH`.
+Name the Context Graph whenever you can: `dkg query <context graph id> -q "SELECT ..."`, or `contextGraphId` in `POST /api/query`. A query without one runs only if you may read every Context Graph the node knows of. Otherwise the result is empty and the answer says why: `denied` with the code `UNSCOPED_QUERY_DENIED`, which `dkg query` prints. While the node cannot check every Context Graph, it answers a retryable `503 CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE`; that can last when the chain has no final answer for one of them, and naming a Context Graph is the way out. A node whose store runs as a server of its own, such as Oxigraph server or Blazegraph, cannot run such a query and answers `400 UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH`.
 
 ### Reads immediately after restart
 
