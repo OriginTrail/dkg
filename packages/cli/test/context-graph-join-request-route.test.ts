@@ -275,7 +275,7 @@ describe('POST /api/context-graph/{id}/request-join', () => {
 
       expect(error.httpStatus).toBe(502);
       expect(error.message).toBe(`The peer named as the curator did not accept the join request: ${refusal}`);
-      expect(error.responseBody).toEqual({ error: error.message, errors: [`nCurator: ${refusal}`] });
+      expect(error.responseBody).toEqual({ error: error.message, refusal, errors: [`nCurator: ${refusal}`] });
     });
 
     it.each(['unknown CG', 'not curator'])(

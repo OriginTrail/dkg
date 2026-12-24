@@ -249,7 +249,9 @@ export function formatJoinRequestError(err: unknown): string {
         'Try again in a moment once your node has discovered more peers, or ask the curator for an updated invite.';
     }
     const reasons = perPeer.join('; ');
-    const reachedAndRejected = perPeer.some(isCuratorAuthoritativeReason);
+    // Older daemons send no `refusal`: there the reasons have to tell.
+    const refused = typeof (err.body as { refusal?: unknown }).refusal === 'string';
+    const reachedAndRejected = refused || perPeer.some(isCuratorAuthoritativeReason);
     // The invite names the peer; nothing here proves that it is the curator.
     const headline = reachedAndRejected
       ? 'The peer named as the curator did not accept this join request.'
@@ -304,6 +306,10 @@ function hintForJoinRejectReasons(reasons: string, reachedAndRejected: boolean):
     }
     if (/unknown CG/i.test(reasons)) {
       return 'That peer doesn\'t recognise this context graph id — double-check the invite, ' +
+        'or ask the curator to share an updated one.';
+    }
+    if (/not curator/i.test(reasons)) {
+      return 'That peer is not the curator of this context graph — double-check the curator peer ID in the invite, ' +
         'or ask the curator to share an updated one.';
     }
     return null;

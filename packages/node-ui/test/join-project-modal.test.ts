@@ -228,6 +228,21 @@ describe('formatJoinRequestError', () => {
     },
   );
 
+  it('says that the invited peer is not the curator when that peer answers so', () => {
+    const msg = formatJoinRequestError(new HttpError(502, 'refused', {
+      error: 'The peer named as the curator did not accept the join request: not curator. '
+        + 'Check the context graph id and the curator peer id in the invite.',
+      refusal: 'not curator',
+      errors: ['kmTfyjRK: not curator'],
+    }));
+
+    expect(msg).toContain('did not accept this join request. Reason: kmTfyjRK: not curator.');
+    expect(msg).toContain('double-check the curator peer ID in the invite');
+    // Only that one peer was asked, and it did answer.
+    expect(msg).not.toContain("Couldn't deliver");
+    expect(msg).not.toContain('other peers');
+  });
+
   it('keeps the no-reachable-curator copy when errors[] is empty (transport failure, no per-peer detail)', () => {
     // No `errors[]` in the body means `forwardJoinRequest` had nothing
     // to record per peer (every dial failed silently / older daemon).

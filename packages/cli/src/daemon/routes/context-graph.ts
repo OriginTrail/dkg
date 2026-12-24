@@ -1303,6 +1303,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
               + (refusal === 'unknown CG' || refusal === 'not curator'
                 ? '. Check the context graph id and the curator peer id in the invite.'
                 : ''),
+          ...(refusal === undefined ? {} : { refusal }),
           ...(result.errors.length > 0 ? { errors: result.errors } : {}),
         });
       }
