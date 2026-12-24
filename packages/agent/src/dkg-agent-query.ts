@@ -18,7 +18,7 @@ import { resolveCallerDraftAccess, resolveWorkingMemoryIdentityAliases } from '.
 import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
 import { resolveRfc64PrivateReadRoster } from './rfc64/private-read-roster-v1.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { canReadUnscopedQuery } from './unscoped-query-admission.js';
+import { canReadUnscopedQuery, withUnscopedDenial } from './unscoped-query-admission.js';
 import {
   prepareUnscopedContextGraphReadChecks,
   type ContextGraphReadCheck,
@@ -674,7 +674,7 @@ export class QueryMethods extends DKGAgentBase {
         execute,
         denied: () => {
           this.log.info(ctx, 'Unscoped query denied because the caller cannot read every possible context graph');
-          return deniedResult(sparql, opts.accessDenied);
+          return withUnscopedDenial(deniedResult(sparql, opts.accessDenied));
         },
     }));
     logCompletedQuery(this, this.log, ctx, started, result.bindings?.length ?? 0, sparql, opts.redactQuery);

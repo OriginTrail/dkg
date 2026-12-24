@@ -232,3 +232,33 @@ describe('knowledge subscribe CLI sync lifetime', () => {
     }));
   });
 });
+
+describe('knowledge query CLI output', () => {
+  const denied = { code: 'UNSCOPED_QUERY_DENIED', message: 'Name one context graph to query it.' };
+
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['an empty SELECT', { type: 'bindings', bindings: [] }, 'No results.'],
+    ['a false ASK', { type: 'boolean', value: false }, JSON.stringify({ type: 'boolean', value: false }, null, 2)],
+  ])('prints why %s was not run on stderr, and keeps stdout as it was', async (_label, result, stdout) => {
+    const query = vi.fn().mockResolvedValueOnce({ result, denied }).mockResolvedValueOnce({ result });
+    vi.spyOn(ApiClient, 'connect').mockResolvedValue({ query } as unknown as ApiClient);
+
+    await commandProgram().parseAsync(['node', 'dkg', 'query', '-q', 'SELECT ?s WHERE { ?s ?p ?o }']);
+    expect(vi.mocked(console.log).mock.calls).toEqual([[stdout]]);
+    expect(vi.mocked(console.error).mock.calls).toEqual([[denied.message]]);
+
+    // Without a reason, as for a query that names a graph, nothing is added.
+    await commandProgram().parseAsync(['node', 'dkg', 'query', 'team', '-q', 'SELECT ?s WHERE { ?s ?p ?o }']);
+    expect(vi.mocked(console.log).mock.calls).toEqual([[stdout], [stdout]]);
+    expect(console.error).toHaveBeenCalledTimes(1);
+  });
+});
