@@ -2,9 +2,9 @@
 /**
  * What one run of the shared-memory expiry asks of the store, and what it
  * leaves alone: it looks up where expired roots are instead of trying every
- * graph, spares the current copy of a graph-scoped share, keeps an old share
- * that may be the only copy of a published asset, and removes a bounded number
- * of operations per run.
+ * graph, spares the current copy of a graph-scoped share, keeps what a share
+ * made with 10.0.6 or earlier put into the graph of an asset, and removes a
+ * bounded number of operations per run.
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -26,8 +26,6 @@ const AUTHOR = '0x1111111111111111111111111111111111111111';
 const HOUR = 60 * 60_000;
 const child = (root: string) => `${root}/.well-known/genid/b0`;
 const assetGraph = (n: number) => `${DATA}/0x2222222222222222222222222222222222222222/${n}`;
-/** The graph of the asset's published copy. */
-const published = (n: number) => assetGraph(n).replace('/_shared_memory/', '/_verifiable_memory/');
 const quad = (graph: string, subject: string, predicate = 'http://schema.org/name', object = '"x"'): Quad => ({ graph, subject, predicate, object });
 
 function operation(id: string, ageMs: number, roots: readonly string[] = []): Quad[] {
@@ -102,9 +100,9 @@ describe('shared-memory expiry', () => {
     const roots = Array.from({ length: 100 }, (_, i) => `urn:root:${i}`);
     await inner.insert([
       ...operation('old', HOUR, roots),
-      ...roots.flatMap((root, i) => [assetGraph(i % 2), published(i % 2)].flatMap((graph) => [quad(graph, root), quad(graph, child(root))])),
+      ...roots.flatMap((root) => [quad(DATA, root), quad(DATA, child(root))]),
+      quad(DATA, 'urn:neighbour:0'),
       ...Array.from({ length: 300 }, (_, n) => quad(assetGraph(n), `urn:neighbour:${n}`)),
-      ...[0, 1].map((n) => quad(published(n), `urn:neighbour:${n}`)),
       quad(META, roots[7]!, WORKSPACE_OWNER_PREDICATE, '"peer"'),
       quad(META, 'urn:neighbour:0', WORKSPACE_OWNER_PREDICATE, '"peer"'),
       quad(META, roots[7]!, 'urn:another:row'),
@@ -116,7 +114,7 @@ describe('shared-memory expiry', () => {
     await expect(run()).resolves.toBe(1);
 
     for (let n = 0; n < 300; n += 1) expect(await size(inner, assetGraph(n))).toBe(1);
-    for (const n of [0, 1]) expect(await size(inner, published(n))).toBe(101);
+    expect(await size(inner, DATA)).toBe(1);
     expect(await size(inner, META)).toBe(2);
     expect(await size(inner, META, roots[7]!)).toBe(1);
     expect([...owned.get(CG)!.keys()]).toEqual(['urn:neighbour:0']);
@@ -130,7 +128,7 @@ describe('shared-memory expiry', () => {
     const store = open();
     const root = 'urn:shared:root';
     const fresh = await share(store, 1, 0, [root, child(root)]);
-    await store.insert([...operation('old', HOUR, [root]), quad(DATA, root), quad(assetGraph(9), root), quad(published(9), root)]);
+    await store.insert([...operation('old', HOUR, [root]), quad(DATA, root)]);
 
     await expect(host(store).run()).resolves.toBe(1);
 
@@ -138,65 +136,65 @@ describe('shared-memory expiry', () => {
     expect(await size(store, META, fresh.op)).toBeGreaterThan(0);
     expect(await size(store, META, fresh.head)).toBeGreaterThan(0);
     expect(await size(store, DATA)).toBe(0);
-    expect(await size(store, assetGraph(9))).toBe(0);
   });
 
-  it('keeps an old share with its operation unless the published copy of its asset is here', async () => {
+  it('keeps an old share in the graph of its asset, with its operation and all that names', async () => {
     const inner = open();
-    const [only, both] = ['urn:only:here', 'urn:published:too'];
+    const [root, other, shared] = ['urn:in:asset', 'urn:in:shared:graph', 'urn:in:both'];
     await inner.insert([
-      ...operation('only', HOUR, [only, 'urn:shared:entity']), ...operation('both', HOUR, [both]),
-      ...[only, child(only), 'urn:shared:entity'].map((subject) => quad(assetGraph(1), subject)),
-      ...[assetGraph(2), published(2)].flatMap((graph) => [both, child(both), 'urn:shared:entity'].map((subject) => quad(graph, subject))),
-      ...[only, both].map((root) => quad(META, root, WORKSPACE_OWNER_PREDICATE, '"peer"')),
+      ...operation('stays', HOUR, [root, other]), ...operation('goes', HOUR, [shared]), ...operation('record', HOUR, ['urn:nowhere']),
+      ...[root, child(root)].map((subject) => quad(assetGraph(1), subject)),
+      ...[other, child(other), shared, child(shared)].map((subject) => quad(DATA, subject)),
+      ...[root, other, shared].map((subject) => quad(META, subject, WORKSPACE_OWNER_PREDICATE, '"peer"')),
     ]);
-    const record = await size(inner, META, `urn:dkg:share:${CG}:only`);
+    const record = await size(inner, META, `urn:dkg:share:${CG}:stays`);
     const { store, calls } = counted(inner);
     const { run, lines, owned } = host(store);
-    owned.set(CG, new Map([[only, 'peer'], [both, 'peer']]));
+    owned.set(CG, new Map([root, other, shared].map((subject) => [subject, 'peer'])));
 
-    await expect(run()).resolves.toBe(1);
+    await expect(run()).resolves.toBe(2);
 
-    expect(await size(inner, assetGraph(1))).toBe(3);
-    expect(await size(inner, META, `urn:dkg:share:${CG}:only`)).toBe(record);
-    expect(await size(inner, META, only)).toBe(1);
-    expect(await size(inner, META, `urn:dkg:share:${CG}:both`)).toBe(0);
-    expect(await size(inner, assetGraph(2), both) + await size(inner, assetGraph(2), child(both)) + await size(inner, META, both)).toBe(0);
-    expect(await size(inner, published(2))).toBe(3);
-    expect([...owned.get(CG)!.keys()]).toEqual([only]);
-    expect(lines).toEqual([`SWM cleanup for "${CG}": evicted 1 expired operation(s)`]);
+    expect(await size(inner, assetGraph(1))).toBe(2);
+    expect([await size(inner, DATA, other), await size(inner, DATA, child(other)), await size(inner, DATA)]).toEqual([1, 1, 2]);
+    expect(await size(inner, META, `urn:dkg:share:${CG}:stays`)).toBe(record);
+    expect(await size(inner, META)).toBe(record + 2);
+    expect([...owned.get(CG)!.keys()]).toEqual([root, other]);
+    expect(lines).toEqual([`SWM cleanup for "${CG}": evicted 2 expired operation(s)`]);
 
     // The next run does not look at it again, and still finds nothing to remove.
     calls.length = 0;
     await expect(run()).resolves.toBe(0);
     expect(calls.filter(({ source }) => source?.startsWith('agent.swmCleanup.')).map(({ source }) => source))
       .toEqual(['agent.swmCleanup.expiredOperations']);
-    expect(await size(inner, assetGraph(1))).toBe(3);
+    expect(await size(inner, assetGraph(1))).toBe(2);
 
     // The mark goes with the operation.
     expect(await size(inner, STORAGE_ACK_LEDGER_GRAPH)).toBe(2);
     await inner.update!(storageAckLedgerOrphansDeleteUpdate());
     expect(await size(inner, STORAGE_ACK_LEDGER_GRAPH)).toBe(2);
-    await inner.deleteByPattern({ graph: META, subject: `urn:dkg:share:${CG}:only` });
+    await inner.deleteByPattern({ graph: META, subject: `urn:dkg:share:${CG}:stays` });
     await inner.update!(storageAckLedgerOrphansDeleteUpdate());
     expect(await size(inner, STORAGE_ACK_LEDGER_GRAPH)).toBe(0);
   });
 
-  it('keeps an old share whole when the published copy here lacks a row of it', async () => {
-    const store = open();
-    const roots = [1, 2, 3].map((n) => `urn:old:${n}`);
-    await store.insert(roots.flatMap((root, i) => [
-      ...operation(`old-${i}`, HOUR, [root]), quad(assetGraph(i), root), quad(assetGraph(i), child(root)), quad(published(i), root),
-    ]));
-    await store.insert([
-      quad(published(1), child(roots[1]!)), quad(published(1), 'urn:more'),
-      quad(published(2), child(roots[2]!), 'http://schema.org/name', '"another value"'),
-    ]);
+  it('keeps every row of a newer version that arrives while the run is on its way', async () => {
+    const inner = open();
+    const root = 'urn:entity';
+    const graph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.SharedWorkingMemory, createGraphKnowledgeAssetScope(`did:dkg:otp:20430/${AUTHOR}/7`, 1));
+    await inner.insert([...operation('old', HOUR, [root]), quad(graph, root)]);
+    const query = inner.query.bind(inner);
+    let newer: Awaited<ReturnType<typeof share>> | undefined;
+    inner.query = async (sparql, options) => {
+      const result = await query(sparql, options);
+      if (options?.source === 'agent.swmCleanup.currentCopies') newer ??= await share(inner, 7, 0, [root, child(root)]);
+      return result;
+    };
 
-    await expect(host(store).run()).resolves.toBe(1);
+    await host(inner).run();
 
-    expect(await Promise.all([0, 1, 2].map((n) => size(store, assetGraph(n))))).toEqual([2, 0, 2]);
-    expect(await Promise.all([0, 1, 2].map((n) => size(store, published(n))))).toEqual([1, 3, 2]);
+    expect(newer!.graph).toBe(graph);
+    expect(await size(inner, graph)).toBe(2);
+    expect(await size(inner, META, newer!.head)).toBeGreaterThan(0);
   });
 
   it('goes on past old shares that stay, however many they are', async () => {
@@ -215,28 +213,18 @@ describe('shared-memory expiry', () => {
     expect(await size(store, META)).toBe(4 * keep);
   });
 
-  it('finds the published copy of an asset under the other spelling of its author, and in the sub-graph of the share', async () => {
+  it('keeps an old share of a sub-graph as well', async () => {
     const store = open();
-    const author = '0xABCDEFabcdefABCDEFabcdefABCDEFabcdefABCD';
-    const inSubGraph = `did:dkg:context-graph:${CG}/notes`;
-    const subMeta = `${inSubGraph}/_shared_memory_meta`;
-    const shares = [
-      { meta: META, base: `did:dkg:context-graph:${CG}`, n: 1, copy: `did:dkg:context-graph:${CG}` },
-      { meta: subMeta, base: inSubGraph, n: 2, copy: inSubGraph },
-      { meta: subMeta, base: inSubGraph, n: 3, copy: `did:dkg:context-graph:${CG}` },
-      { meta: subMeta, base: inSubGraph, n: 4, copy: undefined },
-    ];
-    for (const { meta, base, n, copy } of shares) {
-      await store.insert([
-        ...operation(`old-${n}`, HOUR, [`urn:old:${n}`]).map((row) => ({ ...row, graph: meta })),
-        quad(`${base}/_shared_memory/${author}/${n}`, `urn:old:${n}`),
-        ...(copy ? [quad(`${copy}/_verifiable_memory/${author.toLowerCase()}/${n}`, `urn:old:${n}`)] : []),
-      ]);
-    }
+    const base = `did:dkg:context-graph:${CG}/notes`;
+    const inAsset = assetGraph(1).replace(DATA, `${base}/_shared_memory`);
+    await store.insert([
+      ...['stays', 'goes'].flatMap((id) => operation(id, HOUR, [`urn:${id}`])).map((row) => ({ ...row, graph: `${base}/_shared_memory_meta` })),
+      quad(inAsset, 'urn:stays'), quad(`${base}/_shared_memory`, 'urn:goes'),
+    ]);
 
-    await expect(host(store).run()).resolves.toBe(3);
+    await expect(host(store).run()).resolves.toBe(1);
 
-    for (const { base, n, copy } of shares) expect(await size(store, `${base}/_shared_memory/${author}/${n}`)).toBe(copy ? 0 : 1);
+    expect([await size(store, inAsset), await size(store, `${base}/_shared_memory`)]).toEqual([1, 0]);
   });
 
   it.each([true, false])('keeps an entity whose name only begins like an expired one (store with updates: %s)', async (updates) => {
