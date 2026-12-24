@@ -3799,18 +3799,18 @@ export class DKGAgent extends DKGAgentBase {
         sourceLayer: 'swm' | 'vm',
         opts?: AssertionPullFromOptions & { agentAddress?: string },
       ): Promise<AssertionPullFromResult> {
-        const pullAgentAddress = opts?.agentAddress ?? agentAddress;
-        return agent.publisher.assertionPullFrom(contextGraphId, name, pullAgentAddress, sourceLayer, {
+        return agent.publisher.assertionPullFrom(contextGraphId, name, opts?.agentAddress ?? agentAddress, sourceLayer, {
           ...(opts?.subGraphName !== undefined ? { subGraphName: opts.subGraphName } : {}),
           ...(opts?.recoverExact !== undefined ? { recoverExact: opts.recoverExact } : {}),
           ...(opts?.onConflict !== undefined ? { onConflict: opts.onConflict } : {}),
         });
       },
+      /** Reopen a published KA as an empty draft, to replace its whole content. The published copy is not read. */
+      reopenEmpty: (contextGraphId: string, name: string) => agent.publisher.assertionReopenEmpty(contextGraphId, name, agentAddress),
       ...durableAssertionShareMethods(agent, agentAddress,
         message => agent.log.warn(createOperationContext('share'), message)),
       async discard(contextGraphId: string, name: string, opts?: { subGraphName?: string; agentAddress?: string }): Promise<void> {
-        const discardAgentAddress = opts?.agentAddress ?? agentAddress;
-        return agent.publisher.assertionDiscard(contextGraphId, name, discardAgentAddress, opts?.subGraphName);
+        return agent.publisher.assertionDiscard(contextGraphId, name, opts?.agentAddress ?? agentAddress, opts?.subGraphName);
       },
 
       /**

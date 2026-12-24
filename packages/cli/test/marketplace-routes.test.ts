@@ -594,7 +594,7 @@ describe('the Marketplace Context Graph at boot', () => {
     const node = {
       assertion: {
         history: vi.fn(async () => (state === undefined ? null : { state })),
-        pullFrom: step('pullFrom'), discard: step('discard'), create: step('create'), write: step('write'), promote: step('promote'),
+        pullFrom: step('pullFrom'), reopenEmpty: step('reopenEmpty'), discard: step('discard'), create: step('create'), write: step('write'), promote: step('promote'),
       },
       publishFromFinalizedAssertion: vi.fn(async () => ({ status, kaId: 42n })),
       recoverRfc64ConfirmedCatalogObligationV1: vi.fn(async () => undefined),
@@ -615,8 +615,8 @@ describe('the Marketplace Context Graph at boot', () => {
     expect(published).toEqual({
       undefined: ['create', 'write', 'promote'],
       promoted: ['pullFrom:swm', 'discard', 'create', 'write', 'promote'],
-      published: ['pullFrom:vm', 'discard', 'create', 'write', 'promote'],
-      finalized: ['pullFrom:vm', 'discard', 'create', 'write', 'promote'],
+      published: ['reopenEmpty', 'discard', 'create', 'write', 'promote'],
+      finalized: ['reopenEmpty', 'discard', 'create', 'write', 'promote'],
       created: ['discard', 'create', 'write', 'promote'],
       discarded: ['create', 'write', 'promote'],
     });
