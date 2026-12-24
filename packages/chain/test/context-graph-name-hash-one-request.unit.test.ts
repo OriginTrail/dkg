@@ -431,6 +431,8 @@ describe('Context Graph names read in one request', () => {
 
   it('fails when a second graph takes the name while the found one is read on its own', async () => {
     const c = chain(75);
+    // The anchor block stays at 75, so that no other check can end this lookup.
+    c.state.anchorLatestId = 75n;
     c.names.set(3n, NAME_HASH);
     for (const endpoint of c.endpoints) {
       endpoint.onTogether = (ids) => { if (ids.length === 1) throw timeout(); };
@@ -554,6 +556,8 @@ describe('Context Graph names read in one request', () => {
 
   it('fails when a second graph takes the name while the found one is checked', async () => {
     const c = chain(75);
+    // The anchor block stays at 75, so that no other check can end this lookup.
+    c.state.anchorLatestId = 75n;
     c.names.set(3n, NAME_HASH);
     for (const endpoint of c.endpoints) {
       endpoint.onTogether = (ids) => { if (ids.length === 1) { c.state.latestId = 76n; c.names.set(76n, NAME_HASH); } };
