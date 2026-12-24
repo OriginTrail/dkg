@@ -109,9 +109,59 @@ def test_status_distinguishes_offline_queue_from_connected_identity(provider_fac
     online = json.loads(provider.handle_tool_call("dkg_status", {}))
     assert online == {"status": "connected", "daemon_url": "http://127.0.0.1:9200", "node": {"peerId": "peer-local"}, "context_graphs": {"peerId": "peer-local"}, "assertion_id": "memory", "agent_name": "hermes", "session_id": provider._session_id, "turn_count": 0}
     provider._offline = True
+    provider_factory.health.return_value = False
     provider.on_memory_write("add", "memory", "fact")
     offline = json.loads(provider.handle_tool_call("dkg_status", {}))
     assert offline == {"status": "offline", "daemon_url": "http://127.0.0.1:9200", "cached_memory_entries": 1, "cached_user_entries": 0, "queued_writes": 1}
+
+
+def test_status_is_offline_when_the_node_stops_during_the_session(provider_factory):
+    provider = provider_factory()
+    connected = json.loads(provider.handle_tool_call("dkg_status", {}))
+    refused = {"success": False, "error": "Connection refused"}
+    provider_factory.get.return_value = refused
+    stopped = json.loads(provider.handle_tool_call("dkg_status", {}))
+    assert stopped == {**connected, "status": "offline", "node": refused, "context_graphs": refused}
+    # The other tools still ask the node, so they work again as soon as it is back.
+    provider_factory.get.return_value = {"rows": []}
+    assert json.loads(provider.handle_tool_call("dkg_wallet_balances", {})) == {"rows": []}
+    provider_factory.get.return_value = {"peerId": "peer-local"}
+    assert json.loads(provider.handle_tool_call("dkg_status", {})) == connected
+
+
+def test_status_connects_a_session_that_started_before_the_node(provider_factory):
+    provider_factory.health.return_value = False
+    provider = provider_factory()
+    assert json.loads(provider.handle_tool_call("dkg_status", {}))["status"] == "offline"
+    assert "offline" in json.loads(provider.handle_tool_call("dkg_wallet_balances", {}))["error"]
+    provider_factory.post.assert_not_called()
+    provider_factory.get.assert_not_called()
+
+    provider_factory.health.return_value = True
+    connected = json.loads(provider.handle_tool_call("dkg_status", {}))
+    assert connected["status"] == "connected" and connected["node"] == {"peerId": "peer-local"}
+    assert connected["assertion_id"] == "memory"  # the memory is opened, as at a start
+    assert json.loads(provider.handle_tool_call("dkg_wallet_balances", {})) == {"peerId": "peer-local"}
+    provider_factory.post.reset_mock()
+    provider.handle_tool_call("dkg_status", {})
+    provider_factory.post.assert_not_called()  # opened only once
+
+
+def test_connecting_late_sends_the_queue_and_imports_the_local_files(provider_factory):
+    memories = provider_factory.home / "memories"
+    memories.mkdir()
+    (memories / "USER.md").write_text("likes tea")
+    provider_factory.health.return_value = False
+    provider = provider_factory(hermes_home=str(provider_factory.home))
+    provider.sync_turn("question", "answer")
+    assert json.loads(provider.handle_tool_call("dkg_status", {}))["queued_writes"] == 1
+    provider_factory.post.assert_not_called()
+
+    provider_factory.health.return_value = True
+    provider.handle_tool_call("dkg_status", {})
+    assert [call.args[0] for call in provider_factory.post.call_args_list] == [
+        "/api/knowledge-assets", "/api/hermes-channel/persist-turn", "/api/knowledge-assets/memory/wm/write"]
+    assert provider._cache["queued_writes"] == []
 
 
 @pytest.mark.parametrize("quads", [None, "invalid", [42], [{"subject": "urn:s"}], []])

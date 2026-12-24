@@ -1,6 +1,7 @@
 """Exercise requests itself against a loopback HTTP server, without a DKG daemon."""
 
 import json
+import socket
 import threading
 from collections import deque
 from email import policy
@@ -22,10 +23,12 @@ def daemon():
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             received.append(SimpleNamespace(method=self.command, path=self.path,
                                             headers=self.headers, body=body))
-            status, content_type, payload = responses.popleft() if responses else (
-                500, "text/plain", b"Unexpected extra request")
+            status, content_type, payload, extra = responses.popleft() if responses else (
+                500, "text/plain", b"Unexpected extra request", {})
             self.send_response(status)
             self.send_header("Content-Type", content_type)
+            for name, value in extra.items():
+                self.send_header(name, value)
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
@@ -40,9 +43,9 @@ def daemon():
     worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     worker.start()
 
-    def reply(body, status=200, content_type="application/json"):
+    def reply(body, status=200, content_type="application/json", headers=None):
         payload = json.dumps(body).encode() if content_type == "application/json" else body.encode()
-        responses.append((status, content_type, payload))
+        responses.append((status, content_type, payload, headers or {}))
 
     try:
         yield SimpleNamespace(url=f"http://127.0.0.1:{server.server_port}", requests=received, reply=reply)
@@ -149,6 +152,78 @@ def test_get_http_rejection_is_not_returned_as_a_success_body(client, daemon):
     assert result["success"] is False
     assert "503" in result["error"]
     assert "peerId" not in result
+
+
+@pytest.fixture(params=["read", "read with a query", "file import", "write"])
+def refused_request(request, client, tmp_path):
+    """One request of each kind that decodes the node's refusal."""
+    source = tmp_path / "notes.md"
+    source.write_text("# Notes", encoding="utf-8")
+    return {
+        "read": lambda: client.list_join_requests("team"),
+        "read with a query": lambda: client.assertion_history("notes", "team", agent_address="0xabc"),
+        "file import": lambda: client.import_assertion_file("notes", "team", str(source)),
+        "write": lambda: client.write_assertion("notes", "team", []),
+    }[request.param]
+
+
+def test_every_request_reports_the_nodes_own_refusal(refused_request, daemon):
+    daemon.reply({"error": "Only the curator can do this; sent Bearer fixture-token", "code": "NOT_CURATOR",
+                  "message": "Refused", "hint": "Ask the curator, not fixture-token"}, status=403)
+    assert refused_request() == {
+        "success": False, "error": "Only the curator can do this; sent Bearer [REDACTED]", "code": "NOT_CURATOR",
+        "message": "Refused", "hint": "Ask the curator, not [REDACTED]"}
+    assert len(daemon.requests) == 1
+
+
+@pytest.mark.parametrize("body,header,hint", [
+    ({"error": "Too many requests"}, "60", {"retryAfterSeconds": 60}),
+    ({"error": "Starting", "retryable": True}, "3", {"retryable": True, "retryAfterSeconds": 3}),
+    ({"error": "Starting", "retryAfterSeconds": 9}, "3", {"retryAfterSeconds": 9}),
+    ({"error": "Starting"}, "Wed, 21 Oct 2026 07:28:00 GMT", {}),
+])
+def test_every_request_passes_on_the_nodes_retry_hint(refused_request, daemon, body, header, hint):
+    daemon.reply(body, status=503, headers={"Retry-After": header})
+    assert refused_request() == {"success": False, "error": body["error"], **hint}
+
+
+@pytest.mark.parametrize("body,content_type,code", [
+    ({}, "application/json", {}), ("", "text/plain", {}),
+    ({"code": "CONTEXT_GRAPH_NOT_FOUND"}, "application/json", {"code": "CONTEXT_GRAPH_NOT_FOUND"}),
+])
+def test_a_refusal_without_a_reason_names_the_http_status_and_no_url(refused_request, daemon, body, content_type, code):
+    daemon.reply(body, status=404, content_type=content_type)
+    assert refused_request() == {"success": False, "error": "404 Client Error: Not Found", **code}
+
+
+def test_a_refused_read_never_passes_for_data(client, daemon):
+    refusal = {"error": "Still starting", "peerId": "should-not-be-used", "agentAddress": "0xabc", "multiaddrs": None}
+    daemon.reply(refusal, status=503)
+    assert client.status() == {"success": False, "error": "Still starting"}
+    daemon.reply(refusal, status=503)
+    daemon.reply(refusal, status=503)
+    assert client._resolve_agent_address() is None
+
+
+def test_a_file_the_node_could_not_extract_reports_the_extraction_error(client, daemon, tmp_path):
+    source = tmp_path / "notes.md"
+    source.write_text("# Notes", encoding="utf-8")
+    extraction = {"status": "failed", "tripleCount": 0, "pipelineUsed": "text/markdown",
+                  "error": "A literal is larger than the limit", "code": "LITERAL_TOO_LARGE", "limitBytes": 10}
+    daemon.reply({"assertionUri": "urn:notes", "fileHash": "abc", "extraction": extraction}, status=400)
+    assert client.import_assertion_file("notes", "team", str(source)) == {
+        "success": False, "error": "A literal is larger than the limit", "code": "LITERAL_TOO_LARGE",
+        "assertionUri": "urn:notes", "fileHash": "abc", "extraction": extraction}
+
+
+def test_a_request_that_never_reached_the_node_leaves_its_query_out(client):
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        client.base_url = f"http://127.0.0.1:{closed.getsockname()[1]}"
+    result = client.assertion_history("notes", "private-team", agent_address="0xabc")
+    assert result["success"] is False
+    assert "/api/knowledge-assets/notes" in result["error"]
+    assert "private-team" not in result["error"] and "0xabc" not in result["error"]
 
 
 @pytest.mark.parametrize("extension,mime", [("md", "text/markdown"), ("ttl", "text/turtle"),

@@ -164,6 +164,52 @@ def _is_bearer_token_char(char: str) -> bool:
     return char.isascii() and (char.isalnum() or char in "._~+/=-")
 
 
+def _redact(value: Any, token: Optional[str]) -> Any:
+    """``redact_text`` for every string in a JSON value."""
+    if isinstance(value, str):
+        return redact_text(value, token)
+    if isinstance(value, list):
+        return [_redact(item, token) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact(item, token) for key, item in value.items()}
+    return value
+
+
+def _request_failure(exc: Exception, token: Optional[str]) -> Dict[str, Any]:
+    """The result of a request that raised: the node's refusal, or why no answer came.
+
+    A refusal keeps the node's JSON body (its ``code``, ``retryable``, ``hint``, …)
+    with ``success: False``, its reason as ``error`` and the ``Retry-After`` header as
+    ``retryAfterSeconds``. A refusal without a reason gets the HTTP status line. The
+    query of the request's URL stays out of the text ``requests`` writes.
+    """
+    response = getattr(exc, "response", None)
+    if response is None:
+        text = re.sub(r"(/api/[^\s?'\"]*)\?[^\s'\"]*", r"\1", str(exc))
+        return {"success": False, "error": redact_text(text, token)}
+    try:
+        body = response.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict):
+        body = {"error": getattr(response, "text", "")}
+    failure = _redact(body, token)
+    failure["success"] = False
+    status_line = str(exc).split(" for url: ")[0]
+    failure["error"] = redact_text(str(failure.get("error") or failure.get("message") or status_line), token)
+    retry_after = str(getattr(response, "headers", {}).get("Retry-After", ""))
+    if retry_after.isdecimal():
+        failure.setdefault("retryAfterSeconds", int(retry_after))
+    return failure
+
+
+# What a refused read keeps. Its callers look for data in the result (peerId,
+# multiaddrs, quads, contextGraphs) without asking first whether the read succeeded.
+_READ_REFUSAL_FIELDS = (
+    "success", "error", "message", "code", "reason", "hint", "outcome", "retryable", "retryAfterSeconds",
+)
+
+
 def _looks_already_exists(message: Any) -> bool:
     lower = str(message or "").lower()
     return "already exists" in lower or "already exist" in lower or "already registered" in lower
@@ -331,7 +377,8 @@ class DKGClient:
             r.raise_for_status()
             return r.json()
         except Exception as e:
-            return {"success": False, "error": redact_text(str(e), self._token)}
+            failure = _request_failure(e, self._token)
+            return {key: failure[key] for key in _READ_REFUSAL_FIELDS if key in failure}
 
     def _timeout_for(self, long_mutation: bool) -> Any:
         # (connect, read): connecting keeps the short deadline, because a daemon
@@ -353,24 +400,7 @@ class DKGClient:
         except Exception as e:
             if long_mutation and _is_read_timeout(e):
                 return _outcome_unknown(path, self.long_mutation_timeout)
-            response = getattr(e, "response", None)
-            if response is not None:
-                try:
-                    body = response.json()
-                    if isinstance(body, dict):
-                        body = dict(body)
-                        body.setdefault("success", False)
-                        if body.get("error") is not None:
-                            body["error"] = redact_text(str(body.get("error")), self._token)
-                        elif body.get("message") is not None:
-                            body["error"] = redact_text(str(body.get("message")), self._token)
-                        return body
-                except Exception:
-                    pass
-                response_text = getattr(response, "text", "")
-                if response_text:
-                    return {"success": False, "error": redact_text(str(response_text), self._token)}
-            return {"success": False, "error": redact_text(str(e), self._token)}
+            return _request_failure(e, self._token)
 
     # -- Health ----------------------------------------------------------------
 
@@ -766,7 +796,12 @@ class DKGClient:
         except Exception as e:
             if _is_read_timeout(e):
                 return _outcome_unknown(route, self.long_mutation_timeout)
-            return {"success": False, "error": redact_text(str(e), self._token)}
+            failure = _request_failure(e, self._token)
+            extraction = failure.get("extraction")
+            if isinstance(extraction, dict):
+                # The node took the file but could not extract it: the reason is in there.
+                failure.update({key: extraction[key] for key in ("error", "code") if extraction.get(key)})
+            return failure
 
     def _import_path_allowed(self, path: Path) -> bool:
         if not self._import_roots:

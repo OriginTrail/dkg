@@ -1153,6 +1153,7 @@ class DKGMemoryProvider(MemoryProvider):
         self._context_graph: str = ""
         self._assertion_id: str = ""
         self._session_id: str = ""
+        self._hermes_home: str = ""
         self._agent_name: str = ""
         self._offline: bool = False
         self._lock = threading.Lock()
@@ -1177,7 +1178,7 @@ class DKGMemoryProvider(MemoryProvider):
         )
         self._cache = _load_cache(self._agent_name)
         self._context_graph = self._config.get("context_graph", "agent-context")
-        memory_assertion = self._config.get("memory_assertion") or "memory"
+        self._hermes_home = kwargs.get("hermes_home", "")
 
         # Create HTTP client
         from .client import DKGClient
@@ -1192,6 +1193,12 @@ class DKGMemoryProvider(MemoryProvider):
             logger.warning("[dkg] Daemon unreachable — starting in offline mode")
             self._offline = True
             return
+        self._connect()
+
+    def _connect(self) -> None:
+        """Open this agent's memory on a node that answers, and leave offline mode."""
+        self._offline = False
+        memory_assertion = self._config.get("memory_assertion") or "memory"
 
         # Create or resolve assertion for this agent's Working Memory
         result = self._client.create_assertion(
@@ -1231,7 +1238,7 @@ class DKGMemoryProvider(MemoryProvider):
 
         # Backlog import: if DKG assertion is empty and local MEMORY.md/USER.md
         # exist, import them so the agent doesn't start with blank memory.
-        self._backlog_import_if_needed(kwargs.get("hermes_home", ""))
+        self._backlog_import_if_needed(self._hermes_home)
 
     def system_prompt_block(self) -> str:
         """Recall facts from DKG assertion for system prompt injection."""
@@ -1805,6 +1812,9 @@ class DKGMemoryProvider(MemoryProvider):
         })
 
     def _handle_status(self, args: Dict[str, Any]) -> str:
+        # The node may have come up after Hermes: ask it again, as the start did.
+        if self._offline and self._client and self._client.health_check():
+            self._connect()
         if self._offline:
             return json.dumps({
                 "status": "offline",
@@ -1817,7 +1827,8 @@ class DKGMemoryProvider(MemoryProvider):
         status = self._client.status()
         cg_list = self._client.list_context_graphs()
         return json.dumps({
-            "status": "connected",
+            # Not kept in `_offline`: the other tools would then stop asking the node.
+            "status": "offline" if _client_result_failed(status) else "connected",
             "daemon_url": self._config.get("daemon_url"),
             "node": status,
             "context_graphs": cg_list,
