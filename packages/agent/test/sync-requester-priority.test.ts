@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createOperationContext, PROTOCOL_SYNC_CHANGELOG, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
+import { createOperationContext, PROTOCOL_SYNC_CHANGELOG, syncProgressUsage, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
 import {
   runDurableSync,
   type DurableSyncFetchRequest,
@@ -192,8 +192,11 @@ describe('requester per-CG priority admission', () => {
       return work();
     });
     (agent.log as { info: (ctx: unknown, message: string) => void }).info = (_ctx, message) => { lines.push(message); };
+    syncProgressUsage.reset();
     const summary = await (LifecycleSyncMethods.prototype.runLegacyDurableSync as any).call(agent, ctx, 'peer', ['first', 'second']);
     expect(summary.deferredBackpressure).toBe(1);
+    // Counted for the `sync_progress` line whoever reported it, once, for the graph that was put off.
+    expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: { count: 1, atLeast: false } });
     expect(lines.filter((line) => line.startsWith('Deferring'))).toEqual(count === 0 ? [] : [
       'Deferring durable sync at CG second due to local backpressure: busy',
     ]);

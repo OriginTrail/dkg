@@ -4,7 +4,7 @@
  * ask to connect and admit the peer on every round inside the window.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { createOperationContext, ed25519Sign } from '@origintrail-official/dkg-core';
+import { createOperationContext, ed25519Sign, syncProgressUsage } from '@origintrail-official/dkg-core';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
 import { NetworkAdmissionCoordinator } from '../src/p2p/network-admission-coordinator.js';
 import { NetworkAdmissionService } from '../src/p2p/network-admission.js';
@@ -118,6 +118,30 @@ describe('durable recovery and a peer whose identity probe backs off (GH#3579)',
     expect(h.sendIdentityProbe).toHaveBeenCalledOnce();
     expect(h.log.warn).toHaveBeenCalledOnce();
     expect(h.log.debug).toHaveBeenCalledOnce();
+  });
+
+  it('counts a failed probe once however many callers waited for it, and each ask that its backoff then skips', async () => {
+    const h = recoveryHost();
+    syncProgressUsage.reset();
+
+    await expect(Promise.all([h.admit('Sync reconciler'), h.admit('Connected catchup peer')])).resolves.toEqual([false, false]);
+    expect(h.sendIdentityProbe).toHaveBeenCalledOnce();
+    expect(syncProgressUsage.take()).toMatchObject({
+      probeFailures: 1, probeFailedPeers: { count: 1, atLeast: false }, peerSkips: 0, skippedPeers: { count: 0, atLeast: false },
+    });
+
+    for (let call = 0; call < 3; call += 1) await expect(h.admit('Sync reconciler')).resolves.toBe(false);
+    // A recovery round leaves the peer out before it asks.
+    await expect(h.recover()).resolves.toMatchObject({ outcome: 'no-progress' });
+    expect(syncProgressUsage.take()).toMatchObject({
+      probeFailures: 0, peerSkips: 4, skippedPeers: { count: 1, atLeast: false }, recovering: { count: 0, atLeast: false },
+    });
+
+    // An admitted peer is neither.
+    h.advance(20_000);
+    h.makeReachable();
+    await expect(h.admit('Sync reconciler')).resolves.toBe(true);
+    expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 0, peerSkips: 0 });
   });
 
   it('still warns for an admission failure that no other owner logs, and rethrows a caller abort', async () => {

@@ -74,7 +74,7 @@ import { ProtocolRouter, GossipSubManager, DKGEvent,
   InMemoryMessageIdempotencyStore,
   InMemoryProtocolOutboxStore,
   assertBoundedProtocolOutboxStore,
-  tripleContentV10,
+  tripleContentV10, syncProgressUsage,
 } from '@origintrail-official/dkg-core';
 import type { RandomSamplingRepairOperation } from '@origintrail-official/dkg-random-sampling';
 import { GraphManager, asChangelogReader, type ChangelogReader, type TripleStore, type Quad } from '@origintrail-official/dkg-storage';
@@ -4487,7 +4487,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // A skip inside a failed probe's backoff ran no probe: the peer is not
       // admitted yet. The coordinator logged the failed probe itself, once,
       // with that backoff, so this caller's label goes to debug (GH#3579).
-      if (err instanceof NetworkAdmissionProbeBackoffError) return false;
+      if (err instanceof NetworkAdmissionProbeBackoffError) { syncProgressUsage.recordPeerSkip(peerId); return false; }
       const message = err instanceof Error ? err.message : String(err);
       if (err instanceof NetworkAdmissionProbeError) {
         this.log.debug(ctx, `${label} peer ${peerId.slice(-8)} not admitted: ${message}`);

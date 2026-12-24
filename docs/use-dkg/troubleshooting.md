@@ -56,6 +56,9 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9200/api/agent/identity
 - To see whether admission, the store or the workers are slow, read the
   `async_admission_usage` line in `dkg logs`. The daemon writes it every five
   minutes. How to read it: [Monitor Store and Queue Pressure](backpressure-observability.md).
+- To see whether a node that syncs after a restart is catching up or stuck, compare two
+  `sync_progress` lines in `dkg logs`:
+  [Sync progress line](backpressure-observability.md#sync-progress-line).
 - If jobs got slower after an update, check the start-up line
   `Store control path: ...`. To turn the path off, see
   [Store control path](async-queue-operations.md#store-control-path).

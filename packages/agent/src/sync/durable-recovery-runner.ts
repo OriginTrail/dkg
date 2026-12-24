@@ -1,3 +1,4 @@
+import { syncProgressUsage } from '@origintrail-official/dkg-core';
 import type { GraphOwnedRecoveryInput } from './requester/graph-owned-recovery.js';
 import { recoveryActionDiagnostics, exactRecoveryActionOutcome, type DurableRecoveryDiagnostics, type ExactRecoveryActionOutcome } from './durable-recovery-action.js';
 import { accountDurableRecoveryAction, type DurableRecoveryAccounting, type MutableDurableRecoveryPeerHealth } from './durable-recovery-peer-health.js';
@@ -30,6 +31,7 @@ import type { DurableMetaContinuation } from './requester/durable-sync.js';
 import { DurableGraphResumePolicy } from './durable-recovery-boundary-seed.js';
 import { DurableRecoveryFetchPolicy, type DurableRecoveryAction } from './durable-recovery-fetch-policy.js';
 import { DurableRecoveryTurns, type DurableRecoveryRetry } from './durable-recovery-turns.js';
+import { UnfinishedRecoveries } from './unfinished-recoveries.js';
 
 /**
  * `deferred`: a slice found no free local sync slot. The round ended there, tried
@@ -158,6 +160,8 @@ export class DurableRecoveryRunner {
   private readonly healthByGraphPeer = new Map<string, MutableDurableRecoveryPeerHealth>();
 
   private readonly resumePolicies = new Map<string, DurableGraphResumePolicy>();
+
+  private readonly unfinished = new UnfinishedRecoveries();
 
   private metaScopeSequence = 0;
 
@@ -312,6 +316,7 @@ export class DurableRecoveryRunner {
       // Requested peers in probe backoff when the round starts sit it out:
       // their failed probe was logged once, and asking would only repeat a skip.
       const backedOff = new Set(requestedPeerIds.filter((peerId) => deps.isAdmissionBackedOff?.(peerId) === true));
+      for (const peerId of backedOff) syncProgressUsage.recordPeerSkip(peerId);
       for (const peerId of requestedPeerIds) {
         if (backedOff.has(peerId)) continue;
         try {
@@ -375,7 +380,13 @@ export class DurableRecoveryRunner {
       return rankDurableRecoveryPeers(candidates, canonicalManifestDigest);
     };
 
-    type ActionOutcome = { readonly diagnostics: DurableRecoveryDiagnostics; readonly next: 'terminal' | 'continue' | 'next-peer' | 'deferred'; readonly accounting: DurableRecoveryAccounting };
+    type ActionOutcome = {
+      readonly diagnostics: DurableRecoveryDiagnostics;
+      readonly next: 'terminal' | 'continue' | 'next-peer' | 'deferred';
+      readonly accounting: DurableRecoveryAccounting;
+      /** No slice began, and none was refused a slot or failed: policy keeps the graph out of this sync, or the node stops. */
+      readonly notStarted?: boolean;
+    };
     type RoundStep =
       | { readonly kind: 'missing-assets'; readonly batches: readonly (readonly MissingDurableAsset[])[] }
       | { readonly kind: DurableRecoveryContinuationOutcome };
@@ -506,7 +517,8 @@ export class DurableRecoveryRunner {
           }
           attemptedWithoutProgress.add(action.peerId);
           if (step.kind === 'incompatible') incompatiblePeers.add(action.peerId);
-          return { diagnostics: recoveryActionDiagnostics(result), next: 'next-peer', accounting: 'failure' };
+          return { diagnostics: recoveryActionDiagnostics(result), next: 'next-peer', accounting: 'failure',
+            notStarted: round.admission === 'not-started' && !result.failedPeers };
       }
     };
 
@@ -530,6 +542,11 @@ export class DurableRecoveryRunner {
       lastPeerId = action.peerId;
       this.turns.sliceStarting(contextGraphId);
       const outcome = await (action.kind === 'exact-batch' ? executeExactAction(action) : executeGraphAction(action));
+      if (outcome.next === 'terminal') this.unfinished.reachedBoundary(contextGraphId);
+      else if (!outcome.notStarted) {
+        const advanced = outcome.accounting === 'partial-progress' || (action.kind === 'exact-batch' && outcome.accounting === 'success');
+        this.unfinished.sliceEnded(contextGraphId, advanced, deps.inRecoveryScope);
+      }
       if (outcome.next === 'deferred') {
         // The round ends here: the next peer would meet the same busy slot. The graph waits its turn.
         this.turns.refused(contextGraphId, retry);

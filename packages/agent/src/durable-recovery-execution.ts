@@ -2,7 +2,7 @@
 import type { DurableRecoveryHost } from './durable-recovery-host.js';
 import { type DurableRecoveryAuthority } from './durable-recovery-authority.js';
 import type { ExactBatchStreamOutcome } from './sync/requester/exact-recovery-transport.js';
-import { type OperationContext } from '@origintrail-official/dkg-core';
+import { syncProgressUsage, type OperationContext } from '@origintrail-official/dkg-core';
 import { type ChallengePinnedGraphScopedAsset } from './sync/requester/graph-scoped-materialization.js';
 import { type PhaseCallback } from '@origintrail-official/dkg-publisher';
 import { exactAssetUalsForSelection } from './sync/exact-assets.js';
@@ -144,6 +144,7 @@ export async function runDurableRecovery(request: DurableRecoveryRequest): Promi
         && durableSyncAccumulatorHasPeerTransportFailure(part),
       ),
       onDeferred: (item, error) => {
+        syncProgressUsage.recordDurableDeferral(item.contextGraphId);
         // Admission owns summary/direct reporting; diagnostics do not imply it was reported.
         if (error.reported !== 'not-reported') return;
         host.log.info(ctx, `Deferring durable sync at CG ${item.contextGraphId} due to local backpressure: ${error.message}`);

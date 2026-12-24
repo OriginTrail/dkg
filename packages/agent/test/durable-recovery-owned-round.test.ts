@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { createOperationContext } from '@origintrail-official/dkg-core';
+import { createOperationContext, syncProgressUsage } from '@origintrail-official/dkg-core';
 import { runGraphOwnedDurableRecovery, type GraphOwnedDurableRecoveryRequest } from '../src/durable-recovery-owned-round.js';
 import { SyncBackpressureBusyError } from '../src/sync/backpressure.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
@@ -35,9 +35,11 @@ it.each([
   const input = request();
   const refusal = Object.assign(new SyncBackpressureBusyError('busy', reason, state), { reported });
   vi.mocked(input.host.admission.run).mockRejectedValue(new Error('wrapped refusal', { cause: refusal }));
+  syncProgressUsage.reset();
   const outcome = await runGraphOwnedDurableRecovery(input);
   expect(outcome).toMatchObject({ decision: { strategy: 'not-started' }, admission: 'local-admission-deferred', result: { deferredBackpressure: 1 } });
   expect(input.host.log.info).toHaveBeenCalledTimes(lines);
+  expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: { count: 1, atLeast: false } });
 });
 it.each(['cancelled', 'deferred'] as const)('reports not-started explicitly for %s admission', async state => {
   const physical = vi.spyOn(graph, 'runAdmittedGraphOwnedDurableGraph');

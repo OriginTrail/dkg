@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { OperationContext } from '@origintrail-official/dkg-core';
+import { syncProgressUsage, type OperationContext } from '@origintrail-official/dkg-core';
 import type { DurableRecoveryHost } from './durable-recovery-host.js';
 import type { DurableRecoveryAuthority } from './durable-recovery-authority.js';
 import type { DurableRecoverySchedulingOptions } from './durable-recovery-types.js';
@@ -46,6 +46,7 @@ export async function runGraphOwnedDurableRecovery(request: GraphOwnedDurableRec
     if (!busy) throw error;
     // Nothing inside a round asks for admission again: a refusal is the round's own, before any work.
     admission.defer();
+    syncProgressUsage.recordDurableDeferral(contextGraphId);
     // Admission owns summary/direct reporting; unreported queued failures need their own line.
     if (busy.reported === 'not-reported') host.log.info(ctx, `Deferring durable sync at CG ${contextGraphId} due to local backpressure: ${busy.message}`);
     return notStarted(1);

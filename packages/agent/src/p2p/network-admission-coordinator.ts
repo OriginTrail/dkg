@@ -4,6 +4,7 @@ import {
   createBoundedKeyedLimiter,
   createOperationContext,
   isTransportTimeoutError,
+  syncProgressUsage,
   type DkgNetworkIdentity,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
@@ -448,6 +449,7 @@ export class NetworkAdmissionCoordinator {
   private warnRetryableProbe(
     peer: CanonicalPeerId, ctx: OperationContext, reason: 'transport' | 'empty' | 'unreadable', detail: string,
   ): void {
+    syncProgressUsage.recordProbeFailure(peer);
     const suppressed = this.retryWarnings(`${reason}:${peer}`);
     if (suppressed === undefined) return;
     const summary = suppressed ? ` (suppressed=${suppressed})` : '';

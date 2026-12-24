@@ -1,0 +1,153 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Logger, syncProgressUsage, type SyncProgressSnapshot } from '@origintrail-official/dkg-core';
+import {
+  formatSyncProgressLine,
+  startSyncProgressLog,
+  SYNC_PROGRESS_LOG_INTERVAL_MS,
+} from '../src/daemon/sync-progress-log.js';
+
+const ids = (count: number, atLeast = false) => ({ count, atLeast });
+
+const quiet: SyncProgressSnapshot = {
+  recovering: ids(0), advanced: ids(0), reached: ids(0),
+  durableDeferrals: 0, deferredGraphs: ids(0),
+  peerSkips: 0, skippedPeers: ids(0),
+  probeFailures: 0, probeFailedPeers: ids(0),
+  storeBusyScans: {},
+};
+
+/** A node that restarted and catches up. */
+const catchingUp: SyncProgressSnapshot = {
+  recovering: ids(9), advanced: ids(4), reached: ids(3),
+  durableDeferrals: 1240, deferredGraphs: ids(37),
+  peerSkips: 310, skippedPeers: ids(12),
+  probeFailures: 14, probeFailedPeers: ids(12),
+  storeBusyScans: { vmReconcile: 1, collectionUpdates: 2 },
+};
+
+/** Runs the log over the given samples, one per interval; returns the lines so far after each. */
+function logOver(samples: Array<SyncProgressSnapshot | Error>) {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+  const lines: string[] = [];
+  let taken = 0;
+  const log = startSyncProgressLog({
+    emit: (line) => lines.push(line),
+    capture: () => {
+      const sample = samples[taken] ?? quiet;
+      taken += 1;
+      if (sample instanceof Error) throw sample;
+      return sample;
+    },
+  });
+  return { lines, log, taken: () => taken, tick: () => vi.advanceTimersByTime(SYNC_PROGRESS_LOG_INTERVAL_MS) };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  syncProgressUsage.reset();
+});
+
+describe('sync_progress line', () => {
+  it('is one logfmt record with every figure, and the poll lanes sorted', () => {
+    const line = formatSyncProgressLine(300.2, catchingUp);
+    expect(line).toBe(
+      'sync_progress interval_s=300 graphs_recovering=9 graphs_advanced=4 graphs_reached=3 '
+      + 'durable_deferrals=1240 deferred_graphs=37 peer_skips=310 skipped_peers=12 '
+      + 'probe_failures=14 probe_failed_peers=12 store_busy_scans=collectionUpdates:2,vmReconcile:1',
+    );
+    const [name, ...tokens] = line.split(' ');
+    expect(name).toBe('sync_progress');
+    for (const token of tokens) expect(token).toMatch(/^[a-z_]+=[^\s="]+$/);
+  });
+
+  it('marks a bounded number as a lower bound, and prints - for no busy lane', () => {
+    const line = formatSyncProgressLine(300, { ...quiet, recovering: ids(1024, true), deferredGraphs: ids(1024, true) });
+    expect(line).toContain(' graphs_recovering=1024+ ');
+    expect(line).toContain(' deferred_graphs=1024+ ');
+    expect(line).toMatch(/ store_busy_scans=-$/);
+  });
+});
+
+describe('startSyncProgressLog', () => {
+  it('is silent while nothing happens, and says once that no graph recovers any more', () => {
+    const { lines, tick, taken } = logOver([
+      quiet, catchingUp, { ...quiet, recovering: ids(2) }, quiet, quiet,
+      { ...quiet, probeFailures: 1, probeFailedPeers: ids(1) }, quiet,
+    ]);
+    expect(lines).toEqual([]);
+    tick();
+    expect(taken()).toBe(1);
+    expect(lines).toEqual([]);
+
+    tick();
+    expect(lines).toEqual([formatSyncProgressLine(300, catchingUp)]);
+    // Graphs that recover without any event in the interval are what a stuck node looks like.
+    tick();
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toContain('interval_s=300 graphs_recovering=2 graphs_advanced=0 graphs_reached=0 ');
+    // Catch-up ended: one closing line, then silence.
+    tick();
+    expect(lines).toHaveLength(3);
+    expect(lines[2]).toBe(formatSyncProgressLine(300, quiet));
+    tick();
+    expect(lines).toHaveLength(3);
+
+    // Any other figure is worth a line, and needs no closing one.
+    tick();
+    expect(lines).toHaveLength(4);
+    expect(lines[3]).toContain('probe_failures=1 probe_failed_peers=1');
+    tick();
+    expect(lines).toHaveLength(4);
+  });
+
+  it('writes every five minutes until stopped, and skips a failed sample', () => {
+    const { lines, tick, log, taken } = logOver([catchingUp, new Error('sample failed'), catchingUp]);
+    vi.advanceTimersByTime(SYNC_PROGRESS_LOG_INTERVAL_MS - 1);
+    expect(lines).toHaveLength(0);
+    vi.advanceTimersByTime(1);
+    expect(lines).toHaveLength(1);
+    tick();
+    expect(lines).toHaveLength(1);
+    tick();
+    expect(lines).toHaveLength(2);
+
+    log.stop();
+    for (let interval = 0; interval < 10; interval += 1) tick();
+    expect(lines).toHaveLength(2);
+    expect(taken()).toBe(3);
+    expect(SYNC_PROGRESS_LOG_INTERVAL_MS).toBe(5 * 60_000);
+  });
+
+  it('writes the closing line at the next interval when writing it failed', () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    const samples = [catchingUp, quiet, quiet, quiet];
+    const emit = vi.fn();
+    emit.mockImplementationOnce(() => undefined).mockImplementationOnce(() => { throw new Error('log failed'); });
+    const log = startSyncProgressLog({ emit, capture: () => samples.shift()! });
+    vi.advanceTimersByTime(4 * SYNC_PROGRESS_LOG_INTERVAL_MS);
+    log.stop();
+    expect(emit).toHaveBeenCalledTimes(3);
+    expect(emit.mock.calls[2]![0]).toContain('graphs_recovering=0');
+  });
+
+  it('writes what sync recorded through the structured logger by default, one interval at a time', () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    const info = vi.spyOn(Logger.prototype, 'info').mockImplementation(() => {});
+    syncProgressUsage.reset();
+    const log = startSyncProgressLog();
+    syncProgressUsage.recordDurableDeferral('graph-1');
+    syncProgressUsage.recordDurableDeferral('graph-1');
+    syncProgressUsage.recordPeerSkip('peer-1');
+    vi.advanceTimersByTime(2 * SYNC_PROGRESS_LOG_INTERVAL_MS);
+    log.stop();
+
+    expect(info).toHaveBeenCalledTimes(1);
+    const [ctx, line] = info.mock.calls[0]!;
+    expect(ctx).toMatchObject({ operationName: 'system' });
+    expect(line).toBe('sync_progress interval_s=300 graphs_recovering=0 graphs_advanced=0 graphs_reached=0 '
+      + 'durable_deferrals=2 deferred_graphs=1 peer_skips=1 skipped_peers=1 probe_failures=0 probe_failed_peers=0 store_busy_scans=-');
+    // Numbers only: no graph and no peer is named.
+    expect(line).not.toMatch(/graph-1|peer-1/);
+  });
+});

@@ -309,6 +309,8 @@ export default defineConfig({
           'test/event-loop-delay-monitor.test.ts',
           // The periodic `resource_usage` line: its fields and its schedule.
           'test/resource-usage-log.test.ts',
+          // The periodic `sync_progress` line: its fields, its schedule and when it is silent.
+          'test/sync-progress-log.test.ts',
           // The periodic `async_admission_usage` line, the HTTP admission trace behind it and
           // the routes' phase labels.
           'test/async-admission-usage-log.test.ts',
