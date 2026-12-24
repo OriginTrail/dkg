@@ -1194,8 +1194,6 @@ describe('RFC-64 10.0.16 legacy SWM boundary', () => {
       expect(reads).toEqual([HEADS, HEADS, HEADS]);
       expect(warnings).toHaveLength(2);
       expect(tookMs).toBeLessThanOrEqual(START_STORE_READ_RETRY_MS + READ_LIMIT_MS);
-      // `dkg start` waits two minutes for the node.
-      expect(START_STORE_READ_RETRY_MS + READ_LIMIT_MS).toBeLessThan(120_000);
       expect(readRfc64LegacySwmBoundaryCountV1(owner, CONTEXT_GRAPH_ID)).toBe(0);
     });
 
@@ -1220,9 +1218,13 @@ describe('RFC-64 10.0.16 legacy SWM boundary', () => {
       vi.useRealTimers();
       const lasting = await slowStore({ [MARKERS]: Number.POSITIVE_INFINITY }, refusal);
       const failed = await initialize(lasting.store);
+      // Every announced attempt was made, and none was waited for in vain.
+      expect(lasting.reads.filter((read) => read === MARKERS)).toHaveLength(failed.warnings.length + 1);
+      expect(failed.warnings.at(-1)).toContain('asking again in 10 s (attempt 10)');
+      expect(failed.tookMs).toBe(74_000);
       expect(failed.error?.message).toContain('The node can\'t start: the store (sparql-http) was too busy to answer');
       expect(failed.error?.cause).toBeInstanceOf(StoreSchedulerBusyError);
-      expect(failed.tookMs).toBeLessThanOrEqual(START_STORE_READ_RETRY_MS + 10_000);
+      expect(failed.tookMs).toBeLessThanOrEqual(START_STORE_READ_RETRY_MS);
     });
 
     it.each([

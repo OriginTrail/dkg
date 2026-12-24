@@ -9,10 +9,12 @@ import {
 
 /**
  * No read is repeated later than this after the start's first one began. So a
- * store that stays silent ends the start after this time and the store's own
- * limit for one read, 30 s for a store over HTTP. Together they are less than the
- * two minutes that `dkg start` waits for the node, and much less than the ten
- * minutes after which a supervisor forgets a worker's earlier crashes.
+ * store that stays silent ends the start after at most this time and the store's
+ * own limit for one read, 30 s for a store over HTTP. Together with the store
+ * requests before `DKGAgent.start` that can be more than the two minutes that
+ * `dkg start` waits by default, and the node then goes on starting without it. It
+ * is much less than the ten minutes after which a supervisor forgets a worker's
+ * earlier crashes, so a store that never answers still makes it give up.
  */
 export const START_STORE_READ_RETRY_MS = 75_000;
 const FIRST_PAUSE_MS = 2_000;
@@ -60,12 +62,15 @@ export function createStartStoreRead(options: StartStoreReadOptions): StartStore
         maxDelayMs: MAX_PAUSE_MS,
         jitter: 0,
         signal,
-        // Asked once more after the pause, so no read begins past the limit.
-        isRetryable: (error) => slowStore(error, options.backend) !== undefined && performance.now() < repeatUntil,
-        onRetry: (attempt, pauseMs, error) => warn(
-          `Node start: ${slowStore(error, options.backend)} when asked for ${what}; `
-          + `asking again in ${seconds(pauseMs)} (attempt ${attempt + 1})`,
-        ),
+        isRetryable: (error) => slowStore(error, options.backend) !== undefined,
+        onRetry: (attempt, pauseMs, error) => {
+          // Before the pause: a read that would begin past the limit is neither announced nor waited for.
+          if (performance.now() + pauseMs > repeatUntil) throw error;
+          warn(
+            `Node start: ${slowStore(error, options.backend)} when asked for ${what}; `
+            + `asking again in ${seconds(pauseMs)} (attempt ${attempt + 1})`,
+          );
+        },
       });
     } catch (error) {
       const failure = slowStore(error, options.backend);
