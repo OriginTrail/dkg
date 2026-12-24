@@ -4,6 +4,8 @@
  * real seller in the same process:
  *   - as many run together on a budget as set, each with a nonce of its own,
  *     and one access key never takes every place;
+ *   - each caller gets the answer to its own request, under that call's id,
+ *     whatever the order they are served and answered in;
  *   - whatever the order of reads, answers and landings, the calls sent and
  *     not settled, at the most they may cost, and those settled never pass the
  *     budget's soft ceiling, nor a key's budget over two services;
@@ -23,8 +25,11 @@
  *     lacked at an older price.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { subscriptionIdOf, type SettlementView } from '@origintrail-official/dkg-chain';
-import { MAX_UNSETTLED_PER_SELLER, serviceIdOf, type GatewayAnswer, type QuoteResponse, type ServeResponse } from '../src/index.js';
+import { hashServiceRequest, subscriptionIdOf, type SettlementView } from '@origintrail-official/dkg-chain';
+import {
+  MAX_UNSETTLED_PER_SELLER, requestFromWire, serviceIdOf,
+  type Connector, type GatewayAnswer, type QuoteResponse, type ServeRequest, type ServeResponse,
+} from '../src/index.js';
 import { DEFAULT_LANDING } from '../src/landing.js';
 import type { Places } from '../src/places.js';
 import { CHAT, MODEL, NODE, SERVICE, body, createGatewayFixture } from './gateway-fixture.js';
@@ -43,7 +48,9 @@ const until = (check: () => void) => vi.waitFor(check, { timeout: 10_000 });
 
 let fixture: Awaited<ReturnType<typeof createGatewayFixture>>;
 /** The calls on their way, in the order sent: each until it is let go to its seller, or lost. */
-let wire: { serviceId: string; nonce: bigint; seller: string; pricePerUnit: string; serve(): Promise<unknown>; go(): void; lose(): void }[];
+let wire: {
+  message: ServeRequest; serviceId: string; nonce: bigint; seller: string; pricePerUnit: string; serve(): Promise<unknown>; go(): void; lose(): void;
+}[];
 /** Every call sent, by seller and nonce, and the most that were on their way at once. */
 let sent: string[];
 let most: number;
@@ -51,14 +58,15 @@ let most: number;
 /** Hold every call sent on the wire until the test lets it go. */
 function holdCalls(): void {
   const own = fixture;
-  own.behavior.carry = ({ request }, serve) => new Promise<ServeResponse>((resolve, reject) => {
+  own.behavior.carry = (message, serve) => new Promise<ServeResponse>((resolve, reject) => {
     // Left over from a test that failed: not one of the calls of the test that runs now.
     if (fixture !== own) return;
+    const { request } = message;
     sent.push(`${request.seller}:${request.nonce}`);
     const leave = () => { wire = wire.filter((c) => c !== call); };
     let served: Promise<ServeResponse> | undefined;
     const call = {
-      serviceId: request.serviceId, nonce: BigInt(request.nonce), seller: request.seller, pricePerUnit: request.pricePerUnit,
+      message, serviceId: request.serviceId, nonce: BigInt(request.nonce), seller: request.seller, pricePerUnit: request.pricePerUnit,
       // The seller serves it, and its answer comes once it is let go.
       serve: () => (served ??= serve()),
       go: () => { leave(); call.serve().then(resolve, reject); },
@@ -126,7 +134,7 @@ describe('several calls on one budget', () => {
     expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(4n * MOST);
     expect(await held()).toBe(4n * MOST);
 
-    // The last sent is answered first: each answer is its own call's.
+    // The last sent is answered first.
     wire.at(-1)!.go();
     await onWire(4);
     const answers = await letAllGo([...mine, ...theirs]);
@@ -136,6 +144,54 @@ describe('several calls on one budget', () => {
     expect(await Promise.all([fixture.caller, other].map((c) => spentOf(c.key.keyId)))).toEqual([4n * COST, 2n * COST]);
     expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(0n);
     expect(await held()).toBe(6n * COST);
+  });
+
+  it('get the answer to their own request, under its own id, in whatever order they are served and answered', async () => {
+    /** The runs at the seller's backend, by the question each is for, until the test ends them. */
+    const runs = new Map<string, () => void>();
+    const connector: Connector = {
+      kind: 'openai',
+      complete: async ({ messages }) => {
+        const question = String(messages.at(-1)!.content);
+        await new Promise<void>((resolve) => { runs.set(question, resolve); });
+        return { content: `the answer to ${question}`, promptTokens: 7, completionTokens: Number(question.at(-1)) };
+      },
+    };
+    await fixture.setUp(undefined, undefined, {
+      seller: { services: [{ model: MODEL, serviceId: SERVICE, pricePerUnit: 10n, capacity: null, provenance: 'upstream-claimed', connector }] },
+    });
+    holdCalls();
+    const callers = [fixture.caller, await fixture.callerWith(10n ** 30n)];
+    const questions = [1, 2, 3, 4].map((n) => `question ${n}`);
+    const answered: number[] = [];
+    const calls = questions.map(async (content, i) => {
+      const answer = await fixture.gateway.chatCompletion(callers[i % 2]!, { ...CHAT, messages: [{ role: 'user', content }] });
+      answered.push(i);
+      return answer;
+    });
+    await onWire(4);
+    // What each caller is to get, by what was sent for it, not by what comes back.
+    const sentFor = questions.map((question) => wire.find(({ message }) => message.body.messages.at(-1)!.content === question)!);
+    expect(sentFor).toEqual(wire);
+    const domain = (await fixture.chain.getMarketplaceContracts()).requestDomain;
+    const own = questions.map((question, i) =>
+      [`the answer to ${question}`, 7 + (i + 1), hashServiceRequest(domain, requestFromWire(sentFor[i]!.message.request))]);
+
+    // The seller is done with them in one order, and answers in another. Neither is the one they were sent in.
+    const served = sentFor.map((call) => call.serve());
+    await until(() => expect(runs.size).toBe(4));
+    for (const i of [2, 0, 3, 1]) {
+      runs.get(questions[i]!)!();
+      await served[i];
+    }
+    for (const i of [3, 1]) {
+      sentFor[i]!.go();
+      await calls[i];
+    }
+    expect(answered).toEqual([3, 1]);
+    // The last two answers come together.
+    for (const i of [2, 0]) sentFor[i]!.go();
+    expect((await Promise.all(calls)).map(body).map((answer) => [answer.choices[0].message.content, answer.usage.total_tokens, answer.marketplace.callId])).toEqual(own);
   });
 
   it('run one at a time where one is set', async () => {
