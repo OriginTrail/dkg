@@ -14,7 +14,6 @@ import { ContextGraphCatchupCoordinator } from './context-graph-catchup-coordina
 // object reference, e.g. `daemonState.isUpdating = true`.
 
 import type { CatchupRunner } from '../catchup-runner.js';
-import type { DkgConfig } from '../config.js';
 import { isStandaloneInstall } from '../config.js';
 
 export type CorsAllowlist = '*' | string[];
@@ -45,6 +44,13 @@ export const daemonState: {
   /** Populated in `runDaemonInner` once the DKGAgent is ready. */
   catchupRunner: CatchupRunner | null;
   backgroundCatchups: ContextGraphCatchupCoordinator;
+  /**
+   * Whether this daemon installs updates by itself, as its updater decided at
+   * startup (`startDaemonAutoUpdate`). `false` when it only checks versions,
+   * when auto-update is off or its git config is invalid, and in a monorepo
+   * checkout.
+   */
+  autoUpdateEnabled: boolean;
   /** Set to `true` while a package or git slot update is in flight. */
   isUpdating: boolean;
   /** Most recent "is this daemon up to date?" result; polled by `/status`. */
@@ -106,6 +112,7 @@ export const daemonState: {
 } = {
   catchupRunner: null,
   backgroundCatchups: new ContextGraphCatchupCoordinator(),
+  autoUpdateEnabled: false,
   isUpdating: false,
   lastUpdateCheck: {
     upToDate: true,
@@ -134,10 +141,9 @@ export const daemonState: {
  *     (`isStandaloneInstall()`, i.e. `repoDir() === null`).
  *
  * The first call seeds `daemonState.standaloneCache` so every subsequent caller
- * (`resolveAutoUpdateEnabled`, the auto-update setup in `lifecycle.ts`, the
- * `dkg update` CLI subcommand, the status route) reads the same answer for the
- * lifetime of the worker process — no inconsistency where one caller thinks
- * "git" and another thinks "npm".
+ * (the auto-update setup in `auto-update-polling.ts`, the `dkg update` CLI
+ * subcommand) reads the same answer for the lifetime of the worker process —
+ * no inconsistency where one caller thinks "git" and another thinks "npm".
  *
  * Call this in preference to `isStandaloneInstall()` directly. The latter
  * stays exported (and is the underlying probe) but doesn't honour the override.
@@ -174,19 +180,12 @@ export function resolveAutoUpdatePollingMode(
 }
 
 /**
- * Is auto-update enabled for this daemon?
+ * Is auto-update enabled for this daemon, i.e. does it install updates by
+ * itself? `/api/status`, `/api/info` and the log exporter report this.
  *
- * Standalone installs (npm-global / pnpm dlx) default to `enabled`
- * unless explicitly opted out; monorepo-dev installs default to
- * `disabled` unless explicitly opted in. Lives here rather than in
- * `handle-request.ts` because `/api/status` (status route group) and
- * `/api/info` both call it, and we want the routes/ tree to depend
- * only on sibling `daemon/*.ts` modules — never back on
- * `handle-request.ts` itself (which would create an import cycle).
+ * It reads what the updater decided at startup rather than the config, so a
+ * report cannot differ from the updater, and a status poll costs nothing.
  */
-export function resolveAutoUpdateEnabled(config: DkgConfig): boolean {
-  const standalone = resolveStandaloneInstall(config.autoUpdate?.source);
-  return standalone
-    ? config.autoUpdate?.enabled !== false
-    : (config.autoUpdate?.enabled ?? false);
+export function resolveAutoUpdateEnabled(): boolean {
+  return daemonState.autoUpdateEnabled;
 }
