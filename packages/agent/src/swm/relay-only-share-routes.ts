@@ -363,3 +363,19 @@ export function shareHolderRefusalsOf(agent: object, now?: () => number): ShareH
   }
   return refusals;
 }
+
+/**
+ * What notes, for one share, each Core that applied it, whichever send of it
+ * the Core took: the first, a later one of the share's delivery tracking, or a
+ * pass that sends a kept share again. More than one of them can report the same
+ * Core, whose reply and acknowledgement are two reports as well; the first
+ * counts, so that a later one does not make the accept look newer than it is.
+ */
+export function shareHolderAcceptNoter(agent: object, contextGraphId: string, subGraphName: string | null): (peerId: string) => void {
+  const noted = new Set<string>();
+  return (peerId) => {
+    if (noted.has(peerId)) return;
+    noted.add(peerId);
+    shareHolderRefusalsOf(agent).noteAccepted(contextGraphId, subGraphName, peerId);
+  };
+}
