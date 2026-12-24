@@ -67,10 +67,11 @@ describe('Sender Key receive acceptance', () => {
       subject: contextGraphDataUri(CG), predicate: DKG_ONTOLOGY.DKG_ALLOWED_AGENT,
       object: `"${wallet.address}"`, graph: contextGraphMetaUri(CG),
     }]);
-    const payload = encodeRootlessWorkspaceRequest({
-      contextGraphId: CG, publisherPeerId: PEER, timestampMs: Date.now(), shareOperationId: 'retry-share',
-      nquads: new TextEncoder().encode(`<urn:retry:asset> <http://schema.org/name> "retry secret" <${contextGraphDataUri(CG)}> .`),
+    const share = (asset: string, shareOperationId: string) => encodeRootlessWorkspaceRequest({
+      contextGraphId: CG, publisherPeerId: PEER, timestampMs: Date.now(), shareOperationId,
+      nquads: new TextEncoder().encode(`<${asset}> <http://schema.org/name> "retry secret" <${contextGraphDataUri(CG)}> .`),
     });
+    const payload = share('urn:retry:asset', 'retry-share');
     const message = async (index: number, plaintext = payload, forged: { chainKey?: Uint8Array; signingKey?: Uint8Array } = {}) => {
       let at = chainKey;
       for (let i = 0; i < index; i++) at = ratchetSwmSenderChainKey(at);
@@ -102,7 +103,7 @@ describe('Sender Key receive acceptance', () => {
     };
     const handler = new SharedMemoryHandler(agent.store, new TypedEventBus(), handlerOptions);
     return {
-      agent, message, wire, handler, payload, handlerOptions, wallet, signing,
+      agent, message, wire, handler, share, payload, handlerOptions, wallet, signing,
       refuse: (value: boolean) => { refuseWrite = value; },
       state: () => internals.swmSenderKeyReceiveStates.get(key)!,
       statePath: agent.swmSenderKeyStatePath()!,
@@ -430,13 +431,23 @@ describe('Sender Key receive acceptance', () => {
     expect(Object.keys(await saved())).toEqual(format);
   });
 
-  it('applies every missed share replayed in order after a newer live one, each once', async () => {
+  it('recovers the data of every missed share replayed in order after a newer live one, each once', async () => {
     const f = await fixture();
-    const missed = await Promise.all(indexes(0, 100).map(async (index) => f.wire(await f.message(index))));
-    await expect(f.handler.handle(await f.wire(await f.message(100)), PEER)).resolves.toMatchObject({ applied: true });
+    const missed = await Promise.all(indexes(0, 100).map(async (index) => {
+      const asset = `urn:missed:${index}`;
+      const plaintext = f.share(asset, `missed-${index}`);
+      return { asset, graph: rootlessSharedMemoryGraphFromWire(plaintext), bytes: await f.wire(await f.message(index, plaintext)) };
+    }));
+    const stored = async ({ asset, graph }: { asset: string; graph: string }) =>
+      f.agent.store.query(`ASK { GRAPH <${graph}> { <${asset}> <http://schema.org/name> "retry secret" } }`);
     const replay = (bytes: Uint8Array) => f.handler.handle(bytes, PEER, undefined, { trustedReplay: true });
-    for (const bytes of missed) await expect(replay(bytes)).resolves.toMatchObject({ applied: true });
-    for (const bytes of missed) {
+    await expect(f.handler.handle(await f.wire(await f.message(100)), PEER)).resolves.toMatchObject({ applied: true });
+    for (const share of missed) {
+      await expect(stored(share)).resolves.toMatchObject({ value: false });
+      await expect(replay(share.bytes)).resolves.toMatchObject({ applied: true });
+      await expect(stored(share)).resolves.toMatchObject({ value: true });
+    }
+    for (const { bytes } of missed) {
       await expect(replay(bytes)).resolves.toMatchObject({ applied: false, reason: expect.stringContaining('replay rejected') });
     }
     expect(f.state().nextMessageIndex).toBe(101);
@@ -481,6 +492,56 @@ describe('Sender Key receive acceptance', () => {
     f.reload();
     await expectReplay(f, 436);
     expect(f.state().nextMessageIndex).toBe(501);
+  });
+
+  const interrupted = async (): Promise<never> => { throw new Error('apply interrupted'); };
+  it.each([['a temporary refusal', transient], ['an interrupted write', interrupted]] as const)(
+    'saves the key of a late message after %s if there is room, so it opens after a restart', async (_name, fail) => {
+      const f = await fixture();
+      await receive(f, 500);
+      // Full: the newest 64 keys stay and the late one is only in memory.
+      await receive(f, 10, fail).catch(() => undefined);
+      expect([...f.state().skippedChainKeys.keys()]).toEqual(indexes(436, 500));
+      await receive(f, 499);
+      await receive(f, 10, fail).catch(() => undefined);
+      f.reload();
+      await expectReplay(f, 9);
+      await expect(receive(f, 10)).resolves.toMatchObject({ applied: true });
+      await expectReplay(f, 10);
+      f.reload();
+      await expectReplay(f, 10);
+    },
+  );
+
+  it('keeps a late message and its neighbours readable when saving its accepted position fails', async () => {
+    const f = await fixture();
+    await receive(f, 500);
+    const state = f.state();
+    await expect(receive(f, 10, async () => {
+      await rm(f.statePath); await mkdir(f.statePath); return accepted();
+    })).rejects.toThrow();
+    expect(f.state()).toBe(state);
+    expect(f.state().skippedRuns).toMatchObject([{ from: 0, until: 500 }]);
+    await rm(f.statePath, { recursive: true });
+    for (const index of [10, 9, 11]) await expect(receive(f, index)).resolves.toMatchObject({ applied: true });
+    for (const index of [10, 9, 11]) await expectReplay(f, index);
+  });
+
+  it('uses a late message up when its payload is refused for good, and keeps its neighbours', async () => {
+    const f = await fixture();
+    await receive(f, 500);
+    const terminal = async () => ({ applied: false as const, retryable: false, reason: 'not valid' });
+    await expect(receive(f, 10, terminal)).resolves.toMatchObject({ applied: false, retryable: false });
+    await expectReplay(f, 10);
+    for (const index of [9, 11]) await expect(receive(f, index)).resolves.toMatchObject({ applied: true });
+  });
+
+  it('keeps a late message readable when its write is interrupted', async () => {
+    const f = await fixture();
+    await receive(f, 500);
+    await expect(receive(f, 10, interrupted)).rejects.toThrow('apply interrupted');
+    for (const index of [10, 9, 11]) await expect(receive(f, index)).resolves.toMatchObject({ applied: true });
+    await expectReplay(f, 10);
   });
 
   it('accepts a gap at the limit and refuses a longer one without changing the state, from any position', async () => {

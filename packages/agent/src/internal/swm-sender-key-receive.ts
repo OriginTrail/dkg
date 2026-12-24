@@ -146,7 +146,8 @@ async function decryptSwmSenderKeyCandidate(
     }
     state.chainKey = decrypted.nextChainKey;
     state.nextMessageIndex = messageIndex + 1;
-    state.skippedChainKeys.set(messageIndex, chainKey);
   }
+  // Kept until the message is used up, also one out of a run: its retry may follow a restart.
+  state.skippedChainKeys.set(messageIndex, chainKey);
   return decrypted;
 }

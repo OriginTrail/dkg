@@ -98,12 +98,7 @@ export interface EncryptSwmSenderKeyMessageInput {
 }
 
 export interface DecryptSwmSenderKeyMessageInput {
-  /**
-   * The message's chain key, or how to derive it. A function is called only
-   * after the epoch's sender is known to have signed the message, index
-   * included, so nobody else can cause the work of deriving a key.
-   */
-  chainKey: Uint8Array | (() => Uint8Array);
+  chainKey: Uint8Array;
   message: SwmSenderKeyMessageMsg;
   senderSigningPublicKey: Uint8Array;
 }
@@ -320,8 +315,13 @@ export async function encryptSwmSenderKeyMessage(
   };
 }
 
+/**
+ * `chainKey` may be a function that derives the key. It is called only after
+ * the epoch's sender is known to have signed the message, index included, so
+ * nobody else can cause the work of deriving a key.
+ */
 export async function decryptSwmSenderKeyMessage(
-  input: DecryptSwmSenderKeyMessageInput,
+  input: Omit<DecryptSwmSenderKeyMessageInput, 'chainKey'> & { chainKey: Uint8Array | (() => Uint8Array) },
 ): Promise<SwmSenderKeyMessageCryptResult & { plaintext: Uint8Array }> {
   assertSupportedSwmSenderKeyMessage(input.message);
 
