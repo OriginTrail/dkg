@@ -61,7 +61,7 @@ openclaw gateway restart
 | `--no-verify` | off | Skip the post-setup verification pass. |
 | `--dry-run` | off | Preview the setup actions without writing anything. |
 
-Faucet funding only runs on testnet (mainnet networks have no faucet) and is best-effort: a failed call logs a manual `curl` block and setup continues. See the main repo's [Funding](../../README.md#funding) section and [`TESTNET_FAUCET.md`](../../docs/archive/internal/setup/TESTNET_FAUCET.md) for request/response semantics, rate limits, and error codes.
+Only testnet has a faucet. If funding fails, setup prints a `curl` command you can run manually and continues. See the [funding guide](https://github.com/OriginTrail/dkg/blob/main/docs/use-dkg/funding.md) and [`TESTNET_FAUCET.md`](https://github.com/OriginTrail/dkg/blob/main/docs/archive/internal/setup/TESTNET_FAUCET.md) for request/response semantics, rate limits, and error codes.
 
 ## Verification
 

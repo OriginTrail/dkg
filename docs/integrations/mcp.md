@@ -10,22 +10,26 @@ description: "Connect Claude Code, Cursor, VS Code or another MCP client to your
 
 Use DKG knowledge from the agent client you already work in. MCP exposes node tools so the agent can query relationships, inspect sources, and contribute knowledge through the normal sharing and publication lifecycle.
 
-Use an installed MCP-aware client such as Cursor, Claude Code, Claude Desktop, Windsurf, VS Code with Copilot, Cline, or Codex CLI. DKG supplies tools over MCP stdio; the client supplies the model and conversation.
+## Install and connect
+
+You need [a supported Node.js version](../use-dkg/updates-and-rollback.md#nodejs-security-releases), npm 10 or later, and an MCP client such as Cursor, Claude Code, Claude Desktop, Windsurf, VS Code with Copilot, Cline, or Codex CLI. DKG supplies the tools; the client supplies the model and the conversation. Run these commands outside a DKG source checkout:
 
 ```bash
 npm install -g @origintrail-official/dkg
-dkg mcp setup --network testnet
+dkg mcp setup --network testnet --no-fund
 ```
 
-Setup initializes a fresh node, starts it, and offers to register DKG in detected clients. Restart the chosen client. Existing nodes keep their network. Use `dkg mcp setup --dry-run` to inspect changes first.
+Setup creates a testnet node, starts it, and offers to connect the clients it finds. A node you already have keeps its network. `--no-fund` skips the testnet faucet: private drafts need no funds, and [publishing does](../use-dkg/funding.md). To see the changes first, add `--dry-run`. Restart the client afterwards.
 
 On Windows, Claude Desktop may keep its config in `%APPDATA%\Claude` or `%LOCALAPPDATA%\Claude-Data\claude_<id>`. Setup detects both, choosing the most recently modified existing config when multiple profiles remain. Uninstall checks all supported profiles for older DKG registrations. Check the displayed destination with `--dry-run`; the existing app preferences and other MCP entries are preserved. If detection misses your installation, open **Settings → Developer → Edit Config** in Claude Desktop and paste the entry from `dkg mcp setup --print-only`, then fully quit and restart the client.
 
 ## Verify
 
-1. Run `dkg status` in the terminal.
-2. Inspect the client's DKG tool list. Ask it to call the discovered status and Context Graph listing tools.
-3. Complete the [quickstart](../getting-started/quickstart.md), including retrieval in a new conversation.
+1. Run `dkg status` in the terminal. Check the network and the store, and note the `PeerId`.
+2. Ask your client to call `dkg_status`. Its peer ID must be the same. This shows that the client reaches the right node, but not that its token works.
+3. Ask your client to call `dkg_list_context_graphs`. This call needs a valid token. An empty list is fine on a new node. If it answers `401 Unauthorized`, see [Troubleshooting](#troubleshooting).
+
+Your client is connected. Continue with [Create a project](../getting-started/quickstart.md#2-create-a-project) in the quickstart.
 
 The Context Graph listing defaults to `scope: "mine"`, matching **My Context Graphs** in the Node UI: explicit caller membership, or a matching curator identity for older list responses. Discovery and subscription alone do not establish membership. Use `scope: "all"` to inspect every known graph, including discovered and system graphs; unresolved names are labelled rather than repeated as names. Query-catalog discovery uses the same membership rule.
 
