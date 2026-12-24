@@ -1233,7 +1233,7 @@ export class TripleStoreAsyncLiftPublisher
         // Inline completion: the normal result path owns this record from here, so a recorded
         // receipt hint has no consumer left (the early lane requires a DETACHED execution).
         this.executorProofHints.delete(claimed.jobId);
-        return { kind: 'published' as const, publishResult };
+        return { kind: 'published' as const, publishResult, recoveryCanRepair: canReleaseOnReceiptHint };
       },
     });
     if (executionAttempt.kind === 'ambiguousBroadcast') {
@@ -1247,6 +1247,11 @@ export class TripleStoreAsyncLiftPublisher
     if (executionAttempt.value.kind === 'detached') {
       return executionAttempt.value.job;
     }
+    if (executionAttempt.value.recoveryCanRepair) {
+      const held = await this.jobAwaitingLocalRepair(claimed.jobId, executionAttempt.value.publishResult);
+      // As for an ambiguous broadcast, processNext() pokes recovery once it releases the job.
+      if (held) return held;
+    }
     // Queue mutations deliberately sit outside business catches. Ownership loss is control flow
     // for processNext(), while a local persistence fault must escape to recovery rather than be
     // reclassified as a publish failure.
@@ -1255,6 +1260,25 @@ export class TripleStoreAsyncLiftPublisher
       executionAttempt.value.publishResult,
       { publicByteSize },
     );
+  }
+
+  /**
+   * GH#2962 — the detached path's certificate rule for a publish that completed inline, which also
+   * happens when the RPC-acceptance checkpoint could not be written. The chain confirmed the
+   * transaction, but a required local write failed. A finalized job is never repaired, so keep this
+   * one transaction-bearing: chain proof finalizes it after the repair, without a second send.
+   *
+   * Only a record that already names the confirmed transaction can wait. A job without one is still
+   * `validated`, which recovery hands to a worker again; that would send a second transaction.
+   */
+  private async jobAwaitingLocalRepair(
+    jobId: string,
+    result: AsyncKnowledgeAssetVmPublishExecutionResult,
+  ): Promise<LiftJob | null> {
+    if (result?.status !== 'confirmed' || !result.onChainResult || result.localFinalizationComplete === true) return null;
+    const job = await this.getRequiredJob(jobId);
+    return (job.status === 'broadcast' || job.status === 'included')
+      && job.broadcast.txHash === result.onChainResult.txHash ? job : null;
   }
 
   private async recordWorkerPublishResult(

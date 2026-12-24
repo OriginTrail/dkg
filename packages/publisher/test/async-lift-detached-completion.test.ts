@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncLiftPublisher } from '../src/async-lift-publisher-impl.js';
 import type { PublishResult } from '../src/publisher.js';
-import type { AsyncKnowledgeAssetVmPublishCertifiedResult, AsyncKnowledgeAssetVmPublishExecutionResult } from '../src/index.js';
+import type { AsyncKnowledgeAssetVmPublishCertifiedResult, AsyncKnowledgeAssetVmPublishExecutionResult,
+  AsyncLiftPublisherConfig } from '../src/index.js';
 import { CONTROL_STATUS, DEFAULT_CONTROL_GRAPH_URI, DEFAULT_WALLET_LOCK_GRAPH_URI,
   jobSubject, serializeJobRecord, walletLockSubject } from '../src/async-lift-control-plane.js';
 import {
@@ -225,5 +226,173 @@ describe('detached local completion', () => {
     }
     expect((await next)?.jobId).toBe(nextId);
     expect(await s.publisher.claimNext('wallet-1')).toBeNull();
+  });
+});
+
+/** Confirmed on chain, but a required local finalization write failed: the executor withholds its certificate. */
+function uncertifiedResult(): AsyncKnowledgeAssetVmPublishExecutionResult {
+  return { ...completeResult(), localFinalizationComplete: undefined };
+}
+
+/**
+ * A runtime with chain recovery whose RPC-acceptance checkpoint is refused by the store. As the chain
+ * adapter does, the executor swallows that error and carries on, so the publish completes inline.
+ */
+async function inlineScenario(options: {
+  result?: AsyncKnowledgeAssetVmPublishExecutionResult;
+  config?: Partial<AsyncLiftPublisherConfig>;
+  withoutLifecycleRepair?: boolean;
+  withoutWriteAhead?: boolean;
+} = {}) {
+  const store = new OxigraphStore();
+  const replace = store.replaceSubjectAndInsert.bind(store);
+  let refusedCheckpoints = 0;
+  store.replaceSubjectAndInsert = async (...args) => {
+    if (refusedCheckpoints === 0 && args[2].some((q) => q.object.includes('rpcAcceptedAt'))) {
+      refusedCheckpoints += 1;
+      throw new Error('Store scheduler queue wait timeout');
+    }
+    return replace(...args);
+  };
+  const clock = { now: 1_000 };
+  let ids = 0;
+  let executed = false;
+  const repair = vi.fn(async () => {});
+  const execute = vi.fn<NonNullable<AsyncLiftPublisherConfig['knowledgeAssetVmPublishHandler']>['execute']>(
+    async ({ publishOptions }) => {
+      if (!options.withoutWriteAhead) {
+        await publishOptions.onBeforeBroadcast?.({ txHash: KA_VM_EXECUTOR_TX_HASH, nonce: 17, operationKind: 'create' });
+        try {
+          await publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH, nonce: 17, operationKind: 'create' });
+        } catch { /* the transaction is already on the wire */ }
+      }
+      publishOptions.onPublishConfirmed?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
+      executed = true;
+      return options.result ?? uncertifiedResult();
+    },
+  );
+  const start = (): TripleStoreAsyncLiftPublisher => new TripleStoreAsyncLiftPublisher(store, {
+    now: () => clock.now, idGenerator: () => `job-${++ids}`, detachReceiptReconciliation: true,
+    chainProofResolver: async () => recoveredResolution(),
+    knowledgeAssetVmPublishRecoveryResolver: async () => kaVmRecoveryEvidence(),
+    knowledgeAssetVmPublishHandler: {
+      execute, ...(options.withoutLifecycleRepair ? {} : { finalizeRecovered: repair }),
+    },
+    ...options.config,
+  });
+  const publisher = start();
+  await stageKnowledgeAssetShareSnapshot({ store });
+  const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+  return { store, publisher, start, clock, jobId, execute, repair,
+    executed: () => executed, refusedCheckpoints: () => refusedCheckpoints };
+}
+
+describe('inline local completion', () => {
+  it('leaves a confirmed publish with incomplete local finalization to recovery', async () => {
+    const s = await inlineScenario();
+    let demandsAfterExecution = 0;
+    s.publisher.reconciliationScheduling.attachScheduler({
+      onReconciliationDemand: () => { if (s.executed()) demandsAfterExecution += 1; }, onWalletRelease: () => {},
+    });
+    const processed = await s.publisher.processNext('wallet-1');
+
+    expect(s.refusedCheckpoints()).toBe(1);
+    expect(processed?.status).toBe('broadcast');
+    expect(processed?.timestamps.rpcAcceptedAt).toBeUndefined();
+    expect(processed?.broadcast).toMatchObject({ txHash: KA_VM_EXECUTOR_TX_HASH, nonce: 17, operationKind: 'create' });
+    expect(s.repair).not.toHaveBeenCalled();
+    // Releasing the job asks for the pass that repairs it; it does not wait for the next sweep.
+    expect(demandsAfterExecution).toBe(1);
+    expect(await s.publisher.reconcileTransactions()).toBe(1);
+    expect((await s.publisher.getStatus(s.jobId))?.status).toBe('finalized');
+    expect(s.repair).toHaveBeenCalledOnce();
+    expect(s.execute).toHaveBeenCalledOnce();
+  });
+
+  it('retries a failed repair without executing the publish again', async () => {
+    const s = await inlineScenario();
+    s.repair.mockRejectedValueOnce(new Error('Store scheduler queue wait timeout'));
+    await s.publisher.processNext('wallet-1');
+    expect(await s.publisher.reconcileTransactions()).toBe(0);
+    expect((await s.publisher.getStatus(s.jobId))?.status).toBe('broadcast');
+    // The proof frees the wallet, but the job itself is never offered to a worker again.
+    expect(await s.publisher.processNext('wallet-1')).toBeNull();
+    expect(await s.publisher.reconcileTransactions()).toBe(1);
+    expect((await s.publisher.getStatus(s.jobId))?.status).toBe('finalized');
+    expect(s.repair).toHaveBeenCalledTimes(2);
+    expect(s.execute).toHaveBeenCalledOnce();
+  });
+
+  it('finalizes the held job after a restart without executing it again', async () => {
+    const s = await inlineScenario();
+    await s.publisher.processNext('wallet-1');
+    const restarted = s.start();
+    expect(await restarted.recover()).toBe(1);
+    expect((await restarted.getStatus(s.jobId))?.status).toBe('finalized');
+    expect(s.repair).toHaveBeenCalledOnce();
+    expect(await restarted.processNext('wallet-1')).toBeNull();
+    expect(s.execute).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['still pending', { status: 'pending-awaiting-confirmation' }],
+    // What the runtime answers for a missing transaction whose asset is already minted.
+    ['unproven', { status: 'inconclusive', reason: 'absence-unproven' }],
+  ] as const)('never offers the job for a second send while its proof is %s', async (_label, resolution) => {
+    const s = await inlineScenario({ config: { chainProofResolver: async () => resolution } });
+    await s.publisher.processNext('wallet-1');
+    s.clock.now += 24 * 60 * 60 * 1_000;
+    for (const publisher of [s.publisher, s.start()]) {
+      expect(await publisher.recover()).toBe(0);
+      expect((await publisher.getStatus(s.jobId))?.status).toBe('broadcast');
+      expect(await publisher.processNext('wallet-1')).toBeNull();
+      expect(await publisher.processNext('wallet-2')).toBeNull();
+      // Asking for the same publish again joins the held job.
+      expect(await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest())).toBe(s.jobId);
+    }
+    expect(await s.publisher.list()).toHaveLength(1);
+    expect(s.execute).toHaveBeenCalledOnce();
+  });
+
+  it('finalizes a certified result without recovery', async () => {
+    const s = await inlineScenario({ result: completeResult() });
+    expect((await s.publisher.processNext('wallet-1'))?.status).toBe('finalized');
+    expect(s.refusedCheckpoints()).toBe(1);
+    expect(await s.publisher.reconcileTransactions()).toBe(0);
+    expect(s.repair).not.toHaveBeenCalled();
+    expect(await s.publisher.claimNext('wallet-1')).toBeNull();
+  });
+
+  it.each([
+    ['detachment is not enabled', { config: { detachReceiptReconciliation: false } }],
+    ['there is no chain-proof resolver', { config: { chainProofResolver: undefined } }],
+    ['there is no canonical recovery resolver', { config: { knowledgeAssetVmPublishRecoveryResolver: undefined } }],
+    ['the wallet cannot prove its transactions', { config: { chainProofCapableForWallet: () => false } }],
+    ['nothing can repair the lifecycle', { withoutLifecycleRepair: true }],
+  ])('still finalizes an uncertified result when %s', async (_label, options) => {
+    const s = await inlineScenario(options);
+    expect((await s.publisher.processNext('wallet-1'))?.status).toBe('finalized');
+    expect(s.execute).toHaveBeenCalledOnce();
+  });
+
+  it('still fails a result that names another transaction, and lets the chain settle the recorded one', async () => {
+    const result = uncertifiedResult();
+    result.onChainResult!.txHash = `0x${'ef'.repeat(32)}`;
+    const s = await inlineScenario({ result });
+    expect((await s.publisher.processNext('wallet-1'))?.status).toBe('failed');
+    expect(await s.publisher.reconcileTransactions()).toBe(1);
+    expect((await s.publisher.getStatus(s.jobId))?.status).toBe('finalized');
+    expect(s.repair).toHaveBeenCalledOnce();
+    expect(s.execute).toHaveBeenCalledOnce();
+  });
+
+  it('does not hold a job that has no transaction on record', async () => {
+    // Recovery would hand a job left in `validated` back to a worker, which would publish again.
+    const s = await inlineScenario({ withoutWriteAhead: true });
+    expect((await s.publisher.processNext('wallet-1'))?.status).toBe('finalized');
+    s.clock.now += 24 * 60 * 60 * 1_000;
+    expect(await s.publisher.recover()).toBe(0);
+    expect(await s.publisher.processNext('wallet-1')).toBeNull();
+    expect(s.execute).toHaveBeenCalledOnce();
   });
 });
