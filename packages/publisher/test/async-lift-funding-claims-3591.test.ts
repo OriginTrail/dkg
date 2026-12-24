@@ -19,7 +19,9 @@ import {
 } from '../src/async-lift-wallet-funding.js';
 import { retryBroadcastEndpointSet } from '../../chain/src/evm-adapter-rpc.js';
 import { RpcFailoverClient } from '../../chain/src/rpc-failover-client.js';
-import { KA_VM_EXECUTOR_TX_HASH, kaVmPublishRequest, stageKnowledgeAssetShareSnapshot } from '../../../scripts/testing/ka-vm-publish.js';
+import {
+  KA_VM_EXECUTOR_TX_HASH, kaVmPublishRequest, kaVmRecoveryEvidence, recoveredResolution, stageKnowledgeAssetShareSnapshot,
+} from '../../../scripts/testing/ka-vm-publish.js';
 import { completeResult } from './_helpers/journal-completion.js';
 
 /** What a publication costs unless a test prices it otherwise; the node states it when it refuses. */
@@ -100,6 +102,7 @@ function fixture(store = new OxigraphStore()) {
       await publishOptions.onBroadcastAccepted?.({ txHash, operationKind: 'create' });
       return completeResult();
     },
+    finalizeRecovered: async () => {},
   };
   return {
     store,
@@ -386,12 +389,15 @@ describe('funding-aware claims and retry after a top-up (#3591)', () => {
 
     f.clock.now += RETRY_MS;
     expect(await publisher.processNext('short')).toBeNull();
+    const lastRetriedAt = f.clock.now;
     // A worker claims the re-run and dies: its lease runs out and recovery puts the job back.
     expect((await publisher.claimNext('funded'))?.jobId).toBe(jobId);
     f.clock.now += LOCK_LEASE_PAST_MS;
     expect(await publisher.recover()).toBe(1);
+    // It also keeps the time of its last retry, which is its place in the claim order.
     expect(await publisher.getStatus(jobId)).toMatchObject({
       status: 'accepted',
+      timestamps: { lastRetriedAt },
       recovery: { txHashChecked: refusedTx, txHashAccounted: true },
     });
 
@@ -505,6 +511,79 @@ describe('funding-aware claims and retry after a top-up (#3591)', () => {
     expect(refused).toMatchObject({ jobId, status: 'failed', failure: { code: 'insufficient_funds' }, retries: { retryCount: 1 } });
     expect(refused?.timestamps.nextRetryAt).toBeUndefined();
     expect(publisher.describeConfiguredRetryState(refused!)).toMatchObject({ autoRetryEligible: false, waitingReason: 'exhausted' });
+  });
+
+  it('ends a job no wallet can pay for once others are paid for, and those are not held up any longer', async () => {
+    const f = fixture();
+    f.fund('small', 500n);
+    const publisher = f.publisher({ maxRetries: 3 });
+    await stageKnowledgeAssetShareSnapshot({ store: f.store });
+    const expensive = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ name: 'expensive' }));
+    const cheap: string[] = [];
+    for (let minute = 0; minute < 8 * 60; minute += 1) {
+      if (minute % 10 === 0) {
+        f.price(`cheap-${minute}`, 100n);
+        cheap.push(await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ name: `cheap-${minute}` })));
+      }
+      await publisher.processNext('small');
+      await settle();
+      f.clock.now += 60_000;
+    }
+
+    const ended = await publisher.getStatus(expensive);
+    expect(ended).toMatchObject({ status: 'failed', failure: { code: 'insufficient_funds' }, retries: { retryCount: 3 } });
+    expect(publisher.describeConfiguredRetryState(ended!)).toMatchObject({ autoRetryEligible: false, waitingReason: 'exhausted' });
+    // The first refusal is free, and then one for each of the three retries.
+    expect(f.attempted.filter((name) => name === 'expensive')).toHaveLength(5);
+    const last = await publisher.getStatus(cheap.at(-1)!);
+    expect(last).toMatchObject({ status: 'finalized' });
+    expect(last!.timestamps.broadcastAt).toBe(last!.timestamps.acceptedAt);
+  });
+
+  it.each([
+    ['is published at once', false],
+    ['is settled by recovery', true],
+  ])('counts the first refusal for funds after another job is paid for, and none after that, when that job %s', async (_name, recovered) => {
+    const f = fixture();
+    f.fund('funded', 500n);
+    f.price('cheap', 100n);
+    const publisher = f.publisher({
+      chainProofResolver: async () => recoveredResolution(),
+      knowledgeAssetVmPublishRecoveryResolver: async () => kaVmRecoveryEvidence(),
+    });
+    await stageKnowledgeAssetShareSnapshot({ store: f.store });
+    const { jobId } = await refuseOn(f, publisher, 'short-0', 'expensive');
+    const refused = async (walletId: string, retryCount: number) => {
+      f.clock.now += RETRY_MS;
+      expect(await publisher.processNext(walletId)).toMatchObject({ jobId, status: 'failed', failure: { code: 'insufficient_funds' }, retries: { retryCount } });
+    };
+    await refused('short-1', 0);
+
+    const cheap = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ name: 'cheap' }));
+    if (recovered) f.ambiguous.add('funded');
+    f.clock.now += RETRY_MS;
+    expect((await publisher.processNext('funded'))?.jobId).toBe(cheap);
+    if (recovered) expect(await publisher.recover()).toBe(1);
+    expect((await publisher.getStatus(cheap))?.status).toBe('finalized');
+
+    await refused('short-2', 0);
+    await refused('short-3', 1);
+    await refused('short-4', 1);
+    await refused('short-5', 1);
+  });
+
+  it('makes fewer and fewer attempts when the chain keeps refusing a wallet whose balance reads as enough', async () => {
+    const f = fixture();
+    f.fund('refused', 10_000n);
+    f.sendThrough(realSend(refusal, refusal));
+    const publisher = f.publisher();
+    await stageKnowledgeAssetShareSnapshot({ store: f.store });
+    const { jobId } = await refuseOn(f, publisher, 'refused', 'refused');
+
+    const attempts = await pollEveryMinute(f, publisher, 'refused', (elapsed) => elapsed < 24 * WALLET_FUNDING_EVIDENCE_TTL_MS);
+    expect(attempts).toBeGreaterThan(100);
+    expect(attempts).toBeLessThanOrEqual(150);
+    expect((await publisher.getStatus(jobId))?.failure).toBeUndefined();
   });
 
   it('spaces the attempts of a wallet whose balance cannot be read, and the job still runs once it can pay', async () => {
