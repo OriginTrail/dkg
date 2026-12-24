@@ -139,7 +139,6 @@ module._load_config = lambda: {
     "context_graph": "cg:test",
     "agent_name": "HermesAgent",
 }
-module._load_cache = lambda agent_name: {"memory": [], "user": [], "queued_writes": []}
 client_module.DKGClient = ExistingAssertionClient
 provider_existing._backlog_import_if_needed = lambda hermes_home: None
 provider_existing.initialize("session-1")
