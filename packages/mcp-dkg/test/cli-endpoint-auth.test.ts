@@ -137,6 +137,30 @@ describe('join credential source', () => {
     expect(requests).toEqual([['/api/context-graph/list', 'Bearer node-secret']]);
   });
 
+  it('does not pair a node on another computer with the local token file', async () => {
+    home(9200); const requests = daemon();
+    vi.stubEnv('DKG_HOME', path.join(root, '.dkg'));
+    expect(await join('--daemon=http://remote.example:9200', '--token=selected-secret')).toBe(0);
+    expect(installed().node).toEqual({ api: 'http://remote.example:9200', tokenFile: 'remote-node.token' });
+    // The installed binding names the remote node, and brings it no token from this computer.
+    vi.stubEnv('DKG_HOME', undefined); requests.length = 0;
+    expect(await runCli(['status'])).toBe(0);
+    expect(requests).toEqual([['/api/context-graph/list', null]]);
+    expect(vi.mocked(console.log).mock.calls.flat().join('\n')).toContain("set DKG_TOKEN to that node's own token");
+  });
+
+  it('says which file it left out when join or status contacts another computer', async () => {
+    home(9200); daemon();
+    vi.stubEnv('DKG_HOME', path.join(root, '.dkg'));
+    const said = () => vi.mocked(console.error).mock.calls.flat().join('\n');
+    for (const command of [['status'], ['join', 'team', `--workspace=${workspace}`, '--agent-slug=alice', '--yes', '--dry-run', '--no-subscribe']]) {
+      vi.mocked(console.error).mockClear();
+      await runCli([...command, '--daemon=http://remote.example:9200']);
+      expect(said()).toContain(`The token in ${path.join(root, '.dkg/auth.token')} is not sent to http://remote.example:9200`);
+      expect(said()).not.toContain('local-secret');
+    }
+  });
+
   it.each(['discovered home', 'workspace binding'])('uses an explicit token file over the %s for requests, identity and the install', async (source) => {
     home(9200);
     if (source === 'workspace binding') write(path.join(workspace, '.dkg/config.yaml'), `node:\n  api: http://localhost:9200\n  tokenFile: ${path.join(root, '.dkg/auth.token')}\n`);

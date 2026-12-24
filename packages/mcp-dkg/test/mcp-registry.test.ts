@@ -46,7 +46,7 @@ describe('remote node setup in server.json', () => {
     expect(inputs(renderServerJson(serverJson, '99.1.2').listing)).toEqual({ DKG_HOME: false, DKG_API: false, DKG_TOKEN: true });
   });
 
-  it('uses only the remote URL and token, even inside a workspace with its own token', () => {
+  it('sends only the remote token to the remote URL, even inside a workspace with its own token', () => {
     mkdirSync(join(root, '.dkg'));
     writeFileSync(join(root, '.dkg/config.yaml'), 'node:\n  tokenFile: local-token\n');
     writeFileSync(join(root, '.dkg/local-token'), 'local');
@@ -54,9 +54,9 @@ describe('remote node setup in server.json', () => {
     for (const name of ['DEVNET_API', 'DEVNET_TOKEN', 'DKG_AUTH']) vi.stubEnv(name, undefined);
     vi.stubEnv('DKG_API', 'https://node.example');
     vi.stubEnv('DKG_TOKEN', 'remote');
-    // Control: without DKG_HOME, the workspace token would go to the remote node.
+    // DKG_API and DKG_TOKEN are enough: the workspace token is for this computer.
     vi.stubEnv('DKG_HOME', undefined);
-    expect(loadConfig(root)).toMatchObject({ api: 'https://node.example', token: 'local' });
+    expect(loadConfig(root)).toMatchObject({ api: 'https://node.example', token: 'remote' });
     vi.stubEnv('DKG_HOME', join(root, 'empty-home'));
     expect(loadConfig(root)).toMatchObject({ api: 'https://node.example', token: 'remote' });
   });
