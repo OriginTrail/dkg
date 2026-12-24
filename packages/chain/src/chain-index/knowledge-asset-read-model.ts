@@ -15,9 +15,9 @@
  *   bound to cg, that is permanently true and needs no coverage at all.
  * - An ORDINAL (`KaCount`/`KaAt`) is only correct if nothing before it was
  *   skipped, so it needs coverage down to the graph's creation block.
- * - Negative bindings and mutable counts are deliberately not served: a tick
- *   can observe block N immediately after a read at N-1, so absence/count at
- *   N-1 is not equivalent to the unpinned `eth_call` these paths replace.
+ * - Negative bindings and an unpinned count are not served: a tick can observe
+ *   block N right after a read at N-1, so neither equals the `eth_call`. A caller
+ *   that can work with the count AT a stated block takes the list's length.
  *
  * WHY ORDINALS ARE CACHED, AND WHEN A CACHED FOLD IS REUSED
  * An ordinal is a position in a first-wins fold of every registration the graph
@@ -217,10 +217,10 @@ function creationBlockOf(
 }
 
 /**
- * How many (view, graph) ordinal lists one read model keeps. A mainnet core
- * holds 37 graphs; the largest list is ~29.5k ids (a few MB with its set).
+ * How many (view, graph) ordinal lists one read model keeps. The VM sweep asks for every
+ * graph it hosts in turn, so a cap below their number would fold each graph on every visit.
  */
-const ORDINAL_CACHE_MAX_ENTRIES = 64;
+const ORDINAL_CACHE_MAX_ENTRIES = 512;
 
 /**
  * A folded run of the graph's registrations that is settled end to end: every

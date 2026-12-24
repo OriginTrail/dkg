@@ -135,7 +135,9 @@ export interface ChainReconcilerDeps {
    * chain) — the agent reuses it as the materialization version AND echoes it
    * back as the completion's observation block, so the watermark only commits
    * after `confirmationDepth` blocks of real chain progress past observation
-   * (reorg-safe without a per-ordinal registration-block lookup).
+   * (reorg-safe without a per-ordinal registration-block lookup). Where it is
+   * the chain index's block, the agent reads a head from the chain for the
+   * materialization version, and completes at the later of the two.
    */
   reconcileOrdinal: (
     localCgId: string,
