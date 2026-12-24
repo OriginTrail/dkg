@@ -169,6 +169,8 @@ const MAPPING_ROWS: readonly MappingRow[] = [
     () => withCode('not a complete full share', { code: 'PUBLISH_NOT_FULL_SHARE' }), to('validated', 'canonicalization_failed')),
   row('structured: context graph not registered', 'validated', 'validated',
     () => withCode('is not registered on-chain', { code: 'CG_NOT_REGISTERED' }), to('validated', 'canonicalization_failed')),
+  row('structured: the name of the context graph is taken on chain', 'validated', 'validated',
+    () => withCode('its name is on chain as 7', { code: 'CONTEXT_GRAPH_NAME_TAKEN' }), to('validated', 'authority_forbidden')),
   row('structured: author is not custodial', 'validated', 'validated',
     () => withCode('no custodial key', { code: PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE }), to('validated', 'authority_forbidden')),
   row('structured: authority gate, transient reason', 'validated', 'validated',
