@@ -565,6 +565,7 @@ export class ContextGraphMetaProjection {
     options: QueryOptions,
   ): Promise<ContextGraphDelegationMeta[]> {
     const metaGraph = contextGraphMetaGraphUri(contextGraphId);
+    // sparql-scan-allow: R4 -- one exact meta graph, only its delegation records (one per member agent and peer key)
     const result = await this.store.query(
       `SELECT ?delegation ?predicate ?object WHERE {
         GRAPH <${metaGraph}> {
