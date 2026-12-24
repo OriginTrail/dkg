@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: agent+human
 doc_type: playbook
+description: "Start here if you're an AI agent working with the DKG: the ground rules, what to read first and which task guide fits the job you have."
 ---
 
 # Start here, agents

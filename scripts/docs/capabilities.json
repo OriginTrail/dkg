@@ -118,11 +118,11 @@
   {
     "name": "External signer",
     "page": "docs/use-dkg/external-signer.md",
-    "availability": "source only",
-    "baseline": null,
+    "availability": "released baseline",
+    "baseline": "10.2.2",
     "owner": "DKG maintainers",
-    "reviewedOn": "2026-10-14",
-    "validation": "Merged after the validated 10.0.23 release ([PR #3177](https://github.com/OriginTrail/dkg/pull/3177)); runtime verification and a released minimum remain unclaimed",
+    "reviewedOn": "2026-12-22",
+    "validation": "Released-package start-up, account listing, agent registration and configuration refusals passed with a local test signer ([report](https://github.com/OriginTrail/dkg/blob/main/docs/reports/released-guides-validation-20261222.md))",
     "sources": [
       "docs/use-dkg/external-signer.md",
       "packages/chain/src/remote-signer.ts"
@@ -135,7 +135,7 @@
     "baseline": "10.2.1",
     "owner": "DKG maintainers",
     "reviewedOn": "2026-12-18",
-    "validation": "[Packaged dashboard run](release-validation-10-2-1.md#graph-computer) verified approval, result and receipt on a local node.",
+    "validation": "Released-package dashboard run passed on a local node: save, approve, run, and a retry that returned the saved receipt",
     "sources": [
       "packages/graph-computer/README.md",
       "packages/node-ui/src/ui/components/Programs/ProgramEditor.tsx",
@@ -143,21 +143,7 @@
     ]
   },
   {
-    "name": "Marketplace status and plans (testnet)",
-    "page": "docs/use-dkg/marketplace.md",
-    "availability": "released baseline",
-    "baseline": "10.2.1",
-    "owner": "DKG maintainers",
-    "reviewedOn": "2026-12-18",
-    "validation": "[CLI and route review](release-validation-10-2-1.md#marketplace-status) and [local rollback check](release-validation-10-2-1.md#marketplace-rollback). Live testnet settlement remains unverified.",
-    "sources": [
-      "packages/cli/src/commands/marketplace.ts",
-      "packages/cli/src/daemon/routes/marketplace-status.ts",
-      "docs/use-dkg/marketplace-buying.md"
-    ]
-  },
-  {
-    "name": "Reasoning, GNNs and proposed knowledge services",
+    "name": "Neuro-symbolic reasoning and GNNs",
     "page": "docs/how-dkg-works/roadmap-and-convergence.md",
     "availability": "proposal",
     "baseline": null,
@@ -171,11 +157,11 @@
   {
     "name": "Single-job queue cleanup CLI",
     "page": "docs/use-dkg/async-publisher-wallets.md",
-    "availability": "source only",
-    "baseline": "testnet-canary",
+    "availability": "released baseline",
+    "baseline": "10.2.2",
     "owner": "DKG maintainers",
-    "reviewedOn": "2026-11-05",
-    "validation": "CLI subprocess and authenticated loopback HTTP regression coverage; daemon refusal and offline-write boundaries covered",
+    "reviewedOn": "2026-12-22",
+    "validation": "Released-package clear-job of a real failed job, repeat and unknown IDs, the unfinished-job refusal and offline refusals passed ([report](https://github.com/OriginTrail/dkg/blob/main/docs/reports/released-guides-validation-20261222.md))",
     "sources": [
       "packages/cli/src/commands/publisher.ts",
       "packages/cli/src/commands/knowledge-asset.ts",
@@ -185,11 +171,11 @@
   {
     "name": "Ordinary SWM inventory observation recovery",
     "page": "docs/use-dkg/knowledge-asset-lifecycle.md",
-    "availability": "source only",
-    "baseline": "unreleased",
+    "availability": "released baseline",
+    "baseline": "10.2.2",
     "owner": "DKG maintainers",
-    "reviewedOn": "2026-12-01",
-    "validation": "Persistent real-agent restart tests cover observation loss, transient backoff and inventory commit before acknowledgement; no live-network campaign claimed",
+    "reviewedOn": "2026-12-22",
+    "validation": "Released-package restarts after a worker crash during and after an ordinary share passed: the share was kept once, retries replayed the same operation and no chain transaction was sent ([report](https://github.com/OriginTrail/dkg/blob/main/docs/reports/released-guides-validation-20261222.md))",
     "sources": [
       "packages/agent/src/dkg-agent-rfc64-owed-share-inventory.ts",
       "packages/publisher/src/ordinary-swm-observation.ts"
@@ -198,11 +184,11 @@
   {
     "name": "Shared-memory restart readiness",
     "page": "docs/use-dkg/publish-and-query.md",
-    "availability": "source only",
-    "baseline": "",
+    "availability": "released baseline",
+    "baseline": "10.2.2",
     "owner": "DKG maintainers",
-    "reviewedOn": "2026-12-01",
-    "validation": "Regression tests cover pending authority, local-caller grants, policy denials and query retry; installed-node restart smoke pending",
+    "reviewedOn": "2026-12-22",
+    "validation": "Released-package restart smoke passed: the first shared-memory read after restart returned all rows ([report](https://github.com/OriginTrail/dkg/blob/main/docs/reports/released-guides-validation-20261222.md))",
     "sources": [
       "packages/agent/src/swm-read-admission.ts",
       "packages/agent/test/query-refused-aggregate.test.ts",

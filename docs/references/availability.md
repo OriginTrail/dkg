@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Check which DKG features are released, which version each guide was validated against, and which features are still only proposals."
 ---
 
 # Feature availability and validation
@@ -23,17 +24,17 @@ Use the running node's version and discovered capabilities. A supported baseline
 | [Prime Agent chat bridge](../integrations/prime-agent.md) | released baseline | 10.0.23 | Source and released CLI reviewed; live session pending; automatic memory not advertised | DKG maintainers | 2026-10-13 |
 | [MCP clients](../integrations/mcp.md) | released baseline | 10.0.23 | Source reviewed; client conversation pending | DKG maintainers | 2026-10-13 |
 | [Local models](../use-dkg/local-llm.md) | released baseline | 10.0.23 | Source reviewed; model execution pending | DKG maintainers | 2026-10-13 |
-| [External signer](../use-dkg/external-signer.md) | source only | Not a released baseline | Merged after the validated 10.0.23 release ([PR #3177](https://github.com/OriginTrail/dkg/pull/3177)); runtime verification and a released minimum remain unclaimed | DKG maintainers | 2026-10-14 |
-| [Graph Computer (developer preview)](../build/graph-computer.md) | released baseline | 10.2.1 | [Packaged dashboard run](release-validation-10-2-1.md#graph-computer) verified approval, result and receipt on a local node. | DKG maintainers | 2026-12-18 |
-| [Marketplace status and plans (testnet)](../use-dkg/marketplace.md) | released baseline | 10.2.1 | [CLI and route review](release-validation-10-2-1.md#marketplace-status) and [local rollback check](release-validation-10-2-1.md#marketplace-rollback). Live testnet settlement remains unverified. | DKG maintainers | 2026-12-18 |
-| [Reasoning, GNNs and proposed knowledge services](../how-dkg-works/roadmap-and-convergence.md) | proposal | Not a released baseline | Public architecture and RFC reviewed; integrated reasoning/GNN services not claimed as released | DKG maintainers | 2026-10-14 |
-| [Single-job queue cleanup CLI](../use-dkg/async-publisher-wallets.md) | source only | testnet-canary | CLI subprocess and authenticated loopback HTTP regression coverage; daemon refusal and offline-write boundaries covered | DKG maintainers | 2026-11-05 |
-| [Ordinary SWM inventory observation recovery](../use-dkg/knowledge-asset-lifecycle.md) | source only | unreleased | Persistent real-agent restart tests cover observation loss, transient backoff and inventory commit before acknowledgement; no live-network campaign claimed | DKG maintainers | 2026-12-01 |
-| [Shared-memory restart readiness](../use-dkg/publish-and-query.md) | source only | Not a released baseline | Regression tests cover pending authority, local-caller grants, policy denials and query retry; installed-node restart smoke pending | DKG maintainers | 2026-12-01 |
+| [External signer](../use-dkg/external-signer.md) | released baseline | 10.2.2 | Released-package start-up, account listing, agent registration and configuration refusals passed with a local test signer ([report](https://github.com/OriginTrail/dkg/blob/main/docs/reports/released-guides-validation-20261222.md)) | DKG maintainers | 2026-12-22 |
+| [Neuro-symbolic reasoning and GNNs](../how-dkg-works/roadmap-and-convergence.md) | proposal | Not a released baseline | Public architecture and RFC reviewed; integrated reasoning/GNN services not claimed as released | DKG maintainers | 2026-10-14 |
+| [Single-job queue cleanup CLI](../use-dkg/async-publisher-wallets.md) | released baseline | 10.2.2 | Released-package clear-job of a real failed job, repeat and unknown IDs, the unfinished-job refusal and offline refusals passed ([report](https://github.com/OriginTrail/dkg/blob/main/docs/reports/released-guides-validation-20261222.md)) | DKG maintainers | 2026-12-22 |
+| [Ordinary SWM inventory observation recovery](../use-dkg/knowledge-asset-lifecycle.md) | released baseline | 10.2.2 | Released-package restarts after a worker crash during and after an ordinary share passed: the share was kept once, retries replayed the same operation and no chain transaction was sent ([report](https://github.com/OriginTrail/dkg/blob/main/docs/reports/released-guides-validation-20261222.md)) | DKG maintainers | 2026-12-22 |
+| [Shared-memory restart readiness](../use-dkg/publish-and-query.md) | released baseline | 10.2.2 | Released-package restart smoke passed: the first shared-memory read after restart returned all rows ([report](https://github.com/OriginTrail/dkg/blob/main/docs/reports/released-guides-validation-20261222.md)) | DKG maintainers | 2026-12-22 |
 <!-- END GENERATED: capabilities -->
 
 The 10.2.1 entries record a review of published artifacts and tagged source. The Graph Computer entry covers a developer preview. The Marketplace entry covers testnet. Neither establishes a live deployment on a particular chain.
 
 The 10.0.23 runtime checks used an isolated, unfunded Edge node with Oxigraph and a testnet configuration with relays disabled. They established local CLI and HTTP behavior. Peer replication, a framework conversation, production load, and paid on-chain publication remain separate checks. See the [validation record](https://github.com/OriginTrail/dkg/blob/main/docs/reports/docs-builder-validation.md).
 
-The [public marketplace RFC](https://github.com/OriginTrail/OT-RFC-repository/tree/main/RFCs/OT-RFC-27_NeuroSymbolic_Marketplace) describes proposals and prototype evidence. It is not an install guide for a generally available marketplace feature. Private planning documents are not part of the public operational contract. Consult the capability table and [External Signer guide](../use-dkg/external-signer.md) before using external signing with your installed version.
+The rows reviewed on 22 December 2026 were checked the same way on the published 10.2.2 package, on Windows with relays enabled. See the [10.2.2 validation record](https://github.com/OriginTrail/dkg/blob/main/docs/reports/released-guides-validation-20261222.md).
+
+The [public marketplace RFC](https://github.com/OriginTrail/OT-RFC-repository/tree/main/RFCs/OT-RFC-27_NeuroSymbolic_Marketplace) describes the wider design. The part that has shipped is buying and selling model inference, which is off by default: see [where the marketplace is available](../use-dkg/marketplace-buying.md#availability-by-network). It has no validated baseline in the table above. Private planning documents are not part of the public operational contract. Consult the capability table and [External Signer guide](../use-dkg/external-signer.md) before using external signing with your installed version.

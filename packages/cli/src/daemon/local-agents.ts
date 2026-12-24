@@ -69,6 +69,7 @@ import {
   type PendingAttachJob,
   scheduleAttachJob,
   isCancelled as isAttachJobCancelled,
+  isPending as isAttachJobPending,
 } from './local-agent-attach-jobs.js';
 import type { HermesSetupResult } from '@origintrail-official/dkg-adapter-hermes';
 
@@ -764,8 +765,8 @@ export async function connectLocalAgentIntegrationFromUi(
     return {
       integration,
       notice: started
-        ? 'Hermes setup started. This chat tab will come online automatically once Hermes finishes setting up.'
-        : 'Hermes setup is already in progress. This chat tab will come online automatically once Hermes finishes setting up.',
+        ? "Hermes setup started. This panel tells you when Hermes is ready, or why it isn't."
+        : "Hermes setup is already in progress. This panel tells you when Hermes is ready, or why it isn't.",
     };
   }
 
@@ -892,8 +893,8 @@ export async function connectLocalAgentIntegrationFromUi(
   return {
     integration,
     notice: started
-      ? 'OpenClaw attach started. This chat tab will come online automatically once OpenClaw finishes reloading.'
-      : 'OpenClaw attach is already in progress. This chat tab will come online automatically once OpenClaw finishes reloading.',
+      ? "OpenClaw attach started. This panel tells you when OpenClaw is ready, or why it isn't."
+      : "OpenClaw attach is already in progress. This panel tells you when OpenClaw is ready, or why it isn't.",
   };
 }
 
@@ -1163,19 +1164,16 @@ export async function refreshLocalAgentIntegrationFromUi(
   if (health.ok) {
     return updateLocalAgentIntegration(config, normalizedId, {
       transport: transportPatchFromOpenClawTarget(config, health.target),
-      runtime: {
-        status: 'ready',
-        ready: true,
-        lastError: null,
-      },
+      runtime: { status: 'ready', ready: true, lastError: null },
     });
   }
 
+  const current = getLocalAgentIntegration(config, normalizedId) ?? existing;
+  // While the node is still waiting after Connect, the end of that wait decides the status.
+  if (isAttachJobPending(normalizedId)) return current;
+  // After that, 'connecting' stays: it keeps the chat tab in the panel, which then shows the error.
+  const status = current.status === 'connecting' ? 'connecting' : 'error';
   return updateLocalAgentIntegration(config, normalizedId, {
-    runtime: {
-      status: 'error',
-      ready: false,
-      lastError: health.error ?? 'OpenClaw bridge offline',
-    },
+    runtime: { status, ready: false, lastError: health.error ?? 'OpenClaw bridge offline' },
   });
 }

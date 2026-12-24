@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Connect OpenClaw agents to your DKG node for shared memory, with setup steps for the memory tools, memory provider and Node UI chat."
 ---
 
 # Connect OpenClaw

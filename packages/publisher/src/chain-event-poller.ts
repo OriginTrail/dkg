@@ -183,7 +183,7 @@ export class ChainEventPoller {
   /**
    * Max blocks one lane scans per poll: the page the lane cursor advances by
    * (only once the whole page succeeded) and the live publish lane's seed
-   * window.
+   * window. While a lane is behind, the next poll follows at once.
    *
    * It is NOT the eth_getLogs span. The EVM adapter fits each page to every
    * provider's own span cap (learned once per provider; mainnet.base.org's is
@@ -249,29 +249,39 @@ export class ChainEventPoller {
 
     this.log.info(ctx, `Starting chain event poller (interval=${this.intervalMs}ms)`);
 
-    this.timer = setInterval(() => {
-      // Serialize: if the previous poll is still in flight, skip this tick.
-      // Without this guard, overlapping polls would stack up — each tick
-      // would overwrite `inFlightPoll` and orphan the previous one along
-      // with its in-flight `eth_getLogs` HTTP request. On test teardown
-      // (or any RPC connection close) those orphaned sockets surface as
-      // `TCP.onStreamRead ECONNRESET` unhandled rejections — observed as
-      // 40k+ errors per file in `chain-event-poller-extra.test.ts`. The
-      // chain is monotonic and the poll catches up via `MAX_RANGE`, so a
-      // skipped tick is functionally identical to slightly longer cadence.
-      if (this.inFlightPoll) return;
-      this.inFlightPoll = this.poll()
-        .catch((err) => {
-          const pollCtx = createOperationContext('system');
-          this.log.error(pollCtx, `Poll failed: ${err instanceof Error ? err.message : String(err)}`);
-        })
-        .finally(() => { this.inFlightPoll = null; });
-    }, this.intervalMs);
+    this.timer = setInterval(() => { this.runPoll(); }, this.intervalMs);
 
     // Run first poll immediately, and track it so `stop()` can await it.
+    this.runPoll();
+  }
+
+  private runPoll(): void {
+    // Serialize: if the previous poll is still in flight, skip this one.
+    // Without this guard, overlapping polls would stack up — each tick
+    // would overwrite `inFlightPoll` and orphan the previous one along
+    // with its in-flight `eth_getLogs` HTTP request. On test teardown
+    // (or any RPC connection close) those orphaned sockets surface as
+    // `TCP.onStreamRead ECONNRESET` unhandled rejections — observed as
+    // 40k+ errors per file in `chain-event-poller-extra.test.ts`. A
+    // skipped tick is functionally identical to slightly longer cadence.
+    if (this.inFlightPoll) return;
+    const { signal } = this.pollLifecycle;
     this.inFlightPoll = this.poll()
-      .catch(() => {})
-      .finally(() => { this.inFlightPoll = null; });
+      .catch((err) => {
+        if (!signal.aborted) {
+          const pollCtx = createOperationContext('system');
+          this.log.error(pollCtx, `Poll failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        return false;
+      })
+      .then((behind) => {
+        this.inFlightPoll = null;
+        // A lane that is behind the chain gets its next page at once instead of
+        // at the next tick, so a node that was off catches up as fast as its
+        // RPC budget allows. The new turn of the event loop lets the rest of
+        // the node run between two pages.
+        if (behind) setImmediate(() => { if (!signal.aborted) this.runPoll(); });
+      });
   }
 
   /**
@@ -316,11 +326,9 @@ export class ChainEventPoller {
     }
     const pending = this.inFlightPoll;
     if (pending) {
-      // The `.catch(() => {})` chain at the call sites already swallows
-      // rejections, but defensively guard against an externally-rejected
-      // promise here too. We just want to wait for completion. The
-      // `.finally(() => { this.inFlightPoll = null })` in start() will
-      // null out `inFlightPoll` once the await unblocks.
+      // `runPoll()` already swallows rejections, but defensively guard
+      // against an externally-rejected promise here too. We just want to
+      // wait for completion; `runPoll()` nulls out `inFlightPoll`.
       try { await pending; } catch { /* already logged or swallowed */ }
     }
 
@@ -409,9 +417,9 @@ export class ChainEventPoller {
     ];
   }
 
-  private async poll(): Promise<void> {
+  private async poll(): Promise<boolean> {
     await this.publishHandler.initializePendingConfirmationRecovery();
-    await withRpcRequestContext(
+    return withRpcRequestContext(
       { requestClass: 'background', signal: this.pollLifecycle.signal },
       () => this.laneRunner.poll(this.pollLifecycle.signal),
     );

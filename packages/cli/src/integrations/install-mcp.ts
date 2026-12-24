@@ -71,8 +71,12 @@ export async function installMcp(options: InstallMcpOptions): Promise<InstallMcp
   const entryWantsToken = envRequired.includes('DKG_AUTH_TOKEN');
   const entryWantsApiUrl = envRequired.includes('DKG_API_URL');
 
+  const clients = entry.install.supportedClients;
+  const declared = (name: string) => clients === undefined || clients.includes(name);
+  const nodeIntent = clients?.includes('dkg-node') ?? false;
+  const manualOnly = nodeIntent && !clients?.some(client => client !== 'dkg-node');
   let localToken: string | undefined;
-  if (entryWantsToken) {
+  if (entryWantsToken && !manualOnly) {
     localToken = await readLocalToken();
   }
   const tokenPlaceholder = '<DKG_AUTH_TOKEN>';
@@ -112,8 +116,9 @@ export async function installMcp(options: InstallMcpOptions): Promise<InstallMcp
   const serverKey = entry.slug;
   const mcpJson = JSON.stringify({ mcpServers: { [serverKey]: serverBlock } }, null, 2);
 
-  const suggestedPaths: InstallMcpResult['suggestedPaths'] = [
-    { client: 'Cursor', path: join(homedir(), '.cursor', 'mcp.json') },
+  const suggestedPaths: InstallMcpResult['suggestedPaths'] = [];
+  if (declared('cursor')) suggestedPaths.push({ client: 'Cursor', path: join(homedir(), '.cursor', 'mcp.json') });
+  if (declared('claude-desktop')) suggestedPaths.push(
     {
       client: 'Claude Desktop (macOS)',
       path: join(homedir(), 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json'),
@@ -122,17 +127,23 @@ export async function installMcp(options: InstallMcpOptions): Promise<InstallMcp
       client: 'Claude Desktop (Windows)',
       path: '%APPDATA%\\Claude\\claude_desktop_config.json',
     },
-  ];
+  );
 
+  if (nodeIntent) {
+    logger('dkg-node is intent only. The daemon does not load MCP servers from this integration.');
+    if (manualOnly) logger('Confirm compatibility with the author, then add the block manually in Cursor or Claude Desktop.');
+  }
+  if (clients?.includes('claude-code')) logger('For Claude Code, register the server manually in the client’s MCP settings.');
   logger('This integration runs as an MCP server. Add the block below to your MCP client\'s config:');
   logger('');
   logger(mcpJson);
   logger('');
-  logger('Common config locations:');
+  if (suggestedPaths.length) logger('Common config locations:');
   for (const { client, path } of suggestedPaths) logger(`  ${client}: ${path}`);
   if (entryWantsToken && !localToken) {
     logger('');
-    logger(`No local DKG auth token found — replace ${tokenPlaceholder} with the value from \`dkg auth show\`.`);
+    if (manualOnly) logger(`The token stays a placeholder until you configure a trusted client.`);
+    else logger(`No local DKG auth token found — replace ${tokenPlaceholder} with the value from \`dkg auth show\`.`);
   }
   if (!entryWantsToken) {
     logger('');

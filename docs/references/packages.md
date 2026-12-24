@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Find the npm packages that make up the DKG, with links to each package's own documentation for its options, setup and API details."
 ---
 
 # Packages

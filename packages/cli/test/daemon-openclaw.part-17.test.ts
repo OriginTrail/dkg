@@ -444,4 +444,50 @@ describe('OpenClaw UI Connect/Disconnect/Refresh fresh-HOME integration (issue #
     ).rejects.toThrow(/Unknown integration/);
   });
 
+  describe('scenario 3e: a failed refresh after a first Connect', () => {
+    const origFetch = globalThis.fetch;
+    afterEach(() => { globalThis.fetch = origFetch; });
+
+    // Connect on a node that has no OpenClaw address stored yet. `answer` ends the wait for OpenClaw.
+    async function connect() {
+      const config = makeConfig();
+      let answer!: (health: { ok: boolean; error?: string }) => void;
+      const waitForReady = vi.fn(() => new Promise<{ ok: boolean; error?: string }>((resolve) => { answer = resolve; }));
+      let attachJob: Promise<void> | undefined;
+      await connectLocalAgentIntegrationFromUi(config, { id: 'openclaw' }, 'bridge-token', {
+        runSetup: async () => {},
+        restartGateway: async () => {},
+        verifyMemorySlot: () => true,
+        probeHealth: async () => ({ ok: false, error: 'fetch failed' }),
+        waitForReady,
+        onAttachScheduled: (_id, job) => { attachJob = job; },
+      });
+      await vi.waitFor(() => expect(waitForReady).toHaveBeenCalled());
+      globalThis.fetch = (async () => new Response('', { status: 503 })) as typeof fetch;
+      return { config, stopWaiting: async () => { answer({ ok: false, error: 'fetch failed' }); await attachJob; } };
+    }
+
+    it('keeps the chat tab once the node has stopped waiting, with the new reason', async () => {
+      const { config, stopWaiting } = await connect();
+      await stopWaiting();
+      expect(getLocalAgentIntegration(config, 'openclaw')).toMatchObject({ status: 'connecting', runtime: { lastError: 'fetch failed' } });
+
+      const integration = await refreshLocalAgentIntegrationFromUi(config, 'openclaw', 'bridge-token');
+      // The panel keeps the tab of a "connecting" record. There is no address that would keep it otherwise.
+      expect(integration).toMatchObject({ enabled: true, status: 'connecting', transport: {} });
+      expect(integration.runtime).toMatchObject({ ready: false, lastError: 'Health endpoint responded 503' });
+      // Right after a Refresh the panel asks for the health too, and shows the reason from there.
+      expect((await probeOpenClawChannelHealth(config, 'bridge-token')).error).toBe('Health endpoint responded 503');
+    });
+
+    it('changes nothing while the node is still waiting', async () => {
+      const { config, stopWaiting } = await connect();
+      const integration = await refreshLocalAgentIntegrationFromUi(config, 'openclaw', 'bridge-token');
+      expect(integration).toMatchObject({ status: 'connecting', runtime: { ready: false, lastError: null } });
+
+      await stopWaiting();
+      expect(getLocalAgentIntegration(config, 'openclaw')).toMatchObject({ status: 'connecting', runtime: { lastError: 'fetch failed' } });
+    });
+  });
+
 });

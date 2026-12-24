@@ -24,6 +24,20 @@ function markReloadedFor401(): boolean {
   }
 }
 
+/** For a read answered 401: reloads the page once when that can bring a rotated token, otherwise says what to do. */
+export function recoverFrom401(): string | null {
+  const hasToken = currentApiToken() !== undefined;
+  // Reload once to pick up a rotated token — but only when the token
+  // survives the reload; one held only in this page would be lost.
+  if (hasToken && apiTokenSurvivesReload() && !reloadedFor401() && markReloadedFor401()) {
+    window.location.reload();
+    return null;
+  }
+  return hasToken
+    ? 'Authentication expired: refresh the page.'
+    : 'API token required — enter it at the top of the page.';
+}
+
 /** Fetch on mount or an interval. A scope may be a string or a stable opaque request identity. */
 export function useFetch<T>(
   fetcher: () => Promise<T>, deps: unknown[] = [], intervalMs = 0,
@@ -82,16 +96,8 @@ function useRead<T>(
           setData(null);
         }
         if (err?.status === 401) {
-          const hasToken = currentApiToken() !== undefined;
-          // Reload once to pick up a rotated token — but only when the token
-          // survives the reload; one held only in this page would be lost.
-          if (hasToken && apiTokenSurvivesReload() && !reloadedFor401() && markReloadedFor401()) {
-            window.location.reload();
-            return;
-          }
-          setError({ scope, message: hasToken
-            ? 'Authentication expired: refresh the page.'
-            : 'API token required — enter it at the top of the page.' });
+          const message = recoverFrom401();
+          if (message) setError({ scope, message });
           return;
         }
         setError({ scope, message: err.message });

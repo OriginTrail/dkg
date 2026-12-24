@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Reference for the dkg command line: commands to run a node, manage Context Graphs and Knowledge Assets, publish and check your wallets."
 ---
 
 # CLI

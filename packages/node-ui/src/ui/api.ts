@@ -2317,11 +2317,11 @@ async function mapLocalAgentIntegrationRecord(
       ?? health?.error
       ?? record.runtime?.lastError
       ?? 'One capability is unavailable.';
-  } else if (persistentChat && record.runtime?.status === 'connecting') {
+  } else if (persistentChat && record.runtime?.status === 'connecting' && !record.runtime.lastError) {
+    // With an error recorded the node has stopped waiting: the agent is ready if it answers after all, or else offline.
     status = 'connecting';
     statusLabel = 'Connecting';
-    detail = record.runtime?.lastError
-      ?? `${record.name} is registered and still starting up.`;
+    detail = `${record.name} is registered and still starting up.`;
   } else if (bridgeOnline) {
     status = 'chat_ready';
     statusLabel = primeTurnDetached ? 'Still working' : health?.busy ? 'Working' : 'Ready';

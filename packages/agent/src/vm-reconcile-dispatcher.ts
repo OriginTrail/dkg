@@ -144,8 +144,7 @@ export class VmReconcileDispatcher<T> {
 
   /** Enqueue a low-latency chain-event nudge; suppressed until a sweep after failure. */
   triggerLive(key: string): void {
-    if (this.states.get(key)?.hold === 'live-blocked') return;
-    void this.dispatch(key, 'live').catch(() => undefined);
+    void this.tryDispatchLive(key);
   }
 
   /**
@@ -546,7 +545,7 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
     }));
   }
 
-  /** The runtime's nudge for a graph that waited for sync admission. */
+  /** The runtime's nudge for a caller that must know whether it was taken. */
   nudgeLive(key: string): Promise<T> | undefined {
     return this.tryDispatchLive(key);
   }
@@ -625,7 +624,13 @@ export class VmReconcileSchedulingRuntime<T> {
     this.sweepAdmission = sweepAdmission;
   }
 
-  triggerLive(key: string): void { this.dispatcher.triggerLive(key); }
+  /**
+   * Ask for a live pass. True when the nudge queued or joined one; false when
+   * the graph waits for the sweep after a failed pass, or the queue is full or
+   * closed.
+   */
+  triggerLive(key: string): boolean { return this.dispatcher.nudgeLive(key) !== undefined; }
+
   /**
    * Local sync pressure earns a bounded retry, rather than peer backoff: the
    * graph waits in arrival order and is nudged once the node's sync admission

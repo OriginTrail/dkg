@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Reference for the DKG node HTTP API: how to authenticate, and the routes that query, write, share and publish knowledge from your own app."
 ---
 
 # API

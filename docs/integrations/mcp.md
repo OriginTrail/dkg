@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Connect Claude Code, Cursor, VS Code or another MCP client to your DKG node so that its agent can query, share and publish knowledge."
 ---
 
 # Connect an MCP client

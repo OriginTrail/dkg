@@ -1199,8 +1199,7 @@ export class DKGAgentBase {
    * version. The lane that staged it (the publisher's own update, a core's
    * StorageACK pending-update lane) promotes it within seconds of the
    * confirmation. On a member nothing does (a curator's shared memory it
-   * recovered after a restart, for example), so the refresh takes over once
-   * this has passed; the graph's next reconcile pass starts it.
+   * recovered after a restart, for example), so then the refresh takes over.
    */
   static readonly VM_REFRESH_STAGED_GRACE_MS = 30_000;
 
@@ -1347,6 +1346,7 @@ export class DKGAgentBase {
     baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
     maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS,
     maxAgeMs: DKGAgentBase.VM_REFRESH_MAX_AGE_MS,
+    onDue: () => (this as unknown as DKGAgent).triggerDueVmRefreshPasses(),
   });
   /** #2858 — the running refresh worker of each graph, at most one per graph. */
   protected readonly vmRefreshWorkers = new Map<string, Promise<void>>();
