@@ -138,6 +138,18 @@ def test_status_tells_a_node_that_refuses_from_one_that_does_not_answer(provider
     assert result["status"] == "refused" and result["node"] == refusal
 
 
+@pytest.mark.parametrize("answer", [None, [], {}, "starting", {"rows": []}, {"peerId": ""}])
+def test_status_is_not_connected_when_the_answer_is_not_a_node_status(provider_factory, answer):
+    provider = provider_factory()
+    provider_factory.get.return_value = answer
+    result = json.loads(provider.handle_tool_call("dkg_status", {}))
+    assert result["status"] == "unexpected" and result["node"] == answer
+    assert "daemon_url" in result["next_step"]
+    provider_factory.get.return_value = {"peerId": "peer-local"}
+    recovered = json.loads(provider.handle_tool_call("dkg_status", {}))
+    assert recovered["status"] == "connected" and "next_step" not in recovered
+
+
 def test_status_says_to_restart_when_the_node_came_up_after_the_session(provider_factory):
     provider_factory.health.return_value = False
     provider = provider_factory()
