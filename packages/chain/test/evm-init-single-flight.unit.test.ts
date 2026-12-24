@@ -813,7 +813,10 @@ describe('adapter initialization is shared by the callers that need it', () => {
       await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
     });
 
-    it('is not taken from a second read that the Hub outran', async () => {
+    it.each([
+      ['the old address', async () => RETIRED],
+      ['no contract', missing],
+    ])('is not taken from a second read that the Hub outran and that answers %s', async (_label, outrun) => {
       const { adapter, register } = await bound();
       const name = forThisName(adapter);
       name.answer = missing;
@@ -823,7 +826,7 @@ describe('adapter initialization is shared by the callers that need it', () => {
       const asked = new Promise<void>((reached) => {
         name.answer = () => {
           name.answer = () => new Promise((done) => {
-            answer = () => done(RETIRED);
+            answer = () => done(outrun());
             name.answer = undefined;
             reached();
           });
@@ -861,12 +864,22 @@ describe('adapter initialization is shared by the callers that need it', () => {
         expect(name.reads).toBe(1);
       });
 
-      it.each([
-        ['fails', () => Promise.reject(new Error('endpoint is down'))],
-        ['finds no contract', missing],
-      ])('stands while that read %s, and is read again', async (_label, answer) => {
+      it('is refused once that read finds no contract, and is read again only for a caller', async () => {
         const { adapter, name } = await boundToTheOldOne();
-        name.answer = answer;
+        name.answer = missing;
+        await vi.advanceTimersByTimeAsync(35_000);
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('not deployed');
+        name.reads = 0;
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(name.reads).toBe(0);
+
+        name.answer = undefined;
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+      });
+
+      it('stands while that read fails, and is read again', async () => {
+        const { adapter, name } = await boundToTheOldOne();
+        name.answer = () => Promise.reject(new Error('endpoint is down'));
         await vi.advanceTimersByTimeAsync(35_000);
         expect(name.reads).toBe(1);
         await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);

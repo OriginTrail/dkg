@@ -775,7 +775,7 @@ export class EVMChainAdapterBase {
     handle: () => this.contracts.knowledgeAssetsLifecycle,
     init: () => this.init(),
     rebind: () => this.lazyBindings.get('knowledgeAssetsLifecycle', { refresh: true }),
-    onBound: () => { this.cachedKav10Address = undefined; },
+    forgetAddress: () => { this.cachedKav10Address = undefined; },
   }, RESOLVE_CONTRACT_ADDRESS_MEMO_TTL_MS + 1_000);
 
   /** Monotonic fence for physical Hub binding generations, including ABA. */

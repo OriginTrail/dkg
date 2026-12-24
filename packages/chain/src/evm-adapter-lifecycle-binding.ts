@@ -14,8 +14,8 @@ export interface LifecycleContractBindingHost {
   init(): Promise<void>;
   /** Read this one name from the Hub and bind it. Parallel callers share the read. */
   rebind(): Promise<unknown>;
-  /** A handle was bound: what was remembered of the one before is void. */
-  onBound(): void;
+  /** What was remembered of the handle's address is void. */
+  forgetAddress(): void;
 }
 
 /**
@@ -29,7 +29,7 @@ export interface LifecycleContractBindingHost {
  * not ask again, or it still answers the old address. Hence the two reads here.
  */
 export class LifecycleContractBinding {
-  /** The Hub named the contract as changed or removed, and it was not bound since. */
+  /** The Hub named the contract as changed or removed, or has none, and it was not bound since. */
   #retired = false;
 
   /** How often the Hub has named it: a read that was out meanwhile proves nothing. */
@@ -61,7 +61,7 @@ export class LifecycleContractBinding {
   /** The adapter bound what the Hub answered. */
   bound(): void {
     this.#missedAt = undefined;
-    this.host.onBound();
+    this.host.forgetAddress();
     if (!this.#retired) return;
     this.#retired = false;
     this.#confirmLater();
@@ -98,19 +98,29 @@ export class LifecycleContractBinding {
     } catch (error) {
       // The Hub or the bindings changed meanwhile: start over with them.
       if (error instanceof SingleFlightInvalidatedError && error.retryable) return;
-      if (!isHubBindingNotFoundError(error)) throw error;
-      this.#missedAt = Date.now();
-      throw notDeployed(error);
+      throw isHubBindingNotFoundError(error) ? notDeployed(error) : error;
     }
   }
 
+  /** Read the name again. An answer that a further change of the contract outran is not used. */
   async #rebind(): Promise<void> {
     const retirements = this.#retirements;
-    await this.host.rebind();
+    try {
+      await this.host.rebind();
+    } catch (error) {
+      if (retirements !== this.#retirements) return;
+      if (isHubBindingNotFoundError(error)) {
+        // The Hub has none, so a handle that is still held is a removed contract's.
+        this.#retired = true;
+        this.#missedAt = Date.now();
+        this.host.forgetAddress();
+      }
+      throw error;
+    }
     if (retirements === this.#retirements) this.bound();
   }
 
-  /** The address stands until this read is answered, so one that fails is repeated. */
+  /** The address stands until the Hub has answered, so a read that fails is repeated. */
   #confirmLater(): void {
     clearTimeout(this.#confirmation);
     if (this.#destroyed) return;
