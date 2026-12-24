@@ -212,6 +212,24 @@ describe('several calls on one budget', () => {
     expect(statuses(await letAllGo(calls))).toEqual(Array(8).fill(200));
     expect([new Set(sent).size, most]).toEqual([8, 4]);
   });
+
+  it("leave one of their seller's places to another key, also where it runs fewer at once than their budget does", async () => {
+    await fixture.setUp(undefined, undefined, { seller: { parallelCalls: 2 } });
+    holdCalls();
+    const other = await fixture.callerWith(10n ** 30n);
+    const mine = [fixture.call(), fixture.call()];
+    // Both have a place on the budget, which runs four. One of them has a place at the seller, whose second is free.
+    await waiting(0, 1);
+    await onWire(1);
+    await settle();
+    expect(wire).toHaveLength(1);
+    const theirs = fixture.gateway.chatCompletion(other, CHAT);
+    await onWire(2);
+    await waiting(0, 1);
+    const { calls: running } = await fixture.gateway.activity();
+    expect(running.map(({ keyId }) => keyId).sort()).toEqual([fixture.caller, other].map(({ key }) => key.keyId).sort());
+    expect(statuses(await letAllGo([...mine, theirs]))).toEqual([200, 200, 200]);
+  });
 });
 
 /**
