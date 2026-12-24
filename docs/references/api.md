@@ -73,7 +73,7 @@ A synchronous `swm/share` can return HTTP 200 with `swmShared: true`, `sealed: t
 
 The data is already committed to SWM; the catalog handoff is still pending. Follow `recoveryStatusUrl`, or run `dkg ka share-job <job-id>`, until the job succeeds. If it stops retrying, inspect the job and use the documented [share recovery operations](../use-dkg/async-queue-operations.md). Do not create another asset or resend the share to complete this handoff.
 
-While that job owns unfinished recovery, attempts to write, discard, or reopen the sealed asset can return HTTP 409 with `code: "KA_PROMOTE_RECOVERY_REQUIRED"` and the recovery job details. Wait for the original job to release the asset before changing it. `publishReady: true` describes the committed sealed content; it does not mean catalog delivery has completed.
+While that job owns unfinished recovery, attempts to write, discard, or reopen the sealed asset can return HTTP 409 with `code: "KA_PROMOTE_RECOVERY_REQUIRED"` and the recovery job details. `recoveryReason` names the check that refused the change; see [Refused draft changes](../use-dkg/knowledge-asset-lifecycle.md#refused-draft-changes-recoveryreason). Wait for the original job to release the asset before changing it. `publishReady: true` describes the committed sealed content; it does not mean catalog delivery has completed.
 
 ## Listing async jobs
 
