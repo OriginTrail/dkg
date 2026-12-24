@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { INVALID_SPAN_CONTEXT, trace } from '@opentelemetry/api';
 import { Network, type JsonRpcProvider } from 'ethers';
 import { RpcRequestGovernor } from '../src/rpc-request-governor.js';
 import { withRpcRequestContext, withRpcRequestTimeout, createRpcRequestProvider } from '../src/rpc-request-transport.js';
@@ -12,6 +13,7 @@ import {
 import { _resetRpcFailoverStatsForTest, getRpcFailoverStats } from '../src/rpc-failover-log.js';
 import { resetRpcRequestTimingForTests, snapshotRpcRequestTiming } from '../src/rpc-request-timing.js';
 import { createRpcTimeoutError } from '../src/chain-rpc-transport-error.js';
+import { ValidatedRpcEndpoint } from '../src/validated-rpc-endpoint.js';
 
 describe('RPC admission after earlier dispatches in the same operation', () => {
   const servers: LoopbackRpc[] = [];
@@ -156,6 +158,7 @@ describe('RPC admission after earlier dispatches in the same operation', () => {
 describe('A read attempt whose time went to the local admission queue', () => {
   const PRIMARY = 'https://primary.example/';
   const BACKUP = 'https://backup.example/';
+  const THIRD = 'https://third.example/';
   const NO_BLAME = { failovers: 0, byErrorClass: {}, byEndpointHost: {}, preferredEstablishments: 0 };
   const blame = () => {
     const { failovers, byErrorClass, byEndpointHost, preferredEstablishments } = getRpcFailoverStats();
@@ -174,16 +177,17 @@ describe('A read attempt whose time went to the local admission queue', () => {
   });
   afterEach(() => {
     for (const provider of providers.splice(0)) provider.destroy();
+    trace.disable();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
   /**
-   * Two endpoints behind one governor whose permits are spent, so the first request waits exactly `localWaitMs`.
-   * An endpoint in `silent` takes a request and never answers; one in `failing` answers HTTP 503.
+   * Endpoints behind one governor whose permits are spent, so the first request waits exactly `localWaitMs`.
+   * An endpoint in `silent` answers only for its chain id; one in `failing` answers HTTP 503.
    */
-  async function setup(localWaitMs: number) {
+  async function setup(localWaitMs: number, urls = [PRIMARY, BACKUP]) {
     const permits = Math.ceil(localWaitMs / 10_000); // the slowest governor admits one request in ten seconds
     const governor = new RpcRequestGovernor({
       maxRequestsPerSecond: (1_000 * permits) / localWaitMs, foregroundReservePercent: 0,
@@ -195,16 +199,17 @@ describe('A read attempt whose time went to the local admission queue', () => {
     const failing = new Set<string>();
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
       sent.push(url);
+      const { id, method } = JSON.parse(new TextDecoder().decode(init.body as ArrayBuffer)) as { id: number; method: string };
+      if (method === 'eth_chainId') return Response.json({ jsonrpc: '2.0', id, result: '0x7a69' });
       if (silent.has(url)) {
         return new Promise<Response>((_resolve, reject) => {
           init.signal!.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
         });
       }
       if (failing.has(url)) return new Response('unavailable', { status: 503 });
-      const { id, method } = JSON.parse(new TextDecoder().decode(init.body as ArrayBuffer)) as { id: number; method: string };
       return Response.json({ jsonrpc: '2.0', id, result: method === 'eth_getTransactionReceipt' ? null : '0x10' });
     });
-    const pool = [PRIMARY, BACKUP].map((rpcUrl) => {
+    const pool = urls.map((rpcUrl) => {
       const provider = createRpcRequestProvider(rpcUrl, {
         network: Network.from(31_337), admission: governor, maxRetries: 0,
       });
@@ -285,14 +290,51 @@ describe('A read attempt whose time went to the local admission queue', () => {
     expect(await run(client.read('point read', blockNumber))).toMatchObject({ value: '0x10', sent: [BACKUP] });
   });
 
+  it('measures the wait against an attempt that the operation deadline shortened', async () => {
+    const { client, silent, failing, run } = await setup(900);
+    failing.add(PRIMARY);
+    await run(client.read('point read', blockNumber)); // the backup is preferred
+    const established = blame();
+    failing.clear();
+    silent.add(BACKUP);
+
+    // The backup gets the request after 0.9s of an attempt that ends after one second, not after four.
+    const { error, sent } = await run(client.read('point read', blockNumber, { deadlineMs: Date.now() + 1_000 }));
+    expect(sent).toEqual([BACKUP]);
+    expect(error).toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED', cause: { code: 'RPC_TIMEOUT' } });
+    expect(blame()).toEqual(established);
+
+    silent.clear();
+    expect(await run(client.read('point read', blockNumber))).toMatchObject({ value: '0x10', sent: [BACKUP] });
+  });
+
+  it('does not excuse the next endpoint when that one fails before its attempt starts', async () => {
+    const { client, silent, run } = await setup(RPC_RECEIPT_ATTEMPT_TIMEOUT_MS * 0.76, [PRIMARY, BACKUP, THIRD]);
+    silent.add(PRIMARY);
+    const span = trace.wrapSpanContext(INVALID_SPAN_CONTEXT);
+    let attempts = 0;
+    span.addEvent = () => {
+      attempts += 1;
+      if (attempts === 2) throw Object.assign(new Error('connection reset'), { code: 'ECONNRESET' });
+      return span;
+    };
+    trace.setGlobalTracerProvider({
+      getTracer: () => ({
+        startSpan: () => span,
+        startActiveSpan: (_name: string, _options: unknown, work: (active: typeof span) => unknown) => work(span),
+      }) as any,
+    });
+
+    expect(await run(client.getReceipt('0xhash'))).toMatchObject({ value: null, sent: [PRIMARY, THIRD] });
+    expect(blame()).toMatchObject({ failovers: 1, byEndpointHost: { 'backup.example': 1 } });
+  });
+
   it('counts a local wait during the chain id validation that shares the attempt', async () => {
     const { client, pool, silent, run } = await setup(1_950);
     // The validation waits 1.95s and is answered, then the read itself waits until 3.9s of the 4s attempt.
-    pool[0]!.providerForRequest = async () => {
-      await pool[0]!.provider.send('eth_chainId', []);
-      silent.add(PRIMARY);
-      return pool[0]!.provider;
-    };
+    const validated = new ValidatedRpcEndpoint(pool[0]!.provider, PRIMARY, 31_337n);
+    pool[0]!.providerForRequest = () => validated.providerForRequest();
+    silent.add(PRIMARY);
     expect(await run(client.read('point read', blockNumber)))
       .toMatchObject({ value: '0x10', sent: [PRIMARY, PRIMARY, BACKUP] });
     expect(blame()).toEqual(NO_BLAME);

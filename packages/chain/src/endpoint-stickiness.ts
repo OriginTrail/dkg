@@ -153,12 +153,9 @@ export class EndpointStickiness {
       endpoint, kind,
       recordStart: () => this.recordReadStart(endpoint, canonical, intent),
       recordSuccess: () => {
-        if (remember && !(kind === 'substitute' && firstKeepsPlace.substitute)) {
-          read.memory.recordSuccess(read.label, endpoint.rpcUrl, kind);
-        }
-        if (kind === 'ordinary' && !(intent === 'stickyRead' && firstKeepsPlace.ordinary)) {
-          this.recordSuccess(endpoint, canonical, intent, index === 0);
-        }
+        const standsIn = intent !== 'receiptRead' && firstKeepsPlace[kind];
+        if (remember && !(standsIn && kind === 'substitute')) read.memory.recordSuccess(read.label, endpoint.rpcUrl, kind);
+        if (!standsIn && kind === 'ordinary') this.recordSuccess(endpoint, canonical, intent, index === 0);
       },
       recordFailure: error => {
         if (remember) read.memory.recordFailure(read.label, endpoint.rpcUrl, error, kind);

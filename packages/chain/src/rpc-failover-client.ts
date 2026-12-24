@@ -809,8 +809,8 @@ export class RpcFailoverClient {
     const configuredAttemptTimeoutMs = options.attemptTimeoutMs(canonical.length);
     let allEndpointsThrottled = true;
     let retryAfterMs: number | undefined;
-    // The attempt that just ended timed out because its request waited in this node's own admission queue.
-    let timedOutOnLocalWait = false;
+    // Attempts that timed out because their requests waited in this node's own admission queue.
+    const timedOutOnLocalWait = new Set<(typeof attempts)[number]>();
     const result = await runRpcProviderPass(attempts, (attempt, index) => {
       // Prepare an immutable budget before observers, then attach it to this
       // attempt's runner so validation and request share the same deadline.
@@ -832,8 +832,9 @@ export class RpcFailoverClient {
         let localWaitMs = 0;
         const onStageEnd = (stage: RpcRequestWindow) => {
           localWaitMs += stage.localWaitMs;
-          timedOutOnLocalWait = stage.expired && attemptBudgetMs !== undefined
-            && localWaitUsedUpAttempt(localWaitMs, attemptBudgetMs);
+          if (stage.expired && attemptBudgetMs !== undefined && localWaitUsedUpAttempt(localWaitMs, attemptBudgetMs)) {
+            timedOutOnLocalWait.add(attempt);
+          }
         };
         const provider = await this.runProviderAttemptStage(
           () => { attempt.recordStart(); return endpoint.providerForRequest(); },
@@ -868,7 +869,7 @@ export class RpcFailoverClient {
           const hint = errorRetryAfterMs(error);
           if (hint !== undefined) retryAfterMs = Math.max(retryAfterMs ?? 0, hint);
         }
-        if (timedOutOnLocalWait) {
+        if (timedOutOnLocalWait.has(attempt)) {
           attempt.recordInconclusive(); // #2949: this node was busy, the endpoint did not fail
           return;
         }
