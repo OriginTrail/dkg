@@ -129,6 +129,7 @@ import {
 import { ContextGraphRegistryScanCursor } from './context-graph-registry-scan-cursor.js';
 import { ContextGraphRegistryRepairCoordinator } from
   './context-graph-registry-repair-coordinator.js';
+import { PAST_REFUSING_ENDPOINTS } from './evm-context-graph-name-hash-batch.js';
 import { EvmContextGraphNameHashFence } from './evm-context-graph-name-hash-fence.js';
 import { EvmContextGraphNameHashResolver } from './evm-context-graph-name-hash-resolver.js';
 import { BackgroundContractReadBatching } from './evm-background-read-batching.js';
@@ -1083,6 +1084,7 @@ export class EVMChainAdapterBase {
         readLatestBlock: () => this.readTipProvider(
           'resolveContextGraphIdByNameHash current-slot anchor',
           (provider) => provider.getBlock('latest'),
+          PAST_REFUSING_ENDPOINTS,
         ),
         readAnchorHash: (blockNumber) => this.readProviderRetryingNull(
           'resolveContextGraphIdByNameHash validate current-slot anchor',
@@ -1090,7 +1092,7 @@ export class EVMChainAdapterBase {
             const block = await provider.getBlock(blockNumber);
             return block?.hash?.toLowerCase() ?? null;
           },
-          { skipPreferred: true },
+          { ...PAST_REFUSING_ENDPOINTS, skipPreferred: true },
         ),
         resolveContractDeployBlock: (address, operationLabel, contractLabel) =>
           this.resolveContractDeployBlock(address, operationLabel, contractLabel),
