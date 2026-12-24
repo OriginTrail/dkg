@@ -179,21 +179,30 @@ it.each([
   }
 });
 
-it('answers an unscoped query with the scoped 503 while a graph cannot be checked, unless another one refuses the caller', async () => {
+it('answers an unscoped query with a 503 that names the way out while a graph cannot be checked, unless another one refuses the caller', async () => {
   const agent = await fixture('local-fallback');
   // The chain cannot say who may read the registered graph. The local one still refuses the outsider.
   vi.spyOn(agent.chain, 'getContextGraphAccessPolicy').mockRejectedValue(new Error('policy read unavailable'));
   const asOwner = await startRoutes(agent, OWNER);
   const unscoped = await asOwner('/api/query', undefined, { sparql: SELECT });
   expect(unscoped.status, unscoped.body).toBe(503);
+  // The sentence alone: the source and reason of the agent's error stay in the log.
   expect(JSON.parse(unscoped.body)).toEqual({
-    error: 'Context Graph read authority is temporarily unavailable; retry once chain and metadata access recover.',
+    error: 'The query names no context graph, and this node could not check yet whether you may read every '
+      + 'context graph it knows of, so it was not run. Name one context graph (contextGraphId) to query it, '
+      + 'or try again in a moment.',
     code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true,
   });
   expect(Object.fromEntries(unscoped.headers)).toMatchObject({ 'retry-after': '3', 'x-dkg-operation-id': expect.any(String) });
-  // The same answer as for the graph itself.
+  // The graph itself gets the same answer but for the sentence.
   const scoped = await asOwner('/api/query', CHAIN_PRIVATE_CG, { sparql: SELECT });
-  expect({ status: scoped.status, body: scoped.body }).toEqual({ status: unscoped.status, body: unscoped.body });
+  expect(scoped.status).toBe(503);
+  expect(JSON.parse(scoped.body)).toEqual({
+    ...JSON.parse(unscoped.body),
+    error: 'Context Graph read authority is temporarily unavailable; retry once chain and metadata access recover.',
+  });
+  const headersWithoutId = (headers: string[][]) => headers.filter(([name]) => name !== 'x-dkg-operation-id');
+  expect(headersWithoutId(scoped.headers)).toEqual(headersWithoutId(unscoped.headers));
 
   const refused = await (await startRoutes(agent, OUTSIDER))('/api/query', undefined, { sparql: SELECT });
   expect(refused.status, refused.body).toBe(200);
@@ -210,6 +219,12 @@ it('keeps the routes answering a caller who may read the context graph', async (
   expect(everywhere.status, everywhere.body).toBe(200);
   expect(JSON.parse(everywhere.body)).toEqual({
     result: { type: 'bindings', bindings: [{ s: MARKER }, { s: MARKER }] }, phases: '<timings>',
+  });
+  // A query that ran and found nothing is not a refused one.
+  const nowhere = await post('/api/query', undefined, { sparql: 'ASK { ?s a <urn:test:absent> }' });
+  expect(nowhere.status, nowhere.body).toBe(200);
+  expect(JSON.parse(nowhere.body)).toEqual({
+    result: { type: 'boolean', value: false, bindings: [{ result: 'false' }] }, phases: '<timings>',
   });
   const refused = await post('/api/query', LOCAL_PRIVATE_CG, { sparql: REQUESTS[1][2].sparql });
   expect(refused.status).toBe(400);
