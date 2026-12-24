@@ -83,13 +83,14 @@ export async function removeExpiredSwmOperations(
   for (const subjects of slices(operations, OPERATIONS_PER_STEP)) {
     const expired = await readOperations(scope, subjects.filter(isSafeIri));
     // An entity that cannot be written as an IRI cannot be a subject in the store.
-    const roots = [...new Set(expired.flatMap(operation => operation.roots))].filter(isSafeIri);
-    const { inSharedGraph, inAssetGraph } = await findRoots(scope, roots);
+    const rootsOf = (part: readonly ExpiredOperation[]) => [...new Set(part.flatMap(operation => operation.roots))].filter(isSafeIri);
+    const { inSharedGraph, inAssetGraph } = await findRoots(scope, rootsOf(expired));
     const stays = expired.filter(operation => operation.roots.some(root => inAssetGraph.has(root)));
     const goes = expired.filter(operation => !stays.includes(operation));
-    // What an operation that stays names is left alone everywhere.
-    const spared = new Set(stays.flatMap(operation => operation.roots));
-    const gone = roots.filter(root => !spared.has(root));
+    // An entity goes with the last operation that names it: one that stays, now
+    // or since an earlier run, and one that has not expired keep all they name.
+    const named = await namedByOthers(scope, rootsOf(goes), goes.map(operation => operation.subject));
+    const gone = rootsOf(goes).filter(root => !named.has(root));
     // The roots go with the skolemized children below them. A child is found
     // through its root: one whose root is no longer in the graph stays.
     await deletePublishedRootData(store, [dataGraph], gone.filter(root => inSharedGraph.has(root)), 'agent.swmCleanup.rootData');
@@ -179,6 +180,24 @@ async function findRoots(scope: SwmExpiryScope, roots: readonly string[]): Promi
     for (const { g } of current.type === 'bindings' ? current.bindings : []) rootsByGraph.delete(g ?? '');
   }
   return { inSharedGraph, inAssetGraph: new Set([...rootsByGraph.values()].flat()) };
+}
+
+/** Those of `roots` that an operation other than `operations` names as well. */
+async function namedByOthers(
+  { store, metaGraph }: SwmExpiryScope, roots: readonly string[], operations: readonly string[],
+): Promise<ReadonlySet<string>> {
+  const named = new Set<string>();
+  for (const part of slices(roots, ROOTS_PER_REQUEST)) {
+    const found = await store.query(
+      `SELECT ?re WHERE {
+        VALUES ?re { ${iris(part)} }
+        FILTER EXISTS { GRAPH <${metaGraph}> { ?op <${DKG}rootEntity> ?re } FILTER(?op NOT IN (${operations.map(sparqlIri).join(', ')})) }
+      }`,
+      { source: 'agent.swmCleanup.otherOperations' },
+    );
+    for (const { re } of found.type === 'bindings' ? found.bindings : []) if (re) named.add(re);
+  }
+  return named;
 }
 
 /** Record in the node-local ledger that these operations stay, so that the next run does not list them again. */
