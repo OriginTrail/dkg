@@ -522,7 +522,7 @@ describe('saving the block', () => {
     }
   });
 
-  it("writes the new config readable by its owner alone until it has the old one's owner and group, and leaves it so when the node may not give it those", async () => {
+  it("writes the new config readable by its owner alone until it has the old one's owner and group, and writes the old file in place when the node may not give it those", async () => {
     const json = join(home, 'config.json');
     await writeFile(json, `${JSON.stringify(config)}\n`);
     await chmod(json, 0o640);
@@ -536,11 +536,13 @@ describe('saving the block', () => {
     expect(held).toHaveLength(1);
     expect(held[0]! & 0o077).toBe(0);
     expect((await stat(json)).mode & 0o777).toBe(0o640);
-    // An owner or group the node may not give a file: the new config is its owner's alone.
+    // An owner or group the node may not give a file: the config is written in place, so it stays theirs.
+    const before = await stat(json);
     const refused = Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
     const refusing = { writeFile, rename, unlink, chown: async () => { throw refused; } };
     await saveConfigAtomically({ ...config, marketplace: { enabled: false, buying: true } } as DkgConfig, refusing);
-    expect((await stat(json)).mode & 0o777).toBe(0o600);
+    const after = await stat(json);
+    expect({ ino: after.ino, mode: after.mode & 0o777 }).toEqual({ ino: before.ino, mode: 0o640 });
     expect((await saved()).marketplace).toEqual({ enabled: false, buying: true });
     expect(await readdir(home)).toEqual(['config.json']);
   });

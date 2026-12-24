@@ -6,12 +6,23 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ensureDkgNodeConfig, readPersistedNetworkConfigName } from '../src/ensure-dkg-node-config.js';
 
-/** Makes the next write stop halfway, as on a full disk; `writeFileSync` is the real one otherwise. */
-const disk = vi.hoisted(() => ({ full: false }));
+/**
+ * `full` makes writes stop halfway, as on a full disk; `rename` is the code every rename fails with; `foreign` refuses
+ * every change of owner. The file calls are the real ones otherwise.
+ */
+const disk = vi.hoisted(() => ({ full: false, rename: '', foreign: false }));
 vi.mock('node:fs', async (importOriginal) => {
   const real = await importOriginal<typeof import('node:fs')>();
   return {
     ...real,
+    renameSync: (from: string, to: string) => {
+      if (disk.rename) throw Object.assign(new Error(`${disk.rename}: rename refused`), { code: disk.rename });
+      real.renameSync(from, to);
+    },
+    chownSync: (path: string, uid: number, gid: number) => {
+      if (disk.foreign) throw Object.assign(new Error('EPERM: operation not permitted, chown'), { code: 'EPERM' });
+      real.chownSync(path, uid, gid);
+    },
     writeFileSync: (...[path, data, options]: Parameters<typeof real.writeFileSync>) => {
       if (!disk.full) return real.writeFileSync(path, data, options);
       real.writeFileSync(path, String(data).slice(0, 12), options);
@@ -170,7 +181,7 @@ describe('ensureDkgNodeConfig — config.json is written whole', () => {
   });
 
   afterEach(() => {
-    disk.full = false;
+    Object.assign(disk, { full: false, rename: '', foreign: false });
     if (originalEnv === undefined) delete process.env.DKG_HOME;
     else process.env.DKG_HOME = originalEnv;
     rmSync(root, { recursive: true, force: true });
@@ -213,5 +224,63 @@ describe('ensureDkgNodeConfig — config.json is written whole', () => {
       expect(written(target).name).toBe(name);
     }
     expect(readdirSync(elsewhere)).toEqual(['config.json']);
+  });
+
+  /** A config.json that is there, readable by its owner and group, and what the file is before a setup. */
+  const made = () => {
+    writeFileSync(path, '{}\n');
+    chmodSync(path, 0o640);
+    return statSync(path);
+  };
+  /** The setup went into the file itself: the same file, its permissions, the new name and nothing beside it. */
+  const expectWrittenInPlace = (before: ReturnType<typeof made>, name: string) => {
+    const after = statSync(path);
+    expect({ ino: after.ino, mode: after.mode & 0o777 }).toEqual({ ino: before.ino, mode: 0o640 });
+    expect(written().name).toBe(name);
+    expect(readdirSync(home)).toEqual(['config.json']);
+  };
+  const onWindows = (run: () => void) => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    try { run(); } finally { Object.defineProperty(process, 'platform', platform); }
+  };
+
+  it.each(['EBUSY', 'EXDEV'])('writes a file that cannot be replaced (%s) in place', (code) => {
+    const before = made();
+    disk.rename = code;
+    setUp('mounted');
+    expectWrittenInPlace(before, 'mounted');
+  });
+
+  it.each(['EPERM', 'EACCES'])('writes a file another program holds on Windows (%s) in place', (code) => {
+    const before = made();
+    disk.rename = code;
+    onWindows(() => setUp('held'));
+    expectWrittenInPlace(before, 'held');
+  });
+
+  it.skipIf(process.platform === 'win32').each(['EPERM', 'EACCES', 'ENOSPC'])(
+    'leaves the old config when the rename fails for another reason (%s)', (code) => {
+      made();
+      disk.rename = code;
+      expect(() => setUp('lost')).toThrow(`config.json: ${code}: rename refused`);
+      expect(readFileSync(path, 'utf-8')).toBe('{}\n');
+      expect(readdirSync(home)).toEqual(['config.json']);
+    });
+
+  it('writes a config whose owner a new file may not be given in place, so that it stays theirs', () => {
+    const before = made();
+    disk.foreign = true;
+    setUp('theirs');
+    expectWrittenInPlace(before, 'theirs');
+  });
+
+  it.skipIf(process.getuid?.() === 0)('refuses a config made read-only, as before, and leaves it', () => {
+    made();
+    chmodSync(path, 0o440);
+    expect(() => setUp('refused')).toThrow(/Could not save .*config\.json: E(ACCES|PERM)/);
+    expect(readFileSync(path, 'utf-8')).toBe('{}\n');
+    expect(statSync(path).mode & 0o777).toBe(0o440);
+    expect(readdirSync(home)).toEqual(['config.json']);
   });
 });

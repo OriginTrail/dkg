@@ -5,9 +5,10 @@
  * makes, or puts in place of the old one, takes the owner, group and permissions of the config file the node read (a
  * config.json made beside config.yaml with its owner let write it), so the keys a config holds are never left readable
  * by more users than before, nor by another group. The new config is written whole to a file beside the old one, which
- * it then replaces (`replaceConfigFile`), so a full disk or a process that ends halfway never leaves it cut off.
+ * it then replaces (`replaceConfigFile`), so a full disk or a process that ends halfway does not leave it cut off; only
+ * a file that cannot be replaced is still written in place.
  */
-import { chmod, chown, readlink, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { access, chmod, chown, constants, readlink, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 
 /** The last save to start: the next one runs once it is done. */
@@ -51,19 +52,20 @@ async function newConfigAccess(paths: readonly string[]): Promise<FileAccess | u
 /**
  * Give `file`, written readable by its owner alone, the owner and group `access` names, then its permissions, so that
  * no other group is ever given them. A process gives a file only a group it is in, unless it runs as root: when `file`
- * may not have that owner and group, it stays its owner's alone.
+ * may not have that owner and group, it stays its owner's alone, and false is answered.
  */
 async function withAccess(
   file: string,
-  access: FileAccess,
+  wanted: FileAccess,
   giveOwner: (path: string, uid: number, gid: number) => Promise<unknown> = chown,
-): Promise<void> {
+): Promise<boolean> {
   try {
-    await giveOwner(file, access.uid, access.gid);
+    await giveOwner(file, wanted.uid, wanted.gid);
   } catch {
-    return;
+    return false;
   }
-  await chmod(file, access.mode);
+  await chmod(file, wanted.mode);
+  return true;
 }
 
 /** The file calls a save of the config makes: the node's own, unless a test gives others. */
@@ -87,13 +89,26 @@ async function writtenFile(path: string): Promise<string> {
 }
 
 /**
+ * Whether a rename was refused because the file cannot be replaced though it can still be written: it is mounted on its
+ * own, into a container say (EBUSY, EXDEV), or, on Windows, another program holds it open (EPERM, EACCES).
+ */
+function replaceRefused(err: unknown): boolean {
+  const code = (err as { code?: unknown }).code;
+  return code === 'EBUSY' || code === 'EXDEV' || (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES'));
+}
+
+/**
  * Replace the config file at `path` with `data`: written and flushed to a file beside it, which is then renamed over
  * it, so the config is at every moment either the old one or the new one, whole. A save that fails leaves the old file,
  * removes the one beside it and says which file it could not save. A link stays one: the file it points to is the one
- * replaced. The new file keeps the old one's owner, group and permissions; where there was none it takes those of the
+ * replaced. A file that may not be written, one made read-only say, is refused. The new file keeps the old one's owner, group and permissions; where there was none it takes those of the
  * first of `beside` that is there (`newConfigAccess`), else `newMode`, else the process's default. A new file takes the
  * process's group (or its folder's), so it is written readable by its owner alone and given the permissions only once
- * it has the old file's owner and group; when the node may not give it those, it stays its owner's alone.
+ * it has the old file's owner and group; a config.json that is made stays its owner's alone when it may not have those.
+ *
+ * A file that is there is written in place where a new one cannot take its place: when the rename is refused
+ * (`replaceRefused`), so that such a node can still save, and when the new file may not be given the old one's owner
+ * and group, so that the config stays theirs. A write in place that stops halfway does leave the file cut off.
  */
 export async function replaceConfigFile(
   path: string,
@@ -101,12 +116,24 @@ export async function replaceConfigFile(
   { beside = [], newMode, io = { writeFile, rename, unlink } }: { beside?: readonly string[]; newMode?: number; io?: ConfigFileIo } = {},
 ): Promise<void> {
   const target = await writtenFile(path);
-  const access = (await accessOfFirst([target])) ?? (await newConfigAccess(beside));
+  const held = await accessOfFirst([target]);
+  const wanted = held ?? (await newConfigAccess(beside));
   const part = `${target}.tmp.${process.pid}.${Date.now().toString(36)}`;
   try {
-    await io.writeFile(part, data, { mode: access ? 0o600 : newMode, flag: 'wx', flush: true });
-    if (access) await withAccess(part, access, io.chown);
-    await io.rename(part, target);
+    // A rename would replace a file its owner made read-only, so ask first whether it may be written.
+    if (held) await access(target, constants.W_OK);
+    await io.writeFile(part, data, { mode: wanted ? 0o600 : newMode, flag: 'wx', flush: true });
+    const given = wanted === undefined || (await withAccess(part, wanted, io.chown));
+    if (given || !held) {
+      try {
+        await io.rename(part, target);
+        return;
+      } catch (err) {
+        if (!held || !replaceRefused(err)) throw err;
+      }
+    }
+    await io.unlink(part).catch(() => undefined);
+    await io.writeFile(target, data, { flush: true });
   } catch (err) {
     await io.unlink(part).catch(() => undefined);
     if (err instanceof Error) err.message = `Could not save ${target}: ${err.message}`;
