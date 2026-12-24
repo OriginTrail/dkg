@@ -5,7 +5,7 @@ import {
   contextGraphSubGraphPrivateUri, contextGraphSubGraphUri,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore, BlazegraphStore, type Quad } from '@origintrail-official/dkg-storage';
-import { buildEpcisQuery } from '../src/query-builder.js';
+import { buildEpcisPageQuery, buildEpcisQuery } from '../src/query-builder.js';
 import { readEpcisEventPage } from '../src/event-page.js';
 import { handleCaptureAsync, handleEventsQuery, toEpcisEvent } from '../src/handlers.js';
 import type { EpcisQueryParams } from '../src/types.js';
@@ -84,12 +84,34 @@ const sortLists = (event: Record<string, unknown>) => Object.fromEntries(
 const expectedEvents = (rows: readonly PageRow[]) => rows.map((row) => PAGE_ROWS[row]);
 
 /**
+ * Every predicate that a query joins to its events, by local name. A test inside
+ * EXISTS is left out: it adds no rows and ends at its first match.
+ */
+function joinedFields(sparql: string): string[] {
+  const where = sparql.slice(sparql.indexOf('WHERE {')).split('\nGROUP BY')[0].replace(/EXISTS \{(?:[^{}]|\{[^{}]*\})*\}/g, '');
+  const fields = [...where.matchAll(/\?event ([?<\w]\S*) [?<"]|(\S+) \?event \./g)].flatMap(([, predicate, inverse]) => {
+    if (!predicate?.startsWith('?')) return [predicate ?? inverse];
+    // A predicate variable gets its names from a VALUES list, or from a filter on the local name.
+    const iris = where.split(`VALUES ${predicate} { `)[1]?.split(' }')[0].split(' ');
+    return iris ?? [where.split(`FILTER(REPLACE(STR(${predicate}), "^.*[/#]", "") = "`)[1]?.split('"')[0] ?? predicate];
+  });
+  return [...new Set(fields.map((field) => field.replace(/^<?.*[/#:]|>$/g, '')))].sort();
+}
+/** What it takes to find the events of a page without a filter: their type, time and private anchor. */
+const PAGE_FIELDS = ['a', 'epcisEventType', 'eventTime', 'privateDataAnchor'];
+/** The fields that each filter compares, where they are not the one of its own name. */
+const FILTER_FIELDS: Partial<Record<keyof EpcisQueryParams, string[]>> = {
+  eventID: [], eventType: [], from: [], to: [], epc: ['epcList', 'childEPCs'], childEPC: ['childEPCs'],
+  inputEPC: ['inputEPCList'], outputEPC: ['outputEPCList'], anyEPC: ['epcList', 'childEPCs', 'parentID', 'inputEPCList', 'outputEPCList'],
+};
+
+/**
  * The events whose fields a query reads from the public and the private graph.
  * A block that reads fields without starting from a VALUES list of its own reads
  * those of every event; a list outside the block makes the store do the same.
  */
 function eventsWithFieldsRead(sparql: string): Record<string, string[] | 'every event'> {
-  if (!sparql.includes('/readPoint>')) return {};
+  if (joinedFields(sparql).every((field) => PAGE_FIELDS.includes(field))) return {};
   const reads: Record<string, string[] | 'every event'> = {};
   for (const [, graph, start] of sparql.matchAll(/GRAPH <([^>]+)> \{\s*((?:VALUES \?event \{[^}]*\}\s*)?)\?event a \?_rawEventType \./g)) {
     reads[graph === FINALIZED_GRAPHS.private ? 'private' : 'public'] = start
@@ -765,9 +787,20 @@ describe('pages of events', { timeout: 120_000 }, () => {
       const upToSecond = [...first, 'tie-c', 'private'];
       expect(await read('perPage=2&offset=2')).toEqual([{}, { public: upToSecond, private: upToSecond }]);
       // Nothing matches, so there are no fields to read; one named event needs no page.
-      expect(await read('epc=urn:epc:absent')).toEqual([{}]);
+      expect(await read('from=2030-01-01T00:00:00Z')).toEqual([{}]);
       expect(await read('eventID=urn:page:tie-a')).toEqual([{ public: 'every event', private: 'every event' }]);
     });
+  });
+
+  it('joins only the fields that an active filter compares to find the events', () => {
+    for (const [filter] of [[{}] as const, ...FILTERED_ROWS]) {
+      const compared = (Object.keys(filter) as Array<keyof EpcisQueryParams>).flatMap((name) => FILTER_FIELDS[name] ?? [name]);
+      expect(joinedFields(buildEpcisPageQuery(filter, PAGES_CG)), JSON.stringify(filter)).toEqual([...new Set([...PAGE_FIELDS, ...compared])].sort());
+    }
+    // The rows query joins all of them, also the assets (rootEntity), so the check above can see each one.
+    expect(joinedFields(buildEpcisQuery({}, PAGES_CG))).toEqual([...PAGE_FIELDS,
+      'action', 'bizLocation', 'bizStep', 'childEPCs', 'configurationId', 'disposition', 'epcList', 'eventTimeZoneOffset',
+      'inputEPCList', 'outputEPCList', 'parentID', 'readPoint', 'rootEntity', 'shipmentId'].sort());
   });
 
   it('reads the page again when events in front of its end are removed between the two queries', async () => {
