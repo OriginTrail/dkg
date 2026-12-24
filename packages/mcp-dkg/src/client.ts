@@ -549,7 +549,7 @@ export class DkgClient {
    * flag. Clients that want "give me VM" should pass `view:
    * "verifiable-memory"` (and optionally `verifiedGraph: "<graphName>"`).
    */
-  async query(args: QueryArgs): Promise<SparqlResult> {
+  async query(args: QueryArgs): Promise<SparqlResult & Pick<QueryResponse, 'denied'>> {
     const body: Record<string, unknown> = { sparql: args.sparql };
     const contextGraphId = optionalContextGraphId(args.contextGraphId);
     if (contextGraphId) body.contextGraphId = contextGraphId;
@@ -565,8 +565,8 @@ export class DkgClient {
     if (args.agentAddress) body.agentAddress = args.agentAddress;
     if (args.minTrust != null) body.minTrust = args.minTrust;
 
-    const r = await this.request<{ result?: unknown }>('POST', '/api/query', body);
-    return normalizeDaemonQueryResult(r.result, args.sparql);
+    const r = await this.request<{ result?: unknown } & Pick<QueryResponse, 'denied'>>('POST', '/api/query', body);
+    return { ...normalizeDaemonQueryResult(r.result, args.sparql), ...(r.denied && { denied: r.denied }) };
   }
 
   // ── Query catalog ────────────────────────────────────────────
