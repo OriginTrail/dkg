@@ -158,10 +158,8 @@ describe('shared-memory readiness for a local creator after restart', () => {
     const execute = vi.fn(async () => []);
     Object.assign(agent, { queryEngine: { readContextGraphNamedGraphStats: (_cg: string, _options: unknown,
       gate: import('@origintrail-official/dkg-query').NamedGraphStatsBatchGate) => gate('shared-memory', execute) } });
-    const stats = agent.readContextGraphNamedGraphStats('cg-1', { callerAgentAddress: OWNER });
-    if (grantScope === 'node') expect(await stats).toEqual([]);
-    else await expect(stats).rejects.toMatchObject(readiness);
-    await expect(agent.readContextGraphNamedGraphStats('cg-1')).rejects.toMatchObject(readiness);
+    expect(await agent.readContextGraphNamedGraphStats('cg-1', { callerAgentAddress: OWNER })).toEqual([]);
+    expect(await agent.readContextGraphNamedGraphStats('cg-1')).toEqual([]);
     expect(execute).not.toHaveBeenCalled();
   });
 
@@ -185,16 +183,14 @@ describe('shared-memory readiness for a local creator after restart', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
-  it('reports the same wait for shared-memory statistics without running their read', async () => {
+  it('leaves the statistics of shared memory out while it waits, without running their read', async () => {
     const { agent } = waitingNode();
     const execute = vi.fn(async () => []);
     Object.assign(agent, { queryEngine: {
       readContextGraphNamedGraphStats: (_cg: string, _options: unknown,
         gate: import('@origintrail-official/dkg-query').NamedGraphStatsBatchGate) => gate('shared-memory', execute),
     } });
-    await expect(agent.readContextGraphNamedGraphStats('cg-1')).rejects.toMatchObject({
-      code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true,
-    });
+    expect(await agent.readContextGraphNamedGraphStats('cg-1')).toEqual([]);
     expect(execute).not.toHaveBeenCalled();
   });
 });
@@ -212,9 +208,11 @@ describe('shared-memory readiness for a public graph on the chain', () => {
     } }, 'shared-memory-metadata-unconfirmed', 'chain'],
   ] as const;
 
-  /** A node that did not create the graph, unless told so, with one shared-memory statistics batch. */
+  const stat = (graph: string) => ({ graph, triples: 1 });
+
+  /** A node that did not create the graph, unless told so, with a public and a shared-memory statistics batch. */
   function waitingNode(admission: unknown, authority: unknown = publicOnChain, localCreate = false) {
-    const execute = vi.fn(async () => []);
+    const execute = vi.fn(async () => [stat('urn:shared')]);
     const built = node({
       localContextGraphProvenance: { hasLocalCreate: () => localCreate },
       localAgents: new Map([[OWNER, {}]]),
@@ -222,8 +220,11 @@ describe('shared-memory readiness for a public graph on the chain', () => {
       resolveSharedMemoryReadAdmission: async () => admission,
     });
     Object.assign(built.agent, { queryEngine: { query: built.query,
-      readContextGraphNamedGraphStats: (_cg: string, _options: unknown,
-        gate: import('@origintrail-official/dkg-query').NamedGraphStatsBatchGate) => gate('shared-memory', execute) } });
+      readContextGraphNamedGraphStats: async (_cg: string, _options: unknown,
+        gate: import('@origintrail-official/dkg-query').NamedGraphStatsBatchGate) => [
+        ...await gate('public', async () => [stat('urn:verified')] as never),
+        ...await gate('shared-memory', execute as never),
+      ] } });
     return { ...built, execute };
   }
 
@@ -231,18 +232,18 @@ describe('shared-memory readiness for a public graph on the chain', () => {
     const wait = { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true,
       source: 'registered-chain', reason, dependency };
 
-    it.each(callers)('asks %s to retry the query and the statistics, then answers', async (_who, callerAgentAddress) => {
+    it.each(callers)('asks %s to retry the query, keeps the verified statistics, then answers', async (_who, callerAgentAddress) => {
       const { agent, query, execute } = waitingNode(admission);
       await expect(agent.query(COUNT, { ...options, callerAgentAddress })).rejects.toMatchObject(wait);
       await expect(agent.query(COUNT, { ...options, callerAgentAddress, accessDenied: 'error' })).rejects.toMatchObject(wait);
-      await expect(agent.readContextGraphNamedGraphStats('cg-1', { callerAgentAddress })).rejects.toMatchObject(wait);
+      expect(await agent.readContextGraphNamedGraphStats('cg-1', { callerAgentAddress })).toEqual([stat('urn:verified')]);
       expect(query).not.toHaveBeenCalled();
       expect(execute).not.toHaveBeenCalled();
 
       Object.assign(agent, { resolveSharedMemoryReadAdmission: async () => ({ outcome: 'allowed' }) });
       expect(await agent.query(COUNT, { ...options, callerAgentAddress })).toEqual(rows);
-      await agent.readContextGraphNamedGraphStats('cg-1', { callerAgentAddress });
-      expect(execute).toHaveBeenCalledOnce();
+      expect(await agent.readContextGraphNamedGraphStats('cg-1', { callerAgentAddress }))
+        .toEqual([stat('urn:verified'), stat('urn:shared')]);
     });
 
     it.each([
@@ -253,10 +254,20 @@ describe('shared-memory readiness for a public graph on the chain', () => {
     ])('keeps the empty answer for %s', async (_graph, authority, callerAgentAddress) => {
       const { agent, query, execute } = waitingNode(admission, authority);
       expect(await agent.query(COUNT, { ...options, callerAgentAddress })).toEqual(NO_DATA_COUNT);
-      expect(await agent.readContextGraphNamedGraphStats('cg-1', { callerAgentAddress })).toEqual([]);
+      // A caller refused the graph gets no statistics at all.
+      expect(await agent.readContextGraphNamedGraphStats('cg-1', { callerAgentAddress }))
+        .toEqual((authority as { outcome: string }).outcome === 'denied' ? [] : [stat('urn:verified')]);
       expect(query).not.toHaveBeenCalled();
       expect(execute).not.toHaveBeenCalled();
     });
+  });
+
+  it('keeps the verified statistics on the node that created the graph too', async () => {
+    const { agent, execute } = waitingNode(admissions[0][1], publicOnChain, true);
+    for (const callerAgentAddress of [OWNER, OTHER, undefined]) {
+      expect(await agent.readContextGraphNamedGraphStats('cg-1', { callerAgentAddress })).toEqual([stat('urn:verified')]);
+    }
+    expect(execute).not.toHaveBeenCalled();
   });
 
   it('leaves a local creator\'s empty answer for unconfirmed metadata of a graph that is not public on the chain', async () => {
