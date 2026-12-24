@@ -6,7 +6,7 @@ import { makeClient } from './rpc-failover-test-helpers.js';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import { ChainRpcTransportError } from '../src/chain-rpc-transport-error.js';
 import { liveSettlementBalances, readAtSettlement, settlementReader } from '../src/marketplace-settlement-reader.js';
-import { SettlementChanged, type SettlementRead, type SettlementSource, type SettlementView } from '../src/marketplace.js';
+import { SettlementChanged, type SettlementBlock, type SettlementRead, type SettlementSource, type SettlementView } from '../src/marketplace.js';
 
 it.each(['hash', 'number'] as const)('rejects a fork change with a %s reader', async mode => {
   const addrs = ['11', '22', '33'].map(hex => '0x' + hex.repeat(20));
@@ -263,13 +263,14 @@ describe('a block that one endpoint replaced while another still has it', () => 
 
   /** An endpoint whose chain ends with these blocks. It refuses a call by the hash of any other. */
   function endpoint(refusal: Error, ...chain: Block[]) {
-    const state = { chain };
+    const state = { chain, unreadable: false };
     const at = (tag: string | { blockHash: string }) =>
       state.chain.find(({ number, hash }) => (typeof tag === 'string' ? number === Number(tag) : hash === tag.blockHash));
     const send = vi.fn(async (method: string, [what, tag]: [never, string | { blockHash: string }]) => {
       if (method === 'eth_getBlockByNumber') return at(what) ?? null;
-      const found = at(tag);
+      const found = tag === 'latest' ? state.chain.at(-1) : at(tag);
       if (!found) throw refusal;
+      if (state.unreadable && tag !== 'latest') throw callError(-32000, 'header not found');
       const { to } = what as { to: string };
       const abi = new Interface(loadAbi(to === hubAddress ? 'Hub' : to === settlement ? 'QueryInferenceSettlement' : 'QueryInferenceStorage'));
       const fn = abi.parseTransaction(what)!.name;
@@ -335,6 +336,42 @@ describe('a block that one endpoint replaced while another still has it', () => 
     const observe = vi.fn();
     await expect(readAtSettlement(adapterOver(hubAddress, first, second), observe)).rejects.toThrow(SettlementChanged);
     expect(observe).not.toHaveBeenCalled();
+  });
+
+  it('counts for nothing in a later read either, for a caller that keeps what the earlier one found', async () => {
+    const [first, second] = [endpoint(refusals.geth, BEFORE, TOPPED_UP), endpoint(refusals.geth, BEFORE, REPLACING)];
+    const adapter = adapterOver(hubAddress, first, second);
+    const read = (replaced?: SettlementBlock[]) => readAtSettlement(adapter, async ({ evidence, reader }) => [evidence, await reader.budgetLeft(id, 0)], replaced);
+    const replaced: SettlementBlock[] = [];
+    // The second endpoint shows it. By then the first is a block behind, which leaves one that both have.
+    first.send.mockImplementationOnce(async () => {
+      first.chain = [BEFORE];
+      throw reset;
+    });
+    expect(await read(replaced)).toEqual(['rechecked', 20n]);
+    expect(replaced).toEqual([{ number: 100, hash: TOPPED_UP.hash }]);
+    // The first has it again, and answers all that is asked.
+    for (const chain of [[BEFORE, TOPPED_UP], [BEFORE, TOPPED_UP, AFTER]]) {
+      first.chain = chain;
+      await expect(read(replaced)).rejects.toThrow(SettlementChanged);
+      expect(await read()).toEqual(['anchored', 120n]);
+    }
+    first.chain = [BEFORE, REPLACING];
+    expect(await read(replaced)).toEqual(['anchored', 20n]);
+    // No endpoint can read there: a live read does not say whether it is of that block.
+    for (const each of [first, second]) each.unreadable = true;
+    await expect(read(replaced)).rejects.toThrow(SettlementChanged);
+    expect(await read()).toEqual(['live', 20n]);
+  });
+
+  it.each(['hash', 'number'] as const)('leaves no view by %s at a block that is one of several, or after one', async (mode) => {
+    const only = endpoint(refusals.geth, BEFORE, TOPPED_UP, AFTER);
+    const open = async (...replaced: Block[]) => (await adapterOver(hubAddress, only).settlementSnapshot(mode, replaced)).budgetLeft(id, 0);
+    for (const own of [BEFORE, TOPPED_UP, AFTER]) {
+      await expect(open(own, REPLACING)).rejects.toThrow(SettlementChanged);
+      await expect(open(REPLACING, own)).rejects.toThrow(SettlementChanged);
+    }
+    expect(await open(REPLACING, NEXT, block(102, 0n))).toBe(120n);
   });
 
   it.each([['after', 0], ['before', 1]])('counts for nothing where one read shows it, %s one that only had it said', async (_when, said) => {
@@ -464,7 +501,7 @@ it("ends with an observer's own error, which selects no other read", async () =>
   });
   await expect(readAtSettlement(chain, observe)).rejects.toBe(wrong);
   expect(observe).toHaveBeenCalledOnce();
-  expect(settlementSnapshot.mock.calls).toEqual([['hash', undefined]]);
+  expect(settlementSnapshot.mock.calls).toEqual([['hash', []]]);
   expect(live.budgetLeft).not.toHaveBeenCalled();
 });
 

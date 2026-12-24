@@ -483,9 +483,9 @@ type AdapterMethod<K extends keyof ChainAdapter> = NonNullable<ChainAdapter[K]>;
 export interface MarketplaceChainAdapter extends MarketplaceChain {
   /**
    * Open a fresh view by hash, or check the canonical block around each numbered call. It throws `SettlementChanged`
-   * rather than open one at a block that was `replaced`, or at one after it.
+   * rather than open one at a block of those `replaced`, or at one after any of them.
    */
-  settlementSnapshot?(reference?: SettlementReference, replaced?: SettlementBlock): Promise<SettlementView>;
+  settlementSnapshot?(reference?: SettlementReference, replaced?: readonly SettlementBlock[]): Promise<SettlementView>;
   /** Live reads must use storage bound to the same settlement as budgetLeft. */
   settlementBalances?(): Promise<Pick<MarketplaceChain, 'budgetLeft' | 'budgetUsed'>>;
   getPublishingConvictionAccountInfo: AdapterMethod<'getPublishingConvictionAccountInfo'>;

@@ -1,6 +1,6 @@
 import { SettlementChanged, type SettlementView } from '@origintrail-official/dkg-chain';
 import { describe, expect, it, vi } from 'vitest';
-import { availableAtSettlement, type BalanceSource } from '../src/gateway-settlement.js';
+import { Known, availableAtSettlement, type BalanceSource } from '../src/gateway-settlement.js';
 import { CallBook, type HeldReceipt } from '../src/gateway-book.js';
 
 const receipts = [0, 1, 256, 512, 768, 1024].map(nonce => ({
@@ -24,6 +24,34 @@ it('snapshots a single budget without walking the epoch and invalidates on equal
   expect(book.snapshot(1, ['sub:2']).views[0]!.charges[0]?.released).toBe(true);
   book.drop(1, 'sub');
   expect(book.snapshot(1, ['sub:2']).views[0]!.charges).toEqual([]);
+});
+
+it('has no read for a call count at a block that an earlier one found replaced', async () => {
+  const book = new CallBook();
+  /** The blocks that reads by hash find replaced, one each, and those that each read is told of. */
+  const found = [{ number: 7, hash: 'one' }, { number: 8, hash: 'another' }];
+  const told: string[][] = [];
+  let others = 1;
+  const live = async (): Promise<never> => { throw new Error('nothing here is read live'); };
+  const chain: BalanceSource = {
+    settlementSnapshot: async (reference, replaced = []) => {
+      told.push([reference!, ...replaced.map(({ hash }) => hash)]);
+      if (reference === 'hash' && found.length) throw new SettlementChanged('fork', found.shift());
+      // Another call is let in while the balance is first read, so it is read again.
+      if (others-- > 0) book.record({ ...receipts[0], epoch: 1, budgetIndex: 0, keyId: 'key', state: 'open', request: { nonce: '0', maxValueWei: '90' } } as HeldReceipt);
+      return { budgetLeft: async () => 1_000n, budgetUsed: async () => 0n, nonceWord: async () => 0n, verifyCanonical: async () => {} };
+    },
+    budgetLeft: live, budgetUsed: live, getBudgets: live,
+  };
+  const read = async (known: Known) =>
+    (await availableAtSettlement(chain, { budgetSnapshot: book.snapshot.bind(book) }, 1, 'sub', [{ index: 0, value: 1_000n }], undefined, [known]))[0]!.available;
+  const known = new Known(1_000n);
+  expect(await read(known)).toBe(910n);
+  expect(told.splice(0)).toEqual([['hash'], ['number', 'one'], ['hash', 'one'], ['number', 'one', 'another']]);
+  // The same call looks once more, as it does after a wait, and then another call does.
+  await read(known);
+  await read(new Known(1_000n));
+  expect(told).toEqual([['hash', 'one', 'another'], ['hash']]);
 });
 
 describe('calls found landed before', () => {

@@ -67,7 +67,7 @@ function unsupportedReference(error: unknown) {
 const NOT_CANONICAL = /\bnot (?:currently )?canonical\b/u;
 
 export async function settlementReader(
-  hubAddress: string, read: Read, reference: SettlementReference = 'hash', replaced?: SettlementBlock,
+  hubAddress: string, read: Read, reference: SettlementReference = 'hash', replaced: readonly SettlementBlock[] = [],
 ): Promise<SettlementView> {
   const tip = await read('getBlock', p => p.getBlock('latest'), { isEmptyResult: block => !block });
   if (!tip?.hash) throw new Error('Settlement block unavailable');
@@ -126,10 +126,10 @@ export async function settlementReader(
       onThisChain(provider, () => provider.send('eth_getBlockByNumber', [toQuantity(number), false])), skipMissing);
     return header?.hash;
   };
-  // One endpoint may still have the block that another replaced: it would confirm what it reads there, or after it.
-  if (replaced && replaced.number <= tip.number) {
-    const there = await hashAt(replaced.number);
-    if (there === undefined || there === replaced.hash) throw changed();
+  // One endpoint may still have a block that another replaced: it would confirm what it reads there, or after it.
+  for (const gone of replaced.filter(({ number }) => number <= tip.number)) {
+    const there = await hashAt(gone.number);
+    if (there === undefined || there === gone.hash) throw changed();
   }
   const { storage, budgetLeft, budgetUsed, nonceWord } = await resolveLedger(hubAddress, async (label, tx) => {
     /** Whether an endpoint has the block, and could not read there: it was not replaced then. */
@@ -211,14 +211,15 @@ async function openView(open: () => Promise<SettlementView>): Promise<{ reader: 
 /** Each attempt owns its reader and validates the anchor after the final read.
  * Only the reader's failures select another read: a reference it cannot read at,
  * an anchor that changed, or a transport failure. An observer's own error ends the
- * read. Only unavailable snapshot support can downgrade to a live observation. */
+ * read. Only unavailable snapshot support can downgrade to a live observation.
+ * Nothing read at a block of those `replaced` counts, or at one after it. Each that
+ * is found replaced is added, for a caller that reads again. */
 export async function readAtSettlement<T>(chain: SettlementSource,
-  observe: (read: SettlementRead) => Promise<T>): Promise<T> {
+  observe: (read: SettlementRead) => Promise<T>, replaced: SettlementBlock[] = []): Promise<T> {
   let failure: unknown;
   if (chain.settlementSnapshot) {
     for (const reference of ['hash', 'number'] as const) {
       try {
-        const replaced = failure instanceof SettlementChanged ? failure.replaced : undefined;
         const { reader, settled } = await openView(() => chain.settlementSnapshot!(reference, replaced));
         const result = await observe({ reader, evidence: reference === 'hash' ? 'anchored' : 'rechecked' }).finally(settled);
         await reader.verifyCanonical();
@@ -226,10 +227,12 @@ export async function readAtSettlement<T>(chain: SettlementSource,
       } catch (error) {
         if (error instanceof SettlementUnreadable) continue;
         if (!(error instanceof SettlementChanged) && !isChainRpcTransportError(error)) throw error;
+        if (error instanceof SettlementChanged && error.replaced) replaced.push(error.replaced);
         failure = error;
       }
     }
   }
-  if (failure) throw failure;
+  // A live read does not say which block it is of: it may be one that was replaced.
+  if (failure || replaced.length > 0) throw failure ?? new SettlementChanged('Settlement block changed');
   return observe({ reader: await chain.settlementBalances?.() ?? chain, evidence: 'live' });
 }
