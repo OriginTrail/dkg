@@ -250,8 +250,10 @@ describe('knowledge query CLI output', () => {
     ['an empty SELECT', { type: 'bindings', bindings: [] }, 'No results.'],
     ['a false ASK', { type: 'boolean', value: false }, JSON.stringify({ type: 'boolean', value: false }, null, 2)],
   ])('prints why %s was not run on stderr, and keeps stdout as it was', async (_label, result, stdout) => {
-    const query = vi.fn().mockResolvedValueOnce({ result, denied }).mockResolvedValueOnce({ result });
-    vi.spyOn(ApiClient, 'connect').mockResolvedValue({ query } as unknown as ApiClient);
+    // Through the real client, which has to pass the reason on.
+    const answer = (body: object) => new Response(JSON.stringify(body), { status: 200 });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(answer({ result, denied })).mockResolvedValueOnce(answer({ result }));
+    vi.spyOn(ApiClient, 'connect').mockResolvedValue(new ApiClient(9200, 'token'));
 
     await commandProgram().parseAsync(['node', 'dkg', 'query', '-q', 'SELECT ?s WHERE { ?s ?p ?o }']);
     expect(vi.mocked(console.log).mock.calls).toEqual([[stdout]]);

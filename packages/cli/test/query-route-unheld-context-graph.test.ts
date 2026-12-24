@@ -220,6 +220,12 @@ it('keeps the routes answering a caller who may read the context graph', async (
   expect(JSON.parse(everywhere.body)).toEqual({
     result: { type: 'bindings', bindings: [{ s: MARKER }, { s: MARKER }] }, phases: '<timings>',
   });
+  // A query that ran and found nothing is not a refused one.
+  const nowhere = await post('/api/query', undefined, { sparql: 'ASK { ?s a <urn:test:absent> }' });
+  expect(nowhere.status, nowhere.body).toBe(200);
+  expect(JSON.parse(nowhere.body)).toEqual({
+    result: { type: 'boolean', value: false, bindings: [{ result: 'false' }] }, phases: '<timings>',
+  });
   const refused = await post('/api/query', LOCAL_PRIVATE_CG, { sparql: REQUESTS[1][2].sparql });
   expect(refused.status).toBe(400);
   expect(JSON.parse(refused.body).error).toBe('SPARQL rejected: SERVICE clauses are not allowed');
