@@ -31,6 +31,8 @@ export {
   type KCExtractionResult,
 } from './ka-extractor.js';
 
+export { type RootReadMode } from './root-read.js';
+
 export {
   extractCatalogLeavesFromStore,
   CatalogLeavesMissingError,
