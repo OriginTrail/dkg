@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ChainRpcTransportError } from '@origintrail-official/dkg-chain';
 import { createKnowledgeAssetRouteHarness, CG_ID, UINT72_OVERFLOW_DECIMAL } from './_helpers/knowledge-asset-route.js';
 
 describe('knowledge asset registration', () => {
@@ -537,6 +538,25 @@ describe('knowledge asset registration', () => {
       expect(res.body.status).toBe('confirmed');
       expect(res.body.ual).toBe('did:dkg:test/1/42');
       expect(String(res.body.error ?? '')).not.toMatch(/not registered on-chain/i);
+    });
+
+    it.each(['the publish', 'the auto-register'])('answers a first publish with 503 when too few RPC endpoints answer the name lookup of %s', async (step) => {
+      const message = 'resolveContextGraphIdByNameHash: incomplete registry high-water coverage; 1 of 3 backends responded, need 2.';
+      const tooFew = () => new ChainRpcTransportError(
+        'RPC_ENDPOINT_MAJORITY_UNAVAILABLE', message, { rpcUrls: ['https://rpc.example/v2/KEY'] },
+      );
+      await startWith({}, {
+        async publishFromFinalizedAssertion() {
+          if (step === 'the publish') throw tooFew();
+          throw Object.assign(new Error(`Context graph "${CG_ID}" is not registered on-chain.`), { code: 'CG_NOT_REGISTERED' });
+        },
+        async ensureRegisteredForPublish() { throw tooFew(); },
+      });
+
+      const res = await post('vm/publish', { contextGraphId: CG_ID });
+
+      expect(res.status).toBe(503);
+      expect(res.body).toEqual({ error: message, code: 'RPC_ENDPOINT_MAJORITY_UNAVAILABLE' });
     });
 
     it('if auto-register itself fails, returns 400 and does NOT retry the publish', async () => {

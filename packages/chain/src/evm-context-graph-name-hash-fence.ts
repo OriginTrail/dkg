@@ -11,15 +11,17 @@ import { Contract, ethers, type JsonRpcProvider } from 'ethers';
 
 import { CG_REGISTRY_MAX_SCAN_PAGES } from './evm-adapter-constants.js';
 import { activeRpcRequestAbortSignal, withRpcRequestContext, withRpcRequestTimeout } from './rpc-request-transport.js';
-import { isContractViewRetryable } from './rpc-failover-client.js';
 import { classifyRpcRetryDisposition } from './evm-adapter-rpc.js';
 import {
   agreedContextGraphNameHash,
   answeredSoon,
   ContextGraphNameHashQuorumError,
   contextGraphRegistryAdvancedError,
+  gaveNoAnswer,
+  logTooFewAnswers,
   normalizeContextGraphNameHash,
   readContextGraphNameHashesTogether,
+  requireRegistryCounterMajority,
   warnNamesNotReadTogether,
 } from './evm-context-graph-name-hash-batch.js';
 import {
@@ -115,8 +117,11 @@ export interface EvmContextGraphNameHashFenceDependencies {
 export interface ContextGraphNameHashProviderHighWaters {
   readonly latestId: bigint;
   readonly providerHighWaters: ReadonlyMap<JsonRpcProvider, bigint>;
-  /** Providers whose transient high-water failure leaves slot coverage unknown. */
+  /** Providers whose missing high-water leaves slot coverage unknown. */
   readonly unavailableProviderCount: number;
+  readonly unavailableRpcUrls?: readonly string[];
+  /** Why the first of them gave none. */
+  readonly cause?: unknown;
 }
 
 export interface ContextGraphNameHashScopeToken {
@@ -171,6 +176,9 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
 
   private currentSlotState: ContextGraphNameHashSlotState | undefined;
 
+  /** The registry counter of the last lookup that gave an answer. */
+  private lastAnswered: { readonly scope: ContextGraphNameHashSlotScope; readonly latestId: bigint } | undefined;
+
   private currentSlotTail: Promise<void> = Promise.resolve();
 
   private currentSlotGeneration = 0;
@@ -190,6 +198,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
   invalidate(): void {
     this.bindingEpoch += 1;
     this.currentSlotState = undefined;
+    this.lastAnswered = undefined;
   }
 
   /**
@@ -199,7 +208,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
    * fence.
    */
   async resolve(normalizedNameHash: string): Promise<bigint | null> {
-    return (await this.resolveNames([normalizedNameHash], normalizedNameHash)).get(normalizedNameHash)!;
+    return (await this.resolveNames([normalizedNameHash], normalizedNameHash).catch(logTooFewAnswers)).get(normalizedNameHash)!;
   }
 
   /** Fresh batch proof; cached current slots still require all temporal fences. */
@@ -207,7 +216,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     activeRpcRequestAbortSignal()?.throwIfAborted();
     const names = normalizedNameHashes.filter((name) => name !== ethers.ZeroHash);
     if (names.length === 0) return new Map(normalizedNameHashes.map((name) => [name, null]));
-    const bindings = await this.resolveNames(names, null);
+    const bindings = await this.resolveNames(names, null).catch(logTooFewAnswers);
     activeRpcRequestAbortSignal()?.throwIfAborted();
     return new Map(normalizedNameHashes.map((name) => {
       if (name === ethers.ZeroHash) return [name, null] as const;
@@ -238,6 +247,12 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     void multicall3Check.catch(() => undefined);
     const highWaterSnapshot = await this.loadProviderHighWaters();
     const { latestId } = highWaterSnapshot;
+    const before = this.lastAnswered;
+    if (before !== undefined && latestId < before.latestId
+      && sameContextGraphNameHashSlotScope(before.scope, requestScope.scope)) {
+      // Fewer graphs than before: a reorg, or the endpoint that had them is the one without an answer.
+      requireRegistryCounterMajority(highWaterSnapshot, 'current-slot resolution', before.latestId);
+    }
     const multicall3 = latestId <= 1n || latestId > CONTEXT_GRAPH_NAME_HASH_BATCHED_ENUMERATION_MAX_IDS
       ? undefined
       : await (latestId > CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS ? multicall3Check : answeredSoon(multicall3Check));
@@ -248,9 +263,11 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       multicall3,
       historicalNameHashFilter === null,
     );
-    return current.mode === 'historical'
-      ? this.resolveHistoricalMany(normalizedNameHashes, historicalNameHashFilter)
+    const bindings = current.mode === 'historical'
+      ? await this.resolveHistoricalMany(normalizedNameHashes, historicalNameHashFilter)
       : current.bindings;
+    if (this.bindingEpoch === requestScope.epoch) this.lastAnswered = { scope: requestScope.scope, latestId };
+    return bindings;
   }
 
   /** Serialize complete current-slot resolutions onto the one adapter-owned index. */
@@ -359,10 +376,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     }
 
     const verification = await this.loadProviderHighWaters();
-    this.assertCompleteProviderHighWaterBoundary(
-      verification,
-      'current-slot resolution',
-    );
+    requireRegistryCounterMajority(verification, 'current-slot resolution');
     if (verification.latestId !== latestId) {
       throw contextGraphRegistryAdvancedError(latestId, verification.latestId);
     }
@@ -371,7 +385,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       || await this.anchorHasAllGraphs(nextAnchor, highWaterSnapshot);
     if (verifyFinalBoundary || (multicall3 !== undefined && !counterRead)) {
       const finalBoundary = await this.loadProviderHighWaters();
-      this.assertCompleteProviderHighWaterBoundary(finalBoundary, 'current-slot resolution');
+      requireRegistryCounterMajority(finalBoundary, 'current-slot resolution');
       if (finalBoundary.latestId !== latestId) {
         throw contextGraphRegistryAdvancedError(latestId, finalBoundary.latestId);
       }
@@ -428,9 +442,10 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       storageInterface: storage.interface,
       latestId: highWaterSnapshot.latestId,
       endpoints: [...highWaterSnapshot.providerHighWaters].map(([provider, highWater]) => ({
-        highWater, multicall3: this.dependencies.rebindContract(multicall3, provider),
+        highWater, multicall3: this.dependencies.rebindContract(multicall3, provider), rpcUrl: this.rpcUrlOf(provider),
       })),
       unavailableProviderCount: highWaterSnapshot.unavailableProviderCount,
+      unavailableRpcUrls: highWaterSnapshot.unavailableRpcUrls,
       timeoutMs: CONTEXT_GRAPH_NAME_HASH_GOVERNED_READ_TIMEOUT_MS,
     }, ids).catch((error: unknown) => {
       if (!(error instanceof ContextGraphNameHashQuorumError)
@@ -614,7 +629,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     );
     if (retryLater) throw retryLater.reason;
     const nonRetryableFailures = failures.filter(
-      (failure) => !isContractViewRetryable(failure.reason),
+      (failure) => !gaveNoAnswer(failure.reason),
     );
     if (nonRetryableFailures.length > 0) {
       throw new Error(
@@ -624,41 +639,23 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
         { cause: nonRetryableFailures[0]!.reason },
       );
     }
-    if (providerHighWaters.size === 0) {
-      throw failures[0]?.reason ?? new Error(
-        'resolveContextGraphIdByNameHash: no RPC backend returned a current registry high-water',
-      );
-    }
     const latestId = [...providerHighWaters.values()].reduce(
       (maximum, value) => value > maximum ? value : maximum,
       0n,
     );
-    return {
+    const snapshot = {
       latestId,
       providerHighWaters,
       unavailableProviderCount: failures.length,
+      cause: failures[0]?.reason,
+      unavailableRpcUrls: providers.filter((provider) => !providerHighWaters.has(provider)).map((provider) => this.rpcUrlOf(provider)),
     };
+    if (providerHighWaters.size === 0) requireRegistryCounterMajority(snapshot, 'current-slot resolution');
+    return snapshot;
   }
 
-  /**
-   * A reverse lookup cannot return a positive or negative result while any
-   * configured backend's registry boundary is unknown. Such a backend may
-   * commit a higher numeric id (including a duplicate name hash) than every
-   * responder. Incomplete snapshots may stage bounded slot reads, but only a
-   * complete follow-up boundary may authorize a result or cache commit.
-   */
-  private assertCompleteProviderHighWaterBoundary(
-    snapshot: ContextGraphNameHashProviderHighWaters,
-    lane: 'current-slot resolution' | 'historical scan',
-  ): void {
-    if (snapshot.unavailableProviderCount === 0) return;
-    const providerCount =
-      snapshot.providerHighWaters.size + snapshot.unavailableProviderCount;
-    throw new Error(
-      `resolveContextGraphIdByNameHash: incomplete registry high-water ` +
-      `coverage during ${lane}; ${snapshot.providerHighWaters.size} of ` +
-      `${providerCount} RPC backends responded`,
-    );
+  private rpcUrlOf(provider: JsonRpcProvider): string {
+    return this.dependencies.rpcUrls()[this.dependencies.providers().indexOf(provider)] ?? '';
   }
 
   /** One slot from every covering provider; see agreedContextGraphNameHash for the rule. */
@@ -682,7 +679,9 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       this.loadProviderNameHash(cgs, provider, contextGraphId, signal)));
     if (signal?.aborted) signal.throwIfAborted();
 
-    return agreedContextGraphNameHash(contextGraphId, reads, unavailableProviderCount);
+    const silentRpcUrls = [...highWaterSnapshot.unavailableRpcUrls ?? [], ...coveringProviders.flatMap(([provider], index) =>
+      reads[index]!.status === 'rejected' ? [this.rpcUrlOf(provider)] : [])];
+    return agreedContextGraphNameHash(contextGraphId, reads, unavailableProviderCount, silentRpcUrls);
   }
 
   private async resolveHistoricalMany(
@@ -713,10 +712,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     );
     const assertHistoricalRegistryCurrent = async (): Promise<void> => {
       const currentBoundary = await this.loadProviderHighWaters();
-      this.assertCompleteProviderHighWaterBoundary(
-        currentBoundary,
-        'historical scan',
-      );
+      requireRegistryCounterMajority(currentBoundary, 'historical scan', currentBoundary.latestId);
       if (currentBoundary.latestId !== scannedRegistryHighWater) {
         throw new Error(
           `resolveContextGraphIdByNameHash: registry high-water changed from ` +
@@ -774,7 +770,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       ? await this.loadProviderHighWaters()
       : undefined;
     if (verification !== undefined) {
-      this.assertCompleteProviderHighWaterBoundary(verification, 'historical scan');
+      requireRegistryCounterMajority(verification, 'historical scan', verification.latestId);
       if (verification.latestId !== scannedRegistryHighWater) {
         throw new Error('resolveContextGraphIdsByNameHashes: registry high-water changed during historical batch');
       }
