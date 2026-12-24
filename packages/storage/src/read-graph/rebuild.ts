@@ -14,7 +14,8 @@
  * or of a job that a newer change of the row overtook, changes nothing. A copy
  * batch moves at most `triplesPerCopy` triples, which reads in its hold check
  * first, and a member graph that holds more is copied in windows of that many
- * triples, each named by keys (`./member-window-copy.ts`).
+ * triples, each named by keys (`./member-window-copy.ts`). Only the count that
+ * ends such a copy, one read that can take minutes, can do without the lock.
  *
  * Every change of a row is checked ({@link ReadGraphJob.transition}): the
  * mirror first for a change that takes the read graph out of service, then the
@@ -32,10 +33,13 @@
  *
  * A build records how far it copied, and a later build of the same row goes
  * on from there without emptying the read graph again (`./build-progress.ts`).
- * A batch the store times out on is sent again, halved, after a wait, where
- * nothing of the first send can land after the batches that follow it; a
- * window of a member graph goes again whole, from where its copy stood. The
- * record moves past a member graph only once all of its windows returned. A copy
+ * A batch that the store times out on, or that expires in the store's queue,
+ * is sent again, halved, after a wait, where nothing of the first send can
+ * land after the batches that follow it (`./batch-sends.ts`); a window of a
+ * member graph goes again whole, from where its copy stood. So does every
+ * other step of a build one of whose requests expired in that queue, its lock
+ * released meanwhile ({@link ReadGraphJob.again}). The record moves
+ * past a member graph only once all of its windows returned, retaining a pending count for the next build. A copy
  * whose outcome is unknown where it can land later marks the row dirty, so the
  * next build starts over; so does one while this process holds a dirty mark of
  * the read graph that the store did not take (`./mark-journal.ts`).
@@ -45,20 +49,21 @@ import { ReadGraphLifecycle, ReadGraphJobError, sameReadGraphRow } from './lifec
 export { ReadGraphJobError, readStoredReadGraphRow } from './lifecycle.js';
 export { readGraphEnumerationRoots } from './member-listing.js';
 import { reconcileReadGraphRegistry } from './registry-reconciliation.js';
-import { setImmediate as nextTurn, setTimeout as sleep } from 'node:timers/promises';
 import { compareCodePoint, parseReadGraphIri, readGraphIri, type ReadGraphKey } from '@origintrail-official/dkg-core';
 import { readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
 import { isStoreOperationNotStarted } from '../store-operation-outcome.js';
-import { isStoreOperationTimeoutError } from '../store-operation-timeout.js';
-import type { QueryOptions, TripleStore } from '../triple-store.js';
-import { missingReadGraphMethods, streamingAdapterOf, type ReadGraphAdapterCapabilities } from './adapter-contract.js';
+import type { QueryOptions } from '../triple-store.js';
+import { declaredBatchTargetMs, missingReadGraphMethods, streamingAdapterOf, type ReadGraphAdapterCapabilities } from './adapter-contract.js';
+import { timed } from './batch-clock.js';
+import { expiredInStoreQueue, mayGoAgain, waitToGoAgain } from './batch-sends.js';
 import {
   mayResumeReadGraphBuild,
   readGraphBuildProgressDelete,
   readGraphBuildProgressUpdate,
   readGraphMembershipFingerprint,
+  readGraphRebuildFrom,
   readStoredReadGraphBuildProgress,
-  resumableReadGraphBuildProgress,
+  type MemberCounts,
   type ReadGraphBuildProgress,
 } from './build-progress.js';
 import { listReadGraphMemberGraphs, type ReadGraphMemberGraphs } from './member-listing.js';
@@ -67,14 +72,15 @@ import { readGraphLayerOf } from './read-graph-store.js';
 import { markReadGraphDirtyUnderLock } from './dirty-mark.js';
 import { hasUnstoredReadGraphMark, noteUnstoredReadGraphMark, readGraphMarkJournalIds } from './mark-journal.js';
 import { isHeldReadGraph } from './working-memory-hold.js';
-import { isReadGraphSnapshotImportHeld } from './snapshot-import-state.js';
+import { isReadGraphBuildDeferred, isReadGraphPaused } from './registry-fences.js';
 import { invalidateReadGraphRuntime, readGraphRecoveryGeneration, syncReadGraphRuntimeWithRecovery } from './recovery.js';
-import { ReadGraphLocks, type ReadGraphBackendRuntime } from './runtime.js';
+import { withReadGraphBackgroundSlot } from './background-slot.js';
+export { withReadGraphBackgroundSlot } from './background-slot.js';
 import {
   isReadGraphRowAccepted,
   newReadGraphGeneration,
+  nextReadGraphState,
   type ReadGraphStateRow,
-  type ReadGraphVersions,
 } from './state.js';
 import {
   readGraphBackfillBatch,
@@ -85,93 +91,11 @@ import {
   type ReadGraphFence,
 } from './statements.js';
 import { countOf, MemberStreamCopy, MemberWindowCopy, type MemberWindowCopyContext } from './member-window-copy.js';
-
-/** How a job cuts its work. Each batch is one lock hold and one request. */
-export interface ReadGraphBatching {
-  /** Member graphs in the first copy batch; later batches grow or shrink toward {@link targetBatchMs}. */
-  readonly graphsPerBatch: number;
-  readonly maxGraphsPerBatch: number;
-  /** The most triples one drop batch removes; later batches shrink toward {@link targetBatchMs}. */
-  readonly triplesPerDrop: number;
-  /**
-   * The most triples one copy batch moves: the store holds them all at once
-   * while it runs the operation. A batch of graphs that holds more is cut in
-   * half until it fits, and one graph that holds more is copied in windows
-   * of this size.
-   */
-  readonly triplesPerCopy: number;
-  /** The time one copy batch should take. */
-  readonly targetBatchMs: number;
-  /**
-   * After each batch the job waits this share of the batch's time, and longer
-   * while foreground work is queued on the store, so it never takes the store
-   * from foreground work for long. An engine without store lanes runs a batch
-   * beside queries; the pause is its time slice.
-   */
-  readonly pauseRatio: number;
-  /** Sends of one batch at most, when the store times out on it; no other failure is tried again within a job. */
-  readonly batchAttempts: number;
-  /** The wait before a timed-out batch goes again; it doubles with each further send. */
-  readonly retryDelayMs: number;
-  /** The most time a build copies between two records of its progress (`./build-progress.ts`). */
-  readonly checkpointMs: number;
-}
-
-export const DEFAULT_READ_GRAPH_BATCHING: ReadGraphBatching = Object.freeze({
-  graphsPerBatch: 16,
-  maxGraphsPerBatch: 256,
-  triplesPerDrop: 10_000,
-  triplesPerCopy: 50_000,
-  targetBatchMs: 200,
-  pauseRatio: 1,
-  batchAttempts: 4,
-  retryDelayMs: 1_000,
-  checkpointMs: 10_000,
-});
-
-/** What a job works with. */
-export interface ReadGraphJobContext {
-  /** A store object over the backend, as `createTripleStore` builds it. Jobs work below its read-graph layer. */
-  readonly store: TripleStore;
-  /** The node's data directory, where a job notes that the store may hold read-graph partitions. */
-  readonly dataDir?: string;
-  readonly signal?: AbortSignal;
-  readonly versions?: ReadGraphVersions;
-  readonly batching?: Partial<ReadGraphBatching>;
-  /** The `source` label of the job's store requests. */
-  readonly source?: string;
-}
-
-/** A build, a scoped repair, a removal, or a dirty mark, which reports its row and no result. */
-export type ReadGraphJobKind = 'build' | 'repair' | 'remove' | 'mark';
-
-export interface ReadGraphJobResult {
-  readonly readGraph: string;
-  readonly kind: ReadGraphJobKind;
-  /**
-   * `done`: the stored row reads back as the job left it. `current`: there was
-   * nothing to do. `lost`: a newer change of the row overtook the job, which
-   * ended there; plan again from the stored row. `deferred`: a temporary import
-   * hold prevented admission; its completion wake retries without backoff.
-   */
-  readonly outcome: 'done' | 'current' | 'lost' | 'deferred';
-  /** The stored row when the job ended. */
-  readonly row: ReadGraphStateRow | undefined;
-  readonly batches: number;
-  readonly durationMs: number;
-  /** For a build that went on from an earlier attempt's progress: the member graphs it found copied. */
-  readonly resumed?: number;
-}
-
-/** The input of a scoped repair. */
-export interface ReadGraphRepairInput {
-  /** Graphs that joined the read graph, with their contents intact. */
-  readonly joined: readonly string[];
-  /** Graphs that left the read graph, with their contents still the ones it holds. */
-  readonly leaving: readonly string[];
-  /** The membership after the change, which holds the joined graphs and none of the leaving ones. */
-  readonly membership: GraphNameTest;
-}
+import { DEFAULT_READ_GRAPH_BATCHING, nextBatchSize, pauseAfterBatch, type ReadGraphBatching } from './batching.js';
+export { DEFAULT_READ_GRAPH_BATCHING, type ReadGraphBatching } from './batching.js';
+import type { ReadGraphJobContext, ReadGraphJobKind, ReadGraphJobResult, ReadGraphRepairInput } from './job-types.js';
+export type { ReadGraphJobContext, ReadGraphJobKind, ReadGraphJobResult, ReadGraphRepairInput } from './job-types.js';
+import type { ReadGraphBuildStep } from './build-trace.js';
 
 /** How a job's first step under the lock ended: the job goes on from `started`, or ends there. */
 type Begun<Extra = object> =
@@ -183,9 +107,6 @@ const SOURCE = 'storage.readGraphBuild';
 const DROPS_PER_ROW_CHECK = 32;
 /** The fewest triples a drop batch removes once its size follows its time. */
 const MIN_TRIPLES_PER_DROP = 500;
-const MAX_PAUSE_MS = 2_000;
-const PRESSURE_POLL_MS = 50;
-const MAX_PRESSURE_WAIT_MS = 5_000;
 
 /**
  * Build a read graph to the union of its members: create it when it has no
@@ -195,7 +116,8 @@ const MAX_PRESSURE_WAIT_MS = 5_000;
 export async function buildReadGraph(context: ReadGraphJobContext, key: ReadGraphKey): Promise<ReadGraphJobResult> {
   const job = new ReadGraphJob(context, readGraphIri(key), 'build');
   refuseHeld(job, key);
-  return withReadGraphBackgroundSlot(job.runtime, () => build(job, key));
+  // An error that ends the build keeps where it was, for the builder's warning (`./build-trace.ts`).
+  return withReadGraphBackgroundSlot(job.runtime, () => build(job, key).catch((error: unknown) => { throw job.trace.failed(error); }));
 }
 
 /** A held working-memory read graph (`./working-memory-hold.ts`) is neither built nor repaired. */
@@ -206,43 +128,43 @@ function refuseHeld(job: ReadGraphJob, key: ReadGraphKey): void {
 }
 
 async function build(job: ReadGraphJob, key: ReadGraphKey): Promise<ReadGraphJobResult> {
-  await job.refreshRegistry(key.scope.contextGraphId);
-  type Copying = { readonly membership: GraphNameTest; readonly kept: ReadGraphBuildProgress | undefined };
-  const begun = await job.locked(async (): Promise<Begun<Copying>> => {
-    if (isReadGraphSnapshotImportHeld(job.runtime, job.readGraph)) return { ended: 'deferred', row: job.runtime.mirror.get(job.readGraph) };
-    const stored = await job.reconcile();
-    if (stored?.state === 'ready' && isReadGraphRowAccepted(stored, job.versions)) return { ended: 'current', row: stored };
-    // Read before the row moves on: a record counts only under the row it was made under, and not while this process
-    // holds a dirty mark of the read graph that the store did not take.
-    const recorded = stored !== undefined && mayResumeReadGraphBuild(stored, job.versions)
-      && !hasUnstoredReadGraphMark(job.runtime, job.readGraph) ? await job.recordedProgress() : undefined;
-    let started: ReadGraphStateRow | undefined;
-    if (stored === undefined) {
-      job.noteMayHoldPartitions();
-      started = await job.transition(undefined, { kind: 'create', readGraph: job.readGraph, generation: newReadGraphGeneration(), versions: job.versions });
-    } else {
-      const dirty = stored.state === 'dirty' ? stored : await job.transition(stored, { kind: 'mark-dirty' });
-      started = dirty?.state === 'dirty' ? await job.transition(dirty, { kind: 'start-rebuild', versions: job.versions }) : dirty;
-    }
-    if (started?.state !== 'building' && started?.state !== 'rebuilding') return { ended: 'lost', row: started };
-    // An invalidation since the job began cleared the registry, which a refresh would read under the lock held here.
-    if (job.restarted()) return { ended: 'lost', row: started };
-    const membership = await job.membership(key);
-    const kept = resumableReadGraphBuildProgress(recorded, stored, started, membership, job.versions);
-    // Carried to the new row at once: a build that fails before its first copy still leaves it to the next.
-    if (kept !== undefined) await job.recordHeld(started, kept);
-    return { started, membership, kept };
-  });
+  const { contextGraphId } = key.scope;
+  await job.again(() => job.refreshRegistry(contextGraphId));
+  const begun = await job.again(() => job.locked(() => begin(job, key)));
   if (begun.ended !== undefined) return job.result(begun.ended, begun.row);
   const { started, membership, kept } = begun;
   const inService = job.mirrorHolds(started);
-  if (!(await job.settledUnderRegistry(key.scope.contextGraphId, inService))) return job.lost();
+  if (!(await job.again(() => job.settledUnderRegistry(contextGraphId, inService)))) return job.lost();
   // A build that goes on from a record keeps the copies it counts; any other starts from an empty read graph.
   if (kept === undefined && !(await job.drop(started, inService))) return job.lost();
-  const members = await job.members(membership);
+  const members = await job.again(() => job.members(membership));
   const progress = kept ?? { generation: started.generation, membership: readGraphMembershipFingerprint(membership), constants: 0 };
   if (!(await job.copyMembers(started, members, progress, kept !== undefined, inService))) return job.lost();
   return job.publish(started, inService);
+}
+
+/**
+ * Under the lock: put the row of a build in place, and take up the progress of an earlier one. Each try that fails
+ * leaves the stored row as it was, with its record, or with the change made whole, which the next try starts from.
+ */
+async function begin(job: ReadGraphJob, key: ReadGraphKey): Promise<Begun<{ readonly membership: GraphNameTest; readonly kept: ReadGraphBuildProgress | undefined }>> {
+  if (isReadGraphBuildDeferred(job.runtime, job.readGraph)) return { ended: 'deferred', row: job.runtime.mirror.get(job.readGraph) };
+  const stored = await job.reconcile();
+  if (stored?.state === 'ready' && isReadGraphRowAccepted(stored, job.versions)) return { ended: 'current', row: stored };
+  // A record counts only under the row it was made under, and not while this process holds a dirty mark of the read
+  // graph that the store did not take.
+  const recorded = stored !== undefined && mayResumeReadGraphBuild(stored, job.versions)
+    && !hasUnstoredReadGraphMark(job.runtime, job.readGraph) ? await job.recordedProgress() : undefined;
+  // The job read the registry before this. An invalidation since then cleared it, and a refresh would wait for the lock held here.
+  const registry = job.runtime.registries.get(key.scope.contextGraphId);
+  if (registry === undefined || job.restarted()) return { ended: 'lost', row: stored };
+  // No await from the membership until the mirror holds the row: a new working-memory identity marks only what has one there.
+  const membership = readGraphMembership(key, registry, job.runtime.workingMemoryIdentity);
+  const { planned, started, kept } = await job.start(stored, recorded, membership);
+  // Where another process changed the row first, the next build starts from the row it left, and a record made under that.
+  const current = job.runtime.mirror.get(job.readGraph);
+  if (!sameReadGraphRow(started, planned) || job.restarted() || !sameReadGraphRow(current, planned)) return { ended: 'lost', row: current };
+  return { started: planned, membership, kept };
 }
 
 /**
@@ -266,7 +188,7 @@ export async function repairReadGraph(
 
 async function repair(job: ReadGraphJob, input: ReadGraphRepairInput): Promise<ReadGraphJobResult> {
   const begun = await job.locked(async (): Promise<Begun> => {
-    if (isReadGraphSnapshotImportHeld(job.runtime, job.readGraph)) return { ended: 'deferred', row: job.runtime.mirror.get(job.readGraph) };
+    if (isReadGraphBuildDeferred(job.runtime, job.readGraph)) return { ended: 'deferred', row: job.runtime.mirror.get(job.readGraph) };
     const stored = await job.reconcile();
     // A row that had to be replaced says nothing about the contents: they need a full build.
     if (job.replacedRow || stored?.state !== 'dirty' || !isReadGraphRowAccepted(stored, job.versions)) return { ended: 'lost', row: stored };
@@ -331,27 +253,10 @@ async function remove(job: ReadGraphJob): Promise<ReadGraphJobResult> {
  * under. A damaged row is replaced by a dirty one; a read graph without a row
  * stays without one. Returns the stored row afterwards, which the mirror holds.
  */
-export async function markReadGraphDirty(context: ReadGraphJobContext, readGraph: string): Promise<ReadGraphStateRow | undefined> {
+export async function markReadGraphDirty(context: ReadGraphJobContext, readGraph: string, reason = 'on request'): Promise<ReadGraphStateRow | undefined> {
   if (!parseReadGraphIri(readGraph)) throw new ReadGraphJobError(`Not a read-graph IRI: ${readGraph}`);
   const job = new ReadGraphJob(context, readGraph, 'mark');
-  return job.locked(() => job.markDirtyHeld());
-}
-
-const SLOTS = new WeakMap<ReadGraphBackendRuntime, ReadGraphLocks>();
-
-/**
- * Run heavy background work on a backend's read graphs one job at a time, in
- * the order asked. Build, repair and removal take this slot themselves, and
- * the scheduled checks and the checks run on request take it for each read
- * graph they check.
- */
-export function withReadGraphBackgroundSlot<T>(runtime: ReadGraphBackendRuntime, work: () => Promise<T>): Promise<T> {
-  let slot = SLOTS.get(runtime);
-  if (!slot) {
-    slot = new ReadGraphLocks();
-    SLOTS.set(runtime, slot);
-  }
-  return slot.withLocks(['background'], work);
+  return job.locked(() => job.markDirtyHeld(reason));
 }
 
 /** Reconcile registry facts before background work, using the shared lifecycle owner. */
@@ -392,7 +297,9 @@ class ReadGraphJob extends ReadGraphLifecycle {
       versions: context.versions, options: jobOptions(context), dataDir: context.dataDir }, readGraph);
     this.serialUpdates = layer.adapterCapabilities?.serialUpdates === true;
     this.recovery = readGraphRecoveryGeneration(context.store, this.runtime);
-    this.batching = { ...DEFAULT_READ_GRAPH_BATCHING, ...context.batching };
+    // The job's target, else the adapter's, else the default. Set after the spread: a target named as undefined is unset.
+    const targetBatchMs = context.batching?.targetBatchMs ?? declaredBatchTargetMs(layer.adapterCapabilities) ?? DEFAULT_READ_GRAPH_BATCHING.targetBatchMs;
+    this.batching = { ...DEFAULT_READ_GRAPH_BATCHING, ...context.batching, targetBatchMs };
     this.memberPages = layer.adapterCapabilities?.memberPages;
   }
 
@@ -402,22 +309,54 @@ class ReadGraphJob extends ReadGraphLifecycle {
   }
 
   /**
-   * Bring the runtime's registry snapshot of a context graph up to what is
-   * stored, holding no lock on entry. When the cache holds another snapshot,
-   * every read graph of the context graph with a row is marked dirty under its
-   * lock before the cache takes the new one: the layer maintained it under the
-   * old membership, and a build must not mix the two.
+   * A step of a build that may be taken again whole, run again after a wait ({@link retries}) when a request of it
+   * expired in the store queue and so was never sent. The step takes its locks itself, so writes to the member graphs
+   * pass between two tries, and none of them waits for more than one request that expires.
    */
-  async refreshRegistry(contextGraphId: string): Promise<void> {
-    await refreshReadGraphRegistry(this.context, contextGraphId);
+  async again<T>(step: () => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await step();
+      } catch (error) {
+        if (this.kind !== 'build' || !expiredInStoreQueue(error) || !(await this.retries(error, attempt))) throw error;
+      }
+    }
   }
 
-  /** The membership of the read graph under the registry snapshot the layer maintains with, read when there is none. */
-  async membership(key: ReadGraphKey): Promise<GraphNameTest> {
-    const contextGraphId = key.scope.contextGraphId;
-    if (!this.runtime.registries.get(contextGraphId)) await refreshReadGraphRegistry(this.context, contextGraphId);
-    const registry = this.runtime.registries.get(contextGraphId)!;
-    return readGraphMembership(key, registry, this.runtime.workingMemoryIdentity);
+  /**
+   * Put the row of a build in place, under the lock the caller holds: a new one, or the rebuild of `stored` with the
+   * progress `recorded` under it where the build may go on from it. The record goes in the request that changes the
+   * row, so a build that fails before its first copy leaves it to the next, as does one whose start was never sent. A
+   * restore of the store meanwhile may take back copies it counts: the journal then keeps a start-up from going on from it.
+   * Returns the row `planned` and the one the store then holds, `started`: the build, with its progress, is the planned one's.
+   */
+  async start(stored: ReadGraphStateRow | undefined, recorded: ReadGraphBuildProgress | undefined, membership: GraphNameTest): Promise<{
+    readonly planned: ReadGraphStateRow; readonly started: ReadGraphStateRow | undefined; readonly kept?: ReadGraphBuildProgress;
+  }> {
+    if (stored === undefined) {
+      this.noteMayHoldPartitions();
+      const planned = nextReadGraphState(undefined, { kind: 'create', readGraph: this.readGraph, generation: newReadGraphGeneration(), versions: this.versions })!;
+      return { planned, started: await this.change(undefined, planned, 'create') };
+    }
+    const { row: planned, kept, carry } = readGraphRebuildFrom(stored, recorded, membership, this.versions, readGraphMarkJournalIds(this.runtime));
+    this.recorded ||= kept !== undefined;
+    try {
+      return { planned, started: await this.change(stored, planned, 'start-rebuild', carry), kept };
+    } finally {
+      if (kept !== undefined && this.restarted()) noteUnstoredReadGraphMark(this.runtime, this.readGraph, planned.generation);
+    }
+  }
+
+  /**
+   * Bring the runtime's registry snapshot of a context graph up to what is
+   * stored, holding no lock on entry. When the cache holds another snapshot,
+   * every read graph of the context graph whose membership it moves is marked
+   * dirty under its lock before the cache takes the new one: the layer
+   * maintained it under the old one, and a build must not mix the two.
+   */
+  async refreshRegistry(contextGraphId: string): Promise<void> {
+    this.trace.at('registry refresh');
+    await refreshReadGraphRegistry(this.context, contextGraphId);
   }
 
   /** Whether the mirror still holds the row a job started with. */
@@ -432,7 +371,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
   /**
    * Wait for the writes in flight, then read the registry again. A write that
    * began before the row existed passed the registry by, so the membership
-   * the job took may be older than what it left. A change marks this row
+   * the job took may be older than what it left. One that moved marks this row
    * dirty, and the job, no longer in service, must end before it copies.
    * Returns whether the row is still the job's.
    */
@@ -443,9 +382,24 @@ class ReadGraphJob extends ReadGraphLifecycle {
   }
 
   async holdsTriple(): Promise<boolean> {
+    this.trace.at('drop', { action: 'emptiness check' });
     const result = await this.maintenance.query(readGraphHoldsTripleAsk(this.readGraph), this.options);
     if (result.type !== 'boolean') throw new Error('A read-graph emptiness check expected a boolean');
     return result.value;
+  }
+
+  // Only the unlocked build loop may wait here. The initial removal probe runs under the graph lock.
+  private async dropProbe(inService: () => boolean): Promise<boolean | undefined> {
+    for (let attempt = 1; ; attempt++) {
+      this.context.signal?.throwIfAborted();
+      if (this.restarted() || !inService()) return undefined;
+      try {
+        return await this.holdsTriple();
+      } catch (error) {
+        const unsent = expiredInStoreQueue(error) && isStoreOperationNotStarted(error, 'query');
+        if (this.kind !== 'build' || !unsent || !(await this.retries(error, attempt))) throw error;
+      }
+    }
   }
 
   /** Empty the read graph in fenced batches, sized by time like the copies. `false` when its row moved on. */
@@ -454,12 +408,20 @@ class ReadGraphJob extends ReadGraphLifecycle {
     const most = this.batching.triplesPerDrop;
     const least = Math.min(MIN_TRIPLES_PER_DROP, most);
     let limit = most;
-    for (let drops = 0, attempt = 1; await this.holdsTriple(); drops += 1) {
-      if (drops > 0 && drops % DROPS_PER_ROW_CHECK === 0 && !sameReadGraphRow((await this.stored()).row, row)) return false;
+    for (let drops = 0, attempt = 1; ; drops += 1) {
+      const remaining = await this.dropProbe(inService);
+      if (remaining === undefined) return false;
+      if (!remaining) return true;
+      if (drops > 0 && drops % DROPS_PER_ROW_CHECK === 0) {
+        this.trace.at('drop', { action: 'row check' });
+        if (!sameReadGraphRow((await this.again(() => this.stored())).row, row)) return false;
+      }
       const drop = readGraphFencedDrop(this.readGraph, fence, { limit });
+      this.trace.at('drop', { limit, send: [attempt, this.batching.batchAttempts] });
       const began = performance.now();
+      const ran = { ms: 0 };
       try {
-        if (!(await this.batch(inService, () => this.send(drop), false))) return false;
+        if (!(await this.batch(inService, timed(ran, () => this.send(drop)), false))) return false;
       } catch (error) {
         if (!(await this.retries(error, attempt))) throw error;
         [attempt, limit] = [attempt + 1, Math.max(least, Math.floor(limit / 2))];
@@ -467,14 +429,14 @@ class ReadGraphJob extends ReadGraphLifecycle {
       }
       attempt = 1;
       const elapsed = performance.now() - began;
-      limit = Math.max(least, Math.min(most, nextBatchSize(limit, elapsed, { ...this.batching, maxGraphsPerBatch: most })));
+      limit = Math.max(least, Math.min(most, nextBatchSize(limit, ran.ms, { ...this.batching, maxGraphsPerBatch: most })));
       await this.pause(elapsed);
     }
-    return true;
   }
 
   /** The member graphs, listed once per job from the backend (`./member-listing.ts`). */
   members(membership: GraphNameTest): Promise<ReadGraphMemberGraphs> {
+    this.trace.at('member listing');
     return listReadGraphMemberGraphs(this.maintenance, this.readGraph, membership, this.options);
   }
 
@@ -484,21 +446,27 @@ class ReadGraphJob extends ReadGraphLifecycle {
    * lock hold, and is cut in half until it fits; one graph that holds more is a batch of its own ({@link copyOver}).
    * A batch the store times out on goes again as half of what it held ({@link retries}). `false` when the row moved on.
    */
-  async copy(row: ReadGraphStateRow, graphs: readonly string[], inService: () => boolean, size?: number, copied?: (chunk: readonly string[]) => Promise<void>): Promise<boolean> {
+  async copy(
+    row: ReadGraphStateRow, graphs: readonly string[], inService: () => boolean, size?: number, copied?: (chunk: readonly string[]) => Promise<void>,
+    counts?: MemberCounts, step: ReadGraphBuildStep = 'copy of listed graphs',
+  ): Promise<boolean> {
     const fence = fenceOf(row);
     let next = size ?? this.batching.graphsPerBatch;
     for (let at = 0, attempt = 1; at < graphs.length;) {
       const began = performance.now();
       // The graphs the hold counts or sends: a batch that times out goes again as half of them.
       let tried = Math.min(next, graphs.length - at);
+      this.trace.at(step, { graphs: tried, send: [attempt, this.batching.batchAttempts] });
       let batch: FittedBatch | undefined;
+      const ran = { ms: 0 };
       try {
-        batch = await this.held(inService, async () => {
+        batch = await this.held(inService, timed(ran, async () => {
           const fitted = await this.fitted(graphs.slice(at, at + next));
           tried = fitted.graphs.length;
+          this.trace.more({ triples: fitted.held });
           if (fitted.over === undefined && fitted.held > 0) await this.sendCopy(row, readGraphBackfillBatch(this.readGraph, fence, fitted.graphs));
           return fitted;
-        });
+        }));
       } catch (error) {
         if (!(await this.retries(error, attempt))) throw error;
         [attempt, next] = [attempt + 1, Math.max(1, Math.floor(tried / 2))];
@@ -506,13 +474,13 @@ class ReadGraphJob extends ReadGraphLifecycle {
       }
       if (batch === undefined) return false;
       attempt = 1;
-      if (batch.over !== undefined && !(await this.copyOver(row, batch.over, inService))) return false;
+      if (batch.over !== undefined && !(await this.copyOver(row, batch.over, inService, counts))) return false;
       at += batch.graphs.length;
       const elapsed = performance.now() - began;
       await copied?.(batch.graphs);
       // A copy in windows paused between its windows.
       if (batch.over !== undefined) continue;
-      if (size === undefined) next = nextBatchSize(batch.graphs.length, elapsed, this.batching);
+      if (size === undefined) next = nextBatchSize(batch.graphs.length, ran.ms, this.batching);
       await this.pause(elapsed);
     }
     return true;
@@ -521,27 +489,35 @@ class ReadGraphJob extends ReadGraphLifecycle {
   /**
    * Copy a build's member graphs past those `progress` counts, the constant names one per batch, and record how far it
    * got (`./build-progress.ts`): a new build at once, since its read graph is empty now, and every build then at most
-   * every `checkpointMs`. `false` when the row moved on.
+   * every `checkpointMs`, and a count that fell due at once. `false` when the row moved on.
    */
   async copyMembers(row: ReadGraphStateRow, members: ReadGraphMemberGraphs, progress: ReadGraphBuildProgress, resumed: boolean, inService: () => boolean): Promise<boolean> {
     const after = progress.after;
     const listed = after === undefined ? members.listed : members.listed.filter((graph) => compareCodePoint(graph, after) > 0);
     if (resumed) this.resumed = progress.constants + members.listed.length - listed.length;
+    // Its `counting` names the graphs read to their end whose counts have yet to return, an earlier build's among them.
     let at = progress;
     let recordedAt = performance.now();
     if (!resumed) await this.checkpoint(row, at, inService);
-    const record = async (next: ReadGraphBuildProgress) => {
-      at = next;
+    const record = async (chunk: readonly string[], next: ReadGraphBuildProgress) => {
+      at = { ...next, counting: at.counting?.filter((graph) => !chunk.includes(graph)) };
       if (performance.now() - recordedAt < this.batching.checkpointMs) return;
       recordedAt = performance.now();
       await this.checkpoint(row, at, inService);
     };
-    return await this.copy(row, members.constants.slice(progress.constants), inService, 1, (chunk) => record({ ...at, constants: at.constants + chunk.length }))
-      && this.copy(row, listed, inService, undefined, (chunk) => record({ ...at, after: chunk.at(-1)! }));
+    // Without its record, a count that fails costs the next build the whole copy: it goes again when the store does not take it.
+    const counts: MemberCounts = {
+      due: (graph) => at.counting?.includes(graph) === true,
+      record: (graph) => this.checkpoint(row, at = { ...at, counting: [...new Set([...at.counting ?? [], graph])] }, inService, this.batching.batchAttempts),
+    };
+    const constants = members.constants.slice(progress.constants);
+    return await this.copy(row, constants, inService, 1, (chunk) => record(chunk, { ...at, constants: at.constants + chunk.length }), counts, 'copy of constant graphs')
+      && this.copy(row, listed, inService, undefined, (chunk) => record(chunk, { ...at, after: chunk.at(-1)! }), counts);
   }
 
   /** The record of progress stored for this read graph (`./build-progress.ts`), under the lock the caller holds. */
   recordedProgress(): Promise<ReadGraphBuildProgress | undefined> {
+    this.trace.at('progress record', { action: 'read' });
     return readStoredReadGraphBuildProgress(this.maintenance, this.readGraph, this.options);
   }
 
@@ -550,14 +526,18 @@ class ReadGraphJob extends ReadGraphLifecycle {
    * journals hold every mark this process could not store. Best effort: a record the store does not take only leaves
    * a later build more to copy. A restore of the store while the record is on its way may take back copies it counts
    * and keep the row it lands under; as for a publication a restore overlaps, the journal then keeps a start-up from
-   * going on from it.
+   * going on from it. Returns whether the store took the record.
    */
-  async recordHeld(row: ReadGraphStateRow, progress: ReadGraphBuildProgress): Promise<void> {
+  private async recordHeld(row: ReadGraphStateRow, progress: ReadGraphBuildProgress): Promise<boolean> {
     this.recorded = true;
+    this.trace.at('progress record', { action: 'write' });
     try {
       await this.send(readGraphBuildProgressUpdate(this.readGraph, row.state, progress, readGraphMarkJournalIds(this.runtime)));
-    } catch {
+      return true;
+    } catch (error) {
+      this.trace.passed(error);
       this.context.signal?.throwIfAborted();
+      return false;
     } finally {
       if (this.restarted()) noteUnstoredReadGraphMark(this.runtime, this.readGraph, row.generation);
     }
@@ -570,14 +550,20 @@ class ReadGraphJob extends ReadGraphLifecycle {
    */
   private async markUnknownCopyHeld(row: ReadGraphStateRow): Promise<void> {
     if (!sameReadGraphRow(this.runtime.mirror.get(this.readGraph), row)) return;
-    await markReadGraphDirtyUnderLock(this.runtime, this.maintenance, row, { source: 'storage.readGraphDirtyMark' });
+    await markReadGraphDirtyUnderLock(this.runtime, this.maintenance, row, { source: 'storage.readGraphDirtyMark' }, 'expected', 'the outcome of a copy into it is unknown');
   }
 
-  /** Record a build's progress in a lock hold of its own, while the row is still the job's. */
-  private async checkpoint(row: ReadGraphStateRow, progress: ReadGraphBuildProgress, inService: () => boolean): Promise<void> {
-    await this.locked(async () => {
-      if (!this.restarted() && inService()) await this.recordHeld(row, progress);
-    });
+  /**
+   * Record a build's progress in a lock hold of its own, while the row is still the job's. A record the store does not
+   * take goes again, up to `attempts` sends in all, and the job then goes on without it. `false` when the row moved on.
+   */
+  private async checkpoint(row: ReadGraphStateRow, progress: ReadGraphBuildProgress, inService: () => boolean, attempts = 1): Promise<boolean> {
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      if (attempt > 1) await this.pause(0);
+      const taken = await this.held(inService, () => this.recordHeld(row, progress));
+      if (taken !== false) return taken === true;
+    }
+    return true;
   }
 
   /**
@@ -594,15 +580,15 @@ class ReadGraphJob extends ReadGraphLifecycle {
   }
 
   /**
-   * Whether a batch that failed with `error` goes again, after a wait that doubles: only for a store timeout, for at
-   * most `batchAttempts` sends in all, and only where nothing of the timed-out send can land after the batches that
-   * follow, because the engine runs updates one at a time or the send never started.
+   * Whether a batch that failed with `error` goes again ({@link mayGoAgain}), for at most `batchAttempts` sends in all: after
+   * a wait, and after foreground work that waits on the store, since a batch in the store's queue holds the read graph's lock.
    */
   private async retries(error: unknown, attempt: number): Promise<boolean> {
     const signal = this.context.signal;
-    if (signal?.aborted || attempt >= this.batching.batchAttempts || !isStoreOperationTimeoutError(error)) return false;
-    if (!this.serialUpdates && !isStoreOperationNotStarted(error, 'update')) return false;
-    await sleep(this.batching.retryDelayMs * 2 ** (attempt - 1), undefined, signal ? { signal } : undefined);
+    if (signal?.aborted || attempt >= this.batching.batchAttempts || !mayGoAgain(error, this.serialUpdates)) return false;
+    this.trace.passed(error);
+    await waitToGoAgain(attempt, this.batching, signal);
+    await this.pause(0);
     return true;
   }
 
@@ -613,6 +599,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
   private async fitted(chunk: readonly string[]): Promise<FittedBatch> {
     const budget = this.batching.triplesPerCopy;
     for (let graphs = chunk; ; graphs = graphs.slice(0, Math.ceil(graphs.length / 2))) {
+      this.trace.more({ graphs: graphs.length });
       const held = await this.count(readGraphMemberTriplesWithin(graphs, budget + 1));
       if (held <= budget) return { graphs, held };
       if (graphs.length === 1) return { graphs, held, over: graphs[0] };
@@ -624,8 +611,9 @@ class ReadGraphJob extends ReadGraphLifecycle {
    * goes again as a window does, where the adapter declares no read of a graph to take windows from. `false` when the
    * row moved on.
    */
-  private async copyOver(row: ReadGraphStateRow, graph: string, inService: () => boolean): Promise<boolean> {
-    if (this.memberPages !== undefined) return this.copyWindows(row, graph, this.memberPages, inService);
+  private async copyOver(row: ReadGraphStateRow, graph: string, inService: () => boolean, counts?: MemberCounts): Promise<boolean> {
+    this.trace.at('member window', { graph });
+    if (this.memberPages !== undefined) return this.copyWindows(row, graph, this.memberPages, inService, counts);
     return this.inWindows(inService, async () => {
       await this.sendCopy(row, readGraphBackfillBatch(this.readGraph, fenceOf(row), [graph]));
       return true;
@@ -635,9 +623,12 @@ class ReadGraphJob extends ReadGraphLifecycle {
   /**
    * Copy one member graph that holds more than `triplesPerCopy` triples in windows of at most that many, one lock hold
    * each, and each copy counted within the budget before it is sent (`./member-window-copy.ts`): pages by `OFFSET`, or
-   * windows of one streamed read, which ends with the copy. `false` when the row moved on.
+   * windows of one streamed read, which ends with the copy, and then a count, without the lock where the adapter has a
+   * read for it, once no foreground work waits. A count that fails ends a build, and the next one, after the builder's
+   * wait, begins with it; a repair, which leaves no record of it, sends it again ({@link retries}). `false` when the row
+   * moved on.
    */
-  private async copyWindows(row: ReadGraphStateRow, graph: string, pages: 'offset' | 'stream', inService: () => boolean): Promise<boolean> {
+  private async copyWindows(row: ReadGraphStateRow, graph: string, pages: 'offset' | 'stream', inService: () => boolean, counts?: MemberCounts): Promise<boolean> {
     const context: MemberWindowCopyContext = {
       store: this.maintenance,
       options: this.options,
@@ -645,6 +636,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
       fence: fenceOf(row),
       budget: this.batching.triplesPerCopy,
       send: (update) => this.sendCopy(row, update),
+      trace: this.trace,
     };
     if (pages === 'offset') {
       const windows = new MemberWindowCopy(context, graph);
@@ -652,17 +644,33 @@ class ReadGraphJob extends ReadGraphLifecycle {
     }
     const streaming = streamingAdapterOf(this.maintenance);
     if (streaming === undefined) throw new ReadGraphJobError('This store\'s adapter declares streamed reads of member graphs but has none');
-    const windows = new MemberStreamCopy(context, graph, (sparql) => streaming.streamSelect(sparql, this.options));
+    let read = counts?.due(graph) !== true;
+    const windows = new MemberStreamCopy(context, graph, streaming, read ? 0 : 1);
     try {
-      return await this.inWindows(inService, () => windows.advance());
+      for (let attempt = 1; ;) {
+        if (read && !(await this.inWindows(inService, () => windows.advance()))) return false;
+        if (counts !== undefined && !(await counts.record(graph))) return false;
+        await this.pause(0);
+        if (this.restarted() || !inService()) return false;
+        try {
+          if (await (windows.countsLocked ? this.held(inService, () => windows.countHeld()) : windows.countHeld())) return true;
+          [read, attempt] = [true, 1];
+        } catch (error) {
+          // Without the lock the row can move on while it counts: the job then ends as overtaken, however the count failed.
+          if (this.restarted() || !inService()) return false;
+          if (counts !== undefined || !(await this.retries(error, attempt))) throw error;
+          [read, attempt] = [false, attempt + 1];
+        }
+      }
     } finally {
       await windows.close();
     }
   }
 
   /**
-   * Advance a copy in windows, one lock hold at a time with a pause between, to its end. A window the store times out
-   * on goes again in the next hold, after a wait ({@link retries}), from where it began. `false` when the row moved on.
+   * Advance a copy in windows, one lock hold at a time with a pause between, to its end. A window that times out, in the
+   * store or its queue, goes again in the next hold, after a wait ({@link retries}), from where it began. `false` when
+   * the row moved on.
    */
   private async inWindows(inService: () => boolean, advance: () => Promise<boolean>): Promise<boolean> {
     for (let attempt = 1; ;) {
@@ -671,6 +679,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
       try {
         copied = await this.held(inService, advance);
       } catch (error) {
+        this.trace.more({ send: [attempt, this.batching.batchAttempts] });
         if (!(await this.retries(error, attempt))) throw error;
         attempt += 1;
         continue;
@@ -734,10 +743,12 @@ class ReadGraphJob extends ReadGraphLifecycle {
    * it runs may have published a row whose contents the restart cut short, so
    * the journal keeps it for a mark. A working-memory read graph held since the
    * job began (`./working-memory-hold.ts`) is not published: the job ends `lost`.
+   * A publication taken again ({@link again}) after it landed changes nothing,
+   * and its row reads back.
    */
   async publish(row: ReadGraphStateRow, inService: () => boolean): Promise<ReadGraphJobResult> {
     const key = parseReadGraphIri(this.readGraph);
-    const published = await this.locked(async () => {
+    const published = await this.again(() => this.locked(async () => {
       if (this.restarted() || !inService() || (key !== undefined && isHeldReadGraph(this.runtime, key))) return { lost: true as const };
       const stored = await this.transition(row, { kind: 'publish-ready' });
       if (!this.restarted()) {
@@ -745,11 +756,16 @@ class ReadGraphJob extends ReadGraphLifecycle {
         return { row: stored };
       }
       if (stored?.state === 'ready') noteUnstoredReadGraphMark(this.runtime, this.readGraph, stored.generation);
-      // The read-back put ready in the mirror over any invalidation a request that saw the restart first had made.
+      // A restart invalidates membership even if the read-back found the expected row.
       invalidateReadGraphRuntime(this.runtime);
       return { lost: true as const };
-    });
+    }));
+    // A dirty mark can win while the ready write or its read-back is in flight.
     if ('lost' in published) return this.lost();
+    // A registry pause deliberately hides a successfully built graph. Its
+    // fence ceases to match if an identity change invalidates the graph.
+    if (!sameReadGraphRow(this.runtime.mirror.get(this.readGraph), published.row)
+      && !isReadGraphPaused(this.runtime, this.readGraph)) return this.lost();
     const done = published.row?.state === 'ready' && published.row.generation === row.generation;
     return this.result(done ? 'done' : 'lost', published.row);
   }
@@ -764,14 +780,8 @@ class ReadGraphJob extends ReadGraphLifecycle {
   }
 
   /** A turn for the event loop, then this batch's share of time, and longer while foreground work waits on the store. */
-  private async pause(elapsedMs: number): Promise<void> {
-    const signal = this.context.signal;
-    await nextTurn(undefined, signal ? { signal } : undefined);
-    const wait = Math.min(elapsedMs * this.batching.pauseRatio, MAX_PAUSE_MS);
-    if (wait >= 1) await sleep(wait, undefined, signal ? { signal } : undefined);
-    for (let waited = 0; foregroundQueued(this.context.store) && waited < MAX_PRESSURE_WAIT_MS; waited += PRESSURE_POLL_MS) {
-      await sleep(PRESSURE_POLL_MS, undefined, signal ? { signal } : undefined);
-    }
+  private pause(elapsedMs: number): Promise<void> {
+    return pauseAfterBatch(this.context.store, elapsedMs, this.batching, this.context.signal);
   }
 }
 
@@ -781,15 +791,4 @@ function jobOptions(context: ReadGraphJobContext): QueryOptions {
 
 function fenceOf(row: ReadGraphStateRow): ReadGraphFence {
   return { state: row.state, generation: row.generation };
-}
-
-/** Halve a batch that took more than its target time; double one that took under a quarter of it. */
-function nextBatchSize(size: number, elapsedMs: number, batching: ReadGraphBatching): number {
-  if (elapsedMs > batching.targetBatchMs) return Math.max(1, Math.floor(size / 2));
-  return elapsedMs < batching.targetBatchMs / 4 ? Math.min(batching.maxGraphsPerBatch, size * 2) : size;
-}
-
-function foregroundQueued(store: TripleStore): boolean {
-  const pressure = store.getPressureSnapshot?.();
-  return pressure !== undefined && pressure.normalQueued + pressure.ackQueued + (pressure.healthQueued ?? 0) > 0;
 }

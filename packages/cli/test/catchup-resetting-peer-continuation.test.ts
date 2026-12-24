@@ -4,6 +4,7 @@ import { runCatchupThroughBridge } from './helpers/catchup-runner-worker-test-ha
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   emptySharedMemorySyncResult,
+  sharedMemoryPeerDeliveriesFor,
   type DKGAgent,
   type SharedMemorySyncResult,
 } from '@origintrail-official/dkg-agent';
@@ -226,6 +227,10 @@ function catchupNode(node: {
           ? selected(emptyManifestRound(peerId), true)
           : selected({ ...emptySharedMemorySyncResult(), emptyResponses: 1, completedPhases: 2 }, false);
       }
+      // Every relay here delivers rows of the graph in its first pass, a kept
+      // manifest prefix or stored rows: the walk waits for it, as it would
+      // for any peer whose rows this node may lack.
+      sharedMemoryPeerDeliveriesFor(agent).record(RELAY, contextGraphId, node.relay.first.metadataContinuation.progress ?? 1);
       await sleep(RELAY_FIRST_PASS_MS);
       const execution = await runSelectedSwmContinuations({
         providerPeerId: RELAY,

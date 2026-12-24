@@ -269,7 +269,7 @@ export interface ConsentSigned {
 }
 
 /**
- * `accountsPending`: the node was still reading the account list, and `accounts` is the list it read last.
+ * `accountsPending`: the node was still reading the account list, or its read failed: `accounts` is the list it read last.
  * `accountsError`: why the last read that finished failed, when it did and none has succeeded since.
  * `consents`: not in the node's answer yet (pending-routes.ts): the consents this node signed, which it does not keep today.
  */
@@ -286,7 +286,7 @@ export interface Funding {
     walletContractAllowanceTrac: string;
   };
   accounts: Account[];
-  /** The node was still reading the account list: `accounts` is the list it read last, and may be empty. */
+  /** The node was still reading the account list, or its read failed: `accounts` is the list it read last, and may be empty. */
   accountsPending?: boolean;
   /** Why the node's last account-list read that finished failed, when it did and none has succeeded since. */
   accountsError?: string;

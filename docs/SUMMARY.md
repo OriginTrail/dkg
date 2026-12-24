@@ -13,6 +13,8 @@
 * [Integrate an HTTP Application](build/http-application.md)
 * [Async Share and Publish Jobs](build/async-jobs.md)
 * [Two-Agent Collaboration](build/collaborate.md)
+* [Run a Graph Computer Program (preview)](build/graph-computer.md)
+* [Check the Marketplace on Your Node](use-dkg/marketplace.md)
 
 ## Connect Agents and Systems
 
@@ -89,7 +91,7 @@
 
 ## Active Now
 
-* [DKG V10 Bounty Program](active-now/dkg-v10-bounty.md)
+* [DKG V10 Bounty Program (closed)](active-now/dkg-v10-bounty.md)
 * [Staking & Migration (V8 → V10)](active-now/staking-migration.md)
 
 ## General

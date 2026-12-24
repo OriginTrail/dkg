@@ -119,9 +119,11 @@ export function sharedMemoryAdmissionError(contextGraphId: string,
   }
 }
 
-/** A local creator can distinguish a pending catalog from an empty graph.
- * The fresh caller grant must already exist; this never admits a data read.
- * Other callers retain the existing denial to avoid exposing graph readiness.
+/** Tell a pending catalog from an empty graph with a retryable error.
+ * A graph the chain lists as public tells every caller: all of them may read it.
+ * A missing chain proof for its metadata is reported the same way. Any other
+ * graph tells only a local creator's own agents, so others cannot probe its
+ * readiness. The fresh grant must already exist; this never admits a data read.
  */
 export function assertSharedMemoryQueryReadiness(
   contextGraphId: string,
@@ -130,12 +132,16 @@ export function assertSharedMemoryQueryReadiness(
   callerAgentAddress: string | undefined,
   node: { hasLocalCreate(): boolean; isLocalAgent(address: string): boolean },
 ): void {
-  if (admission.outcome !== 'pending'
-    || readAuthority?.outcome !== 'allowed'
-    || admitContextGraphReadCaller(readAuthority, callerAgentAddress).outcome !== 'admitted'
-    || !node.hasLocalCreate()
-    || (callerAgentAddress !== undefined && !node.isLocalAgent(callerAgentAddress))) return;
-  throw new ContextGraphReadAuthorityUnavailableError(contextGraphId, {
-    source: readAuthority.source, reason: 'shared-memory-catalog-authority-pending', dependency: 'local-state',
-  });
+  if (readAuthority?.outcome !== 'allowed'
+    || admitContextGraphReadCaller(readAuthority, callerAgentAddress).outcome !== 'admitted') return;
+  const publicOnChain = readAuthority.source === 'registered-chain' && readAuthority.grantScope === 'public';
+  const notReady = (reason: string, dependency: 'local-state' | 'chain') =>
+    new ContextGraphReadAuthorityUnavailableError(contextGraphId, { source: readAuthority.source, reason, dependency });
+  if (publicOnChain && admission.outcome === 'unavailable' && admission.source === 'confirmed-metadata') {
+    throw notReady('shared-memory-metadata-unconfirmed', 'chain');
+  }
+  if (admission.outcome !== 'pending') return;
+  if (!publicOnChain && (!node.hasLocalCreate()
+    || (callerAgentAddress !== undefined && !node.isLocalAgent(callerAgentAddress)))) return;
+  throw notReady('shared-memory-catalog-authority-pending', 'local-state');
 }

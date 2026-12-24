@@ -103,6 +103,8 @@ export interface PublishResult {
   // condition for the operator. Callers must surface it, not treat the
   // confirmed/txHash result as a clean success.
   contextGraphError?: string;
+  // Set when the clear of shared memory asked for with `clearAfter` failed. The publish itself is confirmed.
+  sharedMemoryClearError?: string;
 }
 
 /**
@@ -126,7 +128,7 @@ export function partialPublishWarning(contextGraphError?: string): string {
 }
 
 /** Publish to VM — mint or update on chain (git push origin main). */
-export type KnowledgeAssetPublishResult = Record<string, unknown> & { contextGraphError?: string };
+export type KnowledgeAssetPublishResult = Record<string, unknown> & { contextGraphError?: string; sharedMemoryClearError?: string };
 
 export const knowledgeAssetPublish = (
   contextGraphId: string,

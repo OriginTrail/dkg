@@ -254,6 +254,29 @@ async function requestStatusWithAgent(
   }
 }
 
+describe('/api/status relay overrides', () => {
+  it.each([
+    { nodeRole: 'edge', enableRelayServer: true },
+    { nodeRole: 'core', enableRelayServer: false },
+  ])('reports the $nodeRole role with enableRelayServer=$enableRelayServer', async ({ nodeRole, enableRelayServer }) => {
+    const getRelayStats = vi.fn(() => ({
+      capacity: 100, reservationCount: 3, activeCircuits: 2, bytesIn: 4n, bytesOut: 5n,
+    }));
+    const { status, body } = await requestStatusWithAgent(
+      { node: { libp2p: { getConnections: () => [] }, getRelayStats } },
+      { nodeRole, enableRelayServer },
+    );
+    expect(status).toBe(200);
+    expect(body.nodeRole).toBe(nodeRole);
+    expect(body.relay.isCore).toBe(nodeRole === 'core');
+    expect(getRelayStats).toHaveBeenCalledTimes(enableRelayServer ? 1 : 0);
+    expect(body.relay).toMatchObject({
+      reservationsHeld: enableRelayServer ? 3 : 0,
+      reservationCapacity: enableRelayServer ? 100 : null,
+    });
+  });
+});
+
 describe('/api/wallets/balances governed transport', () => {
   const hubAddress = '0x1111111111111111111111111111111111111111';
   const tokenAddress = '0x2222222222222222222222222222222222222222';
@@ -1585,7 +1608,26 @@ describe('/api/status RFC-64 private recovery privacy', () => {
             inventoryRowCount: null,
             lastError: `provider ${privateProvider} failed`,
             updatedAtMs: 2,
-          }, {
+          }, ...[`provider ${privateProvider} is offline`, null].map((lastError, index) => ({
+            // Both were applied. Then the last check of the first one failed.
+            scope: {
+              networkId: 'otp:20430',
+              contextGraphId: privateContextGraph,
+              subGraphName: null,
+              authorAddress: `0x${String(index + 5).repeat(40)}`,
+              catalogEra: '0',
+            },
+            providers: [privateProvider],
+            outcome: 'applied',
+            completionReason: null,
+            attempts: 1,
+            providerPeerId: privateProvider,
+            appliedHeadDigest: `0x${'66'.repeat(32)}`,
+            catalogVersion: '1',
+            inventoryRowCount: '1',
+            lastError,
+            updatedAtMs: 2,
+          })), {
             scope: {
               networkId: 'otp:20430',
               contextGraphId: publicContextGraph,
@@ -1669,8 +1711,9 @@ describe('/api/status RFC-64 private recovery privacy', () => {
       accessPolicy: 1,
       publishPolicy: 1,
       vmRequired: true,
-      targetCount: 1,
-      outcomeCounts: { 'known-incomplete': 1 },
+      targetCount: 3,
+      failingTargetCount: 2,
+      outcomeCounts: { applied: 2, 'known-incomplete': 1 },
       completionReasons: ['no-authorized-provider'],
     }]);
     expect(response.body.rfc64Catalog.resourceTelemetry).toEqual({

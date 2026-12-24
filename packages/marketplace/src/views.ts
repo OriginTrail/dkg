@@ -252,7 +252,8 @@ export async function accountView(buyer: Buyer, accountId: bigint) {
 /**
  * How long the accounts and funding views wait for the account list. Listing the accounts that granted
  * the buyer wallet reads the chain's event logs, and on a public RPC the first read after a start can
- * take minutes; past this wait a view answers with the list it last read and `accountsPending: true`.
+ * take minutes; past this wait, or once the read has failed, a view answers with the list it last read and
+ * `accountsPending: true`.
  */
 export const ACCOUNT_LIST_WAIT_MS = 5_000;
 
@@ -263,7 +264,7 @@ export const ACCOUNT_LIST_WAIT_MS = 5_000;
 interface AccountListRefresh {
   last?: bigint[];
   failure?: unknown;
-  running?: Promise<bigint[]>;
+  running?: Promise<bigint[] | null>;
 }
 
 /** How a failed account-list read reads in a view's `accountsError`. */
@@ -276,9 +277,10 @@ const accountListRefreshes = new WeakMap<Buyer, AccountListRefresh>();
 
 /**
  * The buyer's refresh, with a read of the account ids in flight: the one already running, or a new one. A read that
- * settles, whether it read the list or failed, lets the next view start another.
+ * fails answers `null`, with the reason in `failure`; one that succeeds clears it. The next view starts another once both
+ * lists have been answered: when one fails at once, the other may still be reading, and asking for it again would only add to that.
  */
-function refreshAccountIds(buyer: Buyer): { refresh: AccountListRefresh; running: Promise<bigint[]> } {
+function refreshAccountIds(buyer: Buyer): { refresh: AccountListRefresh; running: Promise<bigint[] | null> } {
   let refresh = accountListRefreshes.get(buyer);
   if (!refresh) {
     refresh = {};
@@ -286,28 +288,29 @@ function refreshAccountIds(buyer: Buyer): { refresh: AccountListRefresh; running
   }
   if (refresh.running) return { refresh, running: refresh.running };
   const owner = refresh;
-  const running = Promise.all([
+  const reads = [
     buyer.chain.listPublishingConvictionAccountsForWallets([...buyer.nodeWallets]),
     buyer.chain.listBuyerAccounts(buyer.buyerWallet),
-  ]).then(([related, granted]) => {
+  ] as const;
+  const running = Promise.all(reads).then(([related, granted]) => {
     // The accounts one of the node's wallets owns, not those it only publishes for.
     const owned = related.filter((a) => a.relation !== 'agent').map((a) => a.accountId);
     const ids = [...new Set([...owned, ...granted])].sort((a, b) => (a < b ? -1 : 1));
     owner.last = ids;
+    owner.failure = undefined;
     return ids;
+  }).catch((err: unknown) => {
+    owner.failure = err;
+    return null;
   });
   owner.running = running;
-  const settle = (): void => {
-    if (owner.running === running) owner.running = undefined;
-  };
-  // A read that fails after its views stopped waiting is kept, so the next view can say so; a read that succeeds clears it.
-  running.then(() => { owner.failure = undefined; settle(); }, (err: unknown) => { owner.failure = err; settle(); });
+  void Promise.allSettled(reads).then(() => { owner.running = undefined; });
   return { refresh: owner, running };
 }
 
 /**
  * The ids of the accounts the node owns and of those that granted the buyer wallet, or the last ones read if the read
- * takes longer than `waitMs`, with why the last read that finished failed, if it did.
+ * fails or takes longer than `waitMs`, with why the last read that finished failed, if it did.
  */
 async function accountIdsOf(buyer: Buyer, waitMs: number): Promise<{ ids: bigint[]; pending: boolean; failure?: unknown }> {
   const { refresh, running } = refreshAccountIds(buyer);
@@ -319,7 +322,7 @@ async function accountIdsOf(buyer: Buyer, waitMs: number): Promise<{ ids: bigint
   try {
     const ids = await Promise.race([running, waited]);
     if (ids !== null) return { ids, pending: false };
-    // The read goes on and keeps what it reads, so a later view answers from it.
+    // A read still running keeps what it reads, so a later view answers from it.
     return { ids: refresh.last ?? [], pending: true, ...(refresh.failure !== undefined ? { failure: refresh.failure } : {}) };
   } finally {
     clearTimeout(timer);
@@ -328,8 +331,9 @@ async function accountIdsOf(buyer: Buyer, waitMs: number): Promise<{ ids: bigint
 
 /**
  * The accounts any of the node's wallets owns, and those that granted the buyer wallet.
- * `accountsPending` is true when the list was still being read after `waitMs`: `accounts` is then the list read last,
- * and `accountsError` says why the last read that finished failed, when it did and no read has succeeded since.
+ * `accountsPending` is true when the list was still being read after `waitMs`, or its read failed: `accounts` is then the
+ * list read last, which may be empty, and `accountsError` says why the last read that finished failed, when it did and no
+ * read has succeeded since.
  */
 export async function accountsView(buyer: Buyer, waitMs = ACCOUNT_LIST_WAIT_MS) {
   const { ids, pending, failure } = await accountIdsOf(buyer, waitMs);

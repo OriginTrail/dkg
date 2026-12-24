@@ -250,7 +250,7 @@ export const WORKSPACE_RULES = Object.freeze({
     lanes: [],
     evmScopes: EVM_SCOPES,
   },
-  demo: {
+  'examples/demo': {
     lanes: ['kosava_supporting'],
     evmScopes: [],
   },
@@ -289,7 +289,7 @@ export const WORKSPACE_OWNING_LANES = Object.freeze({
   'packages/kafka-source': ['kosava_supporting'],
   'packages/marketplace': ['kosava_supporting'],
   'packages/evm-module': ['contracts'],
-  demo: ['kosava_supporting'],
+  'examples/demo': ['kosava_supporting'],
 });
 
 export const WORKSPACE_OWNING_EVM_SCOPES = Object.freeze({

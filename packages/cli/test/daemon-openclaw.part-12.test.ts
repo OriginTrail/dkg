@@ -262,7 +262,7 @@ describe('local agent integration registry helpers', () => {
 
     expect(result.integration.status).toBe('connecting');
     expect(result.integration.runtime.ready).toBe(false);
-    expect(result.notice).toContain('come online automatically');
+    expect(result.notice).toBe("OpenClaw attach started. This panel tells you when OpenClaw is ready, or why it isn't.");
     if (!attachJob) throw new Error('Expected OpenClaw attach job to be scheduled');
     await attachJob;
 

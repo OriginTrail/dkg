@@ -7,7 +7,9 @@ import {
   getMetrics,
   type RetryAttemptContext,
 } from '@origintrail-official/dkg-core';
+import { activeRpcRequestAbortSignal } from '@origintrail-official/dkg-chain';
 import {
+  isSyncLocalRequestFailure,
   toSyncLocalRequestFailureError,
   toSyncTransportFailureError,
 } from '../sync/error-tags.js';
@@ -23,6 +25,8 @@ import type { Messenger } from './messenger.js';
  * Per-attempt sync sender. Production instances must be created with
  * {@link createSingleUseSyncSender} so the router never reuses authenticated
  * envelope bytes before this transport can rebuild them for an outer retry.
+ * `hooks.onSubmitted` is told as the request is written to a stream to the
+ * peer, past admission, the dial and any wait behind an earlier request to it.
  */
 export type SingleUseSyncSender = (
   peerId: string,
@@ -31,7 +35,12 @@ export type SingleUseSyncSender = (
   timeoutMs: number,
   messageId: string,
   signal?: AbortSignal,
+  hooks?: SingleUseSyncSendHooks,
 ) => Promise<Uint8Array>;
+
+export interface SingleUseSyncSendHooks {
+  readonly onSubmitted?: () => void;
+}
 
 /**
  * Own the sync payload-reuse invariant at the sync transport boundary.
@@ -41,11 +50,12 @@ export type SingleUseSyncSender = (
 export function createSingleUseSyncSender(
   messenger: Pick<Messenger, 'sendToPeer'>,
 ): SingleUseSyncSender {
-  return (peerId, protocolId, data, timeoutMs, _messageId, signal) =>
+  return (peerId, protocolId, data, timeoutMs, _messageId, signal, hooks) =>
     messenger.sendToPeer(peerId, protocolId, data, {
       timeoutMs,
       payloadReuse: 'single-use',
       signal,
+      ...(hooks?.onSubmitted ? { onPayloadSubmitted: hooks.onSubmitted } : {}),
     });
 }
 
@@ -172,10 +182,13 @@ export async function sendSyncRequest(params: SyncSendParams): Promise<Uint8Arra
       baseDelayMs: 1000,
       signal: params.signal,
       // A responder that says it cannot serve the request would say so again:
-      // the same request is not sent a second time within this fetch.
+      // the same request is not sent a second time within this fetch. A request
+      // that could not be built because the owner of its chain reads has ended
+      // (a node shutting down) cannot be built on a retry either.
       isRetryable: (error) => params.signal?.aborted !== true
         && !(error instanceof SyncWorkAdmissionExhaustedError)
         && readSyncNotServableReply(error) === null
+        && !(isSyncLocalRequestFailure(error) && activeRpcRequestAbortSignal()?.aborted === true)
         && workAdmission.canAdmitWork(),
       onRetry: params.onRetry,
     },

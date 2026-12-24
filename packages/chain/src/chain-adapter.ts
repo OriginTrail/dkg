@@ -508,13 +508,13 @@ export interface KAUpdateVerification {
 }
 
 /**
- * A process-local, non-serializable lease over one conservative background
- * event-scan boundary. It has no chain-head, finality or authorization
- * meaning. Consumers must re-check `holds()` after every awaited dispatch and
- * immediately before advancing or persisting their cursor.
+ * A process-local lease over one conservative background event-scan boundary, with no chain-head,
+ * finality or authorization meaning (`blocksBehindHead` is for log lines only). Consumers must re-check
+ * `holds()` after every awaited dispatch and immediately before advancing or persisting their cursor.
  */
 export interface EventScanHorizonLease {
   readonly throughBlockNumber: number;
+  readonly blocksBehindHead?: number;
   holds(): Promise<boolean>;
 }
 

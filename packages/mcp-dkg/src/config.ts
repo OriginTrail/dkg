@@ -43,6 +43,9 @@
  *                                          is absent or doesn't pin one)
  *   DKG_AGENT_URI    — this operator's agent URI
  *
+ * A token kept in a file is sent only to this computer or to the address its
+ * own source names (see token-address.ts), whatever `DKG_API` says.
+ *
  * Anything declared in YAML beats the env defaults; anything passed as a
  * tool argument beats both. This matters on machines with long-running
  * shells: a stale `DKG_PROJECT=foo` exported from last week's session
@@ -56,7 +59,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { readDkgApiPortSync, resolveDkgHome } from '@origintrail-official/dkg-core';
-import { MISSING_TOKEN_HELP } from './auth-diagnostics.js';
+import { MISSING_TOKEN_HELP, heldBackTokenHelp } from './auth-diagnostics.js';
+import { mayReceiveFileToken } from './token-address.js';
 
 export interface DkgConfig {
   /** Base URL of the local DKG daemon. */
@@ -80,6 +84,8 @@ export interface DkgConfig {
   };
   /** Where the config was actually loaded from, for diagnostics. */
   sourcePath: string | null;
+  /** File whose token is not sent to `api`, which its source does not name. */
+  heldBackTokenFile?: string;
 }
 
 const DEFAULT_API = 'http://localhost:9200';
@@ -153,7 +159,16 @@ function findConfigFile(start: string): string | null {
   }
 }
 
-type HomeFileDefaults = Pick<DkgConfig, 'api' | 'token' | 'defaultProject' | 'sourcePath'>;
+type HomeFileDefaults = Pick<DkgConfig, 'api' | 'token' | 'defaultProject' | 'sourcePath'> & {
+  /** Address config.json names besides localhost: a specific `apiHost`. */
+  namedApi: string | null;
+};
+
+function namedHostApi(apiHost: unknown, port: number): string | null {
+  const host = asString(apiHost);
+  if (!host || host === '0.0.0.0' || host === '::') return null;
+  return `http://${host.includes(':') ? `[${host}]` : host}:${port}`;
+}
 
 /** A configured daemon home has config.json; a token-only home has just auth.token. */
 const homeConfigPath = (dkgHome: string) => path.join(dkgHome, 'config.json');
@@ -173,6 +188,7 @@ function readHomeFileDefaults(dkgHome: string): HomeFileDefaults | null {
   const contextGraphs = Array.isArray(daemonConfig.contextGraphs) ? daemonConfig.contextGraphs : [];
   return {
     api: `http://localhost:${apiPort}`,
+    namedApi: namedHostApi(daemonConfig.apiHost, apiPort),
     token: resolveTokenFromFile(path.join(dkgHome, 'auth.token')) ?? '',
     defaultProject: typeof contextGraphs[0] === 'string' ? contextGraphs[0] : null,
     sourcePath: jsonPath,
@@ -239,7 +255,8 @@ export interface ResolvedCredential {
  */
 export function resolveCredential(cwd: string, choice: CredentialChoice = {}): ResolvedCredential {
   const configured = loadConfiguredCredential(cwd, asString(choice.api));
-  const { config } = configured;
+  // A token chosen for this command replaces whatever was held back.
+  const { heldBackTokenFile: _heldBack, ...config } = configured.config;
   if (choice.token) return { config: { ...config, token: choice.token }, tokenFile: null };
   if (choice.tokenFile) {
     return { config: { ...config, token: resolveTokenFromFile(choice.tokenFile) ?? '' }, tokenFile: choice.tokenFile };
@@ -270,12 +287,18 @@ function loadConfiguredCredential(cwd: string, overrideApi: string | null): Reso
       const runtimePort = dkgHome ? null : readDkgApiPortSync(home);
       const homeApi = runtimePort === null ? defaults.api : `http://localhost:${runtimePort}`;
       if (dkgHome || matchesDiscoveredHomeEndpoint(requestedApi, homeApi)) {
+        const api = requestedApi ?? homeApi;
+        const { namedApi, ...homeDefaults } = defaults;
+        const tokenPath = path.resolve(home, 'auth.token');
+        const fileToken = envToken ? '' : defaults.token;
+        const heldBack = !!fileToken && !mayReceiveFileToken(api, namedApi);
         const config: DkgConfig = {
-          ...defaults, api: requestedApi ?? homeApi, token: envToken ?? defaults.token,
+          ...homeDefaults, api, token: envToken ?? (heldBack ? '' : fileToken),
+          ...(heldBack ? { heldBackTokenFile: tokenPath } : {}),
           defaultProject: envProject ?? defaults.defaultProject, agentUri: envAgent,
           capture: { autoShare: true, defaultPrivacy: 'team', subGraph: 'chat', assertion: 'chat-log' },
         };
-        return { config, tokenFile: !envToken && defaults.token ? path.resolve(home, 'auth.token') : null };
+        return { config, tokenFile: fileToken && !heldBack ? tokenPath : null };
       }
     }
   }
@@ -314,7 +337,7 @@ function loadConfiguredCredential(cwd: string, overrideApi: string | null): Reso
   const agent = (fromFile.agent && typeof fromFile.agent === 'object') ? fromFile.agent as Record<string, unknown> : {};
   const capture = (fromFile.capture && typeof fromFile.capture === 'object') ? fromFile.capture as Record<string, unknown> : {};
 
-  // Token resolution priority (file wins):
+  // Token resolution priority (file wins, for the addresses it may be sent to):
   //   .dkg/config.yaml node.token (literal)
   //   → .dkg/config.yaml node.tokenFile (path; `~/…` expanded,
   //     relative resolved against the config's dir)
@@ -341,6 +364,13 @@ function loadConfiguredCredential(cwd: string, overrideApi: string | null): Reso
       if (token) tokenFile = abs;
     }
   }
+  const api = overrideApi ?? asString(node.api) ?? envApi ?? DEFAULT_API;
+  let heldBackTokenFile: string | null = null;
+  if (token && !mayReceiveFileToken(api, asString(node.api))) {
+    heldBackTokenFile = tokenFile ?? sourcePath;
+    token = null;
+    tokenFile = null;
+  }
   if (!token) token = envToken;
 
   // File wins over env for project/api/agent too — env is only used as
@@ -353,8 +383,9 @@ function loadConfiguredCredential(cwd: string, overrideApi: string | null): Reso
     ?? null;
 
   const config: DkgConfig = {
-    api: overrideApi ?? asString(node.api) ?? envApi ?? DEFAULT_API,
+    api,
     token: token ?? '',
+    ...(heldBackTokenFile ? { heldBackTokenFile } : {}),
     defaultProject: project,
     agentUri: asString(agent.uri) ?? envAgent ?? null,
     capture: {
@@ -373,12 +404,13 @@ function loadConfiguredCredential(cwd: string, overrideApi: string | null): Reso
  * diagnosing "why does my agent not see any projects" complaints.
  */
 export function describeConfig(cfg: DkgConfig): string {
+  const heldBack = heldBackTokenHelp(cfg);
   const pieces = [
     `api=${cfg.api}`,
     cfg.sourcePath ? `config=${cfg.sourcePath}` : 'config=<none>',
     cfg.defaultProject ? `project=${cfg.defaultProject}` : 'project=<unset>',
     cfg.agentUri ? `agent=${cfg.agentUri}` : 'agent=<unset>',
-    cfg.token ? 'token=[set]' : `token=[empty] — ${MISSING_TOKEN_HELP}`,
+    `token=${cfg.token ? '[set]' : '[empty]'}${heldBack ? ` — ${heldBack}` : cfg.token ? '' : ` — ${MISSING_TOKEN_HELP}`}`,
   ];
   return pieces.join(' · ');
 }

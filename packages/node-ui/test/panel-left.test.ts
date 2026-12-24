@@ -283,7 +283,7 @@ describe('PanelLeft — sidebar cleanup + collapsible sections', () => {
     const items = container.querySelector('.v10-sidebar-marketplace-items');
     expect(items?.textContent).toContain('Browse');
     expect(items?.textContent).toContain('Plans');
-    expect(items?.textContent).toContain('Access');
+    expect(items?.textContent).toContain('API keys');
     expect(items?.textContent).toContain('Operate');
     expect(items?.querySelector('.lucide-store')).toBeTruthy();
     expect(items?.querySelector('.lucide-clipboard-list')).toBeTruthy();

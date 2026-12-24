@@ -7,6 +7,7 @@ import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGQueryEngine } from '../../query/src/dkg-query-engine.js';
 import { DKGAgent } from '@origintrail-official/dkg-agent';
 import { handleBoundedQueryRoutes } from '../src/daemon/routes/bounded-query.js';
+import { handleQueryRoutes } from '../src/daemon/routes/query.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 
@@ -433,6 +434,28 @@ it('propagates metadata confirmation outages for both legacy and bounded shared-
   expect(execute).not.toHaveBeenCalled();
 });
 
+it.each([
+  { outcome: 'pending', source: 'catalog-authority' },
+  { outcome: 'unavailable', source: 'confirmed-metadata', confirmation: {
+    outcome: 'unavailable', source: 'chain-proof', proof: { state: 'unknown', reason: 'rpc-failure' },
+  } },
+])('answers POST /api/query with a retryable 503 while a public graph is not ready: $source', async admission => {
+  const execute = vi.fn();
+  const agent = composedAgent({ queryEngine: { query: execute }, localAgents: new Map(),
+    resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'public', source: 'registered-chain', reason: 'chain-public' }),
+    resolveSharedMemoryReadAdmission: async () => admission,
+  });
+  const { req, res } = context(agent, { view: 'shared-working-memory' });
+  const tracker = { start: vi.fn(), startPhase: vi.fn(), completePhase: vi.fn(), complete: vi.fn(), fail: vi.fn(), cancel: vi.fn() };
+  await handleQueryRoutes({ req, res, agent, tracker, path: '/api/query', url: new URL('http://localhost/api/query'),
+    requestAgentAddress: '', validTokens: new Set(), authentication: requestAuthentication({ kind: 'anonymous', mode: 'disabled' }),
+  } as unknown as RequestContext);
+  expect(res.statusCode).toBe(503);
+  expect(res.headers).toMatchObject({ 'Retry-After': '3' });
+  expect(JSON.parse(res.body)).toMatchObject({ code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true });
+  expect(execute).not.toHaveBeenCalled();
+});
+
 it('forwards the authenticated caller and response ceiling through scoped agent admission', async () => {
   const store = new OxigraphStore();
   const engine = new DKGQueryEngine(store);
@@ -582,7 +605,8 @@ it.each(['unknown', 'thrown', 'ontology'] as const)('preserves metadata chain-pr
     expect(execute).not.toHaveBeenCalled();
     await expect(agent.query('SELECT ?s WHERE { ?s ?p ?o }', {
       contextGraphId: 'test', view: 'shared-working-memory',
-    })).resolves.toEqual({ bindings: [] });
+    })).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true,
+      reason: 'shared-memory-metadata-unconfirmed', dependency: 'chain' });
     await expect(agent.canUseSharedMemoryForContextGraph('test'))
       .resolves.toBe(false);
     expect(execute).not.toHaveBeenCalled();
@@ -685,7 +709,7 @@ it('accepts the Hub-rotation authority probe through the real bounded-query rout
   expect(targets).toEqual([{ node: 1, id: 'test' }]);
   await observeAuthorityTargets(targets, request, { durationMs: 0 });
   expect(query).toHaveBeenCalledTimes(2);
-  expect(query).toHaveBeenCalledWith(expect.stringContaining('FILTER(false)'), expect.objectContaining({ accessDenied: 'error' }));
+  expect(query).toHaveBeenCalledWith(expect.stringContaining('<urn:dkg:hub-rotation-probe:absent>'), expect.objectContaining({ accessDenied: 'error' }));
 });
 
 it('returns a retryable 503 while a locally created graph restores its SWM authority', async () => {

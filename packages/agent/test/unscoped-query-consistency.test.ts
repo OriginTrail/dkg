@@ -7,6 +7,7 @@ import {
   DKG_ONTOLOGY,
   UNSCOPED_QUERY_INVALIDATED_CODE,
   UNSCOPED_QUERY_INVALIDATED_MESSAGE,
+  UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH_CODE,
 } from '@origintrail-official/dkg-core';
 import { ContextGraphMetaProjection } from '../src/context-graph-meta-projection.js';
 import {
@@ -80,7 +81,7 @@ describe('unscoped query execution consistency', () => {
     try { captureUnscopedQueryConsistency(new GraphWriteGenTracker(), () => 0); } catch (error) { unsupported = error; }
     expect(unsupported).toBeInstanceOf(Error);
     expect(unsupported).not.toBeInstanceOf(UnscopedQueryInvalidatedError);
-    expect(unsupported).not.toHaveProperty('code');
+    expect(unsupported).toHaveProperty('code', UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH_CODE);
     expect(unsupported).not.toHaveProperty('retryable');
   });
 

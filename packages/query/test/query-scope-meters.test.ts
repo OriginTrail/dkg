@@ -103,6 +103,7 @@ describe('query scope classes', () => {
       .toEqual(cls({ view: 'wm' }));
     expect(classify('SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } }', { contextGraphId: CG, view: 'shared-working-memory' }))
       .toEqual(cls({ view: 'swm', graph: 'variable' }));
+    expect(classify(QUERY, { contextGraphId: CG, includePrivate: 'root-graph' }).private).toBe('true');
     expect(classify(`SELECT ?s WHERE { GRAPH <${ROOT}> { ?s ?p ?o } }`, { contextGraphId: CG, includePrivate: true }))
       .toEqual(cls({ route: 'legacy', graph: 'explicit', private: 'true' }));
     expect(classify(`SELECT ?s WHERE { GRAPH <${ROOT}> { ?s ?p ?o } GRAPH ?g { ?s ?p ?o } }`, { contextGraphId: CG }))

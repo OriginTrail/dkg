@@ -1,0 +1,370 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  SHARED_MEMORY_DELIVERY_LOOKBACK_MS,
+  sharedMemoryPeerDeliveriesFor,
+} from '@origintrail-official/dkg-agent';
+import {
+  CATCHUP_STRAGGLER_RECHECK_MS,
+  DEFAULT_CATCHUP_STRAGGLER_GRACE_MS,
+  catchupPeersQuietForGrace,
+  catchupPeersThatDeliveredRows,
+  resolveCatchupStragglerGraceMs,
+  runWaveSettlingOnProof,
+  type SettleOnProofWave,
+} from '../src/catchup-straggler-settle.js';
+
+describe('the straggler grace setting', () => {
+  it('is ten seconds unless set', () => {
+    expect(DEFAULT_CATCHUP_STRAGGLER_GRACE_MS).toBe(10_000);
+    expect(resolveCatchupStragglerGraceMs(undefined)).toBe(10_000);
+  });
+
+  it.each([
+    ['0', 0],
+    ['2500', 2_500],
+    [' 2500 ', 2_500],
+    ['120000', 120_000],
+    ['999999', 120_000],
+  ])('reads %j as %j milliseconds, at most one round', (raw, expected) => {
+    expect(resolveCatchupStragglerGraceMs(raw)).toBe(expected);
+  });
+
+  it.each(['off', 'OFF', ' false ', 'no'])('reads %j as waiting for every peer', (raw) => {
+    expect(resolveCatchupStragglerGraceMs(raw)).toBeUndefined();
+  });
+
+  it.each(['', '  ', 'soon', '-5', '1.5', '10s'])('keeps the default for %j', (raw) => {
+    expect(resolveCatchupStragglerGraceMs(raw)).toBe(DEFAULT_CATCHUP_STRAGGLER_GRACE_MS);
+  });
+});
+
+/** A wave whose rounds the test ends; it is proven once two rounds finished unless told otherwise. */
+function controlledWave(peers: string[], overrides: Partial<SettleOnProofWave<string>> = {}) {
+  const pending = new Map<string, { resolve: (round: string) => void; reject: (error: unknown) => void }>();
+  const started: string[] = [];
+  const left: string[][] = [];
+  let outcome: 'pending' | 'settled' | 'failed' = 'pending';
+  const wave: SettleOnProofWave<string> = {
+    peers,
+    concurrency: peers.length,
+    run: (peerId) => new Promise<string>((resolve, reject) => {
+      started.push(peerId);
+      pending.set(peerId, { resolve, reject });
+    }),
+    provenWith: (finished) => finished.length >= 2,
+    quiet: async (peerIds) => [...peerIds],
+    mayLeave: () => true,
+    leave: (peerIds) => { left.push([...peerIds]); },
+    graceMs: 1_000,
+    ...overrides,
+  };
+  const settled = runWaveSettlingOnProof(wave);
+  settled.then(() => { outcome = 'settled'; }, () => { outcome = 'failed'; });
+  return {
+    settled,
+    started,
+    left,
+    outcome: () => outcome,
+    finish: async (peerId: string) => {
+      pending.get(peerId)!.resolve(`round-${peerId}`);
+      await vi.advanceTimersByTimeAsync(0);
+    },
+    fail: async (peerId: string, error: Error) => {
+      pending.get(peerId)!.reject(error);
+      await vi.advanceTimersByTimeAsync(0);
+    },
+  };
+}
+
+describe('a wave that settles on proof', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('waits for every peer while the finished ones do not prove the graph', async () => {
+    const wave = controlledWave(['a', 'b', 'c'], { provenWith: () => false });
+
+    await wave.finish('b');
+    await wave.finish('a');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(wave.outcome()).toBe('pending');
+
+    await wave.finish('c');
+    // Rounds come back in walk order, whatever order they finished in.
+    expect(await wave.settled).toEqual({ rounds: ['round-a', 'round-b', 'round-c'], leftRunning: [] });
+    expect(wave.left).toEqual([[]]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('hands over the round a peer it leaves still runs, which ends as that peer answers', async () => {
+    let leftRounds: ReadonlyMap<string, Promise<string>> | undefined;
+    const wave = controlledWave(['a', 'b', 'c'], {
+      leave: (_peerIds, rounds) => { leftRounds = rounds; },
+    });
+
+    await wave.finish('c');
+    await wave.finish('a');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await wave.settled).toEqual({ rounds: ['round-a', 'round-c'], leftRunning: ['b'] });
+    expect([...leftRounds!.keys()]).toEqual(['b']);
+
+    await wave.finish('b');
+    await expect(leftRounds!.get('b')).resolves.toBe('round-b');
+  });
+
+  it('settles a grace after the finished ones prove the graph, leaving a quiet straggler running', async () => {
+    const wave = controlledWave(['a', 'b', 'c']);
+
+    await wave.finish('c');
+    await wave.finish('a');
+    await vi.advanceTimersByTimeAsync(999);
+    expect(wave.outcome()).toBe('pending');
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await wave.settled).toEqual({ rounds: ['round-a', 'round-c'], leftRunning: ['b'] });
+    expect(wave.left).toEqual([['b']]);
+
+    // A round that ends after the wave settled changes nothing.
+    await wave.finish('b');
+    expect(wave.left).toEqual([['b']]);
+  });
+
+  it('takes in a straggler that finishes within the grace', async () => {
+    const wave = controlledWave(['a', 'b', 'c']);
+
+    await wave.finish('a');
+    await wave.finish('b');
+    await vi.advanceTimersByTimeAsync(500);
+    await wave.finish('c');
+
+    expect(await wave.settled).toEqual({ rounds: ['round-a', 'round-b', 'round-c'], leftRunning: [] });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps waiting for a straggler that is not quiet', async () => {
+    // It delivered rows of the graph, or its round is waiting on this node.
+    const quiet = vi.fn(async (peerIds: readonly string[]) => peerIds.filter((peerId) => peerId !== 'c'));
+    const wave = controlledWave(['a', 'b', 'c', 'd'], { quiet });
+
+    await wave.finish('a');
+    await wave.finish('b');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(quiet).toHaveBeenCalledWith(['c', 'd']);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(wave.outcome()).toBe('pending');
+
+    // Once it finished, the quiet one left is left running.
+    await wave.finish('c');
+    expect(quiet).toHaveBeenLastCalledWith(['d']);
+    expect(await wave.settled).toEqual({ rounds: ['round-a', 'round-b', 'round-c'], leftRunning: ['d'] });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('looks again each second after the grace, and settles once every straggler went quiet', async () => {
+    // A round that waited on this node asks its peer, which then leaves the request unanswered.
+    const quiet = vi.fn(async (peerIds: readonly string[]) => (
+      quiet.mock.calls.length < 3 ? [] : [...peerIds]
+    ));
+    const wave = controlledWave(['a', 'b', 'c'], { quiet });
+
+    await wave.finish('a');
+    await wave.finish('b');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(quiet).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(CATCHUP_STRAGGLER_RECHECK_MS);
+    expect(quiet).toHaveBeenCalledTimes(2);
+    expect(wave.outcome()).toBe('pending');
+
+    await vi.advanceTimersByTimeAsync(CATCHUP_STRAGGLER_RECHECK_MS);
+    expect(quiet).toHaveBeenCalledTimes(3);
+    expect(await wave.settled).toEqual({ rounds: ['round-a', 'round-b'], leftRunning: ['c'] });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('stops looking once every peer finished', async () => {
+    const quiet = vi.fn(async () => []);
+    const wave = controlledWave(['a', 'b', 'c'], { quiet });
+
+    await wave.finish('a');
+    await wave.finish('b');
+    await vi.advanceTimersByTimeAsync(3_000);
+    await wave.finish('c');
+
+    expect(await wave.settled).toEqual({ rounds: ['round-a', 'round-b', 'round-c'], leftRunning: [] });
+    expect(vi.getTimerCount()).toBe(0);
+    const calls = quiet.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(quiet).toHaveBeenCalledTimes(calls);
+  });
+
+  it('keeps waiting when the agent cannot say which stragglers are quiet', async () => {
+    const wave = controlledWave(['a', 'b', 'c'], {
+      quiet: async () => { throw new Error('the agent is gone'); },
+    });
+
+    await wave.finish('a');
+    await wave.finish('b');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(wave.outcome()).toBe('pending');
+
+    await wave.finish('c');
+    expect((await wave.settled).leftRunning).toEqual([]);
+  });
+
+  it('keeps waiting while a straggler may not be left', async () => {
+    const quiet = vi.fn(async (peerIds: readonly string[]) => [...peerIds]);
+    const wave = controlledWave(['a', 'b', 'c', 'd'], {
+      quiet,
+      mayLeave: (peerId) => peerId !== 'c',
+    });
+
+    await wave.finish('a');
+    await wave.finish('b');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(quiet).not.toHaveBeenCalled();
+    expect(wave.outcome()).toBe('pending');
+
+    await wave.finish('c');
+    expect(await wave.settled).toEqual({ rounds: ['round-a', 'round-b', 'round-c'], leftRunning: ['d'] });
+  });
+
+  it('does not start the grace before every peer of the wave was asked', async () => {
+    const wave = controlledWave(['a', 'b'], { concurrency: 1, provenWith: () => true });
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(wave.started).toEqual(['a']);
+    expect(wave.outcome()).toBe('pending');
+
+    await wave.finish('a');
+    expect(wave.started).toEqual(['a', 'b']);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await wave.settled).toEqual({ rounds: ['round-a'], leftRunning: ['b'] });
+  });
+
+  it('starts the grace when its last peer is asked, though no peer has finished', async () => {
+    // The short retry of one peer: what the walk holds already proves the graph.
+    const wave = controlledWave(['a'], { provenWith: () => true });
+
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(await wave.settled).toEqual({ rounds: [], leftRunning: ['a'] });
+  });
+
+  it('asks again when a peer finishes while the agent is being asked', async () => {
+    let answer!: (peerIds: string[]) => void;
+    const quiet = vi.fn()
+      .mockImplementationOnce(() => new Promise<string[]>((resolve) => { answer = resolve; }))
+      .mockImplementation(async (peerIds: readonly string[]) => [...peerIds]);
+    const wave = controlledWave(['a', 'b', 'c', 'd'], { quiet });
+
+    await wave.finish('a');
+    await wave.finish('b');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(quiet).toHaveBeenCalledWith(['c', 'd']);
+
+    await wave.finish('c');
+    answer(['d']);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(quiet).toHaveBeenCalledTimes(2);
+    expect(quiet).toHaveBeenLastCalledWith(['d']);
+    expect(await wave.settled).toEqual({ rounds: ['round-a', 'round-b', 'round-c'], leftRunning: ['d'] });
+  });
+
+  it('fails when a round fails before the wave settled, and not after', async () => {
+    const failing = controlledWave(['a', 'b', 'c']);
+    await failing.fail('a', new Error('the walk broke'));
+    await expect(failing.settled).rejects.toThrow('the walk broke');
+
+    const settledFirst = controlledWave(['a', 'b', 'c']);
+    await settledFirst.finish('a');
+    await settledFirst.finish('b');
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settledFirst.fail('c', new Error('too late to matter'));
+    expect((await settledFirst.settled).leftRunning).toEqual(['c']);
+  });
+
+  it('fails when the proof itself throws', async () => {
+    const wave = controlledWave(['a', 'b', 'c'], {
+      provenWith: () => { throw new Error('no proof today'); },
+    });
+
+    await wave.finish('a');
+
+    await expect(wave.settled).rejects.toThrow('no proof today');
+  });
+
+  it('settles an empty wave at once', async () => {
+    const wave = controlledWave([]);
+
+    expect(await wave.settled).toEqual({ rounds: [], leftRunning: [] });
+    expect(wave.left).toEqual([[]]);
+  });
+});
+
+describe('the peers that delivered rows of a graph, as the host reads them for the walk', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('names the peers the agent accepted rows from since the job started, or within the lookback before it', () => {
+    const agent = {};
+    const deliveries = sharedMemoryPeerDeliveriesFor(agent);
+    deliveries.record('peer-long-ago', 'cg', 5);
+    vi.setSystemTime(Date.now() + SHARED_MEMORY_DELIVERY_LOOKBACK_MS + 60_000);
+    deliveries.record('peer-before-job', 'cg', 5);
+    vi.setSystemTime(Date.now() + 60_000);
+    const jobStartedAtMs = Date.now();
+    deliveries.record('peer-in-job', 'cg', 5);
+    deliveries.record('peer-other-graph', 'cg-other', 5);
+
+    expect(catchupPeersThatDeliveredRows(agent, 'cg', [
+      'peer-long-ago', 'peer-before-job', 'peer-in-job', 'peer-other-graph', 'peer-quiet',
+    ], jobStartedAtMs)).toEqual(['peer-before-job', 'peer-in-job']);
+    // Another agent's deliveries are its own.
+    expect(catchupPeersThatDeliveredRows({}, 'cg', ['peer-in-job'], jobStartedAtMs)).toEqual([]);
+  });
+});
+
+describe('the quiet peers of a graph, as the host reads them for the walk', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('names the peers that left a request of the graph unanswered for the grace and delivered no row of it', () => {
+    const agent = {};
+    const deliveries = sharedMemoryPeerDeliveriesFor(agent);
+    const jobStartedAtMs = Date.now();
+    deliveries.asking('peer-silent', 'cg');
+    deliveries.asking('peer-delivered', 'cg');
+    deliveries.asking('peer-answered', 'cg')();
+    deliveries.asking('peer-other-graph', 'cg-other');
+    vi.setSystemTime(Date.now() + 1_000);
+    deliveries.record('peer-delivered', 'cg', 5);
+    vi.setSystemTime(Date.now() + 7_000);
+    deliveries.asking('peer-just-asked', 'cg');
+    vi.setSystemTime(Date.now() + 2_000);
+    const peers = [
+      'peer-silent', 'peer-delivered', 'peer-answered', 'peer-other-graph', 'peer-just-asked', 'peer-not-asked',
+    ];
+
+    expect(catchupPeersQuietForGrace(agent, 'cg', peers, jobStartedAtMs, 10_000)).toEqual(['peer-silent']);
+    // A grace of 0 still needs a request the peer has not answered.
+    expect(catchupPeersQuietForGrace(agent, 'cg', peers, jobStartedAtMs, 0))
+      .toEqual(['peer-silent', 'peer-just-asked']);
+    // Another agent's requests are its own.
+    expect(catchupPeersQuietForGrace({}, 'cg', ['peer-silent'], jobStartedAtMs, 0)).toEqual([]);
+  });
+});

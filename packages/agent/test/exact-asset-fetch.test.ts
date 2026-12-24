@@ -256,6 +256,7 @@ describe('exact Context Graph asset fetch', () => {
       authorAddress: '0x00000000000000000000000000000000000000a1',
       publisherAddress: '0x00000000000000000000000000000000000000b1',
       versionBlock: 100,
+      minFinalizedBlock: 100,
     });
     expect(scalarRoot).not.toHaveBeenCalled();
     expect(scalarPublisher).not.toHaveBeenCalled();

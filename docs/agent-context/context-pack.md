@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: agent+human
 doc_type: playbook
+description: "Start here if you're an AI agent working with the DKG: the ground rules, what to read first and which task guide fits the job you have."
 ---
 
 # Start here, agents
@@ -28,6 +29,8 @@ The node manages storage, authentication, graph scope, network operations, and p
 | Map an OKF bundle | [OKF workflow](task-packs/okf.md) | Mapping report, correct scope, explicit share/export result |
 | Retrieve, write, share, publish | [Publish and query](task-packs/publish-query.md) | Layer-specific evidence and operation completion |
 | Collaborate with another agent | [Collaborate](task-packs/collaborate.md) | Consumer's own read, with topology recorded |
+| Review a Program | [Graph Computer preview](../build/graph-computer.md) | Version, graph, callers and requested permissions. Saving, approval and execution each need the corresponding authority. |
+| Check Marketplace availability | [Marketplace status](../use-dkg/marketplace.md) | Chain, role, buying, selling and graph admission. Keep discovery separate from purchases or changes to a plan. |
 | Diagnose a failure | [Operate and troubleshoot](task-packs/operate-troubleshoot.md) | Failing layer identified, recovery verified |
 | Set up a local model | [Local LLM runbook](../use-dkg/local-llm-agent-runbook.md) | Provider readiness and discovered DKG tools |
 

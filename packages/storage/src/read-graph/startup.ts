@@ -55,7 +55,9 @@ import {
   clearUnstoredReadGraphMarks, readGraphMarkJournalIds, readGraphMarksAtStart, unstoredReadGraphMarksText, useReadGraphMarkJournal,
 } from './mark-journal.js';
 import { readGraphRecoveryGeneration } from './recovery.js';
+import { endReadGraphFences } from './registry-fences.js';
 import type { ReadGraphBackendRuntime } from './runtime.js';
+import { REGISTRY_CHANGED, logReadGraphs, logReadGraphsMarkedDirty } from './service-log.js';
 import { resumeReadGraphBuildsAtStart } from './build-progress.js';
 import { readGraphLayerOf, type ReadGraphStore } from './read-graph-store.js';
 import { readStoredReadGraphRow } from './rebuild.js';
@@ -91,6 +93,8 @@ const ROWS_PER_MARK = 1_000;
 const LOAD_ATTEMPTS = 3;
 /** Operations per request when rows are replaced; one row's two operations are never split. */
 const OPERATIONS_PER_REQUEST = 256;
+/** Why a start-up marks a read graph its journal names (`./mark-journal.ts`), for the node's log. */
+const UNSTORED_MARK = 'the store did not take an earlier mark of it';
 
 export interface ReadGraphStartOptions {
   readonly dataDir?: string;
@@ -204,10 +208,20 @@ async function loadReadGraphs(
   };
   const marked: string[] = [];
   const replaced = found.damaged.filter((readGraph) => parseReadGraphIri(readGraph) !== undefined);
+  // Why each maintained ready row does not stay ready, for the node's log.
+  const reasons = new Map<string, string[]>();
   for (const row of found.rows) {
     if (maintained(row.readGraph) ? mayKeep(row) && followsRecord(row) : row.state === 'dirty') continue;
     (row.generation < MAX_READ_GRAPH_GENERATION ? marked : replaced).push(row.readGraph);
+    if (row.state !== 'ready' || !maintained(row.readGraph)) continue;
+    const reason = options.dataDir === undefined ? 'this start names no data directory, where marks the store did not take are kept'
+      : journaled.has(row.readGraph) ? UNSTORED_MARK
+        : !isReadGraphRowAccepted(row, versions) ? 'another version of the node built it'
+          : !mayKeep(row) ? 'the working-memory identity it was built under is not on record'
+            : `${REGISTRY_CHANGED} while no process kept it, or is not on record`;
+    reasons.set(reason, [...(reasons.get(reason) ?? []), row.readGraph]);
   }
+  for (const [reason, readGraphs] of reasons) logReadGraphs(`Marked dirty at start, to be rebuilt (${reason})`, readGraphs);
   if (marked.length + replaced.length > 0) {
     if (!target.update) throw new Error('This store cannot mark its read graphs dirty: it has no update()');
     for (let at = 0; at < marked.length; at += ROWS_PER_MARK) {
@@ -331,6 +345,9 @@ async function markJournaledRows(
     await runtime.locks.withLocks([readGraph], async () => {
       const stored = await readStoredReadGraphRow(target, readGraph, options);
       if (stored.row === undefined || stored.row.state === 'dirty') return;
+      // A paused one is dirty in the mirror already, and its registry's next read must not put it back.
+      logReadGraphsMarkedDirty(runtime, [readGraph], UNSTORED_MARK);
+      endReadGraphFences(runtime, [readGraph]);
       const row = runtime.mirror.get(readGraph);
       if (row && row.state !== 'dirty') runtime.mirror.set(nextReadGraphState(row, { kind: 'mark-dirty' })!);
       try {

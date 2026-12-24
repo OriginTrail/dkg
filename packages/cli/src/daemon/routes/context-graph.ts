@@ -1,6 +1,6 @@
 import { handlePublicSnapshotJob } from './public-snapshot-job.js';
 import { handlePublicCheckpointJob } from './public-checkpoint-job.js';
-import { requireContextGraphReadAuthority } from './context-graph-read-authority.js';
+import { hasNodeOperatorReadAccess, requireContextGraphReadAuthority } from './context-graph-read-authority.js';
 import { parseContextGraphListQuery } from './context-graph-list-query.js';
 // daemon/routes/context-graph.ts
 //
@@ -1058,13 +1058,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     try {
       if (!(await requireContextGraphReadAuthority(ctx, contextGraphId))) return;
       const registered = await agent.listSubGraphs(contextGraphId!);
-      // Enumerate named graphs through the graph-set index, then aggregate
-      // exact-IRI query batches. Sub-graph ownership is inferred from the
-      // named-graph path segment after the context-graph id:
-      //   did:dkg:context-graph:<cg>/<subGraph>/assertion/<author>/<name>
-      //   did:dkg:context-graph:<cg>/<subGraph>   (committed sub-graph view)
-      // Unlike the old GRAPH ?g aggregate, this never creates a giant VALUES
-      // allow-list or an unbounded CartesianProductJoinIterator in Oxigraph.
+      // Batch exact names from the graph-set index. Registered subgraphs are
+      // distinct from root chat assertions, which have their own session API.
       const counts = new Map<string, { entityCount: number; tripleCount: number }>();
       try {
         const prefix = `did:dkg:context-graph:${contextGraphId}/`;
@@ -1098,7 +1093,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         entityCount: counts.get(sg.name)?.entityCount ?? 0,
         tripleCount: counts.get(sg.name)?.tripleCount ?? 0,
       }));
-      return jsonResponse(res, 200, { contextGraphId, subGraphs: items });
+      const rootMemory = hasNodeOperatorReadAccess(ctx) && memoryManager?.contextGraphId === contextGraphId
+        ? { view: 'working-memory', sessions: '/api/memory/sessions' }
+        : undefined;
+      return jsonResponse(res, 200, { contextGraphId, subGraphs: items, rootMemory });
     } catch (err: any) {
       if (err.message?.includes("not found") || err.message?.includes("Invalid")) {
         return jsonResponse(res, 400, { error: err.message });
@@ -1294,8 +1292,18 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         // instead of a generic "no curator". Silent error swallowing here
         // hid bugs like protocol-format skew between curator and joiner
         // versions during PR #448 multi-laptop testing.
+        // The CLI and most API clients show only `error`, so a refusal is told
+        // there too. Nothing proves that the peer asked is the curator, and any
+        // peer can answer the two reasons below, so they point at the invite.
+        const { refusal } = result;
         return jsonResponse(res, 502, {
-          error: 'Could not deliver join request to curator. No reachable curator found.',
+          error: refusal === undefined
+            ? 'Could not deliver join request to curator. No reachable curator found.'
+            : `The peer named as the curator did not accept the join request: ${refusal}`
+              + (refusal === 'unknown CG' || refusal === 'not curator'
+                ? '. Check the context graph id and the curator peer id in the invite.'
+                : ''),
+          ...(refusal === undefined ? {} : { refusal }),
           ...(result.errors.length > 0 ? { errors: result.errors } : {}),
         });
       }

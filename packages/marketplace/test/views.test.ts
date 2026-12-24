@@ -331,15 +331,59 @@ describe('accounts and funding', () => {
     expect(third.accounts.map((a) => a.accountId)).toEqual([String(owned.accountId)]);
   });
 
-  it('fails a view whose account list fails before the wait is over, and reads again for the next view', async () => {
+  it('answers with the list read last and the reason when the list fails before the wait is over, and reads again for the next view', async () => {
+    const owned = await mock.createPublishingConvictionAccount(120_000n * TRAC);
     const listBuyerAccounts = chain.listBuyerAccounts.bind(chain);
+    const failing = async () => {
+      chain.listBuyerAccounts = () => Promise.reject(new Error('no backend'));
+      try {
+        return await fundingView(buyer, 1_000);
+      } finally {
+        chain.listBuyerAccounts = listBuyerAccounts;
+      }
+    };
+
+    // No list read yet: the balances are there, and nothing says that the node has no account.
+    const first = await failing();
+    expect(first).toMatchObject({ accounts: [], accountsPending: true, accountsError: 'no backend' });
+    expect(first.buyerWallet.tracTrac).toBe('1000000.0');
+
+    const second = await fundingView(buyer);
+    expect(second.accountsPending).toBe(false);
+    expect(second).not.toHaveProperty('accountsError');
+
+    // The list read last stays.
+    const third = await failing();
+    expect(third).toMatchObject({ accountsPending: true, accountsError: 'no backend' });
+    expect(third.accounts.map((a) => a.accountId)).toEqual([String(owned.accountId)]);
+  });
+
+  it('starts no new list read while the other half of a failed one is still running', async () => {
+    const owned = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    const listBuyerAccounts = chain.listBuyerAccounts.bind(chain);
+    const listNodeAccounts = chain.listPublishingConvictionAccountsForWallets.bind(chain);
+    let owners = 0;
+    let finish = () => {};
     chain.listBuyerAccounts = () => Promise.reject(new Error('no backend'));
+    chain.listPublishingConvictionAccountsForWallets = (wallets) => {
+      owners += 1;
+      return new Promise((resolve) => { finish = () => resolve(listNodeAccounts(wallets)); });
+    };
     try {
-      await expect(fundingView(buyer, 1_000)).rejects.toThrow('no backend');
+      // The failure shows at once, and asking again meanwhile adds no read.
+      for (let view = 0; view < 3; view += 1) {
+        expect(await accountsView(buyer, 1_000)).toEqual({ accounts: [], accountsPending: true, accountsError: 'no backend' });
+      }
+      expect(owners).toBe(1);
     } finally {
       chain.listBuyerAccounts = listBuyerAccounts;
+      chain.listPublishingConvictionAccountsForWallets = listNodeAccounts;
     }
-    expect((await fundingView(buyer)).accountsPending).toBe(false);
+    finish();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const next = await accountsView(buyer);
+    expect(next.accountsPending).toBe(false);
+    expect(next.accounts.map((a) => a.accountId)).toEqual([String(owned.accountId)]);
   });
 
   it('tells the next view that a list read failed after the views stopped waiting, until a read succeeds', async () => {

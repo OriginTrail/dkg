@@ -16,6 +16,7 @@ import type { OperationContext } from '@origintrail-official/dkg-core';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import {
   emptySharedMemorySyncResult,
+  recordInterruptedAnswerPhase, recordMetadataContinuationYield,
   recordSharedMemoryPhaseFailure,
   selectSwmSnapshotCoverage,
   type SharedMemoryPhaseFailureCause,
@@ -554,13 +555,12 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
       if (metadataOutcome.continuationYielded) {
         // Retain first, checkpoint second. A non-zero cursor is safe only while
         // the exact prefix it skips remains available to the same invocation.
-        summary.bytesReceived += wsMetaResult.bytesReceived;
-        summary.replayPhaseBytesReceived += wsMetaResult.bytesReceived;
-        summary.metadataContinuationYields += 1;
+        recordMetadataContinuationYield(summary, wsMetaResult);
         recordPhaseOutcome(wsMetaResult);
         break;
       }
       if (wsMetaResult.timedOut && shouldStopAfterBackoffWorthyFailure(pid, 'meta timeout')) {
+        recordInterruptedAnswerPhase(summary, wsMetaResult);
         recordPhaseOutcome(wsMetaResult, { updateCheckpoint: false });
         break;
       }
@@ -1764,7 +1764,7 @@ export async function syncPublicSnapshotsInScope(params: {
       }
 
       const snapshotOptions: SyncPageFetchOptions = {
-        snapshotRef: snapshot.ref,
+        snapshotRef: snapshot.ref, maxAcceptedQuads: snapshot.count, // more rows can only fail the count check below
         workAdmission,
         ...(executionBoundary.signal === undefined ? {} : { signal: executionBoundary.signal }),
       };

@@ -96,33 +96,37 @@ describe('node-wide status routes require node-admin scope', () => {
   });
 
   it('POST /api/shutdown: agent token → 403 and the node keeps running', async () => {
-    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const requestShutdown = vi.fn();
     vi.useFakeTimers();
 
-    const res = await callRoute(handleStatusRoutes, 'POST', '/api/shutdown', AGENT);
+    const res = await callRoute(handleStatusRoutes, 'POST', '/api/shutdown', AGENT, { overrides: { requestShutdown } });
     vi.advanceTimersByTime(1_000);
 
     expect(res.status).toBe(403);
     expect(res.body.error).toMatch(/requires a node-level admin token/);
-    expect(kill).not.toHaveBeenCalled();
+    expect(requestShutdown).not.toHaveBeenCalled();
   });
 
   it.each([
     ['node-operator token', OPERATOR],
     ['auth disabled', AUTH_DISABLED],
-  ])('POST /api/shutdown: %s → 200 and SIGTERM', async (_label, authentication) => {
+  ])('POST /api/shutdown: %s → 200, then the daemon\'s own shutdown and no signal', async (_label, authentication) => {
+    // A signal the process sends itself ends it at once on Windows, before any shutdown code runs.
     const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const requestShutdown = vi.fn();
     vi.useFakeTimers();
 
-    const res = await callRoute(handleStatusRoutes, 'POST', '/api/shutdown', authentication);
+    const res = await callRoute(handleStatusRoutes, 'POST', '/api/shutdown', authentication, { overrides: { requestShutdown } });
+    expect(res).toEqual({ status: 200, body: { ok: true } });
+    expect(requestShutdown).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1_000);
 
-    expect(res).toEqual({ status: 200, body: { ok: true } });
-    expect(kill).toHaveBeenCalledWith(process.pid, 'SIGTERM');
+    expect(requestShutdown).toHaveBeenCalledTimes(1);
+    expect(kill).not.toHaveBeenCalled();
   });
 
   it('is enforced through the top-level dispatcher', async () => {
-    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const requestShutdown = vi.fn();
     vi.useFakeTimers();
     const res = fakeRes();
 
@@ -131,11 +135,12 @@ describe('node-wide status routes require node-admin scope', () => {
       res,
       agent: { resolveAgentAddress: () => '0x00000000000000000000000000000000000000a1' },
       authentication: AGENT,
+      requestShutdown,
     } as unknown as HandleRequestInput);
     vi.advanceTimersByTime(1_000);
 
     expect(res.statusCode).toBe(403);
-    expect(kill).not.toHaveBeenCalled();
+    expect(requestShutdown).not.toHaveBeenCalled();
   });
 
   it('POST /api/identity/ensure: agent token → 403 without touching the chain', async () => {

@@ -113,10 +113,21 @@ describe('Context Graph IA and Overview', () => {
         const cg = { id: 'public-readable', name: 'Readable graph', callerInvolved: false, ...state };
         expect(belongsInMyProjectsSidebar(cg, null)).toBe(false);
         expect(belongsInPublicSidebar(cg, null)).toBe(true);
-        expect(classifyPublicEntry(cg)).toBe(state.subscribed || state.synced ? 'project' : 'catalogue');
+        expect(classifyPublicEntry(cg)).toBe(state.subscribed ? 'project' : 'catalogue');
       }
     } finally { await act(async () => root.unmount()); }
   });
+
+  it.each([[true, 'No project profile found. Select a memory layer below'], [false, null]])(
+    'with noProfile %j, the card says %j', async (noProfile, expected) => {
+      const { container, root } = await render(React.createElement(ProjectOverviewCard, {
+        cg: { id: 'raw', name: 'Raw graph' }, memory: baseMemory, participants: [], noProfile,
+      }));
+      const note = container.querySelector('.v10-po [role="status"]')?.textContent ?? null;
+      if (expected) expect(note).toContain(expected);
+      else expect(note).toBeNull();
+      await act(async () => root.unmount());
+    });
 
   beforeEach(() => {
     document.body.innerHTML = '';

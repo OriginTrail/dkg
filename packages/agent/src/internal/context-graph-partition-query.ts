@@ -85,7 +85,7 @@ export class ContextGraphPartitionQueryMethods extends DKGAgentBase {
         const shared = await this.resolveSharedMemoryReadAdmission(contextGraphId, {
           callerAgentAddress: options.callerAgentAddress, readAuthority: authority, signal: options.signal,
         });
-        this.assertSharedMemoryQueryReadinessV1(contextGraphId, shared, authority, options.callerAgentAddress);
+        // Shared memory that is still loading is left out: an error would also take away the verified counts.
         if (shared.outcome === 'unavailable' && !sharedMemoryAdmissionFailsClosed(shared)) throw sharedMemoryAdmissionError(contextGraphId, shared);
         if (shared.outcome !== 'allowed') return [];
       }

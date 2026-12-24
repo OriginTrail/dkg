@@ -44,33 +44,24 @@ export type PcaOwnerUnknownCause = 'no-snapshot' | 'wallets-unreadable' | 'walle
  * the owner-access model. `'ready'` classifies the owner normally; `'loading'` / `'unreadable'`
  * ⇒ `unknown` (cause `wallets-loading` / `wallets-unreadable`).
  */
-export type PcaPrimaryWalletState = 'loading' | 'unreadable' | 'ready';
+export type PcaPrimaryWalletRead =
+  | { state: 'loading' }
+  | { state: 'unreadable' }
+  | { state: 'ready'; primaryWallet?: string | null };
 
-/**
- * Map a `useFetch(fetchWalletsBalances)` `{ data, error }` pair to a `PcaPrimaryWalletState` — the
- * SINGLE source the modal + detail view derive it from: data ⇒ `'ready'`; error-without-data ⇒
- * `'unreadable'`; neither ⇒ `'loading'`.
- */
-export function resolvePrimaryWalletState(data: unknown, error: unknown): PcaPrimaryWalletState {
-  return data ? 'ready' : error ? 'unreadable' : 'loading';
+/** A successful read, even of an empty wallet list, takes precedence over a stale error. */
+export function resolvePrimaryWalletState(
+  data: { wallets?: readonly string[] } | null | undefined, error: unknown,
+): PcaPrimaryWalletRead {
+  if (data) return { state: 'ready', primaryWallet: data.wallets?.[0] };
+  return { state: error ? 'unreadable' : 'loading' };
 }
 
 export interface PcaOwnerAccessInput {
-  /** The on-chain PCA owner. Absent/empty ⇒ `unknown` (`no-snapshot`). */
   owner?: string | null;
-  /** This node's primary operational wallet (`wallets[0]`) — the daemon signer. */
-  primaryWallet?: string | null;
-  /** The currently connected browser wallet, or null. */
+  walletRead: PcaPrimaryWalletRead;
   connectedWallet?: string | null;
-  /** The connected wallet is on a chain other than the node's PCA network (raw fact). */
   walletWrongNetwork?: boolean;
-  /**
-   * The load state of this node's wallet list (`wallets[0]` = the daemon signer). `'loading'`
-   * ⇒ `unknown` (`wallets-loading`); `'unreadable'` ⇒ `unknown` (`wallets-unreadable`); `'ready'`
-   * (the default when omitted) ⇒ classify the owner normally. Split out of the former
-   * `walletsUnknown` boolean so a daemon PCA shows loading (not read-only) during the fetch.
-   */
-  primaryWalletState?: PcaPrimaryWalletState;
 }
 
 /**
@@ -112,14 +103,12 @@ export function ownerModeWritesEnabled(mode: PcaOwnerMode, wrongNetwork: boolean
  * call-time by the wallet submitter, inv-16), and the resolving submitter refuses read-only /
  * daemon-confirms instantly once the re-fetched owner turns out not to be the connected wallet.
  */
-export function mayTargetWritePromptWallet(
-  access: Pick<PcaOwnerAccess, 'mode' | 'writesEnabled'>,
-  owner: string | null | undefined,
-  connectedWallet: string | null | undefined,
-): boolean {
-  if (access.mode === 'wallet' && access.writesEnabled) return true;
-  if (access.mode === 'unknown') return !!connectedWallet && (!owner || eqAddress(owner, connectedWallet));
-  return false;
+export function resolveOwnerWritePlan(input: PcaOwnerAccessInput) {
+  const access = resolvePcaOwnerAccess(input);
+  const { owner, connectedWallet } = input;
+  const mayPromptWallet = (access.mode === 'wallet' && access.writesEnabled)
+    || (access.mode === 'unknown' && !!connectedWallet && (!owner || eqAddress(owner, connectedWallet)));
+  return { access, mayPromptWallet };
 }
 
 /**
@@ -130,20 +119,19 @@ export function mayTargetWritePromptWallet(
 export function resolvePcaOwnerAccess(input: PcaOwnerAccessInput): PcaOwnerAccess {
   const {
     owner,
-    primaryWallet,
+    walletRead,
     connectedWallet,
     walletWrongNetwork = false,
-    primaryWalletState = 'ready',
   } = input;
 
   // Unknown carve-outs (OUTSIDE inv-17 precedence), causes kept distinct. The wallet-list load
   // state is checked FIRST to mirror the detail view, which gates on "couldn't read / still
   // reading this node's wallets" before it ever classifies the owner. `'loading'` is split from
   // `'unreadable'` so a daemon PCA shows loading (not read-only) while the balances fetch runs.
-  if (primaryWalletState === 'loading') {
+  if (walletRead.state === 'loading') {
     return { mode: 'unknown', wrongNetwork: walletWrongNetwork, writesEnabled: false, ownerUnknownCause: 'wallets-loading' };
   }
-  if (primaryWalletState === 'unreadable') {
+  if (walletRead.state === 'unreadable') {
     return { mode: 'unknown', wrongNetwork: walletWrongNetwork, writesEnabled: false, ownerUnknownCause: 'wallets-unreadable' };
   }
   if (!owner) {
@@ -153,6 +141,7 @@ export function resolvePcaOwnerAccess(input: PcaOwnerAccessInput): PcaOwnerAcces
   // inv-17 precedence — byte-for-byte from detailOwnerMode / the async classifier
   // (`if (eq(owner, primaryWallet)) 'daemon'; if (connectedWallet && eq(owner, connectedWallet) &&
   // !eq(owner, primaryWallet)) 'wallet'; else 'external'`). Daemon-first + the redundant guard.
+  const { primaryWallet } = walletRead;
   let mode: PcaOwnerMode;
   if (eqAddress(owner, primaryWallet)) {
     mode = 'daemon';
