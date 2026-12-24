@@ -100,6 +100,7 @@ export {
 export {
   SWM_SENDER_KEY_CHAIN_KEY_BYTES,
   SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT,
+  SWM_SENDER_KEY_MESSAGE_GAP_LIMIT,
   generateSwmSenderChainKey,
   generateSwmSenderEpochId,
   computeSwmSenderKeyMembershipHash,
