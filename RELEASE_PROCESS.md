@@ -472,15 +472,22 @@ After the `mainnet` dist-tag moves, update at least one mainnet node, execute th
 
 ### 6e) Update the MCP Registry listing
 
-`@origintrail-official/dkg-mcp` is listed in the official MCP Registry as `io.github.OriginTrail/dkg` from the root `server.json`. Glama and PulseMCP read the listing from there. After a release is on npm and promoted, run the **Publish to MCP Registry** workflow from `main` and enter the released `@origintrail-official/dkg-mcp` version, for example `10.2.3`:
+`@origintrail-official/dkg-mcp` is listed in the official MCP Registry as `io.github.OriginTrail/dkg` from the root `server.json`. Glama and PulseMCP read the listing from there. After a release is on npm and promoted to the `latest` dist-tag, run the **Publish to MCP Registry** workflow from `main` and enter the released `@origintrail-official/dkg-mcp` version, for example `10.2.3`:
 
 ```bash
 gh workflow run publish-mcp-registry.yml --repo OriginTrail/dkg --ref main -f version=X.Y.Z
-gh run watch --repo OriginTrail/dkg
-curl -s "https://registry.modelcontextprotocol.io/v0/servers?search=io.github.OriginTrail/dkg"
+# The run takes a few seconds to appear. Check that this is the one you started.
+gh run list --repo OriginTrail/dkg --workflow publish-mcp-registry.yml --event workflow_dispatch --limit 3
 ```
 
-The run writes that version into both version fields of `server.json`, so the file in the repository needs no edit per release. It waits for the exact version on npm, checks that `npx` starts the server from it with no DKG node, validates the listing and publishes, signing in with GitHub Actions OIDC. Only exact versions are accepted, not dist-tags. The first listing needs a release that includes the `dkg-mcp` symlink entrypoint fix: 10.2.2 and earlier exit without starting when launched through `npx` on Linux and macOS.
+With that run's ID, wait for it and then look up the exact version. The lookup runs only if the run succeeded, and fails if that version isn't listed, even when an older one is:
+
+```bash
+gh run watch RUN_ID --repo OriginTrail/dkg --exit-status \
+  && curl -fsS "https://registry.modelcontextprotocol.io/v0/servers/io.github.OriginTrail%2Fdkg/versions/X.Y.Z"
+```
+
+The run writes that version into every version field of the listing (`packages/mcp-dkg/scripts/mcp-registry/render.mjs`), so `server.json` in the repository needs no edit per release. Only exact versions are accepted, not dist-tags. A run started from any other branch than `main` fails without publishing. The `validate` job renders the listing once, validates it and saves it as an artifact. The `smoke` job checks that the version is on npm `latest` (a canary-only version stops here), waits for it on npm and checks that `npx` starts the package the listing names, with no DKG node, using the MCP SDK client. It has no OIDC permission. The `publish` job then signs in with GitHub Actions OIDC, checks npm `latest` again and makes one attempt to publish that exact file. If the registry can't see the npm version yet, rerun the job. It installs nothing and runs no npm code. A rerun for a version that is already listed with the same content succeeds. The listing artifact is kept 30 days, so a failed `publish` job can be rerun on its own within that time. After that, run the workflow again. The first listing needs a release that includes the `dkg-mcp` entrypoint fix: 10.2.2 and earlier exit without starting when launched through `npx` on Linux and macOS.
 
 ## 7) Node update policy
 

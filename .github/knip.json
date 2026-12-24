@@ -85,7 +85,8 @@
     },
     "packages/mcp-dkg": {
       "entry": [
-        "scripts/smoke-*.mjs"
+        "scripts/smoke-*.mjs",
+        "scripts/mcp-registry/{render,smoke,smoke-rehearsal,receive-check,promotion,publisher-check}.mjs"
       ]
     }
   }
