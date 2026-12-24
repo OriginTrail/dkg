@@ -15,6 +15,7 @@ import {
   MockChainAdapter,
   SERVICE_CLASS_INFERENCE,
   SERVICE_CLASS_QUERY,
+  hashServiceRequest,
   marketplaceChainOf,
   signServiceRequest,
   type MarketplaceChainAdapter,
@@ -472,6 +473,42 @@ describe('a call served', () => {
     const answers = await Promise.all([seller.serve(wire(one), 'buyer-peer'), seller.serve(wire(two, SESSION_TWO), 'buyer-two')]);
     expect(answers.map(codeOf)).toEqual(['ok', 'ok']);
     expect(starts[1]! - starts[0]!).toBeGreaterThanOrEqual(140);
+  });
+
+  it("runs as many of one subscription's calls at once as it quotes, which leaves a place for another's, and the rest in their turn", async () => {
+    const seller = await ready({ call: { capacity: 4 } });
+    expect((await seller.quote({ services: [CALL] })).offers).toMatchObject([{ capacity: 4, parallelCalls: 3 }]);
+    const mine = await fund();
+    const requests = await Promise.all([0n, 1n, 2n, 3n].map((nonce) => requestFor(mine, { nonce })));
+    const another = await requestFor(await fund(BUYER_TWO, SESSION_TWO));
+    const digests = [...requests, another].map((request) => hashServiceRequest(domain, request));
+    /** The runs at the backend, by the request each is for, until the test ends them. */
+    const running = new Map<string, () => void>();
+    let held = true;
+    const run = backend.run.bind(backend);
+    vi.spyOn(backend, 'run').mockImplementation(async (...args) => {
+      const { requestDigest } = args[3];
+      if (held) await new Promise<void>((resolve) => { running.set(requestDigest, resolve); });
+      running.delete(requestDigest);
+      return run(...args);
+    });
+    const { places } = (seller as unknown as { serving: { places: { waiting: number } } }).serving;
+    /** These calls run, of the four and the other one, and so many wait for a place of their subscription's. */
+    const at = (calls: number[], waiting: number) => vi.waitFor(() =>
+      expect([digests.flatMap((digest, i) => (running.has(digest) ? [i] : [])), places.waiting]).toEqual([calls, waiting]), { timeout: 10_000 });
+    const answers = requests.map((request) => seller.serve(wire(request), 'buyer-peer'));
+    try {
+      await at([0, 1, 2], 1);
+      // The fourth place is free all the same: another subscription's call takes it, and this one's goes on waiting.
+      answers.push(seller.serve(wire(another, SESSION_TWO), 'buyer-two'));
+      await at([0, 1, 2, 4], 1);
+      running.get(digests[1]!)!();
+      await at([0, 2, 3, 4], 0);
+    } finally {
+      held = false;
+      for (const end of running.values()) end();
+    }
+    expect((await Promise.all(answers)).map(codeOf)).toEqual(Array(5).fill('ok'));
   });
 
   it('refuses a call whose checks left too little of its time for its run, though the service is free, and runs nothing', async () => {
