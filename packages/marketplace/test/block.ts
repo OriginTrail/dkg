@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { MarketplaceChainAdapter, SettlementView } from '@origintrail-official/dkg-chain';
+import type { MarketplaceChainAdapter, SettlementSource, SettlementView } from '@origintrail-official/dkg-chain';
 
 /**
  * The mock chain as an endpoint reads it by a block's hash: what it says of a subscription at the block that is the
@@ -31,7 +31,7 @@ export const WAYS = ['by hash', 'by number', 'live'] as const;
 export type Way = (typeof WAYS)[number];
 
 /** Have a chain's balances read in one way alone, each read of what `view` answers for it. */
-export function readOnly(chain: MarketplaceChainAdapter, way: Way, view: () => Promise<SettlementView>): void {
+export function readOnly(chain: SettlementSource, way: Way, view: () => Promise<SettlementView>): void {
   Object.assign(chain, {
     settlementSnapshot: way === 'live' ? undefined : async (reference = 'hash') => {
       if (way !== `by ${reference}`) throw new Error('no endpoint takes this reference');

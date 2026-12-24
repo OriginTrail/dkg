@@ -6,7 +6,7 @@ import { makeClient } from './rpc-failover-test-helpers.js';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import { ChainRpcTransportError } from '../src/chain-rpc-transport-error.js';
 import { liveSettlementBalances, readAtSettlement, settlementReader } from '../src/marketplace-settlement-reader.js';
-import { SettlementChanged, type MarketplaceChainAdapter, type SettlementRead, type SettlementView } from '../src/marketplace.js';
+import { SettlementChanged, type SettlementRead, type SettlementSource, type SettlementView } from '../src/marketplace.js';
 
 it.each(['hash', 'number'] as const)('rejects a fork change with a %s reader', async mode => {
   const addrs = ['11', '22', '33'].map(hex => '0x' + hex.repeat(20));
@@ -183,7 +183,7 @@ describe('an endpoint that has the block, and fails a call there', () => {
     ['all have it', [tip, tip]], ['the last has it', [null, tip]], ['the first has it', [tip, null]],
   ] as const)('has the call read live once no other can read there either, as that says nothing of a change, where %s', async (_what, headers) => {
     const adapter = adapterOver(hubAddress, ...headers.map((header) => endpoint(header, lacksState)));
-    expect(await readAtSettlement(adapter as unknown as MarketplaceChainAdapter, async ({ evidence, reader }) => [evidence, await reader.budgetLeft(id, 0)]))
+    expect(await readAtSettlement(adapter, async ({ evidence, reader }) => [evidence, await reader.budgetLeft(id, 0)]))
       .toEqual(['live', 120n]);
   });
 
@@ -292,7 +292,7 @@ describe('a block that one endpoint replaced while another still has it', () => 
   function look(refusal: Error, meanwhile: (...endpoints: Array<ReturnType<typeof endpoint>>) => void = () => {}, words = [0n]) {
     const [first, second] = [endpoint(refusals.geth, BEFORE, TOPPED_UP), endpoint(refusal, BEFORE, REPLACING)];
     const seen: string[] = [];
-    const answer = readAtSettlement(adapterOver(hubAddress, first, second) as unknown as MarketplaceChainAdapter, async ({ evidence, reader }) => {
+    const answer = readAtSettlement(adapterOver(hubAddress, first, second), async ({ evidence, reader }) => {
       seen.push(evidence);
       const left = await reader.budgetLeft(id, 0);
       if (evidence !== 'anchored' || !('nonceWord' in reader)) return left;
@@ -333,7 +333,7 @@ describe('a block that one endpoint replaced while another still has it', () => 
     const [first, second] = [endpoint(refusals.geth, BEFORE, TOPPED_UP), endpoint(refusals.geth, BEFORE, REPLACING)];
     first.send.mockRejectedValueOnce(reset);
     const observe = vi.fn();
-    await expect(readAtSettlement(adapterOver(hubAddress, first, second) as unknown as MarketplaceChainAdapter, observe)).rejects.toThrow(SettlementChanged);
+    await expect(readAtSettlement(adapterOver(hubAddress, first, second), observe)).rejects.toThrow(SettlementChanged);
     expect(observe).not.toHaveBeenCalled();
   });
 
@@ -358,7 +358,7 @@ const viewOf = (over: Partial<SettlementView> = {}): SettlementView => ({
 function chainWith(byHash: () => Promise<SettlementView>, byNumber = async () => viewOf({ budgetLeft: async () => 110n }), balances = true) {
   const settlementSnapshot = vi.fn((reference?: 'hash' | 'number') => (reference === 'number' ? byNumber() : byHash()));
   const live = { budgetLeft: vi.fn(async () => 100n), budgetUsed: async () => 50n };
-  const chain = { settlementSnapshot, ...live, ...(balances ? { settlementBalances: async () => live } : {}) } as unknown as MarketplaceChainAdapter;
+  const chain: SettlementSource = { settlementSnapshot, ...live, ...(balances ? { settlementBalances: async () => live } : {}) };
   const seen: string[] = [];
   const observe = async ({ evidence, reader }: SettlementRead) => {
     seen.push(evidence);

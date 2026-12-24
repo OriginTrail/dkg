@@ -89,6 +89,37 @@ export interface FoundLanded extends Pick<LandedAt, 'anchor' | 'calls'> {
   readonly before: LandedAt | undefined;
 }
 
+/** A call on a budget: what it counts at, and whether the node saw it land by then (`released`). */
+export interface BudgetCharge {
+  readonly call: HeldReceipt;
+  readonly value: bigint;
+  readonly released: boolean;
+}
+
+/** A budget's calls as the book had them at one moment. */
+export interface BudgetView {
+  readonly charges: readonly BudgetCharge[];
+  /** What all of them count at. */
+  readonly total: bigint;
+  /**
+   * What the budget's calls may cost now over `total`: those added since, and those settled since at what they cost.
+   * A call of `paid` changes nothing of it by settling: the balance read has it at what it cost.
+   */
+  since(paid: readonly HeldReceipt[]): bigint;
+}
+
+/** Some budgets' calls at one moment, for a read of the chain that begins then. */
+export interface BudgetSnapshot {
+  /** One for each budget asked for, in that order. */
+  readonly views: readonly BudgetView[];
+  /** Whether no call of these budgets was added, settled or seen to land since. */
+  current(): boolean;
+  /** What earlier reads of the same budgets found landed. */
+  readonly landed: LandedAt | undefined;
+  /** Keep what a read found landed, unless the same is kept for its block or a later one, or the epoch was made final. */
+  keepLanded(found: FoundLanded): void;
+}
+
 /**
  * Landed calls are kept at three blocks: the latest, one before it, and one at least this many blocks back, once there
  * is one. That is further back than an endpoint lags, or a fork usually undoes.
@@ -135,15 +166,11 @@ export class CallBook {
     return this.budgets.get(budget) ?? EMPTY_EXPOSURE;
   }
 
-  snapshot(epoch: number, budgets: string[]) {
+  snapshot(epoch: number, budgets: string[]): BudgetSnapshot {
     const captured = budgets.map(key => this.account(key));
     const read = budgets.join();
     const views = captured.map(({ total, calls }, i) => ({
       total,
-      /**
-       * What the budget's calls may cost now over `total`: those added since, and those settled since at what they cost.
-       * A call of `paid` changes nothing of it by settling: the balance read has it at what it cost.
-       */
       since: (paid: readonly HeldReceipt[]) => {
         const now = this.account(budgets[i]!);
         return paid.reduce((sum, call) => sum + exposureOf(call) - exposureOf(now.calls.get(call.callId) ?? call), now.total - total);
@@ -155,8 +182,7 @@ export class CallBook {
       views,
       current: () => budgets.every((key, i) => captured[i] === this.account(key)),
       landed: this.landedAt.get(read),
-      /** Keep what a read found landed, unless the same is kept for its block or a later one, or the epoch was made final. */
-      keepLanded: ({ anchor, calls, before }: FoundLanded) => {
+      keepLanded: ({ anchor, calls, before }) => {
         const kept = this.landedAt.get(read);
         if (!this.byEpoch.has(epoch) || (kept && kept.anchor.number >= anchor.number)) return;
         // The one kept last takes the second place once the one there is far enough back to be the third.

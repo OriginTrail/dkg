@@ -503,6 +503,9 @@ export interface MarketplaceChainAdapter extends MarketplaceChain {
   getRequiredPublishTokenAmount: AdapterMethod<'getRequiredPublishTokenAmount'>;
 }
 
+/** What `readAtSettlement` reads: the settlement at one block where the chain can, and its balances live. */
+export type SettlementSource = Pick<MarketplaceChainAdapter, 'settlementSnapshot' | 'settlementBalances' | 'budgetLeft' | 'budgetUsed'>;
+
 /** The marketplace's one member of `ChainAdapter`. */
 export interface MarketplaceCapability {
   /** The marketplace, all of it; absent on an adapter without one (no chain). */

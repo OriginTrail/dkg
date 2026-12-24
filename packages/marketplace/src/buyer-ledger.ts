@@ -327,7 +327,7 @@ export class BuyerLedger {
     return this.calls.keyHeldBefore(epoch);
   }
 
-  /** What a budget's calls not seen landed may still cost; `budget` is its subscription id and index. */
+  /** The calls on these budgets as they are now, each by its subscription id and index. */
   budgetSnapshot(epoch: number, budgets: string[]) {
     return this.calls.snapshot(epoch, budgets);
   }

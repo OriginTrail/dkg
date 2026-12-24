@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  SettlementChanged, readAtSettlement, type SettlementRead, type SettlementView, type MarketplaceChainAdapter,
+  SettlementChanged, readAtSettlement, type SettlementRead, type SettlementSource, type SettlementView, type MarketplaceChainAdapter,
 } from '@origintrail-official/dkg-chain';
 import type { BuyerLedger } from './buyer-ledger.js';
-import { budgetOf, isKept, type FoundLanded, type HeldReceipt, type LandedAt } from './gateway-book.js';
+import { budgetOf, isKept, type BudgetCharge as Charge, type BudgetView, type FoundLanded, type HeldReceipt, type LandedAt } from './gateway-book.js';
 import { WORDS_AT_ONCE, usedCalls, wordOf } from './nonce-words.js';
 
+/** What balances are read from: a budget's value too, as it may have been topped up. */
+export type BalanceSource = SettlementSource & Pick<MarketplaceChainAdapter, 'getBudgets'>;
+/** What calls that landed are looked up on. */
+type NonceSource = Pick<MarketplaceChainAdapter, 'nonceWord'>;
+/** The ledger's calls not seen landed, for a look at which of them did. */
+type Unlanded = Pick<BuyerLedger, 'unlandedOf' | 'landed'>;
+
 /** Look which of an epoch's calls landed by now, or of those on one budget, by its key: they leave what its calls may still cost. */
-export async function lookForLanded(chain: MarketplaceChainAdapter, ledger: BuyerLedger, epoch: number, budget?: string): Promise<void> {
+export async function lookForLanded(chain: NonceSource, ledger: Unlanded, epoch: number, budget?: string): Promise<void> {
   const open = ledger.unlandedOf(epoch).filter(r => budget === undefined || budgetOf(r) === budget);
   const used = await usedCalls(chain, open);
   for (const r of open) if (used.has(r.callId)) ledger.landed(r);
@@ -27,9 +34,7 @@ async function foundBefore(reader: SettlementView, latest: LandedAt | undefined)
 }
 
 type Budget = { index: number; value: bigint };
-type LedgerSnapshot = ReturnType<BuyerLedger['budgetSnapshot']>;
-type Observation = Budget & { view: LedgerSnapshot['views'][number] };
-type Charge = Observation['view']['charges'][number];
+type Observation = Budget & { view: BudgetView };
 /** What a budget used of what it was funded with, as read. `problem`: what kept the read from telling all that is left. */
 type Reading = Observation & { used: bigint; funded: bigint; problem?: unknown };
 /**
@@ -79,7 +84,7 @@ function balanceOf({ used, ...item }: Reading, isIn: (charge: Charge) => boolean
  * read at once. A read then asks for no more words of landed calls than that, however many landed before.
  */
 async function readBalances(
-  chain: MarketplaceChainAdapter, id: string, items: readonly Observation[], latest: LandedAt | undefined,
+  chain: BalanceSource, id: string, items: readonly Observation[], latest: LandedAt | undefined,
 ): Promise<{ balances: Balance[]; landed?: FoundLanded }> {
   return readAtSettlement(chain, async ({ reader, evidence }: SettlementRead) => {
     if (evidence === 'live') {
@@ -164,7 +169,7 @@ const READS = 3;
  * be used.
  */
 export async function availableAtSettlement(
-  chain: MarketplaceChainAdapter, ledger: BuyerLedger, epoch: number, id: string,
+  chain: BalanceSource, ledger: Pick<BuyerLedger, 'budgetSnapshot'>, epoch: number, id: string,
   budgets: readonly Budget[], enough: (read: BudgetAtSettlement[]) => boolean = () => false,
   known: readonly Known[] = budgets.map(({ value }) => new Known(value)),
 ): Promise<BudgetAtSettlement[]> {
@@ -196,7 +201,7 @@ export async function availableAtSettlement(
  * A look that fails is the read's `problem`. What is `known` of the budget counts in every read, and each adds to it.
  */
 export async function availableForCall(
-  chain: MarketplaceChainAdapter, ledger: BuyerLedger, epoch: number, id: string,
+  chain: BalanceSource & NonceSource, ledger: Pick<BuyerLedger, 'budgetSnapshot'> & Unlanded, epoch: number, id: string,
   budget: Budget, enough: (read: BudgetAtSettlement) => boolean, known: Known,
 ): Promise<BudgetAtSettlement> {
   for (let looks = 0; ; looks++) {

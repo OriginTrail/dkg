@@ -11,9 +11,8 @@
  *   - once its endpoints are at the latest block, and nothing goes on beside the read, it finds what is left exactly, or
  *     says that the chain did not answer.
  */
-import type { MarketplaceChainAdapter, SettlementView } from '@origintrail-official/dkg-chain';
+import type { SettlementView } from '@origintrail-official/dkg-chain';
 import { expect, it } from 'vitest';
-import type { BuyerLedger } from '../src/buyer-ledger.js';
 import { CallBook, SOFT_CEILING_PERCENT, type HeldReceipt } from '../src/gateway-book.js';
 import { Known, availableForCall } from '../src/gateway-settlement.js';
 import { WAYS, readOnly, type Way } from './block.js';
@@ -118,11 +117,14 @@ function world(way: Way, seed: number) {
       const { value } = some();
       const known = new Known(value);
       seen = 0n;
-      const chain = { ...view(index), getBudgets: async () => [some(), some()] } as unknown as MarketplaceChainAdapter;
+      const chain = {
+        ...view(index),
+        getBudgets: async () => [some(), some()].map((block) => ({ serviceId: 'service', serviceClass: 1, value: block.value, maxPricePerUnit: 100n })),
+      };
       readOnly(chain, way, async () => view(index, way === 'live' ? undefined : some()));
       const ledger = { budgetSnapshot: book.snapshot.bind(book), unlandedOf: book.unlandedOf.bind(book), landed: book.landed.bind(book) };
       return async () => ({
-        ...await availableForCall(chain, ledger as unknown as BuyerLedger, 1, 'sub', { index, value }, ({ available }) => available >= value - BigInt(less), known),
+        ...await availableForCall(chain, ledger, 1, 'sub', { index, value }, ({ available }) => available >= value - BigInt(less), known),
         value,
       });
     },

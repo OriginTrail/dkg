@@ -5,7 +5,7 @@ import { isChainRpcTransportError } from './chain-rpc-transport-error.js';
 import { isRetryableRpcError } from './evm-adapter-rpc.js';
 import { collectEvmErrorText, isEvmBlockUnavailableError } from './evm-error-text.js';
 import {
-  SettlementChanged, type MarketplaceChainAdapter, type SettlementBlock, type SettlementRead, type SettlementReference, type SettlementView,
+  SettlementChanged, type SettlementBlock, type SettlementRead, type SettlementReference, type SettlementSource, type SettlementView,
 } from './marketplace.js';
 
 type Read = <T>(label: string, work: (provider: JsonRpcProvider) => Promise<T>, opts?: import('./rpc-failover-client.js').ReadOpts) => Promise<T>;
@@ -212,7 +212,7 @@ async function openView(open: () => Promise<SettlementView>): Promise<{ reader: 
  * Only the reader's failures select another read: a reference it cannot read at,
  * an anchor that changed, or a transport failure. An observer's own error ends the
  * read. Only unavailable snapshot support can downgrade to a live observation. */
-export async function readAtSettlement<T>(chain: MarketplaceChainAdapter,
+export async function readAtSettlement<T>(chain: SettlementSource,
   observe: (read: SettlementRead) => Promise<T>): Promise<T> {
   let failure: unknown;
   if (chain.settlementSnapshot) {

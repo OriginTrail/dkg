@@ -1,7 +1,6 @@
-import { SettlementChanged, type MarketplaceChainAdapter, type SettlementView } from '@origintrail-official/dkg-chain';
+import { SettlementChanged, type SettlementView } from '@origintrail-official/dkg-chain';
 import { describe, expect, it, vi } from 'vitest';
-import type { BuyerLedger } from '../src/buyer-ledger.js';
-import { availableAtSettlement } from '../src/gateway-settlement.js';
+import { availableAtSettlement, type BalanceSource } from '../src/gateway-settlement.js';
 import { CallBook, type HeldReceipt } from '../src/gateway-book.js';
 
 const receipts = [0, 1, 256, 512, 768, 1024].map(nonce => ({
@@ -79,13 +78,15 @@ describe('calls found landed before', () => {
     /** What a budget has left by a read of these views, one for each time it opens one, and the nonce words it asked for. */
     const readOf = (index: number) => async (...views: Array<SettlementView | Block>) => {
       Object.assign(state, { words: [], opened: 0 });
-      const chain = {
+      const live = async (): Promise<never> => { throw new Error('nothing here is read live'); };
+      const chain: BalanceSource = {
         settlementSnapshot: async () => {
           const view = views[Math.min(state.opened++, views.length - 1)]!;
           return 'landed' in view ? viewOf(view) : view;
         },
-      } as unknown as MarketplaceChainAdapter;
-      const [budget] = await availableAtSettlement(chain, { budgetSnapshot: book.snapshot.bind(book) } as unknown as BuyerLedger, 1, 'sub', [{ index, value: FUNDED }]);
+        budgetLeft: live, budgetUsed: live, getBudgets: live,
+      };
+      const [budget] = await availableAtSettlement(chain, { budgetSnapshot: book.snapshot.bind(book) }, 1, 'sub', [{ index, value: FUNDED }]);
       return { left: budget!.available, words: state.words };
     };
     /** Every call of a budget counts once, wherever it is by the block read: landed, or by what this node knows of it alone. */
