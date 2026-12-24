@@ -1,4 +1,4 @@
-import { isSafeIri } from '@origintrail-official/dkg-core';
+import { isReadGraphPartitionIri, isSafeIri } from '@origintrail-official/dkg-core';
 import { buildEpcisPageQuery, buildEpcisQuery, epcisPageBounds } from './query-builder.js';
 import type { EpcisQueryParams } from './types.js';
 
@@ -25,14 +25,16 @@ export async function readEpcisEventPage(
   const found = await query(buildEpcisPageQuery(params, contextGraphId));
   if (found.length === 0) return [];
   const events = [...new Set(found.map((row) => row.event))];
-  // A blank node can't be named in another query.
-  if (!events.every(isSafeIri)) return singleQuery();
+  // A blank node can't be named in another query, and the query engine refuses
+  // any text that names a graph of a read-graph partition.
+  if (!events.every((event) => isSafeIri(event) && !isReadGraphPartitionIri(event))) return singleQuery();
 
   const rows = await query(buildEpcisQuery(params, contextGraphId, events));
   // Each found (event, time) pair has at least one row, and every other pair comes
   // after them. A shorter page, or a row of another pair, means that an event was
   // removed between the two queries. The second query knows only the chosen events
   // behind the found pairs, so it would skip the others there.
+  // An event added in between is not noticed: the page is the one before it came.
   const pair = (row: EventRows[number]) => JSON.stringify([row.event, row.eventTime]);
   const foundPairs = new Set(found.map(pair));
   const agrees = rows.length >= Math.min(limit, found.length - offset) && rows.every((row) => foundPairs.has(pair(row)));

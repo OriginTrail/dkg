@@ -4,7 +4,7 @@ import type { ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { contextGraphDataUri, contextGraphPrivateUri, contextGraphSharedMemoryUri, contextGraphSubGraphPrivateUri, contextGraphSubGraphUri } from '@origintrail-official/dkg-core';
 import { DKGQueryEngine, type QueryOptions } from '@origintrail-official/dkg-query';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { handleEpcisRoutes } from '../src/daemon/routes/epcis.js';
 import { createRequestActor, type RequestContext, type RequestContextInputFields } from '../src/daemon/routes/context.js';
 import { resolveRfc64PublicCatalogActivation, resolveRfc64PublicCatalogActivationChainIdentityV1 } from '../src/config.js';
@@ -533,21 +533,17 @@ describe('EPCIS events query route — per-request CG + sub-graph', () => {
   });
 
   const PAGED_CG = 'per-request-cg';
-  it.each([
-    ['finalized data', '', contextGraphDataUri(PAGED_CG), contextGraphPrivateUri(PAGED_CG)],
-    ['shared memory', '&finalized=false', contextGraphSharedMemoryUri(PAGED_CG), contextGraphPrivateUri(PAGED_CG)],
-    ['a sub-graph', '&subGraphName=research', contextGraphSubGraphUri(PAGED_CG, 'research'), contextGraphSubGraphPrivateUri(PAGED_CG, 'research')],
-    ['shared memory of a sub-graph', '&subGraphName=research&finalized=false',
-      contextGraphSharedMemoryUri(PAGED_CG, 'research'), contextGraphSubGraphPrivateUri(PAGED_CG, 'research')],
-  ])('pages events from %s through the scoped query engine', async (_name, scope, publicGraph, privateGraph) => {
+  const storedEvent = (day: number, graph: string, subject = `urn:event:${day}`): Quad[] => [
+    ['http://www.w3.org/1999/02/22-rdf-syntax-ns#type', 'https://gs1.github.io/EPCIS/ObjectEvent'],
+    ['http://dkg.io/ontology/epcisEventType', 'https://gs1.github.io/EPCIS/ObjectEvent'],
+    ['https://gs1.github.io/EPCIS/eventTime', `"2024-03-0${day}T08:00:00Z"`],
+    ['https://gs1.github.io/EPCIS/action', '"ADD"'],
+  ].map(([predicate, object]) => ({ subject, predicate, object, graph }));
+
+  /** Follow the next links through the route and the real query engine. A page is its [eventTime, action] pairs. */
+  async function readPages(quads: Quad[], scope = ''): Promise<{ pages: unknown[]; queries: number }> {
     const store = new OxigraphStore();
     const engine = new DKGQueryEngine(store);
-    const event = (day: number, graph: string) => [
-      ['http://www.w3.org/1999/02/22-rdf-syntax-ns#type', 'https://gs1.github.io/EPCIS/ObjectEvent'],
-      ['http://dkg.io/ontology/epcisEventType', 'https://gs1.github.io/EPCIS/ObjectEvent'],
-      ['https://gs1.github.io/EPCIS/eventTime', `"2024-03-0${day}T08:00:00Z"`],
-      ['https://gs1.github.io/EPCIS/action', '"ADD"'],
-    ].map(([predicate, object]) => ({ subject: `urn:event:${day}`, predicate, object, graph }));
     let queries = 0;
     const agent = {
       ...captureSparql().agent,
@@ -557,11 +553,7 @@ describe('EPCIS events query route — per-request CG + sub-graph', () => {
       },
     } as unknown as RequestContext['agent'];
     try {
-      await store.insert([
-        ...[1, 2, 4, 5].flatMap((day) => event(day, publicGraph)),
-        ...event(3, privateGraph),
-        { subject: 'urn:event:3', predicate: 'http://dkg.io/ontology/privateDataAnchor', object: '"true"', graph: publicGraph },
-      ]);
+      await store.insert(quads);
       const pages: unknown[] = [];
       let next: string | undefined = `/api/epcis/events?contextGraphId=${PAGED_CG}&perPage=2${scope}`;
       while (next && pages.length < 5) {
@@ -573,12 +565,37 @@ describe('EPCIS events query route — per-request CG + sub-graph', () => {
         const body = responseBody(ctx) as { epcisBody: { queryResults: { resultsBody: { eventList: Array<Record<string, unknown>> } } } };
         pages.push(body.epcisBody.queryResults.resultsBody.eventList.map(({ eventTime, action }) => [eventTime, action]));
       }
-      expect(pages).toEqual([[5, 4], [3, 2], [1]].map((days) => days.map((day) => [`2024-03-0${day}T08:00:00Z`, 'ADD'])));
-      // Each page is found by one query and read by another, and the engine accepts both.
-      expect(queries).toBe(6);
+      return { pages, queries };
     } finally {
       await store.close();
     }
+  }
+  const pagesOfDays = (...pages: number[][]) => pages.map((days) => days.map((day) => [`2024-03-0${day}T08:00:00Z`, 'ADD']));
+
+  it.each([
+    ['finalized data', '', contextGraphDataUri(PAGED_CG), contextGraphPrivateUri(PAGED_CG)],
+    ['shared memory', '&finalized=false', contextGraphSharedMemoryUri(PAGED_CG), contextGraphPrivateUri(PAGED_CG)],
+    ['a sub-graph', '&subGraphName=research', contextGraphSubGraphUri(PAGED_CG, 'research'), contextGraphSubGraphPrivateUri(PAGED_CG, 'research')],
+    ['shared memory of a sub-graph', '&subGraphName=research&finalized=false',
+      contextGraphSharedMemoryUri(PAGED_CG, 'research'), contextGraphSubGraphPrivateUri(PAGED_CG, 'research')],
+  ])('pages events from %s through the scoped query engine', async (_name, scope, publicGraph, privateGraph) => {
+    const { pages, queries } = await readPages([
+      ...[1, 2, 4, 5].flatMap((day) => storedEvent(day, publicGraph)),
+      ...storedEvent(3, privateGraph),
+      { subject: 'urn:event:3', predicate: 'http://dkg.io/ontology/privateDataAnchor', object: '"true"', graph: publicGraph },
+    ], scope);
+    expect(pages).toEqual(pagesOfDays([5, 4], [3, 2], [1]));
+    // Each page is found by one query and read by another, and the engine accepts both.
+    expect(queries).toBe(6);
+  });
+
+  it('pages an event whose IRI the query engine refuses in a query text', async () => {
+    const graph = contextGraphDataUri(PAGED_CG);
+    const { pages } = await readPages([
+      ...[1, 2, 4].flatMap((day) => storedEvent(day, graph)),
+      ...storedEvent(3, graph, 'did:dkg:context-graph:example/_~read/state'),
+    ]);
+    expect(pages).toEqual(pagesOfDays([4, 3], [2, 1]));
   });
 
   it('returns 400 InvalidContent when neither query nor config supplies a contextGraphId', async () => {
