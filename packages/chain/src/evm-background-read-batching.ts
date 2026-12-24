@@ -48,6 +48,7 @@ import {
   type ReadOpts,
   type RpcReadDescriptor,
 } from './rpc-failover-client.js';
+import { PAST_REFUSING_ENDPOINTS } from './evm-context-graph-name-hash-batch.js';
 import { isRpcRequestGovernorQueueFullError } from './rpc-request-governor.js';
 import {
   activeRpcRequestContext,
@@ -192,8 +193,10 @@ const MULTICALL3_AGGREGATE_READ_OPTS: ReadOpts = Object.freeze({ policy: 'watchd
  * check there, unsent, and a caller waiting for the answer would be turned
  * away. This cap outlasts an ordinary wait, and holds on every node, so that
  * caller is not held by one stuck connection either.
+ *
+ * An endpoint that refuses the read says nothing about the contract: the next is asked.
  */
-const MULTICALL3_CODE_READ_OPTS: ReadOpts = Object.freeze({ policy: 'watchdogWideLogScan' });
+const MULTICALL3_CODE_READ_OPTS: ReadOpts = Object.freeze({ ...PAST_REFUSING_ENDPOINTS, policy: 'watchdogWideLogScan' });
 
 /**
  * Issues a caller-owned aggregate request: `request` run against the

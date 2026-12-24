@@ -438,7 +438,7 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     });
 
     await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(
-      /insufficient covering RPC quorum.*1 of 3 backends responded, need 2/i,
+      /incomplete registry high-water coverage.*1 of 3 backends responded, need 2/i,
     );
     expect(fence.currentSlotRevision).toBe(0);
   });

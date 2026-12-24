@@ -68,7 +68,8 @@ export const CONTEXT_GRAPH_NAME_HASH_GOVERNED_READ_TIMEOUT_MS = 60_000;
 
 type ContextGraphNameHashCurrentResolution =
   | { readonly mode: 'current'; readonly bindings: ReadonlyMap<string, bigint | null>; readonly highWater: bigint }
-  | { readonly mode: 'historical' };
+  /** `missing`: the names could not be read together, because too few endpoints answered. */
+  | { readonly mode: 'historical'; readonly missing?: ContextGraphNameHashQuorumError };
 
 export interface EvmContextGraphNameHashFenceDependencies {
   readonly initialize: () => Promise<void>;
@@ -246,6 +247,8 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const multicall3Check = this.dependencies.multicall3();
     void multicall3Check.catch(() => undefined);
     const highWaterSnapshot = await this.loadProviderHighWaters();
+    // Without a majority there is no answer in any lane, so none is started.
+    requireRegistryCounterMajority(highWaterSnapshot, 'current-slot resolution');
     const { latestId } = highWaterSnapshot;
     const before = this.lastAnswered;
     if (before !== undefined && latestId < before.latestId
@@ -264,7 +267,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       historicalNameHashFilter === null,
     );
     const bindings = current.mode === 'historical'
-      ? await this.resolveHistoricalMany(normalizedNameHashes, historicalNameHashFilter)
+      ? await this.resolveHistoricalMany(normalizedNameHashes, historicalNameHashFilter, current.missing)
       : current.bindings;
     if (this.bindingEpoch === requestScope.epoch) this.lastAnswered = { scope: requestScope.scope, latestId };
     return bindings;
@@ -328,7 +331,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const staged = firstId <= latestId
       ? await this.loadSlots(firstId, latestId, highWaterSnapshot, multicall3)
       : [];
-    if (staged === undefined) return { mode: 'historical' };
+    if (staged instanceof ContextGraphNameHashQuorumError) return { mode: 'historical', missing: staged };
 
     if (nextAnchor === undefined) {
       throw new Error(
@@ -505,15 +508,15 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
 
   /**
    * Staged range loader for the bounded current lane: shared requests, or
-   * single reads at a fixed concurrency. `undefined` when the names could not be
-   * read together and the registry is too long for single reads.
+   * single reads at a fixed concurrency. The error when too few endpoints read
+   * the names together and the registry is too long for single reads.
    */
   private async loadSlots(
     firstId: bigint,
     lastId: bigint,
     highWaterSnapshot: ContextGraphNameHashProviderHighWaters,
     multicall3: Contract | undefined,
-  ): Promise<readonly ContextGraphNameHashSlot[] | undefined> {
+  ): Promise<readonly ContextGraphNameHashSlot[] | ContextGraphNameHashQuorumError> {
     const ids = Array.from({ length: Number(lastId - firstId + 1n) }, (_, index) => firstId + BigInt(index));
     try {
       const names = await this.readNamesTogether(ids, highWaterSnapshot, multicall3, lastId);
@@ -521,7 +524,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     } catch (error) {
       if (!(error instanceof ContextGraphNameHashQuorumError)) throw error;
       warnNamesNotReadTogether(error, 'scanning the creation logs');
-      return undefined;
+      return error;
     }
     const scanController = new AbortController();
     const slots: ContextGraphNameHashSlot[] = [];
@@ -687,6 +690,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
   private async resolveHistoricalMany(
     normalizedNameHashes: readonly string[],
     nameHashFilter: string | null,
+    missing?: ContextGraphNameHashQuorumError,
   ): Promise<ReadonlyMap<string, bigint | null>> {
     activeRpcRequestAbortSignal()?.throwIfAborted();
     const scopeToken = await this.captureScopeToken();
@@ -696,6 +700,8 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       ? 0
       : Math.ceil((head - fromBlock + 1) / pageSize);
     if (!Number.isSafeInteger(pages) || pages > CG_REGISTRY_MAX_SCAN_PAGES) {
+      // The scan was only a way around the endpoints that did not answer.
+      if (missing !== undefined) throw missing;
       throw new Error(
         `resolveContextGraphIdByNameHash: historical ContextGraphCreated scan ` +
         `would need ${pages} eth_getLogs calls over blocks ` +

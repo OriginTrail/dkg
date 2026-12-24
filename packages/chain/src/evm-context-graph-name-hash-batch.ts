@@ -127,7 +127,7 @@ export function gaveNoAnswer(error: unknown): boolean {
     || REFUSED_BY_RPC_CODES.includes((info?.error ?? direct)?.code);
 }
 
-/** For the lookup's block reads, which take the first endpoint with an answer: go on past one that refuses. */
+/** For the lookup's reads that take the first endpoint with an answer (blocks, Multicall3): go on past one that refuses. */
 export const PAST_REFUSING_ENDPOINTS = Object.freeze({
   isRetryable: (error: unknown): boolean => isRpcEndpointFailoverEligible(error) || gaveNoAnswer(error),
 });

@@ -37,6 +37,8 @@ interface Endpoint {
   graphs?: number;
   /** Set while the endpoint gives no usable answer. */
   refuse?: Refusal;
+  /** It answers everything but the request for all names. */
+  refuseTogether?: boolean;
   /** It goes down when its counter is read for the n-th time. */
   diesAtCounter?: number;
 }
@@ -66,7 +68,7 @@ afterEach(async () => {
 });
 
 /** A registry with `graphs` graphs, read through `count` endpoints. */
-async function registry(graphs: number, count = 3, { multicall3 = true } = {}) {
+async function registry(graphs: number, count = 3, { multicall3 = true, headBlock = HEAD } = {}) {
   const chain = { graphs, names: new Map<number, string>(), logScans: 0 };
   const endpoints: Endpoint[] = [];
   const word = (value: bigint | number) => ethers.toBeHex(value, 32);
@@ -84,7 +86,7 @@ async function registry(graphs: number, count = 3, { multicall3 = true } = {}) {
     endpoint.url = (await harness.start((call, response) => {
       const answer = (result: unknown) => sendJsonRpcResult(response, call, result);
       const [first, second] = call.params as [any, any];
-      const head = endpoint.graphs === undefined ? HEAD : HEAD - 1;
+      const head = endpoint.graphs === undefined ? headBlock : headBlock - 1;
       if (first?.data === COUNTER && second === 'latest' && ++counterReads === endpoint.diesAtCounter) endpoint.refuse = down;
       if (endpoint.refuse) return endpoint.refuse(response, call);
       switch (call.method) {
@@ -105,6 +107,7 @@ async function registry(graphs: number, count = 3, { multicall3 = true } = {}) {
         }
         case 'eth_call': {
           if (first.to.toLowerCase() === STORAGE) return answer(view(endpoint, first.data));
+          if (endpoint.refuseTogether) return down(response, call);
           const [calls] = multicallInterface.decodeFunctionData('aggregate3', first.data);
           return answer(multicallInterface.encodeFunctionResult('aggregate3', [
             calls.map((inner: { callData: string }) => [true, view(endpoint, inner.callData)]),
@@ -223,6 +226,57 @@ describe('Context Graph name lookup without an answer from every endpoint', () =
 
     await expect(r.lookupMany([nameOf(3), NAME_HASH]))
       .rejects.toThrow(/incomplete registry high-water coverage during historical scan; 1 of 2 backends responded, need 2/);
+  });
+
+  describe('on a chain with more blocks than the log scan may read', () => {
+    const headBlock = 100_000_000;
+    const tooFew = async (r: Registry, message: RegExp) => {
+      for (const lookup of [() => r.lookup(NAME_HASH), () => r.lookupMany([nameOf(3), NAME_HASH])]) {
+        const error = await lookup().catch((cause: unknown) => cause) as Error;
+        expect(error).toMatchObject({ code: 'RPC_ENDPOINT_MAJORITY_UNAVAILABLE', message: expect.stringMatching(message) });
+        expect(isTransientRpcTransportFailureWithoutTransaction(error)).toBe(true);
+      }
+    };
+
+    it.each([
+      [3, true, /1 of 3 backends responded, need 2/], [3, false, /1 of 3 backends responded, need 2/],
+      [2, true, /1 of 2 backends responded, need 2/], [2, false, /1 of 2 backends responded, need 2/],
+    ])('says that endpoints are down when one of %i gives its counter (Multicall3: %s)', async (count, multicall3, message) => {
+      const r = await registry(75, count, { multicall3, headBlock });
+      for (const endpoint of r.endpoints.slice(1)) endpoint.refuse = down;
+      await tooFew(r, message);
+      // It ends there: neither the names nor the logs are asked for.
+      expect(warn.mock.calls.flat().join()).not.toContain('scanning the creation logs');
+    });
+
+    it('says that endpoints are down when all give their counter but only one the names', async () => {
+      const r = await registry(75, 3, { headBlock });
+      for (const endpoint of r.endpoints.slice(1)) endpoint.refuseTogether = true;
+      await tooFew(r, /insufficient covering RPC quorum for current slot 1; 1 of 3 backends responded, need 2/);
+    });
+
+    it.each([
+      ['a web page', http(200, '<html><body>Sign in</body></html>')],
+      ['method not found', rpcError(-32601, 'the method eth_getCode does not exist/is not available')],
+    ])('needs no scan when the first endpoint refuses the Multicall3 check too (%s)', async (_name, refuse) => {
+      const r = await registry(75, 3, { headBlock });
+      r.endpoints[0]!.refuse = refuse;
+      await expect(r.lookup(nameOf(75))).resolves.toBe(75n);
+      await expect(r.lookup(NAME_HASH)).resolves.toBeNull();
+    });
+
+    it('still says that the scan is too long when every endpoint answers', async () => {
+      const r = await registry(75, 3, { multicall3: false, headBlock });
+      await expect(r.lookup(NAME_HASH)).rejects.toThrow(/historical ContextGraphCreated scan would need \d+ eth_getLogs calls/);
+    });
+  });
+
+  it('scans the logs when the names cannot be read together and the scan is short enough', async () => {
+    const r = await registry(75);
+    for (const endpoint of r.endpoints.slice(1)) endpoint.refuseTogether = true;
+    await expect(r.lookup(nameOf(75))).resolves.toBe(75n);
+    await expect(r.lookup(NAME_HASH)).resolves.toBeNull();
+    expect(r.chain.logScans).toBeGreaterThan(0);
   });
 
   it('answers for a registry without any graph from two of three endpoints', async () => {

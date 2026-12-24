@@ -265,13 +265,14 @@ describe('Context Graph names read in one request', () => {
   });
 
   it('counts endpoints whose registry counter was missing at first, also when it is there at the end', async () => {
-    const c = chain(75);
-    c.endpoints[0]!.names.set(40n, ethers.ZeroHash);
-    for (const endpoint of c.endpoints.slice(1)) endpoint.failingCounterReads = 1;
+    const c = chain(75, { endpointCount: 5 });
+    for (const endpoint of c.endpoints.slice(0, 2)) endpoint.names.set(40n, ethers.ZeroHash);
+    c.endpoints[2]!.onTogether = () => { throw timeout(); };
+    for (const endpoint of c.endpoints.slice(3)) endpoint.failingCounterReads = 1;
 
-    // One of three is no majority, whatever the counters say later.
+    // Two of five is no majority, whatever the counters say later.
     await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(40))).rejects.toThrow('log scan');
-    expect(c.requests.together.map(({ endpoint }) => endpoint)).toEqual(['endpoint-0']);
+    expect(c.requests.together.map(({ endpoint }) => endpoint)).toEqual(['endpoint-0', 'endpoint-1', 'endpoint-2']);
     expect(c.requests.single).toEqual([]);
     expect(c.fence.currentSlotRevision).toBe(0);
   });
