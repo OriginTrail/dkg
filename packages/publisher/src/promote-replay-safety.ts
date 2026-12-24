@@ -134,10 +134,9 @@ export async function runPromoteCommittedFinalization<T>(
   try {
     return await finalize();
   } catch (error) {
-    throw recordPromoteSwmCommit(
-      isStoreOperationProvenNotStarted(error) ? error : createPromotePostCommitFailure(error),
-      'committed',
-    );
+    // Rethrown as it is, so it carries no commit record: other callers may hold the same object.
+    if (isStoreOperationProvenNotStarted(error)) throw error;
+    throw recordPromoteSwmCommit(createPromotePostCommitFailure(error), 'committed');
   }
 }
 
@@ -293,7 +292,6 @@ export function classifyExactSwmGraphReplaceFailure(error: unknown): unknown {
     } catch {
       // Non-extensible or hostile error objects remain uncertified (fail closed).
     }
-    recordPromoteSwmCommit(error, 'unproven');
   }
   return error;
 }

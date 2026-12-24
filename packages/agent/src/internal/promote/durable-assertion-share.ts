@@ -4,7 +4,7 @@ import { SwmCatalogAuthorityNotReady } from '../swm-inventory-write.js';
 import { commitConfirmedDurableShareInventory } from './durable-vm-share-inventory.js';
 import { attachCommittedShare } from './inventory-recovery-failure.js';
 import { createOperationContext } from '@origintrail-official/dkg-core';
-import { classifyQueuedSharePreparation, type PromoteExecutionAuthority, createPromoteRetryableFailure, recordPromoteSwmCommit, UnfinishedBoundShareError } from '@origintrail-official/dkg-publisher';
+import { classifyQueuedSharePreparation, type PromoteExecutionAuthority, createPromoteRetryableFailure, UnfinishedBoundShareError } from '@origintrail-official/dkg-publisher';
 import type { DKGAgent } from '../../dkg-agent.js';
 import type { AssertionPromoteOptions } from '../../dkg-agent-types.js';
 import { prepareAssertionPromote } from './assertion-promote-precommit.js';
@@ -169,11 +169,10 @@ export async function promoteAssertion(agent: DKGAgent, contextGraphId: string, 
   } catch (error) {
     // The bound job keeps the obligation, so the failure is still thrown; it carries the
     // committed share only for the one-shot answer of a pending catalog handoff.
-    const failure = execution.kind === 'bound' && promotedAllRoots && shareOperationId
-      ? attachCommittedShare(error, { promotedCount, sealed: true, publishReady: true, shareOperationId })
-      : error;
-    // A VM no-op committed nothing to Shared Memory, so its failure claims no commit.
-    throw promotedAllRoots ? recordPromoteSwmCommit(failure, 'committed') : failure;
+    if (execution.kind === 'bound' && promotedAllRoots && shareOperationId) {
+      throw attachCommittedShare(error, { promotedCount, sealed: true, publishReady: true, shareOperationId });
+    }
+    throw error;
   }
   // #1116 (round 9) — the swmShareComplete marker mark/clear now lives INSIDE
   // assertionPromote (co-located with the member-row REPLACE, gated on the

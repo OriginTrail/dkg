@@ -45,7 +45,7 @@ describe('async promote repairs a failed SWM pointer stamp (GH#2901)', () => {
         storeOperation: 'query',
       }),
       path: 'direct-retry' as const,
-      storeFailure: 'queue_wait',
+      logged: { swmCommitObserved: null, storeFailure: 'queue_wait' },
     },
     {
       label: 'indeterminate (pointer delete, outcome unknown)',
@@ -54,11 +54,11 @@ describe('async promote repairs a failed SWM pointer stamp (GH#2901)', () => {
         backend: 'managed-oxigraph', operation: 'deleteByPattern', outcome: 'indeterminate',
       }),
       path: 'sweep' as const,
-      storeFailure: 'store_timeout_indeterminate',
+      logged: { swmCommitObserved: true, storeFailure: 'store_timeout_indeterminate' },
     },
   ])(
     'never succeeds on a $label failure and repairs the same operation after a restart',
-    async ({ fault, failure, path, storeFailure }) => {
+    async ({ fault, failure, path, logged }) => {
       const store = new SwmPointerFaultStore();
       const { queue, clock, logs, makeRequest } = createAsyncPromoteWorkerFixture({ maxRetries: 5, store });
       const { agent, publisher } = await createPromotionAgentForTest(store, { agentAddress: AGENT, peerId: '12D3KooWPointerRecovery' });
@@ -110,7 +110,7 @@ describe('async promote repairs a failed SWM pointer stamp (GH#2901)', () => {
       );
       expect(await store.countQuads(finalized.sharedGraphUri)).toBe(1);
       expect(await readLiteral(SWM_POINTER_PRED)).toBeUndefined();
-      expect(promoteFailureDiagnostics(logs)).toEqual([expect.objectContaining({ swmCommitObserved: true, storeFailure })]);
+      expect(promoteFailureDiagnostics(logs)).toEqual([expect.objectContaining(logged)]);
       const operationId = await readLiteral(OPERATION_PRED);
       expect(operationId).toBeTruthy();
 

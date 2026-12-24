@@ -118,14 +118,18 @@ function wrappedPromoteCause(
 }
 
 /**
- * Whether the attempt committed to Shared Memory before it failed: `true` when the producer recorded
- * the commit, `null` when it cannot tell, `false` when nothing reported one. `null` is falsy like
- * `false`, so a reader that only looks for a commit is unaffected.
+ * Whether this attempt committed to Shared Memory before it failed: `true` when the producer recorded
+ * the commit, `null` when it is not known, `false` when nothing reported one. A store failure that
+ * reaches the worker as it was thrown is `null`: it can come before, at or after the commit. `null` is
+ * falsy like `false`, so a reader that only looks for a commit is unaffected.
  */
 function swmCommitObserved(err: unknown, classified: ClassifiedPromoteError): boolean | null {
   const evidence = getPromoteSwmCommit(err);
   if (evidence === 'committed') return true;
-  return evidence === 'unproven' || classified.diagnostic?.code === 'PROMOTE_POST_COMMIT_FAILURE' ? null : false;
+  return evidence === 'unproven'
+    || classified.diagnostic?.code === 'PROMOTE_POST_COMMIT_FAILURE'
+    || safePromoteStoreFailure(err) !== undefined
+    ? null : false;
 }
 
 /**

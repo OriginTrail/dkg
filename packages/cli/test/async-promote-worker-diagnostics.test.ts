@@ -14,7 +14,7 @@ import {
   type AsyncPromoteQueue,
   type PromoteTerminalJobClearer,
 } from '@origintrail-official/dkg-publisher';
-import { StoreOperationTimeoutError, StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
+import { GraphSetIndexStore, OxigraphStore, StoreOperationTimeoutError, StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import {
   classifyExactSwmGraphReplaceFailure,
   classifyPromoteCompanionSettlementFailure,
@@ -337,12 +337,13 @@ describe('runPromoteJob diagnostics of a failure at or after the Shared Memory c
   const afterCommit = (cause: unknown) => runPromoteCommittedFinalization(async () => { throw cause; })
     .catch((failure: unknown) => failure);
 
-  async function logged(failure: unknown) {
-    const { queue, logs } = fixture;
-    const job = await fixture.enqueueAndClaim();
+  async function logged(failure: unknown, assertionName = 'failing-share') {
+    const { queue } = fixture;
+    const logs: string[] = [];
+    const job = await fixture.enqueueAndClaim(fixture.makeRequest({ assertionName }));
     const result = await runPromoteJob({ job, queue, workerId: 'worker-test',
       runPromote: async () => { throw failure; }, now: fixture.clock.now,
-      heartbeatIntervalMs: 0, log: message => { logs.push(message); } });
+      heartbeatIntervalMs: 0, log: message => { logs.push(message); fixture.logs.push(message); } });
     const lines = promoteFailureDiagnostics(logs);
     expect(lines).toHaveLength(1);
     return { job, line: lines[0]!, result, lastError: (await queue.getStatus(job.jobId))?.attempt.lastError };
@@ -397,21 +398,44 @@ describe('runPromoteJob diagnostics of a failure at or after the Shared Memory c
     expect(fixture.logs.join('\n')).not.toMatch(/secret-sentinel|AKIAIOSFODNN7EXAMPLE/);
   });
 
+  it('never claims a commit for a share that only met the same store error as a committed one', async () => {
+    // The store runs one graph listing for every waiting caller and rejects them all with one object.
+    const store = new OxigraphStore();
+    const listing = vi.spyOn(store, 'listGraphs').mockImplementation(async () => { throw queueWait(); });
+    const graphs = new GraphSetIndexStore(store);
+    const [committed, reading] = await Promise.all([
+      runPromoteCommittedFinalization(() => graphs.listGraphs()).catch((failure: unknown) => failure),
+      graphs.listGraphs().catch((failure: unknown) => failure),
+    ]);
+    expect(listing).toHaveBeenCalledOnce();
+    expect(reading).toBe(committed);
+    for (const [name, failure] of [['committed', committed], ['reading', reading]] as const) {
+      const { line, result } = await logged(failure, name);
+      expect(line).toMatchObject({ swmCommitObserved: null, storeFailure: 'queue_wait', retryable: true });
+      expect(result.outcome).toBe('failed_retrying');
+    }
+    // A failure that is wrapped after the commit belongs to that share alone, even when its cause is shared.
+    const cause = storeTimeout('indeterminate');
+    expect((await logged(await afterCommit(cause), 'wrapped')).line).toMatchObject({ swmCommitObserved: true });
+    expect((await logged(cause, 'raw')).line).toMatchObject({ swmCommitObserved: null });
+    await store.close();
+  });
+
   it.each([
     ['a store queue wait after the commit', () => afterCommit(queueWait()),
-      { swmCommitObserved: true, storeFailure: 'queue_wait', classification: 'transient', retryable: true }],
+      { swmCommitObserved: null, storeFailure: 'queue_wait', classification: 'transient', retryable: true }],
     ['a settlement failure after a known commit', () => classifyPromoteCompanionSettlementFailure(storeTimeout('not_started'), true),
       { swmCommitObserved: true, storeFailure: 'store_timeout_not_started', errorCode: 'PROMOTE_POST_COMMIT_FAILURE', retryable: false }],
     ['a settlement failure after a commit of unknown outcome', () => classifyPromoteCompanionSettlementFailure(storeTimeout('indeterminate'), undefined),
       { swmCommitObserved: null, storeFailure: 'store_timeout_indeterminate', errorCode: 'PROMOTE_POST_COMMIT_FAILURE', retryable: false }],
     ['a retryable settlement failure after a commit of unknown outcome', () => classifyPromoteCompanionSettlementFailure(queueWait(), undefined),
       { swmCommitObserved: null, storeFailure: 'queue_wait', errorCode: 'PROMOTE_RETRYABLE_FAILURE', retryable: true }],
-    ['a settlement failure after a proven non-commit', () => classifyPromoteCompanionSettlementFailure(queueWait(), false),
-      { swmCommitObserved: false, storeFailure: 'queue_wait', retryable: true }],
+    ['a store queue wait of a settlement that keeps its own error', () => classifyPromoteCompanionSettlementFailure(queueWait(), false),
+      { swmCommitObserved: null, storeFailure: 'queue_wait', retryable: true }],
     ['a commit that timed out', () => classifyExactSwmGraphReplaceFailure(storeTimeout('indeterminate', 'replaceGraph')),
       { swmCommitObserved: null, storeFailure: 'store_timeout_indeterminate', errorCode: 'PROMOTE_REPLAY_SAFE_FAILURE', retryable: true }],
     ['a commit that never started', () => classifyExactSwmGraphReplaceFailure(storeTimeout('not_started', 'replaceGraph')),
-      { swmCommitObserved: false, storeFailure: 'store_timeout_not_started', retryable: true }],
+      { swmCommitObserved: null, storeFailure: 'store_timeout_not_started', retryable: true }],
     ['a post-commit failure whose producer recorded nothing', () => createPromotePostCommitFailure(queueWait()),
       { swmCommitObserved: null, storeFailure: 'queue_wait', errorCode: 'PROMOTE_POST_COMMIT_FAILURE', retryable: false }],
     ['a prerequisite that was unavailable', () => createPromoteRetryableFailure(queueWait()),
