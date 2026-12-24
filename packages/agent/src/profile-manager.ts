@@ -4,7 +4,8 @@ import type {
   PublishResult,
 } from '@origintrail-official/dkg-publisher';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
-import { contextGraphDataGraphUri } from '@origintrail-official/dkg-core';
+import { contextGraphDataGraphUri, toAgentDid } from '@origintrail-official/dkg-core';
+import { ownAgentRegistrationTime } from './agent-registration-time.js';
 import {
   buildAgentProfile,
   canonicalAgentDidSubject,
@@ -34,7 +35,10 @@ export class ProfileManager {
   }
 
   async publishProfile(config: AgentProfileConfig): Promise<PublishResult> {
-    const { quads, rootEntity } = buildAgentProfile(config);
+    const registeredAt = await ownAgentRegistrationTime(
+      this.store, toAgentDid(config.agentAddress ?? config.peerId), config.registeredAt,
+    );
+    const { quads, rootEntity } = buildAgentProfile({ ...config, registeredAt });
 
     // A-12 review: upgraded nodes that previously published
     // `did:dkg:agent:<peerId>` must drop the legacy subject alongside
