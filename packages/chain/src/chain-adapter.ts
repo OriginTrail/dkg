@@ -514,6 +514,7 @@ export interface KAUpdateVerification {
  */
 export interface EventScanHorizonLease {
   readonly throughBlockNumber: number;
+  readonly coveredFromBlock?: number; // the first block the log holds; below it a scan reads from an endpoint
   readonly blocksBehindHead?: number;
   holds(): Promise<boolean>;
 }
@@ -1700,9 +1701,8 @@ export interface ChainAdapter extends MarketplaceCapability {
   getBlockNumber?(): Promise<number>;
 
   /**
-   * Conservative, possibly lagging one-log horizon for background event
-   * polling. This is not a canonical head, finality fact, or authorization
-   * input; absence makes the poller use `getBlockNumber()` exactly as before.
+   * Conservative, possibly lagging one-log horizon for background event polling. This is not a canonical
+   * head, finality fact, or authorization input; absence makes the poller use `getBlockNumber()` as before.
    */
   acquireEventScanHorizonLease?(
     eventTypes: readonly string[],

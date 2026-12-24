@@ -32,6 +32,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
   named with it. For a node on another computer, set `DKG_API` and that node's
   own `DKG_TOKEN`. The startup line and the hint after a 401 name a token file
   that was left out. (#4422)
+- Nodes look for new context graphs in their own index of the chain instead of
+  asking the RPC endpoint for the chain head and the new events every 12
+  seconds. It can take about 25 seconds instead of 12 until a new graph shows
+  up. A node whose index is more than 15 seconds old, or whose Hub registers a
+  `ContextGraphNameRegistry`, asks the endpoint as before. On a node's first
+  start, the scans for new and changed assets no longer skip blocks when the
+  index moves on meanwhile. (#4475)
 
 ### Fixed
 
