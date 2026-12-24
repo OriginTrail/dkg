@@ -30,15 +30,22 @@ import {
 } from '@origintrail-official/dkg-core';
 import type { Quad } from '@origintrail-official/dkg-storage';
 
+import { runBoundedOperation } from '../../bounded-operation.js';
 import { hasAuthoritativePrivateMetaDefinition } from '../../context-graph-private-meta-proof.js';
 import { hasAuthoritativePublicMetaDefinition } from '../../context-graph-public-meta-proof.js';
 import { stripLiteral } from '../../dkg-agent-utils.js';
 import { nudgeJoinApprovalMetadataRecovery } from '../../join-approval-metadata-refetch.js';
+import { mapWithConcurrency } from '../../map-with-concurrency.js';
 import type { ApprovedMemberAcceptance } from './approved-member-acceptance.js';
 import { createContextGraphAuthorityError } from './context-graph-authority.js';
 
 /** The listing's join state of a caller whose approval waits for its member list. */
 export const APPROVED_METADATA_PENDING_JOIN_STATE = 'approved-metadata-pending' as const;
+
+/** `signal` ends a read whose caller stopped waiting. */
+interface JoinStateReadOptions {
+  readonly signal?: AbortSignal;
+}
 
 /** What the pending state reads and changes of the agent. */
 interface ApprovedMemberMetadataAgent {
@@ -49,7 +56,7 @@ interface ApprovedMemberMetadataAgent {
     info(ctx: OperationContext, message: string): void;
     warn(ctx: OperationContext, message: string): void;
   };
-  readRequesterJoinRequestState(contextGraphId: string, agentAddress: string): Promise<{
+  readRequesterJoinRequestState(contextGraphId: string, agentAddress: string, options?: JoinStateReadOptions): Promise<{
     readonly requestGeneration: string;
     readonly status: string;
     readonly curatorPeerId?: string;
@@ -61,7 +68,7 @@ interface ApprovedMemberMetadataAgent {
     appliedStatus: 'approved',
     curatorPeerId: string,
   ): Promise<boolean>;
-  getOwnCgMetaFacts(contextGraphId: string): Promise<{
+  getOwnCgMetaFacts(contextGraphId: string, options?: JoinStateReadOptions): Promise<{
     readonly allowedAgents: readonly string[];
     readonly participantAgents: readonly string[];
     readonly revokedAgents: readonly string[];
@@ -107,8 +114,9 @@ async function ownMetadataNamesMember(
   agent: ApprovedMemberMetadataAgent,
   contextGraphId: string,
   agentAddress: string,
+  options: JoinStateReadOptions,
 ): Promise<boolean> {
-  const facts = await agent.getOwnCgMetaFacts(contextGraphId);
+  const facts = await agent.getOwnCgMetaFacts(contextGraphId, options);
   return [facts.allowedAgents, facts.participantAgents, facts.revokedAgents]
     .some((agents) => agents.some((listed) => listed.toLowerCase() === agentAddress));
 }
@@ -123,14 +131,15 @@ export async function readApprovedMemberMetadataPending(
   agentObject: object,
   contextGraphId: string,
   agentAddress?: string,
+  options: JoinStateReadOptions = {},
 ): Promise<ApprovedMemberMetadataPending | undefined> {
   const agent = agentObject as ApprovedMemberMetadataAgent;
   const approved = agent.localApprovedAgentByCG.get(contextGraphId);
   if (approved === undefined) return undefined;
   if (agentAddress !== undefined && agentAddress.toLowerCase() !== approved) return undefined;
-  const request = await agent.readRequesterJoinRequestState(contextGraphId, approved);
+  const request = await agent.readRequesterJoinRequestState(contextGraphId, approved, options);
   if (request?.status !== 'approved') return undefined;
-  if (await ownMetadataNamesMember(agent, contextGraphId, approved)) return undefined;
+  if (await ownMetadataNamesMember(agent, contextGraphId, approved, options)) return undefined;
   return {
     agentAddress: approved,
     requestGeneration: request.requestGeneration,
@@ -200,20 +209,54 @@ export async function answerJoinFromHeldApproval(
   return { delivered: 0, errors: [], alreadyMember: true, approvedMetadataPending: true };
 }
 
+/** A listing row that can carry the caller's join state. */
+type CallerJoinStateRow = { readonly id: string; readonly callerInvolved?: boolean };
+
 /**
- * A listing row with the caller's join state: `approved-metadata-pending`
+ * The rows of a listing with the caller's join state: `approved-metadata-pending`
  * while the caller's approval waits for its member list. Only a row that does
- * not involve the caller is read; a read that fails leaves the row unchanged.
+ * not involve the caller is read, and only when this node holds an approval of
+ * the caller for it.
+ *
+ * All reads of a listing share one time limit, so a slow store does not hold
+ * the listing up. A row that was not read in time, or whose read failed, stays
+ * unchanged, and `complete` is `false`: such an answer must not be cached.
  */
-export async function withCallerJoinState<Row extends { readonly id: string; readonly callerInvolved?: boolean }>(
+export async function withCallerJoinStates<Row extends CallerJoinStateRow>(
   agentObject: object,
-  row: Row,
+  rows: readonly Row[],
   callerAgentAddress: string,
-): Promise<Row & { joinState?: typeof APPROVED_METADATA_PENDING_JOIN_STATE }> {
-  if (row.callerInvolved !== false) return row;
-  const pending = await readApprovedMemberMetadataPending(agentObject, row.id, callerAgentAddress)
-    .catch(() => undefined);
-  return pending === undefined ? row : { ...row, joinState: APPROVED_METADATA_PENDING_JOIN_STATE };
+  limits: { readonly timeoutMs: number; readonly concurrency: number },
+): Promise<{
+  rows: Array<Row & { joinState?: typeof APPROVED_METADATA_PENDING_JOIN_STATE }>;
+  complete: boolean;
+}> {
+  const agent = agentObject as ApprovedMemberMetadataAgent;
+  const caller = callerAgentAddress.toLowerCase();
+  const listed: Array<Row & { joinState?: typeof APPROVED_METADATA_PENDING_JOIN_STATE }> = [...rows];
+  const approved = [...rows.entries()].filter(([, row]) => (
+    row.callerInvolved === false && agent.localApprovedAgentByCG.get(row.id) === caller
+  ));
+  let unread = approved.length;
+  if (unread === 0) return { rows: listed, complete: true };
+
+  // A store that works in this thread keeps the timer from firing, so the clock is checked too.
+  const deadline = performance.now() + limits.timeoutMs;
+  await runBoundedOperation(
+    (signal) => mapWithConcurrency(approved, limits.concurrency, async ([index, row]) => {
+      if (signal.aborted || performance.now() >= deadline) return;
+      try {
+        const pending = await readApprovedMemberMetadataPending(agent, row.id, caller, { signal });
+        if (signal.aborted) return;
+        unread -= 1;
+        if (pending !== undefined) listed[index] = { ...row, joinState: APPROVED_METADATA_PENDING_JOIN_STATE };
+      } catch {
+        // The row stays as it is and counts as unread.
+      }
+    }),
+    { timeoutMs: limits.timeoutMs, label: 'Context graph listing join states' },
+  ).catch(() => undefined);
+  return { rows: listed, complete: unread === 0 };
 }
 
 /**
