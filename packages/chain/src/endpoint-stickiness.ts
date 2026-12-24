@@ -123,10 +123,10 @@ export class EndpointStickiness {
    * it and update refusal memory alone: a skipped preference was not disproven.
    * Refusers stay in the pass, last; if all refused, the ordinary order remains.
    *
-   * An endpoint that was tried first and ended inconclusive keeps its place: it
-   * was not disproven either, so the one that then serves does not replace it.
-   * A receipt is the exception. The endpoint that returned it is known to hold
-   * the transaction's block, which the reads after a write follow.
+   * The endpoint these reads start at keeps its place when it ended inconclusive:
+   * it was not disproven either, so the one that then serves does not replace it.
+   * A receipt is the exception. The endpoint that returned it, the primary too,
+   * is known to hold the transaction's block, which the reads after a write follow.
    */
   readAttempts<T extends StickyEndpoint>(
     canonical: T[], intent: ReadStickinessIntent,
@@ -147,22 +147,27 @@ export class EndpointStickiness {
         } else plan = [...others, ...refused];
       }
     }
-    // Set when the endpoint tried first ended inconclusive: the first of the stickiness order, or of its substitutes.
-    const firstKeepsPlace = { ordinary: false, substitute: false };
-    return plan.map(({ endpoint, index, kind }, position) => ({
+    // Whose place an inconclusive outcome keeps: the preferred endpoint's, or the primary's without one, and among
+    // substitutes the first one's. A receipt lookup's order has it first even while the primary is due for a probe.
+    const leader = { ordinary: this.order(canonical, 'receiptRead')[0], substitute: plan[0]?.endpoint };
+    const leaderKeepsPlace = { ordinary: false, substitute: false };
+    return plan.map(({ endpoint, index, kind }) => ({
       endpoint, kind,
       recordStart: () => this.recordReadStart(endpoint, canonical, intent),
       recordSuccess: () => {
-        const standsIn = intent !== 'receiptRead' && firstKeepsPlace[kind];
+        const standsIn = intent !== 'receiptRead' && leaderKeepsPlace[kind];
         if (remember && !(standsIn && kind === 'substitute')) read.memory.recordSuccess(read.label, endpoint.rpcUrl, kind);
-        if (!standsIn && kind === 'ordinary') this.recordSuccess(endpoint, canonical, intent, index === 0);
+        if (standsIn || kind !== 'ordinary') return;
+        // A success of the primary alone would leave the preference with the endpoint it takes over from.
+        if (leaderKeepsPlace.ordinary && endpoint === canonical[0]) this.recordFailure(leader.ordinary, intent);
+        this.recordSuccess(endpoint, canonical, intent, index === 0);
       },
       recordFailure: error => {
         if (remember) read.memory.recordFailure(read.label, endpoint.rpcUrl, error, kind);
         if (kind === 'ordinary') this.recordFailure(endpoint, intent);
       },
       recordInconclusive: () => {
-        if ((kind === 'ordinary' ? index : position) === 0) firstKeepsPlace[kind] = true;
+        if (endpoint === leader[kind]) leaderKeepsPlace[kind] = true;
       },
     }));
   }

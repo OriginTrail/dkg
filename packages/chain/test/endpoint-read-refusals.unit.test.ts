@@ -232,12 +232,65 @@ describe('EndpointStickiness complete refusal-aware plan', () => {
       expect(urlsOf(order.owner.attempts(order.endpoints, 'write'))).toEqual([REFUSER, PRIMARY, THIRD]);
     });
 
-    it('still takes the next nonce from the primary once that returned the receipt', () => {
-      const order = stickyOrder(PRIMARY, REFUSER, THIRD);
-      order.owner.attempts(order.endpoints, 'nonceWrite')[1]!.recordSuccess(); // the backup is proven for writes
-      expect(settle(order, 'receiptRead', [INCONCLUSIVE, 'served'])).toEqual([REFUSER, PRIMARY]);
-      expect(urlsOf(order.owner.attempts(order.endpoints, 'nonceWrite'))).toEqual([PRIMARY, REFUSER, THIRD]);
-      expect(urlsOf(order.owner.attempts(order.endpoints, 'write'))).toEqual([REFUSER, PRIMARY, THIRD]);
+    it('changes the order after a returned receipt as if its timeout had counted, whoever was preferred', () => {
+      const pool = [PRIMARY, REFUSER, THIRD];
+      const orders = (
+        { preferred, writeProven, refusing, heldUp, servedBy }:
+        { preferred: number; writeProven: boolean; refusing?: number; heldUp: number; servedBy: number },
+        counted: boolean,
+      ) => {
+        const order = stickyOrder(...pool);
+        const memory = new EndpointReadRefusals({ now: () => 0 });
+        if (refusing !== undefined) memory.recordFailure(LABEL, pool[refusing]!, refused403(), 'ordinary');
+        if (preferred > 0 && writeProven) order.owner.attempts(order.endpoints, 'nonceWrite')[preferred]!.recordSuccess();
+        else if (preferred > 0) settle(order, 'receiptRead', [...Array(preferred).fill(retryable429()), 'served']);
+        for (const attempt of order.owner.readAttempts(order.endpoints, 'receiptRead', { label: LABEL, memory })) {
+          if (attempt.endpoint.rpcUrl === pool[servedBy]) { attempt.recordSuccess(); break; }
+          if (attempt.endpoint.rpcUrl !== pool[heldUp]) attempt.recordFailure(retryable429());
+          else if (counted) attempt.recordFailure(retryable429());
+          else attempt.recordInconclusive();
+        }
+        return {
+          sameRead: urlsOf(readAttempts(memory, LABEL, order)),
+          otherReads: urlsOf(readAttempts(memory, 'another read', order)),
+          nonces: urlsOf(order.owner.attempts(order.endpoints, 'nonceWrite')),
+          broadcasts: urlsOf(order.owner.attempts(order.endpoints, 'write')),
+        };
+      };
+      for (const preferred of [0, 1, 2]) for (const writeProven of [false, true]) for (const refusing of [undefined, 0, 1, 2]) {
+        for (const heldUp of [0, 1, 2]) for (const servedBy of [0, 1, 2].filter(other => other !== heldUp)) {
+          const row = { preferred, writeProven, refusing, heldUp, servedBy };
+          expect(orders(row, false), JSON.stringify(row)).toEqual(orders(row, true));
+        }
+      }
+      // A write-proven backup was held up and the primary returned the receipt.
+      expect(orders({ preferred: 1, writeProven: true, heldUp: 1, servedBy: 0 }, false))
+        .toEqual({ sameRead: pool, otherReads: pool, nonces: pool, broadcasts: pool });
+    });
+
+    describe('while the primary is probed again', () => {
+      /** The backup is preferred and the primary is due: the read goes primary, backup, third. */
+      function dueProbe() {
+        let clock = 0;
+        const owner = new EndpointStickiness({ now: () => clock, ttlMs: 30_000, isEnabled: () => true });
+        const order = { owner, endpoints: [PRIMARY, REFUSER, THIRD].map(rpcUrl => ({ rpcUrl })) };
+        settle(order, 'stickyRead', [retryable429(), 'served']);
+        clock = 30_000;
+        return order;
+      }
+      const preferredOf = (order: ReturnType<typeof dueProbe>) => urlsOf(order.owner.attempts(order.endpoints, 'write'))[0];
+
+      it('keeps the preferred backup that had no fair chance either', () => {
+        const order = dueProbe();
+        expect(settle(order, 'stickyRead', [retryable429(), INCONCLUSIVE, 'served'])).toEqual([PRIMARY, REFUSER, THIRD]);
+        expect(preferredOf(order)).toBe(REFUSER);
+      });
+
+      it('replaces the preferred backup that failed, whatever became of the probe', () => {
+        const order = dueProbe();
+        settle(order, 'stickyRead', [INCONCLUSIVE, retryable429(), 'served']);
+        expect(preferredOf(order)).toBe(THIRD);
+      });
     });
 
     it('keeps its place among the substitutes for a refusing endpoint', () => {

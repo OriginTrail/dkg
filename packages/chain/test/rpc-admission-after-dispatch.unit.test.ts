@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { INVALID_SPAN_CONTEXT, trace } from '@opentelemetry/api';
-import { Network, type JsonRpcProvider } from 'ethers';
+import { Network, Transaction, Wallet, ZeroHash, type JsonRpcProvider } from 'ethers';
 import { RpcRequestGovernor } from '../src/rpc-request-governor.js';
 import { withRpcRequestContext, withRpcRequestTimeout, createRpcRequestProvider } from '../src/rpc-request-transport.js';
 import { startLoopbackRpc, type LoopbackRpc } from './loopback-rpc-harness.js';
@@ -185,7 +185,7 @@ describe('A read attempt whose time went to the local admission queue', () => {
 
   /**
    * Endpoints behind one governor whose permits are spent, so the first request waits exactly `localWaitMs`.
-   * An endpoint in `silent` answers only for its chain id; one in `failing` answers HTTP 503.
+   * An endpoint in `silent` answers only for its chain id; one in `failing` answers HTTP 503; one in `mined` has the receipt.
    */
   async function setup(localWaitMs: number, urls = [PRIMARY, BACKUP]) {
     const permits = Math.ceil(localWaitMs / 10_000); // the slowest governor admits one request in ten seconds
@@ -197,9 +197,12 @@ describe('A read attempt whose time went to the local admission queue', () => {
     const sent: string[] = [];
     const silent = new Set<string>();
     const failing = new Set<string>();
+    const mined = new Set<string>();
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
       sent.push(url);
-      const { id, method } = JSON.parse(new TextDecoder().decode(init.body as ArrayBuffer)) as { id: number; method: string };
+      const { id, method, params } = JSON.parse(new TextDecoder().decode(init.body as ArrayBuffer)) as {
+        id: number; method: string; params: string[];
+      };
       if (method === 'eth_chainId') return Response.json({ jsonrpc: '2.0', id, result: '0x7a69' });
       if (silent.has(url)) {
         return new Promise<Response>((_resolve, reject) => {
@@ -207,7 +210,10 @@ describe('A read attempt whose time went to the local admission queue', () => {
         });
       }
       if (failing.has(url)) return new Response('unavailable', { status: 503 });
-      return Response.json({ jsonrpc: '2.0', id, result: method === 'eth_getTransactionReceipt' ? null : '0x10' });
+      const result = method === 'eth_sendRawTransaction' ? Transaction.from(params[0]!).hash
+        : method !== 'eth_getTransactionReceipt' ? '0x10'
+          : mined.has(url) ? minedReceipt(params[0]!) : null;
+      return Response.json({ jsonrpc: '2.0', id, result });
     });
     const pool = urls.map((rpcUrl) => {
       const provider = createRpcRequestProvider(rpcUrl, {
@@ -227,9 +233,14 @@ describe('A read attempt whose time went to the local admission queue', () => {
       for (let elapsed = 0; outcome === undefined && elapsed < 90_000; elapsed += 10) await vi.advanceTimersByTimeAsync(10);
       return { ...outcome, sent: sent.slice(from) };
     };
-    return { client, pool, silent, failing, run };
+    return { client, pool, silent, failing, mined, run };
   }
   const blockNumber = (provider: JsonRpcProvider) => provider.send('eth_blockNumber', []);
+  const minedReceipt = (transactionHash: string) => ({
+    transactionHash, transactionIndex: '0x0', blockHash: ZeroHash, blockNumber: '0x10', status: '0x1', type: '0x2',
+    from: `0x${'11'.repeat(20)}`, to: `0x${'22'.repeat(20)}`, contractAddress: null, logs: [], logsBloom: `0x${'00'.repeat(256)}`,
+    gasUsed: '0x5208', cumulativeGasUsed: '0x5208', effectiveGasPrice: '0x1',
+  });
 
   it('fails over, but the next read still starts at the endpoint that had no fair time to answer', async () => {
     const { client, silent, run } = await setup(3_900);
@@ -273,6 +284,40 @@ describe('A read attempt whose time went to the local admission queue', () => {
     fair.silent.add(PRIMARY);
     expect(await fair.run(fair.client.getReceipt('0xhash'))).toMatchObject({ value: null, sent: [PRIMARY, BACKUP] });
     expect(blame()).toEqual(blamedPrimary('TIMEOUT', 0));
+  });
+
+  it('follows the backup that returned the receipt, without counting a failover', async () => {
+    const { client, silent, mined, run } = await setup(3_900);
+    silent.add(PRIMARY);
+    mined.add(BACKUP);
+    const { value: receipt, sent } = await run(client.getReceipt(ZeroHash));
+    expect(sent).toEqual([PRIMARY, BACKUP]);
+    expect(receipt).toMatchObject({ hash: ZeroHash, status: 1 });
+    expect(blame()).toEqual({ ...NO_BLAME, preferredEstablishments: 1 });
+
+    silent.clear();
+    expect(await run(client.read('read after the write', blockNumber))).toMatchObject({ value: '0x10', sent: [BACKUP] });
+  });
+
+  it('follows the primary that returned the receipt of a transaction the backup had accepted', async () => {
+    const { client, silent, failing, mined, run } = await setup(3_900);
+    const sender = new Wallet(`0x${'01'.repeat(32)}`);
+    const signed = await sender.signTransaction({ to: sender.address, nonce: 0, gasLimit: 21_000, gasPrice: 1, chainId: 31_337 });
+    const txHash = Transaction.from(signed).hash!;
+    failing.add(PRIMARY);
+    expect(await run(client.broadcast(signed, txHash, 'approve'))).toEqual({ sent: [PRIMARY, BACKUP] });
+    failing.clear();
+    expect(await run(client.pendingNonce(sender.address, 'nonce'))).toMatchObject({ value: 16, sent: [BACKUP] });
+    const before = blame();
+
+    silent.add(BACKUP);
+    mined.add(PRIMARY);
+    expect(await run(client.getReceipt(txHash))).toMatchObject({ value: { hash: txHash }, sent: [BACKUP, PRIMARY] });
+    expect(blame()).toEqual(before);
+
+    silent.clear();
+    expect(await run(client.read('allowance', blockNumber))).toMatchObject({ sent: [PRIMARY] });
+    expect(await run(client.pendingNonce(sender.address, 'nonce'))).toMatchObject({ value: 16, sent: [PRIMARY] });
   });
 
   it('keeps a preferred backup that only the local queue held up', async () => {
