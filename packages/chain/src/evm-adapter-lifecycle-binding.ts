@@ -45,6 +45,7 @@ export class LifecycleContractBinding {
   /** On the monotonic clock: the system clock can be set back. */
   #missedAt: number | undefined;
 
+  /** Set while a read in the background is still to come. */
   #confirmation: ReturnType<typeof setTimeout> | undefined;
 
   #destroyed = false;
@@ -63,7 +64,7 @@ export class LifecycleContractBinding {
     this.#retired = true;
     this.#retirements += 1;
     this.#missedAt = undefined;
-    clearTimeout(this.#confirmation);
+    this.#cancelConfirmation();
   }
 
   /** The adapter bound what the Hub answered. */
@@ -73,7 +74,8 @@ export class LifecycleContractBinding {
     const previous = this.#address;
     this.#address = this.host.address();
     const changed = previous !== undefined && previous !== this.#address;
-    if (!this.#retired && !changed) return;
+    // One that is still to come starts over: it would get this answer from memory.
+    if (!this.#retired && !changed && !this.#confirmation) return;
     this.#retired = false;
     this.#confirmLater();
   }
@@ -95,7 +97,7 @@ export class LifecycleContractBinding {
 
   destroy(): void {
     this.#destroyed = true;
-    clearTimeout(this.#confirmation);
+    this.#cancelConfirmation();
   }
 
   #usable(): Contract | undefined {
@@ -133,13 +135,19 @@ export class LifecycleContractBinding {
 
   /** The address stands until the Hub has answered, so a read that fails is repeated. */
   #confirmLater(): void {
-    clearTimeout(this.#confirmation);
+    this.#cancelConfirmation();
     if (this.#destroyed) return;
     this.#confirmation = setTimeout(() => {
+      this.#confirmation = undefined;
       withDetachedRpcRequestContext('background', () => this.#rebind())
         .catch(() => { if (!this.#retired) this.#confirmLater(); });
     }, this.confirmAfterMs);
     this.#confirmation.unref?.();
+  }
+
+  #cancelConfirmation(): void {
+    clearTimeout(this.#confirmation);
+    this.#confirmation = undefined;
   }
 }
 

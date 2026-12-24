@@ -881,6 +881,21 @@ describe('adapter initialization is shared by the callers that need it', () => {
         await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
       });
 
+      it('is read after the last initialization, not answered from what that one remembered', async () => {
+        const { adapter, name } = await boundToTheOldOne();
+        name.answer = async () => RETIRED;
+        await vi.advanceTimersByTimeAsync(10_000);
+        adapter.applyHubRotationEventName('ParametersStorage');
+        await adapter.init();
+
+        name.answer = undefined;
+        name.reads = 0;
+        await vi.advanceTimersByTimeAsync(35_000);
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+        await vi.advanceTimersByTimeAsync(A_DAY);
+        expect(name.reads).toBe(2);
+      });
+
       describe('that was read as the new one', () => {
         async function boundToTheNewOne() {
           holdClock();
