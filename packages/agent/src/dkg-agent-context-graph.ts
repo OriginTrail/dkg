@@ -17,7 +17,7 @@ import { heldAuthorSigner } from './author-signer.js';
 import { rfc64AuthorDigestSignerV1 } from './rfc64/control-envelope-signer-v1.js';
 import { addRegistrationParticipantAgent, type RegistrationRoster } from './context-graph-registration-roster.js';
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
-import { findOwnContextGraphRegistration, looksUpContextGraphNames, readOwnContextGraphRegistration, tookOverRegistration, type ContextGraphNameClaim } from './context-graph-registered-name.js';
+import { ContextGraphNameTakenError, findOwnContextGraphRegistration, looksUpContextGraphNames, readOwnContextGraphRegistration, tookOverRegistration, type ContextGraphNameClaim } from './context-graph-registered-name.js';
 import { RFC64_UNREGISTERED_REPLICA_AUTHORITY_PREDICATE_V1, mintRfc64UnregisteredReplicaAuthoritySeedV1, type Rfc64MintedUnregisteredReplicaAuthoritySeedV1 } from './rfc64/unregistered-replica-authority-v1.js';
 import { type SignedAgentDelegation } from './auth/agent-delegation.js';
 import { BEACON_ACCESS_POLICY_CURATED } from './swm/cg-discovery-beacon.js';
@@ -799,6 +799,12 @@ export class ContextGraphMethods extends DKGAgentBase {
     const persistRegistrationStatus = async (
       status: 'unregistered' | 'pending' | 'registered',
     ): Promise<void> => admitStoreStep(() => registrationStatuses.set(id, status));
+    // What a registration found on chain has to match before this node uses it for the graph.
+    const nameClaimFor = async (accessPolicy: number): Promise<ContextGraphNameClaim> => ({
+      contextGraphId: id, nameHash: this.contextGraphNameCommitment(id).toLowerCase(), curator: ownerAddress, wallet: await this.getRegistrationTxSignerAddress(),
+      namedCurators: async () => (await this.getCgMeta(id)).curators, accessPolicy,
+      localMembers: () => this.getContextGraphParticipantAgentAddresses(id), timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs,
+    });
     const registrationStatus = await admitStoreStep(() => this.readLocalContextGraphRegistrationStatus(id));
     if (registrationStatus === 'registered') {
       const existingOnChainId = this.subscribedContextGraphs.get(id)?.onChainId;
@@ -807,33 +813,21 @@ export class ContextGraphMethods extends DKGAgentBase {
     if (registrationStatus === 'pending') {
       // The previous process may have exited after the transaction was mined
       // but before the local binding and final status were committed. Reconcile
-      // read-only from the immutable name commitment and require an independently
-      // live slot before adopting it. Any absence, unsupported liveness probe,
-      // or RPC/store failure keeps the fail-closed pending fence in place and
-      // must never submit another registration transaction.
+      // read-only from the immutable name commitment, with the same checks as
+      // for a registration that another node made. Anything else, also a
+      // registration by somebody else, keeps the fail-closed pending fence in
+      // place: the earlier transaction can still be mined, and no other one may
+      // be sent before that is known.
       let reconciledOnChainId: string | null = null;
       let reconciledNameHash: string | null = null;
       try {
-        const nameHash = this.contextGraphNameCommitment(id).toLowerCase();
-        const resolveByNameHash = this.chain.resolveContextGraphIdByNameHash;
-        const resolved = typeof resolveByNameHash === 'function'
-          ? await resolveByNameHash.call(this.chain, nameHash)
-          : null;
-        const resolvedOnChainId = resolved !== null
-          && resolved > 0n
-          && resolved < (1n << 256n)
-          ? resolved.toString()
-          : null;
-        const isActive = this.chain.isContextGraphActiveOnChain;
-        if (
-          resolvedOnChainId !== null
-          && typeof isActive === 'function'
-          && await isActive.call(this.chain, BigInt(resolvedOnChainId))
-        ) {
+        const reconciledIsCurated = await this.isPrivateContextGraph(id);
+        const claim = await nameClaimFor(reconciledIsCurated ? LOCAL_ACCESS_CURATED : LOCAL_ACCESS_OPEN);
+        const { nameHash } = claim;
+        const resolvedOnChainId = (await findOwnContextGraphRegistration(this.chain, claim))?.contextGraphId;
+        if (resolvedOnChainId !== undefined) {
           // Same placement rule as a clean registration: a curated graph's
-          // binding lives only in its `_meta`. If the local policy can't be
-          // read, treat the graph as curated.
-          const reconciledIsCurated = await this.isPrivateContextGraph(id).catch(() => true);
+          // binding lives only in its `_meta`.
           await admitStoreStep(() => replaceContextGraphMetadataFact(this.store, id, {
             predicate: CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE,
             object: `"${resolvedOnChainId}"`,
@@ -851,6 +845,7 @@ export class ContextGraphMethods extends DKGAgentBase {
           reconciledNameHash = nameHash;
         }
       } catch (error) {
+        if (error instanceof ContextGraphNameTakenError) throw error.whilePending();
         this.log.warn(
           ctx,
           `Context graph "${id}" pending registration could not be reconciled: ${error instanceof Error ? error.message : String(error)}`,
@@ -859,7 +854,7 @@ export class ContextGraphMethods extends DKGAgentBase {
       if (reconciledOnChainId === null || reconciledNameHash === null) {
         throw new Error(
           `Context graph "${id}" has a pending registration outcome. ` +
-          'Refusing to submit another transaction until chain reconciliation resolves it.',
+          'Refusing to submit another transaction until chain reconciliation resolves it. Try again in a moment.',
         );
       }
 
@@ -1039,7 +1034,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     // partial failures can leave ontology id "1" while the chain slot is
     // inactive, which would skip registration and strand publishes.
     // Without an id here, the name is looked up right before the transaction.
-    const nameClaim: ContextGraphNameClaim = { contextGraphId: id, nameHash: this.contextGraphNameCommitment(id), curator: ownerAddress, wallet: await this.getRegistrationTxSignerAddress(), namedCurators: async () => (await this.getCgMeta(id)).curators, accessPolicy: resolvedLocalAccessPolicy, localMembers: () => this.getContextGraphParticipantAgentAddresses(id), timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs };
+    const nameClaim = await nameClaimFor(resolvedLocalAccessPolicy);
     const existingOnChainId = looksUpContextGraphNames(this.chain) && this.subscribedContextGraphs.get(id)?.onChainId === undefined ? null : await this.getContextGraphOnChainId(id);
     if (existingOnChainId) {
       let onChainLive = false;
@@ -1058,9 +1053,8 @@ export class ContextGraphMethods extends DKGAgentBase {
           );
         }
       }
-      if (onChainLive) {
-        // The id may come from a chain event that matched nothing but the name.
-        await readOwnContextGraphRegistration(this.chain, nameClaim, BigInt(existingOnChainId));
+      // The id may come from a chain event that matched nothing but the name. `null`: retired meanwhile.
+      if (onChainLive && await readOwnContextGraphRegistration(this.chain, nameClaim, BigInt(existingOnChainId)) !== null) {
         this.log.info(ctx, `Context graph "${id}" already has on-chain ID ${existingOnChainId} — skipping chain call`);
         await persistRegistrationStatus('registered');
         return { onChainId: existingOnChainId, txHash: undefined, alreadyOnChain: true };

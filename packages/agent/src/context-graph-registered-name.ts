@@ -6,7 +6,8 @@
  * has two numbers, which cannot be undone, and no node can tell from the name
  * which one is meant. So a registration is sent only for a name that is not on
  * chain. When this owner registered it already, for example from another node,
- * that number is used instead.
+ * that number is used instead. A retired registration can't be used by anybody
+ * and never comes back, so it does not keep the name from being registered anew.
  *
  * Two nodes that register within the same few seconds can still both find the
  * name free: only the contract could refuse the second one.
@@ -18,6 +19,9 @@ import { CONTEXT_GRAPH_NAME_HASH_RESOLUTION_TIMEOUT_MS, LOCAL_ACCESS_CURATED } f
 import {
   createContextGraphAuthorityError, type ContextGraphAuthorityUnavailableError,
 } from './internal/context-graph-authority/context-graph-authority.js';
+
+/** With more registrations of one name than this, none of them is read. */
+const MAX_REGISTRATIONS_OF_ONE_NAME = 8;
 
 type NameLookupChain = Pick<ChainAdapter,
   'resolveContextGraphIdByNameHash' | 'resolveContextGraphIdsByNameHashes' | 'readContextGraphStorageRange'
@@ -64,6 +68,13 @@ export class ContextGraphNameTakenError extends Error {
     super(`Context graph "${contextGraphId}" was not registered and nothing was sent: ${reason}${advice}`);
     this.name = 'ContextGraphNameTakenError';
   }
+
+  /** The same answer after an earlier transaction of this node whose outcome is not known. */
+  whilePending(): this {
+    this.message += ' An earlier registration of this graph from this node may still be mined, so the node ' +
+      'keeps it as pending and sends no second one. Registering again only checks the chain.';
+    return this;
+  }
 }
 
 /** False for an adapter without a name lookup, whose registrations go out unchecked. */
@@ -92,8 +103,9 @@ async function lookUpContextGraphName(
 
 /**
  * The entry of this owner's own registration of the name, or `null` when the
- * name is free. Anything else throws. The lookup has the longer limit of other
- * name lookups: on a chain without Multicall3 it takes many requests.
+ * name is free or has only retired registrations. Anything else throws. The
+ * lookup has the longer limit of other name lookups: on a chain without
+ * Multicall3 it takes many requests.
  */
 export async function findOwnContextGraphRegistration(
   chain: NameLookupChain,
@@ -108,6 +120,14 @@ export async function findOwnContextGraphRegistration(
     );
   } catch (error) {
     if (isContextGraphNameHashAmbiguous(error)) {
+      // One that is retired doesn't count. If none is left, the name is free, and one that is left is meant.
+      const ids = (error as { contextGraphIds?: readonly string[] }).contextGraphIds ?? [];
+      if (ids.length > 0 && ids.length <= MAX_REGISTRATIONS_OF_ONE_NAME) {
+        const active = (await Promise.all(ids.map((id) => readContextGraphRegistration(chain, claim, BigInt(id)))))
+          .filter(({ entry }) => entry.active);
+        if (active.length === 0) return null;
+        if (active.length === 1) return requireOwnRegistration(claim, active[0]!);
+      }
       throw new ContextGraphNameTakenError(
         claim.contextGraphId,
         'its name has more than one number on chain, and the name does not tell which one to use.',
@@ -118,45 +138,80 @@ export async function findOwnContextGraphRegistration(
   return onChainId === null ? null : readOwnContextGraphRegistration(chain, claim, onChainId);
 }
 
+/** One registration at the settled block and at the latest one, which say the same. */
+interface ContextGraphRegistration {
+  readonly entry: ContextGraphStorageEntry;
+  readonly latest: ContextGraphLiveAuthority;
+}
+
 /**
  * The entry of `onChainId`, once it is this owner's live registration with the
  * graph's access policy and, for a private graph, with its participants.
+ * `null` when it is retired.
  */
 export async function readOwnContextGraphRegistration(
   chain: NameLookupChain,
   claim: ContextGraphNameClaim,
   onChainId: bigint,
-): Promise<ContextGraphStorageEntry> {
-  const { contextGraphId, accessPolicy } = claim;
-  const ownerUnreadable = () => new ContextGraphNameTakenError(
+): Promise<ContextGraphStorageEntry | null> {
+  const registration = await readContextGraphRegistration(chain, claim, onChainId);
+  return registration.entry.active ? requireOwnRegistration(claim, registration) : null;
+}
+
+function ownerUnreadable(contextGraphId: string, onChainId: bigint | string): ContextGraphNameTakenError {
+  return new ContextGraphNameTakenError(
     contextGraphId,
     `its name is on chain as ${onChainId}, and this chain adapter cannot read who owns that registration.`,
   );
+}
+
+async function readContextGraphRegistration(
+  chain: NameLookupChain,
+  claim: ContextGraphNameClaim,
+  onChainId: bigint,
+): Promise<ContextGraphRegistration> {
   if (typeof chain.readContextGraphStorageRange !== 'function' || typeof chain.getContextGraphLiveAuthority !== 'function') {
-    throw ownerUnreadable();
+    throw ownerUnreadable(claim.contextGraphId, onChainId);
   }
-  let entry: ContextGraphStorageEntry;
-  let latest: ContextGraphLiveAuthority;
   try {
-    [entry, latest] = await runBoundedOperation(async (signal) => {
+    return await runBoundedOperation(async (signal) => {
       const range = await chain.readContextGraphStorageRange!({ fromId: onChainId, maxIds: 1, signal });
       const settled = range.entries.find((candidate) => candidate.contextGraphId === onChainId.toString());
       if (settled === undefined) {
         throw new Error(`its registration ${onChainId} cannot be read yet at block ${range.anchorBlockNumber}`);
       }
       // That block can be some blocks old. Until the latest one says the same, there is no answer.
-      const live = await chain.getContextGraphLiveAuthority!(onChainId, { signal });
+      // Somebody waits for this one, so slow endpoints get the time that they have in the read before.
+      const live = await chain.getContextGraphLiveAuthority!(onChainId, { signal, policy: 'pointRead' });
       if (live === null || live.active !== settled.active
         || (live.owner !== undefined && live.owner.toLowerCase() !== settled.owner.toLowerCase())) {
         throw new Error(`its registration ${onChainId} is not the same at the latest block as at block ${range.anchorBlockNumber}`);
       }
-      return [settled, live] as const;
+      return { entry: settled, latest: live };
     }, { label: `the read of registration ${onChainId}`, timeoutMs: claim.timeoutMs });
   } catch (error) {
-    throw registrationLookupError(contextGraphId, error);
+    throw registrationLookupError(claim.contextGraphId, error);
   }
-  if (latest.owner === undefined) throw ownerUnreadable();
-  if (entry.nameHash !== null && entry.nameHash !== claim.nameHash) {
+}
+
+/** The entry of a registration that is not retired, if this owner may use it for the graph. */
+async function requireOwnRegistration(
+  claim: ContextGraphNameClaim,
+  { entry, latest }: ContextGraphRegistration,
+): Promise<ContextGraphStorageEntry> {
+  const { contextGraphId, accessPolicy } = claim;
+  const onChainId = entry.contextGraphId;
+  if (latest.owner === undefined) throw ownerUnreadable(contextGraphId, onChainId);
+  if (entry.nameHash === null) {
+    // Owner and policy also fit any other graph of this wallet, so the number alone proves nothing.
+    throw new ContextGraphNameTakenError(
+      contextGraphId,
+      `this node holds ${onChainId} as its number, and that registration has no name on chain, so it does not say ` +
+      'which graph it is for.',
+      ' If it is the registration of this graph, publish without registering. Otherwise create the graph under another id.',
+    );
+  }
+  if (entry.nameHash !== claim.nameHash) {
     throw new ContextGraphNameTakenError(
       contextGraphId,
       `this node holds ${onChainId} as its number, and that is the registration of another name. ` +
@@ -183,12 +238,6 @@ export async function readOwnContextGraphRegistration(
         `its name is on chain as ${onChainId}, and its id or metadata names ${another} as its curator, not ${claim.curator}.`,
       );
     }
-  }
-  if (!entry.active) {
-    throw new ContextGraphNameTakenError(
-      contextGraphId,
-      `its registration ${onChainId} is not active any more.`,
-    );
   }
   if (entry.accessPolicy !== accessPolicy) {
     const policyName = (policy: number) => (policy === LOCAL_ACCESS_CURATED ? 'private' : 'public');

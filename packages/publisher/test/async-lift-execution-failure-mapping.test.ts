@@ -171,7 +171,9 @@ const MAPPING_ROWS: readonly MappingRow[] = [
   row('structured: context graph not registered', 'validated', 'validated',
     () => withCode('is not registered on-chain', { code: 'CG_NOT_REGISTERED' }), to('validated', 'canonicalization_failed')),
   row('structured: the name of the context graph is taken on chain', 'validated', 'validated',
-    () => withCode('its name is on chain as 7', { code: 'CONTEXT_GRAPH_NAME_TAKEN' }), to('validated', 'authority_forbidden')),
+    () => withCode('its name is on chain as 7', { code: 'CONTEXT_GRAPH_NAME_TAKEN' }), to('validated', 'authority_forbidden', {
+      message: 'its name is on chain as 7 This job has ended. When the reason is gone, queue the publish again.',
+    })),
   row('structured: the name of the context graph has several numbers on chain', 'validated', 'validated',
     () => withCode('ambiguous name', { code: 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS' }), to('validated', 'authority_forbidden')),
   row('structured: author is not custodial', 'validated', 'validated',

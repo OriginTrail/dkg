@@ -28,9 +28,13 @@ const CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS = 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS';
 export class ContextGraphNameHashAmbiguousError extends Error {
   readonly code = CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS;
 
-  constructor(message: string) {
+  /** Every number with this name, in decimal: a bigint would make the error impossible to log as JSON. */
+  readonly contextGraphIds: readonly string[];
+
+  constructor(message: string, contextGraphIds: readonly bigint[]) {
     super(`${message}. The name does not tell which one is meant, so trying again does not help: use a graph with another id.`);
     this.name = 'ContextGraphNameHashAmbiguousError';
+    this.contextGraphIds = contextGraphIds.map(String);
   }
 }
 

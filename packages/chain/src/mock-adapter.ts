@@ -2085,7 +2085,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     if (matches.length !== 1) {
       throw new ContextGraphNameHashAmbiguousError(
         `resolveContextGraphIdByNameHash: ambiguous ${normalized}; ` +
-        `getNameHash commits it to ${matches.length} numeric ids`,
+        `getNameHash commits it to ${matches.length} numeric ids`, matches,
       );
     }
     return matches[0];
@@ -2103,7 +2103,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
       const name = graph.nameHash?.toLowerCase();
       if (!name || name === ethers.ZeroHash || !bindings.has(name)) continue;
       if (bindings.get(name) !== null) {
-        throw new ContextGraphNameHashAmbiguousError(`resolveContextGraphIdsByNameHashes: ambiguous ${name}`);
+        throw new ContextGraphNameHashAmbiguousError(`resolveContextGraphIdsByNameHashes: ambiguous ${name}`, [...this.contextGraphs].filter(([, cg]) => cg.nameHash?.toLowerCase() === name).map(([cgId]) => cgId));
       }
       bindings.set(name, id);
     }

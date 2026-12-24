@@ -369,7 +369,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       if (ids.length > 1) {
         throw new ContextGraphNameHashAmbiguousError(
           `resolveContextGraphIdByNameHash: ambiguous ${nameHash}; ` +
-          `getNameHash commits it to ${ids.length} numeric ids`,
+          `getNameHash commits it to ${ids.length} numeric ids`, ids,
         );
       }
       bindings.set(nameHash, ids[0] ?? null);
@@ -765,7 +765,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       if (ids.size > 1) {
         throw new ContextGraphNameHashAmbiguousError(
           `resolveContextGraphIdByNameHash: ambiguous ${nameHash}; ` +
-          `ContextGraphCreated committed it to ${ids.size} numeric ids`,
+          `ContextGraphCreated committed it to ${ids.size} numeric ids`, [...ids],
         );
       }
       bindings.set(nameHash, ids.values().next().value ?? null);

@@ -131,8 +131,10 @@ function classifyKnowledgeAssetVmPublishPreconditionCode(error: unknown): LiftJo
     }
   }
   // The registration before the publish was refused, and nothing was sent: the name is on chain
-  // and can't be used from this node. Asking again gives the same answer. A publish that looks the
-  // graph's number up by itself meets a name with several numbers before any registration.
+  // and can't be used from this node. The answer stays the same until the user changes something,
+  // for example the members of the graph or a wrong number on the node. So the job ends, and its
+  // message says to queue the publish again after that. A publish that looks the graph's number up
+  // by itself meets a name with several numbers before any registration.
   if (structuredCode === 'CONTEXT_GRAPH_NAME_TAKEN' || structuredCode === 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS') {
     return 'authority_forbidden';
   }
@@ -266,10 +268,12 @@ export function decideExecutionFailure(input: ExecutionFailureInput): LiftJobFai
     const code = classified.requiresProof && !dependencyRetrySafe ? 'validation_unknown' : classified.code;
     const { cause } = classified;
     // Never serialize the cause: store responses and content guards can embed private payloads.
+    const nameTaken = readPublishErrorFacts(error).code === 'CONTEXT_GRAPH_NAME_TAKEN';
     const diagnosticMessage = code === 'validation_unknown' ? 'Publication validation failed for an unknown reason'
       : cause === 'store_read_transport' ? 'Publication validation dependency read was interrupted'
       : cause === 'content' ? 'Publication payload failed deterministic validation'
-      : staged ? `Publication validation failed (${code})` : message;
+      : staged ? `Publication validation failed (${code})`
+      : nameTaken ? `${message} This job has ended. When the reason is gone, queue the publish again.` : message;
     return prepareLiftJobFailure({
       failedFromState: origin, code, message: diagnosticMessage, errorPayloadRef,
       validationDiagnostic: { ...(staged ? { stage: staged.stage } : {}), cause },

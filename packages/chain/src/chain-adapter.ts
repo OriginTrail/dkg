@@ -1410,13 +1410,12 @@ export interface KnowledgeAssetVersionSnapshot {
 /** Options honored only by the shared live-authority read. */
 export interface ContextGraphLiveAuthorityReadOptions extends ChainReadOptions {
   /**
-   * Explicit transport priority for this read. Only
-   * `getContextGraphLiveAuthority` consults it today, to partition its shared
-   * flights so a foreground gate read never waits behind a throttled
-   * background one. Omitted means the caller's ambient class, which is what an
-   * unshared read would have used anyway.
+   * Transport priority of this read. It partitions the shared flights, so a foreground gate read
+   * never waits behind a throttled background one. Omitted: the caller's ambient class.
    */
   requestClass?: RpcRequestClass;
+  /** Time per endpoint: the one second of a security gate when omitted, or that of any other point read. */
+  policy?: 'pointRead';
   /**
    * How fresh this caller's answer has to be. Defaults to `'live'`.
    *

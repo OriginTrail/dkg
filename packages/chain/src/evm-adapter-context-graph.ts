@@ -564,6 +564,8 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       this.deploymentId,
       (await cgs.getAddress()).toLowerCase(),
       contextGraphId.toString(10),
+      // A read with more time per endpoint is not shared with a gate that has no such time.
+      options.policy ?? '',
     ].join(':');
     return this.contextGraphLiveAuthorityCoalescer.run(
       flightKey,
@@ -582,7 +584,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
               // would pre-empt transport failover. This named policy lets a
               // stalled endpoint yield to a configured fallback while keeping
               // the outer security deadline unchanged.
-              policy: 'securityGatePointRead',
+              policy: options.policy ?? 'securityGatePointRead',
             },
           );
         } catch (err) {
