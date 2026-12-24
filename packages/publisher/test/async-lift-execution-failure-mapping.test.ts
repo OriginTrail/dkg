@@ -43,6 +43,7 @@ import {
   exhaustedWithoutKeywords,
   governorQueueFull,
   keyedExhaustedWithoutKeywords,
+  nameLookupWithoutMajority,
   preparationExhausted,
   receiptLookupFailed,
   receiptWaitTimeout,
@@ -191,6 +192,7 @@ const MAPPING_ROWS: readonly MappingRow[] = [
     ['a typed transient preparation exhaustion', preparationExhausted],
     ['a typed transient exhaustion with no keyword', keyedExhaustedWithoutKeywords],
     ['a full governor queue', governorQueueFull],
+    ['a name lookup without a majority', nameLookupWithoutMajority],
     ['a bounded request timeout', boundedRequestTimeout],
     ['the ACK-precondition wrapper around a typed transient failure', () => precondition(exhaustedWithoutKeywords())],
   ] as const).map(([label, make]) =>

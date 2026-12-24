@@ -57,6 +57,12 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9200/api/agent/identity
 - If jobs got slower after an update, check the start-up line
   `Store control path: ...`. To turn the path off, see
   [Store control path](async-queue-operations.md#store-control-path).
+- A `503` with code `RPC_ENDPOINT_MAJORITY_UNAVAILABLE` from the first publish into
+  a new Context Graph means that too few RPC endpoints answered. Before the node
+  registers a graph, it looks the name up on the chain, and more than half of the
+  configured endpoints have to answer that lookup. Try again. If the error stays,
+  the node's log names the endpoints that gave no answer (`No answer from [...]`):
+  replace them or take them out of `chain.rpcUrls`, then restart the node.
 
 ## Slow or stalled node: record a CPU profile
 

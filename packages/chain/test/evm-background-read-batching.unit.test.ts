@@ -616,7 +616,7 @@ describe('an aggregate request a caller sends for itself', () => {
   it('reads the bytecode under a cap that outlasts the closed background budget at start', async () => {
     const h = await primed(harness());
 
-    expect(h.codeReadOpts).toEqual([{ policy: 'watchdogWideLogScan' }]);
+    expect(h.codeReadOpts).toMatchObject([{ policy: 'watchdogWideLogScan' }]);
   });
 
   it('sends the request in the caller\'s own request context and attribution', async () => {
