@@ -29,8 +29,12 @@ export async function readEpcisEventPage(
   if (!events.every(isSafeIri)) return singleQuery();
 
   const rows = await query(buildEpcisQuery(params, contextGraphId, events));
-  // Each found (event, time) pair has at least one row. Fewer rows mean that an
-  // event was removed between the two queries. The events after it now belong on
-  // this page, and a short page would look like the last one.
-  return rows.length < Math.min(limit, found.length - offset) ? singleQuery() : rows;
+  // Each found (event, time) pair has at least one row, and every other pair comes
+  // after them. A shorter page, or a row of another pair, means that an event was
+  // removed between the two queries. The second query knows only the chosen events
+  // behind the found pairs, so it would skip the others there.
+  const pair = (row: EventRows[number]) => JSON.stringify([row.event, row.eventTime]);
+  const foundPairs = new Set(found.map(pair));
+  const agrees = rows.length >= Math.min(limit, found.length - offset) && rows.every((row) => foundPairs.has(pair(row)));
+  return agrees ? rows : singleQuery();
 }

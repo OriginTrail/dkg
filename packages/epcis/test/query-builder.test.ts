@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { buildEpcisQuery, escapeSparql, normalizeBizStep, normalizeGs1Vocabulary } from '../src/query-builder.js';
+import { buildEpcisPageQuery, buildEpcisQuery, escapeSparql, normalizeBizStep, normalizeGs1Vocabulary } from '../src/query-builder.js';
 
 const CONTEXT_GRAPH_ID = 'test-cg';
 const DATA_GRAPH = `did:dkg:context-graph:${CONTEXT_GRAPH_ID}`;
@@ -396,4 +396,9 @@ it.each([10_001, Number.POSITIVE_INFINITY, Number.NaN, 0.5])('rejects unsupporte
 });
 it('accepts the maximum bounded offset', () => {
   expect(buildEpcisQuery({ offset: 10_000 }, 'pagination-bound')).toContain('OFFSET 10000');
+});
+it('looks for the events of a page up to its end, beyond the row limit of one page', () => {
+  const sparql = buildEpcisPageQuery({ limit: 5_000, offset: 10_000 }, 'pagination-bound');
+  expect(sparql).toMatch(/LIMIT 11000$/);
+  expect(sparql).not.toContain('OFFSET');
 });
