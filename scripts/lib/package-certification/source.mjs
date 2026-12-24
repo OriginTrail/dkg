@@ -31,6 +31,21 @@ export async function expectedPolicy(rootDir, { commit, version, profile = PROFI
     },
   };
 }
+// The policy of a package set that expectedPolicy has already checked, given its
+// digest. The job that stages from CI installs nothing, so it cannot read the
+// lockfile (that takes the yaml package). The digest covers the whole manifest,
+// and so every tarball in it, and each verification compares it again.
+export function pinnedPolicy(bundle, { commit, version, profile = PROFILE, packageSetDigest }) {
+  assert.match(packageSetDigest ?? '', /^[a-f0-9]{64}$/, 'the digest of the checked package set is required');
+  const manifest = readJson(path.join(bundle, 'manifest.json'));
+  assert.equal(manifest.packageSetDigest, packageSetDigest, 'not the package set that was checked');
+  return {
+    commit, version, profile, packageSetDigest, packages: manifest.expectedPackages,
+    sourceInputsDigest: manifest.source.sourceInputsDigest,
+    inputHashes: Object.fromEntries(manifest.inputs.map(input => [input.path, input.sha256])),
+    familyPolicy: manifest.familyPolicy, requiredAssets: manifest.requiredAssets,
+  };
+}
 export function trackedSnapshot(rootDir) {
   const files = run('git', ['ls-files', '-z'], { cwd: rootDir }).split('\0').filter(Boolean);
   return Object.fromEntries(files.map(file => [file, hash(fs.readFileSync(path.join(rootDir, file)))]));

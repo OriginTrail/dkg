@@ -1,6 +1,8 @@
 name: Installed package certification
 
-# Certify every commit pushed to main, with optional manual candidate rehearsals.
+# Certify every commit pushed to main, and a release candidate when dispatched for it.
+# A release is staged on npm from the artifact uploaded here for the tagged commit
+# (stage-npm-packages.yml), which is looked up by its name.
 # No publishing credentials or protected-branch authority are granted.
 on:
   push:

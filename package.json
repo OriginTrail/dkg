@@ -153,6 +153,8 @@
     "release:prepare-packages": "node scripts/release-packages.mjs prepare-packages",
     "release:certify-install": "node scripts/release-packages.mjs certify-install",
     "release:verify-package-certificate": "node scripts/release-packages.mjs verify-package-certificate",
+    "release:fetch-certified": "node scripts/release-packages.mjs fetch-certified",
+    "release:verify-staged": "node scripts/release-packages.mjs verify-staged",
     "release:publish-prepared": "node scripts/release-packages.mjs publish-prepared"
   },
   "devDependencies": {
