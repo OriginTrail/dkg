@@ -12,14 +12,14 @@
  *   not depend on the order they arrive in, on replays, or on who sends them, so
  *   nodes that have seen the same times hold the same one. The latest would move
  *   with every heartbeat of an older node.
- * - Nothing proves who set a time, so any peer can bring an earlier one. How early
- *   is bounded by {@link AGENT_REGISTRATION_TIME_FLOOR}, before which no node wrote
- *   a profile. The time is a display value: how current an agent is comes from
- *   `dkg:lastSeen`, and nothing may rely on this one to trust an agent.
- * - A usable time is an `xsd:dateTime` with a time zone, exact to the millisecond
- *   as every node writes it, not before the floor, and not ahead of this node's
- *   clock by more than the allowance for a `dkg:lastSeen`. Any other is not
- *   stored, and one stored earlier goes once there is a usable one.
+ * - Any peer can bring an earlier one, down to {@link AGENT_REGISTRATION_TIME_FLOOR},
+ *   before which no node wrote a profile. So the time is one to show, not to rely
+ *   on: how current an agent is comes from `dkg:lastSeen`.
+ * - A usable time reads as a date and time with a time zone, exact to the
+ *   millisecond as every node writes it, whatever the datatype of its literal. It
+ *   is not before the floor, and not ahead of this node's clock by more than the
+ *   allowance for a `dkg:lastSeen`. Any other is not stored, and one stored earlier
+ *   goes once there is a usable one, unless it is a blank node.
  * - It is stored in one spelling, UTC with milliseconds, so that two spellings of
  *   an instant are not two times.
  */
@@ -82,7 +82,9 @@ async function readHeldTimes(store: TripleStore, registrations: readonly string[
 
 /**
  * The writes that leave one time for each registration that `updates` names, by
- * subject. Its caller lets no other write of these times in before it has made them.
+ * subject. Its caller lets no other removal of these times in before it has made
+ * them. Only the insert of this node's own profile may come between, and a second
+ * time it leaves goes with the next page or profile.
  */
 export async function planAgentRegistrationTimes(
   store: TripleStore,
@@ -99,7 +101,10 @@ export async function planAgentRegistrationTimes(
     if (earliest === undefined) continue;
     const kept: Quad = { subject, predicate: AT_TIME, object: `"${earliest}"`, graph: AGENT_REGISTRY_GRAPH };
     if (!held.some((quad) => quad.object === kept.object)) insert.push(kept);
-    for (const quad of held) if (quad.object !== kept.object) remove.push(quad);
+    for (const quad of held) {
+      // A SPARQL endpoint deletes a blank node as a pattern, which would take the kept time with it.
+      if (quad.object !== kept.object && !quad.object.startsWith('_:')) remove.push(quad);
+    }
   }
   return { insert, remove };
 }

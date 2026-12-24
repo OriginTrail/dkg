@@ -63,6 +63,7 @@ import { usableLastSeenMs } from './agent-peer-discovery.js';
 import { isAgentRegistrationTime, planAgentRegistrationTimes } from './agent-registration-time.js';
 import { rememberBounded } from './bounded-map.js';
 import { AGENT_PROFILE_STALE_THRESHOLD_MS } from './dkg-agent-constants.js';
+import { appendInPlace } from './sync/append-in-place.js';
 
 const DKG = 'https://dkg.network/ontology#';
 const AGENT_SUBJECT_PREFIX = 'did:dkg:agent:';
@@ -344,6 +345,11 @@ function oneAtATime<T>(state: StoreProfileState, work: () => Promise<T>): Promis
   return run;
 }
 
+/** Run `work`, which must not store a profile through this module, while no update of a profile is under way in `store`. */
+export function withoutAgentProfileUpdates<T>(store: TripleStore, work: () => Promise<T>): Promise<T> {
+  return oneAtATime(stateOf(store), work);
+}
+
 function inPredicateOrder(quads: readonly Quad[]): boolean {
   return quads.every((quad, index) => index === 0 || quads[index - 1]!.predicate <= quad.predicate);
 }
@@ -413,7 +419,7 @@ export async function storeAgentProfileQuads(
     const held = await readHeldNodeFields(store, [...updates.keys()], storeOptions);
     const at = nowMs ?? Date.now();
     const times = await planAgentRegistrationTimes(store, registrationTimes, at, storeOptions);
-    others.push(...times.insert);
+    appendInPlace(others, times.insert);
     const removes = [...times.remove];
     const lastSubject = [...updates.keys()].at(-1);
     for (const [subject, update] of updates) {

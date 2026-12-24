@@ -9,6 +9,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DKG_ONTOLOGY, DKG_RDF_LITERAL_SAFE_MUTF8_BYTES } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { buildBlankNodeSafeDelete } from '@origintrail-official/dkg-storage/dist/adapters/sparql-http.js';
 import { AGENT_LAST_SEEN_CLOCK_SKEW_MS, usableLastSeenMs } from '../src/agent-peer-discovery.js';
 import {
   AGENT_LAST_SEEN_WRITE_INTERVAL_MS,
@@ -736,6 +737,7 @@ describe('applying agent profile updates to the store', () => {
 
   describe('the time of an agent\'s registration', () => {
     const time = (iso: string, subject = REGISTRATION): Quad => quad(AT_TIME, literal(iso), subject);
+    const registrationOf = (index: number) => `did:dkg:agent:0x${String(index).padStart(40, '0')}/.well-known/genid/registration`;
     /** A profile of a node that gives its registration the time of every heartbeat. */
     const heartbeat = (minutes: number): Quad[] => profile('peer-1', minutesAgo(minutes))
       .map((row) => (row.predicate === AT_TIME ? time(minutesAgo(minutes)) : row));
@@ -857,6 +859,15 @@ describe('applying agent profile updates to the store', () => {
       expect(await values(AT_TIME, REGISTRATION)).toEqual([literal(minutesAgo(30))]);
     });
 
+    it('outlives a blank node stored as a time, which a SPARQL endpoint can delete only as a pattern', async () => {
+      const { store, applyPage, values } = fixture();
+      vi.spyOn(store, 'delete').mockImplementation(async (quads) => store.update(buildBlankNodeSafeDelete(quads)!));
+      await store.insert([quad(AT_TIME, '_:time', REGISTRATION), time(minutesAgo(1))]);
+      await applyPage([time(minutesAgo(5))]);
+      const held = await values(AT_TIME, REGISTRATION);
+      expect(held.filter((term) => !term.startsWith('_:'))).toEqual([literal(minutesAgo(5))]);
+    });
+
     it('is not mistaken for the time of anything else', async () => {
       const { store } = fixture();
       const query = vi.spyOn(store, 'query');
@@ -880,7 +891,6 @@ describe('applying agent profile updates to the store', () => {
 
     it('costs a page of many agents a few reads and one write', async () => {
       const { store, insert, applyPage, values } = fixture();
-      const registrationOf = (index: number) => `did:dkg:agent:0x${String(index).padStart(40, '0')}/.well-known/genid/registration`;
       const page = (minutes: number): Quad[] => Array.from({ length: 300 }, (_, index) => time(minutesAgo(minutes), registrationOf(index)));
       await applyPage(page(20));
       const query = vi.spyOn(store, 'query');
@@ -892,6 +902,14 @@ describe('applying agent profile updates to the store', () => {
       for (const index of [0, 127, 128, 299]) {
         expect(await values(AT_TIME, registrationOf(index))).toEqual([literal(minutesAgo(40))]);
       }
+    });
+
+    it('is stored for a page of any size', async () => {
+      const { store } = fixture();
+      vi.spyOn(store, 'query').mockResolvedValue({ type: 'bindings', bindings: [] });
+      const page = Array.from({ length: 200_000 }, (_, index) => time(minutesAgo(1), registrationOf(index)));
+      await expect(storeAgentProfileQuads(store, page, async (quads) => quads, { nowMs: NOW, syncPage: true }))
+        .resolves.toHaveLength(page.length);
     });
   });
 

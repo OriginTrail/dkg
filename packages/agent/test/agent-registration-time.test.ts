@@ -59,12 +59,13 @@ describe('the registration time of a node\'s own profile', () => {
     const result = await store.query(`SELECT ?o WHERE { GRAPH <${AGENT_REGISTRY_GRAPH}> { <${subject}> <${predicate}> ?o } }`);
     return result.type === 'bindings' ? result.bindings.map((row) => row['o']!.slice(1, -1)) : [];
   }
-  const receive = (time: string) => storeAgentProfileQuads(
+  const receive = (time: string, beforeInsert: () => Promise<unknown> = async () => undefined) => storeAgentProfileQuads(
     store,
     [{ subject: REGISTRATION, predicate: AT_TIME, object: `"${time}"`, graph: AGENT_REGISTRY_GRAPH }],
-    async (quads) => { await store.insert(quads); return quads; },
+    async (quads) => { await beforeInsert(); await store.insert(quads); return quads; },
     { syncPage: true },
   );
+  const pause = (ms = 50) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
   it('is when the default agent was created, across heartbeats and a restart, while lastSeen moves on', async () => {
     for (let run = 0; run < 2; run += 1) {
@@ -87,6 +88,37 @@ describe('the registration time of a node\'s own profile', () => {
     await receive('2026-10-20T08:00:00.000Z');
     await publishProfile();
     expect(await values(REGISTRATION, AT_TIME)).toEqual(['2026-09-01T08:00:00.000Z']);
+  });
+
+  it('is never lost to a sync page that crosses a heartbeat', async () => {
+    const earlier = '2026-09-01T08:00:00.000Z';
+    const publishProfile = startNode();
+    await publishProfile();
+
+    // The heartbeat reads the times before the page stores its own, and goes on after.
+    const clear = store.deleteBySubjectPrefix.bind(store);
+    let heartbeat: Promise<unknown> | undefined;
+    vi.spyOn(store, 'deleteBySubjectPrefix').mockImplementation(async (...args) => { await pause(); return clear(...args); });
+    const remove = store.delete.bind(store);
+    vi.spyOn(store, 'delete').mockImplementation(async (...args) => {
+      await Promise.race([heartbeat, pause(500)]);
+      return remove(...args);
+    });
+    await receive(earlier, async () => { heartbeat = publishProfile(); await pause(); });
+    await heartbeat;
+    vi.restoreAllMocks();
+    expect(await values(REGISTRATION, AT_TIME)).toEqual([earlier]);
+  });
+
+  it('settles at the next heartbeat when a page came in while the profile was being stored', async () => {
+    const earlier = '2026-09-01T08:00:00.000Z';
+    const publishProfile = startNode();
+    const publish = publisher.publish.bind(publisher);
+    vi.spyOn(publisher, 'publish').mockImplementationOnce(async (options) => { await receive(earlier); return publish(options); });
+    await publishProfile();
+    expect(await values(REGISTRATION, AT_TIME)).toContain(earlier);
+    await publishProfile();
+    expect(await values(REGISTRATION, AT_TIME)).toEqual([earlier]);
   });
 
   it.each(['', 'unknown', '1970-01-01T00:00:00.000Z', '2027-10-01T08:00:00.000Z'])(
