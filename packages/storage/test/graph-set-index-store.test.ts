@@ -1240,7 +1240,7 @@ describe('GraphSetIndexStore', () => {
     }
   });
 
-  it('restarts an in-flight refresh when a local write lands during the scan', async () => {
+  it('keeps an in-flight refresh, with the written graph in it, when a local write lands during the scan', async () => {
     const inner = new OxigraphStore();
     await inner.insert([q('did:dkg:context-graph:before')]);
     const counting = new CountingStore(inner);
@@ -1259,15 +1259,15 @@ describe('GraphSetIndexStore', () => {
     await expect(listed).resolves.toEqual(
       expect.arrayContaining(['did:dkg:context-graph:before', 'did:dkg:context-graph:after']),
     );
-    expect(counting.listGraphsCalls).toBe(2);
+    expect(counting.listGraphsCalls).toBe(1);
   });
 
-  it('finishes although every scan overlaps a write, with the graphs written meanwhile', async () => {
+  it('finishes with one scan although writes overlap it, with the graphs written meanwhile', async () => {
     const inner = new OxigraphStore();
     await inner.insert([q('did:dkg:context-graph:kept'), q('did:dkg:context-graph:dropped')]);
     const counting = new CountingStore(inner);
     const store = new GraphSetIndexStore(counting);
-    // The answer of each scan is older than a write that ends before the scan does.
+    // The answer of the scan is older than the writes that end before the scan does.
     const scan = counting.listGraphs.bind(counting);
     let scans = 0;
     counting.listGraphs = async (options) => {
@@ -1275,14 +1275,14 @@ describe('GraphSetIndexStore', () => {
       scans += 1;
       if (scans > 20) throw new Error('the listing never ends');
       await store.insert([q(`did:dkg:context-graph:during-${scans}`)]);
-      if (scans === 2) await store.dropGraph('did:dkg:context-graph:dropped');
+      await store.dropGraph('did:dkg:context-graph:dropped');
       return graphs;
     };
 
     expect([...await store.listGraphs()].sort()).toEqual([
-      'did:dkg:context-graph:during-1', 'did:dkg:context-graph:during-2', 'did:dkg:context-graph:kept',
+      'did:dkg:context-graph:during-1', 'did:dkg:context-graph:kept',
     ]);
-    expect(scans).toBe(2);
+    expect(scans).toBe(1);
   });
 
   it('scans again while a write that names no graphs overlaps', async () => {
