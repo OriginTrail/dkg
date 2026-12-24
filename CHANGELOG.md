@@ -17,6 +17,14 @@ All notable changes to the DKG V10 node are documented here. The format is based
   `sideEffects`. Neither applies to a package's own `src/` or `contracts/`.
   The command also names the folders with source files that it leaves out
   because of their `package.json`, unless a selector excludes them. (#4356)
+- Removing expired shares from shared memory no longer keeps the store
+  busy. A node used to try every entity of an expired share in every
+  shared-memory graph of its context graph, millions of store requests for
+  a single share, and never got through a long backlog. It now asks where
+  the entities are and deletes only there. One run, every 15 minutes,
+  removes up to 1,000 expired operations, and the log says when more are
+  waiting. A share that names the same entity as an expired one keeps its
+  data.
 - A node on a large, busy store finishes its list of stored graphs even
   if something is written during every read of it. Before, it could read
   the list again and again, and the work that needs it never started.
