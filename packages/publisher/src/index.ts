@@ -568,6 +568,7 @@ export { accessError, isAccessError, ACCESS_ERROR_CODES, type AccessError, type 
 export { AccessClient, RequestOwnedAccessClient, type AccessResult, type RequestOwnedAccessResult, type AccessClientRequestOptions, type RequestOwnedAccessSendSurface } from './access-client.js';
 export * from './share-batching.js';
 export { withKeyedLocks, tryWithKeyedLocks, swmKaWriteLockKey } from './keyed-lock.js';
+export { deletePublishedRootData } from './published-root-cleanup.js';
 
 export { withSnapshotScope, snapshotOperation, WorkspaceSnapshotScope, snapshotReferenceCheck, type WorkspaceSnapshotLifecycle } from './workspace-snapshot-lifecycle.js';
 

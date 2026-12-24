@@ -109,6 +109,7 @@ export default defineConfig({
       "test/context-graph-meta-projection-priority.test.ts",
       "test/manifest-bound-snapshot-walk.test.ts",
       "test/private-swm-recovery-budget.test.ts",
+      "test/swm-expiry.test.ts",
       "test/swm-target-executor.test.ts",
       "test/swm-target-executor-read-graph-pass.test.ts",
       "test/finalized-swm-twin-memo.test.ts",
