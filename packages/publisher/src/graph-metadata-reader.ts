@@ -1,11 +1,11 @@
 import { assertSafeGraphIriForSparql } from './metadata-iri.js';
 // SPDX-License-Identifier: Apache-2.0
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
-import { parseConfirmedGraphKnowledgeAssetMetadataRecord, parseGraphKnowledgeAssetMetadataEnvelope,
-  type GraphKnowledgeAssetMetadataRead, type StoredConfirmedGraphKnowledgeAssetMetadataRead,
+import { parseConfirmedGraphKnowledgeAssetMetadataEnvelope, parseGraphKnowledgeAssetMetadataEnvelope,
+  type ConfirmedGraphKnowledgeAssetMetadataRead, type GraphKnowledgeAssetMetadataRead,
 } from './graph-metadata-envelope.js';
 
-async function readGraphKnowledgeAssetMetadataRows(
+export async function readGraphKnowledgeAssetMetadataRows(
   store: TripleStore,
   contextGraphId: string,
   ual: string,
@@ -41,9 +41,9 @@ async function readGraphKnowledgeAssetMetadataRows(
 export async function readConfirmedGraphKnowledgeAssetMetadataEnvelope(
   store: TripleStore,
   input: { contextGraphId: string; ual: string },
-): Promise<StoredConfirmedGraphKnowledgeAssetMetadataRead> {
+): Promise<ConfirmedGraphKnowledgeAssetMetadataRead> {
   const rows = await readGraphKnowledgeAssetMetadataRows(store, input.contextGraphId, input.ual);
-  return parseConfirmedGraphKnowledgeAssetMetadataRecord(rows, input);
+  return parseConfirmedGraphKnowledgeAssetMetadataEnvelope(rows, input);
 }
 
 /** Preserve valid tentative state for consumers which do not require confirmation. */

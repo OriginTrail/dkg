@@ -1,4 +1,5 @@
-import { parseConfirmedGraphKnowledgeAssetMetadataRecord, parseWireGraphKnowledgeAssetStructure, parseStoredGraphKnowledgeAssetMetadataEnvelope, GRAPH_KNOWLEDGE_ASSET_STORED_ENVELOPE_PREDICATES, type GraphKnowledgeAssetStoredAccess } from '../src/graph-metadata-envelope.js';
+import { parseWireGraphKnowledgeAssetStructure, parseStoredGraphKnowledgeAssetMetadataEnvelope, GRAPH_KNOWLEDGE_ASSET_STORED_ENVELOPE_PREDICATES } from '../src/graph-metadata-envelope.js';
+import { parseServableGraphKnowledgeAssetMetadataEnvelope, readServableGraphKnowledgeAssetMetadataEnvelope } from '../src/servable-graph-metadata.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
   MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri,
@@ -28,17 +29,13 @@ function fixture(privateCount = 0, subGraphName?: string) {
     provenance: { batchId: 7n, txHash: `0x${'11'.repeat(32)}` } } });
 }
 
-async function compareWithReader(rows: readonly Pick<Quad, 'predicate' | 'object' | 'graph'>[]) {
-  const bindings = rows.map(({ predicate, object }) => ({ predicate, object }));
+async function compareWithReader(rows: readonly Pick<Quad, 'predicate' | 'object'>[]) {
+  const bindings = rows.map(row => ({ ...row }));
   const query = vi.fn(async (_sparql: string) => ({ type: 'bindings' as const, bindings }));
   const parsed = parseConfirmedGraphKnowledgeAssetMetadataEnvelope(rows, input);
   const projected = rows.filter(row => GRAPH_KNOWLEDGE_ASSET_ENVELOPE_PREDICATES.includes(row.predicate));
   expect(parseConfirmedGraphKnowledgeAssetMetadataEnvelope(projected, input)).toEqual(parsed);
-  // The IO reader answers with the whole record, whose envelope and state are those of the envelope parser.
-  const record = parseConfirmedGraphKnowledgeAssetMetadataRecord(rows, input);
-  expect(record).toEqual(parsed.state === 'confirmed'
-    ? { ...parsed, contextBound: expect.any(Boolean), access: expect.any(Object) } : parsed);
-  expect(await readConfirmedGraphKnowledgeAssetMetadataEnvelope({ query } as unknown as TripleStore, input)).toEqual(record);
+  expect(await readConfirmedGraphKnowledgeAssetMetadataEnvelope({ query } as unknown as TripleStore, input)).toEqual(parsed);
   expect(query).toHaveBeenCalledOnce();
   expect(query).toHaveBeenCalledWith(expect.any(String), { source: 'publisher.graphMetadata.read' });
   expect(await readGraphKnowledgeAssetMetadataEnvelope({ query } as unknown as TripleStore, input))
@@ -98,49 +95,64 @@ describe('confirmed graph metadata parser', () => {
   });
 });
 
-describe('access state stored beside a confirmed envelope', () => {
-  const access = (...rows: Array<[field: 'accessPolicy' | 'allowedPeer', object: string]>) => (
-    rows.map(([field, object]) => ({ ...fixture()[0]!, predicate: `${DKG}${field}`, object }))
-  );
-  const confirmedWith = (rows: ReturnType<typeof access>) => [
-    ...fixture().filter(row => row.predicate !== `${DKG}accessPolicy`), ...rows,
-  ];
+describe('metadata that every reader accepts', () => {
   const XSD = 'http://www.w3.org/2001/XMLSchema#';
+  type Field = [field: string, object: string];
+  /** The confirmed fixture, whose rows for the named fields are only those given. */
+  const confirmedWith = (...fields: Field[]) => [
+    ...fixture(2, 'documents').filter(row => !['accessPolicy', ...fields.map(([field]) => field)].includes(row.predicate.replace(/^.*[/#]/, ''))),
+    ...fields.map(([field, object]) => ({ ...fixture()[0]!, object,
+      predicate: `${field === 'wasAttributedTo' ? 'http://www.w3.org/ns/prov#' : DKG}${field}` })),
+  ];
 
-  it.each<[string, ReturnType<typeof access>, GraphKnowledgeAssetStoredAccess]>([
-    ['neither policy nor peers', access(), { state: 'absent' }],
-    ['a public policy', access(['accessPolicy', '"public"']),
-      { state: 'coherent', accessPolicy: 'public', allowedPeers: [] }],
-    ['an owner-only policy typed as a string', access(['accessPolicy', `"ownerOnly"^^<${XSD}string>`]),
-      { state: 'coherent', accessPolicy: 'ownerOnly', allowedPeers: [] }],
-    ['an allow list and its peers', access(['allowedPeer', '"peer-b"'], ['accessPolicy', '"allowList"'], ['allowedPeer', '"peer-a"']),
-      { state: 'coherent', accessPolicy: 'allowList', allowedPeers: ['peer-b', 'peer-a'] }],
-  ])('reads %s', async (_name, rows, expected) => {
-    const stored = confirmedWith(rows);
-    expect((await compareWithReader(stored)).state).toBe('confirmed');
-    expect(parseConfirmedGraphKnowledgeAssetMetadataRecord(stored, input)).toMatchObject({ contextBound: true, access: expected });
+  it.each<[string, Field[]]>([
+    ['neither policy nor peers', []],
+    ['a public policy', [['accessPolicy', '"public"']]],
+    ['an owner-only policy typed as a string', [['accessPolicy', `"ownerOnly"^^<${XSD}string>`]]],
+    ['an allow list and its peers', [['allowedPeer', '"peer-b"'], ['accessPolicy', '"allowList"'], ['allowedPeer', '"peer-a"']]],
+  ])('answers with the envelope for %s', async (_name, fields) => {
+    const rows = confirmedWith(...fields);
+    const confirmed = parseConfirmedGraphKnowledgeAssetMetadataEnvelope(rows, input);
+    expect(confirmed.state).toBe('confirmed');
+    expect(parseServableGraphKnowledgeAssetMetadataEnvelope(rows, input)).toEqual(confirmed);
+    const query = vi.fn(async () => ({ type: 'bindings' as const, bindings: rows.map(({ predicate, object }) => ({ predicate, object })) }));
+    await expect(readServableGraphKnowledgeAssetMetadataEnvelope({ query } as unknown as TripleStore, input)).resolves.toEqual(confirmed);
   });
 
-  it.each<[string, ReturnType<typeof access>]>([
-    ['two policies', access(['accessPolicy', '"ownerOnly"'], ['accessPolicy', '"public"'])],
-    ['an unknown policy', access(['accessPolicy', '"everyone"'])],
-    ['a policy that is not a literal', access(['accessPolicy', 'urn:policy:public'])],
-    ['a policy that is not a string', access(['accessPolicy', `"public"^^<${XSD}token>`])],
-    ['a policy with a language', access(['accessPolicy', '"public"@en'])],
-    ['an allow list without peers', access(['accessPolicy', '"allowList"'])],
-    ['peers without a policy', access(['allowedPeer', '"peer-a"'])],
-    ['peers beside another policy', access(['accessPolicy', '"ownerOnly"'], ['allowedPeer', '"peer-a"'])],
+  it.each(['publisherPeerId', 'wasAttributedTo'])('answers with the envelope of older metadata without %s', field => {
+    const [rows, older] = [confirmedWith(), confirmedWith().filter(row => !row.predicate.endsWith(field))];
+    expect(older).toHaveLength(rows.length - 1);
+    expect(parseServableGraphKnowledgeAssetMetadataEnvelope(older, input).state).toBe('confirmed');
+  });
+
+  it.each<[string, Field[]]>([
+    ['two publisher peers', [['publisherPeerId', '"peer-a"'], ['publisherPeerId', '"peer-b"']]],
+    ['two attributions', [['wasAttributedTo', '"peer-a"'], ['wasAttributedTo', 'did:dkg:agent:b']]],
+    ['another context graph', [['contextGraph', 'did:dkg:context-graph:other']]],
+    ['legacy root rows', [['rootEntity', 'urn:legacy']]],
+    ['two policies', [['accessPolicy', '"ownerOnly"'], ['accessPolicy', '"public"']]],
+    ['an unknown policy', [['accessPolicy', '"everyone"']]],
+    ['a policy that is not a literal', [['accessPolicy', 'urn:policy:public']]],
+    ['a policy that is not a string', [['accessPolicy', `"public"^^<${XSD}token>`]]],
+    ['a policy with a language', [['accessPolicy', '"public"@en']]],
+    ['an allow list without peers', [['accessPolicy', '"allowList"']]],
+    ['peers without a policy', [['allowedPeer', '"peer-a"']]],
+    ['peers beside another policy', [['accessPolicy', '"ownerOnly"'], ['allowedPeer', '"peer-a"']]],
     ...(['""', '"  "', '" peer-b"', 'urn:peer:b', '_:b', `"7"^^<${XSD}integer>`, '"peer-b"@en', '"peer-a'] as const).map(
-      (object): [string, ReturnType<typeof access>] => [
+      (object): [string, Field[]] => [
         `the allowed peer ${object} beside a valid one`,
-        access(['accessPolicy', '"allowList"'], ['allowedPeer', '"peer-a"'], ['allowedPeer', object]),
+        [['accessPolicy', '"allowList"'], ['allowedPeer', '"peer-a"'], ['allowedPeer', object]],
       ],
     ),
-  ])('refuses %s, and leaves the envelope confirmed', async (_name, rows) => {
-    const stored = confirmedWith(rows);
-    expect((await compareWithReader(stored)).state).toBe('confirmed');
-    expect(parseConfirmedGraphKnowledgeAssetMetadataRecord(stored, input))
-      .toMatchObject({ state: 'confirmed', contextBound: true, access: { state: 'invalid' } });
+  ])('refuses %s, which leaves the envelope confirmed for the other consumers', async (_name, fields) => {
+    const rows = confirmedWith(...fields);
+    expect((await compareWithReader(rows)).state).toBe('confirmed');
+    expect(parseServableGraphKnowledgeAssetMetadataEnvelope(rows, input)).toEqual({ state: 'invalid' });
+  });
+
+  it('keeps absent apart from invalid, and refuses a tentative envelope', () => {
+    expect(parseServableGraphKnowledgeAssetMetadataEnvelope([], input)).toEqual({ state: 'absent' });
+    expect(parseServableGraphKnowledgeAssetMetadataEnvelope(confirmedWith(['status', '"tentative"']), input)).toEqual({ state: 'invalid' });
   });
 });
 
@@ -186,7 +198,6 @@ describe('shared structural parsing policies', () => {
       else if (fault === 'wrong-meta-graph') rows = rows.map(row => ({ ...row, graph: 'urn:wrong' }));
       else rows.push({ ...rows[0]!, predicate: `${DKG}${fault}`, object: 'urn:legacy' });
       expect(parseGraphKnowledgeAssetMetadataEnvelope(rows, input).state).toBe('confirmed');
-      expect(parseConfirmedGraphKnowledgeAssetMetadataRecord(rows, input)).toMatchObject({ state: 'confirmed', contextBound: false });
       expect(parseStoredGraphKnowledgeAssetMetadataEnvelope(rows, input)).toEqual({ state: 'invalid' });
       expect(() => parseWireGraphKnowledgeAssetStructure(rows, input.ual)).toThrow();
     });

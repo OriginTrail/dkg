@@ -5,12 +5,12 @@ import {
   type ChainAdapter,
   type KnowledgeAssetVersionBlockFloor,
 } from '@origintrail-official/dkg-chain';
+import { readServableGraphKnowledgeAssetMetadataEnvelope } from '@origintrail-official/dkg-publisher';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import {
-  matchConfirmedGraphScopedVmMetadata,
-  resolveConfirmedGraphScopedVm,
+  matchConfirmedGraphScopedVm,
+  verifyMatchedConfirmedGraphScopedVm,
   type ConfirmedGraphScopedVmInvalidReason,
-  type ConfirmedGraphScopedVmResolution,
   type ConfirmedGraphScopedVmResolutionInput,
 } from './confirmed-graph-scoped-vm-resolver.js';
 
@@ -19,7 +19,7 @@ export type ConfirmedVmBelowWorkspaceHead =
   | {
       readonly status: 'unsettled';
       readonly reason: ConfirmedGraphScopedVmInvalidReason
-        | 'absent' | 'same-version-head' | 'context-graph' | 'access' | 'chain-version-unknown' | 'chain-version-differs';
+        | 'absent' | 'same-version-head' | 'chain-version-unknown' | 'chain-version-differs';
     };
 
 /**
@@ -30,17 +30,17 @@ export type ConfirmedVmBelowWorkspaceHead =
  * The head describes the staged version, so its counts, private root and digest
  * say nothing about the confirmed copy below it. That copy is judged by its own
  * confirmed metadata instead, with the rules that already recognize it when no
- * head exists, and on three further points: the chain must be at the very
- * version the copy was confirmed at (an update may keep the root and change only
- * the access policy), the metadata must bind the copy to this context graph
- * (queries refuse it otherwise), and the access state stored with it must be
- * coherent. A head at the copy's own version does describe it, and keeps the
- * caller's stricter comparison of the two.
+ * head exists, and on two further points: the chain must be at the very version
+ * the copy was confirmed at (an update may keep the root and change only the
+ * access policy), and queries, private access, catalog and sync must all accept
+ * the metadata, because the walk does not come back to a settled KA. A head at
+ * the copy's own version does describe it, and keeps the caller's stricter
+ * comparison of the two.
  *
  * The copy's metadata rules most cases out before the chain or any content is
- * read. The copy itself is verified last, so that a change made while the chain
- * was asked is seen. As for a copy with no head, nothing holds it in place after
- * that.
+ * read. It is matched again after the chain has answered, and the content is
+ * verified last, so that a change made in between is seen. As for a copy with no
+ * head, nothing holds it in place after that.
  *
  * Reads only. The staged version, its head, the copy, its metadata and its
  * materialized-version stamp all stay as they are, so a later publication of the
@@ -60,14 +60,15 @@ export async function resolveConfirmedVmBelowWorkspaceHead(
 ): Promise<ConfirmedVmBelowWorkspaceHead> {
   const { headAssertionVersion, publisherAddress, blockFloor, signal, ...target } = input;
   const { kaId, merkleRoot } = target;
-  const match = await matchConfirmedGraphScopedVmMetadata(store, target, merkleRoot);
-  if (match.status !== 'matched') return unsettled(match);
-  const assertionVersion = BigInt(match.envelope.assertionVersion);
+  const matchCopy = (assertionVersion = target.assertionVersion) => matchConfirmedGraphScopedVm(
+    store, { ...target, assertionVersion }, merkleRoot, readServableGraphKnowledgeAssetMetadataEnvelope,
+  );
+  const named = await matchCopy();
+  if (named.status !== 'matched') return unsettled(named);
+  const assertionVersion = BigInt(named.envelope.assertionVersion);
   if (assertionVersion === BigInt(headAssertionVersion)) {
     return { status: 'unsettled', reason: 'same-version-head' };
   }
-  const matchFlaw = metadataFlaw(match);
-  if (matchFlaw) return { status: 'unsettled', reason: matchFlaw };
 
   const currency = await resolveKnowledgeAssetVersionCurrency(chain, {
     kaId, assertionVersion, merkleRoot, publisherAddress, blockFloor, signal,
@@ -75,23 +76,14 @@ export async function resolveConfirmedVmBelowWorkspaceHead(
   if (currency === 'unknown') return { status: 'unsettled', reason: 'chain-version-unknown' };
   if (currency === 'not-current') return { status: 'unsettled', reason: 'chain-version-differs' };
 
-  const copy = await resolveConfirmedGraphScopedVm(store, { ...target, assertionVersion });
+  const current = await matchCopy(assertionVersion);
+  const copy = current.status === 'matched' ? await verifyMatchedConfirmedGraphScopedVm(store, current) : current;
   if (copy.status !== 'verified') return unsettled(copy);
-  const copyFlaw = metadataFlaw(copy);
-  if (copyFlaw) return { status: 'unsettled', reason: copyFlaw };
   return { status: 'settled', assertionVersion: copy.envelope.assertionVersion };
 }
 
-/** What rules a copy out here although the shared resolver recognizes it. */
-function metadataFlaw(
-  { contextBound, access }: Pick<Extract<ConfirmedGraphScopedVmResolution, { status: 'verified' }>, 'contextBound' | 'access'>,
-): 'context-graph' | 'access' | undefined {
-  if (!contextBound) return 'context-graph';
-  return access.state === 'invalid' ? 'access' : undefined;
-}
-
 function unsettled(
-  copy: Exclude<ConfirmedGraphScopedVmResolution, { status: 'verified' }>,
+  copy: { status: 'absent' } | { status: 'invalid'; reason: ConfirmedGraphScopedVmInvalidReason },
 ): ConfirmedVmBelowWorkspaceHead {
   return { status: 'unsettled', reason: copy.status === 'invalid' ? copy.reason : copy.status };
 }

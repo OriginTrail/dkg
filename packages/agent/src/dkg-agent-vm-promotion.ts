@@ -1366,6 +1366,7 @@ export class VmPromotionMethods extends DKGAgentBase {
         kaId,
         batchId: kaId,
         versionBlock,
+        ...(versionBlock > 0 ? { blockFloor: { kind: 'observed-head', blockNumber: versionBlock } } : {}),
         ...(candidate.subGraphName ? { subGraphName: candidate.subGraphName } : {}),
       }, ctx);
       if (outcome === 'promoted' || outcome === 'already-confirmed') {

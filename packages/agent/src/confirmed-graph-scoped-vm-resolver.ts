@@ -3,7 +3,6 @@ import {
   readConfirmedGraphKnowledgeAssetMetadataEnvelope,
   workspacePublicQuadsDigest,
   type ConfirmedGraphKnowledgeAssetMetadataEnvelope,
-  type StoredConfirmedGraphKnowledgeAssetMetadataRead,
 } from '@origintrail-official/dkg-publisher';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { verifyExactGraphContent } from './exact-graph-content-verifier.js';
@@ -25,39 +24,35 @@ export interface ConfirmedGraphScopedVmResolutionInput {
  * older version after an on-chain update).
  */
 export type ConfirmedGraphScopedVmInvalidReason =
-  | 'metadata'
-  | 'identity'
-  | 'not-current'
+  | ConfirmedGraphScopedVmMismatchReason
   | 'content-count'
   | 'content-merkle';
 
-/**
- * What the metadata says beside the envelope. It is read with it and not judged
- * here: a copy is verified whatever its context binding and its access state.
- */
-type StoredBesideEnvelope = Pick<
-  Extract<StoredConfirmedGraphKnowledgeAssetMetadataRead, { state: 'confirmed' }>,
-  'contextBound' | 'access'
->;
+/** The reasons that the metadata alone can give. */
+export type ConfirmedGraphScopedVmMismatchReason = 'metadata' | 'identity' | 'not-current';
+
+/** Confirmed metadata that names the KA, version and root asked for. It says nothing about the stored content. */
+export interface MatchedConfirmedGraphScopedVm {
+  status: 'matched';
+  envelope: ConfirmedGraphKnowledgeAssetMetadataEnvelope;
+  scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
+}
+
+export type ConfirmedGraphScopedVmMatch =
+  | { status: 'absent' }
+  | { status: 'invalid'; reason: ConfirmedGraphScopedVmMismatchReason }
+  | MatchedConfirmedGraphScopedVm;
 
 export type ConfirmedGraphScopedVmResolution =
   | { status: 'absent' }
   | { status: 'invalid'; reason: ConfirmedGraphScopedVmInvalidReason }
-  | ({
+  | {
       status: 'verified';
       envelope: ConfirmedGraphKnowledgeAssetMetadataEnvelope;
       scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
       quads: Quad[];
       publicQuadsDigest: string;
-    } & StoredBesideEnvelope);
-
-/** The same answer from the metadata alone. `matched` says nothing about the stored content. */
-export type ConfirmedGraphScopedVmMetadataMatch =
-  | Exclude<ConfirmedGraphScopedVmResolution, { status: 'verified' }>
-  | ({ status: 'matched' } & Pick<
-      Extract<ConfirmedGraphScopedVmResolution, { status: 'verified' }>,
-      'envelope' | 'scope' | keyof StoredBesideEnvelope
-    >);
+    };
 
 function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
   return left.length === right.length
@@ -89,17 +84,29 @@ export async function resolveLocallyConfirmedGraphScopedVm(
   return resolveConfirmedGraphScopedVmAgainst(store, input, undefined);
 }
 
-/**
- * The first step of that recognition: whether confirmed metadata names the KA,
- * version and root asked for. It reads no content, so a caller can rule a copy
- * out cheaply; only the resolvers above can recognize one.
- */
-export async function matchConfirmedGraphScopedVmMetadata(
+async function resolveConfirmedGraphScopedVmAgainst(
   store: TripleStore,
   input: Omit<ConfirmedGraphScopedVmResolutionInput, 'merkleRoot'>,
   chainMerkleRoot: Uint8Array | undefined,
-): Promise<ConfirmedGraphScopedVmMetadataMatch> {
-  const stored = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, {
+): Promise<ConfirmedGraphScopedVmResolution> {
+  const match = await matchConfirmedGraphScopedVm(
+    store, input, chainMerkleRoot, readConfirmedGraphKnowledgeAssetMetadataEnvelope,
+  );
+  return match.status === 'matched' ? verifyMatchedConfirmedGraphScopedVm(store, match) : match;
+}
+
+/**
+ * The first step of that recognition: whether the metadata names the copy asked
+ * for. It reads no content. The caller chooses the reader, and with it which
+ * metadata counts as confirmed.
+ */
+export async function matchConfirmedGraphScopedVm(
+  store: TripleStore,
+  input: Omit<ConfirmedGraphScopedVmResolutionInput, 'merkleRoot'>,
+  chainMerkleRoot: Uint8Array | undefined,
+  readMetadata: typeof readConfirmedGraphKnowledgeAssetMetadataEnvelope,
+): Promise<ConfirmedGraphScopedVmMatch> {
+  const stored = await readMetadata(store, {
     contextGraphId: input.contextGraphId,
     ual: input.ual,
   });
@@ -108,7 +115,7 @@ export async function matchConfirmedGraphScopedVmMetadata(
     return { status: 'invalid', reason: 'metadata' };
   }
 
-  const { envelope, contextBound, access } = stored;
+  const { envelope } = stored;
   let scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
   try {
     scope = createGraphKnowledgeAssetScope(input.ual, envelope.assertionVersion);
@@ -131,24 +138,21 @@ export async function matchConfirmedGraphScopedVmMetadata(
   ) {
     return { status: 'invalid', reason: 'not-current' };
   }
-  return { status: 'matched', envelope, contextBound, access, scope };
+  return { status: 'matched', envelope, scope };
 }
 
-async function resolveConfirmedGraphScopedVmAgainst(
+/** The second step: whether the stored content is what the matched metadata commits to. */
+export async function verifyMatchedConfirmedGraphScopedVm(
   store: TripleStore,
-  input: Omit<ConfirmedGraphScopedVmResolutionInput, 'merkleRoot'>,
-  chainMerkleRoot: Uint8Array | undefined,
+  { envelope, scope }: MatchedConfirmedGraphScopedVm,
 ): Promise<ConfirmedGraphScopedVmResolution> {
-  const match = await matchConfirmedGraphScopedVmMetadata(store, input, chainMerkleRoot);
-  if (match.status !== 'matched') return match;
-  const { envelope } = match;
   const content = await verifyExactGraphContent(store, {
     graphUri: envelope.assertionGraph,
     publicTripleCount: envelope.publicTripleCount,
     ...(envelope.privateMerkleRoot
       ? { privateMerkleRoot: envelope.privateMerkleRoot }
       : {}),
-    expectedMerkleRoot: chainMerkleRoot ?? envelope.merkleRoot,
+    expectedMerkleRoot: envelope.merkleRoot,
     source: 'agent.finalization.resolveConfirmedGraphScopedVm',
   });
   if (content.status === 'count-mismatch') {
@@ -158,8 +162,9 @@ async function resolveConfirmedGraphScopedVmAgainst(
     return { status: 'invalid', reason: 'content-merkle' };
   }
   return {
-    ...match,
     status: 'verified',
+    envelope,
+    scope,
     quads: content.quads,
     publicQuadsDigest: workspacePublicQuadsDigest(content.quads),
   };

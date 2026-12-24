@@ -1338,14 +1338,18 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     expect(reconcile.calls).toHaveLength(2);
     expect(reconcile.calls[0]?.[0]).toMatchObject({
       versionBlock: 100,
+      blockFloor: { kind: 'observed-head', blockNumber: 100 },
       merkleRoot: new Uint8Array(32).fill(0xaa),
       publisherAddress: publisher,
     });
     expect(reconcile.calls[1]?.[0]).toMatchObject({
       versionBlock: 101,
+      blockFloor: { kind: 'observed-head', blockNumber: 101 },
       merkleRoot: new Uint8Array(32).fill(0xbb),
       publisherAddress: publisher,
     });
+    await internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, undefined);
+    expect(reconcile.calls[2]?.[0]).not.toHaveProperty('blockFloor');
   });
 
   it('falls back to live materialization when finalized-slot evidence loses currentness', async () => {

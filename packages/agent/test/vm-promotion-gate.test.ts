@@ -1056,6 +1056,21 @@ describe('core VM-promotion guarantees', () => {
       expect((await vmState(internals.store)).values).toEqual(['"first"']);
     });
 
+    it('tells the reconcile how far a per-asset promotion has seen the chain, or nothing when it cannot', async () => {
+      const internals = await boot();
+      landOnChain(internals, 'first', 1);
+      const reconcile = vi.fn(async (_input: Record<string, unknown>) => 'no-swm');
+      Object.assign(internals, { getOrCreateFinalizationHandler: () => ({ handleChainReconciledKC: reconcile }) });
+      const promote = () => internals.reconcileStorageAckCopy({ namespace: NAMESPACE, kaUal: ual(N) }, TARGET);
+
+      await promote();
+      expect(reconcile.mock.calls[0]![0]).not.toHaveProperty('blockFloor');
+
+      Object.assign(internals.chain, { getBlockNumber: async () => 77 });
+      await promote();
+      expect(reconcile.mock.calls[1]![0]).toMatchObject({ blockFloor: { kind: 'observed-head', blockNumber: 77 } });
+    });
+
     it('releases an update copy the chain moved past, and then accepts the next update', async () => {
       const internals = await boot();
       await internals.ensureStorageAckLedgerReady();

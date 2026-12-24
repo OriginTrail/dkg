@@ -4,9 +4,7 @@ import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer, validateSubGraphName
 } from '@origintrail-official/dkg-core/verification';
 import { assertSafeIri } from '@origintrail-official/dkg-core/sparql-safe';
-import type { GraphKnowledgeAssetAccessPolicy } from '@origintrail-official/dkg-core';
-import { XSD_STRING_DATATYPE, parseRdfLiteralTerm, rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
-import { resolveGraphPublishAccess } from './graph-publish-envelope.js';
+import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
 const DKG = 'http://dkg.io/ontology/';
 
 export interface ConfirmedGraphKnowledgeAssetMetadataEnvelope {
@@ -83,42 +81,6 @@ export function parseConfirmedGraphKnowledgeAssetMetadataEnvelope(
 ): ConfirmedGraphKnowledgeAssetMetadataRead {
   const parsed = parseGraphKnowledgeAssetMetadataEnvelope(rows, input);
   return parsed.state === 'tentative' ? { state: 'invalid' } : parsed;
-}
-
-/** The access policy and peer list stored beside an envelope. */
-export type GraphKnowledgeAssetStoredAccess =
-  /** Neither a policy nor peers: metadata from before policies were stored per asset. */
-  | { readonly state: 'absent' }
-  | {
-      readonly state: 'coherent';
-      readonly accessPolicy: GraphKnowledgeAssetAccessPolicy;
-      readonly allowedPeers: readonly string[];
-    }
-  | { readonly state: 'invalid' };
-
-/** Decode the stored access rows with the rule that admitted them on the wire. */
-function parseStoredAccess(
-  rows: readonly Pick<Quad, 'predicate' | 'object'>[],
-): GraphKnowledgeAssetStoredAccess {
-  const objects = metadataObjectsByPredicate(rows);
-  const policies = objects.get(`${DKG}accessPolicy`) ?? [];
-  const peers = objects.get(`${DKG}allowedPeer`) ?? [];
-  if (policies.length === 0 && peers.length === 0) return { state: 'absent' };
-  const allowedPeers = peers.map(rdfStringValue);
-  if (policies.length !== 1 || !allowedPeers.every(peer => peer !== undefined)) return { state: 'invalid' };
-  const access = resolveGraphPublishAccess(rdfStringValue(policies[0]!), allowedPeers);
-  // Readers match a peer id as stored, so one that needs trimming names nobody.
-  return access?.allowedPeers.every((peer, index) => peer === allowedPeers[index])
-    ? { state: 'coherent', ...access }
-    : { state: 'invalid' };
-}
-
-/** The value of an RDF string literal, plain or typed as one; `undefined` for any other term. */
-function rdfStringValue(term: string): string | undefined {
-  const literal = parseRdfLiteralTerm(term);
-  return literal?.kind === 'plain' || (literal?.kind === 'typed' && literal.datatype === XSD_STRING_DATATYPE)
-    ? literal.value
-    : undefined;
 }
 
 export type GraphKnowledgeAssetMetadataRead = ConfirmedGraphKnowledgeAssetMetadataRead
@@ -304,34 +266,6 @@ export function parseStoredGraphKnowledgeAssetMetadataEnvelope(
     if (structure.ual !== input.ual) throw new Error(`non-canonical kaUal: expected ${structure.ual}`);
     return structure;
   });
-}
-
-/** All that is stored for a KA, decoded together. Only the envelope decides the state. */
-export type StoredConfirmedGraphKnowledgeAssetMetadataRead =
-  | Exclude<ConfirmedGraphKnowledgeAssetMetadataRead, { state: 'confirmed' }>
-  | (Extract<ConfirmedGraphKnowledgeAssetMetadataRead, { state: 'confirmed' }> & {
-      /** Whether the rows also bind the envelope to the context graph asked for, as {@link parseStoredGraphKnowledgeAssetMetadataEnvelope} requires. */
-      contextBound: boolean;
-      access: GraphKnowledgeAssetStoredAccess;
-    });
-
-/**
- * Decode every row stored for a KA. It takes no projection: rows left out would
- * read as metadata that never had them. An envelope is confirmed here exactly
- * when {@link parseConfirmedGraphKnowledgeAssetMetadataEnvelope} says so. The
- * context binding and the access state are told beside it, for callers that
- * require them.
- */
-export function parseConfirmedGraphKnowledgeAssetMetadataRecord(
-  rows: readonly RoutedMetadataRow[], input: { contextGraphId: string; ual: string },
-): StoredConfirmedGraphKnowledgeAssetMetadataRead {
-  const parsed = parseConfirmedGraphKnowledgeAssetMetadataEnvelope(rows, input);
-  if (parsed.state !== 'confirmed') return parsed;
-  return {
-    ...parsed,
-    contextBound: parseStoredGraphKnowledgeAssetMetadataEnvelope(rows, input).state === 'confirmed',
-    access: parseStoredAccess(rows),
-  };
 }
 
 function parseMetadataEnvelope(

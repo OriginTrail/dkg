@@ -5,24 +5,32 @@
  * are at version 1. Chain reconcile must settle it from the confirmed copy, and
  * from nothing less.
  */
+import { DKGQueryEngine } from '@origintrail-official/dkg-query';
 import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  TypedEventBus,
   createGraphKnowledgeAssetScope,
   createOperationContext,
+  decodeAccessResponse,
+  encodeAccessRequest,
   encodeFinalizationMessage,
   type FinalizationMessageMsg,
 } from '@origintrail-official/dkg-core';
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import {
+  AccessHandler,
   computeFlatKCRootV10,
   computePrivateRootV10,
+  parseStoredGraphKnowledgeAssetMetadataEnvelope,
+  readConfirmedGraphKnowledgeAssetMetadataEnvelope,
   resolveKnowledgeAssetWorkspaceHead,
 } from '@origintrail-official/dkg-publisher';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { reconcileContextGraph } from '../src/chain-reconciler.js';
 import { FinalizationHandler } from '../src/finalization-handler.js';
 import { createCursorState } from '../src/reconcile-cursor.js';
+import { readGraphScopedVmManifest } from '../src/sync/responder/exact-graph-reader.js';
 import {
   AUTHOR,
   CG,
@@ -158,7 +166,9 @@ describe('confirmed VM below a workspace head of another version', () => {
     handler: FinalizationHandler,
     message: FinalizationMessageMsg,
     overrides: Partial<GraphReconcileInput> = {},
-  ) => reconcileGraphScoped(handler, message, { versionBlock: HEAD, ...overrides });
+  ) => reconcileGraphScoped(handler, message, {
+    versionBlock: HEAD, blockFloor: { kind: 'observed-head', blockNumber: HEAD }, ...overrides,
+  });
 
   const rootOf = (content: Quad[], message: FinalizationMessageMsg) => (
     computeFlatKCRootV10(content, [message.privateMerkleRoot!])
@@ -457,20 +467,24 @@ describe('confirmed VM below a workspace head of another version', () => {
       })).resolves.toBe('no-swm');
     });
 
-    it.each<[string, (published: Published) => Promise<unknown>]>([
+    // The content is read only if the metadata still matches after the chain's view.
+    it.each<[string, (published: Published) => Promise<unknown>, boolean]>([
       ['is retracted', async ({ vmGraph }) => {
         await store.dropGraph(vmGraph);
         await store.deleteByPattern({ graph: META, subject: UAL });
-      }],
-      ['loses a triple', ({ vmGraph }) => store.deleteByPattern({ graph: vmGraph, subject: 'urn:asset:one' })],
-      ['is confirmed at another version of the same root', () => setMetadata('assertionVersion', integer(3))],
-      ['gets a damaged access state', () => setMetadata('accessPolicy', '"everyone"')],
-      ['is bound to another context graph', () => setMetadata('contextGraph', OTHER_CONTEXT_GRAPH)],
-    ])('when the copy %s while the chain is asked', async (_name, change) => {
+      }, false],
+      ['loses a triple', ({ vmGraph }) => store.deleteByPattern({ graph: vmGraph, subject: 'urn:asset:one' }), true],
+      ['is confirmed at another version of the same root', () => setMetadata('assertionVersion', integer(3)), false],
+      ['gets a damaged access state', () => setMetadata('accessPolicy', '"everyone"'), false],
+      ['is bound to another context graph', () => setMetadata('contextGraph', OTHER_CONTEXT_GRAPH), false],
+    ])('when the copy %s while the chain is asked', async (_name, change, readsContent) => {
       const published = await publishThenStageNewer();
       const { message } = published;
+      const query = vi.spyOn(store, 'query');
       await expect(reconcile(chainAtVersionOne(message, {}, {}, () => change(published)), message))
         .resolves.toBe('no-swm');
+      expect(query.mock.calls.some(([, options]) => options?.source === 'agent.finalization.resolveConfirmedGraphScopedVm'))
+        .toBe(readsContent);
     });
 
     it.each<[string, (published: Published) => Promise<Partial<GraphReconcileInput>>, string]>([
@@ -510,7 +524,7 @@ describe('confirmed VM below a workspace head of another version', () => {
 
     it('when the pass knows no chain head to hold the view to', async () => {
       const { message } = await publishThenStageNewer();
-      await expect(reconcile(chainAtVersionOne(message), message, { versionBlock: 0 })).resolves.toBe('no-swm');
+      await expect(reconcile(chainAtVersionOne(message), message, { blockFloor: undefined })).resolves.toBe('no-swm');
     });
 
     it('when the head names the confirmed version and the two disagree', async () => {
@@ -536,6 +550,110 @@ describe('confirmed VM below a workspace head of another version', () => {
         },
       })).resolves.toBe('no-swm');
       expect(readVersion).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('settles no copy whose metadata a reader on this node refuses', () => {
+    /** Queries and private access look only at the metadata of a declared context graph. */
+    const declareContextGraph = () => store.insert([{
+      subject: `did:dkg:context-graph:${CG}`,
+      predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
+      object: 'https://dkg.network/ontology#ContextGraph',
+      graph: META,
+    }]);
+
+    async function copyMetadata(): Promise<Quad[]> {
+      const rows = await store.query(`SELECT ?p ?o WHERE { GRAPH <${META}> { <${UAL}> ?p ?o } }`);
+      if (rows.type !== 'bindings') throw new Error('expected metadata rows');
+      return rows.bindings.map((row) => ({ subject: UAL, predicate: row['p']!, object: row['o']!, graph: META }));
+    }
+
+    const privateAccessRefusal = async () => decodeAccessResponse(await new AccessHandler(store, new TypedEventBus()).handler(
+      encodeAccessRequest({
+        kaUal: UAL, requesterPeerId: '12D3KooWPublisher', paymentProof: new Uint8Array(), requesterSignature: new Uint8Array(),
+      }),
+      { toString: () => '12D3KooWPublisher' } as Parameters<AccessHandler['handler']>[1],
+    )).rejectionReason;
+
+    /** Each reader throws if it refuses the metadata of the copy. */
+    const readers: Record<string, () => Promise<unknown>> = {
+      query: () => new DKGQueryEngine(store).resolveKnowledgeAsset(UAL),
+      'private access': async () => {
+        const reason = await privateAccessRefusal();
+        // Any other denial is about this requester, not about the metadata.
+        if (!reason.startsWith('Access denied: ') || reason.includes('invalid')) throw new Error(reason);
+      },
+      catalog: async () => {
+        const read = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId: CG, ual: UAL });
+        if (read.state !== 'confirmed') throw new Error(read.state);
+      },
+      'sync responder': async () => {
+        const { confirmedEntries } = await readGraphScopedVmManifest(store, CG, undefined, [UAL]);
+        if (confirmedEntries.length !== 1) throw new Error('not listed');
+      },
+      'sync requester': async () => {
+        const read = parseStoredGraphKnowledgeAssetMetadataEnvelope(await copyMetadata(), { contextGraphId: CG, ual: UAL });
+        if (read.state !== 'confirmed') throw new Error(read.state);
+      },
+    };
+
+    // The caller names the sub-graph, so no lookup before the settlement has read this metadata.
+    const settles = async (message: FinalizationMessageMsg) => await reconcile(
+      chainAtVersionOne(message), message, { subGraphName: 'named-scope' },
+    ) === 'already-confirmed';
+
+    it('for two publisher identities, which queries and private access refuse', async () => {
+      const { message } = await publishThenStageNewer({ subGraphName: 'named-scope' });
+      await declareContextGraph();
+      await expect(settles(message)).resolves.toBe(true);
+      await expect(privateAccessRefusal()).resolves.toContain('signature required');
+
+      await setMetadata('publisherPeerId', '"12D3KooWPublisher"', '"12D3KooWOther"');
+
+      await expect(readers.query!()).rejects.toThrow('ambiguous publisherPeerId metadata');
+      await expect(privateAccessRefusal()).resolves.toContain('ambiguous publisherPeerId metadata');
+      await expect(settles(message)).resolves.toBe(false);
+    });
+
+    it('for any one field removed, replaced or doubled, and refuses no other readable copy', async () => {
+      const { message } = await publishThenStageNewer({ subGraphName: 'named-scope' });
+      await declareContextGraph();
+      const stored = await copyMetadata();
+      const absent = ['allowedPeer', 'rootEntity', 'partOf'].map((field) => `${DKG}${field}`);
+      const others = ['""', '"other"', '"other"@en', 'urn:other', '"7"', integer(1), integer(3)];
+      const settledAnyway: string[] = [];
+      const settledWithout: string[] = [];
+      const refusedAlone = new Set<string>();
+      for (const predicate of new Set([...stored.map((row) => row.predicate), ...absent])) {
+        const field = predicate.replace(/^.*[/#]/, '');
+        const kept = stored.filter((row) => row.predicate === predicate).map((row) => row.object);
+        for (const [form, objects] of [
+          ['removed', []],
+          ...others.map((other) => [other, [other]] as const),
+          ...others.map((other) => [`and ${other}`, [...kept, other]] as const),
+        ] as const) {
+          await store.deleteByPattern({ graph: META, subject: UAL, predicate });
+          await store.insert(objects.map((object) => ({ subject: UAL, predicate, object, graph: META })));
+          const refusals: string[] = [];
+          for (const [name, read] of Object.entries(readers)) {
+            await read().catch((error: Error) => refusals.push(`${field} ${form}: ${name}: ${error.message}`));
+          }
+          if (await settles(message)) {
+            settledAnyway.push(...refusals);
+            if (objects.length === 0 && kept.length > 0) settledWithout.push(field);
+          } else if (refusals.length === 0) refusedAlone.add(field);
+        }
+        await store.deleteByPattern({ graph: META, subject: UAL, predicate });
+        await store.insert(stored.filter((row) => row.predicate === predicate));
+      }
+      expect(settledAnyway).toEqual([]);
+      // Older and synced copies lack some of these, and no metadata parser needs them.
+      expect(settledWithout.sort()).toEqual([
+        'accessPolicy', 'authenticatedSubGraphName', 'confirmationKind', 'materializedVersion',
+        'publishedAt', 'publisherPeerId', 'transactionHash', 'wasAttributedTo',
+      ]);
+      // Readable, but not what the chain records, or peers beside a policy that is no allow list.
+      expect([...refusedAlone]).toEqual(['assertionVersion', 'batchId', 'allowedPeer']);
     });
   });
 
@@ -568,7 +686,10 @@ describe('confirmed VM below a workspace head of another version', () => {
     };
     const exact = (assertionVersion: bigint, blockNumber: number) => (
       chainAtVersionOne(message, { blockNumber }, { getFinalityConfirmations: () => 3 }).handleExactChainReconciledKC(
-        graphReconcileInput(message, { assertionVersion, versionBlock: HEAD, versionSnapshot }),
+        graphReconcileInput(message, {
+          assertionVersion, versionBlock: HEAD, versionSnapshot,
+          blockFloor: { kind: 'finalized-observation', blockNumber: HEAD },
+        }),
         createOperationContext('system'),
       )
     );

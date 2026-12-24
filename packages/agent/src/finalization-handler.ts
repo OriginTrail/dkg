@@ -26,6 +26,7 @@ import {
 import {
   resolvePublicFinalizedMaterializationAuthority,
   type ChainAdapter,
+  type KnowledgeAssetVersionBlockFloor,
   type PublicFinalizedMaterializationVersionSnapshot,
 } from '@origintrail-official/dkg-chain';
 import {
@@ -243,7 +244,10 @@ export interface ChainReconciledKCInput {
   publisherAddress: string;
   kaId: bigint;
   batchId: bigint;
+  /** Orders this materialization among others. It says nothing about how far the chain was seen. */
   versionBlock: number;
+  /** How far the caller has seen the chain, and how it knows. Absent when it does not know. */
+  blockFloor?: KnowledgeAssetVersionBlockFloor;
   authorAddress?: string;
   /** Operation-scoped coherent snapshot; never retained across exact fetches. */
   versionSnapshot?: PublicFinalizedMaterializationVersionSnapshot;
@@ -1253,7 +1257,6 @@ export class FinalizationHandler {
       kaId,
       batchId,
       versionBlock,
-      versionSnapshot,
       signal,
       subGraphName,
       trustedAssertionEvidence,
@@ -1326,12 +1329,7 @@ export class FinalizationHandler {
     // it. A caller with its own evidence asked about that version, not the copy.
     const below = await resolveConfirmedVmBelowWorkspaceHead(this.store, this.chain, {
       contextGraphId, ual, assertionVersion, merkleRoot, publisherAddress, kaId, batchId, subGraphName, signal,
-      headAssertionVersion: source.workspaceHead.assertionVersion,
-      // A version snapshot was read at a confirmed block. Without one, the
-      // version block is the head the caller saw, or 0 if it saw none.
-      blockFloor: versionSnapshot
-        ? { kind: 'finalized-observation', blockNumber: versionSnapshot.blockNumber }
-        : versionBlock > 0 ? { kind: 'observed-head', blockNumber: versionBlock } : undefined,
+      headAssertionVersion: source.workspaceHead.assertionVersion, blockFloor: input.blockFloor,
     });
     this.log.info(ctx, below.status === 'settled'
       ? `Chain-reconcile: confirmed VM version ${below.assertionVersion} of ${ual} is current; its workspace head names version ${source.workspaceHead.assertionVersion}`
@@ -2579,6 +2577,7 @@ export class FinalizationHandler {
       kaId,
       batchId,
       versionBlock,
+      blockFloor: input.blockFloor,
       authorAddress,
       versionSnapshot,
       signal,
