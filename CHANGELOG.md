@@ -64,9 +64,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
   node has no matching record of still waits until sync has written it again.
   The staged version stays as it is. (#4382)
 - A Core collects the proof of an older asset in a large context graph in a
-  fraction of a second. It now reads the asset by name. Before, the store went
-  through the whole graph, which could take longer than its limit of 30 seconds
-  and cost the node that proof. (#4419)
+  fraction of a second. It now reads the asset by name. Before, the store
+  went through the whole graph, which could take longer than its limit of 30
+  seconds and cost the node that proof. (#4419)
 - On Blazegraph, a write to a member graph of a read graph no longer reads
   a whole graph that many assets share only to see whether it is empty: a
   root graph, a shared-memory bucket, the data graph of an on-chain
