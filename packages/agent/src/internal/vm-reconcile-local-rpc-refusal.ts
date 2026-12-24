@@ -85,13 +85,14 @@ export async function observeVmRead<T>(
  * The reads of one slice that failed where the pass goes on without them: the
  * head block, and the reads that resolve one ordinal.
  *
- * Such a slice is asked again shortly only when asking again repeats nothing
- * the slice did. That is so when it did no work: it had no head block, or
- * none of the ordinals it visited could be resolved. And it is so when the
- * ordinals it could not resolve are all that is still outstanding for the
- * graph. Otherwise the next pass reads again what this one resolved and left
- * pending for reasons of its own, and that is the periodic sweep's work, not
- * the retry of a read that was not sent.
+ * Such a slice is asked again shortly only when asking again repeats little of
+ * what the slice did. That is so when it settled nothing: it had no head
+ * block, or every ordinal it visited met a refused read. When that read was
+ * the check of the binding, the next pass resolves the ordinals of this one
+ * slice again. And it is so when the ordinals with a refused read are all that
+ * is still outstanding for the graph. Otherwise the next pass reads again what
+ * this one resolved and left pending for reasons of its own, and that is the
+ * periodic sweep's work, not the retry of a read that was not sent.
  */
 export class VmReconcileRefusedSliceReads {
   #headBlock: unknown;
