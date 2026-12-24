@@ -42,9 +42,10 @@ GC is enabled unless `gc.enabled` is `false`. When enabled, the store:
    could cross a watermark.
 2. Removes abandoned atomic-write `.tmp` files older than `staleTempAgeMs`.
 3. Starts snapshot eviction below `triggerFreeBytes` and deletes eligible
-   `.nq` or legacy `.json` files oldest first. An evicted snapshot's persisted
-   page-index row is deleted with it. If only that fails, the eviction still
-   counts and the failure is logged.
+   `.nq` or legacy `.json` files oldest first. Once the files of the pass
+   are gone, their persisted page-index rows are deleted. The first failure there
+   is logged and leaves the remaining rows to the pass described below; the
+   evictions still count.
 4. Stops when `targetFreeBytes` is available or no eligible files remain.
 5. Never age-evicts a file newer than `minAgeMs`, or a file in use by this
    process.
@@ -54,11 +55,10 @@ GC is enabled unless `gc.enabled` is `false`. When enabled, the store:
 The periodic pass also looks at up to 256 persisted page-index rows, resuming
 where the last one stopped, and removes those whose snapshot file is gone. This
 clears rows left by earlier versions or by an interrupted or failed deletion. A
-row goes only while no reader or writer holds its digest, the file is confirmed
-absent, and the row is still the one that was listed; a row rewritten in between,
-even by another process, stays. Rows are kept while the directory holds no
-snapshot at all, for example because its volume is not mounted. The page index
-is derived data: a missing row is rebuilt from the file on the next paged read.
+row goes only while no reader or writer holds its digest and the file is
+confirmed absent. Rows are kept while the directory holds no snapshot at all, for
+example because its volume is not mounted. The page index is derived data: a
+missing row is rebuilt from the file on the next paged read.
 
 The hard reserve protects the triple store and other node state from an
 `ENOSPC` cascade. It should be lower than the trigger; the target should be at

@@ -5,7 +5,7 @@ import type { Quad } from '@origintrail-official/dkg-storage';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   FileWorkspacePublicSnapshotStore, serializeWorkspacePublicSnapshotQuads,
-  type ListedSnapshotPageIndex, type SnapshotPageIndexRecord, type SnapshotPageIndexStore,
+  type SnapshotPageIndexRecord, type SnapshotPageIndexStore,
 } from '../src/workspace-snapshot-store.js';
 import { snapshotLifecycleGate } from '../src/workspace-snapshot-lifecycle.js';
 import { DIGEST, MemoryPageIndexStore, makeQuads, digestFor, snapshotDirectory, snapshotPath } from './_helpers/workspace-snapshot-store.js';
@@ -246,15 +246,8 @@ it('drains an aborted physical page read before closing its descriptor and relea
 
 describe('sweep of page index rows without a snapshot file', () => {
   class SweepablePageIndexStore extends MemoryPageIndexStore {
-    async list(afterDigest: string, limit: number): Promise<ListedSnapshotPageIndex[]> {
-      return [...this.records.values()].filter(row => row.snapshotDigest > afterDigest)
-        .sort((left, right) => (left.snapshotDigest < right.snapshotDigest ? -1 : 1)).slice(0, limit)
-        .map(({ snapshotDigest, modificationFingerprint }) => ({ snapshotDigest, modificationFingerprint }));
-    }
-
-    async deleteListed(row: ListedSnapshotPageIndex): Promise<boolean> {
-      return this.records.get(row.snapshotDigest)?.modificationFingerprint === row.modificationFingerprint
-        && this.records.delete(row.snapshotDigest);
+    async list(afterDigest: string, limit: number): Promise<string[]> {
+      return [...this.records.keys()].sort().filter(digest => digest > afterDigest).slice(0, limit);
     }
   }
 
@@ -275,7 +268,7 @@ describe('sweep of page index rows without a snapshot file', () => {
     let free = 100 * GIB;
     const store = new FileWorkspacePublicSnapshotStore(directory, pageIndexes, {
       gc: { triggerFreeBytes: 2 * GIB, targetFreeBytes: 2 * GIB, hardReserveBytes: 0, minAgeMs: 60_000 },
-      getAvailableBytes: async () => free, log: message => { logs.push(message); },
+      getAvailableBytes: async () => free, isSnapshotReferenced: async () => false, log: message => { logs.push(message); },
     });
     store.stopGarbageCollection();
     try {
@@ -344,34 +337,55 @@ describe('sweep of page index rows without a snapshot file', () => {
     });
   });
 
-  it('keeps a row that another process rewrites after the file was found missing', async () => {
+  it('frees the disk before a locked database is asked, asks it once, and sweeps the rows in the next pass', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const pageIndexes = new SweepablePageIndexStore();
-    await withStore(pageIndexes, async ({ store, logs }) => {
-      await pageIndexes.upsert(orphanRow(orphan));
-      const rewritten = { ...orphanRow(orphan), modificationFingerprint: '2:2' };
-      const deleteListed = pageIndexes.deleteListed.bind(pageIndexes);
-      vi.spyOn(pageIndexes, 'deleteListed').mockImplementationOnce(async row => {
-        await pageIndexes.upsert(rewritten);
-        return deleteListed(row);
+    const list = vi.spyOn(pageIndexes, 'list');
+    const evicted = [2, 3, 4, 5, 6, 7].map(digestFor);
+    try {
+      await withStore(pageIndexes, async ({ directory, store, logs, setFree }) => {
+        // SQLite blocks for its whole busy timeout, which is as long as the time budget of the pass.
+        const deleteRow = vi.spyOn(pageIndexes, 'delete').mockImplementationOnce(async () => {
+          vi.setSystemTime(Date.now() + 5_000);
+          for (const digest of evicted) {
+            await expect(stat(snapshotPath(directory, digest))).rejects.toMatchObject({ code: 'ENOENT' });
+          }
+          throw new Error('database is locked');
+        });
+        for (const digest of evicted) {
+          await store.putSnapshot({ digest, quads: makeQuads(3, 'evicted') });
+          await utimes(snapshotPath(directory, digest), 0, 0);
+        }
+        setFree(GIB);
+        expect(await store.collectGarbage()).toMatchObject({ deletedSnapshots: 6, failedDeletions: 0 });
+        expect(deleteRow).toHaveBeenCalledOnce();
+        expect(list).not.toHaveBeenCalled();
+        expect(logs).toEqual([expect.stringContaining('database is locked')]);
+        expect([...pageIndexes.records.keys()].sort()).toEqual([present, ...evicted]);
+        await store.collectGarbage();
+        expect([...pageIndexes.records.keys()]).toEqual([present]);
       });
-      await store.collectGarbage();
-      expect(pageIndexes.records.get(orphan)).toEqual(rewritten);
-      expect(logs).toEqual([]);
-    });
+    } finally { vi.useRealTimers(); }
   });
 
-  it('retries a row that a pressure eviction could not remove', async () => {
+  it('keeps the row of a snapshot that is stored again before its old row is removed', async () => {
     const pageIndexes = new SweepablePageIndexStore();
-    vi.spyOn(pageIndexes, 'delete').mockRejectedValueOnce(new Error('database or disk is full'));
+    const next = digestFor(3);
     await withStore(pageIndexes, async ({ directory, store, setFree }) => {
-      await store.putSnapshot({ digest: orphan, quads: makeQuads(3, 'evicted') });
-      await utimes(snapshotPath(directory, orphan), 0, 0);
+      for (const digest of [orphan, next]) {
+        await store.putSnapshot({ digest, quads: makeQuads(3, 'evicted') });
+        await utimes(snapshotPath(directory, digest), digest === orphan ? 0 : 1, 0);
+      }
+      const deleteRow = pageIndexes.delete.bind(pageIndexes);
+      vi.spyOn(pageIndexes, 'delete').mockImplementationOnce(async digest => {
+        await deleteRow(digest);
+        setFree(100 * GIB); // a write on a short disk would wait for this very pass
+        await store.putSnapshot({ digest: next, quads: makeQuads(300, 'again') });
+      });
       setFree(GIB);
-      expect(await store.collectGarbage()).toMatchObject({ deletedSnapshots: 1, failedDeletions: 0 });
-      await expect(stat(snapshotPath(directory, orphan))).rejects.toMatchObject({ code: 'ENOENT' });
-      expect([...pageIndexes.records.keys()].sort()).toEqual([present, orphan]);
-      await store.collectGarbage();
-      expect([...pageIndexes.records.keys()]).toEqual([present]);
+      expect(await store.collectGarbage()).toMatchObject({ deletedSnapshots: 2, failedDeletions: 0 });
+      expect([...pageIndexes.records.keys()].sort()).toEqual([present, next]);
+      expect(await store.getSnapshotPage(next, 256, 1)).toEqual(makeQuads(300, 'again').slice(256, 257));
     });
   });
 
@@ -381,7 +395,7 @@ describe('sweep of page index rows without a snapshot file', () => {
       const next = digestFor(3);
       for (const digest of [orphan, next]) await pageIndexes.upsert(orphanRow(digest));
       vi.spyOn(pageIndexes, 'list').mockRejectedValueOnce(new Error('database is locked'));
-      vi.spyOn(pageIndexes, 'deleteListed').mockRejectedValueOnce(new Error('disk I/O error'));
+      vi.spyOn(pageIndexes, 'delete').mockRejectedValueOnce(new Error('disk I/O error'));
       for (const reason of ['database is locked', 'disk I/O error']) {
         expect(await store.collectGarbage()).toMatchObject({ failedDeletions: 0 });
         expect(logs.splice(0)).toEqual([`[SWM-SNAPSHOT-GC] page index sweep stopped: ${reason}`]);
@@ -404,7 +418,7 @@ describe('sweep of page index rows without a snapshot file', () => {
     });
   });
 
-  it('keeps every row in an index store that cannot list or conditionally delete', async () => {
+  it('keeps every row in an index store that cannot list its rows', async () => {
     const pageIndexes = new MemoryPageIndexStore();
     await withStore(pageIndexes, async ({ store, logs }) => {
       await pageIndexes.upsert(orphanRow(orphan));

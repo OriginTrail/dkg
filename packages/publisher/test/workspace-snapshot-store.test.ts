@@ -744,7 +744,7 @@ describe('FileWorkspacePublicSnapshotStore GC v1', () => {
       // The code a vanished file has: the snapshot was deleted here, it was not already missing.
       ['rejects with ENOENT', async () => { throw Object.assign(new Error('database or disk is full'), { code: 'ENOENT' }); }],
       ['throws at once', () => { throw new Error('database or disk is full'); }],
-    ])('still evicts every candidate when the index store %s', async (_name, failingDelete) => {
+    ])('still evicts every candidate, and asks only once, when the index store %s', async (_name, failingDelete) => {
       const pageIndexes = new MemoryPageIndexStore();
       const deleteRow = vi.spyOn(pageIndexes, 'delete').mockImplementation(failingDelete);
       await withPressure(pageIndexes, async ({ directory, store, logs, age, fillDisk }) => {
@@ -756,13 +756,11 @@ describe('FileWorkspacePublicSnapshotStore GC v1', () => {
 
         expect(await store.collectGarbage()).toMatchObject({ deletedSnapshots: 2, failedDeletions: 0 });
 
-        expect(deleteRow.mock.calls).toEqual([[evicted], [kept]]);
         for (const digest of [evicted, kept]) {
           await expect(stat(snapshotPath(directory, digest))).rejects.toMatchObject({ code: 'ENOENT' });
-          expect(logs.filter((message) => message.includes(digest.slice('sha256:'.length)))).toEqual([
-            expect.stringContaining('database or disk is full'),
-          ]);
         }
+        expect(deleteRow.mock.calls).toEqual([[evicted]]);
+        expect(logs).toEqual([expect.stringContaining('database or disk is full')]);
         // The leftover row is harmless: absent stays absent, and a new copy gets a new index.
         expect(await store.getSnapshotPage(evicted, 0, 10)).toBeNull();
         expect(await store.getSnapshot(evicted)).toBeNull();

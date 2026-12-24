@@ -4,8 +4,6 @@ import type {
 } from '@origintrail-official/dkg-publisher';
 import type { DashboardDB } from '@origintrail-official/dkg-node-ui';
 
-type ListedSnapshotPageIndex = Pick<SnapshotPageIndexRecord, 'snapshotDigest' | 'modificationFingerprint'>;
-
 interface SnapshotPageIndexRow {
   snapshot_digest: string;
   format_version: number;
@@ -84,19 +82,12 @@ export class SqliteSnapshotPageIndexStore implements SnapshotPageIndexStore {
       .run(snapshotDigest);
   }
 
-  async list(afterDigest: string, limit: number): Promise<ListedSnapshotPageIndex[]> {
+  async list(afterDigest: string, limit: number): Promise<string[]> {
     return this.dashboard.db.prepare(`
-      SELECT snapshot_digest AS snapshotDigest, modification_fingerprint AS modificationFingerprint
-      FROM snapshot_page_indexes
+      SELECT snapshot_digest FROM snapshot_page_indexes
       WHERE snapshot_digest > ?
       ORDER BY snapshot_digest
       LIMIT ?
-    `).all(afterDigest, limit) as ListedSnapshotPageIndex[];
-  }
-
-  async deleteListed(row: ListedSnapshotPageIndex): Promise<boolean> {
-    return this.dashboard.db.prepare(`
-      DELETE FROM snapshot_page_indexes WHERE snapshot_digest = ? AND modification_fingerprint = ?
-    `).run(row.snapshotDigest, row.modificationFingerprint).changes > 0;
+    `).pluck().all(afterDigest, limit) as string[];
   }
 }

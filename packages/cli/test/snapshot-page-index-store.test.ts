@@ -92,27 +92,18 @@ describe('SqliteSnapshotPageIndexStore', () => {
     expect(await store.get(other.snapshotDigest)).toEqual(other);
   });
 
-  it('lists rows in digest order and deletes a listed row only while it is unchanged', async () => {
+  it('lists digests in order, a page at a time', async () => {
     directory = await mkdtemp(join(tmpdir(), 'dkg-snapshot-index-db-'));
     dashboard = new DashboardDB({ dataDir: directory });
     const store = new SqliteSnapshotPageIndexStore(dashboard);
     const digests = ['a', 'b', 'c'].map((digit) => `sha256:${digit.repeat(64)}`);
-    const row = (snapshotDigest: string) => ({ ...makeRecord(new Uint8Array(16), 'listed'), snapshotDigest });
-    const listed = digests.map((snapshotDigest) => (
-      { snapshotDigest, modificationFingerprint: row(snapshotDigest).modificationFingerprint }));
-    for (const digest of [...digests].reverse()) await store.upsert(row(digest));
+    for (const snapshotDigest of [...digests].reverse()) {
+      await store.upsert({ ...makeRecord(new Uint8Array(16), 'listed'), snapshotDigest });
+    }
 
-    expect(await store.list('', 2)).toEqual(listed.slice(0, 2));
-    expect(await store.list(digests[1]!, 2)).toEqual(listed.slice(2));
+    expect(await store.list('', 2)).toEqual(digests.slice(0, 2));
+    expect(await store.list(digests[1]!, 2)).toEqual(digests.slice(2));
     expect(await store.list(digests[2]!, 2)).toEqual([]);
-
-    const rewritten = { ...row(digests[0]!), modificationFingerprint: 'mtimeMs:3;ctimeMs:4' };
-    await store.upsert(rewritten);
-    expect(await store.deleteListed(listed[0]!)).toBe(false);
-    expect(await store.get(digests[0]!)).toEqual(rewritten);
-    expect(await store.deleteListed(listed[1]!)).toBe(true);
-    expect(await store.deleteListed(listed[1]!)).toBe(false);
-    expect((await store.list('', 10)).map((entry) => entry.snapshotDigest)).toEqual([digests[0], digests[2]]);
   });
 
   it('removes the SQLite row with an evicted snapshot, and sweeps a row that was orphaned earlier', async () => {
@@ -135,7 +126,7 @@ describe('SqliteSnapshotPageIndexStore', () => {
     availableBytes = 0;
 
     expect(await snapshots.collectGarbage()).toMatchObject({ deletedSnapshots: 1, failedDeletions: 0 });
-    expect((await pageIndexes.list('', 10)).map((entry) => entry.snapshotDigest)).toEqual([kept]);
+    expect(await pageIndexes.list('', 10)).toEqual([kept]);
     expect(await snapshots.getSnapshotPage(kept, 0, 1)).toEqual(quads);
   });
 
