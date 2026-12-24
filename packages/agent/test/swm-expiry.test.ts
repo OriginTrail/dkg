@@ -168,6 +168,13 @@ describe('shared-memory expiry', () => {
       .toEqual(['agent.swmCleanup.expiredOperations']);
     expect(await size(inner, assetGraph(1))).toBe(2);
 
+    // A share that names one of these entities expires later: the entity stays with the one that is kept.
+    await inner.insert(operation('later', HOUR, [other]));
+    await expect(run()).resolves.toBe(1);
+    expect([await size(inner, DATA, other), await size(inner, DATA, child(other)), await size(inner, META, other)]).toEqual([1, 1, 1]);
+    expect(await size(inner, META)).toBe(record + 2);
+    expect([...owned.get(CG)!.keys()]).toEqual([root, other]);
+
     // The mark goes with the operation.
     expect(await size(inner, STORAGE_ACK_LEDGER_GRAPH)).toBe(2);
     await inner.update!(storageAckLedgerOrphansDeleteUpdate());
@@ -175,6 +182,25 @@ describe('shared-memory expiry', () => {
     await inner.deleteByPattern({ graph: META, subject: `urn:dkg:share:${CG}:stays` });
     await inner.update!(storageAckLedgerOrphansDeleteUpdate());
     expect(await size(inner, STORAGE_ACK_LEDGER_GRAPH)).toBe(0);
+  });
+
+  it('lets an entity go only with the last operation that names it', async () => {
+    const store = open();
+    const n = 60; // three operations each: more than one step takes, in whatever order they come
+    await store.insert(Array.from({ length: n }, (_, i) => [
+      ...operation(`stays-${i}`, HOUR, [`urn:in:asset:${i}`, `urn:kept:${i}`]), quad(assetGraph(i), `urn:in:asset:${i}`),
+      ...operation(`beside-${i}`, HOUR, [`urn:kept:${i}`, `urn:twice:${i}`]), ...operation(`again-${i}`, HOUR, [`urn:twice:${i}`]),
+      ...[`urn:kept:${i}`, `urn:twice:${i}`].flatMap((root) => [quad(DATA, root), quad(DATA, child(root)), quad(META, root, WORKSPACE_OWNER_PREDICATE, '"peer"')]),
+    ]).flat());
+    await store.insert([...operation('old', HOUR, ['urn:shared:again']), ...operation('new', 0, ['urn:shared:again']), quad(DATA, 'urn:shared:again')]);
+
+    await expect(host(store).run()).resolves.toBe(2 * n + 1);
+
+    const left = await store.query(`SELECT ?s WHERE { GRAPH <${DATA}> { ?s ?p ?o } }`);
+    expect(left.type === 'bindings' ? left.bindings.map(({ s }) => s).sort() : left).toEqual([
+      'urn:shared:again', ...Array.from({ length: n }, (_, i) => [`urn:kept:${i}`, child(`urn:kept:${i}`)]).flat(),
+    ].sort());
+    for (const i of [0, n - 1]) expect([await size(store, META, `urn:kept:${i}`), await size(store, META, `urn:twice:${i}`)]).toEqual([1, 0]);
   });
 
   it('keeps an old share that is spread over more graphs than one lookup names', async () => {
