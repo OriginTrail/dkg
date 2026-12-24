@@ -43,7 +43,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
   One run, every 15 minutes, removes up to 1,000 expired shares, and the log
   says when more are waiting. A node that was behind works its old shares off
   after the update, about half a day for 50,000 of them. What a newer share
-  also holds stays. (#4420)
+  also holds stays. So does a share made with 10.0.6 or earlier that lies in
+  the graph of its asset, because nothing on the node tells whether that asset
+  was published. (#4420, #4429)
 - A node whose store has no fast listing of its named graphs, such as
   Blazegraph, no longer reads that whole list several times in a row while
   it writes. The node keeps the list itself and checks it against the store
