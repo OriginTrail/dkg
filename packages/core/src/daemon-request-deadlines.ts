@@ -1,10 +1,12 @@
 /**
  * Client-side deadlines for daemon HTTP requests, shared by the CLI and MCP
  * clients so both give every route the same deadline and read the same
- * environment overrides. Below them, how long a client waits before it repeats
- * a request the daemon answered with its retryable authority 503.
+ * environment overrides. Below them, when an agent client repeats a read the
+ * daemon answered with "try again shortly", and how long a client waits before
+ * it repeats a request answered with the retryable authority 503.
  */
 
+import { retryAfterMs } from '../runtime/daemon-authority-retry.mjs';
 import { MAX_NODE_TIMER_DELAY_MS } from './node-timer.js';
 
 /** Deadline for GET reads, which answer from local daemon state. */
@@ -130,6 +132,67 @@ export function resolveDaemonRequestDeadlines(
     longTimeoutMs,
     timeoutMsFor: (route: DaemonRequestRoute) => byClass[classifyDaemonRequestDeadline(route)],
   });
+}
+
+/** How often a read is asked again, and the longest it waits before each time. */
+export const DAEMON_READ_REPEATS = 2;
+export const DAEMON_READ_REPEAT_MAX_WAIT_MS = 5_000;
+
+/** The wait when the daemon names none, and the time a repeat must have left to be answered in. */
+const DEFAULT_READ_REPEAT_WAIT_MS = 1_000;
+const READ_REPEAT_MARGIN_MS = 1_000;
+
+/** The daemon's request to try again shortly: a 503 with `retryable: true`. */
+export interface DaemonRetryRequest {
+  readonly afterMs: number;
+  /** The same in words, for the error a client reports. */
+  readonly hint: string;
+}
+
+/** Only these are harmless to repeat for sure: GET requests, and the query route, which only reads. */
+function isDaemonRead({ method, path }: DaemonRequestRoute): boolean {
+  return method === 'GET' || (method === 'POST' && withoutQuery(path) === '/api/query');
+}
+
+/** What the daemon asks for in this answer, or `undefined` when it does not ask to try again. */
+export function daemonRetryRequest(
+  route: DaemonRequestRoute,
+  answer: Pick<Response, 'status' | 'headers'>,
+  body: unknown,
+): DaemonRetryRequest | undefined {
+  if (answer.status !== 503) return undefined;
+  const { retryable, outcome } = (body ?? {}) as { retryable?: unknown; outcome?: unknown };
+  if (retryable !== true) return undefined;
+  const afterMs = retryAfterMs(answer.headers.get('retry-after')) ?? DEFAULT_READ_REPEAT_WAIT_MS;
+  const hint = `The node asks to try again after ${Math.ceil(afterMs / 1_000)} s`;
+  if (isDaemonRead(route)) return { afterMs, hint: `${hint}.` };
+  const applied = outcome === 'indeterminate' ? ' It may already have been applied, in full or in part.' : '';
+  return { afterMs, hint: `${hint}, with the same request.${applied}` };
+}
+
+/**
+ * Send a request, and a read again while the daemon asks to try again shortly.
+ * `send` rejects with an error whose `retry` is the {@link daemonRetryRequest}
+ * of the answer. That error stands when the request is not a read, the repeats
+ * are spent, the daemon asks for a longer wait than a repeat may take, or the
+ * caller's `timeoutMs` has no room for the wait and another answer.
+ */
+export async function repeatDaemonRead<T>(
+  route: DaemonRequestRoute,
+  timeoutMs: number,
+  send: () => Promise<T>,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (let repeats = isDaemonRead(route) ? DAEMON_READ_REPEATS : 0; ; repeats -= 1) {
+    try {
+      return await send();
+    } catch (err) {
+      const waitMs = (err as { retry?: DaemonRetryRequest } | null | undefined)?.retry?.afterMs;
+      if (repeats === 0 || waitMs === undefined || waitMs > DAEMON_READ_REPEAT_MAX_WAIT_MS
+        || Date.now() + waitMs + READ_REPEAT_MARGIN_MS >= deadline) throw err;
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+  }
 }
 
 // Preserve the public client API while scripts execute this same build-free policy.

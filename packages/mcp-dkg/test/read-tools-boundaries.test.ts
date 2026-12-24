@@ -368,7 +368,7 @@ describe('an entity read while shared memory is not ready', () => {
       if (!init?.body) return Response.json({ agentAddress: '0xabc' });
       const body = JSON.parse(String(init.body)) as { graphSuffix?: string; sparql?: string };
       if (body.graphSuffix === '_shared_memory') {
-        return Response.json(sharedAnswer.body, { status: sharedAnswer.status });
+        return Response.json(sharedAnswer.body, { status: sharedAnswer.status, headers: { 'Retry-After': '0' } });
       }
       return Response.json(bindings(body.sparql?.includes('?p ?o') ? rows : []));
     });
