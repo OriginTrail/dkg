@@ -17,9 +17,9 @@
  * work. It records what HAS happened so diagnostics and future crash
  * recovery code can deduce what to do next.
  *
- * The prover's writes are best-effort (`BestEffortProverWal`): when one
- * fails, for example on a full disk, its entry is missing here. Recovery
- * code must not assume that the log is complete.
+ * The prover goes on when a write fails, for example on a full disk, and
+ * that entry is then missing here: recovery code must not assume that the
+ * log is complete.
  *
  * Format: JSONL, one transition per line, append-only, fsync after
  * each write. Backends: in-memory (tests) and file (prod).
@@ -148,19 +148,17 @@ export class InMemoryProverWal implements ProverWal {
  * A future rotate-by-epoch-window pass is on the plan but not v1.
  */
 export class FileProverWal implements ProverWal {
-  private readonly cache: ProverWalEntry[] = [];
-  private needsSeparator = false;
-  private tail = Promise.resolve();
-  private closing?: Promise<void>;
+  private cache: ProverWalEntry[] = [];
+  private handle: fs.FileHandle | null = null;
 
-  private constructor(private readonly handle: fs.FileHandle) {}
+  private constructor(private readonly path: string) {}
 
   static async open(path: string): Promise<FileProverWal> {
+    const wal = new FileProverWal(path);
     await mkdirP(path);
-    const wal = new FileProverWal(await fs.open(path, 'a+'));
+    // Read existing entries, then open for append.
     try {
-      const existing = await wal.handle.readFile('utf8');
-      wal.needsSeparator = existing.length > 0 && !existing.endsWith('\n');
+      const existing = await fs.readFile(path, 'utf8');
       for (const line of existing.split('\n')) {
         if (!line.trim()) continue;
         try {
@@ -171,31 +169,21 @@ export class FileProverWal implements ProverWal {
           // can produce a partial last line — we discard it.
         }
       }
-    } catch (err) {
-      await wal.handle.close();
-      throw err;
+    } catch (err: unknown) {
+      const e = err as { code?: string };
+      if (e.code !== 'ENOENT') throw err;
     }
+    wal.handle = await fs.open(path, 'a+');
     return wal;
   }
 
-  append(entry: ProverWalEntry): Promise<void> {
-    if (this.closing) return Promise.reject(new Error('WAL closed'));
-    // Capture the transition now, before the caller can reuse the entry.
-    const snapshot = { ...entry, ...(entry.error && { error: { ...entry.error } }) };
-    // writeFile can split one line across syscalls. Keep the entire record
-    // ordered, and report an error only to the caller whose write failed.
-    const appended = this.tail.then(() => this.writeRecord(snapshot));
-    this.tail = appended.catch(() => undefined);
-    return appended;
-  }
-
-  private async writeRecord(entry: ProverWalEntry): Promise<void> {
-    // A crash or ENOSPC can leave an unterminated prefix. Keep the next
-    // successful record parseable even if the process never restarted.
-    const line = (this.needsSeparator ? '\n' : '') + JSON.stringify(entry) + '\n';
-    this.needsSeparator = true;
-    await this.handle.writeFile(line);
-    this.needsSeparator = false;
+  async append(entry: ProverWalEntry): Promise<void> {
+    if (!this.handle) throw new Error('WAL closed');
+    const line = JSON.stringify(entry) + '\n';
+    // After a torn last line the entry starts a line of its own, or the next
+    // open would lose it with the torn one. `appendFile` writes the whole line
+    // or rejects; a single `write` can stop short without an error.
+    await this.handle.appendFile((await endsTorn(this.handle)) ? `\n${line}` : line);
     await this.handle.sync();
     this.cache.push(entry);
   }
@@ -211,10 +199,20 @@ export class FileProverWal implements ProverWal {
     return undefined;
   }
 
-  close(): Promise<void> {
-    this.closing ??= this.tail.then(() => this.handle.close());
-    return this.closing;
+  async close(): Promise<void> {
+    if (this.handle) {
+      await this.handle.close();
+      this.handle = null;
+    }
   }
+}
+
+/** Whether the file ends inside a line: a crash or a full disk cut the last write short. */
+async function endsTorn(handle: fs.FileHandle): Promise<boolean> {
+  const { size } = await handle.stat();
+  if (size === 0) return false;
+  const { buffer } = await handle.read(Buffer.alloc(1), 0, 1, size - 1);
+  return buffer[0] !== 0x0a;
 }
 
 async function mkdirP(filePath: string): Promise<void> {

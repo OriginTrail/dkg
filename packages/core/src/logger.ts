@@ -1,4 +1,3 @@
-import { Console } from 'node:console';
 import { randomUUID } from 'node:crypto';
 import { currentTraceIds } from './telemetry-api.js';
 
@@ -87,14 +86,6 @@ export function formatLogRecord(
  */
 export class Logger {
   private static sink: LogSink | null = null;
-  private static output?: Console;
-
-  // Redirected stdio can fail asynchronously (for example, a WAL warning
-  // on a full disk). Node's Console handles the stream error for each write
-  // without installing a permanent process-wide error listener.
-  private static consoleOutput(): Console {
-    return Logger.output ??= new Console({ stdout: process.stdout, stderr: process.stderr, ignoreErrors: true });
-  }
   private readonly prefix: string;
 
   static setSink(sink: LogSink | null): void {
@@ -128,17 +119,17 @@ export class Logger {
   }
 
   info(ctx: OperationContext, message: string): void {
-    Logger.consoleOutput().info('%s', this.format('info', ctx, message));
+    process.stdout.write(this.format('info', ctx, message));
     this.emit('info', ctx, message);
   }
 
   warn(ctx: OperationContext, message: string): void {
-    Logger.consoleOutput().warn('%s', this.format('warn', ctx, message));
+    process.stderr.write(this.format('warn', ctx, message));
     this.emit('warn', ctx, message);
   }
 
   error(ctx: OperationContext, message: string): void {
-    Logger.consoleOutput().error('%s', this.format('error', ctx, message));
+    process.stderr.write(this.format('error', ctx, message));
     this.emit('error', ctx, message);
   }
 
@@ -152,7 +143,7 @@ export class Logger {
       message,
     }, {
       includeLevel: level === 'warn' || level === 'error',
-      trailingNewline: false,
+      trailingNewline: true,
     });
   }
 }
