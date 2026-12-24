@@ -103,11 +103,16 @@ describe('handleEventsQuery', () => {
     expect(event.readPoint).toEqual({ id: 'urn:epc:id:sgln:4012345.00001.0' });
     expect(event.bizLocation).toEqual({ id: 'urn:epc:id:sgln:4012345.00001.0' });
 
-    expect(calls).toHaveLength(1);
-    expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:test-cg>');
-    // The events query references the CG's `_private` partition, so the
-    // engine must be told to allow it (else the scope guard rejects it).
-    expect(calls[0].opts).toEqual({ contextGraphId: CONTEXT_GRAPH_ID, includePrivate: true });
+    // One query finds the events of the page and one reads their fields.
+    expect(calls).toHaveLength(2);
+    for (const { sparql, opts } of calls) {
+      expect(sparql).toContain('GRAPH <did:dkg:context-graph:test-cg>');
+      // The events query references the CG's `_private` partition, so the
+      // engine must be told to allow it (else the scope guard rejects it).
+      expect(opts).toEqual({ contextGraphId: CONTEXT_GRAPH_ID, includePrivate: true });
+    }
+    const graphs = calls.map(({ sparql }) => [...new Set(sparql.match(/GRAPH <[^>]+>/g))].sort());
+    expect(graphs[0]).toEqual(graphs[1]);
   });
 
   it('returns multiple events in eventList', async () => {
@@ -199,7 +204,7 @@ describe('handleEventsQuery', () => {
         'dkg:ual': 'did:dkg:mock:no-filter-2',
       }),
     ]);
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(2);
   });
 
   it('throws EpcisQueryError with 400 when date range is invalid', async () => {
@@ -316,7 +321,7 @@ describe('handleEventsQuery', () => {
   });
 
   it('defaults to perPage=30 (requests 31 from SPARQL)', async () => {
-    const { engine, calls } = createTrackingQueryEngine([]);
+    const { engine, calls } = createTrackingQueryEngine([makeBindings()]);
 
     await handleEventsQuery(
       new URLSearchParams(''),
@@ -324,7 +329,8 @@ describe('handleEventsQuery', () => {
     );
 
     expect(calls[0].sparql).toContain('LIMIT 31');
-    expect(calls[0].sparql).toContain('OFFSET 0');
+    expect(calls[1].sparql).toContain('LIMIT 31');
+    expect(calls[1].sparql).toContain('OFFSET 0');
   });
 
   it('queries finalized canonical partition by default', async () => {

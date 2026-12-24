@@ -98,8 +98,43 @@ function epcisResponseFieldPattern(property: string): string {
  * - Data lives in GRAPH <did:dkg:context-graph:{id}>
  * - UAL provenance is resolved via OPTIONAL join to GRAPH <did:dkg:context-graph:{id}/_meta>
  * - Groups by ?event (the event URI) instead of ?ual (the graph URI)
+ *
+ * A store reads the fields of every matching event before it applies LIMIT.
+ * Pass the `events` found by `buildEpcisPageQuery` for the same params to read
+ * the fields of only those events. The rows returned are the same.
  */
-export function buildEpcisQuery(params: EpcisQueryParams, contextGraphId: string): string {
+export function buildEpcisQuery(params: EpcisQueryParams, contextGraphId: string, events?: readonly string[]): string {
+  return buildEventQuery(params, contextGraphId, { select: 'rows', events });
+}
+
+/**
+ * Find the events that can have a row in the requested page, without reading
+ * the fields that only the response needs: same filters, same order.
+ *
+ * An event has one row per combination of its field values and assets, so this
+ * query can't know how many rows come before the page. But each (event, time)
+ * pair has at least one row, so the first offset + limit pairs always contain
+ * the first offset + limit rows. `buildEpcisQuery` then applies the offset.
+ */
+export function buildEpcisPageQuery(params: EpcisQueryParams, contextGraphId: string): string {
+  return buildEventQuery(params, contextGraphId, { select: 'page' });
+}
+
+/** The row limit and offset of a request. */
+export function epcisPageBounds(params: EpcisQueryParams): { limit: number; offset: number } {
+  const limit = Math.min(Math.max(params.limit ?? 100, 1), 1000);
+  const offset = Math.max(params.offset ?? 0, 0);
+  if (!Number.isSafeInteger(offset) || offset > 10_000) {
+    throw new EpcisQueryInputError('offset must be a safe integer no greater than 10000');
+  }
+  return { limit, offset };
+}
+
+function buildEventQuery(
+  params: EpcisQueryParams,
+  contextGraphId: string,
+  read: { select: 'page' } | { select: 'rows'; events?: readonly string[] },
+): string {
   const eventType = params.eventType ? resolveEpcisQueryEventType(params.eventType) : undefined;
   const eventTypeIri = eventType?.iri;
   if (params.eventType && !eventTypeIri) {
@@ -132,6 +167,8 @@ export function buildEpcisQuery(params: EpcisQueryParams, contextGraphId: string
   const sharedRequiredPatterns: string[] = [];
   const filterClauses: string[] = [];
   const optionalClauses: string[] = [];
+  // Every page is ordered by the event time, so the page query needs it too.
+  const orderClauses: string[] = [];
 
   // New captures retain auxiliary RDF classes but declare exactly one EPCIS
   // discriminator. Unmarked historical rows use vocabulary and shape evidence.
@@ -148,7 +185,7 @@ export function buildEpcisQuery(params: EpcisQueryParams, contextGraphId: string
   for (const { field, required } of timingFields) {
     const binding = epcisResponseFieldPattern(field);
     if (required) sharedRequiredPatterns.push(binding);
-    else optionalClauses.push(`OPTIONAL ${binding}`);
+    else (field === 'eventTime' ? orderClauses : optionalClauses).push(`OPTIONAL ${binding}`);
   }
 
   // eventID filter — matches the RDF subject (the event's @id / rootEntity)
@@ -286,15 +323,12 @@ export function buildEpcisQuery(params: EpcisQueryParams, contextGraphId: string
   }
 
   // Pagination
-  const limit = Math.min(Math.max(params.limit ?? 100, 1), 1000);
-  const offset = Math.max(params.offset ?? 0, 0);
-  if (!Number.isSafeInteger(offset) || offset > 10_000) {
-    throw new EpcisQueryInputError('offset must be a safe integer no greater than 10000');
-  }
+  const { limit, offset } = epcisPageBounds(params);
   const graphBody = (source: 'public' | 'anchored-private') => [
     ...sharedRequiredPatterns,
     ...(!eventTypeIri ? [buildEpcisEventDiscoveryPattern({ metaGraph, source, partition })] : []),
-    ...optionalClauses,
+    ...orderClauses,
+    ...(read.select === 'rows' ? optionalClauses : []),
   ].join('\n      ');
   const publicGraphBody = graphBody('public');
   // Private SWM payloads are readable before finalization and can contain
@@ -303,18 +337,14 @@ export function buildEpcisQuery(params: EpcisQueryParams, contextGraphId: string
   // require an EPCIS event-time predicate as the additional positive shape
   // evidence so document and vocabulary resources remain excluded.
   const privateGraphBody = graphBody('anchored-private');
-
-  // sparql-scan-allow: R3 -- Exact CG graphs, LIMIT <=1000 and checked OFFSET <=10000 bound each request.
-  return `${PREFIXES}
-SELECT ?event ?eventType ?eventTime ?eventTimeZoneOffset ?bizStep ?bizLocation ?disposition ?readPoint ?action ?parentID ?configurationId ?shipmentId ?ual
-  (GROUP_CONCAT(DISTINCT STR(?epc); SEPARATOR=", ") AS ?epcList)
-  (GROUP_CONCAT(DISTINCT STR(?childEPCs); SEPARATOR=", ") AS ?childEPCList)
-  (GROUP_CONCAT(DISTINCT STR(?inputEPCList); SEPARATOR=", ") AS ?inputEPCs)
-  (GROUP_CONCAT(DISTINCT STR(?outputEPCList); SEPARATOR=", ") AS ?outputEPCs)
-WHERE {
-  {
+  // Keep VALUES inside the GRAPH blocks: outside them, Oxigraph needed 16 s for a
+  // page from 2,000 events.
+  const events = read.select === 'rows' && read.events
+    ? `VALUES ?event { ${read.events.map(sparqlIri).join(' ')} }
+      ` : '';
+  const matches = `{
     GRAPH <${publicGraph}> {
-      ?event a ?_rawEventType .
+      ${events}?event a ?_rawEventType .
       ${publicGraphBody}
     }
   }
@@ -324,11 +354,35 @@ WHERE {
       ?event dkg:privateDataAnchor "true" .
     }
     GRAPH <${privateGraph}> {
-      ?event a ?_rawEventType .
+      ${events}?event a ?_rawEventType .
       ${privateGraphBody}
     }
   }
-  ${filterClauses.join('\n  ')}
+  ${filterClauses.join('\n  ')}`;
+  const order = 'DESC(COALESCE(xsd:dateTime(STR(?eventTime)), "0001-01-01T00:00:00Z"^^xsd:dateTime)) ?event';
+
+  if (read.select === 'page') {
+    return `${PREFIXES}
+SELECT DISTINCT ?event ?eventTime
+WHERE {
+  ${matches}
+}
+ORDER BY ${order}
+LIMIT ${offset + limit}`;
+  }
+
+  // The fields that tell the rows of one event apart. They also end the order:
+  // without them those rows could change places between two pages.
+  const rowFields = '?eventType ?eventTime ?eventTimeZoneOffset ?bizStep ?bizLocation ?disposition ?readPoint ?action ?parentID ?configurationId ?shipmentId ?ual';
+  // sparql-scan-allow: R3 -- Exact CG graphs, LIMIT <=1000 and checked OFFSET <=10000 bound each request.
+  return `${PREFIXES}
+SELECT ?event ${rowFields}
+  (GROUP_CONCAT(DISTINCT STR(?epc); SEPARATOR=", ") AS ?epcList)
+  (GROUP_CONCAT(DISTINCT STR(?childEPCs); SEPARATOR=", ") AS ?childEPCList)
+  (GROUP_CONCAT(DISTINCT STR(?inputEPCList); SEPARATOR=", ") AS ?inputEPCs)
+  (GROUP_CONCAT(DISTINCT STR(?outputEPCList); SEPARATOR=", ") AS ?outputEPCs)
+WHERE {
+  ${matches}
   OPTIONAL {
     GRAPH <${metaGraph}> {
       { ?ka dkg:rootEntity ?event . ?ka dkg:partOf ?ual . }
@@ -337,8 +391,8 @@ WHERE {
     }
   }
 }
-GROUP BY ?event ?eventType ?eventTime ?eventTimeZoneOffset ?bizStep ?bizLocation ?disposition ?readPoint ?action ?parentID ?configurationId ?shipmentId ?ual
-ORDER BY DESC(COALESCE(xsd:dateTime(STR(?eventTime)), "0001-01-01T00:00:00Z"^^xsd:dateTime)) ?event
+GROUP BY ?event ${rowFields}
+ORDER BY ${order} ${rowFields}
 LIMIT ${limit}
 OFFSET ${offset}`;
 }
