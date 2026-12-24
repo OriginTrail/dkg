@@ -11,7 +11,7 @@ type CandidateOutcome =
 interface PressureCollectorOptions {
   readonly isSnapshotReferenced?: (ref: string) => Promise<boolean>;
   readonly isRetired: (hash: string) => Promise<boolean>;
-  readonly onDeleted: (hash: string) => void;
+  readonly removeDerivedState: (hash: string) => Promise<void>;
   readonly log?: (message: string) => void;
 }
 function compareAge(left: Cursor, right: Cursor): number {
@@ -74,7 +74,11 @@ export class PressureSnapshotCollector {
           }
         }
         await unlink(file.path);
-        this.options.onDeleted(file.hash);
+        try { await this.options.removeDerivedState(file.hash); }
+        catch (error) {
+          // The file is gone and its bytes are free: a leftover index row does not undo that.
+          this.options.log?.(`[SWM-SNAPSHOT-GC] pressure collection left derived state of ${file.hash}: ${error instanceof Error ? error.message : String(error)}`);
+        }
         return { kind: 'deleted' };
       }) ?? { kind: 'busy' };
     } catch (error) {

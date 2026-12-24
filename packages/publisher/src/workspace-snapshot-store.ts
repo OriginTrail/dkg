@@ -3,6 +3,7 @@ import { PressureSnapshotCollector } from './pressure-snapshot-collector.js';
 import { resolveSnapshotGarbageCollectionConfig, snapshotGarbageCollectionWatermarks, DEFAULT_SNAPSHOT_GC_REFERENCE_FILESYSTEM_BYTES, type ResolvedSnapshotGarbageCollectionConfig } from './workspace-snapshot-gc-config.js';
 import { InvalidWorkspaceSnapshotError } from './workspace-snapshot-error.js';
 import { FinalizedSnapshotCollector, SNAPSHOT_RETIREMENT_PATTERN } from './finalized-snapshot-collector.js';
+import { SnapshotPageIndexSweeper } from './snapshot-page-index-sweeper.js';
 import {
   mkdir,
   readdir,
@@ -123,7 +124,13 @@ export interface SnapshotPageIndexStore {
   get(snapshotDigest: string): Promise<SnapshotPageIndexRecord | null>;
   upsert(record: SnapshotPageIndexRecord): Promise<void>;
   delete?(snapshotDigest: string): Promise<void>;
+  /** At most `limit` rows in digest order, after `afterDigest` ('' starts). With `deleteListed`, enables the sweep of orphaned rows. */
+  list?(afterDigest: string, limit: number): Promise<readonly ListedSnapshotPageIndex[]>;
+  /** Delete the row only while it still has the listed fingerprint, in one atomic step; resolves whether it did. */
+  deleteListed?(row: ListedSnapshotPageIndex): Promise<boolean>;
 }
+
+export type ListedSnapshotPageIndex = Pick<SnapshotPageIndexRecord, 'snapshotDigest' | 'modificationFingerprint'>;
 
 const SNAPSHOT_PAGE_INDEX_VERSION = 1;
 const SNAPSHOT_PAGE_INDEX_STRIDE = 128;
@@ -187,6 +194,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
   readonly lifecycle: WorkspaceSnapshotLifecycle;
   private readonly finalizedCollector: FinalizedSnapshotCollector;
   private readonly pressureCollector: PressureSnapshotCollector;
+  private readonly pageIndexSweeper: SnapshotPageIndexSweeper;
 
   constructor(
     private readonly directory: string,
@@ -220,18 +228,18 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
           } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
         }
       },
-      removeDerivedState: async hash => {
-        this.pageIndexCache.delete(hash);
-        this.validationCache.delete(hash);
-        await this.pageIndexStore?.delete?.(`sha256:${hash}`);
-      },
+      removeDerivedState: hash => this.removeDerivedState(hash),
     });
     this.pressureCollector = new PressureSnapshotCollector(this.lifecycleGate, {
       log: this.log,
       isSnapshotReferenced: options.isSnapshotReferenced,
       isRetired: async hash => this.gcConfig.finalizedCleanupEnabled
         && await existingFileSize(this.finalizedCollector.path(hash)) !== null,
-      onDeleted: hash => { this.pageIndexCache.delete(hash); },
+      removeDerivedState: hash => this.removeDerivedState(hash),
+    });
+    this.pageIndexSweeper = new SnapshotPageIndexSweeper(this.lifecycleGate, {
+      pageIndexStore, log: this.log,
+      indexedFileExists: async hash => await existingFileSize(snapshotPath(this.directory, hash, 'nq')) !== null,
     });
     this.lifecycle = {
       // A reference-aware collector must also protect the gap before operation metadata commits.
@@ -528,6 +536,11 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
       referencedSnapshots += pressure.referenced;
       failedDeletions += pressure.failed;
     }
+    // Housekeeping for the periodic pass: a write that waits for space gains nothing from it.
+    if (requiredWriteBytes === 0) {
+      await this.pageIndexSweeper.sweep(new Set(
+        files.filter(file => SNAPSHOT_FILE_PATTERN.test(file.name)).map(file => file.hash)));
+    }
 
     return {
       triggered,
@@ -581,6 +594,15 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
     ) {
       this.logGarbageCollection(result);
     }
+  }
+
+  /** What every deletion of a snapshot file cleans up. The caller holds the exclusive GC lease. */
+  private async removeDerivedState(hash: string): Promise<void> {
+    // Reads prefer the `.nq` file and only it is indexed, so removing an older `.json` copy changes nothing here.
+    if (await existingFileSize(snapshotPath(this.directory, hash, 'nq')) !== null) return;
+    this.pageIndexCache.delete(hash);
+    this.validationCache.delete(hash);
+    await this.pageIndexStore?.delete?.(canonicalSnapshotDigest(hash));
   }
 
   /** Keep the GC lease from source selection through descriptor retirement. */

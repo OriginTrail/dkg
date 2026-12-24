@@ -42,12 +42,23 @@ GC is enabled unless `gc.enabled` is `false`. When enabled, the store:
    could cross a watermark.
 2. Removes abandoned atomic-write `.tmp` files older than `staleTempAgeMs`.
 3. Starts snapshot eviction below `triggerFreeBytes` and deletes eligible
-   `.nq` or legacy `.json` files oldest first.
+   `.nq` or legacy `.json` files oldest first. An evicted snapshot's persisted
+   page-index row is deleted with it. If only that fails, the eviction still
+   counts and the failure is logged.
 4. Stops when `targetFreeBytes` is available or no eligible files remain.
 5. Never age-evicts a file newer than `minAgeMs`, or a file in use by this
    process.
 6. Rejects a new snapshot with error code `SNAPSHOT_STORAGE_CAPACITY` when the
    write would consume `hardReserveBytes` and GC cannot recover enough space.
+
+The periodic pass also looks at up to 256 persisted page-index rows, resuming
+where the last one stopped, and removes those whose snapshot file is gone. This
+clears rows left by earlier versions or by an interrupted or failed deletion. A
+row goes only while no reader or writer holds its digest, the file is confirmed
+absent, and the row is still the one that was listed; a row rewritten in between,
+even by another process, stays. Rows are kept while the directory holds no
+snapshot at all, for example because its volume is not mounted. The page index
+is derived data: a missing row is rebuilt from the file on the next paged read.
 
 The hard reserve protects the triple store and other node state from an
 `ENOSPC` cascade. It should be lower than the trigger; the target should be at
@@ -138,6 +149,8 @@ metadata. The background collector, on its existing five-minute interval:
    inside a sync pass still reports the progress the pass had made.
 4. Deletes the unreferenced `.nq`/legacy `.json` file, its cached validation/page
    index, and its persisted page-index row where the adapter supports deletion.
+   If the row cannot be deleted, the retirement record stays and a later pass
+   tries again.
 5. Removes the retirement record last. An interrupted deletion can finish on the
    next pass after restart. Reusing a digest with `putSnapshot` cancels retirement;
    another confirmed publication starts a new grace period.
