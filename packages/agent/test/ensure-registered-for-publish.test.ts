@@ -10,7 +10,7 @@
  */
 import { describe, it, expect, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
+import { CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, contextGraphMetaGraphUri, DKG_ONTOLOGY } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { findOwnContextGraphRegistration } from '../src/context-graph-registered-name.js';
 import { DKGAgent } from '../src/dkg-agent.js';
@@ -150,7 +150,8 @@ describe('DKGAgent.ensureRegisteredForPublish', () => {
 let created = 0;
 
 async function nodeWithGraph(
-  chain: MockChainAdapter, id: string, accessPolicy: 0 | 1, options: { private?: boolean; allowedAgents?: string[] } = {},
+  chain: MockChainAdapter, id: string, accessPolicy: 0 | 1,
+  options: { private?: boolean; allowedAgents?: string[]; callerAgentAddress?: string } = {},
 ): Promise<any> {
   created += 1;
   const agent = await DKGAgent.create({ name: `first-publish-${created}`, chainAdapter: chain }) as any;
@@ -320,6 +321,39 @@ describe('registering a graph whose name is on chain', () => {
     expect(await status(here, id)).toBe('registered');
   });
 
+  it('sends nothing after an answer that leaves the name out', async () => {
+    const chain = new MockChainAdapter();
+    const owner = chain.signerAddress;
+    const id = `${owner}/left-out`;
+    const here = await nodeWithGraph(chain, id, 0);
+    const registrations = vi.spyOn(chain, 'createOnChainContextGraph');
+    vi.spyOn(chain, 'resolveContextGraphIdsByNameHashes').mockResolvedValue(new Map());
+
+    await expect(here.registerContextGraph(id, { callerAgentAddress: owner })).rejects.toMatchObject({
+      code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE',
+      reason: 'chain-name-binding-unavailable',
+      message: expect.stringMatching(/left the name out/),
+    });
+
+    expect(registrations).not.toHaveBeenCalled();
+    expect(await status(here, id)).toBe('unregistered');
+  });
+
+  it('takes over through a chain adapter that looks up one name at a time', async () => {
+    const chain = new MockChainAdapter();
+    const owner = chain.signerAddress;
+    const id = `${owner}/one-at-a-time`;
+    const here = await nodeWithGraph(chain, id, 0);
+    const theirs = await registerAs(chain, owner, id);
+    Object.assign(chain, { resolveContextGraphIdsByNameHashes: undefined });
+    const registrations = vi.spyOn(chain, 'createOnChainContextGraph');
+
+    await expect(here.registerContextGraph(id, { callerAgentAddress: owner }))
+      .resolves.toEqual({ onChainId: theirs, alreadyOnChain: true });
+
+    expect(registrations).not.toHaveBeenCalled();
+  });
+
   it('leaves the graph alone while its number is found but cannot be read', async () => {
     const chain = new MockChainAdapter();
     const owner = chain.signerAddress;
@@ -441,6 +475,54 @@ describe('registering a graph whose name is on chain', () => {
     expect(registrations).not.toHaveBeenCalled();
   });
 
+  // Several curators can share the wallet that signs their nodes' registrations.
+  const CURATOR = ethers.getAddress(`0x${'4a'.repeat(20)}`);
+  const OTHER_CURATOR = ethers.getAddress(`0x${'5b'.repeat(20)}`);
+
+  /** `CURATOR`'s graph `id`, and a registration of the same name and participants by the shared wallet. */
+  async function sharedWallet(id: string, accessPolicy: 0 | 1) {
+    const chain = new MockChainAdapter();
+    const members = [CURATOR, OTHER_CURATOR];
+    const here = await nodeWithGraph(chain, id, accessPolicy, {
+      callerAgentAddress: CURATOR, ...(accessPolicy === 1 ? { allowedAgents: members } : {}),
+    });
+    here.defaultAgentAddress = CURATOR;
+    const theirs = await registerAs(chain, chain.signerAddress, id, accessPolicy, accessPolicy === 1 ? members : []);
+    return { here, theirs, registrations: vi.spyOn(chain, 'createOnChainContextGraph') };
+  }
+
+  it.each([
+    ['public', 'the id', 0], ['private', 'the id', 1], ['public', 'the metadata', 0], ['private', 'the metadata', 1],
+  ] as const)('does not take over what the shared wallet registered for another curator (%s, named by %s)', async (_kind, source, accessPolicy) => {
+    const id = source === 'the id' ? `${OTHER_CURATOR.toLowerCase()}/shared` : 'shared';
+    const { here, theirs, registrations } = await sharedWallet(id, accessPolicy);
+    if (source === 'the metadata') {
+      await here.store.insert([{
+        subject: `did:dkg:context-graph:${id}`, predicate: DKG_ONTOLOGY.DKG_CURATOR,
+        object: `did:dkg:agent:${OTHER_CURATOR}`, graph: contextGraphMetaGraphUri(id),
+      }]);
+      here.contextGraphMetaProjection.markDirty(id);
+    }
+    const refused = { code: 'CONTEXT_GRAPH_NAME_TAKEN', message: expect.stringMatching(/names 0x(5b){20} as its curator, not 0x(4a){20}/i) };
+
+    await expect(here.registerContextGraph(id, { callerAgentAddress: CURATOR })).rejects.toMatchObject(refused);
+    here.bindOnChainContextGraphIdFromNameHash(ethers.id(id), theirs);
+    await expect(here.registerContextGraph(id, { callerAgentAddress: CURATOR })).rejects.toMatchObject(refused);
+
+    expect(await status(here, id)).toBe('unregistered');
+    expect(registrations).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['public', `${CURATOR.toLowerCase()}/shared`, 0], ['private', `${CURATOR}/shared`, 1], ['private', 'shared', 1],
+  ] as const)('takes over what the shared wallet registered when nothing names another curator (%s, %s)', async (_kind, id, accessPolicy) => {
+    const { here, theirs, registrations } = await sharedWallet(id, accessPolicy);
+
+    await expect(here.registerContextGraph(id, { callerAgentAddress: CURATOR }))
+      .resolves.toEqual({ onChainId: theirs, alreadyOnChain: true });
+    expect(registrations).not.toHaveBeenCalled();
+  });
+
   it('names only the first of many participants', async () => {
     const chain = new MockChainAdapter();
     const owner = chain.signerAddress;
@@ -496,13 +578,17 @@ describe('registering a graph whose name is on chain', () => {
       .resolves.toEqual({ onChainId: theirs, alreadyOnChain: true });
   });
 
-  it('does not take over through a chain adapter that cannot read the current owner', async () => {
+  // Another try can't change what an adapter is able to read.
+  it.each([
+    ['has no such read', undefined],
+    ['leaves the owner out', async () => ({ active: true, accessPolicy: 0, participantAgents: [] })],
+  ])('does not take over through a chain adapter that %s', async (_kind, getContextGraphLiveAuthority) => {
     const chain = new MockChainAdapter();
     const owner = chain.signerAddress;
     const id = `${owner}/no-live-read`;
     const here = await nodeWithGraph(chain, id, 0);
     await registerAs(chain, owner, id);
-    Object.assign(chain, { getContextGraphLiveAuthority: undefined });
+    Object.assign(chain, { getContextGraphLiveAuthority });
 
     await expect(here.registerContextGraph(id, { callerAgentAddress: owner }))
       .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN', message: expect.stringMatching(/cannot read who owns/) });
@@ -575,7 +661,8 @@ describe('registering a graph whose name is on chain', () => {
       },
     };
     const claim = {
-      contextGraphId: 'silent', nameHash: ethers.id('silent'), owners: [], accessPolicy: 0, localMembers: async () => [], timeoutMs: 20,
+      contextGraphId: 'silent', nameHash: ethers.id('silent'), curator: CURATOR, wallet: undefined, accessPolicy: 0,
+      namedCurators: async () => [], localMembers: async () => [], timeoutMs: 20,
     };
 
     await expect(findOwnContextGraphRegistration(silent, claim, 20)).rejects.toMatchObject({

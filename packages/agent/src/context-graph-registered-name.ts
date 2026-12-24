@@ -11,7 +11,8 @@
  * Two nodes that register within the same few seconds can still both find the
  * name free: only the contract could refuse the second one.
  */
-import { hostOnlyRpcText, type ChainAdapter, type ContextGraphStorageEntry } from '@origintrail-official/dkg-chain';
+import { hostOnlyRpcText, type ChainAdapter, type ContextGraphLiveAuthority, type ContextGraphStorageEntry } from '@origintrail-official/dkg-chain';
+import { deriveCuratorDidFromCgId } from '@origintrail-official/dkg-core';
 import { runBoundedOperation } from './bounded-operation.js';
 import { CONTEXT_GRAPH_NAME_HASH_RESOLUTION_TIMEOUT_MS, LOCAL_ACCESS_CURATED } from './dkg-agent-constants.js';
 import {
@@ -27,8 +28,12 @@ export interface ContextGraphNameClaim {
   readonly contextGraphId: string;
   /** The name as the registration commits it. */
   readonly nameHash: string;
-  /** The local curator and the wallet that signs this node's registrations. */
-  readonly owners: readonly (string | undefined)[];
+  /** The curator of the graph on this node. */
+  readonly curator: string;
+  /** The wallet that signs this node's registrations. Other nodes and curators may use it too. */
+  readonly wallet: string | undefined;
+  /** Every curator that the metadata on this node names, also synced metadata. */
+  readonly namedCurators: () => Promise<readonly string[]>;
   readonly accessPolicy: number;
   /** The agents this node gives the content of a private graph to. */
   readonly localMembers: () => Promise<readonly string[]>;
@@ -88,7 +93,7 @@ async function lookUpContextGraphName(
 /**
  * The entry of this owner's own registration of the name, or `null` when the
  * name is free. Anything else throws. The lookup has the longer limit of other
- * name lookups: on a chain without Multicall3 it may have to scan old logs.
+ * name lookups: on a chain without Multicall3 it takes many requests.
  */
 export async function findOwnContextGraphRegistration(
   chain: NameLookupChain,
@@ -122,32 +127,35 @@ export async function readOwnContextGraphRegistration(
   claim: ContextGraphNameClaim,
   onChainId: bigint,
 ): Promise<ContextGraphStorageEntry> {
-  const { contextGraphId, owners, accessPolicy } = claim;
+  const { contextGraphId, accessPolicy } = claim;
+  const ownerUnreadable = () => new ContextGraphNameTakenError(
+    contextGraphId,
+    `its name is on chain as ${onChainId}, and this chain adapter cannot read who owns that registration.`,
+  );
   if (typeof chain.readContextGraphStorageRange !== 'function' || typeof chain.getContextGraphLiveAuthority !== 'function') {
-    throw new ContextGraphNameTakenError(
-      contextGraphId,
-      `its name is on chain as ${onChainId}, and this chain adapter cannot read who owns that registration.`,
-    );
+    throw ownerUnreadable();
   }
   let entry: ContextGraphStorageEntry;
-  let participants: readonly string[];
+  let latest: ContextGraphLiveAuthority;
   try {
-    [entry, participants] = await runBoundedOperation(async (signal) => {
+    [entry, latest] = await runBoundedOperation(async (signal) => {
       const range = await chain.readContextGraphStorageRange!({ fromId: onChainId, maxIds: 1, signal });
       const settled = range.entries.find((candidate) => candidate.contextGraphId === onChainId.toString());
       if (settled === undefined) {
         throw new Error(`its registration ${onChainId} cannot be read yet at block ${range.anchorBlockNumber}`);
       }
       // That block can be some blocks old. Until the latest one says the same, there is no answer.
-      const latest = await chain.getContextGraphLiveAuthority!(onChainId, { signal });
-      if (latest?.owner?.toLowerCase() !== settled.owner.toLowerCase() || latest.active !== settled.active) {
+      const live = await chain.getContextGraphLiveAuthority!(onChainId, { signal });
+      if (live === null || live.active !== settled.active
+        || (live.owner !== undefined && live.owner.toLowerCase() !== settled.owner.toLowerCase())) {
         throw new Error(`its registration ${onChainId} is not the same at the latest block as at block ${range.anchorBlockNumber}`);
       }
-      return [settled, latest.participantAgents] as const;
+      return [settled, live] as const;
     }, { label: `the read of registration ${onChainId}`, timeoutMs: claim.timeoutMs });
   } catch (error) {
     throw registrationLookupError(contextGraphId, error);
   }
+  if (latest.owner === undefined) throw ownerUnreadable();
   if (entry.nameHash !== null && entry.nameHash !== claim.nameHash) {
     throw new ContextGraphNameTakenError(
       contextGraphId,
@@ -157,12 +165,24 @@ export async function readOwnContextGraphRegistration(
     );
   }
   const owner = entry.owner.toLowerCase();
-  if (!owners.some((address) => address?.toLowerCase() === owner)) {
-    throw new ContextGraphNameTakenError(
-      contextGraphId,
-      `its name is on chain as ${onChainId}, registered by ${entry.owner}. That is neither the graph's local ` +
-      'curator nor the wallet this node registers with.',
-    );
+  if (owner !== claim.curator.toLowerCase()) {
+    if (owner !== claim.wallet?.toLowerCase()) {
+      throw new ContextGraphNameTakenError(
+        contextGraphId,
+        `its name is on chain as ${onChainId}, registered by ${entry.owner}. That is neither the graph's local ` +
+        'curator nor the wallet this node registers with.',
+      );
+    }
+    // The chain names only the wallet. Whose graph it registered can be in the id or in the metadata.
+    const another = [deriveCuratorDidFromCgId(contextGraphId), ...await claim.namedCurators()]
+      .map((did) => /^did:dkg:agent:(0x[0-9a-f]{40})$/iu.exec(did ?? '')?.[1])
+      .find((address) => address !== undefined && address.toLowerCase() !== claim.curator.toLowerCase());
+    if (another !== undefined) {
+      throw new ContextGraphNameTakenError(
+        contextGraphId,
+        `its name is on chain as ${onChainId}, and its id or metadata names ${another} as its curator, not ${claim.curator}.`,
+      );
+    }
   }
   if (!entry.active) {
     throw new ContextGraphNameTakenError(
@@ -181,8 +201,8 @@ export async function readOwnContextGraphRegistration(
   }
   if (accessPolicy === LOCAL_ACCESS_CURATED) {
     const members = await claim.localMembers();
-    const onChainOnly = agentsMissingFrom(members, participants);
-    const localOnly = agentsMissingFrom(participants, members);
+    const onChainOnly = agentsMissingFrom(members, latest.participantAgents);
+    const localOnly = agentsMissingFrom(latest.participantAgents, members);
     if (onChainOnly.length > 0 || localOnly.length > 0) {
       throw new ContextGraphNameTakenError(
         contextGraphId,
