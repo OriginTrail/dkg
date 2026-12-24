@@ -3110,9 +3110,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // `trySyncFromPeer` for every new peer (one from each handler),
     // doubling initial catch-up traffic and racing the sync/store
     // path on first-contact peers. Codex tier-4g finding on this line.
-    // Abort synchronously at the start of stop(), before libp2p tears down.
-    // A signal belongs to this node lifetime, including pending continuations.
+    // Both signals belong to this node lifetime, including pending continuations.
+    // Sync ends in beginShutdown(). Protocol evidence stays current until stop():
+    // publishes that drain in between still choose their ACK candidates from it.
     const { signal } = peerEvents;
+    const { signal: evidenceSignal } = this.workLifetime;
     const connectionSyncPorts: PeerConnectionSyncPorts = {
       localPeerId: this.node.libp2p.peerId.toString(),
       isRedundantConnection: (connection) => {
@@ -3145,7 +3147,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           this.lastSyncDisconnectedAt.set(remotePeer, Date.now());
           this.noteRfc64CatalogReplayPeerDisconnectedV1(remotePeer);
         } });
-    }, { signal });
+    }, { signal: evidenceSignal });
 
     // Event-driven sync-retry: libp2p emits `peer:update` whenever a
     // peer record changes — including (and most importantly) when
@@ -3162,7 +3164,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       if (!peerIdObj) return;
       const protocols = detail.peer?.protocols ?? [];
       this.handlePeerUpdateForSyncRetry(peerIdObj.toString(), protocols);
-    }, { signal });
+    }, { signal: evidenceSignal });
 
     // Subscriptions known only by an on-chain name hash sync nothing until the
     // cleartext id is found; serve and resolve names for this node's lifetime.
@@ -4520,7 +4522,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     protocols: readonly string[],
   ): void {
     const peerEvents = this.peerSyncSession;
-    if (!peerEvents.checkpoint()) return;
     if (peerId === this.node.libp2p.peerId.toString()) return;
     if (!liveConnectedPeerIds(this.node.libp2p).has(peerId)) return;
     // #1093: keep the confirmed-core set fresh from `peer:update` too.
@@ -4532,7 +4533,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // classification on an empty identify list, but revoke it when a
     // populated update no longer advertises the core-only ACK protocol.
     this.peerCapabilityRegistry.observe(peerId, { source: 'peer-update', protocols: protocols });
-    if (!peerEvents.isSkippedNoSync(peerId)) return;
+    if (!peerEvents.checkpoint() || !peerEvents.isSkippedNoSync(peerId)) return;
     if (!syncOnConnectEnabled(this.config)) return;
     if (!advertisesSyncProtocol(protocols)) return;
     const ctx = createOperationContext('sync');
