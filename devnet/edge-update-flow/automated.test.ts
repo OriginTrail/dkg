@@ -9,30 +9,9 @@
  * previous-version breadcrumb survives a real exec round-trip — is
  * what this integration test closes.
  *
- * The actual orchestration lives in `scripts/devnet-test-edge-update.sh`
- * for two reasons:
- *
- *   1. The script is the form an operator can also run by hand for
- *      ad-hoc validation. Keeping the wiring in shell means the
- *      runbook in `docs/devnet/EDGE_UPDATE_VALIDATION.md` is a direct
- *      copy-paste of what CI executes — no test-runner-specific glue.
- *   2. Running `npm install -g` requires a clean process env (npm
- *      reads `NPM_CONFIG_*`, `.npmrc`, etc. up front, not per-spawn),
- *      so a child process boundary is the path of least resistance.
- *      Vitest+forks gives us that boundary naturally.
- *
- * This file is the thinnest possible vitest wrapper: it shells out to
- * the script, asserts a clean exit code, and surfaces failures with
- * the script's own stderr so the failure report is grep-friendly.
- *
- * Preconditions:
- *   - `pnpm install` + `pnpm build` from the repo root.
- *   - `npx -y verdaccio --version` works on the host (the script
- *     uses `npx -y verdaccio@latest` to boot the registry).
- *
- * Runtime: ~3-5 minutes — the publish stage iterates ~15 public
- * workspace packages and the install stage does two `npm install -g`
- * round-trips with the MarkItDown postinstall.
+ * The shell entry point and the wrapper use the same isolated registry
+ * and package preparation. The runner emits the observed stages after
+ * teardown. Run a frozen install and build first.
  *
  * Run via `pnpm test:devnet:edge-update-flow` from the repo root.
  */
@@ -40,7 +19,7 @@ import { describe, it, expect } from 'vitest';
 import { spawn } from 'node:child_process';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..');
@@ -57,9 +36,8 @@ describe('RFC-41 Bundle B — Edge npm-only update + rollback round-trip', () =>
       cwd: REPO_ROOT,
       env: {
         ...process.env,
-        // Honour any operator overrides the runbook documents, but
-        // do not silently inject anything else — keep this transparent
-        // for debugging.
+        // Allow one minute for the gate to stop owned children and flush logs.
+        EDGE_UPDATE_TIMEOUT_MS: String(9 * 60_000),
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -92,13 +70,19 @@ describe('RFC-41 Bundle B — Edge npm-only update + rollback round-trip', () =>
     }
 
     const stdout = Buffer.concat(stdoutChunks).toString('utf-8');
-    // Final assertion lines emitted by the script — anchor the test
-    // to the production contract so a regression that quietly skips
-    // a stage still fails here.
-    expect(stdout).toMatch(/\[edge-update\] v1 installed and reports version /);
-    expect(stdout).toMatch(/\[edge-update\] previous-version=.* \(matches v1\)/);
-    expect(stdout).toMatch(/\[edge-update\] binary now reports /);
-    expect(stdout).toMatch(/\[edge-update\] binary back to .* after rollback — round-trip complete/);
-    expect(stdout).toMatch(/\[edge-update\] PASS — Edge npm-only update \+ rollback round-trip/);
+    const cli = resolve(REPO_ROOT, 'packages/cli/package.json');
+    const v1 = JSON.parse(readFileSync(cli, 'utf8')).version;
+    const marker = '[edge-result] ';
+    const results = stdout.split(/\r?\n/).filter(line => line.startsWith(marker));
+    expect(results).toHaveLength(1);
+    const { target, stages } = JSON.parse(results[0]!.slice(marker.length));
+    expect(target).toEqual(expect.stringMatching(/\S/));
+    expect(target).not.toBe(v1);
+    expect(stages).toEqual([
+      { stage: 'installed', version: v1 },
+      { stage: 'previous', version: v1 },
+      { stage: 'upgraded', version: target },
+      { stage: 'rolledBack', version: v1 },
+    ]);
   });
 });

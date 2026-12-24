@@ -220,6 +220,21 @@ test('traceLaneLoads follows what a file runs, except workspace code the lanes s
   assert.equal(seeded.get('scripts/check-npm-metadata.mjs')?.get('kosava_node_ui'), 'scripts/sync-chain-abis.mjs');
 });
 
+test('a detached certification fixture and its imports participate in the load graph', () => {
+  const entry = 'scripts/lib/package-certification/certify.mjs';
+  const fixture = 'scripts/lib/package-certification/chain-fixture.mjs';
+  const dependency = 'scripts/lib/package-certification/fixture-config.mjs';
+  const sources = new Map([
+    [entry, fs.readFileSync(path.join(REPO_ROOT, entry), 'utf8')],
+    [fixture, "import './fixture-config.mjs';"],
+    [dependency, ''],
+  ]);
+  const seeds = new Map([[entry, new Map([['kosava_node_ui', 'seed']])]]);
+  const { loaded } = traceLaneLoads(seeds, { context: fixtureContext(sources) });
+  assert.equal(loaded.get(fixture)?.get('kosava_node_ui'), entry);
+  assert.equal(loaded.get(dependency)?.get('kosava_node_ui'), fixture);
+});
+
 test('a module runs what its imported runners name, and reports an operand no reading resolves', () => {
   // Runners are known by their import (an alias, a namespace or a require()
   // binding runs as what it names; a RegExp's exec runs nothing), and every
