@@ -190,6 +190,11 @@ export interface DkgMetrics {
   backpressurePressureInflight: Gauge;
   /** configured concurrent-work capacity; scheduler and lane are bounded static labels */
   backpressureInflightLimit: Gauge;
+  /** the same four figures of one pool against its own limits; scheduler and pool are bounded static labels */
+  backpressurePoolQueueDepth: Gauge;
+  backpressurePoolQueueLimit: Gauge;
+  backpressurePoolInflight: Gauge;
+  backpressurePoolInflightLimit: Gauge;
   /** age of the oldest queued item; scheduler and lane are bounded static labels */
   backpressureOldestQueuedAgeMs: Gauge;
   /** age of the oldest admitted item; scheduler and lane are bounded static labels */
@@ -481,6 +486,10 @@ function buildMetrics(): DkgMetrics {
     backpressureInflightLimit: meter.createGauge('dkg.backpressure.inflight_limit', {
       description: 'Configured scheduler concurrent-work capacity by bounded scheduler and lane',
     }),
+    backpressurePoolQueueDepth: meter.createGauge('dkg.backpressure.pool_queue_depth', { description: 'Work waiting in one pool of a scheduler' }),
+    backpressurePoolQueueLimit: meter.createGauge('dkg.backpressure.pool_queue_limit', { description: 'Queue capacity of one pool of a scheduler' }),
+    backpressurePoolInflight: meter.createGauge('dkg.backpressure.pool_inflight', { description: 'Work holding a slot of one pool of a scheduler' }),
+    backpressurePoolInflightLimit: meter.createGauge('dkg.backpressure.pool_inflight_limit', { description: 'Slots of one pool of a scheduler' }),
     backpressureOldestQueuedAgeMs: meter.createGauge('dkg.backpressure.oldest_queued_age_ms', {
       unit: 'ms',
       description: 'Current age of the oldest queued scheduler item',

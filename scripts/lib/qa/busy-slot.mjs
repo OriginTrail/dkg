@@ -7,8 +7,8 @@
 // names each admission, the slot it holds (the general one, or a reserved one
 // of the fixes under test: shared-memory pulls #3258, control-plane fetches
 // #3302), the general pool's effective policy, and until when a line shows it
-// holding its slot. The node's diagnostics cannot serve: they report one pool,
-// grown by the reserved slots.
+// holding its slot. The node's diagnostics cannot serve: they count the work
+// of each pool and name no admission.
 
 /**
  * How long the transfer must have held the general slot before the writes

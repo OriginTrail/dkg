@@ -176,6 +176,102 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe('pressure report of the general pool and the reserves (#3280)', () => {
+  // First in this file, and only probing for refusals: a real one keeps its
+  // lane `saturated` for a minute, whatever the queues hold.
+  const lane = (name: string) => published()!.lanes.find((row) => row.lane === name);
+
+  it('reports a full general queue as saturated whatever room the reserves have', () => withHolds(async (keep) => {
+    const policy = resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 10, syncGlobalQueueLimit: 20 });
+    for (let i = 0; i < 29; i += 1) keep(hold(longTransfer(policy, `urn:cg:transfer-${i}`)));
+    await tick();
+    expect(syncAdmissionWouldBeRefused(policy, longTransfer(policy))).toBe(false);
+    expect(published()!.state).toBe('degraded');
+    keep(hold(longTransfer(policy, 'urn:cg:transfer-29')));
+    await tick();
+
+    expect(syncAdmissionWouldBeRefused(policy, longTransfer(policy))).toBe(true);
+    expect(published()!.state).toBe('saturated');
+    expect(published()).toMatchObject({
+      // The sums stay as they were: everything the scheduler can admit.
+      totals: { queued: 20, queueLimit: 36, inflight: 10, inflightLimit: 12 },
+      pools: [
+        { pool: 'general', queued: 20, queueLimit: 20, inflight: 10, inflightLimit: 10 },
+        { pool: 'shared-memory', queued: 0, queueLimit: 16, inflight: 0, inflightLimit: 1 },
+        { pool: 'control-plane', queued: 0, queueLimit: 0, inflight: 0, inflightLimit: 1 },
+      ],
+    });
+    expect(lane('durable')).toMatchObject({
+      state: 'saturated',
+      stateReasons: ['depth'],
+      poolPressure: { pool: 'general', queued: 20, queueLimit: 20 },
+    });
+  }));
+
+  it('shows full reserves, and does not hold them against a transfer that still has room', () => withHolds(async (keep) => {
+    const policy = resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 4 });
+    keep(hold(longTransfer(policy)));
+    keep(hold(metadataRefresh(policy, 'urn:cg:private')));
+    for (let i = 0; i <= DEFAULT_SYNC_SHARED_MEMORY_QUEUE_LIMIT; i += 1) keep(hold(sharedMemoryPull(policy, `urn:cg:pull-${i}`)));
+    keep(hold(longTransfer(policy, 'urn:cg:queued-transfer')));
+    await tick();
+
+    expect(syncAdmissionWouldBeRefused(policy, sharedMemoryPull(policy, 'urn:cg:small'))).toBe(true);
+    expect(syncAdmissionWouldBeRefused(policy, longTransfer(policy, 'urn:cg:other'))).toBe(false);
+    expect(published()!.state).toBe('saturated');
+    expect(published()).toMatchObject({
+      totals: { queued: 17, queueLimit: 20, inflight: 3, inflightLimit: 3 },
+      pools: [
+        { pool: 'general', queued: 1, queueLimit: 4, inflight: 1, inflightLimit: 1 },
+        { pool: 'shared-memory', queued: 16, queueLimit: 16, inflight: 1, inflightLimit: 1 },
+        { pool: 'control-plane', queued: 0, queueLimit: 0, inflight: 1, inflightLimit: 1 },
+      ],
+    });
+    expect(lane('shared_memory')).toMatchObject({
+      state: 'saturated',
+      stateReasons: ['depth'],
+      poolPressure: { pool: 'shared-memory', queued: 16, queueLimit: 16 },
+    });
+    expect(lane('durable')).toMatchObject({
+      state: 'healthy', stateReasons: [], poolPressure: { pool: 'general', queued: 1, queueLimit: 4 },
+    });
+  }));
+
+  it('counts work where it waits, then where it runs', () => withHolds(async (keep) => {
+    const policy = resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 4 });
+    const pools = () => Object.fromEntries(
+      published()!.pools!.map(({ pool, queued, inflight }) => [pool, `${inflight} running, ${queued} queued`]),
+    );
+    const transfer = keep(hold(longTransfer(policy)));
+    for (const id of ['first', 'second']) {
+      keep(hold(sharedMemoryPull(policy, `urn:cg:${id}`)));
+      keep(hold(metadataRefresh(policy, `urn:cg:${id}`)));
+    }
+    await tick();
+    // The second refresh waits in the general queue: its reserve has none.
+    expect(pools()).toEqual({
+      general: '1 running, 1 queued', 'shared-memory': '1 running, 1 queued', 'control-plane': '1 running, 0 queued',
+    });
+
+    // The waiting pull asked first, so the freed general slot is its own.
+    transfer.release();
+    await transfer.done;
+    await tick();
+    expect(pools()).toEqual({
+      general: '1 running, 1 queued', 'shared-memory': '1 running, 0 queued', 'control-plane': '1 running, 0 queued',
+    });
+  }));
+
+  it('reports only the general pool when both reserves are off', () => {
+    process.env[RESERVE_ENV] = '0';
+    process.env[SHARED_MEMORY_RESERVE_ENV] = '0';
+    resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 2 });
+    expect(published()!.pools).toEqual([
+      { pool: 'general', queued: 0, queueLimit: 2, inflight: 0, inflightLimit: 1 },
+    ]);
+  });
+});
+
 describe('reserved control-plane slot (#3280)', () => {
   it('runs a metadata refresh while a long transfer of another graph holds the only slot', () => withHolds(async (keep) => {
     const policy = oneSlotNoQueue();

@@ -1,9 +1,47 @@
 import { describe, expect, it } from 'vitest';
 import { backpressureRegistry, createOperationContext } from '@origintrail-official/dkg-core';
-import { getSyncBackpressureSnapshot, resolveSyncGlobalBackpressure, withGlobalSyncBackpressure } from '../src/sync/backpressure.js';
+import {
+  getSyncBackpressureSnapshot, resolveSyncGlobalBackpressure, syncAdmissionWouldBeRefused, withGlobalSyncBackpressure,
+} from '../src/sync/backpressure.js';
 import { tick } from './_helpers/priority-admission.js';
 
 describe('sync backpressure partitions', () => {
+  // First: a refusal keeps its lane `saturated` for a minute, whatever the queues hold.
+  it('reports a full slow queue as saturated whatever room the shared-memory reserve has (#3280)', async () => {
+    const ctx = createOperationContext('sync');
+    const policy = resolveSyncGlobalBackpressure({ syncAdmission: {} });
+    const catchUp = { policy, ctx, label: 'durable:catch-up', lane: 'durable', source: 'catchup-foreground' } as const;
+    const gate = Promise.withResolvers<void>();
+    // Two slow slots and a foreground queue of eight.
+    const calls = Array.from({ length: 10 }, () => withGlobalSyncBackpressure(catchUp, () => gate.promise));
+    await tick();
+
+    try {
+      expect(syncAdmissionWouldBeRefused(policy, catchUp)).toBe(true);
+      const snapshot = backpressureRegistry.capture().schedulers.find(
+        (scheduler) => scheduler.scheduler === 'sync-global',
+      );
+      expect(snapshot!.state).toBe('saturated');
+      expect(snapshot).toMatchObject({
+        totals: { queued: 8, queueLimit: 88, inflight: 2, inflightLimit: 11 },
+        pools: [
+          { pool: 'general', queued: 8, queueLimit: 72, inflight: 2, inflightLimit: 10 },
+          { pool: 'shared-memory', queued: 0, queueLimit: 16, inflight: 0, inflightLimit: 1 },
+        ],
+      });
+      expect(snapshot!.lanes.find((lane) => lane.lane === 'slow')).toMatchObject({
+        state: 'saturated',
+        rejectedTotal: 0,
+        queued: 8,
+        queueLimit: 24,
+        poolPressure: { pool: 'general', queued: 8, queueLimit: 8 },
+      });
+    } finally {
+      gate.resolve();
+      await Promise.all(calls);
+    }
+  });
+
   it('keeps selected recovery reserved inside the partitioned slow lane', async () => {
     const ctx = createOperationContext('sync');
     const selectedCg = 'urn:cg:partitioned-selected';
