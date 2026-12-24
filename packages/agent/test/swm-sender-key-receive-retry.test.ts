@@ -476,7 +476,11 @@ describe('Sender Key receive acceptance', () => {
     await receive(f, 200);
     for (const index of indexes(0, 70)) await receive(f, 2 * index + 1);
     expect(f.state().skippedRuns).toHaveLength(64);
-    await expectReplay(f, 0);
+    // 12 and 14 are too old for a saved key: 12 was in the last run given up, 14 is in the oldest one kept.
+    for (const index of [0, 12]) await expectReplay(f, index);
+    expect(f.state().skippedChainKeys.has(14)).toBe(false);
+    await expect(receive(f, 14)).resolves.toMatchObject({ applied: true });
+    await expectReplay(f, 14);
     await expect(receive(f, 138)).resolves.toMatchObject({ applied: true });
     await expect(receive(f, 150)).resolves.toMatchObject({ applied: true });
   });
