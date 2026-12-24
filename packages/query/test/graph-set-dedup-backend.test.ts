@@ -619,6 +619,18 @@ describe(`correlated EXISTS on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
     }
   });
 
+  it('hands two outer variables together through an EXISTS that mentions neither', async () => {
+    const engine = new DKGQueryEngine(store);
+    for (const [operator, tasks] of [['EXISTS', ['own']], ['NOT EXISTS', ['none', 'other']]] as const) {
+      const body = `?task <urn:in> ?section ; <urn:uses> ?x FILTER ${operator} { ?any <urn:kept> ?place FILTER EXISTS { ${ALLOWED} } }`;
+      for (const pattern of [body, `{ SELECT ?task WHERE { ${body} } }`]) {
+        const result = await engine.query(`SELECT ?task WHERE { ${pattern} }`, { contextGraphId, view: 'verifiable-memory' });
+        expect(result.bindings.map(row => row.task).sort(), pattern)
+          .toEqual(tasks.flatMap(task => members.map(() => `urn:task:${task}`)));
+      }
+    }
+  });
+
   it('keeps outer OPTIONAL, nested NOT EXISTS and unbound comparisons', async () => {
     const engine = new DKGQueryEngine(store);
     const options = { contextGraphId, view: 'verifiable-memory' as const };

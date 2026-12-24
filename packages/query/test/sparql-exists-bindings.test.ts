@@ -106,9 +106,10 @@ describe('correlated EXISTS binding declarations', () => {
     const scope = prepared(`ASK WHERE { ?s ?p ?owner FILTER EXISTS { ${opening.repeat(depth)}${closing.repeat(depth)} BIND(1 AS ?owner) } }`);
     // Count walks over names instead of asserting wall time. Stop a
     // quadratic regression early rather than blocking the test runner.
+    // A query that gets nothing handed on is gone through twice.
     const [set, map] = [Set.prototype[Symbol.iterator], Map.prototype[Symbol.iterator]];
     let visits = 0;
-    const visit = () => { if (++visits > depth * 8) throw new Error('Name traversal exceeded its linear work budget'); };
+    const visit = () => { if (++visits > depth * 12) throw new Error('Name traversal exceeded its linear work budget'); };
     Set.prototype[Symbol.iterator] = function () { visit(); return set.call(this); };
     Map.prototype[Symbol.iterator] = function () { visit(); return map.call(this); };
     try {
@@ -255,6 +256,11 @@ describe('correlated EXISTS binding declarations', () => {
     [`${VERSION} FILTER EXISTS { ${GONE} ${SAME} FILTER(?v > 1) }`, `${VERSION} FILTER EXISTS { ${V} ${GONE} ${SAME} FILTER(?v > 1) }`],
     [`${VERSION} FILTER EXISTS { ?doc <urn:next> ?next FILTER EXISTS { ${GONE} ${SAME} } }`,
       `${VERSION} FILTER EXISTS { ${V} ?doc <urn:next> ?next FILTER EXISTS { ${V} ${GONE} ${SAME} } }`],
+    // A FILTER beside the BIND still gets its declaration for a variable that a solution can lack.
+    [`${GONE} OPTIONAL { ${VERSION} } FILTER EXISTS { ${GONE} BIND(?v AS ?n) FILTER(BOUND(?v) && ?w = ?n) }`,
+      `${GONE} OPTIONAL { ${VERSION} } FILTER EXISTS { ${V} ${GONE} BIND(?v AS ?n) FILTER(BOUND(?v) && ?w = ?n) }`],
+    [`${GONE} OPTIONAL { ${VERSION} } FILTER EXISTS { ${GONE} FILTER(BOUND(?v) && ?w = ?n) BIND(?v AS ?n) }`,
+      `${GONE} OPTIONAL { ${VERSION} } FILTER EXISTS { ${V} ${GONE} FILTER(BOUND(?v) && ?w = ?n) BIND(?v AS ?n) }`],
   ])('declares what a BIND inside an EXISTS reads from outside: %s', (body, expected) => {
     expect(declare(`ASK { ${body} }`)).toBe(`ASK { ${expected} }`);
   });
@@ -326,14 +332,91 @@ describe('correlated EXISTS binding declarations', () => {
     } finally { await store.close(); }
   });
 
-  it('hands names on through many levels without a much longer query', () => {
-    const levels = 1_000, names = Array.from({ length: 1_000 }, (_, index) => `?v${index}`);
-    const nest = (count: number, inner: string) => `${'FILTER EXISTS { ?s ?p ?o '.repeat(count)}${inner}${'}'.repeat(count)}`;
-    const body = (count: number, used: string[]) =>
-      `ASK { ?s <urn:p> ${used.join(', ')} ${nest(count, `FILTER EXISTS { ?s <urn:q> ${used.join(', ')} }`)} }`;
-    expect(preserveExistsBindings(prepared(body(4, names.slice(0, 10)))).source.match(/UNDEF/g)).toHaveLength(40);
-    const source = body(levels, names);
-    expect(preserveExistsBindings(prepared(source)).source.length).toBeLessThan(source.length * 5);
+  const DAY = '?task <urn:on> ?day', ON = '?x <urn:on> ?day';
+  it.each([
+    // The nested EXISTS asks for ?section, which it could get, and for ?day, which a solution can lack.
+    `${TASK} OPTIONAL { ${DAY} } FILTER NOT EXISTS { ${USES} FILTER NOT EXISTS { ${ALLOWS} . ${ON} } }`,
+    `${TASK} VALUES ?day { <urn:d1> } FILTER NOT EXISTS { ${USES} FILTER NOT EXISTS { ${ALLOWS} . ${ON} } }`,
+    `${TASK} OPTIONAL { ${DAY} } FILTER EXISTS { ${USES} FILTER EXISTS { ?x ?p ?o FILTER(BOUND(?section) != BOUND(?day)) } }`,
+    `${TASK} OPTIONAL { ${DAY} } FILTER EXISTS { ${USES} FILTER EXISTS { ?x ?p ?o FILTER EXISTS { ${ALLOWS} . ${ON} } } }`,
+    `${TASK} OPTIONAL { ${DAY} } FILTER EXISTS { ${USES} { ${ON} } { ?x ?p ?o FILTER EXISTS { ${ALLOWS} . ?o <urn:on> ?day } } }`,
+    // It asks for ?day where it would be lost.
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} FILTER NOT EXISTS { ${ALLOWS} OPTIONAL { ${ON} } } }`,
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} FILTER NOT EXISTS { ${ALLOWS} MINUS { ${ON} } } }`,
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} FILTER NOT EXISTS { ${ALLOWS} { SELECT ?x ?day WHERE { ${ON} } } } }`,
+    // Another EXISTS, BIND or FILTER of the same query does.
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} ${NESTED} OPTIONAL { ?x <urn:of> ?y FILTER EXISTS { ${ON} } } }`,
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} ${NESTED} MINUS { ?x <urn:of> ?y FILTER EXISTS { ${ON} } } }`,
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} ${NESTED} OPTIONAL { ?x <urn:of> ?y BIND(?day AS ?n) } }`,
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} ${NESTED} MINUS { ?x <urn:of> ?y BIND(?day AS ?n) } }`,
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} ${NESTED} { SELECT ?x WHERE { ?x <urn:of> ?y FILTER(?y != ?day) } } }`,
+    `${TASK} OPTIONAL { ${DAY} } FILTER NOT EXISTS { ${USES} ${NESTED} } FILTER EXISTS { ${USES} FILTER EXISTS { ${ON} } }`,
+    `${VERSION} OPTIONAL { ?doc <urn:next> ?m } FILTER EXISTS { ${GONE} BIND(COALESCE(?m, ?v) AS ?n) FILTER(?w = ?n) }`,
+    // The middle EXISTS binds ?day, but a MINUS or a subquery in it does not see that.
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} . ${ON} ${NESTED} MINUS { ?x <urn:of> ?y FILTER(?y != ?day) } }`,
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} . ${ON} ${NESTED} { SELECT ?x WHERE { ?x <urn:of> ?y FILTER(?y != ?day) } } }`,
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} ${NESTED} MINUS { ${ON} { ?x <urn:of> ?y FILTER(?y != ?day) } } }`,
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} . ${ON} ${NESTED} OPTIONAL { ?y <urn:of> ?x { ?x <urn:of> ?z BIND(?day AS ?n) } } }`,
+    // We can't tell whether ?day is bound where the EXISTS is tested, or whether a subquery inside hides its own.
+    `${DAY} { ${TASK} OPTIONAL { ${DAY} } FILTER NOT EXISTS { ${USES} FILTER NOT EXISTS { ${ALLOWS} . ${ON} } } }`,
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} { SELECT ?x WHERE { ${ON} } } FILTER NOT EXISTS { ${ALLOWS} . ${ON} } }`,
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} FILTER EXISTS { ${ALLOWS} { SELECT ?x WHERE { ${ON} } } FILTER(BOUND(?day)) } }`,
+  ])('hands on every outer variable that a query needs, or none: %s', body => {
+    const scope = prepared(`ASK { ${body} }`);
+    expect(preserveExistsBindings(scope)).toBe(scope);
+  });
+
+  it.each([
+    // The middle EXISTS binds ?day itself, or nothing outside binds it.
+    `${TASK} OPTIONAL { ${DAY} } FILTER NOT EXISTS { ${USES} . ${ON} FILTER NOT EXISTS { ${ALLOWS} . ${ON} } }`,
+    `${TASK} FILTER NOT EXISTS { ${USES} FILTER NOT EXISTS { ${ALLOWS} OPTIONAL { ${ON} } MINUS { ${ON} } } }`,
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} . ${ON} ${NESTED} OPTIONAL { ?x <urn:of> ?y FILTER EXISTS { ${ON} } } }`,
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} ${NESTED} MINUS { ${ON} FILTER EXISTS { ${ON} } } }`,
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} . ${ON} ${NESTED} OPTIONAL { ?x <urn:of> ?y FILTER(?y != ?day) } }`,
+    `${TASK} OPTIONAL { ${DAY} } FILTER NOT EXISTS { ${USES} ${NESTED} }`,
+  ])('is not held back by a variable that needs no handing on: %s', body => {
+    expect(declare(`ASK { ${body} }`)).toContain(`NOT EXISTS { ${DECLARED} ${USES}`);
+  });
+
+  it('hands on beside a comparison only what the comparison can count on', () => {
+    const compared = '?x <urn:on> ?o FILTER(?o != ?day)';
+    const inner = (declared: string) => `FILTER NOT EXISTS { VALUES (${declared}) { (${declared.replace(/\?\w+/g, 'UNDEF')}) } ${USES} . ${compared} ${NESTED} }`;
+    const rewritten = (outside: string) => declare(`ASK { ${TASK} ${outside} FILTER NOT EXISTS { ${USES} . ${compared} ${NESTED} } }`);
+    expect(rewritten(`. ${DAY}`)).toBe(`ASK { ${TASK} . ${DAY} ${inner('?day ?section')} }`);
+    expect(rewritten(`OPTIONAL { ${DAY} }`)).toBe(`ASK { ${TASK} OPTIONAL { ${DAY} } ${inner('?day ?section')} }`);
+    // Blazegraph loses a value from VALUES or BIND there, also with a declaration.
+    expect(rewritten('VALUES ?day { <urn:d1> }')).toBe(`ASK { ${TASK} VALUES ?day { <urn:d1> } ${inner('?day')} }`);
+    expect(rewritten('BIND(<urn:d1> AS ?day)')).toBe(`ASK { ${TASK} BIND(<urn:d1> AS ?day) ${inner('?day')} }`);
+  });
+
+  /** `levels` EXISTS groups around `test`, none of which mentions the names that it reads. */
+  const nest = (levels: number, names: string[], test: string, space = ' ') =>
+    `ASK {${space}?s <urn:p> ${names.join(', ')} ${`FILTER EXISTS {${space}?s ?p ?o `.repeat(levels)}FILTER EXISTS { ${test} }${'}'.repeat(levels)}}`;
+  const undefs = (source: string) => preserveExistsBindings(prepared(source)).source.match(/UNDEF/g)?.length ?? 0;
+
+  it.each([1, 45, 1_000, 5_000])('hands on both names of %i characters that a FILTER compares, or neither', length => {
+    const names = ['?a', '?b'].map(name => name.padEnd(length + 1, 'x')), test = `FILTER(BOUND(${names[0]}) != BOUND(${names[1]}))`;
+    for (let levels = 1; levels <= 80; levels++) {
+      const sent = undefs(nest(levels, names, test));
+      expect([0, 2 * (levels + 1)], `${levels} levels`).toContain(sent);
+      // Whitespace is not a reason to answer differently.
+      expect(undefs(nest(levels, names, test, ' '.repeat(5_000))), `${levels} levels`).toBe(sent);
+      if (length * levels <= 5_000) expect(sent, `${levels} levels`).toBeGreaterThan(0);
+      if (length * levels >= 100_000) expect(sent, `${levels} levels`).toBe(0);
+    }
+  });
+
+  it('sends a query that would grow too long as if it had no nested EXISTS', () => {
+    const names = Array.from({ length: 1_000 }, (_, index) => `?v${index}`);
+    const test = `?s <urn:q> ${names.join(', ')}`;
+    expect(undefs(nest(4, names.slice(0, 10), `?s <urn:q> ${names.slice(0, 10).join(', ')}`))).toBe(40);
+    const scope = prepared(nest(1_000, names, test));
+    expect(preserveExistsBindings(scope)).toBe(scope);
+    // A comparison one level down keeps its declaration.
+    const compared = (declaration: string) => `FILTER EXISTS {${declaration} ?s <urn:q> ?o FILTER(?o != ?v0) } }`;
+    const source = nest(1_000, names, test).slice(0, -1);
+    expect(preserveExistsBindings(prepared(source + compared(''))).source)
+      .toBe(source + compared(' VALUES (?v0) { (UNDEF) } '));
   });
 
   it('resumes correlation inside a nested EXISTS under SELECT *', () => {

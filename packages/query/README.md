@@ -99,6 +99,13 @@ variable is bound in every solution outside. The same goes for an outer variable
 that a `BIND` inside the `EXISTS` reads. A group in an `OPTIONAL`, a `MINUS` or a
 subquery gets no such declaration.
 
+A query gets all of these declarations or none, because a test that sees only
+some of its variables can turn a right answer into a wrong one. It gets none when
+a needed variable can be unbound outside, comes from `VALUES` or `BIND`, or is
+needed in an `OPTIONAL`, a `MINUS` or a subquery. The same holds when deep nesting
+would add more than 64 KiB of variable names. The comparisons described first
+keep their declarations either way.
+
 Every other store gets the query as it is, because only Blazegraph needs the
 declarations. The engine does not know what runs behind a SPARQL endpoint
 configured as `sparql-http`, so it leaves those queries alone too. A Blazegraph
