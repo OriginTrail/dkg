@@ -449,6 +449,7 @@ import {
   extractionRecordMatchesOpenClawAttachmentRef,
   verifyOpenClawAttachmentRefsProvenance,
 } from './openclaw.js';
+import { resumeOpenClawConnect } from './openclaw-resume-connect.js';
 import { buildChatAcl } from './chat-acl.js';
 import { recordAssertionActivity, localNodeInvolvedInContextGraph } from './activity-notification.js';
 import {
@@ -3687,6 +3688,7 @@ async function runDaemonInnerWithStartupOwnership(
   log(`Node UI: http://${apiHost}:${boundPort}/ui`);
   log('Node is running. Use "dkg status" or "dkg peers" to interact.');
   startPostApiPublishing();
+  resumeOpenClawConnect(config, bridgeAuthToken, { saveConfig, log });
 
   // Graceful shutdown — wrapped with a hard wall-clock timeout so a deadlock in
   // any of the cleanup awaits below (notably `agent.stop()` when in-flight sync
