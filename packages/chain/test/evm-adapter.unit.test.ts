@@ -4738,6 +4738,72 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
     expect(caught.cause).toBeDefined(); // original error preserved
   });
 
+  it.each(['available', 'offline', 'stalled'])('attributes a mined PCA publish to the selected wallet with %s history', async history => {
+    const { getPcaLogicInterface } = await import('../src/evm-adapter-errors.js');
+    const { pcaReader } = await import('./pca-attribution-reader.js');
+    const { a, walletA, walletB } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+    expect(walletB.address).not.toBe(walletA.address);
+    const kas = new ethers.Interface(['event KnowledgeAssetCreated(uint256 id, address author)']);
+    const created = kas.encodeEventLog('KnowledgeAssetCreated', [55n, ethers.ZeroAddress]);
+    const covered = getPcaLogicInterface().encodeEventLog('CostCovered', [7n, 42n, 1000n, 700n, 500n, 200n]);
+    const hash = `0x${'ab'.repeat(32)}`;
+    (a as any).contracts.knowledgeAssetStorage = { target: PARITY_KA_ADDRESS, interface: kas };
+    const dispatch = recorder(async () => ({
+      hash, blockNumber: 123, blockHash: `0x${'cd'.repeat(32)}`, index: 0,
+      logs: [{ address: PARITY_KA_ADDRESS, ...created }, { address: ethers.ZeroAddress, ...covered }],
+    }));
+    (a as any).dispatchSerializedV10Write = dispatch;
+    (a as any).getFinalizedBlockTimestamp = recorder(async () => 1_700);
+    const getBlock = recorder(async (_height: number) => {
+      if (history === 'stalled') return new Promise<never>(() => {});
+      if (history === 'offline') throw new Error('historical header unavailable');
+      return { hash: `0x${'cd'.repeat(32)}` };
+    });
+    const evidence = pcaReader((a as any).hubAddress, 123, 7n);
+    // Stub only the RPCs. Keep the production tip-read policy and its deadline.
+    Object.assign((a as any).provider, { getBlock, call: evidence.call });
+    const publish = () => a.createKnowledgeAssets({
+      ...makeV10PublishParams(walletB.address), publisherNodeIdentityId: 33n,
+    });
+    let result: Awaited<ReturnType<typeof publish>> | undefined;
+    if (history === 'stalled') {
+      vi.useFakeTimers();
+      try {
+        const done = publish().then(value => { result = value; });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(getBlock.calls).toEqual([[123]]);
+        await vi.advanceTimersByTimeAsync(1_999);
+        expect(result).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(result).toBeDefined();
+        await done;
+      } finally {
+        vi.useRealTimers();
+      }
+    } else {
+      result = await publish();
+    }
+    expect(evidence.lookups).toEqual([walletB.address]);
+    expect(getBlock.calls).toEqual([[123]]);
+    expect(dispatch.calls).toHaveLength(1);
+    expect(result).toMatchObject({
+      kaId: 55n, txHash: hash, blockNumber: 123, blockTimestamp: 1_700,
+      convictionCostCovered: {
+        accountId: 7n, epoch: 42, baseCost: 1000n, discountedCost: 700n, drawnFromEpoch: 500n, drawnFromTopUp: 200n,
+      },
+      publishAttribution: {
+        signerWallet: walletB.address, publisherNodeIdentityId: '33', pcaAccountId: '7',
+        ...(history === 'available' ? {
+          signerNodeIdentityId: '11', pcaPrimaryNode: '22', allocationNode: '22',
+          allocationStatus: 'designated', publisherDiffersFromPrimary: true,
+        } : {
+          signerNodeIdentityId: null, allocationStatus: 'unknown', allocationNode: null,
+          pcaPrimaryNode: null, publisherDiffersFromPrimary: null,
+        }),
+      },
+    });
+  });
+
   it('names the publish receipt block timestamp read by the receipt block hash', async () => {
     // The parser must pass the canonical receipt block hash through to the
     // timestamp reader; the separate redundant-head-read suite pins cache reuse.

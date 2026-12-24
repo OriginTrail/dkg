@@ -7,6 +7,7 @@ import {
   PENDING_OBLIGATION,
   openSmokeEnvironment,
   runCli,
+  runCliInProcess,
   testInvocation,
   type SmokeCall,
   type SmokeEnvironment,
@@ -225,6 +226,19 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     expect(calls.find((call) => call.url === '/api/knowledge-assets/paper/swm/share')?.body)
       .toMatchObject({ contextGraphId: 'partial-share' });
   }, 60000);
+
+  it('shows the publisher claim and warns without failing a confirmed sponsored publish', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { stdout } = await runCliInProcess(['ka', 'publish', 'paper', '-c', 'sponsored'], testInvocation(dkgHome, smokeApiPort));
+      expect(stdout).toContain('Signer 0x1111 (node 11)');
+      expect(stdout).toContain('Publisher claim 11 · PCA 77 · primary node 22');
+      expect(stdout).toContain('Allocation node 22');
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('publisher claim differs'));
+    } finally {
+      warn.mockRestore();
+    }
+  });
 
   it('reports VM publish partial context-graph binding and keeps named publish cleanup out of KA commands', async () => {
     calls = [];

@@ -211,7 +211,14 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
           }));
           return;
         }
-        res.end(JSON.stringify({ kaId: '42', ual: 'did:dkg:ka:42', txHash: '0xpublish', status: 'confirmed' }));
+        res.end(JSON.stringify({
+          kaId: '42', ual: 'did:dkg:ka:42', txHash: '0xpublish', status: 'confirmed',
+          publishAttribution: body.contextGraphId === 'sponsored' ? {
+            signerWallet: '0x1111', signerNodeIdentityId: '11', publisherNodeIdentityId: '11',
+            pcaAccountId: '77', pcaPrimaryNode: '22', allocationNode: '22', allocationStatus: 'designated',
+            publisherDiffersFromPrimary: true,
+          } : undefined,
+        }));
       } else if (lifecycle[1] === 'vm/publish-async') {
         res.end(JSON.stringify({
           jobId: 'vm-job-1',

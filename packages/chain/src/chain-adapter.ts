@@ -311,14 +311,9 @@ export interface OnChainPublishResult {
   effectiveGasPrice?: bigint;
   gasCostWei?: bigint;
   tokenAmount?: bigint;
-  /**
-   * B8 — present only when this publish drew on a Publishing Conviction
-   * Account (the `CostCovered` event was emitted). The cost fields are bigint
-   * (serialized as decimal strings via the daemon's bigint→string JSON replacer);
-   * `epoch` is a small int (number). The UI derives the discount bps from
-   * `baseCost`/`discountedCost`. Absent for a normal (non-PCA) publish → the
-   * confirmed-discount badge degrades hidden.
-   */
+  /** Optional signer and allocation diagnostics for a PCA-covered publish. */
+  publishAttribution?: import('./publish-attribution.js').PublishAttribution;
+  /** Confirmed CostCovered amounts, in wei, when the PCA actually paid. */
   convictionCostCovered?: {
     accountId: bigint;
     epoch: number;
