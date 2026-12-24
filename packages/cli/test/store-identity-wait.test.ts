@@ -25,6 +25,12 @@ const stalled = (signal: AbortSignal) => new Response(new ReadableStream({
   },
 }));
 
+/** An answer whose connection is lost half-way, as `fetch` reports that. */
+const dropped = () => new Response(new ReadableStream({
+  start(body) { body.enqueue(new TextEncoder().encode('{"results":')); },
+  pull(body) { body.error(new TypeError('terminated')); },
+}));
+
 describe('the ownership check of a start whose store is slow', () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
@@ -101,6 +107,13 @@ describe('the ownership check of a start whose store is slow', () => {
     ['belongs to another node', tag('other-node'), /owned by a different node/],
     ['refuses the connection', () => { throw new TypeError('fetch failed'); }, /failed to verify namespace ownership: .*fetch failed/],
     ['refuses the read', () => new Response('', { status: 503 }), /failed to verify namespace ownership: .*HTTP 503/],
+    // It may be another node's store, so an answer that can't be read must not lead to a write.
+    ['drops the connection in the middle of its answer', dropped, /failed to verify namespace ownership: .*terminated/],
+    ['cuts its answer off', () => new Response('{"results":{"bindings":[{"name":'), /failed to verify namespace ownership: /],
+    ['gives an empty answer', () => new Response(''), /failed to verify namespace ownership: /],
+    ['answers with a web page', () => new Response('<html><body>Sign in</body></html>'), /failed to verify namespace ownership: /],
+    ['answers with other JSON', () => new Response('{"boolean":true}'), /failed to verify namespace ownership: .*not a SPARQL result/],
+    ['names no node in its answer', () => new Response('{"results":{"bindings":[{}]}}'), /failed to verify namespace ownership: .*not a SPARQL result/],
   ])('exits at once when the store %s', async (_what, answer, line) => {
     const { error, lines, reads, writes, tookMs, warnings } = await boot([answer]);
 

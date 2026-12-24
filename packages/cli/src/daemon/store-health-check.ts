@@ -280,15 +280,13 @@ export async function checkOrSetStoreIdentity(
         error: `identity SELECT returned HTTP ${res.status} ${res.statusText}`,
       };
     }
-    const body = await res.json().catch((err: unknown) => {
-      // An answer that stopped half-way does not say that the tag is missing.
-      if (selectController.signal.aborted) throw err;
-      return null;
-    }) as
-      | { results?: { bindings?: Array<{ name?: { value?: string } }> } }
-      | null;
-    const binding = body?.results?.bindings?.[0]?.name?.value;
-    existing = typeof binding === 'string' && binding.length > 0 ? binding : null;
+    const body = await res.json() as { results?: { bindings?: Array<{ name?: { value?: unknown } } | null> } } | null;
+    const bindings = body?.results?.bindings;
+    const binding = Array.isArray(bindings) && bindings.length > 0 ? bindings[0]?.name?.value : '';
+    // Only an empty result says that there is no tag. Taking any other answer for that would put this node's tag,
+    // and after it the chain-reset wipe, on a store that may belong to another node.
+    if (!Array.isArray(bindings) || typeof binding !== 'string') throw new Error('the answer is not a SPARQL result');
+    existing = binding.length > 0 ? binding : null;
   } catch (err) {
     return {
       ok: false,
