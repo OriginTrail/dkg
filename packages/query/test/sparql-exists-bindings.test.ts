@@ -333,6 +333,7 @@ describe('correlated EXISTS binding declarations', () => {
   });
 
   const DAY = '?task <urn:on> ?day', ON = '?x <urn:on> ?day';
+  const OWN_DAY = '?x <urn:of> ?y BIND(STR(?y) AS ?day)', BOTH = 'FILTER(BOUND(?section) = BOUND(?day))';
   it.each([
     // The nested EXISTS asks for ?section, which it could get, and for ?day, which a solution can lack.
     `${TASK} OPTIONAL { ${DAY} } FILTER NOT EXISTS { ${USES} FILTER NOT EXISTS { ${ALLOWS} . ${ON} } }`,
@@ -361,6 +362,17 @@ describe('correlated EXISTS binding declarations', () => {
     `${DAY} { ${TASK} OPTIONAL { ${DAY} } FILTER NOT EXISTS { ${USES} FILTER NOT EXISTS { ${ALLOWS} . ${ON} } } }`,
     `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} { SELECT ?x WHERE { ${ON} } } FILTER NOT EXISTS { ${ALLOWS} . ${ON} } }`,
     `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} FILTER EXISTS { ${ALLOWS} { SELECT ?x WHERE { ${ON} } } FILTER(BOUND(?day)) } }`,
+    // The nested EXISTS assigns ?day, but not where it also asks for the one from outside.
+    `${TASK} . ${DAY} FILTER EXISTS { ${USES} FILTER EXISTS { { SELECT ?x WHERE { ${OWN_DAY} } } ${BOTH} } }`,
+    `${TASK} OPTIONAL { ${DAY} } FILTER EXISTS { ${USES} FILTER EXISTS { { SELECT ?x WHERE { ${OWN_DAY} } } ${BOTH} } }`,
+    `${TASK} . ${DAY} FILTER EXISTS { ${USES} FILTER EXISTS { { ${OWN_DAY} } UNION { ?x ?p ?o ${BOTH} } } }`,
+    `${TASK} . ${DAY} FILTER EXISTS { ${USES} FILTER EXISTS { { ?x ?p ?o ${BOTH} } UNION { ${OWN_DAY} } } }`,
+    `${TASK} . ${DAY} FILTER EXISTS { ${USES} FILTER EXISTS { ?x ?p ?o FILTER EXISTS { { ${OWN_DAY} } UNION { ?x ?p ?o ${BOTH} } } } }`,
+    // A MINUS before the first triple pattern of its group answers differently after a declaration.
+    `${TASK} FILTER EXISTS { MINUS { ?section <urn:blocks> ?x } ${USES} ${NESTED} }`,
+    `${TASK} FILTER EXISTS { ${NESTED} MINUS { ?section <urn:blocks> ?x } ${USES} }`,
+    `${TASK} FILTER EXISTS { OPTIONAL { ${USES} } MINUS { ?section <urn:blocks> ?x } ${NESTED} }`,
+    `${TASK} FILTER EXISTS { ${USES} FILTER EXISTS { MINUS { ?section <urn:blocks> ?x } ${ALLOWS} } }`,
   ])('hands on every outer variable that a query needs, or none: %s', body => {
     const scope = prepared(`ASK { ${body} }`);
     expect(preserveExistsBindings(scope)).toBe(scope);
@@ -374,8 +386,30 @@ describe('correlated EXISTS binding declarations', () => {
     `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} ${NESTED} MINUS { ${ON} FILTER EXISTS { ${ON} } } }`,
     `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} . ${ON} ${NESTED} OPTIONAL { ?x <urn:of> ?y FILTER(?y != ?day) } }`,
     `${TASK} OPTIONAL { ${DAY} } FILTER NOT EXISTS { ${USES} ${NESTED} }`,
+    // The nested EXISTS assigns ?day where it asks for it.
+    `${TASK} . ${DAY} FILTER NOT EXISTS { ${USES} FILTER NOT EXISTS { ${ALLOWS} BIND(<urn:d1> AS ?day) FILTER(?x != ?day) } }`,
+    // A MINUS that follows a triple pattern.
+    `${TASK} FILTER NOT EXISTS { ${USES} MINUS { ?section <urn:blocks> ?x } ${NESTED} }`,
   ])('is not held back by a variable that needs no handing on: %s', body => {
     expect(declare(`ASK { ${body} }`)).toContain(`NOT EXISTS { ${DECLARED} ${USES}`);
+  });
+
+  it.each([
+    `{ ${USES} }`, `{ ${USES} } UNION { ?x <urn:for> ?task }`, `GRAPH ?h { ${USES} }`,
+  ])('hands on beside a MINUS that follows the triple patterns of another group: %s', matched => {
+    const body = (declared: string) => `${TASK} FILTER EXISTS { ${declared}${matched} MINUS { ?section <urn:blocks> ?x } ${NESTED} }`;
+    expect(declare(`ASK { ${body('')} }`)).toBe(`ASK { ${body(`${DECLARED} `)} }`);
+  });
+
+  it('goes by the last place outside that binds a variable, not by an earlier one that always does', () => {
+    const source = (later: string) => `ASK { ${TASK} . ${DAY} ${later} FILTER NOT EXISTS { ${USES} FILTER NOT EXISTS { ${ALLOWS} . ${ON} } } }`;
+    expect(undefs(source(''))).toBe(2);
+    for (const later of [
+      `OPTIONAL { ${DAY} }`, `{ ${DAY} } UNION { ${USES} }`, `{ SELECT ?task ?day WHERE { ${DAY} } }`, 'VALUES ?day { <urn:d1> }',
+    ]) {
+      const scope = prepared(source(later));
+      expect(preserveExistsBindings(scope), later).toBe(scope);
+    }
   });
 
   it('hands on beside a comparison only what the comparison can count on', () => {
@@ -404,6 +438,18 @@ describe('correlated EXISTS binding declarations', () => {
       if (length * levels <= 5_000) expect(sent, `${levels} levels`).toBeGreaterThan(0);
       if (length * levels >= 100_000) expect(sent, `${levels} levels`).toBe(0);
     }
+  });
+
+  it('hands on up to 64 KiB of names, and nothing beyond that', () => {
+    // Each of the 4 levels takes "?name UNDEF " for both names.
+    const longest = 64 * 1024 / (4 * 2) - '? UNDEF '.length;
+    const source = (length: number) => {
+      const names = ['?a', '?b'].map(name => name.padEnd(length + 1, 'x'));
+      return nest(4, names, `?s <urn:q> ${names.join(', ')}`);
+    };
+    expect(undefs(source(longest))).toBe(4 * 2);
+    const scope = prepared(source(longest + 1));
+    expect(preserveExistsBindings(scope)).toBe(scope);
   });
 
   it('sends a query that would grow too long as if it had no nested EXISTS', () => {
