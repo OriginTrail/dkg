@@ -7,12 +7,23 @@
  * The store is asked where the data is before anything is deleted: a store
  * commits every delete, even one that matches nothing, so trying each root in
  * every graph of a large Context Graph keeps it busy without removing anything.
+ *
+ * A share from before shares had a record of their own (`#dkg-swm-head`) names
+ * its entities only, and nothing on this node tells whether its asset was
+ * published. It may be all this node has of a published asset, so it goes only
+ * when the published copy is here and holds every row of it.
  */
 
-import { GRAPH_KA_CONTENT_SCOPE_VERSION, WORKSPACE_OWNER_PREDICATE, isSafeIri, sparqlIri } from '@origintrail-official/dkg-core';
+import {
+  GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, MemoryLayer, WORKSPACE_OWNER_PREDICATE, contextGraphLayerUriCandidates, createOperationContext,
+  isSafeIri, sparqlIri,
+} from '@origintrail-official/dkg-core';
 import { deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type TripleStore } from '@origintrail-official/dkg-storage';
-import { STORAGE_ACK_LEDGER_GRAPH, deletePublishedRootData, swmKaWriteLockKey, withKeyedLocks } from '@origintrail-official/dkg-publisher';
+import {
+  STORAGE_ACK_LEDGER_GRAPH, STORAGE_ACK_LEDGER_PREDICATES, deletePublishedRootData, swmKaWriteLockKey, withKeyedLocks, xsdDateTimeLiteral,
+} from '@origintrail-official/dkg-publisher';
 import { stripLiteral } from './dkg-agent-utils.js';
+import { SWM_EXPIRY_KEPT_AT } from './storage-ack-retention.js';
 import { sharedMemoryOwnershipKeyFromGraph } from './sync/shared-memory-graphs.js';
 
 const DKG = 'http://dkg.io/ontology/';
@@ -23,6 +34,10 @@ export const SWM_CLEANUP_RUN_LIMIT = 1_000;
 const OPERATIONS_PER_STEP = 50;
 /** Roots named in one request. */
 const ROOTS_PER_REQUEST = 64;
+/** `…/_shared_memory/<author>/<number>`: the shared-memory rows of one asset. */
+const ASSET_GRAPH = /\/(0x[0-9a-fA-F]{40})\/(\d+)$/;
+
+const log = new Logger('SwmExpiry');
 
 export interface SwmExpiryScope {
   readonly store: TripleStore;
@@ -52,25 +67,42 @@ function* slices<T>(values: readonly T[], size: number): Generator<T[]> {
 
 const iris = (values: readonly string[]): string => values.map(sparqlIri).join(' ');
 
-/** Remove `operations` with their data, a few at a time; `onRemoved` hears of every step that is complete. */
+/**
+ * Remove `operations` with their data, a few at a time; `onRemoved` hears of
+ * every step that is complete. Those that stay are marked and not counted.
+ */
 export async function removeExpiredSwmOperations(
   scope: SwmExpiryScope,
   operations: readonly string[],
   onRemoved: (count: number) => void,
 ): Promise<void> {
+  let kept = 0;
   for (const subjects of slices(operations, OPERATIONS_PER_STEP)) {
     const expired = await readOperations(scope, subjects.filter(isSafeIri));
     // An entity that cannot be written as an IRI cannot be a subject in the store.
     const roots = [...new Set(expired.flatMap(operation => operation.roots))].filter(isSafeIri);
-    for (const part of slices(roots, ROOTS_PER_REQUEST)) await deleteRoots(scope, part);
-    for (const operation of expired) {
+    const keptRoots = new Set<string>();
+    for (const part of slices(roots, ROOTS_PER_REQUEST)) {
+      for (const root of await deleteRoots(scope, part)) keptRoots.add(root);
+    }
+    const stays = new Set(expired.filter(operation => operation.roots.some(root => keptRoots.has(root))));
+    const goes = expired.filter(operation => !stays.has(operation));
+    for (const operation of goes) {
       if (operation.scopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION) await deleteGraphScopedCopy(scope, operation);
     }
+    await markKept(scope, [...stays].map(operation => operation.subject));
     // Last: until its metadata is gone, a run that was cut short finds the operation again.
-    await deleteOperationMetadata(scope, expired.map(operation => operation.subject));
+    await deleteOperationMetadata(scope, goes.map(operation => operation.subject));
     const owned = scope.ownedEntities.get(sharedMemoryOwnershipKeyFromGraph(scope.contextGraphId, dataGraphOf(scope)) ?? '');
-    for (const operation of expired) for (const root of operation.roots) owned?.delete(root);
-    onRemoved(subjects.length);
+    for (const root of goes.flatMap(operation => operation.roots)) if (!keptRoots.has(root)) owned?.delete(root);
+    kept += stays.size;
+    onRemoved(subjects.length - stays.size);
+  }
+  if (kept > 0) {
+    log.info(
+      createOperationContext('share'),
+      `SWM cleanup for "${scope.contextGraphId}": kept ${kept} expired operation(s), as this node holds no complete published copy of their assets`,
+    );
   }
 }
 
@@ -103,9 +135,10 @@ async function readOperations(scope: SwmExpiryScope, subjects: readonly string[]
 /**
  * Delete the roots, and the skolemized children below them, from the graphs of
  * this shared memory that hold them. Children are found through their root: one
- * whose root is no longer in the graph stays.
+ * whose root is no longer in the graph stays. Returns the roots with rows in a
+ * graph that was left alone (see `graphsOnlyHere`).
  */
-async function deleteRoots(scope: SwmExpiryScope, roots: readonly string[]): Promise<void> {
+async function deleteRoots(scope: SwmExpiryScope, roots: readonly string[]): Promise<ReadonlySet<string>> {
   const { store, metaGraph } = scope;
   const dataGraph = dataGraphOf(scope);
   // sparql-scan-allow: R2 -- ?re is VALUES-bound to at most 64 roots, so the store looks up only these subjects
@@ -132,10 +165,63 @@ async function deleteRoots(scope: SwmExpiryScope, roots: readonly string[]): Pro
     );
     for (const { g } of current.type === 'bindings' ? current.bindings : []) rootsByGraph.delete(g ?? '');
   }
+  const kept = new Set<string>();
+  const onlyHere = await graphsOnlyHere(scope, [...rootsByGraph.keys()]);
   for (const [graph, held] of rootsByGraph) {
-    await deletePublishedRootData(store, [graph], held, 'agent.swmCleanup.rootData');
+    if (!onlyHere.has(graph)) {
+      await deletePublishedRootData(store, [graph], held, 'agent.swmCleanup.rootData');
+    } else {
+      for (const root of held) kept.add(root);
+    }
   }
-  await deleteSubjects(store, metaGraph, roots, WORKSPACE_OWNER_PREDICATE);
+  await deleteSubjects(store, metaGraph, roots.filter(root => !kept.has(root)), WORKSPACE_OWNER_PREDICATE);
+  return kept;
+}
+
+/**
+ * Those of `graphs` that belong to one asset and hold a row this node's
+ * published copy of the asset lacks, or that have no published copy here. The
+ * shared graph is never among them: no asset has it to itself.
+ */
+async function graphsOnlyHere(scope: SwmExpiryScope, graphs: readonly string[]): Promise<ReadonlySet<string>> {
+  const { store, contextGraphId, subGraphName } = scope;
+  const copiesByGraph = new Map<string, string[]>();
+  for (const graph of graphs) {
+    const [, author, number] = ASSET_GRAPH.exec(graph) ?? [];
+    if (!author || !number) continue;
+    copiesByGraph.set(graph, [subGraphName, undefined].flatMap(name =>
+      contextGraphLayerUriCandidates(contextGraphId, MemoryLayer.VerifiableMemory, author, number, name)));
+  }
+  if (copiesByGraph.size === 0) return new Set();
+  const found = await store.query(
+    // sparql-scan-allow: R2 -- an existence probe per graph that VALUES names, two or four for each asset
+    `SELECT ?g WHERE { VALUES ?g { ${iris([...new Set([...copiesByGraph.values()].flat())])} } FILTER EXISTS { GRAPH ?g { ?s ?p ?o } } }`,
+    { source: 'agent.swmCleanup.publishedCopies' },
+  );
+  const published = new Set((found.type === 'bindings' ? found.bindings : []).map(({ g }) => g));
+  const onlyHere = new Set(copiesByGraph.keys());
+  for (const [graph, copies] of copiesByGraph) {
+    for (const copy of copies) {
+      if (!published.has(copy) || !onlyHere.has(graph)) continue;
+      const missing = await store.query(
+        `ASK { GRAPH <${graph}> { ?s ?p ?o } FILTER NOT EXISTS { GRAPH <${copy}> { ?s ?p ?o } } }`,
+        { source: 'agent.swmCleanup.missingInPublishedCopy' },
+      );
+      if (missing.type === 'boolean' && !missing.value) onlyHere.delete(graph);
+    }
+  }
+  return onlyHere;
+}
+
+/** Record in the node-local ledger that these operations stay, so that the next run does not list them again. */
+async function markKept({ store, metaGraph }: SwmExpiryScope, subjects: readonly string[]): Promise<void> {
+  if (subjects.length === 0) return;
+  const keptAt = xsdDateTimeLiteral(new Date());
+  await store.insert(subjects.flatMap(subject => [
+    { graph: STORAGE_ACK_LEDGER_GRAPH, subject, predicate: SWM_EXPIRY_KEPT_AT, object: keptAt },
+    // With this row the ledger drops the mark once the operation itself is gone.
+    { graph: STORAGE_ACK_LEDGER_GRAPH, subject, predicate: STORAGE_ACK_LEDGER_PREDICATES.metaGraph, object: metaGraph },
+  ]), { source: 'agent.swmCleanup.keep' });
 }
 
 /**
