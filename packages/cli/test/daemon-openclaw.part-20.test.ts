@@ -148,14 +148,24 @@ describe('a node that restarts while it waits for OpenClaw', () => {
     expect(lines.at(-1)).toBe('OpenClaw did not answer in time. The panel shows the reason.');
   });
 
-  it('does not wait for an OpenClaw the restart left without the adapter, though its old bridge answers', async () => {
-    const config = makeConfig();
+  it.each([
+    ['off, as after a first Connect that fails', undefined, false],
+    ['on, with the address an earlier setup saved', { kind: 'openclaw-channel', bridgeUrl: BRIDGE }, true],
+  ])('leaves an OpenClaw that the restart cut short %s, though its old bridge answers', async (_name, transport, enabled) => {
+    const config = makeConfig({
+      enabled: true,
+      capabilities: { localChat: true },
+      runtime: { status: 'connecting', ready: false, lastError: null },
+      ...(transport ? { transport } : {}),
+    });
     const bridge = fakeBridge();
     bridge.up = true;
     const { lines, job } = resume(config, { adapterElected: false });
     await job;
 
     for (const current of [config, onDisk()]) {
+      expect(stored(current).enabled).toBe(enabled);
+      expect(stored(current).transport?.bridgeUrl).toBe(transport?.bridgeUrl);
       expect(stored(current).runtime).toMatchObject({
         status: 'error',
         ready: false,

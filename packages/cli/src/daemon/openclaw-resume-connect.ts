@@ -6,7 +6,11 @@
 import { loadConfig, type DkgConfig } from '../config.js';
 import { inConfigSaveTurn } from '../config-saves.js';
 import { isCancelled, scheduleAttachJob } from './local-agent-attach-jobs.js';
-import { getLocalAgentIntegration, updateLocalAgentIntegration } from './local-agents.js';
+import {
+  getLocalAgentIntegration,
+  hasStoredLocalAgentTransportConfig,
+  updateLocalAgentIntegration,
+} from './local-agents.js';
 import { saveConfigAtomically } from './marketplace-saved-config.js';
 import {
   formatOpenClawUiAttachFailure,
@@ -66,7 +70,13 @@ export function resumeOpenClawConnect(
       const outcome = setUp
         ? openClawWaitOutcome(config, await waitForOpenClawChatReady(config, bridgeAuthToken, attachJob.controller.signal)
           .catch((err) => ({ ok: false, error: formatOpenClawUiAttachFailure(err) })))
-        : { runtime: { status: 'error', ready: false, lastError: SETUP_CUT_SHORT } };
+        // As for a Connect that fails: without an address from an earlier setup OpenClaw is
+        // off again, and the panel shows the reason beside its Connect button.
+        : {
+          enabled: hasStoredLocalAgentTransportConfig(saved),
+          transport: saved.transport,
+          runtime: { status: 'error', ready: false, lastError: SETUP_CUT_SHORT },
+        };
 
       if (isCancelled(attachJob) || !getLocalAgentIntegration(config, 'openclaw')?.enabled) {
         deps.log('Stopped waiting for OpenClaw. Nothing was saved.');
