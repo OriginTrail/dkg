@@ -61,7 +61,7 @@ import {
   contextGraphWorkspaceMetaGraphUri,
   createGraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
-import { type TripleStore } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import type {
   ReplicationEvent,
   ContextGraphSubscriptionRecord,
@@ -78,9 +78,11 @@ import {
 import { packKnowledgeAssetIdFromIdentity } from '../src/ka-identity.js';
 import {
   graphHoldsTriple,
+  knowledgeAssetSharedMemoryGraph,
   knowledgeAssetVerifiedMemoryGraph,
   stageKnowledgeAssetInSharedMemory,
 } from './_helpers/staged-knowledge-asset.js';
+import { storeKnowledgeAssetThroughSync } from './_helpers/synced-knowledge-asset.js';
 import type { ContextGraphReconcileResult } from '../src/vm-reconcile-service.js';
 import { VmRecoveryProviderPolicy } from '../src/vm-recovery-provider-policy.js';
 
@@ -1337,14 +1339,18 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     expect(reconcile.calls).toHaveLength(2);
     expect(reconcile.calls[0]?.[0]).toMatchObject({
       versionBlock: 100,
+      minFinalizedBlock: 100,
       merkleRoot: new Uint8Array(32).fill(0xaa),
       publisherAddress: publisher,
     });
     expect(reconcile.calls[1]?.[0]).toMatchObject({
       versionBlock: 101,
+      minFinalizedBlock: 101,
       merkleRoot: new Uint8Array(32).fill(0xbb),
       publisherAddress: publisher,
     });
+    await internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, undefined);
+    expect(reconcile.calls[2]?.[0]).not.toHaveProperty('minFinalizedBlock');
   });
 
   it('falls back to live materialization when finalized-slot evidence loses currentness', async () => {
@@ -1674,6 +1680,96 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
         ordinal: 0,
         detail: 'local-vm',
       }));
+    });
+
+    it('settles a KA whose next version is staged but not published, and does not visit it again after a restart', async () => {
+      const chain = new MockChainAdapter();
+      // The mock reports no head and no confirmations, and dates its view at the
+      // version's own block. A version is current only in a view that is recent
+      // enough: here the block that is final at the head.
+      let headBlock = 100;
+      const readView = chain.readKnowledgeAssetVersionSnapshot.bind(chain);
+      Object.assign(chain, {
+        getBlockNumber: async () => headBlock,
+        getFinalityConfirmations: () => 3,
+        readKnowledgeAssetVersionSnapshot: async (kaId: bigint) => {
+          const view = await readView(kaId);
+          return view && { ...view, blockNumber: headBlock - 2 };
+        },
+      });
+      const store = new OxigraphStore();
+      const savedRows = new Map<string, ContextGraphSubscriptionRecord>();
+      const askedPeers = vi.fn(async () => { throw new Error('a settled KA was asked for'); });
+      /** An agent with nothing but what the stores and the chain hold. */
+      const boot = async () => {
+        agent = await DKGAgent.create({
+          name: 'VmReconcileStagedDraft',
+          chainAdapter: chain,
+          store,
+          contextGraphSubscriptionStore: {
+            loadAll: async () => [...savedRows.values()].map((row) => ({ ...row })),
+            save: async (record) => { savedRows.set(record.id, { ...record }); },
+            delete: async (id) => { savedRows.delete(id); },
+          },
+        });
+        stubNode(agent);
+        const internals = agent as unknown as AgentInternals;
+        internals.recoverVmReconcileBatch = askedPeers;
+        return { internals, visited: vi.spyOn(internals, 'reconcileChainOrdinal') };
+      };
+
+      const { contextGraphId } = await chain.createOnChainContextGraph({ accessPolicy: 0, publishPolicy: 1 });
+      const localCgId = contextGraphId.toString();
+      const contextGraph = contextGraphDataGraphUri(localCgId);
+      await store.insert([{
+        subject: contextGraph, predicate: DKG_ONTOLOGY.RDF_TYPE, object: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH, graph: `${contextGraph}/_meta`,
+      }]);
+      for (const kaNumber of [1n, 2n]) {
+        const entity = `urn:fact:published-${kaNumber}`;
+        registerKnowledgeAsset(chain, contextGraphId, kaNumber, entity, 'Published');
+        await storeKnowledgeAssetThroughSync({
+          store, contextGraphId: localCgId, scope: stagedKnowledgeAssetScope(chain, kaNumber), triples: [nameTriple(entity, 'Published')],
+        });
+      }
+      const published = stagedKnowledgeAssetScope(chain, 1n);
+      await stageKnowledgeAssetInSharedMemory({
+        store,
+        contextGraphId: localCgId,
+        scope: createGraphKnowledgeAssetScope(published.ual, '2'),
+        triples: [nameTriple('urn:fact:draft', 'Draft')],
+        shareOperationId: 'staged-share-1-draft',
+      });
+
+      const first = await boot();
+      first.internals.subscribedContextGraphs.set(localCgId, {
+        subscribed: false, coreHosted: true, onChainId: localCgId, lastReconciledOrdinal: 0,
+      });
+      await expect(first.internals.runVmReconcileForCg(localCgId, 'manual'))
+        .resolves.toMatchObject({ unresolvedOrdinals: 0 });
+      expect(first.visited.mock.calls.map(([, , ordinal]) => ordinal)).toEqual([0, 1]);
+      // The watermark follows once the settled ordinals are past the reorg depth.
+      headBlock += 100;
+      await expect(first.internals.runVmReconcileForCg(localCgId, 'manual'))
+        .resolves.toMatchObject({ watermarkAfter: 2, unresolvedOrdinals: 0 });
+      expect(first.visited).toHaveBeenCalledTimes(2);
+      expect(savedRows.get(localCgId)).toMatchObject({ coreHosted: true, lastReconciledOrdinal: 2 });
+
+      await agent!.stop();
+      const restarted = await boot();
+      expect(restarted.internals.subscribedContextGraphs.has(localCgId)).toBe(false);
+      await agent!.rehydrateContextGraphSubscriptions(null);
+      expect(restarted.internals.subscribedContextGraphs.get(localCgId))
+        .not.toBe(first.internals.subscribedContextGraphs.get(localCgId));
+      await expect(restarted.internals.runVmReconcileForCg(localCgId, 'manual'))
+        .resolves.toMatchObject({ watermarkBefore: 2, watermarkAfter: 2, headOrdinal: 2, unresolvedOrdinals: 0 });
+      expect(restarted.visited).not.toHaveBeenCalled();
+
+      expect(askedPeers).not.toHaveBeenCalled();
+      await expect(graphHoldsTriple(
+        store,
+        knowledgeAssetSharedMemoryGraph(localCgId, published),
+        nameTriple('urn:fact:draft', 'Draft'),
+      )).resolves.toBe(true);
     });
 
     it('answers from local state for a KA held nowhere locally even when its graph has historical workspace operations', async () => {
