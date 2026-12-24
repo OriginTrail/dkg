@@ -4,6 +4,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+## [10.2.5] - 2026-12-25
+
+Fixes and smaller improvements after 10.2.4. Nothing changes on chain or in
+the stored formats, so a node updates from 10.2.4 by restarting.
+
 ### Added
 
 - A write, discard or `wm/pull-from` that is refused with
@@ -17,6 +22,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Changed
 
+- A peer counts as a member of a private context graph when it holds the
+  member's signature or is on the curator's member list. Nodes that kept a
+  member list from before their start ask the curator for it once. If you
+  curate a private context graph that isn't registered on chain, check its
+  member list once after the update.
 - `GET /api/epcis/events` reads the fields of only the events on the
   requested page. Before, every matching event in the context graph was read,
   sorted and then cut. A page of 100 from 20,000 events took 4.5 seconds in a
