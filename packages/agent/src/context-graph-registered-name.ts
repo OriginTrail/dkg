@@ -19,7 +19,8 @@ import {
 } from './internal/context-graph-authority/context-graph-authority.js';
 
 type NameLookupChain = Pick<ChainAdapter,
-  'resolveContextGraphIdByNameHash' | 'resolveContextGraphIdsByNameHashes' | 'readContextGraphStorageRange'>;
+  'resolveContextGraphIdByNameHash' | 'resolveContextGraphIdsByNameHashes' | 'readContextGraphStorageRange'
+  | 'getContextGraphLiveAuthority'>;
 
 /** The graph this node wants to register, and who may own its registration. */
 export interface ContextGraphNameClaim {
@@ -29,6 +30,8 @@ export interface ContextGraphNameClaim {
   /** The local curator and the wallet that signs this node's registrations. */
   readonly owners: readonly (string | undefined)[];
   readonly accessPolicy: number;
+  /** The agents this node gives the content of a private graph to. */
+  readonly localMembers: () => Promise<readonly string[]>;
   /** How long the read of a registration that was found may take. */
   readonly timeoutMs: number;
 }
@@ -110,29 +113,38 @@ export async function findOwnContextGraphRegistration(
   return onChainId === null ? null : readOwnContextGraphRegistration(chain, claim, onChainId);
 }
 
-/** The entry of `onChainId`, once it is this owner's live registration with the graph's access policy. */
+/**
+ * The entry of `onChainId`, once it is this owner's live registration with the
+ * graph's access policy and, for a private graph, with its participants.
+ */
 export async function readOwnContextGraphRegistration(
   chain: NameLookupChain,
   claim: ContextGraphNameClaim,
   onChainId: bigint,
 ): Promise<ContextGraphStorageEntry> {
   const { contextGraphId, owners, accessPolicy } = claim;
-  if (typeof chain.readContextGraphStorageRange !== 'function') {
+  if (typeof chain.readContextGraphStorageRange !== 'function' || typeof chain.getContextGraphLiveAuthority !== 'function') {
     throw new ContextGraphNameTakenError(
       contextGraphId,
       `its name is on chain as ${onChainId}, and this chain adapter cannot read who owns that registration.`,
     );
   }
-  let entry: ContextGraphStorageEntry | undefined;
+  let entry: ContextGraphStorageEntry;
+  let participants: readonly string[];
   try {
-    const range = await runBoundedOperation(
-      (signal) => chain.readContextGraphStorageRange!({ fromId: onChainId, maxIds: 1, signal }),
-      { label: `the read of registration ${onChainId}`, timeoutMs: claim.timeoutMs },
-    );
-    entry = range.entries.find((candidate) => candidate.contextGraphId === onChainId.toString());
-    if (entry === undefined) {
-      throw new Error(`its registration ${onChainId} cannot be read yet at block ${range.anchorBlockNumber}`);
-    }
+    [entry, participants] = await runBoundedOperation(async (signal) => {
+      const range = await chain.readContextGraphStorageRange!({ fromId: onChainId, maxIds: 1, signal });
+      const settled = range.entries.find((candidate) => candidate.contextGraphId === onChainId.toString());
+      if (settled === undefined) {
+        throw new Error(`its registration ${onChainId} cannot be read yet at block ${range.anchorBlockNumber}`);
+      }
+      // That block can be some blocks old. Until the latest one says the same, there is no answer.
+      const latest = await chain.getContextGraphLiveAuthority!(onChainId, { signal });
+      if (latest?.owner?.toLowerCase() !== settled.owner.toLowerCase() || latest.active !== settled.active) {
+        throw new Error(`its registration ${onChainId} is not the same at the latest block as at block ${range.anchorBlockNumber}`);
+      }
+      return [settled, latest.participantAgents] as const;
+    }, { label: `the read of registration ${onChainId}`, timeoutMs: claim.timeoutMs });
   } catch (error) {
     throw registrationLookupError(contextGraphId, error);
   }
@@ -167,7 +179,32 @@ export async function readOwnContextGraphRegistration(
       ' To use the registered graph, subscribe to it instead of creating it. Otherwise create this one under another id.',
     );
   }
+  if (accessPolicy === LOCAL_ACCESS_CURATED) {
+    const members = await claim.localMembers();
+    const onChainOnly = agentsMissingFrom(members, participants);
+    const localOnly = agentsMissingFrom(participants, members);
+    if (onChainOnly.length > 0 || localOnly.length > 0) {
+      throw new ContextGraphNameTakenError(
+        contextGraphId,
+        `the participants of its registration ${onChainId} are not the agents this node allows. The participants on ` +
+        `chain get the content of a private graph.${listAgents('On chain only', onChainOnly)}${listAgents('On this node only', localOnly)}`,
+        ' Add or remove agents, here or on a node that uses the registration, until both lists are the same, and ' +
+        'register again. Otherwise create the graph under another id.',
+      );
+    }
+  }
   return entry;
+}
+
+function agentsMissingFrom(list: readonly string[], agents: readonly string[]): string[] {
+  const listed = new Set(list.map((agent) => agent.toLowerCase()));
+  return agents.filter((agent) => !listed.has(agent.toLowerCase()));
+}
+
+/** One sentence with the first three agents and how many more there are. */
+function listAgents(where: string, agents: readonly string[]): string {
+  if (agents.length === 0) return '';
+  return ` ${where}: ${agents.slice(0, 3).join(', ')}${agents.length > 3 ? ` and ${agents.length - 3} more` : ''}.`;
 }
 
 /** For the log: what a registration that was on chain before keeps of its own settings. */

@@ -150,7 +150,7 @@ describe('DKGAgent.ensureRegisteredForPublish', () => {
 let created = 0;
 
 async function nodeWithGraph(
-  chain: MockChainAdapter, id: string, accessPolicy: 0 | 1, options: { private?: boolean } = {},
+  chain: MockChainAdapter, id: string, accessPolicy: 0 | 1, options: { private?: boolean; allowedAgents?: string[] } = {},
 ): Promise<any> {
   created += 1;
   const agent = await DKGAgent.create({ name: `first-publish-${created}`, chainAdapter: chain }) as any;
@@ -228,15 +228,16 @@ function nameLookups(chain: MockChainAdapter): () => number {
 /** The same two nodes, but the second one registers explicitly. */
 describe('registering a graph whose name is on chain', () => {
   const STRANGER = '0x2222222222222222222222222222222222222222';
+  const MEMBER = '0x3333333333333333333333333333333333333333';
 
   async function registerAs(
-    chain: MockChainAdapter, signer: string, id: string, accessPolicy: 0 | 1 = 0,
+    chain: MockChainAdapter, signer: string, id: string, accessPolicy: 0 | 1 = 0, participantAgents: string[] = [],
   ): Promise<string> {
     const own = chain.signerAddress;
     Object.assign(chain, { signerAddress: signer });
     try {
       const { contextGraphId } = await chain.createOnChainContextGraph({
-        accessPolicy, publishPolicy: 1, nameHash: ethers.id(id),
+        accessPolicy, publishPolicy: 1, nameHash: ethers.id(id), participantAgents,
       });
       return contextGraphId.toString();
     } finally {
@@ -246,6 +247,15 @@ describe('registering a graph whose name is on chain', () => {
 
   async function status(agent: any, id: string): Promise<string | null> {
     return agent.readLocalContextGraphRegistrationStatus(id);
+  }
+
+  async function storedNumber(agent: any, id: string, onChainId: string): Promise<boolean> {
+    const stored = await agent.store.query(
+      `ASK WHERE { GRAPH <${contextGraphMetaGraphUri(id)}> {
+        <did:dkg:context-graph:${id}> <${CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE}> "${onChainId}"
+      } }`,
+    );
+    return stored.value;
   }
 
   it.each([['public', 0], ['private', 1]] as const)(
@@ -266,12 +276,7 @@ describe('registering a graph whose name is on chain', () => {
       expect(second).toEqual({ onChainId: first.onChainId, alreadyOnChain: true });
       expect(await status(here, id)).toBe('registered');
       expect(here.subscribedContextGraphs.get(id)?.onChainId).toBe(first.onChainId);
-      const stored = await here.store.query(
-        `ASK WHERE { GRAPH <${contextGraphMetaGraphUri(id)}> {
-          <did:dkg:context-graph:${id}> <${CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE}> "${first.onChainId}"
-        } }`,
-      );
-      expect(stored).toMatchObject({ type: 'boolean', value: true });
+      expect(await storedNumber(here, id, first.onChainId)).toBe(true);
     },
   );
 
@@ -404,6 +409,163 @@ describe('registering a graph whose name is on chain', () => {
     expect(await status(here, id)).toBe('unregistered');
   });
 
+  // The participants on chain get the content of a private graph, whatever this node allows.
+  it.each([
+    ['on chain only', [MEMBER, STRANGER], [], /on chain only: 0x3{40}, 0x2{40}\. /i],
+    ['on this node only', [], [MEMBER], /on this node only: 0x3{40}\. /i],
+  ] as const)('does not take over a private registration with other participants (%s)', async (_kind, onlyThere, onlyHere, difference) => {
+    const chain = new MockChainAdapter();
+    const owner = chain.signerAddress;
+    const id = `${owner}/members`;
+    const here = await nodeWithGraph(chain, id, 1, { private: true, allowedAgents: [...onlyHere] });
+    const theirs = await registerAs(chain, owner, id, 1, [owner, ...onlyThere]);
+    const registrations = vi.spyOn(chain, 'createOnChainContextGraph');
+    const refused = { code: 'CONTEXT_GRAPH_NAME_TAKEN', message: expect.stringMatching(difference) };
+
+    await expect(here.registerContextGraph(id, { callerAgentAddress: owner })).rejects.toMatchObject(refused);
+    await expect(here.ensureRegisteredForPublish(id, { callerAgentAddress: owner })).rejects.toMatchObject(refused);
+    expect(here.subscribedContextGraphs.get(id)?.onChainId).toBeUndefined();
+    expect(await status(here, id)).toBe('unregistered');
+
+    // A number that a chain event has bound gets the same check.
+    here.bindOnChainContextGraphIdFromNameHash(ethers.id(id), theirs);
+    await expect(here.registerContextGraph(id, { callerAgentAddress: owner })).rejects.toMatchObject(refused);
+    expect(await status(here, id)).toBe('unregistered');
+
+    // What the message advises: make the two lists the same, then register again.
+    for (const agent of [...onlyThere, ...onlyHere]) await here.removeAgentFromContextGraph(id, agent, owner);
+    await expect(here.registerContextGraph(id, { callerAgentAddress: owner }))
+      .resolves.toEqual({ onChainId: theirs, alreadyOnChain: true });
+    await expect(chain.getContextGraphParticipantAgents(BigInt(theirs))).resolves.toEqual([owner]);
+    await expect(here.getContextGraphAgentGateAddresses(id)).resolves.toEqual([owner]);
+    expect(registrations).not.toHaveBeenCalled();
+  });
+
+  it('names only the first of many participants', async () => {
+    const chain = new MockChainAdapter();
+    const owner = chain.signerAddress;
+    const id = `${owner}/many`;
+    const here = await nodeWithGraph(chain, id, 1);
+    const others = [1, 2, 3, 4, 5].map((n) => ethers.getAddress(ethers.toBeHex(n, 20)));
+    await registerAs(chain, owner, id, 1, [owner, ...others]);
+
+    await expect(here.registerContextGraph(id, { callerAgentAddress: owner })).rejects.toMatchObject({
+      code: 'CONTEXT_GRAPH_NAME_TAKEN',
+      message: expect.stringContaining(`On chain only: ${others.slice(0, 3).join(', ')} and 2 more.`),
+    });
+  });
+
+  // The entry is read at the finality anchor, which can be some blocks behind.
+  it.each([
+    ['given to somebody else', { manager: STRANGER }, /registered by 0x2{40}/],
+    ['retired', { active: false }, /not active/],
+  ] as const)('does not take over a registration that was %s since the anchor block', async (_kind, change, reason) => {
+    const chain = new MockChainAdapter();
+    const owner = chain.signerAddress;
+    const id = `${owner}/changed`;
+    const here = await nodeWithGraph(chain, id, 0);
+    const theirs = await registerAs(chain, owner, id);
+    const registrations = vi.spyOn(chain, 'createOnChainContextGraph');
+    const before = await chain.readContextGraphStorageRange({ fromId: BigInt(theirs), maxIds: 1 });
+    const anchored = vi.spyOn(chain, 'readContextGraphStorageRange').mockResolvedValue(before);
+    Object.assign((chain as any).contextGraphs.get(BigInt(theirs)), change);
+
+    await expect(here.registerContextGraph(id, { callerAgentAddress: owner }))
+      .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', reason: 'chain-name-binding-unavailable' });
+    expect(await status(here, id)).toBe('unregistered');
+
+    anchored.mockRestore();
+    await expect(here.registerContextGraph(id, { callerAgentAddress: owner }))
+      .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN', message: expect.stringMatching(reason) });
+    expect(registrations).not.toHaveBeenCalled();
+  });
+
+  it('waits for the anchor block when the registration has only just become the owner\'s', async () => {
+    const chain = new MockChainAdapter();
+    const owner = chain.signerAddress;
+    const id = `${owner}/received`;
+    const here = await nodeWithGraph(chain, id, 0);
+    const theirs = await registerAs(chain, STRANGER, id);
+    const before = await chain.readContextGraphStorageRange({ fromId: BigInt(theirs), maxIds: 1 });
+    vi.spyOn(chain, 'readContextGraphStorageRange').mockResolvedValueOnce(before);
+    (chain as any).contextGraphs.get(BigInt(theirs)).manager = owner;
+
+    await expect(here.registerContextGraph(id, { callerAgentAddress: owner }))
+      .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE' });
+    await expect(here.registerContextGraph(id, { callerAgentAddress: owner }))
+      .resolves.toEqual({ onChainId: theirs, alreadyOnChain: true });
+  });
+
+  it('does not take over through a chain adapter that cannot read the current owner', async () => {
+    const chain = new MockChainAdapter();
+    const owner = chain.signerAddress;
+    const id = `${owner}/no-live-read`;
+    const here = await nodeWithGraph(chain, id, 0);
+    await registerAs(chain, owner, id);
+    Object.assign(chain, { getContextGraphLiveAuthority: undefined });
+
+    await expect(here.registerContextGraph(id, { callerAgentAddress: owner }))
+      .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN', message: expect.stringMatching(/cannot read who owns/) });
+  });
+
+  it('refuses the first publish of a private graph whose name somebody else registered', async () => {
+    const chain = new MockChainAdapter();
+    const owner = chain.signerAddress;
+    const id = `${owner}/first-publish`;
+    const here = await nodeWithGraph(chain, id, 1, { private: true });
+    await registerAs(chain, STRANGER, id, 1, [STRANGER, owner]);
+    const registrations = vi.spyOn(chain, 'createOnChainContextGraph');
+
+    await expect(here.ensureRegisteredForPublish(id, { callerAgentAddress: owner }))
+      .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN', message: expect.stringMatching(/registered by 0x2{40}/) });
+
+    expect(registrations).not.toHaveBeenCalled();
+    expect(here.subscribedContextGraphs.get(id)?.onChainId).toBeUndefined();
+    await expect(here.getContextGraphAgentGateAddresses(id)).resolves.toEqual([owner]);
+  });
+
+  // Nothing was sent, so nothing is pending: the next try checks everything again.
+  it.each(['the number', 'the flush', 'the status'])('repeats a takeover after the store failed to write %s', async (failing) => {
+    const chain = new MockChainAdapter();
+    const owner = chain.signerAddress;
+    const id = `${owner}/store-failure`;
+    const here = await nodeWithGraph(chain, id, 1);
+    const theirs = await registerAs(chain, owner, id, 1, [owner]);
+    const registrations = vi.spyOn(chain, 'createOnChainContextGraph');
+    const { store } = here;
+    const broken = new Proxy(store, {
+      get(target, key) {
+        const value = Reflect.get(target, key);
+        if (typeof value !== 'function') return value;
+        return async (...args: unknown[]) => {
+          const text = JSON.stringify(args, (_name, item) => (typeof item === 'bigint' ? `${item}` : item)) ?? '';
+          const writes = key === 'insert' || key === 'update' || key === 'updateWithTouchedGraphs';
+          if (failing === 'the number' && writes && text.includes('OnChainId')) throw new Error('disk full');
+          if (failing === 'the status' && writes && /\\"registered\\"/.test(text)) throw new Error('disk full');
+          if (failing === 'the flush' && key === 'flush') throw new Error('disk full');
+          return value.apply(target, args);
+        };
+      },
+    });
+    here.store = broken;
+
+    await expect(here.registerContextGraph(id, { callerAgentAddress: owner })).rejects.toThrow('disk full');
+
+    here.store = store;
+    // The number that is stored already gives nobody access, and does not bind the graph.
+    expect(await storedNumber(here, id, theirs)).toBe(failing !== 'the number');
+    expect(await status(here, id)).toBe('unregistered');
+    await expect(here.getContextGraphAgentGateAddresses(id)).resolves.toEqual([owner]);
+    // The second try is no shortcut: a participant that was added meanwhile is noticed.
+    (chain as any).contextGraphs.get(BigInt(theirs)).participantAgents.push(STRANGER);
+    await expect(here.registerContextGraph(id, { callerAgentAddress: owner })).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN' });
+    (chain as any).contextGraphs.get(BigInt(theirs)).participantAgents.pop();
+    await expect(here.registerContextGraph(id, { callerAgentAddress: owner }))
+      .resolves.toEqual({ onChainId: theirs, alreadyOnChain: true });
+    expect(await status(here, id)).toBe('registered');
+    expect(registrations).not.toHaveBeenCalled();
+  });
+
   it('stops waiting for a lookup that never answers', async () => {
     let lookupSignal: AbortSignal | undefined;
     const silent = {
@@ -412,7 +574,9 @@ describe('registering a graph whose name is on chain', () => {
         return new Promise<never>(() => {});
       },
     };
-    const claim = { contextGraphId: 'silent', nameHash: ethers.id('silent'), owners: [], accessPolicy: 0, timeoutMs: 20 };
+    const claim = {
+      contextGraphId: 'silent', nameHash: ethers.id('silent'), owners: [], accessPolicy: 0, localMembers: async () => [], timeoutMs: 20,
+    };
 
     await expect(findOwnContextGraphRegistration(silent, claim, 20)).rejects.toMatchObject({
       code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', message: expect.stringMatching(/timed out/),

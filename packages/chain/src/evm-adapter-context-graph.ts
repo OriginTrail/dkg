@@ -1484,7 +1484,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
  * ethers may hand back without names. One map, so the two decoders that fall
  * back to positions cannot drift apart.
  */
-const CONTEXT_GRAPH_TUPLE_INDEX = { participantAgents: 1, active: 3, accessPolicy: 5 } as const;
+const CONTEXT_GRAPH_TUPLE_INDEX = { owner: 0, participantAgents: 1, active: 3, accessPolicy: 5 } as const;
 
 const ERC721_NONEXISTENT_TOKEN_INTERFACE = new ethers.Interface([
   'error ERC721NonexistentToken(uint256 tokenId)',
@@ -1551,8 +1551,9 @@ function decodeContextGraphLiveAuthority(
   raw: unknown,
   contextGraphId: bigint,
 ): ContextGraphLiveAuthority {
-  const named = (raw ?? {}) as { active?: unknown; accessPolicy?: unknown; participantAgents?: unknown };
+  const named = (raw ?? {}) as { owner_?: unknown; active?: unknown; accessPolicy?: unknown; participantAgents?: unknown };
   const positional = Array.isArray(raw) ? (raw as unknown[]) : [];
+  const owner = named.owner_ ?? positional[CONTEXT_GRAPH_TUPLE_INDEX.owner];
   const active = named.active ?? positional[CONTEXT_GRAPH_TUPLE_INDEX.active];
   const accessPolicy = named.accessPolicy ?? positional[CONTEXT_GRAPH_TUPLE_INDEX.accessPolicy];
   const agents = named.participantAgents ?? positional[CONTEXT_GRAPH_TUPLE_INDEX.participantAgents];
@@ -1576,6 +1577,7 @@ function decodeContextGraphLiveAuthority(
   // validation and normalization, so a malformed entry keeps its terminal
   // `chain-participant-authority-invalid` disposition on this path too.
   return Object.freeze({
+    ...(owner === undefined ? {} : { owner: String(owner).toLowerCase() }),
     active,
     accessPolicy: policy,
     participantAgents: Object.freeze(agents.map((value) => String(value))),

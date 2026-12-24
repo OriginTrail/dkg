@@ -586,12 +586,12 @@ export interface ContextGraphOnChain {
 
 /** Deterministic finalized authority generation used by RFC-64 policy composition. */
 /**
- * Live (latest-block) authority for one context graph, from ONE
- * `ContextGraphStorage.getContextGraph(uint256)` read: liveness, access policy
- * and participant roster at a single block. Three separate reads at `latest`
- * can straddle a deactivation or a membership change; one storage read cannot.
+ * Live (latest-block) authority for one context graph, from ONE storage read:
+ * separate reads can straddle a deactivation or a membership change. `owner`
+ * (lowercase) is absent from a reader that does not carry it.
  */
 export interface ContextGraphLiveAuthority {
+  readonly owner?: string;
   readonly active: boolean;
   readonly accessPolicy: number;
   readonly participantAgents: readonly string[];

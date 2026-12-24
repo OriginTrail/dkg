@@ -1774,8 +1774,8 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
   /**
    * OT-RFC-38 / #884: chain-backed liveness oracle parity for the mock.
    * Mirrors `ContextGraphStorage.isContextGraphActive(uint256)` — a CG is
-   * "active" on the mock chain iff it was minted via `createContextGraph`
-   * (i.e. is present in the in-memory registry). Unknown ids return `false`,
+   * "active" on the mock chain iff it was minted via `createContextGraph` and
+   * its registry entry is still marked active. Unknown ids return `false`,
    * matching the EVM adapter's behaviour for unregistered slots. This is the
    * proof callers require before trusting {@link getContextGraphAccessPolicy}
    * (which is permissively default-`0` for unknown ids).
@@ -1784,7 +1784,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     contextGraphId: bigint,
     _options: ChainReadOptions = {},
   ): Promise<boolean> {
-    return this.contextGraphs.has(contextGraphId);
+    return this.contextGraphs.get(contextGraphId)?.active === true;
   }
 
   /**
@@ -1837,20 +1837,20 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     // Never `null`: the mock has no "minted but burned" state, and a graph the
     // mock does not know is exactly what a stubbed liveness probe describes.
     // Same call arity as the point-read wiring this replaces: options only when
-    // a signal is present. Note the agent now always supplies one on this path
-    // (the read is shared in flight, so a timed-out caller must be able to
-    // leave it), so a spy should pin the id rather than the whole call.
+    // a signal is present. The agent always supplies one on this path (a
+    // timed-out caller must be able to leave the shared read), so spy on the id.
+    const owner = this.contextGraphs.get(contextGraphId)?.manager.toLowerCase();
     const readOptions = options.signal === undefined ? undefined : { signal: options.signal };
     const live = await (readOptions === undefined
       ? this.isContextGraphActiveOnChain(contextGraphId)
       : this.isContextGraphActiveOnChain(contextGraphId, readOptions));
-    if (!live) return { active: false, accessPolicy: 0, participantAgents: [] };
+    if (!live) return { owner, active: false, accessPolicy: 0, participantAgents: [] };
     const accessPolicy = await (readOptions === undefined
       ? this.getContextGraphAccessPolicy(contextGraphId)
       : this.getContextGraphAccessPolicy(contextGraphId, readOptions));
-    if (accessPolicy !== 1) return { active: true, accessPolicy, participantAgents: [] };
+    if (accessPolicy !== 1) return { owner, active: true, accessPolicy, participantAgents: [] };
     const participantAgents = await this.getContextGraphParticipantAgents(contextGraphId);
-    return { active: true, accessPolicy, participantAgents };
+    return { owner, active: true, accessPolicy, participantAgents };
   }
 
   /** Offline-development mirror of the finalized RFC-64 authority snapshot. */

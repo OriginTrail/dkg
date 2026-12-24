@@ -33,10 +33,11 @@ describe('EVM adapter: one-read live context graph authority', () => {
     const { adapter, readContractWithOptions } = fixture();
     readContractWithOptions.mockImplementation(async (_c: unknown, _l: string, method: string) => {
       if (method !== 'getContextGraph') throw new Error(`unexpected ${method}`);
-      return { active: true, accessPolicy: 1n, participantAgents: [MEMBER] };
+      return { owner_: ethers.getAddress(OTHER), active: true, accessPolicy: 1n, participantAgents: [MEMBER] };
     });
 
     await expect(adapter.getContextGraphLiveAuthority(7n)).resolves.toEqual({
+      owner: OTHER,
       active: true,
       accessPolicy: 1,
       participantAgents: [MEMBER],
@@ -235,6 +236,7 @@ describe('EVM adapter: one-read live context graph authority', () => {
     readContractWithOptions.mockResolvedValue([OTHER, [MEMBER, OTHER], 9n, true, 1234n, 1n, 0n, OTHER, 77n]);
 
     await expect(adapter.getContextGraphLiveAuthority(7n)).resolves.toEqual({
+      owner: OTHER,
       active: true,
       accessPolicy: 1,
       participantAgents: [MEMBER, OTHER],

@@ -1039,7 +1039,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     // partial failures can leave ontology id "1" while the chain slot is
     // inactive, which would skip registration and strand publishes.
     // Without an id here, the name is looked up right before the transaction.
-    const nameClaim: ContextGraphNameClaim = { contextGraphId: id, nameHash: this.contextGraphNameCommitment(id), owners: [ownerAddress, await this.getRegistrationTxSignerAddress()], accessPolicy: resolvedLocalAccessPolicy, timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs };
+    const nameClaim: ContextGraphNameClaim = { contextGraphId: id, nameHash: this.contextGraphNameCommitment(id), owners: [ownerAddress, await this.getRegistrationTxSignerAddress()], accessPolicy: resolvedLocalAccessPolicy, localMembers: () => this.getContextGraphParticipantAgentAddresses(id), timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs };
     const existingOnChainId = looksUpContextGraphNames(this.chain) && this.subscribedContextGraphs.get(id)?.onChainId === undefined ? null : await this.getContextGraphOnChainId(id);
     if (existingOnChainId) {
       let onChainLive = false;
@@ -1378,10 +1378,10 @@ export class ContextGraphMethods extends DKGAgentBase {
         await persistRegistrationStatus('registered');
       } catch (error) {
         // The transaction and recovery bindings may already be durable. Restore
-        // the fail-closed marker in the live view so this process also reconciles
-        // instead of claiming registration completed cleanly.
+        // the fail-closed marker in the live view so this process also reconciles.
+        // After a takeover nothing is pending: the next try checks it all again.
         try {
-          await persistRegistrationStatus('pending');
+          await persistRegistrationStatus(own === null ? 'pending' : 'unregistered');
         } catch {
           // Preserve the original final-commit failure; durable state is either
           // the earlier pending fence or a fully committed registered marker.
