@@ -22,6 +22,9 @@ test('captures only initially readable registered graphs and sends a strict boun
   assert.equal(seen[1].route, '/api/query/bounded');
   assert.equal(seen[1].body.maxRows, 1);
   assert.equal(seen[1].body.view, 'verifiable-memory');
+  // A node without verified data for the graph answers this count with its zero row only
+  // when the WHERE group needs stored data, so the probe counts a triple pattern.
+  assert.match(seen[1].body.sparql, /^SELECT \(COUNT\(\*\) AS \?n\) WHERE \{ \?s <[^>]+> \?o \}$/);
 });
 
 test('does not accept an empty or unreadable baseline as a passing probe', async () => {

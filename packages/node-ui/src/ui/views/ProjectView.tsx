@@ -1,5 +1,5 @@
 import { useMemo, useState, useCallback, useEffect, useLayoutEffect, useRef } from 'react';
-import { useFetch } from '../hooks.js';
+import { refreshContextGraphInventory, useContextGraphInventory } from '../hooks/useContextGraphInventory.js';
 import { ProgramEditorDialog } from '../components/Programs/ProgramEditorDialog.js';
 import { useMemoryEntityDetails } from '../hooks/useMemoryEntityDetails.js';
 import { api } from '../api-wrapper.js';
@@ -100,15 +100,15 @@ function scrollElementFor(key: string, fallback: HTMLElement | null): HTMLElemen
 }
 
 export function ProjectView({ contextGraphId }: ProjectViewProps) {
-  // GH #905: consume `error`/`loading`/`refresh` — not just `data`. Gating the
-  // render on `cgData` alone meant a failed `fetchContextGraphs` left `cg`
-  // undefined and the view stuck on "Loading context graph…" forever, with no
-  // way to tell loading from error and no retry.
-  const { data: cgData, error: cgError, loading: cgLoading, refresh: refreshContextGraphs } = useFetch(
-    api.fetchContextGraphs,
-    [],
-    30_000,
-  );
+  // Revalidate on entry even when the sidebar has a warm list. Join a pending
+  // list read without cancelling it or hiding the last good snapshot.
+  // This comes before the inventory hook: its first read may be a cached one,
+  // and whichever effect runs first starts the request that the other joins.
+  useEffect(() => { void refreshContextGraphInventory(false, { revalidate: true }); }, [contextGraphId]);
+  // Reuse the sidebar's inventory. An already listed graph can open immediately
+  // while metadata and subsequent refreshes are still in flight.
+  const { contextGraphs, loading: cgLoading, error: cgError } = useContextGraphInventory();
+  const refreshContextGraphs = () => refreshContextGraphInventory(true);
   // One receipt load per graph, shared by the VM header facts and graph anchors.
   const vmReceipts = useVmReceiptsResource(contextGraphId);
   const [showImport, setShowImport] = useState(false);
@@ -345,8 +345,8 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
   );
 
   const cg = useMemo(
-    () => cgData?.contextGraphs?.find((c: any) => c.id === contextGraphId),
-    [cgData, contextGraphId]
+    () => contextGraphs.find(c => c.id === contextGraphId),
+    [contextGraphs, contextGraphId]
   );
 
   // `signalErrors: true` flips `rawMemory.error` to a real string
@@ -696,19 +696,14 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
     openTab(CONTEXT_GRAPH_PRIMER_TAB);
   }, [openTab]);
 
-  // A 401 surfaces from useFetch as a specific auth-expiry message whose
+  // A 401 surfaces from the inventory as a specific auth-expiry message whose
   // remediation is re-authentication (a page refresh), NOT retrying the fetch —
   // a refetch just 401s again. Detect it so the auth copy + correct affordance
   // isn't buried behind the generic "Failed to load" + Retry path (Codex, #905).
   const cgAuthError = !!cgError && /authentication|unauthor|expired|sign in|log in/i.test(cgError);
 
   if (!cg) {
-    // GH #905: a failed fetch must surface an error + retry, not masquerade as
-    // a perpetual loading state. `useFetch` keeps last-good data, so once the
-    // list has loaded at least once `cgError` only trips on a genuine refetch
-    // failure; `cgData && !cgLoading` covers "loaded fine but this id isn't in
-    // the list" (also previously stuck on "Loading…").
-    if (cgError || (cgData && !cgLoading)) {
+    if (cgError || !cgLoading) {
       return (
         <div className="v10-view-placeholder">
           <p className="v10-project-note">
@@ -770,11 +765,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
     <AgentsContext.Provider value={agentsContextValue}>
     <div className="v10-memory-explorer">
       <MemoryReadStatus memory={rawMemory} />
-      {/* GH #905: when a project is already open, `useFetch` keeps the
-          last-good `cgData`, so a failing 30s refresh leaves `cg` truthy and
-          the view would silently show stale data. Surface an inline,
-          non-blocking banner + retry while keeping the content visible
-          (Codex). Clears automatically once a refresh succeeds. */}
+      {/* Keep the last good inventory visible on a failed refresh. */}
       {cgError && (
         <div className="v10-stale-banner" role="status">
           {cgAuthError ? (
@@ -786,7 +777,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
             </>
           ) : (
             <>
-              <span>Couldn’t refresh this context graph. Showing what was last loaded.</span>
+              <span>Couldn’t load the latest context graph. Showing what was last loaded.</span>
               <RetryButton className="v10-retry-btn" onClick={() => { void refreshContextGraphs(); }} />
             </>
           )}
@@ -889,6 +880,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
           <ProjectOverviewCard
             cg={cg}
             memory={rawMemory}
+            noProfile={profile.hasProfileRoot === false && !profile.error && rawMemory.counts.total > 0}
             subGraphCount={subGraphCount}
             subGraphFetchFailed={subGraphFetchFailed}
             participants={participantsForCurrentGraph}

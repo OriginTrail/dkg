@@ -327,6 +327,8 @@ export async function probeOpenClawChannelHealth(
         if (cachedBridgeHealth.ok) {
           return { ok: true, target: 'bridge', bridge };
         }
+        lastError = cachedBridgeHealth.error;
+        bridge.error = lastError;
         continue;
       }
     }
@@ -346,8 +348,9 @@ export async function probeOpenClawChannelHealth(
         }
       }
       const result: Record<string, unknown> & { ok: boolean } = { ok: healthRes.ok, ...parsed };
+      const error = typeof result.error === 'string' ? result.error : `Health endpoint responded ${healthRes.status}`;
       if (target.name === 'bridge') {
-        daemonState.openClawBridgeHealth = { ok: healthRes.ok, ts: Date.now() };
+        daemonState.openClawBridgeHealth = healthRes.ok ? { ok: true, ts: Date.now() } : { ok: false, ts: Date.now(), error };
         bridge = result;
       } else {
         gateway = result;
@@ -360,9 +363,7 @@ export async function probeOpenClawChannelHealth(
           gateway,
         };
       }
-      lastError = typeof result.error === 'string'
-        ? result.error
-        : `Health endpoint responded ${healthRes.status}`;
+      lastError = error;
     } catch (err: any) {
       const result = {
         ok: false,
@@ -371,7 +372,7 @@ export async function probeOpenClawChannelHealth(
           : err.message,
       };
       if (target.name === 'bridge') {
-        daemonState.openClawBridgeHealth = { ok: false, ts: Date.now() };
+        daemonState.openClawBridgeHealth = { ok: false, ts: Date.now(), error: result.error };
         bridge = result;
       } else {
         gateway = result;
@@ -549,8 +550,9 @@ export async function ensureOpenClawBridgeAvailable(
       }),
       signal: AbortSignal.timeout(3_000),
     });
-    daemonState.openClawBridgeHealth = { ok: healthRes.ok, ts: Date.now() };
     if (!healthRes.ok) {
+      const error = `Health endpoint responded ${healthRes.status}`;
+      daemonState.openClawBridgeHealth = { ok: false, ts: Date.now(), error };
       const details = await healthRes.text().catch(() => "");
       return {
         ok: false,
@@ -559,16 +561,12 @@ export async function ensureOpenClawBridgeAvailable(
         offline: true,
       };
     }
+    daemonState.openClawBridgeHealth = { ok: true, ts: Date.now() };
     return { ok: true };
   } catch (err: any) {
-    daemonState.openClawBridgeHealth = { ok: false, ts: Date.now() };
-    return {
-      ok: false,
-      details: isAbortSignalTimeoutError(err)
-        ? formatOpenClawHealthTimeout(target, 3_000)
-        : err.message,
-      offline: true,
-    };
+    const error = isAbortSignalTimeoutError(err) ? formatOpenClawHealthTimeout(target, 3_000) : err.message;
+    daemonState.openClawBridgeHealth = { ok: false, ts: Date.now(), error };
+    return { ok: false, details: error, offline: true };
   }
 }
 

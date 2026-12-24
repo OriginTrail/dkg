@@ -7,7 +7,8 @@
  * ({@link planMemberWindow}), and each copy is counted before it is sent: no
  * copy names more triples than the budget. A copy joins against the graph as
  * it is when it runs, so it moves only triples the graph still holds, and
- * between two holds the layer maintains writes to the graph.
+ * between two holds the layer maintains writes to the graph. Only the count
+ * that ends a copy from a streamed read can do without a hold.
  *
  * How a copy finds its windows depends on the store
  * (`ReadGraphAdapterCapabilities.memberPages`). Where the store reads an
@@ -30,7 +31,7 @@
 
 import { noteStoreRequestFailure, storeRequestFailureOf } from '../store-request-failure.js';
 import type { QueryOptions, QueryResult, TripleStore } from '../triple-store.js';
-import type { SelectRowStream } from './adapter-contract.js';
+import type { ReadGraphStreamingAdapter, SelectRowStream } from './adapter-contract.js';
 import type { ReadGraphBuildTrace } from './build-trace.js';
 import { ReadGraphJobError } from './lifecycle.js';
 import { copyKeyCount, copyKeyParts, planMemberWindow, spreadKeysNotDone, type MemberTriple } from './member-windows.js';
@@ -57,6 +58,28 @@ const KEYS_PER_COPY = 5_000;
 const STREAM_BATCH = 1_000;
 /** Times a streamed read may break off in a row, with no copy sent between, before the job fails. */
 const STREAM_BREAKS = 3;
+/**
+ * While the copy works on a window or waits for its lock, how often its streamed read takes one more batch: a stock
+ * Blazegraph closes a connection whose answer waits unread for 30 s. The rate is set so the connection stays alive also
+ * on hosts with large TCP send buffers, of 16 MB, where the store writes again only once a good part of the buffer has
+ * been read.
+ */
+const STREAM_KEEP_ALIVE_MS = 1_000;
+/**
+ * The most rows a streamed read takes ahead of the copy beyond a window: three minutes of those batches, about 75 MB at
+ * about 410 bytes of heap a row. Past it the read waits for the copy.
+ */
+const STREAM_KEEP_ALIVE_ROWS = 180_000;
+/**
+ * The most heap the rows a streamed read holds may take while it reads ahead of the copy, as {@link tripleHeapBytes}
+ * estimates it: the next window it reads before the copy asks, and the keep-alive's batches. Past it the read waits for
+ * the copy, which still reads the window it asks for whole. A batch is counted in rows, so the batch that reaches it can
+ * take the read past it by up to {@link STREAM_BATCH} rows of any width: no further. Rows of a few hundred characters
+ * reach {@link STREAM_KEEP_ALIVE_ROWS} first; wider rows reach this, so the read waits sooner.
+ */
+const STREAM_AHEAD_BYTES = 128 * 1024 * 1024;
+/** The heap a triple the read holds takes besides its characters: the array, and the headers of its three strings. */
+const TRIPLE_HEAP_OVERHEAD = 200;
 
 /** What a copy in windows works with: the job's store and read graph, and how it sends a copy. */
 export interface MemberWindowCopyContext {
@@ -269,46 +292,60 @@ export class MemberWindowCopy extends WindowKeysCopy {
  * its rows. A triple written to the graph later, the layer writes to the read
  * graph as well; one removed before its window is copied, the copy, which
  * joins against the graph, leaves out. So when the read ends, the read graph
- * holds every triple of the graph. The hold that ends it counts that it does,
- * with a join: an anti-join that looked for the triples missing would hold the
- * whole graph in the store's memory. Where the count falls short, the copy
- * starts over, and after {@link WINDOWED_STARTS} starts the job fails, naming
- * the graph. A count that fails goes again alone, with no other read.
+ * holds every triple of the graph, and {@link MemberStreamCopy.countHeld}
+ * counts that it does, with a join: an anti-join that looked for the triples
+ * missing would hold the whole graph in the store's memory. Where the count
+ * falls short, the copy starts over, and after {@link WINDOWED_STARTS} starts
+ * the job fails, naming the graph.
  *
- * The store sends the rows only as fast as the copy takes them, and closes a
- * read that waits too long between two windows: Blazegraph after 30 s. The
- * copy then reads the graph again, and leaves out each part of a window whose
- * triples the read graph holds already, until it reaches triples it has not
- * copied. After {@link STREAM_BREAKS} breaks with no copy sent between, the job
- * fails.
+ * The count of a large graph can take minutes, so where the adapter has a read
+ * for it (`ReadGraphStreamingAdapter.longSelect`) it holds no lock, which every
+ * write to a member of the read graph waits for, and none of the store's slots.
+ * It needs no lock: such a read answers from one state of the store, and the
+ * layer sends a write to the graph and its read-graph operations as one change,
+ * so the read graph holds the whole graph in every state after the last
+ * window's copy.
+ *
+ * The store sends the rows only as fast as the read takes them, and closes a
+ * read whose answer waits unread too long: Blazegraph after 30 s. So while the
+ * copy works on a window, or waits for the lock between two, the read goes on
+ * taking a batch of rows every {@link STREAM_KEEP_ALIVE_MS}, which reads the
+ * answer on so the store sends again, until it holds
+ * {@link STREAM_KEEP_ALIVE_ROWS} rows beyond a window, or rows of
+ * {@link STREAM_AHEAD_BYTES} of heap ({@link StreamWindows}). A copy that
+ * waits longer than those reads last, at most about three minutes and less
+ * for wide rows or once earlier waits have filled that room, can still lose
+ * its read. The copy then copies the windows the read took whole before it
+ * broke off, reads the graph again, and leaves out
+ * each part of a window whose triples the read graph holds already, until it
+ * reaches triples it has not copied. After {@link STREAM_BREAKS} breaks with
+ * no copy sent between, the job fails.
  */
 export class MemberStreamCopy extends WindowKeysCopy {
   private windows: StreamWindows | undefined;
   /** A window taken from the read whose copy failed: the next advance copies it again before it takes another. */
   private failed: StreamWindow | undefined;
-  /** Whether the read reached its end and its count is due: the next advance only counts. */
-  private counting = false;
-  private starts = 0;
   private breaks = 0;
 
-  constructor(context: MemberWindowCopyContext, graph: string, private readonly open: (sparql: string) => Promise<SelectRowStream>) {
+  /** `starts` is how many reads of the graph reached its end before: one, for a copy an earlier job left only the count of. */
+  constructor(context: MemberWindowCopyContext, graph: string, private readonly reads: ReadGraphStreamingAdapter, private starts = 0) {
     super(context, graph, false);
   }
 
-  /** Under the lock: copy the next window, or again the one whose copy failed. Returns whether the graph is copied to its end. */
+  /** Under the lock: copy the next window, or again the one whose copy failed. Returns whether the read reached the graph's end. */
   async advance(): Promise<boolean> {
-    if (this.counting) return this.heldAtEnd();
     const { budget, options, readGraph } = this.context;
     for (;;) {
       if (this.windows === undefined) {
+        this.previous = undefined;
+        this.context.trace.at('member window', { graph: this.graph, action: this.breaks > 0 ? 'reopen' : 'open' });
+        this.windows = new StreamWindows(await this.reads.streamSelect(readGraphMemberStreamQuery(this.graph), options), budget, undefined, options.signal);
+        // A read is a start once it opened, unless it goes on from one that broke off.
         if (this.breaks === 0) {
           this.starts += 1;
           this.again = this.starts > 1;
           this.done.clear();
         }
-        this.previous = undefined;
-        this.context.trace.at('member window', { graph: this.graph, action: this.breaks > 0 ? 'reopen' : 'open' });
-        this.windows = new StreamWindows(await this.open(readGraphMemberStreamQuery(this.graph)), budget);
       }
       let window: StreamWindow;
       try {
@@ -341,25 +378,29 @@ export class MemberStreamCopy extends WindowKeysCopy {
       if (next !== undefined) return false;
       this.windows = undefined;
       this.breaks = 0;
-      this.counting = true;
-      return this.heldAtEnd();
+      return true;
     }
   }
 
+  /** Whether {@link countHeld} needs the lock: without a long read, the adapter does not say that a query reads one state of the store. */
+  get countsLocked(): boolean {
+    return this.reads.longSelect === undefined;
+  }
+
   /**
-   * Count that the read graph holds every triple of the graph, once the read reached its end. The count stays due
-   * until it returns: a count that fails goes again alone, without another read of the graph.
+   * Once the read reached the graph's end: count that the read graph holds every triple of the graph. Returns whether
+   * it does, so the graph is copied; where it does not, the next advance reads the graph again. Fails once it has no
+   * start left. A count without the lock can also fall short, or fail, because the row moved on.
    */
-  private async heldAtEnd(): Promise<boolean> {
+  async countHeld(): Promise<boolean> {
     const { options, readGraph, store } = this.context;
     this.context.trace.at('member window', { action: 'count after the last window', graph: this.graph });
-    const { size, held } = heldOf(await store.query(readGraphHeldTripleCount(readGraph, this.graph), options));
-    this.counting = false;
-    if (held >= size) return true;
-    if (this.starts >= WINDOWED_STARTS) {
+    const count = readGraphHeldTripleCount(readGraph, this.graph);
+    const { size, held } = heldOf(await (this.reads.longSelect?.(count, options) ?? store.query(count, options)));
+    if (held < size && this.starts >= WINDOWED_STARTS) {
       throw new ReadGraphJobError(`A copy of ${this.graph}, a member of ${readGraph}, left ${size - held} of its ${size} triples out of the read graph, in each of ${this.starts} starts`);
     }
-    return false;
+    return held >= size;
   }
 
   /** Stop the read, where one is open: the copy ends before the graph's end. */
@@ -385,57 +426,147 @@ class StreamBrokeOff extends Error {
 }
 
 /**
- * The rows of one streamed read, handed out a window at a time. The read takes
- * rows only while no more than a window of them wait, so the store sends them
- * no faster than the copy takes them and the copy holds about one window.
+ * How a streamed read held back for the copy goes on reading: one more batch every `intervalMs`, while it holds fewer
+ * than `rows` rows beyond a window and rows of less than `bytes` of heap in all ({@link STREAM_AHEAD_BYTES} where it is
+ * left out). `rows: 0` turns it off.
  */
-class StreamWindows {
+export interface StreamKeepAlive {
+  readonly intervalMs: number;
+  readonly rows: number;
+  readonly bytes?: number;
+}
+
+/**
+ * The rows of one streamed read, handed out a window at a time. The read takes
+ * rows while no more than a window of them wait, so the store sends them no
+ * faster than the copy takes them and the copy holds about one window. Once
+ * more wait, the read is held back until the copy takes the next window, but
+ * not only: the copy can take minutes over a window, and a store closes a read
+ * whose answer waits unread too long. So every `keepAlive.intervalMs`, by
+ * default a second, the read takes one more batch, until it holds
+ * `keepAlive.rows` rows beyond a window, by default 180,000, and again once
+ * the copy has taken rows. The answer's body is read only as its rows are
+ * taken, with little of it parsed or buffered ahead of them
+ * (`../sparql-json-select-stream.ts`), so the batches the read takes pull the
+ * answer on through the connection, and the store can send again.
+ *
+ * What the read takes before the copy asks for it, the next window included,
+ * also stops once it reaches `keepAlive.bytes` of heap, by default 128 MiB as
+ * {@link tripleHeapBytes} estimates it: rows with wide literals reach it long
+ * before the row cap. The batch that reaches it is the last, so the read goes
+ * past it by at most that batch. A take that waits for its window reads on
+ * past it until the window is whole. Room ahead comes back only as the copy
+ * takes windows: a copy that takes rows more slowly than the keep-alive reads
+ * them, over many windows, fills the room, and the read then waits, and can
+ * lose its connection, as without the keep-alive.
+ *
+ * @internal Exported for tests; not part of the package's supported API.
+ */
+export class StreamWindows {
   private readonly waiting: MemberTriple[] = [];
+  /** The heap the rows in {@link waiting} take, as {@link tripleHeapBytes} estimates it. */
+  private waitingBytes = 0;
   /** The triples handed out in windows so far. */
   private handed = 0;
   private ended = false;
+  private cancelled = false;
   private failure: { readonly error: unknown } | undefined;
   private wakeTaker: (() => void) | undefined;
   private wakeReader: (() => void) | undefined;
+  /** The wait after which a read held back takes one more batch. */
+  private keepingAlive: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(private readonly stream: SelectRowStream, private readonly size: number) {
+  /** `signal` is the copy's job's: once it aborts, a read that broke off hands out no more windows. */
+  constructor(
+    private readonly stream: SelectRowStream,
+    private readonly size: number,
+    private readonly keepAlive: StreamKeepAlive = { intervalMs: STREAM_KEEP_ALIVE_MS, rows: STREAM_KEEP_ALIVE_ROWS },
+    private readonly signal?: AbortSignal,
+  ) {
     void stream.read(STREAM_BATCH, (rows) => this.receive(rows)).then(
       () => undefined,
       (error: unknown) => { this.failure = { error }; },
     ).finally(() => {
       this.ended = true;
+      this.stopKeepAlive();
       this.wakeTaker?.();
     });
   }
 
-  /** The next window, and the triple after it: none after the last window. */
+  /**
+   * The next window, and the triple after it: none after the last window. A read that broke off still hands out the
+   * windows it read whole, each with the triple after it, and fails once fewer rows wait; it fails at once where the copy
+   * cancelled it, or its job stopped.
+   */
   async take(): Promise<StreamWindow> {
     while (this.waiting.length <= this.size && !this.ended) {
       await new Promise<void>((resolve) => {
         this.wakeTaker = resolve;
-        this.wakeReader?.();
-        this.wakeReader = undefined;
+        this.resumeReader();
       });
       this.wakeTaker = undefined;
     }
-    if (this.failure !== undefined) throw new StreamBrokeOff(this.failure.error);
+    if (this.failure !== undefined && (this.waiting.length <= this.size || this.cancelled || this.signal?.aborted === true)) {
+      throw new StreamBrokeOff(this.failure.error);
+    }
     const triples = this.waiting.splice(0, this.size);
+    for (const triple of triples) this.waitingBytes -= tripleHeapBytes(triple);
     const from = this.handed;
     this.handed += triples.length;
+    // A read held back at the cap goes on once the copy has taken rows.
+    this.keepReading();
     return { triples, next: this.waiting[0], from };
   }
 
   async cancel(): Promise<void> {
-    this.wakeReader?.();
-    this.wakeReader = undefined;
+    this.cancelled = true;
+    this.resumeReader();
     await this.stream.cancel();
   }
 
   private receive(rows: ReadonlyArray<Record<string, string>>): Promise<void> {
-    for (const row of rows) this.waiting.push(tripleOf(row));
+    for (const row of rows) {
+      const triple = tripleOf(row);
+      this.waiting.push(triple);
+      this.waitingBytes += tripleHeapBytes(triple);
+    }
+    // A take that waits reads its window whole; ahead of the copy, the read stays within the bytes.
+    const asked = this.wakeTaker !== undefined;
     this.wakeTaker?.();
-    if (this.waiting.length <= this.size) return Promise.resolve();
-    return new Promise((resolve) => { this.wakeReader = resolve; });
+    if (this.waiting.length <= this.size && (asked || this.waitingBytes < this.aheadBytes)) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.wakeReader = resolve;
+      this.keepReading();
+    });
+  }
+
+  private get aheadBytes(): number {
+    return this.keepAlive.bytes ?? STREAM_AHEAD_BYTES;
+  }
+
+  /** Where the read is held back, below both caps, and no wait is set: let it take one more batch after the interval. */
+  private keepReading(): void {
+    if (this.wakeReader === undefined || this.keepingAlive !== undefined || this.ended || this.cancelled) return;
+    if (Math.max(0, this.waiting.length - this.size) >= this.keepAlive.rows || this.waitingBytes >= this.aheadBytes) return;
+    this.keepingAlive = setTimeout(() => {
+      this.keepingAlive = undefined;
+      this.resumeReader();
+    }, this.keepAlive.intervalMs);
+    // A read whose job stops ends without it: it never keeps the process alive.
+    this.keepingAlive.unref();
+  }
+
+  /** Let a read held back go on, and stop its keep-alive wait. */
+  private resumeReader(): void {
+    this.stopKeepAlive();
+    const wake = this.wakeReader;
+    this.wakeReader = undefined;
+    wake?.();
+  }
+
+  private stopKeepAlive(): void {
+    clearTimeout(this.keepingAlive);
+    this.keepingAlive = undefined;
   }
 }
 
@@ -460,6 +591,16 @@ function tripleOf(row: Readonly<Record<string, string>>): MemberTriple {
   const { s, p, o } = row;
   if (s === undefined || p === undefined || o === undefined) throw new Error('A read-graph copy read a triple without a term');
   return [s, p, o] as const;
+}
+
+/**
+ * The heap a triple takes as a streamed read holds it, estimated from above: two bytes a character, as a string with a
+ * character past Latin-1 takes, where most text takes one.
+ *
+ * @internal Exported for tests; not part of the package's supported API.
+ */
+export function tripleHeapBytes([s, p, o]: MemberTriple): number {
+  return TRIPLE_HEAP_OVERHEAD + 2 * (s.length + p.length + o.length);
 }
 
 /** Take out of `done` each key after its first `size`, in the order they went in. */

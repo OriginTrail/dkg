@@ -143,7 +143,7 @@ describe('runDaemonInner wires sync and authority index options into DKGAgent.cr
     '[info] [authority-index] mode=local-history trustedCoreCount=0 maxTailBlocks=unbounded cacheEpoch=0';
   const skippedDefaultPrefix = '[info] [authority-index] network-relay default skipped: ';
 
-  it.each([undefined, 200, 10_000])(
+  it.each([undefined, 200, 2_000])(
     'forwards explicit edge snapshot trust with bounded tail %j', async maxTailBlocks => {
       mocks.loadOpWallets.mockResolvedValue({ adminWallet: undefined, wallets: [operationalWallet] });
       const createArg = await captureCreateArg({
@@ -153,12 +153,12 @@ describe('runDaemonInner wires sync and authority index options into DKGAgent.cr
       expect(createArg.authorityIndex).toEqual({
         mode: 'core-snapshot',
         trustedCorePeers: [trustedCorePeer],
-        maxTailBlocks: maxTailBlocks ?? 2_000,
+        maxTailBlocks: maxTailBlocks ?? 10_000,
         cacheEpoch: 0,
       });
       const logs = await readFile(join(tempHome!, 'daemon.log'), 'utf8');
       expect(logs).toContain(
-        `[info] [authority-index] mode=core-snapshot trustedCoreCount=1 maxTailBlocks=${maxTailBlocks ?? 2_000} cacheEpoch=0`,
+        `[info] [authority-index] mode=core-snapshot trustedCoreCount=1 maxTailBlocks=${maxTailBlocks ?? 10_000} cacheEpoch=0`,
       );
     },
   );
@@ -171,7 +171,7 @@ describe('runDaemonInner wires sync and authority index options into DKGAgent.cr
     });
     expect(createArg.authorityIndex.cacheEpoch).toBe(3);
     const logs = await readFile(join(tempHome!, 'daemon.log'), 'utf8');
-    expect(logs).toContain('mode=core-snapshot trustedCoreCount=1 maxTailBlocks=2000 cacheEpoch=3');
+    expect(logs).toContain('mode=core-snapshot trustedCoreCount=1 maxTailBlocks=10000 cacheEpoch=3');
     expect(logs).not.toContain('source=network-relays');
   });
 
@@ -214,7 +214,7 @@ describe('runDaemonInner wires sync and authority index options into DKGAgent.cr
     const logs = await readFile(join(tempHome!, 'daemon.log'), 'utf8');
     expect(logs).toContain(
       '[info] [authority-index] mode=core-snapshot trustedCoreCount=1 source=network-relays '
-      + 'fallback=local-history maxTailBlocks=2000 cacheEpoch=0',
+      + 'fallback=local-history maxTailBlocks=10000 cacheEpoch=0',
     );
     expect(logs).not.toContain(skippedDefaultPrefix);
   });
