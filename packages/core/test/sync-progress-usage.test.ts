@@ -43,6 +43,18 @@ describe('SyncProgressUsage', () => {
     expect(usage.take().graphsReached).toBe(1);
   });
 
+  it('takes an empty answer as the end only of a graph that nothing was stored for', () => {
+    const usage = new SyncProgressUsage();
+    usage.recordRecoveryShort('unused', true);
+    usage.recordAssetStored('half');
+    usage.recordRecoveryShort('half', true);
+    usage.recordRecoveryReached('unused', true);
+    usage.recordRecoveryReached('half', true);
+    expect(usage.take()).toMatchObject({ graphsRecovering: 1, graphsReached: 0 });
+    usage.recordRecoveryReached('half');
+    expect(usage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 1 });
+  });
+
   it('keeps a graph recovering from an ended attempt, or from an asset stored in a running one, until it is done', () => {
     const usage = new SyncProgressUsage();
     usage.recordRecoveryShort('checking', false);

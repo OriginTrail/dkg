@@ -20,7 +20,7 @@ export const SYNC_PROGRESS_MAX_COUNTED_IDS = 1_024;
 
 /** All figures but `graphsRecovering` cover the time since the previous {@link SyncProgressUsage.take}. */
 export interface SyncProgressSnapshot {
-  /** Now: graphs whose last recovery attempt ended short of their terminal verified boundary, or that stored assets on the way to it. */
+  /** Now: graphs whose last recovery attempt ended short of their terminal verified boundary, or that stored assets and have not reached it. */
   readonly graphsRecovering: number;
   /** Graphs that reached that boundary after sync had stored something for them. */
   readonly graphsReached: number;
@@ -91,8 +91,10 @@ export class SyncProgressUsage {
     });
   }
 
-  recordRecoveryReached(contextGraphId: string): void {
+  /** An attempt reached the boundary. One reached by a peer's empty answer proves nothing about a graph with stored assets. */
+  recordRecoveryReached(contextGraphId: string, emptyAnswer = false): void {
     observeSafely(() => {
+      if (emptyAnswer && this.unconfirmed.has(contextGraphId)) return;
       this.recovering.delete(contextGraphId);
       if (this.unconfirmed.delete(contextGraphId)) this.interval.reached.add(contextGraphId);
     });

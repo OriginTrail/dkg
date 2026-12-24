@@ -539,7 +539,7 @@ export class DurableRecoveryRunner {
       lastPeerId = action.peerId;
       this.turns.sliceStarting(contextGraphId);
       const outcome = await (action.kind === 'exact-batch' ? executeExactAction(action) : executeGraphAction(action));
-      if (outcome.next === 'terminal') syncProgressUsage.recordRecoveryReached(contextGraphId);
+      if (outcome.next === 'terminal') syncProgressUsage.recordRecoveryReached(contextGraphId, (outcome.diagnostics.emptyResponses ?? 0) > 0);
       else if (peerAsked) syncProgressUsage.recordRecoveryShort(contextGraphId, false, deps.inRecoveryScope);
       if (outcome.next === 'deferred') {
         // The round ends here: the next peer would meet the same busy slot. The graph waits its turn.

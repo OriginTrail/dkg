@@ -19,7 +19,7 @@ const LINE_MS = 5 * 60_000;
  * checkpoint over content the node already holds. `empty` is a peer that has nothing for the
  * graph. `excluded`: this node does not sync the graph this way.
  */
-type Outcome = 'short' | 'done' | 'reads' | 'empty' | 'denied' | 'fails' | 'missing' | 'excluded';
+type Outcome = 'short' | 'done' | 'reads' | 'empty' | 'denied' | 'rejected' | 'fails' | 'missing' | 'excluded';
 type Step = Outcome | `stores ${number}, ${'short' | 'done' | 'reads'}`;
 
 const ran = (result: Partial<DurableRecoverySlice['result']>, decision: DurableRecoverySlice['decision']): DurableRecoverySlice => (
@@ -52,6 +52,7 @@ function node(options: { peers?: string[]; backedOff?: string[] } = {}) {
       case 'fails': return { ...ran({}, { strategy: 'not-started' }), result: createFailedPeerDurableSyncResult(), admission: 'not-started' };
       case 'excluded': return { ...ran({}, { strategy: 'not-started' }), admission: 'not-started' };
       case 'denied': return ran({ deniedPhases: 1 }, { strategy: 'not-started' });
+      case 'rejected': return ran({ rejectedKcs: 1 }, { strategy: 'full', continuation: 'full-graph' });
       case 'missing': return ran({}, { strategy: 'exact-missing', batches: [[{ ual: 'did:dkg:test/1/2', assertionVersion: '1' }]] });
       case 'done': case 'empty': return ran({ complete: true, emptyResponses: outcome === 'empty' ? 1 : 0 }, { strategy: 'legacy' });
       default: return ran({}, { strategy: 'full', continuation: 'full-graph' });
@@ -187,7 +188,7 @@ describe('two sync_progress lines without progress', () => {
 describe('graphs recovering', () => {
   const recovering = () => syncProgressUsage.take().graphsRecovering;
 
-  it.each(['short', 'denied', 'fails'] as const)('counts a graph while every attempt ends like this: %s', async (step) => {
+  it.each(['short', 'denied', 'rejected', 'fails'] as const)('counts a graph while every attempt ends like this: %s', async (step) => {
     const { recover } = node();
     expect(stuck(...await twoLines(() => recover('g', step)))).toBe(true);
     // Finding it complete ends that, and is no progress of its own.
@@ -220,6 +221,14 @@ describe('graphs recovering', () => {
     await recover('g', 'missing', () => {
       expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 1, graphsReached: 0, assetsStored: 1 });
     }, 'done');
+    expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 1 });
+  });
+
+  it('keeps a half-loaded graph recovering when another peer has nothing for it', async () => {
+    const { recover } = node({ peers: ['peer-aaaaaaaa', 'peer-bbbbbbbb'] });
+    expect((await recover('g', 'stores 1, short', 'empty')).outcome).toBe('terminal');
+    expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 1, graphsReached: 0, assetsStored: 1 });
+    await recover('g', 'done');
     expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 1 });
   });
 
