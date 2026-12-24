@@ -647,9 +647,9 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     const [{ endEpoch }, epoch] = await Promise.all([this.readKnowledgeAssetUpdateContext(kas, kaId), paidIn().catch(() => undefined)]);
     return { ...txResultOf(receipt), tokenAmount, endEpoch: Number(endEpoch), ...(epoch === undefined ? {} : { epoch }) };
   }
-  async settlementSnapshot(reference: import('./marketplace.js').SettlementReference = 'hash') {
+  async settlementSnapshot(reference: import('./marketplace.js').SettlementReference = 'hash', replaced?: import('./marketplace.js').SettlementBlock) {
     await this.init();
-    return settlementReader(this.hubAddress, (label, read, opts) => this.readTipProvider(label, read, opts), reference);
+    return settlementReader(this.hubAddress, (label, read, opts) => this.readTipProvider(label, read, opts), reference, replaced);
   }
   async settlementBalances() {
     await this.init();

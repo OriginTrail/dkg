@@ -481,8 +481,11 @@ type AdapterMethod<K extends keyof ChainAdapter> = NonNullable<ChainAdapter[K]>;
  * returns it, so the compiler checks that the adapter implements all of it.
  */
 export interface MarketplaceChainAdapter extends MarketplaceChain {
-  /** Open a fresh view by hash, or check the canonical block around each numbered call. */
-  settlementSnapshot?(reference?: SettlementReference): Promise<SettlementView>;
+  /**
+   * Open a fresh view by hash, or check the canonical block around each numbered call. It throws `SettlementChanged`
+   * rather than open one at a block that was `replaced`, or at one after it.
+   */
+  settlementSnapshot?(reference?: SettlementReference, replaced?: SettlementBlock): Promise<SettlementView>;
   /** Live reads must use storage bound to the same settlement as budgetLeft. */
   settlementBalances?(): Promise<Pick<MarketplaceChain, 'budgetLeft' | 'budgetUsed'>>;
   getPublishingConvictionAccountInfo: AdapterMethod<'getPublishingConvictionAccountInfo'>;
@@ -688,10 +691,14 @@ export function receiptBatchFaultOf(
 
 export type SettlementReference = 'hash' | 'number';
 
-/** A block the settlement was read at, and the storage contract it was read from. */
-export interface SettlementAnchor {
+/** A block, by its height and which of those at that height it is. */
+export interface SettlementBlock {
   readonly number: number;
   readonly hash: string;
+}
+
+/** A block the settlement was read at, and the storage contract it was read from. */
+export interface SettlementAnchor extends SettlementBlock {
   readonly storage: string;
 }
 
@@ -707,7 +714,13 @@ export type SettlementView = Pick<MarketplaceChain, 'budgetLeft' | 'nonceWord' |
   follows?(earlier: SettlementAnchor): Promise<boolean>;
 };
 
-export class SettlementChanged extends Error {}
+/** What was read does not belong together: its block changed meanwhile, or what the settlement is bound to. */
+export class SettlementChanged extends Error {
+  /** @param replaced its block, where an endpoint showed another in its place: that others still have it does not count. */
+  constructor(message: string, readonly replaced?: SettlementBlock) {
+    super(message);
+  }
+}
 
 export type SettlementRead =
   | { evidence: 'anchored' | 'rechecked'; reader: SettlementView }

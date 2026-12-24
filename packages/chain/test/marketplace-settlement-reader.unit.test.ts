@@ -164,10 +164,13 @@ describe('an endpoint that has the block, and fails a call there', () => {
   const tip = { number: 100, hash: hashOf('block 100') };
   const lacksState = (): never => { throw callError(-32000, 'header not found'); };
   /** An endpoint that says this of the block. A call there does what `fails` does, and one at its latest block is answered. */
-  function endpoint(header: { hash: string } | null, fails?: () => never) {
+  function endpoint(header: { hash: string } | Error | null, fails?: () => never) {
     const state = { header, fails };
     const send = vi.fn(async (method: string, [tx, tag]: [{ to: string; data: string }, unknown]) => {
-      if (method === 'eth_getBlockByNumber') return state.header;
+      if (method === 'eth_getBlockByNumber') {
+        if (state.header instanceof Error) throw state.header;
+        return state.header;
+      }
       if (tag !== 'latest') state.fails?.();
       const abi = new Interface(loadAbi(tx.to === hubAddress ? 'Hub' : 'QueryInferenceSettlement'));
       const fn = abi.parseTransaction(tx)!.name;
@@ -184,24 +187,165 @@ describe('an endpoint that has the block, and fails a call there', () => {
       .toEqual(['live', 120n]);
   });
 
-  it.each([['replaced', { hash: hashOf('a fork') }], ['gone', null]] as const)('has a call by number refused where the block is %s by then', async (_what, header) => {
+  const fork = { hash: hashOf('a fork') };
+  const reverts = (): never => { throw callError(3, 'execution reverted'); };
+  it.each([
+    ['replaced', fork, lacksState], ['gone', null, lacksState], ['replaced', fork, reverts], ['gone', null, reverts],
+  ] as const)('has a call by number refused where the block is %s by then', async (_what, header, fails) => {
     const only = endpoint(tip);
     const view = await adapterOver(hubAddress, only).settlementSnapshot('number');
     expect(await view.budgetLeft(id, 0)).toBe(120n);
     only.fails = () => {
       only.header = header;
-      return lacksState();
+      return fails();
     };
     await expect(view.budgetLeft(id, 0)).rejects.toThrow(SettlementChanged);
   });
 
-  it.each(['hash', 'number'] as const)('has no other asked for a call by %s that reverts', async mode => {
+  const reset = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+  const notCanonical = callError(-32000, 'hash is not currently canonical');
+  it.each([
+    ['has yet to take the block up', notCanonical, null, 1],
+    ['does not know the block yet', callError(-32000, 'header for hash not found'), null, 1],
+    ['has the block, and cannot read there yet', callError(-32000, 'header not found'), tip, 1],
+    ['did not answer', reset, fork, 0],
+    ['takes no hash', callError(-32602, 'invalid argument 1'), fork, 0],
+  ] as const)('has the next one read by hash where it %s', async (_what, refusal, header, asked) => {
+    const [first, second] = [endpoint(tip), endpoint(tip)];
+    const view = await adapterOver(hubAddress, first, second).settlementSnapshot('hash');
+    first.send.mockClear();
+    Object.assign(first, { header, fails: () => { throw refusal; } });
+    expect(await view.budgetLeft(id, 0)).toBe(120n);
+    // Its header is asked for only where it answered, and may have replaced the block.
+    expect(first.send.mock.calls.filter(([method]) => method === 'eth_getBlockByNumber')).toHaveLength(asked);
+    expect(second.send).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['shows another block', notCanonical, fork, true],
+    ['shows another block, whatever its code', callError(-32602, 'hash is not currently canonical'), fork, true],
+    ['does not say what it has there', notCanonical, reset, true],
+    ['shows the block all the same', notCanonical, tip, false],
+    ['shows the block all the same, in the words of Nethermind', callError(-32000, `${tip.hash} block is not canonical`), tip, false],
+  ] as const)('ends a read by hash where it says the block is not canonical, and %s', async (_what, refusal, header, replaced) => {
+    const [first, second] = [endpoint(tip), endpoint(tip)];
+    const view = await adapterOver(hubAddress, first, second).settlementSnapshot('hash');
+    Object.assign(first, { header, fails: () => { throw refusal; } });
+    const error = await view.budgetLeft(id, 0).catch((thrown: unknown) => thrown);
+    expect(error).toBeInstanceOf(SettlementChanged);
+    // Where its header shows the block, another node behind that address has it: no reason to look elsewhere for good.
+    expect((error as SettlementChanged).replaced).toEqual(replaced ? tip : undefined);
+    expect(second.send).not.toHaveBeenCalled();
+  });
+
+  it.each([['hash', tip], ['number', tip], ['hash', reset], ['number', reset]] as const)('has no other asked for a call by %s that reverts', async (mode, header) => {
     const [first, second] = [endpoint(tip), endpoint(tip)];
     const view = await adapterOver(hubAddress, first, second).settlementSnapshot(mode);
     const reverted = callError(3, 'execution reverted');
-    first.fails = () => { throw reverted; };
+    first.fails = () => {
+      first.header = header;
+      throw reverted;
+    };
     await expect(view.budgetLeft(id, 0)).rejects.toBe(reverted);
     expect(second.send).not.toHaveBeenCalled();
+  });
+});
+
+describe('a block that one endpoint replaced while another still has it', () => {
+  const [hubAddress, settlement, storage] = ['11', '22', '33'].map(hex => '0x' + hex.repeat(20)) as [string, string, string];
+  const id = hashOf('subscription');
+  const block = (number: number, left: bigint, fork = '') => ({ number, left, hash: hashOf(`block ${number}${fork}`) });
+  type Block = ReturnType<typeof block>;
+  // A top-up is in the block replaced, and not in the one that took its place.
+  const [BEFORE, TOPPED_UP, AFTER] = [block(99, 20n), block(100, 120n), block(101, 120n)];
+  const [REPLACING, NEXT] = [block(100, 20n, ' of a fork'), block(101, 20n, ' of a fork')];
+  const reset = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+
+  /** An endpoint whose chain ends with these blocks. It refuses a call by the hash of any other. */
+  function endpoint(refusal: Error, ...chain: Block[]) {
+    const state = { chain };
+    const at = (tag: string | { blockHash: string }) =>
+      state.chain.find(({ number, hash }) => (typeof tag === 'string' ? number === Number(tag) : hash === tag.blockHash));
+    const send = vi.fn(async (method: string, [what, tag]: [never, string | { blockHash: string }]) => {
+      if (method === 'eth_getBlockByNumber') return at(what) ?? null;
+      const found = at(tag);
+      if (!found) throw refusal;
+      const { to } = what as { to: string };
+      const abi = new Interface(loadAbi(to === hubAddress ? 'Hub' : to === settlement ? 'QueryInferenceSettlement' : 'QueryInferenceStorage'));
+      const fn = abi.parseTransaction(what)!.name;
+      return abi.encodeFunctionResult(fn, [fn === 'getContractAddress' ? settlement : fn === 'queryInferenceStorage' ? storage : fn === 'budgetLeft' ? found.left : 7n]);
+    });
+    return Object.assign(state, { getBlock: async () => state.chain.at(-1)!, send });
+  }
+  const refusals = {
+    geth: callError(-32000, 'hash is not currently canonical'),
+    Erigon: callError(-32603, `hash ${TOPPED_UP.hash.slice(2)} is not currently canonical`),
+    Nethermind: callError(-32000, `${TOPPED_UP.hash} block is not canonical`),
+    Reth: callError(-32001, `block not found: canonical hash ${TOPPED_UP.hash}`),
+    Besu: callError(-32000, 'Invalid input'),
+  };
+
+  /**
+   * What a look finds the budget has left, as a gateway makes one: the balance counts also where which calls landed could
+   * not be read. The first endpoint does not answer that once, and is as it was right after, but for what `meanwhile` does.
+   */
+  function look(refusal: Error, meanwhile: (...endpoints: Array<ReturnType<typeof endpoint>>) => void = () => {}, words = [0n]) {
+    const [first, second] = [endpoint(refusals.geth, BEFORE, TOPPED_UP), endpoint(refusal, BEFORE, REPLACING)];
+    const seen: string[] = [];
+    const answer = readAtSettlement(adapterOver(hubAddress, first, second) as unknown as MarketplaceChainAdapter, async ({ evidence, reader }) => {
+      seen.push(evidence);
+      const left = await reader.budgetLeft(id, 0);
+      if (evidence !== 'anchored' || !('nonceWord' in reader)) return left;
+      for (const word of words) {
+        first.send.mockRejectedValueOnce(reset);
+        await reader.nonceWord(id, 1n, word).catch(() => {});
+      }
+      meanwhile(first, second);
+      return left;
+    });
+    return { answer, seen, second };
+  }
+
+  it.each(Object.entries(refusals))('counts for nothing, though the other confirms it, in the words of %s', async (_client, refusal) => {
+    const { answer, seen } = look(refusal);
+    await expect(answer).rejects.toThrow(SettlementChanged);
+    expect(seen).toEqual(['anchored']);
+  });
+
+  it.each([
+    ['nor does one after it', [BEFORE, TOPPED_UP, AFTER]],
+    ['nor does one that cannot be told from one after it', [BEFORE, AFTER]],
+  ])('counts for nothing, %s', async (_what, chain) => {
+    const { answer, seen } = look(refusals.geth, (first) => { first!.chain = chain; });
+    await expect(answer).rejects.toThrow(SettlementChanged);
+    expect(seen).toEqual(['anchored']);
+  });
+
+  it.each([
+    ['in its place', [BEFORE, REPLACING]], ['after that', [BEFORE, REPLACING, NEXT]], ['before both', [BEFORE]],
+  ])('leaves the balance to be read by number once all are at a block %s', async (_what, chain) => {
+    const { answer, seen } = look(refusals.geth, (...endpoints) => { for (const each of endpoints) each.chain = chain; });
+    expect(await answer).toBe(20n);
+    expect(seen).toEqual(['anchored', 'rechecked']);
+  });
+
+  it('counts for nothing where that shows as the look begins', async () => {
+    const [first, second] = [endpoint(refusals.geth, BEFORE, TOPPED_UP), endpoint(refusals.geth, BEFORE, REPLACING)];
+    first.send.mockRejectedValueOnce(reset);
+    const observe = vi.fn();
+    await expect(readAtSettlement(adapterOver(hubAddress, first, second) as unknown as MarketplaceChainAdapter, observe)).rejects.toThrow(SettlementChanged);
+    expect(observe).not.toHaveBeenCalled();
+  });
+
+  it.each([['after', 0], ['before', 1]])('counts for nothing where one read shows it, %s one that only had it said', async (_when, said) => {
+    const asked = look(refusals.geth, undefined, [0n, 1n]);
+    const answers = asked.second.send.getMockImplementation()!;
+    // Another node behind the second one's address still has it as that header is asked for.
+    let headers = 0;
+    asked.second.send.mockImplementation(async (method, params) =>
+      (method === 'eth_getBlockByNumber' && headers++ === said ? TOPPED_UP : answers(method, params)));
+    await expect(asked.answer).rejects.toThrow(SettlementChanged);
+    expect([asked.seen, headers]).toEqual([['anchored'], 2]);
   });
 });
 
@@ -320,7 +464,7 @@ it("ends with an observer's own error, which selects no other read", async () =>
   });
   await expect(readAtSettlement(chain, observe)).rejects.toBe(wrong);
   expect(observe).toHaveBeenCalledOnce();
-  expect(settlementSnapshot.mock.calls).toEqual([['hash']]);
+  expect(settlementSnapshot.mock.calls).toEqual([['hash', undefined]]);
   expect(live.budgetLeft).not.toHaveBeenCalled();
 });
 
