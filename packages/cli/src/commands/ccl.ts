@@ -34,6 +34,7 @@ import { parsePositiveIntegerOption, parsePositiveMsOption } from '../cli-option
 import { promptStoreBackend, applyStoreFlagsToConfig } from '../store-wizard.js';
 import { runConfiguredSourceWorker } from '../source-worker-runner.js';
 import { batchEntityQuads } from '../batching.js';
+import { peerTextLine } from '../peer-text.js';
 import {
   runDaemon,
   checkForNpmVersionUpdate,
@@ -203,13 +204,13 @@ cclPolicyCmd
         return;
       }
       for (const policy of policies) {
-        console.log(`${policy.name}@${policy.version}  ${policy.policyUri}`);
-      console.log(`  Context Graph: ${policy.contextGraphId}`);
-      console.log(`  Status:        ${policy.status}${policy.isActiveDefault ? ' (active default)' : ''}`);
-      if (policy.contextType) console.log(`  Context:       ${policy.contextType}`);
-        if (policy.activeContexts?.length) console.log(`  Active in contexts: ${policy.activeContexts.join(', ')}`);
-        console.log(`  Hash:    ${policy.hash}`);
-        if (policy.description) console.log(`  Desc:    ${policy.description}`);
+        console.log(peerTextLine(`${policy.name}@${policy.version}  ${policy.policyUri}`));
+      console.log(peerTextLine(`  Context Graph: ${policy.contextGraphId}`));
+      console.log(peerTextLine(`  Status:        ${policy.status}${policy.isActiveDefault ? ' (active default)' : ''}`));
+      if (policy.contextType) console.log(peerTextLine(`  Context:       ${policy.contextType}`));
+        if (policy.activeContexts?.length) console.log(peerTextLine(`  Active in contexts: ${policy.activeContexts.join(', ')}`));
+        console.log(peerTextLine(`  Hash:    ${policy.hash}`));
+        if (policy.description) console.log(peerTextLine(`  Desc:    ${policy.description}`));
         if (opts.includeBody && policy.body) console.log(`  Body:\n${policy.body}`);
       }
     } catch (err: any) {
@@ -238,11 +239,11 @@ cclPolicyCmd
         return;
       }
       console.log(`Resolved policy:`);
-      console.log(`  URI:     ${policy.policyUri}`);
-      console.log(`  Name:    ${policy.name}@${policy.version}`);
-      console.log(`  Context Graph: ${policy.contextGraphId}`);
-      console.log(`  Hash:    ${policy.hash}`);
-      if (policy.contextType) console.log(`  Context: ${policy.contextType}`);
+      console.log(peerTextLine(`  URI:     ${policy.policyUri}`));
+      console.log(peerTextLine(`  Name:    ${policy.name}@${policy.version}`));
+      console.log(peerTextLine(`  Context Graph: ${policy.contextGraphId}`));
+      console.log(peerTextLine(`  Hash:    ${policy.hash}`));
+      if (policy.contextType) console.log(peerTextLine(`  Context: ${policy.contextType}`));
       if (policy.body) console.log(`  Body:\n${policy.body}`);
     } catch (err: any) {
       console.error(err.message);

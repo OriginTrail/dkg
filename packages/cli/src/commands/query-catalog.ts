@@ -39,6 +39,7 @@ import { parsePositiveIntegerOption, parsePositiveMsOption } from '../cli-option
 import { promptStoreBackend, applyStoreFlagsToConfig } from '../store-wizard.js';
 import { runConfiguredSourceWorker } from '../source-worker-runner.js';
 import { batchEntityQuads } from '../batching.js';
+import { peerTextLine } from '../peer-text.js';
 import {
   runDaemon,
   checkForNpmVersionUpdate,
@@ -160,16 +161,16 @@ queryCatalogCmd
       }
       console.log(`Saved queries for ${contextGraphId}:\n`);
       for (const item of items) {
-        console.log(`${item.slug}`);
-        console.log(`  Name:        ${item.name}`);
-        console.log(`  Catalog:     ${item.catalogName} (${item.catalogSlug})`);
-        console.log(`  Sub-graph:   ${item.subGraph}`);
-        console.log(`  Selector:    ${qualifiedSavedQuerySelector(item)}`);
-        if (item.resultColumn) console.log(`  Result col:  ${item.resultColumn}`);
+        console.log(peerTextLine(`${item.slug}`));
+        console.log(peerTextLine(`  Name:        ${item.name}`));
+        console.log(peerTextLine(`  Catalog:     ${item.catalogName} (${item.catalogSlug})`));
+        console.log(peerTextLine(`  Sub-graph:   ${item.subGraph}`));
+        console.log(peerTextLine(`  Selector:    ${qualifiedSavedQuerySelector(item)}`));
+        if (item.resultColumn) console.log(peerTextLine(`  Result col:  ${item.resultColumn}`));
         if (item.parameters.length > 0) {
-          console.log(`  Parameters:  ${item.parameters.map(parameter => `${parameter.name}:${parameter.type}`).join(', ')}`);
+          console.log(peerTextLine(`  Parameters:  ${item.parameters.map(parameter => `${parameter.name}:${parameter.type}`).join(', ')}`));
         }
-        if (item.description) console.log(`  Description: ${item.description}`);
+        if (item.description) console.log(peerTextLine(`  Description: ${item.description}`));
         console.log('');
       }
     } catch (err) {
@@ -204,8 +205,8 @@ queryCatalogCmd
         contextGraphId,
         Object.keys(queryOptions).length > 0 ? queryOptions : undefined,
       );
-      console.log(`Running saved query: ${match.name}`);
-      console.log(`Slug: ${match.slug}\n`);
+      console.log(peerTextLine(`Running saved query: ${match.name}`));
+      console.log(`Slug: ${peerTextLine(match.slug)}\n`);
       console.log(JSON.stringify(result.result, null, 2));
     } catch (err) {
       console.error(toErrorMessage(err));

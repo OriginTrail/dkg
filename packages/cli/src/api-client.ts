@@ -1551,9 +1551,12 @@ export class ApiClient {
     contextGraphId: string;
     requests: Array<{
       agentAddress: string;
+      /** The requester's own name for itself. */
+      name?: string;
+      signature: string;
+      /** When the requester signed, in milliseconds; 0 when the node could not read it. */
+      timestamp: number;
       status: string;
-      timestamp?: string;
-      agentName?: string;
     }>;
   }> {
     return this.get(`/api/context-graph/${encodeURIComponent(contextGraphId)}/join-requests`);

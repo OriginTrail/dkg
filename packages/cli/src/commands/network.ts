@@ -34,6 +34,7 @@ import { parsePositiveIntegerOption, parsePositiveMsOption } from '../cli-option
 import { promptStoreBackend, applyStoreFlagsToConfig } from '../store-wizard.js';
 import { runConfiguredSourceWorker } from '../source-worker-runner.js';
 import { batchEntityQuads } from '../batching.js';
+import { peerName, peerTextLine } from '../peer-text.js';
 import {
   runDaemon,
   checkForNpmVersionUpdate,
@@ -116,18 +117,17 @@ program
       const status = await client.status();
       console.log(`Network agents (seen by ${status.name}):\n`);
 
-      const nameW = Math.max(6, ...agents.map(a => a.name.length));
+      const names = agents.map(a => peerName(a.name));
+      const nameW = Math.max(6, ...names.map(name => name.length));
       const header = `  ${'Name'.padEnd(nameW)}   ${'PeerId'.padEnd(16)}   ${'Role'.padEnd(5)}   Framework`;
       console.log(header);
       console.log('  ' + '─'.repeat(header.length - 2));
 
-      for (const a of agents) {
-        const short = a.peerId.length > 16
-          ? a.peerId.slice(0, 8) + '...' + a.peerId.slice(-4)
-          : a.peerId;
+      for (const [i, a] of agents.entries()) {
+        const short = peerTextLine(shortId(a.peerId));
         const self = a.peerId === status.peerId ? ' (you)' : '';
-        const role = a.nodeRole ?? 'edge';
-        console.log(`  ${a.name.padEnd(nameW)}   ${short.padEnd(16)}   ${role.padEnd(5)}   ${a.framework ?? '—'}${self}`);
+        const role = peerName(a.nodeRole ?? 'edge');
+        console.log(`  ${names[i].padEnd(nameW)}   ${short.padEnd(16)}   ${role.padEnd(5)}   ${peerName(a.framework ?? '—')}${self}`);
       }
       console.log(`\n  ${agents.length} agent(s) total`);
     } catch (err) {
@@ -170,7 +170,7 @@ program
       if (info.transports.length > 0) console.log(`Transports:    ${info.transports.join(', ')}`);
       if (info.directions.length > 0) console.log(`Directions:    ${info.directions.join(', ')}`);
       if (info.remoteAddrs.length > 0) console.log(`Remote Addrs:  ${info.remoteAddrs.filter(Boolean).join(', ')}`);
-      if (info.protocols.length > 0) console.log(`Protocols:     ${info.protocols.join(', ')}`);
+      if (info.protocols.length > 0) console.log(`Protocols:     ${peerTextLine(info.protocols.join(', '))}`);
       if (info.lastSeen) console.log(`Last Seen:     ${new Date(info.lastSeen).toISOString()}`);
       if (info.latencyMs != null) console.log(`Latency:       ${info.latencyMs} ms`);
     } catch (err) {
@@ -227,7 +227,7 @@ program
       if (result.delivered) {
         console.log(`Message delivered to ${name}.`);
       } else {
-        console.error(`Failed: ${result.error}`);
+        console.error(`Failed: ${peerTextLine(result.error)}`);
         process.exit(1);
       }
     } catch (err) {
@@ -285,7 +285,7 @@ program
 
         const result = await client.sendChat(name, text);
         if (!result.delivered) {
-          console.log(`  [!] ${result.error}`);
+          console.log(`  [!] ${peerTextLine(result.error)}`);
         }
         lastTs = Date.now();
         rl.prompt();

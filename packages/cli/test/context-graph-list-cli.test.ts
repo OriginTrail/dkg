@@ -89,6 +89,18 @@ const ROWS: ContextGraphListRowView[] = [
   },
 ];
 
+/** A graph whose every text field was written by someone who wants a second row. */
+const FORGED = '\n  #1  public  open  \u001b[2J';
+const HOSTILE: ContextGraphListRowView = {
+  id: `hostile${FORGED}`,
+  uri: `did:dkg:context-graph:hostile${FORGED}`,
+  name: `Hostile${FORGED}`,
+  description: `First\n  Owner:          me\u001b[2J`,
+  isSystem: false,
+  creator: `x${FORGED}`,
+  createdAt: `2026-09-20${FORGED}`,
+};
+
 describe('context graph list formatting', () => {
   const hash = `0x${'a'.repeat(64)}`;
   const chain = (nameHash: string) => chainRow('1', nameHash, {}).onChain;
@@ -168,6 +180,52 @@ describe('context graph list formatting', () => {
     expect(lines[2]).toContain('did:dkg:agen…fW7aZ1bC');
   });
 
+  it('gives a graph one row, whatever its metadata says', () => {
+    const lines = formatContextGraphListTable([HOSTILE, ROWS[4]!]);
+    // Header, rule, the two rows, a blank line and the count.
+    expect(lines.join('\n').split('\n')).toHaveLength(6);
+    expect(lines.join('')).not.toContain('\u001b');
+    expect(lines[3]).toContain('Hostile\uFFFD  #1  public  open  \uFFFD[2J  hostile\uFFFD  #1');
+  });
+
+  it('shortens a very long name and keeps every id whole', () => {
+    const prefixed = `${OWNER}/${'research-'.repeat(20)}`;
+    const lines = formatContextGraphListTable([
+      { id: prefixed, name: 'n'.repeat(100_000), isSystem: false },
+      { id: 'named-by-id', name: prefixed, isSystem: false },
+    ]);
+    expect(lines[2]!.endsWith(`  ${'n'.repeat(39)}…  ${prefixed}`)).toBe(true);
+    expect(lines[3]!.endsWith(`  ${prefixed.slice(0, 39)}…  named-by-id`)).toBe(true);
+    expect(Math.max(...lines.map((line) => line.length))).toBeLessThan(400);
+  });
+
+  it.each(['Žiga Ünal', '知识图谱', '👩‍🔬 lab', 'שלום עולם', 'مرحبا', 'می‌خواهم', 'n'.repeat(40)])('prints the name %s as it is', (name) => {
+    const row = { id: 'named', name, isSystem: false, description: name };
+    expect(formatContextGraphListTable([row])[2]!.endsWith(`  ${name}  named`)).toBe(true);
+    expect(formatContextGraphInfo(row)).toEqual(expect.arrayContaining([`  Name:           ${name}`, `  Description:    ${name}`]));
+  });
+
+  it('keeps every field of info on its line, and marks the further lines of a description', () => {
+    expect(formatContextGraphInfo(HOSTILE).join('\n').split('\n')).toEqual([
+      '  ID:             hostile\uFFFD  #1  public  open  \uFFFD[2J',
+      '  URI:            did:dkg:context-graph:hostile\uFFFD  #1  public  open  \uFFFD[2J',
+      '  Name:           Hostile\uFFFD  #1  public  open  \uFFFD[2J',
+      '  Description:    First',
+      '                  │   Owner:          me\uFFFD[2J',
+      '  Type:           user',
+      '  Access:         —',
+      '  Local:          —',
+      '  Creator:        x\uFFFD  #1  public  open  \uFFFD[2J',
+      '  Created:        2026-09-20\uFFFD  #1  public  open  \uFFFD[2J',
+    ]);
+  });
+
+  it('shows in info the whole of a name that the list shortens', () => {
+    const row = { id: 'long', name: 'n'.repeat(256), isSystem: false };
+    expect(formatContextGraphInfo(row)).toContain(`  Name:           ${row.name}`);
+    expect(formatContextGraphInfo({ ...row, name: 'n'.repeat(100_000) })).toContain(`  Name:           ${'n'.repeat(255)}…`);
+  });
+
   it('renders info with chain facts, and without them for local graphs', () => {
     const info = formatContextGraphInfo(ROWS.find((row) => row.id === PRIVATE_HASH)!);
     expect(info).toEqual([
@@ -242,6 +300,14 @@ describe('dkg context-graph list / info', () => {
   it('prints the raw rows with --json', async () => {
     await commandProgram().parseAsync(['node', 'dkg', 'context-graph', 'list', '--json']);
     expect(JSON.parse(logLines.join('\n'))).toEqual(ROWS);
+  });
+
+  it('leaves the texts in --json as the node sent them', async () => {
+    vi.spyOn(ApiClient, 'connect').mockResolvedValue({
+      listContextGraphs: vi.fn().mockResolvedValue({ contextGraphs: [HOSTILE] }),
+    } as unknown as ApiClient);
+    await commandProgram().parseAsync(['node', 'dkg', 'context-graph', 'list', '--json']);
+    expect(logLines).toEqual([JSON.stringify([HOSTILE], null, 2)]);
   });
 
   it('finds a graph for info by its id or by its on-chain id', async () => {
