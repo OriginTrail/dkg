@@ -288,27 +288,30 @@ describe('a call seen landed', () => {
   it("counts at its checked receipt's value on its own budget, whichever came first, until its epoch is made final", async () => {
     const ledger = new BuyerLedger(dir);
     await ledger.makeKey(KEY);
-    /** What a budget's calls seen landed count at, in the order sent. */
-    const landed = (budgetIndex: number) => ledger.budgetSnapshot(1, [`${SUB(1)}:${budgetIndex}`]).views[0]!.charges.filter((c) => c.released).map((c) => c.value);
+    const landed = (budgetIndex: number) => ledger.landedValue(`${SUB(1)}:${budgetIndex}`);
+    /** What each of them counts at for a read of the budget, in the order sent. */
+    const counted = (budgetIndex: number) => ledger.budgetSnapshot(1, [`${SUB(1)}:${budgetIndex}`]).views[0]!.charges.filter((c) => c.released).map((c) => c.value);
     const otherBudget = { ...callOf(1, SUB(1), 3), budgetIndex: 1 };
     for (const call of [0, 1, 2].map((nonce) => callOf(1, SUB(1), nonce)).concat(otherBudget)) await ledger.recordSent(call);
     // Its receipt checked, then seen landed, twice.
     await ledger.recordAccepted(keptOf(1, SUB(1), 0, 7n), 3);
-    expect(landed(0)).toEqual([]);
+    expect([landed(0), counted(0)]).toEqual([0n, []]);
     for (let i = 0; i < 2; i++) ledger.landed(callOf(1, SUB(1), 0));
-    expect(landed(0)).toEqual([7n]);
+    expect([landed(0), counted(0)]).toEqual([7n, [7n]]);
     // Seen landed while its answer was on its way, then its receipt checked.
     ledger.landed(callOf(1, SUB(1), 1));
-    expect(landed(0)).toEqual([7n, 100n]);
+    expect([landed(0), counted(0)]).toEqual([7n, [7n, 100n]]);
     await ledger.recordAccepted(keptOf(1, SUB(1), 1, 9n), 4);
-    expect(landed(0)).toEqual([7n, 9n]);
-    // Never answered: what it cost is not known, and it counts at its most.
+    expect([landed(0), counted(0)]).toEqual([16n, [7n, 9n]]);
+    // Never answered: what it cost is not known, and it counts at its most for a read.
     ledger.landed(callOf(1, SUB(1), 2));
     ledger.landed(otherBudget);
     await ledger.recordAccepted({ ...keptOf(1, SUB(1), 3, 5n), budgetIndex: 1 }, 5);
-    expect([landed(0), landed(1)]).toEqual([[7n, 9n, 100n], [5n]]);
+    expect([landed(0), landed(1)]).toEqual([16n, 5n]);
+    expect([counted(0), counted(1)]).toEqual([[7n, 9n, 100n], [5n]]);
     await ledger.finalize(1, SUB(1), [], []);
-    expect([landed(0), landed(1)]).toEqual([[], []]);
+    expect([landed(0), landed(1)]).toEqual([0n, 0n]);
+    expect([counted(0), counted(1)]).toEqual([[], []]);
   });
 });
 

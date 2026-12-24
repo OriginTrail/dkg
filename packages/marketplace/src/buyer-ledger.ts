@@ -187,16 +187,12 @@ export class BuyerLedger {
     return copyOf(this.keys.get(keyId)!.key);
   }
 
-  /** Whether `value` of the key's budget could be reserved, and was (`reserveOrLack`). */
+  /** Whether `value` of the key's budget could be reserved for a call about to be sent, and was. */
   async reserve(keyId: string, value: bigint, epoch?: number): Promise<boolean> {
     return (await this.reserveOrLack(keyId, value, epoch)) === 0n;
   }
 
-  /**
-   * Reserve `value` of the key's budget for a call about to be sent, and answer 0; or reserve nothing, and answer what
-   * the budget lacks for it beside what the key's calls cost and what is reserved: with `epoch`, by its calls of that
-   * epoch (`spentIn`) and for that epoch (`reservedIn`), for a budget that renews each epoch.
-   */
+  /** The same, answering what the budget lacks for it: 0 once reserved. With `epoch`, by that epoch's calls alone: a budget that renews each epoch. */
   async reserveOrLack(keyId: string, value: bigint, epoch?: number): Promise<bigint> {
     await this.load();
     const held = this.keys.get(keyId);
@@ -338,6 +334,10 @@ export class BuyerLedger {
 
   heldValue(budget: string): bigint {
     return this.calls.heldValue(budget);
+  }
+
+  landedValue(budget: string): bigint {
+    return this.calls.landedValue(budget);
   }
 
   /** A call seen landed: out of the value its budget's calls may still cost, in memory. */

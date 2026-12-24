@@ -162,6 +162,12 @@ export class CallBook {
     return { held, reserved };
   }
 
+  /** What a budget's calls seen landed cost, by their checked receipts; `budget` is its subscription id and index. */
+  landedValue(budget: string): bigint {
+    return [...this.account(budget).calls.values()].filter((r) => isKept(r) && !this.unlanded.has(r.callId))
+      .reduce((sum, r) => sum + exposureOf(r), 0n);
+  }
+
   private account(budget: string): BudgetRecord {
     return this.budgets.get(budget) ?? EMPTY_EXPOSURE;
   }
