@@ -14,6 +14,8 @@ export interface ContextGraphDelegationMeta {
   allowedPeers: string[];
   allowedKeys: string[];
   expiresAtValues: string[];
+  /** Delegations with their agent's signature (`encodeSignedDelegation`), the only ones that admit anyone. */
+  signed: string[];
 }
 
 export interface ContextGraphMetaRecord {
