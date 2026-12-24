@@ -82,6 +82,7 @@ import { mapWithConcurrency } from './map-with-concurrency.js';
 import { runCuratorMetaRefresh, type CuratorMetaRefreshOptions } from './curator-meta-refresh.js';
 import { enrichContextGraphListAuthorityV1, type ListContextGraphsRow } from './context-graph-list-authority-enrichment.js';
 import { annotateContextGraphListRows, isWireOnlyContextGraphListRow, normalizeContextGraphListFilter, contextGraphListFilterCacheKey, partitionWireOnlyContextGraphListRows, UNFILTERED_CONTEXT_GRAPH_LIST, type ContextGraphListChainState, type ContextGraphListFilter, type NormalizedContextGraphListFilter } from './context-graph-list-filter.js';
+import { approvingCuratorPeerId, signedPeerWalletsOf } from './private-graph-member-proof.js';
 import { CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcUsageSite } from '@origintrail-official/dkg-chain';
 
 type InternalContextGraphListRow = ListContextGraphsRow & {
@@ -326,6 +327,12 @@ async function resolveCuratorSyncPeerWithRegistry(
       meta.creator,
       ...meta.creators,
     ].filter((value): value is string => Boolean(value));
+    // The peer that approved this node, or one the curator's wallet signed on, before one only named here.
+    const wallets = signedPeerWalletsOf(agent);
+    const provenPeerId = await approvingCuratorPeerId(agent, contextGraphId) ?? creatorCandidates
+      .map((did) => did.slice(didPrefix.length))
+      .find((peerId) => wallets.walletOf(contextGraphId, peerId) === curatorIdentifier.toLowerCase());
+    if (provenPeerId !== undefined) creatorCandidates.unshift(`${didPrefix}${provenPeerId}`);
     for (const creatorDid of creatorCandidates) {
       if (creatorDid.startsWith(didPrefix)) {
         const creatorId = creatorDid.slice(didPrefix.length);
@@ -907,6 +914,10 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       // R9: forces the EDGE (member-agent-key) signing path so the responder
       // recovers the member agent address and matches it against the gate.
       recovery,
+      // A member's own signature proves the member to any peer; the node's key needs a delegation too.
+      forceClaimedAgentSignature: needsAuth && isPrivate && claimedAgent?.privateKey !== undefined
+        && await this.getContextGraphAllowedAgents(contextGraphId).then(
+          (members) => members.some((member) => member.toLowerCase() === claimedAgentAddress!.toLowerCase()), () => false),
       computeSyncDigest: this.computeSyncDigest.bind(this),
       getIdentityId: () => this.chain.getIdentityId(),
       signMessage: typeof this.chain.signMessage === 'function' ? this.chain.signMessage.bind(this.chain) : undefined,
@@ -1039,6 +1050,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
         : undefined,
       getParticipants: (contextGraphId, lookupOptions) => this.getPrivateContextGraphParticipants(contextGraphId, lookupOptions),
       getAllowedPeers: (contextGraphId, lookupOptions) => this.getContextGraphAllowedPeers(contextGraphId, lookupOptions),
+      onMemberWalletSigned: (wallet) => signedPeerWalletsOf(this).note(request.contextGraphId, remotePeerId, wallet),
       getAgentGate: async (contextGraphId, lookupOptions) => syncAgentGateOf(await this.resolveContextGraphAgentGateAuthority(contextGraphId, lookupOptions), (await this.getCgMeta(contextGraphId, lookupOptions)).revokedAgents),
       getAllowedDelegateePeers: (contextGraphId, lookupOptions) => this.getContextGraphAllowedDelegateePeers(contextGraphId, lookupOptions),
       getAllowedDelegateeKeys: (contextGraphId, lookupOptions) => this.getContextGraphAllowedDelegateeKeys(contextGraphId, lookupOptions),

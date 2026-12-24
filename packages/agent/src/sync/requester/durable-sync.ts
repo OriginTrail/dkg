@@ -183,6 +183,8 @@ export type DurableSyncPhaseRequest = Pick<DurableSyncFetchRequest,
 
 export interface DurableSyncStoreInsertRequest {
   readonly quads: Quad[];
+  /** The peer that served the quads. */
+  readonly fromPeerId?: string;
   /** Whole-operation cancellation only; plain inserts have no auth deadline. */
   readonly signal?: AbortSignal;
 }

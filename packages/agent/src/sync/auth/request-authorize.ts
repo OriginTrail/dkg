@@ -85,6 +85,8 @@ interface AuthorizeSyncRequestParams {
    */
   getMemberRecoveryGate: (contextGraphId: string, options?: AuthLookupOptions) => Promise<string[] | null>;
   refreshMetaFromCurator: (contextGraphId: string, options?: AuthLookupOptions) => Promise<boolean>;
+  /** An allowed request carried the signature of this wallet, a member of the graph, on the requesting peer. */
+  onMemberWalletSigned?: (wallet: string) => void;
   signal?: AbortSignal;
   logWarn: (ctx: OperationContext, message: string) => void;
   logInfo: (ctx: OperationContext, message: string) => void;
@@ -132,6 +134,7 @@ export async function authorizePrivateSyncRequest(params: AuthorizeSyncRequestPa
     getAllowedDelegateeKeys,
     getMemberRecoveryGate,
     refreshMetaFromCurator,
+    onMemberWalletSigned,
     signal,
     logWarn,
     logInfo,
@@ -255,9 +258,9 @@ export async function authorizePrivateSyncRequest(params: AuthorizeSyncRequestPa
   throwIfAborted(signal);
   let allowedDelegateeKeys = await getAllowedDelegateeKeys(request.contextGraphId, lookupOptions);
   throwIfAborted(signal);
+  // Members are wallets. An identity id among the participants names no signer.
   const isParticipantAllowed = () => participants?.some((p) =>
-    p.toLowerCase() === recoveredAddress.toLowerCase() ||
-    (requesterIdentityId > 0n && p === String(requesterIdentityId)),
+    p.toLowerCase() === recoveredAddress.toLowerCase(),
   ) ?? false;
   const agentGateAddresses = (): readonly string[] => (
     agentGate.kind === 'listed' || agentGate.kind === 'roster' ? agentGate.addresses : []
@@ -281,10 +284,6 @@ export async function authorizePrivateSyncRequest(params: AuthorizeSyncRequestPa
   const isDelegateeKeyAllowed = () =>
     !!claimedAgent && (allowedDelegateeKeys.get(claimedAgent)?.includes(recoveredAddress.toLowerCase()) ?? false);
   const isDelegateeAllowed = () => isDelegateePeerAllowed() || isDelegateeKeyAllowed();
-  // Legacy identity-id participants have no address a roster could hold. The
-  // chain verified the signer's identity above.
-  const isIdentityParticipant = () => requesterIdentityId > 0n
-    && (participants?.includes(String(requesterIdentityId)) ?? false);
   const resolveAllowed = (): boolean => {
     switch (agentGate.kind) {
       case 'roster':
@@ -292,7 +291,7 @@ export async function authorizePrivateSyncRequest(params: AuthorizeSyncRequestPa
         // on it, and the metadata lists of this node add nobody to it.
         if (isDelegateeAllowed() && isOnAgentGate(claimedAgent!)) return true;
         if (allowedPeers !== null) return isPeerAllowed() && isAgentGateAllowed();
-        return isAgentGateAllowed() || isIdentityParticipant();
+        return isAgentGateAllowed();
       case 'listed':
       case 'unavailable':
         if (isDelegateeAllowed()) return true;
@@ -336,6 +335,7 @@ export async function authorizePrivateSyncRequest(params: AuthorizeSyncRequestPa
   if (allowed) {
     throwIfAborted(signal);
     seenRequestIds.set(request.requestId, now);
+    if (requesterIdentityId === 0n && isAgentGateAllowed()) onMemberWalletSigned?.(recoveredAddress);
   }
   return allowed;
 }
