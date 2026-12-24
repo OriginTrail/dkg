@@ -442,7 +442,7 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
           contextGraphId?: string;
           subGraphName?: string;
           graphSuffix?: '_shared_memory';
-          includePrivate?: boolean;
+          includePrivate?: boolean | 'root-graph';
         },
       ) => agent.query(sparql, { ...opts, callerAgentAddress }),
     };

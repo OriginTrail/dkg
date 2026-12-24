@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import type { ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
-import { contextGraphDataUri, contextGraphPrivateUri, contextGraphSharedMemoryUri, contextGraphSubGraphPrivateUri, contextGraphSubGraphUri } from '@origintrail-official/dkg-core';
+import { contextGraphDataUri, contextGraphPrivateUri, contextGraphSharedMemoryUri, contextGraphSubGraphPrivateUri, contextGraphSubGraphUri, contextGraphVerifiableMemoryUri } from '@origintrail-official/dkg-core';
 import { DKGQueryEngine, type QueryOptions } from '@origintrail-official/dkg-query';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { handleEpcisRoutes } from '../src/daemon/routes/epcis.js';
@@ -476,10 +476,10 @@ describe('EPCIS events query route — per-request CG + sub-graph', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:epcis-test>');
     // The EPCIS events query references the CG's `<cg>/_private` partition, so
-    // the route must opt into private-graph access via `includePrivate: true`;
+    // the route must opt into private-graph access via `includePrivate`;
     // otherwise the query engine's scope guard rejects it (see #789 follow-up:
     // packages/query/test/scoped-private-graph.test.ts).
-    expect(calls[0].opts).toEqual({ contextGraphId: 'epcis-test', includePrivate: true });
+    expect(calls[0].opts).toEqual({ contextGraphId: 'epcis-test', includePrivate: 'root-graph' });
   });
 
   it('per-request contextGraphId overrides config and reaches the SPARQL builder', async () => {
@@ -492,7 +492,7 @@ describe('EPCIS events query route — per-request CG + sub-graph', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:per-request-cg>');
     expect(calls[0].sparql).not.toContain('GRAPH <did:dkg:context-graph:epcis-test>');
-    expect(calls[0].opts).toEqual({ contextGraphId: 'per-request-cg', includePrivate: true });
+    expect(calls[0].opts).toEqual({ contextGraphId: 'per-request-cg', includePrivate: 'root-graph' });
   });
 
   it('per-request subGraphName reaches the SPARQL builder for both public and private graphs', async () => {
@@ -512,8 +512,8 @@ describe('EPCIS events query route — per-request CG + sub-graph', () => {
     // An earlier expectation against `<cg>/context/<sub>` (contextGraphDataUri's
     // 2-arg form) read from a graph URI the publisher never populates.
     expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:per-request-cg/research>');
-    expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:per-request-cg/research/_private>');
-    expect(calls[0].sparql).not.toContain('GRAPH <did:dkg:context-graph:per-request-cg/_private>');
+    expect(calls[0].sparql).toContain('?dataGraph = <did:dkg:context-graph:per-request-cg/research/_private>');
+    expect(calls[0].sparql).not.toContain('<did:dkg:context-graph:per-request-cg/_private>');
     expect(calls[0].sparql).not.toContain('GRAPH <did:dkg:context-graph:per-request-cg/context/research>');
   });
 
@@ -528,11 +528,12 @@ describe('EPCIS events query route — per-request CG + sub-graph', () => {
 
     expect(ctx.res.statusCode).toBe(200);
     expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:per-request-cg/research/_shared_memory>');
-    expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:per-request-cg/research/_private>');
-    expect(calls[0].sparql).not.toContain('GRAPH <did:dkg:context-graph:per-request-cg/_private>');
+    expect(calls[0].sparql).toContain('?dataGraph = <did:dkg:context-graph:per-request-cg/research/_private>');
+    expect(calls[0].sparql).not.toContain('<did:dkg:context-graph:per-request-cg/_private>');
   });
 
   const PAGED_CG = 'per-request-cg';
+  const PAGED_AUTHOR = '0x2222222222222222222222222222222222222222';
   const storedEvent = (day: number, graph: string, subject = `urn:event:${day}`): Quad[] => [
     ['http://www.w3.org/1999/02/22-rdf-syntax-ns#type', 'https://gs1.github.io/EPCIS/ObjectEvent'],
     ['http://dkg.io/ontology/epcisEventType', 'https://gs1.github.io/EPCIS/ObjectEvent'],
@@ -573,14 +574,19 @@ describe('EPCIS events query route — per-request CG + sub-graph', () => {
   const pagesOfDays = (...pages: number[][]) => pages.map((days) => days.map((day) => [`2024-03-0${day}T08:00:00Z`, 'ADD']));
 
   it.each([
-    ['finalized data', '', contextGraphDataUri(PAGED_CG), contextGraphPrivateUri(PAGED_CG)],
-    ['shared memory', '&finalized=false', contextGraphSharedMemoryUri(PAGED_CG), contextGraphPrivateUri(PAGED_CG)],
-    ['a sub-graph', '&subGraphName=research', contextGraphSubGraphUri(PAGED_CG, 'research'), contextGraphSubGraphPrivateUri(PAGED_CG, 'research')],
+    ['finalized data', '', contextGraphDataUri(PAGED_CG), contextGraphPrivateUri(PAGED_CG), contextGraphVerifiableMemoryUri(PAGED_CG, PAGED_AUTHOR)],
+    ['shared memory', '&finalized=false', contextGraphSharedMemoryUri(PAGED_CG), contextGraphPrivateUri(PAGED_CG),
+      `${contextGraphSharedMemoryUri(PAGED_CG)}/${PAGED_AUTHOR}`],
+    ['a sub-graph', '&subGraphName=research', contextGraphSubGraphUri(PAGED_CG, 'research'), contextGraphSubGraphPrivateUri(PAGED_CG, 'research'),
+      contextGraphVerifiableMemoryUri(PAGED_CG, PAGED_AUTHOR, 'research')],
     ['shared memory of a sub-graph', '&subGraphName=research&finalized=false',
-      contextGraphSharedMemoryUri(PAGED_CG, 'research'), contextGraphSubGraphPrivateUri(PAGED_CG, 'research')],
-  ])('pages events from %s through the scoped query engine', async (_name, scope, publicGraph, privateGraph) => {
+      contextGraphSharedMemoryUri(PAGED_CG, 'research'), contextGraphSubGraphPrivateUri(PAGED_CG, 'research'),
+      `${contextGraphSharedMemoryUri(PAGED_CG, 'research')}/${PAGED_AUTHOR}`],
+  ])('pages events from %s through the scoped query engine', async (_name, scope, publicGraph, privateGraph, assetGraphs) => {
     const { pages, queries } = await readPages([
-      ...[1, 2, 4, 5].flatMap((day) => storedEvent(day, publicGraph)),
+      // Two events from before every asset had a graph of its own, and two later ones.
+      ...[1, 4].flatMap((day) => storedEvent(day, publicGraph)),
+      ...[2, 5].flatMap((day) => storedEvent(day, `${assetGraphs}/${day}`)),
       ...storedEvent(3, privateGraph),
       { subject: 'urn:event:3', predicate: 'http://dkg.io/ontology/privateDataAnchor', object: '"true"', graph: publicGraph },
     ], scope);

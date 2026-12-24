@@ -2,7 +2,7 @@ import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
 import {
   contextGraphDataUri, contextGraphMetaUri, contextGraphPrivateUri, contextGraphSharedMemoryMetaUri, contextGraphSharedMemoryUri,
-  contextGraphSubGraphPrivateUri, contextGraphSubGraphUri,
+  contextGraphSubGraphPrivateUri, contextGraphSubGraphUri, contextGraphVerifiableMemoryUri,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore, BlazegraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { buildEpcisPageQuery, buildEpcisQuery } from '../src/query-builder.js';
@@ -59,21 +59,31 @@ const PAGE_PARTITIONS: Array<{ name: string; params: EpcisQueryParams; graphs: P
   } },
 ];
 
+/** Where the assets of a partition have their graphs since 10.0.7. */
+const assetGraphPrefix = ({ finalized, subGraphName }: EpcisQueryParams) => finalized === false
+  ? `${contextGraphSharedMemoryUri(PAGES_CG, subGraphName)}/` : contextGraphVerifiableMemoryUri(PAGES_CG, '', subGraphName);
+/** Move public events to graphs of their own. The private anchors stay, as they came only with the earlier graphs. */
+const inAssetGraphs = (rows: Quad[], publicGraph: string, prefix: string, moved: (event: string) => boolean): Quad[] => rows.map((row) =>
+  row.graph !== publicGraph || row.predicate === `${DKG}privateDataAnchor` || !moved(row.subject) ? row
+    : { ...row, graph: `${prefix}0x2222222222222222222222222222222222222222/${row.subject.replace(/\W/g, '')}` });
+
 /** Run a test on a store that holds the page fixture, then remove the fixture. */
 async function withPageFixture(
   store: OxigraphStore | BlazegraphStore,
   graphs: PageGraphs,
   run: (query: (sparql: string) => Promise<Record<string, string>[]>) => Promise<void>,
+  place: (rows: Quad[]) => Quad[] = (rows) => rows,
 ): Promise<void> {
+  const rows = place(pageFixture(graphs));
   try {
-    await store.insert(pageFixture(graphs));
+    await store.insert(rows);
     await run(async (sparql) => {
       const result = await store.query(sparql);
       if (result.type !== 'bindings') throw new Error('Expected event bindings');
       return result.bindings;
     });
   } finally {
-    for (const graph of Object.values(graphs)) await store.dropGraph(graph);
+    for (const graph of new Set([...Object.values(graphs), ...rows.map((row) => row.graph)])) await store.dropGraph(graph);
     await store.close();
   }
 }
@@ -85,10 +95,11 @@ const expectedEvents = (rows: readonly PageRow[]) => rows.map((row) => PAGE_ROWS
 
 /**
  * Every predicate that a query joins to its events, by local name. A test inside
- * EXISTS is left out: it adds no rows and ends at its first match.
+ * EXISTS is left out: it adds no rows and ends at its first match. So is the
+ * MINUS that makes Oxigraph join a field as a set: no data has its property.
  */
 function joinedFields(sparql: string): string[] {
-  const where = sparql.slice(sparql.indexOf('WHERE {')).split('\nGROUP BY')[0].replace(/EXISTS \{(?:[^{}]|\{[^{}]*\})*\}/g, '');
+  const where = sparql.slice(sparql.indexOf('WHERE {')).split('\nGROUP BY')[0].replace(/(?:EXISTS|MINUS) \{(?:[^{}]|\{[^{}]*\})*\}/g, '');
   const fields = [...where.matchAll(/\?event ([?<\w]\S*) [?<"]|(\S+) \?event \./g)].flatMap(([, predicate, inverse]) => {
     if (!predicate?.startsWith('?')) return [predicate ?? inverse];
     // A predicate variable gets its names from a VALUES list, or from a filter on the local name.
@@ -97,8 +108,8 @@ function joinedFields(sparql: string): string[] {
   });
   return [...new Set(fields.map((field) => field.replace(/^<?.*[/#:]|>$/g, '')))].sort();
 }
-/** What it takes to find the events of a page without a filter: their type, time and private anchor. */
-const PAGE_FIELDS = ['a', 'epcisEventType', 'eventTime', 'privateDataAnchor'];
+/** What it takes to find the events of a page without a filter: their type and time. */
+const PAGE_FIELDS = ['a', 'epcisEventType', 'eventTime'];
 /** The fields that each filter compares, where they are not the one of its own name. */
 const FILTER_FIELDS: Partial<Record<keyof EpcisQueryParams, string[]>> = {
   eventID: [], eventType: [], from: [], to: [], epc: ['epcList', 'childEPCs'], childEPC: ['childEPCs'],
@@ -106,18 +117,14 @@ const FILTER_FIELDS: Partial<Record<keyof EpcisQueryParams, string[]>> = {
 };
 
 /**
- * The events whose fields a query reads from the public and the private graph.
- * A block that reads fields without starting from a VALUES list of its own reads
- * those of every event; a list outside the block makes the store do the same.
+ * The events whose fields a query reads, or 'no fields'. A block that reads fields
+ * without starting from a VALUES list of its own reads those of every event; a list
+ * outside the block makes the store do the same.
  */
-function eventsWithFieldsRead(sparql: string): Record<string, string[] | 'every event'> {
-  if (joinedFields(sparql).every((field) => PAGE_FIELDS.includes(field))) return {};
-  const reads: Record<string, string[] | 'every event'> = {};
-  for (const [, graph, start] of sparql.matchAll(/GRAPH <([^>]+)> \{\s*((?:VALUES \?event \{[^}]*\}\s*)?)\?event a \?_rawEventType \./g)) {
-    reads[graph === FINALIZED_GRAPHS.private ? 'private' : 'public'] = start
-      ? [...start.matchAll(/<urn:page:([^>]+)>/g)].map(([, name]) => name) : 'every event';
-  }
-  return reads;
+function eventsWithFieldsRead(sparql: string): string[] | 'every event' | 'no fields' {
+  if (joinedFields(sparql).every((field) => PAGE_FIELDS.includes(field))) return 'no fields';
+  const start = sparql.match(/GRAPH \?dataGraph \{\s*VALUES \?event \{([^}]*)\}/)?.[1];
+  return start ? [...start.matchAll(/<urn:page:([^>]+)>/g)].map(([, name]) => name) : 'every event';
 }
 
 // A cold live store takes seconds to answer this query, so every case gets the limit of the other live suites.
@@ -573,11 +580,11 @@ describe.each(['urn:epcis:CustomEvent', 'https://example.org/CustomEvent'])('ext
       expect(responseType).toBe(eventType);
       const sparql = buildEpcisQuery({ ...filters, eventType: responseType }, CG);
       expect(sparql).toContain(`FILTER(?eventType = <${eventType}>)`);
-      expect(sparql.split('OPTIONAL { ?event <http://dkg.io/ontology/epcisEventType> ?_declaredEventType . }')).toHaveLength(3);
+      expect(sparql.split('OPTIONAL { ?event <http://dkg.io/ontology/epcisEventType> ?_declaredEventType . ')).toHaveLength(2);
       for (const field of ['eventTime', 'eventTimeZoneOffset']) {
-        expect(sparql).not.toContain(`OPTIONAL { VALUES ?_epcis_${field}_value`);
-        // One binding in each public/private graph branch, even with date filters.
-        expect(sparql.split(`?event ?_epcis_${field}_value ?_${field}_term .`)).toHaveLength(3);
+        expect(sparql).toContain(`FILTER(BOUND(?${field}))`);
+        // One binding, even with date filters.
+        expect(sparql.split(`?event ?_epcis_${field}_value ?_${field}_term .`)).toHaveLength(2);
       }
       const result = await store.query(sparql);
       if (result.type !== 'bindings') throw new Error('Expected event bindings');
@@ -750,6 +757,21 @@ describe('pages of events', { timeout: 120_000 }, () => {
     });
   });
 
+  it.each(PAGE_PARTITIONS.flatMap((partition) => [
+    { ...partition, layout: 'a graph for each event', moved: () => true },
+    { ...partition, layout: 'both layouts', moved: (event: string) => event.length % 2 === 0 },
+  ]))('returns the same rows from $name data in $layout', async ({ params, graphs, moved }) => {
+    await withPageFixture(create(), graphs, async (query) => {
+      for (const [filter, rows] of [[{}, ALL_ROWS] as const, ...FILTERED_ROWS]) {
+        const paged = [];
+        for (let offset = 0; offset <= rows.length; offset += 4) {
+          paged.push(...await readEpcisEventPage({ ...params, ...filter, limit: 4, offset }, PAGES_CG, query));
+        }
+        expect(paged.map(toEpcisEvent).map(sortLists), JSON.stringify(filter)).toEqual(expectedEvents(rows));
+      }
+    }, (rows) => inAssetGraphs(rows, graphs.public, assetGraphPrefix(params), moved));
+  });
+
   it.each([1, 3, 5])('follows the next links through every row once with %i per page', async (perPage) => {
     await withPageFixture(create(), FINALIZED_GRAPHS, async (query) => {
       const pages: Record<string, unknown>[][] = [];
@@ -782,13 +804,13 @@ describe('pages of events', { timeout: 120_000 }, () => {
       };
       // Two rows, and one more to see whether there is a next page.
       const first = ['two-assets', 'tie-a', 'tie-b'];
-      expect(await read('perPage=2')).toEqual([{}, { public: first, private: first }]);
+      expect(await read('perPage=2')).toEqual(['no fields', first]);
       // The rows in front of a later page can only be counted by reading their events.
       const upToSecond = [...first, 'tie-c', 'private'];
-      expect(await read('perPage=2&offset=2')).toEqual([{}, { public: upToSecond, private: upToSecond }]);
+      expect(await read('perPage=2&offset=2')).toEqual(['no fields', upToSecond]);
       // Nothing matches, so there are no fields to read; one named event needs no page.
-      expect(await read('from=2030-01-01T00:00:00Z')).toEqual([{}]);
-      expect(await read('eventID=urn:page:tie-a')).toEqual([{ public: 'every event', private: 'every event' }]);
+      expect(await read('from=2030-01-01T00:00:00Z')).toEqual(['no fields']);
+      expect(await read('eventID=urn:page:tie-a')).toEqual([['tie-a']]);
     });
   });
 

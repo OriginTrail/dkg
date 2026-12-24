@@ -189,10 +189,12 @@ export async function handleEventsQuery(
   const offset = Math.max(params.offset ?? 0, 0);
 
   // The engine's scope guard rejects any explicit GRAPH IRI outside the
-  // allow-set it derives from the query options, so the options MUST match
-  // exactly the graphs the query builder references for this route:
-  //   - `includePrivate`        → the `<cg>[/<sub>]/_private` partition the
-  //                               private-anchored-events branch always names.
+  // allow-set it derives from the query options, and limits the builder's
+  // graph variable to that set. So the options decide which graphs are read,
+  // and MUST admit the ones the query builder names for this route:
+  //   - `includePrivate`        → the `<cg>[/<sub>]/_private` partition, which
+  //                               the builder always names, and no private graph
+  //                               of a single asset.
   //   - `subGraphName`          → reads `<cg>/<sub>` (finalized) /
   //                               `<cg>/<sub>/_shared_memory` (SWM) plus the
   //                               sub-graph private/meta graphs.
@@ -206,7 +208,7 @@ export async function handleEventsQuery(
     contextGraphId: config.contextGraphId,
     subGraphName: config.subGraphName,
     graphSuffix: params.finalized === false ? '_shared_memory' as const : undefined,
-    includePrivate: true,
+    includePrivate: 'root-graph' as const,
   };
 
   // Request one extra row to detect if more pages exist. Sub-graph
