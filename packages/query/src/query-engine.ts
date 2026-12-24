@@ -31,7 +31,11 @@ export interface QueryOptions extends StoreQueryOptions {
   requireCompleteGraphScope?: boolean;
   /** When set to '_shared_memory', query runs over the context graph's shared memory graph only. */
   graphSuffix?: '_shared_memory';
-  /** When true and contextGraphId is set, query runs over both data and shared memory graphs (union). */
+  /**
+   * When true and contextGraphId is set, query runs over both data and shared memory graphs (union).
+   * Aggregates, GROUP BY, ORDER BY, LIMIT and OFFSET cover both; a pattern outside GRAPH matches
+   * inside one graph at a time.
+   */
   includeSharedMemory?: boolean;
   /** @deprecated Use includeSharedMemory */
   includeWorkspace?: boolean;
