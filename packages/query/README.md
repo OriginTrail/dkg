@@ -106,6 +106,10 @@ needed in an `OPTIONAL`, a `MINUS` or a subquery. The same holds when deep nesti
 would add more than 64 KiB of variable names. The comparisons described first
 keep their declarations either way.
 
+The engine goes by the last place outside that binds the variable. If a triple
+always binds it, but a later `OPTIONAL`, `UNION`, subquery or `VALUES` mentions
+it again, the query gets none of these declarations either.
+
 Every other store gets the query as it is, because only Blazegraph needs the
 declarations. The engine does not know what runs behind a SPARQL endpoint
 configured as `sparql-http`, so it leaves those queries alone too. A Blazegraph
