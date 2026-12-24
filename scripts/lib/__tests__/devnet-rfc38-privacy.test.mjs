@@ -208,6 +208,10 @@ test("an outsider's catch-up is a denial with a numeric zero alone", async t => 
 
 const settling = { status: 503, body: { error: 'temporarily unavailable', code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true } };
 const MARKER = 'private-content-marker';
+// The other retryable 503s of the query route: the store is busy or too slow.
+const storeBusy = { status: 503, body: { error: MARKER, code: 'STORE_SCHEDULER_BUSY', retryable: true, outcome: 'not_started' } };
+const storeTimeout = { status: 503, body: { error: MARKER, code: 'STORE_OPERATION_TIMEOUT', retryable: true, outcome: 'indeterminate' } };
+const RETRYABLE = [['read authority unavailable', settling], ['a busy store', storeBusy], ['a store timeout', storeTimeout]];
 // Query answers that are not an observation, whatever rows they carry.
 const NO_ROWS = [
   ['an HTTP error', { status: 500, body: { error: MARKER, result: { bindings: [] } } }, /FAIL: .*HTTP 500/],
@@ -215,7 +219,9 @@ const NO_ROWS = [
   ['an answer without bindings', ok({ result: { note: MARKER } }), /FAIL: .*HTTP 200/],
   ['an empty body', ok(''), /FAIL: .*HTTP 200/],
   ['a body that is not JSON', ok(MARKER), /FAIL: .*HTTP 200/],
-  ['read authority that stays unavailable', settling, /FAIL: .*HTTP 503/],
+  ['a 503 that is not retryable', { status: 503, body: { error: MARKER, code: 'STORE_SCHEDULER_BUSY' } }, /FAIL: .*HTTP 503/],
+  ['a 503 that is not JSON', { status: 503, body: MARKER }, /FAIL: .*HTTP 503/],
+  ['a retryable body under another status', { status: 500, body: storeBusy.body }, /FAIL: .*HTTP 500/],
 ];
 const readCheck = (t, answer, unavailable = '') => runCheck(t,
   `rfc38_swm_read 1 fixture 'SELECT ?s WHERE { ?s ?p ?o }' s ${unavailable}; echo "rows=$RFC38_ROW_COUNT $RFC38_ROWS"`, '/api/query', answer);
@@ -232,10 +238,21 @@ test('a shared-memory read gives the validated rows and their number', async t =
   assertPassed(two); assert.match(two.stdout, /^rows=2 \[\{"s":"urn:a"\},\{"s":"urn:b"\}\]$/m);
 });
 
-test('`warn` lets a read end without rows on the retryable 503 and on nothing else', async t => {
-  const unavailable = await readCheck(t, settling, 'warn');
-  assertPassed(unavailable); assert.match(unavailable.stdout, /^rows=0 \[\]$/m); assert.match(unavailable.stderr, /WARN: .*HTTP 503/);
-  for (const [, answer, message] of NO_ROWS.slice(0, -1)) assertFailed(await readCheck(t, answer, 'warn'), message);
+for (const [what, answer] of RETRYABLE) test(`a shared-memory read asks again after ${what}`, async t => {
+  for (const mode of ['', 'warn']) {
+    const settled = await readCheck(t, [answer, rows({ s: 'urn:a' })], mode);
+    assertPassed(settled); assert.match(settled.stdout, /^rows=1 \[\{"s":"urn:a"\}\]$/m);
+    assert.doesNotMatch(settled.output, /WARN/);
+  }
+  const failed = await readCheck(t, answer);
+  assertFailed(failed, /FAIL: .*HTTP 503/);
+  const warned = await readCheck(t, answer, 'warn');
+  assertPassed(warned); assert.match(warned.stdout, /^rows=0 \[\]$/m); assert.match(warned.stderr, /WARN: .*HTTP 503/);
+  for (const { output } of [failed, warned]) assert.doesNotMatch(output, new RegExp(MARKER));
+});
+
+test('`warn` lets a read end without rows on nothing but a retryable 503', async t => {
+  for (const [, answer, message] of NO_ROWS) assertFailed(await readCheck(t, answer, 'warn'), message);
 });
 
 for (const [name, read, node, graph] of [
@@ -250,6 +267,13 @@ for (const [name, read, node, graph] of [
   assert.doesNotMatch(result.output, new RegExp(MARKER));
 });
 
+for (const [name, node, graph] of [['lu7', MEMBER, 'lu7-public'], ['cross-cg', MEMBER, 'xcg-A'], ['cross-cg', MEMBER, 'xcg-B'], ['cross-cg', CURATOR, 'xcg-B']]) {
+  test(`${name} passes when node ${node}'s store is busy once during its read of ${graph}`, async t => {
+    const good = { 'xcg-A': rows(secret('A')), 'xcg-B': node === CURATOR ? rows(secret('B')) : rows() }[graph] ?? rows({ s: 'urn:a', p: 'urn:p', o: '"x"' });
+    assertPassed(await runSuite(t, name, { answers: readAnswers(node, graph, [storeBusy, good]) }));
+  });
+}
+
 test('cross-cg asks again after the retryable 503 and judges the answer that follows', async t => {
   assertPassed(await runSuite(t, 'cross-cg', { answers: readAnswers(MEMBER, 'xcg-B', [settling, settling, rows()]) }));
   const leaked = await runSuite(t, 'cross-cg', { answers: readAnswers(MEMBER, 'xcg-B', [settling, rows(secret('B'))]) });
@@ -257,8 +281,8 @@ test('cross-cg asks again after the retryable 503 and judges the answer that fol
   assert.doesNotMatch(leaked.output, /curator-only-secret-B/);
 });
 
-test('cross-cg cannot prove isolation while read authority stays unavailable', async t => {
-  assertFailed(await runSuite(t, 'cross-cg', { answers: readAnswers(MEMBER, 'xcg-B', settling) }), /FAIL: .*HTTP 503/);
+test('cross-cg cannot prove isolation while the 503 stays', async t => {
+  for (const [, answer] of RETRYABLE) assertFailed(await runSuite(t, 'cross-cg', { answers: readAnswers(MEMBER, 'xcg-B', answer) }), /FAIL: .*HTTP 503/);
 });
 
 test('cross-cg accepts unrelated rows in the member\'s view of the other graph', async t => {
@@ -269,8 +293,9 @@ test('cross-cg fails when the curator cannot read its own graph', async t => {
   assertFailed(await runSuite(t, 'cross-cg', { answers: readAnswers(CURATOR, 'xcg-B', rows()) }), /cannot decrypt its OWN CG-B/);
 });
 
-// A healthy node gives both while it still admits a new graph.
-for (const [what, answer] of [['is empty', rows()], ['finds read authority still unavailable', settling]]) {
+// A healthy node can give each of these: while it still admits a new graph, or
+// while its store is under load.
+for (const [what, answer] of [['is empty', rows()], ...RETRYABLE.map(([why, last]) => [`ends with ${why}`, last])]) {
   test(`a member's read of a graph it may see stays a warning when it ${what}`, async t => {
     const lu7 = await runSuite(t, 'lu7', { answers: readAnswers(MEMBER, 'lu7-public', answer) });
     assertPassed(lu7); assert.match(lu7.stderr, /WARN: expected ≥1 query bindings/);
