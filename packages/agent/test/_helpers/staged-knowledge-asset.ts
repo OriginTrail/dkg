@@ -21,17 +21,25 @@ export interface StagedKnowledgeAssetTriple {
 export function knowledgeAssetSharedMemoryGraph(
   contextGraphId: string,
   scope: StagedKnowledgeAssetScope,
+  subGraphName?: string,
 ): string {
-  return knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, scope);
+  return knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, scope, subGraphName);
 }
 
 /** The KA's own Verified Memory graph: where a promotion of this KA must land. */
 export function knowledgeAssetVerifiedMemoryGraph(
   contextGraphId: string,
   scope: StagedKnowledgeAssetScope,
+  subGraphName?: string,
 ): string {
-  return knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, scope);
+  return knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, scope, subGraphName);
 }
+
+/** What a share seals beside the public triples. */
+export type StagedKnowledgeAssetSeal = Partial<Pick<
+  Parameters<typeof storeKnowledgeAssetOperationPublicQuads>[0],
+  'privateMerkleRoot' | 'privateTripleCount' | 'accessPolicy' | 'allowedPeers'
+>>;
 
 /**
  * Stage one KA's shared-memory copy the way a node holds it: the content in
@@ -45,10 +53,14 @@ export async function stageKnowledgeAssetInSharedMemory(input: {
   triples: readonly StagedKnowledgeAssetTriple[];
   shareOperationId: string;
   publisherPeerId?: string;
-}): Promise<void> {
-  const { store, contextGraphId, scope, shareOperationId } = input;
-  const graph = knowledgeAssetSharedMemoryGraph(contextGraphId, scope);
-  const quads = input.triples.map((triple) => ({ ...triple, graph }));
+  subGraphName?: string;
+} & StagedKnowledgeAssetSeal): Promise<void> {
+  const {
+    store, contextGraphId, scope, triples, shareOperationId,
+    publisherPeerId = '12D3KooWStagedPublisher', subGraphName, ...seal
+  } = input;
+  const graph = knowledgeAssetSharedMemoryGraph(contextGraphId, scope, subGraphName);
+  const quads = triples.map((triple) => ({ ...triple, graph }));
   const graphManager = new GraphManager(store);
   await store.insert(quads);
   await storeKnowledgeAssetOperationPublicQuads({
@@ -60,7 +72,9 @@ export async function stageKnowledgeAssetInSharedMemory(input: {
     assertionVersion: scope.assertionVersion,
     quads,
     privateTripleCount: 0,
-    publisherPeerId: input.publisherPeerId ?? '12D3KooWStagedPublisher',
+    ...seal,
+    publisherPeerId,
+    subGraphName,
   });
   await storeKnowledgeAssetWorkspaceHead({
     store,
@@ -69,6 +83,7 @@ export async function stageKnowledgeAssetInSharedMemory(input: {
     shareOperationId,
     kaUal: scope.ual,
     assertionVersion: scope.assertionVersion,
+    subGraphName,
   });
 }
 

@@ -25,6 +25,8 @@ export type PendingAttachJob = {
   job: Promise<void>;
   controller: AbortController;
   cancelled: boolean;
+  /** Gives way: an ordinary job scheduled for the same integration replaces it instead of joining it. */
+  yields: boolean;
 };
 
 const pendingAttachJobs = new Map<string, PendingAttachJob>();
@@ -33,9 +35,11 @@ const pendingAttachJobs = new Map<string, PendingAttachJob>();
  * Schedule (or join) a per-integration UI attach job. If a job for
  * `integrationId` is already pending, the existing job is returned and
  * `task` is NOT invoked — the second caller observes the in-flight
- * promise. If no job is pending, a new `AbortController` + `PendingAttachJob`
- * is created, `task(job)` is invoked, and the entry is auto-cleared
- * from the registry when the task settles (success or failure).
+ * promise. The exception is a pending job scheduled with `yields`: an
+ * ordinary one cancels it and takes its place. If no job is pending, a new
+ * `AbortController` + `PendingAttachJob` is created, `task(job)` is invoked,
+ * and the entry is auto-cleared from the registry when the task settles
+ * (success or failure).
  *
  * `onAttachScheduled` lets the daemon route emit a notice + transition
  * the integration record to `'connecting'` synchronously while the
@@ -45,7 +49,9 @@ export function scheduleAttachJob(
   integrationId: string,
   task: (job: PendingAttachJob) => Promise<void>,
   onAttachScheduled?: (id: string, job: Promise<void>) => void,
+  { yields = false }: { yields?: boolean } = {},
 ): { started: boolean; job: Promise<void>; controller: AbortController } {
+  if (!yields && pendingAttachJobs.get(integrationId)?.yields) cancelPending(integrationId);
   const existing = pendingAttachJobs.get(integrationId);
   if (existing) {
     onAttachScheduled?.(integrationId, existing.job);
@@ -56,6 +62,7 @@ export function scheduleAttachJob(
   const jobState: PendingAttachJob = {
     controller,
     cancelled: false,
+    yields,
     job: Promise.resolve().then(() => task(jobState)).finally(() => {
       const current = pendingAttachJobs.get(integrationId);
       if (current === jobState) {
@@ -81,6 +88,11 @@ export function cancelPending(integrationId: string): void {
   job.cancelled = true;
   job.controller.abort();
   pendingAttachJobs.delete(integrationId);
+}
+
+/** `true` while an attach job for `integrationId` is running. */
+export function isPending(integrationId: string): boolean {
+  return pendingAttachJobs.has(integrationId);
 }
 
 /**

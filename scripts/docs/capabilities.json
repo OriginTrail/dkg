@@ -129,6 +129,20 @@
     ]
   },
   {
+    "name": "Graph Computer (developer preview)",
+    "page": "docs/build/graph-computer.md",
+    "availability": "released baseline",
+    "baseline": "10.2.1",
+    "owner": "DKG maintainers",
+    "reviewedOn": "2026-12-18",
+    "validation": "Released-package dashboard run passed on a local node: save, approve, run, and a retry that returned the saved receipt",
+    "sources": [
+      "packages/graph-computer/README.md",
+      "packages/node-ui/src/ui/components/Programs/ProgramEditor.tsx",
+      "packages/semantic-runtime/src/runtime-support.ts"
+    ]
+  },
+  {
     "name": "Neuro-symbolic reasoning and GNNs",
     "page": "docs/how-dkg-works/roadmap-and-convergence.md",
     "availability": "proposal",

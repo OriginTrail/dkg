@@ -3,16 +3,19 @@ import { EPCIS_NAMESPACES, EPCIS_STANDARD_EVENT_TYPES, EPCIS_TYPE_PREFIX, epcisP
 
 interface EventDiscoveryContext {
   metaGraph: string;
-  source: 'public' | 'anchored-private';
+  /** The earlier public graph, which names the private events of its time. */
+  publicGraph: string;
   partition: 'swm' | 'finalized';
 }
 
 /**
  * Discover unfiltered events inside their data GRAPH. Declaration takes
- * precedence over legacy class/shape evidence. Only anchored private SWM
- * may use timing evidence in place of document or publication membership.
+ * precedence over legacy class/shape evidence. In shared memory, an event that the
+ * public graph names as private may use timing evidence in place of document or
+ * publication membership: private payloads are readable there before they have a
+ * publication record.
  */
-export function buildEpcisEventDiscoveryPattern({ metaGraph, source, partition }: EventDiscoveryContext): string {
+export function buildEpcisEventDiscoveryPattern({ metaGraph, publicGraph, partition }: EventDiscoveryContext): string {
   const standardTypes = standardEpcisEventIris().map(sparqlIri).join(', ');
   const properties = (field: string) => epcisPropertyIris(field).map(sparqlIri).join(' ');
   const rootEvidence = [
@@ -20,9 +23,10 @@ export function buildEpcisEventDiscoveryPattern({ metaGraph, source, partition }
       ?_eventList ?_eventListPred ?event . }`,
     `EXISTS { GRAPH ${sparqlIri(metaGraph)} { ?_rootPublication dkg:rootEntity ?event . } }`,
   ];
-  if (source === 'anchored-private' && partition === 'swm') {
-    rootEvidence.push(`EXISTS { VALUES ?_privateEventEvidencePred { ${properties('eventTime')} }
-      ?event ?_privateEventEvidencePred ?_privateEventEvidence . }`);
+  if (partition === 'swm') {
+    rootEvidence.push(`(EXISTS { GRAPH ${sparqlIri(publicGraph)} { ?event <http://dkg.io/ontology/privateDataAnchor> "true" . } }
+      && EXISTS { VALUES ?_privateEventEvidencePred { ${properties('eventTime')} }
+      ?event ?_privateEventEvidencePred ?_privateEventEvidence . })`);
   }
   // Membership identifies the event subject, not its discriminator. Prefer
   // a standard class; legacy GS1 extension classes need both timing fields.
@@ -35,7 +39,8 @@ export function buildEpcisEventDiscoveryPattern({ metaGraph, source, partition }
   const noStandardType = `NOT EXISTS { ?event a ?_standardEventType .
       FILTER(?_standardEventType IN (${standardTypes})) }`;
   const legacyType = `(${standardType} || ((${gs1Type}) && ${timingEvidence} && ${noStandardType}))`;
-  return `FILTER(BOUND(?_declaredEventType) || (${legacyType} && (${rootEvidence.join(' || ')})))`;
+  // IF, not ||: Oxigraph evaluates the sides of || in an order of its own.
+  return `FILTER(IF(BOUND(?_declaredEventType), true, ${legacyType} && (${rootEvidence.join(' || ')})))`;
 }
 
 /**

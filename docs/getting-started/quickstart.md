@@ -12,7 +12,7 @@ Start with a contribution your agent can inspect and use: a small project fact w
 
 The tutorial uses public sample data and covers private drafts and optional sharing. Publishing a Knowledge Asset on-chain is a separate continuation. Commands use a POSIX shell; Windows users can follow them in WSL2.
 
-Prerequisites: Node.js 22.24.0+, 24.24.0+ or 26.15.0+, npm 10+, and a supported agent runtime if you want the conversational step. DKG starts on Node.js 22.13+ (or 23.4+), but older releases miss the [2026-12-09 Node.js security fixes](https://nodejs.org/en/blog/vulnerability/december-2026-security-releases), and `dkg start` and `dkg doctor` warn about them. The command surface below is based on DKG 10.0.23. Check [feature availability](../references/availability.md) before using newer features.
+You need npm 10 or later, a [supported Node.js release](../use-dkg/updates-and-rollback.md#nodejs-security-releases), and for step 4 an agent with memory tools. [Feature availability](../references/availability.md) says which releases were tested.
 
 ## 1. Install and choose your connection
 
@@ -33,11 +33,11 @@ dkg status
 
 The wizard asks for node and storage settings. Allow storage provisioning to finish. Open `http://127.0.0.1:9200/ui` (or the configured port). Success means the daemon and store are healthy, not just that the web page loads. If you already run a node, use that node's home, port, and network; do not reinitialize it to follow this tutorial. [Troubleshooting](../use-dkg/troubleshooting.md).
 
-WM work needs no funded wallet. Adapter setup defaults to mainnet unless a network is selected on a fresh node; the integration pages explicitly use testnet. Model/provider charges are separate from DKG publication fees.
+Private drafts need no on-chain funds. On testnet, `dkg init` asks the faucet for test tokens for your new wallets. The MCP, Hermes and OpenClaw setup commands do the same unless you add `--no-fund`. Always name the network for a new node: without `--network`, those setup commands choose `mainnet-gnosis`. See [Funding](../use-dkg/funding.md) before any on-chain step.
 
 ## 2. Create a project
 
-Use a fresh, unfunded testnet node for this sample. On a chain-enabled node, graph creation can attempt on-chain graph registration as a best-effort side effect when funds and prerequisites are available. That graph-metadata operation is separate from publishing the Knowledge Assets below. See [Context Graphs](../how-dkg-works/context-graphs.md) before using an already funded node.
+A project is a [Context Graph](../how-dkg-works/context-graphs.md). This command creates one on your node and sends no transaction. You don't need to register it on chain for this tutorial.
 
 ```bash
 dkg context-graph create atlas-demo

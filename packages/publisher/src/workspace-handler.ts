@@ -53,6 +53,7 @@ import { legacyApplyDeclineReason, type LegacyApplyDecision } from './legacy-app
 import { AGENT_ENVELOPE_INVALID, admitAgentSigner, retryAgentEnvelopeWithRefreshedGate } from './swm-write-gate-refresh.js';
 import type { AdmissionMetadata, AgentEnvelopeVerdict, SwmAgentGateRefreshOracle } from './swm-write-gate-refresh.js';
 import { computeFlatKCRootV10 } from './merkle.js';
+import { isOwnerTieOfferRequest } from './owner-tie-offer-request.js';
 import { SharedMemoryAuthorSealKeeper } from './shared-memory-author-seal.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import { storageAckOwedCopiesByScopeQuery } from './storage-ack-ledger.js';
@@ -1316,7 +1317,11 @@ export class SharedMemoryHandler {
               return `${error.code}: ${error.message}`;
             })()
           : `UNSUPPORTED_KA_CONTENT_SCOPE_VERSION: ${wireScopeVersion}`;
-        this.log.warn(ctx, `SWM write rejected: ${reason}`);
+        if (isOwnerTieOfferRequest(request)) {
+          this.log.debug(ctx, `SWM write skipped: an owner tie offer for context graph "${contextGraphId}" carries no content to apply`);
+        } else {
+          this.log.warn(ctx, `SWM write rejected: ${reason}`);
+        }
         return rejectOutcome(reason, false);
       }
       if ((manifest?.length ?? 0) !== 0) {

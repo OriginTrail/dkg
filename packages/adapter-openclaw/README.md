@@ -29,6 +29,18 @@ npm install -g @origintrail-official/dkg
 dkg openclaw setup
 ```
 
+If the second command says `command not found: dkg`, npm's folder for global commands isn't on the `PATH` of that shell. This also happens when an agent runs the command for you. Use the full path:
+
+```bash
+"$(npm prefix -g)/bin/dkg" openclaw setup
+```
+
+In PowerShell on Windows:
+
+```powershell
+& "$(npm prefix -g)\dkg.cmd" openclaw setup
+```
+
 The setup flow is non-interactive and idempotent. It writes `~/.dkg/config.json`, merges the adapter into `~/.openclaw/openclaw.json` (including the adapter's runtime config under `plugins.entries.adapter-openclaw.config`), writes the adapter's workspace scratch state under `<workspace>/.dkg-adapter`, starts the daemon if requested, and verifies the node.
 
 The node UI's right-panel "Connect OpenClaw" button runs this same setup flow in-process — clicking it from a fresh install is equivalent to running `dkg openclaw setup` on the command line (issue #198).
@@ -49,7 +61,7 @@ openclaw gateway restart
 | `--no-verify` | off | Skip the post-setup verification pass. |
 | `--dry-run` | off | Preview the setup actions without writing anything. |
 
-Faucet funding only runs on testnet (mainnet networks have no faucet) and is best-effort: a failed call logs a manual `curl` block and setup continues. See the main repo's [Funding](../../README.md#funding) section and [`TESTNET_FAUCET.md`](../../docs/archive/internal/setup/TESTNET_FAUCET.md) for request/response semantics, rate limits, and error codes.
+Only testnet has a faucet. If funding fails, setup prints a `curl` command you can run manually and continues. See the [funding guide](https://github.com/OriginTrail/dkg/blob/main/docs/use-dkg/funding.md) and [`TESTNET_FAUCET.md`](https://github.com/OriginTrail/dkg/blob/main/docs/archive/internal/setup/TESTNET_FAUCET.md) for request/response semantics, rate limits, and error codes.
 
 ## Verification
 

@@ -35,6 +35,14 @@ describe('classifyChainRpcTransportStatus (W2 shared transport-status helper)', 
     expect(r?.body).toMatchObject({ code: 'RPC_RECEIPT_LOOKUP_FAILED', txHash: '0xabc' });
   });
 
+  it('maps RPC_ENDPOINT_MAJORITY_UNAVAILABLE -> 503 (+code)', () => {
+    expect(classifyChainRpcTransportStatus(new ChainRpcTransportError(
+      'RPC_ENDPOINT_MAJORITY_UNAVAILABLE', '1 of 3 backends responded, need 2', { rpcUrls: ['https://rpc.example/v2/KEY'] },
+    ))).toEqual({
+      status: 503, body: { error: '1 of 3 backends responded, need 2', code: 'RPC_ENDPOINT_MAJORITY_UNAVAILABLE' },
+    });
+  });
+
   it('maps local RPC governor saturation to retryable 503/indeterminate', () => {
     expect(classifyChainRpcTransportStatus({
       code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL',

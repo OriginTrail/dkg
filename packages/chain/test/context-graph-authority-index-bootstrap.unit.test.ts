@@ -139,6 +139,30 @@ describe('trusted core authority index bootstrap', () => {
     await expect(restarted.resolve(input())).resolves.toMatchObject({ participantAgents: [OWNER], rosterVersion: 2 });
   });
 
+  it('reads 9,000 missing blocks itself, without a core, when the limit is 10,000', async () => {
+    const store = new ScopedStore();
+    const key = `${SCOPE}:trusted-bootstrap:trusted-core-A`;
+    store.records.set(key, { token: 1, value: checkpoint(HEAD - 9_000) });
+    const fetchSnapshot = vi.fn(async () => { throw new Error('trusted cores unavailable'); });
+    const removed = {
+      name: 'AgentParticipantRemoved' as const, contextGraphId: 9n,
+      blockNumber: HEAD - 4_000, blockHash: hash(HEAD - 4_000), index: 0, agent: OWNER,
+    };
+    const readPage = vi.fn(async (from: number, to: number) => (
+      from <= removed.blockNumber && removed.blockNumber <= to ? [removed] : []
+    ));
+
+    const state = await new ContextGraphAuthorityIndex(store, bootstrap({ maxTailBlocks: 10_000, fetchSnapshot }))
+      .resolve({ ...input(), readPage });
+
+    expect(state).toMatchObject({ owner: OWNER, participantAgents: [], rosterVersion: 1 });
+    expect(fetchSnapshot).not.toHaveBeenCalled();
+    expect(readPage.mock.calls.map(([from, to]) => [from - HEAD, to - HEAD])).toEqual([
+      [-8_999, -7_000], [-6_999, -5_000], [-4_999, -3_000], [-2_999, -1_000], [-999, -50], [-49, 0],
+    ]);
+    expect(store.records.get(key)?.value).toMatchObject({ cursor: { throughBlockNumber: HEAD - 50 } });
+  });
+
   it('reseeds an old local checkpoint without reading its historical gap', async () => {
     const store = new ScopedStore();
     store.records.set(`${SCOPE}:trusted-bootstrap:trusted-core-A`, { token: 8, value: checkpoint(20) });

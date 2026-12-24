@@ -12,6 +12,7 @@ import {
   type CursorPersistence,
   type LaneCursorStore,
 } from './chain-event-lane-cursor-store.js';
+import { ChainEventLaneCatchUp } from './chain-event-lane-catch-up.js';
 import {
   ChainEventLaneScanFailures,
   STORE_BUSY_SCANS_BEFORE_ERROR,
@@ -28,6 +29,7 @@ export type ChainEventPollerLane =
   | 'profileEvents';
 
 interface ChainEventPollerLaneState {
+  readonly catchUp: ChainEventLaneCatchUp;
   cursor: ChainEventCursorSnapshot;
   nextRunAtMs?: number;
   failureBackoffMs?: number;
@@ -35,6 +37,11 @@ interface ChainEventPollerLaneState {
 
 const FAILURE_BACKOFF_INITIAL_MS = 60_000;
 const FAILURE_BACKOFF_MAX_MS = 5 * 60_000;
+/**
+ * Page of a leased lane. The local log serves it without a request, but all its
+ * events run in one turn of the event loop, and a page can hold thousands.
+ */
+const LEASED_PAGE_BLOCKS = 2_000;
 
 interface ChainEventPollerLaneSchedule {
   name: ChainEventPollerLane;
@@ -134,18 +141,19 @@ export class ChainEventLaneRunner {
     return this.scanFailures.storeBusyScans(lane);
   }
 
-  async poll(signal?: AbortSignal): Promise<void> {
+  /** Reads one page per due lane. True while one of them has more to read at once. */
+  async poll(signal?: AbortSignal): Promise<boolean> {
     signal?.throwIfAborted();
     const ctx = createOperationContext('publish');
     const activeLanes = this.activeLaneSpecs();
-    if (activeLanes.length === 0) return;
+    if (activeLanes.length === 0) return false;
 
     await this.restoreLaneCursors(activeLanes, ctx);
     signal?.throwIfAborted();
 
     const now = this.clock();
     const dueLanes = activeLanes.filter((lane) => this.laneDue(lane, now));
-    if (dueLanes.length === 0) return;
+    if (dueLanes.length === 0) return false;
 
     let liveHeadRead: Promise<number | undefined> | undefined;
     const readLiveHead = (): Promise<number | undefined> => {
@@ -182,6 +190,10 @@ export class ChainEventLaneRunner {
     const currentResults = await this.revalidateScanResults(scanResults, now, ctx, signal);
     await this.persistAggregateScanResults(currentResults, activeLanes, now, ctx, signal);
     for (const result of currentResults) await this.reportCaughtUp(result, now, ctx, signal);
+    // Without a chain head there is no telling whether a lane is behind, so it
+    // keeps to its cadence. A failed lane waits out its backoff either way.
+    return this.chain.getBlockNumber !== undefined
+      && dueLanes.some((lane) => lane.state.nextRunAtMs === undefined);
   }
 
   private async reportCaughtUp(result: ChainEventPollerLaneScanResult, now: number, ctx: OperationContext, signal?: AbortSignal): Promise<void> {
@@ -260,7 +272,7 @@ export class ChainEventLaneRunner {
   private stateFor(lane: ChainEventPollerLane): ChainEventPollerLaneState {
     let state = this.laneState.get(lane);
     if (!state) {
-      state = { cursor: new ChainEventCursorSnapshot() };
+      state = { cursor: new ChainEventCursorSnapshot(), catchUp: new ChainEventLaneCatchUp() };
       this.laneState.set(lane, state);
     }
     return state;
@@ -443,9 +455,10 @@ export class ChainEventLaneRunner {
     const fromBlock = justSeeded || (head !== undefined && head < state.cursor.lastBlock)
       ? state.cursor.lastBlock + 1
       : Math.max(1, state.cursor.lastBlock + 1 - lookback);
+    const pageBlocks = lease === undefined ? this.maxRange : Math.min(this.maxRange, LEASED_PAGE_BLOCKS);
     const upperBound = head != null
-      ? Math.min(fromBlock + this.maxRange - 1, head)
-      : fromBlock + this.maxRange - 1;
+      ? Math.min(fromBlock + pageBlocks - 1, head)
+      : fromBlock + pageBlocks - 1;
 
     if (fromBlock > upperBound) {
       this.applyLaneSchedule(lane, { kind: 'noWork', now });
@@ -515,6 +528,15 @@ export class ChainEventLaneRunner {
       advanced = true;
       this.scanFailures.succeeded(lane.spec.name);
       this.applyLaneSchedule(lane, { kind: 'success', now, caughtUp });
+      // A leased lane reads what the local log gained since its last turn, so
+      // only at the end of its lease does its position tell its speed.
+      if (lease === undefined || caughtUp) {
+        const blocksBehind = lease === undefined
+          ? (head ?? upperBound) - state.cursor.lastBlock
+          : lease.blocksBehindHead ?? 0;
+        const news = state.catchUp.afterPage(blocksBehind, this.clock());
+        if (news !== undefined) this.log.info(ctx, `Poll lane ${lane.spec.name} ${news}`);
+      }
     } catch (err) {
       if (signal?.aborted) signal.throwIfAborted();
       if (leaseExpired) {

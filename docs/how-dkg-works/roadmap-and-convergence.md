@@ -47,6 +47,8 @@ The public [NeuroSymbolic Marketplace RFC](https://github.com/OriginTrail/OT-RFC
 
 The first part has shipped. Since 10.1.0, a node can buy and sell model inference on testnet (Base Sepolia). The marketplace contracts are now deployed on Base and Gnosis mainnet too. It's off until you turn it on: see [Paying for Marketplace Services](../use-dkg/marketplace-buying.md#availability-by-network). The RFC's wider set of query, reasoning, and graph-ML services remains a development direction.
 
+The [Graph Computer developer preview](../build/graph-computer.md) is a separate feature: a node runs Programs that you approve.
+
 ## What you can build with now
 
 The builder journey covers WM/SWM workflows, explicit VM publication, Context Graphs, MCP/framework connections, Google OKF, and local-model integration. Connection capabilities differ: Prime Agent currently supplies chat transport without advertised primary-memory integration.

@@ -17,7 +17,8 @@ interface ChainFixtureOptions {
     eventTypes: readonly string[],
   ) => EventScanHorizonLease | undefined | Promise<EventScanHorizonLease | undefined>);
   events?: readonly ChainEvent[];
-  onListen?: (filter: EventFilter) => void;
+  /** Runs before a page is served; the page waits for a promise it returns. */
+  onListen?: (filter: EventFilter) => void | Promise<void>;
   onHead?: () => void;
 }
 
@@ -41,7 +42,7 @@ export function makeChain({ head, eventScanLease, events = [], onListen, onHead 
     }),
     listenForEvents: async function* (f: EventFilter): AsyncIterable<ChainEvent> {
       filters.push(f);
-      onListen?.(f);
+      await onListen?.(f);
       const fromBlock = f.fromBlock ?? 0;
       const toBlock = f.toBlock ?? Number.MAX_SAFE_INTEGER;
       for (const evt of events) {

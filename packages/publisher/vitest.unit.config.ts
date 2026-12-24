@@ -191,6 +191,7 @@ export default defineConfig({
       'test/finalized-snapshot-collector.test.ts',
       'test/workspace-snapshot-write-scope.test.ts',
       'test/published-snapshot-cleanup.test.ts',
+      'test/confirmed-publish-cleanup.test.ts',
       'test/workspace-snapshot-validation.test.ts',
       'test/workspace-snapshot-content.test.ts',
       'test/workspace-head-cardinality.test.ts',

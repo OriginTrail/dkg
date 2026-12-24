@@ -52,8 +52,22 @@ export type RpcRequestAdmissionPriority = 'authority';
 interface RpcAttemptProgress {
   waitingForAdmission: number;
   inFlight: number;
+  /** Time spent only waiting for admission, up to `changedAt`. */
+  localWaitMs: number;
+  changedAt: number;
   readonly timeoutSignal: AbortSignal;
   readonly enclosing?: RpcAttemptProgress;
+}
+
+/** Requests are queued locally and no endpoint has one: whatever time passes now is this node's own. */
+function onlyWaitsForAdmission(attempt: RpcAttemptProgress): boolean {
+  return attempt.inFlight === 0 && attempt.waitingForAdmission > 0;
+}
+
+function settleLocalWait(attempt: RpcAttemptProgress): void {
+  const now = performance.now();
+  if (onlyWaitsForAdmission(attempt)) attempt.localWaitMs += now - attempt.changedAt;
+  attempt.changedAt = now;
 }
 
 function noteAttemptProgress(
@@ -61,8 +75,17 @@ function noteAttemptProgress(
   update: (attempt: RpcAttemptProgress) => void,
 ): void {
   for (let attempt = progress; attempt !== undefined; attempt = attempt.enclosing) {
+    settleLocalWait(attempt);
     update(attempt);
   }
+}
+
+/** How one {@link withRpcRequestTimeout} window ended. */
+export interface RpcRequestWindow {
+  /** Its own deadline ended it, not a nested or enclosing deadline and not the caller. */
+  readonly expired: boolean;
+  /** How long its requests only waited for local admission, with none at an endpoint. */
+  readonly localWaitMs: number;
 }
 
 /** A response deadline starts after admission and includes the complete body. */
@@ -199,11 +222,16 @@ export function isRpcRequestTimeout(error: unknown): boolean {
  * governor admission, with no endpoint request still in flight, says nothing about the endpoint:
  * it rejects with the local-capacity code instead of a timeout, so failover
  * neither blames this endpoint nor queues again behind the same governor.
+ *
+ * A request admitted shortly before the deadline does time out at the endpoint.
+ * `onEnd` reports the local wait, so the caller can tell whether that endpoint
+ * had a fair chance to answer.
  */
 export async function withRpcRequestTimeout<T>(
   timeoutMs: number,
   label: string,
   fn: () => Promise<T>,
+  onEnd?: (window: RpcRequestWindow) => void,
 ): Promise<T> {
   const timeoutController = new AbortController();
   const parentSignal = activeRpcRequestAbortSignal();
@@ -215,6 +243,8 @@ export async function withRpcRequestTimeout<T>(
   const progress: RpcAttemptProgress = {
     waitingForAdmission: 0,
     inFlight: 0,
+    localWaitMs: 0,
+    changedAt: performance.now(),
     timeoutSignal: timeoutController.signal,
     ...(enclosing === undefined ? {} : { enclosing }),
   };
@@ -223,11 +253,7 @@ export async function withRpcRequestTimeout<T>(
   let onAbort: (() => void) | undefined;
   const aborted = new Promise<never>((_resolve, reject) => {
     onAbort = () => {
-      if (
-        timeoutController.signal.aborted
-        && progress.inFlight === 0
-        && progress.waitingForAdmission > 0
-      ) {
+      if (timeoutController.signal.aborted && onlyWaitsForAdmission(progress)) {
         reject(createRpcAdmissionTimeoutError(
           `${label} exhausted its ${timeoutMs}ms deadline waiting for local RPC admission with no endpoint request in flight`,
           { cause: timeoutError },
@@ -252,6 +278,8 @@ export async function withRpcRequestTimeout<T>(
   } finally {
     clearTimeout(timer);
     if (onAbort) signal.removeEventListener('abort', onAbort);
+    settleLocalWait(progress);
+    onEnd?.({ expired: timeoutController.signal.aborted, localWaitMs: progress.localWaitMs });
   }
 }
 

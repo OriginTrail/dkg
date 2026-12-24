@@ -25,6 +25,8 @@ import type { RegisteredContextGraphAuthority } from './registered-context-graph
 import { resolveSwmMemberRecoveryAuthorityDecision, resolveSwmRegisteredAuthorityDecision, resolveSwmTransportAuthorityDecision, type SwmRegisteredAuthorityReadOptions, type SwmTransportAuthority } from './internal/context-graph-authority/swm-transport-authority.js';
 import { noRosterFrom } from './internal/context-graph-authority/unanswered-authority-read.js';
 import { FANOUT_RESPONSE_REJECTED, FANOUT_RESPONSE_RETRYABLE } from './swm/substrate-fanout.js';
+import { ownerTieOfferGraph } from './swm/owner-tie-offer.js';
+import { coreHostedOwnerPeerTie } from './core-hosted-definition.js';
 import { refuseUnlistedWorkspaceSigner } from './internal/context-graph-authority/approved-member-metadata-pending.js';
 import { SyncTargetSupersededError } from './sync/error-tags.js';
 import { resolveAssetUalFromKaIdentity } from './ka-identity.js';
@@ -2789,6 +2791,18 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     }
     // Permanent rejection: signal via the 1-byte sentinel so the
     // sender records `rejected` (not `delivered`) and stops here.
+    // An owner tie offer ends here too, by design: its tie was read before
+    // this handler ran, and it carries no share to drop. Only the log line
+    // differs; the answer is the same.
+    const offeredGraph = ownerTieOfferGraph(data, fromPeerId, Date.now());
+    if (offeredGraph !== null) {
+      const tied = coreHostedOwnerPeerTie(this, offeredGraph) === fromPeerId;
+      this.log.debug(
+        createOperationContext('share'),
+        `SWM substrate receiver got an owner tie offer from ${fromPeerId} for context graph "${offeredGraph}": it carries no share to apply, and that node ${tied ? 'is' : 'is not'} tied to the graph`,
+      );
+      return FANOUT_RESPONSE_REJECTED;
+    }
     this.log.warn(
       createOperationContext('share'),
       `SWM substrate receiver dropping share from ${fromPeerId} (permanent rejection): ${outcome.reason}`,

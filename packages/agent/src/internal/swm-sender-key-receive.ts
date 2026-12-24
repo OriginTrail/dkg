@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-import { decryptSwmSenderKeyMessage, ratchetSwmSenderChainKey, uint64ForProto, logKaLifecycleEvent, SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT, type OperationContext, type SwmSenderKeyMessageMsg } from '@origintrail-official/dkg-core';
+import { decryptSwmSenderKeyMessage, ratchetSwmSenderChainKey, uint64ForProto, logKaLifecycleEvent, SWM_SENDER_KEY_MESSAGE_GAP_LIMIT, SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT, type OperationContext, type SwmSenderKeyMessageMsg } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from '../dkg-agent-base.js';
 import type { DKGAgent } from '../dkg-agent.js';
 import { swmReceiverStateKey } from '../dkg-agent-swm-state.js';
 import type { LocalSwmSenderKeyReceiveState } from '../dkg-agent-types.js';
+import { withoutSkippedMessage } from './swm-sender-key-skipped-runs.js';
 import { withKeyedLocks, type SharedMemoryApplyOutcome } from '@origintrail-official/dkg-publisher';
 
 const receiveLocks = new WeakMap<object, Map<string, Promise<void>>>();
@@ -91,8 +92,12 @@ export class SwmSenderKeyReceiveMethods extends DKGAgentBase {
         // refusals and throws retain it while every authenticated receive
         // advances the chain through the same bounded persistence boundary.
         const keys = state.skippedChainKeys;
-        if (outcome && (outcome.applied || !outcome.retryable)) keys.delete(messageIndex);
+        if (outcome && (outcome.applied || !outcome.retryable)) {
+          keys.delete(messageIndex);
+          state.skippedRuns &&= withoutSkippedMessage(state.skippedRuns, messageIndex, decrypted.nextChainKey);
+        }
         while (keys.size > SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT) keys.delete(Math.min(...keys.keys()));
+        state.skippedRuns = state.skippedRuns?.slice(-SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT);
         await this.saveSwmSenderKeyState({ key, previous: previous!, next: state });
       }
     });
@@ -104,35 +109,45 @@ async function decryptSwmSenderKeyCandidate(
   message: SwmSenderKeyMessageMsg, state: LocalSwmSenderKeyReceiveState, cacheLimit: number,
 ): Promise<Awaited<ReturnType<typeof decryptSwmSenderKeyMessage>>> {
   const messageIndex = uint64ForProto(message.messageIndex);
-  let chainKey = state.skippedChainKeys.get(messageIndex);
-  let usedSkippedKey = false;
-  if (chainKey) {
-    usedSkippedKey = true;
-  } else {
+  const savedKey = state.skippedChainKeys.get(messageIndex);
+  const skipped = savedKey
+    ? { from: messageIndex, chainKey: savedKey }
+    : state.skippedRuns?.find(({ from, until }) => from <= messageIndex && messageIndex < until);
+  if (!skipped) {
     if (messageIndex < state.nextMessageIndex) {
       const reason = `Sender Key replay rejected for index ${messageIndex}`;
       throw new Error(reason);
     }
     const gap = messageIndex - state.nextMessageIndex;
-    if (gap > cacheLimit) {
-      const reason = `Sender Key message gap ${gap} exceeds skipped-message cache limit`;
+    if (gap > SWM_SENDER_KEY_MESSAGE_GAP_LIMIT) {
+      const reason = `Sender Key message gap ${gap} exceeds the limit of ${SWM_SENDER_KEY_MESSAGE_GAP_LIMIT}`;
       throw new Error(reason);
-    }
-    chainKey = state.chainKey;
-    for (let index = state.nextMessageIndex; index < messageIndex; index++) {
-      state.skippedChainKeys.set(index, chainKey);
-      chainKey = ratchetSwmSenderChainKey(chainKey);
     }
   }
 
+  const start = skipped ?? { from: state.nextMessageIndex, chainKey: state.chainKey };
+  let chainKey = start.chainKey;
   const decrypted = await decryptSwmSenderKeyMessage({
-    chainKey, message, senderSigningPublicKey: state.senderSigningPublicKey,
+    message,
+    senderSigningPublicKey: state.senderSigningPublicKey,
+    // Runs only for a message that the epoch's sender signed.
+    chainKey: () => {
+      for (let index = start.from; index < messageIndex; index++) {
+        if (!skipped && messageIndex - index <= cacheLimit) state.skippedChainKeys.set(index, chainKey);
+        chainKey = ratchetSwmSenderChainKey(chainKey);
+      }
+      return chainKey;
+    },
   });
 
-  if (!usedSkippedKey) {
+  if (!skipped) {
+    if (messageIndex - start.from > cacheLimit) {
+      state.skippedRuns = [...state.skippedRuns ?? [], { ...start, until: messageIndex }];
+    }
     state.chainKey = decrypted.nextChainKey;
     state.nextMessageIndex = messageIndex + 1;
   }
+  // Kept until the message is used up, also one out of a run: its retry may follow a restart.
   state.skippedChainKeys.set(messageIndex, chainKey);
   return decrypted;
 }
