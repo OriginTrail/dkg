@@ -4141,9 +4141,9 @@ export class DKGPublisher implements Publisher {
       // label graphs, so every prover tick reports `kc-not-synced` and no proof
       // ever lands. Best-effort — the KC is already on-chain, so a promote error
       // must NOT fail the publish (the layer-3 heal backstop is the fallback).
-      // Skipped for sub-graph publishes (RS samples root CGs; sub-graph KCs use a
-      // different layout); remap is not applicable on this one-shot path.
-      if (!options.subGraphName) {
+      // Skipped for sub-graph publishes (different layout) and for graph-scoped KAs:
+      // proofs and queries read those in their own graph, a copy only stores them twice.
+      if (!graphPublish && !options.subGraphName) {
         try {
           await this.promoteConfirmedKCToScopedGraph(
             contextGraphId,
