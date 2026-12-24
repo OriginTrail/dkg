@@ -129,7 +129,12 @@ const withoutNonces = async (): Promise<SettlementView> => ({ ...(await blockNow
 const refused = (left: string) => ({ status: 402, body: { error: { code: 'soft_ceiling' }, serviceId: SERVICE, left, fork: { topUp: true } } });
 const busy = { status: 503, headers: { 'Retry-After': '5' }, body: { error: { code: 'gateway_busy' }, serviceId: SERVICE } };
 
-it.each(['by hash', 'by number'] as const)('sends nothing once a budget read %s shows a fork, though the seller is to quote anew by then', async (way) => {
+it.each([
+  ['by hash', 'alone'], ['by number', 'alone'], ['by hash', 'beside one it could wait for'], ['by number', 'beside one it could wait for'],
+] as const)('sends nothing once a budget read %s shows a fork, though the seller is to quote anew by then: %s', async (way, where) => {
+  const other = where === 'alone' ? undefined : await running();
+  const [lines, reserved] = [await fixture.ledgerLines('call'), fixture.keys.reservedOf(fixture.caller.key.keyId)];
+  expect(reserved).toBe(other ? 620n : 0n);
   next = [async () => {
     fixture.router.requote(fixture.seller.gate.identityId);
     throw new SettlementForked('two blocks');
@@ -139,10 +144,12 @@ it.each(['by hash', 'by number'] as const)('sends nothing once a budget read %s 
     return (next.shift() ?? blockNow)();
   });
   expect(await call()).toMatchObject(busy);
-  // With another route it would have been let in by the next read, which shows no fork.
+  // With another route, or once the other ended, it would have been let in by the next read, which shows no fork.
   expect(reads).toBe(1);
-  expect(await fixture.ledgerLines('call')).toEqual([]);
-  expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(0n);
+  expect(await fixture.ledgerLines('call')).toEqual(lines);
+  expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(reserved);
+  other?.end();
+  expect((await other?.answer)?.status).toBe(other && 200);
   await served(CHAT);
 });
 
