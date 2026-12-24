@@ -15,13 +15,16 @@
  */
 
 import { createRpcTimeoutError, type CanonicalFinalizationReceipt, type OnChainPublishResult } from '@origintrail-official/dkg-chain';
-import { createOperationContext } from '@origintrail-official/dkg-core';
-import type {
-  AsyncKnowledgeAssetVmPublishRecoveryInput, KnowledgeAssetVmPublishRequest, PhaseCallback,
+import { assertionLifecycleUri, contextGraphMetaUri, createOperationContext } from '@origintrail-official/dkg-core';
+import {
+  VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, withKeyedLocks,
+  type AsyncKnowledgeAssetVmPublishRecoveryInput, type KnowledgeAssetVmPublishRequest, type PhaseCallback,
 } from '@origintrail-official/dkg-publisher';
 import { deleteByPatternWithoutCount } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
+import { setTimeout as delay } from 'node:timers/promises';
 import { ConfirmedCatalogObligationErrorV1 } from './confirmed-catalog-obligation-error.js';
+import { resolveConfirmedGraphScopedVm } from './confirmed-graph-scoped-vm-resolver.js';
 import type { DKGAgent } from './dkg-agent.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 
@@ -31,6 +34,17 @@ const UAL = `${GRAPH}:ual`;
 const RECORD = `${GRAPH}:record`;
 /** A transaction that no endpoint knows for this long was dropped. */
 const FORGET_UNKNOWN_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
+/** A pending transaction holds back a repeat for this long; after that a second one costs gas at most. */
+const HOLD_BACK_PENDING_MS = 15 * 60 * 1000;
+/** An endpoint can lag: "not found" says nothing about a transaction this young. */
+const HOLD_BACK_NOT_FOUND_MS = 2 * 60 * 1000;
+/** The send waits this long for the record, then goes on. */
+const KEEP_WAIT_MS = 5_000;
+const KEEP_RETRY_DELAY_MS = 1_000;
+/** The timer asks about this many transactions per turn, and about old ones only every tenth turn. */
+const MAX_SETTLED_PER_TURN = 20;
+const OLD_AFTER_MS = 60 * 60 * 1000;
+const OLD_EVERY_TURNS = 10;
 const SIGNED_TRANSACTION_PHASE = /^chain:tx(?:signed|replaced):tx-(0x[0-9a-fA-F]+)$/;
 
 interface UnconfirmedPublish {
@@ -41,18 +55,30 @@ interface UnconfirmedPublish {
 
 type Settlement =
   | { readonly state: 'recorded'; readonly publish: OnChainPublishResult }
-  | { readonly state: 'pending' | 'gone' };
+  | { readonly state: 'pending'; readonly retryAtMs: number }
+  | { readonly state: 'confirmed-only'; readonly error: Error }
+  | { readonly state: 'gone' };
 
-/** Per running agent: assets whose own publish still waits, and whether the store holds no record. */
-const runtimeByAgent = new WeakMap<DKGAgent, { readonly publishing: Set<string>; storeIsEmpty: boolean }>();
+interface Runtime {
+  /** How many of this node's own requests publish the asset right now. */
+  readonly publishing: Map<string, number>;
+  storeIsEmpty: boolean;
+  settling: boolean;
+  turns: number;
+}
+const runtimeByAgent = new WeakMap<DKGAgent, Runtime>();
 
-function runtimeOf(agent: DKGAgent) {
+function runtimeOf(agent: DKGAgent): Runtime {
   let runtime = runtimeByAgent.get(agent);
-  if (!runtime) runtimeByAgent.set(agent, runtime = { publishing: new Set(), storeIsEmpty: false });
+  if (!runtime) {
+    runtime = { publishing: new Map(), storeIsEmpty: false, settling: false, turns: 0 };
+    runtimeByAgent.set(agent, runtime);
+  }
   return runtime;
 }
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
+const bareRoot = (root?: string | null): string | undefined => root?.toLowerCase().replace(/^0x/, '') || undefined;
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
 
 /** Run a first publish, keeping every transaction it signs until {@link forgetUnconfirmedPublishes}. */
@@ -66,18 +92,28 @@ export async function publishKeepingTransactions<T>(
   // Read beside the publish, so that it adds no wait before the send.
   const intent = agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name, opts)
     .then((request) => ({ request }), (error: unknown) => ({ error }));
+  const write = async (txHash: string, signedAtMs: number): Promise<void> => {
+    const read = await intent;
+    if ('error' in read) throw read.error;
+    await keepTransaction(agent, { txHash, signedAtMs, request: read.request });
+  };
   const keep = async (txHash: string): Promise<void> => {
-    try {
-      const read = await intent;
-      if ('error' in read) throw read.error;
-      await keepTransaction(agent, { txHash, signedAtMs: Date.now(), request: read.request });
-    } catch (error) {
-      agent['log'].warn(
+    const signedAtMs = Date.now();
+    const first = write(txHash, signedAtMs);
+    let timer: NodeJS.Timeout | undefined;
+    const limit = new Promise<boolean>((resolve) => { timer = setTimeout(resolve, KEEP_WAIT_MS, false); });
+    const kept = await Promise.race([first.then(() => true, () => false), limit]);
+    clearTimeout(timer);
+    if (kept) return;
+    // The send goes on now; a write that failed is tried once more beside it.
+    const again = first
+      .catch(async () => { await delay(KEEP_RETRY_DELAY_MS); await write(txHash, signedAtMs); })
+      .catch((error: unknown) => agent['log'].warn(
         opts?.operationCtx ?? createOperationContext('publishFromSWM'),
         `Publish transaction ${txHash} of "${name}" is not kept; if it is mined after this publish stops `
           + `waiting, the asset is not recorded as published: ${errorText(error)}`,
-      );
-    }
+      ));
+    void agent['workLifetime']?.track(again);
   };
   // Only a signed transaction makes this wait: the publisher awaits that phase before it sends
   // (`createWriteAheadHook`) and calls every other one without awaiting it.
@@ -85,76 +121,108 @@ export async function publishKeepingTransactions<T>(
     const txHash = status === 'start' ? SIGNED_TRANSACTION_PHASE.exec(phase)?.[1] : undefined;
     return txHash ? keep(txHash).then(() => opts?.onPhase?.(phase, status)) : opts?.onPhase?.(phase, status);
   };
-  publishing.add(kaUal);
+  publishing.set(kaUal, (publishing.get(kaUal) ?? 0) + 1);
   try {
     return await publish(onPhase);
   } finally {
-    publishing.delete(kaUal);
+    const others = publishing.get(kaUal)! - 1;
+    if (others > 0) publishing.set(kaUal, others);
+    else publishing.delete(kaUal);
   }
 }
 
 /**
- * Before a publish is sent: what became of an earlier transaction for exactly
- * this content. Returns its on-chain result once the asset is recorded, throws
- * while it may still be mined, and returns undefined when a publish may be sent.
+ * Before a publish is sent: what became of an earlier transaction for the same
+ * version of this asset. Returns its on-chain result once exactly this content
+ * is recorded as published, throws while another transaction makes no sense
+ * yet, and returns undefined when a publish may be sent.
  */
 export async function settleEarlierPublish(
-  agent: DKGAgent, kaUal: string, merkleRoot: Uint8Array,
+  agent: DKGAgent, kaUal: string, assertionVersion: string | number | bigint, merkleRoot: Uint8Array,
 ): Promise<OnChainPublishResult | undefined> {
-  const root = ethers.hexlify(merkleRoot);
-  let pending: string | undefined;
+  const root = bareRoot(ethers.hexlify(merkleRoot));
+  let waiting: { txHash: string; retryAtMs: number } | undefined;
   for (const record of await readRecords(agent, kaUal)) {
-    if (record.request.sealMerkleRoot.toLowerCase() !== root) continue;
+    if (BigInt(record.request.assertionVersion!) !== BigInt(assertionVersion)) continue;
     const settlement = await settle(agent, record);
-    if (settlement.state === 'recorded') return settlement.publish;
-    if (settlement.state === 'pending') pending = record.txHash;
+    const isEdited = bareRoot(record.request.sealMerkleRoot) !== root;
+    if (settlement.state === 'recorded') {
+      if (!isEdited) return settlement.publish;
+      throw staleError(`An earlier version of ${kaUal} is published with transaction ${record.txHash}, so this newer `
+        + 'content is an update of it. Re-open the shared copy with wm/pull-from (layer "swm"), then finalize, share '
+        + 'and publish it.');
+    }
+    if (settlement.state === 'confirmed-only') {
+      if (!isEdited) throw settlement.error;
+      throw staleError(`${settlement.error.message}. The asset was edited and shared again after that transaction was `
+        + 'sent, so this node may no longer hold the published content. Finalize, share and publish that content once '
+        + 'more to have it recorded without a new transaction; after that, publish your edits as an update.');
+    }
+    if (settlement.state === 'pending' && settlement.retryAtMs > Math.max(Date.now(), waiting?.retryAtMs ?? 0)) {
+      waiting = { txHash: record.txHash, retryAtMs: settlement.retryAtMs };
+    }
   }
-  if (!pending) return undefined;
+  if (!waiting) return undefined;
   throw createRpcTimeoutError(
-    `The publish transaction ${pending} that this node already sent for ${kaUal} is not confirmed yet. `
-      + 'No second transaction was sent. The node records the asset as published once the chain confirms it.',
-    { txHash: pending },
+    `The publish transaction ${waiting.txHash} that this node already sent for ${kaUal} is not confirmed yet. `
+      + 'No second transaction was sent. The node records the asset as published once the chain confirms it. '
+      + `If that does not happen, publish again after ${new Date(waiting.retryAtMs).toISOString()}.`,
+    { txHash: waiting.txHash },
   );
 }
+
+const staleError = (message: string): Error => Object.assign(new Error(message), { code: 'PUBLISH_INTENT_STALE' });
 
 /** Timer turn: settle what earlier publishes, also those before a restart, left open. Never throws. */
 export async function settleUnconfirmedPublishes(agent: DKGAgent, signal?: AbortSignal): Promise<void> {
   const runtime = runtimeOf(agent);
-  if (runtime.storeIsEmpty) return;
+  if (runtime.settling || runtime.storeIsEmpty) return;
+  runtime.settling = true;
   const ctx = createOperationContext('publishFromSWM');
+  const withOld = runtime.turns++ % OLD_EVERY_TURNS === 0;
   try {
+    // Set before the read: a record written meanwhile sets it back.
+    runtime.storeIsEmpty = true;
     const records = await readRecords(agent);
-    // A record is written only while its asset is in `publishing`.
-    if (records.length === 0 && runtime.publishing.size === 0) runtime.storeIsEmpty = true;
-    for (const record of records) {
+    if (records.length > 0) runtime.storeIsEmpty = false;
+    const due = records.reverse()
+      .filter(({ signedAtMs, request }) => (withOld || Date.now() - signedAtMs < OLD_AFTER_MS)
+        && !runtime.publishing.has(request.kaUal!))
+      .slice(0, MAX_SETTLED_PER_TURN);
+    for (const record of due) {
       if (signal?.aborted) return;
-      if (runtime.publishing.has(record.request.kaUal!)) continue;
-      try {
-        await settle(agent, record, signal);
-      } catch (error) {
-        agent['log'].debug(ctx, `Publish transaction ${record.txHash} is asked about again: ${errorText(error)}`);
+      const problem = await settle(agent, record, signal)
+        .then((settlement) => settlement.state === 'confirmed-only' ? settlement.error : undefined, (error: unknown) => error);
+      if (problem) {
+        agent['log'].debug(ctx, `Publish transaction ${record.txHash} is asked about again: ${errorText(problem)}`);
       }
     }
   } catch (error) {
+    runtime.storeIsEmpty = false;
     agent['log'].debug(ctx, `Unconfirmed publishes are read again: ${errorText(error)}`);
+  } finally {
+    runtime.settling = false;
   }
 }
 
-/** The asset is recorded as published: no transaction of its first publish is open. */
-export async function forgetUnconfirmedPublishes(agent: DKGAgent, kaUal: string): Promise<void> {
+/** The asset is recorded as published: no transaction for this content is open, replaced ones included. */
+export async function forgetUnconfirmedPublishes(agent: DKGAgent, kaUal: string, merkleRoot: string): Promise<void> {
   if (runtimeOf(agent).storeIsEmpty) return;
-  for (const { txHash } of await readRecords(agent, kaUal)) await forgetTransaction(agent, txHash);
+  for (const { txHash, request } of await readRecords(agent, kaUal)) {
+    if (bareRoot(request.sealMerkleRoot) === bareRoot(merkleRoot)) await forgetTransaction(agent, txHash);
+  }
 }
 
 async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: AbortSignal): Promise<Settlement> {
-  const { txHash, request } = record;
-  const resolution = await agent['chain'].resolvePublishTransaction?.(txHash, { signal });
-  if (!resolution) return { state: 'gone' };
-  if (resolution.status === 'pending-mempool' || resolution.status === 'pending-awaiting-confirmation') {
-    return { state: 'pending' };
-  }
+  const { txHash, request, signedAtMs } = record;
+  const resolution = await agent['chain'].resolvePublishTransaction?.(txHash, { signal }) ?? { status: 'not-found' as const };
+  const pending = { state: 'pending', retryAtMs: signedAtMs + HOLD_BACK_PENDING_MS } as const;
+  if (resolution.status === 'pending-mempool' || resolution.status === 'pending-awaiting-confirmation') return pending;
   if (resolution.status !== 'confirmed') {
-    if (resolution.status === 'reverted' || Date.now() - record.signedAtMs > FORGET_UNKNOWN_AFTER_MS) {
+    if (resolution.status === 'not-found' && Date.now() - signedAtMs < HOLD_BACK_NOT_FOUND_MS) {
+      return { state: 'pending', retryAtMs: signedAtMs + HOLD_BACK_NOT_FOUND_MS };
+    }
+    if (resolution.status === 'reverted' || Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS) {
       await forgetTransaction(agent, txHash);
     }
     return { state: 'gone' };
@@ -162,35 +230,67 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
   let receipt = resolution.canonicalReceipt;
   if (!receipt) {
     const canonical = await agent['chain'].resolveCanonicalFinalizationReceipt?.(txHash, { signal });
-    if (canonical?.status !== 'confirmed') return { state: 'pending' };
+    if (canonical?.status !== 'confirmed') return pending;
     receipt = canonical.receipt;
   }
+  let openObligation: ConfirmedCatalogObligationErrorV1 | undefined;
   try {
-    await agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(recoveryInput(record, receipt, signal));
+    try {
+      await agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(recoveryInput(record, receipt, signal));
+    } catch (error) {
+      // Only the catalog update is still open: the caller learns exactly that once the asset is recorded.
+      if (!(error instanceof ConfirmedCatalogObligationErrorV1)) throw error;
+      openObligation = error;
+    }
+    await recordAsPublished(agent, request, receipt.kaId);
   } catch (error) {
-    // Published and recorded, with the catalog update still open: the caller learns exactly that.
-    if (error instanceof ConfirmedCatalogObligationErrorV1) throw error;
-    throw createRpcTimeoutError(
+    return { state: 'confirmed-only', error: createRpcTimeoutError(
       `Publish transaction ${txHash} for ${request.kaUal} is confirmed, but the asset is not recorded as published `
         + `yet; the node tries again: ${errorText(error)}`,
       { txHash, cause: error },
-    );
+    ) };
   }
-  await clearConsumedShare(agent, request);
-  await forgetTransaction(agent, txHash);
+  if (openObligation) throw openObligation;
+  await forgetUnconfirmedPublishes(agent, request.kaUal!, request.sealMerkleRoot);
   return { state: 'recorded', publish: resolution.publish };
 }
 
-/** The published share is used up, as after a publish in time; a share of newer content is not. */
-async function clearConsumedShare(agent: DKGAgent, request: KnowledgeAssetVmPublishRequest): Promise<void> {
-  const { contextGraphId, name, agentAddress, subGraphName } = request;
-  if (!agentAddress) return;
-  const history = await agent.assertion.history(contextGraphId, name, { agentAddress, subGraphName });
-  const bare = (root?: string | null) => root?.toLowerCase().replace(/^0x/, '');
-  const published = bare(request.sealMerkleRoot);
-  if (bare(history?.vmCurrentAssertion) !== published) return;
-  if (history?.swmCurrentAssertion && bare(history.swmCurrentAssertion) !== published) return;
-  await agent.publisher.clearSwmShareComplete(contextGraphId, name, agentAddress, subGraphName);
+/**
+ * Make sure the asset's lifecycle names the confirmed root as published. The
+ * recovery leaves the lifecycle alone when the asset was re-opened or shared
+ * again since; then only the published pointer is set beside the newer draft,
+ * which is how an edited published asset looks, so its next publish is an update.
+ */
+async function recordAsPublished(agent: DKGAgent, request: KnowledgeAssetVmPublishRequest, kaId: bigint): Promise<void> {
+  const { contextGraphId, name, subGraphName, sealMerkleRoot } = request;
+  const owner = request.agentAddress!;
+  const root = bareRoot(sealMerkleRoot)!;
+  const lockKey = assertionLifecycleWriteLockKey(contextGraphId, name, owner, subGraphName);
+  const shareIsUsedUp = await withKeyedLocks(agent['writeLocks'], [lockKey], async () => {
+    const history = await agent.assertion.history(contextGraphId, name, { agentAddress: owner, subGraphName });
+    if (!history) throw new Error('this node has no lifecycle record of the asset');
+    const [draft, shared, published] = [history.wmCurrentAssertion, history.swmCurrentAssertion, history.vmCurrentAssertion]
+      .map(bareRoot);
+    if (published === undefined) {
+      const copy = await resolveConfirmedGraphScopedVm(agent.store, {
+        contextGraphId, ual: request.kaUal!, assertionVersion: BigInt(request.assertionVersion!),
+        merkleRoot: ethers.getBytes(sealMerkleRoot), kaId, batchId: kaId, subGraphName,
+      });
+      if (copy.status !== 'verified') throw new Error('this node does not hold a verified copy of the published version');
+      const identity = { contextGraphId, name, subGraphName, agentAddress: history.agentAddress };
+      if (history.state === 'promoted' && shared === root && (draft ?? root) === root) {
+        await agent['publishedNamedKaVmLifecycleWriter']({ ...identity, publishedUal: request.kaUal, merkleRoot: root, packedKaId: kaId });
+      } else {
+        await agent._stampPointer(assertionLifecycleUri(contextGraphId, history.agentAddress, name, subGraphName),
+          VM_CURRENT_ASSERTION_PRED, root, contextGraphMetaUri(contextGraphId));
+      }
+    } else if (published !== root) {
+      throw new Error('the asset is recorded with another published version');
+    }
+    return (shared ?? root) === root;
+  });
+  // As after a publish in time. A share of newer content stays. Outside the lock, which this takes itself.
+  if (shareIsUsedUp) await agent.publisher.clearSwmShareComplete(contextGraphId, name, owner, subGraphName);
 }
 
 function recoveryInput(
@@ -220,13 +320,13 @@ function recoveryInput(
 
 async function keepTransaction(agent: DKGAgent, record: UnconfirmedPublish): Promise<void> {
   const subject = subjectOf(record.txHash);
-  runtimeOf(agent).storeIsEmpty = false;
   // base64url: the request holds user text, and this needs no literal escaping.
   const encoded = Buffer.from(JSON.stringify(record), 'utf8').toString('base64url');
   await agent.store.insert([
     { graph: GRAPH, subject, predicate: UAL, object: `"${record.request.kaUal}"` },
     { graph: GRAPH, subject, predicate: RECORD, object: `"${encoded}"` },
   ]);
+  runtimeOf(agent).storeIsEmpty = false;
 }
 
 async function forgetTransaction(agent: DKGAgent, txHash: string): Promise<void> {

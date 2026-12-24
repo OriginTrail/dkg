@@ -71,9 +71,9 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       seal.assertionVersion,
     );
 
-    // #2976 — an earlier transaction for exactly this content may have been mined after its publish stopped
+    // #2976 — an earlier transaction for this version may have been mined after its publish stopped
     // waiting. Before the marker gate, because recording that publish uses up the share.
-    const earlier = await settleEarlierPublish(this, seal.kaUal, seal.merkleRoot);
+    const earlier = await settleEarlierPublish(this, seal.kaUal, seal.assertionVersion, seal.merkleRoot);
     if (earlier) {
       return {
         kaId: earlier.batchId, ual: graphScope.ual, merkleRoot: seal.merkleRoot, kaManifest: [],
@@ -350,7 +350,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
           packedKaId: result.status === 'confirmed' && result.onChainResult ? packedKaId : undefined,
         })));
         // A failed stamp keeps the transaction, so the next timer turn records the asset.
-        if (result.status === 'confirmed') await forgetUnconfirmedPublishes(this, seal.kaUal);
+        if (result.status === 'confirmed') await forgetUnconfirmedPublishes(this, seal.kaUal, newMerkleHexBare);
       } catch (err) {
         this.log.warn(
           opts?.operationCtx ?? createOperationContext('publishFromSWM'),
