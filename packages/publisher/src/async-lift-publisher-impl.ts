@@ -222,7 +222,8 @@ class InvalidLiftPublishResultError extends Error {
 /**
  * GH#2270 — why a failed job is being reaccepted, stated by the caller rather than inferred.
  *  - `retry` CONSUMES one attempt of the shared budget: the automatic sweep and the operator's
- *    `retry()` are both bounded by it, which is what stops a failing job looping forever.
+ *    `retry()` are both bounded by it, which is what stops a failing job looping forever. Only a
+ *    refusal for funds consumes none (#3639).
  *  - `freshClientMandate` RE-ARMS it: a client re-submitting a byte-identical request is new
  *    authority to publish, and the alternative — minting a replacement job for a subject whose
  *    budget is spent — is the durability violation GH#2270 forbids.
@@ -3324,7 +3325,10 @@ export class TripleStoreAsyncLiftPublisher
       ...reset,
       retries: {
         ...reset.retries,
-        retryCount: intent.kind === 'freshClientMandate' ? 0 : current.retries.retryCount + 1,
+        // #3639 — a refusal for funds spends no retry: the wallet was short, and its own wait paces the
+        // next attempt. The count stays as it is, so what other failures spent stays spent.
+        retryCount: intent.kind === 'freshClientMandate' ? 0
+          : current.retries.retryCount + (current.failure.code === 'insufficient_funds' ? 0 : 1),
         lastRetryReason: current.failure.code,
       },
       timestamps: {

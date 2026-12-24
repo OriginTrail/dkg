@@ -320,6 +320,46 @@ describe('AsyncLiftWalletFunding (#3591)', () => {
     expect(g.funding.mayClaim('w1')).toBe(true);
   });
 
+  /** Refuse the wallet, check that nothing happens before its wait is over, and ask for it back then. */
+  async function refusedAndBackAfter(g: ReturnType<typeof gate>, cooldown: number, refusal: unknown = STATED) {
+    g.funding.recordRefusal('w1', refusal);
+    await g.settle();
+    const reads = g.reads.length;
+    g.advance(cooldown - 1);
+    expect(g.funding.mayClaim('w1')).toBe(false);
+    expect(g.reads).toHaveLength(reads);
+    g.advance(1);
+    g.funding.mayClaim('w1');
+    await g.settle();
+    return g.funding.mayClaim('w1');
+  }
+
+  it.each([
+    ['whose balance cannot be read', () => gate(), STATED],
+    ['whose balance cannot be read, refused with no stated cost', () => gate(), UNSTATED],
+    ['with no reader', () => gate({ reader: null }), STATED],
+  ] as const)('keeps doubling the wait of a wallet %s while the chain keeps refusing it', async (_name, open, refusal) => {
+    const g = open();
+    for (const cooldown of [BASE, 2 * BASE, 4 * BASE, 8 * BASE, 16 * BASE, MAX, MAX]) {
+      expect(await refusedAndBackAfter(g, cooldown, refusal)).toBe(true);
+    }
+  });
+
+  it('starts over at the first wait once a reading showed the top-up, or an hour after a claim it could not check', async () => {
+    const g = gate();
+    expect(await refusedAndBackAfter(g, BASE)).toBe(true);
+    expect(await refusedAndBackAfter(g, 2 * BASE)).toBe(true);
+    // Readable again, and funded: the refusal after that is a new shortage.
+    g.fund('w1', 2047n);
+    expect(await refusedAndBackAfter(g, 4 * BASE)).toBe(true);
+    expect(await refusedAndBackAfter(g, BASE)).toBe(true);
+
+    g.fund('w1', null);
+    expect(await refusedAndBackAfter(g, BASE)).toBe(true);
+    g.advance(EVIDENCE_TTL);
+    expect(await refusedAndBackAfter(g, BASE)).toBe(true);
+  });
+
   it('counts a reader that throws or does not answer as unreadable, and reads once at a time', async () => {
     vi.useFakeTimers();
     let hang = true;

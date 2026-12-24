@@ -192,6 +192,8 @@ export interface LiftJobRetryMetadata {
    * from the publisher's `maxRetries` at admission and immutable thereafter, so raising the
    * daemon setting does not re-arm jobs already queued. Once `retryCount` reaches it the job is
    * terminal for the automatic lane: nothing further is scheduled and the sweep skips it.
+   * A reaccept after `insufficient_funds` leaves `retryCount` as it is (#3639): a job waits out a
+   * shortage of any length, and only its other failures spend the budget.
    */
   readonly maxRetries: number;
   readonly lastRetryReason?: string;

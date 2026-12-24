@@ -20,12 +20,15 @@
  * A refused wallet with no top-up gets one more attempt after an hour, because a stated cost also
  * goes stale when the gas price falls. Gas and balances can still change between the claim and
  * the send; the refusal that follows is again definitive, so the job is retried rather than lost
- * (`insufficient_funds` is in the automatic retry lane).
+ * (`insufficient_funds` is in the automatic retry lane, and spends none of the job's retry budget:
+ * #3639). These waits are therefore all that paces the attempts of a job no wallet can pay for.
  *
  * Readings happen only for a refused wallet: right after the refusal, and when its cooldown is over
  * and it has a candidate job. They never run under the claim lock: the claim gets `false` while a
  * reading is pending, and the reading's end pokes the wallet's loop. A reading that fails or does
- * not answer in time counts as unreadable, and an unreadable balance never keeps a wallet out.
+ * not answer in time counts as unreadable, and an unreadable balance never keeps a wallet out. Such
+ * a wallet claims unchecked after each wait, so when the chain refuses it again, the waits go on
+ * doubling instead of starting over (#3639).
  *
  * State is in memory. After a restart a wallet that is still short is refused once more before
  * it is kept out again; the refused job itself keeps its retry schedule in the store.
@@ -73,6 +76,8 @@ interface WalletReading {
 
 interface WalletFundingRecord {
   excluded?: WalletExclusion;
+  /** The last return no reading could check: a refusal within the hour goes on from this wait. */
+  uncheckedReturn?: { readonly cooldownMs: number; readonly at: number };
   reading?: WalletReading;
   pendingRead?: Promise<void>;
 }
@@ -94,16 +99,20 @@ export class AsyncLiftWalletFunding {
     const excluded = wallet?.excluded;
     if (!wallet || !excluded) return true;
     if (now < excluded.until) return false;
-    if (now - excluded.since < WALLET_FUNDING_EVIDENCE_TTL_MS && this.options.readBalances) {
+    let unchecked = false;
+    if (now - excluded.since < WALLET_FUNDING_EVIDENCE_TTL_MS) {
       const reading = wallet.reading;
-      if (!reading || reading.at < excluded.until) return this.read(walletId);
-      if (!replenished(excluded, reading.balances)) {
-        excluded.cooldownMs = Math.min(WALLET_FUNDING_COOLDOWN_MAX_MS, excluded.cooldownMs * 2);
+      if (this.options.readBalances && (!reading || reading.at < excluded.until)) return this.read(walletId);
+      const funds = reading ? fundsSinceRefusal(excluded, reading.balances) : 'unknown';
+      if (funds === 'short') {
+        excluded.cooldownMs = nextCooldownMs(excluded);
         excluded.until = now + excluded.cooldownMs;
         return false;
       }
+      unchecked = funds === 'unknown';
     }
     wallet.excluded = undefined;
+    wallet.uncheckedReturn = unchecked ? { cooldownMs: excluded.cooldownMs, at: now } : undefined;
     return true;
   }
 
@@ -112,7 +121,9 @@ export class AsyncLiftWalletFunding {
     const now = this.options.now();
     const wallet = this.walletRecord(walletId);
     const prior = wallet.excluded;
-    const cooldownMs = prior ? Math.min(WALLET_FUNDING_COOLDOWN_MAX_MS, prior.cooldownMs * 2) : WALLET_FUNDING_COOLDOWN_BASE_MS;
+    const unchecked = wallet.uncheckedReturn;
+    const cooldownMs = nextCooldownMs(prior
+      ?? (unchecked && now - unchecked.at < WALLET_FUNDING_EVIDENCE_TTL_MS ? unchecked : undefined));
     const requiredNativeWei = refusedTransactionCostWei(error) ?? prior?.requiredNativeWei;
     const carried = balancesCarriedByRefusal(error, walletId);
     const exclusion: WalletExclusion = {
@@ -123,6 +134,7 @@ export class AsyncLiftWalletFunding {
       ...(carried ? { balancesAtRefusal: carried } : {}),
     };
     wallet.excluded = exclusion;
+    wallet.uncheckedReturn = undefined;
     wallet.reading = undefined;
     this.read(walletId, (balances) => {
       exclusion.balancesAtRefusal = {
@@ -161,35 +173,37 @@ export class AsyncLiftWalletFunding {
   }
 }
 
-/** An unreadable balance does not keep a wallet out: the chain still refuses what it cannot pay. */
-function covers(nativeWei: bigint | null, requiredWei: bigint): boolean {
-  return nativeWei === null || nativeWei >= requiredWei;
+/** The first wait, or twice the one before it, up to the longest. */
+function nextCooldownMs(previous: { readonly cooldownMs: number } | undefined): number {
+  return previous ? Math.min(WALLET_FUNDING_COOLDOWN_MAX_MS, previous.cooldownMs * 2) : WALLET_FUNDING_COOLDOWN_BASE_MS;
 }
 
 /**
+ * What a reading says about a refused wallet. Only `short` keeps it out: on `unknown` the
+ * cooldown-paced attempt goes ahead, because an unreadable balance never keeps a wallet out and the
+ * chain still refuses what the wallet cannot pay.
+ *
  * With no stated cost, a top-up is any metric that is larger now than at the refusal: native gas,
  * TRAC, or Publishing Conviction coverage, which grows when an account is registered for the
- * wallet, funded, or starts a new epoch while both balances stay the same. With nothing read at the
- * refusal, the cooldown alone paces the next attempt.
+ * wallet, funded, or starts a new epoch while both balances stay the same. A metric read at only one
+ * of the two moments cannot be compared, and may be the top-up.
  */
-function replenished(excluded: WalletExclusion, balances: AsyncLiftWalletBalances): boolean {
-  if (excluded.requiredNativeWei !== undefined) return covers(balances.native, excluded.requiredNativeWei);
+function fundsSinceRefusal(excluded: WalletExclusion, balances: AsyncLiftWalletBalances): 'replenished' | 'short' | 'unknown' {
+  if (excluded.requiredNativeWei !== undefined) {
+    if (balances.native === null) return 'unknown';
+    return balances.native >= excluded.requiredNativeWei ? 'replenished' : 'short';
+  }
   const before = excluded.balancesAtRefusal;
-  if (!before) return true;
+  if (!before) return 'unknown';
   const metrics = [
     [before.native, balances.native],
     [before.trac, balances.trac],
     [before.pca ?? null, balances.pca ?? null],
   ] as const;
-  return metrics.every(([then]) => then === null) || metrics.some(([then, now]) => mayHaveGrown(then, now));
-}
-
-/**
- * A metric read at only one of the two moments cannot be compared, and may be the top-up: the
- * cooldown-paced attempt goes ahead, because an unreadable balance never keeps a wallet out.
- */
-function mayHaveGrown(then: bigint | null, now: bigint | null): boolean {
-  return then === null || now === null ? then !== now : now > then;
+  if (metrics.some(([then, now]) => then !== null && now !== null && now > then)) return 'replenished';
+  const comparable = metrics.some(([then]) => then !== null)
+    && metrics.every(([then, now]) => (then === null) === (now === null));
+  return comparable ? 'short' : 'unknown';
 }
 
 async function boundedRead(reader: AsyncLiftWalletBalanceReader, walletId: string): Promise<AsyncLiftWalletBalances> {
