@@ -289,6 +289,12 @@ test('cross-cg accepts unrelated rows in the member\'s view of the other graph',
   assertPassed(await runSuite(t, 'cross-cg', { answers: readAnswers(MEMBER, 'xcg-B', rows({ s: 'urn:meta', p: 'urn:p', o: '"x"' })) }));
 });
 
+test('cross-cg fails when a row in the member\'s view of the other graph has no object to check', async t => {
+  for (const answer of [rows({ s: 'urn:meta' }), rows({ s: 'urn:meta', p: 'urn:p', o: '"x"' }, { s: 'urn:meta', p: 'urn:p' })]) {
+    assertFailed(await runSuite(t, 'cross-cg', { answers: readAnswers(MEMBER, 'xcg-B', answer) }), /gave no valid answer to a shared-memory read/);
+  }
+});
+
 test('cross-cg fails when the curator cannot read its own graph', async t => {
   assertFailed(await runSuite(t, 'cross-cg', { answers: readAnswers(CURATOR, 'xcg-B', rows()) }), /cannot decrypt its OWN CG-B/);
 });

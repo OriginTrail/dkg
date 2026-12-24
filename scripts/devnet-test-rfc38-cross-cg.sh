@@ -169,7 +169,8 @@ fi
 # ===========================================================================
 act "4. ISOLATION CHECK 1: Member of CG-A does NOT see CG-B in local SWM"
 # ===========================================================================
-rfc38_swm_read "$MEMBER_NODE" "$CG_B" "SELECT ?s ?p ?o WHERE { ?s ?p ?o }" s
+# Only the object is read, and every row must have one: a row without it could hide the value.
+rfc38_swm_read "$MEMBER_NODE" "$CG_B" "SELECT ?o WHERE { ?s ?p ?o }" o
 B_BINDINGS=$RFC38_ROW_COUNT
 # If there are ANY bindings here, none may hold the value the curator wrote.
 if grep -q "curator-only-secret-B" <<<"$RFC38_ROWS"; then
