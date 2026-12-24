@@ -44,8 +44,25 @@ All notable changes to the DKG V10 node are documented here. The format is based
   says when more are waiting. A node that was behind works its old shares off
   after the update, about half a day for 50,000 of them. What a newer share
   also holds stays. (#4420)
-- A node on a large, busy store finishes its list of stored graphs also when
-  something is written during every read of it. (#4420)
+- A node whose store has no fast listing of its named graphs, such as
+  Blazegraph, no longer reads that whole list several times in a row while
+  it writes. The node keeps the list itself and checks it against the store
+  from time to time, but any write that finished during a check made it
+  start over. It now adds the graphs such writes created to the list it has
+  just read, removes those they emptied, and starts over only after a write
+  whose graphs it does not know or whose effect it could not read. Writes to
+  one graph at the same time no longer make the node read the whole list
+  either, unless they keep emptying that graph. (#4405)
+- A published asset whose next version is sealed and staged, but not
+  published yet, no longer keeps the VM reconcile of its context graph from
+  finishing. The node compared only the staged version with the chain, took
+  the asset for missing and kept asking its peers for it. After each
+  restart it also checked all later assets of the graph again. Now the
+  confirmed copy settles the asset if the node holds exactly the version that
+  the chain records, and the lookup that queries use resolves to it. The size
+  limits of a query do not matter here. A copy with access settings that the
+  node has no matching record of still waits until sync has written it again.
+  The staged version stays as it is. (#4382)
 - A Core collects the proof of an older asset in a large context graph in a
   fraction of a second. It now reads the asset by name. Before, the store went
   through the whole graph, which could take longer than its limit of 30 seconds
@@ -279,16 +296,6 @@ says what to do when OpenClaw or a document import does not work.
   `sideEffects`. Neither applies to a package's own `src/` or `contracts/`.
   The command also names the folders with source files that it leaves out
   because of their `package.json`, unless a selector excludes them. (#4356)
-- A published asset whose next version is sealed and staged, but not
-  published yet, no longer keeps the VM reconcile of its context graph from
-  finishing. The node compared only the staged version with the chain, took
-  the asset for missing and kept asking its peers for it. After each
-  restart it also checked all later assets of the graph again. Now the
-  confirmed copy settles the asset if the node holds exactly the version that
-  the chain records, and the lookup that queries use resolves to it. The size
-  limits of a query do not matter here. A copy with access settings that the
-  node has no matching record of still waits until sync has written it again.
-  The staged version stays as it is. (#4382)
 
 ## [10.2.3] - 2026-12-23
 
