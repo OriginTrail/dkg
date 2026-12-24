@@ -29,8 +29,20 @@ const NOTE = 'http://schema.org/description';
 const ACK = { peerId: 'peer-core', signatureR: new Uint8Array(32), signatureVS: new Uint8Array(32), nodeIdentityId: 1n };
 
 class UpdatableChain extends MockChainAdapter {
+  version = 1n;
+  publisherUnreadable = false;
+
   async getUpdateAckDigestFields() {
-    return { contextGraphId: 1n, preUpdateMerkleRootCount: 1n, newTokenAmount: 1000n, mintAmount: 0n, burnTokenIds: [] };
+    return { contextGraphId: 1n, preUpdateMerkleRootCount: this.version, newTokenAmount: 1000n, mintAmount: 0n, burnTokenIds: [] };
+  }
+
+  /** As on a real chain: the receipt names no publisher, it is read back in a second request. */
+  override async updateKnowledgeCollectionV10(params: Parameters<MockChainAdapter['updateKnowledgeCollectionV10']>[0]) {
+    const result = await super.updateKnowledgeCollectionV10(params);
+    this.version += 1n;
+    if (!this.publisherUnreadable) return result;
+    this.getLatestMerkleRootPublisher = async () => { throw new Error('endpoint is down'); };
+    return { ...result, publisherAddress: undefined };
   }
 }
 
@@ -73,11 +85,11 @@ async function fixture() {
     expect(result).toMatchObject({ status: 'confirmed', ual });
     return result;
   };
-  const update = async (asset: Asset, quads: Quad[]) => {
+  const update = async (asset: Asset, quads: Quad[], status = 'confirmed') => {
     const seal = await buildUpdateSeal({ kaId: asset.kaId, quads, author: AUTHOR, ctx: mockSealCtx() });
-    const result = await publisher.update(asset.kaId, { ...envelope(asset.ual, 2, quads),
+    const result = await publisher.update(asset.kaId, { ...envelope(asset.ual, Number(chain.version) + 1, quads),
       precomputedUpdateAttestation: seal, v10UpdateACKProvider: async () => [ACK] });
-    expect(result.status).toBe('confirmed');
+    expect(result.status).toBe(status);
     return result;
   };
   /** What a release up to 10.2.5 left beside the asset's own graph. */
@@ -101,7 +113,7 @@ async function fixture() {
     return computeFlatKCRootV10(rows.map(row => ({ subject: row['s'], predicate: row['p'], object: row['o'], graph: '' })), []);
   };
   const ownGraph = (ual: string) => knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 1));
-  return { store, eventBus, publish, update, addOldCopy, graphsHolding, names, provenRoot, ownGraph, scopedData, scopedMeta };
+  return { store, chain, eventBus, publish, update, addOldCopy, graphsHolding, names, provenRoot, ownGraph, scopedData, scopedMeta };
 }
 
 describe('a confirmed publish of a Knowledge Asset with content scope version 2', () => {
@@ -177,10 +189,24 @@ describe('a confirmed publish of a Knowledge Asset with content scope version 2'
     const left = await f.store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${f.scopedData}> { ?s ?p ?o } }`);
     expect(computeFlatKCRootV10(left.type === 'quads' ? left.quads : [], [])).toEqual(older.merkleRoot);
     expect(await f.graphsHolding(older.ual)).toEqual([f.scopedMeta]);
+    // The asset's rows stay with the statements that stayed.
+    expect(await f.graphsHolding(asset.ual)).toEqual([contextGraphMetaUri(CG), f.scopedMeta]);
+  });
+
+  it('removes the copy when the publisher of the update cannot be read back from the chain', async () => {
+    const f = await fixture();
+    const quads = [statement('urn:asset:old', NAME, 'Copied')];
+    const asset = await f.publish(quads);
+    await f.addOldCopy(asset, quads);
+    f.chain.publisherUnreadable = true;
+
+    await f.update(asset, [statement('urn:asset:old', NAME, 'Updated')], 'tentative');
+
+    expect(await f.graphsHolding('urn:asset:old')).toEqual([f.ownGraph(asset.ual)]);
     expect(await f.graphsHolding(asset.ual)).toEqual([contextGraphMetaUri(CG)]);
   });
 
-  it('confirms the update when removing the old copy fails', async () => {
+  it('confirms the update when removing the old copy fails, and removes the copy with the next one', async () => {
     const f = await fixture();
     const quads = [statement('urn:asset:old', NAME, 'Copied')];
     const asset = await f.publish(quads);
@@ -188,11 +214,36 @@ describe('a confirmed publish of a Knowledge Asset with content scope version 2'
     const remove = f.store.delete.bind(f.store);
     const failing = vi.fn(async () => { throw new Error('store is busy'); });
     f.store.delete = async rows => (rows.some(row => row.graph === f.scopedData) ? failing() : remove(rows));
+    // Another asset's copy in the same place.
+    await f.store.insert([{ ...statement('urn:asset:other', NAME, 'Other'), graph: f.scopedData }]);
 
     const updated = await f.update(asset, [statement('urn:asset:old', NAME, 'Updated')]);
 
     expect(failing).toHaveBeenCalledOnce();
     expect(await f.names('urn:asset:old')).toEqual(['"Updated"']);
     expect(await f.provenRoot(asset)).toEqual(updated.merkleRoot);
+
+    f.store.delete = remove;
+    await f.update(asset, [statement('urn:asset:old', NAME, 'Updated again')]);
+
+    expect(await f.names('urn:asset:old', 'verifiable-memory')).toEqual(['"Updated again"']);
+    expect(await f.graphsHolding('urn:asset:old')).toEqual([f.ownGraph(asset.ual)]);
+    expect(await f.graphsHolding(asset.ual)).toEqual([contextGraphMetaUri(CG)]);
+    expect(await f.graphsHolding('urn:asset:other')).toEqual([f.scopedData]);
+  });
+
+  it('leaves an earlier version alone when its copy cannot be told apart', async () => {
+    const f = await fixture();
+    const quads = [statement('urn:asset:old', NAME, 'Copied')];
+    const asset = await f.publish(quads);
+    await f.update(asset, [statement('urn:asset:old', NAME, 'Updated')]);
+    await f.addOldCopy(asset, quads);
+    // Another asset's copy says something about the same subject.
+    await f.store.insert([{ ...statement('urn:asset:old', NOTE, 'From another asset'), graph: f.scopedData }]);
+
+    await f.update(asset, [statement('urn:asset:old', NAME, 'Updated again')]);
+
+    expect(await f.names('urn:asset:old', 'verifiable-memory')).toEqual(['"Copied"', '"Updated again"']);
+    expect(await f.graphsHolding(asset.ual)).toEqual([contextGraphMetaUri(CG), f.scopedMeta]);
   });
 });

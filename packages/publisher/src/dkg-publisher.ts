@@ -4822,9 +4822,8 @@ export class DKGPublisher implements Publisher {
                 `${inherited.subGraphName ?? '(root)'} to ${options.subGraphName ?? '(root)'}`,
             );
           }
-          if (version) {
-            await removeCopyOfReplacedVersion(this.store, { ...graphUpdate.scope, assertionGraph: dataGraph, metaGraph: labelMeta });
-          }
+          // Also without a `version`: an update confirmed on chain has none when its publisher could not be read back.
+          await removeCopyOfReplacedVersion(this.store, { ...graphUpdate.scope, assertionGraph: dataGraph, metaGraph: labelMeta });
           await this.replaceExactKnowledgeAssetGraph(dataGraph, allSkolemizedQuads, 'Graph-scoped KA update');
           await this.privateStore.replaceKnowledgeAssetPrivateTriples(
             contextGraphId,
