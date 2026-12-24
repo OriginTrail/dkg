@@ -7092,10 +7092,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
       return { status: 'skip' };
     }
 
-    const unresolvable = (err: unknown): OrdinalOutcome => {
+    const unresolvable = (err: unknown, resolvedUal?: string): OrdinalOutcome => {
       // RPC lag / unknown kaId — leave for the next sweep.
       this.log.info(ctx, `Phase B: ordinal ${ordinal} of cg ${onChainCgId} not resolvable yet: ${err instanceof Error ? err.message : String(err)}`);
-      options.recordRead?.(err, false);
+      options.recordRead?.(err, false, resolvedUal);
       return { status: 'pending' };
     };
     let kaId: bigint;
@@ -7230,7 +7230,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       publisherAddress = latest.publisherAddress;
       cacheKey = this.vmReconcileCacheKey(localCgId, ual, merkleRoot);
     } catch (err) {
-      return unresolvable(err);
+      return unresolvable(err, ual);
     }
 
     if (options.isTargetCurrent && !options.isTargetCurrent()) {

@@ -218,6 +218,33 @@ describe('binding checks during VM scan and exact recovery', () => {
     } finally { execute.mockRestore(); await host.close(); }
   });
 
+  it('asks for a refused Merkle root again without fetching the committed asset twice', async () => {
+    const { host, runtime, execute } = await bindingHost({
+      refuseAfterFetch: Infinity, fetch: requested => ({ disposition: 'found', committedExactAssetUals: requested }),
+    });
+    const handleChainReconciledKC = vi.fn(async () => 'promoted');
+    Object.assign(host.h.agent, { getOrCreateFinalizationHandler: () => ({
+      classifyChainReconcileLocalCandidate: async () => ({ kind: host.h.fetched.length ? 'present' : 'none' }),
+      handleChainReconciledKC,
+    }) });
+    Object.assign(host.h.chainAdapter, {
+      getLatestMerkleRoot: scripted<[], Uint8Array>(
+        () => { throw notSent('getLatestMerkleRoot'); }, () => new Uint8Array(32),
+      ),
+      getLatestMerkleRootPublisher: async () => '0x' + '12'.repeat(20),
+    });
+    useFakeClock();
+    try {
+      expect(await runtime.dispatch(localCgId, 'live')).toMatchObject({ unresolvedOrdinals: 1, reconciledOrdinals: 0 });
+      expect(handleChainReconciledKC).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(RETRY_MS);
+      await runtime.waitForIdle();
+      expect(handleChainReconciledKC).toHaveBeenCalledOnce();
+      expect(host.h.fetched).toHaveLength(1);
+      expect(await execute.mock.results[1]!.value).toMatchObject({ unresolvedOrdinals: 0 });
+    } finally { execute.mockRestore(); await host.close(); }
+  });
+
   it('settles both post-fetch binding refusals on the automatic pass without refetching', async () => {
     const { host, runtime, logged, visits, remaining, execute } = await bindingHost({ size: 3, refuseAfterFetch: 2 });
     useFakeClock();
