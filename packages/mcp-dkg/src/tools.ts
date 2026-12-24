@@ -243,9 +243,8 @@ export function registerReadTools(
           includeSharedMemoryMeta,
           agentAddress,
         });
-        if (result.type === 'boolean') {
-          return ok(String(result.value));
-        }
+        if (result.denied) return ok(result.denied.message); // Not run: "false" or "no results" would mislead.
+        if (result.type === 'boolean') return ok(String(result.value));
         if (result.type === 'quads') {
           const allQuads = result.quads;
           const cappedQuads = typeof limit === 'number' ? allQuads.slice(0, limit) : allQuads;

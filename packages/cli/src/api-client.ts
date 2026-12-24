@@ -52,7 +52,7 @@ import {
   resolveDaemonRequestDeadlines,
   type DaemonRequestDeadlines,
 } from '@origintrail-official/dkg-core/daemon-request-deadlines';
-import type { PublicQueryResult, ViewQuerySemantics } from '@origintrail-official/dkg-core';
+import type { PublicQueryResult, QueryDenial, ViewQuerySemantics } from '@origintrail-official/dkg-core';
 export type { KnowledgeAssetFinalizedPublishOptions } from './finalized-publish-options.js';
 export type { KnowledgeAssetWritableQuad } from './knowledge-asset-write-contract.js';
 /**
@@ -1120,7 +1120,7 @@ export class ApiClient {
     sparql: string,
     contextGraphId?: string,
     opts?: QueryOptions,
-  ): Promise<{ result: QueryResult; semantics?: ViewQuerySemantics }> {
+  ): Promise<{ result: QueryResult; semantics?: ViewQuerySemantics; denied?: QueryDenial }> {
     return this.post('/api/query', {
       sparql,
       contextGraphId,
