@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from 'node:crypto';
-import {
-  MemoryLayer, assertSafeIri, memoryLayerSlug, parseReadGraphIri, readGraphStateGraphIri, type ReadGraphKey,
-} from '@origintrail-official/dkg-core';
+import { assertSafeIri, parseReadGraphIri, readGraphStateGraphIri, type ReadGraphKey } from '@origintrail-official/dkg-core';
+import { mayHoldManyAssets } from './membership.js';
 import { READ_GRAPH_STATE_PREDICATES } from './state.js';
 
 /**
@@ -12,8 +11,7 @@ import { READ_GRAPH_STATE_PREDICATES } from './state.js';
  * the same transaction as the caller's write.
  */
 export function memberRevisionChange(readGraph: string, touched: readonly string[], serialUpdates = true): { before: string[]; after: string[] } {
-  const members = [...new Set(touched)];
-  if (!members.length) return { before: [], after: [] };
+  if (!touched.length) return { before: [], after: [] };
   const key = parseReadGraphIri(readGraph);
   if (!key) throw new Error(`Invalid read graph: ${readGraph}`);
   const state = `<${assertSafeIri(readGraphStateGraphIri(key.scope.contextGraphId))}>`;
@@ -28,7 +26,7 @@ WHERE { GRAPH ${state} { ${subject} ${revision} ?old } ${condition} }`;
   // Snapshot backends therefore fence every maintained write, without presence markers.
   if (!serialUpdates) return { before: [], after: [replace()] };
   const marker = `<urn:dkg:member-presence:${randomUUID()}>`;
-  const present = memberPresencePattern(memberPresencePlan(key, members));
+  const present = memberPresencePattern(memberPresencePlan(key, touched));
   const remembered = `GRAPH ${state} { ${subject} ${marker} ?member }`;
   return {
     before: [`INSERT { ${remembered} } WHERE { ${present} }`],
@@ -39,26 +37,15 @@ WHERE { GRAPH ${state} { ${subject} ${revision} ?old } ${condition} }`;
 }
 
 /**
- * Whether many assets can share a member graph, so that it grows with the
- * context graph: a root graph, a per-chain-id data graph, a shared-memory
- * bucket or a verified graph (`_verifiable_memory/{id}`, which can hold any
- * number of batches). Every other member holds one asset, as
- * `{address}/{number}` or `{address}/{name}` after the segment of its layer,
- * and working memory holds no other kind. That segment is the first one that
- * starts with `_`: neither the ID of a context graph with read graphs nor a
- * sub-graph name has one.
+ * The most members that a write reads on their own for one read graph. Within
+ * one check, their cost grows faster than their number: 200 of them take
+ * seconds. It is no limit for the whole write: each read graph has a stamp of
+ * its own and so a check of its own. A write to several sub-graphs reads up to
+ * this many members for each of them, and again for the whole context graph.
  */
-function isSharedMember({ layer }: ReadGraphKey, member: string): boolean {
-  if (layer === MemoryLayer.WorkingMemory) return false;
-  const segment = `/${memoryLayerSlug(layer)}/`;
-  const at = member.indexOf(segment);
-  return at < 0 || !member.includes('/', at + segment.length);
-}
+const MAX_READ_ALONE_PER_READ_GRAPH = 16;
 
-/** The most members that one write reads on their own. Their cost grows faster than their number: 200 of them take seconds. */
-const MAX_READ_ALONE = 16;
-
-/** How a write asks which of its members hold a triple. Each member is in one of the two lists. */
+/** How a write asks which members of one read graph hold a triple. Each member is in one of the two lists, once. */
 export interface MemberPresencePlan {
   /** Members that are read up to their first triple, each by a sub-select of its own. */
   readonly alone: readonly string[];
@@ -70,12 +57,14 @@ export interface MemberPresencePlan {
  * A graph that many assets share can hold millions of triples, so it is read
  * alone. That takes about 5 ms, so the members that hold one asset each are read
  * together, which costs far less for small ones. A member that is the write's
- * only one is always read alone. Of more than {@link MAX_READ_ALONE} shared
- * graphs, those with the shortest names are, which puts the root graph first.
+ * only one is always read alone. Of more than {@link MAX_READ_ALONE_PER_READ_GRAPH}
+ * shared graphs, those with the shortest names are, which puts the root graph
+ * first. `touched` may name a member more than once; the plan does not.
  */
-export function memberPresencePlan(key: ReadGraphKey, members: readonly string[]): MemberPresencePlan {
-  const alone = members.length === 1 ? members : members.filter((graph) => isSharedMember(key, graph))
-    .sort((a, b) => a.length - b.length).slice(0, MAX_READ_ALONE);
+export function memberPresencePlan(key: ReadGraphKey, touched: readonly string[]): MemberPresencePlan {
+  const members = [...new Set(touched)];
+  const alone = members.length === 1 ? members : members.filter((graph) => mayHoldManyAssets(key, graph))
+    .sort((a, b) => a.length - b.length).slice(0, MAX_READ_ALONE_PER_READ_GRAPH);
   return { alone, together: members.filter((graph) => !alone.includes(graph)) };
 }
 

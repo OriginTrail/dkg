@@ -23,10 +23,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   context graph ID or a verified graph. The check ran before and after
   each such write and read every triple, while every other write waited:
   more than 20 seconds in total for a graph of ten million triples in a
-  local test. It now stops at the first triple, for up to 16 such graphs in
-  one write. A write to several member graphs still reads those of a single
-  asset whole for this check, and a delete by subject prefix still takes
-  longer the larger its graph is. (#4383)
+  local test. It now stops at the first triple, for up to 16 such graphs of
+  each read graph that the write changes. A write to several member graphs
+  still reads those of a single asset whole for this check, and a delete by
+  subject prefix still takes longer the larger its graph is. (#4383)
 
 ## [10.2.3] - 2026-12-23
 

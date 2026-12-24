@@ -2,12 +2,12 @@
 import { parseReadGraphIri, readGraphIri, readGraphStateGraphIri } from '@origintrail-official/dkg-core';
 import fc from 'fast-check';
 import { randomUUID } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { propertyOptions } from '../../../scripts/testing/property-options.js';
 import { createSparqlTermPolicy } from '../src/adapters/sparql-term-policy.js';
 import { BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint } from '../src/blazegraph-namespace-manager.js';
 import { BlazegraphStore, OxigraphStore, OxigraphWorkerStore, type TripleStore } from '../src/index.js';
-import { spliceReadGraphPlan } from '../src/read-graph/adapter-contract.js';
+import { spliceReadGraphPlan, type ReadGraphWriteOptions } from '../src/read-graph/adapter-contract.js';
 import { memberPresencePattern, memberPresencePlan, memberRevisionChange } from '../src/read-graph/member-revision.js';
 import { matchesGraphNameTest, readGraphMembership, workingMemoryIdentityRule } from '../src/read-graph/membership.js';
 import { READ_GRAPH_STATE_PREDICATES, readGraphStateRowQuery, parseReadGraphStateRows, readGraphStateCompareAndSet } from '../src/read-graph/state.js';
@@ -131,9 +131,8 @@ async function writeWithRevision(store: TripleStore, { state, members, readGraph
 }
 
 describe.each(['oxigraph', ...(endpoint ? ['blazegraph'] : [])])('member presence check on %s', (backend) => {
-  const withStore = async (run: (store: TripleStore, fixture: RevisionFixture) => Promise<void>) => {
+  const withStore = async (run: (store: TripleStore, fixture: RevisionFixture) => Promise<void>, fixture = revisionFixture()) => {
     const store = backend === 'blazegraph' ? new BlazegraphStore(endpoint!) : new OxigraphStore();
-    const fixture = revisionFixture();
     try {
       await store.update!(`INSERT DATA { GRAPH <${fixture.state}> { <${fixture.readGraph}> <${READ_GRAPH_STATE_PREDICATES.memberRevision}> "initial" } }`);
       await run(store, fixture);
@@ -181,6 +180,34 @@ describe.each(['oxigraph', ...(endpoint ? ['blazegraph'] : [])])('member presenc
       expect(await writeWithRevision(store, fixture, touched, operations), name).toEqual({ revision: changes, presence: changes });
     }
   }), 60_000);
+
+  it('changes the revision for shared graphs on both sides of the limit on members read alone', () => {
+    const base = revisionFixture();
+    const all = [base.root, ...Array.from({ length: 19 }, (_, i) => `${base.root}/_verifiable_memory/${i + 100}`)];
+    const { alone, together } = memberPresencePlan(parseReadGraphIri(base.readGraph)!, all);
+    expect([alone.length, together.length]).toEqual([16, 4]);
+    const readAlone = alone.at(-1)!, readTogether = together[0]!;
+    const others = (graph: string, value: string) => all.filter((other) => other !== graph).map((other) => insert(other, value));
+    const steps: readonly (readonly [name: string, operations: readonly string[], changes: boolean])[] = [
+      ['fills every graph', all.map((graph) => insert(graph)), true],
+      ['adds to every graph', all.map((graph) => insert(graph, 'b')), false],
+      ['empties a graph read alone', [drop(readAlone), ...others(readAlone, 'c')], true],
+      ['leaves it empty', others(readAlone, 'd'), false],
+      ['fills it again', [insert(readAlone), ...others(readAlone, 'e')], true],
+      ['empties a graph read together with others', [drop(readTogether), ...others(readTogether, 'f')], true],
+      ['leaves it empty', others(readTogether, 'g'), false],
+      ['fills it again', [insert(readTogether), ...others(readTogether, 'h')], true],
+      ['replaces one graph of each side', [readAlone, readTogether].flatMap((graph) => [drop(graph), insert(graph)]), false],
+      ['empties the one read together', [drop(readTogether)], true],
+      ['fills it and empties the one read alone', [insert(readTogether), drop(readAlone)], true],
+    ];
+    return withStore(async (store, fixture) => {
+      // Every write names all the graphs, so each is checked the same way in every step.
+      for (const [name, operations, changes] of steps) {
+        expect(await writeWithRevision(store, fixture, all, operations), name).toEqual({ revision: changes, presence: changes });
+      }
+    }, { ...base, members: all });
+  }, 60_000);
 
   it('changes the revision exactly when a member is filled or emptied, for generated writes', async () => {
     const pool = revisionFixture().members.length;
@@ -263,7 +290,7 @@ it('reads a member alone up to its first triple, and the others with one EXISTS'
   ].join(' UNION '));
 });
 
-it('reads at most 16 shared graphs of one write on their own, the root graphs among them', () => {
+it('reads at most 16 shared graphs of one read graph on their own, the root graphs among them', () => {
   const { root, readGraph } = revisionFixture();
   const verified = Array.from({ length: 40 }, (_, i) => `${root}/_verifiable_memory/${i + 100}`);
   const members = [...verified, `${root}/code`, root];
@@ -273,15 +300,50 @@ it('reads at most 16 shared graphs of one write on their own, the root graphs am
   expect([...alone, ...together].sort()).toEqual([...members].sort());
 });
 
-it('names a member once when the write names it twice', () => {
-  const { assets, readGraph } = revisionFixture();
+it('plans a member once when the write names it more than once', () => {
+  const { root, assets, readGraph } = revisionFixture();
+  const plan = (...touched: string[]) => memberPresencePlan(parseReadGraphIri(readGraph)!, touched);
   const [first, second] = assets as [string, string];
-  const plan = (touched: readonly string[]) => {
-    const { before, after } = memberRevisionChange(readGraph, touched);
-    return [...before, ...after].join('\n').replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, 'id');
-  };
-  expect(plan([first, first])).toBe(plan([first]));
-  expect(plan([first, second, first])).toBe(plan([first, second]));
+  expect(plan(root, root)).toEqual({ alone: [root], together: [] });
+  expect(plan(first, first)).toEqual({ alone: [first], together: [] });
+  expect(plan(first, root, second, first, root)).toEqual({ alone: [root], together: [first, second] });
+});
+
+it('checks each read graph of a write on its own, with a limit and a revision of its own', async () => {
+  const adapter = new OxigraphStore();
+  try {
+    const fixture = layerFixture(`overlap-${randomUUID()}`);
+    const { root, readGraphs: { wholeVm, codeVm } } = fixture;
+    const { store } = await layeredStore(adapter, { backend: 'oxigraph' }, fixture, true);
+    const verified = (base: string) => Array.from({ length: 20 }, (_, i) => `${base}/_verifiable_memory/${i + 100}`);
+    const inCode = verified(`${root}/code`);
+    const all = [...verified(root), ...inCode];
+    const revisions = () => Promise.all([wholeVm, codeVm].map(async (readGraph) => {
+      const result = await adapter.query(readGraphStateRowQuery(readGraph));
+      return parseReadGraphStateRows(result.type === 'bindings' ? result.bindings : []).rows[0]!.memberRevision;
+    }));
+    const sent = vi.spyOn(adapter, 'insert');
+    await store.insert(all.map((graph) => q('urn:s', '"o"', graph)));
+    const { before, after } = (sent.mock.calls[0]![1] as ReadGraphWriteOptions).readGraphPlan!;
+    // The sub-graph's members are members of the whole context graph too, and are checked for both.
+    for (const [readGraph, touched] of [[wholeVm, all], [codeVm, inCode]] as const) {
+      const plan = memberPresencePlan(parseReadGraphIri(readGraph)!, touched);
+      expect([plan.alone.length, plan.together.length]).toEqual([16, touched.length - 16]);
+      for (const operations of [before, after]) {
+        expect(operations.filter((text) => text.includes(`<${readGraph}> <`) && text.includes(memberPresencePattern(plan)))).toHaveLength(1);
+      }
+    }
+    for (const operations of [before, after]) expect(operations.join('\n').match(/ LIMIT 1 /g)).toHaveLength(2 * 16);
+    const [whole, code] = await revisions();
+    expect([whole, code]).not.toContainEqual(['initial']);
+    // A graph outside the sub-graph is filled in a write to both: only the whole context graph gets a new revision.
+    await store.insert([`${root}/_verifiable_memory/7`, inCode[0]!].map((graph) => q('urn:next', '"o"', graph)));
+    const [nextWhole, nextCode] = await revisions();
+    expect(nextWhole).not.toEqual(whole);
+    expect(nextCode).toEqual(code);
+  } finally {
+    await adapter.close();
+  }
 });
 
 // The checks above see which requests are sent. This one sees what Blazegraph reads for them, through the store's own insert.
