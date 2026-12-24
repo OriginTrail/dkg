@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
   SettlementChanged, readAtSettlement,
-  type MarketplaceChainAdapter, type SettlementRead, type SettlementSource, type SettlementView,
+  type MarketplaceChainAdapter, type SettlementAncestry, type SettlementRead, type SettlementSource,
 } from '@origintrail-official/dkg-chain';
 import type { BuyerLedger } from './buyer-ledger.js';
 import { budgetOf, isKept, type BudgetCharge as Charge, type BudgetView, type FoundLanded, type HeldReceipt, type LandedAt } from './gateway-book.js';
@@ -22,10 +22,10 @@ export async function lookForLanded(chain: NonceSource, ledger: Unlanded, epoch:
 }
 
 /** What was found landed at the latest block kept that this view's chain has: used there, a nonce is used here. */
-async function foundBefore(reader: SettlementView, latest: LandedAt | undefined): Promise<LandedAt | undefined> {
+async function foundBefore(ancestry: SettlementAncestry, latest: LandedAt | undefined): Promise<LandedAt | undefined> {
   try {
     let kept = latest;
-    while (kept && !(await reader.follows?.(kept.anchor))) kept = kept.earlier;
+    while (kept && !(await ancestry.follows(kept.anchor))) kept = kept.earlier;
     return kept;
   } catch (error) {
     // Not known: every call is asked for. Not at a block that changed, where no read counts.
@@ -114,7 +114,7 @@ async function readBalances(
         const [left, used] = await Promise.all([reader.budgetLeft(id, item.index), reader.budgetUsed(id, item.index)]);
         return { ...item, used, funded: left + used };
       })),
-      foundBefore(reader, latest),
+      reader.ancestry && foundBefore(reader.ancestry, latest),
     ]);
     // Read by number, a nonce is no proof that a call landed which was not seen to.
     const mayCount = ({ released }: Charge) => evidence === 'anchored' || released;
@@ -132,8 +132,8 @@ async function readBalances(
     const isIn = (c: Charge) => mayCount(c) && Boolean(found.has(c.call.callId) || before?.calls.has(c.call.callId));
     const balances = observed.map(item => balanceOf({ ...item, problem }, isIn, evidence === 'anchored'));
     const words = new Set(uncertain.filter(call => found.has(call.callId)).map(wordOf));
-    if (!reader.anchor || words.size <= WORDS_AT_ONCE) return { balances };
-    return { balances, landed: { anchor: reader.anchor, calls: found, before } };
+    if (!reader.ancestry || words.size <= WORDS_AT_ONCE) return { balances };
+    return { balances, landed: { anchor: reader.ancestry.anchor, calls: found, before } };
   });
 }
 

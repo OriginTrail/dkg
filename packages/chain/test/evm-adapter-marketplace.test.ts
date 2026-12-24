@@ -421,9 +421,9 @@ describe('the marketplace mixin on Hardhat', () => {
       expect(await reader.nonceWord(subscriptionId, sellerId, 0n)).toBe(before);
       expect(await reader.budgetLeft(subscriptionId, 0)).toBe(await previous.budgetLeft(subscriptionId, 0));
       // Of the blocks read before, those of its own chain are behind it.
-      expect(await reader.follows!(snapshot.anchor!)).toBe(true);
-      expect(await reader.follows!({ ...snapshot.anchor!, hash: ethers.id('another fork') })).toBe(false);
-      expect(await snapshot.follows!(reader.anchor!)).toBe(false);
+      expect(await reader.ancestry!.follows(snapshot.ancestry!.anchor)).toBe(true);
+      expect(await reader.ancestry!.follows({ ...snapshot.ancestry!.anchor, hash: ethers.id('another fork') })).toBe(false);
+      expect(await snapshot.ancestry!.follows(reader.ancestry!.anchor)).toBe(false);
     }
   });
 });

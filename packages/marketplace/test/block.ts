@@ -14,10 +14,9 @@ export function blocksOf(chain: MarketplaceChainAdapter): (subscriptionId: strin
   return async (subscriptionId, seller) => {
     const both = (read: typeof budgetLeft) => Promise.all([read(subscriptionId, 0), read(subscriptionId, 1)]);
     // The mock answers in the step it is asked in, so these are of one block.
-    const [{ anchor }, left, used, nonces] = await Promise.all([snapshot(), both(budgetLeft), both(budgetUsed), nonceWord(subscriptionId, seller, 0n)]);
+    const [{ ancestry }, left, used, nonces] = await Promise.all([snapshot(), both(budgetLeft), both(budgetUsed), nonceWord(subscriptionId, seller, 0n)]);
     return {
-      anchor,
-      follows: async (earlier) => earlier.number <= anchor!.number,
+      ancestry: { anchor: ancestry!.anchor, follows: async (earlier) => earlier.number <= ancestry!.anchor.number },
       budgetLeft: async (_id, index) => left[index]!,
       budgetUsed: async (_id, index) => used[index]!,
       nonceWord: async () => nonces,

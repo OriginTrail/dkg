@@ -103,8 +103,10 @@ function world(way: Way, seed: number, behind?: number) {
       return of(now, budget);
     });
     return {
-      ...(at && { anchor: { number: at.number, hash: `${at.number}`, storage: '' } }),
-      follows: ({ number }) => slow((now) => number <= now.number),
+      ...(at && { ancestry: {
+        anchor: { number: at.number, hash: `${at.number}`, storage: '' },
+        follows: ({ number }) => slow((now) => number <= now.number),
+      } }),
       budgetLeft: balance('left', (now, budget) => now.value - usedOf(now, budget)),
       budgetUsed: balance('used', usedOf),
       nonceWord: (_id, seller, word) => slow((now) => {

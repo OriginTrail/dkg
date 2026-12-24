@@ -48,10 +48,12 @@ describe('calls found landed before', () => {
     const on = (index: number, total: number) => Math.max(0, Math.ceil((total - index) / budgets));
     /** The view of a block, in which a test may have something fail. */
     const viewOf = (block: Block, over: Partial<SettlementView> = {}): SettlementView => ({
-      anchor: { number: block.number, hash: block.hash, storage: 'storage' },
-      follows: async ({ hash }) => {
-        for (let b: Block | undefined = block; b; b = b.parent) if (b.hash === hash) return true;
-        return false;
+      ancestry: {
+        anchor: { number: block.number, hash: block.hash, storage: 'storage' },
+        follows: async ({ hash }) => {
+          for (let b: Block | undefined = block; b; b = b.parent) if (b.hash === hash) return true;
+          return false;
+        },
       },
       budgetLeft: async (_id, index) => FUNDED - BigInt(on(index, block.landed)) * VALUE,
       budgetUsed: async (_id, index) => BigInt(on(index, block.landed)) * VALUE,
@@ -165,9 +167,9 @@ describe('calls found landed before', () => {
     const block = after(genesis, 2_000);
     await read(block);
     const next = after(block, 2_000);
-    const failing = (error: Error) => viewOf(next, { follows: async () => { throw error; } });
+    const failing = (error: Error) => viewOf(next, { ancestry: { ...viewOf(next).ancestry!, follows: async () => { throw error; } } });
     expect(await read(failing(new Error('offline')))).toEqual({ left: right(), words: upTo(8) });
-    expect(await read(viewOf(next, { follows: undefined, anchor: undefined }))).toEqual({ left: right(), words: upTo(8) });
+    expect(await read(viewOf(next, { ancestry: undefined }))).toEqual({ left: right(), words: upTo(8) });
     // Its own block changed: the read is made again, at a numbered block, where the calls this node saw land count.
     calls.forEach((call) => book.landed(call));
     expect(await read(failing(new SettlementChanged('fork')), next)).toEqual({ left: right(), words: [] });

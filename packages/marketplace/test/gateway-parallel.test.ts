@@ -252,7 +252,7 @@ async function slowed(seed: number, way: Way) {
   /** The latest block, or one of the two before it. */
   const someBlock = async () => {
     const now = await blockAt(id, fixture.seller.gate.identityId);
-    if (blocks.at(-1)?.anchor!.number !== now.anchor!.number) blocks.push(now);
+    if (blocks.at(-1)?.ancestry!.anchor.number !== now.ancestry!.anchor.number) blocks.push(now);
     return blocks.at(-1 - random(Math.min(3, blocks.length)))!;
   };
   const read = <K extends 'budgetLeft' | 'budgetUsed' | 'nonceWord'>(of: K, block?: SettlementView) =>

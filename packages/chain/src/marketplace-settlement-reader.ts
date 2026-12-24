@@ -138,11 +138,13 @@ export async function settlementReader(hubAddress: string, read: Read, reference
     throw new Error('No endpoint could read at the settlement block');
   });
   return {
-    anchor: { number: tip.number, hash, storage },
+    ancestry: {
+      anchor: { number: tip.number, hash, storage },
+      follows: async earlier => earlier.storage === storage && earlier.number <= tip.number && await hashAt(earlier.number) === earlier.hash,
+    },
     budgetLeft,
     budgetUsed,
     nonceWord,
-    follows: async earlier => earlier.storage === storage && earlier.number <= tip.number && await hashAt(earlier.number) === earlier.hash,
     async verifyCanonical() {
       const confirmed = await read('queryInferenceSettlement.verifyCanonical',
         async provider => await canonical(provider) ? true : null, skipMissing);
@@ -178,9 +180,10 @@ async function openView(open: () => Promise<SettlementView>): Promise<{ reader: 
     return answer;
   };
   const view = await classify(open);
+  const { ancestry } = view;
   return {
     reader: {
-      ...(view.anchor && view.follows ? { anchor: view.anchor, follows: classified(earlier => view.follows!(earlier)) } : {}),
+      ...(ancestry && { ancestry: { anchor: ancestry.anchor, follows: classified(earlier => ancestry.follows(earlier)) } }),
       budgetLeft: classified((...args) => view.budgetLeft(...args)),
       budgetUsed: classified((...args) => view.budgetUsed(...args)),
       nonceWord: classified((...args) => view.nonceWord(...args)),

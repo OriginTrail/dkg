@@ -463,10 +463,10 @@ describe.each([
 it('waits for the reads that others led to, though their observer has failed by then, as one may find that the block changed', async () => {
   const anchor = { number: 3, hash: '0x03', storage: '0x33' };
   const follows = vi.fn<() => Promise<boolean>>(last(fork)).mockImplementationOnce(last(async () => false));
-  const { chain, live } = chainWith(unsupported, async () => viewOf({ budgetLeft: unsupported, anchor, follows }));
+  const { chain, live } = chainWith(unsupported, async () => viewOf({ budgetLeft: unsupported, ancestry: { anchor, follows } }));
   // As a gateway does, which looks from one earlier block to the next.
   const observe = ({ reader }: SettlementRead) => Promise.all([reader.budgetLeft('0x', 0), (async () => {
-    for (const number of [2, 1]) if ('follows' in reader) await reader.follows?.({ ...anchor, number });
+    for (const number of [2, 1]) if ('ancestry' in reader) await reader.ancestry?.follows({ ...anchor, number });
   })()]);
   await expect(readAtSettlement(chain, observe)).rejects.toThrow('fork');
   expect(follows).toHaveBeenCalledTimes(2);
@@ -490,13 +490,13 @@ it('gives its observer the block it reads at and what is behind it, where the vi
   const anchor = { number: 2, hash: '0x02', storage: '0x33' };
   const earlier = { number: 1, hash: '0x01', storage: '0x33' };
   const observe = async ({ evidence, reader }: SettlementRead) =>
-    (evidence === 'live' ? [evidence] : [evidence, reader.anchor, await reader.follows?.(earlier)]);
+    (evidence === 'live' ? [evidence] : [evidence, reader.ancestry?.anchor, await reader.ancestry?.follows(earlier)]);
   const follows = vi.fn(async () => true);
-  expect(await readAtSettlement(chainWith(async () => viewOf({ anchor, follows })).chain, observe)).toEqual(['anchored', anchor, true]);
+  expect(await readAtSettlement(chainWith(async () => viewOf({ ancestry: { anchor, follows } })).chain, observe)).toEqual(['anchored', anchor, true]);
   expect(follows).toHaveBeenCalledWith(earlier);
   expect(await readAtSettlement(chainWith(async () => viewOf()).chain, observe)).toEqual(['anchored', undefined, undefined]);
   for (const fails of [unsupported, async () => { throw down; }, async () => { throw new SettlementChanged('fork'); }]) {
-    const { chain } = chainWith(async () => viewOf({ anchor, follows: fails }));
+    const { chain } = chainWith(async () => viewOf({ ancestry: { anchor, follows: fails } }));
     expect(await readAtSettlement(chain, observe)).toEqual(['rechecked', undefined, undefined]);
   }
 });
@@ -518,41 +518,41 @@ describe.each(['hash', 'number'] as const)('the blocks behind that of a read by 
     });
     return { getBlock: async () => TIP, send, blocks };
   }
-  /** The view the production adapter opens over these endpoints. */
+  /** The block that the production adapter reads at over these endpoints, and what is behind it. */
   async function open(...endpoints: Array<ReturnType<typeof endpoint>>) {
-    const view = await adapterOver(hubAddress, ...endpoints).settlementSnapshot(mode);
-    expect(view.anchor).toEqual(TIP);
-    return view;
+    const { ancestry } = await adapterOver(hubAddress, ...endpoints).settlementSnapshot(mode);
+    expect(ancestry!.anchor).toEqual(TIP);
+    return ancestry!;
   }
 
   it('are those of its own chain, whichever endpoint knows them', async () => {
     const whole = endpoint(at(90), TIP);
     for (const others of [[], [endpoint()], [endpoint(TIP)], [endpoint(at(90))]]) {
-      const view = await open(...others, whole);
-      expect(await view.follows(at(90))).toBe(true);
-      expect(await view.follows(at(90, ' of a fork'))).toBe(false);
+      const block = await open(...others, whole);
+      expect(await block.follows(at(90))).toBe(true);
+      expect(await block.follows(at(90, ' of a fork'))).toBe(false);
     }
   });
 
   it('are none that no endpoint knows beside its own', async () => {
-    const view = await open(endpoint(TIP), endpoint(at(90)));
-    expect(await view.follows(at(90))).toBe(false);
+    const block = await open(endpoint(TIP), endpoint(at(90)));
+    expect(await block.follows(at(90))).toBe(false);
   });
 
   it('are told without a request at its own height, for a later one, and for another storage', async () => {
     const provider = endpoint(at(90), TIP, at(101));
-    const view = await open(provider);
+    const block = await open(provider);
     const asked = provider.send.mock.calls.length;
-    expect(await view.follows(TIP)).toBe(true);
-    expect(await view.follows(at(100, ' of a fork'))).toBe(false);
-    expect(await view.follows(at(101))).toBe(false);
-    expect(await view.follows({ ...at(90), storage: otherStorage })).toBe(false);
+    expect(await block.follows(TIP)).toBe(true);
+    expect(await block.follows(at(100, ' of a fork'))).toBe(false);
+    expect(await block.follows(at(101))).toBe(false);
+    expect(await block.follows({ ...at(90), storage: otherStorage })).toBe(false);
     expect(provider.send).toHaveBeenCalledTimes(asked);
   });
 
   it('are not told once its own block was replaced, before the other was read or while it was', async () => {
     const provider = endpoint(at(90), TIP);
-    const view = await open(provider);
+    const own = await open(provider);
     const replace = () => provider.blocks.set(100, at(100, ' of a fork'));
     const answer = provider.send.getMockImplementation()!;
     provider.send.mockImplementation(async (method, params) => {
@@ -560,8 +560,8 @@ describe.each(['hash', 'number'] as const)('the blocks behind that of a read by 
       if (Number(params[0]) === 90) replace();
       return block;
     });
-    await expect(view.follows(at(90))).rejects.toThrow(SettlementChanged);
+    await expect(own.follows(at(90))).rejects.toThrow(SettlementChanged);
     provider.send.mockImplementation(answer);
-    await expect(view.follows(at(90))).rejects.toThrow(SettlementChanged);
+    await expect(own.follows(at(90))).rejects.toThrow(SettlementChanged);
   });
 });

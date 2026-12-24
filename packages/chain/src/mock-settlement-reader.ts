@@ -73,8 +73,10 @@ export class MockSettlement {
     };
     return {
       // One block for each change of the state, all on one chain.
-      anchor: { number: revision, hash: `mock:${revision}`, storage: 'mock' },
-      follows: async earlier => { check(); return earlier.number <= revision; },
+      ancestry: {
+        anchor: { number: revision, hash: `mock:${revision}`, storage: 'mock' },
+        follows: async earlier => { check(); return earlier.number <= revision; },
+      },
       verifyCanonical: async () => check(),
       budgetLeft: async (...args) => { check(); return this.budgetLeft(...args); },
       budgetUsed: async (...args) => { check(); return this.budgetUsed(...args); },
