@@ -54,6 +54,7 @@ import {
 } from './wal.js';
 import { InMemoryProverWal } from './wal.js';
 import { SolvedPeriodSkip } from './solved-period-skip.js';
+import { AnsweredChallenge } from './answered-challenge.js';
 
 import type { TickOutcome, ChallengePeriod } from './prover-outcome.js';
 export type { TickOutcome, ChallengePeriod } from './prover-outcome.js';
@@ -201,6 +202,7 @@ export class RandomSamplingProver {
   private readonly repairOperations = new Set<RandomSamplingRepairOperation>();
   private readonly dataCorruptionCooldown = new Map<bigint, number>();
   private readonly solvedPeriodSkip: SolvedPeriodSkip;
+  private readonly answeredChallenge = new AnsweredChallenge();
   /** The last period with a logged WAL failure: ticks repeat every few seconds, one warning per period is enough. */
   private walFailureLoggedFor?: PeriodKey;
   private readonly localMaterial: LocalChallengeMaterialReader;
@@ -529,9 +531,29 @@ export class RandomSamplingProver {
       });
     }
     if (currentExisting !== null && !currentExisting.solved && !unsolvedStale) {
+      // An RPC endpoint that is behind can still show the challenge this node
+      // has just solved. The contract would refuse a second answer, or compare
+      // it with the next challenge and report a root mismatch for a good asset.
+      if (this.answeredChallenge.matches(currentExisting)) {
+        this.log.warn('rs.tick.answered-challenge-returned', {
+          kaId: currentExisting.knowledgeAssetId.toString(),
+          chunkId: currentExisting.chunkId.toString(),
+          epoch: currentExisting.epoch.toString(),
+          periodStart: currentExisting.activeProofPeriodStartBlock.toString(),
+          reason: 'rpc-endpoint-behind',
+        });
+        return {
+          kind: 'already-solved',
+          period: {
+            epoch: currentExisting.epoch,
+            periodStartBlock: currentExisting.activeProofPeriodStartBlock,
+          },
+        };
+      }
       challenge = currentExisting;
       observedDurationInBlocks = status.proofingPeriodDurationInBlocks;
     } else {
+      this.answeredChallenge.supersede();
       try {
         const created = await this.chain.createChallenge();
         challenge = created.challenge;
@@ -825,6 +847,7 @@ export class RandomSamplingProver {
       throw err;
     }
 
+    this.answeredChallenge.remember(challenge);
     await this.recordTransition(periodKey, 'submitted', {
       kaId: kaId.toString(),
       cgId: cgId.toString(),
