@@ -53,7 +53,7 @@ Do not guess from display names, shorten curator-scoped IDs, or pass `team-notes
 - "The UI shows an old version even after I updated" → run `dkg doctor`; the served-UI / source-mismatch check flags stale browser / PWA / service-worker caches.
 - "I ran `npm install -g @origintrail-official/dkg@latest` but the daemon still reports the old version" → on Edge nodes, run `dkg stop` and then `dkg start` so the daemon picks up the new install (`--timeout <ms>` extends the default 120-second API readiness wait; a “still starting” timeout leaves the daemon running—check `dkg status`). On Core nodes, the slot mechanism gates the visible version on `dkg update`'s atomic swap, not on `npm install -g` directly — use `dkg update` for Core nodes.
 - "A shared-memory query fails just after restart" → on builds with restart-readiness reporting, a local agent reading a graph created on this node can receive `503 CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE` while its catalog authority is loading. Honor `Retry-After` and retry the same read. This is not an empty result or a reason to rewrite/re-share data; access denials for other callers remain unchanged.
-- "Publishing or context-graph registration intermittently fails with an RPC/503 error" → the node uses **multiple chain RPC endpoints with automatic failover**. Each supported network ships a curated set of public RPCs: `chain.rpcUrl` is the primary and `chain.rpcUrls` is an ordered list of backups. A transient failure (rate-limit/timeout/network) on one endpoint silently fails over to the next; on-chain reverts and other application errors do **not** trigger failover. A `503`/`504` from a publish/register/identity/PCA route means **every** configured endpoint was exhausted — retry, or add a faster/private endpoint. Configure backups via `chain.rpcUrls` in `~/.dkg/config.json` or the **"Backup RPC URLs"** prompt in `dkg init`. Precedence: an operator-set `chain.rpcUrls` **replaces** the network defaults; setting only a private `chain.rpcUrl` keeps the public defaults as failover (set `"rpcUrls": []` to opt out). A wrong-chain backup fails the node loudly at startup (provider network-mismatch), never silently. Inspect failover activity at `GET /api/status` → `chain.rpcFailovers` / `chain.rpcExhaustions` / `chain.rpcFailoversByClass`, and per-endpoint reachability at `GET /api/chain/rpc-health`.
+- "Publishing or context-graph registration intermittently fails with an RPC/503 error" → the node uses **multiple chain RPC endpoints with automatic failover**. Each supported network ships a curated set of public RPCs: `chain.rpcUrl` is the primary and `chain.rpcUrls` is an ordered list of backups. A transient failure (rate-limit/timeout/network) on one endpoint silently fails over to the next; on-chain reverts and other application errors do **not** trigger failover. A `503`/`504` from a publish/register/identity/PCA route means **every** configured endpoint was exhausted — retry, or add a faster/private endpoint. Configure backups via `chain.rpcUrls` in `~/.dkg/config.json` or the **"Backup RPC URLs"** prompt in `dkg init`. Precedence: an operator-set `chain.rpcUrls` **replaces** the network defaults; setting only a private `chain.rpcUrl` keeps the public defaults as failover (set `"rpcUrls": []` to opt out). Exception: an exact copy of a former default list, in the same order, follows the current defaults; another order or one more entry keeps your list. A wrong-chain backup fails the node loudly at startup (provider network-mismatch), never silently. Inspect failover activity at `GET /api/status` → `chain.rpcFailovers` / `chain.rpcExhaustions` / `chain.rpcFailoversByClass`, and per-endpoint reachability at `GET /api/chain/rpc-health`.
 - "Background catalog work is consuming too much RPC capacity" → every outbound request, retry, and fallback is governed by one process-wide budget shared by the agent and publisher wallets. The defaults are 10 requests/second total, an 80% foreground reserve (2 requests/second maximum for background RFC-64 work), a 20-request burst, a 256-request bounded queue, and up to 30 seconds of background startup jitter. Override individual values under `chain.rpcRequestBudget` in `~/.dkg/config.json`: `maxRequestsPerSecond`, `foregroundReservePercent`, `burstRequests`, `maxQueueSize`, and `startupJitterMs`. Inspect the minutely `rpc_request_governor` structured log for allowances, queues, deferrals, rejections, and admissions; inspect `GET /api/status` → `rfc64Catalog.authorityRpcCircuit` and `rfc64Catalog.contextGraphs` for authority cooldown and per-CG freshness.
 
 The current operator guidance lives in [Updates & Rollback](https://github.com/OriginTrail/dkg/blob/main/docs/use-dkg/updates-and-rollback.md).
@@ -73,9 +73,10 @@ This node provides a three-layer **verifiable memory system** for AI agents:
 | **Shared Working Memory (SWM)** | Visible to team | Free | Self-attested (gossip replicated) | TTL-bounded |
 | **Verifiable Memory (VM)** | Network-queryable, chain-anchored | Gas + TRAC | Self-attested → endorsed → consensus-verified | Durable |
 
-**What you can do:** create knowledge assertions, import files (PDF, DOCX, Markdown),
-share knowledge with peers, publish to the blockchain, endorse others' knowledge,
-propose M-of-N consensus verification, query across all memory layers, and discover other agents on the network.
+**What you can do:** create knowledge assertions, import files (Markdown, and with a
+document converter on the node also PDF and DOCX), share knowledge with peers, publish
+to the blockchain, endorse others' knowledge, propose M-of-N consensus verification,
+query across all memory layers, and discover other agents on the network.
 
 ## 3. Quick Start
 
@@ -691,11 +692,12 @@ To put an assertion in a sub-graph, pass `subGraphName` on `/api/knowledge-asset
 
 ## 7. File Ingestion
 
-Upload a document (PDF, DOCX, HTML, CSV, Markdown, etc.) and let the node
-extract RDF triples into a WM assertion. Non-Markdown formats may pass through a
-registered converter first; Markdown is parsed directly for frontmatter,
-wikilinks, hashtags, Dataview inline fields, and headings. Extracted triples land
-through the same path as `POST /api/knowledge-assets/{name}/wm/write`.
+Upload a document and let the node extract RDF triples into a WM assertion.
+Markdown is parsed directly for frontmatter, wikilinks, hashtags, Dataview inline
+fields, and headings. PDF, DOCX, PPTX, XLSX, CSV, HTML, EPUB and XML need a
+document converter on the node, and only the types listed under **Available
+extraction pipelines** in section 1 are read. Extracted triples land through the
+same path as `POST /api/knowledge-assets/{name}/wm/write`.
 
 `POST /api/knowledge-assets/{name}/wm/import-file` uses multipart form data:
 
@@ -718,7 +720,7 @@ an `extraction` object with `status` (`in_progress`, `completed`, `skipped`, or
 `mdIntermediateHash`, `error`, `startedAt`, and `completedAt`. A failed write is
 atomic; do not treat a non-zero `tripleCount` on `failed` as partial-write
 evidence. `skipped` usually means no converter was available, so the file was
-stored but no triples were written. `GET /api/knowledge-assets/{name}/wm/extraction-status?contextGraphId=...`
+stored but no triples were written; `skipReason` says why and what to do. `GET /api/knowledge-assets/{name}/wm/extraction-status?contextGraphId=...`
 returns `404` if no import-file record exists or the tracker was TTL-pruned.
 
 ### Imported attachment semantic enrichment

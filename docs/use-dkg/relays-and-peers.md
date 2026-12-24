@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Learn how DKG nodes find and reach each other through relays, and how to check your node's peers and fix its connections behind a router."
 ---
 
 # Relays and Peers

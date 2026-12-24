@@ -24,7 +24,8 @@ const HUB = `0x${'ab'.repeat(20)}`;
 const STORAGE = `0x${'cd'.repeat(20)}`;
 const ROTATED_STORAGE = `0x${'ef'.repeat(20)}`;
 
-const hash = (seed: number): string => `0x${seed.toString(16).padStart(2, '0').repeat(32)}`;
+/** A valid block hash for every height; the tick settles nowhere without one. */
+const hash = (seed: number): string => ethers.toBeHex(seed, 32);
 
 const hubInterface = new ethers.Interface(loadAbi('Hub'));
 const storageInterface = new ethers.Interface(loadAbi('ContextGraphStorage'));
@@ -312,6 +313,125 @@ describe('ChainIndexTick — one log', () => {
     expect(coverage.coveredThroughBlock).toBeLessThan(10_000);
     expect(result.fetchedRows).toBe(0);
     expect(result.pendingWork).toBe(true);
+  });
+
+  it('climbs more than the regular page only while few logs come in', async () => {
+    const store = new MemoryChainEventLogStore();
+    const rig = harness();
+    const index = tick(store, rig.ports, { maxCatchUpBlocks: 9_000, backfillPageBlocks: 2_000 });
+    await index.runOnce(new AbortController().signal);
+    rig.head = { number: 100_000, hash: hash(0x27), timestampSeconds: 1_700_000_000 };
+    const row = creationLog(1, 0, 4n);
+    /** One pass whose range holds `logs` logs: what it asked for, and how far the index is settled after it. */
+    const pass = async (logs: number | Error): Promise<{ from: number; blocks: number; settled: number }> => {
+      rig.logs = ({ toBlock }) => {
+        if (logs instanceof Error) throw logs;
+        return Array.from({ length: logs }, (_, logIndex) => (
+          { ...row, blockNumber: toBlock, blockHash: hash(toBlock), logIndex }
+        ));
+      };
+      const ran = index.runOnce(new AbortController().signal);
+      if (logs instanceof Error) await expect(ran).rejects.toThrow(logs);
+      else await ran;
+      const { fromBlock, toBlock } = rig.requests.at(-1)!;
+      const { settledBlockNumber } = (await store.load(SCOPE))!.cursor;
+      return { from: fromBlock, blocks: toBlock - fromBlock + 1, settled: settledBlockNumber };
+    };
+
+    // A node that just started knows nothing about the logs ahead of it.
+    expect(await pass(0)).toEqual({ from: 96, blocks: 2_000, settled: 2_095 });
+    expect(await pass(20)).toEqual({ from: 2_096, blocks: 9_000, settled: 11_095 });
+    // Each pass goes by the logs of the one before: 8,000 are twice too many.
+    expect(await pass(8_000)).toEqual({ from: 11_096, blocks: 9_000, settled: 20_095 });
+    expect(await pass(9_000)).toEqual({ from: 20_096, blocks: 4_500, settled: 24_595 });
+    expect(await pass(0)).toEqual({ from: 24_596, blocks: 2_000, settled: 26_595 });
+
+    // A failed page settles nothing. Its first blocks come again, as a regular page.
+    expect(await pass(new Error('timeout'))).toEqual({ from: 26_596, blocks: 9_000, settled: 26_595 });
+    expect(await pass(0)).toEqual({ from: 26_596, blocks: 2_000, settled: 28_595 });
+    // A single failure says nothing about the width, however many there are over time.
+    expect(await pass(0)).toEqual({ from: 28_596, blocks: 9_000, settled: 37_595 });
+    expect(await pass(new Error('too many requests'))).toEqual({ from: 37_596, blocks: 9_000, settled: 37_595 });
+    expect(await pass(0)).toEqual({ from: 37_596, blocks: 2_000, settled: 39_595 });
+    expect(await pass(0)).toEqual({ from: 39_596, blocks: 9_000, settled: 48_595 });
+
+    // Two in a row do, also with a narrower page that came back in between.
+    expect(await pass(new Error('timeout'))).toEqual({ from: 48_596, blocks: 9_000, settled: 48_595 });
+    expect(await pass(2_000)).toEqual({ from: 48_596, blocks: 2_000, settled: 50_595 });
+    expect(await pass(0)).toEqual({ from: 50_596, blocks: 4_000, settled: 54_595 });
+    expect(await pass(new Error('timeout'))).toEqual({ from: 54_596, blocks: 9_000, settled: 54_595 });
+    expect(await pass(0)).toEqual({ from: 54_596, blocks: 2_000, settled: 56_595 });
+    expect(await pass(0)).toEqual({ from: 56_596, blocks: 4_500, settled: 61_095 });
+  });
+
+  it('asks for no width again that has failed twice, until it has caught up', async () => {
+    const store = new MemoryChainEventLogStore();
+    // 256 requests of 10 blocks are the most that one read makes for a page.
+    const rig = harness({
+      logs: ({ fromBlock, toBlock }) => {
+        if (toBlock - fromBlock + 1 > 2_560) throw new Error('span too wide');
+        return [];
+      },
+    });
+    const index = tick(store, rig.ports, { maxCatchUpBlocks: 9_000, backfillPageBlocks: 2_000 });
+    await index.runOnce(new AbortController().signal);
+
+    /** Climbs to a new head, and returns the width of every page it asked for. */
+    const climbTo = async (head: number): Promise<number[]> => {
+      rig.head = { number: head, hash: hash(head), timestampSeconds: 1_700_000_000 };
+      rig.requests.length = 0;
+      for (let pass = 0; pass < 100; pass += 1) {
+        await index.runOnce(new AbortController().signal).catch(() => undefined);
+        if ((await store.load(SCOPE))!.cursor.settledBlockNumber === head - 5) break;
+      }
+      return rig.requests.map(({ fromBlock, toBlock }) => toBlock - fromBlock + 1);
+    };
+
+    const widths = await climbTo(50_000);
+    expect(widths.slice(0, 10)).toEqual([2_000, 9_000, 2_000, 9_000, 2_000, 4_500, 2_000, 4_500, 2_000, 2_250]);
+    expect(widths.filter((blocks) => blocks > 2_560)).toEqual([9_000, 9_000, 4_500, 4_500]);
+    expect((await store.load(SCOPE))!.cursor.settledBlockNumber).toBe(49_995);
+
+    // The next time it falls behind, it tries the full width again.
+    expect((await climbTo(100_000)).slice(0, 9))
+      .toEqual([9_000, 2_000, 9_000, 2_000, 4_500, 2_000, 4_500, 2_000, 2_250]);
+  });
+
+  it('climbs at full width again after a confirmed fork, whatever failed before it', async () => {
+    const store = new MemoryChainEventLogStore();
+    const rig = harness();
+    const index = tick(store, rig.ports, { maxCatchUpBlocks: 9_000, backfillPageBlocks: 2_000 });
+    await index.runOnce(new AbortController().signal);
+    const moveHead = (head: number): void => {
+      rig.head = { number: head, hash: hash(head), timestampSeconds: 1_700_000_000 };
+      rig.requests.length = 0;
+    };
+    const widths = (): number[] => rig.requests.map(({ fromBlock, toBlock }) => toBlock - fromBlock + 1);
+
+    // Two wide pages fail, and the ones after them get no wider than half.
+    moveHead(100_000);
+    for (const fails of [false, true, false, true, false, false]) {
+      rig.logs = () => {
+        if (fails) throw new Error('timeout');
+        return [];
+      };
+      const ran = index.runOnce(new AbortController().signal);
+      if (fails) await expect(ran).rejects.toThrow('timeout');
+      else await ran;
+    }
+    expect(widths()).toEqual([2_000, 9_000, 2_000, 9_000, 2_000, 4_500]);
+
+    // The settled block is no longer on the chain: the index starts over at the head.
+    rig.blockHashes.set((await store.load(SCOPE))!.cursor.settledBlockNumber, hash(0xfe));
+    expect((await index.runOnce(new AbortController().signal)).outcome).toBe('fork-suspected');
+    expect((await index.runOnce(new AbortController().signal)).outcome).toBe('tombstoned');
+    expect((await index.runOnce(new AbortController().signal)).outcome).toBe('advanced');
+    expect((await store.load(SCOPE))!.cursor.settledBlockNumber).toBe(99_995);
+
+    moveHead(200_000);
+    await index.runOnce(new AbortController().signal);
+    await index.runOnce(new AbortController().signal);
+    expect(widths()).toEqual([2_000, 9_000]);
   });
 
   it('keeps a caught-up empty head pass pending while historical coverage is incomplete', async () => {

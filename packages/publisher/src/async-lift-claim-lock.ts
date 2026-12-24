@@ -1,6 +1,12 @@
+import { assertNodeTimerDelayMs } from '@origintrail-official/dkg-core';
+import type { AsyncLiftAdmissionContext } from './async-lift-publisher-types.js';
+
+export type AdmissionWait = NonNullable<AsyncLiftAdmissionContext['claimWait']>;
+
 /** Synchronous, best-effort boundary observations; hooks never control lock ownership. */
 export interface ClaimLockObservation {
   queued?: () => void;
+  withdrawn?: () => void;
   acquired?: () => void;
   released?: () => void;
 }
@@ -12,6 +18,7 @@ interface ClaimWaiter {
   readonly granted: Promise<void>;
   readonly grant: () => void;
   bypassed: boolean;
+  withdrawIfExpired?: () => boolean;
 }
 
 export interface ClaimLockQueue {
@@ -30,22 +37,52 @@ export async function withClaimDomainLock<T>(
   kind: ClaimLockKind,
   work: () => Promise<T>,
   observation?: ClaimLockObservation,
+  claimWait?: AdmissionWait,
 ): Promise<T> {
+  // Read and validate caller options before changing the queue.
+  const limit = kind === 'admission' && claimWait
+    ? { timeoutMs: claimWait.timeoutMs, refusal: claimWait.refusal } : undefined;
+  if (limit) assertNodeTimerDelayMs(limit.timeoutMs, 'admission lock wait');
   let grant!: () => void;
-  const granted = new Promise<void>((resolve) => { grant = resolve; });
+  let refuse!: (error: Error) => void;
+  const granted = new Promise<void>((resolve, reject) => { grant = resolve; refuse = reject; });
   const waiter: ClaimWaiter = { kind, granted, grant, bypassed: false };
   let queue = queues.get(key);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const first = queue === undefined;
   if (queue === undefined) {
     queue = { owner: waiter, waiting: [] };
     queues.set(key, queue);
   } else {
+    if (limit) {
+      const waiting = queue.waiting;
+      const deadline = performance.now() + limit.timeoutMs;
+      const withdraw = () => {
+        const index = waiting.indexOf(waiter);
+        if (index < 0) return false;
+        waiting.splice(index, 1);
+        observe(observation, 'withdrawn');
+        refuse(limit.refusal);
+        return true;
+      };
+      waiter.withdrawIfExpired = () => performance.now() >= deadline && withdraw();
+      const expire = () => {
+        const remaining = deadline - performance.now();
+        if (remaining > 0) timer = setTimeout(expire, Math.ceil(remaining));
+        else withdraw();
+      };
+      timer = setTimeout(expire, limit.timeoutMs);
+    }
     queue.waiting.push(waiter);
   }
   // Ownership is reserved before a queued observer can synchronously reenter.
   observe(observation, 'queued');
   if (first) waiter.grant();
-  await waiter.granted;
+  try {
+    await waiter.granted;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
   observe(observation, 'acquired');
   try {
     return await work();
@@ -63,18 +100,26 @@ export async function withClaimDomainLock<T>(
 }
 
 function selectNext(waiting: ClaimWaiter[]): ClaimWaiter | undefined {
-  const head = waiting[0];
-  if (head?.kind === 'admission' && !head.bypassed) {
-    for (let index = 1; index < waiting.length; index += 1) {
-      const candidate = waiting[index]!;
-      if (candidate.kind === 'claim') {
-        head.bypassed = true;
-        return waiting.splice(index, 1)[0];
+  while (waiting.length) {
+    const head = waiting[0]!;
+    if (head.kind !== 'admission') return waiting.shift();
+    if (head.withdrawIfExpired?.()) continue;
+    let bypass = 0;
+    if (!head.bypassed) {
+      for (let index = 1; index < waiting.length; index += 1) {
+        const kind = waiting[index]!.kind;
+        if (kind === 'claim') bypass = index;
+        if (kind !== 'admission') break;
       }
-      if (candidate.kind !== 'admission') break;
     }
+    // The scan can cross the deadline before a delayed timer runs. Commit
+    // neither the grant nor the bypass against a withdrawn head.
+    if (head.withdrawIfExpired?.()) continue;
+    if (!bypass) return waiting.shift();
+    head.bypassed = true;
+    return waiting.splice(bypass, 1)[0];
   }
-  return waiting.shift();
+  return undefined;
 }
 
 function observe(observation: ClaimLockObservation | undefined, phase: keyof ClaimLockObservation): void {

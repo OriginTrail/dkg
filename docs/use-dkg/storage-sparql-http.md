@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Choose where a DKG node keeps its graph data: the default Oxigraph server, Blazegraph, an embedded store or your own SPARQL endpoint."
 ---
 
 # Storage Backends

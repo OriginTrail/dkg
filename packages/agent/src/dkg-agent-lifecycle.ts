@@ -598,6 +598,7 @@ import {
   projectPersistedJoinApprovals,
   type ContextGraphMembershipSnapshot,
 } from './join-approval-restart-projection.js';
+import { reconnectRestoredCurators, type RestoredCurator } from './curator-peer-connection.js';
 import { verifiedCuratorDialAddress } from './curator-dial-address.js';
 import { signsThroughExternalSigner } from './external-author-signing.js';
 import { watchCuratorRegistrationRefusal } from './curator-registration-refusal.js';
@@ -8791,6 +8792,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (!store) return;
     const ctx = createOperationContext('init');
     let authorityBudget: RehydrationAuthorityBudget | undefined;
+    const restoredCurators: RestoredCurator[] = [];
+    const stopSignal = this.node.stopSignal;
     const startupPlan = this.gossipSession.beginDurableStartupPlan(
       this.contextGraphSubscriptionRehydrationAccountedIds,
     );
@@ -9105,6 +9108,14 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               newestApprovalByContextGraph?.get(row.id)?.curatorDialAddress);
           }
         }
+        if (approvedAgentAuthorized && readAuthority.outcome === 'allowed') {
+          const approval = newestApprovalByContextGraph?.get(row.id);
+          if (approval?.curatorPeerId && approval.curatorPeerId !== this.peerId) {
+            restoredCurators.push({
+              contextGraphId: row.id, curatorPeerId: approval.curatorPeerId, address: approval.curatorDialAddress,
+            });
+          }
+        }
         // Upgrade/self-heal path for late private-CG members whose payload and
         // authenticated `_meta` already completed before registration binding
         // persistence was introduced. Do not make them re-download the whole
@@ -9177,6 +9188,12 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       }
       authorityBudget?.dispose();
       startupPlan.finish();
+      // Also for the graphs restored before one failed. Do not block daemon
+      // startup on offline curators or fan out once per graph.
+      if (stopSignal && restoredCurators.length > 0) void reconnectRestoredCurators({
+        node: this.node, peerResolver: this.peerResolver, log: this.log,
+        subscribedContextGraphs: this.subscribedContextGraphs,
+      }, restoredCurators, stopSignal, ctx);
     }
   }
 

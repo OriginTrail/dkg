@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Connect your own application to a DKG node over HTTP: create a draft, read it back, share it and handle errors, with working Node.js code."
 ---
 
 # Integrate an application over HTTP

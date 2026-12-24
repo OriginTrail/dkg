@@ -59,6 +59,13 @@
 .v10-wallet-connect-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-8); }
 .v10-wallet-connect-row > .v10-wallet-connect-btn { align-self: auto; }
 /* With a leading control the row takes the width it needs; the notes keep their own measure. */
+.v10-wallet-connect.compact {
+  min-width: 0;
+  max-width: 420px;
+}
+.v10-wallet-connect.compact .v10-wallet-note {
+  max-width: 420px;
+}
 .v10-wallet-connect.compact:has(> .v10-wallet-connect-row) { max-width: none; }
 .v10-wallet-connect-btn:focus-visible,
 .v10-wallet-provider:focus-visible,
@@ -118,11 +125,13 @@
   color: var(--text-tertiary);
 }
 .v10-wallet-pill-wrap {
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
 }
 .v10-wallet-pill {
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   gap: var(--space-8);
@@ -135,6 +144,13 @@
 .v10-wallet-pill[data-state='wrong-network'] {
   border-color: var(--warning-border);
   background: var(--warning-bg);
+}
+.v10-wallet-pill-main,
+.v10-wallet-pill-provider {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .v10-wallet-pill-main {
   font-family: var(--font-mono);
