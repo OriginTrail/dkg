@@ -404,6 +404,39 @@ describe('a budget that calls at once share', () => {
       await landing;
     });
 
+    it('counts what a call cost that ends while the balance is read at one block', async () => {
+      const before = await blockNow();
+      await land(300_000n);
+      // 1,000,000 left at that block, without the 300,000 that landed.
+      behind(before);
+      const backend = vi.spyOn(seller.services.get(A)!.connector, 'complete');
+      let end!: () => void;
+      backend.mockImplementationOnce(() => new Promise((resolve) => {
+        end = () => resolve({ content: 'x', promptTokens: 19_992, completionTokens: 8 });
+      }));
+      const other = serve(call(300_000n));
+      await until(() => end !== undefined);
+      let answer!: () => void;
+      const answered = new Promise<void>((resolve) => { answer = resolve; });
+      const nonceWord = vi.fn(async (...of: Parameters<SettlementView['nonceWord']>) => {
+        await answered;
+        return before.nonceWord(...of);
+      });
+      vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () => ({ ...before, nonceWord }));
+      const ran = backend.mock.calls.length;
+      const next = serve(call(600_000n));
+      await until(() => nonceWord.mock.calls.length > 0);
+      // The other call's receipt of 200,000 takes the place of the 300,000 it held.
+      end();
+      expect(codeOf(await other)).toBe('ok');
+      expect(seller.ledger.owed(id, 0)).toBe(200_000n);
+      answer();
+      // 500,000 is left.
+      expect(codeOf(await next)).toBe('BudgetExhausted');
+      expect(backend).toHaveBeenCalledTimes(ran);
+      expect(await all(500_000n)).toEqual(['ok']);
+    });
+
     /** How often a balance was read by itself since, and how often one block was. */
     function counted(): () => number[] {
       const reads = [vi.spyOn(chain, 'budgetLeft'), vi.spyOn(chain, 'settlementSnapshot')];
