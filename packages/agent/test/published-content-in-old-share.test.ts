@@ -246,6 +246,22 @@ describe('a published asset held only as an old share', () => {
     await expect(reconcile(target)).resolves.toBe('promoted');
   });
 
+  it('is compared again after half a day, as an endpoint can lag behind the root it gave', async () => {
+    await seedOldShare(ROWS);
+    const leafCount = vi.spyOn(chain, 'leafCount').mockResolvedValueOnce(ROWS.length - 1);
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const target = handler();
+
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    clock.mockReturnValue(now + 11 * 60 * 60 * 1_000);
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    expect(leafCount).toHaveBeenCalledTimes(1);
+
+    clock.mockReturnValue(now + 12 * 60 * 60 * 1_000);
+    await expect(reconcile(target)).resolves.toBe('promoted');
+  });
+
   it('is not stored without a receipt when its Context Graph is private', async () => {
     chain.accessPolicy = 1;
     await seedOldShare(ROWS);

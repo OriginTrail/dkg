@@ -83,12 +83,15 @@ export type PublishedContentInOldShare =
 
 /**
  * Share graphs whose rows don't give the chain's root, with the root and the
- * row count they were compared at. Only a new root or another number of rows
- * (catch-up can still add some) makes comparing them again worthwhile. Kept in
- * memory, so a restart compares each of them once more.
+ * row count they were compared at. A new root or another number of rows
+ * (catch-up can still add some) makes comparing them again worthwhile, and so
+ * does time: with an endpoint that lags behind, or rows replaced during the
+ * read, a share that matches can look different once. Kept in memory, so a
+ * restart compares each of them once more.
  */
-export type UnmatchedOldShares = BoundedLruCache<string, string>;
+export type UnmatchedOldShares = BoundedLruCache<string, { readonly compared: string; readonly at: number }>;
 export const createUnmatchedOldShares = (): UnmatchedOldShares => new BoundedLruCache(5_000);
+const COMPARE_AGAIN_AFTER_MS = 12 * 60 * 60 * 1_000;
 
 /**
  * The rows of the asset's share, if they give the Merkle root the chain has.
@@ -135,7 +138,8 @@ async function compareOldShares(
     // Counted before the read: rows that arrive during it change the count for the next visit.
     const rowCount = await store.countQuads(graphUri, { source: 'agent.finalization.oldShare.count' });
     const compared = `${ethers.hexlify(asset.merkleRoot)}:${rowCount}`;
-    if (unmatched.get(graphUri) === compared) continue;
+    const before = unmatched.get(graphUri);
+    if (before?.compared === compared && Date.now() - before.at < COMPARE_AGAIN_AFTER_MS) continue;
     // Every public row is one leaf, so the chain's count is also the limit of the read.
     const publicTripleCount = await chain.getMerkleLeafCount(asset.kaId);
     if (publicTripleCount < 1) return { status: 'none' };
@@ -146,7 +150,7 @@ async function compareOldShares(
       throw error;
     });
     if (content?.status !== 'verified') {
-      unmatched.set(graphUri, compared);
+      unmatched.set(graphUri, { compared, at: Date.now() });
       continue;
     }
     const assertionVersion = await chain.getMerkleRootCount(asset.kaId);
