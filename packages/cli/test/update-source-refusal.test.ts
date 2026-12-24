@@ -88,6 +88,7 @@ describe('dkg update on a node it cannot update', () => {
       'dkg stop',
       'dkg start',
     ]);
+    expect(text).toContain('If a service starts the node');
     expect(text).not.toContain('git pull');
     expect(text).not.toContain('autoUpdate.source');
   });
@@ -101,6 +102,7 @@ describe('dkg update on a node it cannot update', () => {
       'dkg start',
     ]);
     expect(text).toContain('where a Core Node starts from');
+    expect(text).not.toContain('service'); // no old launcher here, so nothing moves
   });
 
   it('gives the same commands without a version when the registry does not answer', async () => {

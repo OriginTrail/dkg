@@ -118,7 +118,12 @@ export async function describeSourceUpdateRefusal(
       'dkg start',
     ],
     [
-      ...(aside ? ['The first command sets the old `dkg` launcher aside, so that your shell finds the new one.'] : []),
+      ...(aside
+        ? [
+          'The first command sets the old `dkg` launcher aside, so that your shell finds the new one.',
+          'If a service starts the node, put the path that `which dkg` then prints into its start command.',
+        ]
+        : []),
       ...(core ? ['After the install, `dkg update` is the npm version: it puts the new release where a Core Node starts from.'] : []),
       ...(target.status === 'resolved'
         ? []

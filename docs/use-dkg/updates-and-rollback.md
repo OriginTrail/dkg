@@ -65,6 +65,8 @@ The old install script also put a `dkg` launcher in `~/.local/bin`. If your shel
 mv ~/.local/bin/dkg ~/.local/bin/dkg.old
 ```
 
+If a service such as systemd or pm2 starts your node with that file, put the path that `which dkg` prints after the install into its start command. Otherwise the node doesn't come back after a reboot.
+
 In a source checkout, use `git pull && pnpm install && pnpm build` instead, then `dkg stop` and `dkg start`.
 
 If the node or an integration doesn't start, run `dkg doctor` and check [Troubleshooting](troubleshooting.md) before you roll back. If an MCP client lost its connection, `dkg mcp setup --force` writes the entries of all detected clients again. Add `--dry-run` to see the changes first.
