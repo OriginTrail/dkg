@@ -296,10 +296,12 @@ export class SchedulerPressureTracker {
 
   /**
    * Everything the capacity model decides, in one place: which ceilings apply
-   * to a lane, what depth its state is measured against, and whether depth
-   * pressure applies at all. `laneSnapshot` stays a model-agnostic classifier,
-   * so adding a model means extending this descriptor rather than editing the
-   * classifier's branches.
+   * to a lane, what depth is reported against them, and whether depth pressure
+   * applies at all. `laneSnapshot` stays a model-agnostic classifier, so adding
+   * a model means extending this descriptor rather than editing the
+   * classifier's branches. Pools are not a model: where a scheduler declares
+   * them, these figures add them up and `lanePoolPressure` gives the depth that
+   * the lane's state is judged on.
    */
   private laneCapacityFor(lane: string, laneQueued: number): {
     /** Reported ceilings, whether or not depth classification applies. */
@@ -307,10 +309,10 @@ export class SchedulerPressureTracker {
     queueLimit: number | null;
     inflightLimit: number | null;
     /**
-     * The depth and the ceiling the lane's state is classified against, or
-     * `null` when no depth applies to it at all — an unbounded queue, or a lane
-     * with an empty backlog. Carrying the pair together is what keeps "does
-     * depth apply" from being inferred from a nullable ceiling.
+     * The depth and the ceiling the lane's state is classified against (without
+     * pools), or `null` when no depth applies to it at all — an unbounded
+     * queue, or a lane with an empty backlog. Carrying the pair together is what
+     * keeps "does depth apply" from being inferred from a nullable ceiling.
      */
     depthPressure: { queued: number; queueLimit: number } | null;
   } {

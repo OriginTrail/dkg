@@ -1,41 +1,84 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { backpressureRegistry, createOperationContext } from '@origintrail-official/dkg-core';
 import {
   getSyncBackpressureSnapshot, resolveSyncGlobalBackpressure, syncAdmissionWouldBeRefused, withGlobalSyncBackpressure,
 } from '../src/sync/backpressure.js';
 import { tick } from './_helpers/priority-admission.js';
 
+const published = () => backpressureRegistry.capture().schedulers.find(
+  (scheduler) => scheduler.scheduler === 'sync-global',
+);
+const publishedLane = (name: string) => published()!.lanes.find((lane) => lane.lane === name);
+
+let skippedMs = 0;
+
+beforeEach(() => {
+  // A refusal keeps its lane `saturated` for a minute on the scheduler that
+  // all tests share, so each test starts more than a minute after the last.
+  const real = performance.now.bind(performance);
+  skippedMs += 61_000;
+  vi.spyOn(performance, 'now').mockImplementation(() => real() + skippedMs);
+});
+
+afterEach(() => { vi.restoreAllMocks(); });
+
 describe('sync backpressure partitions', () => {
-  // First: a refusal keeps its lane `saturated` for a minute, whatever the queues hold.
   it('reports a full slow queue as saturated whatever room the shared-memory reserve has (#3280)', async () => {
     const ctx = createOperationContext('sync');
     const policy = resolveSyncGlobalBackpressure({ syncAdmission: {} });
     const catchUp = { policy, ctx, label: 'durable:catch-up', lane: 'durable', source: 'catchup-foreground' } as const;
     const gate = Promise.withResolvers<void>();
+    const rejectedBefore = publishedLane('slow')?.rejectedTotal ?? 0;
     // Two slow slots and a foreground queue of eight.
     const calls = Array.from({ length: 10 }, () => withGlobalSyncBackpressure(catchUp, () => gate.promise));
     await tick();
 
     try {
       expect(syncAdmissionWouldBeRefused(policy, catchUp)).toBe(true);
-      const snapshot = backpressureRegistry.capture().schedulers.find(
-        (scheduler) => scheduler.scheduler === 'sync-global',
-      );
-      expect(snapshot!.state).toBe('saturated');
-      expect(snapshot).toMatchObject({
+      expect(published()!.state).toBe('saturated');
+      expect(published()).toMatchObject({
         totals: { queued: 8, queueLimit: 88, inflight: 2, inflightLimit: 11 },
         pools: [
           { pool: 'general', queued: 8, queueLimit: 72, inflight: 2, inflightLimit: 10 },
           { pool: 'shared-memory', queued: 0, queueLimit: 16, inflight: 0, inflightLimit: 1 },
         ],
       });
-      expect(snapshot!.lanes.find((lane) => lane.lane === 'slow')).toMatchObject({
+      expect(publishedLane('slow')).toMatchObject({
         state: 'saturated',
-        rejectedTotal: 0,
+        rejectedTotal: rejectedBefore,
         queued: 8,
         queueLimit: 24,
         poolPressure: { pool: 'general', queued: 8, queueLimit: 8 },
       });
+    } finally {
+      gate.resolve();
+      await Promise.all(calls);
+    }
+  });
+
+  it('judges a lane on the whole general queue once that is full, before the lane has filled its part (#3280)', async () => {
+    const ctx = createOperationContext('sync');
+    const policy = resolveSyncGlobalBackpressure({ syncAdmission: {}, syncGlobalQueueLimit: 4 });
+    const catchUp = { policy, ctx, label: 'durable:catch-up', lane: 'durable', source: 'catchup-foreground' } as const;
+    const gate = Promise.withResolvers<void>();
+    const calls = Array.from({ length: 5 }, () => withGlobalSyncBackpressure(catchUp, () => gate.promise));
+    await tick();
+
+    try {
+      // Three of four: the lane has five places left, and the queue has one for it.
+      expect(syncAdmissionWouldBeRefused(policy, catchUp)).toBe(false);
+      expect(publishedLane('slow')).toMatchObject({
+        state: 'healthy', poolPressure: { pool: 'general', queued: 3, queueLimit: 8 },
+      });
+      calls.push(withGlobalSyncBackpressure(catchUp, () => gate.promise));
+      await tick();
+      expect(syncAdmissionWouldBeRefused(policy, catchUp)).toBe(true);
+      expect(published()!.state).toBe('saturated');
+      expect(publishedLane('slow')).toMatchObject({
+        state: 'saturated', queued: 4, poolPressure: { pool: 'general', queued: 4, queueLimit: 4 },
+      });
+      // Nothing waits in the fast lane, so nothing holds it back.
+      expect(publishedLane('fast')).toMatchObject({ state: 'healthy', queued: 0 });
     } finally {
       gate.resolve();
       await Promise.all(calls);

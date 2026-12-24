@@ -450,20 +450,33 @@ describe('pools of one scheduler (#3280)', () => {
     return records;
   }
 
-  it('is saturated when one pool is full, though no lane is', () => {
+  it('judges a lane on its own part of a pool until the pool is full, then on the pool', () => {
     const tracker = pooledTracker();
-    tracker.enqueue({ lane: 'fast', operation: 'delta' });
+    const lanes = () => tracker.snapshot().lanes.map(({ lane, state, poolPressure }) => ({ lane, state, poolPressure }));
     tracker.enqueue({ lane: 'slow', operation: 'snapshot', pool: '' });
-    const snapshot = tracker.snapshot();
-
-    // 2 of 6 in total, and no lane is near its own part.
-    expect(snapshot).toMatchObject({ state: 'saturated', totals: { queued: 2, queueLimit: 6 } });
-    expect(snapshot.lanes.map(({ lane, state, poolPressure }) => ({ lane, state, poolPressure }))).toEqual([
-      { lane: 'fast', state: 'healthy', poolPressure: { pool: 'general', queued: 1, queueLimit: 4 } },
+    expect(tracker.snapshot().state).toBe('healthy');
+    expect(lanes()).toEqual([
+      { lane: 'fast', state: 'healthy', poolPressure: undefined },
       { lane: 'slow', state: 'healthy', poolPressure: { pool: 'general', queued: 1, queueLimit: 4 } },
     ]);
+
+    // 2 of 6 in total, and no lane is near its own part, but nothing more fits.
+    tracker.enqueue({ lane: 'fast', operation: 'delta' });
+    expect(tracker.snapshot()).toMatchObject({ state: 'saturated', totals: { queued: 2, queueLimit: 6 } });
+    expect(lanes()).toEqual(['fast', 'slow'].map((lane) => (
+      { lane, state: 'saturated', poolPressure: { pool: 'general', queued: 2, queueLimit: 2 } }
+    )));
+  });
+
+  it('names the pools on the scheduler line, which is due when a pool is under pressure and no lane is', () => {
+    const tracker = new SchedulerPressureTracker({
+      scheduler: 'sync-global',
+      now: () => 1_000,
+      capacity: { queueLimit: 4, pools: [{ pool: 'general', queueLimit: 4, inflightLimit: 1, laneQueueLimits: { fast: 4, slow: 4 } }] },
+    });
+    for (const lane of ['fast', 'slow', 'slow']) tracker.enqueue({ lane, operation: 'sync' });
     expect(logged(tracker)).toEqual([expect.objectContaining({
-      lane: 'all', state: 'saturated', queued: 2, queueLimit: 6, pools: snapshot.pools,
+      lane: 'all', state: 'degraded', queued: 3, queueLimit: 4, pools: tracker.snapshot().pools,
     })]);
   });
 

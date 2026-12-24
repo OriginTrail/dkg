@@ -157,7 +157,7 @@ The scheduler gauges carry `scheduler` and `lane` attributes:
 | Metric | Shows |
 | --- | --- |
 | `dkg.backpressure.queue_depth`, `dkg.backpressure.inflight` | This lane's own waiting and running work |
-| `dkg.backpressure.pressure_depth`, `dkg.backpressure.pressure_inflight` | The counts the lane's state is judged on (on `sync-global`: all pools together, see below) |
+| `dkg.backpressure.pressure_depth`, `dkg.backpressure.pressure_inflight` | The counts that belong with `queue_limit` and `inflight_limit`. On `sync-global` they add all pools together, and the state is judged on each pool alone (see below) |
 | `dkg.backpressure.queue_limit`, `dkg.backpressure.inflight_limit` | The configured ceilings |
 | `dkg.backpressure.pool_queue_depth`, `dkg.backpressure.pool_queue_limit`, `dkg.backpressure.pool_inflight`, `dkg.backpressure.pool_inflight_limit` | Each `sync-global` pool against its own limits, with a `pool` attribute instead of `lane` |
 | `dkg.backpressure.oldest_queued_age_ms`, `dkg.backpressure.oldest_active_age_ms` | Head-of-line age and oldest running work |

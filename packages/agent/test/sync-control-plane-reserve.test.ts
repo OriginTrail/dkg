@@ -159,8 +159,14 @@ function published() {
 
 
 let savedEnv: Partial<Record<(typeof SYNC_ENV)[number], string>> = {};
+let skippedMs = 0;
 
 beforeEach(() => {
+  // A refusal keeps its lane `saturated` for a minute on the scheduler that
+  // all tests share, so each test starts more than a minute after the last.
+  const real = performance.now.bind(performance);
+  skippedMs += 61_000;
+  vi.spyOn(performance, 'now').mockImplementation(() => real() + skippedMs);
   savedEnv = {};
   for (const name of SYNC_ENV) {
     if (process.env[name] !== undefined) savedEnv[name] = process.env[name];
@@ -177,8 +183,6 @@ afterEach(() => {
 });
 
 describe('pressure report of the general pool and the reserves (#3280)', () => {
-  // First in this file, and only probing for refusals: a real one keeps its
-  // lane `saturated` for a minute, whatever the queues hold.
   const lane = (name: string) => published()!.lanes.find((row) => row.lane === name);
 
   it('reports a full general queue as saturated whatever room the reserves have', () => withHolds(async (keep) => {

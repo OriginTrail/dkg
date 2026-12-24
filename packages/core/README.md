@@ -98,14 +98,14 @@ The sources divide capacity differently, and every lane row names its model in i
 | `capacityModel` | Meaning | Source |
 | --- | --- | --- |
 | `partitioned` | The lane holds a private queue allocation and fills independently of its neighbours. Nothing validates the scheduler-level limit against the lane allocations — a scheduler may publish their sum (`store` does), or cap its total lower — so read a lane's own limit for lane pressure and the scheduler's for the rollup, and derive neither from the other. | `store`, `store-control-*` |
-| `shared` | Every lane draws on one queue and one concurrency pool. The lane's `queueLimit`/`inflightLimit` **are** that pool's ceilings — the same number on every lane, never to be summed. | `sync-global` |
+| `shared` | No lane holds an allocation of its own: all draw on the scheduler's queue and concurrency. The lane's `queueLimit`/`inflightLimit` **are** the scheduler's ceilings — the same number on every lane, never to be summed. Where the scheduler declares `pools` (below), that number adds the pools up. | `sync-global` |
 
 Three counts sit on every lane row beside the two ceilings, and they differ only under `shared`:
 
 | Field | Meaning |
 | --- | --- |
 | `queued` | This lane's own backlog — *who* is waiting. The attribution signal. |
-| `pressureQueued` | The depth the lane's `state` was classified against, and the numerator that belongs with `queueLimit`. Equal to `queued` for a `partitioned` lane, and the whole pool's depth for a `shared` lane **that has work waiting against a ceiling**. Where no depth applies to a shared lane — an empty backlog, or a pool with no `queueLimit` — nothing was classified on depth and the lane reports its own `queued`, so it never reads as utilized. |
+| `pressureQueued` | The numerator that belongs with `queueLimit` and, on a scheduler without `pools`, the depth the lane's `state` was classified against. Equal to `queued` for a `partitioned` lane, and the whole pool's depth for a `shared` lane **that has work waiting against a ceiling**. Where no depth applies to a shared lane — an empty backlog, or a pool with no `queueLimit` — nothing was classified on depth and the lane reports its own `queued`, so it never reads as utilized. |
 | `pressureInflight` | The count that belongs with `inflightLimit`: this lane's own under a `partitioned` allocation, and on a `shared` row the pool's occupancy, **always** — it has none of `pressureQueued`'s fallbacks, because no state is ever classified on concurrency, so a shared row's ratio is a pool ratio by construction and cannot contradict the row's own state. |
 
 A scheduler that reserves capacity for one kind of work also declares `pools`: the separate queues and slots that its limits add up (`sync-global`: the general pool and its reserves). Its snapshot then lists each pool with its own counts and limits, and `state` is judged on each pool alone. Work counts in the pool it waits in, then in the pool whose slot it holds. The lane rows keep the sums, so on such a scheduler read `pools`, or the row's `poolPressure`: the queue that the lane's `state` was judged on.

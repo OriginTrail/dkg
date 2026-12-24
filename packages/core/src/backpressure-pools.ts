@@ -21,7 +21,11 @@ export function poolSnapshots(
   }));
 }
 
-/** The fullest queue that work of `lane` waits in, or null when none of it waits behind a limit. */
+/**
+ * The fullest queue that work of `lane` waits in, or null when none of it waits
+ * behind a limit. A lane with its own part of a queue is judged on that part
+ * until the whole queue is full: then nothing more of the lane fits either.
+ */
 export function lanePoolPressure(
   pools: readonly SchedulerPoolCapacity[],
   lane: string,
@@ -31,7 +35,7 @@ export function lanePoolPressure(
   const waitedIn = pools.filter(({ pool }) => countIn(ofLane, pool) > 0).map((capacity) => {
     const { pool, laneQueueLimits } = capacity;
     const ownLimit = laneQueueLimits?.[lane];
-    return ownLimit === undefined
+    return ownLimit === undefined || countIn(queued, pool) >= capacity.queueLimit
       ? { pool, queued: countIn(queued, pool), queueLimit: capacity.queueLimit }
       : { pool, queued: countIn(ofLane, pool), queueLimit: ownLimit };
   }).filter(({ queueLimit }) => queueLimit > 0);
