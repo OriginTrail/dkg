@@ -8,7 +8,20 @@ import { basename, delimiter, dirname, join } from 'node:path';
 
 import { CLI_NPM_PACKAGE, releasesDir, repoDir } from '../config.js';
 import type { ManualUpdateState } from './manual-update.js';
-import { resolveNpmVersionTarget, type NpmDistTagsLoader } from './npm-registry.js';
+import {
+  isPrerelease,
+  resolveNpmVersionTarget,
+  type ExplicitNpmUpdateTargetDecision,
+  type NpmDistTagsLoader,
+} from './npm-registry.js';
+
+/** What this run of `dkg update` asked for. */
+export type SourceUpdateRequest = {
+  /** The node's pre-release setting, or `--allow-prerelease`. */
+  allowPrerelease: boolean;
+  /** Checks the version the user named, as for an npm node. Absent when none was named. */
+  resolveTarget?: () => Promise<ExplicitNpmUpdateTargetDecision>;
+};
 
 export type SourceUpdateRefusalDeps = {
   repoDir?: () => string | null;
@@ -20,6 +33,9 @@ export type SourceUpdateRefusalDeps = {
 
 const GUIDE = 'Guide: https://github.com/OriginTrail/dkg/blob/main/docs/use-dkg/updates-and-rollback.md';
 const BUILD_AND_RESTART = ['git pull && pnpm install && pnpm build', 'dkg stop', 'dkg start'];
+// "npm" overrides a network default too, which removing a local setting would not.
+const USE_DKG_UPDATE = `\`dkg update\` works on a node installed from npm (npm install -g ${CLI_NPM_PACKAGE}) `
+  + 'with autoUpdate.source set to "npm" in config.json.';
 
 /** True when this CLI runs from `releases/a` or `releases/b`, built from source there. */
 function runsFromReleaseSlot(root: string | null, releases: string): boolean {
@@ -64,26 +80,28 @@ function message(intro: string[], commands: string[], after: string[] = []): str
 
 export async function describeSourceUpdateRefusal(
   { config, context }: ManualUpdateState,
+  request: SourceUpdateRequest,
   deps: SourceUpdateRefusalDeps = {},
 ): Promise<string> {
+  const setIn = config.autoUpdate?.source ? 'in config.json' : 'in the network\'s defaults, not in config.json';
   if (context.source === 'git') {
     return message(
       [
-        '[dkg update] This node updates from git (autoUpdate.source is "git"), so `dkg update` can\'t update it.',
+        `[dkg update] This node updates from git (autoUpdate.source is "git" ${setIn}), so \`dkg update\` can't update it.`,
         'Unless auto-update is turned off, the running node follows the configured repository and branch by itself.',
       ],
       [],
-      ['To update with `dkg update` instead, remove autoUpdate.source from config.json and run it again.'],
+      [USE_DKG_UPDATE],
     );
   }
   if (context.source === 'monorepo') {
     return message(
       [
-        '[dkg update] autoUpdate.source is "monorepo" in config.json, so `dkg update` can\'t update this node.',
+        `[dkg update] autoUpdate.source is "monorepo" ${setIn}, so \`dkg update\` can't update this node.`,
         'To update the source checkout, run these commands from its root:',
       ],
       BUILD_AND_RESTART,
-      ['To update with `dkg update` instead, remove autoUpdate.source from config.json and run it again.'],
+      [USE_DKG_UPDATE],
     );
   }
   const releases = (deps.releasesDir ?? releasesDir)();
@@ -97,8 +115,17 @@ export async function describeSourceUpdateRefusal(
     );
   }
 
-  const target = await resolveNpmVersionTarget(context.allowPrerelease, context.channel, deps.loadDistTags);
-  const version = target.status === 'resolved' ? target.version : '<version>';
+  let version = '<version>';
+  if (request.resolveTarget) {
+    const decision = await request.resolveTarget();
+    if (decision.status !== 'allowed') return `[dkg update] Refusing to update: ${decision.reason}.`;
+    version = decision.version;
+  } else {
+    const newest = await resolveNpmVersionTarget(request.allowPrerelease, context.channel, deps.loadDistTags);
+    if (newest.status === 'resolved') version = newest.version;
+  }
+  // The `dkg update` that npm installs applies the node's own pre-release setting.
+  const allow = !context.allowPrerelease && isPrerelease(version) ? ' --allow-prerelease' : '';
   const homeDir = deps.homeDir ?? homedir();
   const launcher = findOldLauncher(deps.pathEnv ?? process.env.PATH ?? '', homeDir);
   const aside = launcher ? shellPath(launcher, homeDir) : null;
@@ -114,7 +141,7 @@ export async function describeSourceUpdateRefusal(
       ...(aside ? ['hash -r'] : []),
       // A Core Node starts from its release slot, so the new version has to go
       // there too. An Edge Node starts from the npm install itself.
-      ...(core ? [`dkg update ${version}`] : ['dkg stop']),
+      ...(core ? [`dkg update ${version}${allow}`] : ['dkg stop']),
       'dkg start',
     ],
     [
@@ -125,9 +152,9 @@ export async function describeSourceUpdateRefusal(
         ]
         : []),
       ...(core ? ['After the install, `dkg update` is the npm version: it puts the new release where a Core Node starts from.'] : []),
-      ...(target.status === 'resolved'
-        ? []
-        : ['The npm registry gave no version: put the one you want in place of <version>.']),
+      ...(version === '<version>'
+        ? ['The npm registry gave no version: put the one you want in place of <version>.']
+        : []),
     ],
   );
 }

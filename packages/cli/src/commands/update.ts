@@ -14,7 +14,10 @@ import {
   type ManualUpdatePreflightResult,
   type ManualUpdateState,
 } from '../update/manual-update.js';
-import { describeSourceUpdateRefusal } from '../update/source-update-refusal.js';
+import {
+  describeSourceUpdateRefusal,
+  type SourceUpdateRequest,
+} from '../update/source-update-refusal.js';
 
 type ManualUpdateWorkflowOptions = {
   versionOrRef?: string;
@@ -47,7 +50,7 @@ export type ManualUpdateDependencies = {
     version: string,
     log: (message: string) => void,
   ) => Promise<ManualUpdateInstallResult>;
-  describeSourceRefusal: (state: ManualUpdateState) => Promise<string>;
+  describeSourceRefusal: (state: ManualUpdateState, request: SourceUpdateRequest) => Promise<string>;
 };
 
 function createDefaultManualUpdateDependencies(): ManualUpdateDependencies {
@@ -87,6 +90,11 @@ function consumeAutomaticCheck(
       return exhaustive;
     }
   }
+}
+
+/** `v1.2.3` and `refs/tags/v1.2.3` both name `1.2.3`. */
+function requestedTarget(versionOrRef: string | undefined): string | null {
+  return versionOrRef?.replace(/^refs\/tags\/v?/, '').replace(/^v/, '') || null;
 }
 
 export async function runManualUpdateWorkflow(
@@ -129,10 +137,7 @@ export async function runManualUpdateWorkflow(
       return { exitCode: 2 };
     }
 
-    let version = options.versionOrRef ?? null;
-    if (version) {
-      version = version.replace(/^refs\/tags\/v?/, '').replace(/^v/, '');
-    }
+    let version = requestedTarget(options.versionOrRef);
     if (version) {
       const gate = await deps.resolveExplicitTarget(version, allowPre);
       if (gate.status !== 'allowed') {
@@ -164,7 +169,11 @@ export async function runManualUpdateWorkflow(
     return { exitCode: 0 };
   }
 
-  error(await deps.describeSourceRefusal(state));
+  const requested = requestedTarget(options.versionOrRef);
+  error(await deps.describeSourceRefusal(state, {
+    allowPrerelease: allowPre,
+    ...(requested ? { resolveTarget: () => deps.resolveExplicitTarget(requested, allowPre) } : {}),
+  }));
   return { exitCode: 1 };
 }
 

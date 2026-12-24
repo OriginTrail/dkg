@@ -6,8 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runManualUpdateWorkflow, type ManualUpdateDependencies } from '../src/commands/update.js';
 import type { DkgConfig } from '../src/config.js';
 import { loadManualUpdateState, type ManualUpdateState } from '../src/update/manual-update.js';
-import type { NpmDistTagsResult } from '../src/update/npm-registry.js';
-import { describeSourceUpdateRefusal } from '../src/update/source-update-refusal.js';
+import { resolveExplicitNpmUpdateTarget, type NpmDistTagsResult } from '../src/update/npm-registry.js';
+import {
+  describeSourceUpdateRefusal,
+  type SourceUpdateRequest,
+} from '../src/update/source-update-refusal.js';
 
 const PUBLISHED: NpmDistTagsResult = { status: 'ok', tags: { latest: '10.0.1', mainnet: '10.0.2' } };
 const UNREACHABLE: NpmDistTagsResult = {
@@ -45,16 +48,27 @@ describe('dkg update on a node it cannot update', () => {
     root?: string;
     registry?: NpmDistTagsResult;
     check?: boolean;
+    versionOrRef?: string;
+    allowPrerelease?: boolean;
+    localSource?: 'git' | 'monorepo';
   } = {}) {
     const loadDistTags = vi.fn(async () => options.registry ?? PUBLISHED);
     const applyUpdate = vi.fn();
     const stderr: string[] = [];
     const deps = {
       loadState: async () => ({
-        config: { nodeRole: options.nodeRole } as DkgConfig,
+        config: {
+          nodeRole: options.nodeRole,
+          ...(options.localSource ? { autoUpdate: { source: options.localSource } } : {}),
+        } as DkgConfig,
         context: { installMode: 'source', allowPrerelease: false, channel: 'mainnet', ...options.context },
       }),
-      describeSourceRefusal: (state: ManualUpdateState) => describeSourceUpdateRefusal(state, {
+      resolveExplicitTarget: (target: string, allowPrerelease: boolean) =>
+        resolveExplicitNpmUpdateTarget(target, allowPrerelease, loadDistTags),
+      describeSourceRefusal: (
+        state: ManualUpdateState,
+        request: SourceUpdateRequest,
+      ) => describeSourceUpdateRefusal(state, request, {
         repoDir: () => options.root ?? join(releases, 'current'),
         releasesDir: () => releases,
         homeDir: home,
@@ -64,7 +78,8 @@ describe('dkg update on a node it cannot update', () => {
       applyUpdate,
     } as unknown as ManualUpdateDependencies;
 
-    const outcome = await runManualUpdateWorkflow({ check: options.check }, deps, {
+    const { check, versionOrRef, allowPrerelease } = options;
+    const outcome = await runManualUpdateWorkflow({ check, versionOrRef, allowPrerelease }, deps, {
       writeStdout: () => undefined,
       writeStderr: (message) => stderr.push(message),
     });
@@ -131,14 +146,65 @@ describe('dkg update on a node it cannot update', () => {
   });
 
   it.each([
-    ['git', []],
-    ['monorepo', ['git pull && pnpm install && pnpm build', 'dkg stop', 'dkg start']],
-  ] as const)('speaks only of autoUpdate.source = "%s" when that is set', async (source, expected) => {
-    const { text, commands, loadDistTags } = await update({ context: { source } });
+    ['10.0.0', '10.0.0'],
+    ['v10.0.0', '10.0.0'],
+    ['refs/tags/v10.0.0', '10.0.0'],
+    ['latest', '10.0.1'], // the node's own channel, mainnet, points at 10.0.2
+  ])('gives the commands for the version asked for (%s)', async (versionOrRef, version) => {
+    const { commands } = await update({ nodeRole: 'core', versionOrRef });
 
-    expect(text).toContain(`"${source}"`);
+    expect(commands).toEqual([
+      `npm install -g @origintrail-official/dkg@${version}`,
+      `dkg update ${version}`,
+      'dkg start',
+    ]);
+  });
+
+  it('refuses a version that an npm node would refuse', async () => {
+    const { text, commands } = await update({ versionOrRef: '10.1.0-rc.1' });
+
+    expect(text).toContain('Refusing to update');
+    expect(text).toContain('--allow-prerelease');
+    expect(commands).toEqual([]);
+  });
+
+  it.each([
+    ['named', '10.1.0-rc.1'],
+    ['newest on the channel', undefined],
+  ])('keeps --allow-prerelease for a pre-release that is %s', async (_, versionOrRef) => {
+    const { commands } = await update({
+      nodeRole: 'core',
+      versionOrRef,
+      allowPrerelease: true,
+      registry: { status: 'ok', tags: { mainnet: '10.1.0-rc.1' } },
+    });
+
+    expect(commands).toEqual([
+      'npm install -g @origintrail-official/dkg@10.1.0-rc.1',
+      'dkg update 10.1.0-rc.1 --allow-prerelease',
+      'dkg start',
+    ]);
+  });
+
+  const checkoutCommands = ['git pull && pnpm install && pnpm build', 'dkg stop', 'dkg start'];
+
+  it.each([
+    ['git', 'config.json', []],
+    ['git', 'the network\'s defaults', []],
+    ['monorepo', 'config.json', checkoutCommands],
+    ['monorepo', 'the network\'s defaults', checkoutCommands],
+  ] as const)('says that autoUpdate.source = "%s" comes from %s', async (source, from, expected) => {
+    const { text, commands, loadDistTags } = await update({
+      context: { source },
+      ...(from === 'config.json' ? { localSource: source } : {}),
+    });
+
+    expect(text).toContain(from === 'config.json'
+      ? `"${source}" in config.json`
+      : `"${source}" in the network's defaults, not in config.json`);
+    expect(text).toContain('works on a node installed from npm');
+    expect(text).toContain('autoUpdate.source set to "npm" in config.json');
     expect(commands).toEqual(expected);
-    expect(text).not.toContain('npm install -g');
     expect(text).not.toContain('set up from source');
     expect(loadDistTags).not.toHaveBeenCalled();
   });
