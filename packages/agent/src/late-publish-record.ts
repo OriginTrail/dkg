@@ -17,7 +17,7 @@
 import { createRpcTimeoutError, type CanonicalFinalizationReceipt, type OnChainPublishResult } from '@origintrail-official/dkg-chain';
 import { assertionLifecycleUri, contextGraphMetaUri, createOperationContext } from '@origintrail-official/dkg-core';
 import {
-  VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, computePrivateRootV10, withKeyedLocks,
+  VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, computePrivateRootV10, isDefinitivePreAcceptanceSendFailure, withKeyedLocks,
   type AsyncKnowledgeAssetVmPublishRecoveryInput, type KnowledgeAssetVmPublishRequest, type PhaseCallback,
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, PrivateContentStore, deleteByPatternWithoutCount } from '@origintrail-official/dkg-storage';
@@ -79,6 +79,17 @@ function runtimeOf(agent: DKGAgent): Runtime {
   return runtime;
 }
 
+/** Did `work` succeed within the time a publish waits for its record? */
+async function succeedsInTime(work: Promise<void>): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<boolean>((resolve) => { timer = setTimeout(resolve, KEEP_WAIT_MS, false); });
+  try {
+    return await Promise.race([work.then(() => true, () => false), limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const bareRoot = (root?: string | null): string | undefined => root?.toLowerCase().replace(/^0x/, '') || undefined;
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
@@ -99,14 +110,13 @@ export async function publishKeepingTransactions<T>(
     if ('error' in read) throw read.error;
     await keepTransaction(agent, { txHash, signedAtMs, request: read.request });
   };
+  const signed: { readonly txHash: string; written: Promise<void> }[] = [];
   const keep = async (txHash: string): Promise<void> => {
     const signedAtMs = Date.now();
     const first = write(txHash, signedAtMs);
-    let timer: NodeJS.Timeout | undefined;
-    const limit = new Promise<boolean>((resolve) => { timer = setTimeout(resolve, KEEP_WAIT_MS, false); });
-    const kept = await Promise.race([first.then(() => true, () => false), limit]);
-    clearTimeout(timer);
-    if (kept) return;
+    const entry = { txHash, written: first };
+    signed.push(entry);
+    if (await succeedsInTime(first)) return;
     // The send goes on now; a write that failed is tried once more beside it.
     const again = first
       .catch(async () => { await delay(KEEP_RETRY_DELAY_MS); await write(txHash, signedAtMs); })
@@ -115,7 +125,20 @@ export async function publishKeepingTransactions<T>(
         `Publish transaction ${txHash} of "${name}" is not kept; if it is mined after this publish stops `
           + `waiting, the asset is not recorded as published: ${errorText(error)}`,
       ));
+    entry.written = again;
     void agent['workLifetime']?.track(again);
+  };
+  /**
+   * The queued lane's rule: a refusal for funds proves that no endpoint took the transaction, so a repeat need not
+   * wait for it. In every other case, also with a speed-up or a second publish of the asset beside this one, it stays.
+   */
+  const forgetRefused = async (error: unknown): Promise<void> => {
+    const [only, ...others] = signed;
+    if (!only || others.length > 0 || !isDefinitivePreAcceptanceSendFailure(error)) return;
+    if (!await succeedsInTime(only.written) || publishing.get(kaUal) !== 1) return;
+    // Two records of one hash: an earlier publish signed the same bytes, and this refusal says nothing about that one.
+    const records = (await readRecords(agent, kaUal)).filter(({ txHash }) => txHash === only.txHash);
+    if (records.length === 1) await forgetTransaction(agent, only.txHash);
   };
   // Only a signed transaction makes this wait: the publisher awaits that phase before it sends
   // (`createWriteAheadHook`) and calls every other one without awaiting it.
@@ -126,6 +149,10 @@ export async function publishKeepingTransactions<T>(
   publishing.set(kaUal, (publishing.get(kaUal) ?? 0) + 1);
   try {
     return await publish(onPhase);
+  } catch (error) {
+    // A record that cannot be removed only holds a repeat back for a while.
+    await forgetRefused(error).catch(() => undefined);
+    throw error;
   } finally {
     const others = publishing.get(kaUal)! - 1;
     if (others > 0) publishing.set(kaUal, others);

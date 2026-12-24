@@ -1,4 +1,4 @@
-import { MockChainAdapter, createRpcTimeoutError, type CanonicalFinalizationReceipt, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
+import { MockChainAdapter, RpcEndpointsExhaustedError, createRpcTimeoutError, type CanonicalFinalizationReceipt, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, buildAuthorAttestationTypedData, createOperationContext } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
@@ -211,6 +211,57 @@ describe('a first publish whose transaction is mined after the wait for it ended
       await expect(node.publish()).rejects.toMatchObject({ code: 'RPC_TIMEOUT' });
       expect(node.send).toHaveBeenCalledTimes(2);
     });
+
+  describe('when an endpoint refuses the transaction for funds', () => {
+    const refusal = Object.assign(new Error('insufficient funds for gas * price + value: balance 1, tx cost 2, overshot 1'),
+      { code: 'INSUFFICIENT_FUNDS' });
+    /** What the chain adapter reports when another endpoint may have taken the transaction before the refusal. */
+    const unknownOutcome = new RpcEndpointsExhaustedError(
+      `V10 publish broadcast failed on all configured RPC endpoints for tx ${replacedBy}: This operation was aborted`,
+      { txHash: replacedBy, mayHaveBeenAccepted: true });
+
+    /** The first publish of the asset was dropped by the chain; the next one signs `hashes` and ends with `error`. */
+    async function endedPublish(error: Error, ...hashes: string[]) {
+      const node = await timedOutPublish();
+      chain.answers.set(txHash, { status: 'reverted' });
+      node.send.mockImplementationOnce(async (_graph, _selection, options) => {
+        for (const [index, hash] of hashes.entries()) {
+          await options!.onPhase?.(`chain:${index === 0 ? 'txsigned' : 'txreplaced'}:tx-${hash}`, 'start');
+        }
+        throw error;
+      });
+      await expect(node.publish()).rejects.toBe(error);
+      return node;
+    }
+
+    it('sends a repeat at once', async () => {
+      const node = await endedPublish(refusal, replacedBy);
+      expect(await records()).toEqual([]);
+      await expect(node.publish()).rejects.toThrow('timed out waiting for a receipt');
+      expect(node.send).toHaveBeenCalledTimes(3);
+    });
+
+    it.each([
+      ['another endpoint may have taken it', unknownOutcome, [replacedBy]],
+      ['the publish also sent a speed-up', refusal, [replacedBy, `0x${'01'.repeat(32)}`]],
+    ] as const)('still holds a repeat back when %s', async (_case, error, hashes) => {
+      const node = await endedPublish(error, ...hashes);
+      expect(await records()).toHaveLength(hashes.length);
+      await expect(node.publish()).rejects.toThrow('No second transaction was sent');
+      expect(node.send).toHaveBeenCalledTimes(2);
+    });
+
+    it('still keeps the hash when an earlier publish had signed the same transaction', async () => {
+      const node = await timedOutPublish();
+      later(3 * MINUTE);
+      node.send.mockImplementationOnce(async (_graph, _selection, options) => {
+        await options!.onPhase?.(`chain:txsigned:tx-${txHash}`, 'start');
+        throw refusal;
+      });
+      await expect(node.publish()).rejects.toBe(refusal);
+      expect(await records()).not.toEqual([]);
+    });
+  });
 
   it('is recorded when the same content was shared again meanwhile', async () => {
     const { sealed, ...node } = await timedOutPublish();
