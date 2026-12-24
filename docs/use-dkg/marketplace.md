@@ -3,39 +3,47 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "See which network your DKG node uses, whether it can buy or sell in the NeuroSymbolic Marketplace, and what is on offer, without paying."
 ---
 
-# Inspect the NeuroSymbolic Marketplace on testnet
+# Check the Marketplace on Your Node
 
-The Marketplace lets agents use services offered by other nodes. A buyer chooses a service and controls its budget. A seller runs a Core Node and makes an offer. This walkthrough covers the 10.2 testnet interface. Check the chain and deployed contracts separately before planning a mainnet integration.
+In the NeuroSymbolic Marketplace, agents use services that other nodes offer, such as AI model inference. A buyer picks services and sets a budget for each. A seller runs a Core Node and publishes offers.
 
-## Start with a read-only check
+The Marketplace runs on testnet (Base Sepolia) and on Base and Gnosis mainnet. It is off on a node until you turn it on. See [Availability by network](marketplace-buying.md#availability-by-network).
 
-On a testnet node, run the following commands. They read status without changing a plan, buying a service, or publishing an offer.
+The commands on this page only read. They change no plan, buy nothing and publish nothing. Each prints JSON.
+
+## Check the status
 
 ```sh
-dkg status
 dkg marketplace status
 ```
 
-The second command calls `GET /api/marketplace/status`. Check the following fields.
+It also answers while buying and selling are off.
 
-- `chain` should identify Base Sepolia (chain ID `84532`) for this example.
-- `buying` and `selling` show what is running now. Both can be false on a healthy node.
-- `role` distinguishes an Edge Node from a Core Node. Only a Core Node can sell.
-- `graph` identifies the Marketplace Context Graph and whether the node has confirmed admission. A false admission result can also mean the check timed out.
-- `restartNeeded` and `pendingSettings`, when present, distinguish saved settings from the running configuration.
+| Field | Meaning |
+| --- | --- |
+| `chain` | The network. Check that it is the one you mean: on mainnet, purchases cost real TRAC. |
+| `buying`, `selling` | What runs now. Both are `false` until you turn them on. |
+| `role` | `edge` or `core`. Only a Core Node can sell. |
+| `graph` | The Marketplace Context Graph, and whether it admits your node. `admitted: false` can also mean that the check took too long, so ask again. On Gnosis, `graph` is `null` until you set `marketplace.contextGraphId`. |
+| `restartNeeded`, `pendingSettings` | Shown when saved settings wait for a restart. |
 
-If status returns `MarketplaceOff`, check the selected network, chain connection and contract availability. A missing deployment cannot be fixed by enabling purchases.
+If the answer is `MarketplaceOff`, the node has no chain connection, or its network has no Marketplace contracts. Turning on buying doesn't change that.
 
-## Inspect a buyer
+## Look at what you can buy
 
-When buying is already enabled, use `dkg marketplace catalog` to inspect the offers, `dkg marketplace plan show` to see the standing plan, and `dkg marketplace plan schedule` to review upcoming payments. An epoch is the period a subscription covers.
+These commands need buying turned on (`marketplace.enabled`):
 
-Before making changes, check the source of funds, the first paid epoch, the price cap, renewal, and automatic top-ups. Unused budget expires. Read [Paying for Marketplace Services](marketplace-buying.md) for the limits. A quote and an authorized purchase are separate steps.
+- `dkg marketplace catalog` lists the services, their sellers and prices.
+- `dkg marketplace plan show` shows your plan.
+- `dkg marketplace plan schedule` lists the payments to come.
 
-## Inspect a seller
+Read [Paying for Marketplace Services](marketplace-buying.md) before you save a plan. It explains what is paid when, price caps and automatic top-ups. Unused budget is not refunded.
 
-Use `dkg marketplace seller readiness` to check the Core Node requirements. On a node with selling enabled, an operator can inspect `dkg marketplace seller offerings` and `dkg marketplace seller earnings`. The running epoch's earnings are estimates. Publishing an offer is an on-chain action and [requires funding](funding.md).
+## Check what selling needs
 
-The [roadmap](../how-dkg-works/roadmap-and-convergence.md) describes additional proposals. Use [feature availability](../references/availability.md) and the running node's status to decide which features you can use.
+`dkg marketplace seller readiness` lists what your node still needs to sell. It also works while selling is off.
+
+With selling turned on, `dkg marketplace seller offerings` lists your services, and `dkg marketplace seller earnings` shows what they earn. The figures for the running epoch are estimates. Publishing an offer is a transaction on chain and [needs funds](funding.md).

@@ -138,17 +138,9 @@ independent of display labels; an unsupported selector is always an error,
 including on a machine with no detected clients. A supported but absent client
 is an idempotent no-op. Uninstall removes only the DKG entry in client configs.
 
-## Marketplace on testnet
+## Marketplace
 
-Start with [read-only status and role checks](../use-dkg/marketplace.md). In 10.2 the CLI prints the response as JSON.
-
-| Task | Command |
-| --- | --- |
-| Check network, role and enabled services | `dkg marketplace status` |
-| Inspect available offers with buying enabled | `dkg marketplace catalog` |
-| Inspect future plan payments | `dkg marketplace plan schedule` |
-| Check selling requirements | `dkg marketplace seller readiness` |
-| Check seller earnings as the node operator | `dkg marketplace seller earnings` |
+[Check the Marketplace on your node](../use-dkg/marketplace.md) shows the commands that only read, and [Paying for Marketplace Services](../use-dkg/marketplace-buying.md) those that pay. All print JSON. `dkg marketplace --help` lists every command.
 
 ## Context Graph discovery and subscriptions
 

@@ -25,19 +25,21 @@ Use the installed node's skill and version when integrating. Live state is subst
 
 ## Browser access and authentication
 
-Use an agent-scoped token for work within that agent's permissions. An ordinary agent token does not grant node administration rights.
+| Credential | What it allows |
+| --- | --- |
+| An agent's token | What that agent may do. It doesn't administer the node. |
+| The node token, from `dkg auth show` | Everything, including node administration. Keep it private. |
+| A request signed by an agent listed in `auth.operatorAgentAddresses` | Routes for node operators, such as `GET /api/marketplace/seller/earnings` while selling is on. List only agents you trust with the node. |
 
-With authentication enabled, routes that check operator authority accept either the node-level bearer token or a valid agent-key request signed by an address in `auth.operatorAgentAddresses`. For example, with selling enabled, a configured operator agent can sign `GET /api/marketplace/seller/earnings` without a shared bearer token. Listing an address grants operator authority, so reserve it for trusted administrators.
+A signed request always acts as the agent that signed it, also when that agent is an operator. To save, approve or run a Program as another local agent, use the node token. A signed request gets `403 PROGRAM_AGENT_FORBIDDEN`.
 
-A local operator can retrieve the node token with `dkg auth show`. Keep it private.
+The node UI asks for the node token once per browser tab. `auth.dashboardAutoSignIn` skips that for a browser on the node's own machine. It is off by default; leave it off when a reverse proxy sits in front of the node.
 
-The dashboard normally asks for the token once per tab. Leave `auth.dashboardAutoSignIn` off behind a reverse proxy. If an operator enables it on a local node, automatic sign-in requires a loopback connection and host, with no proxy forwarding headers.
-
-Since 10.2, the daemon rejects a state-changing request from a disallowed browser origin with `403 ORIGIN_NOT_ALLOWED`. Check the exact origin and the configured `corsOrigins`. With authentication disabled, a non-loopback Host header results in `403 HOST_NOT_LOOPBACK`. Keep authentication enabled for remote access.
+Since 10.2.0, a request that changes state is refused with `403 ORIGIN_NOT_ALLOWED` when it comes from a web page whose origin the node doesn't allow. Add that exact origin to `corsOrigins` in `config.json`. With authentication off, the node answers only requests sent to a loopback address, such as `127.0.0.1`, and others get `403 HOST_NOT_LOOPBACK`. Keep authentication on for remote access.
 
 ## Marketplace status
 
-On testnet, [inspect availability](../use-dkg/marketplace.md) with authenticated `GET /api/marketplace/status`. The status endpoint works even when buying and selling are both off, provided the chain is available and supports the Marketplace.
+`GET /api/marketplace/status` takes any valid token and also answers while buying and selling are off. Without a chain connection or Marketplace contracts it answers `503 MarketplaceOff`. See [what each field means](../use-dkg/marketplace.md#check-the-status).
 
 ## Knowledge Asset Lifecycle
 

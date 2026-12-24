@@ -13,27 +13,37 @@ description: "Update a DKG node, go back to the previous version safely, and see
 
 ## Check before updating
 
-For a packaged installation, first check the installed version, running node and available update.
-
 ```sh
 dkg --version
 dkg status
 dkg update --check
 ```
 
-Record the current version, check wallet and daemon status, finish long-running imports or publisher jobs, and back up the node before upgrading. Review the [changelog for the target version](https://github.com/OriginTrail/dkg/blob/main/CHANGELOG.md) and the [rollback constraints](#rolling-back) below.
+1. Note the version you run now.
+2. Read "Before you update" in the [release notes](https://github.com/OriginTrail/dkg/releases) of the new version and of those in between.
+3. Let long imports and publisher jobs finish.
+4. Back up the node: its home folder (`~/.dkg` or `DKG_HOME`), and the store if it lives somewhere else. Stop the node while you copy.
 
 ### Moving to 10.2
 
-- Check the [Node.js release](#nodejs-security-releases) on each host. Browser clients that change state should check [API origin handling](../references/api.md#browser-access-and-authentication).
-- **Check Marketplace renewals before rollback.** A 10.1.4 buyer can pay for the current epoch as soon as it starts, even if 10.2.1 scheduled the plan for the next epoch. In a [local rollback check](../references/release-validation-10-2-1.md#marketplace-rollback), the first renewal spent 50 test TRAC. If you want to prevent a purchase, stop the node and disable buying (`marketplace.enabled` set to `false`) before starting the older version. Review [subscriptions and budgets](marketplace-buying.md) before re-enabling it.
-- In 10.2.1, `"autoUpdate": false` in `config.json` disables automatic updates. Review this setting if you rely on unattended updates.
+- Check the [Node.js release](#nodejs-security-releases) on each host.
+- If a web page of your own changes data through the node's API, add its origin to `corsOrigins`. See [Browser access](../references/api.md#browser-access-and-authentication).
+- `"autoUpdate": false` in `config.json` turns automatic updates off from 10.2.1. Earlier releases ignored it.
+- If the node buys in the Marketplace, read [what to do before you go back](#marketplace-plans-when-you-go-back) to a release before 10.2.0.
 
 ## Install and verify
 
-When ready, run `dkg update`. After the restart, run `dkg status` and `dkg wallet`. Confirm the expected network and store, then retry a known read. If an MCP registration needs repair, inspect `dkg mcp setup --dry-run` before using `--force` to refresh detected clients.
+```sh
+dkg update
+dkg start
+dkg status
+```
 
-If startup or an integration fails, run `dkg doctor` and check [Troubleshooting](troubleshooting.md) before deciding whether to roll back.
+`dkg update` installs the new version and stops the node; `dkg start` starts it again. Check the version, network and store in `dkg status`, then repeat a query you know the answer to.
+
+If `dkg update` says that a manual git-based update is not supported, install the new version with `npm install -g @origintrail-official/dkg@latest` and restart the node. In a source checkout, use `git pull && pnpm install && pnpm build` instead.
+
+If the node or an integration doesn't start, run `dkg doctor` and check [Troubleshooting](troubleshooting.md) before you roll back. If an MCP client lost its connection, `dkg mcp setup --force` writes the entries of all detected clients again. Add `--dry-run` to see the changes first.
 
 ## Rolling back
 
@@ -45,6 +55,9 @@ If startup or an integration fails, run `dkg doctor` and check [Troubleshooting]
 3. It readies the stores for the older version (see below).
 4. It switches versions: an Edge reinstalls the previous npm release, a Core
    flips to the other blue-green slot.
+
+If the node buys in the Marketplace and goes back to a release before
+10.2.0, [turn buying off](#marketplace-plans-when-you-go-back) before you start it.
 
 Then start the node with `dkg start`. If the reinstall fails, the daemon stays
 stopped on the current version; `dkg start` starts it again.
@@ -128,14 +141,25 @@ dkg publisher clear failed
 
 It keeps failed jobs that may still have a transaction on chain.
 
-### Marketplace plans with automatic top-ups
+### Marketplace plans when you go back
 
-An earlier release ignores a plan's `topUpLimit` and makes no automatic
-top-ups: each service gets its monthly amount, and a budget that runs out
-waits for a top-up you send, or for the next epoch. A plan that release
-saves has no limit, so after you update again it gets the default limit,
-`1`. If you had turned automatic top-ups off with `topUpLimit: 0`, save it
-again. See [Paying for Marketplace Services](marketplace-buying.md).
+Releases before 10.2.0 don't know two parts of a plan:
+
+- **Its first epoch.** When an older version starts, it can pay for the running
+  epoch at once, even if you saved the plan for the next one. To prevent that,
+  set `marketplace.enabled` to `false` in `config.json` while the node is
+  stopped, before you start the older version. If a service manager starts the
+  node by itself, change the setting after you stop the service and before you
+  run `dkg rollback`. Turn buying on again only when you want the node to pay
+  for the running epoch.
+- **Its limit for automatic top-ups, `topUpLimit`.** Older versions make no
+  automatic top-ups: each service gets its monthly amount, and a budget that
+  runs out waits for a top-up you send, or for the next epoch. A plan that an
+  older version saves has no limit, so after you update again it gets the
+  default, `1`. If you had turned automatic top-ups off with `topUpLimit: 0`,
+  save it again.
+
+See [Paying for Marketplace Services](marketplace-buying.md).
 
 ## Updating from 10.0.27
 

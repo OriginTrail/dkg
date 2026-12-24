@@ -19,7 +19,7 @@ openclaw gateway restart
 dkg status
 ```
 
-This example skips testnet faucet funding. Working Memory needs no on-chain funds. See [Funding](../use-dkg/funding.md) before publishing.
+`--no-fund` skips the testnet faucet: private drafts need no funds, and [publishing does](../use-dkg/funding.md).
 
 Setup configures and starts the DKG node and registers the adapter. Restart the gateway when it does not automatically reload. Existing DKG nodes retain their network. Use `dkg openclaw setup --dry-run` to inspect the plan.
 

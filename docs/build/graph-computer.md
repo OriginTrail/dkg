@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Save, approve and run your first Graph Computer Program in the DKG node UI, check its result, and read its saved receipt again."
 ---
 
 # Run a Graph Computer Program
@@ -15,15 +16,23 @@ This developer preview uses the TypeScript example in the node UI. It doubles th
 
 Use a test node you control and a [Context Graph](../how-dkg-works/context-graphs.md) where you can save and approve Programs. The [Atlas quickstart](../getting-started/quickstart.md) creates a suitable project when you own the graph.
 
-The executor needs Node.js 26 with WebAssembly JSPI. Use a [supported patch release](../use-dkg/updates-and-rollback.md#nodejs-security-releases) on that line. Check the running daemon with `dkg status`. The TypeScript SDK can run on a different machine.
-
-On a fresh test node the runtime is off by default. To enable it, set `semanticRuntime.enabled` to `true` in the node's existing `config.json` and restart the node. Preserve its other settings. An explicit `false` disables execution.
+1. **Run the node on Node.js 26.15.0 or a later 26 release.** Programs need it, although the rest of DKG also runs on Node.js 22 and 24. The `Runtime:` line of `dkg status` shows what the running node uses.
+2. **Turn Programs on.** They are off until you do. Set `semanticRuntime.enabled` to `true` in the node's `config.json`, keep the other settings, and restart the node.
 
 ### Choose a local agent
 
-Sign in as the node operator for this exercise. The editor needs an agent whose signing key the node holds. An operator can select any such local agent. An agent-scoped session can use only its own identity. The selected agent still needs access to the project.
+Sign in to the node UI with the node token from `dkg auth show`. With it you can select any agent whose key the node holds. With an agent's own token you can select only that agent. The agent also needs access to the project.
 
-If the list is empty, the operator can register a test agent with an [authenticated request](../references/api.md#browser-access-and-authentication) to `POST /api/agent/register` on the local node. Send `{"name":"Atlas demo"}` as JSON. This creates a custodial agent. The response includes a private key and an access token. Keep them out of logs and chat. Reopen the editor to refresh the list.
+If the editor lists no agent, register one for this exercise, then reopen the editor:
+
+```sh
+curl -X POST http://127.0.0.1:9200/api/agent/register \
+  -H "Authorization: Bearer $(dkg auth show)" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"atlas-demo"}'
+```
+
+The node keeps the new agent's key. The answer also shows that private key and an access token, so keep it out of logs and chats.
 
 ## Save and review the example
 
@@ -35,11 +44,11 @@ If the list is empty, the operator can register a test agent with an [authentica
 
 ## Check the result
 
-Under **Arguments (JSON array)**, enter `[[1, 2, 3]]` and select **Run Program**. The outer array holds one argument, the list of numbers. The result should be `12`, the sum of 2, 4, and 6. Check for a successful trace, no tool or child calls, and confirmation that the result was stored. Copy the ID under **Advanced · execution ID**.
+Under **Arguments (JSON array)**, enter `[[1, 2, 3]]` and select **Run Program**. The outer array holds one argument, the list of numbers. The result should be `12`, the sum of 2, 4, and 6. The page says that the result was stored, and the trace shows no tool or child calls. The ID is under **Advanced: execution ID**.
 
-To check the saved receipt, select **Retry same invocation** in the same tab with the original arguments and approval. The execution ID comes from the invocation ID, and this Program always returns `12`, so matching values don't show that the node returned the saved receipt. Compare the traces as well. A saved receipt keeps the first run's start time and duration, while a second run records its own. The trace panel shows the duration. The start time is `trace.startedAt` in the invocation response, which you can read in the browser's network panel or from the SDK's `Execution.trace`. A different start time means the Program ran again. The [10.2.1 browser check](../references/release-validation-10-2-1.md#graph-computer) recovered the same receipt even when the resource view had no details.
+To read the saved receipt, select **Retry same invocation** in the same tab, with the same arguments and approval. The node returns the first run's receipt instead of running the Program again, so the trace shows the same duration. In the HTTP response, `trace.startedAt` is the same too.
 
-Use that same retry after a lost response. **New execution** allocates a different ID and can repeat effects. Changing the arguments or approval requires a new execution.
+Do the same when an answer got lost. **New execution** gets a new ID and runs the Program again, with any effects it has. After you change the arguments or the approval, you need a new execution.
 
 ## Return to a Program
 
@@ -47,4 +56,4 @@ Open the saved Knowledge Asset and select **Edit TypeScript Program**. Saving a 
 
 Browser drafts are unencrypted and local to the browser, node origin, agent, graph and Program. **Discard draft** removes only the browser copy. The tab also keeps the submitted arguments for retry. Review the active permissions on the node before replacing an approval.
 
-For an application, install the [Graph Computer SDK](https://www.npmjs.com/package/@origintrail-official/dkg-graph-computer) and follow the [signing and invocation examples](https://github.com/OriginTrail/dkg/blob/main/packages/graph-computer/README.md). See [feature availability](../references/availability.md) for the scope of the release review.
+For an application, install the [Graph Computer SDK](https://www.npmjs.com/package/@origintrail-official/dkg-graph-computer) and follow the [signing and invocation examples](https://github.com/OriginTrail/dkg/blob/main/packages/graph-computer/README.md). See [feature availability](../references/availability.md) for how this was tested.

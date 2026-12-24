@@ -20,10 +20,10 @@ Thank you for your interest in contributing to the OriginTrail Decentralized Kno
 
 ## Run a development node
 
-Use the version of pnpm in [package.json](../package.json) and a [supported Node.js release](../docs/use-dkg/updates-and-rollback.md#nodejs-security-releases). After building, run `pnpm dkg --help` from the repository. Without `DKG_HOME`, a checkout uses `~/.dkg-dev/` only while the installed CLI's `~/.dkg/` has no config. If `~/.dkg/config.json` or `~/.dkg/config.yaml` exists, the checkout opens the installed node's home and its store. Set a checkout-specific `DKG_HOME` before the first `pnpm dkg init` or `pnpm dkg start`:
+Use the version of pnpm in [package.json](../package.json) and a [supported Node.js release](../docs/use-dkg/updates-and-rollback.md#nodejs-security-releases). After building, run `pnpm dkg --help` from the repository. Without `DKG_HOME`, a checkout uses `~/.dkg-dev/` only while the installed CLI's `~/.dkg/` has no config. If `~/.dkg/config.json` or `~/.dkg/config.yaml` exists, the checkout opens the installed node's home and its store. Set a `DKG_HOME` for this checkout before the first `pnpm dkg init` or `pnpm dkg start`:
 
 ```bash
-export DKG_HOME="$HOME/.dkg-dev"
+export DKG_HOME="$HOME/.dkg-dev-my-checkout"
 ```
 
 Update the checkout and rebuild it through pnpm. The packaged `dkg update` flow is disabled in this mode.

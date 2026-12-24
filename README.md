@@ -17,7 +17,7 @@ dkg mcp setup --network testnet --no-fund
 
 This starts a node on testnet and connects it to your clients. The first example needs no on-chain funds.
 
-1. [Check that your client reaches the node](docs/integrations/mcp.md#verify).
+1. Restart your client and [check that it reaches the node](docs/integrations/mcp.md#verify).
 2. [Save a project fact with its source](docs/getting-started/quickstart.md#2-create-a-project), and have your agent find it in a new conversation.
 
 **If your shell says `command not found: dkg` after the install**, npm's folder for global commands isn't on your `PATH`. Open a new terminal, or add the folder with `export PATH="$(npm prefix -g)/bin:$PATH"` (put the line into `~/.zshrc` or `~/.bashrc` to keep it). On Windows, add the folder that `npm prefix -g` prints.
@@ -26,7 +26,7 @@ Other setup guides cover [Hermes](docs/integrations/hermes.md), [OpenClaw](docs/
 
 ## Decide what to share
 
-A **Context Graph** groups knowledge for a project and defines who can access it. A **Knowledge Asset** groups related facts, such as the Atlas record, so you can manage them together.
+A **Context Graph** groups knowledge for a project and defines who can access it. A **Knowledge Asset** groups related facts, so you can share and publish them together.
 
 | Goal | Where your knowledge lives |
 | --- | --- |

@@ -2,7 +2,7 @@
 
 Web dashboard for DKG V10 nodes. Provides a browser-based UI for monitoring node health, exploring the knowledge graph, running SPARQL queries, and chatting with integrated agents.
 
-Use the [Graph Computer walkthrough](../../docs/build/graph-computer.md) to save, approve and run a TypeScript Program. To reopen an existing Program, open its Knowledge Asset and select **Edit TypeScript Program**.
+Use the [Graph Computer walkthrough](https://github.com/OriginTrail/dkg/blob/main/docs/build/graph-computer.md) to save, approve and run a TypeScript Program. To reopen an existing Program, open its Knowledge Asset and select **Edit TypeScript Program**.
 
 ## Features
 

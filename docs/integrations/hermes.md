@@ -21,7 +21,7 @@ dkg hermes status
 dkg hermes verify
 ```
 
-This example skips testnet faucet funding. Working Memory needs no on-chain funds. See [Funding](../use-dkg/funding.md) before publishing.
+`--no-fund` skips the testnet faucet: private drafts need no funds, and [publishing does](../use-dkg/funding.md).
 
 Start Hermes using its installed runtime's instructions. For the API gateway path, ensure `API_SERVER_ENABLED=true` in the selected Hermes environment and run:
 

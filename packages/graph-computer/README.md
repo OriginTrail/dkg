@@ -52,7 +52,7 @@ Use the receiving node's physical peer ID from trusted configuration. `nodeUrl` 
 
 ## Edit TypeScript Programs in the node UI
 
-Follow the [Graph Computer walkthrough](../../docs/build/graph-computer.md) for the first run in the dashboard. To reopen an existing Program, open its Knowledge Asset and select **Edit TypeScript Program**.
+Follow the [Graph Computer walkthrough](https://github.com/OriginTrail/dkg/blob/main/docs/build/graph-computer.md) for the first run in the dashboard. To reopen an existing Program, open its Knowledge Asset and select **Edit TypeScript Program**.
 
 ## Execution traces and source access
 
