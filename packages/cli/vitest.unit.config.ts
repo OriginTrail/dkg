@@ -135,7 +135,7 @@ export default defineConfig({
       'test/query-route-unheld-context-graph.test.ts',
       'test/entity-search.test.ts',
       'test/query-catalog-profile-route.test.ts',
-      // The catalog filter of the query-catalog read on a real store (review of #3235).
+      // The catalog filter of the query-catalog read on a real store.
       'test/query-catalog-filter.test.ts',
           'test/context-graph-route-read-authority.test.ts',
           'test/knowledge-assets-local-curator-read.test.ts',

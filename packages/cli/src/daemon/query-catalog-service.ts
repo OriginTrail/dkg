@@ -66,7 +66,11 @@ export class QueryCatalogWriteConflictError extends Error {
 }
 
 export interface QueryCatalogReadOptions {
-  /** Exact catalog identity within the already-authorized Context Graph. */
+  /**
+   * One catalog of the already-authorized Context Graph, by its slug as a read returns it or as it was written. A slug
+   * that reads as a returned one is taken for that, so `my%20catalog` is the catalog written as `my catalog`; the one
+   * written as `my%20catalog` is returned, and selected, as `my%2520catalog`.
+   */
   catalogSlug?: string;
   signal?: AbortSignal;
   priority?: StoreWorkPriority;
@@ -109,19 +113,19 @@ export function legacyContextGraphQueryCatalogGraphUri(contextGraphId: string): 
 }
 
 /**
- * The catalog IRIs a slug filter matches. A writer passes a slug as it is and
- * the IRI percent-encodes it, while a read returns the slug as the IRI stores
- * it, already encoded. Both forms select the catalog. The given text is used
- * as it is only when it is a valid IRI segment, so it cannot change the query.
+ * A catalog's slug as written, from the form its IRI escapes it in, which is the form a read returns: unescaped once,
+ * and only when escaping it again gives that form back, so a slug given as written stays as it is.
  */
-export function queryCatalogFilterIris(contextGraphId: string, catalogSlug: string): string[] {
-  const encoded = queryCatalogProfileUri(contextGraphId, 'catalog', catalogSlug);
-  if (!/^(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})+$/.test(catalogSlug)) return [encoded];
-  const asStored = `${queryCatalogProfileUri(contextGraphId, 'catalog', '')}${catalogSlug}`;
-  return asStored === encoded ? [encoded] : [encoded, asStored];
+export function queryCatalogSlugAsWritten(slug: string): string {
+  try {
+    const written = decodeURIComponent(slug);
+    return encodeURIComponent(written) === slug ? written : slug;
+  } catch {
+    return slug;
+  }
 }
 
-export function buildContextGraphQueryCatalogSelect(graph: string = '?g', catalogIris?: readonly string[]): string {
+export function buildContextGraphQueryCatalogSelect(graph: string = '?g', catalogIri?: string): string {
   return `PREFIX prof: <${PROFILE_NS}>
 PREFIX schema: <http://schema.org/>
 SELECT ?q ?scopeGraph ?subGraph ?catalog ?name ?description ?sparql ?resultColumn ?queryParameters ?executionView ?view ?rank ?catalogScopeGraph ?catalogSubGraph ?catalogName ?catalogDescription ?catalogRank
@@ -132,7 +136,7 @@ WHERE {
     OPTIONAL { ?q prof:scopeGraph ?scopeGraph }
     OPTIONAL { ?q prof:forSubGraph ?subGraph }
     FILTER(BOUND(?scopeGraph) || BOUND(?subGraph))
-    ${catalogIris?.length ? `VALUES ?catalog { ${catalogIris.map((iri) => `<${iri}>`).join(' ')} }\n    ?q prof:inCatalog ?catalog .` : 'OPTIONAL { ?q prof:inCatalog ?catalog }'}
+    ${catalogIri ? `VALUES ?catalog { <${catalogIri}> }\n    ?q prof:inCatalog ?catalog .` : 'OPTIONAL { ?q prof:inCatalog ?catalog }'}
     OPTIONAL { ?q prof:displayName ?name }
     OPTIONAL { ?q schema:description ?description }
     OPTIONAL { ?q prof:resultColumn ?resultColumn }
@@ -175,8 +179,9 @@ export async function readContextGraphQueryCatalogBindings(
   contextGraphId: string,
   options: QueryCatalogReadOptions = {},
 ): Promise<Array<Record<string, unknown>>> {
-  const catalogIris = options.catalogSlug === undefined ? undefined : queryCatalogFilterIris(contextGraphId, options.catalogSlug);
-  const query = buildContextGraphQueryCatalogSelect('?g', catalogIris);
+  const catalogIri = options.catalogSlug === undefined ? undefined
+    : queryCatalogProfileUri(contextGraphId, 'catalog', queryCatalogSlugAsWritten(options.catalogSlug));
+  const query = buildContextGraphQueryCatalogSelect('?g', catalogIri);
   const baseOptions = {
     contextGraphId,
     subGraphName: QUERY_CATALOG_META_SUBGRAPH,
@@ -212,7 +217,7 @@ export async function readContextGraphQueryCatalogBindings(
   const legacyRead = options.includeLegacyDirectGraph === false
     ? Promise.resolve([] as Array<Record<string, unknown>>)
     : agent.store.query(
-      buildContextGraphQueryCatalogSelect(`<${legacyContextGraphQueryCatalogGraphUri(contextGraphId)}>`, catalogIris),
+      buildContextGraphQueryCatalogSelect(`<${legacyContextGraphQueryCatalogGraphUri(contextGraphId)}>`, catalogIri),
       {
         signal: options.signal,
         priority: options.priority,
