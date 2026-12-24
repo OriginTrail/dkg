@@ -80,6 +80,7 @@ const dataGraphOf = (scope: SwmExpiryScope): string => scope.metaGraph.slice(0, 
 async function readOperations(scope: SwmExpiryScope, subjects: readonly string[]): Promise<ExpiredOperation[]> {
   const operations = new Map(subjects.map((subject): [string, ExpiredOperation] => [subject, { subject, roots: [] }]));
   if (operations.size === 0) return [];
+  // sparql-scan-allow: R4 -- exact meta graph; at most 50 operations and four predicates are bound by VALUES
   const result = await scope.store.query(
     `SELECT ?op ?p ?o WHERE {
       VALUES ?op { ${iris(subjects)} }
@@ -107,6 +108,7 @@ async function readOperations(scope: SwmExpiryScope, subjects: readonly string[]
 async function deleteRoots(scope: SwmExpiryScope, roots: readonly string[]): Promise<void> {
   const { store, metaGraph } = scope;
   const dataGraph = dataGraphOf(scope);
+  // sparql-scan-allow: R2 -- ?re is VALUES-bound to at most 64 roots, so the store looks up only these subjects
   const found = await store.query(
     `SELECT DISTINCT ?re ?g WHERE { VALUES ?re { ${iris(roots)} } GRAPH ?g { ?re ?p ?o } }`,
     { source: 'agent.swmCleanup.rootGraphs' },
