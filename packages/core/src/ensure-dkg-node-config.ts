@@ -31,8 +31,11 @@
  * user-visible output is unchanged from pre-extraction.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import {
+  chmodSync, chownSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync,
+  renameSync, statSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import yaml from 'js-yaml';
 import { resolveDkgConfigHome } from './dkg-home.js';
@@ -87,6 +90,54 @@ function log(msg: string): void {
 
 function dkgDir(): string {
   return resolveDkgConfigHome({ startDir: __dirname });
+}
+
+/** The file a write to `path` lands in: where its links lead, also when the last of them points at no file yet. */
+function writtenFile(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch (err) {
+    if ((err as { code?: unknown }).code !== 'ENOENT') throw err;
+  }
+  let to: string;
+  try {
+    to = readlinkSync(path);
+  } catch {
+    return path;
+  }
+  return writtenFile(resolve(realpathSync(dirname(path)), to));
+}
+
+/**
+ * Replace the config file at `path` with `data`: written and flushed to a file beside it, which is then renamed over
+ * it, so a full disk or a process that ends halfway never leaves the config cut off. A save that fails leaves the old
+ * file, removes the one beside it and says which file it could not save. A link stays one. A replaced file keeps its
+ * owner, group and permissions; the file beside it is its owner's alone until it has them, and stays so when this
+ * process may not give it that owner and group.
+ */
+function replaceConfigFileSync(path: string, data: string): void {
+  const target = writtenFile(path);
+  const held = statSync(target, { throwIfNoEntry: false });
+  const part = `${target}.tmp.${process.pid}.${Date.now().toString(36)}`;
+  try {
+    writeFileSync(part, data, { mode: held ? 0o600 : 0o666, flag: 'wx', flush: true });
+    if (held) {
+      let owned = true;
+      try {
+        chownSync(part, held.uid, held.gid);
+      } catch {
+        owned = false;
+      }
+      if (owned) chmodSync(part, held.mode & 0o777);
+    }
+    renameSync(part, target);
+  } catch (err) {
+    try {
+      unlinkSync(part);
+    } catch { /* it was never made */ }
+    if (err instanceof Error) err.message = `Could not save ${target}: ${err.message}`;
+    throw err;
+  }
 }
 
 /**
@@ -230,6 +281,6 @@ export function ensureDkgNodeConfig(opts: EnsureDkgNodeConfigOptions): void {
     config.store = { backend: 'oxigraph-server' };
   }
 
-  writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n');
+  replaceConfigFileSync(configPath, JSON.stringify(config, null, 2) + '\n');
   log(`Wrote ${configPath} (${network.networkName}, ${config.nodeRole}, port ${config.apiPort})`);
 }

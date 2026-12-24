@@ -1,8 +1,24 @@
-import { describe, it, expect, afterEach, beforeEach } from 'vitest';
-import { mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
+import {
+  chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ensureDkgNodeConfig, readPersistedNetworkConfigName } from '../src/ensure-dkg-node-config.js';
+
+/** Makes the next write stop halfway, as on a full disk; `writeFileSync` is the real one otherwise. */
+const disk = vi.hoisted(() => ({ full: false }));
+vi.mock('node:fs', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...real,
+    writeFileSync: (...[path, data, options]: Parameters<typeof real.writeFileSync>) => {
+      if (!disk.full) return real.writeFileSync(path, data, options);
+      real.writeFileSync(path, String(data).slice(0, 12), options);
+      throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+    },
+  };
+});
 
 // `dkgDir()` inside ensureDkgNodeConfig resolves via `resolveDkgConfigHome`,
 // where an explicit `DKG_HOME` wins — so pointing it at a temp dir lets us
@@ -136,5 +152,66 @@ describe('readPersistedNetworkConfigName — JSON + YAML aware', () => {
   it('returns undefined for an existing config that does not set networkConfig', () => {
     writeFileSync(join(tempHome, 'config.json'), JSON.stringify({ name: 'n', nodeRole: 'edge' }));
     expect(readPersistedNetworkConfigName(tempHome)).toBeUndefined();
+  });
+});
+
+describe('ensureDkgNodeConfig — config.json is written whole', () => {
+  let root: string;
+  let home: string;
+  let path: string;
+  const originalEnv = process.env.DKG_HOME;
+
+  beforeEach(() => {
+    root = join(tmpdir(), `dkg-ensure-cfg-whole-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    home = join(root, 'home');
+    mkdirSync(home, { recursive: true });
+    path = join(home, 'config.json');
+    process.env.DKG_HOME = home;
+  });
+
+  afterEach(() => {
+    disk.full = false;
+    if (originalEnv === undefined) delete process.env.DKG_HOME;
+    else process.env.DKG_HOME = originalEnv;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const setUp = (agentName: string) => ensureDkgNodeConfig({
+    agentName, network: NETWORK, networkConfigName: 'testnet', apiPort: 9200, existing: {},
+  });
+  const written = (file = path): Record<string, any> => JSON.parse(readFileSync(file, 'utf-8'));
+
+  it('leaves the old config as it was when a write fails halfway, and says which file it could not save', () => {
+    setUp('first');
+    const before = readFileSync(path, 'utf-8');
+    disk.full = true;
+    let failed: Error | undefined;
+    try { setUp('second'); } catch (err) { failed = err as Error; }
+    expect(readFileSync(path, 'utf-8')).toBe(before);
+    expect(failed?.message).toMatch(/config\.json: ENOSPC: no space left on device/);
+    expect(readdirSync(home)).toEqual(['config.json']);
+  });
+
+  it('replaces the file and keeps its permissions', () => {
+    writeFileSync(path, '{}\n');
+    chmodSync(path, 0o640);
+    const before = statSync(path);
+    setUp('node-a');
+    expect(statSync(path).ino).not.toBe(before.ino);
+    expect(statSync(path).mode & 0o777).toBe(0o640);
+    expect(written().name).toBe('node-a');
+  });
+
+  it('keeps a config that is a link one, also when the file it points to is not there yet', () => {
+    const elsewhere = join(root, 'kept-elsewhere');
+    mkdirSync(elsewhere);
+    const target = join(elsewhere, 'config.json');
+    symlinkSync(join('..', 'kept-elsewhere', 'config.json'), path);
+    for (const name of ['made', 'replaced']) {
+      setUp(name);
+      expect(lstatSync(path).isSymbolicLink()).toBe(true);
+      expect(written(target).name).toBe(name);
+    }
+    expect(readdirSync(elsewhere)).toEqual(['config.json']);
   });
 });

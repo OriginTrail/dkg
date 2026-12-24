@@ -499,7 +499,7 @@ describe('saving the block', () => {
     await chmod(yaml, 0o440);
     expect(await api('PUT', '/api/marketplace/settings', { tracUsd: 0.7 })).toMatchObject({ status: 200 });
     expect((await stat(json)).mode & 0o777).toBe(0o640);
-    // The node's own save writes config.json in place.
+    // The node's own save replaces config.json.
     await saveConfig({ ...(await loadConfig()), name: 'after' });
     expect(await saved()).toMatchObject({ name: 'after', marketplace: { fx: { tracUsd: 0.7 } } });
   });

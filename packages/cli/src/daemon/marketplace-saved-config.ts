@@ -11,7 +11,7 @@
  * through a file beside it that replaces it once written, with the old file's owner, group and permissions, so a save
  * that fails, partway or not, leaves it as it was. What the saved block changes is answered beside what runs.
  */
-import { mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import {
   pendingLandingOf,
@@ -22,48 +22,22 @@ import {
 } from '@origintrail-official/dkg-marketplace';
 import { DkgHomeFiles, type DkgConfig } from '../config.js';
 import { configFileSources, parseConfigText } from '../config-file-source.js';
-import { accessOfFirst, inConfigSaveTurn, newConfigAccess, withAccess } from '../config-saves.js';
-import { writeFileAtomicWith } from './atomic-write.js';
+import { inConfigSaveTurn, replaceConfigFile, type ConfigFileIo } from '../config-saves.js';
 
 /** config => the block the node started with, kept at the first save of its block. */
 const started = new WeakMap<object, { marketplace: unknown }>();
 
-/** The file calls a save of the config makes: the node's own, unless a test gives others. */
-export interface ConfigFileIo {
-  writeFile(path: string, data: string, options: { mode?: number }): Promise<unknown>;
-  rename(from: string, to: string): Promise<unknown>;
-  unlink(path: string): Promise<unknown>;
-  /** Gives a file an owner and a group: the node's own `chown` unless a test gives another. */
-  chown?(path: string, uid: number, gid: number): Promise<unknown>;
-}
-
 /**
- * Save the whole config, as `saveConfig` writes it, to a file beside it that is renamed over it once written, so a
- * write that fails partway, on a full disk say, leaves the saved config whole; the file it wrote in part is removed.
- * A config that is a link stays one: the file it points to is the one replaced. The new file keeps the old one's
- * owner, group and permissions; a config.json it makes takes those of the config file the node reads (config.yaml,
- * say), with its owner let write it (`newConfigAccess`), or is the owner's alone (0600) when there is none. A new file takes the process's group (or its folder's),
- * so it is written readable by its owner alone and given the permissions only once it has the old file's owner and
- * group; when the node may not give it those, it stays its owner's alone. So the keys a config holds are never left
- * readable by more users than before, nor by another group. It takes no turn of its own: call it in one
- * (`inConfigSaveTurn`), as `saveMarketplaceBlock` calls its save.
+ * Save the whole config, as `saveConfig` writes it, through `replaceConfigFile`, so a write that fails partway, on a
+ * full disk say, leaves the saved config whole. A config.json it makes is the owner's alone (0600) when there is no
+ * config file to take permissions from. It takes no turn of its own: call it in one (`inConfigSaveTurn`), as
+ * `saveMarketplaceBlock` calls its save.
  */
-export async function saveConfigAtomically(config: DkgConfig, io: ConfigFileIo = { writeFile, rename, unlink }): Promise<void> {
+export async function saveConfigAtomically(config: DkgConfig, io?: ConfigFileIo): Promise<void> {
   const files = new DkgHomeFiles();
   await mkdir(files.home, { recursive: true });
-  const path = await realpath(files.configPath).catch(() => files.configPath);
-  const sources = configFileSources(files.home).map((source) => source.path);
-  const access = (await accessOfFirst([path])) ?? (await newConfigAccess(sources));
-  const written = async (part: string, data: string) => {
-    try {
-      await io.writeFile(part, data, { mode: 0o600 });
-      if (access !== undefined) await withAccess(part, access, io.chown);
-    } catch (err) {
-      await io.unlink(part).catch(() => undefined);
-      throw err;
-    }
-  };
-  await writeFileAtomicWith({ writeFile: written, rename: io.rename, unlink: io.unlink }, path, `${JSON.stringify(config, null, 2)}\n`);
+  const data = `${JSON.stringify(config, null, 2)}\n`;
+  await replaceConfigFile(files.configPath, data, { beside: [files.configYamlPath], newMode: 0o600, io });
 }
 
 /** The block the running node applies: the one it started with, before this daemon's first save of it. */
