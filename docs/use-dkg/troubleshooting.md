@@ -50,7 +50,8 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9200/api/agent/identity
   for a synchronous publish on `CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE`): up to four
   times, after 1, 2, 4 and 8 s, or the `Retry-After` when that is longer. A client
   of your own should do the same. If the answer stays, check the node's RPC
-  endpoints.
+  endpoints. From 10.2.5, a shared-memory query of a graph that is public on-chain
+  can also get it shortly after a start, while the node is still loading that graph.
 - To see whether admission, the store or the workers are slow, read the
   `async_admission_usage` line in `dkg logs`. The daemon writes it every five
   minutes. How to read it: [Monitor Store and Queue Pressure](backpressure-observability.md).

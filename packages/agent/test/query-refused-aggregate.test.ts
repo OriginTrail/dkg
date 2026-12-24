@@ -198,3 +198,70 @@ describe('shared-memory readiness for a local creator after restart', () => {
     expect(execute).not.toHaveBeenCalled();
   });
 });
+
+describe('shared-memory readiness for a public graph on the chain', () => {
+  const options = { contextGraphId: 'cg-1', view: 'shared-working-memory' as const };
+  const rows = { bindings: [{ cnt: '"4"^^<http://www.w3.org/2001/XMLSchema#integer>' }] };
+  const publicOnChain = { outcome: 'allowed', grantScope: 'public', source: 'registered-chain', reason: 'chain-public', metadataBootstrap: 'eligible' };
+  const callers = [['a local agent', OWNER], ['a foreign caller', OTHER], ['no caller', undefined]] as const;
+  const admissions = [
+    ['a pending catalog', { outcome: 'pending', source: 'catalog-authority' },
+      'shared-memory-catalog-authority-pending', 'local-state'],
+    ['unconfirmed metadata', { outcome: 'unavailable', source: 'confirmed-metadata', confirmation: {
+      outcome: 'unavailable', source: 'chain-proof', proof: { state: 'unknown', reason: 'rpc-failure' },
+    } }, 'shared-memory-metadata-unconfirmed', 'chain'],
+  ] as const;
+
+  /** A node that did not create the graph, unless told so, with one shared-memory statistics batch. */
+  function waitingNode(admission: unknown, authority: unknown = publicOnChain, localCreate = false) {
+    const execute = vi.fn(async () => []);
+    const built = node({
+      localContextGraphProvenance: { hasLocalCreate: () => localCreate },
+      localAgents: new Map([[OWNER, {}]]),
+      resolveContextGraphReadAuthority: async () => authority,
+      resolveSharedMemoryReadAdmission: async () => admission,
+    });
+    Object.assign(built.agent, { queryEngine: { query: built.query,
+      readContextGraphNamedGraphStats: (_cg: string, _options: unknown,
+        gate: import('@origintrail-official/dkg-query').NamedGraphStatsBatchGate) => gate('shared-memory', execute) } });
+    return { ...built, execute };
+  }
+
+  describe.each(admissions)('%s', (_name, admission, reason, dependency) => {
+    const wait = { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true,
+      source: 'registered-chain', reason, dependency };
+
+    it.each(callers)('asks %s to retry the query and the statistics, then answers', async (_who, callerAgentAddress) => {
+      const { agent, query, execute } = waitingNode(admission);
+      await expect(agent.query(COUNT, { ...options, callerAgentAddress })).rejects.toMatchObject(wait);
+      await expect(agent.query(COUNT, { ...options, callerAgentAddress, accessDenied: 'error' })).rejects.toMatchObject(wait);
+      await expect(agent.readContextGraphNamedGraphStats('cg-1', { callerAgentAddress })).rejects.toMatchObject(wait);
+      expect(query).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+
+      Object.assign(agent, { resolveSharedMemoryReadAdmission: async () => ({ outcome: 'allowed' }) });
+      expect(await agent.query(COUNT, { ...options, callerAgentAddress })).toEqual(rows);
+      await agent.readContextGraphNamedGraphStats('cg-1', { callerAgentAddress });
+      expect(execute).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ['a private graph on the chain', { ...publicOnChain, grantScope: 'caller', reason: 'chain-participant' }, OWNER],
+      ['a private graph read by the node', { ...publicOnChain, grantScope: 'node', reason: 'chain-participant' }, undefined],
+      ['a graph public only by local metadata', { ...publicOnChain, source: 'legacy-local', reason: 'local-public' }, OTHER],
+      ['a refused caller', { outcome: 'denied', grantScope: 'none', source: 'registered-chain', reason: 'agent-not-in-chain-roster' }, OTHER],
+    ])('keeps the empty answer for %s', async (_graph, authority, callerAgentAddress) => {
+      const { agent, query, execute } = waitingNode(admission, authority);
+      expect(await agent.query(COUNT, { ...options, callerAgentAddress })).toEqual(NO_DATA_COUNT);
+      expect(await agent.readContextGraphNamedGraphStats('cg-1', { callerAgentAddress })).toEqual([]);
+      expect(query).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+    });
+  });
+
+  it('leaves a local creator\'s empty answer for unconfirmed metadata of a graph that is not public on the chain', async () => {
+    const { agent, query } = waitingNode(admissions[1][1], { ...publicOnChain, source: 'legacy-local', reason: 'local-public' }, true);
+    expect(await agent.query(COUNT, { ...options, callerAgentAddress: OWNER })).toEqual(NO_DATA_COUNT);
+    expect(query).not.toHaveBeenCalled();
+  });
+});
