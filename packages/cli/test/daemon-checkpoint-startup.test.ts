@@ -316,6 +316,38 @@ it.each([
   expect(agent.store.close).toHaveBeenCalledTimes(1);
 });
 
+/** A worker whose store answers, but not at first the question which node it belongs to. */
+async function startWithSilentStoreTag() {
+  mocks.checkOrSetStoreIdentity.mockResolvedValueOnce(
+    { ok: false, action: 'transport-error', error: 'identity SELECT failed: This operation was aborted', timedOut: true });
+  const { publicSnapshotBootstrap: _checkpoint, ...config } = checkpointConfig();
+  await startWorker({ ...config, store: { backend: 'blazegraph', options: { url: 'http://127.0.0.1:1/sparql' } } } as DkgConfig);
+  await expect.poll(() => { if (bootError) throw bootError; return mocks.checkOrSetStoreIdentity.mock.calls.length; }).toBe(1);
+  await moment();
+}
+
+it('creates the agent once a store that was slow has said which node it belongs to', async () => {
+  await startWithSilentStoreTag();
+  expect(mocks.agentCreate).not.toHaveBeenCalled();
+
+  await boot;
+
+  expect(mocks.checkOrSetStoreIdentity).toHaveBeenCalledTimes(2);
+  expect(agent.start).toHaveBeenCalledTimes(1);
+  expect(process.exit).not.toHaveBeenCalled();
+});
+
+it('ends a worker that waits for the tag of its store with exit code 0 on a stop, and not as a crash', async () => {
+  await startWithSilentStoreTag();
+
+  installed()[0]();
+
+  await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
+  await expect.poll(() => bootError).toMatchObject({ message: 'The node was asked to stop while it was starting' });
+  expect(mocks.checkOrSetStoreIdentity).toHaveBeenCalledTimes(1);
+  expect(mocks.agentCreate).not.toHaveBeenCalled();
+});
+
 it('ends a start that waits for a slow store as soon as the node is asked to stop', async () => {
   networkIs('down');
   // `stop` does nothing for an agent that has not started. Only the signal ends this start.

@@ -215,7 +215,13 @@ export type StoreIdentityTagResult =
   | { ok: true; action: 'matched'; nodeName: string }
   | { ok: true; action: 'tagged'; nodeName: string }
   | { ok: false; action: 'mismatch'; existingNodeName: string; expectedNodeName: string; error: string }
-  | { ok: false; action: 'transport-error'; error: string };
+  | {
+      ok: false;
+      action: 'transport-error';
+      error: string;
+      /** The SELECT got no answer in time. Nothing was written, so it can be asked again. */
+      timedOut?: boolean;
+    };
 
 /**
  * Read the existing identity tag (if any) and either accept it, write
@@ -274,7 +280,11 @@ export async function checkOrSetStoreIdentity(
         error: `identity SELECT returned HTTP ${res.status} ${res.statusText}`,
       };
     }
-    const body = await res.json().catch(() => null) as
+    const body = await res.json().catch((err: unknown) => {
+      // An answer that stopped half-way does not say that the tag is missing.
+      if (selectController.signal.aborted) throw err;
+      return null;
+    }) as
       | { results?: { bindings?: Array<{ name?: { value?: string } }> } }
       | null;
     const binding = body?.results?.bindings?.[0]?.name?.value;
@@ -284,6 +294,7 @@ export async function checkOrSetStoreIdentity(
       ok: false,
       action: 'transport-error',
       error: `identity SELECT failed: ${(err as Error).message}`,
+      timedOut: selectController.signal.aborted,
     };
   } finally {
     clearTimeout(selectTimer);
