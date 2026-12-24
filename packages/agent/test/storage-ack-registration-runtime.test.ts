@@ -5,7 +5,21 @@ import {
   type StorageACKRegistrationAttempt,
 } from '../src/p2p/storage-ack-registration-runtime.js';
 import type { StorageACKEndpoint } from '../src/p2p/storage-ack-endpoint.js';
-import { PROTOCOL_STORAGE_ACK } from '@origintrail-official/dkg-core';
+import { createStorageACKRegistrationPlan, type StorageACKRegistrarPorts } from '../src/p2p/storage-ack-registrar.js';
+import {
+  PROTOCOL_STORAGE_ACK,
+  PROTOCOL_STORAGE_UPDATE_ACK,
+  STORAGE_ACK_DECLINE_CODES,
+  TypedEventBus,
+  computeUpdateACKDigest,
+  createOperationContext,
+  decodeStorageACK,
+  encodeUpdateIntent,
+  isStorageACKDecline,
+} from '@origintrail-official/dkg-core';
+import { EVMChainAdapter } from '@origintrail-official/dkg-chain';
+import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { ethers } from 'ethers';
 
 function endpoint(): StorageACKEndpoint & { dispose: ReturnType<typeof vi.fn> } {
   return { dispatch: vi.fn(() => {
@@ -140,5 +154,120 @@ describe('StorageACK registration session', () => {
     expect(replacement.dispose).not.toHaveBeenCalled();
     await runtime.closeAndDrain();
     expect(replacement.dispose).toHaveBeenCalledOnce();
+  });
+});
+
+describe('StorageACK registration against a Hub that replaces the lifecycle contract', () => {
+  const HUB = '0x0000000000000000000000000000000000000001';
+  const FIRST = '0x0000000000000000000000000000000000000002';
+  const REPLACEMENT = '0x0000000000000000000000000000000000000003';
+  const LIFECYCLE = 'KnowledgeAssetsLifecycle';
+  const root = new Uint8Array(32).fill(7);
+  let chain: any;
+  afterEach(() => { chain?.destroy(); vi.restoreAllMocks(); });
+
+  /** The registered update route of a Core whose chain adapter is real above its Hub reads. */
+  async function core() {
+    const wallet = new ethers.Wallet(ethers.Wallet.createRandom().privateKey);
+    chain = new EVMChainAdapter({
+      rpcUrl: 'http://127.0.0.1:1', privateKey: wallet.privateKey,
+      hubAddress: HUB, tokenAddress: HUB, chainId: 'evm:31337', allowNoAdminSigner: true,
+    });
+    const hub = { lifecycle: FIRST, reachable: true, lifecycleReads: 0 };
+    vi.spyOn(chain, 'readContract').mockImplementation(async (...args: unknown[]) => {
+      if (!hub.reachable) throw new Error('endpoint is down');
+      if (args[3] !== LIFECYCLE) return HUB;
+      hub.lifecycleReads += 1;
+      return hub.lifecycle;
+    });
+    vi.spyOn(chain, 'startChainIndexRuntime').mockImplementation(() => {});
+    vi.spyOn(chain, 'startHubRotationListener').mockResolvedValue(undefined);
+    vi.spyOn(chain, 'getEvmChainId').mockResolvedValue(31337n);
+    vi.spyOn(chain, 'isOperationalWalletRegistered').mockResolvedValue(true);
+
+    const routes = new Map<string, (data: Uint8Array, peerId: string) => Promise<Uint8Array>>();
+    const plan = createStorageACKRegistrationPlan({
+      store: new OxigraphStore(),
+      eventBus: new TypedEventBus(),
+      messenger: {
+        registerGroup: (entries: ReadonlyArray<{ protocolId: string; handler: never }>) => {
+          for (const entry of entries) routes.set(entry.protocolId, entry.handler);
+          return () => routes.clear();
+        },
+      },
+      localPeerId: () => 'core-peer',
+      resolveConfirmedACKSigner: async () => ({ wallet, retryable: false }),
+      ensureWalletsRegistered: async () => true,
+      resolveCgCurationForAck: async () => true,
+      recordStorageAckDecline: vi.fn(),
+      gossipWireIdFor: (id: string) => id,
+      getSwmSubscriptionSource: () => undefined,
+      syncPressureSnapshot: () => ({ queuedByPriorityClass: {} }),
+      chain,
+      config: { storageAckTiming: { handlerDeadlineMs: 5_000 } },
+      log: { info: vi.fn(), warn: vi.fn(), debug: vi.fn() },
+      writeLocks: new Map(),
+      bootCtx: createOperationContext('connect'),
+      signerCandidates: [wallet],
+      initialIdentityId: 17n,
+      isRegistered: () => false,
+      isStarted: () => true,
+    } as unknown as StorageACKRegistrarPorts);
+    const outcome = await plan.attempt({ kind: 'initial' }, {
+      isActive: () => true,
+      guard: (work) => work(),
+      signerLost: () => false,
+      trackRemoteCompletion: () => {},
+    });
+    expect(outcome.kind).toBe('registered');
+
+    /** What a publisher gets back for a curated update that commits no catalog. */
+    const ask = async () => decodeStorageACK(await routes.get(PROTOCOL_STORAGE_UPDATE_ACK)!(encodeUpdateIntent({
+      kaId: '7', contextGraphId: '42', preUpdateMerkleRootCount: 1, newMerkleRoot: root, newByteSize: 100,
+      newTokenAmount: '1000', mintAmount: 0, burnTokenIds: [], newMerkleLeafCount: 1,
+      publisherPeerId: 'publisher-peer', isEncryptedPayload: true,
+    }), 'publisher-peer'));
+    const expectSignedFor = async (address: string) => {
+      const ack = await ask();
+      expect(isStorageACKDecline(ack), ack.declineMessage).toBe(false);
+      const digest = computeUpdateACKDigest(31337n, address, 42n, 7n, 1n, root, 100n, 1000n, 0n, [], 1n);
+      expect(ethers.recoverAddress(ethers.hashMessage(digest), {
+        r: ethers.hexlify(new Uint8Array(ack.coreNodeSignatureR)),
+        yParityAndS: ethers.hexlify(new Uint8Array(ack.coreNodeSignatureVS)),
+      })).toBe(wallet.address);
+    };
+    return { hub, ask, expectSignedFor };
+  }
+
+  it('signs for the replacement without a new registration', async () => {
+    const { hub, expectSignedFor } = await core();
+    await expectSignedFor(FIRST);
+    await expectSignedFor(FIRST);
+    // Registration read it; no request did.
+    expect(hub.lifecycleReads).toBe(1);
+
+    hub.lifecycle = REPLACEMENT;
+    chain.applyHubRotationEventName(LIFECYCLE);
+    await expectSignedFor(REPLACEMENT);
+    await expectSignedFor(REPLACEMENT);
+    expect(hub.lifecycleReads).toBe(2);
+  });
+
+  it('keeps signing through an endpoint failure unless the Hub replaced the contract', async () => {
+    const { hub, ask, expectSignedFor } = await core();
+    hub.reachable = false;
+    await expectSignedFor(FIRST);
+    // Another contract's rotation leaves this address in force.
+    chain.applyHubRotationEventName('ParametersStorage');
+    await expectSignedFor(FIRST);
+
+    hub.lifecycle = REPLACEMENT;
+    chain.applyHubRotationEventName(LIFECYCLE);
+    const declined = await ask();
+    expect(declined.declineCode).toBe(STORAGE_ACK_DECLINE_CODES.CORE_TEMPORARILY_UNAVAILABLE);
+    expect(declined.declineMessage).toBe('lifecycle contract address unavailable');
+
+    hub.reachable = true;
+    await expectSignedFor(REPLACEMENT);
   });
 });

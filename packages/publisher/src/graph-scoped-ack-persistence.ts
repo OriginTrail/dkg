@@ -39,7 +39,8 @@ export interface GraphScopedACKPersistenceRequest {
   signal?: AbortSignal;
   recordLedger: boolean;
   context: StorageAckRequestContext;
-  digest: Uint8Array;
+  /** The request's signature over its ACK digest. Rejects if the request may no longer sign. */
+  sign(): Promise<ethers.Signature>;
 }
 
 export type GraphScopedACKPersistenceResult =
@@ -74,7 +75,6 @@ export interface GraphScopedACKPersistenceDependencies {
 
 /** Only the handler capabilities used by graph persistence. */
 export interface GraphScopedACKPersistenceConfig {
-  signerWallet: Pick<ethers.Wallet, 'signMessage'>;
   workspaceWriteLocks?: Map<string, Promise<void>>;
   resolveDurableRootAtomicCompanion?: DurableRootAtomicCompanionResolver;
   onPriorVersionAwaitingPromotion?: (request: StorageAckPriorVersionRequest) => void;
@@ -145,11 +145,6 @@ export class GraphScopedACKPersistence {
       `VM promotion unavailable: ${reason}`, {
         labelCode: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE,
       });
-  }
-
-  private async signDigestWhileLive(digest: Uint8Array, signal?: AbortSignal): Promise<ethers.Signature> {
-    const signed = await this.runWhileLive(() => this.config.signerWallet.signMessage(digest), signal);
-    return ethers.Signature.from(signed);
   }
 
   async execute(request: GraphScopedACKPersistenceRequest): Promise<GraphScopedACKPersistenceResult> {
@@ -250,7 +245,7 @@ export class GraphScopedACKPersistence {
 
     // The copy and released old obligations may commit after the caller's
     // deadline. Only a live request can sign and create the incoming ledger row.
-    const signature = await this.signDigestWhileLive(request.digest, request.signal);
+    const signature = await request.sign();
     if (request.recordLedger) {
       const ledger = await this.recordLedger(copy, commit);
       if (!ledger.ok) return ledger;

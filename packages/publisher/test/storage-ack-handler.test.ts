@@ -9,6 +9,8 @@ import {
 } from '../src/merkle.js';
 import {
   encodePublishIntent, decodePublishIntent, encodeStorageACK, decodeStorageACK, computePublishACKDigest,
+  encodeUpdateIntent, computeUpdateACKDigest, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri,
+  GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer,
   isStorageACKDecline, STORAGE_ACK_DECLINE_CODES, computeCatalogRoot, Logger, SparqlTermValidationError,
 } from '@origintrail-official/dkg-core';
 import { parseSimpleNQuads } from '../src/publish-handler.js';
@@ -1356,6 +1358,202 @@ describe('StorageACKHandler', () => {
       const r = decoded.coreNodeSignatureR instanceof Uint8Array
         ? decoded.coreNodeSignatureR : new Uint8Array(decoded.coreNodeSignatureR ?? []);
       expect(r.length).toBe(0);
+    });
+  });
+
+  describe('the lifecycle contract address an ACK is signed for', () => {
+    const REPLACEMENT = '0x000000000000000000000000000000000000beef';
+    const cgDid = `did:dkg:context-graph:${contextGraphId}`;
+    const catalogTriples = [
+      { subject: cgDid, predicate: 'http://purl.org/dc/terms/identifier', object: `"${cgDid}"` },
+    ];
+    const catalogBytes = new TextEncoder().encode(
+      catalogTriples.map((t) => `<${t.subject}> <${t.predicate}> ${t.object} .`).join('\n'),
+    );
+    const catalog = computeCatalogRoot(catalogTriples);
+    const author = '0x1111111111111111111111111111111111111111';
+    const kaUal = `did:dkg:evm:${TEST_CHAIN_ID}/${author}/7`;
+    const kaId = (BigInt(author) << 96n) | 7n;
+    const inlineFrom = (graph: string) => new TextEncoder().encode(
+      swmQuads.map((q) => `<${q.subject}> <${q.predicate}> <${q.object}> <${graph}> .`).join('\n'),
+    );
+    const layerGraph = (layer: MemoryLayer, version: number) => knowledgeAssetLayerGraphUri(
+      contextGraphId, layer, createGraphKnowledgeAssetScope(kaUal, version),
+    );
+    const publishDigest = (address: string, byteSize: number) => computePublishACKDigest(
+      TEST_CHAIN_ID, address, cgIdBigInt, merkleRoot, 1n, BigInt(byteSize), 1n, 1000n, BigInt(swmMerkleLeafCount),
+    );
+    const updateDigest = (address: string, byteSize: number) => computeUpdateACKDigest(
+      TEST_CHAIN_ID, address, cgIdBigInt, kaId, 1n, merkleRoot, BigInt(byteSize), 1000n, 0n, [],
+      BigInt(swmMerkleLeafCount),
+    );
+    const publish = (fields: Record<string, unknown>) => encodePublishIntent({
+      merkleRoot, contextGraphId, publisherPeerId: 'publisher-0', publicByteSize: 300, isPrivate: false,
+      kaCount: 1, rootEntities: [], epochs: 1, tokenAmountStr: '1000', merkleLeafCount: swmMerkleLeafCount,
+      ...fields,
+    });
+    const update = (stagingQuads: Uint8Array, fields: Record<string, unknown> = {}) => encodeUpdateIntent({
+      kaId: kaId.toString(), contextGraphId, preUpdateMerkleRootCount: 1, newMerkleRoot: merkleRoot,
+      newByteSize: stagingQuads.length, newTokenAmount: '1000', mintAmount: 0, burnTokenIds: [],
+      newMerkleLeafCount: swmMerkleLeafCount, publisherPeerId: 'publisher-0', stagingQuads, ...fields,
+    });
+    const graphScoped = (version: number) => ({
+      contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, kaUal, assertionVersion: String(version),
+      publicTripleCount: swmQuads.length, privateTripleCount: 0,
+    });
+    /** Signs only after the VM gate, and in the graph-scoped persistence, under the asset's write lock. */
+    const gated = { ensureVmPromotion: async () => ({ ok: true as const }) };
+    const graphPublishBytes = inlineFrom(layerGraph(MemoryLayer.SharedWorkingMemory, 1));
+    const graphUpdateBytes = inlineFrom(layerGraph(MemoryLayer.VerifiableMemory, 2));
+    const updateBytes = inlineFrom('urn:test:swm');
+
+    const requests: Array<[string, {
+      config: Partial<StorageACKHandlerConfig>;
+      send: (handler: StorageACKHandler) => Promise<Uint8Array>;
+      digest: (address: string) => Uint8Array;
+    }]> = [
+      ['a public publish', {
+        config: {},
+        send: (handler) => handler.handler(publish({}), fakePeerId),
+        digest: (address) => publishDigest(address, 300),
+      }],
+      ['a curated publish', {
+        config: {},
+        send: (handler) => handler.handler(publish({
+          isPrivate: true, isEncryptedPayload: true, stagingQuads: catalogBytes,
+          publicByteSize: catalogBytes.length, catalogRoot: catalog.root, catalogLeafCount: catalog.leafCount,
+        }), fakePeerId),
+        digest: (address) => computePublishACKDigest(
+          TEST_CHAIN_ID, address, cgIdBigInt, merkleRoot, 1n, BigInt(catalogBytes.length), 1n, 1000n,
+          BigInt(swmMerkleLeafCount), catalog.root, BigInt(catalog.leafCount),
+        ),
+      }],
+      ['an update', {
+        config: {},
+        send: (handler) => handler.updateHandler(update(updateBytes), fakePeerId),
+        digest: (address) => updateDigest(address, updateBytes.length),
+      }],
+      ['a graph-scoped publish', {
+        config: gated,
+        send: (handler) => handler.handler(publish({
+          ...graphScoped(1), accessPolicy: 'public', swmGraphId: contextGraphId,
+          stagingQuads: graphPublishBytes, publicByteSize: graphPublishBytes.length,
+        }), fakePeerId),
+        digest: (address) => publishDigest(address, graphPublishBytes.length),
+      }],
+      ['a graph-scoped update', {
+        config: gated,
+        send: (handler) => handler.updateHandler(update(graphUpdateBytes, graphScoped(2)), fakePeerId),
+        digest: (address) => updateDigest(address, graphUpdateBytes.length),
+      }],
+    ];
+
+    /** Whether the response is this core's signature over the request's digest for `address`. */
+    function isSignedFor(response: Uint8Array, digest: Uint8Array): boolean {
+      const ack = decodeStorageACK(response);
+      expect(isStorageACKDecline(ack), ack.declineMessage).toBe(false);
+      return ethers.recoverAddress(ethers.hashMessage(digest), {
+        r: ethers.hexlify(new Uint8Array(ack.coreNodeSignatureR)),
+        yParityAndS: ethers.hexlify(new Uint8Array(ack.coreNodeSignatureVS)),
+      }) === coreWallet.address;
+    }
+
+    function expectRetryableDecline(response: Uint8Array, message: string): void {
+      const ack = decodeStorageACK(response);
+      expect(ack.declineCode).toBe(STORAGE_ACK_DECLINE_CODES.CORE_TEMPORARILY_UNAVAILABLE);
+      expect(ack.declineMessage).toBe(message);
+      expect(ack.coreNodeSignatureR).toHaveLength(0);
+    }
+
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it.each(requests)('is the current one for %s', async (_name, { config, send, digest }) => {
+      let current = TEST_KAV10_ADDR;
+      const handler = await createHandler(swmQuads, { ...config, resolveKav10Address: async () => current });
+      expect(isSignedFor(await send(handler), digest(TEST_KAV10_ADDR))).toBe(true);
+
+      current = REPLACEMENT;
+      const second = await send(handler);
+      expect(isSignedFor(second, digest(REPLACEMENT))).toBe(true);
+      expect(isSignedFor(second, digest(TEST_KAV10_ADDR))).toBe(false);
+    });
+
+    it.each(requests)('makes %s retryable while it cannot be read, without signing', async (_name, { config, send, digest }) => {
+      const signMessage = vi.spyOn(coreWallet, 'signMessage');
+      const onDecline = vi.fn();
+      let readable = false;
+      const handler = await createHandler(swmQuads, {
+        ...config,
+        onDecline,
+        resolveKav10Address: () => {
+          if (!readable) throw new Error('endpoint detail');
+          return REPLACEMENT;
+        },
+      });
+      expectRetryableDecline(await send(handler), 'lifecycle contract address unavailable');
+      expect(onDecline).toHaveBeenCalledOnce();
+      expect(onDecline.mock.calls[0]![0].message).toContain('endpoint detail');
+      expect(signMessage).not.toHaveBeenCalled();
+
+      readable = true;
+      expect(isSignedFor(await send(handler), digest(REPLACEMENT))).toBe(true);
+    });
+
+    it.each(requests)('does not change within %s: one the Hub replaced meanwhile is not signed', async (_name, { config, send, digest }) => {
+      const signMessage = vi.spyOn(coreWallet, 'signMessage');
+      let current = TEST_KAV10_ADDR;
+      const handler = await createHandler(swmQuads, {
+        ...config,
+        resolveKav10Address: () => current,
+        // Runs between the digest and the signature.
+        isSignerRegistered: async () => { current = REPLACEMENT; return true; },
+      });
+      expectRetryableDecline(await send(handler), 'lifecycle contract address changed during the request');
+      expect(signMessage).not.toHaveBeenCalled();
+
+      // The publisher's retry.
+      expect(isSignedFor(await send(handler), digest(REPLACEMENT))).toBe(true);
+    });
+
+    it('is the configured one when no resolver is given', async () => {
+      const [, { send, digest }] = requests[0]!;
+      expect(isSignedFor(await send(await createHandler(swmQuads)), digest(TEST_KAV10_ADDR))).toBe(true);
+    });
+
+    it.each([
+      ['the digest', 'a public publish', 0],
+      // Under the asset's write lock: a read that never ends must not keep it.
+      ['the signature', 'a graph-scoped publish', 1],
+    ])('ends the request at its deadline when the read before %s never answers', async (_step, name, answered) => {
+      const { config, send, digest } = requests.find(([kind]) => kind === name)![1];
+      const onDecline = vi.fn();
+      let reads = 0;
+      let answering = false;
+      const handler = await createHandler(swmQuads, {
+        ...config,
+        workspaceWriteLocks: new Map(),
+        ackHandlerDeadlineMs: 500,
+        onDecline,
+        resolveKav10Address: () => (answering || reads++ < answered
+          ? REPLACEMENT
+          : new Promise<string>(() => {})),
+      });
+      let completion!: Promise<unknown>;
+      const response = await send({
+        handler: (data: Uint8Array) => {
+          const execution = handler.remoteExecution(data, fakePeerId);
+          completion = execution.completion;
+          return execution.response;
+        },
+      } as unknown as StorageACKHandler);
+      expectRetryableDecline(response, 'ack handler deadline exceeded');
+      expect(reads).toBe(answered + 1);
+      // Shutdown waits for this, not only for the response.
+      await expect(completion).rejects.toThrow();
+      expect(onDecline).toHaveBeenCalledOnce();
+
+      answering = true;
+      expect(isSignedFor(await send(handler), digest(REPLACEMENT))).toBe(true);
     });
   });
 

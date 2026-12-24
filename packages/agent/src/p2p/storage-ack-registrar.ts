@@ -154,10 +154,10 @@ export function createStorageACKRegistrationPlan(ports: StorageACKRegistrarPorts
 
       // The V10 ACK digest includes a (chainid, kav10Address) H5 prefix
       // per KnowledgeAssetsV10.sol:362-373. Resolve both from the chain
-      // adapter BEFORE constructing the handler so the handler can sign
-      // digests that actually verify on-chain. The handler itself has
-      // no provider-backed dependency, so both values are passed in at
-      // construction.
+      // adapter BEFORE constructing the handler: a chain that has neither
+      // gets no handler. The chain id is fixed from here on. The address is
+      // not, the Hub can replace the contract while the handler lives, so
+      // the handler asks the adapter again for every request.
       const chainIdForHandler = typeof ports.chain.getEvmChainId === 'function'
         ? await registration.guard(() => ports.chain.getEvmChainId!())
         : undefined;
@@ -181,6 +181,9 @@ export function createStorageACKRegistrationPlan(ports: StorageACKRegistrarPorts
         contextGraphSharedMemoryUri,
         chainId: chainIdForHandler,
         kav10Address: kav10AddressForHandler,
+        // Answered from the adapter's memory until the Hub names the contract
+        // as replaced; from then on it throws until the new address is read.
+        resolveKav10Address: () => ports.chain.getKnowledgeAssetsLifecycleAddress(),
         workspaceWriteLocks: ports.writeLocks,
         resolveDurableRootAtomicCompanion: ports.config.dataDir === undefined
           ? undefined

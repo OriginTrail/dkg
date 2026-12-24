@@ -1025,8 +1025,8 @@ export class EVMChainAdapterBase {
    * changed `minimumRequiredSignatures` mid-cycle would take up to 1h
    * to propagate to the ACK collector — acceptable, since the contract
    * itself rejects mismatched-quorum publishes and the publisher
-   * retries on the next attempt. Chain-id and KAV10 address never
-   * change without a daemon restart in practice.
+   * retries on the next attempt. The chain id never changes; the KAV10
+   * address follows the Hub (see `lifecycleBindingRetired`), not this TTL.
    *
    * Cache is keyed implicitly on `this` (per-adapter instance); a
    * second adapter pointed at a different chain has its own cache
@@ -1039,6 +1039,14 @@ export class EVMChainAdapterBase {
   private readonly rpcEndpointPool: ValidatedRpcEndpointPool;
 
   protected cachedKav10Address: { value: string; cachedAt: number } | undefined;
+
+  /**
+   * The Hub named `KnowledgeAssetsLifecycle` as changed or removed, and no
+   * initialization has bound it since: `contracts` still holds the handle of
+   * the retired contract. This, not a failed read, is what makes the last
+   * known address unusable.
+   */
+  private lifecycleBindingRetired = false;
 
   protected cachedMinRequiredSignatures: { value: number; cachedAt: number } | undefined;
 
@@ -3226,6 +3234,8 @@ export class EVMChainAdapterBase {
     // V10.0 KnowledgeAssetsLifecycle fallback was removed in the rc.12 rename.
     await resolveOptionalHubBinding(async () => {
       bind('knowledgeAssetsLifecycle', await this.resolveContract('KnowledgeAssetsLifecycle'));
+      this.lifecycleBindingRetired = false;
+      this.cachedKav10Address = undefined;
     });
 
     // DKGPublishingConvictionNFT not deployed — V10 PCA agent-resolution unavailable
@@ -3954,22 +3964,31 @@ export class EVMChainAdapterBase {
     );
   }
 
+  /**
+   * The address the Hub has for the contract, as far as this adapter has seen,
+   * without a chain read in normal running. The bound handle answers until the
+   * Hub names this contract: a rotation of another one re-arms `init()`, and a
+   * caller must neither wait for that nor fail with it. Once the Hub has named
+   * it, only a completed read of the Hub answers, and a failed one throws.
+   */
   async getKnowledgeAssetsLifecycleAddress(): Promise<string> {
-    // PR3 / RC11: TTL-cached. KAV10 address only changes on a contract
-    // redeploy + Hub-rotation event; 1h staleness is harmless and the
-    // ACK digest mismatch the contract would surface on actually-stale
-    // input is loud enough that operators would notice immediately.
-    const now = Date.now();
-    if (EVMChainAdapterBase.preflightCacheFresh(this.cachedKav10Address, now)) {
-      return this.cachedKav10Address!.value;
+    for (;;) {
+      const now = Date.now();
+      if (EVMChainAdapterBase.preflightCacheFresh(this.cachedKav10Address, now)) {
+        return this.cachedKav10Address!.value;
+      }
+      if (!this.contracts.knowledgeAssetsLifecycle || this.lifecycleBindingRetired) await this.init();
+      const lifecycle = this.contracts.knowledgeAssetsLifecycle;
+      // Still retired after an initialization: the Hub no longer has it.
+      if (!lifecycle || this.lifecycleBindingRetired) {
+        throw new Error('KnowledgeAssetsLifecycle / KnowledgeAssetsLifecycle contract not deployed on this chain.');
+      }
+      const addr = await lifecycle.getAddress();
+      // Replaced while its address was read: neither return nor remember it.
+      if (this.lifecycleBindingRetired || this.contracts.knowledgeAssetsLifecycle !== lifecycle) continue;
+      this.cachedKav10Address = { value: addr, cachedAt: now };
+      return addr;
     }
-    await this.init();
-    if (!this.contracts.knowledgeAssetsLifecycle) {
-      throw new Error('KnowledgeAssetsLifecycle / KnowledgeAssetsLifecycle contract not deployed on this chain.');
-    }
-    const addr = await this.contracts.knowledgeAssetsLifecycle.getAddress();
-    this.cachedKav10Address = { value: addr, cachedAt: now };
-    return addr;
   }
 
   /**
@@ -4993,6 +5012,7 @@ export class EVMChainAdapterBase {
     if (name === 'DKGKnowledgeAssets') {
       this.knowledgeAssetStorageBindingGeneration += 1;
     }
+    if (name === 'KnowledgeAssetsLifecycle') this.lifecycleBindingRetired = true;
     // #1583 (review round-2) — flush the resolved-address memo on EVERY observed
     // Hub rotation, unconditionally and first. The memo caches the address of
     // any non-excluded name, including per-call names with no lazy binding and
