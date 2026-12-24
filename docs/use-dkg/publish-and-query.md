@@ -64,7 +64,7 @@ Do not publish to Verifiable Memory just because data exists. Publishing spends 
 
 ## How long shared memory is kept
 
-A share leaves a node's shared memory 30 days after it was shared, by default. A clean-up that runs every 15 minutes removes it. This does not touch Verifiable Memory: published assets stay there.
+By default, a share can be removed from a node's shared memory 30 days after it was shared. A clean-up runs every 15 minutes and takes at most 1,000 shares at a time, so when many are due together, the last of them stay for some runs longer. This does not touch Verifiable Memory: published assets stay there.
 
 Each node applies its own limit to its own copy. Set it with `sharedMemoryTtlMs` (milliseconds) in `config.json`, or on a running node with the node token:
 
