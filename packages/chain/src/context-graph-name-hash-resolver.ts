@@ -19,6 +19,26 @@ export function normalizeContextGraphNameHashBatch(nameHashes: readonly string[]
   return [...new Set(nameHashes.map(normalizeContextGraphNameHash))];
 }
 
+const CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS = 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS';
+
+/**
+ * Several Context Graphs have this name. Unlike a lookup without an answer,
+ * trying again does not help: a graph keeps its name.
+ */
+export class ContextGraphNameHashAmbiguousError extends Error {
+  readonly code = CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'ContextGraphNameHashAmbiguousError';
+  }
+}
+
+/** By code, so that an adapter with its own copy of this package is understood too. */
+export function isContextGraphNameHashAmbiguous(error: unknown): boolean {
+  return (error as { code?: unknown } | null | undefined)?.code === CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS;
+}
+
 export interface ContextGraphNameHashResolverDependencies {
   /** One concrete adapter-owned lookup for a normalized bytes32 commitment. */
   readonly load: (nameHash: string, signal: AbortSignal) => Promise<bigint | null>;

@@ -9,6 +9,7 @@ import type { RpcEndpoint } from './validated-rpc-endpoint.js';
 
 import { Contract, ethers, type JsonRpcProvider } from 'ethers';
 
+import { ContextGraphNameHashAmbiguousError } from './context-graph-name-hash-resolver.js';
 import { CG_REGISTRY_MAX_SCAN_PAGES } from './evm-adapter-constants.js';
 import { activeRpcRequestAbortSignal, activeRpcRequestContext, withRpcRequestContext, withRpcRequestTimeout } from './rpc-request-transport.js';
 import { isContractViewRetryable } from './rpc-failover-client.js';
@@ -346,7 +347,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     for (const nameHash of normalizedNameHashes) {
       const ids = state?.idsByHash.get(nameHash) ?? [];
       if (ids.length > 1) {
-        throw new Error(
+        throw new ContextGraphNameHashAmbiguousError(
           `resolveContextGraphIdByNameHash: ambiguous ${nameHash}; ` +
           `getNameHash commits it to ${ids.length} numeric ids`,
         );
@@ -760,7 +761,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const bindings = new Map<string, bigint | null>();
     for (const [nameHash, ids] of idsByHash) {
       if (ids.size > 1) {
-        throw new Error(
+        throw new ContextGraphNameHashAmbiguousError(
           `resolveContextGraphIdByNameHash: ambiguous ${nameHash}; ` +
           `ContextGraphCreated committed it to ${ids.size} numeric ids`,
         );

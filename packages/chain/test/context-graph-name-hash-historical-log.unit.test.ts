@@ -214,9 +214,9 @@ describe('historical Context Graph name-hash reverse resolution', () => {
   it('keeps the historical fallback fail-closed on duplicate numeric slots', async () => {
     const { adapter, getNameHash } = historicalFixture([[42n, 43n]]);
 
-    await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(
-      /ambiguous.*2 numeric ids/i,
-    );
+    await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toMatchObject({
+      code: 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS', message: expect.stringMatching(/ambiguous.*2 numeric ids/i),
+    });
     expect(getNameHash).not.toHaveBeenCalled();
   });
 

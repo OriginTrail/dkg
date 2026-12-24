@@ -2675,9 +2675,9 @@ export interface ChainAdapter extends MarketplaceCapability {
    * that selected a CG after its creation event fell outside the live poller's
    * lookback still needs an authoritative hash -> numeric-id binding before it
    * can evaluate policy or authorize SWM. Implementations MUST fail closed on
-   * ambiguous matches. Implementations may impose a fixed fast-enumeration
-   * budget and MUST switch before per-slot reads when the current high-water id
-   * exceeds it.
+   * ambiguous matches, with a `ContextGraphNameHashAmbiguousError`.
+   * Implementations may impose a fixed fast-enumeration budget and MUST switch
+   * before per-slot reads when the current high-water id exceeds it.
    */
   resolveContextGraphIdByNameHash?(
     nameHash: string,

@@ -564,9 +564,9 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
       NAME_HASH,
     ]);
 
-    await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(
-      /ambiguous.*2 numeric ids/i,
-    );
+    await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toMatchObject({
+      code: 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS', message: expect.stringMatching(/ambiguous.*2 numeric ids/i),
+    });
     expect(callsForMethod(readContractWithOptions, 'getNameHash')).toHaveLength(4);
   });
 

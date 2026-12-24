@@ -11,7 +11,7 @@
  * Two nodes that register within the same few seconds can still both find the
  * name free: only the contract could refuse the second one.
  */
-import { hostOnlyRpcText, type ChainAdapter, type ContextGraphLiveAuthority, type ContextGraphStorageEntry } from '@origintrail-official/dkg-chain';
+import { hostOnlyRpcText, isContextGraphNameHashAmbiguous, type ChainAdapter, type ContextGraphLiveAuthority, type ContextGraphStorageEntry } from '@origintrail-official/dkg-chain';
 import { deriveCuratorDidFromCgId } from '@origintrail-official/dkg-core';
 import { runBoundedOperation } from './bounded-operation.js';
 import { CONTEXT_GRAPH_NAME_HASH_RESOLUTION_TIMEOUT_MS, LOCAL_ACCESS_CURATED } from './dkg-agent-constants.js';
@@ -107,7 +107,7 @@ export async function findOwnContextGraphRegistration(
       { label: 'the name lookup', timeoutMs: lookupTimeoutMs },
     );
   } catch (error) {
-    if (error instanceof Error && error.message.includes(`ambiguous ${claim.nameHash}`)) {
+    if (isContextGraphNameHashAmbiguous(error)) {
       throw new ContextGraphNameTakenError(
         claim.contextGraphId,
         'its name has more than one number on chain, and the name does not tell which one to use.',

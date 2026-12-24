@@ -1,4 +1,4 @@
-import { normalizeContextGraphNameHashBatch } from './context-graph-name-hash-resolver.js';
+import { ContextGraphNameHashAmbiguousError, normalizeContextGraphNameHashBatch } from './context-graph-name-hash-resolver.js';
 import { verifyMockACKIdentity } from './mock-ack-identity.js';
 import type {
   ChainAdapter,
@@ -2083,7 +2083,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
       .map(([id]) => id);
     if (matches.length === 0) return null;
     if (matches.length !== 1) {
-      throw new Error(
+      throw new ContextGraphNameHashAmbiguousError(
         `resolveContextGraphIdByNameHash: ambiguous ${normalized}; ` +
         `getNameHash commits it to ${matches.length} numeric ids`,
       );
@@ -2103,7 +2103,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
       const name = graph.nameHash?.toLowerCase();
       if (!name || name === ethers.ZeroHash || !bindings.has(name)) continue;
       if (bindings.get(name) !== null) {
-        throw new Error(`resolveContextGraphIdsByNameHashes: ambiguous ${name}`);
+        throw new ContextGraphNameHashAmbiguousError(`resolveContextGraphIdsByNameHashes: ambiguous ${name}`);
       }
       bindings.set(name, id);
     }
