@@ -8,6 +8,7 @@
 
 import { retryAfterMs } from '../runtime/daemon-authority-retry.mjs';
 import { MAX_NODE_TIMER_DELAY_MS } from './node-timer.js';
+import { isTransportTimeoutError } from './request-abort-lifecycle.js';
 
 /** Deadline for GET reads, which answer from local daemon state. */
 export const DAEMON_READ_TIMEOUT_MS = 30_000;
@@ -154,7 +155,11 @@ function isDaemonRead({ method, path }: DaemonRequestRoute): boolean {
   return method === 'GET' || (method === 'POST' && withoutQuery(path) === '/api/query');
 }
 
-/** What the daemon asks for in this answer, or `undefined` when it does not ask to try again. */
+/**
+ * What the daemon asks for in this answer, or `undefined` when it does not ask
+ * to try again. A read with an `indeterminate` outcome ran into a limit of the
+ * store: the same read would most likely do so again, so it gets `undefined` too.
+ */
 export function daemonRetryRequest(
   route: DaemonRequestRoute,
   answer: Pick<Response, 'status' | 'headers'>,
@@ -165,7 +170,7 @@ export function daemonRetryRequest(
   if (retryable !== true) return undefined;
   const afterMs = retryAfterMs(answer.headers.get('retry-after')) ?? DEFAULT_READ_REPEAT_WAIT_MS;
   const hint = `The node asks to try again after ${Math.ceil(afterMs / 1_000)} s`;
-  if (isDaemonRead(route)) return { afterMs, hint: `${hint}.` };
+  if (isDaemonRead(route)) return outcome === 'indeterminate' ? undefined : { afterMs, hint: `${hint}.` };
   const applied = outcome === 'indeterminate' ? ' It may already have been applied, in full or in part.' : '';
   return { afterMs, hint: `${hint}, with the same request.${applied}` };
 }
@@ -175,7 +180,8 @@ export function daemonRetryRequest(
  * `send` rejects with an error whose `retry` is the {@link daemonRetryRequest}
  * of the answer. That error stands when the request is not a read, the repeats
  * are spent, the daemon asks for a longer wait than a repeat may take, or the
- * caller's `timeoutMs` has no room for the wait and another answer.
+ * caller's `timeoutMs` has no room for the wait and another answer. When a
+ * repeat runs into that limit, the daemon's last answer is thrown, not the timeout.
  */
 export async function repeatDaemonRead<T>(
   route: DaemonRequestRoute,
@@ -183,13 +189,16 @@ export async function repeatDaemonRead<T>(
   send: () => Promise<T>,
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs;
+  let refusal: unknown;
   for (let repeats = isDaemonRead(route) ? DAEMON_READ_REPEATS : 0; ; repeats -= 1) {
     try {
       return await send();
     } catch (err) {
+      if (refusal !== undefined && isTransportTimeoutError(err)) throw refusal;
       const waitMs = (err as { retry?: DaemonRetryRequest } | null | undefined)?.retry?.afterMs;
       if (repeats === 0 || waitMs === undefined || waitMs > DAEMON_READ_REPEAT_MAX_WAIT_MS
         || Date.now() + waitMs + READ_REPEAT_MARGIN_MS >= deadline) throw err;
+      refusal = err;
       await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
   }

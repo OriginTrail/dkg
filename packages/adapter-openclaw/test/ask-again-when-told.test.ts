@@ -15,16 +15,29 @@ function clientOf(answers: Array<() => Response>, timeoutMs?: number) {
   return { fetcher, client: new DkgDaemonClient({ baseUrl: 'http://localhost:9200', apiToken: 'test', timeoutMs }) };
 }
 
+const READS: Array<[string, (client: DkgDaemonClient) => Promise<unknown>]> = [
+  ['a GET', (client: DkgDaemonClient) => client.getFullStatus()],
+  ['a query', (client: DkgDaemonClient) => client.query('ASK {}')],
+];
+
+/** Answers that never come: the request ends when the client's own time limit does. */
+function cutOff() {
+  const limit = new AbortController();
+  vi.spyOn(AbortSignal, 'timeout').mockReturnValue(limit.signal);
+  return () => {
+    limit.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+    throw limit.signal.reason;
+  };
+}
+
 describe('a node that asks to try again shortly', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
-  it.each([
-    ['a GET', (client: DkgDaemonClient) => client.getFullStatus()],
-    ['a query', (client: DkgDaemonClient) => client.query('ASK {}')],
-  ])('gets %s again and its answer is returned', async (_name, read) => {
+  it.each(READS)('gets %s again and its answer is returned', async (_name, read) => {
     const { client, fetcher } = clientOf([refusal('0'), answer]);
     await expect(read(client)).resolves.toMatchObject({ peerId: 'peer-1' });
     expect(fetcher).toHaveBeenCalledTimes(2);
@@ -57,6 +70,26 @@ describe('a node that asks to try again shortly', () => {
   ])('is not asked again when %s', async (_name, retryAfter, timeoutMs) => {
     const { client, fetcher } = clientOf([refusal(retryAfter), answer], timeoutMs);
     await expect(client.getFullStatus()).rejects.toThrow(`(The node asks to try again after ${retryAfter} s.)`);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(READS)('reports the reason of the node when a repeat of %s runs into the time limit', async (_name, read) => {
+    const { client, fetcher } = clientOf([refusal('0'), cutOff()]);
+    await expect(read(client)).rejects.toMatchObject({
+      name: 'DkgDaemonHttpError', status: 503, message: expect.stringContaining('the store is busy'),
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+
+    const first = clientOf([cutOff()]);
+    await expect(read(first.client)).rejects.toMatchObject({ name: 'TimeoutError' });
+    expect(first.fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(READS)('is not asked %s again when the store reached a limit of its own', async (_name, read) => {
+    const { client, fetcher } = clientOf([refusal('0', { outcome: 'indeterminate' }), answer]);
+    const error = await read(client).then(() => undefined, (e: Error) => e);
+    expect(error).toMatchObject({ name: 'DkgDaemonHttpError', status: 503 });
+    expect(error?.message).not.toContain('try again');
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 

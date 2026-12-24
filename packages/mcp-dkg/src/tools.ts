@@ -342,13 +342,13 @@ export function registerReadTools(
         // injects one that scopes to the requested CG. Adding our own skips that
         // scoping and lets results bleed across other context graphs on the same
         // node. See `wrapWithGraph` in `packages/query/src/dkg-query-engine.ts`.
-        const { results: resultPairs, note } = await readEntityScopes(scopes, (scope) => Promise.all([
+        const { results: resultPairs, note } = await readEntityScopes(scopes, (scope, once) => Promise.all([
             client.query({
               sparql: `${PREFIXES}
 SELECT DISTINCT ?p ?o WHERE { <${uri}> ?p ?o }`,
               contextGraphId: pid,
               subGraphName,
-              ...scope,
+              ...scope, once,
               ...('view' in scope && scope.view === 'working-memory' ? { agentAddress } : {}),
             }),
             client.query({
@@ -356,7 +356,7 @@ SELECT DISTINCT ?p ?o WHERE { <${uri}> ?p ?o }`,
 SELECT DISTINCT ?s ?p WHERE { ?s ?p <${uri}> } LIMIT 50`,
               contextGraphId: pid,
               subGraphName,
-              ...scope,
+              ...scope, once,
               ...('view' in scope && scope.view === 'working-memory' ? { agentAddress } : {}),
             }),
           ]));

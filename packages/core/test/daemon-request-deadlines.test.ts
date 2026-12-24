@@ -222,6 +222,24 @@ describe('a read the daemon asks to send again', () => {
     }
   });
 
+  it('throws the last answer when a repeat times out, and any other failure of a repeat as it is', async () => {
+    const refused = Object.assign(new Error('busy'), { retry: daemonRetryRequest(READ, answer, { retryable: true }) });
+    const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+    const unreachable = new TypeError('fetch failed');
+    for (const [failure, thrown] of [[timeout, refused], [unreachable, unreachable]]) {
+      const sent = vi.fn(async () => { throw failure; }).mockRejectedValueOnce(refused);
+      await expect(repeatDaemonRead(READ, 30_000, sent)).rejects.toBe(thrown);
+      expect(sent).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it('is not asked for when a read ran into a limit of the store; a write still says when to try again', () => {
+    const body = { retryable: true, outcome: 'indeterminate' };
+    expect(daemonRetryRequest(READ, answer, body)).toBeUndefined();
+    expect(daemonRetryRequest(WRITE, answer, body)?.hint).toContain('may already have been applied');
+    expect(daemonRetryRequest(READ, answer, { ...body, outcome: 'not_started' })).toBeDefined();
+  });
+
   it('is asked for by a 503 with `retryable: true` only', () => {
     for (const [status, body] of [
       [500, { retryable: true }], [503, { retryable: 'true' }], [503, {}], [503, null], [503, 'text'], [503, undefined],
