@@ -184,6 +184,7 @@ export default defineConfig({
       "test/query-min-trust-alias.test.ts",
       "test/query-working-memory-identity.test.ts",
       "test/query-refused-aggregate.test.ts",
+      "test/waiting-saved-graph-read.test.ts",
       "test/query-source-labels.test.ts",
       "test/query-private-authority-pending.test.ts",
       "test/view-semantics-authority-order.test.ts",
