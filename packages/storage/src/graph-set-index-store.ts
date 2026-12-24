@@ -1,3 +1,4 @@
+import { GraphScanOverlaps } from './graph-scan-overlaps.js';
 import { dispatchSubjectProjection, PreparedSubjectProjection } from './subject-projection.js';
 import { boundGraphInventory, filterGraphInventory, measureGraphInventory, readCompleteGraphInventory, readGraphInventory, readGraphInventoryByPrefix, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
 import { graphCatalogFlightKey } from './graph-catalog-flight-key.js';
@@ -151,8 +152,8 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   /** When a current read next revalidates: `revalidateMs` after a refresh, without the cadence. */
   private nextCurrentRevalidateAt = 0;
   private revalidateFailureCount = 0;
-  private mutationGeneration = 0;
   private readonly activePresenceProbes = new Set<{ graphs: ReadonlySet<string>; invalidated: boolean }>();
+  private readonly scanOverlaps = new GraphScanOverlaps();
   private readonly refreshCoordinator = new RefreshCoordinator<ReadonlySet<string>>();
   /**
    * Pending full rebuild requested by a mutation whose exact graph effects can't
@@ -633,11 +634,10 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
     options: QueryOptions | undefined,
     flight: RefreshFlight<ReadonlySet<string>>,
   ): Promise<ReadonlySet<string>> {
-    for (;;) {
+    for (let attempt = 1; ; attempt += 1) {
       const dirtyRebuildSource = this.pendingFullRefresh;
       const isDirtyRebuild = dirtyRebuildSource != null;
       const sourceForScan = dirtyRebuildSource ?? source;
-      const generation = this.mutationGeneration;
       // #1549: force the bulk full-store `SELECT DISTINCT ?g` rebuild onto the
       // BACKGROUND lane ONLY when it is a DIRTY rebuild (an opaque server-side UPDATE
       // marked the index dirty). Such a rebuild would otherwise inherit an
@@ -652,14 +652,13 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
         : options;
       const scan = this.refreshCoordinator.beginScan(flight);
       const scanStarted = this.now();
-      const discovered = await timeGraphCatalogRefresh(graphCatalogRefreshKind(sourceForScan),
-        () => readCompleteGraphInventory(this.inner, scanOptions));
-      const next = new Set(
-        discovered.graphs.filter(
-          (graph) => Boolean(graph) && !isStorageHiddenGraph(graph),
-        ),
-      );
-      if (generation !== this.mutationGeneration) continue;
+      const { graphs: next, settled } = await this.scanOverlaps.read(
+        async () => (await timeGraphCatalogRefresh(graphCatalogRefreshKind(sourceForScan),
+          () => readCompleteGraphInventory(this.inner, scanOptions))).graphs,
+        // Scan again once. A certified revision always needs one coherent scan.
+        attempt === 1 || options?.graphInventoryRevision ? undefined
+          : (graph) => this.inner.hasGraph(graph, { priority: scanOptions?.priority, source: 'graph-set-index.settle' }));
+      if (!settled()) continue;
       // Priority promotion intentionally permits overlapping scans. Fence the
       // shared cache by scan start order so an older, slower background response
       // cannot overwrite a later ACK/normal snapshot that already published.
@@ -690,7 +689,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   private bumpMutation(graphs?: readonly string[]): void {
     // Full catalog scans still depend on every write. An exact presence read
     // only races writes to one of its graphs, or a write with unknown scope.
-    this.mutationGeneration++;
+    this.scanOverlaps.note(graphs);
     for (const probe of this.activePresenceProbes) {
       if (graphs === undefined || graphs.some(graph => probe.graphs.has(graph))) {
         probe.invalidated = true;

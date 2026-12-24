@@ -17,6 +17,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
   `sideEffects`. Neither applies to a package's own `src/` or `contracts/`.
   The command also names the folders with source files that it leaves out
   because of their `package.json`, unless a selector excludes them. (#4356)
+- A node on a large, busy store finishes its list of stored graphs even
+  if something is written during every read of it. Before, it could read
+  the list again and again, and the work that needs it never started.
 
 ## [10.2.3] - 2026-12-23
 
