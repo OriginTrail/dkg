@@ -13,6 +13,7 @@ import { extractV10KCFromStore } from '@origintrail-official/dkg-random-sampling
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { FinalizationHandler } from '../src/finalization-handler.js';
+import { createRetireConfirmedGraphScopedSwmTwinIfOrphaned } from '../src/sync/requester/finalized-swm-twin-reconciliation.js';
 
 /**
  * A share from before shares had a record of their own: an operation that names
@@ -42,11 +43,15 @@ let chain: {
   leafCount: () => Promise<number>;
   versions: bigint;
   root: Uint8Array;
+  latestRoot: () => Promise<Uint8Array>;
 };
 
 beforeEach(() => {
   store = new OxigraphStore();
-  chain = { accessPolicy: 0, leafCount: async () => ROWS.length, versions: 1n, root: computeFlatKCRootV10(ROWS, []) };
+  chain = {
+    accessPolicy: 0, leafCount: async () => ROWS.length, versions: 1n,
+    root: computeFlatKCRootV10(ROWS, []), latestRoot: async () => chain.root,
+  };
 });
 afterEach(() => vi.restoreAllMocks());
 
@@ -56,7 +61,7 @@ function handler(options: ConstructorParameters<typeof FinalizationHandler>[2] =
     getKAContextGraphId: async () => ON_CHAIN_CG,
     getMerkleLeafCount: () => chain.leafCount(),
     getMerkleRootCount: async () => chain.versions,
-    getLatestMerkleRoot: async () => chain.root,
+    getLatestMerkleRoot: () => chain.latestRoot(),
     getLatestMerkleRootAuthor: async () => AUTHOR,
     isContextGraphActiveOnChain: async () => true,
     getContextGraphAccessPolicy: async () => chain.accessPolicy,
@@ -93,7 +98,7 @@ describe('a published asset held only as an old share', () => {
   it.each([
     ['in checksum spelling', CHECKSUM_SHARE],
     ['in lower case', LOWER_CASE_SHARE],
-  ])('gets its published copy from a share graph %s, and the share stays', async (_name, graph) => {
+  ])('gets its published copy from a share graph %s, and the write leaves the share', async (_name, graph) => {
     await seedOldShare(ROWS, graph);
     const retire = vi.fn(async () => {});
     const target = handler({ reconcileConfirmedGraphScopedSwmTwin: retire });
@@ -104,6 +109,24 @@ describe('a published asset held only as an old share', () => {
     await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
     await expect(store.countQuads(graph)).resolves.toBe(ROWS.length);
     expect(retire).not.toHaveBeenCalled();
+    await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'graph-scoped' });
+  });
+
+  it('gives up its share in the next visit, once the published copy is checked against the chain', async () => {
+    await seedOldShare(ROWS);
+    const target = handler({
+      retireConfirmedGraphScopedSwmTwinIfOrphaned: createRetireConfirmedGraphScopedSwmTwinIfOrphaned({
+        store, writeLocks: new Map(), retire: async () => { await store.dropGraph(CHECKSUM_SHARE); },
+      }),
+    });
+    await expect(reconcile(target)).resolves.toBe('promoted');
+    await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(ROWS.length);
+
+    await expect(classify(target)).resolves.toEqual({ kind: 'present' });
+    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+
+    await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(0);
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
     await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'graph-scoped' });
   });
 
@@ -169,6 +192,58 @@ describe('a published asset held only as an old share', () => {
     await expect(reconcile(handler())).resolves.toBe('unverified');
     await expect(store.countQuads(PUBLISHED)).resolves.toBe(0);
     await expect(reconcile(handler())).resolves.toBe('promoted');
+  });
+
+  it.each(['listed', 'not listed'])('waits for the next pass when the chain fails just before the copy is stored (%s)', async (layout) => {
+    await seedOldShare(ROWS);
+    if (layout === 'listed') await listInOlderLayout();
+    vi.spyOn(chain, 'latestRoot').mockRejectedValueOnce(new Error('no endpoint answers'));
+    const target = handler();
+
+    await expect(reconcile(target)).resolves.toBe('unverified');
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(0);
+    await expect(reconcile(target)).resolves.toBe('promoted');
+  });
+
+  it('waits for the next pass when the store fails to read the share', async () => {
+    await seedOldShare(ROWS);
+    const query = store.query.bind(store);
+    let fails = true;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (fails && options?.source?.startsWith('agent.finalization.oldShare')) throw new Error('the store gives no answer');
+      return query(sparql, options);
+    });
+    const target = handler();
+
+    await expect(reconcile(target)).resolves.toBe('unverified');
+    fails = false;
+    await expect(reconcile(target)).resolves.toBe('promoted');
+  });
+
+  it('is compared once with a share that does not match, until the share or the root changes', async () => {
+    await seedOldShare(ROWS.slice(1));
+    const leafCount = vi.spyOn(chain, 'leafCount');
+    const query = vi.spyOn(store, 'query');
+    const rowReads = () => query.mock.calls.filter(([sparql, options]) =>
+      options?.source?.startsWith('agent.finalization.oldShare') && !sparql.startsWith('ASK')).length;
+    const target = handler();
+
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    const once = rowReads();
+    expect(once).toBeGreaterThan(0);
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    expect(rowReads()).toBe(once);
+    expect(leafCount).toHaveBeenCalledTimes(1);
+
+    const published = chain.root;
+    chain.root = computeFlatKCRootV10([...ROWS, EXTRA], []);
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    expect(rowReads()).toBeGreaterThan(once);
+    expect(leafCount).toHaveBeenCalledTimes(2);
+
+    chain.root = published;
+    await insert(CHECKSUM_SHARE, ROWS.slice(0, 1));
+    await expect(reconcile(target)).resolves.toBe('promoted');
   });
 
   it('is not stored without a receipt when its Context Graph is private', async () => {

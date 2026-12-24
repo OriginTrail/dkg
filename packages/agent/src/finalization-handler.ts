@@ -82,7 +82,7 @@ import {
   resolveConfirmedGraphScopedVm,
   resolveLocallyConfirmedGraphScopedVm,
 } from './confirmed-graph-scoped-vm-resolver.js';
-import { findPublishedContentInOldShare, hasGraphScopedMetadata } from './published-content-in-old-share.js';
+import { createUnmatchedOldShares, findPublishedContentInOldShare, hasGraphScopedMetadata } from './published-content-in-old-share.js';
 import {
   exceedsExactGraphReadLimit,
   verifyExactGraphContent,
@@ -151,10 +151,7 @@ type VerifiedPublicFinalizedLayer =
     };
 
 type PublicFinalizedMaterializationOutcome =
-  | 'promoted'
-  | 'already-confirmed'
-  | 'stale-target'
-  | 'verified-vm-metadata-pending';
+  Exclude<ChainReconciledKCOutcome, 'no-swm' | 'receipt-revalidation-pending'>;
 
 type GraphScopedMaterializationEnvelope = Pick<
   KnowledgeAssetWorkspaceHead,
@@ -348,6 +345,7 @@ export class FinalizationHandler {
   private readonly log = new Logger('FinalizationHandler');
   private readonly lifecycle: FinalizationLifecycleLogger;
   private readonly processedUals = new Set<string>();
+  private readonly unmatchedOldShares = createUnmatchedOldShares();
   // Forward-prevention for the cgId-resolution race (RS heal): chain-authoritative
   // KA-id -> cgId bindings, cached POSITIVE-ONLY. A 0/miss is NEVER cached:
   // caching a miss before the on-chain KA->CG binding lands would pin
@@ -1714,7 +1712,7 @@ export class FinalizationHandler {
     verifiedLayer: VerifiedPublicFinalizedLayer;
     /** VM repair keeps the receipt recovery diagnostic in its defer log. */
     unavailableReason?: string;
-    /** The content came from an old share, which stays as it is. */
+    /** The content came from an old share, which this write leaves as it is. */
     keepShare?: boolean;
     ctx: OperationContext;
   }): Promise<PublicFinalizedMaterializationOutcome> {
@@ -1766,7 +1764,9 @@ export class FinalizationHandler {
             + 'transaction provenance nor public chain authority is available; deferring VM promotion',
         );
       }
-      return 'verified-vm-metadata-pending';
+      // For an old share only a private graph is a final answer; any other is asked for again.
+      const askAgain = input.keepShare && publicAuthorityResult.reason !== 'non-public-context-graph';
+      return askAgain ? 'unverified' : 'verified-vm-metadata-pending';
     }
     if (publicAuthorityResult.authorUnavailableReason) {
       this.log.info(
@@ -2622,8 +2622,11 @@ export class FinalizationHandler {
     // marker shortcut. Exact RFC-64 fetch cannot use this marker because it
     // proves neither the current assertion version nor the current chain root.
     const inOlderLayout = await this.isAlreadyConfirmed(ual, targetMetaGraph, rootMetaGraph);
-    const share = await findPublishedContentInOldShare(this.store, this.chain, { ...exact.input, inOlderLayout });
-    if (share.status === 'unknown') return 'unverified';
+    const share = await findPublishedContentInOldShare(this.store, this.chain, { ...exact.input, inOlderLayout }, this.unmatchedOldShares);
+    if (share.status === 'unknown') {
+      this.log.info(ctx, `Chain-reconcile: old share of ${ual} not checked, next pass tries again: ${share.reason}`);
+      return 'unverified';
+    }
     if (share.status === 'found') {
       const stored = await this.applyPublicFinalizedMaterialization({ ...exact.input, ...share.materialization, keepShare: true, ctx });
       if (stored !== 'verified-vm-metadata-pending') return stored;

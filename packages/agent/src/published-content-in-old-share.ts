@@ -12,6 +12,7 @@
  */
 
 import {
+  BoundedLruCache,
   MemoryLayer,
   assertSafeIri,
   contextGraphDataUri,
@@ -77,8 +78,17 @@ interface PublicMaterialization {
 export type PublishedContentInOldShare =
   | { readonly status: 'found'; readonly materialization: PublicMaterialization }
   | { readonly status: 'none' }
-  /** The chain gave no answer: nothing is known, so ask again later. */
-  | { readonly status: 'unknown' };
+  /** The chain or the store gave no answer: nothing is known, so ask again later. */
+  | { readonly status: 'unknown'; readonly reason: string };
+
+/**
+ * Share graphs whose rows don't give the chain's root, with the root and the
+ * row count they were compared at. Only a new root or another number of rows
+ * (catch-up can still add some) makes comparing them again worthwhile. Kept in
+ * memory, so a restart compares each of them once more.
+ */
+export type UnmatchedOldShares = BoundedLruCache<string, string>;
+export const createUnmatchedOldShares = (): UnmatchedOldShares => new BoundedLruCache(5_000);
 
 /**
  * The rows of the asset's share, if they give the Merkle root the chain has.
@@ -86,8 +96,21 @@ export type PublishedContentInOldShare =
  * With `inOlderLayout` the node lists the asset as published in the layout from
  * before each asset had a graph of its own. Where that data is complete there
  * is nothing to do, so only a share with a row that it lacks counts.
+ *
+ * A failed read is an answer about this asset only (`unknown`), so that the
+ * pass goes on with the other assets of the Context Graph.
  */
 export async function findPublishedContentInOldShare(
+  ...args: Parameters<typeof compareOldShares>
+): Promise<PublishedContentInOldShare> {
+  try {
+    return await compareOldShares(...args);
+  } catch (error) {
+    return { status: 'unknown', reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function compareOldShares(
   store: TripleStore,
   chain: ChainAdapter | undefined,
   asset: AssetInNamespace & {
@@ -96,6 +119,7 @@ export async function findPublishedContentInOldShare(
     readonly merkleRoot: Uint8Array;
     readonly inOlderLayout: boolean;
   },
+  unmatched: UnmatchedOldShares,
 ): Promise<PublishedContentInOldShare> {
   if (typeof chain?.getMerkleLeafCount !== 'function' || typeof chain.getMerkleRootCount !== 'function') return { status: 'none' };
   const lacking = asset.inOlderLayout
@@ -108,9 +132,12 @@ export async function findPublishedContentInOldShare(
       { source: 'agent.finalization.oldShare' },
     );
     if (held.type !== 'boolean' || !held.value) continue;
+    // Counted before the read: rows that arrive during it change the count for the next visit.
+    const rowCount = await store.countQuads(graphUri, { source: 'agent.finalization.oldShare.count' });
+    const compared = `${ethers.hexlify(asset.merkleRoot)}:${rowCount}`;
+    if (unmatched.get(graphUri) === compared) continue;
     // Every public row is one leaf, so the chain's count is also the limit of the read.
-    const publicTripleCount = await chain.getMerkleLeafCount(asset.kaId).catch(() => undefined);
-    if (publicTripleCount === undefined) return { status: 'unknown' };
+    const publicTripleCount = await chain.getMerkleLeafCount(asset.kaId);
     if (publicTripleCount < 1) return { status: 'none' };
     const content = await verifyExactGraphContent(store, {
       graphUri, publicTripleCount, expectedMerkleRoot: asset.merkleRoot, source: 'agent.finalization.oldShare',
@@ -118,9 +145,11 @@ export async function findPublishedContentInOldShare(
       if (exceedsExactGraphReadLimit(error)) return undefined;
       throw error;
     });
-    if (content?.status !== 'verified') continue;
-    const assertionVersion = await chain.getMerkleRootCount(asset.kaId).catch(() => undefined);
-    if (assertionVersion === undefined) return { status: 'unknown' };
+    if (content?.status !== 'verified') {
+      unmatched.set(graphUri, compared);
+      continue;
+    }
+    const assertionVersion = await chain.getMerkleRootCount(asset.kaId);
     return {
       status: 'found',
       materialization: {
