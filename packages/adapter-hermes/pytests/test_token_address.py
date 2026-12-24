@@ -33,6 +33,8 @@ def test_home_token_goes_to_this_computer_or_the_address_its_config_names(client
 def test_configured_home_goes_with_the_address_next_to_it(provider_factory, node_home, monkeypatch):
     config = {"daemon_url": REMOTE, "dkg_home": str(node_home)}
     assert provider_factory(config)._client._token == "home-token"
+    monkeypatch.setenv("DKG_DAEMON_URL", f"{REMOTE}/")
+    assert provider_factory(config)._client._token == "home-token"
     monkeypatch.setenv("DKG_DAEMON_URL", "http://127.0.0.1:9300")
     assert provider_factory(config)._client._token == "home-token"
     monkeypatch.setenv("DKG_DAEMON_URL", "http://192.0.2.20:9200")

@@ -114,7 +114,8 @@ def _load_config() -> dict:
 
     # dkg.json's dkg_home was set for dkg.json's address: an address from the
     # environment gets that home's token only where the home itself allows it.
-    if config["daemon_url"] != file_daemon_url and config.get("dkg_home"):
+    same_address = str(config["daemon_url"]).rstrip("/") == str(file_daemon_url).rstrip("/")
+    if not same_address and config.get("dkg_home"):
         from .client import _may_use_home_token, _resolve_dkg_home
         if not _may_use_home_token(config["daemon_url"], _resolve_dkg_home(config["dkg_home"])):
             del config["dkg_home"]

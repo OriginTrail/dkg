@@ -1,6 +1,6 @@
 /**
  * A local node's token is only used for that node. The `auth.token` of a node
- * home is used for a daemon on this computer, or at the `apiHost` and port that
+ * home is used for a daemon at a loopback address, or at the `apiHost` and port that
  * the home's `config.json` names. The plugin (`hermes-plugin/client.py`) applies
  * the same rule.
  */

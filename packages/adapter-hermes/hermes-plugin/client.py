@@ -335,7 +335,7 @@ def _is_this_computer(url: str) -> bool:
 
 
 def _may_use_home_token(url: str, home: Path) -> bool:
-    """A home's ``auth.token`` is for a daemon on this computer, or at the
+    """A home's ``auth.token`` is for a daemon at a loopback address, or at the
     ``apiHost`` and port that the home's ``config.json`` names."""
     if _is_this_computer(url):
         return True

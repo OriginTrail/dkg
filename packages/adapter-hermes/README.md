@@ -151,7 +151,7 @@ with ownership metadata and leaves a non-managed file untouched.
 | Key | Default | Purpose |
 | --- | --- | --- |
 | `daemon_url` | `http://127.0.0.1:9200` | DKG daemon HTTP URL. Env `DKG_DAEMON_URL` overrides at runtime. |
-| `dkg_home` | resolved from the target daemon | DKG config home used to read `auth.token`; supports monorepo `.dkg-dev` and packaged `.dkg` installs. Setup leaves it out when the daemon is on another computer. |
+| `dkg_home` | resolved from the target daemon | DKG config home used to read `auth.token`; supports monorepo `.dkg-dev` and packaged `.dkg` installs. Setup leaves it out for an address that this home's token is not for (see below). |
 | `bridge.gatewayUrl` | `http://127.0.0.1:8642` | Hermes OpenAI-compatible API server base used by Node UI chat. |
 | `bridge.url` | unset | Optional custom loopback `/health`, `/send`, `/stream` bridge. |
 | `bridge.healthUrl` | derived | Optional health check URL tied to the configured transport base. |
@@ -165,10 +165,11 @@ with ownership metadata and leaves a non-managed file untouched.
 Environment token override order is `DKG_API_TOKEN`, `DKG_AUTH_TOKEN`, the
 setup-resolved `dkg_home`, `DKG_HOME`, then `~/.dkg`.
 
-The `auth.token` of a node home is used for a daemon on this computer, or at the
-`apiHost` and port that the home's `config.json` names. For a daemon at any other
-address, set `DKG_AUTH_TOKEN` to that node's token, or set `dkg_home` next to
-`daemon_url` in `$HERMES_HOME/dkg.json` (setup rewrites that file).
+The `auth.token` of a node home is used for a daemon at `localhost`, `127.x.x.x`
+or `[::1]`, or at the `apiHost` and port that the home's `config.json` names. For
+a daemon at any other address, set `DKG_AUTH_TOKEN` to that node's token, or set
+`dkg_home` next to `daemon_url` in `$HERMES_HOME/dkg.json` (setup rewrites that
+file).
 
 ## Hermes Memory Provider
 
