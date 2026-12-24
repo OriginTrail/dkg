@@ -15,6 +15,7 @@ import {
   LEGACY_TRUST_LEVEL_PREDICATE,
 } from '@origintrail-official/dkg-core';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
+import { readRootStatements, type RootReadMode } from './root-read.js';
 
 const DKG = 'http://dkg.io/ontology/';
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
@@ -167,9 +168,9 @@ export class KCDataMissingError extends Error {
  * 3. List KAs: `?ka dkg:partOf <ual>`. For each KA, read `dkg:rootEntity`
  *    (one per KA) and `dkg:privateMerkleRoot` (zero-or-one, hex literal).
  *
- * 4. CONSTRUCT public triples from `dataGraph` filtered by each root +
- *    its `<root>/.well-known/genid/` skolemized blank-node descendants.
- *    Same SPARQL shape the publisher used to assemble the SWM payload.
+ * 4. CONSTRUCT public triples from `dataGraph` for each root + its
+ *    `<root>/.well-known/genid/` skolemized blank-node descendants, collected
+ *    as `rootRead` says (see {@link RootReadMode}).
  *
  * 5. Compute V10 leaves: `triples.map(hashTripleV10)` + `privateRoots`.
  *    `V10MerkleTree` (used by `buildV10ProofMaterial`) sorts +
@@ -204,6 +205,7 @@ export async function extractV10KCFromStore(
   kaId: bigint,
   subGraphNameHint?: string,
   resolveCommittedNameHash?: () => Promise<string | null>,
+  rootRead: RootReadMode = 'full',
 ): Promise<KCExtractionResult> {
   const cgIdStr = cgId.toString();
   // Map cgId (numeric) → local CG name via the ontology graph. The
@@ -329,18 +331,8 @@ export async function extractV10KCFromStore(
   //    subject filter and POST_PUBLISH_PREDICATES_TO_SKIP exclusion (the VM
   //    layer carries self-attested trust stamps) apply to every source.
   const readRoot = async (graph: string, root: string): Promise<KCTriple[]> => {
-    const genidPrefix = `${root}/.well-known/genid/`;
-    const result = await store.query(
-      `CONSTRUCT { ?s ?p ?o } WHERE {
-         GRAPH <${graph}> {
-           ?s ?p ?o .
-           FILTER(?s = <${root}> || STRSTARTS(STR(?s), "${escapeSparqlString(genidPrefix)}"))
-         }
-       }`,
-    );
-    if (result.type !== 'quads') return [];
     const out: KCTriple[] = [];
-    for (const q of result.quads) {
+    for (const q of await readRootStatements(store, graph, root, rootRead)) {
       if (POST_PUBLISH_PREDICATES_TO_SKIP.has(q.predicate)) continue;
       out.push({ subject: q.subject, predicate: q.predicate, object: q.object, graph });
     }
@@ -812,19 +804,6 @@ function parseHexBytes(hex: string): Uint8Array {
     out[i] = byte;
   }
   return out;
-}
-
-/**
- * Escape a string for use inside a SPARQL `"..."` literal. Same set as
- * `metadata.ts:lit`, mirrored here so the random-sampling package does
- * not depend on the publisher.
- */
-function escapeSparqlString(val: string): string {
-  return val
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\n/g, '\\n')
-    .replace(/\r/g, '\\r');
 }
 
 /**

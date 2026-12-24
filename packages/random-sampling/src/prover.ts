@@ -23,8 +23,6 @@ import {
   type NodeChallenge,
 } from '@origintrail-official/dkg-chain';
 import {
-  keccak256,
-  structuredKARootV10,
   tripleContentV10,
   V10ProofChunkOutOfRangeError,
   V10ProofLeafCountMismatchError,
@@ -32,7 +30,6 @@ import {
 } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import {
-  extractV10KCFromStore,
   KCDataMissingError,
   KCNotFoundError,
   KCRootEntitiesNotFoundError,
@@ -41,6 +38,11 @@ import {
   extractCatalogLeavesFromStore,
   CatalogLeavesMissingError,
 } from './catalog-extractor.js';
+import {
+  LocalChallengeMaterialReader,
+  uint8ArrayEquals,
+  type PublicChallengeInput,
+} from './local-challenge-material.js';
 import type { ProofBuilder, ProofBuilderRequest } from './proof-builder.js';
 import { InProcessProofBuilder } from './proof-builder.js';
 import {
@@ -197,6 +199,7 @@ export class RandomSamplingProver {
   private readonly repairOperations = new Set<RandomSamplingRepairOperation>();
   private readonly dataCorruptionCooldown = new Map<bigint, number>();
   private readonly solvedPeriodSkip: SolvedPeriodSkip;
+  private readonly localMaterial: LocalChallengeMaterialReader;
 
   /**
    * Proof material pinned for the active proof period. The prover already pins
@@ -226,6 +229,7 @@ export class RandomSamplingProver {
     this.builder = deps.builder ?? new InProcessProofBuilder();
     this.wal = deps.wal ?? new InMemoryProverWal();
     this.log = deps.log ?? noopLog;
+    this.localMaterial = new LocalChallengeMaterialReader(this.store, this.chain, this.log);
     this.repairMissingKnowledgeAsset = deps.repairMissingKnowledgeAsset;
     this.solvedPeriodSkip = new SolvedPeriodSkip(deps.chain);
   }
@@ -323,53 +327,10 @@ export class RandomSamplingProver {
     return remaining;
   }
 
-  private async extractPublicKnowledgeAssetWithRepair(input: {
-    kaId: bigint;
-    cgId: bigint;
-    expectedRoot: Uint8Array;
-    expectedLeafCount: bigint;
-    periodStartBlock: bigint;
-  }): Promise<RandomSamplingRepairMaterial> {
-    const extractLocal = async (): Promise<RandomSamplingRepairMaterial> => {
-      const extracted = await extractV10KCFromStore(
-        this.store,
-        input.cgId,
-        input.kaId,
-        undefined,
-        () => this.chain.getContextGraphNameHash?.(input.cgId) ?? Promise.resolve(null),
-      );
-      return {
-        contents: extracted.triples.map((triple) => tripleContentV10(
-          triple.subject,
-          triple.predicate,
-          triple.object,
-        )),
-        privateRoots: extracted.privateRoots,
-      };
-    };
-    type LocalOutcome =
-      | { kind: 'ready'; material: RandomSamplingRepairMaterial }
-      | { kind: 'challenge-mismatch'; material: RandomSamplingRepairMaterial }
-      | { kind: 'missing'; error: KCNotFoundError | KCDataMissingError };
-    const readLocalOutcome = async (): Promise<LocalOutcome> => {
-      try {
-        const material = await extractLocal();
-        return repairMaterialMatchesChallenge(
-          material,
-          input.expectedRoot,
-          input.expectedLeafCount,
-        )
-          ? { kind: 'ready', material }
-          : { kind: 'challenge-mismatch', material };
-      } catch (error) {
-        if (!(error instanceof KCNotFoundError) && !(error instanceof KCDataMissingError)) {
-          throw error;
-        }
-        return { kind: 'missing', error };
-      }
-    };
-
-    const local = await readLocalOutcome();
+  private async extractPublicKnowledgeAssetWithRepair(
+    input: PublicChallengeInput,
+  ): Promise<RandomSamplingRepairMaterial> {
+    const local = await this.localMaterial.read(input);
     if (local.kind === 'ready') return local.material;
     if (!this.repairMissingKnowledgeAsset) {
       if (local.kind === 'missing') throw local.error;
@@ -890,25 +851,4 @@ function mapBuilderError(err: unknown): 'root-mismatch' | 'leaf-count-mismatch' 
   if (err instanceof V10ProofLeafCountMismatchError) return 'leaf-count-mismatch';
   if (err instanceof V10ProofChunkOutOfRangeError) return 'leaf-count-mismatch';
   return null;
-}
-
-function uint8ArrayEquals(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-function repairMaterialMatchesChallenge(
-  material: RandomSamplingRepairMaterial,
-  expectedRoot: Uint8Array,
-  expectedLeafCount: bigint,
-): boolean {
-  const computed = structuredKARootV10(
-    material.contents.map((content) => keccak256(content)),
-    material.privateRoots,
-  );
-  return BigInt(computed.leafCount) === expectedLeafCount
-    && uint8ArrayEquals(computed.root, expectedRoot);
 }
