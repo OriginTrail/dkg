@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { indexRepository } from '../src/indexer.js';
 
@@ -208,12 +208,160 @@ describe('folders with their own package.json', () => {
     expect(await index()).toEqual({ files: { app, linked: all }, leftOut: ['shared/tooling/vendor'] });
   });
 
+  it('honors selectors for paths through a contract link', async () => {
+    await write('shared/solidity/Token.sol', token);
+    await write('shared/solidity/esm/package.json', { type: 'module' });
+    await write('shared/solidity/esm/Token.sol', token);
+    await link('packages/app/contracts/vendor', 'shared/solidity');
+    const direct = [...app, 'shared/solidity/Token.sol'];
+    const all = [...direct, 'shared/solidity/esm/Token.sol'];
+    async function check(rows: [excluded: string[], files: string[]][]) {
+      for (const [excluded, files] of rows) {
+        await write('pnpm-workspace.yaml', { packages: ['packages/*', ...excluded.map(path => '!' + path)] });
+        expect(await index(), excluded.join()).toEqual({ files: { app: files }, leftOut: [] });
+      }
+    }
+    await check([
+      [[], all],
+      [['packages/app/contracts/vendor/esm'], direct],
+      [['packages/app/contracts/*/esm'], direct],
+      [['shared/solidity/esm'], direct],
+      // Selectors only exclude folders that have a manifest.
+      [['packages/app/contracts/vendor'], all],
+    ]);
+    await write('shared/solidity/package.json', { type: 'module' });
+    await check([
+      [['packages/app/contracts/other'], all],
+      [['packages/app/contracts/vendor'], app],
+      [['shared/solidity'], app],
+    ]);
+  });
+
+  it('keeps a folder that a selector excludes only by its path through a contract link, and imports through that link', async () => {
+    const main = 'packages/app/contracts/Main.sol';
+    await write('shared/solidity/package.json', { type: 'module' });
+    await write('shared/solidity/Token.sol', token);
+    await write(main, 'import { Token } from "./vendor/Token.sol"; contract Main {}');
+    await link('packages/app/contracts/vendor', 'shared/solidity');
+    async function check(files: Record<string, string[]>) {
+      expect(await index()).toEqual({ files, leftOut: [] });
+      const { quads } = await indexRepository(root, { legacyRootIds: true });
+      expect(quads.filter(q => q.subject === 'file:' + main && q.predicate.endsWith('#imports')).map(q => q.object))
+        .toEqual(['file:shared/solidity/Token.sol']);
+    }
+    await write('pnpm-workspace.yaml', "packages: ['packages/*', '!packages/app/contracts/vendor']");
+    // The root package shows the folder at its real path, and a second link by another path.
+    await write('package.json', { name: 'root' });
+    await check({ app: [main, ...app].sort(), root: ['shared/solidity/Token.sol'] });
+    await rm(join(root, 'package.json'));
+    await link('packages/app/contracts/visible', 'shared/solidity');
+    await check({ app: [main, ...app, 'shared/solidity/Token.sol'].sort() });
+    await write('package.json', { name: 'root' });
+    await write('pnpm-workspace.yaml', "packages: ['packages/*', '!shared/solidity']");
+    expect(await index()).toEqual({ files: { app: [main, ...app].sort() }, leftOut: [] });
+  });
+
   it('reads a folder behind two contract links when a selector excludes the path through one', async () => {
     await write('shared/solidity/esm/package.json', { type: 'module' });
     await write('shared/solidity/esm/Token.sol', token);
     for (const name of ['first', 'second']) await link('packages/app/contracts/' + name, 'shared/solidity');
     await write('pnpm-workspace.yaml', "packages: ['packages/*', '!packages/app/contracts/first/esm']");
     expect(await index()).toEqual({ files: { app: [...app, 'shared/solidity/esm/Token.sol'] }, leftOut: [] });
+    await write('pnpm-workspace.yaml', "packages: ['packages/*', '!packages/app/contracts/{first,second}/esm']");
+    expect(await index()).toEqual({ files: { app }, leftOut: [] });
+  });
+
+  it('honors selectors for paths through a contract link in a linked folder', async () => {
+    await write('shared/dep/esm/package.json', { type: 'module' });
+    await write('shared/dep/esm/Token.sol', token);
+    await link('shared/solidity/dep', 'shared/dep');
+    await link('packages/app/contracts/vendor', 'shared/solidity');
+    await write('pnpm-workspace.yaml', "packages: ['packages/*', '!packages/app/contracts/vendor/dep/esm']");
+    expect(await index()).toEqual({ files: { app }, leftOut: [] });
+    // A second link to the outer folder also shows the inner one where no selector excludes it.
+    await link('packages/app/contracts/visible', 'shared/solidity');
+    expect(await index()).toEqual({ files: { app: [...app, 'shared/dep/esm/Token.sol'] }, leftOut: [] });
+  });
+
+  it('judges a contract link in a shared folder for each package that shows it', async () => {
+    await write('shared/dep/Token.sol', token);
+    await write('shared/dep/esm/package.json', { type: 'module' });
+    await write('shared/dep/esm/Token.sol', token);
+    await link('shared/solidity/dep', 'shared/dep');
+    for (const name of ['one', 'two']) {
+      await write(`packages/${name}/package.json`, { name });
+      await link(`packages/${name}/contracts`, 'shared/solidity');
+    }
+    await write('pnpm-workspace.yaml', "packages: ['packages/*', '!packages/one/contracts/dep/esm']");
+    expect(await index()).toEqual({ files: { app, one: ['shared/dep/Token.sol'], two: ['shared/dep/esm/Token.sol'] }, leftOut: [] });
+    await write('pnpm-workspace.yaml', "packages: ['packages/*', '!packages/*/contracts/dep/esm']");
+    expect(await index()).toEqual({ files: { app, one: ['shared/dep/Token.sol'] }, leftOut: [] });
+  });
+
+  it('honors selectors for a linked folder that contract links lead back to', async () => {
+    for (const file of ['solidity/Token.sol', 'solidity/esm/Token.sol', 'other/Token.sol']) await write('shared/' + file, token);
+    await write('shared/solidity/esm/package.json', { type: 'module' });
+    await link('packages/app/contracts/vendor', 'shared/solidity');
+    await write('packages/linked/package.json', { name: 'linked' });
+    await link('packages/linked/contracts', 'shared/solidity');
+    await link('shared/solidity/self', 'shared/solidity');
+    await link('shared/solidity/back', 'packages/app/contracts');
+    // This one also leads to a folder that nothing else shows.
+    await link('shared/solidity/up', 'shared');
+    await write('pnpm-workspace.yaml', { packages: ['packages/*', '!packages/app/contracts/vendor/esm', '!packages/linked/contracts/esm'] });
+    expect(await index()).toEqual({ files: { app, linked: ['packages/linked/contracts/Token.sol', 'shared/other/Token.sol'] }, leftOut: [] });
+  });
+
+  it('reads folders whose contract links multiply their paths', async () => {
+    const last = 'shared/level20';
+    for (let level = 0; level < 20; level++) {
+      for (const name of ['left', 'right']) await link(`shared/level${level}/${name}`, `shared/level${level + 1}`);
+    }
+    await link('packages/app/contracts/vendor', 'shared/level0');
+    await write(last + '/Token.sol', token);
+    await write(last + '/esm/package.json', { type: 'module' });
+    await write(last + '/esm/Token.sol', token);
+    expect(await index()).toEqual({ files: { app: [...app, last + '/Token.sol', last + '/esm/Token.sol'] }, leftOut: [] });
+    // A selector still counts when there are more paths than the index looks at.
+    const packages = ['packages/*', '!packages/app/contracts/vendor/**/esm'];
+    await write('pnpm-workspace.yaml', { packages });
+    expect(await index()).toEqual({ files: { app: [...app, last + '/Token.sol'] }, leftOut: [last + '/esm (too many links)'] });
+    await write('pnpm-workspace.yaml', { packages: [...packages, `!${last}/esm`] });
+    expect(await index()).toEqual({ files: { app: [...app, last + '/Token.sol'] }, leftOut: [] });
+  });
+
+  it('never reads a folder that selectors exclude by more link paths than the index looks at', async () => {
+    await write('shared/solidity/Token.sol', token);
+    await write('shared/solidity/esm/Token.sol', token);
+    // This manifest leads out of the repository, which is an error where one is read.
+    await symlink(fileURLToPath(import.meta.url), join(root, 'shared/solidity/esm/package.json'), 'file');
+    for (let id = 0; id < 101; id++) await link(`packages/app/contracts/link${id}`, 'shared/solidity');
+    const files = { app: [...app, 'shared/solidity/Token.sol'] };
+    await write('pnpm-workspace.yaml', { packages: ['packages/*', '!packages/app/contracts/*/esm'] });
+    expect(await index()).toEqual({ files, leftOut: ['shared/solidity/esm (too many links)'] });
+    // One path less, and the index knows that all of them are excluded.
+    await rm(join(root, 'packages/app/contracts/link100'));
+    expect(await index()).toEqual({ files, leftOut: [] });
+  });
+
+  it('never opens the manifest of a folder that a selector excludes by its path through a link', async () => {
+    const [target, manifest] = ['shared/solidity/esm', 'shared/solidity/esm/package.json'];
+    await write(target + '/Token.sol', token);
+    await link('packages/app/contracts/vendor', 'shared/solidity');
+    await link('packages/app/contracts/direct', target);
+    const all = "packages: ['packages/*']";
+    const some = "packages: ['packages/*', '!packages/app/contracts/vendor/esm', '!packages/app/contracts/direct']";
+    await write(manifest, '{ "type": "module", ');
+    await write('pnpm-workspace.yaml', all);
+    expect(await index()).toEqual({ files: { app }, leftOut: [target + ' (unreadable)'] });
+    await write('pnpm-workspace.yaml', some);
+    expect(await index()).toEqual({ files: { app }, leftOut: [] });
+    // One that leads out of the repository is an error where a manifest is read.
+    await rm(join(root, manifest));
+    await symlink(fileURLToPath(import.meta.url), join(root, manifest), 'file');
+    expect(await index()).toEqual({ files: { app }, leftOut: [] });
+    await write('pnpm-workspace.yaml', all);
+    await expect(index()).rejects.toThrow('Expected repository-relative');
   });
 
   it.each([
@@ -228,6 +376,67 @@ describe('folders with their own package.json', () => {
     expect(await index()).toEqual({ files: { app: isRead ? [...app, target].sort() : app }, leftOut: [] });
     await write('packages/app/contracts/addon/package.json', { private: true });
     expect(await index()).toEqual({ files: { app }, leftOut: isRead ? ['packages/app/contracts/addon'] : [] });
+  });
+
+  it('judges a contract link in a left-out folder by what it leads to', async () => {
+    const addon = 'packages/app/contracts/addon';
+    await write(addon + '/package.json', { name: 'addon' });
+    await write('packages/core/package.json', { name: 'core' });
+    await write('packages/core/contracts/Core.sol', token);
+    await write('shared/solidity/Token.sol', token);
+    await write('shared/notes/README.md', '# Notes');
+    await write('shared/esm/lib/package.json', { type: 'module' });
+    await write('shared/esm/lib/Token.sol', token);
+    await write('shared/skipped/package.json', { type: 'module' });
+    await write('shared/skipped/lib/Token.sol', token);
+    await write('node_modules/dep/Token.sol', token);
+    await link('shared/outer/inner', 'shared/solidity');
+    await link('shared/outer/self', 'shared/outer');
+    await link('shared/loop/self', 'shared/loop');
+    await write('pnpm-workspace.yaml', { packages: ['packages/*', `!${addon}/*/lib`, '!shared/skipped'] });
+    const core = ['packages/core/contracts/Core.sol'];
+    for (const [name, target, isNamed] of [
+      ['vendor', 'shared/solidity', true],
+      ['vendor', 'shared/outer', true],
+      ['vendor', 'shared/notes', false],
+      ['vendor', 'shared/loop', false],
+      ['X.sol', 'shared/notes/README.md', false],
+      ['X.sol', 'shared/notes', false],
+      ['README.md', 'shared/solidity/Token.sol', false],
+      ['X.sol', 'shared/solidity/Token.sol', true],
+      ['vendor', 'node_modules/dep', false],
+      // Selectors exclude the contracts in these.
+      ['vendor', 'shared/esm', false],
+      ['vendor', 'shared/skipped/lib', false],
+      ['X.sol', 'shared/skipped/lib/Token.sol', false],
+      // The index reads these anyway.
+      ['vendor', 'packages/core/contracts', false],
+      ['X.sol', 'packages/core/contracts/Core.sol', false],
+      ['vendor', 'packages/app/contracts', false],
+    ] as const) {
+      await symlink(join(root, target), join(root, addon, name), extname(target) ? 'file' : 'junction');
+      expect(await index(), `${name} -> ${target}`).toEqual({ files: { app, core }, leftOut: isNamed ? [addon] : [] });
+      await rm(join(root, addon, name));
+    }
+    // The index opens the manifest of this one only if a scan gets there, and then fails.
+    await write('shared/external/Token.sol', token);
+    await symlink(fileURLToPath(import.meta.url), join(root, 'shared/external/package.json'), 'file');
+    await link(addon + '/vendor', 'shared/external');
+    expect(await index()).toEqual({ files: { app, core }, leftOut: [addon] });
+    await rm(join(root, addon, 'vendor'));
+    // A package's own src/ belongs to it whatever the selectors say, unless its manifest has a name.
+    await write('packages/core/src/Own.sol', token);
+    await symlink(join(root, 'packages/core/src/Own.sol'), join(root, addon, 'Own.sol'), 'file');
+    await write('pnpm-workspace.yaml', { packages: ['packages/*', '!packages/core/src'] });
+    for (const [manifest, leftOut] of [[{ private: true }, [addon]], [{ type: 'module' }, [addon]], [{ name: 'own' }, []]] as const) {
+      await write('packages/core/src/package.json', manifest);
+      expect(await index(), JSON.stringify(manifest)).toEqual({ files: { app, core }, leftOut });
+    }
+    await rm(join(root, addon, 'Own.sol'));
+    // Another link shows the contracts to the index.
+    await link(addon + '/vendor', 'shared/solidity');
+    await link('packages/app/contracts/vendor', 'shared/solidity');
+    expect(await index()).toEqual({ files: { app: [...app, 'shared/solidity/Token.sol'], core }, leftOut: [] });
   });
 
   it('names a folder only if the scan it ended would have read a source file there', async () => {
