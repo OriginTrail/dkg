@@ -323,6 +323,25 @@ describe('IncrementalEventScan', () => {
       expect(seen).toEqual([{ anchor: 100, through: 199 }, { anchor: 100, through: 199 }]);
     });
 
+    it('costs only another read from the anchor when two nodes share the file and one replaces what the other saved', async () => {
+      const file = fileWith();
+      const chain = chainOf({ 105: ['a'], 250: ['b'] });
+      const range = async () => ({ anchor: 100, head: 299 });
+      // Both started before either saved, so neither knows the other's key.
+      const [one, two] = [scanIn(file), scanIn(file)];
+      await read(two, 'warm-up', async () => ({ anchor: 100, head: 90 }), chain.readPage);
+      await read(one, 'one', range, chain.readPage);
+      await read(two, 'two', range, chain.readPage);
+
+      const next = scanIn(file);
+      chain.pages.length = 0;
+      expect(sorted(await read(next, 'two', range, chain.readPage))).toEqual(['a', 'b']);
+      expect(chain.pages).toEqual([[200, 299]]);
+      chain.pages.length = 0;
+      expect(sorted(await read(next, 'one', range, chain.readPage))).toEqual(['a', 'b']);
+      expect(chain.pages).toEqual([[100, 199], [200, 299]]);
+    });
+
     it.each([['nothing', undefined], ['a torn text', '{"k":{"anchor":100,'], ['no keys', 'null'], ['a list', '[1]']])(
       'starts from the anchor when the file holds %s',
       async (_what, text) => {
