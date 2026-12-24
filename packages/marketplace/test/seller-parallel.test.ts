@@ -16,6 +16,7 @@ import {
   MockChainAdapter,
   SERVICE_CLASS_INFERENCE,
   SettlementChanged,
+  SettlementUnreadable,
   hashServiceRequest,
   marketplaceChainOf,
   signServiceRequest,
@@ -318,7 +319,7 @@ describe('a budget that calls at once share', () => {
     function readsBy(reference: 'number' | 'nothing', block?: SettlementView) {
       const open = chain.settlementSnapshot!.bind(chain);
       return vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async (asked) => {
-        if (asked !== reference) throw new Error('this kind of read is not supported');
+        if (asked !== reference) throw new SettlementUnreadable('this kind of read is not supported', false);
         return block ?? open(asked);
       });
     }

@@ -529,7 +529,7 @@ function isTransientThrottle(err: unknown): boolean {
  * longer gates degrade-vs-throw on it (it degrades on everything except a
  * transient throttle, letting the genesis scan arbitrate).
  */
-function isHistoricalStateUnavailable(err: unknown): boolean {
+export function isHistoricalStateUnavailable(err: unknown): boolean {
   if (isTransientThrottle(err)) return false;
 
   const msg = collectEvmErrorText(err);

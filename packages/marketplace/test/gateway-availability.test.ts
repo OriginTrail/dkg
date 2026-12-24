@@ -1,10 +1,12 @@
-import { SettlementChanged, subscriptionIdOf } from '@origintrail-official/dkg-chain';
+import { ChainRpcTransportError, SettlementChanged, SettlementUnreadable, subscriptionIdOf } from '@origintrail-official/dkg-chain';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { catalogView, serviceDetailView, serviceIdOf } from '../src/index.js';
 
 import { blocksOf } from './block.js';
 import { MODEL, NODE, SERVICE, CHAT, body, createGatewayFixture } from './gateway-fixture.js';
 let fixture: Awaited<ReturnType<typeof createGatewayFixture>>;
+/** What an endpoint's refusal of a kind of reference has a view fail with. */
+const unsupported = new SettlementUnreadable('no endpoint takes this reference', false);
 beforeEach(async () => { fixture = await createGatewayFixture(); return fixture.close; });
 
 describe('settlement availability', () => {
@@ -129,7 +131,7 @@ describe('settlement availability', () => {
     expect(snapshot).toHaveBeenCalledTimes(5);
   });
 
-  it.each([new SettlementChanged('fork'), new Error('offline')])('restarts an unverifiable nonce read (%s)', async failure => {
+  it.each([new SettlementChanged('fork'), new ChainRpcTransportError('RPC_TIMEOUT', 'offline')])('restarts an unverifiable nonce read (%s)', async failure => {
     await fixture.setUp(1_000n);
     expect((await fixture.call()).status).toBe(200);
     const { chain } = fixture;
@@ -192,8 +194,8 @@ describe('settlement availability', () => {
           await chain.topUpFromWallet(id, [{ ...before[0]!, value: amount }], '0x' + 'ab'.repeat(32));
           return before;
         });
-        const open = vi.spyOn(chain, 'settlementSnapshot').mockRejectedValueOnce(new Error('unsupported'));
-        if (unavailable) open.mockRejectedValue(new Error('unsupported'));
+        const open = vi.spyOn(chain, 'settlementSnapshot').mockRejectedValueOnce(unsupported);
+        if (unavailable) open.mockRejectedValue(unsupported);
         return await sample.call();
       } finally {
         await sample.close();
@@ -215,7 +217,7 @@ describe('settlement availability', () => {
     const { chain } = fixture;
     const open = chain.settlementSnapshot!.bind(chain);
     vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async evidence => {
-      if (evidence !== 'number') throw new Error('incompatible primary');
+      if (evidence !== 'number') throw unsupported;
       return open(evidence);
     });
     expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe('760');
@@ -235,7 +237,7 @@ describe('settlement availability', () => {
     await fixture.landAll();
     const open = chain.settlementSnapshot!.bind(chain);
     vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async evidence => {
-      if (evidence !== 'number') throw new Error('unsupported');
+      if (evidence !== 'number') throw unsupported;
       return open(evidence);
     });
     expect((await catalogView(gateway)).services[0]!.covered?.left).toBe('640');
@@ -271,7 +273,7 @@ describe('settlement availability', () => {
     await gateway.look();
     const open = chain.settlementSnapshot!.bind(chain);
     vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async evidence => {
-      if (evidence !== 'number') throw new Error('unsupported');
+      if (evidence !== 'number') throw unsupported;
       return lagging ? {
         verifyCanonical: async () => {}, budgetLeft: async () => 750n, budgetUsed: async () => 250n, nonceWord: async () => 0n,
       } : open(evidence);
@@ -320,8 +322,8 @@ describe('settlement availability', () => {
     await fixture.landAll();
     const nonceWord = vi.fn();
     vi.spyOn(fixture.chain, 'settlementSnapshot').mockResolvedValueOnce({
-      verifyCanonical: async () => {}, budgetUsed: vi.fn(), budgetLeft: vi.fn().mockRejectedValue(new Error('unknown block')), nonceWord,
-    }).mockRejectedValue(new Error('no snapshot'));
+      verifyCanonical: async () => {}, budgetUsed: async () => 0n, budgetLeft: vi.fn().mockRejectedValue(new SettlementUnreadable('all are behind that block', true)), nonceWord,
+    }).mockRejectedValue(unsupported);
     for (let i = 0; i < 2; i++) expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe('760');
     expect(nonceWord).not.toHaveBeenCalled();
   });

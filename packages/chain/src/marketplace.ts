@@ -481,7 +481,7 @@ type AdapterMethod<K extends keyof ChainAdapter> = NonNullable<ChainAdapter[K]>;
  * returns it, so the compiler checks that the adapter implements all of it.
  */
 export interface MarketplaceChainAdapter extends MarketplaceChain {
-  /** Open a fresh view by hash, or check the canonical block around each numbered call. */
+  /** Open a fresh view by hash, or check the canonical block around each numbered call. Fails as `SettlementUnreadable` says. */
   settlementSnapshot?(reference?: SettlementReference): Promise<SettlementView>;
   /** Live reads must use storage bound to the same settlement as budgetLeft. */
   settlementBalances?(): Promise<Pick<MarketplaceChain, 'budgetLeft' | 'budgetUsed'>>;
@@ -721,6 +721,24 @@ export class SettlementChanged extends Error {}
 /** An endpoint has another block at the height that was read. Which of the two stays cannot be told, so neither counts. */
 export class SettlementForked extends SettlementChanged {}
 
+/**
+ * No endpoint answers at this kind of reference. Only this has `readAtSettlement` read by another kind: not what a contract
+ * answered, nor a block that changed, nor an endpoint that failed.
+ */
+export class SettlementUnreadable extends Error {
+  /**
+   * @param taken whether endpoints take such a reference: `false` where one says that it does not, `true` where they do, and
+   * are behind its block. Not given where that cannot be told.
+   */
+  constructor(message: string, readonly taken?: boolean, options?: ErrorOptions) {
+    super(message, options);
+  }
+}
+
+/**
+ * A way to read the settlement. `anchored`, by a block's hash: every answer is of that block. `rechecked`, by its number: the
+ * endpoint had that block before and after each answer, which another node behind the same address may have given.
+ */
 export type SettlementRead =
   | { evidence: 'anchored' | 'rechecked'; reader: SettlementView }
   | { evidence: 'live'; reader: Pick<MarketplaceChain, 'budgetLeft' | 'budgetUsed'> };

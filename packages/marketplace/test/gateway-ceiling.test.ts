@@ -223,8 +223,8 @@ describe.each(WAYS)('a budget read %s', (way) => {
     await twoLanded();
     const states = async () => (await fixture.ledgerLines('call')).map((r) => r.state);
     const sent = await states();
-    // The balance, which nodes that read it by hash and then by number ask for twice.
-    next.push(noAnswer);
+    // The balance, which is asked for by hash once more.
+    next.push(...(tells ? [noAnswer, noAnswer] : [noAnswer]));
     expect(await call()).toMatchObject(busy);
     if (!tells) {
       // Which calls landed, and the balance after that.
@@ -248,9 +248,10 @@ describe.each(WAYS)('a budget read %s', (way) => {
     next = [() => {
       fixture.router.requote(fixture.seller.gate.identityId);
       return noAnswer();
-    }];
+    }, ...(tells ? [noAnswer] : [])];
+    const failing = next.length;
     await served(CHAT);
-    expect(reads).toBe(2);
+    expect(reads).toBe(failing + 1);
   });
 
   it('has a call wait for one that runs, though the chain does not answer which calls landed', async () => {

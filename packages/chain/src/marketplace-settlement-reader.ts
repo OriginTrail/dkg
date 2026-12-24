@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 import { Contract, toQuantity, type JsonRpcProvider } from 'ethers';
 import { loadAbi } from './evm-adapter-abi.js';
-import { isChainRpcTransportError } from './chain-rpc-transport-error.js';
+import { RpcEndpointsExhaustedError, isChainRpcTransportError } from './chain-rpc-transport-error.js';
+import { isHistoricalStateUnavailable } from './evm-adapter-base.js';
 import { isRetryableRpcError } from './evm-adapter-rpc.js';
-import { collectEvmErrorText, isEvmBlockUnavailableError } from './evm-error-text.js';
+import { collectEvmErrorText } from './evm-error-text.js';
 import {
-  SettlementChanged, SettlementForked, type SettlementRead, type SettlementReference, type SettlementSource, type SettlementView,
+  SettlementChanged, SettlementForked, SettlementUnreadable,
+  type SettlementRead, type SettlementReference, type SettlementSource, type SettlementView,
 } from './marketplace.js';
 
 type Read = <T>(label: string, work: (provider: JsonRpcProvider) => Promise<T>, opts?: import('./rpc-failover-client.js').ReadOpts) => Promise<T>;
@@ -65,10 +67,18 @@ function unsupportedReference(error: unknown) {
 
 // Geth and Erigon: "hash is not currently canonical". Nethermind: "block is not canonical".
 const NOT_CANONICAL = /\bnot (?:currently )?canonical\b/u;
+// Geth: "header not found", "header for hash not found". Erigon: "block <hash> not found". Nethermind: "<hash> could not be
+// found". Reth and Besu: "block not found".
+const NO_SUCH_BLOCK = /\b(?:header|block)(?: \S+){0,3} not found\b|\bcould not be found\b|\bunknown block\b/u;
+// The contract's own answer. ethers gives a revert's code to whatever an endpoint refuses a call with, and these words to none else.
+const REVERTED = /\bexecution reverted\b/u;
+
+/** Why an endpoint that may have the block gave no answer there: it takes no such reference, cannot read there, or says neither. */
+interface Refusal { why: 'untaken' | 'unread' | 'unknown'; error: unknown }
 
 export async function settlementReader(hubAddress: string, read: Read, reference: SettlementReference = 'hash'): Promise<SettlementView> {
   const tip = await read('getBlock', p => p.getBlock('latest'), { isEmptyResult: block => !block });
-  if (!tip?.hash) throw new Error('Settlement block unavailable');
+  if (!tip?.hash) throw new SettlementUnreadable('Settlement block unavailable');
   const hash = tip.hash;
   const height = toQuantity(tip.number);
   const changed = () => new SettlementChanged('Settlement block changed');
@@ -82,17 +92,21 @@ export async function settlementReader(hubAddress: string, read: Read, reference
     return true;
   };
   /**
-   * What an endpoint answers a call at the block. `null`: it does not have the block. `undefined`: it cannot read there yet.
-   * Another may. A refusal says little by itself: by hash, clients refuse a call at a block they replaced, and at one they
-   * have yet to take up, each in its own words. The header that the endpoint has at that height tells which it is.
+   * What an endpoint answers a call at the block, or why it does not. `null`: it does not have the block. Another may. A
+   * refusal says little by itself: by hash, clients refuse a call at a block they replaced, and at one they have yet to take
+   * up, each in its own words. The header that the endpoint has at that height tells which it is. `again`: it was asked by
+   * hash before, and has a block at that height.
    */
-  const callAt = async (provider: JsonRpcProvider, tx: Parameters<Send>[1]): Promise<string | null | undefined> => {
+  const callAt = async (provider: JsonRpcProvider, tx: Parameters<Send>[1], again = false): Promise<string | null | Refusal> => {
+    const call = (at: unknown): Promise<string> => provider.send('eth_call', [tx, at]);
+    const block = reference === 'number' ? height : { blockHash: hash, requireCanonical: true };
     try {
-      return await provider.send('eth_call', [tx, reference === 'number' ? height : { blockHash: hash, requireCanonical: true }]);
+      return await call(block);
     } catch (error) {
-      const refuted = NOT_CANONICAL.test(collectEvmErrorText(error));
+      const words = collectEvmErrorText(error);
+      const refuted = NOT_CANONICAL.test(words);
       if (!refuted) {
-        if (unsupportedReference(error)) return undefined;
+        if (unsupportedReference(error)) return { why: 'untaken', error };
         // No answer, which says nothing of the block.
         if (isRetryableRpcError(error)) throw error;
       }
@@ -101,11 +115,20 @@ export async function settlementReader(hubAddress: string, read: Read, reference
         return 'unknown' as const;
       });
       if (!has) return null;
-      // The words stand where no header came. One that shows the block is from another node at that address: a new look may
-      // read there.
-      if (refuted) throw has === 'unknown' ? forked() : changed();
-      if (isEvmBlockUnavailableError(error)) return undefined;
-      throw error;
+      // The words stand where no header came.
+      if (refuted && has === 'unknown') throw forked();
+      if (REVERTED.test(words)) throw error;
+      // By hash, one that keeps no state for it may still have it by number.
+      const unread = refuted || NO_SUCH_BLOCK.test(words) || (reference === 'number' && isHistoricalStateUnavailable(error));
+      if (reference === 'number' || !unread) return { why: unread ? 'unread' : 'unknown', error };
+      if (again) throw changed();
+      // The node that was called is only behind if it has no block at that height. If it has one, it took this one up by now, or
+      // has another there, though the header came from a node that has this one.
+      const hasOne = await call(height).then(() => true, (refused: unknown) => {
+        if (isRetryableRpcError(refused)) throw refused;
+        return REVERTED.test(collectEvmErrorText(refused));
+      });
+      return hasOne ? callAt(provider, tx, true) : { why: 'unread', error };
     }
   };
   // A miss is local to this endpoint. Let the RPC client try every provider
@@ -124,18 +147,40 @@ export async function settlementReader(hubAddress: string, read: Read, reference
       onThisChain(provider, () => provider.send('eth_getBlockByNumber', [toQuantity(number), false])), skipMissing);
     return header?.hash;
   };
+  /** Whether a call was answered at this reference: endpoints take it then, whatever they say to the next one. */
+  let answered = false;
   const { storage, budgetLeft, budgetUsed, nonceWord } = await resolveLedger(hubAddress, async (label, tx) => {
-    /** Whether an endpoint has the block, and could not read there: it was not replaced then. */
-    let unread = false;
-    const result = await read<string | null | undefined>(label, async provider => {
+    const refusals: Refusal[] = [];
+    const refused = (why: Refusal['why']) => refusals.find(refusal => refusal.why === why);
+    let failed = false;
+    const result = await read<string | null | Refusal>(label, async provider => {
       const answer = reference === 'number' ? await onThisChain(provider, () => callAt(provider, tx)) : await callAt(provider, tx);
-      unread ||= answer === undefined;
+      if (answer !== null && typeof answer !== 'string') refusals.push(answer);
       return answer;
-    }, skipMissing);
-    if (result != null) return result;
-    // Read by number, a block that no endpoint has any more was replaced.
-    if (reference === 'number' && !unread) throw changed();
-    throw new Error('No endpoint could read at the settlement block');
+    }, { isEmptyResult: answer => typeof answer !== 'string' }).catch((error: unknown) => {
+      // While one endpoint is down, another that may take no hash can be read by number.
+      if (reference === 'number' || !isChainRpcTransportError(error) || !(refused('untaken') ?? refused('unknown'))) throw error;
+      failed = true;
+      return null;
+    });
+    if (typeof result === 'string') {
+      answered = true;
+      return result;
+    }
+    const message = 'No endpoint could read at the settlement block';
+    const [untaken, unknown] = [refused('untaken'), refused('unknown')];
+    if (reference === 'number') {
+      if (unknown) throw unknown.error;
+      // A block that no endpoint has any more was replaced.
+      if (!untaken && !refused('unread')) throw changed();
+      throw new SettlementUnreadable(message);
+    }
+    const refusal = untaken ?? unknown;
+    // Each lacks the block, or any at its height.
+    if (!refusal) throw new SettlementUnreadable(message, true);
+    // They took a hash before: the endpoint failed.
+    if (answered) throw new RpcEndpointsExhaustedError(message, { cause: refusal.error });
+    throw new SettlementUnreadable(message, untaken && !failed ? false : undefined, { cause: refusal.error });
   });
   return {
     ancestry: {
@@ -153,48 +198,30 @@ export async function settlementReader(hubAddress: string, read: Read, reference
   };
 }
 
-/** A read this kind of reference could not give: no endpoint takes it, or can read at its block. Another kind may. */
-class SettlementUnreadable extends Error {}
-
 /**
- * A view whose every failure says what failed: the endpoints, the anchor, or this kind of reference. `settled` ends once
- * every read started has, and throws when one of them found that the anchor changed. That goes for all of them, whichever
- * failed first, and whatever their observer made of it.
+ * A view, and the end of all that was asked of it. `settled` ends once every read started has, and throws when one of them
+ * found that the anchor changed. That goes for all of them, whichever failed first, and whatever their observer made of it.
  */
 async function openView(open: () => Promise<SettlementView>): Promise<{ reader: SettlementView; settled(): Promise<void> }> {
   const started: Array<Promise<void>> = [];
   let changed: SettlementChanged | undefined;
-  const classify = async <R>(read: () => Promise<R>): Promise<R> => {
-    try {
-      return await read();
-    } catch (error) {
+  const noted = <A extends unknown[], R>(read: (...args: A) => Promise<R>) => (...args: A): Promise<R> => {
+    const answer = read(...args);
+    started.push(answer.then(() => {}, (error: unknown) => {
       // A fork that one found is not hidden by what another did.
       if (error instanceof SettlementChanged && !(changed instanceof SettlementForked)) changed = error;
-      if (isChainRpcTransportError(error) || error instanceof SettlementChanged) throw error;
-      throw new SettlementUnreadable('Settlement read failed at this reference', { cause: error });
-    }
-  };
-  const classified = <A extends unknown[], R>(read: (...args: A) => Promise<R>) => (...args: A): Promise<R> => {
-    const answer = classify(() => read(...args));
-    started.push(answer.then(() => {}, () => {}));
+    }));
     return answer;
   };
-  const view = await classify(open);
+  const view = await open();
   const { ancestry } = view;
   return {
     reader: {
-      ...(ancestry && { ancestry: { anchor: ancestry.anchor, follows: classified(earlier => ancestry.follows(earlier)) } }),
-      budgetLeft: classified((...args) => view.budgetLeft(...args)),
-      budgetUsed: classified((...args) => view.budgetUsed(...args)),
-      nonceWord: classified((...args) => view.nonceWord(...args)),
-      verifyCanonical: async () => {
-        try {
-          await view.verifyCanonical();
-        } catch (error) {
-          if (isChainRpcTransportError(error) || error instanceof SettlementChanged) throw error;
-          throw new SettlementChanged('Could not confirm settlement block');
-        }
-      },
+      ...(ancestry && { ancestry: { anchor: ancestry.anchor, follows: noted(earlier => ancestry.follows(earlier)) } }),
+      budgetLeft: noted((...args) => view.budgetLeft(...args)),
+      budgetUsed: noted((...args) => view.budgetUsed(...args)),
+      nonceWord: noted((...args) => view.nonceWord(...args)),
+      verifyCanonical: () => view.verifyCanonical(),
     },
     settled: async () => {
       // Also for those that the end of another one led to.
@@ -204,28 +231,37 @@ async function openView(open: () => Promise<SettlementView>): Promise<{ reader: 
   };
 }
 
-/** Each attempt owns its reader and validates the anchor after the final read.
- * Only the reader's failures select another read: a reference it cannot read at,
- * an anchor that changed, or a transport failure. An observer's own error ends the
- * read, and so does a fork: another read could be at the block that goes, and an
- * endpoint that still has it would confirm that. Only unavailable snapshot support
- * can downgrade to a live observation. */
+/**
+ * Each attempt owns its reader, and validates the anchor after the final read. An observer's own error ends the read, and so
+ * does what a contract answered. So does a fork: another read could be at the block that goes, and an endpoint that still has
+ * it would confirm that.
+ *
+ * Only by a block's hash is an answer sure to be of that block. Any other failure has a read by hash made once more so, at the
+ * newest block then. One by number follows only where endpoints may take no hash. A live one is made only where all are behind
+ * the newest block, or none can read by number either, and nothing failed or changed before.
+ */
 export async function readAtSettlement<T>(chain: SettlementSource,
   observe: (read: SettlementRead) => Promise<T>): Promise<T> {
+  const looks: SettlementReference[] = chain.settlementSnapshot ? ['hash', 'hash', 'number'] : [];
   let failure: unknown;
-  if (chain.settlementSnapshot) {
-    for (const reference of ['hash', 'number'] as const) {
-      try {
-        const { reader, settled } = await openView(() => chain.settlementSnapshot!(reference));
-        const result = await observe({ reader, evidence: reference === 'hash' ? 'anchored' : 'rechecked' }).finally(settled);
-        await reader.verifyCanonical();
-        return result;
-      } catch (error) {
-        if (error instanceof SettlementUnreadable) continue;
-        const readsAgain = error instanceof SettlementChanged ? !(error instanceof SettlementForked) : isChainRpcTransportError(error);
-        if (!readsAgain) throw error;
-        failure = error;
+  for (let look = 0; look < looks.length; look++) {
+    const reference = looks[look]!;
+    try {
+      const { reader, settled } = await openView(() => chain.settlementSnapshot!(reference));
+      const result = await observe({ reader, evidence: reference === 'hash' ? 'anchored' : 'rechecked' }).finally(settled);
+      await reader.verifyCanonical();
+      return result;
+    } catch (error) {
+      if (error instanceof SettlementUnreadable) {
+        // Not asked again by what an endpoint says it does not take, nor by number where all are behind.
+        if (error.taken === false) look = looks.lastIndexOf(reference);
+        else if (error.taken && look > 0) break;
+        continue;
       }
+      const readsAgain = error instanceof SettlementChanged ? !(error instanceof SettlementForked) : isChainRpcTransportError(error);
+      if (!readsAgain) throw error;
+      failure = error;
+      if (look > 0) break;
     }
   }
   if (failure) throw failure;

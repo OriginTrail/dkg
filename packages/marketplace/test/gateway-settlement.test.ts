@@ -1,4 +1,4 @@
-import { SettlementChanged, SettlementForked, type SettlementView } from '@origintrail-official/dkg-chain';
+import { SettlementChanged, SettlementForked, SettlementUnreadable, type SettlementView } from '@origintrail-official/dkg-chain';
 import { describe, expect, it, vi } from 'vitest';
 import { availableAtSettlement, type BalanceSource } from '../src/gateway-settlement.js';
 import { CallBook, type HeldReceipt } from '../src/gateway-book.js';
@@ -77,13 +77,14 @@ describe('calls found landed before', () => {
         book.record(call);
       }
     };
-    /** What a budget has left by a read of these views, one for each time it opens one, and the nonce words it asked for. */
-    const readOf = (index: number) => async (...views: Array<SettlementView | Block>) => {
+    /** What a budget has left by a read of these views, one for each time it opens one or fails to, and the nonce words it asked for. */
+    const readOf = (index: number) => async (...views: Array<SettlementView | Block | Error>) => {
       Object.assign(state, { words: [], opened: 0 });
       const live = async (): Promise<never> => { throw new Error('nothing here is read live'); };
       const chain: BalanceSource = {
         settlementSnapshot: async () => {
           const view = views[Math.min(state.opened++, views.length - 1)]!;
+          if (view instanceof Error) throw view;
           return 'landed' in view ? viewOf(view) : view;
         },
         budgetLeft: live, budgetUsed: live, getBudgets: live,
@@ -162,7 +163,7 @@ describe('calls found landed before', () => {
   });
 
   it('are asked for where nobody can say whether the block has theirs behind it', async () => {
-    const { book, state, calls, genesis, viewOf, send, read, right } = setUp();
+    const { state, genesis, viewOf, send, read, right } = setUp();
     send(2_000);
     const block = after(genesis, 2_000);
     await read(block);
@@ -170,16 +171,14 @@ describe('calls found landed before', () => {
     const failing = (error: Error) => viewOf(next, { ancestry: { ...viewOf(next).ancestry!, follows: async () => { throw error; } } });
     expect(await read(failing(new Error('offline')))).toEqual({ left: right(), words: upTo(8) });
     expect(await read(viewOf(next, { ancestry: undefined }))).toEqual({ left: right(), words: upTo(8) });
-    // Its own block changed: the read is made again, at a numbered block, where the calls this node saw land count.
-    calls.forEach((call) => book.landed(call));
+    // Its own block changed: the read is made again.
     expect(await read(failing(new SettlementChanged('fork')), next)).toEqual({ left: right(), words: [] });
     expect(state.opened).toBe(2);
   });
 
   it('are kept only from a read whose block was confirmed after it', async () => {
-    const { book, state, calls, genesis, viewOf, send, read, right, keptAt } = setUp();
+    const { state, genesis, viewOf, send, read, right, keptAt } = setUp();
     send(2_000);
-    calls.forEach((call) => book.landed(call));
     const gone = after(genesis, 2_000, 'b');
     const unconfirmed = viewOf(gone, { verifyCanonical: async () => { throw new SettlementChanged('fork'); } });
     expect((await read(unconfirmed, after(genesis, 300))).left).toBe(right());
@@ -205,7 +204,6 @@ describe('calls found landed before', () => {
     function finding(shown: SettlementChanged) {
       const at = setUp();
       at.send(2_000);
-      at.calls.forEach((call) => at.book.landed(call));
       const block = after(at.genesis, 2_000);
       const failures = [shown, new Error('offline')];
       const [now, later] = first ? failures : failures.reverse();
@@ -254,12 +252,12 @@ describe('calls found landed before', () => {
   });
 
   it('count at a numbered block only once this node saw them land, as before', async () => {
-    const { book, calls, genesis, viewOf, send, read, right } = setUp();
+    const { book, calls, genesis, send, read, right } = setUp();
     send(2_000);
     const block = after(genesis, 2_000);
     await read(block);
     // No endpoint reads by hash any more: the calls found by it do not count until they are seen landed too.
-    const byNumber = [viewOf(block, { budgetLeft: async () => { throw new Error('unsupported'); } }), viewOf(block)];
+    const byNumber = [new SettlementUnreadable('no endpoint takes this reference', false), block];
     expect(await read(...byNumber)).toEqual({ left: right() - 2_000n * VALUE, words: [] });
     calls.forEach((call) => book.landed(call));
     expect(await read(...byNumber)).toEqual({ left: right(), words: [] });
