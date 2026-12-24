@@ -14,7 +14,7 @@ import { Check, Diamond, X } from 'lucide-react';
 import { RANK_ICON } from './rank-icon.js';
 import { Loading } from '../../../components/ds/Loading.js';
 import { Note } from '../../../components/ds/Note.js';
-import { couldNot } from '../../../lib/error-copy.js';
+import { joinRequestFailure, type JoinRequestFailure } from '../../../hooks/useNotificationsFeed.js';
 import { formatNumber, truncateAddress } from '../../../lib/format.js';
 
 // ─── Project Header Strip ────────────────────────────────────
@@ -575,7 +575,7 @@ export function PendingJoinRequestsSection({
   const [requests, setRequests] = useState<PendingJoinRequest[]>([]);
   const [processing, setProcessing] = useState<string | null>(null);
   const [status, setStatus] = useState<'idle' | 'loading' | 'error'>('loading');
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<JoinRequestFailure | null>(null);
   // Mirror `cancelled` across the effect via a ref so the
   // event-driven refetch path can share it with the mount-effect
   // path without re-creating the closure on every render.
@@ -655,6 +655,13 @@ export function PendingJoinRequestsSection({
     );
   }
 
+  const showFailure = (failure: JoinRequestFailure) => {
+    setActionError(failure);
+    if (!failure.handled) return;
+    refresh();
+    onParticipantsChanged?.();
+  };
+
   const handleApprove = async (addr: string) => {
     setProcessing(addr);
     setActionError(null);
@@ -663,7 +670,7 @@ export function PendingJoinRequestsSection({
       setRequests(prev => prev.filter(r => r.agentAddress !== addr));
       onParticipantsChanged?.();
     } catch (err) {
-      setActionError(couldNot(`approve ${truncateAddress(addr)}`, err));
+      showFailure(joinRequestFailure('approve', addr, err));
     } finally { setProcessing(null); }
   };
 
@@ -675,7 +682,7 @@ export function PendingJoinRequestsSection({
       setRequests(prev => prev.filter(r => r.agentAddress !== addr));
       onParticipantsChanged?.();
     } catch (err) {
-      setActionError(couldNot(`reject ${truncateAddress(addr)}`, err));
+      showFailure(joinRequestFailure('reject', addr, err));
     } finally { setProcessing(null); }
   };
 
@@ -718,7 +725,11 @@ export function PendingJoinRequestsSection({
                   </div>
                 ))}
               </div>}
-      {actionError && <Note tone="danger" stack role="alert" className="v10-inset-note">{actionError}</Note>}
+      {actionError && (
+        <Note tone={actionError.handled ? 'success' : 'danger'} stack role={actionError.handled ? 'status' : 'alert'} className="v10-inset-note">
+          {actionError.text}
+        </Note>
+      )}
     </section>
   );
 }

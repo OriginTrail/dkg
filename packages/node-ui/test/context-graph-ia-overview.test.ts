@@ -893,9 +893,16 @@ describe('Context Graph IA and Overview', () => {
     const alerts = () => [...container.querySelectorAll('[role="alert"]')].map(node => node.textContent);
     expect(alerts()).toEqual([]);
 
-    call.mockRejectedValueOnce(new apiMock.HttpError(400, `No pending join request found from ${bob}`));
+    call.mockRejectedValueOnce(new apiMock.HttpError(400, 'Pending join request generation does not match its signed delegation'));
     await click();
-    expect(alerts()).toEqual([`Couldn’t ${verb} 0xabc1…0123: no pending join request found from ${bob}.`]);
+    expect(alerts()).toEqual([`Couldn’t ${verb} 0xabc1…0123: pending join request generation does not match its signed delegation.`]);
+    expect(container.textContent).toContain('Pending Bob');
+
+    // The node's own text for someone who isn't the curator holds full agent ids.
+    call.mockRejectedValueOnce(new apiMock.HttpError(400, 'Only the context graph curator can manage join requests for "cg-join". '
+      + `Owner=did:dkg:agent:0xdef, caller=did:dkg:agent:${bob}.`));
+    await click();
+    expect(alerts()).toEqual([`Only the curator can ${verb} join requests.`]);
     expect(container.textContent).toContain('Pending Bob');
     expect(onParticipantsChanged).not.toHaveBeenCalled();
 
@@ -911,6 +918,16 @@ describe('Context Graph IA and Overview', () => {
     expect(alerts()).toEqual([]);
     expect(container.textContent).toContain('No pending join requests.');
     expect(onParticipantsChanged).toHaveBeenCalledTimes(1);
+
+    // Handled elsewhere: the list is read again, and that is no error.
+    await act(async () => { nodeEventsMock.emit({ type: 'join_request', data: { contextGraphId: 'cg-join' } }); });
+    call.mockRejectedValueOnce(new apiMock.HttpError(400, `No pending join request found from ${bob}`));
+    apiMock.listJoinRequests.mockResolvedValueOnce({ requests: [] });
+    await click();
+    expect(alerts()).toEqual([]);
+    expect(container.querySelector('[role="status"]')?.textContent).toBe('The request from 0xabc1…0123 was already handled.');
+    expect(container.textContent).toContain('No pending join requests.');
+    expect(onParticipantsChanged).toHaveBeenCalledTimes(2);
 
     await act(async () => root.unmount());
   });

@@ -10,6 +10,15 @@ export const errorDetail = (error: string | null | undefined): string => {
   return text ? `: ${text.replace(/^[A-Z](?![A-Z])/, first => first.toLowerCase())}.` : '.';
 };
 
-/** What didn't work and the node's own reason: "Couldn’t approve 0x12ab…89ef: no pending join request found." */
-export const couldNot = (action: string, error: unknown): string =>
-  `Couldn’t ${action}${errorDetail(error instanceof Error ? error.message : String(error ?? ''))}`;
+/** How the node refuses someone who isn't the curator. The rest of its text is full agent ids. */
+export const CURATOR_ONLY = /Only the context graph (?:creator|curator) can /;
+
+/**
+ * What didn't work and why: "Couldn’t remove 0x12ab…89ef: timed out." When only the curator may
+ * do it, `curatorAction` says so in plain words: "Only the curator can remove agents."
+ */
+export function couldNot(action: string, error: unknown, curatorAction?: string): string {
+  const reason = error instanceof Error ? error.message : String(error ?? '');
+  if (curatorAction && CURATOR_ONLY.test(reason)) return `Only the curator can ${curatorAction}.`;
+  return `Couldn’t ${action}${errorDetail(reason)}`;
+}

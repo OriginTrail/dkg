@@ -27,6 +27,11 @@ import { ShareProjectModal } from '../src/ui/components/Modals/ShareProjectModal
 
 const ALICE = `0x${'a1'.repeat(20)}`;
 const BOB = `0x${'b2'.repeat(20)}`;
+// The node's texts, as `dkg-agent-ownership.ts` and `dkg-agent-join.ts` write them.
+const ids = (owner: string) => `${owner}=did:dkg:agent:${ALICE}, caller=did:dkg:agent:${BOB}`;
+const NOT_CREATOR = `Only the context graph creator can manage participants. ${ids('Creator')}`;
+const notCurator = (action: string) => `Only the context graph curator can ${action} join requests for "cg-1". ${ids('Owner')}.`;
+const MISMATCH = 'Pending join request generation does not match its signed delegation';
 const request = (agentAddress: string) => ({ agentAddress, signature: '0x', timestamp: 1, status: 'pending' });
 
 type Props = React.ComponentProps<typeof ShareProjectModal>;
@@ -43,7 +48,7 @@ async function show(props: Partial<Props> = {}): Promise<void> {
 
 const text = () => container.textContent ?? '';
 const alerts = () => [...container.querySelectorAll('[role="alert"]')].map((node) => node.textContent);
-const loading = () => [...container.querySelectorAll('[role="status"]')].map((node) => node.textContent);
+const statuses = () => [...container.querySelectorAll('[role="status"]')].map((node) => node.textContent);
 const buttons = (name: string) => [...container.querySelectorAll('button')]
   .filter((node) => (node.getAttribute('aria-label') ?? node.textContent?.trim()) === name);
 
@@ -80,7 +85,7 @@ describe('Share dialog: allowed agents', () => {
   it('says the list is loading, not that it is empty', async () => {
     apiMock.listParticipants.mockReturnValue(new Promise(() => {}));
     await show({ accessPolicy: 'public' });
-    expect(loading()).toEqual(['Loading allowed agents…']);
+    expect(statuses()).toEqual(['Loading allowed agents…']);
     expect(text()).not.toMatch(/No agents on this list|open to anyone/);
   });
 
@@ -94,6 +99,8 @@ describe('Share dialog: allowed agents', () => {
     await click('Retry');
     expect(alerts()).toEqual([]);
     expect(text()).toContain(ALICE);
+    // Retry is gone: keyboard users go on from the tab of the list.
+    expect(document.activeElement?.textContent).toBe('Allowlist');
   });
 
   it('says an empty list is open to anyone only on a public context graph', async () => {
@@ -120,12 +127,12 @@ describe('Share dialog: allowed agents', () => {
 
   it('keeps an agent whose removal failed and says why, then removes it', async () => {
     apiMock.listParticipants.mockResolvedValue({ allowedAgents: [ALICE] });
-    apiMock.removeParticipant.mockRejectedValueOnce(new HttpError(400, 'Only the context graph creator can manage participants.'));
+    apiMock.removeParticipant.mockRejectedValueOnce(new HttpError(400, `Failed to remove ${ALICE} from registered context graph "cg-1" on chain`));
     await show();
     await click('Remove agent');
     expect(apiMock.removeParticipant).toHaveBeenCalledWith('cg-1', ALICE);
     expect(text()).toContain(ALICE);
-    expect(alerts()).toEqual(['Couldn’t remove 0xa1a1…a1a1: only the context graph creator can manage participants.']);
+    expect(alerts()).toEqual([`Couldn’t remove 0xa1a1…a1a1: failed to remove ${ALICE} from registered context graph "cg-1" on chain.`]);
 
     apiMock.removeParticipant.mockResolvedValueOnce({ ok: true });
     await click('Remove agent');
@@ -134,6 +141,15 @@ describe('Share dialog: allowed agents', () => {
     // The last agent of a private context graph was removed: it isn't open now.
     expect(text()).toContain('No agents on this list yet.');
     expect(text()).not.toContain('open to anyone');
+  });
+
+  it('says in plain words that only the curator can remove agents', async () => {
+    apiMock.listParticipants.mockResolvedValue({ allowedAgents: [ALICE] });
+    apiMock.removeParticipant.mockRejectedValueOnce(new HttpError(400, NOT_CREATOR));
+    await show();
+    await click('Remove agent');
+    expect(alerts()).toEqual(['Only the curator can remove agents.']);
+    expect(text()).toContain(ALICE);
   });
 
   it('drops an old failure when the dialog opens again', async () => {
@@ -165,7 +181,7 @@ describe('Share dialog: join requests', () => {
     apiMock.listJoinRequests.mockReturnValue(new Promise(() => {}));
     await show();
     await openRequests();
-    expect(loading()).toEqual(['Loading join requests…']);
+    expect(statuses()).toEqual(['Loading join requests…']);
     expect(text()).not.toContain('No pending join requests');
   });
 
@@ -190,10 +206,10 @@ describe('Share dialog: join requests', () => {
   });
 
   it('offers no Retry to someone who may not see the requests', async () => {
-    apiMock.listJoinRequests.mockRejectedValueOnce(new HttpError(403, 'Only the context graph curator can view join requests.'));
+    apiMock.listJoinRequests.mockRejectedValueOnce(new HttpError(403, notCurator('view')));
     await show();
     await openRequests();
-    expect(alerts()).toEqual(['Couldn’t load the join requests: only the context graph curator can view join requests.']);
+    expect(alerts()).toEqual(['Only the curator can see join requests.']);
     expect(buttons('Retry')).toEqual([]);
   });
 
@@ -202,17 +218,45 @@ describe('Share dialog: join requests', () => {
     ['Reject', 'reject', apiMock.rejectJoinRequest],
   ] as const)('keeps the request when %s is refused and says why', async (name, verb, call) => {
     apiMock.listJoinRequests.mockResolvedValue({ requests: [request(BOB)] });
-    call.mockRejectedValueOnce(new HttpError(400, `No pending join request found from ${BOB}`));
+    call.mockRejectedValueOnce(new HttpError(400, MISMATCH));
     await show();
     await openRequests();
     await click(name);
-    expect(alerts()).toEqual([`Couldn’t ${verb} 0xb2b2…b2b2: no pending join request found from ${BOB}.`]);
+    expect(alerts()).toEqual([`Couldn’t ${verb} 0xb2b2…b2b2: pending join request generation does not match its signed delegation.`]);
+    expect(buttons(name)).toHaveLength(1);
+
+    call.mockRejectedValueOnce(new HttpError(400, notCurator('manage')));
+    await click(name);
+    expect(alerts()).toEqual([`Only the curator can ${verb} join requests.`]);
+    expect(buttons(name)).toHaveLength(1);
+
+    // An old failure is gone when the dialog opens again.
+    await show({ open: false });
+    await show();
+    expect(alerts()).toEqual([]);
     expect(buttons(name)).toHaveLength(1);
 
     call.mockResolvedValueOnce({ ok: true });
     await click(name);
     expect(alerts()).toEqual([]);
     expect(text()).toContain('No pending join requests.');
+  });
+
+  it.each([
+    ['Approve', apiMock.approveJoinRequest],
+    ['Reject', apiMock.rejectJoinRequest],
+  ] as const)('reads both lists again when %s finds the request handled elsewhere', async (name, call) => {
+    apiMock.listJoinRequests.mockResolvedValueOnce({ requests: [request(BOB)] });
+    call.mockRejectedValueOnce(new HttpError(400, `No pending join request found from ${BOB}`));
+    await show();
+    await openRequests();
+    apiMock.listParticipants.mockResolvedValueOnce({ allowedAgents: [BOB] });
+    await click(name);
+    expect(alerts()).toEqual([]);
+    expect(statuses()).toEqual(['The request from 0xb2b2…b2b2 was already handled.']);
+    expect(text()).toContain('No pending join requests.');
+    await click('Allowlist');
+    expect(text()).toContain(BOB);
   });
 
   it('never shows an approved agent as the whole list when the list had failed to load', async () => {
