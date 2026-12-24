@@ -16,6 +16,8 @@ vi.mock('../src/ui/api.js', async (importOriginal) => ({
   resolveSemanticProgram,
   invokeSemanticProgram,
   forkSemanticProgram,
+  // The provenance trail's records.
+  executeQuery: async () => ({ result: { bindings: [] } }),
 }));
 
 vi.mock('../src/ui/stores/layout.js', () => ({
