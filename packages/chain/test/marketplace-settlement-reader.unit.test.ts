@@ -482,8 +482,10 @@ describe('a block that one endpoint replaced, while another still has it', () =>
       expect(seen).toEqual(['anchored']);
     });
 
-    it('is read live where the other stays behind, once it was asked by hash twice', async () => {
-      const { ask, seen } = look(refusals.Reth, [BEFORE], ['budgetLeft']);
+    it.each([
+      ['does not know the block', refusals.Reth], ['calls the block not canonical', refusals.geth],
+    ])('is read live where the other stays behind and %s, once it was asked by hash twice', async (_what, refusal) => {
+      const { ask, seen } = look(refusal, [BEFORE], ['budgetLeft']);
       expect(await ask()).toBe(BEFORE.left);
       expect(seen).toEqual(['anchored', 'anchored', 'live']);
     });
@@ -527,6 +529,8 @@ describe.each(['opening', 'nonceWord', 'budgetUsed', 'budgetLeft', 'verifyCanoni
     ['by hash twice, as its endpoints failed and then all are behind', [down, behind], ['hash', 'hash'], down],
     ['by hash twice, as all are behind and then its endpoints failed', [behind, down], ['hash', 'hash'], down],
     ['by hash twice, as all are behind', [behind, behind], ['hash', 'hash'], 'live'],
+    ['by hash twice, where none can be told to take one and then all are behind', [untold, behind], ['hash', 'hash'], 'live'],
+    ['by hash twice, as all are behind and then none can be told to take one', [behind, untold], ['hash', 'hash', 'number'], 'rechecked'],
     ['by hash, which one does not take', [takesNone], ['hash', 'number'], 'rechecked'],
     ['by hash twice, where none can be told to take one', [untold, untold], ['hash', 'hash', 'number'], 'rechecked'],
     ['by hash twice, as its block changed and then one does not take it', [changed, takesNone], ['hash', 'hash', 'number'], 'rechecked'],
