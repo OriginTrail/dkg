@@ -17,6 +17,16 @@ All notable changes to the DKG V10 node are documented here. The format is based
   `sideEffects`. Neither applies to a package's own `src/` or `contracts/`.
   The command also names the folders with source files that it leaves out
   because of their `package.json`, unless a selector excludes them. (#4356)
+- On Blazegraph, a write to a member graph of a read graph no longer reads
+  a whole graph that many assets share only to see whether it is empty: a
+  root graph, a shared-memory bucket, the data graph of an on-chain
+  context graph ID or a verified graph. The check ran before and after
+  each such write and read every triple, while every other write waited:
+  more than 20 seconds in total for a graph of ten million triples in a
+  local test. It now stops at the first triple, for up to 16 such graphs of
+  each read graph that the write changes. A write to several member graphs
+  still reads those of a single asset whole for this check, and a delete by
+  subject prefix still takes longer the larger its graph is. (#4383)
 
 ## [10.2.3] - 2026-12-23
 
