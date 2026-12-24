@@ -34,7 +34,7 @@ import { parsePositiveIntegerOption, parsePositiveMsOption } from '../cli-option
 import { promptStoreBackend, applyStoreFlagsToConfig } from '../store-wizard.js';
 import { runConfiguredSourceWorker } from '../source-worker-runner.js';
 import { batchEntityQuads } from '../batching.js';
-import { peerTextLine } from '../peer-text.js';
+import { peerTextLine, peerTextLines } from '../peer-text.js';
 import {
   runDaemon,
   checkForNpmVersionUpdate,
@@ -211,7 +211,7 @@ cclPolicyCmd
         if (policy.activeContexts?.length) console.log(peerTextLine(`  Active in contexts: ${policy.activeContexts.join(', ')}`));
         console.log(peerTextLine(`  Hash:    ${policy.hash}`));
         if (policy.description) console.log(peerTextLine(`  Desc:    ${policy.description}`));
-        if (opts.includeBody && policy.body) console.log(`  Body:\n${policy.body}`);
+        if (opts.includeBody && policy.body) console.log(`  Body:\n  │ ${peerTextLines(policy.body, 2)}`);
       }
     } catch (err: any) {
       console.error(err.message);
@@ -244,7 +244,7 @@ cclPolicyCmd
       console.log(peerTextLine(`  Context Graph: ${policy.contextGraphId}`));
       console.log(peerTextLine(`  Hash:    ${policy.hash}`));
       if (policy.contextType) console.log(peerTextLine(`  Context: ${policy.contextType}`));
-      if (policy.body) console.log(`  Body:\n${policy.body}`);
+      if (policy.body) console.log(`  Body:\n  │ ${peerTextLines(policy.body, 2)}`);
     } catch (err: any) {
       console.error(err.message);
       process.exit(1);

@@ -89,7 +89,10 @@ const ROWS: ContextGraphListRowView[] = [
   },
 ];
 
-/** A graph whose every text field was written by someone who wants a second row. */
+/**
+ * A graph whose every text field was written by someone who wants a second row. Our own node sends the line
+ * breaks of a name and a description raw, and ESC as visible text (`\u001B`). Another version may not.
+ */
 const FORGED = '\n  #1  public  open  \u001b[2J';
 const HOSTILE: ContextGraphListRowView = {
   id: `hostile${FORGED}`,

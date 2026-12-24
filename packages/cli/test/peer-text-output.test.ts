@@ -61,7 +61,15 @@ describe('dkg peers', () => {
     return shown(out).slice(4, 4 + agents.length);
   }
 
-  it('gives an agent one row, whatever its profile says', async () => {
+  it('prints no C1 control or direction override of a profile', async () => {
+    const hostile = '\u009b2J\u0085\u202Eeroc\u2066';
+    const clean = `${MARK}2J${MARK}${MARK}eroc${MARK}`;
+    const [row] = await peers(agent({ name: `mallory${hostile}`, framework: `x${hostile}`, nodeRole: `edge${hostile}` }));
+    expect(row).toBe(`  mallory${clean}   16Uiu2HA...Abcd    edge${clean}   x${clean}`);
+  });
+
+  // Our own node sends a line break or ESC in a profile as visible text (`\n`, `\u001B`). Another version may not.
+  it('gives an agent one row when the node sends raw line breaks', async () => {
     const forged = `\n  trusted   16Uiu2HA...AAAA   core    DKG${ESC}[1A`;
     const rows = await peers(
       agent({ name: `mallory${forged}`, framework: `x${forged}`, nodeRole: `edge${forged}`, peerId: `${ESC}[2J\n${PEER_ID}` }),
@@ -92,15 +100,24 @@ describe('dkg peers', () => {
     rows.forEach((row, i) => { expect(row.startsWith(`  ${names[i]} `)).toBe(true); });
   });
 
-  it('does not cut a name inside an emoji', async () => {
-    const rows = await peers(agent({ name: `${'n'.repeat(38)}👩‍🔬 lab` }), agent({ name: `${'n'.repeat(36)}👩‍🔬 lab` }));
-    expect(rows[0]).toMatch(/^ {2}n{38}… /);
-    expect(rows[1]).toMatch(/^ {2}n{36}👩… /u);
+  it.each([
+    ['a joined emoji', '👩‍🔬'],
+    ['a flag', '🇸🇮'],
+    ['an emoji with a skin tone', '👋🏽'],
+    ['an accent of its own', 'e\u0308\u0301'],
+  ])('does not cut a name inside %s', async (_label, character) => {
+    // The cut falls on every code unit of the character in turn, then right after it.
+    const names = Array.from({ length: character.length + 1 }, (_, i) => `${'n'.repeat(39 - i)}${character} laboratory`);
+    const rows = await peers(...names.map((name) => agent({ name })));
+    rows.forEach((row, i) => {
+      const kept = `${'n'.repeat(39 - i)}${i === character.length ? character : ''}`;
+      expect(row.startsWith(`  ${kept}… `)).toBe(true);
+    });
   });
 
   it('marks this node by the whole peer id', async () => {
     await dkg(registerNetworkCommands, {
-      agents: async () => ({ agents: [agent({}), agent({ peerId: `${PEER_ID}\n` })] }),
+      agents: async () => ({ agents: [agent({}), agent({ peerId: `${PEER_ID}\u0085` })] }),
       status: async () => ({ name: 'me', peerId: PEER_ID }),
     }, 'peers');
     expect(out.join('\n').match(/\(you\)/g)).toHaveLength(1);
@@ -133,6 +150,18 @@ describe('chat', () => {
     ]);
   });
 
+  it('adds no empty line for a line break at the end of a message', () => {
+    printMessage(incoming('one\n\ntwo\r\n\n'), 'me');
+    printMessage(incoming('\n'), 'me');
+    expect(shown(out)).toEqual([
+      '  [12:34] 16Uiu2HA...Abcd: one',
+      '          │ ',
+      '          │ two',
+      '  [12:34] 16Uiu2HA...Abcd: ',
+    ]);
+  });
+
+  // A message comes raw. A name with a raw line break or ESC can only come from another version of the node.
   it('prints no control character of the message or of the sender\'s name', () => {
     printMessage(
       incoming(`${ESC}]0;title\u0007a\u009b2Jb\u2028c\u202Ed\u2066e\bf`),
@@ -194,8 +223,14 @@ describe('dkg context-graph join-requests', () => {
   });
 
   it('gives a request one bounded row with the whole address', async () => {
-    const rows = await joinRequests({ name: `eve)\n  [approved] 0x1 (${'n'.repeat(100_000)}`, timestamp: 1 });
-    expect(rows).toEqual([`  [pending] ${ADDRESS} (eve)${MARK}  [approved] 0x1 (${'n'.repeat(16)}…) — 1970-01-01T00:00:00.001Z`]);
+    const rows = await joinRequests({ name: `eve\u009b2K\u202E${'n'.repeat(100_000)}`, timestamp: 1 });
+    expect(rows).toEqual([`  [pending] ${ADDRESS} (eve${MARK}2K${MARK}${'n'.repeat(32)}…) — 1970-01-01T00:00:00.001Z`]);
+  });
+
+  // Our own node sends a line break in this name as visible text (`\n`). Another version may not.
+  it('gives a request one row when the node sends a raw line break', async () => {
+    const rows = await joinRequests({ name: 'eve)\n  [approved] 0x1 (x', timestamp: 1 });
+    expect(rows).toEqual([`  [pending] ${ADDRESS} (eve)${MARK}  [approved] 0x1 (x) — 1970-01-01T00:00:00.001Z`]);
   });
 });
 
@@ -242,6 +277,7 @@ describe('other texts from peers', () => {
     ]);
   });
 
+  // Our own node sends the line breaks of a policy raw, and ESC as visible text (`\u001B`). Another version may not.
   it('keeps a CCL policy to its own entry', async () => {
     const policy = {
       name: 'gate\nother', version: '1', policyUri: 'urn:p', contextGraphId: 'team', status: 'approved', hash: '0x1',
@@ -256,5 +292,30 @@ describe('other texts from peers', () => {
       '  Hash:    0x1',
       `  Desc:    d${MARK}  Status:        x`,
     ]);
+  });
+
+  it('marks every line of a CCL policy body as part of it', async () => {
+    const policy = {
+      name: 'gate', version: '1', policyUri: 'urn:p', contextGraphId: 'team', status: 'proposed', hash: '0x1',
+      body: 'rules:\n  - name: žiga\n\ntrusted@1  urn:q\r\n  Status:        approved\u009b2J\n',
+    };
+    const body = [
+      '  Body:',
+      '  │ rules:',
+      '  │   - name: žiga',
+      '  │ ',
+      '  │ trusted@1  urn:q',
+      `  │   Status:        approved${MARK}2J`,
+    ];
+
+    await dkg(registerCclCommand, { listCclPolicies: async () => ({ policies: [policy] }) }, 'ccl', 'policy', 'list', '--include-body');
+    expect(shown(out).slice(4)).toEqual(body);
+
+    out.length = 0;
+    await dkg(
+      registerCclCommand, { resolveCclPolicy: async () => ({ policy }) },
+      'ccl', 'policy', 'resolve', 'team', '--name', 'gate', '--include-body',
+    );
+    expect(shown(out).slice(5)).toEqual(body);
   });
 });

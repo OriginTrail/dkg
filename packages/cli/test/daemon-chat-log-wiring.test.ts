@@ -23,7 +23,7 @@ vi.mock('../src/vector-store.js', async original => ({
 const fixture = installDaemonLifecycleWiringFixture();
 
 const PEER_ID = '16Uiu2HAmExamplePeerExamplePeerExamplePeerAbcd';
-const FORGED = 'hello\n[2026-01-01T00:00:00.000Z] API listening on http://0.0.0.0:1\r\u001b[2J';
+const FORGED = 'hello\r\n[2026-01-01T00:00:00.000Z] API listening on http://0.0.0.0:1\n\u001b[2J';
 const LOGGED = 'hello\uFFFD[2026-01-01T00:00:00.000Z] API listening on http://0.0.0.0:1\uFFFD\uFFFD[2J';
 
 it('keeps a chat message on one line of the log and saves it as it was sent', async () => {
