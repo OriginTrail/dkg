@@ -5,6 +5,8 @@
  * a few blocks behind and do not always answer:
  *   - the gateway never takes a budget to have more left than it has, in all or under its soft ceiling, whichever of the
  *     blocks it read for a call shows most of what others used;
+ *   - but for one case: a live balance from an endpoint that is behind may lack what others used, where this node's last
+ *     landed calls or a top-up make up for it. It never lacks this node's own calls;
  *   - it says so when all it could read was of a block where the budget had less value than the call was given for it;
  *   - once its endpoints are at the latest block, and nothing goes on beside the read, it finds what is left exactly, or
  *     says that the chain did not answer.
@@ -28,9 +30,7 @@ const underCeiling = (funded: bigint, left: bigint): bigint => (funded * SOFT_CE
 /** A node with calls on two budgets, at two sellers, and its chain read one `way`: what happens is up to the `seed`. */
 function world(way: Way, seed: number) {
   const random = randomOf(seed);
-  const [lag, outages] = [random(4), random(4) === 0];
-  // A live read cannot tell what others used from what the calls cost that a balance behind them does not have yet.
-  const others = (way !== 'live' || lag === 0) && random(3) === 0;
+  const [lag, outages, others] = [random(4), random(4) === 0, random(3) === 0];
   /** Whether others alone use the second budget. */
   const theirs = others && random(2) === 0;
   const book = new CallBook();
@@ -102,6 +102,10 @@ function world(way: Way, seed: number) {
     };
   };
 
+  /** What it has: each of its calls counts at its most until it lands or its receipt comes, and others' at the most that was read. */
+  const left = (index: number) =>
+    latest().value - seen - sum(on(index).map(({ landed, answered, cost, most }) => (landed || answered ? cost : most)));
+
   return {
     random, outages,
     step: () => {
@@ -122,11 +126,11 @@ function world(way: Way, seed: number) {
         value,
       });
     },
-    /** What it has: each of its calls counts at its most until it lands or its receipt comes, and others' at the most that was read. */
-    left: (index: number) =>
-      latest().value - seen - sum(on(index).map(({ landed, answered, cost, most }) => (landed || answered ? cost : most))),
+    left,
     /** The same under its soft ceiling. */
-    leftUnderCeiling(index: number) { return underCeiling(latest().value, this.left(index)); },
+    leftUnderCeiling: (index: number) => underCeiling(latest().value, left(index)),
+    /** How much of what others used the balances read may lack. */
+    lacking: () => (way === 'live' && lag > 0 ? seen : 0n),
     /** What the calls that landed and were never answered cost less than their most, and others did not use. */
     unexplained: (index: number) => {
       const less = sum(on(index).map(({ landed, answered, cost, most }) => (landed && !answered ? most - cost : 0n)));
@@ -137,8 +141,7 @@ function world(way: Way, seed: number) {
 
 it.each(WAYS)('is never more than there is, and found exactly where the chain stands still and answers, read %s', async (way) => {
   for (let seed = 1; seed <= 200; seed++) {
-    const budgets = world(way, seed);
-    const { random, outages, step, standStill, lookFor, left, unexplained } = budgets;
+    const { random, outages, step, standStill, lookFor, left, leftUnderCeiling, lacking, unexplained } = world(way, seed);
     for (let i = 0; i < 20; i++) {
       step();
       const index = random(2);
@@ -146,9 +149,10 @@ it.each(WAYS)('is never more than there is, and found exactly where the chain st
       // It waits for other calls, and looks again.
       for (let looks = 0; looks <= random(3); looks++) {
         const { available, availableNow, funded, problem, value } = await look();
-        expect(available, `seed ${seed}, call ${i}, look ${looks}`).toBeLessThanOrEqual(left(index));
-        expect(underCeiling(funded, available), `seed ${seed}, call ${i}, look ${looks}, under the ceiling`).toBeLessThanOrEqual(budgets.leftUnderCeiling(index));
-        expect(availableNow(), `seed ${seed}, call ${i}, look ${looks}, by now`).toBeLessThanOrEqual(left(index));
+        const most = left(index) + lacking();
+        expect(available, `seed ${seed}, call ${i}, look ${looks}`).toBeLessThanOrEqual(most);
+        expect(underCeiling(funded, available), `seed ${seed}, call ${i}, look ${looks}, under the ceiling`).toBeLessThanOrEqual(leftUnderCeiling(index) + lacking());
+        expect(availableNow(), `seed ${seed}, call ${i}, look ${looks}, by now`).toBeLessThanOrEqual(most);
         if (problem === undefined) expect(funded, `seed ${seed}, call ${i}, look ${looks}, funded`).toBeGreaterThanOrEqual(value);
         step();
       }

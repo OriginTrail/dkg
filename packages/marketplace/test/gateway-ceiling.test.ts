@@ -307,6 +307,20 @@ describe.each(WAYS)('a budget read %s', (way) => {
     expect(next).toEqual([]);
   });
 
+  it('keeps back what another node used when a later call reads a balance without the last call that landed', async () => {
+    await servedElsewhere(2);
+    await land();
+    const older = await blockNow();
+    await served(CHAT);
+    await land();
+    await fixture.gateway.tick();
+    next = [async () => older];
+    // 240 used by the other node, and 120 by this one's call, which this balance does not have: 620 is over 950. Read
+    // live, it does not tell that. The call seen to land passes for half of the 240, and the ceiling is passed by 30.
+    expect(await call()).toMatchObject(way === 'live' ? { status: 200 } : refused('590'));
+    expect(next).toEqual([]);
+  });
+
   it('counts a lost call that landed when a later call reads an older balance', async () => {
     const older = await blockNow();
     await lostCall();
