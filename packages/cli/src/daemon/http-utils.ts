@@ -386,6 +386,7 @@ export function sanitizeRpcMessage(msg: string): string {
  *   - `RPC_ENDPOINTS_EXHAUSTED`   → 503 (all configured endpoints failed over)
  *   - `RPC_RECEIPT_LOOKUP_FAILED` → 503 (receipt lookup failed on every endpoint)
  *   - `RPC_REQUEST_GOVERNOR_QUEUE_FULL` → 503 (operation outcome is conservative)
+ *   - `RPC_ENDPOINT_MAJORITY_UNAVAILABLE` → 503 (too few endpoints answered a lookup)
  *   - `TIMEOUT`                   → 504 (receipt wait / RPC request timed out)
  *
  * Returns `undefined` for anything else. On-chain reverts (`CALL_EXCEPTION`),
@@ -419,6 +420,7 @@ export function classifyChainRpcTransportStatus(
   // classifier can never silently inherit timeout/504 semantics for a new code.
   switch (code) {
     case "RPC_ENDPOINTS_EXHAUSTED":
+    case "RPC_ENDPOINT_MAJORITY_UNAVAILABLE":
       return {
         status: 503,
         body: transportBody(msg || "Configured chain RPC endpoints were exhausted.", code),
@@ -426,10 +428,7 @@ export function classifyChainRpcTransportStatus(
     case "RPC_RECEIPT_LOOKUP_FAILED":
       return {
         status: 503,
-        body: transportBody(
-          msg || "Transaction receipt lookup failed on all configured chain RPC endpoints.",
-          code,
-        ),
+        body: transportBody(msg || "Transaction receipt lookup failed on all configured chain RPC endpoints.", code),
       };
     case "RPC_REQUEST_GOVERNOR_QUEUE_FULL":
       return {

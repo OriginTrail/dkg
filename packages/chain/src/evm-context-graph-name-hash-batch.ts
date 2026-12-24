@@ -17,11 +17,12 @@
 
 import type { Contract, Interface } from 'ethers';
 
-import { errorMessage } from './evm-adapter-errors.js';
-import { classifyRpcRetryDisposition } from './evm-adapter-rpc.js';
+import { ChainRpcTransportError } from './chain-rpc-transport-error.js';
+import { errorMessage, errorStatus } from './evm-adapter-errors.js';
+import { classifyRpcRetryDisposition, isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
 import { decodeContractResult, staticAggregate3 } from './evm-multicall-wire.js';
 import { isContractViewRetryable } from './rpc-failover-client.js';
-import { hostOnlyRpcText } from './rpc-failover-log.js';
+import { hostOnlyRpcText, noteTooFewRpcAnswers } from './rpc-failover-log.js';
 import { activeRpcRequestAbortSignal, withRpcRequestTimeout } from './rpc-request-transport.js';
 
 /** Ids one request carries: about 230 KB out and 160 KB back as JSON. */
@@ -46,12 +47,97 @@ export async function answeredSoon<T>(check: Promise<T>): Promise<T | undefined>
   }
 }
 
-/** Too few endpoints answered for an id: a missing answer, not a contradiction. */
-export class ContextGraphNameHashQuorumError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
+/**
+ * Too few endpoints answered: a missing answer, not a contradiction, and worth
+ * a retry. `rpcUrls` are the endpoints that gave no answer. They are for the
+ * log, as hosts, and never part of the message, which the API shows.
+ */
+export class ContextGraphNameHashQuorumError extends ChainRpcTransportError {
+  constructor(message: string, options?: { cause?: unknown; rpcUrls?: readonly string[] }) {
+    super('RPC_ENDPOINT_MAJORITY_UNAVAILABLE', message, options);
     this.name = 'ContextGraphNameHashQuorumError';
   }
+}
+
+/** The one rule for the names and for the registry counter: more than half of `asked` have to answer. */
+function requireMajority(
+  what: string,
+  answered: number,
+  asked: number,
+  options: { cause?: unknown; rpcUrls?: readonly string[] },
+): void {
+  const required = Math.floor(asked / 2) + 1;
+  if (answered >= required) return;
+  throw new ContextGraphNameHashQuorumError(
+    `resolveContextGraphIdByNameHash: ${what}; ${answered} of ${asked} backends responded, need ${required}. ` +
+    'Try again, or take the RPC endpoint that is down out of chain.rpcUrls.',
+    options,
+  );
+}
+
+/**
+ * Require the registry counter from more than half of the configured endpoints;
+ * the highest one counts. When the others are all a block behind, the answer is
+ * as old as that block.
+ *
+ * With `newestId`, more than half of the endpoints that may know that graph have
+ * to know it: one with a lower counter has said nothing about it. This is for
+ * lookups in which the names do not show it: the log scan, where one endpoint
+ * gives all of them, and a registry that seems shorter than it was before.
+ */
+export function requireRegistryCounterMajority(
+  { providerHighWaters, unavailableProviderCount, unavailableRpcUrls, cause }: {
+    readonly providerHighWaters: ReadonlyMap<unknown, bigint>;
+    readonly unavailableProviderCount: number;
+    readonly unavailableRpcUrls?: readonly string[];
+    readonly cause?: unknown;
+  },
+  lane: 'current-slot resolution' | 'historical scan',
+  newestId = 0n,
+): void {
+  if (unavailableProviderCount === 0) return;
+  const answered = [...providerHighWaters.values()].filter((counter) => counter >= newestId).length;
+  requireMajority(
+    `incomplete registry high-water coverage during ${lane}`,
+    answered,
+    answered + unavailableProviderCount,
+    { cause, rpcUrls: unavailableRpcUrls },
+  );
+}
+
+/** JSON-RPC: method not found, method not supported, limit exceeded. */
+const REFUSED_BY_RPC_CODES: readonly unknown[] = [-32601, -32004, -32005];
+
+/**
+ * Whether an endpoint has said nothing about the registry: it is down, or it
+ * refuses us (no valid key, used-up quota, a web page or another body that is no
+ * answer to the request, a method it does not serve). ethers reports a refused
+ * `eth_call` like a revert, so the reason is taken from the answer itself. A
+ * revert or a result that cannot be decoded is an answer.
+ */
+export function gaveNoAnswer(error: unknown): boolean {
+  if (isContractViewRetryable(error)) return true;
+  if ([401, 402, 403, 404].includes(errorStatus(error) ?? 0)) return true;
+  const { code, operation, shortMessage, error: direct, info } = (error ?? {}) as {
+    code?: unknown; operation?: unknown; shortMessage?: unknown;
+    error?: { code?: unknown }; info?: { error?: { code?: unknown } };
+  };
+  return (code === 'UNSUPPORTED_OPERATION' && operation === 'bodyJson')
+    || (code === 'BAD_DATA' && shortMessage === 'missing response for request')
+    || REFUSED_BY_RPC_CODES.includes((info?.error ?? direct)?.code);
+}
+
+/** For the lookup's block reads, which take the first endpoint with an answer: go on past one that refuses. */
+export const PAST_REFUSING_ENDPOINTS = Object.freeze({
+  isRetryable: (error: unknown): boolean => isRpcEndpointFailoverEligible(error) || gaveNoAnswer(error),
+});
+
+/** One line in the log for a lookup that ended because too few endpoints answered. */
+export function logTooFewAnswers(error: unknown): never {
+  if (error instanceof ContextGraphNameHashQuorumError) {
+    noteTooFewRpcAnswers(error.message, error.rpcUrls ?? []);
+  }
+  throw error;
 }
 
 /**
@@ -59,12 +145,13 @@ export class ContextGraphNameHashQuorumError extends Error {
  * while every response agrees (including null). A transiently unavailable
  * backend is not conflicting chain evidence; a deterministic failure is.
  * `unavailableProviderCount` are the endpoints that may cover the slot but
- * gave no answer that could be read here.
+ * gave no answer that could be read here, `silentRpcUrls` all without an answer.
  */
 export function agreedContextGraphNameHash(
   contextGraphId: bigint,
   reads: readonly PromiseSettledResult<string | null>[],
   unavailableProviderCount: number,
+  silentRpcUrls: readonly string[] = [],
 ): string | null {
   const observed = new Set(reads.flatMap((result) =>
     result.status === 'fulfilled' ? [result.value] : []));
@@ -72,7 +159,7 @@ export function agreedContextGraphNameHash(
     (result): result is PromiseRejectedResult => result.status === 'rejected',
   );
   const nonRetryableFailures = failures.filter(
-    (failure) => !isContractViewRetryable(failure.reason),
+    (failure) => !gaveNoAnswer(failure.reason),
   );
   if (nonRetryableFailures.length > 0) {
     throw new Error(
@@ -89,17 +176,12 @@ export function agreedContextGraphNameHash(
       contextGraphId.toString(),
     );
   }
-  const fulfilledCount = reads.length - failures.length;
-  const coveringProviderCount = reads.length + unavailableProviderCount;
-  const requiredQuorum = Math.floor(coveringProviderCount / 2) + 1;
-  if (fulfilledCount < requiredQuorum) {
-    throw new ContextGraphNameHashQuorumError(
-      `resolveContextGraphIdByNameHash: insufficient covering RPC quorum for ` +
-      `current slot ${contextGraphId.toString()}; ${fulfilledCount} of ` +
-      `${coveringProviderCount} backends responded, need ${requiredQuorum}`,
-      { cause: failures[0]?.reason },
-    );
-  }
+  requireMajority(
+    `insufficient covering RPC quorum for current slot ${contextGraphId.toString()}`,
+    reads.length - failures.length,
+    reads.length + unavailableProviderCount,
+    { cause: failures[0]?.reason, rpcUrls: silentRpcUrls },
+  );
   return observed.values().next().value ?? null;
 }
 
@@ -113,9 +195,11 @@ export interface ContextGraphNameHashBatchReads {
     readonly highWater: bigint;
     /** Multicall3, bound to this endpoint alone. */
     readonly multicall3: Contract;
+    readonly rpcUrl?: string;
   }[];
   /** Endpoints that did not report their registry counter. */
   readonly unavailableProviderCount: number;
+  readonly unavailableRpcUrls?: readonly string[];
   readonly timeoutMs: number;
 }
 
@@ -168,7 +252,9 @@ export function warnNamesNotReadTogether(error: Error, next: string): void {
  * cannot tell such an id from a graph without a name.
  */
 async function readContextGraphNameHashBatch(
-  { storageAddress, storageInterface, latestId, endpoints, unavailableProviderCount, timeoutMs }: ContextGraphNameHashBatchReads,
+  {
+    storageAddress, storageInterface, latestId, endpoints, unavailableProviderCount, unavailableRpcUrls = [], timeoutMs,
+  }: ContextGraphNameHashBatchReads,
   contextGraphIds: readonly bigint[],
 ): Promise<readonly (string | null)[]> {
   const call = (view: string, args: readonly bigint[]) =>
@@ -197,6 +283,8 @@ async function readContextGraphNameHashBatch(
   const refused = failures.find((reason) => classifyRpcRetryDisposition(reason) === 'retry-later');
   if (refused !== undefined) throw refused;
 
+  const silentRpcUrls = [...unavailableRpcUrls, ...endpoints.flatMap(({ rpcUrl }, index) =>
+    rpcUrl !== undefined && answers[index]!.status === 'rejected' ? [rpcUrl] : [])];
   // A missing answer lets the caller read the names another way. A contradiction
   // at any id does not, so every id is looked at before the first is reported.
   let missing: ContextGraphNameHashQuorumError | undefined;
@@ -224,7 +312,7 @@ async function readContextGraphNameHashBatch(
       }
     });
     try {
-      return agreedContextGraphNameHash(id, reads, unavailable);
+      return agreedContextGraphNameHash(id, reads, unavailable, silentRpcUrls);
     } catch (error) {
       if (!(error instanceof ContextGraphNameHashQuorumError)) throw error;
       if (behind) {
@@ -235,7 +323,7 @@ async function readContextGraphNameHashBatch(
         );
       }
       missing ??= failures.length > 0
-        ? new ContextGraphNameHashQuorumError(error.message, { cause: failures[0] }) : error;
+        ? new ContextGraphNameHashQuorumError(error.message, { cause: failures[0], rpcUrls: silentRpcUrls }) : error;
       return null;
     }
   });
