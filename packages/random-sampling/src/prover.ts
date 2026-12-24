@@ -24,6 +24,7 @@ import {
   type NodeChallenge,
 } from '@origintrail-official/dkg-chain';
 import {
+  hexToBytes,
   tripleContentV10,
   V10ProofChunkOutOfRangeError,
   V10ProofLeafCountMismatchError,
@@ -804,6 +805,27 @@ export class RandomSamplingProver {
         // later live-content mismatch must not resubmit proof bytes the chain
         // already proved invalid.
         this.pinnedProofMaterial = undefined;
+        // The error carries the root of the challenge the contract holds. If
+        // it is not the root of the one we answered, the endpoint returned an
+        // old challenge and nothing is wrong with the asset: keep it off the
+        // skip list, the next tick reads the challenge again. An old challenge
+        // for another chunk of the same asset has the same root, so it still
+        // counts as a mismatch below.
+        if (!uint8ArrayEquals(hexToBytes(err.expectedMerkleRoot), challenge.challengeRoot)) {
+          this.log.warn('rs.tick.rpc-endpoint-behind', {
+            kaId: kaId.toString(),
+            cgId: cgId.toString(),
+            periodStart: periodKey.periodStartBlock.toString(),
+            err: 'the contract holds another challenge than the one the RPC endpoint returned',
+          });
+          await this.recordTransition(periodKey, 'failed', {
+            kaId: kaId.toString(),
+            cgId: cgId.toString(),
+            chunkId: chunkId.toString(),
+            error: { code: 'RpcEndpointBehind', message: err.message.slice(0, 200) },
+          });
+          return { kind: 'submit-stale' };
+        }
         // The chain says the root we built does not match the on-chain
         // commitment. We already verified it locally, so this is
         // either (a) a race against an UPDATE that flipped the root,
