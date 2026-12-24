@@ -14,7 +14,11 @@ import {
   MemoryLayer,
 } from '@origintrail-official/dkg-core';
 import {
+  BlazegraphStore,
   OxigraphStore,
+  SparqlHttpStore,
+  StoreOperationTimeoutError,
+  StoreSchedulerBusyError,
   type Quad,
   type QueryResult,
   type TripleStore,
@@ -31,6 +35,7 @@ import {
   retireRfc64LegacySwmAfterFinalizedVmV1,
   resolveRfc64LegacySwmColdBootstrapOmissionsV1,
 } from '../src/rfc64/legacy-swm-boundary-v1.js';
+import { createStartStoreRead, START_STORE_READ_RETRY_MS } from '../src/start-store-read.js';
 import { legacySwmBoundaryFixtureQuadsV1 } from
   './_helpers/legacy-swm-boundary-fixture.js';
 
@@ -1090,6 +1095,196 @@ describe('RFC-64 10.0.16 legacy SWM boundary', () => {
     )).map(([sparql]) => sparql);
     expect(headQueries).toHaveLength(1);
     expect(headQueries[0]).toContain('GRAPH ?metaGraph');
+  });
+
+  describe('when the store is slow at start', () => {
+    const HEADS = 'agent.rfc64.legacySwmBoundary.readHeads';
+    const MARKERS = 'agent.rfc64.legacySwmBoundary.readLate';
+    const READ_LIMIT_MS = 30_000;
+
+    afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+    /** What a store over HTTP throws when its server gives this answer. */
+    async function httpFailure(backend: string, answer: () => Response): Promise<Error> {
+      vi.stubGlobal('fetch', vi.fn(async () => answer()));
+      const url = 'http://store.invalid/sparql';
+      const store = backend === 'blazegraph' ? new BlazegraphStore(url) : new SparqlHttpStore({ queryEndpoint: url });
+      return store.query('SELECT ?s WHERE { ?s ?p ?o }').then(() => new Error('expected a failure'), (error: Error) => error);
+    }
+
+    /**
+     * A store with one legacy head. Its reads named in `slow` run into the store's limit, that many times each, or
+     * fail with `failure` at once.
+     */
+    async function slowStore(slow: Record<string, number>, failure?: () => Error) {
+      const store = new OxigraphStore();
+      await store.insert(legacySwmBoundaryFixtureQuadsV1({
+        graph: META_GRAPH,
+        contextGraphId: CONTEXT_GRAPH_ID,
+        ual: UAL_ONE,
+        operation: 'urn:dkg:workspace-operation:slow-start',
+        head: { shareOperationId: 'slow-start' },
+        operationShareOperationIds: ['slow-start'],
+      }));
+      const query = store.query.bind(store);
+      const reads: string[] = [];
+      vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+        const source = options?.source ?? '';
+        reads.push(source);
+        if (reads.filter((read) => read === source).length > (slow[source] ?? 0)) return query(sparql, options);
+        if (failure) throw failure();
+        await new Promise((resolve) => { setTimeout(resolve, READ_LIMIT_MS); });
+        throw new StoreOperationTimeoutError({ backend: 'blazegraph', operation: 'query', timeoutMs: READ_LIMIT_MS });
+      });
+      return { store, reads };
+    }
+
+    /** Runs the initialization on a clock that only the store's limit and the pauses move. Files are still real. */
+    async function initialize(store: TripleStore, signal?: AbortSignal, backend = 'sparql-http') {
+      const root = await secureTempRoot(roots);
+      const owner = {};
+      const warnings: string[] = [];
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+      const startedAt = performance.now();
+      let settled = false;
+      const outcome = initializeRfc64LegacySwmBoundaryV1(owner, root, store, undefined,
+        createStartStoreRead({ backend, signal, warn: (message) => { warnings.push(message); } }))
+        .then(() => undefined, (error: unknown) => error as Error)
+        .finally(() => { settled = true; });
+      while (!settled) {
+        if (vi.getTimerCount() > 0) await vi.advanceTimersToNextTimerAsync();
+        await new Promise((resolve) => { setImmediate(resolve); });
+      }
+      return { owner, root, warnings, error: await outcome, tookMs: performance.now() - startedAt };
+    }
+
+    it('asks for the heads and the markers again, and keeps one capture', async () => {
+      const { store, reads } = await slowStore({ [HEADS]: 1, [MARKERS]: 1 });
+
+      const { owner, root, warnings, error, tookMs } = await initialize(store);
+
+      expect(error).toBeUndefined();
+      expect(reads).toEqual([HEADS, HEADS, MARKERS, MARKERS]);
+      expect(tookMs).toBe(2 * (READ_LIMIT_MS + 2_000));
+      expect(readRfc64LegacySwmBoundaryCountV1(owner, CONTEXT_GRAPH_ID)).toBe(1);
+      expect(warnings).toEqual([
+        'Node start: the store (blazegraph) did not answer within 30 s when asked for the legacy shared-memory heads; asking again in 2 s (attempt 2)',
+        'Node start: the store (blazegraph) did not answer within 30 s when asked for the legacy shared-memory markers; asking again in 2 s (attempt 2)',
+      ]);
+
+      // The next start uses the capture that this one wrote, and does not ask for the heads.
+      vi.useRealTimers();
+      const next = await slowStore({});
+      const restarted = {};
+      await initializeRfc64LegacySwmBoundaryV1(restarted, root, next.store);
+      expect(next.reads).toEqual([MARKERS]);
+      expect(readRfc64LegacySwmBoundaryCountV1(restarted, CONTEXT_GRAPH_ID)).toBe(1);
+    });
+
+    it('ends the start with what was tried when the store stays silent', async () => {
+      const { store, reads } = await slowStore({ [HEADS]: Number.POSITIVE_INFINITY });
+
+      const { owner, warnings, error, tookMs } = await initialize(store);
+
+      expect(error?.message).toBe(
+        'The node can\'t start: the store (blazegraph) did not answer within 30 s when asked for the legacy shared-memory heads, '
+        + 'in 3 attempts over 96 s. Check that the store answers queries, then start the node again',
+      );
+      expect(error?.cause).toBeInstanceOf(StoreOperationTimeoutError);
+      expect(reads).toEqual([HEADS, HEADS, HEADS]);
+      expect(warnings).toHaveLength(2);
+      expect(tookMs).toBeLessThanOrEqual(START_STORE_READ_RETRY_MS + READ_LIMIT_MS);
+      // `dkg start` waits two minutes for the node.
+      expect(START_STORE_READ_RETRY_MS + READ_LIMIT_MS).toBeLessThan(120_000);
+      expect(readRfc64LegacySwmBoundaryCountV1(owner, CONTEXT_GRAPH_ID)).toBe(0);
+    });
+
+    it('shares the time limit between the two reads', async () => {
+      const { store, reads } = await slowStore({ [HEADS]: 2, [MARKERS]: Number.POSITIVE_INFINITY });
+
+      const { error } = await initialize(store);
+
+      expect(error?.message).toContain('the legacy shared-memory markers, in 1 attempt over 30 s');
+      expect(reads).toEqual([HEADS, HEADS, HEADS, MARKERS]);
+    });
+
+    it('asks again when the node\'s own store queue refuses the read, and gives up on that too', async () => {
+      const refusal = () => new StoreSchedulerBusyError('queue_full', 'background', MARKERS);
+      const passing = await slowStore({ [MARKERS]: 3 }, refusal);
+      const passed = await initialize(passing.store);
+      expect(passed.error).toBeUndefined();
+      expect(passed.warnings[2]).toBe(
+        'Node start: the store (sparql-http) was too busy to answer when asked for the legacy shared-memory markers; asking again in 8 s (attempt 4)',
+      );
+
+      vi.useRealTimers();
+      const lasting = await slowStore({ [MARKERS]: Number.POSITIVE_INFINITY }, refusal);
+      const failed = await initialize(lasting.store);
+      expect(failed.error?.message).toContain('The node can\'t start: the store (sparql-http) was too busy to answer');
+      expect(failed.error?.cause).toBeInstanceOf(StoreSchedulerBusyError);
+      expect(failed.tookMs).toBeLessThanOrEqual(START_STORE_READ_RETRY_MS + 10_000);
+    });
+
+    it.each([
+      ['blazegraph', 503], ['blazegraph', 429], ['sparql-http', 503], ['sparql-http', 504],
+    ])('asks again when a %s server answers HTTP %i', async (backend, status) => {
+      const failure = await httpFailure(backend, () => new Response('queue of store.invalid is full', { status }));
+      const { store, reads } = await slowStore({ [MARKERS]: 1 }, () => failure);
+
+      const { warnings, error } = await initialize(store, undefined, backend);
+
+      expect(error).toBeUndefined();
+      expect(reads).toEqual([HEADS, MARKERS, MARKERS]);
+      expect(warnings).toEqual([
+        `Node start: the store (${backend}) answered HTTP ${status} when asked for the legacy shared-memory markers; asking again in 2 s (attempt 2)`,
+      ]);
+    });
+
+    it.each([
+      ['refuses the connection', () => { throw new TypeError('fetch failed'); }],
+      ['answers HTTP 500', () => new Response('broken', { status: 500 })],
+      ['is gone behind its proxy', () => new Response('bad gateway', { status: 502 })],
+    ])('fails at once when the server %s', async (_what, answer: () => Response) => {
+      for (const backend of ['blazegraph', 'sparql-http']) {
+        const failure = await httpFailure(backend, answer);
+        const { store, reads } = await slowStore({ [HEADS]: 1 }, () => failure);
+
+        const { warnings, error } = await initialize(store, undefined, backend);
+
+        expect(error).toBe(failure);
+        expect(reads).toEqual([HEADS]);
+        expect(warnings).toEqual([]);
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([HEADS, MARKERS])('fails at once on any other error of %s', async (source) => {
+      const failure = new Error('connection refused');
+      const { store, reads } = await slowStore({ [source]: 1 }, () => failure);
+
+      const { warnings, error, tookMs } = await initialize(store);
+
+      expect(error).toBe(failure);
+      expect(reads.filter((read) => read === source)).toHaveLength(1);
+      expect(warnings).toEqual([]);
+      expect(tookMs).toBe(0);
+    });
+
+    it('ends the pause between two reads when the node is asked to stop', async () => {
+      const { store, reads } = await slowStore({ [HEADS]: Number.POSITIVE_INFINITY });
+      const stop = new AbortController();
+      const initializing = initialize(store, stop.signal);
+      // The store's limit has passed and the first pause has begun; half of it goes by.
+      while (reads.length === 0) await new Promise((resolve) => { setImmediate(resolve); });
+      setTimeout(() => stop.abort(new DOMException('asked to stop', 'AbortError')), READ_LIMIT_MS + 1_000);
+
+      const { warnings, error, tookMs } = await initializing;
+
+      expect(error).toMatchObject({ name: 'AbortError', message: 'asked to stop' });
+      expect(tookMs).toBe(READ_LIMIT_MS + 1_000);
+      expect(warnings).toHaveLength(1);
+      expect(reads).toEqual([HEADS]);
+    });
   });
 });
 

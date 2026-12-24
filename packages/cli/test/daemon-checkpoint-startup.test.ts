@@ -316,6 +316,30 @@ it.each([
   expect(agent.store.close).toHaveBeenCalledTimes(1);
 });
 
+it('ends a start that waits for a slow store as soon as the node is asked to stop', async () => {
+  networkIs('down');
+  // `stop` does nothing for an agent that has not started. Only the signal ends this start.
+  agent.stop.mockResolvedValueOnce(undefined);
+  agent.start.mockImplementationOnce((options?: { signal?: AbortSignal }) => new Promise<undefined>((_resolve, reject) => {
+    options?.signal?.addEventListener('abort', () => reject(options.signal!.reason), { once: true });
+    letGo.push(() => reject(new Error('the process would have ended')));
+  }));
+  const { publicSnapshotBootstrap: _checkpoint, ...config } = checkpointConfig();
+  await startWorker(config);
+  await expect.poll(() => { if (bootError) throw bootError; return agent.start.mock.calls.length; }).toBe(1);
+  await moment();
+  expect(process.exit).not.toHaveBeenCalled();
+
+  installed()[0]();
+
+  await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
+  expect(agent.store.close).toHaveBeenCalledTimes(1);
+  expect(agent.ensureContextGraphLocal).not.toHaveBeenCalled();
+  expect(await readFile(join(process.env.DKG_HOME!, 'daemon.log'), 'utf8')).toMatch(
+    /Asked to stop while starting[^]*\[startup\] Failed: The node was asked to stop while it was starting/,
+  );
+});
+
 it('does not start the agent after a stop that came just before', async () => {
   const stopping = deferred<undefined>();
   agent.stop.mockReturnValueOnce(stopping.promise);

@@ -2336,7 +2336,7 @@ async function runDaemonInnerWithStartupOwnership(
   await startupStop.settled(); // Nothing waits for a start that begins after the stop.
   agentStarting = true;
   try {
-    await agent.start();
+    await agent.start({ signal: startupStop.signal });
   } finally {
     agentStarting = false;
   }
