@@ -62,6 +62,25 @@ Agents should follow the Node Skill lifecycle (create → write → finalize →
 
 Do not publish to Verifiable Memory just because data exists. Publishing spends gas/TRAC and should be an explicit finality choice.
 
+## How long shared memory is kept
+
+A share leaves a node's shared memory 30 days after it was shared, by default. A clean-up that runs every 15 minutes removes it. This does not touch Verifiable Memory: published assets stay there.
+
+Each node applies its own limit to its own copy. Set it with `sharedMemoryTtlMs` (milliseconds) in `config.json`, or on a running node with the node token:
+
+```bash
+TOKEN=$(dkg auth show)
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"ttlDays": 90}' http://127.0.0.1:9200/api/settings/shared-memory-ttl
+```
+
+`0`, in either place, switches the clean-up off. A change through the API is saved, and the clean-up follows it without a restart. What the node sends to nodes that catch up from it follows the new limit after its next restart.
+
+Some shares stay longer than the limit:
+
+* A Core Node keeps the copies it signed for publication and still needs. See [Retention of StorageACK copies](run-node.md#retention-of-storageack-copies).
+* The clean-up leaves in place what a share made with DKG 10.0.6 or earlier put into the shared-memory graph of one asset. Nothing on the node tells whether that asset was published, so it may be the only copy.
+
 ## Query Knowledge
 
 A useful query connects records into evidence for a task: which products use a component, which findings cite a source, or what a collaborating agent has contributed. Query the selected graph and memory layer, and preserve the source and version details needed to explain the answer.
