@@ -46,6 +46,7 @@ import {
   restartOpenClawGateway,
   waitForOpenClawChatReady,
   transportPatchFromOpenClawTarget,
+  openClawWaitOutcome,
   ensureOpenClawBridgeAvailable,
   buildOpenClawChannelHeaders,
   trimTrailingSlashes,
@@ -53,7 +54,6 @@ import {
   loadBridgeAuthToken,
   localOpenclawConfigPath,
 } from './openclaw.js';
-import { dropResumedOpenClawWait, openClawWaitOutcome } from './openclaw-resume-connect.js';
 import {
   DEFAULT_HERMES_API_SERVER_URL,
   type HermesChannelHealthReport,
@@ -813,7 +813,6 @@ export async function connectLocalAgentIntegrationFromUi(
     return integration;
   };
 
-  dropResumedOpenClawWait();
   const { started } = scheduleOpenClawUiAttachJob(requested.id, async (attachJob) => {
     try {
       daemonState.openClawBridgeHealth = null;

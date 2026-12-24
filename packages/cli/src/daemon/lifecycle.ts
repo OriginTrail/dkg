@@ -3688,7 +3688,7 @@ async function runDaemonInnerWithStartupOwnership(
   log(`Node UI: http://${apiHost}:${boundPort}/ui`);
   log('Node is running. Use "dkg status" or "dkg peers" to interact.');
   startPostApiPublishing();
-  resumeOpenClawConnect(config, bridgeAuthToken, { saveConfig, log });
+  resumeOpenClawConnect(config, bridgeAuthToken, { log });
 
   // Graceful shutdown — wrapped with a hard wall-clock timeout so a deadlock in
   // any of the cleanup awaits below (notably `agent.stop()` when in-flight sync
