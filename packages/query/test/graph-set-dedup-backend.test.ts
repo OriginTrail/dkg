@@ -631,6 +631,23 @@ describe(`correlated EXISTS on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
     }
   });
 
+  it.each([
+    ['a subquery', (test: string) => `{ SELECT ?place WHERE { ?any <urn:kept> ?place BIND(STR(?place) AS ?x) } } ${test}`],
+    ['a UNION branch', (test: string) => `{ ?any <urn:nowhere> ?place BIND(STR(?place) AS ?x) } UNION { ?any <urn:kept> ?place ${test} }`],
+  ])('keeps a right answer when a nested EXISTS also assigns an outer name in %s', async (_name, inner) => {
+    const engine = new DKGQueryEngine(store);
+    // Outside, ?x and ?section always have a value. A test that got only one of them would answer the other way round.
+    for (const [comparison, tasks] of [['=', ['none', 'other', 'own']], ['!=', []]] as const) {
+      const body = `?task <urn:in> ?section ; <urn:uses> ?x FILTER EXISTS { ?task <urn:in> ?here FILTER EXISTS {
+        ${inner(`FILTER(BOUND(?x) ${comparison} BOUND(?section))`)} } }`;
+      for (const pattern of [body, `{ SELECT ?task WHERE { ${body} } }`]) {
+        const result = await engine.query(`SELECT ?task WHERE { ${pattern} }`, { contextGraphId, view: 'verifiable-memory' });
+        expect(result.bindings.map(row => row.task).sort(), pattern)
+          .toEqual(tasks.flatMap(task => members.map(() => `urn:task:${task}`)));
+      }
+    }
+  });
+
   it('keeps outer OPTIONAL, nested NOT EXISTS and unbound comparisons', async () => {
     const engine = new DKGQueryEngine(store);
     const options = { contextGraphId, view: 'verifiable-memory' as const };
