@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-
 /**
  * `RpcFailoverClient` — the pure per-endpoint RPC transport mechanism extracted
  * from `EVMChainAdapterBase`. It owns the read-failover loop, the contract
@@ -44,7 +43,6 @@
  * telemetry have one owner.
  */
 
-
 import { type RpcReadDescriptor, createRpcReadDescriptor, type RpcReadDescriptorInput, type ReadOpts } from './rpc-read-descriptor.js';
 export { type RpcReadDescriptor, createRpcReadDescriptor, rpcReadDescriptor, type RpcReadDescriptorInput, type ReadOpts } from './rpc-read-descriptor.js';
 import { bufferedGasLimit, wantsGasLimitBuffer, type GasLimitBufferOptions } from './gas-limit-buffer.js';
@@ -83,7 +81,7 @@ import {
 } from './chain-rpc-transport-error.js';
 import { withRpcUsageConsumer } from './rpc-usage.js';
 import {
-  waitForActiveRpcRequest,
+  activeRpcRequestContext, waitForActiveRpcRequest,
   withRpcRequestContext,
   withRpcRequestTimeout,
   type RpcRequestWindow,
@@ -95,7 +93,7 @@ import {
   STICKY_PREFERRED_TTL_MS,
 } from './evm-adapter-constants.js';
 
-import type { RpcEndpoint } from './validated-rpc-endpoint.js';
+import { SealedEndpointMismatch, type RpcEndpoint } from './validated-rpc-endpoint.js';
 export { type RpcEndpoint } from './validated-rpc-endpoint.js';
 
 /** Optional absolute deadline and low-cardinality label for one receipt pass. */
@@ -114,6 +112,7 @@ export interface ReceiptLookupOptions {
  * simply not mined yet even if another endpoint had a transient failure.
  */
 interface ProviderPassOptions<T> {
+  snapshotIdentity?: ReadOpts['snapshotIdentity'];
   isRetryable: (err: unknown) => boolean;
   intent: ReadStickinessIntent;
   attemptTimeoutMs: (providerCount: number) => number | undefined;
@@ -331,6 +330,7 @@ export class RpcFailoverClient {
         attemptTimeoutMs: providerCount => resolveCapMs(policy, providerCount),
         ...(opts?.deadlineMs === undefined ? {} : { deadlineMs: opts.deadlineMs }),
         isEmptyResult: opts?.isEmptyResult as ((value: T) => boolean) | undefined,
+        snapshotIdentity: opts?.snapshotIdentity,
         onServed: endpoint => noteRpcServed(label, endpoint.rpcUrl, {
           mode: 'read',
           key: this.servedReadBucketKey(policy, skipPreferred),
@@ -798,12 +798,8 @@ export class RpcFailoverClient {
     // binding its endpoint + outcome recorders. Same members, possibly reordered —
     // so the cap/exhaustion contract stays canonical while only the try-order changes.
     const canonical = this.getEndpoints();
-    // A read that an endpoint has refused by policy starts at the others; the
-    // refusing endpoint stays in the pass, last. Stickiness owns the full plan
-    // using refusal memory before binding each outcome recorder. A
-    // tip-sensitive read keeps the configured order, as it does under
-    // stickiness, and so does every read when ordering is switched off.
-    const attempts = this.stickiness.readAttempts(canonical, options.intent, {
+    const { signal, expectedChainId } = activeRpcRequestContext();
+    const attempts = this.stickiness.readAttempts(canonical, expectedChainId !== undefined ? 'transparentRead' : options.intent, {
       label, memory: this.readRefusals,
     });
     const configuredAttemptTimeoutMs = options.attemptTimeoutMs(canonical.length);
@@ -812,8 +808,7 @@ export class RpcFailoverClient {
     // Attempts that timed out because their requests waited in this node's own admission queue.
     const timedOutOnLocalWait = new Set<(typeof attempts)[number]>();
     const result = await runRpcProviderPass(attempts, (attempt, index) => {
-      // Prepare an immutable budget before observers, then attach it to this
-      // attempt's runner so validation and request share the same deadline.
+      // Validation and the request share one immutable attempt deadline.
       const attemptStartedAt = Date.now();
       const deadlineRemainingMs = options.deadlineMs === undefined
         ? undefined
@@ -837,7 +832,7 @@ export class RpcFailoverClient {
           }
         };
         const provider = await this.runProviderAttemptStage(
-          () => { attempt.recordStart(); return endpoint.providerForRequest(); },
+          () => { attempt.recordStart(); return endpoint.providerForRequest(options.snapshotIdentity); },
           attemptDeadlineMs,
           `${label} chainId validation via RPC #${index + 1}`,
           onStageEnd,
@@ -850,7 +845,13 @@ export class RpcFailoverClient {
         );
       };
     }, {
-      isRetryable: error => options.isRetryable(error),
+      isExcluded: error => {
+        signal?.throwIfAborted();
+        return error instanceof SealedEndpointMismatch;
+      },
+      isRetryable: error => {
+        return options.isRetryable(error);
+      },
       onAttempt: (_attempt, index) => options.onAttempt?.(index + 1),
       isEmptyResult: (value) => {
         const empty = options.isEmptyResult?.(value) ?? false;
@@ -881,12 +882,11 @@ export class RpcFailoverClient {
       },
     });
     if (result.status === 'served') return result.value;
-    const lastRetryable = result.lastError;
     const sawEmpty = result.empty !== null;
-    // Ordinary nullable reads require an all-empty pass, so any real transport
-    // error still exhausts. Receipt polls opt into `any-empty`: one endpoint's
-    // real null response is enough to report "not mined yet" despite a transient
-    // peer failure, matching their long-standing saw-non-error contract.
+    // An excluded endpoint contributes no answer. Never accept an all-mismatch pass.
+    const lastRetryable = result.lastError;
+    if (!sawEmpty && lastRetryable === undefined && result.excluded) throw result.excluded.error;
+    // A receipt poll permits one empty response even with an eligible transport failure.
     if (lastRetryable && !(sawEmpty && options.emptyResultPolicy === 'any-empty')) {
       // Single provider → carry the typed code but keep the original message
       // (there is no second endpoint, so the raw message reads cleaner and any

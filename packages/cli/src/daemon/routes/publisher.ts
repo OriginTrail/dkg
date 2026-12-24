@@ -451,11 +451,11 @@ type JobDetailContext = Pick<RequestContext, 'publisherControl' | 'publisherStat
 /** The ONE place the operator-facing retry answer is derived: the publisher's configured view, */
 /** narrowed by this daemon's runtime availability. */
 function runtimeRetryState(ctx: JobDetailContext, job: PersistedLiftJob): LiftJobRetryProjection {
+  const state = narrowRetryStateToRuntime(
+    ctx.publisherControl.describeConfiguredRetryState(job), ctx.publisherState.availability,
+  );
   return withLastChainCheck(
-    narrowRetryStateToRuntime(
-      ctx.publisherControl.describeConfiguredRetryState(job),
-      ctx.publisherState.availability,
-    ),
+    state,
     // GH#2945 — only the RUNTIME publisher runs the chain-proof dispatcher, so only it can say what the
     // latest re-check found; the control instance this route reads the record through has no schedule.
     ctx.publisherState.runtime?.publisher.lastChainProofCheck?.(job),
