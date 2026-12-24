@@ -217,6 +217,24 @@ describe('calls found landed before', () => {
     expect(state.opened).toBe(2);
   });
 
+  it('have no more nonces asked for once one could not be read, though the rest of its four are waited for', async () => {
+    const { genesis, viewOf, send, read, right } = setUp();
+    send(2_000);
+    const words: bigint[] = [];
+    const partly = viewOf(after(genesis, 2_000), {
+      nonceWord: async (_id, _seller, word) => {
+        words.push(word);
+        if (word === 0n) throw new Error('offline');
+        await new Promise((done) => { setTimeout(done); });
+        if (word > 3n) throw new SettlementChanged('fork');
+        return 0n;
+      },
+    });
+    // The balance has all of them, and the ledger still counts them.
+    expect((await read(partly)).left).toBe(right() - 2_000n * VALUE);
+    expect(words).toEqual([0n, 1n, 2n, 3n]);
+  });
+
   it('count at a numbered block only once this node saw them land, as before', async () => {
     const { book, calls, genesis, viewOf, send, read, right } = setUp();
     send(2_000);
