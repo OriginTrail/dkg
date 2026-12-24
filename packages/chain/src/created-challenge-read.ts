@@ -3,9 +3,21 @@
 import type { NodeChallenge } from './chain-adapter.js';
 import { sleep } from './evm-adapter-rpc.js';
 
-/** How long an endpoint gets to catch up with the block of our own transaction. */
+/**
+ * How long an endpoint gets to catch up with the block of our own transaction.
+ * No read starts later than this. A read that is running is not cut short, so
+ * an endpoint that hangs adds its attempt timeout to the wait.
+ */
 const CATCH_UP_WINDOW_MS = 5_000;
 const FIRST_WAIT_MS = 250;
+
+/**
+ * `createChallenge` was mined, but no RPC endpoint returned the new challenge in
+ * time. Nothing is lost: the challenge is stored, and a later read finds it.
+ */
+export class RpcEndpointBehindError extends Error {
+  readonly name = 'RpcEndpointBehindError';
+}
 
 /** What the `ChallengeGenerated` event says about the challenge a transaction created. */
 export type CreatedChallengeId = Pick<
@@ -22,8 +34,8 @@ export type CreatedChallengeId = Pick<
  * `isStale` to the failover loop, which asks the next endpoint at once. While
  * every answer is stale, the read is repeated with growing waits.
  *
- * Returns null if the endpoints are still behind after a few seconds. A read
- * that fails without any stale answer rejects as it is.
+ * Returns null if the endpoints are still behind when `CATCH_UP_WINDOW_MS` is
+ * over. A read that fails without any stale answer rejects as it is.
  */
 export async function readCreatedChallenge(
   created: CreatedChallengeId,

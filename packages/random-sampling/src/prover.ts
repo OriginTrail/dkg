@@ -20,6 +20,7 @@ import {
   MerkleRootMismatchError,
   NoEligibleContextGraphError,
   NoEligibleKnowledgeCollectionError,
+  RpcEndpointBehindError,
   type ChainAdapter,
   type NodeChallenge,
 } from '@origintrail-official/dkg-chain';
@@ -549,6 +550,11 @@ export class RandomSamplingProver {
         if (err instanceof NoEligibleKnowledgeCollectionError) {
           this.log.info('rs.tick.no-eligible-kc', {});
           return { kind: 'no-challenge', reason: 'no-eligible-kc' };
+        }
+        if (err instanceof RpcEndpointBehindError) {
+          // The new challenge is stored; a later tick reads it.
+          this.log.warn('rs.tick.rpc-endpoint-behind', { err: err.message });
+          return { kind: 'no-challenge', reason: 'rpc-endpoint-behind' };
         }
         throw err;
       }

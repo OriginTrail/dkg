@@ -26,7 +26,7 @@ export type TickOutcome =
    *  can pattern-match on it without breakage if a stricter
    *  period-closed gate is reintroduced (e.g. duration == 0). */
   | { kind: 'period-closed' }
-  | { kind: 'no-challenge'; reason: 'no-eligible-cg' | 'no-eligible-kc' }
+  | { kind: 'no-challenge'; reason: 'no-eligible-cg' | 'no-eligible-kc' | 'rpc-endpoint-behind' }
   | { kind: 'already-solved'; period?: ChallengePeriod }
   | { kind: 'cg-not-found'; kaId: bigint; period?: ChallengePeriod }
   | { kind: 'kc-not-synced'; kaId: bigint; cgId: bigint; period?: ChallengePeriod }

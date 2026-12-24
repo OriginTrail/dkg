@@ -15,7 +15,7 @@ import { NoEligibleContextGraphError, NoEligibleKnowledgeCollectionError, Challe
 import type { NodeChallenge, CreateChallengeResult, TxResult, ProofPeriodStatus } from './chain-adapter.js';
 import { enrichEvmError } from './evm-adapter-errors.js';
 import { withTimeout } from './evm-adapter-rpc.js';
-import { readCreatedChallenge, type CreatedChallengeId } from './created-challenge-read.js';
+import { readCreatedChallenge, RpcEndpointBehindError, type CreatedChallengeId } from './created-challenge-read.js';
 import type { EVMChainAdapter } from './evm-adapter.js';
 import { RandomSamplingContractsUnavailableError, type RandomSamplingAvailability } from './random-sampling-availability.js';
 import { HubContractNotFoundError } from './hub-contract-not-found-error.js';
@@ -259,7 +259,7 @@ export class RandomSamplingMethods extends EVMChainAdapterBase {
         (raw) => this.toNodeChallenge(raw),
       );
       if (!challenge) {
-        throw new Error(
+        throw new RpcEndpointBehindError(
           `createChallenge was mined in block ${receipt.blockNumber}, but ` +
           `RandomSamplingStorage.getNodeChallenge(${challengeIdentityId}) does not return the new challenge yet: ` +
           'the RPC endpoint is behind. The next attempt reads the challenge again.',

@@ -10,6 +10,7 @@ import {
   ChallengeNoLongerActiveError,
   EVMChainAdapter,
   MerkleRootMismatchError,
+  RpcEndpointBehindError,
   type NodeChallenge,
 } from '@origintrail-official/dkg-chain';
 import { V10MerkleTree, keccak256 } from '@origintrail-official/dkg-core';
@@ -154,6 +155,21 @@ it.each<[string, (node: Node) => Promise<RandomSamplingProver>]>([
   storeChallengeIn(THIRD);
   catchUp();
   await expect(prover.tick()).resolves.toMatchObject({ kind: 'submitted', kaId: 7n, period: periodOf(THIRD) });
+});
+
+it('waits for the next tick when the new challenge is stored but cannot be read back yet', async () => {
+  const { chain, endpoint, catchUp, storeChallengeIn, submitProof, log, prover } = await nodeOnSlowEndpoint();
+  endpoint.createChallenge = async () => {
+    storeChallengeIn(FIRST);
+    throw new RpcEndpointBehindError('the RPC endpoint is behind');
+  };
+  await expect(prover.tick()).resolves.toEqual({ kind: 'no-challenge', reason: 'rpc-endpoint-behind' });
+  expect(submitProof).not.toHaveBeenCalled();
+  expect(log.warn.mock.calls).toEqual([['rs.tick.rpc-endpoint-behind', { err: 'the RPC endpoint is behind' }]]);
+
+  catchUp();
+  await expect(prover.tick()).resolves.toMatchObject({ kind: 'submitted', kaId: 7n, period: periodOf(FIRST) });
+  expect(chain.createChallenge).toHaveBeenCalledOnce();
 });
 
 it('still reports a real root mismatch as an error and skips the asset', async () => {

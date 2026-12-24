@@ -5,6 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Interface, ethers } from 'ethers';
+import { RpcEndpointBehindError } from '../src/created-challenge-read.js';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import { _resetRpcFailoverStatsForTest } from '../src/rpc-failover-log.js';
 
@@ -116,6 +117,7 @@ describe('createChallenge read-back', () => {
   it('gives up after a few seconds, names the reason and sends no second transaction', async () => {
     const { adapter, reads, send } = adapterOver(() => PREVIOUS);
     const { error } = await settle(adapter.createChallenge());
+    expect(error).toBeInstanceOf(RpcEndpointBehindError);
     expect(error?.message).toMatch(/block 1051.*RPC endpoint is behind/s);
     expect(Date.now()).toBeGreaterThan(2_000);
     expect(Date.now()).toBeLessThanOrEqual(5_000);
