@@ -13,12 +13,15 @@
  *   - Reopening an asset replaces its events with those of the new draft, while
  *     the shared or published copy stays. The lifecycle record's layer then
  *     falls behind the entity's, and the events describe the draft, not it.
+ *   - A version that came from another node replaces the content here, not the
+ *     lifecycle record. The record then names an older version, and so do its
+ *     events: the entity may not even have been in it.
  *
  * The published step is never set, because no record holds it. A receipt has
  * the transaction and the asset's author, who need not be the publisher, and
  * `dkg:publishedAt` is each node's own clock when it stored the asset.
  */
-import { contextGraphMetaUri, parseContextGraphAssertionStorageUri } from '@origintrail-official/dkg-core/dist/constants.js';
+import { contextGraphDataUri, contextGraphMetaUri, contextGraphSharedMemoryMetaUri, parseContextGraphAssertionStorageUri } from '@origintrail-official/dkg-core/dist/constants.js';
 import { ASSERTION_NAMED_GRAPH_PREFIX } from '@origintrail-official/dkg-core/dist/assertion-scoped-graphs.js';
 import { MemoryLayer, memoryLayerSlug } from '@origintrail-official/dkg-core/dist/memory-model.js';
 import { isSafeIri, sparqlIri } from '@origintrail-official/dkg-core/sparql-safe';
@@ -50,12 +53,26 @@ const read = async (sparql: string, options: QueryExecutionOptions): Promise<Arr
 const LAYER_SLUGS = LAYERS.map(memoryLayerSlug);
 /** The layer in an asset's graph, `…/{layer}/{address}/{number}`. */
 const ASSET_LAYER = new RegExp(`/(?:${LAYER_SLUGS.join('|')})(?=/[^/]+/\\d+$)`);
+/** What a named graph adds to the asset's. Only at the end: a context graph id may contain the prefix. */
+const NAMED_CHILD = new RegExp(`${ASSERTION_NAMED_GRAPH_PREFIX}[^/]+$`);
 
 /** The graphs that the asset stored in `graph` has in the three layers. A draft without a number has
  *  only its own, `…/assertion/{address}/{name}`. None when `graph` isn't a single asset's. */
 function assetGraphs(graph: string): string[] {
   if (parseContextGraphAssertionStorageUri(graph)) return [graph];
   return ASSET_LAYER.test(graph) ? LAYER_SLUGS.map(slug => graph.replace(ASSET_LAYER, `/${slug}`)) : [];
+}
+
+/** Holds only when the lifecycle record names the version that `graph` has now: the confirmed root in
+ *  Verifiable Memory, the share in Shared Working Memory. A draft is never another node's. */
+function sameVersion(trustLevel: TrustLevel, graph: string, contextGraphId: string, subGraphName?: string): string {
+  if (trustLevel === 'working') return '';
+  const meta = contextGraphMetaUri(contextGraphId);
+  const [recorded, current, holder] = trustLevel === 'verified'
+    ? ['vmCurrentAssertion', 'merkleRoot', meta]
+    : ['shareOperationId', 'shareOperationId', contextGraphSharedMemoryMetaUri(contextGraphId, subGraphName)];
+  return `GRAPH ${sparqlIri(meta)} { ?life dkg:${recorded} ?version }
+  GRAPH ${sparqlIri(holder)} { ?current dkg:assertionGraph ${sparqlIri(graph)} ; dkg:${current} ?version }`;
 }
 
 export async function fetchProvenanceRecord(
@@ -66,10 +83,13 @@ export async function fetchProvenanceRecord(
     memoryQuery(layer, { projection: 'DISTINCT ?g', pattern: `${sparqlIri(entityUri)} ?p ?o`, limit: GRAPH_LIMIT }),
     { contextGraphId, includeContextGraphPartitions: true, ...(trustLevel === 'shared' ? { includeSharedMemory: true } : {}) },
   );
-  const graphs = new Set(holders.map(row => term(row.g).split(ASSERTION_NAMED_GRAPH_PREFIX)[0]));
+  const graphs = new Set(holders.map(row => term(row.g).replace(NAMED_CHILD, '')));
   if (graphs.size !== 1 || holders.length === GRAPH_LIMIT) return NO_RECORD;
-  const own = assetGraphs([...graphs][0]);
+  const [graph] = graphs;
+  const own = assetGraphs(graph);
   if (own.length === 0) return NO_RECORD;
+  // The node lets a query name a sub-graph's share records only when it is told the sub-graph.
+  const subGraphName = /^\/([^/]+)(?:\/[^/]+){3}$/.exec(graph.slice(contextGraphDataUri(contextGraphId).length))?.[1];
 
   // The record is found by the graph it points to, which says exactly whose asset it is. Its URN
   // doesn't: a sub-graph may be named like an address, and a name may contain the separator.
@@ -85,7 +105,8 @@ SELECT ?life ?name ?layer ?type ?at ?actor ?owner WHERE {
     OPTIONAL { ?event prov:wasAssociatedWith ?actor }
     OPTIONAL { ?life prov:wasAttributedTo ?owner }
   }
-} ORDER BY DESC(?at) LIMIT ${EVENT_LIMIT}`, { contextGraphId });
+  ${sameVersion(trustLevel, graph, contextGraphId, subGraphName)}
+} ORDER BY DESC(?at) LIMIT ${EVENT_LIMIT}`, { contextGraphId, subGraphName });
   // Two names on one record are two assets with the same URN, and their events can't be told apart.
   if (new Set(events.map(row => `${term(row.life)} ${term(row.name)}`)).size !== 1) return NO_RECORD;
   if (events.some(row => LAYERS.indexOf(term(row.layer) as MemoryLayer) < TRUST_ORDER.indexOf(trustLevel))) return NO_RECORD;

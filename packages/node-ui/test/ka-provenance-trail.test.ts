@@ -15,6 +15,7 @@ import {
   contextGraphAssertionUri,
   contextGraphLayerUri,
   contextGraphMetaUri,
+  contextGraphSharedMemoryMetaUri,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '../../storage/dist/index.js';
 import { DKGQueryEngine } from '../../query/src/index.js';
@@ -49,6 +50,7 @@ const CREATED = '2026-06-01T08:00:00.000Z';
 const PROMOTED = '2026-06-02T09:00:00.000Z';
 const PUBLISHED = '2026-06-03T10:00:00.000Z';
 const REOPENED = '2026-07-01T11:00:00.000Z';
+const TX = '0x' + '11'.repeat(32);
 
 interface Ka { cg?: string; sub?: string; author?: string; name?: string; number?: bigint; events?: boolean }
 const coordinates = (ka: Ka) => ({
@@ -73,6 +75,32 @@ async function create(ka: Ka = {}, at = CREATED, entity = ENTITY) {
   }, options(ka)));
   await store.insert(content(layerGraph(ka, MemoryLayer.WorkingMemory), entity));
 }
+/** What a node stores for a share, its own or another node's: the content, and the asset's head with the share's id. */
+async function storeShare(ka: Ka, shareOperationId: string, entity: string) {
+  const graph = layerGraph(ka, MemoryLayer.SharedWorkingMemory);
+  const head = { subject: `${ualOf(ka)}#dkg-swm-head`, graph: contextGraphSharedMemoryMetaUri(ka.cg ?? CG, ka.sub) };
+  await store.deleteByPattern(head);
+  await store.insert([
+    { ...head, predicate: 'http://dkg.io/ontology/assertionGraph', object: graph },
+    { ...head, predicate: 'http://dkg.io/ontology/shareOperationId', object: `"${shareOperationId}"` },
+  ]);
+  await store.dropGraph(graph);
+  await store.insert(content(graph, entity));
+}
+/** What a node stores for a confirmed version, its own or another node's: the content and the asset's metadata. */
+async function storeConfirmed(ka: Ka, version: number, entity: string) {
+  const graph = layerGraph(ka, MemoryLayer.VerifiableMemory);
+  await store.deleteByPattern({ subject: ualOf(ka), graph: contextGraphMetaUri(ka.cg ?? CG) });
+  await store.insert(generateGraphKnowledgeAssetMetadata({
+    contextGraphId: ka.cg ?? CG, ual: ualOf(ka), merkleRoot: new Uint8Array(32).fill(version), publisherPeerId: 'peer', accessPolicy: 'public', allowedPeers: [],
+    timestamp: new Date(PUBLISHED), assertionVersion: version, authorAddress: ka.author ?? KEEPER, subGraphName: ka.sub, publicTripleCount: 2, privateTripleCount: 0, assertionGraph: graph,
+  } as any, {
+    status: 'confirmed',
+    confirmation: { kind: 'transaction', provenance: { txHash: TX, blockNumber: 42, blockTimestamp: 0, publisherAddress: OTHER, batchId: ka.number ?? 1n, chainId: 'hardhat:31337' } },
+  }));
+  await store.dropGraph(graph);
+  await store.insert(content(graph, entity));
+}
 async function promote(ka: Ka = {}, at = PROMOTED, entity = ENTITY) {
   const { insert, delete: stale } = generateAssertionPromotedMetadata({
     ...coordinates(ka), kaNumber: ka.number ?? 1n, shareOperationId: `share-${at}`, rootEntities: [], timestamp: new Date(at),
@@ -80,44 +108,36 @@ async function promote(ka: Ka = {}, at = PROMOTED, entity = ENTITY) {
   await store.delete(stale);
   await store.insert(insert);
   await store.dropGraph(layerGraph(ka, MemoryLayer.WorkingMemory));
-  await store.insert(content(layerGraph(ka, MemoryLayer.SharedWorkingMemory), entity));
+  await storeShare(ka, `share-${at}`, entity);
 }
 /** The records a confirmed publish leaves: lifecycle, UAL metadata, named receipt. */
 async function publish(ka: Ka = {}, entity = ENTITY) {
   const { contextGraphId, agentAddress, assertionName, subGraphName } = coordinates(ka);
-  const number = ka.number ?? 1n;
-  const vmGraph = layerGraph(ka, MemoryLayer.VerifiableMemory);
-  const txHash = '0x' + '11'.repeat(32);
   // The lifecycle rows a publish replaces, as buildNamedKaVmLifecycleMutation in the agent package writes
   // them. Written out here, because loading agent source would tie the UI's CI lane to that package.
   const lifecycle = { subject: assertionLifecycleUri(contextGraphId, agentAddress, assertionName, subGraphName), graph: contextGraphMetaUri(contextGraphId) };
   for (const [property, object] of [
     ['memoryLayer', `"${MemoryLayer.VerifiableMemory}"`], ['state', '"published"'],
-    ['publishedUal', `"${ualOf(ka)}"`], ['assertionGraph', vmGraph],
+    ['publishedUal', `"${ualOf(ka)}"`], ['assertionGraph', layerGraph(ka, MemoryLayer.VerifiableMemory)],
+    ['vmCurrentAssertion', `"${'01'.repeat(32)}"`],
   ]) {
     const predicate = `http://dkg.io/ontology/${property}`;
     await store.deleteByPattern({ ...lifecycle, predicate });
     await store.insert([{ ...lifecycle, predicate, object }]);
   }
-  await store.insert(generateGraphKnowledgeAssetMetadata({
-    contextGraphId, ual: ualOf(ka), merkleRoot: new Uint8Array(32).fill(1), publisherPeerId: 'peer', accessPolicy: 'public', allowedPeers: [],
-    timestamp: new Date(PUBLISHED), assertionVersion: 1, authorAddress: agentAddress, subGraphName, publicTripleCount: 2, privateTripleCount: 0, assertionGraph: vmGraph,
-  } as any, {
-    status: 'confirmed',
-    confirmation: { kind: 'transaction', provenance: { txHash, blockNumber: 42, blockTimestamp: 0, publisherAddress: OTHER, batchId: number, chainId: 'hardhat:31337' } },
-  }));
   await store.insert(buildAssertionPublishReceiptQuads({
     assertionUri: contextGraphAssertionUri(contextGraphId, agentAddress, assertionName, subGraphName),
-    metaGraph: contextGraphMetaUri(contextGraphId), txHash, blockNumber: 42n,
+    metaGraph: contextGraphMetaUri(contextGraphId), txHash: TX, blockNumber: 42n,
   }));
   await store.dropGraph(layerGraph(ka, MemoryLayer.SharedWorkingMemory));
-  await store.insert(content(vmGraph, entity));
+  await storeConfirmed(ka, 1, entity);
 }
-/** Reopening for an edit clears the lifecycle's rows and events, then creates a new draft. */
+/** Reopening for an edit clears the lifecycle's events and rows, except what it says about the
+ *  published version, then creates a new draft. */
 async function reopen(ka: Ka = {}, at = REOPENED) {
   const { contextGraphId, agentAddress, assertionName, subGraphName } = coordinates(ka);
   const life = assertionLifecycleUri(contextGraphId, agentAddress, assertionName, subGraphName);
-  await store.update(`DELETE { GRAPH ?g { ?s ?p ?o } } WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?s), "${life}")) }`);
+  await store.update(`DELETE { GRAPH ?g { ?s ?p ?o } } WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?s), "${life}") && ?p != <http://dkg.io/ontology/vmCurrentAssertion>) }`);
   await create(ka, at);
 }
 
@@ -266,6 +286,45 @@ describe('ProvenanceTrail', () => {
     expect(await trail(entityIn('verified'))).toEqual(published);
   });
 
+  it('does not date a newer version from another node by the events of the one made here', async () => {
+    const [published, promoted, created] = [PUBLISHED_STEP, bare(PROMOTED_STEP.title), bare(CREATED_STEP.title)];
+    await create();
+    await promote();
+    // Neither changes the lifecycle record here: it still names the first version, and so do its events.
+    await storeShare({}, 'share-elsewhere', ENTITY);
+    expect(await trail(entityIn('shared'))).toEqual([promoted, created]);
+    await publish();
+    expect(await trail(entityIn('verified'))).toEqual([published, PROMOTED_STEP, CREATED_STEP]);
+    await storeShare({}, 'share-elsewhere', 'urn:note:added');
+    expect(await trail(entityIn('shared', { uri: 'urn:note:added' }))).toEqual([promoted, created]);
+    expect(await trail(entityIn('verified'))).toEqual([published, PROMOTED_STEP, CREATED_STEP]);
+    await storeConfirmed({}, 2, ENTITY);
+    expect(await trail(entityIn('verified'))).toEqual([published, promoted, created]);
+  });
+
+  it.each([
+    ['shared', 'shareOperationId', [PROMOTED_STEP, CREATED_STEP]],
+    ['verified', 'vmCurrentAssertion', [PUBLISHED_STEP, PROMOTED_STEP, CREATED_STEP]],
+  ] as const)('dates a %s asset only by a record that names its version', async (trust, property, dated) => {
+    await create();
+    await promote();
+    if (trust === 'verified') await publish();
+    expect(await trail(entityIn(trust))).toEqual(dated);
+    await store.deleteByPattern({ subject: assertionLifecycleUri(CG, KEEPER, 'note'), predicate: `http://dkg.io/ontology/${property}` });
+    expect(await trail(entityIn(trust))).toEqual(dated.map(step => bare(step.title)));
+  });
+
+  it('reads the records of an asset in a sub-graph in every layer', async () => {
+    const ka = { sub: 'research' };
+    await store.insert(generateSubGraphRegistration({ contextGraphId: CG, subGraphName: 'research', createdBy: KEEPER, timestamp: new Date(CREATED) }));
+    await create(ka);
+    expect(await trail(entityIn('working'))).toEqual([CREATED_STEP]);
+    await promote(ka);
+    expect(await trail(entityIn('shared'))).toEqual([PROMOTED_STEP, CREATED_STEP]);
+    await publish(ka);
+    expect(await trail(entityIn('verified'))).toEqual([PUBLISHED_STEP, PROMOTED_STEP, CREATED_STEP]);
+  });
+
   it('reads the asset the entity is in, not its namesakes', async () => {
     await store.insert(generateSubGraphRegistration({ contextGraphId: CG, subGraphName: 'research', createdBy: KEEPER, timestamp: new Date(CREATED) }));
     await create({ sub: 'research', number: 2n });
@@ -291,12 +350,13 @@ describe('ProvenanceTrail', () => {
     expect(await trail(entityIn('working'))).toEqual([bare(CREATED_STEP.title)]);
   });
 
-  it('reads one asset whose content is split over named graphs', async () => {
-    await create();
+  it.each([CG, 'team/_named_graph/private'])('reads an asset of context graph %s whose content is in named graphs', async cg => {
+    await create({ cg }, CREATED, 'urn:note:unnamed');
     for (const name of ['urn:graph:a', 'urn:graph:b']) {
-      await store.insert(content(assertionScopedGraphUri(layerGraph({}, MemoryLayer.WorkingMemory), name)));
+      await store.insert(content(assertionScopedGraphUri(layerGraph({ cg }, MemoryLayer.WorkingMemory), name)));
     }
-    expect(await trail(entityIn('working'))).toEqual([CREATED_STEP]);
+    expect(await trail(entityIn('working'), cg)).toEqual([CREATED_STEP]);
+    expect(await trail(entityIn('working', { uri: 'urn:note:unnamed' }), cg)).toEqual([CREATED_STEP]);
   });
 
   it('reads a context graph whose id contains a slash, and a mixed-case author', async () => {
