@@ -66,6 +66,8 @@ the writer, but do not encrypt GossipSub payload bytes.
 
 **Prerequisites:** Node.js 22.24.0+, 24.24.0+ or 26.15.0+, npm 10+. DKG starts on Node.js 22.13+ (or 23.4+), but older releases miss the [2026-12-09 Node.js security fixes](https://nodejs.org/en/blog/vulnerability/december-2026-security-releases), and `dkg start` and `dkg doctor` warn about them. macOS, Linux, and Windows (PowerShell 5.1+ or WSL2) all supported.
 
+**If your shell says `command not found: dkg` after the install**, npm's folder for global commands isn't on your `PATH`. Open a new terminal, or add the folder with `export PATH="$(npm prefix -g)/bin:$PATH"` (put the line into `~/.zshrc` or `~/.bashrc` to keep it). On Windows, add the folder that `npm prefix -g` prints.
+
 ### Hermes adapter
 
 Two commands:
