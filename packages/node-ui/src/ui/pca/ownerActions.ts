@@ -4,6 +4,7 @@ import {
   fetchWalletsBalances,
   pcaAddAgent,
   pcaRemoveAgent,
+  pcaSetPrimaryNode,
   pcaTopUp,
   pcaSettle,
 } from '../api.js';
@@ -26,6 +27,7 @@ export interface OwnerActionSubmitter {
   create: typeof createPca;
   registerAgent: typeof pcaAddAgent;
   deregisterAgent: typeof pcaRemoveAgent;
+  setPrimaryNode: typeof pcaSetPrimaryNode;
   topUp: typeof pcaTopUp;
   settle: typeof pcaSettle;
 }
@@ -38,6 +40,7 @@ export const daemonOwnerActionSubmitter: OwnerActionSubmitter = {
   create: createPca,
   registerAgent: pcaAddAgent,
   deregisterAgent: pcaRemoveAgent,
+  setPrimaryNode: pcaSetPrimaryNode,
   topUp: pcaTopUp,
   settle: pcaSettle,
 };
@@ -69,6 +72,7 @@ function unavailableSubmitter(message: string, cause?: unknown): OwnerActionSubm
     create: fail,
     registerAgent: fail,
     deregisterAgent: fail,
+    setPrimaryNode: fail,
     topUp: fail,
     settle: daemonOwnerActionSubmitter.settle,
   };
@@ -83,6 +87,7 @@ export const readOnlyOwnerActionSubmitter: OwnerActionSubmitter = {
   create: readOnlyWrite,
   registerAgent: readOnlyWrite,
   deregisterAgent: readOnlyWrite,
+  setPrimaryNode: readOnlyWrite,
   topUp: readOnlyWrite,
   settle: daemonOwnerActionSubmitter.settle,
 };
@@ -273,6 +278,9 @@ function resolvingOwnerActionSubmitter(args: ResolvingOwnerActionSubmitterArgs =
     async deregisterAgent(accountId, address) {
       return (await resolveOwnerActionSubmitterForAccount(accountId, { onProgress: args.onWalletProgress })).deregisterAgent(accountId, address);
     },
+    async setPrimaryNode(accountId, node) {
+      return (await resolveOwnerActionSubmitterForAccount(accountId, { onProgress: args.onWalletProgress })).setPrimaryNode(accountId, node);
+    },
     async topUp(accountId, tokens) {
       return (await resolveOwnerActionSubmitterForAccount(accountId, { onProgress: args.onWalletProgress })).topUp(accountId, tokens);
     },
@@ -304,6 +312,7 @@ function pinnedOwnerActionSubmitter(
     create: resolvingCreate({ onWalletProgress }),
     registerAgent: resolved.registerAgent,
     deregisterAgent: resolved.deregisterAgent,
+    setPrimaryNode: resolved.setPrimaryNode,
     topUp: resolved.topUp,
     settle: daemonOwnerActionSubmitter.settle,
   };

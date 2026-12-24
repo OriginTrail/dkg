@@ -177,9 +177,13 @@ describe('DKGAgent V10 PCA facade', () => {
     const base = (await agent.getPublishingConvictionAccountInfo(created!.accountId))!;
     expect(base.primaryNode).toBeUndefined();
     expect(base.remainingAllowance).toBeUndefined();
-    // Extended delegation surfaces them (mock stubs).
+    // Extended reads follow the chosen node, including a later owner change.
     const ext = (await agent.getPublishingConvictionAccountInfo(created!.accountId, { extended: true }))!;
-    expect(ext.primaryNode).toBe(0n);
+    expect(ext.primaryNode).toBe(42n);
+    const updated = await agent.setPublishingConvictionPrimaryNode(created!.accountId, 43n);
+    expect(updated?.success).toBe(true);
+    const next = await agent.getPublishingConvictionAccountInfo(created!.accountId, { extended: true });
+    expect(next?.primaryNode).toBe(43n);
     expect(typeof ext.currentEpoch).toBe('number');
     expect(ext.remainingAllowance).toBe(ext.baseEpochAllowance + ext.topUpBuffer);
   });

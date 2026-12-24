@@ -51,7 +51,7 @@ describe('MockChainAdapter — V10 conviction account create/read', () => {
     expect(base.lastPrimaryNodeChangeEpoch).toBeUndefined();
 
     const ext = (await mock.getPublishingConvictionAccountInfo(accountId, { extended: true }))!;
-    expect(ext.primaryNode).toBe(0n); // mock doesn't model RFC-51 per-node allocation
+    expect(ext.primaryNode).toBe(0n); // legacy creation without a primary node
     expect(ext.lastPrimaryNodeChangeEpoch).toBe(0);
     expect(typeof ext.currentEpoch).toBe('number');
     expect(ext.remainingAllowance).toBe(ext.baseEpochAllowance + ext.topUpBuffer);
@@ -446,4 +446,15 @@ describe('MockChainAdapter — V10 conviction agent-cap parity', () => {
     expect((await mock.getPublishingConvictionAccountInfo(b))!.agentCount).toBe(1);
     expect(await mock.getConvictionAgentAccountId(agentAt(CAP + 1))).toBe(b);
   });
+});
+
+it('returns the changed node consistently through direct and extended reads', async () => {
+  const mock = new MockChainAdapter('mock:31337', SIGNER);
+  const { accountId } = await mock.createPublishingConvictionAccount(COMMITTED, 3n);
+  await expect(mock.setPublishingConvictionPrimaryNode(accountId, 0n)).rejects.toThrow('ZeroPrimaryNode');
+  await expect(mock.setPublishingConvictionPrimaryNode(accountId, 3n)).rejects.toThrow('PrimaryNodeUnchanged');
+  const node = (1n << 72n) - 1n;
+  await mock.setPublishingConvictionPrimaryNode(accountId, node);
+  expect(await mock.getConvictionPrimaryNode(accountId)).toBe(node);
+  expect((await mock.getPublishingConvictionAccountInfo(accountId, { extended: true }))?.primaryNode).toBe(node);
 });
