@@ -156,22 +156,27 @@ def test_get_http_rejection_is_not_returned_as_a_success_body(client, daemon):
 
 @pytest.fixture(params=["read", "read with a query", "file import", "write"])
 def refused_request(request, client, tmp_path):
-    """One request of each kind that decodes the node's refusal."""
+    """One request of each kind that decodes the node's refusal, and the fields its HTTP status adds.
+
+    A write has none: its body can carry a ``status`` of its own.
+    """
     source = tmp_path / "notes.md"
     source.write_text("# Notes", encoding="utf-8")
-    return {
+    send = {
         "read": lambda: client.list_join_requests("team"),
         "read with a query": lambda: client.assertion_history("notes", "team", agent_address="0xabc"),
         "file import": lambda: client.import_assertion_file("notes", "team", str(source)),
         "write": lambda: client.write_assertion("notes", "team", []),
     }[request.param]
+    return send, (lambda number: {} if request.param == "write" else {"status": number})
 
 
 def test_every_request_reports_the_nodes_own_refusal(refused_request, daemon):
+    send, http = refused_request
     daemon.reply({"error": "Only the curator can do this; sent Bearer fixture-token", "code": "NOT_CURATOR",
                   "message": "Refused", "hint": "Ask the curator, not fixture-token"}, status=403)
-    assert refused_request() == {
-        "success": False, "error": "Only the curator can do this; sent Bearer [REDACTED]", "code": "NOT_CURATOR",
+    assert send() == {
+        **http(403), "success": False, "error": "Only the curator can do this; sent Bearer [REDACTED]", "code": "NOT_CURATOR",
         "message": "Refused", "hint": "Ask the curator, not [REDACTED]"}
     assert len(daemon.requests) == 1
 
@@ -183,8 +188,9 @@ def test_every_request_reports_the_nodes_own_refusal(refused_request, daemon):
     ({"error": "Starting"}, "Wed, 21 Oct 2026 07:28:00 GMT", {}),
 ])
 def test_every_request_passes_on_the_nodes_retry_hint(refused_request, daemon, body, header, hint):
+    send, http = refused_request
     daemon.reply(body, status=503, headers={"Retry-After": header})
-    assert refused_request() == {"success": False, "error": body["error"], **hint}
+    assert send() == {**http(503), "success": False, "error": body["error"], **hint}
 
 
 @pytest.mark.parametrize("body,content_type,code", [
@@ -192,14 +198,22 @@ def test_every_request_passes_on_the_nodes_retry_hint(refused_request, daemon, b
     ({"code": "CONTEXT_GRAPH_NOT_FOUND"}, "application/json", {"code": "CONTEXT_GRAPH_NOT_FOUND"}),
 ])
 def test_a_refusal_without_a_reason_names_the_http_status_and_no_url(refused_request, daemon, body, content_type, code):
+    send, http = refused_request
     daemon.reply(body, status=404, content_type=content_type)
-    assert refused_request() == {"success": False, "error": "404 Client Error: Not Found", **code}
+    assert send() == {**http(404), "success": False, "error": "404 Client Error: Not Found", **code}
+
+
+@pytest.mark.parametrize("refused_request", ["read", "file import"], indirect=True)
+def test_a_proxys_page_does_not_become_the_error(refused_request, daemon):
+    send, _http = refused_request
+    daemon.reply("<html>" + "<p>Bad gateway</p>" * 500 + "</html>", status=502, content_type="text/html")
+    assert send() == {"success": False, "status": 502, "error": "502 Server Error: Bad Gateway"}
 
 
 def test_a_refused_read_never_passes_for_data(client, daemon):
     refusal = {"error": "Still starting", "peerId": "should-not-be-used", "agentAddress": "0xabc", "multiaddrs": None}
     daemon.reply(refusal, status=503)
-    assert client.status() == {"success": False, "error": "Still starting"}
+    assert client.status() == {"success": False, "status": 503, "error": "Still starting"}
     daemon.reply(refusal, status=503)
     daemon.reply(refusal, status=503)
     assert client._resolve_agent_address() is None
@@ -212,18 +226,35 @@ def test_a_file_the_node_could_not_extract_reports_the_extraction_error(client, 
                   "error": "A literal is larger than the limit", "code": "LITERAL_TOO_LARGE", "limitBytes": 10}
     daemon.reply({"assertionUri": "urn:notes", "fileHash": "abc", "extraction": extraction}, status=400)
     assert client.import_assertion_file("notes", "team", str(source)) == {
-        "success": False, "error": "A literal is larger than the limit", "code": "LITERAL_TOO_LARGE",
+        "success": False, "status": 400, "error": "A literal is larger than the limit", "code": "LITERAL_TOO_LARGE",
         "assertionUri": "urn:notes", "fileHash": "abc", "extraction": extraction}
 
 
-def test_a_request_that_never_reached_the_node_leaves_its_query_out(client):
+@pytest.fixture
+def dead_url():
     with socket.socket() as closed:
         closed.bind(("127.0.0.1", 0))
-        client.base_url = f"http://127.0.0.1:{closed.getsockname()[1]}"
+        return f"http://127.0.0.1:{closed.getsockname()[1]}"
+
+
+def test_a_request_that_never_reached_the_node_leaves_its_query_out(client, dead_url):
+    client.base_url = dead_url
     result = client.assertion_history("notes", "private-team", agent_address="0xabc")
-    assert result["success"] is False
+    assert result["success"] is False and "status" not in result
     assert "/api/knowledge-assets/notes" in result["error"]
     assert "private-team" not in result["error"] and "0xabc" not in result["error"]
+
+
+def test_a_redirect_leaves_the_query_out(client, daemon, dead_url):
+    page = '<a href="/api/knowledge-assets/notes?contextGraphId=private-team">Found</a>'
+    daemon.reply(page, status=302, content_type="text/html", headers={"Location": f"{dead_url}/login?next=private-team"})
+    dead_end = client.assertion_history("notes", "private-team")
+    assert "/login" in dead_end["error"] and "private-team" not in dead_end["error"]
+    client._get_session().max_redirects = 1
+    for _ in range(2):
+        daemon.reply(page, status=302, content_type="text/html", headers={"Location": "/api/x?next=private-team"})
+    assert client.assertion_history("notes", "private-team") == {
+        "success": False, "status": 302, "error": "Exceeded 1 redirects."}
 
 
 @pytest.mark.parametrize("extension,mime", [("md", "text/markdown"), ("ttl", "text/turtle"),

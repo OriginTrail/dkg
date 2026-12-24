@@ -175,26 +175,32 @@ def _redact(value: Any, token: Optional[str]) -> Any:
     return value
 
 
-def _request_failure(exc: Exception, token: Optional[str]) -> Dict[str, Any]:
+def _request_failure(exc: Exception, token: Optional[str], post: bool = False) -> Dict[str, Any]:
     """The result of a request that raised: the node's refusal, or why no answer came.
 
     A refusal keeps the node's JSON body (its ``code``, ``retryable``, ``hint``, …)
     with ``success: False``, its reason as ``error`` and the ``Retry-After`` header as
     ``retryAfterSeconds``. A refusal without a reason gets the HTTP status line. The
     query of the request's URL stays out of the text ``requests`` writes.
+
+    ``status`` is the HTTP status, so it is there only when something answered. The
+    result of ``_post`` (``post``) has none, and keeps a body that isn't a JSON object
+    as its ``error``; elsewhere such a body, a proxy's page say, is left out.
     """
     response = getattr(exc, "response", None)
     if response is None:
-        text = re.sub(r"(/api/[^\s?'\"]*)\?[^\s'\"]*", r"\1", str(exc))
+        text = re.sub(r"(/[^\s?'\"]*)\?[^\s'\"]*", r"\1", str(exc))
         return {"success": False, "error": redact_text(text, token)}
     try:
         body = response.json()
     except Exception:
         body = None
     if not isinstance(body, dict):
-        body = {"error": getattr(response, "text", "")}
+        body = {"error": getattr(response, "text", "")} if post else {}
     failure = _redact(body, token)
     failure["success"] = False
+    if not post:
+        failure["status"] = getattr(response, "status_code", None)
     status_line = str(exc).split(" for url: ")[0]
     failure["error"] = redact_text(str(failure.get("error") or failure.get("message") or status_line), token)
     retry_after = str(getattr(response, "headers", {}).get("Retry-After", ""))
@@ -206,7 +212,7 @@ def _request_failure(exc: Exception, token: Optional[str]) -> Dict[str, Any]:
 # What a refused read keeps. Its callers look for data in the result (peerId,
 # multiaddrs, quads, contextGraphs) without asking first whether the read succeeded.
 _READ_REFUSAL_FIELDS = (
-    "success", "error", "message", "code", "reason", "hint", "outcome", "retryable", "retryAfterSeconds",
+    "success", "status", "error", "message", "code", "reason", "hint", "outcome", "retryable", "retryAfterSeconds",
 )
 
 
@@ -400,7 +406,7 @@ class DKGClient:
         except Exception as e:
             if long_mutation and _is_read_timeout(e):
                 return _outcome_unknown(path, self.long_mutation_timeout)
-            return _request_failure(e, self._token)
+            return _request_failure(e, self._token, post=True)
 
     # -- Health ----------------------------------------------------------------
 

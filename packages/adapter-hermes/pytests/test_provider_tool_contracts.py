@@ -129,39 +129,28 @@ def test_status_is_offline_when_the_node_stops_during_the_session(provider_facto
     assert json.loads(provider.handle_tool_call("dkg_status", {})) == connected
 
 
-def test_status_connects_a_session_that_started_before_the_node(provider_factory):
+@pytest.mark.parametrize("number", [401, 403, 429, 500, 503])
+def test_status_tells_a_node_that_refuses_from_one_that_does_not_answer(provider_factory, number):
+    provider = provider_factory()
+    refusal = {"success": False, "status": number, "error": "Not now"}
+    provider_factory.get.return_value = refusal
+    result = json.loads(provider.handle_tool_call("dkg_status", {}))
+    assert result["status"] == "refused" and result["node"] == refusal
+
+
+def test_status_says_to_restart_when_the_node_came_up_after_the_session(provider_factory):
     provider_factory.health.return_value = False
     provider = provider_factory()
-    assert json.loads(provider.handle_tool_call("dkg_status", {}))["status"] == "offline"
+    offline = json.loads(provider.handle_tool_call("dkg_status", {}))
+    assert offline["status"] == "offline" and "next_step" not in offline
+
+    provider_factory.health.return_value = True
+    answering = json.loads(provider.handle_tool_call("dkg_status", {}))
+    assert "Restart Hermes" in answering.pop("next_step")
+    assert answering == offline
+    # The session itself stays offline, and nothing is sent.
+    provider_factory.post.assert_not_called()
     assert "offline" in json.loads(provider.handle_tool_call("dkg_wallet_balances", {}))["error"]
-    provider_factory.post.assert_not_called()
-    provider_factory.get.assert_not_called()
-
-    provider_factory.health.return_value = True
-    connected = json.loads(provider.handle_tool_call("dkg_status", {}))
-    assert connected["status"] == "connected" and connected["node"] == {"peerId": "peer-local"}
-    assert connected["assertion_id"] == "memory"  # the memory is opened, as at a start
-    assert json.loads(provider.handle_tool_call("dkg_wallet_balances", {})) == {"peerId": "peer-local"}
-    provider_factory.post.reset_mock()
-    provider.handle_tool_call("dkg_status", {})
-    provider_factory.post.assert_not_called()  # opened only once
-
-
-def test_connecting_late_sends_the_queue_and_imports_the_local_files(provider_factory):
-    memories = provider_factory.home / "memories"
-    memories.mkdir()
-    (memories / "USER.md").write_text("likes tea")
-    provider_factory.health.return_value = False
-    provider = provider_factory(hermes_home=str(provider_factory.home))
-    provider.sync_turn("question", "answer")
-    assert json.loads(provider.handle_tool_call("dkg_status", {}))["queued_writes"] == 1
-    provider_factory.post.assert_not_called()
-
-    provider_factory.health.return_value = True
-    provider.handle_tool_call("dkg_status", {})
-    assert [call.args[0] for call in provider_factory.post.call_args_list] == [
-        "/api/knowledge-assets", "/api/hermes-channel/persist-turn", "/api/knowledge-assets/memory/wm/write"]
-    assert provider._cache["queued_writes"] == []
 
 
 @pytest.mark.parametrize("quads", [None, "invalid", [42], [{"subject": "urn:s"}], []])
