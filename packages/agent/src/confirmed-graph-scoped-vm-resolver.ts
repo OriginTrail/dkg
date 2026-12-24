@@ -24,24 +24,11 @@ export interface ConfirmedGraphScopedVmResolutionInput {
  * older version after an on-chain update).
  */
 export type ConfirmedGraphScopedVmInvalidReason =
-  | ConfirmedGraphScopedVmMismatchReason
+  | 'metadata'
+  | 'identity'
+  | 'not-current'
   | 'content-count'
   | 'content-merkle';
-
-/** The reasons that the metadata alone can give. */
-export type ConfirmedGraphScopedVmMismatchReason = 'metadata' | 'identity' | 'not-current';
-
-/** Confirmed metadata that names the KA, version and root asked for. It says nothing about the stored content. */
-export interface MatchedConfirmedGraphScopedVm {
-  status: 'matched';
-  envelope: ConfirmedGraphKnowledgeAssetMetadataEnvelope;
-  scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
-}
-
-export type ConfirmedGraphScopedVmMatch =
-  | { status: 'absent' }
-  | { status: 'invalid'; reason: ConfirmedGraphScopedVmMismatchReason }
-  | MatchedConfirmedGraphScopedVm;
 
 export type ConfirmedGraphScopedVmResolution =
   | { status: 'absent' }
@@ -89,24 +76,7 @@ async function resolveConfirmedGraphScopedVmAgainst(
   input: Omit<ConfirmedGraphScopedVmResolutionInput, 'merkleRoot'>,
   chainMerkleRoot: Uint8Array | undefined,
 ): Promise<ConfirmedGraphScopedVmResolution> {
-  const match = await matchConfirmedGraphScopedVm(
-    store, input, chainMerkleRoot, readConfirmedGraphKnowledgeAssetMetadataEnvelope,
-  );
-  return match.status === 'matched' ? verifyMatchedConfirmedGraphScopedVm(store, match) : match;
-}
-
-/**
- * The first step of that recognition: whether the metadata names the copy asked
- * for. It reads no content. The caller chooses the reader, and with it which
- * metadata counts as confirmed.
- */
-export async function matchConfirmedGraphScopedVm(
-  store: TripleStore,
-  input: Omit<ConfirmedGraphScopedVmResolutionInput, 'merkleRoot'>,
-  chainMerkleRoot: Uint8Array | undefined,
-  readMetadata: typeof readConfirmedGraphKnowledgeAssetMetadataEnvelope,
-): Promise<ConfirmedGraphScopedVmMatch> {
-  const stored = await readMetadata(store, {
+  const stored = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, {
     contextGraphId: input.contextGraphId,
     ual: input.ual,
   });
@@ -138,21 +108,14 @@ export async function matchConfirmedGraphScopedVm(
   ) {
     return { status: 'invalid', reason: 'not-current' };
   }
-  return { status: 'matched', envelope, scope };
-}
 
-/** The second step: whether the stored content is what the matched metadata commits to. */
-export async function verifyMatchedConfirmedGraphScopedVm(
-  store: TripleStore,
-  { envelope, scope }: MatchedConfirmedGraphScopedVm,
-): Promise<ConfirmedGraphScopedVmResolution> {
   const content = await verifyExactGraphContent(store, {
     graphUri: envelope.assertionGraph,
     publicTripleCount: envelope.publicTripleCount,
     ...(envelope.privateMerkleRoot
       ? { privateMerkleRoot: envelope.privateMerkleRoot }
       : {}),
-    expectedMerkleRoot: envelope.merkleRoot,
+    expectedMerkleRoot: chainMerkleRoot ?? envelope.merkleRoot,
     source: 'agent.finalization.resolveConfirmedGraphScopedVm',
   });
   if (content.status === 'count-mismatch') {

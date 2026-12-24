@@ -5,11 +5,11 @@ import { parseConfirmedGraphKnowledgeAssetMetadataEnvelope, parseGraphKnowledgeA
   type ConfirmedGraphKnowledgeAssetMetadataRead, type GraphKnowledgeAssetMetadataRead,
 } from './graph-metadata-envelope.js';
 
-export async function readGraphKnowledgeAssetMetadataRows(
+async function readGraphKnowledgeAssetMetadataRows(
   store: TripleStore,
   contextGraphId: string,
   ual: string,
-): Promise<ReadonlyArray<Pick<Quad, 'predicate' | 'object' | 'graph'>>> {
+): Promise<ReadonlyArray<Pick<Quad, 'predicate' | 'object'>>> {
   const metaGraph = `did:dkg:context-graph:${contextGraphId}/_meta`;
   assertSafeGraphIriForSparql(metaGraph);
   assertSafeGraphIriForSparql(ual);
@@ -29,7 +29,6 @@ export async function readGraphKnowledgeAssetMetadataRows(
   return result.bindings.map((row) => ({
     predicate: row['predicate']!,
     object: row['object']!,
-    graph: metaGraph,
   }));
 }
 

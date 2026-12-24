@@ -48,7 +48,6 @@ export {
 } from './public-finalized-materialization-authority.js';
 export {
   resolveKnowledgeAssetVersionCurrency,
-  type KnowledgeAssetVersionBlockFloor,
   type KnowledgeAssetVersionCurrency,
   type KnowledgeAssetVersionCurrencyRequest,
 } from './knowledge-asset-version-currency.js';

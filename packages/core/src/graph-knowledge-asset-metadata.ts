@@ -51,9 +51,6 @@ const METADATA_PREDICATES = {
   allowedPeer: `${DKG}allowedPeer`,
 } as const;
 
-/** What the metadata lookup below selects, for a caller that parses rows it already holds. */
-export const GRAPH_KNOWLEDGE_ASSET_METADATA_PREDICATES: ReadonlySet<string> = new Set(Object.values(METADATA_PREDICATES));
-
 type MetadataField = keyof typeof METADATA_PREDICATES;
 type ParsedField = MetadataField | 'g';
 

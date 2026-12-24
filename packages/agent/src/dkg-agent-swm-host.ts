@@ -4138,7 +4138,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           kaId: item.kaId,
           batchId: item.batchId,
           versionBlock: item.versionBlock,
-          blockFloor: { kind: 'finalized-observation', blockNumber: item.versionSnapshot.blockNumber },
+          minFinalizedBlock: item.versionSnapshot.blockNumber,
           authorAddress: item.authorAddress,
           // The public-authority consumer validates this lease after its last
           // store/CG-gate await; stale evidence falls back to live reads.
@@ -7262,7 +7262,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // V10 context-graph inventory stores one packed KA per batch.
       batchId: kaId,
       versionBlock,
-      ...(headBlock ? { blockFloor: { kind: 'observed-head' as const, blockNumber: headBlock } } : {}),
+      ...(finalizedSlotBlock === undefined ? {} : { minFinalizedBlock: finalizedSlotBlock }),
       ...(ledgerSubGraphName ? { subGraphName: ledgerSubGraphName } : {}),
     };
 

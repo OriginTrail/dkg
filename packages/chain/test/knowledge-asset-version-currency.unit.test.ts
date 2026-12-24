@@ -4,7 +4,6 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ChainAdapter, KnowledgeAssetVersionSnapshot } from '../src/chain-adapter.js';
 import {
   resolveKnowledgeAssetVersionCurrency,
-  type KnowledgeAssetVersionBlockFloor,
   type KnowledgeAssetVersionCurrencyRequest,
 } from '../src/knowledge-asset-version-currency.js';
 
@@ -12,25 +11,22 @@ const KA_ID = 7n;
 const ROOT = new Uint8Array(32).fill(0xab);
 const OTHER_ROOT = `0x${'5a'.repeat(32)}`;
 const PUBLISHER = '0xAbCdEf0123456789aBcDeF0123456789abCDef01';
-const HEAD = 500;
-const observedHead: KnowledgeAssetVersionBlockFloor = { kind: 'observed-head', blockNumber: HEAD };
-const finalizedObservation: KnowledgeAssetVersionBlockFloor = { kind: 'finalized-observation', blockNumber: HEAD };
+const BLOCK = 500;
 
-/** Version 1 with ROOT at the head. The separate count agrees, as a lagging endpoint would. */
-function chainWithView(view: Partial<KnowledgeAssetVersionSnapshot> = {}, confirmations: number | null = 1) {
+/** Version 1 with ROOT at BLOCK. The separate count agrees, as a lagging endpoint would. */
+function chainWithView(view: Partial<KnowledgeAssetVersionSnapshot> = {}) {
   return {
     getMerkleRootCount: vi.fn(async () => 1n),
-    getFinalityConfirmations: confirmations === null ? undefined : () => confirmations,
     readKnowledgeAssetVersionSnapshot: vi.fn<NonNullable<ChainAdapter['readKnowledgeAssetVersionSnapshot']>>(async () => ({
       latestRoot: ethers.hexlify(ROOT), rootCount: 1n, latestAuthor: ethers.ZeroAddress,
-      latestPublisher: PUBLISHER, blockNumber: HEAD, ...view,
+      latestPublisher: PUBLISHER, blockNumber: BLOCK, ...view,
     })),
   };
 }
 
 const ask = (chain: Partial<ChainAdapter> | undefined, request: Partial<KnowledgeAssetVersionCurrencyRequest> = {}) => (
   resolveKnowledgeAssetVersionCurrency(chain as ChainAdapter | undefined, {
-    kaId: KA_ID, assertionVersion: 1n, merkleRoot: ROOT, publisherAddress: PUBLISHER, blockFloor: observedHead, ...request,
+    kaId: KA_ID, assertionVersion: 1n, merkleRoot: ROOT, publisherAddress: PUBLISHER, minFinalizedBlock: BLOCK, ...request,
   })
 );
 
@@ -70,34 +66,19 @@ describe('resolveKnowledgeAssetVersionCurrency', () => {
     await expect(ask(undefined)).resolves.toBe('unknown');
   });
 
-  it.each<[string, KnowledgeAssetVersionBlockFloor, number, number]>([
-    ['an observed head at one confirmation', observedHead, 1, HEAD],
-    ['an observed head less its other confirmations', observedHead, 3, HEAD - 2],
-    ['a finalized observation at one confirmation', finalizedObservation, 1, HEAD],
-    ['a finalized observation at any depth', finalizedObservation, 3, HEAD],
-  ])('needs a view that reaches %s', async (_name, blockFloor, confirmations, oldest) => {
-    const at = (blockNumber: number, view: Partial<KnowledgeAssetVersionSnapshot> = {}) => (
-      ask(chainWithView({ ...view, blockNumber }, confirmations), { blockFloor })
-    );
-    await expect(at(oldest)).resolves.toBe('current');
-    await expect(at(oldest + 1)).resolves.toBe('current');
-    await expect(at(oldest - 1)).resolves.toBe('unknown');
+  it('needs a view at the caller\'s oldest block or later', async () => {
+    await expect(ask(chainWithView({ blockNumber: BLOCK + 1 }))).resolves.toBe('current');
+    await expect(ask(chainWithView({ blockNumber: BLOCK - 1 }))).resolves.toBe('unknown');
     // An old view cannot tell what the chain is not at, either.
-    await expect(at(oldest - 1, { rootCount: 2n })).resolves.toBe('unknown');
+    await expect(ask(chainWithView({ blockNumber: BLOCK - 1, rootCount: 2n }))).resolves.toBe('unknown');
   });
 
-  it('is unknown, without a read, when the floor cannot be placed', async () => {
+  it('is unknown, without a read, when the caller cannot tell how old the view may be', async () => {
     const chain = chainWithView();
-    await expect(ask(chain, { blockFloor: undefined })).resolves.toBe('unknown');
-    const silent = chainWithView({}, null);
-    await expect(ask(silent)).resolves.toBe('unknown');
-    const shallow = chainWithView({}, 3);
-    await expect(ask(shallow, { blockFloor: { kind: 'observed-head', blockNumber: 1 } })).resolves.toBe('unknown');
-    for (const { readKnowledgeAssetVersionSnapshot } of [chain, silent, shallow]) {
-      expect(readKnowledgeAssetVersionSnapshot).not.toHaveBeenCalled();
-    }
-    // A finalized observation has the depth in it, so none has to be reported.
-    await expect(ask(silent, { blockFloor: finalizedObservation })).resolves.toBe('current');
+    await expect(ask(chain, { minFinalizedBlock: undefined })).resolves.toBe('unknown');
+    expect(chain.readKnowledgeAssetVersionSnapshot).not.toHaveBeenCalled();
+    // The first block is an answer, not a missing one.
+    await expect(ask(chain, { minFinalizedBlock: 0 })).resolves.toBe('current');
   });
 
   it('ends with its caller instead of answering', async () => {

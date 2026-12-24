@@ -22,18 +22,23 @@ import {
   AccessHandler,
   computeFlatKCRootV10,
   computePrivateRootV10,
-  parseStoredGraphKnowledgeAssetMetadataEnvelope,
   readConfirmedGraphKnowledgeAssetMetadataEnvelope,
+  replaceLocallyTrustedKnowledgeAssetControlEnvelope,
   resolveKnowledgeAssetWorkspaceHead,
+  type LocallyTrustedKnowledgeAssetControlEnvelope,
 } from '@origintrail-official/dkg-publisher';
-import type { Quad } from '@origintrail-official/dkg-storage';
+import { LOCAL_TRUSTED_KA_CONTROLS_GRAPH, type Quad } from '@origintrail-official/dkg-storage';
 import { reconcileContextGraph } from '../src/chain-reconciler.js';
+import { resolveConfirmedVmBelowWorkspaceHead } from '../src/confirmed-vm-below-workspace-head.js';
 import { FinalizationHandler } from '../src/finalization-handler.js';
 import { createCursorState } from '../src/reconcile-cursor.js';
+import { parseGraphScopedDescriptor } from '../src/sync/durable-integrity.js';
+import { readHeldGraphScopedAssets } from '../src/sync/requester/stored-graph-assets.js';
 import { readGraphScopedVmManifest } from '../src/sync/responder/exact-graph-reader.js';
 import {
   AUTHOR,
   CG,
+  PACKED_KA_ID,
   PUBLISHER,
   UAL,
   createGraphFinalizationFixture,
@@ -48,15 +53,17 @@ import {
   stageKnowledgeAssetInSharedMemory,
   type StagedKnowledgeAssetSeal,
 } from './_helpers/staged-knowledge-asset.js';
+import { storeKnowledgeAssetThroughSync } from './_helpers/synced-knowledge-asset.js';
 
 type Published = Awaited<ReturnType<GraphFinalizationFixture['stageGraph']>>;
 type VersionView = NonNullable<Awaited<ReturnType<NonNullable<ChainAdapter['readKnowledgeAssetVersionSnapshot']>>>>;
-type AccessPolicy = 'public' | 'ownerOnly' | 'allowList';
+type Controls = LocallyTrustedKnowledgeAssetControlEnvelope;
 
 const META = `did:dkg:context-graph:${CG}/_meta`;
 const DKG = 'http://dkg.io/ontology/';
 const OTHER_ROOT = `0x${'5a'.repeat(32)}`;
 const OTHER_CONTEXT_GRAPH = 'did:dkg:context-graph:elsewhere';
+const ATTRIBUTION = 'http://www.w3.org/ns/prov#wasAttributedTo';
 /** The chain head a reconcile pass starts from. */
 const HEAD = 500;
 
@@ -74,17 +81,32 @@ describe('confirmed VM below a workspace head of another version', () => {
   let makePublicReconcileHandler: GraphFinalizationFixture['makePublicReconcileHandler'];
   let expectGraphScopedMetadata: GraphFinalizationFixture['expectGraphScopedMetadata'];
 
-  beforeEach(() => {
+  beforeEach(async () => {
     ({
       store, graphManager, stageGraph, makePublicReconcileHandler, expectGraphScopedMetadata,
     } = createGraphFinalizationFixture());
+    await declareContextGraph(`did:dkg:context-graph:${CG}`);
   });
+
+  /** Queries and private access look only at the metadata of context graphs this node has declared. */
+  const declareContextGraph = (contextGraph: string) => store.insert([{
+    subject: contextGraph,
+    predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
+    object: 'https://dkg.network/ontology#ContextGraph',
+    graph: `${contextGraph}/_meta`,
+  }]);
 
   /** Every row in the store, so a test can show that nothing was written. */
   async function storeRows(): Promise<string[]> {
     const rows = await store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } }');
     if (rows.type !== 'bindings') throw new Error('expected store rows');
     return rows.bindings.map((row) => JSON.stringify([row['g'], row['s'], row['p'], row['o']])).sort();
+  }
+
+  async function copyMetadata(): Promise<Quad[]> {
+    const rows = await store.query(`SELECT ?p ?o WHERE { GRAPH <${META}> { <${UAL}> ?p ?o } }`);
+    if (rows.type !== 'bindings') throw new Error('expected metadata rows');
+    return rows.bindings.map((row) => ({ subject: UAL, predicate: row['p']!, object: row['o']!, graph: META }));
   }
 
   async function setMetadata(field: string, ...objects: string[]): Promise<void> {
@@ -116,17 +138,38 @@ describe('confirmed VM below a workspace head of another version', () => {
     });
   }
 
-  /** Version 1 confirmed in Verified Memory from its finalization message. */
-  async function publish({ subGraphName, ...access }: {
+  /**
+   * Version 1 confirmed in Verified Memory from its finalization message. The
+   * share before it left the access controls that this node trusts; `trusted`
+   * makes them differ from those of the message, and `null` leaves none.
+   */
+  async function publish({ subGraphName, trusted, ...access }: {
     subGraphName?: string;
-    accessPolicy?: AccessPolicy;
+    accessPolicy?: Controls['accessPolicy'];
     allowedPeers?: string[];
+    trusted?: Partial<Controls> | null;
   } = {}): Promise<Published> {
     const published = await stageGraph(undefined, subGraphName);
+    const { message } = published;
+    if (trusted !== null) {
+      await replaceLocallyTrustedKnowledgeAssetControlEnvelope(
+        store, UAL, { assertionVersion: '1', merkleRoot: message.kcMerkleRoot },
+        { accessPolicy: 'ownerOnly', allowedPeers: [], publisherPeerId: '12D3KooWPublisher', ...access, ...trusted },
+      );
+    }
     await new FinalizationHandler(store, legacyFinalizationChain())
-      .handleFinalizationMessage(encodeFinalizationMessage({ ...published.message, ...access }), CG, '12D3KooWPublisher');
+      .handleFinalizationMessage(encodeFinalizationMessage({ ...message, ...access }), CG, '12D3KooWPublisher');
     return published;
   }
+
+  /** The copy as sync writes it from a peer, over whatever is there. */
+  const replayThroughSync = ({ message }: Published, assertionVersion = '1', triples = PUBLISHED_CONTENT) => (
+    storeKnowledgeAssetThroughSync({
+      store, contextGraphId: CG, scope: createGraphKnowledgeAssetScope(UAL, assertionVersion), triples,
+      subGraphName: message.subGraphName,
+      privateMerkleRoot: message.privateMerkleRoot, privateTripleCount: message.privateTripleCount,
+    })
+  );
 
   async function publishThenStageNewer(options?: Parameters<typeof publish>[0]): Promise<Published> {
     const published = await publish(options);
@@ -146,7 +189,6 @@ describe('confirmed VM below a workspace head of another version', () => {
     whileAsked: () => Promise<unknown> = async () => {},
   ): FinalizationHandler {
     return makePublicReconcileHandler(message, {
-      getFinalityConfirmations: () => 1,
       readKnowledgeAssetVersionSnapshot: async () => {
         await whileAsked();
         return {
@@ -167,8 +209,23 @@ describe('confirmed VM below a workspace head of another version', () => {
     message: FinalizationMessageMsg,
     overrides: Partial<GraphReconcileInput> = {},
   ) => reconcileGraphScoped(handler, message, {
-    versionBlock: HEAD, blockFloor: { kind: 'observed-head', blockNumber: HEAD }, ...overrides,
+    versionBlock: HEAD, minFinalizedBlock: HEAD, ...overrides,
   });
+
+  /** The settlement's own answer, with its reason. */
+  const resolveBelowHead = (
+    message: FinalizationMessageMsg, asked: Partial<GraphReconcileInput>, whileAsked: () => Promise<unknown>,
+  ) => {
+    const readKnowledgeAssetVersionSnapshot = async () => {
+      await whileAsked();
+      return {
+        latestRoot: ethers.hexlify(message.kcMerkleRoot), rootCount: 1n, latestAuthor: AUTHOR, latestPublisher: PUBLISHER, blockNumber: HEAD,
+      };
+    };
+    return resolveConfirmedVmBelowWorkspaceHead(store, { readKnowledgeAssetVersionSnapshot } as unknown as ChainAdapter, {
+      ...graphReconcileInput(message), headAssertionVersion: '2', minFinalizedBlock: HEAD, ...asked,
+    });
+  };
 
   const rootOf = (content: Quad[], message: FinalizationMessageMsg) => (
     computeFlatKCRootV10(content, [message.privateMerkleRoot!])
@@ -292,28 +349,16 @@ describe('confirmed VM below a workspace head of another version', () => {
       expect(await storeRows()).toEqual(before);
     });
 
-    it('confirmed before metadata named an access policy', async () => {
-      const { message } = await publishThenStageNewer();
-      await setMetadata('accessPolicy');
-      const before = await storeRows();
-
-      await expect(reconcile(chainAtVersionOne(message), message)).resolves.toBe('already-confirmed');
-      expect(await storeRows()).toEqual(before);
-    });
-
     it('above a head left at an older version', async () => {
-      const published = await publishThenStageNewer();
+      const published = await publish();
       const { message } = published;
-      const merkleRoot = rootOf(DRAFT_CONTENT, message);
+      // Verified Memory is at version 2, and the workspace names version 1.
+      const merkleRoot = await replayThroughSync(published, '2', DRAFT_CONTENT);
+      const before = await storeRows();
       const handler = chainAtVersionOne(message, { latestRoot: ethers.hexlify(merkleRoot), rootCount: 2n }, {
         getMerkleRootCount: async () => 2n,
         getLatestMerkleRoot: async () => merkleRoot,
       });
-      await expect(reconcile(handler, message, { merkleRoot })).resolves.toBe('promoted');
-
-      // Verified Memory is at version 2, and the workspace names version 1 again.
-      await stageVersion(published, '1', PUBLISHED_CONTENT);
-      const before = await storeRows();
 
       await expect(reconcile(handler, message, { merkleRoot })).resolves.toBe('already-confirmed');
       expect(await storeRows()).toEqual(before);
@@ -371,31 +416,16 @@ describe('confirmed VM below a workspace head of another version', () => {
       ['has no metadata', () => store.deleteByPattern({ graph: META, subject: UAL })],
       ['is only tentative', () => setMetadata('status', '"tentative"')],
       ['belongs to another batch', () => setMetadata('batchId', integer('8'))],
-      ['names another KA', () => setMetadata('kaUal', `did:dkg:otp:20430/${AUTHOR}/8`)],
-      ['names another graph', () => setMetadata('assertionGraph', 'urn:other:graph')],
-      ['names no context graph', () => setMetadata('contextGraph')],
-      ['names two context graphs', () => setMetadata('contextGraph', `did:dkg:context-graph:${CG}`, OTHER_CONTEXT_GRAPH)],
-      ['belongs to a sub-graph', () => setMetadata('subGraphName', '"elsewhere"')],
+      ['names another context graph', () => setMetadata('contextGraph', OTHER_CONTEXT_GRAPH)],
       ['was confirmed at another root', () => setMetadata('merkleRoot', `"${OTHER_ROOT}"`)],
       ['names another version', () => setMetadata('assertionVersion', integer(3))],
       ['names another public count', () => setMetadata('publicTripleCount', integer(3))],
       ['names another private root', () => setMetadata('privateMerkleRoot', `"${OTHER_ROOT}"`)],
-      ['has two access policies', () => setMetadata('accessPolicy', '"ownerOnly"', '"public"')],
-      ['has an unknown access policy', () => setMetadata('accessPolicy', '"everyone"')],
-      ['has an allow list that names nobody', () => setMetadata('accessPolicy', '"allowList"')],
-      ['has an allow list with an empty peer', async () => {
-        await setMetadata('accessPolicy', '"allowList"');
-        await setMetadata('allowedPeer', '""');
-      }],
-      ['has an allow list with a peer that is no string', async () => {
-        await setMetadata('accessPolicy', '"allowList"');
-        await setMetadata('allowedPeer', '"12D3KooWReader"', 'urn:peer:12D3KooWOther');
-      }],
-      ['lists peers without an allow-list policy', () => setMetadata('allowedPeer', '"12D3KooWOther"')],
-      ['lists peers but names no access policy', async () => {
-        await setMetadata('accessPolicy');
-        await setMetadata('allowedPeer', '"12D3KooWOther"');
-      }],
+      ['lost the route to its sub-graph', () => setMetadata('authenticatedSubGraphName')],
+      ['is routed to another sub-graph', () => setMetadata('authenticatedSubGraphName', '"elsewhere"')],
+      ['is served with a wider policy than this node trusts', () => setMetadata('accessPolicy', '"public"')],
+      ['lists a peer this node does not trust', () => setMetadata('allowedPeer', '"12D3KooWOther"')],
+      ['names another publisher peer', () => setMetadata('publisherPeerId', '"12D3KooWOther"')],
       ['lost a triple', ({ vmGraph }) => store.deleteByPattern({ graph: vmGraph, subject: 'urn:asset:one' })],
       ['gained a triple', ({ vmGraph }) => store.insert([{ ...triple('urn:extra', 'extra'), graph: vmGraph }])],
       ['changed a triple', async ({ vmGraph }) => {
@@ -403,27 +433,73 @@ describe('confirmed VM below a workspace head of another version', () => {
         await store.insert([{ ...triple('urn:asset:one', 'changed'), graph: vmGraph }]);
       }],
       ['lost its content', ({ vmGraph }) => store.dropGraph(vmGraph)],
+      ['has metadata in a second context graph of this node', async () => {
+        await declareContextGraph(OTHER_CONTEXT_GRAPH);
+        await store.insert([{
+          subject: UAL, predicate: `${DKG}contentScopeVersion`, object: integer(2), graph: `${OTHER_CONTEXT_GRAPH}/_meta`,
+        }]);
+        await expect(new DKGQueryEngine(store).resolveKnowledgeAsset(UAL)).rejects.toThrow('ambiguous');
+      }],
+      ['is in a context graph this node has not declared', () => store.deleteByPattern({
+        graph: META, subject: `did:dkg:context-graph:${CG}`,
+      })],
+      ['is found by queries in another context graph instead', async ({ vmGraph }) => {
+        const elsewhere = (term: string) => term.replace(`did:dkg:context-graph:${CG}`, OTHER_CONTEXT_GRAPH);
+        const mine = [...await copyMetadata(), ...PUBLISHED_CONTENT.map((quad) => ({ ...quad, graph: vmGraph }))];
+        await store.deleteByPattern({ graph: META, subject: `did:dkg:context-graph:${CG}` });
+        await declareContextGraph(OTHER_CONTEXT_GRAPH);
+        await store.insert(mine.map((row) => ({ ...row, graph: elsewhere(row.graph), object: elsewhere(row.object) })));
+        await expect(new DKGQueryEngine(store).resolveKnowledgeAsset(UAL)).resolves.toMatchObject({ contextGraphId: 'elsewhere' });
+      }],
+      ['has a trusted record that cannot be read', () => store.deleteByPattern({
+        graph: LOCAL_TRUSTED_KA_CONTROLS_GRAPH, predicate: `${DKG}accessPolicy`,
+      })],
     ])('when the copy %s', async (_name, spoil) => {
-      const published = await publishThenStageNewer();
-      const handler = chainAtVersionOne(published.message);
-      await expect(reconcile(handler, published.message)).resolves.toBe('already-confirmed');
+      // The caller names the sub-graph, so no lookup before the settlement reads this metadata.
+      const published = await publishThenStageNewer({ subGraphName: 'named-scope' });
+      const named = () => reconcile(chainAtVersionOne(published.message), published.message, { subGraphName: 'named-scope' });
+      await expect(named()).resolves.toBe('already-confirmed');
 
       await spoil(published);
       const before = await storeRows();
-      await expect(reconcile(handler, published.message)).resolves.toBe('no-swm');
+      await expect(named()).resolves.toBe('no-swm');
       expect(await storeRows()).toEqual(before);
     });
 
-    // A caller that names the sub-graph skips the lookup that would refuse such metadata.
-    it('when the copy names another context graph, in a sub-graph the caller names', async () => {
-      const { message } = await publishThenStageNewer({ subGraphName: 'named-scope' });
-      const named = () => reconcile(chainAtVersionOne(message), message, { subGraphName: 'named-scope' });
-      await expect(named()).resolves.toBe('already-confirmed');
+    // The copy is intact, but this node has no trusted record that agrees with
+    // its access controls. Sync counts such a copy as missing and writes it again.
+    it.each<[string, (published: Published) => Promise<unknown>, Parameters<typeof publish>[0]]>([
+      ['confirmed without a trusted record', async () => {}, { trusted: null }],
+      ['confirmed with a wider policy than the share had', async () => {}, { accessPolicy: 'public', trusted: { accessPolicy: 'ownerOnly' } }],
+      ['confirmed for other peers than the share had', async () => {}, {
+        accessPolicy: 'allowList', allowedPeers: ['12D3KooWOther'], trusted: { allowedPeers: ['12D3KooWReader'] },
+      }],
+      // That lane does not know the publisher peer, and names itself instead.
+      ['promoted by the reconcile itself', async ({ message, vmGraph }) => {
+        await store.deleteByPattern({ graph: META, subject: UAL });
+        await store.dropGraph(vmGraph);
+        await expect(reconcile(makePublicReconcileHandler(message), message)).resolves.toBe('promoted');
+      }, {}],
+    ])('until sync has replayed a copy %s', async (_name, prepare, options) => {
+      const published = await publish(options);
+      await prepare(published);
+      await stageVersion(published, '2', DRAFT_CONTENT);
+      const settle = () => reconcile(chainAtVersionOne(published.message), published.message);
+      await expect(settle()).resolves.toBe('no-swm');
 
-      await setMetadata('contextGraph', OTHER_CONTEXT_GRAPH);
-      const before = await storeRows();
-      await expect(named()).resolves.toBe('no-swm');
-      expect(await storeRows()).toEqual(before);
+      await replayThroughSync(published);
+      await expect(settle()).resolves.toBe('already-confirmed');
+    });
+
+    it.each<[string, Partial<GraphReconcileInput>]>([
+      ['of the KA id', { kaId: PACKED_KA_ID + 1n }],
+      ['in the sub-graph', { subGraphName: 'named-scope' }],
+    ])('when the copy is not the one %s asked for', async (_name, asked) => {
+      const { message } = await publishThenStageNewer();
+      const askChain = vi.fn(async () => {});
+      await expect(resolveBelowHead(message, asked, askChain))
+        .resolves.toEqual({ status: 'unsettled', reason: 'not the asset or version asked for' });
+      expect(askChain).not.toHaveBeenCalled();
     });
 
     it('when an intact copy has not the root of the chain at the same version', async () => {
@@ -452,7 +528,7 @@ describe('confirmed VM below a workspace head of another version', () => {
 
     it.each<[string, Partial<VersionView>]>([
       ['has a newer version of the same root', { rootCount: 3n }],
-      ['is older than the head the pass started from', { blockNumber: HEAD - 1 }],
+      ['is older than the oldest finalized block of the pass', { blockNumber: HEAD - 1 }],
     ])('when the chain view %s', async (_name, view) => {
       const { message } = await publishThenStageNewer();
       await expect(reconcile(chainAtVersionOne(message, view), message)).resolves.toBe('no-swm');
@@ -475,7 +551,7 @@ describe('confirmed VM below a workspace head of another version', () => {
       }, false],
       ['loses a triple', ({ vmGraph }) => store.deleteByPattern({ graph: vmGraph, subject: 'urn:asset:one' }), true],
       ['is confirmed at another version of the same root', () => setMetadata('assertionVersion', integer(3)), false],
-      ['gets a damaged access state', () => setMetadata('accessPolicy', '"everyone"'), false],
+      ['gets another access policy', () => setMetadata('accessPolicy', '"public"'), false],
       ['is bound to another context graph', () => setMetadata('contextGraph', OTHER_CONTEXT_GRAPH), false],
     ])('when the copy %s while the chain is asked', async (_name, change, readsContent) => {
       const published = await publishThenStageNewer();
@@ -483,8 +559,14 @@ describe('confirmed VM below a workspace head of another version', () => {
       const query = vi.spyOn(store, 'query');
       await expect(reconcile(chainAtVersionOne(message, {}, {}, () => change(published)), message))
         .resolves.toBe('no-swm');
-      expect(query.mock.calls.some(([, options]) => options?.source === 'agent.finalization.resolveConfirmedGraphScopedVm'))
+      expect(query.mock.calls.some(([, options]) => options?.source === 'agent.durableSync.heldAssetContent'))
         .toBe(readsContent);
+    });
+
+    it('before it asks what sync holds, when queries find another version by then', async () => {
+      const { message } = await publishThenStageNewer();
+      await expect(resolveBelowHead(message, {}, () => setMetadata('assertionVersion', integer(3))))
+        .resolves.toEqual({ status: 'unsettled', reason: 'not what queries find' });
     });
 
     it.each<[string, (published: Published) => Promise<Partial<GraphReconcileInput>>, string]>([
@@ -495,16 +577,6 @@ describe('confirmed VM below a workspace head of another version', () => {
       ['below the root the chain has now', async (published) => {
         await stageVersion(published, '2', DRAFT_CONTENT);
         return { merkleRoot: ethers.getBytes(OTHER_ROOT) };
-      }, 'no-swm'],
-      ['stored with an unknown access policy', async (published: Published) => {
-        await stageVersion(published, '2', DRAFT_CONTENT);
-        await setMetadata('accessPolicy', '"unknown"');
-        return {};
-      }, 'no-swm'],
-      ['bound to another context graph', async (published: Published) => {
-        await stageVersion(published, '2', DRAFT_CONTENT);
-        await setMetadata('contextGraph', OTHER_CONTEXT_GRAPH);
-        return {};
       }, 'no-swm'],
     ])('from its metadata alone when the copy is %s', async (_name, prepare, outcome) => {
       const published = await publish();
@@ -519,12 +591,12 @@ describe('confirmed VM below a workspace head of another version', () => {
 
       expect(askChain).not.toHaveBeenCalled();
       expect(query.mock.calls.map(([, options]) => options?.source))
-        .not.toContain('agent.finalization.resolveConfirmedGraphScopedVm');
+        .not.toContain('agent.durableSync.heldAssetContent');
     });
 
-    it('when the pass knows no chain head to hold the view to', async () => {
+    it('when the pass cannot tell how old the view may be', async () => {
       const { message } = await publishThenStageNewer();
-      await expect(reconcile(chainAtVersionOne(message), message, { blockFloor: undefined })).resolves.toBe('no-swm');
+      await expect(reconcile(chainAtVersionOne(message), message, { minFinalizedBlock: undefined })).resolves.toBe('no-swm');
     });
 
     it('when the head names the confirmed version and the two disagree', async () => {
@@ -554,20 +626,6 @@ describe('confirmed VM below a workspace head of another version', () => {
   });
 
   describe('settles no copy whose metadata a reader on this node refuses', () => {
-    /** Queries and private access look only at the metadata of a declared context graph. */
-    const declareContextGraph = () => store.insert([{
-      subject: `did:dkg:context-graph:${CG}`,
-      predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
-      object: 'https://dkg.network/ontology#ContextGraph',
-      graph: META,
-    }]);
-
-    async function copyMetadata(): Promise<Quad[]> {
-      const rows = await store.query(`SELECT ?p ?o WHERE { GRAPH <${META}> { <${UAL}> ?p ?o } }`);
-      if (rows.type !== 'bindings') throw new Error('expected metadata rows');
-      return rows.bindings.map((row) => ({ subject: UAL, predicate: row['p']!, object: row['o']!, graph: META }));
-    }
-
     const privateAccessRefusal = async () => decodeAccessResponse(await new AccessHandler(store, new TypedEventBus()).handler(
       encodeAccessRequest({
         kaUal: UAL, requesterPeerId: '12D3KooWPublisher', paymentProof: new Uint8Array(), requesterSignature: new Uint8Array(),
@@ -575,7 +633,10 @@ describe('confirmed VM below a workspace head of another version', () => {
       { toString: () => '12D3KooWPublisher' } as Parameters<AccessHandler['handler']>[1],
     )).rejectionReason;
 
-    /** Each reader throws if it refuses the metadata of the copy. */
+    /** What a peer offers sync for the version this node holds. */
+    let servedByPeer: ReturnType<typeof parseGraphScopedDescriptor>;
+
+    /** The function that each reader calls. It throws if it refuses the copy. */
     const readers: Record<string, () => Promise<unknown>> = {
       query: () => new DKGQueryEngine(store).resolveKnowledgeAsset(UAL),
       'private access': async () => {
@@ -592,8 +653,8 @@ describe('confirmed VM below a workspace head of another version', () => {
         if (confirmedEntries.length !== 1) throw new Error('not listed');
       },
       'sync requester': async () => {
-        const read = parseStoredGraphKnowledgeAssetMetadataEnvelope(await copyMetadata(), { contextGraphId: CG, ual: UAL });
-        if (read.state !== 'confirmed') throw new Error(read.state);
+        const held = await readHeldGraphScopedAssets(store, { contextGraphId: CG, descriptors: [servedByPeer] });
+        if (!held.has(UAL)) throw new Error('not held');
       },
     };
 
@@ -602,24 +663,15 @@ describe('confirmed VM below a workspace head of another version', () => {
       chainAtVersionOne(message), message, { subGraphName: 'named-scope' },
     ) === 'already-confirmed';
 
-    it('for two publisher identities, which queries and private access refuse', async () => {
-      const { message } = await publishThenStageNewer({ subGraphName: 'named-scope' });
-      await declareContextGraph();
-      await expect(settles(message)).resolves.toBe(true);
-      await expect(privateAccessRefusal()).resolves.toContain('signature required');
-
-      await setMetadata('publisherPeerId', '"12D3KooWPublisher"', '"12D3KooWOther"');
-
-      await expect(readers.query!()).rejects.toThrow('ambiguous publisherPeerId metadata');
-      await expect(privateAccessRefusal()).resolves.toContain('ambiguous publisherPeerId metadata');
-      await expect(settles(message)).resolves.toBe(false);
-    });
-
     it('for any one field removed, replaced or doubled, and refuses no other readable copy', async () => {
-      const { message } = await publishThenStageNewer({ subGraphName: 'named-scope' });
-      await declareContextGraph();
+      const { message } = await publishThenStageNewer({
+        subGraphName: 'named-scope', accessPolicy: 'allowList', allowedPeers: ['12D3KooWReader', '12D3KooWPublisher'],
+      });
+      // As a replay leaves the copy: sync holds nothing that has an attribution.
+      await store.deleteByPattern({ graph: META, subject: UAL, predicate: ATTRIBUTION });
       const stored = await copyMetadata();
-      const absent = ['allowedPeer', 'rootEntity', 'partOf'].map((field) => `${DKG}${field}`);
+      servedByPeer = parseGraphScopedDescriptor(UAL, stored);
+      const absent = [ATTRIBUTION, `${DKG}rootEntity`, `${DKG}partOf`];
       const others = ['""', '"other"', '"other"@en', 'urn:other', '"7"', integer(1), integer(3)];
       const settledAnyway: string[] = [];
       const settledWithout: string[] = [];
@@ -646,14 +698,16 @@ describe('confirmed VM below a workspace head of another version', () => {
         await store.deleteByPattern({ graph: META, subject: UAL, predicate });
         await store.insert(stored.filter((row) => row.predicate === predicate));
       }
-      expect(settledAnyway).toEqual([]);
-      // Older and synced copies lack some of these, and no metadata parser needs them.
-      expect(settledWithout.sort()).toEqual([
-        'accessPolicy', 'authenticatedSubGraphName', 'confirmationKind', 'materializedVersion',
-        'publishedAt', 'publisherPeerId', 'transactionHash', 'wasAttributedTo',
+      // Sync's check refuses two things more. A replay drops the attribution that publish and finalization
+      // store. A wrong count of private triples shows only to a check that reads the private content: private
+      // access does so for a request it admits, and the unsigned request of this test is not admitted.
+      expect([...new Set(settledAnyway.map((refusal) => refusal.replace(/ .*?: (?=sync)/, ': ')))]).toEqual([
+        'privateTripleCount: sync requester: not held', 'wasAttributedTo: sync requester: not held',
       ]);
-      // Readable, but not what the chain records, or peers beside a policy that is no allow list.
-      expect([...refusedAlone]).toEqual(['assertionVersion', 'batchId', 'allowedPeer']);
+      // What no reader needs.
+      expect(settledWithout.sort()).toEqual(['confirmationKind', 'materializedVersion', 'publishedAt', 'transactionHash']);
+      // Readable, but not the batch that the reconcile asked for.
+      expect([...refusedAlone]).toEqual(['batchId']);
     });
   });
 
@@ -668,28 +722,14 @@ describe('confirmed VM below a workspace head of another version', () => {
     })).resolves.toMatchObject({ assertionVersion: '2' });
   });
 
-  it('allows a pass the confirmations its view waits for', async () => {
-    const { message } = await publishThenStageNewer();
-    const at = (blockNumber: number) => reconcile(
-      chainAtVersionOne(message, { blockNumber }, { getFinalityConfirmations: () => 3 }), message,
-    );
-
-    await expect(at(HEAD - 2)).resolves.toBe('already-confirmed');
-    await expect(at(HEAD - 3)).resolves.toBe('no-swm');
-  });
-
   it('answers an exact fetch by the version it asked for, from a view no older than its own', async () => {
     const { message } = await publishThenStageNewer();
-    // The snapshot an exact fetch brings was read below the confirmations already.
     const versionSnapshot = {
       latestRoot: message.kcMerkleRoot, rootCount: 1n, latestAuthor: AUTHOR, latestPublisher: PUBLISHER, blockNumber: HEAD,
     };
     const exact = (assertionVersion: bigint, blockNumber: number) => (
-      chainAtVersionOne(message, { blockNumber }, { getFinalityConfirmations: () => 3 }).handleExactChainReconciledKC(
-        graphReconcileInput(message, {
-          assertionVersion, versionBlock: HEAD, versionSnapshot,
-          blockFloor: { kind: 'finalized-observation', blockNumber: HEAD },
-        }),
+      chainAtVersionOne(message, { blockNumber }).handleExactChainReconciledKC(
+        graphReconcileInput(message, { assertionVersion, versionBlock: HEAD, versionSnapshot, minFinalizedBlock: HEAD }),
         createOperationContext('system'),
       )
     );

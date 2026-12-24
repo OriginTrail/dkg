@@ -1064,11 +1064,17 @@ describe('core VM-promotion guarantees', () => {
       const promote = () => internals.reconcileStorageAckCopy({ namespace: NAMESPACE, kaUal: ual(N) }, TARGET);
 
       await promote();
-      expect(reconcile.mock.calls[0]![0]).not.toHaveProperty('blockFloor');
+      expect(reconcile.mock.calls[0]![0]).not.toHaveProperty('minFinalizedBlock');
 
+      // A head without a confirmation depth does not tell which block is final.
       Object.assign(internals.chain, { getBlockNumber: async () => 77 });
       await promote();
-      expect(reconcile.mock.calls[1]![0]).toMatchObject({ blockFloor: { kind: 'observed-head', blockNumber: 77 } });
+      expect(reconcile.mock.calls[1]![0]).toMatchObject({ versionBlock: 77 });
+      expect(reconcile.mock.calls[1]![0]).not.toHaveProperty('minFinalizedBlock');
+
+      Object.assign(internals.chain, { getFinalityConfirmations: () => 3 });
+      await promote();
+      expect(reconcile.mock.calls[2]![0]).toMatchObject({ versionBlock: 77, minFinalizedBlock: 75 });
     });
 
     it('releases an update copy the chain moved past, and then accepts the next update', async () => {

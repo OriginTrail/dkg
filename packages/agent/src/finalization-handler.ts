@@ -26,7 +26,6 @@ import {
 import {
   resolvePublicFinalizedMaterializationAuthority,
   type ChainAdapter,
-  type KnowledgeAssetVersionBlockFloor,
   type PublicFinalizedMaterializationVersionSnapshot,
 } from '@origintrail-official/dkg-chain';
 import {
@@ -246,8 +245,8 @@ export interface ChainReconciledKCInput {
   batchId: bigint;
   /** Orders this materialization among others. It says nothing about how far the chain was seen. */
   versionBlock: number;
-  /** How far the caller has seen the chain, and how it knows. Absent when it does not know. */
-  blockFloor?: KnowledgeAssetVersionBlockFloor;
+  /** The oldest finalized block that a later view of the chain may show. Absent when the caller cannot tell. */
+  minFinalizedBlock?: number;
   authorAddress?: string;
   /** Operation-scoped coherent snapshot; never retained across exact fetches. */
   versionSnapshot?: PublicFinalizedMaterializationVersionSnapshot;
@@ -1329,7 +1328,7 @@ export class FinalizationHandler {
     // it. A caller with its own evidence asked about that version, not the copy.
     const below = await resolveConfirmedVmBelowWorkspaceHead(this.store, this.chain, {
       contextGraphId, ual, assertionVersion, merkleRoot, publisherAddress, kaId, batchId, subGraphName, signal,
-      headAssertionVersion: source.workspaceHead.assertionVersion, blockFloor: input.blockFloor,
+      headAssertionVersion: source.workspaceHead.assertionVersion, minFinalizedBlock: input.minFinalizedBlock,
     });
     this.log.info(ctx, below.status === 'settled'
       ? `Chain-reconcile: confirmed VM version ${below.assertionVersion} of ${ual} is current; its workspace head names version ${source.workspaceHead.assertionVersion}`
@@ -2577,7 +2576,7 @@ export class FinalizationHandler {
       kaId,
       batchId,
       versionBlock,
-      blockFloor: input.blockFloor,
+      minFinalizedBlock: input.minFinalizedBlock,
       authorAddress,
       versionSnapshot,
       signal,

@@ -625,7 +625,6 @@ export { clearDischargedStorageAckCopies, planStorageAckCopyCleanup, type Storag
 export { readShareQueueDepth, readLiftQueueDepth, readLiftJournalEntryCount, type AsyncQueueDepthOptions } from './async-queue-depth.js';
 
 export { parseWireGraphKnowledgeAssetStructure, parseStoredGraphKnowledgeAssetMetadataEnvelope, GRAPH_KNOWLEDGE_ASSET_STORED_ENVELOPE_PREDICATES, type GraphKnowledgeAssetStructure } from './graph-metadata-envelope.js';
-export { readServableGraphKnowledgeAssetMetadataEnvelope } from './servable-graph-metadata.js';
 export {
   LIFT_JOB_PAGE_DEFAULT_LIMIT,
   LIFT_JOB_PAGE_MAX_LIMIT,
