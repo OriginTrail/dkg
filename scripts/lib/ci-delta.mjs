@@ -213,6 +213,7 @@ function isDocumentationPath(filePath) {
     || filePath === 'CONTRIBUTING.md'
     || filePath === '.editorconfig'
     || filePath === '.gitignore'
+    || filePath === 'examples/README.md'
     || /^[^/]+\.(?:md|mdx)$/i.test(filePath)
     || ((filePath.startsWith('docs/') || filePath.startsWith('dkgv10-spec/'))
       && hasDocumentationExtension(filePath))
@@ -225,10 +226,11 @@ function isDocumentationPath(filePath) {
     return true;
   }
 
-  return /^packages\/[^/]+\/(?:README|CHANGELOG|CONTRIBUTING|LICENSE)(?:\.(?:md|mdx|txt))?$/i.test(filePath)
-    || (/^packages\/[^/]+\/docs\//.test(filePath) && hasDocumentationExtension(filePath))
-    || /^demo\/(?:README|CHANGELOG|CONTRIBUTING|LICENSE)(?:\.(?:md|mdx|txt))?$/i.test(filePath)
-    || (filePath.startsWith('demo/docs/') && hasDocumentationExtension(filePath));
+  const workspace = workspaceForPath(filePath);
+  if (!workspace) return false;
+  const relative = filePath.slice(workspace.length + 1);
+  return /^(?:README|CHANGELOG|CONTRIBUTING|LICENSE)(?:\.(?:md|mdx|txt))?$/i.test(relative)
+    || (relative.startsWith('docs/') && hasDocumentationExtension(relative));
 }
 
 function isGlobalFullPath(filePath) {

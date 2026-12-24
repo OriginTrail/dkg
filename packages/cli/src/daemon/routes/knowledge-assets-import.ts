@@ -64,7 +64,7 @@ import {
 } from "./shared-assertion-helpers.js";
 import { parseBoundary, parseMultipart, MultipartParseError } from "../../http/multipart.js";
 import { normalizeDetectedContentType, inferContentTypeFromFilename } from "../manifest.js";
-import { extractFromMarkdown } from "../../extraction/index.js";
+import { extractFromMarkdown, MARKITDOWN_CONTENT_TYPES } from "../../extraction/index.js";
 import {
   type ExtractionStatusRecord,
   getExtractionStatusRecord,
@@ -1512,7 +1512,10 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
         status: "skipped",
         tripleCount: 0,
         pipelineUsed: null,
-        skipReason: `no extraction pipeline registered for content type "${detectedContentType}" — the file was stored as a blob; pass an explicit contentType form field (e.g. text/markdown) or upload with a recognized file extension to enable extraction`,
+        // A converter reads each of these types, so a node that skips one of them has none.
+        skipReason: MARKITDOWN_CONTENT_TYPES.some((type) => type === detectedContentType)
+          ? "this node has no document converter, so the file was stored but no text was taken from it; to add one, install markitdown with its pdf, docx, pptx and xlsx extras on the node's PATH, restart the node and import the file again"
+          : `no extraction pipeline registered for content type "${detectedContentType}" — the file was stored as a blob; pass an explicit contentType form field (e.g. text/markdown) or upload with a recognized file extension to enable extraction`,
       });
     }
 

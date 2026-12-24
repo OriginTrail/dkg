@@ -4,6 +4,7 @@ import { canonicalEntityUri, isFirstClassEntity, type MemoryEntity, type Triple 
 import { decodeRdfStringLiteral } from '../../../../rdf-literal.js';
 import { useProjectProfileContext } from '../../../hooks/useProjectProfile.js';
 import { useAgentsContext, type AgentSummary } from '../../../hooks/useAgents.js';
+import { useProvenanceRecord } from '../../../hooks/useProvenanceRecord.js';
 import { AgentChip } from '../../../components/AgentChip.js';
 import { JsonViewer, parseJsonContainer } from '../../../components/common/JsonViewer.js';
 import { CodeBlock } from '../../../components/chat/CodeBlock.js';
@@ -641,7 +642,7 @@ export function KADetailView({ entity, allEntities, allTriples, onNavigate, onCl
             enabled={entity.trustLevel === 'verified'}
           />
           <div className="v10-ka-section-title">Provenance trail</div>
-          <ProvenanceTrail entity={entity} />
+          <ProvenanceTrail entity={entity} contextGraphId={contextGraphId} />
 
           {/* Verify on DKG — prominent CTA for WM/SWM entities */}
           <VerifyOnDkgButton
@@ -679,21 +680,19 @@ export function KADetailView({ entity, allEntities, allTriples, onNavigate, onCl
 }
 
 // ─── Provenance Trail ───────────────────────────────────────
-// Layer-by-layer history with per-step agent attribution. Each step
-// shows which agent fired the transition plus (when present) the
-// timestamp. In the absence of per-transition predicates the step
-// falls back to the entity's `prov:wasAttributedTo` so the trail
-// always names *someone* — the demo data relies on this fallback
-// because our seed scripts promote / publish in bulk without writing
-// per-step attribution. When live agents start calling the write
-// path they'll emit agent:promotedBy / agent:publishedBy and the
-// fallback stops firing.
-export function ProvenanceTrail({ entity }: { entity: MemoryEntity }) {
+// Layer-by-layer history: who fired each transition, and when. What the
+// entity itself states about a step comes first (seeded data), whole, so its
+// agent is never paired with another source's time. Otherwise the step shows
+// what the node recorded. A step with neither shows only that it happened:
+// the entity's author is in the header, and need not be who promoted or
+// published it.
+export function ProvenanceTrail({ entity, contextGraphId }: { entity: MemoryEntity; contextGraphId: string }) {
   const agents = useAgentsContext();
+  const recorded = useProvenanceRecord(contextGraphId, entity);
 
   const step = (kind: 'created' | 'promoted' | 'published') => {
-    const uri = transitionAgentUri(entity, kind);
-    const at  = transitionAtISO(entity, kind);
+    const stated = { agentUri: transitionAgentUri(entity, kind), at: transitionAtISO(entity, kind) };
+    const { agentUri: uri, at } = stated.agentUri || stated.at ? stated : recorded[kind] ?? stated;
     const agent = uri ? agents?.get(uri) : null;
     return { uri, at, agent };
   };

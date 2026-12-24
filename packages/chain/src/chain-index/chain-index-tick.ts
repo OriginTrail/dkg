@@ -212,9 +212,7 @@ export class ChainIndexTick {
     }
     this.#options = options;
     this.#now = options.now ?? (() => Date.now());
-    this.#catchUp = new ChainIndexCatchUpStep(
-      options.backfillPageBlocks, options.maxCatchUpBlocks, options.reorgHoldbackBlocks,
-    );
+    this.#catchUp = new ChainIndexCatchUpStep(options.backfillPageBlocks, options.maxCatchUpBlocks);
   }
 
   /** Hub bindings as of the last completed pass; the address array's provenance. */
@@ -344,14 +342,15 @@ export class ChainIndexTick {
     }
 
     const fetchThrough = this.#catchUp.through(cursor.settledBlockNumber, observedHead.number);
-    const fetch = await this.#fetchRange(fetchFrom, fetchThrough, signal);
-    this.#catchUp.fetched(fetchThrough - fetchFrom + 1, fetch.rows.length);
+    const settleable = observedHead.number - this.#options.reorgHoldbackBlocks;
+    const fetch = await this.#fetchRange(fetchFrom, fetchThrough, signal).catch((error: unknown) => {
+      this.#catchUp.failed(fetchThrough - fetchFrom + 1);
+      throw error;
+    });
+    this.#catchUp.fetched(fetchThrough - fetchFrom + 1, fetch.rows.length, fetchThrough >= settleable);
     this.#bindings = fetch.bindings;
 
-    const settledTarget = Math.max(
-      cursor.settledBlockNumber,
-      Math.min(fetchThrough, observedHead.number - this.#options.reorgHoldbackBlocks),
-    );
+    const settledTarget = Math.max(cursor.settledBlockNumber, Math.min(fetchThrough, settleable));
     const settled = await this.#resolveSettledBoundary(cursor, observedHead, settledTarget, signal);
     blockRequests += settled.blockRequests;
 
@@ -531,6 +530,7 @@ export class ChainIndexTick {
       });
     }
 
+    this.#catchUp.reset(); // The index starts over, so what the last climb learned is void.
     const fetchThrough = this.#catchUp.through(liveFrom - 1, head.number);
     const fetch = await this.#fetchRange(liveFrom, fetchThrough, signal);
     this.#bindings = fetch.bindings;

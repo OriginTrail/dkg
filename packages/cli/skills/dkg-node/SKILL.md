@@ -52,8 +52,9 @@ Do not guess from display names, shorten curator-scoped IDs, or pass `team-notes
 - "There seem to be multiple DKG installations on this machine" → run `dkg doctor`; the `state.cli.globalPath`, `state.daemon.entryPoint`, and orphan-repos check together identify the canonical install and any stray clones.
 - "The UI shows an old version even after I updated" → run `dkg doctor`; the served-UI / source-mismatch check flags stale browser / PWA / service-worker caches.
 - "I ran `npm install -g @origintrail-official/dkg@latest` but the daemon still reports the old version" → on Edge nodes, run `dkg stop` and then `dkg start` so the daemon picks up the new install (`--timeout <ms>` extends the default 120-second API readiness wait; a “still starting” timeout leaves the daemon running—check `dkg status`). On Core nodes, the slot mechanism gates the visible version on `dkg update`'s atomic swap, not on `npm install -g` directly — use `dkg update` for Core nodes.
-- "A shared-memory query fails just after restart" → on builds with restart-readiness reporting, a local agent reading a graph created on this node can receive `503 CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE` while its catalog authority is loading. Honor `Retry-After` and retry the same read. This is not an empty result or a reason to rewrite/re-share data; access denials for other callers remain unchanged.
-- "Publishing or context-graph registration intermittently fails with an RPC/503 error" → the node uses **multiple chain RPC endpoints with automatic failover**. Each supported network ships a curated set of public RPCs: `chain.rpcUrl` is the primary and `chain.rpcUrls` is an ordered list of backups. A transient failure (rate-limit/timeout/network) on one endpoint silently fails over to the next; on-chain reverts and other application errors do **not** trigger failover. A `503`/`504` from a publish/register/identity/PCA route means **every** configured endpoint was exhausted — retry, or add a faster/private endpoint. Configure backups via `chain.rpcUrls` in `~/.dkg/config.json` or the **"Backup RPC URLs"** prompt in `dkg init`. Precedence: an operator-set `chain.rpcUrls` **replaces** the network defaults; setting only a private `chain.rpcUrl` keeps the public defaults as failover (set `"rpcUrls": []` to opt out). A wrong-chain backup fails the node loudly at startup (provider network-mismatch), never silently. Inspect failover activity at `GET /api/status` → `chain.rpcFailovers` / `chain.rpcExhaustions` / `chain.rpcFailoversByClass`, and per-endpoint reachability at `GET /api/chain/rpc-health`.
+- "A shared-memory query fails just after restart" → on builds with restart-readiness reporting, a local agent reading a graph created on this node can receive `503 CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE` while its catalog authority is loading. Honor `Retry-After` and retry the same read. This is not an empty result or a reason to rewrite/re-share data; from 10.2.5 every permitted caller gets it for a graph that is public on-chain while the node loads it, and for other graphs access denials for other callers remain unchanged.
+- "Publishing or context-graph registration intermittently fails with an RPC/503 error" → the node uses **multiple chain RPC endpoints with automatic failover**. Each supported network ships a curated set of public RPCs: `chain.rpcUrl` is the primary and `chain.rpcUrls` is an ordered list of backups. A transient failure (rate-limit/timeout/network) on one endpoint silently fails over to the next; on-chain reverts and other application errors do **not** trigger failover. A `503`/`504` from a publish/register/identity/PCA route means **every** configured endpoint was exhausted — retry, or add a faster/private endpoint. Configure backups via `chain.rpcUrls` in `~/.dkg/config.json` or the **"Backup RPC URLs"** prompt in `dkg init`. Precedence: an operator-set `chain.rpcUrls` **replaces** the network defaults; setting only a private `chain.rpcUrl` keeps the public defaults as failover (set `"rpcUrls": []` to opt out). Exception: an exact copy of a former default list, in the same order, follows the current defaults; another order or one more entry keeps your list. A wrong-chain backup fails the node loudly at startup (provider network-mismatch), never silently. Inspect failover activity at `GET /api/status` → `chain.rpcFailovers` / `chain.rpcExhaustions` / `chain.rpcFailoversByClass`, and per-endpoint reachability at `GET /api/chain/rpc-health`.
+- "The first publish into a new context graph fails with `RPC_ENDPOINT_MAJORITY_UNAVAILABLE`" → before a graph is registered, the node looks its name up on the chain, and more than half of the configured RPC endpoints have to answer that lookup. Retry. If the error stays, the node's log names the endpoints that gave no answer (`No answer from [...]`): replace them or take them out of `chain.rpcUrls`, then restart the node.
 - "Background catalog work is consuming too much RPC capacity" → every outbound request, retry, and fallback is governed by one process-wide budget shared by the agent and publisher wallets. The defaults are 10 requests/second total, an 80% foreground reserve (2 requests/second maximum for background RFC-64 work), a 20-request burst, a 256-request bounded queue, and up to 30 seconds of background startup jitter. Override individual values under `chain.rpcRequestBudget` in `~/.dkg/config.json`: `maxRequestsPerSecond`, `foregroundReservePercent`, `burstRequests`, `maxQueueSize`, and `startupJitterMs`. Inspect the minutely `rpc_request_governor` structured log for allowances, queues, deferrals, rejections, and admissions; inspect `GET /api/status` → `rfc64Catalog.authorityRpcCircuit` and `rfc64Catalog.contextGraphs` for authority cooldown and per-CG freshness.
 
 The current operator guidance lives in [Updates & Rollback](https://github.com/OriginTrail/dkg/blob/main/docs/use-dkg/updates-and-rollback.md).
@@ -73,9 +74,10 @@ This node provides a three-layer **verifiable memory system** for AI agents:
 | **Shared Working Memory (SWM)** | Visible to team | Free | Self-attested (gossip replicated) | TTL-bounded |
 | **Verifiable Memory (VM)** | Network-queryable, chain-anchored | Gas + TRAC | Self-attested → endorsed → consensus-verified | Durable |
 
-**What you can do:** create knowledge assertions, import files (PDF, DOCX, Markdown),
-share knowledge with peers, publish to the blockchain, endorse others' knowledge,
-propose M-of-N consensus verification, query across all memory layers, and discover other agents on the network.
+**What you can do:** create knowledge assertions, import files (Markdown, and with a
+document converter on the node also PDF and DOCX), share knowledge with peers, publish
+to the blockchain, endorse others' knowledge, propose M-of-N consensus verification,
+query across all memory layers, and discover other agents on the network.
 
 ## 3. Quick Start
 
@@ -424,7 +426,7 @@ The `memory_search` tool is the recommended entry point for free-text memory rec
 
 - `POST /api/query` — SPARQL query. Body parameters:
   - `sparql` (required) — the query string
-  - `contextGraphId` — scope query to one CG (recommended). A query without it is withheld when a local write lands while it runs: `503` with `code: "UNSCOPED_QUERY_INVALIDATED"`, `retryable: true` and `Retry-After: 1` — retry it, or scope it
+  - `contextGraphId` — scope query to one CG (recommended). A query without it runs only if you may read every CG the node knows of; if not, `200` with an empty `result` (`false` for an ASK) and `denied: { code: "UNSCOPED_QUERY_DENIED", message }` — name one CG. While the node cannot check every CG, it is `503` with `code: "CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE"`, `retryable: true` and `Retry-After: 3`; that can last when the chain has no final answer for one of them, so name one CG if a retry does not help. It is `400` with `code: "UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH"` when the store cannot serve it, and withheld when a local write lands while it runs: `503` with `code: "UNSCOPED_QUERY_INVALIDATED"`, `retryable: true` and `Retry-After: 1` — retry it, or scope it
   - `view` — `working-memory` | `shared-working-memory` | `verifiable-memory`
   - `agentAddress` — required when `view: "working-memory"` (WM is per-agent)
   - `assertionName` — scope to a specific WM assertion graph
@@ -691,11 +693,12 @@ To put an assertion in a sub-graph, pass `subGraphName` on `/api/knowledge-asset
 
 ## 7. File Ingestion
 
-Upload a document (PDF, DOCX, HTML, CSV, Markdown, etc.) and let the node
-extract RDF triples into a WM assertion. Non-Markdown formats may pass through a
-registered converter first; Markdown is parsed directly for frontmatter,
-wikilinks, hashtags, Dataview inline fields, and headings. Extracted triples land
-through the same path as `POST /api/knowledge-assets/{name}/wm/write`.
+Upload a document and let the node extract RDF triples into a WM assertion.
+Markdown is parsed directly for frontmatter, wikilinks, hashtags, Dataview inline
+fields, and headings. PDF, DOCX, PPTX, XLSX, CSV, HTML, EPUB and XML need a
+document converter on the node, and only the types listed under **Available
+extraction pipelines** in section 1 are read. Extracted triples land through the
+same path as `POST /api/knowledge-assets/{name}/wm/write`.
 
 `POST /api/knowledge-assets/{name}/wm/import-file` uses multipart form data:
 
@@ -718,7 +721,7 @@ an `extraction` object with `status` (`in_progress`, `completed`, `skipped`, or
 `mdIntermediateHash`, `error`, `startedAt`, and `completedAt`. A failed write is
 atomic; do not treat a non-zero `tripleCount` on `failed` as partial-write
 evidence. `skipped` usually means no converter was available, so the file was
-stored but no triples were written. `GET /api/knowledge-assets/{name}/wm/extraction-status?contextGraphId=...`
+stored but no triples were written; `skipReason` says why and what to do. `GET /api/knowledge-assets/{name}/wm/extraction-status?contextGraphId=...`
 returns `404` if no import-file record exists or the tracker was TTL-pruned.
 
 ### Imported attachment semantic enrichment
@@ -921,7 +924,7 @@ This entire surface was empirically driven by [PR #720](https://github.com/Origi
 | 404 | Resource not found | Verify resource identifiers (assertion name, CG ID, **UAL** = the on-chain Universal Asset Locator `did:dkg:<chainId>/<kasAddress>/<number>` returned by `vm/publish`) |
 | 409 `UNSEALED_SHARE_BLOCKED` | a default (sealing) full `swm/share` could not seal — a rare capability gap (no local key / non-V10 adapter); **Working Memory is preserved** | Resolve the signing capability (a local agent key + a V10 chain adapter), then retry the share |
 | 409 `VM_PUBLISH_PRECONDITION` | `vm/publish` on an assertion that is not finalized, or has no quads in SWM | `wm/finalize` the WM draft and `swm/share` it (a default share does both), then publish. An older asset left unsealed in SWM cannot be resealed in place (`wm/finalize` `layer:"swm"` returns `409 LEGACY_KA_READ_ONLY`) |
-| 409 `PUBLISH_INTENT_STALE` or `PUBLISH_NOT_FULL_SHARE` | `vm/publish` / `vm/publish-async` on a snapshot that no longer matches the share, **or** a finalized update whose `assertionVersion` is not one above the KA's confirmed version (the message names both numbers). `PUBLISH_NOT_FULL_SHARE`: no complete share is on record, which is also what an identical publish gets once its own job has finalized. On `vm/publish-async` it is `jobCreated: false` | First read your earlier job for this publish, if any: `finalized` with your seal means it is published, so stop (`docs/build/async-jobs.md`). If it is still running or held, wait until it finalizes or fails and is no longer held, then check again. Otherwise re-open the draft with `wm/pull-from` (`layer:"swm"`, or `"vm"` when the message says the published version moved on), finalize, share again — see *Stale update intents* in `docs/use-dkg/async-publisher-wallets.md` (read a failed job that still holds the KA before you clear it: a held one may be what moved the version on) |
+| 409 `PUBLISH_INTENT_STALE` or `PUBLISH_NOT_FULL_SHARE` | `vm/publish` / `vm/publish-async` on a snapshot that no longer matches the share, **or** a finalized update whose `assertionVersion` is not one above the KA's confirmed version (the message names both numbers), **or**, on `vm/publish`, a seal made for another chain or KAv10 contract (the message says what to do; a queued job fails with it instead). `PUBLISH_NOT_FULL_SHARE`: no complete share is on record, which is also what an identical publish gets once its own job has finalized. On `vm/publish-async` it is `jobCreated: false` | First read your earlier job for this publish, if any: `finalized` with your seal means it is published, so stop (`docs/build/async-jobs.md`). If it is still running or held, wait until it finalizes or fails and is no longer held, then check again. Otherwise, unless the seal is for another chain or KAv10 contract (then do what the message says), re-open the draft with `wm/pull-from` (`layer:"swm"`, or `"vm"` when the message says the published version moved on), finalize, share again — see *Stale update intents* in `docs/use-dkg/async-publisher-wallets.md` (read a failed job that still holds the KA before you clear it: a held one may be what moved the version on) |
 | 409 `WM_DRAFT_CONFLICT` | `wm/pull-from` onto an existing dirty WM draft | Pass `onConflict: "replace"`, or `wm/discard` the draft first |
 | 409 | Conflict — name collision, concurrent modification, or another job holding this KA (`existingJobId`, from `share-async` or `publish-async`) | Read the error. With `existingJobId`, read that job, and poll it if it is a share or carries your seal (`docs/build/async-jobs.md`). Never rename a Knowledge Asset to get past a conflict |
 | 429 | Rate limited | Wait and retry with backoff |

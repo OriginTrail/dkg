@@ -1519,4 +1519,82 @@ describe('PanelRight component', () => {
       container.remove();
     }
   });
+
+  it('says why OpenClaw is missing once the node has stopped waiting, and no longer promises that the chat goes live', async () => {
+    const [connected] = (await fetchLocalAgentIntegrationsMock()).integrations;
+    const waiting = { ...connected, chatReady: false, bridgeOnline: false, status: 'connecting', statusLabel: 'Connecting' };
+    const listed = (integration: unknown) => fetchLocalAgentIntegrationsMock.mockResolvedValue({ integrations: [integration] });
+    listed({ ...waiting, configured: false, persistentChat: false, status: 'available', statusLabel: 'Ready to connect' });
+    connectLocalAgentIntegrationMock.mockImplementation(async () => {
+      listed(waiting);
+      return { integration: waiting, notice: "OpenClaw attach started. This panel tells you when OpenClaw is ready, or why it isn't." };
+    });
+    // The panel asks the node again every three seconds.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const { PanelRight } = await import('../src/ui/components/Shell/PanelRight.js');
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(inRouter(React.createElement(PanelRight))));
+      const connect = () => Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Connect OpenClaw');
+      await waitForAssertion(() => expect(connect()).toBeTruthy());
+      await act(async () => connect()!.click());
+      await waitForAssertion(() => expect(container.textContent).toContain('OpenClaw attach started.'));
+      expect(container.textContent).toContain('OpenClaw is still finishing setup.');
+
+      listed({ ...waiting, status: 'bridge_offline', statusLabel: 'Bridge offline', error: 'fetch failed' });
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      expect(container.textContent).toContain(
+        "The node can't reach OpenClaw: fetch failed. Restart OpenClaw, then choose Refresh in this tab's menu.",
+      );
+      expect(container.textContent).not.toContain('automatically');
+      expect(container.textContent).toContain('OpenClaw attach started.');
+      expect(container.textContent).toContain('Conversation history stays here until OpenClaw is back.');
+    } finally {
+      vi.useRealTimers();
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it.each([
+    ['answers, the same tab is ready for chat', true],
+    ["still doesn't answer, the tab and the reason stay", false],
+  ])('if OpenClaw %s after Refresh in the offline tab', async (_name, answers) => {
+    const [connected] = (await fetchLocalAgentIntegrationsMock()).integrations;
+    const offline = { ...connected, chatReady: false, bridgeOnline: false, status: 'bridge_offline', statusLabel: 'Bridge offline', error: 'fetch failed' };
+    fetchLocalAgentIntegrationsMock.mockResolvedValue({ integrations: [offline] });
+    refreshLocalAgentIntegrationMock.mockResolvedValue({ integration: answers ? connected : { ...offline, error: 'Health endpoint responded 503' } });
+    // Only the answer to Refresh counts here: the panel doesn't ask the node again by itself.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const { PanelRight } = await import('../src/ui/components/Shell/PanelRight.js');
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const button = (name: string) => Array.from(container.querySelectorAll('button')).find((b) => (b.getAttribute('aria-label') ?? b.textContent) === name)!;
+    const composer = () => container.querySelector<HTMLTextAreaElement>('[aria-label="Message OpenClaw"]')!;
+    try {
+      await act(async () => root.render(inRouter(React.createElement(PanelRight))));
+      await waitForAssertion(() => expect(container.textContent).toContain("The node can't reach OpenClaw: fetch failed. Restart OpenClaw"));
+      const tab = button('OpenClaw');
+      expect(composer().disabled).toBe(true);
+
+      await act(async () => button('More actions for OpenClaw').click());
+      await act(async () => button('Refresh').click());
+      if (answers) {
+        await waitForAssertion(() => expect(composer().disabled).toBe(false));
+        expect(container.textContent).not.toContain("can't reach");
+      } else {
+        await waitForAssertion(() => expect(container.textContent).toContain("can't reach OpenClaw: Health endpoint responded 503. Restart OpenClaw"));
+        expect(composer().disabled).toBe(true);
+      }
+      expect(button('OpenClaw')).toBe(tab);
+      expect(tab.getAttribute('aria-pressed')).toBe('true');
+    } finally {
+      vi.useRealTimers();
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
 });

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
+import { isContextGraphReadAuthorityUnavailable } from './http-utils.js';
 import {
   CONTEXT_GRAPH_QUERY_SUBGRAPH,
   queryCatalogBindingValue,
@@ -73,6 +74,12 @@ export interface QueryCatalogReadOptions {
   callerAgentAddress?: string;
   /** Temporary read-old bridge for canary data written before this rewrite. */
   includeLegacyDirectGraph?: boolean;
+  /**
+   * Read a shared-memory layer that is not ready yet as empty, instead of
+   * failing. Only for a list that is shown: a write's collision check, an
+   * approval or a sale must not take "not ready" for "not there".
+   */
+  sharedMemoryOptional?: boolean;
 }
 
 export interface QueryCatalogWriteOptions {
@@ -170,13 +177,24 @@ export async function readContextGraphQueryCatalogBindings(
     'shared-working-memory',
     'verifiable-memory',
   ];
-  const layerReads = views.map(async (view) => bindingsFromAgentResult(await agent.query(query, {
-    ...baseOptions,
-    view,
-    ...(view === 'working-memory' && options.callerAgentAddress
-      ? { agentAddress: options.callerAgentAddress }
-      : {}),
-  })));
+  const layerReads = views.map(async (view) => {
+    try {
+      return bindingsFromAgentResult(await agent.query(query, {
+        ...baseOptions,
+        view,
+        ...(view === 'working-memory' && options.callerAgentAddress
+          ? { agentAddress: options.callerAgentAddress }
+          : {}),
+      }));
+    } catch (error) {
+      // Shared memory that is not ready yet, shortly after a start, need not
+      // hide the saved queries of the other layers.
+      if (view !== 'shared-working-memory' || !options.sharedMemoryOptional
+        || !isContextGraphReadAuthorityUnavailable(error)) throw error;
+      options.signal?.throwIfAborted();
+      return [];
+    }
+  });
 
   const legacyRead = options.includeLegacyDirectGraph === false
     ? Promise.resolve([] as Array<Record<string, unknown>>)

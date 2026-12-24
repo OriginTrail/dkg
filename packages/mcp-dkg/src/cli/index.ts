@@ -29,6 +29,8 @@ import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 
 import { resolveCredential } from '../config.js';
+import { heldBackTokenHelp } from '../auth-diagnostics.js';
+import { isThisComputer } from '../token-address.js';
 import { DkgClient, DkgHttpError } from '../client.js';
 import { fetchManifest } from '../manifest/fetch.js';
 import { planInstall, writeInstall, buildReviewMarkdown } from '../manifest/install.js';
@@ -263,6 +265,8 @@ async function cmdJoin(args: string[]): Promise<number> {
     api: opts.daemonUrl,
     defaultProject: invite.contextGraphId,
   };
+  const heldBack = heldBackTokenHelp(effectiveConfig);
+  if (heldBack) console.error(`[join] ${heldBack}`);
   const client = new DkgClient({ config: effectiveConfig });
 
   let daemonAlive = false;
@@ -415,6 +419,17 @@ async function cmdJoin(args: string[]): Promise<number> {
   }
 
   // ── 5. Plan + show preview ──
+  // The generated config.yaml names the daemon beside its token file, which
+  // lets that token go there. So a daemon on another computer is not paired
+  // with this computer's default token file.
+  const daemonTokenFile = credential.tokenFile
+    ?? (opts.tokenFileExplicit || isThisComputer(opts.daemonUrl) ? opts.tokenFile : 'remote-node.token');
+  if (daemonTokenFile === 'remote-node.token') {
+    console.log(
+      `[join] ${opts.daemonUrl} is on another computer: set DKG_TOKEN to that node's own token ` +
+      `(or save it in ${path.join(opts.workspace, '.dkg', daemonTokenFile)}, kept out of version control).`,
+    );
+  }
   const ctx = {
     manifest,
     workspaceAbsPath: opts.workspace,
@@ -422,7 +437,7 @@ async function cmdJoin(args: string[]): Promise<number> {
     ...(agentUri ? { agentUri } : {}),
     ...(agentAddress ? { agentAddress } : {}),
     daemonApiUrl: opts.daemonUrl,
-    daemonTokenFile: credential.tokenFile ?? opts.tokenFile,
+    daemonTokenFile,
     mcpDkgDistAbsPath: path.resolve(HERE, '..', 'index.js'),
     mcpDkgPackageDir: path.resolve(HERE, '..', '..'),
     mcpDkgSrcAbsPath: path.resolve(HERE, '..', '..', 'src', 'index.ts'),
@@ -525,6 +540,8 @@ async function cmdStatus(args: string[]): Promise<number> {
   });
   const daemonUrl = config.api;
   const client = new DkgClient({ config });
+  const heldBack = heldBackTokenHelp(config);
+  if (heldBack) console.error(heldBack);
 
   console.log(`Daemon:    ${daemonUrl}`);
   let projects;

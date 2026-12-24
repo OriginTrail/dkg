@@ -2,7 +2,7 @@ packages:
   - "packages/*"
   - "packages/cli/test-fixtures/sample-kafka-plugin"
   - "packages/cli/test-fixtures/sample-kafka-extension"
-  - "demo"
+  - "examples/demo"
   - "devnet/ack-candidate-isolation"
   - "devnet/openclaw-persist-turn"
   - "devnet/agent-provenance"

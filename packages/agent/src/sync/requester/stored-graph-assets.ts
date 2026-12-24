@@ -6,7 +6,7 @@ import { heldMetadataControlsMatchReplay } from './held-metadata-controls.js';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import type { GraphScopedDescriptor } from '../durable-integrity.js';
 import { verifyExactGraphContent } from '../../exact-graph-content-verifier.js';
-import { commitmentFromDescriptor, type FinalizedVmAssetCommitment } from './finalized-vm-asset-commitment.js';
+import { commitmentFromDescriptor, type CommittedGraphScopedDescriptor, type FinalizedVmAssetCommitment } from './finalized-vm-asset-commitment.js';
 
 export type HeldGraphScopedAssetEvidence =
   | { readonly kind: 'confirmed'; readonly commitment: FinalizedVmAssetCommitment }
@@ -16,9 +16,11 @@ export type HeldGraphScopedAssetEvidence =
 const HOLDINGS_READ_CHUNK = 200;
 const AUTHENTICATED_SUB_GRAPH = 'http://dkg.io/ontology/authenticatedSubGraphName';
 
-export interface HeldGraphScopedAssetsRequest {
+export interface HeldGraphScopedAssetsRequest<Descriptor = GraphScopedDescriptor> {
   readonly contextGraphId: string;
-  readonly descriptors: readonly GraphScopedDescriptor[];
+  readonly descriptors: readonly Descriptor[];
+  /** Also take a copy that publish or finalization wrote here. Sync leaves this off and replays such a copy once. */
+  readonly acceptLocalAttribution?: boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -34,7 +36,7 @@ export interface HeldGraphScopedAssetsRequest {
  */
 export async function readHeldGraphScopedAssets(
   store: TripleStore,
-  request: HeldGraphScopedAssetsRequest,
+  request: HeldGraphScopedAssetsRequest<CommittedGraphScopedDescriptor>,
   chunkSize = HOLDINGS_READ_CHUNK,
   confirmation: 'confirmed' | 'integrity-only' = 'confirmed',
 
@@ -80,7 +82,7 @@ export async function readHeldGraphScopedAssets(
     for (const descriptor of eligible) {
       request.signal?.throwIfAborted();
       if (!await heldMetadataControlsMatchReplay(store, metaGraph, descriptor.ual,
-        rowsBySubject.get(descriptor.ual) ?? [], options)) continue;
+        rowsBySubject.get(descriptor.ual) ?? [], options, request.acceptLocalAttribution)) continue;
       const content = await verifyExactGraphContent(store, {
         graphUri: descriptor.assertionGraph,
         publicTripleCount: descriptor.publicTripleCount,
@@ -113,7 +115,7 @@ export function heldGraphScopedAssetsReader(
 }
 
 function holdsDescriptor(
-  descriptor: GraphScopedDescriptor,
+  descriptor: CommittedGraphScopedDescriptor,
   stored: GraphKnowledgeAssetMetadataRead,
   confirmation: 'confirmed' | 'integrity-only',
 ): boolean {

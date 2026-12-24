@@ -59,6 +59,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { mayReceiveFileToken } from './token-address.mjs';
 
 // ── Constants ─────────────────────────────────────────────────
 const EVENT = process.argv[2] ?? 'unknown';
@@ -172,7 +173,7 @@ function findConfigFile(start) {
   }
 }
 
-function loadConfig() {
+export function loadConfig() {
   const envApi = process.env.DKG_API ?? process.env.DEVNET_API;
   const envToken = process.env.DKG_TOKEN ?? process.env.DEVNET_TOKEN;
   const envProject = process.env.DKG_PROJECT;
@@ -189,7 +190,9 @@ function loadConfig() {
     }
   }
 
+  const api = fromFile.node?.api ?? envApi ?? DEFAULT_API;
   let token = envToken ?? fromFile.node?.token ?? '';
+  let tokenSource = envToken === undefined && token ? cfgPath : null;
   if (!token && fromFile.node?.tokenFile && cfgPath) {
     try {
       // Expand a leading `~/` (or bare `~`) before deciding absolute-vs-relative.
@@ -208,13 +211,18 @@ function loadConfig() {
       const raw = fs.readFileSync(abs, 'utf-8');
       const line = raw.split('\n').find((l) => l.trim() && !l.startsWith('#'));
       token = (line ?? '').trim();
+      tokenSource = abs;
     } catch (err) {
       log(`tokenFile read failed: ${err?.message ?? err}`);
     }
   }
+  if (tokenSource && token && !mayReceiveFileToken(api, fromFile.node?.api)) {
+    log(`the token in ${tokenSource} is not sent to ${api}; set DKG_TOKEN to that node's own token`);
+    token = process.env.DKG_AUTH ?? '';
+  }
 
   return {
-    api: fromFile.node?.api ?? envApi ?? DEFAULT_API,
+    api,
     token,
     project: fromFile.contextGraph ?? fromFile.project ?? envProject ?? null,
     agent: fromFile.agent?.uri ?? envAgent ?? null,

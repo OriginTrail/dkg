@@ -1,3 +1,4 @@
+import { hostOnlyRpcText } from '@origintrail-official/dkg-chain';
 import { Logger } from '@origintrail-official/dkg-core';
 import type { ActiveLogExporterMode } from '../telemetry-config.js';
 import {
@@ -157,10 +158,31 @@ export function startDaemonLogController(opts: {
   };
 }
 
+/**
+ * An error's message, followed by those of the errors that caused it. The chain
+ * adapter keeps RPC keys out of its own messages, but not out of the errors it
+ * gives as the cause, so those name only the host of a URL.
+ */
+function describeWithCauses(error: unknown): string {
+  const messages: string[] = [];
+  const seen = new Set<unknown>();
+  let current = error;
+  do {
+    seen.add(current);
+    // Node leaves the message of some errors empty (a refused connection to several addresses) and sets only the code.
+    const message = current instanceof Error
+      ? current.message || (current as NodeJS.ErrnoException).code || current.name
+      : String(current);
+    messages.push(messages.length === 0 ? message : hostOnlyRpcText(message));
+    current = current instanceof Error ? current.cause : undefined;
+  } while (current !== undefined && !seen.has(current));
+  return messages.join('; caused by: ');
+}
+
 /** Preserve a startup failure in the log before cleanup detaches its writer. */
 export function startupFailureCleanup(log: (message: string) => void, cleanup: () => Promise<void>) {
   return async (error: unknown): Promise<void> => {
-    log(`[startup] Failed: ${error instanceof Error ? error.message : String(error)}`);
+    log(`[startup] Failed: ${describeWithCauses(error)}`);
     await cleanup();
   };
 }

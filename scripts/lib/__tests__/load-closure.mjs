@@ -148,6 +148,10 @@ export const UNFOLLOWED_LOADS = new Map([
   ['packages/cli/test/devnet-publish-helpers-smoke.test.ts: toWslPath(scriptPath)',
     'scripts/devnet-publish-helpers.sh (scriptPath), converted to a WSL path on Windows; the helpers route to the CLI lane'],
   ['packages/cli/test/foreground-supervisor-command.test.ts: harnessPath', 'a supervisor harness the test writes to a temporary directory'],
+  ['packages/mcp-dkg/scripts/mcp-registry/promotion.mjs: publisher',
+    'the downloaded mcp-publisher binary, outside the repository, or Node running the recording script its test writes'],
+  ['scripts/testing/owned-process.mjs: command',
+    'the program its callers own: for the MCP start-up check, npx with a published package, or the fixture or built bin its tests pass'],
   // Runners that escape into injectable code (a default, an io object), which
   // may call them with anything.
   ['bench/support/profile-process.mjs: spawnProcess = spawn', 'the command its callers profile, through an injectable spawn'],

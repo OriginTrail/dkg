@@ -547,7 +547,7 @@ describe('loadNetworkConfig', () => {
         chainId: 'base:8453',
         rpcUrl: 'https://mainnet.base.org',
         // Default multi-RPC backups shipped with the overlay (failover engine).
-        rpcUrls: ['https://base-rpc.publicnode.com', 'https://base.drpc.org'],
+        rpcUrls: ['https://base-rpc.publicnode.com', 'https://base.gateway.tenderly.co'],
         walletRpcUrls: ['https://mainnet.base.org', 'https://base-rpc.publicnode.com', 'https://base.drpc.org'],
         hubAddress: '0x99Aa571fD5e681c2D27ee08A7b7989DB02541d13',
         // Relays populated + pre-deployment gate lifted (#1292).
@@ -1690,11 +1690,17 @@ describe('resolveChainConfig (field-level merge)', () => {
   it('threads the shipped network rpcUrls defaults through to the failover engine (real overlays)', async () => {
     const { _resetNetworkConfigCache } = await import('../src/config.js');
     const overlays = [
-      { name: 'mainnet-base', primary: 'https://mainnet.base.org', backups: ['https://base-rpc.publicnode.com', 'https://base.drpc.org'] },
+      {
+        name: 'mainnet-base',
+        primary: 'https://mainnet.base.org',
+        // The second one serves logs of any age, which browser wallets don't read.
+        backups: ['https://base-rpc.publicnode.com', 'https://base.gateway.tenderly.co'],
+        wallet: ['https://mainnet.base.org', 'https://base-rpc.publicnode.com', 'https://base.drpc.org'],
+      },
       { name: 'mainnet-gnosis', primary: 'https://rpc.gnosischain.com', backups: ['https://gnosis-rpc.publicnode.com', 'https://gnosis.drpc.org'] },
       { name: 'testnet', primary: 'https://sepolia.base.org', backups: ['https://base-sepolia-rpc.publicnode.com', 'https://base-testnet.api.pocket.network'] },
     ];
-    for (const { name, primary, backups } of overlays) {
+    for (const { name, primary, backups, wallet = [primary, ...backups] } of overlays) {
       _resetNetworkConfigCache();
       const network = await loadNetworkConfig(name);
       const merged = resolveChainConfig({}, network);
@@ -1702,8 +1708,38 @@ describe('resolveChainConfig (field-level merge)', () => {
       // inherited so the adapter builds a multi-RPC FallbackProvider.
       expect(merged?.rpcUrl).toBe(primary);
       expect(merged?.rpcUrls).toEqual(backups);
-      expect(merged?.walletRpcUrls).toEqual([primary, ...backups]);
+      expect(merged?.walletRpcUrls).toEqual(wallet);
     }
+  });
+
+  describe('a backup list that an earlier `dkg init` saved', () => {
+    // What init wrote into config.json when these were the networks' lists.
+    const BASE = ['https://base-rpc.publicnode.com', 'https://base.drpc.org'];
+    const BASE_SEPOLIA = ['https://base-sepolia-rpc.publicnode.com', 'https://base-sepolia.drpc.org'];
+    const BASE_NOW = ['https://base-rpc.publicnode.com', 'https://base.gateway.tenderly.co'];
+    const BASE_SEPOLIA_NOW = ['https://base-sepolia-rpc.publicnode.com', 'https://base-testnet.api.pocket.network'];
+    const PRIVATE = 'https://private.example/rpc';
+    const LOCAL = 'http://127.0.0.1:8545';
+
+    it.each([
+      // An exact copy may be one that nobody chose, so the node follows its network.
+      ['an exact copy', 'mainnet-base', { rpcUrls: BASE }, BASE_NOW],
+      ['an exact copy on the testnet', 'testnet', { rpcUrls: BASE_SEPOLIA }, BASE_SEPOLIA_NOW],
+      ['an exact copy beside a private endpoint', 'mainnet-base', { rpcUrl: PRIVATE, rpcUrls: BASE }, BASE_NOW],
+      ['an exact copy beside a chain node on the same machine', 'mainnet-base', { rpcUrl: LOCAL, rpcUrls: BASE }, BASE_NOW],
+      // Anything else is a choice and stays.
+      ['another order', 'mainnet-base', { rpcUrls: [...BASE].reverse() }, [...BASE].reverse()],
+      ['one more entry', 'mainnet-base', { rpcUrls: [...BASE, PRIVATE] }, [...BASE, PRIVATE]],
+      ['one entry less', 'mainnet-base', { rpcUrls: [BASE[0]!] }, [BASE[0]!]],
+      ['no backups at all', 'mainnet-base', { rpcUrls: [] }, []],
+      ['the former list of another network', 'mainnet-base', { rpcUrls: BASE_SEPOLIA }, BASE_SEPOLIA],
+    ])('%s', async (_case, name, chain: { rpcUrl?: string; rpcUrls: string[] }, expected) => {
+      const network = await loadNetworkConfig(name);
+      const merged = resolveChainConfig({ chain }, network);
+
+      expect(merged?.rpcUrls).toEqual(expected);
+      expect(merged?.rpcUrl).toBe(chain.rpcUrl ?? network?.chain?.rpcUrl);
+    });
   });
 
   it('keeps wallet-public RPCs separate from operator private RPC overrides', () => {

@@ -535,6 +535,20 @@ describe('the marketplace routes', () => {
       chain.listBuyerAccounts = listBuyerAccounts;
     }
   });
+
+  it('answer an account-list read that fails at once in the same way, instead of failing', async () => {
+    const listBuyerAccounts = chain.listBuyerAccounts.bind(chain);
+    chain.listBuyerAccounts = () => Promise.reject(new Error('RPC_ENDPOINTS_EXHAUSTED: every endpoint failed (https://rpc.example/v2/PRIVATE_KEY_123)'));
+    try {
+      for (const path of ['/api/marketplace/funding', '/api/marketplace/accounts']) {
+        const { status, body } = await api('GET', path);
+        expect(status).toBe(200);
+        expect(body).toMatchObject({ accounts: [], accountsPending: true, accountsError: 'RPC_ENDPOINTS_EXHAUSTED: every endpoint failed ([rpc])' });
+      }
+    } finally {
+      chain.listBuyerAccounts = listBuyerAccounts;
+    }
+  });
 });
 
 describe("the daemon's buyer at boot", () => {
