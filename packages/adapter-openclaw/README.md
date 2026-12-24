@@ -35,6 +35,12 @@ If the second command says `command not found: dkg`, npm's folder for global com
 "$(npm prefix -g)/bin/dkg" openclaw setup
 ```
 
+In PowerShell on Windows:
+
+```powershell
+& "$(npm prefix -g)\dkg.cmd" openclaw setup
+```
+
 The setup flow is non-interactive and idempotent. It writes `~/.dkg/config.json`, merges the adapter into `~/.openclaw/openclaw.json` (including the adapter's runtime config under `plugins.entries.adapter-openclaw.config`), writes the adapter's workspace scratch state under `<workspace>/.dkg-adapter`, starts the daemon if requested, and verifies the node.
 
 The node UI's right-panel "Connect OpenClaw" button runs this same setup flow in-process — clicking it from a fresh install is equivalent to running `dkg openclaw setup` on the command line (issue #198).
