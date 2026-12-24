@@ -44,9 +44,13 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
     if (params.unchanged && held === replacements.length && !params.shouldQuarantineCommitted?.()) {
       return params.unchanged();
     }
+    for (const asset of assets) {
+      await removeCopyOfReplacedVersion(params.store, asset);
+      // A run cancelled meanwhile stops here, with the version the node holds still in place.
+      assertCurrent();
+    }
     // Once dispatched, publication and any quarantine drain under every lock.
     const { signal: _signal, ...commitOptions } = options;
-    for (const asset of assets) await removeCopyOfReplacedVersion(params.store, asset);
     await params.publish(replacements, commitOptions);
     if (params.shouldQuarantineCommitted?.()) {
       await params.quarantine(replacements.map(a => ({ ...a, graphQuads: [], metadataQuads: [] })), commitOptions);
