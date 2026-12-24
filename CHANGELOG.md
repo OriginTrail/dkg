@@ -25,7 +25,7 @@ All notable changes to the DKG V10 node are documented here. The format is based
   just read, removes those they emptied, and starts over only after a write
   whose graphs it does not know or whose effect it could not read. Writes to
   one graph at the same time no longer make the node read the whole list
-  either, unless they keep emptying that graph.
+  either, unless they keep emptying that graph. (#4405)
 
 ## [10.2.3] - 2026-12-23
 
