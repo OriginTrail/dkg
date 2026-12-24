@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ensureDkgNodeConfig, fundWalletsBestEffort, startDaemon } from '@origintrail-official/dkg-core';
 import { disconnectHermesProfile, planHermesSetup, resolveHermesProfile, restoreHermesProfile, runDisconnect, runDoctor, runHermesSetup, runReconnect, runStatus, runUninstall, runVerify, setupHermesProfile, uninstallHermesProfile, verifyHermesProfile } from '../src/setup.js';
 
-const fault = vi.hoisted(() => ({ read: new Map<string, unknown>(), write: new Map<string, unknown>(), modeAtWrite: new Map<string, number | undefined>(), chmod: false, noPlugin: false }));
+const fault = vi.hoisted(() => ({ read: new Map<string, unknown>(), write: new Map<string, unknown>(), modeAtWrite: new Map<string, number | undefined>(), chmod: false, chown: false, noPlugin: false }));
 vi.mock('node:fs', async (importOriginal) => {
   const real = await importOriginal<typeof import('node:fs')>();
   return { ...real,
@@ -22,6 +22,10 @@ vi.mock('node:fs', async (importOriginal) => {
     chmodSync: (...args: Parameters<typeof real.chmodSync>) => {
       if (fault.chmod) throw new Error('POSIX modes unavailable');
       return real.chmodSync(...args);
+    },
+    fchownSync: (...args: Parameters<typeof real.fchownSync>) => {
+      if (fault.chown) throw new Error('not permitted');
+      return real.fchownSync(...args);
     },
   };
 });
@@ -58,7 +62,7 @@ beforeEach(() => {
   vi.mocked(ensureDkgNodeConfig).mockReset();
 });
 afterEach(() => {
-  fault.read.clear(); fault.write.clear(); fault.modeAtWrite.clear(); fault.chmod = false; fault.noPlugin = false;
+  fault.read.clear(); fault.write.clear(); fault.modeAtWrite.clear(); fault.chmod = false; fault.chown = false; fault.noPlugin = false;
   vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
 });
@@ -123,6 +127,69 @@ describe('provider restoration', () => {
     fault.write.set(join(home, 'config.yaml'), failure);
     expect(restoreHermesProfile({ hermesHome: home }).path).toBe('backup-file');
     expect(readFileSync(join(home, 'config.yaml'), 'utf8')).toContain('provider: old');
+  });
+  describe('from the backup file, over a config.yaml that lost its memory block', () => {
+    const original = 'memory:\n  provider: old\n  api_key: fixture\n';
+    const live = () => join(home, 'config.yaml');
+    const backup = () => state().priorMemoryProvider.configBackupPath;
+    // Modes mean nothing on Windows.
+    const access = () => { const { gid, mode } = statSync(live()); return process.platform === 'win32' ? {} : { gid, mode: mode & 0o777 }; };
+    function prepare(mode: number, olderBackup = true) {
+      config(original); chmodSync(live(), mode);
+      setup();
+      if (olderBackup) chmodSync(backup(), 0o644);
+      config('user: edited\n');
+    }
+    function restores() {
+      expect(restoreHermesProfile({ hermesHome: home })).toMatchObject({ ok: true, path: 'backup-file' });
+      expect(readFileSync(live(), 'utf8')).toBe(original);
+    }
+
+    it('keeps the file of its owner when a group member runs setup and restore', () => {
+      fault.chown = true;
+      prepare(0o660, false);
+      const { ino } = statSync(live()); const before = access();
+      restores();
+      expect(statSync(live()).ino).toBe(ino);
+      expect(access()).toEqual(before);
+      expect(existsSync(backup())).toBe(false);
+    });
+    it('keeps the group of the file when an older backup has another one', () => {
+      prepare(0o640);
+      const own = statSync(live()).gid;
+      const other = process.getgroups?.().find((gid) => gid !== own);
+      if (other !== undefined) { chownSync(live(), -1, other); chmodSync(live(), 0o640); chownSync(backup(), -1, own); }
+      const before = access();
+      restores();
+      expect(access()).toEqual(before);
+    });
+    it('restores from an older backup whose mode it may not change', () => {
+      prepare(0o600);
+      const before = access();
+      fault.chmod = true;
+      restores();
+      expect(access()).toEqual(before);
+    });
+    it('gives its owner a usable file when the present one is at mode 0000', () => {
+      prepare(0o600);
+      chmodSync(live(), 0);
+      restores();
+      if (process.platform !== 'win32') expect(statSync(live()).mode & 0o777).toBe(0o600);
+    });
+    it('keeps a symlinked config.yaml a link', () => {
+      const target = join(root, 'dotfiles.yaml');
+      prepare(0o600);
+      renameSync(live(), target); symlinkSync(target, live());
+      restores();
+      expect(lstatSync(live()).isSymbolicLink()).toBe(true);
+      expect(readFileSync(target, 'utf8')).toBe(original);
+    });
+    it('leaves the present file alone when the backup cannot be read', () => {
+      prepare(0o600);
+      fault.read.set(backup(), new Error('permission denied'));
+      expect(restoreHermesProfile({ hermesHome: home })).toMatchObject({ ok: false, restoreError: expect.stringContaining('permission denied') });
+      expect(readFileSync(live(), 'utf8')).toBe('user: edited\n');
+    });
   });
   it('reports corrupt backups and preserves failed restore evidence', () => {
     config('memory:\n  provider: old\n'); setup();

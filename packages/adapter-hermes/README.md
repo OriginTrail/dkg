@@ -196,8 +196,10 @@ never overwritten by re-runs or interrupted re-attempts.
 Restore is invoked by `dkg hermes disconnect --restore-provider`,
 `dkg hermes uninstall` (unconditional), and the Node UI Disconnect button
 (unconditional). It tries surgical line-rewrite of `memory.provider` first
-(preserving unrelated `config.yaml` edits), then falls back to atomic rename
-of the captured backup file. Restore failure does not roll back disconnect —
+(preserving unrelated `config.yaml` edits), then falls back to writing the
+captured backup into `config.yaml`, which keeps its owner, group and mode; the
+backup is removed after that. If `config.yaml` is gone or can't be written, the
+backup is renamed to it. Restore failure does not roll back disconnect —
 the integration stays disconnected and the restore error surfaces as a
 warning on the Node UI row.
 

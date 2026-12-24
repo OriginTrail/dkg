@@ -180,6 +180,33 @@ describe('file permissions', () => {
     expectMode(result.rejectedPath!, mode);
   });
 
+  it('restores a settings.json its owner can use when the present one is at mode 0000', () => {
+    writeSettings(original);
+    chmodSync(settingsPath(), 0o600);
+    setup();
+    chmodSync(settingsPath(), 0);
+    expect(restorePrimeAgentProfile({ agentDir })).toMatchObject({ ok: true, path: 'backup-file' });
+    expect(readSettings(settingsPath())).toEqual(original);
+    expectMode(settingsPath(), 0o600);
+  });
+
+  it('keeps the group and its access when a group member may not give the files to their owner', () => {
+    const chown = fs.fchownSync;
+    vi.spyOn(fs, 'fchownSync').mockImplementation((file, uid, gid) => {
+      if (uid !== -1) throw new Error('not permitted');
+      chown(file, uid, gid);
+    });
+    writeSettings(original);
+    chmodSync(settingsPath(), 0o660);
+    const { gid } = statSync(settingsPath());
+    setup();
+    expectMode(backupPath(), 0o660);
+    writeFileSync(settingsPath(), '{unfinished');
+    expect(restorePrimeAgentProfile({ agentDir })).toMatchObject({ ok: true, path: 'backup-file' });
+    expectMode(settingsPath(), 0o660);
+    expect(statSync(settingsPath()).gid).toBe(gid);
+  });
+
   it('makes an existing adapter config private before the bridge token goes into it', () => {
     setup();
     const configPath = join(profile().stateDir, ADAPTER_CONFIG_FILENAME);

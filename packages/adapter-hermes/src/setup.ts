@@ -5,9 +5,9 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   fundWalletsBestEffort,
-  renameWithoutWideningSync,
   resolveDkgConfigHome,
   resolveDkgHome,
+  restoreBackupSync,
   startDaemon,
   writeCopyLikeSync,
   type FundWalletsNetworkConfig,
@@ -467,9 +467,9 @@ export function uninstallHermesProfile(options: HermesSetupOptions = {}): Hermes
  *      edits made to `config.yaml` after setup. Verify post-restore
  *      via `findConfiguredMemoryProvider(post) === captured.provider`
  *      before reporting success — mismatch falls through to backup-file.
- *   3. Backup-file fallback: atomic rename of `state.priorMemoryProvider.configBackupPath`
- *      over `config.yaml`. Loses any post-setup user edits but is the
- *      whole-file safety net. Same post-restore verification.
+ *   3. Backup-file fallback: `state.priorMemoryProvider.configBackupPath` is written
+ *      into `config.yaml` and removed (renamed if that can't be written). Loses
+ *      post-setup user edits; whole-file safety net. Same verification.
  *   4. If both surgical AND backup-file fail (or both produce a
  *      verification mismatch), `path: 'failed'`, `ok: false`,
  *      populated `restoreError`.
@@ -530,13 +530,13 @@ export function restoreHermesProfile(req: HermesRestoreRequest = {}): HermesRest
     surgicalError = 'config.yaml does not exist; cannot rewrite in place';
   }
 
-  // Path 2: backup-file fallback. Atomic rename of the captured
-  // backup over config.yaml, never with a wider mode than config.yaml has
-  // (older backups are 0644). Fails when it is missing or unreadable.
+  // Path 2: backup-file fallback. Write the captured backup into
+  // config.yaml, which keeps its owner, group and mode, or rename it there.
+  // Fails when the backup is missing (deleted by user) or unreadable.
   let backupError: string | undefined;
   if (existsSync(captured.configBackupPath)) {
     try {
-      renameWithoutWideningSync(captured.configBackupPath, profile.configPath);
+      restoreBackupSync(captured.configBackupPath, profile.configPath);
       const post = findConfiguredMemoryProvider(readFileSync(profile.configPath, 'utf-8'));
       if (post === captured.provider) {
         return {

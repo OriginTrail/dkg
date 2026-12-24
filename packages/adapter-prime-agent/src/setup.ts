@@ -417,8 +417,8 @@ export function restorePrimeAgentProfile(req: PrimeAgentRestoreRequest = {}): Pr
           rejectedPath = `${profile.settingsPath}.rejected.${Date.now()}`;
           renameSync(profile.settingsPath, rejectedPath);
         }
-        // Older backups are 0644 whatever settings.json was, so the replaced file's mode counts too.
-        writeCopyLikeSync(profile.settingsPath, readFileSync(backup), ...(rejectedPath ? [rejectedPath] : []), backup);
+        // Older backups are 0644 whatever settings.json was, so only the users of the replaced file get access.
+        writeCopyLikeSync(profile.settingsPath, readFileSync(backup), backup, rejectedPath);
         const post = readSettings(profile.settingsPath);
         const stillThere = Array.isArray(post.extensions) && post.extensions.some(isOwned);
         if (stillThere) {

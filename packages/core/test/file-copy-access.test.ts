@@ -3,7 +3,7 @@ import { chmodSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync, syml
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { renameWithoutWideningSync, writeCopyLikeSync } from '../src/file-copy-access.js';
+import { restoreBackupSync, writeCopyLikeSync } from '../src/file-copy-access.js';
 
 vi.mock('node:fs', async (original) => ({ ...await original<typeof fs>() }));
 
@@ -43,6 +43,14 @@ describe('writeCopyLikeSync', () => {
     expect(readFileSync(at('copy'), 'utf8')).toBe('content');
   });
 
+  it('leaves no half-written copy behind', () => {
+    const original = file('config', 'original', 0o600);
+    const write = fs.writeFileSync;
+    vi.spyOn(fs, 'writeFileSync').mockImplementationOnce((copy) => { write(copy, 'con'); refuse(); });
+    expect(() => writeCopyLikeSync(at('copy'), 'content', original)).toThrow('not permitted');
+    expect(fs.existsSync(at('copy'))).toBe(false);
+  });
+
   describe('permissions', () => {
     it.each([
       ['0600', 0o600, 0o022], ['0640', 0o640, 0o022], ['0644', 0o644, 0o022], ['0600', 0o600, 0], ['0644', 0o644, 0o077],
@@ -59,7 +67,7 @@ describe('writeCopyLikeSync', () => {
       expect({ uid, gid }).toEqual({ uid: statSync(original).uid, gid: statSync(original).gid });
     });
 
-    it('creates the copy for its owner alone, before the group is set and any content is in it', () => {
+    it('creates the copy for its owner alone, before group and owner are set and any content is in it', () => {
       const original = file('config', 'original', 0o640);
       const before = process.umask(0);
       const seen: unknown[] = [];
@@ -73,15 +81,19 @@ describe('writeCopyLikeSync', () => {
       } finally {
         process.umask(before);
       }
-      expect(seen).toEqual([[posix ? 0o600 : expect.any(Number), 0]]);
+      const ownerOnly = [posix ? 0o600 : expect.any(Number), 0];
+      expect(seen).toEqual([ownerOnly, ownerOnly]);
     });
 
     it.each([
-      ['0640', 0o640, 0o600], ['0660', 0o660, 0o600], ['0644', 0o644, 0o644], ['0664', 0o664, 0o644],
-    ])('gives another group than the one of a %s original only what everyone gets', (_octal, mode, expected) => {
-      vi.spyOn(fs, 'fchownSync').mockImplementation(refuse);
-      writeCopyLikeSync(at('copy'), 'content', file('config', 'original', mode));
+      ['the owner', (uid: number) => uid !== -1, 0o660], ['the owner and the group', () => true, 0o600],
+    ])('when the copy cannot be given %s of the original, only users that had access get it', (_case, refused, expected) => {
+      const original = file('config', 'original', 0o660);
+      const chown = fs.fchownSync;
+      vi.spyOn(fs, 'fchownSync').mockImplementation((copy, uid, gid) => { if (refused(uid)) refuse(); chown(copy, uid, gid); });
+      writeCopyLikeSync(at('copy'), 'content', original);
       expectMode(at('copy'), expected);
+      if (expected === 0o660) expect(statSync(at('copy')).gid).toBe(statSync(original).gid);
     });
 
     it('replaces a wider file or a link at the path instead of writing into it', () => {
@@ -98,36 +110,86 @@ describe('writeCopyLikeSync', () => {
       expect(readFileSync(elsewhere, 'utf8')).toBe('untouched');
     });
 
-    it('takes the permissions all originals give, follows links and skips a missing original', () => {
+    it('follows a link to the original', () => {
       symlinkSync(file('config', 'original', 0o640), at('link'));
-      writeCopyLikeSync(at('copy'), 'content', at('missing'), at('link'), file('backup', 'older', 0o644));
+      writeCopyLikeSync(at('copy'), 'content', at('link'));
       expectMode(at('copy'), 0o640);
-      writeCopyLikeSync(at('copy'), 'content', at('missing'));
-      expectMode(at('copy'), 0o600);
+    });
+
+    it.each([
+      ['0600', 0o600, 0o600], ['0640', 0o640, 0o640], ['0000', 0, 0o600], ['0666', 0o666, 0o644],
+    ])('in place of a %s file, a copy of a 0644 one keeps its owner bits and gives nobody else more', (_octal, mode, expected) => {
+      writeCopyLikeSync(at('copy'), 'content', file('backup', 'older', 0o644), file('rejected', 'broken', mode));
+      expectMode(at('copy'), expected);
     });
   });
 });
 
-describe('renameWithoutWideningSync', () => {
-  it('moves the file over the one at the path', () => {
-    renameWithoutWideningSync(file('backup', 'backup', 0o644), file('config', 'live', 0o644));
+describe('restoreBackupSync', () => {
+  const restore = () => restoreBackupSync(at('backup'), at('config'));
+  const renames = () => vi.spyOn(fs, 'renameSync');
+
+  it.each([['0600', 0o600], ['0660', 0o660], ['0644', 0o644]])('writes into a %s file, which stays the same file, and removes the backup', (_octal, mode) => {
+    const { ino } = statSync(file('config', 'a longer live file', mode));
+    file('backup', 'backup', 0o644);
+    const rename = renames();
+    restore();
+    expect(rename).not.toHaveBeenCalled();
     expect(readFileSync(at('config'), 'utf8')).toBe('backup');
+    expect(statSync(at('config')).ino).toBe(ino);
+    expectMode(at('config'), mode);
     expect(fs.existsSync(at('backup'))).toBe(false);
   });
 
   it.each([
-    ['narrows a wider file', 0o644, 0o600, 0o600],
-    ['keeps a narrower file narrow', 0o600, 0o644, 0o600],
-    ['keeps the mode when nothing is replaced', 0o640, undefined, 0o640],
-  ])('%s', (_case, from, to, expected) => {
-    file('backup', 'backup', from);
-    if (to !== undefined) file('config', 'live', to);
-    const rename = fs.renameSync;
-    let modeAtRename: number | undefined;
-    vi.spyOn(fs, 'renameSync').mockImplementation((...args) => { modeAtRename = modeOf(at('backup')); rename(...args); });
-    renameWithoutWideningSync(at('backup'), at('config'));
+    ['the file is gone', undefined, 0o640, 0o640],
+    ['a 0600 file cannot be written', 0o600, 0o644, 0o600],
+    ['a file without any permission cannot be written', 0, 0o644, 0o600],
+  ])('takes the backup itself when %s', (_case, mode, backupMode, expected) => {
+    file('backup', 'backup', backupMode);
+    if (mode !== undefined) {
+      file('config', 'live', mode);
+      vi.spyOn(fs, 'writeFileSync').mockImplementation(refuse);
+    }
+    restore();
     expect(readFileSync(at('config'), 'utf8')).toBe('backup');
-    if (posix) expect(modeAtRename).toBe(expected);
     expectMode(at('config'), expected);
+    expect(fs.existsSync(at('backup'))).toBe(false);
+  });
+
+  it('restores even when the backup can neither be narrowed nor removed', () => {
+    file('config', 'live', 0o600);
+    file('backup', 'backup', 0o644);
+    vi.spyOn(fs, 'rmSync').mockImplementationOnce(refuse);
+    restore();
+    expect(readFileSync(at('config'), 'utf8')).toBe('backup');
+    expect(fs.existsSync(at('backup'))).toBe(true);
+
+    writeFileSync(at('config'), 'live');
+    vi.spyOn(fs, 'writeFileSync').mockImplementation(refuse);
+    vi.spyOn(fs, 'chmodSync').mockImplementation(refuse);
+    restore();
+    expect(readFileSync(at('config'), 'utf8')).toBe('backup');
+  });
+
+  it('still has the backup after a crash in the middle of the write', () => {
+    file('config', 'live', 0o600);
+    file('backup', 'backup', 0o600);
+    const write = fs.writeFileSync;
+    vi.spyOn(fs, 'writeFileSync').mockImplementationOnce((path) => { write(path, 'bac'); refuse(); });
+    renames().mockImplementationOnce(refuse); // Nothing after the write ran.
+    expect(restore).toThrow('not permitted');
+    expect(readFileSync(at('config'), 'utf8')).toBe('bac');
+    expect(readFileSync(at('backup'), 'utf8')).toBe('backup');
+    restore();
+    expect(readFileSync(at('config'), 'utf8')).toBe('backup');
+  });
+
+  it('leaves the file alone when the backup cannot be read', () => {
+    file('config', 'live', 0o600);
+    file('backup', 'backup', 0o600);
+    vi.spyOn(fs, 'readFileSync').mockImplementationOnce(refuse);
+    expect(restore).toThrow('not permitted');
+    expect([readFileSync(at('config'), 'utf8'), readFileSync(at('backup'), 'utf8')]).toEqual(['live', 'backup']);
   });
 });
