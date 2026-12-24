@@ -72,7 +72,7 @@ import {
 } from './rpc-failover-log.js';
 import { EndpointStickiness, type ReadStickinessIntent } from './endpoint-stickiness.js';
 import { EndpointReadRefusals } from './endpoint-read-refusals.js';
-import { resolveCapMs, type ReadPolicy } from './rpc-read-timeout-policy.js';
+import { localWaitUsedUpAttempt, resolveCapMs, type ReadPolicy } from './rpc-read-timeout-policy.js';
 import { runRpcProviderPass } from './rpc-provider-pass.js';
 export { resolveCapMs, type ReadPolicy } from './rpc-read-timeout-policy.js';
 import {
@@ -86,6 +86,7 @@ import {
   waitForActiveRpcRequest,
   withRpcRequestContext,
   withRpcRequestTimeout,
+  type RpcRequestWindow,
 } from './rpc-request-transport.js';
 import {
   RPC_BROADCAST_ATTEMPT_TIMEOUT_MS,
@@ -808,6 +809,8 @@ export class RpcFailoverClient {
     const configuredAttemptTimeoutMs = options.attemptTimeoutMs(canonical.length);
     let allEndpointsThrottled = true;
     let retryAfterMs: number | undefined;
+    // Attempts that timed out because their requests waited in this node's own admission queue.
+    const timedOutOnLocalWait = new Set<(typeof attempts)[number]>();
     const result = await runRpcProviderPass(attempts, (attempt, index) => {
       // Prepare an immutable budget before observers, then attach it to this
       // attempt's runner so validation and request share the same deadline.
@@ -826,15 +829,24 @@ export class RpcFailoverClient {
         : attemptStartedAt + attemptBudgetMs;
       return async () => {
         const endpoint = attempt.endpoint;
+        let localWaitMs = 0;
+        const onStageEnd = (stage: RpcRequestWindow) => {
+          localWaitMs += stage.localWaitMs;
+          if (stage.expired && attemptBudgetMs !== undefined && localWaitUsedUpAttempt(localWaitMs, attemptBudgetMs)) {
+            timedOutOnLocalWait.add(attempt);
+          }
+        };
         const provider = await this.runProviderAttemptStage(
           () => { attempt.recordStart(); return endpoint.providerForRequest(); },
           attemptDeadlineMs,
           `${label} chainId validation via RPC #${index + 1}`,
+          onStageEnd,
         );
         return this.runProviderAttemptStage(
           () => { attempt.recordStart(); return fn(provider); },
           attemptDeadlineMs,
           `${label} via RPC #${index + 1}`,
+          onStageEnd,
         );
       };
     }, {
@@ -856,6 +868,10 @@ export class RpcFailoverClient {
         } else {
           const hint = errorRetryAfterMs(error);
           if (hint !== undefined) retryAfterMs = Math.max(retryAfterMs ?? 0, hint);
+        }
+        if (timedOutOnLocalWait.has(attempt)) {
+          attempt.recordInconclusive(); // #2949: this node was busy, the endpoint did not fail
+          return;
         }
         attempt.recordFailure(error); // de-prefer a failed backend; remember a refusal
         const canTryNext = options.deadlineMs === undefined || Date.now() < options.deadlineMs;
@@ -917,13 +933,15 @@ export class RpcFailoverClient {
     stage: () => Promise<T>,
     attemptDeadlineMs: number | undefined,
     label: string,
+    onEnd: (stage: RpcRequestWindow) => void,
   ): Promise<T> {
     if (attemptDeadlineMs === undefined) return stage();
     const remainingMs = attemptDeadlineMs - Date.now();
     if (remainingMs <= 0) {
+      onEnd({ expired: true, localWaitMs: 0 });
       throw createRpcTimeoutError(`${label} exceeded its endpoint-attempt deadline`);
     }
-    return withRpcRequestTimeout(remainingMs, label, stage);
+    return withRpcRequestTimeout(remainingMs, label, stage, onEnd);
   }
 
   /**
