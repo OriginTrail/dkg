@@ -3,7 +3,7 @@ import {
   readConfirmedGraphKnowledgeAssetMetadataEnvelope,
   workspacePublicQuadsDigest,
   type ConfirmedGraphKnowledgeAssetMetadataEnvelope,
-  type GraphKnowledgeAssetStoredAccess,
+  type StoredConfirmedGraphKnowledgeAssetMetadataRead,
 } from '@origintrail-official/dkg-publisher';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { verifyExactGraphContent } from './exact-graph-content-verifier.js';
@@ -31,25 +31,32 @@ export type ConfirmedGraphScopedVmInvalidReason =
   | 'content-count'
   | 'content-merkle';
 
+/**
+ * What the metadata says beside the envelope. It is read with it and not judged
+ * here: a copy is verified whatever its context binding and its access state.
+ */
+type StoredBesideEnvelope = Pick<
+  Extract<StoredConfirmedGraphKnowledgeAssetMetadataRead, { state: 'confirmed' }>,
+  'contextBound' | 'access'
+>;
+
 export type ConfirmedGraphScopedVmResolution =
   | { status: 'absent' }
   | { status: 'invalid'; reason: ConfirmedGraphScopedVmInvalidReason }
-  | {
+  | ({
       status: 'verified';
       envelope: ConfirmedGraphKnowledgeAssetMetadataEnvelope;
-      /** Read with the envelope and not judged here: a copy is verified whatever its access state. */
-      access: GraphKnowledgeAssetStoredAccess;
       scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
       quads: Quad[];
       publicQuadsDigest: string;
-    };
+    } & StoredBesideEnvelope);
 
 /** The same answer from the metadata alone. `matched` says nothing about the stored content. */
 export type ConfirmedGraphScopedVmMetadataMatch =
   | Exclude<ConfirmedGraphScopedVmResolution, { status: 'verified' }>
   | ({ status: 'matched' } & Pick<
       Extract<ConfirmedGraphScopedVmResolution, { status: 'verified' }>,
-      'envelope' | 'access' | 'scope'
+      'envelope' | 'scope' | keyof StoredBesideEnvelope
     >);
 
 function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
@@ -101,7 +108,7 @@ export async function matchConfirmedGraphScopedVmMetadata(
     return { status: 'invalid', reason: 'metadata' };
   }
 
-  const { envelope, access } = stored;
+  const { envelope, contextBound, access } = stored;
   let scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
   try {
     scope = createGraphKnowledgeAssetScope(input.ual, envelope.assertionVersion);
@@ -124,7 +131,7 @@ export async function matchConfirmedGraphScopedVmMetadata(
   ) {
     return { status: 'invalid', reason: 'not-current' };
   }
-  return { status: 'matched', envelope, access, scope };
+  return { status: 'matched', envelope, contextBound, access, scope };
 }
 
 async function resolveConfirmedGraphScopedVmAgainst(

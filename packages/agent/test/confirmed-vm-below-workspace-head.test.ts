@@ -48,6 +48,7 @@ type AccessPolicy = 'public' | 'ownerOnly' | 'allowList';
 const META = `did:dkg:context-graph:${CG}/_meta`;
 const DKG = 'http://dkg.io/ontology/';
 const OTHER_ROOT = `0x${'5a'.repeat(32)}`;
+const OTHER_CONTEXT_GRAPH = 'did:dkg:context-graph:elsewhere';
 /** The chain head a reconcile pass starts from. */
 const HEAD = 500;
 
@@ -362,6 +363,8 @@ describe('confirmed VM below a workspace head of another version', () => {
       ['belongs to another batch', () => setMetadata('batchId', integer('8'))],
       ['names another KA', () => setMetadata('kaUal', `did:dkg:otp:20430/${AUTHOR}/8`)],
       ['names another graph', () => setMetadata('assertionGraph', 'urn:other:graph')],
+      ['names no context graph', () => setMetadata('contextGraph')],
+      ['names two context graphs', () => setMetadata('contextGraph', `did:dkg:context-graph:${CG}`, OTHER_CONTEXT_GRAPH)],
       ['belongs to a sub-graph', () => setMetadata('subGraphName', '"elsewhere"')],
       ['was confirmed at another root', () => setMetadata('merkleRoot', `"${OTHER_ROOT}"`)],
       ['names another version', () => setMetadata('assertionVersion', integer(3))],
@@ -398,6 +401,18 @@ describe('confirmed VM below a workspace head of another version', () => {
       await spoil(published);
       const before = await storeRows();
       await expect(reconcile(handler, published.message)).resolves.toBe('no-swm');
+      expect(await storeRows()).toEqual(before);
+    });
+
+    // A caller that names the sub-graph skips the lookup that would refuse such metadata.
+    it('when the copy names another context graph, in a sub-graph the caller names', async () => {
+      const { message } = await publishThenStageNewer({ subGraphName: 'named-scope' });
+      const named = () => reconcile(chainAtVersionOne(message), message, { subGraphName: 'named-scope' });
+      await expect(named()).resolves.toBe('already-confirmed');
+
+      await setMetadata('contextGraph', OTHER_CONTEXT_GRAPH);
+      const before = await storeRows();
+      await expect(named()).resolves.toBe('no-swm');
       expect(await storeRows()).toEqual(before);
     });
 
@@ -450,6 +465,7 @@ describe('confirmed VM below a workspace head of another version', () => {
       ['loses a triple', ({ vmGraph }) => store.deleteByPattern({ graph: vmGraph, subject: 'urn:asset:one' })],
       ['is confirmed at another version of the same root', () => setMetadata('assertionVersion', integer(3))],
       ['gets a damaged access state', () => setMetadata('accessPolicy', '"everyone"')],
+      ['is bound to another context graph', () => setMetadata('contextGraph', OTHER_CONTEXT_GRAPH)],
     ])('when the copy %s while the chain is asked', async (_name, change) => {
       const published = await publishThenStageNewer();
       const { message } = published;
@@ -469,6 +485,11 @@ describe('confirmed VM below a workspace head of another version', () => {
       ['stored with an unknown access policy', async (published: Published) => {
         await stageVersion(published, '2', DRAFT_CONTENT);
         await setMetadata('accessPolicy', '"unknown"');
+        return {};
+      }, 'no-swm'],
+      ['bound to another context graph', async (published: Published) => {
+        await stageVersion(published, '2', DRAFT_CONTENT);
+        await setMetadata('contextGraph', OTHER_CONTEXT_GRAPH);
         return {};
       }, 'no-swm'],
     ])('from its metadata alone when the copy is %s', async (_name, prepare, outcome) => {
@@ -516,6 +537,17 @@ describe('confirmed VM below a workspace head of another version', () => {
       })).resolves.toBe('no-swm');
       expect(readVersion).not.toHaveBeenCalled();
     });
+  });
+
+  it('answers evidence for the confirmed version as stale while the head names a newer one', async () => {
+    const { message } = await publishThenStageNewer();
+    // The recovery that brings the evidence must leave the newer version's lifecycle alone.
+    await expect(reconcile(chainAtVersionOne(message), message, {
+      trustedAssertionEvidence: trustedRecoveryEvidence(message),
+    })).resolves.toBe('stale-target');
+    await expect(resolveKnowledgeAssetWorkspaceHead({
+      store, graphManager, contextGraphId: CG, kaUal: UAL,
+    })).resolves.toMatchObject({ assertionVersion: '2' });
   });
 
   it('allows a pass the confirmations its view waits for', async () => {

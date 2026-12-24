@@ -1,4 +1,4 @@
-import { parseGraphKnowledgeAssetStoredAccess, parseWireGraphKnowledgeAssetStructure, parseStoredGraphKnowledgeAssetMetadataEnvelope, GRAPH_KNOWLEDGE_ASSET_STORED_ENVELOPE_PREDICATES, type GraphKnowledgeAssetStoredAccess } from '../src/graph-metadata-envelope.js';
+import { parseConfirmedGraphKnowledgeAssetMetadataRecord, parseWireGraphKnowledgeAssetStructure, parseStoredGraphKnowledgeAssetMetadataEnvelope, GRAPH_KNOWLEDGE_ASSET_STORED_ENVELOPE_PREDICATES, type GraphKnowledgeAssetStoredAccess } from '../src/graph-metadata-envelope.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
   MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri,
@@ -28,15 +28,17 @@ function fixture(privateCount = 0, subGraphName?: string) {
     provenance: { batchId: 7n, txHash: `0x${'11'.repeat(32)}` } } });
 }
 
-async function compareWithReader(rows: readonly Pick<Quad, 'predicate' | 'object'>[]) {
-  const bindings = rows.map(row => ({ ...row }));
+async function compareWithReader(rows: readonly Pick<Quad, 'predicate' | 'object' | 'graph'>[]) {
+  const bindings = rows.map(({ predicate, object }) => ({ predicate, object }));
   const query = vi.fn(async (_sparql: string) => ({ type: 'bindings' as const, bindings }));
   const parsed = parseConfirmedGraphKnowledgeAssetMetadataEnvelope(rows, input);
   const projected = rows.filter(row => GRAPH_KNOWLEDGE_ASSET_ENVELOPE_PREDICATES.includes(row.predicate));
   expect(parseConfirmedGraphKnowledgeAssetMetadataEnvelope(projected, input)).toEqual(parsed);
-  // The IO reader tells the access state of the same rows beside the envelope.
-  expect(await readConfirmedGraphKnowledgeAssetMetadataEnvelope({ query } as unknown as TripleStore, input))
-    .toEqual(parsed.state === 'confirmed' ? { ...parsed, access: parseGraphKnowledgeAssetStoredAccess(rows) } : parsed);
+  // The IO reader answers with the whole record, whose envelope and state are those of the envelope parser.
+  const record = parseConfirmedGraphKnowledgeAssetMetadataRecord(rows, input);
+  expect(record).toEqual(parsed.state === 'confirmed'
+    ? { ...parsed, contextBound: expect.any(Boolean), access: expect.any(Object) } : parsed);
+  expect(await readConfirmedGraphKnowledgeAssetMetadataEnvelope({ query } as unknown as TripleStore, input)).toEqual(record);
   expect(query).toHaveBeenCalledOnce();
   expect(query).toHaveBeenCalledWith(expect.any(String), { source: 'publisher.graphMetadata.read' });
   expect(await readGraphKnowledgeAssetMetadataEnvelope({ query } as unknown as TripleStore, input))
@@ -98,7 +100,7 @@ describe('confirmed graph metadata parser', () => {
 
 describe('access state stored beside a confirmed envelope', () => {
   const access = (...rows: Array<[field: 'accessPolicy' | 'allowedPeer', object: string]>) => (
-    rows.map(([field, object]) => ({ predicate: `${DKG}${field}`, object }))
+    rows.map(([field, object]) => ({ ...fixture()[0]!, predicate: `${DKG}${field}`, object }))
   );
   const confirmedWith = (rows: ReturnType<typeof access>) => [
     ...fixture().filter(row => row.predicate !== `${DKG}accessPolicy`), ...rows,
@@ -115,8 +117,8 @@ describe('access state stored beside a confirmed envelope', () => {
       { state: 'coherent', accessPolicy: 'allowList', allowedPeers: ['peer-b', 'peer-a'] }],
   ])('reads %s', async (_name, rows, expected) => {
     const stored = confirmedWith(rows);
-    expect(parseGraphKnowledgeAssetStoredAccess(stored)).toEqual(expected);
     expect((await compareWithReader(stored)).state).toBe('confirmed');
+    expect(parseConfirmedGraphKnowledgeAssetMetadataRecord(stored, input)).toMatchObject({ contextBound: true, access: expected });
   });
 
   it.each<[string, ReturnType<typeof access>]>([
@@ -136,8 +138,9 @@ describe('access state stored beside a confirmed envelope', () => {
     ),
   ])('refuses %s, and leaves the envelope confirmed', async (_name, rows) => {
     const stored = confirmedWith(rows);
-    expect(parseGraphKnowledgeAssetStoredAccess(stored)).toEqual({ state: 'invalid' });
     expect((await compareWithReader(stored)).state).toBe('confirmed');
+    expect(parseConfirmedGraphKnowledgeAssetMetadataRecord(stored, input))
+      .toMatchObject({ state: 'confirmed', contextBound: true, access: { state: 'invalid' } });
   });
 });
 
@@ -183,6 +186,7 @@ describe('shared structural parsing policies', () => {
       else if (fault === 'wrong-meta-graph') rows = rows.map(row => ({ ...row, graph: 'urn:wrong' }));
       else rows.push({ ...rows[0]!, predicate: `${DKG}${fault}`, object: 'urn:legacy' });
       expect(parseGraphKnowledgeAssetMetadataEnvelope(rows, input).state).toBe('confirmed');
+      expect(parseConfirmedGraphKnowledgeAssetMetadataRecord(rows, input)).toMatchObject({ state: 'confirmed', contextBound: false });
       expect(parseStoredGraphKnowledgeAssetMetadataEnvelope(rows, input)).toEqual({ state: 'invalid' });
       expect(() => parseWireGraphKnowledgeAssetStructure(rows, input.ual)).toThrow();
     });

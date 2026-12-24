@@ -96,13 +96,8 @@ export type GraphKnowledgeAssetStoredAccess =
     }
   | { readonly state: 'invalid' };
 
-/**
- * Decode the stored access rows with the rule that admitted them on the wire.
- * This decides nothing about the envelope, whose consumers accept what they did
- * before. It needs every stored row: the envelope projection above has no
- * access predicates, so its rows always read as `absent`.
- */
-export function parseGraphKnowledgeAssetStoredAccess(
+/** Decode the stored access rows with the rule that admitted them on the wire. */
+function parseStoredAccess(
   rows: readonly Pick<Quad, 'predicate' | 'object'>[],
 ): GraphKnowledgeAssetStoredAccess {
   const objects = metadataObjectsByPredicate(rows);
@@ -309,6 +304,34 @@ export function parseStoredGraphKnowledgeAssetMetadataEnvelope(
     if (structure.ual !== input.ual) throw new Error(`non-canonical kaUal: expected ${structure.ual}`);
     return structure;
   });
+}
+
+/** All that is stored for a KA, decoded together. Only the envelope decides the state. */
+export type StoredConfirmedGraphKnowledgeAssetMetadataRead =
+  | Exclude<ConfirmedGraphKnowledgeAssetMetadataRead, { state: 'confirmed' }>
+  | (Extract<ConfirmedGraphKnowledgeAssetMetadataRead, { state: 'confirmed' }> & {
+      /** Whether the rows also bind the envelope to the context graph asked for, as {@link parseStoredGraphKnowledgeAssetMetadataEnvelope} requires. */
+      contextBound: boolean;
+      access: GraphKnowledgeAssetStoredAccess;
+    });
+
+/**
+ * Decode every row stored for a KA. It takes no projection: rows left out would
+ * read as metadata that never had them. An envelope is confirmed here exactly
+ * when {@link parseConfirmedGraphKnowledgeAssetMetadataEnvelope} says so. The
+ * context binding and the access state are told beside it, for callers that
+ * require them.
+ */
+export function parseConfirmedGraphKnowledgeAssetMetadataRecord(
+  rows: readonly RoutedMetadataRow[], input: { contextGraphId: string; ual: string },
+): StoredConfirmedGraphKnowledgeAssetMetadataRead {
+  const parsed = parseConfirmedGraphKnowledgeAssetMetadataEnvelope(rows, input);
+  if (parsed.state !== 'confirmed') return parsed;
+  return {
+    ...parsed,
+    contextBound: parseStoredGraphKnowledgeAssetMetadataEnvelope(rows, input).state === 'confirmed',
+    access: parseStoredAccess(rows),
+  };
 }
 
 function parseMetadataEnvelope(

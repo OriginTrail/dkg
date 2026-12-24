@@ -47,7 +47,10 @@ import {
   resolveExactVerifiedMemoryCopy,
   reportUnmatchedGraphScopedSwmHead,
 } from '../src/finalization-verified-memory-copy.js';
-import { resolveConfirmedGraphScopedVm } from '../src/confirmed-graph-scoped-vm-resolver.js';
+import {
+  resolveConfirmedGraphScopedVm,
+  resolveLocallyConfirmedGraphScopedVm,
+} from '../src/confirmed-graph-scoped-vm-resolver.js';
 import * as confirmedVm from '../src/confirmed-graph-scoped-vm-resolver.js';
 import { verifyExactGraphContent } from '../src/exact-graph-content-verifier.js';
 import {
@@ -3451,6 +3454,37 @@ describe('graph-scoped finalization handler', () => {
       kaId: PACKED_KA_ID,
       batchId: PACKED_KA_ID,
     })).resolves.toEqual({ status: 'invalid', reason: 'metadata' });
+  });
+
+  // Only the rule for a copy below another workspace version refuses these. The
+  // callers of the shared resolver recognize intact content whatever they say.
+  it.each([
+    ['access state', 'accessPolicy', '"everyone"', { access: { state: 'invalid' }, contextBound: true }],
+    ['context binding', 'contextGraph', 'did:dkg:context-graph:elsewhere', { access: { state: 'coherent' }, contextBound: false }],
+  ])('verifies an intact confirmed copy whatever its %s', async (_name, field, object, reported) => {
+    const { message } = await stageGraph();
+    await handler.handleFinalizationMessage(encodeFinalizationMessage(message), CG);
+    const row = { graph: `did:dkg:context-graph:${CG}/_meta`, subject: UAL, predicate: `http://dkg.io/ontology/${field}` };
+    await store.deleteByPattern(row);
+    await store.insert([{ ...row, object }]);
+
+    const copy = { contextGraphId: CG, ual: UAL, kaId: PACKED_KA_ID, batchId: PACKED_KA_ID };
+    const verified = { status: 'verified', envelope: { assertionVersion: VERSION }, ...reported };
+    await expect(resolveConfirmedGraphScopedVm(store, { ...copy, merkleRoot: message.kcMerkleRoot }))
+      .resolves.toMatchObject(verified);
+    await expect(resolveLocallyConfirmedGraphScopedVm(store, copy)).resolves.toMatchObject(verified);
+  });
+
+  it('settles an intact confirmed copy without a workspace head whatever its access state', async () => {
+    const { message, swmGraph } = await stageGraph();
+    await handler.handleFinalizationMessage(encodeFinalizationMessage(message), CG);
+    await store.dropGraph(swmGraph);
+    await store.deleteByPattern({ graph: graphManager.sharedMemoryMetaUri(CG), subject: `${UAL}#dkg-swm-head` });
+    const policy = { graph: `did:dkg:context-graph:${CG}/_meta`, subject: UAL, predicate: 'http://dkg.io/ontology/accessPolicy' };
+    await store.deleteByPattern(policy);
+    await store.insert([{ ...policy, object: '"everyone"' }]);
+
+    await expect(reconcileGraphScoped(makePublicReconcileHandler(message), message)).resolves.toBe('already-confirmed');
   });
 
   it('uses one verifier for exact graph content, count, root, and digest checks', async () => {

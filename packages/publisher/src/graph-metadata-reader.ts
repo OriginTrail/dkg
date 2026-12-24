@@ -1,16 +1,15 @@
 import { assertSafeGraphIriForSparql } from './metadata-iri.js';
 // SPDX-License-Identifier: Apache-2.0
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
-import { parseConfirmedGraphKnowledgeAssetMetadataEnvelope, parseGraphKnowledgeAssetMetadataEnvelope,
-  parseGraphKnowledgeAssetStoredAccess, type ConfirmedGraphKnowledgeAssetMetadataRead,
-  type GraphKnowledgeAssetMetadataRead, type GraphKnowledgeAssetStoredAccess,
+import { parseConfirmedGraphKnowledgeAssetMetadataRecord, parseGraphKnowledgeAssetMetadataEnvelope,
+  type GraphKnowledgeAssetMetadataRead, type StoredConfirmedGraphKnowledgeAssetMetadataRead,
 } from './graph-metadata-envelope.js';
 
 async function readGraphKnowledgeAssetMetadataRows(
   store: TripleStore,
   contextGraphId: string,
   ual: string,
-): Promise<ReadonlyArray<Pick<Quad, 'predicate' | 'object'>>> {
+): Promise<ReadonlyArray<Pick<Quad, 'predicate' | 'object' | 'graph'>>> {
   const metaGraph = `did:dkg:context-graph:${contextGraphId}/_meta`;
   assertSafeGraphIriForSparql(metaGraph);
   assertSafeGraphIriForSparql(ual);
@@ -30,14 +29,9 @@ async function readGraphKnowledgeAssetMetadataRows(
   return result.bindings.map((row) => ({
     predicate: row['predicate']!,
     object: row['object']!,
+    graph: metaGraph,
   }));
 }
-
-/** A stored read also tells the access state of the same rows; an envelope is confirmed whatever that is. */
-export type StoredConfirmedGraphKnowledgeAssetMetadataRead =
-  | Exclude<ConfirmedGraphKnowledgeAssetMetadataRead, { state: 'confirmed' }>
-  | (Extract<ConfirmedGraphKnowledgeAssetMetadataRead, { state: 'confirmed' }>
-    & { access: GraphKnowledgeAssetStoredAccess });
 
 /**
  * Read the immutable subset needed to recognize an exact, already-confirmed
@@ -49,8 +43,7 @@ export async function readConfirmedGraphKnowledgeAssetMetadataEnvelope(
   input: { contextGraphId: string; ual: string },
 ): Promise<StoredConfirmedGraphKnowledgeAssetMetadataRead> {
   const rows = await readGraphKnowledgeAssetMetadataRows(store, input.contextGraphId, input.ual);
-  const parsed = parseConfirmedGraphKnowledgeAssetMetadataEnvelope(rows, input);
-  return parsed.state === 'confirmed' ? { ...parsed, access: parseGraphKnowledgeAssetStoredAccess(rows) } : parsed;
+  return parseConfirmedGraphKnowledgeAssetMetadataRecord(rows, input);
 }
 
 /** Preserve valid tentative state for consumers which do not require confirmation. */
