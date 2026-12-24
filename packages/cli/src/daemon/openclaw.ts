@@ -298,6 +298,13 @@ export function transportPatchFromOpenClawTarget(
   };
 }
 
+/** What a connect saves when its wait is over. 'connecting' keeps the chat tab, which then shows the error. */
+export function openClawWaitOutcome(config: DkgConfig, health: OpenClawChannelHealthReport) {
+  const runtime = health.ok ? { status: 'ready', ready: true, lastError: null }
+    : { status: 'connecting', ready: false, lastError: health.error ?? null };
+  return { transport: transportPatchFromOpenClawTarget(config, health.target), runtime };
+}
+
 export async function probeOpenClawChannelHealth(
   config: DkgConfig,
   bridgeAuthToken: string | undefined,
