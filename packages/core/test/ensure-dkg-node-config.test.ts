@@ -7,14 +7,27 @@ import { tmpdir } from 'node:os';
 import { ensureDkgNodeConfig, readPersistedNetworkConfigName } from '../src/ensure-dkg-node-config.js';
 
 /**
- * `full` makes writes stop halfway, as on a full disk; `rename` is the code every rename fails with; `foreign` refuses
- * every change of owner. The file calls are the real ones otherwise.
+ * `full` makes writes stop halfway, as on a full disk; `rename` is the code every rename fails with; `create` the code
+ * making a new file fails with; `foreign` refuses every change of owner; `readOnly` says no file may be written. The
+ * file calls are the real ones otherwise, so every case runs the same on every system and for every user.
  */
-const disk = vi.hoisted(() => ({ full: false, rename: '', foreign: false }));
+const disk = vi.hoisted(() => ({ full: false, rename: '', create: '', foreign: false, readOnly: false }));
 vi.mock('node:fs', async (importOriginal) => {
   const real = await importOriginal<typeof import('node:fs')>();
   return {
     ...real,
+    accessSync: (path: string, mode?: number) => {
+      if (disk.readOnly && mode === real.constants.W_OK) {
+        throw Object.assign(new Error(`EACCES: permission denied, access '${path}'`), { code: 'EACCES' });
+      }
+      real.accessSync(path, mode);
+    },
+    openSync: (...args: Parameters<typeof real.openSync>) => {
+      if (disk.create && args[1] === 'wx') {
+        throw Object.assign(new Error(`${disk.create}: open refused`), { code: disk.create });
+      }
+      return real.openSync(...args);
+    },
     renameSync: (from: string, to: string) => {
       if (disk.rename) throw Object.assign(new Error(`${disk.rename}: rename refused`), { code: disk.rename });
       real.renameSync(from, to);
@@ -181,7 +194,7 @@ describe('ensureDkgNodeConfig — config.json is written whole', () => {
   });
 
   afterEach(() => {
-    Object.assign(disk, { full: false, rename: '', foreign: false });
+    Object.assign(disk, { full: false, rename: '', create: '', foreign: false, readOnly: false });
     if (originalEnv === undefined) delete process.env.DKG_HOME;
     else process.env.DKG_HOME = originalEnv;
     rmSync(root, { recursive: true, force: true });
@@ -235,13 +248,14 @@ describe('ensureDkgNodeConfig — config.json is written whole', () => {
   /** The setup went into the file itself: the same file, its permissions, the new name and nothing beside it. */
   const expectWrittenInPlace = (before: ReturnType<typeof made>, name: string) => {
     const after = statSync(path);
-    expect({ ino: after.ino, mode: after.mode & 0o777 }).toEqual({ ino: before.ino, mode: 0o640 });
+    expect({ ino: after.ino, mode: after.mode & 0o777 }).toEqual({ ino: before.ino, mode: before.mode & 0o777 });
     expect(written().name).toBe(name);
     expect(readdirSync(home)).toEqual(['config.json']);
   };
-  const onWindows = (run: () => void) => {
+  /** `run` as on another system: what a refused rename means depends on it. */
+  const onPlatform = (name: NodeJS.Platform, run: () => void) => {
     const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
-    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    Object.defineProperty(process, 'platform', { ...platform, value: name });
     try { run(); } finally { Object.defineProperty(process, 'platform', platform); }
   };
 
@@ -255,15 +269,15 @@ describe('ensureDkgNodeConfig — config.json is written whole', () => {
   it.each(['EPERM', 'EACCES'])('writes a file another program holds on Windows (%s) in place', (code) => {
     const before = made();
     disk.rename = code;
-    onWindows(() => setUp('held'));
+    onPlatform('win32', () => setUp('held'));
     expectWrittenInPlace(before, 'held');
   });
 
-  it.skipIf(process.platform === 'win32').each(['EPERM', 'EACCES', 'ENOSPC'])(
-    'leaves the old config when the rename fails for another reason (%s)', (code) => {
+  it.each([['EPERM', 'linux'], ['EACCES', 'linux'], ['ENOSPC', 'linux'], ['ENOSPC', 'win32']] as const)(
+    'leaves the old config when the rename fails for another reason (%s on %s)', (code, system) => {
       made();
       disk.rename = code;
-      expect(() => setUp('lost')).toThrow(`config.json: ${code}: rename refused`);
+      onPlatform(system, () => expect(() => setUp('lost')).toThrow(`config.json: ${code}: rename refused`));
       expect(readFileSync(path, 'utf-8')).toBe('{}\n');
       expect(readdirSync(home)).toEqual(['config.json']);
     });
@@ -275,34 +289,51 @@ describe('ensureDkgNodeConfig — config.json is written whole', () => {
     expectWrittenInPlace(before, 'theirs');
   });
 
-  it.skipIf(process.getuid?.() === 0)('refuses a config made read-only, as before, and leaves it', () => {
+  it('refuses a config that may not be written, as before, and leaves it', () => {
     made();
     chmodSync(path, 0o440);
-    expect(() => setUp('refused')).toThrow(/Could not save .*config\.json: E(ACCES|PERM)/);
+    disk.readOnly = true;
+    expect(() => setUp('refused')).toThrow(/Could not save .*config\.json: EACCES/);
     expect(readFileSync(path, 'utf-8')).toBe('{}\n');
-    expect(statSync(path).mode & 0o777).toBe(0o440);
+    expect(statSync(path).mode & 0o222).toBe(0);
     expect(readdirSync(home)).toEqual(['config.json']);
   });
 
-  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
-    'writes in place a config linked into a folder where no file can be made', () => {
+  it('leaves a file it did not make, one that has the name its own would take', () => {
+    made();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    const taken = `${path}.tmp.${process.pid}.${(1_000).toString(36)}`;
+    writeFileSync(taken, 'someone else wrote this');
+    try {
+      expect(() => setUp('collided')).toThrow('EEXIST');
+    } finally {
+      now.mockRestore();
+    }
+    expect(readFileSync(taken, 'utf-8')).toBe('someone else wrote this');
+    expect(readFileSync(path, 'utf-8')).toBe('{}\n');
+  });
+
+  it.each(['EACCES', 'EPERM', 'EROFS'])(
+    'writes in place a linked config beside which no file can be made (%s)', (code) => {
       const sealed = join(root, 'sealed');
       mkdirSync(sealed);
       const target = join(sealed, 'config.json');
       writeFileSync(target, '{}\n');
-      chmodSync(target, 0o640);
       symlinkSync(target, path);
-      chmodSync(sealed, 0o555);
-      try {
-        const before = statSync(target);
-        setUp('sealed');
-        expect(lstatSync(path).isSymbolicLink()).toBe(true);
-        const after = statSync(target);
-        expect({ ino: after.ino, mode: after.mode & 0o777 }).toEqual({ ino: before.ino, mode: 0o640 });
-        expect(written(target).name).toBe('sealed');
-        expect(readdirSync(sealed)).toEqual(['config.json']);
-      } finally {
-        chmodSync(sealed, 0o755);
-      }
+      const before = statSync(target);
+      disk.create = code;
+      setUp('sealed');
+      expect(lstatSync(path).isSymbolicLink()).toBe(true);
+      expect(statSync(target).ino).toBe(before.ino);
+      expect(written(target).name).toBe('sealed');
+      expect(readdirSync(sealed)).toEqual(['config.json']);
     });
+
+  it.each(['ENOSPC', 'EIO'])('leaves the old config when making the file beside it fails (%s)', (code) => {
+    made();
+    disk.create = code;
+    expect(() => setUp('lost')).toThrow(`config.json: ${code}: open refused`);
+    expect(readFileSync(path, 'utf-8')).toBe('{}\n');
+    expect(readdirSync(home)).toEqual(['config.json']);
+  });
 });

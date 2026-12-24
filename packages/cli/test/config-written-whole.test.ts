@@ -1,7 +1,8 @@
 /**
  * config.json is written whole: to a file beside it that then replaces it. A save that fails partway, on a full disk
  * say, leaves the old config as it was. Where the file cannot be replaced it is written in place. The file calls here
- * are the real ones unless a test makes a write stop halfway, or a rename or a change of owner fail.
+ * are the real ones unless a test makes a write stop halfway, or a rename, a change of owner or a question whether the
+ * file may be written fail. So every case runs the same on every system and for every user.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
@@ -12,13 +13,39 @@ import { replaceConfigFile } from '../src/config-saves.js';
 
 /**
  * `full` makes writes stop halfway; `rename` is the code every rename fails with; `foreign` refuses every change of
- * owner; `modes` are the permissions of each file right after it was written.
+ * owner; `readOnly` says no file may be written; `modes` are the permissions of each new file right after it was
+ * written.
  */
-const disk = vi.hoisted(() => ({ full: false, rename: '', foreign: false, watch: false, modes: [] as number[] }));
+const disk = vi.hoisted(() => ({
+  full: false, rename: '', foreign: false, readOnly: false, watch: false, modes: [] as number[],
+}));
 vi.mock('node:fs/promises', async (importOriginal) => {
   const real = await importOriginal<typeof import('node:fs/promises')>();
+  const refuseIfFull = async (write: (data: string) => Promise<unknown>, data: string) => {
+    if (!disk.full) return write(data);
+    await write(data.slice(0, 12));
+    throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+  };
   return {
     ...real,
+    access: async (path: string, mode?: number) => {
+      if (disk.readOnly && mode === real.constants.W_OK) {
+        throw Object.assign(new Error(`EACCES: permission denied, access '${path}'`), { code: 'EACCES' });
+      }
+      await real.access(path, mode);
+    },
+    open: async (...args: Parameters<typeof real.open>) => {
+      const file = await real.open(...args);
+      if (args[1] !== 'wx') return file;
+      return {
+        writeFile: async (data: string) => {
+          await refuseIfFull((text) => file.writeFile(text), data);
+          if (disk.watch) disk.modes.push((await file.stat()).mode & 0o777);
+        },
+        sync: () => file.sync(),
+        close: () => file.close(),
+      };
+    },
     rename: async (from: string, to: string) => {
       if (disk.rename) throw Object.assign(new Error(`${disk.rename}: rename refused`), { code: disk.rename });
       await real.rename(from, to);
@@ -28,12 +55,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       await real.chown(path, uid, gid);
     },
     writeFile: async (...[path, data, options]: Parameters<typeof real.writeFile>) => {
-      if (disk.full) {
-        await real.writeFile(path, String(data).slice(0, 12), options);
-        throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
-      }
-      await real.writeFile(path, data, options);
-      if (disk.watch) disk.modes.push((await real.stat(path as string)).mode & 0o777);
+      await refuseIfFull((text) => real.writeFile(path, text, options), String(data));
     },
   };
 });
@@ -50,11 +72,11 @@ describe('saveConfig writes config.json whole', () => {
     await mkdir(home);
     files = new DkgHomeFiles(home);
     json = files.configPath;
-    Object.assign(disk, { full: false, rename: '', foreign: false, watch: false, modes: [] });
+    Object.assign(disk, { full: false, rename: '', foreign: false, readOnly: false, watch: false, modes: [] });
   });
 
   afterEach(async () => {
-    Object.assign(disk, { full: false, rename: '', foreign: false, watch: false });
+    Object.assign(disk, { full: false, rename: '', foreign: false, readOnly: false, watch: false });
     await rm(dir, { recursive: true, force: true });
   });
 
@@ -114,13 +136,14 @@ describe('saveConfig writes config.json whole', () => {
   /** The save went into the file itself: the same file, its permissions, the new name and nothing beside it. */
   const expectWrittenInPlace = async (before: Awaited<ReturnType<typeof made>>, name: string) => {
     const after = await stat(json);
-    expect({ ino: after.ino, mode: after.mode & 0o777 }).toEqual({ ino: before.ino, mode: 0o640 });
+    expect({ ino: after.ino, mode: after.mode & 0o777 }).toEqual({ ino: before.ino, mode: before.mode & 0o777 });
     expect((await files.loadConfig()).name).toBe(name);
     expect(await readdir(home)).toEqual(['config.json']);
   };
-  const onWindows = async (run: () => Promise<void>) => {
+  /** `run` as on another system: what a refused rename means depends on it. */
+  const onPlatform = async (name: NodeJS.Platform, run: () => Promise<unknown>) => {
     const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
-    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    Object.defineProperty(process, 'platform', { ...platform, value: name });
     try { await run(); } finally { Object.defineProperty(process, 'platform', platform); }
   };
 
@@ -134,15 +157,17 @@ describe('saveConfig writes config.json whole', () => {
   it.each(['EPERM', 'EACCES'])('writes a file another program holds on Windows (%s) in place', async (code) => {
     const before = await made();
     disk.rename = code;
-    await onWindows(async () => files.saveConfig(await named('held')));
+    await onPlatform('win32', async () => files.saveConfig(await named('held')));
     await expectWrittenInPlace(before, 'held');
   });
 
-  it.skipIf(process.platform === 'win32').each(['EPERM', 'EACCES', 'ENOSPC'])(
-    'leaves the old config when the rename fails for another reason (%s)', async (code) => {
+  it.each([['EPERM', 'linux'], ['EACCES', 'linux'], ['ENOSPC', 'linux'], ['ENOSPC', 'win32']] as const)(
+    'leaves the old config when the rename fails for another reason (%s on %s)', async (code, system) => {
       await made();
       disk.rename = code;
-      await expect(files.saveConfig(await named('lost'))).rejects.toThrow(`config.json: ${code}: rename refused`);
+      await onPlatform(system, async () => {
+        await expect(files.saveConfig(await named('lost'))).rejects.toThrow(`config.json: ${code}: rename refused`);
+      });
       expect(await readFile(json, 'utf8')).toBe('{}\n');
       expect(await readdir(home)).toEqual(['config.json']);
     });
@@ -154,21 +179,34 @@ describe('saveConfig writes config.json whole', () => {
     await expectWrittenInPlace(before, 'theirs');
   });
 
-  it.skipIf(process.getuid?.() === 0)('refuses a config made read-only, as before, and leaves it', async () => {
+  it('refuses a config that may not be written, as before, and leaves it', async () => {
     await made();
     await chmod(json, 0o440);
-    await expect(files.saveConfig(await named('refused'))).rejects.toThrow(/Could not save .*config\.json: E(ACCES|PERM)/);
+    disk.readOnly = true;
+    await expect(files.saveConfig(await named('refused'))).rejects.toThrow(/Could not save .*config\.json: EACCES/);
     expect(await readFile(json, 'utf8')).toBe('{}\n');
-    expect((await stat(json)).mode & 0o777).toBe(0o440);
+    expect((await stat(json)).mode & 0o222).toBe(0);
     expect(await readdir(home)).toEqual(['config.json']);
   });
 
-  /** File calls with which no new file can be made: writing one that must not be there yet fails with `code`. */
+  it('leaves a file it did not make, one that has the name its own would take', async () => {
+    await made();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    const taken = `${json}.tmp.${process.pid}.${(1_000).toString(36)}`;
+    await writeFile(taken, 'someone else wrote this');
+    try {
+      await expect(files.saveConfig(await named('collided'))).rejects.toThrow('EEXIST');
+    } finally {
+      now.mockRestore();
+    }
+    expect(await readFile(taken, 'utf8')).toBe('someone else wrote this');
+    expect(await readFile(json, 'utf8')).toBe('{}\n');
+  });
+
+  /** File calls with which no new file can be made: making one fails with `code`. */
   const noNewFiles = (code: string) => ({
-    writeFile: async (path: string, data: string, options: { flag?: string }) => {
-      if (options.flag === 'wx') throw Object.assign(new Error(`${code}: open refused`), { code });
-      await writeFile(path, data, options);
-    },
+    open: async (): Promise<never> => { throw Object.assign(new Error(`${code}: open refused`), { code }); },
+    writeFile,
     rename,
     unlink,
   });

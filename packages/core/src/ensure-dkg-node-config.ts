@@ -32,8 +32,8 @@
  */
 
 import {
-  accessSync, chmodSync, chownSync, constants, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync,
-  renameSync, statSync, unlinkSync, writeFileSync,
+  accessSync, chmodSync, chownSync, closeSync, constants, existsSync, fsyncSync, mkdirSync, openSync, readFileSync,
+  readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -129,9 +129,9 @@ function creationRefused(err: unknown): boolean {
 /**
  * Replace the config file at `path` with `data`: written and flushed to a file beside it, which is then renamed over
  * it, so a full disk or a process that ends halfway does not leave the config cut off. A save that fails leaves the old
- * file, removes the one beside it and says which file it could not save. A link stays one. A file that may not be
- * written, one made read-only say, is refused. A replaced file keeps its owner, group and permissions; the file beside
- * it is its owner's alone until it has them.
+ * file, removes the one it made beside it and says which file it could not save; a file of that name that was there
+ * before is not touched. A link stays one. A file that may not be written, one made read-only say, is refused. A
+ * replaced file keeps its owner, group and permissions; the file beside it is its owner's alone until it has them.
  *
  * A file that is there is written in place where a new one cannot take its place, so that whatever could be set up
  * before still can: when its folder takes no new file (`creationRefused`), when the rename is refused
@@ -142,17 +142,32 @@ function replaceConfigFileSync(path: string, data: string): void {
   const target = writtenFile(path);
   const held = statSync(target, { throwIfNoEntry: false });
   const part = `${target}.tmp.${process.pid}.${Date.now().toString(36)}`;
+  // Set while the file beside the config is one this save made: no other file is ever removed.
+  let ours = false;
+  const removeOurs = () => {
+    if (!ours) return;
+    ours = false;
+    try {
+      unlinkSync(part);
+    } catch { /* a file left beside the config is harmless */ }
+  };
   try {
     // A rename would replace a file its owner made read-only, so ask first whether it may be written.
     if (held) accessSync(target, constants.W_OK);
-    let made = true;
+    let file: number | undefined;
     try {
-      writeFileSync(part, data, { mode: held ? 0o600 : 0o666, flag: 'wx', flush: true });
+      file = openSync(part, 'wx', held ? 0o600 : 0o666);
     } catch (err) {
       if (!held || !creationRefused(err)) throw err;
-      made = false;
     }
-    if (made) {
+    if (file !== undefined) {
+      ours = true;
+      try {
+        writeFileSync(file, data);
+        fsyncSync(file);
+      } finally {
+        closeSync(file);
+      }
       let given = true;
       if (held) {
         try {
@@ -170,13 +185,11 @@ function replaceConfigFileSync(path: string, data: string): void {
           if (!held || !replaceRefused(err)) throw err;
         }
       }
-      unlinkSync(part);
+      removeOurs();
     }
     writeFileSync(target, data, { flush: true });
   } catch (err) {
-    try {
-      unlinkSync(part);
-    } catch { /* it was never made */ }
+    removeOurs();
     if (err instanceof Error) err.message = `Could not save ${target}: ${err.message}`;
     throw err;
   }

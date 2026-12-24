@@ -8,7 +8,7 @@
  * it then replaces (`replaceConfigFile`), so a full disk or a process that ends halfway does not leave it cut off; only
  * a file that cannot be replaced is still written in place.
  */
-import { access, chmod, chown, constants, readlink, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { access, chmod, chown, constants, open, readlink, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 
 /** The last save to start: the next one runs once it is done. */
@@ -70,7 +70,14 @@ async function withAccess(
 
 /** The file calls a save of the config makes: the node's own, unless a test gives others. */
 export interface ConfigFileIo {
-  writeFile(path: string, data: string, options: { mode?: number; flag?: string; flush?: boolean }): Promise<unknown>;
+  /** Makes the file beside the config, which must not be there yet, and opens it to write. */
+  open(path: string, flags: 'wx', mode?: number): Promise<{
+    writeFile(data: string): Promise<unknown>;
+    sync(): Promise<unknown>;
+    close(): Promise<unknown>;
+  }>;
+  /** Writes the config file itself, where a new one cannot take its place. */
+  writeFile(path: string, data: string, options: { flush: boolean }): Promise<unknown>;
   rename(from: string, to: string): Promise<unknown>;
   unlink(path: string): Promise<unknown>;
   /** Gives a file an owner and a group: the node's own `chown` unless a test gives another. */
@@ -109,8 +116,8 @@ function creationRefused(err: unknown): boolean {
 /**
  * Replace the config file at `path` with `data`: written and flushed to a file beside it, which is then renamed over
  * it, so the config is at every moment either the old one or the new one, whole. A save that fails leaves the old file,
- * removes the one beside it and says which file it could not save. A link stays one: the file it points to is the one
- * replaced. A file that may not be written, one made read-only say, is refused. The new file keeps the old one's owner,
+ * removes the one it made beside it and says which file it could not save; a file of that name that was there before is
+ * not touched. A link stays one: the file it points to is the one replaced. A file that may not be written, one made read-only say, is refused. The new file keeps the old one's owner,
  * group and permissions; where there was none it takes those of the first of `beside` that is there
  * (`newConfigAccess`), else `newMode`, else the process's default. A new file takes the process's group (or its
  * folder's), so it is written readable by its owner alone and given the permissions only once it has the old file's
@@ -124,21 +131,29 @@ function creationRefused(err: unknown): boolean {
 export async function replaceConfigFile(
   path: string,
   data: string,
-  { beside = [], newMode, io = { writeFile, rename, unlink } }: { beside?: readonly string[]; newMode?: number; io?: ConfigFileIo } = {},
+  { beside = [], newMode, io = { open, writeFile, rename, unlink } }: { beside?: readonly string[]; newMode?: number; io?: ConfigFileIo } = {},
 ): Promise<void> {
   const target = await writtenFile(path);
   const held = await accessOfFirst([target]);
   const wanted = held ?? (await newConfigAccess(beside));
   const part = `${target}.tmp.${process.pid}.${Date.now().toString(36)}`;
+  // Set while the file beside the config is one this save made: no other file is ever removed.
+  let ours = false;
   try {
     // A rename would replace a file its owner made read-only, so ask first whether it may be written.
     if (held) await access(target, constants.W_OK);
-    const options = { mode: wanted ? 0o600 : newMode, flag: 'wx', flush: true };
-    const made = await io.writeFile(part, data, options).then(() => true, (err: unknown) => {
-      if (held && creationRefused(err)) return false;
+    const file = await io.open(part, 'wx', wanted ? 0o600 : newMode).catch((err: unknown) => {
+      if (held && creationRefused(err)) return undefined;
       throw err;
     });
-    if (made) {
+    if (file) {
+      ours = true;
+      try {
+        await file.writeFile(data);
+        await file.sync();
+      } finally {
+        await file.close();
+      }
       const given = wanted === undefined || (await withAccess(part, wanted, io.chown));
       if (given || !held) {
         try {
@@ -148,11 +163,12 @@ export async function replaceConfigFile(
           if (!held || !replaceRefused(err)) throw err;
         }
       }
+      await io.unlink(part).catch(() => undefined);
+      ours = false;
     }
-    await io.unlink(part).catch(() => undefined);
     await io.writeFile(target, data, { flush: true });
   } catch (err) {
-    await io.unlink(part).catch(() => undefined);
+    if (ours) await io.unlink(part).catch(() => undefined);
     if (err instanceof Error) err.message = `Could not save ${target}: ${err.message}`;
     throw err;
   }

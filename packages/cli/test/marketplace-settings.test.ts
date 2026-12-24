@@ -15,7 +15,7 @@
  * each, which refuse what is not a number before they send it.
  */
 import { EventEmitter } from 'node:events';
-import { chmod, chown, lstat, mkdtemp, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, chown, lstat, mkdtemp, open, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -409,7 +409,8 @@ describe('saving the block', () => {
     const held = new Promise<void>((resolve, reject) => { release = resolve; fail = reject; });
     holding.push(() => release());
     const io = {
-      writeFile: async (path: string, data: string, options: { mode?: number }) => { writing(); await held; await writeFile(path, data, options); },
+      open: async (path: string, flags: 'wx', mode?: number) => { writing(); await held; return open(path, flags, mode); },
+      writeFile,
       rename,
       unlink,
     };
@@ -449,7 +450,12 @@ describe('saving the block', () => {
     const before = await readFile(join(home, 'config.json'), 'utf8');
     const full = Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
     const io = {
-      writeFile: async (path: string, data: string) => { await writeFile(path, data.slice(0, 12)); throw full; },
+      open: async (path: string, flags: 'wx', mode?: number) => {
+        const file = await open(path, flags, mode);
+        const writeSome = async (data: string) => { await file.writeFile(data.slice(0, 12)); throw full; };
+        return { writeFile: writeSome, sync: () => file.sync(), close: () => file.close() };
+      },
+      writeFile,
       rename,
       unlink,
     };
@@ -529,7 +535,7 @@ describe('saving the block', () => {
     // The permissions of the file written beside the config each time it is given an owner and group.
     const held: number[] = [];
     const giving = {
-      writeFile, rename, unlink,
+      open, writeFile, rename, unlink,
       chown: async (path: string, uid: number, gid: number) => { held.push((await stat(path)).mode & 0o777); await chown(path, uid, gid); },
     };
     await saveConfigAtomically({ ...config, marketplace: { enabled: true } } as DkgConfig, giving);
@@ -539,7 +545,7 @@ describe('saving the block', () => {
     // An owner or group the node may not give a file: the config is written in place, so it stays theirs.
     const before = await stat(json);
     const refused = Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
-    const refusing = { writeFile, rename, unlink, chown: async () => { throw refused; } };
+    const refusing = { open, writeFile, rename, unlink, chown: async () => { throw refused; } };
     await saveConfigAtomically({ ...config, marketplace: { enabled: false, buying: true } } as DkgConfig, refusing);
     const after = await stat(json);
     expect({ ino: after.ino, mode: after.mode & 0o777 }).toEqual({ ino: before.ino, mode: 0o640 });
