@@ -880,7 +880,9 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           registered: false,
           registerError: regMsg,
           ...(classified ? { registerErrorStatus: classified.status } : {}),
-          hint: 'CG created locally. Use POST /api/context-graph/register to retry on-chain registration.',
+          hint: regErr?.code === 'CONTEXT_GRAPH_NAME_TAKEN'
+            ? 'CG created locally. Its name is on chain and cannot be used from this node: registerError says what to do.'
+            : 'CG created locally. Use POST /api/context-graph/register to retry on-chain registration.',
         });
       }
     }

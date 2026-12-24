@@ -131,8 +131,11 @@ function classifyKnowledgeAssetVmPublishPreconditionCode(error: unknown): LiftJo
     }
   }
   // The registration before the publish was refused, and nothing was sent: the name is on chain
-  // and can't be used from this node. Asking again gives the same answer.
-  if (structuredCode === 'CONTEXT_GRAPH_NAME_TAKEN') return 'authority_forbidden';
+  // and can't be used from this node. Asking again gives the same answer. A publish that looks the
+  // graph's number up by itself meets a name with several numbers before any registration.
+  if (structuredCode === 'CONTEXT_GRAPH_NAME_TAKEN' || structuredCode === 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS') {
+    return 'authority_forbidden';
+  }
   if (structuredCode === 'PUBLISH_INTENT_STALE') return 'publish_intent_stale';
   // The EVM adapter rejects this before signing or broadcasting. Keep it in
   // the validated retry lane, where an operator can raise the cap or wait for

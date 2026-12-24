@@ -161,7 +161,7 @@ export async function readOwnContextGraphRegistration(
       contextGraphId,
       `this node holds ${onChainId} as its number, and that is the registration of another name. ` +
       'The number on this node is wrong, not the id.',
-      '',
+      ' Restart the node, which drops a number that belongs to another name, and register again.',
     );
   }
   const owner = entry.owner.toLowerCase();

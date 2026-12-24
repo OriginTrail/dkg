@@ -22,7 +22,7 @@ import {
   logTooFewAnswers,
   normalizeContextGraphNameHash,
   readContextGraphNameHashesTogether,
-  requireRegistryCounterMajority,
+  requireRegistryCounterMajority, settledSoonAfterMajority,
   warnNamesNotReadTogether,
 } from './evm-context-graph-name-hash-batch.js';
 import {
@@ -615,8 +615,8 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     await this.dependencies.initialize();
     const cgs = this.dependencies.requireContextGraphStorage();
     const providers = [...this.dependencies.providers()];
-    const reads = await Promise.allSettled(providers.map((provider) =>
-      this.loadProviderHighWater(cgs, provider, 'current')));
+    const reads = await settledSoonAfterMajority(providers.length, (index) =>
+      this.loadProviderHighWater(cgs, providers[index]!, 'current'));
     const providerHighWaters = new Map(reads.flatMap((result, index) =>
       result.status === 'fulfilled'
         ? [[providers[index]!, result.value] as const]

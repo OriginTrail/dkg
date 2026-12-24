@@ -12,12 +12,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import { createMulticall3, MULTICALL3_ADDRESS } from '../src/evm-multicall-wire.js';
 import { _resetRpcFailoverStatsForTest, _setRpcFailoverClockForTest } from '../src/rpc-failover-log.js';
+import { withRpcRequestContext } from '../src/rpc-request-transport.js';
 import { isTransientRpcTransportFailureWithoutTransaction } from '../src/chain-rpc-transport-error.js';
 import { MULTICALL3_RUNTIME_CODE } from './fixtures/multicall3-runtime-code.js';
 import {
   CHAIN_ID_HEX, createLoopbackJsonRpcTestHarness, sendJsonRpcError, sendJsonRpcResult, type LoopbackJsonRpcRequest,
 } from './loopback-rpc-harness.js';
 import { minimalConfig, NAME_HASH, resolverInternals } from './context-graph-name-hash-reverse-resolution.fixtures.js';
+
+// Half a second instead of four for the endpoints that never answer.
+vi.mock('../src/evm-adapter-constants.js', async (original) => ({
+  ...await original<typeof import('../src/evm-adapter-constants.js')>(),
+  CONTEXT_GRAPH_NAME_HASH_LATE_COUNTER_WAIT_MS: 500,
+}));
 
 const STORAGE = '0x00000000000000000000000000000000000000c6';
 const HEAD = 100;
@@ -165,6 +172,16 @@ describe('Context Graph name lookup without an answer from every endpoint', () =
       expect(r.chain.logScans > 0).toBe(scans);
     });
 
+    it('answers from two of three endpoints when the third takes requests and never answers', async () => {
+      const r = await registry(graphs, 3, options);
+      r.endpoints[2]!.refuse = (response, call) => {
+        if (call.method === 'eth_chainId') sendJsonRpcResult(response, call, CHAIN_ID_HEX);
+      };
+
+      await expect(r.lookupMany([nameOf(graphs), NAME_HASH]))
+        .resolves.toEqual(new Map([[nameOf(graphs), BigInt(graphs)], [NAME_HASH, null]]));
+    }, 20_000);
+
     it('gives no answer from one of three, one of two or none of one', async () => {
       for (const [count, silent, message] of [
         [3, 2, /1 of 3 backends responded, need 2/],
@@ -267,7 +284,10 @@ describe('Context Graph name lookup without an answer from every endpoint', () =
 
     it('still says that the scan is too long when every endpoint answers', async () => {
       const r = await registry(75, 3, { multicall3: false, headBlock });
-      await expect(r.lookup(NAME_HASH)).rejects.toThrow(/historical ContextGraphCreated scan would need \d+ eth_getLogs calls/);
+      await expect(withRpcRequestContext({ requestClass: 'background' }, () => r.lookup(NAME_HASH)))
+        .rejects.toThrow(/historical ContextGraphCreated scan would need \d+ eth_getLogs calls/);
+      // Somebody who waits for the answer gets it from single reads.
+      await expect(r.lookup(NAME_HASH)).resolves.toBeNull();
     });
   });
 

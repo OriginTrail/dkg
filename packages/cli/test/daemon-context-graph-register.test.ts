@@ -24,6 +24,7 @@ describe('POST /api/context-graph/register — effective publishPolicy resolutio
   async function runRegisterRouteCaptureOpts(
     body: Record<string, unknown>,
     agentOverrides: Record<string, any>,
+    route: 'register' | 'create' = 'register',
   ): Promise<{ status: number; json: any; registerOpts: any; storedReads: Array<any[]> }> {
     const contextGraphId = String(body.id ?? body.contextGraphId);
     let registerOpts: any = null;
@@ -82,7 +83,7 @@ describe('POST /api/context-graph/register — effective publishPolicy resolutio
       await new Promise<void>((resolve) => routeServer.listen(0, '127.0.0.1', resolve));
       const address = routeServer.address();
       if (!address || typeof address === 'string') throw new Error('no port');
-      const resp = await fetch(`http://127.0.0.1:${address.port}/api/context-graph/register`, {
+      const resp = await fetch(`http://127.0.0.1:${address.port}/api/context-graph/${route}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -235,6 +236,24 @@ describe('POST /api/context-graph/register — effective publishPolicy resolutio
     });
     expect(status).toBe(403);
     expect(json).toEqual({ error: 'Its name is on chain as 7.', code: 'CONTEXT_GRAPH_NAME_TAKEN' });
+  });
+
+  it.each([
+    ['CONTEXT_GRAPH_NAME_TAKEN', 403, /cannot be used from this node: registerError says what to do/],
+    ['CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', 503, /Use POST \/api\/context-graph\/register to retry/],
+  ])('advises another try after a create only where it can help (%s)', async (code, registerErrorStatus, hint) => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const { status, json } = await runRegisterRouteCaptureOpts({ id: 'new-cg', name: 'New', register: true }, {
+      createContextGraph: async () => undefined,
+      getSubscribedContextGraphs: () => new Map(),
+      registerContextGraph: async () => {
+        throw Object.assign(new Error('Nothing was sent.'), { code, reason: 'chain-name-binding-unavailable' });
+      },
+    }, 'create').finally(() => vi.restoreAllMocks());
+    expect(status).toBe(200);
+    expect(json).toMatchObject({
+      created: 'new-cg', registered: false, registerError: 'Nothing was sent.', registerErrorStatus, hint: expect.stringMatching(hint),
+    });
   });
 
   it('says that no transaction was sent when the same owner had registered the graph before', async () => {

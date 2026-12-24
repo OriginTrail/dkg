@@ -437,7 +437,7 @@ describe('registering a graph whose name is on chain', () => {
     const registrations = vi.spyOn(chain, 'createOnChainContextGraph');
 
     await expect(here.registerContextGraph(id, { callerAgentAddress: owner }))
-      .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN', message: expect.stringMatching(/another name.*not the id\.$/) });
+      .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN', message: expect.stringMatching(/another name.*not the id\. Restart the node.* register again\.$/) });
 
     expect(registrations).not.toHaveBeenCalled();
     expect(await status(here, id)).toBe('unregistered');

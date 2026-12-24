@@ -29,7 +29,7 @@ export class ContextGraphNameHashAmbiguousError extends Error {
   readonly code = CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS;
 
   constructor(message: string) {
-    super(message);
+    super(`${message}. The name does not tell which one is meant, so trying again does not help: use a graph with another id.`);
     this.name = 'ContextGraphNameHashAmbiguousError';
   }
 }
