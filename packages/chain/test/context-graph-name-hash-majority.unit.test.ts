@@ -76,7 +76,7 @@ afterEach(async () => {
 
 /** A registry with `graphs` graphs, read through `count` endpoints. */
 async function registry(graphs: number, count = 3, { multicall3 = true, headBlock = HEAD } = {}) {
-  const chain = { graphs, names: new Map<number, string>(), logScans: 0 };
+  const chain = { graphs, names: new Map<number, string>(), logScans: 0, afterNames: undefined as (() => void) | undefined };
   const endpoints: Endpoint[] = [];
   const word = (value: bigint | number) => ethers.toBeHex(value, 32);
   const known = (endpoint: Endpoint) => endpoint.graphs ?? chain.graphs;
@@ -96,6 +96,9 @@ async function registry(graphs: number, count = 3, { multicall3 = true, headBloc
       const head = endpoint.graphs === undefined ? headBlock : headBlock - 1;
       if (first?.data === COUNTER && second === 'latest' && ++counterReads === endpoint.diesAtCounter) endpoint.refuse = down;
       if (endpoint.refuse) return endpoint.refuse(response, call);
+      if (chain.afterNames && ((call.method === 'eth_getLogs' && Number(first.toBlock) >= 95) || (call.method === 'eth_call' && first.data !== COUNTER))) {
+        response.once('finish', chain.afterNames);
+      }
       switch (call.method) {
         case 'eth_chainId': return answer(CHAIN_ID_HEX);
         case 'eth_blockNumber': return answer(ethers.toQuantity(head));
@@ -181,6 +184,23 @@ describe('Context Graph name lookup without an answer from every endpoint', () =
       await expect(r.lookupMany([nameOf(graphs), NAME_HASH]))
         .resolves.toEqual(new Map([[nameOf(graphs), BigInt(graphs)], [NAME_HASH, null]]));
     }, 20_000);
+
+    it.each(['lookup', 'lookupMany'] as const)('names every graph with the name or gives no answer, when one is added during the %s', async (how) => {
+      const last = graphs + 1;
+      const r = await registry(last, 1, options);
+      for (const id of [last - 1, last, last + 1]) r.chain.names.set(id, NAME_HASH);
+      const ask = (): Promise<unknown> => how === 'lookup' ? r.lookup(NAME_HASH) : r.lookupMany([NAME_HASH]);
+      const several = (...ids: number[]) => ({ code: 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS', contextGraphIds: ids.map(String) });
+      await expect(ask()).rejects.toMatchObject(several(last - 1, last));
+
+      r.fence.invalidate();
+      r.chain.afterNames = () => { r.chain.graphs = last + 1; };
+      const error = await ask().catch((reason: unknown) => reason) as Error;
+      expect(error.message).toMatch(new RegExp(`from ${last} to ${last + 1}`));
+      expect(error).not.toHaveProperty('contextGraphIds');
+
+      await expect(ask()).rejects.toMatchObject(several(last - 1, last, last + 1));
+    });
 
     it('gives no answer from one of three, one of two or none of one', async () => {
       for (const [count, silent, message] of [

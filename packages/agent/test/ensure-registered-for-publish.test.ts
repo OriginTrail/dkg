@@ -476,6 +476,33 @@ describe('registering a graph whose name is on chain', () => {
     expect(registrations).toHaveBeenCalledTimes(1);
   });
 
+  it.each([['public', 0], ['private', 1]] as const)('says which wallet has its own late registration after a wallet change (%s)', async (kind, accessPolicy) => {
+    const chain = new MockChainAdapter();
+    const before = chain.signerAddress;
+    const id = `late-wallet-${kind}`;
+    const here = await nodeWithGraph(chain, id, accessPolicy, { callerAgentAddress: CURATOR });
+    const send = chain.createOnChainContextGraph.bind(chain);
+    const registrations = vi.spyOn(chain, 'createOnChainContextGraph').mockImplementation(async (params) => {
+      await send(params);
+      throw new Error('receipt lookup failed after broadcast');
+    });
+    const register = () => here.registerContextGraph(id, { callerAgentAddress: CURATOR });
+    await expect(register()).rejects.toThrow('receipt lookup failed');
+
+    Object.assign(chain, { signerAddress: STRANGER });
+    const refused = await register().catch((error: unknown) => error);
+    expect(refused).toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN' });
+    expect(refused.message).toContain(`registered by ${before}.`);
+    expect(refused.message).toContain(`If this node registered with ${before} before, let it use that wallet again and register again`);
+    expect(refused.message).toMatch(/Otherwise create the graph under another id\. An earlier registration.*may still be mined/);
+    expect(await status(here, id)).toBe('pending');
+
+    Object.assign(chain, { signerAddress: before });
+    await expect(register()).resolves.toMatchObject({ onChainId: '1' });
+    expect(await status(here, id)).toBe('registered');
+    expect(registrations).toHaveBeenCalledTimes(1);
+  });
+
   it('checks who owns the only registration of a name that is not retired', async () => {
     const chain = new MockChainAdapter();
     const owner = chain.signerAddress;

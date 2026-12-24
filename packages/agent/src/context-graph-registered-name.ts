@@ -64,15 +64,20 @@ function registrationLookupError(contextGraphId: string, cause: unknown): Contex
 export class ContextGraphNameTakenError extends Error {
   readonly code = 'CONTEXT_GRAPH_NAME_TAKEN';
 
-  constructor(contextGraphId: string, reason: string, advice = ' Create the graph under another id.') {
-    super(`Context graph "${contextGraphId}" was not registered and nothing was sent: ${reason}${advice}`);
+  /** The answer when that registration can also be from an earlier transaction of this node. */
+  readonly #pendingMessage: string;
+
+  constructor(contextGraphId: string, reason: string, advice = ' Create the graph under another id.', pendingAdvice = advice) {
+    const refusal = `Context graph "${contextGraphId}" was not registered and nothing was sent: ${reason}`;
+    super(refusal + advice);
     this.name = 'ContextGraphNameTakenError';
+    this.#pendingMessage = refusal + pendingAdvice;
   }
 
   /** The same answer after an earlier transaction of this node whose outcome is not known. */
   whilePending(): this {
-    this.message += ' An earlier registration of this graph from this node may still be mined, so the node ' +
-      'keeps it as pending and sends no second one. Registering again only checks the chain.';
+    this.message = `${this.#pendingMessage} An earlier registration of this graph from this node may still be mined, so the ` +
+      'node keeps it as pending and sends no second one. Registering again only checks the chain.';
     return this;
   }
 }
@@ -226,6 +231,9 @@ async function requireOwnRegistration(
         contextGraphId,
         `its name is on chain as ${onChainId}, registered by ${entry.owner}. That is neither the graph's local ` +
         'curator nor the wallet this node registers with.',
+        undefined,
+        ` If this node registered with ${entry.owner} before, let it use that wallet again and register again: it then ` +
+        'uses this registration and sends nothing. Otherwise create the graph under another id.',
       );
     }
     // The chain names only the wallet. Whose graph it registered can be in the id or in the metadata.

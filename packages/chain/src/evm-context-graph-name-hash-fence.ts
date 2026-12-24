@@ -363,22 +363,22 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       state = nextState;
     }
 
+    // Before "several numbers" is an answer too: it has to name every graph with the name.
+    const verification = await this.loadProviderHighWaters();
+    requireRegistryCounterMajority(verification, 'current-slot resolution');
+    if (verification.latestId !== latestId) {
+      throw contextGraphRegistryAdvancedError(latestId, verification.latestId);
+    }
+
     const bindings = new Map<string, bigint | null>();
     for (const nameHash of normalizedNameHashes) {
       const ids = state?.idsByHash.get(nameHash) ?? [];
       if (ids.length > 1) {
         throw new ContextGraphNameHashAmbiguousError(
-          `resolveContextGraphIdByNameHash: ambiguous ${nameHash}; ` +
-          `getNameHash commits it to ${ids.length} numeric ids`, ids,
+          `resolveContextGraphIdByNameHash: ambiguous ${nameHash}; getNameHash commits it to ${ids.length} numeric ids`, ids,
         );
       }
       bindings.set(nameHash, ids[0] ?? null);
-    }
-
-    const verification = await this.loadProviderHighWaters();
-    requireRegistryCounterMajority(verification, 'current-slot resolution');
-    if (verification.latestId !== latestId) {
-      throw contextGraphRegistryAdvancedError(latestId, verification.latestId);
     }
     const counterRead = await this.verifyCurrentBindings(bindings, verification, multicall3);
     const keep = (multicall3 === undefined && latestId <= CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS) || nextState === undefined
@@ -763,9 +763,9 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const bindings = new Map<string, bigint | null>();
     for (const [nameHash, ids] of idsByHash) {
       if (ids.size > 1) {
+        await assertHistoricalRegistryCurrent();
         throw new ContextGraphNameHashAmbiguousError(
-          `resolveContextGraphIdByNameHash: ambiguous ${nameHash}; ` +
-          `ContextGraphCreated committed it to ${ids.size} numeric ids`, [...ids],
+          `resolveContextGraphIdByNameHash: ambiguous ${nameHash}; ContextGraphCreated committed it to ${ids.size} numeric ids`, [...ids],
         );
       }
       bindings.set(nameHash, ids.values().next().value ?? null);

@@ -32,7 +32,8 @@ export class ContextGraphNameHashAmbiguousError extends Error {
   readonly contextGraphIds: readonly string[];
 
   constructor(message: string, contextGraphIds: readonly bigint[]) {
-    super(`${message}. The name does not tell which one is meant, so trying again does not help: use a graph with another id.`);
+    super(`${message}. The name does not tell which one is meant, so trying again does not help. ` +
+      'Register the graph on this node, which finds the one that is still active. If that is refused, use a graph with another id.');
     this.name = 'ContextGraphNameHashAmbiguousError';
     this.contextGraphIds = contextGraphIds.map(String);
   }
