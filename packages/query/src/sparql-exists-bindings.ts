@@ -19,6 +19,8 @@ type Scope = {
   needs: Map<string, boolean>;
   /** What a subquery in here binds, perhaps for itself alone, and what is asked for in here where nothing brings it. */
   apart: Set<string>; missing: Set<string>;
+  /** What a group in here asks for without binding it, also when a BIND elsewhere in here assigns that name. */
+  unmet: Set<string>;
 };
 
 type Group = {
@@ -28,6 +30,8 @@ type Group = {
   /** The group that tests this EXISTS, and the token after which a FILTER of this group sees bindings. */
   holder: Group | undefined; from: number;
   filterEnd: number; bindEnd: number; valuesEnd: number; reads: Set<string>; tests: Group[];
+  /** Whether a triple pattern of this group, or of a group joined to it, has come yet. */
+  matched: boolean;
   /** What a FILTER, a BIND or a nested EXISTS of this group asks for, `true` if a declaration in this group would bring it there. */
   asks: Map<string, boolean>;
 };
@@ -45,6 +49,7 @@ type Group = {
  * The same goes for a name that a BIND reads, which Blazegraph renames as in a
  * FILTER. A test that gets only some of its names can turn a right answer into a
  * wrong one, so a query gets all that it needs handed on, or none (`handing`).
+ * It also gets none when a group in an EXISTS starts with a MINUS.
  * Assignment targets already have a local owner, and a subquery or a MINUS owns
  * its own scope; none of them may be preceded by declarations.
  * A GRAPH clause's group gets its declaration last: unscoped reads that hide
@@ -82,10 +87,11 @@ export function preserveExistsBindings(scope: PreparedSparqlQuery, handing = tru
     asks.set(name, handsOn && reachable && asks.get(name) !== false);
   };
   /** Let the group around an EXISTS ask for what is mentioned in there. A MINUS gets nothing from around it. */
-  const passOn = ({ holder, scope: { assigned, needs, missing } }: Group, parent: Group) => {
+  const passOn = ({ holder, scope: { assigned, needs, missing, unmet } }: Group, parent: Group) => {
     const { names, needs: around, missing: missingAround } = parent.scope;
     for (const [name, mentioned] of needs) {
-      if (assigned.has(name)) continue;
+      // A BIND in here serves the groups that it reaches. Another one can still need the outer value.
+      if (assigned.has(name) && !missing.has(name) && !unmet.has(name)) continue;
       const reachable = holder !== undefined && mentioned;
       if (!around.has(name)) room -= `?${name} UNDEF `.length;
       around.set(name, (reachable && parent.handsOn) || around.get(name) === true);
@@ -103,14 +109,16 @@ export function preserveExistsBindings(scope: PreparedSparqlQuery, handing = tru
       const exists = word(index - 1, 'EXISTS'), optional = word(index - 1, 'OPTIONAL'), select = isSubqueryGroup(scope, index);
       const joined = exists || word(index - 1, 'MINUS') ? undefined : parent;
       const inside = handing && (exists || parent?.inside === true);
+      // A MINUS with nothing matched before it takes away other solutions once a declaration stands there.
+      if (inside && word(index - 1, 'MINUS') && !parent!.matched) return preserveExistsBindings(scope, false);
       const group: Group = {
         opening: index, end, offset: target ? tokens[end].start : tokens[index].end,
-        scope: joined?.scope ?? { names: new Map(), assigned: new Set(), outer: new Map(), lost: new Set(), needs: new Map(), apart: new Set(), missing: new Set() },
+        scope: joined?.scope ?? { names: new Map(), assigned: new Set(), outer: new Map(), lost: new Set(), needs: new Map(), apart: new Set(), missing: new Set(), unmet: new Set() },
         subquery: select || joined?.subquery === true,
         maybe: optional || select || word(index - 1, 'UNION') || word(end + 1, 'UNION') ? index : joined?.maybe ?? -1,
         inside, handsOn: inside && !select && !optional && (exists || joined?.handsOn === true),
         holder: exists ? parent : undefined, from: optional && parent ? parent.opening : index,
-        filterEnd: -1, bindEnd: -1, valuesEnd: -1, reads: new Set(), tests: [], asks: new Map(),
+        filterEnd: -1, bindEnd: -1, valuesEnd: -1, reads: new Set(), tests: [], asks: new Map(), matched: false,
       };
       if (target?.kind === 'variable') bind(group, target.variable.logicalName, index + 1, group.maybe);
       groups.push(group); active.push(group);
@@ -128,11 +136,12 @@ export function preserveExistsBindings(scope: PreparedSparqlQuery, handing = tru
       for (const name of group.reads) if (names.get(name)!.last > group.opening) group.reads.delete(name);
       if (group.inside) for (const [name, reachable] of group.asks) {
         const bound = names.get(name)!.last > group.from;
-        if (bound) group.asks.delete(name);
+        if (bound) group.asks.delete(name); else group.scope.unmet.add(name);
         if (bound ? apart.has(name) : !reachable) missing.add(name);
       }
       const parent = active.at(-1);
-      if (parent?.inside && parent.scope !== group.scope) passOn(group, parent);
+      if (parent?.scope === group.scope) parent.matched ||= group.matched && group.from === group.opening;
+      else if (parent?.inside) passOn(group, parent);
       if (room < 0) return preserveExistsBindings(scope, false);
       continue;
     }
@@ -149,6 +158,7 @@ export function preserveExistsBindings(scope: PreparedSparqlQuery, handing = tru
       if (group.inside) ask(group, name);
     } else if (target || (index > group.bindEnd && !word(group.opening + 1, 'SELECT'))) {
       bind(group, name, index, target || index <= group.valuesEnd ? index : group.maybe);
+      if (!target && index > group.valuesEnd) group.matched = true;
     } else if (group.inside && index <= group.bindEnd) ask(group, name);
     if (group.inside) group.scope.needs.set(name, group.handsOn || group.scope.needs.get(name) === true);
   }
