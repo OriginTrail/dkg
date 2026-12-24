@@ -21,7 +21,7 @@ import {
   validateContextGraphId,
   validateSubGraphName,
   isSafeIri,
-  isSparqlTermValidationError, USER_AUTHORED_TRUST_LEVEL_CODE,
+  UNSCOPED_QUERY_UNCHECKED_MESSAGE, isSparqlTermValidationError, USER_AUTHORED_TRUST_LEVEL_CODE,
   PCA_FUNDING_UNKNOWN_CODE,
   PCA_FUNDING_UNKNOWN_MESSAGE,
   NO_FUNDED_PUBLISHER_WALLET_CODE,
@@ -169,7 +169,7 @@ export function respondContextGraphReadAuthorityUnavailable(
     res,
     503,
     {
-      error: 'Context Graph read authority is temporarily unavailable; retry once chain and metadata access recover.',
+      error: attribution.unscoped ? UNSCOPED_QUERY_UNCHECKED_MESSAGE : 'Context Graph read authority is temporarily unavailable; retry once chain and metadata access recover.',
       code,
       retryable: true,
     },
@@ -180,7 +180,7 @@ export function respondContextGraphReadAuthorityUnavailable(
 
 /**
  * Renders the read-authority 503 for the agent's thrown marker. Shared by
- * every route that reaches `DKGAgent.query` with a scoped `contextGraphId`, so
+ * every route that reaches `DKGAgent.query`, with or without a `contextGraphId`, so
  * a chain/metadata outage is never reported as a 500.
  */
 export function respondIfContextGraphReadAuthorityUnavailable(
