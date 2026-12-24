@@ -2142,17 +2142,24 @@ async function runDaemonInnerWithStartupOwnership(
     checkpointAgent = await checkpointStartup.open(agentConfig, config.publicSnapshotBootstrap!, checkpointMode,
       config.apiPort, config.apiHost, writeApiPort);
   }
-  const agent = checkpointAgent ?? await DKGAgent.create(agentConfig);
+  const creating = checkpointAgent ? Promise.resolve(checkpointAgent) : DKGAgent.create(agentConfig);
   if (!checkpointStartup) {
     startupStop.cleanup = async () => {
+      // `create` can be in the middle of a migration, so it is not cut off before the shutdown deadline.
       // The store may hold writes that it has not saved. An agent that has not started does nothing on
       // `stop`, so its store is closed here too, but not under an agent that did not come to rest.
-      await agent.stop().then(() => agent.store.close()).catch((err: unknown) => {
-        log(`[shutdown] Agent stop error: ${err instanceof Error ? err.message : String(err)}`);
+      log('[shutdown] Asked to stop while starting: waiting for the agent and its store');
+      await creating.then(async (created) => {
+        await created.stop();
+        await created.store.close();
+      }).catch((err: unknown) => {
+        log(`[shutdown] Agent cleanup error: ${err instanceof Error ? err.message : String(err)}`);
       });
       await cleanupStartup();
     };
   }
+  const agent = await creating;
+  await startupStop.settled(); // A stop that came meanwhile is putting this agent away.
   agent.configurePromoteQueue(promoteQueuePolicy);
   const publicSnapshotStore = agent.publicSnapshotStore;
 

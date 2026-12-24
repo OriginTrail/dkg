@@ -237,6 +237,26 @@ describe('daemon lifecycle shutdown wait', () => {
     });
   });
 
+  it.each(['stopViaSignal', 'stopViaRequest'] as const)('%s does not say "stopped" before the supervisor has used the request up', async (how) => {
+    // A `dkg start` that comes after "Stopped." would drop the request unread.
+    let used = () => {};
+    const waitUntilUsed = vi.fn(() => new Promise<void>((resolve) => { used = resolve; }));
+    let outcome: string | undefined;
+    const stopping = createDaemonShutdownCoordinator({
+      runtimeState: { readPid: async () => 42, resolveWaitTimeoutMs: async () => 1_000, release: async () => {} },
+      stopRequest: { write: async () => {}, clear: async () => {}, waitUntilUsed },
+      isRunning: () => true,
+      kill: () => {},
+      waitForExit: async () => true,
+    })[how]().then((result) => { outcome = result.status; });
+    await vi.waitFor(() => expect(waitUntilUsed).toHaveBeenCalledWith(42));
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    expect(outcome).toBeUndefined();
+    used();
+    await stopping;
+    expect(outcome).toBe('stopped');
+  });
+
   it.each([0, -1, Number.NaN])('takes a recorded pid of %d, which names no single process, as no daemon', async (pid) => {
     for (const how of ['stopViaSignal', 'stopViaRequest'] as const) {
       await expect(stop(how, { pid })).resolves.toMatchObject({ outcome: ['not-running', true], steps: [] });

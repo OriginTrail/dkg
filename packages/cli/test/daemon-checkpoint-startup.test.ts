@@ -153,20 +153,32 @@ it.each(['SIGTERM', 'SIGINT'])('owns %s after checkpoint completion while later 
   expect(api.listen).not.toHaveBeenCalled();
 });
 
-it.each(['SIGTERM', 'SIGINT'])('ends a worker that is still starting with exit code 0 on %s, and not as a crash', async signal => {
+/** A worker whose agent is being created, which opens its store and may be in the middle of a migration there. */
+async function startUntilAgentIsCreated() {
   const creating = deferred<typeof agent>();
   mocks.agentCreate.mockReturnValueOnce(creating.promise);
   const { publicSnapshotBootstrap: _checkpoint, ...config } = checkpointConfig();
-  const pid = join(process.env.DKG_HOME!, 'daemon.pid');
   await startWorker(config);
   await expect.poll(() => { if (bootError) throw bootError; return mocks.agentCreate.mock.calls.length; }).toBe(1);
+  return creating;
+}
+
+/** Long enough for whatever does not wait for the promise under test to have happened. */
+const moment = () => new Promise(resolve => setTimeout(resolve, 50));
+
+it.each(['SIGTERM', 'SIGINT'])('ends a worker that is still starting with exit code 0 on %s, and not as a crash', async signal => {
+  const creating = await startUntilAgentIsCreated();
+  const pid = join(process.env.DKG_HOME!, 'daemon.pid');
   expect(existsSync(pid)).toBe(true);
   const handlers = installed(signal);
   expect(handlers).toHaveLength(1);
   handlers[0]();
+  await moment();
+  expect(process.exit).not.toHaveBeenCalled();
+  // It has nothing left to write once it has failed, and there is no agent to put away.
+  creating.reject(new Error('the store could not be opened'));
   await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
   expect(existsSync(pid)).toBe(false);
-  creating.reject(new Error('the process would have ended'));
   await bootSettled;
   expect(installed(signal)).toHaveLength(0);
 });
@@ -204,20 +216,23 @@ it('shuts down in process, without a signal to itself, when the API is asked to 
 const requestStop = (pid = process.pid) => writeFile(join(process.env.DKG_HOME!, 'stop-request'), String(pid));
 
 it('ends a worker that finds a stop request for it while it is starting', async () => {
-  const creating = deferred<typeof agent>();
-  mocks.agentCreate.mockReturnValueOnce(creating.promise);
-  const { publicSnapshotBootstrap: _checkpoint, ...config } = checkpointConfig();
-  await startWorker(config);
-  await expect.poll(() => { if (bootError) throw bootError; return mocks.agentCreate.mock.calls.length; }).toBe(1);
-  await requestStop(process.pid + 1);
-  await new Promise(resolve => setTimeout(resolve, 1_500));
-  expect(process.exit).not.toHaveBeenCalled();
+  const creating = await startUntilAgentIsCreated();
+  const noticed = vi.fn();
+  process.once('SIGTERM', noticed);
+  try {
+    await requestStop(process.pid + 1);
+    await new Promise(resolve => setTimeout(resolve, 1_500));
+    expect(noticed).not.toHaveBeenCalled();
 
-  await requestStop();
-  await expect.poll(() => vi.mocked(process.exit).mock.calls, { timeout: 5_000 }).toEqual([[0]]);
+    await requestStop();
+    await expect.poll(() => noticed.mock.calls.length, { timeout: 5_000 }).toBe(1);
+  } finally {
+    process.removeListener('SIGTERM', noticed);
+  }
+  creating.reject(new Error('the store could not be opened'));
+  await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
   // The supervisor has to find it too: a worker that was about to restart does not end with 0.
   expect(existsSync(join(process.env.DKG_HOME!, 'stop-request'))).toBe(true);
-  creating.reject(new Error('the process would have ended'));
   await bootSettled;
 });
 
@@ -231,38 +246,74 @@ async function startUntilAgentStarts() {
   return starting;
 }
 
-it('stops the agent of a worker that is still starting, and closes its store, before the worker ends', async () => {
-  const starting = await startUntilAgentStarts();
-  const stopping = deferred<undefined>();
+it.each([
+  ['is being created', async () => {
+    const creating = await startUntilAgentIsCreated();
+    // `process.exit` does nothing here, so the start goes on once the worker "has ended".
+    agent.configurePromoteQueue.mockImplementationOnce(() => { throw new Error('the process would have ended'); });
+    return () => creating.resolve(agent);
+  }],
+  ['is starting', async () => {
+    const starting = await startUntilAgentStarts();
+    // A start that fails because its agent stops must not end the process first, and with exit code 1.
+    return () => starting.reject(new Error('the agent was stopped'));
+  }],
+])('stops the agent, then closes its store, and only then ends a worker whose agent %s', async (phase, startUntil) => {
+  const goOn = await startUntil();
+  const stopping = deferred<undefined>(), closing = deferred<undefined>();
   agent.stop.mockReturnValueOnce(stopping.promise);
+  agent.store.close.mockReturnValueOnce(closing.promise);
+  const configured = agent.configurePromoteQueue.mock.calls.length;
   installed()[0]();
-  await expect.poll(() => agent.stop.mock.calls.length).toBe(1);
-
-  // A start that fails because its agent stops must not end the process first, and with exit code 1.
-  starting.reject(new Error('the agent was stopped'));
-  await new Promise(resolve => setTimeout(resolve, 50));
-  expect(bootError).toBeUndefined();
+  await moment();
+  // An agent that is being created is not there to be stopped, and is not left in the middle of a write either.
+  expect(agent.stop).toHaveBeenCalledTimes(phase === 'is being created' ? 0 : 1);
   expect(process.exit).not.toHaveBeenCalled();
 
+  goOn();
+  await expect.poll(() => agent.stop.mock.calls.length).toBe(1);
+  await moment();
+  expect(agent.store.close).not.toHaveBeenCalled();
+  // The start does not go on with an agent that is being put away, and does not fail before the worker ends.
+  expect(agent.configurePromoteQueue).toHaveBeenCalledTimes(configured);
+  expect(bootError).toBeUndefined();
+
   stopping.resolve(undefined);
-  await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
   // `stop` does nothing for an agent that has not started, so the store is closed on its own.
+  await expect.poll(() => agent.store.close.mock.calls.length).toBe(1);
+  await moment();
+  expect(process.exit).not.toHaveBeenCalled();
+
+  closing.resolve(undefined);
+  await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
   expect(agent.store.close).toHaveBeenCalledTimes(1);
 });
 
-it('ends a worker that is still starting at the shutdown deadline when its agent does not stop', async () => {
-  vi.stubEnv('DKG_SHUTDOWN_HARD_TIMEOUT_MS', '5000');
-  try {
+it.each([
+  ['is not created', async () => {
+    const creating = await startUntilAgentIsCreated();
+    return () => creating.reject(new Error('the process would have ended'));
+  }],
+  ['does not stop', async () => {
     const starting = await startUntilAgentStarts();
     const stopping = deferred<undefined>();
     agent.stop.mockReturnValueOnce(stopping.promise);
+    return () => { stopping.resolve(undefined); starting.reject(new Error('the process would have ended')); };
+  }],
+])('ends a worker that is still starting at the shutdown deadline when its agent %s', async (_label, startUntil) => {
+  vi.stubEnv('DKG_SHUTDOWN_HARD_TIMEOUT_MS', '5000');
+  const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const letGo = await startUntil();
     installed()[0]();
     // 100: stopped, but its shutdown did not finish. The supervisor starts no other worker.
     await expect.poll(() => vi.mocked(process.exit).mock.calls, { timeout: 8_000 }).toEqual([[100]]);
+    expect(warned).toHaveBeenCalledWith(expect.stringContaining('[shutdown-timeout] cleanup exceeded 5000ms; forcing exit.'));
     expect(existsSync(join(process.env.DKG_HOME!, 'daemon.pid'))).toBe(false);
-    stopping.resolve(undefined); starting.reject(new Error('the process would have ended'));
+    letGo();
   } finally {
     vi.unstubAllEnvs();
+    warned.mockRestore();
   }
 }, 15_000);
 
