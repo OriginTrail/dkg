@@ -7,7 +7,9 @@ import {
   getMetrics,
   type RetryAttemptContext,
 } from '@origintrail-official/dkg-core';
+import { activeRpcRequestAbortSignal } from '@origintrail-official/dkg-chain';
 import {
+  isSyncLocalRequestFailure,
   toSyncLocalRequestFailureError,
   toSyncTransportFailureError,
 } from '../sync/error-tags.js';
@@ -180,10 +182,13 @@ export async function sendSyncRequest(params: SyncSendParams): Promise<Uint8Arra
       baseDelayMs: 1000,
       signal: params.signal,
       // A responder that says it cannot serve the request would say so again:
-      // the same request is not sent a second time within this fetch.
+      // the same request is not sent a second time within this fetch. A request
+      // that could not be built because the owner of its chain reads has ended
+      // (a node shutting down) cannot be built on a retry either.
       isRetryable: (error) => params.signal?.aborted !== true
         && !(error instanceof SyncWorkAdmissionExhaustedError)
         && readSyncNotServableReply(error) === null
+        && !(isSyncLocalRequestFailure(error) && activeRpcRequestAbortSignal()?.aborted === true)
         && workAdmission.canAdmitWork(),
       onRetry: params.onRetry,
     },

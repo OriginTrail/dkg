@@ -2618,10 +2618,11 @@ export class DKGAgent extends DKGAgentBase {
     await this.chainPoller?.waitForCurrentPoll();
   }
 
-  /** End admission waits synchronously before the daemon drains HTTP or SDK stop drains work. */
+  /** End admission waits and peer-event sync before the daemon drains HTTP or SDK stop drains work. */
   beginShutdown(): void {
     endRfc64LegacySwmBoundaryAdmissionWaitsV1(this);
     this.rfc64BackgroundWorkDispatcherV1.close();
+    this.peerSyncSession.close();
   }
   /** @deprecated Call the lifecycle boundary beginShutdown(). */
   endLegacySwmShareAdmissionWaits(): void { this.beginShutdown(); }
@@ -2634,7 +2635,6 @@ export class DKGAgent extends DKGAgentBase {
     // Fence ACK routes, retries, and self sends before shutdown awaits.
     const storageACKDrain = this.storageACKRegistrationRuntime.closeAndDrain();
     void storageACKDrain.catch(() => {});
-    this.peerSyncSession.close();
     // No change notice, forwarded catalog head, notice pull or owed share send starts after this.
     this.stopSwmChangeNoticesV1();
     this.stopOwedPublicSharesV1();
