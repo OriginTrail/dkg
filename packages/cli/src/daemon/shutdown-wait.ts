@@ -15,7 +15,7 @@ import {
   resolveShutdownPolicy,
   type ShutdownPolicy,
 } from './shutdown-policy.js';
-import { clearStopRequest, writeStopRequest } from './stop-request.js';
+import { clearStopRequest, waitUntilStopRequestUsed, writeStopRequest } from './stop-request.js';
 
 export const DAEMON_EXIT_POLL_INTERVAL_MS = 500;
 const DAEMON_SHUTDOWN_POLICY_STATE_FILE = 'shutdown-policy.json';
@@ -153,7 +153,7 @@ export interface DaemonShutdownCoordinator {
 
 interface DaemonShutdownCoordinatorIo {
   runtimeState: Pick<typeof daemonRuntimeState, 'readPid' | 'resolveWaitTimeoutMs' | 'release'>;
-  stopRequest: { write(pid: number): Promise<void>; clear(pid: number): Promise<void> };
+  stopRequest: Record<'write' | 'clear' | 'waitUntilUsed', (pid: number) => Promise<void>>;
   isRunning(pid: number): boolean;
   kill(pid: number, signal: NodeJS.Signals): void;
   waitForExit(pid: number, timeoutMs: number): Promise<boolean>;
@@ -161,7 +161,7 @@ interface DaemonShutdownCoordinatorIo {
 
 const defaultDaemonShutdownCoordinatorIo: DaemonShutdownCoordinatorIo = {
   runtimeState: daemonRuntimeState,
-  stopRequest: { write: writeStopRequest, clear: clearStopRequest },
+  stopRequest: { write: writeStopRequest, clear: clearStopRequest, waitUntilUsed: waitUntilStopRequestUsed },
   isRunning: isProcessRunning,
   kill: (pid, signal) => process.kill(pid, signal),
   waitForExit: (pid, timeoutMs) => waitForDaemonExit(pid, { timeoutMs }),
@@ -193,7 +193,9 @@ export function createDaemonShutdownCoordinator(
     await io.stopRequest.write(pid);
     if (!io.isRunning(pid)) return { status: 'unconfirmed', pid };
     await act(pid);
-    return complete(pid);
+    const result = await complete(pid);
+    if (result.status === 'stopped') await io.stopRequest.waitUntilUsed(pid);
+    return result;
   };
 
   return {

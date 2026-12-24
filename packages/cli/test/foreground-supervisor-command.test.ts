@@ -358,47 +358,61 @@ describe('a supervisor says how its worker ended', () => {
     });
   }, 30_000);
 
-  /** A stand-in worker that, like the daemon, claims its pid long before it has an API port to publish. */
-  const startingWorker = (reacts: string) => [
-    // Only a supervisor that did not stop starts a second worker; it must not outlive the test.
-    'if (start > 1) process.exit(0);',
-    "const { join } = require('node:path');",
-    'const home = process.env.DKG_HOME;',
-    "writeFileSync(join(home, 'daemon.pid'), String(process.pid));",
-    'setInterval(() => {}, 1_000);',
-    reacts,
-  ].join('\n');
-  const onStopRequest = (then: string) => `setInterval(() => {
-    if (existsSync(join(home, 'stop-request')) && readFileSync(join(home, 'stop-request'), 'utf8') === String(process.pid)) ${then}
-  }, 50);`;
-  const workerHasStarted = (home: string) => vi.waitFor(
-    async () => expect(await readFile(join(home, 'daemon.pid'), 'utf8')).toMatch(/^\d+$/), 10_000);
+  /**
+   * A supervisor with a stand-in worker that, like the daemon, claims its pid
+   * long before it has an API port to publish. Both have ended when this
+   * returns, whatever `run` did: nothing may write to a home that is gone.
+   */
+  const withStartingWorker = (
+    reacts: string,
+    run: (home: string, supervisor: Promise<number>, supervisorLines: () => Promise<string[]>) => Promise<void>,
+  ) => withStandInWorker(
+    [
+      // Only a supervisor that did not stop starts a second worker.
+      'if (start > 1) process.exit(0);',
+      "const { join } = require('node:path');",
+      'const home = process.env.DKG_HOME;',
+      "const says = (file, text) => existsSync(join(home, file)) && readFileSync(join(home, file), 'utf8') === text;",
+      "writeFileSync(join(home, 'daemon.pid'), String(process.pid));",
+      "setInterval(() => { if (says('test-over', '')) process.exit(0); }, 50);",
+      'setTimeout(() => process.exit(0), 25_000);',
+      reacts,
+    ].join('\n'),
+    async (home, supervisorLines) => {
+      const supervisor = runDaemonSupervisor();
+      try {
+        await vi.waitFor(async () => expect(await readFile(join(home, 'daemon.pid'), 'utf8')).toMatch(/^\d+$/), 10_000);
+        await run(home, supervisor, supervisorLines);
+      } finally {
+        await writeFile(join(home, 'test-over'), '');
+        await supervisor;
+      }
+    },
+  );
 
   it.each([
     {
-      command: 'dkg stop, as the worker is about to restart', stop: () => executeStopCommand(),
-      ending: 'exit code 75', reacts: onStopRequest('process.exit(75);'),
+      command: 'dkg stop, as the worker is about to restart', stop: () => executeStopCommand(), ending: 'exit code 75',
+      reacts: "setInterval(() => { if (says('stop-request', String(process.pid))) process.exit(75); }, 50);",
     },
     {
       // Windows ends a signalled process at once, with exit code 1.
-      command: 'the stop of dkg update', stop: () => stopDaemonIfRunning(),
-      ending: 'exit code 1', reacts: "process.on('SIGTERM', () => process.exit(1));",
+      command: 'the stop of dkg update', stop: () => stopDaemonIfRunning(), ending: 'exit code 1',
+      reacts: "process.on('SIGTERM', () => process.exit(1));",
     },
   ])('$command ends a starting worker and its supervisor for good', async ({ stop, ending, reacts }) => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const logged = vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.stubEnv('DKG_API_PORT', undefined);
-    await withStandInWorker(startingWorker(reacts), async (home, supervisorLines) => {
-      const supervisor = runDaemonSupervisor();
-      await workerHasStarted(home);
-
+    await withStartingWorker(reacts, async (home, supervisor, supervisorLines) => {
       await expect(stop()).resolves.toBe(true);
       expect(logged).toHaveBeenLastCalledWith('Stopped.');
+      // Used up by now, so the supervisor of a `dkg start` that comes next cannot drop it unread.
+      expect(existsSync(join(home, 'stop-request'))).toBe(false);
       await expect(supervisor).resolves.toBe(0);
       expect(await readFile(join(home, 'starts'), 'utf8')).toBe('1');
       expect(await supervisorLines())
         .toEqual([`[supervisor] worker N ended with ${ending}; the node was asked to stop, the supervisor stops too`]);
-      expect(existsSync(join(home, 'stop-request'))).toBe(false);
     });
   }, 30_000);
 
@@ -406,10 +420,8 @@ describe('a supervisor says how its worker ended', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const failed = vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.stubEnv('DKG_API_PORT', undefined);
-    const lateExit = "setInterval(() => { if (existsSync(join(home, 'late'))) process.exit(75); }, 50);";
-    await withStandInWorker(startingWorker(lateExit), async (home, supervisorLines) => {
-      const supervisor = runDaemonSupervisor();
-      await workerHasStarted(home);
+    const lateExit = "setInterval(() => { if (says('late', '')) process.exit(75); }, 50);";
+    await withStartingWorker(lateExit, async (home, supervisor, supervisorLines) => {
       const pid = Number(await readFile(join(home, 'daemon.pid'), 'utf8'));
       await writeFile(join(home, 'shutdown-policy.json'), JSON.stringify({ version: 1, pid, hardTimeoutMs: 5_000 }));
 

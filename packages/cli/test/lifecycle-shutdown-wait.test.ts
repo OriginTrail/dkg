@@ -17,7 +17,7 @@ import {
   waitForDaemonExit,
 } from '../src/daemon/shutdown-wait.js';
 import { resolveShutdownPolicy } from '../src/daemon/shutdown-policy.js';
-import { clearStopRequest, STOP_REQUEST_FILE, writeStopRequest } from '../src/daemon/stop-request.js';
+import { clearStopRequest, STOP_REQUEST_FILE, waitUntilStopRequestUsed, writeStopRequest } from '../src/daemon/stop-request.js';
 
 function simulatedExitWait(exitAfterMs: number | null): {
   elapsed: () => number;
@@ -80,7 +80,7 @@ describe('dkg stop while the API cannot take the request', () => {
       connectApi: () => ApiClient.connect(),
       coordinator: createDaemonShutdownCoordinator({
         runtimeState: daemonRuntimeState,
-        stopRequest: { write: writeStopRequest, clear: clearStopRequest },
+        stopRequest: { write: writeStopRequest, clear: clearStopRequest, waitUntilUsed: waitUntilStopRequestUsed },
         isRunning: isProcessRunning,
         kill: (pid, signal) => { signals.push([pid, signal]); },
         waitForExit: async () => exits,
@@ -236,7 +236,7 @@ describe('lifecycle command shutdown waits', () => {
         resolveWaitTimeoutMs: async () => 61_000,
         release: async () => {},
       },
-      stopRequest: { write: async () => {}, clear: async () => {} },
+      stopRequest: { write: async () => {}, clear: async () => {}, waitUntilUsed: async () => {} },
       isRunning: () => true,
       kill: (_pid, signal) => { signals.push(signal); },
       waitForExit: simulation.wait,
@@ -260,7 +260,7 @@ describe('lifecycle command shutdown waits', () => {
         resolveWaitTimeoutMs: async () => 1_250,
         release: async () => {},
       },
-      stopRequest: { write: async () => {}, clear: async () => {} },
+      stopRequest: { write: async () => {}, clear: async () => {}, waitUntilUsed: async () => {} },
       isRunning: () => true,
       kill: () => {},
       waitForExit: simulation.wait,
@@ -285,7 +285,7 @@ describe('lifecycle command shutdown waits', () => {
         resolveWaitTimeoutMs: async () => 61_000,
         release: async () => {},
       },
-      stopRequest: { write: async () => {}, clear: async () => {} },
+      stopRequest: { write: async () => {}, clear: async () => {}, waitUntilUsed: async () => {} },
       isRunning: () => true,
       kill: () => {},
       waitForExit: async () => { waitCalls += 1; return true; },
@@ -311,7 +311,7 @@ describe('lifecycle command shutdown waits', () => {
         resolveWaitTimeoutMs: async () => 1_250,
         release: async () => {},
       },
-      stopRequest: { write: async () => {}, clear: async () => {} },
+      stopRequest: { write: async () => {}, clear: async () => {}, waitUntilUsed: async () => {} },
       isRunning: () => true,
       kill: () => {},
       waitForExit: async (pid) => {

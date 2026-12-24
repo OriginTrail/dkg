@@ -221,6 +221,67 @@ it('ends a worker that finds a stop request for it while it is starting', async 
   await bootSettled;
 });
 
+/** A worker whose agent is up and may hold writes that its store has not saved, but whose start is not over. */
+async function startUntilAgentStarts() {
+  const starting = deferred<undefined>();
+  agent.start.mockReturnValueOnce(starting.promise);
+  const { publicSnapshotBootstrap: _checkpoint, ...config } = checkpointConfig();
+  await startWorker(config);
+  await expect.poll(() => { if (bootError) throw bootError; return agent.start.mock.calls.length; }).toBe(1);
+  return starting;
+}
+
+it('stops the agent of a worker that is still starting, and closes its store, before the worker ends', async () => {
+  const starting = await startUntilAgentStarts();
+  const stopping = deferred<undefined>();
+  agent.stop.mockReturnValueOnce(stopping.promise);
+  installed()[0]();
+  await expect.poll(() => agent.stop.mock.calls.length).toBe(1);
+
+  // A start that fails because its agent stops must not end the process first, and with exit code 1.
+  starting.reject(new Error('the agent was stopped'));
+  await new Promise(resolve => setTimeout(resolve, 50));
+  expect(bootError).toBeUndefined();
+  expect(process.exit).not.toHaveBeenCalled();
+
+  stopping.resolve(undefined);
+  await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
+  // `stop` does nothing for an agent that has not started, so the store is closed on its own.
+  expect(agent.store.close).toHaveBeenCalledTimes(1);
+});
+
+it('ends a worker that is still starting at the shutdown deadline when its agent does not stop', async () => {
+  vi.stubEnv('DKG_SHUTDOWN_HARD_TIMEOUT_MS', '5000');
+  try {
+    const starting = await startUntilAgentStarts();
+    const stopping = deferred<undefined>();
+    agent.stop.mockReturnValueOnce(stopping.promise);
+    installed()[0]();
+    // 100: stopped, but its shutdown did not finish. The supervisor starts no other worker.
+    await expect.poll(() => vi.mocked(process.exit).mock.calls, { timeout: 8_000 }).toEqual([[100]]);
+    expect(existsSync(join(process.env.DKG_HOME!, 'daemon.pid'))).toBe(false);
+    stopping.resolve(undefined); starting.reject(new Error('the process would have ended'));
+  } finally {
+    vi.unstubAllEnvs();
+  }
+}, 15_000);
+
+it.each([
+  ['removes the API port that an interrupted checkpoint start had published', undefined, false],
+  ['leaves an API port alone that belongs to another worker by then', String(process.pid + 1), true],
+])('%s', async (_label, otherOwner, remains) => {
+  await startWorker(checkpointConfig());
+  await expect.poll(() => { if (bootError) throw bootError; return session.complete.mock.calls.length; }).toBe(1);
+  const port = join(process.env.DKG_HOME!, 'api.port');
+  expect(existsSync(port)).toBe(true);
+  if (otherOwner !== undefined) await writeFile(join(process.env.DKG_HOME!, 'daemon.pid'), otherOwner);
+  for (const handler of installed()) handler();
+  await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
+  expect(session.close).toHaveBeenCalledTimes(1);
+  expect(existsSync(port)).toBe(remains);
+  completion.reject(new Error('the process would have ended'));
+});
+
 it('interrupts a checkpoint start on a stop request, and closes its session first', async () => {
   const acquired = deferred<typeof session>();
   checkpoint.open.mockReturnValueOnce(acquired.promise);
@@ -269,9 +330,7 @@ it('leaves an interrupted checkpoint start to close its session before the worke
   checkpoint.open.mockReturnValueOnce(acquired.promise);
   await startWorker(checkpointConfig());
   await expect.poll(() => { if (bootError) throw bootError; return checkpoint.open.mock.calls.length; }).toBe(1);
-  const handlers = installed();
-  expect(handlers).toHaveLength(1);
-  const interrupted = handlers[0]();
+  const interrupted = Promise.all(installed().map(handler => handler()));
   await new Promise(resolve => setTimeout(resolve, 50));
   expect(process.exit).not.toHaveBeenCalled();
   acquired.resolve(session);

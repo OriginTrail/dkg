@@ -50,6 +50,20 @@ export async function takeStopRequest(pid: number | undefined): Promise<boolean>
 }
 
 /**
+ * For the command, once worker `pid` has ended: wait until the supervisor has
+ * used its request up. The supervisor of a `dkg start` that comes right after
+ * would otherwise drop it unread, and the old one would start a worker as well.
+ * Not for long: the supervisor can be gone, or run a version without requests.
+ */
+export async function waitUntilStopRequestUsed(pid: number, timeoutMs = 2_000): Promise<void> {
+  const path = stopRequestPath();
+  const deadline = performance.now() + timeoutMs;
+  while (await isRequestFor(pid, path) && performance.now() < deadline) {
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+  }
+}
+
+/**
  * For the worker: handle a request for it as it handles SIGTERM at that moment,
  * whether it is starting, running or already stopping. Lasts as long as the
  * worker, because a request can still come from a command that looked for the
