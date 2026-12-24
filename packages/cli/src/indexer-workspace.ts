@@ -20,6 +20,11 @@ interface PkgInfo {
   deps: [string, unknown][];
 }
 
+// The index reads a linked folder by at most this many paths. The search for lost
+// source files, behind the warning, follows fewer: that can only cost a warning.
+const MAX_LINK_PATHS = 100;
+const MAX_WARNING_PATHS = 10;
+
 export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<string, ReadonlyMap<string, T>>) {
   const packages: PkgInfo[] = [];
 
@@ -140,100 +145,141 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     if (!pattern.startsWith('!')) await expand(root, pattern.split('/').filter(p => p && p !== '.'), 0);
   }
 
-  /** `paths` are the places where the workspace shows `start`. */
-  type Scan = { owner: string; start: string; paths: string[]; routes: ReadonlyMap<string, T> };
+  /**
+   * `paths` are the places where the workspace shows `start`. A scan behind links in
+   * contracts trees has a `trail`: the trees on its path, each with the link out of it.
+   */
+  type Scan = {
+    owner: string; start: string; paths: string[]; routes: ReadonlyMap<string, T>;
+    sourceTree?: boolean; singleFile?: boolean; trail?: [tree: string, link: string][];
+  };
   // Enumerate checked links in the same deterministic order as physical roots.
-  const plan: (Scan & { logicalRoot?: string; legacyRoot?: string; direct: boolean; singleFile?: boolean; sourceTree?: boolean })[] = [];
+  const plan: (Scan & { logicalRoot?: string; legacyRoot?: string; direct: boolean })[] = [];
   // Reading a source tree and telling what was kept out of it follow the same rules.
   const isSource = (routes: ReadonlyMap<string, T>) => (name: string) => routes.has(extname(name)) && !name.endsWith('.d.ts');
   const policy = (routes: ReadonlyMap<string, T>, inContracts: boolean, links: string[]) =>
     ({ inContracts, contractLinks: routes.has('.sol') ? links : undefined });
-  const leftOut = new Set<string>();
+  /** The rest of a scan from a folder on. */
+  type Rest = { entry: string; scan: Scan; inContracts: boolean };
+  /** What was not read because of a folder, by the note about that folder. */
+  const ended = new Map<string, Rest[]>();
+  function noteEnd(note: string, rest: Rest) {
+    const rests = ended.get(note) ?? [];
+    if (rests.length < MAX_WARNING_PATHS) ended.set(note, [...rests, rest]);
+  }
+  /** Folders that a selector excludes by the paths of a scan, but not by their real path. */
+  const hidden: { dir: string; scan: Scan }[] = [];
   // Contract links never lead a scan out of the repository or into dependencies.
   const isForeign = (target: string) => outsideRoot(target)
     || relative(root, target).split(sep).some(p => ['node_modules', '.deps', '.git'].includes(p));
   // Selectors exclude projects, which are folders with a manifest: by their real path or,
   // below a linked package or source folder, by all paths the workspace shows them under.
+  // For a link in a contracts tree, that includes the folder it leads to.
   // The manifest stays unread: nothing in an excluded project may fail the command.
-  const isSkipped = async (dir: string, { start, paths }: Scan) => {
-    const isBelow = dir.startsWith(start + sep);
+  const isSkipped = async (dir: string, { start, paths, trail }: Scan) => {
+    const isShown = dir.startsWith(start + sep) || (trail !== undefined && dir === start);
     return (isExcluded(relative(root, dir))
-      || (isBelow && paths.every(path => isExcluded(relative(root, path + dir.slice(start.length))))))
-      && lstat(join(dir, 'package.json')).then(() => true, () => false);
+      || (isShown && paths.every(path => isExcluded(relative(root, path + dir.slice(start.length))))))
+      && await lstat(join(dir, 'package.json')).then(() => true, () => false)
+      // A package's own src/ or contracts/ belongs to it whatever the selectors say,
+      // unless the manifest there has a name or can't be read.
+      && !(isOwnRoot(dir) && await isPartOfPackage(dir));
   };
-  // Whether a nested manifest ends a scan. If source files are lost from `entry`
-  // on, and not because a selector excludes them, note the folder.
+  const isOwnRoot = (dir: string) => visited.has(dirname(dir)) && roots.has(basename(dir));
+  async function isPartOfPackage(dir: string) {
+    const { kind } = await inspectManifest(dir);
+    return kind === 'absent' || kind === 'scope' || (kind === 'private' && isOwnRoot(dir));
+  }
+  // Whether the path of a scan already led through a folder. Its contents are read there.
+  const isOnTrail = (dir: string, { trail = [] }: Scan) =>
+    trail.some(([tree, link]) => (dir + sep).startsWith(tree + sep) && link.startsWith(dir + sep));
+  // Whether a nested manifest ends a scan, which would have gone on at `entry`.
   async function boundary(candidate: string, scan: Scan, entry: string, inContracts: boolean) {
     if (candidate === scan.owner) return false;
     if (visited.has(candidate)) return true;
-    // A package's own src/ or contracts/ belongs to it whatever the selectors say,
-    // unless the manifest there has a name or can't be read.
-    const own = visited.has(dirname(candidate)) && roots.has(basename(candidate));
-    if (!own && await isSkipped(candidate, scan)) return true;
-    const { kind } = await inspectManifest(candidate);
-    if (kind === 'absent' || kind === 'scope' || (own && kind === 'private')) return false;
-    // Look for a source file, or a contract link to one, without opening another manifest.
-    const links: string[] = [];
-    const files = walkFiles(entry, isSource(scan.routes), async dir => visited.has(dir) || isSkipped(dir, scan), policy(scan.routes, inContracts, links));
-    let found = !(await files.next()).done;
-    for (const link of links) {
-      found ||= extname(link) === '.sol' && await realpath(link).then(target => !isForeign(target), () => false);
+    if (await isSkipped(candidate, scan)) {
+      if (!isExcluded(relative(root, candidate))) hidden.push({ dir: candidate, scan });
+      return true;
     }
+    if (await isPartOfPackage(candidate)) return false;
     const path = relative(root, candidate);
-    if (found) leftOut.add(kind === 'invalid' ? `${path} (unreadable)` : path);
+    const { kind } = await inspectManifest(candidate);
+    noteEnd(kind === 'invalid' ? `${path} (unreadable)` : path, { entry, scan, inContracts });
     return true;
   }
-  const plannedLinks = new Set<string>();
-  const contractTargets = new Set<string>();
-  async function prepareRoot(dir: string, route: string, routes: ReadonlyMap<string, T>, nestedContract = false) {
+  type EndsAt = (dir: string, scan: Scan, entry: string) => Promise<boolean>;
+  // The package that owns the target of a link, unless a folder around the target ends the scan.
+  async function findOwner(scan: Scan, endsAt: EndsAt) {
+    const { owner, start, singleFile } = scan;
+    const folder = singleFile ? dirname(start) : start;
+    for (let parent = folder; parent !== owner; parent = dirname(parent)) {
+      // The physical package may never scan this subtree itself (e.g.
+      // lib/ instead of src/). Register the checked route under its owner.
+      if (visited.has(parent)) return parent;
+      if (await endsAt(parent, scan, folder)) return undefined;
+      // A manifest-free workspace does not own an aliased source tree.
+      // The target has already been proved to stay inside the repo.
+      if (parent === repoRoot) break;
+    }
+    return owner;
+  }
+  // The scans that links in a contracts tree ask for. Incidental links found during a
+  // walk are optional, and an external target must never enter the scan plan.
+  async function* followLinks(links: string[], from: Scan, endsAt: EndsAt) {
+    for (const link of links.sort()) {
+      const start = await realpath(link).catch(() => undefined);
+      if (!start || isForeign(start)) continue;
+      const target = await lstat(start);
+      const singleFile = target.isFile() && extname(link) === '.sol' && extname(start) === '.sol';
+      if (!singleFile && !target.isDirectory()) continue;
+      const scan: Scan = {
+        owner: from.owner, start, singleFile, sourceTree: true,
+        routes: new Map([['.sol', from.routes.get('.sol')!]]),
+        paths: from.paths.map(path => path + link.slice(from.start.length)),
+        // The walk of the whole repository reads less outside contracts/, so a link may lead back there.
+        trail: from.sourceTree ? [...from.trail ?? [], [from.start, link]] : [],
+      };
+      yield { link, linked: scan, linkedOwner: await findOwner(scan, endsAt) };
+    }
+  }
+  // Each path to a linked folder is scanned, since a selector can exclude folders by one
+  // path and not by another. Links between linked folders can multiply the paths beyond
+  // any use, so there is a limit. `cut` collects the folders with more paths than that.
+  function isNextPath(scan: Scan, seen: Map<string, number>, limit: number, cut?: Set<string>) {
+    if (isOnTrail(scan.start, scan)) return false;
+    const key = JSON.stringify([scan.owner, scan.start]);
+    const count = seen.get(key) ?? 0;
+    // Selectors never exclude a single file.
+    if (count && (scan.singleFile || !excluded.length)) return false;
+    if (count === limit) { cut?.add(scan.start); return false; }
+    seen.set(key, count + 1);
+    return true;
+  }
+  async function prepareRoot(dir: string, route: string, routes: ReadonlyMap<string, T>) {
     const scanRoot = join(dir, route);
     if (!existsSync(scanRoot)) return;
-    // Explicit roots are configuration. Incidental links found during a walk
-    // are optional, and an external target must never enter the scan plan.
-    const canonical = nestedContract ? await realpath(scanRoot) : await checkedPath(scanRoot);
-    if (nestedContract && isForeign(canonical)) return;
-    const sourceTree = nestedContract || route === 'contracts';
-    // A nested link is followed once for all packages, so only its real path counts.
-    const paths = nestedContract ? [canonical] : visited.get(dir)!.map(path => join(path, route));
-    let owner = dir;
-    let singleFile = false;
+    // Explicit roots are configuration, so a link out of the repository is an error.
+    const canonical = await checkedPath(scanRoot);
+    const sourceTree = route === 'contracts';
+    const scan: Scan = { owner: dir, start: canonical, paths: visited.get(dir)!.map(path => join(path, route)), routes, sourceTree };
+    let owner: string | undefined = dir;
     if (canonical !== scanRoot) {
-      if (nestedContract) {
-        if (plannedLinks.has(scanRoot)) return;
-        plannedLinks.add(scanRoot);
-        const target = await lstat(canonical);
-        singleFile = target.isFile() && extname(scanRoot) === '.sol' && extname(canonical) === '.sol' && routes.has('.sol');
-        if (!singleFile && !target.isDirectory()) return;
-      }
       // Negative package selectors have already filtered the owners. A
       // manifest-free target is still part of the selected source route.
-      const folder = singleFile ? dirname(canonical) : canonical;
-      for (let parent = folder; parent !== dir; parent = dirname(parent)) {
-        // The physical package may never scan this subtree itself (e.g.
-        // lib/ instead of src/). Register the checked route under its owner.
-        if (visited.has(parent)) { owner = parent; break; }
-        if (await boundary(parent, { owner: dir, start: canonical, paths, routes }, folder, sourceTree)) return;
-        // A manifest-free workspace does not own an aliased source tree.
-        // checkedPath has already proved the target stays inside the repo.
-        if (parent === repoRoot) break;
-      }
+      owner = await findOwner(scan, (parent, linked, entry) => boundary(parent, linked, entry, sourceTree));
+      if (!owner) return;
       aliases.set(scanRoot, canonical);
-      if (nestedContract) {
-        const targetKey = JSON.stringify([owner, canonical, singleFile, [...routes.keys()].sort()]);
-        if (contractTargets.has(targetKey)) return;
-        contractTargets.add(targetKey);
-      }
     }
     // The recursive repository walk covers physical roots. Checked
     // aliases can still lead into a hidden directory that walk skips.
     if (dir === repoRoot && canonical === scanRoot) return;
     // Older indexers entered a declared source root under its logical name.
     // Nested links were never historical roots, and cannot rename their targets.
-    const logicalRoot = !nestedContract && owner === dir && canonical !== scanRoot ? scanRoot : undefined;
+    const logicalRoot = owner === dir && canonical !== scanRoot ? scanRoot : undefined;
     // A root source link can cross into a selected member's lib/. Keep
     // its published spelling separate from physical ownership and imports.
-    const legacyRoot = !nestedContract && dir === repoRoot && owner !== dir ? scanRoot : undefined;
-    plan.push({ owner, start: canonical, paths, logicalRoot, legacyRoot, singleFile, direct: false, sourceTree, routes });
+    const legacyRoot = dir === repoRoot && owner !== dir ? scanRoot : undefined;
+    plan.push({ ...scan, owner, logicalRoot, legacyRoot, direct: false });
   }
   const entryRoutes = new Map<string, T>();
   for (const routes of roots.values()) for (const [extension, extractor] of routes) entryRoutes.set(extension, extractor);
@@ -262,10 +308,13 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   // New checked aliases can append routes while walking a contract tree.
   // Finish that traversal before exposing the resolver to any consumer.
   const discovered = new Map<string, { file: string; owner: string; extractor: T; declaredPath?: string; legacyPath?: string }>();
+  const linkPaths = new Map<string, number>();
+  const cut = new Set<string>();
   for (const scan of plan) {
     const { start, logicalRoot, legacyRoot, owner, direct, sourceTree = false, routes, singleFile } = scan;
     const links: string[] = [];
     const files = singleFile ? [start] : walkFiles(start, isSource(routes), async (candidate, entries, inContracts) => {
+      if (isOnTrail(candidate, scan)) return true;
       if (candidate === owner || !entries.some(entry => entry.name === 'package.json')) return false;
       return boundary(candidate, scan, candidate, inContracts);
     }, { ...policy(routes, sourceTree, links), recursive: !direct });
@@ -276,14 +325,42 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
       discovered.set(file, source);
     }
     // Only discovery extends the work list, after the current walk ends.
-    if (links.length && routes.has('.sol')) {
-      const solidity = new Map([['.sol', routes.get('.sol')!]]);
-      for (const link of links.sort()) await prepareRoot(owner, relative(owner, link), solidity, true);
+    for await (const { link, linked, linkedOwner } of followLinks(links, scan, (parent, to, entry) => boundary(parent, to, entry, true))) {
+      // Another path can still show a folder that a selector excludes by this one,
+      // so imports through the link keep their target.
+      if (linkedOwner || (!isExcluded(relative(root, linked.start)) && await isSkipped(linked.start, linked))) aliases.set(link, linked.start);
+      if (!linkedOwner) continue;
+      const next = { ...linked, owner: linkedOwner, direct: false };
+      if (isNextPath(next, linkPaths, MAX_LINK_PATHS, cut)) plan.push(next);
     }
   }
+  // Whether these folders, or the contract links in them, lead to a source file that no scan has read.
+  // Selectors count as they do above, but no manifest is opened that discovery hasn't read.
+  async function losesSource(queue: Rest[]) {
+    const seen = new Map<string, number>();
+    for (const { entry, scan, inContracts } of queue) {
+      const links: string[] = [];
+      const files = scan.singleFile ? [scan.start] : walkFiles(entry, isSource(scan.routes), async dir => dir !== entry
+        && (isOnTrail(dir, scan) || (dir !== scan.owner && visited.has(dir)) || isSkipped(dir, scan)), policy(scan.routes, inContracts, links));
+      for await (const file of files) if (!discovered.has(file)) return true;
+      for await (const { linked, linkedOwner } of followLinks(links, scan, isSkipped)) {
+        if (!linkedOwner) continue;
+        const next = { ...linked, owner: linkedOwner };
+        if (isNextPath(next, seen, MAX_WARNING_PATHS)) queue.push({ entry: next.start, scan: next, inContracts: true });
+      }
+    }
+    return false;
+  }
+  // One of the paths beyond the limit may show a hidden folder. It stays out, but not silently.
+  for (const { dir, scan } of hidden) {
+    if (![scan.start, ...(scan.trail ?? []).map(([tree]) => tree)].some(tree => cut.has(tree))) continue;
+    noteEnd(`${relative(root, dir)} (too many links)`, { entry: dir, scan, inContracts: true });
+  }
+  const leftOut: string[] = [];
+  for (const [note, rest] of ended) if (await losesSource(rest)) leftOut.push(note);
   return {
     canonicalTarget,
-    leftOut: [...leftOut].sort(),
+    leftOut: leftOut.sort(),
     sources: [...discovered.values()],
     packages: packages.map(({ deps, ...pkg }) => ({
       ...pkg,
