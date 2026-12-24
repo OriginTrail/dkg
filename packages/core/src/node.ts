@@ -343,14 +343,6 @@ interface RelayTarget {
 }
 
 /**
- * Conservative classifier matching `isMultiaddrRemotelyDialable` in
- * `packages/node-ui/src/ui/components/Modals/ShareProjectModal.tsx`.
- * Returns true for addresses a remote peer could plausibly dial without
- * traversing a circuit relay (i.e. global IPv4 / IPv6 / DNS-based).
- * Circuit-relay addresses are checked separately by callers because the
- * "peer record is dialable" signal merges both classes.
- */
-/**
  * True when the node advertises at least one DIRECT (non-circuit) public
  * self-address — i.e. peers can dial it without a relay hop. Such a node does
  * not need client-side circuit reservations, so the relay watchdog must not
@@ -390,6 +382,7 @@ export class DKGNode {
   private readonly relayedPeers = new Set<string>();
   private readonly relayFlapGuard = new RelayFlapGuard();
   private relayWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private peerAddressRenewal: ReturnType<typeof startPeerAddressRenewal>;
   private relayTargets: RelayTarget[] = [];
   private relayWatchdogConsecutiveFailures = 0;
   /**
@@ -1036,7 +1029,7 @@ export class DKGNode {
     if (services.relay) repairRelayReservationTimers(this.node.services.relay);
 
     this.setupConnectionObservability();
-    if (this.config.nodeRole === 'core') startPeerAddressRenewal(this.node, startStopAbortController.signal, peerStoreOverrides?.maxAddressAge);
+    if (this.config.nodeRole === 'core') this.peerAddressRenewal = startPeerAddressRenewal(this.node, peerStoreOverrides?.maxAddressAge);
 
     // Connect to relay peers and tag them as keep-alive so libp2p's
     // connection manager maintains the connection and auto-redials.
@@ -1654,6 +1647,8 @@ export class DKGNode {
     this.networkPeerDialPolicy = null;
     const node = this.node;
     try {
+      // A renewal that has begun puts back the addresses it took out.
+      await this.peerAddressRenewal?.close();
       await node.stop();
     } finally {
       if (this.node === node) {

@@ -2,10 +2,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateKeyPair } from '@libp2p/crypto/keys';
 import { peerIdFromPrivateKey, peerIdFromString } from '@libp2p/peer-id';
 import { multiaddr } from '@multiformats/multiaddr';
+import type { Address, PeerId } from '@libp2p/interface';
 import { DKGNode } from '../src/node.js';
 import { startPeerAddressRenewal } from '../src/peer-address-renewal.js';
 
 const MAX_AGE_MS = 2_000;
+
+type PeerStore = DKGNode['libp2p']['peerStore'];
+type Write = (peerId: PeerId, data: { addresses?: Address[] }, ...rest: unknown[]) => Promise<unknown>;
+
+/** What the peer store works on inside, where a renewal writes too. */
+const innerStore = (peerStore: PeerStore) => (peerStore as unknown as {
+  store: { load(peerId: PeerId): Promise<unknown>; patch: Write; merge: Write };
+}).store;
 
 describe('peer addresses of connected peers', () => {
   const nodes: DKGNode[] = [];
@@ -81,6 +90,38 @@ describe('peer addresses of connected peers', () => {
     expect(edge.libp2p.getConnections(peerIdFromString(peer.peerId))).toHaveLength(1);
   }, 20_000);
 
+  it('stop() waits for a renewal that has begun before it stops libp2p', async () => {
+    const core = await startNode('core');
+    const edge = await startNode('edge');
+    const order: string[] = [];
+    const inner = innerStore(core.libp2p.peerStore);
+    const merge = inner.merge.bind(inner);
+    let finish: (() => void) | undefined;
+    vi.spyOn(inner, 'merge').mockImplementation(async (peerId, data, ...rest) => {
+      if (!data.addresses) return merge(peerId, data, ...rest);
+      // A renewal has taken the addresses out and is about to put them back.
+      await new Promise<void>((resolve) => { finish = resolve; });
+      const result = await merge(peerId, data, ...rest);
+      order.push('addresses restored');
+      return result;
+    });
+    const stopLibp2p = core.libp2p.stop.bind(core.libp2p);
+    vi.spyOn(core.libp2p, 'stop').mockImplementation(async () => {
+      order.push('libp2p stopped');
+      await stopLibp2p();
+    });
+    await edge.libp2p.dial(multiaddr(core.multiaddrs[0]!));
+    await vi.waitFor(() => expect(finish).toBeDefined(), { timeout: 5_000 });
+
+    const stopped = core.stop();
+    await wait(100);
+    expect(order).toEqual([]);
+
+    finish!();
+    await stopped;
+    expect(order).toEqual(['addresses restored', 'libp2p stopped']);
+  }, 20_000);
+
   it('a Core stops looking after its connected peers when it stops', async () => {
     const core = await startNode('core');
     const looks = vi.spyOn(core.libp2p, 'getConnections');
@@ -102,11 +143,14 @@ describe('startPeerAddressRenewal', () => {
   const ADDRESS = '/ip4/198.51.100.1/tcp/9090';
   const NEW_ADDRESS = '/dns4/peer.example.org/tcp/9090';
   const FOREIGN_ADDRESS = '/ip4/203.0.113.1/tcp/9090';
+  /** What a peer lists unsigned next to its signed record. */
+  const UNSIGNED_ADDRESS = '/ip4/192.0.2.1/tcp/9090';
 
-  let peerStore: DKGNode['libp2p']['peerStore'];
-  let connections: Array<{ remotePeer: ReturnType<typeof peerIdFromString>; limits?: object }>;
+  let peerStore: PeerStore;
+  let inner: ReturnType<typeof innerStore>;
+  let connections: Array<{ remotePeer: PeerId; limits?: object }>;
   let events: EventTarget;
-  let stop: AbortController;
+  let task: ReturnType<typeof startPeerAddressRenewal>;
 
   beforeEach(async () => {
     // Only the peer store is needed. The node is stopped first, or its own
@@ -114,15 +158,16 @@ describe('startPeerAddressRenewal', () => {
     const node = new DKGNode({ listenAddresses: ['/ip4/127.0.0.1/tcp/0'], enableMdns: false });
     await node.start();
     ({ peerStore } = node.libp2p);
+    inner = innerStore(peerStore);
     await node.stop();
     connections = [];
     events = new EventTarget();
-    stop = new AbortController();
+    task = undefined;
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   });
 
-  afterEach(() => {
-    stop.abort();
+  afterEach(async () => {
+    await run(Promise.resolve(task?.close()));
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
@@ -132,11 +177,12 @@ describe('startPeerAddressRenewal', () => {
   };
 
   function start(getConnections = () => connections, maxAddressAgeMs?: number) {
-    return startPeerAddressRenewal({
+    task = startPeerAddressRenewal({
       peerStore,
       getConnections,
-      addEventListener: events.addEventListener.bind(events),
-    } as unknown as Parameters<typeof startPeerAddressRenewal>[0], stop.signal, maxAddressAgeMs);
+      addEventListener: (type, listener) => events.addEventListener(type, listener as EventListener),
+    }, maxAddressAgeMs);
+    return task!;
   }
 
   /** Wait for peer store work: its locks use timers too, so keep those running. */
@@ -148,24 +194,55 @@ describe('startPeerAddressRenewal', () => {
     return work;
   }
 
-  /** What libp2p's identify does with a signed peer record: replace the addresses, then tell. */
+  /** The first half of libp2p's identify: replace the stored addresses. */
+  const storeAnnounced = (peer: string, addresses: string[], isCertified = true) => (
+    peerStore.patch(peerIdFromString(peer), {
+      addresses: addresses.map((address) => ({ multiaddr: multiaddr(address), isCertified })),
+    })
+  );
+
+  /** The second half: tell the listeners. */
+  function tell(peer: string, signed: string[] | undefined, unsigned = [UNSIGNED_ADDRESS]): void {
+    const parse = (addresses: string[]) => addresses.map((address) => multiaddr(address));
+    events.dispatchEvent(Object.assign(new Event('peer:identify'), { detail: {
+      peerId: peerIdFromString(peer),
+      listenAddrs: parse(unsigned),
+      ...(signed ? { signedPeerRecord: { seq: 1n, addresses: parse(signed) } } : {}),
+    } }));
+  }
+
   async function identifyAs(peer: string, addresses: string[]): Promise<void> {
-    const peerId = peerIdFromString(peer);
-    const multiaddrs = addresses.map((address) => multiaddr(address));
-    await peerStore.patch(peerId, {
-      addresses: multiaddrs.map((address) => ({ multiaddr: address, isCertified: true })),
-    });
-    events.dispatchEvent(Object.assign(new Event('peer:identify'), {
-      detail: { peerId, listenAddrs: [], signedPeerRecord: { seq: 1n, addresses: multiaddrs } },
-    }));
+    await storeAnnounced(peer, addresses);
+    tell(peer, addresses);
+  }
+
+  /** Begin `work` in the middle of the next renewal: after its read, or before its last write. */
+  function duringNextRenewal(work: () => Promise<unknown>, moment: 'read' | 'last write' = 'read') {
+    let started: Promise<unknown> | undefined;
+    const load = inner.load.bind(inner);
+    const merge = inner.merge.bind(inner);
+    if (moment === 'read') {
+      vi.spyOn(inner, 'load').mockImplementationOnce(async (peerId) => {
+        const peer = await load(peerId);
+        started = work();
+        return peer;
+      });
+    } else {
+      vi.spyOn(inner, 'merge').mockImplementationOnce(async (...args) => {
+        started = work();
+        return merge(...args);
+      });
+    }
+    return { done: () => run(started ?? Promise.reject(new Error('no renewal ran'))) };
   }
 
   const identify = (peer: string, addresses: string[]) => run(identifyAs(peer, addresses));
-  const learn = (peer: string, address: string) => run(peerStore.merge(peerIdFromString(peer), {
+  const learnNow = (peer: string, address: string) => peerStore.merge(peerIdFromString(peer), {
     multiaddrs: [multiaddr(address)],
-  }));
-  const known = async (peer = PEER) => (await run(peerStore.get(peerIdFromString(peer)))).addresses
-    .map((address) => address.multiaddr.toString()).sort();
+  });
+  const learn = (peer: string, address: string) => run(learnNow(peer, address));
+  const stored = async (peer = PEER) => (await run(peerStore.get(peerIdFromString(peer)))).addresses;
+  const known = async (peer = PEER) => (await stored(peer)).map((address) => address.multiaddr.toString()).sort();
   const minutes = (count: number) => vi.advanceTimersByTimeAsync(count * 60_000);
 
   it('renews what the peer announced, however old, and nothing that came from elsewhere', async () => {
@@ -190,6 +267,42 @@ describe('startPeerAddressRenewal', () => {
     await identify(PEER, [NEW_ADDRESS]);
     await minutes(24 * 60);
     expect(await known()).toEqual([NEW_ADDRESS]);
+
+    // Nor is any, once the peer announces none.
+    await identify(PEER, []);
+    await minutes(1);
+    expect(await known()).toEqual([]);
+  });
+
+  it('renews a newly announced address at once, however recent the last renewal', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0); // a renewal every 24 minutes
+    start();
+    connect(PEER);
+    await identify(PEER, [ADDRESS]);
+    await learn(PEER, NEW_ADDRESS);
+    await minutes(55);
+    expect(await known()).toEqual([NEW_ADDRESS, ADDRESS]);
+    // The peer store has known this address for 55 minutes.
+    await identify(PEER, [NEW_ADDRESS]);
+    await minutes(10);
+    expect(await known()).toEqual([NEW_ADDRESS]);
+  });
+
+  it('renews what a peer announces without a signed record, and leaves it uncertified', async () => {
+    start();
+    connect(PEER);
+    await run(storeAnnounced(PEER, [ADDRESS], false));
+    tell(PEER, undefined, [ADDRESS]);
+    // Identify leaves the addresses alone when a message has none.
+    tell(PEER, undefined, []);
+    await minutes(5 * 60);
+    expect((await stored()).map(({ multiaddr: address, isCertified }) => [address.toString(), isCertified]))
+      .toEqual([[ADDRESS, false]]);
+
+    await identify(PEER, [ADDRESS]);
+    await minutes(5 * 60);
+    expect((await stored()).map(({ multiaddr: address, isCertified }) => [address.toString(), isCertified]))
+      .toEqual([[ADDRESS, true]]);
   });
 
   it('renews a peer that identified itself before the renewal started, also after a failed write', async () => {
@@ -197,41 +310,79 @@ describe('startPeerAddressRenewal', () => {
     await identify(PEER, [ADDRESS]);
     await learn(PEER, FOREIGN_ADDRESS);
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    vi.spyOn(peerStore, 'merge').mockRejectedValueOnce(new Error('store is busy'))
-      .mockRejectedValueOnce(new Error('store is busy'));
+    vi.spyOn(inner, 'merge').mockRejectedValueOnce(new Error('store is busy'));
     start();
     await minutes(1);
     expect(await known()).toEqual([FOREIGN_ADDRESS]);
+    await minutes(3);
+    expect(await known()).toEqual([ADDRESS, FOREIGN_ADDRESS]);
     await minutes(3 * 60);
     expect(await known()).toEqual([ADDRESS]);
   });
 
-  it('keeps addresses the peer announces while a renewal is under way', async () => {
+  it('keeps an address that is learned while a renewal runs', async () => {
     start();
     connect(PEER);
-    const patch = peerStore.patch.bind(peerStore);
-    let renewalWrites = 0;
-    vi.spyOn(peerStore, 'patch').mockImplementation(async (peerId, data, options) => {
-      const byIdentify = data.addresses?.some(({ isCertified }) => isCertified);
-      // The peer announces a second address after the renewal read the first.
-      if (!byIdentify && ++renewalWrites === 1) await identifyAs(PEER, [ADDRESS, NEW_ADDRESS]);
-      return patch(peerId, data, options);
-    });
+    const lookup = duringNextRenewal(() => learnNow(PEER, FOREIGN_ADDRESS));
     await identify(PEER, [ADDRESS]);
     await minutes(1);
-    expect(renewalWrites).toBe(2);
-    expect(await known()).toEqual([NEW_ADDRESS, ADDRESS].sort());
+    await lookup.done();
+    expect(await known()).toEqual([ADDRESS, FOREIGN_ADDRESS]);
+  });
+
+  it('follows an announcement that arrives while a renewal runs', async () => {
+    start();
+    connect(PEER);
+    const push = duringNextRenewal(() => identifyAs(PEER, [NEW_ADDRESS]));
+    await identify(PEER, [ADDRESS]);
+    await minutes(1);
+    await push.done();
+    await minutes(1);
+    expect(await known()).toEqual([NEW_ADDRESS]);
     await minutes(5 * 60);
-    expect(await known()).toEqual([NEW_ADDRESS, ADDRESS].sort());
+    expect(await known()).toEqual([NEW_ADDRESS]);
+  });
+
+  it.each(['during', 'after'])('does not bring back a withdrawn address when it hears of it %s a renewal', async (moment) => {
+    start();
+    connect(PEER);
+    await identify(PEER, [ADDRESS]);
+    await minutes(20);
+    // Identify has stored the new announcement, and has not told anyone yet
+    // when the renewal comes round.
+    await run(storeAnnounced(PEER, [NEW_ADDRESS]));
+    await learn(PEER, FOREIGN_ADDRESS);
+    const telling = async () => tell(PEER, [NEW_ADDRESS]);
+    if (moment === 'during') {
+      const told = duringNextRenewal(telling, 'last write');
+      await minutes(15);
+      await told.done();
+    } else {
+      await minutes(15);
+      await telling();
+    }
+    await minutes(1);
+    expect(await known()).toEqual([NEW_ADDRESS, FOREIGN_ADDRESS]);
+  });
+
+  it('does not recreate a peer that is deleted while a renewal runs', async () => {
+    start();
+    connect(PEER);
+    const deletion = duringNextRenewal(async () => peerStore.delete(peerIdFromString(PEER)));
+    await identify(PEER, [ADDRESS]);
+    await minutes(1);
+    await deletion.done();
+    await minutes(120);
+    expect(await run(peerStore.has(peerIdFromString(PEER)))).toBe(false);
   });
 
   it('puts the addresses back after a failed write, and one failing peer does not stop the rest', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const merge = peerStore.merge.bind(peerStore);
-    let failures = 1;
-    vi.spyOn(peerStore, 'merge').mockImplementation(async (peerId, data, options) => {
-      if (peerId.toString() === PEER && failures-- > 0) throw new Error('store is busy');
-      return merge(peerId, data, options);
+    const merge = inner.merge.bind(inner);
+    let failing = true;
+    vi.spyOn(inner, 'merge').mockImplementation(async (peerId, data, ...rest) => {
+      if (failing && peerId.toString() === PEER) throw new Error('store is busy');
+      return merge(peerId, data, ...rest);
     });
     start();
     connect(PEER);
@@ -239,18 +390,13 @@ describe('startPeerAddressRenewal', () => {
     await identify(PEER, [ADDRESS]);
     await identify(OTHER_PEER, [NEW_ADDRESS]);
     await minutes(1);
-    expect(await known()).toEqual([ADDRESS]);
-    expect(warn).not.toHaveBeenCalled();
-
-    failures = Infinity;
-    await minutes(40);
     expect(await known()).toEqual([]);
     expect(await known(OTHER_PEER)).toEqual([NEW_ADDRESS]);
     expect(warn.mock.calls.join()).toContain('addresses of 1 connected peer(s), will retry: store is busy');
-    await minutes(40);
+    await minutes(80);
     expect(await known(OTHER_PEER)).toEqual([NEW_ADDRESS]);
 
-    failures = 0;
+    failing = false;
     await minutes(3);
     expect(await known()).toEqual([ADDRESS]);
   });
@@ -289,21 +435,43 @@ describe('startPeerAddressRenewal', () => {
     expect(await known()).toEqual([]);
   });
 
-  it('writes nothing and leaves no timer once stopped', async () => {
-    const task = start();
+  it('writes nothing and leaves no timer once closed', async () => {
+    const renewal = start();
     connect(PEER);
     await identify(PEER, [ADDRESS]);
     await minutes(1);
-    expect(task.scheduled).toBe(true);
+    expect(renewal.scheduled).toBe(true);
 
-    stop.abort();
+    await run(renewal.close());
+    const patch = vi.spyOn(inner, 'patch');
     await identify(PEER, [ADDRESS]);
-    const patch = vi.spyOn(peerStore, 'patch');
     await minutes(120);
 
-    expect(task.scheduled).toBe(false);
-    expect(patch).not.toHaveBeenCalled();
+    expect(renewal.scheduled).toBe(false);
+    expect(patch).toHaveBeenCalledTimes(1); // by identify
     expect(await known()).toEqual([]);
+  });
+
+  it('does not begin to write when it is closed while it reads', async () => {
+    const warn = vi.spyOn(console, 'warn');
+    const renewal = start();
+    connect(PEER);
+    const closing = duringNextRenewal(() => renewal.close());
+    const patch = vi.spyOn(inner, 'patch');
+    await identify(PEER, [ADDRESS]);
+    await minutes(1);
+    await closing.done();
+    expect(patch).toHaveBeenCalledTimes(1); // by identify
+    expect(await known()).toEqual([ADDRESS]);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it.each([{}, undefined])('is off, with a warning, when the peer store is not built as expected: %o', (unknownStore) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const addEventListener = vi.fn();
+    expect(startPeerAddressRenewal({ peerStore: unknownStore, getConnections: () => [], addEventListener })).toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(addEventListener).not.toHaveBeenCalled();
   });
 
   it.each([1, 60 * 24 * 3_600_000])('looks at a bounded rate with a maximum age of %d ms', async (maxAddressAgeMs) => {
