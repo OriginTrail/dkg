@@ -262,6 +262,7 @@ export default defineConfig({
           'test/auto-update-workspace-clean.test.ts',
           'test/auto-update-build-output.test.ts',
           'test/maintenance-update-gate.test.ts',
+          'test/update-source-refusal.test.ts',
           'test/node-runtime-preflight.test.ts',
           'test/outbound-brotli-refusal.test.ts',
           'test/dkg-doctor.test.ts',

@@ -14,6 +14,7 @@ import {
   type ManualUpdatePreflightResult,
   type ManualUpdateState,
 } from '../update/manual-update.js';
+import { describeSourceUpdateRefusal } from '../update/source-update-refusal.js';
 
 type ManualUpdateWorkflowOptions = {
   versionOrRef?: string;
@@ -46,6 +47,7 @@ export type ManualUpdateDependencies = {
     version: string,
     log: (message: string) => void,
   ) => Promise<ManualUpdateInstallResult>;
+  describeSourceRefusal: (state: ManualUpdateState) => Promise<string>;
 };
 
 function createDefaultManualUpdateDependencies(): ManualUpdateDependencies {
@@ -55,6 +57,7 @@ function createDefaultManualUpdateDependencies(): ManualUpdateDependencies {
     checkForUpdate: checkForNpmVersionUpdate,
     runPreflight: runDefaultUpdatePreflight,
     applyUpdate: applyManualUpdate,
+    describeSourceRefusal: describeSourceUpdateRefusal,
   };
 }
 
@@ -93,7 +96,8 @@ export async function runManualUpdateWorkflow(
 ): Promise<ManualUpdateWorkflowOutcome> {
   const log = (message: string) => reporter.writeStdout(message);
   const error = (message: string) => reporter.writeStderr(message);
-  const { config, context: updateContext } = await deps.loadState();
+  const state = await deps.loadState();
+  const { config, context: updateContext } = state;
   const standalone = updateContext.installMode === 'npm';
   const allowPre = options.allowPrerelease === true
     ? true
@@ -160,26 +164,7 @@ export async function runManualUpdateWorkflow(
     return { exitCode: 0 };
   }
 
-  error(
-    '\n' +
-    '[dkg update] ERROR: manual git-based update is not supported.\n' +
-    '\n' +
-    '  Manual `dkg update` flows through the npm registry.\n' +
-    '  Advanced Core nodes may opt into daemon-polled git updates with\n' +
-    '  autoUpdate.source = "git", repo, and branch/ref in config.json.\n' +
-    '\n' +
-    '  - Monorepo contributors: use `git pull && pnpm install && pnpm build`\n' +
-    '    from the repo root. `dkg update` is for npm-installed nodes only.\n' +
-    '  - install.sh-style operators: re-install via `npm install -g\n' +
-    '    @origintrail-official/dkg`. The first daemon start records\n' +
-    '    your existing slot version as the rollback target. Run\n' +
-    '    `dkg doctor --json` for a diagnostic of your current layout.\n' +
-    '  - Then re-run `dkg update` from a fresh `npm install -g\n' +
-    '    @origintrail-official/dkg` install.\n' +
-    '\n' +
-    '  Guide: https://github.com/OriginTrail/dkg/blob/main/docs/use-dkg/updates-and-rollback.md\n' +
-    '\n',
-  );
+  error(await deps.describeSourceRefusal(state));
   return { exitCode: 1 };
 }
 
