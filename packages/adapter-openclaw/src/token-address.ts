@@ -2,7 +2,7 @@
  * A local node's token is only used for that node. The `auth.token` of a node
  * home is read for a daemon on this computer, or at the `apiHost` and port that
  * the home's `config.json` names. For a daemon at any other address, set
- * `dkgHome` next to `daemonUrl` in the adapter's config.
+ * `dkgHome` next to `daemonUrl`, in the same place in the adapter's config.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -21,6 +21,12 @@ export function mayUseHomeToken(daemonUrl: string, dkgHome: string = dkgHomeDir(
   }
 }
 
-/** A `dkgHome` set in the adapter's config is chosen together with its `daemonUrl`. */
-export const tokenOfConfiguredHome = ({ dkgHome }: { dkgHome?: string }): string | undefined =>
-  dkgHome ? loadAuthTokenSync(dkgHome) : undefined;
+/** The configured `dkgHome`, if it was set together with the `daemonUrl` in use (see openclaw-config.ts). */
+export const homeSetWithAddress = (config: { dkgHome?: string; dkgHomeApart?: boolean }): string | undefined =>
+  config.dkgHomeApart ? undefined : config.dkgHome;
+
+/** The token of that home, which goes to the `daemonUrl` whatever its address. */
+export const tokenOfConfiguredHome = (config: { dkgHome?: string; dkgHomeApart?: boolean }): string | undefined => {
+  const home = homeSetWithAddress(config);
+  return home ? loadAuthTokenSync(home) : undefined;
+};

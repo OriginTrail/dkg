@@ -36,7 +36,7 @@ import {
   type LocalAgentIntegrationRecord,
   type LocalAgentIntegrationTransport,
 } from './dkg-client.js';
-import { tokenOfConfiguredHome } from './token-address.js';
+import { homeSetWithAddress, tokenOfConfiguredHome } from './token-address.js';
 import { DkgChannelPlugin } from './DkgChannelPlugin.js';
 import { HookSurface } from './HookSurface.js';
 import { ChatTurnWriter } from './ChatTurnWriter.js';
@@ -476,7 +476,7 @@ export class DkgNodePlugin {
     if (!this.initialized) return;
     const previous = this.resolveDaemonClientOptions(previousConfig);
     const next = this.resolveDaemonClientOptions(this.config);
-    if (previous.daemonUrl === next.daemonUrl && previous.dkgHome === next.dkgHome && !previousConfig.dkgHome === !this.config.dkgHome) return;
+    if (previous.daemonUrl === next.daemonUrl && previous.dkgHome === next.dkgHome && homeSetWithAddress(previousConfig) === homeSetWithAddress(this.config)) return;
 
     this.daemonClientGeneration += 1;
     this.resetDaemonScopedCachesForClientChange();
@@ -652,7 +652,7 @@ export class DkgNodePlugin {
     // Pass the resolved home to the client so its `auth.token` fallback
     // reads from the right dir, not the default `~/.dkg` (a stale npm-side
     // token while the live daemon is at `~/.dkg-dev`, T70). That fallback is
-    // for this computer's node; `dkgHome` set in the config goes with its URL.
+    // for this computer's node; `dkgHome` goes with the URL it is set with.
     this.client = new DkgDaemonClient({ baseUrl: daemonUrl, dkgHome: this.dkgHome, apiToken: tokenOfConfiguredHome(this.config) });
     this.publisher = createDkgPublisherExtension(this.client);
     this.initialized = true;
