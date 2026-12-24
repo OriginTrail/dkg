@@ -1,116 +1,139 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * What the graph-set index learns while a presence read or a full listing is
- * in flight. A write that names its graphs settles whether each of them still
- * holds a triple, so its answer can be laid over a listing it overtook: neither
- * that listing nor a presence read that agrees has to run again. A write whose
- * graphs are unknown still discards both, and so does one whose effect could
- * not be read for the graphs it wrote.
+ * What the graph-set index learns from writes, for its list and for the
+ * presence reads and full listings in flight. A write that names its graphs
+ * settles whether each of them still holds a triple, so its answer can be laid
+ * over a listing it overtook, and neither that listing nor a presence read that
+ * agrees has to run again. A graph is in doubt when a write to it ended without
+ * such an answer: its answer was lost, it could not be read, or another write
+ * may have come last. A read settles it before the list answers, or else a full
+ * listing; the last list is used as it is only while the store answers neither.
+ * Only a write whose graphs are unknown still discards the listings in flight.
  */
-
-import { isStoreOperationNotStarted } from './store-operation-outcome.js';
 
 /** Whether a graph holds a triple, as a write or a presence read found it. */
 export type GraphPresence = Readonly<{ graph: string; present: boolean }>;
 
-/** The graphs a finished write has yet to settle: its owner removes each one as it does. */
+/** What a write can change about the graphs it names. */
+type WriteChange = Readonly<{ mayFill: boolean; mayEmpty: boolean }>;
+
+/** How the index follows a write. Chosen where the write enters it, and never from its name later on. */
+export type WritePolicy = WriteChange & Readonly<{
+  /** Whether each of its graphs holds a triple once it is done. If not given, that is read. */
+  leaves?: boolean;
+  /** If its answer is lost, the store is listed again instead of its graphs being read. */
+  relistWhenLost?: true;
+}>;
+
+export const INSERT_POLICY: WritePolicy = { mayFill: true, mayEmpty: false, leaves: true };
+export const DROP_POLICY: WritePolicy = { mayFill: false, mayEmpty: true, leaves: false };
+export const DELETE_POLICY: WritePolicy = { mayFill: false, mayEmpty: true };
+export const UPDATE_POLICY: WritePolicy = { mayFill: true, mayEmpty: true };
+export const REPLACE_POLICY: WritePolicy = { mayFill: true, mayEmpty: true, relistWhenLost: true };
+
+/** The graphs a finished write has yet to settle. */
 export type SettlingGraphs = Set<string>;
+
+/** Graphs that a write may have changed since the last answer about them, by the answer it would contradict. */
+class Doubts {
+  readonly #empty = new Set<string>();
+  readonly #present = new Set<string>();
+
+  add(graph: string, { mayFill, mayEmpty }: WriteChange): void {
+    if (mayFill) this.#empty.add(graph);
+    if (mayEmpty) this.#present.add(graph);
+  }
+
+  settle(graph: string): void {
+    this.#empty.delete(graph);
+    this.#present.delete(graph);
+  }
+
+  about({ graph, present }: GraphPresence): boolean {
+    return (present ? this.#present : this.#empty).has(graph);
+  }
+
+  /** The graphs that this list may have wrong. An insert that may have committed is no doubt about a listed graph. */
+  within(members: ReadonlySet<string>): string[] {
+    return [...[...this.#present].filter((graph) => members.has(graph)), ...[...this.#empty].filter((graph) => !members.has(graph))];
+  }
+}
 
 /** One presence read, or one write whose effect on its graphs is known without a read. */
 export class GraphPresenceObservation {
   readonly #graphs: ReadonlySet<string>;
-  readonly #written = new Set<string>();
-  readonly #emptied = new Set<string>();
+  readonly #doubts = new Doubts();
   #unscoped = false;
 
   constructor(graphs: readonly string[]) {
     this.#graphs = new Set(graphs);
   }
 
-  /**
-   * Whether an answer given during this observation still holds. "Present" holds
-   * unless the graph was, or may have been, found empty since: a later write that
-   * empties it reads its own answer. "Absent" holds only if no write to it finished.
-   */
-  trusts({ graph, present }: GraphPresence): boolean {
-    return !this.#unscoped && !(present ? this.#emptied : this.#written).has(graph);
+  /** Whether an answer given during this observation still holds. */
+  trusts(answer: GraphPresence): boolean {
+    return !this.#unscoped && !this.#doubts.about(answer);
   }
 
-  noteWritten(graphs: ReadonlySet<string>): void {
-    for (const graph of graphs) if (this.#graphs.has(graph)) this.#written.add(graph);
+  doubt(graph: string, change: WriteChange): void {
+    if (this.#graphs.has(graph)) this.#doubts.add(graph, change);
   }
 
   noteUnscopedWrite(): void {
     this.#unscoped = true;
   }
 
-  noteSettled({ graph, present }: GraphPresence): void {
-    if (!present && this.#graphs.has(graph)) this.#emptied.add(graph);
-  }
-
-  /** A write whose effect was not read may have emptied its graphs, unless it was an insert. */
-  noteUnread(graphs: ReadonlySet<string>, mayHaveEmptied: boolean): void {
-    if (mayHaveEmptied) for (const graph of graphs) this.#emptied.add(graph);
-  }
-
   /** A listing may show changes made outside the index, in either direction. */
   notePublished(members: ReadonlySet<string>): void {
-    for (const graph of this.#graphs) {
-      this.#written.add(graph);
-      if (!members.has(graph)) this.#emptied.add(graph);
-    }
+    for (const graph of this.#graphs) this.#doubts.add(graph, { mayFill: true, mayEmpty: !members.has(graph) });
   }
 }
 
-/** One full listing, with what the writes that finished during it settled. */
+/** One full listing, with what the writes that finished during it settled or left in doubt. */
 export class GraphListingObservation {
-  readonly #writes = new Set<ReadonlySet<string>>();
-  readonly #settled = new Map<string, boolean>();
+  readonly doubts = new Doubts();
+  readonly #settling = new Set<ReadonlySet<string>>();
+  readonly #settled = new Map<string, Readonly<{ present: boolean; inDoubt: boolean }>>();
   #discarded = false;
 
-  /** A write of unknown scope, or one whose effect was not read, may contradict this listing or the answers laid over it. */
+  /** A write of unknown scope may contradict this listing. */
   get discarded(): boolean {
     return this.#discarded;
-  }
-
-  noteWritten(graphs: ReadonlySet<string>): void {
-    this.#writes.add(graphs);
   }
 
   noteUnscopedWrite(): void {
     this.#discarded = true;
   }
 
-  noteSettled({ graph, present }: GraphPresence): void {
-    this.#settled.set(graph, present);
+  noteFinished(settling: ReadonlySet<string>): void {
+    this.#settling.add(settling);
   }
 
-  /**
-   * The listing found the effect of a write that finished before it, but an answer
-   * settled since may be older than that write, and would be laid over it.
-   */
-  noteUnread(graphs: ReadonlySet<string>): void {
-    if (this.#writes.has(graphs)) this.#discarded = true;
-    for (const graph of graphs) if (this.#settled.has(graph)) this.#discarded = true;
+  /** The write has no graph left to settle, so nothing of it is kept. */
+  release(settling: ReadonlySet<string>): void {
+    this.#settling.delete(settling);
   }
 
-  /** A failed write may have refilled these graphs, so an older answer that one of them is empty may not hold. */
-  noteMaybeRefilled(graphs: ReadonlySet<string>): void {
-    for (const graph of graphs) if (this.#settled.get(graph) === false) this.#discarded = true;
+  noteSettled({ graph, present }: GraphPresence, inDoubt: boolean): void {
+    this.#settled.set(graph, { present, inDoubt });
+    this.doubts.settle(graph);
   }
 
   /**
    * Lay the settled answers over what the listing found. A write still settling
    * is not in them: it corrects the published catalog before it returns to its
-   * caller. Returns whether the store itself listed exactly these members, with
-   * no write that finished meanwhile left to settle.
+   * caller. If the listing found the opposite of a read of a graph in doubt, it
+   * is used and the graph stays in doubt: the lost write may have committed after
+   * that read.
+   * Returns whether the store itself listed exactly these members, with no write
+   * that finished meanwhile left to settle.
    */
   applyTo(members: Set<string>): boolean {
-    let asListed = [...this.#writes].every((settling) => settling.size === 0);
-    for (const [graph, present] of this.#settled) {
+    let asListed = this.#settling.size === 0;
+    for (const [graph, { present, inDoubt }] of this.#settled) {
       if (members.has(graph) === present) continue;
-      if (present) members.add(graph);
+      if (inDoubt) this.doubts.add(graph, { mayFill: true, mayEmpty: true });
+      else if (present) members.add(graph);
       else members.delete(graph);
       asListed = false;
     }
@@ -118,11 +141,12 @@ export class GraphListingObservation {
   }
 }
 
-/** The observations in flight, told of every write the index sees. */
+/** The observations in flight and the published list, told of every write the index sees. */
 export class GraphPresenceTracker {
   readonly #reads = new Set<GraphPresenceObservation>();
   readonly #ownAnswers = new Set<GraphPresenceObservation>();
   readonly #listings = new Set<GraphListingObservation>();
+  #published = new Doubts();
 
   get listing(): boolean {
     return this.#listings.size > 0;
@@ -133,7 +157,7 @@ export class GraphPresenceTracker {
   }
 
   /**
-   * A write that answers for its own graphs. Only another write can contradict
+   * A write that may answer for its own graphs. Only another write can contradict
    * it: a listing published meanwhile may just have read the store before it.
    */
   beginOwnAnswer(graphs: readonly string[]): GraphPresenceObservation {
@@ -148,84 +172,59 @@ export class GraphPresenceTracker {
     for (const open of [this.#reads, this.#ownAnswers, this.#listings]) (open as Set<unknown>).delete(observation);
   }
 
-  /** A write to these graphs finished. Returns them, each to be removed once it is settled. */
-  noteWritten(graphs: readonly string[]): SettlingGraphs {
+  /**
+   * A write to these graphs finished, and settles them next. An answer "empty" given before that no longer holds.
+   * "Present" does until the graph is found empty: this write tells if it emptied one.
+   */
+  noteFinished(graphs: readonly string[]): SettlingGraphs {
     const settling = new Set(graphs);
-    for (const observation of this.#open()) observation.noteWritten(settling);
+    for (const graph of settling) this.#doubtAnswers(graph, { mayFill: true, mayEmpty: false });
+    for (const listing of this.#listings) listing.noteFinished(settling);
     return settling;
   }
 
-  /** A write to unknown graphs finished. */
+  /** A write to unknown graphs finished, or may have. */
   noteUnscopedWrite(): void {
-    for (const observation of this.#open()) observation.noteUnscopedWrite();
+    for (const observation of [...this.#reads, ...this.#ownAnswers, ...this.#listings]) observation.noteUnscopedWrite();
   }
 
-  noteSettled(answers: readonly GraphPresence[]): void {
-    for (const observation of this.#open()) answers.forEach((answer) => observation.noteSettled(answer));
-  }
-
-  /** The effect of a write on the graphs it has yet to settle will not be read. */
-  noteUnread(graphs: SettlingGraphs, mayHaveEmptied: boolean): void {
-    for (const observation of this.#open()) observation.noteUnread(graphs, mayHaveEmptied);
-  }
-
-  /**
-   * Run a write that can fill these graphs. If it fails it may still have
-   * committed, so an answer "empty" given before that may no longer hold.
-   */
-  async refill(operation: 'insert' | 'update', graphs: readonly string[], write: () => Promise<void>): Promise<void> {
-    try {
-      await write();
-    } catch (error) {
-      if (!isStoreOperationNotStarted(error, operation)) {
-        const refilled = new Set(graphs);
-        for (const observation of [...this.#reads, ...this.#ownAnswers]) observation.noteWritten(refilled);
-        for (const listing of this.#listings) listing.noteMaybeRefilled(refilled);
-      }
-      throw error;
+  /** `inDoubt` says that the graphs were read because they were in doubt, and not after a write to them finished. */
+  noteSettled(settling: SettlingGraphs, answers: readonly GraphPresence[], inDoubt: boolean): void {
+    for (const answer of answers) {
+      settling.delete(answer.graph);
+      if (!answer.present) this.#doubtAnswers(answer.graph, { mayFill: false, mayEmpty: true });
+      for (const listing of this.#listings) listing.noteSettled(answer, inDoubt);
+      this.#published.settle(answer.graph);
     }
+    if (settling.size === 0) this.#release(settling);
   }
 
-  notePublished(members: ReadonlySet<string>): void {
+  /** A write that may have changed these graphs ended without settling them. */
+  noteUnsettled(graphs: ReadonlySet<string>, change: WriteChange): void {
+    for (const graph of graphs) {
+      this.#doubtAnswers(graph, change);
+      for (const listing of this.#listings) listing.doubts.add(graph, change);
+      this.#published.add(graph, change);
+    }
+    this.#release(graphs);
+  }
+
+  notePublished(members: ReadonlySet<string>, listing: GraphListingObservation): void {
+    this.#published = listing.doubts;
     for (const observation of this.#reads) observation.notePublished(members);
   }
 
-  #open(): Array<GraphPresenceObservation | GraphListingObservation> {
-    return [...this.#reads, ...this.#ownAnswers, ...this.#listings];
+  /** The graphs that the published list, with these members, may have wrong. */
+  inDoubt(members: ReadonlySet<string>): string[] {
+    return this.#published.within(members);
   }
-}
 
-/** Reads whether each graph holds a triple, all at once; the first failure fails them all. */
-export function readPresence(graphs: readonly string[], probe: (graph: string) => Promise<boolean>): Promise<GraphPresence[]> {
-  return Promise.all(graphs.map(async (graph) => ({ graph, present: await probe(graph) })));
-}
+  #doubtAnswers(graph: string, change: WriteChange): void {
+    for (const observation of [...this.#reads, ...this.#ownAnswers]) observation.doubt(graph, change);
+  }
 
-/** How many presence reads the index has in flight at most for inserts and drops, all of them together. */
-const MAX_OWN_ANSWER_PROBES = 8;
-
-/**
- * The presence reads of writes that answer for their own graphs. An insert can
- * name hundreds of graphs, and a read for each would fill the store's queue and
- * have other writes refused. A graph over the limit is not read, and nothing
- * waits for a place: the write can fall back on its own answer.
- */
-export class OwnAnswerProbes {
-  #inFlight = 0;
-
-  /** Returns the answers it got. A graph whose read failed or was not sent has none, and costs the others nothing. */
-  async readPresence(graphs: readonly string[], probe: (graph: string) => Promise<boolean>): Promise<GraphPresence[]> {
-    const sent = graphs.slice(0, Math.max(0, MAX_OWN_ANSWER_PROBES - this.#inFlight));
-    this.#inFlight += sent.length;
-    const answers = await Promise.all(sent.map(async (graph) => {
-      try {
-        return { graph, present: await probe(graph) };
-      } catch {
-        return null;
-      } finally {
-        this.#inFlight -= 1;
-      }
-    }));
-    return answers.filter((answer) => answer !== null);
+  #release(settling: ReadonlySet<string>): void {
+    for (const listing of this.#listings) listing.release(settling);
   }
 }
 

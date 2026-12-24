@@ -6,7 +6,7 @@ import { graphCatalogRefreshKind, recordGraphCatalogSize, timeGraphCatalogRefres
 import { composeGraphEnumerationVisibility, isStorageHiddenGraph, storeGraphEnumerationVisibility } from './graph-enumeration-visibility.js';
 import { namedGraphsFromQuads, endsWithHighSurrogate, normalizeGraphUris, queryOptionsFromUpdateOptions } from "./graph-set-index-utils.js";
 import type { AtomicAssetReplacement } from './atomic-asset-group.js';
-import type { GraphSetMutationSource, TouchedGraphMutationSource, GraphSetRefreshSource, PendingFullRefreshSource, GraphSetMutationEvent, GraphSetDiagnosticEvent } from './graph-set-index-types.js';
+import type { GraphSetMutationSource, GraphSetRefreshSource, PendingFullRefreshSource, GraphSetMutationEvent, GraphSetDiagnosticEvent } from './graph-set-index-types.js';
 export type { GraphSetMutationSource, GraphSetMutationEvent } from './graph-set-index-types.js';
 import { assertSubjectAndInsertPayload } from './atomic-subject-insert.js';
 import { performance } from 'node:perf_hooks';
@@ -44,14 +44,23 @@ import { isStoreOperationNotStarted } from './store-operation-outcome.js';
 import { raceStoreWorkAgainstAbort } from './abortable-store-work-lifecycle.js';
 import { assertGraphCatalogWithinResponseLimit } from './graph-catalog-response-limit.js';
 import { graphSetRevalidationDelayMs, type GraphSetRevalidation } from './graph-set-refresh.js';
-import { GraphPresenceTracker, OwnAnswerProbes, readPresence, type GraphPresence, type SettlingGraphs } from './graph-presence-tracking.js';
+import {
+  DELETE_POLICY, DROP_POLICY, GraphPresenceTracker, INSERT_POLICY, REPLACE_POLICY, UPDATE_POLICY,
+  type GraphPresence, type SettlingGraphs, type WritePolicy,
+} from './graph-presence-tracking.js';
 
 export const DEFAULT_GRAPH_SET_REVALIDATE_MS = 30_000;
 export const DEFAULT_GRAPH_SET_REVALIDATE_FAILURE_MAX_BACKOFF_MS = 5 * 60_000;
 const MIN_GRAPH_SET_REVALIDATE_FAILURE_BACKOFF_MS = 1_000;
 // Max times a bounded hasGraph probe is repeated because a concurrent write to the same graph may contradict it.
-// After that the index falls back to one O(store) rebuild, or to the own answer of an insert or a drop.
+// After that the index falls back to one O(store) rebuild.
 const MAINTAIN_INDEX_MAX_PROBE_RETRIES = 4;
+// How many graphs in doubt one flight reads at once. An insert can leave hundreds, and a read for each would fill the
+// store's queue and have other work refused.
+const MAX_DOUBTS_READ_AT_ONCE = 8;
+// A caller needs an answer only about writes that ended before it called. It can join reads, or a listing, that began
+// before such a write, so it waits for up to three rounds of reads. Later doubts are left to the next caller.
+const MAX_DOUBT_ROUNDS_PER_CALLER = 3;
 // A warm catalog revalidates on the background lane, carrying no caller's options.
 const BACKGROUND_REVALIDATION: QueryOptions = { priority: 'background', source: 'graph-set-index.revalidate' };
 
@@ -152,8 +161,10 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   /** When a current read next revalidates: `revalidateMs` after a refresh, without the cadence. */
   private nextCurrentRevalidateAt = 0;
   private revalidateFailureCount = 0;
+  /** Why the last revalidation failed, and which listing that was. Kept until a listing answers. */
+  private revalidateFailure: { error: unknown; scan: number } | null = null;
   private readonly presence = new GraphPresenceTracker();
-  private readonly ownAnswerProbes = new OwnAnswerProbes();
+  private readonly doubtReads = new RefreshCoordinator<boolean>();
   private readonly refreshCoordinator = new RefreshCoordinator<ReadonlySet<string>>();
   /**
    * Pending full rebuild requested by a mutation whose exact graph effects can't
@@ -188,77 +199,39 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
 
   async insert(quads: Quad[], options?: QueryOptions): Promise<void> {
     return runLogicalStoreMutation(this.inner, 'insert', options, options =>
-      this.runSettledMutation('insert', namedGraphsFromQuads(quads), true, options, () => this.inner.insert(quads, options)));
+      this.runMutation('insert', INSERT_POLICY, namedGraphsFromQuads(quads), options, () => this.inner.insert(quads, options)));
   }
 
   async delete(quads: Quad[], options?: QueryOptions): Promise<void> {
-    return runLogicalStoreMutation(this.inner, 'delete', options, async options => {
-      if (!this.enabled) {
-        await this.inner.delete(quads, options);
-        return;
-      }
-      await this.inner.delete(quads, options);
-      const touched = namedGraphsFromQuads(quads);
-      if (touched.length === 0) return;
-      await this.maintainTouchedGraphs(touched, 'delete', options);
-    });
+    return runLogicalStoreMutation(this.inner, 'delete', options, options =>
+      this.runMutation('delete', DELETE_POLICY, namedGraphsFromQuads(quads), options, () => this.inner.delete(quads, options)));
   }
 
   async deleteByPattern(pattern: Partial<Quad>, options?: QueryOptions): Promise<number> {
-    return runLogicalStoreMutation(this.inner, 'deleteByPattern', options, async options => {
-      if (!this.enabled) {
-        return this.inner.deleteByPattern(pattern, options);
-      }
-      const removed = await this.inner.deleteByPattern(pattern, options);
-      if (removed <= 0) return removed;
-      const graph = pattern.graph;
-      if (graph) {
-        await this.maintainTouchedGraphs([graph], 'deleteByPattern', options);
-      } else {
-        // No target graph → can't know which graphs emptied; defer to a single
-        // lazy rebuild on the next read instead of a full scan now.
-        this.scheduleFullRefresh('deleteByPattern');
-      }
-      return removed;
-    });
+    return runLogicalStoreMutation(this.inner, 'deleteByPattern', options, options =>
+      this.runMutation('deleteByPattern', DELETE_POLICY, pattern.graph ? [pattern.graph] : undefined, options,
+        () => this.inner.deleteByPattern(pattern, options), (removed) => removed > 0));
   }
 
   async deleteByPatternWithoutCount(
     pattern: Partial<Quad>,
     options?: QueryOptions,
   ): Promise<void> {
-    return runLogicalStoreMutation(this.inner, 'deleteByPattern', options, async options => {
-      if (!this.enabled) {
-        await deleteByPatternWithoutCount(this.inner, pattern, options);
-        return;
-      }
-      await deleteByPatternWithoutCount(this.inner, pattern, options);
-      const graph = pattern.graph;
-      if (graph) {
-        await this.maintainTouchedGraphs([graph], 'deleteByPattern', options);
-      } else {
-        // Without an exact count, conservatively invalidate even when the
-        // pattern may have matched no rows. This preserves graph membership
-        // correctness without reintroducing count-before/count-after scans.
-        this.scheduleFullRefresh('deleteByPattern');
-      }
-    });
+    // Without an exact count, the pattern is taken to have matched. This preserves graph membership
+    // correctness without reintroducing count-before/count-after scans.
+    return runLogicalStoreMutation(this.inner, 'deleteByPattern', options, options =>
+      this.runMutation('deleteByPattern', DELETE_POLICY, pattern.graph ? [pattern.graph] : undefined, options,
+        () => deleteByPatternWithoutCount(this.inner, pattern, options)));
   }
 
   async query(sparql: string, options?: QueryOptions): Promise<QueryResult> {
-    if (!this.enabled) {
-      return this.inner.query(sparql, options);
-    }
-    const result = await this.inner.query(sparql, options);
-    if (isSparqlUpdateOperation(sparql)) {
-      // A SPARQL UPDATE through query() may create/drop named graphs we can't
-      // derive incrementally — query() is the READ-path type and carries no
-      // index-maintenance hint (that lives on `update(…, UpdateOptions.touchedGraphs)`).
-      // Mark dirty for a single lazy rebuild on the next read instead of re-scanning
-      // the whole store now (the eager per-UPDATE scan thrashed large stores).
-      this.scheduleFullRefresh('query');
-    }
-    return result;
+    const execute = () => this.inner.query(sparql, options);
+    // A SPARQL UPDATE through query() may create/drop named graphs we can't
+    // derive incrementally — query() is the READ-path type and carries no
+    // index-maintenance hint (that lives on `update(…, UpdateOptions.touchedGraphs)`).
+    return this.enabled && isSparqlUpdateOperation(sparql)
+      ? this.runMutation('query', UPDATE_POLICY, undefined, options, execute)
+      : execute();
   }
 
   async update(sparql: string, options?: UpdateOptions): Promise<void> {
@@ -267,11 +240,6 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       if (typeof this.inner.update !== 'function') {
         throw new UnsupportedTripleStoreCapabilityError('update', 'GraphSetIndexStore');
       }
-      if (!this.enabled) {
-        await this.inner.update(sparql, scopedUpdateOptions);
-        return;
-      }
-      await this.presence.refill('update', scopedUpdateOptions.touchedGraphs ?? [], () => this.inner.update!(sparql, scopedUpdateOptions));
       // A server-side SPARQL UPDATE (e.g. the RS heal's INSERT…WHERE) can create or
       // drop named graphs the index must learn about. When the caller declares the
       // touched graphs (#1549: RS-heal + agents-meta prune write statically-known
@@ -281,21 +249,15 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       // graph enumeration stays O(1) rather than forcing a full store scan on the
       // next read. Only opaque updates (no `touchedGraphs`) fall back to the lazy
       // full rebuild.
-      if (scopedUpdateOptions?.touchedGraphs) {
-        // Normalize the caller-supplied hint once at the boundary (filter falsy +
-        // de-dupe), matching the `namedGraphsFromQuads` pattern — keeps the incremental
-        // path predictable and avoids repeated `hasGraph` calls on duplicates.
-        const touched = normalizeGraphUris(scopedUpdateOptions.touchedGraphs);
-        if (touched.length > 0) {
-          // Strip the update-only `touchedGraphs` hint before the maintenance READS
-          // (`hasGraph`) — it is meaningless on the read path and must not be smuggled
-          // through the `QueryOptions` boundary into read-path wrappers/diagnostics.
-          const readOptions = queryOptionsFromUpdateOptions(scopedUpdateOptions);
-          await this.maintainTouchedGraphs(touched, 'update', readOptions);
-          return;
-        }
-      }
-      this.scheduleFullRefresh('update');
+      // Normalize the caller-supplied hint once at the boundary (filter falsy +
+      // de-dupe), matching the `namedGraphsFromQuads` pattern — keeps the incremental
+      // path predictable and avoids repeated `hasGraph` calls on duplicates.
+      const touched = normalizeGraphUris(scopedUpdateOptions.touchedGraphs ?? []);
+      // Strip the update-only `touchedGraphs` hint before the maintenance READS
+      // (`hasGraph`) — it is meaningless on the read path and must not be smuggled
+      // through the `QueryOptions` boundary into read-path wrappers/diagnostics.
+      return this.runMutation('update', UPDATE_POLICY, touched.length > 0 ? touched : undefined,
+        queryOptionsFromUpdateOptions(scopedUpdateOptions), () => this.inner.update!(sparql, scopedUpdateOptions));
     });
   }
 
@@ -316,7 +278,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       const present = await this.inner.hasGraph(graphUri, options);
       const answer = { graph: graphUri, present };
       if (graphUri && this.catalog.initialized && this.catalog.has(graphUri) !== present && observation.trusts(answer)) {
-        this.settleGraphs(this.presence.noteWritten([graphUri]), [answer], 'revalidate');
+        this.settleGraphs(this.presence.noteFinished([graphUri]), [answer], 'revalidate');
       }
       return present;
     } finally {
@@ -330,7 +292,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
 
   async dropGraph(graphUri: string, options?: QueryOptions): Promise<void> {
     return runLogicalStoreMutation(this.inner, 'dropGraph', options, options =>
-      this.runSettledMutation('dropGraph', [graphUri], false, options, () => this.inner.dropGraph(graphUri, options)));
+      this.runMutation('dropGraph', DROP_POLICY, [graphUri], options, () => this.inner.dropGraph(graphUri, options)));
   }
 
   async replaceGraph(
@@ -342,7 +304,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       if (typeof this.inner.replaceGraph !== 'function') {
         throw new UnsupportedTripleStoreCapabilityError('replaceGraph', 'GraphSetIndexStore');
       }
-      return this.runReplacementMutation('replaceGraph', [graphUri], options,
+      return this.runMutation('replaceGraph', REPLACE_POLICY, [graphUri], options,
         () => this.inner.replaceGraph!(graphUri, quads, options));
     });
   }
@@ -350,13 +312,8 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   async replaceAssetGroup(assets: readonly AtomicAssetReplacement[], options?: QueryOptions): Promise<void> {
     return runLogicalStoreMutation(this.inner, 'replaceAssetGroup', options, async options => {
       if (!this.inner.replaceAssetGroup) throw new UnsupportedTripleStoreCapabilityError('replaceAssetGroup', 'group-decorator');
-      try { await this.inner.replaceAssetGroup(assets, options); }
-      catch (error) {
-        if (!isStoreOperationNotStarted(error, 'replaceAssetGroup')) this.scheduleFullRefresh('replaceAssetGroup');
-        throw error;
-      }
-      if (!this.enabled) return;
-      await this.maintainTouchedGraphs([...new Set(assets.flatMap(a => [a.graphUri, a.metaGraphUri]))], 'replaceAssetGroup', options);
+      return this.runMutation('replaceAssetGroup', REPLACE_POLICY, assets.flatMap(a => [a.graphUri, a.metaGraphUri]), options,
+        () => this.inner.replaceAssetGroup!(assets, options));
     });
   }
 
@@ -375,34 +332,15 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
           'GraphSetIndexStore',
         );
       }
-      try {
-        await this.inner.replaceGraphAndSubject(
-          graphUri,
-          graphQuads,
-          metaGraphUri,
-          metadataSubject,
-          metadataQuads,
-          options,
-        );
-      } catch (error) {
-        if (!isStoreOperationNotStarted(error, 'replaceGraphAndSubject')) {
-          this.scheduleFullRefresh('replaceGraphAndSubject');
-        }
-        throw error;
-      }
-      if (!this.enabled) return;
-      await this.maintainTouchedGraphs(
-        [graphUri, metaGraphUri],
-        'replaceGraphAndSubject',
-        options,
-      );
+      return this.runMutation('replaceGraphAndSubject', REPLACE_POLICY, [graphUri, metaGraphUri], options,
+        () => this.inner.replaceGraphAndSubject!(graphUri, graphQuads, metaGraphUri, metadataSubject, metadataQuads, options));
     });
   }
 
   async replaceSubjectProjection(projection: PreparedSubjectProjection, options?: QueryOptions): Promise<void> {
     const { graph } = PreparedSubjectProjection.read(projection);
     return runLogicalStoreMutation(this.inner, 'update', options, scoped =>
-      this.runReplacementMutation('update', [graph], scoped,
+      this.runMutation('update', REPLACE_POLICY, [graph], scoped,
         () => dispatchSubjectProjection(this.inner, projection, scoped)));
   }
 
@@ -416,7 +354,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       if (typeof this.inner.replaceSubject !== 'function') {
         throw new UnsupportedTripleStoreCapabilityError('replaceSubject', 'GraphSetIndexStore');
       }
-      return this.runReplacementMutation('replaceSubject', [graphUri], options,
+      return this.runMutation('replaceSubject', REPLACE_POLICY, [graphUri], options,
         () => this.inner.replaceSubject!(graphUri, subject, quads, options));
     });
   }
@@ -430,53 +368,58 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       if (typeof this.inner.replaceSubjectAndInsert !== 'function') {
         throw new UnsupportedTripleStoreCapabilityError('replaceSubjectAndInsert', 'GraphSetIndexStore');
       }
-      return this.runReplacementMutation('replaceSubjectAndInsert', [graphUri], options,
+      return this.runMutation('replaceSubjectAndInsert', REPLACE_POLICY, [graphUri], options,
         () => this.inner.replaceSubjectAndInsert!(graphUri, subject, replacementQuads, insertQuads, options));
     });
   }
 
-  private async runReplacementMutation(
-    operation: 'replaceGraph' | 'replaceSubject' | 'replaceSubjectAndInsert' | 'update',
-    touchedGraphs: string[],
-    options: QueryOptions | undefined,
-    execute: () => Promise<void>,
-  ): Promise<void> {
-    if (!this.enabled) {
-      await execute();
-      return;
-    }
+  /**
+   * Runs one write and brings the index up to date with it. A graph that the write leaves unsettled is in doubt, and
+   * is read before the next list. A write that names no graph (`undefined`) has the store listed again by the next
+   * reader, once, instead of now: a listing for every such write thrashed large stores.
+   */
+  private async runMutation<T>(
+    source: PendingFullRefreshSource, policy: WritePolicy, named: readonly string[] | undefined,
+    options: QueryOptions | undefined, execute: () => Promise<T>, changed: (result: T) => boolean = () => true,
+  ): Promise<T> {
+    if (!this.enabled) return execute();
+    // A graph that is never listed has no place in the index.
+    const graphs = named?.filter(storeGraphEnumerationVisibility);
+    const observation = this.presence.beginOwnAnswer(graphs ?? []);
+    let result: T;
     try {
-      await execute();
+      result = await execute();
     } catch (error) {
-      // A rejected replacement may have committed. Only a not-started outcome
+      // A rejected write may have committed. Only a not-started outcome
       // bound to this dispatch is clean; a nested post-commit probe is not.
-      if (!isStoreOperationNotStarted(error, operation)) {
-        this.scheduleFullRefresh(operation);
+      if (!isStoreOperationNotStarted(error, source)) {
+        if (graphs && !policy.relistWhenLost) this.presence.noteUnsettled(new Set(graphs), policy);
+        else this.scheduleFullRefresh(source);
       }
       throw error;
-    }
-    await this.maintainTouchedGraphs(touchedGraphs, operation, options);
-  }
-
-  /**
-   * A write that leaves each of its graphs with a triple (an insert) or without one (a drop). It reads only the
-   * graphs that another write may have emptied or refilled meanwhile: the store alone knows which came last.
-   */
-  private async runSettledMutation(
-    source: 'insert' | 'dropGraph', written: string[], present: boolean,
-    options: QueryOptions | undefined, execute: () => Promise<void>,
-  ): Promise<void> {
-    if (!this.enabled) return execute();
-    const graphs = written.filter(storeGraphEnumerationVisibility);
-    const observation = this.presence.beginOwnAnswer(graphs);
-    try {
-      await (present ? this.presence.refill('insert', graphs, execute) : execute());
     } finally {
       this.presence.end(observation);
     }
-    const settling = this.presence.noteWritten(graphs);
-    this.settleGraphs(settling, graphs.map((graph) => ({ graph, present })).filter((answer) => observation.trusts(answer)), source);
-    if (settling.size > 0) await this.maintainStableGraphPresence(settling, source, options);
+    if (!changed(result)) return result;
+    if (!graphs) {
+      this.scheduleFullRefresh(source);
+      return result;
+    }
+    const settling = this.presence.noteFinished(graphs);
+    const { leaves } = policy;
+    if (leaves !== undefined) {
+      this.settleGraphs(settling, graphs.map((graph) => ({ graph, present: leaves })).filter((answer) => observation.trusts(answer)), source);
+    } else {
+      const outcome = await this.settleByReading(settling, source, options);
+      // This write did commit, so the list is known to be out of date.
+      if (outcome === 'unread') this.clearIndex();
+      if (outcome === 'overtaken') {
+        this.emitDiagnostic({ type: 'probe-retry-exhausted', source, probeCount: MAINTAIN_INDEX_MAX_PROBE_RETRIES });
+        this.scheduleFullRefresh(source);
+      }
+    }
+    this.presence.noteUnsettled(settling, policy);
+    return result;
   }
 
   async rfc64AuthorCommitCasV1(
@@ -492,28 +435,13 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       }
       const manifest = normalizeRfc64AuthorCommitCasV1(input);
       const source = sourceFromNormalizedRfc64AuthorCommitCasV1(manifest);
-      if (!this.enabled) return this.inner.rfc64AuthorCommitCasV1(source, options);
       // Prepare every fallible index-maintenance input before dispatch. Once the
       // inner capability reports `committed`, only best-effort observation and
       // index maintenance may remain; malformed caller input must never create a
       // committed backend mutation that this decorator cannot account for.
       const touchedGraphs = [...manifest.touchedGraphs];
-      let result: Rfc64AuthorCommitCasResultV1;
-      try {
-        result = await this.inner.rfc64AuthorCommitCasV1(source, options);
-      } catch (error) {
-        if (!isStoreOperationNotStarted(error, 'rfc64AuthorCommitCasV1')) {
-          this.scheduleFullRefresh('rfc64AuthorCommitCasV1');
-        }
-        throw error;
-      }
-      if (result === 'conflict') return result;
-      await this.maintainTouchedGraphs(
-        touchedGraphs,
-        'rfc64AuthorCommitCasV1',
-        options,
-      );
-      return result;
+      return this.runMutation('rfc64AuthorCommitCasV1', REPLACE_POLICY, touchedGraphs, options,
+        () => this.inner.rfc64AuthorCommitCasV1!(source, options), (result) => result !== 'conflict');
     });
   }
 
@@ -550,15 +478,9 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   }
 
   async deleteBySubjectPrefix(graphUri: string, prefix: string, options?: QueryOptions): Promise<number> {
-    return runLogicalStoreMutation(this.inner, 'deleteBySubjectPrefix', options, async options => {
-      if (!this.enabled) {
-        return this.inner.deleteBySubjectPrefix(graphUri, prefix, options);
-      }
-      const removed = await this.inner.deleteBySubjectPrefix(graphUri, prefix, options);
-      if (removed <= 0) return removed;
-      await this.maintainTouchedGraphs([graphUri], 'deleteBySubjectPrefix', options);
-      return removed;
-    });
+    return runLogicalStoreMutation(this.inner, 'deleteBySubjectPrefix', options, options =>
+      this.runMutation('deleteBySubjectPrefix', DELETE_POLICY, [graphUri], options,
+        () => this.inner.deleteBySubjectPrefix(graphUri, prefix, options), (removed) => removed > 0));
   }
 
   async countQuads(graphUri?: string, options?: QueryOptions): Promise<number> {
@@ -631,7 +553,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
         // the same expensive scan. Cold seeds and mutation-dirty rebuilds are
         // correctness paths: if either condition applies by the time the scan
         // fails, keep the original strict rejection behavior.
-        this.noteRevalidationFailure();
+        this.noteRevalidationFailure(error, flight.lastScanSequence);
         return this.catalog.current!;
       }
     }, graphCatalogFlightKey(scanOptions));
@@ -665,6 +587,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       try {
         discovered = await timeGraphCatalogRefresh(graphCatalogRefreshKind(sourceForScan),
           () => readCompleteGraphInventory(this.inner, scanOptions));
+        this.revalidateFailure = null;
       } finally {
         this.presence.end(listing);
       }
@@ -699,6 +622,9 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
           graphCount: next.size,
         });
       }
+      // This listing may have discovered changes made outside this decorator.
+      // A probe that started before it must re-read before modifying the catalog.
+      this.presence.notePublished(next, listing);
       this.replaceGraphSet(next, sourceForScan, this.now() - scanStarted, options?.graphInventoryRevision);
       return this.catalog.current!;
     }
@@ -709,49 +635,39 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
     this.pendingFullRefresh ??= source;
   }
 
-  private async maintainStableGraphPresence(
-    settling: SettlingGraphs,
-    source: TouchedGraphMutationSource,
-    options?: QueryOptions,
-  ): Promise<void> {
-    const ownAnswer = source === 'insert' || source === 'dropGraph';
-    // An answer goes to the catalog, or to a listing in flight that will publish one. An insert or a drop sends no
-    // read for a catalog that the next reader rebuilds anyway.
-    const wanted = () => this.presence.listing || (this.catalog.initialized && !(ownAnswer && this.pendingFullRefresh));
+  /** Reads whether these graphs hold a triple, until a read fails or other writes have overtaken too many of them. */
+  private async settleByReading(
+    settling: SettlingGraphs, source: GraphSetMutationSource, options: QueryOptions | undefined, inDoubt = false,
+  ): Promise<'settled' | 'unread' | 'overtaken'> {
     // hasGraph is the only operation inside this retry boundary. Applying a
     // stable result in this same continuation leaves no await/microtask boundary
     // where a concurrent mutation could contradict it after the check.
-    for (let attempt = 0; attempt <= MAINTAIN_INDEX_MAX_PROBE_RETRIES && wanted(); attempt++) {
-      const exhausted = attempt === MAINTAIN_INDEX_MAX_PROBE_RETRIES;
-      if (exhausted) {
-        this.emitDiagnostic({ type: 'probe-retry-exhausted', source, probeCount: attempt });
-        if (!ownAnswer) return this.scheduleFullRefresh(source);
-      }
+    for (let attempt = 0; attempt < MAINTAIN_INDEX_MAX_PROBE_RETRIES; attempt++) {
+      // An answer goes to the catalog, or to a listing in flight that will publish one.
+      if (!this.catalog.initialized && !this.presence.listing) return 'unread';
       const graphs = [...settling];
       const observation = this.presence.beginRead(graphs);
       try {
-        const probe = (graph: string) => this.inner.hasGraph(graph, options);
-        const answers = await (ownAnswer ? this.ownAnswerProbes.readPresence(exhausted ? [] : graphs, probe) : readPresence(graphs, probe));
-        if (!wanted()) continue;
-        this.settleGraphs(settling, answers.filter((answer) => observation.trusts(answer)), source);
-        if (answers.length < graphs.length) {
-          // An insert or a drop has its own answer, so probes that fail or are always overtaken are not worth a full
-          // listing. Until the next one, list what was inserted: an empty graph is harmless, a missing one hides data.
-          const unread = graphs.filter((graph) => !answers.some((answer) => answer.graph === graph));
-          if (source === 'insert') this.applyToCatalog(unread.map((graph) => ({ graph, present: true })), source);
-          this.presence.noteUnread(settling, source !== 'insert');
-          for (const graph of unread) settling.delete(graph);
-        }
-        if (settling.size === 0) return;
+        const answers = await Promise.all(graphs.map(async (graph) => ({ graph, present: await this.inner.hasGraph(graph, options) })));
+        this.settleGraphs(settling, answers.filter((answer) => observation.trusts(answer)), source, inDoubt);
+        if (settling.size === 0) return 'settled';
       } catch {
-        this.clearIndex();
-        break;
+        return 'unread';
       } finally {
         this.presence.end(observation);
       }
     }
-    // The effect on these graphs was not read. A later listing finds it; an answer given before it may not hold.
-    this.presence.noteUnread(settling, source !== 'insert');
+    return 'overtaken';
+  }
+
+  /** Reads the graphs that writes left in doubt. Returns whether that settled all of them. */
+  private async settleDoubts(options: QueryOptions): Promise<boolean> {
+    const graphs = this.presence.inDoubt(this.catalog.current ?? new Set());
+    for (let next = 0; next < graphs.length; next += MAX_DOUBTS_READ_AT_ONCE) {
+      const settling = new Set(graphs.slice(next, next + MAX_DOUBTS_READ_AT_ONCE));
+      if (await this.settleByReading(settling, 'revalidate', options, true) !== 'settled') return false;
+    }
+    return true;
   }
 
   private clearIndex(): void {
@@ -760,9 +676,6 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   }
 
   private replaceGraphSet(next: Set<string>, source: GraphSetRefreshSource, refreshMs: number, stamp?: QueryOptions['graphInventoryRevision']): void {
-    // A fresh catalog may have discovered changes made outside this decorator.
-    // A probe that started before it must re-read before modifying that catalog.
-    this.presence.notePublished(next);
     const { added, removed } = this.catalog.replace(next, stamp);
     recordGraphCatalogSize(this.catalog.measure());
     this.revalidateFailureCount = 0;
@@ -773,7 +686,8 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
     }
   }
 
-  private noteRevalidationFailure(): void {
+  private noteRevalidationFailure(error: unknown, scan: number): void {
+    this.revalidateFailure = { error, scan };
     // revalidateMs=0 is the strict-freshness opt-out from both cached reads and
     // failure backoff: every read must attempt another scan, even after failure.
     if (this.revalidateMs === 0) {
@@ -798,14 +712,9 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
     this.nextCurrentRevalidateAt = 0;
   }
 
-  /** Answers that hold for graphs a write has yet to settle: they go to the catalog and to any listing in flight. */
-  private settleGraphs(settling: SettlingGraphs, answers: readonly GraphPresence[], source: GraphSetMutationSource): void {
-    for (const { graph } of answers) settling.delete(graph);
-    this.presence.noteSettled(answers);
-    this.applyToCatalog(answers, source);
-  }
-
-  private applyToCatalog(answers: readonly GraphPresence[], source: GraphSetMutationSource): void {
+  /** Answers that hold go to the catalog and to any listing in flight. */
+  private settleGraphs(settling: SettlingGraphs, answers: readonly GraphPresence[], source: GraphSetMutationSource, inDoubt = false): void {
+    this.presence.noteSettled(settling, answers, inDoubt);
     const { added, removed } = this.catalog.reconcile(answers);
     for (const graph of added) {
       this.emit({ type: 'graph-added', graph, source });
@@ -816,11 +725,30 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   }
 
   private async loadCurrentSortedGraphs(options?: QueryOptions): Promise<MeasuredGraphInventory<SortedGraphCatalog>> {
+    const cameAt = this.refreshCoordinator.lastScan;
+    let rounds = 0;
     for (;;) {
       const stamp = options?.graphInventoryRevision;
-      const members = stamp && !this.catalog.hasRevision(stamp)
+      let members = stamp && !this.catalog.hasRevision(stamp)
         ? await raceStoreWorkAgainstAbort(this.refreshIndex('revalidate', options), options?.signal)
         : await this.ensureGraphSet(options);
+      while (rounds < MAX_DOUBT_ROUNDS_PER_CALLER && this.catalog.current === members && this.presence.inDoubt(members).length > 0) {
+        rounds++;
+        const priority = options?.priority ?? 'normal';
+        const settled = await raceStoreWorkAgainstAbort(this.doubtReads.run(priority,
+          () => this.settleDoubts({ priority, source: 'graph-set-index.presence' })), options?.signal);
+        if (settled) continue;
+        // Only a listing can settle them now. One that began after this caller came has every write it must know of.
+        if (this.refreshCoordinator.publishedSince(cameAt)) break;
+        const failed = this.revalidateFailure;
+        if (stamp || !failed || (failed.scan <= cameAt && this.now() >= this.nextRevalidateAt)) {
+          members = await raceStoreWorkAgainstAbort(this.refreshIndex('revalidate', { ...options, ...BACKGROUND_REVALIDATION }), options?.signal);
+          if (stamp || !this.revalidateFailure) continue;
+        }
+        // Neither reads nor listings answer: the last list has to do, but not for a caller that asked for the current one.
+        if (options?.currentCatalog) throw this.revalidateFailure!.error;
+        break;
+      }
       if (stamp && !this.catalog.hasRevision(stamp)) { throwIfAborted(options?.signal); continue; }
       // No async boundary exists between the identity check and projection.
       // If another continuation invalidated/replaced the catalog after
@@ -830,16 +758,6 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       if (sorted) return sorted;
       throwIfAborted(options?.signal);
     }
-  }
-
-  private async maintainTouchedGraphs(
-    graphs: string[],
-    source: TouchedGraphMutationSource,
-    options?: QueryOptions,
-  ): Promise<void> {
-    // A graph that is never listed has no place in the index.
-    const settling = this.presence.noteWritten(graphs.filter(storeGraphEnumerationVisibility));
-    await this.maintainStableGraphPresence(settling, source, options);
   }
 
   private emit(event: GraphSetMutationEvent): void {

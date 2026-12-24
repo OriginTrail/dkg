@@ -57,6 +57,6 @@ export type GraphSetDiagnosticEvent =
     }
   | {
       type: 'probe-retry-exhausted';
-      source: TouchedGraphMutationSource;
+      source: PendingFullRefreshSource;
       probeCount: number;
     };
