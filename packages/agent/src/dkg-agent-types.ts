@@ -71,7 +71,7 @@ import type {
   ContextGraphAuthorityHistoryStore,
   ContextGraphAuthorityIndexStore,
   ContextGraphRegistryScanCursorStore,
-  EventScanFile,
+  EVMAdapterConfig,
   ExternalAuthorSigners,
   RpcRequestAdmission,
 } from '@origintrail-official/dkg-chain';
@@ -1326,7 +1326,7 @@ export interface Rfc64CatalogBootstrapConfigV1 {
 
 export type { FinalizationRecoveryStoreFactory } from './finalization-recovery-store.js';
 
-export interface DKGAgentConfig extends NodeHeldAuthorConfig {
+export interface DKGAgentConfig extends NodeHeldAuthorConfig, Pick<EVMAdapterConfig, 'buyerGrantsFile'> {
   /** Lower RPC usage by using the DKG Core chain cache. */
   DKG_Core_chain_cache?: boolean;
   /** Trusted local deployment configuration; never taken from a peer response. */
@@ -1870,8 +1870,6 @@ export interface DKGAgentConfig extends NodeHeldAuthorConfig {
    * opening a scanner of its own.
    */
   chainEventLogStore?: ChainEventLogStore;
-  /** Where the chain adapter keeps the grants it read for the marketplace. Defaults to in-memory adapter state. */
-  buyerGrantsFile?: EventScanFile;
   /** Opt in to trusted core bootstrap and a bounded chain tail on edges. */
   authorityIndex?: AuthorityIndexConfig;
   /**
