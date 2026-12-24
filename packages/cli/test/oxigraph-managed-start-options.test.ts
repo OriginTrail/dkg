@@ -89,15 +89,25 @@ describe('startManagedOxigraph launch-option forwarding', () => {
     });
 
     expect(result).not.toBeNull();
-    const store = await createTripleStore(result!.storeConfig);
-    try {
-      expect(readGraphLayerOf(store)?.adapterCapabilities?.settlesEarlierProcessUpdates).toBe(true);
-    } finally { await store.close(); }
     expect(startedWith().walRestartThresholdBytes).toBe(2 * 1024 ** 3);
     expect(lines.filter(line => line.includes('WAL maintenance reopen'))).toEqual([
       '[oxigraph] WAL maintenance reopen is on: the store is reopened once 2.00 GiB of write-ahead log '
       + 'is retained (store.options.walRestartThresholdBytes)',
     ]);
+  });
+
+  it('tells the store that every update an earlier process sent has ended, so a read-graph build can go on', async () => {
+    const result = await startManagedOxigraph({
+      config: { store: { backend: MANAGED_OXIGRAPH_BACKEND } },
+      dataDir: '/data',
+      platform: 'linux',
+    });
+    const store = await createTripleStore(result!.storeConfig);
+    try {
+      expect(readGraphLayerOf(store)?.adapterCapabilities?.settlesEarlierProcessUpdates).toBe(true);
+    } finally {
+      await store.close();
+    }
   });
 
   it('leaves the WAL maintenance reopen off, without a word, when nothing is configured', async () => {

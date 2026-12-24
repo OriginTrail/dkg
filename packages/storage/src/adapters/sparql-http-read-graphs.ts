@@ -23,9 +23,9 @@ export type { ReadGraphCapableAdapter } from '../read-graph/adapter-contract.js'
  * so `serialUpdates` is false: a request whose response was lost may still be
  * running when the next one starts.
  *
- * The Oxigraph server the daemon runs itself (a store built with the managed
- * runtime's construction authority, never one a configuration names) also
- * declares `settlesEarlierProcessUpdates`. The store's LOCK lets one server at
+ * The Oxigraph server the daemon started for this process (`startManagedOxigraph`
+ * says so in the managed runtime's hooks; a configuration cannot) also declares
+ * `settlesEarlierProcessUpdates`. The store's LOCK lets one server at
  * a time open it, and a daemon start never adopts or reuses a server that is
  * already running (`startManagedOxigraph` in the CLI). A start stops an earlier
  * server the orphan reclaim recognises; one the reclaim leaves running (an
@@ -40,16 +40,15 @@ const METHODS: readonly ReadGraphPlannedMethod[] = Object.freeze([
   'replaceGraph', 'replaceGraphAndSubject', 'replaceSubject', 'replaceSubjectAndInsert', 'rfc64AuthorCommitCasV1', 'update',
 ]);
 const ATOMIC_UPDATES: ReadGraphAdapterCapabilities = Object.freeze({ methods: METHODS, serialUpdates: false });
-const MANAGED_SERVER: ReadGraphAdapterCapabilities = Object.freeze({ ...ATOMIC_UPDATES, settlesEarlierProcessUpdates: true });
 const BEST_EFFORT: ReadGraphAdapterCapabilities = Object.freeze({ methods: Object.freeze([]), serialUpdates: false });
 
 /**
  * The capabilities of a SparqlHttpStore whose endpoint does, or does not, run a multi-operation update as one
- * transaction, and is or is not the Oxigraph server the daemon runs itself.
+ * transaction. `settlesEarlierProcessUpdates` is the daemon's word that it started the server for this process.
  */
-export function sparqlHttpReadGraphCapabilities(atomicUpdates: boolean, daemonOwnedServer = false): ReadGraphAdapterCapabilities {
+export function sparqlHttpReadGraphCapabilities(atomicUpdates: boolean, settlesEarlierProcessUpdates = false): ReadGraphAdapterCapabilities {
   if (!atomicUpdates) return BEST_EFFORT;
-  return daemonOwnedServer ? MANAGED_SERVER : ATOMIC_UPDATES;
+  return settlesEarlierProcessUpdates ? Object.freeze({ ...ATOMIC_UPDATES, settlesEarlierProcessUpdates }) : ATOMIC_UPDATES;
 }
 
 /**
