@@ -469,11 +469,19 @@ describe('catalog revisions of an unpublished assertion number', () => {
     });
     await record(agent, draft);
     let writerEntered = false, calls = 0;
-    const insert = agent.store.insert.bind(agent.store);
-    vi.spyOn(agent.store, 'insert').mockImplementation(async rows => {
-      if (rows.some(q => q.subject === original.seal.kaUal && q.graph === contextGraphMetaUri(CONTEXT_GRAPH_ID)))
-        writerEntered = true;
-      return insert(rows);
+    // The first sign of the publisher under the lock: its asset graph, then the record in one update.
+    const written: string[] = [], vmGraph = knowledgeAssetLayerGraphUri(CONTEXT_GRAPH_ID, MemoryLayer.VerifiableMemory,
+      createGraphKnowledgeAssetScope(original.seal.kaUal, original.seal.assertionVersion));
+    const replaceGraph = agent.store.replaceGraph!.bind(agent.store), replaceSubject = agent.store.replaceSubject!.bind(agent.store);
+    vi.spyOn(agent.store, 'replaceGraph').mockImplementation(async (graph, ...rest) => {
+      if (graph === vmGraph) { writerEntered = true; written.push('content'); }
+      return replaceGraph(graph, ...rest);
+    });
+    vi.spyOn(agent.store, 'replaceSubject').mockImplementation(async (graph, subject, ...rest) => {
+      if (subject === original.seal.kaUal && graph === contextGraphMetaUri(CONTEXT_GRAPH_ID)) {
+        writerEntered = true; written.push('record');
+      }
+      return replaceSubject(graph, subject, ...rest);
     });
     let confirmed!: () => void;
     const chainConfirmed = new Promise<void>(resolve => { confirmed = resolve; });
@@ -498,7 +506,7 @@ describe('catalog revisions of an unpublished assertion number', () => {
     try { await project(); } finally { if (publication) await publication; }
     expect(publication).toBeDefined();
     await expect(publication).resolves.toMatchObject({ status: 'confirmed', ual: original.seal.kaUal });
-    expect(writerEntered).toBe(true);
+    expect(written).toEqual(['content', 'record']);
     expect(await readGraphKnowledgeAssetMetadataEnvelope(agent.store, {
       contextGraphId: CONTEXT_GRAPH_ID, ual: original.seal.kaUal,
     })).toMatchObject({ state: 'confirmed', envelope: {
