@@ -243,7 +243,6 @@ export async function deactivateRfc64CatalogOwnedProjectionV1(
       cause,
     );
   }
-  if (keep) return 'kept-signed-copy';
   await removeRfc64CatalogOwnedProjectionV1(store, removal);
   return 'removed';
 }
