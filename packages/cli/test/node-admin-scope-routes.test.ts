@@ -409,6 +409,45 @@ describe('shared memory TTL setting', () => {
     expect(r.setSharedMemoryTtlMs).not.toHaveBeenCalled();
   });
 
+  it('PUT: two changes whose saves both fail leave the value from before both', async () => {
+    const running = { sharedMemoryTtlMs: 2 * DAY_MS, workspaceTtlMs: 2 * DAY_MS } as DkgConfig;
+    const written: Array<number | undefined> = [];
+    const refuse = async (config: DkgConfig) => {
+      written.push(config.sharedMemoryTtlMs);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      throw new Error('no space left on device');
+    };
+    const answers = await Promise.all([7, 9].map((ttlDays) =>
+      ttl('PUT', '/api/settings/shared-memory-ttl', OPERATOR, JSON.stringify({ ttlDays }), running, refuse)));
+    expect(answers.map((r) => r.status)).toEqual([500, 500]);
+    expect(written).toEqual([7 * DAY_MS, 9 * DAY_MS]);
+    expect(running).toEqual({ sharedMemoryTtlMs: 2 * DAY_MS, workspaceTtlMs: 2 * DAY_MS });
+  });
+
+  it('PUT: a failed change does not take the value away from the same change made right after it', async () => {
+    const running = { sharedMemoryTtlMs: 2 * DAY_MS, workspaceTtlMs: 2 * DAY_MS } as DkgConfig;
+    let file: number | undefined = 2 * DAY_MS;
+    let saves = 0;
+    let turn: Promise<void> = Promise.resolve();
+    // Like the node's own saves: one at a time, and each writes the config as it is when its turn comes.
+    const save = (config: DkgConfig): Promise<void> => {
+      const mine = turn.then(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        if (++saves === 1) throw new Error('no space left on device');
+        file = config.sharedMemoryTtlMs;
+      });
+      turn = mine.catch(() => undefined);
+      return mine;
+    };
+    const [first, second] = await Promise.all([0, 1].map(() =>
+      ttl('PUT', '/api/settings/shared-memory-ttl', OPERATOR, '{"ttlDays":7}', running, save)));
+    expect([first!.status, second!.status]).toEqual([500, 200]);
+    expect(first!.setSharedMemoryTtlMs).not.toHaveBeenCalled();
+    expect(second!.setSharedMemoryTtlMs).toHaveBeenCalledWith(7 * DAY_MS);
+    expect(file, 'the file and the running node differ').toBe(7 * DAY_MS);
+    expect(running.sharedMemoryTtlMs).toBe(7 * DAY_MS);
+  });
+
   it('PUT: rejects an invalid value from a node-operator token', async () => {
     const r = await ttl('PUT', '/api/settings/shared-memory-ttl', OPERATOR, '{"ttlDays":-1}');
     expect(r.status).toBe(400);
