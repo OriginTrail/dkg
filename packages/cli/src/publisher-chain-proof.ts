@@ -510,7 +510,7 @@ async function isPublishProvenAbsent(
   let snapshot: FinalizedChainProofSnapshot | null;
   try {
     snapshot = await chain.readFinalizedChainProofSnapshot({
-      address: lookup.walletId, kaId, ...(lookup.sealKav10Address ? { lifecycleAddress: lookup.sealKav10Address, signedNonce: lookup.nonce } : {}),
+      address: lookup.walletId, kaId, ...(lookup.sealKav10Address ? { lifecycleAddress: lookup.sealKav10Address } : {}),
     }, options);
   } catch {
     return false;

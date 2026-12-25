@@ -402,6 +402,7 @@ export {
   type LiftJobRetryBlockerCode,
   type LiftJobRetryProjection,
   type LiftJobRetryWaitingReason,
+  inFlightRetryBlocker,
 } from './async-lift-retry-disposition.js';
 // Public option types for the narrow terminal-job administrative capability.
 export {

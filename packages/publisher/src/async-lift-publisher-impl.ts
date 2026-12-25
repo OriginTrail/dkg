@@ -341,6 +341,15 @@ function liveChainRecoveryOrigin(job: LiftJobBroadcast | LiftJobIncluded): Chain
   };
 }
 
+/**
+ * The wallet release asks about a transaction which this process has just sent through the same
+ * adapter, so the binding from the queued seal has nothing to settle there. Without it the lookup
+ * needs only the receipt and its block.
+ */
+function sameProcessLookup(lookup: AsyncLiftChainProofLookup): AsyncLiftChainProofLookup {
+  return { ...lookup, sealChainId: undefined, sealKav10Address: undefined };
+}
+
 type AsyncLiftJobHandler = {
   readonly inspectPreparedPayload: (job: PersistedLiftJob) => Promise<AsyncPreparedPublishPayload | null>;
   readonly process: (session: WorkerLiftJobClaimSession) => Promise<LiftJob>;
@@ -533,6 +542,8 @@ export class TripleStoreAsyncLiftPublisher
    * consumption, invalidation (hash mismatch / terminal disposition), or eviction.
    */
   private readonly chainObservations: LiftJobChainObservations;
+  /** Per job in flight, why the latest recovery turn could not settle it. In memory only. */
+  private readonly interruptedChecks = new Map<string, { txHash: LiftJobHex; check: AsyncLiftLastChainCheck }>();
   private readonly jobSelectors: LiftJobStoreSelectors;
   private readonly executorProofHints = new Map<string, {
     readonly txHash: string;
@@ -1500,8 +1511,8 @@ export class TripleStoreAsyncLiftPublisher
             this.executorProofHints.delete(snapshot.jobId);
             return;
           }
-          const origin = liveChainRecoveryOrigin(recoverable);
-          const resolution = await this.resolveChainProofWithinSignal(origin.lookup, signal);
+          const lookup = sameProcessLookup(liveChainRecoveryOrigin(recoverable).lookup);
+          const resolution = await this.resolveChainProofWithinSignal(lookup, signal);
           if (resolution === null) { unresolved += 1; return; }
           if (resolution.status !== 'recovered') {
             if (isPendingPublishTransactionStatus(resolution.status)
@@ -1523,9 +1534,9 @@ export class TripleStoreAsyncLiftPublisher
           const resolved = await resolveWithinAbort(
             (sig) => this.knowledgeAssetVmPublishRecoveryResolver!(
               current,
-              origin.lookup,
+              lookup,
               resolution.recovery,
-              sig ? { signal: sig } : undefined,
+              { ...(sig ? { signal: sig } : {}), sameProcess: true },
             ),
             signal,
           );
@@ -1752,6 +1763,11 @@ export class TripleStoreAsyncLiftPublisher
         ? { status: 'recovered' as const, recovery: cachedProof.recovery }
         : await this.resolveChainProofWithinSignal(origin.lookup, options?.signal);
       if (resolution === null) return false;
+      if (resolution.status === 'unrecognized' || resolution.status === 'inconclusive') {
+        this.interruptedChecks.set(job.jobId, {
+          txHash: origin.txHash, check: { ...chainCheckObservation(resolution), at: this.now() },
+        });
+      } else this.interruptedChecks.delete(job.jobId);
       if (resolution.status === 'recovered') {
         const outcome = await this.finalizeProvenKnowledgeAssetVmPublish(
           recoverable,
@@ -2499,7 +2515,12 @@ export class TripleStoreAsyncLiftPublisher
    * so a restart, a settlement or a replaced incarnation reads as none. Read-only: it never schedules.
    */
   lastChainProofCheck(job: PersistedLiftJob): AsyncLiftLastChainCheck | undefined {
-    if (!isFailedJob(job)) return undefined;
+    if (!isFailedJob(job)) {
+      // A job still in flight whose own process ended: what recovery found, unless that is only a wait
+      // for the transaction to be mined or confirmed.
+      const waiting = job.status === 'broadcast' || job.status === 'included' ? this.interruptedChecks.get(job.jobId) : undefined;
+      return waiting?.txHash === job.broadcast?.txHash ? waiting?.check : undefined;
+    }
     const lookup = this.chainProofLookupFor(job);
     return lookup === null
       ? undefined

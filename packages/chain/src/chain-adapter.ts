@@ -1638,7 +1638,7 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
    * unpinned reads.
    */
   readFinalizedChainProofSnapshot?(
-    params: { address: string; kaId: bigint; lifecycleAddress?: string; signedNonce?: number },
+    params: { address: string; kaId: bigint; lifecycleAddress?: string },
     options?: ChainReadOptions,
   ): Promise<FinalizedChainProofSnapshot | null>;
 

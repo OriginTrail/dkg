@@ -533,11 +533,9 @@ export function isHistoricalStateUnavailable(err: unknown): boolean {
   // fault as a degrade (a "header not found" caused by pruning is accompanied by a
   // pruned/older-than/archive phrase below, which still degrades).
   return (
-    msg.includes('missing trie node') ||
-    msg.includes('state not available') ||
-    msg.includes('state is not available') ||
-    msg.includes('historical state') ||
-    msg.includes('pruned') ||
+    /missing trie node|historical state|state histories|pruned|unknown state\b|first available state/.test(msg) ||
+    // "state (is) not available" and "no state available for block N" are one condition.
+    /\bno state available|\bstate (is )?(not available|unavailable)|\bmaximum proof window/.test(msg) ||
     // "block is older than the latest N blocks" — the pruned-window shape, not a
     // bare "older than" (which appears in unrelated messages).
     /older than\b[^.]*\bblocks?\b/.test(msg) ||
