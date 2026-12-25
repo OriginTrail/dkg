@@ -49,6 +49,11 @@ reachability, testnet fleet behavior, long-duration soak stability, private
 content confidentiality, membership revocation, or private-curated publishing.
 Those remain later milestones and must not be inferred from an M0 pass.
 
+Nor does it show how a public graph's verifiable memory fills. That follows the
+chain's own inventory, and the harness runs its nodes without the chain
+reconciler. The agent package's `vm-reconcile-*` and `chain-reconcile-e2e` tests
+and the network suites under `devnet/` cover it.
+
 For release comparison, run the same command in clean worktrees at the exact
 `main` and `testnet-canary` commits and record both SHAs. A green run on one ref
 does not imply that the other ref was tested.
