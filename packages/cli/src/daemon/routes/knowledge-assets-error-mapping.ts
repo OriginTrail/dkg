@@ -15,6 +15,8 @@ import {
   ASSERTION_AUTHOR_NOT_RESIDENT_CODE,
   ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE,
   PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE,
+  RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE,
+  isRfc64LegacySwmBoundaryRetirementInProgressError,
   USER_AUTHORED_TRUST_LEVEL_CODE,
 } from '@origintrail-official/dkg-core';
 import { PUBLISH_PRICING_POLICY_UPDATE_UNSUPPORTED_CODE, SUB_GRAPH_NOT_FOUND_CODE } from '@origintrail-official/dkg-publisher';
@@ -58,6 +60,46 @@ export function respondRetryablePublishAuthorityError(
   })}\n`);
   jsonResponse(res, 503, { code: e.code, error: sanitizeRpcMessage(message), retryable: true },
     undefined, { 'Retry-After': PUBLISH_AUTHORITY_RETRY_AFTER_SECONDS });
+  return true;
+}
+
+/** Seconds a client waits before sending a publish again that the node has already held back for its own bound. */
+const PUBLISH_STAGING_RETRY_AFTER_SECONDS = '5';
+
+/**
+ * A publish of a new version that still met the fence of a legacy Shared
+ * Working Memory retirement after its staging had waited for it. Staging comes
+ * before the chain, so the same publish may be sent again (the async lane
+ * retries it as `workspace_unavailable`). The refusal's own message is written
+ * for the log; the client gets one that says what to do.
+ */
+export function classifyPublishStagingFence(
+  e: unknown,
+): { code: string; error: string; retryable: true } | undefined {
+  if (!isRfc64LegacySwmBoundaryRetirementInProgressError(e)) return undefined;
+  return {
+    code: RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE,
+    error: 'The node is still applying earlier changes to Shared Memory, so this publish has not started '
+      + 'and nothing was sent to the chain for it. Send the same publish again.',
+    retryable: true,
+  };
+}
+
+/** Answers {@link classifyPublishStagingFence} as a 503; `context` names the publish in the daemon log. */
+export function respondPublishStagingFence(
+  res: RequestContext["res"],
+  e: unknown,
+  context: Readonly<Record<string, string | undefined>>,
+): boolean {
+  const body = classifyPublishStagingFence(e);
+  if (body === undefined) return false;
+  process.stderr.write(`[DKG-Daemon] ${JSON.stringify({
+    event: 'knowledge_asset_publish_staging_fenced',
+    code: body.code,
+    cause: optionalErrorString(e as object, 'message'),
+    ...context,
+  })}\n`);
+  jsonResponse(res, 503, body, undefined, { 'Retry-After': PUBLISH_STAGING_RETRY_AFTER_SECONDS });
   return true;
 }
 

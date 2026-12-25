@@ -1,5 +1,6 @@
 import {
   createGraphKnowledgeAssetScope,
+  isRfc64LegacySwmBoundaryRetirementInProgressError,
   isSwmMerkleExcludedQuad,
 } from '@origintrail-official/dkg-core';
 import {
@@ -23,6 +24,7 @@ import {
   resolveKnowledgeAssetWorkspaceHead,
   storeKnowledgeAssetOperationPublicQuads,
   storeKnowledgeAssetWorkspaceHead,
+  tryResolveKnowledgeAssetWorkspaceHead,
 } from './workspace-resolution.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
@@ -67,13 +69,72 @@ interface StageKnowledgeAssetSharedWorkingMemoryStorageInputV1
   readonly resolveDurableRootAtomicCompanion?: DurableRootAtomicCompanionResolver;
 }
 
+/** How long one staging waits in all while the node retires legacy SWM markers in front of it. */
+export const KNOWLEDGE_ASSET_STAGING_ADMISSION_WAIT_MS = 30_000;
+
+/** How often it waits at most: the markers' fence can go up again before the staging gets to write. */
+const STAGING_ADMISSION_WAITS = 3;
+
+/**
+ * Stage one complete graph-scoped SWM snapshot, waiting for a fence that
+ * refuses it. The refusal comes before the staging writes anything, so the
+ * whole stage can be repeated. The wait is outside the asset's write lock:
+ * a receiver lease holds the fence while it takes that same lock to retire a
+ * finalized copy, so a staging that waited inside would hold up what it waits
+ * for. When the wait is over and the fence is still up, or the asset was shared
+ * with other content meanwhile, the refusal is thrown as before.
+ */
+export async function stageKnowledgeAssetSharedWorkingMemoryStorageV1(
+  input: StageKnowledgeAssetSharedWorkingMemoryStorageInputV1,
+): Promise<StagedKnowledgeAssetSharedWorkingMemoryV1> {
+  const awaitAdmission = input.resolveDurableRootAtomicCompanion?.awaitAdmission;
+  let leftMs = KNOWLEDGE_ASSET_STAGING_ADMISSION_WAIT_MS;
+  for (let waits = 0; ; waits += 1) {
+    try {
+      return await stageUnderWriteLock(input);
+    } catch (refusal) {
+      if (
+        awaitAdmission === undefined
+        || !isRfc64LegacySwmBoundaryRetirementInProgressError(refusal)
+        || waits === STAGING_ADMISSION_WAITS
+        || leftMs <= 0
+      ) throw refusal;
+      const { ual } = createGraphKnowledgeAssetScope(input.kaUal, input.assertionVersion);
+      const contentBefore = await readHeadContent(input, ual);
+      const startedAt = performance.now();
+      await awaitAdmission({ contextGraphId: input.contextGraphId, kaUal: ual, limitMs: leftMs });
+      leftMs -= performance.now() - startedAt;
+      // The caller read its content before this wait. A share that landed during it is newer, and
+      // staging over it would lose it; the caller's next attempt reads the new content.
+      if (await readHeadContent(input, ual) !== contentBefore) throw refusal;
+    }
+  }
+}
+
+/** Which content the asset's SWM head names now; comparable, not parseable. */
+async function readHeadContent(
+  input: StageKnowledgeAssetSharedWorkingMemoryStorageInputV1,
+  kaUal: string,
+): Promise<string> {
+  const resolution = await tryResolveKnowledgeAssetWorkspaceHead({
+    store: input.store,
+    graphManager: input.graphManager,
+    contextGraphId: input.contextGraphId,
+    kaUal,
+    subGraphName: input.subGraphName,
+  });
+  if (resolution.status !== 'resolved') return resolution.status;
+  const { assertionVersion, publicQuadsDigest, privateMerkleRoot } = resolution.head;
+  return JSON.stringify([assertionVersion, publicQuadsDigest, privateMerkleRoot?.toLowerCase()]);
+}
+
 /**
  * Stage one complete graph-scoped SWM snapshot under the publisher-owned
  * canonical per-store lock domain. The returned reference names immutable
  * operation bytes, so chain and network work never runs while holding the
  * local storage lock.
  */
-export async function stageKnowledgeAssetSharedWorkingMemoryStorageV1(
+async function stageUnderWriteLock(
   input: StageKnowledgeAssetSharedWorkingMemoryStorageInputV1,
 ): Promise<StagedKnowledgeAssetSharedWorkingMemoryV1> {
   const scope = createGraphKnowledgeAssetScope(input.kaUal, input.assertionVersion);
