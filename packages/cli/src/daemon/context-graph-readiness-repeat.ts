@@ -120,6 +120,7 @@ export function cancelContextGraphReadinessRepeats(): void {
  */
 export const readinessRepeatProgress: ContextGraphCatchupProgressSource = Object.freeze({
   catchingUp: (contextGraphId: string) => daemonState.backgroundCatchups.catchingUp(contextGraphId),
+  admittedPublic: (contextGraphId: string) => daemonState.backgroundCatchups.admittedPublic(contextGraphId),
   hurry: (contextGraphId: string) => daemonState.backgroundCatchups.hurry(contextGraphId),
 });
 
@@ -162,6 +163,7 @@ function stalledWithoutProgress(job: CatchupJob): boolean {
 
 /** The repeats that follow one subscribe call's job for one graph. */
 class ReadinessRepeatSequence {
+  readonly admittedPublic: boolean;
   readonly #caller: ContextGraphReadinessRepeatCaller;
   /** The runner that ran the first job: a daemon that has replaced it is not the one this belongs to. */
   readonly #runner = daemonState.catchupRunner;
@@ -175,6 +177,7 @@ class ReadinessRepeatSequence {
 
   constructor(caller: ContextGraphReadinessRepeatCaller, owner: ContextGraphCatchupCoordinator) {
     this.#caller = caller;
+    this.admittedPublic = admitsRepeat(caller.admissionAuthority);
     this.#schedule = new BoundedRepeatLifecycle(CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS, readinessRepeatTimers, () => {
       owner.forget(caller.contextGraphId, this);
     });

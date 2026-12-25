@@ -219,6 +219,7 @@ export default defineConfig({
           'test/context-graph-write-readiness.test.ts',
           'test/context-graph-owner-write-after-restart.test.ts',
           'test/context-graph-write-readiness-shutdown.test.ts',
+          'test/undescribed-graph-first-write.test.ts',
           'test/context-graph-authority-attribution.test.ts',
           'test/context-graph-catchup-readiness.test.ts',
           // Subscribing by an on-chain name hash (Base #33): route, catch-up
