@@ -138,7 +138,7 @@ export async function runAdmittedDurableGraph(request: DurableGraphRequest): Pro
       contextGraphId, remotePeerId,
       selection: exactAssetSelection, transportMode: exactRecoveryTransportMode,
       streamEnabled: resolveExactBatchStreamEnabled(),
-      fetchDeadline: contextGraphBudget.fetchDeadline, signal, isCurrent,
+      fetchDeadline: contextGraphBudget.fetchDeadline, signal, isCurrent, maxBusyRetries: options.maxBusyRetries,
     }, {
       ...host.transport.stream(ctx, remotePeerId, contextGraphId),
       isRegisteredPublic: async () => authority.isRegisteredPublic(contextGraphId, signal),
