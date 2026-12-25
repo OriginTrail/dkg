@@ -65,7 +65,7 @@ async function main([devnetDir, wanted]) {
   const contracts = new ethers.Interface(ABI);
   const read = async (to, view, ...args) =>
     contracts.decodeFunctionResult(view, await rpc('eth_call', { to, data: contracts.encodeFunctionData(view, args) }, 'latest'))[0];
-  const from = ethers.Wallet.createRandom().address;
+  const from = ethers.getAddress(ethers.hexlify(ethers.randomBytes(20)));
   const send = async (to, name, ...args) => {
     const hash = await rpc('eth_sendTransaction', { from, to, data: contracts.encodeFunctionData(name, args) });
     for (let i = 0; i < 100; i += 1) {
