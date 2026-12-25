@@ -9,6 +9,7 @@
 import { deriveCuratorDidFromCgId, AGENT_DID_PREFIX, createOperationContext } from '@origintrail-official/dkg-core';
 import { CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcUsageSite } from '@origintrail-official/dkg-chain';
 import { OwnerTieCheckBudget } from './core-hosted-owner-peer-tie.js';
+import { dialCurator } from './curator-peer-connection.js';
 import {
   createCuratorNodeProofHandler,
   curatorNodeProofQuestion,
@@ -20,13 +21,22 @@ import {
   PROTOCOL_CURATOR_NODE_PROOF,
 } from './curator-node-proof.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
+import type { ContextGraphSyncMode } from './dkg-agent-types.js';
 import type { DKGAgent } from './dkg-agent.js';
+import { nudgeJoinApprovalMetadataRecovery } from './join-approval-metadata-refetch.js';
 import { ListedMemberJoiner, type ListedMemberResolution } from './listed-member-join.js';
 
-/** Peers of the curator's wallet, by the `agents` directory, asked per attempt. */
-const MAX_DIRECTORY_PEERS = 3;
-/** Other connected peers asked per attempt; the next attempt starts after them. */
+/**
+ * Peers of the curator's wallet read from the `agents` directory. Anyone can
+ * write a profile there, so several of them may be false.
+ */
+const MAX_DIRECTORY_PEERS = 48;
+/** Of those that are not connected, how many one attempt dials, at the same time. The next one goes on after them. */
+const MAX_DIALED_PEERS = 3;
+/** Connected peers asked per attempt, of the directory and of the others each; the next attempt starts after them. */
 const MAX_CONNECTED_PEERS = 8;
+/** One dial, with every address found for the peer; as long as a reconnect to a curator may take. */
+const DIAL_TIMEOUT_MS = 25_000;
 const PROOF_ASK_TIMEOUT_MS = 10_000;
 /** How long an attempt waits for a directory fetch; the fetch itself goes on. */
 const DIRECTORY_WAIT_MS = 30_000;
@@ -42,6 +52,8 @@ interface ListedMemberJoinState {
 
 const states = new WeakMap<object, ListedMemberJoinState>();
 
+const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
 function stateOf(agent: object): ListedMemberJoinState {
   let state = states.get(agent);
   if (state === undefined) {
@@ -49,6 +61,12 @@ function stateOf(agent: object): ListedMemberJoinState {
     states.set(agent, state);
   }
   return state;
+}
+
+/** The part of `items` that attempt number `attempt` takes, so that later attempts reach all of them. */
+function turnOf<T>(items: readonly T[], size: number, attempt: number): T[] {
+  const start = items.length <= size ? 0 : (attempt * size) % items.length;
+  return [...items.slice(start), ...items.slice(0, start)].slice(0, size);
 }
 
 /** The lower-cased wallet a `<wallet>/<name>` id names, else undefined. */
@@ -78,15 +96,14 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
     );
     const ctx = createOperationContext('sync');
     const joiner = new ListedMemberJoiner({
-      isWaiting: (contextGraphId) => {
-        const row = this.subscribedContextGraphs.get(contextGraphId);
-        return row?.subscribed === true && (row.metaSynced !== true || row.pendingMeta === true);
-      },
+      isWaiting: (contextGraphId) => this.awaitsSubscribedMetadata(contextGraphId),
       resolveListing: (contextGraphId, signal) => this.resolveMemberListing(contextGraphId, signal),
       hasConfirmedMetadata: (contextGraphId, signal) => this.hasConfirmedMetaState(contextGraphId, { signal }),
-      hasJoinRequest: async (contextGraphId, agentAddress) => (
-        await this.readRequesterJoinRequestState(contextGraphId, agentAddress) !== null
+      joinRequests: async (contextGraphId) => (
+        (await this.readLocalJoinRequests(contextGraphId))
+          .map(({ agentAddress, state: { status } }) => ({ agentAddress, status }))
       ),
+      resumeApproval: (contextGraphId, agentAddress) => this.resumeListedMemberApproval(contextGraphId, agentAddress),
       curatorPeerCandidates: (contextGraphId, attempt, signal) => (
         this.curatorPeerCandidates(contextGraphId, attempt, signal)
       ),
@@ -117,6 +134,12 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
     const state = stateOf(this);
     if (state.joiner === undefined) state.early.add(contextGraphId);
     else state.joiner.request(contextGraphId);
+  }
+
+  /** Whether the graph is subscribed and its metadata has not arrived. */
+  awaitsSubscribedMetadata(this: DKGAgent, contextGraphId: string): boolean {
+    const row = this.subscribedContextGraphs.get(contextGraphId);
+    return row?.subscribed === true && (row.metaSynced !== true || row.pendingMeta === true);
   }
 
   /** The key `localAgents` holds this wallet under, or undefined when it is not a local agent. */
@@ -198,14 +221,16 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
     };
     const [first, ...others] = agents.sort((a, b) => rank(a) - rank(b));
     return first === undefined
-      ? { kind: 'not-yet', reason: 'its member list names no agent whose key this node holds' }
+      ? { kind: 'not-yet', unlisted: true, reason: 'its member list names no agent whose key this node holds' }
       : { kind: 'listed', agents: [first, ...others] };
   }
 
   /**
-   * The curator's peers by the local directory, then other connected peers
-   * that speak the protocol, then the directory again after one bounded fetch
-   * (an Edge keeps none of its own).
+   * Peers that may be the curator's, the cheapest to ask first: connected ones
+   * that the local directory names, other connected ones that speak the
+   * protocol, then the directory's others, which are dialled first. An Edge
+   * keeps no directory of its own, so one bounded fetch follows and what it
+   * adds comes last. Each attempt takes its turn of every group.
    */
   async *curatorPeerCandidates(
     this: DKGAgent,
@@ -215,36 +240,64 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
   ): AsyncGenerator<string> {
     const wallet = walletOfContextGraphId(contextGraphId);
     if (wallet === undefined) return;
-    const usable = (peerId: string) => peerId !== this.peerId
-      && this.networkAdmissionCoordinator?.isRejectedPeer(peerId) !== true;
-    const fromDirectory = async () => {
-      const connected = new Set(this.node.libp2p.getPeers().map((peer) => peer.toString()));
+    const connectedPeers = () => new Set(this.node.libp2p.getPeers().map((peer) => peer.toString()));
+    const directoryPeers = async () => {
+      const connected = connectedPeers();
       const peerIds = await this.discovery.findCurrentAgentPeerIds(wallet, {
-        limit: MAX_DIRECTORY_PEERS * 4,
-        signal,
-        isLive: (peerId) => connected.has(peerId),
+        limit: MAX_DIRECTORY_PEERS, signal, isLive: (peerId) => connected.has(peerId),
       }).catch(() => [] as string[]);
-      return peerIds.filter(usable).slice(0, MAX_DIRECTORY_PEERS);
+      return peerIds.filter((peerId) => peerId !== this.peerId
+        && this.networkAdmissionCoordinator?.isRejectedPeer(peerId) !== true);
     };
-    const named = new Set(await fromDirectory());
-    // A peer that has not told its protocols yet is asked all the same.
-    for (const peerId of named) {
-      if (await this.peerAdvertisesProtocol(peerId, PROTOCOL_CURATOR_NODE_PROOF) !== false) yield peerId;
-    }
+    const askable = async (peerIds: Iterable<string>, unless: boolean | undefined) => {
+      const peers: string[] = [];
+      for (const peerId of peerIds) {
+        const speaks = await this.peerAdvertisesProtocol(peerId, PROTOCOL_CURATOR_NODE_PROOF);
+        if (speaks === true || speaks === unless) peers.push(peerId);
+      }
+      return turnOf(peers, MAX_CONNECTED_PEERS, attempt);
+    };
+    const dialed = async (peerIds: readonly string[]) => {
+      const turn = turnOf(peerIds, MAX_DIALED_PEERS, attempt);
+      const reached = await Promise.all(turn.map((peerId) => this.dialCuratorCandidate(peerId, signal)));
+      return turn.filter((_peerId, index) => reached[index]);
+    };
 
-    const others: string[] = [];
-    for (const peerId of this.contextGraphNameResolutionPeers()) {
-      if (named.has(peerId)) continue;
-      if (await this.peerAdvertisesProtocol(peerId, PROTOCOL_CURATOR_NODE_PROOF) === true) others.push(peerId);
-    }
-    const start = others.length <= MAX_CONNECTED_PEERS ? 0 : (attempt * MAX_CONNECTED_PEERS) % others.length;
-    yield* [...others.slice(start), ...others.slice(0, start)].slice(0, MAX_CONNECTED_PEERS);
+    const named = await directoryPeers();
+    const connected = connectedPeers();
+    // A named peer that has not told its protocols yet is asked all the same.
+    yield* await askable(named.filter((peerId) => connected.has(peerId)), undefined);
+    const known = new Set(named);
+    yield* await askable(this.contextGraphNameResolutionPeers().filter((peerId) => !known.has(peerId)), true);
+    yield* await dialed(named.filter((peerId) => !connected.has(peerId)));
 
     await this.ensureAgentsInOnDemandPhonebook(
       [wallet], AbortSignal.any([signal, AbortSignal.timeout(DIRECTORY_WAIT_MS)]), 'peer',
     );
     signal.throwIfAborted();
-    yield* (await fromDirectory()).filter((peerId) => !named.has(peerId));
+    const added = (await directoryPeers()).filter((peerId) => !known.has(peerId));
+    const connectedNow = connectedPeers();
+    yield* await askable(added.filter((peerId) => connectedNow.has(peerId)), undefined);
+    yield* await dialed(added.filter((peerId) => !connectedNow.has(peerId)));
+  }
+
+  /**
+   * Connect to a peer the directory names, with the dial a join by hand uses.
+   * The proof question alone gives a peer that has to be looked up too little
+   * time. A peer out of reach is not an error, and nobody asked for it by name.
+   */
+  async dialCuratorCandidate(this: DKGAgent, peerId: string, signal: AbortSignal): Promise<boolean> {
+    const ctx = createOperationContext('sync');
+    try {
+      return await dialCurator(
+        { node: this.node, peerResolver: this.peerResolver, log: this.log },
+        peerId, AbortSignal.any([signal, AbortSignal.timeout(DIAL_TIMEOUT_MS)]), ctx, undefined,
+      );
+    } catch (error: unknown) {
+      signal.throwIfAborted();
+      this.log.debug(ctx, `Dial of ${peerId.slice(-8)} for a curator node proof failed: ${reasonOf(error)}`);
+      return false;
+    }
   }
 
   /** One proof question. An old or unreachable peer is not an error. */
@@ -272,7 +325,7 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
       if (signal.aborted) throw error;
       this.log.debug(
         createOperationContext('sync'),
-        `Curator node proof from ${peerId.slice(-8)} failed: ${error instanceof Error ? error.message : String(error)}`,
+        `Curator node proof from ${peerId.slice(-8)} failed: ${reasonOf(error)}`,
       );
       return false;
     }
@@ -285,19 +338,60 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
     agentAddress: string,
     curatorPeerId: string,
   ): Promise<{ accepted: true } | { accepted: false; reason: string }> {
-    // As the request-join route does: no request before this node's profile is out.
-    await this.ensureProfilePublished();
-    const previousIntent = this.localApprovedAgentByCG.get(contextGraphId);
-    const delegation = await this.signJoinRequest(contextGraphId, agentAddress);
-    const result = await this.forwardJoinRequest(
-      contextGraphId, delegation, this.localAgents.get(agentAddress)?.name, curatorPeerId,
-    );
-    if (result.delivered > 0 || result.queued === true || result.alreadyMember === true) return { accepted: true };
-    // Signing recorded the agent as this graph's; without a request there is no such choice.
-    if (previousIntent === undefined
-      && this.localApprovedAgentByCG.get(contextGraphId) === agentAddress.toLowerCase()) {
-      this.localApprovedAgentByCG.delete(contextGraphId);
+    let previousIntent: string | undefined;
+    let reason: string;
+    try {
+      // As the request-join route does: no request before this node's profile is out.
+      await this.ensureProfilePublished();
+      if (!this.awaitsSubscribedMetadata(contextGraphId)) return { accepted: false, reason: 'the graph no longer waits for it' };
+      previousIntent = this.localApprovedAgentByCG.get(contextGraphId);
+      const delegation = await this.signJoinRequest(contextGraphId, agentAddress);
+      const result = await this.forwardJoinRequest(
+        contextGraphId, delegation, this.localAgents.get(agentAddress)?.name, curatorPeerId, { automatic: true },
+      );
+      if (result.delivered > 0 || result.queued === true || result.alreadyMember === true) return { accepted: true };
+      reason = result.refusal ?? result.errors[0] ?? 'no reason given';
+    } catch (error: unknown) {
+      reason = reasonOf(error);
     }
-    return { accepted: false, reason: result.refusal ?? result.errors[0] ?? 'no reason given' };
+    // Signing recorded the agent as this graph's; without a request the earlier choice stands.
+    if (this.localApprovedAgentByCG.get(contextGraphId) === agentAddress.toLowerCase()) {
+      if (previousIntent === undefined) this.localApprovedAgentByCG.delete(contextGraphId);
+      else this.localApprovedAgentByCG.set(contextGraphId, previousIntent);
+    }
+    return { accepted: false, reason };
+  }
+
+  /**
+   * Fetch the metadata of a graph whose curator approved this agent. An
+   * approval of an on-demand subscription is not restored after a restart, so
+   * a new subscription goes on from the request state.
+   */
+  async resumeListedMemberApproval(this: DKGAgent, contextGraphId: string, agentAddress: string): Promise<void> {
+    const state = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
+    if (state?.status !== 'approved' || state.curatorPeerId === undefined) return;
+    if (!this.localApprovedAgentByCG.has(contextGraphId)) {
+      this.localApprovedAgentByCG.set(contextGraphId, agentAddress.toLowerCase());
+    }
+    nudgeJoinApprovalMetadataRecovery(this, contextGraphId, state.curatorPeerId);
+  }
+
+  /**
+   * How an approval may change the graph's subscription. The user asked for
+   * the join of a request sent by hand, which therefore subscribes the graph
+   * for good. A request the node sent by itself keeps what the user chose:
+   * the subscription's mode, or that there is none any more (`withdrawn`).
+   */
+  async approvedJoinSubscription(
+    this: DKGAgent,
+    contextGraphId: string,
+    agentAddress: string,
+  ): Promise<{ syncMode(): ContextGraphSyncMode; withdrawn(): boolean }> {
+    const automatic = (await this.readRequesterJoinRequestState(contextGraphId, agentAddress))?.automatic === true;
+    const row = () => this.subscribedContextGraphs.get(contextGraphId);
+    return {
+      syncMode: () => (automatic ? row()?.syncMode ?? 'always-on' : 'always-on'),
+      withdrawn: () => automatic && row()?.subscribed !== true,
+    };
   }
 }

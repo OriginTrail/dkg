@@ -18,8 +18,10 @@
  *
  * It starts only from a subscription: being added to a list alone changes
  * nothing on the member's node. It asks nobody unless the chain lists one of
- * this node's agents, and it stops at a join request that already exists,
- * whoever sent it and whatever came of it.
+ * this node's agents. A request that no curator decided on is sent again, also
+ * one the user sent, because the curator's node approves a listed agent. It
+ * stops at a decision, and at a request the user made for an agent that is not
+ * listed.
  */
 
 /**
@@ -32,6 +34,17 @@ export const LISTED_MEMBER_JOIN_START_DELAY_MS = 3_000;
 export const LISTED_MEMBER_JOIN_RETRY_DELAYS_MS: readonly number[] = Object.freeze([
   5_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000,
 ]);
+/**
+ * The delay after those while only somebody else can change the outcome: the
+ * chain lists no agent of this node (each attempt reads it), or the curator's
+ * node has the request and does not approve it.
+ */
+export const LISTED_MEMBER_JOIN_SLOW_DELAY_MS = 3_600_000;
+/**
+ * The least time a request gets before the next one. A new request replaces
+ * it, and an approval still on its way for the old one no longer counts.
+ */
+export const LISTED_MEMBER_JOIN_DECISION_WAIT_MS = 60_000;
 /** Graphs worked on at the same time: a restart restores all subscriptions at once. */
 export const LISTED_MEMBER_JOIN_MAX_CONCURRENT = 2;
 
@@ -39,10 +52,16 @@ export const LISTED_MEMBER_JOIN_MAX_CONCURRENT = 2;
 export type ListedMemberResolution =
   /** A private graph under its first owner, and these local agents with a key are on its list. */
   | { readonly kind: 'listed'; readonly agents: readonly [string, ...string[]] }
-  /** Nothing to do yet; this can change (not registered, not on the list, chain not readable). */
-  | { readonly kind: 'not-yet'; readonly reason: string }
+  /** Nothing to do yet; this can change. `unlisted`: the chain was read and names no agent of this node. */
+  | { readonly kind: 'not-yet'; readonly reason: string; readonly unlisted?: true }
   /** This never applies to the graph; `notice` is set when its user has to act. */
   | { readonly kind: 'not-applicable'; readonly notice?: string };
+
+/** A join request this node holds for one of its agents. */
+export interface OwnJoinRequest {
+  readonly agentAddress: string;
+  readonly status: 'pending' | 'approved' | 'rejected';
+}
 
 export interface ListedMemberJoinDeps {
   /** Whether the graph is still subscribed and has no metadata yet. In memory: most subscriptions end here. */
@@ -50,8 +69,10 @@ export interface ListedMemberJoinDeps {
   resolveListing(contextGraphId: string, signal: AbortSignal): Promise<ListedMemberResolution>;
   /** Whether the store holds metadata that already confirms the graph here. */
   hasConfirmedMetadata(contextGraphId: string, signal: AbortSignal): Promise<boolean>;
-  /** Whether this node holds a join request of the agent for the graph, in any state. */
-  hasJoinRequest(contextGraphId: string, agentAddress: string): Promise<boolean>;
+  /** This node's join requests for the graph, also those of agents that are not listed. */
+  joinRequests(contextGraphId: string): Promise<readonly OwnJoinRequest[]>;
+  /** Go on with a request the curator approved while the graph's metadata is missing. */
+  resumeApproval(contextGraphId: string, agentAddress: string): Promise<void>;
   /** Peers that may be the curator's, the likeliest first. Only a suggestion: each has to prove it. */
   curatorPeerCandidates(contextGraphId: string, attempt: number, signal: AbortSignal): AsyncIterable<string>;
   /** Whether the peer proved that it is a node of the curator's wallet. */
@@ -72,10 +93,27 @@ interface Entry {
 
 type Outcome =
   | { readonly done: true }
-  /** `listed`: the chain lists this node's agent, so its user expects the graph to work. */
-  | { readonly done: false; readonly listed: boolean; readonly reason: string };
+  | {
+    readonly done: false;
+    /** Tell the user, who expects the graph to work: the chain lists this node's agent. */
+    readonly tell: boolean;
+    readonly reason: string;
+    /** Only somebody else can change this, see {@link LISTED_MEMBER_JOIN_SLOW_DELAY_MS}. */
+    readonly slow?: boolean;
+    /** A request is with the curator's node, see {@link LISTED_MEMBER_JOIN_DECISION_WAIT_MS}. */
+    readonly sent?: boolean;
+  };
 
 const DONE: Outcome = Object.freeze({ done: true });
+
+/** What this node's own requests leave to do for a graph that lists some of its agents. */
+type OwnRequests =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'pending' | 'approved'; readonly agentAddress: string }
+  /** Another request needs the user. */
+  | { readonly kind: 'closed'; readonly notice: string };
+
+const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 export class ListedMemberJoiner {
   readonly #deps: ListedMemberJoinDeps;
@@ -101,7 +139,7 @@ export class ListedMemberJoiner {
     const previous = this.#entries.get(contextGraphId);
     if (previous?.busy === true || previous?.attempt === 0) return;
     clearTimeout(previous?.timer);
-    this.#schedule(contextGraphId, 0, false, LISTED_MEMBER_JOIN_START_DELAY_MS);
+    this.#schedule(contextGraphId, 0, previous?.told ?? false, LISTED_MEMBER_JOIN_START_DELAY_MS);
   }
 
   #schedule(contextGraphId: string, attempt: number, told: boolean, delayMs: number): void {
@@ -123,11 +161,7 @@ export class ListedMemberJoiner {
       if (entry === undefined) continue;
       this.#running += 1;
       void this.#attempt(contextGraphId, entry.attempt)
-        .catch((error: unknown): Outcome => ({
-          done: false,
-          listed: false,
-          reason: error instanceof Error ? error.message : String(error),
-        }))
+        .catch((error: unknown): Outcome => ({ done: false, tell: false, reason: reasonOf(error) }))
         .then((outcome) => this.#settle(contextGraphId, entry, outcome))
         .finally(() => {
           this.#running -= 1;
@@ -143,13 +177,16 @@ export class ListedMemberJoiner {
       return;
     }
     const delays = LISTED_MEMBER_JOIN_RETRY_DELAYS_MS;
-    const delayMs = delays[Math.min(entry.attempt, delays.length - 1)] ?? 0;
+    const delayMs = Math.max(
+      delays[entry.attempt] ?? (outcome.slow === true ? LISTED_MEMBER_JOIN_SLOW_DELAY_MS : delays[delays.length - 1]!),
+      outcome.sent === true ? LISTED_MEMBER_JOIN_DECISION_WAIT_MS : 0,
+    );
     const message = `Context graph "${contextGraphId}": its listed member has not joined yet, ${outcome.reason}. `
       + `Next attempt in ${Math.round(delayMs / 1000)} s`;
     // Once is enough: the attempts go on for as long as the subscription does.
-    if (outcome.listed && !entry.told) this.#deps.log.info(message);
+    if (outcome.tell && !entry.told) this.#deps.log.info(message);
     else this.#deps.log.debug(message);
-    this.#schedule(contextGraphId, entry.attempt + 1, entry.told || outcome.listed, delayMs);
+    this.#schedule(contextGraphId, entry.attempt + 1, entry.told || outcome.tell, delayMs);
   }
 
   async #attempt(contextGraphId: string, attempt: number): Promise<Outcome> {
@@ -161,9 +198,30 @@ export class ListedMemberJoiner {
       if (listing.notice !== undefined) deps.log.info(listing.notice);
       return DONE;
     }
-    if (listing.kind === 'not-yet') return { done: false, listed: false, reason: listing.reason };
+    if (listing.kind === 'not-yet') {
+      return { done: false, tell: false, reason: listing.reason, slow: listing.unlisted === true };
+    }
     if (await deps.hasConfirmedMetadata(contextGraphId, signal)) return DONE;
-    if (await this.#anyJoinRequest(contextGraphId, listing.agents)) return DONE;
+    try {
+      return await this.#joinListed(contextGraphId, attempt, listing.agents);
+    } catch (error: unknown) {
+      signal.throwIfAborted();
+      return { done: false, tell: true, reason: reasonOf(error) };
+    }
+  }
+
+  async #joinListed(contextGraphId: string, attempt: number, listed: readonly [string, ...string[]]): Promise<Outcome> {
+    const deps = this.#deps;
+    const signal = this.#signal;
+    const own = await this.#ownRequests(contextGraphId, listed);
+    if (own.kind === 'closed') {
+      deps.log.info(own.notice);
+      return DONE;
+    }
+    if (own.kind === 'approved') {
+      await deps.resumeApproval(contextGraphId, own.agentAddress);
+      return DONE;
+    }
 
     const asked = new Set<string>();
     for await (const peerId of deps.curatorPeerCandidates(contextGraphId, attempt, signal)) {
@@ -173,31 +231,66 @@ export class ListedMemberJoiner {
       if (!await deps.provesCuratorNode(peerId, contextGraphId, signal)) continue;
       // The search took a while: the user may have unsubscribed or joined by hand.
       if (!deps.isWaiting(contextGraphId)) return DONE;
-      if (await this.#anyJoinRequest(contextGraphId, listing.agents)) return DONE;
+      const now = await this.#ownRequests(contextGraphId, listed);
       signal.throwIfAborted();
-      const agentAddress = listing.agents[0];
+      if (now.kind !== own.kind) {
+        return { done: false, tell: false, sent: true, reason: 'its join request changed during the search' };
+      }
+      const agentAddress = now.kind === 'pending' ? now.agentAddress : listed[0];
       const joined = await deps.join(contextGraphId, agentAddress, peerId);
       if (!joined.accepted) {
-        return { done: false, listed: true, reason: `the curator's node did not take its request (${joined.reason})` };
+        // Unsubscribed just before it was sent.
+        if (!deps.isWaiting(contextGraphId)) return DONE;
+        return { done: false, tell: true, reason: `the curator's node did not take its request (${joined.reason})` };
       }
-      deps.log.info(
-        `Agent ${agentAddress} is on the member list of private context graph "${contextGraphId}"; `
-        + `sent its join request to the curator's node ${peerId.slice(-8)}`,
-      );
-      return DONE;
+      if (own.kind === 'none') {
+        deps.log.info(
+          `Agent ${agentAddress} is on the member list of private context graph "${contextGraphId}"; `
+          + `sent its join request to the curator's node ${peerId.slice(-8)}`,
+        );
+      }
+      return {
+        done: false,
+        // The first request is usually approved within seconds.
+        tell: own.kind === 'pending',
+        slow: true,
+        sent: true,
+        reason: 'the curator\'s node has its join request and has not approved it',
+      };
     }
     return {
       done: false,
-      listed: true,
-      reason: `no node of the curator answered (${asked.size} asked). If the curator's node runs an earlier version, `
-        + 'join with "dkg context-graph request-join" and that node\'s peer id',
+      tell: true,
+      reason: own.kind === 'pending'
+        ? `its join request waits for the curator, and no node of the curator answered (${asked.size} asked)`
+        : `no node of the curator answered (${asked.size} asked). If the curator's node runs an earlier version, or does `
+          + 'not hold the key of the wallet in the graph\'s id, join with "dkg context-graph request-join" and that node\'s peer id',
     };
   }
 
-  async #anyJoinRequest(contextGraphId: string, agents: readonly string[]): Promise<boolean> {
-    for (const agentAddress of agents) {
-      if (await this.#deps.hasJoinRequest(contextGraphId, agentAddress)) return true;
+  async #ownRequests(contextGraphId: string, listed: readonly string[]): Promise<OwnRequests> {
+    const requests = await this.#deps.joinRequests(contextGraphId);
+    const approved = requests.find(({ status }) => status === 'approved');
+    if (approved !== undefined) return { kind: 'approved', agentAddress: approved.agentAddress };
+    const onList = new Set(listed.map((address) => address.toLowerCase()));
+    const isListed = ({ agentAddress }: OwnJoinRequest) => onList.has(agentAddress.toLowerCase());
+    const byHand = 'use "dkg context-graph request-join" with the peer id of the curator\'s node';
+    const other = requests.find((request) => !isListed(request));
+    if (other !== undefined) {
+      return {
+        kind: 'closed',
+        notice: `Agent ${other.agentAddress} asked to join private context graph "${contextGraphId}", but its member list `
+          + `names agent ${listed[0]}. To join with that agent, ${byHand}`,
+      };
     }
-    return false;
+    const pending = requests.find(({ status }) => status === 'pending');
+    if (pending !== undefined) return { kind: 'pending', agentAddress: pending.agentAddress };
+    const rejected = requests[0];
+    if (rejected === undefined) return { kind: 'none' };
+    return {
+      kind: 'closed',
+      notice: `The curator of private context graph "${contextGraphId}" rejected the join request of agent `
+        + `${rejected.agentAddress}, which is on its member list. To ask again, ${byHand}`,
+    };
   }
 }

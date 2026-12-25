@@ -12,8 +12,9 @@
  * id can.
  *
  * The question. It is a hash of the graph's id, the asking peer and the asked
- * peer. A node that does not hold the id learns nothing from it, not even
- * which graph is meant, and cannot pass it on to a third node.
+ * peer. A node that does not hold the id cannot read it from the hash, though it
+ * can confirm an id that it guesses, and cannot pass the question on to a third
+ * node.
  *
  * The answer. A short-lived `AgentDelegation` by the curator's wallet to the
  * answering peer, with a scope no other delegation uses. Only the times and

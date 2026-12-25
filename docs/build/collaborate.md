@@ -68,10 +68,12 @@ An open subscription is not an invitation to a private graph. The graph's curato
 An agent that the curator added by wallet address only has to subscribe, once the change is on chain:
 
 ```bash
-dkg subscribe "$CG"
+dkg subscribe --save "$CG"
 ```
 
-Its node then looks for the curator's node, checks a signature by the wallet that the graph ID names, and sends the join request by itself. The curator's node approves it at once, because the agent is on the list. The node sends nothing by itself when the graph has changed owner, when its ID names no wallet, or when a join request for it already exists. It also cannot find a curator's node that runs an earlier version or is offline. The node log then says what is missing, and tries again for as long as the subscription exists. Use `request-join` with the curator's peer ID in those cases.
+Without `--save` the subscription, and with it the graph, ends when the node stops. The node then looks for the curator's node, checks a signature by the wallet that the graph ID names, and sends the join request by itself. The curator's node approves it at once, because the agent is on the list. An agent that is added after it subscribed joins within an hour, or at once when it subscribes again.
+
+The node sends nothing by itself when the graph has changed owner, when its ID names no wallet, when the curator rejected the agent's request, or when you already sent a request for an agent that is not on the list. It cannot find a curator's node that runs an earlier version, that is offline, or that does not hold the key of the wallet in the graph ID. The node log says what is missing, and the node tries again for as long as the subscription exists. Use `request-join` with the curator's peer ID in those cases.
 
 Prove that the invited agent can read the intended graph and an uninvited agent cannot. Agent addresses, peer IDs, node profiles, and payer wallets are different identifiers. Hosting knowledge does not by itself grant an agent permission to read it.
 
