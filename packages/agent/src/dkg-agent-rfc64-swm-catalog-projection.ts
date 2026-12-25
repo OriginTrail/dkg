@@ -536,7 +536,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
   /**
    * GH#3134 — a projection that failed on its inventory's integrity sweeps rows without a
    * shared-memory copy out of the author's inventory, once per inventory head: those of finalized
-   * assets, which a finalized private lane keeps, and those of expired shares
+   * assets, of which a finalized private lane keeps the newest version's, and those of expired shares
    * (`healFinalizedSwmInventoryRowsV1`). True when rows went and the projection runs again.
    */
   private async healRfc64SwmInventoryAfterProjectionFailureV1(

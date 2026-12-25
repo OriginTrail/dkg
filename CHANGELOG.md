@@ -522,6 +522,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   written any more, and no other node got what the author shared afterwards. A
   node that is stuck like this writes the list again once it runs this version,
   for a private context graph once the asset is shared again. (#NNNN)
+- In a private context graph, an update of a published asset no longer holds up
+  what its author shares afterwards. The author's signed list still named the
+  version before the update, of which the node has no copy any more, so the
+  list could not be written again. (#NNNN)
 - A share that expires no longer takes the shared copy away from an update of
   the same version, or from a Core that has confirmed it for a publish that is
   still under way. (#NNNN)
