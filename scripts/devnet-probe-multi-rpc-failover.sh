@@ -89,7 +89,8 @@ listens "$PROXY_PORT" || fail "the proxy did not start on port $PROXY_PORT"
 
 # A new node reads the chain for minutes on a network with many graphs. With the
 # shipped request budget that work takes all of the background share, and the
-# health check, which never waits for its turn, measures nothing meanwhile.
+# health check, which never waits for its turn, measures nothing meanwhile. What
+# the check answers then is tested in packages/cli/test/status-route-rpc.test.ts.
 ADDED=1
 DEVNET_RPC_BUDGET=local "$REPO_ROOT/scripts/devnet.sh" addnode "$NEW_NODE" edge > "$PROBE_LOG_DIR/multi-rpc-addnode.log" 2>&1 \
   || fail "addnode $NEW_NODE failed (see $PROBE_LOG_DIR/multi-rpc-addnode.log)"
