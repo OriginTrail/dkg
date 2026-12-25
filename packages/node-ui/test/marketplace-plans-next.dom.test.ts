@@ -358,6 +358,17 @@ describe('marketplace Plans › Funding', () => {
     }
   });
 
+  it('keeps the access this node gives, and the way to remove it, while a later read of the list fails', async () => {
+    editedNode('active', (method, url, body) => {
+      if (method === 'GET' && url === '/api/marketplace/accounts') Object.assign(body, { accountsPending: true, accountsError: 'upstream timeout' });
+    });
+    useSubpages.setState({ plans: 'funding' });
+    const c = await render(plans());
+    await waitUntil(() => byTestId(c, `mkt-grant-${EDGE_LAB}`) !== null, 'the access this node gives');
+    expect(byTestId(c, `mkt-grant-remove-${EDGE_LAB}`)).not.toBeNull();
+    expect(byTestId(c, 'mkt-grants-given')!.querySelector('[data-copy="treasury.accounts.failed"]')?.textContent).toContain('upstream timeout');
+  });
+
   it('says that no other node may pay once the node has read an empty list, not while it still reads', async () => {
     let reads = 0;
     editedNode('active', (method, url, body) => {
