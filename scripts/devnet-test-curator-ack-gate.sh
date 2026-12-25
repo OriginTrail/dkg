@@ -68,6 +68,15 @@ stop_node() { # robust: kill the pid-file supervisor AND any orphan on the API p
   rm -f "$pidf"; wait_down "$n"
 }
 start_node() { "$REPO_ROOT/scripts/devnet.sh" restart-node "$1" >/dev/null 2>&1 || true; wait_up "$1"; }
+curator_stopped=0
+# Also after a failure: the next test counts on a whole network.
+restore_curator() {
+  [ "$curator_stopped" = 1 ] || return 0
+  curator_stopped=0
+  start_node "$CURATOR_NODE"
+  ( . "$REPO_ROOT/scripts/devnet-lib.sh"; rejoin_node "$CURATOR_NODE" ) || fail "node$CURATOR_NODE is not back in the network"
+}
+trap restore_curator EXIT
 await_values() { local node="$1" subj="$2" want="$3" n="${4:-60}" got; for _ in $(seq 1 "$n"); do got="$(swm_values "$node" "$subj")"; [ "$got" = "$want" ] && { echo "$got"; return 0; }; sleep 1; done; echo "$got"; return 1; }
 
 [ -n "$(node_token "$CURATOR_NODE")" ] || fail "curator node token missing — start the devnet first"
@@ -98,14 +107,14 @@ log "promote (curator up) -> HTTP+delivery: $RES"
 GOTC="$(await_values "$CURATOR_NODE" "$KAROOT1" '["pv1"]' 30)" || fail "curator never received the promoted KA (got $GOTC)"
 log "curator received the promoted KA ✓"
 # D2. curator DOWN: create another WM draft, promote → must be REJECTED (503) and NOT in SWM
-stop_node "$CURATOR_NODE"; log "curator stopped"
+curator_stopped=1; stop_node "$CURATOR_NODE"; log "curator stopped"
 api_call "$MEMBER_NODE" POST /api/knowledge-assets "{\"contextGraphId\":\"$CG_ID\",\"name\":\"$KA2\",\"quads\":[{\"subject\":\"$KAROOT2\",\"predicate\":\"$PRED\",\"object\":\"\\\"pv2\\\"\",\"graph\":\"\"}]}" >/dev/null || fail "WM create (KA2) failed"
 RES="$(post_capture "$MEMBER_NODE" "/api/knowledge-assets/$KA2/swm/share" "{\"contextGraphId\":\"$CG_ID\",\"awaitCuratorAck\":true}")"
 log "promote (curator down) -> HTTP+delivery: $RES"
 [ "${RES%% *}" = "503" ] || fail "expected 503 promote with curator down, got: $RES (promote path NOT gated)"
 [ "$(swm_values "$MEMBER_NODE" "$KAROOT2")" = '[]' ] || fail "NO-PERSIST violated: promoted KA2 leaked into SWM (got $(swm_values "$MEMBER_NODE" "$KAROOT2"))"
 log "promote aborted, KA2 NOT in SWM (WM intact) ✓"
-start_node "$CURATOR_NODE"; sleep 3
+restore_curator
 
 echo ""
 log "GATE PASS - strict curator-ack on named KA share:"
