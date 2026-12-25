@@ -265,20 +265,21 @@ describe('graph-scoped KA private access & metadata convergence', () => {
       [quad('urn:private:one', 'urn:predicate:secret', '"v1-secret"')],
     );
     // What sync leaves out of a peer's metadata; this node has no trusted rows of its own to add.
-    for (const name of GRAPH_KNOWLEDGE_ASSET_LOCAL_CONTROL_PREDICATES) {
+    for (const name of [...GRAPH_KNOWLEDGE_ASSET_LOCAL_CONTROL_PREDICATES, 'http://www.w3.org/ns/prov#wasAttributedTo']) {
       await store.deleteByPattern({ graph: META_GRAPH, subject: UAL, predicate: name });
     }
 
     await publishVersion(publisher, 2, [quad('urn:public:one', 'urn:predicate:value', '"v2"')], privateQuads, kaId);
 
-    const rows = await store.query(`SELECT ?version ?policy ?peer WHERE { GRAPH <${META_GRAPH}> {
+    const rows = await store.query(`SELECT ?version ?policy ?peer ?author WHERE { GRAPH <${META_GRAPH}> {
       <${UAL}> <http://dkg.io/ontology/assertionVersion> ?version ;
         <http://dkg.io/ontology/accessPolicy> ?policy ;
-        <http://dkg.io/ontology/publisherPeerId> ?peer .
+        <http://dkg.io/ontology/publisherPeerId> ?peer ;
+        <http://www.w3.org/ns/prov#wasAttributedTo> ?author .
     } }`);
     if (rows.type !== 'bindings') throw new Error('expected bindings');
-    expect(rows.bindings.map((row) => [/\d+/.exec(row['version']!)![0], row['policy'], row['peer']]))
-      .toEqual([['2', `"${policy}"`, '"rootless-publisher"']]);
+    expect(rows.bindings.map((row) => [/\d+/.exec(row['version']!)![0], row['policy'], row['peer'], row['author']!.toLowerCase()]))
+      .toEqual([['2', `"${policy}"`, '"rootless-publisher"', `did:dkg:agent:${AUTHOR.toLowerCase()}`]]);
   });
 
   it('lets an explicit accessPolicy option override the stored policy on update', async () => {

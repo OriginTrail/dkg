@@ -4852,7 +4852,8 @@ export class DKGPublisher implements Publisher {
                 : undefined,
               timestamp: new Date(),
               subGraphName: inherited.subGraphName,
-              authorAddress: inherited.authorAddress,
+              // A copy taken over from a peer has no author row either; the UAL names the author too.
+              authorAddress: inherited.authorAddress ?? graphUpdate.scope.agentAddress,
               assertionVersion: graphUpdate.scope.assertionVersion,
               publicTripleCount: graphUpdate.publicTripleCount,
               privateTripleCount: graphUpdate.privateTripleCount,
