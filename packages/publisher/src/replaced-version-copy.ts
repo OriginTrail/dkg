@@ -139,6 +139,7 @@ async function confirmedCopy(
  * the other copy could not be confirmed any more. They go with the last copy that holds them, so every write leaves the
  * other copies whole. A KA in its first version has the same statements in its own graph. For an updated one its copy
  * is confirmed; one that can't be confirmed holds nothing back. What is still undecided after a number of them stays.
+ * Not covered: a KA whose own graph is missing or lacks the statement. Its copy can still lose that statement here.
  */
 async function heldByOtherCopies(
   store: TripleStore, copy: { ual: string; metaGraph: string; scopedMeta: string; scopedData: string }, statements: Quad[],
@@ -157,16 +158,24 @@ async function heldByOtherCopies(
       FILTER(?ual != <${ual}> && STR(?version) = "1")
     } }`);
     if (same.type === 'quads') for (const quad of same.quads) held.add(statementKey(quad));
-    const updated = await store.query(`SELECT DISTINCT ?s ?ual ?g ?root ?privateRoot WHERE {
-      VALUES ?s { ${values} } GRAPH ?g { ?s ?p ?o } ${otherKa}
+    const updatedKa = `VALUES ?s { ${values} } GRAPH ?g { ?s ?p ?o } ${otherKa} FILTER(?ual != <${ual}> && STR(?version) != "1")`;
+    const updated = await store.query(`SELECT DISTINCT ?s ?ual ?g ?root ?privateRoot WHERE { ${updatedKa}
       OPTIONAL { GRAPH <${metaGraph}> { ?ual <${DKG}privateMerkleRoot> ?privateRoot } }
-      FILTER(?ual != <${ual}> && STR(?version) != "1")
     } LIMIT ${OTHER_COPY_ROWS}`);
     if (updated.type !== 'bindings') throw new Error('unexpected answer to the query for other copies');
-    if (updated.bindings.length === OTHER_COPY_ROWS) return new Set(statements.map(statementKey));
+    if (updated.bindings.length === OTHER_COPY_ROWS) {
+      // Too many to go through: what this copy says about a subject that one of them has stays for them, the rest goes.
+      const shared = await store.query(`SELECT DISTINCT ?s WHERE { ${updatedKa} }`);
+      if (shared.type !== 'bindings') throw new Error('unexpected answer to the query for shared subjects');
+      const subjects = new Set(shared.bindings.map((row) => row['s']));
+      for (const quad of statements) if (subjects.has(quad.subject)) held.add(statementKey(quad));
+      continue;
+    }
     for (const row of updated.bindings) {
-      const other = others.get(row['ual']) ?? { row, subjects: new Set() };
-      others.set(row['ual'], { ...other, subjects: other.subjects.add(row['s']) });
+      // One entry per copy: a KA can have rows of more than one there.
+      const key = `${row['ual']} ${row['root']} ${row['privateRoot'] ?? ''}`;
+      const other = others.get(key) ?? { row, subjects: new Set() };
+      others.set(key, { ...other, subjects: other.subjects.add(row['s']) });
     }
   }
   let checked = 0;
