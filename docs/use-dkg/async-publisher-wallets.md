@@ -120,7 +120,7 @@ For a `chain_recheck_pending` job, the job-detail routes (`GET /api/publisher/jo
 | `deadline` | The pass's time budget ended before the lookup answered. |
 | `error` | The re-check threw: the lookup, the claim transaction or applying its answer. |
 
-A job that is still in `broadcast` or `included` after a restart carries the same `blocker` when recovery looked at its transaction and could not settle it. While the transaction only waits to be mined or confirmed, there is none.
+A job that is still in `broadcast` or `included` after a restart carries the same `blocker` when recovery looked at its transaction and could not settle it. It appears no earlier than 15 minutes after the transaction was sent, because the endpoints may not know a fresh transaction yet. While the transaction only waits to be mined or confirmed, there is none.
 
 It is observability only and changes nothing about when a job is re-checked or what is done with the answer. It lives in the running daemon's memory, so there is none before the first re-check and after a restart; a paused dispatcher (`DKG_PUBLISHER_START_PAUSED`), a pass that did not reach the job (each pass asks at most 25 jobs within 15 seconds) and the idle 60-second cadence all leave an older one in place, so read `at` against the clock. The `503 LIFT_JOB_PENDING_CHAIN_PROOF` body carries the same `blocker` without `lastCheck`.
 

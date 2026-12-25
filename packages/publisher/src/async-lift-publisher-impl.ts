@@ -2186,6 +2186,9 @@ export class TripleStoreAsyncLiftPublisher
     // Same actionability rule the scheduling outlook answers with: executor-owned jobs are
     // skipped up front rather than each burning a transition-lock turn to be skipped deeper in.
     const txBearing = inventory.filter((job) => this.isReconciliationActionable(job));
+    // A job can also be cleared or settled by hand through another instance over the same store.
+    const waiting = new Set(txBearing.map((job) => job.jobId));
+    for (const jobId of this.interruptedChecks.keys()) if (!waiting.has(jobId)) this.interruptedChecks.delete(jobId);
     // The pass deadline below may truncate this walk, and `list()` order is stable — without
     // rotation a head job behind a slow resolver would be re-asked every pass while the tail
     // starved. Rotating the start bounds every job's wait to at most `txBearing.length` passes.
@@ -2517,8 +2520,12 @@ export class TripleStoreAsyncLiftPublisher
   lastChainProofCheck(job: PersistedLiftJob): AsyncLiftLastChainCheck | undefined {
     if (!isFailedJob(job)) {
       // A job still in flight whose own process ended: what recovery found, unless that is only a wait
-      // for the transaction to be mined or confirmed.
-      const waiting = job.status === 'broadcast' || job.status === 'included' ? this.interruptedChecks.get(job.jobId) : undefined;
+      // for the transaction to be mined or confirmed. No endpoint may know a fresh transaction yet, so
+      // there is nothing to explain before the time after which a late publish counts as unsettled.
+      if (job.status !== 'broadcast' && job.status !== 'included') return undefined;
+      const sentAt = job.timestamps.broadcastAt ?? job.timestamps.updatedAt;
+      if (this.now() - sentAt < TripleStoreAsyncLiftPublisher.DEFAULT_RECOVERY_LOOKUP_TIMEOUT_MS) return undefined;
+      const waiting = this.interruptedChecks.get(job.jobId);
       return waiting?.txHash === job.broadcast?.txHash ? waiting?.check : undefined;
     }
     const lookup = this.chainProofLookupFor(job);
@@ -2916,6 +2923,7 @@ export class TripleStoreAsyncLiftPublisher
       ? asyncAdmissionUsage.beginLiftWalletWrite(canonical.claim.walletId, this.now()) : undefined;
     try { await this.persistJobRecord(canonical); } finally { finish?.(); }
     const { status, jobId } = canonical;
+    if (status !== 'broadcast' && status !== 'included') this.interruptedChecks.delete(jobId);
     if (canonical.inclusion) this.walletFunding.recordPayment(canonical.timestamps.broadcastAt, canonical.broadcast?.walletId);
     if (status === 'accepted') completionTrace.acceptedPrimaryCommitted(jobId);
     if (status === 'finalized') {
@@ -3058,6 +3066,7 @@ export class TripleStoreAsyncLiftPublisher
   private async deleteJob(jobId: string): Promise<void> {
     await deleteByPatternWithoutCount(this.store, { subject: jobSubject(jobId), graph: this.graphUri }, controlStoreOptions('publisher', 'publisher.asyncLift.deleteJob'));
     await deleteByPatternWithoutCount(this.store, { subject: requestSubject(jobId), graph: this.graphUri }, controlStoreOptions('publisher', 'publisher.asyncLift.deleteJobRequest'));
+    this.interruptedChecks.delete(jobId);
   }
 
   // Scheduling-only — the claim attempt re-checks every guard — and it must never throw into
