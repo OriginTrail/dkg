@@ -14,7 +14,7 @@ import {
 
 const GRAPH = '0x1111111111111111111111111111111111111111/notes';
 const AGENT = '0x2222222222222222222222222222222222222222';
-const OTHER_AGENT = '0x3333333333333333333333333333333333333333';
+const OTHER_AGENT = '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd';
 const CURATOR_NODE = '12D3KooWCuratorNode';
 
 function setup(overrides: Partial<ListedMemberJoinDeps> = {}) {

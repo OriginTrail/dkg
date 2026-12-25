@@ -388,6 +388,7 @@ describe('what the user chose, across a join the node does by itself', () => {
 
     const after = await startNode('Member', chain, { wallet: before.wallet, dataDir: before.dataDir, subscriptions });
     expect(after.agent.subscribedContextGraphs.get(contextGraphId)?.subscribed).not.toBe(true);
+    expect(await joinState(after.agent, contextGraphId, after.address)).toMatchObject({ status: 'approved', automatic: true });
     await connect(after.agent, curator.agent);
     const forwarded = vi.spyOn(after.agent, 'forwardJoinRequest');
     after.agent.subscribeToContextGraph(contextGraphId, onDemand);
@@ -421,7 +422,8 @@ describe('what the user chose, across a join the node does by itself', () => {
   it.each(['before', 'while'])('does not subscribe the graph again when the user left it %s the approval was applied', async (when) => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
-    const member = await startNode('Member', chain);
+    const subscriptions = new Map<string, ContextGraphSubscriptionRecord>();
+    const member = await startNode('Member', chain, { subscriptions });
     await connect(member.agent, curator.agent);
     const { contextGraphId, onChainId } = await privateGraph(
       curator.agent, curator.address, { allowedAgents: [member.address] },
@@ -443,6 +445,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     await ended(looked);
     await sleep(1_000);
     expect(member.agent.subscribedContextGraphs.get(contextGraphId)?.subscribed).not.toBe(true);
+    expect(subscriptions.get(contextGraphId)?.subscribed, 'nor after a restart').not.toBe(true);
     expect(await joinState(member.agent, contextGraphId, member.address)).toMatchObject({ status: 'pending' });
 
     left.mockRestore();
@@ -506,7 +509,9 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const { contextGraphId, onChainId } = await privateGraph(
       curator.agent, curator.address, { allowedAgents: [member.address] },
     );
-    vi.spyOn(member.agent.discovery, 'findCurrentAgentPeerIds').mockResolvedValue([curator.agent.peerId]);
+    // An Edge has no directory of its own: the curator is in it only after the fetch.
+    vi.spyOn(member.agent.discovery, 'findCurrentAgentPeerIds')
+      .mockResolvedValueOnce([]).mockResolvedValue([curator.agent.peerId]);
     const resolver = Reflect.get(member.agent, 'peerResolver') as { connect(...args: unknown[]): Promise<unknown> };
     const dial = vi.spyOn(resolver, 'connect').mockImplementationOnce(async (_peerId, options) => {
       // Finding the address alone takes longer than a proof question may.
@@ -518,6 +523,14 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await eventually(() => joinState(member.agent, contextGraphId, member.address), isApproved))
       .toMatchObject({ status: 'approved', curatorPeerId: curator.agent.peerId });
     expect(dial.mock.calls[0]?.[0]).toBe(curator.agent.peerId);
+
+    // A failed dial only means that this peer is not asked; the end of the node ends the search.
+    const stop = new AbortController();
+    const again = () => member.agent.dialCuratorCandidate(curator.agent.peerId, stop.signal);
+    dial.mockRejectedValue(new Error('no route'));
+    expect(await again()).toBe(false);
+    stop.abort();
+    await expect(again()).rejects.toThrow();
   }, 60_000);
 
   it('asks connected peers first, dials a few of the others per attempt, and reaches all of them in turn', async () => {

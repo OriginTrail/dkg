@@ -25,6 +25,9 @@ import type { ContextGraphSyncMode } from './dkg-agent-types.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { nudgeJoinApprovalMetadataRecovery } from './join-approval-metadata-refetch.js';
 import { ListedMemberJoiner, type ListedMemberResolution } from './listed-member-join.js';
+import {
+  requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_STATUS, type RequesterJoinRequestState,
+} from './requester-join-state-record.js';
 
 /**
  * Peers of the curator's wallet read from the `agents` directory. Anyone can
@@ -40,6 +43,8 @@ const DIAL_TIMEOUT_MS = 25_000;
 const PROOF_ASK_TIMEOUT_MS = 10_000;
 /** How long an attempt waits for a directory fetch; the fetch itself goes on. */
 const DIRECTORY_WAIT_MS = 30_000;
+/** Agents whose join requests one query reads. */
+const LOCAL_JOIN_REQUEST_READ_BATCH = 200;
 /** Questions answered per minute, for one peer and in all: each costs a signature. */
 const PROOF_ANSWERS_PER_PEER_PER_MINUTE = 30;
 const PROOF_ANSWERS_PER_MINUTE = 600;
@@ -140,6 +145,35 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
   awaitsSubscribedMetadata(this: DKGAgent, contextGraphId: string): boolean {
     const row = this.subscribedContextGraphs.get(contextGraphId);
     return row?.subscribed === true && (row.metaSynced !== true || row.pendingMeta === true);
+  }
+
+  /** This node's join requests for the graph, one at most for each local agent, in any state. */
+  async readLocalJoinRequests(
+    this: DKGAgent,
+    contextGraphId: string,
+  ): Promise<Array<{ agentAddress: string; state: RequesterJoinRequestState }>> {
+    const bySubject = new Map([...this.localAgents.keys()].map((agentAddress) => (
+      [requesterJoinStateSubject(contextGraphId, agentAddress), agentAddress]
+    )));
+    const subjects = [...bySubject.keys()];
+    const requests: Array<{ agentAddress: string; state: RequesterJoinRequestState }> = [];
+    for (let start = 0; start < subjects.length; start += LOCAL_JOIN_REQUEST_READ_BATCH) {
+      const batch = subjects.slice(start, start + LOCAL_JOIN_REQUEST_READ_BATCH);
+      const result = await this.store.query(
+        `SELECT ?request WHERE {
+          VALUES ?request { ${batch.map((subject) => `<${subject}>`).join(' ')} }
+          GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> { ?request <${REQUESTER_JOIN_STATE_STATUS}> ?status . }
+        }`,
+      );
+      if (result.type !== 'bindings') continue;
+      for (const row of result.bindings) {
+        const agentAddress = bySubject.get(row['request'] ?? '');
+        if (agentAddress === undefined) continue;
+        const state = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
+        if (state !== null) requests.push({ agentAddress, state });
+      }
+    }
+    return requests;
   }
 
   /** The key `localAgents` holds this wallet under, or undefined when it is not a local agent. */

@@ -260,6 +260,13 @@ import {
   requesterHasDirectLoopbackConnection,
   selectCuratorJoinDialAddress,
 } from './curator-dial-address.js';
+import {
+  requesterJoinStateKey, requesterJoinStateRows, requesterJoinStateSubject,
+  REQUESTER_JOIN_STATE_AUTOMATIC, REQUESTER_JOIN_STATE_CURATOR, REQUESTER_JOIN_STATE_CURATOR_AGENT,
+  REQUESTER_JOIN_STATE_CURATOR_ERA, REQUESTER_JOIN_STATE_GENERATION, REQUESTER_JOIN_STATE_GRAPH,
+  REQUESTER_JOIN_STATE_STATUS, type RequesterJoinRequestState, type RequesterJoinRequestStatus,
+} from './requester-join-state-record.js';
+export type { RequesterJoinRequestState, RequesterJoinRequestStatus } from './requester-join-state-record.js';
 import { recoverCuratorConnectionBeforeQueueing } from './curator-peer-connection.js';
 import { buildCclPolicyQuads, buildPolicyApprovalQuads, buildPolicyRevocationQuads, hashCclPolicy, type CclPolicyRecord, type PolicyApprovalBinding } from './ccl-policy.js';
 import { CclEvaluator, parseCclPolicy, validateCclPolicy, type CclEvaluationResult, type CclFactTuple } from './ccl-evaluator.js';
@@ -430,42 +437,8 @@ function joinAdmissionRepairKey(
   return `${contextGraphId}::${contextGraphJoinRequestDigest(delegation)}`;
 }
 
-export type RequesterJoinRequestStatus = 'pending' | 'approved' | 'rejected';
-
-export interface RequesterJoinRequestState {
-  requestGeneration: string;
-  status: RequesterJoinRequestStatus;
-  /** Invite-supplied curator authorised to decide this exact generation. */
-  curatorPeerId?: string;
-  /** Curator address authenticated by the approval sender for this generation. */
-  curatorAgentAddress?: string;
-  /** Ownership generation paired with curatorAgentAddress. */
-  curatorAuthorityEra?: string;
-  /**
-   * The node sent this request by itself, for a subscription (#2862). Its
-   * approval must not go beyond that subscription. Absent on a request the
-   * user made.
-   */
-  automatic?: true;
-}
-
-// Requester-side decisions must never live in a context graph's `_meta`
-// graph: durable-meta sync deliberately serves curator-owned join-request
-// subjects. This graph uses a non-CG namespace and is therefore local runtime
-// state, outside every durable/SWM/catalog sync plan.
-const REQUESTER_JOIN_STATE_GRAPH = 'urn:dkg:local:requester-join-state';
-const REQUESTER_JOIN_STATE_STATUS = 'urn:dkg:local:requester-join-state:status';
-const REQUESTER_JOIN_STATE_GENERATION = 'urn:dkg:local:requester-join-state:generation';
-const REQUESTER_JOIN_STATE_CURATOR = 'urn:dkg:local:requester-join-state:curator-peer-id';
-const REQUESTER_JOIN_STATE_CURATOR_AGENT =
-  'urn:dkg:local:requester-join-state:curator-agent-address';
-const REQUESTER_JOIN_STATE_CURATOR_ERA =
-  'urn:dkg:local:requester-join-state:curator-authority-era';
-const REQUESTER_JOIN_STATE_AUTOMATIC = 'urn:dkg:local:requester-join-state:automatic';
 const JOIN_REQUEST_GENERATION_PREDICATE = 'https://dkg.network/ontology#requestGeneration';
 const JOIN_REQUEST_GENERATION_RE = /^0x[0-9a-f]{64}$/i;
-/** Agents whose join requests one query reads. */
-const LOCAL_JOIN_REQUEST_READ_BATCH = 200;
 const JOIN_ENCRYPTION_KEY_CACHE_GRAPH = 'urn:dkg:local:join-encryption-key-cache';
 const JOIN_ENCRYPTION_KEY_CACHE_ISSUED_AT =
   'urn:dkg:local:join-encryption-key-cache:issued-at-ms';
@@ -490,34 +463,6 @@ function sameStringSet(left: ReadonlySet<string>, right: ReadonlySet<string>): b
     if (!right.has(value)) return false;
   }
   return true;
-}
-
-function requesterJoinStateKey(contextGraphId: string, agentAddress: string): string {
-  return `${contextGraphId}\u0000${agentAddress.toLowerCase()}`;
-}
-
-function requesterJoinStateSubject(contextGraphId: string, agentAddress: string): string {
-  const digest = createHash('sha256')
-    .update(requesterJoinStateKey(contextGraphId, agentAddress))
-    .digest('hex');
-  return `urn:dkg:local:requester-join-state:${digest}`;
-}
-
-/** The stored rows of a state: predicate and literal, for its subject. */
-function requesterJoinStateRows(state: RequesterJoinRequestState): Array<readonly [predicate: string, object: string]> {
-  const { curatorPeerId, curatorAgentAddress, curatorAuthorityEra } = state;
-  return [
-    [REQUESTER_JOIN_STATE_STATUS, `"${state.status}"`],
-    [REQUESTER_JOIN_STATE_GENERATION, `"${state.requestGeneration}"`],
-    ...(curatorPeerId
-      ? [[REQUESTER_JOIN_STATE_CURATOR, `"${escapeSparqlLiteral(curatorPeerId)}"`] as const]
-      : []),
-    ...(curatorAgentAddress && curatorAuthorityEra ? [
-      [REQUESTER_JOIN_STATE_CURATOR_AGENT, `"${curatorAgentAddress}"`] as const,
-      [REQUESTER_JOIN_STATE_CURATOR_ERA, `"${curatorAuthorityEra}"`] as const,
-    ] : []),
-    ...(state.automatic === true ? [[REQUESTER_JOIN_STATE_AUTOMATIC, '"true"'] as const] : []),
-  ];
 }
 
 function isJoinRequestGeneration(value: unknown): value is string {
@@ -1306,35 +1251,6 @@ export class JoinRequestMethods extends DKGAgentBase {
     };
     this.requesterJoinStateCache().set(key, state);
     return state;
-  }
-
-  /** This node's join requests for the graph, one at most for each local agent, in any state. */
-  async readLocalJoinRequests(
-    this: DKGAgent,
-    contextGraphId: string,
-  ): Promise<Array<{ agentAddress: string; state: RequesterJoinRequestState }>> {
-    const bySubject = new Map([...this.localAgents.keys()].map((agentAddress) => (
-      [requesterJoinStateSubject(contextGraphId, agentAddress), agentAddress]
-    )));
-    const subjects = [...bySubject.keys()];
-    const requests: Array<{ agentAddress: string; state: RequesterJoinRequestState }> = [];
-    for (let start = 0; start < subjects.length; start += LOCAL_JOIN_REQUEST_READ_BATCH) {
-      const batch = subjects.slice(start, start + LOCAL_JOIN_REQUEST_READ_BATCH);
-      const result = await this.store.query(
-        `SELECT ?request WHERE {
-          VALUES ?request { ${batch.map((subject) => `<${subject}>`).join(' ')} }
-          GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> { ?request <${REQUESTER_JOIN_STATE_STATUS}> ?status . }
-        }`,
-      );
-      if (result.type !== 'bindings') continue;
-      for (const row of result.bindings) {
-        const agentAddress = bySubject.get(row['request'] ?? '');
-        if (agentAddress === undefined) continue;
-        const state = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
-        if (state !== null) requests.push({ agentAddress, state });
-      }
-    }
-    return requests;
   }
 
   async writeRequesterJoinRequestState(
