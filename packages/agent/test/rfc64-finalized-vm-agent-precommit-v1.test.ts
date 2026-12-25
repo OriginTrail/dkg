@@ -548,6 +548,51 @@ describe('RFC-64 finalized VM agent precommit', () => {
     expect(materialize).not.toHaveBeenCalled();
   });
 
+  it('refuses the heads of a graph for ten minutes after its chain read failed late, and only then', async () => {
+    const start = performance.now();
+    let clockAhead = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => start + clockAhead);
+    let readTakesMs = 1_000;
+    const chain = createFinalizedVmLoopbackRpcV1(finalizedChainFixture());
+    // The endpoint passes the first check of a read and fails its first real call, after `readTakesMs`.
+    const server = await rpcHarness.start((call, response) => {
+      const to = (call.params[0] as { to?: string } | undefined)?.to;
+      if (call.method === 'eth_call' && to !== ethers.ZeroAddress) {
+        clockAhead += readTakesMs;
+        response.writeHead(503);
+        response.end();
+        return;
+      }
+      sendJsonRpcResult(response, call, chain.respond(call.method, call.params));
+    });
+    const getOnChainContextGraphId = vi.fn(async () => RFC64_VM_ON_CHAIN_CONTEXT_GRAPH_ID);
+    const handler = createRfc64FinalizedVmAgentPrecommitV1({
+      ...baseOptions(),
+      acceptedPolicySnapshotForCatalogScope: () => privateFinalizedSnapshot(),
+      getOnChainContextGraphId,
+      rpcEndpoints: [server.url],
+    });
+    const head = plan();
+    const { signal } = new AbortController();
+    try {
+      await expect(handler(head, signal)).rejects.toMatchObject({ code: 'rpc-unavailable' });
+      await expect(handler.admit!(head, signal)).resolves.toBeUndefined(); // It failed soon: try again.
+
+      readTakesMs = 20_000;
+      await expect(handler(head, signal)).rejects.toThrow();
+      getOnChainContextGraphId.mockClear();
+      const calls = server.calls.length;
+      await expect(handler.admit!(head, signal)).rejects.toMatchObject({ code: 'finalized-vm-chain-read-paused' });
+      expect(getOnChainContextGraphId).not.toHaveBeenCalled();
+      expect(server.calls).toHaveLength(calls);
+
+      clockAhead += 600_000;
+      await expect(handler.admit!(head, signal)).resolves.toBeUndefined();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it('refuses to admit a private named lane, a missing RPC endpoint, or a policy the chain has not finalized', async () => {
     const getOnChainContextGraphId = vi.fn(async () => RFC64_VM_ON_CHAIN_CONTEXT_GRAPH_ID);
     const signal = new AbortController().signal;

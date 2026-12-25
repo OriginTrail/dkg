@@ -1,5 +1,3 @@
-import { setTimeout as wait } from 'node:timers/promises';
-
 import type {
   ChainIdV1,
   Digest32V1,
@@ -87,6 +85,12 @@ export interface StrictFinalizedSnapshotTransportV1 {
  * the same endpoint after these pauses. Any other failure ends the snapshot.
  */
 const SNAPSHOT_RATE_LIMIT_PAUSES_MS_V1 = Object.freeze([250, 500, 1_000, 2_000]);
+/**
+ * How long a snapshot may take in all once a request was refused for that
+ * reason. The caller holds up the shares of a graph, and other graphs give up
+ * their turn after 30 seconds, so it ends before that.
+ */
+const SNAPSHOT_RATE_LIMITED_DEADLINE_MS_V1 = 25_000;
 
 const SNAPSHOT_PREFLIGHT_PROBE_ADDRESS_V1 =
   '0x0000000000000000000000000000000000000000' as EvmAddressV1;
@@ -112,20 +116,24 @@ export function createStrictFinalizedSnapshotTransportV1(
   const run: StrictFinalizedSnapshotTransportV1 = async <T>(
     request: StrictCurrentFinalizedEvmSnapshotRequestV1,
     consume: (session: StrictFinalizedSnapshotTransportSessionV1) => Promise<T>,
-  ): Promise<T> => runEndpoint({
-    chainId: request.chainId,
-    signal: request.signal,
-    attempt: (endpoint, _attempt, deadline) =>
-      preflightSnapshotEndpoint(config, endpoint, deadline.signal),
-    accept: (endpoint, preflight, totalDeadline) => executePinnedSnapshotScope(
-      config,
-      endpoint,
-      preflight,
-      request,
-      consume,
-      totalDeadline,
-    ),
-  });
+  ): Promise<T> => {
+    const rateLimitedEndsAt = performance.now() + SNAPSHOT_RATE_LIMITED_DEADLINE_MS_V1;
+    return runEndpoint({
+      chainId: request.chainId,
+      signal: request.signal,
+      attempt: (endpoint, _attempt, deadline) =>
+        preflightSnapshotEndpoint(config, endpoint, deadline.signal),
+      accept: (endpoint, preflight, totalDeadline) => executePinnedSnapshotScope(
+        config,
+        endpoint,
+        preflight,
+        request,
+        consume,
+        totalDeadline,
+        rateLimitedEndsAt,
+      ),
+    });
+  };
   return Object.freeze(run);
 }
 
@@ -243,12 +251,14 @@ async function executePinnedSnapshotScope<T>(
   request: StrictCurrentFinalizedEvmSnapshotRequestV1,
   consume: (session: StrictFinalizedSnapshotTransportSessionV1) => Promise<T>,
   totalDeadline: DeadlineScopeV1,
+  rateLimitedEndsAt: number,
 ): Promise<T> {
   const rpc = createPinnedSnapshotRpcClient(
     endpoint,
     preflight.lastRequestId,
     request,
     totalDeadline,
+    rateLimitedEndsAt,
   );
   const deployedTargets = new Set<EvmAddressV1>();
   const { anchorPolicy } = preflight;
@@ -293,8 +303,19 @@ function createPinnedSnapshotRpcClient(
   lastRequestId: number,
   request: StrictCurrentFinalizedEvmSnapshotRequestV1,
   totalDeadline: DeadlineScopeV1,
+  rateLimitedEndsAt: number,
 ): SnapshotRpcV1 {
   let requestId = lastRequestId;
+  let rateLimited = false;
+  const timeLeftMs = (): number => rateLimited
+    ? Math.max(0, rateLimitedEndsAt - performance.now())
+    : Number.POSITIVE_INFINITY;
+  const assertTimeLeft = (): void => {
+    if (request.signal.aborted || timeLeftMs() > 0) return;
+    throw timedOut(
+      `Current-finalized snapshot on a rate-limited endpoint exceeded ${SNAPSHOT_RATE_LIMITED_DEADLINE_MS_V1}ms`,
+    );
+  };
   const send = async (method: string, params: readonly unknown[]): Promise<unknown> => {
     if (request.signal.aborted) {
       throw cancelled('Current-finalized snapshot was cancelled');
@@ -304,9 +325,10 @@ function createPinnedSnapshotRpcClient(
         `Current-finalized snapshot deadline exceeded ${CURRENT_FINALIZED_EVM_SNAPSHOT_TOTAL_DEADLINE_MS_V1}ms`,
       );
     }
+    assertTimeLeft();
     const rpcDeadline = createDeadlineScopeV1(
       totalDeadline.signal,
-      CURRENT_FINALIZED_EVM_READ_ATTEMPT_TIMEOUT_MS_V1,
+      Math.min(CURRENT_FINALIZED_EVM_READ_ATTEMPT_TIMEOUT_MS_V1, timeLeftMs()),
       `current-finalized snapshot JSON-RPC ${method}`,
     );
     requestId += 1;
@@ -322,6 +344,7 @@ function createPinnedSnapshotRpcClient(
       assertPinnedSnapshotRpcLifecycleV1(request, totalDeadline, rpcDeadline);
       return result;
     } catch (cause) {
+      assertTimeLeft();
       assertPinnedSnapshotRpcLifecycleV1(request, totalDeadline, rpcDeadline);
       if (cause instanceof CurrentFinalizedEvmCallErrorV1) throw cause;
       throw unavailable('Current-finalized snapshot JSON-RPC failed closed', cause);
@@ -335,12 +358,26 @@ function createPinnedSnapshotRpcClient(
         return await send(method, params);
       } catch (cause) {
         if (!isRateLimited(cause)) throw cause;
+        rateLimited = true;
       }
-      // Cut short by a cancelled request or the total deadline, which `send` then reports.
-      await wait(pauseMs, undefined, { signal: totalDeadline.signal }).catch(() => undefined);
+      // Cut short by a cancelled request or a deadline, which `send` then reports.
+      await pauseV1(Math.min(pauseMs, timeLeftMs()), totalDeadline.signal);
     }
     return send(method, params);
   };
+}
+
+function pauseV1(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const done = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+  });
 }
 
 function assertPinnedSnapshotRpcLifecycleV1(
