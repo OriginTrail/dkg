@@ -1363,6 +1363,11 @@ describe('DkgDaemonClient', () => {
       await expect(client.createKnowledgeAsset('cg-1', 'f', { alsoPublishVm: {} })).resolves.toBeDefined();
     });
 
+    it('registering a context graph takes the long class: it looks the name up and waits for a transaction', async () => {
+      slowDaemon(80, 200, { registered: 'cg-1', onChainId: '7' });
+      await expect(timed().registerContextGraph('cg-1')).resolves.toEqual({ registered: 'cg-1', onChainId: '7' });
+    });
+
     it('a create that neither shares nor publishes keeps the default class', async () => {
       slowDaemon(80);
       await expect(timed().createKnowledgeAsset('cg-1', 'f', { quads, alsoShareSwm: false }))
