@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { ASSERTION_SEAL_PREDICATES, TypedEventBus, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, generateEd25519Keypair } from '@origintrail-official/dkg-core';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, OxigraphStore, PrivateContentStore } from '@origintrail-official/dkg-storage';
+import { assertionScopedGraphUri } from '../src/assertion-scoped-graphs.js';
 import { DKGPublisher } from '../src/dkg-publisher.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 
@@ -64,6 +65,38 @@ describe('Working Memory lifecycle integrity', () => {
     await expect(publisher.assertionDiscard(CG, NAME, AGENT)).rejects.toMatchObject({
       code: 'KA_WM_LIFECYCLE_REQUIRED',
     });
+  });
+
+  it('says that there is nothing to discard under a name that was never used', async () => {
+    const { store, publisher } = await fixture();
+    const before = await store.countQuads();
+    await expect(publisher.assertionDiscard(CG, 'never-used', AGENT)).rejects.toMatchObject({
+      code: 'KA_NOT_FOUND', message: expect.stringContaining('"never-used" was not found'),
+    });
+    await expect(publisher.assertionWrite(CG, 'never-used', AGENT, [])).rejects.toMatchObject({ code: 'LEGACY_KA_READ_ONLY' });
+    expect(await store.countQuads()).toBe(before);
+    await publisher.assertionDiscard(CG, NAME, AGENT);
+  });
+
+  const older = contextGraphAssertionUri(CG, AGENT, 'older');
+  it.each([
+    ['contents', { subject: 'urn:test:entity', predicate: 'urn:p', object: '"kept"', graph: older }],
+    ['contents in a named graph', { subject: 'urn:test:entity', predicate: 'urn:p', object: '"kept"', graph: assertionScopedGraphUri(older, 'urn:named') }],
+    ['a record without a scope version', { subject: assertionLifecycleUri(CG, AGENT, 'older'), predicate: `${DKG}state`, object: '"created"', graph: contextGraphMetaUri(CG) }],
+    ['rows under its name', { subject: older, predicate: `${DKG}sourceFileHash`, object: '"keccak256:older"', graph: contextGraphMetaUri(CG) }],
+  ])('refuses to discard an asset of an older version that has only %s', async (_what, quad) => {
+    const { store, publisher } = await fixture();
+    await store.insert([quad]);
+    const before = await store.countQuads();
+    await expect(publisher.assertionDiscard(CG, 'older', AGENT)).rejects.toMatchObject({ code: 'LEGACY_KA_READ_ONLY' });
+    expect(await store.countQuads()).toBe(before);
+  });
+
+  it('refuses to discard an asset of an older version that has only private contents', async () => {
+    const { store, publisher } = await fixture();
+    await new PrivateContentStore(store, new GraphManager(store))
+      .storeKnowledgeAssetPrivateDraftTriples(CG, AGENT, 'older', [{ subject: 'urn:test:entity', predicate: 'urn:p', object: '"kept"', graph: '' }]);
+    await expect(publisher.assertionDiscard(CG, 'older', AGENT)).rejects.toMatchObject({ code: 'LEGACY_KA_READ_ONLY' });
   });
 
   // The file import records its source under the asset's name in `_meta`, whichever graph holds the draft.
