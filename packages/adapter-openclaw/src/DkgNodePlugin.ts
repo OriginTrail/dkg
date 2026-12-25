@@ -2772,11 +2772,11 @@ export class DkgNodePlugin {
         resolver: this.memorySessionResolver,
         logger: this.memoryResolverApi?.logger,
       });
-      const hits = await manager.search(query, { maxResults: limit, caller: 'tool', subGraphName: args.sub_graph_name as string | undefined });
+      const { hits, ...unread } = await manager.runSearch(query, { maxResults: limit, caller: 'tool', subGraphName: args.sub_graph_name as string | undefined });
       return this.json({
-        query,
-        count: hits.length,
+        query, count: hits.length,
         scope: session?.projectContextGraphId ?? null,
+        ...unread,
         hits: hits.map((h) => ({
           snippet: h.snippet,
           layer: h.layer,
