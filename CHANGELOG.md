@@ -373,6 +373,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
   (#NNNN)
 - `GET /api/messages?peer=` with a name the node doesn't know returns no
   messages. Before, it returned those of all peers. (#NNNN)
+- A chat message that arrives while a node is still starting is now kept.
+  Before, it showed up only in the log, and its sender counted it as
+  delivered. (#NNNN)
 - A starter ontology can be installed in a context graph again after it was
   shared. When the shared one can't be reopened, the dashboard says why.
   (#NNNN)
