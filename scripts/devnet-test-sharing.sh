@@ -4,13 +4,14 @@
 #
 # Covers:
 #   - Private project creation with curated access
-#   - Join request flow (deny → request → approve → auto-sync)
+#   - Join request flow (refuse → request → approve → auto-sync)
 #   - WM assertion isolation (data + metadata must NOT leak to peers)
 #   - SWM promotion and cross-node sync
 #   - Late joiner scenario (joins after data promoted)
 #   - Multi-participant WM isolation (each participant's WM is private)
 #   - Import-file WM isolation
 #   - Promote after import-file (wallet address vs peerId graph URI match)
+#   - Members approved one after the other receive each other's shares
 #   - Publish SWM → VM (on-chain), VM sync, VM visibility, clearAfter semantics
 #
 # Prerequisites: 5-node devnet running (./scripts/devnet.sh start 5)
@@ -81,24 +82,52 @@ trap 'rm -f "$SHARING_RETRY_LOG"' EXIT
 q() { echo "{\"subject\":\"$1\",\"predicate\":\"$2\",\"object\":\"$3\",\"graph\":\"\"}"; }
 ql() { echo "{\"subject\":\"$1\",\"predicate\":\"$2\",\"object\":\"\\\"$3\\\"\",\"graph\":\"\"}"; }
 
-poll_catchup() {
-  local port=$1 cgid=$2 max_wait=${3:-20}
-  for i in $(seq 1 "$max_wait"); do
-    local resp
-    resp=$(c "http://127.0.0.1:$port/api/sync/catchup-status?contextGraphId=$cgid" 2>/dev/null)
-    local st
-    st=$(json_get "$resp" status)
-    if [[ "$st" == "completed" || "$st" == "synced" || "$st" == "done" ]]; then
-      echo "completed"
-      return 0
-    elif [[ "$st" == "denied" ]]; then
-      echo "denied"
-      return 1
-    fi
+# Every curator in this suite is Node 1.
+# Write a draft into working memory: label, port, context graph, name, quads, their number.
+# A member's node may still be catching the graph up; its retryable answer is asked again.
+wm_draft() {
+  local label="$1" port="$2" cg="$3" name="$4" quads="$5" count="$6" i answer=""
+  for i in $(seq 1 12); do
+    c -X POST "http://127.0.0.1:$port/api/knowledge-assets" -d "{\"contextGraphId\":\"$cg\",\"name\":\"$name\"}" > /dev/null
+    answer=$(c -X POST "http://127.0.0.1:$port/api/knowledge-assets/$name/wm/write" -d "{\"contextGraphId\":\"$cg\",\"quads\":[$quads]}")
+    [[ "$(json_get "$answer" retryable)" == "true" ]] || break
+    sleep 5
+  done
+  [[ "$(json_get "$answer" written)" == "$count" ]] && ok "$label" || fail "$label: ${answer:0:200}"
+}
+
+# Share a draft into shared memory: label, port, context graph, name.
+swm_share() {
+  local answer count
+  answer=$(c -X POST "http://127.0.0.1:$2/api/knowledge-assets/$4/swm/share" -d "{\"contextGraphId\":\"$3\"}")
+  count=$(json_get "$answer" promotedCount)
+  [[ "$count" =~ ^[1-9][0-9]*$ ]] && ok "$1 ($count triples)" || fail "$1: ${answer:0:200}"
+}
+
+# Sign a join request on a node and send it to the curator: label, port, context graph.
+request_join() {
+  local signed body answer
+  signed=$(c -X POST "http://127.0.0.1:$2/api/context-graph/$3/sign-join" -d "{\"curatorPeerId\":\"$N1_PEER\"}")
+  # /request-join expects the signed delegation together with the curator's peer id.
+  body=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); d['curatorPeerId']='$N1_PEER'; print(json.dumps(d))" "$signed")
+  answer=$(c -X POST "http://127.0.0.1:$2/api/context-graph/$3/request-join" -d "$body")
+  [[ "$(json_get "$answer" ok)" == "true" ]] && ok "$1 submitted a join request" || fail "$1 join request: ${answer:0:200}"
+}
+
+# The curator sees exactly this agent's request and approves it: label, context graph, agent.
+approve_join() {
+  local requests="" pending="" answer i
+  for i in $(seq 1 60); do
+    requests=$(c "http://127.0.0.1:${N1_PORT}/api/context-graph/$2/join-requests")
+    pending=$(echo "$requests" | python3 -c '
+import sys,json
+print(sum(r.get("status")=="pending" and r.get("agentAddress","").lower()==sys.argv[1].lower() for r in json.load(sys.stdin).get("requests",[])))' "$3" 2>/dev/null)
+    [[ "$pending" == "1" ]] && break
     sleep 1
   done
-  echo "timeout"
-  return 1
+  [[ "$pending" == "1" ]] && ok "Node 1 sees the pending request of $1" || fail "Node 1 has no pending request of $1: ${requests:0:200}"
+  answer=$(c -X POST "http://127.0.0.1:${N1_PORT}/api/context-graph/$2/approve-join" -d "{\"agentAddress\":\"$3\"}")
+  [[ "$(json_get "$answer" ok)" == "true" ]] && ok "Node 1 approved $1" || fail "Approval of $1: ${answer:0:200}"
 }
 
 get_self_address() {
@@ -136,6 +165,12 @@ fi
 
 CG_ID="sharing-test-$(date +%s)"
 WM_GRAPHS_QUERY=$(sharing_wm_graphs_query "$CG_ID")
+NAME='<http://schema.org/name>'; THING="http://schema.org/Thing"
+# The title of the imported file doc-alpha, and one triple of the draft draft-beta.
+DOC_QUERY="SELECT ?s WHERE { ?s $NAME \"DKG Sharing Test Document\" }"
+BETA_QUERY="SELECT ?name WHERE { <urn:sharing:beta1> $NAME ?name }"
+SWM="{\"contextGraphId\":\"$CG_ID\",\"view\":\"shared-working-memory\"}"
+VM="{\"contextGraphId\":\"$CG_ID\",\"view\":\"verifiable-memory\"}"
 
 echo "============================================================"
 echo "DKG V10 Private Project Sharing & WM Isolation Test"
@@ -192,19 +227,12 @@ IMPORT1=$(curl -sS --max-time 30 --connect-timeout 5 \
 rm -f "$TMPMD"
 IMPORT1_URI=$(json_get "$IMPORT1" assertionUri)
 IMPORT1_CT=$(json_get "$IMPORT1" extraction.tripleCount)
-[[ "$IMPORT1_URI" != "__NONE__" ]] && ok "Imported doc-alpha ($IMPORT1_CT triples)" || fail "Import failed: ${IMPORT1:0:200}"
+[[ "$IMPORT1_URI" == did:dkg:* ]] && ok "Imported doc-alpha ($IMPORT1_CT triples)" || fail "Import failed: ${IMPORT1:0:200}"
 
 echo "--- 1c: Create a second WM assertion via API ---"
-c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets" \
-  -d "{\"contextGraphId\":\"$CG_ID\",\"name\":\"draft-beta\"}" > /dev/null
-c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets/draft-beta/wm/write" \
-  -d "{\"contextGraphId\":\"$CG_ID\",\"quads\":[
-    $(ql 'urn:sharing:beta1' 'http://schema.org/name' 'Beta Entity'),
-    $(q 'urn:sharing:beta1' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' 'http://schema.org/Thing'),
-    $(ql 'urn:sharing:beta2' 'http://schema.org/name' 'Beta Entity 2'),
-    $(q 'urn:sharing:beta2' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' 'http://schema.org/Thing')
-  ]}" > /dev/null
-ok "Created draft-beta assertion with 4 quads"
+wm_draft "Created draft-beta with 4 quads" "$N1_PORT" "$CG_ID" draft-beta "
+  $(ql 'urn:sharing:beta1' 'http://schema.org/name' 'Beta Entity'), $(q 'urn:sharing:beta1' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' "$THING"),
+  $(ql 'urn:sharing:beta2' 'http://schema.org/name' 'Beta Entity 2'), $(q 'urn:sharing:beta2' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' "$THING")" 4
 
 echo "--- 1d: Verify Node 1 has WM data locally ---"
 sleep 1
@@ -221,74 +249,31 @@ echo ""
 echo "=== SECTION 2: Join Request Flow (Node 2) ==="
 echo ""
 
-echo "--- 2a: Node 2 subscribes (should be denied — not on allowlist) ---"
-c -X POST "http://127.0.0.1:${N2_PORT}/api/context-graph/subscribe" \
-  -d "{\"contextGraphId\":\"$CG_ID\"}" > /dev/null
-sleep 5
-CATCHUP_ST=$(poll_catchup ${N2_PORT} "$CG_ID" 10)
-# The curator (Node 1) is up, so an unauthorized subscribe is expected to reach
-# an explicit `denied` terminal state. A bare `timeout` is ambiguous — it can
-# also mean a wedged/unresponsive node — so it is only accepted alongside a
-# positive no-leak proof: Node 2 must hold zero of the curator's private
-# assertion-data graphs (same invariant asserted post-approval in §3a). A
-# `completed` outcome means the sync actually served data and is the leak this
-# check exists to catch, so it must fail regardless.
-N2_PREJOIN_CT=$(sharing_storage_observe "${N2_PORT}" "$WM_GRAPHS_QUERY" g rows) || devnet_observation_abort
-case "$CATCHUP_ST" in
-  denied)
-    [[ "$N2_PREJOIN_CT" == "0" ]] \
-      && ok "Node 2 initial sync explicitly denied, no assertion data leaked" \
-      || fail "Node 2 sync denied but leaked $N2_PREJOIN_CT assertion graph(s) before approval"
-    ;;
-  timeout)
-    # No terminal denial within the window (unreachable/slow). Safe only if no
-    # private data reached Node 2; a genuinely wedged node is caught by §2b,
-    # which requires the signed-join sync to then succeed.
-    [[ "$N2_PREJOIN_CT" == "0" ]] \
-      && ok "Node 2 initial sync blocked (timeout), no assertion data leaked" \
-      || fail "Node 2 sync timed out but leaked $N2_PREJOIN_CT assertion graph(s) — not a clean block"
-    ;;
-  *)
-    fail "Node 2 initial sync should be blocked (got status=$CATCHUP_ST, leaked assertion graphs=$N2_PREJOIN_CT)"
-    ;;
-esac
+echo "--- 2a: Node 2 asks to subscribe without an invitation ---"
+sharing_subscribe_refused "Node 2" "$N1_PORT" "$N2_PORT" "$CG_ID" unregistered urn:sharing:
 
-echo "--- 2b: Node 2 sends signed join request ---"
-SIGN=$(c -X POST "http://127.0.0.1:${N2_PORT}/api/context-graph/$CG_ID/sign-join" -d "{\"curatorPeerId\":\"$N1_PEER\"}")
-# /request-join expects the signed delegation + curatorPeerId — splice the curator peer-id
-# into the response body before forwarding so the receiver can authenticate the decision.
-SUBMIT_BODY=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); d['curatorPeerId']='$N1_PEER'; print(json.dumps(d))" "$SIGN")
-SUBMIT=$(c -X POST "http://127.0.0.1:${N2_PORT}/api/context-graph/$CG_ID/request-join" -d "$SUBMIT_BODY")
-SUBMIT_OK=$(json_get "$SUBMIT" ok)
-SUBMIT_DEL=$(json_get "$SUBMIT" delivered)
-check "Join request submitted" "$SUBMIT_OK" "true"
-devnet_count_at_least "$SUBMIT_DEL" 1 && ok "Join request delivered to $SUBMIT_DEL curator(s)" || fail "Join request not delivered"
+echo "--- 2b: Node 2 sends a signed join request, Node 1 approves it ---"
+request_join "Node 2" "$N2_PORT" "$CG_ID"
+approve_join "Node 2" "$CG_ID" "$N2_ADDR"
 
-echo "--- 2c: Node 1 sees the pending request ---"
-sleep 2
-REQUESTS=$(c "http://127.0.0.1:${N1_PORT}/api/context-graph/$CG_ID/join-requests")
-REQ_CT=$(echo "$REQUESTS" | python3 -c 'import sys,json;print(len(json.load(sys.stdin).get("requests",[])))' 2>/dev/null)
-devnet_count_at_least "$REQ_CT" 1 && ok "Node 1 has $REQ_CT pending request(s)" || fail "No pending requests on Node 1"
-
-echo "--- 2d: Node 1 approves the request ---"
-APPROVE=$(c -X POST "http://127.0.0.1:${N1_PORT}/api/context-graph/$CG_ID/approve-join" \
-  -d "{\"agentAddress\":\"$N2_ADDR\"}")
-APPROVE_OK=$(json_get "$APPROVE" ok)
-check "Join request approved" "$APPROVE_OK" "true"
-
-echo "--- 2e: Node 2 auto-subscribes after approval ---"
-sleep 8
-N2_GRAPH_CT=$(sharing_storage_observe "${N2_PORT}" "SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } FILTER(CONTAINS(STR(?g), \"$CG_ID\")) }" g rows) || devnet_observation_abort
-devnet_count_at_least "$N2_GRAPH_CT" 1 && ok "Node 2 has $N2_GRAPH_CT graph(s) after approval" || fail "Node 2 has no graphs after approval"
+echo "--- 2c: Node 2 subscribes by itself after the approval ---"
+N2_SUBSCRIBED=0
+for i in $(seq 1 30); do
+  N2_SUBSCRIBED=$(sharing_subscriptions "$N2_PORT" "$CG_ID")
+  N2_GRAPH_CT=$(sharing_storage_observe "${N2_PORT}" "SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } FILTER(CONTAINS(STR(?g), \"$CG_ID\")) }" g rows) || devnet_observation_abort
+  [[ "$N2_SUBSCRIBED" == "1" && "$N2_GRAPH_CT" != "0" ]] && break
+  sleep 1
+done
+[[ "$N2_SUBSCRIBED" == "1" && "$N2_GRAPH_CT" != "0" ]] && ok "Node 2 is subscribed and has $N2_GRAPH_CT graph(s)" \
+  || fail "Node 2 after 30s: $N2_SUBSCRIBED subscription(s), $N2_GRAPH_CT graph(s)"
 
 #------------------------------------------------------------
 echo ""
 echo "=== SECTION 3: WM Isolation — Node 2 Must NOT See WM Data ==="
 echo ""
 
-echo "--- 3a: Node 2 has NO assertion data graphs ---"
-N2_ASSERT_CT=$(sharing_storage_observe "${N2_PORT}" "$WM_GRAPHS_QUERY" g rows) || devnet_observation_abort
-check "Node 2 has 0 assertion data graphs" "$N2_ASSERT_CT" "0"
+echo "--- 3a: Node 2 has NO working-memory graphs ---"
+sharing_storage_absence "Node 2 has 0 working-memory graphs" "${N1_PORT}" "${N2_PORT}" "$WM_GRAPHS_QUERY" g
 
 echo "--- 3b: Node 2 has NO lifecycle entities (memoryLayer/state) ---"
 META_GRAPH="did:dkg:context-graph:${CG_ID}/_meta"
@@ -300,11 +285,7 @@ sharing_storage_absence "Node 2 has 0 assertion event entities" "${N1_PORT}" "${
 echo "--- 3d: Node 2 has NO import metadata (sourceFileHash, extractionMethod) ---"
 sharing_storage_absence "Node 2 has 0 import metadata subjects" "${N1_PORT}" "${N2_PORT}" "SELECT ?s WHERE { GRAPH <$META_GRAPH> { ?s <http://dkg.io/ontology/sourceFileHash> ?h } }" s
 
-echo "--- 3e: Node 2 WM view shows 0 assertion facts ---"
-N2_WM_CT=$(sharing_api_observe "${N2_PORT}" "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?g), \"did:dkg:context-graph:$CG_ID/\") && !STRENDS(STR(?g), \"/_meta\") && !CONTAINS(STR(?g), \"/_private\") && !CONTAINS(STR(?g), \"/_shared_memory\")) }" s rows "{\"contextGraphId\":\"$CG_ID\"}") || devnet_observation_abort
-check "Node 2 WM view has 0 assertion facts" "$N2_WM_CT" "0"
-
-echo "--- 3f: Node 2 _meta only has CG-level subjects ---"
+echo "--- 3e: Node 2 _meta only has CG-level subjects ---"
 N2_META_SUBJECTS=$(sharing_storage_observe "${N2_PORT}" "SELECT DISTINCT ?s WHERE { GRAPH <$META_GRAPH> { ?s ?p ?o } } ORDER BY ?s" s bindings) || devnet_observation_abort
 N2_SUBJ_LIST=$(echo "$N2_META_SUBJECTS" | python3 -c '
 import sys,json
@@ -316,7 +297,7 @@ try:
 except: print("ERR")
 ' 2>/dev/null)
 echo "  Node 2 _meta subjects: $N2_SUBJ_LIST"
-echo "$N2_SUBJ_LIST" | grep -q "leaked=0" && ok "Node 2 _meta has no assertion-related subjects" || fail "Node 2 _meta has leaked assertion subjects: $N2_SUBJ_LIST"
+echo "$N2_SUBJ_LIST" | grep -qE "^total=[1-9][0-9]*,leaked=0$" && ok "Node 2 _meta has no assertion-related subjects" || fail "Node 2 _meta is empty or names assertions: $N2_SUBJ_LIST"
 
 #------------------------------------------------------------
 echo ""
@@ -324,24 +305,20 @@ echo "=== SECTION 4: Promote to SWM — Data Should Now Sync ==="
 echo ""
 
 echo "--- 4a: Promote draft-beta assertion to SWM on Node 1 ---"
-PROMOTE1=$(c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets/draft-beta/swm/share" \
-  -d "{\"contextGraphId\":\"$CG_ID\"}")
-PROMOTE1_CT=$(json_get "$PROMOTE1" promotedCount)
-[[ "$PROMOTE1_CT" != "__NONE__" && "$PROMOTE1_CT" != "0" ]] && ok "draft-beta promoted ($PROMOTE1_CT quads)" || fail "Promote failed: $PROMOTE1"
+swm_share "draft-beta shared" "$N1_PORT" "$CG_ID" draft-beta
 
 echo "--- 4b: Verify SWM data on Node 1 ---"
-sleep 2
-N1_SWM_CT=$(sharing_api_observe "${N1_PORT}" "SELECT ?name WHERE { <urn:sharing:beta1> <http://schema.org/name> ?name }" name rows "{\"contextGraphId\":\"$CG_ID\",\"view\":\"shared-working-memory\"}") || devnet_observation_abort
-devnet_count_at_least "$N1_SWM_CT" 1 && ok "Node 1 has promoted data in SWM" || fail "Node 1 SWM empty after promote"
+sharing_expect_count fail "Node 1 read of its share" "Node 1 has the shared data in SWM" "Node 1 SWM has no draft-beta after 15s" \
+  "${N1_PORT}" 15 1 "$BETA_QUERY" name rows "$SWM"
 
 echo "--- 4c: Wait for gossip + verify SWM data on Node 2 ---"
 SWM_SYNCED=false
-sharing_expect_count fail "Node 2 read of SWM data" "Node 2 received promoted SWM data (after {polls}s)" "Node 2 did not receive SWM data after 15s" \
-  "${N2_PORT}" 15 1 "SELECT ?name WHERE { <urn:sharing:beta1> <http://schema.org/name> ?name }" name rows "{\"contextGraphId\":\"$CG_ID\",\"view\":\"shared-working-memory\"}" && SWM_SYNCED=true
+sharing_expect_count fail "Node 2 read of SWM data" "Node 2 received promoted SWM data (after {polls} polls)" "Node 2 did not receive SWM data after 15s" \
+  "${N2_PORT}" 15 1 "$BETA_QUERY" name rows "$SWM" && SWM_SYNCED=true
 
 echo "--- 4d: Verify both entities synced ---"
 if $SWM_SYNCED; then
-  N2_BETA2_CT=$(sharing_api_observe "${N2_PORT}" "SELECT ?name WHERE { <urn:sharing:beta2> <http://schema.org/name> ?name }" name rows "{\"contextGraphId\":\"$CG_ID\",\"view\":\"shared-working-memory\"}") || devnet_observation_abort
+  N2_BETA2_CT=$(sharing_api_observe "${N2_PORT}" "SELECT ?name WHERE { <urn:sharing:beta2> <http://schema.org/name> ?name }" name rows "$SWM") || devnet_observation_abort
   devnet_count_at_least "$N2_BETA2_CT" 1 && ok "Node 2 has both promoted entities" || fail "Node 2 missing beta2 entity"
 fi
 
@@ -355,58 +332,24 @@ echo ""
 echo "=== SECTION 5: Late Joiner (Node 4) — Joins After Promotion ==="
 echo ""
 
-echo "--- 5a: Node 4 subscribes (should be denied or timeout — not on allowlist) ---"
-c -X POST "http://127.0.0.1:${N4_PORT}/api/context-graph/subscribe" \
-  -d "{\"contextGraphId\":\"$CG_ID\"}" > /dev/null
-sleep 5
-N4_CATCHUP=$(poll_catchup ${N4_PORT} "$CG_ID" 10)
-if [[ "$N4_CATCHUP" == "denied" || "$N4_CATCHUP" == "timeout" ]]; then
-  ok "Node 4 initial sync blocked ($N4_CATCHUP)"
-else
-  fail "Node 4 initial sync should be blocked (got=$N4_CATCHUP)"
-fi
+echo "--- 5a: Node 4 asks to subscribe without an invitation ---"
+sharing_subscribe_refused "Node 4" "$N1_PORT" "$N4_PORT" "$CG_ID" unregistered urn:sharing:
 
-echo "--- 5b: Node 4 sends signed join request ---"
-N4_SIGN=$(c -X POST "http://127.0.0.1:${N4_PORT}/api/context-graph/$CG_ID/sign-join" -d "{\"curatorPeerId\":\"$N1_PEER\"}")
-N4_SUBMIT_BODY=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); d['curatorPeerId']='$N1_PEER'; print(json.dumps(d))" "$N4_SIGN")
-N4_SUBMIT=$(c -X POST "http://127.0.0.1:${N4_PORT}/api/context-graph/$CG_ID/request-join" -d "$N4_SUBMIT_BODY")
-N4_SUB_OK=$(json_get "$N4_SUBMIT" ok)
-check "Node 4 join request submitted" "$N4_SUB_OK" "true"
+echo "--- 5b: Node 4 sends a signed join request, Node 1 approves it ---"
+request_join "Node 4" "$N4_PORT" "$CG_ID"
+approve_join "Node 4" "$CG_ID" "$N4_ADDR"
 
-echo "--- 5c: Node 1 approves Node 4 ---"
-sleep 2
-c -X POST "http://127.0.0.1:${N1_PORT}/api/context-graph/$CG_ID/approve-join" \
-  -d "{\"agentAddress\":\"$N4_ADDR\"}" > /dev/null
-ok "Node 4 join request approved"
+echo "--- 5c: Node 4 receives the data shared before it joined ---"
+sharing_expect_count fail "Node 4 read of SWM data" "Node 4 (late joiner) received SWM data (after {polls} polls)" "Node 4 did not receive the earlier SWM data within 60s" \
+  "${N4_PORT}" 60 1 "$BETA_QUERY" name rows "$SWM"
 
-echo "--- 5d: Wait for Node 4 auto-subscribe + sync ---"
-sleep 10
+echo "--- 5d: Node 4 has NO working-memory data ---"
+sharing_storage_absence "Node 4 (late joiner) has 0 working-memory graphs" "${N1_PORT}" "${N4_PORT}" "$WM_GRAPHS_QUERY" g
 
-echo "--- 5e: Node 4 has NO WM assertion data ---"
-N4_AG_CT=$(sharing_storage_observe "${N4_PORT}" "$WM_GRAPHS_QUERY" g rows) || devnet_observation_abort
-check "Node 4 (late joiner) has 0 assertion data graphs" "$N4_AG_CT" "0"
-
-echo "--- 5f: Node 4 has NO WM lifecycle/event metadata ---"
+echo "--- 5e: Node 4 has NO WM lifecycle/event metadata ---"
 sharing_storage_absence "Node 4 has 0 WM lifecycle entities" "${N1_PORT}" "${N4_PORT}" "SELECT ?s WHERE { GRAPH <$META_GRAPH> { ?s <http://dkg.io/ontology/state> \"created\" } }" s
 
-echo "--- 5g: Node 4 DOES have SWM data (promoted before join) ---"
-sharing_expect_count fail "Node 4 read of SWM data" "Node 4 (late joiner) received SWM data" "Node 4 did not receive SWM data (late joiner sync broken)" \
-  "${N4_PORT}" 10 1 "SELECT ?name WHERE { <urn:sharing:beta1> <http://schema.org/name> ?name }" name rows "{\"contextGraphId\":\"$CG_ID\",\"view\":\"shared-working-memory\"}"
-
-echo "--- 5h: Node 4 _meta has only CG-level + non-WM subjects ---"
-N4_META_SUBJ=$(sharing_storage_observe "${N4_PORT}" "SELECT DISTINCT ?s WHERE { GRAPH <$META_GRAPH> { ?s ?p ?o } }" s bindings) || devnet_observation_abort
-N4_LEAKED=$(echo "$N4_META_SUBJ" | python3 -c '
-import sys,json
-try:
-  bindings=json.load(sys.stdin)
-  subjects=[b["s"] if isinstance(b["s"],str) else b["s"]["value"] for b in bindings]
-  wm_leaked=[s for s in subjects if "urn:dkg:assertion:" in s or ("/assertion/" in s and "sourceFileHash" not in s)]
-  # Check if any urn:dkg:assertion: subjects have WM state
-  print(len([s for s in subjects if "urn:dkg:assertion:" in s]))
-except: print("ERR")
-' 2>/dev/null)
-# The late joiner should see promoted assertion lifecycle (memoryLayer=SWM)
-# but NOT the WM-only doc-alpha lifecycle
+# It may hold the lifecycle of shared assets (memoryLayer SWM), never that of the draft doc-alpha.
 sharing_storage_absence "Node 4 has 0 WM-layer lifecycle entities" "${N1_PORT}" "${N4_PORT}" "SELECT ?s WHERE { GRAPH <$META_GRAPH> { ?s <http://dkg.io/ontology/memoryLayer> \"WM\" } }" s
 
 #------------------------------------------------------------
@@ -415,14 +358,8 @@ echo "=== SECTION 6: Multi-Participant WM Isolation ==="
 echo ""
 
 echo "--- 6a: Node 2 creates its own WM assertion in the shared project ---"
-c -X POST "http://127.0.0.1:${N2_PORT}/api/knowledge-assets" \
-  -d "{\"contextGraphId\":\"$CG_ID\",\"name\":\"n2-private-draft\"}" > /dev/null
-c -X POST "http://127.0.0.1:${N2_PORT}/api/knowledge-assets/n2-private-draft/wm/write" \
-  -d "{\"contextGraphId\":\"$CG_ID\",\"quads\":[
-    $(ql 'urn:sharing:n2secret' 'http://schema.org/name' 'Node2 Secret Data'),
-    $(q 'urn:sharing:n2secret' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' 'http://schema.org/Thing')
-  ]}" > /dev/null
-ok "Node 2 created private WM assertion"
+wm_draft "Node 2 created private WM assertion" "$N2_PORT" "$CG_ID" n2-private-draft "
+  $(ql 'urn:sharing:n2secret' 'http://schema.org/name' 'Node2 Secret Data'), $(q 'urn:sharing:n2secret' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' "$THING")" 2
 
 echo "--- 6b: Node 2 can query its own WM data ---"
 sleep 1
@@ -430,28 +367,26 @@ N2_OWN=$(c "http://127.0.0.1:${N2_PORT}/api/knowledge-assets/n2-private-draft/wm
 N2_OWN_CT=$(echo "$N2_OWN" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(len(d.get("quads",d.get("result",[]))))' 2>/dev/null || echo "0")
 devnet_count_at_least "$N2_OWN_CT" 2 && ok "Node 2 sees its own WM data ($N2_OWN_CT quads)" || fail "Node 2 can't see own WM data"
 
-echo "--- 6c: Node 1 does NOT see Node 2's WM data ---"
+echo "--- 6c: Nodes 1 and 4 do NOT have Node 2's WM data ---"
 sleep 3
-N1_N2S_CT=$(sharing_api_observe "${N1_PORT}" "SELECT ?name WHERE { <urn:sharing:n2secret> <http://schema.org/name> ?name }" name rows "{\"contextGraphId\":\"$CG_ID\",\"includeSharedMemory\":true}") || devnet_observation_abort
-check "Node 1 cannot see Node 2's WM data" "$N1_N2S_CT" "0"
-
-echo "--- 6d: Node 4 does NOT see Node 2's WM data ---"
-N4_N2S_CT=$(sharing_api_observe "${N4_PORT}" "SELECT ?name WHERE { <urn:sharing:n2secret> <http://schema.org/name> ?name }" name rows "{\"contextGraphId\":\"$CG_ID\",\"includeSharedMemory\":true}") || devnet_observation_abort
-check "Node 4 cannot see Node 2's WM data" "$N4_N2S_CT" "0"
-
-echo "--- 6e: Node 2 promotes its assertion — should gossip to all ---"
-PROMOTE_N2=$(c -X POST "http://127.0.0.1:${N2_PORT}/api/knowledge-assets/n2-private-draft/swm/share" \
-  -d "{\"contextGraphId\":\"$CG_ID\"}")
-PROMOTE_N2_CT=$(json_get "$PROMOTE_N2" promotedCount)
-[[ "$PROMOTE_N2_CT" != "__NONE__" && "$PROMOTE_N2_CT" != "0" ]] && ok "Node 2 promoted ($PROMOTE_N2_CT quads)" || fail "Node 2 promote failed"
-
-echo "--- 6f: Wait for gossip + verify all participants see Node 2's SWM data ---"
 for port_label in "${N1_PORT}:Node1" "${N4_PORT}:Node4"; do
-  port="${port_label%%:*}"
-  label="${port_label##*:}"
-  sharing_expect_count warn "$label read of Node 2's SWM data" "$label sees Node 2's promoted SWM data (after {polls}s)" "$label missing Node 2's SWM data after 20s (private CG sync may be slow)" \
-    "$port" 20 1 "SELECT ?name WHERE { <urn:sharing:n2secret> <http://schema.org/name> ?name }" name rows "{\"contextGraphId\":\"$CG_ID\",\"view\":\"shared-working-memory\"}"
+  sharing_storage_absence "${port_label##*:} has none of Node 2's WM data" "$N2_PORT" "${port_label%%:*}" "SELECT ?g WHERE { GRAPH ?g { <urn:sharing:n2secret> ?p ?o } }" g
 done
+
+echo "--- 6d: Node 2 promotes its assertion — should gossip to all ---"
+swm_share "Node 2 shared its draft" "$N2_PORT" "$CG_ID" n2-private-draft
+N2_SHARED_AT=$(date +%s)
+
+echo "--- 6e: Every member receives Node 2's share, Node 4 too, approved after Node 2 ---"
+# The changelog of 10.0.26 promises members each other's contributions "within
+# seconds", without an exception for graphs that aren't registered. A minute is
+# generous for that and well below the next periodic pass (5 to 15 minutes).
+N2SECRET_QUERY="SELECT ?name WHERE { <urn:sharing:n2secret> $NAME ?name }"
+N4_HAS_N2=false
+sharing_expect_count fail "Node 1 read of Node 2's SWM data" "Node 1 sees Node 2's shared data (after {polls} polls)" "Node 1 has no data of Node 2's share within 60s" \
+  "$N1_PORT" 60 1 "$N2SECRET_QUERY" name rows "$SWM"
+sharing_expect_count fail "Node 4 read of Node 2's SWM data" "Node 4 sees Node 2's shared data (after {polls} polls)" "Node 4, approved after Node 2, has no data of Node 2's share within 60s" \
+  "$N4_PORT" 60 1 "$N2SECRET_QUERY" name rows "$SWM" && N4_HAS_N2=true
 
 #------------------------------------------------------------
 echo ""
@@ -463,7 +398,7 @@ N3_GRAPH_CT=$(sharing_storage_observe "${N3_PORT}" "SELECT DISTINCT ?g WHERE { G
 check "Node 3 (not invited) has 0 project graphs" "$N3_GRAPH_CT" "0"
 
 echo "--- 7b: Node 3 cannot query project SWM ---"
-N3_SWM_CT=$(sharing_api_observe "${N3_PORT}" "SELECT ?name WHERE { <urn:sharing:beta1> <http://schema.org/name> ?name }" name rows "{\"contextGraphId\":\"$CG_ID\",\"view\":\"shared-working-memory\"}") || devnet_observation_abort
+N3_SWM_CT=$(sharing_api_observe "${N3_PORT}" "$BETA_QUERY" name rows "$SWM") || devnet_observation_abort
 check "Node 3 has 0 SWM results" "$N3_SWM_CT" "0"
 
 #------------------------------------------------------------
@@ -472,31 +407,16 @@ echo "=== SECTION 8: Second Promotion — Incremental Sync ==="
 echo ""
 
 echo "--- 8a: Promote doc-alpha from WM to SWM on Node 1 ---"
-PROMOTE_DOC=$(c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets/doc-alpha/swm/share" \
-  -d "{\"contextGraphId\":\"$CG_ID\"}")
-PROMOTE_DOC_CT=$(json_get "$PROMOTE_DOC" promotedCount)
-if [[ "$PROMOTE_DOC_CT" != "__NONE__" && "$PROMOTE_DOC_CT" != "0" && "$PROMOTE_DOC_CT" != "__ERR__" ]]; then
-  ok "doc-alpha promoted ($PROMOTE_DOC_CT quads)"
-else
-  # import-file may auto-promote during extraction — check SWM directly
-  sleep 2
-  DOC_SWM_CT=$(sharing_api_observe "${N1_PORT}" "SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }" cnt count "{\"contextGraphId\":\"$CG_ID\",\"view\":\"shared-working-memory\"}") || devnet_observation_abort
-  if devnet_count_at_least "$DOC_SWM_CT" 3; then
-    ok "doc-alpha already in SWM ($DOC_SWM_CT entities — auto-promoted by import pipeline)"
-  else
-    fail "doc-alpha promote failed and not in SWM ($DOC_SWM_CT): $PROMOTE_DOC"
-  fi
-fi
+swm_share "doc-alpha shared" "$N1_PORT" "$CG_ID" doc-alpha
 
-echo "--- 8b: Verify doc-alpha now visible on Node 2 via SWM ---"
-sharing_expect_count fail "Node 2 read of doc-alpha in SWM" "Node 2 now sees promoted doc-alpha in SWM ({value} entities)" "doc-alpha not synced to Node 2 after promotion" \
-  "${N2_PORT}" 15 3 "SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }" cnt count "{\"contextGraphId\":\"$CG_ID\",\"view\":\"shared-working-memory\"}"
+echo "--- 8b: doc-alpha itself becomes visible on Nodes 2 and 4 ---"
+for port_label in "${N2_PORT}:Node2" "${N4_PORT}:Node4"; do
+  label="${port_label##*:}"
+  sharing_expect_count fail "$label read of doc-alpha in SWM" "$label sees the title of doc-alpha in SWM (after {polls} polls)" "$label has no doc-alpha within 60s of its share" \
+    "${port_label%%:*}" 60 1 "$DOC_QUERY" s rows "$SWM"
+done
 
-echo "--- 8c: Verify doc-alpha now visible on Node 4 (late joiner) ---"
-sharing_expect_count warn "Node 4 read of doc-alpha in SWM" "Node 4 (late joiner) sees doc-alpha in SWM ({value} entities)" "doc-alpha not yet on Node 4 ({value} entities)" \
-  "${N4_PORT}" 10 3 "SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }" cnt count "{\"contextGraphId\":\"$CG_ID\",\"view\":\"shared-working-memory\"}"
-
-echo "--- 8d: Node 3 (not invited) still sees nothing ---"
+echo "--- 8c: Node 3 (not invited) still sees nothing ---"
 sharing_excluded_swm "$N3_PORT" "$CG_ID"
 
 #------------------------------------------------------------
@@ -518,46 +438,19 @@ except: print("ERR")
 ' 2>/dev/null)
 check "draft-beta lifecycle shows SWM layer" "$N1_PLC_ML" "SWM"
 
-echo "--- 9b: Promoted assertion lifecycle synced to Node 2 ---"
-N2_PLC_FOUND=false
-for i in $(seq 1 10); do
-  N2_PLC_CT=$(sharing_storage_observe "${N2_PORT}" "SELECT ?ml WHERE { GRAPH <$META_GRAPH> { ?s <http://dkg.io/ontology/memoryLayer> ?ml . ?s <http://dkg.io/ontology/assertionName> \"draft-beta\" } }" ml rows) || devnet_observation_abort
-  if devnet_count_at_least "$N2_PLC_CT" 1; then
-    N2_PLC_FOUND=true
-    ok "Node 2 has promoted lifecycle metadata"
-    break
-  fi
-  sleep 1
-done
-$N2_PLC_FOUND || warn "Node 2 missing promoted lifecycle — may not sync lifecycle for private CGs"
-
-echo "--- 9c: WM-only doc-alpha lifecycle NOT leaked before its promotion (check Node 4 snapshot) ---"
-# After section 8, doc-alpha is now SWM, so check specifically for WM-tagged entries
-N4_WM_ONLY_CT=$(sharing_storage_observe "${N4_PORT}" "SELECT ?s WHERE { GRAPH <$META_GRAPH> { ?s <http://dkg.io/ontology/memoryLayer> \"WM\" } }" s rows) || devnet_observation_abort
-check "Node 4 has 0 WM-tagged lifecycle entries" "$N4_WM_ONLY_CT" "0"
-
 #------------------------------------------------------------
 echo ""
 echo "=== SECTION 10: New WM After Promotion — Still Private ==="
 echo ""
 
 echo "--- 10a: Create a new WM assertion on Node 1 (post-promotion) ---"
-c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets" \
-  -d "{\"contextGraphId\":\"$CG_ID\",\"name\":\"post-promo-draft\"}" > /dev/null
-c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets/post-promo-draft/wm/write" \
-  -d "{\"contextGraphId\":\"$CG_ID\",\"quads\":[
-    $(ql 'urn:sharing:postpromo' 'http://schema.org/name' 'Post-Promotion Secret'),
-    $(q 'urn:sharing:postpromo' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' 'http://schema.org/Thing')
-  ]}" > /dev/null
-ok "Created post-promo-draft assertion"
+wm_draft "Created post-promo-draft assertion" "$N1_PORT" "$CG_ID" post-promo-draft "
+  $(ql 'urn:sharing:postpromo' 'http://schema.org/name' 'Post-Promotion Secret'), $(q 'urn:sharing:postpromo' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' "$THING")" 2
 
 echo "--- 10b: Verify new WM data stays private after background sync ---"
 sleep 5
 for port_label in "${N2_PORT}:Node2" "${N4_PORT}:Node4"; do
-  port="${port_label%%:*}"
-  label="${port_label##*:}"
-  PP_CT=$(sharing_api_observe "$port" "SELECT ?name WHERE { <urn:sharing:postpromo> <http://schema.org/name> ?name }" name rows "{\"contextGraphId\":\"$CG_ID\",\"includeSharedMemory\":true}") || devnet_observation_abort
-  check "$label cannot see post-promotion WM data" "$PP_CT" "0"
+  sharing_storage_absence "${port_label##*:} has none of the new WM data" "$N1_PORT" "${port_label%%:*}" "SELECT ?g WHERE { GRAPH ?g { <urn:sharing:postpromo> ?p ?o } }" g
 done
 
 echo "--- 10c: No new assertion metadata leaked to peers ---"
@@ -582,171 +475,91 @@ for port_label in "${N1_PORT}:Node1(creator)" "${N2_PORT}:Node2(invited)" "${N4_
   if [[ "$label" == *"excluded"* ]]; then
     check "$label has 0 graphs" "$GCNT" "0"
   elif [[ "$label" == *"creator"* ]]; then
-    devnet_count_at_least "$GCNT" 3 && ok "$label has $GCNT graphs (WM + SWM + meta)" || warn "$label only $GCNT graphs"
+    devnet_count_at_least "$GCNT" 3 && ok "$label has $GCNT graphs (WM + SWM + meta)" || fail "$label only has $GCNT graphs"
   else
     devnet_count_at_least "$GCNT" 1 && ok "$label has $GCNT graph(s)" || fail "$label has no graphs"
   fi
 done
 
-# Cleanup
-c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets/post-promo-draft/wm/discard" \
-  -d "{\"contextGraphId\":\"$CG_ID\"}" > /dev/null 2>&1
+# The draft Node 2 shared, so that Node 2 holds no working memory of its own in 16d
 c -X POST "http://127.0.0.1:${N2_PORT}/api/knowledge-assets/n2-private-draft/wm/discard" \
   -d "{\"contextGraphId\":\"$CG_ID\"}" > /dev/null 2>&1
 
 #------------------------------------------------------------
 echo ""
-echo "=== SECTION 12: WM SPARQL Default Graph Isolation ==="
-echo ""
-
-echo "--- 12a: wmSparql default graph should not return system triples on participant ---"
-N2_DEF_CT=$(sharing_api_observe "${N2_PORT}" "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?g), \"did:dkg:context-graph:$CG_ID/\") && !STRENDS(STR(?g), \"/_meta\") && !CONTAINS(STR(?g), \"/_private\") && !CONTAINS(STR(?g), \"/_shared_memory\") && !CONTAINS(STR(?g), \"/_verifiable_memory\") && !CONTAINS(STR(?g), \"/_rules\")) }" s rows "{\"contextGraphId\":\"$CG_ID\"}") || devnet_observation_abort
-check "Node 2 WM named-graph-only query returns 0 non-SWM triples" "$N2_DEF_CT" "0"
-
-echo "--- 12b: Non-participant wmSparql returns 0 triples (no system leak) ---"
-N3_DEF_CT=$(sharing_api_observe "${N3_PORT}" "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?g), \"did:dkg:context-graph:$CG_ID/\") && !STRENDS(STR(?g), \"/_meta\") && !CONTAINS(STR(?g), \"/_private\") && !CONTAINS(STR(?g), \"/_shared_memory\") && !CONTAINS(STR(?g), \"/_verifiable_memory\") && !CONTAINS(STR(?g), \"/_rules\")) }" s rows "{\"contextGraphId\":\"$CG_ID\"}") || devnet_observation_abort
-check "Node 3 (excluded) WM named-graph-only query returns 0" "$N3_DEF_CT" "0"
-
-echo "--- 12c: System triples (did:dkg:network:*) excluded from WM entity count ---"
-N3_SYS_CT=$(sharing_api_observe "${N3_PORT}" "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?g), \"did:dkg:context-graph:$CG_ID/\")) }" s rows "{\"contextGraphId\":\"$CG_ID\"}") || devnet_observation_abort
-check "Node 3 has 0 named-graph triples scoped to this CG" "$N3_SYS_CT" "0"
-
-#------------------------------------------------------------
-echo ""
-echo "=== SECTION 13: Second Join Flow — Node 4 Full Cycle ==="
+echo "=== SECTION 13: Second Join Flow — Registered Graph, Nodes 4 and 5 ==="
 echo ""
 
 N5_ADDR=$(get_self_address ${N5_PORT})
 echo "  Node 5: $N5_ADDR"
 
-echo "--- 13a: Create a second private project on Node 1 ---"
+echo "--- 13a: Create a second private project on Node 1, registered on chain ---"
 CG2_ID="join-flow-test-$(date +%s)"
-CREATE2=$(c -X POST "http://127.0.0.1:${N1_PORT}/api/context-graph/create" \
-  -d "{\"id\":\"$CG2_ID\",\"name\":\"Join Flow Test\",\"private\":true}")
-CREATE2_OK=$(json_get "$CREATE2" created)
-check "Second private project created" "$CREATE2_OK" "$CG2_ID"
+SWM2="{\"contextGraphId\":\"$CG2_ID\",\"view\":\"shared-working-memory\"}"
+SHARED1_QUERY="SELECT ?name WHERE { <urn:join-flow:shared1> $NAME ?name }"
+SECRET1_QUERY="SELECT ?g WHERE { GRAPH ?g { <urn:join-flow:secret1> ?p ?o } }"
+CREATE2=$(c --max-time 90 -X POST "http://127.0.0.1:${N1_PORT}/api/context-graph/create" \
+  -d "{\"id\":\"$CG2_ID\",\"name\":\"Join Flow Test\",\"private\":true,\"register\":true}")
+check "Second private project created" "$(json_get "$CREATE2" created)" "$CG2_ID"
+check "Second private project registered" "$(json_get "$CREATE2" registered)" "true"
 
-echo "--- 13b: Import WM data on Node 1 ---"
-c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets" \
-  -d "{\"contextGraphId\":\"$CG2_ID\",\"name\":\"wm-secret\"}" > /dev/null
-c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets/wm-secret/wm/write" \
-  -d "{\"contextGraphId\":\"$CG2_ID\",\"quads\":[
-    $(ql 'urn:join-flow:secret1' 'http://schema.org/name' 'Secret Data'),
-    $(q 'urn:join-flow:secret1' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' 'http://schema.org/Thing')
-  ]}" > /dev/null
-ok "WM data written to join-flow project"
+echo "--- 13b: Keep one draft in WM, share another ---"
+wm_draft "WM draft written" "$N1_PORT" "$CG2_ID" wm-secret "
+  $(ql 'urn:join-flow:secret1' 'http://schema.org/name' 'Secret Data'), $(q 'urn:join-flow:secret1' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' "$THING")" 2
+wm_draft "Second draft written" "$N1_PORT" "$CG2_ID" swm-shared "
+  $(ql 'urn:join-flow:shared1' 'http://schema.org/name' 'Shared Data'), $(q 'urn:join-flow:shared1' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' "$THING")" 2
+swm_share "Second draft shared" "$N1_PORT" "$CG2_ID" swm-shared
 
-echo "--- 13c: Promote some data to SWM on Node 1 ---"
-c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets" \
-  -d "{\"contextGraphId\":\"$CG2_ID\",\"name\":\"swm-shared\",\"finalize\":true,\"alsoShareSwm\":true,\"quads\":[
-    $(ql 'urn:join-flow:shared1' 'http://schema.org/name' 'Shared Data'),
-    $(q 'urn:join-flow:shared1' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' 'http://schema.org/Thing')
-  ]}" > /dev/null
-sleep 1
-ok "SWM data written to join-flow project"
+echo "--- 13c: Node 4 asks to subscribe without an invitation ---"
+sharing_subscribe_refused "Node 4" "$N1_PORT" "$N4_PORT" "$CG2_ID" registered urn:join-flow:
 
-echo "--- 13d: Node 4 subscribes — should be denied ---"
-c -X POST "http://127.0.0.1:${N4_PORT}/api/context-graph/subscribe" \
-  -d "{\"contextGraphId\":\"$CG2_ID\"}" > /dev/null
-sleep 3
-N4_STATUS=$(c "http://127.0.0.1:${N4_PORT}/api/sync/catchup-status?contextGraphId=$(python3 -c 'import urllib.parse;print(urllib.parse.quote("'"$CG2_ID"'",safe=""))')")
-N4_ST=$(json_get "$N4_STATUS" status)
-N4_ERR=$(json_get "$N4_STATUS" error)
-if [[ "$N4_ST" == "denied" || "$N4_ERR" == *"denied"* ]]; then
-  ok "Node 4 subscription denied (status=$N4_ST)"
-elif [[ "$N4_ST" == "timeout" || "$N4_ST" == "__NONE__" ]]; then
-  ok "Node 4 subscription blocked (status=$N4_ST)"
-elif [[ "$N4_ST" == "running" || "$N4_ST" == "queued" || "$N4_ST" == "done" || "$N4_ST" == "completed" ]]; then
-  warn "Node 4 subscription not denied (status=$N4_ST) — access control may not be enforced during initial sync"
-else
-  fail "Node 4 unexpected status (status=$N4_ST)"
-fi
-
-echo "--- 13e: Node 4 signs + submits join request ---"
-N4_SIGN=$(c -X POST "http://127.0.0.1:${N4_PORT}/api/context-graph/$(python3 -c 'import urllib.parse;print(urllib.parse.quote("'"$CG2_ID"'",safe=""))')/sign-join" -d "{\"curatorPeerId\":\"$N1_PEER\"}")
-N4_SUBMIT_BODY=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); d['curatorPeerId']='$N1_PEER'; print(json.dumps(d))" "$N4_SIGN")
-N4_SUBMIT=$(c -X POST "http://127.0.0.1:${N4_PORT}/api/context-graph/$(python3 -c 'import urllib.parse;print(urllib.parse.quote("'"$CG2_ID"'",safe=""))')/request-join" -d "$N4_SUBMIT_BODY")
-N4_SUBMIT_OK=$(json_get "$N4_SUBMIT" ok)
-check "Node 4 join request submitted" "$N4_SUBMIT_OK" "true"
-
-echo "--- 13f: Node 1 sees pending request from Node 4 ---"
-sleep 2
-N1_REQS=$(c "http://127.0.0.1:${N1_PORT}/api/context-graph/$(python3 -c 'import urllib.parse;print(urllib.parse.quote("'"$CG2_ID"'",safe=""))')/join-requests")
-N1_REQ_ADDR=$(echo "$N1_REQS" | python3 -c '
+echo "--- 13d: Node 4 requests to join, Node 1 is notified and approves ---"
+request_join "Node 4" "$N4_PORT" "$CG2_ID"
+JOIN_NOTIFIED=missing
+for i in $(seq 1 30); do
+  JOIN_NOTIFIED=$(c "http://127.0.0.1:${N1_PORT}/api/notifications?limit=5" | python3 -c '
 import sys,json
-d=json.load(sys.stdin)
-reqs=d.get("requests",[])
-addrs=[r.get("agentAddress","") for r in reqs if r.get("status")=="pending"]
-print(",".join(addrs) if addrs else "NONE")
-' 2>/dev/null)
-echo "$N1_REQ_ADDR" | grep -qi "$(echo "$N4_ADDR" | tr '[:upper:]' '[:lower:]')" \
-  && ok "Node 1 sees pending request from Node 4 ($N4_ADDR)" \
-  || fail "Node 1 missing Node 4's request (found: $N1_REQ_ADDR)"
-
-echo "--- 13g: Notification created on curator (Node 1) ---"
-N1_NOTIFS=$(c "http://127.0.0.1:${N1_PORT}/api/notifications?limit=5")
-N1_JOIN_NOTIF=$(echo "$N1_NOTIFS" | python3 -c '
-import sys,json
-d=json.load(sys.stdin)
-target_cg = sys.argv[1]
-for n in d.get("notifications",[]):
-  if n.get("type")!="join_request":
-    continue
+def graph(n):
   meta = n.get("meta") or {}
   if isinstance(meta, str):
     try: meta = json.loads(meta)
     except Exception: meta = {}
-  cg = n.get("contextGraphId") or meta.get("contextGraphId") or ""
-  if cg == target_cg:
-    print("found")
-    break
-else:
-  print("missing")
+  return n.get("contextGraphId") or meta.get("contextGraphId")
+rows = json.load(sys.stdin).get("notifications",[])
+print("found" if any(n.get("type")=="join_request" and graph(n)==sys.argv[1] for n in rows) else "missing")
 ' "$CG2_ID" 2>/dev/null)
-check "Join-request notification created on Node 1" "$N1_JOIN_NOTIF" "found"
+  [[ "$JOIN_NOTIFIED" == "found" ]] && break
+  sleep 1
+done
+check "Join-request notification created on Node 1" "$JOIN_NOTIFIED" "found"
+approve_join "Node 4" "$CG2_ID" "$N4_ADDR"
 
-echo "--- 13h: Node 1 approves Node 4 ---"
-N4_APPROVE=$(c -X POST "http://127.0.0.1:${N1_PORT}/api/context-graph/$(python3 -c 'import urllib.parse;print(urllib.parse.quote("'"$CG2_ID"'",safe=""))')/approve-join" \
-  -d "{\"agentAddress\":\"$N4_ADDR\"}")
-N4_APP_OK=$(json_get "$N4_APPROVE" ok)
-check "Node 4 join request approved" "$N4_APP_OK" "true"
-
-echo "--- 13i: Node 4 auto-subscribes and receives SWM data ---"
-sharing_expect_count fail "Node 4 read of SWM data after approval" "Node 4 received SWM data after approval (after {polls}s)" "Node 4 did not receive SWM data after approval" \
-  "${N4_PORT}" 20 1 "SELECT ?name WHERE { <urn:join-flow:shared1> <http://schema.org/name> ?name }" name rows "{\"contextGraphId\":\"$CG2_ID\",\"view\":\"shared-working-memory\"}"
-
-echo "--- 13j: Node 4 has NO WM data (wm-secret stays private) ---"
-N4_SEC_CT=$(sharing_api_observe "${N4_PORT}" "SELECT ?name WHERE { <urn:join-flow:secret1> <http://schema.org/name> ?name }" name rows "{\"contextGraphId\":\"$CG2_ID\",\"includeSharedMemory\":true}") || devnet_observation_abort
-check "Node 4 cannot see WM secret data" "$N4_SEC_CT" "0"
-
-echo "--- 13k: Node 4 has NO WM lifecycle metadata ---"
+echo "--- 13e: Node 4 receives the shared data, not the draft ---"
+sharing_expect_count fail "Node 4 read of SWM data after approval" "Node 4 received SWM data after approval (after {polls} polls)" "Node 4 did not receive SWM data within 90s of its approval" \
+  "${N4_PORT}" 90 1 "$SHARED1_QUERY" name rows "$SWM2"
+check "Node 4 may subscribe now" "$(sharing_subscribe_answer "$N4_PORT" "$CG2_ID")" "subscribed"
+sharing_storage_absence "Node 4 has none of the WM draft" "$N1_PORT" "$N4_PORT" "$SECRET1_QUERY" g
 # Scoped: since v10.0.17 an unscoped query is refused on stores without
 # all-writer consistency coverage. The raw backend observer below verifies physical absence with an owner control.
 sharing_storage_absence "Node 4 has 0 WM-layer lifecycle entries" "${N1_PORT}" "${N4_PORT}" "SELECT ?s WHERE { GRAPH <did:dkg:context-graph:$CG2_ID/_meta> { ?s <http://dkg.io/ontology/memoryLayer> \"WM\" } }" s
 
-echo "--- 13l: Node 5 sends join request + gets approved ---"
-c -X POST "http://127.0.0.1:${N5_PORT}/api/context-graph/subscribe" \
-  -d "{\"contextGraphId\":\"$CG2_ID\"}" > /dev/null
-sleep 3
-N5_SIGN=$(c -X POST "http://127.0.0.1:${N5_PORT}/api/context-graph/$(python3 -c 'import urllib.parse;print(urllib.parse.quote("'"$CG2_ID"'",safe=""))')/sign-join" -d "{\"curatorPeerId\":\"$N1_PEER\"}")
-N5_SUBMIT_BODY=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); d['curatorPeerId']='$N1_PEER'; print(json.dumps(d))" "$N5_SIGN")
-N5_SUBMIT=$(c -X POST "http://127.0.0.1:${N5_PORT}/api/context-graph/$(python3 -c 'import urllib.parse;print(urllib.parse.quote("'"$CG2_ID"'",safe=""))')/request-join" -d "$N5_SUBMIT_BODY")
-check "Node 5 join request submitted" "$(json_get "$N5_SUBMIT" ok)" "true"
-sleep 2
-c -X POST "http://127.0.0.1:${N1_PORT}/api/context-graph/$(python3 -c 'import urllib.parse;print(urllib.parse.quote("'"$CG2_ID"'",safe=""))')/approve-join" \
-  -d "{\"agentAddress\":\"$N5_ADDR\"}" > /dev/null
-ok "Node 5 join approved"
+echo "--- 13f: Node 5 (edge) joins after Node 4 ---"
+request_join "Node 5" "$N5_PORT" "$CG2_ID"
+approve_join "Node 5" "$CG2_ID" "$N5_ADDR"
+sharing_expect_count fail "Node 5 read of SWM data" "Node 5 received SWM data (after {polls} polls)" "Node 5 (edge) did not receive SWM data within 90s of its approval" \
+  "${N5_PORT}" 90 1 "$SHARED1_QUERY" name rows "$SWM2"
+sharing_storage_absence "Node 5 has none of the WM draft" "$N1_PORT" "$N5_PORT" "$SECRET1_QUERY" g
 
-echo "--- 13m: Node 5 receives SWM but not WM ---"
-sharing_expect_count warn "Node 5 read of SWM data" "Node 5 received SWM data" "Node 5 (edge) did not receive SWM data after 25s — edge sync may be slower" \
-  "${N5_PORT}" 25 1 "SELECT ?name WHERE { <urn:join-flow:shared1> <http://schema.org/name> ?name }" name rows "{\"contextGraphId\":\"$CG2_ID\",\"view\":\"shared-working-memory\"}"
+echo "--- 13g: Node 5 receives what Node 4, an earlier member, shares now ---"
+# The same promise as in 6e, here with the member list on the chain.
+wm_draft "Node 4 wrote a draft" "$N4_PORT" "$CG2_ID" n4-share "
+  $(ql 'urn:join-flow:fromn4' 'http://schema.org/name' 'From Node 4'), $(q 'urn:join-flow:fromn4' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' "$THING")" 2
+swm_share "Node 4 shared its draft" "$N4_PORT" "$CG2_ID" n4-share
+sharing_expect_count fail "Node 5 read of Node 4's SWM data" "Node 5 sees Node 4's shared data (after {polls} polls)" "Node 5, approved after Node 4, has no data of Node 4's share within 60s" \
+  "$N5_PORT" 60 1 "SELECT ?name WHERE { <urn:join-flow:fromn4> $NAME ?name }" name rows "$SWM2"
 
-N5_SEC_CT=$(sharing_api_observe "${N5_PORT}" "SELECT ?name WHERE { <urn:join-flow:secret1> <http://schema.org/name> ?name }" name rows "{\"contextGraphId\":\"$CG2_ID\",\"includeSharedMemory\":true}") || devnet_observation_abort
-check "Node 5 cannot see WM secret data" "$N5_SEC_CT" "0"
-
-echo "--- 13n: Node 3 (never requested) still excluded ---"
-N3_CG2_CT=$(sharing_storage_observe "${N3_PORT}" "SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } FILTER(CONTAINS(STR(?g), \"$CG2_ID\")) }" g rows) || devnet_observation_abort
-check "Node 3 has 0 graphs for join-flow project" "$N3_CG2_CT" "0"
+echo "--- 13h: Node 3 (never requested) still excluded ---"
+sharing_storage_absence "Node 3 has none of the join-flow data" "$N1_PORT" "$N3_PORT" "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?s), \"urn:join-flow:\")) }" s
 
 # Cleanup
 c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets/wm-secret/wm/discard" \
@@ -759,6 +572,10 @@ echo ""
 
 echo "--- 14a: Create project for promote test ---"
 CG3_ID="promote-test-$(date +%s)"
+SWM3="{\"contextGraphId\":\"$CG3_ID\",\"view\":\"shared-working-memory\"}"
+VM3="{\"contextGraphId\":\"$CG3_ID\",\"view\":\"verifiable-memory\"}"
+API1_QUERY="SELECT ?name WHERE { <urn:promote-test:api1> $NAME ?name }"
+KEPT_QUERY="SELECT ?name WHERE { <urn:promote-test:kept> $NAME ?name }"
 CREATE3=$(c -X POST "http://127.0.0.1:${N1_PORT}/api/context-graph/create" \
   -d "{\"id\":\"$CG3_ID\",\"name\":\"Promote Test\"}")
 check "Promote test project created" "$(json_get "$CREATE3" created)" "$CG3_ID"
@@ -789,51 +606,30 @@ echo "$IMPORT_PROMO_URI" | grep -qi "$N1_ADDR" \
 
 echo "--- 14d: Promote import-file assertion to SWM ---"
 sleep 1
-PROMO_RESULT=$(c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets/promo-doc/swm/share" \
-  -d "{\"contextGraphId\":\"$CG3_ID\"}")
-PROMO_CT=$(json_get "$PROMO_RESULT" promotedCount)
-[[ "$PROMO_CT" != "__NONE__" && "$PROMO_CT" != "0" && "$PROMO_CT" != "__ERR__" ]] \
-  && ok "promo-doc promoted ($PROMO_CT triples)" \
-  || fail "Promote returned 0 — wallet/peerId address mismatch bug (promotedCount=$PROMO_CT)"
+swm_share "promo-doc shared, so the wallet address was looked up" "$N1_PORT" "$CG3_ID" promo-doc
 
 echo "--- 14e: Verify promoted data exists in SWM ---"
-sleep 1
-PROMO_SWM_CT=$(sharing_api_observe "${N1_PORT}" "SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }" cnt count "{\"contextGraphId\":\"$CG3_ID\",\"view\":\"shared-working-memory\"}") || devnet_observation_abort
-devnet_count_at_least "$PROMO_SWM_CT" 1 && ok "Promoted data visible in SWM ($PROMO_SWM_CT entities)" || fail "SWM empty after promote ($PROMO_SWM_CT)"
+sharing_expect_count fail "Node 1 read of promo-doc" "The title of promo-doc is in SWM" "SWM has no promo-doc after 15s" \
+  "$N1_PORT" 15 1 "SELECT ?s WHERE { ?s $NAME \"Promote Test Doc\" }" s rows "$SWM3"
 
-echo "--- 14f: Also create + write + promote an API assertion (same project) ---"
-c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets" \
-  -d "{\"contextGraphId\":\"$CG3_ID\",\"name\":\"api-draft\"}" > /dev/null
-c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets/api-draft/wm/write" \
-  -d "{\"contextGraphId\":\"$CG3_ID\",\"quads\":[
-    $(ql 'urn:promote-test:api1' 'http://schema.org/name' 'API Written Entity'),
-    $(q 'urn:promote-test:api1' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' 'http://schema.org/Thing')
-  ]}" > /dev/null
-PROMO_API=$(c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets/api-draft/swm/share" \
-  -d "{\"contextGraphId\":\"$CG3_ID\"}")
-PROMO_API_CT=$(json_get "$PROMO_API" promotedCount)
-[[ "$PROMO_API_CT" != "__NONE__" && "$PROMO_API_CT" != "0" ]] \
-  && ok "api-draft promoted ($PROMO_API_CT triples)" \
-  || fail "api-draft promote failed ($PROMO_API_CT)"
+echo "--- 14f: Write and share two API assertions; only api-draft will be published ---"
+wm_draft "api-draft written" "$N1_PORT" "$CG3_ID" api-draft "
+  $(ql 'urn:promote-test:api1' 'http://schema.org/name' 'API Written Entity'), $(q 'urn:promote-test:api1' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' "$THING")" 2
+swm_share "api-draft shared" "$N1_PORT" "$CG3_ID" api-draft
+wm_draft "kept-draft written" "$N1_PORT" "$CG3_ID" kept-draft "$(ql 'urn:promote-test:kept' 'http://schema.org/name' 'Shared, never published')" 1
+swm_share "kept-draft shared" "$N1_PORT" "$CG3_ID" kept-draft
+for query in "$API1_QUERY" "$KEPT_QUERY"; do
+  sharing_expect_count fail "Node 1 read of SWM before the publish" "SWM holds the shared asset before the publish" "SWM misses a shared asset before the publish: $query" \
+    "$N1_PORT" 15 1 "$query" name rows "$SWM3"
+done
 
 echo "--- 14g: Promote on node 2 also works (different wallet) ---"
 CG4_ID="promote-n2-$(date +%s)"
 c -X POST "http://127.0.0.1:${N2_PORT}/api/context-graph/create" \
   -d "{\"id\":\"$CG4_ID\",\"name\":\"Node2 Promote Test\"}" > /dev/null
-c -X POST "http://127.0.0.1:${N2_PORT}/api/knowledge-assets" \
-  -d "{\"contextGraphId\":\"$CG4_ID\",\"name\":\"n2-draft\"}" > /dev/null
-c -X POST "http://127.0.0.1:${N2_PORT}/api/knowledge-assets/n2-draft/wm/write" \
-  -d "{\"contextGraphId\":\"$CG4_ID\",\"quads\":[
-    $(ql 'urn:promote-n2:item' 'http://schema.org/name' 'Node2 Entity'),
-    $(q 'urn:promote-n2:item' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' 'http://schema.org/Thing')
-  ]}" > /dev/null
-sleep 1
-PROMO_N2=$(c -X POST "http://127.0.0.1:${N2_PORT}/api/knowledge-assets/n2-draft/swm/share" \
-  -d "{\"contextGraphId\":\"$CG4_ID\"}")
-PROMO_N2_CT=$(json_get "$PROMO_N2" promotedCount)
-[[ "$PROMO_N2_CT" != "__NONE__" && "$PROMO_N2_CT" != "0" ]] \
-  && ok "Node 2 promote works ($PROMO_N2_CT triples)" \
-  || fail "Node 2 promote returned 0 — wallet/peerId mismatch ($PROMO_N2_CT)"
+wm_draft "Node 2 wrote a draft" "$N2_PORT" "$CG4_ID" n2-draft "
+  $(ql 'urn:promote-n2:item' 'http://schema.org/name' 'Node2 Entity'), $(q 'urn:promote-n2:item' 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' "$THING")" 2
+swm_share "Node 2 shared under its own wallet" "$N2_PORT" "$CG4_ID" n2-draft
 
 #------------------------------------------------------------
 echo ""
@@ -872,33 +668,32 @@ else
   fail "Named KA publish failed: promo-doc=${PUBLISH_DOC:0:180} api-draft=${PUBLISH_API:0:180}"
 fi
 
-echo "--- 15b: Verify VM data on Node 1 ---"
-sleep 3
-N1_VM_CT=$(sharing_api_observe "${N1_PORT}" "SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }" cnt count "{\"contextGraphId\":\"$CG3_ID\",\"view\":\"verifiable-memory\"}") || devnet_observation_abort
-devnet_count_at_least "$N1_VM_CT" 1 && ok "Node 1 has $N1_VM_CT entities in VM" || warn "Node 1 VM query is empty immediately after publish"
+echo "--- 15b: The published entity is in VM on Nodes 1, 2 and 3 ---"
+# Nodes 2 and 3 have no part in this project: a public graph's VM is for every node.
+for port_label in "${N1_PORT}:Node1" "${N2_PORT}:Node2" "${N3_PORT}:Node3"; do
+  label="${port_label##*:}"
+  sharing_expect_count fail "$label read of VM data" "$label has the published entity in VM (after {polls} polls)" "$label has no published entity in VM after 60s" \
+    "${port_label%%:*}" 60 1 "$API1_QUERY" name rows "$VM3"
+done
 
-echo "--- 15c: Verify specific entities in VM ---"
-N1_VM_API_CT=$(sharing_api_observe "${N1_PORT}" "SELECT ?name WHERE { <urn:promote-test:api1> <http://schema.org/name> ?name }" name rows "{\"contextGraphId\":\"$CG3_ID\",\"view\":\"verifiable-memory\"}") || devnet_observation_abort
-devnet_count_at_least "$N1_VM_API_CT" 1 && ok "API entity visible in VM" || warn "API entity not in VM ($N1_VM_API_CT) — may not have been in SWM"
-
-echo "--- 15d: VM data syncs to Node 2 ---"
-# Node 2 should pick up VM data via gossip/sync even if not on the allowlist for this project
-# (VM is published on-chain and available to all nodes)
-sharing_expect_count warn "Node 2 read of VM data" "Node 2 received VM data ({value} entities, after {polls}s)" "Node 2 missing VM data after 20s — VM sync may need more time" \
-  "${N2_PORT}" 20 1 "SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }" cnt count "{\"contextGraphId\":\"$CG3_ID\",\"view\":\"verifiable-memory\"}"
-
-echo "--- 15e: Node 3 also has VM data (VM is public/on-chain) ---"
-sharing_expect_count warn "Node 3 read of VM data" "Node 3 received VM data ({value} entities, after {polls}s)" "Node 3 missing VM data after 20s — VM sync may need more time" \
-  "${N3_PORT}" 20 1 "SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }" cnt count "{\"contextGraphId\":\"$CG3_ID\",\"view\":\"verifiable-memory\"}"
-
-echo "--- 15f: SWM still has data (clearAfter=false) ---"
-SWM_AFTER_CT=$(sharing_api_observe "${N1_PORT}" "SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }" cnt count "{\"contextGraphId\":\"$CG3_ID\",\"view\":\"shared-working-memory\"}") || devnet_observation_abort
-devnet_count_at_least "$SWM_AFTER_CT" 1 && ok "SWM retained after publish ($SWM_AFTER_CT entities)" || warn "SWM cleared despite clearAfter=false"
+echo "--- 15c: clearAfter=false: the published asset leaves SWM, the unpublished one stays ---"
+# A confirmed publish always takes the published triples out of shared memory;
+# clearAfter only decides about the shares that were not published.
+API1_LEFT=$(sharing_api_observe "${N1_PORT}" "$API1_QUERY" name rows "$SWM3") || devnet_observation_abort
+check "The published asset left SWM" "$API1_LEFT" "0"
+KEPT_LEFT=$(sharing_api_observe "${N1_PORT}" "$KEPT_QUERY" name rows "$SWM3") || devnet_observation_abort
+check "The unpublished asset stayed in SWM" "$KEPT_LEFT" "1"
 
 #------------------------------------------------------------
 echo ""
 echo "=== SECTION 16: Publish from Private Project (CG1) ==="
 echo ""
+
+if ! $N4_HAS_N2; then
+  # For the report of 6e only: registering CG1 starts a pass that brings missing shares.
+  N4_LATE=$(sharing_api_observe "$N4_PORT" "$N2SECRET_QUERY" name rows "$SWM") || devnet_observation_abort
+  echo "  $(($(date +%s) - N2_SHARED_AT))s after Node 2's share, before CG1 is registered, Node 4 has $N4_LATE row(s) of it"
+fi
 
 echo "--- 16pre: Register CG1 on-chain ---"
 REG_CG1=$(c -X POST "http://127.0.0.1:${N1_PORT}/api/context-graph/register" \
@@ -929,56 +724,56 @@ else
   fail "CG1 named KA publish failed: draft-beta=${PUB_CG1_BETA:0:180} doc-alpha=${PUB_CG1_DOC:0:180}"
 fi
 
-echo "--- 16b: Verify VM data on Node 1 for private CG ---"
-echo "--- 16b: Node 2 (participant) sees VM data ---"
-sharing_expect_count warn "Node 2 read of VM data for CG1" "Node 2 has VM data for CG1 ({value} entities, after {polls}s)" "Node 2 missing VM data for CG1 after 20s" \
-  "${N2_PORT}" 20 1 "SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }" cnt count "{\"contextGraphId\":\"$CG_ID\",\"view\":\"verifiable-memory\"}"
+echo "--- 16b: Every member has both published assets in VM ---"
+for port_label in "${N1_PORT}:Node1" "${N2_PORT}:Node2" "${N4_PORT}:Node4"; do
+  label="${port_label##*:}"
+  sharing_expect_count fail "$label read of draft-beta in VM" "$label has draft-beta in VM (after {polls} polls)" "$label has no draft-beta in VM after 60s" \
+    "${port_label%%:*}" 60 1 "$BETA_QUERY" name rows "$VM"
+  sharing_expect_count fail "$label read of doc-alpha in VM" "$label has doc-alpha in VM (after {polls} polls)" "$label has no doc-alpha in VM after 60s" \
+    "${port_label%%:*}" 60 1 "$DOC_QUERY" s rows "$VM"
+done
 
-echo "--- 16c: Node 4 (late joiner) sees VM data ---"
-sharing_expect_count warn "Node 4 read of VM data for CG1" "Node 4 has VM data for CG1 ({value} entities, after {polls}s)" "Node 4 missing VM data for CG1 after 20s" \
-  "${N4_PORT}" 20 1 "SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }" cnt count "{\"contextGraphId\":\"$CG_ID\",\"view\":\"verifiable-memory\"}"
-
-echo "--- 16d: Node 3 (excluded from private CG) reads no VM data ---"
+echo "--- 16c: Node 3 (excluded from private CG) reads and stores no VM data ---"
 # Node 3 is not on CG1's allowlist. Its node refuses the read and answers what
 # the count returns over no data: one row of 0, never an answer without rows.
-N3_PRIVATE_VM_CT=$(sharing_api_observe "${N3_PORT}" "SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }" cnt count "{\"contextGraphId\":\"$CG_ID\",\"view\":\"verifiable-memory\"}") || devnet_observation_abort
+N3_PRIVATE_VM_CT=$(sharing_api_observe "${N3_PORT}" "SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }" cnt count "$VM") || devnet_observation_abort
 check "Node 3 reads no VM data of private CG1" "$N3_PRIVATE_VM_CT" "0"
+# A refused read says nothing about what the node holds, so its store is read too.
+sharing_storage_absence "Node 3 stores nothing of the published doc-alpha" "$N1_PORT" "$N3_PORT" "SELECT ?s WHERE { GRAPH ?g { ?s $NAME \"DKG Sharing Test Document\" } }" s
+sharing_storage_absence "Node 3 stores nothing of the published draft-beta" "$N1_PORT" "$N3_PORT" \
+  "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?s), \"urn:sharing:beta\")) }" s
 
-echo "--- 16e: WM data still private after publish ---"
+echo "--- 16d: WM data still private after publish ---"
+# Node 1 still holds post-promo-draft in WM.
 for port_label in "${N2_PORT}:Node2" "${N4_PORT}:Node4" "${N3_PORT}:Node3"; do
-  port="${port_label%%:*}"
-  label="${port_label##*:}"
-  PEER_WM_CT=$(sharing_storage_observe "$port" "$WM_GRAPHS_QUERY" g rows) || devnet_observation_abort
-  check "$label still has 0 WM assertion graphs after publish" "$PEER_WM_CT" "0"
+  sharing_storage_absence "${port_label##*:} still has 0 WM graphs after publish" "$N1_PORT" "${port_label%%:*}" "$WM_GRAPHS_QUERY" g
 done
 
-echo "--- 16f: Publish with clearAfter=true, then verify SWM is empty ---"
+echo "--- 16e: clearAfter=true also clears the unpublished share ---"
 CLEAR_NAME="clear-after-smoke"
-c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets" \
-  -d "{\"contextGraphId\":\"$CG3_ID\",\"name\":\"$CLEAR_NAME\",\"quads\":[
-    $(ql 'urn:promote-test:clear-after' 'http://schema.org/name' 'Clear After Smoke')
-  ],\"finalize\":true,\"alsoShareSwm\":true}" > /dev/null
+CLEAR_QUERY="SELECT ?name WHERE { <urn:promote-test:clear-after> $NAME ?name }"
+wm_draft "$CLEAR_NAME written" "$N1_PORT" "$CG3_ID" "$CLEAR_NAME" "$(ql 'urn:promote-test:clear-after' 'http://schema.org/name' 'Clear After Smoke')" 1
+swm_share "$CLEAR_NAME shared" "$N1_PORT" "$CG3_ID" "$CLEAR_NAME"
+KEPT_BEFORE=$(sharing_api_observe "${N1_PORT}" "$KEPT_QUERY" name rows "$SWM3") || devnet_observation_abort
+check "The unpublished asset is in SWM before the publish" "$KEPT_BEFORE" "1"
 PUB_CLEAR=$(c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets/$CLEAR_NAME/vm/publish" \
   -d "{\"contextGraphId\":\"$CG3_ID\",\"options\":{\"clearAfter\":true}}")
-PUB_CLEAR_STATUS=$(json_get "$PUB_CLEAR" status)
-sleep 2
-SWM_CLEARED_CT=$(sharing_api_observe "${N1_PORT}" "SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }" cnt count "{\"contextGraphId\":\"$CG3_ID\",\"view\":\"shared-working-memory\"}") || devnet_observation_abort
-if [[ "$SWM_CLEARED_CT" == "0" ]]; then
-  ok "SWM cleared after publish with clearAfter=true"
-else
-  warn "SWM not cleared ($SWM_CLEARED_CT entities) — may retain data until publish is confirmed on-chain"
-fi
+case "$(json_get "$PUB_CLEAR" status)" in
+  confirmed|finalized) ok "$CLEAR_NAME published with clearAfter=true" ;;
+  *) fail "$CLEAR_NAME publish: ${PUB_CLEAR:0:200}" ;;
+esac
+SWM_CLEARED_CT=$(sharing_api_observe "${N1_PORT}" "SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }" cnt count "$SWM3") || devnet_observation_abort
+check "SWM is empty after the publish, the unpublished asset included" "$SWM_CLEARED_CT" "0"
 
-echo "--- 16g: VM still has data even after SWM cleared ---"
-VM_STILL_CT=0
-for _ in $(seq 1 30); do
-  VM_STILL_CT=$(sharing_api_observe "${N1_PORT}" "SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }" cnt count "{\"contextGraphId\":\"$CG3_ID\",\"view\":\"verifiable-memory\"}") || devnet_observation_abort
-  devnet_count_at_least "$VM_STILL_CT" 1 && break
-  sleep 1
+echo "--- 16f: VM still has the published assets after SWM was cleared ---"
+for query in "$API1_QUERY" "$CLEAR_QUERY"; do
+  sharing_expect_count fail "Node 1 read of VM after the clear" "A published asset is in VM after the clear" "VM misses a published asset 30s after the clear: $query" \
+    "$N1_PORT" 30 1 "$query" name rows "$VM3"
 done
-devnet_count_at_least "$VM_STILL_CT" 1 && ok "VM data persists after SWM clear ($VM_STILL_CT entities)" || fail "VM data lost after SWM clear"
 
 # Cleanup
+c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets/post-promo-draft/wm/discard" \
+  -d "{\"contextGraphId\":\"$CG_ID\"}" > /dev/null 2>&1
 c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets/promo-doc/wm/discard" \
   -d "{\"contextGraphId\":\"$CG3_ID\"}" > /dev/null 2>&1
 c -X POST "http://127.0.0.1:${N1_PORT}/api/knowledge-assets/api-draft/wm/discard" \
@@ -988,10 +783,9 @@ c -X POST "http://127.0.0.1:${N2_PORT}/api/knowledge-assets/n2-draft/wm/discard"
 
 #------------------------------------------------------------
 echo ""
-READ_RETRIES=$(wc -l < "$SHARING_RETRY_LOG" | tr -d ' ')
-if [ "$READ_RETRIES" -gt 0 ]; then
-  warn "$READ_RETRIES read(s) were asked again after a retryable read-authority 503 (API ports: $(sort "$SHARING_RETRY_LOG" | uniq -c | tr -s ' ' | tr '\n' ';'))"
-fi
+# Not a warning: the route documents this answer for a node whose read authority
+# is still settling, and a read that never got a real answer has stopped the suite.
+echo "  Reads asked again after a retryable read-authority 503: $(wc -l < "$SHARING_RETRY_LOG" | tr -d ' ') (API ports: $(sort "$SHARING_RETRY_LOG" | uniq -c | tr -s ' ' | tr '\n' ';'))"
 
 echo "============================================================"
 echo "TEST SUMMARY — Private Project Sharing & WM Isolation"

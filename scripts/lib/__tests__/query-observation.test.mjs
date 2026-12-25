@@ -484,10 +484,7 @@ test('endpoint resolver rejects a non-loopback API identity without emitting an 
 });
 
 for (const [operation, binding, predicate, scope, args] of [
-  ['rc_private_peer_privacy', 'o', 'email', {}, '19402'],
   ['rc_publisher_privacy', 'o', 'email', {}, ''],
-  ['rc_wm_privacy', 'name', 'name', {}, ''],
-  ['rc_subgraph_root_isolation', 'name', 'name', {}, ''],
   ['invite_outsider_privacy', 'o', 'name', { graphSuffix: '_shared_memory' }, ''],
 ]) for (const [name, response, http, expected] of [
   ['valid empty', empty, 200, 0],
@@ -507,11 +504,9 @@ fail(){ FAIL=1; echo FAIL; [ "$OPERATION" != invite_outsider_privacy ] || exit 1
 warn(){ echo WARN; }
 "$OPERATION" "$URL" fixture urn:private fixture "$ARGUMENT"
 exit "$FAIL"`, { PRIVACY: privacy, OPERATION: operation, URL: url, ARGUMENT: args });
-  const advisory = operation === 'rc_subgraph_root_isolation' && name === 'leaked row';
-  assert.equal(result.status, advisory ? 0 : expected, result.stderr);
+  assert.equal(result.status, expected, result.stderr);
   assert.deepEqual(request, { contextGraphId: 'fixture', ...scope,
     sparql: `SELECT ?${binding} WHERE { <urn:private> <http://schema.org/${predicate}> ?${binding} }` });
-  if (advisory) assert.match(result.stdout, /WARN/);
   if (expected === 0) assert.match(result.stdout, /PASS/);
   else assert.doesNotMatch(result.stdout, /PASS/);
   if (name.includes('error') || name === 'malformed' || name === 'missing binding') assert.match(result.stderr, /INCONCLUSIVE/);

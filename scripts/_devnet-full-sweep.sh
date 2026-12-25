@@ -38,6 +38,15 @@ fi
 
 declare -a RESULTS
 
+# The warnings a suite printed, one per line: "[WARN] ...", "[tag] WARN: ...",
+# "WARNING: ..." and "⚠ ...", without colours. Totals ("WARN: 3") and what node
+# itself prints ("Warning: ...") are none.
+suite_warnings() {
+  LC_ALL=C sed $'s/\033\\[[0-9;]*m//g' "$1" | LC_ALL=C grep -E \
+    '^ *(\[[^]]*\] *)*(\[WARN\]|WARN(ING)?:|⚠)' | LC_ALL=C grep -vE 'WARN(ING)?: *[0-9]+ *$' || true
+}
+
+WARNED=0
 START_TS=$(date +%s)
 echo "[sweep] Run started at $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
 echo "[sweep] Results dir: $RESULTS_DIR"
@@ -64,14 +73,23 @@ for id in "${SCRIPTS[@]}"; do
   LOGFILE="$RESULTS_DIR/${id}.log"
   if ( cd "$REPO_ROOT" && "$SCRIPTS_DIR/$script" ) > "$LOGFILE" 2>&1; then
     echo "[sweep] PASS: $id"
-    RESULTS+=("$id:PASS")
+    RESULT="$id:PASS"
   else
     EC=$?
     echo "[sweep] FAIL: $id (exit=$EC)"
     echo "[sweep]   last 15 lines:"
     tail -n 15 "$LOGFILE" | sed 's/^/    /'
-    RESULTS+=("$id:FAIL:$EC")
+    RESULT="$id:FAIL:$EC"
   fi
+  WARNINGS=$(suite_warnings "$LOGFILE")
+  if [ -n "$WARNINGS" ]; then
+    COUNT=$(printf '%s\n' "$WARNINGS" | wc -l | tr -d ' ')
+    echo "[sweep]   $COUNT warning(s) in $id:"
+    printf '%s\n' "$WARNINGS" | sed 's/^ */    /'
+    RESULT="$RESULT with $COUNT warning(s)"
+    WARNED=$((WARNED + 1))
+  fi
+  RESULTS+=("$RESULT")
 
   # Short settle between scripts so chain mining, gossip, and replication
   # have headroom — same logic as devnet-test-rfc38-all.sh.
@@ -89,13 +107,13 @@ FAILS=0
 for r in "${RESULTS[@]}"; do
   printf '  %-40s %s\n' "${r%%:*}" "${r#*:}"
   case "$r" in
-    *:PASS) ;;
+    *:PASS*) ;;
     *) FAILS=$((FAILS + 1)) ;;
   esac
 done
 echo ""
 if [ "$FAILS" -eq 0 ]; then
-  echo "[sweep] ALL PASS (${#RESULTS[@]} scripts, ${ELAPSED}s)"
+  echo "[sweep] ALL PASS (${#RESULTS[@]} scripts, ${ELAPSED}s, $WARNED with warnings)"
   exit 0
 else
   echo "[sweep] $FAILS / ${#RESULTS[@]} scripts FAILED"
