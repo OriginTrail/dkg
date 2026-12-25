@@ -15,6 +15,7 @@ import { contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphDataUri
 import { GraphManager, type Quad } from '@origintrail-official/dkg-storage';
 import { assertContextGraphAuthorityIndexId, type ContextGraphAuthorityProjectionServedEvidence, type ContextGraphAuthoritySnapshot } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
+import { ContextGraphRegistrationInFlightError } from './internal/registration-for-publish.js';
 import { withCallerJoinStates } from './internal/context-graph-authority/approved-member-metadata-pending.js';
 import { buildSyncRequestEnvelope, type SyncPhase } from './sync/auth/request-build.js';
 import { claimedAgentSyncRequestSigner } from './sync/auth/request-signing.js';
@@ -1613,9 +1614,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
     const target = this.resolveContextGraphNameHashBindingTarget(requestedId);
     if (target === null) return undefined;
     if (this.contextGraphRegistrationsInFlight?.has(target.localId)) {
-      throw new Error(
-        `Context Graph "${target.localId}" registration is in flight; chain binding discovery is suspended`,
-      );
+      throw new ContextGraphRegistrationInFlightError(target.localId);
     }
 
     const currentBinding = this.contextGraphBindingState.currentBindingFor(
