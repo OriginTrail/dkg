@@ -38,7 +38,7 @@ test('the wanted asset and every core are separate demands', () => {
   assert.equal(judge([], ['1'], 'any', false).done, false);
 });
 
-async function devnet(t, receipts) {
+async function devnet(t, receipts, failures = { left: 0 }) {
   const dir = mkdtempSync(join(tmpdir(), 'dkg-proof-journal-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const core of [1, 2]) mkdirSync(join(dir, `node${core}`));
@@ -47,6 +47,10 @@ async function devnet(t, receipts) {
     let input = ''; req.on('data', c => input += c);
     req.on('end', () => {
       const { id, method, params } = JSON.parse(input);
+      if (failures.left > 0) {
+        failures.left--;
+        return res.end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message: 'busy' } }));
+      }
       res.end(JSON.stringify({ jsonrpc: '2.0', id, result: method === 'eth_blockNumber' ? '0x96' : receipts[params[0]] ?? null }));
     });
   });
@@ -85,6 +89,7 @@ test('only proofs after the baseline that the chain accepted are counted', async
 
   const landed = await check('5', 'any-core');
   assert.deepEqual([landed.status, landed.asset.core, landed.asset.txHash, landed.coresWithout], [0, '2', tx(4), ['1']]);
+  assert.deepEqual(landed.submitted, { 1: 3, 2: 1 }, 'every submitted row since the baseline, whatever its receipt');
   assert.equal((await check('6', 'any-core')).status, 1, 'another asset');
   assert.equal((await check('5', 'every-core')).status, 1, 'core 1 has no new proof');
 });
@@ -96,4 +101,19 @@ test('an unreadable baseline or an unreachable chain is not "no proof yet"', asy
   assert.equal((await net.run('baseline', net.dir, '1')).status, 2);
   writeFileSync(net.journal(1), jsonl(trail('5', 200, 1)));
   assert.equal((await net.run('check', net.dir, '{"afterBlock":1,"lines":{"1":0}}', 'any', 'any-core')).status, 2);
+});
+
+test('two failed chain reads in a row are repeated, the third ends the check and is named', async t => {
+  const failures = { left: 0 };
+  const net = await devnet(t, { [tx(1)]: { status: '0x1', to: CONTRACT } }, failures);
+  writeFileSync(net.journal(1), jsonl(trail('5', 200, 1)));
+  const check = () => net.run('check', net.dir, '{"afterBlock":150,"lines":{"1":0}}', '5', 'any-core');
+  failures.left = 2;
+  const repeated = await check();
+  assert.equal(repeated.status, 0, repeated.stderr);
+  failures.left = 3;
+  const ended = await check();
+  assert.deepEqual([ended.status, ended.stdout], [2, '']);
+  assert.ok(ended.stderr.includes(`eth_getTransactionReceipt(${tx(1)}) failed 3 times in a row`), ended.stderr);
+  assert.ok(ended.stderr.includes('busy'), ended.stderr);
 });

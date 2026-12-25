@@ -13,11 +13,14 @@
 //   baseline <devnetDir> <core>...            prints {"afterBlock":N,"lines":{"1":L,...}}
 //   check <devnetDir> <baseline> <kaId|any> <every-core|any-core>
 //     exit 0: the wanted proofs are there. 1: not yet. 2: cannot be read.
-//     Prints {"asset":proof|null,"proofs":[...],"coresWithout":[...],"last":{...}}.
+//     Prints {"asset":proof|null,"proofs":[...],"coresWithout":[...],"submitted":{...},"last":{...}}.
+//     `submitted` is each core's number of submitted rows since the baseline, whatever
+//     their period: what the core's own counter must have grown by at least.
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const READ_ATTEMPTS = 3;
 const STEPS = ['challenge', 'extracted', 'built', 'submitted'];
 const journalPath = (devnetDir, core) => join(devnetDir, `node${core}`, 'random-sampling.wal');
 
@@ -54,14 +57,29 @@ export function judge(proofs, cores, wantedKa, everyCore) {
   return { done, asset, coresWithout };
 }
 
-async function rpc(method, params) {
+async function readOnce(method, params) {
   const response = await fetch(`http://127.0.0.1:${process.env.HARDHAT_PORT || 8545}`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: AbortSignal.timeout(20_000),
   });
   const body = await response.json();
-  if (body.error || !('result' in body)) throw new Error(`${method}: ${JSON.stringify(body.error ?? body)}`);
+  if (body.error || !('result' in body)) throw new Error(JSON.stringify(body.error ?? body));
   return body.result;
+}
+
+/** One chain read. A busy chain may miss one: only the third failure in a row counts, and names the read. */
+async function rpc(method, params) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await readOnce(method, params);
+    } catch (error) {
+      if (attempt === READ_ATTEMPTS) {
+        throw new Error(`${method}(${params.join(', ')}) failed ${attempt} times in a row, last with: `
+          + (error?.cause?.message || error?.message || error));
+      }
+      await new Promise(resolve => setTimeout(resolve, 1_000));
+    }
+  }
 }
 
 function randomSamplingAddress() {
@@ -80,9 +98,11 @@ async function check(devnetDir, { afterBlock, lines }, wantedKa, everyCore) {
   const contract = randomSamplingAddress();
   const cores = Object.keys(lines);
   const proofs = [];
+  const submitted = {};
   const last = {};
   for (const core of cores) {
     const rows = parseRows(journalLines(devnetDir, core).slice(lines[core]));
+    submitted[core] = rows.filter(row => row.status === 'submitted').length;
     const latest = rows.at(-1);
     last[core] = latest ? `${latest.status} kaId=${latest.kaId ?? '-'} period=${latest.periodStartBlock}`
       + `${latest.error ? ` (${latest.error.code})` : ''}` : 'nothing since the baseline';
@@ -92,7 +112,7 @@ async function check(devnetDir, { afterBlock, lines }, wantedKa, everyCore) {
     }
   }
   const { done, ...verdict } = judge(proofs, cores, wantedKa, everyCore);
-  return { done, answer: { ...verdict, proofs, last } };
+  return { done, answer: { ...verdict, proofs, submitted, last } };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

@@ -25,8 +25,8 @@
 #      one of those proofs is of the asset from step 2. Proofs from before the
 #      baseline never count (lib/devnet-proof-journal.mjs has the exact rule,
 #      which includes the receipt of the transaction).
-#   4. Checks that the status route of the core that proved the asset counted
-#      the proof.
+#   4. Checks that every core's status route counted all the proofs that its
+#      journal has since the baseline.
 #   5. Reads the on-chain proof-period score of each core's proof: 0 fails.
 #
 # Exit codes:
@@ -205,17 +205,22 @@ ASSET_TX=$(devnet_json_field "$SEEN" '.asset.txHash')
 log "Core $ASSET_CORE proved the published asset: tx=$ASSET_TX"
 log "Proofs since the baseline: $(devnet_json_field "$SEEN" '.proofs.map(p => `core${p.core}: cg ${p.cgId} period ${p.periodStartBlock}`).join(", ")')"
 
-# --- 4. The status route counted it -------------------------------------------
+# --- 4. The status routes counted them ----------------------------------------
 
-# The journal row is written just before the loop's counter, so allow a moment.
-COUNT_NOW=""
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-  COUNT_NOW=$(submitted_count "$ASSET_CORE") || COUNT_NOW=""
-  [ "${COUNT_NOW:-0}" -gt "${COUNT_BEFORE[$ASSET_CORE]:-0}" ] && break
-  sleep 1
+# A core writes the journal row just before it counts, so allow a moment.
+for n in $(seq 1 $NUM_CORE_NODES); do
+  LANDED=$(devnet_json_field "$SEEN" ".submitted[$n]")
+  WANTED=$(( ${COUNT_BEFORE[$n]:-0} + LANDED ))
+  COUNT_NOW=""
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    COUNT_NOW=$(submitted_count "$n") || COUNT_NOW=""
+    [ "${COUNT_NOW:-0}" -ge "$WANTED" ] && break
+    sleep 1
+  done
+  [ "${COUNT_NOW:-0}" -ge "$WANTED" ] \
+    || fail "core $n landed $LANDED proof(s) since the baseline, but its status route reports submittedCount=${COUNT_NOW:-unreadable} (before: ${COUNT_BEFORE[$n]:-0}, expected at least $WANTED)"
 done
-[ "${COUNT_NOW:-0}" -gt "${COUNT_BEFORE[$ASSET_CORE]:-0}" ] \
-  || fail "core $ASSET_CORE landed proof $ASSET_TX, but its status route still reports submittedCount=${COUNT_NOW:-unreadable} (before: ${COUNT_BEFORE[$ASSET_CORE]:-0})"
+log "Every core's status route counted its proofs"
 
 # --- 5. Each of these proofs earned a score -----------------------------------
 

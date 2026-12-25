@@ -19,7 +19,8 @@ devnet_proof_baseline() {
 # Each round mines past the next proof period (100 blocks on the devnet), then
 # gives the Cores 15 seconds (three of their ticks). Prints what the journal
 # check saw last. Status 0: the wanted proofs landed. 1: not within the rounds.
-# 2: the journals or the chain could not be read.
+# 2: the journals could not be read, or a chain read failed three times in a row
+# (the message on stderr names it).
 devnet_wait_for_proofs() {
   local baseline="$1" ka="$2" cores="$3" rounds="${4:-12}" round poll status answer=""
   for round in $(seq 1 "$rounds"); do
