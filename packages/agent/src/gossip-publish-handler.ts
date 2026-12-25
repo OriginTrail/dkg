@@ -26,7 +26,7 @@ import {
   generateGraphKnowledgeAssetMetadata,
   resolveKnowledgeAssetWorkspaceHead,
   workspacePublicQuadsDigest,
-  shouldApplyMaterialization,
+  admitRootScopedMetadata, keepsRootScopedMetadata, shouldApplyMaterialization,
   withMaterializationLock,
   writeMaterializedVersion,
   validatePublishRequest, parseSimpleNQuads, ensureSubGraphRegistration, assertWritableQuadTerms, assertNoReceivedProtocolMetadata,
@@ -634,14 +634,14 @@ export class GossipPublishHandler {
             if (!verified) {
               const confirmed = await this.store.query(
                 `ASK { GRAPH <${assertSafeIri(metaGraph)}> { ` +
-                  `<${assertSafeIri(graphPublish.scope.ual)}> ` +
-                  `<http://dkg.io/ontology/status> "confirmed" } }`,
+                  `<${assertSafeIri(graphPublish.scope.ual)}> <http://dkg.io/ontology/status> "confirmed" } }`,
                 { source: 'agent.gossipPublish.confirmedGuard' },
               );
               if (confirmed.type === 'boolean' && confirmed.value) {
                 return 'stale' as const;
               }
             }
+            if (await keepsRootScopedMetadata(this.store, request.contextGraphId, graphPublish.scope.ual)) return 'stale' as const;
             if (!(await shouldApplyMaterialization(
               this.store,
               metaGraph,
@@ -768,7 +768,7 @@ export class GossipPublishHandler {
         // heartbeat grows `agents/_meta` without bound and stalls offset-0
         // sync (the agents slice of #1221), so skip the tracking write here.
         if (!isAgentRegistryContextGraph(request.contextGraphId)) {
-          const metaQuads = generateTentativeMetadata(kcMeta, kaMetadata);
+          const metaQuads = await admitRootScopedMetadata(this.store, generateTentativeMetadata(kcMeta, kaMetadata));
           await this.store.insert(metaQuads);
           this.callbacks.markCgMetaDirtyFromQuads?.(metaQuads);
         }

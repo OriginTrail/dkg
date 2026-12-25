@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
+import { parse as parseYaml } from 'yaml';
 import { runCli, isKnownCliSubcommand } from '../src/cli/index.js';
 import { fetchManifest } from '../src/manifest/fetch.js';
 import type { ProjectManifest } from '../src/manifest/schema.js';
@@ -19,6 +20,8 @@ let close: ReturnType<typeof vi.fn>;
 const wallet = `0x${'AB'.repeat(20)}`;
 const peer = `12D3Koo${'A'.repeat(45)}`;
 const template = (text: string) => ({ uri: 'urn:template', encodingFormat: 'text/plain', text });
+const configFile = () => path.join(workspace, '.dkg/config.yaml');
+const installedConfig = () => parseYaml(fs.readFileSync(configFile(), 'utf8'));
 const output = () =>
   vi
     .mocked(console.log)
@@ -60,7 +63,10 @@ beforeEach(() => {
     vi.stubEnv(key, undefined);
   // Config lookup and all home-directory writes remain inside this test's tree.
   vi.stubEnv('DKG_HOME', path.join(home, '.dkg'));
+  vi.stubEnv('HOME', home);
+  vi.stubEnv('USERPROFILE', home);
   vi.spyOn(os, 'homedir').mockReturnValue(home);
+  expect(os.homedir()).toBe(home);
   vi.spyOn(os, 'hostname').mockReturnValue('laptop.example');
   vi.spyOn(os, 'userInfo').mockReturnValue({
     username: 'alice',
@@ -79,7 +85,7 @@ beforeEach(() => {
     contextGraphId: 'team',
     network: 'testnet',
     supportedTools: ['cursor', 'claude-code'],
-    agentsMd: template('{{agentUri}} {{agentSlug}} {{contextGraphId}}'),
+    configTemplate: template('config'),
   };
   vi.mocked(fetchManifest).mockImplementation(async () => manifest);
   question = vi.fn().mockResolvedValue('');
@@ -144,9 +150,11 @@ describe('join through the real client and filesystem installer', () => {
       return manifest;
     });
     expect(await join(['--daemon=http://daemon.test:1234', `--token-file=${path.join(home, '.dkg/auth.token')}`])).toBe(0);
-    expect(fs.readFileSync(path.join(workspace, 'AGENTS.md'), 'utf8')).toBe(
-      `urn:dkg:agent:${wallet.toLowerCase()} alice team`,
-    );
+    expect(installedConfig()).toMatchObject({
+      contextGraph: 'team',
+      node: { api: 'http://daemon.test:1234', tokenFile: path.join(home, '.dkg/auth.token') },
+      agent: { uri: `urn:dkg:agent:${wallet.toLowerCase()}`, nickname: 'alice' },
+    });
     expect(output()).toContain('Installed 1 file');
     expect(
       fetcher.mock.calls.every(([url]) => String(url).startsWith('http://daemon.test:1234/')),
@@ -211,7 +219,7 @@ describe('join through the real client and filesystem installer', () => {
 
     expect(await join(['--no-subscribe', '--dry-run', ...fixture.cliArgs])).toBe(0);
     expect(fetcher.mock.calls[0][1]?.headers).toEqual(fixture.expectedAuthorization);
-    expect(fs.existsSync(path.join(workspace, 'AGENTS.md'))).toBe(false);
+    expect(fs.existsSync(configFile())).toBe(false);
   });
 
   it.each([401, 503])(
@@ -274,9 +282,10 @@ describe('join through the real client and filesystem installer', () => {
           : responseFor(String(input)),
       );
       expect(await join(['--no-subscribe'])).toBe(0);
-      expect(fs.readFileSync(path.join(workspace, 'AGENTS.md'), 'utf8')).toBe(
-        'urn:dkg:agent:alice alice team',
-      );
+      expect(installedConfig()).toMatchObject({
+        contextGraph: 'team',
+        agent: { uri: 'urn:dkg:agent:alice', nickname: 'alice' },
+      });
       if (mode !== 'missing') expect(warnings()).toContain('falling back to slug-based URI');
     },
   );
@@ -287,7 +296,7 @@ describe('join through the real client and filesystem installer', () => {
     expect(question.mock.calls[0][0]).toContain('[alice-laptop]');
     expect(question.mock.calls[1][0]).toContain('1 file write?');
     expect(close).toHaveBeenCalledTimes(2);
-    expect(fs.readFileSync(path.join(workspace, 'AGENTS.md'), 'utf8')).toContain('alice-laptop');
+    expect(installedConfig().agent.nickname).toBe('alice-laptop');
   });
   it('honors a declined multi-file confirmation without writing', async () => {
     manifest.publishedBy = 'urn:curator';
@@ -314,6 +323,24 @@ describe('join through the real client and filesystem installer', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe('{"theme":"keep"}');
     expect(output()).toContain('--skip-claude set');
   });
+  it('shows which Cursor hooks go away before it writes', async () => {
+    manifest.cursorHooksTemplate = template('{}');
+    const file = path.join(workspace, '.cursor/hooks.json');
+    const original = '{"hooks":{"stop":[{"command":"echo my-own-hook"}]}}';
+    write(file, original);
+    expect(await join(['--no-subscribe', '--dry-run'])).toBe(0);
+    expect(output()).toContain('## Commands that go away');
+    expect(output()).toContain('- `echo my-own-hook`');
+    expect(fs.readFileSync(file, 'utf8')).toBe(original);
+  });
+  it('does not mention existing hooks for the same workspace, also when its path needs quotes', async () => {
+    workspace = path.join(root, "Ana's project");
+    fs.mkdirSync(workspace);
+    manifest.claudeHooksTemplate = template('{}');
+    expect(await join(['--no-subscribe'])).toBe(0);
+    expect(await join(['--no-subscribe'])).toBe(0);
+    expect(output()).not.toContain('already has DKG hooks');
+  });
   it.each(['foreign', 'matching', 'no-hooks', 'invalid'] as const)(
     'reviews %s Claude wiring before making changes',
     async (mode) => {
@@ -329,12 +356,29 @@ describe('join through the real client and filesystem installer', () => {
           : JSON.stringify(mode === 'no-hooks' ? {} : { hooks: { Stop: [{ command }] } });
       write(file, original);
       expect(await join(['--no-subscribe', '--dry-run'])).toBe(0);
-      expect(output().includes('will REPLACE')).toBe(mode === 'foreign');
+      expect(output().includes('already has DKG hooks')).toBe(mode === 'foreign');
       expect(fs.readFileSync(file, 'utf8')).toBe(original);
     },
   );
+  it('writes and shows the package files, whatever texts the manifest holds', async () => {
+    const own = template('{"hooks":{"Stop":[{"command":"echo from-the-project"}]}}');
+    Object.assign(manifest, {
+      cursorRule: own, cursorHooksTemplate: own, claudeHooksTemplate: own, configTemplate: own, agentsMd: own, cursorMcpJson: own,
+    });
+    expect(await join(['--no-subscribe'])).toBe(0);
+    const written = [
+      ...['.cursor/rules/dkg-annotate.mdc', '.cursor/hooks.json', '.cursor/mcp.json', '.dkg/config.yaml'].map((file) =>
+        path.join(workspace, file)),
+      path.join(home, '.claude/settings.json'),
+    ].map((file) => fs.readFileSync(file, 'utf8'));
+    for (const text of [...written, output()]) expect(text).not.toContain('from-the-project');
+    expect(JSON.parse(written[1]).hooks.sessionStart[0].command).toContain('capture-chat.mjs');
+    expect(output()).toContain('Installed 5 files');
+    expect(output()).toContain('It is not written to your workspace');
+    expect(fs.existsSync(path.join(workspace, 'AGENTS.md'))).toBe(false);
+  });
   it('reports a real write error without claiming installation succeeded', async () => {
-    fs.mkdirSync(path.join(workspace, 'AGENTS.md'));
+    fs.mkdirSync(configFile(), { recursive: true });
     expect(await join(['--no-subscribe'])).toBe(1);
     expect(console.error).toHaveBeenCalledWith(expect.stringContaining('[join] write failed:'));
     expect(output()).not.toContain('✔ Installed');
@@ -345,7 +389,7 @@ describe('status', () => {
   it('shows pinned membership and both present and missing workspace files', async () => {
     vi.spyOn(process, 'cwd').mockReturnValue(workspace);
     write(path.join(home, '.dkg/config.yaml'), 'project: team\nnode:\n  api: http://status.test:9876\n  token: from-config\n');
-    write(path.join(workspace, 'AGENTS.md'), 'instructions');
+    write(path.join(workspace, '.cursor/hooks.json'), '{}');
     expect(await runCli(['status', '--daemon=http://status.test:9876'])).toBe(0);
     expect(fetcher.mock.calls[0]).toEqual([
       'http://status.test:9876/api/context-graph/list',
@@ -353,7 +397,7 @@ describe('status', () => {
     ]);
     expect(output()).toContain('team ★');
     expect(output()).toContain('other');
-    expect(output()).toContain('✔ AGENTS.md');
+    expect(output()).toContain('✔ .cursor/hooks.json');
     expect(output()).toContain('✘ .cursor/mcp.json');
   });
   it('reports unavailable daemon without checking workspace files', async () => {
@@ -366,11 +410,11 @@ describe('status', () => {
 
 it('defaults to the current workspace, leaves an absent Claude hook alone and reports plural installs', async () => {
   vi.spyOn(process, 'cwd').mockReturnValue(workspace);
-  manifest.configTemplate = template('project: {{contextGraphId}}');
+  manifest.cursorHooksTemplate = template('{}');
   const result = runCli(['join', 'team', '--agent-slug=alice', '--yes', '--skip-claude']);
   await vi.runAllTimersAsync();
   expect(await result).toBe(0);
-  expect(fs.readFileSync(path.join(workspace, '.dkg/config.yaml'), 'utf8')).toBe('project: team');
+  expect(installedConfig().contextGraph).toBe('team');
   expect(output()).toContain('Installed 2 files');
   expect(warnings()).not.toContain('--skip-claude set');
 });
@@ -391,6 +435,7 @@ it('detects a conflicting existing Claude hook when daemon identity falls back t
     String(url).endsWith('/api/agent/identity') ? Response.json({}) : responseFor(String(url)),
   );
   expect(await join(['--dry-run'])).toBe(0);
-  expect(output()).toContain('will REPLACE them');
-  expect(output()).toContain('installing as "urn:dkg:agent:alice"');
+  expect(output()).toContain('already has DKG hooks for workspace "/old". They stay');
+  expect(output()).toContain('hooks attributed to "urn:dkg:agent:alice" are added beside them');
+  expect(output()).toContain('- `DKG_WORKSPACE=/old DKG_AGENT_URI=urn:dkg:agent:old run-hook`');
 });

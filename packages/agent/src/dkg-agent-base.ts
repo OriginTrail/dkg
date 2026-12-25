@@ -221,7 +221,7 @@ import { clearDischargedStorageAckCopies, type StorageAckCopyCleanupWriter,
   VerifyCollector, VerifyProposalHandler, buildVerificationMetadata,
   resolveWorkspaceAgentRecipients,
   computeTripleHashV10 as computeTripleHash, computeFlatKCRootV10 as computeFlatKCRoot, skolemizeByEntity, isReservedSubject, computePrivateRootV10 as computePrivateRoot,
-  canonicalPublishPayload,
+  canonicalPublishPayload, admitRootScopedMetadata,
   resolveLiftWorkspaceSlice,
   validateLiftPublishPayload,
   subtractFinalizedExactQuads,
@@ -1594,7 +1594,7 @@ export class DKGAgentBase {
    * a literal over the protocol size limit are dropped + tombstoned BEFORE the insert, so the sync cursor can pass them. */
   protected async insertSyncedQuadsAndInvalidateListCache(quads: Quad[], { fromPeerId, ...options }: QueryOptions & { fromPeerId?: string } = {}): Promise<void> {
     const admitted = await admitPeerMetadata(this as unknown as PeerMetadataHost, quads, fromPeerId);
-    const { quads: kept, publishedElsewhere } = await withoutOwnAssetRecords(this.store, admitted.quads, () => [...this.localAgents.keys(), this.defaultAgentAddress, this.node.peerId], options);
+    const { quads: kept, publishedElsewhere } = await withoutOwnAssetRecords(this.store, await admitRootScopedMetadata(this.store, admitted.quads, options), () => [...this.localAgents.keys(), this.defaultAgentAddress, this.node.peerId], options);
     const inserted = await storeAgentProfileQuads(this.store, kept, (writes) => insertWithOversizeGuard(
       (kept) => this.store.insert(kept, options),
       writes, { recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam) }, 'durable-sync',

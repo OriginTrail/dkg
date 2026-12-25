@@ -35,6 +35,7 @@ import {
 import { handleOpenclawRoutes } from '../src/daemon/routes/openclaw.js';
 import { mergeOpenClawConfig, type AdapterEntryConfig } from '@origintrail-official/dkg-adapter-openclaw';
 import type { DkgConfig } from '../src/config.js';
+import { requestAuthentication } from './_helpers/request-authentication.js';
 
 // Default entryConfig fixture matching the shape `runSetup` builds at
 // Step 5 — same values setup writes into plugins.entries.adapter-openclaw.config.
@@ -123,6 +124,7 @@ function makeOpenClawRouteContext(
       bridgeAuthToken: 'bridge-token',
       extractionStatus: new Map(),
       path,
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
       requestAgentAddress: '0x0000000000000000000000000000000000000001',
     } as any,
     res,

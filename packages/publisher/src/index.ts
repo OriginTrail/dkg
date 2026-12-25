@@ -597,6 +597,7 @@ export { overlayLocallyAuthenticatedGraphKnowledgeAssetMetadataV1 } from './grap
 
 export { withMaterializationLocks } from './materialization-lock-group.js';
 export { readCurrentAssertionVersion } from './materialization-assertion-version.js';
+export { admitRootScopedMetadata, keepsRootScopedMetadata, readStoredAsset } from './root-scoped-metadata.js';
 
 export { classifyQueuedSharePreparation } from './bind-promote-recovery.js';
 export type { ACKDiagnosticSummary } from './ack-diagnostics.js';
