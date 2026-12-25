@@ -146,6 +146,29 @@ function makeAdapter(
   return { adapter, liveScans };
 }
 
+/** What the poller's `contextGraphDiscovery` lane asks for in one scan. */
+const DISCOVERY_PAIR = ['NameClaimed', 'ContextGraphCreated'] as const;
+/** Only its presence matters: a Hub that binds the registry has a handle here. */
+const NAME_REGISTRY = {};
+
+/** Lends block 100 for every request, and records what each one asked for. */
+function countLeaseReads(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  adapter: any,
+  beforeAnswer?: () => void,
+): Array<readonly [identity: unknown, freshness: unknown]> {
+  const reads: Array<readonly [unknown, unknown]> = [];
+  adapter.attachChainEventLog({
+    ...adapter.chainEventLog!,
+    readEventScanLease: async (identity: unknown, freshness: unknown) => {
+      reads.push([identity, freshness]);
+      beforeAnswer?.();
+      return { throughBlockNumber: 100, holds: async () => true };
+    },
+  });
+  return reads;
+}
+
 async function collect(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   adapter: any,
@@ -169,12 +192,12 @@ describe('listenForEvents over the one log', () => {
       ...binding,
       readEventScanLease: async (identity: unknown) => {
         received = identity;
-        return { throughBlockNumber: 100, blocksBehindHead: 40, holds: async () => true };
+        return { throughBlockNumber: 100, coveredFromBlock: 60, blocksBehindHead: 40, holds: async () => true };
       },
     });
 
     const lease = await adapter.acquireEventScanHorizonLease(['ContextGraphCreated']);
-    expect(lease).toMatchObject({ throughBlockNumber: 100, blocksBehindHead: 40 });
+    expect(lease).toMatchObject({ throughBlockNumber: 100, coveredFromBlock: 60, blocksBehindHead: 40 });
     await expect(lease!.holds()).resolves.toBe(true);
     expect(received).toEqual({
       eventType: 'ContextGraphCreated',
@@ -184,25 +207,109 @@ describe('listenForEvents over the one log', () => {
     adapter.destroy();
   });
 
-  it('refuses sole unsupported and mixed event sets before consulting the log', async () => {
+  it('refuses sole unsupported and other mixed event sets before consulting the log', async () => {
     const { adapter } = makeAdapter(seededStore(100, []));
-    const binding = adapter.chainEventLog!;
-    let reads = 0;
-    adapter.attachChainEventLog({
-      ...binding,
-      readEventScanLease: async () => {
-        reads += 1;
-        return { throughBlockNumber: 100, holds: async () => true };
-      },
-    });
+    const reads = countLeaseReads(adapter);
 
-    await expect(adapter.acquireEventScanHorizonLease(['AllowListUpdated']))
-      .resolves.toBeUndefined();
-    await expect(adapter.acquireEventScanHorizonLease([
-      'NameClaimed',
-      'ContextGraphCreated',
-    ])).resolves.toBeUndefined();
-    expect(reads).toBe(0);
+    for (const eventTypes of [
+      [],
+      ['AllowListUpdated'],
+      ['NameClaimed'],
+      ['NameClaimed', 'AllowListUpdated'],
+      ['ContextGraphCreated', 'KnowledgeAssetRegisteredToContextGraph'],
+      ['NameClaimed', 'ContextGraphCreated', 'KnowledgeAssetRegisteredToContextGraph'],
+    ]) {
+      await expect(adapter.acquireEventScanHorizonLease(eventTypes)).resolves.toBeUndefined();
+    }
+    expect(reads).toEqual([]);
+    adapter.destroy();
+  });
+
+  // The discovery lane asks for both events in one scan. `NameClaimed` belongs
+  // to a registry that the log does not index and that most Hubs do not bind.
+  it('lends the discovery pair the ContextGraphCreated horizon when the Hub binds no name registry', async () => {
+    const { adapter, liveScans } = makeAdapter(seededStore(100, [creationRow(50, 7n)]));
+    const reads = countLeaseReads(adapter);
+
+    const lease = await adapter.acquireEventScanHorizonLease(DISCOVERY_PAIR);
+    expect(lease).toMatchObject({ throughBlockNumber: 100 });
+    await expect(lease!.holds()).resolves.toBe(true);
+    expect(reads).toEqual([[{
+      eventType: 'ContextGraphCreated',
+      contextGraphStorageAddress: CG_STORAGE,
+      topic0: cgInterface.getEvent('ContextGraphCreated')!.topicHash.toLowerCase(),
+    }, { maxHeadAgeMs: 15_000 }]]);
+
+    // The range it lends is served without a request, for the whole pair.
+    const events = await collect(adapter, DISCOVERY_PAIR, 10, lease!.throughBlockNumber);
+    expect(events).toHaveLength(1);
+    expect(liveScans).toEqual([]);
+    adapter.destroy();
+  });
+
+  it('keeps the live scan for the discovery pair when the Hub binds a name registry', async () => {
+    const { adapter } = makeAdapter(seededStore(100, []));
+    adapter.contracts.contextGraphNameRegistry = NAME_REGISTRY;
+    const reads = countLeaseReads(adapter);
+
+    await expect(adapter.acquireEventScanHorizonLease(DISCOVERY_PAIR)).resolves.toBeUndefined();
+    expect(reads).toEqual([]);
+    adapter.destroy();
+  });
+
+  it('does not take a registry it has not looked up yet for one the Hub does not bind', async () => {
+    const { adapter } = makeAdapter(seededStore(100, []));
+    const reads = countLeaseReads(adapter);
+    adapter.initialized = false;
+
+    await expect(adapter.acquireEventScanHorizonLease(DISCOVERY_PAIR)).resolves.toBeUndefined();
+    expect(reads).toEqual([]);
+    // The look-up is left to the live scan, which initializes the adapter anyway.
+    expect(adapter.initialized).toBe(false);
+    adapter.destroy();
+  });
+
+  it.each([
+    ['the Hub registers a name registry', 'ContextGraphNameRegistry'],
+    ['any other Hub entry changes', 'ShardingTableStorage'],
+  ])('ends the lease of the discovery pair when %s', async (_when, contractName) => {
+    const { adapter } = makeAdapter(seededStore(100, []));
+    countLeaseReads(adapter);
+    const pair = await adapter.acquireEventScanHorizonLease(DISCOVERY_PAIR);
+    const sole = await adapter.acquireEventScanHorizonLease(['KnowledgeAssetRegisteredToContextGraph']);
+
+    adapter.applyHubRotationEventName(contractName);
+    await expect(pair!.holds()).resolves.toBe(false);
+    // The other lanes read one contract, which did not move.
+    await expect(sole!.holds()).resolves.toBe(true);
+    adapter.destroy();
+  });
+
+  it('ends the lease of the discovery pair once a name registry is bound', async () => {
+    const { adapter } = makeAdapter(seededStore(100, []));
+    countLeaseReads(adapter);
+    const lease = await adapter.acquireEventScanHorizonLease(DISCOVERY_PAIR);
+
+    adapter.contracts.contextGraphNameRegistry = NAME_REGISTRY;
+    await expect(lease!.holds()).resolves.toBe(false);
+    adapter.destroy();
+  });
+
+  it('discards the lease of the discovery pair when a registry is bound while the log is read', async () => {
+    const { adapter } = makeAdapter(seededStore(100, []));
+    countLeaseReads(adapter, () => { adapter.contracts.contextGraphNameRegistry = NAME_REGISTRY; });
+
+    await expect(adapter.acquireEventScanHorizonLease(DISCOVERY_PAIR)).resolves.toBeUndefined();
+    adapter.destroy();
+  });
+
+  it('asks for a recent log for graph discovery only', async () => {
+    const { adapter } = makeAdapter(seededStore(100, []));
+    const reads = countLeaseReads(adapter);
+
+    await adapter.acquireEventScanHorizonLease(['ContextGraphCreated']);
+    await adapter.acquireEventScanHorizonLease(['KnowledgeAssetRegisteredToContextGraph']);
+    expect(reads.map(([, freshness]) => freshness)).toEqual([{ maxHeadAgeMs: 15_000 }, undefined]);
     adapter.destroy();
   });
 
