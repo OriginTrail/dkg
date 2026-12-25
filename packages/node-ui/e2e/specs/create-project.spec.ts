@@ -1,4 +1,6 @@
 import { test, expect } from '../fixtures/base.js';
+import { devnetApiFetch } from '../helpers/devnet.js';
+import { sel } from '../helpers/selectors.js';
 
 test.describe('Create Context Graph Modal (rc.12)', () => {
   test.beforeEach(async ({ shell, leftPanel, createProjectModal }) => {
@@ -108,4 +110,30 @@ test.describe('Create Context Graph Modal (rc.12)', () => {
     await leftPanel.clickNewProject();
     expect(await createProjectModal.isOpen()).toBe(true);
   });
+
+  // The graph is made on the real node, with the access that was picked, and opened. The dialog's
+  // last step, connecting a workspace, isn't covered here.
+  for (const { sharing, pick, listed } of [
+    { sharing: 'invite-only', pick: null, listed: 'private' },
+    { sharing: 'open', pick: /^Open/, listed: 'public' },
+  ]) {
+    test(`submitting creates ${sharing === 'open' ? 'an open' : 'an invite-only'} graph and opens it`, async ({ createProjectModal, leftPanel, page }) => {
+      const name = `UI ${sharing} ${Date.now()}`;
+      const choices = page.locator('.v10-form-group').filter({ hasText: 'Sharing' });
+      await expect(choices.getByRole('radio', { name: /^Invite-only/ }), 'a new graph is invite-only unless told otherwise').toBeChecked();
+      if (pick) await choices.getByRole('radio', { name: pick }).check();
+      await createProjectModal.fill(name, 'Made by a browser test');
+      await createProjectModal.submit();
+
+      // An error in the dialog is what a failed creation shows, so it's named with the open tab.
+      await expect.poll(async () => [
+        ...await createProjectModal.errorMsg.allInnerTexts(), ...await page.locator(sel.center.activeTab).allInnerTexts(),
+      ].join(' '), { message: 'the new graph is open', timeout: 60_000 }).toContain(name);
+      await expect.poll(() => leftPanel.getProjectNames(), { message: 'the sidebar lists the graph', timeout: 15_000 }).toContain(name);
+      const res = await devnetApiFetch('/api/context-graph/list');
+      const { contextGraphs } = (await res.json()) as { contextGraphs: Array<{ id: string; name: string; accessPolicy?: string }> };
+      const created = contextGraphs.filter((g) => g.name === name);
+      expect(created.map((g) => g.accessPolicy), 'the node has it once, with that access').toEqual([listed]);
+    });
+  }
 });
