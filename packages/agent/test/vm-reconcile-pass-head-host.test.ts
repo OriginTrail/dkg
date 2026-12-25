@@ -34,11 +34,16 @@ interface HostSeams {
 
 type LocalCandidate = 'none' | 'present' | 'confirmed-vm';
 
+/** The index's answer for a graph whose assets carry their positions as ids. */
+const listOf = (assets: number, blockNumber: number): IndexedContextGraphCount => ({
+  count: BigInt(assets), lastKaId: assets === 0 ? undefined : BigInt(assets - 1), blockNumber,
+});
+
 /** A subscribed public graph with `assets` registered assets, which its four peers don't have. */
 async function hostWithMissingAssets(assets: number) {
   const chainSays = { assets, head: 1_000 };
   const indexSays: { answer?: IndexedContextGraphCount } = {
-    answer: { count: BigInt(assets), blockNumber: 990 },
+    answer: listOf(assets, 990),
   };
   const h = await createVmRecoveryHostHarness({
     name: 'VmPassHead', localCgId, peers: PEERS, targetCount: assets + 1,
@@ -64,6 +69,8 @@ async function hostWithMissingAssets(assets: number) {
   const count = vi.fn(async (_contextGraphId: bigint) => BigInt(chainSays.assets));
   const indexed = vi.fn(async (_contextGraphId: bigint) => indexSays.answer);
   const head = vi.fn(async () => chainSays.head);
+  const position = vi.fn(async (_contextGraphId: bigint, index: bigint, _listed?: IndexedContextGraphCount) => index);
+  chain.getContextGraphKCAt = position;
   chain.getContextGraphKCCount = count;
   chain.getIndexedContextGraphKCCount = indexed;
   chain.getBlockNumber = head;
@@ -73,7 +80,6 @@ async function hostWithMissingAssets(assets: number) {
   /** Runs the agent's own check of each ordinal, over what `local` says the node holds of it. */
   const checkOrdinals = (local: (ordinal: number) => LocalCandidate) => {
     const verdict = { answer: 'no-swm' };
-    chain.getContextGraphKCAt = async (_contextGraphId, index) => index;
     chain.getDKGKnowledgeAssetsAddress = async () => KA_STORAGE;
     const rootReads = vi.fn(async () => new Uint8Array(32).fill(7));
     chain.getLatestMerkleRoot = rootReads;
@@ -93,11 +99,11 @@ async function hostWithMissingAssets(assets: number) {
   };
   /** Where a periodic pass leaves the watermark when the index answers it at `blockNumber`. */
   const watermarkAt = async (blockNumber: number, counted = assets) => {
-    indexSays.answer = { count: BigInt(counted), blockNumber };
+    indexSays.answer = listOf(counted, blockNumber);
     return (await runtime.dispatch(localCgId, 'periodic')).watermarkAfter;
   };
   return {
-    h, seams, chainSays, indexSays, runtime, passes, count, indexed, head, checkOrdinals, watermarkAt,
+    h, seams, chainSays, indexSays, runtime, passes, count, indexed, head, position, checkOrdinals, watermarkAt,
     /** News of the graph, and every pass that follows from it. */
     async news() {
       runtime.triggerLive(localCgId);
@@ -129,7 +135,26 @@ describe('chain reads of a VM sweep that repeats', () => {
     expect(host.passes).toHaveBeenCalledTimes(4);
     expect(host.count).toHaveBeenCalledTimes(1);
     expect(host.head).toHaveBeenCalledTimes(1);
-    expect(host.indexed).toHaveBeenCalledTimes(3);
+    expect(host.indexed).toHaveBeenCalledTimes(4);
+  });
+
+  it('takes positions from the index\'s list only while index and chain agree on it', async () => {
+    host = await hostWithMissingAssets(2);
+    host.checkOrdinals(() => 'none');
+    // What each visit of an asset hands the chain adapter; the comparison with the chain hands it nothing.
+    const listsOf = async (visit: () => Promise<unknown>) => {
+      host!.position.mockClear();
+      await visit();
+      return new Set(host!.position.mock.calls.filter(([, ordinal]) => ordinal === 0n).map(([,, listed]) => listed));
+    };
+    expect(await listsOf(host.news)).toEqual(new Set([listOf(2, 990)]));
+
+    // The index missed the first asset, so it has the two others a position too early.
+    host.chainSays.assets = 3;
+    host.indexSays.answer = { count: 2n, lastKaId: 2n, blockNumber: 1_010 };
+    host.letFetchPauseLapse();
+    expect(await listsOf(host.news)).toEqual(new Set([undefined]));
+    expect(new Set(host.h.fetched.flatMap(({ uals }) => uals))).toContain(host.h.targets[2]!.ual);
   });
 
   it('asks the chain in every pass when it has no index to ask', async () => {
@@ -150,27 +175,30 @@ describe('chain reads of a VM sweep that repeats', () => {
     host.chainSays.assets = 3;
     host.count.mockImplementationOnce(async () => {
       // The index walks the new block while the first pass runs.
-      host!.indexSays.answer = { count: 3n, blockNumber: 1_001 };
+      host!.indexSays.answer = listOf(3, 1_001);
       return 3n;
     });
     await host.news();
-    expect(host.count).toHaveBeenCalledTimes(1);
+    // The first pass was ahead of the index, so the second one compares the two again.
+    expect(host.passes.mock.calls.length).toBeGreaterThan(2);
+    expect(host.count).toHaveBeenCalledTimes(2);
     expect(new Set(host.h.fetched.flatMap(({ uals }) => uals))).toEqual(new Set([host.h.targets[2]!.ual]));
   });
 
-  it('finds an asset the index has walked in a periodic pass, without asking the chain', async () => {
+  it('finds an asset the index has walked in a periodic pass, and asks the chain once whether it is all', async () => {
     host = await hostWithMissingAssets(2);
     await host.news();
     host.letFetchPauseLapse();
     host.count.mockClear();
     host.head.mockClear();
 
-    host.indexSays.answer = { count: 3n, blockNumber: 1_010 };
+    host.chainSays.assets = 3;
+    host.indexSays.answer = listOf(3, 1_010);
     await host.runtime.dispatch(localCgId, 'periodic');
     await host.runtime.waitForIdle();
     expect(new Set(host.h.fetched.flatMap(({ uals }) => uals))).toEqual(new Set([host.h.targets[2]!.ual]));
-    expect(host.count).not.toHaveBeenCalled();
-    expect(host.head).not.toHaveBeenCalled();
+    expect(host.count).toHaveBeenCalledTimes(1);
+    expect(host.head).toHaveBeenCalledTimes(1);
   });
 
   it('shows an operator\'s request the chain as it is now', async () => {
@@ -263,12 +291,14 @@ describe('chain reads of a VM sweep that repeats', () => {
     host.checkOrdinals(() => 'confirmed-vm');
     await host.news();
     host.head.mockClear();
-    // The second asset is first seen in the index, at block 1,010.
+    // The second asset is new, so the chain counts once more, at block 1,012.
+    Object.assign(host.chainSays, { assets: 2, head: 1_012 });
     expect(await host.watermarkAt(1_010, 2)).toBe(1);
-    expect(await host.watermarkAt(1_014, 2)).toBe(1);
-    expect(await host.watermarkAt(1_015, 2)).toBe(2);
-    expect(host.count).toHaveBeenCalledTimes(1);
-    expect(host.head).not.toHaveBeenCalled();
+    expect(host.head).toHaveBeenCalledTimes(1);
+    expect(await host.watermarkAt(1_016, 2)).toBe(1);
+    expect(await host.watermarkAt(1_017, 2)).toBe(2);
+    expect(host.count).toHaveBeenCalledTimes(2);
+    expect(host.head).toHaveBeenCalledTimes(1);
   });
 
   it('completes an asset at the index\'s block when the head comes from an endpoint behind it', async () => {
