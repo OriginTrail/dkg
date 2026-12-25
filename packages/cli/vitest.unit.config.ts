@@ -373,6 +373,8 @@ export default defineConfig({
           // Deferred publisher startup retried after chain-unavailable failures, incl. real attempts against refused endpoints.
           'test/publisher-startup-retry.test.ts',
           'test/daemon-checkpoint-startup.test.ts',
+          // What /api/status, /api/info and the log exporter say about auto-update, from a real daemon boot on a fake agent.
+          'test/daemon-auto-update-status-wiring.test.ts',
           'test/publisher-availability.test.ts',
           'test/log-sink.test.ts',
           'test/log-lifecycle.test.ts',
