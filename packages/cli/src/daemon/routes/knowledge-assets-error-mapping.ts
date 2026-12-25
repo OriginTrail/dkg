@@ -103,8 +103,8 @@ function gaveWayToShare(e: unknown): boolean {
  * Answers {@link classifyPublishStagingFence} as a 503; `context` names the
  * publish in the daemon log. An update carries its content in the request
  * (`carriesContent`), so repeating one that gave way to a share would replace
- * that newer share: this is a 409 that leaves the choice to the caller, not
- * an answer a client repeats by itself.
+ * that newer share: this is a 409 that leaves the choice to the caller, with
+ * `PUBLISH_INTENT_STALE` because the fence's own code means "send it again".
  */
 export function respondPublishStagingFence(
   res: RequestContext["res"],
@@ -122,7 +122,7 @@ export function respondPublishStagingFence(
   })}\n`);
   if (options.carriesContent && gaveWayToShare(e)) {
     jsonResponse(res, 409, {
-      code: body.code,
+      code: 'PUBLISH_INTENT_STALE',
       error: 'The asset was shared again while this update waited for the node, so this update has not started '
         + 'and nothing was sent to the chain for it. Sending the same update again replaces that newer share '
         + 'with the content of the update.',
