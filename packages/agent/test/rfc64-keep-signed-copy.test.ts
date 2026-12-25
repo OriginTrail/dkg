@@ -11,12 +11,14 @@ import {
   deriveCanonicalGraphScopedAuthorSealPlacementV1,
 } from '@origintrail-official/dkg-core';
 import {
-  STORAGE_ACK_LEDGER_GRAPH, STORAGE_ACK_LEDGER_PREDICATES, generateKnowledgeAssetShareMetadata, storageAckLedgerEntryQuads,
+  STORAGE_ACK_LEDGER_GRAPH, STORAGE_ACK_LEDGER_PREDICATES, computeFlatKCRootV10, generateKnowledgeAssetShareMetadata, storageAckLedgerEntryQuads,
   storageAckLedgerMarkUpdate, storageAckOperationId, storeKnowledgeAssetWorkspaceHead, workspacePublicQuadsDigest,
 } from '@origintrail-official/dkg-publisher';
-import { GraphManager, type OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { GraphManager, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { ethers } from 'ethers';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DKGAgent } from '../src/index.js';
+import { holdsOwedSignedCopyV1 } from '../src/internal/signed-copy-retention.js';
 import { createNativeGate1FixtureOwner } from './helpers/native-gate1-fixture.js';
 import { AUTHOR, CONTEXT_GRAPH_ID as CG, SECOND_KA_ID, SECOND_KA_NUMBER, SECOND_UAL } from './helpers/native-gate1-fixture-values.js';
 
@@ -45,12 +47,12 @@ async function stored(store: OxigraphStore): Promise<Quad[]> {
 }
 
 /** What a StorageACK for `quads` leaves behind: the copy, its operation, its head and its ledger row. */
-async function sign(store: OxigraphStore, quads: Quad[], version = 1, ageMs = 0): Promise<string> {
-  const id = storageAckOperationId(SECOND_UAL, version, `0x${String(version).padStart(64, '0')}`);
+async function sign(store: OxigraphStore, quads: Quad[], version = 1, ageMs = 0, privateRoot?: Uint8Array): Promise<string> {
+  const id = storageAckOperationId(SECOND_UAL, version, computeFlatKCRootV10(quads, privateRoot ? [privateRoot] : []));
   const signedAt = new Date(Date.now() - ageMs);
   const metadata = generateKnowledgeAssetShareMetadata({
     shareOperationId: id, contextGraphId: CG, kaUal: SECOND_UAL, assertionVersion: version, publicTripleCount: quads.length,
-    publisherPeerId: 'peer', timestamp: signedAt,
+    publisherPeerId: 'peer', timestamp: signedAt, ...(privateRoot ? { privateTripleCount: 1, privateMerkleRoot: privateRoot } : {}),
   }, META);
   const op = metadata[0]!.subject;
   await store.replaceGraph(GRAPH, quads);
@@ -211,4 +213,77 @@ describe('a catalog row that ends while a signed copy is owed', () => {
     expect(await stored(store)).toEqual([]);
     expect(await rows(store, STORAGE_ACK_LEDGER_GRAPH, op)).toEqual([]);
   }, 30_000);
+});
+
+const XSD = 'http://www.w3.org/2001/XMLSchema#';
+const valued = (...values: string[]): Quad[] => values.map((object, i) => ({ subject: 'urn:test:values', predicate: `urn:test:p${i}`, object, graph: GRAPH }));
+
+describe('telling a signed copy from another one', () => {
+  const stores: OxigraphStore[] = [];
+  const open = () => { const store = new OxigraphStore(); stores.push(store); return store; };
+  const holds = (store: OxigraphStore, copy: Quad[]) => holdsOwedSignedCopyV1(store, CG, SECOND_UAL, async () => copy);
+  afterEach(async () => { await Promise.all(stores.splice(0).map((store) => store.close())); });
+
+  it('keeps a signed copy whose values the store returns in another spelling', async () => {
+    const { fixture, store } = await twoAssets();
+    const signed = valued(`"2026-01-01T00:00:00.000Z"^^<${XSD}dateTime>`, `"1.0"^^<${XSD}decimal>`, '"colour"@en-US', `"+5"^^<${XSD}integer>`);
+    await sign(store, signed);
+    const held = await stored(store);
+    // Otherwise this would not test what it says.
+    expect(workspacePublicQuadsDigest(held)).not.toBe(workspacePublicQuadsDigest(signed));
+    await expect(fixture.synchronizeAny(fixture.removalAnnouncement)).resolves.toMatchObject({ removedRowCount: 0 });
+    expect(await stored(store)).toEqual(held);
+  }, 30_000);
+
+  it.each([
+    ['a time that gains milliseconds', `"2026-01-01T00:00:00Z"^^<${XSD}dateTime>`, `"2026-01-01T00:00:00.000Z"^^<${XSD}dateTime>`, `"2026-01-01T00:00:01.000Z"^^<${XSD}dateTime>`],
+    ['a time that loses milliseconds', `"2026-01-01T00:00:00.000Z"^^<${XSD}dateTime>`, `"2026-01-01T00:00:00Z"^^<${XSD}dateTime>`, `"2026-01-02T00:00:00Z"^^<${XSD}dateTime>`],
+    ['a double', `"100"^^<${XSD}double>`, `"100.0"^^<${XSD}double>`, `"100.5"^^<${XSD}double>`],
+    ['a decimal', `"1.0"^^<${XSD}decimal>`, `"1"^^<${XSD}decimal>`, `"1.1"^^<${XSD}decimal>`],
+    ['a signed integer', `"+5"^^<${XSD}integer>`, `"5"^^<${XSD}integer>`, `"-5"^^<${XSD}integer>`],
+    ['a language tag', '"colour"@en-US', '"colour"@en-us', '"colour"@en-gb'],
+  ])('knows %s again, and not another value', async (_case, signed, respelled, other) => {
+    const store = open();
+    await sign(store, valued(signed, '"same"'));
+    await expect(holds(store, valued(signed, '"same"'))).resolves.toBe(true);
+    await expect(holds(store, valued(respelled, '"same"'))).resolves.toBe(true);
+    await expect(holds(store, valued(other, '"same"'))).resolves.toBe(false);
+    await expect(holds(store, valued(respelled))).resolves.toBe(false);
+  });
+
+  it('counts the private part of the asset in', async () => {
+    const store = open();
+    const respelled = valued(`"100.0"^^<${XSD}double>`);
+    const op = await sign(store, valued(`"100"^^<${XSD}double>`), 1, 0, ethers.getBytes(ethers.id('private part')));
+    await expect(holds(store, respelled)).resolves.toBe(true);
+    await store.deleteByPattern({ graph: META, subject: op, predicate: `${DKG}privateMerkleRoot` });
+    await expect(holds(store, respelled)).resolves.toBe(false);
+  });
+
+  it('answers at once beside 8,000 other signed copies, and does not read a copy without need', async () => {
+    const store = open();
+    const others: Quad[] = [];
+    for (let n = 1_000; n < 9_000; n += 1) {
+      const operationSubject = `urn:dkg:share:${CG}:storage-ack-${n}`, kaUal = SECOND_UAL.replace(/\d+$/, String(n));
+      others.push(
+        { subject: operationSubject, predicate: `${DKG}kaUal`, object: kaUal, graph: META },
+        { subject: operationSubject, predicate: `${DKG}publicQuadsDigest`, object: `"sha256:${n}"`, graph: META },
+        { subject: operationSubject, predicate: `${DKG}shareOperationId`, object: `"storage-ack-${n}"`, graph: META },
+        ...storageAckLedgerEntryQuads({
+          operationSubject, namespace: CG, metaGraph: META, contextGraphId: '14', kaUal, assertionVersion: 1, operation: 'publish', signedAt: new Date(),
+        }),
+      );
+    }
+    await store.insert(others);
+    let reads = 0;
+    const read = async () => { reads += 1; return UPDATED; };
+    const began = performance.now();
+    await expect(holdsOwedSignedCopyV1(store, CG, SECOND_UAL, read)).resolves.toBe(false);
+    expect(reads).toBe(0);
+    await sign(store, UPDATED);
+    await expect(holdsOwedSignedCopyV1(store, CG, SECOND_UAL, read)).resolves.toBe(true);
+    expect(reads).toBe(1);
+    // Milliseconds; the conditions the shared-memory expiry uses took 20 seconds here.
+    expect(performance.now() - began).toBeLessThan(3_000);
+  }, 120_000);
 });
