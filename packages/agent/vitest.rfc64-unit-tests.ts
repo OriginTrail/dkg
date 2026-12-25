@@ -3,6 +3,8 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-catalog-repair-backoff.test.ts",
   "test/finalized-private-repair-retry.test.ts",
   "test/finalized-private-placement-owner-lanes.test.ts",
+  "test/finalized-private-placement-authority.test.ts",
+  "test/finalized-private-placement-lifecycle.test.ts",
   "test/rfc64-catalog-repair-pressure.test.ts",
   "test/rfc64-catalog-repair-diagnostics.test.ts",
   "test/rfc64-catalog-repair-persisted-revision.integration.test.ts",
