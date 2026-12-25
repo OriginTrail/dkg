@@ -218,7 +218,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
 
   /**
    * Has a local agent asked to join this graph, or been approved, without a
-   * rejection since? The agent map knows it from the signed request on and,
+   * rejection since? The agent map knows it from the sent request on and,
    * after a restart, from the approval; a request still open across a restart
    * is held only in the requester's join state. `unknown` when that state
    * could not be read. The subscription's `pendingMeta` says nothing here: rows
@@ -240,6 +240,26 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
       }
     }
     return this.localApprovedAgentByCG.has(contextGraphId) || (unread && 'unknown');
+  }
+
+  /**
+   * Remember which local agent asks to join, so that the first sync after the
+   * approval is made as that agent. The last request wins. The returned call
+   * puts back what was there before, for a request that did not go out: a
+   * graph nobody asked to join must not wait for a curator.
+   */
+  rememberJoinIntent(this: DKGAgent, contextGraphId: string, agentAddress: string): () => void {
+    const joining = agentAddress.toLowerCase();
+    const signsHere = [...this.localAgents.values()]
+      .some((agent) => agent.privateKey && agent.agentAddress.toLowerCase() === joining);
+    if (!signsHere) return () => {};
+    const before = this.localApprovedAgentByCG.get(contextGraphId);
+    this.localApprovedAgentByCG.set(contextGraphId, joining);
+    return () => {
+      if (this.localApprovedAgentByCG.get(contextGraphId) !== joining) return;
+      if (before === undefined) this.localApprovedAgentByCG.delete(contextGraphId);
+      else this.localApprovedAgentByCG.set(contextGraphId, before);
+    };
   }
 
   /** First verified public declaration served by a connected peer, installed. */
