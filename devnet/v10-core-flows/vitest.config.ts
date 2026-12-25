@@ -10,8 +10,8 @@ import { resolve } from 'node:path';
  *
  *   1. Chained sign-at-creation assertion lifecycle (4 standalone routes
  *      + SSE event emission per step).
- *   2. Edge-node publish — verifies the architectural rule that nodes
- *      without on-chain identity surface "tentative" rather than crashing.
+ *   2. A publish is readable as published iff it confirmed: one from an edge
+ *      node, and one without a quorum that works once the cores are back.
  *   3. NFT staking withdraw — `DKGStakingConvictionNFT.withdraw()` returns
  *      raw + claimed rewards to the staker EOA; NFT burned; position cleared.
  *   4. Operator-fee accrual + withdrawal — RFC-26 fee math against gross
@@ -28,7 +28,6 @@ import { resolve } from 'node:path';
  * Preconditions:
  *   ./scripts/devnet.sh clean
  *   ./scripts/devnet.sh start 6
- *   node devnet/_bootstrap/bootstrap.cjs   # 10 delegators + initial publishes
  */
 export default defineConfig({
   test: {
@@ -38,11 +37,5 @@ export default defineConfig({
     pool: 'forks',
     sequence: { concurrent: false },
     globals: false,
-  },
-  resolve: {
-    modules: [
-      resolve(import.meta.dirname, '../../node_modules'),
-      'node_modules',
-    ],
   },
 });
