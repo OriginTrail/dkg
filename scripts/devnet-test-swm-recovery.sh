@@ -12,7 +12,7 @@
 #   4. Node 1 replaces the same asset's content with "v2": it reopens the shared
 #      version (pull-from), drops the seeded draft and writes a new one. A second
 #      asset naming the same subject would add a value, not replace one.
-#   5. Node 2 is restarted — it still holds the stale "v1".
+#   5. Node 2 is restarted with its own sync off — it still holds the stale "v1".
 #   6. Node 2 calls POST /api/context-graph/recover-shared-memory pointing at
 #      Node 1's peerId.
 #   7. Node 2's shared memory must read EXACTLY ["v2"] — the REPLACE applied.
@@ -151,11 +151,15 @@ sleep 3
 log "owner at v2, member offline ✓"
 
 act "4. restart member — still stale at v1"
-"$REPO_ROOT/scripts/devnet.sh" start-node "$MEMBER_NODE" || fail "could not start node $MEMBER_NODE"
+# Without these two switches the member can fetch v2 by itself when it meets the owner,
+# and then step 6 says nothing about the recovery.
+DKG_SYNC_ON_CONNECT_ENABLED=0 DKG_SYNC_RECONCILER_ENABLED=0 \
+  "$REPO_ROOT/scripts/devnet.sh" start-node "$MEMBER_NODE" || fail "could not start node $MEMBER_NODE"
 wait_up "$MEMBER_NODE"
 sleep 2
 MEMBER_BEFORE="$(swm_values "$MEMBER_NODE" api_read_retrying)"
 log "member before recovery: $MEMBER_BEFORE"
+[ "$MEMBER_BEFORE" = '["v1"]' ] || fail "expected the member to hold the stale [\"v1\"] before the recovery, got $MEMBER_BEFORE; this run can't tell whether the recovery works"
 
 act "5. member recovers from the owner (explicit REPLACE)"
 api_call "$MEMBER_NODE" POST /api/context-graph/recover-shared-memory \
@@ -168,3 +172,8 @@ log "member after recovery: $AFTER"
 [ "$AFTER" = '["v2"]' ] || fail "expected [\"v2\"] after recovery, got $AFTER (a blind union would be [\"v1\",\"v2\"])"
 echo ""
 log "PASS — recovery REPLACED the stale value (v1 -> v2), no union corruption."
+
+# Leave the member as the other scripts expect it: with its own sync.
+"$REPO_ROOT/scripts/devnet.sh" stop-node "$MEMBER_NODE" && wait_down "$MEMBER_NODE" \
+  && "$REPO_ROOT/scripts/devnet.sh" start-node "$MEMBER_NODE" && wait_up "$MEMBER_NODE" \
+  || fail "could not start node $MEMBER_NODE again with its usual settings"
