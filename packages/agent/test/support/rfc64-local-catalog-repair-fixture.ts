@@ -330,6 +330,7 @@ export async function seedDurableWorkspaceAssetV1(
     seal?: CanonicalGraphScopedAuthorSealV1;
     quads?: readonly Quad[];
     shareOperationId?: string;
+    sharedAt?: Date;
   }> = {},
 ): Promise<Readonly<{
   seal: AssertionSeal;
@@ -377,7 +378,7 @@ export async function seedDurableWorkspaceAssetV1(
     publisherPeerId: agent.peerId,
     accessPolicy,
     agentAddress: AUTHOR,
-    timestamp: new Date('2026-07-19T12:35:00.000Z'),
+    timestamp: options.sharedAt ?? new Date('2026-07-19T12:35:00.000Z'),
   });
   await storeKnowledgeAssetWorkspaceHead({
     store: agent.store,

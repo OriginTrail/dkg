@@ -3,6 +3,9 @@ import {
   MemoryLayer,
   contextGraphLayerUri,
   contextGraphMetaUri,
+  encodeCanonicalCgSharedPublicRootProjectionV1,
+  readVerifiedCatalogSealBindingV1,
+  type AuthorCatalogScopeV1,
   type ContextGraphPolicyV1,
   type Digest32V1,
   type MemberRosterV1,
@@ -17,14 +20,21 @@ import {
 } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
 import {
+  GraphManager,
   OxigraphStore,
   readExactGraphPaged,
   type Quad,
 } from '@origintrail-official/dkg-storage';
-import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
+import {
+  computeFlatKCRootV10,
+  storeKnowledgeAssetOperationPublicQuads,
+  storeKnowledgeAssetWorkspaceHead,
+} from '@origintrail-official/dkg-publisher';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { AcceptedRfc64CatalogAccessSnapshotV1 } from '../src/rfc64/catalog-access-policy-v1.js';
+import { keepLaterShareThanListedV1 } from '../src/internal/later-share-than-listed.js';
+import { readVerifiedAuthorCatalogRowAuthorshipV1 } from '../src/rfc64/catalog-row-authorship.js';
 import {
   FinalizedVmRuntimeErrorV1,
   createFinalizedVmRuntimeV1,
@@ -365,6 +375,47 @@ describe('RFC-64 finalized VM runtime', () => {
       `ASK { GRAPH <did:dkg:context-graph:${RFC64_VM_CONTEXT_GRAPH_NAME}/_meta> { `
         + `<${rfc64VmUal(1n)}> <http://dkg.io/ontology/accessPolicy> "public" } }`,
     )).resolves.toEqual({ type: 'boolean', value: false });
+  });
+
+  it('takes the published content from the list where the node keeps a later share of the asset', async () => {
+    const store = new OxigraphStore();
+    const listed: Quad[] = ['"one"', '"2"^^<http://www.w3.org/2001/XMLSchema#integer>', '"10"^^<http://www.w3.org/2001/XMLSchema#integer>']
+      .map((object) => ({ subject: 'urn:rfc64:asset', predicate: 'urn:rfc64:value', object, graph: '' }));
+    const later: Quad[] = [{ ...listed[0]!, object: '"later"' }];
+    const assertionRoot = ethers.hexlify(computeFlatKCRootV10(listed, [])).toLowerCase() as Digest32V1;
+    const placement = await createRfc64FinalizedVmPlacementFixture({ assertionRoot, publicTripleCount: listed.length });
+    const graph = (layer: MemoryLayer) => contextGraphLayerUri(RFC64_VM_CONTEXT_GRAPH_NAME, layer, RFC64_VM_AUTHOR, 1);
+    const swmGraph = graph(MemoryLayer.SharedWorkingMemory);
+    const asset = { store, graphManager: new GraphManager(store), contextGraphId: RFC64_VM_CONTEXT_GRAPH_NAME,
+      kaUal: rfc64VmUal(1n), assertionVersion: '2', shareOperationId: 'later-share' };
+    await storeKnowledgeAssetOperationPublicQuads({ ...asset, quads: later, privateTripleCount: 0,
+      publisherPeerId: 'member', accessPolicy: 'ownerOnly', agentAddress: RFC64_VM_AUTHOR, timestamp: new Date() });
+    await storeKnowledgeAssetWorkspaceHead(asset);
+    const graphQuads = later.map((quad) => ({ ...quad, graph: swmGraph }));
+    await store.insert(graphQuads);
+
+    const { row } = readVerifiedAuthorCatalogRowAuthorshipV1(placement.authorship);
+    const held = { swmGraph, sealMetaGraph: '', sealSubject: '', graphQuads, sealQuads: [] };
+    const kept = new Set<typeof held>();
+    const scope = { networkId: RFC64_VM_NETWORK_ID, contextGraphId: RFC64_VM_CONTEXT_GRAPH_NAME, subGraphName: null };
+    await expect(keepLaterShareThanListedV1(store, scope as unknown as AuthorCatalogScopeV1, held, kept as never, {
+      row, sealBinding: readVerifiedCatalogSealBindingV1(placement.sealBinding), sealBindingCapability: placement.sealBinding,
+      projectionBytes: encodeCanonicalCgSharedPublicRootProjectionV1(listed), expectedEvidence: 'listed',
+    })).resolves.toMatchObject({ swmGraph, evidence: 'listed' });
+    expect([...kept]).toEqual([held]);
+
+    for (const status of ['materialized', 'existing']) {
+      const runtime = createFinalizedVmRuntimeV1(runtimeConfig(
+        snapshotTransport({ accessPolicy: 1, assertionRoot }).snapshot, createFinalizedVmStoreMaterializerV1({ store })));
+      const { receipts } = await runtime(privateRequest(placement));
+      expect(receipts).toMatchObject([{ status, vmGraphIri: graph(MemoryLayer.VerifiableMemory) }]);
+    }
+    const read = async (from: string, expectedQuadCount: number) => {
+      const quads = await readExactGraphPaged(store, from, { expectedQuadCount, outputGraph: '' });
+      return quads.map(({ object }) => object).sort();
+    };
+    expect(await read(graph(MemoryLayer.VerifiableMemory), 3)).toEqual(listed.map(({ object }) => object).sort());
+    expect(await read(swmGraph, 1)).toEqual(['"later"']);
   });
 
   it('restores exact non-empty predecessors when the second post-write snapshot fails', async () => {
