@@ -9,23 +9,37 @@
  * tells only the new member about an approval. Without asking again, a member
  * approved later gets this node's shares only with its next sync.
  *
- * What a share pays for it is bounded:
+ * The rule: asking the owner may never make a share fail that would have gone
+ * out without it. So
+ *  - an owner that doesn't answer stops no share: it goes out with the list
+ *    this node has;
+ *  - a new member whose encryption key this node doesn't have stays off the
+ *    list until the key is here (`curator-meta-before-share.ts`), because a
+ *    share needs a key for every member on it. Removed members leave at once;
+ *  - an answer that arrives after the wait can change the list while a share
+ *    reads it. That share reads it once more.
+ *
+ * What a share pays for the answer is bounded:
  *  - one request per graph at a time. The shares that start while it runs wait
- *    for the same answer, and none of them longer than
- *    {@link SHARE_MEMBER_LIST_WAIT_MS} from the start of the request;
+ *    for the same answer, and none waits for it longer than
+ *    {@link SHARE_MEMBER_LIST_WAIT_MS} from the start of the request. A share
+ *    can still wait for other things, such as the key of a member that is
+ *    already on the list;
  *  - after the answer there is a pause without requests, in which shares use
  *    the list as it is, at no cost. It grows with the time the answer took,
  *    because the owner sends the graph's whole metadata, which grows with the
- *    number of shared assets;
- *  - after a failure (the owner is offline, or doesn't answer) the pause is
- *    longer. An owner that doesn't answer never stops a share: it goes out
- *    with the list this node has.
+ *    number of shared assets. It also doubles with every answer that changes
+ *    nothing, because every member that shares asks the same owner, and starts
+ *    short again after a change;
+ *  - after a failure (the owner is offline, or refuses) the pause is longer,
+ *    and longer still after a request that ran into its time limit.
  * A request that outlasts the wait goes on, and the next share uses its result.
  */
 
 import { createOperationContext, type OperationContext } from '@origintrail-official/dkg-core';
 
 import { rememberBounded } from '../bounded-map.js';
+import { BEFORE_SHARE_REQUEST_LIMIT_MS, type CuratorMetaBeforeShare } from '../curator-meta-before-share.js';
 
 /**
  * Below the time in which a promote repeats a recipient read that met a change
@@ -34,17 +48,23 @@ import { rememberBounded } from '../bounded-map.js';
  */
 export const SHARE_MEMBER_LIST_WAIT_MS = 1_500;
 export const SHARE_MEMBER_LIST_MIN_PAUSE_MS = 3_000;
+/** The longest pause that answers without a change lead to by themselves. */
+export const SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS = 60_000;
 export const SHARE_MEMBER_LIST_MAX_PAUSE_MS = 5 * 60_000;
 export const SHARE_MEMBER_LIST_FAILED_PAUSE_MS = 30_000;
+/** After a request that took as long as it may. */
+export const SHARE_MEMBER_LIST_SLOW_PAUSE_MS = 2 * 60_000;
 /** The pause after an answer, in multiples of the time it took: at most a twentieth of the time goes into requests. */
 const PAUSE_PER_ANSWER_TIME = 20;
+/** A timer can fire a moment before this clock says so. */
+const TIMER_SLACK_MS = 100;
 const TRACKED_GRAPHS_MAX = 1_024;
 
 /** What this needs of the agent, whose log is protected there. */
 interface ShareMemberListAgent {
   isPrivateContextGraph(contextGraphId: string): Promise<boolean>;
   /** False when this node is the owner's, and when the owner could not be asked. */
-  refreshMetaFromCurator(contextGraphId: string, options: { beforeShare: true }): Promise<boolean>;
+  refreshMetaFromCurator(contextGraphId: string, options: { beforeShare: CuratorMetaBeforeShare }): Promise<boolean>;
   readonly log: { warn(ctx: OperationContext, message: string): void };
 }
 
@@ -54,15 +74,21 @@ interface GraphRequest {
   running?: Promise<boolean>;
   /** No request starts before this. */
   nextAt: number;
+  /** The shortest pause after an answer: doubled by each one that changes nothing. */
+  idlePauseMs: number;
+  /** When an answer last began to change this node's list. */
+  changedAt?: number;
 }
 
 const requestsByAgent = new WeakMap<object, Map<string, GraphRequest>>();
 const now = (): number => performance.now();
 
-async function askOwner(agent: ShareMemberListAgent, contextGraphId: string): Promise<boolean> {
+async function askOwner(
+  agent: ShareMemberListAgent, contextGraphId: string, beforeShare: CuratorMetaBeforeShare,
+): Promise<boolean> {
   try {
     return await agent.isPrivateContextGraph(contextGraphId)
-      && await agent.refreshMetaFromCurator(contextGraphId, { beforeShare: true });
+      && await agent.refreshMetaFromCurator(contextGraphId, { beforeShare });
   } catch (error) {
     agent.log.warn(
       createOperationContext('share'),
@@ -73,17 +99,32 @@ async function askOwner(agent: ShareMemberListAgent, contextGraphId: string): Pr
   }
 }
 
-function startRequest(agent: ShareMemberListAgent, contextGraphId: string): GraphRequest {
-  const request: GraphRequest = { startedAt: now(), nextAt: 0 };
-  request.running = askOwner(agent, contextGraphId).then((answered) => {
+function startRequest(
+  agent: ShareMemberListAgent, contextGraphId: string, previous: GraphRequest | undefined,
+): GraphRequest {
+  const request: GraphRequest = {
+    startedAt: now(),
+    nextAt: 0,
+    idlePauseMs: previous?.idlePauseMs ?? SHARE_MEMBER_LIST_MIN_PAUSE_MS / 2,
+    changedAt: previous?.changedAt,
+  };
+  const onAnswer = (changed: boolean) => {
+    if (changed) request.changedAt = now();
+    request.idlePauseMs = changed
+      ? SHARE_MEMBER_LIST_MIN_PAUSE_MS
+      : Math.min(request.idlePauseMs * 2, SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
+  };
+  request.running = askOwner(agent, contextGraphId, { onAnswer }).then((answered) => {
     const endedAt = now();
+    const tookMs = endedAt - request.startedAt;
     request.running = undefined;
-    request.nextAt = endedAt + (answered
-      ? Math.min(
-        Math.max((endedAt - request.startedAt) * PAUSE_PER_ANSWER_TIME, SHARE_MEMBER_LIST_MIN_PAUSE_MS),
-        SHARE_MEMBER_LIST_MAX_PAUSE_MS,
-      )
-      : SHARE_MEMBER_LIST_FAILED_PAUSE_MS);
+    if (answered) {
+      request.nextAt = endedAt
+        + Math.min(Math.max(tookMs * PAUSE_PER_ANSWER_TIME, request.idlePauseMs), SHARE_MEMBER_LIST_MAX_PAUSE_MS);
+    } else {
+      request.nextAt = endedAt + (tookMs < BEFORE_SHARE_REQUEST_LIMIT_MS - TIMER_SLACK_MS
+        ? SHARE_MEMBER_LIST_FAILED_PAUSE_MS : SHARE_MEMBER_LIST_SLOW_PAUSE_MS);
+    }
     return answered;
   });
   return request;
@@ -102,7 +143,7 @@ export async function refreshMemberListBeforeShare(
   if (requests === undefined) requestsByAgent.set(agent, requests = new Map());
   let request = requests.get(contextGraphId);
   if (request === undefined || (request.running === undefined && now() >= request.nextAt)) {
-    request = startRequest(agent as ShareMemberListAgent, contextGraphId);
+    request = startRequest(agent as ShareMemberListAgent, contextGraphId, request);
     rememberBounded(requests, contextGraphId, request, TRACKED_GRAPHS_MAX);
   }
   const { running } = request;
@@ -116,5 +157,27 @@ export async function refreshMemberListBeforeShare(
     ]);
   } finally {
     clearTimeout(timer);
+  }
+}
+
+/**
+ * `read`, and once more when it was refused because the list moved under it
+ * (`isListMoved`) and an answer of the owner changed the list meanwhile.
+ */
+export async function readAgainAfterMemberListChange<T>(
+  agent: object,
+  contextGraphId: string,
+  read: (isRepeat: boolean) => Promise<T>,
+  isListMoved: (error: unknown) => boolean,
+): Promise<T> {
+  const startedAt = now();
+  try {
+    return await read(false);
+  } catch (error) {
+    const request = requestsByAgent.get(agent)?.get(contextGraphId);
+    if (request?.changedAt === undefined || request.changedAt < startedAt || !isListMoved(error)) throw error;
+    // Only the rest of the local writes is left of a request that is still running.
+    await request.running;
+    return read(true);
   }
 }

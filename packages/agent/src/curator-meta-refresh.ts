@@ -46,14 +46,18 @@ import { isCanonicalAuthoritativeContextGraphId } from
   './context-graph-binding-state.js';
 import { ensureCuratorConnected } from './curator-peer-connection.js';
 import {
-  holdsCuratorProjection,
   memberListOf,
   hasLocalMemberList,
   prepareCuratorMetaReplacement,
   snapshotNamesCurator,
   withoutMemberList,
-  withoutRevokedMembers,
 } from './curator-meta-member-list.js';
+import {
+  finishMemberListUpdate,
+  planMemberListUpdate,
+  withinBeforeShareLimit,
+  type CuratorMetaBeforeShare,
+} from './curator-meta-before-share.js';
 import {
   learnPeerSubGraphs,
   readLocalSubGraphNames,
@@ -81,10 +85,10 @@ export interface CuratorMetaRefreshOptions {
    * Set by the refresh before a share (`internal/share-member-list-refresh.ts`),
    * which keeps its own pauses: the cooldown neither holds it back nor starts
    * with it, so a member that shares often still looks up an unknown author at
-   * once. The projection is written only when it differs from the held one,
-   * and the members the snapshot revokes are left out of it (`withoutRevokedMembers`).
+   * once. What it stores of the answer, and its own time limit, are described
+   * in `curator-meta-before-share.ts`.
    */
-  beforeShare?: boolean;
+  beforeShare?: CuratorMetaBeforeShare;
   /**
    * Require the fetched snapshot to make this approved local member usable,
    * judged under the authenticated access policy the caller resolved: a
@@ -502,7 +506,7 @@ async function fetchAuthoritativeMetaSnapshot(
   );
   const unbound = relayed
     ? stripRelayedRegistrationBindingQuads(contextGraphId, controlMetaQuads)
-    : options.beforeShare === true ? withoutRevokedMembers(contextGraphId, controlMetaQuads) : controlMetaQuads;
+    : controlMetaQuads;
   return {
     checkpointKey: result.checkpointKey,
     ...(memberListFromCurator
@@ -597,14 +601,19 @@ async function executeCuratorMetaRefresh(
   }
 
   try {
-    const snapshot = await fetchAuthoritativeMetaSnapshot(
+    const fetched = await fetchAuthoritativeMetaSnapshot(
       agent,
       contextGraphId,
       curatorPeerId,
       options,
       ctx,
     );
-    if (!snapshot) return false;
+    if (!fetched) return false;
+    // The limit of a refresh before a share ends here: what follows is local.
+    const update = options.beforeShare === undefined
+      ? undefined
+      : await planMemberListUpdate(agent.store, contextGraphId, fetched.quads);
+    const snapshot = update === undefined ? fetched : { ...fetched, quads: update.quads };
     if (!preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot.quads)) {
       // Counted, so a caller that retries failed refreshes does not fetch it again.
       noteCuratorRegistrationRefusal(agent, contextGraphId, curatorPeerId, refresh);
@@ -613,8 +622,8 @@ async function executeCuratorMetaRefresh(
         + `its registration conflicts with owned slot ${agent.subscribedContextGraphs?.get(contextGraphId)?.onChainId}`);
       return false;
     }
-    const unchanged = options.beforeShare === true
-      && await holdsCuratorProjection(agent.store, contextGraphId, snapshot.quads).catch(() => false);
+    const unchanged = update?.changed === false;
+    options.beforeShare?.onAnswer(!unchanged);
     if (!unchanged && !(await atomicallyReplaceCuratorMetaSnapshot(agent, contextGraphId, snapshot))) {
       if (!preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot.quads)) {
         noteCuratorRegistrationRefusal(agent, contextGraphId, curatorPeerId, refresh);
@@ -626,6 +635,7 @@ async function executeCuratorMetaRefresh(
       );
       return false;
     }
+    if (update !== undefined) await finishMemberListUpdate(agent, contextGraphId, update, ctx);
     // The relayed snapshot carries no binding claims any more (stripped above);
     // skipping the binding step keeps the subscription row untouched even if a
     // future field slipped past the strip list. Chain bindings for such a
@@ -652,7 +662,7 @@ async function executeCuratorMetaRefresh(
     }
     return false;
   } finally {
-    if (options.beforeShare !== true) agent.metaRefreshTimestamps.set(contextGraphId, Date.now());
+    if (options.beforeShare === undefined) agent.metaRefreshTimestamps.set(contextGraphId, Date.now());
   }
 }
 
@@ -666,13 +676,17 @@ function scheduleCuratorMetaRefresh(
   const refreshes = inFlightCuratorMetaRefreshesFor(agent);
   const existingState = refreshes.get(contextGraphId);
   const source = curatorMetaRefreshSourceKey(curatorPeerId, options);
-  const execute = (runOptions: CuratorMetaRefreshOptions) => executeCuratorMetaRefresh(
+  const run = (runOptions: CuratorMetaRefreshOptions) => executeCuratorMetaRefresh(
     agent,
     contextGraphId,
     curatorPeerId,
     runOptions,
     ctx,
   );
+  // The limit belongs to the run, so a run that waited for another one has it too.
+  const execute = (runOptions: CuratorMetaRefreshOptions) => (runOptions.beforeShare === undefined
+    ? run(runOptions)
+    : withinBeforeShareLimit((signal) => run({ ...runOptions, signal }), runOptions.signal));
 
   if (existingState) {
     // Explicit post-approval/credential events queue one fresh generation;
@@ -791,7 +805,7 @@ export async function runCuratorMetaRefresh(
 ): Promise<boolean> {
   const refreshAgent = agent as CuratorMetaRefreshAgent;
   throwIfOperationAborted(options.signal);
-  if (options.beforeShare !== true && curatorMetaRefreshCoolingDown(refreshAgent, contextGraphId, options.force)) {
+  if (options.beforeShare === undefined && curatorMetaRefreshCoolingDown(refreshAgent, contextGraphId, options.force)) {
     return false;
   }
 
