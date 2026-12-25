@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { readFileSync } from 'node:fs';
 import * as http from 'node:http';
 import { join } from 'node:path';
-import { waitFor } from './harness';
+import { waitFor } from './harness.js';
 import { DEFAULT_DEVNET_RPC, type DevnetPaths } from '../../scripts/lib/devnet-node-process-control.js';
 export { NODE_PID_FILES, parsePid, readNodePidEntries, readNodePids, readProcessState, processStateIsGone, pidAlive, clearDeadNodePidFiles, sigkillProcesses, verifiedNodeProcesses, inspectPsProcessSync, isDaemonOfCheckout, verifiedNodePids, sigkillNodeProcesses, waitForPidsGone, stopNodeProcesses, DEFAULT_DEVNET_RPC } from '../../scripts/lib/devnet-node-process-control.js';
 export type { DevnetPaths, NodePidEntry, SyncProcessInspector } from '../../scripts/lib/devnet-node-process-control.js';

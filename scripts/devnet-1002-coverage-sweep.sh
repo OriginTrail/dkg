@@ -16,7 +16,8 @@
 #   3. (opt-in, LAST) devnet-comprehensive.sh WITH soak — destructive; runs only
 #      if RUN_ORCHESTRATOR=1, time-boxed, and nothing runs after it.
 #
-# Sequential, native-oxigraph only (no emulated blazegraph node) → bounded load.
+# Sequential. pr1386-term-canon compares two backends, so nodes 3-4 need Blazegraph
+# (start Docker before `devnet.sh start 6`).
 #
 # Env: TARGET_SECONDS (default 14400=4h) · RUN_ORCHESTRATOR (default 0) ·
 #      ORCH_RESERVE_SECONDS (default 5400=1.5h if orchestrator on, else 0) ·
@@ -80,17 +81,18 @@ tally() { # $1=name $2=pass|fail|skip
   esac
 }
 
-# Run one suite. Echoes pass|fail|skip. A run whose only outcome is skipped tests
-# is 'skip' (NOT fail — some existing suites skip when a precondition is absent).
+# Run one suite. Echoes pass|fail|skip. A run that ends well but only skipped tests
+# is 'skip' (some existing suites skip when a precondition is absent).
 run_suite() { # $1=suiteDir $2=logTag
   local dir="$1" tag="$2" rc logf="$RESULTS/${2}.log"
   [ -f "devnet/$dir/vitest.config.ts" ] || { echo skip; return; }
-  pnpm vitest run --config "devnet/$dir/vitest.config.ts" > "$logf" 2>&1; rc=$?
-  if [ $rc -eq 0 ]; then echo pass; return; fi
-  # non-zero: distinguish "all skipped" (benign) from a real failure.
-  if grep -qE "Tests +[0-9]+ skipped" "$logf" && ! grep -qE "Tests +[0-9]+ failed" "$logf"; then
-    echo skip; return
-  fi
+  # Without colours, which would stand between the words that we look for below.
+  NO_COLOR=1 pnpm vitest run --config "devnet/$dir/vitest.config.ts" > "$logf" 2>&1; rc=$?
+  # vitest exits 0 when it skipped everything, so a pass needs a test that ran.
+  # When a beforeAll fails it also reports the tests as skipped, with a non-zero exit.
+  if [ $rc -ne 0 ]; then echo fail; return; fi
+  if grep -qE "Tests +([0-9]+ [a-z ]+\| )*[0-9]+ passed" "$logf"; then echo pass; return; fi
+  if grep -qE "Tests +[0-9]+ skipped" "$logf"; then echo skip; return; fi
   echo fail
 }
 
@@ -155,11 +157,11 @@ fi
 # Exit non-zero so callers/CI can gate on this sweep (otReviewAgent #1397):
 #   0 = all pass (skips allowed) · 1 = one or more suites FAILED ·
 #   2 = health-guarded loop aborted (infra) · 3 = orchestrator failed.
-TOTAL_FAILS=0
+TOTAL_FAILS=0; TOTAL_SKIPS=0
 log "═══ PASS-RATES ($ROUND stability rounds + 1 baseline) ═══"
 for i in "${!TALLY_NAMES[@]}"; do
   p=${TALLY_PASS[$i]}; f=${TALLY_FAIL[$i]}; k=${TALLY_SKIP[$i]}; tot=$(( p + f + k ))
-  TOTAL_FAILS=$(( TOTAL_FAILS + f ))
+  TOTAL_FAILS=$(( TOTAL_FAILS + f )); TOTAL_SKIPS=$(( TOTAL_SKIPS + k ))
   log "  $(printf '%-38s' "${TALLY_NAMES[$i]}") ${p}/${tot} pass$( [ "$f" -gt 0 ] && echo "  ⚠ ${f} FAIL" )$( [ "$k" -gt 0 ] && echo "  (${k} skip)" )"
 done
 # Orchestrator counts as failed on any non-zero EXCEPT the expected time-box
@@ -171,5 +173,5 @@ log "10.0.2 coverage sweep complete."
 if [ "$TOTAL_FAILS" -gt 0 ]; then log "EXIT 1 — $TOTAL_FAILS suite failure(s)."; exit 1; fi
 if [ "$ABORTED" != "0" ]; then log "EXIT 2 — health-guarded loop aborted (infra), no suite failures."; exit 2; fi
 if [ "$ORCH_FAILED" = "1" ]; then log "EXIT 3 — orchestrator failed (exit=$ORCH_RC), no suite failures."; exit 3; fi
-log "EXIT 0 — all pass."
+if [ "$TOTAL_SKIPS" -gt 0 ]; then log "EXIT 0 — no failures, but $TOTAL_SKIPS suite run(s) SKIPPED and checked nothing."; else log "EXIT 0 — all pass."; fi
 exit 0
