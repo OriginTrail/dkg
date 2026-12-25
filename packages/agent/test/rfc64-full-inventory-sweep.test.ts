@@ -2,7 +2,7 @@
 import type { SwmAuthorInventoryRowV1 } from '@origintrail-official/dkg-core';
 import { describe, expect, it, vi } from 'vitest';
 
-import { FULL_INVENTORY_SWEEP_INTERVAL_MS_V1, sweepFullInventoryV1 } from '../src/internal/full-inventory-sweep.js';
+import { FULL_INVENTORY_SWEEP_INTERVAL_MS_V1, fullInventorySweepIsUnderWayV1, sweepFullInventoryV1 } from '../src/internal/full-inventory-sweep.js';
 
 const rows = (count: number, from = 0) => Array.from({ length: count }, (_, i) => ({ kaUal: `ka-${from + i}` }) as SwmAuthorInventoryRowV1);
 const all = async (part: readonly unknown[]) => part.length;
@@ -27,6 +27,19 @@ describe('the sweep of a full inventory', () => {
     expect(await sweepFullInventoryV1(owner, 'another author', rows(2), all, () => clock)).toBe(2);
     clock += 1;
     expect(await sweep()).toBe(3);
+  });
+
+  it('starts its hour with the first row whose time is up', async () => {
+    const owner = {};
+    const removePart = vi.fn(all);
+    const sweep = (due: readonly SwmAuthorInventoryRowV1[]) => sweepFullInventoryV1(owner, 'scope', due, removePart, () => 1_000);
+    expect([await sweep([]), await sweep([])]).toEqual([0, 0]);
+    expect(removePart).not.toHaveBeenCalled();
+    expect(fullInventorySweepIsUnderWayV1(owner, 'scope')).toBe(false);
+    expect(await sweep(rows(3))).toBe(3);
+    // That one was a sweep, so it rests.
+    expect(await sweep(rows(3, 10))).toBe(0);
+    expect(removePart).toHaveBeenCalledTimes(1);
   });
 
   it('looks at a row that has to stay once a sweep', async () => {

@@ -17,6 +17,7 @@ import {
   healCounts,
   inventoryRows,
   memberCatalog,
+  neverExpires,
   projectionRepair,
   share,
   sharedCopy,
@@ -113,6 +114,25 @@ describe('an author with more shares than the list has room for', () => {
     expect(inventoryRows(author)).toHaveLength(6);
     expect(memberCatalog(author)).toMatchObject({ inventoryRowCount: '4' });
     expect(projectionRepair(author)).toMatchObject({ outcome: 'reconciled' });
+  }, 120_000);
+
+  it('reads nothing while no share has expired, and takes the first expired ones out without a wait', async () => {
+    const author = await startAgent('full-list-nothing-due');
+    // The one kind of graph where every share above the limit is refused.
+    const lane = asFinalizedPrivateLane(author);
+    neverExpires(author);
+    await shareMany(author, 1, 7, '1', true, 'ownerOnly');
+    expect(projectionRepair(author)).toMatchObject({ outcome: 'failed', diagnostic: { kind: 'catalog_full' } });
+    // No sweep has looked at a row in the store: the count starts with the first that does.
+    expect(healCounts(author)).toBeUndefined();
+
+    Object.assign((author as unknown as { config: object }).config, { sharedMemoryTtlMs: undefined });
+    await expect(expireShares(author)).resolves.toBe(7);
+    const later = await shareMany(author, 8, 8, '1', true, 'ownerOnly');
+    await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    lane.mockRestore();
+    expect(inventoryRows(author)).toEqual(uals(later));
+    expect(healCounts(author)).toMatchObject({ finalizedRowsHealed: 7 });
   }, 120_000);
 
   it('keeps every listed share of a private graph registered on chain', async () => {

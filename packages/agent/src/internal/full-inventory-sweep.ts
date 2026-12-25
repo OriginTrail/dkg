@@ -64,6 +64,11 @@ export async function sweepFullInventoryV1(
   if (sweeps === undefined) SWEEPS_V1.set(owner, sweeps = new Map());
   let sweep = sweeps.get(scope);
   if (sweep === undefined || now() - sweep.startedAtMs >= FULL_INVENTORY_SWEEP_INTERVAL_MS_V1) {
+    // Nothing to look at: the hour starts with the first share whose time is up.
+    if (due.length === 0) {
+      sweeps.delete(scope);
+      return 0;
+    }
     sweep = { startedAtMs: now(), examined: new Set(), finished: false };
     sweeps.set(scope, sweep);
   }
