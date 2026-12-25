@@ -339,6 +339,7 @@ export default defineConfig({
       "test/vm-reconcile-peer-topology.test.ts",
       "test/swm-late-joiner-deferred-gossip.test.ts",
       "test/context-graph-metadata-placement.test.ts",
+      "test/old-version-copies.test.ts",
       "test/swm-plaintext-oracle-wiring.test.ts",
       "test/swm-write-gate-refresh.test.ts",
       "test/swm-write-gate-refresh-wiring.test.ts",
