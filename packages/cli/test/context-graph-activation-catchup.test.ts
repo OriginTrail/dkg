@@ -208,6 +208,8 @@ describe('a subscription restored unsynced is caught up', () => {
     const member = memberEdge();
     member.restore({ ...RESTORED_UNSYNCED });
     const runs = runner([cleanEmptyRound]);
+    const askForPass = vi.fn(() => true);
+    (member.agent as any).requestVmReconcilePassAfterSubscribe = askForPass;
 
     const { catchupTracker, logs } = start(member);
     await waitUntil(() => (member.subscription()?.synced === true ? true : undefined), 'the graph to be proven');
@@ -217,6 +219,11 @@ describe('a subscription restored unsynced is caught up', () => {
     expect(member.readiness()).toMatchObject({ version: 1, sharedMemoryVerified: true });
     expect(catchupTracker.jobs.get(catchupTracker.latestByContextGraph.get(CG)!)).toMatchObject({ status: 'done' });
     expect(logs).toContain(`[catchup] catching up "${CG}": its subscription came back unsynced`);
+    // Nodes that restart together must not all begin with a round over their
+    // graphs: the published assets are left to the periodic one.
+    await waitUntil(() => [...catchupTracker.jobs.values()].every((job) => job.finishedAt) || undefined, 'the job to end');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(askForPass).not.toHaveBeenCalled();
   });
 
   it('runs it for a subscription the agent activates later, when its authority recovers', async () => {
