@@ -75,10 +75,15 @@ interface RotationOptions {
   curatorPeerIds?(localCgId: string): readonly string[];
 }
 
+/** How long the peer that delivered last is asked before a private graph's curators. */
+const DELIVERER_FIRST_MS = 120_000;
+
 /** Bounded process-local rotation evidence. Network and chain work remain with the host. */
 export class VmRecoveryRotationPolicy {
   private readonly records = new Map<string, MutableRotationRecord>();
   private readonly admissionCursors = new Map<string, number>();
+  /** The peer that last delivered an asset of a graph, and since when it is the one. */
+  private readonly deliveredBy = new Map<string, Readonly<{ peerId: string; since: number }>>();
   private readonly missing: VmRecoveryMissingAssets | undefined;
   readonly inspection: Pick<ReadonlyMap<string, VmReconcileRotationRecord>, 'size' | 'get' | 'has' | 'values' | 'entries'>;
 
@@ -241,6 +246,25 @@ export class VmRecoveryRotationPolicy {
   forget(target: Pick<VmRecoveryRotationTarget, 'localCgId' | 'onChainCgId' | 'ordinal'>): void { this.forgetSlot(this.slotKey(target)); }
 
   forgetSlot(key: string): void { this.records.delete(key); }
+  /** `passStartedAt`: a pass keeps its holder to its end, so what it delivers late starts no new two minutes. */
+  noteDelivered(localCgId: string, peerId: string, passStartedAt: number): void {
+    const last = this.deliveredBy.get(localCgId);
+    const since = last?.peerId === peerId && passStartedAt - last.since < DELIVERER_FIRST_MS
+      ? last.since : this.options.now();
+    rememberBounded(this.deliveredBy, localCgId, { peerId, since }, this.options.maxAdmissionCursors);
+  }
+
+  /**
+   * The peers that have a private graph's assets: the one that delivered last, then its curators.
+   * After {@link DELIVERER_FIRST_MS} the curators are asked first again, so that one busy moment
+   * of a curator does not leave its work with another member.
+   */
+  privateHolders(localCgId: string, curatorPeerIds: readonly string[] = []): string[] {
+    const last = this.deliveredBy.get(localCgId);
+    if (last === undefined) return [...curatorPeerIds];
+    const first = this.options.now() - last.since < DELIVERER_FIRST_MS;
+    return [...new Set(first ? [last.peerId, ...curatorPeerIds] : [...curatorPeerIds, last.peerId])];
+  }
 
   /** The positions of a graph that wait for their next round while no peer that may have them is connected. */
   resting(localCgId: string, onChainCgId: bigint, connectedPeerIds: readonly string[]): (ordinal: number) => boolean {
@@ -268,12 +292,13 @@ export class VmRecoveryRotationPolicy {
   wake(ual: string): void { this.missing?.wake(ual); }
 
   forgetGraph(localCgId: string): void {
+    this.deliveredBy.delete(localCgId);
     this.missing?.forgetGraph(localCgId);
     this.admissionCursors.delete(localCgId);
     const prefix = `${localCgId}\0`;
     for (const key of this.records.keys()) if (key.startsWith(prefix)) this.records.delete(key);
   }
-  clear(): void { this.records.clear(); this.admissionCursors.clear(); this.missing?.clear(); }
+  clear(): void { this.records.clear(); this.admissionCursors.clear(); this.deliveredBy.clear(); this.missing?.clear(); }
 
   recordAttempt(target: VmRecoveryRotationTarget, peerId: string, capturedRecord: VmReconcileRotationRecord): void {
     const key = this.slotKey(target);

@@ -548,6 +548,79 @@ describe('RFC-64 finalized VM agent precommit', () => {
     expect(materialize).not.toHaveBeenCalled();
   });
 
+  it('refuses the heads of a graph for ten minutes after its chain read ran out of time', async () => {
+    const start = performance.now();
+    let clockAhead = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => start + clockAhead);
+    let readTakesMs = 1_000;
+    const chain = createFinalizedVmLoopbackRpcV1(finalizedChainFixture());
+    // The endpoint passes the first check of a read and fails its first real call, after `readTakesMs`.
+    const server = await rpcHarness.start((call, response) => {
+      const to = (call.params[0] as { to?: string } | undefined)?.to;
+      if (call.method === 'eth_call' && to !== ethers.ZeroAddress) {
+        clockAhead += readTakesMs;
+        response.writeHead(503);
+        response.end();
+        return;
+      }
+      sendJsonRpcResult(response, call, chain.respond(call.method, call.params));
+    });
+    const getOnChainContextGraphId = vi.fn(async () => RFC64_VM_ON_CHAIN_CONTEXT_GRAPH_ID);
+    const handler = createRfc64FinalizedVmAgentPrecommitV1({
+      ...baseOptions(),
+      acceptedPolicySnapshotForCatalogScope: () => privateFinalizedSnapshot(),
+      getOnChainContextGraphId,
+      rpcEndpoints: [server.url],
+    });
+    const head = plan();
+    const { signal } = new AbortController();
+    try {
+      await expect(handler(head, signal)).rejects.toMatchObject({ code: 'rpc-unavailable' });
+      await expect(handler.admit!(head, signal)).resolves.toBeUndefined(); // It failed soon: try again.
+
+      readTakesMs = 60_000;
+      await expect(handler(head, signal)).rejects.toMatchObject({ code: 'rpc-timeout' });
+      getOnChainContextGraphId.mockClear();
+      const calls = server.calls.length;
+      await expect(handler.admit!(head, signal)).rejects.toMatchObject({ code: 'finalized-vm-chain-read-paused' });
+      expect(getOnChainContextGraphId).not.toHaveBeenCalled();
+      expect(server.calls).toHaveLength(calls);
+
+      clockAhead += 600_000;
+      await expect(handler.admit!(head, signal)).resolves.toBeUndefined();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('takes the next list of a graph after a long read that found an asset missing from the list', async () => {
+    const start = performance.now();
+    let clockAhead = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => start + clockAhead);
+    const fixture = finalizedChainFixture();
+    // The chain has 25 assets, the list has one of them. Every request takes 0.25 seconds.
+    const chain = createFinalizedVmLoopbackRpcV1({ ...fixture, assets: Array.from({ length: 25 }, (_, index) => (
+      { ...fixture.assets[0]!, kaId: rfc64VmPackKaId(BigInt(index + 1)) })) });
+    const server = await rpcHarness.start((call, response) => {
+      clockAhead += 250;
+      sendJsonRpcResult(response, call, chain.respond(call.method, call.params));
+    });
+    const handler = createRfc64FinalizedVmAgentPrecommitV1({
+      ...baseOptions(),
+      acceptedPolicySnapshotForCatalogScope: () => privateFinalizedSnapshot(),
+      getOnChainContextGraphId: async () => RFC64_VM_ON_CHAIN_CONTEXT_GRAPH_ID,
+      rpcEndpoints: [server.url],
+    });
+    const { signal } = new AbortController();
+    try {
+      await expect(handler(plan(), signal)).rejects.toMatchObject({ code: 'finalized-vm-composition-incomplete' });
+      expect(clockAhead).toBeGreaterThan(24_000);
+      await expect(handler.admit!(plan(), signal)).resolves.toBeUndefined();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it('refuses to admit a private named lane, a missing RPC endpoint, or a policy the chain has not finalized', async () => {
     const getOnChainContextGraphId = vi.fn(async () => RFC64_VM_ON_CHAIN_CONTEXT_GRAPH_ID);
     const signal = new AbortController().signal;
