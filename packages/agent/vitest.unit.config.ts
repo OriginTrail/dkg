@@ -263,6 +263,7 @@ export default defineConfig({
       "test/rs-heal-older-assets-only.test.ts",
       "test/random-sampling-context-graph-resolver.test.ts",
       "test/random-sampling-proof-repair.test.ts",
+      "test/sampled-catalog-repair.test.ts",
       "test/sync-protocol-peer-id.test.ts",
       "test/random-sampling-membership.test.ts",
       "test/random-sampling-handle-compatibility.test.ts",
