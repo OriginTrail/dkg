@@ -90,7 +90,7 @@ describe('the seal of a catalog share, when the curator publishes the asset', ()
     await store.dropGraph(sharedGraph(author, subGraphName));
     await store.deleteByPattern({ graph: rows[0]!.graph, subject: rows[0]!.subject });
     await store.insert([{ ...quad, graph: sharedGraph(author, subGraphName) }, ...rows as Quad[]]);
-    return { seal, scope };
+    return { seal, scope, sealGraph: rows[0]!.graph };
   }
   const publish = (options: object = { selectedAuthorAgentAddress: MEMBER.address }) =>
     agent.publishFromFinalizedAssertion(CG, NAME, { callerAgentAddress: CURATOR.address, ...options });
@@ -182,6 +182,24 @@ describe('the seal of a catalog share, when the curator publishes the asset', ()
     const result = await publish();
     expect(result.seal).toMatchObject({ authorAddress: MEMBER.address });
     expect(ethers.hexlify(result.seal.merkleRoot)).toBe(ethers.hexlify(seal.merkleRoot));
+  });
+
+  it.each([
+    ['is still there', false],
+    ['is gone', true],
+  ])('publishes on a retry with the author in lower case when the catalog\'s seal %s', async (_, dropped) => {
+    const { sealGraph } = await receive();
+    const lowerCase = () => agent.publishFromFinalizedAssertion(CG, NAME, { agentAddress: MEMBER.address.toLowerCase() });
+    mint.mockRejectedValueOnce(new Error('chain unavailable') as never);
+    await lowerCase().catch(() => undefined);
+    // The first attempt got as far as the chain and left the seal behind.
+    expect(mint).toHaveBeenCalledOnce();
+    expect((await memberSeal()).size).toBeGreaterThan(0);
+    if (dropped) await store.dropGraph(sealGraph);
+
+    expect(await lowerCase()).toMatchObject({
+      status: 'confirmed', assertionUri: contextGraphAssertionUri(CG, MEMBER.address, NAME) });
+    expect(mint).toHaveBeenCalledTimes(2);
   });
 
   it('says that an update needs the author\'s signature, as for any other share', async () => {
