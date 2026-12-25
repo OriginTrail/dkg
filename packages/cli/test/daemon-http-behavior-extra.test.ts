@@ -2668,6 +2668,7 @@ describe('#1596 — subscribe gate uses fail-closed read authority', () => {
       expect(observedReadOpts).toEqual({
         callerAgentAddress: CALLER,
         allowSubscriptionFallback: false,
+        connectToOwner: true,
       });
       return {
         status: response.status,
