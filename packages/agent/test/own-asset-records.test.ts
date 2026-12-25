@@ -111,6 +111,18 @@ describe('withoutOwnAssetRecords', () => {
     expect(await kept(await nodeWith(...record, named('op-2'), ...seal), page)).toEqual([]);
   });
 
+  it('leaves out the event of a share that the same wallet made on another node', async () => {
+    const { record, event, seal } = served(OWN);
+    const subject = record[0]!.subject;
+    const named = (share: string) => q(subject, 'shareOperationId', `"${share}"`);
+    const elsewhere = [q(`${subject}/event/op-2`, 'shareOperationId', '"op-2"'), q(`${subject}/event/op-2`, 'quadCount', '"1"')];
+    // The member holds both shares, so its record names both.
+    const page = [...record, named('op-1'), named('op-2'), ...event, ...elsewhere, ...seal];
+    expect(await kept(await nodeWith(...record, named('op-1'), ...seal), page)).toEqual(event);
+    expect(await kept(await nodeWith(...record, named('op-1'), ...seal), elsewhere)).toEqual([]);
+    expect(await kept(await nodeWith(...record, named('op-2'), ...seal), page)).toEqual(elsewhere);
+  });
+
   it.each([undefined, 'reports'])('names the shared assets that the member has as published (sub-graph: %s)', async (subGraphName) => {
     const name = 'report:part-2';
     const { record } = served(OWN, subGraphName, name);
