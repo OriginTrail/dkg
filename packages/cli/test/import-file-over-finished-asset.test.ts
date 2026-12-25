@@ -63,6 +63,8 @@ async function importer({ publisher, store }: Asset) {
   const assertionImportLocks = new Map<string, Promise<void>>();
   const extractionRegistry = new ExtractionPipelineRegistry();
   const emitMemoryGraphChanged = vi.fn();
+  const create = vi.fn((contextGraphId: string, name: string, options: { agentAddress: string; subGraphName?: string }) =>
+    publisher.assertionCreate(contextGraphId, name, options.agentAddress, options.subGraphName));
   const run = async (file = MARKDOWN) => {
     const response = { status: 0, body: '' };
     await handleKaImportFile({
@@ -72,19 +74,18 @@ async function importer({ publisher, store }: Asset) {
       agent: { peerId: 'import-test', store, publisher,
         probeContextGraphWritePreflight: async () => ({ storeAvailable: true, exists: true, hasLocalContent: true,
           declarationFound: true, accessPolicy: 'public', callerAuthorized: true }),
-        assertion: { create: (contextGraphId: string, name: string, options: { agentAddress: string; subGraphName?: string }) =>
-          publisher.assertionCreate(contextGraphId, name, options.agentAddress, options.subGraphName) } },
+        assertion: { create } },
       extractionRegistry, fileStore, extractionStatus, assertionImportLocks, emitMemoryGraphChanged, requestAgentAddress: AGENT,
       authentication: requestAuthentication({ kind: 'anonymous', mode: 'disabled' }),
     } as unknown as RequestContext, NAME);
     return { status: response.status, body: JSON.parse(response.body) };
   };
-  return { run, put, extractionStatus, assertionImportLocks, extractionRegistry, emitMemoryGraphChanged };
+  return { run, put, create, extractionStatus, assertionImportLocks, extractionRegistry, emitMemoryGraphChanged };
 }
 
-const REOPEN = { code: 'KA_WM_LIFECYCLE_REQUIRED', error: expect.stringContaining('reopen it') };
-const SEALED = { code: 'KA_ASSERTION_ALREADY_FINALIZED', error: expect.stringContaining('reopen it with wm/pull-from or discard') };
-const OLDER = { code: 'LEGACY_KA_READ_ONLY' };
+const REOPEN = { code: 'KA_WM_LIFECYCLE_REQUIRED', error: expect.stringContaining('reopen it with wm/pull-from') };
+const SEALED = { code: 'KA_ASSERTION_ALREADY_FINALIZED', error: expect.stringContaining('discard it if it was never shared, or reopen') };
+const OLDER = { code: 'LEGACY_KA_READ_ONLY', error: expect.stringContaining('import the file under another name') };
 
 describe('importing a file under the name of an existing asset', () => {
   it.each([
@@ -139,6 +140,42 @@ describe('importing a file under the name of an existing asset', () => {
     const contents = await asset.publisher.assertionQuery(CG, NAME, AGENT);
     expect(contents.length).toBeGreaterThan(0);
     expect(contents.some((quad) => quad.object === '"Alice"')).toBe(false);
+  });
+
+  // Like the node's own finalize, this one takes its turn with the asset's other changes.
+  const finalizeInTurn = (asset: Asset) => asset.publisher.prepareAssertionShareSeal(CG, NAME, AGENT, undefined, () => finalize(asset));
+
+  it.each([['read', MARKDOWN], ['only stored', IMAGE]])('refuses the import when the asset is finalized just before the create (file %s)', async (_what, file) => {
+    const asset = await draft();
+    const importing = await importer(asset);
+    let before: Awaited<ReturnType<typeof allRows>> = [];
+    const create = importing.create.getMockImplementation()!;
+    importing.create.mockImplementationOnce(async (...args) => {
+      await finalizeInTurn(asset);
+      before = await allRows(asset.store);
+      return create(...args);
+    });
+    expect(await importing.run(file)).toEqual({ status: 409, body: expect.objectContaining(SEALED) });
+    expect(before.length).toBeGreaterThan(0);
+    expect(await allRows(asset.store)).toEqual(before);
+    expect(importing.extractionStatus.size).toBe(0);
+  });
+
+  it('lets a finalize wait while the draft is replaced, and it then seals the new contents', async () => {
+    const asset = await draft();
+    const importing = await importer(asset);
+    const drop = asset.store.dropGraph.bind(asset.store);
+    let finalizing: ReturnType<typeof finalize> | undefined;
+    vi.spyOn(asset.store, 'dropGraph').mockImplementationOnce(async (graph) => {
+      finalizing = finalizeInTurn(asset);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return drop(graph);
+    });
+    expect((await importing.run()).status).toBe(200);
+    const { publicQuads } = await finalizing!;
+    expect(publicQuads.length).toBeGreaterThan(0);
+    expect(publicQuads.map((quad) => quad.object)).not.toContain('"Alice"');
+    await expect(asset.publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_1, SCHEMA, '"Bob"')])).rejects.toMatchObject({ code: SEALED.code });
   });
 
   it('refuses the import when the asset is finalized while its file is read, and a second import that waited', async () => {

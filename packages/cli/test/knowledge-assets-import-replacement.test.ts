@@ -44,7 +44,7 @@ async function fixture(file = { filename: 'report.md', contentType: 'text/markdo
     agent: { peerId: 'import-test', store,
       probeContextGraphWritePreflight: async () => ({ storeAvailable: true, exists: true, hasLocalContent: true,
         declarationFound: true, accessPolicy: 'public', callerAuthorized: true }),
-      assertion: { create: async () => ASSERTION }, publisher: { wmGraphUri: async () => draftGraph, assertDraftReplaceable: async () => {} },
+      assertion: { create: async () => ASSERTION }, publisher: { wmGraphUri: async () => draftGraph, holdReplaceableDraft: async () => () => {} },
     },
     extractionRegistry: new ExtractionPipelineRegistry(), fileStore: new FileStore(join(directory, 'files')),
     extractionStatus: new Map(), assertionImportLocks: new Map(), requestAgentAddress: AUTHOR,
