@@ -235,6 +235,19 @@ describe('openclaw-entry', () => {
     expect(secondInstance.config.daemonUrl).toBe('http://127.0.0.1:9300');
   });
 
+  it('stops with OpenClaw, which refuses a service without an id', async () => {
+    const entry = await loadEntryWithFakeRuntime();
+    const api = makeApi('http://127.0.0.1:9200');
+    const accepted = new Map<string, CapturedService>();
+    api.registerService = vi.fn((service: CapturedService & { id: string }) => { accepted.set(service.id.trim(), service); });
+
+    entry(api);
+    expect([...accepted.keys()]).toEqual(['dkg-adapter-openclaw-runtime']);
+
+    await accepted.get('dkg-adapter-openclaw-runtime')!.stop();
+    expect(globalThis.__openclawEntryTestInstances![0].stopCalls).toBe(1);
+  });
+
   it('keeps multi-phase singleton re-registration delegated to DkgNodePlugin.register before teardown', async () => {
     const entry = await loadEntryWithFakeRuntime();
     const firstApi = makeApi('http://127.0.0.1:9200');
