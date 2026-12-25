@@ -671,8 +671,9 @@ describe('WorkerCatchupRunner selected SWM bridge', () => {
     await entered.promise;
     active = true;
     permission.resolve(true);
-    expect(check).toHaveBeenCalledOnce();
     expect((await result).result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' });
+    // Counted after the reply: a second question would only be asked once the grant's continuation ran.
+    expect(check).toHaveBeenCalledOnce();
     expect(calls.selectedShared).toHaveLength(1);
     expect(calls.shared).toEqual([]);
   });
