@@ -358,10 +358,13 @@ describe('rewriteGraphSet with a known and an unknown engine', () => {
     expect(text).toMatch(/} LIMIT 5 }\s+}\s+LIMIT 5$/);
   });
 
-  it.each(['oxigraph', null] as const)('reports a caller UNION as before on the dataset route (%s)', (engine) => {
-    const query = 'SELECT ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } } UNION { ?s <urn:p> ?o } }';
-    expect(rewriteGraphSet(scope(query), graphs, 'values-union', engine))
-      .toMatchObject({ kind: 'unsupported', reason: 'nested-union' });
+  it.each(['oxigraph', null] as const)('reads a caller UNION like one in more braces on the dataset route (%s)', (engine) => {
+    const union = '{ SELECT ?s WHERE { ?s ?p ?o } } UNION { ?s <urn:p> ?o }';
+    for (const policy of ['deduplicated-values-union', 'distinct-values-union', 'values-union', 'union-only'] as const) {
+      const text = (pattern: string) => ready(rewriteGraphSet(scope(`SELECT ?s WHERE { ${pattern} }`), graphs, policy, engine)).replace(/\s+/g, ' ');
+      expect(text(union)).toBe(text(`{ ${union} }`));
+      expect(text(union)).toContain(`${NAMED} WHERE { { SELECT ?s ?p ?o WHERE { GRAPH ?__dkgViewGraph { { ${union} } } } } }`);
+    }
   });
 
   it.each(['oxigraph', null] as const)('keeps constant GRAPH branches on a union-only route (%s)', (engine) => {
@@ -450,22 +453,22 @@ describe('rewriteGraphSet with a known and an unknown engine', () => {
 describe('rewriteSingleGraph and rewriteGraphRoute', () => {
   it.each(['oxigraph', 'blazegraph', null] as const)('returns the placed dataset on successful rewrites (%s)', (engine) => {
     for (const source of ['SELECT ?s WHERE { ?s ?p ?o }', 'SELECT ?s WHERE { GRAPH <urn:g:1> { ?s ?p ?o } }']) {
-      const result = rewriteGraphRoute(scope(source), [...graphs, graphs[0]], 'urn:root', 'values-union', 'preserve-scope', engine);
+      const result = rewriteGraphRoute(scope(source), [...graphs, graphs[0]], 'urn:root', 'values-union', engine);
       expect(result).toMatchObject({ kind: 'ready', routedGraphs: graphs });
       expect(ready(result)).toContain(NAMED);
     }
     const empty = rewriteGraphRoute(scope('SELECT ?g WHERE { GRAPH ?g {} }'),
-      { kind: 'empty', absentGraph: 'urn:absent' }, 'urn:root', 'union-only', 'preserve-scope', engine);
+      { kind: 'empty', absentGraph: 'urn:absent' }, 'urn:root', 'union-only', engine);
     expect(empty).toMatchObject({ kind: 'ready', routedGraphs: [] });
     expect(ready(empty)).toContain('FILTER(false)');
   });
 
-  it('returns only the fallback dataset, and no routed metadata on a preserve-scope refusal', () => {
+  it('reads the root graph only when no graph was selected', () => {
     const union = scope('SELECT ?s WHERE { { ?s <urn:p> ?o } UNION { ?s <urn:q> ?o } }');
-    expect(rewriteGraphRoute(union, graphs, 'urn:root', 'values-union', 'compatibility'))
-      .toMatchObject({ kind: 'ready', routedGraphs: ['urn:root'] });
-    expect(rewriteGraphRoute(union, graphs, 'urn:root', 'values-union', 'preserve-scope'))
-      .toEqual({ kind: 'unsupported', reason: 'nested-union' });
+    for (const policy of ['deduplicated-values-union', 'union-only'] as const) {
+      expect(rewriteGraphRoute(union, graphs, 'urn:root', policy)).toMatchObject({ kind: 'ready', routedGraphs: graphs });
+    }
+    expect(rewriteGraphRoute(scope('SELECT ?s'), graphs, 'urn:root', 'values-union')).toEqual({ kind: 'unsupported', reason: 'missing-where' });
     expect(rewriteGraphRoute(scope('SELECT ?s WHERE { ?s ?p ?o }'), [], 'urn:root', 'values-union'))
       .toMatchObject({ kind: 'ready', routedGraphs: ['urn:root'] });
   });
@@ -487,14 +490,14 @@ describe('rewriteSingleGraph and rewriteGraphRoute', () => {
 
   it('passes the engine to the fallback graph', () => {
     const union = 'SELECT ?s WHERE { { ?s <urn:p> ?o } UNION { ?s <urn:q> ?o } }';
-    expect(ready(rewriteGraphRoute(scope(union), graphs, 'urn:g:1', 'values-union', 'compatibility', null)))
+    expect(ready(rewriteGraphRoute(scope(union), [], 'urn:g:1', 'values-union', null)))
       .toContain('SELECT ?s FROM <urn:g:1> FROM NAMED <urn:g:1> WHERE { GRAPH <urn:g:1>');
-    expect(ready(rewriteGraphRoute(scope(union), graphs, 'urn:g:1', 'values-union', 'compatibility', 'oxigraph')))
+    expect(ready(rewriteGraphRoute(scope(union), [], 'urn:g:1', 'values-union', 'oxigraph')))
       .toContain('SELECT ?s FROM NAMED <urn:g:1> WHERE { GRAPH <urn:g:1>');
   });
 
   it('keeps a graph list empty of graphs on the fallback', () => {
-    expect(ready(rewriteGraphRoute(scope('DESCRIBE ?s WHERE { ?s ?p ?o }'), [], 'urn:g:1', 'union-only', 'compatibility', null)))
+    expect(ready(rewriteGraphRoute(scope('DESCRIBE ?s WHERE { ?s ?p ?o }'), [], 'urn:g:1', 'union-only', null)))
       .toBe('DESCRIBE ?s FROM <urn:g:1> FROM NAMED <urn:g:1> WHERE { { SELECT * WHERE {  GRAPH <urn:g:1> {  ?s ?p ?o  }  } } }');
   });
 });
