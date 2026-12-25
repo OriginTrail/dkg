@@ -1584,7 +1584,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       this.localApprovedAgentByCG.delete(input.contextGraphId);
     }
 
-    const reason = input.reason?.trim();
+    const reason = jobFailureReason(input.reason); // Another node's text.
     const ctx = createOperationContext('system');
     if (input.source === 'join-request-outbox-response') {
       this.log.warn(
