@@ -76,6 +76,8 @@ const PATTERNS: readonly (readonly [name: string, pattern: string])[] = [
   ['only an alternative path', `?s <${NAME}>|<${KIND}> ?o`],
   ['only an alternative path in parentheses', `?s (<${NAME}>|<${KIND}>) ?o`],
   ['only an alternative path with a repeated part', `?s <${KIND}>|<${NEXT}>+ ?o`],
+  ['a repeated step before another', `?s <${NEXT}>*/<${NAME}> ?o`],
+  ['an optional step before another', `?s <${NEXT}>?/<${NAME}> ?o`],
   ['a UNION inside EXISTS', `?s <${NAME}> ?o FILTER EXISTS { { ?s <${KIND}> ?k } UNION { ?s <${SECRET}> ?k } }`],
   ['a branch that nothing in scope matches', `${A} UNION { ?s <${SECRET}> ?o }`],
 ];
