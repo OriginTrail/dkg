@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * A seller's first offer whose transaction is still open when the offer job runs again: the offer keeps its content
- * until the chain has an answer, so the transaction is recorded and the renewals go on as updates of the same asset.
+ * A seller's offer, the first one or a renewal, whose transaction is still open when the offer job runs again: the
+ * offer keeps its content until the chain has an answer, so the transaction is recorded and the renewals go on as
+ * updates of the same asset.
  * Real agent, publisher and store; the chain answers without a node.
  */
 import { describe, expect, it, vi } from 'vitest';
@@ -53,6 +54,57 @@ async function firstOfferTimedOut() {
     },
   };
 }
+
+describe("a seller's renewal whose transaction is open", () => {
+  async function renewalTimedOut() {
+    const seller = await startSeller();
+    const { agent, chain } = seller;
+    Object.assign(agent, { getContextGraphOnChainId: async () => '5', eventBus: new TypedEventBus(),
+      namedKaRecoveryPendingLog: new NamedKaRecoveryPendingLog(), invalidateListContextGraphsCache: () => undefined });
+    await seller.publish(offer(1));
+    Object.assign(chain, { signNext: TX, failNext: createRpcTimeoutError('timed out waiting for a receipt', { txHash: TX }) });
+    await expect(seller.publish(offer(2))).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: TX });
+    const answer = (resolution: PublishTransactionResolution) => vi.spyOn(chain, 'resolvePublishTransaction').mockResolvedValue(resolution);
+    const { swmCurrentAssertion: root, kaNumber } = await agent.assertion.history(GRAPH, NAME);
+    return { seller, answer, root, kaId: (BigInt(wallet.address) << 96n) | BigInt(kaNumber),
+      shared: async () => (await agent.assertion.history(GRAPH, NAME)).swmCurrentAssertion === root };
+  }
+
+  it('keeps its content while the transaction is open, and is recorded before the next renewal', async () => {
+    const { seller, answer, root, kaId, shared } = await renewalTimedOut();
+    answer({ status: 'pending-mempool' });
+    await expect(seller.publish(offer(3))).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: TX });
+    expect(await shared()).toBe(true);
+    expect(seller.chain.updates).toBe(0);
+
+    const merkleRoot = ethers.getBytes(`0x${root}`);
+    answer({ status: 'unrecognized' });
+    Object.assign(seller.chain, {
+      resolveCanonicalFinalizationReceipt: async () => ({ status: 'confirmed', receipt: { txHash: TX, blockNumber: 2, txIndex: 0, merkleRoot,
+        blockHash: `0x${'cd'.repeat(32)}`, publisherAddress: wallet.address, authorAddress: wallet.address, batchId: kaId, kaId,
+        startKAId: kaId, endKAId: kaId, assertionVersion: 2n } }),
+      readKnowledgeAssetVersionSnapshot: async () => ({ latestRoot: ethers.hexlify(merkleRoot), rootCount: 2n,
+        latestAuthor: wallet.address, latestPublisher: wallet.address, blockNumber: 2 }),
+      getMerkleRootCount: async () => 2n, getLatestMerkleRoot: async () => merkleRoot, getLatestMerkleRootAuthor: async () => wallet.address,
+      getKAContextGraphId: async () => 5n, isContextGraphActiveOnChain: async () => true, getContextGraphAccessPolicy: async () => 0,
+    });
+    // The open renewal is the second version, so this one is the third.
+    expect(await seller.publish(offer(4))).toEqual({ kaId });
+    expect(await seller.published()).toEqual(seller.terms(offer(4)));
+    expect(await seller.version()).toEqual(['3']);
+    expect(seller.chain.updates).toBe(1);
+    await seller.store.close();
+  });
+
+  it('is replaced and sent anew when the transaction failed', async () => {
+    const { seller, answer } = await renewalTimedOut();
+    answer({ status: 'reverted' });
+    await seller.publish(offer(3));
+    expect(await seller.published()).toEqual(seller.terms(offer(3)));
+    expect(await seller.version()).toEqual(['2']);
+    await seller.store.close();
+  });
+});
 
 describe("a seller's first offer whose transaction is open", () => {
   it('keeps its content while the transaction is open, and is renewed as an update once it is mined', async () => {
