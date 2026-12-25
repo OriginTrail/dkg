@@ -173,6 +173,7 @@ export default defineConfig({
       'test/protocol-metadata.test.ts',
       'test/ka-graph-private-only-publish.test.ts',
       'test/ka-graph-private-access.test.ts',
+      'test/ka-graph-one-copy.test.ts',
       'test/rootless-access.test.ts',
       'test/agents-meta-bound.test.ts',
       'test/ack-collector.test.ts',
