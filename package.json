@@ -108,6 +108,7 @@
     "test:devnet:ack-candidate-isolation": "vitest run --config devnet/ack-candidate-isolation/vitest.config.ts",
     "test:devnet:openclaw-persist-turn": "vitest run --config devnet/openclaw-persist-turn/vitest.config.ts",
     "test:devnet:agent-restart-gossip": "vitest run --config devnet/agent-restart-gossip/vitest.config.ts",
+    "test:devnet:answers-expired-shares": "vitest run --config devnet/answers-expired-shares/vitest.config.ts",
     "test:devnet:answers-on-every-store": "vitest run --config devnet/answers-on-every-store/vitest.config.ts",
     "test:devnet:edge-update-flow": "vitest run --config devnet/edge-update-flow/vitest.config.ts",
     "test:devnet:greenfield-10min": "vitest run --config devnet/greenfield-10min/vitest.config.ts",

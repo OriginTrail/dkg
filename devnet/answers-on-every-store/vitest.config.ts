@@ -6,9 +6,8 @@ const file = (name: string): string => resolve(import.meta.dirname, name).replac
 /**
  * What a reader gets from a node, on every kind of store (README.md).
  *
- * Preconditions: a devnet of its own, because the last step lets every share
- * on it expire. Without Docker, or without the Oxigraph image, some stores are
- * NOT RUN:
+ * Preconditions: a running devnet. Without Docker, or without the Oxigraph
+ * image, some stores are NOT RUN:
  *
  *   docker pull oxigraph/oxigraph:latest
  *   ./scripts/devnet.sh start 6
