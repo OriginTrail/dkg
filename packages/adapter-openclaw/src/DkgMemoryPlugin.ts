@@ -314,7 +314,7 @@ export class DkgMemorySearchManager implements MemorySearchManager {
       ),
     );
 
-    if (!settled.some(result => result.succeeded)) throw new Error('All memory query layers failed; recall is unavailable');
+    if (!settled.some(result => result.succeeded)) throw new Error(`All memory query layers failed; recall is unavailable. ${settled[0].plan.layer}: ${errorMessage(settled[0].error)}`);
 
     // Record the layer counts so a failed recall remains distinguishable from an empty one.
     const totalRawHits = settled.reduce((n, s) => n + s.bindings.length, 0);
