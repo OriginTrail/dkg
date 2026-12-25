@@ -24,7 +24,7 @@ describe('POST /api/context-graph/register — effective publishPolicy resolutio
   async function runRegisterRouteCaptureOpts(
     body: Record<string, unknown>,
     agentOverrides: Record<string, any>,
-    route: 'register' | 'create' = 'register',
+    route: 'register' | 'create' | `${string}/${'add-participant' | 'remove-participant' | 'approve-join'}` = 'register',
   ): Promise<{ status: number; json: any; registerOpts: any; storedReads: Array<any[]> }> {
     const contextGraphId = String(body.id ?? body.contextGraphId);
     let registerOpts: any = null;
@@ -254,6 +254,39 @@ describe('POST /api/context-graph/register — effective publishPolicy resolutio
     expect(json).toMatchObject({
       created: 'new-cg', registered: false, registerError: 'Nothing was sent.', registerErrorStatus, registerErrorCode: code, hint: expect.stringMatching(hint),
     });
+  });
+
+  const PENDING = 'CONTEXT_GRAPH_REGISTRATION_PENDING';
+  const pendingError = (retryable: boolean) => Object.assign(new Error('Its registration is open.'), { code: PENDING, retryable });
+
+  it.each([true, false])('answers 503 while an earlier registration is open, never the 409 that clients read as registered (retryable: %s)', async (retryable) => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const registerContextGraph = async () => { throw pendingError(retryable); };
+    const registered = await runRegisterRouteCaptureOpts({ id: 'open-cg' }, { registerContextGraph });
+    const created = await runRegisterRouteCaptureOpts({ id: 'open-cg', name: 'Open', register: true }, {
+      createContextGraph: async () => undefined, getSubscribedContextGraphs: () => new Map(), registerContextGraph,
+    }, 'create').finally(() => vi.restoreAllMocks());
+    expect(registered.status).toBe(503);
+    expect(registered.json).toEqual({ error: 'Its registration is open.', code: PENDING, ...(retryable ? { retryable: true } : {}) });
+    expect(created.status).toBe(200);
+    expect(created.json).toMatchObject({ created: 'open-cg', registered: false, registerErrorStatus: 503, registerErrorCode: PENDING });
+  });
+
+  it.each([
+    ['add-participant', 'inviteAgentToContextGraph'],
+    ['remove-participant', 'removeAgentFromContextGraph'],
+    ['approve-join', 'approveJoinRequest'],
+  ] as const)('%s answers 409 while the registration is open, and 400 for another refusal', async (action, method) => {
+    const answer = async (error: unknown) => {
+      const { status, json } = await runRegisterRouteCaptureOpts(
+        { id: 'open-cg', agentAddress: `0x${'1'.repeat(40)}` }, { [method]: async () => { throw error; } }, `open-cg/${action}`,
+      );
+      return [status, json];
+    };
+    expect(await answer(pendingError(false))).toEqual([409, { error: 'Its registration is open.', code: PENDING }]);
+    expect(await answer(pendingError(true))).toEqual([409, { error: 'Its registration is open.', code: PENDING, retryable: true }]);
+    expect(await answer(new Error('Only the owner can do that.'))).toEqual([400, { error: 'Only the owner can do that.' }]);
+    expect(await answer('no error object')).toEqual([400, { error: 'no error object' }]);
   });
 
   it('says that no transaction was sent when the same owner had registered the graph before', async () => {

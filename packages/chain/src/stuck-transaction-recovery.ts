@@ -49,7 +49,7 @@ import {
   signedEip1559Fees,
 } from './evm-fee-policy.js';
 import { signTransactionOnce, type EvmSigner } from './evm-signer.js';
-import { hostOnlyRpcText } from './rpc-failover-log.js';
+import { shortRpcText } from './rpc-failover-log.js';
 import { waitForReceiptWithDeadline, type ReceiptRecoveryOutcome, type WaitForReceiptWithDeadlineOptions } from './receipt-wait.js';
 
 /** How often a pending transaction is checked against the account nonce and base fee. */
@@ -137,7 +137,7 @@ export interface StuckTransactionPort {
    * Durable checkpoint awaited before a replacement is broadcast; a throw
    * means the replacement is not sent. Absent when nothing needs recording.
    */
-  beforeBroadcast?: (signal: ReplacementBroadcastSignal) => Promise<void> | void;
+  beforeBroadcast?: (signal: ReplacementBroadcastSignal, signedTx: string) => Promise<void> | void;
   broadcast(signedTx: string, txHash: string): Promise<void>;
   /** Called after a replacement was accepted by an endpoint. */
   onReplaced?: () => void;
@@ -289,7 +289,7 @@ export class StuckTransactionRecovery {
         txHash: signed.txHash,
         nonce,
         replacesTxHashes: this.txHashes(),
-      });
+      }, signed.signedTx);
     } catch (err) {
       this.log(`[chain] ${label} tx ${previous.txHash} at nonce ${nonce} is stuck (${why}); replacement failed: ${describeError(err)}`);
       return false;
@@ -324,8 +324,10 @@ export interface StuckTransactionTarget {
   /** The nonce read at signing. Without it nothing can be proven about the slot. */
   readonly nonce: number | undefined;
   readonly label: string;
-  readonly beforeBroadcast?: (signal: ReplacementBroadcastSignal) => Promise<void> | void;
+  readonly beforeBroadcast?: (signal: ReplacementBroadcastSignal, signedTx: string) => Promise<void> | void;
   readonly onReplaced?: () => void;
+  /** Default {@link MAX_STUCK_TRANSACTION_REPLACEMENTS}. */
+  readonly maxReplacements?: number;
 }
 
 /** The adapter plumbing a recovery runs on. */
@@ -359,6 +361,7 @@ export function stuckTransactionRecoveryFor(
     receiptTimeoutMs: chain.receiptTimeoutMs,
     checkIntervalMs: stuckTransactionCheckIntervalMs(chain.receiptTimeoutMs),
     maxFeePerGasCap: chain.maxFeePerGasCap,
+    maxReplacements: target.maxReplacements,
     port: {
       // One endpoint answers both, so the nonce and base fee describe one head.
       readChainHead: () => chain.readHead('stuck transaction check', async (provider) => {
@@ -404,11 +407,11 @@ export function waitForRecoverableTransactionReceipt(
     formatTimeoutMessage: ({ txHash, lastError }) =>
       `${label} tx ${txHash} timed out waiting for a receipt after ${receiptTimeoutMs}ms` +
       (recovery?.describeTimeout() ?? '') +
-      (lastError ? ` (last RPC error: ${hostOnlyRpcText(errorMessage(lastError))})` : ''),
+      (lastError ? ` (last RPC error: ${shortRpcText(errorMessage(lastError))})` : ''),
   });
 }
 
-/** An error's text for a log line, without the request URL (it may carry an API key). */
+/** An error's text for a log line, without the request URL (it may carry an API key) and the transaction. */
 function describeError(err: unknown): string {
-  return hostOnlyRpcText(errorMessage(err));
+  return shortRpcText(errorMessage(err));
 }

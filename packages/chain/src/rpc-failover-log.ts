@@ -105,6 +105,16 @@ export function hostOnlyRpcText(text: string): string {
   return value.replace(RPC_TEXT_URL_PATTERN, (url) => rpcHost(url));
 }
 
+/**
+ * The same without the transaction, which ethers repeats in its errors as `transaction="0x…"` or in
+ * `payload={…}`, and without any other hex that is longer than a hash.
+ */
+export function shortRpcText(text: string): string {
+  return hostOnlyRpcText(text)
+    .replace(/"?\b(?:payload|transaction)"?(?:=|: )(?:"[^"]*"|\{[^{}]*\})(?:, )?/g, '')
+    .replace(/0x[0-9a-f]{65,}/gi, '0x…');
+}
+
 // --- Process-wide counters (host-only) --------------------------------------
 
 interface MutableStats {
