@@ -165,9 +165,10 @@ describe('V10 write speed-up through the adapter', () => {
       getTransactionReceipt: async (hash: string) => (hash === chain.mined
         ? { hash, blockNumber: 100, blockHash: RECEIPT_BLOCK_HASH, index: 0, status: 1, logs: [] }
         : null),
-      getTransactionCount: async () => {
+      // The original waits in the endpoint's pool, so only the count of mined transactions is still 6722.
+      getTransactionCount: async (_address: string, blockTag = 'latest') => {
         chain.nonceReads += 1;
-        return 6722;
+        return blockTag === 'pending' ? 6723 : 6722;
       },
       getBlock: async (tag: string | number) => (tag === 'latest'
         ? { number: 200, hash: `0x${'ee'.repeat(32)}`, baseFeePerGas: 4_900_000n }
