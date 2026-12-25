@@ -48,7 +48,9 @@ import {
   detectDevnet,
   ensureAllIdentities,
   runDkgCli,
+  normTerm,
   queryNode,
+  subscribeToGraph,
   unwrapIri,
   parseLastJsonBlock,
   type DevnetState,
@@ -119,7 +121,7 @@ describe('PR #1388 — OKF bundle → DKG memory integration', () => {
     expect(Number(summary.linksResolved)).toBeGreaterThan(0);
   });
 
-  it('a default import lands the concepts in Working Memory (CLI summary), then --share makes triples + link graph queryable in Shared Working Memory', async () => {
+  it('a default import lands the concepts in Working Memory (CLI summary), then --share makes triples + link graph queryable in Shared Working Memory on both the importing and another node', async () => {
     // (a) WM-default landing — asserted via the import CLI summary (the WM view
     //     itself requires a per-agent agentAddress the harness does not thread).
     const wmCg = freshCgId();
@@ -175,10 +177,9 @@ describe('PR #1388 — OKF bundle → DKG memory integration', () => {
     const sparql =
       `SELECT ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } ` +
       `FILTER(STRSTARTS(STR(?s), "${IRI_BASE}")) }`;
-    const bindings = await queryNode(node, sparql, {
-      contextGraphId: cgId,
-      view: 'shared-working-memory',
-    });
+    const read = (reader: DevnetNode) =>
+      queryNode(reader, sparql, { contextGraphId: cgId, view: 'shared-working-memory' });
+    const bindings = await read(node);
     expect(bindings.length, `no urn:okf: triples in SWM for ${cgId}`).toBeGreaterThan(0);
 
     const triples = bindings.map((b) => ({
@@ -187,7 +188,7 @@ describe('PR #1388 — OKF bundle → DKG memory integration', () => {
       o: unwrapIri(b.o),
     }));
     const subjects = new Set(triples.map((t) => t.s));
-    // Every concept subject is visible team-wide in SWM.
+    // Every concept subject is visible in SWM.
     for (const iri of CONCEPT_IRIS) {
       expect(subjects.has(iri), `shared concept ${iri} not visible in SWM`).toBe(true);
     }
@@ -208,6 +209,18 @@ describe('PR #1388 — OKF bundle → DKG memory integration', () => {
     expect(hubMentions.has(`${IRI_BASE}tables/alpha`), 'hub→alpha edge missing').toBe(true);
     expect(hubMentions.has(`${IRI_BASE}beta`), 'hub→beta edge missing').toBe(true);
     expect(hubMentions.has(`${IRI_BASE}tables/gamma`), 'hub→gamma edge missing').toBe(true);
+
+    // (c) Shared means that the team has it: node2 subscribes to the graph and gets the same triples.
+    const teammate = state.nodes[2]!;
+    const subscribed = await subscribeToGraph(teammate, cgId);
+    expect(subscribed.status, `subscribe on node2: ${JSON.stringify(subscribed.json)}`).toBe(200);
+    const rows = (cells: Awaited<ReturnType<typeof read>>) =>
+      [...new Set(cells.map((b) => [b.s, b.p, b.o].map(normTerm).join(' ')))].sort();
+    await expect.poll(async () => rows(await read(teammate)), {
+      timeout: 180_000,
+      interval: 3_000,
+      message: `node2 has every shared concept triple of ${cgId}`,
+    }).toEqual(rows(bindings));
   });
 
   it('okf verify confirms the shared Context Graph is complete against the bundle (per-predicate integrity gate)', async () => {
