@@ -49,10 +49,13 @@ beforeAll(async () => {
   blazegraph = await Blazegraph.find(state.nodes[3]!);
 });
 
-// Whatever a test left behind, the next one has blocks and stores again.
+// Whatever a test left behind, the next one has blocks and stores again. The chain comes first: without blocks every node of the devnet stands still.
 const putBack = async (): Promise<void> => {
-  if (blazegraph instanceof Blazegraph && blazegraph.paused) await blazegraph.resume();
-  if (chain?.paused) await chain.resume();
+  try {
+    if (chain?.paused) await chain.resume();
+  } finally {
+    if (blazegraph instanceof Blazegraph && blazegraph.paused) await blazegraph.resume();
+  }
 };
 afterEach(putBack);
 afterAll(putBack);
@@ -306,8 +309,8 @@ describe('4. Blazegraph stops answering', () => {
       await store.resume();
       answer = await publishing;
     } finally {
-      if (store.paused) await store.resume();
       status = await watch.stop();
+      await putBack();
     }
     expect(status.asked, 'asks for the status of nodes 3 and 4').toBeGreaterThan(20);
     expect(status.missed, `asks without an answer within 5 s, of ${status.asked}`).toEqual([]);
@@ -353,8 +356,8 @@ describe('4. Blazegraph stops answering', () => {
       await store.resume();
       console.log(`node3's answer to the publish: ${says(await publishing)}`);
     } finally {
-      await putBack();
       status = await watch.stop();
+      await putBack();
     }
     expect(status.asked, 'asks for node3\'s status').toBeGreaterThan(10);
     expect(status.missed, `asks without an answer within 5 s, of ${status.asked}`).toEqual([]);

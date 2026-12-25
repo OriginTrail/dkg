@@ -530,8 +530,14 @@ export class Blazegraph {
   private answers = async (): Promise<boolean> => fetch(`${this.url}?query=${encodeURIComponent('ASK {}')}`, { signal: AbortSignal.timeout(3_000) }).then((res) => res.ok, () => false);
 
   async pause(): Promise<void> {
-    this.paused = true;
-    await docker('pause', CONTAINER);
+    try {
+      await docker('pause', CONTAINER);
+      this.paused = true;
+    } catch (error) {
+      // The call can fail after Docker did it, for example at our time limit.
+      this.paused = await docker('inspect', '-f', '{{.State.Paused}}', CONTAINER).then((answer) => answer === 'true', () => false);
+      throw error;
+    }
   }
 
   /** The trouble is real: node 3's own store address gives no answer. */
