@@ -1,0 +1,5 @@
+devnet 6
+run sharing 1800 ./scripts/devnet-test-sharing.sh
+run rfc38-revocation 1500 ./scripts/devnet-test-rfc38-revocation.sh
+run rfc38-midbatch 1500 ./scripts/devnet-test-rfc38-curator-offline-midbatch.sh
+run rfc38-unclean-restart 1500 ./scripts/devnet-test-rfc38-unclean-restart.sh
