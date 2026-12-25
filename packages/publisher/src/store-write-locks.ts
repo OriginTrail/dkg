@@ -43,3 +43,45 @@ export function assertionLifecycleWriteLockKey(
     name,
   ])}`;
 }
+
+/** The shares of named assets that run in one lock domain, by the write-lock key of their asset. */
+export class SharesInProgress {
+  readonly #counts = new Map<string, number>();
+
+  /** Run one share. It counts from the moment `work` names its asset until it ends either way. */
+  async track<T>(work: (begin: (kaWriteLockKey: string) => void) => Promise<T>): Promise<T> {
+    const begun: string[] = [];
+    try {
+      return await work((key) => {
+        begun.push(key);
+        this.#counts.set(key, (this.#counts.get(key) ?? 0) + 1);
+      });
+    } finally {
+      for (const key of begun) {
+        const left = this.#counts.get(key)! - 1;
+        if (left === 0) this.#counts.delete(key);
+        else this.#counts.set(key, left);
+      }
+    }
+  }
+
+  has(kaWriteLockKey: string): boolean {
+    return this.#counts.has(kaWriteLockKey);
+  }
+}
+
+const SHARES_IN_PROGRESS = new WeakMap<Map<string, Promise<void>>, SharesInProgress>();
+
+/**
+ * The shares in progress of a lock domain. A share can wait for a minute before
+ * it writes anything, and holds no lock that a publish of the same asset takes
+ * while it waits, so the publish asks here.
+ */
+export function sharesInProgress(writeLocks: Map<string, Promise<void>>): SharesInProgress {
+  let shares = SHARES_IN_PROGRESS.get(writeLocks);
+  if (shares === undefined) {
+    shares = new SharesInProgress();
+    SHARES_IN_PROGRESS.set(writeLocks, shares);
+  }
+  return shares;
+}
