@@ -48,10 +48,22 @@ export type ContextGraphBindingTransition = {
   onChainIdChanged: boolean;
 };
 
+export type AuthoritativeBindingTransition = ContextGraphBindingTransition & {
+  readonly progress: 'retain' | 'clear-cursor' | 'restart';
+  readonly hadWatermark: boolean;
+};
+
 /** The durable portion of a subscription that owns an authoritative binding. */
 export type ContextGraphBindingSubscription = {
   onChainId?: string;
+  lastReconciledOrdinal?: number;
 };
+
+/** Apply the durable fields once, in place for confirmation or on the replacement draft. */
+export function applyAuthoritativeFields(row: ContextGraphBindingSubscription, plan: AuthoritativeBindingTransition): void {
+  if (row.onChainId !== plan.current.onChainId) row.onChainId = plan.current.onChainId;
+  if (plan.progress === 'restart') row.lastReconciledOrdinal = 0;
+}
 
 export type ContextGraphBindingSubscriptionState = ContextGraphBindingSubscription & {
   subscribed?: boolean;
@@ -59,7 +71,7 @@ export type ContextGraphBindingSubscriptionState = ContextGraphBindingSubscripti
 };
 
 export type ContextGraphBindingSubscriptionFacts = {
-  readonly reverseCandidateCleared: boolean;
+  readonly requiresReverseCursorReset: boolean;
   readonly admitted: boolean;
 };
 
@@ -220,42 +232,49 @@ export class ContextGraphBindingState {
       && next.onChainId === undefined
       && admitted
       && reverseCandidate?.nameHash === nextNameHash;
-    const reverseCandidateCleared = retainsReverseCandidate
+    const requiresReverseCursorReset = retainsReverseCandidate
       ? false
       : this.clear(localCgId);
     if (!admitted) this.forgetChainAttestedResolutionsForLocalId(localCgId);
     return {
-      reverseCandidateCleared,
+      requiresReverseCursorReset,
       admitted,
     };
   }
 
-  bindAuthoritative(
-    localCgId: string,
-    subscription: ContextGraphBindingSubscription,
-    newOnChainId: string,
-  ): ContextGraphBindingTransition {
-    const canonicalOnChainId = requireCanonicalAuthoritativeContextGraphId(newOnChainId);
-    const previous = this.currentBindingFor(localCgId, subscription);
-    const previousOnChainId = subscription.onChainId ?? previous?.onChainId;
+  bindAuthoritative(localCgId: string, subscription: ContextGraphBindingSubscription,
+    newOnChainId: string): AuthoritativeBindingTransition {
+    const transition = this.prepareAuthoritative(localCgId, subscription, newOnChainId, 'confirmation');
+    applyAuthoritativeFields(subscription, transition);
+    this.commitAuthority(localCgId, transition);
+    return transition;
+  }
+
+  prepareAuthoritative(localCgId: string, prior: ContextGraphBindingSubscription | undefined,
+    newOnChainId: string, operation: 'confirmation' | 'replacement'): AuthoritativeBindingTransition {
     const current: AuthoritativeContextGraphBinding = {
-      bindingKind: 'authoritative',
-      onChainId: canonicalOnChainId,
+      bindingKind: 'authoritative', onChainId: requireCanonicalAuthoritativeContextGraphId(newOnChainId),
     };
+    // In-place event confirmation preserves the same graph's live cursor.
+    // A replacement row takes over from the prior subscription and must
+    // discard provisional reverse-lookup state, even for the same slot.
+    const previous = this.currentBindingFor(localCgId, prior);
+    const previousId = prior?.onChainId ?? previous?.onChainId;
+    const onChainIdChanged = previousId !== undefined && previousId !== current.onChainId;
+    return {
+      current, previous, changed: !bindingsEqual(previous, current), onChainIdChanged,
+      hadWatermark: (prior?.lastReconciledOrdinal ?? 0) > 0,
+      progress: onChainIdChanged ? 'restart'
+        : operation === 'replacement' && previous?.bindingKind === 'reverse-name-hash' ? 'clear-cursor' : 'retain',
+    };
+  }
+
+  commitAuthority(localCgId: string, transition: AuthoritativeBindingTransition): void {
     this.reverseCandidates.delete(localCgId);
-    const changed = !bindingsEqual(previous, current);
-    if (changed) {
+    if (transition.changed) {
       this.forgetChainAttestedResolutionsForLocalId(localCgId);
       this.bump(localCgId);
     }
-    subscription.onChainId = canonicalOnChainId;
-    return {
-      previous,
-      current,
-      changed,
-      onChainIdChanged: previousOnChainId !== undefined
-        && previousOnChainId !== canonicalOnChainId,
-    };
   }
 
   bindReverseCandidate(

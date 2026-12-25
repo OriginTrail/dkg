@@ -310,7 +310,7 @@ export class ContextGraphSubscriptionActivations {
       try {
         // A live subscribe may take custody of the very same provisional row.
         // Attempt identity, rather than row identity alone, authorizes rollback.
-        if (this.isInstalled(attempt)) {
+        if (this.installedRow(attempt) !== undefined) {
           try { ports.rollbackNetworkEffects(row.id, options.rollbackSlotRelease ?? 'activation-rollback'); }
           finally {
             ports.remove(row.id);
@@ -324,22 +324,28 @@ export class ContextGraphSubscriptionActivations {
       throw error;
     }
   }
-  private isInstalled(attempt: ActivationAttempt): boolean {
+  isInstalling(id: string): boolean {
+    return this.pending.get(id)?.phase.kind === 'installing';
+  }
+
+  private installedRow(attempt: ActivationAttempt): ContextGraphSub | undefined {
     const phase = attempt.phase;
     const live = this.ports.subscribedContextGraphs.get(attempt.intent.id);
     return this.pending.get(attempt.intent.id) === attempt && live !== undefined
       && (live.subscribed || live.coreHosted === true) && phase.kind === 'installing'
       && isContextGraphSubscriptionStoredAgain(phase.subscription, live)
-      && contextGraphSubscriptionAdmissionPremisesEqual(phase.subscription, live);
+      && contextGraphSubscriptionAdmissionPremisesEqual(phase.subscription, live) ? live : undefined;
   }
   /** Mandatory generation fence after asynchronous preparation and before commit. */
-  private assertInstalled(attempt: ActivationAttempt): void {
-    if (!this.isInstalled(attempt)) throw changed();
+  private assertInstalled(attempt: ActivationAttempt): ContextGraphSub {
+    const row = this.installedRow(attempt);
+    if (!row) throw changed();
+    return row;
   }
   /** The installing retry owns both strict persistence and acknowledgement. */
   private async persistRepair(attempt: ActivationAttempt, subscription: ContextGraphSub,
     ports: PersistedContextGraphSubscriptionActivationPorts, isCurrent: () => boolean = () => true): Promise<void> {
-    const isRetryCurrent = () => this.isInstalled(attempt)
+    const isRetryCurrent = () => this.installedRow(attempt) !== undefined
       && attempt.phase.kind === 'installing' && attempt.phase.subscription === subscription;
     const assertRetry = () => { if (!isRetryCurrent()) throw changed(); };
     assertRetry();
@@ -354,11 +360,10 @@ export class ContextGraphSubscriptionActivations {
     if (sameSubscriptionIntent(attempt.intent, record)) attempt.repaired = { ...record };
   }
   /** One owner commits bookkeeping, settles waiters, then publishes activation. */
-  private commit(attempt: ActivationAttempt, write: (id: string) => ContextGraphSub): ContextGraphSub {
+  private commit(attempt: ActivationAttempt, write: (id: string, current: ContextGraphSub) => ContextGraphSub): ContextGraphSub {
     const ports = this.ports, id = attempt.intent.id;
     // Fence the old owner before the verified transition retires any wire custody.
-    this.assertInstalled(attempt);
-    const live = write(id);
+    const live = write(id, this.assertInstalled(attempt));
     // The canonical setter may legitimately start a new line when it adopts
     // verified Core hosting. The canonical write returns its committed row.
     if (this.pending.get(id) !== attempt || ports.subscribedContextGraphs.get(id) !== live

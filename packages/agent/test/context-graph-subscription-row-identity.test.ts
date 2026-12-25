@@ -295,7 +295,7 @@ describe('a subscription write that changes nothing', () => {
     const contextGraphId = 'in-place-then-write';
     const first = agent.subscribeToContextGraph(contextGraphId, { syncMode: 'always-on' });
 
-    // What recording a hosted graph does: it edits the live row and stores it.
+    // The ordinary setter cannot detect an edit made through the live reference.
     first.coreHosted = true;
     const written = agent.setContextGraphSubscription(contextGraphId, first, { persist: false });
 

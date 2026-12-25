@@ -64,6 +64,7 @@ import { resolveVmReconcileStartupMaxDelayMs } from './startup-jitter.js';
 import { ContextGraphMembershipPersistScheduler } from './context-graph-membership-persist-scheduler.js';
 import { ContextGraphSubscriptionPersistScheduler } from './context-graph-subscription-persist-scheduler.js';
 import { GossipSession } from './gossip-session.js';
+import { HostingNamespaceResolver } from './hosting-namespace-resolver.js';
 import { ContextGraphBindingState } from './context-graph-binding-state.js';
 import { SlotFactsIndex } from './context-graph-claim-proof.js';
 import type { ContextGraphDormancyReason } from './context-graph-subscription-dormancy.js';
@@ -1289,8 +1290,8 @@ export class DKGAgentBase {
    * finality gate pays that write once per graph, not once per ACK.
    */
   protected readonly coreHostedDurableRecords = new Set<string>();
-  /** One in-flight finality-gate recording per graph, shared by concurrent ACKs. */
-  protected readonly storageAckVmPromotionFlights = new Map<string, Promise<unknown>>();
+  /** One in-flight finality-gate recording shared by ACKs with equivalent namespace evidence. */
+  protected readonly storageAckVmPromotionFlights = new Map<string, Promise<import('./core-hosted-public-cg-record-decision.js').CoreHostedPublicCgRecordOutcome>>();
   /** Per-asset promotions requested by declined update ACKs, one per asset. */
   protected readonly storageAckPriorVersionFlights = new Map<string, Promise<unknown>>();
   /** Such promotions waiting for a slot. */
@@ -1298,8 +1299,7 @@ export class DKGAgentBase {
     candidate: import('./vm-promotion-audit.js').StorageAckLedgerCandidate;
     onChainId: string;
   }>();
-  /** `<namespace>\0<onChainId>` pairs whose ACK namespace binding this process verified. */
-  protected readonly storageAckNamespaceBindings = new Set<string>();
+  protected readonly hostingNamespace = new HostingNamespaceResolver();
   /** When the gate first declined a namespace for a dormant subscription row. */
   protected readonly storageAckDormantSince = new Map<string, number>();
   /** Core ACK promotion audit (core-hosted backfill + promotion watchdog). */

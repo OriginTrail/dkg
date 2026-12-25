@@ -99,7 +99,7 @@ export interface PersistedContextGraphSubscriptionActivationPorts {
   /** Canonical strict writer; undefined retains the storeless activation path. */
   persistBinding(id: string, subscription: ContextGraphSub, syncScoped: boolean, isCurrent: () => boolean): Promise<ContextGraphSubscriptionRecord | undefined>;
   /** Retire/adopt wire custody only after all speculative effects succeed. */
-  commit(contextGraphId: string): ContextGraphSub;
+  commit(contextGraphId: string, current: ContextGraphSub): ContextGraphSub;
 }
 
 /** Attempt-owned durability boundary; successful repair acknowledgement stays internal. */
