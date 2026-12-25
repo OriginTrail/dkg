@@ -16,7 +16,7 @@ import {
 import {
   admitContextGraphAuthorityIndexCheckpoint,
 } from './context-graph-authority-index-admission.js';
-import { ContextGraphAuthorityIndexRetryableError } from
+import { ContextGraphAuthorityIndexClearedError, ContextGraphAuthorityIndexRetryableError } from
   './context-graph-authority-index-errors.js';
 import {
   ContextGraphAuthorityIndexRepository,
@@ -397,10 +397,7 @@ export class ContextGraphAuthorityIndex {
   }
 
   clear(): void {
-    this.#lifecycleAbort.abort(new DOMException(
-      'Context Graph authority index lifecycle cleared',
-      'AbortError',
-    ));
+    this.#lifecycleAbort.abort(new ContextGraphAuthorityIndexClearedError());
     this.#lifecycleAbort = new AbortController();
     this.#repository.clear();
     // The aborted scans settle on their own; a scan of the new lifecycle does
