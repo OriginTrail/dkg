@@ -49,13 +49,16 @@ DKG_API_MAXTIME=180
 . "$REPO_ROOT/scripts/devnet-lib.sh" || { echo "[seal-decouple] FATAL: cannot source devnet-lib.sh" >&2; exit 2; }
 # req_ok <label> <node> <METHOD> <path> [body] — api + assert HTTP 200, else bad()
 # with the failing operation's label/body (so a broken setup step surfaces HERE,
-# not later as a misleading share/finalize failure).
-req_ok() {
-  local label="$1"; shift
+# not later as a misleading share/finalize failure). req_created is the same for
+# a create, which answers 201.
+req_status() {
+  local want="$1" label="$2"; shift 2
   local R; R=$(api "$@")
-  if [ "$(code_of "$R")" != "200" ]; then bad "$label failed (HTTP $(code_of "$R")): $(body_of "$R")"; return 1; fi
+  if [ "$(code_of "$R")" != "$want" ]; then bad "$label failed (HTTP $(code_of "$R")): $(body_of "$R")"; return 1; fi
   return 0
 }
+req_ok()      { req_status 200 "$@"; }
+req_created() { req_status 201 "$@"; }
 
 # preflight
 curl -sf --max-time 5 -H "Authorization: Bearer $(node_token "$NODE")" \
@@ -124,7 +127,7 @@ act "B. skipSeal:true share is REFUSED and moves nothing"
 # ============================================================================
 NAME_B="seal-dc-b-$STAMP"
 SUBJ_B="urn:seal-dc-b:$STAMP"
-req_ok "B-setup create" "$NODE" POST /api/knowledge-assets "{\"contextGraphId\":\"$CG\",\"name\":\"$NAME_B\"}"
+req_created "B-setup create" "$NODE" POST /api/knowledge-assets "{\"contextGraphId\":\"$CG\",\"name\":\"$NAME_B\"}"
 req_ok "B-setup write" "$NODE" POST "/api/knowledge-assets/$NAME_B/wm/write" \
   "{\"contextGraphId\":\"$CG\",\"quads\":[{\"subject\":\"$SUBJ_B\",\"predicate\":\"http://schema.org/name\",\"object\":\"\\\"unsealed $STAMP\\\"\",\"graph\":\"\"}]}"
 R=$(api "$NODE" POST "/api/knowledge-assets/$NAME_B/swm/share" "{\"contextGraphId\":\"$CG\",\"skipSeal\":true}")
