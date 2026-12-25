@@ -429,6 +429,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
   bounded queries that end without a result. It no longer warns that a peer
   missed a share when that peer takes the share from that list, and it removes
   temporary config files that an interrupted save left behind. (#4524)
+- After you subscribe a node to a registered context graph, it now fetches the
+  assets already published there as soon as its first catch-up is over. Before,
+  they came only when the node's periodic round reached the graph: up to a
+  minute later, or several on a node with many graphs. The same goes for the
+  marketplace's catalog after you turn buying or selling on.
 
 ### Documentation
 
