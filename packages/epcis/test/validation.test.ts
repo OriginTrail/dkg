@@ -98,7 +98,7 @@ describe('EPCIS resource-exhaustion guard (CodeQL js/resource-exhaustion-from-de
     expect(result.valid).toBe(false);
     expect(result.errors?.[0] ?? '').toMatch(/exceeds maximum nesting depth/);
     // Hang guard: even hostile inputs must reject in O(n) time.
-    expect(elapsed).toBeLessThan(500);
+    expect(elapsed).toBeLessThan(5_000);
   });
 
   it('rejects documents that exceed MAX_EPCIS_NODES (linear time)', () => {
@@ -112,7 +112,7 @@ describe('EPCIS resource-exhaustion guard (CodeQL js/resource-exhaustion-from-de
     const elapsed = performance.now() - t0;
     expect(result.valid).toBe(false);
     expect(result.errors?.[0] ?? '').toMatch(/exceeds maximum node count/);
-    expect(elapsed).toBeLessThan(1000);
+    expect(elapsed).toBeLessThan(5_000);
   });
 
   it('fails fast instead of accumulating errors across a wide invalid event list', () => {

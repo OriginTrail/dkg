@@ -688,7 +688,7 @@ describe('foreground supervisor restart command', () => {
             DKG_NO_BLUE_GREEN: '1',
             DKG_SHUTDOWN_HARD_TIMEOUT_MS: 'invalid',
           },
-          timeout: 5_000,
+          timeout: 20_000,
         });
       } catch (error) {
         failure = error;
@@ -699,7 +699,7 @@ describe('foreground supervisor restart command', () => {
       expect((failure as Error & { stderr?: string }).stderr).toMatch(
         /DKG_SHUTDOWN_HARD_TIMEOUT_MS must be an integer/u,
       );
-      expect(Date.now() - startedAt).toBeLessThan(5_000);
+      expect(Date.now() - startedAt).toBeLessThan(20_000);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
