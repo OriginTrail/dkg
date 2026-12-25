@@ -228,6 +228,32 @@ describe('SharedMemoryHandler graph-scoped KA receiver', () => {
     expect((await handler.handle(next, PEER_ID)).applied).toBe(true);
   });
 
+  it('takes a newer share once a later version than the signed copy is published', async () => {
+    const store = new OxigraphStore();
+    const handler = new SharedMemoryHandler(store, new TypedEventBus());
+    expect((await handler.handle(v2Request(), PEER_ID)).applied).toBe(true);
+    await store.insert([
+      ...storageAckLedgerEntryQuads({
+        operationSubject: workspaceOperationSubject(CONTEXT_GRAPH, 'rootless-op-1'),
+        namespace: CONTEXT_GRAPH,
+        metaGraph: new GraphManager(store).sharedMemoryMetaUri(CONTEXT_GRAPH),
+        contextGraphId: '42',
+        kaUal: UAL,
+        assertionVersion: 1,
+        operation: 'publish',
+        signedAt: new Date(),
+      }),
+      { subject: UAL, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph: `${DATA_GRAPH}/_meta` },
+      { subject: UAL, predicate: 'http://dkg.io/ontology/assertionVersion', object: '"2"^^<http://www.w3.org/2001/XMLSchema#integer>', graph: `${DATA_GRAPH}/_meta` },
+    ]);
+
+    expect(await handler.handle(v2Request({
+      nquads: new TextEncoder().encode(nquad('urn:entity:3', 'three')),
+      shareOperationId: 'rootless-op-3',
+      assertionVersion: '3',
+    }), PEER_ID)).toMatchObject({ applied: true });
+  });
+
   it('replaces the whole KA graph without leaving prior subjects behind', async () => {
     const store = new OxigraphStore();
     const handler = new SharedMemoryHandler(store, new TypedEventBus());
@@ -285,6 +311,35 @@ describe('SharedMemoryHandler graph-scoped KA receiver', () => {
     expect(stillCurrent.type).toBe('bindings');
     if (stillCurrent.type !== 'bindings') throw new Error('expected bindings');
     expect(stillCurrent.bindings).toEqual([{ s: 'urn:entity:2', o: '"two"' }]);
+  });
+
+  it('does not store a share that arrives after a later version was published', async () => {
+    const store = new OxigraphStore();
+    const metaGraph = `${DATA_GRAPH}/_meta`;
+    await store.insert([
+      { subject: UAL, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph: metaGraph },
+      { subject: UAL, predicate: 'http://dkg.io/ontology/assertionVersion', object: '"3"^^<http://www.w3.org/2001/XMLSchema#integer>', graph: metaGraph },
+    ]);
+    const handler = new SharedMemoryHandler(store, new TypedEventBus());
+    const shareOf = (version: number) => handler.handle(v2Request({
+      nquads: new TextEncoder().encode(nquad('urn:entity:1', `version ${version}`)),
+      shareOperationId: `share-of-version-${version}`,
+      assertionVersion: String(version),
+    }), PEER_ID);
+    const swmGraph = knowledgeAssetLayerGraphUri(CONTEXT_GRAPH, MemoryLayer.SharedWorkingMemory, createGraphKnowledgeAssetScope(UAL, 2));
+    const shared = async () => {
+      const rows = await store.query(`SELECT ?o WHERE { GRAPH <${swmGraph}> { ?s <urn:predicate:value> ?o } }`);
+      if (rows.type !== 'bindings') throw new Error('expected bindings');
+      return rows.bindings.map((row) => row['o']);
+    };
+
+    // The sender must not keep it for another try.
+    expect(await shareOf(2)).toMatchObject({ applied: false, retryable: false, reason: expect.stringContaining('STALE_KA_ASSERTION_VERSION: incoming=2') });
+    expect(await shared()).toEqual([]);
+
+    expect((await shareOf(3)).applied, 'the published version itself').toBe(true);
+    expect((await shareOf(4)).applied, 'the next version').toBe(true);
+    expect(await shared()).toEqual(['"version 4"']);
   });
 
   it('persists the access envelope and rejects same-version policy drift after restart', async () => {

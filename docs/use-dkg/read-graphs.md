@@ -147,7 +147,7 @@ Change the mode to `serve`, and restart:
 "my-project": { "layers": { "verifiable-memory": "serve" } }
 ```
 
-The read graph stays `ready` across the restart. Callers can now ask for merged answers, per request:
+The read graph normally stays `ready` across the restart. With the Oxigraph server that the node manages, the store can end before the node has stopped; the node then builds the read graph again at its next start. Callers can now ask for merged answers, per request:
 
 ```json
 {

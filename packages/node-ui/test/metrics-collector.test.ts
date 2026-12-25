@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -138,6 +138,26 @@ describe('MetricsCollector', () => {
     expect(snap).toBeDefined();
 
     collector.stop();
+  });
+
+  it('a start fills in only the records without a triple count and keeps the others', async () => {
+    const collector = new MetricsCollector(db, mockSource(), dir);
+    const record = await collector.collect();
+    const now = Date.now();
+    const day = 86_400_000;
+    db.insertSnapshot({ ...record, ts: now - 3 * day, total_triples: 400 });
+    db.insertSnapshot({ ...record, ts: now - 2 * day, total_triples: null });
+    db.insertSnapshot({ ...record, ts: now - day, total_triples: 700 });
+    const earlierCounts = () => db.getSnapshotHistory(0, now - day).map((row) => row.total_triples);
+
+    collector.start();
+    try {
+      await vi.waitFor(() => expect(earlierCounts()).not.toContain(null));
+    } finally {
+      collector.stop();
+    }
+
+    expect(earlierCounts()).toEqual([400, 1000, 700]);
   });
 
   it('start is idempotent — a second start() does not allocate a second interval', () => {

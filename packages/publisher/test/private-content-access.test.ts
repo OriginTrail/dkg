@@ -235,6 +235,37 @@ describe('who may read the private part of a Knowledge Asset', () => {
       expect(await ask(second.kaUal, OWNER)).toEqual(access.accessPolicy === 'allowList' ? 'refused' : ['"private 2"']);
     });
 
+    describe('of an author whose asset came back from another owner', () => {
+      const AUTHOR_OF_VERSION = 'http://www.w3.org/ns/prov#wasAttributedTo';
+      const AUTHOR_AGAIN = { publisherPeerId: OWNER, accessPolicy: 'ownerOnly', allowedPeers: [] };
+
+      it('is the author, and nobody that the other owner named', async () => {
+        const first = await seal();
+        await publisher.publish({ ...envelope(first).options, accessPolicy: 'allowList', allowedPeers: [READER] });
+        await store.deleteByPattern({ graph: META, subject: first.kaUal, predicate: AUTHOR_OF_VERSION });
+        await store.insert([{ graph: META, subject: first.kaUal, predicate: AUTHOR_OF_VERSION, object: `did:dkg:agent:0x${'22'.repeat(20)}` }]);
+
+        const second = await share(FROM_PUBLIC_GRAPH, 2);
+        expect(await records.read(version(second))).toEqual(AUTHOR_AGAIN);
+        const { kaId, options } = envelope(second);
+        await publisher.update(kaId, { ...options, accessPolicy: 'public', keepPrivateAccess: true });
+        expect(await ask(second.kaUal, READER)).toBe('refused');
+        expect(await ask(second.kaUal, OWNER)).toEqual(['"private 2"']);
+      });
+
+      it('is the author also while the chain does not say who signed the version before', async () => {
+        const second = await seal(2);
+        await replaceLocallyTrustedKnowledgeAssetControls(store, second.kaUal, await publishedMetadata(second, 'allowList', OTHER));
+        const getKnowledgeAssetVersionAuthor = vi.fn(async () => { throw new Error('no answer'); });
+        publisher = new DKGPublisher({
+          store, chain: Object.assign(new NoChainAdapter(), { getKnowledgeAssetVersionAuthor }), eventBus: new TypedEventBus(), keypair,
+        });
+
+        expect(await records.read(version(await share(FROM_PUBLIC_GRAPH, 3)))).toEqual(AUTHOR_AGAIN);
+        expect(getKnowledgeAssetVersionAuthor).toHaveBeenCalledOnce();
+      });
+    });
+
     it('is nobody but the owner for a draft of an earlier release, once it is published', async () => {
       const asset = await share({ accessPolicy: 'public' });
       await store.deleteByPattern({ subject: privateStore.knowledgeAssetPrivateGraphUri(CG, version(asset).scope) });

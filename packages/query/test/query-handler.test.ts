@@ -292,6 +292,20 @@ describe('QueryHandler', () => {
       expect(r3.error).toContain('Retry after');
     });
 
+    it('answers a peer again a minute after its first question', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        const handler = new QueryHandler(engine, { defaultPolicy: 'public', rateLimitPerMinute: 1 });
+        const ask = async () => (await handler.handle(makeRequest({ entityUri: ENTITY_A }), 'peer-a')).status;
+        expect(await ask()).toBe('OK');
+        vi.setSystemTime(Date.now() + 59_999);
+        expect(await ask()).toBe('RATE_LIMITED');
+        vi.setSystemTime(Date.now() + 1);
+        expect(await ask()).toBe('OK');
+        expect(await ask()).toBe('RATE_LIMITED');
+      } finally { vi.useRealTimers(); }
+    });
+
     it('does not rate limit different peers', async () => {
       const handler = new QueryHandler(engine, {
         defaultPolicy: 'public',

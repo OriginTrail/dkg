@@ -28,6 +28,9 @@ export interface PrivateContentAsset extends Omit<PrivateContentVersion, 'scope'
   readonly ual: string;
 }
 
+/** Whether a new version takes nothing over from the version before, given the authors that the asset's metadata names. */
+export type StartsAnew = (authors: readonly string[]) => Promise<boolean>;
+
 /** What a caller names. Everything left out is worked out. */
 export interface NamedAccess {
   readonly accessPolicy?: AccessPolicy;
@@ -61,9 +64,11 @@ export class PrivateContentAccessRecords {
    *
    * The policy that a share takes over from its context graph is not a named one. It says how the draft travels.
    */
-  async recordShare(version: PrivateContentVersion, metaGraph: string, named: NamedAccess): Promise<void> {
+  async recordShare(
+    version: PrivateContentVersion, metaGraph: string, named: NamedAccess, startsAnew?: StartsAnew,
+  ): Promise<void> {
     const { contextGraphId, scope: { ual }, subGraphName } = version;
-    const access = await this.resolve({ contextGraphId, ual, subGraphName }, metaGraph, true, named);
+    const access = await this.resolve({ contextGraphId, ual, subGraphName }, metaGraph, true, named, startsAnew);
     await this.record(version, access.accessPolicy === 'allowList' && access.allowedPeers.length === 0
       ? { ...access, accessPolicy: 'ownerOnly' }
       : access);
@@ -75,11 +80,13 @@ export class PrivateContentAccessRecords {
    * A share by an earlier release has no record, only the policy it was announced with. A "public" among those can be
    * the one of the context graph, so it does not count as named.
    */
-  async keepShare(version: PrivateContentVersion, metaGraph: string, announced: NamedAccess): Promise<void> {
+  async keepShare(
+    version: PrivateContentVersion, metaGraph: string, announced: NamedAccess, startsAnew?: StartsAnew,
+  ): Promise<void> {
     if (await this.read(version)) return;
     await this.recordShare(version, metaGraph, announced.accessPolicy === 'public'
       ? { publisherPeerId: announced.publisherPeerId }
-      : announced);
+      : announced, startsAnew);
   }
 
   /** Whether this node holds the private part of a version. Only the node that wrote the content does. */
@@ -121,21 +128,26 @@ export class PrivateContentAccessRecords {
     metaGraph: string,
     hasPrivateContent: boolean,
     named: NamedAccess,
+    startsAnew: StartsAnew = async () => false,
   ): Promise<PrivateContentAccess> {
     const { ual, contextGraphId, subGraphName } = asset;
     const safeUal = assertSafeIri(ual);
     const existing = await this.store.query(
-      `SELECT ?policy ?privateCount ?peer ?allowed ?version WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
+      `SELECT ?policy ?privateCount ?peer ?allowed ?version ?author WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
         { <${safeUal}> <${DKG}accessPolicy> ?policy }
         UNION { <${safeUal}> <${DKG}privateTripleCount> ?privateCount }
         UNION { <${safeUal}> <${DKG}publisherPeerId> ?peer }
         UNION { <${safeUal}> <${DKG}allowedPeer> ?allowed }
         UNION { <${safeUal}> <${DKG}assertionVersion> ?version }
+        UNION { <${safeUal}> <http://www.w3.org/ns/prov#wasAttributedTo> ?author }
       } }`,
       { source: 'publisher.privateContentAccess.resolve' },
     );
+    const recorded = existing.type === 'bindings' ? existing.bindings : [];
+    const authors = recorded.flatMap((row) => /^did:dkg:agent:(0x[0-9a-f]{40})$/i.exec(row['author'] ?? '')?.[1] ?? []);
+    const rows = recorded.length > 0 && await startsAnew(authors) ? [] : recorded;
     const stored = (name: string): string[] => [...new Set(
-      (existing.type === 'bindings' ? existing.bindings : [])
+      rows
         .map((row) => lexical(row[name]))
         .filter((value): value is string => Boolean(value)),
     )];

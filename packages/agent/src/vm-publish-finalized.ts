@@ -2,7 +2,7 @@ import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publi
 import { PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
 import type { DKGAgent } from './dkg-agent.js';
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
-import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
+import { clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
 import { forgetUnconfirmedPublishes, onePublishAtATime, publishKeepingTransactions, settleBeforeReplacing, settleEarlierPublish } from './late-publish-record.js';
@@ -13,6 +13,7 @@ import { refuseBesideQueuedTransaction, validateSealedKnowledgeAssetPayload, res
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import { finishConfirmedPublish } from './finish-confirmed-publish.js';
+import { keepCatalogShareAuthorSeal } from './catalog-share-author-seal.js';
 
 type FinalizedVmPublishResult = PublishResult & { assertionUri: string; seal: AssertionSeal; sharedMemoryClearError?: string };
 
@@ -42,7 +43,9 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     opts?: FinalizedAssertionVmPublishOptions,
   ): Promise<FinalizedVmPublishResult> {
     const catalogObligationRequired = this.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
-    const agentAddress = await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts);
+    // A catalog share leaves its author's seal in the graph's catalog metadata: from here on it is in `_meta`.
+    const agentAddress = await keepCatalogShareAuthorSeal(this.catalogShareSealHost(), { contextGraphId, name, subGraphName: opts?.subGraphName },
+      await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts));
     return whileVmPublishRuns(this.publisher, assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, opts?.subGraphName),
       () => onePublishAtATime<FinalizedVmPublishResult>(this, opts, (claim) =>
         FinalizedVmPublishMethods.prototype.publishFinalizedAssertionAs.call(this, claim, agentAddress, catalogObligationRequired, contextGraphId, name, opts)));
@@ -290,35 +293,13 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
         updateOptions: { operationCtx: opts?.operationCtx, onPhase, subGraphName: opts?.subGraphName },
       }));
 
-      // #1099: the update primitive (`publisher.update`) has no SWM-drain of
-      // its own — only the mint path's `publishFromSharedMemory` cleans SWM
-      // after chain confirmation. Without this, every edit-loop update left
-      // the re-shared SWM copy in place forever (locally AND on every replica
-      // that mirrored the share), so SWM and VM permanently disagreed.
       if (result.status === 'confirmed') {
-        try {
-          await publisher.clearPublishedKnowledgeAssetSwm(
-            contextGraphId,
-            sharedMemoryScope,
-            opts?.subGraphName,
-            opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-            graphScope.ual,
-            graphScope.assertionVersion,
-          );
-          await retireLegacySwmAfterConfirmedLocalPublish(this, this.log,
-            contextGraphId,
-            graphScope.ual,
-            graphScope.assertionVersion,
-            opts?.subGraphName,
-            opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-          );
-        } catch (err) {
-          this.log.warn(
-            opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-            `Failed to clear SWM after confirmed update of <${lifecycleUri}>: ` +
-              (err instanceof Error ? err.message : String(err)),
-          );
-        }
+        const ctx = opts?.operationCtx ?? createOperationContext('publishFromSWM');
+        await clearSharedCopyAfterConfirmedUpdate(this, publisher, this.log, ctx, {
+          contextGraphId, subGraphName: opts?.subGraphName, sharedMemoryScope,
+          kaUal: graphScope.ual, assertionVersion: graphScope.assertionVersion, label: lifecycleUri,
+          confirmed: { publicQuads: canonicalSwmQuads, privateMerkleRoot },
+        });
       }
 
     } else {

@@ -14,6 +14,7 @@ import { resolveDurableGraphScopedAuthorSealCandidateV1 } from './durable-author
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
 import { versionGapError, latestShareOperationId } from './vm-publish-workflow-helpers.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
+import { readCatalogShareAuthorSeal } from './catalog-share-author-seal.js';
 
 export class VmPublishIntentMethods extends DKGAgentBase {
   async resolveFinalizedAssertionVmPublishIntent(this: DKGAgent,
@@ -47,7 +48,7 @@ export class VmPublishIntentMethods extends DKGAgentBase {
         assertionCoordinate: name,
         subGraphName: opts?.subGraphName,
         source: 'agent.asyncVmPublish.foreignSeal',
-      });
+      }) ?? await readCatalogShareAuthorSeal(this.store, { contextGraphId, name, subGraphName: opts?.subGraphName }, agentAddress);
       if (foreignSeal !== undefined) {
         throw Object.assign(
           new Error(

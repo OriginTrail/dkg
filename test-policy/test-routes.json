@@ -277,6 +277,17 @@
     "command": "pnpm --filter @origintrail-official/dkg-publisher exec vitest run --config vitest.blazegraph.config.ts"
   },
   {
+    "pattern": "packages/cli/test-live/document-conversion.test.ts",
+    "lane": "bura-cli",
+    "reason": "PDF, Word, HTML and CSV files through the document converter that a release ships, built from its pinned versions in the required CLI lane; without the converter the file fails",
+    "cadence": "required",
+    "command": "pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.markitdown.config.ts",
+    "prerequisites": [
+      "built runtime packages",
+      "pnpm --filter @origintrail-official/dkg markitdown:build"
+    ]
+  },
+  {
     "pattern": "packages/cli/test-live/public-checkpoint-daemon.blazegraph.test.ts",
     "lane": "tornado-blazegraph",
     "reason": "Daemon-owned fresh native bootstrap and restart run with the pinned private JVM in the required Blazegraph CI lane",
@@ -293,6 +304,18 @@
       "built runtime packages",
       "Docker with the blazegraph-image.json image",
       "free loopback ports 19990-19999"
+    ]
+  },
+  {
+    "pattern": "packages/cli/test-live/blazegraph-docker-store.test.ts",
+    "lane": "tornado-blazegraph",
+    "reason": "The store of a container the CLI provisions from the blazegraph-image.json image: write and read back, both wipes after a chain reset, the identity tag, and a second provisioning that reuses the container, on real Docker in the required Blazegraph CI lane",
+    "cadence": "required",
+    "command": "pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.blazegraph-docker.config.ts",
+    "prerequisites": [
+      "built runtime packages",
+      "Docker with the blazegraph-image.json image",
+      "free loopback ports 19970-19979"
     ]
   },
   {

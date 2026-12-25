@@ -740,6 +740,22 @@ describe('VmRefreshQueue', () => {
     expect(queue.offer(target('0x02', 'ual-2', 170))).toBe('recorded');
   });
 
+  it('counts the maximum age from the newest update of an asset, not from its first', () => {
+    const day = 24 * 60 * 60_000;
+    let now = 0;
+    const queue = queueAt(() => now);
+    queue.offer(target('0x01', 'ual-1', 150));
+    now = day - 1;
+    expect(queue.offer(target('0x02', 'ual-1', 170))).toBe('recorded');
+
+    now = day;
+    expect(queue.expire()).toEqual([]);
+    expect(queue.due(CG, 10)).toMatchObject([{ ual: 'ual-1', merkleRoot: '0x02' }]);
+
+    now = 2 * day - 1;
+    expect(queue.expire()).toMatchObject([{ merkleRoot: '0x02', heldMs: day }]);
+  });
+
   it('holds a target offered with a delay until the delay has passed', () => {
     let now = 5_000;
     const queue = queueAt(() => now);

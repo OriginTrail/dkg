@@ -1436,6 +1436,22 @@ describe('DkgDaemonClient', () => {
       await expect(timed().registerContextGraph('cg-1')).resolves.toEqual({ registered: 'cg-1', onChainId: '7' });
     });
 
+    it('adding a participant takes the long class: it can look the profile up and waits for a transaction', async () => {
+      const added = { ok: true, contextGraphId: 'cg-1', agentAddress: '0xabc' };
+      slowDaemon(80, 200, added);
+      await expect(timed().addParticipant('cg-1', '0xabc')).resolves.toEqual(added);
+      slowDaemon(400, 200, added);
+      await expect(timed(100).addParticipant('cg-1', '0xabc')).rejects.toThrow(/outcome unknown.*dkg_participant_list/);
+    });
+
+    it('approving a join request takes the long class for the same reasons', async () => {
+      const approved = { ok: true, status: 'approved', agentAddress: '0xabc' };
+      slowDaemon(80, 200, approved);
+      await expect(timed().approveJoinRequest('cg-1', '0xabc')).resolves.toEqual(approved);
+      slowDaemon(400, 200, approved);
+      await expect(timed(100).approveJoinRequest('cg-1', '0xabc')).rejects.toThrow(/outcome unknown.*dkg_participant_list/);
+    });
+
     it('a create that neither shares nor publishes keeps the default class', async () => {
       slowDaemon(80);
       await expect(timed().createKnowledgeAsset('cg-1', 'f', { quads, alsoShareSwm: false }))
