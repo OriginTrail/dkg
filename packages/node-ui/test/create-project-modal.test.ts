@@ -157,6 +157,25 @@ describe('CreateProjectModal partial registration flow', () => {
     expect(container!.textContent).toContain("Retry registration from the project's Settings when ready.");
   });
 
+  it.each([
+    ['is still being shared', { recoveryState: 'pending' }, '.v10-modal-tip', 'The project ontology is still being shared (store is busy).'],
+    ['was refused', {}, '.v10-modal-warning', 'Context graph created, but ontology install failed: store is busy'],
+  ])('says in the next step that the ontology %s', async (_case, body, selector, text) => {
+    const { HttpError } = await import('../src/ui/http.js');
+    createContextGraphMock.mockResolvedValue({ created: cgId });
+    installOntologyMock.mockRejectedValue(new HttpError(503, 'store is busy', body));
+    await renderModal();
+    await act(async () => { setInputValue(findNameInput(), 'Partial Registration'); });
+    await flush();
+    await act(async () => { findCreateButton().dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+    await flush();
+    await flush();
+    expect(container!.querySelector('[data-testid="wire-workspace"]')).toBeTruthy();
+    expect([...container!.querySelectorAll('.v10-modal-tip, .v10-modal-warning')].map((note) => note.textContent))
+      .toEqual([expect.stringContaining(text)]);
+    expect(container!.querySelector(selector)).toBeTruthy();
+  });
+
   it('ends after the reason and what still works when the name is taken', async () => {
     createContextGraphMock.mockResolvedValue({
       created: cgId,
