@@ -308,6 +308,72 @@ describe('DKGAgent rootless update boundary', () => {
     expect(await head()).toEqual(shared);
   });
 
+  describe('after the chain confirmed a direct update', () => {
+    const SCOPE: SharedMemoryGraphScope = {
+      kind: 'named-lifecycle', identity: { agentAddress: ORIGINAL_AUTHOR, kaNumber: KA_NUMBER },
+    };
+    const content = [q('urn:update:asset', 'urn:value', '"two"')];
+
+    /** One update by `POST /api/update`'s call; `during` runs while the publisher waits for the chain. */
+    async function confirmedUpdate(during: (agent: any) => Promise<void> = async () => undefined, status = 'confirmed') {
+      const store = new OxigraphStore();
+      await seedConfirmedRootlessHead(store);
+      const { attestation } = await updateAttestation(content);
+      const agent = await makeAgentLike(store, async (kaId) => {
+        await during(agent);
+        return { kaId, ual: UAL, merkleRoot: attestation.expectedNewMerkleRoot, kaManifest: [], status };
+      });
+      const retired: unknown[] = [], warnings: string[] = [];
+      agent.retireLegacySwmAfterVerifiedVmTwin = async (input: unknown) => { retired.push(input); };
+      agent.log.warn = (_ctx: unknown, line: string) => { warnings.push(line); };
+      const update = () => (PublishMethods.prototype as any).update.call(
+        agent, KA_ID, CG, content, undefined, { precomputedUpdateAttestation: attestation },
+      );
+      const shared = async () => (await loadSharedMemoryQuadsForScope(
+        store, new GraphManager(store).sharedMemoryUri(CG), 'all', SCOPE,
+      )).map(({ object }) => object);
+      const headVersion = async () => (await resolveKnowledgeAssetWorkspaceHead({
+        store, graphManager: new GraphManager(store), contextGraphId: CG, kaUal: UAL,
+      }))?.assertionVersion;
+      return { agent, update, shared, headVersion, retired, warnings };
+    }
+
+    it('takes the shared copy away, as a publish does', async () => {
+      const seen: string[][] = [];
+      const run = await confirmedUpdate(async () => { seen.push(await run.shared()); });
+      expect((await run.update()).status).toBe('confirmed');
+      expect(seen, 'the copy is there while the chain is asked').toEqual([['"two"']]);
+      expect(await run.shared()).toEqual([]);
+      expect(await run.headVersion()).toBeUndefined();
+      expect(run.retired).toEqual([{ contextGraphId: CG, kaUal: UAL, assertionVersion: '2', subGraphName: undefined }]);
+      expect(run.warnings).toEqual([]);
+    });
+
+    it('keeps a newer share that arrived meanwhile', async () => {
+      const run = await confirmedUpdate((agent) => agent.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+        contextGraphId: CG, shareOperationId: 'version-3', kaUal: UAL, assertionVersion: '3',
+        quads: [q('urn:update:asset', 'urn:value', '"three"')], privateTripleCount: 0,
+      }));
+      await run.update();
+      expect(await run.shared()).toEqual(['"three"']);
+      expect(await run.headVersion()).toBe('3');
+    });
+
+    it('keeps the copy of an update that is not confirmed', async () => {
+      const run = await confirmedUpdate(undefined, 'tentative');
+      await run.update();
+      expect(await run.shared()).toEqual(['"two"']);
+      expect(run.retired).toEqual([]);
+    });
+
+    it('stays confirmed when the clean-up fails, and says so in the log', async () => {
+      const run = await confirmedUpdate();
+      run.agent.publisher.clearPublishedKnowledgeAssetSwm = async () => { throw new Error('store is busy'); };
+      expect((await run.update()).status).toBe('confirmed');
+      expect(run.warnings).toEqual([`Failed to clear SWM after confirmed update of <${UAL}>: store is busy`]);
+    });
+  });
+
   it('rejects an attestation-root mismatch before touching SWM or private storage', async () => {
     const store = new OxigraphStore();
     await seedConfirmedRootlessHead(store);

@@ -2,7 +2,7 @@ import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publi
 import { PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
 import type { DKGAgent } from './dkg-agent.js';
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
-import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
+import { clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
 import { forgetUnconfirmedPublishes, onePublishAtATime, publishKeepingTransactions, settleBeforeReplacing, settleEarlierPublish } from './late-publish-record.js';
@@ -293,35 +293,12 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
         updateOptions: { operationCtx: opts?.operationCtx, onPhase, subGraphName: opts?.subGraphName },
       }));
 
-      // #1099: the update primitive (`publisher.update`) has no SWM-drain of
-      // its own — only the mint path's `publishFromSharedMemory` cleans SWM
-      // after chain confirmation. Without this, every edit-loop update left
-      // the re-shared SWM copy in place forever (locally AND on every replica
-      // that mirrored the share), so SWM and VM permanently disagreed.
       if (result.status === 'confirmed') {
-        try {
-          await publisher.clearPublishedKnowledgeAssetSwm(
-            contextGraphId,
-            sharedMemoryScope,
-            opts?.subGraphName,
-            opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-            graphScope.ual,
-            graphScope.assertionVersion,
-          );
-          await retireLegacySwmAfterConfirmedLocalPublish(this, this.log,
-            contextGraphId,
-            graphScope.ual,
-            graphScope.assertionVersion,
-            opts?.subGraphName,
-            opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-          );
-        } catch (err) {
-          this.log.warn(
-            opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-            `Failed to clear SWM after confirmed update of <${lifecycleUri}>: ` +
-              (err instanceof Error ? err.message : String(err)),
-          );
-        }
+        const ctx = opts?.operationCtx ?? createOperationContext('publishFromSWM');
+        await clearSharedCopyAfterConfirmedUpdate(this, publisher, this.log, ctx, {
+          contextGraphId, subGraphName: opts?.subGraphName, sharedMemoryScope,
+          kaUal: graphScope.ual, assertionVersion: graphScope.assertionVersion, label: lifecycleUri,
+        });
       }
 
     } else {

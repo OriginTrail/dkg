@@ -528,6 +528,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
   and could not write the list again, and members refused the whole list. A
   member now takes it once it holds the update, which it gets from the chain.
   (#NNNN)
+- An update through `POST /api/update` no longer leaves its content in shared
+  memory. The copy stayed there beside the published asset until it expired, on
+  the updating node and on every node that copied it from there. (#NNNN)
 - A share that expires no longer takes the shared copy away from an update of
   the same version, or from a Core that has confirmed it for a publish that is
   still under way. (#NNNN)

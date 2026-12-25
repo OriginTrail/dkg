@@ -16,7 +16,7 @@ import { tryWithKeyedLocks, assertionLifecycleWriteLockKey, type PromoteExecutio
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
 import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertion-promote-precommit.js';
-import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
+import { clearSharedCopyAfterConfirmedUpdate, retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 
 /**
  * Publish / share write-pipeline extracted from dkg-agent.ts as a mixin
@@ -2331,6 +2331,18 @@ export class PublishMethods extends DKGAgentBase {
       }
     }
     onPhase?.('broadcast', 'end');
+
+    // The update of a named asset, direct or queued, is cleaned up by its own caller.
+    if (result.status === 'confirmed' && opts?.[INTERNAL_ROOTLESS_UPDATE_ORIGIN] !== true) {
+      await clearSharedCopyAfterConfirmedUpdate(this, publisher, this.log, ctx, {
+        contextGraphId, subGraphName: opts?.subGraphName,
+        sharedMemoryScope: {
+          kind: 'named-lifecycle',
+          identity: { agentAddress: updateScope.agentAddress, kaNumber: BigInt(updateScope.kaNumber) },
+        },
+        kaUal: updateScope.ual, assertionVersion: updateScope.assertionVersion, label: updateScope.ual,
+      });
+    }
 
     return result;
     });

@@ -44,6 +44,36 @@ export async function retireLegacySwmAfterConfirmedLocalPublish(
   }
 }
 
+/**
+ * Take the shared copy of a confirmed update away, as a confirmed publish does: the publisher's update has no clean-up
+ * of its own (#1099). Without this the copy stays in shared memory beside the published asset, on this node and on
+ * every member that copies it from here. A newer share stays. The update is on the chain by now, so a clean-up that
+ * fails is only logged.
+ */
+export async function clearSharedCopyAfterConfirmedUpdate(
+  agent: Pick<FinalizationAgentCapabilities, 'retireLegacySwmAfterVerifiedVmTwin'>,
+  publisher: Pick<DKGPublisher, 'clearPublishedKnowledgeAssetSwm'>,
+  log: Pick<Logger, 'warn'>,
+  ctx: OperationContext,
+  update: Readonly<{
+    contextGraphId: string;
+    subGraphName?: string;
+    sharedMemoryScope: SharedMemoryGraphScope;
+    kaUal: string;
+    assertionVersion: string;
+    /** How the log names the asset. */
+    label: string;
+  }>,
+): Promise<void> {
+  const { contextGraphId, subGraphName, sharedMemoryScope, kaUal, assertionVersion } = update;
+  try {
+    await publisher.clearPublishedKnowledgeAssetSwm(contextGraphId, sharedMemoryScope, subGraphName, ctx, kaUal, assertionVersion);
+    await retireLegacySwmAfterConfirmedLocalPublish(agent, log, contextGraphId, kaUal, assertionVersion, subGraphName, ctx);
+  } catch (err) {
+    log.warn(ctx, `Failed to clear SWM after confirmed update of <${update.label}>: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 interface QueuedPublishFinalizationContext {
   readonly request: GraphScopedKnowledgeAssetVmPublishRequest;
   readonly seal: AssertionSeal;
