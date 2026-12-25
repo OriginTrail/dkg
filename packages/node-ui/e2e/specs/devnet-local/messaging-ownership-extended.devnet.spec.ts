@@ -62,8 +62,11 @@ test.describe('Participants of a private graph (API)', () => {
     const address = agent.agentAddress.toLowerCase();
     expect(await participants()).not.toContain(address);
 
-    const added = await addParticipant(id, agent.agentAddress);
-    expect(added.ok, `add failed: ${added.status} ${await added.clone().text()}`).toBe(true);
+    // Node 2 registered the agent a moment ago; node 1 can add it once it has the agent's key.
+    await expect.poll(async () => {
+      const added = await addParticipant(id, agent.agentAddress);
+      return added.ok ? 'added' : `${added.status} ${await added.text()}`;
+    }, { timeout: 90_000 }).toBe('added');
     await expect.poll(participants, { timeout: 15_000 }).toContain(address);
 
     const removed = await devnetApiFetch(`/api/context-graph/${encodeURIComponent(id)}/remove-participant`, {

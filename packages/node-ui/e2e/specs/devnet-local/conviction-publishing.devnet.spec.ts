@@ -84,7 +84,7 @@ test.describe('Conviction NFT (PCA) API', () => {
     if (res.status === 200) {
       expect(json.accountId).toBe('1');
     } else {
-      expect(json.error).toBe('UnknownAccount');
+      expect(json.error).toBe('Unknown PCA accountId 1');
     }
   });
 
