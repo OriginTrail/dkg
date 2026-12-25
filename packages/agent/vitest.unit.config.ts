@@ -612,6 +612,7 @@ export default defineConfig({
       "test/swm-sender-key-overlapping-shares.test.ts",
       "test/swm-sender-key-receive-retry.test.ts",
       "test/swm-shares-through-relay.test.ts",
+      "test/relayed-connection-grant.test.ts",
       "test/public-allowlist-peers.test.ts",
       "test/swm-share-holder-cores.test.ts",
       "test/swm-owed-public-share-wiring.test.ts",
