@@ -1,0 +1,5 @@
+# Contract tests that we wrote or changed, and the publisher tests that need a chain.
+run typechain 1200 pnpm --filter @origintrail-official/dkg-evm-module exec hardhat typechain
+run wallet-author 1500 pnpm --filter @origintrail-official/dkg-evm-module exec hardhat test --network hardhat --config hardhat.node.config.ts test/v10-smart-wallet-author.test.ts
+run submitproof-seam 1500 pnpm --filter @origintrail-official/dkg-evm-module exec hardhat test --network hardhat --config hardhat.node.config.ts test/integration/RandomSampling-submitproof-seam.test.ts
+run publisher-chain 1200 pnpm --filter @origintrail-official/dkg-publisher exec vitest run test/draft-lifecycle.test.ts test/assertion-pull-from.test.ts
