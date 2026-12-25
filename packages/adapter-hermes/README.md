@@ -165,11 +165,13 @@ with ownership metadata and leaves a non-managed file untouched.
 Environment token override order is `DKG_API_TOKEN`, `DKG_AUTH_TOKEN`, the
 setup-resolved `dkg_home`, `DKG_HOME`, then `~/.dkg`.
 
-The `auth.token` of a node home is used for a daemon at `localhost`, `127.x.x.x`
-or `[::1]`, or at the `apiHost` and port that the home's `config.json` names. For
-a daemon at any other address, set `DKG_AUTH_TOKEN` to that node's token, or set
-`dkg_home` next to `daemon_url` in `$HERMES_HOME/dkg.json` (setup rewrites that
-file).
+The `auth.token` of a node home is used for a daemon on this computer
+(`localhost`, `127.x.x.x`, `[::1]`, `0.0.0.0`, `[::]`, or an IP address that this
+computer has; host names are not looked up), or at the `apiHost` and port that
+the home's `config.json` names. For a daemon at any other address, set
+`DKG_AUTH_TOKEN` to that node's token. Or run `dkg hermes setup` first and then
+set `dkg_home` next to `daemon_url` in `$HERMES_HOME/dkg.json`: setup rewrites
+that file and leaves out a `dkg_home` you set for another address.
 
 ## Hermes Memory Provider
 
