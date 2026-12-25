@@ -2,7 +2,7 @@
 
 /** When the name of an expired share is freed, what its record says afterwards, and when the name stays taken. */
 import { describe, expect, it } from 'vitest';
-import { assertionLifecycleUri, contextGraphSharedMemoryMetaUri } from '@origintrail-official/dkg-core';
+import { ASSERTION_SEAL_PREDICATES, assertionLifecycleUri, contextGraphAssertionUri, contextGraphSharedMemoryMetaUri } from '@origintrail-official/dkg-core';
 import { TripleStoreAsyncLiftPublisher, remainsOfShare, whileVmPublishRuns, type DKGPublisher } from '../src/index.js';
 import { assertionLifecycleWriteLockKey } from '../src/store-write-locks.js';
 import { KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
@@ -94,6 +94,53 @@ describe('releasing the name of an expired share', () => {
     expect(record).toEqual(expect.arrayContaining(['state "published"', 'memoryLayer "VM"', `assertionVersion "1"${integer}`]));
     expect(record.filter(row => /^(state|memoryLayer|assertionVersion|vmCurrentAssertion) /.test(row))).toHaveLength(4);
     expect(await asset.publisher.assertionReopenEmpty(CG, NAME, AGENT)).toEqual({ kaUal: asset.shared.kaUal, assertionVersion: '1' });
+  });
+
+  /** The confirmed record after an update through the API or a publish on another node, which leave the record of the name as it is. */
+  const publishedWithoutTheName = async ({ store, shared }: Asset, version: number, root = 'cd'.repeat(32)) => {
+    await setValues(store, shared.kaUal, `${DKG}status`, ['"confirmed"']);
+    await setValues(store, shared.kaUal, `${DKG}merkleRoot`, [`"0x${root}"`]);
+    await setValues(store, shared.kaUal, `${DKG}assertionVersion`, [`"${version}"^^<http://www.w3.org/2001/XMLSchema#integer>`]);
+  };
+  const YOUNG = [undefined, Date.now() - 48 * HOUR] as const;
+
+  it.each([
+    ['its number', newerThanPublished, 2], ['a later number', newerThanPublished, 3], ['the first number', sharedOnce, 1],
+  ] as const)('frees it at any age when a version with %s was published without the name', async (_what, arrange, version) => {
+    const asset = await arrange();
+    await publishedWithoutTheName(asset, version);
+    expect(await release(asset, ...YOUNG), 'still in shared memory').toBe(false);
+    await expire(asset);
+
+    expect(await release(asset, ...YOUNG)).toBe(true);
+
+    const record = await recordOf(asset);
+    for (const row of ['state "published"', 'memoryLayer "VM"', `vmCurrentAssertion "${'cd'.repeat(32)}"`]) expect(record).toContain(row);
+    expect(record.filter(row => row.startsWith('assertionVersion '))).toEqual([expect.stringContaining(`"${version}"`)]);
+    expect(record.filter(row => /^(vmCurrentAssertion|state|memoryLayer) /.test(row))).toHaveLength(3);
+    if (arrange === newerThanPublished) {
+      expect(await asset.publisher.assertionReopenEmpty(CG, NAME, AGENT)).toEqual({ kaUal: asset.shared.kaUal, assertionVersion: String(version) });
+    }
+  });
+
+  it('goes back to an older version that was published without the name once the share has expired', async () => {
+    const asset = await newerThanPublished();
+    await publishedWithoutTheName(asset, 1);
+    await expire(asset);
+    expect(await release(asset, ...YOUNG)).toBe(false);
+    expect(await release(asset)).toBe(true);
+    expect(await recordOf(asset)).toContain(`vmCurrentAssertion "${'cd'.repeat(32)}"`);
+  });
+
+  it('leaves the last step to the publish of the share itself', async () => {
+    const asset = await newerThanPublished();
+    const seal = contextGraphAssertionUri(CG, AGENT, NAME);
+    const [root] = (await allRows(asset.store)).filter(row => row.subject === seal && row.predicate === ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT);
+    await publishedWithoutTheName(asset, 2, /[0-9a-f]{64}/.exec(root!.object)![0]);
+    await expire(asset);
+    const before = await allRows(asset.store);
+    expect(await release(asset)).toBe(false);
+    expect(await allRows(asset.store)).toEqual(before);
   });
 
   it('leaves an asset without a published version as it is when asked to', async () => {

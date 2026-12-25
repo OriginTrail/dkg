@@ -578,6 +578,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
   so open it again (`wm/pull-from` with layer `swm`), then finalize and share it
   to give it the next one. New content with a private part of its own is still
   lost then. (#NNNN)
+- When an asset was shared under its name and then updated through
+  `POST /api/update` or published by another node, its name can be used again.
+  The node took the share for unfinished and refused every change under the name
+  with `KA_PROMOTE_RECOVERY_REQUIRED`. Creating the asset again now starts the
+  next version, also where this has already happened. (#NNNN)
 - A member takes an author's list again when an asset's shared copy expired
   before the member held the published version. (#NNNN)
 - A share that expires no longer takes the shared copy away from an update of

@@ -272,6 +272,58 @@ describe('the name of an expired share', () => {
       .toEqual(['urn:text "one"', 'urn:text "two, again"']);
   });
 
+  it('counts as published when its version is confirmed and only the record is behind, but not while the publish runs', async () => {
+    const node = await open();
+    await node.create();
+    await node.confirm(await node.share('one'));
+    const draft = () => node.agent.assertion.pullFrom(CG, NAME, 'vm', node.opts);
+    await whileVmPublishRuns(node.publisher, assertionLifecycleWriteLockKey(CG, NAME, AUTHOR), async () => {
+      await expect(draft()).rejects.toMatchObject({ code: 'KA_PROMOTE_RECOVERY_REQUIRED' });
+      expect(await node.history()).toMatchObject({ state: 'promoted' });
+    });
+
+    await draft();
+
+    expect(await node.agent.assertion.query(CG, NAME, node.opts)).toMatchObject([{ object: '"one"' }]);
+    expect((await node.share('two')).assertionVersion).toBe('2');
+  });
+
+  it('cannot be discarded any more when its version is confirmed, also when the record is behind', async () => {
+    const node = await open();
+    await node.create();
+    const one = await node.share('one');
+    await node.confirm(one);
+    await expect(node.agent.assertion.releaseExpiredShare(CG, NAME, { ...node.opts, onlyTell: true })).resolves.toBe(false);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+
+    await expect(node.agent.assertion.discard(CG, NAME, node.opts)).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_REQUIRED' });
+
+    expect(await node.history()).toMatchObject({ state: 'published', publishedUal: one.kaUal });
+  });
+
+  it.each([30 * DAY, 0])('goes on from an update that did not name the asset and took the number of its share (time limit %i)', async (limit) => {
+    const node = await open();
+    node.agent.config.sharedMemoryTtlMs = limit;
+    await node.create();
+    await node.publish(await node.share('one'));
+    await node.agent.assertion.pullFrom(CG, NAME, 'vm', node.opts);
+    const two = await node.share('two');
+    expect(two.assertionVersion).toBe('2');
+    await node.store.deleteByPattern({ graph: META, subject: two.kaUal });
+    await node.confirm({ ...two, merkleRoot: new Uint8Array(32).fill(7) });
+    await expect(node.agent.assertion.pullFrom(CG, NAME, 'swm', node.opts)).rejects.toMatchObject({
+      code: 'PULL_FROM_EMPTY_SOURCE', message: expect.stringContaining('the asset was published since'),
+    });
+
+    await expect(node.agent.assertion.releaseExpiredShare(CG, NAME, { ...node.opts, onlyTell: true })).resolves.toBe(true);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+
+    await node.create();
+
+    expect(await node.history()).toMatchObject({ state: 'created', memoryLayer: 'WM', vmCurrentAssertion: '07'.repeat(32) });
+    expect((await node.share('three')).assertionVersion).toBe('3');
+  });
+
   /** `share` again after the expiry: it fails, and removes the completion marker on the way. */
   const shareAgain = async (node: Node) => {
     await expect(node.publisher.assertionPromote(CG, NAME, AUTHOR, node.opts)).rejects.toThrow();
@@ -435,8 +487,10 @@ describe('the name of an expired share', () => {
     const swmMeta = contextGraphSharedMemoryMetaUri(CG);
     const confirmed = (seal: Seal, root: string) => [
       q(seal.kaUal, `${DKG}status`, '"confirmed"', META), q(seal.kaUal, `${DKG}assertionVersion`, int(1), META),
-      q(seal.kaUal, `${DKG}merkleRoot`, `"${root.repeat(32)}"`, META),
+      q(seal.kaUal, `${DKG}merkleRoot`, `"${root}"`, META),
     ];
+    const pointer = (node: Node, root: string) => q(node.lifecycle, `${DKG}vmCurrentAssertion`, `"${root}"`, META);
+    const [AB, CD] = ['ab', 'cd'].map(byte => byte.repeat(32)) as [string, string];
     const cases: Array<[string, (node: Node, seal: Seal) => Promise<unknown>]> = [
       ['the share is younger than the time limit', async node => { node.agent.config.sharedMemoryTtlMs = 60 * DAY; }],
       ['the record names two layers', node => node.store.insert([q(node.lifecycle, `${DKG}memoryLayer`, '"WM"', META)])],
@@ -450,11 +504,11 @@ describe('the name of an expired share', () => {
         q('urn:report', 'urn:text', '"draft"', node.layerGraph(seal, MemoryLayer.WorkingMemory))])],
       ['a private draft is left', node => node.publisher.privateStore.storeKnowledgeAssetPrivateDraftTriples(
         CG, AUTHOR, NAME, [q('urn:report', 'urn:secret', '"draft"')])],
-      ['a version is confirmed that the record does not name', (node, seal) => node.store.insert(confirmed(seal, 'ab'))],
-      ['another version is confirmed than the record names', (node, seal) => node.store.insert([
-        ...confirmed(seal, 'ab'), q(node.lifecycle, `${DKG}vmCurrentAssertion`, `"${'cd'.repeat(32)}"`, META)])],
+      ['two versions are confirmed', (node, seal) => node.store.insert([
+        ...confirmed(seal, AB), q(seal.kaUal, `${DKG}merkleRoot`, `"${CD}"`, META)])],
+      ['the record names a published version and none is confirmed', node => node.store.insert([pointer(node, AB)])],
       ['the record names two published versions', (node, seal) => node.store.insert([
-        ...confirmed(seal, 'ab'), ...['ab', 'cd'].map(root => q(node.lifecycle, `${DKG}vmCurrentAssertion`, `"${root.repeat(32)}"`, META))])],
+        ...confirmed(seal, AB), pointer(node, AB), pointer(node, CD)])],
       ['a share of it is unfinished', async (node) => {
         Object.assign(node.publisher, { promoteOwnershipReader: async () => ({ jobId: 'share-1' }) });
       }],
