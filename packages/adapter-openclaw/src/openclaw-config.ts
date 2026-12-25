@@ -131,8 +131,12 @@ export function mergeAdapterPluginConfigs<T extends Record<string, unknown>>(
   ...configs: Array<T | undefined>
 ): T {
   const merged: Record<string, unknown> = {};
+  let addressFrom: Record<string, unknown> | undefined;
+  let homeFrom: Record<string, unknown> | undefined;
   for (const config of configs) {
     if (!isObjectRecord(config)) continue;
+    if (config.daemonUrl !== undefined) addressFrom = config;
+    if (config.dkgHome !== undefined) homeFrom = config;
     const priorMemory = isObjectRecord(merged.memory) ? merged.memory : undefined;
     const priorChannel = isObjectRecord(merged.channel) ? merged.channel : undefined;
     const nextMemory = isObjectRecord(config.memory) ? config.memory : undefined;
@@ -153,6 +157,10 @@ export function mergeAdapterPluginConfigs<T extends Record<string, unknown>>(
       }
     }
   }
+  // A `dkgHome` is chosen for the `daemonUrl` it is set with. When an overlay
+  // replaces only one of the two, the result says that they are apart.
+  delete merged.dkgHomeApart;
+  if (addressFrom && homeFrom && (addressFrom !== homeFrom || homeFrom.dkgHomeApart)) merged.dkgHomeApart = true;
   return merged as T;
 }
 
