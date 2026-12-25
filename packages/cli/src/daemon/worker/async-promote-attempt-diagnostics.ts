@@ -2,7 +2,7 @@ import type {
   ContextGraphAuthorityFailureSite,
   RegisteredContextGraphAuthorityUnavailableReason,
 } from '@origintrail-official/dkg-agent';
-import { jobFailureText, type PromoteJob } from '@origintrail-official/dkg-publisher';
+import { getPromoteSwmCommit, jobFailureText, type PromoteJob } from '@origintrail-official/dkg-publisher';
 import { isStoreOperationTimeoutError, isStoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import { diagnosticPromoteStage } from '../promote-stage-diagnostics.js';
 import {
@@ -101,13 +101,35 @@ function safePromoteAuthorityOrigin(cause: unknown): 'agent-gate-revision' | und
   }
 }
 
-/** The wrapped cause of a retryable prerequisite failure, the only one whose identity is read. */
-function retryablePromoteCause(err: unknown, classified: ClassifiedPromoteError): unknown {
-  return classified.diagnostic?.code === 'PROMOTE_RETRYABLE_FAILURE'
+/** The two queue markers that wrap a cause under a fixed text; no other cause's identity is read. */
+type PromoteWrapperCode = 'PROMOTE_RETRYABLE_FAILURE' | 'PROMOTE_POST_COMMIT_FAILURE';
+
+/** The cause behind a failure whose diagnostic code is one of `codes`. */
+function wrappedPromoteCause(
+  err: unknown,
+  classified: ClassifiedPromoteError,
+  ...codes: readonly PromoteWrapperCode[]
+): unknown {
+  return codes.some((code) => classified.diagnostic?.code === code)
     && (typeof err === 'object' || typeof err === 'function')
     && err !== null
     ? Reflect.get(err, 'cause')
     : undefined;
+}
+
+/**
+ * Whether this attempt committed to Shared Memory before it failed: `true` when the producer recorded
+ * the commit, `null` when it is not known, `false` when nothing reported one. A store failure that
+ * reaches the worker as it was thrown is `null`: it can come before, at or after the commit. `null` is
+ * falsy like `false`, so a reader that only looks for a commit is unaffected.
+ */
+function swmCommitObserved(err: unknown, classified: ClassifiedPromoteError): boolean | null {
+  const evidence = getPromoteSwmCommit(err);
+  if (evidence === 'committed') return true;
+  return evidence === 'unproven'
+    || classified.diagnostic?.code === 'PROMOTE_POST_COMMIT_FAILURE'
+    || safePromoteStoreFailure(err) !== undefined
+    ? null : false;
 }
 
 /**
@@ -121,7 +143,7 @@ export function promoteAttemptAuthorityReason(
 ): { authorityReason?: string } {
   try {
     const authorityReason = safePromoteAuthorityToken(
-      retryablePromoteCause(err, classified),
+      wrappedPromoteCause(err, classified, 'PROMOTE_RETRYABLE_FAILURE'),
       'reason',
       SAFE_PROMOTE_AUTHORITY_REASONS,
     );
@@ -168,8 +190,10 @@ export function logPromoteAttemptFailure(input: {
   try {
     // The queue marker hides arbitrary cause text. A typed authority reason or
     // retry cause code is a closed, privacy-bounded value that identifies which
-    // prerequisite kept this pre-commit attempt from making progress.
-    const cause = retryablePromoteCause(input.err, input.classified);
+    // prerequisite kept the attempt from making progress, before or after the commit.
+    const cause = wrappedPromoteCause(
+      input.err, input.classified, 'PROMOTE_RETRYABLE_FAILURE', 'PROMOTE_POST_COMMIT_FAILURE',
+    );
     const authorityReason = safePromoteAuthorityToken(cause, 'reason', SAFE_PROMOTE_AUTHORITY_REASONS);
     const authoritySite = safePromoteAuthorityToken(cause, 'site', SAFE_PROMOTE_AUTHORITY_SITES);
     const storeFailure = safePromoteStoreFailure(input.err) ?? safePromoteStoreFailure(cause);
@@ -183,7 +207,7 @@ export function logPromoteAttemptFailure(input: {
         attempt: input.job.attempt.count,
         maxAttempts: input.job.attempt.maxRetries,
         promoteStartedMarkerPersisted: input.promoteStarted,
-        swmCommitObserved: false,
+        swmCommitObserved: swmCommitObserved(input.err, input.classified),
         stage: promoteAttemptStage(input.classified, input.err),
         classification: input.classified.classification,
         retryable: input.classified.retryable,
