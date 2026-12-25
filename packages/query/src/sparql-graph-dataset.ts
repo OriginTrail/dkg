@@ -80,8 +80,9 @@ function repeatsPath(scope: PreparedSparqlQuery, index: number): boolean {
   if (!isRepeatedPathOperator(tokens, index)) return false;
   if (!isSymbol(tokens[index - 1], ')')) return true;
   const opening = scope.structure.parentheses.matchingTokenIndexes[index - 1] ?? -1;
-  // A word before the parentheses is a function. The step `a` never stands right before a path.
-  if (opening < 0 || tokens[opening - 1]?.kind === 'word') return false;
+  // A word before the parentheses is a function, unless a literal ends there: `"x"@en (<a>/<b>)+ ?o`, `true (<a>/<b>)+ ?o`.
+  const before = tokens[opening - 1];
+  if (opening < 0 || (before?.kind === 'word' && !isSymbol(tokens[opening - 2], '@') && !['TRUE', 'FALSE'].includes(before.upper))) return false;
   const path = tokens.slice(opening + 1, index - 1);
   const isStep = (part: SparqlLexicalToken) => part.kind === 'iri' || part.kind === 'prefixed-name'
     || (part.kind === 'word' && part.logicalValue === 'a');
@@ -94,14 +95,20 @@ export function hasRepeatedPathStep(scope: PreparedSparqlQuery): boolean {
   return scope.prepared.tokens.some((_token, index) => repeatsPath(scope, index));
 }
 
+/** True when the query holds a UNION at any depth. */
+export function hasUnion(scope: PreparedSparqlQuery): boolean {
+  const { tokens, prologue } = scope.prepared;
+  return tokens.some((_token, index) => index > prologue.endTokenIndex && isSparqlKeyword(tokens, index, 'UNION'));
+}
+
 /**
  * True when the query holds, at any depth, a UNION or a path that Blazegraph reads as
  * one: with alternatives (`a|b`), or with a step that may be left out (`a?`, `a*`).
  */
 export function hasAlternatives(scope: PreparedSparqlQuery): boolean {
   const { tokens, prologue } = scope.prepared;
-  return tokens.some((token, index) => index > prologue.endTokenIndex && (isSparqlKeyword(tokens, index, 'UNION')
-    || (!isSymbol(token, '+') && repeatsPath(scope, index))
+  return hasUnion(scope) || tokens.some((token, index) => index > prologue.endTokenIndex && (
+    (!isSymbol(token, '+') && repeatsPath(scope, index))
     // `||` is the logical operator of an expression.
     || (isSymbol(token, '|') && !isSymbol(tokens[index - 1], '|') && !isSymbol(tokens[index + 1], '|'))));
 }

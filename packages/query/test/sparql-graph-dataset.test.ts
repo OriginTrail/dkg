@@ -100,7 +100,9 @@ describe('hasRepeatedPath', () => {
 
   it.each(['(<urn:a>/<urn:b>)+', '(<urn:a>|a)*', '(^<urn:a>)?', '!<urn:a>*', '!^<urn:a>*', '!^a+', '!(<urn:a>|^<urn:b>)+', '((<urn:a>)*/<urn:b>)*'])('finds a repeated group in %s', (path) => {
     expect(hasRepeatedCompoundPath(scope(`SELECT (COUNT(*) * 2 AS ?n) WHERE { ?s ${path} ?o }`))).toBe(true);
-    expect(hasRepeatedCompoundPath(scope(`SELECT ?s WHERE { <urn:s> ${path} ?o }`))).toBe(true);
+    for (const subject of ['<urn:s>', '"x"', '"x"@en', '"x"@en-GB', '"4"^^<urn:d>', 'true', 'FALSE']) {
+      expect(hasRepeatedCompoundPath(scope(`SELECT ?s WHERE { ${subject} ${path} ?o }`))).toBe(true);
+    }
   });
 });
 

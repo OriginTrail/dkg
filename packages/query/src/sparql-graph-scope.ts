@@ -13,7 +13,7 @@ import {
   type SparqlRewriteResult,
 } from './sparql-rewrite-result.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { applyGraphDataset, applyEmptyGraphDataset, hasAlternatives, hasNestedSelect, hasRepeatedCompoundPath, hasRepeatedPathStep, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
+import { applyGraphDataset, applyEmptyGraphDataset, hasAlternatives, hasNestedSelect, hasRepeatedCompoundPath, hasRepeatedPathStep, hasUnion, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
 import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
 import { graphSubselectLimit } from './sparql-subselect-limit.js';
 import { equalRowsAreOneMatch, numberUnionBranches } from './sparql-dedup-pattern.js';
@@ -283,7 +283,8 @@ export function rewriteGraphSet(
     ];
     // Blazegraph fails on a branch whose pattern comes down to a UNION, also after it has moved a FILTER, a
     // BIND or braces out of the way. A pattern with alternatives is therefore not written as a plain branch.
-    const alternatives = hasAlternatives(scope);
+    // Oxigraph takes any path as a branch, and counts one between two fixed terms twice under a graph variable.
+    const alternatives = engine === 'oxigraph' ? hasUnion(scope) : hasAlternatives(scope);
     const emptyVariable = alternatives && !scope.whereVariables.length ? allocate('__dkgNoVariable') : undefined;
     // Blazegraph counts no row that binds no variable. `*` shows the variable, so there it stays unbound.
     const empty = emptyVariable
