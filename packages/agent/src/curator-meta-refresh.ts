@@ -55,6 +55,7 @@ import {
 import {
   BEFORE_SHARE_REQUEST_LIMIT_MS,
   isAnswerTakenBeforeShare,
+  readFromOwnerPeer,
   withinBeforeShareLimit,
   type CuratorMetaBeforeShare,
 } from './curator-meta-before-share.js';
@@ -610,13 +611,11 @@ async function executeCuratorMetaRefresh(
   if (!connected) return false;
 
   try {
-    const snapshot = await fetchAuthoritativeMetaSnapshot(
-      agent,
-      contextGraphId,
-      curatorPeerId,
-      options,
-      ctx,
-    );
+    const fetchSnapshot = (signal: AbortSignal | undefined) => (
+      fetchAuthoritativeMetaSnapshot(agent, contextGraphId, curatorPeerId, { ...options, signal }, ctx));
+    const snapshot = options.beforeShare === undefined
+      ? await fetchSnapshot(options.signal)
+      : await readFromOwnerPeer(agent, contextGraphId, curatorPeerId, ctx, fetchSnapshot, options.signal);
     if (!snapshot) return false;
     if (options.beforeShare !== undefined) {
       // The limit of a refresh before a share ends here: what follows is local.

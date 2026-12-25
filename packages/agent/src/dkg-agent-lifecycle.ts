@@ -4357,18 +4357,18 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               cachedAgents = undefined;
               curatorPeers = await resolveAgentPeers(structuralAgent);
             }
-            // No peer in the phonebook, as on an Edge: the owner's peer is then
-            // the one that approved this node's join, while that approval holds.
+            // While the approval of this node's join holds, the peer that gave it is
+            // the owner's, also when the phonebook names other peers, or none.
             const known = curatorPeers.length > 0;
             if (
               this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true
               && !curatorPeers.includes(remotePeerId)
             ) {
-              if (!known && await this.approvedJoinAsOwner(contextGraphId, structuralAgent, remotePeerId)) return [remotePeerId];
+              if (await this.approvedJoinAsOwner(contextGraphId, structuralAgent, remotePeerId)) return [...curatorPeers, remotePeerId];
               // Not waited for: the pull from the owner is one of its own.
               void this.pullFromPrivateGraphOwnerIfDue(contextGraphId, known);
             }
-            return curatorPeers;
+            return this.ownerPeersForSyncWith(contextGraphId, remotePeerId, curatorPeers);
           },
           resolveLegacyCuratorPeer: async () => {
             let curatorPeerId = await this.resolveCuratorPeerId(contextGraphId);

@@ -187,17 +187,19 @@ export async function remainsOfShare(store: TripleStore, share: GoneShareInput):
 
 /**
  * The head and the operations of the asset. The clean-up keeps both for a copy that this node still owes. With
- * `published`, operations up to this version do not count: they hold nothing any more, and once a version is confirmed
- * only the operation that the head names is removed. A share that an update overtook leaves its own until it expires.
+ * `published`, those up to this version do not count: they hold nothing any more. Once a version is confirmed, only the
+ * operation that the head names is removed. A share that an update overtook leaves its own until it expires, and a
+ * share whose number another node published leaves its head as well.
  */
 function describedInSharedMemory(
   store: TripleStore, contextGraphId: string, ual: string, subGraphName?: string, published?: bigint,
 ): Promise<boolean> {
-  const isOver = `?operation <${DKG}assertionVersion> ?version FILTER(?version <= ${published})`;
+  const unlessOver = (subject: string) => (published === undefined ? ''
+    : `FILTER NOT EXISTS { ${subject} <${DKG}assertionVersion> ?version FILTER(?version <= ${published}) }`);
   return askOrAssume(store, `ASK { GRAPH <${assertSafeIri(contextGraphSharedMemoryMetaUri(contextGraphId, subGraphName))}> {
-      { <${ual}#dkg-swm-head> ?p ?o } UNION {
+      { <${ual}#dkg-swm-head> ?p ?o ${unlessOver(`<${ual}#dkg-swm-head>`)} } UNION {
         VALUES ?ual { <${ual}> ${sparqlString(ual)} } ?operation <${DKG}kaUal> ?ual
-        ${published === undefined ? '' : `FILTER NOT EXISTS { ${isOver} }`}
+        ${unlessOver('?operation')}
       }
     } }`);
 }

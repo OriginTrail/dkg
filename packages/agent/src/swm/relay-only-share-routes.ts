@@ -86,6 +86,11 @@ export interface GraphOwnerConnectionPorts {
   inConnectOrder(peerIds: readonly string[]): readonly string[];
   connectFailed(peerId: string): void;
   connectSucceeded(peerId: string): void;
+  /**
+   * Whether the peer has shown that it is a node of the owner. Set by a search
+   * that takes no other peer: it goes on to the next one then.
+   */
+  isOwnersNode?(peerId: string, signal: AbortSignal): Promise<boolean>;
 }
 
 export interface GraphOwnerRoutePorts extends GraphOwnerConnectionPorts {
@@ -115,7 +120,11 @@ export async function routeShareToGraphOwner(
   return routed;
 }
 
-/** Bounded owner discovery and connection shared by pulls and share routing. Never throws. */
+/**
+ * Bounded owner discovery and connection shared by pulls and share routing.
+ * `attempts` counts the connections that fail; peers that are reached and have
+ * not shown that they are the owner's are bounded by the deadline. Never throws.
+ */
 export async function connectToGraphOwner(
   ports: GraphOwnerConnectionPorts,
   contextGraphId: string,
@@ -126,24 +135,30 @@ export async function connectToGraphOwner(
     (signal) => ports.ownerPeerIds(contextGraphId, signal ?? deadline),
     deadline,
   ).catch(() => null) ?? [];
-  let routed = owners.filter((peerId) => ports.isConnected(peerId));
-  if (routed.length === 0) {
-    const candidates = ports.inConnectOrder(owners.filter((peerId) => ports.mayConnect(peerId)));
-    for (const peerId of candidates.slice(0, options.attempts ?? GRAPH_OWNER_CONNECT_ATTEMPTS)) {
-      if (deadline.aborted) break;
-      const reached = await resolveWithinAbort(
-        (signal) => ports.connect(peerId, signal ?? deadline),
-        deadline,
-      ).catch(() => false);
-      if (reached === true) {
-        ports.connectSucceeded(peerId);
-        routed = [peerId];
-        break;
-      }
+  const isTaken = async (peerId: string): Promise<boolean> => ports.isOwnersNode === undefined
+    || await resolveWithinAbort((signal) => ports.isOwnersNode!(peerId, signal ?? deadline), deadline).catch(() => false) === true;
+  const connected = owners.filter((peerId) => ports.isConnected(peerId));
+  // All at the same time, so that a silent one does not hold up the others.
+  const taken = await Promise.all(connected.map(isTaken));
+  const routed = connected.filter((_peerId, index) => taken[index]);
+  if (routed.length > 0) return routed;
+  const candidates = ports.inConnectOrder(owners.filter((peerId) => !connected.includes(peerId) && ports.mayConnect(peerId)));
+  let attemptsLeft = options.attempts ?? GRAPH_OWNER_CONNECT_ATTEMPTS;
+  for (const peerId of candidates) {
+    if (deadline.aborted || attemptsLeft <= 0) break;
+    const reached = await resolveWithinAbort(
+      (signal) => ports.connect(peerId, signal ?? deadline),
+      deadline,
+    ).catch(() => false);
+    if (reached !== true) {
       ports.connectFailed(peerId);
+      attemptsLeft -= 1;
+      continue;
     }
+    ports.connectSucceeded(peerId);
+    if (await isTaken(peerId)) return [peerId];
   }
-  return routed;
+  return [];
 }
 
 /** Owner peers that were found are reused for this long. */

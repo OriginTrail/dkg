@@ -77,7 +77,7 @@ import { swmKaWriteLockKey, withKeyedLocks, workspacePublicQuadsDigest } from '@
 import { ethers } from 'ethers';
 
 import { parseNQuads } from '../dkg-agent-utils.js';
-import { endRowBesideLaterShareV1, keepLaterShareThanListedV1, restoreSealsBesideLaterSharesV1 } from '../internal/later-share-than-listed.js';
+import { endRowBesideLaterShareV1, keepLaterShareThanListedV1, readHeldUnderLockV1, restoreSealsBesideLaterSharesV1 } from '../internal/later-share-than-listed.js';
 import type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from
   './public-catalog-native-committed-head-token-v1.js';
 export type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from
@@ -1255,7 +1255,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         );
       }
 
-      const transitionJournal = await snapshotSemanticTransitionV1(this.options.store, transitionLocations);
+      const transitionJournal = [...await snapshotSemanticTransitionV1(this.options.store, transitionLocations)];
       // With the write lock of each kept place's asset.
       const kept = new Map<(typeof transitionJournal)[number], string>();
       const removedRows: Rfc64PublicCatalogNativeRemovedRowEvidenceV1[] = [];
@@ -1289,9 +1289,13 @@ export class Rfc64PublicCatalogNativeReceiverV1<
               trustedCatalogScope.contextGraphId, removal, transitionJournal[index]!, kept);
             continue;
           }
-          if (await endRowBesideLaterShareV1(this.options.store, trustedCatalogScope, transitionJournal[index]!, kept, endedRows[index]!)) continue;
-          semanticMutationAttempted = true;
-          const outcome = await deactivateExactOwnedPublicProjection(this.options.store, removal);
+          const lock = swmKaWriteLockKey(head.payload.contextGraphId, undefined, removal.kaUal);
+          const outcome = await withKeyedLocks(this.options.writeLocks ?? new Map(), [lock], async () => {
+            const held = await readHeldUnderLockV1(this.options.store, transitionJournal, index);
+            if (await endRowBesideLaterShareV1(this.options.store, trustedCatalogScope, held, kept, endedRows[index]!)) return 'kept-later-share';
+            semanticMutationAttempted = true;
+            return deactivateExactOwnedPublicProjection(this.options.store, removal);
+          });
           if (outcome === 'removed') removedRows.push(removal);
         }
         for (const [index, prepared] of preparedRows.entries()) {
@@ -1302,7 +1306,8 @@ export class Rfc64PublicCatalogNativeReceiverV1<
             this.options.writeLocks ?? new Map(),
             [swmKaWriteLockKey(head.payload.contextGraphId, undefined, kaUal)],
             async () => await keepLaterShareThanListedV1(
-              this.options.store, trustedCatalogScope, transitionJournal[plannedRemovals.length + index]!, kept, prepared,
+              this.options.store, trustedCatalogScope,
+              await readHeldUnderLockV1(this.options.store, transitionJournal, plannedRemovals.length + index), kept, prepared,
             ) ?? activateExactPublicProjection(this.options.store, head, prepared.row, kaUal,
               prepared.projectionBytes, Number(publicTripleCount), prepared.sealBinding),
           );

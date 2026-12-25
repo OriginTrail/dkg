@@ -4,7 +4,8 @@
  * A member of a private graph whose `agents` phonebook names no peer for the
  * graph's owner, as on an Edge. Only a pull from the owner brings the shares
  * made before the member joined; the peer that approved the join is that peer
- * for as long as the approval and the membership hold.
+ * for as long as the approval and the membership hold, also when the phonebook
+ * names another one.
  */
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -276,12 +277,15 @@ describe('pulling a private graph from the peer that approved the join', () => {
     expect(await plan(h.agent, OWNER_PEER, [GRAPH])).toEqual([GRAPH]);
   });
 
-  it('leaves the choice to the phonebook once it names a new peer of the owner', async () => {
+  it('still pulls from that peer when the phonebook names another one for the owner, until the approval ends', async () => {
     const h = await createMember();
     await h.follow(GRAPH);
     await h.approve(GRAPH);
     await h.phonebookNames(NEW_OWNER_PEER);
+    expect(await plan(h.agent, OWNER_PEER, [GRAPH])).toEqual([GRAPH]);
     expect(await plan(h.agent, NEW_OWNER_PEER, [GRAPH])).toEqual([GRAPH]);
+    expect(await plan(h.agent, CORE_PEER, [GRAPH])).toEqual([]);
+    await h.setMeta(GRAPH, D.DKG_REVOKED_AGENT, JSON.stringify(MEMBER));
     expect(await plan(h.agent, OWNER_PEER, [GRAPH])).toEqual([]);
   });
 

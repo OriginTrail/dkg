@@ -271,7 +271,7 @@ const walletOfDid = (did: string): string | undefined => {
 };
 
 /** The one wallet this node takes as the graph's curator: the id's own, unless the held definition differs. */
-function curatorWalletOf(contextGraphId: string, own: ContextGraphMetaRecord): string | undefined {
+export function curatorWalletOf(contextGraphId: string, own: ContextGraphMetaRecord): string | undefined {
   const structural = walletOfDid(deriveCuratorDidFromCgId(contextGraphId) ?? '');
   const held = own.curators.map(walletOfDid);
   if (structural !== undefined) return held.length === 0 || held.includes(structural) ? structural : undefined;
