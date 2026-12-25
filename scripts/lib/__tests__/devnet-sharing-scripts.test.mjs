@@ -24,6 +24,32 @@ test('the sealed-share script takes the 201 of a create for success, and nothing
   assert.equal(check(409), 'BAD B-setup create failed (HTTP 409): body');
 });
 
+test('the sealed-share script takes no refused read for an empty shared memory', () => {
+  const reads = script('devnet-test-seal-decouple.sh').match(/^swm_has\(\) \{[\s\S]*?^\}/m)?.[0];
+  assert.ok(reads, 'execute the script\'s own read');
+  const read = (...answers) => {
+    const { stdout, stderr } = spawnSync('bash', ['-c', `
+      api() { echo "$2 $3" >&2; echo . >> "$ASKED"; case "$(grep -c . "$ASKED")" in
+        ${answers.map((answer, i) => `${i === answers.length - 1 ? '*' : i + 1}) echo '${answer}' ;;`).join('\n')}
+      esac; }
+      code_of() { echo "\${1%% *}"; }; body_of() { echo "\${1#* }"; }; log() { echo "$*"; }; sleep() { SECONDS=$((SECONDS + 20)); }
+      ASKED=$(mktemp); NODE=1; CG=cg
+      ${reads}
+      swm_has urn:x; rm "$ASKED"
+    `], { encoding: 'utf8' });
+    return { stdout, asked: stderr.match(/^POST \/api\/query\/bounded$/gm)?.length, stderr };
+  };
+  const rows = count => `200 {"result":{"type":"bindings","bindings":[${Array(count).fill('{"o":"v"}').join(',')}]}}`;
+  assert.deepEqual([read(rows(1)).stdout, read(rows(0)).stdout], ['true', 'false']);
+  const later = read('403 {"code":"QUERY_ACCESS_DENIED"}', '503 {"retryable":true}', rows(1));
+  assert.deepEqual([later.stdout, later.asked], ['true', 3]);
+  const never = read('403 {"code":"QUERY_ACCESS_DENIED"}');
+  assert.deepEqual([never.stdout, never.asked], ['', 7]);
+  assert.match(never.stderr, /shared memory of cg can't be read \(HTTP 403\): .*QUERY_ACCESS_DENIED/);
+  const broken = read('500 {"error":"x"}');
+  assert.deepEqual([broken.stdout, broken.asked], ['', 1]);
+});
+
 const NOT_YET = [503, '{"error":"still loading","code":"CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE","retryable":true}'];
 const holds = (...values) => [200, JSON.stringify({ result: { bindings: values.map(value => ({ v: `"${value}"` })) } })];
 
