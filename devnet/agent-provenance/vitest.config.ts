@@ -20,13 +20,4 @@ export default defineConfig({
     sequence: { concurrent: false },
     globals: false,
   },
-  resolve: {
-    // Resolve `ethers` (and any other shared deps) from the repo root
-    // node_modules. The experiments dir isn't a workspace member, so we
-    // avoid duplicating dependencies by pointing the resolver at root.
-    modules: [
-      resolve(import.meta.dirname, '../../node_modules'),
-      'node_modules',
-    ],
-  },
 });

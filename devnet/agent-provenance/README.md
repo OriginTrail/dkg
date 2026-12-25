@@ -14,7 +14,7 @@ prefer running them before falling back to the manual recipes below.
 | Suite | Scope | Runtime | Command |
 | --- | --- | --- | --- |
 | Hardhat e2e | All 10 sequence diagrams from `RFC-001-implementation-walkthrough.md` (incl. Phase 4 author override + pre-signed AuthorAttestation), run against an in-process Hardhat EVM. Covers contract correctness + publisher integration in a single process. | ~30s | `pnpm test:e2e:agent-provenance` |
-| 5-node devnet | All 4 modes (a/b/c/d) + negative case from §4 + §9.5, run against `./scripts/devnet.sh start 5`. Mode (b) registers a custodial agent on core 2 and validates `KC.author = agent.wallet` while `publisherNodeIdentityId = core2.id`. Includes a `mode (a) strict` variant that drains edge op-wallets' TRAC to literal zero via `hardhat_setStorageAt` and asserts the publish still succeeds via the PCA — pinning the "publisher EOA holds only gas tokens, spends TRAC from PCA" operator scenario. | ~35s after devnet is up | `pnpm test:devnet:agent-provenance` |
+| 5-node devnet | All 4 modes (a/b/c/d) + negative case from §4 + §9.5, run against `./scripts/devnet.sh start 5`. For every publish the suite reads the author, the sender, the named node and the payer back from the chain: modes (c), (d) and the negative case run first, while the edge's op wallets are on no PCA, and must cost those wallets the full price; mode (a) registers them on core 1's PCA, which must then pay the discounted price. The `mode (a) strict` variant drains the edge's op wallets to zero TRAC via `hardhat_setStorageAt` first — the "publisher EOA holds only gas tokens, spends TRAC from PCA" operator scenario. Mode (b) registers a custodial agent on core 2: the agent is the author, core 2 sends and pays. | ~45s after devnet is up | `pnpm test:devnet:agent-provenance` |
 
 Phase 4 author override (RFC §4(b)) is now wired end-to-end via the
 agent-keystore: end-user agents register on a daemon (`POST
@@ -27,9 +27,8 @@ diagrams 9–10 in `RFC-001-implementation-walkthrough.md` for the full
 sequence; see the `(b)` recipe below for the manual equivalent.
 
 The devnet suite expects an already-running devnet (boot once, run
-many times). To opt into auto-boot+teardown for nightly CI, set
-`DKG_DEVNET_AUTO_BOOT=1` before invoking the script — adds ~90s of
-bring-up to the run.
+many times: a later run first takes the edge's wallets off the PCA of
+the run before).
 
 The remainder of this document is the original manual runbook,
 preserved for one-off debugging and as the source of truth on what
@@ -182,7 +181,7 @@ curl -s http://127.0.0.1:9202/api/knowledge-assets \
           "subject": "urn:test:mode-b:1",
           "predicate": "https://schema.org/name",
           "object": "\"mode-b\"",
-          "graph": "did:dkg:context-graph:<cgId>"
+          "graph": ""
         }],
         "finalize": true,
         "alsoShareSwm": true
@@ -228,8 +227,10 @@ node5 publish <cgId> \
 attribution"):
 
 - Edge wallet TRAC balance decremented by full fee (no discount).
-- Core 3's publishing-factor counter incremented (read via the
-  RandomSampling / scoring storage).
+- The transaction names core 3 (`publisherNodeIdentityId` in the calldata
+  of `publish`). No core's publishing allocation moves: since RFC-51 only
+  the TRAC committed to a PCA counts there, never a publish
+  (`EpochStorageV8.getNodeEpochPublishingAllocation(coreId, epoch)`).
 - On-chain `author = edge.agent`, `publisherNodeIdentityId =
   core3.id`.
 - `PublishingConvictionAccount.epochAllowance` for core 3
@@ -263,12 +264,11 @@ option — explicit `0n` proceeds on-chain.
 **Assertions for mode (d):**
 
 - Edge wallet TRAC balance decremented by full fee.
-- No core's publishing-factor counter incremented:
-  `EpochStorage.getNodeEpochProducedKnowledgeValue(coreId, epoch)` is
+- No core's publishing allocation moves:
+  `EpochStorageV8.getNodeEpochPublishingAllocation(coreId, epoch)` is
   unchanged across all known core identityIds.
-- `KnowledgeAssetCreated` event has `author = edge.agent`,
-  emitted with `publisherNodeIdentityId = 0` (verifiable via the
-  `merkleRoots` accessor: the on-chain attribution field is `0`).
+- `KnowledgeAssetCreated` event has `author = edge.agent`, and
+  `publisherNodeIdentityId` in the calldata of `publish` is `0`.
 - `dkg ka publish` returns `Status: confirmed` (not `tentative`).
 
 ### Negative case: unauthorized PCA fall-through
@@ -297,8 +297,8 @@ node5 publish <cgId> \
 
 - `PublishingConvictionAccount.epochAllowance` for core 1 unchanged.
 - Edge wallet TRAC balance decremented by full fee (no discount).
-- Core 1's publishing-factor counter still incremented (attribution
-  preserved).
+- The transaction still names core 1 (attribution preserved), and no
+  core's publishing allocation moves.
 
 ## Quick smoke check (run this first)
 
@@ -321,8 +321,7 @@ node1 pca info 1 --probe-key "$TARGET"
 #    threads through (this exercises the override-and-restore plumbing)
 echo '<urn:test:1> <https://schema.org/name> "smoke" .' > /tmp/smoke.nq
 node1 publish smoke-test --file /tmp/smoke.nq --publisher-node-identity-id 0
-# → expect: Status: tentative (NOT confirmed; daemon log shows "Identity
-#   not set (0) — skipping on-chain publish")
+# → expect: Status: confirmed (on chain, naming no node; see mode (d))
 node1 publish smoke-test --file /tmp/smoke.nq
 # → expect: Status: confirmed, valid kaId, valid txHash
 #   (the publisher's identity was restored after the override)
