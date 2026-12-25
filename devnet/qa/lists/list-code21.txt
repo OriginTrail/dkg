@@ -1,0 +1,11 @@
+# What the newest corrections touch, with a chain where the package needs one.
+run publisher 3000 pnpm --dir packages/publisher exec vitest run test/security-regressions.test.ts test/workspace.test.ts test/ka-graph-workspace-receiver.test.ts test/shared-memory-author-seal.test.ts test/draft-lifecycle.test.ts
+run agent 3000 pnpm --dir packages/agent exec vitest run test/confirmed-vm-settlement-writers.test.ts test/swm-sender-key-self-delivery-authority.test.ts test/rfc64-private-root-apply-pending.test.ts test/rfc64-private-root-legacy-lane.test.ts test/e2e-sub-graph-gossip.test.ts test/swm-substrate-fanout-integration.test.ts test/relayed-swm-share-receive.test.ts test/core-hosted-sub-graph-share.test.ts test/approved-private-replica.test.ts test/swm-ack-quorum-integration.test.ts test/swm-sender-key-receive-retry.test.ts test/e2e-update-seen-by-readers.test.ts test/core-fills-gap.test.ts
+run random-sampling 2400 pnpm --dir packages/random-sampling test
+run epcis 1200 pnpm --dir packages/epcis test
+run cli-import 1200 pnpm --dir packages/cli exec vitest run --config vitest.unit.config.ts import-file
+run routing 1200 node --test scripts/lib/__tests__/ci-delta-routing.test.mjs scripts/lib/__tests__/ci-execution-routing.test.mjs
+run types-publisher 900 pnpm --filter @origintrail-official/dkg-publisher exec tsc --noEmit -p tsconfig.json
+run types-cli 1200 pnpm --filter @origintrail-official/dkg exec tsc --noEmit -p tsconfig.json
+run types-epcis 600 pnpm --dir packages/epcis exec tsc --noEmit -p tsconfig.json
+run types-random-sampling 600 pnpm --dir packages/random-sampling exec tsc --noEmit -p tsconfig.json

@@ -1,0 +1,3 @@
+# How long a node that follows many graphs takes to show what was published in a graph it has just subscribed to.
+devnet 6
+run follower 9000 node devnet/qa/new-follower.mjs 24 6 900
