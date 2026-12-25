@@ -18,7 +18,13 @@ import { FakeClient, FakeServer } from './harness.js';
 const fixture = vi.hoisted(() => ({ home: '' }));
 vi.mock('node:os', async (original) => {
   const actual = await original<typeof import('node:os')>();
-  return { ...actual, homedir: () => fixture.home, default: { ...actual, homedir: () => fixture.home } };
+  // Two addresses that this computer has in these tests, and a link-local one.
+  const networkInterfaces = () => ({ en0: [
+    { family: 'IPv4', address: '192.0.2.44' }, { family: 'IPv6', address: '2001:db8::44', scopeid: 0 },
+    { family: 'IPv6', address: 'fe80::44', scopeid: 4 },
+  ] });
+  const stubs = { homedir: () => fixture.home, networkInterfaces };
+  return { ...actual, ...stubs, default: { ...actual, ...stubs } };
 });
 
 const SECRET = 'file-secret';
@@ -61,12 +67,14 @@ afterEach(() => {
 const LOCAL = [
   'http://localhost:9400', 'https://localhost', 'http://LOCALHOST:9300', 'http://127.0.0.1:1',
   'http://127.8.9.10:9300', 'http://127.1:9300', 'http://[::1]:9400', 'http://user@localhost:9300',
+  'http://0.0.0.0:9300', 'http://[::]:9300', 'http://192.0.2.44:9400', 'https://192.0.2.44', 'http://[2001:db8::44]:9300',
 ];
 const OTHER = [
-  REMOTE, 'http://192.168.1.10:9300', 'http://0.0.0.0:9300', 'http://localhost.example.com:9300',
+  REMOTE, 'http://192.168.1.10:9300', 'http://192.0.2.45:9300', 'http://localhost.example.com:9300',
   'http://127.0.0.1.example.com:9300', 'http://localhost@example.com', 'http://127.0.0.1:9300@example.com',
   'http://example.com/localhost', 'http://example.com?host=localhost', 'http://notlocalhost:9300',
-  'http://128.0.0.1:9300', 'http://[::2]:9300', 'localhost:9300', 'ftp://localhost', 'not-a-url', '',
+  'http://128.0.0.1:9300', 'http://[::2]:9300', 'http://[2001:db8::45]:9300', 'http://[fe80::44]:9300',
+  'http://192.0.2.44.example.com:9300', 'http://192.0.2.44@example.com', 'localhost:9300', 'ftp://localhost', 'not-a-url', '',
 ];
 
 describe('which addresses may receive a token from a file', () => {
@@ -131,7 +139,10 @@ describe('a node home selected with DKG_HOME', () => {
     expect(describeConfig(config)).not.toContain('is not sent');
   });
 
-  it.each(['http://localhost:9400', 'http://127.0.0.1:9300', 'http://[::1]:1'])('keeps its token for %s on this computer', (api) => {
+  it.each([
+    'http://localhost:9400', 'http://127.0.0.1:9300', 'http://[::1]:1',
+    'http://192.0.2.44:9300', 'http://[2001:db8::44]:9300', 'http://0.0.0.0:9300',
+  ])('keeps its token for %s on this computer', (api) => {
     nodeHome();
     vi.stubEnv('DKG_API', api);
     const config = loadConfig(workspace);
@@ -152,8 +163,8 @@ describe('a node home selected with DKG_HOME', () => {
     ['192.168.1.10', 'http://192.168.1.10:9400'],
     ['192.168.1.10', 'https://192.168.1.10:9300'],
     ['192.168.1.10', 'http://192.168.1.11:9300'],
-    ['0.0.0.0', 'http://0.0.0.0:9300'],
-    ['::', 'http://[::]:9300'],
+    ['0.0.0.0', 'http://192.168.1.10:9300'],
+    ['::', 'http://[fd00::5]:9300'],
   ])('with apiHost %s, holds its token back from %s', (apiHost, api) => {
     nodeHome({ apiHost });
     vi.stubEnv('DKG_API', api);
