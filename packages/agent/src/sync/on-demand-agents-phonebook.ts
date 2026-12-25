@@ -27,13 +27,15 @@
  *  - finding no usable peer starts no cooldown, and its re-check is bounded.
  *
  * Only wallet-scoped (`0x<wallet>/<slug>`) graphs whose on-chain access policy
- * is public can trigger a fetch: the phonebook feeds the curator tier only
- * through the owner wallet, and curated graphs are never resolved through it.
+ * is public can trigger a fetch by subscribing: the phonebook feeds the curator
+ * tier only through the owner wallet. Callers that wait for named wallets
+ * (`ensureWallets`) may also need them for a private graph.
  */
 
 import { getMetrics, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
 import { orderCoresFirst } from '../p2p/peer-selection.js';
 import { parseBooleanEnv } from './agents-meta-policy.js';
+import { PullOwnerPacing } from './pull-owner-pacing.js';
 import {
   resolveAutomaticSystemContextGraphSync,
   type AutomaticSystemContextGraphSyncOptions,
@@ -50,9 +52,11 @@ export type AgentsPhonebookAccessPolicy = 'public' | 'not-public' | 'unknown';
 
 /**
  * What a wallet's entry must give a caller that waits for the phonebook: `key`,
- * a usable encryption key for a private share; `peer`, a peer to route to.
+ * a usable encryption key for a private share; `peer`, a peer to route to;
+ * `pull`, the owner's peer a member pulls a private graph from, which may ask
+ * again sooner (`pull-owner-pacing.ts`).
  */
-export type AgentsPhonebookWalletNeed = 'key' | 'peer';
+export type AgentsPhonebookWalletNeed = 'key' | 'peer' | 'pull';
 
 export interface OnDemandAgentsPhonebookPolicyOptions extends AutomaticSystemContextGraphSyncOptions {
   /** `DKGAgentConfig.onDemandAgentsPhonebook`. */
@@ -243,6 +247,13 @@ async function waitUnlessAborted(promise: Promise<unknown>, signal: AbortSignal 
   });
 }
 
+function walletsNeeding(
+  wallets: ReadonlyMap<string, ReadonlySet<AgentsPhonebookWalletNeed>>,
+  need: AgentsPhonebookWalletNeed,
+): string[] {
+  return [...wallets].filter(([, needs]) => needs.has(need)).map(([wallet]) => wallet);
+}
+
 function setBounded<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
   map.delete(key);
   map.set(key, value);
@@ -270,6 +281,8 @@ export class OnDemandAgentsPhonebookFetcher {
   readonly #localDeferralMaxRetries: number;
   readonly #policyVerdictTtlMs: number;
   readonly #maxStateEntries: number;
+
+  readonly #pullOwners: PullOwnerPacing;
 
   #closed = false;
   #lifetime = new AbortController();
@@ -308,6 +321,7 @@ export class OnDemandAgentsPhonebookFetcher {
       ?? AGENTS_PHONEBOOK_LOCAL_DEFERRAL_MAX_RETRIES;
     this.#policyVerdictTtlMs = options.policyVerdictTtlMs ?? AGENTS_PHONEBOOK_POLICY_VERDICT_TTL_MS;
     this.#maxStateEntries = options.maxStateEntries ?? AGENTS_PHONEBOOK_STATE_MAX_ENTRIES;
+    this.#pullOwners = new PullOwnerPacing(this.#maxStateEntries);
   }
 
   /**
@@ -356,7 +370,8 @@ export class OnDemandAgentsPhonebookFetcher {
    * answer alone. Never throws; aborting `signal` stops the wait, not a fetch
    * other callers share. With `need` at `peer` the same holds for a current peer
    * of each wallet, and a complete Core phonebook that gave none stops the wallet
-   * from asking for {@link AGENTS_PHONEBOOK_CURATOR_MISS_SUPPRESSION_MS}.
+   * from asking for {@link AGENTS_PHONEBOOK_CURATOR_MISS_SUPPRESSION_MS}; with
+   * `pull` only after the further tries `pull-owner-pacing.ts` allows.
    */
   async ensureWallets(
     wallets: readonly string[],
@@ -376,7 +391,8 @@ export class OnDemandAgentsPhonebookFetcher {
       if (known.size === wanted.length || this.#closed || !this.#deps.isEnabled()) return known;
       const now = this.#now();
       for (const wallet of wanted) {
-        if (known.has(wallet) || (need === 'peer' && (this.#walletPeerMissUntil.get(wallet) ?? 0) > now)) continue;
+        const missApplies = need === 'peer' || (need === 'pull' && this.#pullOwners.isExhausted(wallet));
+        if (known.has(wallet) || (missApplies && (this.#walletPeerMissUntil.get(wallet) ?? 0) > now)) continue;
         const needs = this.#wantedWallets.get(wallet) ?? new Set<AgentsPhonebookWalletNeed>();
         needs.add(need);
         setBounded(this.#wantedWallets, wallet, needs, this.#maxStateEntries);
@@ -459,7 +475,8 @@ export class OnDemandAgentsPhonebookFetcher {
       || this.#inFlight !== undefined
       || (this.#wants.size === 0 && this.#wantedWallets.size === 0)
     ) return;
-    if (this.#now() < this.#nextEligibleAt) {
+    const now = this.#now();
+    if (now < this.#nextEligibleAt && !this.#pullOwners.mayFetchEarly(walletsNeeding(this.#wantedWallets, 'pull'), now)) {
       this.#wants.clear();
       this.#wantedWallets.clear();
       return;
@@ -488,8 +505,9 @@ export class OnDemandAgentsPhonebookFetcher {
     const startedAt = this.#now();
     const trigger = this.#wants.values().next().value
       ?? (this.#wantedWallets.size > 0 ? 'share-recipient' : 'vm-reconcile');
-    const candidates = orderCoresFirst(this.#deps.listConnectedPeers(), (peer) => peer.core)
-      .slice(0, this.#maxCandidates);
+    const coresFirst = orderCoresFirst(this.#deps.listConnectedPeers(), (peer) => peer.core);
+    const forPull = walletsNeeding(this.#wantedWallets, 'pull').length > 0;
+    const candidates = (forPull ? this.#pullOwners.order(coresFirst) : coresFirst).slice(0, this.#maxCandidates);
 
     const budget = new AbortController();
     const abortBudget = () => budget.abort(lifetime.reason);
@@ -508,6 +526,8 @@ export class OnDemandAgentsPhonebookFetcher {
     // A known Core's complete answer that carried a real phonebook. Only this
     // ends the walk early or suppresses a graph whose owner it lacks.
     let networkPhonebook = false;
+    let overloaded = false;
+    let lastPeer: string | undefined;
     try {
       for (const { peerId, core } of candidates) {
         if (attemptedPeers >= this.#maxPeers || budget.signal.aborted) break;
@@ -533,6 +553,8 @@ export class OnDemandAgentsPhonebookFetcher {
             peerSummaries.push(`${shortPeerId(peerId)}:${role}:deferred`);
             break;
           }
+          lastPeer = peerId;
+          if (!result.complete) overloaded = true;
           fetchedTriples += result.fetchedTriples;
           insertedTriples += result.insertedTriples;
           if (result.fetchedTriples === 0) answeredEmpty = true;
@@ -551,6 +573,7 @@ export class OnDemandAgentsPhonebookFetcher {
         // A complete Core phonebook is the network's phonebook; another Core
         // would send the same rows. An empty or near-empty "complete" answer
         // is not. Also stop once every wanted curator is in.
+        if (budget.signal.aborted) overloaded = true;
         if (networkPhonebook || budget.signal.aborted) break;
         if (
           (await this.#unresolvedWants(budget.signal)).length === 0
@@ -598,6 +621,8 @@ export class OnDemandAgentsPhonebookFetcher {
       : fetchedTriples > 0 ? 'partial' : answeredEmpty ? 'empty' : 'failed';
     this.#partialsInRow = outcome === 'partial' ? this.#partialsInRow + 1 : 0;
     this.#nextEligibleAt = now + (outcome === 'complete' || this.#partialsInRow > 1 ? this.#cooldownMs : this.#failureCooldownMs);
+    const missedOwners = walletsNeeding(unresolvedWallets, 'pull');
+    this.#pullOwners.noteFetch({ now, missedOwners, lastPeer, overloaded, ordinaryNextAt: this.#nextEligibleAt });
     if (networkPhonebook) {
       for (const contextGraphId of unresolved) {
         setBounded(
@@ -608,7 +633,7 @@ export class OnDemandAgentsPhonebookFetcher {
         );
       }
       for (const [wallet, needs] of unresolvedWallets) {
-        if (!needs.has('peer')) continue;
+        if (!needs.has('peer') && !(needs.has('pull') && this.#pullOwners.isExhausted(wallet))) continue;
         setBounded(this.#walletPeerMissUntil, wallet, now + this.#curatorMissSuppressionMs, this.#maxStateEntries);
       }
     }

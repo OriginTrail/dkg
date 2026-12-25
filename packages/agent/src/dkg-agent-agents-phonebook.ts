@@ -34,6 +34,7 @@ import {
   type OnDemandAgentsPhonebookDeps,
 } from './sync/on-demand-agents-phonebook.js';
 import { PeerProfileFollowUp, peerProfileFollowUpFor } from './sync/peer-profile-follow-up.js';
+import { PrivateGraphOwnerPulls, privateGraphOwnerPullsFor } from './sync/private-graph-owner-pull.js';
 import type { GraphOwnerRoutePorts } from './swm/relay-only-share-routes.js';
 import type { PeerSyncSession } from './sync/peer-sync-session.js';
 
@@ -86,7 +87,8 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
   /**
    * Fetch the `agents` phonebook for agents a caller cannot resolve, and wait
    * for it: a private share with no key for a recipient (#2849), or with `need`
-   * at `peer` a route with no current peer of an owner. Resolves with the
+   * at `peer` a route with no current peer of an owner, at `pull` a private
+   * graph that waits for its owner's peer to be pulled. Resolves with the
    * lower-cased wallets that resolve afterwards; never throws.
    */
   async ensureAgentsInOnDemandPhonebook(
@@ -99,6 +101,30 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
       return await this.onDemandAgentsPhonebook().ensureWallets(wallets, signal, need);
     } catch {
       return new Set();
+    }
+  }
+
+  /**
+   * Let a private graph that shared-memory planning skipped, because the local
+   * phonebook names no peer of its owner, wait for one and then catch up
+   * (`sync/private-graph-owner-pull.ts`). Nothing on a node that keeps the
+   * phonebook itself. Synchronous and never throws.
+   */
+  requestPrivateGraphOwnerPull(this: DKGAgent, contextGraphId: string, ownerWallet: string): void {
+    try {
+      privateGraphOwnerPullsFor(this, () => new PrivateGraphOwnerPulls({
+        isWanted: (id) => this.onDemandAgentsPhonebookEnabled()
+          && this.subscribedContextGraphs.get(id)?.subscribed === true,
+        fetchOwners: (wallets) => this.ensureAgentsInOnDemandPhonebook(wallets, undefined, 'pull'),
+        ownerPeers: async (wallet) => (await this.discovery.findAgents({ agentAddress: wallet }))
+          .filter((agent) => agent.agentAddress?.toLowerCase() === wallet)
+          .map((agent) => agent.peerId),
+        pull: async (id) => (await this.syncContextGraphFromConnectedPeers(id, { includeSharedMemory: true }))
+          .cleanSharedMemoryPeerIds,
+        logInfo: (message) => this.log.info(createOperationContext('sync'), message),
+      })).request(contextGraphId, ownerWallet);
+    } catch {
+      // Advisory only, like the phonebook fetch: ordinary sync goes on.
     }
   }
 

@@ -4434,6 +4434,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             remotePeerId,
           );
           this.log[skipLog.level](ctx, skipLog.message);
+          if (recoverySource.reason === 'curator-unresolved' && recoverySource.authority === 'structural') {
+            // An Edge keeps no phonebook: look the owner's peer up, then pull.
+            this.requestPrivateGraphOwnerPull?.(contextGraphId, recoverySource.structuralAgent);
+          }
         }
         continue;
       }
