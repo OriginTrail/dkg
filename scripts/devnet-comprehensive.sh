@@ -2,18 +2,21 @@
 #
 # Comprehensive devnet test orchestrator.
 #
-# Runs (in order, on top of an already-started 6-node devnet):
+# Runs the suites under `comprehensive` in devnet/suites.json, in that order, on top
+# of an already-started 6-node devnet. In groups:
 #   1. v10-rc-validation.sh                (15-section API smoke)
 #   2. _devnet-full-sweep.sh               (baseline harnesses)
-#   3. rc11 recovery tests (promote-crash + shutdown-mid-publish)
-#   4. rfc38-all aggregator (lu5/lu5-pub/lu7/lu8/lu9/lu10/e2e/xcg/mm/scale/lj)
+#   3. rfc49 catalog sampling, and rc11 recovery (promote-crash, whose second half
+#      follows the rfc38 suites, and shutdown-mid-publish)
+#   4. rfc38-all aggregator (lu5/lu5-pub/lu7/lu8/lu9/lu10/e2e/xcg/mm/scale/lj) and
+#      sharing between members
 #   5. feature probes (Hub rotation, multi-RPC failover, agents graph as a
 #      phonebook)
 #   6. node-ui smoke
 #   7. large graph catalog (scoped queries on a node of about 100,000 graphs)
 #   8. private share inventory growth (pages, restart, rollback refusal)
 #   9. soak suite (libp2p / SWM / RS)
-#  10. sub-graphs and messages, ownership and fees, EPCIS captures
+#  10. sub-graphs and messages, ownership and fees, EPCIS captures, the MCP server
 #  11. regression scripts, one entry each
 #  12. upgrade from the previous release (replaces the devnet, so it is the last)
 #
@@ -33,6 +36,7 @@
 #   SOAK_ONLY=1         run only the soak suite
 #   ONLY_SUITES="a b"   run only these suites (ids of devnet/suites.json, in
 #                       its order; the networkExtras run only when named here)
+#   SKIP_RFC49=1        skip the rfc49 catalog sampling (any value does)
 #   SKIP_PROBES=1       skip the rc.12-specific probes
 #   SKIP_RFC38_EXTRAS=1 skip the rfc38-all suite
 #   SKIP_UI=1           skip the node-ui smoke

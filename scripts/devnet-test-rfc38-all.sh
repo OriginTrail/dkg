@@ -3,10 +3,9 @@
 # OT-RFC-38 — full integration runner. Executes every per-LU devnet
 # validation script in sequence and prints a consolidated summary.
 #
-# Prerequisite: devnet is up (`./scripts/devnet.sh up`) with all 6 nodes
-# healthy. The script does not rebuild — call this AFTER the per-LU
-# scripts have already exercised their own restart cycles, OR after a
-# clean `./scripts/devnet.sh restart-all`. It only reads.
+# Prerequisite: devnet is up (`./scripts/devnet.sh start 6`) with all 6 nodes
+# healthy. It doesn't rebuild. Its scripts create graphs, share, publish and
+# stop nodes, and bring those nodes back.
 #
 # Exit status: 0 if every LU's exit was 0, else the count of failing
 # LUs (capped to 99 to fit a single byte).

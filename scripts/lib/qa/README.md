@@ -153,45 +153,8 @@ Small direct fixes with parent-shell tests:
 - `devnet-test-invite-flow.sh`: outsider API visibility check no longer turns an
   API error into empty bindings. Its separate physical store checks remain.
 
-The inspected release-selected inventory is the union of comprehensive,
-full-sweep, and rfc38-all:
-
-```
-_devnet-full-sweep.sh
-devnet-probe-cg-phonebook.sh
-devnet-probe-hub-rotation.sh
-devnet-probe-multi-rpc-failover.sh
-devnet-soak-rs.sh
-devnet-swm-soak-gate.sh
-devnet-test-cli-invite.sh
-devnet-test-invite-flow.sh
-devnet-test-node-ui-smoke.sh
-devnet-test-publish.sh
-devnet-test-random-sampling.sh
-devnet-test-rc11-promote-crash-recovery.sh
-devnet-test-rc11-shutdown-mid-publish.sh
-devnet-test-reject-flow.sh
-devnet-test-rfc38-all.sh
-devnet-test-rfc38-cross-cg.sh
-devnet-test-rfc38-curator-offline-midbatch.sh
-devnet-test-rfc38-e2e.sh
-devnet-test-rfc38-late-joiner.sh
-devnet-test-rfc38-lu10.sh
-devnet-test-rfc38-lu5-public.sh
-devnet-test-rfc38-lu5.sh
-devnet-test-rfc38-lu7.sh
-devnet-test-rfc38-lu8.sh
-devnet-test-rfc38-lu9.sh
-devnet-test-rfc38-multi-member.sh
-devnet-test-rfc38-revocation.sh
-devnet-test-rfc38-scale.sh
-devnet-test-rfc38-unclean-restart.sh
-devnet-test-rfc49-catalog-sampling.sh
-devnet-test-sharing.sh
-devnet-test-swm-ownership-restart.sh
-libp2p-soak-test.sh
-v10-rc-validation.sh
-```
+The scripts that a release ran at that time (comprehensive, full sweep and rfc38-all)
+were inspected. Those of today are in `devnet/suites.json`.
 
 Follow-ups left to subsequent migrations, rather than changing their recovery
 contracts mechanically:
@@ -487,12 +450,11 @@ The three red findings and both adjacent maintenance comments are addressed:
   RFC49's recovery was inspected: `devnet.sh` starts detached CLI supervisors,
   so intentional recovered nodes are outside the cancelling suite group. No
   real RFC49 recovery or product daemon was executed for this follow-up.
-- The four migrated RC readers and invite outsider assertion are callable
+- The RC reader (`rc_publisher_privacy`) and the invite outsider assertion are callable
   operations in `devnet-privacy-helpers.sh`, used by both suites and tests.
   Inputs are API URL, token, subject and context (plus the peer label for RC).
   Exact queries/projections/scopes are checked for valid empty results, visible
-  rows, HTTP/API errors, malformed replies and missing bindings. The RC
-  sub-graph reader still warns/continues on valid visible rows; RC failure
+  rows, HTTP/API errors, malformed replies and missing bindings. RC failure
   counters and invite's immediate exit retain their public semantics.
 - The generated WM query and actual owner control execute against the existing
   storage workspace's Oxigraph engine. Numeric-only and mixed numeric/legacy

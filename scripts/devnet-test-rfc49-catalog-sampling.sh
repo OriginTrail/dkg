@@ -42,7 +42,7 @@ source "$SCRIPT_DIR/devnet-proof-helpers.sh"
 
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 # Owner-sealed POST /api/update helpers (build_update_body / ka_owner_key) —
-# used by the curated-UPDATE leg (section 9b). Sourced AFTER DEVNET_DIR is set
+# used by the curated-UPDATE leg (section 9). Sourced AFTER DEVNET_DIR is set
 # because the helper asserts on it.
 NUM_NODES="${NUM_NODES:-6}"
 # shellcheck source=devnet-update-helpers.sh

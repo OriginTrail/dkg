@@ -52,8 +52,8 @@ or a recovery harness that nothing starts, and for a program in a folder of `dev
 that begins with `#!`. To give it a place in `devnet/suites.json`:
 
 - Add an entry to `networkExtras`, with its usual time in `minutes`. The time limit
-  follows from it: twice that, plus 15 minutes, for the job, and three times that, at
-  least ten minutes, for the suite in `devnet-comprehensive.sh`.
+  follows from it: twice that, plus 15 minutes, for all suites of a job together, and
+  three times that, at least ten minutes, for the suite in `devnet-comprehensive.sh`.
 - Settings that the network has to start with go into `network`, those of the suite
   itself into `env`. Use `after` only for a suite that reads what another one left, or
   that is too short for a network of its own.
