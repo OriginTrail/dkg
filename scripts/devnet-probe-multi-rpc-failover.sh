@@ -87,8 +87,11 @@ PROXY_PID=$!
 for _ in $(seq 1 20); do listens "$PROXY_PORT" && break; sleep 0.5; done
 listens "$PROXY_PORT" || fail "the proxy did not start on port $PROXY_PORT"
 
+# A new node reads the chain for minutes on a network with many graphs. With the
+# shipped request budget that work takes all of the background share, and the
+# health check, which never waits for its turn, measures nothing meanwhile.
 ADDED=1
-"$REPO_ROOT/scripts/devnet.sh" addnode "$NEW_NODE" edge > "$PROBE_LOG_DIR/multi-rpc-addnode.log" 2>&1 \
+DEVNET_RPC_BUDGET=local "$REPO_ROOT/scripts/devnet.sh" addnode "$NEW_NODE" edge > "$PROBE_LOG_DIR/multi-rpc-addnode.log" 2>&1 \
   || fail "addnode $NEW_NODE failed (see $PROBE_LOG_DIR/multi-rpc-addnode.log)"
 "$REPO_ROOT/scripts/devnet.sh" stop-node "$NEW_NODE" >> "$PROBE_LOG_DIR/multi-rpc-addnode.log" 2>&1 \
   || fail "stop-node $NEW_NODE failed (see $PROBE_LOG_DIR/multi-rpc-addnode.log)"
@@ -124,8 +127,7 @@ PROXY_PID=""
 publish rpc-probe-after-cut || fail "node $NEW_NODE cannot publish after the endpoint it used died"
 ok "node $NEW_NODE published after the endpoint it used died"
 
-# "skipped-…" is no verdict: the node was too busy to measure. Ask again. On a
-# network with many graphs a new node reads the chain for a while.
+# "skipped-…" is no verdict: the node was too busy to measure. Ask again.
 states=""
 for _ in $(seq 1 60); do
   health=$(body_of "$(api "$NEW_NODE" GET /api/chain/rpc-health)")
