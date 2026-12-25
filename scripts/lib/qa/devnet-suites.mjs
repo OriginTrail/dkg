@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 export const IN_A_ROW = 'all-in-a-row';
 export const MAX_TIMES = 10;
-// What one run may start: every suite once (69 networks) and the run in a row, with a little room.
+// What one run may start: every suite once (70 networks) and the run in a row, with a little room.
 export const MAX_JOBS = 80;
 // GitHub stops a job after six hours, whatever its own limit says.
 const LONGEST_JOB_MINUTES = 355;
