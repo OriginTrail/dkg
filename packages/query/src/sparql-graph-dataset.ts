@@ -74,17 +74,25 @@ export function hasRepeatedPath(scope: PreparedSparqlQuery): boolean {
   return tokens.some((_token, index) => isRepeatedPathOperator(tokens, index));
 }
 
-/** True when the query holds a UNION, or a path with alternatives (`a|b`), at any depth. */
+/**
+ * True when the query holds, at any depth, a UNION or a path that Blazegraph reads as
+ * one: with alternatives (`a|b`), or with a step that may be left out (`a?`, `a*`).
+ */
 export function hasAlternatives(scope: PreparedSparqlQuery): boolean {
   const { tokens, prologue } = scope.prepared;
   return tokens.some((token, index) => index > prologue.endTokenIndex && (isSparqlKeyword(tokens, index, 'UNION')
+    || (!isSymbol(token, '+') && isRepeatedPathOperator(tokens, index))
     // `||` is the logical operator of an expression.
     || (isSymbol(token, '|') && !isSymbol(tokens[index - 1], '|') && !isSymbol(tokens[index + 1], '|'))));
 }
 
 /** Atomic paths retain their GRAPH binding; compound paths need constant targets. */
 function needsConstantCallerGraphs(scope: PreparedSparqlQuery): boolean {
-  if (hasNestedSelect(scope) || hasCallerGraphAssignments(scope)) return true;
+  return hasNestedSelect(scope) || hasCallerGraphAssignments(scope) || hasRepeatedCompoundPath(scope);
+}
+
+/** True when a `+`, `*` or `?` repeats a path in parentheses or a negation, not a single step. */
+export function hasRepeatedCompoundPath(scope: PreparedSparqlQuery): boolean {
   const { tokens } = scope.prepared;
   return tokens.some((token, index) => {
     if (!isSymbol(token, '+') && !isSymbol(token, '*') && !isSymbol(token, '?')) return false;

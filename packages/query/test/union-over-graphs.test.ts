@@ -28,7 +28,12 @@ const items = (graph: string, prefix: string): Quad[] => [
   quad(`urn:${prefix}:1`, KIND, 'urn:kind:x', graph), quad(`urn:${prefix}:1`, NEXT, `urn:${prefix}:2`, graph),
   quad(`urn:${prefix}:2`, HAS, `urn:${prefix}:part1`, graph), quad(`urn:${prefix}:2`, HAS, `urn:${prefix}:part2`, graph),
 ];
+/** A chain that goes back and forth between the first two graphs of a route: a path may follow it inside one graph only. */
+const chain = ([first, second]: readonly string[], prefix: string): Quad[] => [
+  [first, 1, NEXT, 2], [second, 2, HAS, 3], [first, 3, NEXT, 4], [second, 4, HAS, 5], [first, 5, NEXT, 6], [second, 6, NEXT, 7], [second, 7, HAS, 8],
+].map(([graph, from, predicate, to]) => quad(`urn:${prefix}:chain${from}`, predicate as string, `urn:${prefix}:chain${to}`, graph as string));
 const data: Quad[] = [
+  ...chain(PUBLISHED, 'published'), ...chain(SHARED, 'shared'), ...chain(PRIVATE, 'private'),
   ...PUBLISHED.flatMap((graph, n) => items(graph, `published${n}`)),
   ...SHARED.flatMap((graph, n) => items(graph, `shared${n}`)),
   ...PRIVATE.flatMap((graph, n) => items(graph, `private${n}`)),
@@ -76,8 +81,25 @@ const PATTERNS: readonly (readonly [name: string, pattern: string])[] = [
   ['only an alternative path', `?s <${NAME}>|<${KIND}> ?o`],
   ['only an alternative path in parentheses', `?s (<${NAME}>|<${KIND}>) ?o`],
   ['only an alternative path with a repeated part', `?s <${KIND}>|<${NEXT}>+ ?o`],
-  ['a repeated step before another', `?s <${NEXT}>*/<${NAME}> ?o`],
-  ['an optional step before another', `?s <${NEXT}>?/<${NAME}> ?o`],
+  // A step that may be left out makes a path a UNION for Blazegraph. Alone it matches every term of a graph
+  // with itself, also a term that several graphs hold: the FILTER leaves those rows out.
+  ...([
+    ['a repeated step', `<${NEXT}>*`], ['an optional step', `<${NEXT}>?`],
+    ['a repeated step before another', `<${NEXT}>*/<${NAME}>`], ['an optional step before another', `<${NEXT}>?/<${NAME}>`],
+    ['a repeated step between two others', `<${NEXT}>/<${NEXT}>*/<${HAS}>`], ['an optional step between two others', `<${NEXT}>/<${NEXT}>?/<${HAS}>`],
+    ['a repeated step after another', `<${NEXT}>/<${HAS}>*`], ['an optional step after another', `<${NEXT}>/<${HAS}>?`],
+    ['a repeated inverse step', `^<${NEXT}>*`], ['an optional inverse step', `^<${NEXT}>?`],
+    ['a repeated inverse step before another', `(^<${NEXT}>)*/<${NAME}>`],
+    ['an optional group', `(<${NEXT}>/<${HAS}>)?`], ['an optional group before another step', `(<${NEXT}>/<${NEXT}>)?/<${NAME}>`],
+    ['a repeated group', `(<${NEXT}>/<${HAS}>)*`], ['a repeated group that takes a step', `(<${NEXT}>/<${HAS}>)+`], ['a repeated group with an optional step', `(<${NEXT}>?/<${HAS}>)+`],
+    ['a repeated group with a repeated step', `(<${NEXT}>*/<${HAS}>)*`],
+    ['a repeated choice', `(<${NEXT}>|<${HAS}>)*`], ['a repeated choice that takes a step', `(<${NEXT}>|<${HAS}>)+`],
+    ['an optional choice before another step', `(<${NEXT}>|<${HAS}>)?/<${NAME}>`], ['a choice with a repeated step', `<${KIND}>|<${NEXT}>*`],
+    ['a repeated negation', `(!<${NAME}>)*`],
+  ] as const).map(([name, steps]) => [`only ${name}`, `?s ${steps} ?o FILTER(!sameTerm(?s, ?o))`] as const),
+  ['an optional step without a FILTER', `?s <${NEXT}>?/<${HAS}> ?o`],
+  ['a repeated group in a branch', `{ ?s (<${NEXT}>/<${HAS}>)+ ?o } UNION ${B}`],
+  ['a repeated choice in a branch', `{ ?s (<${NEXT}>|<${HAS}>)+ ?o } UNION ${B}`],
   ['a UNION inside EXISTS', `?s <${NAME}> ?o FILTER EXISTS { { ?s <${KIND}> ?k } UNION { ?s <${SECRET}> ?k } }`],
   ['a branch that nothing in scope matches', `${A} UNION { ?s <${SECRET}> ?o }`],
 ];
@@ -183,7 +205,7 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     it('sends one query, over exactly the graphs of its scope', async () => {
       for (const sparql of [`SELECT * WHERE { ${A} UNION ${B} }`, `SELECT DISTINCT ?s WHERE { ${A} UNION ${B} } ORDER BY ?s LIMIT 5`, `ASK { ${A} UNION ${B} }`,
         // Blazegraph fails on these in a branch per graph.
-        `SELECT DISTINCT ?s WHERE { { { ${A} UNION ${B} } } }`, `SELECT ?s ?o WHERE { ?s <${NAME}>|<${KIND}> ?o }`, `SELECT ?s ?o WHERE { ?s <${KIND}>|<${NEXT}>+ ?o }`]) {
+        `SELECT DISTINCT ?s WHERE { { { ${A} UNION ${B} } } }`, `SELECT ?s ?o WHERE { ?s <${NAME}>|<${KIND}> ?o }`]) {
         const texts = await textsSent(() => query(sparql, options));
         expect(texts, sparql).toHaveLength(1);
         const listed = (clause: RegExp) => [...texts[0]!.matchAll(clause)].map(([, graph]) => graph).sort();
@@ -193,6 +215,22 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
         expect(listed(/FROM <([^>]+)>/g)).toEqual(kind === 'Oxigraph' ? [] : allowed);
         expect(texts[0]).not.toContain('GRAPH <');
       }
+    });
+
+    it.each(['*', '?'])('never writes a path with a step that may be left out as a plain branch (%s)', async (operator) => {
+      for (const path of [`<${NEXT}>${operator}/<${NAME}>`, `<${NEXT}>/<${HAS}>${operator}`, `^<${NEXT}>${operator}`]) {
+        const [text] = await textsSent(() => query(`SELECT ?s ?o WHERE { ?s ${path} ?o }`, options));
+        expect(text).toContain('SELECT ?s ?o WHERE');
+        expect(text).not.toMatch(/UNION\s*\{\s*GRAPH </);
+      }
+    });
+
+    it('reads a repeated group with one query and constant graphs on Blazegraph', async () => {
+      const texts = await textsSent(() => query(`SELECT * WHERE { { ?s (<${NEXT}>/<${HAS}>)+ ?o } UNION ${B} }`, options));
+      expect(texts).toHaveLength(1);
+      const branches = [...texts[0]!.matchAll(/\{ SELECT \?s \?o WHERE \{ GRAPH <([^>]+)> \{/g)].map(([, graph]) => graph)
+        .filter(graph => graph !== `${uri(ID)}/_shared_memory`);
+      expect(branches.sort()).toEqual(kind === 'Oxigraph' ? [] : [...graphs].sort());
     });
 
     it('keeps a GRAPH in one branch inside the scope', async () => {
