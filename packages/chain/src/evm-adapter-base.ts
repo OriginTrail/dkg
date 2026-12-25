@@ -1578,7 +1578,10 @@ export class EVMChainAdapterBase {
       : createEvmContextGraphAuthorityIndexRevisionReaderV1({
           index: this.contextGraphAuthorityIndex,
           deploymentId: this.deploymentId,
-          initialize: () => this.init(),
+          initialize: () => {
+            this.sharedInit.assertAlive();
+            return this.init();
+          },
           requireContextGraphStorage: () => this.requireContextGraphStorage(),
           readTipProvider: (label, read, options) => this.readTipProvider(
             label,

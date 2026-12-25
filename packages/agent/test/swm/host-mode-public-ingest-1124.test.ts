@@ -87,7 +87,7 @@ describe('GH #1124 — isConfirmedPublicForHostMode safety bias (only accessPoli
   const agents: DKGAgent[] = [];
   afterEach(async () => {
     await Promise.all(agents.splice(0).map((a) => a.stop().catch(() => {}).then(() => a.store.close().catch(() => {}))));
-    await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
+    await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true, maxRetries: 5 })));
   });
 
   async function makeCore(): Promise<DKGAgent> {
@@ -152,7 +152,7 @@ describe('GH #1124 — ingestSwmHostModeEnvelope gate behaviour (signed plaintex
   const agents: DKGAgent[] = [];
   afterEach(async () => {
     await Promise.all(agents.splice(0).map((a) => a.stop().catch(() => {}).then(() => a.store.close().catch(() => {}))));
-    await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
+    await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true, maxRetries: 5 })));
   });
 
   async function makeHostCore(): Promise<DKGAgent> {
@@ -318,7 +318,7 @@ describe('GH #1124 — a confirmed-public ingest makes a NON-MEMBER host ACK-cap
   const agents: DKGAgent[] = [];
   afterEach(async () => {
     await Promise.all(agents.splice(0).map((a) => a.stop().catch(() => {}).then(() => a.store.close().catch(() => {}))));
-    await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
+    await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true, maxRetries: 5 })));
   });
 
   const PEER = '12D3KooWHostModePublisherPeerForAckTest';

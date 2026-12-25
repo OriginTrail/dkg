@@ -513,7 +513,7 @@ describe('the mutable publish policy bit from the finalized authority index', ()
       await agent.store.close().catch(() => undefined);
     }
     agent = null;
-    await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+    await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true, maxRetries: 5 })));
   });
 
   it('does not admit on the host-mode gate from a publish bit the reader could not serve fresh', async () => {
