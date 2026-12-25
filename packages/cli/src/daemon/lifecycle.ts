@@ -456,6 +456,7 @@ import {
 import { resumeOpenClawConnect } from './openclaw-resume-connect.js';
 import { buildChatAcl } from './chat-acl.js';
 import { recordAssertionActivity, localNodeInvolvedInContextGraph } from './activity-notification.js';
+import { trackPublishedOperation } from './published-operation.js';
 import {
   type LocalAgentIntegrationDefinition,
   type LocalAgentIntegrationRecord,
@@ -3047,13 +3048,7 @@ async function runDaemonInnerWithStartupOwnership(
 
   // Track publishes via KC_PUBLISHED event (covers GossipSub-received publishes)
   agent.eventBus.on(DKGEvent.KC_PUBLISHED, (data: any) => {
-    const ctx = createOperationContext("publish");
-    const kaId = data.kaId != null ? String(data.kaId) : undefined;
-    tracker.start(ctx, {
-      contextGraphId: data.contextGraphId,
-      details: { kaId, source: "gossipsub" },
-    });
-    tracker.complete(ctx, { tripleCount: data.tripleCount });
+    trackPublishedOperation(tracker, data);
     try {
       // ADR-001: the raw `kc_published` bell notification is removed — it
       // fired for ANY CG overheard on gossip (not just the user's), the
