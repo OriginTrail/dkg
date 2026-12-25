@@ -83,6 +83,7 @@ export default defineConfig({
           'test/vm-publish-intent-backfill.test.ts',
           'test/agent-connect-routes.test.ts',
           'test/agent-chat-update-term-validation.test.ts',
+          'test/messages-peer-filter-route.test.ts',
           'test/preferred-relays.test.ts',
           'test/lan-addresses.test.ts',
           'test/reconcile-503-mapping.test.ts',
