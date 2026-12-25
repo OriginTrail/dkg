@@ -300,10 +300,11 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
 
   beforeEach(() => {
     delete process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS;
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     vi.useRealTimers();
     if (previousGrace === undefined) delete process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS;
     else process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS = previousGrace;
@@ -498,6 +499,135 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
     expect(classify(result)).toMatchObject(SYNCED);
     await vi.advanceTimersByTimeAsync(ROUND_BOUND_MS);
     expect(active).toBe(0);
+  });
+
+  it.each([false, true])('counts a continuation only when a detached retry frees a slot in time (%s)', async release => {
+    vi.stubEnv('DKG_SWM_CATCHUP_PASS_BUDGET_MS', '5000');
+    const cap = CATCHUP_MAX_CONCURRENT_PEER_SYNCS;
+    const retries = WALK.slice(0, cap + 1);
+    const queued = retries[cap]!;
+    const manifest = WALK[cap + 1]!;
+    let pending = 0;
+    let retryStarted = 0;
+    const continued: string[] = [];
+    const node = walkNode(async () => { throw new Error('unexpected fallback'); }, {
+      roundForPeer: async (peerId, attempt, agent) => {
+        const end = askStraggler(agent, peerId);
+        try {
+          if (retries.includes(peerId) && attempt === 2) {
+            retryStarted ||= Date.now();
+            pending++;
+            await sleep(release && peerId === retries[0] ? GRACE_MS + 2_000 : ROUND_BOUND_MS);
+            pending--;
+            return resetBeforeFirstPage();
+          }
+          if (attempt > 1) continued.push(peerId);
+          await sleep(ANSWER_MS);
+          if (retries.includes(peerId)) return resetAfterPage();
+          const round = answeredEmpty(peerId);
+          if (peerId === manifest) {
+            round.shared.emptyResponses = 0;
+            round.shared.failedPhases = 1;
+            Object.assign(round.shared.swmCoverage, { snapshotsTotal: 2, snapshotsResolved: attempt, missingCount: 2 - attempt });
+          }
+          return round;
+        } finally { end(); }
+      },
+    });
+    const { result, endedAtMs } = await runJob(node);
+    const diagnostics = result.diagnostics?.sharedMemory;
+    expect(continued).toEqual(release ? [manifest] : []);
+    expect(node.asked.filter(peer => peer === queued)).toEqual([queued]);
+    expect(pending).toBe(release ? cap - 1 : cap);
+    expect(diagnostics?.continuationPasses).toBe(release ? 1 : 0);
+    if (!release) {
+      const deadline = retryStarted + GRACE_MS + 5_000;
+      expect(endedAtMs).toBeGreaterThanOrEqual(deadline);
+      expect(endedAtMs).toBeLessThanOrEqual(deadline + 1_000);
+      expect(diagnostics?.continuationStopReason).toBe('budget-exhausted');
+    }
+    await vi.advanceTimersByTimeAsync(ROUND_BOUND_MS);
+    expect(pending).toBe(0);
+    expect(node.asked.filter(peer => peer === queued)).toEqual([queued]);
+  });
+
+  it.each([false, true])('continues incomplete manifests in order within available slots (deadline crossed %s)', async expires => {
+    if (expires) vi.stubEnv('DKG_SWM_CATCHUP_PASS_BUDGET_MS', '5000');
+    const cap = CATCHUP_MAX_CONCURRENT_PEER_SYNCS;
+    const retries = WALK.slice(0, cap - 1);
+    const incomplete = WALK.slice(cap - 1, cap + 1);
+    const continued: string[] = [];
+    let active = 0, peak = 0;
+    const node = walkNode(async () => { throw new Error('unexpected fallback'); }, {
+      roundForPeer: async (peerId, attempt, agent) => {
+        const end = askStraggler(agent, peerId);
+        peak = Math.max(peak, ++active);
+        try {
+          if (attempt === 2 && incomplete.includes(peerId)) {
+            expect(active).toBe(cap);
+            continued.push(peerId);
+            if (expires) await sleep(6_000);
+          }
+          await sleep(attempt === 2 && retries.includes(peerId) ? ROUND_BOUND_MS : ANSWER_MS);
+          if (retries.includes(peerId)) return attempt === 1 ? resetAfterPage() : resetBeforeFirstPage();
+          const round = answeredEmpty(peerId);
+          if (incomplete.includes(peerId)) {
+            round.shared.emptyResponses = 0;
+            round.shared.failedPhases = 1;
+            Object.assign(round.shared.swmCoverage, {
+              snapshotsTotal: 2, snapshotsResolved: attempt, missingCount: 2 - attempt,
+            });
+          }
+          return round;
+        } finally { active--; end(); }
+      },
+    });
+    const { result } = await runJob(node);
+    expect(continued).toEqual(expires ? incomplete.slice(0, 1) : incomplete);
+    const diagnostics = result.diagnostics?.sharedMemory;
+    expect(diagnostics?.continuationPasses).toBe(1);
+    expect(diagnostics?.swmCoverage).toMatchObject({ snapshotsResolved: 2, missingCount: 0 });
+    if (expires) {
+      expect(node.asked.filter(peer => peer === incomplete[1])).toEqual([incomplete[1]]);
+      expect(diagnostics?.continuationStopReason).toBe('budget-exhausted');
+    }
+    expect(peak).toBe(cap);
+    await vi.advanceTimersByTimeAsync(ROUND_BOUND_MS);
+    expect(active).toBe(0);
+  });
+
+  it('dispatches a queued retry the moment a detached first pass returns its slot', async () => {
+    const cap = CATCHUP_MAX_CONCURRENT_PEER_SYNCS;
+    const retryPeers = new Set(WALK.slice(0, cap));
+    let active = 0;
+    let peak = 0;
+    let releasedAt = 0;
+    const retries: number[] = [];
+    const node = walkNode(async () => { throw new Error('unexpected fallback'); }, {
+      roundForPeer: async (peerId, attempt, agent) => {
+        const end = askStraggler(agent, peerId);
+        peak = Math.max(peak, ++active);
+        try {
+          if (peerId === WALK.at(-1)) {
+            await sleep(20_000);
+            releasedAt = Date.now();
+            return resetBeforeFirstPage();
+          }
+          if (attempt === 2) retries.push(Date.now());
+          await sleep(attempt === 2 ? 10_000 : ANSWER_MS);
+          return attempt === 1 && retryPeers.has(peerId) ? resetAfterPage() : answeredEmpty(peerId);
+        } finally {
+          active--;
+          end();
+        }
+      },
+    });
+    const { result } = await runJob(node);
+    expect(peak).toBeLessThanOrEqual(cap);
+    expect(retries).toHaveLength(cap);
+    expect(retries.at(-1)!).toBeGreaterThanOrEqual(releasedAt);
+    expect(retries.at(-1)! - releasedAt).toBeLessThanOrEqual(1_000);
+    expect(classify(result)).toMatchObject(SYNCED);
   });
 
   it('keeps the graph unproven when the retry delivers rows and breaks off again', async () => {
