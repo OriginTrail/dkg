@@ -10,6 +10,7 @@ import {
 import { PCA_FUNDING_UNKNOWN_CODE, RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE } from '@origintrail-official/dkg-core';
 import { isRpcPreconditionError } from './ack-errors.js';
 import type { ExecutionFailureEvidence } from './async-lift-publisher-types.js';
+import type { PersistedFailedJob } from './async-lift-publisher-utils.js';
 import { isPermanentAuthorCapabilityFailure, decidePublishExceptionFailure, readPublishErrorFacts } from './async-lift-publish-result.js';
 import {
   type LiftJobFailureCode,
@@ -48,6 +49,17 @@ function isTransientRpcFailure(error: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+const OTHER_PUBLISH_OPEN = 'Another publish of this asset is running, or its transaction is not settled yet. '
+  + 'Nothing was sent for this job. The node tries it again by itself until its tries are spent.';
+/** An open transaction holds back a repeat for 15 minutes, longer than the tries of a job last. */
+const UNCOUNTED_WAIT_MS = 30 * 60 * 1000;
+
+/** How long a job has waited, if its last try only met another publish of the asset, soon enough not to be counted. */
+export function uncountedWaitMs({ failure, timestamps }: PersistedFailedJob, now: number): number {
+  const waited = now - timestamps.acceptedAt;
+  return failure.message === OTHER_PUBLISH_OPEN && waited < UNCOUNTED_WAIT_MS ? waited : 0;
 }
 
 function isRegistrationOutcomeOpen(error: unknown): boolean {
@@ -285,10 +297,9 @@ export function decideExecutionFailure(input: ExecutionFailureInput): LiftJobFai
     const diagnosticMessage = code === 'validation_unknown' ? 'Publication validation failed for an unknown reason'
       : cause === 'store_read_transport' ? 'Publication validation dependency read was interrupted'
       : cause === 'content' ? 'Publication payload failed deterministic validation'
-      : errorCode === 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' ? 'Another publish of this asset is running, or its transaction is not settled yet. '
-        + 'Nothing was sent for this job. The node tries it again by itself.'
+      : errorCode === 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' ? OTHER_PUBLISH_OPEN
       : code === 'workspace_unavailable' && isRegistrationOutcomeOpen(error) ? 'The context graph is being registered on chain, and the result is not known yet. '
-        + 'Nothing was published for this job. The node tries it again by itself.'
+        + 'Nothing was published for this job. The node tries it again by itself until its tries are spent.'
       : errorCode === 'PUBLISH_SHARE_EXPIRED' ? 'The share of this asset has expired while the job waited, so nothing was published. '
         + 'Share the asset again, then queue the publish again.'
       : staged ? `Publication validation failed (${code})`
