@@ -22,7 +22,6 @@ import {
 } from '@origintrail-official/dkg-core';
 import { PreparedSubjectProjection, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { stripLiteral } from './dkg-agent-utils.js';
-import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from './private-roster-version.js';
 
 /** The root `_meta` predicates of a graph's member list. */
 export const MEMBER_LIST_ROOT_PREDICATES: readonly string[] = Object.freeze([
@@ -109,85 +108,19 @@ export async function hasLocalMemberList(
   return result.value;
 }
 
-/** The newest version of the member roster in these rows, 0 without one. */
-export function rosterVersionIn(contextGraphId: string, rows: readonly Quad[]): bigint {
-  const root = contextGraphDataGraphUri(contextGraphId);
-  return rows
-    .filter((quad) => quad.subject === root && quad.predicate === RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1)
-    .map((quad) => stripLiteral(quad.object)).filter((value) => /^[0-9]+$/u.test(value)).map(BigInt)
-    .reduce((newest, version) => (version > newest ? version : newest), 0n);
-}
-
-/**
- * The removals among the `held` rows that stay when the owner's own answer
- * replaces them. One goes when the owner has approved the agent again: the
- * answer lists it as a member, doesn't name its removal, and has a newer
- * roster version than this node. With an equal version, an older one, or none
- * here, the answer may be from before the removal. On a node of the owner all
- * removals stay, because it may have removed the member itself and the node
- * that answers doesn't know.
- */
-export function removalsKeptFrom(
-  host: object, contextGraphId: string, held: readonly Quad[], answer: readonly Quad[],
-): Quad[] {
-  const node = host as { readonly peerId: string; readonly localAgents?: ReadonlyMap<string, unknown> };
-  const root = contextGraphDataGraphUri(contextGraphId);
-  const valuesOf = (...predicates: readonly string[]) => new Set(answer
-    .filter((quad) => quad.subject === root && predicates.includes(quad.predicate))
-    .map((quad) => stripLiteral(quad.object).trim().toLowerCase()));
-  const removals = held.filter((quad) => quad.subject === root && quad.predicate === DKG_ONTOLOGY.DKG_REVOKED_AGENT);
-  const heldVersion = rosterVersionIn(contextGraphId, held);
-  const owners = valuesOf(DKG_ONTOLOGY.DKG_CURATOR);
-  if (
-    heldVersion === 0n
-    || rosterVersionIn(contextGraphId, answer) <= heldVersion
-    || [node.peerId, ...node.localAgents?.keys() ?? []].some((id) => owners.has(`did:dkg:agent:${id}`.toLowerCase()))
-  ) return removals;
-  const listed = valuesOf(DKG_ONTOLOGY.DKG_ALLOWED_AGENT, DKG_ONTOLOGY.DKG_PARTICIPANT_AGENT);
-  const removed = valuesOf(DKG_ONTOLOGY.DKG_REVOKED_AGENT);
-  return removals.filter((quad) => {
-    const agent = stripLiteral(quad.object).trim().toLowerCase();
-    return !listed.has(agent) || removed.has(agent);
-  });
-}
-
-/** {@link removalsKeptFrom} the stored rows, or undefined when all of them stay. */
-export async function readRemovalsToKeep(
-  host: { readonly store: TripleStore }, contextGraphId: string, metaGraph: string, answer: readonly Quad[],
-): Promise<Quad[] | undefined> {
-  const root = contextGraphDataGraphUri(contextGraphId);
-  const predicates = [DKG_ONTOLOGY.DKG_REVOKED_AGENT, RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1];
-  const result = await host.store.query(`
-    SELECT ?p ?o WHERE {
-      GRAPH <${assertSafeIri(metaGraph)}> {
-        VALUES ?p { ${predicates.map((predicate) => `<${assertSafeIri(predicate)}>`).join(' ')} }
-        <${assertSafeIri(root)}> ?p ?o .
-      }
-    }
-  `, { source: 'agent.metaRefresh.readRemovals' });
-  if (result.type !== 'bindings') throw new Error('Curator metadata replacement requires the stored removals');
-  const held = result.bindings.map((row) => ({ subject: root, predicate: row['p']!, object: row['o']!, graph: metaGraph }));
-  const kept = removalsKeptFrom(host, contextGraphId, held, answer);
-  return kept.length === held.filter(({ predicate }) => predicate === DKG_ONTOLOGY.DKG_REVOKED_AGENT).length
-    ? undefined
-    : kept;
-}
-
 /**
  * A definition-only refresh keeps the local member list. For an authoritative
  * snapshot, also replace delegations with any protocol anchor (including
- * timestamp-only remnants), retaining the node-local root revocation rows, or
- * only `keptRemovals` when the owner took some of them back.
+ * timestamp-only remnants), retaining the node-local root revocation rows.
  */
 export function prepareCuratorMetaReplacement(
   contextGraphId: string, graph: string, snapshot: readonly Quad[], keepLocalMembers: boolean,
-  keptRemovals?: readonly Quad[],
 ) {
   const root = contextGraphDataGraphUri(contextGraphId);
   return new PreparedSubjectProjection(keepLocalMembers
     ? { graph, root, keepPredicates: MEMBER_LIST_ROOT_PREDICATES }
     : {
-      graph, root, keepPredicates: keptRemovals === undefined ? [DKG_ONTOLOGY.DKG_REVOKED_AGENT] : [],
+      graph, root, keepPredicates: [DKG_ONTOLOGY.DKG_REVOKED_AGENT],
       related: { subjectPrefix: memberDelegationPrefix(contextGraphId), anchors: DELEGATION_SUBJECT_PREDICATES },
-    }, [...snapshot, ...keptRemovals ?? []]);
+    }, snapshot);
 }

@@ -43,13 +43,9 @@ import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 
 import { rememberBounded } from './bounded-map.js';
 import { hasActiveApprovedMemberDelegation } from './context-graph-member-proof.js';
-import {
-  DELEGATION_SUBJECT_PREDICATES,
-  memberDelegationPrefix,
-  removalsKeptFrom,
-  rosterVersionIn,
-} from './curator-meta-member-list.js';
+import { DELEGATION_SUBJECT_PREDICATES, memberDelegationPrefix } from './curator-meta-member-list.js';
 import { stripLiteral } from './dkg-agent-utils.js';
+import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from './private-roster-version.js';
 
 /** Set by the caller of a refresh before a share. */
 export interface CuratorMetaBeforeShare {
@@ -194,11 +190,13 @@ export async function isAnswerTakenBeforeShare(
   const peersIn = (rows: readonly Quad[]) => new Set(rootRows(rows, DKG_ONTOLOGY.DKG_ALLOWED_PEER).map(valueOf));
   const definitionIn = (rows: readonly Quad[]) => new Set(rootRows(rows, ...DEFINITION_PREDICATES)
     .map((quad) => JSON.stringify([quad.predicate, agentOf(quad)])));
+  const rosterVersionIn = (rows: readonly Quad[]) => rootRows(rows, RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1)
+    .map(valueOf).filter((value) => /^[0-9]+$/u.test(value)).map(BigInt)
+    .reduce((newest, version) => (version > newest ? version : newest), 0n);
 
   const held = await readHeldRows(agent.store, contextGraphId);
-  // What a refresh leaves here: the answer, and the removals that the owner didn't take back. A
-  // member who is approved again is a new one below.
-  const after = [...answer, ...removalsKeptFrom(agent, contextGraphId, held, answer)];
+  // Every refresh keeps the removals this node holds, also those the answer doesn't name.
+  const after = [...answer, ...rootRows(held, DKG_ONTOLOGY.DKG_REVOKED_AGENT)];
   if (isSameSet(new Set(after.map(rowKey)), new Set(held.map(rowKey)))) return false;
 
   const leave = (reason: string): false => {
@@ -223,8 +221,8 @@ export async function isAnswerTakenBeforeShare(
     contextGraphId, after, { approvedAgentAddress: approved, expectedDelegateePeerId: agent.peerId },
   )) return leave('this node no longer has the approval it shares under');
 
-  const version = rosterVersionIn(contextGraphId, answer);
-  const heldVersion = rosterVersionIn(contextGraphId, held);
+  const version = rosterVersionIn(answer);
+  const heldVersion = rosterVersionIn(held);
   // An owner that writes no versions has none here either.
   if (version < heldVersion || (version === heldVersion && version > 0n && !isSameSet(heldMembers, members))) {
     return leave('the version of the roster has not risen with its members');
