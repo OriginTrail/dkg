@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -80,4 +82,26 @@ test('a value that has to stay is read for the whole time, and one other answer 
   assert.match(stayed.stdout, /\(8 reads\)/);
   assert.match(recoveryReads(STAYS, holds('v1'), holds('v1'), holds('v1'), holds('v1'), holds('v1'), holds('v1'), holds('v2')).stderr, /shows \["v2"\], expected exactly \["v1"\]/);
   assert.match(recoveryReads(STAYS, NOT_YET).stderr, /answered only 0 reads in 128 s/);
+});
+
+test('the recovery script puts every node back, also after one that fails, and keeps that one for the exit', t => {
+  const source = script('devnet-test-swm-recovery.sh');
+  const parts = [/^back_to_usual\(\) \{[\s\S]*?^\}/m, /^catalog_off\(\) \{[\s\S]*?^\}/m].map(pattern => source.match(pattern)?.[0]);
+  assert.ok(parts.every(Boolean), 'execute the script\'s own clean-up');
+  const home = mkdtempSync(join(tmpdir(), 'dkg-back-to-usual-'));
+  t.after(() => rmSync(home, { recursive: true }));
+  const usual = '{"rfc64Catalog":{"rollout":{"defaultMode":"catalog"}}}';
+  for (const node of ['node5', 'node6']) { mkdirSync(join(home, node)); writeFileSync(join(home, node, 'config.json'), usual); }
+  const { status, stdout, stderr } = spawnSync('bash', ['-c', `
+    set -uo pipefail
+    DEVNET_HOME="$1"; SCRIPT_DIR=/nonexistent; TOUCHED=' 5 6'; ABSENT=5
+    rejoin_node() { echo "rejoin $1"; [ "$1" != "$ABSENT" ]; }
+    ${parts.join('\n')}
+    catalog_off 6 && grep killSwitch "$DEVNET_HOME/node6/config.json"
+    back_to_usual; echo "status $? left$TOUCHED"
+    ABSENT=none; back_to_usual; echo "status $? left$TOUCHED"
+  `, 'bash', home], { encoding: 'utf8' });
+  assert.equal(status, 0, stderr);
+  assert.match(stdout, /"killSwitch": true\nrejoin 5\nrejoin 6\nstatus 1 left 5\nrejoin 5\nstatus 0 left\n$/);
+  assert.equal(readFileSync(join(home, 'node6/config.json'), 'utf8'), usual);
 });

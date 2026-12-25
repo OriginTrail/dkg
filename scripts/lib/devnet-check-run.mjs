@@ -40,12 +40,29 @@ export async function until(look, seconds, everyMs = 2000) {
   return last;
 }
 
+/** Runs every step of a clean-up, whatever the ones before did; then throws with all that failed. */
+export async function everyStep(steps) {
+  const failed = [];
+  for (const step of steps) {
+    try { await step(); } catch (error) { failed.push(error?.message ?? String(error)); }
+  }
+  if (failed.length > 0) throw new Error(failed.join('; '));
+}
+
 /** The devnet of the environment, with the reads and the client the scripts need. */
 export function devnetFromEnv(env = process.env) {
   const devnet = openDevnet({ repoRoot: REPO_ROOT, dir: env.DEVNET_DIR || join(REPO_ROOT, '.devnet'),
     apiPortBase: Number(env.API_PORT_BASE || 9201), libp2pPortBase: Number(env.LIBP2P_PORT_BASE || 10001) });
   return {
     ...devnet,
+    /** The answer to a request, which is repeated only while the node marks its refusal as retryable. */
+    async settled(node, method, path, body, seconds = 180, everyMs = 2000) {
+      const { answer } = await until(async () => {
+        const now = await devnet.api(node, method, path, body, { timeoutMs: 180_000 });
+        return { ok: !(now.status >= 400 && now.json?.retryable === true), answer: now, why: `node ${node} ${method} ${path}: ${brief(now)}` };
+      }, seconds, everyMs);
+      return answer;
+    },
     /** One request that has to answer with HTTP 200; its body. */
     async ask(node, method, path, body) {
       const answer = await devnet.api(node, method, path, body, { timeoutMs: 180_000 });

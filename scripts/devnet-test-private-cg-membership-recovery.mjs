@@ -24,7 +24,7 @@
 // Env: DEVNET_DIR, API_PORT_BASE, LIBP2P_PORT_BASE, HARDHAT_PORT, and JOIN_WAIT_SEC (240),
 // the longest wait. A request that wasn't delivered is sent again after 5, 15,
 // 30 and 60 s.
-import { bare, checkRun, devnetFromEnv, until } from './lib/devnet-check-run.mjs';
+import { bare, checkRun, devnetFromEnv, everyStep, until } from './lib/devnet-check-run.mjs';
 import { minedTransaction, publishShared, shareOne } from './lib/devnet-publish-one.mjs';
 import { subscriptionState } from './lib/qa/context-graph-listing.mjs';
 import { inScope, sharedMemoryScope } from './lib/qa/member-sharing.mjs';
@@ -39,7 +39,9 @@ const assets = [{ name: `root-${stamp}` }, { name: `tools-${stamp}`, subGraphNam
   .map(asset => ({ ...asset, subject: `urn:private-join:${asset.name}` }));
 const published = { ...assets[1], name: `published-${stamp}`, subject: `urn:private-join:published-${stamp}` };
 const rpcUrl = `http://127.0.0.1:${process.env.HARDHAT_PORT || 8545}`;
-let graph, curatorStopped = false;
+let graph;
+/** The nodes that this run has stopped and not yet seen running again. */
+const down = new Set();
 const route = action => `/api/context-graph/${encodeURIComponent(graph)}/${action}`;
 
 /** The names of the graphs in which a node holds each asset; a member's read, or an empty one. */
@@ -75,16 +77,19 @@ async function devnetSh(...args) {
   if (status !== 0) throw new Error(`devnet.sh ${args.join(' ')}: ${output.slice(-300)}`);
 }
 async function stopCurator() {
-  curatorStopped = true;
+  down.add(CURATOR);
   await devnetSh('stop-node', String(CURATOR));
   await until(() => {
     const open = devnet.nodePorts(CURATOR).filter(port => devnet.listening(port));
     return { ok: open.length === 0, why: `node ${CURATOR} still listens on ${open}` };
   }, 60);
 }
-async function startCurator() {
-  await devnetSh('restart-node', String(CURATOR));
-  curatorStopped = false;
+async function restart(node) {
+  down.add(node);
+  await devnetSh('restart-node', String(node));
+  const { status } = await devnet.api(node, 'GET', '/api/status');
+  if (status !== 200) throw new Error(`node ${node} does not answer after its restart (HTTP ${status})`);
+  down.delete(node);
 }
 
 async function join() {
@@ -124,7 +129,7 @@ async function join() {
     const held = await inStore(MEMBER);
     if (held > 0) throw new Error(`its store has ${held} statements about the assets`);
   });
-  await startCurator();
+  await restart(CURATOR);
 
   const approved = await check(`the join request of node ${MEMBER} reaches the restarted curator, which approves it`, async () => {
     // The two Edges had no connection before, and a restart would have ended it.
@@ -158,13 +163,12 @@ async function join() {
   }, WAIT).then(() => {}));
   await stopCurator();
   await check(`${both} after its restart, while the curator is off`, async () => {
-    await devnetSh('restart-node', String(MEMBER));
+    await restart(MEMBER);
     await holdsBoth(MEMBER, WAIT);
     if (!await follows(MEMBER)) throw new Error('it holds them, but does not follow the graph');
   });
 }
 
-await check('the run got to its end', async () => {
-  try { await join(); } finally { if (curatorStopped) await startCurator(); }
-});
+await check('the run got to its end', join);
+if (down.size > 0) await check(`the nodes that are off (${[...down].join(', ')}) run again`, () => everyStep([...down].map(node => () => restart(node))));
 process.exitCode = finish();

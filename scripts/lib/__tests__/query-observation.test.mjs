@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { appendFileSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -519,6 +519,8 @@ for (const [name, crossResponse, http, expected, edges = 'fetch'] of [
   ['Edges that already have the profile', body('1').replace('cnt', 'n'), 200, 0, 'known'],
   ['an Edge that fetches nothing', body('1').replace('cnt', 'n'), 200, 'no fetch', 'never'],
   ['a profile that came without a fetch', body('1').replace('cnt', 'n'), 200, 'no log', 'silent'],
+  ['a failed fetch, and a profile that came another way', body('1').replace('cnt', 'n'), 200, 'failed fetch', 'failed'],
+  ['a complete fetch for another graph', body('1').replace('cnt', 'n'), 200, 'other fetch', 'other'],
   ['a profile that is not there', body('0').replace('cnt', 'n'), 200, 'missing'],
   ['missing COUNT', empty, 200, 1],
   ['digit-containing garbage', body('broken12count').replace('cnt', 'n'), 200, 1],
@@ -528,7 +530,11 @@ for (const [name, crossResponse, http, expected, edges = 'fetch'] of [
   const dir = mkdtempSync(join(tmpdir(), 'dkg-phonebook-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const node of ['node1', 'node5', 'node6']) mkdirSync(join(dir, node));
   // A fetch from before the probe is no evidence.
-  for (const node of ['node5', 'node6']) writeFileSync(join(dir, node, 'daemon.log'), 'On-demand agents phonebook fetch: trigger=subscribe peers=[old] outcome=failed\n');
+  for (const node of ['node5', 'node6']) {
+    writeFileSync(join(dir, node, 'daemon.log'), 'On-demand agents phonebook fetch: trigger=subscribe graph=0xold/graph peers=[old] outcome=failed nextFetchInMs=600000\n');
+    writeFileSync(join(dir, node, 'multiaddr'), `/ip4/127.0.0.1/tcp/1/p2p/fixture-peer-920${node.slice(4)}\n`);
+  }
+  writeFileSync(join(dir, 'devnet.sh'), 'echo "$*" >> "$DEVNET_DIR/restarts"\n', { mode: 0o755 });
   const url = await serve(t, (req, res) => {
     let input = ''; req.on('data', c => input += c);
     req.on('end', () => {
@@ -544,11 +550,15 @@ for (const [name, crossResponse, http, expected, edges = 'fetch'] of [
       } else if (req.url === '/api/agent/identity') res.end('{"agentAddress":"0xowner"}');
       else if (req.url === '/api/context-graph/create') { assert.equal(JSON.parse(input).register, true); res.end('{"onChainId":"7"}'); }
       else if (req.url === '/api/context-graph/subscribe') {
-        assert.match(JSON.parse(input).contextGraphId, /^0xowner\/phonebook-probe-/);
+        const { contextGraphId } = JSON.parse(input);
+        assert.match(contextGraphId, /^0xowner\/phonebook-probe-/);
+        const [graph, outcome] = { fetch: [contextGraphId, 'complete'], failed: [contextGraphId, 'failed'], other: ['0xother/graph', 'complete'] }[edges] ?? [];
         const port = req.headers['x-fixture-port'];
         if (edges !== 'never') subscribed.add(port);
-        if (edges === 'fetch') appendFileSync(join(dir, `node${port - 9200}`, 'daemon.log'), 'On-demand agents phonebook fetch: trigger=subscribe peers=[core] outcome=complete\n');
+        if (graph) appendFileSync(join(dir, `node${port - 9200}`, 'daemon.log'), `On-demand agents phonebook fetch: trigger=subscribe graph=${graph} peers=[core] outcome=${outcome} nextFetchInMs=600000\n`);
         res.end('{"subscribed":true}');
+      } else if (req.url === '/api/connections') {
+        res.end('{"connections":[{"peerId":"fixture-peer-9205"},{"peerId":"fixture-peer-9206"}]}');
       } else res.end(JSON.stringify(req.url === '/api/identity' ? { hasIdentity: true } : { peerId: `fixture-peer-${req.headers['x-fixture-port']}`, nodeRole: req.headers['x-fixture-port'] < '9205' ? 'core' : 'edge' }));
     });
   });
@@ -562,16 +572,21 @@ done
 command curl "\${args[@]}"
 }
 export -f curl
-bash "$PROBE"`, { URL: url, DEVNET_DIR: dir, API_PORT_BASE: '9201', NUM_NODES: '6', PHONEBOOK_WAIT_SEC: '0', PROBE: join(scripts, 'devnet-probe-cg-phonebook.sh') });
+bash "$PROBE"`, { URL: url, DEVNET_DIR: dir, API_PORT_BASE: '9201', NUM_NODES: '6', PHONEBOOK_WAIT_SEC: '0', DEVNET_SH: join(dir, 'devnet.sh'), PROBE: join(scripts, 'devnet-probe-cg-phonebook.sh') });
   assert.equal(result.status, expected === 0 ? 0 : 1, result.stderr);
   if (expected === 0) {
     assert.match(result.stdout, edges === 'fetch' ? /Probe summary: PASS=9 FAIL=0/ : /Probe summary: PASS=7 FAIL=0/);
-    assert.equal((result.stdout.match(/fetched the phonebook .*\(peers=\[core\] outcome=complete\)/g) ?? []).length, edges === 'fetch' ? 2 : 0);
+    assert.equal((result.stdout.match(/fetched the phonebook .*\(peers=\[core\] outcome=complete nextFetchInMs=600000\)/g) ?? []).length, edges === 'fetch' ? 2 : 0);
     assert.equal((result.stdout.match(/NOT RUN: node [56] already has/g) ?? []).length, edges === 'known' ? 2 : 0);
+    assert.equal(existsSync(join(dir, 'restarts')) && readFileSync(join(dir, 'restarts'), 'utf8'), edges === 'fetch' && 'restart-node 5\nrestart-node 6\n', 'only an Edge without the profile is restarted');
     assert.equal(lookups.size, 28, 'every Core looks up every node, every Edge itself and the owner');
   } else if (expected === 'missing') assert.match(result.stdout, /Probe summary: PASS=8 FAIL=1 ===\n {2}- node 4 has no profile of node 6 after 0s/);
-  else if (expected === 'no fetch') assert.match(result.stdout, /PASS=7 FAIL=2 ===\n {2}- node 5 .*profile of node 1 there: no, fetch in its log: none/);
-  else if (expected === 'no log') assert.match(result.stdout, /PASS=7 FAIL=2 ===\n {2}- node 5 .*profile of node 1 there: yes, fetch in its log: none/);
+  else if (expected === 'no fetch') assert.match(result.stdout, /PASS=7 FAIL=2 ===\n {2}- node 5 .*profile of node 1 there: no, complete fetch for the graph in its log: none, last answer/);
+  else if (expected === 'no log') assert.match(result.stdout, /PASS=7 FAIL=2 ===\n {2}- node 5 .*profile of node 1 there: yes, complete fetch for the graph in its log: none, last answer/);
+  else if (expected === 'failed fetch' || expected === 'other fetch') {
+    assert.match(result.stdout, /PASS=7 FAIL=2 ===\n {2}- node 5 .*there: yes, complete fetch for the graph in its log: none, last other fetch since its restart: trigger=subscribe .*nextFetchInMs=600000 \(it asks nobody again/);
+    assert.doesNotMatch(result.stdout, /peers=\[old\]/);
+  }
   else { assert.match(result.stderr, /INCONCLUSIVE/); assert.doesNotMatch(result.stdout, /Probe summary/); }
 });
 

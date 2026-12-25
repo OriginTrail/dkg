@@ -42,6 +42,13 @@ if (nodes.some(node => !Number.isInteger(node) || node < 1 || [ALLOWED, OTHER, O
 }
 const devnet = devnetFromEnv();
 const { check, finish } = checkRun();
+/** A node that has just started, or whose store is busy, may refuse a request for now and say so; that is asked again. */
+const settled = (node, method, path, body) => devnet.settled(node, method, path, body, WAIT);
+async function ask(node, method, path, body) {
+  const answer = await settled(node, method, path, body);
+  if (answer.status !== 200) throw new Error(`node ${node} ${method} ${path}: HTTP ${answer.status} ${answer.text.slice(0, 300)}`);
+  return answer.json;
+}
 
 const epcisDocument = event => ({
   '@context': { '@vocab': 'https://gs1.github.io/EPCIS/', type: '@type', eventID: '@id' },
@@ -57,7 +64,7 @@ const eventsOf = (contextGraphId, filter) => `/api/epcis/events?${new URLSearchP
 async function listed(node, event, finalized, contextGraphId = GRAPH) {
   const lists = [];
   for (const filter of [{ eventID: event.id }, { epc: event.epc }]) {
-    const body = await devnet.ask(node, 'GET', eventsOf(contextGraphId, { finalized, ...filter }));
+    const body = await ask(node, 'GET', eventsOf(contextGraphId, { finalized, ...filter }));
     lists.push(body.epcisBody.queryResults.resultsBody.eventList);
   }
   const once = lists.every(list => list.length === 1 && list[0].eventID === event.id && list[0].type === 'ObjectEvent' && list[0].epcList?.includes(event.epc));
@@ -73,13 +80,13 @@ async function finalizedOnce(node, event, contextGraphId) {
   if (!now.ok) throw new Error(now.why);
   return seen.row;
 }
-const stateOf = (node, captureID) => devnet.ask(node, 'GET', `/api/epcis/capture/${encodeURIComponent(captureID)}`);
+const stateOf = (node, captureID) => ask(node, 'GET', `/api/epcis/capture/${encodeURIComponent(captureID)}`);
 
 /** Captures a new document and lists its event before the publication, which can be quick: up to three documents. */
 async function captureAndList(node, { contextGraphId = GRAPH, publishOptions } = {}) {
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     const open = newEvent(), closed = newEvent();
-    const answer = await devnet.api(node, 'POST', '/api/epcis/capture', { contextGraphId, publishOptions,
+    const answer = await settled(node, 'POST', '/api/epcis/capture', { contextGraphId, publishOptions,
       epcisDocument: { public: epcisDocument(open), private: epcisDocument(closed) } });
     const { captureID, eventCount } = answer.json ?? {};
     if (answer.status !== 202 || !captureID || eventCount !== 1) throw new Error(`HTTP ${answer.status} ${answer.text.slice(0, 300)}`);
@@ -105,7 +112,7 @@ async function published(node, { captureID, open }, contextGraphId) {
 }
 /** How many statements about an event a node has in its store, whatever graph they are in. */
 const inStore = (node, event) => devnet.stored(node, `<${event.id}> ?p ?o`);
-const peerId = async node => (await devnet.ask(node, 'GET', '/api/agent/identity')).peerId;
+const peerId = async node => (await ask(node, 'GET', '/api/agent/identity')).peerId;
 /** The answer to a node that asks another one for the private part of an asset; a busy or unreachable node is asked again. */
 async function askForPrivate(node, publisherPeerId, kaUal) {
   let answer;
@@ -132,7 +139,7 @@ async function capture(node) {
 
   const final = await check(`the capture of node ${node} is finalized, and its event listed once`, async () => {
     ual = await published(node, captured);
-    const counts = await devnet.ask(node, 'GET', '/api/publisher/stats');
+    const counts = await ask(node, 'GET', '/api/publisher/stats');
     if (!(counts.finalized >= 1)) throw new Error(`the publisher counts no finalized job: ${JSON.stringify(counts)}`);
   });
   if (!final) throw new Error('without a publication there is nothing more to check');
@@ -170,11 +177,11 @@ async function captureWithoutPolicy() {
 }
 
 async function privateGraph() {
-  const { agentAddress } = await devnet.ask(OWNER, 'GET', '/api/agent/identity');
+  const { agentAddress } = await ask(OWNER, 'GET', '/api/agent/identity');
   const contextGraphId = `${agentAddress}/epcis-${Date.now().toString(36)}`;
   let own, later;
   const ready = await check(`node ${OWNER} captures into a private graph of its own, and then into ${GRAPH}`, async () => {
-    const made = await devnet.ask(OWNER, 'POST', '/api/context-graph/create', { id: contextGraphId, name: 'private captures',
+    const made = await ask(OWNER, 'POST', '/api/context-graph/create', { id: contextGraphId, name: 'private captures',
       accessPolicy: 1, publishPolicy: 0, allowedAgents: [agentAddress], register: true });
     if (made.created !== contextGraphId || !made.onChainId) throw new Error(`the graph was not created and registered: ${JSON.stringify(made).slice(0, 300)}`);
     own = await captureAndList(OWNER, { contextGraphId });
@@ -190,13 +197,13 @@ async function privateGraph() {
     const held = await inStore(OUTSIDER, own.open);
     if (held > 0) throw new Error(`its store has ${held} statements about the event`);
     for (const finalized of ['true', 'false']) {
-      const answer = await devnet.api(OUTSIDER, 'GET', eventsOf(contextGraphId, { finalized }));
+      const answer = await settled(OUTSIDER, 'GET', eventsOf(contextGraphId, { finalized }));
       const none = answer.status === 200 && answer.json?.epcisBody?.queryResults?.resultsBody?.eventList?.length === 0;
       if (!none && ![403, 404].includes(answer.status)) throw new Error(`HTTP ${answer.status} ${answer.text.slice(0, 300)}`);
     }
   });
   await check(`node ${OUTSIDER}, not a member, can't capture into the private graph`, async () => {
-    const answer = await devnet.api(OUTSIDER, 'POST', '/api/epcis/capture', { contextGraphId, epcisDocument: { public: epcisDocument(newEvent()) } });
+    const answer = await settled(OUTSIDER, 'POST', '/api/epcis/capture', { contextGraphId, epcisDocument: { public: epcisDocument(newEvent()) } });
     if (![403, 404].includes(answer.status)) throw new Error(`HTTP ${answer.status} ${answer.text.slice(0, 300)}`);
   });
 }

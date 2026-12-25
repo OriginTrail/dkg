@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkRun, devnetFromEnv, until } from '../devnet-check-run.mjs';
+import { checkRun, devnetFromEnv, everyStep, until } from '../devnet-check-run.mjs';
 
 test('a run passes only when something was checked and nothing failed', async () => {
   const lines = [];
@@ -65,4 +65,29 @@ test('a node connects to another one by its saved address, and a refusal is an e
   answer = { error: 'dial failed' };
   await assert.rejects(devnet.connect(1, 2, 0.01), /node 1 to node 2: HTTP 200 .*dial failed/);
   await assert.rejects(devnet.connect(1, 3), /node 3 has no saved address/);
+});
+
+test('a request is repeated while the node marks its refusal as retryable, and only then', async (t) => {
+  let replies = [];
+  const server = createServer((req, res) => { req.resume(); req.on('end', () => {
+    const [status, body] = replies.length > 1 ? replies.shift() : replies[0];
+    res.statusCode = status; res.end(JSON.stringify(body));
+  }); }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const devnet = devnetFromEnv({ DEVNET_DIR: '/nonexistent', API_PORT_BASE: String(server.address().port) });
+  const busy = [503, { error: 'busy', retryable: true }], good = [200, { state: 'finalized' }];
+  const settled = (...answers) => { replies = answers; return devnet.settled(1, 'GET', '/x', undefined, 0.05, 1); };
+  assert.equal((await settled(busy, busy, good)).status, 200);
+  assert.equal((await settled([503, { error: 'off' }], good)).status, 503);
+  assert.equal((await settled([500, { error: 'broken', retryable: false }], good)).status, 500);
+  await assert.rejects(settled(busy), /not within 0\.05s, last seen: node 1 GET \/x: HTTP 503 .*busy/);
+});
+
+test('a clean-up goes through all of its steps and then says what failed', async () => {
+  const done = [];
+  const step = (name, error) => async () => { done.push(name); if (error) throw new Error(error); };
+  await everyStep([step('a'), step('b')]);
+  await assert.rejects(everyStep([step('c', 'node 5 is off'), step('d'), step('e', 'node 6 is off')]), /^Error: node 5 is off; node 6 is off$/);
+  assert.deepEqual(done, ['a', 'b', 'c', 'd', 'e']);
 });
