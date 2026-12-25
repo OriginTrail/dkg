@@ -3,6 +3,8 @@ import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { contextGraphDataGraphUri, contextGraphMetaGraphUri, DKG_ONTOLOGY } from '@origintrail-official/dkg-core';
 import { DKGAgent, agentFromPrivateKey, revokeCustodialWorkspaceEncryptionKey } from '../src/index.js';
+import { signAgentDelegation } from '../src/auth/agent-delegation.js';
+import { joinDelegationScope } from '../src/dkg-agent-helpers.js';
 
 const agents: DKGAgent[] = [];
 afterEach(async () => { for (const agent of agents.splice(0)) await agent.stop().catch(() => {}); });
@@ -65,6 +67,53 @@ describe('private participant readiness at common admission boundary', () => {
     await agent.inviteAgentToContextGraph(graph, member.agentAddress, owner.agentAddress);
     expect((await (agent as any).getCgMeta(graph)).revokedAgents).toEqual([]);
     expect(await (agent as any).getPrivateContextGraphParticipants(graph)).toContain(member.agentAddress);
+  });
+  it('leaves the graph free for the requests of others during a look-up', async () => {
+    const { agent, owner, graph } = await boot();
+    const member = agentFromPrivateKey(ethers.Wallet.createRandom().privateKey, 'member');
+    let othersRan = false;
+    let othersRanMeanwhile = false;
+    vi.spyOn(agent, 'ensureAgentsInOnDemandPhonebook').mockImplementation(async (wallets) => {
+      // Join requests for the graph are taken one after the other, behind this lock.
+      const others = (agent as any).withContextGraphJoinAdmissionLock(graph, async () => { othersRan = true; });
+      await Promise.race([others, new Promise((resolve) => { setTimeout(resolve, 1_000); })]);
+      othersRanMeanwhile = othersRan;
+      await (agent as any).persistAgentToStore(member);
+      return new Set(wallets);
+    });
+    await agent.inviteAgentToContextGraph(graph, member.agentAddress, owner.agentAddress);
+    expect(othersRanMeanwhile).toBe(true);
+    expect(await (agent as any).getPrivateContextGraphParticipants(graph)).toContain(member.agentAddress);
+  });
+  it('looks up the key of an agent whose join request came without one before it approves the request', async () => {
+    const { agent, owner, graph } = await boot();
+    const wallet = ethers.Wallet.createRandom();
+    const member = agentFromPrivateKey(wallet.privateKey, 'member');
+    const lookUp = vi.spyOn(agent, 'ensureAgentsInOnDemandPhonebook').mockResolvedValue(new Set());
+    // Without a request there is nothing to look up.
+    await expect(agent.approveJoinRequest(graph, member.agentAddress, owner.agentAddress)).rejects.toThrow(/No pending join request/);
+    expect(lookUp).not.toHaveBeenCalled();
+
+    await agent.storePendingJoinRequest(graph, await signAgentDelegation({
+      agentAddress: member.agentAddress,
+      agentPrivateKey: wallet.privateKey,
+      scope: joinDelegationScope((agent as any).chain.deploymentId, graph),
+      delegateePeerId: '12D3KooWSenderWithoutKeys',
+      issuedAtMs: Date.now(),
+      expiresAtMs: Date.now() + 60_000,
+    }), 'member');
+    await expect(agent.approveJoinRequest(graph, member.agentAddress, owner.agentAddress))
+      .rejects.toThrow(/a verified active encryption key is required/);
+    expect(await agent.getJoinRequestStatus(graph, member.agentAddress)).toBe('pending');
+
+    lookUp.mockImplementation(async (wallets) => {
+      await (agent as any).persistAgentToStore(member);
+      return new Set(wallets);
+    });
+    await agent.approveJoinRequest(graph, member.agentAddress, owner.agentAddress);
+    expect(lookUp).toHaveBeenLastCalledWith([member.agentAddress], expect.any(AbortSignal));
+    expect(await (agent as any).getPrivateContextGraphParticipants(graph)).toContain(member.agentAddress);
+    expect(await agent.getJoinRequestStatus(graph, member.agentAddress)).toBe('approved');
   });
   it('looks nobody up when its store cannot say whether the key is known', async () => {
     const { agent, owner, graph } = await boot();

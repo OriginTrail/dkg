@@ -276,6 +276,15 @@ def test_adding_a_participant_outlasts_the_read_timeout(client_module):
     assert "dkg_participant_list" in late["warning"]
 
 
+def test_approving_a_join_request_outlasts_the_read_timeout(client_module):
+    # The same look-up and transaction as for adding a participant.
+    client = _client_with(client_module, _SlowDaemon(latency=5))
+    assert client.approve_join_request("cg1", "0xabc")["status"] == "confirmed"
+    late = _client_with(client_module, _SlowDaemon(latency=60)).approve_join_request("cg1", "0xabc")
+    assert late["outcomeUnknown"] is True
+    assert "dkg_participant_list" in late["warning"]
+
+
 def test_long_mutation_that_never_connected_is_a_failure(client_module):
     # ConnectTimeout: the request never reached the daemon, so the outcome is known.
     daemon = _SlowDaemon(latency=0, connect_latency=5)

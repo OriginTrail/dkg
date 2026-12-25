@@ -9,6 +9,7 @@
  * whose curator now resolves stays with VM-reconcile scheduling.
  */
 
+import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import {
@@ -111,28 +112,37 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
   }
 
   /**
-   * Makes sure that this node has a verified key of an agent that is to join a
-   * private graph. An Edge keeps no `agents` phonebook, so the profile of an
-   * agent it has not met is looked up in a Core's, as for a share. Throws when
-   * no verified key is known after that.
-   *
-   * Answers whether it had to look, which takes up to
-   * `SWM_RECIPIENT_KEY_FETCH_WAIT_MS`: what the caller read before can be
-   * outdated by then.
+   * Before an owner adds an agent to a private graph, or approves its request:
+   * when this node has no verified key of the agent, looks its profile up in a
+   * Core's `agents` phonebook, as for a share; an Edge keeps no phonebook. That
+   * takes up to `SWM_RECIPIENT_KEY_FETCH_WAIT_MS`, so it runs before the graph's
+   * admission lock is taken: the requests of others wait behind that lock. It
+   * decides nothing and never throws; {@link assertRecipientKeyForAdmission} and
+   * every other check run under the lock, on what is known by then.
    */
-  async ensureRecipientKeyForAdmission(this: DKGAgent, contextGraphId: string, agentAddress: string): Promise<boolean> {
-    const resolveKeys = () => resolveWorkspaceAgentRecipientKeys(this.store, agentAddress);
+  async lookUpRecipientKeyBeforeAdmission(
+    this: DKGAgent,
+    contextGraphId: string,
+    agentAddress: string,
+    callerAgentAddress?: string,
+  ): Promise<void> {
     try {
-      try {
-        await resolveKeys();
-        return false;
-      } catch (error) {
+      await this.assertContextGraphOwner(contextGraphId, callerAgentAddress, 'manage members');
+      if ((await this.getCgMeta(contextGraphId)).accessPolicy !== 'private' && !await this.isPrivateContextGraph(contextGraphId)) return;
+      const wallet = ethers.getAddress(agentAddress);
+      const unknown = await resolveWorkspaceAgentRecipientKeys(this.store, wallet)
         // Only an unknown key is worth a look: not a store that can't answer.
-        if (!isWorkspaceAgentEncryptionKeyMissingError(error)) throw error;
-      }
-      await this.ensureAgentsInOnDemandPhonebook([agentAddress], AbortSignal.timeout(SWM_RECIPIENT_KEY_FETCH_WAIT_MS));
-      await resolveKeys();
-      return true;
+        .then(() => false, isWorkspaceAgentEncryptionKeyMissingError);
+      if (unknown) await this.ensureAgentsInOnDemandPhonebook([wallet], AbortSignal.timeout(SWM_RECIPIENT_KEY_FETCH_WAIT_MS));
+    } catch {
+      // The checks under the lock give the caller the reason.
+    }
+  }
+
+  /** Throws when this node has no verified key of an agent that is to join a private graph. */
+  async assertRecipientKeyForAdmission(this: DKGAgent, contextGraphId: string, agentAddress: string): Promise<void> {
+    try {
+      await resolveWorkspaceAgentRecipientKeys(this.store, agentAddress);
     } catch (error) {
       throw new Error(`PRIVATE_RECIPIENT_NOT_READY: ${agentAddress} needs a verified active encryption key before admission to ${contextGraphId}: ${error instanceof Error ? error.message : String(error)}`);
     }
