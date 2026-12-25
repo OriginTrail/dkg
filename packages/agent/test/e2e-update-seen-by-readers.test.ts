@@ -40,8 +40,9 @@ import { mintTokens } from '../../chain/test/hardhat-harness.js';
 
 // The nodes read the chain at different moments, so an Edge can ask the Core for a new asset before the Core
 // has it. An Edge that knows no other holder (the late one cannot resolve the owner's node) then asks again
-// only when its collection window ends: ten minutes by default, far past the waits here. So this file's nodes
-// sweep every 5 s with a 20 s window. Set before the agent package loads, which reads them once.
+// only after a pause, and so does a node whose fetch of an update failed: about a minute by default, doubled
+// after each round up to ten minutes, which two or three rounds take past the waits here. So this file's
+// nodes sweep every 5 s and pause for 20 s at most. Set before the agent package loads, which reads them once.
 const reconcileTimers = vi.hoisted(() => {
   const timers = { DKG_VM_RECONCILE_INTERVAL_MS: '5000', DKG_VM_RECONCILE_BACKOFF_MAX_MS: '20000' };
   const before = Object.fromEntries(Object.keys(timers).map((name) => [name, process.env[name]]));
