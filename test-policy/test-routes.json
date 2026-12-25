@@ -172,7 +172,7 @@
     "command": "pnpm test:devnet:rfc64-evidence"
   },
   {
-    "pattern": "devnet/{*/automated,answers-on-every-store/watch}.test.ts",
+    "pattern": "devnet/{*/automated,answers-on-every-store/watch,node-store-persistence/chain-log-follows,rich-scenario/private-graph}.test.ts",
     "lane": "devnet",
     "reason": "Each suite of devnet/suites.json runs every night on a devnet of its own (network-tests.yml); by hand against a running devnet",
     "cadence": "nightly/manual",
