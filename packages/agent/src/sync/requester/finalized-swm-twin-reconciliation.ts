@@ -127,7 +127,7 @@ export function createRetireConfirmedGraphScopedSwmTwinIfOrphaned(params: {
     const hasNewerCatalogShare = async (): Promise<boolean> => await newerCatalogShareVersion(params.store, {
       contextGraphId: candidate.contextGraphId, subGraphName: candidate.subGraphName,
       scope: createGraphKnowledgeAssetScope(candidate.ual, candidate.assertionVersion),
-    }, candidate.assertionVersion) !== undefined;
+    }, candidate.assertionVersion, 'background') !== undefined;
     await withKeyedLocks(params.writeLocks, [lockKey], async () => {
       let currentHead: PublishedKnowledgeAssetWorkspaceHead | undefined;
       try {
