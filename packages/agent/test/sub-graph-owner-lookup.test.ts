@@ -22,7 +22,9 @@ import {
   contextGraphMetaGraphUri,
   DKG_ONTOLOGY,
   generateEd25519Keypair,
+  startWriteAnswerDeadline,
   TypedEventBus,
+  withWriteAnswerClock,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
 import { DKGPublisher, generateSubGraphRegistration, hasSubGraphRegistration, SubGraphNotFoundError } from '@origintrail-official/dkg-publisher';
@@ -42,6 +44,7 @@ import type { DKGAgent } from '../src/dkg-agent.js';
 import { DiscoveryClient } from '../src/discovery.js';
 import {
   resolveUnregisteredSubGraphFromPeers,
+  SUB_GRAPH_RESOLUTION_FAILURE_COOLDOWN_MS,
   SUB_GRAPH_RESOLUTION_MAX_OWNER_NODES,
   SUB_GRAPH_RESOLUTION_MAX_PEERS,
   SUB_GRAPH_RESOLUTION_OWNER_TIMEOUT_MS,
@@ -379,6 +382,67 @@ describe('what a write waits for when no connected peer holds the sub-graph', ()
     const { outcome, tookMs } = await resolution(member, REPORTS);
     expect(outcome).toEqual({ registered: false, detail: REFUSED });
     expect(tookMs).toBeLessThan(THREE_ANSWERS_MS);
+  });
+
+  describe('in a write request that waited for its graph first', () => {
+    const NOT_TRIED = `${REFUSED}; there was no time left to connect to the node of the graph's owner`;
+    /** The write's lookup after the request spent `waitedMs` of its 25 s on the graph, and how long the lookup took. */
+    const afterWaiting = (member: Awaited<ReturnType<typeof memberNode>>, waitedMs: number) => withWriteAnswerClock({}, async () => {
+      startWriteAnswerDeadline(25_000);
+      await timed(pause(waitedMs));
+      return resolution(member, REPORTS);
+    });
+
+    it('has only what the graph\'s wait left, so the answer comes within 25 seconds in all', async () => {
+      const member = await memberNode({ connected: CORES, offline: [OWNER_NODE], answerMs: ANSWER_MS, registry: [ownerEntry(OWNER_NODE)] });
+
+      const { outcome, tookMs } = await afterWaiting(member, 20_000);
+      expect(outcome).toMatchObject({ registered: false, detail: NOT_REACHED });
+      expect(tookMs).toBeLessThanOrEqual(5_100);
+      expect(member.dialled).toEqual([OWNER_NODE]);
+    });
+
+    it('does not start to connect to the owner with less than three seconds left, and does so on the next try', async () => {
+      // The peers' three answers use up more than two of the five seconds.
+      const member = await memberNode({ connected: CORES, holders: [OWNER_NODE], answerMs: 800, registry: [ownerEntry(OWNER_NODE)] });
+
+      const first = await afterWaiting(member, 20_000);
+      expect(first.outcome).toMatchObject({ registered: false, detail: NOT_TRIED });
+      expect(first.tookMs).toBeLessThan(3_000);
+      expect(member.dialled).toEqual([]);
+
+      await timed(pause(SUB_GRAPH_RESOLUTION_FAILURE_COOLDOWN_MS));
+      expect((await resolution(member, REPORTS)).outcome).toEqual({ registered: true });
+      expect(member.dialled).toEqual([OWNER_NODE]);
+    });
+
+    it('says so when nobody but the owner was there and too little time is left for it', async () => {
+      const member = await memberNode({ connected: [], registry: [ownerEntry(OWNER_NODE)] });
+
+      const { outcome } = await timed(resolveUnregisteredSubGraphFromPeers(member.agent, GRAPH, REPORTS, { timeoutMs: 2_900 }));
+      expect(outcome).toMatchObject({
+        detail: 'no peer of the context graph could be asked: there was no time left to connect to the node of the graph\'s owner',
+      });
+      expect(member.dialled).toEqual([]);
+    });
+
+    it('still gets five seconds when slow work before it used up the time', async () => {
+      const member = await memberNode({ connected: CORES, holders: [OWNER_NODE], answerMs: ANSWER_MS, registry: [ownerEntry(OWNER_NODE)] });
+
+      expect((await afterWaiting(member, 40_000)).outcome).toEqual({ registered: true });
+    });
+
+    it('does not wait longer for the lookup of another write that has more time', async () => {
+      const member = await memberNode({ connected: CORES, offline: [OWNER_NODE], answerMs: ANSWER_MS, registry: [ownerEntry(OWNER_NODE)] });
+      const late = afterWaiting(member, 20_000);
+      await timed(pause(19_900));
+      const longer = resolution(member, REPORTS);
+
+      const { outcome, tookMs } = await late;
+      expect(outcome).toMatchObject({ registered: false, detail: 'no peer of the context graph could be asked: out of time' });
+      expect(tookMs).toBeLessThanOrEqual(5_400);
+      expect((await longer).tookMs).toBeGreaterThanOrEqual(SUB_GRAPH_RESOLUTION_OWNER_TIMEOUT_MS);
+    });
   });
 
   it.each([
