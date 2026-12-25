@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { assertSafeIri } from '@origintrail-official/dkg-core';
+import { assertSafeIri, canonicalizeObjectTermForHash } from '@origintrail-official/dkg-core';
 import { readCurrentAssertionVersion, mergeSameVersionGraphKnowledgeAssetMetadataV1, overlayLocallyTrustedKnowledgeAssetControls } from '@origintrail-official/dkg-publisher';
 import type { AtomicAssetReplacement, Quad, QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
 import type { VerifiedGraphScopedAsset } from './graph-scoped-materialization.js';
@@ -48,29 +48,35 @@ async function readCurrentMetadata(store: TripleStore, metaGraph: string, ual: s
   return result.bindings.map(row => ({ graph: metaGraph, subject: ual, predicate: row.predicate!, object: row.object! }));
 }
 
-const termRow = (subject: string, predicate: string, object: string): string => `${subject}\0${predicate}\0${object}`;
+/**
+ * A graph's rows in the canonical term form that the protocol hashes into a Merkle leaf.
+ * Every store may return a literal in its own form of the same value, such as an
+ * `xsd:dateTime` with or without `.000`.
+ */
+const canonicalRows = (rows: ReadonlyArray<Omit<Quad, 'graph'>>): Set<string> => new Set(
+  rows.map(({ subject, predicate, object }) => `${subject}\0${predicate}\0${canonicalizeObjectTermForHash(object)}`),
+);
+
+const sameRows = (one: ReadonlySet<string>, other: ReadonlySet<string>): boolean => (
+  one.size === other.size && [...one].every(row => other.has(row))
+);
 
 /**
  * Whether committing `replacement` would leave the store as it is: the subject's
  * metadata rows are exactly the replacement's, and its assertion graph holds
- * exactly the replacement's rows. Terms are compared as the store returns them,
- * so a blank node or a differently written literal answers no, as does a read
- * the store refuses; the caller then writes, as it always did.
+ * exactly the replacement's rows. A blank node answers no, as does a read the
+ * store refuses; the caller then writes, as it always did.
  */
 async function storeHoldsReplacement(
   store: TripleStore, replacement: AtomicAssetReplacement, currentMetadata: readonly Quad[], options: QueryOptions,
 ): Promise<boolean> {
-  const expectedMetadata = new Set(replacement.metadataQuads.map(quad => termRow(quad.subject, quad.predicate, quad.object)));
-  const storedMetadata = new Set(currentMetadata.map(quad => termRow(quad.subject, quad.predicate, quad.object)));
-  if (expectedMetadata.size !== storedMetadata.size || [...storedMetadata].some(entry => !expectedMetadata.has(entry))) {
-    return false;
-  }
-  const expectedData = new Set(replacement.graphQuads.map(quad => termRow(quad.subject, quad.predicate, quad.object)));
+  if (!sameRows(canonicalRows(currentMetadata), canonicalRows(replacement.metadataQuads))) return false;
+  const expectedRows = replacement.graphQuads.length;
   let stored: Awaited<ReturnType<TripleStore['query']>>;
   try {
     // One row more than expected tells an extra stored row from an exact copy.
     stored = await store.query(
-      `SELECT ?s ?p ?o WHERE { GRAPH <${assertSafeIri(replacement.graphUri)}> { ?s ?p ?o } } LIMIT ${expectedData.size + 1}`,
+      `SELECT ?s ?p ?o WHERE { GRAPH <${assertSafeIri(replacement.graphUri)}> { ?s ?p ?o } } LIMIT ${expectedRows + 1}`,
       { ...options, source: `${options.source ?? 'agent.durableSync.graphScopedMaterialization'}.heldCopy` },
     );
   } catch (error) {
@@ -78,7 +84,7 @@ async function storeHoldsReplacement(
     if (error instanceof Error && error.name === 'AbortError') throw error;
     return false;
   }
-  if (stored.type !== 'bindings' || stored.bindings.length !== expectedData.size) return false;
-  return stored.bindings.every(({ s, p, o }) => s !== undefined && p !== undefined && o !== undefined
-    && expectedData.has(termRow(s, p, o)));
+  if (stored.type !== 'bindings' || stored.bindings.length > expectedRows) return false;
+  const storedRows = stored.bindings.map(({ s, p, o }) => ({ subject: s ?? '', predicate: p ?? '', object: o ?? '' }));
+  return sameRows(canonicalRows(storedRows), canonicalRows(replacement.graphQuads));
 }

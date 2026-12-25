@@ -11,7 +11,8 @@ import { createDurableSyncAccumulator } from '../src/sync/durable-progress.js';
 afterEach(() => vi.restoreAllMocks());
 
 const DKG = 'http://dkg.io/ontology/';
-const XSD_DATE_TIME = 'http://www.w3.org/2001/XMLSchema#dateTime';
+const XSD = 'http://www.w3.org/2001/XMLSchema#';
+const XSD_DATE_TIME = `${XSD}dateTime`;
 const contextGraphId = 'held-copy-recovery';
 const metaGraph = `did:dkg:context-graph:${contextGraphId}/_meta`;
 const assertionGraph = `did:dkg:context-graph:${contextGraphId}/_verifiable_memory/0x1111111111111111111111111111111111111111/1`;
@@ -82,6 +83,70 @@ describe('recovering a graph-scoped copy this node already holds', () => {
 
     expect(writes).not.toHaveBeenCalled();
     expect(await rows(store, metaGraph, ual)).toContain(`${DKG}publishedAt "2026-11-19T08:00:00Z"^^<${XSD_DATE_TIME}>`);
+  });
+
+  /** The asset with one more value, and with its number of public triples in a form of the peer's. */
+  const withValue = (object: string): VerifiedGraphScopedAsset => {
+    const base = asset();
+    return {
+      ...base,
+      dataQuads: [...base.dataQuads, { ...base.dataQuads[0]!, predicate: 'http://example.com/typed', object }],
+      metadataQuads: [...base.metadataQuads,
+        { subject: ual, predicate: `${DKG}publicTripleCount`, object: `"04"^^<${XSD}nonNegativeInteger>`, graph: metaGraph }],
+    };
+  };
+
+  it.each([
+    `"2026-11-19T08:00:00.000Z"^^<${XSD_DATE_TIME}>`, `"1.50"^^<${XSD}decimal>`, `"007"^^<${XSD}integer>`,
+    `"1.0E0"^^<${XSD}double>`, '"tab\there"',
+  ])('knows a copy again whose value this store writes differently: %s', async (value) => {
+    const store = new OxigraphStore();
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: withValue(value) })).resolves.toBe('applied');
+    expect(await rows(store, assertionGraph)).not.toContain(`http://example.com/entity/0 http://example.com/typed ${value}`);
+    const writes = vi.spyOn(store, 'replaceGraphAndSubject');
+
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: withValue(value), keepHeldCopy: true }))
+      .resolves.toBe('unchanged');
+
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it('knows a copy again when the store returns another form than the peer sent', async () => {
+    const { store, writes } = await heldCopy();
+    const time = (seconds: string) => `"2026-11-19T08:00:${seconds}Z"^^<${XSD_DATE_TIME}>`;
+    await store.insert([{ ...dataQuads(1)[0]!, predicate: 'http://example.com/typed', object: time('00') }]);
+    const query = store.query.bind(store);
+    vi.spyOn(store, 'query').mockImplementation(async (sparql: string, options?: QueryOptions) => {
+      const result = await query(sparql, options);
+      if (result.type !== 'bindings' || !options?.source?.endsWith('.heldCopy')) return result;
+      return { ...result, bindings: result.bindings.map(row => ({ ...row, o: row.o === time('00') ? time('00.000') : row.o! })) };
+    });
+    const replay = (object: string) => materializeVerifiedGraphScopedAsset({
+      store, asset: { ...asset(), dataQuads: withValue(object).dataQuads }, keepHeldCopy: true,
+    });
+
+    await expect(replay(time('00'))).resolves.toBe('unchanged');
+    expect(writes).not.toHaveBeenCalled();
+
+    // Another value in that place is another copy.
+    await expect(replay(time('01'))).resolves.toBe('applied');
+    expect(writes).toHaveBeenCalledOnce();
+  });
+
+  it('replaces a copy with more rows than expected, although two of the rows read are one value', async () => {
+    const { store, writes } = await heldCopy();
+    const query = store.query.bind(store);
+    vi.spyOn(store, 'query').mockImplementation(async (sparql: string, options?: QueryOptions) => {
+      const result = await query(sparql, options);
+      if (result.type !== 'bindings' || !options?.source?.endsWith('.heldCopy')) return result;
+      // This store keeps both forms. The read stops here and hides a further row.
+      return { ...result, bindings: [...result.bindings, { ...result.bindings[0]!, o: `${result.bindings[0]!.o}^^<${XSD}string>` }] };
+    });
+
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: asset(), keepHeldCopy: true }))
+      .resolves.toBe('applied');
+
+    expect(writes).toHaveBeenCalledOnce();
   });
 
   it('replaces a held copy that has an extra row', async () => {
@@ -211,13 +276,13 @@ describe('counting an unchanged recovery write', () => {
     });
   });
 
-  it('keeps held copies in recovery and gives them the twin housekeeping a written copy gets', async () => {
-    const recovered = asset();
+  /** The recovery's store step for one asset, over `store`. */
+  function storeStep(recovered: VerifiedGraphScopedAsset, store: unknown = {}) {
     const reconcile = vi.fn(async () => {});
     const timings: string[] = [];
     const subscription = { onChainId: '1' };
     const ports = {
-      store: () => ({}),
+      store: () => store,
       isClosed: () => false,
       subscription: () => subscription,
       bindingGeneration: () => 0,
@@ -231,15 +296,23 @@ describe('counting an unchanged recovery write', () => {
       coalescing: 'owner-only', admitVerifiedPage() {}, isRegisteredPublic: () => true,
       authenticate: async () => ({ asset: recovered, onChainContextGraphId: '1' }),
     } as unknown as DurableRecoveryAuthority;
-    const materialize = vi.spyOn(materialization, 'materializeVerifiedGraphScopedAsset')
-      .mockImplementation(async () => 'unchanged');
-    syncProgressUsage.reset();
     const scope = new RecoveryMaterializationOwner(ports).forOperation({
       ctx: createOperationContext('sync'), contextGraphId, authority,
     });
+    return {
+      reconcile, timings,
+      run: () => scope.storeGraphScopedAsset({ asset: recovered, authenticationDeadline: Date.now() + 2_000 }),
+    };
+  }
 
-    await expect(scope.storeGraphScopedAsset({ asset: recovered, authenticationDeadline: Date.now() + 2_000 }))
-      .resolves.toBe('unchanged');
+  it('keeps held copies in recovery and gives them the twin housekeeping a written copy gets', async () => {
+    const recovered = asset();
+    const { reconcile, timings, run } = storeStep(recovered);
+    const materialize = vi.spyOn(materialization, 'materializeVerifiedGraphScopedAsset')
+      .mockImplementation(async () => 'unchanged');
+    syncProgressUsage.reset();
+
+    await expect(run()).resolves.toBe('unchanged');
 
     expect(materialize.mock.calls[0]![0]).toMatchObject({ keepHeldCopy: true });
     expect(reconcile).toHaveBeenCalledWith(recovered, expect.anything());
@@ -249,8 +322,20 @@ describe('counting an unchanged recovery write', () => {
     expect(syncProgressUsage.take()).toMatchObject({ assetsStored: 0, storedGraphs: 0 });
     for (const outcome of ['stale', 'quarantined', 'applied'] as const) {
       materialize.mockImplementation(async () => outcome);
-      await scope.storeGraphScopedAsset({ asset: recovered, authenticationDeadline: Date.now() + 2_000 });
+      await run();
       expect(syncProgressUsage.take().assetsStored).toBe(outcome === 'applied' ? 1 : 0);
     }
+  });
+
+  it('counts an asset once when recovery reads it again and the store writes one of its values differently', async () => {
+    const base = asset();
+    const { run } = storeStep({ ...base, dataQuads: [...base.dataQuads, { ...base.dataQuads[0]!,
+      predicate: 'http://example.com/at', object: `"2026-11-19T08:00:00.000Z"^^<${XSD_DATE_TIME}>` }] }, new OxigraphStore());
+    syncProgressUsage.reset();
+
+    await expect(run()).resolves.toBe('applied');
+    await expect(run()).resolves.toBe('unchanged');
+
+    expect(syncProgressUsage.take()).toMatchObject({ assetsStored: 1, storedGraphs: 1 });
   });
 });
