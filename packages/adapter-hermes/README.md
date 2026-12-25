@@ -169,9 +169,12 @@ The `auth.token` of a node home is used for a daemon on this computer
 (`localhost`, `127.x.x.x`, `[::1]`, `0.0.0.0`, `[::]`, or an IP address that this
 computer has; host names are not looked up), or at the `apiHost` and port that
 the home's `config.json` names. For a daemon at any other address, set
-`DKG_AUTH_TOKEN` to that node's token. Or run `dkg hermes setup` first and then
-set `dkg_home` next to `daemon_url` in `$HERMES_HOME/dkg.json`: setup rewrites
-that file and leaves out a `dkg_home` you set for another address.
+`DKG_AUTH_TOKEN` to that node's token. Or save that token as `auth.token` in a
+folder of its own, run `dkg hermes setup`, and then set `dkg_home` to the folder,
+next to `daemon_url` in `$HERMES_HOME/dkg.json`. Setup rewrites that file and
+leaves out a `dkg_home` you set for another address. A folder with a
+`config.json` or `config.yaml` counts as a node's home, so its token goes only
+where that home allows.
 
 ## Hermes Memory Provider
 

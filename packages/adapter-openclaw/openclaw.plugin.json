@@ -15,7 +15,7 @@
       },
       "dkgHome": {
         "type": "string",
-        "description": "DKG home whose auth.token the adapter sends to daemonUrl. Needed for a node on another computer; set it next to daemonUrl."
+        "description": "DKG home whose auth.token the adapter sends to daemonUrl. For a node on another computer, set it next to daemonUrl, to a folder that holds only that node's auth.token."
       },
       "stateDir": {
         "type": "string",
