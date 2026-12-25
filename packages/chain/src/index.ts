@@ -430,6 +430,7 @@ export type { ChainEventLogStore } from './chain-index/chain-event-log.js';
 export type {
   ChainEventLogBinding,
   ChainEventLogBindingSource,
+  ChainEventLogEventScanFreshness,
   ChainEventLogEventScanIdentity,
   ChainEventLogEventScanLease,
   ChainEventLogIndexedEventType,

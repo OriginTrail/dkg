@@ -696,6 +696,65 @@ describe('createEvmChainIndexRuntime', () => {
       .resolves.toBeUndefined();
   });
 
+  it('lends a lane that asks for a recent log only the horizon of a recent head', async () => {
+    const h = harness();
+    await h.runtime.tick.runOnce(new AbortController().signal);
+    const lend = (freshness?: { maxHeadAgeMs: number }) => (
+      h.runtime.binding.readEventScanLease!(CONTEXT_GRAPH_CREATED_SCAN_IDENTITY, freshness)
+    );
+
+    h.advanceMs(15_000);
+    const lease = await lend({ maxHeadAgeMs: 15_000 });
+    expect(lease).toMatchObject({ throughBlockNumber: 1_000 });
+
+    h.advanceMs(1);
+    await expect(lend({ maxHeadAgeMs: 15_000 })).resolves.toBeUndefined();
+    // Only the grant asks: a scan under way finishes under the lease it has,
+    // and a lane that did not ask keeps the bound it always had.
+    await expect(lease!.holds()).resolves.toBe(true);
+    await expect(lend()).resolves.toMatchObject({ throughBlockNumber: 1_000 });
+
+    // It can narrow that bound, never widen it.
+    h.advanceMs(3_000);
+    await expect(lend({ maxHeadAgeMs: 60_000 })).resolves.toBeUndefined();
+  });
+
+  it('refuses a lane that asks for a recent log while coverage climbs to the head', async () => {
+    const h = harness();
+    await h.runtime.tick.runOnce(new AbortController().signal);
+    const state = (await h.store.load(RUNTIME_SCOPE))!;
+    h.store.seed(RUNTIME_SCOPE, {
+      ...state,
+      coverage: state.coverage.map((entry) => ({ ...entry, coveredThroughBlock: 999 })),
+    });
+
+    await expect(h.runtime.binding.readEventScanLease!(
+      CONTEXT_GRAPH_CREATED_SCAN_IDENTITY,
+      { maxHeadAgeMs: 15_000 },
+    )).resolves.toBeUndefined();
+    await expect(h.runtime.binding.readEventScanLease!(CONTEXT_GRAPH_CREATED_SCAN_IDENTITY))
+      .resolves.toMatchObject({ throughBlockNumber: 999, blocksBehindHead: 1 });
+  });
+
+  it('lends a range with the first block it holds, and takes it back when that block moves up', async () => {
+    const h = harness();
+    await h.runtime.tick.runOnce(new AbortController().signal);
+    const state = (await h.store.load(RUNTIME_SCOPE))!;
+    const startCoverageAt = (coveredFromBlock: number) => h.store.seed(RUNTIME_SCOPE, {
+      ...state,
+      coverage: state.coverage.map((entry) => ({ ...entry, coveredFromBlock })),
+    });
+
+    startCoverageAt(900);
+    const lease = await h.runtime.binding.readEventScanLease!(CONTEXT_GRAPH_KA_SCAN_IDENTITY);
+    expect(lease).toMatchObject({ coveredFromBlock: 900, throughBlockNumber: 1_000 });
+    await expect(lease!.holds()).resolves.toBe(true);
+    startCoverageAt(899);
+    await expect(lease!.holds()).resolves.toBe(true);
+    startCoverageAt(901);
+    await expect(lease!.holds()).resolves.toBe(false);
+  });
+
   it('refuses a Hub window before the first pass has committed anything', async () => {
     const h = harness();
     await expect(h.runtime.binding.readHubRotationWindow!(undefined, 50))
