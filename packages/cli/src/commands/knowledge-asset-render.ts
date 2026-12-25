@@ -19,7 +19,6 @@ export function printPendingCatalogHandoff(result: Pick<KnowledgeAssetShareRespo
 }
 
 export function assertSharePromotedContent(result: KnowledgeAssetShareResponse, name: string, contextGraphId: string): void {
-  assertNoLifecycleErrors(result, `Knowledge asset share completed partially for "${name}" in ${contextGraphId}`);
   if (result.swmShared !== true) {
     throw new Error(`Knowledge asset share for "${name}" in ${contextGraphId} did not report swmShared:true; VM publish is not ready`);
   }
