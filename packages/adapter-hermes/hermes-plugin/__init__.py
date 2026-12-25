@@ -1806,8 +1806,12 @@ class DKGMemoryProvider(MemoryProvider):
 
     def _handle_status(self, args: Dict[str, Any]) -> str:
         if self._offline:
+            note = {}
+            if self._client and self._client.health_check():
+                note["next_step"] = "The node answers now, but this session started without it. Restart Hermes to connect."
             return json.dumps({
                 "status": "offline",
+                **note,
                 "daemon_url": self._config.get("daemon_url"),
                 "cached_memory_entries": len(self._cache.get("memory", [])),
                 "cached_user_entries": len(self._cache.get("user", [])),
@@ -1816,8 +1820,18 @@ class DKGMemoryProvider(MemoryProvider):
 
         status = self._client.status()
         cg_list = self._client.list_context_graphs()
+        # Not kept in `_offline`: the other tools would then stop asking the node.
+        state = "connected"
+        note = {}
+        if _client_result_failed(status):
+            state = "refused" if status.get("status") else "offline"
+        elif not (isinstance(status, dict) and (status.get("peerId") or status.get("ok"))):
+            # The same test as `health_check`: something answered, but not as a node does.
+            state = "unexpected"
+            note["next_step"] = "The answer is not a DKG node's status. Check that daemon_url points to the node."
         return json.dumps({
-            "status": "connected",
+            "status": state,
+            **note,
             "daemon_url": self._config.get("daemon_url"),
             "node": status,
             "context_graphs": cg_list,
