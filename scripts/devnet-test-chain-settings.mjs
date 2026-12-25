@@ -38,9 +38,9 @@
 // node asks the chain and how often.
 //
 // The extra nodes are removed at the end, also after a failure and on SIGINT or
-// SIGTERM, the base fee is put back, and blocks come by themselves again; their
-// logs stay in $DEVNET_DIR/probe-logs/chain-settings. One graph stays, which
-// node 6 follows.
+// SIGTERM, the base fee is put back, and blocks come by themselves again, which
+// they also do when the script is killed; the nodes' logs stay in
+// $DEVNET_DIR/probe-logs/chain-settings. One graph stays, which node 6 follows.
 //
 // Exit code: 0 when every check passed, else 1.
 // Env: DEVNET_DIR, API_PORT_BASE, LIBP2P_PORT_BASE, HARDHAT_PORT,
@@ -52,6 +52,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { EVERYTHING, holdToPolicy } from './lib/devnet-approval-policy.mjs';
 import { bare, checkRun, devnetFromEnv, everyStep, REPO_ROOT, until } from './lib/devnet-check-run.mjs';
+import { devnetMining } from './lib/devnet-mining.mjs';
 import { minedTransaction, publishOne, shareOne } from './lib/devnet-publish-one.mjs';
 import { startShortLogRpc } from './lib/devnet-short-log-rpc.mjs';
 import { brief, sleep } from './lib/member-sharing/devnet.mjs';
@@ -125,24 +126,8 @@ async function lowerBaseFee() {
 
 // ───────────────────────── making blocks ─────────────────────────
 
-/** How this chain makes its blocks: at each transaction, and on a clock (devnet.sh's setting and its default). */
-const USUAL_MINING = [
-  ['evm_setAutomine', [await provider.send('hardhat_getAutomine', [])]],
-  ['evm_setIntervalMining', [Number(process.env.HARDHAT_BLOCK_INTERVAL_MS || 1000)]],
-];
-let miningStopped = false;
-/** From here on only `evm_mine` makes a block, with everything that waits for one, whoever sent it. */
-async function stopMining() {
-  miningStopped = true;
-  await provider.send('evm_setIntervalMining', [0]);
-  await provider.send('evm_setAutomine', [false]);
-}
-async function startMining() {
-  if (!miningStopped) return;
-  for (const [method, params] of USUAL_MINING) await provider.send(method, params);
-  await provider.send('evm_mine', []);
-  miningStopped = false;
-}
+/** Every pause here is over after less than a minute; the limit is for a run that is cut off. */
+const mining = devnetMining(rpcUrl, { limitSeconds: 90 });
 
 // ───────────────────────── the extra nodes ─────────────────────────
 
@@ -219,7 +204,7 @@ function removeNode({ num }) {
 }
 
 const cleanUp = () => everyStep([
-  startMining,
+  mining.start,
   lowerBaseFee,
   // First without blocking, so that the relays answer a node that is stopping.
   ...extra.map(({ num }) => async () => { if (isOurs(num)) await devnetSh(['stop-node', num]); }),
@@ -234,9 +219,9 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
     halt.abort();
     // Synchronous, so that nothing goes on meanwhile. Nothing holds the base fee up any more after this.
     if (holding) holding.on = false;
-    for (const [method, params] of [['hardhat_setNextBlockBaseFeePerGas', [ethers.toQuantity(usualBaseFee)]], ...(miningStopped ? USUAL_MINING : [])]) {
-      spawnSync('curl', ['-s', '-m', '10', '-H', 'content-type: application/json', '-d', JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), rpcUrl]);
-    }
+    spawnSync('curl', ['-s', '-m', '10', '-H', 'content-type: application/json', '-d',
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'hardhat_setNextBlockBaseFeePerGas', params: [ethers.toQuantity(usualBaseFee)] }), rpcUrl]);
+    mining.startNow();
     for (const node of extra) {
       try { removeNode(node); console.log(`  node ${node.num} is removed`); } catch (error) { console.log(`  not done: ${error.message}`); }
     }
@@ -296,37 +281,52 @@ async function publish(node, contextGraphId = GRAPH) {
  * the answer comes exactly with the confirmations of the setting: with one block
  * too few it has to stay out, and with that block it has to come. Blocks are
  * made by hand meanwhile, so neither the speed of the node nor of this script
- * changes the result. Gives what `send` gives.
+ * changes the result. Gives what `send` gives, or `late` when the blocks were
+ * already too many as the mining stopped, which shows nothing about the node.
  */
-async function answeredExactly(node, send) {
+async function oneAnswer(node, send) {
   const since = sentBy(node);
-  let answer;
+  let answer, late;
   const answered = send().then(value => { answer = { value }; }, error => { answer = { error }; });
   const early = () => (answer.error ? `it ended with: ${answer.error.message}` : 'the answer was there');
   try {
     const { receipt } = await until(async () => {
-      if (answer) throw new Error(`before its transaction was seen in a block, ${early()}`);
+      const ended = answer !== undefined;
       const sent = await Promise.all(node.relay.stats().sent.slice(since).map(hash => provider.getTransactionReceipt(hash)));
       const mined = sent.find(found => found && same(found.to, lifecycle.target));
+      if (ended && !mined) throw new Error(`without a transaction to the contract in a block, ${early()}`);
       return { ok: mined !== undefined, receipt: mined, why: `node ${node.num} has no transaction to the contract in a block` };
     }, 180, 100);
-    await stopMining();
+    const seen = Date.now();
+    await mining.stop();
     // The block of the transaction is the first confirmation.
     const enough = receipt.blockNumber + CONFIRMATIONS - 1;
     let head = await provider.getBlockNumber();
-    if (head >= enough) throw new Error(`NOT RUN: ${head - receipt.blockNumber} blocks were on top already when the mining stopped`);
-    for (; head < enough - 1; head = await provider.getBlockNumber()) await provider.send('evm_mine', []);
-    await sleep(8_000); // The node looks every 2 seconds.
-    if (answer) throw new Error(`with ${CONFIRMATIONS - 1} confirmations, ${early()}`);
-    if (await provider.getBlockNumber() !== enough - 1) throw new Error('NOT RUN: blocks were still made although the mining was stopped');
-    await provider.send('evm_mine', []);
-    await until(() => ({ ok: answer !== undefined, why: `no answer with ${CONFIRMATIONS} confirmations` }), 30, 250);
+    if (head >= enough) {
+      late = `this script stopped the mining too slowly: ${head - receipt.blockNumber} blocks were on top of the transaction by then, and at most ${CONFIRMATIONS - 2} may be (${Date.now() - seen} ms went by after the transaction was seen in its block)`;
+    } else {
+      for (; head < enough - 1; head = await provider.getBlockNumber()) await provider.send('evm_mine', []);
+      await sleep(8_000); // The node looks every 2 seconds.
+      if (answer) throw new Error(`with ${CONFIRMATIONS - 1} confirmations, ${early()}`);
+      if (await provider.getBlockNumber() !== enough - 1) throw new Error('NOT RUN: blocks were still made although the mining was stopped');
+      await provider.send('evm_mine', []);
+      await until(() => ({ ok: answer !== undefined, why: `no answer with ${CONFIRMATIONS} confirmations` }), 30, 250);
+    }
   } finally {
-    await startMining();
+    await mining.start();
     await answered;
   }
   if (answer.error) throw answer.error;
-  return answer.value;
+  return { value: answer.value, late };
+}
+/** The same, with one more attempt when the first came too late. `send` has to send something new each time. */
+async function answeredExactly(node, send) {
+  const first = await oneAnswer(node, send);
+  if (!first.late) return first.value;
+  console.log(`  once more, because ${first.late}`);
+  const second = await oneAnswer(node, send);
+  if (second.late) throw new Error(`NOT RUN: twice ${second.late}`);
+  return second.value;
 }
 const publishNoted = async node => { const done = await publish(node); node.publishes.push(done); return done; };
 
@@ -522,15 +522,20 @@ async function allAtOnce(set) {
     return `attempt ${attempts}`;
   });
   await check(`its update is answered with exactly ${CONFIRMATIONS} confirmations, stays within the cap, and is read on node ${READER}`, async () => {
-    const since = sentBy(set), quads = content(asset.name, 'second');
-    const precomputedUpdateAttestation = await sealOf(asset, quads);
-    const answer = await answeredExactly(set, () => devnet.api(set.num, 'POST', '/api/update',
-      { kaId: asset.kaId, contextGraphId: id, quads, precomputedUpdateAttestation }, { timeoutMs: 180_000 }));
-    if (answer.status !== 200 || answer.json?.status !== 'confirmed') throw new Error(brief(answer));
+    const since = sentBy(set), values = ['second', 'third'];
+    let value;
+    const answer = await answeredExactly(set, async () => {
+      value = values.shift();
+      const quads = content(asset.name, value), precomputedUpdateAttestation = await sealOf(asset, quads);
+      const updated = await devnet.api(set.num, 'POST', '/api/update',
+        { kaId: asset.kaId, contextGraphId: id, quads, precomputedUpdateAttestation }, { timeoutMs: 180_000 });
+      if (updated.status !== 200 || updated.json?.status !== 'confirmed') throw new Error(brief(updated));
+      return updated;
+    });
     const transactions = await transactionsOf(set, since), { receipt } = transactions.find(({ tx }) => tx.hash === answer.json.txHash) ?? {};
     if (receipt?.status !== 1) throw new Error(`the chain has no successful transaction ${answer.json.txHash} of this node`);
     if (transactions.some(transaction => offered(transaction) > FEE_CAP)) throw new Error('it offered more than the cap');
-    await holds(READER, asset, 'second');
+    await holds(READER, asset, value);
   });
 }
 
@@ -670,10 +675,9 @@ try {
   if (started) {
     await part('Wallets, allowances, confirmations and fees', () => wallets(set, plain));
     await part('The base fee goes above the cap', async () => { published = await feeAboveCap(set, plain); });
-    await Promise.all([
-      part('Everything set at once: a graph from its creation to an update', () => allAtOnce(set)),
-      part('An allowance without a limit', () => unlimited(plain)),
-    ]);
+    // One after the other: the first part stops the blocks for some seconds, for everybody.
+    await part('Everything set at once: a graph from its creation to an update', () => allAtOnce(set));
+    await part('An allowance without a limit', () => unlimited(plain));
     await part('Finished jobs of the queues are removed after their time', () => {
       if (!published) throw new Error('NOT RUN: no queued publish was finished before');
       return removal(set, published);

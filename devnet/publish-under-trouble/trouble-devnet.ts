@@ -16,6 +16,7 @@ import {
   DEVNET_DIR, REPO_ROOT, RPC, fundTrac, lexical, queryNode, readNodeConfig, setEth, sleep, subscribeToGraph,
   type DevnetNode, type DevnetState,
 } from '../_bootstrap/harness';
+import { devnetMining } from '../../scripts/lib/devnet-mining.mjs';
 import * as lifecycle from '../_bootstrap/node-lifecycle';
 
 const run = promisify(execFile);
@@ -232,8 +233,8 @@ export class Chain {
   private readonly calls = new ethers.Interface(abiOf('KnowledgeAssetsLifecycle'));
   private readonly assets: ethers.Contract;
   private readonly graphs: ethers.Contract;
-  private automine = true;
-  paused = false;
+  /** A test ends after 10 minutes (vitest.config.ts), so no pause is longer. */
+  private readonly mining = devnetMining(RPC, { limitSeconds: 600 });
 
   private constructor(private readonly state: DevnetState, private readonly lifecycleAddress: string) {
     this.assets = new ethers.Contract(state.addrs.DKGKnowledgeAssets!, abiOf('DKGKnowledgeAssets'), state.provider);
@@ -243,9 +244,7 @@ export class Chain {
   static async open(state: DevnetState): Promise<Chain> {
     const id = Number(await state.provider.send('eth_chainId', []));
     if (id !== 31337) throw new Error(`the chain at ${RPC} has the id ${id}: this suite switches mining off and runs on a local devnet only`);
-    const chain = new Chain(state, await state.hub.getContractAddress('KnowledgeAssetsLifecycle'));
-    chain.automine = await chain.rpc('hardhat_getAutomine');
-    return chain;
+    return new Chain(state, await state.hub.getContractAddress('KnowledgeAssetsLifecycle'));
   }
 
   rpc = (method: string, params: unknown[] = []): Promise<any> => this.state.provider.send(method, params);
@@ -300,23 +299,18 @@ export class Chain {
     return (await this.graphs.queryFilter(this.graphs.filters.ContextGraphCreated!(null, null, ethers.id(graph.id)), 0)).length;
   }
 
-  /** No blocks for the whole devnet until `resume`: every transaction stays open. */
+  get paused(): boolean { return this.mining.stopped; }
+
+  /** No blocks for the whole devnet until `resume`, or until this run is cut off: every transaction stays open. */
   async pause(): Promise<void> {
-    this.paused = true;
-    await this.rpc('evm_setIntervalMining', [0]);
-    await this.rpc('evm_setAutomine', [false]);
+    await this.mining.stop();
     await sleep(300);
     const before = await this.block();
     await sleep(1_500);
     if (await this.block() !== before) throw new Error('blocks are still made although mining is off');
   }
 
-  async resume(): Promise<void> {
-    await this.rpc('evm_setAutomine', [this.automine]);
-    await this.rpc('evm_setIntervalMining', [Number(process.env.HARDHAT_BLOCK_INTERVAL_MS || 1000)]); // devnet.sh's default
-    await this.rpc('evm_mine');
-    this.paused = false;
-  }
+  resume = (): Promise<void> => this.mining.start();
 
   /**
    * Sets what the publish contract may take from these wallets, without their
