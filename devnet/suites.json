@@ -253,6 +253,8 @@
       "about": "Four Edges write into one graph and publish from it" },
     { "id": "moved-node", "script": "scripts/devnet-test-moved-node.mjs", "minutes": 6,
       "about": "A Core and an Edge get another port while the others keep running: they are found again, confirm and receive as before, and go back. Stops and restarts nodes 3, 4 and 5" },
+    { "id": "read-graphs", "script": "scripts/devnet-test-read-graphs.mjs", "minutes": 12,
+      "about": "Read graphs on every kind of store, from build to serve and off again: merged answers have exactly the right rows, follow every write, and survive restarts and kills, and the full check finds a damaged read graph. Restarts nodes 2, 4, 5 and 6, and kills 2, 4 and 6" },
     { "id": "rfc64-m0-public-baseline", "pnpm": "test:m0:rfc64-public-baseline", "network": "none", "minutes": 15,
       "about": "RFC-64 recovery harness: public graphs, from a stopped node to a cold start" },
     { "id": "rfc64-gate2-multi-asset-completeness", "pnpm": "test:gate2:rfc64-multi-asset-harness", "network": "none", "minutes": 10,
