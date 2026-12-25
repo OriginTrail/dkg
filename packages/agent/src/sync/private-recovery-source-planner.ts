@@ -96,6 +96,14 @@ export function formatPrivateRecoverySkip(
   }
 }
 
+/** What the answer of a catch-up says when the peer was not asked; nothing on the owner's own node. */
+export function privateRecoveryNotAsked(decision: PrivateRecoverySkipDecision): string | undefined {
+  if (decision.reason === 'local-curator') return undefined;
+  return decision.reason === 'curator-unresolved'
+    ? 'not asked: this node does not know the peer of the private graph\'s owner yet'
+    : 'not asked: this peer is not the private graph\'s owner';
+}
+
 function unreachableDecision(value: never): never {
   throw new TypeError(`Unexpected private recovery decision: ${JSON.stringify(value)}`);
 }

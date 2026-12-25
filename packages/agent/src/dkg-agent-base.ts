@@ -370,11 +370,10 @@ import type { ContextGraphReconcileResult } from './vm-reconcile-service.js';
 import { createCursorState, type CursorState } from './reconcile-cursor.js';
 import { VmRefreshQueue } from './vm-refresh.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
+// the approvals that still wait there, for listPendingJoinApprovalRetries(),
+// and exports the type of its entries. This local copy of that type is
+// not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
@@ -1332,8 +1331,8 @@ export class DKGAgentBase {
   protected readonly storageAckDeclineBuckets = new Map<number, Map<string, number>>();
   vmReconcileRotationNow(): number { return performance.now(); }
   protected readonly vmReconcileRotationPolicy = new VmRecoveryRotationPolicy({
-    closed: () => this.vmReconcileRotationClosed,
-    now: () => this.vmReconcileRotationNow(), peerId: () => this.node.peerId.toString(),
+    closed: () => this.vmReconcileRotationClosed, now: () => this.vmReconcileRotationNow(), peerId: () => this.node.peerId.toString(),
+    curatorPeerIds: (localCgId) => this.vmReconcileCuratorPeersByCg.get(localCgId) ?? [],
     maxEntries: DKGAgentBase.VM_RECONCILE_CACHE_MAX_ENTRIES, maxAdmissionCursors: DKGAgentBase.VM_RECONCILE_CG_STATE_MAX_ENTRIES,
     maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS, baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
   });
@@ -1402,9 +1401,8 @@ export class DKGAgentBase {
   // deleted. The substrate's SQLite-backed ProtocolOutbox + its
   // scheduled tick (`Messenger.processOutboxTick`) replace the in-memory
   // queue: persistence across restart, generic per-protocol coverage,
-  // identical backoff-ladder semantics. Operator-facing diagnostics
-  // (`listPendingJoinApprovalRetries`) are stubbed to [] until PR-12
-  // adds a per-protocol substrate-outbox view.
+  // identical backoff-ladder semantics. `listPendingJoinApprovalRetries`
+  // reads the approvals that still wait there.
   /**
    * Periodic tick driving `Messenger.processOutboxTick` for the
    * Universal Messenger substrate outbox (rc.9 PR-3+). The

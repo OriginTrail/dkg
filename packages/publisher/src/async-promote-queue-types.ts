@@ -4,6 +4,7 @@ import type { ShareReconciliationInput, ShareReconciliationResult } from './shar
 import type { ShareCompletionEvidence } from './share-completion-evidence.js';
 import type { PromoteNoEffectProof } from './promote-no-effect-rejection.js';
 import type { PromoteRecoveryBinding } from './promote-recovery-binding.js';
+import { storageShortageCode, withStorageShortage, type StorageShortageCode } from './storage-shortage.js';
 /**
  * Async Promote Queue — public types.
  *
@@ -134,6 +135,11 @@ export interface PromoteAttemptError {
    * `approved-member-metadata-pending`). Never free text.
    */
   authorityReason?: string;
+  /**
+   * The lack of room behind the failure, when there was one (`StorageShortageCode`). The message stays
+   * the fixed one of the diagnostic code, which older rows are recognized by.
+   */
+  causeCode?: StorageShortageCode;
   /** Producer certificate; only the fenced first failed attempt may retire its owner. */
   noEffectProof?: PromoteNoEffectProof;
 }
@@ -443,6 +449,6 @@ export class PromoteJobLeaseError extends Error {
 export class PromoteAdmissionUncertainError extends Error {
   override readonly name = 'PromoteAdmissionUncertainError';
   constructor(readonly jobId: string, cause: unknown) {
-    super('Durable share admission could not be confirmed', { cause });
+    super(withStorageShortage('Durable share admission could not be confirmed', storageShortageCode(cause)), { cause });
   }
 }

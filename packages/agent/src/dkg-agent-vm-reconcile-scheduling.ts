@@ -5,6 +5,7 @@
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { settleUnconfirmedPublishes } from './late-publish-record.js';
+import { repairSampledCatalog } from './sampled-catalog-repair.js';
 import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
 import { SYSTEM_CONTEXT_GRAPHS, createOperationContext } from '@origintrail-official/dkg-core';
 
@@ -106,6 +107,8 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
     sweep.scheduling.scheduleSweep(sweep.bound, sweep.unbound, sweep.isLifecycleCurrent);
     // #2976 — a publish of this node whose transaction outlived its wait.
     void this.workLifetime.track(settleUnconfirmedPublishes(this, sweep.lifecycleSignal));
+    // #4505 — a private graph's catalog that this Core's last proof lacked.
+    void this.workLifetime.track(repairSampledCatalog(this, sweep.lifecycleSignal));
   }
 
   /** Complete one finite selected rotation and its bounded discovery allowance. */

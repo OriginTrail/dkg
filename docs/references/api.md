@@ -37,6 +37,18 @@ The node UI asks for the node token once per browser tab. `auth.dashboardAutoSig
 
 Since 10.2.0, a request that changes state is refused with `403 ORIGIN_NOT_ALLOWED` when it comes from a web page whose origin the node doesn't allow. Add that exact origin to `corsOrigins` in `config.json`. With authentication off, the node answers only requests sent to a loopback address, such as `127.0.0.1`, and others get `403 HOST_NOT_LOOPBACK`. Keep authentication on for remote access.
 
+## Limits
+
+The node limits how much it takes on at once. Change the values in `config.json` and restart the node.
+
+| Setting | Default | Beyond it, a client gets |
+| --- | --- | --- |
+| `rateLimit.requestsPerMinute` | 120 a minute for each client address | `429` with `Retry-After: 60`. Requests to `/api/` from the node's own machine aren't counted. |
+| `maxInFlightRequests` | 64 requests at the same time, from all clients together | `503` with `Retry-After: 1` |
+| `maxConnections` | 256 open connections | No answer: the node closes the connection. |
+
+`rateLimit.exempt` lists the paths that are never counted. It takes the place of the default list, `/api/status` and `/.well-known/skill.md`. The environment variables `DKG_MAX_INFLIGHT` and `DKG_MAX_CONNECTIONS` win over the file.
+
 ## Marketplace status
 
 `GET /api/marketplace/status` takes any valid token and also answers while buying and selling are off. Without a chain connection or Marketplace contracts it answers `503 MarketplaceOff`. See [what each field means](../use-dkg/marketplace.md#check-the-status).

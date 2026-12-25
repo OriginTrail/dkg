@@ -1,4 +1,5 @@
 import {
+  DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE,
   daemonRetryRequest,
   type DaemonRequestRoute,
   type DaemonRetryRequest,
@@ -27,21 +28,29 @@ export class DkgDaemonHttpError extends Error {
   }
 }
 
+/** The answer for shared memory that a node is still loading, shortly after a start. */
+export function isNotReadyAnswer(status: number, body: unknown): boolean {
+  return status === 503 && (body as { code?: unknown } | null | undefined)?.code === DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE;
+}
+
 /**
  * Build a {@link DkgDaemonHttpError} from a non-2xx daemon response. Attempts to
  * parse `text` as JSON for the typed `body`; a non-JSON body leaves `body`
  * undefined (the raw text still appears in the message). The message format is
  * fixed -- do NOT change it without auditing the `responded ` substring checks.
+ * With `notReadyIsFinal`, shared memory that is not ready yet is not asked again.
  */
 export function daemonHttpError(
   message: string,
   res: Response,
   text: string,
   route: DaemonRequestRoute,
+  notReadyIsFinal = false,
 ): DkgDaemonHttpError {
   let body: unknown;
   if (text) {
     try { body = JSON.parse(text); } catch { body = undefined; }
   }
-  return new DkgDaemonHttpError(message, res.status, body, daemonRetryRequest(route, res, body));
+  const retry = notReadyIsFinal && isNotReadyAnswer(res.status, body) ? undefined : daemonRetryRequest(route, res, body);
+  return new DkgDaemonHttpError(message, res.status, body, retry);
 }

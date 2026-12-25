@@ -11,8 +11,9 @@ vi.mock('@origintrail-official/dkg-publisher', () => import('../../publisher/src
 import { ethers } from 'ethers';
 import { createRpcTimeoutError, type CanonicalFinalizationReceipt, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
 import { TypedEventBus } from '@origintrail-official/dkg-core';
+import { GRAPH_KNOWLEDGE_ASSET_LOCAL_CONTROL_PREDICATES } from '@origintrail-official/dkg-publisher';
 import { NamedKaRecoveryPendingLog } from '../../agent/src/named-ka-recovery-pending-log.js';
-import { GRAPH, NAME, offer, startSeller, wallet } from './_helpers/offer-seller.js';
+import { GRAPH, META, NAME, offer, startSeller, wallet } from './_helpers/offer-seller.js';
 
 const TX = `0x${'ab'.repeat(32)}`;
 
@@ -75,6 +76,25 @@ describe("a seller's first offer whose transaction is open", () => {
     expect(await seller.version()).toEqual(['3']);
     expect(seller.chain.updates).toBe(2);
     expect(send).toHaveBeenCalledOnce();
+    await seller.store.close();
+  });
+
+  it('is renewed with one update each time, also when its published copy came back from a peer', async () => {
+    const { seller, answer, mined } = await firstOfferTimedOut();
+    mined();
+    const ual = (await seller.agent.assertion.history(GRAPH, NAME)).reservedUal;
+    expect(await seller.agent.settleOpenPublish(ual)).toBe(true);
+    // Sync takes over no access rows from a peer.
+    for (const predicate of GRAPH_KNOWLEDGE_ASSET_LOCAL_CONTROL_PREDICATES) {
+      await seller.store.deleteByPattern({ graph: META, subject: ual, predicate });
+    }
+    answer({ status: 'not-found' });
+    for (const version of [2, 3]) {
+      await seller.publish(offer(version));
+      expect(await seller.published()).toEqual(seller.terms(offer(version)));
+      expect(await seller.version()).toEqual([String(version)]);
+    }
+    expect(seller.chain.updates).toBe(2);
     await seller.store.close();
   });
 

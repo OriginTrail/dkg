@@ -17,6 +17,7 @@ import {
   FINALIZED_VM_CHAIN_SCAN_MAX_ROWS_V1,
   FinalizedVmChainInventoryLimitErrorV1,
   createFinalizedVmChainScannerV1,
+  readFinalizedKnowledgeAssetOwnerInSnapshotV1,
   scanFinalizedVmChainInventoryInSnapshotV1,
 } from '../src/finalized-vm-chain-scanner.js';
 import {
@@ -401,6 +402,16 @@ describe('RFC-64 finalized VM chain scanner', () => {
       publisherAddress: PUBLISHER_A,
       finalizedBlockHash: BLOCK_HASH,
     });
+  });
+
+  it('reads who owns an asset at the block of the snapshot, and fails when the chain does not say', async () => {
+    const answers = async (read: StrictCurrentFinalizedEvmSnapshotSessionV1['read']) => readFinalizedKnowledgeAssetOwnerInSnapshotV1(
+      Object.freeze({ chainId: CHAIN_ID, blockNumber: BLOCK_NUMBER, blockHash: BLOCK_HASH, read }), KA_STORAGE, KA_A.toString(),
+    );
+
+    await expect(answers(scriptedRead([[addressResult(AUTHOR_B)]]))).resolves.toBe(AUTHOR_B);
+    await expect(answers(scriptedRead([['0x']]))).rejects.toThrow();
+    await expect(answers(async () => { throw new Error('no answer'); })).rejects.toThrow('no answer');
   });
 
   it('rejects a decodable non-canonical ABI result at the assertion decoder', async () => {

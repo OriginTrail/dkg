@@ -27,8 +27,11 @@
  *  - finding no usable peer starts no cooldown, and its re-check is bounded.
  *
  * Only wallet-scoped (`0x<wallet>/<slug>`) graphs whose on-chain access policy
- * is public can trigger a fetch: the phonebook feeds the curator tier only
- * through the owner wallet, and curated graphs are never resolved through it.
+ * is public trigger a fetch by subscribing or through VM recovery: the phonebook
+ * feeds the curator tier only through the owner wallet, and curated graphs are
+ * never resolved through it there. A caller that waits for named wallets
+ * (`ensureWallets`) may need them for a private graph too: a share's
+ * recipients, or the owner's peer to pull shared memory from.
  */
 
 import { getMetrics, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';

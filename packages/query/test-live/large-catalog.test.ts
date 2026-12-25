@@ -289,23 +289,28 @@ describe(`a small context graph beside a catalog that grows from 10,000 to 100,0
   const hold = { gate: null as Promise<void> | null, fullReads: 0, finished: 0 };
   let index: GraphSetIndexStore;
   let reader: DKGQueryEngine;
+  // The same small context graph beside a catalog that stays at 10,000 graphs.
+  let unchanged: DKGQueryEngine;
   let fixture: LargeCatalogFixture;
   let dispose: () => Promise<void> = async () => {};
 
   beforeAll(async () => {
     let store: TripleStore;
+    let other: TripleStore;
     if (engine === 'blazegraph') {
       const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: blazegraphNamespaceApiUrlFromSparqlEndpoint(endpoint!) });
-      const handles = await manager.acquireMany([`large-catalog-growth-${randomUUID()}`]);
-      const blazegraph = new BlazegraphStore(handles[0]!.sparqlUrl, { timeout: 120_000 });
-      store = blazegraph;
+      const handles = await manager.acquireMany(['growth', 'unchanged'].map(name => `large-catalog-${name}-${randomUUID()}`));
+      store = new BlazegraphStore(handles[0]!.sparqlUrl, { timeout: 120_000 });
+      other = new BlazegraphStore(handles[1]!.sparqlUrl, { timeout: 120_000 });
       dispose = async () => {
-        await blazegraph.close();
+        await store.close();
+        await other.close();
         await manager.disposeAll(handles, { reconcileAttempts: 3 });
       };
     } else {
       store = new OxigraphStore();
-      dispose = () => store.close();
+      other = new OxigraphStore();
+      dispose = async () => { await store.close(); await other.close(); };
     }
     const held = new Proxy(store, {
       get(target, property) {
@@ -330,6 +335,9 @@ describe(`a small context graph beside a catalog that grows from 10,000 to 100,0
     index = new GraphSetIndexStore(held, { revalidate: 'background', now: () => clock.now });
     reader = new DKGQueryEngine(index);
     fixture = await loadLargeCatalog(index, { unrelatedGraphs: 10_000 });
+    const small = new GraphSetIndexStore(other, { revalidate: 'background', now: () => clock.now });
+    await loadLargeCatalog(small, { unrelatedGraphs: 10_000 });
+    unchanged = new DKGQueryEngine(small);
   }, 600_000);
 
   afterAll(() => dispose(), 120_000);
@@ -338,25 +346,30 @@ describe(`a small context graph beside a catalog that grows from 10,000 to 100,0
     contextGraphId: SMALL_CONTEXT_GRAPH, view: vm.view, maxResponseBytes: REQUEST_LIMIT_BYTES,
     maxMaterializedBytes: REQUEST_LIMIT_BYTES, priority: 'background' as const, source: 'large-catalog-growth',
   });
-  const select = async () => (await reader.query(FIXTURE_QUERIES.SELECT, options())).bindings.map(row => row.s!).sort();
+  const select = async (from = reader) =>
+    (await from.query(FIXTURE_QUERIES.SELECT, options())).bindings.map(row => row.s!).sort();
 
-  async function p95(): Promise<number> {
-    for (let n = 0; n < WARMUP; n++) await select();
-    const times: number[] = [];
+  // The two are read in turn, so that a runner that slows down for a while slows both.
+  async function p95s(readers: readonly DKGQueryEngine[]): Promise<number[]> {
+    for (let n = 0; n < WARMUP; n++) for (const from of readers) await select(from);
+    const times = readers.map((): number[] => []);
     for (let n = 0; n < SAMPLES; n++) {
-      const started = performance.now();
-      expect(await select()).toEqual(expectedSubjects(fixture.assets, vm));
-      times.push(performance.now() - started);
+      for (let turn = 0; turn < readers.length; turn++) {
+        const which = (n + turn) % readers.length;
+        const started = performance.now();
+        expect(await select(readers[which])).toEqual(expectedSubjects(fixture.assets, vm));
+        times[which]!.push(performance.now() - started);
+      }
     }
-    times.sort((a, b) => a - b);
-    return times[Math.ceil(SAMPLES * 0.95) - 1]!;
+    return times.map(all => all.sort((a, b) => a - b)[Math.ceil(SAMPLES * 0.95) - 1]!);
   }
 
   it('keeps its p95 within 20 %, and answers every read while a revalidation is held open', async () => {
-    const at10k = await p95();
+    // Warm before it grows, as a running node is.
+    expect(await select()).toEqual(expectedSubjects(fixture.assets, vm));
     const grown = await loadUnrelatedGraphs(index, { from: 10_000 });
     expect(10_000 + grown.length + fixture.smallGraphs.length).toBeGreaterThanOrEqual(100_000);
-    const at100k = await p95();
+    const [at10k, at100k] = await p95s([unchanged, reader]) as [number, number];
     console.log(`[large-catalog-growth] ${JSON.stringify({ engine, p95At10k: Math.round(at10k * 10) / 10,
       p95At100k: Math.round(at100k * 10) / 10 })}`);
     expect(at100k).toBeLessThanOrEqual(at10k * 1.2 + JITTER_MS);
