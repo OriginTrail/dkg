@@ -14,7 +14,7 @@ import {
   generateEd25519Keypair, knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { ChangelogStore, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { AccessHandler, DKGPublisher, listOldVersionCopies, removeOldVersionCopy } from '../src/index.js';
 import { computeFlatKCRootV10, computePrivateRootV10 } from '../src/merkle.js';
 import { buildScopedMinimalMeta } from '../src/metadata.js';
@@ -113,7 +113,7 @@ async function fixture() {
     return computeFlatKCRootV10(rows.map(row => ({ subject: row['s'], predicate: row['p'], object: row['o'], graph: '' })), []);
   };
   const ownGraph = (ual: string) => knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 1));
-  const listOld = (limit = 10, after?: string) => listOldVersionCopies(store, { metaGraph: contextGraphMetaUri(CG), scopedMeta, limit, after });
+  const listOld = (limit = 10) => listOldVersionCopies(store, { metaGraph: contextGraphMetaUri(CG), scopedMeta, limit });
   return { listOld, store, chain, eventBus, publish, update, addOldCopy, graphsHolding, names, provenRoot, ownGraph, scopedData, scopedMeta };
 }
 
@@ -317,7 +317,51 @@ describe('a copy of a version that was replaced before the node stopped making c
     expect(remove).not.toHaveBeenCalled();
   });
 
-  it('is listed in pages', async () => {
+  it('stays while the asset\'s own statements are incomplete, because it can be the only whole place', async () => {
+    const f = await fixture();
+    const quads = [statement('urn:asset:back', NAME, 'First'), statement('urn:asset:back', NOTE, 'Note')];
+    const asset = await f.publish(quads);
+    await f.update(asset, [statement('urn:asset:back', NAME, 'Second')]);
+    // Version 3 has the content of version 1 again.
+    const updated = await f.update(asset, quads);
+    await f.addOldCopy(asset, quads);
+    const missing = { ...quads[1]!, graph: f.ownGraph(asset.ual) };
+    await f.store.delete([missing]);
+    const remove = vi.spyOn(f.store, 'delete');
+
+    expect(await removeOldVersionCopy(f.store, (await f.listOld())[0]!)).toEqual({ outcome: 'incomplete', statementsRead: 1 });
+    expect(remove).not.toHaveBeenCalled();
+    expect(await f.store.countQuads(f.scopedData)).toBe(2);
+
+    await f.store.insert([missing]);
+    expect(await f.provenRoot(asset)).toEqual(updated.merkleRoot);
+    expect(await removeOldVersionCopy(f.store, (await f.listOld())[0]!)).toMatchObject({ outcome: 'removed' });
+    expect(await f.graphsHolding('urn:asset:back')).toEqual([f.ownGraph(asset.ual)]);
+    expect(await f.provenRoot(asset)).toEqual(updated.merkleRoot);
+  });
+
+  it('stays when it is the last one and the change feed would tell peers that the graph was dropped', async () => {
+    const f = await fixture();
+    for (const name of ['a', 'b']) {
+      f.chain.version = 1n;
+      const quads = [statement(`urn:asset:${name}`, NAME, 'Copied')];
+      const asset = await f.publish(quads);
+      await f.update(asset, [statement(`urn:asset:${name}`, NAME, 'Updated')]);
+      await f.addOldCopy(asset, quads);
+    }
+    const ops: string[] = [];
+    const store = new ChangelogStore(f.store, { onAppend: ({ op }) => { ops.push(op); } });
+    const copies = await f.listOld();
+
+    expect(await removeOldVersionCopy(store, copies[0]!)).toMatchObject({ outcome: 'removed' });
+    expect(await removeOldVersionCopy(store, copies[1]!)).toMatchObject({ outcome: 'kept' });
+    expect(new Set(ops)).toEqual(new Set(['upsert']));
+    expect(await f.listOld()).toEqual([copies[1]]);
+    // Without the feed nobody is told.
+    expect(await removeOldVersionCopy(f.store, copies[1]!)).toMatchObject({ outcome: 'removed' });
+  });
+
+  it('is listed up to a limit, and not any more once it is removed', async () => {
     const f = await fixture();
     const uals: string[] = [];
     for (const name of ['a', 'b', 'c']) {
@@ -328,9 +372,10 @@ describe('a copy of a version that was replaced before the node stopped making c
       await f.addOldCopy(asset, quads);
       uals.push(asset.ual);
     }
-    uals.sort();
-    expect((await f.listOld(2)).map(copy => copy.ual)).toEqual(uals.slice(0, 2));
-    expect((await f.listOld(2, uals[1])).map(copy => copy.ual)).toEqual(uals.slice(2));
-    expect(await f.listOld(2, uals[2])).toEqual([]);
+    expect((await f.listOld()).map(copy => copy.ual).sort()).toEqual(uals.sort());
+    const first = await f.listOld(2);
+    expect(first).toHaveLength(2);
+    for (const copy of first) await removeOldVersionCopy(f.store, copy);
+    expect((await f.listOld(2)).map(copy => copy.ual)).toEqual(uals.filter(ual => first.every(copy => copy.ual !== ual)));
   });
 });

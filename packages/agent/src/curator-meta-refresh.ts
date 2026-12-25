@@ -39,6 +39,7 @@ import type {
   SyncPageResult,
 } from './sync/requester/page-fetch.js';
 import type { SyncPhase } from './sync/auth/request-build.js';
+import { throwIfOperationAborted, untilOperationAborted } from './bounded-operation.js';
 import { curatorMetaRefreshSourceKey, sameCuratorMetaRefreshSource, type CuratorMetaRefreshSource } from './curator-meta-refresh-source.js';
 import { stripLiteral } from './dkg-agent-utils.js';
 import { isCanonicalAuthoritativeContextGraphId } from
@@ -51,6 +52,12 @@ import {
   snapshotNamesCurator,
   withoutMemberList,
 } from './curator-meta-member-list.js';
+import {
+  finishMemberListUpdate,
+  planMemberListUpdate,
+  withinBeforeShareLimit,
+  type CuratorMetaBeforeShare,
+} from './curator-meta-before-share.js';
 import {
   learnPeerSubGraphs,
   readLocalSubGraphNames,
@@ -74,6 +81,14 @@ export interface CuratorMetaRefreshOptions {
   curatorDialAddressHint?: string;
   /** Bypass the normal auth-probe cooldown for an explicit recovery event. */
   force?: boolean;
+  /**
+   * Set by the refresh before a share (`internal/share-member-list-refresh.ts`),
+   * which keeps its own pauses: the cooldown neither holds it back nor starts
+   * with it, so a member that shares often still looks up an unknown author at
+   * once. What it stores of the answer, and its own time limit, are described
+   * in `curator-meta-before-share.ts`.
+   */
+  beforeShare?: CuratorMetaBeforeShare;
   /**
    * Require the fetched snapshot to make this approved local member usable,
    * judged under the authenticated access policy the caller resolved: a
@@ -212,6 +227,8 @@ interface AuthoritativeMetaSnapshot {
    * an empty member list, and one this node holds stays as it is.
    */
   relayedMemberList?: Quad[];
+  /** Before a share: the root rows the replacement leaves alone (`curator-meta-before-share.ts`). */
+  keptRootPredicates?: readonly string[];
 }
 
 const CURATOR_AGENT_DID_PREFIX = 'did:dkg:agent:';
@@ -369,45 +386,6 @@ function inFlightCuratorMetaRefreshesFor(
   return refreshes;
 }
 
-function curatorMetaRefreshAbortError(reason: unknown): Error {
-  if (reason instanceof Error) {
-    if (reason.name === 'AbortError') return reason;
-    const err = new Error(reason.message || 'aborted');
-    err.name = 'AbortError';
-    (err as Error & { cause?: unknown }).cause = reason;
-    return err;
-  }
-  const err = new Error(typeof reason === 'string' ? reason : 'aborted');
-  err.name = 'AbortError';
-  return err;
-}
-
-function throwIfCuratorMetaRefreshAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) throw curatorMetaRefreshAbortError(signal.reason);
-}
-
-function waitForSharedRefresh(
-  work: Promise<boolean>,
-  signal: AbortSignal | undefined,
-): Promise<boolean> {
-  if (!signal) return work;
-  if (signal.aborted) return Promise.reject(curatorMetaRefreshAbortError(signal.reason));
-  return new Promise<boolean>((resolve, reject) => {
-    const onAbort = () => reject(curatorMetaRefreshAbortError(signal.reason));
-    signal.addEventListener('abort', onAbort, { once: true });
-    work.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
 async function fetchAuthoritativeMetaSnapshot(
   agent: CuratorMetaRefreshAgent,
   contextGraphId: string,
@@ -449,7 +427,7 @@ async function fetchAuthoritativeMetaSnapshot(
     deadline: () => Date.now() + SYNC_TOTAL_TIMEOUT_MS,
     signal: options.signal,
   });
-  throwIfCuratorMetaRefreshAborted(options.signal);
+  throwIfOperationAborted(options.signal);
 
   // The shared N-Quads parser admits any graph under the CG prefix. This
   // trusted-control path retains only the exact requested root `_meta` graph.
@@ -585,7 +563,7 @@ async function atomicallyReplaceCuratorMetaSnapshot(
     agent.oversizeTombstoneLog.record(filtered.dropped, 'curator-meta-refresh');
     throw new Error('Refusing partial curator metadata replacement: snapshot contains oversized literals');
   }
-  const projection = prepareCuratorMetaReplacement(contextGraphId, metaGraph, snapshot, keepsLocalMemberList);
+  const projection = prepareCuratorMetaReplacement(contextGraphId, metaGraph, snapshot, keepsLocalMemberList, authoritative.keptRootPredicates);
   // Preparation performs no writes. Revalidate immediately before activation.
   if (!(await activationHolds())) return false;
   invalidateTargetProjections();
@@ -614,25 +592,31 @@ async function executeCuratorMetaRefresh(
     curatorPeerId,
     options.signal,
     ctx,
-    throwIfCuratorMetaRefreshAborted,
+    throwIfOperationAborted,
     options.curatorDialAddressHint,
   );
   const connected = typeof connectionResult === 'boolean'
     ? connectionResult
     : await connectionResult;
-  if (!connected) {
-    return false;
-  }
+  if (!connected) return false;
+  options.beforeShare?.onReached();
 
   try {
-    const snapshot = await fetchAuthoritativeMetaSnapshot(
+    const fetched = await fetchAuthoritativeMetaSnapshot(
       agent,
       contextGraphId,
       curatorPeerId,
       options,
       ctx,
     );
-    if (!snapshot) return false;
+    if (!fetched) return false;
+    // The limit of a refresh before a share ends here: what follows is local.
+    const update = options.beforeShare === undefined
+      ? undefined
+      : await planMemberListUpdate(agent, contextGraphId, fetched.quads);
+    const snapshot: AuthoritativeMetaSnapshot = update === undefined
+      ? fetched
+      : { ...fetched, quads: update.quads, keptRootPredicates: update.keptRootPredicates };
     if (!preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot.quads)) {
       // Counted, so a caller that retries failed refreshes does not fetch it again.
       noteCuratorRegistrationRefusal(agent, contextGraphId, curatorPeerId, refresh);
@@ -641,7 +625,9 @@ async function executeCuratorMetaRefresh(
         + `its registration conflicts with owned slot ${agent.subscribedContextGraphs?.get(contextGraphId)?.onChainId}`);
       return false;
     }
-    if (!(await atomicallyReplaceCuratorMetaSnapshot(agent, contextGraphId, snapshot))) {
+    const unchanged = update?.changed === false;
+    options.beforeShare?.onAnswer(!unchanged);
+    if (!unchanged && !(await atomicallyReplaceCuratorMetaSnapshot(agent, contextGraphId, snapshot))) {
       if (!preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot.quads)) {
         noteCuratorRegistrationRefusal(agent, contextGraphId, curatorPeerId, refresh);
       }
@@ -652,22 +638,25 @@ async function executeCuratorMetaRefresh(
       );
       return false;
     }
+    if (update !== undefined) await finishMemberListUpdate(agent, contextGraphId, update, ctx);
     // The relayed snapshot carries no binding claims any more (stripped above);
     // skipping the binding step keeps the subscription row untouched even if a
     // future field slipped past the strip list. Chain bindings for such a
-    // graph arrive only through the finalized-index / name-hash paths.
-    if (options.ignoreRegistrationBinding !== true) {
+    // graph arrive only through the finalized-index / name-hash paths. Before a
+    // share the registration stays as it is, too.
+    if (options.ignoreRegistrationBinding !== true && update === undefined) {
       applyCuratorRegistrationBinding(agent, contextGraphId, snapshot.quads);
     }
     await learnPeerSubGraphs(agent, contextGraphId, snapshot.subGraphs, curatorPeerId, ctx);
     agent.syncCheckpoints.delete(snapshot.checkpointKey);
+    if (unchanged) return true;
     agent.log.info(
       ctx,
       `Meta refresh for "${contextGraphId}": replaced curator projection with ${snapshot.quads.length} triples from ${curatorPeerId.slice(-8)}`,
     );
     return true;
   } catch (error) {
-    throwIfCuratorMetaRefreshAborted(options.signal);
+    throwIfOperationAborted(options.signal);
     // Refused at once by its admission, which reports it (one line per interval for this fetch).
     if (getSyncBackpressureBusyError(error)?.reason !== 'queue_full') {
       agent.log.warn(
@@ -677,7 +666,7 @@ async function executeCuratorMetaRefresh(
     }
     return false;
   } finally {
-    agent.metaRefreshTimestamps.set(contextGraphId, Date.now());
+    if (options.beforeShare === undefined) agent.metaRefreshTimestamps.set(contextGraphId, Date.now());
   }
 }
 
@@ -691,27 +680,31 @@ function scheduleCuratorMetaRefresh(
   const refreshes = inFlightCuratorMetaRefreshesFor(agent);
   const existingState = refreshes.get(contextGraphId);
   const source = curatorMetaRefreshSourceKey(curatorPeerId, options);
-  const execute = (runOptions: CuratorMetaRefreshOptions) => executeCuratorMetaRefresh(
+  const run = (runOptions: CuratorMetaRefreshOptions) => executeCuratorMetaRefresh(
     agent,
     contextGraphId,
     curatorPeerId,
     runOptions,
     ctx,
   );
+  // The limit belongs to the run, so a run that waited for another one has it too.
+  const execute = (runOptions: CuratorMetaRefreshOptions) => (runOptions.beforeShare === undefined
+    ? run(runOptions)
+    : withinBeforeShareLimit((signal) => run({ ...runOptions, signal }), runOptions.signal));
 
   if (existingState) {
     // Explicit post-approval/credential events queue one fresh generation;
     // concurrent followers share it. Different curator sources also serialize
     // by target graph so two snapshot replacements can never race.
     if (!options.force && sameCuratorMetaRefreshSource(existingState.activeSource, source)) {
-      return waitForSharedRefresh(existingState.active, options.signal);
+      return untilOperationAborted(existingState.active, options.signal);
     }
     if (
       options.force
       && existingState.queued
       && sameCuratorMetaRefreshSource(existingState.queuedSource, source)
     ) {
-      return waitForSharedRefresh(existingState.queued, options.signal);
+      return untilOperationAborted(existingState.queued, options.signal);
     }
 
     const predecessor = existingState.active;
@@ -739,7 +732,7 @@ function scheduleCuratorMetaRefresh(
       }
     };
     queued.then(cleanup, cleanup);
-    return waitForSharedRefresh(queued, options.signal);
+    return untilOperationAborted(queued, options.signal);
   }
 
   const refresh = execute(options);
@@ -774,7 +767,7 @@ function runResolvedCuratorMetaRefresh(
   curatorPeerId: string | undefined,
   options: CuratorMetaRefreshOptions,
 ): Promise<boolean> {
-  throwIfCuratorMetaRefreshAborted(options.signal);
+  throwIfOperationAborted(options.signal);
   if (!curatorPeerId || curatorPeerId === agent.peerId) return Promise.resolve(false);
   return scheduleCuratorMetaRefresh(
     agent,
@@ -793,7 +786,7 @@ export function runCuratorMetaRefreshFromPeer(
   options: CuratorMetaRefreshOptions = {},
 ): Promise<boolean> {
   const refreshAgent = agent as CuratorMetaRefreshAgent;
-  throwIfCuratorMetaRefreshAborted(options.signal);
+  throwIfOperationAborted(options.signal);
   if (curatorMetaRefreshCoolingDown(refreshAgent, contextGraphId, options.force)) {
     return Promise.resolve(false);
   }
@@ -815,8 +808,8 @@ export async function runCuratorMetaRefresh(
   options: CuratorMetaRefreshOptions = {},
 ): Promise<boolean> {
   const refreshAgent = agent as CuratorMetaRefreshAgent;
-  throwIfCuratorMetaRefreshAborted(options.signal);
-  if (curatorMetaRefreshCoolingDown(refreshAgent, contextGraphId, options.force)) {
+  throwIfOperationAborted(options.signal);
+  if (options.beforeShare === undefined && curatorMetaRefreshCoolingDown(refreshAgent, contextGraphId, options.force)) {
     return false;
   }
 

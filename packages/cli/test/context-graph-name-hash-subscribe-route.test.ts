@@ -328,6 +328,25 @@ describe('subscribing a Context Graph by its on-chain name hash', () => {
     expect(agent.calls.subscribe).toEqual([CLEARTEXT]);
     expect(body).toMatchObject({ subscribed: CLEARTEXT, identity: { state: 'resolved' } });
   });
+
+  it('answers with the job that is running, and says under both names whether it syncs shared memory', async () => {
+    const agent = nameHashAgent({
+      isResolved: () => true,
+      subscriptions: new Map([[CLEARTEXT, { subscribed: true, synced: false }]]),
+    });
+    const route = await startRoute(agent);
+    route.catchupTracker.jobs.set('job-running', {
+      jobId: 'job-running', contextGraphId: CLEARTEXT, includeWorkspace: false, status: 'running', queuedAt: 1,
+    });
+    route.catchupTracker.latestByContextGraph.set(CLEARTEXT, 'job-running');
+
+    // This request asks for shared memory; the running job, which is what is reported, leaves it out.
+    const { status, body } = await route.subscribe(CLEARTEXT);
+    expect(status).toBe(200);
+    expect(body.catchup).toEqual({
+      status: 'running', includeWorkspace: false, includeSharedMemory: false, jobId: 'job-running',
+    });
+  });
 });
 
 describe('managing a subscription made by name hash', () => {

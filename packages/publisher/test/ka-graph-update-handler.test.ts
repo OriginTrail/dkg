@@ -36,6 +36,7 @@ describe('UpdateHandler graph-scoped updates', () => {
   let events: TypedEventBus;
   let chainRoot: Uint8Array;
   let chainRootCount: bigint;
+  let chainAuthor: string | undefined;
   let chainVerificationCount: number;
   let handler: UpdateHandler;
   const scope = createGraphKnowledgeAssetScope(UAL, '2');
@@ -47,6 +48,7 @@ describe('UpdateHandler graph-scoped updates', () => {
     events = new TypedEventBus();
     chainRoot = new Uint8Array(32);
     chainRootCount = 2n;
+    chainAuthor = undefined;
     chainVerificationCount = 0;
     const chain = {
       chainId: 'otp:20430',
@@ -58,6 +60,7 @@ describe('UpdateHandler graph-scoped updates', () => {
           blockNumber: 20,
           txIndex: 3,
           merkleRootCount: chainRootCount,
+          authorAddress: chainAuthor,
         };
       },
       getKAContextGraphId: async () => 42n,
@@ -190,6 +193,33 @@ describe('UpdateHandler graph-scoped updates', () => {
       `ASK { GRAPH <${META}> { <${UAL}> <${DKG}rootEntity> ?root } }`,
     );
     expect(legacyRoots).toMatchObject({ type: 'boolean', value: false });
+  });
+
+  const NEW_OWNER = '0x3333333333333333333333333333333333333333';
+  const secret: Quad[] = [{ subject: 'urn:secret', predicate: 'urn:p:value', object: '"hidden"', graph: '' }];
+  const former = { policy: ['"allowList"'], peer: ['"original-peer"'], allowed: ['"peer-a"'] };
+
+  it.each([
+    ['starts with the settings of a new owner, for a version with a private part', NEW_OWNER, secret, { policy: ['"ownerOnly"'], peer: ['"replay-peer"'], allowed: [] }],
+    ['starts with the settings of a new owner, for a version without one', NEW_OWNER, [], { policy: ['"public"'], peer: ['"replay-peer"'], allowed: [] }],
+    ['keeps the settings of the same owner', AUTHOR, secret, former],
+    ['goes by the UAL when the record names no author, for a new owner', NEW_OWNER, secret, { policy: ['"ownerOnly"'], peer: ['"replay-peer"'], allowed: [] }],
+    ['goes by the UAL when the record names no author, for the author in it', AUTHOR, secret, former],
+  ])('%s', async (what, author, privateQuads, expected) => {
+    await seedPriorMetadata();
+    if (what.includes('no author')) await store.deleteByPattern({ graph: META, subject: UAL, predicate: `${PROV}wasAttributedTo` });
+    chainAuthor = author;
+
+    await handler.handle(message([{ subject: 'urn:new:a', predicate: 'urn:p:value', object: '"a"', graph: '' }], privateQuads), 'forwarding-peer');
+
+    const record = await store.query(`SELECT ?p ?o WHERE { GRAPH <${META}> { <${UAL}> ?p ?o } }`);
+    const objects = (predicate: string) => record.type === 'bindings'
+      ? record.bindings.filter(row => row['p'] === predicate).map(row => row['o']) : [];
+    expect(await store.countQuads(vmGraph)).toBe(1);
+    expect(objects(`${PROV}wasAttributedTo`)).toEqual([`did:dkg:agent:${chainAuthor}`]);
+    expect({
+      policy: objects(`${DKG}accessPolicy`), peer: objects(`${DKG}publisherPeerId`), allowed: objects(`${DKG}allowedPeer`),
+    }).toEqual(expected);
   });
 
   it('declares exactly the graphs its materialization update writes', async () => {

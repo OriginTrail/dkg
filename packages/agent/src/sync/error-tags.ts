@@ -102,13 +102,17 @@ export function isSyncValidationRejection(error: unknown): boolean {
   return hasSyncErrorTag(error, 'syncValidationRejected');
 }
 
-export function didSyncPeerRespond(error: unknown): boolean {
-  if (hasSyncErrorTag(error, 'syncPeerResponded')) return true;
+/** The peer answered that it doesn't serve this graph to this node. */
+function isSyncDenied(error: unknown): boolean {
   try {
     return Boolean(isTaggableThrowable(error) && (error as { syncDenied?: boolean }).syncDenied);
   } catch {
     return false;
   }
+}
+
+export function didSyncPeerRespond(error: unknown): boolean {
+  return hasSyncErrorTag(error, 'syncPeerResponded') || isSyncDenied(error);
 }
 
 /**
@@ -204,7 +208,15 @@ export function isSyncTargetSupersededError(error: unknown): error is SyncTarget
   return error instanceof SyncTargetSupersededError;
 }
 
+/** This node decided not to send the request; it says nothing about the peer or the transport. */
+export class SyncNotSentError extends Error {}
+
 export function isSyncBackoffWorthyError(error: unknown): boolean {
+  // Decided before any text is matched: the message of a refusal, or of a
+  // request we held back, names the graph, and a graph can be called
+  // "closed-beta" or "presets".
+  if (isSyncDenied(error) || error instanceof SyncNotSentError) return false;
+
   if (
     isSyncTransportFailure(error)
     || isChainRpcTransportError(error)

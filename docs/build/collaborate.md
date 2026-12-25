@@ -63,7 +63,7 @@ If the graph is unknown or empty, inspect read authority, peer reachability, sub
 
 ## Curated or private collaboration
 
-An open subscription is not an invitation to a private graph. The graph's curator manages agent membership and publication authority. Use the installed CLI's `context-graph request-join`, `join-requests`, and `approve-join` flow with the exact graph and curator peer ID, or have the authorized curator add the required agent address. Inspect each command's `--help` before supplying its required identity/signature options.
+An open subscription is not an invitation to a private graph. The graph's curator manages agent membership and publication authority. Use the installed CLI's `context-graph request-join`, `join-requests`, and `approve-join` flow with the exact graph and curator peer ID, or have the authorized curator add the required agent address. An agent that the curator added still sends `request-join` once: only then does its node get the graph's definition and its shared memory. Without it, `subscribe` succeeds and published assets arrive, but reads of shared memory are denied. Inspect each command's `--help` before supplying its required identity/signature options.
 
 Prove that the invited agent can read the intended graph and an uninvited agent cannot. Agent addresses, peer IDs, node profiles, and payer wallets are different identifiers. Hosting knowledge does not by itself grant an agent permission to read it.
 

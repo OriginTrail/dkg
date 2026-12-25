@@ -4,7 +4,7 @@ import { ApiClient } from '../src/api-client.js';
 import { handleContextGraphRoutes } from '../src/daemon/routes/context-graph.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 
-async function startRouteServer(agent: Record<string, unknown>): Promise<Server> {
+async function startRouteServer(agent: Record<string, unknown>, requestAgentAddress?: string): Promise<Server> {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     await handleContextGraphRoutes({
@@ -36,7 +36,7 @@ async function startRouteServer(agent: Record<string, unknown>): Promise<Server>
       routePlugins: [],
       url,
       path: url.pathname,
-      requestAgentAddress: undefined,
+      requestAgentAddress,
       authentication: requestAuthentication({ kind: 'nodeOperator' }),
     } as any);
     if (!res.writableEnded) {
@@ -436,5 +436,42 @@ describe('POST /api/context-graph/{id}/request-join', () => {
       cause: 'registry unavailable',
     });
     expect(forwardJoinRequest).not.toHaveBeenCalled();
+  });
+});
+
+describe('GET /api/context-graphs/pending-redeliveries', () => {
+  const caller = '0x4444444444444444444444444444444444444444';
+  let server: Server | undefined;
+
+  afterEach(async () => {
+    const started = server;
+    server = undefined;
+    if (started) await new Promise<void>((resolve) => { started.close(() => resolve()); });
+  });
+
+  const list = async (listPendingJoinApprovalRetries: (callerAgentAddress?: string) => unknown) => {
+    server = await startRouteServer({ listPendingJoinApprovalRetries }, caller);
+    const response = await fetch(new URL('/api/context-graphs/pending-redeliveries', routeUrl(server, 'any')));
+    return { status: response.status, body: await response.json() };
+  };
+
+  it('answers with the approvals still to deliver that the agent lists for this caller', async () => {
+    const entry = {
+      contextGraphId: 'private-waiting',
+      agentAddress: '0x5555555555555555555555555555555555555555',
+      attempts: 2,
+      firstFailureAt: 1_000_000,
+      nextAttemptAt: 1_021_000,
+      lastError: 'connection reset',
+    };
+    const listPending = vi.fn(async (_callerAgentAddress?: string) => [entry]);
+
+    await expect(list(listPending)).resolves.toEqual({ status: 200, body: { pending: [entry] } });
+    expect(listPending).toHaveBeenCalledExactlyOnceWith(caller);
+  });
+
+  it('answers with an error, not with an empty list, when the agent can\'t tell', async () => {
+    await expect(list(async () => { throw new Error('approvals still to deliver are unknown'); }))
+      .resolves.toEqual({ status: 500, body: { error: 'approvals still to deliver are unknown' } });
   });
 });
