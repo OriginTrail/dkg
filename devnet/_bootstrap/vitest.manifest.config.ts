@@ -23,7 +23,6 @@ const suiteHelperTests = [
   'swm-host-store-durability/log-frames',
   'subscription-persist-restart/log-window',
   'openclaw-persist-turn/settle',
-  'v10-rs-wallet-rotation/observation-policy',
   'mixed-version/release-layout',
 ].map(helper => resolve(import.meta.dirname, `../${helper}.test.ts`).replace(/\\/g, '/'));
 

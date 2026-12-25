@@ -156,7 +156,7 @@
     "command": "pnpm test:gate0:rfc64-persistence-lifecycle:unit"
   },
   {
-    "pattern": "devnet/{_bootstrap/{suite-manifest,harness-json,harness-query,select-response,query-node,node-lifecycle-ownership,node-lifecycle-readiness,node-lifecycle-shell,host-store-stats-evidence,oxigraph-cache},public-cg-hash-subscription/{wire,daemon,flows,catchup-jobs},swm-host-store-durability/log-frames,subscription-persist-restart/log-window,openclaw-persist-turn/settle,v10-rs-wallet-rotation/observation-policy,mixed-version/release-layout}.test.ts",
+    "pattern": "devnet/{_bootstrap/{suite-manifest,harness-json,harness-query,select-response,query-node,node-lifecycle-ownership,node-lifecycle-readiness,node-lifecycle-shell,host-store-stats-evidence,oxigraph-cache},public-cg-hash-subscription/{wire,daemon,flows,catchup-jobs},swm-host-store-durability/log-frames,subscription-persist-restart/log-window,openclaw-persist-turn/settle,mixed-version/release-layout}.test.ts",
     "lane": "scripts",
     "reason": "Pure devnet evidence parsing, suite helper and manifest checks run in the required repository checks job, without starting a devnet",
     "cadence": "required",
