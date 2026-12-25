@@ -1,0 +1,2 @@
+# The update test with a node that joins late, five times.
+run update-readers 5400 devnet/qa/repeat.sh 5 pnpm --dir packages/agent exec vitest run test/e2e-update-seen-by-readers.test.ts
