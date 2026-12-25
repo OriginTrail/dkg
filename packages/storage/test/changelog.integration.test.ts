@@ -21,6 +21,7 @@ import { ChangelogStore, CHANGELOG_GRAPH } from '../src/changelog-store.js';
 import type { Quad } from '../src/triple-store.js';
 
 const URL = process.env.BLAZEGRAPH_TEST_URL;
+if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !URL) throw new Error('Blazegraph endpoint required');
 const RUN = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
 const G = (n: number) => `urn:cl-int:${RUN}:g${n}`;
 

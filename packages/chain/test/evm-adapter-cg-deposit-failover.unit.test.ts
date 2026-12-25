@@ -40,7 +40,7 @@ function recorder<A extends unknown[], R>(impl: (...args: A) => R) {
 }
 
 const tooLowAllowanceRevert = () =>
-  new Error('execution reverted: TooLowAllowance(0xTRAC, 0, 1)');
+  Object.assign(new Error('execution reverted: TooLowAllowance(0xTRAC, 0, 1)'), { code: 'CALL_EXCEPTION' });
 const retryable429 = () => { const e = new Error('429 too many requests'); (e as any).status = 429; return e; };
 
 describe('createOnChainContextGraph — TooLowAllowance recovery uses the failover deposit read (#1340)', () => {

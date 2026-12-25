@@ -14,6 +14,7 @@ import {
 } from '../src/sync/backpressure.js';
 import { syncPriorityClass } from '../src/sync/policy.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
+import { toSyncTransportFailureError } from '../src/sync/error-tags.js';
 import { createSwmTargetExecutorSessionFactoryForTest } from
   './_helpers/swm-target-executor-session-fixture.js';
 
@@ -341,7 +342,23 @@ describe('requester per-CG priority admission', () => {
     expect(summary.backoffWorthyFailures).toBe(0);
   });
 
-  it('counts several failed Context Graphs from one remote as one failed peer', async () => {
+  it.each([
+    {
+      name: 'counts several failed Context Graphs from one remote as one failed peer',
+      failure: () => toSyncTransportFailureError(new Error('the peer went away')),
+      counters: { failedPeers: 1, failedPhases: 0, deniedPhases: 0, backoffWorthyFailures: 2 },
+    },
+    {
+      name: 'counts each refused Context Graph as denied, with no reason to pause the peer',
+      failure: () => Object.assign(new Error('Sync denied'), { syncDenied: true }),
+      counters: { failedPeers: 0, failedPhases: 0, deniedPhases: 2, backoffWorthyFailures: 0 },
+    },
+    {
+      name: 'counts each local error as a failed phase and does not put it on the peer',
+      failure: () => new Error('local lookup failed'),
+      counters: { failedPeers: 0, failedPhases: 2, deniedPhases: 0, backoffWorthyFailures: 0 },
+    },
+  ])('$name', async ({ failure, counters }) => {
     const contextGraphIds = ['private-a', 'private-b'];
     let createTargetExecutorSession:
       | ReturnType<typeof createSwmTargetExecutorSessionFactoryForTest>
@@ -349,7 +366,8 @@ describe('requester per-CG priority admission', () => {
     const agent = {
       config: { syncContextGraphPriorities: {} },
       store: {},
-      listSubGraphs: async () => { throw new Error('local admission lookup failed'); },
+      listSubGraphs: async () => [],
+      fetchSyncPages: async () => { throw failure(); },
       createContextGraphSyncDeadline: () => Date.now() + 1_000,
       runContextGraphSyncWithBackpressure: async (
         _ctx: unknown,
@@ -383,8 +401,7 @@ describe('requester per-CG priority admission', () => {
       },
     });
 
-    expect(summary.failedPeers).toBe(1);
-    expect(summary.backoffWorthyFailures).toBe(2);
+    expect(summary).toMatchObject(counters);
   });
 
   it('runs a mixed durable list in the supplied stable priority order', async () => {
