@@ -477,6 +477,7 @@ import type { StoreContentFence } from './internal/store-content-fence.js';
 import { createAgentStoreComposition } from './internal/agent-store-composition.js';
 import type { PublishedNamedKaVmLifecycleWriter } from './named-ka-vm-lifecycle.js';
 import { createProjectionMutationObserver } from './internal/projection-mutation-observer.js';
+import { withStoredAssets } from './vm-recovery-missing-assets.js';
 import { catalogPlacementTimingV1 } from './internal/catalog-placement-timing.js';
 import { mapWithConcurrency } from './map-with-concurrency.js';
 import { VmReconcileShutdownTimeoutError } from './vm-reconcile-service.js';
@@ -1516,9 +1517,8 @@ export class DKGAgent extends DKGAgentBase {
     );
     const writePreflightGeneration = new WritePreflightGeneration({ unresolvedWindowMs: config.writePreflightUnresolvedWriteWindowMs });
     const { store: agentStore, publishedLifecycleWriter, ledgerTimestampWriter, heldContent, storageAckCopyCleanupWriter } = createAgentStoreComposition(
-      store, () => agentRef?.invalidateListContextGraphsCache(),
-      withWritePreflightGeneration(createProjectionMutationObserver(() => agentRef?.contextGraphMetaProjection), writePreflightGeneration),
-    );
+      store, () => agentRef?.invalidateListContextGraphsCache(), withStoredAssets(withWritePreflightGeneration(
+        createProjectionMutationObserver(() => agentRef?.contextGraphMetaProjection), writePreflightGeneration), (mutation) => agentRef?.vmReconcileRotationPolicy.noteStored(mutation)));
 
     const publicSnapshotStore = config.publicSnapshotStore ?? (config.publicSnapshotStoreFactory
       ? config.publicSnapshotStoreFactory(agentStore)
