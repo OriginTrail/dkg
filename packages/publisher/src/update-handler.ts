@@ -24,11 +24,11 @@ import {
 import { decodeKAUpdateRequest } from '@origintrail-official/dkg-core';
 import { parseSimpleNQuads } from './publish-handler.js';
 import { skolemizeByEntity } from './auto-partition.js';
+import { inheritedAccessPolicy, storedPrivateContent } from './inherited-access-policy.js';
 import { assertWritableQuadTerms, validateCanonicalGraphScopedKnowledgeAssetPayload } from './validation.js';
 import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
 import { computeTripleHashV10 as computeTripleHash, computeFlatKCRootV10 as computeFlatKCRoot } from './merkle.js';
 import { hasValidGraphScopedContent } from './graph-publish-envelope.js';
-import { inheritedAccessPolicy, storedPrivateContent } from './inherited-access-policy.js';
 import {
   promoteUpdatedKaToPerCgId,
   resolveUalByBatchId,
