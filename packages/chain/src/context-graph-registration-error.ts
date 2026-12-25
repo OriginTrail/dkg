@@ -8,6 +8,9 @@ const DEFINITIVE_CONTEXT_GRAPH_REGISTRATION_ERROR_CODES = new Set([
   'CALL_EXCEPTION',
   'INSUFFICIENT_FUNDS',
   'INVALID_ARGUMENT',
+  // The broadcast passes it on only when no attempt can have been accepted
+  // (rpc-failover-client.ts); after a lost answer the outcome is unknown instead.
+  'NONCE_EXPIRED',
   'UNPREDICTABLE_GAS_LIMIT',
 ]);
 
