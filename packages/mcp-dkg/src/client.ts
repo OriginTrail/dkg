@@ -813,7 +813,7 @@ export class DkgClient {
   }
 
   /**
-   * Discard an assertion graph entirely (idempotent — a no-op on an
+   * Discard an assertion graph entirely (the daemon answers 404 for an
    * assertion that doesn't exist yet). Use this before re-writing an
    * assertion whose name you want to KEEP stable but whose contents
    * you want to *replace* rather than *merge*. Without this, the
