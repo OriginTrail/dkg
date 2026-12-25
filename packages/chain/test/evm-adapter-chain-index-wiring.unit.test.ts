@@ -281,7 +281,7 @@ describe('EVMChainAdapter chain index wiring', () => {
     await internals.hubRotationPoller.pollOnce();
     expect(rpcLabels.filter((label) => label.startsWith('Hub_rotation_poll_'))).toEqual([]);
     expect(await adapter.getKAContextGraphId(4242n)).toBe(7n);
-    expect(await adapter.getContextGraphKCAt(7n, 0n)).toBe(4242n);
+    expect(await adapter.getContextGraphKCAt(7n, 0n, await adapter.getIndexedContextGraphKCCount(7n))).toBe(4242n);
     expect(contractReadLabels.filter((label) => label.startsWith('cgStorage.'))).toEqual([]);
 
     adapter.destroy();

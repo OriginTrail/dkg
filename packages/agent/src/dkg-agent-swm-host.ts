@@ -7097,7 +7097,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     let storageAddr: string | undefined;
     let ual: string;
     try {
-      kaId = await this.chain.getContextGraphKCAt!(onChainCgId, BigInt(ordinal));
+      kaId = await (typeof head === 'object' ? head.kaIdAt(onChainCgId, ordinal) : this.chain.getContextGraphKCAt!(onChainCgId, BigInt(ordinal)));
       storageAddr = this.chain.getDKGKnowledgeAssetsAddress
         ? await this.chain.getDKGKnowledgeAssetsAddress()
         : undefined;
