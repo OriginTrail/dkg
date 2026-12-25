@@ -20,6 +20,13 @@ agent-scoped HTTP token cannot exercise the node's peer identity. This follows
 the existing node-admin policy; disabling daemon authentication also disables
 that HTTP authorization gate.
 
+The publisher authorizes by its own record of who may read the private part of
+that version (`PrivateContentAccessRecords`). It writes the record when it
+shares, publishes or updates the version. The `accessPolicy` in the KA metadata
+describes the asset, including how its public part travels. A version without a
+record is not served. For a version published before these records existed, the
+settings that the node saved at the publish take their place.
+
 The HTTP request contains exactly `publisherPeerId` and `kaUal`. The peer ID must
 be valid, and the UAL must use the current deterministic V10 KA format. Payment
 proofs and legacy UAL conversion are outside this endpoint's contract.
