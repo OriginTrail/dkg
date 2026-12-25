@@ -399,7 +399,7 @@ Subset shares are refused (`400 KA_ATOMIC_SHARE_REQUIRED`): a Knowledge Asset is
 An older asset left unsealed in SWM is read-only: `wm/finalize` `layer:"swm"` returns `409 LEGACY_KA_READ_ONLY`.
 
 - `POST /api/knowledge-assets/{name}/vm/publish` — per-KA sealed publish → VM (costs TRAC; returns the UAL). Canonical.
-- `POST /api/update` — update an existing Knowledge Asset on-chain. Body: `{ kaId, contextGraphId, quads, privateQuads?, precomputedUpdateAttestation? }` — the new data is passed **inline as `quads`** (it is NOT read from SWM). For the name-based edit loop, prefer `wm/pull-from` → edit → `wm/finalize` → `swm/share` → `vm/publish` instead.
+- `POST /api/update` — update an existing Knowledge Asset on-chain. Body: `{ kaId, contextGraphId, quads, privateQuads?, precomputedUpdateAttestation? }` — the new data is passed **inline as `quads`** (it is NOT read from SWM). Only the asset's present owner on the chain can sign it. Refusals carry a `code`: 403 `KA_UPDATE_AUTHOR_NOT_OWNER` (the signer doesn't own the asset), 404 `KA_UPDATE_ASSET_NOT_FOUND` (no such asset on the chain), 409 `LEGACY_KA_READ_ONLY`, 422 `KA_UPDATE_ATTESTATION_INVALID` (the signature is missing or doesn't fit). A 200 can still say `status: "failed"`: the chain refused the update, so check `status`. For the name-based edit loop, prefer `wm/pull-from` → edit → `wm/finalize` → `swm/share` → `vm/publish` instead.
 - `POST /api/endorse` — endorse a Knowledge Asset ("I vouch for this")
 - `POST /api/verify` — propose or approve M-of-N consensus verification
 
