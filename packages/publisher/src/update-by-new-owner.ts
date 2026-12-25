@@ -19,8 +19,8 @@ type VersionAuthors = Pick<ChainAdapter, 'getKnowledgeAssetVersionAuthor'>;
  * It loses the name when the version comes once more through sync. The settings
  * are then those of a local entry, which may belong to an older version, so the
  * author of that version counts. The UAL names the author of the first version;
- * for a later one the chain is asked. If it can't say, this throws an error that
- * tells the caller to try again. A chain adapter that has no such question goes
+ * for a later one the chain is asked. If it doesn't answer, this throws an error
+ * that tells the caller to try again. A chain adapter that has no such question goes
  * by the UAL.
  */
 export async function isUpdateByNewOwner(
@@ -48,16 +48,14 @@ export async function isReceivedUpdateByNewOwner(
   }
 }
 
+/** The zero address for a version on which the chain names nobody. That is no signer, so its settings go to nobody. */
 async function readVersionAuthor(chain: VersionAuthors, { kaId, ual }: RecordedAsset, version: bigint): Promise<string> {
-  let cause: unknown;
   try {
-    const author = await chain.getKnowledgeAssetVersionAuthor!(kaId, version);
-    if (BigInt(author) !== 0n) return author;
+    return await chain.getKnowledgeAssetVersionAuthor!(kaId, version);
   } catch (error) {
     if (isChainRpcTransportError(error)) throw error;
-    cause = error;
+    throw new ChainRpcTransportError(
+      'RPC_ENDPOINTS_EXHAUSTED', `the chain did not say who signed version ${version} of ${ual}`, { cause: error },
+    );
   }
-  throw new ChainRpcTransportError(
-    'RPC_ENDPOINTS_EXHAUSTED', `the chain did not say who signed version ${version} of ${ual}`, { cause },
-  );
 }

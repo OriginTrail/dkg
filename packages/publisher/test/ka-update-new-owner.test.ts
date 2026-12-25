@@ -181,6 +181,7 @@ describe('the settings of an asset after an update', () => {
     ['stay with the later owner who signed it', NEXT, () => NEXT.address, kept],
     ['start anew for the first owner, who got the asset back', FORMER, () => NEXT.address, anew],
     ['start anew for a third owner', STRANGER, () => NEXT.address, anew],
+    ['start anew when the chain names nobody for it', NEXT, () => ethers.ZeroAddress, anew],
   ])('of a second version whose record lost its author: %s', async (_what, signer, versionAuthor, expected) => {
     let owner = NEXT;
     const asset = await published(() => owner.address, first);
@@ -228,7 +229,6 @@ describe('the settings of an asset after an update', () => {
   const unavailable = Object.assign(new Error('no endpoint answers'), { code: 'RPC_ENDPOINT_MAJORITY_UNAVAILABLE' });
   it.each([
     ['fails without a reason', () => { throw new Error('no answer'); }, 'RPC_ENDPOINTS_EXHAUSTED'],
-    ['names nobody', () => ethers.ZeroAddress, 'RPC_ENDPOINTS_EXHAUSTED'],
     ['can\'t be reached', () => { throw unavailable; }, 'RPC_ENDPOINT_MAJORITY_UNAVAILABLE'],
   ])('are not guessed when the chain %s: the update is refused for now, with nothing sent or stored', async (_what, versionAuthor, code) => {
     const asset = await published(() => NEXT.address, first);
