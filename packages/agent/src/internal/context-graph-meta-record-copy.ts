@@ -17,6 +17,7 @@ export function cloneMetaRecord(record: ContextGraphMetaRecord): ContextGraphMet
       allowedPeers: [...delegation.allowedPeers],
       allowedKeys: [...delegation.allowedKeys],
       expiresAtValues: [...delegation.expiresAtValues],
+      signed: [...delegation.signed],
     })),
     subGraphs: record.subGraphs.map((subGraph) => ({ ...subGraph })),
   };
