@@ -429,11 +429,17 @@ describe('RpcFailoverClient.broadcast — idempotent short-circuit + typed exhau
 
   it('a generic nonce-too-low error is not accepted as proof of the exact signed transaction', async () => {
     const error = Object.assign(new Error('nonce too low'), { code: 'NONCE_EXPIRED' });
-    const primary = { broadcastTransaction: recorder(async () => { throw error; }) };
-    const backup = { broadcastTransaction: recorder(async () => undefined) };
+    const getTransaction = recorder(async () => null);
+    const primary = { broadcastTransaction: recorder(async () => { throw error; }), getTransaction };
+    const backup = { broadcastTransaction: recorder(async () => undefined), getTransaction };
     const client = makeClient([primary, backup], URLS);
 
-    await expect(client.broadcast('0xsigned', '0xhash', 'unit write')).rejects.toBe(error);
+    vi.useFakeTimers(); // the endpoints are asked for the transaction twice, 5 seconds apart
+    try {
+      const refused = expect(client.broadcast('0xsigned', '0xhash', 'unit write')).rejects.toBe(error);
+      await vi.advanceTimersByTimeAsync(6_000);
+      await refused;
+    } finally { vi.useRealTimers(); }
     expect(backup.broadcastTransaction.calls).toEqual([]);
   });
 
