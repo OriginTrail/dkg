@@ -16,6 +16,7 @@ import {
   CGWeightTreeStorage,
 } from '../../typechain';
 import { createProfile } from '../helpers/profile-helpers';
+import { startFreshProofPeriod } from '../helpers/random-sampling-helpers';
 
 // CONTENT-BINDING (proof-of-storage empty-proof fix): submitProof takes
 // `(bytes content, bytes32[] proof)` and derives `leaf = keccak256(content)`
@@ -438,7 +439,7 @@ describe('@integration RandomSampling submitProof + multi-store seam (R3)', () =
     const kaId = await seedKa(cgId);
     const node = await setupChallengingNode();
 
-    await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+    await startFreshProofPeriod(RandomSampling);
     await RandomSampling.connect(node.operational).createChallenge();
     const challenge = await RandomSamplingStorage.getNodeChallenge(
       node.identityId,
@@ -504,7 +505,7 @@ describe('@integration RandomSampling submitProof + multi-store seam (R3)', () =
 
     // Production path: A dominates → drawn first → KA expired → settle-on-miss reconciles A's
     // leaf to its true (0) value → A excluded → re-draw lands on the live CG B → SUCCESS (commits).
-    await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+    await startFreshProofPeriod(RandomSampling);
     await RandomSampling.connect(node.operational).createChallenge();
     const ch = await RandomSamplingStorage.getNodeChallenge(node.identityId);
 
@@ -587,7 +588,7 @@ describe('@integration RandomSampling submitProof + multi-store seam (R3)', () =
     const kaId = await seedCuratedKa(cgId);
     const node = await setupChallengingNode();
 
-    await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+    await startFreshProofPeriod(RandomSampling);
     await RandomSampling.connect(node.operational).createChallenge();
     const challenge = await RandomSamplingStorage.getNodeChallenge(
       node.identityId,
@@ -644,7 +645,7 @@ describe('@integration RandomSampling submitProof + multi-store seam (R3)', () =
     const kaId = await seedCuratedKa(cgId);
     const node = await setupChallengingNode();
 
-    await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+    await startFreshProofPeriod(RandomSampling);
     await RandomSampling.connect(node.operational).createChallenge();
     const challenge = await RandomSamplingStorage.getNodeChallenge(
       node.identityId,
@@ -715,7 +716,7 @@ describe('@integration RandomSampling submitProof + multi-store seam (R3)', () =
     await seedCuratedKaMultiLeaf(cgId);
     const node = await setupChallengingNode();
 
-    await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+    await startFreshProofPeriod(RandomSampling);
     await RandomSampling.connect(node.operational).createChallenge();
     const challenge = await RandomSamplingStorage.getNodeChallenge(
       node.identityId,
