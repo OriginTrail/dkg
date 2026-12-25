@@ -27,6 +27,12 @@ describes the asset, including how its public part travels. A version without a
 record is not served. For a version published before these records existed, the
 settings that the node saved at the publish take their place.
 
+A node operator can list the assets whose private part the node gives to every
+peer, to review them: `dkg ka list-open-private`,
+`GET /api/access/open-private`, or `agent.listPrivateContentOpenToAll` in the
+SDK. For each asset the list makes the same lookups as a request, so the two
+agree. It gives out no private content and changes nothing.
+
 The HTTP request contains exactly `publisherPeerId` and `kaUal`. The peer ID must
 be valid, and the UAL must use the current deterministic V10 KA format. Payment
 proofs and legacy UAL conversion are outside this endpoint's contract.
