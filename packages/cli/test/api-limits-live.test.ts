@@ -148,7 +148,7 @@ describe('a node without the API limit settings', () => {
     await expectWritesOnlyFrom(node, `http://localhost:${port}`, 3);
   });
 
-  it('admits 64 requests at once and answers 120 a minute outside the loopback-exempt paths', async () => {
+  it('reports a limit of 64 requests at once and answers 120 a minute outside the loopback-exempt paths', async () => {
     expect((await admission(node)).max).toBe(64);
     const answers: number[] = [];
     for (let i = 0; i < 121; i++) answers.push((await call(node, 'GET', '/apps/x')).status);
@@ -221,9 +221,11 @@ describe(`a node with corsOrigins, rateLimit ${LIMIT} a minute and maxInFlightRe
     }
   }, 60_000);
 
-  it(`refuses request ${LIMIT + 1} of a minute with 429, and answers again after the minute`, async () => {
+  it(`refuses request ${LIMIT + 1} of a minute with 429, and answers again after the minute`, async (ctx) => {
     const host = Object.values(networkInterfaces()).flat()
       .find((address) => address?.family === 'IPv4' && !address.internal)?.address;
+    // A computer that is offline has no such address. CI has one, so there its absence is a failure.
+    if (!host && !process.env.CI) ctx.skip('NOT RUN: this case needs an IPv4 address besides loopback');
     expect(host, 'this case needs an IPv4 address besides loopback, and this computer has none').toBeDefined();
     const remote = (path: string, send: Send = {}) => call(node, 'GET', path, { host, origin: ALLOWED, ...send });
     const usual = (await call(node, 'GET', TTL)).text;
@@ -317,5 +319,8 @@ describe(`a node with maxConnections ${CONNECTIONS}`, () => {
     // The freed place takes one new stream, and only one.
     await expect.poll(holdStream, { timeout: 15_000 }).toBe(true);
     expect(await exchange(node, 'close'), 'one connection more than allowed, again').toBe('');
+    // A node that is gone answers nothing either: with a place free again, this one answers.
+    streams.shift()!();
+    await expect.poll(() => exchange(node, 'close'), { timeout: 15_000 }).toBe('HTTP/1.1 200 OK');
   }, 90_000);
 });
