@@ -365,6 +365,7 @@ describe('the name of an expired share', () => {
     { what: 'a version whose number an update has taken', arrange: publishedBesideItsShare, next: '3' },
     { what: 'a version whose number an update has taken, while shares never expire', arrange: publishedBesideItsShare, next: '3', limit: 0 },
   ])('is usable wherever its release was cut short: $what', async ({ arrange, next, limit }) => {
+    let twoStates = 0;
     for (const { again, oneStep } of [{ again: false, oneStep: true }, { again: true, oneStep: true }, { again: true, oneStep: false }]) {
       let released = false;
       for (let cut = 1; !released; cut++) {
@@ -392,12 +393,18 @@ describe('the name of an expired share', () => {
         if (released) expect(writes).toBeGreaterThan(3);
 
         const place = `write ${cut}, one step: ${oneStep}`;
+        // The record can have the old and the new state for a moment. Whoever asks for the state before a change
+        // would take "published" for a finished release, and the change would be refused.
+        const states = (await node.record()).filter(row => row.startsWith('state '));
+        if (states.length > 1) twoStates += 1;
+        if (states.includes('state "promoted"')) expect((await node.history())?.state, place).not.toBe('published');
         await node.create();
         const seal = await node.share('next');
         expect(seal, place).toMatchObject({ kaUal: first.kaUal, assertionVersion: next });
         expect(await node.history(), place).toMatchObject({ state: 'promoted', memoryLayer: 'SWM' });
       }
     }
+    expect(twoStates).toBeGreaterThan(0);
   });
 
   it.each([1, 5])('does not lose the published version when opening its share again had stopped (%i rows of the seal were gone)', async (gone) => {

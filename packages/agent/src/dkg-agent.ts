@@ -3923,7 +3923,7 @@ export class DKGAgent extends DKGAgentBase {
                 OPTIONAL { <${candidateLifecycleUri}> <${DKG_NS}publishedUal> ?publishedUal }
                 OPTIONAL { <${candidateLifecycleUri}> <${DKG_NS}contentScopeVersion> ?contentScopeVersion }
               }
-            } LIMIT 1`,
+            } ORDER BY ?state ?memoryLayer ?assertionGraph LIMIT 1`, // While a name is freed, "promoted" stands before "published".
             { source: 'agent.history.lifecycleState', ...(opts?.signal ? { signal: opts.signal } : {}) },
           );
           if (entityResult.type === 'bindings' && entityResult.bindings.length > 0) {

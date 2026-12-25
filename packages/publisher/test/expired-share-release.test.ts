@@ -145,13 +145,13 @@ describe('releasing the name of an expired share', () => {
   });
 
   it.each([
-    ['published under its name before', newerThanPublished, 0, true],
-    ['published without the name since', newerThanPublished, 2, true],
-    ['a first share, published without the name', sharedOnce, 1, true],
-    ['published under its name before', newerThanPublished, 0, false],
-    ['published without the name since', newerThanPublished, 2, false],
-    ['a first share, published without the name', sharedOnce, 1, false],
-  ] as const)('starts again after it was cut short at any change of the store (%s: %i; record replaced in one step: %s)', async (_what, arrange, version, oneStep) => {
+    ['published under its name before', true, newerThanPublished, 0],
+    ['published without the name since', true, newerThanPublished, 2],
+    ['a first share, published without the name', true, sharedOnce, 1],
+    ['published under its name before', false, newerThanPublished, 0],
+    ['published without the name since', false, newerThanPublished, 2],
+    ['a first share, published without the name', false, sharedOnce, 1],
+  ] as const)('starts again after it was cut short at any change of the store (%s; record replaced in one step: %s)', async (_what, oneStep, arrange, version) => {
     const conditions = version > 0 ? YOUNG : [] as const;
     const cutShortAt = async (nth: number) => {
       const asset = await arrange();
