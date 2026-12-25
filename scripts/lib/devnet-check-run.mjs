@@ -1,6 +1,5 @@
 // What the devnet scripts written in Node share: the checks they count and the
-// node they talk to. Used by devnet-test-subgraphs-and-messages.mjs and
-// devnet-test-ownership-and-fees.mjs.
+// node they talk to.
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { brief, openDevnet, waitFor } from './member-sharing/devnet.mjs';
