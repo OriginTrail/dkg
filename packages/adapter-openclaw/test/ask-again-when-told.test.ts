@@ -120,4 +120,28 @@ describe('a node that asks to try again shortly', () => {
     await expect(memory.search('winter plans')).rejects.toThrow('All memory query layers failed');
     expect(fetcher).toHaveBeenCalledTimes(9);
   });
+
+  it.each([
+    ['names shared memory left out at once when the other layers answer', ['shared-working-memory'], 1],
+    ['still asks the other layers again when no layer is ready', ['working-memory', 'shared-working-memory', 'verifiable-memory'], 3],
+  ])('%s', async (_case, refusedViews, otherAsks) => {
+    const asked: string[] = [];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (_url, init) => {
+      const { view } = JSON.parse(String(init?.body)) as { view: string };
+      asked.push(view);
+      return refusedViews.includes(view)
+        ? refusal('0', { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE' })()
+        : answer();
+    }));
+    const memory = new DkgMemorySearchManager({
+      client: new DkgDaemonClient({ baseUrl: 'http://localhost:9200', apiToken: 'test' }),
+      resolver: { getSession: () => undefined, getDefaultAgentAddress: () => '0xabc', listAvailableContextGraphs: () => [] },
+    });
+    await memory.search('winter plans').catch(() => undefined);
+
+    const asks = (view: string) => asked.filter((other) => other === view).length;
+    expect(asks('shared-working-memory')).toBe(1);
+    expect(asks('working-memory')).toBe(otherAsks);
+    expect(asks('verifiable-memory')).toBe(otherAsks);
+  });
 });
