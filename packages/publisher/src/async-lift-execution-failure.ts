@@ -138,7 +138,7 @@ function classifyKnowledgeAssetVmPublishPreconditionCode(error: unknown): LiftJo
   if (structuredCode === 'CONTEXT_GRAPH_NAME_TAKEN' || structuredCode === 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS') {
     return 'authority_forbidden';
   }
-  if (structuredCode === 'PUBLISH_INTENT_STALE') return 'publish_intent_stale';
+  if (structuredCode === 'PUBLISH_INTENT_STALE' || structuredCode === 'PUBLISH_SHARE_EXPIRED') return 'publish_intent_stale';
   // The agent asks about other publishes of the asset before it signs one for the job.
   if (structuredCode === 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS') return 'workspace_unavailable';
   // The EVM adapter rejects this before signing or broadcasting. Keep it in
@@ -277,6 +277,8 @@ export function decideExecutionFailure(input: ExecutionFailureInput): LiftJobFai
       : cause === 'content' ? 'Publication payload failed deterministic validation'
       : errorCode === 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' ? 'Another publish of this asset is running, or its transaction is not settled yet. '
         + 'Nothing was sent for this job. The node tries it again by itself.'
+      : errorCode === 'PUBLISH_SHARE_EXPIRED' ? 'The share of this asset has expired while the job waited, so nothing was published. '
+        + 'Share the asset again, then queue the publish again.'
       : staged ? `Publication validation failed (${code})`
       : nameTaken ? `${message} This job has ended. When the reason is gone, queue the publish again.` : message;
     return prepareLiftJobFailure({
