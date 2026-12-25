@@ -54,7 +54,7 @@ interface MissingAsset {
  *
  * A peer that was busy, could not be reached or broke off may be the only one that
  * has the asset. During the pause it is asked again, alone, every quarter of an
- * hour, and at once when it is connected again. While it gives no answer, that is
+ * hour, and when a pass sees it connected again. While it gives no answer, that is
  * one request for all resting assets of the graph. The same goes for a curator of
  * the graph that was never asked.
  *
@@ -100,17 +100,22 @@ export class VmRecoveryMissingAssets {
   /** The peer answers, so the other assets that it may have need not wait. */
   noteAnswered(localCgId: string, peerId: string): void { this.askAgainAt.delete(peerKey(localCgId, peerId)); }
 
+  /** Whether a peer said an hour ago or earlier that it does not have the asset. */
+  pastFirstHour(target: MissingAssetTarget): boolean {
+    return this.options.now() - (this.current(target)?.since ?? Infinity) >= VM_MISSING_ASSET_FRESH_MS;
+  }
+
   /** Every peer had its turn, and none had the asset. True when it rests from now on. */
   noteRoundOver(target: MissingAssetTarget): boolean {
     const asset = this.current(target);
     const now = this.options.now();
-    if (asset?.since === undefined || now - asset.since < VM_MISSING_ASSET_FRESH_MS) return false;
+    if (asset?.since === undefined || !this.pastFirstHour(target)) return false;
     // A peer that was asked alone during the pause does not make it longer.
     if (now >= asset.pauseUntil) asset.pauseUntil = now + Math.min(VM_MISSING_ASSET_MAX_PAUSE_MS, (now - asset.since) / 2);
     return true;
   }
 
-  /** A peer that is connected again is asked at once for the assets it gave no answer for. */
+  /** A peer that is connected again has its turn in this pass for the assets it gave no answer for. */
   noteConnected(localCgId: string, peerIds: readonly string[]): void {
     const before = this.connected.get(localCgId);
     for (const peerId of peerIds) if (before?.has(peerId) !== true) this.noteAnswered(localCgId, peerId);
