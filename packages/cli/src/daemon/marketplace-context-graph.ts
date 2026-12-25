@@ -18,7 +18,11 @@ import { readLocalAgentSubscriptionAdmission } from './context-graph-subscriptio
  * layer it is in and its draft discarded, then the whole offer written anew.
  */
 async function stageOfferAsset(agent: DKGAgent, contextGraphId: string, name: string, quads: OfferQuad[]): Promise<void> {
-  const state = (await agent.assertion.history(contextGraphId, name))?.state;
+  let state = (await agent.assertion.history(contextGraphId, name))?.state;
+  // A share that has expired no longer holds its name.
+  if (state === 'promoted' && await agent.assertion.releaseExpiredShare(contextGraphId, name)) {
+    state = (await agent.assertion.history(contextGraphId, name))?.state;
+  }
   if (state === 'promoted' || state === 'published' || state === 'finalized') {
     await agent.assertion.pullFrom(contextGraphId, name, state === 'promoted' ? 'swm' : 'vm', { onConflict: 'replace' });
   }

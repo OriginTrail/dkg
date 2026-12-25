@@ -1180,7 +1180,11 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         const writeAuthorLane = writePreflightCallerAgentAddress
           ? { agentAddress: writePreflightCallerAgentAddress }
           : {};
-        const existing = await agent.assertion.history(contextGraphId, name, { subGraphName, ...writeAuthorLane });
+        let existing = await agent.assertion.history(contextGraphId, name, { subGraphName, ...writeAuthorLane });
+        // A share that has expired no longer holds its name.
+        if (existing?.state === "promoted" && await agent.assertion.releaseExpiredShare(contextGraphId, name, { subGraphName, ...writeAuthorLane })) {
+          existing = await agent.assertion.history(contextGraphId, name, { subGraphName, ...writeAuthorLane });
+        }
         if (!existing || existing.state === "discarded") {
           // Stamp the kaId under the request token's agent (OT-RFC-43 §F2) so a
           // later finalize as that agent doesn't hit KaIdNamespaceMismatch.

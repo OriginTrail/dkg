@@ -138,6 +138,15 @@ All notable changes to the DKG V10 node are documented here. The format is based
   has been replaced says how to replace the seal. (#4391)
 - Cores no longer log two warnings about a dropped share each time the node of
   a graph's owner introduces itself. (#4392)
+- When a share expires, by default after 30 days, the name of its asset is
+  free again. Before, every later create, write, discard and `wm/pull-from`
+  of that name failed with `409 KA_PROMOTE_RECOVERY_REQUIRED`, for good. The
+  new asset keeps the number of the old one. If an earlier version is
+  published, the name goes back to that version. This also frees names that
+  were taken before the update. A node also keeps its own records of its own
+  assets when it syncs with another member. Before, a member that still had
+  the old record could hand it back, and then an asset that was reopened or
+  used again could not be changed any more.
 - `dkg index` applies an exclusion to a linked contract folder in either
   spelling, the link's path or the real one, and warns about contracts that
   are left out behind a linked folder. (#4399)

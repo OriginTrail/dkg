@@ -575,11 +575,15 @@ export async function writeContextGraphQueryCatalog(
       await agent.createSubGraph(contextGraphId, QUERY_CATALOG_META_SUBGRAPH);
     }
 
-    const existing = await agent.assertion.history(
+    let existing = await agent.assertion.history(
       contextGraphId,
       assertionName,
       assertionOptions,
     );
+    // A share that has expired no longer holds its name.
+    if (existing?.state === 'promoted' && await agent.assertion.releaseExpiredShare(contextGraphId, assertionName, assertionOptions)) {
+      existing = await agent.assertion.history(contextGraphId, assertionName, assertionOptions);
+    }
     let assertionUri: string;
     let existingQuads: Quad[] = [];
     if (existing && existing.state !== 'discarded') {
