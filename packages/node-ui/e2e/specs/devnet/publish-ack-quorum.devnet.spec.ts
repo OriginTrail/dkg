@@ -20,14 +20,14 @@
  * (storage-ack-core-unavailable, oxigraph-worker-respawn).
  */
 import { test, expect } from '../../fixtures/base.js';
-import { requireDevnetNode, requireDevnetPrecondition, waitForDevnetStatus } from '../../helpers/devnet.js';
+import { requireDevnetNode, waitForDevnetStatus } from '../../helpers/devnet.js';
 import {
   buildTestQuads,
   createWmAssertion,
-  listContextGraphs,
   promoteAssertion,
   publishToVm,
 } from '../../helpers/devnet-publish.js';
+import { PRIMARY_CG } from '../../helpers/real-node.js';
 import { withSwmLock } from '../../helpers/swm-lock.js';
 
 test.describe.configure({ mode: 'serial' });
@@ -71,9 +71,7 @@ function expectConfirmedOnChain(vm: { httpStatus: number; kaId?: string; status?
 
 test.describe('VM publish collects a REAL 3-of-N core ACK quorum', () => {
   test('a fresh publish confirms on-chain (quorum + policy + core ACK handlers all answered)', async () => {
-    const cgs = await listContextGraphs(1);
-    requireDevnetPrecondition(test, cgs.length === 0, 'No CGs on node1');
-    expectConfirmedOnChain(await publishFreshEntity(cgs[0]!.id, 'first'), 'first publish');
+    expectConfirmedOnChain(await publishFreshEntity(PRIMARY_CG, 'first'), 'first publish');
   });
 
   test('an immediate back-to-back publish confirms too (fresh ACK snapshot each time)', async () => {
@@ -81,8 +79,6 @@ test.describe('VM publish collects a REAL 3-of-N core ACK quorum', () => {
     // (core-peer set snapshotted mid-settle → "quorum impossible"). Publishing
     // again with zero pause re-runs the snapshot + collection under the
     // least-settled timing this lane can produce deterministically.
-    const cgs = await listContextGraphs(1);
-    requireDevnetPrecondition(test, cgs.length === 0, 'No CGs on node1');
-    expectConfirmedOnChain(await publishFreshEntity(cgs[0]!.id, 'second'), 'back-to-back publish');
+    expectConfirmedOnChain(await publishFreshEntity(PRIMARY_CG, 'second'), 'back-to-back publish');
   });
 });
