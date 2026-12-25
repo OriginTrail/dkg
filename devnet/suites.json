@@ -113,7 +113,9 @@
     { "id": "subgraphs-and-messages", "group": "assets", "script": "scripts/devnet-test-subgraphs-and-messages.mjs", "minutes": 3,
       "about": "What is written into a sub-graph is in that sub-graph only on other nodes too, and a message to a node that is off arrives once it is back" },
     { "id": "ownership-and-fees", "group": "assets", "script": "scripts/devnet-test-ownership-and-fees.mjs", "minutes": 3,
-      "about": "Only the new owner of an asset can update it, the treasury gets its share of a publish, and a conviction account pays less" }
+      "about": "Only the new owner of an asset can update it, the treasury gets its share of a publish, and a conviction account pays less" },
+    { "id": "epcis", "group": "assets", "script": "scripts/devnet-test-epcis.mjs", "minutes": 5,
+      "about": "An EPCIS capture on either store until its publication: listed once at every stage, its private part only for the node on its list" }
   ],
   "networkExtras": [
     { "id": "ka-lifecycle-cli", "minutes": 2,
