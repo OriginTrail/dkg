@@ -66,6 +66,24 @@ source "$SCRIPT_DIR/devnet-sharing-helpers.sh"
 
 job_view() { api_call "$CURATOR_NODE" GET "/api/knowledge-assets/swm/share-jobs/$1"; }
 
+# Once node 5 was killed, every end of this script leaves it running and known to
+# the other nodes again: the suites after this one count on a whole network.
+node_killed=0
+restore_node() {
+  local status=$?
+  [ "$node_killed" = 1 ] || return 0
+  node_killed=0
+  if ! (
+    . "$SCRIPT_DIR/devnet-lib.sh"
+    node_up "$CURATOR_NODE" || "$SCRIPT_DIR/devnet.sh" restart-node "$CURATOR_NODE" 2>&1 | sed 's/^/[devnet]   /'
+    rejoin_node "$CURATOR_NODE"
+  ); then
+    echo "[rc11-promote-crash] FAIL: node $CURATOR_NODE is not back in the network" >&2
+    [ "$status" -ne 0 ] || exit 1
+  fi
+}
+trap restore_node EXIT
+
 # How many of the asset's triples node 5 reads from shared memory. In a complete
 # run the suite before this one may have restarted node 5, so it gets time.
 shared_triples() { # <stamp of the asset>
@@ -123,6 +141,7 @@ interrupt_a_share() { # <try> <triples>
     esac
     [ "$(date +%s)" -lt "$deadline" ] || fail "job $job_id did not start within 15s: $view"
   done
+  node_killed=1
   kill -9 "$worker_pid" "$supervisor_pid" 2>/dev/null || warn "kill -9 reported a missing process"
   started_at=$(devnet_json_field "$view" '.startedAt')
   log "try $1: job $job_id was running since $started_at; SIGKILL to worker $worker_pid and supervisor $supervisor_pid"
