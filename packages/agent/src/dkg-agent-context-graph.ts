@@ -27,7 +27,7 @@ import { BEACON_ACCESS_POLICY_CURATED } from './swm/cg-discovery-beacon.js';
 import { toLibp2pPeerId } from './p2p/peer-id.js';
 import { LOCAL_ACCESS_OPEN, LOCAL_ACCESS_CURATED, EVM_PUBLISH_CURATED, EVM_PUBLISH_OPEN, MAX_CONTEXT_GRAPH_PARTICIPANT_AGENTS } from './dkg-agent-constants.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
-import { beginContextGraphRegistration, endPendingContextGraphRegistration, LocalContextGraphRegistrationStatusStore, requireNoRunningRegistration, whileRegistering } from './local-context-graph-registration-status.js';
+import { beginContextGraphRegistration, endPendingContextGraphRegistration, LocalContextGraphRegistrationStatusStore, requireMembersChangeable, requireNoRunningRegistration, whileRegistering } from './local-context-graph-registration-status.js';
 import { storeAdmissionRetrier } from './store-admission-retry.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { createLocalContextGraphOriginMembershipRecord } from './local-context-graph-provenance.js';
@@ -1565,8 +1565,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     delegation?: SignedAgentDelegation,
   ): Promise<PreparedContextGraphAgentInviteMutation> {
     this.contextGraphJoinAdmissionLockManager.assertHeld(contextGraphId, admissionLockToken);
-    const ethAddrRe = /^0x[0-9a-fA-F]{40}$/;
-    if (!ethAddrRe.test(agentAddress)) {
+    if (!/^0x[0-9a-fA-F]{40}$/.test(agentAddress)) {
       throw new Error(`Invalid Ethereum address: "${agentAddress}".`);
     }
     const normalizedAgentAddress = ethers.getAddress(agentAddress);
@@ -1584,6 +1583,7 @@ export class ContextGraphMethods extends DKGAgentBase {
       );
     }
     this.assertCallerIsOwner(owner, callerAgentAddress, 'manage invitations');
+    await requireMembersChangeable(this.contextGraphRegistrationsInFlight, contextGraphId, this.subscribedContextGraphs.get(contextGraphId)?.onChainId, () => this.readLocalContextGraphRegistrationStatus(contextGraphId));
 
     const existingParticipants = await this.getPrivateContextGraphParticipants(contextGraphId);
     const alreadyAllowed = existingParticipants?.some(
@@ -1865,8 +1865,7 @@ export class ContextGraphMethods extends DKGAgentBase {
   ): Promise<void> {
     this.contextGraphJoinAdmissionLockManager.assertHeld(contextGraphId, admissionLockToken);
     const ctx = createOperationContext('system');
-    const ethAddrRe = /^0x[0-9a-fA-F]{40}$/;
-    if (!ethAddrRe.test(agentAddress)) {
+    if (!/^0x[0-9a-fA-F]{40}$/.test(agentAddress)) {
       throw new Error(`Invalid Ethereum address: "${agentAddress}".`);
     }
     const normalizedAgentAddress = ethers.getAddress(agentAddress);
@@ -1884,6 +1883,7 @@ export class ContextGraphMethods extends DKGAgentBase {
       );
     }
     this.assertCallerIsOwner(owner, callerAgentAddress, 'manage participants');
+    await requireMembersChangeable(this.contextGraphRegistrationsInFlight, contextGraphId, this.subscribedContextGraphs.get(contextGraphId)?.onChainId, () => this.readLocalContextGraphRegistrationStatus(contextGraphId));
 
     const cgMetaGraph = contextGraphMetaGraphUri(contextGraphId);
     const contextGraphUri = contextGraphDataGraphUri(contextGraphId);

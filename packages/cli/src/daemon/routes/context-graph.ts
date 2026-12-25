@@ -17,6 +17,7 @@ import { parseContextGraphListQuery } from './context-graph-list-query.js';
 // extraction driver.
 
 import { catchupShuttingDownResponse, catchupAuthorityUnavailableResponse, authorityUnavailableResponse } from './context-graph-catchup-responses.js';
+import { registrationPendingBody, respondMemberChangeError } from './context-graph-registration-pending.js';
 import {
   createServer,
   type IncomingMessage,
@@ -402,7 +403,9 @@ function classifyRegisterContextGraphError(err: unknown): { status: number; body
   if (isRetryableContextGraphAuthorityUnavailableError(err)) {
     return { status: 503, body: { error: sanitizeRpcMessage(msg), code: err.code, retryable: true } };
   }
-  // Not a 409: clients take that as "registered" and go on to publish.
+  // Neither is a 409: clients take that as "registered" and go on to publish.
+  const pending = registrationPendingBody(err);
+  if (pending) return { status: 503, body: { ...pending } };
   const code = (err as { code?: unknown } | null | undefined)?.code;
   if (code === 'CONTEXT_GRAPH_NAME_TAKEN') return { status: 403, body: { error: msg, code } };
   if (isPcaUnavailableError(err) || /DKGPublishingConvictionNFT (?:is )?not deployed on this Hub/i.test(msg)) {
@@ -1143,8 +1146,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       await agent.inviteAgentToContextGraph(resolvedContextGraphId, agentAddress, requestAgentAddress);
       return jsonResponse(res, 200, { ok: true, contextGraphId: resolvedContextGraphId, agentAddress });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return jsonResponse(res, 400, { error: msg });
+      return respondMemberChangeError(res, err);
     }
   }
 
@@ -1168,8 +1170,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       await agent.removeAgentFromContextGraph(resolvedContextGraphId, agentAddress, requestAgentAddress);
       return jsonResponse(res, 200, { ok: true, contextGraphId: resolvedContextGraphId, agentAddress });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return jsonResponse(res, 400, { error: msg });
+      return respondMemberChangeError(res, err);
     }
   }
 
@@ -1453,8 +1454,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       await agent.approveJoinRequest(resolvedContextGraphId, agentAddress, requestAgentAddress);
       return jsonResponse(res, 200, { ok: true, status: 'approved', agentAddress });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return jsonResponse(res, 400, { error: msg });
+      return respondMemberChangeError(res, err);
     }
   }
 

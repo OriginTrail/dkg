@@ -13,7 +13,7 @@ import { shortRpcText, type BeforeRegistrationBroadcast, type ChainAdapter, type
 import { runBoundedOperation } from './bounded-operation.js';
 import { LOCAL_ACCESS_CURATED } from './dkg-agent-constants.js';
 import { agentsMissingFrom, findOwnContextGraphRegistration, listAgents, type ContextGraphNameClaim, type NameLookupChain } from './context-graph-registered-name.js';
-import type { SentRegistrationRecord } from './local-context-graph-registration-status.js';
+import { ContextGraphRegistrationPendingError, type SentRegistrationRecord } from './local-context-graph-registration-status.js';
 
 type OpenRegistrationChain = NameLookupChain
   & Pick<ChainAdapter, 'chainId' | 'readFinalizedRegistryPastNonce' | 'resendContextGraphRegistration'>;
@@ -75,7 +75,8 @@ export async function sendOpenContextGraphRegistrationAgain(
 /**
  * What the transaction says differently from the graph on this node and from the call, one sentence
  * each, or an empty text. Its participants get the content of a private graph, and a public one
- * stays public, so what the owner has changed since must not come on chain.
+ * stays public, so nothing but what is wanted now may come on chain. Members can't be changed on this
+ * node meanwhile, but the call can name other policies, and metadata of another node can arrive.
  */
 async function outdatedIn(call: SentContextGraphRegistrationCall | undefined, claim: ContextGraphNameClaim, named: NamedRegistrationOptions): Promise<string> {
   if (call === undefined) return ' What it registers can\'t be read.';
@@ -118,33 +119,33 @@ export function openContextGraphRegistrationError(
   contextGraphId: string,
   sent: SentRegistrationRecord | undefined,
   open: OpenContextGraphRegistration | undefined,
-): Error {
+): ContextGraphRegistrationPendingError {
   const pending = `Context graph "${contextGraphId}" has a pending registration outcome`;
   if (open === undefined || open.own !== null) {
-    return new Error(`${pending}, and the check of it did not finish now. Try again in a moment.`);
+    return new ContextGraphRegistrationPendingError(`${pending}, and the check of it did not finish now. Try again in a moment.`, true);
   }
   if (sent === undefined) {
-    return new Error(
+    return new ContextGraphRegistrationPendingError(
       `${pending}: a registration was sent before, or may have been, and it is not on chain. This node has no record of ` +
       'its transaction and can\'t tell whether it may still be mined, so it sends no second one. Registering again checks ' +
-      'the chain. If the transactions of the node\'s wallet show that it was never mined, create the graph under another id.',
+      'the chain. If the transactions of the node\'s wallet show that it was never mined, create the graph under another id.', false,
     );
   }
   const { notMined, outdated } = open;
   const transaction = `transaction ${sent.txHash} of wallet ${sent.from} with nonce ${sent.nonce} on ${sent.chainId}`;
   if (outdated !== undefined) {
-    return new Error(
+    return new ContextGraphRegistrationPendingError(
       `${pending}: ${transaction} is not known to be mined. It registers the graph as it was then, so it is not sent again, ` +
       `but it may still be mined.${outdated} To settle this now, make any other transaction with wallet ${sent.from}, for example ` +
       `send 0 to itself (with nonce ${sent.nonce}, if you can choose it), wait until its block is final, which takes from a few ` +
       'minutes to half an hour, and register again. The graph is then registered with the members and policies it has at that ' +
-      'time. If you only added members or named another policy, you can also undo that, register again and change it afterwards.',
+      'time. If only the policies in this call are different, you can also register again with those of that transaction.', false,
     );
   }
   const reason = notMined === undefined ? '' : ` Sending it again did not get it mined now: ${shortRpcText(notMined instanceof Error ? notMined.message : String(notMined)).replace(/\.$/u, '')}.`;
-  return new Error(
+  return new ContextGraphRegistrationPendingError(
     `${pending}: ${transaction} is not known to be mined, and it may still be.${reason} Registering again checks the chain and sends the same transaction again, which ` +
     'can\'t cost twice. If another transaction has used that nonce, the node sends a new registration once its block is ' +
-    'final, which takes from a few minutes to half an hour.',
+    'final, which takes from a few minutes to half an hour.', true,
   );
 }

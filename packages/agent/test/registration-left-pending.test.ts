@@ -158,10 +158,12 @@ async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord
   return {
     ...script, register, status, agent: () => agent,
     restart: async () => { agent = await node(chain, store); },
-    /** Registering again leaves the graph pending and sends nothing. */
+    /** Registering again leaves the graph pending and sends nothing. The same call can succeed later, or needs a step before. */
     staysPending: async (reason: RegExp = /may still be|check of it/, named: object = {}) => {
       const before = state.sent.length;
-      const error: Error = await register(named).catch((cause: Error) => cause);
+      const error = await register(named).catch((cause: Error) => cause);
+      const needsAStep = /is not sent again|no record of its transaction/.test(error.message);
+      expect(error).toMatchObject({ code: 'CONTEXT_GRAPH_REGISTRATION_PENDING', retryable: !needsAStep });
       expect(error.message).toContain('has a pending registration outcome');
       expect(error.message).toMatch(reason);
       expect(state.sent).toHaveLength(before);
@@ -233,9 +235,9 @@ describe('a registration that is left pending', () => {
     expect([state.sent.length, state.graphs]).toEqual([1, 1]);
   });
 
-  describe('when the owner has changed the graph since', () => {
+  describe('when the graph has changed since', () => {
     const [ANA, BEN, CEM, DEA] = ['a1', 'b2', 'c3', 'd4'].map((byte) => ethers.getAddress(`0x${byte.repeat(20)}`)) as [string, string, string, string];
-    /** What adding or removing a member leaves in the graph's metadata. */
+    /** Members change here only with the metadata of another node of the same owner. */
     const note = async (agent: any, predicate: string, member: string): Promise<void> => {
       await agent.store.insert([{ graph: `did:dkg:context-graph:${ID}/_meta`, subject: `did:dkg:context-graph:${ID}`, predicate, object: `"${member}"` }]);
       agent.contextGraphMetaProjection.markDirty(ID);
@@ -243,7 +245,7 @@ describe('a registration that is left pending', () => {
     const lower = (agents: readonly string[] = []) => agents.map((agent) => agent.toLowerCase()).sort();
 
     it.each([
-      ['a member was removed', async (agent: any, wallet: string) => agent.removeAgentFromContextGraph(ID, BEN, wallet),
+      ['a member was removed', async (agent: any) => note(agent, DKG_ONTOLOGY.DKG_REVOKED_AGENT, BEN),
         `Only in that transaction: ${BEN}. To settle this now`, [ANA]],
       ['a member was added', async (agent: any) => note(agent, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, CEM),
         `Only on this node: ${CEM}. To settle this now`, [ANA, BEN, CEM]],
@@ -252,12 +254,13 @@ describe('a registration that is left pending', () => {
       const first = lower(state.sent[0]!.params.participantAgents);
       expect(first).toEqual(expect.arrayContaining(lower([ANA, BEN])));
       state.again = 'mined';
-      await change(agent(), wallet);
+      await change(agent());
 
       const answer = await staysPending(/is not sent again, but it may still be mined/);
       expect(answer).toContain(differs);
       expect(answer).toContain(`make any other transaction with wallet ${wallet}, for example send 0 to itself (with nonce 5, if you can choose it)`);
       expect(answer).toContain('registered with the members and policies it has at that time');
+      expect(answer).toMatch(/you can also register again with those of that transaction\.$/);
       expect(answer).not.toContain('sends the same transaction again');
       expect(state.sentAgain).toHaveLength(0);
       expect(state.graphs).toBe(0);
@@ -274,19 +277,22 @@ describe('a registration that is left pending', () => {
     it('is not sent again by the first publish, either', async () => {
       const { agent, wallet, state, status } = await leftOpen('no answer', { members: [ANA] });
       state.again = 'mined';
-      await agent().removeAgentFromContextGraph(ID, ANA, wallet);
+      await note(agent(), DKG_ONTOLOGY.DKG_REVOKED_AGENT, ANA);
       await expect(agent().ensureRegisteredForPublish(ID, { callerAgentAddress: wallet })).rejects.toThrow(`Only in that transaction: ${ANA}.`);
       expect([state.sent.length, state.sentAgain.length]).toEqual([1, 0]);
       expect(await status()).toBe('pending');
     });
 
-    it('sees a removal that ends while the wallet is busy, and lets none begin until it is done', async () => {
+    it('sees a change that arrives while the wallet is busy, and lets no removal begin until it is done', async () => {
       const { chain, agent, wallet, staysPending, state } = await leftOpen('no answer', { members: [ANA, BEN] });
       state.again = 'mined';
       const resend = (chain as any).resendContextGraphRegistration;
       Object.assign(chain, {
         resendContextGraphRegistration: async (...args: unknown[]) => {
-          await expect(agent().removeAgentFromContextGraph(ID, BEN, wallet)).rejects.toThrow('authority is unavailable');
+          await expect(agent().removeAgentFromContextGraph(ID, BEN, wallet)).rejects.toMatchObject({
+            code: 'CONTEXT_GRAPH_REGISTRATION_PENDING', retryable: true, message: expect.stringMatching(/is being registered on chain now/),
+          });
+          await expect(agent().registerContextGraph(ID, { callerAgentAddress: wallet })).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_REGISTRATION_PENDING', retryable: true });
           await note(agent(), DKG_ONTOLOGY.DKG_REVOKED_AGENT, ANA);
           return resend(...args);
         },
@@ -345,6 +351,69 @@ describe('a registration that is left pending', () => {
       state.sent[0]!.params = { ...state.sent[0]!.params, nameHash: `0x${'0'.repeat(64)}` };
       expect(await staysPending()).toContain('It registers another name.');
       expect(state.sentAgain).toHaveLength(0);
+    });
+  });
+
+  describe('the members of a graph whose registration is open', () => {
+    const LEAVES = ethers.getAddress(`0x${'a1'.repeat(20)}`);
+    const open = async () => {
+      const script = await leftOpen('no answer', { members: [LEAVES] });
+      const { agent, chain, wallet } = script;
+      const joiner: string = (await agent().registerAgent('joiner', { framework: 'test' })).agentAddress;
+      const authority = vi.spyOn(agent(), 'resolveRegisteredContextGraphAuthority');
+      return {
+        ...script, joiner, authority,
+        onChain: async () => (await chain.getContextGraphParticipantAgents(1n))!.map((member: string) => member.toLowerCase()),
+        change: {
+          add: () => agent().inviteAgentToContextGraph(ID, joiner, wallet),
+          remove: () => agent().removeAgentFromContextGraph(ID, LEAVES, wallet),
+          approve: () => agent().approveJoinRequest(ID, joiner, wallet),
+        },
+        asksToJoin: async () => {
+          await agent().storePendingJoinRequest(ID, await agent().signJoinRequest(ID, joiner), 'joiner', { emitNotification: false });
+        },
+      };
+    };
+
+    it.each(['add', 'remove', 'approve'] as const)('change only after it is registered again: %s', async (how) => {
+      const { agent, joiner, change, asksToJoin, authority, onChain, state, register, status } = await open();
+      if (how === 'approve') await asksToJoin();
+      const members = await agent().getContextGraphParticipantAgentAddresses(ID);
+      authority.mockClear();
+
+      const refusal = await change[how]().catch((error: Error) => error);
+      expect(refusal).toMatchObject({ code: 'CONTEXT_GRAPH_REGISTRATION_PENDING', retryable: false });
+      expect(refusal.message).toBe(`The registration of context graph "${ID}" is still open, so its members can't be changed yet. Register the graph again first, then change the members.`);
+      expect(authority).not.toHaveBeenCalled();
+      expect(await agent().getContextGraphParticipantAgentAddresses(ID)).toEqual(members);
+      if (how === 'approve') expect(await agent().getJoinRequestStatus(ID, joiner)).toBe('pending');
+
+      // Nothing has changed, so registering again sends the same transaction with all members.
+      state.again = 'mined';
+      await expect(register()).resolves.toMatchObject({ onChainId: '1' });
+      expect([state.sent.length, state.sentAgain.length, await status()]).toEqual([1, 1, 'registered']);
+      expect(await onChain()).toEqual(expect.arrayContaining([LEAVES.toLowerCase()]));
+      await change[how]();
+      expect((await onChain()).includes(LEAVES.toLowerCase())).toBe(how !== 'remove');
+      expect((await onChain()).includes(joiner.toLowerCase())).toBe(how !== 'remove');
+    });
+
+    it('change without that when the node has learned its number from the chain', async () => {
+      const { agent, chain, change, mineFirst, onChain, status } = await open();
+      await mineFirst();
+      await expect(change.remove()).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_REGISTRATION_PENDING' });
+      const [name] = [agent().contextGraphNameCommitment(ID)];
+      expect((await chain.resolveContextGraphIdsByNameHashes([name])).get(name)).toBe(1n);
+      agent().stageOnChainContextGraphBindingFromNameHash(name, '1');
+      await change.remove();
+      expect(await onChain()).not.toContain(LEAVES.toLowerCase());
+      expect(await status()).toBe('pending');
+    });
+
+    it('are the business of the owner only', async () => {
+      const { agent } = await open();
+      await expect(agent().removeAgentFromContextGraph(ID, LEAVES, LEAVES)).rejects.toThrow(/manage participants/);
+      await expect(agent().inviteAgentToContextGraph(ID, LEAVES, LEAVES)).rejects.toThrow(/manage invitations/);
     });
   });
 

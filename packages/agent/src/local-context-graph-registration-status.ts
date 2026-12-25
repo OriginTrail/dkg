@@ -16,9 +16,43 @@ export type LocalContextGraphRegistrationStatus =
   | 'pending'
   | 'registered';
 
+/**
+ * The registration of a graph has begun, and how it ends is not known here yet. The code is part of
+ * the HTTP answers. `retryable` says that the same call can succeed later without another step.
+ */
+export class ContextGraphRegistrationPendingError extends Error {
+  readonly code = 'CONTEXT_GRAPH_REGISTRATION_PENDING';
+
+  constructor(message: string, readonly retryable: boolean) {
+    super(message);
+    this.name = 'ContextGraphRegistrationPendingError';
+  }
+}
+
 /** Only one registration of a graph runs at a time: a second one could pay again. */
 export function requireNoRunningRegistration(running: ReadonlySet<string>, contextGraphId: string): void {
-  if (running.has(contextGraphId)) throw new Error(`Context graph "${contextGraphId}" registration is already in flight`);
+  if (running.has(contextGraphId)) throw new ContextGraphRegistrationPendingError(`Context graph "${contextGraphId}" registration is already in flight`, true);
+}
+
+/**
+ * Members are changed on chain first, so not while it is open whether the graph is there. A node
+ * that has learned the graph's number from the chain in the meantime can change them.
+ */
+export async function requireMembersChangeable(
+  running: ReadonlySet<string> | undefined,
+  contextGraphId: string,
+  knownNumber: string | undefined,
+  readStatus: () => Promise<LocalContextGraphRegistrationStatus | null>,
+): Promise<void> {
+  if (running?.has(contextGraphId)) {
+    throw new ContextGraphRegistrationPendingError(`Context graph "${contextGraphId}" is being registered on chain now. Change its members when that has ended.`, true);
+  }
+  if (knownNumber === undefined && await readStatus() === 'pending') {
+    throw new ContextGraphRegistrationPendingError(
+      `The registration of context graph "${contextGraphId}" is still open, so its members can't be changed yet. ` +
+      'Register the graph again first, then change the members.', false,
+    );
+  }
 }
 
 /**
