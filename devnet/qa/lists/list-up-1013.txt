@@ -1,0 +1,2 @@
+# An update that skips releases: every node of a network on v10.1.3 restarts on this build with its data.
+run upgrade-from-1013 6600 DEVNET_UPGRADE_FROM=v10.1.3 DEVNET_UPGRADE_RESULTS=/tmp/upgrade-1013 ./scripts/devnet-test-upgrade.sh
