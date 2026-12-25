@@ -25,8 +25,8 @@
  *   3. put back through the node, it takes its turns again. (`afterAll` puts it
  *      back too, should a test fail in between.)
  *
- * Blocks are mined one by one, a second of chain time each as on the running
- * devnet: no time warp, so other suites on the same network aren't disturbed.
+ * Blocks are mined one by one, at least a second of chain time each: the chain's
+ * clock runs a few minutes ahead afterwards, far less than an epoch.
  *
  * Run:
  *   ./scripts/devnet.sh clean

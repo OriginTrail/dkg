@@ -37,9 +37,9 @@ There is no skip: the suite passes or it fails.
 
 Node 2 publishes a small public asset into `devnet-test`, so that a challenge
 can be drawn on a fresh network too. As soon as node 1 has proved a period, the
-suite mines the chain to the next one, one `evm_mine` per block and one second
-of chain time each. That is no time warp, so other suites on the same network
-aren't disturbed.
+suite mines the chain to the next one, one `evm_mine` per block and at least one
+second of chain time each. The chain's clock therefore runs a few minutes ahead
+afterwards, far less than an epoch.
 
 ## Run
 
