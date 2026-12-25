@@ -6295,6 +6295,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           this.vmReconcileRotationPolicy.prepare(
             { ...outcome.recovery, localCgId, onChainCgId: onChainCgId.toString() },
             candidateMembershipAfter,
+            batchRecord.curatorRosterConfirmed,
           );
         } else if (turn === 'settle'
           && this.vmReconcileRecoveryTargetMatches(batchTarget, outcome.recovery)) {
