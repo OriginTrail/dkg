@@ -148,6 +148,7 @@ import {
   deactivateRfc64CatalogOwnedProjectionV1 as deactivateExactOwnedPublicProjection,
   deriveRfc64PublicSwmGraphV1 as derivePublicSwmGraph,
   planRfc64CatalogOwnedRowRemovalV1 as planOwnedRowRemoval,
+  releaseRfc64SupersededCatalogRowsV1 as releaseSupersededRows,
   restoreRfc64SemanticTransitionV1 as restoreSemanticTransitionV1,
   snapshotRfc64SemanticTransitionV1 as snapshotSemanticTransitionV1,
   transitionLocationFromRfc64RemovalV1 as transitionLocationFromRemoval,
@@ -453,6 +454,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
     signal: AbortSignal | undefined,
     failureMessage: string,
     rollback?: (cause: unknown) => Promise<void>,
+    release?: (supersededKaIds: readonly KaIdV1[]) => Promise<void>,
   ): Promise<Readonly<{
     transaction: Rfc64PublicCatalogNativePrecommitTransactionV1 | null;
     afterAppliedHead: ((
@@ -480,6 +482,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         } else if (isAppliedHeadLifecycleV1<TPostHeadExtension>(returned)) {
           transaction = returned.transaction;
           afterAppliedHead = returned.afterAppliedHead;
+          await release?.(returned.supersededKaIds ?? []);
         } else {
           throw new TypeError('catalog applied-head precommit returned an invalid lifecycle');
         }
@@ -1362,6 +1365,8 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           cause,
           'catalog applied-head precommit',
         ),
+        (kaIds) => releaseSupersededRows(this.options.store, trustedCatalogScope.contextGraphId,
+          [...predecessorRows, ...preparedRows.map(({ row }) => row)], transitionJournal, kaIds),
       );
 
       let appliedHeadStatus: 'applied' | 'existing';
