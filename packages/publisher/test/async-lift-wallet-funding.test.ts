@@ -453,3 +453,38 @@ describe('refusedTransactionCostWei', () => {
     expect(refusedTransactionCostWei(hostile)).toBeUndefined();
   });
 });
+
+describe('a refusal that names the wallet it was for', () => {
+  const naming = (wallet: unknown) => Object.assign(new Error(STATED.message), { refusedWalletAddress: wallet });
+
+  it('keeps out only the named wallet, also when a wrapper carries the refusal, and says when to try again', () => {
+    const { funding } = gate();
+    expect(funding.recordRefusal('w1', new Error('registration failed', { cause: naming('0xPAYER') }))).toBe(1_000_000 + BASE);
+    expect(funding.mayClaim('w1')).toBe(true);
+    expect(funding.mayClaim('0xpayer')).toBe(false);
+  });
+
+  it('leaves the pace to the claiming wallet when that is the one refused, in any spelling, or when none is readable', () => {
+    const unreadable = Object.defineProperty(new Error(STATED.message), 'refusedWalletAddress', { get: () => { throw new Error('no'); } });
+    for (const refusal of [STATED, naming('0XAB'), naming(''), naming(7), unreadable]) {
+      const { funding } = gate();
+      expect(funding.recordRefusal('0xab', refusal)).toBe(0);
+      expect(funding.mayClaim('0xab')).toBe(false);
+    }
+  });
+
+  it('doubles the wait of a wallet outside the queue up to the longest, and starts over after a quiet hour', () => {
+    const g = gate();
+    let now = 1_000_000;
+    const waits = Array.from({ length: 7 }, () => {
+      const wait = g.funding.recordRefusal('w1', naming('0xpayer')) - now;
+      g.advance(wait);
+      now += wait;
+      return wait;
+    });
+    expect(waits).toEqual([BASE, 2 * BASE, 4 * BASE, 8 * BASE, 16 * BASE, MAX, MAX]);
+    g.advance(EVIDENCE_TTL);
+    now += EVIDENCE_TTL;
+    expect(g.funding.recordRefusal('w1', naming('0xpayer')) - now).toBe(BASE);
+  });
+});
