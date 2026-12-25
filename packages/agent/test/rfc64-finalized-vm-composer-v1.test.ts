@@ -250,6 +250,7 @@ describe('RFC-64 finalized VM placement composition', () => {
     expect(composed.materializations).toEqual([]);
     expect(composed.existingMaterializationChecks).toEqual([{
       candidate: requestFor([newerSwm]).inventory.rows[0],
+      reason: 'newer-row',
     }]);
 
     const stalePlacement = await createPlacement(KA_2, ROOT_2, true, '1');
@@ -311,17 +312,20 @@ describe('RFC-64 finalized VM placement composition', () => {
     });
   });
 
-  it('requires every finalized private author asset to be present in the catalog', async () => {
+  it('asks for a held copy of every finalized private author asset without a row in this lane', async () => {
     const placement = await createPlacement(KA_1, ROOT_1);
     const request = requestFor([placement]);
+    const otherLane = request.inventory.rows[1]!;
 
-    expect(() => composeFinalizedVmSetV1({
+    const composed = composeFinalizedVmSetV1({
       ...request,
-      finalizedContextGraph: {
-        ...request.finalizedContextGraph,
-        accessPolicy: 1,
-      },
-    })).toThrow(/known-incomplete: no-authorized-provider/u);
+      finalizedContextGraph: { ...request.finalizedContextGraph, accessPolicy: 1 },
+    });
+    expect(composed.rows.map(({ ual: held }) => held)).toEqual([ual(1n)]);
+    expect(composed.existingMaterializationChecks).toEqual([{ candidate: otherLane, reason: 'no-row' }]);
+
+    // In a public graph a lane needs no copy of what it has no row for.
+    expect(composeFinalizedVmSetV1(request).existingMaterializationChecks).toEqual([]);
   });
 
   it('accepts the legacy completeness option without allowing it to weaken private policy', async () => {
@@ -336,13 +340,13 @@ describe('RFC-64 finalized VM placement composition', () => {
       ...publicRequest,
       requireCompleteAuthorSet: true,
     }).rows).toHaveLength(1);
-    expect(() => composeFinalizedVmSetV1({
+    expect(composeFinalizedVmSetV1({
       ...publicRequest,
       finalizedContextGraph: {
         ...publicRequest.finalizedContextGraph,
         accessPolicy: 1,
       },
-    })).toThrow(/known-incomplete: no-authorized-provider/u);
+    }).existingMaterializationChecks).toMatchObject([{ candidate: { kaId: KA_2 }, reason: 'no-row' }]);
   });
 });
 
