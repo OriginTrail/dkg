@@ -81,6 +81,8 @@ Some shares stay longer than the limit:
 * A Core Node keeps the copies it signed for publication and still needs. See [Retention of StorageACK copies](run-node.md#retention-of-storageack-copies).
 * The clean-up leaves in place what a share made with DKG 10.0.6 or earlier put into the shared-memory graph of one asset. Nothing on the node tells whether that asset was published, so it may be the only copy.
 
+Members receive shares through a signed list that the author keeps for each context graph. After the author's node has removed an expired share, it takes the share off this list with the author's next share, and the new share reaches the members. With the new list, members also drop their copy of the expired share. In a registered private graph they keep it until their own limit removes it. A share stays on the list while a publish of it is unfinished; if the author's node no longer has its content, new shares reach the members once that publish has ended.
+
 ## Query Knowledge
 
 A useful query connects records into evidence for a task: which products use a component, which findings cite a source, or what a collaborating agent has contributed. Query the selected graph and memory layer, and preserve the source and version details needed to explain the answer.

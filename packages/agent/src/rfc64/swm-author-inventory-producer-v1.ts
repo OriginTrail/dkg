@@ -31,6 +31,7 @@ import {
 } from './control-envelope-signer-v1.js';
 import { coordinateSwmInventoryMutationV1 } from './swm-author-inventory-coordinator-v1.js';
 import {
+  isExpectedSwmInventoryRowV1,
   prepareSwmInventoryRemovalInputV1,
   prepareSwmInventoryUpsertInputV1,
   RFC64_SWM_AUTHOR_INVENTORY_PRODUCER_MAX_CAS_ATTEMPTS_V1,
@@ -217,11 +218,7 @@ export async function removeRfc64SwmAuthorInventoryRowV1(
   const mutation = Object.freeze({ kind: 'remove' as const, kaUal: prepared.expectedRow.kaUal });
   return coordinateFlatMutationV1<RemoveRfc64SwmAuthorInventoryResultV1>(inventory, prepared, 'removal', (current, attempt) => {
     const currentRow = current?.rows.find(({ kaUal }) => kaUal === prepared.expectedRow.kaUal);
-    if (
-      currentRow === undefined
-      || currentRow.assertionVersion !== prepared.expectedRow.assertionVersion
-      || currentRow.sealDigest !== prepared.expectedRow.sealDigest
-    ) {
+    if (!isExpectedSwmInventoryRowV1(currentRow, prepared.expectedRow)) {
       return Object.freeze({
         kind: 'return' as const,
         result: Object.freeze({ status: 'absent' as const, attempts: attempt, snapshot: current }),
