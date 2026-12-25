@@ -1,0 +1,7 @@
+# A newer share stays when an older version's publish or update arrives; our own "not sent" error.
+run agent-types 600 pnpm --filter @origintrail-official/dkg-agent exec tsc --noEmit -p tsconfig.json
+run publisher-types 600 pnpm --filter @origintrail-official/dkg-publisher exec tsc --noEmit -p tsconfig.json
+run update-unit 900 pnpm --filter @origintrail-official/dkg-publisher exec vitest run --config vitest.unit.config.ts test/ka-graph-update-handler.test.ts test/ka-update-new-owner.test.ts
+run update-chain 1200 pnpm --filter @origintrail-official/dkg-publisher exec vitest run test/ka-update.test.ts test/update-handler-gh842.test.ts test/security-regressions.test.ts
+run gossip-unit 900 pnpm --filter @origintrail-official/dkg-agent exec vitest run --config vitest.unit.config.ts test/gossip-publish-handler.test.ts test/catalog-share-author-seal.test.ts test/oversize-filter.test.ts test/sync-peer-graph-holds.test.ts
+run gossip-chain 1200 pnpm --filter @origintrail-official/dkg-agent exec vitest run test/phase-sequences.test.ts test/adversarial-determinism.test.ts test/context-graph-metadata-placement.test.ts test/gossip-publish-handler.test.ts

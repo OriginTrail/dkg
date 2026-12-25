@@ -1,0 +1,2 @@
+# The breaks of the area daemon that no test noticed, once more with the new tests, part 1 of 1.
+run again-daemon-1 14000 python3 devnet/qa/mutants.py run devnet/qa/daemon2.patches 1 1
