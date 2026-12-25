@@ -156,13 +156,27 @@
     "command": "pnpm test:gate0:rfc64-persistence-lifecycle:unit"
   },
   {
-    "pattern": "devnet/_bootstrap/{suite-manifest,harness-json,harness-query,select-response,query-node}.test.ts",
+    "pattern": "devnet/{_bootstrap/{suite-manifest,harness-json,harness-query,select-response,query-node,node-lifecycle-ownership,node-lifecycle-readiness,node-lifecycle-shell,host-store-stats-evidence,oxigraph-cache},public-cg-hash-subscription/{wire,daemon,flows,catchup-jobs},swm-host-store-durability/log-frames,subscription-persist-restart/log-window,openclaw-persist-turn/settle,mixed-version/release-layout,answers-on-every-store/questions}.test.ts",
     "lane": "scripts",
-    "reason": "Pure devnet evidence parsing and manifest checks run in the required repository checks job, without starting a devnet",
+    "reason": "Pure devnet evidence parsing, suite helper and manifest checks run in the required repository checks job, without starting a devnet",
     "cadence": "required",
     "command": "pnpm test:devnet:manifest",
     "layer": "repository tooling",
     "prerequisites": ["pnpm frozen install"]
+  },
+  {
+    "pattern": "devnet/_bootstrap/rfc64-evidence.test.ts",
+    "lane": "inventory-windows",
+    "reason": "Evidence file checks run on the Windows inventory evidence leg and on the Linux tornado-agent sidecar shard, which also runs the POSIX-only cases",
+    "cadence": "required",
+    "command": "pnpm test:devnet:rfc64-evidence"
+  },
+  {
+    "pattern": "devnet/{*/automated,answers-on-every-store/watch,node-store-persistence/chain-log-follows,rich-scenario/private-graph}.test.ts",
+    "lane": "devnet",
+    "reason": "Each suite of devnet/suites.json runs every night on a devnet of its own (network-tests.yml); by hand against a running devnet",
+    "cadence": "nightly/manual",
+    "command": "resolve"
   },
   {
     "pattern": "devnet/**",
@@ -370,8 +384,8 @@
   {
     "pattern": "scripts/*test*.sh",
     "lane": "devnet",
-    "reason": "Executable shell test drivers; each script documents its node, chain and environment prerequisites",
-    "cadence": "manual",
+    "reason": "Executable shell test drivers; each script documents its node, chain and environment prerequisites, and devnet/suites.json says which ones run every night",
+    "cadence": "nightly/manual",
     "command": "bash {file}"
   },
   {
@@ -410,8 +424,8 @@
   {
     "pattern": "scripts/*soak*.sh",
     "lane": "devnet",
-    "reason": "Long-running operator soak drivers for isolated devnets; prerequisites are documented by each script",
-    "cadence": "manual",
+    "reason": "Long-running operator soak drivers for isolated devnets; prerequisites are documented by each script, and devnet/suites.json says which ones run every night",
+    "cadence": "nightly/manual",
     "command": "bash {file}"
   },
   {
