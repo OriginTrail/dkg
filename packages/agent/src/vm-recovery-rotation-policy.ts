@@ -9,9 +9,6 @@ export interface VmRecoveryRotationTarget extends OrdinalRecoveryTarget {
   readonly onChainCgId: string;
 }
 
-/** Peers that one round for a rested asset may try: one clear answer ends it. */
-const RESTED_ROUND_PEERS = 3;
-
 export type VmRecoveryTurnDecision = 'settle' | 'retain-for-stream-retry' | 'retain-for-next-pass';
 interface MutableRotationRecord {
   localCgId: string;
@@ -47,6 +44,8 @@ interface MutableRotationRecord {
    * curator from keeping its turn twice in a row.
    */
   streamSetbackPeerIds?: Set<string>;
+  /** Made while the asset had its pause: only the peers without an answer have a turn. */
+  duringPause?: true;
   failures: number;
   nextRetryAt: number;
 }
@@ -270,13 +269,29 @@ export class VmRecoveryRotationPolicy {
   resting(localCgId: string, onChainCgId: bigint, connectedPeerIds: readonly string[]): (ordinal: number) => boolean {
     this.missing?.noteConnected(localCgId, connectedPeerIds);
     const slot = { localCgId, onChainCgId: onChainCgId.toString() };
-    return (ordinal) => this.missing?.rests({ ...slot, ordinal }, connectedPeerIds) === true;
+    return (ordinal) => {
+      const rests = this.missing?.rests({ ...slot, ordinal }, connectedPeerIds) === true;
+      // The turns that a busy peer kept are over, and the record is free for another asset.
+      if (rests) this.forget({ ...slot, ordinal });
+      return rests;
+    };
   }
 
-  /** What a peer that was asked for the asset had. An asset that rests now gives its record to another. */
+  /** An operator starts a pass: no position of the graph rests. */
+  endPauses(localCgId: string): () => boolean {
+    this.missing?.endPauses(localCgId);
+    return () => false;
+  }
+
+  /** Whether a busy peer is not asked for the asset again inside the same fetch: it has rested, and has its next turn soon. */
+  asksOnce(target: VmRecoveryRotationTarget): boolean { return this.missing?.hasRested(target) === true; }
+
+  /** What a peer that was asked for the asset had. */
   noteAnswer(target: VmRecoveryRotationTarget, peerId: string, disposition: 'found' | 'clean-absent' | 'incomplete'): void {
-    if (disposition === 'found') this.missing?.forget(target);
-    else if (disposition === 'clean-absent' && this.missing?.noteMissing(target, peerId)) this.forget(target);
+    if (disposition === 'clean-absent') this.missing?.noteMissing(target, peerId);
+    if (disposition !== 'found') return;
+    this.missing?.noteAnswered(target.localCgId, peerId);
+    this.missing?.forget(target);
   }
 
   /** This node holds the asset at the position. */
@@ -343,7 +358,9 @@ export class VmRecoveryRotationPolicy {
 
     const fingerprint = this.fingerprint(target);
     let record = this.records.get(slotKey);
-    if (record && record.fingerprint !== fingerprint) {
+    // After the pause every peer has its turn again.
+    const duringPause = this.missing?.duringPause(target, candidatePeerIds);
+    if (record && (record.fingerprint !== fingerprint || (record.duringPause && !duringPause))) {
       this.records.delete(slotKey);
       record = undefined;
     }
@@ -371,15 +388,17 @@ export class VmRecoveryRotationPolicy {
     }
 
     if (!record) {
-      const round = this.missing?.nextRound(target, candidatePeerIds);
+      // Only what was stored here is looked at.
+      if (duringPause?.length === 0) return { slotKey, suppressed: true };
       const nextRecord: MutableRotationRecord = {
         localCgId: target.localCgId,
         onChainCgId: target.onChainCgId,
         ordinal: target.ordinal,
         fingerprint,
         phase: 'collecting',
-        candidatePeerIds: new Set(round ?? candidatePeerIds),
-        attemptedPeerIds: new Set(round?.slice(RESTED_ROUND_PEERS)),
+        candidatePeerIds: new Set(candidatePeerIds),
+        attemptedPeerIds: new Set(duringPause && candidatePeerIds.filter((peerId) => !duringPause.includes(peerId))),
+        ...(duringPause ? { duringPause: true } : {}),
         cleanAbsentPeerIds: new Set(),
         curatorRosterConfirmed,
         collectionDeadlineAt: now + this.options.maxBackoffMs,
@@ -609,6 +628,11 @@ export class VmRecoveryRotationPolicy {
         || unavailablePeerIds.has(candidatePeerId));
     const cleanAbsentFromEveryPeer = [...record.candidatePeerIds]
       .every((candidatePeerId) => record.cleanAbsentPeerIds.has(candidatePeerId));
+    if (scheduledEveryPeer && this.missing?.noteRoundOver(target)) {
+      // An asset that rests gives its record to another.
+      this.records.delete(slotKey);
+      return;
+    }
     if (cleanAbsentFromEveryPeer && record.curatorRosterConfirmed) {
       this.enterBackoff(slotKey, record, 'clean-absence');
     } else if (scheduledEveryPeer && record.curatorRosterConfirmed) {
