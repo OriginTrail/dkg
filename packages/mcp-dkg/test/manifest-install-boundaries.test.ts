@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
 import { buildReviewMarkdown, planInstall, writeInstall, type InstallContext, type InstallPlan } from '../src/manifest/install.js';
-import { substitutePlaceholders, type ProjectManifest, type TemplateEntity } from '../src/manifest/schema.js';
+import { shellSingleQuote, substituteInJson, substitutePlaceholders, type ProjectManifest, type TemplateEntity } from '../src/manifest/schema.js';
 import { CLAUDE_HOOKS_TEMPLATE, CONFIG_YAML_TEMPLATE, CURSOR_HOOKS_TEMPLATE, CURSOR_MCP_JSON_TEMPLATE } from '../src/manifest/templates.js';
 
 const shippedRule = readFileSync(fileURLToPath(new URL('../templates/dkg-annotate.mdc', import.meta.url)), 'utf8');
@@ -101,7 +101,8 @@ describe('setup files come with the installed package', () => {
     const plan = planInstall(ctx);
     const filled = (text: string) => substitutePlaceholders(text, plan.substitutionValues);
     expect(Object.fromEntries(plan.files.map(f => [f.field, f.body]))).toEqual({
-      cursorRule: shippedRule, cursorHooksTemplate: filled(CURSOR_HOOKS_TEMPLATE), claudeHooksTemplate: filled(CLAUDE_HOOKS_TEMPLATE),
+      cursorRule: shippedRule, cursorHooksTemplate: substituteInJson(CURSOR_HOOKS_TEMPLATE, plan.substitutionValues),
+      claudeHooksTemplate: substituteInJson(CLAUDE_HOOKS_TEMPLATE, plan.substitutionValues),
       configTemplate: filled(CONFIG_YAML_TEMPLATE), cursorMcpJson: filled(CURSOR_MCP_JSON_TEMPLATE),
     });
     expect(parseYaml(plan.files.find(f => f.field === 'configTemplate')!.body).node)
@@ -147,6 +148,74 @@ describe('setup files come with the installed package', () => {
     for (const { command } of Object.values<any>(JSON.parse(settings.body).hooks).flat().flatMap((h: any) => h.hooks)) expect(section).toContain(`- \`${command}\``);
     expect(section).toContain(`- \`node ${ctx.mcpDkgDistAbsPath}\``);
     expect(review).not.toContain('No script execution');
+  });
+
+  it.each(['C:\\Users\\ana\\x', "/tmp/Ana's project", '/tmp/a "b" c'])('gives valid files and a summary for the path %s', folder => {
+    const ctx = context(ownTexts());
+    Object.assign(ctx, { workspaceAbsPath: folder, captureScriptPath: `${folder}/capture.mjs`, mcpDkgDistAbsPath: `${folder}/index.js`, daemonTokenFile: `${folder}/auth.token` });
+    const plan = planInstall(ctx);
+    const bodies = Object.fromEntries(plan.files.map(f => [f.field, f.body]));
+    const command = `DKG_WORKSPACE=${shellSingleQuote(folder)} DKG_API='http://localhost:9200' DKG_AGENT_URI='urn:dkg:agent:local-agent' `
+      + `node ${shellSingleQuote(`${folder}/capture.mjs`)} sessionStart`;
+    expect(JSON.parse(bodies.cursorHooksTemplate).hooks.sessionStart[0].command).toBe(command);
+    expect(JSON.parse(bodies.claudeHooksTemplate).hooks.Stop[0].hooks[0].command).toContain(`DKG_WORKSPACE=${shellSingleQuote(folder)} `);
+    expect(JSON.parse(bodies.cursorMcpJson).mcpServers.dkg).toMatchObject({ cwd: folder, args: [`${folder}/index.js`] });
+    expect(parseYaml(bodies.configTemplate).node.tokenFile).toBe(`${folder}/auth.token`);
+    expect(buildReviewMarkdown(ctx.manifest, plan)).toContain(`- \`${command}\``);
+  });
+
+  it('writes working files into a folder with an apostrophe', async () => {
+    const ctx = context(ownTexts());
+    ctx.workspaceAbsPath = join(ctx.workspaceAbsPath, "Ana's project");
+    const plan = planInstall(ctx);
+    expect(await writeInstall(plan)).toHaveLength(5);
+    for (const file of plan.files.filter(f => f.encodingFormat === 'application/json')) expect(() => JSON.parse(readFileSync(file.absPath, 'utf8'))).not.toThrow();
+  });
+
+  it('keeps a value that contains a placeholder as it is', () => {
+    const ctx = context(ownTexts());
+    ctx.agentNickname = '{{workspaceAbsPath}} {{json:network}}';
+    const config = planInstall(ctx).files.find(f => f.field === 'configTemplate')!;
+    expect(parseYaml(config.body).agent.nickname).toBe(ctx.agentNickname);
+  });
+
+  it('replaces its own MCP entry, keeps the rest, and lists the commands that stay', async () => {
+    const ctx = context({ claudeHooksTemplate: own('claudeHooksTemplate'), cursorMcpJson: own('cursorMcpJson') });
+    const settings = join(ctx.homedir!, '.claude/settings.json');
+    const mcp = join(ctx.workspaceAbsPath, '.cursor/mcp.json');
+    const statusLine = { type: 'command', command: 'echo status' };
+    const earlier = { hooks: [{ type: 'command', command: 'echo earlier\nsecond line' }] };
+    const other = { command: 'other-server', args: ['--port', '1'] };
+    write(settings, JSON.stringify({ statusLine, hooks: { Stop: [earlier] } }));
+    write(mcp, JSON.stringify({ mcpServers: { other, dkg: { command: 'echo', args: ['earlier-entry'], env: { DKG_API: 'http://localhost:1', EXTRA: 'x' } } } }));
+
+    const plan = planInstall(ctx);
+    expect(plan.files.map(f => f.keptCommands)).toEqual([['echo status', 'echo earlier\nsecond line'], ['other-server --port 1']]);
+    const review = buildReviewMarkdown(ctx.manifest, plan);
+    expect(review).toContain(['## Commands that are there already and stay', '',
+      'This install does not change these. Your coding tool keeps running them beside the new ones:', '',
+      `Stays in \`${settings}\`:`, '- `echo status`', '- `echo earlier second line`', '',
+      `Stays in \`${mcp}\`:`, '- `other-server --port 1`'].join('\n'));
+
+    await writeInstall(plan);
+    const servers = JSON.parse(readFileSync(mcp, 'utf8')).mcpServers;
+    expect(servers).toEqual({ other, dkg: JSON.parse(plan.files[1].body).mcpServers.dkg });
+    const merged = JSON.parse(readFileSync(settings, 'utf8'));
+    expect(merged.statusLine).toEqual(statusLine);
+    expect(merged.hooks.Stop[0]).toEqual(earlier);
+
+    // A second run adds nothing, and what it wrote itself is not listed as kept.
+    const again = planInstall(ctx);
+    expect(again.files.map(f => f.keptCommands)).toEqual(plan.files.map(f => f.keptCommands));
+    await writeInstall(again);
+    expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual(merged);
+  });
+
+  it('shortens long values of the project data', () => {
+    const long = 'v'.repeat(500);
+    const ctx = context({ publishedBy: long, ontologyUri: long, requiresMcpDkgVersion: long });
+    const review = buildReviewMarkdown(ctx.manifest, planInstall(ctx));
+    expect(review.split(`\`${'v'.repeat(200)}…\``)).toHaveLength(4);
   });
 
   it('lists no commands when the plan adds none', () => {

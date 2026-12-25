@@ -169,6 +169,7 @@ import {
   planInstall as planInstallImpl,
   writeInstall as writeInstallImpl,
   buildReviewMarkdown as buildReviewMarkdownImpl,
+  plainValue,
   type InstallContext,
 } from '@origintrail-official/dkg-mcp/manifest/install';
 import { DkgClient } from '@origintrail-official/dkg-mcp/client';
@@ -642,6 +643,15 @@ async function handleFetchContextGraphAssetsRoute(
   } catch (err) {
     return respondReconcileError(res, err);
   }
+}
+
+/** Why the installed dkg-mcp doesn't fit the version a project's manifest asks for, or null when it does. */
+function mcpDkgVersionProblem(required: string | undefined): string | null {
+  const installed = required ? readMcpDkgVersion() : null;
+  if (!required || !installed || versionSatisfiesRange(installed, required)) return null;
+  return `This project asks for another version of @origintrail-official/dkg-mcp than the installed v${installed}. ` +
+    `To update, run: npm install -g @origintrail-official/dkg ` +
+    `(version named in the project's data: "${plainValue(required)}")`;
 }
 
 export async function handleContextGraphRoutes(ctx: RequestContext): Promise<void> {
@@ -1701,7 +1711,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
 
   // Both install routes work in the operator's own folders.
   if (req.method === 'POST' && /^\/api\/context-graph\/[^/]+\/manifest\/(plan-)?install$/.test(path)
-    && !requireNodeAdmin(authentication, res, `POST ${path}`, 'set up files on this computer')) return;
+    && !requireNodeAdmin(authentication, res, `POST ${path}`, 'set up files on the node\'s computer')) return;
 
   const manifestPlanInstallMatch = path.match(/^\/api\/context-graph\/([^/]+)\/manifest\/plan-install$/);
   if (req.method === 'POST' && manifestPlanInstallMatch) {
@@ -1746,19 +1756,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       // is absent OR when we can't read the local mcp-dkg version — the
       // latter is very rare (no resolution path) and erring-permissive
       // keeps existing deployments working.
-      if (fetched.requiresMcpDkgVersion) {
-        const installedVersion = readMcpDkgVersion();
-        if (installedVersion && !versionSatisfiesRange(installedVersion, fetched.requiresMcpDkgVersion)) {
-          return jsonResponse(res, 400, {
-            error:
-              `This project's manifest requires @origintrail-official/dkg-mcp ` +
-              `"${fetched.requiresMcpDkgVersion}", but the local installation is ` +
-              `v${installedVersion}. Upgrade mcp-dkg (e.g. \`pnpm add -g ` +
-              `@origintrail-official/dkg-mcp@${fetched.requiresMcpDkgVersion}\`) ` +
-              `before running install.`,
-          });
-        }
-      }
+      const versionProblem = mcpDkgVersionProblem(fetched.requiresMcpDkgVersion);
+      if (versionProblem) return jsonResponse(res, 400, { error: versionProblem });
       const manifest = {
         ...fetched,
         supportedTools: filteredSupportedTools,
@@ -1828,19 +1827,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       // (Codex tier-4k N30). Blocking here prevents the writeInstallImpl
       // step from spraying incompatible wiring onto disk that the local
       // mcp-dkg can't actually service.
-      if (fetched.requiresMcpDkgVersion) {
-        const installedVersion = readMcpDkgVersion();
-        if (installedVersion && !versionSatisfiesRange(installedVersion, fetched.requiresMcpDkgVersion)) {
-          return jsonResponse(res, 400, {
-            error:
-              `This project's manifest requires @origintrail-official/dkg-mcp ` +
-              `"${fetched.requiresMcpDkgVersion}", but the local installation is ` +
-              `v${installedVersion}. Upgrade mcp-dkg (e.g. \`pnpm add -g ` +
-              `@origintrail-official/dkg-mcp@${fetched.requiresMcpDkgVersion}\`) ` +
-              `before running install.`,
-          });
-        }
-      }
+      const versionProblem = mcpDkgVersionProblem(fetched.requiresMcpDkgVersion);
+      if (versionProblem) return jsonResponse(res, 400, { error: versionProblem });
       const manifest = {
         ...fetched,
         supportedTools: filteredSupportedTools,

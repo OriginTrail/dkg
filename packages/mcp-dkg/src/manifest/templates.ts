@@ -59,7 +59,8 @@ export function readCursorRuleTemplate(): string {
  * `{{sh:...}}` form so `substitutePlaceholders` POSIX-shell-quotes the
  * value. Unquoted interpolation would let a path containing `$(...)`,
  * backticks, or a space inject arbitrary commands into the hook that
- * runs on every Cursor event.
+ * runs on every Cursor event. The installer fills in each string of the
+ * parsed JSON (`substituteInJson`), so the quoted value stays valid JSON.
  */
 export const CURSOR_HOOKS_TEMPLATE = JSON.stringify(
   {
@@ -211,13 +212,13 @@ contextGraph: {{json:contextGraphId}}
 autoShare: true
 
 node:
-  api: {{daemonApiUrl}}
-  tokenFile: {{daemonTokenFile}}
+  api: {{json:daemonApiUrl}}
+  tokenFile: {{json:daemonTokenFile}}
 
 agent:
   # Cryptographic identity — derived from this machine's wallet address.
   # Same agent (you on this machine) across every project => the same uri.
-  uri: {{agentUri}}
+  uri: {{json:agentUri}}
   # Human-readable label rendered in UIs / tools. Free-form UTF-8, so
   # we emit it as a JSON scalar (YAML is a superset of JSON) — that's
   # the {{json:…}} placeholder form. Without it, a nickname containing

@@ -323,6 +323,14 @@ describe('join through the real client and filesystem installer', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe('{"theme":"keep"}');
     expect(output()).toContain('--skip-claude set');
   });
+  it('does not mention existing hooks for the same workspace, also when its path needs quotes', async () => {
+    workspace = path.join(root, "Ana's project");
+    fs.mkdirSync(workspace);
+    manifest.claudeHooksTemplate = template('{}');
+    expect(await join(['--no-subscribe'])).toBe(0);
+    expect(await join(['--no-subscribe'])).toBe(0);
+    expect(output()).not.toContain('already has DKG hooks');
+  });
   it.each(['foreign', 'matching', 'no-hooks', 'invalid'] as const)(
     'reviews %s Claude wiring before making changes',
     async (mode) => {
@@ -338,7 +346,7 @@ describe('join through the real client and filesystem installer', () => {
           : JSON.stringify(mode === 'no-hooks' ? {} : { hooks: { Stop: [{ command }] } });
       write(file, original);
       expect(await join(['--no-subscribe', '--dry-run'])).toBe(0);
-      expect(output().includes('will REPLACE')).toBe(mode === 'foreign');
+      expect(output().includes('already has DKG hooks')).toBe(mode === 'foreign');
       expect(fs.readFileSync(file, 'utf8')).toBe(original);
     },
   );
@@ -417,6 +425,7 @@ it('detects a conflicting existing Claude hook when daemon identity falls back t
     String(url).endsWith('/api/agent/identity') ? Response.json({}) : responseFor(String(url)),
   );
   expect(await join(['--dry-run'])).toBe(0);
-  expect(output()).toContain('will REPLACE them');
-  expect(output()).toContain('installing as "urn:dkg:agent:alice"');
+  expect(output()).toContain('already has DKG hooks for workspace "/old". They stay');
+  expect(output()).toContain('hooks attributed to "urn:dkg:agent:alice" are added beside them');
+  expect(output()).toContain('- `DKG_WORKSPACE=/old DKG_AGENT_URI=urn:dkg:agent:old run-hook`');
 });

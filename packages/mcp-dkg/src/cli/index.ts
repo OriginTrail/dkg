@@ -33,7 +33,7 @@ import { heldBackTokenHelp } from '../auth-diagnostics.js';
 import { isThisComputer } from '../token-address.js';
 import { DkgClient, DkgHttpError } from '../client.js';
 import { fetchManifest } from '../manifest/fetch.js';
-import { planInstall, writeInstall, buildReviewMarkdown } from '../manifest/install.js';
+import { planInstall, writeInstall, buildReviewMarkdown, commandsIn } from '../manifest/install.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const KNOWN_SUBCOMMANDS = new Set(['join', 'status', 'help', '--help', '-h']);
@@ -219,6 +219,12 @@ async function prompt(question: string, defaultValue?: string): Promise<string> 
   } finally {
     rl.close();
   }
+}
+
+/** The value a hook command line sets for `name`, without its shell quotes. */
+function envValue(command: string, name: string): string | undefined {
+  const quoted = command.match(new RegExp(`(?:^|\\s)${name}=((?:'[^']*'|\\\\'|[^\\s'])+)`))?.[1];
+  return quoted?.replace(/'([^']*)'|\\'/g, (_part, inner?: string) => inner ?? "'");
 }
 
 async function cmdJoin(args: string[]): Promise<number> {
@@ -457,29 +463,27 @@ async function cmdJoin(args: string[]): Promise<number> {
       plan.warnings.push('--skip-claude set; ~/.claude/settings.json will not be touched.');
     }
   }
-  // Safety guard: if ~/.claude/settings.json already has DKG hooks pointing
-  // at a DIFFERENT workspace/agent, warn the operator before clobbering them.
-  // (Common in dev: switching between two test workspaces silently breaks
-  // the operator's main one without this check.)
+  // If ~/.claude/settings.json already has DKG hooks for a DIFFERENT
+  // workspace/agent, say so: they stay, and run beside the new ones.
   const claudeFile = plan.files.find((f) => f.field === 'claudeHooksTemplate');
   if (claudeFile && claudeFile.exists) {
     try {
       const existing = JSON.parse(fs.readFileSync(claudeFile.absPath, 'utf-8'));
-      const existingHooks = JSON.stringify(existing?.hooks ?? {});
-      const existingWs = existingHooks.match(/DKG_WORKSPACE=([^\s]+)/)?.[1];
-      const existingAgent = existingHooks.match(/DKG_AGENT_URI=([^\s]+)/)?.[1];
-      if (existingWs && existingWs !== opts.workspace) {
+      const commands = commandsIn(existing?.hooks);
+      const existingWs = commands.map((c) => envValue(c, 'DKG_WORKSPACE')).find((ws) => ws && ws !== opts.workspace);
+      if (existingWs) {
         plan.warnings.push(
-          `~/.claude/settings.json currently has DKG hooks bound to workspace "${existingWs}" — installing into "${opts.workspace}" will REPLACE them. Use --skip-claude to keep your existing wiring, or this will silently break Claude Code in the other workspace.`,
+          `~/.claude/settings.json already has DKG hooks for workspace "${existingWs}". They stay, and the hooks for "${opts.workspace}" are added beside them, so Claude Code runs both. Remove the ones you no longer need, or use --skip-claude to add none.`,
         );
       }
       // Compare against the wallet-derived URI if available (matches
       // what planInstall will actually template in); otherwise fall
       // back to the slug-based form we used historically.
       const plannedAgentUri = agentUri ?? `urn:dkg:agent:${agentSlug}`;
-      if (existingAgent && existingAgent !== plannedAgentUri) {
+      const existingAgent = commands.map((c) => envValue(c, 'DKG_AGENT_URI')).find((uri) => uri && uri !== plannedAgentUri);
+      if (existingAgent) {
         plan.warnings.push(
-          `~/.claude/settings.json currently has DKG hooks attributed to "${existingAgent}" — installing as "${plannedAgentUri}" will REPLACE that attribution.`,
+          `~/.claude/settings.json already has DKG hooks attributed to "${existingAgent}". They stay, and hooks attributed to "${plannedAgentUri}" are added beside them.`,
         );
       }
     } catch {

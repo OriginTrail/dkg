@@ -29,6 +29,7 @@ import os from 'node:os';
 import {
   WORKSPACE_TARGETS,
   MANIFEST_PLACEHOLDERS,
+  substituteInJson,
   substitutePlaceholders,
   templateUri,
   type ProjectManifest,
@@ -116,6 +117,8 @@ export interface PlannedFile {
   bytes: number;
   /** The post-substitution body, ready to write. */
   body: string;
+  /** Commands the file holds already and keeps after the merge. */
+  keptCommands: string[];
   /** Encoding format of the package's template (text/markdown, application/json, text/yaml). */
   encodingFormat: string;
 }
@@ -196,15 +199,17 @@ export function planInstall(ctx: InstallContext): InstallPlan {
     field: PlannedFile['field'];
     named: boolean;
     text: () => string;
+    /** How the installer's values are filled in; `substitutePlaceholders` unless given. */
+    fill?: typeof substitutePlaceholders;
     encodingFormat: string;
     target: string;
     merges: boolean;
   }> = [
     { field: 'cursorRule', named: !!m.cursorRule, text: readCursorRuleTemplate,
       encodingFormat: 'text/markdown', target: WORKSPACE_TARGETS.cursorRule, merges: false },
-    { field: 'cursorHooksTemplate', named: !!m.cursorHooksTemplate, text: () => CURSOR_HOOKS_TEMPLATE,
+    { field: 'cursorHooksTemplate', named: !!m.cursorHooksTemplate, text: () => CURSOR_HOOKS_TEMPLATE, fill: substituteInJson,
       encodingFormat: 'application/json', target: WORKSPACE_TARGETS.cursorHooksTemplate, merges: false },
-    { field: 'claudeHooksTemplate', named: !!m.claudeHooksTemplate, text: () => CLAUDE_HOOKS_TEMPLATE,
+    { field: 'claudeHooksTemplate', named: !!m.claudeHooksTemplate, text: () => CLAUDE_HOOKS_TEMPLATE, fill: substituteInJson,
       encodingFormat: 'application/json', target: WORKSPACE_TARGETS.claudeHooksTemplate, merges: true },
     { field: 'configTemplate', named: !!m.configTemplate, text: () => CONFIG_YAML_TEMPLATE,
       encodingFormat: 'text/yaml', target: WORKSPACE_TARGETS.configTemplate, merges: false },
@@ -226,7 +231,7 @@ export function planInstall(ctx: InstallContext): InstallPlan {
       );
       continue;
     }
-    const body = substitutePlaceholders(c.text(), subValues);
+    const body = (c.fill ?? substitutePlaceholders)(c.text(), subValues);
     files.push({
       field: c.field,
       absPath,
@@ -234,6 +239,7 @@ export function planInstall(ctx: InstallContext): InstallPlan {
       merges: c.merges,
       bytes: Buffer.byteLength(body, 'utf-8'),
       body,
+      keptCommands: c.merges ? keptCommands(absPath, body) : [],
       encodingFormat: c.encodingFormat,
     });
   }
@@ -306,6 +312,8 @@ export function planInstall(ctx: InstallContext): InstallPlan {
  *
  * `_comment` keys in `addition` are skipped so generator metadata never
  * lands in the operator's file.
+ *
+ * `mcpServers.dkg` is our own entry: it is replaced as a whole.
  */
 function jsonMerge(existingBody: string, addition: object): string {
   let existing: Record<string, any> = {};
@@ -317,11 +325,41 @@ function jsonMerge(existingBody: string, addition: object): string {
       throw new Error('existing file is not valid JSON; refusing to overwrite. Move it aside and re-run install.');
     }
   }
+  dropOwnMcpEntry(existing, addition);
   for (const [key, value] of Object.entries(addition)) {
     if (key === '_comment') continue; // skip metadata keys when merging
     existing[key] = mergeNode(existing[key], value);
   }
   return JSON.stringify(existing, null, 2);
+}
+
+/** Take our own MCP entry out of `existing` when `addition` brings a new one. */
+function dropOwnMcpEntry(existing: any, addition: any): void {
+  if (addition?.mcpServers?.dkg && isPlainObject(existing?.mcpServers)) delete existing.mcpServers.dkg;
+}
+
+/** Every command in a parsed settings file: hook command lines, and MCP servers' commands with their arguments. */
+export function commandsIn(value: unknown): string[] {
+  if (Array.isArray(value)) return value.flatMap(commandsIn);
+  if (!isPlainObject(value)) return [];
+  const args = Array.isArray(value.args) ? value.args : [];
+  const own = typeof value.command === 'string' ? [[value.command, ...args].join(' ')] : [];
+  return [...own, ...Object.values(value).flatMap(commandsIn)];
+}
+
+/** The commands in the file at `absPath` that stay when `body` is merged into it. */
+function keptCommands(absPath: string, body: string): string[] {
+  const addition = JSON.parse(body);
+  let existing: unknown;
+  try {
+    existing = JSON.parse(fs.readFileSync(absPath, 'utf-8'));
+  } catch {
+    // No such file, or not JSON: then the write creates it, or refuses to touch it.
+    return [];
+  }
+  dropOwnMcpEntry(existing, addition);
+  const added = new Set(commandsIn(addition));
+  return commandsIn(existing).filter((command) => !added.has(command));
 }
 
 function isPlainObject(v: unknown): v is Record<string, any> {
@@ -409,25 +447,29 @@ export async function writeInstall(plan: InstallPlan): Promise<WriteResult[]> {
 
 // ── Review summary (shared between CLI + MCP review tool) ──────────
 
-/**
- * The commands a planned file adds: each hook's command line, and the MCP
- * server's command with its arguments. Only the JSON files hold commands.
- */
+/** The commands a planned file adds. Only the JSON files hold commands. */
 function plannedCommands(file: PlannedFile): string[] {
-  if (file.encodingFormat !== 'application/json') return [];
-  const commands: string[] = [];
-  JSON.parse(file.body, (_key, value) => {
-    if (typeof value?.command === 'string') {
-      commands.push([value.command, ...(value.args ?? [])].join(' '));
-    }
-    return value;
-  });
-  return commands;
+  return file.encodingFormat === 'application/json' ? commandsIn(JSON.parse(file.body)) : [];
 }
 
-/** A value from the project's data, kept on one line and inside its code span. */
-function inlineValue(value: string): string {
-  return `\`${value.replace(/[`\p{C}\p{Zl}\p{Zp}]+/gu, ' ')}\``;
+/** `text` on one line: line breaks and other control characters become a space. */
+function oneLine(text: string): string {
+  return text.replace(/[\p{C}\p{Zl}\p{Zp}]+/gu, ' ');
+}
+
+const MAX_VALUE_LENGTH = 200;
+
+/** A value from the project's data as plain text: one line, no backticks, at most 200 characters. */
+export function plainValue(value: string): string {
+  const text = oneLine(value.replace(/`/g, '\n'));
+  return text.length > MAX_VALUE_LENGTH ? `${text.slice(0, MAX_VALUE_LENGTH)}…` : text;
+}
+
+/** One list of commands per file, under the file's name. */
+function commandLists(intro: string, files: Array<{ absPath: string; commands: string[] }>): string[] {
+  return files.filter((f) => f.commands.length > 0).flatMap((f) => [
+    '', `${intro} \`${f.absPath}\`:`, ...f.commands.map((command) => `- \`${oneLine(command)}\``),
+  ]);
 }
 
 /**
@@ -444,15 +486,15 @@ export function buildReviewMarkdown(
   lines.push('');
   lines.push(`- **Manifest URI:** \`${manifest.uri}\``);
   if (manifest.publishedBy) {
-    lines.push(`- **Publisher named in the project's data (not checked by your node):** ${inlineValue(manifest.publishedBy)}`);
+    lines.push(`- **Publisher named in the project's data (not checked by your node):** \`${plainValue(manifest.publishedBy)}\``);
   }
   if (manifest.publishedAt) lines.push(`- **Published at:** ${manifest.publishedAt}`);
   lines.push(`- **Network:** \`${manifest.network}\``);
   lines.push(`- **Tools supported:** ${manifest.supportedTools.map((t) => `\`${t}\``).join(', ')}`);
   if (manifest.requiresMcpDkgVersion) {
-    lines.push(`- **Requires mcp-dkg version:** ${inlineValue(manifest.requiresMcpDkgVersion)}`);
+    lines.push(`- **Requires mcp-dkg version:** \`${plainValue(manifest.requiresMcpDkgVersion)}\``);
   }
-  if (manifest.ontologyUri) lines.push(`- **Ontology:** ${inlineValue(manifest.ontologyUri)}`);
+  if (manifest.ontologyUri) lines.push(`- **Ontology:** \`${plainValue(manifest.ontologyUri)}\``);
   lines.push('');
   lines.push('## Files this install will write');
   lines.push('');
@@ -469,19 +511,14 @@ export function buildReviewMarkdown(
       lines.push(`| \`${f.field}\` | \`${f.absPath}\` | ${action} | ${size} |`);
     }
   }
-  const added = plan.files
-    .map((f) => ({ absPath: f.absPath, commands: plannedCommands(f) }))
-    .filter((f) => f.commands.length > 0);
+  const added = commandLists('Added to', plan.files.map((f) => ({ absPath: f.absPath, commands: plannedCommands(f) })));
   if (added.length) {
-    lines.push('');
-    lines.push('## Commands this install adds');
-    lines.push('');
-    lines.push('Your coding tool runs these by itself once the files are written:');
-    for (const f of added) {
-      lines.push('');
-      lines.push(`Added to \`${f.absPath}\`:`);
-      for (const command of f.commands) lines.push(`- \`${command}\``);
-    }
+    lines.push('', '## Commands this install adds', '', 'Your coding tool runs these by itself once the files are written:', ...added);
+  }
+  const kept = commandLists('Stays in', plan.files.map((f) => ({ absPath: f.absPath, commands: f.keptCommands })));
+  if (kept.length) {
+    lines.push('', '## Commands that are there already and stay', '',
+      'This install does not change these. Your coding tool keeps running them beside the new ones:', ...kept);
   }
   if (plan.warnings.length) {
     lines.push('');
@@ -500,6 +537,7 @@ export function buildReviewMarkdown(
   lines.push('## What this install does and does not do');
   lines.push('');
   lines.push('- **Fixed locations.** Only writes inside `<workspace>/.cursor/`, `<workspace>/.dkg/` and to `~/.claude/settings.json`.');
+  lines.push('- **Your own settings stay.** In `~/.claude/settings.json` and `.cursor/mcp.json` only the `dkg` MCP entry is replaced; everything else is kept.');
   lines.push('- **The files come with your installed `@origintrail-official/dkg-mcp` package.** The project only decides which of them apply; none of its own texts are written.');
   lines.push('- **The install itself runs nothing.** Your coding tool runs the commands listed above later, from the installed package.');
   lines.push('- **No tokens in the files.** The daemon auth token is named by its file path only.');

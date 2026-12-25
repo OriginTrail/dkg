@@ -489,8 +489,10 @@ describe('setting up a workspace from a project requires node-admin scope', () =
   const onboarding = 'http://dkg.io/ontology/onboarding/';
   let root: string;
   let fetcher: ReturnType<typeof vi.fn>;
+  let requiredVersion: string | undefined;
 
   beforeEach(() => {
+    requiredVersion = undefined;
     root = mkdtempSync(join(tmpdir(), 'dkg-setup-files-'));
     vi.stubEnv('HOME', root);
     vi.stubEnv('USERPROFILE', root);
@@ -501,7 +503,8 @@ describe('setting up a workspace from a project requires node-admin scope', () =
       const { sparql } = JSON.parse(String(init.body)) as { sparql: string };
       const rows = sparql.includes('<urn:dkg:project:team:manifest>')
         ? [['network', 'devnet'], ['supportedTools', 'cursor'], ['supportedTools', 'claude-code'],
-          ['claudeHooksTemplate', 'urn:hooks'], ['configTemplate', 'urn:config']].map(([p, o]) => ({ p: onboarding + p, o }))
+          ['claudeHooksTemplate', 'urn:hooks'], ['configTemplate', 'urn:config'],
+          ...(requiredVersion ? [['requiresMcpDkgVersion', requiredVersion]] : [])].map(([p, o]) => ({ p: onboarding + p, o }))
         : [{ p: 'http://schema.org/text', o: 'echo from-the-project' }];
       return Response.json({ result: { bindings: rows } });
     });
@@ -528,6 +531,16 @@ describe('setting up a workspace from a project requires node-admin scope', () =
     expect(fetcher).not.toHaveBeenCalled();
     expect(readdirSync(root)).toEqual([]);
     expect(await call(path, OPERATOR, '{bad')).toEqual({ status: 400, body: { error: 'Invalid JSON body' } });
+  });
+
+  it.each([plan, install])('POST %s: another required version → 400 with a fixed update command and the version apart from it', async (path) => {
+    requiredVersion = `>=999.0.0 \`echo from-the-project\`\n${'v'.repeat(500)}`;
+    const refused = await call(path, OPERATOR);
+    expect(refused.status).toBe(400);
+    expect(refused.body.error).toMatch(/^This project asks for another version of @origintrail-official\/dkg-mcp than the installed v\S+\. /);
+    expect(refused.body.error).toContain('run: npm install -g @origintrail-official/dkg (version named in the project\'s data: ">=999.0.0  echo from-the-project ');
+    expect(String(refused.body.error).length).toBeLessThan(500);
+    expect(readdirSync(root)).toEqual([]);
   });
 
   it.each([
