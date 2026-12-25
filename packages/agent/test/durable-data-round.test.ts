@@ -490,6 +490,8 @@ describe('full-graph durable data round boundary', () => {
         subscribedContextGraphs: new Map([[CG_ID, { synced: true, metaSynced: true }]]),
         hasConfirmedMetaState: async () => true, findLocalAgentForContextGraph: async () => undefined,
       });
+      // Before the responder exists: it takes its clock when it is registered.
+      vi.useFakeTimers({ toFake: ['Date'] });
       const parsed: ReturnType<typeof api.parseSyncRequest>[] = [];
       const responder = registerTestSyncHandler(store, {
         parseSyncRequest: bytes => {
@@ -499,7 +501,6 @@ describe('full-graph durable data round boundary', () => {
         },
       });
       const listing = vi.spyOn(store, 'listGraphs');
-      vi.useFakeTimers({ toFake: ['Date'] });
       target.register(TEST_SYNC_PROTOCOL, async (bytes, peer) => {
         if (parsed.length === 1) {
           // Expire only the graph list memo. The responder session is live.
