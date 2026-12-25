@@ -101,7 +101,11 @@ export interface SparqlStatements {
   deleteBySubjectPrefix(graph: string, prefix: string): SparqlUpdatePlan<'deleteBySubjectPrefix'>;
   dropGraph(graph: string): SparqlUpdatePlan<'dropGraph'>;
   hasGraph(graph: string): SparqlQueryPlan<'hasGraph'>;
-  /** Count the quads in `graph`, or in the default graph and every named graph. */
+  /**
+   * Count the quads in `graph`, or in the default graph and every named graph.
+   * On Blazegraph the default graph is all graphs together, and quads stored
+   * without a graph are in one that it names itself: `GRAPH ?g` alone is the count.
+   */
   countQuads(graph?: string): SparqlQueryPlan<'countQuads'>;
   /**
    * The absolute-IRI check for a write these builders do not render. Call the
@@ -261,7 +265,9 @@ export function sparqlStatements(
       return query('countQuads', (render) => ({
         sparql: graphUri
           ? `SELECT (COUNT(*) AS ?c) WHERE { GRAPH ${render.iri(graphUri, 'graph')} { ?s ?p ?o } }`
-          : 'SELECT (COUNT(*) AS ?c) WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }',
+          : adapter === 'blazegraph'
+            ? 'SELECT (COUNT(*) AS ?c) WHERE { GRAPH ?g { ?s ?p ?o } }'
+            : 'SELECT (COUNT(*) AS ?c) WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }',
       }));
     },
 

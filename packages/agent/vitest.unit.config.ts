@@ -584,6 +584,7 @@ export default defineConfig({
       "test/messenger-substrate.test.ts",
       "test/messenger-outbox-budget.test.ts",
       "test/context-graph-join-policy.test.ts",
+      "test/pending-join-approvals.test.ts",
       // #3366 — a busy store is no verdict on a joining agent's key.
       "test/join-admission-store-busy.test.ts",
       "test/bounded-operation.test.ts",
@@ -659,7 +660,8 @@ export default defineConfig({
       "test/recipient-key-collect.test.ts",
       "test/context-graph-cache-invalidating-store-callback.test.ts",
     ],
-    testTimeout: 60_000,
+    // On a fresh Windows runner the first test that starts PowerShell for the file checks took 80 s.
+    testTimeout: process.platform === "win32" ? 240_000 : 60_000,
     maxWorkers: 1,
     pool: "forks",
     execArgv: SQLITE_EXEC_ARGV,

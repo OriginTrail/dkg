@@ -16,6 +16,7 @@ import type { QueryOptions } from '../src/query-engine.js';
 
 // Runs on embedded Oxigraph; set BLAZEGRAPH_TEST_URL to run the same cases on a Blazegraph server.
 const endpoint = process.env.BLAZEGRAPH_TEST_URL;
+if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !endpoint) throw new Error('Blazegraph CI endpoint is required');
 // A live server answers each request in milliseconds, not microseconds: give the per-caller sweeps room.
 const SWEEP_TIMEOUT = endpoint ? 180_000 : 20_000;
 

@@ -41,3 +41,51 @@ export function describeCompletedShare(
   return `${shared} Its catalog handoff is still pending (${handoff.reason}): `
     + `recovery job ${handoff.recoveryJobId} completes it. Follow it with ${follow}.`;
 }
+
+const PUBLISH_ONCE_SHARED =
+  " Don't create the asset again and don't publish it yet: call dkg_knowledge_asset_share with the same name, "
+  + 'and publish once it says that the asset is shared.';
+
+/**
+ * The create tool's reply for a one-shot create whose asset is there and sealed
+ * while its share is unfinished: the daemon refuses with 503 then, with
+ * `created: true` and the recovery job. `running` says that the node completes
+ * the share by itself. Undefined for every other refusal.
+ *
+ * The OpenClaw and Hermes adapters say the same; each adapter's tests compare
+ * with tests/fixtures/partial-outcomes.json.
+ */
+export function describeUnfinishedOneShotShare(
+  name: string,
+  projectId: string,
+  refusal: unknown,
+): { running: boolean; text: string } | undefined {
+  if (typeof refusal !== 'object' || refusal === null) return undefined;
+  const answer = refusal as Record<string, unknown>;
+  if (answer.created !== true || answer.failedPhase !== 'swm-share') return undefined;
+  const job = answer.recoveryJobId;
+  const url = answer.recoveryStatusUrl;
+  const follow = typeof job === 'string'
+    ? ` Follow recovery job ${job} with dkg ka share-job ${job}${typeof url === 'string' ? ` or GET ${url}` : ''}.`
+    : '';
+  const created = `Created and sealed knowledge asset '${name}' in '${projectId}'`;
+  return answer.recoveryState === 'pending'
+    ? {
+        running: true,
+        text: `${created}. Its share to Shared Working Memory is still running (${String(answer.error)}); `
+          + `the node completes it by itself.${follow}${PUBLISH_ONCE_SHARED}`,
+      }
+    : {
+        running: false,
+        text: `${created}, but the node could not confirm its share to Shared Working Memory `
+          + `(${String(answer.error)}).${follow}${PUBLISH_ONCE_SHARED}`,
+      };
+}
+
+/** The create tool's reply when the one-shot's share failed (207 with a `swm-share` error). */
+export function describeFailedOneShotShare(name: string, projectId: string, quadCount: number, error?: string): string {
+  return `Created and sealed knowledge asset '${name}' in '${projectId}' (${quadCount} quad(s)), `
+    + `but the opt-in Shared Working Memory share FAILED${error ? `: ${error}` : ''}. `
+    + 'The asset did NOT reach Shared Working Memory and is NOT publish-ready — do not publish yet; '
+    + 'retry the share with dkg_knowledge_asset_share, then publish.';
+}

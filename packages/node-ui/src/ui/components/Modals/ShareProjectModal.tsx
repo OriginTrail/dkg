@@ -5,6 +5,7 @@ import {
   type PendingJoinRequest,
 } from '../../api.js';
 import { useModalDismiss } from './useModalDismiss.js';
+import { announceJoinDecision } from '../../hooks/useNodeEvents.js';
 import { Count } from '../ds/Badge.js';
 import { Button } from '../ds/Button.js';
 import { ErrorNote } from '../ds/ErrorNote.js';
@@ -265,6 +266,7 @@ export function ShareProjectModal({ open, onClose, contextGraphId, contextGraphN
     setAgentError(null);
     try {
       await approveJoinRequest(contextGraphId, agentAddress);
+      announceJoinDecision('join_approved', contextGraphId, 'share-dialog');
       setPendingRequests((prev) => prev.filter((r) => r.agentAddress !== agentAddress));
       // Read the list again: adding to one that didn't load would show this agent as the only one.
       loadAllowedAgents();
@@ -280,6 +282,7 @@ export function ShareProjectModal({ open, onClose, contextGraphId, contextGraphN
     setAgentError(null);
     try {
       await rejectJoinRequest(contextGraphId, agentAddress);
+      announceJoinDecision('join_rejected', contextGraphId, 'share-dialog');
       setPendingRequests((prev) => prev.filter((r) => r.agentAddress !== agentAddress));
     } catch (err) {
       showRequestFailure(joinRequestFailure('reject', agentAddress, err));

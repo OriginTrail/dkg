@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { VmRecoveryRotationPolicy, type VmRecoveryRotationTarget } from '../src/vm-recovery-rotation-policy.js';
+import { createVmRecoveryHostHarness } from './_helpers/vm-recovery-host.js';
 
 function fixture(clock: { now: number }, maxEntries = 1000, maxAdmissionCursors = 1000) {
   return new VmRecoveryRotationPolicy({ now: () => clock.now, closed: () => false,
@@ -268,5 +269,172 @@ describe('VM recovery rotation policy', () => {
     expect([...confirmed.record.candidatePeerIds]).toEqual([ordinaryPeer, curatorPeer]);
     expect([...confirmed.record.attemptedPeerIds]).toEqual([]);
     expect([...confirmed.record.cleanAbsentPeerIds]).toEqual([]);
+  });
+});
+
+type Answer = 'found' | 'clean-absent' | 'incomplete';
+const MINUTE = 60_000;
+
+/** One sweep as the host runs it: each target asks its next peer, and an exhausted one settles without a peer. */
+function sweep(policy: VmRecoveryRotationPolicy, targets: readonly VmRecoveryRotationTarget[], peers: readonly string[],
+  answer: (peer: string, target: VmRecoveryRotationTarget) => Answer, confirmed = false): string[] {
+  const asked: string[] = [];
+  const admission = policy.beginBatch(targets, peers);
+  if (admission.firstEligibleOrdinal === undefined) return asked;
+  for (const { target, record } of admission.finish(peers, confirmed)) {
+    if (!record) continue;
+    const peer = policy.uncreditedOrder(record)[0];
+    if (peer !== undefined) {
+      asked.push(peer);
+      policy.recordAttempt(target, peer, record);
+      if (answer(peer, target) === 'found') { policy.forget(target); continue; }
+    }
+    policy.settle(target, peer, peer === undefined ? 'incomplete' : answer(peer, target), peers, record);
+  }
+  return asked;
+}
+
+describe('VM recovery rotation while the curator roster is unconfirmed', () => {
+  it('asks the only known holder again after the normal pause when it was asked too early', () => {
+    const clock = { now: 0 };
+    const policy = fixture(clock);
+    const target = vmRecoveryTarget('early', 0);
+    const askedAt: number[] = [];
+    // The holder has the asset ten seconds after the first question.
+    for (; clock.now <= 10 * MINUTE && askedAt.length < 2; clock.now += 1_000) {
+      if (sweep(policy, [target], ['core'], () => (clock.now >= 10_000 ? 'found' : 'clean-absent')).length) askedAt.push(clock.now);
+    }
+    expect(askedAt).toHaveLength(2);
+    expect(askedAt[0]).toBe(0);
+    expect(askedAt[1]).toBeGreaterThanOrEqual(48_000);
+    expect(askedAt[1]).toBeLessThanOrEqual(73_000);
+    expect(policy.current(target), 'nothing is left to ask for').toBeUndefined();
+  });
+
+  it.each(['clean-absent', 'incomplete'] as const)('waits longer after each round of "%s", up to the maximum', (answer) => {
+    const clock = { now: 0 };
+    const policy = fixture(clock);
+    const target = vmRecoveryTarget('never', 0);
+    const askedAt: number[] = [];
+    for (; clock.now < 180 * MINUTE; clock.now += 1_000) {
+      if (sweep(policy, [target], ['core'], () => answer).length) askedAt.push(clock.now);
+    }
+    const pauses = askedAt.slice(1).map((at, index) => at - askedAt[index]!);
+    for (const [index, pause] of pauses.entries()) {
+      const nominal = Math.min(10 * MINUTE, MINUTE * 2 ** index);
+      expect(pause, `pause ${index + 1}`).toBeGreaterThanOrEqual(nominal * 0.8);
+      expect(pause, `pause ${index + 1}`).toBeLessThanOrEqual(Math.min(10 * MINUTE, nominal * 1.2) + 1_000);
+    }
+    const inHour = (hour: number) => askedAt.filter((at) => Math.floor(at / (60 * MINUTE)) === hour).length;
+    expect(inHour(0)).toBeLessThanOrEqual(11);
+    expect(inHour(1)).toBeLessThanOrEqual(8);
+    expect(inHour(2)).toBeLessThanOrEqual(8);
+  });
+
+  it('keeps the longest pause while the slots are full, and lets every asset have its turn', () => {
+    const clock = { now: 0 };
+    const policy = fixture(clock, 3);
+    const targets = [0, 1, 2, 3, 4, 5].map((ordinal) => vmRecoveryTarget('full', ordinal));
+    const askedFor = new Set<number>();
+    let questions = 0;
+    for (; clock.now < 60 * MINUTE; clock.now += MINUTE) {
+      questions += sweep(policy, targets, ['core'], (_peer, target) => { askedFor.add(target.ordinal); return 'clean-absent'; }).length;
+    }
+    // Three slots, each free again every ten minutes; the first two filled before the cache was full.
+    expect(questions).toBeLessThanOrEqual(3 * 6 + 2);
+    expect([...askedFor].sort()).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  it('asks every known peer once, in turn, before it pauses, and a new peer at once', () => {
+    const clock = { now: 0 };
+    const policy = fixture(clock);
+    const target = vmRecoveryTarget('several', 0);
+    const absent = () => 'clean-absent' as const;
+    const next = (peers: string[]) => { clock.now += 1_000; return sweep(policy, [target], peers, absent); };
+    expect([next(['a', 'b']), next(['a', 'b']), next(['a', 'b'])]).toEqual([['a'], ['b'], []]);
+    expect(policy.takeUnconfirmedPause([target])).toMatchObject({ assets: 1, peers: 2, rounds: 1 });
+    expect([next(['a', 'b', 'c']), next(['a', 'b', 'c'])]).toEqual([['c'], []]);
+    expect(policy.current(target)).toMatchObject({ phase: 'collecting', unconfirmedRounds: 2 });
+  });
+
+  it('gives a roster that becomes confirmed its own first pause', () => {
+    const clock = { now: 0 };
+    const policy = fixture(clock);
+    const target = vmRecoveryTarget('confirmed-later', 0);
+    for (; clock.now < 60 * MINUTE; clock.now += MINUTE) sweep(policy, [target], ['core'], () => 'clean-absent');
+    expect(sweep(policy, [target], ['core'], () => 'clean-absent', true)).toEqual(['core']);
+    const record = policy.current(target)!;
+    expect(record).toMatchObject({ phase: 'backoff', failures: 1, unconfirmedRounds: 0 });
+    expect(record.nextRetryAt - clock.now).toBeLessThanOrEqual(72_000);
+    expect(policy.takeUnconfirmedPause([target])).toBeUndefined();
+  });
+
+  it('reports a pause once per graph, and an asset that went missing meanwhile', () => {
+    const clock = { now: 0 };
+    const policy = fixture(clock);
+    const [first, second, third, late] = [0, 1, 2, 3].map((ordinal) => vmRecoveryTarget('many', ordinal));
+    const elsewhere = vmRecoveryTarget('other', 0);
+    const report = (...targets: VmRecoveryRotationTarget[]) => {
+      sweep(policy, targets, ['core'], () => 'clean-absent');
+      return policy.takeUnconfirmedPause(targets);
+    };
+    expect(report(first!, second!)).toMatchObject({ assets: 2, rounds: 1 });
+    clock.now += 1_000;
+    expect(report(first!, second!), 'the same pause').toBeUndefined();
+    expect(report(third!), 'another asset of the graph in the same round').toBeUndefined();
+    expect(report(elsewhere), 'another graph').toMatchObject({ assets: 1, rounds: 1 });
+    clock.now += 80_000;
+    expect(report(first!, second!), 'the next round').toMatchObject({ assets: 2, rounds: 2 });
+    clock.now += 1_000;
+    expect(report(late!), 'an asset in its first round').toMatchObject({ assets: 1, rounds: 1 });
+  });
+
+  it('the host looks for the curator in every pass, asks the holder again after the pause and logs the wait', async () => {
+    const localCgId = '0x0000000000000000000000000000000000000001/early-question';
+    let holds = false;
+    const h = await createVmRecoveryHostHarness({
+      name: 'ExactVmEarlyQuestion', localCgId, peers: ['12D3KooWOnlyHolder'], targetCount: 1,
+      targetForOrdinal: (ordinal) => vmRecoveryTarget(localCgId, ordinal),
+      onFetch: (_peer, targets, recovered) => {
+        if (!holds) return 'clean-absent';
+        for (const target of targets) recovered.add(target.ordinal);
+        return 'found';
+      },
+    });
+    try {
+      let lookups = 0;
+      h.internals.resolveCuratorPeerIdsForCg = async () => {
+        lookups += 1;
+        return { peerIds: [], curatorIsLocal: false, legacyTripleResolved: false, lookupFailed: true };
+      };
+      let now = 1_000;
+      h.internals.vmReconcileRotationNow = () => now;
+      const info = vi.spyOn((h.agent as unknown as { log: { info: (...args: unknown[]) => void } }).log, 'info');
+      const waits = () => info.mock.calls.map((call) => String(call[1])).filter((line) => line.includes(' waits: '));
+      const pass = async () => { h.internals.clearVmReconcileActiveFetchCooldown(localCgId); return h.run(); };
+
+      await pass();
+      now += 30_000;
+      await pass();
+      expect(h.fetched).toHaveLength(1);
+      expect(lookups).toBe(2);
+      expect(waits(), 'one line for the two passes of a pause').toHaveLength(1);
+      expect(waits()[0]).toMatch(/could not be resolved \(assets=1 peers=1 rounds=1 retryInMs=\d+ retryAt=\d{4}-\d\d-\d\dT/);
+
+      now += 45_000;
+      await pass();
+      expect(h.fetched).toHaveLength(2);
+      expect(waits(), 'another line for the next round').toHaveLength(2);
+      expect(waits()[1]).toContain('rounds=2 ');
+
+      holds = true;
+      now += 150_000;
+      const result = await pass();
+      expect(h.fetched).toHaveLength(3);
+      expect(result.outcomes.get(0)).toEqual({ status: 'reconciled', blockNumber: 100 });
+      expect(waits()).toHaveLength(2);
+    } finally {
+      await h.agent.stop();
+    }
   });
 });
