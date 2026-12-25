@@ -41,13 +41,16 @@
 #   5. Bootstrap a minimal Edge `config.json` under DKG_HOME.
 #   6. `dkg update <v2>` → assert previous-version file + new binary version.
 #   7. `dkg rollback` → assert binary version back to v1.
-#   8. Trap cleans up: stop verdaccio, rm scratch root.
+#   8. The daemon's own updates, with a running node
+#      (scripts/lib/edge-auto-update/check.mjs): off, on, and two broken versions.
+#   9. Trap cleans up: stop verdaccio, rm scratch root.
 #
 # Exit 0 on full round-trip pass. Non-zero on any assertion failure
 # with a clear "[edge-update] FAIL: ..." line on stderr.
 #
-# Runtime: ~3-5 minutes (verdaccio cold-start + pack/publish of ~15
-# workspace packages + two `npm install -g` round-trips dominate).
+# Runtime: 10 to 15 minutes. Stages 1 to 7 take 3 to 5 (verdaccio's start,
+# pack/publish of ~15 workspace packages, three `npm install -g`); stage 8
+# waits for the daemon's checks and installs five times more.
 
 set -euo pipefail
 
@@ -466,6 +469,18 @@ REPORTED_ROLLBACK="$("$INSTALLED_BIN" --version 2>&1 | tail -1 | tr -d '\r\n')"
 [ "$REPORTED_ROLLBACK" = "$V1_VERSION" ] \
   || fail "expected dkg --version=$V1_VERSION after rollback, got: $REPORTED_ROLLBACK"
 log "binary back to $REPORTED_ROLLBACK after rollback — round-trip complete"
+
+# ---------------------------------------------------------------------------
+# Stage 8 — the daemon's own updates.
+#
+# Nobody runs `dkg update` here: a node on v1 finds the newer versions itself, or
+# leaves them alone when updates are off. Its DKG_HOME is a new one.
+# ---------------------------------------------------------------------------
+
+log "stage 8: a running node and newer versions in the registry"
+AUTO_UPDATE_SCRATCH="$SCRATCH_ROOT" AUTO_UPDATE_TARBALL="$V2_TARBALL" \
+AUTO_UPDATE_V1="$V1_VERSION" AUTO_UPDATE_NEWER="$V2_VERSION" AUTO_UPDATE_REGISTRY="$NPM_CONFIG_REGISTRY" \
+  node "$REPO_ROOT/scripts/lib/edge-auto-update/check.mjs" || fail "the daemon's own updates, see above"
 
 # ---------------------------------------------------------------------------
 # Done.
