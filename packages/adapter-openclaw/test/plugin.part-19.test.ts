@@ -306,6 +306,30 @@ describe("DkgNodePlugin", () => {
         try { fs.rmSync(customHome, { recursive: true, force: true }); } catch { /* best effort */ }
       }
     });
+
+    it('sends a home token to another computer only when the config names that home', async () => {
+      // `DKG_HOME` is `tempHome` here: a home found without being named in the config.
+      fs.writeFileSync(path.join(tempHome, 'auth.token'), 'LOCAL-NODE-TOKEN');
+      const tokenWith = async (config: { daemonUrl: string; dkgHome?: string }) => {
+        const plugin = new DkgNodePlugin({ ...config, memory: { enabled: false }, channel: { enabled: false } });
+        try {
+          plugin.register(makeMockApi());
+          return plugin.getClient().getAuthToken();
+        } finally {
+          await plugin.stop();
+        }
+      };
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = vi.fn(async () => new Response('{}', { status: 200 })) as any;
+      try {
+        expect(await tokenWith({ daemonUrl: 'http://127.0.0.1:9200' })).toBe('LOCAL-NODE-TOKEN');
+        expect(await tokenWith({ daemonUrl: 'http://daemon.example.com:9200' })).toBeUndefined();
+        expect(await tokenWith({ daemonUrl: 'http://daemon.example.com:9200', dkgHome: tempHome }))
+          .toBe('LOCAL-NODE-TOKEN');
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
   });
 
 
