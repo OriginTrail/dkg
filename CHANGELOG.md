@@ -496,6 +496,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
   `authorityProjection.absentNameAnchor`. The list of labels is version 8.
 - A page of 1,000 EPCIS events, the largest size, links to the next page.
   Before, the answer looked complete after the first 1,000 events.
+- A proof that starts right after the worker that calculates proofs has crashed
+  no longer fails with it. Before, the late end of the old worker cancelled the
+  new proof, and the new worker was never stopped.
 
 ### Documentation
 
