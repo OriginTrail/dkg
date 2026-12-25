@@ -96,12 +96,17 @@ def test_search_no_identity_names_working_memory_as_left_out_and_does_not_duplic
 def test_search_distinguishes_failed_queries_from_successful_empty_results(provider_factory):
     provider = provider_factory({"context_graph": "team"})
     provider._cache = {"memory": [None, {"content": "tea"}, {"content": "other"}], "user": [{"content": "tea leaves"}]}
-    provider_factory.get.return_value = {"agentAddress": "0x" + "1" * 40}
-    provider_factory.post.return_value = {"success": False}
+    # No answer at all, to the searches or to the status request.
+    provider_factory.get.side_effect = lambda path: (
+        {"success": False, "error": "connection refused"} if path == "/api/status"
+        else {"agentAddress": "0x" + "1" * 40}
+    )
+    provider_factory.post.return_value = {"success": False, "error": "connection refused"}
     fallback = tool(provider, "memory_search", {"query": "tea leaves", "limit": "invalid"})
     assert fallback["offline"] is True and fallback["scope"] == "team"
     assert [hit["source"] for hit in fallback["hits"]] == ["user", "memory"]
     assert [hit["score"] for hit in fallback["hits"]] == [1.0, 0.5]
+    assert "not_searched" not in fallback
     provider_factory.post.return_value = {"bindings": []}
     assert tool(provider, "memory_search", {"query": "tea"}) == {"query": "tea", "count": 0, "scope": "team", "hits": []}
 
@@ -131,6 +136,24 @@ def test_search_names_the_layers_it_could_not_read(provider_factory, text, ident
     assert result["not_searched"] == [*drafts, "agent-context-swm", "project-wm", "project-swm", "project-vm"]
     assert "hits may be missing" in result["note"]
     assert ("search again in a moment" in result["note"]) is again
+
+
+@pytest.mark.parametrize("status", [
+    {"peerId": "peer"},
+    {"success": False, "status": 401, "error": "Unauthorized"},
+])
+@pytest.mark.parametrize("refusal,again", [(NOT_READY, True), ({"success": False, "error": "store is down"}, False)])
+def test_search_every_layer_refused_by_a_reachable_node_is_not_offline(provider_factory, status, refusal, again):
+    provider = provider_factory({"context_graph": "team"})
+    provider._cache = {"memory": [{"content": "tea"}]}
+    provider_factory.get.side_effect = lambda path: status if path == "/api/status" else {"agentAddress": "0x" + "1" * 40}
+    provider_factory.post.return_value = refusal
+    result = tool(provider, "memory_search", {"query": "tea"})
+    assert "offline" not in result
+    assert result["not_searched"] == [f"{graph}-{layer}" for graph in ("agent-context", "project") for layer in ("wm", "swm", "vm")]
+    assert "hits may be missing" in result["note"]
+    assert ("search again in a moment" in result["note"]) is again
+    assert result["scope"] == "team" and [hit["layer"] for hit in result["hits"]] == ["local-cache"]
 
 
 @pytest.mark.parametrize("limit,sources,scores", [
