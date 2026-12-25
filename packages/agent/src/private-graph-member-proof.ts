@@ -25,7 +25,8 @@ import { joinDelegationScope } from './dkg-agent-helpers.js';
 import { strip, stripLiteral } from './dkg-agent-utils.js';
 import type { ContextGraphDelegationMeta, ContextGraphMetaRecord } from './internal/context-graph-meta-record.js';
 import { createMainThreadTimeSlice } from './main-thread-time-slice.js';
-import { parsePrivateRosterGeneration, RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from './private-roster-version.js';
+import { applyReadmissions, FORMER_MEMBER_PREDICATES, judgeFormerMembers } from './member-readmission.js';
+import { newestStatedGeneration, RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from './private-roster-version.js';
 
 /**
  * The whole signed delegation in one row of its subject, next to the plain rows.
@@ -249,6 +250,7 @@ export async function approvingCuratorPeerId(host: object, contextGraphId: strin
 }
 
 export interface PeerMetadataHost extends CuratorPeerHost {
+  readonly store: TripleStore;
   readonly localAgents: ReadonlyMap<string, unknown>;
   readonly chain?: { readonly deploymentId?: string };
   getCgMeta(contextGraphId: string): Promise<ContextGraphMetaRecord>;
@@ -258,9 +260,9 @@ export interface PeerMetadataHost extends CuratorPeerHost {
 }
 
 const META_GRAPH = /^did:dkg:context-graph:(.+)\/_meta$/u;
-/** Taking access away needs no proof, so revocations are not here. */
+/** The rows about removed members admit nobody; {@link judgeFormerMembers} compares them. */
 const MEMBER_ROWS: ReadonlySet<string> = new Set(
-  [...ACCESS_ROW_ROOT_PREDICATES].filter((predicate) => predicate !== DKG_ONTOLOGY.DKG_REVOKED_AGENT),
+  [...ACCESS_ROW_ROOT_PREDICATES].filter((predicate) => !FORMER_MEMBER_PREDICATES.has(predicate)),
 );
 /** Who is asked for the member list: the first definition a node holds keeps them. */
 const OWNER_ROWS: ReadonlySet<string> = new Set([DKG_ONTOLOGY.DKG_CREATOR, DKG_ONTOLOGY.DKG_CURATOR]);
@@ -280,12 +282,10 @@ function curatorWalletOf(contextGraphId: string, own: ContextGraphMetaRecord): s
 
 /** Whether one of the list versions a page states is newer than the one held, or the held one can't be read. */
 async function statesNewerList(host: PeerMetadataHost, contextGraphId: string, stated: readonly Quad[]): Promise<boolean> {
-  const versions = stated.flatMap(({ object }) => {
-    try { return [parsePrivateRosterGeneration(object)]; } catch { return []; }
-  });
-  if (versions.length === 0) return false;
+  const newest = newestStatedGeneration(stated);
+  if (newest === undefined) return false;
   const held = await host.readRfc64PrivateRosterVersionV1(contextGraphId).then((version) => BigInt(version), () => undefined);
-  return held === undefined || versions.some((version) => version > held);
+  return held === undefined || newest > held;
 }
 
 /**
@@ -337,7 +337,7 @@ export async function admitPeerMetadata(
     const contextGraphId = META_GRAPH.exec(quad.graph)?.[1];
     if (contextGraphId === undefined) continue;
     const isRootRow = quad.subject === contextGraphDataGraphUri(contextGraphId)
-      && (MEMBER_ROWS.has(quad.predicate) || OWNER_ROWS.has(quad.predicate)
+      && (ACCESS_ROW_ROOT_PREDICATES.has(quad.predicate) || OWNER_ROWS.has(quad.predicate)
         || quad.predicate === RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1);
     const isDelegation = quad.predicate === SIGNED_DELEGATION_PREDICATE && quad.subject.startsWith(memberDelegationPrefix(contextGraphId));
     // Join requests are the curator's own records; no node serves them.
@@ -378,17 +378,19 @@ export async function admitPeerMetadata(
     }
     const unproven = await unprovenDelegations(contextGraphId, host.chain?.deploymentId, rows,
       fromCurator ? undefined : { held: known.delegations, limit: MAX_NEW_DELEGATIONS_PER_INSERT });
-    for (const quad of unproven) dropped.add(quad);
+    const former = await judgeFormerMembers(host.store, contextGraphId, rows, fromCurator);
+    for (const quad of [...unproven, ...former.outdated]) dropped.add(quad);
+    added.push(...former.added);
+    await applyReadmissions(host.store, contextGraphId, former.readmitted);
     if (fromCurator) {
       if (!holdsOthers) checks.set(contextGraphId, Infinity);
       continue;
     }
     let gated = known.hasAgentGate || known.hasPeerGate;
     let droppedMemberRow = false;
-    const listVersions = rows.filter((quad) => quad.predicate === RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1);
-    if (!askCurator.includes(contextGraphId) && await statesNewerList(host, contextGraphId, listVersions)) askCurator.push(contextGraphId);
+    if (!askCurator.includes(contextGraphId) && await statesNewerList(host, contextGraphId, rows)) askCurator.push(contextGraphId);
     for (const quad of rows) {
-      if (quad.predicate === SIGNED_DELEGATION_PREDICATE) continue;
+      if (quad.predicate === SIGNED_DELEGATION_PREDICATE || FORMER_MEMBER_PREDICATES.has(quad.predicate)) continue;
       const value = stripLiteral(quad.object);
       if (OWNER_ROWS.has(quad.predicate) && quad.subject === contextGraphDataGraphUri(contextGraphId)) {
         const held = heldOwner.get(quad.predicate);
@@ -414,6 +416,6 @@ export async function admitPeerMetadata(
       added.push({ subject: root, predicate: DKG_ONTOLOGY.DKG_ALLOWED_AGENT, object: `"${ZERO_ADDRESS}"`, graph: rows[0]!.graph });
     }
   }
-  if (dropped.size === 0) return { quads, askCurator };
+  if (dropped.size === 0 && added.length === 0) return { quads, askCurator };
   return { quads: [...quads.filter((quad) => !dropped.has(quad)), ...added], askCurator };
 }

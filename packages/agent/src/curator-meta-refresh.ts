@@ -61,6 +61,7 @@ import {
   noteCuratorMetaRefreshStarted,
   noteCuratorRegistrationRefusal,
 } from './curator-registration-refusal.js';
+import { applyReadmissions, judgeFormerMembers } from './member-readmission.js';
 import { unprovenDelegations } from './private-graph-member-proof.js';
 
 export interface CuratorMetaRefreshOptions {
@@ -569,11 +570,10 @@ async function atomicallyReplaceCuratorMetaSnapshot(
       contextGraphMetaGraphUri(contextGraphId),
       contextGraphDataGraphUri(contextGraphId),
     );
-  const served = keepsLocalMemberList
-    ? authoritative.quads
-    : [...authoritative.quads, ...(authoritative.relayedMemberList ?? [])];
+  const served = keepsLocalMemberList ? authoritative.quads : [...authoritative.quads, ...(authoritative.relayedMemberList ?? [])];
   const unproven = await unprovenDelegations(contextGraphId, agent.chain?.deploymentId, served);
-  const snapshot = served.filter((quad) => !unproven.has(quad));
+  const former = await judgeFormerMembers(agent.store, contextGraphId, served, authoritative.relayedMemberList === undefined);
+  const snapshot = [...served.filter((quad) => !unproven.has(quad) && !former.outdated.has(quad)), ...former.added];
   const activationHolds = async (): Promise<boolean> => (
     (authoritative.approvedMember === undefined || await authoritative.approvedMember.stillHolds())
     && preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot)
@@ -597,6 +597,7 @@ async function atomicallyReplaceCuratorMetaSnapshot(
     if (!(await tryReplaceSubjectProjection(agent.store, projection, { source: 'agent.metaRefresh.replace' }))) {
       throw new Error('Triple store does not support atomic curator metadata replacement');
     }
+    await applyReadmissions(agent.store, contextGraphId, former.readmitted);
     return true;
   } finally {
     // A decorated store can commit and then throw while appending its changelog.

@@ -106,6 +106,8 @@ export default defineConfig({
       "test/context-graph-discovery-options.test.ts",
       "test/context-graph-access-rows-source.test.ts",
       "test/private-graph-member-proof.test.ts",
+      "test/member-readmission.test.ts",
+      "test/member-readmission.integration.test.ts",
       "test/context-graph-meta-projection.test.ts",
       "test/context-graph-meta-projection-priority.test.ts",
       "test/manifest-bound-snapshot-walk.test.ts",
