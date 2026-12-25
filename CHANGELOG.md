@@ -2,11 +2,6 @@
 
 All notable changes to the DKG V10 node are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **10.2.2 operator corrections.** Read the [marketplace upgrade checks](docs/release-notes/v10-2-2.md)
-> before changing contracts. For embedded storage (#3960), see
-> [snapshot timing and configuration](docs/use-dkg/storage-sparql-http.md#embedded-snapshot-timing)
-> before estimating how much a crash could lose.
-
 ## [Unreleased]
 
 ### Added
@@ -1038,6 +1033,13 @@ without a pnpm workspace, and the standalone MCP server starts when
   was not affected. (#4344)
 
 ## [10.2.2] - 2026-12-18
+
+> **Corrections since the release.** Read the [marketplace contract checks](docs/release-notes/v10-2-2.md)
+> before changing contracts. The guides now also say
+> [how much a crash of the embedded store can lose](docs/use-dkg/storage-sparql-http.md#embedded-snapshot-timing) (#3960),
+> [which `stream` values a chat call takes](docs/use-dkg/marketplace-buying.md#streaming-chat-clients),
+> [what `syncGraphHolds` lists](docs/references/api.md#peer-diagnostics) and
+> [what a sampled read-graph check covers](docs/use-dkg/read-graphs.md#2-wait-for-ready-then-run-the-full-check).
 
 10.2.2 opens the marketplace to every node UI user and makes read graphs
 on Blazegraph faster and steadier. Sellers can list a new service from
