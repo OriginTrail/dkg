@@ -13,6 +13,7 @@ import {
   type AssertionCoordinateV1, type AuthorCatalogScopeV1, type CanonicalGraphScopedAuthorSealV1, type SwmAuthorInventoryScopeV1, type TimestampMsV1,
 } from '@origintrail-official/dkg-core';
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
+import { swmKaWriteLockKey, withKeyedLocks } from '@origintrail-official/dkg-publisher';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -120,7 +121,7 @@ async function lists() {
 
 type Barrier = Rfc64PublicCatalogNativeReceiverOptionsV1['beforeAppliedHeadCommit'];
 /** With `store`, the node has what is in there, but has not applied any list. */
-async function receiving(author: DKGAgent, name: string, store?: DKGAgent['store']) {
+async function receiving(author: DKGAgent, name: string, store?: DKGAgent['store'], writeLocks?: Map<string, Promise<void>>) {
   const agent = await startRepairAgentV1({ name });
   const source = persistenceOf(author);
   const target = persistenceOf(agent);
@@ -138,7 +139,7 @@ async function receiving(author: DKGAgent, name: string, store?: DKGAgent['store
       fetchKaBundle: async (_peer, request) => source.kaBundles.readKaBundleByDigest(request.blobDigest),
     },
     controlObjects: target.controlObjects, inventory: target.inventory, kaBundles: target.kaBundles,
-    store: store ?? agent.store, beforeAppliedHeadCommit,
+    store: store ?? agent.store, beforeAppliedHeadCommit, writeLocks,
     ...(store && { resolveColdBootstrapLegacySwmGraphAllowlist: async () => new Set([GRAPH]) }),
   }).synchronizeBoundedPublicRootCatalog('in-process-author', announcement, SCOPE, NATIVE_DEPLOYMENT);
   return { agent, receive };
@@ -176,6 +177,35 @@ describe('a list from before the share that a node holds', () => {
       expect(await holding(node.agent)).toEqual(has(NEW));
     }
     expect(await node.agent.store.countQuads(OTHER_GRAPH)).toBe(PROJECTION_QUADS.length);
+  }, 60_000);
+
+  it.each([
+    ['names the share before it', true, true], ['no longer names the asset', false, true],
+    ['names the share before it, and is taken back', true, false], ['no longer names the asset, and is taken back', false, false],
+  ])('leaves a share alone that arrives while a list waits for the asset, when the list %s', async (_what, isNamed, isApplied) => {
+    const author = await lists();
+    const oldList = await author.share(OLD);
+    const { rows } = persistenceOf(author.agent).swmAuthorInventory.readSwmAuthorInventorySnapshotV1(INVENTORY, AUTHOR)!;
+    const lock = swmKaWriteLockKey(CONTEXT_GRAPH_ID, undefined, rows[0]!.kaUal);
+    const writeLocks = new Map<string, Promise<void>>();
+    const node = await receiving(author.agent, `share-in-between-${isNamed}-${isApplied}`, undefined, writeLocks);
+    await node.receive(oldList);
+    const list = isNamed ? await author.shareOther() : await author.withoutName();
+
+    let applying: Promise<unknown> | undefined;
+    await withKeyedLocks(writeLocks, [lock], async () => {
+      const mine = writeLocks.get(lock);
+      let ended = false;
+      applying = node.receive(list, isApplied ? undefined : async () => { throw new Error('not now'); })
+        .then(() => 'applied', () => 'taken back').finally(() => { ended = true; });
+      await vi.waitFor(() => expect(ended || writeLocks.get(lock) !== mine).toBe(true), { timeout: 20_000 });
+      expect(ended, 'the list waits for the share').toBe(false);
+      await hold(node.agent, NEW);
+    });
+
+    expect(await applying).toBe(isApplied ? 'applied' : 'taken back');
+    // The row still has its seal, unless the row has ended.
+    expect(await holding(node.agent)).toEqual(isNamed || !isApplied ? has(NEW, OLD) : has(NEW));
   }, 60_000);
 
   it('leaves a newer version alone', async () => {

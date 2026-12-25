@@ -24,7 +24,9 @@ import { swmKaWriteLockKey, withKeyedLocks, workspacePublicQuadsDigest } from '@
 import { deleteByPatternWithoutCount, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 
 import { parseNQuads } from '../dkg-agent-utils.js';
-import { readExactSealSubjectRowsV1, type Rfc64SemanticTransitionPreimageV1 } from '../rfc64/catalog-semantic-authority-transition-v1.js';
+import {
+  readExactSealSubjectRowsV1, snapshotRfc64SemanticTransitionV1, type Rfc64SemanticTransitionPreimageV1,
+} from '../rfc64/catalog-semantic-authority-transition-v1.js';
 import { graphHoldsContent, resolveStoredHead, sharedAtOf } from '../sync/requester/swm-stored-head-proof.js';
 
 /** What the store had at a row's place before the list was applied. */
@@ -40,6 +42,17 @@ const listedContent = new WeakMap<VerifiedCatalogSealBindingV1, readonly Quad[]>
 /** For the step that copies a published asset into verifiable memory: a kept share is not what was published. */
 export const listedContentOfKeptRowV1 = (binding: VerifiedCatalogSealBindingV1): readonly Quad[] | undefined =>
   listedContent.get(binding);
+
+/**
+ * What the store has at a place now, for the decision about it. The journal was read before the asset's write lock was
+ * taken, and a share can have arrived since then. The journal takes it over, so that a rollback gives back that share.
+ * The caller holds the lock.
+ */
+export async function readHeldUnderLockV1(store: TripleStore, journal: Held[], index: number): Promise<Held> {
+  const [held] = await snapshotRfc64SemanticTransitionV1(store, [journal[index]!]);
+  journal[index] = held!;
+  return held!;
+}
 
 /**
  * How a listed row counts as applied while this node keeps its later share, or
