@@ -3,6 +3,7 @@
 import {
   DEFAULT_CG_SHARED_PROJECTION_VERIFICATION_LIMITS_V1,
   MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
+  canonicalizeAuthorSealStoreRoundTripRowV1,
   computeCanonicalGraphScopedAuthorSealDigestV1,
   computeKaProjectionDigestV1,
   contextGraphWorkspaceGraphUri,
@@ -62,8 +63,8 @@ export interface Rfc64SemanticTransitionPreimageV1
 }
 
 export function planRfc64CatalogOwnedRowRemovalV1(
-  scope: Readonly<AuthorCatalogScopeV1>,
-  row: Readonly<AuthorCatalogRowV1>,
+  scope: Readonly<Pick<AuthorCatalogScopeV1, 'networkId' | 'contextGraphId' | 'subGraphName' | 'authorAddress'>>,
+  row: Readonly<Pick<AuthorCatalogRowV1, 'kaId' | 'assertionCoordinate' | 'projectionDigest' | 'sealDigest'>>,
 ): Readonly<Rfc64CatalogOwnedRowRemovalV1> {
   const placement = deriveCanonicalGraphScopedAuthorSealPlacementV1({
     contextGraphId: scope.contextGraphId,
@@ -267,7 +268,8 @@ async function removeRfc64CatalogOwnedProjectionV1(
   }
 }
 
-function semanticPreimageBelongsToCatalogRowV1(
+/** Whether the store has exactly the row there: the content and the author's seal that came with it. */
+export function semanticPreimageBelongsToCatalogRowV1(
   removal: Readonly<Rfc64CatalogOwnedRowRemovalV1>,
   preimage: Readonly<Rfc64SemanticTransitionPreimageV1>,
 ): boolean {
@@ -279,16 +281,29 @@ function semanticPreimageBelongsToCatalogRowV1(
         object,
       })),
     );
-    if (computeKaProjectionDigestV1(projectionBytes) !== removal.projectionDigest) return false;
+    return computeKaProjectionDigestV1(projectionBytes) === removal.projectionDigest
+      && semanticPreimageHasSealOfCatalogRowV1(removal, preimage);
+  } catch {
+    // Missing, malformed, or later-written content is not owned by the stale
+    // applied catalog row and must survive authority relinquishment.
+    return false;
+  }
+}
+
+/** Whether the seal at the list's own place is the one of the row. */
+export function semanticPreimageHasSealOfCatalogRowV1(
+  removal: Readonly<Rfc64CatalogOwnedRowRemovalV1>,
+  preimage: Readonly<Rfc64SemanticTransitionPreimageV1>,
+): boolean {
+  try {
+    // A store may hand the time back in a shorter spelling: `…:00.120Z` as `…:00.12Z`.
     const decoded = decodeCanonicalGraphScopedAuthorSealRenderedRowsV1(
-      preimage.sealQuads,
+      preimage.sealQuads.map(canonicalizeAuthorSealStoreRoundTripRowV1),
       removal.sealCoordinate,
     );
     return computeCanonicalGraphScopedAuthorSealDigestV1(decoded.payload)
       === removal.sealDigest;
   } catch {
-    // Missing, malformed, or later-written content is not owned by the stale
-    // applied catalog row and must survive authority relinquishment.
     return false;
   }
 }

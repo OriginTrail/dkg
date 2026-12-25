@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { rememberBounded } from './bounded-map.js';
 import type { OrdinalRecoveryTarget } from './chain-reconciler.js';
+import { VmRecoveryPeerAgents } from './internal/vm-recovery-peer-agents.js';
 import { VmRecoveryMissingAssets } from './vm-recovery-missing-assets.js';
 import type { StoreMutation } from './internal/store-mutation.js';
 
@@ -44,8 +45,8 @@ interface MutableRotationRecord {
    * curator from keeping its turn twice in a row.
    */
   streamSetbackPeerIds?: Set<string>;
-  /** Made while the asset had its pause: only the peers without an answer have a turn. */
-  duringPause?: true;
+  /** Asked for in turns: only the peers that this pass asks are left. */
+  inTurns?: true;
   failures: number;
   nextRetryAt: number;
 }
@@ -70,8 +71,8 @@ interface RotationOptions {
   maxAdmissionCursors: number;
   maxBackoffMs: number;
   baseBackoffMs: number;
-  /** The graph's known curators. Absent, assets that no peer has are asked for at the ordinary pace. */
-  curatorPeerIds?(localCgId: string): readonly string[];
+  /** Assets that no peer has are asked for in turns after an hour, and not at the ordinary pace. An author's node is asked first for the author's own. */
+  missingInTurns?: { agentsOnPeer(peerId: string, signal: AbortSignal): Promise<readonly string[]> };
 }
 
 /** How long the peer that delivered last is asked before a private graph's curators. */
@@ -87,8 +88,10 @@ export class VmRecoveryRotationPolicy {
   readonly inspection: Pick<ReadonlyMap<string, VmReconcileRotationRecord>, 'size' | 'get' | 'has' | 'values' | 'entries'>;
 
   constructor(private readonly options: RotationOptions) {
-    const { curatorPeerIds, now } = options;
-    this.missing = curatorPeerIds && new VmRecoveryMissingAssets({ now, curatorPeerIds });
+    if (options.missingInTurns) {
+      const agents = new VmRecoveryPeerAgents({ now: options.now, closed: options.closed, read: options.missingInTurns.agentsOnPeer });
+      this.missing = new VmRecoveryMissingAssets({ now: options.now, agentsOnPeer: (peerId) => agents.of(peerId) });
+    }
     const records = this.records;
     // A live inspection surface exposes no map mutation operations.
     this.inspection = Object.freeze({
@@ -229,7 +232,10 @@ export class VmRecoveryRotationPolicy {
           const rightInstalled = right.prepared.record
             && this.records.get(right.prepared.slotKey) === right.prepared.record
             ? 1 : 0;
-          return rightInstalled - leftInstalled || left.index - right.index;
+          // A fresh asset does not wait for those that are asked for in turns.
+          return Number(left.prepared.record?.inTurns ?? false) - Number(right.prepared.record?.inTurns ?? false)
+            || Number(this.missing?.isTurnBeside(right.target) ?? false) - Number(this.missing?.isTurnBeside(left.target) ?? false)
+            || rightInstalled - leftInstalled || left.index - right.index;
         });
       return eligible.map(({ target, prepared }) => ({ target, record: prepared.record }));
     } };
@@ -265,33 +271,31 @@ export class VmRecoveryRotationPolicy {
     return [...new Set(first ? [last.peerId, ...curatorPeerIds] : [...curatorPeerIds, last.peerId])];
   }
 
-  /** The positions of a graph that wait for their next round while no peer that may have them is connected. */
-  resting(localCgId: string, onChainCgId: bigint, connectedPeerIds: readonly string[]): (ordinal: number) => boolean {
-    this.missing?.noteConnected(localCgId, connectedPeerIds);
+  /** A pass over the graph starts: the positions that it leaves out, because it asks nobody for them. */
+  resting(localCgId: string, onChainCgId: bigint, connectedPeerIds: readonly string[], candidatePeerIds: readonly string[]): (ordinal: number) => boolean {
+    this.missing?.plan(localCgId, connectedPeerIds, candidatePeerIds);
     const slot = { localCgId, onChainCgId: onChainCgId.toString() };
     return (ordinal) => {
-      const rests = this.missing?.rests({ ...slot, ordinal }, connectedPeerIds) === true;
-      // The turns that a busy peer kept are over, and the record is free for another asset.
+      const rests = this.missing?.rests({ ...slot, ordinal }) === true;
+      // The record is free for another asset.
       if (rests) this.forget({ ...slot, ordinal });
       return rests;
     };
   }
 
-  /** An operator starts a pass: no position of the graph rests. */
-  endPauses(localCgId: string): () => boolean {
-    this.missing?.endPauses(localCgId);
+  /** An operator starts a pass: the graph's assets count as newly missing. */
+  startAgain(localCgId: string): () => boolean {
+    this.missing?.forgetGraph(localCgId);
     return () => false;
   }
 
-  /** Whether a busy peer is not asked for the asset again inside the same fetch: it has rested, and has its next turn soon. */
-  asksOnce(target: VmRecoveryRotationTarget): boolean { return this.missing?.hasRested(target) === true; }
+  /** Whether a busy peer is not asked for the asset again inside the same fetch: it is asked in turns. */
+  asksOnce(target: VmRecoveryRotationTarget): boolean { return this.missing?.asksInTurns(target) === true; }
 
-  /** What a peer that was asked for the asset had. */
-  noteAnswer(target: VmRecoveryRotationTarget, peerId: string, disposition: 'found' | 'clean-absent' | 'incomplete'): void {
+  /** What a peer that was asked for the asset had. `record` is the one that it was asked with. */
+  noteAnswer(target: VmRecoveryRotationTarget, peerId: string, disposition: 'found' | 'clean-absent' | 'incomplete', record?: VmReconcileRotationRecord): void {
     if (disposition === 'clean-absent') this.missing?.noteMissing(target, peerId);
-    if (disposition !== 'found') return;
-    this.missing?.noteAnswered(target.localCgId, peerId);
-    this.missing?.forget(target);
+    if (disposition === 'found') this.missing?.noteFound(target, peerId, record?.inTurns === true);
   }
 
   /** This node holds the asset at the position. */
@@ -358,12 +362,13 @@ export class VmRecoveryRotationPolicy {
 
     const fingerprint = this.fingerprint(target);
     let record = this.records.get(slotKey);
-    // After the pause every peer has its turn again.
-    const duringPause = this.missing?.duringPause(target, candidatePeerIds);
-    if (record && (record.fingerprint !== fingerprint || (record.duringPause && !duringPause))) {
+    // The plan of the pass is the record of an asset that is asked for in turns.
+    const planned = this.missing?.plannedPeers(target, candidatePeerIds);
+    if (record && (record.fingerprint !== fingerprint || record.inTurns || planned)) {
       this.records.delete(slotKey);
       record = undefined;
     }
+    if (planned?.length === 0) return { slotKey, suppressed: true };
     if (
       record?.phase === 'backoff'
       && record.backoffKind === 'clean-absence'
@@ -388,8 +393,6 @@ export class VmRecoveryRotationPolicy {
     }
 
     if (!record) {
-      // Only what was stored here is looked at.
-      if (duringPause?.length === 0) return { slotKey, suppressed: true };
       const nextRecord: MutableRotationRecord = {
         localCgId: target.localCgId,
         onChainCgId: target.onChainCgId,
@@ -397,8 +400,8 @@ export class VmRecoveryRotationPolicy {
         fingerprint,
         phase: 'collecting',
         candidatePeerIds: new Set(candidatePeerIds),
-        attemptedPeerIds: new Set(duringPause && candidatePeerIds.filter((peerId) => !duringPause.includes(peerId))),
-        ...(duringPause ? { duringPause: true } : {}),
+        attemptedPeerIds: new Set(planned && candidatePeerIds.filter((peerId) => !planned.includes(peerId))),
+        ...(planned ? { inTurns: true } : {}),
         cleanAbsentPeerIds: new Set(),
         curatorRosterConfirmed,
         collectionDeadlineAt: now + this.options.maxBackoffMs,
@@ -491,8 +494,7 @@ export class VmRecoveryRotationPolicy {
       record.collectionDeadlineAt = now
         + this.options.maxBackoffMs;
       record.nextRetryAt = 0;
-    } else if (now >= record.collectionDeadlineAt && !this.missing?.pastFirstHour(target)) {
-      // A round before a pause goes on instead: among many assets one waits longer than that for its next turn.
+    } else if (now >= record.collectionDeadlineAt) {
       // Expired partial evidence fails open and releases its cache slot. Return
       // evidence-free for this pass so a repeatedly ineligible roster cannot
       // refresh all collecting entries just before capacity admission runs.
@@ -629,9 +631,7 @@ export class VmRecoveryRotationPolicy {
         || unavailablePeerIds.has(candidatePeerId));
     const cleanAbsentFromEveryPeer = [...record.candidatePeerIds]
       .every((candidatePeerId) => record.cleanAbsentPeerIds.has(candidatePeerId));
-    // A peer that was asked alone may answer after the pause: then the next round is due, not another pause.
-    if (scheduledEveryPeer && (record.duringPause || this.missing?.noteRoundOver(target))) {
-      // An asset that rests gives its record to another.
+    if (scheduledEveryPeer && record.inTurns) {
       this.records.delete(slotKey);
       return;
     }
@@ -650,7 +650,7 @@ export class VmRecoveryRotationPolicy {
     if (this.options.closed()) return;
     const slotKey = this.slotKey(target);
     const record = this.records.get(slotKey);
-    if (!record || record !== capturedRecord) return;
+    if (!record || record !== capturedRecord || record.inTurns) return;
     record.attemptedPeerIds.delete(peerId);
     (record.streamSetbackPeerIds ??= new Set()).add(peerId);
     if (turn === 'retain-for-next-pass') record.lastAttemptedPeerId = undefined;
