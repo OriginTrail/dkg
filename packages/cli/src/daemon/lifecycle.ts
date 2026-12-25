@@ -2298,7 +2298,7 @@ async function runDaemonInnerWithStartupOwnership(
     //                   fall through to the normal CHAT IN log so the
     //                   inbound message is still visible to the operator
     //                   even when persistence failed (the spirit of the
-    //                   Codex PR #534 fix, minus the now-removed notify).
+    //                   fix in PR #534, minus the now-removed notify).
     let writeOutcome: 'stored' | 'deduped' | 'failed' = 'failed';
     try {
       const inserted = dashDb.insertChatMessage({
