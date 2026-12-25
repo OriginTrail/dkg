@@ -6,10 +6,12 @@
 # CURRENT state from one chosen authoritative peer — replacing the stale value,
 # never unioning it. Reproduces the union-corruption the recovery layer fixes:
 #
-#   1. Node 1 shares a root into the CG's shared memory with status/name = "v1".
+#   1. Node 1 shares a Knowledge Asset into the CG's shared memory with value "v1".
 #   2. Node 2 subscribes and catches up — it now holds "v1".
 #   3. Node 2 is stopped (so it misses the next update).
-#   4. Node 1 updates the same root to "v2".
+#   4. Node 1 replaces the same asset's content with "v2": it reopens the shared
+#      version (pull-from), drops the seeded draft and writes a new one. A second
+#      asset naming the same subject would add a value, not replace one.
 #   5. Node 2 is restarted — it still holds the stale "v1".
 #   6. Node 2 calls POST /api/context-graph/recover-shared-memory pointing at
 #      Node 1's peerId.
@@ -34,7 +36,10 @@ MEMBER_NODE="${MEMBER_NODE:-2}"
 TMPDIR="${TMPDIR:-/tmp}"
 
 SCHEMA_NAME="http://schema.org/name"
-ROOT="urn:swm:recovery-root"
+# One subject and one asset per run, so an earlier run's asset can't add a value.
+RUN_ID="$(date +%s)-$RANDOM"
+ROOT="urn:swm:recovery-root:$RUN_ID"
+KA="rec-$RUN_ID"
 
 log()  { echo "[swm-rec] $*"; }
 fail() { echo "[swm-rec] FAIL: $*" >&2; exit 1; }
@@ -75,16 +80,25 @@ swm_values() {
 wait_down() { local p; p=$(node_port "$1"); for _ in $(seq 1 60); do curl -sf --max-time 1 -o /dev/null "http://127.0.0.1:$p/api/status" 2>/dev/null || return 0; sleep 0.5; done; fail "node $1 still up"; }
 wait_up()   { local p; p=$(node_port "$1"); for _ in $(seq 1 240); do curl -sf --max-time 1 -o /dev/null "http://127.0.0.1:$p/api/status" 2>/dev/null && return 0; sleep 0.5; done; fail "node $1 never came up"; }
 
-# Share ROOT into shared memory with a given value via the KA -> WM -> SWM flow.
-share_value() {
-  local node="$1" value="$2" ka
-  ka="rec-$(date +%s)-$RANDOM"
-  api_call "$node" POST /api/knowledge-assets "{\"contextGraphId\":\"$CONTEXT_GRAPH\",\"name\":\"$ka\"}" >/dev/null
-  local payload
+# Write ROOT's value into the asset's open draft, seal it and share it.
+share_draft() {
+  local node="$1" value="$2" payload
   payload=$(CG="$CONTEXT_GRAPH" R="$ROOT" P="$SCHEMA_NAME" V="$value" node -e 'console.log(JSON.stringify({contextGraphId:process.env.CG,quads:[{subject:process.env.R,predicate:process.env.P,object:JSON.stringify(process.env.V),graph:""}]}))')
-  api_call "$node" POST "/api/knowledge-assets/${ka}/wm/write" "$payload" >/dev/null
-  api_call "$node" POST "/api/knowledge-assets/${ka}/wm/finalize" "{\"contextGraphId\":\"$CONTEXT_GRAPH\"}" >/dev/null
-  api_call "$node" POST "/api/knowledge-assets/${ka}/swm/share" "{\"contextGraphId\":\"$CONTEXT_GRAPH\"}" >/dev/null
+  api_call "$node" POST "/api/knowledge-assets/${KA}/wm/write" "$payload" >/dev/null
+  api_call "$node" POST "/api/knowledge-assets/${KA}/wm/finalize" "{\"contextGraphId\":\"$CONTEXT_GRAPH\"}" >/dev/null
+  api_call "$node" POST "/api/knowledge-assets/${KA}/swm/share" "{\"contextGraphId\":\"$CONTEXT_GRAPH\"}" >/dev/null
+}
+create_draft() {
+  api_call "$1" POST /api/knowledge-assets "{\"contextGraphId\":\"$CONTEXT_GRAPH\",\"name\":\"$KA\"}" >/dev/null
+}
+# Share the asset for the first time, then replace what it holds.
+share_value() { create_draft "$1"; share_draft "$1" "$2"; }
+replace_value() {
+  local node="$1" value="$2"
+  api_call "$node" POST "/api/knowledge-assets/${KA}/wm/pull-from" "{\"contextGraphId\":\"$CONTEXT_GRAPH\",\"layer\":\"swm\",\"onConflict\":\"replace\"}" >/dev/null
+  api_call "$node" POST "/api/knowledge-assets/${KA}/wm/discard" "{\"contextGraphId\":\"$CONTEXT_GRAPH\"}" >/dev/null
+  create_draft "$node"
+  share_draft "$node" "$value"
 }
 
 require_node "$OWNER_NODE"; require_node "$MEMBER_NODE"
@@ -103,16 +117,16 @@ sleep 5
 [ "$(swm_values "$MEMBER_NODE")" = '["v1"]' ] || fail "member did not receive v1 (got $(swm_values "$MEMBER_NODE"))"
 log "member holds v1 ✓"
 
-act "3. stop member, owner updates ROOT=v2"
-"$REPO_ROOT/scripts/devnet.sh" stop "$MEMBER_NODE" 2>/dev/null || true
+act "3. stop member, owner replaces ROOT=v1 with v2"
+"$REPO_ROOT/scripts/devnet.sh" stop-node "$MEMBER_NODE" || fail "could not stop node $MEMBER_NODE"
 wait_down "$MEMBER_NODE"
-share_value "$OWNER_NODE" "v2"
+replace_value "$OWNER_NODE" "v2"
 sleep 3
 [ "$(swm_values "$OWNER_NODE")" = '["v2"]' ] || fail "owner not at v2 (got $(swm_values "$OWNER_NODE"))"
 log "owner at v2, member offline ✓"
 
 act "4. restart member — still stale at v1"
-"$REPO_ROOT/scripts/devnet.sh" start-node "$MEMBER_NODE" 2>/dev/null || "$REPO_ROOT/scripts/devnet.sh" start 2 >/dev/null 2>&1 || true
+"$REPO_ROOT/scripts/devnet.sh" start-node "$MEMBER_NODE" || fail "could not start node $MEMBER_NODE"
 wait_up "$MEMBER_NODE"
 sleep 2
 MEMBER_BEFORE="$(swm_values "$MEMBER_NODE")"
