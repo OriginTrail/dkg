@@ -374,6 +374,7 @@ const blockedRfc64Modules = [
   'finalized-swm-retirement-lifecycle-receipt-v1.js',
   'finalized-vm-agent-precommit-v1.js',
   'finalized-vm-composer-v1.js',
+  'finalized-vm-held-copy-memory-v1.js',
   'finalized-vm-runtime-v1.js',
   'finalized-vm-store-materializer-v1.js',
   'ka-bundle-store-v1-internal.js',
