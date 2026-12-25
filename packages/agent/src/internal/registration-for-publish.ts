@@ -2,6 +2,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isContextGraphNameHashAmbiguous } from '@origintrail-official/dkg-chain';
 import { CG_NOT_REGISTERED_CODE } from '@origintrail-official/dkg-core';
+import { ContextGraphNameTakenError, numbersOfName, severalNumbers } from '../context-graph-registered-name.js';
 
 /** The graph's id can't be looked up now, because this node is registering the graph. */
 export class ContextGraphRegistrationInFlightError extends Error {
@@ -42,6 +43,19 @@ export async function onChainIdBeforeRegistration(lookUp: () => Promise<string |
   } catch (error) {
     if (!isContextGraphNameHashAmbiguous(error)) throw error;
     return null;
+  }
+}
+
+/** After "already registered": does the graph have an id now, from a registration that was faster? */
+export async function hasOnChainIdNow(contextGraphId: string, lookUp: () => Promise<string | null>): Promise<boolean> {
+  try {
+    return Boolean(await lookUp());
+  } catch (error) {
+    if (!isContextGraphNameHashAmbiguous(error)) throw error;
+    throw new ContextGraphNameTakenError(
+      contextGraphId,
+      `this node has it as registered but holds no number for it, and ${severalNumbers(numbersOfName(error))}`,
+    );
   }
 }
 
