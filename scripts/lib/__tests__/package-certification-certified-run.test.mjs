@@ -41,8 +41,11 @@ test('a run from a fork, of a pull request or with a workflow file of another co
   for (const foreign of [{ head_repository: { full_name: 'someone/dkg' } }, { head_repository: null }, { event: 'pull_request' }, { event: 'pull_request_target' }, { head_sha: OTHER }]) {
     assert.throws(() => find([run(7, foreign)]), new RegExp(`^AssertionError.*: No certification run of ${COMMIT}\\. Start one, and continue once it has passed: gh workflow run package-certification\\.yml --repo ${REPOSITORY} .*candidate=${COMMIT}`), JSON.stringify(foreign));
   }
-  // A run of this commit that was asked to certify another one.
-  assert.throws(() => find([run(7)], {}, { artifacts: { 7: [{ name: nameOf(run(7), OTHER), expired: false }] } }), /No certification run of a+ has passed/);
+  // A run of this commit that was asked to certify another one. The name is
+  // compared here too, not only by GitHub's filter.
+  const other = { name: nameOf(run(7), OTHER), expired: false };
+  const unfiltered = endpoint => (endpoint.endsWith('/artifacts') ? { artifacts: [other] } : { workflow_runs: [run(7)] });
+  for (const api of [github([run(7)], { artifacts: { 7: [other] } }), unfiltered]) assert.throws(() => find([], { github: api }), /No certification run of a+ has passed/);
 });
 
 test('without one set of kept packages the error says what to do', () => {

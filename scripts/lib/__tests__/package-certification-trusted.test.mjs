@@ -103,24 +103,31 @@ test('published packages are reused, and one whose approval npm is still process
 });
 
 test('bytes that change, on disk or in what npm read, stop the run', async t => {
-  const change = (f, pkg) => fs.appendFileSync(path.join(f.bundle, pkg.tarball), 'changed');
-  // On disk, during npm's dry runs: the certificate is verified again after them.
-  let f = fixture(t), fake = fakeNpm();
-  await failure(preparedRelease(options(f, fake, { stager: { ...fake.npm, rehearse: async pkg => { change(f, pkg); return pkg; } } })));
-  assert.deepEqual(steps(fake), ['version']);
-  // On disk, while npm stages it.
-  f = fixture(t); fake = fakeNpm();
-  const [, core] = f.manifest.packages;
-  fake.refuse = step => { if (step === 'stage') change(f, core); };
-  let error = await failure(preparedRelease(options(f, fake)));
-  assert.match(error.message, new RegExp(`^Staging stopped: tarball changed during staging: ${core.name}`));
-  assert.equal(steps(fake).at(-1), `stage ${core.name}`, 'the next package is not staged');
+  const change = file => fs.appendFileSync(file, 'changed');
+  // On disk, during npm's dry runs: a tarball or the certificate itself. Both
+  // are verified again before the first package is staged.
+  for (const changed of ['tarball', 'certificate']) {
+    const f = fixture(t), fake = fakeNpm();
+    const rehearse = async pkg => { change(changed === 'tarball' ? path.join(f.bundle, pkg.tarball) : f.receiptFile); return pkg; };
+    const error = await failure(preparedRelease(options(f, fake, { stager: { ...fake.npm, rehearse } })));
+    assert.ok(!error.message.startsWith('Staging stopped'), `${changed}: ${error.message}`);
+    assert.deepEqual(steps(fake), ['version'], changed);
+  }
+  // On disk, while npm stages the first package: its own tarball, or the next one's.
+  for (const [index, when] of [[1, 'during'], [0, 'before']]) {
+    const f = fixture(t), fake = fakeNpm(), first = f.manifest.packages[1], changed = f.manifest.packages[index];
+    fake.refuse = step => { if (step === 'stage') change(path.join(f.bundle, changed.tarball)); };
+    const error = await failure(preparedRelease(options(f, fake)));
+    assert.match(error.message, new RegExp(`^Staging stopped: tarball changed ${when} staging: ${changed.name}`));
+    assert.equal(steps(fake).at(-1), `stage ${first.name}`, 'the next package is not staged');
+  }
   // In what npm read, first in its dry run, then when it stages.
-  f = fixture(t);
+  const f = fixture(t), [, core] = f.manifest.packages;
+  let fake;
   for (const changed of [{ integrity: 'sha512-other' }, { version: '10.0.24' }]) for (const at of ['rehearse', 'stage']) {
     fake = fakeNpm();
     fake.report = (printed, step) => (step === at ? { ...printed, ...changed } : printed);
-    error = await failure(preparedRelease(options(f, fake)));
+    const error = await failure(preparedRelease(options(f, fake)));
     assert.match(error.message, at === 'rehearse' ? new RegExp(`^npm did not report the certified tarball of ${core.name}@${core.version}$`)
       : new RegExp(`^Staging stopped: npm did not report the certified tarball of ${core.name}@${core.version}\\. Do not approve it`));
     assert.equal(steps(fake).at(-1), `${at} ${core.name}`);
