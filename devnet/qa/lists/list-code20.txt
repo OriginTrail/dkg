@@ -1,0 +1,4 @@
+# Types of the packages that changed last, and the tests beside the last changes.
+run types-publisher 900 pnpm --filter @origintrail-official/dkg-publisher exec tsc --noEmit -p tsconfig.json
+run types-agent 1200 pnpm --filter @origintrail-official/dkg-agent exec tsc --noEmit -p tsconfig.json
+run types-cli 1200 pnpm --filter @origintrail-official/dkg exec tsc --noEmit -p tsconfig.json

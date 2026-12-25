@@ -1,0 +1,4 @@
+# The marketplace suite with its new second file, then that file alone on the used network.
+devnet 6
+run marketplace-flows 3600 pnpm test:devnet:marketplace-flows
+run marketplace-plans-again 2400 pnpm test:devnet:marketplace-flows plans-and-prices

@@ -1,0 +1,3 @@
+# The publisher's update tests in their final form.
+run publisher-types 600 pnpm --filter @origintrail-official/dkg-publisher exec tsc --noEmit -p tsconfig.json
+run update-unit 900 pnpm --filter @origintrail-official/dkg-publisher exec vitest run --config vitest.unit.config.ts test/ka-graph-update-handler.test.ts test/ka-update-new-owner.test.ts test/ka-graph-workspace-receiver.test.ts test/storage-shortage.test.ts
