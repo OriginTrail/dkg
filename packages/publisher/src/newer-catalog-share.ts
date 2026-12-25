@@ -10,14 +10,16 @@
  */
 
 import {
-  ASSERTION_SEAL_PREDICATES, AuthorCatalogCodecError, assertSafeIri, buildCatalogAssertionScopeV1,
-  isSwmMerkleExcludedQuad, parseAssertionSealQuads,
+  ASSERTION_SEAL_PREDICATES, AuthorCatalogCodecError, MemoryLayer, assertSafeIri, buildCatalogAssertionScopeV1,
+  isSwmMerkleExcludedQuad, knowledgeAssetLayerGraphUri, parseAssertionSealQuads,
   type AssertionSeal, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
 import { GraphManager, loadSharedMemoryQuadsForScope, type TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { skolemizeKnowledgeAssetParts } from './auto-partition.js';
+import { swmKaWriteLockKey, withKeyedLocks } from './keyed-lock.js';
 import { computeFlatKCRootV10 } from './merkle.js';
+import { workspaceKnowledgeAssetHeadSubject } from './workspace-metadata-subjects.js';
 
 /** The metadata graph in which the catalog keeps its seals, or undefined for a graph no catalog can carry. */
 function catalogMetaGraph(contextGraphId: string, subGraphName: string | undefined): string | undefined {
@@ -79,4 +81,38 @@ export async function newerCatalogShareVersion(
   const current = newer.find((seal) => ethers.hexlify(seal.merkleRoot) === ethers.hexlify(
     computeFlatKCRootV10(publicQuads, seal.privateMerkleRoot ? [seal.privateMerkleRoot] : [])));
   return current === undefined ? undefined : BigInt(current.assertionVersion!);
+}
+
+/**
+ * A receiving node has stored the published version `asset.scope` names: drop the asset's shared
+ * graph, unless a newer version was shared in the meantime. A gossiped share names its version in
+ * the shared-memory head, a catalog share in its seal. Returns the version that was kept.
+ *
+ * This takes the asset's shared-memory write lock, so no share arrives between check and removal.
+ * Call it without the materialization lock: other work may take the two in the other order.
+ */
+export async function dropPublishedShare(
+  store: TripleStore,
+  writeLocks: Map<string, Promise<void>>,
+  asset: { readonly contextGraphId: string; readonly subGraphName?: string; readonly scope: GraphKnowledgeAssetScope },
+): Promise<bigint | undefined> {
+  const { contextGraphId, scope } = asset;
+  const subGraphName = asset.subGraphName || undefined;
+  const published = BigInt(scope.assertionVersion);
+  return withKeyedLocks(writeLocks, [swmKaWriteLockKey(contextGraphId, subGraphName, scope.ual)], async () => {
+    const metaGraph = new GraphManager(store).sharedMemoryMetaUri(contextGraphId, subGraphName);
+    const head = await store.query(
+      `SELECT ?version WHERE { GRAPH <${assertSafeIri(metaGraph)}> { <${workspaceKnowledgeAssetHeadSubject(scope.ual)}> <http://dkg.io/ontology/assertionVersion> ?version } }`,
+      { source: 'publisher.swm.publishedShareHead' },
+    );
+    const newerHead = (head.type === 'bindings' ? head.bindings : [])
+      .map((row) => /^"(\d+)"/.exec(row['version'] ?? '')?.[1])
+      .map((version) => (version === undefined ? 0n : BigInt(version)))
+      .find((version) => version > published);
+    const newer = newerHead ?? await newerCatalogShareVersion(store, asset, published);
+    if (newer === undefined) {
+      await store.dropGraph(knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, scope, subGraphName));
+    }
+    return newer;
+  });
 }
