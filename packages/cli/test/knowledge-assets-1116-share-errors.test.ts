@@ -11,7 +11,8 @@ import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME, ROOTLESS_AUTHO
 const partialOutcomes = JSON.parse(readFileSync(
   new URL('../../../tests/fixtures/partial-outcomes.json', import.meta.url), 'utf-8',
 )) as { oneShotShare: Array<{ httpStatus: number; answer: Record<string, unknown> }>;
-  oneShotShareCompleted: { httpStatus: number; answer: Record<string, unknown> } };
+  oneShotShareCompleted: { httpStatus: number; answer: Record<string, unknown> };
+  oneShotShareInspectionRequired: { httpStatus: number; answer: Record<string, unknown> } };
 
 describe('knowledge asset share-errors', () => {
   const harness = createKnowledgeAssetRouteHarness();
@@ -181,6 +182,20 @@ describe('knowledge asset share-errors', () => {
     expect(res.status).toBe(known.httpStatus);
     expect(res.body).toMatchObject({ recoveryState: 'completed', publishReady: false, errors: known.answer.errors });
     expect(res.body).not.toHaveProperty('swmShared');
+  });
+
+  it('one-shot whose share job has to be looked at answers the 207 that the adapters read', async () => {
+    await startWith({ create: async () => 'did:dkg:assertion:rejected', write: async () => {},
+      finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: ROOTLESS_AUTHOR }),
+      promote: async () => { throw new CuratorRejectedError('team'); } });
+
+    const res = await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME, finalize: true, alsoShareSwm: true,
+      quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"v"' }] });
+
+    const known = partialOutcomes.oneShotShareInspectionRequired;
+    expect(res.status).toBe(known.httpStatus);
+    expect(res.body).toMatchObject({ recoveryState: 'inspection-required', retryable: false, errors: known.answer.errors });
+    expect(res.body.recoveryJobId).toEqual(expect.any(String));
   });
 
   it('preserves retryable share metadata in a one-shot 207 without repeating creation', async () => {

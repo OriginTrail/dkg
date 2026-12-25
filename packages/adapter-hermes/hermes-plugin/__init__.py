@@ -3114,11 +3114,8 @@ ATOMIC_SHARE_SIGNING_RECOVERY = (
 
 
 def _create_swm_share_error(result: Any, also_share_swm: bool) -> Optional[str]:
-    """The rest of the create tool's reply when the one-shot's share failed, else ``None``.
-
-    The daemon answers 207 with ``errors:[{phase:"swm-share"}]`` then, which the client takes for
-    success. ``recoveryState`` ``completed`` says that the share has gone out all the same.
-    """
+    """The rest of the create tool's reply when the one-shot's share failed (207), else ``None``.
+    ``recoveryState``: ``completed`` job, so shared all the same; ``inspection-required``, not confirmed."""
     if not also_share_swm or not isinstance(result, dict):
         return None
     errors = result.get("errors")
@@ -3129,15 +3126,17 @@ def _create_swm_share_error(result: Any, also_share_swm: bool) -> Optional[str]:
     if share_error is None and result.get("publishReady") is not False:
         return None
     reason = str(share_error.get("error") or "") if isinstance(share_error, dict) else ""
-    if result.get("recoveryState") == "completed":  # the call failed, the share's job did not
-        return ("the share reported an error" + (f" ({reason})" if reason else "") + ". The node reports the share's job as "
-                "completed, so the asset is in Shared Working Memory. Don't create the asset again; publish it with dkg_knowledge_asset_publish.")
-    detail = ": " + reason if reason else ""
-    return (
-        "the opt-in Shared Working Memory share FAILED" + detail + ". The asset did NOT "
-        "reach Shared Working Memory and is NOT publish-ready -- do not publish yet; retry "
-        "the share with dkg_knowledge_asset_share, then publish."
-    )
+    state, job, url = result.get("recoveryState"), result.get("recoveryJobId"), result.get("recoveryStatusUrl")
+    why = f" ({reason})" if reason else ""
+    if state == "completed":  # the call failed, the share's job did not
+        return (f"the share reported an error{why}. The node reports the share's job{f' {job}' if job else ''} as completed, so the "
+                "asset is in Shared Working Memory. Don't create the asset again; publish it with dkg_knowledge_asset_publish.")
+    if state == "inspection-required":
+        follow = (f" Its share job {job} is {state}: look at it with dkg ka share-job {job}" + (f" or GET {url}." if url else ".")) if job else ""
+        return (f"the node could not confirm its share to Shared Working Memory{why}.{follow} Don't create the asset "
+                "again, and don't publish it until dkg_knowledge_asset_share with the same name says that it is shared.")
+    return ("the opt-in Shared Working Memory share FAILED" + (": " + reason if reason else "") + ". The asset did NOT reach Shared "
+            "Working Memory and is NOT publish-ready -- do not publish yet; retry the share with dkg_knowledge_asset_share, then publish.")
 
 
 def _unfinished_one_shot_share(name: str, context_graph_id: str, result: Any) -> Optional[str]:

@@ -85,18 +85,30 @@ export function describeUnfinishedOneShotShare(
 /**
  * The create tool's reply when the one-shot's share failed (207 with a `swm-share` error).
  * `recoveryState` `completed` says that the share has gone out all the same: its job finished.
+ * With `inspection-required` the job ended as failed and the share is not confirmed either way.
  */
 export function describeFailedOneShotShare(
   name: string,
   projectId: string,
   quadCount: number,
   error?: string,
-  recoveryState?: unknown,
+  answer: { recoveryState?: unknown; recoveryJobId?: unknown; recoveryStatusUrl?: unknown } = {},
 ): string {
-  if (recoveryState === 'completed') {
-    return `Created and sealed knowledge asset '${name}' in '${projectId}', but the share reported an error`
-      + `${error ? ` (${error})` : ''}. The node reports the share's job as completed, so the asset is in Shared Working `
-      + "Memory. Don't create the asset again; publish it with dkg_knowledge_asset_publish.";
+  const { recoveryState: state, recoveryJobId: job, recoveryStatusUrl: url } = answer;
+  const reason = error ? ` (${error})` : '';
+  if (state === 'completed') {
+    return `Created and sealed knowledge asset '${name}' in '${projectId}', but the share reported an error${reason}. `
+      + `The node reports the share's job${typeof job === 'string' ? ` ${job}` : ''} as completed, so the asset is in Shared `
+      + "Working Memory. Don't create the asset again; publish it with dkg_knowledge_asset_publish.";
+  }
+  if (state === 'inspection-required') {
+    const follow = typeof job === 'string'
+      ? ` Its share job ${job} is inspection-required: look at it with dkg ka share-job ${job}`
+        + `${typeof url === 'string' ? ` or GET ${url}` : ''}.`
+      : '';
+    return `Created and sealed knowledge asset '${name}' in '${projectId}', but the node could not confirm its share to `
+      + `Shared Working Memory${reason}.${follow} Don't create the asset again, and don't publish it until `
+      + 'dkg_knowledge_asset_share with the same name says that it is shared.';
   }
   return `Created and sealed knowledge asset '${name}' in '${projectId}' (${quadCount} quad(s)), `
     + `but the opt-in Shared Working Memory share FAILED${error ? `: ${error}` : ''}. `

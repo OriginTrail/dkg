@@ -16,6 +16,7 @@ const outcomes = JSON.parse(readFileSync(
 )) as {
   oneShotShare: Array<{ case: string; httpStatus: number; running: boolean; answer: Record<string, unknown>; reply: string }>;
   oneShotShareCompleted: { httpStatus: number; answer: Record<string, unknown>; reply: string };
+  oneShotShareInspectionRequired: { httpStatus: number; answer: Record<string, unknown>; reply: string };
   publishCatalogPending: { httpStatus: number; answer: Record<string, unknown>; warning: string };
 };
 
@@ -50,8 +51,10 @@ describe('a one-shot create whose share is not finished', () => {
     expect(paths).toEqual(['/api/knowledge-assets']);
   });
 
-  it('says that the asset is shared when the job of the share has completed', async () => {
-    const { httpStatus, answer, reply } = outcomes.oneShotShareCompleted;
+  it.each([
+    ['says that the asset is shared when the job of the share has completed', outcomes.oneShotShareCompleted],
+    ['names the job that has to be looked at when the share is not confirmed', outcomes.oneShotShareInspectionRequired],
+  ])('%s', async (_case, { httpStatus, answer, reply }) => {
     const { server } = toolsWith({ '/api/knowledge-assets': { status: httpStatus, body: answer } });
     const result = await server.call('dkg_knowledge_asset_create', {
       name: 'notes', quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"v"' }], alsoShareSwm: true,

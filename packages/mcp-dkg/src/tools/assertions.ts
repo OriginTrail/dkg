@@ -336,7 +336,7 @@ export function registerAssertionTools(
           // Create + seal landed, but the call that asked for the SWM share failed. Surface
           // as an error, with a sentence that fits `recoveryState`: the asset is a sealed
           // private WM draft, unless the share's job has completed all the same.
-          return errResult(`${describeFailedOneShotShare(name, pid, kaQuads.length, shareError?.error, r.recoveryState)}\n\n${jsonBlock}`);
+          return errResult(`${describeFailedOneShotShare(name, pid, kaQuads.length, shareError?.error, r)}\n\n${jsonBlock}`);
         }
 
         const landed = share

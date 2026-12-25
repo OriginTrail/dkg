@@ -26,7 +26,7 @@ export function assertSharePromotedContent(result: KnowledgeAssetShareResponse, 
 
 export function assertOneShotShareComplete(result: KnowledgeAssetCreateResponse, name: string, contextGraphId: string): void {
   const prefix = `Knowledge asset create/share completed partially for "${name}" in ${contextGraphId}`;
-  assertNoLifecycleErrors(result, prefix);
+  assertNoLifecycleErrors(result, prefix, shareJobNote(result));
   if (result.swmShared !== true) {
     throw new Error(`${prefix}: missing swmShared:true. Retry with dkg ka share after inspecting the draft`);
   }
@@ -54,10 +54,21 @@ export function assertPublishComplete(result: KnowledgeAssetPublishResponse, nam
   }
 }
 
-function assertNoLifecycleErrors(result: { errors?: unknown }, prefix: string): void {
+/** A share can report an error although its job completed, or leave a job that has to be looked at. */
+function shareJobNote({ recoveryState: state, recoveryJobId: job }: KnowledgeAssetCreateResponse): string {
+  if (state !== 'completed' && state !== 'inspection-required') return '';
+  const named = typeof job === 'string' ? `share job ${job}` : "the share's job";
+  if (state === 'completed') {
+    return `. The node reports ${named} as completed, so the asset is in Shared Working Memory: do not create it again`;
+  }
+  const look = typeof job === 'string' ? `look at it with dkg ka share-job ${job}, and ` : '';
+  return `. The share is not confirmed, ${named} is ${state}: ${look}do not create the asset again`;
+}
+
+function assertNoLifecycleErrors(result: { errors?: unknown }, prefix: string, note = ''): void {
   const errors = Array.isArray(result.errors) ? result.errors : [];
   if (errors.length > 0) {
-    throw new Error(`${prefix}: ${errors.map(formatLifecycleDetail).join('; ')}`);
+    throw new Error(`${prefix}: ${errors.map(formatLifecycleDetail).join('; ')}${note}`);
   }
 }
 
