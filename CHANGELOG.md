@@ -429,6 +429,171 @@ All notable changes to the DKG V10 node are documented here. The format is based
   bounded queries that end without a result. It no longer warns that a peer
   missed a share when that peer takes the share from that list, and it removes
   temporary config files that an interrupted save left behind. (#4524)
+- A chat message that arrives while a node is still starting is now kept.
+  Before, it showed up only in the log, and its sender counted it as
+  delivered. (#NNNN)
+- The notifications also tell of a join request, an approval or a refusal
+  that waited for a node while it was off. It arrives while the node is still
+  starting, and before, nothing was noted then. (#NNNN)
+- A curator can add an agent to a private graph by wallet address when its node
+  has never met that agent. An Edge has no list of all agents, so it refused
+  such an address with `PRIVATE_RECIPIENT_NOT_READY`. Now it first looks the
+  agent's profile up in a Core's list, which can take half a minute. It does the
+  same before it approves a join request that came without the agent's key. The
+  join requests of other agents don't wait for the look-up, and the OpenClaw and
+  Hermes adapters wait long enough for it.
+- An Edge that joins a private graph now reads what the graph's owner shared
+  before it joined. Such a share comes only with a pull from the owner, and an
+  Edge skipped that pull until something filled its `agents` phonebook. A node
+  now also pulls from the peer that approved its join request, for as long as
+  that approval and its membership hold and the phonebook names no peer of the
+  owner. Without such a peer, for example for a member who was on the list from
+  the start and has no approved join request, the node asks the phonebook for the
+  owner's peer and connects to it, or pulls at once when it is connected already.
+  In the background it asks at most once a minute per graph. A catch-up that
+  somebody asked for looks at once and waits for that, up to a minute, unless it
+  names a peer that the node already knows as the owner's. When no peer could be
+  asked for a private graph's shared memory, the answer of
+  `POST /api/shared-memory/catchup` now gives the reason, in `swmError` of the
+  peers or in `hint`.
+- A share into a private context graph that isn't registered on the chain also
+  reaches members who were approved after the sharing node had joined. The node
+  now asks the graph's owner for the member list before it shares, with a pause
+  of at least three seconds between two requests, and a share waits at most 1.5
+  seconds for the answer. It takes the answer as a whole, or not at all when a
+  share could fail because of it. So a new member whose encryption key the node
+  doesn't have yet is added once the key is there, and with it everything else
+  in that answer. The pause grows to a minute while no answer is taken, to five
+  minutes where the owner answers slowly and to half an hour where its answers
+  take longer than five seconds, and a newly approved member can miss the shares
+  of that time until its next sync. Before, such a member got these shares
+  minutes later, with its next sync.
+- A node that asked for a new asset before the only peer it knows had it asks
+  again after about a minute. In the first hour, the next pauses are three times
+  as long each, up to twenty minutes. After that they grow with the time the
+  asset has been missing, up to six hours. Before, the node waited ten minutes
+  after every question as long as it did not know the graph's curator.
+- A peer that refuses the pull of one private graph is no longer paused for its
+  other graphs. A refusal counted like a broken connection, which holds back
+  every sync with that peer for 5 to 60 minutes. For clients that read the
+  state of a catch-up job: when a peer refuses only the shared-memory pull of
+  a private graph and no peer delivered anything usable, the job now ends as
+  `denied`. Before, it ended as `failed`, `unreachable` or `deferred`.
+- The curator of a registered public context graph can publish an asset that a
+  member shared into the root of the graph. The curator's node now also uses
+  the author's seal that arrived with the signed catalog, after it has checked
+  the signature and the content. Before, the publish answered
+  `409 ASSERTION_AUTHOR_NOT_RESIDENT`. A newer version that the member shares
+  while the publish waits for the chain stays in shared memory. (#1780)
+- The new owner of an asset can update it with `POST /api/update`. Before, the
+  node refused every signature but the first author's, also after the asset had
+  changed hands. The UAL stays the same, and only the address that owns the
+  asset on the chain can update it. The first update by a new owner doesn't take
+  over the former owner's access settings. The route has no field for them, so
+  the defaults apply: `ownerOnly` when the new version has a private part, else
+  `public`, with the node's own peer as the publisher. The same goes for the
+  next share of an author who got the asset back from another owner. Updating
+  an asset of another author by its name or through the publish queue is still
+  refused. The answers:
+  - 403 `KA_UPDATE_AUTHOR_NOT_OWNER`, as before, when the signer doesn't own the
+    asset;
+  - 404 `KA_UPDATE_ASSET_NOT_FOUND`, new, when the asset isn't on the chain;
+  - 422, as before, when the signature is missing or doesn't fit, now with the
+    code `KA_UPDATE_ATTESTATION_INVALID`;
+  - 200 with `status: "failed"` when the chain refuses the update, for example
+    because the asset is transferred while the update is on its way.
+- On nodes that are configured to apply the catalogs of a private context graph,
+  an author's catalog advances when the author also has published assets in a
+  sub-graph, or when an asset in it has been updated by a new owner. Before,
+  these nodes refused every later version of that catalog. They now need to hold
+  the published version of those assets, which they get through sync. Catalogs
+  of the sub-graphs themselves are still not supported in a private graph.
+- A Core that was off when an asset was published into a private context
+  graph, or that joined the network later, can now prove that asset. Cores
+  prove such a graph by its public catalog, which reached them only with the
+  request to confirm the publish. A Core whose last proof lacked the catalog,
+  or had one that does not match the chain, now asks other Cores for it,
+  usually within a minute. It keeps an answer only if the root computed from
+  it is the one on the chain. When nobody can answer, it waits longer before
+  each new try, up to an hour. A Core also proves the assets of a private
+  graph that was published under both its name and its number: it holds a
+  catalog for each and now uses the one that matches. (#4505)
+- A share that fails because the node lacks room on its disk now says so. The
+  text beside `SHARE_ADMISSION_UNCERTAIN`, `PROMOTE_ADMISSION_UNAVAILABLE`,
+  `PROMOTE_POST_COMMIT_FAILURE`, `PROMOTE_RETRYABLE_FAILURE` and
+  `KA_PROMOTE_RECOVERY_REQUIRED` ends with the reason: the disk is full, or it
+  has less free space than the node keeps in reserve. With the last three codes
+  the answer also carries a `causeCode`, `DISK_FULL` or
+  `SNAPSHOT_STORAGE_CAPACITY`, and so do `lastError` of the share job and the
+  node's log. Before, only the fixed text of the code was there. Codes and
+  statuses stay the same.
+- When the node can't save a new time limit for shared memory
+  (`PUT /api/settings/shared-memory-ttl`), it now goes on with the old one.
+  Before, it answered with an error but used the new limit until the next
+  start.
+- `GET /api/diagnostics/rpc-usage` names four chain reads that it used to count
+  as `other`: `chronos.startTime`, `chronos.epochLength`,
+  `authorityProjection.absentNameHead` and
+  `authorityProjection.absentNameAnchor`. The list of labels is version 8, and
+  `kas.getMerkleRootAuthorByIndex` is new in it. A client that checks the exact
+  list needs the new one.
+- A page of 1,000 EPCIS events, the largest size, links to the next page.
+  Before, the answer looked complete after the first 1,000 events.
+- A proof that starts right after the worker that calculates proofs has crashed
+  no longer fails with it. Before, the late end of the old worker cancelled the
+  new proof, and the new worker was never stopped.
+- A version of an asset that is shared while an older one is being published or
+  updated stays in shared memory, on the node that publishes and on those that
+  receive it.
+- A node that was off no longer shows an old version of an asset beside the
+  published one after it comes back. The shares it missed can arrive after the
+  published state. One that a later published version has overtaken is no longer
+  stored.
+- An invited agent no longer has to wait for an approval by hand because the
+  owner's node couldn't read the private context graph's member list from the
+  chain when the join request arrived. The owner sees the request as pending at
+  once and can reject it. The agent's node sends it again by itself for up to a
+  day, and the first repeat that finds the list readable lets the agent in,
+  unless the owner has rejected the request. Until then, open enrollment admits
+  nobody and can't be turned on, and the join policy is shown without a member
+  count. (#NNNN)
+- A publish or an update that the chain refuses no longer holds up the author's
+  later shares into the same context graph. The shared copy went on naming the
+  refused publish instead of the share, the author's signed list could not be
+  written any more, and no other node got what the author shared afterwards. A
+  node that is stuck like this writes the list again once it runs this version,
+  for a private context graph once the asset is shared again. (#NNNN)
+- In a private context graph, an update of a published asset no longer holds up
+  what its author shares afterwards. The author's signed list still named the
+  version before the update. The author's node has no copy of that one any more
+  and could not write the list again, and members refused the whole list. A
+  member now takes it once it holds the update, which it gets from the chain.
+  (#NNNN)
+- An update through `POST /api/update` no longer leaves its content in shared
+  memory. The copy stayed there beside the published asset until it expired, on
+  the updating node and on every node that copied it from there. (#NNNN)
+- New content that is shared while a publish or an update of the same asset still
+  waits for the chain is no longer taken away with the published copy. It stays
+  in shared memory on the node that shared it. Both have the same version number,
+  so open it again (`wm/pull-from` with layer `swm`), then finalize and share it
+  to give it the next one. New content with a private part of its own is still
+  lost then. (#NNNN)
+- When an asset was shared under its name and then updated through
+  `POST /api/update` or published by another node, its name can be used again.
+  The node took the share for unfinished and refused every change under the name
+  with `KA_PROMOTE_RECOVERY_REQUIRED`. Creating the asset again now starts the
+  next version, also where this has already happened. (#NNNN)
+- A member takes an author's list again when an asset's shared copy expired
+  before the member held the published version. (#NNNN)
+- A share that expires no longer takes the shared copy away from an update of
+  the same version, or from a Core that has confirmed it for a publish that is
+  still under way. (#NNNN)
+- When you register a public context graph on chain, your shares from before
+  move to the graph's new list, also when one of them was edited, published or
+  removed before that, or has expired. Before, this failed in such a case, and
+  nodes that already followed the graph no longer got what you shared after the
+  registration. If a share is only partly on your node, the log names it, and
+  the node tries again at least every 10 minutes. (#NNNN)
 
 ### Documentation
 
