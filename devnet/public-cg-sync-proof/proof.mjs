@@ -86,13 +86,23 @@ async function api(node, path, { method = 'GET', bearer, body, timeoutMs = 180_0
 // Every read names its context graph: a query without one is refused while the
 // node holds a graph the caller cannot read. `includeContextGraphPartitions`
 // lets `GRAPH ?g` reach the graph's own shared and verifiable memory graphs.
-async function sparql(node, bearer, contextGraphId, query) {
-  const r = await api(node, '/api/query', {
-    method: 'POST', bearer, timeoutMs: 60_000,
-    body: { sparql: query, contextGraphId, includeContextGraphPartitions: true },
-  });
-  if (!r.ok) throw new Error(`sparql on node${node}: ${r.status} ${JSON.stringify(r.json).slice(0, 300)}`);
-  return r.json?.result?.bindings ?? [];
+// `retryMs` is for a node that has just started: until it can tell whether the
+// caller may read (its shared memory is still loading) it answers 503 with
+// `retryable: true`, and the read is asked again for that long.
+async function sparql(node, bearer, contextGraphId, query, { retryMs = 0, pause } = {}) {
+  for (let waited = 0; ; waited += 3000) {
+    const r = await api(node, '/api/query', {
+      method: 'POST', bearer, timeoutMs: 60_000,
+      body: { sparql: query, contextGraphId, includeContextGraphPartitions: true },
+    });
+    if (r.ok) return r.json?.result?.bindings ?? [];
+    const notYet = r.status === 503 && r.json?.retryable === true;
+    if (!notYet || waited >= retryMs) {
+      const after = notYet && retryMs ? ` ${r.json.code} still after ${waited / 1000} s` : '';
+      throw new Error(`sparql on node${node}: ${r.status}${after} ${JSON.stringify(r.json).slice(0, 300)}`);
+    }
+    await (pause ? pause(3000) : new Promise((done) => setTimeout(done, 3000)));
+  }
 }
 
 /** Exact quad set for one subject, across whichever graph family holds it. */
@@ -128,6 +138,31 @@ async function waitFor(label, fn, budgetMs = CONVERGE_MS) {
     await new Promise((r) => setTimeout(r, POLL_MS));
   }
   return { ...(last ?? {}), done: false, waitedMs: Date.now() - start, timedOut: true };
+}
+
+// The subscriber's chain-reconcile watermark has reached the chain head.
+function reachedHead(wm) {
+  return typeof wm.watermarkAfter === 'number'
+    && typeof wm.headOrdinal === 'number'
+    && wm.headOrdinal > 0
+    && wm.watermarkAfter >= wm.headOrdinal
+    && (wm.unresolvedOrdinals ?? 0) === 0;
+}
+
+// The watermark follows the content: it moves once the asset's block is a few
+// blocks old. So ask again, from the `first` answer on, until it reaches the head.
+async function watermarkAtHead(read, first, {
+  limitMs = 60_000,
+  now = Date.now,
+  pause = (ms) => new Promise((done) => setTimeout(done, ms)),
+} = {}) {
+  const start = now();
+  let wm = first;
+  while (!reachedHead(wm) && now() - start < limitMs) {
+    await pause(POLL_MS);
+    wm = await read().catch((e) => ({ ...wm, error: e.message }));
+  }
+  return { ...wm, watermarkAdvanced: reachedHead(wm), waitedMs: now() - start };
 }
 
 /**
@@ -393,20 +428,24 @@ async function main() {
     await api(2, '/api/context-graph/reconcile', {
       method: 'POST', bearer: TOK, body: { contextGraphId: cgId },
     }).catch(() => {});
-    const liveVm = await waitFor(`${cell.key} live VM`, async () => {
+    const reconcileLive = async () => {
       const rec = await api(2, '/api/context-graph/reconcile', {
         method: 'POST', bearer: TOK, body: { contextGraphId: cgId }, timeoutMs: 60_000,
       });
+      return rec.ok ? {
+        status: rec.json.status, headOrdinal: rec.json.headOrdinal,
+        watermarkAfter: rec.json.watermarkAfter,
+        unresolvedOrdinals: rec.json.unresolvedOrdinals,
+      } : { error: rec.status };
+    };
+    const liveVm = await waitFor(`${cell.key} live VM`, async () => {
+      const reconcile = await reconcileLive();
       const q = await readSubject(2, live.token, cgId, subject, '_verifiable_memory');
       const d = digestQuads(q);
       return {
         done: d.count > 0 && d.digest === authorVm.digest,
         observed: d,
-        reconcile: rec.ok ? {
-          status: rec.json.status, headOrdinal: rec.json.headOrdinal,
-          watermarkAfter: rec.json.watermarkAfter,
-          unresolvedOrdinals: rec.json.unresolvedOrdinals,
-        } : { error: rec.status },
+        reconcile,
       };
     });
     cellEv.steps.liveVmConvergence = liveVm;
@@ -424,19 +463,15 @@ async function main() {
     // watermark advancing to the chain head is what proves a *subscriber*
     // reconstructed VM. A stuck watermark with content present means the
     // content arrived by another route and subscriber sync is still broken.
-    const wm = liveVm.reconcile ?? {};
-    const watermarkAdvanced = typeof wm.watermarkAfter === 'number'
-      && typeof wm.headOrdinal === 'number'
-      && wm.headOrdinal > 0
-      && wm.watermarkAfter >= wm.headOrdinal
-      && (wm.unresolvedOrdinals ?? 0) === 0;
-    cellEv.steps.liveVmWatermark = { ...wm, watermarkAdvanced };
+    const wm = await watermarkAtHead(reconcileLive, liveVm.reconcile ?? {});
+    const { watermarkAdvanced } = wm;
+    cellEv.steps.liveVmWatermark = wm;
     record({
       check: `${cell.key}: LIVE receiver VM SYNC MECHANISM advanced (watermark reached chain head)`,
       pass: watermarkAdvanced,
       detail: watermarkAdvanced
-        ? `watermark=${wm.watermarkAfter}/${wm.headOrdinal}, 0 unresolved`
-        : `STUCK — status=${wm.status} watermark=${wm.watermarkAfter}/${wm.headOrdinal} unresolved=${wm.unresolvedOrdinals}`,
+        ? `watermark=${wm.watermarkAfter}/${wm.headOrdinal}, 0 unresolved, ${wm.waitedMs}ms after the content`
+        : `STUCK — status=${wm.status} watermark=${wm.watermarkAfter}/${wm.headOrdinal} unresolved=${wm.unresolvedOrdinals} after ${wm.waitedMs}ms`,
     });
 
     // ---- LATE receiver subscribes AFTER publication (cold backfill) ------
@@ -848,7 +883,7 @@ async function main() {
             GRAPH ?g { ?s ?p ?o }
             FILTER(CONTAINS(STR(?g), "proof-holdout-${stamp}"))
           }`;
-          const preB = await sparql(holdoutNode, hoAgent.token, hoCg, hoCountQuery);
+          const preB = await sparql(holdoutNode, hoAgent.token, hoCg, hoCountQuery, { retryMs: 60_000 });
           const preN = Number(String(preB[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
           // INFO, not a gate. The hold-out is proven by ORDERING, not by this
           // number: the CG is created AFTER the node is stopped, so any content
