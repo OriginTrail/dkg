@@ -1682,77 +1682,21 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     await installReadGraphWorkingMemoryIdentity(this.store, { defaultAgentAddress: this.defaultAgentAddress, peerId: this.peerId });
 
     const network = new LibP2PNetwork(this.node);
-    // Local helper: race a lookup against an optional AbortSignal so
-    // an in-flight SPARQL query honours the resolver's outer deadline.
-    // Codex PR #499 round 5 race: re-check signal.aborted INSIDE the
-    // listener-attach Promise so we don't lose the one-shot 'abort'
-    // event between the early gate and addEventListener.
-    const raceAgainstAbort = <T>(lookup: Promise<T | null>, signal: AbortSignal | undefined): Promise<T | null> => {
-      if (!signal) return lookup;
-      return Promise.race<T | null>([
-        lookup,
-        new Promise<null>((resolve) => {
-          if (signal.aborted) {
-            resolve(null);
-            return;
-          }
-          signal.addEventListener('abort', () => resolve(null), { once: true });
-        }),
-      ]);
-    };
-
     const peerResolver = new PeerResolver({
       network,
       registry: new StubNetworkStateRegistry(),
       agentDirectory: {
-        // Wraps DiscoveryClient.findAgentByPeerId in the resolver's
-        // minimal AgentDirectoryLookup shape so packages/core doesn't
-        // need to know about the agents-CG SPARQL surface. Replaced
-        // when RFC 04 Phase 2 lands — at that point, the registry
-        // step takes precedence and this fallback is rarely hit.
-        //
-        // Codex review feedback on PR #496 round 5: the previous
-        // revision dropped `opts.signal` entirely, leaving the
-        // resolver's documented cancellation guarantee unhonored at
-        // the only production AgentDirectoryLookup. DiscoveryClient
-        // itself doesn't (yet) accept an AbortSignal, so we honor
-        // the contract at the adapter boundary instead: if the
-        // signal aborts the adapter resolves to `null` immediately,
-        // unblocking the resolver and the outer caller. The
-        // underlying SPARQL fetch then completes in the background
-        // and its result is discarded — a small leak in the abort
-        // path, acceptable given:
-        //   (a) it's bounded by the discovery client's own internal
-        //       timeout
-        //   (b) RFC 04 Phase 2 replaces this fallback path entirely
-        //   (c) the alternative (refactoring DiscoveryClient end-to-
-        //       end signal threading) is out of scope for this PR
-        // The follow-up to plumb signals into DiscoveryClient is
-        // tracked separately.
-        findRelayForPeer: async (peerId, opts) => {
-          if (opts?.signal?.aborted) return null;
-          const lookup = this.discovery.findAgentByPeerId(peerId)
-            .then((agent) => agent?.relayAddress ?? null);
-          return raceAgainstAbort(lookup, opts?.signal);
-        },
-        // PR feat/chain-agents-cg-phonebook: richer lookup that
-        // returns direct multiaddrs + relayAddress + lastSeen so the
-        // resolver can prime the peerStore with current dialable
-        // addrs and filter by freshness. The resolver falls through
-        // to `findRelayForPeer` if this returns null.
+        findRelayForPeer: async (peerId, opts) =>
+          (await this.discovery.findAgentByPeerId(peerId, { signal: opts?.signal }))?.relayAddress ?? null,
         findAgentDialAddresses: async (peerId, opts) => {
-          if (opts?.signal?.aborted) return null;
-          const lookup = this.discovery.findAgentByPeerId(peerId)
-            .then((agent) => {
-              if (!agent) return null;
-              const lastSeenMs = agent.lastSeen ? Date.parse(agent.lastSeen) : undefined;
-              return {
-                multiaddrs: agent.multiaddrs ?? [],
-                relayAddress: agent.relayAddress,
-                lastSeenMs: Number.isFinite(lastSeenMs) ? lastSeenMs : undefined,
-              };
-            });
-          return raceAgainstAbort(lookup, opts?.signal);
+          const agent = await this.discovery.findAgentByPeerId(peerId, { signal: opts?.signal });
+          if (!agent) return null;
+          const lastSeenMs = agent.lastSeen ? Date.parse(agent.lastSeen) : undefined;
+          return {
+            multiaddrs: agent.multiaddrs ?? [],
+            relayAddress: agent.relayAddress,
+            lastSeenMs: Number.isFinite(lastSeenMs) ? lastSeenMs : undefined,
+          };
         },
       },
       agentDirectoryStaleThresholdMs: AGENT_PROFILE_STALE_THRESHOLD_MS,
@@ -1796,7 +1740,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       log: this.log,
     });
     this.router = new ProtocolRouter(this.node, {
-      network,
+      network, openingSignal: this.workLifetime.signal,
       peerResolver,
       // Both admission phases — the probing full check and the cached-verdict
       // pre-read gate — installed as one policy from one coordinator; see

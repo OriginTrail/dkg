@@ -337,12 +337,11 @@ import {
   type ContextGraphAssetFetchResult,
   type ExactAssetFetchEvidence,
 } from './sync/exact-asset-fetch.js';
-import type {
-  VmRefreshAttempt,
-  VmRefreshDue,
-  VmRefreshQueue,
-  VmRefreshTarget,
+import {
+  type VmRefreshAttempt, type VmRefreshDue,
+  type VmRefreshQueue, type VmRefreshTarget,
 } from './vm-refresh.js';
+import { VmRefreshCapacityError } from './vm-refresh-work.js';
 import { readVmRefreshVersionView } from './vm-refresh-version-view.js';
 import { isBoundedOperationTimeoutError, runBoundedOperation } from './bounded-operation.js';
 
@@ -578,22 +577,6 @@ import {
   withOwnedRpcRequestContext,
   withRpcUsageSite,
 } from '@origintrail-official/dkg-chain';
-
-// A delayed read must not spend the whole transfer budget. Propagate the
-// step signal through both the adapter and the ambient RPC request owner.
-function readVmRefreshChainStep<T>(
-  step: 'latest root' | 'version snapshot',
-  signal: AbortSignal | undefined,
-  read: (stepSignal: AbortSignal) => Promise<T>,
-): Promise<T> {
-  return runBoundedOperation(stepSignal => withOwnedRpcRequestContext(
-    { requestClass: 'background', signal: stepSignal }, () => read(stepSignal),
-  ), {
-    label: `VM refresh ${step}`,
-    timeoutMs: DKGAgentBase.VM_REFRESH_CHAIN_READ_TIMEOUT_MS,
-    ...(signal ? { signal } : {}),
-  });
-}
 
 const DEFAULT_HOST_MODE_RECONCILE_BATCH_SIZE = 32;
 
@@ -3767,33 +3750,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
     };
     for (const target of due) {
       if (stopped(target)) return;
-      let attempt: VmRefreshAttempt;
-      let failed = false;
-      try {
-        attempt = await runBoundedOperation(
-          (attemptSignal) => this.refreshConfirmedVmCopy(
-            target,
-            onChainId,
-            isTargetCurrent,
-            attemptSignal,
-          ),
-          {
-            timeoutMs: DKGAgentBase.VM_REFRESH_ATTEMPT_TIMEOUT_MS,
-            label: `VM refresh of ${target.ual}`,
-            ...(signal ? { signal } : {}),
-          },
-        );
-      } catch (err) {
-        if (stopped(target)) return;
-        failed = true;
-        attempt = {
-          outcome: 'retry',
-          retryReason: isBoundedOperationTimeoutError(err) ? 'timeout' : 'failed',
-          detail: isBoundedOperationTimeoutError(err)
-            ? err.message
-            : `failed: ${err instanceof Error ? err.message : String(err)}`,
-        };
-      }
+      const attempt = await this.vmRefreshAttempts.attempt(target.ual, signal,
+        attemptSignal => this.refreshConfirmedVmCopy(target, onChainId, isTargetCurrent, attemptSignal));
       if (stopped(target)) return;
       const retryAt = queue.settle(target, attempt);
       const subject = `${target.ual} in "${localCgId}"`;
@@ -3804,7 +3762,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           ? 'retrying on a later pass'
           : `retrying in ${Math.max(0, Math.round((retryAt - Date.now()) / 1000))}s`;
         const message = `VM refresh of ${subject} did not complete (${attempt.detail}); ${retry}`;
-        if (failed) this.log.warn(ctx, message);
+        if (attempt.retryReason === 'timeout' || attempt.retryReason === 'failed') this.log.warn(ctx, message);
         else this.log.info(ctx, message);
       } else {
         this.log.debug(ctx, `VM refresh of ${subject} settled as ${attempt.outcome}: ${attempt.detail}`);
@@ -3844,8 +3802,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (typeof this.chain.getLatestMerkleRoot !== 'function') {
       return { outcome: 'not-applicable', detail: 'the chain adapter reads no latest root' };
     }
-    let chainRoot = ethers.hexlify(
-      await readVmRefreshChainStep('latest root', signal,
+    if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
+    // After a capacity deferral, use the free slot for a new pinned view.
+    // Only the same queued event and the same local root can resume here.
+    const resume = target.resumeVersionForRoot === local.merkleRoot
+      && typeof this.chain.readKnowledgeAssetVersionSnapshot === 'function';
+    let chainRoot = resume ? local.merkleRoot : ethers.hexlify(
+      await this.vmRefreshReads.read(target.ual, 'latest root', signal,
         step => this.chain.getLatestMerkleRoot!(target.kaId, { signal: step })),
     ).toLowerCase();
     if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
@@ -3855,12 +3818,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // (a lagging endpoint, a confirmation depth above one), or an update
       // that repeated the copy's root. Settle only on a coherent view at or
       // after the update's block, by version as well as root.
-      const confirmed = await this.confirmVmRefreshCurrentAtEventBlock(
-        target,
-        local,
-        isTargetCurrent,
-        signal,
-      );
+      let confirmed;
+      try {
+        confirmed = await this.confirmVmRefreshCurrentAtEventBlock(target, local, isTargetCurrent, signal);
+      } catch (error) {
+        if (!(error instanceof VmRefreshCapacityError)) throw error;
+        return { outcome: 'retry', retryReason: 'capacity', detail: error.message, resumeVersionForRoot: local.merkleRoot };
+      }
       if (confirmed.kind === 'settled') return confirmed.attempt;
       // The pinned view names a newer version: fetch it.
       chainRoot = confirmed.chainRoot;
@@ -3950,7 +3914,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     } as const;
     if (typeof this.chain.readKnowledgeAssetVersionSnapshot !== 'function') return current;
     // Without a view the attempt retries, and says why the adapter had none when it reports that.
-    const versionRead = await readVmRefreshChainStep('version snapshot', signal, step =>
+    const versionRead = await this.vmRefreshReads.read(target.ual, 'version snapshot', signal, step =>
       readVmRefreshVersionView(this.chain.readKnowledgeAssetVersionSnapshot!.bind(this.chain), target.kaId, step));
     if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
     if (versionRead.view === null) return { kind: 'settled', attempt: versionRead.retry };
@@ -4124,7 +4088,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
     const ctx = createOperationContext('system');
     const finalizer = this.getOrCreateFinalizationHandler();
-    const physicalRun = runExactAssetFetch({
+    const physicalRun = this.workLifetime.start(() => runExactAssetFetch({
       contextGraphId: localCgId,
       requestedUals,
       ...(options.peerIds === undefined ? {} : { peerIds: options.peerIds }),
@@ -4250,7 +4214,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         });
       },
       log: (message) => this.log.info(ctx, message),
-    }).catch((error) => {
+    })).catch((error) => {
       if (error instanceof VmReconcileQueueClosedError
         || error instanceof ExactAssetFetchLifecycleClosedError) {
         throw new VmReconcileQueueClosedError();
@@ -4258,7 +4222,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
       throw error;
     });
 
-    this.workLifetime.track(physicalRun);
     return raceVmReconcileAbort(physicalRun, signal);
   }
 

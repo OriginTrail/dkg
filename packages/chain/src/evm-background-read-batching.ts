@@ -59,6 +59,7 @@ import {
   activeRpcRequestContext,
   bindActiveRpcRequestScope,
   waitForActiveRpcRequest,
+  withAdapterOwnedRpcRequestContext,
   withDetachedRpcRequestContext,
   type RpcRequestClass,
 } from './rpc-request-transport.js';
@@ -369,7 +370,7 @@ export class BackgroundContractReadBatching {
     let retryAfterMs = MULTICALL3_CHECK_RETRY_MS;
     try {
       // Adapter-owned: the check outlives, and is not cancelled by, the read that started it.
-      const code = await withDetachedRpcRequestContext(requestClass, () => this.#deps.readProvider(
+      const code = await withAdapterOwnedRpcRequestContext(requestClass, () => this.#deps.readProvider(
         MULTICALL3_CODE_READ,
         (provider) => provider.getCode(MULTICALL3_ADDRESS),
         MULTICALL3_CODE_READ_OPTS,

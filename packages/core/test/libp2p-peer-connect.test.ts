@@ -1,3 +1,4 @@
+import { PhysicalWork } from '../src/physical-work.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
   connectLibp2pPeer,
@@ -187,17 +188,24 @@ describe('peer-id fallback request deadline', () => {
       }),
       peerStore: { merge: vi.fn(async () => undefined) },
     };
-    const pending = connectLibp2pPeer(host, TARGET, [], {
+    const scope = new PhysicalWork();
+    const pending = scope.run(() => connectLibp2pPeer(host, TARGET, [], {
       signal: caller.signal, candidateTimeoutMs: 25,
-    }).then(() => { outcome = 'resolved'; }, error => { outcome = error; });
+    })).then(() => { outcome = 'resolved'; }, error => { outcome = error; });
     try {
       await vi.advanceTimersByTimeAsync(25);
       expect(outcome).toMatchObject({ name: 'TimeoutError' });
       expect(dialSignal?.aborted).toBe(true);
       expect(caller.signal.aborted).toBe(false);
       expect(host.dial).toHaveBeenCalledOnce();
-      // A late successful lookup cannot turn the timed-out request into success.
+      const retired = vi.fn();
+      const drain = scope.drain().then(retired);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(retired).not.toHaveBeenCalled();
       finish();
+      await drain;
+      expect(retired).toHaveBeenCalledOnce();
+      // A late successful lookup cannot turn the timed-out request into success.
       await pending;
       expect(outcome).toMatchObject({ name: 'TimeoutError' });
     } finally {

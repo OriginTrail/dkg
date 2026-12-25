@@ -1,6 +1,7 @@
 import { storeGraphEnumerationVisibility } from '../graph-enumeration-visibility.js';
 import { serializableQueryOptions } from './serializable-query-options.js';
-import { registerStoreRecoveryGeneration, storeWorkerExecutionFailure } from '../store-recovery-generation.js';
+import { OxigraphWorkerCalls } from './oxigraph-worker-calls.js';
+import { registerStoreRecoveryGeneration } from '../store-recovery-generation.js';
 import { runTrackedStoreWrite } from '../tracked-store-write.js';
 import { assertSubjectAndInsertPayload } from '../atomic-subject-insert.js';
 import { Worker } from 'node:worker_threads';
@@ -206,7 +207,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
   // definite-assignment assertion instead of an initializer.
   private worker!: Worker;
   private nextId = 0;
-  private pending = new Map<number, { method: string; generation: number; resolve: (v: any) => void; reject: (e: Error) => void }>();
+  private readonly pending = new OxigraphWorkerCalls();
   // #1609: per-graph write generations, bumped client-side around every
   // mutation RPC and globally around persisted-worker replacement. Feeds
   // cache consumers via `asGraphWriteRevisionSource` / `asGraphWriteGenSource`.
@@ -401,9 +402,8 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
         this.replacementRevisionLifecycle?.settle();
         this.replacementRevisionLifecycle = null;
       }
-      const p = this.pending.get(msg.id);
+      const p = this.pending.complete(msg.id);
       if (!p) return;
-      this.pending.delete(msg.id);
       if ('error' in msg) {
         p.reject(deserializeWorkerErrorV1(msg.error));
       }
@@ -416,8 +416,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
       // how a testnet node served HTTP for DAYS with a dead store — green
       // /api/status, 503 on every write — and nothing in the logs said why.
       console.error('[oxigraph-worker] worker thread error (thread is going down):', err);
-      for (const [, p] of this.pending) p.reject(storeWorkerExecutionFailure(err, p.method, p.generation));
-      this.pending.clear();
+      this.pending.fail(err, false);
     });
     // Once the worker exits, no pending op can ever get a reply. Settle them all
     // (reject) instead of leaving callers hung forever — this is what makes the
@@ -478,8 +477,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
               `oxigraph-worker restarted — retry: the worker exited unexpectedly (code ${code}) before the ` +
                 'operation completed, so its outcome is unknown; a replacement worker is being spawned.',
             );
-        for (const [, p] of this.pending) p.reject(storeWorkerExecutionFailure(err, p.method, p.generation));
-        this.pending.clear();
+        this.pending.fail(err, true);
       }
       // Route the state transition. close() already moved us to 'closing' and
       // owns the final hop to 'closed', so the intentional case touches nothing.
@@ -568,18 +566,8 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     return this.callWithTimeout<T>(timeoutMs, undefined, method, ...args);
   }
 
-  /**
-   * Post one op to the (live) worker and await its reply, bounding the caller's
-   * wait by `timeoutMs` (0 = wait indefinitely). The bound is per-CALLER: on
-   * timeout or caller abort we reject and drop the pending entry, but the
-   * single-threaded worker is STILL running the op — the late reply is then
-   * ignored (the message handler no-ops on a missing id) rather than
-   * double-settling this promise. Only read-only ops are ever given a non-zero
-   * timeout (see `call`), so a fired timeout is always a determinate,
-   * side-effect-free failure. If a crashed worker is being replaced, the op
-   * first parks on the respawn. The same timeout covers both recovery wait and
-   * posted work, so a backoff cannot extend the caller-visible read bound.
-   */
+  // A single deadline covers respawn and dispatch. Cancellation releases the
+  // read caller while the posted operation stays owned until reply or exit.
   private callWithTimeout<T>(
     timeoutMs: number,
     signal: AbortSignal | undefined,
@@ -687,39 +675,30 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
       };
       if (timeoutMs > 0) {
         timer = setTimeout(() => {
-          if (this.pending.delete(id)) {
-            cleanup();
-            reject(createOxigraphWorkerTimeoutError(method, configuredTimeoutMs));
-          }
+          this.pending.abandon(id)?.reject(createOxigraphWorkerTimeoutError(method, configuredTimeoutMs));
         }, timeoutMs);
         // A pending-op timer must not keep the process alive on its own.
         if (typeof timer.unref === 'function') timer.unref();
       }
-      this.pending.set(id, {
+      this.pending.register(id, {
         method, generation: this.recoveryGeneration,
         resolve: (v) => { cleanup(); resolve(v as T); },
         reject: (e) => { cleanup(); reject(e); },
       });
       if (signal) {
         onAbort = () => {
-          if (this.pending.delete(id)) {
-            cleanup();
-            reject(asAbortError(signal.reason));
-          }
+          this.pending.abandon(id)?.reject(asAbortError(signal.reason));
         };
         signal.addEventListener('abort', onAbort, { once: true });
         if (signal.aborted) {
-          onAbort();
+          this.pending.complete(id)?.reject(asAbortError(signal.reason));
           return;
         }
       }
       try {
         this.worker.postMessage({ id, method, args });
       } catch (err) {
-        if (this.pending.delete(id)) {
-          cleanup();
-          reject(err instanceof Error ? err : new Error(String(err)));
-        }
+        this.pending.complete(id)?.reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }

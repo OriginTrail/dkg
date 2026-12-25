@@ -46,8 +46,7 @@ function chainAnswer(target: string, callData: string): string {
   return contractInterface.encodeFunctionResult(fragment, values[fragment.name]!);
 }
 
-export function makeAdapter() {
-  const adapter = new EVMChainAdapter({
+const countingAdapterConfig = () => ({
     rpcUrl: 'http://127.0.0.1:59998',
     privateKey: DEPLOYER_PK,
     hubAddress: '0x0000000000000000000000000000000000000001',
@@ -55,6 +54,12 @@ export function makeAdapter() {
     staticNetwork: false,
     allowNoAdminSigner: true,
   } as EVMAdapterConfig);
+
+export function makeAdapter(beforeAggregate?: () => Promise<void>, beforeCode?: () => Promise<void>) {
+  return instrumentAdapter(new EVMChainAdapter(countingAdapterConfig()), beforeAggregate, undefined, beforeCode);
+}
+
+function instrumentAdapter<T extends Pick<EVMChainAdapter, 'getLatestMerkleRoot'>>(adapter: T, beforeAggregate?: () => Promise<void>, beforeDirect?: () => Promise<void>, beforeCode?: () => Promise<void>) {
   /** The label of every physical request, in order. */
   const requests: string[] = [];
   /** The read policy each contract read was issued with, by label. */
@@ -77,7 +82,7 @@ export function makeAdapter() {
   internals.contracts.contextGraphStorage = new Contract(CG_STORAGE, loadAbi('ContextGraphStorage'));
   internals.readProvider = async (label, fn) => {
     requests.push(label);
-    return fn({ getCode: async () => MULTICALL3_RUNTIME_CODE });
+    return fn({ getCode: async () => { await beforeCode?.(); return MULTICALL3_RUNTIME_CODE; } });
   };
   internals.rpcFailover.readContract = async (descriptor, contract, fn, opts) => {
     // The client accepts labels for adapter views and explicit descriptors for
@@ -86,6 +91,7 @@ export function makeAdapter() {
     requests.push(label);
     policies.set(label, opts?.policy);
     if (contract.target === MULTICALL3_ADDRESS) {
+      await beforeAggregate?.();
       return fn({
         aggregate3: {
           staticCall: async (calls: Array<{ target: string; callData: string }>) => calls.map(
@@ -94,6 +100,7 @@ export function makeAdapter() {
         },
       });
     }
+    await beforeDirect?.();
     // A single view: what the contract method call returns for the same answer.
     return fn(new Proxy({}, {
       get: (_target, method: string) => async (...args: unknown[]) => {
@@ -109,10 +116,22 @@ export function makeAdapter() {
 }
 
 /** An adapter whose Multicall3 bytecode check has passed. */
-export async function checkedAdapter() {
-  const made = makeAdapter();
-  await background(() => made.adapter.getLatestMerkleRoot(1n));
+export async function checkedAdapter(beforeAggregate?: () => Promise<void>) {
+  return checkedRuntimeAdapter(config => new EVMChainAdapter(config), background, beforeAggregate);
+}
+
+/** Use the adapter and RPC context from the same package instance as the caller. */
+export async function checkedRuntimeAdapter<T extends Pick<EVMChainAdapter, 'getLatestMerkleRoot'>>(
+  create: (config: EVMAdapterConfig) => T, run: typeof background,
+  beforeAggregate?: () => Promise<void>, beforeDirect?: () => Promise<void>,
+) {
+  let armed = false;
+  const made = instrumentAdapter(create(countingAdapterConfig()),
+    async () => { if (armed) await beforeAggregate?.(); },
+    async () => { if (armed) await beforeDirect?.(); });
+  await run(() => made.adapter.getLatestMerkleRoot(1n));
   await turn();
+  armed = true;
   made.requests.length = 0;
   return made;
 }

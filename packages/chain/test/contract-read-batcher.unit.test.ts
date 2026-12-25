@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { trackPhysical, withPhysicalWork } from '@origintrail-official/dkg-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -148,6 +149,19 @@ describe('ContractReadBatcher', () => {
     expect(() => new ContractReadBatcher({ aggregate, maxCallsPerRequest: 0 })).toThrow(RangeError);
   });
 
+  it('charges only the caller of a failed inner call for its direct fallback', async () => {
+    const batcher = new ContractReadBatcher({ aggregate: async calls => calls.map((entry, i) =>
+      ({ success: i === 0, returnData: entry.callData })) });
+    const success = vi.fn(), fallback = vi.fn();
+    const first = withPhysicalWork(success, () => batcher.read(read('0x01')));
+    const second = withPhysicalWork(fallback, () => batcher.read(read('0x02')));
+    await Promise.all([first, second]);
+    expect(success).toHaveBeenCalledOnce();
+    expect(fallback).toHaveBeenCalledTimes(2);
+    expect(success.mock.calls[0]![0]).toBe(fallback.mock.calls[0]![0]);
+    await expect(fallback.mock.calls[1]![0]).resolves.toBe('direct:0x02');
+  });
+
   it('lets the direct read answer an inner call that failed or does not decode', async () => {
     const observations: ContractReadBatchObservation[] = [];
     const batcher = new ContractReadBatcher({
@@ -272,26 +286,42 @@ describe('ContractReadBatcher', () => {
 
   it('ends one caller\'s wait on its signal without cancelling the request for the others', async () => {
     const gate = deferred<void>();
+    const provider = deferred<void>();
     const requests: string[][] = [];
     const batcher = new ContractReadBatcher({
       aggregate: async (calls) => {
         requests.push(calls.map(({ callData }) => callData));
+        trackPhysical(provider.promise);
         await gate.promise;
         return calls.map(({ callData }) => ({ success: true, returnData: callData }));
       },
     });
     const controller = new AbortController();
+    const leavingOwner = vi.fn();
+    const stayingOwner = vi.fn();
     const leaving = read('0x01', { signals: [undefined, controller.signal] });
     const staying = read('0x02');
 
-    const left = batcher.read(leaving);
-    const stayed = batcher.read(staying);
+    const left = withPhysicalWork(leavingOwner, () => batcher.read(leaving));
+    const stayed = withPhysicalWork(stayingOwner, () => batcher.read(staying));
     await turn();
     controller.abort(new Error('caller gave up'));
     await expect(left).rejects.toThrow('caller gave up');
+    expect(leavingOwner).toHaveBeenCalledOnce();
+    expect(stayingOwner).toHaveBeenCalledOnce();
+    const shared = leavingOwner.mock.calls[0]![0] as Promise<unknown>;
+    expect(stayingOwner.mock.calls[0]![0]).toBe(shared);
+    const retired = vi.fn();
+    void shared.then(retired);
+    await turn();
+    expect(retired).not.toHaveBeenCalled();
     gate.resolve();
-
     await expect(stayed).resolves.toBe('batched:0x02');
+    await turn();
+    expect(retired).not.toHaveBeenCalled();
+    provider.resolve();
+    await shared;
+    expect(retired).toHaveBeenCalledOnce();
     expect(requests).toEqual([['0x01', '0x02']]);
     expect(leaving.direct).not.toHaveBeenCalled();
   });

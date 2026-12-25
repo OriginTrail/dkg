@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { PhysicalWork, trackPhysical } from '@origintrail-official/dkg-core';
 
 import { abortError, waitForSignal } from './wait-for-signal.js';
 
@@ -180,7 +181,10 @@ export class KeyedSingleFlight<K, I = K> {
   }
 }
 
+type FlightLoader<V> = (signal: AbortSignal) => Promise<V>;
+
 interface AbortableKeyedFlightState<V> {
+  readonly retirement: Promise<void>;
   readonly controller: AbortController;
   readonly outcome: Promise<V>;
   readonly abandonmentMessage: string;
@@ -192,6 +196,7 @@ interface AbortableKeyedFlightState<V> {
 interface AbortableKeyedFlightCoreOptions {
   readonly defer: (dispatch: () => void) => void;
   readonly detachOnDispatch: boolean;
+  readonly joinRetirement?: (retirement: Promise<void>) => void;
   readonly abandonmentMessage: string;
 }
 
@@ -217,7 +222,7 @@ class AbortableKeyedFlightCore<K, V> {
 
   async run(
     key: K,
-    load: (signal: AbortSignal) => Promise<V>,
+    load: FlightLoader<V>,
     waiterSignal?: AbortSignal,
     onSuccess?: (value: V) => void,
     abandonmentMessage = this.#options.abandonmentMessage,
@@ -229,6 +234,7 @@ class AbortableKeyedFlightCore<K, V> {
     else state.waiters += 1;
 
     try {
+      this.#options.joinRetirement?.(state.retirement);
       const value = await waitForSignal(state.outcome, waiterSignal);
       if (state.invalidated !== undefined) throw state.invalidated;
       return { initiated, value };
@@ -256,7 +262,7 @@ class AbortableKeyedFlightCore<K, V> {
 
   #open(
     key: K,
-    load: (signal: AbortSignal) => Promise<V>,
+    load: FlightLoader<V>,
     onSuccess: ((value: V) => void) | undefined,
     abandonmentMessage: string,
   ): AbortableKeyedFlightState<V> {
@@ -267,7 +273,11 @@ class AbortableKeyedFlightCore<K, V> {
       resolveOutcome = resolve;
       rejectOutcome = reject;
     });
+    // Waiters share one retirement even when invalidation permits a new
+    // flight while a provider from this generation is still running.
+    const scope = new PhysicalWork();
     const state: AbortableKeyedFlightState<V> = {
+      retirement: scope.operation(outcome).retirement,
       controller,
       outcome,
       abandonmentMessage,
@@ -305,7 +315,7 @@ class AbortableKeyedFlightCore<K, V> {
         // Invoke synchronously inside the scheduled dispatch. Callers that
         // wait one microtask before invalidating must know the loader has
         // already subscribed to the physical signal.
-        loaded = load(controller.signal);
+        loaded = scope.run(() => load(controller.signal));
       } catch (error) {
         complete(() => rejectOutcome(error));
         return;
@@ -357,7 +367,7 @@ export class AbortableDeferredKeyedFlight<K, V> {
   constructor(options: AbortableDeferredKeyedFlightOptions) {
     this.#core = new AbortableKeyedFlightCore({
       defer: options.defer,
-      detachOnDispatch: true,
+      detachOnDispatch: true, joinRetirement: trackPhysical,
       abandonmentMessage: options.abandonmentMessage
         ?? 'Deferred shared request has no active waiters',
     });
@@ -387,15 +397,19 @@ export class AbortableDeferredKeyedFlight<K, V> {
  * completed before its result could be delivered.
  */
 export class AbortableKeyedSingleFlight<K, V> {
-  readonly #core = new AbortableKeyedFlightCore<K, V>({
-    defer: (dispatch) => queueMicrotask(dispatch),
-    detachOnDispatch: false,
-    abandonmentMessage: 'Shared request has no active waiters',
-  });
+  readonly #core: AbortableKeyedFlightCore<K, V>;
+  constructor(joinRetirement?: (retirement: Promise<void>) => void) {
+    this.#core = new AbortableKeyedFlightCore({
+      joinRetirement,
+      defer: (dispatch) => queueMicrotask(dispatch),
+      detachOnDispatch: false,
+      abandonmentMessage: 'Shared request has no active waiters',
+    });
+  }
 
   async run(
     key: K,
-    load: (signal: AbortSignal) => Promise<V>,
+    load: FlightLoader<V>,
     waiterSignal?: AbortSignal,
     onSuccess?: (value: V) => void,
     abandonmentMessage = 'Shared request has no active waiters',

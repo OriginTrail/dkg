@@ -24,6 +24,22 @@ function dependantCount(signal: AbortSignal): number {
 }
 
 describe('startRequestAbortLifecycle (#2812)', () => {
+  it('disposes an owned deadline without aborting its completed operation', async () => {
+    vi.useFakeTimers();
+    const parent = new AbortController();
+    try {
+      const lifecycle = startRequestAbortLifecycle(50, [parent.signal]);
+      expect(getEventListeners(parent.signal, 'abort')).toHaveLength(1);
+      lifecycle.dispose();
+      lifecycle.dispose();
+      expect(getEventListeners(parent.signal, 'abort')).toHaveLength(0);
+      parent.abort();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(lifecycle.signal.aborted).toBe(false);
+      expect(lifecycle.deadline.aborted).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('aborts the request signal and the deadline with a TimeoutError when the deadline passes', async () => {
     const lifecycle = startRequestAbortLifecycle(20, []);
     expect(lifecycle.signal.aborted).toBe(false);

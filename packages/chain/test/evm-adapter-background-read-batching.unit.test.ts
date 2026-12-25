@@ -5,6 +5,7 @@
  * the number of physical requests they cost counted at the transport.
  */
 
+import { activePhysicalOwner, withPhysicalWork } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -107,4 +108,19 @@ describe('adapter views in the background request class', () => {
 
     expect(requests).toEqual(['kas.getLatestMerkleRoot', 'cgStorage.kaToContextGraph']);
   });
+});
+
+it('keeps a stalled adapter bytecode probe outside the initiating read owner', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let probeOwner: unknown = null;
+  const { adapter } = makeAdapter(undefined, async () => {
+    probeOwner = activePhysicalOwner();
+    await gate;
+  });
+  try {
+    const root = await withPhysicalWork(() => {}, () => background(() => adapter.getLatestMerkleRoot(7n)));
+    expect(ethers.hexlify(root)).toBe(rootOf(7n));
+    expect(probeOwner).toBeUndefined();
+  } finally { release(); }
 });
