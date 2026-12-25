@@ -104,6 +104,7 @@ export function graphPageTransport(host: Pick<DurableGraphHost, 'owner' | 'trans
     return request.phase === 'meta'
       ? fetchDurableMeta(host.owner, request.remotePeerId, request.contextGraphId, {
         kind: 'recovery', deadline: request.fetchContext.deadline, signal: request.fetchContext.signal,
+        assetUals: request.exactAssetUals,
       }, fetch)
       : fetch();
   } };

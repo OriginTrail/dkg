@@ -1,18 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 import { BoundedOperationTimeoutError, runBoundedOperation, throwIfOperationAborted, untilOperationAborted } from '../../bounded-operation.js';
+import { exactAssetFilterKey } from '../exact-assets.js';
 import type { SyncPageResult } from './page-fetch.js';
 import type { PageFetchLifetime } from './sync-page-fetch-options.js';
 
 type MetaRequest =
   | { readonly kind: 'fresh'; readonly signal?: AbortSignal }
-  | { readonly kind: 'recovery'; readonly signal?: AbortSignal; readonly deadline: number };
+  | {
+    readonly kind: 'recovery'; readonly signal?: AbortSignal; readonly deadline: number;
+    /** Only these assets' metadata; absent for all of the graph's. */
+    readonly assetUals?: readonly string[];
+  };
 
-/** Per agent: the last fetch's turn for each `<peer>\0<graph>`; it settles when that fetch does. */
+/** Per agent: the last fetch's turn for each `<peer>\0<graph>\0<assets>`; it settles when that fetch does. */
 const metaFetchTurns = new WeakMap<object, Map<string, Promise<void>>>();
 
 /**
- * Own one responder session per agent, peer and graph. The uncontended
- * start stays synchronous so a curator refresh becomes visible immediately.
+ * Own one responder session per agent, peer, graph and asset selection: the
+ * key under which the responder holds a session. A fetch of named assets has a
+ * session of its own there, so it doesn't wait for one of the whole graph. The
+ * uncontended start stays synchronous so a curator refresh becomes visible
+ * immediately.
  * The transport registers physical completion separately from its waiter.
  * Fresh callers give admission back on cancellation. Recovery waits for
  * drain, and neither path can start the next session during that drain.
@@ -24,7 +32,8 @@ export function fetchDurableMeta(
 ): Promise<SyncPageResult> {
   const { signal } = request;
   const deadline = request.kind === 'recovery' ? request.deadline : undefined;
-  const key = `${peerId}\0${contextGraphId}`;
+  const selection = exactAssetFilterKey(request.kind === 'recovery' ? request.assetUals : undefined);
+  const key = `${peerId}\0${contextGraphId}\0${selection}`;
   const turns = metaFetchTurns.get(owner) ?? new Map<string, Promise<void>>();
   metaFetchTurns.set(owner, turns);
   const previous = turns.get(key);
