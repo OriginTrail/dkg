@@ -392,6 +392,14 @@ function resolveSubGraphName(input: unknown): ResolveResult<string | undefined> 
   return { ok: true, value: input };
 }
 
+/** What we tell a caller whose capture may have been queued although the store did not confirm it. */
+function lookBeforeResending(contextGraphId: string): string {
+  return 'The capture may have been stored, and sending it again would add a new asset. First look for its publish job: '
+    + `GET /api/publisher/jobs?contextGraphId=${encodeURIComponent(contextGraphId)} (or \`dkg publisher jobs `
+    + `--context-graph ${contextGraphId}\`) lists the jobs of this context graph with the time each was accepted. `
+    + 'Send the capture again only if none was accepted for it.';
+}
+
 export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
   const {
     req,
@@ -589,11 +597,15 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
         return jsonResponse(res, 400, oversizedRdfLiteralResponseBody(err));
       }
       const retry = classifyRetryableUnavailable(err);
+      // The job is written last and a capture sent again is a new asset: a resend is only safe
+      // where the job cannot have been stored.
+      const mayBeStored = retry?.writeOutcomeUnknown === true;
+      const message = err instanceof Error ? err.message : String(err);
       return jsonResponse(res, 503, {
         error: "EnqueueFailed",
-        message: err instanceof Error ? err.message : String(err),
-        ...(retry ? { retryable: true } : {}),
-      }, undefined, retry?.headers);
+        message: mayBeStored ? `${message.replace(/\.$/, '')}. ${lookBeforeResending(cg.value)}` : message,
+        ...(retry ? { retryable: !mayBeStored } : {}),
+      }, undefined, mayBeStored ? undefined : retry?.headers);
     }
   }
 }
