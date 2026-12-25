@@ -119,6 +119,8 @@ export interface PlannedFile {
   body: string;
   /** Commands the file holds already and keeps after the merge. */
   keptCommands: string[];
+  /** Commands the file holds now and loses, because it is overwritten. */
+  removedCommands: string[];
   /** Encoding format of the package's template (text/markdown, application/json, text/yaml). */
   encodingFormat: string;
 }
@@ -232,6 +234,7 @@ export function planInstall(ctx: InstallContext): InstallPlan {
       continue;
     }
     const body = (c.fill ?? substitutePlaceholders)(c.text(), subValues);
+    const present = c.encodingFormat === 'application/json' ? otherCommands(absPath, body) : [];
     files.push({
       field: c.field,
       absPath,
@@ -239,7 +242,8 @@ export function planInstall(ctx: InstallContext): InstallPlan {
       merges: c.merges,
       bytes: Buffer.byteLength(body, 'utf-8'),
       body,
-      keptCommands: c.merges ? keptCommands(absPath, body) : [],
+      keptCommands: c.merges ? present : [],
+      removedCommands: c.merges ? [] : present,
       encodingFormat: c.encodingFormat,
     });
   }
@@ -347,14 +351,14 @@ export function commandsIn(value: unknown): string[] {
   return [...own, ...Object.values(value).flatMap(commandsIn)];
 }
 
-/** The commands in the file at `absPath` that stay when `body` is merged into it. */
-function keptCommands(absPath: string, body: string): string[] {
+/** The commands in the file at `absPath` that `body` doesn't hold: a merge keeps them, an overwrite drops them. */
+function otherCommands(absPath: string, body: string): string[] {
   const addition = JSON.parse(body);
   let existing: unknown;
   try {
     existing = JSON.parse(fs.readFileSync(absPath, 'utf-8'));
   } catch {
-    // No such file, or not JSON: then the write creates it, or refuses to touch it.
+    // No such file, or not JSON: it holds no commands that a tool runs.
     return [];
   }
   dropOwnMcpEntry(existing, addition);
@@ -519,6 +523,11 @@ export function buildReviewMarkdown(
   if (kept.length) {
     lines.push('', '## Commands that are there already and stay', '',
       'This install does not change these. Your coding tool keeps running them beside the new ones:', ...kept);
+  }
+  const removed = commandLists('Removed from', plan.files.map((f) => ({ absPath: f.absPath, commands: f.removedCommands })));
+  if (removed.length) {
+    lines.push('', '## Commands that go away', '',
+      'This install overwrites the file, and the new one does not have these. Copy the ones you still need first:', ...removed);
   }
   if (plan.warnings.length) {
     lines.push('');

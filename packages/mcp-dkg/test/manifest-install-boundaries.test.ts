@@ -211,6 +211,24 @@ describe('setup files come with the installed package', () => {
     expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual(merged);
   });
 
+  it('lists the commands that go away with an overwritten hooks file', async () => {
+    const ctx = context({ cursorHooksTemplate: own('cursorHooksTemplate') });
+    const hooks = join(ctx.workspaceAbsPath, '.cursor/hooks.json');
+    write(hooks, JSON.stringify({ version: 1, hooks: { stop: [{ command: 'echo my-own-hook' }] } }));
+    const plan = planInstall(ctx);
+    expect(plan.files[0]).toMatchObject({ keptCommands: [], removedCommands: ['echo my-own-hook'] });
+    expect(buildReviewMarkdown(ctx.manifest, plan)).toContain(['## Commands that go away', '',
+      'This install overwrites the file, and the new one does not have these. Copy the ones you still need first:', '',
+      `Removed from \`${hooks}\`:`, '- `echo my-own-hook`'].join('\n'));
+
+    // Its own hooks are in the new file again, so a second run removes nothing; neither does a file that isn't JSON.
+    await writeInstall(plan);
+    expect(readFileSync(hooks, 'utf8')).toBe(plan.files[0].body);
+    expect(buildReviewMarkdown(ctx.manifest, planInstall(ctx))).not.toContain('## Commands that go away');
+    write(hooks, '{broken');
+    expect(planInstall(ctx).files[0].removedCommands).toEqual([]);
+  });
+
   it('shortens long values of the project data', () => {
     const long = 'v'.repeat(500);
     const ctx = context({ publishedBy: long, ontologyUri: long, requiresMcpDkgVersion: long });

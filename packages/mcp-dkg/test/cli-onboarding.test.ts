@@ -323,6 +323,16 @@ describe('join through the real client and filesystem installer', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe('{"theme":"keep"}');
     expect(output()).toContain('--skip-claude set');
   });
+  it('shows which Cursor hooks go away before it writes', async () => {
+    manifest.cursorHooksTemplate = template('{}');
+    const file = path.join(workspace, '.cursor/hooks.json');
+    const original = '{"hooks":{"stop":[{"command":"echo my-own-hook"}]}}';
+    write(file, original);
+    expect(await join(['--no-subscribe', '--dry-run'])).toBe(0);
+    expect(output()).toContain('## Commands that go away');
+    expect(output()).toContain('- `echo my-own-hook`');
+    expect(fs.readFileSync(file, 'utf8')).toBe(original);
+  });
   it('does not mention existing hooks for the same workspace, also when its path needs quotes', async () => {
     workspace = path.join(root, "Ana's project");
     fs.mkdirSync(workspace);
