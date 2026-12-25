@@ -25,13 +25,13 @@ note() { echo "[lu-all] $*" | tee -a "$RESULTS_DIR/summary.txt" >/dev/null; }
 SCENARIOS=(
   "lu5-pub:devnet-test-rfc38-lu5-public.sh:LU-5 public CG regression (edge publishes plaintext to VM, no encryption)"
   "lu5-cur:devnet-test-rfc38-lu5.sh:LU-5 curated CG edge publish (chain-key AEAD wrap + no-attribution VM publish)"
-  "lu7:devnet-test-rfc38-lu7.sh:LU-7 SWMCatchupRequest (public anonymous + curated member-auth + outsider denial)"
+  "lu7:devnet-test-rfc38-lu7.sh:LU-7 SWMCatchupRequest (curated member-auth + outsider refused by its own node and by the curator)"
   "lu8:devnet-test-rfc38-lu8.sh:LU-8 verify-batch + report-batch-rejection (member post-decrypt root recompute + gossip)"
   "lu9:devnet-test-rfc38-lu9.sh:LU-9 member-attestation mint+verify (roundtrip + 3 negative-path scenarios)"
   "lu10:devnet-test-rfc38-lu10.sh:LU-10 public-CG regression sweep (publish + anonymous catchup + verify-batch + attestation, all on public CG)"
   "e2e:devnet-test-rfc38-e2e.sh:RFC-38 end-to-end lifecycle (LU-5 → LU-7 → LU-8 → LU-9 composed in a single user-visible scenario)"
   "xcg:devnet-test-rfc38-cross-cg.sh:RFC-38 cross-CG isolation (member of CG-A cannot read CG-B; outsider catchup denied; curator can still decrypt its own CGs)"
-  "mm:devnet-test-rfc38-multi-member.sh:RFC-38 multi-member CG (3 distinct member wallets; each verify-batches the same root; outsider cross-verifies all 3 attestations)"
+  "mm:devnet-test-rfc38-multi-member.sh:RFC-38 multi-member CG (3 distinct member wallets; each reads the data and verify-batches the same root; none of it in the outsider's store; outsider cross-verifies all 3 attestations)"
   "scale:devnet-test-rfc38-scale.sh:RFC-38 scale probe (50 triples / 25 KAs in one curated batch; full verify + attestation roundtrip)"
   "lj:devnet-test-rfc38-late-joiner.sh:RFC-38 late-joiner (curator/member recovery, outage behavior, and no private core custody)"
 )
