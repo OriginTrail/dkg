@@ -192,8 +192,12 @@ export async function settleEarlierPublish(
   let waiting: { txHash: string; retryAtMs: number } | undefined;
   for (const record of await readRecords(agent, kaUal)) {
     if (BigInt(record.request.assertionVersion!) !== BigInt(assertionVersion)) continue;
-    const settlement = await settle(agent, record);
     const isEdited = bareRoot(record.request.sealMerkleRoot) !== root;
+    const settlement = await settle(agent, record).catch((error: unknown) => {
+      // The asset is recorded, with a catalog update that the timer goes on with: no answer to a publish of other content.
+      if (isEdited && error instanceof ConfirmedCatalogObligationErrorV1) return { state: 'recorded' as const, publish: undefined };
+      throw error;
+    });
     if (settlement.state === 'recorded') {
       if (!isEdited) return settlement.publish;
       throw staleError(`An earlier version of ${kaUal} is published with transaction ${record.txHash}, so this newer `
