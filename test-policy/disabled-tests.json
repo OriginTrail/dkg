@@ -399,27 +399,6 @@
     "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
   },
   {
-    "key": "packages/publisher/test/e2e.test.ts:D1:44ee6845b106b853f127846b0bfb6e2694c71627",
-    "path": "packages/publisher/test/e2e.test.ts",
-    "api": "it.skip",
-    "count": 1,
-    "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
-  },
-  {
-    "key": "packages/publisher/test/ka-update.test.ts:D1:f19869308fbcb3af394c5640e0fb044eeaf5aee2",
-    "path": "packages/publisher/test/ka-update.test.ts",
-    "api": "it.skip",
-    "count": 1,
-    "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
-  },
-  {
-    "key": "packages/publisher/test/publish-lifecycle.test.ts:D1:c64ee087a78b315e4e6217179901157b1b1f0974",
-    "path": "packages/publisher/test/publish-lifecycle.test.ts",
-    "api": "it.skip",
-    "count": 1,
-    "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
-  },
-  {
     "key": "packages/publisher/test/publisher-no-random-wallet.test.ts:D1:93c67e808158dac7206b74ac70e85bbd160cdc96",
     "path": "packages/publisher/test/publisher-no-random-wallet.test.ts",
     "api": "it.skip",
