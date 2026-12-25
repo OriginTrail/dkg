@@ -66,8 +66,16 @@ source "$SCRIPT_DIR/devnet-sharing-helpers.sh"
 
 job_view() { api_call "$CURATOR_NODE" GET "/api/knowledge-assets/swm/share-jobs/$1"; }
 
-# How many of the asset's triples node 5 reads from shared memory.
+# How many of the asset's triples node 5 reads from shared memory. In a complete
+# run the suite before this one may have restarted node 5, so it gets time.
 shared_triples() { # <stamp of the asset>
+  local deadline=$(( $(date +%s) + 180 ))
+  until read_shared_triples "$1"; do
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    sleep 5
+  done
+}
+read_shared_triples() { # <stamp of the asset>
   sharing_api_observe "$(node_port "$CURATOR_NODE")" \
     "SELECT DISTINCT ?s ?o WHERE { ?s <http://schema.org/name> ?o . FILTER(STRSTARTS(STR(?s), \"urn:rc11-promote-crash/$1/\")) }" \
     s rows "{\"contextGraphId\":\"$CG_ID\",\"view\":\"shared-working-memory\"}"

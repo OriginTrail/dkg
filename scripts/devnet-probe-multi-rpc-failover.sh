@@ -124,9 +124,10 @@ PROXY_PID=""
 publish rpc-probe-after-cut || fail "node $NEW_NODE cannot publish after the endpoint it used died"
 ok "node $NEW_NODE published after the endpoint it used died"
 
-# "skipped-…" is no verdict: the node was too busy to measure. Ask again.
+# "skipped-…" is no verdict: the node was too busy to measure. Ask again. On a
+# network with many graphs a new node reads the chain for a while.
 states=""
-for _ in $(seq 1 15); do
+for _ in $(seq 1 60); do
   health=$(body_of "$(api "$NEW_NODE" GET /api/chain/rpc-health)")
   states=$(printf '%s' "$health" | node -e '
     let d = ""; process.stdin.on("data", c => d += c).on("end", () => {
@@ -138,7 +139,7 @@ for _ in $(seq 1 15); do
   [ "$states" = "not measured" ] || break
   sleep 2
 done
-[ "$states" != "not measured" ] || fail "node $NEW_NODE did not measure its endpoints within 30s; answered last: $health"
+[ "$states" != "not measured" ] || fail "node $NEW_NODE did not measure its endpoints within two minutes; answered last: $health"
 [ "$states" = "false false true" ] || fail "node $NEW_NODE reports its endpoints as '$states', expected 'false false true': $health"
 ok "node $NEW_NODE reports two dead endpoints and one that works"
 
