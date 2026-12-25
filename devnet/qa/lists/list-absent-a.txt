@@ -1,0 +1,3 @@
+# A member who was off, several times on one network.
+devnet 6
+run absent-member 7000 bash devnet/qa/repeat.sh 5 pnpm test:devnet:absent-member

@@ -1,0 +1,3 @@
+# The generated checksums of this branch alone, and the recorded proof GH-3475 for its lifecycle file.
+run fp 600 bash devnet/qa/fingerprints.sh
+run proof 900 SOURCE_COMMIT=3b0d3086c67a67798e79a1c86cdc353249ecafd7 bash devnet/qa/proof.sh
