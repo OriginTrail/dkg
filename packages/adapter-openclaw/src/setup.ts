@@ -35,6 +35,7 @@ import {
   resolveDkgConfigHome,
   resolveSetupNetworkName,
   startDaemon,
+  writeCopyLikeSync,
 } from '@origintrail-official/dkg-core';
 import type { DkgOpenClawConfig } from './types.js';
 
@@ -1152,9 +1153,9 @@ export function mergeOpenClawConfig(
     return;
   }
 
-  // Backup only when content actually changes
-  const backupPath = `${openclawConfigPath}.bak.${Date.now()}`;
-  writeFileSync(backupPath, raw);
+  // Backup only when content actually changes. It can hold a gateway token,
+  // so it is never readable by more users than the config itself.
+  writeCopyLikeSync(`${openclawConfigPath}.bak.${Date.now()}`, raw, openclawConfigPath);
 
   writeFileSync(openclawConfigPath, updated);
   log(`Updated ${openclawConfigPath} (backed up original)`);
@@ -1394,8 +1395,7 @@ export function unmergeOpenClawConfig(openclawConfigPath: string): UnmergeResult
   }
 
   // Backup only when content actually changes (same contract as mergeOpenClawConfig)
-  const backupPath = `${openclawConfigPath}.bak.${Date.now()}`;
-  writeFileSync(backupPath, raw);
+  writeCopyLikeSync(`${openclawConfigPath}.bak.${Date.now()}`, raw, openclawConfigPath);
 
   writeFileSync(openclawConfigPath, updated);
   log(`Unmerged adapter from ${openclawConfigPath} (backed up original)`);
