@@ -113,17 +113,22 @@ async function cleanup() {
 }
 
 // ── One graph: make, subscribe, write ───────────────────────────────────────
-const turns = {}; // one registration at a time per creator
-const inTurn = (n, f) => { const p = (turns[n] ?? Promise.resolve()).then(f, f); turns[n] = p.catch(() => {}); return p; };
+let turn = Promise.resolve(); // one registration at a time on the whole network: another one can overtake the check of a name
+const inTurn = (f) => { const p = turn.then(f, f); turn = p.catch(() => {}); return p; };
 const write = (n, row, name) => call(n, 'POST', '/api/knowledge-assets', { contextGraphId: row.id, name, quads: [{ subject: `urn:first-write:${name}`, predicate: 'http://schema.org/name', object: `"${name}"` }], alsoShareSwm: true });
 async function make(kind, creator, writer, round) {
   const row = { kind, creator, writer, round, refused: {}, key: `${kind}-${round}-${creator}to${writer}` }, name = `first-write-${row.key}-${run}`; rows.push(row);
-  await inTurn(creator, async () => {
+  await inTurn(async () => {
     let id = name;
     if (kind === 'wallet') { const who = await call(creator, 'GET', '/api/agent/identity'); if (!who.json.agentAddress) throw new Error(`node${creator} names no agent address (${answer(who)})`); id = `${who.json.agentAddress}/${name}`; }
     const r = await call(creator, 'POST', '/api/context-graph/create', { id, name, accessPolicy: 0, publishPolicy: 1, register: true }, 150_000);
-    if (!good(r) || r.json.registered !== true) throw new Error(`create ${row.key}: ${answer(r)} ${cut(r.raw)}`);
+    if (!good(r) || !r.json.created) throw new Error(`create ${row.key}: ${answer(r)} ${cut(r.raw)}`);
     row.id = r.json.created; row.onChainId = r.json.onChainId;
+    for (let k = 1, last = r; last.json.registered !== true; k++) {
+      say(`       ${row.key}: not registered at try ${k}: ${cut(last.json.registerError ?? last.json.error ?? last.raw)}`); if (k > 10) throw new Error(`register ${row.key}: ${answer(last)}`);
+      await sleep(2_000); const again = await call(creator, 'POST', '/api/context-graph/register', { id: row.id }, 150_000);
+      last = { ...again, json: { ...again.json, registered: good(again) } }; row.onChainId = again.json.onChainId ?? row.onChainId;
+    }
   });
   if (kind === 'filled') { const r = await write(creator, row, `own-${row.key}-${run}`); if (!good(r)) throw new Error(`${row.key}, the creator's own write: ${answer(r)} ${cut(r.raw)}`); }
   return row;

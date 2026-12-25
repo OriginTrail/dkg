@@ -45,7 +45,12 @@ await Promise.all(ALL.map(async (n) => {
   for (let i = n - 1; i < GRAPHS; i += ALL.length) {
     const id = `hub-${run}-${i}`; let r;
     for (let k = 0; k < 6; k++) { r = await call(n, 'POST', '/api/context-graph/create', { id, name: id, accessPolicy: 0, publishPolicy: 1, register: true }, 150_000); if (good(r) || r.status < 500) break; await sleep(3000); }
-    const cg = r.json.created ?? r.json.contextGraphId ?? r.json.id; if (!good(r) || !cg || r.json.registered === false) throw failed(`node${n} create`, r);
+    const cg = r.json.created ?? r.json.contextGraphId ?? r.json.id; if (!good(r) || !cg) throw failed(`node${n} create`, r);
+    // Six nodes register at once, and the check of a name can be overtaken by another registration: the answer then says to try again.
+    for (let k = 1; r.json.registered === false; k++) {
+      say(`node${n} ${cg}: not registered at try ${k}: ${String(r.json.registerError ?? r.json.error ?? '').slice(-170)}`); if (k > 10) throw failed(`node${n} register`, r);
+      await sleep(2000); const again = await call(n, 'POST', '/api/context-graph/register', { id: cg }, 150_000); r = { ...again, json: { ...again.json, registered: good(again) } };
+    }
     graphs.push(cg);
     const share = await call(n, 'POST', '/api/knowledge-assets', { contextGraphId: cg, name: `asset-${i}`, alsoShareSwm: true, quads: [{ subject: `urn:hub:${run}:${i}`, predicate: 'http://schema.org/name', object: `"Asset ${i}"` }] }, 120_000);
     if (!good(share)) { say(`node${n} asset ${i}: ${share.status} ${share.raw.slice(0, 200)}`); continue; }
