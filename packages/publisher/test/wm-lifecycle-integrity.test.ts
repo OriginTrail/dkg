@@ -68,6 +68,7 @@ describe('Working Memory lifecycle integrity', () => {
   // The file import records its source under the asset's name in `_meta`, whichever graph holds the draft.
   describe.each([
     ['named after the asset', undefined],
+    ['numbered', async () => ({ number: 7n, reservedUal: `did:dkg:mock:31337/${AGENT}/7` })],
   ])('discarding an imported draft whose graph is %s', (_layout, allocateKaNumber) => {
     const importRow = (name: string) => ({
       subject: contextGraphAssertionUri(CG, AGENT, name), predicate: `${DKG}sourceFileHash`,
