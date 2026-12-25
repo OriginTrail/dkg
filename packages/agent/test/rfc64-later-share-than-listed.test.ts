@@ -118,7 +118,8 @@ async function lists() {
 }
 
 type Barrier = Rfc64PublicCatalogNativeReceiverOptionsV1['beforeAppliedHeadCommit'];
-async function receiving(author: DKGAgent, name: string) {
+/** With `store`, the node has what is in there, but has not applied any list. */
+async function receiving(author: DKGAgent, name: string, store?: DKGAgent['store']) {
   const agent = await startRepairAgentV1({ name });
   const source = persistenceOf(author);
   const target = persistenceOf(agent);
@@ -136,7 +137,8 @@ async function receiving(author: DKGAgent, name: string) {
       fetchKaBundle: async (_peer, request) => source.kaBundles.readKaBundleByDigest(request.blobDigest),
     },
     controlObjects: target.controlObjects, inventory: target.inventory, kaBundles: target.kaBundles,
-    store: agent.store, beforeAppliedHeadCommit,
+    store: store ?? agent.store, beforeAppliedHeadCommit,
+    ...(store && { resolveColdBootstrapLegacySwmGraphAllowlist: async () => new Set([GRAPH]) }),
   }).synchronizeBoundedPublicRootCatalog('in-process-author', announcement, SCOPE, NATIVE_DEPLOYMENT);
   return { agent, receive };
 }
@@ -214,7 +216,7 @@ describe('a list from before the share that a node holds', () => {
     const emptyList = await author.withoutName();
 
     await expect(later.receive(emptyList)).resolves.toMatchObject({ appliedHeadStatus: 'applied', inventoryRowCount: 0, removedRowCount: 0 });
-    expect(await holding(later.agent)).toEqual(has(NEW, OLD));
+    expect(await holding(later.agent)).toEqual(has(NEW));
     await expect(same.receive(emptyList)).resolves.toMatchObject({ appliedHeadStatus: 'applied', inventoryRowCount: 0, removedRowCount: 1 });
     expect(await holding(same.agent)).toEqual({ text: [], listed: undefined });
   }, 60_000);
@@ -235,5 +237,35 @@ describe('a list from before the share that a node holds', () => {
     expect(inBetween).toEqual([has(NEW), true]);
     expect(await holding(node.agent)).toEqual(has(latest));
     expect(await node.agent.store.hasGraph(OTHER_GRAPH)).toBe(false);
+  }, 60_000);
+
+  it('takes the first list again after a row has ended beside a later share', async () => {
+    const author = await lists();
+    const oldList = await author.share(OLD);
+    const node = await receiving(author.agent, 'lost-its-place');
+    await node.receive(oldList);
+    await hold(node.agent, NEW);
+    await author.shareOther();
+    const next = await author.withoutName();
+    await node.receive(next);
+
+    const again = await receiving(author.agent, 'lost-its-place-again', node.agent.store);
+    await expect(again.receive(next)).resolves.toMatchObject({ appliedHeadStatus: 'applied', inventoryRowCount: 1 });
+    expect(await holding(node.agent)).toEqual(has(NEW));
+  }, 60_000);
+
+  it('gives an ended row its seal back when the list without it is taken back', async () => {
+    const author = await lists();
+    const oldList = await author.share(OLD);
+    const node = await receiving(author.agent, 'row-is-back');
+    await node.receive(oldList);
+    await hold(node.agent, NEW);
+    let inBetween: unknown;
+    await expect(node.receive(await author.withoutName(), async () => {
+      inBetween = await holding(node.agent);
+      throw new Error('not now');
+    })).rejects.toThrow();
+    expect(inBetween).toEqual(has(NEW));
+    expect(await holding(node.agent)).toEqual(has(NEW, OLD));
   }, 60_000);
 });
