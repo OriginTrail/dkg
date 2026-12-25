@@ -338,6 +338,7 @@ describe('4. Blazegraph stops answering', () => {
     const pids = readNodePids(PATHS, publisher.num);
     const wallets = publisher.opWallets.map((wallet) => wallet.address);
     const watch = watchStatus([publisher]);
+    let answer: Answer;
     let status: Awaited<ReturnType<typeof watch.stop>>;
     try {
       await chain.pause();
@@ -352,13 +353,14 @@ describe('4. Blazegraph stops answering', () => {
       await chain.resume();
       await store.mustBeSilent();
       await until('the transaction is mined', 20_000, () => chain.succeeded(hash));
-      await sleep(STORE_PAUSE_MS);
+      // The request ends while the store is still silent. If it could outlive the pause, it might record the asset itself.
+      [answer] = await Promise.all([publishing, sleep(STORE_PAUSE_MS)]);
       await store.resume();
-      console.log(`node3's answer to the publish: ${says(await publishing)}`);
     } finally {
       status = await watch.stop();
       await putBack();
     }
+    expect([answer.status > 0, confirmed(answer)], `node3 answered the publish, and not with "confirmed", while it could not write: ${says(answer)}`).toEqual([true, false]);
     expect(status.asked, 'asks for node3\'s status').toBeGreaterThan(10);
     expect(status.missed, `asks without an answer within 5 s, of ${status.asked}`).toEqual([]);
     await untilPublished(publisher, asset, BY_ITSELF_MS);
