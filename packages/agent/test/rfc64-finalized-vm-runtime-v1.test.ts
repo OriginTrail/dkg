@@ -425,13 +425,13 @@ describe('RFC-64 finalized VM runtime', () => {
 
     const { row } = readVerifiedAuthorCatalogRowAuthorshipV1(placement.authorship);
     const held = { swmGraph, sealMetaGraph: '', sealSubject: '', graphQuads, sealQuads: [] };
-    const kept = new Set<typeof held>();
+    const kept = new Map<typeof held, string>();
     const scope = { networkId: RFC64_VM_NETWORK_ID, contextGraphId: RFC64_VM_CONTEXT_GRAPH_NAME, subGraphName: null };
-    await expect(keepLaterShareThanListedV1(store, scope as unknown as AuthorCatalogScopeV1, held, kept as never, {
+    await expect(keepLaterShareThanListedV1(store, scope as unknown as AuthorCatalogScopeV1, held, kept, {
       row, sealBinding: readVerifiedCatalogSealBindingV1(placement.sealBinding), sealBindingCapability: placement.sealBinding,
       projectionBytes: encodeCanonicalCgSharedPublicRootProjectionV1(listed), expectedEvidence: 'listed',
     })).resolves.toMatchObject({ swmGraph, evidence: 'listed' });
-    expect([...kept]).toEqual([held]);
+    expect([...kept.keys()]).toEqual([held]);
 
     for (const status of ['materialized', 'existing']) {
       const runtime = createFinalizedVmRuntimeV1(runtimeConfig(
