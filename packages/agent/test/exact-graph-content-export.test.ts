@@ -213,13 +213,8 @@ describe('native recovery sizing call profile', () => {
       const result = await harness.run();
       expect(harness.fetched.map(({ uals }) => uals.length)).toEqual([1, 1, 1, 1, 1, 1]);
       expect(result.attemptedOrdinals).toEqual([0, 1, 2, 3, 4, 5]);
-      expect(sizing.mock.calls.map(([kaId]) => Number(kaId))).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9,
-        3, 4, 5, 6, 7, 8, 9,
-        5, 6, 7, 8, 9,
-      ]);
-      expect(sizing).toHaveBeenCalledTimes(21);
-      expect(new Set(sizing.mock.calls.map(([kaId]) => kaId)).size).toBe(9);
+      // Three batches are planned from the same ten assets; each size is read for the first of them only.
+      expect(sizing.mock.calls.map(([kaId]) => Number(kaId))).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
       expect(publicAuthority).toHaveBeenCalledTimes(3);
     } finally {
       await harness.agent.stop();
