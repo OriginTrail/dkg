@@ -3,9 +3,10 @@
 // the wait's own rules: what counts as catching up, how a wait ends, and how
 // the write is answered. The restarted owner's first write, end to end, is in
 // `context-graph-owner-write-after-restart.test.ts`.
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import type { ServerResponse } from 'node:http';
+import { withWriteAnswerClock } from '@origintrail-official/dkg-core';
 import type { CatchupRunner } from '../src/catchup-runner.js';
 import { beginWalkCatchupJob, catchupJobInFlightFor, releaseCatchupJob } from '../src/daemon/catchup-telemetry.js';
 import { DAEMON_DEFAULT_TIMEOUT_MS } from '../../adapter-openclaw/src/dkg-client.js';
@@ -354,6 +355,34 @@ describe('a write waits for the catch-up of its graph', () => {
       expect(passes).toBe(2);
       expect(refused).toEqual([['raw-id', 'timed-out']]);
     });
+
+    it.each([['at once', 0], ['after twelve seconds', 12_000]])(
+      'ends the wait in time for the lookup of a sub-graph when the first check is done %s', async (_label, checkMs) => {
+        Object.assign(writeReadinessWait, originalWait);
+        const { agent } = agentWith({ [CG]: { subscribed: true, synced: false } });
+        inFlight(walkJob());
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+        try {
+          const startedAt = Date.now();
+          let passes = 0;
+          let waitedUntil = 0;
+          const resolving = withWriteAnswerClock({}, () => resolveAwaitingWriteReadiness(agent, async () => {
+            passes += 1;
+            if (passes === 1) await new Promise((resolve) => { setTimeout(resolve, checkMs); });
+            else waitedUntil = Date.now();
+            return { notWritable: CG, raw: 'raw-id' };
+          }, () => null));
+          await vi.advanceTimersByTimeAsync(40_000);
+          await resolving;
+
+          expect(passes).toBe(2);
+          // Five of the 25 seconds are left.
+          expect(waitedUntil - startedAt).toBe(20_000);
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
 
     it('refuses without a second pass when there is nothing to wait for', async () => {
       const { agent } = agentWith({ [CG]: { subscribed: true, synced: false } });
