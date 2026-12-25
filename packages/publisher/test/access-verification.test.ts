@@ -22,6 +22,7 @@ import {
 import { OxigraphStore, GraphManager, PrivateContentStore, type Quad } from '@origintrail-official/dkg-storage';
 import { AccessHandler } from '../src/access-handler.js';
 import { computePrivateRootV10 } from '../src/merkle.js';
+import { PrivateContentAccessRecords } from '../src/private-content-access.js';
 import {
   storeKnowledgeAssetOperationPublicQuads,
   storeKnowledgeAssetWorkspaceHead,
@@ -385,6 +386,10 @@ describe('graph-scoped private access', () => {
       publisherPeerId: 'owner-peer',
       accessPolicy: 'public',
     });
+    await new PrivateContentAccessRecords(store, privateStore).record(
+      { contextGraphId: CONTEXT_GRAPH, scope },
+      { publisherPeerId: 'owner-peer', accessPolicy: 'public', allowedPeers: [] },
+    );
     await storeKnowledgeAssetWorkspaceHead({
       store,
       graphManager,
@@ -409,7 +414,7 @@ describe('graph-scoped private access', () => {
     expect(toHex(response.privateMerkleRoot)).toBe(toHex(privateMerkleRoot));
   });
 
-  it('keeps a legacy-default private workspace head owner-only for non-owner requests', async () => {
+  it('refuses a legacy-default private workspace head that this node has no access record for', async () => {
     const store = new OxigraphStore();
     const graphManager = new GraphManager(store);
     const privateStore = new PrivateContentStore(store, graphManager);
@@ -459,7 +464,7 @@ describe('graph-scoped private access', () => {
     }), 'reader-peer' as any));
 
     expect(response.granted).toBe(false);
-    expect(response.rejectionReason).toContain('owner-only');
+    expect(response.rejectionReason).toContain('no access record');
     expect(new TextDecoder().decode(response.nquads)).not.toContain('legacy-default-secret');
   });
 });
