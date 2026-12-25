@@ -61,8 +61,12 @@ function shareJobNote({ recoveryState: state, recoveryJobId: job }: KnowledgeAss
   if (state === 'completed') {
     return `. The node reports ${named} as completed, so the asset is in Shared Working Memory: do not create it again`;
   }
-  const look = typeof job === 'string' ? `look at it with dkg ka share-job ${job}, and ` : '';
-  return `. The share is not confirmed, ${named} is ${state}: ${look}do not create the asset again`;
+  const recover = typeof job === 'string'
+    ? ` and a share of this name is refused until that job is recovered: look at it with dkg ka share-job ${job}, remove the cause, `
+      + `then run dkg ka recover-share-job ${job}. If that is refused, as after a partial promote, check what reached Shared Working `
+      + 'Memory before you share the content under another name. Do'
+    : ': do';
+  return `. The share is not confirmed, ${named} is ${state},${recover} not create the asset again under this name`;
 }
 
 function assertNoLifecycleErrors(result: { errors?: unknown }, prefix: string, note = ''): void {

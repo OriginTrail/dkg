@@ -6,6 +6,7 @@ import { LegacyKnowledgeAssetReadOnlyError } from '@origintrail-official/dkg-cor
 import { createPromotePostCommitFailure, createPromoteRetryableFailure } from '@origintrail-official/dkg-publisher';
 import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import { daemonState } from '../src/daemon/state.js';
+import { runPromoteJob } from '../src/daemon/worker/async-promote-worker.js';
 import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME, ROOTLESS_AUTHOR } from './_helpers/knowledge-asset-route.js';
 
 /** The answers that the MCP, OpenClaw and Hermes adapters' tests take for the daemon's. */
@@ -197,6 +198,69 @@ describe('knowledge asset share-errors', () => {
     expect(res.status).toBe(known.httpStatus);
     expect(res.body).toMatchObject({ recoveryState: 'inspection-required', retryable: false, errors: known.answer.errors });
     expect(res.body.recoveryJobId).toEqual(expect.any(String));
+  });
+
+  /** A one-shot create whose share job has failed, with the job's recover, status and clear routes wired to the queue. */
+  async function failedOneShotShareJob(promote: (queue: TripleStoreAsyncPromoteQueue) => Promise<unknown>) {
+    let queue!: TripleStoreAsyncPromoteQueue;
+    const assertion: Record<string, unknown> = { create: async () => 'did:dkg:assertion:held', write: async () => {},
+      finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: ROOTLESS_AUTHOR }),
+      promote: async () => promote(queue) };
+    await startWith(assertion);
+    queue = new TripleStoreAsyncPromoteQueue(harness.shareStore!);
+    Object.assign(assertion, { recoverPromoteAsync: (id: string) => queue.recover(id),
+      getPromoteAsyncStatus: (id: string) => queue.getStatus(id), clearPromoteAsync: (id: string) => queue.clearTerminalJob(id) });
+    const share = (name: string) => postRoot({ contextGraphId: CG_ID, name, finalize: true, alsoShareSwm: true,
+      quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"v"' }] });
+    const jobRoute = async (jobId: string, verb: 'recover' | 'clear') => {
+      const res = await fetch(`${harness.baseUrl}/api/knowledge-assets/swm/share-jobs/${jobId}/${verb}`, { method: 'POST' });
+      return { status: res.status, body: await res.json() as Record<string, unknown> };
+    };
+    const first = await share(ASSERTION_NAME);
+    expect(first.body).toMatchObject({ recoveryState: 'inspection-required' });
+    return { queue, share, jobRoute, jobId: String(first.body.recoveryJobId), assertion };
+  }
+
+  it('lets recover-share-job, not another share, get an inspection-required share going again', async () => {
+    let refused = true;
+    const held = await failedOneShotShareJob(async () => {
+      if (refused) throw new CuratorRejectedError('team');
+      return { promotedCount: 1, sealed: true, publishReady: true };
+    });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const again = await post('swm/share', { contextGraphId: CG_ID });
+      expect(again.status).toBe(409);
+      expect(again.body).toMatchObject({ code: 'SHARE_OWNER_CONFLICT', recoveryJobId: held.jobId });
+    }
+
+    refused = false;
+    expect(await held.jobRoute(held.jobId, 'recover')).toMatchObject({ status: 200, body: { state: 'queued' } });
+    // What the daemon's worker does with the queued job.
+    const job = (await held.queue.claimNext('worker'))!;
+    const outcome = await runPromoteJob({ job, queue: held.queue, workerId: 'worker', now: Date.now,
+      heartbeatIntervalMs: 60_000, log: () => {},
+      runPromote: async () => ({ promotedCount: 1, sealed: true, publishReady: true }) });
+    expect(outcome.outcome).toBe('succeeded');
+    expect((await held.queue.getStatus(held.jobId))?.state).toBe('succeeded');
+    expect((await post('swm/share', { contextGraphId: CG_ID })).status).toBe(200);
+  });
+
+  it('keeps the job of a partial promote: recovery and clearing are refused, another name can be shared', async () => {
+    let partial = true;
+    const held = await failedOneShotShareJob(async (queue) => {
+      if (!partial) return { promotedCount: 1, sealed: true, publishReady: true };
+      const [running] = await queue.list({ state: ['running'] });
+      await queue.recordCommitMarker(running!.jobId, running!.lease!.claimToken, 'swmInserted');
+      throw new CuratorRejectedError('team');
+    });
+    partial = false;
+
+    const recovery = await held.jobRoute(held.jobId, 'recover');
+    expect(recovery.status).toBe(409);
+    expect(recovery.body['error']).toMatch(/^Cannot recover job .*partial promote ambiguity/);
+    expect((await held.jobRoute(held.jobId, 'clear')).status).toBe(409);
+    expect((await post('swm/share', { contextGraphId: CG_ID })).status).toBe(409);
+    expect((await held.share('another-name')).body).toMatchObject({ swmShared: true });
   });
 
   it('preserves retryable share metadata in a one-shot 207 without repeating creation', async () => {

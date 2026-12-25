@@ -46,6 +46,18 @@ const PUBLISH_ONCE_SHARED =
   " Don't create the asset again and don't publish it yet: call dkg_knowledge_asset_share with the same name, "
   + 'and publish once it says that the asset is shared.';
 
+/** The share's job has failed and holds the asset's name: only its recovery runs the share again. */
+function describeHeldShare(created: string, error: string | undefined, job: unknown, url: unknown): string {
+  const follow = typeof job === 'string'
+    ? ` Its share job ${job} is inspection-required, and a share of this name is refused until that job is recovered: look at `
+      + `it with dkg ka share-job ${job}${typeof url === 'string' ? ` or GET ${url}` : ''}, remove the cause, run dkg ka `
+      + `recover-share-job ${job}, and publish once the job has succeeded. If recovery is refused, as after a partial promote, `
+      + 'check what reached Shared Working Memory before you share the content under another name.'
+    : '';
+  return `${created}, but the node could not confirm its share to Shared Working Memory${error ? ` (${error})` : ''}.`
+    + `${follow} Don't create the asset again under this name.`;
+}
+
 /**
  * The create tool's reply for a one-shot create whose asset is there and sealed
  * while its share is unfinished: the daemon refuses with 503 then, with
@@ -69,6 +81,9 @@ export function describeUnfinishedOneShotShare(
     ? ` Follow recovery job ${job} with dkg ka share-job ${job}${typeof url === 'string' ? ` or GET ${url}` : ''}.`
     : '';
   const created = `Created and sealed knowledge asset '${name}' in '${projectId}'`;
+  if (answer.recoveryState === 'inspection-required') {
+    return { running: false, text: describeHeldShare(created, String(answer.error), job, url) };
+  }
   return answer.recoveryState === 'pending'
     ? {
         running: true,
@@ -102,13 +117,7 @@ export function describeFailedOneShotShare(
       + "Working Memory. Don't create the asset again; publish it with dkg_knowledge_asset_publish.";
   }
   if (state === 'inspection-required') {
-    const follow = typeof job === 'string'
-      ? ` Its share job ${job} is inspection-required: look at it with dkg ka share-job ${job}`
-        + `${typeof url === 'string' ? ` or GET ${url}` : ''}.`
-      : '';
-    return `Created and sealed knowledge asset '${name}' in '${projectId}', but the node could not confirm its share to `
-      + `Shared Working Memory${reason}.${follow} Don't create the asset again, and don't publish it until `
-      + 'dkg_knowledge_asset_share with the same name says that it is shared.';
+    return describeHeldShare(`Created and sealed knowledge asset '${name}' in '${projectId}'`, error, job, url);
   }
   return `Created and sealed knowledge asset '${name}' in '${projectId}' (${quadCount} quad(s)), `
     + `but the opt-in Shared Working Memory share FAILED${error ? `: ${error}` : ''}. `

@@ -62,7 +62,7 @@
         "retryAction": "retry_same_knowledge_asset",
         "retryKnowledgeAssetName": "notes"
       },
-      "reply": "Created and sealed knowledge asset 'notes' in 'team', but the node could not confirm its share to Shared Working Memory (Store operation timed out). Follow recovery job promote-7f3a with dkg ka share-job promote-7f3a or GET /api/knowledge-assets/swm/share-jobs/promote-7f3a. Don't create the asset again and don't publish it yet: call dkg_knowledge_asset_share with the same name, and publish once it says that the asset is shared."
+      "reply": "Created and sealed knowledge asset 'notes' in 'team', but the node could not confirm its share to Shared Working Memory (Store operation timed out). Its share job promote-7f3a is inspection-required, and a share of this name is refused until that job is recovered: look at it with dkg ka share-job promote-7f3a or GET /api/knowledge-assets/swm/share-jobs/promote-7f3a, remove the cause, run dkg ka recover-share-job promote-7f3a, and publish once the job has succeeded. If recovery is refused, as after a partial promote, check what reached Shared Working Memory before you share the content under another name. Don't create the asset again under this name."
     },
     {
       "case": "the share has no job",
@@ -145,7 +145,7 @@
         }
       ]
     },
-    "reply": "Created and sealed knowledge asset 'notes' in 'team', but the node could not confirm its share to Shared Working Memory (SWM write to private context graph \"team\" was permanently rejected by its curator (allowlist / signature / validation failure). The write was NOT persisted locally. Retrying the same write will fail again.). Its share job promote-7f3a is inspection-required: look at it with dkg ka share-job promote-7f3a or GET /api/knowledge-assets/swm/share-jobs/promote-7f3a. Don't create the asset again, and don't publish it until dkg_knowledge_asset_share with the same name says that it is shared."
+    "reply": "Created and sealed knowledge asset 'notes' in 'team', but the node could not confirm its share to Shared Working Memory (SWM write to private context graph \"team\" was permanently rejected by its curator (allowlist / signature / validation failure). The write was NOT persisted locally. Retrying the same write will fail again.). Its share job promote-7f3a is inspection-required, and a share of this name is refused until that job is recovered: look at it with dkg ka share-job promote-7f3a or GET /api/knowledge-assets/swm/share-jobs/promote-7f3a, remove the cause, run dkg ka recover-share-job promote-7f3a, and publish once the job has succeeded. If recovery is refused, as after a partial promote, check what reached Shared Working Memory before you share the content under another name. Don't create the asset again under this name."
   },
   "publishCatalogPending": {
     "httpStatus": 207,

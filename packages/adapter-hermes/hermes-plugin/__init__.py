@@ -3113,9 +3113,17 @@ ATOMIC_SHARE_SIGNING_RECOVERY = (
 )
 
 
+def _held_share(reason: Any, job: Any, url: Any) -> str:
+    """What follows "but " when the share's job has failed: only its recovery runs the share again."""
+    follow = (f" Its share job {job} is inspection-required, and a share of this name is refused until that job is recovered: look at "
+              f"it with dkg ka share-job {job}" + (f" or GET {url}" if url else "") + f", remove the cause, run dkg ka recover-share-job "
+              f"{job}, and publish once the job has succeeded. If recovery is refused, as after a partial promote, check what reached "
+              "Shared Working Memory before you share the content under another name.") if job else ""
+    return f"the node could not confirm its share to Shared Working Memory{f' ({reason})' if reason else ''}.{follow} Don't create the asset again under this name."
+
+
 def _create_swm_share_error(result: Any, also_share_swm: bool) -> Optional[str]:
-    """The rest of the create tool's reply when the one-shot's share failed (207), else ``None``.
-    ``recoveryState``: ``completed`` job, so shared all the same; ``inspection-required``, not confirmed."""
+    """The rest of the create tool's reply when the one-shot's share failed (207), else ``None``."""
     if not also_share_swm or not isinstance(result, dict):
         return None
     errors = result.get("errors")
@@ -3127,27 +3135,18 @@ def _create_swm_share_error(result: Any, also_share_swm: bool) -> Optional[str]:
         return None
     reason = str(share_error.get("error") or "") if isinstance(share_error, dict) else ""
     state, job, url = result.get("recoveryState"), result.get("recoveryJobId"), result.get("recoveryStatusUrl")
-    why = f" ({reason})" if reason else ""
     if state == "completed":  # the call failed, the share's job did not
-        return (f"the share reported an error{why}. The node reports the share's job{f' {job}' if job else ''} as completed, so the "
+        return (f"the share reported an error{f' ({reason})' if reason else ''}. The node reports the share's job{f' {job}' if job else ''} as completed, so the "
                 "asset is in Shared Working Memory. Don't create the asset again; publish it with dkg_knowledge_asset_publish.")
     if state == "inspection-required":
-        follow = (f" Its share job {job} is {state}: look at it with dkg ka share-job {job}" + (f" or GET {url}." if url else ".")) if job else ""
-        return (f"the node could not confirm its share to Shared Working Memory{why}.{follow} Don't create the asset "
-                "again, and don't publish it until dkg_knowledge_asset_share with the same name says that it is shared.")
+        return _held_share(reason, job, url)
     return ("the opt-in Shared Working Memory share FAILED" + (": " + reason if reason else "") + ". The asset did NOT reach Shared "
             "Working Memory and is NOT publish-ready -- do not publish yet; retry the share with dkg_knowledge_asset_share, then publish.")
 
 
 def _unfinished_one_shot_share(name: str, context_graph_id: str, result: Any) -> Optional[str]:
-    """The create tool's reply when the asset is there and sealed but its share is unfinished.
-
-    The daemon refuses with 503 then, with ``created: true``, the recovery job and
-    ``recoveryState``: ``pending`` says that the node completes the share by itself,
-    which is no error. Returns ``None`` for every other answer. The MCP and OpenClaw
-    adapters say the same; each adapter's tests compare with
-    ``tests/fixtures/partial-outcomes.json``.
-    """
+    """The create tool's reply to a sealed asset with an unfinished share (503, ``created``), else ``None``; ``pending`` is no error.
+    The MCP and OpenClaw adapters say the same; each adapter's tests compare with ``tests/fixtures/partial-outcomes.json``."""
     if (not isinstance(result, dict) or result.get("success") is not False
             or result.get("created") is not True or result.get("failedPhase") != "swm-share"):
         return None
@@ -3157,6 +3156,8 @@ def _unfinished_one_shot_share(name: str, context_graph_id: str, result: Any) ->
         follow = f" Follow recovery job {job} with dkg ka share-job {job}" + (f" or GET {url}." if url else ".")
     created = f"Created and sealed knowledge asset '{name}' in '{context_graph_id}'"
     reason = result.get("error")
+    if result.get("recoveryState") == "inspection-required":
+        return tool_error(f"{created}, but {_held_share(reason, job, url)}")
     running = result.get("recoveryState") == "pending"
     if running:
         text = f"{created}. Its share to Shared Working Memory is still running ({reason}); the node completes it by itself."
