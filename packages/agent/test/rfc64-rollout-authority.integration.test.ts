@@ -2002,12 +2002,55 @@ describe('RFC-64 rollout authority integration', () => {
 
     await expect(fixture.agent.promoteRfc64OwnerSignedSwmInventoriesV1(
       CONTEXT_GRAPH_ID,
-    )).rejects.toThrow(/neither here in full nor gone, first late-authority-other-content \(uncommitted\)/u);
+    )).rejects.toThrow(/1 share\(s\) are not on this node as .*, first "late-authority-other-content"\. Share it again/u);
     expect(readOwnerSignedListV1(fixture)?.head.objectDigest).toBe(sourceBefore?.head.objectDigest);
     expect(fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
       inventoryScopeDigest: fixture.targetScopeDigest,
       authorAddress: AUTHOR,
     })).toBeNull();
+  });
+
+  it('clears content away that an old list brought back, but only once the time of its share is up', async () => {
+    const fixture = await prepareLateAuthorityPromotionFixtureV1({
+      name: 'late-authority-returned-content',
+      assertionCoordinate: 'late-authority-returned-content',
+      shareOperationId: 'late-authority-returned-content-operation',
+      kaNumber: 93n,
+    });
+    await seedRfc64SwmWorkspaceV1(fixture.agent, LATE_AUTHORITY_SECOND_SHARE);
+    await addToOwnerSignedListV1(fixture, LATE_AUTHORITY_SECOND_SHARE);
+    const { store } = fixture.agent;
+    // The clean-up took the head and the operation, and an old list brought the content back with its seal.
+    const meta = contextGraphSharedMemoryMetaUri(CONTEXT_GRAPH_ID);
+    const operations = await store.query(`SELECT DISTINCT ?s WHERE { GRAPH <${meta}> {
+      ?s <http://dkg.io/ontology/kaUal> ?ual FILTER(STR(?ual) = "${fixture.kaUal}") } }`);
+    if (operations.type !== 'bindings') throw new Error('operations query was not bindings');
+    for (const subject of [...operations.bindings.map(({ s }) => s!), `${fixture.kaUal}#dkg-swm-head`]) {
+      await store.deleteByPattern({ graph: meta, subject });
+    }
+    const graph = `did:dkg:context-graph:${CONTEXT_GRAPH_ID}/_shared_memory/${AUTHOR}/${fixture.kaNumber}`;
+    await store.insert([
+      ...PROJECTION_QUADS.map((quad) => ({ ...quad, graph })),
+      ...projectCanonicalGraphScopedAuthorSealRowsV1(await authorSeal(fixture.kaNumber), {
+        contextGraphId: CONTEXT_GRAPH_ID, subGraphName: null, authorAddress: AUTHOR,
+        assertionCoordinate: fixture.assertionCoordinate as never,
+      }).map((quad) => ({ ...quad })),
+    ]);
+    const { config } = fixture.agent as unknown as { config: { sharedMemoryTtlMs?: number } };
+
+    // Not expired: it may be a share that was cut short.
+    config.sharedMemoryTtlMs = Date.now();
+    await expect(fixture.agent.promoteRfc64OwnerSignedSwmInventoriesV1(
+      CONTEXT_GRAPH_ID,
+    )).rejects.toThrow(/late-authority-returned-content/u);
+    await expect(store.countQuads(graph)).resolves.toBe(PROJECTION_QUADS.length);
+
+    config.sharedMemoryTtlMs = 60_000;
+    await expect(fixture.agent.promoteRfc64OwnerSignedSwmInventoriesV1(
+      CONTEXT_GRAPH_ID,
+    )).resolves.toMatchObject({ authors: 1, rows: 1 });
+    await expect(store.hasGraph(graph)).resolves.toBe(false);
+    expectCarriedOverV1(fixture, [LATE_AUTHORITY_SECOND_SHARE.assertionCoordinate]);
   });
 
   it('stops without a change while a listed share is only half here', async () => {
@@ -2026,7 +2069,7 @@ describe('RFC-64 rollout authority integration', () => {
 
     await expect(fixture.agent.promoteRfc64OwnerSignedSwmInventoriesV1(
       CONTEXT_GRAPH_ID,
-    )).rejects.toThrow(/neither here in full nor gone, first late-authority-half-share \(uncommitted\)/u);
+    )).rejects.toThrow(/1 share\(s\) are not on this node as .*, first "late-authority-half-share"\. Share it again/u);
     expect(readOwnerSignedListV1(fixture)?.head.objectDigest).toBe(sourceBefore?.head.objectDigest);
     expect(fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
       inventoryScopeDigest: fixture.targetScopeDigest,

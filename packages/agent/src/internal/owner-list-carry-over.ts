@@ -22,6 +22,7 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from '../dkg-agent.js';
+import type { ExpiredInventoryRowsV1 } from './expired-inventory-row.js';
 import { catalogRepairDiagnosticV1 } from '../rfc64/catalog-repair-diagnostics-v1.js';
 import { resolveRfc64InventoryWorkspaceCatalogAssetV1 } from '../rfc64/swm-catalog-durable-asset-resolver-v1.js';
 
@@ -79,6 +80,30 @@ export async function judgeUnpreparedOwnerListRow(request: Readonly<{
     if (catalogRepairDiagnosticV1(error).kind === 'integrity') return 'unclear';
     throw error;
   }
+}
+
+/**
+ * Unclear rows whose share has expired can be content that an old list brought
+ * back: nothing describes it, and no clean-up would remove it. That goes here.
+ * It takes the write lock of each asset, so call it without the lock of a list.
+ * True when a share is gone now, so that another look at the rows is worth it.
+ */
+export async function endReturnedOwnerListRows(
+  expired: ExpiredInventoryRowsV1 | undefined, unclear: readonly Readonly<SwmAuthorInventoryRowV1>[], signal?: AbortSignal,
+): Promise<boolean> {
+  let ended = false;
+  for (const row of unclear) {
+    signal?.throwIfAborted();
+    // A share that was cut short looks the same, so only the time in the row tells them apart.
+    if (expired?.isDue(row) && await expired.isGone(row)) ended = true;
+  }
+  return ended;
+}
+
+/** For the log: which share holds the others back, and what helps. */
+export function unclearOwnerListRowsMessage(unclear: readonly Readonly<SwmAuthorInventoryRowV1>[]): string {
+  return `${unclear.length} share(s) are not on this node as the list names them, first "${unclear[0]!.assertionCoordinate}". `
+    + 'Share it again under the same name to put it right. If that is refused, the others go over once it has expired';
 }
 
 const FIRST_PAUSE_MS = 60_000;

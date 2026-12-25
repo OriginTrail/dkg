@@ -6,7 +6,10 @@ import type { AfterDurableSwmPromotionParamsV1, ObserveRfc64DurableSwmPromotionP
 export type { AfterDurableSwmPromotionParamsV1, ObserveRfc64DurableSwmPromotionParamsV1, TransferRfc64ConfirmedVmParamsV1, ConfirmedInventoryRemovalOutcomeV1, BoundDurableSwmPromotionParamsV1 } from './internal/promote/swm-handoff-types.js';
 import { repairConfirmedPlacement } from './internal/confirmed-placement-repair.js';
 import { requireInventoryRemovalLane, type SwmInventoryAttemptOutcome, SwmInventoryWriteFailure, type SwmInventoryWriteOutcome } from './internal/swm-inventory-write.js';
-import { judgeUnpreparedOwnerListRow, type UnpreparedOwnerListRowReason } from './internal/owner-list-carry-over.js';
+import {
+  endReturnedOwnerListRows, judgeUnpreparedOwnerListRow, unclearOwnerListRowsMessage, type UnpreparedOwnerListRowReason,
+} from './internal/owner-list-carry-over.js';
+import { expiredInventoryRowsV1 } from './internal/expired-inventory-row.js';
 import { finishDurableShare } from './internal/promote/durable-share-inventory.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -264,6 +267,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
         const targetScopeKey = `${targetScopeDigest}\n${authorAddress}`;
         const signer = this.createRfc64CatalogAuthorSignerV1(authorAddress, signal);
         let newlyMergedRows = 0;
+        const unclear: SwmAuthorInventoryRowV1[] = [];
         await rfc64SwmInventoryShadowRuntimeV1(this).runScopeExclusive(
           targetScopeKey,
           async () => {
@@ -287,7 +291,6 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
             // a source candidate prepared under the prior generation.
             const graphManager = new GraphManager(this.store);
             const liveRows = new Map<string, SwmAuthorInventoryRowV1>();
-            const unclear: string[] = [];
             let issuedAt = '0' as TimestampMsV1;
             const addLive = (row: SwmAuthorInventoryRowV1, rowIssuedAt: TimestampMsV1): void => {
               liveRows.set(row.kaUal, row);
@@ -322,7 +325,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
                   store: this.store, publicSnapshotStore: this.publicSnapshotStore,
                   contextGraphId, authorAddress, row, reason: prepared.reason, signal,
                 });
-                if (state === 'unclear') unclear.push(`${row.assertionCoordinate} (${prepared.reason})`);
+                if (state === 'unclear') unclear.push(row);
                 if (state === 'here') addLive(row, Math.max(Date.now(), Number(row.sharedAt)).toString() as TimestampMsV1);
                 continue;
               }
@@ -331,12 +334,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
               }
               addLive(prepared.row, prepared.issuedAt);
             }
-            if (unclear.length > 0) {
-              throw new Error(
-                `${unclear.length} share(s) on the owner-signed list are neither here in full nor gone, first ${unclear[0]}`,
-              );
-            }
-
+            if (unclear.length > 0) return;
             newlyMergedRows = liveRows.size;
             if (liveRows.size === 0) return;
             await mergeRfc64SwmAuthorInventoryRowsV1(
@@ -354,6 +352,14 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
           },
           signal,
         );
+        if (unclear.length > 0) {
+          const expired = expiredInventoryRowsV1(
+            { store: this.store, publisher: this.publisher, writeLocks: this.writeLocks, sharedMemoryTtlMs: this.config.sharedMemoryTtlMs },
+            contextGraphId as ContextGraphIdV1, authorAddress,
+          );
+          if (await endReturnedOwnerListRows(expired, unclear, signal)) continue;
+          throw new Error(unclearOwnerListRowsMessage(unclear));
+        }
         // Build and announce the finalized-generation head before retiring
         // the source marker or requesting peer replay.
         await this.reconcileRfc64PublicCatalogFromSwmInventoryV1({
