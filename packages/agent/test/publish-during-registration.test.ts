@@ -64,15 +64,19 @@ describe('a publish that arrives while its graph is being registered', () => {
     },
   );
 
-  it('goes into the id it was queued with, without waiting', async () => {
-    const g = await graph(['first', 'late']);
-    const first = g.asTheDaemon(g.direct('first'));
-    await g.transactionIsOut();
-    g.node._resolveInlineEncryption = async () => ({});
-    await (await g.queued('late', { publishContextGraphId: '7' }))();
-    expect(g.published).toEqual(['7']);
+  it('waits as well when it already has the id, which the registration stores shortly before its end', async () => {
+    const g = await graph(['late']);
     g.end('success');
-    await first;
+    await g.node.registerContextGraph(g.id, { callerAgentAddress: g.owner });
+    const encryption = vi.spyOn(g.node, '_resolveInlineEncryption');
+    const late = await g.queued('late', { publishContextGraphId: '1' });
+    g.node.contextGraphRegistrationsInFlight.add(g.id);
+    const published = g.asTheDaemon(late);
+    await vi.waitFor(() => expect(encryption.mock.settledResults[0]?.type).toBe('rejected'));
+    g.node.contextGraphRegistrationsInFlight.delete(g.id);
+    await published;
+    expect(g.published).toEqual(['1']);
+    expect(g.registrations).toHaveLength(1);
   });
 
   it('goes into the id of a graph that is registered already, once a second call to register it is over', async () => {

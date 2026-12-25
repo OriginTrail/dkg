@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { DKGAgent } from '@origintrail-official/dkg-agent';
 import { TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
 import { createKnowledgeAssetVmPublishHandler } from '../src/daemon/lifecycle.js';
@@ -107,4 +107,37 @@ describe('a job and a direct publish that arrive while the graph\'s registration
       }
     },
   );
+
+  it.each(starters)('taken after the id is stored and before the registration is over, started by: %s', async (starter) => {
+    const d = await daemon(`stored-${++graphs}`);
+    try {
+      if (starter === 'job') await d.enqueue('first');
+      const first = starter === 'job' ? d.take('33') : starter === 'direct publish' ? d.direct('first') : d.register();
+      await d.transactionIsOut();
+      // The registration stores the graph's id and flushes the store. Hold it there: its last writes are still to come.
+      const flush = d.node.store.flush?.bind(d.node.store);
+      const idIsStored = Promise.withResolvers<void>();
+      const goOn = Promise.withResolvers<void>();
+      d.node.store.flush = async () => {
+        d.node.store.flush = flush;
+        idIsStored.resolve();
+        await goOn.promise;
+        await flush?.();
+      };
+      const encryption = vi.spyOn(d.node, '_resolveInlineEncryption');
+      const jobId = await d.enqueue('late-queued');
+      d.end('success');
+      await idIsStored.promise;
+      const late = d.take();
+      await vi.waitFor(() => expect(encryption.mock.settledResults[0]?.type).toBe('rejected'));
+      goOn.resolve();
+      await Promise.all([first, late]);
+
+      expect(await d.queue.getStatus(jobId)).toMatchObject({ status: 'finalized' });
+      expect(d.registrations).toEqual(['success']);
+      expect(d.published).toEqual(starter === 'register route' ? ['1'] : ['1', '1']);
+    } finally {
+      await d.close();
+    }
+  });
 });

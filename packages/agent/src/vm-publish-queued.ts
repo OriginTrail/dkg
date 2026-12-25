@@ -199,10 +199,11 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
       const publishBindingOptions = queuedOnChainContextGraphId
         ? { aeadBindingContextGraphId: queuedOnChainContextGraphId }
         : undefined;
-      // A registration that began since the lookup above makes this step fail too.
+      // This step fails too while the graph is being registered: when that began after the lookup above, or when the
+      // job already has the id, which a registration stores a few writes before its end.
       const { encryptInlinePayload: resolvedEncryptInlinePayload, encryptInlineChunked: resolvedEncryptInlineChunked } = await beforeFirstPublish(request.contextGraphId, () => this._resolveInlineEncryption(
         request.contextGraphId, request.subGraphName, undefined, undefined, publishBindingOptions,
-      ), () => !queuedSnapshotOnChainContextGraphId && this.contextGraphRegistrationsInFlight?.has(request.contextGraphId) === true);
+      ), () => this.contextGraphRegistrationsInFlight?.has(request.contextGraphId) === true);
       // #1670 — finalized V2 private assertions seal only the exact submitted
       // RDF. Queued execution must still supply the deterministic catalog
       // capability so the publisher can build independent catalog commitment
