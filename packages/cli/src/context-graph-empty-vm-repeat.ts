@@ -21,8 +21,18 @@
 // An accepted authority for the graph runs the next attempt early, once per
 // attempt. It does not start an ended sequence: that wake-up comes with every
 // authority refresh of an approved graph, so the repeat would have no bound.
+//
+// A write that waits for the graph (`daemon/context-graph-write-readiness.ts`)
+// asks for an attempt too, four times a second. It gets one extra attempt per
+// armed repeat, and not within `PRIVATE_EMPTY_VM_HURRY_GAP_MS` of the graph's
+// last attempt, whoever made that. The extra attempt takes no place in the
+// schedule: when it proves nothing, the repeat is armed again for the time it
+// had left, or that gap if it is longer. So writes can at most double the
+// attempts of a sequence, and never use up a repeat.
 
 import { BoundedRepeatLifecycle, createUnrefRepeatTimers } from './bounded-repeat-lifecycle.js';
+import { settlementsFor } from './context-graph-settlement-coordinator.js';
+import type { ContextGraphCatchupProgressSource } from './daemon/context-graph-catchup-progress.js';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 
 /** The wait before each repeat, in order: its length bounds how many a sequence makes. */
@@ -31,6 +41,12 @@ export const PRIVATE_EMPTY_VM_REPEAT_DELAYS_MS: readonly number[] = Object.freez
 ]);
 /** No repeat starts later than this after the sequence was armed. */
 export const PRIVATE_EMPTY_VM_REPEAT_WINDOW_MS = 30 * 60_000;
+/**
+ * How long after an attempt a waiting write may start the next one: what an
+ * attempt misses, such as the curator's metadata, takes a moment to arrive, and
+ * each attempt reads the chain.
+ */
+export const PRIVATE_EMPTY_VM_HURRY_GAP_MS = 2_000;
 
 /** Test seam: the timers repeats are armed with. They never hold the process open. */
 export const privateEmptyVmRepeatTimers = createUnrefRepeatTimers();
@@ -75,6 +91,20 @@ export function expeditePrivateEmptyVmRepeat(agent: DKGAgent, contextGraphId: st
   }
 }
 
+/**
+ * The proof as catch-up progress (`daemon/context-graph-catchup-progress.ts`):
+ * a graph is being caught up while an attempt runs or a repeat is armed, and a
+ * write that waits for it may start the armed repeat's extra attempt.
+ */
+export function privateEmptyVmRepeatProgress(agent: DKGAgent): ContextGraphCatchupProgressSource {
+  const sequencesOf = (contextGraphId: string) => [...sequencesByAgent.get(agent)?.values() ?? []]
+    .filter((sequence) => sequence.contextGraphId === contextGraphId);
+  return {
+    catchingUp: (contextGraphId) => settlementsFor(agent).running(contextGraphId) || sequencesOf(contextGraphId).length > 0,
+    hurry: (contextGraphId) => { for (const sequence of sequencesOf(contextGraphId)) sequence.hurry(); },
+  };
+}
+
 class PrivateEmptyVmRepeatSequence {
   readonly contextGraphId: string;
   readonly #agent: DKGAgent;
@@ -85,6 +115,11 @@ class PrivateEmptyVmRepeatSequence {
   readonly #schedule: BoundedRepeatLifecycle;
   /** The armed repeat was already started early once: the next one keeps its delay. */
   #expedited = false;
+  /** A waiting write already had the armed repeat's extra attempt. */
+  #hurried = false;
+  /** The extra attempt runs, and the authority was accepted meanwhile: the repeat is then due at once. */
+  #extraRuns = false;
+  #expediteAfterExtra = false;
 
   constructor(agent: DKGAgent, contextGraphId: string, attempt: RepeatAttempt, onEnd: () => void) {
     this.#agent = agent;
@@ -104,16 +139,36 @@ class PrivateEmptyVmRepeatSequence {
   }
 
   expedite(): void {
+    this.#expediteAfterExtra = this.#extraRuns;
     if (this.#expedited || !this.#schedule.takeArmed()) return;
     this.#expedited = true;
     void this.#repeat();
   }
 
+  /** A write waits for the graph: one extra attempt now, beside the schedule. */
+  hurry(): void {
+    if (this.#hurried || !settlementsFor(this.#agent).quietFor(this.contextGraphId, PRIVATE_EMPTY_VM_HURRY_GAP_MS)
+      || !this.#schedule.takeArmed()) return;
+    this.#hurried = true;
+    this.#extraRuns = true;
+    void this.#repeat(true);
+  }
+
+  /** The extra attempt proved nothing: the repeat it was made beside is armed again. */
+  #resumeAfterExtra(): void {
+    this.#extraRuns = false;
+    this.#schedule.rearm(this.#onDue, PRIVATE_EMPTY_VM_HURRY_GAP_MS);
+    if (this.#expediteAfterExtra) this.expedite();
+  }
+
+  readonly #onDue = (): void => {
+    this.#expedited = false;
+    void this.#repeat();
+  };
+
   #armNext(): void {
-    if (!this.#schedule.arm(() => {
-      this.#expedited = false;
-      void this.#repeat();
-    })) {
+    this.#hurried = false;
+    if (!this.#schedule.arm(this.#onDue)) {
       console.info(`[private-empty-vm] "${this.contextGraphId}" is still not proven after ${this.#schedule.attempts} repeated `
         + 'attempt(s); subscribe again to start over');
       this.#end();
@@ -125,21 +180,23 @@ class PrivateEmptyVmRepeatSequence {
     return subscription?.subscribed === true && subscription.synced !== true;
   }
 
-  async #repeat(): Promise<void> {
+  /** One attempt: the armed repeat's own, or an `extra` one that leaves that repeat its time. */
+  async #repeat(extra = false): Promise<void> {
     if (this.#schedule.ended) return;
     try {
       if (!this.#wanted()) {
         this.#end();
         return;
       }
-      this.#schedule.beginAttempt();
+      if (!extra) this.#schedule.beginAttempt();
       const outcome = await this.#attempt();
       if (this.#schedule.ended) return;
       if (outcome.proven || outcome.retry === 'never' || !this.#wanted()) {
         this.#end();
         return;
       }
-      this.#armNext();
+      if (extra) this.#resumeAfterExtra();
+      else this.#armNext();
     } catch (err) {
       console.warn(
         `[private-empty-vm] repeat for "${this.contextGraphId}" failed: ${err instanceof Error ? err.message : String(err)}`,
