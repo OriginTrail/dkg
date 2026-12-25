@@ -73,11 +73,14 @@ Each budget keeps the price cap it was paid with until its epoch ends, and a top
 
 ## When a top-up cannot be made
 
-A top-up can be refused, for example by the account's limits or because the buyer wallet lacks TRAC. Its outcome can also be unknown, for example when the chain's answer is lost. In either case the node raises an alert and sends no other automatic top-up that epoch until the budgets change. That holds even once the cause is fixed, for example when the wallet holds TRAC again, and across a restart:
+A top-up can be refused, for example by the account's limits or because the buyer wallet lacks TRAC. Its outcome can also be unknown, for example when the chain's answer is lost. In either case the node raises an alert and sends no other automatic top-up that epoch until the budgets change. That holds even once the cause is fixed, for example when the wallet holds TRAC again, and across a restart. A top-up that surely never left the node, for example because the buyer wallet has no gas, is different: the node raises an alert and tries again at its next run. While top-ups are stopped:
 
 - The service's calls go on until its budget is used up. After that they are refused with HTTP 402 `soft_ceiling` until a top-up or the next epoch's payment.
-- A top-up you send by hand, from the node UI or `POST /api/marketplace/subscriptions/{id}/top-up`, changes the budgets, and automatic top-ups go on from there. If a top-up whose outcome was unknown landed after all, the node sees it on chain and carries on by itself.
+- A top-up you send by hand, from the node UI or `POST /api/marketplace/subscriptions/{id}/top-up`, changes the budgets, and automatic top-ups go on from there. If a top-up whose outcome was unknown landed after all, the node sees it on chain and carries on by itself. When you call this route yourself, send an `idempotencyKey` with it, and the same one when you repeat the call: without it, a repeat pays again. `dkg marketplace top-up` sends none.
+- While the outcome of a top-up is unknown, look for it on the chain before you send another by hand: the first can still arrive, and then both are paid.
 - The plan shows the refusal under `topUps`, and no time for the next top-up while one is stopped.
+
+A service you add to a plan that is in force at once is also added to the epoch already paid. If the chain's answer to that payment is lost, the node raises an alert and does not pay again. The service's calls work as soon as the chain shows its budget. If you are sure that it never went through, add the service yourself with a top-up, or wait for the next epoch, which the plan pays in full.
 
 ## Setting the limit
 
