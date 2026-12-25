@@ -20,7 +20,10 @@ api() {
   local token
   token=$(awk '!/^[[:space:]]*(#|$)/ { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }' "$DEVNET_DIR/node${node}/auth.token")
   [ -n "$token" ] || { echo "Missing node${node} auth token" >&2; return 1; }
-  local -a args=(-fsS --max-time "${API_MAX_TIME:-240}" -X "$method" -H "Authorization: Bearer $token" -H 'Content-Type: application/json')
+  # A refusal fails the call; with API_KEEP_BODY it is printed as well.
+  local fail=--fail
+  [ -z "${API_KEEP_BODY:-}" ] || fail=--fail-with-body
+  local -a args=("$fail" -sS --max-time "${API_MAX_TIME:-240}" -X "$method" -H "Authorization: Bearer $token" -H 'Content-Type: application/json')
   [ -z "$body" ] || args+=(-d "$body")
   curl "${args[@]}" "http://127.0.0.1:$((API_PORT_BASE + node - 1))$path"
 }
@@ -112,22 +115,31 @@ printf 'graph=%s private=%s cohort=%s\n' "$PUBLIC_CG" "$PRIVATE_CG" "$COHORT_ID"
 # subjects before the measured soak starts.
 for CG_ID in "$PUBLIC_CG" "$PRIVATE_CG"; do
   for node in 5 6; do
-    preflight_body=$(python3 -c '
+    # A node that joined a private graph a moment ago may still lack what it
+    # needs to encrypt for the other members: its first share gets a few more
+    # tries, each as an asset of its own, and the last refusal is printed.
+    shared=false; preflight_response=""
+    for attempt in $(seq 1 12); do
+      preflight_body=$(python3 -c '
 import json,sys
-cg,sg,node,cohort=sys.argv[1:]
+cg,sg,node,cohort,attempt=sys.argv[1:]
 subject=f"urn:swm-soak-preflight:{cohort}:node{node}"
 print(json.dumps({"contextGraphId":cg,"subGraphName":sg,
-  "name":f"swm-soak-preflight-{cohort}-node{node}",
+  "name":f"swm-soak-preflight-{cohort}-node{node}-{attempt}",
   "quads":[{"subject":subject,"predicate":"urn:swm-soak:sentBy",
             "object":f"\"node{node}\"","graph":""}],
   "finalize":True,"alsoShareSwm":True}))
-' "$CG_ID" "$SUB_GRAPH_NAME" "$node" "$COHORT_ID")
-    preflight_response=$(api "$node" POST /api/knowledge-assets "$preflight_body")
-    printf '%s' "$preflight_response" | python3 -c '
+' "$CG_ID" "$SUB_GRAPH_NAME" "$node" "$COHORT_ID" "$attempt")
+      preflight_response=$(API_KEEP_BODY=1 api "$node" POST /api/knowledge-assets "$preflight_body" 2>&1) || true
+      if printf '%s' "$preflight_response" | python3 -c '
 import json,sys
 d=json.load(sys.stdin)
 sys.exit(0 if d.get("swmShared") or d.get("status")=="swm-shared" else 1)
-' || { echo "node${node} SWM preflight write failed: $preflight_response" >&2; exit 1; }
+' 2>/dev/null; then shared=true; break; fi
+      echo "node${node} share into $CG_ID not taken yet (try ${attempt}): ${preflight_response:0:300}" | tee -a "$RESULTS/setup.txt"
+      sleep 5
+    done
+    [ "$shared" = true ] || { echo "node${node} SWM preflight write failed: $preflight_response" >&2; exit 1; }
   done
   read_body=$(python3 -c 'import json,sys; print(json.dumps({"contextGraphId":sys.argv[1],"subGraphName":sys.argv[2],"view":"shared-working-memory","sparql":"SELECT DISTINCT ?s WHERE { ?s ?p ?o } LIMIT 100"}))' "$CG_ID" "$SUB_GRAPH_NAME")
   for node in 5 6; do
