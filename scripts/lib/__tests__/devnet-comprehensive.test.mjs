@@ -198,15 +198,26 @@ test('a node that is down after a suite is named with that suite, and only with 
 });
 
 test('the report lists the warnings of every suite, its parts\' logs included, and no counts', async t => {
-  const dir = setup(t, { first: `echo "WARN: 0"; echo "  [WARN] slow node"; echo "NOT RUN: a restart"; echo "a warning in words"
-echo "[part] WARN: 5 ciphertexts missing" > "$RESULTS_DIR/part.log"; echo "WARNINGS=3" >> "$RESULTS_DIR/part.log"` });
+  // As _devnet-full-sweep.sh and devnet-test-rfc38-all.sh do: a folder of their own unless they are given one.
+  const first = `echo "WARN: 0"; echo "  [WARN] slow node"; echo "NOT RUN: a restart"; echo "a warning in words"
+dir="\${RESULTS_DIR:-$PWD/.devnet/own-folder}"; mkdir -p "$dir"
+echo "[part] WARN: 5 ciphertexts missing" > "$dir/part.log"; echo "WARNINGS=3" >> "$dir/part.log"`;
+  const expected = ['parts/v10-rc-validation/part.log:[part] WARN: 5 ciphertexts missing', 'v10-rc-validation.log:  [WARN] slow node', 'v10-rc-validation.log:NOT RUN: a restart'];
+  const dir = setup(t, { first });
   assert.equal((await launch(dir, { SKIP_SOAK: '1' }).done).status, 0);
-  const [first, ...others] = matchingReports(dir).suites;
-  assert.deepEqual([...first.warnings].sort(), ['part.log:[part] WARN: 5 ciphertexts missing', 'v10-rc-validation.log:  [WARN] slow node', 'v10-rc-validation.log:NOT RUN: a restart']);
+  const [suite, ...others] = matchingReports(dir).suites;
+  assert.deepEqual([...suite.warnings].sort(), expected);
   assert.ok(others.every(s => s.warnings.length === 0));
   const markdown = readFileSync(join(dir, 'results/REPORT.md'), 'utf8');
   assert.match(markdown, /### v10-rc-validation: 3\n\n```\n/);
   assert.match(markdown, /\[WARN\] slow node/);
+
+  // A plain local run, where nobody sets RESULTS_DIR.
+  const plain = setup(t, { first });
+  assert.equal((await launch(plain, { RESULTS_DIR: undefined, ONLY_SUITES: 'v10-rc-validation' }).done).status, 0);
+  const latest = JSON.parse(readFileSync(join(plain, '.devnet/comprehensive-results/latest/REPORT.json'), 'utf8'));
+  assert.deepEqual([...latest.suites[0].warnings].sort(), expected);
+  assert.equal(existsSync(join(plain, '.devnet/own-folder')), false);
 });
 
 test('empty filtered run never succeeds', async t => {

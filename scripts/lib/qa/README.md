@@ -241,7 +241,8 @@ After every suite the runner asks each node for its status. One that stopped
 answering during the suite, and still doesn't after NODE_HEALTH_WAIT_SEC (60),
 is named with that suite, whose result becomes FAIL:NODE_DOWN if it had passed;
 later suites only get the note that they ran without it. REPORT.md counts and
-quotes each suite's WARN and NOT RUN lines, those of its parts' logs included
+quotes each suite's WARN and NOT RUN lines, those of its parts' logs in
+parts/<suite> included
 (all of them are in warnings/<suite>.txt). A soak shorter than its default makes
 the run a partial one. A suite that needs another one's result is NOT_RUN, with
 the reason, when that one did not pass.

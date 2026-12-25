@@ -102,7 +102,7 @@
         "DEVNET_DIR": "${DEVNET_DIR}",
         "API_PORT_BASE": "${API_PORT_BASE}",
         "SOAK_SWM_CYCLES": "${SOAK_SWM_CYCLES}",
-        "SWM_SOAK_RESULTS": "${RESULTS}/swm-soak-gate"
+        "SWM_SOAK_RESULTS": "${RESULTS}/parts/swm-soak-short"
       },
       "skip": "SKIP_SOAK",
       "minutes": 12,
