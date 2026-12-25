@@ -1,5 +1,6 @@
 import { formatResult, runPublishAsyncGetBenchmark, type BenchmarkClient } from '../src/benchmark/publish-get/index.js';
 import { baseConfig, MockBenchmarkClient, monotonicClock } from './helpers/publish-async-get-benchmark.js';
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { ConfirmedCatalogObligationErrorV1, parseConfirmedCatalogObligationRecoveryV1, type DKGAgent } from '@origintrail-official/dkg-agent';
 import { contextGraphAssertionUri, createOperationContext, type AssertionSeal } from '@origintrail-official/dkg-core';
@@ -149,4 +150,9 @@ it('retains JSON confirmation instead of a generic failure when historical recov
     catalogObligationPending: true, txHash, blockNumber: 71, confirmedTransaction: { batchId: '75' },
     retryAction: 'repair_confirmed_catalog_evidence' });
   expect(response).not.toHaveProperty('recovery'); expect(response).not.toHaveProperty('retryUrl');
+  // The answer that the MCP, OpenClaw and Hermes adapters' tests take for the daemon's.
+  const known = JSON.parse(readFileSync(new URL('../../../tests/fixtures/partial-outcomes.json', import.meta.url), 'utf-8'))
+    .publishCatalogPending.answer;
+  expect(Object.keys(response).sort()).toEqual(Object.keys(known).sort());
+  expect(response).toMatchObject({ code: known.code, error: known.error, status: known.status });
 });
