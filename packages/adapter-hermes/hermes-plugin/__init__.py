@@ -1737,6 +1737,9 @@ class DKGMemoryProvider(MemoryProvider):
                 ("verifiable-memory", 1.3),
             ):
                 if view == "working-memory" and not agent_address:
+                    # The node has not said whose drafts to read.
+                    not_searched.append(_memory_search_layer(cg, view))
+                    all_not_ready = False
                     continue
                 result = self._client.query(
                     sparql,
