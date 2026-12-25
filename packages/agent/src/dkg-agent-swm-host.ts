@@ -286,6 +286,7 @@ import {
 } from './vm-reconcile-service.js';
 import {
   isUnansweredVmReconcileReadAuthority,
+  resolveVmReconcileReadAuthority,
   VmReconcileReadAuthorityUnansweredError,
 } from './internal/vm-reconcile-read-authority.js';
 import {
@@ -302,7 +303,6 @@ import {
   askVmReconcileAgainAfterOvertakenPass,
   VmReconcileOvertakenError,
 } from './internal/vm-reconcile-overtaken-pass.js';
-import type { ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
 import { createCursorState, type CursorState } from './reconcile-cursor.js';
 import { resolveVmRecoveryExperimentPolicy } from './vm-recovery-experiment-policy.js';
 import { VmRecoveryTimingObserver } from './vm-recovery-timing-observer.js';
@@ -4679,24 +4679,24 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // Central defense for periodic, live-chain, and manual reconciliation.
     // Every dispatcher entry point converges here and must independently prove
     // read authority. Never let a persisted subscription authorize itself.
-    let authorityDecision: ContextGraphReadAuthorityDecision | undefined;
     const authorityRead = withRpcUsageSite(
       CG_AUTH_RPC_SITES.vmReconcile,
-      () => this.canReadContextGraph(localCgId, {
+      () => resolveVmReconcileReadAuthority(this.chain, (options) => this.canReadContextGraph(localCgId, {
         allowSubscriptionFallback: false,
-        onReadAuthorityDecision: (decision) => { authorityDecision = decision; },
-      }),
+        signal,
+        ...options,
+      }), signal),
     );
     // Cancellation releases the dispatcher worker, but an underlying store/RPC
     // read may ignore it. Keep that physical dependency in the shutdown drain.
     this.workLifetime.track(authorityRead);
-    const canRead = await raceVmReconcileAbort(authorityRead, signal).catch(() => false);
+    const authority = await raceVmReconcileAbort(authorityRead, signal).catch(() => undefined);
     if (!isCurrent()) throw new VmReconcileQueueClosedError();
-    if (!canRead) {
+    if (authority?.allowed !== true) {
       // Still a refusal for this pass. The class only records that the chain
       // never answered, so scheduling can ask again instead of treating the
       // graph as unreadable until the next sweep.
-      const decision = authorityDecision;
+      const decision = authority?.decision;
       if (isUnansweredVmReconcileReadAuthority(decision)) {
         throw new VmReconcileReadAuthorityUnansweredError(localCgId, decision);
       }

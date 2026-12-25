@@ -636,7 +636,8 @@ export class EVMChainAdapterBase {
    * path: it is the one control that can be thrown without a deploy when the
    * index is suspected of serving a roster the chain disagrees with. It can
    * only ever REMOVE the index from the answer — no gate is disabled by it, and
-   * every read it declines falls through to the live chain read.
+   * every read it declines falls through to the live chain read. It does not
+   * reach the agent's checks that ask the index themselves.
    */
   protected readonly contextGraphBoundedAuthorityReadsEnabled: boolean;
   protected readonly receiptFinality: EvmReceiptFinalityReader;
