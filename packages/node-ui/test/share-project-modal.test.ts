@@ -1,5 +1,19 @@
-import { describe, it, expect } from 'vitest';
-import { isMultiaddrRemotelyDialable } from '../src/ui/components/Modals/ShareProjectModal.js';
+// @vitest-environment happy-dom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { describe, it, expect, vi } from 'vitest';
+import { isMultiaddrRemotelyDialable, ShareProjectModal } from '../src/ui/components/Modals/ShareProjectModal.js';
+import { subscribeNodeEvents } from '../src/ui/hooks/useNodeEvents.js';
+
+const api = vi.hoisted(() => ({ approve: vi.fn(), reject: vi.fn() }));
+vi.mock('../src/ui/api.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/ui/api.js')>()),
+  listParticipants: async () => ({ allowedAgents: [] }),
+  fetchAgents: async () => ({ agents: [] }),
+  listJoinRequests: async () => ({ requests: [{ agentAddress: '0x1111111111111111111111111111111111111111', name: 'Joiner', status: 'pending' }] }),
+  approveJoinRequest: api.approve,
+  rejectJoinRequest: api.reject,
+}));
 
 // Pure unit test for the invite-ready gate. The full ShareProjectModal
 // renders against /api/status; here we only exercise the multiaddr
@@ -80,5 +94,42 @@ describe('isMultiaddrRemotelyDialable', () => {
         expect(isMultiaddrRemotelyDialable('/dns/internal-relay/tcp/9090/p2p/12D3Koo...')).toBe(false);
       });
     });
+  });
+});
+
+describe('ShareProjectModal: answering a join request', () => {
+  it.each([
+    ['Approve', 'join_approved', api.approve],
+    ['Reject', 'join_rejected', api.reject],
+  ] as const)('%s tells this tab once it went through, and not when it failed', async (name, type, call) => {
+    (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+    // Neither the node's status nor its event stream is there; both stay unanswered.
+    vi.stubGlobal('fetch', () => new Promise(() => {}));
+    vi.stubGlobal('EventSource', class { addEventListener() {} close() {} });
+    const heard: unknown[] = [];
+    const stop = subscribeNodeEvents(event => heard.push(event));
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(React.createElement(ShareProjectModal, {
+        open: true, onClose: () => {}, contextGraphId: 'cg', contextGraphName: 'Graph',
+      } as React.ComponentProps<typeof ShareProjectModal>));
+    });
+    const button = (label: string) => [...container.querySelectorAll('button')]
+      .find(candidate => (candidate.textContent ?? '').trim().startsWith(label))!;
+    await act(async () => { button('Join requests').click(); });
+
+    call.mockRejectedValueOnce(new Error('unreachable'));
+    await act(async () => { button(name).click(); });
+    expect(heard).toEqual([]);
+    call.mockResolvedValueOnce({ ok: true });
+    await act(async () => { button(name).click(); });
+    expect(heard).toEqual([type, 'notification'].map(event => ({ type: event, data: { contextGraphId: 'cg' }, from: 'share-dialog' })));
+
+    stop();
+    await act(async () => { root.unmount(); });
+    container.remove();
+    vi.unstubAllGlobals();
   });
 });

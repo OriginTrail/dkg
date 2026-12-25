@@ -9,9 +9,8 @@
 //      params and persists `params.author.address` on its internal
 //      collection record (mirroring what `KnowledgeCollectionStorage`
 //      now does on-chain in the `MerkleRoot.author` field).
-//   3. A minimal `DKGAgent` shim delegates `getKnowledgeCollectionAuthor`
-//      to `chain.getLatestMerkleRootAuthor` — same one-line passthrough
-//      the real `DKGAgent` exposes.
+//   3. The real `DKGAgent.getKnowledgeCollectionAuthor` reads it back from
+//      that chain. No node is started: the method needs only the adapter.
 //   4. The actual `handleAssertionRoutes` route handler is invoked
 //      with a stub `RequestContext`, and we assert the wire-format
 //      response matches the route contract: `{ kaId, author, attested }`.
@@ -19,7 +18,7 @@
 // The route's three error modes are also covered:
 //
 //   - 503 when the chain adapter does not implement the view (e.g. a
-//     pre-V10.1 adapter copy or `NoChainAdapter`).
+//     pre-V10.1 adapter copy).
 //   - 404 when the kaId is unknown to the chain.
 //   - `attested: false` when the chain returned `address(0)` (legacy
 //     write paths that pre-date author attestation, including the
@@ -32,6 +31,7 @@ import {
   MockChainAdapter,
   type V10PublishParams,
 } from '@origintrail-official/dkg-chain';
+import { DKGAgent } from '@origintrail-official/dkg-agent';
 import { buildAuthorAttestationTypedData } from '@origintrail-official/dkg-core';
 import { handleKcChainMetadataRoutes } from '../src/daemon/routes/kc-chain-metadata.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
@@ -60,25 +60,11 @@ function createResponse() {
   return response;
 }
 
-interface AgentShimOpts {
-  /** When true, the shim implements `getKnowledgeCollectionAuthor` by
-   *  delegating to the chain adapter. When false, the route should map
-   *  to 503 (chain adapter doesn't expose the view). */
-  withChain: boolean;
-  chain?: MockChainAdapter;
-}
-
-function createAgentShim(opts: AgentShimOpts) {
-  if (!opts.withChain) {
-    return {
-      getKnowledgeCollectionAuthor: async () => null,
-    } as unknown as RequestContext['agent'];
-  }
-  const chain = opts.chain!;
+/** The author lookup of the real agent, on the given chain adapter. */
+function agentOn(chain: object): RequestContext['agent'] {
   return {
-    getKnowledgeCollectionAuthor: async (kaId: bigint) => {
-      return chain.getLatestMerkleRootAuthor(kaId);
-    },
+    getKnowledgeCollectionAuthor: (kaId: bigint) =>
+      DKGAgent.prototype.getKnowledgeCollectionAuthor.call({ chain } as unknown as DKGAgent, kaId),
   } as unknown as RequestContext['agent'];
 }
 
@@ -207,7 +193,7 @@ describe('GET /api/kc/:id/author E2E round-trip', () => {
 
     const ctx = createContext({
       kcIdPath: kaId.toString(),
-      agent: createAgentShim({ withChain: true, chain }),
+      agent: agentOn(chain),
     });
     await handleKcChainMetadataRoutes(ctx);
 
@@ -235,7 +221,7 @@ describe('GET /api/kc/:id/author E2E round-trip', () => {
 
     const ctx = createContext({
       kcIdPath: kaId.toString(),
-      agent: createAgentShim({ withChain: true, chain }),
+      agent: agentOn(chain),
     });
     await handleKcChainMetadataRoutes(ctx);
 
@@ -251,7 +237,7 @@ describe('GET /api/kc/:id/author E2E round-trip', () => {
     const chain = new MockChainAdapter();
     const ctx = createContext({
       kcIdPath: '999999',
-      agent: createAgentShim({ withChain: true, chain }),
+      agent: agentOn(chain),
     });
     await handleKcChainMetadataRoutes(ctx);
     expect(ctx.res.statusCode).toBe(404);
@@ -263,7 +249,7 @@ describe('GET /api/kc/:id/author E2E round-trip', () => {
   it('returns 503 when chain adapter does not implement getLatestMerkleRootAuthor', async () => {
     const ctx = createContext({
       kcIdPath: '1',
-      agent: createAgentShim({ withChain: false }),
+      agent: agentOn({ chainType: 'evm' }),
     });
     await handleKcChainMetadataRoutes(ctx);
     expect(ctx.res.statusCode).toBe(503);
@@ -276,7 +262,7 @@ describe('GET /api/kc/:id/author E2E round-trip', () => {
     const chain = new MockChainAdapter();
     const ctx = createContext({
       kcIdPath: 'not-a-number',
-      agent: createAgentShim({ withChain: true, chain }),
+      agent: agentOn(chain),
     });
     await handleKcChainMetadataRoutes(ctx);
     expect(ctx.res.statusCode).toBe(400);

@@ -155,6 +155,7 @@
     "./dist/rfc64/finalized-policy-verifier-v1.js": null,
     "./dist/rfc64/finalized-vm-agent-precommit-v1.js": null,
     "./dist/rfc64/finalized-vm-composer-v1.js": null,
+    "./dist/rfc64/finalized-vm-held-copy-memory-v1.js": null,
     "./dist/rfc64/finalized-vm-runtime-v1.js": null,
     "./dist/rfc64/finalized-vm-store-materializer-v1.js": null,
     "./dist/rfc64/ka-bundle-store-v1-internal.js": null,

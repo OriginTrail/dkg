@@ -13,6 +13,7 @@ import {
 import {
   KnowledgeAssetWorkspaceHeadCorruptError,
   computeFlatKCRootV10,
+  newerCatalogShareVersion,
   resolvePublishedKnowledgeAssetWorkspaceHead,
   swmKaWriteLockKey,
   withKeyedLocks,
@@ -148,6 +149,12 @@ export function createRetireConfirmedGraphScopedSwmTwinIfOrphaned(params: {
       // Any current mutable head owns the stable per-KA SWM graph. Preserve it
       // regardless of version; the verified VM copy remains independently safe.
       if (currentHead !== undefined) return;
+      // A share the signed catalog brought has no head. A newer one is live too.
+      const newerShare = await newerCatalogShareVersion(params.store, {
+        contextGraphId: candidate.contextGraphId, subGraphName: candidate.subGraphName,
+        scope: createGraphKnowledgeAssetScope(candidate.ual, candidate.assertionVersion),
+      }, candidate.assertionVersion);
+      if (newerShare !== undefined) return;
       await params.retire(candidate, ctx);
     });
   };
