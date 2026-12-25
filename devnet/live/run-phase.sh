@@ -76,6 +76,8 @@ case $PHASE in
   starts) start_devnet; live starts-live 4800 --tree "$ROOT" --expect fixed;;
   restarts) start_devnet; restarts;;
   hub) start_devnet; run hub-rotation-probe 1500 bash ./scripts/devnet-probe-hub-rotation.sh;;
+  # Who writes first into somebody else's new public graph, and how long until that write is taken?
+  first-write) start_devnet; live first-write-live 1320 --tree "$ROOT"; mkdir -p "$OUT/nodes/node7"; [ -f "$ROOT/out/node7-daemon.log" ] && mask < "$ROOT/out/node7-daemon.log" > "$OUT/nodes/node7/daemon.log";;
   # The same check on a network with a dozen graphs, after many Hub events, with every answer that isn't a 200 written down.
   hub-load|hub-load-2) start_devnet; live hub-live 1800 --tree "$ROOT"; run hub-rotation-probe 1500 bash ./scripts/devnet-probe-hub-rotation.sh;;
   ports)
