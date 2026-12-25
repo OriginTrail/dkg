@@ -194,6 +194,8 @@ export interface LiftJobRetryMetadata {
    * terminal for the automatic lane: nothing further is scheduled and the sweep skips it.
    * A reaccept after `insufficient_funds` leaves `retryCount` as it is until another publication is
    * paid for (#3639): a job waits out a shortage of any length, but one that is too expensive ends.
+   * When the node's primary wallet could not pay for registering the graph, only what that wallet
+   * pays for counts, and nothing does while only the TRAC for the registration deposit is missing.
    */
   readonly maxRetries: number;
   readonly lastRetryReason?: string;
