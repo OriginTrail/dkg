@@ -289,8 +289,22 @@ describe('RFC-64 metadata bootstrap of a plain-named graph this node asked to jo
     return address;
   }
 
-  /** What the join route calls first. */
+  /** What the join route calls first. It sends nothing yet. */
   const signRequest = (node: Node, id = NAME) => node.signJoinRequest(id, localAgentAddress(node));
+
+  /** The whole join request; `send` stands for the way to the curator's peer and its answer. */
+  async function askToJoin(node: Node, send: () => Promise<unknown>, id = NAME): Promise<unknown> {
+    node.peerResolver = { connect: async () => { throw new Error('no route'); } };
+    node.messenger = { sendReliable: send };
+    return node.forwardJoinRequest(id, await signRequest(node, id), undefined, CURATOR_PEER_ID);
+  }
+  const answer = (body: unknown) => async () => ({
+    delivered: true, response: new TextEncoder().encode(JSON.stringify(body)),
+  });
+  const accepted = answer({ ok: true });
+  const queued = async () => ({ delivered: false, error: 'queued' });
+  const refused = answer({ ok: false, error: 'unknown CG' });
+  const unsendable = async () => { throw new Error('outbox closed'); };
 
   /** The request as the node records it when it sends it to the curator. */
   const requestSent = (node: Node) =>
@@ -312,8 +326,8 @@ describe('RFC-64 metadata bootstrap of a plain-named graph this node asked to jo
   }
 
   it.each([
-    ['a signed request', (node: Node) => signRequest(node)],
-    ['a request sent to the curator', requestSent],
+    ['a request the curator received', (node: Node) => askToJoin(node, accepted)],
+    ['a request that waits to be sent', (node: Node) => askToJoin(node, queued)],
     ['an approval', approved],
     ['a request still open after a restart', async (node: Node) => { await requestSent(node); restarted(node); }],
   ])('leaves the definition to the curator after %s', async (_label, before) => {
@@ -329,14 +343,15 @@ describe('RFC-64 metadata bootstrap of a plain-named graph this node asked to jo
 
   it.each([
     ['approval', approved],
-    ['request', (node: Node) => signRequest(node)],
+    ['request', (node: Node) => askToJoin(node, accepted)],
   ])('leaves it to the curator when the %s arrives while the chain is read', async (_label, arrive) => {
     const subject = await subscriber();
     const readChain = subject.node.resolveFinalizedOnChainAccessPolicyState.bind(subject.node);
-    let answered = 0;
+    // The subscription's own checks read the chain too: whoever is first, all wait for it.
+    let arrival: Promise<unknown> | undefined;
     vi.spyOn(subject.node, 'resolveActivePublicContextGraphChainProof').mockImplementation(async (id) => {
       expect(await readChain(id)).toBe(0);
-      if (answered++ === 0) await arrive(subject.node);
+      await (arrival ??= arrive(subject.node));
       return { state: 'public' };
     });
 
@@ -390,8 +405,8 @@ describe('RFC-64 metadata bootstrap of a plain-named graph this node asked to jo
   it('installs it from the chain again once the curator has rejected the request', async () => {
     const subject = await subscriber({
       before: async (node) => {
-        await signRequest(node);
         await requestSent(node);
+        node.localApprovedAgentByCG.set(NAME, localAgentAddress(node).toLowerCase());
         await expect(node.finalizeRequesterJoinRejection({
           contextGraphId: NAME,
           agentAddress: localAgentAddress(node),
@@ -406,9 +421,56 @@ describe('RFC-64 metadata bootstrap of a plain-named graph this node asked to jo
   });
 
   it('installs it from the chain when only another graph was asked for', async () => {
-    const subject = await subscriber({ before: (node) => signRequest(node, 'another-graph') });
+    const subject = await subscriber({ before: (node) => askToJoin(node, accepted, 'another-graph') });
 
     await expect(subject.subscribeProved()).resolves.toBe('chain-attested');
+  });
+
+  it.each([
+    ['refused at once', refused, { delivered: 0, refusal: 'unknown CG' }],
+    ['not sent at all', unsendable, { delivered: 0 }],
+  ])('installs it from the chain when the request was %s', async (_label, send, result) => {
+    const subject = await subscriber({
+      before: async (node) => { await expect(askToJoin(node, send)).resolves.toMatchObject(result); },
+    });
+
+    await expect(subject.subscribeProved()).resolves.toBe('chain-attested');
+  });
+
+  it('installs it from the chain when a request was only signed', async () => {
+    const subject = await subscriber({ before: (node) => signRequest(node) });
+
+    await expect(subject.subscribeProved()).resolves.toBe('chain-attested');
+  });
+
+  it('keeps an earlier approval when a later request of another agent is refused', async () => {
+    const subject = await subscriber({ before: approved });
+    const { node } = subject;
+    const first = localAgentAddress(node);
+    const second = (await node.registerAgent('second-member')).agentAddress;
+    node.messenger = { sendReliable: refused };
+    node.peerResolver = { connect: async () => { throw new Error('no route'); } };
+
+    await node.forwardJoinRequest(NAME, await node.signJoinRequest(NAME, second), undefined, CURATOR_PEER_ID);
+
+    expect(node.localApprovedAgentByCG.get(NAME)).toBe(first.toLowerCase());
+  });
+
+  it('keeps the entry of an approval that arrives before the request ends in an error', async () => {
+    const subject = await subscriber();
+    const { node } = subject;
+    const member = localAgentAddress(node);
+    await askToJoin(node, async () => {
+      // The curator approves while its answer is still on the way, and the answer gets lost.
+      const { requestGeneration } = await node.readRequesterJoinRequestState(NAME, member);
+      expect(node.localApprovedAgentByCG.get(NAME)).toBe(member.toLowerCase());
+      await expect(node.applyRequesterJoinDecision(NAME, member, requestGeneration, 'approved', CURATOR_PEER_ID))
+        .resolves.toBe(true);
+      throw new Error('connection reset');
+    });
+
+    expect(node.localApprovedAgentByCG.get(NAME)).toBe(member.toLowerCase());
+    await expect(subject.subscribeProved()).resolves.toBe('no-accepted-public-policy');
   });
 
   it.each([
