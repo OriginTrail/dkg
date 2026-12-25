@@ -511,14 +511,15 @@ describe('full-graph durable data round boundary', () => {
         return new TextEncoder().encode(await responder.invokeBytes(bytes, peer.toString()));
       });
       const holds = new SyncPeerGraphHolds();
-      const result = await fetchSyncPages(dataFetchParams(syntheticResponder(syntheticManifest(1, 12)), {
+      const params = dataFetchParams(syntheticResponder(syntheticManifest(1, 12)), {
         remotePeerId: server.peerId, protocolSync: TEST_SYNC_PROTOCOL, sinceBatchId: '5', syncPageSize: 5,
-        forceFreshSession: true, syncPageRetryAttempts: 3,
+        syncPageRetryAttempts: 3,
         pageHold: trackSyncWalk(holds, server.peerId, CG_ID, { phase: 'data', includeSharedMemory: false, sinceBatchId: '5' }).page,
         buildSyncRequest: api.buildSyncRequest.bind(agent),
         parseAndFilter: async (...args) => parseAndFilterNQuads(...args),
         send: (peer, protocol, data) => router.send(peer, protocol, data, { payloadReuse: 'single-use' }),
-      }));
+      });
+      const result = await fetchSyncPages({ ...params, forceFreshSession: true });
       expect(result).toMatchObject({ completed: false, nextOffset: 5 });
       expect(parsed.map(p => p.offset)).toEqual([0, 5]);
       expect(parsed[0]?.syncSessionId).toBeTruthy();
@@ -528,6 +529,15 @@ describe('full-graph durable data round boundary', () => {
       expect(holds.current({ peerId: server.peerId, contextGraphId: CG_ID, phase: 'data', selection: 'batch', stage: 'continuation' }))
         .toMatchObject({ reason: 'store-deadline', heldUntil: Date.now() + 60_000 });
       expect(holds.current({ peerId: server.peerId, contextGraphId: CG_ID, phase: 'data', selection: 'batch', stage: 'start' })).toBeUndefined();
+
+      // The caller stored the five rows. After the pause the same responder goes on with the same session.
+      const key = getSyncCheckpointKey(server.peerId, CG_ID, false, 'data', undefined, '5');
+      params.checkpointStore.set(key, 5, Date.now(), 5);
+      vi.setSystemTime(Date.now() + 60_000);
+      const resumed = await fetchSyncPages({ ...params, deadline: Date.now() + 60_000 });
+      expect(parsed[2]).toMatchObject({ offset: 5, syncSessionId: parsed[0]!.syncSessionId });
+      expect(resumed.completed).toBe(true);
+      expect(new Set([...result.quads, ...resumed.quads].map(quad => quad.subject)).size).toBe(12);
     } finally {
       vi.useRealTimers();
       await Promise.allSettled([client.stop(), server.stop(), store.close()]);
@@ -641,9 +651,11 @@ describe('full-graph durable data round boundary', () => {
     let sent = 0;
     const ready = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
+    const built: number[] = [];
     const walk = fetchSyncPages(dataFetchParams(responder, {
       remotePeerId, pageHold, syncPageSize: 5, syncPageRetryAttempts: 3,
       buildSyncRequest: async (cg, offset, limit) => {
+        built.push(offset);
         if (sent === 2) { ready.resolve(); await resume.promise; }
         return responder.buildSyncRequest(cg, offset, limit);
       },
@@ -658,6 +670,45 @@ describe('full-graph durable data round boundary', () => {
     const result = await walk;
     expect(result).toMatchObject({ completed: false, timedOut: false, heldContinuation: true, nextOffset: 5 });
     expect(sent).toBe(2);
+    // No further request is built, which can read the store and sign.
+    expect(built).toEqual([0, 5, 5]);
+  });
+
+  it('sends nothing before the checkpoint of the resume plan is stored', async () => {
+    const responder = syntheticResponder(syntheticManifest(6, 5));
+    const remotePeerId = `${PEER}-checkpoint-busy`;
+    const checkpointStore = new MemorySyncCheckpointStore();
+    const key = getSyncCheckpointKey(remotePeerId, CG_ID, false, 'data');
+    checkpointStore.setManifestBoundOffset(key, 5, `sha256:${'ef'.repeat(32)}`, Date.now(), PREFIX);
+    const rebind = vi.spyOn(checkpointStore, 'setManifestBoundOffset')
+      .mockImplementationOnce(() => { throw new Error('SQLITE_BUSY: database is locked'); });
+    const boundAtSend: Array<string | undefined> = [];
+    const result = await fetchSyncPages(dataFetchParams(responder, {
+      remotePeerId, checkpointStore, manifestDigest: DIGEST, manifestPrefixDigestAtOffset: () => PREFIX,
+      syncPageRetryAttempts: 2,
+      send: async (...args) => {
+        boundAtSend.push(checkpointStore.get(key)?.manifestDigest);
+        return responder.send(args[0], args[1], args[2]);
+      },
+    }));
+    expect(rebind).toHaveBeenCalledTimes(2);
+    expect(boundAtSend.length).toBeGreaterThan(0);
+    expect(new Set(boundAtSend)).toEqual(new Set([DIGEST]));
+    expect(result).toMatchObject({ completed: true, resumedFromOffset: 5 });
+  });
+
+  it('does not prime a new session while the rows after its boundary are held', async () => {
+    const responder = syntheticResponder(syntheticManifest(6, 5));
+    const remotePeerId = `${PEER}-prime-held`;
+    const checkpointStore = new MemorySyncCheckpointStore();
+    checkpointStore.setManifestBoundOffset(getSyncCheckpointKey(remotePeerId, CG_ID, false, 'data'), 15, DIGEST, Date.now(), PREFIX);
+    const holds = new SyncPeerGraphHolds();
+    holds.refused({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'full', stage: 'continuation' }, { reason: 'store-deadline' });
+    await expect(fetchSyncPages(dataFetchParams(responder, {
+      remotePeerId, checkpointStore, manifestDigest: DIGEST, manifestPrefixDigestAtOffset: () => PREFIX,
+      pageHold: trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false }).page,
+    }))).rejects.toBeInstanceOf(SyncPeerGraphHeldError);
+    expect(responder.requests).toEqual([]);
   });
 
   it.each(['refusal', 'transport'])('accounts for a first-page %s across graphs', async mode => {
