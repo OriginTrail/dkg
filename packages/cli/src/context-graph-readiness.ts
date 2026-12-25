@@ -439,7 +439,7 @@ type CatchupTerminalStatus = Pick<
 
 /** Select one terminal job outcome after readiness derivation has completed. */
 function selectCatchupTerminalStatus(input: {
-  result: CatchupJobResult;
+  result: CatchupJobResult; includeSharedMemory: boolean;
   isPrivate: boolean;
   registration?: 'unregistered';
   peerDenied: boolean;
@@ -455,6 +455,16 @@ function selectCatchupTerminalStatus(input: {
     };
   }
 
+  const durableDisabled = input.registration !== 'unregistered' && result.planesNotAttempted?.durable === 'disabled'
+    && (!readiness || readiness.planeReadiness.missingRequestedDurable);
+  const sharedDisabled = input.includeSharedMemory && result.planesNotAttempted?.sharedMemory === 'disabled'
+    && (!readiness || readiness.planeReadiness.missingRequestedSharedMemory);
+  if (sharedDisabled || durableDisabled) {
+    return {
+      jobStatus: 'failed',
+      error: 'Durable sync is disabled on this node for a requested data plane. Enable DKG_DURABLE_SYNC_ENABLED and retry.',
+    };
+  }
   if (readiness) {
     const { missingRequestedDurable, missingRequestedSharedMemory } = readiness.planeReadiness;
     let jobStatus: CatchupTerminalStatus['jobStatus'] = 'done';
@@ -490,7 +500,11 @@ function selectCatchupTerminalStatus(input: {
   if (result.peersTried > 0 && (result.peersResponded ?? result.peersSucceeded) === 0) {
     return {
       jobStatus: 'unreachable',
-      error: "No peer could deliver this project's data — the curator may be offline, or no node currently holds the data. You can still send a signed join request; they will receive it next time they come online.",
+      error: input.isPrivate
+        ? "No peer could deliver this project's data — the curator may be offline, or no node currently holds the data. You can still send a signed join request; they will receive it next time they come online."
+        : !input.includeSharedMemory && result.planesNotAttempted?.durable === 'catalog-owned'
+          ? 'The RFC-64 catalog owns durable sync for this graph. Check catalog recovery and wait for verified data.'
+          : 'No peer delivered this context graph’s data. Retry when a peer that hosts the graph is online.',
     };
   }
   if (result.peersTried > 0) {
@@ -590,7 +604,7 @@ function classifyCatchupReadiness(
   }
 
   const terminal = selectCatchupTerminalStatus({
-    result,
+    result, includeSharedMemory: input.includeSharedMemory,
     isPrivate,
     registration,
     peerDenied,

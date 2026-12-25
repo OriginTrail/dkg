@@ -1185,14 +1185,17 @@ export interface CatchupSyncDiagnostics {
   sharedMemory: SwmCatchupDiagnostics;
 }
 
-export interface DurableSyncResult extends DurableSyncDiagnostics {
+export interface DurableSyncCounters extends DurableSyncDiagnostics {
   insertedTriples: number;
   deniedPhases: number;
-  /**
-   * True only when every requested Context Graph reached a verified terminal state.
-   * Committed-prefix counters remain observable even when the whole run is incomplete.
-   */
+}
+
+export interface DurableSyncResult extends DurableSyncCounters {
+  /** Local eligibility lookup failed after progress. No peer fault. */
+  eligibilityFailed?: true;
   complete: boolean;
+  /** A local refusal has zero counters and carries no evidence of a peer response. */
+  notAttempted?: true | 'durable-disabled' | 'catalog-authoritative';
 }
 
 // ── DKGAgent configuration ──────────────────────────────────────────

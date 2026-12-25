@@ -7,7 +7,7 @@ import type { DurableSyncResult } from '../dkg-agent-types.js';
 import {
   createDurableSyncAccumulator,
   createFailedPeerDurableSyncResult,
-  createIncompleteDurableSyncResult,
+  createIncompleteDurableSyncResult, skippedDurableSync,
   recordDurableSyncDiagnostics,
 } from './durable-progress.js';
 import {
@@ -39,6 +39,8 @@ export type DurableRecoveryExecutionOutcome = DurableRecoveryContinuationOutcome
 
 export interface DurableRecoveryExecution {
   readonly outcome: DurableRecoveryExecutionOutcome;
+  /** A failed policy lookup stopped the owner. No peer is responsible for that failure. */
+  readonly eligibilityFailed?: true;
   readonly result: DurableSyncResult;
   readonly peerResults: readonly DurableRecoveryPeerExecution[];
   readonly slices: number;
@@ -80,6 +82,7 @@ export interface DurableRecoveryRunnerDependencies {
     privateOnly: boolean,
   ): string[];
   isSyncCapable(peerId: string): Promise<boolean>;
+  graphRoundRefusal?(): Promise<DurableSyncResult['notAttempted']>;
   executeSlice(
     peerId: string,
     recovery: GraphOwnedRecoveryInput,
@@ -141,6 +144,18 @@ type MutablePeerExecution = {
   progressTotals: ProgressTotals;
 };
 
+type LocalStop = { stop: 'local'; refusal: NonNullable<DurableSyncResult['notAttempted']>; eligibilityFailed?: true };
+type Stop = LocalStop | { stop: 'incompatible' | 'no-progress' };
+async function graphStop(contextGraphId: string, deps: DurableRecoveryRunnerDependencies): Promise<LocalStop | undefined> {
+  try {
+    const refusal = await deps.graphRoundRefusal?.();
+    if (refusal || !deps.isRunning()) return { stop: 'local', refusal: refusal ?? true };
+  } catch (error) {
+    deps.logWarn(`Durable recovery eligibility for "${contextGraphId}" failed: ${error instanceof Error ? error.message : String(error)}`);
+    return { stop: 'local', refusal: true, eligibilityFailed: true };
+  }
+}
+
 /**
  * The answer for a graph that waits for a sync slot: no slice ran. A caller that
  * reads results per peer finds the deferral on the first peer it offered.
@@ -189,9 +204,19 @@ export class DurableRecoveryRunner {
       admissible: () => dependencies.admissionAvailable?.() ?? true,
     };
     if (this.turns.isDeferred(contextGraphId)) {
-      // The graph waits for a sync slot and the runner retries it: answer at once, without a round.
-      this.turns.setRetry(contextGraphId, retry);
-      return Promise.resolve(deferredExecution(input.options));
+      // Waiting for capacity is not a lease on the graph. Leave the
+      // queued owner intact if today's caller no longer needs the lane.
+      return graphStop(contextGraphId, dependencies).then(stop => {
+        if (stop) return {
+          outcome: 'no-progress' as const, result: skippedDurableSync(stop.refusal),
+          ...(stop.eligibilityFailed ? { eligibilityFailed: true as const } : {}),
+          peerResults: [], slices: 0, safeOffset: 0,
+        };
+        // The retry may have acquired the slot during the eligibility read.
+        if (!this.turns.isDeferred(contextGraphId)) return this.run(input);
+        this.turns.setRetry(contextGraphId, retry);
+        return deferredExecution(input.options);
+      });
     }
     return this.coordinator.join({
       contextGraphId,
@@ -261,8 +286,11 @@ export class DurableRecoveryRunner {
     };
 
     const finish = (
-      outcome: DurableRecoveryExecutionOutcome,
+      exit: DurableRecoveryExecutionOutcome | LocalStop,
     ): DurableRecoveryExecution => {
+      const local = typeof exit === 'string' ? undefined : exit;
+      const outcome = typeof exit === 'string' ? exit : 'no-progress';
+      const interrupted = local?.eligibilityFailed ? { eligibilityFailed: true as const } : {};
       owner.settle();
       for (const continuation of metaContinuations.values()) {
         if (continuation.state) {
@@ -288,10 +316,13 @@ export class DurableRecoveryRunner {
       if (outcome === 'deferred') diagnostics = deferred(diagnostics);
       return {
         outcome,
-        result: { ...diagnostics, complete: outcome === 'terminal' },
+        // An ineligible continuation cannot erase evidence from slices that ran.
+        ...interrupted,
+        result: local && !slices ? skippedDurableSync(local.refusal)
+          : { ...diagnostics, ...interrupted, complete: outcome === 'terminal' },
         peerResults: peers.map(({ peerId, diagnostics }) => ({ peerId,
           result: { ...(outcome === 'deferred' && peerId === lastPeerId ? deferred(diagnostics) : diagnostics),
-            complete: outcome === 'terminal' && peerId === lastPeerId } })),
+            ...interrupted, complete: outcome === 'terminal' && peerId === lastPeerId } })),
         slices,
         ...(lastPeerId ? { peerId: lastPeerId } : {}),
         ...(owner.manifestDigest ? { manifestDigest: owner.manifestDigest } : {}),
@@ -510,26 +541,29 @@ export class DurableRecoveryRunner {
       }
     };
 
+    // Discovery may await connections and admission. Check before those effects,
+    // then revalidate immediately before dispatch. Exact actions keep their own policy.
+    const selectAction = async (): Promise<DurableRecoveryAction | Stop> => {
+      const exact = fetchPolicy.nextExact();
+      if (exact) return exact;
+      const beforeDiscovery = await graphStop(contextGraphId, deps);
+      if (beforeDiscovery) return beforeDiscovery;
+      const ranked = await discoverRankedCandidates();
+      const candidate = ranked.find(({ peerId }) => !attemptedWithoutProgress.has(peerId));
+      if (!candidate) return { stop: ranked.length && ranked.every(({ peerId }) => incompatiblePeers.has(peerId))
+        ? 'incompatible' : 'no-progress' };
+      return await graphStop(contextGraphId, deps) ?? { kind: 'graph-round', peerId: candidate.peerId };
+    };
+
     for (;;) {
-      if (!deps.isRunning()) return finish('no-progress');
-
-      // Exact batches are actions of this same owner loop; their order is retained
-      // across admission releases without a nested execution/bookkeeping loop.
-      let action: DurableRecoveryAction | undefined = fetchPolicy.nextExact();
-      if (!action) {
-        const rankedCandidates = await discoverRankedCandidates();
-        const candidate = rankedCandidates.find(({ peerId }) => !attemptedWithoutProgress.has(peerId));
-        if (!candidate) {
-          return finish(rankedCandidates.length > 0
-            && rankedCandidates.every(({ peerId }) => incompatiblePeers.has(peerId)) ? 'incompatible' : 'no-progress');
-        }
-        action = { kind: 'graph-round', peerId: candidate.peerId };
-      }
-
-      slices += 1;
-      lastPeerId = action.peerId;
+      if (!deps.isRunning()) return finish({ stop: 'local', refusal: true });
+      const action = await selectAction();
+      if ('stop' in action) return finish(action.stop === 'local' ? action : action.stop);
+      if (!deps.isRunning()) return finish({ stop: 'local', refusal: true });
       this.turns.sliceStarting(contextGraphId);
       const outcome = await (action.kind === 'exact-batch' ? executeExactAction(action) : executeGraphAction(action));
+      slices += 1;
+      lastPeerId = action.peerId;
       if (outcome.next === 'deferred') {
         // The round ends here: the next peer would meet the same busy slot. The graph waits its turn.
         this.turns.refused(contextGraphId, retry);

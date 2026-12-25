@@ -1,4 +1,4 @@
-import type { DurableSyncResult } from '../dkg-agent-types.js';
+import type { DurableSyncCounters, DurableSyncResult } from '../dkg-agent-types.js';
 
 /**
  * The common progress counters emitted by durable and shared-memory sync.
@@ -224,7 +224,7 @@ const DURABLE_SYNC_COUNTER_REDUCERS = {
   backoffWorthyFailures: 'sum',
   deferredBackpressure: 'sum',
 } as const satisfies Readonly<Record<
-  Exclude<keyof DurableSyncResult, 'complete'>,
+  keyof DurableSyncCounters,
   DurableSyncCounterReducer
 >>;
 
@@ -244,9 +244,8 @@ export class DurableSyncAccumulator {
 
   constructor(result?: DurableSyncResult) {
     if (result) {
-      const { complete, ...diagnostics } = normalizeDurableSyncResult(result);
-      this.diagnostics = diagnostics;
-      this.allTerminalBoundariesReached = complete;
+      this.diagnostics = normalizeDurableSyncDiagnostics(result);
+      this.allTerminalBoundariesReached = result.complete === true;
       this.observedTerminalBoundaries = 1;
       return;
     }
@@ -339,6 +338,17 @@ export function durableSyncAccumulatorFromResult(
   return new DurableSyncAccumulator(result);
 }
 
+/**
+ * Counter evidence from locally deferred attempts has no terminal boundary.
+ * Only the admission loop's final reply determines whether to wait again.
+ */
+export function deferredDurableProgress(previous: DurableSyncResult | null, attempt: DurableSyncResult) {
+  const fold = createDurableSyncAccumulator();
+  if (previous) fold.recordDiagnostics(previous);
+  fold.recordDiagnostics(attempt);
+  return { ...fold.diagnosticsSnapshot(), complete: false as const };
+}
+
 function mergeDurableSyncDiagnostics(
   a: InitializedDurableSyncDiagnostics,
   b: InitializedDurableSyncDiagnostics,
@@ -417,12 +427,8 @@ export function finalizeDurableSyncCompletion(
   return accumulator.finalize();
 }
 
-export type InitializedDurableSyncResult = DurableSyncResult & Required<Pick<
-  DurableSyncResult,
-  'backoffWorthyFailures' | 'deferredBackpressure' | 'verifiedHeldAssets'
->>;
-
-export type InitializedDurableSyncDiagnostics = Omit<InitializedDurableSyncResult, 'complete'>;
+export type InitializedDurableSyncDiagnostics = Required<DurableSyncCounters>;
+export type InitializedDurableSyncResult = DurableSyncResult & InitializedDurableSyncDiagnostics;
 
 function createDurableSyncDiagnosticsBase(): InitializedDurableSyncDiagnostics {
   return Object.fromEntries(
@@ -450,18 +456,37 @@ function normalizeDurableSyncDiagnostics(
 export function normalizeDurableSyncResult(
   result: DurableSyncResult,
 ): InitializedDurableSyncResult {
+  if (result.notAttempted) return skippedDurableSync(result.notAttempted);
   return {
     ...normalizeDurableSyncDiagnostics(result),
     complete: result.complete === true,
   };
 }
 
+export function skippedDurableSync<R extends NonNullable<DurableSyncResult['notAttempted']>>(reason: R) {
+  const counters = createDurableSyncDiagnosticsBase() as { [K in keyof InitializedDurableSyncDiagnostics]: 0 };
+  return { ...counters, complete: false as const, notAttempted: reason };
+}
+
 /** No work completed, but the caller must keep retrying. */
-export function createIncompleteDurableSyncResult(): InitializedDurableSyncResult {
+export function createIncompleteDurableSyncResult(): InitializedDurableSyncResult & { notAttempted?: never } {
   return { ...createDurableSyncDiagnosticsBase(), complete: false };
 }
 
 /** A peer attempt failed before producing a usable durable result. */
 export function createFailedPeerDurableSyncResult(): InitializedDurableSyncResult {
   return { ...createIncompleteDurableSyncResult(), failedPeers: 1 };
+}
+
+/** A locally deferred plane counts only if the peer answered before the deferral. */
+export function catchupPhaseResponded(
+  phase: (DurableProgressSummary & { bytesReceived?: number; emptyResponses?: number; notAttempted?: DurableSyncResult['notAttempted'] }) | null | undefined,
+  verdict?: DurableProgressClassification | null,
+): boolean {
+  if (!phase || phase.notAttempted) return false;
+  const progress = verdict ?? classifyDurableProgress(phase);
+  return !progress.transportFailed && (!progress.deferredByBackpressure
+    || (phase.bytesReceived ?? 0) > 0 || (phase.completedPhases ?? 0) > 0
+    || (phase.emptyResponses ?? 0) > 0 || (phase.insertedMetaTriples ?? 0) > 0
+    || (phase.insertedDataTriples ?? phase.insertedTriples ?? 0) > 0);
 }

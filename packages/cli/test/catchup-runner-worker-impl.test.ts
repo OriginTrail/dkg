@@ -1,3 +1,4 @@
+import { skippedDurableSync } from '@origintrail-official/dkg-agent';
 // catchup-runner-worker-impl.test.ts
 //
 // Drives the daemon-side Worker catch-up implementation — the production
@@ -667,7 +668,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
         case 'waitForSyncProtocol':
           return true;
         case 'syncDurableRecovery':
-          return { kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' };
+          return skippedDurableSync('catalog-authoritative');
         case 'syncSharedMemory':
           sharedCalls.push(args[0] as string);
           expect(args[4]).toBe(true);
@@ -736,6 +737,28 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
     expect(result.dataSynced).toBe(2);
   });
 
+  it('keeps partial shared counters without proof or a wait after the selected lane refuses a retry', async () => {
+    let calls = 0;
+    const result = await runWorkerCatchup(
+      { contextGraphId: 'cg-shared-retry-refused', includeSharedMemory: true },
+      async method => {
+        switch (method) {
+          case 'prepareCatchup': return { isPrivateContextGraph: false, peerIds: ['peer'], connectedPeers: 1 };
+          case 'waitForSyncProtocol': return true;
+          case 'syncDurable': return skippedDurableSync(true);
+          case 'syncSharedMemory':
+            if (++calls > 1) return { kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' };
+            return { ...sharedResult(), insertedDataTriples: 3, insertedTriples: 3, bytesReceived: 90, deferredBackpressure: 1 };
+          case 'finalizeCatchup': return null;
+          default: throw new Error(method);
+        }
+      });
+    expect(calls).toBe(2);
+    expect(result).toMatchObject({ deferredBackpressure: 0, peersResponded: 1, peersSucceeded: 0, sharedMemorySynced: 3,
+      diagnostics: { sharedMemory: { bytesReceived: 90, deferredBackpressure: 1 } } });
+    expect(result.cleanPlaneCompletions?.sharedMemory.verifiedDataPeers).toBe(0);
+  });
+
   it('records a catalog-authoritative durable plane as not attempted, not as an answer', async () => {
     // Legacy durable sync drops a catalog-authoritative graph before sending
     // anything. That local no-op is not a peer answer.
@@ -754,7 +777,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
           return true;
         case 'syncDurableRecovery':
           durableCalls.push(args[0] as string);
-          return { kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' };
+          return skippedDurableSync('catalog-authoritative');
         case 'finalizeCatchup':
           return null;
         default:
@@ -784,7 +807,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
     // durable request as catalog-authoritative. The run reports that plane as
     // the catalog's only when every durable request was refused, no peer ran
     // it, and the host confirms afterwards that the catalog owns the VM.
-    const refused = { kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' };
+    const refused = skippedDurableSync('catalog-authoritative');
     const peerIds = ['peer-a', 'peer-b', 'peer-c'];
 
     async function runRefusedDurable(

@@ -18,7 +18,7 @@ import { runCatchupThroughBridge } from './helpers/catchup-runner-worker-test-ha
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CATCHUP_MAX_CONCURRENT_PEER_SYNCS, emptySharedMemorySyncResult,
-  sharedMemoryPeerDeliveriesFor,
+  sharedMemoryPeerDeliveriesFor, skippedDurableSync,
   type DKGAgent,
 } from '@origintrail-official/dkg-agent';
 import { createIncompleteDurableSyncResult } from '@origintrail-official/dkg-agent/dist/sync/durable-progress.js';
@@ -180,7 +180,10 @@ function walkNode(straggler: Straggler, {
     listAdmittedConnectedPeers: async () => WALK.map((peerId) => ({ toString: () => peerId })),
     selectCatchupPeers: (peers: Array<{ toString(): string }>) => peers,
     waitForSyncProtocol: async () => true,
-    syncDurableRecoveryContextGraph: async () => {
+    async syncDurableRecoveryContextGraph(id: string) {
+      if (!this.resolveRfc64CatalogReceiverAuthorityV1(id).legacySyncAllowed) {
+        return { result: skippedDurableSync('catalog-authoritative') };
+      }
       durableCalls += 1;
       return { result: createIncompleteDurableSyncResult() };
     },
