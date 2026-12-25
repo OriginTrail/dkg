@@ -151,10 +151,10 @@ test('the regression scripts and the upgrade come last, and each has its switch'
   const groups = report(dir).suites.map(s => s.group);
   assert.equal(groups.at(-1), 'upgrade', 'it replaces the network');
   assert.equal(report(dir).suites.at(-2).id, 'cg-registration-deposit', 'it changes a setting of the whole chain');
-  assert.equal(groups.indexOf('regression'), groups.lastIndexOf('soak') + 1);
+  assert.equal(groups.indexOf('regression'), groups.lastIndexOf('assets') + 1);
   const without = setup(t, { first: 'exit 1' });
   await launch(without, { FAIL_FAST: '1', SKIP_REGRESSIONS: '1', SKIP_UPGRADE: '1' }).done;
-  assert.equal(report(without).suites.at(-1).group, 'soak');
+  assert.equal(report(without).suites.at(-1).group, 'assets');
   assert.deepEqual(report(without).filters, ['SKIP_REGRESSIONS=1', 'SKIP_UPGRADE=1']);
 });
 
