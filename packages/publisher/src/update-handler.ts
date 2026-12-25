@@ -30,6 +30,7 @@ import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
 import { computeTripleHashV10 as computeTripleHash, computeFlatKCRootV10 as computeFlatKCRoot } from './merkle.js';
 import { hasValidGraphScopedContent } from './graph-publish-envelope.js';
 import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
+import { keepsRootScopedMetadata } from './root-scoped-metadata.js';
 import {
   promoteUpdatedKaToPerCgId,
   resolveUalByBatchId,
@@ -340,6 +341,10 @@ export class UpdateHandler {
       }
       if (!ual) {
         ual = await this.deterministicUal(BigInt(batchId));
+      }
+      if (ual && await keepsRootScopedMetadata(this.store, contextGraphId, ual)) {
+        this.log.info(ctx, `KA update skipped: this node keeps the metadata it has for ${ual}`);
+        return;
       }
 
       const updateVersion: MaterializedVersion = {
