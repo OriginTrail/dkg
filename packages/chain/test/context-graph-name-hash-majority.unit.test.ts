@@ -50,6 +50,8 @@ interface Endpoint {
   laggingNameReads?: number;
   /** Those servers also answer the reads of a given block, which they don't have yet. */
   lagsInGivenBlocks?: boolean;
+  /** It leaves the creation events of these graphs out of its logs, without an error. */
+  withoutEventsOf?: readonly number[];
   /** It goes down when its counter is read for the n-th time. */
   diesAtCounter?: number;
 }
@@ -139,7 +141,7 @@ async function registry(graphs: number, count = 3, { multicall3 = true, headBloc
           const [topic, , , name] = first.topics as (string | null)[];
           if (Number(first.fromBlock) > 95 || Number(first.toBlock) < 95) return answer([]);
           return answer(Array.from({ length: known(endpoint) }, (_, at) => BigInt(at + 1))
-            .filter((id) => name == null || nameAt(endpoint, id) === name)
+            .filter((id) => !endpoint.withoutEventsOf?.includes(Number(id)) && (name == null || nameAt(endpoint, id) === name))
             .map((id) => ({
               address: STORAGE, topics: [topic, word(id), word(1), nameAt(endpoint, id)], data: '0x',
               blockNumber: '0x5f', blockHash: word(96), transactionHash: word(id), transactionIndex: '0x0',
@@ -274,6 +276,25 @@ describe('Context Graph name lookup without an answer from every endpoint', () =
 
     await expect(r.lookupMany([nameOf(3), NAME_HASH]))
       .rejects.toThrow(/incomplete registry high-water coverage during historical scan; 1 of 2 backends responded, need 2/);
+  });
+
+  it.each([
+    ['one of several graphs with the name', [70, 71, 72]],
+    ['the only graph with the name', [72]],
+    ['a graph with another name', [70]],
+  ])('gives no answer from logs that lack %s', async (_case, named) => {
+    const r = await registry(75, 1, { multicall3: false });
+    for (const id of named) r.chain.names.set(id, NAME_HASH);
+    r.endpoints[0]!.withoutEventsOf = [72];
+
+    const error = await r.lookupMany([NAME_HASH]).catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ message: expect.stringMatching(/has 75 Context Graphs, but the creation events of only 74 came back/) });
+    expect(error).not.toHaveProperty('contextGraphIds');
+
+    r.endpoints[0]!.withoutEventsOf = undefined;
+    const answer = r.lookupMany([NAME_HASH]);
+    if (named.length > 1) await expect(answer).rejects.toMatchObject({ contextGraphIds: named.map(String) });
+    else await expect(answer).resolves.toEqual(new Map([[NAME_HASH, BigInt(named[0]!)]]));
   });
 
   describe('on a chain with more blocks than the log scan may read', () => {

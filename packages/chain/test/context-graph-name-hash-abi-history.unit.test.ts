@@ -62,7 +62,10 @@ describe('Context Graph name-hash historical ABI path', () => {
       STORAGE_ADDRESS,
       loadAbi('ContextGraphStorage'),
     );
+    const others = Array.from({ length: Number(HISTORICAL_HIGH_WATER) }, (_, index) => BigInt(index + 1))
+      .filter((id) => ![77n, 88n, 89n].includes(id));
     const allLogs = [
+      ...others.map((id) => createdLog(contextGraphStorage, 100, id, OTHER_HASH)),
       createdLog(contextGraphStorage, 100, 88n, OTHER_HASH),
       createdLog(contextGraphStorage, 102, 77n, NAME_HASH),
       createdLog(contextGraphStorage, 103, 89n, OTHER_HASH),
@@ -146,7 +149,7 @@ describe('Context Graph name-hash historical ABI path', () => {
       [100, 101],
       [102, 103],
     ]);
-    expect(pageCalls.map(({ returnedIds }) => returnedIds)).toEqual(batch ? [[88n], [77n, 89n]] : [[], [77n]]);
+    expect(pageCalls.map(({ returnedIds }) => returnedIds)).toEqual(batch ? [[...others, 88n], [77n, 89n]] : [[], [77n]]);
     if (batch) {
       expect(pageCalls[0]!.topics.slice(1).every((topic) => topic === null)).toBe(true);
     } else {

@@ -89,6 +89,17 @@ export class ContextGraphNameTakenError extends Error {
   }
 }
 
+/** Every number in the error of a lookup that found several for one name. */
+export function numbersOfName(error: unknown): readonly string[] {
+  return (error as { contextGraphIds?: readonly string[] }).contextGraphIds ?? [];
+}
+
+/** The reason for a refusal: a name with these numbers. */
+export function severalNumbers(ids: readonly string[]): string {
+  const numbers = `${ids.slice(0, 3).join(', ')}${ids.length > 3 ? ` and ${ids.length - 3} more` : ''}`;
+  return `its name has more than one number on chain${numbers && ` (${numbers})`}, and the node does not choose one for you.`;
+}
+
 /** False for an adapter without a name lookup, whose registrations go out unchecked. */
 export function looksUpContextGraphNames(chain: NameLookupChain): boolean {
   return typeof chain.resolveContextGraphIdsByNameHashes === 'function'
@@ -136,7 +147,7 @@ export async function findOwnContextGraphRegistration(
   } catch (error) {
     if (isContextGraphNameHashAmbiguous(error)) {
       // One that is retired doesn't count. If none is left, the name is free, and one that is left is meant.
-      let ids = (error as { contextGraphIds?: readonly string[] }).contextGraphIds ?? [];
+      let ids = numbersOfName(error);
       if (ids.length > 0 && ids.length <= MAX_REGISTRATIONS_OF_ONE_NAME) {
         const active = (await Promise.all(ids.map((id) => readContextGraphRegistration(chain, claim, BigInt(id)))))
           .filter(({ entry }) => entry.active);
@@ -144,11 +155,7 @@ export async function findOwnContextGraphRegistration(
         if (active.length === 1) return requireOwnRegistration(claim, active[0]!);
         ids = active.map(({ entry }) => entry.contextGraphId);
       }
-      const numbers = `${ids.slice(0, 3).join(', ')}${ids.length > 3 ? ` and ${ids.length - 3} more` : ''}`;
-      throw new ContextGraphNameTakenError(
-        claim.contextGraphId,
-        `its name has more than one number on chain${numbers && ` (${numbers})`}, and the node does not choose one for you.`,
-      );
+      throw new ContextGraphNameTakenError(claim.contextGraphId, severalNumbers(ids));
     }
     throw registrationLookupError(claim.contextGraphId, error);
   }
