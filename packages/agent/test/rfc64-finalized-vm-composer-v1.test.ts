@@ -260,6 +260,20 @@ describe('RFC-64 finalized VM placement composition', () => {
     );
   });
 
+  it('asks for a held copy of a version signed by a later owner, whatever version its row has', async () => {
+    for (const version of ['1', '2', '3']) {
+      const formerOwnersRow = await createPlacement(KA_2, version === '2' ? ROOT_2 : ROOT_3, true, version);
+      const base = requestFor([formerOwnersRow]);
+      const inventory = structuredClone(base.inventory);
+      (inventory.rows[1] as { attestedAuthorAddress: EvmAddressV1 }).attestedAuthorAddress = OTHER_AUTHOR;
+
+      const composed = composeFinalizedVmSetV1({ ...base, inventory });
+
+      expect(composed.materializations).toEqual([]);
+      expect(composed.existingMaterializationChecks).toEqual([{ candidate: inventory.rows[1], reason: 'other-signer' }]);
+    }
+  });
+
   it('accepts the catalog placement superset bound and rejects only above 1024', async () => {
     const placementCount = FINALIZED_VM_CHAIN_SCAN_MAX_ROWS_V1 + 1;
     const placements = await Promise.all([

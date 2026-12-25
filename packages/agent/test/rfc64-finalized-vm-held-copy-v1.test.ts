@@ -31,6 +31,7 @@ import { createLoopbackJsonRpcTestHarness, sendJsonRpcError, sendJsonRpcResult }
 const rpcHarness = createLoopbackJsonRpcTestHarness();
 afterEach(async () => { await rpcHarness.stopAll(); });
 
+const NEW_OWNER = `0x${'77'.repeat(20)}` as EvmAddressV1;
 const content = (value: string): Quad[] => [{ subject: 'urn:test:asset', predicate: 'urn:test:value', object: `"${value}"`, graph: '' }];
 const rootOf = (value: string) => ethers.hexlify(computeFlatKCRootV10(content(value), [])).toLowerCase() as Digest32V1;
 
@@ -144,5 +145,33 @@ describe('an asset of the author that has no row in the root lane of a private g
     const node = await member();
     node.store.query = async () => { throw new Error('the store does not answer'); };
     await expect(node.apply()).rejects.toMatchObject({ code: 'finalized-vm-runtime-materialization' });
+  });
+});
+
+describe('an asset that was transferred and updated by its new owner', () => {
+  const chain = [{ number: 1n, value: 'new owner', version: '2', author: NEW_OWNER }];
+  const member = async () => memberNode(chain, [await row(1n, 'former owner', '1')]);
+
+  it('lets the head of the former owner advance once the new version is held, and leaves that version as it is', async () => {
+    const node = await member();
+    await expectIncomplete(node.apply());
+
+    await node.hold(1n, 'new owner', '2');
+    const before = await node.store.query('SELECT * WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+
+    const transaction = await node.apply();
+    expect(transaction.materializationReceipts).toEqual([]);
+    transaction.commit();
+    expect(await node.store.query('SELECT * WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o')).toEqual(before);
+  });
+
+  it.each([
+    ['the former owner\'s version', 'former owner', '1', undefined],
+    ['another root', 'something else', '2', undefined],
+    ['a copy in another sub-graph than the row', 'new owner', '2', 'research'],
+  ])('keeps the lane incomplete while the node holds %s', async (_what, value, version, subGraphName) => {
+    const node = await member();
+    await node.hold(1n, value, version, subGraphName);
+    await expectIncomplete(node.apply());
   });
 });

@@ -222,7 +222,9 @@ members. Content requests use the private V2 scoped protocols; the public V1
 protocols do not serve private data. The chain lists an author's assets for the
 whole graph, while a catalog covers one of its sub-graphs. An author asset
 without a row in the catalog is therefore accepted when the node already holds
-the exact finalized version, in whichever sub-graph. If it does not, status
+the exact finalized version, in whichever sub-graph. The same holds for an asset
+that was transferred and then updated by its new owner: the former owner's
+catalog can no longer supply it. If the node does not hold the version, status
 reports `known-incomplete` with reason `no-authorized-provider`, and the head is
 tried again. The receiver does not use a public or curator fallback.
 

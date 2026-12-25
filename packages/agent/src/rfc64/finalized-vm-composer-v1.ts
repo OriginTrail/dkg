@@ -83,9 +83,11 @@ export interface FinalizedVmMaterializationPlanRowV1 {
  * Why this lane can't supply a finalized version:
  * - `newer-row`: its row for the asset is a newer, not yet finalized version;
  * - `no-row`: it has no row for the asset. The chain does not say in which
- *   sub-graph an asset is, so the asset may belong to another lane of the author.
+ *   sub-graph an asset is, so the asset may belong to another lane of the author;
+ * - `other-signer`: the version was signed by somebody else, to whom the asset
+ *   was transferred. The lane's author can't write a row for it any more.
  */
-export type FinalizedVmExistingMaterializationReasonV1 = 'newer-row' | 'no-row';
+export type FinalizedVmExistingMaterializationReasonV1 = 'newer-row' | 'no-row' | 'other-signer';
 
 export interface FinalizedVmExistingMaterializationCheckV1 {
   /**
@@ -279,6 +281,10 @@ export function composeFinalizedVmSetV1(
       placement.authorship,
       placement.sealBinding,
     );
+    if (match === 'other-signer') {
+      existingMaterializationChecks.push(Object.freeze({ candidate, reason: 'other-signer' }));
+      continue;
+    }
     if (match === 'newer-swm-only') {
       // One catalog bucket has one row per KA, while the chain can still
       // finalize an older assertion version. A newer author-sealed catalog
@@ -336,7 +342,7 @@ function classifyCandidatePlacement(
   assertedAtKav10Address: EvmAddressV1,
   authorship: ReturnType<typeof readVerifiedAuthorCatalogRowAuthorshipV1>,
   sealBinding: ReturnType<typeof readVerifiedCatalogSealBindingV1>,
-): 'exact-finalized-placement' | 'newer-swm-only' {
+): 'exact-finalized-placement' | 'newer-swm-only' | 'other-signer' {
   const seal = sealBinding.seal;
   if (
     candidate.chainId !== seal.assertedAtChainId
@@ -345,7 +351,6 @@ function classifyCandidatePlacement(
     || candidate.ual !== seal.kaUal
     || candidate.authorAddress !== sealBinding.authorAddress
     || candidate.attestedAuthorAddress === null
-    || candidate.attestedAuthorAddress !== seal.authorAddress
     || candidate.publisherAddress === null
     || authorship.networkId !== inventory.networkId
   ) {
@@ -354,6 +359,9 @@ function classifyCandidatePlacement(
       `catalog placement for KA ${candidate.kaId} differs from finalized chain truth`,
     );
   }
+  // The chain accepts a version only from the asset's owner at that time, so
+  // another signer than the lane's author means the asset was transferred.
+  if (candidate.attestedAuthorAddress !== seal.authorAddress) return 'other-signer';
   const candidateVersion = BigInt(candidate.assertionVersion);
   const placementVersion = BigInt(seal.assertionVersion);
   if (placementVersion > candidateVersion) return 'newer-swm-only';
