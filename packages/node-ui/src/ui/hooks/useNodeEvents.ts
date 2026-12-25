@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { currentApiToken } from '../lib/apiToken.js';
 import { invalidateQueryCache } from '../api.js';
+import { openNodeEventStream, type NodeEventStream } from '../lib/nodeEventStream.js';
 
 export type MemoryGraphLayer = 'wm' | 'swm' | 'vm';
 
@@ -35,7 +36,7 @@ export interface NodeEvent {
 type Listener = (event: NodeEvent) => void;
 
 const listeners = new Set<Listener>();
-let source: EventSource | null = null;
+let source: NodeEventStream | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 export const MEMORY_GRAPH_REFRESH_DEBOUNCE_MS = 350;
 
@@ -67,11 +68,9 @@ export function isMemoryGraphEventRelevant(
 function connect() {
   if (source) return;
 
-  const token = currentApiToken();
-  const url = token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events';
-  source = new EventSource(url);
+  source = openNodeEventStream('/api/events', currentApiToken());
 
-  const handleEvent = (type: NodeEventType) => (e: MessageEvent) => {
+  const handleEvent = (type: NodeEventType) => (e: { data: string }) => {
     let data: Record<string, unknown> = {};
     try { data = JSON.parse(e.data); } catch { /* empty payload is fine */ }
     if (type === 'memory_graph_changed' && typeof data.contextGraphId === 'string') {
