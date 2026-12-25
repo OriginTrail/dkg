@@ -363,14 +363,18 @@ describe('the name of an expired share', () => {
     { what: 'the first version', arrange: firstVersion, next: '1' },
     { what: 'a newer version than the published one', arrange: newerThanPublished, next: '2' },
     { what: 'a version whose number an update has taken', arrange: publishedBesideItsShare, next: '3' },
-  ])('is usable wherever its release was cut short: $what', async ({ arrange, next }) => {
+    { what: 'a version whose number an update has taken, while shares never expire', arrange: publishedBesideItsShare, next: '3', limit: 0 },
+  ])('is usable wherever its release was cut short: $what', async ({ arrange, next, limit }) => {
     for (const { again, oneStep } of [{ again: false, oneStep: true }, { again: true, oneStep: true }, { again: true, oneStep: false }]) {
       let released = false;
       for (let cut = 1; !released; cut++) {
         const node = await open();
+        if (limit !== undefined) node.agent.config.sharedMemoryTtlMs = limit;
         const first = await arrange(node);
-        later(31);
-        await node.expire();
+        if (limit === undefined) {
+          later(31);
+          await node.expire();
+        }
         if (again) await shareAgain(node);
         // A store may not be able to replace the record in one step.
         if (!oneStep) Object.assign(node.store, { replaceSubject: undefined });

@@ -53,6 +53,7 @@ const STOPPED = 'the store has stopped';
 function failAtChange(store: Asset['store'], nth: number): () => number {
   let changes = 0, inside = false;
   for (const name of ['insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'dropGraph', 'replaceSubject'] as const) {
+    if (store[name] === undefined) continue;
     const change = (store[name] as (...args: unknown[]) => Promise<unknown>).bind(store);
     vi.spyOn(store, name).mockImplementation(async (...args: unknown[]) => {
       if (inside) return await change(...args) as never;
@@ -144,15 +145,19 @@ describe('releasing the name of an expired share', () => {
   });
 
   it.each([
-    ['published under its name before', newerThanPublished, 0],
-    ['published without the name since', newerThanPublished, 2],
-    ['a first share, published without the name', sharedOnce, 1],
-  ] as const)('starts again after it was cut short at any change of the store (%s)', async (_what, arrange, version) => {
+    ['published under its name before', newerThanPublished, 0, true],
+    ['published without the name since', newerThanPublished, 2, true],
+    ['a first share, published without the name', sharedOnce, 1, true],
+    ['published under its name before', newerThanPublished, 0, false],
+    ['published without the name since', newerThanPublished, 2, false],
+    ['a first share, published without the name', sharedOnce, 1, false],
+  ] as const)('starts again after it was cut short at any change of the store (%s: %i; record replaced in one step: %s)', async (_what, arrange, version, oneStep) => {
     const conditions = version > 0 ? YOUNG : [] as const;
     const cutShortAt = async (nth: number) => {
       const asset = await arrange();
       if (version > 0) await publishedWithoutTheName(asset, version);
       await expire(asset);
+      if (!oneStep) Object.assign(asset.store, { replaceSubject: undefined });
       const changes = failAtChange(asset.store, nth);
       return { asset, result: await release(asset, ...conditions).catch((error: Error) => error.message), changes: changes() };
     };
@@ -266,7 +271,7 @@ describe('releasing the name of an expired share', () => {
     ['shared memory still has the data', ({ store, shared }) => store.insert([q(ENTITY_3, SCHEMA, '"Carol"', shared.sharedGraphUri)])],
     ['shared memory still has the head', ({ store, shared }) => store.insert([
       q(`${shared.kaUal}#dkg-swm-head`, `${DKG}shareOperationId`, '"op"', contextGraphSharedMemoryMetaUri(CG))])],
-    ['the record names two layers', ({ store, lifecycle }) => store.insert([q(lifecycle, `${DKG}memoryLayer`, '"WM"', META)])],
+    ['the record also names the layer of a draft', ({ store, lifecycle }) => store.insert([q(lifecycle, `${DKG}memoryLayer`, '"WM"', META)])],
     ['the time of the share cannot be read', ({ store, lifecycle }) => setValues(store, lifecycle, `${DKG}promoteOperationIntent`, ['"not json"'])],
     ['another version is confirmed than the record names', ({ store, shared }) => store.insert([
       q(shared.kaUal, `${DKG}status`, '"confirmed"', META), q(shared.kaUal, `${DKG}merkleRoot`, `"${'ab'.repeat(32)}"`, META)])],

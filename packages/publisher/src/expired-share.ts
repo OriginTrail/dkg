@@ -19,7 +19,7 @@ const PROV = 'http://www.w3.org/ns/prov#';
 const SHARED_ROWS = [
   'memoryLayer', 'assertionGraph', 'shareOperationId', 'promoteOperationIntent', 'swmCurrentAssertion', 'wmCurrentAssertion',
 ].map(name => `${DKG}${name}`).concat(SWM_SHARE_COMPLETE_PRED);
-/** A release that was cut short can have added its own state already. */
+/** A release that was cut short can have added its own state and layer already. */
 const isPromoted = (state: string) => stripOptionalLiteral(state) === 'promoted';
 
 export interface ExpiredShareInput {
@@ -68,11 +68,10 @@ export async function readExpiredShare(input: ExpiredShareInput): Promise<Expire
   const lifecycle = assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName);
   const { bindings, number, reservedUal } = await readAssertionLifecycleRecord(store, contextGraphId, agentAddress, name, subGraphName);
   const values = (predicate: string) => bindings.filter(row => row.p === predicate).map(row => row.o);
-  const only = (predicate: string, expected: string) => {
-    const found = values(`${DKG}${predicate}`).map(stripRdfLiteral);
-    return found.length === 1 && found[0] === expected;
-  };
-  if (!only('memoryLayer', MemoryLayer.SharedWorkingMemory)
+  const valuesOf = (name: string) => values(`${DKG}${name}`).map(stripRdfLiteral);
+  const only = (name: string, expected: string) => valuesOf(name).length === 1 && valuesOf(name)[0] === expected;
+  const layers = valuesOf('memoryLayer').filter(layer => layer !== MemoryLayer.VerifiableMemory);
+  if (layers.length !== 1 || layers[0] !== MemoryLayer.SharedWorkingMemory
     || !only('contentScopeVersion', String(GRAPH_KA_CONTENT_SCOPE_VERSION))
     || !values(`${DKG}state`).some(isPromoted)
     || number === undefined || !reservedUal) return undefined;
@@ -85,14 +84,19 @@ export async function readExpiredShare(input: ExpiredShareInput): Promise<Expire
   const pointers = [...new Set(values(VM_CURRENT_ASSERTION_PRED).map(rootOf))];
   if (pointers.length > 1) return undefined;
   const isNamed = pointers[0] === (published === 'none' ? undefined : published.root);
+  const recorded = valuesOf('assertionVersion');
+  const isNumber = (version: string) => /^\d+$/.test(version);
   if (!isNamed) {
     const share = await readSealedVersion(store, metaGraph, input);
     // The share itself is published when the roots agree, and only the last step of its publish is missing.
     if (published === 'none' || share === 'unclear' || (share !== 'none' && share.root === published.root)) return undefined;
-    // A release that was cut short has removed the seal, or a part of it. The record keeps the number of the share until its last step.
-    const numbers = share === 'none' ? values(`${DKG}assertionVersion`).map(stripRdfLiteral) : [String(share.number)];
-    if (numbers.length > 1 || !numbers.every(number => /^\d+$/.test(number))) return undefined;
+    // A release that was cut short has removed the seal, or a part of it. The record still has the number of the share.
+    const numbers = share === 'none' ? recorded : [String(share.number)];
+    if (numbers.length > 1 || !numbers.every(isNumber)) return undefined;
     ended ||= numbers.every(number => published.number >= BigInt(number));
+  } else if (!ended && published !== 'none' && recorded.length === 1 && isNumber(recorded[0]!)) {
+    // Cut short later, it has written the published version into the record, and the asset still counts as shared.
+    ended = published.number >= BigInt(recorded[0]!) && await readSealedVersion(store, metaGraph, input) === 'none';
   }
   if (!ended) return undefined;
 
@@ -140,16 +144,18 @@ export async function clearExpiredShareRecord(store: TripleStore, input: Expired
   if (await tryReplaceSubjectAtomically(store, graph, subject, [...kept, ...expired.publishedRows], options)) return;
 
   // Never remove the rows that are kept: they hold the number of the asset. The
-  // published version goes first, because the next draft is numbered from it. A
-  // release that is cut short here starts again, at the latest when the share is
-  // older than the time limit.
+  // published version goes first, because the next draft is numbered from it. The
+  // rows that say "shared" go last, after the new ones are in: as long as they are
+  // there, a release that was cut short starts again.
   const isVersion = (row: Quad) => row.predicate === `${DKG}assertionVersion` || row.predicate === VM_CURRENT_ASSERTION_PRED;
+  const same = (one: Quad, other: Quad) => one.predicate === other.predicate && stripRdfLiteral(one.object) === stripRdfLiteral(other.object);
   const old = rows.filter(row => !kept.includes(row));
-  for (const part of [isVersion, (row: Quad) => !isVersion(row)]) {
-    const [before, after] = [old.filter(part), expired.publishedRows.filter(part)];
-    if (before.length > 0) await store.delete(before, options);
-    if (after.length > 0) await store.insert(after, options);
-  }
+  const write = async (change: 'delete' | 'insert', quads: Quad[]) => { if (quads.length > 0) await store[change](quads, options); };
+  await write('delete', old.filter(isVersion));
+  await write('insert', expired.publishedRows.filter(isVersion));
+  const added = expired.publishedRows.filter(row => !isVersion(row));
+  await write('insert', added);
+  await write('delete', old.filter(row => !isVersion(row) && !added.some(other => same(row, other))));
 }
 
 /** What tells one share of an asset apart, whatever its lifecycle record says by now. */
