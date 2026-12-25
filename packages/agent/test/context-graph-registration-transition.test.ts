@@ -192,9 +192,12 @@ describe('Context Graph registration durability transition', () => {
     if (left === 'pending') await expect(other).rejects.toThrow('timeout waiting for the receipt');
     else await expect(other).resolves.toMatchObject({ onChainId: '42' });
     expect(await registrationStatus(agent, id)).toBe(left);
+    const looksAgain = vi.spyOn(agent, 'scheduleRfc64CatalogResponsibilityReconciliationV1');
     letGo();
 
     await expect(first).rejects.toThrow(second);
+    // The catalog stepped back while the overtaken one read the status again.
+    expect(looksAgain).toHaveBeenCalledWith(id);
     expect(sent).toHaveBeenCalledTimes(1);
     expect(await registrationStatus(agent, id)).toBe(left);
     expect(agent.contextGraphRegistrationsInFlight.has(id)).toBe(false);
@@ -210,8 +213,10 @@ describe('Context Graph registration durability transition', () => {
       if (contextGraphId === id && (reads += 1) === 2) throw new Error('status read failed');
       return readStatus(contextGraphId);
     };
+    const looksAgain = vi.spyOn(agent, 'scheduleRfc64CatalogResponsibilityReconciliationV1');
 
     await expect(agent.registerContextGraph(id, { callerAgentAddress: ownerAddress })).rejects.toThrow('status read failed');
+    expect(looksAgain).toHaveBeenCalledWith(id);
     expect(agent.registerContextGraphOnChain).not.toHaveBeenCalled();
     expect(agent.contextGraphRegistrationsInFlight.has(id)).toBe(false);
 

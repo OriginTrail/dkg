@@ -1300,8 +1300,17 @@ export class ContextGraphMethods extends DKGAgentBase {
     if (this.contextGraphRegistrationsInFlight.has(id)) {
       throw new Error(`Context graph "${id}" registration is already in flight`);
     }
+    // The catalog steps back from a graph that is being registered, so it looks again whenever the mark goes.
+    const endRegistration = () => {
+      this.contextGraphRegistrationsInFlight.delete(id);
+      try {
+        this.scheduleRfc64CatalogResponsibilityReconciliationV1(id);
+      } catch (reconciliationError) {
+        this.log.warn(ctx, `Context graph "${id}" registration attempt ended, but its RFC-64 responsibility refresh could not be scheduled: ${reconciliationError instanceof Error ? reconciliationError.message : String(reconciliationError)}`);
+      }
+    };
     // One that ran and ended since the status was read may have sent a transaction: begin again with what it left.
-    if (!await beginContextGraphRegistration(this.contextGraphRegistrationsInFlight, id, () => admitStoreStep(() => this.readLocalContextGraphRegistrationStatus(id)))) {
+    if (!await beginContextGraphRegistration(this.contextGraphRegistrationsInFlight, id, () => admitStoreStep(() => this.readLocalContextGraphRegistrationStatus(id)), endRegistration)) {
       return this.registerContextGraph(id, opts);
     }
     let onChainId: string;
@@ -1409,15 +1418,7 @@ export class ContextGraphMethods extends DKGAgentBase {
         this.persistContextGraphSubscription(id);
       }
     } finally {
-      this.contextGraphRegistrationsInFlight.delete(id);
-      try {
-        this.scheduleRfc64CatalogResponsibilityReconciliationV1(id);
-      } catch (reconciliationError) {
-        this.log.warn(
-          ctx,
-          `Context graph "${id}" registration attempt ended, but its RFC-64 responsibility refresh could not be scheduled: ${reconciliationError instanceof Error ? reconciliationError.message : String(reconciliationError)}`,
-        );
-      }
+      endRegistration();
     }
 
     // Registration status is in _meta — it propagates to peers via sync, not
