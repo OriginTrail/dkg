@@ -733,11 +733,15 @@ for port_label in "${N1_PORT}:Node1" "${N2_PORT}:Node2" "${N4_PORT}:Node4"; do
     "${port_label%%:*}" 60 1 "$DOC_QUERY" s rows "$VM"
 done
 
-echo "--- 16c: Node 3 (excluded from private CG) reads no VM data ---"
+echo "--- 16c: Node 3 (excluded from private CG) reads and stores no VM data ---"
 # Node 3 is not on CG1's allowlist. Its node refuses the read and answers what
 # the count returns over no data: one row of 0, never an answer without rows.
 N3_PRIVATE_VM_CT=$(sharing_api_observe "${N3_PORT}" "SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }" cnt count "$VM") || devnet_observation_abort
 check "Node 3 reads no VM data of private CG1" "$N3_PRIVATE_VM_CT" "0"
+# A refused read says nothing about what the node holds, so its store is read too.
+sharing_storage_absence "Node 3 stores nothing of the published doc-alpha" "$N1_PORT" "$N3_PORT" "SELECT ?s WHERE { GRAPH ?g { ?s $NAME \"DKG Sharing Test Document\" } }" s
+sharing_storage_absence "Node 3 stores nothing of the published draft-beta" "$N1_PORT" "$N3_PORT" \
+  "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?s), \"urn:sharing:beta\")) }" s
 
 echo "--- 16d: WM data still private after publish ---"
 # Node 1 still holds post-promo-draft in WM.
