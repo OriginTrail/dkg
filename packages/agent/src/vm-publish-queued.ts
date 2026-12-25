@@ -231,6 +231,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
         quads: queuedPublishPreparation.quads,
         privateQuads: snapshotPrivateQuads.length > 0 ? snapshotPrivateQuads : undefined,
         publisherPeerId: publishOptions.publisherPeerId ?? this.peerId,
+        keepPrivateAccess: true,
         subGraphName: request.subGraphName,
         contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
         kaUal: graphScope.ual,

@@ -208,7 +208,9 @@ export async function prepareAssertionPromote(
         encryptWorkspacePayload: (request) => resolvePromoteAuthority(
           () => host.encryptWorkspacePayloadWithSenderKey(request),
         ),
-        ...(shareAccessPolicy !== undefined ? { accessPolicy: shareAccessPolicy } : {}),
+        ...(shareAccessPolicy !== undefined
+          ? { accessPolicy: shareAccessPolicy, accessPolicyNamed: input.options?.accessPolicy !== undefined }
+          : {}),
         ...(input.options?.allowedPeers !== undefined
           ? { allowedPeers: [...input.options.allowedPeers] }
           : {}),

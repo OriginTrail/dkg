@@ -12,7 +12,7 @@ import { verifyCompletedLegacyPromote } from './completed-legacy-promote.js';
 import { snapshotPublisherPromoteOptions, type PublisherAssertionPromoteOptions, type AssertionPromoteResult } from './assertion-promote-types.js';
 export type { PublisherAssertionPromoteOptions } from './assertion-promote-types.js';
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
-import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
+import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, namesAccessPolicy, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
 import { readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readAssertionLifecycleSubjects } from './assertion-lifecycle-subjects.js';
@@ -128,7 +128,7 @@ import {
   type StagedKnowledgeAssetSharedWorkingMemoryV1,
 } from './knowledge-asset-swm-staging.js';
 import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
-import { inheritedAccessPolicy, storedPrivateContent } from './inherited-access-policy.js';
+import { assertUpdateAccess, PrivateContentAccessRecords, type PrivateContentAccess, type PrivateContentVersion } from './private-content-access.js';
 import { verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
@@ -957,6 +957,7 @@ export class DKGPublisher implements Publisher {
   private readonly keypair: Ed25519Keypair;
   private readonly graphManager: GraphManager;
   private readonly privateStore: PrivateContentStore;
+  private readonly privateAccess: PrivateContentAccessRecords;
   private readonly ownedEntities = new Map<string, Set<string>>();
   private readonly sharedMemoryOwnedEntities: Map<string, Map<string, string>>;
   readonly knownBatchContextGraphs: Map<string, string>;
@@ -1046,6 +1047,7 @@ export class DKGPublisher implements Publisher {
 
     this.graphManager = new GraphManager(config.store);
     this.privateStore = new PrivateContentStore(config.store, this.graphManager);
+    this.privateAccess = new PrivateContentAccessRecords(config.store, this.privateStore);
     this.sharedMemoryOwnedEntities = config.sharedMemoryOwnedEntities ?? new Map();
     this.knownBatchContextGraphs = config.knownBatchContextGraphs ?? new Map();
     this.writeLocks = writeLocksForStore(this.store, config.writeLocks);
@@ -2217,6 +2219,7 @@ export class DKGPublisher implements Publisher {
       trustedNonManifestCatalogTriples: options?.trustedNonManifestCatalogTriples,
       publishContextGraphId: chainCgId ?? undefined,
       fromSharedMemory: true,
+      keepPrivateAccess: true,
       subGraphName: options?.subGraphName,
       publisherNodeIdentityIdOverride: options?.publisherNodeIdentityIdOverride,
       precomputedAttestation: options?.precomputedAttestation,
@@ -2879,6 +2882,19 @@ export class DKGPublisher implements Publisher {
         }
       }
     };
+    // Who may read the private part. First of the local writes, so that the content is never there without it.
+    const recordPrivateAccess = async (): Promise<void> => {
+      if (!graphPublish || canonicalPrivateQuads.length === 0) return;
+      const target: PrivateContentVersion = { contextGraphId, scope: graphPublish.scope, subGraphName: options.subGraphName };
+      const access: PrivateContentAccess = {
+        accessPolicy: effectiveAccessPolicy,
+        publisherPeerId: normalizedPublisherPeerId || 'unknown',
+        allowedPeers: normalizedAllowedPeers,
+      };
+      await (options.keepPrivateAccess
+        ? this.privateAccess.keepShare(target, options.targetMetaGraphUri ?? this.graphManager.metaGraphUri(contextGraphId), access)
+        : this.privateAccess.record(target, access));
+    };
 
     onPhase?.('store', 'end');
 
@@ -3477,6 +3493,7 @@ export class DKGPublisher implements Publisher {
         graphPublish.scope.ual, write)
       : write();
     const finalizeIntentionalLocalPublish = (reasonLog: string) => withPublishMaterializationLock(async () => {
+      await recordPrivateAccess();
       for (const km of kaMetadata) {
         km.kcUal = ual;
       }
@@ -4027,6 +4044,7 @@ export class DKGPublisher implements Publisher {
           : contextGraphLayerUri(contextGraphId, MemoryLayer.VerifiableMemory, vmAuthor, vmNumber, options.subGraphName);
         const vmQuads = normalizedQuads.map((q) => ({ ...q, graph: vmGraph }));
         const persistConfirmedVm = async () => {
+          await recordPrivateAccess();
           if (graphPublish) {
             await replaceLocallyTrustedKnowledgeAssetControls(
               this.store,
@@ -4441,97 +4459,6 @@ export class DKGPublisher implements Publisher {
     } as InternalUpdateOptions);
   }
 
-  /**
-   * Effective access-control metadata for a graph-scoped update. Graph-scoped
-   * updates converge the KA's `_meta` row set to exactly what the metadata
-   * generator emits, so any field regenerated from raw update options loses
-   * its stored value. For the access fields that is a privacy hole: the
-   * generator defaults a missing `accessPolicy` to 'public', so an update
-   * that omitted policy options flipped a private KA public (PR #1712 review,
-   * otReviewAgent 3586192289). Resolution order per field: explicit update
-   * option → existing stored `_meta` row → the same private-content default
-   * `publish()` applies (`inheritedAccessPolicy` has the exact rule for the
-   * policy). Conflicting or invalid stored policy rows (e.g. an
-   * interrupted converge) fail closed to 'ownerOnly' — mirroring the access
-   * handler, which denies on invalid explicit policy rather than serving.
-   */
-  private async resolveGraphScopedUpdateAccessMeta(
-    metaGraph: string,
-    kaUal: string,
-    options: UpdateOptions,
-    hasPrivateContent: boolean,
-  ): Promise<{
-    accessPolicy: 'public' | 'ownerOnly' | 'allowList';
-    publisherPeerId: string;
-    allowedPeers: string[];
-  }> {
-    const DKG_ONT = 'http://dkg.io/ontology/';
-    const safeUal = assertSafeIri(kaUal);
-    const existing = await this.store.query(
-      `SELECT ?policy ?privateCount ?peer ?allowed WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
-        { <${safeUal}> <${DKG_ONT}accessPolicy> ?policy }
-        UNION { <${safeUal}> <${DKG_ONT}privateTripleCount> ?privateCount }
-        UNION { <${safeUal}> <${DKG_ONT}publisherPeerId> ?peer }
-        UNION { <${safeUal}> <${DKG_ONT}allowedPeer> ?allowed }
-      } }`,
-    );
-    const storedPolicies = new Set<string>();
-    const storedPrivateCounts: string[] = [];
-    const storedPeerIds = new Set<string>();
-    const storedAllowedPeers = new Set<string>();
-    if (existing.type === 'bindings') {
-      for (const row of existing.bindings) {
-        const policy = stripSparqlLiteral(row['policy']);
-        if (policy) storedPolicies.add(policy);
-        const privateCount = stripSparqlLiteral(row['privateCount']);
-        if (privateCount) storedPrivateCounts.push(privateCount);
-        const peer = stripSparqlLiteral(row['peer']);
-        if (peer && peer !== 'unknown') storedPeerIds.add(peer);
-        const allowed = stripSparqlLiteral(row['allowed']);
-        if (allowed) storedAllowedPeers.add(allowed);
-      }
-    }
-    const isPolicy = (v: string): v is 'public' | 'ownerOnly' | 'allowList' =>
-      v === 'public' || v === 'ownerOnly' || v === 'allowList';
-    let storedPolicy: 'public' | 'ownerOnly' | 'allowList' | undefined;
-    const [firstPolicy] = storedPolicies;
-    if (storedPolicies.size === 1 && firstPolicy !== undefined && isPolicy(firstPolicy)) {
-      storedPolicy = firstPolicy;
-    } else if (storedPolicies.size > 0) {
-      storedPolicy = 'ownerOnly';
-    }
-    // Distinct real stored owner ids are ambiguous — treat as absent so a
-    // non-public update must name the owner explicitly instead of guessing.
-    const [storedPeerId] = storedPeerIds.size === 1 ? storedPeerIds : [];
-
-    const explicitPeerId = options.publisherPeerId?.trim() || undefined;
-    const explicitAllowedPeers = options.allowedPeers === undefined
-      ? undefined
-      : [...new Set(options.allowedPeers.map((p) => p.trim()).filter(Boolean))];
-
-    const accessPolicy = options.accessPolicy ?? inheritedAccessPolicy(
-      { accessPolicy: storedPolicy, hasPrivateContent: storedPrivateContent(storedPrivateCounts) },
-      hasPrivateContent,
-    );
-    const publisherPeerId = explicitPeerId ?? storedPeerId ?? '';
-    const allowedPeers = explicitAllowedPeers
-      ?? (accessPolicy === 'allowList' ? [...storedAllowedPeers] : []);
-
-    if (accessPolicy !== 'public' && publisherPeerId.length === 0) {
-      throw new Error(
-        `Update rejected: accessPolicy "${accessPolicy}" requires a non-empty "publisherPeerId" ` +
-          '(none supplied and no unambiguous stored owner to preserve)',
-      );
-    }
-    if (accessPolicy === 'allowList' && allowedPeers.length === 0) {
-      throw new Error('Update rejected: accessPolicy "allowList" requires non-empty "allowedPeers"');
-    }
-    if (accessPolicy !== 'allowList' && (explicitAllowedPeers?.length ?? 0) > 0) {
-      throw new Error('Update rejected: "allowedPeers" is only valid when accessPolicy is "allowList"');
-    }
-    return { accessPolicy, publisherPeerId: publisherPeerId || 'unknown', allowedPeers };
-  }
-
   async update(kaId: bigint, options: UpdateOptions): Promise<PublishResult> {
     // Runtime defense for JavaScript callers and stale compiled clients. The
     // public UpdateOptions type excludes pricingPolicy, but an initial-only
@@ -4676,9 +4603,7 @@ export class DKGPublisher implements Publisher {
     let canonicalPrivateQuads: Quad[] = [];
     let allSkolemizedQuads: Quad[];
     let updatePrivateRoots: Uint8Array[];
-    let graphUpdateAccess:
-      | { accessPolicy: 'public' | 'ownerOnly' | 'allowList'; publisherPeerId: string; allowedPeers: string[] }
-      | undefined;
+    let graphUpdateAccess: PrivateContentAccess | undefined;
     if (graphUpdate) {
       assertNoKnowledgeAssetPayloadNamedGraphs(quads, privateQuads);
       const canonicalParts = await skolemizeKnowledgeAssetParts(quads, privateQuads, {
@@ -4711,12 +4636,19 @@ export class DKGPublisher implements Publisher {
         }
       }
       updatePrivateRoots = privateRoot ? [privateRoot] : [];
-      graphUpdateAccess = await this.resolveGraphScopedUpdateAccessMeta(
-        options.targetMetaGraphUri ?? this.graphManager.metaGraphUri(contextGraphId),
-        graphUpdate.scope.ual,
-        options,
-        graphUpdate.privateTripleCount > 0,
+      const target: PrivateContentVersion = { contextGraphId, scope: graphUpdate.scope, subGraphName: options.subGraphName };
+      const metaGraph = options.targetMetaGraphUri ?? this.graphManager.metaGraphUri(contextGraphId);
+      // The converge below replaces the asset's whole row set. Access fields that the caller leaves out are
+      // therefore worked out here: the metadata generator would make a missing policy 'public'.
+      graphUpdateAccess = assertUpdateAccess(
+        await this.privateAccess.resolve(target, metaGraph, canonicalPrivateQuads.length > 0, options),
       );
+      if (canonicalPrivateQuads.length > 0) {
+        // Before the transaction, so that a version whose local write is completed later, from the chain, has it.
+        await (options.keepPrivateAccess
+          ? this.privateAccess.keepShare(target, metaGraph, options)
+          : this.privateAccess.record(target, graphUpdateAccess));
+      }
     } else {
       kaMap = skolemizeByEntity(quads);
       const split = splitTrustedGeneratedCatalogRootMap(
@@ -8497,6 +8429,16 @@ export class DKGPublisher implements Publisher {
       object: JSON.stringify(serializedOperationIntent),
       graph: promoteMetaGraph,
     };
+    if (normalizedPrivateQuads.length > 0) {
+      const target: PrivateContentVersion = { contextGraphId, scope: contentScope, subGraphName: opts?.subGraphName };
+      // An operation that was claimed before has its record. A job of an earlier release does not say what was named.
+      const policyNamed = durablePromoteIntent ? undefined
+        : opts?.recoveryBinding ? opts.recoveryBinding.accessPolicyNamed : namesAccessPolicy(opts);
+      await (policyNamed === undefined
+        ? this.privateAccess.keepShare(target, promoteMetaGraph, operationIntent)
+        : this.privateAccess.recordShare(target, promoteMetaGraph,
+            policyNamed ? operationIntent : { publisherPeerId: operationIntent.publisherPeerId }));
+    }
     if (!durableShareOperationId) {
       await this.store.insert([operationIdQuad, operationIntentQuad]);
 

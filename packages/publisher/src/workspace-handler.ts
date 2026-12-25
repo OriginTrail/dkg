@@ -3,6 +3,7 @@ import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import {
   deleteByPatternWithoutCount,
   GraphManager,
+  PrivateContentStore,
   invalidateSwmMaterializationWitness,
 } from '@origintrail-official/dkg-storage';
 import type { EventBus } from '@origintrail-official/dkg-core';
@@ -33,6 +34,7 @@ import {
 import type { EncryptedWorkspacePayloadMsg, GossipEnvelopeMsg, OperationContext, SwmSenderKeyMessageMsg, WorkspacePublishRequestMsg, WorkspaceCASConditionMsg, WorkspaceRecipientEncryptionKey } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { validateCanonicalGraphScopedKnowledgeAssetPayload } from './validation.js';
+import { PrivateContentAccessRecords } from './private-content-access.js';
 import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
 import { acceptIncomingPublicQuads } from './incoming-public-copy.js';
 import { withKeyedLocks, swmKaWriteLockKey } from './keyed-lock.js';
@@ -221,6 +223,7 @@ function seenShareOpKey(cgId: string, shareOperationId: string): string {
 export class SharedMemoryHandler {
   private readonly store: TripleStore;
   private readonly graphManager: GraphManager;
+  private readonly privateAccess: PrivateContentAccessRecords;
   private readonly eventBus: EventBus;
   /** Per-context-graph map of rootEntity → creatorPeerId. Shared with publisher when used by agent. */
   private readonly sharedMemoryOwnedEntities: Map<string, Map<string, string>> = new Map();
@@ -468,6 +471,7 @@ export class SharedMemoryHandler {
   ) {
     this.store = store;
     this.graphManager = new GraphManager(store);
+    this.privateAccess = new PrivateContentAccessRecords(store, new PrivateContentStore(store, this.graphManager));
     this.eventBus = eventBus;
     if (options?.sharedMemoryOwnedEntities) {
       this.sharedMemoryOwnedEntities = options.sharedMemoryOwnedEntities;
@@ -1501,6 +1505,11 @@ export class SharedMemoryHandler {
             }))
           : undefined;
         const persistLocallyTrustedControls = async (): Promise<void> => {
+          // A version whose private part is here was written by this node, and so are its controls.
+          if (
+            (privateTripleCount ?? 0) > 0
+            && await this.privateAccess.holds({ contextGraphId, scope: contentScope, subGraphName })
+          ) return;
           const merkleRoot = computeFlatKCRootV10(
             normalized.map((quad) => ({ ...quad, graph: '' })),
             privateMerkleRoot?.length ? [privateMerkleRoot] : [],
