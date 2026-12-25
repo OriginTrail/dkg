@@ -71,6 +71,19 @@ describe('first publishes into one graph that arrive together', () => {
     await expect(next).resolves.toBeUndefined();
   });
 
+  it.each([['pending', true], ['unregistered', undefined]])('marks a failure for the queue while the registration is %s', async (status, mark) => {
+    const { stub, sent, sentCount } = registeringStub();
+    stub.readLocalContextGraphRegistrationStatus = async () => status;
+    const outcome = outcomeOf(callEnsure(stub, 'cg'));
+    await sentCount(1);
+    const timeout = Object.assign(new Error('receipt wait timed out'), { code: 'RPC_TIMEOUT', txHash: '0x12' });
+    sent[0]!.end(timeout);
+    await expect(outcome).resolves.toBe(timeout);
+    expect((timeout as { registrationOutcomeOpen?: boolean }).registrationOutcomeOpen).toBe(mark);
+    // What a direct publish answers with is as before.
+    expect(Object.keys(timeout)).toEqual(['code', 'txHash']);
+  });
+
   it('lets another caller start over by itself after a failure, and share its own registration', async () => {
     const { stub, sent, sentCount } = registeringStub();
     const first = outcomeOf(callEnsure(stub, 'cg', { callerAgentAddress: OWNER }));
