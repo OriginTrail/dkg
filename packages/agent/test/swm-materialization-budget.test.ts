@@ -1,9 +1,17 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { createSharedMemorySnapshotMaterializer } from '../src/sync/requester/swm-snapshot-materializer.js';
 
-afterEach(() => vi.unstubAllEnvs());
+beforeEach(() => {
+  // A paused runner must not expire an entry between two passes; expiry has its own test.
+  const now = Date.now();
+  vi.spyOn(Date, 'now').mockReturnValue(now);
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
 
 // Isolate the revision memo. No disk, transport, or persisted-witness shortcut.
 function fixture(graphs: number, rows: number) {

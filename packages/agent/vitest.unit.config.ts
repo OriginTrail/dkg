@@ -671,6 +671,7 @@ export default defineConfig({
       // gate that keeps it self-healing, and the digest binding that makes an
       // equal-count version change safe.
       "test/swm-materialization-witness.test.ts",
+      "test/swm-materialization-budget.test.ts",
       "test/replace-subject-agent-wrapper.test.ts",
       "test/mutation-observed-store-control-options.test.ts",
       "test/replace-subject-and-insert-agent-wrapper.test.ts",
