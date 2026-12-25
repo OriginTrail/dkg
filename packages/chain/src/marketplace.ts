@@ -141,6 +141,21 @@ export interface KnowledgeAssetExtension extends TxResult {
   epoch?: number;
 }
 
+/** A lifetime extension as it was signed: what its sender keeps before it is sent, to learn later what became of it. */
+export interface SentKnowledgeAssetExtension {
+  kaId: string;
+  /** The asset's end epoch before it. */
+  endEpoch: number;
+  /** TRAC wei. */
+  tokenAmount: string;
+  signedTx: string;
+  /** Its hash, then that of each speed-up at the same nonce: at most one of them is mined. */
+  txHashes: string[];
+}
+
+/** What became of an extension: it was mined, in `epoch` where the chain can tell; it never can be; or `null` while it still can. */
+export type KnowledgeAssetExtensionOutcome = { mined: { hash: string; epoch?: number } } | { never: true } | null;
+
 /** `ServiceSubscriptions.currentWindowAllowance`. */
 export interface WindowAllowance {
   window: number;
@@ -338,6 +353,12 @@ export interface MarketplaceWriteOptions {
   from?: string;
 }
 
+/** An extension's durable record: `onBroadcast` before it is sent, and `onBeforeReplacementBroadcast` as for a receipt batch. */
+export interface KnowledgeAssetExtensionOptions extends MarketplaceWriteOptions, Pick<ReceiptBatchSendOptions, 'onBeforeReplacementBroadcast'> {
+  /** Awaited once it is signed, before it is broadcast; a throw sends nothing. */
+  onBroadcast?: (sent: SentKnowledgeAssetExtension) => Promise<void> | void;
+}
+
 /**
  * The marketplace's methods: every one is implemented by an adapter that has
  * the marketplace, and an adapter without it has none (no `marketplaceChain()`).
@@ -407,6 +428,7 @@ export interface MarketplaceChain {
   /**
    * Send a batch's signed transaction again, as `onBroadcast` was given it: the same hash and nonce, so it lands
    * at most once. One the network already holds is no error; its outcome is read with `getReceiptBatchOutcome`.
+   * An extension's signed transaction is sent again the same way.
    */
   rebroadcastReceiptBatch(signedTx: string): Promise<void>;
   getReceiptBatchOutcome(txHash: string): Promise<ReceiptBatchOutcome>;
@@ -463,7 +485,12 @@ export interface MarketplaceChain {
    * would pay from (gas, and the TRAC it costs), which pays the ask for the asset's bytes over `epochs` more
    * epochs (at least 1 wei), approved first. Anyone may extend any asset; no ACKs, no Conviction discount.
    */
-  extendKnowledgeAssetLifetime(kaId: bigint, epochs: number, opts?: MarketplaceWriteOptions): Promise<KnowledgeAssetExtension>;
+  extendKnowledgeAssetLifetime(kaId: bigint, epochs: number, opts?: KnowledgeAssetExtensionOptions): Promise<KnowledgeAssetExtension>;
+  /**
+   * What became of an extension that was sent. It never can be mined once a finalized block shows that its wallet
+   * used its nonce and that the asset's end epoch has not moved.
+   */
+  getKnowledgeAssetExtensionOutcome(sent: SentKnowledgeAssetExtension): Promise<KnowledgeAssetExtensionOutcome>;
 }
 
 /** A method `ChainAdapter` declares optional, which the marketplace needs present. */

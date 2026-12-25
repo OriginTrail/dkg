@@ -630,6 +630,7 @@ export const COPY = {
   "services.problem.catalog-pending": "The offer is published, and the catalog's record of it is being finished.",
   "services.problem.expired": "The offer expired.",
   "services.problem.error": "Publishing the offer failed.",
+  "services.problem.listed": "The offer is listed, but the node could not update or extend it yet.",
   "services.problem.none": "The offer is not published yet.",
   "services.retry": "The node tries again at {t}.",
   "services.withdrawn": "You withdrew this service, so buyers can't use it any more.",

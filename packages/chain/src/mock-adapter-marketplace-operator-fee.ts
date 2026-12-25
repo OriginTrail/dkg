@@ -7,8 +7,9 @@
  */
 
 import type { OperatorFee } from './marketplace.js';
+import { MockMarketplaceExtensionMethods } from './mock-adapter-marketplace-extension.js';
 
-export abstract class MockMarketplaceOperatorFeeMethods {
+export abstract class MockMarketplaceOperatorFeeMethods extends MockMarketplaceExtensionMethods {
   /** Every node's operator fee, every epoch: 10%. */
   async getOperatorFee(_identityId: bigint, _epoch: number): Promise<OperatorFee> {
     return { fee: 1_000n, max: 10_000n };

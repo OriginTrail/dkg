@@ -6,15 +6,21 @@
  * the chain tells, though the job's run began in the one before; a record
  * that cannot be kept is logged and the
  * job runs on; an epoch's are read back by epoch, leaving out a line without
- * a whole TRAC amount. Against MockChainAdapter, with the offers' assets in
- * memory in place of Verifiable Memory.
+ * a whole TRAC amount. An extension whose answer was lost is sent once, across
+ * a restart too, counted once it is mined, and replaced by a new one only when
+ * it can't be mined any more; one that can't go out is the listing's problem,
+ * and holds back neither a new price nor a withdrawal. Against MockChainAdapter, with the offers' assets
+ * in memory in place of Verifiable Memory.
  */
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import {
+  MockChainAdapter, marketplaceChainOf,
+  type KnowledgeAssetExtensionOptions, type KnowledgeAssetExtensionOutcome, type MarketplaceChainAdapter, type SentKnowledgeAssetExtension,
+} from '@origintrail-official/dkg-chain';
 import {
   OFFER_EXTENSIONS_FILE,
   Seller,
@@ -37,8 +43,7 @@ let logs: string[];
 let published: Array<{ name: string; kaId: bigint }>;
 
 /** Offers' assets in memory: one asset per name, registered on the mock chain as stored for the term from its epoch. */
-function memoryAssets(): OfferAssets {
-  const ids = new Map<string, bigint>();
+function memoryAssets(ids = new Map<string, bigint>()): OfferAssets {
   return {
     contextGraphId: 'test-marketplace',
     async publish(name) {
@@ -58,11 +63,11 @@ function memoryAssets(): OfferAssets {
   };
 }
 
-function seller(): Seller {
+function seller(offers = memoryAssets(), pricePerUnit = 10n): Seller {
   return new Seller({
-    chain, dir, signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300, offers: memoryAssets(), log: (m) => logs.push(m),
+    chain, dir, signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300, offers, log: (m) => logs.push(m),
     services: [{
-      model: MODEL, serviceId: A, pricePerUnit: 10n, capacity: 4, provenance: 'upstream-claimed',
+      model: MODEL, serviceId: A, pricePerUnit, capacity: 4, provenance: 'upstream-claimed',
       connector: { kind: 'openai', complete: async () => ({ content: 'synthetic answer', promptTokens: 1, completionTokens: 1 }) },
     }],
   });
@@ -155,12 +160,255 @@ describe("the offers' extensions", () => {
   it("reads an epoch's back, leaving out a line without a whole TRAC amount", async () => {
     const extension = { serviceId: A, kaId: '1', endEpoch: 20, txHash: ethers.id('tx') };
     await keepOfferExtension(dir, { ...extension, epoch: 5, tokenAmount: '300' });
-    await keepOfferExtension(dir, { ...extension, epoch: 5, tokenAmount: '400' });
-    await keepOfferExtension(dir, { ...extension, epoch: 6, tokenAmount: '500' });
+    await keepOfferExtension(dir, { ...extension, epoch: 5, tokenAmount: '400', txHash: ethers.id('tx 2') });
+    await keepOfferExtension(dir, { ...extension, epoch: 6, tokenAmount: '500', txHash: ethers.id('tx 3') });
+    // One transaction is paid once, however often it is kept.
+    await keepOfferExtension(dir, { ...extension, epoch: 6, tokenAmount: '500', txHash: ethers.id('tx 3') });
     await writeFile(join(dir, OFFER_EXTENSIONS_FILE), `${JSON.stringify({ ...extension, epoch: 5, tokenAmount: '1e18' })}\nnull\n7\n`, { flag: 'a' });
     expect(await offerExtensionsIn(dir, 5)).toEqual({ extended: 2, trac: 700n });
     expect(await offerExtensionsIn(dir, 6)).toEqual({ extended: 1, trac: 500n });
     expect(await offerExtensionsIn(dir, 7)).toEqual({ extended: 0, trac: 0n });
     expect(await offerExtensionsIn(join(dir, 'nothing-kept'), 5)).toEqual({ extended: 0, trac: 0n });
+  });
+});
+
+describe('an extension whose answer was lost', () => {
+  let sent: SentKnowledgeAssetExtension[];
+  let sentAgain: string[];
+  let outcome: KnowledgeAssetExtensionOutcome;
+  let assets: OfferAssets;
+
+  /** The chain takes each extension, and its receipt does not come in time. `outcome` is what it says of one later. */
+  beforeEach(() => {
+    [sent, sentAgain, outcome, assets] = [[], [], null, memoryAssets()];
+    Object.assign(chain, {
+      extendKnowledgeAssetLifetime: async (kaId: bigint, _epochs: number, opts?: KnowledgeAssetExtensionOptions) => {
+        const hash = ethers.id(`extension ${sent.length}`);
+        const { endEpoch } = await chain.getKnowledgeAssetUpdateContext(kaId);
+        const signed = { kaId: String(kaId), endEpoch: Number(endEpoch), tokenAmount: '12', signedTx: `signed ${hash}`, txHashes: [hash] };
+        await opts?.onBroadcast?.(signed);
+        sent.push(signed);
+        await opts?.onBeforeReplacementBroadcast?.({ txHash: ethers.id(`faster ${hash}`), nonce: 0, replacesTxHashes: [hash] });
+        throw new Error('no receipt in time');
+      },
+      getKnowledgeAssetExtensionOutcome: async () => outcome,
+      rebroadcastReceiptBatch: async (signedTx: string) => { sentAgain.push(signedTx); },
+    });
+  });
+
+  /** A seller whose first extension was sent, without an answer. */
+  async function extended(): Promise<Seller> {
+    const s = seller(assets);
+    await s.load();
+    await settle(s);
+    await untilExtended(s);
+    expect(sent).toHaveLength(1);
+    return s;
+  }
+  /** The next run, whatever the backoff. */
+  async function nextRun(s: Seller): Promise<void> {
+    s.offers!.poke(true);
+    await s.offers!.run();
+  }
+  async function restarted(pricePerUnit?: bigint): Promise<Seller> {
+    const s = seller(assets, pricePerUnit);
+    await s.load();
+    await settle(s);
+    return s;
+  }
+  /** The first extension is mined, in the running epoch. */
+  async function mine(): Promise<void> {
+    await MockChainAdapter.prototype.extendKnowledgeAssetLifetime.call(mock, BigInt(sent[0]!.kaId), TERM_EPOCHS);
+    outcome = { mined: { hash: sent[0]!.txHashes[0]!, epoch: (await chain.getEpochTimes()).epoch } };
+  }
+  const recordOnDisk = async () => JSON.parse(await readFile(join(dir, 'seller-offers-by-graph.json'), 'utf8'))['test-marketplace'][A];
+
+  it('is not sent a second time while it can still be mined, and is counted once it is, in the epoch it was paid in', async () => {
+    const s = await extended();
+    await nextRun(s);
+    expect(sent).toHaveLength(1);
+    // Its own bytes again, in case it was dropped; and the offer stays listed.
+    expect(new Set(sentAgain)).toEqual(new Set([sent[0]!.signedTx]));
+    const { epoch } = await chain.getEpochTimes();
+    expect(s.offers!.listingOf(A, epoch)).toMatchObject({ listed: true });
+    expect(await s.offers!.extensionsIn(epoch)).toEqual({ extended: 0, trac: 0n });
+    mock.__advanceEpoch();
+    await mine();
+    await nextRun(s);
+    await nextRun(s);
+    expect(sent).toHaveLength(1);
+    expect(await s.offers!.extensionsIn(epoch)).toEqual({ extended: 0, trac: 0n });
+    expect(await s.offers!.extensionsIn(epoch + 1)).toEqual({ extended: 1, trac: 12n });
+    expect(s.offers!.publishedOf(A)!.offer.validUntilEpoch).toBe(sent[0]!.endEpoch + TERM_EPOCHS);
+    expect(await recordOnDisk()).not.toHaveProperty('extending');
+  });
+
+  it('is not sent a second time by a new process either, which counts it once it is mined', async () => {
+    await extended();
+    const kept = await recordOnDisk();
+    const s = await restarted();
+    expect(sent).toHaveLength(1);
+    // What the record holds beside it is what an older release reads.
+    expect(kept).toMatchObject({
+      kaId: sent[0]!.kaId, offer: { serviceId: A }, extending: { signedTx: sent[0]!.signedTx, txHashes: [sent[0]!.txHashes[0], ethers.id(`faster ${sent[0]!.txHashes[0]}`)] },
+    });
+    await mine();
+    await nextRun(s);
+    expect(sent).toHaveLength(1);
+    expect(await s.offers!.extensionsIn((await chain.getEpochTimes()).epoch)).toEqual({ extended: 1, trac: 12n });
+  });
+
+  it('is followed by a new one once it cannot be mined any more, and only what was mined is counted', async () => {
+    const s = await extended();
+    outcome = { never: true };
+    s.offers!.poke(true);
+    await s.offers!.stop();
+    expect(sent).toHaveLength(2);
+    expect((await recordOnDisk()).extending.signedTx).toBe(sent[1]!.signedTx);
+    expect(await s.offers!.extensionsIn((await chain.getEpochTimes()).epoch)).toEqual({ extended: 0, trac: 0n });
+  });
+
+  it('is counted in the epoch it was sent in when the chain cannot tell, and once, though the job stopped before it was settled', async () => {
+    await extended();
+    const file = join(dir, 'seller-offers-by-graph.json');
+    const before = await readFile(file, 'utf8');
+    const { epoch } = await chain.getEpochTimes();
+    // Mined, while the endpoint that gives the asset's end epoch is still behind: no second one goes for that.
+    outcome = { mined: { hash: sent[0]!.txHashes[0]! } };
+    await restarted();
+    expect(await recordOnDisk()).toHaveProperty('extending');
+    await mine();
+    outcome = { mined: { hash: sent[0]!.txHashes[0]! } };
+    await restarted();
+    expect(await recordOnDisk()).not.toHaveProperty('extending');
+    await writeFile(file, before);
+    const s = await restarted();
+    expect(sent).toHaveLength(1);
+    expect(s.offers!.publishedOf(A)!.offer.validUntilEpoch).toBe(sent[0]!.endEpoch + TERM_EPOCHS);
+    expect(await s.offers!.extensionsIn(epoch)).toEqual({ extended: 1, trac: 12n });
+  });
+
+  it('is settled for a service that is withdrawn since, and not sent again for it', async () => {
+    const s = await extended();
+    await s.offers!.states.set(A, { withdrawn: true });
+    await nextRun(s);
+    expect(sentAgain).toEqual([]);
+    await mine();
+    await nextRun(s);
+    expect(sent).toHaveLength(1);
+    expect(await s.offers!.extensionsIn((await chain.getEpochTimes()).epoch)).toEqual({ extended: 1, trac: 12n });
+  });
+
+  /** What the listing says of the running epoch. */
+  const listing = async (s: Seller) => s.offers!.listingOf(A, (await chain.getEpochTimes()).epoch);
+  /** Somebody else extends the asset, for the same term. */
+  const extendedByAnother = () => MockChainAdapter.prototype.extendKnowledgeAssetLifetime.call(mock, BigInt(sent[0]!.kaId), TERM_EPOCHS);
+
+  it("is the listing's problem when it cannot be sent again, once the rest of the run is done", async () => {
+    await extended();
+    Object.assign(chain, { rebroadcastReceiptBatch: async () => { throw Object.assign(new Error('insufficient funds for gas'), { code: 'INSUFFICIENT_FUNDS' }); } });
+    const before = published.length;
+    const s = await restarted(11n);
+    expect(published).toHaveLength(before + 1);
+    expect(s.offers!.publishedOf(A)!.offer.pricePerUnit).toBe(11n);
+    expect(await listing(s)).toMatchObject({ listed: true, problem: 'error', message: 'insufficient funds for gas', retryAt: expect.any(Number) });
+    Object.assign(chain, { rebroadcastReceiptBatch: async () => { throw 'refused'; } });
+    await nextRun(s);
+    expect(await listing(s)).toMatchObject({ problem: 'error', message: 'refused' });
+    // It goes out again: no problem any more.
+    Object.assign(chain, { rebroadcastReceiptBatch: async () => undefined });
+    await nextRun(s);
+    expect(await listing(s)).not.toHaveProperty('problem');
+    expect(sent).toHaveLength(1);
+  });
+
+  it('holds back no new price set while it waits for its next try', async () => {
+    const s = await extended();
+    Object.assign(chain, { rebroadcastReceiptBatch: async () => { throw new Error('insufficient funds for gas'); } });
+    await nextRun(s);
+    const { retryAt } = await listing(s);
+    expect(retryAt).toBeGreaterThan((await chain.getEpochTimes()).now);
+    await s.setNextPrice(A, 11n);
+    await s.offers!.run();
+    expect(s.offers!.publishedOf(A)!.offer.nextPricePerUnit).toBe(11n);
+  });
+
+  it("is the listing's problem, too, when it is not mined by the next epoch", async () => {
+    const s = await extended();
+    await nextRun(s);
+    expect(await listing(s)).not.toHaveProperty('problem');
+    const { epoch } = await chain.getEpochTimes();
+    mock.__advanceEpoch();
+    await nextRun(s);
+    expect(await listing(s)).toMatchObject({ listed: true, problem: 'error', message: expect.stringContaining(`sent in epoch ${epoch}, is not mined yet`) });
+    await mine();
+    await nextRun(s);
+    expect(await listing(s)).toMatchObject({ listed: true, validUntilEpoch: sent[0]!.endEpoch + TERM_EPOCHS });
+    expect(await listing(s)).not.toHaveProperty('problem');
+  });
+
+  it('holds back neither a new price nor a withdrawal while the chain cannot be asked what became of it', async () => {
+    await extended();
+    Object.assign(chain, { getKnowledgeAssetExtensionOutcome: async () => { throw new Error('no endpoint answers'); } });
+    const before = published.length;
+    const s = await restarted(11n);
+    expect(published).toHaveLength(before + 1);
+    expect(s.offers!.publishedOf(A)!.offer.pricePerUnit).toBe(11n);
+    await s.offers!.states.set(A, { withdrawn: true });
+    await nextRun(s);
+    expect(s.offers!.publishedOf(A)!.offer.withdrawn).toBe(true);
+    expect(logs).toContainEqual(expect.stringMatching(/what became of the extension of .* cannot be read: no endpoint answers/));
+    expect(sent).toHaveLength(1);
+    expect(await recordOnDisk()).toHaveProperty('extending');
+  });
+
+  it('is not sent again once somebody else extended the asset, until that term runs out, too, and then it is that extension', async () => {
+    const s = await extended();
+    await extendedByAnother();
+    sentAgain = [];
+    await nextRun(s);
+    expect(sentAgain).toEqual([]);
+    expect(await listing(s)).toMatchObject({ listed: true, validUntilEpoch: sent[0]!.endEpoch + TERM_EPOCHS });
+    for (let i = 0; i < TERM_EPOCHS; i++) mock.__advanceEpoch();
+    await nextRun(s);
+    // The one signed back then, whose nonce is still free: never a second one beside it.
+    expect(new Set(sentAgain)).toEqual(new Set([sent[0]!.signedTx]));
+    expect(await listing(s)).not.toHaveProperty('problem');
+    const { epoch } = await chain.getEpochTimes();
+    expect((await recordOnDisk()).extending).toMatchObject({ endEpoch: sent[0]!.endEpoch + TERM_EPOCHS, epoch });
+    // Mined: twelve epochs more than the other one's, though an endpoint is behind.
+    outcome = { mined: { hash: sent[0]!.txHashes[0]! } };
+    await nextRun(s);
+    expect(s.offers!.publishedOf(A)!.offer.validUntilEpoch).toBe(sent[0]!.endEpoch + 2 * TERM_EPOCHS);
+    await mine();
+    await nextRun(s);
+    expect(await recordOnDisk()).not.toHaveProperty('extending');
+    expect(await s.offers!.extensionsIn(epoch)).toEqual({ extended: 1, trac: 12n });
+    expect(sent).toHaveLength(1);
+  });
+
+  it('is counted once when the chain names one of its hashes first and another later', async () => {
+    const s = await extended();
+    outcome = { mined: { hash: ethers.id(`faster ${sent[0]!.txHashes[0]}`) } };
+    await nextRun(s);
+    await mine();
+    await nextRun(s);
+    expect(await s.offers!.extensionsIn((await chain.getEpochTimes()).epoch)).toEqual({ extended: 1, trac: 12n });
+  });
+
+  it('is left out, and logged, when its record is damaged', async () => {
+    await extended();
+    const file = join(dir, 'seller-offers-by-graph.json');
+    const kept = JSON.parse(await readFile(file, 'utf8'));
+    const { extending } = kept['test-marketplace'][A];
+    for (const damaged of [{ signedTx: 5 }, 7, null, { ...extending, txHashes: [] }, { ...extending, tokenAmount: '1e18' }, { ...extending, endEpoch: '13' }]) {
+      kept['test-marketplace'][A].extending = damaged;
+      await writeFile(file, JSON.stringify(kept));
+      logs = [];
+      const s = seller(assets);
+      await s.load();
+      expect(logs).toContainEqual(expect.stringMatching(new RegExp(`the extension sent for ${A}'s offer cannot be read, and is left out`)));
+      expect(s.offers!.publishedOf(A)).toBeDefined();
+    }
   });
 });
