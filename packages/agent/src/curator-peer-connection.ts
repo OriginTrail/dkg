@@ -55,7 +55,7 @@ async function connectCurator(
 }
 
 /** One attempt. The caller decides what a failure means and how loudly to log it. */
-async function dialCurator(
+export async function dialCurator(
   agent: CuratorPeerConnectionAgent,
   curatorPeerId: string,
   signal: AbortSignal | undefined,

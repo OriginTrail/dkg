@@ -767,6 +767,8 @@ describe('chain-lifecycle-extra — V10 lifecycle + adapter invariants', () => {
       expect(direct[1]).toBe(1n);
       expect(direct[3]).toBe(contextGraphId);
       expect(direct[5]).toBe(kaId);
+      expect(await adapter.getKnowledgeAssetVersionAuthor(kaId, 1n)).toBe(direct[7]);
+      await expect(adapter.getKnowledgeAssetVersionAuthor(kaId, 2n)).rejects.toThrow();
       expect(await waitUntilBatching(adapter, kaId)).toBe(true);
       adapter.drainRpcUsage();
 

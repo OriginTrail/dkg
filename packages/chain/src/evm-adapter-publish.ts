@@ -505,7 +505,7 @@ export class PublishMethods extends EVMChainAdapterBase {
       blockNumber: receipt.blockNumber,
       blockHash: receipt.blockHash,
       txIndex: receipt.index,
-      merkleRootCount,
+      merkleRootCount, ...(facts.authorAddress ? { authorAddress: facts.authorAddress } : {}),
     };
   }
 

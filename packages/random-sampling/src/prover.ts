@@ -644,6 +644,7 @@ export class RandomSamplingProver {
         const catalogTriples = await extractCatalogLeavesFromStore({
           store: this.store,
           contextGraphId: cgId,
+          expectedRoot,
         });
         // catalog is a plain public tree (no private sibling).
         contents = catalogTriples.map((t) => tripleContentV10(t.subject, t.predicate, t.object));

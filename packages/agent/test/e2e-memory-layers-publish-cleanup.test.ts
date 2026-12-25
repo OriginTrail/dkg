@@ -20,6 +20,8 @@ import {
   writeDraft,
   shareReady,
   processIntent,
+  reopenEmpty,
+  expectPublishedNames,
   expectSharedNames,
 } from './_helpers/memory-layers.js';
 
@@ -219,11 +221,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const firstPublish = await agent.publishFromFinalizedAssertion(CG_ID, name, { subGraphName });
     expect(firstPublish.status).toBe('confirmed');
 
-    const reopened = await agent.assertion.pullFrom(CG_ID, name, 'vm', {
-      subGraphName,
-      onConflict: 'replace',
-    });
-    expect(reopened.seeded).toBe(1);
+    await reopenEmpty(agent, CG_ID, name, subGraphName);
     await agent.assertion.write(CG_ID, name, [
       { subject: root, predicate: 'http://schema.org/name', object: '"Subgraph v2"' },
     ], { subGraphName });
@@ -330,17 +328,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     );
     expect(recoveredVersionSurvives).toMatchObject({ type: 'boolean', value: true });
 
-    const subgraphVm = await agent.query(
-      `SELECT ?name WHERE { <${root}> <http://schema.org/name> ?name }`,
-      { contextGraphId: CG_ID, subGraphName },
-    );
-    expect(subgraphVm.bindings.map((row) => row['name'])).toContain('"Subgraph v2"');
-
-    const rootVm = await agent.query(
-      `SELECT ?name WHERE { <${root}> <http://schema.org/name> ?name }`,
-      { contextGraphId: CG_ID },
-    );
-    expect(rootVm.bindings.map((row) => row['name'])).not.toContain('"Subgraph v2"');
+    await expectPublishedNames(agent, CG_ID, root, ['"Subgraph v2"'], subGraphName);
 
     const history = await agent.assertion.history(CG_ID, name, { subGraphName });
     expect(history?.state).toBe('published');
@@ -414,11 +402,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const firstPublish = await agent.publishFromFinalizedAssertion(CG_ID, name, { subGraphName });
     expect(firstPublish.status).toBe('confirmed');
 
-    const reopened = await agent.assertion.pullFrom(CG_ID, name, 'vm', {
-      subGraphName,
-      onConflict: 'replace',
-    });
-    expect(reopened.seeded).toBe(1);
+    await reopenEmpty(agent, CG_ID, name, subGraphName);
     await agent.assertion.write(CG_ID, name, [
       { subject: root, predicate: 'http://schema.org/name', object: '"Sync Subgraph v2"' },
     ], { subGraphName });
@@ -432,17 +416,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const secondPublish = await agent.publishFromFinalizedAssertion(CG_ID, name, { subGraphName });
     expect(secondPublish.status).toBe('confirmed');
 
-    const subgraphVm = await agent.query(
-      `SELECT ?name WHERE { <${root}> <http://schema.org/name> ?name }`,
-      { contextGraphId: CG_ID, subGraphName },
-    );
-    expect(subgraphVm.bindings.map((row) => row['name'])).toContain('"Sync Subgraph v2"');
-
-    const rootVm = await agent.query(
-      `SELECT ?name WHERE { <${root}> <http://schema.org/name> ?name }`,
-      { contextGraphId: CG_ID },
-    );
-    expect(rootVm.bindings.map((row) => row['name'])).not.toContain('"Sync Subgraph v2"');
+    await expectPublishedNames(agent, CG_ID, root, ['"Sync Subgraph v2"'], subGraphName);
 
     const history = await agent.assertion.history(CG_ID, name, { subGraphName });
     expect(history?.state).toBe('published');

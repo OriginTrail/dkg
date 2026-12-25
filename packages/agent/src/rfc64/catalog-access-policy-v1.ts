@@ -554,15 +554,15 @@ function assertAuthoritativeMonotonicPolicyTransition(
       successorEra > currentEra
       || (successorEra === currentEra && successorVersion > currentVersion)
     );
-  const rosterAdvanced = successor.policyDigest === current.policyDigest
+  // A removal, or this node's own agent, can reach a node before the curator's next
+  // version does: the list may change at the version held, but never go back to an older one.
+  const rosterCurrent = successor.policyDigest === current.policyDigest
     && current.roster !== null
     && successor.roster !== null
     && successorEra === currentEra
-    && BigInt(successor.roster.version) > BigInt(current.roster.version);
-  if (!policyAdvanced && !rosterAdvanced) {
-    throw new Error(
-      'RFC-64 authoritative policy/roster transition does not advance its high-water',
-    );
+    && BigInt(successor.roster.version) >= BigInt(current.roster.version);
+  if (!policyAdvanced && !rosterCurrent) {
+    throw new Error('RFC-64 authoritative policy/roster transition does not advance its high-water');
   }
 }
 

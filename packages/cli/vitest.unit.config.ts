@@ -188,6 +188,12 @@ export default defineConfig({
           'test/cpu-profile-command.test.ts',
           'test/cpu-profile-real.test.ts',
           'test/cpu-profile-live.test.ts',
+          // A node whose home lies on a small file system that fills up: one live
+          // daemon on the mock chain. Linux only, mounts a tmpfs with sudo.
+          'test/full-disk-live.test.ts',
+          // The HTTP API's limit settings (corsOrigins, rateLimit, maxInFlightRequests,
+          // maxConnections) on live daemons on the mock chain. Waits out one rate window.
+          'test/api-limits-live.test.ts',
           // Node-admin read-graph commands: routes on a real read-graph layer, command and client.
           'test/read-graphs-route.test.ts',
           'test/daemon-read-graph-rollback-wiring.test.ts',
@@ -487,10 +493,6 @@ export default defineConfig({
           // a node starts its managed store: page cost of a large metadata
           // graph under the store's own client deadline.
           'test/sync-large-graph-store-deadline-native.test.ts',
-          // Opt-in via BLAZEGRAPH_INTEGRATION_TEST=1. Skips silently
-          // (no fetch / no docker spawn) when the env-var is unset, so
-          // keeping it in the fast unit lane costs nothing.
-          'test/blazegraph-integration.test.ts',
           // #761 — context graph write-target validation (from main).
           'test/context-graph-write-path-validation.test.ts',
           // Track B — write-preflight resilience when the local store is
