@@ -18,7 +18,7 @@ import {
   type NetworkIdV1,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 
 import { untilOperationAborted } from '../src/bounded-operation.js';
 import { hasActiveApprovedMemberDelegation } from '../src/context-graph-member-proof.js';
@@ -42,6 +42,7 @@ import {
   SHARE_MEMBER_LIST_WAIT_MS,
 } from '../src/internal/share-member-list-refresh.js';
 import { LocalContextGraphRegistrationStatusStore } from '../src/local-context-graph-registration-status.js';
+import { SIGNED_DELEGATION_PREDICATE } from '../src/private-graph-member-proof.js';
 import { readPrivateRosterGeneration, RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from '../src/private-roster-version.js';
 import { Rfc64CatalogAccessPolicyRegistryV1 } from '../src/rfc64/catalog-access-policy-v1.js';
 import { composeRfc64UnregisteredCatalogAuthorityV1 } from '../src/rfc64/release-native-catalog-authority-v1.js';
@@ -92,6 +93,9 @@ function ownerRows(members: readonly ethers.HDNodeWallet[], revoked: readonly et
     }),
   ];
 }
+
+const writesOf = (store: TripleStore) => (['insert', 'update', 'replaceSubjectProjection', 'deleteByPattern'] as const)
+  .filter((name) => typeof store[name] === 'function').map((name) => vi.spyOn(store, name));
 
 /** The rows with the version the owner gives the member roster. */
 const versioned = (rows: readonly Quad[], version: number): Quad[] => [
@@ -747,8 +751,7 @@ describe('the member list before a share', () => {
 
   it('writes nothing when the answer changes nothing', async () => {
     const { host, owner, share, store, requests } = await memberNode();
-    const writes = ['insert', 'update', 'replaceSubjectProjection', 'deleteByPattern'] as const;
-    const spies = writes.filter((name) => typeof store[name] === 'function').map((name) => vi.spyOn(store, name));
+    const spies = writesOf(store);
     const revision = host.contextGraphMetaProjection.readAuthorityFactsRevision;
     owner.rows = [...ownerRows([OWNER, FIRST])].reverse();
     await share();
@@ -760,6 +763,23 @@ describe('the member list before a share', () => {
     vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
     await share();
     expect(spies.some((spy) => spy.mock.calls.length > 0)).toBe(true);
+  });
+
+  it('writes nothing for a signed delegation that this node does not store', async () => {
+    const { host, owner, share, store, storedRows, requests } = await memberNode();
+    Object.assign(host, { chain: { deploymentId: 'evm:31337:0x01' } });
+    const listed = ownerRows([OWNER, FIRST]);
+    const held = await storedRows();
+    // Its signature is not the member's.
+    owner.rows = [...listed, {
+      subject: `did:dkg:agent-delegation:${GRAPH}:${FIRST.address.toLowerCase()}`, predicate: SIGNED_DELEGATION_PREDICATE,
+      object: `"issuedAt=1&peer=${FIRST_PEER}&signature=0x${'11'.repeat(65)}"`, graph: META,
+    }];
+    const spies = writesOf(store);
+    await share();
+    expect(requests()).toBe(1);
+    for (const spy of spies) expect(spy, spy.getMockName()).not.toHaveBeenCalled();
+    expect(await storedRows()).toEqual(held);
   });
 
   it('asks nobody on the owner\'s node, for a registered graph and for a public one', async () => {

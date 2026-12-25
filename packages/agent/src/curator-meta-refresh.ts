@@ -67,6 +67,7 @@ import {
   noteCuratorMetaRefreshStarted,
   noteCuratorRegistrationRefusal,
 } from './curator-registration-refusal.js';
+import { unprovenDelegations } from './private-graph-member-proof.js';
 
 export interface CuratorMetaRefreshOptions {
   signal?: AbortSignal;
@@ -153,6 +154,7 @@ export interface CuratorMetaRefreshAgent {
   readonly node: { libp2p: Libp2pConnectHost };
   readonly peerResolver: Pick<PeerResolver, 'connect'>;
   readonly store: TripleStore;
+  readonly chain?: { readonly deploymentId?: string };
   readonly writeLocks: Map<string, Promise<void>>;
   readonly syncCheckpoints: Pick<SyncCheckpointStore, 'delete'>;
   readonly oversizeTombstoneLog: {
@@ -542,9 +544,11 @@ async function atomicallyReplaceCuratorMetaSnapshot(
       contextGraphMetaGraphUri(contextGraphId),
       contextGraphDataGraphUri(contextGraphId),
     );
-  const snapshot = keepsLocalMemberList
+  const served = keepsLocalMemberList
     ? authoritative.quads
     : [...authoritative.quads, ...(authoritative.relayedMemberList ?? [])];
+  const unproven = await unprovenDelegations(contextGraphId, agent.chain?.deploymentId, served);
+  const snapshot = served.filter((quad) => !unproven.has(quad));
   const activationHolds = async (): Promise<boolean> => (
     (authoritative.approvedMember === undefined || await authoritative.approvedMember.stillHolds())
     && preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot)
@@ -609,7 +613,8 @@ async function executeCuratorMetaRefresh(
     if (!snapshot) return false;
     if (options.beforeShare !== undefined) {
       // The limit of a refresh before a share ends here: what follows is local.
-      const isTaken = await isAnswerTakenBeforeShare(agent, contextGraphId, snapshot.quads, ctx);
+      const unproven = await unprovenDelegations(contextGraphId, agent.chain?.deploymentId, snapshot.quads);
+      const isTaken = await isAnswerTakenBeforeShare(agent, contextGraphId, snapshot.quads.filter((quad) => !unproven.has(quad)), ctx);
       options.beforeShare.onAnswer(isTaken);
       if (!isTaken) {
         agent.syncCheckpoints.delete(snapshot.checkpointKey);

@@ -21,7 +21,7 @@ import { buildAgentProfile } from '../src/profile.js';
 import { signAgentDelegation } from '../src/auth/agent-delegation.js';
 import { joinDelegationScope } from '../src/dkg-agent-helpers.js';
 import {
-  MAX_SIGNED_DELEGATIONS_PER_MEMBER, SIGNED_DELEGATION_PREDICATE, SIGNED_PEER_WALLET_TTL_MS, encodeSignedDelegation, provenDelegatees,
+  MAX_NEW_DELEGATIONS_PER_INSERT, MAX_SIGNED_DELEGATIONS_PER_MEMBER, SIGNED_DELEGATION_PREDICATE, SIGNED_PEER_WALLET_TTL_MS, encodeSignedDelegation, provenDelegatees,
   signedPeerWalletsOf,
 } from '../src/private-graph-member-proof.js';
 import type { ContextGraphMetaRecord } from '../src/internal/context-graph-meta-record.js';
@@ -366,12 +366,14 @@ describe('the signed delegations read for one member', () => {
     const oldestFirst = await Promise.all(Array.from(
       { length: MAX_SIGNED_DELEGATIONS_PER_MEMBER + 4 }, (_, index) => signed(member, MAX_SIGNED_DELEGATIONS_PER_MEMBER + 3 - index),
     ));
+    // Newer ones that the member did not sign, from before they were checked, take no one's place.
+    const notSigned = await Promise.all(Array.from({ length: 100 }, (_, index) => signed(other, -1 - index)));
     const prefix = `did:dkg:agent-delegation:${id}:`;
     const meta = {
       id, allowedAgents: [member.address, other.address], participantAgents: [], revokedAgents: [],
       delegations: [
         { uri: `${prefix}${member.address}`, signed: oldestFirst.slice(0, 10) },
-        { uri: `${prefix}${member.address.toLowerCase()}`, signed: oldestFirst.slice(10) },
+        { uri: `${prefix}${member.address.toLowerCase()}`, signed: [...notSigned, ...oldestFirst.slice(10)] },
         { uri: `${prefix}${other.address.toLowerCase()}`, signed: [await signed(other, 0)] },
       ],
     } as unknown as ContextGraphMetaRecord;
@@ -382,6 +384,63 @@ describe('the signed delegations read for one member', () => {
       Array.from({ length: MAX_SIGNED_DELEGATIONS_PER_MEMBER }, (_, age) => `peer-${age}`));
     expect(proven.get(other.address.toLowerCase())).toEqual(['peer-0']);
   });
+});
+
+describe('a signed delegation in a page from another peer', () => {
+  /** A graph with one member, and rows that state a delegation of that member. */
+  async function graphWithMember(id: string) {
+    const member = ethers.Wallet.createRandom();
+    const { node, store } = await privateGraph(id, false, [member.address]);
+    const stated = (signer: ethers.HDNodeWallet, peerId: string, issuedAtMs?: number) => signedDelegationQuads(
+      id, signer, { peerId, issuedAtMs, deploymentId: node.chain.deploymentId, storedFor: member.address });
+    return {
+      member, store, stated,
+      page: (rows: Quad[]) => node.insertSyncedQuadsAndInvalidateListCache(rows, { fromPeerId: OTHER_PEER }),
+      pageOfCurator: (rows: Quad[]) => {
+        signedPeerWalletsOf(node).note(id, OTHER_PEER, node.defaultAgentAddress);
+        return node.insertSyncedQuadsAndInvalidateListCache(rows, { fromPeerId: OTHER_PEER });
+      },
+      peers: async () => (await node.getContextGraphAllowedDelegateePeers(id)).get(member.address.toLowerCase()),
+      stored: async () => {
+        const result = await store.query(`SELECT ?o WHERE { GRAPH <${contextGraphMetaGraphUri(id)}> { ?s <${SIGNED_DELEGATION_PREDICATE}> ?o } }`);
+        return (result as { bindings: unknown[] }).bindings.length;
+      },
+    };
+  }
+
+  it('is stored only if its member signed it, and never displaces one that is', async () => {
+    const { member, store, stated, page, peers, stored } = await graphWithMember('delegations-in-a-page');
+    await store.insert(await stated(member, REMOTE_PEER, Date.now() - 60_000));
+    const other = ethers.Wallet.createRandom();
+    const notSigned = await Promise.all(Array.from({ length: MAX_SIGNED_DELEGATIONS_PER_MEMBER }, (_, index) => stated(other, `peer-${index}`)));
+
+    await page([...notSigned.flat(), ...await stated(member, OTHER_PEER)]);
+
+    expect(await peers()).toEqual([OTHER_PEER, REMOTE_PEER]);
+    expect(await stored()).toBe(2);
+  }, 60_000);
+
+  it('is one of a limited number at once, where those already stored do not count', async () => {
+    const { member, stated, page, stored } = await graphWithMember('delegations-at-once');
+    const rows = (await Promise.all(Array.from({ length: MAX_NEW_DELEGATIONS_PER_INSERT + 1 }, (_, index) => stated(member, `peer-${index}`)))).flat();
+
+    await page(rows);
+    expect(await stored()).toBe(MAX_NEW_DELEGATIONS_PER_INSERT);
+
+    await page(rows);
+    expect(await stored()).toBe(MAX_NEW_DELEGATIONS_PER_INSERT + 1);
+  }, 60_000);
+
+  it('needs the signature on the curator\'s page as well, where their number is not limited', async () => {
+    const { member, stated, pageOfCurator, peers, stored } = await graphWithMember('delegations-of-the-curator');
+    const added = (await Promise.all(Array.from({ length: MAX_NEW_DELEGATIONS_PER_INSERT }, (_, index) => stated(member, `peer-${index}`, 1_000)))).flat();
+
+    await pageOfCurator([...await stated(ethers.Wallet.createRandom(), OTHER_PEER), ...added, ...await stated(member, REMOTE_PEER)]);
+
+    expect((await peers())?.[0]).toBe(REMOTE_PEER);
+    expect(await peers()).not.toContain(OTHER_PEER);
+    expect(await stored()).toBe(MAX_NEW_DELEGATIONS_PER_INSERT + 1);
+  }, 60_000);
 });
 
 describe('a sync request the wallet of a member signed', () => {
@@ -581,15 +640,19 @@ describe('the member list of a private graph on a replica', () => {
   it('gets its next version from the curator\'s own node, whatever other pages say', async () => {
     const id = 'curator-list-version';
     const { agent, node } = await privateGraph(id, false);
-    await agent.inviteAgentToContextGraph(id, ethers.Wallet.createRandom().address);
-    const first = BigInt(await node.readRfc64PrivateRosterVersionV1(id));
+    const addMember = async () => {
+      const member = ethers.Wallet.createRandom();
+      await node.persistAgentToStore(agentFromPrivateKey(member.privateKey, 'member'));
+      await agent.inviteAgentToContextGraph(id, member.address);
+      return BigInt(await node.readRfc64PrivateRosterVersionV1(id));
+    };
+    const first = await addMember();
     expect(first).toBeGreaterThan(0n);
 
     await node.insertSyncedQuadsAndInvalidateListCache([listVersion(id, '9999999999999')], { fromPeerId: REMOTE_PEER });
     expect(await node.readRfc64PrivateRosterVersionV1(id)).toBe(String(first));
 
-    await agent.inviteAgentToContextGraph(id, ethers.Wallet.createRandom().address);
-    expect(BigInt(await node.readRfc64PrivateRosterVersionV1(id))).toBeGreaterThan(first);
+    expect(await addMember()).toBeGreaterThan(first);
   }, 60_000);
 
   it('leaves the list of a public graph as it was', async () => {
