@@ -24,21 +24,3 @@ export function hasAggregation(scope: PreparedSparqlQuery): boolean {
       || (AGGREGATES.has(token.upper) && next?.kind === 'symbol' && next.logicalValue === '(');
   });
 }
-
-/**
- * True when a SELECT carries a solution-set modifier whose semantics
- * cannot be reconstructed from per-graph result slices: DISTINCT,
- * ORDER BY, LIMIT, OFFSET, or an aggregation. Used by the per-graph
- * multi-graph fallback (the inner-UNION case in `queryMultipleGraphs`) to
- * reject shapes that would otherwise return duplicate / mis-ordered /
- * over-limit rows.
- */
-export function hasCrossGraphUnsafeModifier(scope: PreparedSparqlQuery): boolean {
-  const { tokens } = scope.prepared;
-  return hasAggregation(scope) || tokens.some((token, index) => {
-    if (token.kind !== 'word') return false;
-    const next = tokens[index + 1];
-    return token.upper === 'DISTINCT' || token.upper === 'LIMIT' || token.upper === 'OFFSET'
-      || (token.upper === 'ORDER' && next?.kind === 'word' && next.upper === 'BY');
-  });
-}
