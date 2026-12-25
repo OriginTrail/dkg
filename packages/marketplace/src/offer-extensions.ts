@@ -26,10 +26,10 @@ export interface OfferExtension {
 
 const journalIn = (dir: string) => new Journal<OfferExtension>(join(dir, OFFER_EXTENSIONS_FILE));
 
-/** Keep an extension the offer job paid for, once: one kept before is left as it is. */
-export async function keepOfferExtension(dir: string, extension: OfferExtension): Promise<void> {
+/** Keep an extension the offer job paid for, once: one kept before, under any of its `hashes`, is left as it is. */
+export async function keepOfferExtension(dir: string, extension: OfferExtension, hashes: readonly string[] = []): Promise<void> {
   const journal = journalIn(dir);
-  if ((await journal.read()).some((kept: OfferExtension | null) => kept?.txHash === extension.txHash)) return;
+  if ((await journal.read()).some((kept: OfferExtension | null) => !!kept && [extension.txHash, ...hashes].includes(kept.txHash))) return;
   await journal.append(extension);
 }
 
