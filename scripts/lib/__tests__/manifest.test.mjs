@@ -204,8 +204,8 @@ function httpError(status, body) {
  *   - a create with quads seals them, and with `alsoShareSwm` also shares;
  *   - every shared asset is its own named graph in shared memory. A query
  *     without `GRAPH` is answered one asset graph at a time, so a join
- *     across assets finds nothing, and one with a `UNION` finds nothing at
- *     all; `GRAPH ?g` ranges over the sub-graph's assets;
+ *     across assets finds nothing, and up to 10.2.5 one with a `UNION` finds
+ *     nothing at all; `GRAPH ?g` ranges over the sub-graph's assets;
  *   - only `graphSuffix: '_shared_memory'` reads shared memory, and an answer
  *     above `maxResponseBytes` is refused (413), as the query route caps its
  *     answers at 10 MiB;
