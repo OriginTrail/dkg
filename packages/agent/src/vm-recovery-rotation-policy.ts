@@ -1,11 +1,15 @@
 import { createHash } from 'node:crypto';
 import { rememberBounded } from './bounded-map.js';
 import type { OrdinalRecoveryTarget } from './chain-reconciler.js';
+import { VmRecoveryMissingAssets } from './vm-recovery-missing-assets.js';
 
 export interface VmRecoveryRotationTarget extends OrdinalRecoveryTarget {
   readonly localCgId: string;
   readonly onChainCgId: string;
 }
+
+/** Peers that one round for a rested asset may try: one clear answer ends it. */
+const RESTED_ROUND_PEERS = 3;
 
 export type VmRecoveryTurnDecision = 'settle' | 'retain-for-stream-retry' | 'retain-for-next-pass';
 interface MutableRotationRecord {
@@ -66,15 +70,20 @@ interface RotationOptions {
   maxAdmissionCursors: number;
   maxBackoffMs: number;
   baseBackoffMs: number;
+  /** The graph's known curators. Absent, assets that no peer has are asked for at the ordinary pace. */
+  curatorPeerIds?(localCgId: string): readonly string[];
 }
 
 /** Bounded process-local rotation evidence. Network and chain work remain with the host. */
 export class VmRecoveryRotationPolicy {
   private readonly records = new Map<string, MutableRotationRecord>();
   private readonly admissionCursors = new Map<string, number>();
+  private readonly missing: VmRecoveryMissingAssets | undefined;
   readonly inspection: Pick<ReadonlyMap<string, VmReconcileRotationRecord>, 'size' | 'get' | 'has' | 'values' | 'entries'>;
 
   constructor(private readonly options: RotationOptions) {
+    const { curatorPeerIds, now } = options;
+    this.missing = curatorPeerIds && new VmRecoveryMissingAssets({ now, curatorPeerIds });
     const records = this.records;
     // A live inspection surface exposes no map mutation operations.
     this.inspection = Object.freeze({
@@ -231,12 +240,29 @@ export class VmRecoveryRotationPolicy {
   forget(target: Pick<VmRecoveryRotationTarget, 'localCgId' | 'onChainCgId' | 'ordinal'>): void { this.forgetSlot(this.slotKey(target)); }
 
   forgetSlot(key: string): void { this.records.delete(key); }
+
+  /** The positions of a graph that wait for their next round while no peer that may have them is connected. */
+  resting(localCgId: string, onChainCgId: bigint, connectedPeerIds: readonly string[]): (ordinal: number) => boolean {
+    this.missing?.noteConnected(localCgId, connectedPeerIds);
+    const slot = { localCgId, onChainCgId: onChainCgId.toString() };
+    return (ordinal) => this.missing?.rests({ ...slot, ordinal }, connectedPeerIds) === true;
+  }
+
+  /** The asked peer does not have the asset. One that rests now gives its record to another. */
+  noteMissing(target: VmRecoveryRotationTarget, peerId: string): void {
+    if (this.missing?.noteMissing(target, peerId)) this.forget(target);
+  }
+
+  /** The chain has another version of the asset. */
+  wake(ual: string): void { this.missing?.wake(ual); }
+
   forgetGraph(localCgId: string): void {
+    this.missing?.forgetGraph(localCgId);
     this.admissionCursors.delete(localCgId);
     const prefix = `${localCgId}\0`;
     for (const key of this.records.keys()) if (key.startsWith(prefix)) this.records.delete(key);
   }
-  clear(): void { this.records.clear(); this.admissionCursors.clear(); }
+  clear(): void { this.records.clear(); this.admissionCursors.clear(); this.missing?.clear(); }
 
   recordAttempt(target: VmRecoveryRotationTarget, peerId: string, capturedRecord: VmReconcileRotationRecord): void {
     const key = this.slotKey(target);
@@ -244,6 +270,7 @@ export class VmRecoveryRotationPolicy {
     if (this.options.closed() || !record || record !== capturedRecord || record.fingerprint !== this.fingerprint(target)) return;
     record.lastAttemptedPeerId = peerId;
     record.attemptedPeerIds.add(peerId);
+    this.missing?.noteAsked(target, peerId);
     record.collectionDeadlineAt = this.options.now() + this.options.maxBackoffMs;
     this.touch(key, record);
   }
@@ -308,14 +335,15 @@ export class VmRecoveryRotationPolicy {
     }
 
     if (!record) {
+      const round = this.missing?.nextRound(target, candidatePeerIds);
       const nextRecord: MutableRotationRecord = {
         localCgId: target.localCgId,
         onChainCgId: target.onChainCgId,
         ordinal: target.ordinal,
         fingerprint,
         phase: 'collecting',
-        candidatePeerIds: new Set(candidatePeerIds),
-        attemptedPeerIds: new Set(),
+        candidatePeerIds: new Set(round ?? candidatePeerIds),
+        attemptedPeerIds: new Set(round?.slice(RESTED_ROUND_PEERS)),
         cleanAbsentPeerIds: new Set(),
         curatorRosterConfirmed,
         collectionDeadlineAt: now + this.options.maxBackoffMs,
