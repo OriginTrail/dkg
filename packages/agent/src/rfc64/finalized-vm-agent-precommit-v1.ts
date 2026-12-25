@@ -73,10 +73,12 @@ export interface Rfc64FinalizedVmAgentPrecommitHandlerV1 {
 
 /**
  * The chain read of a precommit covers every asset of the graph while the
- * graph's shares wait. When it fails after this long (a large graph on a slow
- * or rate-limited endpoint), the next tries would most likely end the same way.
+ * graph's shares wait. On a rate-limited endpoint it is given 25 seconds, else
+ * 60. When a large graph has used them up, the next tries would most likely end
+ * the same way. A single request that timed out earlier does not count, nor
+ * does any other reason, such as a list that lacks an asset.
  */
-const LONG_CHAIN_READ_MS_V1 = 20_000;
+const LONG_CHAIN_READ_MS_V1 = 24_000;
 /** For how long the heads of such a graph are then refused before anything is held or written. */
 const LONG_CHAIN_READ_PAUSE_MS_V1 = 600_000;
 
@@ -148,7 +150,8 @@ export function createRfc64FinalizedVmAgentPrecommitV1(
           return await readSnapshot(request, consume);
         } catch (cause) {
           const endedAt = performance.now();
-          if (!signal.aborted && endedAt - startedAt >= LONG_CHAIN_READ_MS_V1) {
+          const timedOut = (cause as { code?: unknown } | null)?.code === 'rpc-timeout';
+          if (timedOut && !signal.aborted && endedAt - startedAt >= LONG_CHAIN_READ_MS_V1) {
             readPausedUntil.set(plan.catalogScope.contextGraphId, endedAt + LONG_CHAIN_READ_PAUSE_MS_V1);
           }
           throw cause;
