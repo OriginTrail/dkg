@@ -44,12 +44,15 @@ export function graphScopedSyncOnConnectPeerOutcome(
 
 /**
  * Coalesce the graphs whose accepted authority changed within one quiet
- * window into a single catch-up. Each new graph restarts the window, as the
- * peer-wide catch-up did before it was scoped.
+ * window into a single catch-up. Distinct graphs restart the quiet window, but
+ * the oldest accepted graph waits at most two windows during continuous discovery.
  */
 export class AuthorityAcceptedCatchupBatch {
-  private timer: ReturnType<typeof setTimeout> | null = null;
-  private contextGraphIds = new Set<string>();
+  private active: {
+    graphs: Set<string>;
+    quiet: ReturnType<typeof setTimeout>;
+    deadline: ReturnType<typeof setTimeout>;
+  } | null = null;
 
   constructor(
     private readonly delayMs: number,
@@ -57,16 +60,25 @@ export class AuthorityAcceptedCatchupBatch {
   ) {}
 
   add(contextGraphId: string): void {
-    this.contextGraphIds.add(contextGraphId);
-    if (this.timer !== null) clearTimeout(this.timer);
-    const timer = setTimeout(() => {
-      if (this.timer !== timer) return;
-      this.timer = null;
-      const contextGraphIds = this.contextGraphIds;
-      this.contextGraphIds = new Set();
-      this.run(contextGraphIds);
-    }, this.delayMs);
-    (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
-    this.timer = timer;
+    if (this.active) {
+      if (this.active.graphs.has(contextGraphId)) return;
+      this.active.graphs.add(contextGraphId);
+      this.active.quiet.refresh();
+      return;
+    }
+    const quiet = setTimeout(this.flush, this.delayMs);
+    const deadline = setTimeout(this.flush, 2 * this.delayMs);
+    quiet.unref?.();
+    deadline.unref?.();
+    this.active = { graphs: new Set([contextGraphId]), quiet, deadline };
   }
+
+  private readonly flush = (): void => {
+    const batch = this.active;
+    if (!batch) return;
+    this.active = null;
+    clearTimeout(batch.quiet);
+    clearTimeout(batch.deadline);
+    this.run(batch.graphs);
+  };
 }

@@ -1,3 +1,4 @@
+import type { PeerQueueRetries } from '../../src/sync/on-connect/attempt-accounting.js';
 import { PeerSyncSession } from '../../src/sync/peer-sync-session.js';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { PeerSyncSessionTestDriver } from './peer-sync-session-driver.js';
@@ -40,7 +41,11 @@ interface SyncOnConnectPrivateSeam {
   rfc64SwmRecoveryCoordinatorV1: Rfc64CoordinatorTestPort;
 }
 
-type PublicDKGAgent = Pick<DKGAgent, keyof DKGAgent>;
+// The fixture is the real agent with selected private collaborators exposed.
+type PublicDKGAgent = {
+  [K in keyof DKGAgent]: K extends 'queueSyncFromPeerOnConnect' | 'getSyncOnConnectPeerScheduler' | 'trySyncFromPeer'
+    ? OmitThisParameter<DKGAgent[K]> : DKGAgent[K];
+};
 
 export type SyncOnConnectTestAgent = Omit<
   PublicDKGAgent,
@@ -54,14 +59,14 @@ export function asSyncOnConnectTestAgent(agent: DKGAgent): SyncOnConnectTestAgen
 
 export function createSyncOnConnectPeerJobRunnerForTest(
   agent: SyncOnConnectTestAgent,
-  remotePeer: string,
+  remotePeer: string, admission?: 'retained', retries?: PeerQueueRetries,
 ): SyncOnConnectPeerJobRunner<Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>> {
   const internalAgent = agent as unknown as {
     createSyncOnConnectPeerJobRunner: (
-      peerId: string,
+      peerId: string, options: { admission?: 'retained'; retries?: PeerQueueRetries },
     ) => SyncOnConnectPeerJobRunner<Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>>;
   };
-  return internalAgent.createSyncOnConnectPeerJobRunner(remotePeer);
+  return internalAgent.createSyncOnConnectPeerJobRunner(remotePeer, { admission, retries });
 }
 
 /** Open a production-shaped peer-sync session for tests that bypass start(). */
@@ -71,14 +76,14 @@ export function resetPeerSyncSessionForTest(
   const internalAgent = agent as unknown as {
     createSyncOnConnectPeerJobRunner: (
       peerId: string,
-      options?: Record<string, never>,
+      options?: { admission?: 'retained'; retries?: PeerQueueRetries },
       session?: PeerSyncSession,
     ) => SyncOnConnectPeerJobRunner<Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>>;
   };
   const session = new PeerSyncSession({
-    createJob: (remotePeer, owningSession) => internalAgent.createSyncOnConnectPeerJobRunner(
+    createJob: (remotePeer, owningSession, admission, retries) => internalAgent.createSyncOnConnectPeerJobRunner(
       remotePeer,
-      {},
+      { admission, retries },
       owningSession,
     ),
     onInternalError: () => undefined,
@@ -98,10 +103,13 @@ export function peerSyncSessionDriver(
 /** Install scheduler behavior when a fresh, unseeded test session is constructed. */
 export function installPeerSyncSessionSchedulerForTest(
   agent: SyncOnConnectTestAgent,
-  callbacks: SyncOnConnectPeerSchedulerCallbacks<Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>>,
+  callbacks: Extract<SyncOnConnectPeerSchedulerCallbacks<Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>>, { createJob: unknown }>,
 ): PeerSyncSession {
   const previous = agent.peerSyncSession;
-  const session = new PeerSyncSession(callbacks);
+  const session = new PeerSyncSession({
+    createJob: (peer, _session, admission, retries) => callbacks.createJob(peer, admission === 'retained', retries),
+    onInternalError: callbacks.onInternalError,
+  });
   previous.close();
   agent.peerSyncSession = session;
   return session;
