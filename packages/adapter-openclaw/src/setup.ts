@@ -425,7 +425,7 @@ export interface DkgConfigOverrides {
  * rotations propagate, or (b) a coincidence where the operator picked the same
  * value — in which case dropping it is still functionally a no-op (the
  * resolver will re-derive the same value at runtime). `autoUpdate.enabled` is
- * kept regardless: status/telemetry endpoints read it directly without
+ * kept regardless: `dkg doctor` reads it from the config alone, without
  * falling back to the network value.
  */
 function pruneNetworkPinnedDefaults(
@@ -545,8 +545,8 @@ export function writeDkgConfig(
   // rotated. Strip any field whose value equals the current network default
   // (= clearly a stale auto-copy, never a deliberate override). Real
   // operator customisations (e.g. private RPC) won't match a default and
-  // are left intact. `autoUpdate.enabled` is kept regardless because the
-  // status/telemetry consumers below depend on it being present.
+  // are left intact. `autoUpdate.enabled` is kept regardless because
+  // `dkg doctor` reads it from the config alone.
   pruneNetworkPinnedDefaults(existing, network);
 
   // Delegate the agent-agnostic field-level merge + write to dkg-core.
