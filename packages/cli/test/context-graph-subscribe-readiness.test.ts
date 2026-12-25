@@ -852,8 +852,10 @@ describe('context graph subscribe readiness requires authoritative metadata', ()
       },
     });
 
-    expect(result.response.catchup).toMatchObject({
+    expect(result.response.catchup).toEqual({
       status: 'queued',
+      includeWorkspace: true,
+      includeSharedMemory: true,
       jobId: expect.any(String),
     });
     expect(result.runRequests).toEqual([{
@@ -1437,7 +1439,9 @@ describe('context graph subscribe readiness requires authoritative metadata', ()
       },
     });
 
-    expect(result.response.catchup.status).toBe('done');
+    expect(result.response.catchup).toEqual({
+      status: 'done', includeWorkspace: true, includeSharedMemory: true, jobId: result.job.jobId,
+    });
     expect(result.runCalls).toBe(0);
     expect(result.job.status).toBe('done');
     expect(result.patches).toEqual([]);
