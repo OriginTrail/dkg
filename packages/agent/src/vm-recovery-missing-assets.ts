@@ -20,6 +20,8 @@ export const VM_MISSING_ASSET_FOUND_QUESTIONS = 20;
 export const VM_MISSING_ASSET_FOUND_QUESTIONS_PER_PASS = 8;
 /** How long a peer that gave no answer is left alone, for all older missing assets of a graph. */
 export const VM_MISSING_ASSET_UNDECIDED_PAUSE_MS = 15 * 60_000;
+/** The first such pause for a peer that has such questions left. It doubles until it is as long as the others'. */
+export const VM_MISSING_ASSET_FOUND_PAUSE_MS = 30_000;
 /** A store write leads to a look at one resting asset at most this often: sync writes the rows of a share that is already here again. */
 export const VM_MISSING_ASSET_STORED_LOOK_MS = 60 * 60_000;
 /** Assets remembered; one beyond that is asked for at the ordinary pace. */
@@ -61,6 +63,8 @@ interface MissingAssetPeer {
   turnAt: number;
   /** Set while it gives no answer: when it is asked again. */
   askAgainAt: number;
+  /** How many pauses in a row it has had for that. */
+  unanswered: number;
   /** When it last had an older missing asset, and the questions left for that reason. */
   foundAt: number;
   questions: number;
@@ -97,7 +101,8 @@ interface MissingAssetGraph {
  * A peer that has one of these assets may have more: twenty questions to it are due
  * at once, for assets that it was last asked for before that. They use no turns. A
  * pass asks eight of them at most, so a fresh asset has its place in it, and the
- * next pass follows at once. They wait while the peer gives no answer.
+ * next pass follows at once. While the peer gives no answer, it gets one of them after
+ * half a minute, and then after pauses that double; the others have their turns.
  *
  * A peer that was busy, could not be reached or broke off is asked again every
  * quarter of an hour, and when a pass sees it connected again. While it gives no
@@ -124,6 +129,9 @@ export class VmRecoveryMissingAssets {
         author: target.ual.split('/')[1]?.toLowerCase() ?? '', askedAt: new Map(), undecided: new Set(),
       };
     const graph = this.graph(target.localCgId), peer = peerOf(graph, peerId);
+    // Others that it was asked in the same pause count with the first one.
+    if (now >= peer.askAgainAt) peer.unanswered += 1;
+    const pause = peer.questions > 0 ? VM_MISSING_ASSET_FOUND_PAUSE_MS * 2 ** (peer.unanswered - 1) : Infinity;
     if (this.isOlder(asset)) {
       peer.turnAt = now;
       if (peer.questions > 0 && askedAt(asset, peerId) < peer.foundAt) peer.questions -= 1;
@@ -135,7 +143,7 @@ export class VmRecoveryMissingAssets {
       if (left.length > 0) graph.plan.set(slotKey(target), left);
       else graph.plan.delete(slotKey(target));
     }
-    peer.askAgainAt = now + VM_MISSING_ASSET_UNDECIDED_PAUSE_MS;
+    peer.askAgainAt = now + Math.min(pause, VM_MISSING_ASSET_UNDECIDED_PAUSE_MS);
     rememberBounded(asset.askedAt, peerId, now, MAX_PEERS);
     asset.undecided.add(peerId);
     // A pass looks at the store before it asks a peer.
@@ -145,7 +153,7 @@ export class VmRecoveryMissingAssets {
 
   /** A peer that was asked does not have the asset. */
   noteMissing(target: MissingAssetTarget, peerId: string): void {
-    peerOf(this.graph(target.localCgId), peerId).askAgainAt = 0;
+    noteAnswer(peerOf(this.graph(target.localCgId), peerId));
     const asset = this.current(target);
     if (!asset) return;
     asset.undecided.delete(peerId);
@@ -155,7 +163,7 @@ export class VmRecoveryMissingAssets {
   /** A peer that was asked had the asset, so this node holds it now and may have forgotten it already. */
   noteFound(target: MissingAssetTarget, peerId: string, askedInTurns: boolean): void {
     const peer = peerOf(this.graph(target.localCgId), peerId);
-    peer.askAgainAt = 0;
+    noteAnswer(peer);
     if (askedInTurns) {
       peer.foundAt = this.options.now();
       peer.questions += VM_MISSING_ASSET_FOUND_QUESTIONS;
@@ -190,9 +198,9 @@ export class VmRecoveryMissingAssets {
 
     let room = VM_MISSING_ASSET_FOUND_QUESTIONS_PER_PASS;
     for (const { peerId, askAgainAt, foundAt, questions } of peers) {
-      // While it gives no answer, the turns go on for it and for the others.
-      if (room === 0 || questions === 0 || askAgainAt > 0) continue;
-      const next = due(peerId, (asset) => askedAt(asset, peerId) < foundAt).slice(0, Math.min(questions, room));
+      // While it gives no answer, it gets one of them after each pause, and the others have their turns.
+      if (room === 0 || questions === 0 || now < askAgainAt) continue;
+      const next = due(peerId, (asset) => askedAt(asset, peerId) < foundAt).slice(0, askAgainAt > 0 ? 1 : Math.min(questions, room));
       if (next.length === 0) peerOf(graph, peerId).questions = 0;
       for (const [key] of next) add(key, peerId);
       room -= next.length;
@@ -314,9 +322,14 @@ function askAgainFrom(asset: MissingAsset, peerId: string): number {
 }
 
 function peerOf(graph: MissingAssetGraph, peerId: string): MissingAssetPeer {
-  const peer = graph.peers.get(peerId) ?? { turnAt: 0, askAgainAt: 0, foundAt: 0, questions: 0 };
+  const peer = graph.peers.get(peerId) ?? { turnAt: 0, askAgainAt: 0, unanswered: 0, foundAt: 0, questions: 0 };
   rememberBounded(graph.peers, peerId, peer, MAX_PEERS);
   return peer;
+}
+
+function noteAnswer(peer: MissingAssetPeer): void {
+  peer.askAgainAt = 0;
+  peer.unanswered = 0;
 }
 
 /** Lets the memory see each store write that may have changed something, after its other observer. */
