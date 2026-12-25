@@ -172,6 +172,13 @@
     "command": "pnpm test:devnet:rfc64-evidence"
   },
   {
+    "pattern": "devnet/*/automated.test.ts",
+    "lane": "devnet",
+    "reason": "Each suite of devnet/suites.json runs every night on a devnet of its own (network-tests.yml); by hand against a running devnet",
+    "cadence": "nightly/manual",
+    "command": "resolve"
+  },
+  {
     "pattern": "devnet/**",
     "lane": "devnet",
     "reason": "Developer and certification suites; suite manifest and root scripts document prerequisites",
@@ -354,8 +361,8 @@
   {
     "pattern": "scripts/*test*.sh",
     "lane": "devnet",
-    "reason": "Executable shell test drivers; each script documents its node, chain and environment prerequisites",
-    "cadence": "manual",
+    "reason": "Executable shell test drivers; each script documents its node, chain and environment prerequisites, and devnet/suites.json says which ones run every night",
+    "cadence": "nightly/manual",
     "command": "bash {file}"
   },
   {
@@ -394,8 +401,8 @@
   {
     "pattern": "scripts/*soak*.sh",
     "lane": "devnet",
-    "reason": "Long-running operator soak drivers for isolated devnets; prerequisites are documented by each script",
-    "cadence": "manual",
+    "reason": "Long-running operator soak drivers for isolated devnets; prerequisites are documented by each script, and devnet/suites.json says which ones run every night",
+    "cadence": "nightly/manual",
     "command": "bash {file}"
   },
   {
