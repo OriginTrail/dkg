@@ -252,7 +252,7 @@ describe('POST /api/context-graph/register — effective publishPolicy resolutio
     }, 'create').finally(() => vi.restoreAllMocks());
     expect(status).toBe(200);
     expect(json).toMatchObject({
-      created: 'new-cg', registered: false, registerError: 'Nothing was sent.', registerErrorStatus, hint: expect.stringMatching(hint),
+      created: 'new-cg', registered: false, registerError: 'Nothing was sent.', registerErrorStatus, registerErrorCode: code, hint: expect.stringMatching(hint),
     });
   });
 

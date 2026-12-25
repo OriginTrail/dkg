@@ -879,7 +879,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           uri: `did:dkg:context-graph:${id}`,
           registered: false,
           registerError: regMsg,
-          ...(classified ? { registerErrorStatus: classified.status } : {}),
+          ...(classified ? { registerErrorStatus: classified.status, registerErrorCode: classified.body?.code } : {}),
           hint: regErr?.code === 'CONTEXT_GRAPH_NAME_TAKEN'
             ? 'CG created locally. Its name is on chain and cannot be used from this node: registerError says what to do.'
             : 'CG created locally. Use POST /api/context-graph/register to retry on-chain registration.',

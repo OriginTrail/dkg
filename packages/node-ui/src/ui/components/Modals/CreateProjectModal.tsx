@@ -194,7 +194,10 @@ export function CreateProjectModal({ open, onClose }: CreateProjectModalProps) {
         const registrationWarningMessage =
           `On-chain registration failed: ${result.registerError ?? 'unknown error'}. ` +
           `Project is created locally and usable for everything except Verifiable Memory publishing. ` +
-          `Retry registration from the project's Settings when ready.`;
+          // Trying again can't help with a taken name: the node's hint says what does.
+          (result.registerErrorCode === 'CONTEXT_GRAPH_NAME_TAKEN'
+            ? result.hint ?? ''
+            : `Retry registration from the project's Settings when ready.`);
         console.warn('[CreateProjectModal]', registrationWarningMessage);
         setRegistrationWarning(registrationWarningMessage);
       }

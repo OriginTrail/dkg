@@ -154,6 +154,33 @@ describe('CreateProjectModal partial registration flow', () => {
     expect(useProjectsStore.getState().activeProjectId).toBe(cgId);
     expect(container!.querySelector('[data-testid="wire-workspace"]')).toBeTruthy();
     expect(container!.textContent).toContain('On-chain registration failed: rpc unavailable');
+    expect(container!.textContent).toContain("Retry registration from the project's Settings when ready.");
+  });
+
+  it('gives no advice to retry when the name is taken, and shows the hint of the node', async () => {
+    createContextGraphMock.mockResolvedValue({
+      created: cgId,
+      registered: false,
+      registerError: 'Its name is on chain as 7. Use another id.',
+      registerErrorStatus: 403,
+      registerErrorCode: 'CONTEXT_GRAPH_NAME_TAKEN',
+      hint: 'CG created locally. Its name cannot be used from this node.',
+    });
+    await renderModal();
+    await act(async () => {
+      setInputValue(container!.querySelector('input[type="text"]') as HTMLInputElement, 'Partial Registration');
+      (container!.querySelector('input[type="checkbox"]') as HTMLInputElement).click();
+    });
+    await flush();
+    await act(async () => {
+      findCreateButton().dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    await flush();
+
+    expect(container!.textContent).toContain('On-chain registration failed: Its name is on chain as 7. Use another id.');
+    expect(container!.textContent).toContain('CG created locally. Its name cannot be used from this node.');
+    expect(container!.textContent).not.toContain('Retry registration');
   });
 
   // ─────────────────────────────────────────────────────────────────────
