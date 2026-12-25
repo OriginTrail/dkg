@@ -16,6 +16,7 @@ import {
   TypedEventBus,
   createGraphKnowledgeAssetScope,
   decodeStorageACK,
+  decodeUpdateIntent,
   encodeUpdateIntent,
   generateEd25519Keypair,
   isStorageACKDecline,
@@ -160,6 +161,8 @@ interface RunGraphUpdateOptions {
   publicQuads: Quad[];
   privateQuads?: Quad[];
   fromSharedMemory?: boolean;
+  stageOperation?: boolean;
+  observeRequest?: (wire: Uint8Array) => void;
 }
 
 async function runGraphUpdate(
@@ -167,6 +170,8 @@ async function runGraphUpdate(
     publicQuads,
     privateQuads = [],
     fromSharedMemory = false,
+    stageOperation = false,
+    observeRequest,
   }: RunGraphUpdateOptions,
   receiverStore = new OxigraphStore(),
 ): Promise<GraphUpdateRun> {
@@ -209,7 +214,10 @@ async function runGraphUpdate(
   const handler = createHandler({ store: receiverStore });
   const collector = new ACKCollector({
     gossipPublish: async () => {},
-    sendP2P: async (_peerId, _protocol, data) => handler.updateHandler(data, PEER),
+    sendP2P: async (_peerId, _protocol, data) => {
+      observeRequest?.(data);
+      return handler.updateHandler(data, PEER);
+    },
     getConnectedCorePeers: () => ['core-1'],
     verifyIdentity: async () => true,
     log: () => {},
@@ -255,7 +263,17 @@ async function runGraphUpdate(
   };
 
   let result: PublishResult;
-  if (fromSharedMemory) {
+  if (stageOperation) {
+    const stagedOperation = await publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      contextGraphId: SOURCE_CG_ID, shareOperationId: 'direct-update',
+      kaUal: UAL, assertionVersion: 2, quads: publicQuads,
+      privateTripleCount: privateQuads.length, privateMerkleRoot: privateRoot,
+      publisherPeerId: 'publisher-peer', agentAddress: AUTHOR,
+    });
+    result = await publisher.updateKnowledgeAssetFromStagedSharedWorkingMemoryV1(KA_ID, {
+      ...commonOptions, privateQuads, stagedOperation,
+    });
+  } else if (fromSharedMemory) {
     await store.insert(publicQuads.map((quad) => ({ ...quad, graph: EXACT_SWM_GRAPH })));
     result = await publisher.updateKnowledgeAssetFromSharedMemory(KA_ID, commonOptions);
   } else {
@@ -498,6 +516,34 @@ describe('StorageACKHandler graph-scoped updates', () => {
     expect(result.status).toBe('confirmed');
     expect(params.newTokenAmount).toBe(1000n);
     expect(sentTokenAmount).toBe(1000n);
+  });
+
+  it('confirms a staged /api/update on an empty core without forwarding the private partition', async () => {
+    // Mirror agent.update: the local immutable operation is the source, not
+    // the receiving core's SWM (which the previous publish drained).
+    const subject = 'urn:bob';
+    const requests: Buffer[] = [];
+    const { result, params, privateRoot } = await runGraphUpdate({
+      stageOperation: true,
+      publicQuads: [{ subject, predicate: 'urn:name', object: '"Bob"', graph: '' }],
+      privateQuads: [
+        { subject, predicate: 'urn:email', object: '"bob@secret.test"', graph: '' },
+        { subject, predicate: 'urn:phone', object: '"555-PRIVATE"', graph: '' },
+      ],
+      observeRequest: wire => requests.push(Buffer.from(wire)),
+    });
+    expect(result.status).toBe('confirmed');
+    expect(params.privateMerkleRoot).toEqual(privateRoot);
+    expect(params.privateTripleCount).toBe(2);
+    expect(requests.length).toBeGreaterThan(0);
+    for (const wire of requests) {
+      // The receiving core records the count it is sent, not the publisher's own.
+      expect(decodeUpdateIntent(wire)).toMatchObject({ publicTripleCount: 1, privateTripleCount: 2 });
+      expect(wire.includes('urn:name')).toBe(true);
+      for (const term of ['urn:email', 'urn:phone', 'bob@secret.test', '555-PRIVATE']) {
+        expect(wire.includes(term)).toBe(false);
+      }
+    }
   });
 
   it('inlines an exact-limit public-only graph update', async () => {
