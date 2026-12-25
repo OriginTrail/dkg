@@ -31,12 +31,14 @@ describe('installOntology', () => {
   let calls: FetchCall[];
   let failAtomicShare: boolean;
   let discardAnswer: { status: number; body: Record<string, string> } | undefined;
+  let reopenAnswer: { status: number; body: Record<string, string> } | Error | undefined;
 
   beforeEach(() => {
     originalFetch = globalThis.fetch;
     calls = [];
     failAtomicShare = false;
     discardAnswer = undefined;
+    reopenAnswer = undefined;
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = String(input);
       const body = init?.body ? JSON.parse(String(init.body)) : {};
@@ -44,6 +46,11 @@ describe('installOntology', () => {
 
       if (path.endsWith('/wm/discard') && discardAnswer) {
         return new Response(JSON.stringify(discardAnswer.body), { status: discardAnswer.status });
+      }
+
+      if (path.endsWith('/wm/pull-from') && reopenAnswer) {
+        if (reopenAnswer instanceof Error) throw reopenAnswer;
+        return new Response(JSON.stringify(reopenAnswer.body), { status: reopenAnswer.status });
       }
 
       if (path.endsWith('/wm/write')) {
@@ -128,6 +135,27 @@ describe('installOntology', () => {
     discardAnswer = { status: 409, body: { code: 'LEGACY_KA_READ_ONLY', error: 'Legacy root-scoped Knowledge Assets are read-only' } };
     await expect(installOntology('team-cg', 'pkm')).rejects.toThrow('read-only');
     expect(calls.map((call) => call.path)).toEqual(['/api/sub-graph/create', '/api/knowledge-assets/project-ontology/wm/discard']);
+  });
+
+  const noDraft = { status: 409, body: { code: 'KA_WM_LIFECYCLE_REQUIRED', error: 'not an active Working Memory draft; reopen it' } };
+
+  it.each(['UNSEALED_PULL_FROM_BLOCKED', 'PULL_FROM_EMPTY_SOURCE'])('writes a new draft when the reopen answers %s: there is no shared version', async (code) => {
+    discardAnswer = noDraft;
+    reopenAnswer = { status: 409, body: { code, error: 'nothing to reopen' } };
+    await expect(installOntology('team-cg', 'pkm')).resolves.toMatchObject({ tripleCount: 21 });
+    expect(calls.map((call) => call.path.split('/').slice(-2).join('/'))).toEqual(['sub-graph/create', 'wm/discard', 'wm/pull-from', 'wm/write', 'swm/share']);
+  });
+
+  it.each([
+    ['a busy node', { status: 503, body: { code: 'STORE_BUSY', error: 'The store is busy' } }, 'The store is busy'],
+    ['a missing permission', { status: 403, body: { error: 'Not allowed to write' } }, 'Not allowed to write'],
+    ['a share that is not finished', { status: 409, body: { code: 'KA_PROMOTE_RECOVERY_REQUIRED', error: 'an unfinished promote' } }, 'an unfinished promote'],
+    ['a lost connection', new TypeError('Failed to fetch'), 'Failed to fetch'],
+  ])('stops with the error when the reopen fails because of %s', async (_what, answer, message) => {
+    discardAnswer = noDraft;
+    reopenAnswer = answer;
+    await expect(installOntology('team-cg', 'pkm')).rejects.toThrow(message);
+    expect(calls.at(-1)!.path).toContain('/wm/pull-from');
   });
 
   it('propagates atomic share failure instead of reporting a local-only install as successful', async () => {
