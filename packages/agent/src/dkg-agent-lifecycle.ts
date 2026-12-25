@@ -2667,6 +2667,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
             }
             trustedDecisionInProgress = true;
+            const approvedJoin = await this.approvedJoinSubscription(contextGraphId, approvedAddr);
+            // The request stays pending, so a new subscription asks again.
+            if (approvedJoin.withdrawn()) return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
             const decisionApplied = await this.applyRequesterJoinDecision(
               contextGraphId,
               approvedAddr,
@@ -2710,7 +2713,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
                 onChainHash: wireOnlySubscription.wireId,
               } : {}),
               ...existingApprovedSubscription,
-              syncMode: 'always-on',
+              syncMode: approvedJoin.syncMode(),
               subscribed: true,
               pendingMeta: true,
               metaSynced: false,
@@ -2774,6 +2777,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               }
               throw error;
             }
+            if (approvedJoin.withdrawn()) {
+              await this.restoreRequesterJoinDecisionAfterFailedApply(contextGraphId, approvedAddr, requestGeneration, 'approved');
+              return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
+            }
             this.preferredSyncPeers.set(contextGraphId, peerId.toString());
             // Curator just confirmed `approvedAddr` is the principal — record
             // it before the sync kick so the first post-approval request claims
@@ -2790,9 +2797,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             // no spurious denial. Other gossip topics (publish/app/
             // update/finalization) wire up immediately as before.
             const wirePredecessor = this.resolveWireOnlyContextGraphSubscription(contextGraphId);
-            this.subscribeToContextGraph(contextGraphId, {
+            const { syncMode } = this.subscribeToContextGraph(contextGraphId, {
               deferSharedMemoryGossipSubscribe: true,
-              syncMode: 'always-on',
+              syncMode: approvedSubscription.syncMode,
               // The exact approval snapshot was committed above. Scheduling
               // the ordinary background persistence here would reintroduce
               // untracked writes around the compensating transaction.
@@ -2817,7 +2824,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             // guards exist to prevent. Lex review on PR #517 round 2 + Codex.
             this.setContextGraphSubscription(
               contextGraphId,
-              approvedSubscription,
+              { ...approvedSubscription, syncMode },
               { persist: false },
             );
             if (wirePredecessor && !this.subscribedContextGraphs.has(wirePredecessor.localId)) {
@@ -3179,6 +3186,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // Subscriptions known only by an on-chain name hash sync nothing until the
     // cleartext id is found; serve and resolve names for this node's lifetime.
     this.startContextGraphNameResolution(signal);
+    this.startListedMemberJoin(signal);
     this.startPublicGraphSnapshots();
 
     // Reconnect-on-gossip: when a gossip message arrives from a peer we're
@@ -8374,7 +8382,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     subscription: ContextGraphSub,
   ): Promise<void> {
     const membershipStore = this.config.contextGraphMembershipStore;
-    const subscriptionStore = this.config.contextGraphSubscriptionStore;
+    // The stored row carries no mode and is restored as always-on, so an on-demand one is not stored.
+    const subscriptionStore = subscription.syncMode === 'on-demand' ? undefined : this.config.contextGraphSubscriptionStore;
     const normalizedPrincipalId = this.normalizeMembershipPrincipal(
       membership.principalType,
       membership.principalId,
