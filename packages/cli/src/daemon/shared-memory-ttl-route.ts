@@ -14,6 +14,36 @@ const SHARED_MEMORY_TTL_PATHS = new Set([
   '/api/settings/workspace-ttl',
 ]);
 
+/** The last change of the setting to start: the next one runs once it is done. */
+let lastChange: Promise<unknown> = Promise.resolve();
+
+/**
+ * Save a new value and use it. One change at a time, from reading the old value to using the new one: the value to go
+ * back to when a save fails is then always one that was saved, and no other change can take it away meanwhile.
+ */
+function changeSharedMemoryTtl(
+  config: DkgConfig,
+  ttlMs: number,
+  saveConfig: (config: DkgConfig) => Promise<void>,
+  use: (ttlMs: number) => void,
+): Promise<void> {
+  const change = lastChange.then(async () => {
+    // A save writes the running config as it is when its turn comes, so the value goes in before it.
+    const before = { sharedMemoryTtlMs: config.sharedMemoryTtlMs, workspaceTtlMs: config.workspaceTtlMs };
+    config.sharedMemoryTtlMs = ttlMs;
+    config.workspaceTtlMs = ttlMs;
+    try {
+      await saveConfig(config);
+    } catch (err) {
+      Object.assign(config, before);
+      throw err;
+    }
+    use(ttlMs);
+  });
+  lastChange = change.catch(() => undefined);
+  return change;
+}
+
 /**
  * Shared memory (workspace) TTL setting. Any authenticated caller may read it;
  * changing it rewrites the node's config, so a PUT requires a node-level admin
@@ -49,18 +79,7 @@ export async function handleSharedMemoryTtlSettingsRequest(input: {
       return true;
     }
     const ttlMs = Math.round(ttlDays * DAY_MS);
-    // A save writes the running config as it is when its turn comes, so the value goes in before it.
-    // When the save fails the value goes out again, unless another request has changed it meanwhile.
-    const before = { sharedMemoryTtlMs: config.sharedMemoryTtlMs, workspaceTtlMs: config.workspaceTtlMs };
-    config.sharedMemoryTtlMs = ttlMs;
-    config.workspaceTtlMs = ttlMs;
-    try {
-      await input.saveConfig(config);
-    } catch (err) {
-      if (config.sharedMemoryTtlMs === ttlMs) Object.assign(config, before);
-      throw err;
-    }
-    input.setSharedMemoryTtlMs(ttlMs);
+    await changeSharedMemoryTtl(config, ttlMs, input.saveConfig, input.setSharedMemoryTtlMs);
     jsonResponse(res, 200, { ok: true, ttlMs, ttlDays });
   } catch (err: any) {
     if (err instanceof PayloadTooLargeError) throw err;
