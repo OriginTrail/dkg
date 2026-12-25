@@ -1,0 +1,67 @@
+// What the devnet scripts written in Node share: the checks they count and the
+// node they talk to.
+import { join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { brief, openDevnet, waitFor } from './member-sharing/devnet.mjs';
+import { parseObservation } from './qa/query-observation.mjs';
+
+export const REPO_ROOT = resolve(fileURLToPath(import.meta.url), '../../..');
+export const bare = cell => String(cell !== null && typeof cell === 'object' ? cell.value ?? '' : cell ?? '').replace(/^<|>$/g, '');
+
+/** Counts checks. A check passes when its work returns, with what it saw, and fails when it throws. */
+export function checkRun(print = console.log) {
+  let passed = 0, failed = 0;
+  return {
+    async check(name, work) {
+      try {
+        const seen = await work();
+        passed += 1;
+        print(`  PASS: ${name}${seen ? ` (${seen})` : ''}`);
+        return true;
+      } catch (error) {
+        failed += 1;
+        print(`  FAIL: ${name}: ${error?.message ?? error}`);
+        return false;
+      }
+    },
+    /** The exit code: 0 only when something was checked and nothing failed. */
+    finish() {
+      print(`${passed} passed, ${failed} failed`);
+      return passed > 0 && failed === 0 ? 0 : 1;
+    },
+  };
+}
+
+/** Waits until `look` answers { ok: true }; throws with what it saw last. */
+export async function until(look, seconds, everyMs = 2000) {
+  const last = await waitFor(look, seconds * 1000, everyMs);
+  if (!last.ok) throw new Error(`not within ${seconds}s, last seen: ${last.why}`);
+  return last;
+}
+
+/** The devnet of the environment, with the reads and the client the scripts need. */
+export function devnetFromEnv(env = process.env) {
+  const devnet = openDevnet({ repoRoot: REPO_ROOT, dir: env.DEVNET_DIR || join(REPO_ROOT, '.devnet'),
+    apiPortBase: Number(env.API_PORT_BASE || 9201), libp2pPortBase: Number(env.LIBP2P_PORT_BASE || 10001) });
+  return {
+    ...devnet,
+    /** One request that has to answer with HTTP 200; its body. */
+    async ask(node, method, path, body) {
+      const answer = await devnet.api(node, method, path, body, { timeoutMs: 180_000 });
+      if (answer.status !== 200) throw new Error(`node ${node} ${method} ${path}: ${brief(answer)}`);
+      return answer.json;
+    },
+    /** The rows of a query, or { error }: an answer that can't be read is never an empty one. */
+    async rows(node, query) {
+      const answer = await devnet.api(node, 'POST', '/api/query', query, { timeoutMs: 30_000 });
+      const read = parseObservation({ transportExit: answer.status === 0 ? 1 : 0, httpStatus: answer.status, body: answer.text,
+        format: 'api', mode: 'bindings', binding: null });
+      return read.outcome === 'PASS' ? { rows: read.rows } : { error: `${read.reason}, ${brief(answer)}` };
+    },
+    /** The CLI's own client of a node. */
+    async client(node) {
+      const { ApiClient } = await import(pathToFileURL(join(REPO_ROOT, 'packages/cli/dist/api-client.js')).href);
+      return ApiClient.connect({ connection: { home: devnet.nodeDir(node), port: 'home' } });
+    },
+  };
+}

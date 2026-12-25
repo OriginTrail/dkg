@@ -1,11 +1,17 @@
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { summarizeComprehensive } from './comprehensive-result.mjs';
 import { basename, dirname, join } from 'node:path';
+// How many warnings of one suite REPORT.md quotes; all of them are in warnings/<suite>.txt.
+const QUOTED_WARNINGS = 20;
 const [file, start, end, branch, commit, partial, interrupted, phase, filters] = process.argv.slice(2);
-const input = readFileSync(0, 'utf8').trim();
+function warningsOf(id) {
+  try { return readFileSync(join(dirname(file), 'warnings', `${id}.txt`), 'utf8').split('\n').filter(Boolean); }
+  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+}
+const input = readFileSync(0, 'utf8').replace(/\n+$/, '');
 const suites = input ? input.split('\n').map(line => {
-  const [id, group, result, elapsed, log, command] = line.split('\t');
-  return { id, group, result, elapsedSeconds: Number(elapsed), log: log ?? '', command: command ?? '' };
+  const [id, group, result, elapsed, log, command, note] = line.split('\t');
+  return { id, group, result, elapsedSeconds: Number(elapsed), log: log ?? '', command: command ?? '', note: note ?? '', warnings: warningsOf(id) };
 }) : [];
 const result = summarizeComprehensive(suites, { partial: partial === '1', interrupted: interrupted === '1' });
 const report = {
@@ -25,10 +31,18 @@ if (phase === 'complete') {
     `- **Filters**: ${report.filters.join(', ') || '(none)'}`, '', '## Summary', '',
     '| | count |', '|---|---|',
     ...Object.entries(result.totals).map(([key, value]) => `| ${key.toUpperCase()} | ${value} |`),
-    '', '## Suites', '', '| id | group | result | elapsed | log |', '|---|---|---|---:|---|',
-    ...suites.map(s => `| \`${s.id}\` | ${s.group} | ${s.result} | ${s.elapsedSeconds}s | \`${basename(s.log)}\` |`), '',
+    '', '## Suites', '', '| id | group | result | elapsed | warnings | note | log |', '|---|---|---|---:|---:|---|---|',
+    ...suites.map(s => `| \`${s.id}\` | ${s.group} | ${s.result} | ${s.elapsedSeconds}s | ${s.warnings.length} | ${s.note} | \`${basename(s.log)}\` |`), '',
   ];
-  for (const suite of suites.filter(s => s.result.startsWith('FAIL:'))) {
+  const warned = suites.filter(s => s.warnings.length > 0);
+  lines.push('## Warnings and checks not run', '', ...(warned.length ? [] : ['(none)', '']));
+  for (const { id, warnings } of warned) {
+    const more = warnings.length - QUOTED_WARNINGS;
+    lines.push(`### ${id}: ${warnings.length}`, '', '```', ...warnings.slice(0, QUOTED_WARNINGS).map(line => line.slice(0, 300)),
+      ...(more > 0 ? [`(${more} more in warnings/${id}.txt)`] : []), '```', '');
+  }
+  // A skipped suite says in its log why it did not run.
+  for (const suite of suites.filter(s => s.result.startsWith('FAIL:') || s.result === 'SKIPPED')) {
     let tail;
     try { tail = readFileSync(suite.log, 'utf8').trimEnd().split('\n').slice(-25).join('\n'); }
     catch { tail = '(no log)'; }

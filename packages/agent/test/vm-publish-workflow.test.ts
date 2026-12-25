@@ -254,6 +254,8 @@ describe('the way on from a seal for another chain or deployment', () => {
     advice: 'First check which deployment (Hub) this node is configured for. If it moved on purpose, create a new asset. '
       + 'If only the contract was replaced, the author can replace the seal: share any newer edits, re-open the shared copy with '
       + 'wm/pull-from (layer "swm"), then finalize, share and publish. Finalizing alone keeps this seal.' };
+  // The contract differs as well: the advice is still the one for another chain.
+  const otherChainAndContract = { ...otherChain, target: new DeploymentChain(100n, `0x${'22'.repeat(20)}`) };
   const literals = (part: Quad[]) => [...new Set(part.filter(quad => quad.object.startsWith('"')).map(quad => quad.object.slice(1, -1)))].sort();
 
   async function startNode(store: OxigraphStore, chain: DeploymentChain, kaNumberAllocator = makeTestKaNumberAllocator()) {
@@ -395,8 +397,9 @@ describe('the way on from a seal for another chain or deployment', () => {
     } finally { await store.close(); }
   });
 
-  it('sends the author of an asset for another chain to a new asset', async () => {
-    const { target, refusal, advice } = otherChain;
+  it.each([
+    ['another chain', otherChain], ['another chain and contract', otherChainAndContract],
+  ])('sends the author of an asset for %s to a new asset', async (_case, { target, refusal, advice }) => {
     const { store, create, write, finalize, share, publish, expectPublishedSealFor } = await staleSeal(target, 'shared');
     try {
       const refused = await publish().catch((error: Error) => error);
@@ -422,7 +425,9 @@ describe('the way on from a seal for another chain or deployment', () => {
     } finally { await store.close(); }
   });
 
-  it.each([otherChain, otherDeployment])('a queued publish records the refusal and the advice in its job: $refusal', async ({ target, refusal, advice }) => {
+  it.each([
+    ['another chain', otherChain], ['another chain and contract', otherChainAndContract], ['another contract', otherDeployment],
+  ])('a queued publish of an asset for %s records the refusal and the advice in its job', async (_case, { target, refusal, advice }) => {
     const { store, agent } = await staleSeal(target, 'shared');
     const send = vi.spyOn(agent.publisher, 'publish');
     const queue = new TripleStoreAsyncLiftPublisher(store, { knowledgeAssetVmPublishHandler: {

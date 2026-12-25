@@ -272,7 +272,7 @@ export {
 } from './verify-collector.js';
 export { VerifyProposalHandler, type VerifyProposalHandlerDeps, type VerifyApprovalSigningDomain } from './verify-proposal-handler.js';
 export { buildVerificationMetadata } from './verification-metadata.js';
-export { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
+export { removeCopyOfReplacedVersion, listOldVersionCopies, removeOldVersionCopy, type OldVersionCopy, type OldVersionCopyResult } from './replaced-version-copy.js';
 export { PublishHandler, parseSimpleNQuads } from './publish-handler.js';
 export { PublishJournal, type JournalEntry, type PublishJournalStore } from './publish-journal.js';
 export {

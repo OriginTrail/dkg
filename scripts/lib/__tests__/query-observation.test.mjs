@@ -483,12 +483,9 @@ test('endpoint resolver rejects a non-loopback API identity without emitting an 
   assert.equal(result.status, 2); assert.equal(result.stdout, '');
 });
 
-for (const [operation, binding, predicate, scope, args] of [
-  ['rc_private_peer_privacy', 'o', 'email', {}, '19402'],
-  ['rc_publisher_privacy', 'o', 'email', {}, ''],
-  ['rc_wm_privacy', 'name', 'name', {}, ''],
-  ['rc_subgraph_root_isolation', 'name', 'name', {}, ''],
-  ['invite_outsider_privacy', 'o', 'name', { graphSuffix: '_shared_memory' }, ''],
+for (const [operation, binding, predicate, scope] of [
+  ['rc_publisher_privacy', 'o', 'email', {}],
+  ['invite_outsider_privacy', 'o', 'name', { graphSuffix: '_shared_memory' }],
 ]) for (const [name, response, http, expected] of [
   ['valid empty', empty, 200, 0],
   ['leaked row', JSON.stringify({ result: { bindings: [{ [binding]: '"private"' }] } }), 200, 1],
@@ -505,52 +502,56 @@ for (const [operation, binding, predicate, scope, args] of [
 ok(){ echo PASS; }
 fail(){ FAIL=1; echo FAIL; [ "$OPERATION" != invite_outsider_privacy ] || exit 1; }
 warn(){ echo WARN; }
-"$OPERATION" "$URL" fixture urn:private fixture "$ARGUMENT"
-exit "$FAIL"`, { PRIVACY: privacy, OPERATION: operation, URL: url, ARGUMENT: args });
-  const advisory = operation === 'rc_subgraph_root_isolation' && name === 'leaked row';
-  assert.equal(result.status, advisory ? 0 : expected, result.stderr);
+"$OPERATION" "$URL" fixture urn:private fixture
+exit "$FAIL"`, { PRIVACY: privacy, OPERATION: operation, URL: url });
+  assert.equal(result.status, expected, result.stderr);
   assert.deepEqual(request, { contextGraphId: 'fixture', ...scope,
     sparql: `SELECT ?${binding} WHERE { <urn:private> <http://schema.org/${predicate}> ?${binding} }` });
-  if (advisory) assert.match(result.stdout, /WARN/);
   if (expected === 0) assert.match(result.stdout, /PASS/);
   else assert.doesNotMatch(result.stdout, /PASS/);
   if (name.includes('error') || name === 'malformed' || name === 'missing binding') assert.match(result.stderr, /INCONCLUSIVE/);
 });
 
+// Node 6's profile is the one whose lookup on node 5 gets the response of the case.
 for (const [name, crossResponse, http, expected] of [
-  ['valid positive', body('12').replace('cnt', 'n'), 200, 0],
-  ['valid advisory zero', body('0').replace('cnt', 'n'), 200, 0],
+  ['valid positive', body('1').replace('cnt', 'n'), 200, 0],
+  ['a profile that is not there', body('0').replace('cnt', 'n'), 200, 'missing'],
   ['missing COUNT', empty, 200, 1],
   ['digit-containing garbage', body('broken12count').replace('cnt', 'n'), 200, 1],
   ['HTTP error', body('0').replace('cnt', 'n'), 503, 1],
 ]) test(`complete phonebook fixture script handles ${name}`, async t => {
+  const lookups = new Set();
   const url = await serve(t, (req, res) => {
     let input = ''; req.on('data', c => input += c);
     req.on('end', () => {
       if (req.url === '/api/query') {
-        const query = JSON.parse(input).sparql;
-        const cross = query.includes('FILTER');
-        res.writeHead(cross ? http : 200); res.end(cross ? crossResponse : body('12').replace('cnt', 'n'));
-      } else res.end(JSON.stringify(req.url === '/api/identity' ? { hasIdentity: true } : { peerId: 'fixture-peer' }));
+        const query = JSON.parse(input);
+        assert.equal(query.contextGraphId, 'agents');
+        const asked = `${req.headers['x-fixture-port']}:${/"fixture-peer-(\d+)"/.exec(query.sparql)[1]}`;
+        const cross = asked === '9205:9206';
+        lookups.add(asked);
+        res.writeHead(cross ? http : 200); res.end(cross ? crossResponse : body('1').replace('cnt', 'n'));
+      } else res.end(JSON.stringify(req.url === '/api/identity' ? { hasIdentity: true } : { peerId: `fixture-peer-${req.headers['x-fixture-port']}` }));
     });
   });
   const dir = mkdtempSync(join(tmpdir(), 'dkg-phonebook-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
-  for (let n = 1; n <= 6; n++) {
-    mkdirSync(join(dir, `node${n}`)); writeFileSync(join(dir, `node${n}/daemon.log`), 'publishProfile succeeded\n');
-  }
+  mkdirSync(join(dir, 'node1'));
   writeFileSync(join(dir, 'node1/auth.token'), 'fixture-only');
   const result = await runShell(`curl(){
 local args=() arg
 for arg in "$@"; do
-  if [[ "$arg" =~ ^http://127.0.0.1:[0-9]+(/.*)$ ]]; then arg="$URL\${BASH_REMATCH[1]}"; fi
+  if [[ "$arg" =~ ^http://127.0.0.1:([0-9]+)(/.*)$ ]]; then arg="$URL\${BASH_REMATCH[2]}"; args+=(-H "X-Fixture-Port: \${BASH_REMATCH[1]}"); fi
   args+=("$arg")
 done
 command curl "\${args[@]}"
 }
 export -f curl
-bash "$PROBE"`, { URL: url, DEVNET_DIR: dir, PROBE: join(scripts, 'devnet-probe-cg-phonebook.sh') });
-  assert.equal(result.status, expected, result.stderr);
-  if (expected === 0) assert.match(result.stdout, /Probe summary: PASS=\d+ FAIL=0/);
+bash "$PROBE"`, { URL: url, DEVNET_DIR: dir, API_PORT_BASE: '9201', NUM_NODES: '6', PHONEBOOK_WAIT_SEC: '0', PROBE: join(scripts, 'devnet-probe-cg-phonebook.sh') });
+  assert.equal(result.status, expected === 0 ? 0 : 1, result.stderr);
+  if (expected === 0) {
+    assert.match(result.stdout, /Probe summary: PASS=7 FAIL=0/);
+    assert.equal(lookups.size, 36, 'every node looks up every node');
+  } else if (expected === 'missing') assert.match(result.stdout, /Probe summary: PASS=6 FAIL=1 ===\n {2}- node 5 has no profile of node 6 after 0s/);
   else { assert.match(result.stderr, /INCONCLUSIVE/); assert.doesNotMatch(result.stdout, /Probe summary/); }
 });
 

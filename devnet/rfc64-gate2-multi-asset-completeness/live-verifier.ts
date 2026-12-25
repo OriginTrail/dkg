@@ -22,7 +22,12 @@ import {
   type Gate2AuthoredInventory,
   type Gate2ReceivedInventory,
 } from './model.js';
-import { canonicalDocument, sha256Digest, type CanonicalValue } from './src/canonical.ts';
+import {
+  MAX_CANONICAL_DOCUMENT_BYTES,
+  canonicalDocument,
+  sha256Digest,
+  type CanonicalValue,
+} from './src/canonical.ts';
 import {
   GATE_EVALUATION,
   PRODUCT_BOUNDARY,
@@ -47,7 +52,6 @@ const PRODUCTION_REASON =
   + 'synchronization, authorization-negative, SIGKILL, same-head replay, and exact readback';
 const REPLACEMENT_CONTRACT =
   'real DKGAgent production APIs only; no fixture adapter or synthesized product evidence';
-const MAX_RAW_BYTES = 2 * 1024 * 1024;
 
 export interface Gate2VerifiedEvidence {
   readonly rawArtifactSha256: string;
@@ -85,7 +89,7 @@ export function verifyGate2ArtifactBytes(
   expectedRuntimeManifest: Gate2RuntimeManifestV1,
 ): Gate2VerifiedEvidence {
   matchString(expectedHead, COMMIT, 'expected repository HEAD');
-  if (rawBytes.byteLength < 1 || rawBytes.byteLength > MAX_RAW_BYTES) {
+  if (rawBytes.byteLength < 1 || rawBytes.byteLength > MAX_CANONICAL_DOCUMENT_BYTES) {
     fail('$', 'raw artifact size is outside the closed verifier bound');
   }
   let text: string;
@@ -386,12 +390,12 @@ function verifyWireSynchronization(
   // Scoped provider closures intentionally collapse an unauthorized or
   // missing object into the indistinguishable not-found result. Preserve the
   // stronger authorization code when the receiver reaches that check, while
-  // accepting the generic terminal record produced by a fail-closed not-found.
+  // accepting the code that a head nobody has is recorded with.
   if (
     negative.expectedFailureCode !== 'catalog-native-receiver-authorization'
-    && negative.expectedFailureCode !== null
+    && negative.expectedFailureCode !== 'catalog-receiver-not-found'
   ) {
-    fail(`${path}.failureCode`, 'must be authorization or null for a fail-closed rejection');
+    fail(`${path}.failureCode`, 'must be the code of an unauthorized or of a missing catalog head');
   }
   digest(negative.attemptedCatalogHeadDigest, `${path}.attemptedCatalogHeadDigest`);
   const author = address(negative.catalogAuthorAddress, `${path}.catalogAuthorAddress`);

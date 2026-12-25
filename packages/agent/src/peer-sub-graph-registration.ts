@@ -22,7 +22,9 @@
  *    graph's owner and connected peers before it is refused, and registers
  *    that sub-graph, and any other one a write on this node is waiting for,
  *    when a peer holds it ({@link resolveUnregisteredSubGraphFromPeers}, the
- *    publisher's `resolveUnregisteredSubGraph`).
+ *    publisher's `resolveUnregisteredSubGraph`). A definition taken from the
+ *    chain names no curator: the owner of a public graph is then found by the
+ *    wallet in the graph's id.
  *
  * A registration is bookkeeping, not authority: nothing reads `createdBy` or
  * `authorizedWriter` to admit a write, and the live paths register a
@@ -52,8 +54,10 @@ import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { setTimeout as delay } from 'node:timers/promises';
 import { rememberBounded } from './bounded-map.js';
 import { isBoundedOperationTimeoutError, runBoundedOperation, throwIfOperationAborted } from './bounded-operation.js';
+import { holdsAuthoritativePublicDefinitionV1 } from './context-graph-meta-confirmation.js';
 import { stripLiteral } from './dkg-agent-utils.js';
 import { shouldTriggerDhtWalk } from './p2p/messenger.js';
+import { rfc64UnregisteredAuthorityOwnerV1 } from './rfc64/unregistered-authority-transport-v1.js';
 import { runSyncSingleFlight, syncSingleFlightKey } from './sync-single-flight.js';
 import { isKnownRetryableSyncTransportInterruption } from './sync/error-tags.js';
 import { fetchFreshContextGraphMeta, type FreshMetaFetchAgent } from './sync/requester/fresh-meta-fetch.js';
@@ -73,8 +77,15 @@ export const PEER_SUB_GRAPH_CREATED_BY_FALLBACK = 'meta-discovery';
  * the sub-graph.
  */
 export const SUB_GRAPH_RESOLUTION_TIMEOUT_MS = 30_000;
-/** Peers one resolution asks: the graph's owner first, then connected peers. */
+/** Peers one resolution asks: the graph's owner first when the node can name it, then connected peers. */
 export const SUB_GRAPH_RESOLUTION_MAX_PEERS = 3;
+/**
+ * Nodes of the owner's wallet one resolution asks besides those, when only the
+ * wallet in the graph's id names the owner ({@link ownerNodesByWallet}).
+ */
+export const SUB_GRAPH_RESOLUTION_MAX_OWNER_NODES = 2;
+/** What a resolution keeps of its time, while it waits for the agent phonebook, to ask the owner it finds there. */
+export const SUB_GRAPH_RESOLUTION_OWNER_RESERVE_MS = 5_000;
 /** A sub-graph that no peer asked held is not asked for again for this long. */
 export const SUB_GRAPH_RESOLUTION_MISS_COOLDOWN_MS = 30_000;
 /** After a resolution in which no peer could be asked, so that a write retried in a loop does not ask on every try. */
@@ -124,6 +135,13 @@ interface PeerSubGraphResolutionAgent extends PeerSubGraphRegistrationPorts, Fre
   readonly node: { libp2p: { getConnections(): Array<{ remotePeer: { toString(): string } }> } };
   readonly localContextGraphProvenance: { hasLocalCreate(contextGraphId: string): boolean };
   readonly subscribedContextGraphs: ReadonlyMap<string, { readonly subscribed?: boolean }>;
+  readonly discovery: {
+    findCurrentAgentPeerIds(
+      agentAddress: string,
+      options: { limit: number; signal?: AbortSignal; isLive?: (peerId: string) => boolean },
+    ): Promise<string[]>;
+  };
+  ensureAgentsInOnDemandPhonebook(wallets: readonly string[], signal: AbortSignal, need: 'peer'): Promise<unknown>;
   resolveCuratorPeerId(contextGraphId: string, options: { signal?: AbortSignal }): Promise<string | undefined>;
   resolveRfc64UnregisteredAuthoritySeedPeersV1(options: { contextGraphId?: string; maxPeers?: number }): readonly string[];
 }
@@ -328,7 +346,7 @@ function resolutionStateOf(agent: object): PeerSubGraphResolutionState {
 
 /**
  * Resolve a sub-graph that a write names and this node has not registered:
- * ask the graph's owner, then connected peers, for the graph's `_meta`, and
+ * ask the graph's owner and connected peers for the graph's `_meta`, and
  * register the sub-graph when one holds it. Asks only for a graph this node
  * follows and did not create (the creator registers its own sub-graphs). One
  * resolution of a sub-graph runs at a time, and a write that comes meanwhile
@@ -441,6 +459,9 @@ async function resolveWithinBudget(
  * ran out of its share is asked again in a later round, after a short
  * jittered wait, until it answers; a peer that answered is not asked again.
  * Runs as the graph's one lookup; stops once `signal` ends the resolution.
+ * When none of them holds it and the owner of a public graph is still unknown,
+ * the owner's wallet is looked up in a peer's agent phonebook and the owner's
+ * nodes are asked last ({@link ownerNodesFromPhonebook}).
  *
  * An answer breaks off when the peer's metadata session for this node and
  * the graph is superseded, for one: an ordinary durable sync round of the
@@ -461,7 +482,9 @@ async function lookUpPeers(
   throwIfOperationAborted(signal);
   // The lookup before this one may have registered it.
   if (await hasSubGraphRegistration(agent.store, contextGraphId, subGraphName)) return { registered: true };
-  const peerIds = await resolutionPeers(agent, contextGraphId, signal);
+  const { peerIds, unknownOwner } = await resolutionPeers(agent, contextGraphId, signal);
+  let asked = peerIds.length;
+  let missingOwner = unknownOwner;
   const answered: string[] = [];
   let lastFailure = '';
   let asking = peerIds;
@@ -501,8 +524,13 @@ async function lookUpPeers(
       }
     }
     asking = brokenOff;
+    if (asking.length === 0 && missingOwner !== undefined) {
+      asking = (await ownerNodesFromPhonebook(agent, missingOwner, deadline, signal)).filter((peerId) => !peerIds.includes(peerId));
+      asked += asking.length;
+      missingOwner = undefined;
+    }
   }
-  return { registered: false, asked: peerIds.length, answered, lastFailure };
+  return { registered: false, asked, answered, lastFailure };
 }
 
 /**
@@ -550,23 +578,94 @@ function rememberMiss(state: PeerSubGraphResolutionState, key: string, miss: Rem
  * Cores (an Edge behind NAT) does not spend its budget on a dial before it
  * asks them; a dial to the owner is still tried when no connected peer holds
  * the sub-graph.
+ *
+ * A definition taken from the chain names no curator, so the owner of a public
+ * graph is then found by its wallet. Its nodes are asked besides the connected
+ * peers, in the same order. `unknownOwner` is that wallet while this node
+ * knows no node of it.
  */
 async function resolutionPeers(
   agent: PeerSubGraphResolutionAgent,
   contextGraphId: string,
   signal: AbortSignal,
-): Promise<string[]> {
+): Promise<{ readonly peerIds: readonly string[]; readonly unknownOwner?: string }> {
   // An owner this node cannot name still leaves the connected peers to ask.
   const owner = await agent.resolveCuratorPeerId(contextGraphId, { signal }).catch(() => undefined);
-  const connected = new Set(agent.node.libp2p.getConnections().map((connection) => connection.remotePeer.toString()));
   const ownerNamed = owner !== undefined && owner !== agent.peerId;
-  const peers = [...new Set(agent.resolveRfc64UnregisteredAuthoritySeedPeersV1({
-    contextGraphId,
-    maxPeers: ownerNamed ? SUB_GRAPH_RESOLUTION_MAX_PEERS - 1 : SUB_GRAPH_RESOLUTION_MAX_PEERS,
-  }))].filter((peerId) => peerId !== agent.peerId && peerId !== owner);
-  if (!ownerNamed) return peers.slice(0, SUB_GRAPH_RESOLUTION_MAX_PEERS);
-  if (connected.has(owner)) return [owner, ...peers.slice(0, SUB_GRAPH_RESOLUTION_MAX_PEERS - 1)];
-  return [...peers.slice(0, SUB_GRAPH_RESOLUTION_MAX_PEERS - 1), owner];
+  const wallet = ownerNamed ? undefined : await publicGraphOwnerWallet(agent, contextGraphId);
+  const owners = ownerNamed ? [owner] : wallet === undefined ? [] : await ownerNodesByWallet(agent, wallet, signal);
+  const maxPeers = ownerNamed ? SUB_GRAPH_RESOLUTION_MAX_PEERS - 1 : SUB_GRAPH_RESOLUTION_MAX_PEERS;
+  const peers = [...new Set(agent.resolveRfc64UnregisteredAuthoritySeedPeersV1({ contextGraphId, maxPeers }))]
+    .filter((peerId) => peerId !== agent.peerId && !owners.includes(peerId))
+    .slice(0, maxPeers);
+  const connected = connectedPeerIds(agent);
+  return {
+    peerIds: [
+      ...owners.filter((peerId) => connected.has(peerId)),
+      ...peers,
+      ...owners.filter((peerId) => !connected.has(peerId)),
+    ],
+    ...(wallet === undefined || owners.length > 0 ? {} : { unknownOwner: wallet }),
+  };
+}
+
+function connectedPeerIds(agent: PeerSubGraphResolutionAgent): Set<string> {
+  return new Set(agent.node.libp2p.getConnections().map((connection) => connection.remotePeer.toString()));
+}
+
+/**
+ * The owner wallet in the graph's id (`<owner wallet>/<name>`), only for a
+ * graph whose public definition this node holds: which node owns a private
+ * graph is never looked up this way, and nobody is asked about one for it.
+ */
+async function publicGraphOwnerWallet(agent: PeerSubGraphResolutionAgent, contextGraphId: string): Promise<string | undefined> {
+  const wallet = rfc64UnregisteredAuthorityOwnerV1(contextGraphId);
+  if (wallet === null) return undefined;
+  return await holdsAuthoritativePublicDefinitionV1(agent.store, contextGraphId).catch(() => false) ? wallet : undefined;
+}
+
+/**
+ * The nodes this node's agent registry lists for `wallet`, connected ones
+ * first, then the newest. An entry is the listed node's own word. That is
+ * enough here: it only decides who is asked, and any peer may serve a
+ * registration.
+ */
+async function ownerNodesByWallet(agent: PeerSubGraphResolutionAgent, wallet: string, signal: AbortSignal): Promise<string[]> {
+  const connected = connectedPeerIds(agent);
+  try {
+    const listed = await agent.discovery.findCurrentAgentPeerIds(wallet, {
+      limit: 16, signal, isLive: (peerId) => connected.has(peerId),
+    });
+    const others = listed.filter((peerId) => peerId !== agent.peerId);
+    return [
+      ...others.filter((peerId) => connected.has(peerId)),
+      ...others.filter((peerId) => !connected.has(peerId)),
+    ].slice(0, SUB_GRAPH_RESOLUTION_MAX_OWNER_NODES);
+  } catch {
+    throwIfOperationAborted(signal);
+    return [];
+  }
+}
+
+/**
+ * {@link ownerNodesByWallet} once the agent phonebook was fetched: an Edge
+ * keeps none and fetches a Core's on demand (when it subscribes to a public
+ * graph, for one), so a write soon after the subscribe comes before the
+ * owner's entry. Joins the fetch that runs, or starts one within the
+ * phonebook's own limits (its cooldown, for one), and stops waiting while
+ * there is time left to ask the owner.
+ */
+async function ownerNodesFromPhonebook(
+  agent: PeerSubGraphResolutionAgent,
+  wallet: string,
+  deadline: number,
+  signal: AbortSignal,
+): Promise<string[]> {
+  const waitMs = deadline - Date.now() - SUB_GRAPH_RESOLUTION_OWNER_RESERVE_MS;
+  if (waitMs <= 0) return [];
+  await agent.ensureAgentsInOnDemandPhonebook([wallet], AbortSignal.any([signal, AbortSignal.timeout(waitMs)]), 'peer');
+  throwIfOperationAborted(signal);
+  return ownerNodesByWallet(agent, wallet, signal);
 }
 
 /**

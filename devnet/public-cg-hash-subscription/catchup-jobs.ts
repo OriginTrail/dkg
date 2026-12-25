@@ -21,9 +21,13 @@
  * A test that asserts "the cleartext id names the latest job" is therefore right
  * for the first two and wrong for the third, although the content converged all the
  * same. The kind below says which one a job is, so a test asserts what is true of it.
+ *
+ * The daemon also repeats a public graph's job on its own while the job left the
+ * graph unsynced (packages/cli/src/daemon/context-graph-readiness-repeat.ts). The
+ * repeat is a new job under the same id and becomes the latest one (`isDaemonRepeat`).
  */
 import { isTerminalCatchupJobState } from '../../packages/cli/src/catchup-status.js';
-import type { CatchupStatusReply } from './wire.js';
+import type { CatchupJobTimes, CatchupStatusReply } from './wire.js';
 
 /** What the classification reads of a catch-up job. */
 export type JobView = Pick<CatchupStatusReply, 'jobId' | 'contextGraphId' | 'jobStatus' | 'resolvedContextGraphId'>;
@@ -59,6 +63,22 @@ export function isClassifiable(graph: GraphNames, job: JobView): boolean {
   return job.contextGraphId !== graph.nameHash
     || job.resolvedContextGraphId !== undefined
     || isTerminalCatchupJobState(job.jobStatus);
+}
+
+/**
+ * Whether `later` can be the daemon's own repeat of `job`, or a repeat of such a
+ * repeat: both made under the cleartext id, and `later` queued after `job` had
+ * settled. A denied job is not repeated, and neither is one that continued under
+ * another id.
+ */
+export function isDaemonRepeat(graph: GraphNames, job: JobView & CatchupJobTimes, later: JobView & CatchupJobTimes): boolean {
+  const madeUnderCleartextId = (view: JobView) => view.contextGraphId === graph.id && view.resolvedContextGraphId === undefined;
+  return later.jobId !== job.jobId
+    && madeUnderCleartextId(job)
+    && madeUnderCleartextId(later)
+    && job.jobStatus !== 'denied'
+    && job.finishedAt !== undefined
+    && later.queuedAt >= job.finishedAt;
 }
 
 function namesCleartextGraph(graph: GraphNames, job: JobView): boolean {

@@ -83,18 +83,34 @@ async function api(node, path, { method = 'GET', bearer, body, timeoutMs = 180_0
   }
 }
 
-async function sparql(node, bearer, query) {
-  const r = await api(node, '/api/query', { method: 'POST', bearer, body: { sparql: query }, timeoutMs: 60_000 });
-  if (!r.ok) throw new Error(`sparql on node${node}: ${r.status} ${JSON.stringify(r.json).slice(0, 300)}`);
-  return r.json?.result?.bindings ?? [];
+// Every read names its context graph: a query without one is refused while the
+// node holds a graph the caller cannot read. `includeContextGraphPartitions`
+// lets `GRAPH ?g` reach the graph's own shared and verifiable memory graphs.
+// `retryMs` is for a node that has just started: until it can tell whether the
+// caller may read (its shared memory is still loading) it answers 503 with
+// `retryable: true`, and the read is asked again for that long.
+async function sparql(node, bearer, contextGraphId, query, { retryMs = 0, pause } = {}) {
+  for (let waited = 0; ; waited += 3000) {
+    const r = await api(node, '/api/query', {
+      method: 'POST', bearer, timeoutMs: 60_000,
+      body: { sparql: query, contextGraphId, includeContextGraphPartitions: true },
+    });
+    if (r.ok) return r.json?.result?.bindings ?? [];
+    const notYet = r.status === 503 && r.json?.retryable === true;
+    if (!notYet || waited >= retryMs) {
+      const after = notYet && retryMs ? ` ${r.json.code} still after ${waited / 1000} s` : '';
+      throw new Error(`sparql on node${node}: ${r.status}${after} ${JSON.stringify(r.json).slice(0, 300)}`);
+    }
+    await (pause ? pause(3000) : new Promise((done) => setTimeout(done, 3000)));
+  }
 }
 
 /** Exact quad set for one subject, across whichever graph family holds it. */
-async function readSubject(node, bearer, subject, graphFilter) {
+async function readSubject(node, bearer, contextGraphId, subject, graphFilter) {
   const q = `SELECT ?g ?p ?o WHERE { GRAPH ?g { <${subject}> ?p ?o } `
     + (graphFilter ? `FILTER(CONTAINS(STR(?g), "${graphFilter}")) ` : '')
     + `}`;
-  const b = await sparql(node, bearer, q);
+  const b = await sparql(node, bearer, contextGraphId, q);
   return b.map((x) => ({ g: x.g, p: x.p, o: x.o }));
 }
 
@@ -122,6 +138,31 @@ async function waitFor(label, fn, budgetMs = CONVERGE_MS) {
     await new Promise((r) => setTimeout(r, POLL_MS));
   }
   return { ...(last ?? {}), done: false, waitedMs: Date.now() - start, timedOut: true };
+}
+
+// The subscriber's chain-reconcile watermark has reached the chain head.
+function reachedHead(wm) {
+  return typeof wm.watermarkAfter === 'number'
+    && typeof wm.headOrdinal === 'number'
+    && wm.headOrdinal > 0
+    && wm.watermarkAfter >= wm.headOrdinal
+    && (wm.unresolvedOrdinals ?? 0) === 0;
+}
+
+// The watermark follows the content: it moves once the asset's block is a few
+// blocks old. So ask again, from the `first` answer on, until it reaches the head.
+async function watermarkAtHead(read, first, {
+  limitMs = 60_000,
+  now = Date.now,
+  pause = (ms) => new Promise((done) => setTimeout(done, ms)),
+} = {}) {
+  const start = now();
+  let wm = first;
+  while (!reachedHead(wm) && now() - start < limitMs) {
+    await pause(POLL_MS);
+    wm = await read().catch((e) => ({ ...wm, error: e.message }));
+  }
+  return { ...wm, watermarkAdvanced: reachedHead(wm), waitedMs: now() - start };
 }
 
 /**
@@ -322,13 +363,13 @@ async function main() {
       evidence.cells[cell.key] = { ...cellEv, aborted: 'swm-share-failed' };
       continue;
     }
-    const authorSwm = digestQuads(await readSubject(1, author.token, subject));
+    const authorSwm = digestQuads(await readSubject(1, author.token, cgId, subject));
     cellEv.steps.swmShare = { status: share.json.status, sealed: share.json.sealed, authorContent: authorSwm };
     record({ check: `${cell.key}: author shared KA to SWM`, pass: true, detail: `status=${share.json.status} quads=${authorSwm.count}` });
 
     // ---- ASSERTION 1: LIVE receiver converges on SWM ---------------------
     const liveSwm = await waitFor(`${cell.key} live SWM`, async () => {
-      const q = await readSubject(2, live.token, subject);
+      const q = await readSubject(2, live.token, cgId, subject);
       const d = digestQuads(q);
       return { done: d.count > 0 && d.digest === authorSwm.digest, observed: d };
     });
@@ -350,7 +391,7 @@ async function main() {
       evidence.cells[cell.key] = { ...cellEv, aborted: 'vm-publish-failed' };
       continue;
     }
-    const authorVm = digestQuads(await readSubject(1, author.token, subject, '_verifiable_memory'));
+    const authorVm = digestQuads(await readSubject(1, author.token, cgId, subject, '_verifiable_memory'));
     // CONFOUND CONTROL. Note: storage ACK does NOT itself deliver VM — the ACK
     // path persists into SWM only (publisher/src/storage-ack-handler.ts:1182-1188);
     // a VM graph URI is built only on the UPDATE path (:1837-1843). We still
@@ -387,20 +428,24 @@ async function main() {
     await api(2, '/api/context-graph/reconcile', {
       method: 'POST', bearer: TOK, body: { contextGraphId: cgId },
     }).catch(() => {});
-    const liveVm = await waitFor(`${cell.key} live VM`, async () => {
+    const reconcileLive = async () => {
       const rec = await api(2, '/api/context-graph/reconcile', {
         method: 'POST', bearer: TOK, body: { contextGraphId: cgId }, timeoutMs: 60_000,
       });
-      const q = await readSubject(2, live.token, subject, '_verifiable_memory');
+      return rec.ok ? {
+        status: rec.json.status, headOrdinal: rec.json.headOrdinal,
+        watermarkAfter: rec.json.watermarkAfter,
+        unresolvedOrdinals: rec.json.unresolvedOrdinals,
+      } : { error: rec.status };
+    };
+    const liveVm = await waitFor(`${cell.key} live VM`, async () => {
+      const reconcile = await reconcileLive();
+      const q = await readSubject(2, live.token, cgId, subject, '_verifiable_memory');
       const d = digestQuads(q);
       return {
         done: d.count > 0 && d.digest === authorVm.digest,
         observed: d,
-        reconcile: rec.ok ? {
-          status: rec.json.status, headOrdinal: rec.json.headOrdinal,
-          watermarkAfter: rec.json.watermarkAfter,
-          unresolvedOrdinals: rec.json.unresolvedOrdinals,
-        } : { error: rec.status },
+        reconcile,
       };
     });
     cellEv.steps.liveVmConvergence = liveVm;
@@ -418,19 +463,15 @@ async function main() {
     // watermark advancing to the chain head is what proves a *subscriber*
     // reconstructed VM. A stuck watermark with content present means the
     // content arrived by another route and subscriber sync is still broken.
-    const wm = liveVm.reconcile ?? {};
-    const watermarkAdvanced = typeof wm.watermarkAfter === 'number'
-      && typeof wm.headOrdinal === 'number'
-      && wm.headOrdinal > 0
-      && wm.watermarkAfter >= wm.headOrdinal
-      && (wm.unresolvedOrdinals ?? 0) === 0;
-    cellEv.steps.liveVmWatermark = { ...wm, watermarkAdvanced };
+    const wm = await watermarkAtHead(reconcileLive, liveVm.reconcile ?? {});
+    const { watermarkAdvanced } = wm;
+    cellEv.steps.liveVmWatermark = wm;
     record({
       check: `${cell.key}: LIVE receiver VM SYNC MECHANISM advanced (watermark reached chain head)`,
       pass: watermarkAdvanced,
       detail: watermarkAdvanced
-        ? `watermark=${wm.watermarkAfter}/${wm.headOrdinal}, 0 unresolved`
-        : `STUCK — status=${wm.status} watermark=${wm.watermarkAfter}/${wm.headOrdinal} unresolved=${wm.unresolvedOrdinals}`,
+        ? `watermark=${wm.watermarkAfter}/${wm.headOrdinal}, 0 unresolved, ${wm.waitedMs}ms after the content`
+        : `STUCK — status=${wm.status} watermark=${wm.watermarkAfter}/${wm.headOrdinal} unresolved=${wm.unresolvedOrdinals} after ${wm.waitedMs}ms`,
     });
 
     // ---- LATE receiver subscribes AFTER publication (cold backfill) ------
@@ -471,7 +512,7 @@ async function main() {
 
     // ---- ASSERTION 3: LATE receiver backfills SWM ------------------------
     const lateSwm = await waitFor(`${cell.key} late SWM`, async () => {
-      const d = digestQuads(await readSubject(late.node, late.token, subject));
+      const d = digestQuads(await readSubject(late.node, late.token, cgId, subject));
       return { done: d.count > 0, observed: d };
     });
     cellEv.steps.lateSwmBackfill = lateSwm;
@@ -492,7 +533,7 @@ async function main() {
     // This is the experiment that decides whether subscriber VM sync works.
     const lateWasHost = ackPeers.includes(peerIds[late.node] ?? '__none__');
     const lateVm = await waitFor(`${cell.key} late VM`, async () => {
-      const d = digestQuads(await readSubject(late.node, late.token, subject, '_verifiable_memory'));
+      const d = digestQuads(await readSubject(late.node, late.token, cgId, subject, '_verifiable_memory'));
       return { done: d.count > 0 && d.digest === authorVm.digest, observed: d };
     });
     cellEv.steps.lateVmBackfill = { ...lateVm, lateReceiverWasStorageHost: lateWasHost };
@@ -658,7 +699,7 @@ async function main() {
     // Baseline BEFORE subscribing: on a small devnet a node may already hold
     // the corpus via gossip, in which case "convergence" measures nothing.
     // sparql-scan-allow: R2 -- bounded by the VALUES ?s list above (exact subjects this run published); the lint cannot see through the template interpolation
-    const preB = await sparql(scaleReceiver, sr.token, `SELECT (COUNT(*) AS ?n) WHERE {
+    const preB = await sparql(scaleReceiver, sr.token, cgId, `SELECT (COUNT(*) AS ?n) WHERE {
       VALUES ?s { ${scaleSubjects.map((x) => `<${x}>`).join(' ')} }
       GRAPH ?g { ?s ?p ?o }
       FILTER(CONTAINS(STR(?g), "proof-resilience-${stamp}"))
@@ -691,7 +732,7 @@ async function main() {
       FILTER(CONTAINS(STR(?g), "proof-resilience-${stamp}"))
     }`;
     const corpus = await waitFor('scale corpus', async () => {
-      const b = await sparql(scaleReceiver, sr.token, contentCountQuery);
+      const b = await sparql(scaleReceiver, sr.token, cgId, contentCountQuery);
       const n = Number(String(b[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
       // EXACT, not >=. A superset means something is wrong, not something is fine.
       return { done: n === expectTotal, observed: n };
@@ -712,7 +753,7 @@ async function main() {
         method: 'POST', bearer: TOK, body: { contextGraphId: cgId }, timeoutMs: 60_000,
       }).catch(() => {});
     }
-    const afterB = await sparql(scaleReceiver, sr.token, contentCountQuery);
+    const afterB = await sparql(scaleReceiver, sr.token, cgId, contentCountQuery);
     const afterN = Number(String(afterB[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
     rEv.idempotence = { beforeN, afterN };
     record({
@@ -741,10 +782,10 @@ async function main() {
         // Same tightening, and record the PRE-subscribe baseline: if the node
         // already held the corpus, convergence proves nothing about serving
         // from remaining holders.
-        const baselineB = await sparql(outageReceiver, or.token, contentCountQuery);
+        const baselineB = await sparql(outageReceiver, or.token, cgId, contentCountQuery);
         const baseline = Number(String(baselineB[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
         const survived = await waitFor('outage convergence', async () => {
-          const b = await sparql(outageReceiver, or.token, contentCountQuery);
+          const b = await sparql(outageReceiver, or.token, cgId, contentCountQuery);
           const n = Number(String(b[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
           return { done: n === expectTotal, observed: n, baseline };
         }, Math.max(CONVERGE_MS, 180_000));
@@ -842,7 +883,7 @@ async function main() {
             GRAPH ?g { ?s ?p ?o }
             FILTER(CONTAINS(STR(?g), "proof-holdout-${stamp}"))
           }`;
-          const preB = await sparql(holdoutNode, hoAgent.token, hoCountQuery);
+          const preB = await sparql(holdoutNode, hoAgent.token, hoCg, hoCountQuery, { retryMs: 60_000 });
           const preN = Number(String(preB[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
           // INFO, not a gate. The hold-out is proven by ORDERING, not by this
           // number: the CG is created AFTER the node is stopped, so any content
@@ -863,7 +904,7 @@ async function main() {
             method: 'POST', bearer: hoAgent.token, body: { contextGraphId: hoCg },
           });
           const hoConv = await waitFor('holdout convergence', async () => {
-            const b = await sparql(holdoutNode, hoAgent.token, hoCountQuery);
+            const b = await sparql(holdoutNode, hoAgent.token, hoCg, hoCountQuery);
             const n = Number(String(b[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
             return { done: n === hoExpect, observed: n };
           }, Math.max(CONVERGE_MS, 180_000));

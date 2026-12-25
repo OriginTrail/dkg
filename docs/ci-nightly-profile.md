@@ -24,30 +24,45 @@ retries (5, 10, 20, 40 and 60 seconds, with 60 seconds for a 429). A valid read
 resets this budget. Only a completed, successful child passes. If polling fails,
 follow the original run link before considering another dispatch.
 
-## Six-node devnet pilot
+## Devnet suites
 
-The nightly profile also runs **Six-node devnet (advisory)** in parallel with
-the required tests. A fresh Ubuntu runner restores the same commit's build
-and devnet EVM artifacts and starts local Hardhat with four core and two edge
-nodes. The job has a 45-minute limit. It runs these suites in order on one
-network, with the edge restart last.
+The nightly profile also calls the workflow
+[Network tests](../.github/workflows/network-tests.yml) with the word `night`. It
+builds the same commit once more and then runs every suite of
+[`devnet/suites.json`](../devnet/suites.json), up to 15 at the same time, on fresh
+six-node networks. Only the short regression scripts and the two halves of one test
+share a network. The recovery harnesses of RFC-64 run there,
+too; they start their own nodes.
 
-1. `pnpm test:devnet:greenfield-10min` checks publish, owner-signed update,
-   staking and random sampling.
-2. `pnpm test:devnet:node-store-persistence` checks the publish event in all
-   six local stores.
-3. `pnpm test:devnet:agent-restart-gossip` checks delivery after an edge
-   daemon restart and an in-process SDK agent restart.
+A suite marked `"required": true` turns the nightly red when it fails or leaves no
+result. All others are advisory: they show as failed and print a warning, but the
+run stays green. The job **Table of all suites** lists every suite with its result,
+its time and the stores of its network. The `CI gate` doesn't include these suites,
+so look at that table as well. How to read it, and how to start the workflow by
+hand, is in [`scripts/lib/qa/README.md`](../scripts/lib/qa/README.md#side-by-side-on-githubs-machines).
+PRs, protected pushes, merge groups and standard dispatches skip the suites.
 
-Check the job summary for the SHA, run, attempt and each phase's outcome.
-A green CI gate alone says nothing about this pilot. Later suites still run
-after a suite failure if startup succeeded. The job requests cleanup even after
-partial startup. The pilot uses the devnet script's default storage backends
-and records the selected backends in the startup log. It does not require
-every optional Docker backend. PRs, protected pushes, merge groups and standard
-dispatches skip the pilot.
+### Giving a suite a place
 
-The pilot starts with the next nightly after `ci.yml` reaches `testnet-canary`.
+`pnpm test:devnet:manifest` runs in every PR. It fails for a suite, a devnet script
+or a recovery harness that nothing starts. To give it a place in `devnet/suites.json`:
+
+- Add an entry to `networkExtras`, with its usual time in `minutes`. The time limit
+  follows from it: twice that, plus 15 minutes.
+- Settings that the network has to start with go into `network`, those of the suite
+  itself into `env`. Use `after` only for a suite that reads what another one left, or
+  that is too short for a network of its own.
+- Start without `required`. Add it once the suite has passed for a week of nights.
+- A script that can't test anything in its environment ends with exit code 3 and has
+  `"exit3": "SKIPPED"` in its entry. The table then says SKIPPED, and doesn't count
+  it as passed.
+- A suite that is red because of a product fault that isn't corrected yet can say so:
+  `"known": { "what": "<one sentence>", "issue": 1234 }`, with `null` while there is no
+  issue. The table then tells it apart from a new failure, and says when the note can
+  go. The suite still counts as failed. Use it only when the fault is most of what the
+  suite tests: in a suite that covers much more, the note would hide new failures.
+- What the workflow can't or shouldn't start goes into `elsewhere`, with the reason.
+
 Scheduled polling changes activate when `nightly-ci.yml` reaches `main`.
 Manually running the dispatcher from a candidate branch still targets
 `testnet-canary`. Use the command below to test the candidate's own CI jobs.
@@ -72,6 +87,9 @@ seed 640905, and their existing lane selection and browser coverage.
 
 The scheduled dispatcher and manual `nightly-equivalent` dispatch select the immutable controller's
 full plan, four-node managed-local Playwright suite, and 1,000 property trials.
+Managed-local means that the seven Playwright shards also run the folder
+`packages/node-ui/e2e/specs/devnet-local`. The verdict fails when no shard ran one of
+its files, or when a test in it was skipped.
 Their setup, assertions, deadlines and aggregate requirements are identical.
 An ordinary run cannot cancel this campaign. Another campaign on the same ref
 supersedes it; cancellation remains enabled for ordinary PRs.

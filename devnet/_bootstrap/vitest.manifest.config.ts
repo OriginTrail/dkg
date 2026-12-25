@@ -4,7 +4,8 @@ import { resolve } from 'node:path';
 // Suite-manifest drift guard, plus the pure helper tests: the JSON-block parser, the SELECT
 // answer reading (select-response.ts, and queryNode's unchanged reading of it), and the
 // shared node-lifecycle helpers against temp dirs, child processes and a local stand-in
-// API. NO live devnet required, so it runs fast (CI-friendly), unlike the harness smoke
+// API, and the helpers that single suites keep next to their automated.test.ts. NO live
+// devnet and no build required, so it runs fast (CI-friendly), unlike the harness smoke
 // test (vitest.config.ts).
 const harnessJsonTest = resolve(import.meta.dirname, 'harness-json.test.ts').replace(/\\/g, '/');
 const suiteManifestTest = resolve(import.meta.dirname, 'suite-manifest.test.ts').replace(/\\/g, '/');
@@ -16,13 +17,19 @@ const nodeLifecycleTests = ['ownership', 'readiness', 'shell'].map(suite =>
   resolve(import.meta.dirname, `node-lifecycle-${suite}.test.ts`).replace(/\\/g, '/'));
 // devnet.sh's kept Oxigraph binary, against temp node homes (no node started).
 const oxigraphCacheTest = resolve(import.meta.dirname, 'oxigraph-cache.test.ts').replace(/\\/g, '/');
+// How the suites read logs, job records and answers: strings and temp files only.
+const suiteHelperTests = [
+  'public-cg-hash-subscription/{wire,daemon,flows,catchup-jobs}',
+  'swm-host-store-durability/log-frames',
+  'subscription-persist-restart/log-window',
+  'openclaw-persist-turn/settle',
+  'mixed-version/release-layout',
+  'answers-on-every-store/questions',
+].map(helper => resolve(import.meta.dirname, `../${helper}.test.ts`).replace(/\\/g, '/'));
 
 export default defineConfig({
   test: {
-    include: [suiteManifestTest, harnessJsonTest, harnessQueryTest, selectResponseTest, queryNodeTest, ...nodeLifecycleTests, resolve(import.meta.dirname, 'host-store-stats-evidence.test.ts'), oxigraphCacheTest],
+    include: [suiteManifestTest, harnessJsonTest, harnessQueryTest, selectResponseTest, queryNodeTest, ...nodeLifecycleTests, resolve(import.meta.dirname, 'host-store-stats-evidence.test.ts'), oxigraphCacheTest, ...suiteHelperTests],
     globals: false,
-  },
-  resolve: {
-    modules: [resolve(import.meta.dirname, '../../node_modules'), 'node_modules'],
   },
 });

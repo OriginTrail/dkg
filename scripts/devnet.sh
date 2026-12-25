@@ -1294,7 +1294,7 @@ start_node() {
   local i
   for i in $(seq 1 "$max_wait"); do
     [ -n "$node_pid" ] || node_pid=$(refresh_node_pidfile "$node_num" || true)
-    if curl -sf "${auth_args[@]}" "http://127.0.0.1:$api_port/api/status" > /dev/null 2>&1; then
+    if curl -sf ${auth_args[@]+"${auth_args[@]}"} "http://127.0.0.1:$api_port/api/status" > /dev/null 2>&1; then
       [ -n "$node_pid" ] || node_pid=$(refresh_node_pidfile "$node_num" || true)
       log "Node $node_num ready (PID ${node_pid:-unknown}, API http://127.0.0.1:$api_port)"
       ready=true
@@ -1318,7 +1318,7 @@ start_node() {
   local peer_id=""
   for attempt in $(seq 1 10); do
     local peer_info
-    peer_info=$(curl -sf "${auth_args[@]}" "http://127.0.0.1:$api_port/api/status" 2>/dev/null || echo "{}")
+    peer_info=$(curl -sf ${auth_args[@]+"${auth_args[@]}"} "http://127.0.0.1:$api_port/api/status" 2>/dev/null || echo "{}")
     peer_id=$(echo "$peer_info" | node -e "
       let d=''; process.stdin.on('data',c=>d+=c);
       process.stdin.on('end',()=>{
@@ -1938,7 +1938,7 @@ cmd_start() {
   # registry — V10 publish paths consult `ContextGraphs` + `ContextGraphStorage`
   # and surface the resulting uint256 id as `v10Id` in the API. Registering
   # on the V9 contract left nodes with no V10 record to look up, so every
-  # VM publish in scripts/devnet-test.sh failed with
+  # VM publish into the graph failed with
   # "Context graph \"devnet-test\" is not registered on-chain".
   #
   # We now delegate to `POST /api/context-graph/register` on node 1, which
