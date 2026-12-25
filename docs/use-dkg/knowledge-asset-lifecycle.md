@@ -76,7 +76,9 @@ Each line has the UAL, the state and version, the context graph, the name, and t
 An update keeps the access policy of the version before it. To keep the private part of a published asset to your own node:
 
 - In the SDK, call `agent.update` with `accessPolicy: 'ownerOnly'`.
-- Over HTTP, call `POST /api/update` twice: first without `privateQuads`, then with them. The second update gets `ownerOnly`, the default for private content.
+- Over HTTP, call `POST /api/update` twice: first without `privateQuads`, then with them. Wait until the first update is confirmed before you send the second, which then gets `ownerOnly`, the default for private content. If the asset has only a private part, put at least one public triple in the first update, because an update can't be empty.
+
+Then run `dkg ka list-open-private` again to check that the asset is no longer in the list.
 
 Each update is an on-chain transaction. Nodes that have already read the private part keep what they read.
 

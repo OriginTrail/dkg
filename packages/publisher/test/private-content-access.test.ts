@@ -374,6 +374,17 @@ describe('who may read the private part of a Knowledge Asset', () => {
       return asset;
     }
 
+    /** A root-scoped asset with a public policy, and no row for the root of a private part. */
+    async function rootScoped(number: number, privatePart: boolean): Promise<Pick<Asset, 'kaUal'>> {
+      const kaUal = `did:dkg:31337/${AUTHOR}/${number}`;
+      const member = `urn:member:${number}`;
+      if (privatePart) await privateStore.storePrivateTriples(CG, member, [triple(member, 'private 1')]);
+      await store.insert([
+        row(kaUal, 'rootEntity', member), row(kaUal, 'contextGraph', CG_URI), row(kaUal, 'accessPolicy', '"public"'),
+      ]);
+      return { kaUal };
+    }
+
     it('has exactly the assets whose private part another node gets', async () => {
       const onlyMetadata = await seal(1, { name: 'only-metadata' });
       await publishedMetadata(onlyMetadata, 'public');
@@ -381,6 +392,7 @@ describe('who may read the private part of a Knowledge Asset', () => {
         await publish('published', 'public'),
         await publishedByEarlierRelease('published-earlier', 'public'),
         await share({ accessPolicy: 'public' }, 1, 'shared'),
+        await rootScoped(901, true),
       ];
       const refused = [
         onlyMetadata,
@@ -390,6 +402,7 @@ describe('who may read the private part of a Knowledge Asset', () => {
         await publishedByEarlierRelease('published-earlier-for-some', 'allowList'),
         await share(FROM_PUBLIC_GRAPH, 1, 'shared-without-policy'),
         await seal(1, { name: 'draft' }),
+        await rootScoped(902, false),
       ];
       for (const { kaUal } of given) expect(await ask(kaUal, OTHER)).toEqual(['"private 1"']);
       for (const { kaUal } of refused) expect(await ask(kaUal, OTHER)).toBe('refused');
