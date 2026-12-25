@@ -58,12 +58,20 @@ describe('a gas estimate that fails without revert data', () => {
     expect(node.estimateGas.mock.calls[1]![0]).toEqual({ ...CALL, to: expect.stringMatching(/b2$/i), value: 7n, from: WALLET });
   });
 
-  it('goes on with the gas of the second estimate when the wallet can pay by now', async () => {
-    const node = wallet(answered('execution reverted'), GAS, GAS * FEE);
+  it('goes on when the wallet can pay by now and the estimate with the fee passes', async () => {
+    const node = wallet(GAS, GAS, GAS * FEE);
+    node.estimateGas.mockRejectedValueOnce(answered('execution reverted'));
     await expect(populateWithinFunds(node.signer, PRICED)).resolves.toMatchObject({
       type: 2, gasLimit: GAS, maxFeePerGas: FEE, maxPriorityFeePerGas: 1n, nonce: 5, chainId: 8453n,
     });
-    expect(node.estimateGas).toHaveBeenCalledTimes(2);
+    expect(node.estimateGas).toHaveBeenCalledTimes(3);
+  });
+
+  it('stays the failure it is when the wallet can pay and the fee is what the endpoint refuses', async () => {
+    const failure = answered('max fee per gas less than block base fee');
+    const node = wallet(failure, GAS, 10n ** 18n);
+    expect(await refusalOf(populateWithinFunds(node.signer, PRICED))).toBe(failure);
+    expect(node.estimateGas).toHaveBeenCalledTimes(3);
   });
 
   it.each([
@@ -89,12 +97,15 @@ describe('a gas estimate that fails without revert data', () => {
   });
 
   it.each([
-    ['(0)', 10n ** 18n],
-    ['0', 10n ** 18n],
-    ['(20999)', new Error('rpc down')],
-  ])('counts an allowance of %s as the wallet\'s without a read, whatever the balance says by now', async (allowance, balance) => {
+    ['(0)', 0n, 10n ** 18n],
+    ['0', 0n, 10n ** 18n],
+    ['(20999)', 20_999n, new Error('rpc down')],
+  ])('counts an allowance of %s as the wallet\'s without a read, whatever the balance says by now', async (allowance, gas, balance) => {
     const node = wallet(answered(`gas required exceeds allowance ${allowance}`), GAS, balance);
-    expect(await refusalOf(populateWithinFunds(node.signer, PRICED))).toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    expect(await refusalOf(populateWithinFunds(node.signer, { ...PRICED, value: 7n }))).toMatchObject({
+      code: 'INSUFFICIENT_FUNDS',
+      message: `insufficient funds for gas: balance ${gas * FEE + 7n}, tx cost ${21_000n * FEE + 7n}`,
+    });
     expect(node.estimateGas).toHaveBeenCalledTimes(1);
     expect(node.getBalance).not.toHaveBeenCalled();
   });

@@ -41,8 +41,8 @@ afterEach(async () => {
   await harness.stopAll();
 });
 
-async function chain(options: { deposit: bigint; secondEndpoint?: boolean }) {
-  const state = { native: 0n, trac: 0n, allowance: 0n, burnsAllGas: false, losesAnswer: false };
+async function chain(options: { deposit: bigint; secondEndpoint?: boolean; maxFeePerGasWei?: bigint }) {
+  const state = { native: 0n, trac: 0n, allowance: 0n, baseFeeAtEstimate: 1_000n, burnsAllGas: false, losesAnswer: false };
   /** The functions of the transactions the node took, in order. */
   const mined: string[] = [];
   const receipts = new Map<string, unknown>();
@@ -80,6 +80,7 @@ async function chain(options: { deposit: bigint; secondEndpoint?: boolean }) {
         // those of a default Base endpoint, which says `allowance` only below the base cost.
         const request = call.params[0] as { data: string; maxFeePerGas?: string };
         const fee = BigInt(request.maxFeePerGas ?? 0);
+        if (fee !== 0n && fee < state.baseFeeAtEstimate) return refuse(`max fee per gas less than block base fee: maxFeePerGas: ${fee}, baseFee: ${state.baseFeeAtEstimate}`);
         const affordable = fee === 0n ? BLOCK_GAS_LIMIT : state.native / fee;
         const limit = affordable < BLOCK_GAS_LIMIT ? affordable : BLOCK_GAS_LIMIT;
         if (limit < 21_000n) return refuse(`gas required exceeds allowance (${limit})`);
@@ -123,6 +124,7 @@ async function chain(options: { deposit: bigint; secondEndpoint?: boolean }) {
   if (options.secondEndpoint) urls.push((await endpoint(true)).url);
   const adapter: any = new EVMChainAdapter({
     rpcUrl: urls[0]!, rpcUrls: urls, privateKey: PAYER_KEY, hubAddress: address('d4'), chainId: 'evm:31337', allowNoAdminSigner: true,
+    maxFeePerGasWei: options.maxFeePerGasWei,
   });
   adapters.push(adapter);
   adapter.initialized = true;
@@ -186,6 +188,18 @@ describe('a registration its wallet cannot pay for', () => {
     node.state.native = GAS_USED * FEE;
     await expect(node.register()).resolves.toMatchObject({ success: true, contextGraphId: 7n });
     expect(node.mined).toEqual(['createContextGraph']);
+  });
+
+  it('sends nothing when the base fee rises above the fee cap between pricing and estimate', async () => {
+    const node = await chain({ deposit: 0n, maxFeePerGasWei: 1_050n });
+    Object.assign(node.state, { native: ONE_ETHER, baseFeeAtEstimate: 1_120n });
+    const error = await node.refused();
+    expect(error).toMatchObject({ code: 'CALL_EXCEPTION' });
+    expect((error as Error).message).not.toMatch(/insufficient funds|primary wallet/);
+    expect(node.mined).toEqual([]);
+
+    node.state.baseFeeAtEstimate = 1_000n;
+    await expect(node.register()).resolves.toMatchObject({ success: true, contextGraphId: 7n });
   });
 
   it('says that TRAC is missing when the wallet is short of gas money as well', async () => {
