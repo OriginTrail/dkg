@@ -234,12 +234,20 @@ All notable changes to the DKG V10 node are documented here. The format is based
   it is the one on the chain. When nobody can answer, it waits longer before
   each new try, up to an hour. (#4505)
 - A share that fails because the node lacks room on its disk now says so. The
-  text beside `SHARE_ADMISSION_UNCERTAIN` and `PROMOTE_POST_COMMIT_FAILURE` ends
-  with the reason: the disk is full, or it has less free space than the node
-  keeps in reserve. For the second code the answer, `lastError` of the share job
-  and the node's log also carry a `causeCode`, `DISK_FULL` or
-  `SNAPSHOT_STORAGE_CAPACITY`. Before, only the fixed text of the code was
-  there. Codes and statuses stay the same.
+  text beside `SHARE_ADMISSION_UNCERTAIN`, `PROMOTE_ADMISSION_UNAVAILABLE`,
+  `PROMOTE_POST_COMMIT_FAILURE`, `PROMOTE_RETRYABLE_FAILURE` and
+  `KA_PROMOTE_RECOVERY_REQUIRED` ends with the reason: the disk is full, or it
+  has less free space than the node keeps in reserve. With the last three codes
+  the answer also carries a `causeCode`, `DISK_FULL` or
+  `SNAPSHOT_STORAGE_CAPACITY`, and so do `lastError` of the share job and the
+  node's log. Before, only the fixed text of the code was there. Codes and
+  statuses stay the same.
+- A new asset gets a number of its own also when the disk is full. Before, the
+  node could give out a number it had not been able to save, and gave it out
+  again later. The next create then answered `409 KA_SLOT_ALREADY_CLAIMED`, or,
+  in another context graph, made a second asset with the same UAL. Now the
+  create fails with `database or disk is full` and can be repeated once there is
+  room.
 - When the node can't save a new time limit for shared memory
   (`PUT /api/settings/shared-memory-ttl`), it now goes on with the old one.
   Before, it answered with an error but used the new limit until the next
