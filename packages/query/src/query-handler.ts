@@ -494,10 +494,8 @@ export class QueryHandler {
     // expensive remote query keeps consuming CPU/memory in the background
     // until it completes naturally. The result budget bounds the bytes the
     // engine materializes; `limit` below still slices the rows after that.
-    // Injecting a `LIMIT` into the user query here is NOT a safe shortcut: for scoped
-    // queries it would push the statement into the multi-graph
-    // solution-set-modifier rejection path (see #789), so it is
-    // deliberately left to the engine-level follow-up.
+    // Injecting a `LIMIT` into the user query here is deliberately left to the
+    // engine-level follow-up.
     let timer: ReturnType<typeof setTimeout> | undefined;
     let result: Awaited<ReturnType<DKGQueryEngine['query']>>;
     try {
