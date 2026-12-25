@@ -1,0 +1,2 @@
+devnet 6
+run rfc49-catalog 3600 ./scripts/devnet-test-rfc49-catalog-sampling.sh

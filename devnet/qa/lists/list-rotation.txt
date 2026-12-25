@@ -1,0 +1,4 @@
+devnet 6
+run probe-hub-rotation 1500 ./scripts/devnet-probe-hub-rotation.sh
+run probe-multi-rpc-failover 1200 ./scripts/devnet-probe-multi-rpc-failover.sh
+run publish-after 900 ./scripts/devnet-test-publish.sh
