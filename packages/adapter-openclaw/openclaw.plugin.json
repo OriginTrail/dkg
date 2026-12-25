@@ -49,6 +49,19 @@
       "dkg_marketplace_budget"
     ]
   },
+  "channelConfigs": {
+    "dkg-ui": {
+      "label": "DKG UI",
+      "description": "Chat with this OpenClaw agent from the DKG Node UI.",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "enabled": { "type": "boolean", "description": "Enable DKG UI to OpenClaw chat bridge" },
+          "port": { "type": "number", "description": "Bridge port. dkg openclaw setup keeps it equal to plugins.entries.adapter-openclaw.config.channel.port, which the adapter reads." }
+        }
+      }
+    }
+  },
   "configSchema": {
     "type": "object",
     "properties": {

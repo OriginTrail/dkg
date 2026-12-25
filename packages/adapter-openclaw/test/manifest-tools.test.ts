@@ -27,4 +27,12 @@ describe('what openclaw.plugin.json tells OpenClaw about the adapter', () => {
     expect(names.length).toBeGreaterThan(0);
     expect([...manifest.contracts.tools].sort()).toEqual([...names].sort());
   });
+
+  // Without channelConfigs OpenClaw 2026.4.24 and newer print a warning at every start and command.
+  it('describes the settings of every channel it names, as setup writes them', () => {
+    expect(Object.keys(manifest.channelConfigs)).toEqual(manifest.channels);
+    const { schema } = manifest.channelConfigs['dkg-ui'];
+    expect(schema).toMatchObject({ type: 'object', properties: { enabled: { type: 'boolean' }, port: { type: 'number' } } });
+    expect(schema.additionalProperties).not.toBe(false); // settings somebody has added stay allowed
+  });
 });
