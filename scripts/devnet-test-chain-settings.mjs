@@ -580,7 +580,7 @@ async function removal(set, published) {
     await answers(['unfinished'], 200);
     const { job: left, why } = await jobs.unfinished();
     if (left.status === 'finalized') throw new Error(`the job was to be unfinished: ${why}`);
-    if (devnet.stored(set.num, `<urn:settings:${published.asset.name}> <${PREDICATE}> ?v`) === 0) throw new Error('the store no longer has the published asset');
+    await holds(set.num, published.asset, 'first');
   });
 }
 
