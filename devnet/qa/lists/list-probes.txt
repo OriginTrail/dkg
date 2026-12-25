@@ -1,0 +1,3 @@
+# The two probes of the release run that need a network with many graphs: after a contract got a new address, and with an endpoint that dies.
+devnet 6
+run suites 9000 bash devnet/qa/one.sh start v10-rc-validation devnet-full-sweep rfc49-catalog rfc38-all probe-hub-rotation probe-multi-rpc-failover
