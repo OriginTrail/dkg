@@ -490,9 +490,12 @@ describe('the marketplace routes', () => {
     }
   });
 
-  it('answer an account-list read that fails at once in the same way, instead of failing', async () => {
+  it.each([
+    ['a plain error', (message: string) => new Error(message)],
+    ['the chain client\'s own error', (message: string) => new ChainRpcTransportError('RPC_ENDPOINTS_EXHAUSTED', message)],
+  ])('answer an account-list read that fails at once in the same way, instead of failing: %s', async (_name, error) => {
     const listBuyerAccounts = chain.listBuyerAccounts.bind(chain);
-    chain.listBuyerAccounts = () => Promise.reject(new Error('RPC_ENDPOINTS_EXHAUSTED: every endpoint failed (https://rpc.example/v2/PRIVATE_KEY_123)'));
+    chain.listBuyerAccounts = () => Promise.reject(error('RPC_ENDPOINTS_EXHAUSTED: every endpoint failed (https://rpc.example/v2/PRIVATE_KEY_123)'));
     try {
       for (const path of ['/api/marketplace/funding', '/api/marketplace/accounts']) {
         const { status, body } = await api('GET', path);
