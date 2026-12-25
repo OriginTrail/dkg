@@ -529,6 +529,7 @@ export {
   subtractFinalizedExactQuads,
   type ExactQuadSubtractionResult,
 } from './async-lift-subtraction.js';
+export { isDefinitivePreAcceptanceSendFailure } from './async-lift-pre-acceptance.js';
 export {
   mapPublishResultToLiftJobSuccess,
   mapPublishExceptionToLiftJobFailure,
