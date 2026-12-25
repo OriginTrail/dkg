@@ -81,12 +81,12 @@ const NOT_READY = ['CONTEXT_GRAPH_NOT_WRITABLE', 'CONTEXT_GRAPH_NOT_FOUND', 'CON
  * queues the catch-up, and `subscribed` flips true at once, so the request itself is
  * the only honest sign that the graph has arrived. Gives back the last answer.
  */
-async function postWhenReady(node, path, bearer, body, budgetMs = 120_000) {
+async function postWhenReady(node, path, bearer, body, budgetMs = 120_000, notReady = NOT_READY) {
   const start = Date.now();
   for (;;) {
     const r = await api(node, path, { method: 'POST', bearer, body });
     const waitedMs = Date.now() - start;
-    if (r.ok || !NOT_READY.includes(r.json?.code) || waitedMs > budgetMs) return { ...r, waitedMs };
+    if (r.ok || !notReady.includes(r.json?.code) || waitedMs > budgetMs) return { ...r, waitedMs };
     await new Promise((res) => setTimeout(res, 3000));
   }
 }
@@ -184,16 +184,18 @@ async function main() {
 
       // The bug's signature: the peer has metadata but no content. So compare what the
       // shared graph itself holds on both nodes. The view leaves out metadata graphs and
-      // the author's own working copy, and the text shows that it is the document.
-      const texts = ['Intro paragraph for the release note', 'Public context graphs converge on both SWM and VM', 'Second section body text'];
+      // the author's own working copy. An import keeps the document's outline, not its
+      // paragraphs, so the title and the section names show that it is the document.
+      const headings = [`Release ${stamp}`, 'Sync', 'Notes'];
       const readShared = async (node, bearer) => {
         // sparql-scan-allow: R2 -- devnet-only harness, never run by node runtime; the view
         // holds only the one asset that this run shared
         const rows = await sparql(node, bearer, cgId, 'SELECT DISTINCT ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } }',
           { view: 'shared-working-memory' });
         const triples = rows.map((row) => JSON.stringify([row.s, row.p, row.o]));
-        const found = texts.filter((text) => triples.some((triple) => triple.includes(text))).length;
-        return { triples, done: found === texts.length, note: `${triples.length} triples, ${found} of ${texts.length} texts` };
+        const names = rows.filter((row) => row.p === 'http://schema.org/name').map((row) => String(row.o).replace(/^"|"$/g, ''));
+        const found = headings.filter((heading) => names.includes(heading)).length;
+        return { triples, done: found === headings.length, note: `${triples.length} triples, ${found} of ${headings.length} headings` };
       };
       const onAuthor = await waitFor(() => readShared(1, author.token));
       record('#1779: the shared graph holds the document on the author\'s node', onAuthor.done, onAuthor.note);
@@ -266,18 +268,19 @@ async function main() {
     record('#1780: curator node received the member-shared asset', seen.done === true,
       `${seen.done ? '' : 'gave up '}after ${seen.waitedMs}ms: ${seen.note}`);
 
-    // THE FIX: the curator VM-publishes the MEMBER's asset. Pre-#1780 this
-    // failed 409 "is not finalized" because the seal URI was built from the
-    // curator's address instead of the member's.
-    const pub = await api(1, `/api/knowledge-assets/${encodeURIComponent(kaName)}/vm/publish`, {
-      method: 'POST', bearer: curator.token, body: { contextGraphId: cgId, agentAddress: member.address },
-    });
-    const confirmed = pub.ok && pub.json?.status === 'confirmed';
+    // THE FIX: the curator VM-publishes the MEMBER's asset, naming the member as its
+    // author. That needs the member's seal on the curator's node, which may come a
+    // moment after the content, so ask again for a while when it isn't there yet.
+    const pub = await postWhenReady(1, `/api/knowledge-assets/${encodeURIComponent(kaName)}/vm/publish`, curator.token,
+      { contextGraphId: cgId, selectedAuthorAgentAddress: member.address }, 60_000,
+      ['ASSERTION_AUTHOR_NOT_RESIDENT', 'PUBLISH_NOT_FULL_SHARE']);
+    const confirmed = pub.ok && pub.json?.status === 'confirmed'
+      && String(pub.json.authorAddress).toLowerCase() === member.address.toLowerCase();
     record('#1780: CURATOR VM-published the MEMBER-shared root',
       confirmed,
       confirmed
         ? `confirmed, block=${pub.json.blockNumber}, ual=${String(pub.json.ual).slice(0, 60)}`
-        : `http=${pub.status} ${JSON.stringify(pub.json).slice(0, 260)}`);
+        : `http=${pub.status} after ${pub.waitedMs}ms: ${JSON.stringify(pub.json).slice(0, 260)}`);
   }
 
   const passed = results.filter((r) => r.pass === true).length;
