@@ -16,7 +16,8 @@
 #   7. large graph catalog (scoped queries on a node of about 100,000 graphs)
 #   8. private share inventory growth (pages, restart, rollback refusal)
 #   9. soak suite (libp2p / SWM / RS)
-#  10. sub-graphs and messages, ownership and fees, EPCIS captures, the MCP server
+#  10. sub-graphs and messages, ownership and fees, EPCIS captures, the MCP server,
+#      a publisher that leaves
 #  11. regression scripts, one entry each
 #  12. upgrade from the previous release (replaces the devnet, so it is the last)
 #
