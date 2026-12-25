@@ -182,6 +182,7 @@ import {
 import { DKGAgentWallet, type AgentWallet } from './agent-wallet.js';
 import { constructConfiguredChainAdapter } from './configured-chain-adapter.js';
 import { signsThroughExternalSigner } from './external-author-signing.js';
+import { releaseExpiredShare, withExpiredShareReleased, type NamedShare } from './expired-share-release.js';
 import { translateLegacySwmRetirementFence } from './internal/promote/assertion-promote-precommit.js';
 import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
 
@@ -3685,6 +3686,9 @@ export class DKGAgent extends DKGAgentBase {
         : undefined;
       return { author, allocateKaNumber };
     };
+    const namedShare = (contextGraphId: string, name: string, author: string, subGraphName?: string): NamedShare => ({
+      publisher: agent.publisher, config: agent.config, contextGraphId, name, agentAddress: author, subGraphName,
+    });
     function finalize(contextGraphId: string, name: string, opts: PublicFinalizeOptions & WithFinalizeGuard):
       Promise<PublicFinalizeResult & WithFinalizeOutcome>;
     function finalize(contextGraphId: string, name: string, opts?: PublicFinalizeOptions): Promise<PublicFinalizeResult>;
@@ -3717,10 +3721,21 @@ export class DKGAgent extends DKGAgentBase {
           opts?.agentAddress,
           opts?.reservedKaId,
         );
-        return agent.publisher.assertionCreate(contextGraphId, name, author, opts?.subGraphName, {
-          allocateKaNumber, expectedKaNumber,
-          onDisposition: opts?.onDisposition,
-        });
+        return withExpiredShareReleased(namedShare(contextGraphId, name, author, opts?.subGraphName),
+          () => agent.publisher.assertionCreate(contextGraphId, name, author, opts?.subGraphName, {
+            allocateKaNumber, expectedKaNumber,
+            onDisposition: opts?.onDisposition,
+          }));
+      },
+
+      /**
+       * Free the name of a share that is no longer in shared memory because its
+       * time was up. `create`, `pullFrom` and `discard` do this themselves; a
+       * caller that decides by the state of `history` calls it for a name that
+       * is `promoted`. Returns whether the name was freed.
+       */
+      async releaseExpiredShare(contextGraphId: string, name: string, opts?: { subGraphName?: string; agentAddress?: string }): Promise<boolean> {
+        return releaseExpiredShare(namedShare(contextGraphId, name, opts?.agentAddress ?? agentAddress, opts?.subGraphName));
       },
 
       async migrateLegacyRootScopedWorkingMemory(
@@ -3799,18 +3814,29 @@ export class DKGAgent extends DKGAgentBase {
         sourceLayer: 'swm' | 'vm',
         opts?: AssertionPullFromOptions & { agentAddress?: string },
       ): Promise<AssertionPullFromResult> {
-        return agent.publisher.assertionPullFrom(contextGraphId, name, opts?.agentAddress ?? agentAddress, sourceLayer, {
+        const pullAgentAddress = opts?.agentAddress ?? agentAddress;
+        const pull = () => agent.publisher.assertionPullFrom(contextGraphId, name, pullAgentAddress, sourceLayer, {
           ...(opts?.subGraphName !== undefined ? { subGraphName: opts.subGraphName } : {}),
           ...(opts?.recoverExact !== undefined ? { recoverExact: opts.recoverExact } : {}),
           ...(opts?.onConflict !== undefined ? { onConflict: opts.onConflict } : {}),
         });
+        return withExpiredShareReleased(namedShare(contextGraphId, name, pullAgentAddress, opts?.subGraphName),
+          pull, sourceLayer === 'vm' ? pull : async () => {
+            throw Object.assign(
+              new Error(`The share of "${name}" in context graph "${contextGraphId}" has expired and is no longer in shared memory. Its name can be used again.`),
+              { code: 'PULL_FROM_EMPTY_SOURCE' },
+            );
+          });
       },
       /** Reopen a published KA as an empty draft, to replace its whole content. The published copy is not read. */
       reopenEmpty: (contextGraphId: string, name: string): Promise<ReopenEmptyResult> => agent.publisher.assertionReopenEmpty(contextGraphId, name, agentAddress),
       ...durableAssertionShareMethods(agent, agentAddress,
         message => agent.log.warn(createOperationContext('share'), message)),
       async discard(contextGraphId: string, name: string, opts?: { subGraphName?: string; agentAddress?: string }): Promise<void> {
-        return agent.publisher.assertionDiscard(contextGraphId, name, opts?.agentAddress ?? agentAddress, opts?.subGraphName);
+        const discardAgentAddress = opts?.agentAddress ?? agentAddress;
+        // Freeing the name of an expired share is all that is left of discarding it.
+        return withExpiredShareReleased(namedShare(contextGraphId, name, discardAgentAddress, opts?.subGraphName),
+          () => agent.publisher.assertionDiscard(contextGraphId, name, discardAgentAddress, opts?.subGraphName), async () => {});
       },
 
       /**

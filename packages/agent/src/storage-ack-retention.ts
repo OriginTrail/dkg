@@ -37,6 +37,13 @@ import {
 export const STORAGE_ACK_SHARE_OPERATION_ID_PREFIX = 'storage-ack-';
 
 const DKG = 'http://dkg.io/ontology/';
+
+/**
+ * In the ledger, on an expired share from before 10.0.7 that the cleanup leaves
+ * in place, because nothing here tells whether its asset was published (see
+ * swm-expiry.ts). The mark keeps the cleanup from listing it in every run.
+ */
+export const SWM_EXPIRY_KEPT_AT = `${DKG}swmExpiryKeptAt`;
 const XSD_DATE_TIME = 'http://www.w3.org/2001/XMLSchema#dateTime';
 
 interface RetentionConditionInput {
@@ -114,8 +121,9 @@ export function storageAckRetainedByPrefix(input: Readonly<{
 
 /**
  * The TTL-cleanup exclusion for StorageACK copies: one `FILTER NOT EXISTS`
- * per way a copy can be retained (registered; younger than the ceiling; and,
- * until the ledger is ready, the pre-ledger prefix fail-safe). `binding` is
+ * per way a copy can be retained (registered; younger than the ceiling; left in
+ * place by an earlier cleanup; and, until the ledger is ready, the pre-ledger
+ * prefix fail-safe). `binding` is
  * spliced into each so it binds `opVar`/`tsVar` there (empty when the outer
  * group binds them). Every block gets its own variable suffix derived from
  * `suffix`, so blocks never share a variable by accident.
@@ -134,6 +142,7 @@ export function storageAckNotRetainedFilters(input: Readonly<{
   return [
     storageAckRetainedAsRegistered({ rootMetaGraph, opVar, suffix: `${suffix}Registered` }),
     storageAckRetainedByAge({ rootMetaGraph, opVar, tsVar, retentionCutoffIso, suffix: `${suffix}Age` }),
+    `GRAPH <${STORAGE_ACK_LEDGER_GRAPH}> { ${opVar} <${SWM_EXPIRY_KEPT_AT}> ?swmExpiryKeptAt${suffix} }`,
     ...(input.ledgerReady ? [] : [storageAckRetainedByPrefix({
       metaGraph,
       opVar,

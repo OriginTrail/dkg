@@ -333,6 +333,7 @@ import { reconcileWarmCoreConnections, type WarmCoreAgent } from './p2p/warm-cor
 import { fetchSyncPages, type SyncPageResult } from './sync/requester/page-fetch.js';
 import { insertWithOversizeGuard } from './sync/oversize-filter.js';
 import { storeAgentProfileQuads } from './agent-profile-updates.js';
+import { withoutOwnAssetRecords } from './sync/own-asset-records.js';
 import { compactSyncedPrivateRosterGenerations } from './private-roster-version.js';
 import { OversizeTombstoneLog } from './sync/oversize-tombstones.js';
 import { getSyncCheckpointKey, MemorySyncCheckpointStore, MemoryChangelogCursorStore } from './sync/checkpoint/state.js';
@@ -1592,13 +1593,12 @@ export class DKGAgentBase {
   }
 
   /**
-   * Sync-ingest store insert (durable sync + registry meta pulls). Guarded by
-   * the oversize filter (OT-RFC-56): quads whose literal exceeds the protocol
-   * size invariant are dropped + tombstoned BEFORE the insert, so the sync
-   * offset cursor can pass poison-literal pages without an endless retry.
+   * Sync-ingest store insert (durable sync + registry meta pulls). Guarded by the oversize filter (OT-RFC-56): quads with
+   * a literal over the protocol size limit are dropped + tombstoned BEFORE the insert, so the sync cursor can pass them.
    */
   protected async insertSyncedQuadsAndInvalidateListCache(quads: Quad[], options?: QueryOptions): Promise<void> {
-    const inserted = await storeAgentProfileQuads(this.store, quads, (writes) => insertWithOversizeGuard(
+    const kept = await withoutOwnAssetRecords(this.store, quads, () => [...this.localAgents.keys(), this.defaultAgentAddress, this.node.peerId], options);
+    const inserted = await storeAgentProfileQuads(this.store, kept, (writes) => insertWithOversizeGuard(
       (kept) => this.store.insert(kept, options),
       writes,
       { recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam) },

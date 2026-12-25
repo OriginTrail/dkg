@@ -4,6 +4,7 @@ import { admitShareWhileConnected } from '../share-admission-lifetime.js';
 import { handleKnowledgeAssetPullFrom } from './knowledge-asset-pull-from.js';
 import { handleShareJobCollection } from './share-job-collection.js';
 import { handlePublishedDescriptorRepair } from './published-descriptor-repair.js';
+import { historyForWrite } from '../history-for-write.js';
 import { promoteConflictResponse } from './promote-admission-response.js';
 import { partialDurableShareFailure, classifySynchronousShareFailure, synchronousShareFailureDecision } from './durable-share-response.js';
 import { durableSynchronousShare, shareOperationFields, synchronousShareSuccessBody } from './durable-synchronous-share.js';
@@ -820,7 +821,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       let alreadyExists = false;
       let prior: Awaited<ReturnType<typeof agent.assertion.history>> | null = null;
       try {
-        prior = await agent.assertion.history(resolvedContextGraphId, name, { subGraphName, ...atomicAuthorLane });
+        prior = await historyForWrite(agent, resolvedContextGraphId, name, { subGraphName, ...atomicAuthorLane });
         alreadyExists = prior != null;
       } catch {
         /* treat a failed lookup as "does not exist yet" */
@@ -1180,7 +1181,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         const writeAuthorLane = writePreflightCallerAgentAddress
           ? { agentAddress: writePreflightCallerAgentAddress }
           : {};
-        const existing = await agent.assertion.history(contextGraphId, name, { subGraphName, ...writeAuthorLane });
+        const existing = await historyForWrite(agent, contextGraphId, name, { subGraphName, ...writeAuthorLane });
         if (!existing || existing.state === "discarded") {
           // Stamp the kaId under the request token's agent (OT-RFC-43 §F2) so a
           // later finalize as that agent doesn't hit KaIdNamespaceMismatch.
