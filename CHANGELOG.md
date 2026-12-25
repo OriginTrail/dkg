@@ -307,6 +307,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   requests for its private part once it is shared or published again. Code that
   calls `DKGPublisher.update` itself names the owner (`publisherPeerId`) of an
   update that adds the first private content, as for a first publish. (#4512)
+- `GET /api/diagnostics/rpc-usage` names four chain reads that it used to count
+  as `other`: `chronos.startTime`, `chronos.epochLength`,
+  `authorityProjection.absentNameHead` and
+  `authorityProjection.absentNameAnchor`. The list of labels is version 8.
 
 ### Documentation
 

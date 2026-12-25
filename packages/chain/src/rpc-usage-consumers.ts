@@ -75,6 +75,8 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'authorityIndex.lineage',
   'authorityIndex.stabilize',
   'authorityProjection.validateAnchor',
+  'authorityProjection.absentNameHead',
+  'authorityProjection.absentNameAnchor',
   'receiptFinality.head',
   'receiptFinality.header',
 
@@ -141,6 +143,8 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'token.balanceOf',
   'IERC1271.isValidSignature',
   'chronos.getCurrentEpoch',
+  'chronos.startTime',
+  'chronos.epochLength',
   'cgStorage.isContextGraphActive',
   'cgStorage.kaToContextGraph',
   'cgStorage.getContextGraphKaCount',
@@ -168,6 +172,7 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'kas.getMerkleRoots',
   'kas.getLatestMerkleRootPublisher',
   'kas.getLatestMerkleRootAuthor',
+  'kas.getMerkleRootAuthorByIndex',
   'kas.getMerkleLeafCount',
   'kas.getCatalogRoot',
   'kas.getCatalogLeafCount',
@@ -260,7 +265,10 @@ const RPC_USAGE_SNAPSHOT_HUB_ASSET_NAMES = [
  * claim made of the node's reward, with the `EpochStorageV8` Hub lookup.
  *
  * v8 adds `cgStorage.getContextGraph:cgAuth.listedJoin`: the member list of a
- * private graph, read before a listed member joins by itself.
+ * private graph, read before a listed member joins by itself. It also adds
+ * `kas.getMerkleRootAuthorByIndex`, who signed a version of an asset, and four
+ * reads that v7 counted as `other`: `chronos.startTime`, `chronos.epochLength`,
+ * `authorityProjection.absentNameHead` and `authorityProjection.absentNameAnchor`.
  *
  * v7 adds `profileStorage.getName` for marketplace display names.
  * v6 adds `serviceSubscriptions.version` and `publishingConviction.version`,
