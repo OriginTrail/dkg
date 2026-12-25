@@ -171,7 +171,7 @@ export interface ChainReconcilerDeps {
   recentOrdinalsPerPass?: number;
   /**
    * The outstanding ordinals that no asked peer has and that wait for their next
-   * round. A pass leaves them out, so they cost no look and slow down no other.
+   * turn. A pass leaves them out, so they cost no look and slow down no other.
    */
   restingOrdinals?: (localCgId: string, onChainCgId: bigint) => (ordinal: number) => boolean;
   /**
@@ -464,7 +464,9 @@ export async function reconcileContextGraph(
     ? Number.POSITIVE_INFINITY
     : Math.max(1, Math.floor(configuredLimit));
   const scanStart = Math.max(state.watermark, state.scanOrdinal);
-  let candidates = outstandingBefore.filter((ordinal) => ordinal >= scanStart);
+  // The few positions that are asked for in turns have their place in one pass, wherever the last one ended.
+  const inOnePass = resting > 0 && outstandingBefore.length <= passLimit;
+  let candidates = outstandingBefore.filter((ordinal) => inOnePass || ordinal >= scanStart);
   if (candidates.length === 0 && outstandingBefore.length > 0) {
     // A prior slice reached the observed head. A later periodic pass starts a
     // fresh cycle from the first still-missing contiguous gap.
