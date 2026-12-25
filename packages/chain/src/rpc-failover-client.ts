@@ -44,10 +44,11 @@
  * telemetry have one owner.
  */
 
-
 import { type RpcReadDescriptor, createRpcReadDescriptor, type RpcReadDescriptorInput, type ReadOpts } from './rpc-read-descriptor.js';
 export { type RpcReadDescriptor, createRpcReadDescriptor, rpcReadDescriptor, type RpcReadDescriptorInput, type ReadOpts } from './rpc-read-descriptor.js';
 import { bufferedGasLimit, wantsGasLimitBuffer, type GasLimitBufferOptions } from './gas-limit-buffer.js';
+import { WalletCountBehindError, type NonceWait } from './sent-nonces.js';
+import { endpointsHoldTransaction, isNonceTooLowError } from './transaction-lookup.js';
 import { JsonRpcProvider, Contract, ethers } from 'ethers';
 import type { EvmSigner } from './evm-signer.js';
 import { withSpan, getMetrics } from '@origintrail-official/dkg-core';
@@ -448,29 +449,28 @@ export class RpcFailoverClient {
     signer: EvmSigner,
     label: string,
     opts?: GasLimitBufferOptions,
+    nonceWait?: NonceWait, // passes over endpoints that are behind this wallet's own transactions
   ): Promise<PreparedTransaction> {
     const canonical = this.getEndpoints();
-    // 'nonceWrite': the state machine starts a fresh-nonce populate on a backend
-    // ONLY if a prior populate proved it (else canonical primary-first = the
-    // authoritative nonce source) — the nonce-staleness guard.
+    // 'nonceWrite', the nonce-staleness guard: a populate starts on a backend ONLY if a
+    // prior write proved it, else primary-first (the authoritative nonce source).
     const attempts = this.stickiness.attempts(canonical, 'nonceWrite');
     let lastRetryable: unknown;
     for (let i = 0; i < attempts.length; i += 1) {
       const attempt = attempts[i];
       const endpoint = attempt.endpoint;
       try {
-        const provider = await this.providerForAttempt(
-          endpoint,
-          RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS,
-          `${label} chainId validation via RPC #${i + 1}`,
-        );
+        const provider = await this.providerForAttempt(endpoint, nonceWait?.limit(RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS)
+          ?? RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS, `${label} chainId validation via RPC #${i + 1}`);
         const rpcSigner = this.rebindSigner(signer, provider);
+        const nonce = await nonceWait?.readNonce(rpcSigner, `${label} nonce via RPC #${i + 1}`, RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS);
         const connected = this.rebindContract(contract, rpcSigner) as any;
         const populated = await withRpcRequestTimeout<ethers.TransactionRequest>(
           RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS,
           `${label} transaction population via RPC #${i + 1}`,
           () => connected[method].populateTransaction(...args) as Promise<ethers.TransactionRequest>,
         );
+        if (nonce !== undefined) populated.nonce = nonce;
         if (wantsGasLimitBuffer(opts) && populated.gasLimit == null) {
           try {
             const est = (await withRpcRequestTimeout<bigint>(
@@ -524,14 +524,13 @@ export class RpcFailoverClient {
           `${label} signer population via RPC #${i + 1}`,
           () => this.prepareForSigning(rpcSigner, populated),
         );
-        // Prepared (nonce read) on this endpoint → 'nonceWrite' marks it WRITE-proven
-        // (nonce-safe) so it's preferred for the read-your-write ops that follow (the
-        // caller's broadcast + receipt + confirming re-reads) AND for subsequent populates.
+        // Prepared (nonce read) on this endpoint → 'nonceWrite' marks it WRITE-proven, so it's preferred for the
+        // caller's broadcast, receipt and confirming re-reads AND for subsequent populates.
         attempt.recordSuccess();
         noteRpcServed(`${label} preparation`, endpoint.rpcUrl, { mode: 'read', key: this.servedWriteKey('tx-preparation') });
         return { transaction, signer: rpcSigner };
       } catch (err) {
-        if (!isRpcEndpointFailoverEligible(err)) throw err;
+        if (!(err instanceof WalletCountBehindError) && !isRpcEndpointFailoverEligible(err)) throw err;
         lastRetryable = err;
         attempt.recordFailure(); // de-prefer a failed backend
         if (i < attempts.length - 1) {
@@ -539,14 +538,12 @@ export class RpcFailoverClient {
         }
       }
     }
+    if (lastRetryable instanceof WalletCountBehindError) throw lastRetryable;
     if (lastRetryable) noteRpcExhaustion(`${label} preparation`, canonical.map((e) => e.rpcUrl));
-    // Single provider → carry the code on a new error with the provider's own
-    // text (no second endpoint to name, so the message reads cleaner). Multiple
-    // providers → a host list plus that text. EITHER WAY the text passes through
-    // `hostOnlyRpcText`: ethers embeds the request URL in an HTTP-level error and
-    // a configured rpcUrl may carry an API key, while this message reaches HTTP
-    // clients (e.g. the create+publish 207 tail), logs and the publisher's
-    // persisted failure records. The original error stays reachable as `cause`.
+    // Single provider → the provider's own text; multiple → a host list plus that text. EITHER WAY it passes
+    // through `hostOnlyRpcText`: ethers embeds the request URL in an HTTP-level error and a configured rpcUrl may
+    // carry an API key, while this message reaches HTTP clients (e.g. the create+publish 207 tail), logs and the
+    // publisher's persisted failure records. The original error stays reachable as `cause`.
     const message = canonical.length <= 1
       ? hostOnlyRpcText(errorMessage(lastRetryable))
       : `${label} transaction preparation failed on all configured RPC endpoints ` +
@@ -597,7 +594,9 @@ export class RpcFailoverClient {
    * #3591 — callers re-run a job on a refusal for funds, because it proves the transaction never
    * took effect. An endpoint can accept a transaction and lose its answer while the next one, which
    * may lag behind it, still refuses the same bytes. So a refusal surfaces only when no earlier
-   * attempt may have been accepted; otherwise the loop goes on and the outcome stays unknown.
+   * attempt may have been accepted; otherwise the loop goes on and the outcome stays unknown. A nonce
+   * refused as used may be this transaction's own, even at the first answer, because a gateway may
+   * have sent it to several servers: it counts as sent if an endpoint holds it.
    */
   async broadcast(signedTx: string, txHash: string, label: string): Promise<void> {
     const chainId = this.chainId();
@@ -634,7 +633,9 @@ export class RpcFailoverClient {
               noteRpcServed(`${label} broadcast`, endpoint.rpcUrl, { mode: 'write' });
               return;
             } catch (err) {
-              if (isKnownTransactionError(err)) {
+              const nonceUsed = isNonceTooLowError(err);
+              const held = nonceUsed && await endpointsHoldTransaction(this, txHash);
+              if (isKnownTransactionError(err) || held) {
                 // Already-known / already-mined tx is success for our purposes.
                 span.setAttribute('dkg.tx_hash', txHash);
                 span.addEvent('broadcast.already_known', { attempt: i + 1 });
@@ -646,11 +647,8 @@ export class RpcFailoverClient {
               if (classifyRpcRetryDisposition(err) === 'retry-later') {
                 this.recordRpcOutcome('eth_sendRawTransaction', this.rpcOutcome(err), { retryable: true });
                 if (errorCode(err) === 'RPC_REQUEST_GOVERNOR_QUEUE_FULL') {
-                  // A signed write is already in progress at this boundary. The
-                  // current raw attempt did not start, but an earlier endpoint
-                  // may have accepted the same transaction before its response
-                  // failed. Preserve the hash and an indeterminate operation
-                  // outcome at the HTTP boundary.
+                  // This attempt did not start, but an earlier endpoint may have accepted the
+                  // same transaction. Keep the hash and an open outcome at the HTTP boundary.
                   throw new ChainRpcTransportError(
                     'RPC_REQUEST_GOVERNOR_QUEUE_FULL',
                     hostOnlyRpcText(errorMessage(err)),
@@ -659,13 +657,15 @@ export class RpcFailoverClient {
                 }
                 throw err;
               }
-              const refusedAfterPossibleAcceptance = mayHaveBeenAccepted && isInsufficientFundsError(err);
+              if (held === undefined) mayHaveBeenAccepted = true;
+              const refusedAfterPossibleAcceptance = mayHaveBeenAccepted && (nonceUsed || isInsufficientFundsError(err));
               if (!refusedAfterPossibleAcceptance && !isRpcEndpointFailoverEligible(err)) {
                 this.recordRpcOutcome('eth_sendRawTransaction', this.rpcOutcome(err), { retryable: false });
                 throw err;
               }
               if (refusedAfterPossibleAcceptance) {
-                noteRefusalAfterPossibleAcceptance(`${label} broadcast`, txHash);
+                noteRefusalAfterPossibleAcceptance(`${label} broadcast`, txHash, nonceUsed);
+                lastRetryable ??= new Error('no endpoint answered whether it has the transaction');
               } else {
                 mayHaveBeenAccepted ||= sendStarted && broadcastAttemptMayHaveBeenAccepted(err);
                 lastRetryable = err;
