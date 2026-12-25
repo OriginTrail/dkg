@@ -124,6 +124,36 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
   }
 
   /**
+   * Ask once for a pass of a graph the user has just subscribed this node to.
+   * The assets already published in it set off no chain event any more, so
+   * without this they arrive only when the periodic sweep reaches the graph.
+   * Call it after the subscription's catch-up: a pass works on the graph's row
+   * as it found it, and a catch-up that stores the row again stops the pass.
+   * Not for subscriptions restored at a node's start (see
+   * VM_RECONCILE_STARTUP_MAX_DELAY_MS).
+   *
+   * Only for a graph with a known on-chain id that the sweep would take too;
+   * looking a name up on chain stays with the sweep. The pass goes through the
+   * bounded queue and makes the same checks as any other. Never throws. False
+   * when no pass was queued: the graph then waits for the sweep.
+   */
+  requestVmReconcilePassAfterSubscribe(this: DKGAgent, contextGraphId: string): boolean {
+    try {
+      const sweep = this.prepareVmReconcileSweep();
+      return sweep !== undefined
+        && sweep.bound.includes(contextGraphId)
+        && sweep.scheduling.triggerLive(contextGraphId);
+    } catch (err) {
+      this.log.warn(
+        createOperationContext('system'),
+        `VM reconcile for "${contextGraphId}" waits for the periodic sweep: `
+          + `${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
+  }
+
+  /**
    * #2858 — ask for a pass of the graphs with a due refresh target, at most as
    * many as there are free refresh workers; the passes start the workers. Asked
    * when a retry or a delayed target falls due; when a worker ends, for a graph
