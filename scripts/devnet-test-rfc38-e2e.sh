@@ -245,14 +245,10 @@ devnet_kcs_readback_all_published 1 || fail "KC read-back failed"
 # ===========================================================================
 act 2 "Member catches up on the published data via SWMCatchupRequest (LU-7)"
 
-CURATOR_LOG_BASE=$(rfc38_log_mark "$CURATOR_NODE")
-
 log "Member calls catchup from curator (curated CG, member-attested)..."
-MEMBER_CATCHUP=$(api_call "$MEMBER_NODE" POST /api/shared-memory/catchup "$(cat <<EOF
-{ "contextGraphId": "$CG_ID", "peerId": "$CURATOR_PEER", "includeDurable": true }
-EOF
-)")
-log "member catchup response: $MEMBER_CATCHUP"
+rfc38_catchup_served "$MEMBER_NODE" "$MEMBER_AGENT" "$CG_ID" "$CURATOR_NODE" "$CURATOR_PEER" '"includeDurable":true' \
+  || fail "the curator's log has no 'sync auth ... allowed=true' for the member since its catch-up: $RFC38_ANSWER"
+MEMBER_CATCHUP=$RFC38_ANSWER
 
 # The catchup endpoint reports both SWM and durable insertions when
 # includeDurable=true. Both can be 0: the member's node also fetches what is
@@ -266,8 +262,6 @@ MEM_SWM_ERR=$(parse_json "$MEMBER_CATCHUP" '.results?.[0]?.swmError') || true
 log "Member inserted: SWM=$MEM_SWM durable=$MEM_DURABLE"
 [ -n "$MEM_SWM_ERR" ] && warn "  SWM error: $MEM_SWM_ERR"
 
-rfc38_log_wait "$CURATOR_NODE" "$CURATOR_LOG_BASE" "sync auth for \"$CG_ID\": .*signer=$MEMBER_AGENT .*allowed=true" \
-  || fail "the curator's log has no 'sync auth ... allowed=true' for the member since its catch-up"
 log "✓ curator authorised the member's curated catchup"
 RFC38_LAYER=verifiable-memory rfc38_wait_quads "$MEMBER_NODE" "$CG_ID" "$QUADS_PAYLOAD" member
 
