@@ -4,6 +4,7 @@ import {
   TRUST_LEVEL_PREDICATE,
   TypedEventBus,
   WORKSPACE_OWNER_PREDICATE,
+  createOperationContext,
   generateEd25519Keypair,
 } from '@origintrail-official/dkg-core';
 import { GraphManager, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
@@ -527,7 +528,10 @@ describe('knowledge-asset SWM staging', () => {
     });
 
     /** A publisher over a stand-in resolver that refuses `refusals` times, and a stand-in wait. */
-    async function fencedPublisher(refusals: number, wait?: (store: OxigraphStore) => Promise<void>) {
+    async function fencedPublisher(
+      refusals: number,
+      wait?: (store: OxigraphStore, publisher: DKGPublisher) => Promise<void>,
+    ) {
       const store = new OxigraphStore();
       const writeLocks = new Map<string, Promise<void>>();
       const resolve = vi.fn(() => {
@@ -537,7 +541,7 @@ describe('knowledge-asset SWM staging', () => {
       const awaitAdmission = vi.fn(async (_input: { contextGraphId: string; kaUal: string; limitMs?: number }) => {
         // Whoever makes the resolver refuse may need the asset's lock to finish.
         expect(writeLocks.size).toBe(0);
-        await wait?.(store);
+        await wait?.(store, publisher);
       });
       const publisher = new DKGPublisher({
         store,
@@ -602,6 +606,43 @@ describe('knowledge-asset SWM staging', () => {
       await expect(resolveKnowledgeAssetWorkspaceHead({
         store, graphManager: new GraphManager(store), contextGraphId: CONTEXT_GRAPH_ID, kaUal: UAL,
       })).resolves.toMatchObject({ shareOperationId: 'newer-share' });
+    });
+
+    // What a lease does with a finalized copy while the staging waits for it: it removes the copy and its head.
+    it.each([
+      ['stages over', 'an earlier version', '1'],
+      ['gives way after', 'the version being staged', VERSION],
+    ])('%s a head that the clean-up removed, of %s', async (outcome, _of, headVersion) => {
+      const [agentAddress, kaNumber] = UAL.split('/').slice(1);
+      let cleanedUp = false;
+      const { store, stage } = await fencedPublisher(1, async (_store, publisher) => {
+        cleanedUp = await publisher.clearPublishedKnowledgeAssetSwm(
+          CONTEXT_GRAPH_ID,
+          { kind: 'named-lifecycle', identity: { agentAddress: agentAddress!, kaNumber: BigInt(kaNumber!) } },
+          undefined,
+          createOperationContext('system'),
+          UAL,
+        );
+      });
+      const graphManager = new GraphManager(store);
+      const finalized = {
+        store, graphManager, contextGraphId: CONTEXT_GRAPH_ID, kaUal: UAL,
+        assertionVersion: headVersion, shareOperationId: 'finalized-share', quads: B, privateTripleCount: 0,
+      };
+      await storeKnowledgeAssetOperationPublicQuads(finalized);
+      await storeKnowledgeAssetWorkspaceHead(finalized);
+      const head = () => resolveKnowledgeAssetWorkspaceHead({
+        store, graphManager, contextGraphId: CONTEXT_GRAPH_ID, kaUal: UAL,
+      });
+
+      if (outcome === 'stages over') {
+        await expect(stage()).resolves.toMatchObject({ shareOperationId: 'fenced-operation' });
+        await expect(head()).resolves.toMatchObject({ assertionVersion: VERSION, shareOperationId: 'fenced-operation' });
+      } else {
+        await expect(stage()).rejects.toMatchObject({ code: refusal().code, sharedDuringWait: true });
+        await expect(head()).resolves.toBeUndefined();
+      }
+      expect(cleanedUp).toBe(true);
     });
   });
 
