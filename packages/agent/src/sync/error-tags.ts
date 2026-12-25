@@ -208,10 +208,14 @@ export function isSyncTargetSupersededError(error: unknown): error is SyncTarget
   return error instanceof SyncTargetSupersededError;
 }
 
+/** This node decided not to send the request; it says nothing about the peer or the transport. */
+export class SyncNotSentError extends Error {}
+
 export function isSyncBackoffWorthyError(error: unknown): boolean {
-  // Decided before any text is matched: the message of a refusal names the
-  // graph, and a graph can be called "closed-beta" or "presets".
-  if (isSyncDenied(error)) return false;
+  // Decided before any text is matched: the message of a refusal, or of a
+  // request we held back, names the graph, and a graph can be called
+  // "closed-beta" or "presets".
+  if (isSyncDenied(error) || error instanceof SyncNotSentError) return false;
 
   if (
     isSyncTransportFailure(error)
