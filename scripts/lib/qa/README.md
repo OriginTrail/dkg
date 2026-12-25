@@ -157,10 +157,8 @@ full-sweep, and rfc38-all, plus the RC12 release validator:
 
 ```
 _devnet-full-sweep.sh
-devnet-probe-ack-rejection-reasons.sh
 devnet-probe-cg-phonebook.sh
 devnet-probe-hub-rotation.sh
-devnet-probe-libp2p-tunables.sh
 devnet-probe-multi-rpc-failover.sh
 devnet-rc12-release-validation.sh
 devnet-soak-rs.sh
