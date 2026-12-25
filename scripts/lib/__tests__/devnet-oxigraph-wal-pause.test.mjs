@@ -41,12 +41,13 @@ async function twoNodes(t, handler) {
 /**
  * A fixture devnet: node 1 and node 2 on the managed backend (node 3 on another one, without a server).
  * `behaviour`: pauseAfter (fill writes before the node logs the pause; 0 = never),
+ * heldFill (the last fill write is answered only when the store is back, as a share that the pause interrupts is),
  * acceptDuringPause (the node keeps admitting writes after it logged the pause),
  * leavesBackup (false: the copy of the configuration is gone when the node is put back),
  * comesBack (false: the node stays down after that restart).
  */
 async function setup(t, behaviour = {}) {
-  const { pauseAfter = 3, acceptDuringPause = false, leavesBackup = true, comesBack = true } = behaviour;
+  const { pauseAfter = 3, heldFill = false, acceptDuringPause = false, leavesBackup = true, comesBack = true } = behaviour;
   const dir = mkdtempSync(join(tmpdir(), 'dkg-wal-pause-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(join(dir, 'scripts/lib'), { recursive: true });
@@ -79,6 +80,7 @@ ${leavesBackup ? '' : 'rm -f "$DEVNET_DIR/node$2/config.json.before-wal-pause"'}
         const body = JSON.parse(input);
         if (body.name.includes('-fill-')) {
           state.fills += 1;
+          if (heldFill && state.fills === pauseAfter) { appendFileSync(log, `${PAUSE}\n`); state.answerHeld = () => send(503, REFUSAL); return undefined; }
           send(201, { created: true, swmShared: true });
           if (state.fills === pauseAfter) appendFileSync(log, `${PAUSE}\n`);
           return undefined;
@@ -87,6 +89,7 @@ ${leavesBackup ? '' : 'rm -f "$DEVNET_DIR/node$2/config.json.before-wal-pause"'}
         if (state.retried === 1 && !acceptDuringPause) return send(503, REFUSAL);
         if (!acceptDuringPause) appendFileSync(log, `${RESTART}\n${HEALTHY}\n`);
         state.value = body.quads[0].object;
+        state.answerHeld?.();
         return send(201, { created: true, swmShared: true });
       }
       return send(404, { error: 'not found' });
@@ -133,6 +136,17 @@ test('a pause is met: the refused write is repeated until it succeeds, and the n
   assert.ok(fixture.state.requests.includes('1 POST /api/query Bearer token-1'));
   assert.ok(fixture.state.requests.includes('2 POST /api/query Bearer token-2'));
   assert.equal(JSON.parse(readFileSync(join(fixture.dir, 'results/wal-pause.results.json'), 'utf8')).filter(r => r.met).length, 2);
+});
+
+test('the pause is seen while a write is still on its way, so the next write meets it', async t => {
+  const fixture = await setup(t, { heldFill: true });
+  const result = await run(fixture);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /ok: node 2 paused new store work after 3 writes/);
+  assert.match(result.stdout, /ok: a write during the pause is refused as retryable and not started/);
+  assert.match(result.stdout, /the write that was on its way when the pause began was answered after \d+s, as retryable and not started/);
+  assert.match(result.stdout, /checks passed=6 failed=0/);
+  assert.equal(fixture.state.fills, 3); assert.equal(fixture.state.retried, 2);
 });
 
 test('a line from before the limit was set is not the pause: a node that never pauses fails, and is put back', async t => {
