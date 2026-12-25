@@ -427,7 +427,21 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     const lookup = await dependencies.resolveContractDeployBlock(address, label, 'ContextGraphStorage');
     return { lookup, coverageFrom: await dependencies.index.deploymentCoverageFromBlockNumber(scope, lookup) };
   };
-  const scanFinalizedProjection = async <T>(
+  /**
+   * Runs a read again when the index was reset under it, for example because the
+   * Hub names another contract. No endpoint failed then, and the next round asks
+   * for the contracts anew. Every round needs a reset of its own.
+   */
+  const startOverAfterReset = async <T>(read: () => Promise<T>): Promise<T> => {
+    for (;;) {
+      try {
+        return await read();
+      } catch (error) {
+        if (closed || !(error instanceof ContextGraphAuthorityIndexClearedError)) throw error;
+      }
+    }
+  };
+  const rescanFinalizedProjection = async <T>(
     operationLabel: string,
     options: ContextGraphAuthorityReadOptions,
     project: (
@@ -690,23 +704,6 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
   };
 
   /**
-   * A scan starts over when the index is reset under it, for example because the
-   * Hub names another contract. No endpoint failed then, and the next scan asks
-   * for the contracts anew. Every round needs a reset of its own.
-   */
-  const rescanFinalizedProjection = async <T>(
-    ...input: Parameters<typeof scanFinalizedProjection<T>>
-  ): ReturnType<typeof scanFinalizedProjection<T>> => {
-    for (;;) {
-      try {
-        return await scanFinalizedProjection(...input);
-      } catch (error) {
-        if (closed || !(error instanceof ContextGraphAuthorityIndexClearedError)) throw error;
-      }
-    }
-  };
-
-  /**
    * The same retained-projection read, minus the escalation.
    *
    * {@link readFinalizedProjection} answers at any cost: a miss ends in
@@ -788,7 +785,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
    * must advance the durable cursor every pass and feeds only the servable
    * durable snapshot.
    */
-  const readFinalizedProjection = async <T>(
+  const readFinalizedProjectionOnce = async <T>(
     operationLabel: string,
     options: ContextGraphAuthorityReadOptions,
     read: (projection: ContextGraphAuthorityIndexProjection) => Readonly<{
@@ -923,6 +920,9 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     options.signal?.throwIfAborted();
     return projected;
   };
+  const readFinalizedProjection = <T>(...input: Parameters<typeof readFinalizedProjectionOnce<T>>): Promise<T> => (
+    startOverAfterReset(() => readFinalizedProjectionOnce(...input))
+  );
 
   // An absent name binding is reusable only at the SAME finalized block and
   // hash. A live caller proves that against the provider. A bounded caller may
@@ -1043,11 +1043,11 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
         return dependencies.index.exportSnapshot(request);
       },
       async refresh(options: ContextGraphAuthorityReadOptions = {}): Promise<void> {
-        const result = await rescanFinalizedProjection(
+        const result = await startOverAfterReset(() => rescanFinalizedProjection(
           'refreshContextGraphAuthorityIndex',
           options,
           (scan) => dependencies.index.refresh(scan),
-        );
+        ));
         // This call supplies no log admission predicate, so the fault arm is
         // unreachable. Keep the guard at the boundary if that ever changes.
         if (isContextGraphAuthorityIndexProjectionFault(result)) throw result.fault;
