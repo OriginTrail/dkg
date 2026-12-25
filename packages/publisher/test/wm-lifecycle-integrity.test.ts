@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { TypedEventBus, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, generateEd25519Keypair } from '@origintrail-official/dkg-core';
+import { ASSERTION_SEAL_PREDICATES, TypedEventBus, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, generateEd25519Keypair } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher } from '../src/dkg-publisher.js';
+import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 
 const CG = 'wm-integrity';
 const NAME = 'draft';
@@ -68,6 +69,7 @@ describe('Working Memory lifecycle integrity', () => {
   // The file import records its source under the asset's name in `_meta`, whichever graph holds the draft.
   describe.each([
     ['named after the asset', undefined],
+    ['numbered', async () => ({ number: 7n, reservedUal: `did:dkg:mock:31337/${AGENT}/7` })],
   ])('discarding an imported draft whose graph is %s', (_layout, allocateKaNumber) => {
     const importRow = (name: string) => ({
       subject: contextGraphAssertionUri(CG, AGENT, name), predicate: `${DKG}sourceFileHash`,
@@ -95,6 +97,25 @@ describe('Working Memory lifecycle integrity', () => {
       expect([await has(NAME), await has('other')]).toEqual([false, true]);
     });
 
+    it('keeps the record of the same name elsewhere, and says that the draft was discarded', async () => {
+      const { store, publisher, has } = await importedDraft();
+      const elsewhere = [
+        contextGraphAssertionUri(CG, AGENT, NAME, 'code'),
+        contextGraphAssertionUri(CG, `0x${'22'.repeat(20)}`, NAME),
+        `${contextGraphAssertionUri(CG, AGENT, NAME)}-2`,
+      ].map((subject) => ({ ...importRow(NAME), subject }));
+      const otherGraph = { ...importRow(NAME), graph: contextGraphMetaUri('wm-integrity-2') };
+      await store.insert([...elsewhere, otherGraph]);
+      await publisher.assertionDiscard(CG, NAME, AGENT);
+      expect(await has(NAME)).toBe(false);
+      const left = await store.query(`SELECT ?g ?s WHERE { GRAPH ?g { ?s <${DKG}sourceFileHash> "keccak256:${NAME}" } }`);
+      expect(left.type === 'bindings' && left.bindings.map(({ g, s }) => `${g} ${s}`).sort())
+        .toEqual([...elsewhere, otherGraph].map(({ graph, subject }) => `${graph} ${subject}`).sort());
+      const state = await store.query(`SELECT ?o WHERE { GRAPH <${contextGraphMetaUri(CG)}> {
+        <${assertionLifecycleUri(CG, AGENT, NAME)}> <${DKG}state> ?o } }`);
+      expect(state.type === 'bindings' && state.bindings).toEqual([{ o: '"discarded"' }]);
+    });
+
     it('keeps the contents when the metadata clean-up fails', async () => {
       const { store, publisher } = await importedDraft();
       vi.spyOn(store, 'deleteByPattern').mockRejectedValue(new Error('metadata clean-up failed'));
@@ -102,5 +123,34 @@ describe('Working Memory lifecycle integrity', () => {
       await expect(publisher.assertionDiscard(CG, NAME, AGENT)).rejects.toThrow('metadata clean-up failed');
       expect(await publisher.assertionQuery(CG, NAME, AGENT)).toHaveLength(1);
     });
+  });
+
+  it.each(['shared', 'published'])('keeps the import record of a %s version when a draft reopened from it is discarded', async (version) => {
+    const { store, publisher } = await fixture(async () => ({ number: 7n, reservedUal: `did:dkg:mock:31337/${AGENT}/7` }));
+    const subject = contextGraphAssertionUri(CG, AGENT, NAME);
+    const graph = contextGraphMetaUri(CG);
+    const record = { subject, predicate: `${DKG}sourceFileHash`, object: '"keccak256:kept"', graph };
+    const rows = async (predicate: string, of = subject) => {
+      const result = await store.query(`SELECT ?o WHERE { GRAPH <${graph}> { <${of}> <${predicate}> ?o } }`);
+      return result.type === 'bindings' ? result.bindings.map(({ o }) => o) : [];
+    };
+    await publisher.assertionWrite(CG, NAME, AGENT, [{
+      subject: 'urn:test:entity', predicate: 'http://schema.org/name', object: '"Imported"',
+    }]);
+    await store.insert([record]);
+    await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT });
+    const [root] = await rows(ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT);
+    await publisher.assertionPromote(CG, NAME, AGENT, {});
+    await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    const lifecycle = assertionLifecycleUri(CG, AGENT, NAME);
+    if (version === 'published') {
+      await store.insert([{ subject: lifecycle, predicate: `${DKG}vmCurrentAssertion`, object: `"${/^"([0-9a-f]+)"/i.exec(root!)![1]}"`, graph }]);
+    }
+    expect(await publisher.assertionQuery(CG, NAME, AGENT)).toHaveLength(1);
+    await publisher.assertionDiscard(CG, NAME, AGENT);
+    expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual([]);
+    expect(await rows(record.predicate)).toEqual([record.object]);
+    await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    expect(await publisher.assertionQuery(CG, NAME, AGENT)).toHaveLength(1);
   });
 });
