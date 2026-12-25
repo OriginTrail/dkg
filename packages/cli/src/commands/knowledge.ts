@@ -33,6 +33,7 @@ import { ApiClient } from '../api-client.js';
 import { promptStoreBackend, applyStoreFlagsToConfig } from '../store-wizard.js';
 import { runConfiguredSourceWorker } from '../source-worker-runner.js';
 import { batchEntityQuads } from '../batching.js';
+import { peerTextLine } from '../peer-text.js';
 import {
   runDaemon,
   checkForNpmVersionUpdate,
@@ -282,8 +283,8 @@ program
       const response = await client.queryRemote(peer, { lookupType, ...request });
 
       if (response.status !== 'OK') {
-        console.error(`Query failed: ${response.status}`);
-        if (response.error) console.error(`  ${response.error}`);
+        console.error(`Query failed: ${peerTextLine(response.status)}`);
+        if (response.error) console.error(`  ${peerTextLine(response.error)}`);
         process.exit(1);
       }
 
