@@ -155,7 +155,7 @@ import {
   transitionLocationFromRfc64RemovalV1 as transitionLocationFromRemoval,
   type Rfc64SemanticTransitionLocationV1,
 } from './catalog-semantic-authority-transition-v1.js';
-import { endedOwnerListRowsV1 } from '../internal/ended-owner-list-rows.js';
+import { endedOwnerListRowsV1, removeEndedOwnerListSealV1 } from '../internal/ended-owner-list-rows.js';
 import { withSignedCopyGraphsV1 } from '../internal/signed-copy-retention.js';
 import {
   assertDirectAuthorCatalogIssuerDelegationBindingV1,
@@ -1178,7 +1178,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
     // Every bounded successor is a complete signed exact set. A receiver with
     // no applied-head record can therefore initialize directly from the
     // authenticated current snapshot without replaying historical versions.
-    // Only what is left of ended rows of the list before registration goes.
+    // Only the seals of ended rows of the list before registration go.
     // Existing receivers still reconstruct their exact durable predecessor so
     // only rows owned by that applied closure may be removed.
     const predecessorRows = historyDisposition === 'cold-bootstrap'
@@ -1284,6 +1284,11 @@ export class Rfc64PublicCatalogNativeReceiverV1<
       try {
         for (const [index, removal] of plannedRemovals.entries()) {
           throwIfAborted(signal);
+          if (historyDisposition === 'cold-bootstrap') {
+            await removeEndedOwnerListSealV1(this.options.store, this.options.writeLocks ?? new Map(),
+              trustedCatalogScope.contextGraphId, removal, transitionJournal[index]!, kept);
+            continue;
+          }
           if (await endRowBesideLaterShareV1(this.options.store, trustedCatalogScope, transitionJournal[index]!, kept, endedRows[index]!)) continue;
           semanticMutationAttempted = true;
           const outcome = await deactivateExactOwnedPublicProjection(this.options.store, removal);

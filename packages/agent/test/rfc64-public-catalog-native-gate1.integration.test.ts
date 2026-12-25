@@ -252,6 +252,57 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
       .resolves.toBe(true);
   }, 30_000);
 
+  it.each([
+    ['is applied', false],
+    ['is taken back', true],
+  ])('keeps content that arrives for an ended share while the first list after registration %s', async (_case, refused) => {
+    const fixture = await setupLiveReceiver();
+    const store = fixture.receiverStore;
+    const secondGraph = `${contextGraphWorkspaceGraphUri(CONTEXT_GRAPH_ID)}/${AUTHOR}/${SECOND_KA_NUMBER}`;
+    const { metaGraph, subject } = deriveCanonicalGraphScopedAuthorSealPlacementV1({
+      contextGraphId: CONTEXT_GRAPH_ID,
+      subGraphName: null,
+      authorAddress: AUTHOR,
+      assertionCoordinate: fixture.secondRowBundle.row.assertionCoordinate,
+    });
+    const secondSeal = () => store.query(`ASK { GRAPH <${metaGraph}> { <${subject}> ?p ?o } }`);
+    await fixture.synchronizeAny(fixture.multiAssetAnnouncement);
+    const content = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${secondGraph}> { ?s ?p ?o } }`);
+    if (content.type !== 'quads') throw new Error('shared content query was not quads');
+    expect(content.quads.length).toBeGreaterThan(0);
+    await store.dropGraph(secondGraph);
+
+    const arrive = () => store.insert(content.quads.map((quad) => ({ ...quad, graph: secondGraph })));
+    if (refused) {
+      const receiver = fixture.createReceiver(fixture.receiverPersistence.inventory,
+        undefined, undefined, undefined, async () => {
+          await expect(secondSeal()).resolves.toMatchObject({ value: false });
+          await arrive();
+          throw new Error('the new list is refused');
+        });
+      await expect(fixture.synchronizeGoverned(receiver)).rejects.toMatchObject({
+        message: expect.stringContaining('rejected the exact activated inventory'),
+      });
+    } else {
+      // A copy to sign for writes its content first: here right after the receiver has seen none.
+      const hasGraph = store.hasGraph.bind(store);
+      let arrived = false;
+      vi.spyOn(store, 'hasGraph').mockImplementation(async (graph, options) => {
+        const present = await hasGraph(graph, options);
+        if (graph === secondGraph && !arrived) {
+          arrived = true;
+          await arrive();
+        }
+        return present;
+      });
+      await expect(fixture.synchronizeGoverned())
+        .resolves.toMatchObject({ inventoryRowCount: 1, appliedHeadStatus: 'applied' });
+      expect(arrived).toBe(true);
+    }
+    await expect(store.countQuads(secondGraph)).resolves.toBe(content.quads.length);
+    await expect(secondSeal()).resolves.toMatchObject({ value: true });
+  }, 30_000);
+
   it('preserves a durably marked omitted legacy root graph during cold bootstrap', async () => {
     const fixture = await setupLiveReceiver();
     const owner = {};
