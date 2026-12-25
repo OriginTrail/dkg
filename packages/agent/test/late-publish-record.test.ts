@@ -1,5 +1,6 @@
 import { MockChainAdapter, RpcEndpointsExhaustedError, createRpcTimeoutError, type CanonicalFinalizationReceipt, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, buildAuthorAttestationTypedData, createOperationContext } from '@origintrail-official/dkg-core';
+import { TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -544,6 +545,99 @@ describe('a first publish whose transaction is mined after the wait for it ended
     await expect(node.publish()).rejects.not.toThrow('published');
     await settleUnconfirmedPublishes(node.agent);
     await expectRecorded(node, sealed);
+  });
+
+  describe('and a queued publish of the same content', () => {
+    const queued = ({ agent }: { agent: DKGAgent }) => agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name);
+    /** What the queue asks before it prepares a publish. */
+    const preflight = async (node: { agent: DKGAgent }, request?: Awaited<ReturnType<typeof queued>>) =>
+      node.agent.preflightQueuedKnowledgeAssetVmPublishExecution(request ?? await queued(node));
+    const waits = { code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' };
+
+    it('waits while the transaction is open, and finds the asset published once it is mined', async () => {
+      const { sealed, ...node } = await timedOutPublish();
+      const request = await queued(node);
+      chain.answers.set(txHash, { status: 'pending-mempool' });
+      await expect(preflight(node, request)).rejects.toMatchObject({ ...waits, message: expect.stringContaining(txHash) });
+      vi.spyOn(chain, 'resolvePublishTransaction').mockRejectedValueOnce(new Error('no answer'));
+      await expect(preflight(node, request)).rejects.toMatchObject(waits);
+      chain.confirm(sealed);
+      await expect(preflight(node, request)).resolves.toEqual({ action: 'noop', reason: 'already-published' });
+      await expectRecorded(node, sealed);
+    });
+
+    it('finds the asset published when only its catalog update is still open', async () => {
+      const { sealed, ...node } = await timedOutPublish();
+      const request = await queued(node);
+      chain.confirm(sealed);
+      const finalize = node.agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish.bind(node.agent);
+      node.agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish = async (input) => {
+        await finalize(input);
+        throw Object.assign(Object.create(ConfirmedCatalogObligationErrorV1.prototype), { message: 'catalog' });
+      };
+      await expect(preflight(node, request)).resolves.toMatchObject({ action: 'noop' });
+    });
+
+    it('is sent when the transaction was refused by the chain', async () => {
+      const node = await timedOutPublish();
+      chain.answers.set(txHash, { status: 'reverted' });
+      await expect(preflight(node)).resolves.toEqual({ action: 'execute' });
+    });
+
+    it('is out of date when the mined transaction carried other content', async () => {
+      const { sealed, ...node } = await timedOutPublish();
+      await reopen(node);
+      await edit(node);
+      await sealAndShare(node);
+      const request = await queued(node);
+      chain.confirm(sealed);
+      await expect(preflight(node, request)).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+    });
+
+    it('waits while a publish without a job runs, before and after its preflight', async () => {
+      const node = await timedOutPublish();
+      const request = await queued(node);
+      chain.answers.set(txHash, { status: 'reverted' });
+      let end = () => {};
+      const open = new Promise<void>(resolve => { end = resolve; });
+      node.send.mockImplementationOnce(async () => { await open; throw new Error('ended'); });
+      const direct = node.publish().catch((error: Error) => error.message);
+      await vi.waitFor(() => expect(node.send).toHaveBeenCalledTimes(2));
+      await expect(preflight(node, request)).rejects.toMatchObject(waits);
+      await expect(node.agent.publishQueuedKnowledgeAssetVmPublish(request, {} as never)).rejects.toMatchObject(waits);
+      end();
+      expect(await direct).toBe('ended');
+      await expect(preflight(node, request)).resolves.toEqual({ action: 'execute' });
+    });
+
+    it('holds back a publish without a job while it runs, and while its transaction is open', async () => {
+      const node = await timedOutPublish();
+      const request = await queued(node);
+      chain.answers.set(txHash, { status: 'reverted' });
+      const queue = new TripleStoreAsyncLiftPublisher(store, { knowledgeAssetVmPublishHandler: {
+        execute: async ({ request: job, publishOptions }) => {
+          await node.agent.publishQueuedKnowledgeAssetVmPublish(job, { get quads(): never { throw new Error('prepared'); } } as never)
+            .catch((error: Error) => { expect(error.message).toBe('prepared'); });
+          await publishOptions.onBeforeBroadcast!({ txHash: replacedBy, nonce: 1, operationKind: 'create' } as never);
+          throw new Error('timed out');
+        },
+      } });
+      const jobId = await queue.enqueueKnowledgeAssetVmPublish(request);
+
+      // While the queue prepares its publish.
+      let end = () => {};
+      const open = new Promise<void>(resolve => { end = resolve; });
+      const running = node.agent.publishQueuedKnowledgeAssetVmPublish.bind(node.agent);
+      vi.spyOn(chain, 'getKnowledgeAssetsLifecycleAddress').mockImplementationOnce(async () => { await open; return kav10Address; });
+      const preparing = running(request, { quads: [] } as never).catch(() => 'over');
+      await expect(node.publish()).rejects.toMatchObject(waits);
+      end();
+      expect(await preparing).toBe('over');
+
+      expect(await queue.processNext('wallet')).toMatchObject({ jobId, status: 'broadcast' });
+      await expect(node.publish()).rejects.toMatchObject({ code: 'LIFT_JOB_PENDING_CHAIN_PROOF', existingJobId: jobId, retryable: true });
+      expect(node.send).toHaveBeenCalledOnce();
+    });
   });
 
   describe('before its content is replaced', () => {
