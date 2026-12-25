@@ -68,7 +68,7 @@ describe('a share that comes back under a version number that is in use again', 
     'recovery of a private graph': async (store: OxigraphStore, served: SwmShare, data: Quad[] = []) => {
       const publicSnapshotStore = new MemoryWorkspaceSnapshotStore();
       if (data.length === 0) await publicSnapshotStore.putSnapshot({ digest: served.digest, quads: served.payload });
-      await recoverContextGraphSwm({
+      return recoverContextGraphSwm({
         ctx, remotePeerId: 'peer-curator', contextGraphId: CG, deadline: Number.MAX_SAFE_INTEGER,
         fetchSyncPages: async (...[, , , , phase]: unknown[]) => recoveryPage(phase === 'meta' ? [...served.meta] : data),
         processSharedMemoryBatch: async (dataQuads: Quad[], metaQuads: Quad[]) => ({
@@ -98,7 +98,7 @@ describe('a share that comes back under a version number that is in use again', 
     },
   };
 
-  describe.each(Object.entries(lanes))('%s', (lane, sync) => {
+  describe.each(Object.entries(lanes))('%s', (_lane, sync) => {
     it.each([1, 2])('keeps the new content of version %i when a member serves the old one', async (version) => {
       const old = shared(version, 'old', FIRST);
       const next = shared(version, 'next', LATER);
@@ -110,8 +110,7 @@ describe('a share that comes back under a version number that is in use again', 
       expect(await holds(author, next)).toEqual(only(next));
     });
 
-    // One asset is only recovered when its content is not here, so the same content for the same peers does not get there.
-    it.each(lane === 'recovery of one asset' ? ['ownerOnly'] as const : ['ownerOnly', 'public'] as const)(
+    it.each(['ownerOnly', 'public'] as const)(
       'keeps the new share when a member serves the same content with the old one (%s)', async (accessPolicy) => {
       const old = shared(1, 'same', FIRST, { operationId: 'op-old', accessPolicy });
       const next = shared(1, 'same', LATER, { operationId: 'op-next' });
@@ -121,6 +120,49 @@ describe('a share that comes back under a version number that is in use again', 
       await sync(author, old);
 
       expect(await holds(author, next)).toEqual(only(next));
+    });
+
+    it('keeps the new content when the head also names the copy that a Core signed', async () => {
+      const next = shared(1, 'next', LATER);
+      const copy = shared(1, 'next', new Date(LATER.getTime() + DAY), { operationId: 'op-copy' });
+      const node = await nodeWith(next, [...next.meta, ...copy.meta, ...inGraph(next)]);
+
+      await sync(node, shared(1, 'old', FIRST));
+
+      const { content, operations } = await holds(node, next);
+      expect(content).toEqual(['"next"']);
+      expect(operations.sort()).toEqual(['"op-copy"', '"op-next"']);
+    });
+
+    const withoutPolicy = (share: SwmShare) => share.meta.filter(row => row.predicate !== `${DKG}accessPolicy`);
+    const otherSnapshot = (share: SwmShare) => share.meta.map(row => row.predicate === `${DKG}publicSnapshotRef` ? { ...row, object: `"${'0'.repeat(64)}"` } : row);
+    it.each([
+      { copy: 'a copy that a Core signed later', rows: (share: SwmShare) => share.meta, kept: true },
+      { copy: 'a copy that does not say who may read it', rows: withoutPolicy, kept: false },
+      { copy: 'a copy whose snapshot is of something else', rows: otherSnapshot, kept: false },
+    ])('names $copy, or the share itself: kept $kept', async ({ rows, kept }) => {
+      const share = shared(1, 'same', FIRST, { operationId: 'op-share' });
+      const copy = shared(1, 'same', new Date(FIRST.getTime() + DAY), { operationId: 'op-copy' });
+      const node = await nodeWith(copy, [...rows(copy), ...inGraph(copy)]);
+
+      // Catch-up first names both, and settles it in the next round.
+      await sync(node, share);
+      await sync(node, share);
+
+      expect(await holds(node, share)).toEqual(only(kept ? copy : share));
+    });
+
+    it('settles on one of two shares made at the same instant', async () => {
+      const [one, two] = [shared(1, 'one', FIRST), shared(1, 'two', FIRST)];
+      const [a, b] = [await nodeWith(one), await nodeWith(two)];
+
+      for (let round = 0; round < 2; round++) {
+        const [onA, onB] = [await holds(a, one), await holds(b, one)];
+        await sync(a, onB.content[0] === '"one"' ? one : two);
+        await sync(b, onA.content[0] === '"one"' ? one : two);
+      }
+
+      expect(await holds(a, one)).toEqual(await holds(b, one));
     });
 
     it('brings the new content to a member that still has the old one', async () => {
@@ -154,14 +196,21 @@ describe('a share that comes back under a version number that is in use again', 
     });
   });
 
-  it.each(['catch-up of shared memory', 'recovery of a private graph'] as const)(
-    '%s keeps the new content when the old one comes with the page of data', async (lane) => {
+  it.each((['catch-up of shared memory', 'recovery of a private graph'] as const).flatMap(lane => [
+    { lane, what: 'other content', marker: 'old' }, { lane, what: 'the same content', marker: 'next' },
+  ]))('$lane keeps the new share when the old one, with $what, comes with the page of data', async ({ lane, marker }) => {
       const next = shared(1, 'next', LATER);
       const author = await nodeWith(next);
-      const { served, data } = inDataPage(shared(1, 'old', FIRST));
+      const { served, data } = inDataPage(shared(1, marker, FIRST, { operationId: 'op-old' }));
 
       await lanes[lane](author, served, data);
 
       expect(await holds(author, next)).toEqual(only(next));
     });
+
+  it('counts as held, and not as replaced, in the recovery of a private graph', async () => {
+    const author = await nodeWith(shared(1, 'next', LATER));
+    expect(await lanes['recovery of a private graph'](author, shared(1, 'old', FIRST)))
+      .toMatchObject({ completed: true, replacedGraphs: 0, alreadyHeldGraphs: 1 });
+  });
 });
