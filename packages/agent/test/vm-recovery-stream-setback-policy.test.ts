@@ -117,6 +117,25 @@ describe('what a stream setback costs its peer in one graph\'s recovery', () => 
     expect(last.holdOffMs(1)).toBe(LIMITS.holdOffMs);
   });
 
+  it('leaves a peer that takes turns alone also when it no longer keeps the turn, and shorter for its last candidate', () => {
+    const policy = new VmRecoveryStreamSetbackPolicy();
+    policy.recordSetback(CG, CORE, 'responder-busy', T0, 100_000);
+    // For an asset without another stream peer only the ordinary hold-off counts.
+    expect(policy.heldOff(CG, CORE, T0 + LIMITS.holdOffMs - 1, true)).toBe(true);
+    expect(policy.heldOff(CG, CORE, T0 + LIMITS.holdOffMs, true)).toBe(false);
+    expect(policy.heldOff(CG, CORE, T0 + LIMITS.holdOffMs)).toBe(true);
+    // A request for such an asset does not shorten the hold-off for the others.
+    policy.recordSetback(CG, CORE, 'responder-busy', T0 + 20_000);
+    expect(policy.heldOff(CG, CORE, T0 + 99_999)).toBe(true);
+    expect(policy.heldOff(CG, CORE, T0 + 100_000)).toBe(false);
+
+    for (const at of [T0 + LIMITS.streakWindowMs - 1, T0 + LIMITS.streakWindowMs + 1]) policy.recordSetback(CG, CORE, 'responder-busy', at);
+    const late = T0 + LIMITS.streakWindowMs + 60_000;
+    expect(policy.recordSetback(CG, CORE, 'responder-busy', late, 100_000)).toEqual({ keepsTurn: false, holdOffMs: 100_000 });
+    expect(policy.heldOff(CG, CORE, late + 99_999)).toBe(true);
+    expect(policy.heldOff(CG, CORE, late + 100_000)).toBe(false);
+  });
+
   it('forgets service older than one streak window', () => {
     const policy = new VmRecoveryStreamSetbackPolicy();
     policy.recordServed(CG, CORE, T0);

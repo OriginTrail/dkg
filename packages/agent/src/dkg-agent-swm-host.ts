@@ -5722,6 +5722,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
         )
       : undefined;
     const now = this.vmReconcileRotationNow();
+    const unavailable = policy.unavailablePeerIds();
+    const lastCandidate = uncreditedCandidateOrder.filter((peerId) =>
+      binding?.experimentalStreamPeerIds?.has(peerId) === true && !unavailable.has(peerId)).length < 2;
     const { order, heldOffPeerIds } = orderVmRecoveryCandidates({
       candidatePeerIds: uncreditedCandidateOrder,
       preferredPeerId,
@@ -5731,7 +5734,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         && record?.streamSetbackPeerIds?.has(peerId) === true
         && this.vmReconcileStreamSetbackPolicy.inSetbackStreak(binding.localCgId, peerId, now),
       isHeldOff: (peerId) => binding !== undefined
-        && this.vmReconcileStreamSetbackPolicy.heldOff(binding.localCgId, peerId, now),
+        && this.vmReconcileStreamSetbackPolicy.heldOff(binding.localCgId, peerId, now, lastCandidate),
       localPeerId: this.peerId,
     });
     return policy.selectNextCandidate(

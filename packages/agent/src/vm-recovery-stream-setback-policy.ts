@@ -51,6 +51,8 @@ interface StreamPeerState {
   interruptedInStreak: number;
   /** The peer is not asked again before this time. */
   retryAt: number;
+  /** Nor before this one, for an asset that another stream peer is left for. */
+  turnRetryAt: number;
   touchedAt: number;
 }
 
@@ -85,14 +87,16 @@ export class VmRecoveryStreamSetbackPolicy {
     state.streakStartedAt = undefined;
     state.interruptedInStreak = 0;
     state.retryAt = 0;
+    state.turnRetryAt = 0;
   }
 
+  /** `turnHoldOffMs` is the hold-off of a `busyTurn`; it counts whether or not the turn is kept. */
   recordSetback(
     localCgId: string,
     peerId: string,
     kind: ExactBatchStreamSetback,
     now: number,
-    holdOffMs = this.limits.holdOffMs,
+    turnHoldOffMs?: number,
   ): VmRecoveryStreamSetbackDecision {
     const state = this.touch(localCgId, peerId, now);
     state.streakStartedAt ??= now;
@@ -100,8 +104,9 @@ export class VmRecoveryStreamSetbackPolicy {
     const keepsTurn = now - state.streakStartedAt <= this.limits.streakWindowMs
       && (kind === 'responder-busy'
         || (state.served && state.interruptedInStreak <= this.limits.maxInterruptedInStreak));
-    state.retryAt = keepsTurn ? now + holdOffMs : 0;
-    return { keepsTurn, holdOffMs: keepsTurn ? holdOffMs : 0 };
+    state.retryAt = keepsTurn || turnHoldOffMs !== undefined ? now + this.limits.holdOffMs : 0;
+    if (turnHoldOffMs !== undefined) state.turnRetryAt = now + turnHoldOffMs;
+    return { keepsTurn, holdOffMs: turnHoldOffMs ?? (keepsTurn ? this.limits.holdOffMs : 0) };
   }
 
   /**
@@ -136,10 +141,13 @@ export class VmRecoveryStreamSetbackPolicy {
     };
   }
 
-  /** Whether the peer is still inside the hold-off of its last setback. */
-  heldOff(localCgId: string, peerId: string, now: number): boolean {
+  /**
+   * Whether the peer is still inside the hold-off of its last setback. For an
+   * asset that no other stream peer is left for, that is the ordinary one.
+   */
+  heldOff(localCgId: string, peerId: string, now: number, lastCandidate = false): boolean {
     const state = this.entries.get(this.key(localCgId, peerId));
-    return state !== undefined && now < state.retryAt;
+    return state !== undefined && now < (lastCandidate ? state.retryAt : Math.max(state.retryAt, state.turnRetryAt));
   }
 
   /** Whether the peer's last stream attempt for this graph was a setback, with no complete exchange since. */
@@ -165,7 +173,7 @@ export class VmRecoveryStreamSetbackPolicy {
     let state = this.entries.get(key);
     // History older than one streak window is not "the current recovery".
     if (state !== undefined && now - state.touchedAt > this.limits.streakWindowMs) state = undefined;
-    state ??= { served: false, streakStartedAt: undefined, interruptedInStreak: 0, retryAt: 0, touchedAt: now };
+    state ??= { served: false, streakStartedAt: undefined, interruptedInStreak: 0, retryAt: 0, turnRetryAt: 0, touchedAt: now };
     state.touchedAt = now;
     rememberBounded(this.entries, key, state, this.limits.maxEntries);
     return state;

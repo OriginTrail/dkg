@@ -49,6 +49,8 @@ afterEach(async () => {
 async function node(options: {
   readonly cores: number; readonly assets?: number; readonly answerMs?: number;
   readonly busy: (core: number, elapsedMs: number) => boolean;
+  /** Cores that do not have the assets. */
+  readonly missing?: (core: number) => boolean;
 }) {
   vi.setSystemTime(START);
   const elapsed = () => Date.now() - START;
@@ -94,8 +96,9 @@ async function node(options: {
     asked.push({ at: elapsed(), core, busy, assets: transport.assetUals.length });
     vi.setSystemTime(Date.now() + (busy ? options.answerMs ?? 0 : SECOND));
     pauseDue = busy;
-    const answer: ExactBatchFrame[] = busy
-      ? [{ kind: K.REFUSE, assetIndex: 255, sequence: 0, payload: encode('BUSY') }]
+    const refusal = busy ? 'BUSY' : options.missing?.(core) ? 'ASSET_MISSING' : undefined;
+    const answer: ExactBatchFrame[] = refusal
+      ? [{ kind: K.REFUSE, assetIndex: 255, sequence: 0, payload: encode(refusal) }]
       : [...transport.assetUals.flatMap((ual, index) => frames.get(ual)!(index)),
         { kind: K.BATCH_END, assetIndex: 255, sequence: transport.assetUals.length, payload: new Uint8Array() }];
     // A Core keeps at most two assets unacknowledged.
@@ -206,6 +209,32 @@ it('comes back to a Core that was busy once its hold-off is over', async () => {
   expect((await n.runUntil(20 * MINUTE)).storedAll).toBe(true);
   expect(n.asked.filter(({ core }) => core === 0).map(({ busy }) => busy)).toEqual([true, false]);
 });
+
+it('comes back to the only holder after the ordinary hold-off, once no other Core is left for the asset', async () => {
+  const n = await node({ cores: 8, assets: 1, answerMs: 10 * SECOND, busy: (core, elapsedMs) => core === 0 && elapsedMs < SECOND,
+    missing: (core) => core !== 0 });
+  expect((await n.runUntil(20 * MINUTE)).storedAll).toBe(true);
+  expect(new Set(n.asked.slice(1, 8).map(({ core }) => core)).size).toBe(7);
+  // The first sweep after its answer; the hold-off for eight Cores would last 157 seconds.
+  expect(n.asked.filter(({ core }) => core === 0).map(({ at }) => at)).toEqual([0, MINUTE]);
+});
+
+it('keeps asking busy Cores at the same pace when they stay busy for longer than half an hour', async () => {
+  const scenario = { cores: 4, assets: 12, busy: () => true };
+  const perMinute = (asked: ReadonlyArray<{ at: number }>) => Array.from({ length: 90 }, (_, minute) =>
+    asked.filter(({ at }) => Math.floor(at / MINUTE) === minute).length);
+  const now = await node(scenario);
+  await now.runUntil(90 * MINUTE);
+  before();
+  const earlier = await node(scenario);
+  await earlier.runUntil(90 * MINUTE);
+  const [mine, theirs] = [perMinute(now.asked), perMinute(earlier.asked)];
+  const late = (counts: number[]) => counts.slice(30).reduce((sum, count) => sum + count, 0);
+  expect(late(mine)).toBeGreaterThan(0);
+  expect(late(mine)).toBeLessThanOrEqual(late(theirs));
+  // One round over the four Cores more or less, and not one for each of the twelve assets.
+  expect(Math.max(...mine)).toBeLessThanOrEqual(Math.max(...theirs) + scenario.cores);
+}, 120_000);
 
 it('never takes a BUSY for an answer that the asset is missing', async () => {
   const missing = vi.spyOn(VmRecoveryMissingAssets.prototype, 'noteMissing');
