@@ -7,6 +7,9 @@
 #      redeploy does (scripts/lib/qa/hub-rotation-contract.mjs).
 #   2. Without a restart, a node publishes through the new address. That takes
 #      the publisher and a quorum of Cores that have all noticed the change.
+#      What it shared for the new address before that is published as well: a
+#      share is sealed for one address, and once the Hub has given that up, the
+#      share holds up its author's list until it expires or is shared again.
 #   3. The Hub gets the original address back, and lists every contract as it
 #      did before.
 #   4. The registered graphs the nodes could read before the first change stay
@@ -54,9 +57,9 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# publish_to <node> <address>: the node publishes a new asset through that contract.
+# publish_to <node> <address>: the node publishes a new asset through that contract, and what it shared for it before.
 publish_to() {
-  if node "$REPO_ROOT/scripts/lib/devnet-publish-one.mjs" "$1" hub-rotation --within "$NOTICE_SEC" --to "$2" 2>&1 | sed 's/^/  /'; then
+  if node "$REPO_ROOT/scripts/lib/devnet-publish-one.mjs" "$1" hub-rotation --within "$NOTICE_SEC" --to "$2" --settle 2>&1 | sed 's/^/  /'; then
     ok "node $1 published through $2"
   else
     fail "node $1 did not publish through $2 within ${NOTICE_SEC}s"

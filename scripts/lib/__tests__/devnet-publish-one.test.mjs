@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import test from 'node:test';
-import { minedTransaction, publishOne } from '../devnet-publish-one.mjs';
+import { minedTransaction, publishLeftovers, publishOne } from '../devnet-publish-one.mjs';
 
 const HASH = `0x${'1'.repeat(64)}`;
 const CONTRACT = '0xAbCdef0000000000000000000000000000000001';
@@ -45,6 +45,21 @@ test('a share that is refused, and a publish that is not confirmed or fails, are
   assert.equal(refused.calls.length, 1);
   await assert.rejects(run({ publish: { status: 'tentative' } }).result, /not confirmed: HTTP 200 .*tentative/);
   await assert.rejects(run({ publish: Object.assign(new Error('x'), { httpStatus: 503, responseBody: { error: 'no endpoint' } }) }).result, /HTTP 503 .*no endpoint/);
+});
+
+test('what failed attempts left is published in up to three turns each, and what is refused then stays', async () => {
+  const refusals = { early: 0, late: 2, never: 9 }, asked = [], lines = [];
+  const client = { knowledgeAssetPublish: async (graph, name) => {
+    asked.push(`${graph} ${name}`);
+    if ((refusals[name] -= 1) >= 0) throw Object.assign(new Error('x'), { httpStatus: 500, responseBody: { error: 'refused' } });
+    return confirmed;
+  } };
+  const stay = await publishLeftovers({ client, names: Object.keys(refusals), contextGraphId: 'graph', receipt: async () => ({ ok: true, to: CONTRACT }),
+    sleep: async () => {}, log: line => lines.push(line) });
+  assert.deepEqual(stay, ['never']);
+  assert.deepEqual(asked, ['graph early', ...Array(3).fill('graph late'), ...Array(3).fill('graph never')]);
+  assert.deepEqual(lines.slice(0, 2), ['published early as well', 'published late as well']);
+  assert.match(lines[2], /^never stays shared: the publish was not confirmed: HTTP 500 .*refused/);
 });
 
 test('the receipt gives the target and the outcome; an unknown transaction gives neither', async (t) => {
