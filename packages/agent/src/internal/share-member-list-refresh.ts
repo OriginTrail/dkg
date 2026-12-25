@@ -13,16 +13,17 @@
  * out without it. So
  *  - an owner that doesn't answer stops no share: it goes out with the list
  *    this node has;
- *  - a new member whose encryption key this node doesn't have stays off the
- *    list until the key is here, because a share needs a key for every member
- *    on it. Removed members leave at once;
- *  - what else the answer says is left out where it could stop a share, and
- *    comes with the other refreshes (`curator-meta-before-share.ts`);
+ *  - the owner's answer is taken as a whole, and only when it can't stop a
+ *    share (`curator-meta-before-share.ts`). An answer with a new member whose
+ *    encryption key this node doesn't have waits until the key is here,
+ *    because a share needs a key for every member on the list;
  *  - an answer that arrives after the wait can change the list while a share
  *    reads it. That share reads it once more.
  *
  * A node of the graph's owner asks nobody, also when it isn't the graph's home:
- * the owner manages the members there too, so it uses the list it has.
+ * the owner manages the members there too, so it uses the list it has. Nor does
+ * a node that holds the graph's id on the chain: a registered graph takes its
+ * members from there, and the owner's answer would not be taken.
  *
  * What a share pays for the answer is bounded:
  *  - one request per graph at a time. The shares that start while it runs wait
@@ -72,6 +73,7 @@ const TRACKED_GRAPHS_MAX = 1_024;
 /** What this needs of the agent, whose log is protected there. */
 interface ShareMemberListAgent {
   readonly localAgents: ReadonlyMap<string, unknown>;
+  readonly subscribedContextGraphs?: { get(contextGraphId: string): { readonly onChainId?: string } | undefined };
   /** Whether the graph's metadata names this node or one of its agents as the owner. */
   isCuratorOf(contextGraphId: string): Promise<boolean>;
   isPrivateContextGraph(contextGraphId: string): Promise<boolean>;
@@ -86,7 +88,7 @@ interface GraphRequest {
   running?: Promise<boolean>;
   /** No request starts before this. */
   nextAt: number;
-  /** The shortest pause after an answer: doubled by each one that changes nothing. */
+  /** The shortest pause after an answer: doubled by each one that is not stored. */
   idlePauseMs: number;
   /** The pause after the next request that runs into its limit. */
   slowPauseMs: number;
@@ -133,9 +135,9 @@ function startRequest(
   };
   let reached = false;
   const onReached = () => { reached = true; };
-  const onAnswer = (changed: boolean) => {
-    if (changed) request.changedAt = now();
-    request.idlePauseMs = changed
+  const onAnswer = (isTaken: boolean) => {
+    if (isTaken) request.changedAt = now();
+    request.idlePauseMs = isTaken
       ? SHARE_MEMBER_LIST_MIN_PAUSE_MS
       : Math.min(request.idlePauseMs * 2, SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
   };
@@ -166,14 +168,16 @@ function startRequest(
  * caller read before may be outdated.
  */
 export async function refreshMemberListBeforeShare(
-  agent: object,
+  host: object,
   contextGraphId: string,
 ): Promise<boolean> {
+  const agent = host as ShareMemberListAgent;
+  if (agent.subscribedContextGraphs?.get(contextGraphId)?.onChainId !== undefined) return false;
   let requests = requestsByAgent.get(agent);
   if (requests === undefined) requestsByAgent.set(agent, requests = new Map());
   let request = requests.get(contextGraphId);
   if (request === undefined || (request.running === undefined && now() >= request.nextAt)) {
-    request = startRequest(agent as ShareMemberListAgent, contextGraphId, request);
+    request = startRequest(agent, contextGraphId, request);
     rememberBounded(requests, contextGraphId, request, TRACKED_GRAPHS_MAX);
   }
   const { running } = request;

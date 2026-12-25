@@ -49,12 +49,12 @@ import {
   memberListOf,
   hasLocalMemberList,
   prepareCuratorMetaReplacement,
+  readRemovalsToKeep,
   snapshotNamesCurator,
   withoutMemberList,
 } from './curator-meta-member-list.js';
 import {
-  finishMemberListUpdate,
-  planMemberListUpdate,
+  isAnswerTakenBeforeShare,
   withinBeforeShareLimit,
   type CuratorMetaBeforeShare,
 } from './curator-meta-before-share.js';
@@ -85,8 +85,8 @@ export interface CuratorMetaRefreshOptions {
    * Set by the refresh before a share (`internal/share-member-list-refresh.ts`),
    * which keeps its own pauses: the cooldown neither holds it back nor starts
    * with it, so a member that shares often still looks up an unknown author at
-   * once. What it stores of the answer, and its own time limit, are described
-   * in `curator-meta-before-share.ts`.
+   * once. When it stores the answer, and its own time limit, are described in
+   * `curator-meta-before-share.ts`.
    */
   beforeShare?: CuratorMetaBeforeShare;
   /**
@@ -227,8 +227,8 @@ interface AuthoritativeMetaSnapshot {
    * an empty member list, and one this node holds stays as it is.
    */
   relayedMemberList?: Quad[];
-  /** Before a share: the root rows the replacement leaves alone (`curator-meta-before-share.ts`). */
-  keptRootPredicates?: readonly string[];
+  /** Whether the graph's owner itself answered, so that it can also take a removal back. */
+  isOwnersAnswer: boolean;
 }
 
 const CURATOR_AGENT_DID_PREFIX = 'did:dkg:agent:';
@@ -511,6 +511,7 @@ async function fetchAuthoritativeMetaSnapshot(
     : controlMetaQuads;
   return {
     checkpointKey: result.checkpointKey,
+    isOwnersAnswer: !relayed,
     ...(memberListFromCurator
       ? { quads: unbound }
       : { quads: withoutMemberList(contextGraphId, unbound), relayedMemberList: memberListOf(contextGraphId, unbound) }),
@@ -563,7 +564,10 @@ async function atomicallyReplaceCuratorMetaSnapshot(
     agent.oversizeTombstoneLog.record(filtered.dropped, 'curator-meta-refresh');
     throw new Error('Refusing partial curator metadata replacement: snapshot contains oversized literals');
   }
-  const projection = prepareCuratorMetaReplacement(contextGraphId, metaGraph, snapshot, keepsLocalMemberList, authoritative.keptRootPredicates);
+  const keptRemovals = authoritative.isOwnersAnswer
+    ? await readRemovalsToKeep(agent, contextGraphId, metaGraph, snapshot)
+    : undefined;
+  const projection = prepareCuratorMetaReplacement(contextGraphId, metaGraph, snapshot, keepsLocalMemberList, keptRemovals);
   // Preparation performs no writes. Revalidate immediately before activation.
   if (!(await activationHolds())) return false;
   invalidateTargetProjections();
@@ -602,21 +606,23 @@ async function executeCuratorMetaRefresh(
   options.beforeShare?.onReached();
 
   try {
-    const fetched = await fetchAuthoritativeMetaSnapshot(
+    const snapshot = await fetchAuthoritativeMetaSnapshot(
       agent,
       contextGraphId,
       curatorPeerId,
       options,
       ctx,
     );
-    if (!fetched) return false;
-    // The limit of a refresh before a share ends here: what follows is local.
-    const update = options.beforeShare === undefined
-      ? undefined
-      : await planMemberListUpdate(agent, contextGraphId, fetched.quads);
-    const snapshot: AuthoritativeMetaSnapshot = update === undefined
-      ? fetched
-      : { ...fetched, quads: update.quads, keptRootPredicates: update.keptRootPredicates };
+    if (!snapshot) return false;
+    if (options.beforeShare !== undefined) {
+      // The limit of a refresh before a share ends here: what follows is local.
+      const isTaken = await isAnswerTakenBeforeShare(agent, contextGraphId, snapshot.quads, ctx);
+      options.beforeShare.onAnswer(isTaken);
+      if (!isTaken) {
+        agent.syncCheckpoints.delete(snapshot.checkpointKey);
+        return true;
+      }
+    }
     if (!preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot.quads)) {
       // Counted, so a caller that retries failed refreshes does not fetch it again.
       noteCuratorRegistrationRefusal(agent, contextGraphId, curatorPeerId, refresh);
@@ -625,9 +631,7 @@ async function executeCuratorMetaRefresh(
         + `its registration conflicts with owned slot ${agent.subscribedContextGraphs?.get(contextGraphId)?.onChainId}`);
       return false;
     }
-    const unchanged = update?.changed === false;
-    options.beforeShare?.onAnswer(!unchanged);
-    if (!unchanged && !(await atomicallyReplaceCuratorMetaSnapshot(agent, contextGraphId, snapshot))) {
+    if (!(await atomicallyReplaceCuratorMetaSnapshot(agent, contextGraphId, snapshot))) {
       if (!preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot.quads)) {
         noteCuratorRegistrationRefusal(agent, contextGraphId, curatorPeerId, refresh);
       }
@@ -638,18 +642,15 @@ async function executeCuratorMetaRefresh(
       );
       return false;
     }
-    if (update !== undefined) await finishMemberListUpdate(agent, contextGraphId, update, ctx);
     // The relayed snapshot carries no binding claims any more (stripped above);
     // skipping the binding step keeps the subscription row untouched even if a
     // future field slipped past the strip list. Chain bindings for such a
-    // graph arrive only through the finalized-index / name-hash paths. Before a
-    // share the registration stays as it is, too.
-    if (options.ignoreRegistrationBinding !== true && update === undefined) {
+    // graph arrive only through the finalized-index / name-hash paths.
+    if (options.ignoreRegistrationBinding !== true) {
       applyCuratorRegistrationBinding(agent, contextGraphId, snapshot.quads);
     }
     await learnPeerSubGraphs(agent, contextGraphId, snapshot.subGraphs, curatorPeerId, ctx);
     agent.syncCheckpoints.delete(snapshot.checkpointKey);
-    if (unchanged) return true;
     agent.log.info(
       ctx,
       `Meta refresh for "${contextGraphId}": replaced curator projection with ${snapshot.quads.length} triples from ${curatorPeerId.slice(-8)}`,

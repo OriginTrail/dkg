@@ -78,12 +78,16 @@ All notable changes to the DKG V10 node are documented here. The format is based
   reaches members who were approved after the sharing node had joined. The node
   now asks the graph's owner for the member list before it shares, with a pause
   of at least three seconds between two requests, and a share waits at most 1.5
-  seconds for the answer. A new member whose encryption key the node doesn't
-  have yet is added once the key is there. The pause grows to a minute while the
-  list stays the same, to five minutes where the owner answers slowly and to
-  half an hour where its answers take longer than five seconds, and a newly
-  approved member can miss the shares of that time until its next sync. Before,
-  such a member got these shares minutes later, with its next sync.
+  seconds for the answer. It takes the answer as a whole, or not at all when a
+  share could fail because of it. So a new member whose encryption key the node
+  doesn't have yet is added once the key is there, and with it everything else
+  in that answer. The pause grows to a minute while no answer is taken, to five
+  minutes where the owner answers slowly and to half an hour where its answers
+  take longer than five seconds, and a newly approved member can miss the shares
+  of that time until its next sync. Before, such a member got these shares
+  minutes later, with its next sync.
+- A member who is approved again in such a graph gets the other members' shares
+  again, once their nodes have the owner's newer list.
 - A node that asked for a new asset before the only peer it knows had it asks
   again after about a minute. The next pauses are three times as long each, up
   to twenty minutes. Before, it waited ten minutes after every question as long
