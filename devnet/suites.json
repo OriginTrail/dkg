@@ -253,6 +253,8 @@
       "about": "Four Edges write into one graph and publish from it" },
     { "id": "moved-node", "script": "scripts/devnet-test-moved-node.mjs", "minutes": 6,
       "about": "A Core and an Edge get another port while the others keep running: they are found again, confirm and receive as before, and go back. Stops and restarts nodes 3, 4 and 5" },
+    { "id": "chain-settings", "script": "scripts/devnet-test-chain-settings.mjs", "minutes": 12,
+      "about": "Settings for paying and sending: minimum balances of wallets, approval policy, fee cap, confirmations and the removal of finished jobs, each next to a node without it. Adds two nodes and removes them, and holds the base fee up for a while" },
     { "id": "rfc64-m0-public-baseline", "pnpm": "test:m0:rfc64-public-baseline", "network": "none", "minutes": 15,
       "about": "RFC-64 recovery harness: public graphs, from a stopped node to a cold start" },
     { "id": "rfc64-gate2-multi-asset-completeness", "pnpm": "test:gate2:rfc64-multi-asset-harness", "network": "none", "minutes": 10,
