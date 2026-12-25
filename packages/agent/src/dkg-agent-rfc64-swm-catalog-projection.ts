@@ -20,7 +20,6 @@ import {
   type EvmAddressV1,
   type NetworkIdV1,
   type SwmAuthorInventoryScopeV1,
-  type LocalSwmInventorySnapshot,
   type TimestampMsV1,
 } from '@origintrail-official/dkg-core';
 import { withOwnedRpcRequestContext } from '@origintrail-official/dkg-chain';
@@ -65,7 +64,7 @@ import {
 } from './rfc64/public-catalog-head-delivery-v1.js';
 import type { Rfc64PublicCatalogHeadAnnouncementV1 } from
   './rfc64/public-catalog-transport-v1.js';
-import { prepareRfc64SwmInventoryCatalogTargetV1 } from
+import { catalogSnapshotRowsV1, prepareRfc64SwmInventoryCatalogTargetV1, type PrepareRfc64SwmInventoryCatalogTargetInputV1 } from
   './rfc64/swm-inventory-catalog-reconciler-v1.js';
 import {
   resolveRfc64ConfirmedVmRepairCatalogAssetV1,
@@ -83,6 +82,7 @@ import {
   type CatalogPlacementAttemptV1,
 } from './internal/catalog-placement-timing.js';
 import { readOwedPlacementSealV1 } from './internal/owed-placement-seals.js';
+import { expiredInventoryRowsV1 } from './internal/expired-inventory-row.js';
 import { healFinalizedSwmInventoryRowsV1 } from './internal/finalized-row-heal.js';
 import { catalogRepairDiagnosticV1 } from './rfc64/catalog-repair-diagnostics-v1.js';
 import type { Rfc64FinalizedPrivatePlacementRepairV1 } from
@@ -468,7 +468,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
           signal,
         }),
       }).catch(async (failure: unknown) => {
-        if ('pages' in snapshot || !await this.healRfc64SwmInventoryAfterProjectionFailureV1(lane, snapshot, failure, params)) throw failure;
+        if (!await this.healRfc64SwmInventoryAfterProjectionFailureV1(lane, snapshot, failure, params)) throw failure;
         return null;
       });
       if (prepared === null) continue;
@@ -534,34 +534,43 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
   }
 
   /**
-   * GH#3134 — a projection that failed on its inventory's integrity sweeps rows of finalized
-   * assets whose shared-memory copy is already retired out of the author's inventory, once per
-   * inventory head (`healFinalizedSwmInventoryRowsV1`). True when rows went and the projection
-   * runs again. A finalized private lane keeps its rows.
+   * GH#3134 — a projection that failed on its inventory's integrity sweeps rows without a
+   * shared-memory copy out of the author's inventory, once per inventory head: those of finalized
+   * assets, which a finalized private lane keeps, and those of expired shares
+   * (`healFinalizedSwmInventoryRowsV1`). True when rows went and the projection runs again.
    */
   private async healRfc64SwmInventoryAfterProjectionFailureV1(
     this: DKGAgent,
     lane: ResolvedRfc64CatalogAuthoringLaneV1,
-    snapshot: LocalSwmInventorySnapshot,
+    snapshot: PrepareRfc64SwmInventoryCatalogTargetInputV1['snapshot'],
     failure: unknown,
     params: ReconcileRfc64PublicCatalogFromSwmInventoryParamsV1,
   ): Promise<boolean> {
-    if (lane.acceptsFinalizedVmRepair || catalogRepairDiagnosticV1(failure).kind !== 'integrity') return false;
+    if (catalogRepairDiagnosticV1(failure).kind !== 'integrity') return false;
     const ctx = createOperationContext('system');
     const scope = Object.freeze({ ...lane.scopeBase, authorAddress: params.authorAddress }) as SwmAuthorInventoryScopeV1;
     const scopeDigest = computeSwmAuthorInventoryScopeDigestV1(scope);
     try {
+      const inventory = catalogSnapshotRowsV1(snapshot);
       const healed = await healFinalizedSwmInventoryRowsV1(this, {
         store: this.store,
         contextGraphId: params.contextGraphId,
         authorAddress: params.authorAddress,
-        snapshot,
+        snapshot: inventory,
+        keepsFinalizedRows: lane.acceptsFinalizedVmRepair,
+        expired: expiredInventoryRowsV1(
+          { store: this.store, publisher: this.publisher, sharedMemoryTtlMs: this.config.sharedMemoryTtlMs },
+          params.contextGraphId, params.authorAddress,
+        ),
         ...(params.signal === undefined ? {} : { signal: params.signal }),
         removeRow: async (row) => {
           const result = await this.removeRfc64SwmAuthorInventoryRowV1({
             contextGraphId: params.contextGraphId,
             scope,
-            expectedRow: { assertionVersion: row.assertionVersion, kaUal: row.kaUal, sealDigest: row.sealDigest },
+            // With its operation: the same content shared again has the same version and seal.
+            expectedRow: {
+              assertionVersion: row.assertionVersion, kaUal: row.kaUal, sealDigest: row.sealDigest, shareOperationId: row.shareOperationId,
+            },
             ...(params.signal === undefined ? {} : { signal: params.signal }),
           });
           switch (result.status) {
@@ -574,15 +583,15 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
       });
       if (healed > 0) {
         this.log.info(ctx, `RFC-64 SWM inventory of ${params.authorAddress} in ${params.contextGraphId}: `
-          + `removed ${healed} row(s) of finalized assets whose shared-memory copy was retired`);
+          + `removed ${healed} row(s) of finalized assets or expired shares whose shared-memory copy is gone`);
       }
       // A row that other work removed or replaced since the failed read may have been its cause.
       return healed > 0 || this.rfc64PersistenceV1?.swmAuthorInventory
-        .readSwmAuthorInventoryHeadDigestV1(scopeDigest, params.authorAddress) !== snapshot.head.objectDigest;
+        .readSwmAuthorInventoryHeadDigestV1(scopeDigest, params.authorAddress) !== inventory.head.objectDigest;
     } catch (cause) {
       // A cancelled sweep ends the projection attempt with its cancellation.
       if (params.signal?.aborted === true) throw cause;
-      this.log.warn(ctx, `RFC-64 SWM inventory rows of finalized assets were not swept: `
+      this.log.warn(ctx, `RFC-64 SWM inventory rows without a shared-memory copy were not swept: `
         + (cause instanceof Error ? cause.message : String(cause)));
       return false;
     }
