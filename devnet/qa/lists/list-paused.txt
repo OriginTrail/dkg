@@ -1,0 +1,3 @@
+# A trial, not for the repository: what a buyer sees while the only seller is paused.
+devnet 6
+run paused-seller 900 pnpm exec vitest run --config devnet/marketplace-flows/paused-seller.trial.config.ts

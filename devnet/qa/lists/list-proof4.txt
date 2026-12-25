@@ -1,0 +1,1 @@
+run proof 900 SOURCE_COMMIT=d011ce0d9ec0a6b6c5f3ebc3f4510d407c2d8061 bash devnet/qa/proof.sh
