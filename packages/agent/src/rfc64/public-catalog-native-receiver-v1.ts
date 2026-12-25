@@ -153,7 +153,7 @@ import {
   transitionLocationFromRfc64RemovalV1 as transitionLocationFromRemoval,
   type Rfc64SemanticTransitionLocationV1,
 } from './catalog-semantic-authority-transition-v1.js';
-
+import { withSignedCopyGraphsV1 } from '../internal/signed-copy-retention.js';
 import {
   assertDirectAuthorCatalogIssuerDelegationBindingV1,
   loadExactAppliedCatalogRowsV1 as loadExactCatalogRowsForHeadV1,
@@ -1286,8 +1286,8 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         for (const removal of plannedRemovals) {
           throwIfAborted(signal);
           semanticMutationAttempted = true;
-          await deactivateExactOwnedPublicProjection(this.options.store, removal);
-          removedRows.push(removal);
+          const outcome = await deactivateExactOwnedPublicProjection(this.options.store, removal);
+          if (outcome === 'removed') removedRows.push(removal);
         }
         for (const prepared of preparedRows) {
           throwIfAborted(signal);
@@ -2134,7 +2134,7 @@ async function assertColdBootstrapHasNoOmittedSemanticStateV1(
   let legacySwmGraphAllowlist: ReadonlySet<string> = new Set();
   if (omittedGraphs.length > 0 && resolveLegacySwmGraphAllowlist !== undefined) {
     try {
-      legacySwmGraphAllowlist = await resolveLegacySwmGraphAllowlist(scope);
+      legacySwmGraphAllowlist = await withSignedCopyGraphsV1(store, scope, await resolveLegacySwmGraphAllowlist(scope));
       if (typeof legacySwmGraphAllowlist?.has !== 'function') {
         throw new Error('legacy SWM graph allowlist is malformed');
       }
