@@ -345,12 +345,16 @@ test('every reusable workflow the gated workflows call is CI control plane', () 
   // what their aggregate gates mean, so editing one must keep full CI.
   const called = ['ci.yml', 'evm-integration.yml'].flatMap((name) => {
     const { jobs } = parse(fs.readFileSync(path.join(REPO_ROOT, '.github/workflows', name), 'utf8'));
-    return Object.values(jobs)
-      .map((job) => job.uses)
+    // A job that no other job waits for is not part of a gate: the nightly's devnet suites.
+    const awaited = Object.values(jobs).flatMap(({ needs = [] }) => needs);
+    return Object.entries(jobs)
+      .filter(([job]) => awaited.includes(job))
+      .map(([, job]) => job.uses)
       .filter((uses) => typeof uses === 'string' && uses.startsWith('./.github/workflows/'))
       .map((uses) => uses.slice(2));
   });
   assert.ok(called.includes('.github/workflows/rfc64-inventory-windows.yml'));
+  assert.ok(called.includes('.github/workflows/chain-rpc-node26.yml'));
   for (const filePath of called) {
     assert.equal(pullRequestPlan([change(filePath)]).mode, 'full', filePath);
   }
