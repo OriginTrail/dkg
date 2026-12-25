@@ -24,7 +24,4 @@ export default defineConfig({
     sequence: { concurrent: false },
     globals: false,
   },
-  resolve: {
-    modules: [resolve(import.meta.dirname, '../../node_modules'), 'node_modules'],
-  },
 });
