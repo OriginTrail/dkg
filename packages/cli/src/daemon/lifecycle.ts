@@ -2194,6 +2194,7 @@ async function runDaemonInnerWithStartupOwnership(
       publicSnapshotStore,
       log,
       startupSignal,
+      eventBus: agent.eventBus,
     }),
   });
   // Holds the running async-promote worker lifecycle (PR #3 of the

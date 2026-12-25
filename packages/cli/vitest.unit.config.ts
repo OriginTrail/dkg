@@ -411,6 +411,7 @@ export default defineConfig({
           'test/store-identity-wait.test.ts',
           'test/publisher-runner-lu11.test.ts',
           'test/publisher-runner-ack-transport.test.ts',
+          'test/publisher-runner-published-event.test.ts',
           'test/publisher-runtime-snapshot-store-injection.test.ts',
           'test/publisher-default-snapshot-retirement.test.ts',
           'test/publisher-runtime-chain-config.test.ts',
