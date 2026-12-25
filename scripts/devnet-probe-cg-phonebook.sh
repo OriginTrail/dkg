@@ -1,24 +1,18 @@
 #!/usr/bin/env bash
 #
-# rc.12 probe — agents Context Graph as distributed phonebook
-# (PR #700 / feat/chain-agents-cg-phonebook, commits 499c60e9 +
-# 1c99a88c + 5c3a77c7 + 1d9842aa).
+# Probe: the `agents` context graph as the network's phonebook.
 #
-# The new behaviour:
-#   * Each node publishes its profile (agentUri + dkg:multiaddr +
-#     dkg:lastSeen) into the `agents` Context Graph at startup,
-#     then re-publishes on a 5 min heartbeat (AGENT_PROFILE_HEARTBEAT_MS,
-#     overridable via config.network.agentProfileHeartbeatMs).
-#   * PeerResolver routes dial-fallback lookups through agents-CG when
-#     DHT misses (replaces the V9 RFC-04 stub).
+# Every node publishes its own profile (peer id, last seen, and the addresses
+# others can reach it at) into the `agents` graph when it starts and every five
+# minutes after that, and pulls the profiles of the nodes it meets. A node that
+# doesn't find a peer any other way looks it up there.
 #
-# This probe verifies:
-#   1. The `agents` context graph is reachable on node 1's API;
-#   2. node 1's own profile lives in agents-CG with at least one
-#      `dkg:multiaddr` triple (i.e. publishProfile fired);
-#   3. /api/profile on every node returns a record (agent registered);
-#   4. Querying node 2's agent profile from node 1's API surfaces it
-#      via the phonebook (cross-node visibility).
+#   1. Every node reports its peer id, and every core an on-chain identity.
+#   2. Every node finds the profile of every node, its own included, in its own
+#      copy of the graph within PHONEBOOK_WAIT_SEC (default 180).
+#
+# Addresses are not checked: a node leaves private ones out of its profile, and
+# a devnet on one machine has no others (packages/agent/src/profile.ts).
 
 set -u
 
@@ -26,33 +20,30 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 API_PORT_BASE="${API_PORT_BASE:-9201}"
 source "$REPO_ROOT/scripts/devnet-observation-helpers.sh"
+NUM_NODES="${NUM_NODES:-6}"
+WAIT_SEC="${PHONEBOOK_WAIT_SEC:-180}"
 AUTH_TOKEN=$(grep -v '^#' "$DEVNET_DIR/node1/auth.token" 2>/dev/null | head -1 || echo "")
 AUTH_HEADER="Authorization: Bearer $AUTH_TOKEN"
 
 PASS=0
 FAIL=0
-declare -a FAILURES
+FAILURES=()
 
 ok()   { PASS=$((PASS+1)); echo "  PASS: $*"; }
 fail() { FAIL=$((FAIL+1)); FAILURES+=("$*"); echo "  FAIL: $*"; }
 
-echo "=== Probe: agents-CG distributed phonebook (PR #700) ==="
+echo "=== Probe: agents graph as a phonebook ==="
 
-# --- 1. /api/identity + /api/status report identity on every node ---
-# rc.12 deprecated /api/profile (404). Identity lives at /api/identity
-# (small hasIdentity/identityId pair); the agent's broader profile
-# (agentUri, peerId, multiaddrs) is at /api/status.
 echo ""
-echo "--- 1. /api/identity reports staked identity on each node ---"
-PROFILES_2="" PROFILES_3="" PROFILES_4="" PROFILES_5="" PROFILES_6=""
-PROFILES_1=""
-for n in 1 2 3 4 5 6; do
+echo "--- 1. every node reports its peer id, every core its identity ---"
+PEERS=()
+for n in $(seq 1 "$NUM_NODES"); do
   api_port=$((API_PORT_BASE + n - 1))
   ident=$(curl -sf -H "$AUTH_HEADER" "http://127.0.0.1:$api_port/api/identity" 2>/dev/null || echo '{}')
   status=$(curl -sf -H "$AUTH_HEADER" "http://127.0.0.1:$api_port/api/status" 2>/dev/null || echo '{}')
   hasid=$(echo "$ident" | python3 -c "import sys,json;d=json.load(sys.stdin);print(1 if d.get('hasIdentity') else 0)" 2>/dev/null || echo 0)
   peer=$(echo "$status" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('peerId',''))" 2>/dev/null || echo '')
-  if [ "$hasid" = "1" ]; then
+  if [ "$hasid" = "1" ] && [ -n "$peer" ]; then
     ok "node $n: /api/identity hasIdentity=true peerId=${peer:0:16}..."
   elif [ -n "$peer" ]; then
     # Edge nodes don't create on-chain identities — that's by design.
@@ -65,59 +56,43 @@ for n in 1 2 3 4 5 6; do
   else
     fail "node $n: no /api/identity or /api/status response"
   fi
-  eval "PROFILES_${n}=\"\$status\""
+  PEERS[n]="$peer"
 done
 
-# --- 2. Query agents-CG on node 1 — must contain at least one triple ---
 echo ""
-echo "--- 2. agents-CG has any triples ---"
-# The agents CG is bootstrapped on every node by name 'agents'. We
-# don't pin a specific predicate name (those have churned across
-# rc.11/rc.12); we just confirm SOMETHING was written. The PR #700
-# code path includes `dkg:multiaddr` + agent-uri + lastSeen triples.
-MA_COUNT=$(devnet_query_api "http://127.0.0.1:$API_PORT_BASE" "$AUTH_TOKEN" \
-  'SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }' n count '{"contextGraphId":"agents"}') || devnet_observation_abort
-if devnet_count_at_least "$MA_COUNT" 1; then
-  ok "agents-CG contains $MA_COUNT triple(s) — phonebook is publishing"
-else
-  fail "agents-CG has 0 triples — phonebook publish may have failed"
-fi
-
-# --- 3. agentProfileHeartbeatTimer wired (look for the log) ---
-echo ""
-echo "--- 3. Agent profile heartbeat / publishProfile fired in daemon.log ---"
-for n in 1 2 3 4; do
-  if grep -qE "publishProfile|agent profile|agentProfile|phonebook|publishProfile.*succeeded|agents-cg|context graph agents" \
-     "$DEVNET_DIR/node${n}/daemon.log" 2>/dev/null; then
-    ok "node $n: publishProfile / phonebook signal in daemon.log"
-  else
-    fail "node $n: no publishProfile signal in daemon.log"
-  fi
+echo "--- 2. every node finds every node's profile ---"
+missing=()
+for n in $(seq 1 "$NUM_NODES"); do
+  for m in $(seq 1 "$NUM_NODES"); do
+    [ -z "${PEERS[m]}" ] || missing+=("$n:$m")
+  done
 done
-
-# --- 4. Cross-node visibility — node 2's profile is queryable from node 1 ---
-echo ""
-echo "--- 4. node 2's profile visible from node 1's agents-CG view ---"
-NODE2_PEER=$(echo "$PROFILES_2" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('peerId',''))" 2>/dev/null || echo '')
-if [ -n "$NODE2_PEER" ]; then
-  # We only need to confirm node 1's agents-CG view contains *something*
-  # for node 2's peerId (a multiaddr referencing it would be ideal). The
-  # heartbeat may take up to 5 min for the first repeat; the one-shot
-  # startup publish should have fired by now (setTimeout 0 in
-  # lifecycle.ts).
-  X_COUNT=$(devnet_query_api "http://127.0.0.1:$API_PORT_BASE" "$AUTH_TOKEN" \
-    "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o FILTER (CONTAINS(STR(?o), \"$NODE2_PEER\")) }" n count '{"contextGraphId":"agents"}') || devnet_observation_abort
-  if devnet_count_at_least "$X_COUNT" 1; then
-    ok "node 1 sees $X_COUNT triple(s) referencing node 2's peerId in agents-CG"
-  else
-    # Phonebook entries propagate via ONTOLOGY gossip — first heartbeat
-    # may take longer than the boot window. Mark as warn-not-fail.
-    echo "  WARN: node 1 sees no triples referencing node 2's peerId yet"
-    echo "        (heartbeat cadence is 5 min; one-shot may not have gossiped to node 1 yet)"
-    PASS=$((PASS+1))
-  fi
+pairs=${#missing[@]}
+deadline=$(( $(date +%s) + WAIT_SEC ))
+while [ "${#missing[@]}" -gt 0 ]; do
+  still=()
+  for pair in "${missing[@]}"; do
+    count=$(devnet_query_api_settling "http://127.0.0.1:$((API_PORT_BASE + ${pair%:*} - 1))" "$AUTH_TOKEN" \
+      "SELECT (COUNT(DISTINCT ?agent) AS ?n) WHERE { ?agent <https://dkg.network/ontology#peerId> \"${PEERS[${pair#*:}]}\" ; <https://dkg.network/ontology#lastSeen> ?seen }" \
+      n count '{"contextGraphId":"agents"}')
+    case $? in
+      0) devnet_count_at_least "$count" 1 || still+=("$pair") ;;
+      3) still+=("$pair") ;; # The node can't answer for the graph yet.
+      *) devnet_observation_abort ;;
+    esac
+  done
+  missing=(${still[@]+"${still[@]}"})
+  [ "${#missing[@]}" -gt 0 ] && [ "$(date +%s)" -lt "$deadline" ] || break
+  sleep 5
+done
+if [ "$pairs" -eq 0 ]; then
+  fail "no node reported a peer id, so there is no profile to look for"
+elif [ "${#missing[@]}" -eq 0 ]; then
+  ok "all $pairs lookups found the profile"
 else
-  fail "Could not extract node 2 peerId from /api/profile"
+  for pair in "${missing[@]}"; do
+    fail "node ${pair%:*} has no profile of node ${pair#*:} after ${WAIT_SEC}s"
+  done
 fi
 
 echo ""
