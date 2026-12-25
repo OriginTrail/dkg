@@ -267,6 +267,15 @@ def test_create_without_share_stays_in_read_class(client_module):
     assert daemon.timeouts == [1]
 
 
+def test_adding_a_participant_outlasts_the_read_timeout(client_module):
+    # The node can look the agent's profile up first and waits for a transaction.
+    client = _client_with(client_module, _SlowDaemon(latency=5))
+    assert client.add_participant("cg1", "0xabc")["status"] == "confirmed"
+    late = _client_with(client_module, _SlowDaemon(latency=60)).add_participant("cg1", "0xabc")
+    assert late["outcomeUnknown"] is True
+    assert "dkg_participant_list" in late["warning"]
+
+
 def test_long_mutation_that_never_connected_is_a_failure(client_module):
     # ConnectTimeout: the request never reached the daemon, so the outcome is known.
     daemon = _SlowDaemon(latency=0, connect_latency=5)

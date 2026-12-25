@@ -25,7 +25,8 @@ export const DAEMON_DEFAULT_TIMEOUT_MS = 30_000;
 
 /**
  * Deadline for the long synchronous mutations: `vm/publish`, `swm/share`, `wm/import-file`,
- * a create that also shares or publishes, and the registration of a context graph.
+ * a create that also shares or publishes, the registration of a context graph, and
+ * adding a participant, which can look its profile up first (30 s).
  * `vm/publish` holds the request open for the publisher's storage-ACK window
  * (`ACK_TIMEOUT_MS`, 120 s, in packages/publisher/src/ack-collector.ts) plus chain
  * confirmation, and an auto-register transaction when the context graph is not
@@ -48,7 +49,7 @@ export class DkgDaemonOutcomeUnknownError extends Error {
     super(
       `DKG daemon ${path} did not respond within ${Math.round(timeoutMs / 1000)}s; outcome unknown. ` +
       'The daemon keeps working after the client disconnects, so the operation may still complete. ' +
-      'Check dkg_knowledge_asset_history before retrying.',
+      `Check ${path.endsWith('/add-participant') ? 'dkg_participant_list' : 'dkg_knowledge_asset_history'} before retrying.`,
     );
     this.name = 'DkgDaemonOutcomeUnknownError';
     this.path = path;
@@ -944,7 +945,7 @@ export class DkgDaemonClient {
     agentAddress: string,
   ): Promise<{ ok: boolean; contextGraphId: string; agentAddress: string }> {
     const cgId = normalizeContextGraphId(contextGraphId);
-    return this.post(`/api/context-graph/${encodeURIComponent(cgId)}/add-participant`, { agentAddress });
+    return this.post(`/api/context-graph/${encodeURIComponent(cgId)}/add-participant`, { agentAddress }, 'longMutation');
   }
 
   async removeParticipant(

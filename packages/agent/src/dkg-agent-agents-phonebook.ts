@@ -18,7 +18,7 @@ import {
   SYSTEM_CONTEXT_GRAPHS,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
-import { resolveWorkspaceAgentRecipientKeys, type PublishResult, type WorkspaceAgentRecipient } from '@origintrail-official/dkg-publisher';
+import { isWorkspaceAgentEncryptionKeyMissingError, resolveWorkspaceAgentRecipientKeys, type PublishResult } from '@origintrail-official/dkg-publisher';
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
 import { agentProfileResendsFor, AgentProfileResends } from './p2p/agent-profile-resends.js';
 import { SWM_RECIPIENT_KEY_FETCH_WAIT_MS } from './dkg-agent-constants.js';
@@ -109,14 +109,31 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
   }
 
   /**
-   * The verified keys of an agent that its owner adds to a private graph by
-   * wallet address. An Edge keeps no `agents` phonebook, so an agent it has not
-   * met is looked up in a Core's first, as for a share. Throws when no verified
-   * key is known after that.
+   * Makes sure that this node has a verified key of an agent that is to join a
+   * private graph. An Edge keeps no `agents` phonebook, so the profile of an
+   * agent it has not met is looked up in a Core's, as for a share. Throws when
+   * no verified key is known after that.
+   *
+   * Answers whether it had to look, which takes up to
+   * `SWM_RECIPIENT_KEY_FETCH_WAIT_MS`: what the caller read before can be
+   * outdated by then.
    */
-  async recipientKeysForAdmission(this: DKGAgent, agentAddress: string): Promise<WorkspaceAgentRecipient[]> {
-    await this.ensureAgentsInOnDemandPhonebook([agentAddress], AbortSignal.timeout(SWM_RECIPIENT_KEY_FETCH_WAIT_MS));
-    return resolveWorkspaceAgentRecipientKeys(this.store, agentAddress);
+  async ensureRecipientKeyForAdmission(this: DKGAgent, contextGraphId: string, agentAddress: string): Promise<boolean> {
+    const resolveKeys = () => resolveWorkspaceAgentRecipientKeys(this.store, agentAddress);
+    try {
+      try {
+        await resolveKeys();
+        return false;
+      } catch (error) {
+        // Only an unknown key is worth a look: not a store that can't answer.
+        if (!isWorkspaceAgentEncryptionKeyMissingError(error)) throw error;
+      }
+      await this.ensureAgentsInOnDemandPhonebook([agentAddress], AbortSignal.timeout(SWM_RECIPIENT_KEY_FETCH_WAIT_MS));
+      await resolveKeys();
+      return true;
+    } catch (error) {
+      throw new Error(`PRIVATE_RECIPIENT_NOT_READY: ${agentAddress} needs a verified active encryption key before admission to ${contextGraphId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   /**

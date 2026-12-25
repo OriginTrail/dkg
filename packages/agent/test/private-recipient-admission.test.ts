@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { DKG_ONTOLOGY } from '@origintrail-official/dkg-core';
 import { DKGAgent, agentFromPrivateKey, revokeCustodialWorkspaceEncryptionKey } from '../src/index.js';
 
 const agents: DKGAgent[] = [];
@@ -34,6 +35,33 @@ describe('private participant readiness at common admission boundary', () => {
     await agent.inviteAgentToContextGraph(graph, member.agentAddress, owner.agentAddress);
     expect(await (agent as any).getPrivateContextGraphParticipants(graph)).toContain(member.agentAddress);
     expect(lookUp.mock.calls.map(([wallets, signal]) => [wallets, signal instanceof AbortSignal])).toEqual([[[member.agentAddress], true]]);
+  });
+  it('reads the member list on the chain again after a look-up, which can take half a minute', async () => {
+    const { agent, owner, graph } = await boot();
+    const chain = (agent as any).chain as MockChainAdapter;
+    const onChainId = BigInt((await agent.registerContextGraph(graph, { callerAgentAddress: owner.agentAddress })).onChainId);
+    const member = agentFromPrivateKey(ethers.Wallet.createRandom().privateKey, 'member');
+    // Meanwhile another node of the owner adds the same member. The chain refuses to add it twice.
+    vi.spyOn(agent, 'ensureAgentsInOnDemandPhonebook').mockImplementation(async (wallets) => {
+      await chain.addContextGraphParticipantAgent(onChainId, member.agentAddress);
+      await (agent as any).persistAgentToStore(member);
+      return new Set(wallets);
+    });
+    await agent.inviteAgentToContextGraph(graph, member.agentAddress, owner.agentAddress);
+    expect(await chain.getContextGraphParticipantAgents(onChainId)).toContain(member.agentAddress);
+    expect(await (agent as any).getPrivateContextGraphParticipants(graph)).toContain(member.agentAddress);
+  });
+  it('looks nobody up when its store cannot say whether the key is known', async () => {
+    const { agent, owner, graph } = await boot();
+    const lookUp = vi.spyOn(agent, 'ensureAgentsInOnDemandPhonebook');
+    const query = agent.store.query.bind(agent.store);
+    vi.spyOn(agent.store, 'query').mockImplementation(async (sparql, options) => {
+      if (sparql.includes(DKG_ONTOLOGY.DKG_PUBLIC_ENCRYPTION_KEY)) throw new Error('the store is busy');
+      return query(sparql, options);
+    });
+    await expect(agent.inviteAgentToContextGraph(graph, ethers.Wallet.createRandom().address, owner.agentAddress))
+      .rejects.toThrow(/PRIVATE_RECIPIENT_NOT_READY.*the store is busy/);
+    expect(lookUp).not.toHaveBeenCalled();
   });
   it('looks nobody up for a caller who does not own the graph, or for a public graph', async () => {
     const stranger = ethers.Wallet.createRandom().address, target = ethers.Wallet.createRandom().address;

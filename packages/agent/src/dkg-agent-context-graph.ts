@@ -1650,7 +1650,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     const candidateChainAgents = [curatorAgentAddress, normalizedAgentAddress]
       .filter((address): address is string => address !== undefined)
       .map((address) => ethers.getAddress(address));
-    const registeredParticipantMutation = await prepareRegisteredParticipantMutation({
+    const prepareRosterMutation = () => prepareRegisteredParticipantMutation({
       operation: 'add',
       contextGraphId,
       agentAddresses: candidateChainAgents,
@@ -1666,14 +1666,15 @@ export class ContextGraphMethods extends DKGAgentBase {
       ),
     });
 
+    let registeredParticipantMutation = await prepareRosterMutation();
+
     // Every admission path (direct invite, approval and delegation refresh) must
     // validate recipient readiness before changing the authoritative roster.
-    if (registeredParticipantMutation.kind === 'registered-private' || membershipMeta.accessPolicy === 'private') {
-      try {
-        await this.recipientKeysForAdmission(normalizedAgentAddress);
-      } catch (error) {
-        throw new Error(`PRIVATE_RECIPIENT_NOT_READY: ${normalizedAgentAddress} needs a verified active encryption key before admission to ${contextGraphId}: ${error instanceof Error ? error.message : String(error)}`);
-      }
+    // The roster is read again after a look-up, because it may have changed
+    // meanwhile and decides whether a transaction is sent.
+    if ((registeredParticipantMutation.kind === 'registered-private' || membershipMeta.accessPolicy === 'private')
+      && await this.ensureRecipientKeyForAdmission(contextGraphId, normalizedAgentAddress)) {
+      registeredParticipantMutation = await prepareRosterMutation();
     }
 
     return this.contextGraphMembershipMutations.prepare(

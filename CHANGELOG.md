@@ -192,6 +192,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   of about half a minute on Base. (#4380)
 - Every event in an EPCIS query answer now carries its `eventID`, so you can
   ask for that event again with the `eventID` filter. (#4462)
+- A curator can add an agent to a private graph by wallet address when its node
+  has never met that agent. An Edge has no list of all agents, so it refused
+  such an address with `PRIVATE_RECIPIENT_NOT_READY`. Now it first looks the
+  agent's profile up in a Core's list, which can take half a minute.
 
 ### Documentation
 
