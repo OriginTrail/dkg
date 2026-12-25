@@ -11,7 +11,7 @@
 # script from a real one.
 #
 # Env: API_PORT_BASE (default 9201), UI_NODE_ID (default 1).
-# The page carries the node's access token, so it is never printed or stored.
+# The page is never printed or stored.
 set -u
 
 UI_NODE_ID="${UI_NODE_ID:-1}"

@@ -3,14 +3,18 @@
 # Probe: the `agents` context graph as the network's phonebook.
 #
 # Every node publishes its own profile (peer id, last seen, and the addresses
-# others can reach it at) into the `agents` graph when it starts and every five
-# minutes after that, and pulls the profiles of the nodes it meets. A node that
-# doesn't find a peer any other way looks it up there.
+# others can reach it at) into the `agents` graph when it starts, and pulls the
+# profiles of the nodes it meets. A node that doesn't find a peer any other way
+# looks it up there.
 #
 #   1. Every node reports its peer id, and every core an on-chain identity.
 #   2. Every node finds the profile of every node, its own included, in its own
 #      copy of the graph within PHONEBOOK_WAIT_SEC (default 180).
 #
+# Whether the nodes go on publishing is not checked: they do so every 20 minutes,
+# but a profile that differs in its date only is stored once in six hours
+# (packages/agent/src/agent-profile-updates.ts), so on a network in use an old
+# date says nothing, and a profile found here may be an old one.
 # Addresses are not checked: a node leaves private ones out of its profile, and
 # a devnet on one machine has no others (packages/agent/src/profile.ts).
 

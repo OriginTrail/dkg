@@ -4,7 +4,8 @@
 #
 # An extra edge node 7 gets three endpoints, in this order:
 #   1. a port where nothing listens (dead from the start);
-#   2. a small proxy in front of the devnet's chain, which counts its requests;
+#   2. a small proxy in front of the devnet's chain, which remembers the
+#      transactions sent through it;
 #   3. the devnet's chain itself.
 # It has to
 #   - start with the dead endpoint first in the list, and publish an asset, for
@@ -41,8 +42,8 @@ ok()   { PASS=$((PASS+1)); echo "  PASS: $*"; }
 summary() { echo ""; echo "=== Probe summary: PASS=$PASS FAIL=$FAIL ==="; }
 fail() { FAIL=$((FAIL+1)); echo "  FAIL: $*"; summary; exit 1; }
 listens() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
-publish() { node "$REPO_ROOT/scripts/lib/devnet-publish-one.mjs" "$NEW_NODE" "$@" 2>&1 | sed 's/^/  /'; return "${PIPESTATUS[0]}"; }
-proxied() { curl -fsS --max-time 5 "http://127.0.0.1:$PROXY_PORT/stats" || echo 0; }
+PUBLISH_LOG="$PROBE_LOG_DIR/multi-rpc-publish.log"
+publish() { node "$REPO_ROOT/scripts/lib/devnet-publish-one.mjs" "$NEW_NODE" "$@" 2>&1 | tee "$PUBLISH_LOG" | sed 's/^/  /'; return "${PIPESTATUS[0]}"; }
 
 cleanup_probe() {
   local rc=$?
@@ -76,16 +77,19 @@ echo ""
 echo "--- 1. a node starts and publishes with a dead endpoint first ---"
 UPSTREAM="http://127.0.0.1:$HARDHAT_PORT" PROXY_PORT="$PROXY_PORT" node --input-type=module -e '
 import http from "node:http";
-let requests = 0;
+const sent = [];
 http.createServer(async (req, res) => {
-  if (req.url === "/stats") return res.end(String(requests));
-  requests += 1;
+  if (req.url === "/sent") return res.end(sent.join(" "));
   try {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    const upstream = await fetch(process.env.UPSTREAM, { method: "POST", headers: { "content-type": "application/json" }, body: Buffer.concat(chunks) });
+    const body = Buffer.concat(chunks);
+    const upstream = await fetch(process.env.UPSTREAM, { method: "POST", headers: { "content-type": "application/json" }, body });
+    const answer = await upstream.text();
+    // The answer to a sent transaction is its hash.
+    if (body.includes("eth_sendRawTransaction")) for (const { result } of [JSON.parse(answer)].flat()) if (typeof result === "string") sent.push(result);
     res.writeHead(upstream.status, { "content-type": "application/json" });
-    res.end(Buffer.from(await upstream.arrayBuffer()));
+    res.end(answer);
   } catch { res.destroy(); }
 }).listen(Number(process.env.PROXY_PORT), "127.0.0.1");
 ' &
@@ -113,11 +117,13 @@ ok "node $NEW_NODE started with a dead endpoint first"
 
 # A node that has just started may still be learning about the graph, so this
 # publish may take several attempts. The one after the cut may not.
-before=$(proxied)
 publish rpc-probe-dead-first --within 180 || fail "node $NEW_NODE cannot publish with a dead endpoint first"
-after=$(proxied)
-[ "$after" -gt "$before" ] || fail "node $NEW_NODE does not use the proxy ($before requests before the publish, $after after), so stopping it would prove nothing"
-ok "node $NEW_NODE published with a dead endpoint first, through the proxy ($((after - before)) requests)"
+tx=$(sed -n 's/^published .*: \(0x[0-9a-fA-F]*\) to .*/\1/p' "$PUBLISH_LOG")
+sent=$(curl -fsS --max-time 5 "http://127.0.0.1:$PROXY_PORT/sent")
+case " $sent " in
+  *" ${tx:-none} "*) ok "node $NEW_NODE published with a dead endpoint first, and sent transaction $tx through the proxy" ;;
+  *) fail "node $NEW_NODE did not send transaction ${tx:-(unknown)} through the proxy, so stopping it would prove nothing; it sent: ${sent:-none}" ;;
+esac
 
 echo ""
 echo "--- 2. the endpoint in use dies while the node runs ---"
