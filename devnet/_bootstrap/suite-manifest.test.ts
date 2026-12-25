@@ -5,13 +5,14 @@
 import { describe, it, expect } from 'vitest';
 import { readdirSync, readFileSync, existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { isDevnetScript, isHarness, placementProblems, type SuitePlaces } from '../../scripts/lib/qa/suite-places.mjs';
 
 const DEVNET = resolve(import.meta.dirname, '..');
 const ROOT = resolve(DEVNET, '..');
 const manifest = JSON.parse(readFileSync(resolve(DEVNET, 'suites.json'), 'utf8')) as {
   prCoverage: string[];
   all: string[];
-};
+} & SuitePlaces;
 
 // Suite dirs actually present on disk: devnet/<x>/ with a vitest.config.ts, minus
 // the underscore-prefixed infra dirs (_bootstrap).
@@ -72,5 +73,23 @@ describe('devnet suite manifest (suites.json) — drift guard', () => {
       const p = resolve(DEVNET, s);
       expect(existsSync(p) && statSync(p).isDirectory(), `${s} is not a directory`).toBe(true);
     }
+  });
+
+  // A suite that nothing starts goes out of date without anybody noticing.
+  it('every suite, devnet script and recovery harness has a place where it runs, or a reason why not', () => {
+    const scriptsDir = resolve(ROOT, 'scripts');
+    const scripts = readdirSync(scriptsDir).filter(isDevnetScript);
+    const pkg = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
+    const harnesses = Object.keys(pkg.scripts).filter(isHarness);
+    // Nothing found would mean that nobody looked.
+    expect(scripts.length).toBeGreaterThan(30);
+    expect(harnesses.length).toBeGreaterThan(5);
+    const read = (file: string) => {
+      const path = resolve(scriptsDir, file);
+      return existsSync(path) ? readFileSync(path, 'utf8') : undefined;
+    };
+    const readSuite = (id: string) => readdirSync(resolve(DEVNET, id)).filter((file) => file.endsWith('.ts'))
+      .map((file) => readFileSync(resolve(DEVNET, id, file), 'utf8')).join('\n');
+    expect(placementProblems({ list: manifest, suites: onDisk, scripts, harnesses, read, readSuite })).toEqual([]);
   });
 });
