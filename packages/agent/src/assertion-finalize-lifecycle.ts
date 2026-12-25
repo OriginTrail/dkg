@@ -3,7 +3,7 @@ import { ASSERTION_SEAL_PREDICATES, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowle
 import { KA_ID_PRED, RESERVED_UAL_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
-const stripLifecycleLiteral = (value: unknown): string | undefined => {
+export const stripLifecycleLiteral = (value: unknown): string | undefined => {
   if (value === undefined) return undefined;
   return String(value).replace(/^"/, '').replace(/"(\^\^<[^>]+>)?$/, '').trim();
 };
