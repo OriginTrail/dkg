@@ -179,14 +179,44 @@ describe('a published asset held only as an old share', () => {
     await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
   });
 
-  it('keeps its shares when one of them says more than the published copy', async () => {
+  it.each([
+    ['its other spelling', LOWER_CASE_SHARE, false],
+    ['the graph that the copy was stored from, after the write', CHECKSUM_SHARE, true],
+  ])('keeps its shares in every visit when there is a row in %s that the published copy lacks', async (_name, graph, late) => {
+    await seedOldShare(ROWS);
+    if (!late) await seedOldShare([EXTRA], graph);
+    const query = store.query.bind(store);
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (late && await store.countQuads(PUBLISHED) > 0) await insert(graph, [EXTRA]);
+      return query(sparql, options);
+    });
+    const target = givesUpShares();
+    await expect(reconcile(target)).resolves.toBe('promoted');
+    // A restart forgets that the asset is settled, and the local check sends it to the chain path again.
+    await expect(classify(target)).resolves.toEqual({ kind: 'present' });
+    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
+    await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(ROWS.length + (late ? 1 : 0));
+    await expect(store.countQuads(LOWER_CASE_SHARE)).resolves.toBe(late ? 0 : 1);
+  });
+
+  it('keeps its shares when the question for more rows fails once', async () => {
     await seedOldShare(ROWS);
     await seedOldShare([EXTRA], LOWER_CASE_SHARE);
+    const query = store.query.bind(store);
+    let failed = false;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (!failed && options?.source === 'agent.finalization.oldShare.more') {
+        failed = true;
+        throw new Error('store is busy');
+      }
+      return query(sparql, options);
+    });
     const { visits, pass } = passes(givesUpShares());
-    await pass();
+    for (let count = 0; count < 3; count += 1) await pass();
 
-    expect(visits).toEqual(['promoted']);
-    await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
+    expect(visits).toEqual(['unverified', 'already-confirmed']);
     await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(ROWS.length);
     await expect(store.countQuads(LOWER_CASE_SHARE)).resolves.toBe(1);
   });

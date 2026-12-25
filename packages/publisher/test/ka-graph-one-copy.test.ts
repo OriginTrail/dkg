@@ -431,6 +431,45 @@ describe('a copy of a version that was replaced before the node stopped making c
         expect(held.type === 'bindings' && held.bindings.map(binding => binding['name'])).toEqual(name);
       }
     });
+
+    /** What the store holds of an updated asset that names `subjects`, with its old copy. `roots`: more of them, that nothing gives. */
+    const stored = (f: Awaited<ReturnType<typeof fixture>>, number: number, subjects: string[], roots: string[] = []) => {
+      const ual = `did:dkg:31337/0x2222222222222222222222222222222222222222/${number}`;
+      const says = (name: string) => [statement(`urn:asset:${number}`, NAME, name), ...subjects.map(subject => statement(subject, NAME, name))];
+      const root = (quads: Quad[]) => `"0x${Buffer.from(computeFlatKCRootV10(quads, [])).toString('hex')}"`;
+      const row = (term: string, object: string, graph: string): Quad => ({ subject: ual, predicate: `http://dkg.io/ontology/${term}`, object, graph });
+      const meta = contextGraphMetaUri(CG);
+      return [
+        row('contentScopeVersion', '"2"', meta), row('assertionVersion', '"2"', meta), row('assertionGraph', f.ownGraph(ual), meta),
+        row('merkleRoot', root(says('new')), meta), ...[root(says('old')), ...roots].map(value => row('merkleRoot', value, f.scopedMeta)),
+        ...says('new').map(quad => ({ ...quad, graph: f.ownGraph(ual) })), ...says('old').map(quad => ({ ...quad, graph: f.scopedData })),
+      ];
+    };
+
+    it('takes its own statements along when more assets name the same subjects than are looked through', async () => {
+      const f = await fixture();
+      const subjects = Array.from({ length: 10 }, (_, index) => `${ORG}:${index}`);
+      await f.store.insert(Array.from({ length: 600 }, (_, index) => stored(f, index + 1, subjects)).flat());
+      const before = await f.store.countQuads(f.scopedData);
+      const copies = await f.listOld(2);
+      for (const copy of copies) expect(await removeOldVersionCopy(f.store, copy)).toMatchObject({ outcome: 'removed' });
+
+      expect(await f.store.countQuads(f.scopedData)).toBe(before - 2);
+      for (const { ual } of copies) expect(await f.graphsHolding(`urn:asset:${ual.split('/').pop()}`)).toEqual([f.ownGraph(ual)]);
+      for (const subject of subjects) expect(await f.graphsHolding(subject)).toContain(f.scopedData);
+    });
+
+    it('leaves a statement to an asset with several roots there when one of them is confirmed', async () => {
+      const f = await fixture();
+      // The store lists the newest row first, so the right one comes last.
+      const roots = ['11', '22', '33', '44', '55', '66'].map(byte => `"0x${byte.repeat(32)}"`);
+      await f.store.insert([...stored(f, 1, [ORG]), ...stored(f, 2, [ORG], roots)]);
+      const copy = (await f.listOld()).find(({ ual }) => ual.endsWith('/1'))!;
+
+      expect(await removeOldVersionCopy(f.store, copy)).toMatchObject({ outcome: 'removed' });
+      expect(await f.graphsHolding('urn:asset:1')).toEqual([f.ownGraph(copy.ual)]);
+      expect(await f.graphsHolding(ORG)).toContain(f.scopedData);
+    });
   });
 
   it('is listed up to a limit, and not any more once it is removed', async () => {
