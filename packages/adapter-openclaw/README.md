@@ -87,6 +87,7 @@ These keys live under `plugins.entries.adapter-openclaw.config` in `~/.openclaw/
 | Key | Default | Purpose |
 | --- | --- | --- |
 | `daemonUrl` | `http://127.0.0.1:9200` | DKG daemon HTTP URL (env `DKG_DAEMON_URL` overrides at runtime) |
+| `dkgHome` | the local node's home | DKG home whose `auth.token` the adapter sends. A local node's token is only used for that node, so set this next to `daemonUrl` for a node on another computer |
 | `stateDir` | `<workspace>/.dkg-adapter` after setup | adapter runtime state directory; setup-owned workspace defaults store chat-turn watermarks at `<workspace>/.dkg-adapter/chat-turn-watermarks.json`; custom `stateDir` values keep the legacy nested layout under `<stateDir>/dkg-adapter/` |
 | `memory.enabled` | `true` after setup | register the DKG memory-slot capability on attach (slot-backed recall via `api.registerMemoryCapability`; no adapter-side write tool — writes go through SKILL.md direct routes) |
 | `channel.enabled` | `true` after setup | enable the DKG UI to OpenClaw bridge |
