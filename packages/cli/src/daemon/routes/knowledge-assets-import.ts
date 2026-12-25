@@ -31,9 +31,9 @@ import {
   isDkgContentHash,
   verifyDkgContentHash,
 } from "@origintrail-official/dkg-core";
-import { findReservedSubjectPrefix, isSkolemizedUri, snapshotAssertionScopedGraphs, createAssertionScopedGraphReplacement, type AssertionScopedGraphReplacement, SubGraphNotFoundError } from "@origintrail-official/dkg-publisher";
+import { findReservedSubjectPrefix, isSkolemizedUri, snapshotAssertionScopedGraphs, createAssertionScopedGraphReplacement, type AssertionScopedGraphReplacement, subGraphRefusal } from "@origintrail-official/dkg-publisher";
 import { deleteByPatternWithoutCount, type Quad } from "@origintrail-official/dkg-storage";
-import type { RequestContext } from "./context.js";
+import type { RequestContext } from "./context.js"; import { respondSubGraphRefusal } from './knowledge-assets-error-mapping.js';
 import {
   jsonResponse,
   readBody,
@@ -825,8 +825,8 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
       // Registered here, or found at the graph's peers like every other write (#3293).
       const resolution = await agent.resolveSubGraphRegistration(contextGraphId!, subGraphName);
       if (!resolution.registered) {
-        const refusal = new SubGraphNotFoundError(contextGraphId!, subGraphName, resolution.detail);
-        return jsonResponse(res, 400, { code: refusal.code, error: refusal.message });
+        respondSubGraphRefusal(res, subGraphRefusal(contextGraphId!, subGraphName, resolution));
+        return;
       }
     } catch (err: any) {
       return jsonResponse(res, 500, {

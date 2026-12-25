@@ -414,6 +414,7 @@ describe('knowledge asset share-errors', () => {
 
   it.each([
     { code: 'SUB_GRAPH_NOT_FOUND', status: 400 },
+    { code: 'SUB_GRAPH_LOOKUP_UNAVAILABLE', status: 503 },
     { code: 'KA_PROMOTE_RECOVERY_REQUIRED', status: 409 },
     { code: 'STORE_OPERATION_TIMEOUT', status: 503 },
     { code: 'WM_RECOVERY_UNAVAILABLE', status: 503 },
