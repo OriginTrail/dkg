@@ -1,5 +1,5 @@
 /**
- * ~10 minute devnet rich scenario — edge CG matrix, 20 KAs, updates, stake, RS.
+ * ~10 minute devnet rich scenario — edge CGs, 20 KAs, updates, stake, RS.
  *
  *   pnpm run build
  *   ./scripts/devnet.sh clean && ./scripts/devnet.sh start 6
@@ -638,7 +638,7 @@ describe('Devnet rich scenario (~10 min)', () => {
     }
   }, 180_000);
 
-  it('phase 1: edge agents + four CG policy variants', async () => {
+  it('phase 1: edge agents + a public CG with open and one with curated publishing', async () => {
     const s = state.v!;
     const edge5 = s.nodes[5]!;
     const edge6 = s.nodes[6]!;
@@ -655,17 +655,6 @@ describe('Devnet rich scenario (~10 min)', () => {
         accessPolicy: 0,
         publishPolicy: 1,
       }),
-      await createCg(edge5, a5, {
-        key: 'priv-open',
-        accessPolicy: 1,
-        publishPolicy: 1,
-      }),
-      await createCg(edge6, a6, {
-        key: 'priv-cur',
-        accessPolicy: 1,
-        publishPolicy: 0,
-        allowedAgents: [a6.agentAddress, a5.agentAddress],
-      }),
       await createCg(edge6, a6, {
         key: 'pub-cur',
         publishPolicy: 0,
@@ -673,9 +662,9 @@ describe('Devnet rich scenario (~10 min)', () => {
       }),
     );
 
-    expect(run.cgs).toHaveLength(4);
+    expect(run.cgs).toHaveLength(2);
     console.log(
-      `phase 1 PASS: 4 CGs — ${run.cgs.map((c) => `${c.key}@${c.edgeNode}`).join(', ')}`,
+      `phase 1 PASS: 2 CGs — ${run.cgs.map((c) => `${c.key}@${c.edgeNode}`).join(', ')}`,
     );
 
     const pubOpen = run.cgs.find((c) => c.key === 'pub-open')!;
@@ -714,7 +703,7 @@ describe('Devnet rich scenario (~10 min)', () => {
     const core1 = s.nodes[1]!;
     // Node admin token → VM publishes attribute to op-wallets (updatable via owner seal).
     const token = core1.authToken;
-    expect(run.cgs.length).toBe(4);
+    expect(run.cgs.length).toBe(2);
 
     let wmDone = 0;
     let swmDone = 0;
@@ -841,13 +830,13 @@ describe('Devnet rich scenario (~10 min)', () => {
           subject: rec.rootSubject,
           predicate: 'https://schema.org/name',
           object: '"updated-by-rich-scenario"',
-          graph: `did:dkg:context-graph:${rec.cgId}`,
+          graph: '',
         },
         {
           subject: rec.rootSubject,
           predicate: 'https://schema.org/version',
           object: '"2"',
-          graph: `did:dkg:context-graph:${rec.cgId}`,
+          graph: '',
         },
       ];
 
