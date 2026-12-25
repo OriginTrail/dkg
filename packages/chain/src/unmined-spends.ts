@@ -38,7 +38,7 @@ export interface ContractWriteOptions extends GasLimitBufferOptions {
 }
 
 /** Did this error end the write before an endpoint can have taken it? A used nonce doesn't prove that. */
-function isSurelyNotSent(err: unknown): boolean {
+export function isSurelyNotSent(err: unknown): boolean {
   const { mayHaveBeenAccepted } = (err ?? {}) as { mayHaveBeenAccepted?: unknown };
   if (mayHaveBeenAccepted !== undefined) return mayHaveBeenAccepted === false;
   return isTransactionNotSubmitted(err) || isChainWriteAheadHookError(err) || isInsufficientFundsError(err);

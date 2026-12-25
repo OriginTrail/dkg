@@ -355,6 +355,7 @@ export {
   type RpcEndpointExhaustionKind,
   type RpcEndpointsExhaustedErrorLike,
 } from './chain-rpc-transport-error.js';
+export { isSurelyNotSent } from './unmined-spends.js';
 export {
   CHAIN_WRITE_AHEAD_HOOK_FAILED_CODE,
   ChainWriteAheadHookError,
