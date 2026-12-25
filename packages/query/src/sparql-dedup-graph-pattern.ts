@@ -78,7 +78,7 @@ function holdsParenthesis(scope: PreparedSparqlQuery, filters: readonly { readon
 }
 
 /** Whether the query projects every in-scope variable: `SELECT *` or `DESCRIBE *`, not the `*` of `COUNT(*)`. */
-function projectsEveryVariable(scope: PreparedSparqlQuery): boolean {
+export function projectsEveryVariable(scope: PreparedSparqlQuery): boolean {
   if ((scope.operation !== 'SELECT' && scope.operation !== 'DESCRIBE') || !scope.where) return false;
   const { tokens } = scope.prepared;
   let depth = 0;
