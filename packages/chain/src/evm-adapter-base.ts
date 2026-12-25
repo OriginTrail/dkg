@@ -621,7 +621,7 @@ export class EVMChainAdapterBase {
    * adapter, never signs and never owns tx-safety state.
    */
   protected readonly rpcFailover: RpcFailoverClient;
-  /** Background views coalesced into one Multicall3 request (see `evm-background-read-batching.ts`). */
+  /** Views coalesced into one Multicall3 request (see `evm-background-read-batching.ts`). */
   protected readonly backgroundReadBatching: BackgroundContractReadBatching;
   /** Raw JSON-RPC request accounting (provider-billing unit). See rpc-usage.ts. */
   protected readonly rpcUsage: RpcUsageTracker;
