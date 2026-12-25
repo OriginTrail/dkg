@@ -23,14 +23,20 @@ _devnet_member_api() {
   curl "${args[@]}" "http://127.0.0.1:$(node_port "$node")$path"
 }
 
+# Dial the curator from the member until the member's node has verified it. Just
+# after a start, or under load, that can take a dozen tries, about a minute. The
+# last answer is in DEVNET_CONNECT_ANSWER, for the caller's message.
 devnet_connect_member_to_curator() {
-  local member="$1" curator="$2" curator_addr response i
+  local member="$1" curator="$2" curator_addr body i
+  DEVNET_CONNECT_ANSWER="node $curator has no multiaddr file"
   curator_addr=$(cat "$DEVNET_DIR/node${curator}/multiaddr") || return 1
   [ -n "$curator_addr" ] || return 1
-  for i in 1 2 3; do
-    response=$(_devnet_member_api "$member" POST /api/connect "$(CURATOR_ADDR="$curator_addr" node -e 'console.log(JSON.stringify({multiaddr:process.env.CURATOR_ADDR}))')") || return 1
-    [ "$(devnet_json_field "$response" '.connected')" = "true" ] && return 0
-    sleep 5
+  body=$(CURATOR_ADDR="$curator_addr" node -e 'console.log(JSON.stringify({multiaddr:process.env.CURATOR_ADDR}))') || return 1
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    [ "$i" -eq 1 ] || sleep 5
+    DEVNET_CONNECT_ANSWER=$(_devnet_member_api "$member" POST /api/connect "$body" 2>&1) \
+      || { DEVNET_CONNECT_ANSWER="no answer from node $member: ${DEVNET_CONNECT_ANSWER:-no agent token}"; continue; }
+    [ "$(devnet_json_field "$DEVNET_CONNECT_ANSWER" '.connected')" = "true" ] && return 0
   done
   return 1
 }

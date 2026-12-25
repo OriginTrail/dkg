@@ -5,8 +5,8 @@
 # iff the curator applied it. With the curator UP a member-owned write returns
 # 200 AND lands on the curator; with the curator DOWN the same write returns
 # HTTP 503 (curatorDelivery=unconfirmed) and is NOT persisted locally (no silent
-# 200 that would be REPLACE-reverted on reconnect). Requires the devnet running
-# with swmAwaitCuratorAck=true (devnet.sh sets it). Curator=node1, member=node2.
+# 200 that would be REPLACE-reverted on reconnect). The shares ask for the gate
+# themselves (awaitCuratorAck); by default it is off. Curator=node1, member=node2.
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -57,17 +57,18 @@ swm_values() { # node subj → JSON array of distinct values
 }
 
 wait_up()   { local p; p=$(node_port "$1"); for _ in $(seq 1 240); do curl -sf --max-time 1 -o /dev/null "http://127.0.0.1:$p/api/status" 2>/dev/null && return 0; sleep 0.5; done; fail "node $1 never came up"; }
-wait_down() { local p; p=$(node_port "$1"); for _ in $(seq 1 60);  do curl -sf --max-time 1 -o /dev/null "http://127.0.0.1:$p/api/status" 2>/dev/null || return 0; sleep 0.5; done; fail "node $1 still up"; }
-stop_node() { # robust: kill the pid-file supervisor AND any orphan on the API port
-  local n="$1" pidf port pids
-  pidf="$DEVNET_DIR/node${n}/devnet.pid"; port=$(node_port "$n")
-  pids=$({ [ -f "$pidf" ] && cat "$pidf"; lsof -ti "tcp:$port" 2>/dev/null; } | sort -u)
-  for pid in $pids; do [ -n "$pid" ] && kill "$pid" 2>/dev/null || true; done
-  for _ in $(seq 1 15); do lsof -ti "tcp:$port" >/dev/null 2>&1 || break; sleep 1; done
-  for pid in $(lsof -ti "tcp:$port" 2>/dev/null); do kill -9 "$pid" 2>/dev/null || true; done
-  rm -f "$pidf"; wait_down "$n"
-}
+# Ends every process of the node. A node that is still shutting down can take a message after its port has closed.
+stop_node() { "$REPO_ROOT/scripts/devnet.sh" stop-node "$1" >/dev/null 2>&1 || fail "node $1 could not be stopped"; }
 start_node() { "$REPO_ROOT/scripts/devnet.sh" restart-node "$1" >/dev/null 2>&1 || true; wait_up "$1"; }
+curator_stopped=0
+# Also after a failure: the next test counts on a whole network.
+restore_curator() {
+  [ "$curator_stopped" = 1 ] || return 0
+  curator_stopped=0
+  start_node "$CURATOR_NODE"
+  ( . "$REPO_ROOT/scripts/devnet-lib.sh"; rejoin_node "$CURATOR_NODE" ) || fail "node$CURATOR_NODE is not back in the network"
+}
+trap restore_curator EXIT
 await_values() { local node="$1" subj="$2" want="$3" n="${4:-60}" got; for _ in $(seq 1 "$n"); do got="$(swm_values "$node" "$subj")"; [ "$got" = "$want" ] && { echo "$got"; return 0; }; sleep 1; done; echo "$got"; return 1; }
 
 [ -n "$(node_token "$CURATOR_NODE")" ] || fail "curator node token missing — start the devnet first"
@@ -98,14 +99,14 @@ log "promote (curator up) -> HTTP+delivery: $RES"
 GOTC="$(await_values "$CURATOR_NODE" "$KAROOT1" '["pv1"]' 30)" || fail "curator never received the promoted KA (got $GOTC)"
 log "curator received the promoted KA ✓"
 # D2. curator DOWN: create another WM draft, promote → must be REJECTED (503) and NOT in SWM
-stop_node "$CURATOR_NODE"; log "curator stopped"
+curator_stopped=1; stop_node "$CURATOR_NODE"; log "curator stopped"
 api_call "$MEMBER_NODE" POST /api/knowledge-assets "{\"contextGraphId\":\"$CG_ID\",\"name\":\"$KA2\",\"quads\":[{\"subject\":\"$KAROOT2\",\"predicate\":\"$PRED\",\"object\":\"\\\"pv2\\\"\",\"graph\":\"\"}]}" >/dev/null || fail "WM create (KA2) failed"
 RES="$(post_capture "$MEMBER_NODE" "/api/knowledge-assets/$KA2/swm/share" "{\"contextGraphId\":\"$CG_ID\",\"awaitCuratorAck\":true}")"
 log "promote (curator down) -> HTTP+delivery: $RES"
 [ "${RES%% *}" = "503" ] || fail "expected 503 promote with curator down, got: $RES (promote path NOT gated)"
 [ "$(swm_values "$MEMBER_NODE" "$KAROOT2")" = '[]' ] || fail "NO-PERSIST violated: promoted KA2 leaked into SWM (got $(swm_values "$MEMBER_NODE" "$KAROOT2"))"
 log "promote aborted, KA2 NOT in SWM (WM intact) ✓"
-start_node "$CURATOR_NODE"; sleep 3
+restore_curator
 
 echo ""
 log "GATE PASS - strict curator-ack on named KA share:"
