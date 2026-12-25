@@ -363,6 +363,7 @@ export async function runExactBatchStreamDriver(
 
     const outstandingAssets = selected.length - committed.length;
     if (selected.length === 1 && !signal?.aborted && options.isCurrent?.() !== false && isAssetMissingAnswer(error)) {
+      setback = undefined; // A BUSY before this answer is settled by it.
       return incomplete('clean-absent');
     }
     setback = outstandingAssets < 1 || signal?.aborted || options.isCurrent?.() === false
