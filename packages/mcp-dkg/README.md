@@ -276,9 +276,9 @@ The package ships a tool-agnostic hook script at `hooks/capture-chat.mjs` that t
 
 **When a turn is shared.** A turn is shared only once the hook knows that the session is not private. Before each share it asks the node for the turn and for the session's `chat:privacy` flags, in your own drafts, shared memory and published data.
 
-- **Private:** `capture.privacy: private` (or `capture.defaultPrivacy`) in `.dkg/config.yaml`, or a `chat:privacy "private"` flag on the session. It counts for every turn not shared yet, and after a private setting the session stays private to its end, also when the setting changes back. Turns shared earlier stay shared.
+- **Private:** `capture.privacy: private` (or `capture.defaultPrivacy`) in `.dkg/config.yaml`, or a `chat:privacy "private"` flag on the session. It counts for every turn not shared yet, and once the hook has seen either, the session stays private to its end, also when the setting or the flag changes back. Turns shared earlier stay shared. A flag counts in the `chat` sub-graph (`capture.subGraph`) and, as a draft, when the hook's own agent wrote it; one written without a sub-graph, or in another agent's drafts, is not seen.
 - **Not known yet:** the node is still starting, has not confirmed your access, or the settings file cannot be read. The turn stays in working memory and is tried again after a later turn of the same session. After the last turn of a session nothing tries again, so a turn still waiting then stays in working memory; you can share it yourself.
-- **`autoShare: false`** (at the top level or under `capture`): no turn is shared.
+- **`autoShare: false`** (at the top level or under `capture`; off in either place is off): no turn is shared.
 
 A share that the node turns down because of access, a conflict or load is tried again after a later turn; the log says so, and also when a turn is refused for good.
 

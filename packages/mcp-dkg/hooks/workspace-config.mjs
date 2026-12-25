@@ -38,7 +38,15 @@ export const isMap = (value) => value !== null && typeof value === 'object' && !
 export function readConfigFile(cfgPath) {
   const text = fs.readFileSync(cfgPath, 'utf-8');
   // Loaded here, not at the top: the prompt event needs no config.
-  const settings = createRequire(import.meta.url)('yaml').parse(text) ?? {};
+  const { parse } = createRequire(import.meta.url)('yaml');
+  let settings;
+  try {
+    settings = parse(text) ?? {};
+  } catch (err) {
+    // The parser's own message quotes the file, which can hold a token.
+    const line = err?.linePos?.[0]?.line;
+    throw new Error(`not valid YAML${line ? ` (line ${line})` : ''}`);
+  }
   if (!isMap(settings)) throw new Error('not a list of settings');
   if (!isMap(settings.capture ?? {})) throw new Error('`capture` is not a list of settings');
   return settings;

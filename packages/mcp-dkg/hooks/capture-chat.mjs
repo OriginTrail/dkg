@@ -134,15 +134,16 @@ export function loadConfig() {
   const cfgPath = findConfigFile(cwd);
   let fromFile = {};
   let privacy = 'team';
+  let problem = null;
   if (cfgPath) {
     try {
       fromFile = readConfigFile(cfgPath);
       const value = fromFile.capture?.privacy ?? fromFile.capture?.defaultPrivacy;
       privacy = readPrivacy(value);
-      if (!privacy) log(`capture.privacy in ${cfgPath} is none of ${PRIVACY.join(', ')}; turns are held, not shared`);
+      if (!privacy) problem = `capture.privacy in ${cfgPath} is none of ${PRIVACY.join(', ')}`;
     } catch (err) {
       privacy = null;
-      log(`could not read ${cfgPath}; turns are held, not shared: ${err?.message ?? err}`);
+      problem = `could not read ${cfgPath}: ${err?.message ?? err}`;
     }
   }
 
@@ -185,7 +186,9 @@ export function loadConfig() {
     subGraph: fromFile.capture?.subGraph ?? 'chat',
     assertion: fromFile.capture?.assertion ?? 'chat-log',
     privacy,
-    autoShare: readAutoShare(fromFile.autoShare ?? fromFile.capture?.autoShare),
+    problem, // why `privacy` is null, for the log
+    // Off in either place is off: the generated file has a top-level `true`.
+    autoShare: readAutoShare(fromFile.autoShare) && readAutoShare(fromFile.capture?.autoShare),
     // `tool` intentionally prefers DKG_CAPTURE_TOOL when the per-tool
     // hook script exports it — each tool's hook command line wires
     // `cursor` or `claude-code` explicitly, and that runtime signal
@@ -455,8 +458,7 @@ const turnNumber = (assertionName) => Number(/-turn-(\d+)$/.exec(assertionName)?
  * The question asked before a turn is shared: which privacy flags does the
  * session carry, in the caller's own drafts, shared memory or published data?
  * It also asks for the turn itself, which is only in the drafts at that point:
- * an answer that has it has read the drafts, where a session's own flag stays
- * until its first turn is shared.
+ * an answer that has it has read the drafts, where a private flag stays.
  */
 export function privacyQuestion(session, turn) {
   return {
@@ -499,7 +501,7 @@ export function sharingSetting(rows) {
  * Asked for every turn, never cached, so a flag set in mid-session counts.
  */
 async function readSharingSetting(cfg, state, assertionName) {
-  if (!cfg.privacy) return { setting: 'unknown', reason: 'the workspace settings could not be read' };
+  if (!cfg.privacy) return { setting: 'unknown', reason: cfg.problem };
   try {
     const turn = turnUri(state.sessionKey, turnNumber(assertionName));
     const body = await postJson(cfg.api, '/api/query', cfg.token, {
@@ -540,7 +542,11 @@ async function shareWaitingTurns(cfg, state, newest) {
   for (const name of [newest, ...waitingTurns(sessionKey).filter((other) => other !== newest)]) {
     const { setting, reason } = await readSharingSetting(cfg, state, name);
     if (setting === 'private') {
-      updateSessionState(sessionKey, (current) => { delete current.unshared; });
+      // Noted here, too: the flag's own share may expire before the session ends.
+      updateSessionState(sessionKey, (current) => {
+        current.private = true;
+        delete current.unshared;
+      });
       log(`auto-share skipped: session ${sessionKey} is private`);
       return;
     }
@@ -589,7 +595,6 @@ function sessionTriples(cfg, state, payload) {
     { subject: state.sessionUri, predicate: P.name, object: LIT(`${cfg.tool} session ${state.sessionKey}`) },
     { subject: state.sessionUri, predicate: P.created, object: LIT(state.startedAt, NS.xsd + 'dateTime') },
     { subject: state.sessionUri, predicate: P.speakerTool, object: LIT(cfg.tool) },
-    { subject: state.sessionUri, predicate: P.privacy, object: LIT(cfg.privacy) },
   ];
   if (cfg.agent) triples.push({ subject: state.sessionUri, predicate: P.attributed, object: URI(cfg.agent) });
   const meta = extractMeta(payload);
@@ -655,13 +660,16 @@ async function handleAfterAgentResponse(cfg, payload) {
   }
   if (state.private) cfg = { ...cfg, privacy: 'private' };
 
-  if (!cfg.project) { log('no project configured — skipping turn write'); return; }
+  if (!cfg.project) {
+    log(`turn #${idx} was not stored: no project is known${cfg.problem ? ` (${cfg.problem})` : ''}`);
+    return;
+  }
   await ensureSubGraph(cfg);
 
   // Bootstrap: the V9 `sessionStart` hook is retired, so the first turn
   // that is stored also emits the Session triples, so the UI / MCP always
-  // sees a proper `chat:Session` entity pointing to its `chat:Turn`s. They
-  // hold the session's privacy flag, so they wait until the setting is known.
+  // sees a proper `chat:Session` entity pointing to its `chat:Turn`s. It is
+  // written once the privacy setting is known.
   const bootstrapSession = !state.sessionWritten && cfg.privacy !== null;
   const triples = [
     { subject: turn, predicate: P.type, object: URI(T.Turn) },
@@ -692,11 +700,11 @@ async function handleAfterAgentResponse(cfg, payload) {
 
   // Also keep session `modified` fresh so timelines sort correctly.
   triples.push({ subject: state.sessionUri, predicate: P.modified, object: LIT(now, NS.xsd + 'dateTime') });
-  if (bootstrapSession) {
-    triples.push(...sessionTriples(cfg, state, payload));
-  } else if (cfg.privacy === 'private') {
-    // Made private in mid-session: the session's flag has to say so, too.
-    triples.push({ subject: state.sessionUri, predicate: P.privacy, object: LIT('private') });
+  if (bootstrapSession) triples.push(...sessionTriples(cfg, state, payload));
+  if (cfg.privacy) {
+    // Every turn carries the session's flag: an earlier share or draft that has
+    // it can be gone by now, and without any flag no turn is shared.
+    triples.push({ subject: state.sessionUri, predicate: P.privacy, object: LIT(cfg.privacy) });
   }
 
   let writeOk = false;

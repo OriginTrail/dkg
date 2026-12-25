@@ -35,6 +35,7 @@ let asked: number;
 let shared: string[];
 /** Called while a question is open, before it is answered. */
 let onQuestion: (() => void) | undefined;
+let project: string | undefined;
 
 /**
  * Answers a question from what was written and shared: drafts only for a GRAPH
@@ -61,6 +62,7 @@ beforeEach(async () => {
   questions = [];
   shareReplies = [];
   onQuestion = undefined;
+  project = 'team-cg';
   asked = 0;
   shared = [];
   server = http.createServer((req, res) => {
@@ -116,7 +118,7 @@ function startHook(event: string, payload: Record<string, unknown>): ChildProces
       USERPROFILE: root,
       DKG_WORKSPACE: root,
       DKG_API: api,
-      DKG_PROJECT: 'team-cg',
+      ...(project ? { DKG_PROJECT: project } : {}),
       DKG_CAPTURE_LOG: path.join(root, 'hook.log'),
     },
     stdio: ['pipe', 'ignore', 'inherit'],
@@ -222,6 +224,33 @@ describe('capture-chat: a turn is shared once the hook knows that the session is
   });
 });
 
+describe('capture-chat: the flag of a long session', () => {
+  it('shares later turns after the share with the first flag has expired', async () => {
+    await turn(1);
+    sharedMemory = [];
+    await turn(2);
+    expect(shared).toEqual([name(1), name(2)]);
+  });
+
+  it('shares later turns after the first draft was thrown away', async () => {
+    questions = [stillLoading];
+    await turn(1);
+    drafts.delete(name(1));
+    await turn(2);
+    expect(shared).toEqual([name(2)]);
+    expect(state().unshared).toEqual([name(1)]);
+  });
+
+  it('stays private after the private flag itself is gone', async () => {
+    flagInDraft('private');
+    await turn(1);
+    drafts.clear();
+    await turn(2);
+    expect(shared).toEqual([]);
+    expect(flagsIn(name(2))).toEqual(['"private"']);
+  });
+});
+
 describe('capture-chat: a private session', () => {
   it.each(['private', '"private"@en', '"private"^^<http://www.w3.org/2001/XMLSchema#string>'])(
     'counts a flag that is only in a draft (%s)', async (value) => {
@@ -298,6 +327,8 @@ describe('capture-chat: the workspace settings', () => {
     ['an inline capture', ['capture: { privacy: private }']],
     ['a capital letter', ['capture:', '  privacy: Private']],
     ['capture.autoShare', ['capture:', '  autoShare: false']],
+    ['capture.autoShare under a top-level true', ['autoShare: true', 'capture:', '  autoShare: false']],
+    ['a top-level false over capture.autoShare', ['autoShare: false', 'capture:', '  autoShare: true']],
     ['autoShare as text', ['autoShare: "false"']],
     ['autoShare: no', ['autoShare: no']],
   ])('honours %s', async (_label, lines) => {
@@ -321,12 +352,24 @@ describe('capture-chat: the workspace settings', () => {
     expect(shared).toEqual([]);
     expect(state().unshared).toEqual([name(1)]);
     expect(flagsIn(name(1))).toEqual([]);
-    expect(hookLog()).toContain('turns are held, not shared');
+    expect(hookLog()).toMatch(/share held: .*config\.yaml/);
 
     fs.rmSync(configFile(), { recursive: true });
     workspace();
     await turn(2);
     expect(shared).toEqual([name(2), name(1)]);
+  });
+
+  it('says that a turn was not stored when the settings cannot be read and no project is known', async () => {
+    fs.writeFileSync(configFile(), 'contextGraph: team-cg\nnode: { token: my-secret');
+    project = undefined;
+    await turn(1);
+    expect(drafts.size).toBe(0);
+    expect(hookLog()).toMatch(/turn #1 was not stored: no project is known \(could not read .*config\.yaml/);
+    expect(hookLog()).not.toContain('share held');
+    // The log names the line, never what the file says there.
+    expect(hookLog()).toContain('not valid YAML (line 2)');
+    expect(hookLog()).not.toContain('my-secret');
   });
 
   it('asks nothing and holds nothing with autoShare off', async () => {
