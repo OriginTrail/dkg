@@ -6,6 +6,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Added
 
+- `dkg ka list-open-private` lists the Knowledge Assets on a node whose private
+  part every node may read, so that their owner can review them. A node
+  operator gets the same list in pages from `GET /api/access/open-private`.
+  Both only read. (#4522)
 - A write, discard or `wm/pull-from` that is refused with
   `409 KA_PROMOTE_RECOVERY_REQUIRED` now says which check refused it. The
   error, the log event and the response carry `recoveryReason`, one of twelve

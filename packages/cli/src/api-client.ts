@@ -19,7 +19,7 @@ import type {
   LiftJobRetryProjection,
   PersistedLiftJob,
 } from '@origintrail-official/dkg-publisher';
-import { isSafeJobId, SAFE_JOB_ID_ERROR } from '@origintrail-official/dkg-publisher';
+import { isSafeJobId, SAFE_JOB_ID_ERROR, type PrivateContentOpenToAllPage } from '@origintrail-official/dkg-publisher';
 import { DkgHomeFiles, isProcessRunning } from './config.js';
 import type { ContextGraphListOnChainView } from './context-graph-list-format.js';
 import type { ContextGraphJoinResult } from './context-graph-join-result.js';
@@ -715,6 +715,11 @@ export class ApiClient {
 
   async knowledgeAssetRecoverShareJob(...args: Parameters<KnowledgeAssetClient['knowledgeAssetRecoverShareJob']>): ReturnType<KnowledgeAssetClient['knowledgeAssetRecoverShareJob']> {
     return this.knowledgeAssets.knowledgeAssetRecoverShareJob(...args);
+  }
+
+  /** One page of the assets whose private part every node may read. */
+  async openPrivateContent(cursor?: string): Promise<PrivateContentOpenToAllPage> {
+    return this.get(`/api/access/open-private${cursor === undefined ? '' : `?cursor=${encodeURIComponent(cursor)}`}`);
   }
 
   async knowledgeAssetClearShareJob(...args: Parameters<KnowledgeAssetClient['knowledgeAssetClearShareJob']>): ReturnType<KnowledgeAssetClient['knowledgeAssetClearShareJob']> {

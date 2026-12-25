@@ -61,6 +61,7 @@ dkg ka pull-from <name> -c <cg> --layer swm|vm                # seed WM from SWM
 dkg ka discard <name> -c <cg>                                 # discard WM draft
 dkg ka query <name> -c <cg>                                   # read WM quads
 dkg ka history <name> -c <cg>                                 # lifecycle descriptor
+dkg ka list-open-private [--json]                             # assets whose private part every node may read
 
 # Compatibility aliases
 dkg assertion import-file <name> -f <file> -c <cg>  # compatibility alias for document import

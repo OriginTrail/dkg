@@ -323,6 +323,7 @@ export default defineConfig({
           'test/job-list-paging-routes.test.ts',
           // OT-RFC-73 P9b — --cursor, --page-size and --all of the two list commands, and the client path helpers.
           'test/job-list-paging-cli.test.ts',
+          'test/list-open-private-cli.test.ts',
           'test/promote-async-daemon-lifecycle.test.ts',
           'test/daemon-ka-transport.test.ts',
           // Pure HTTP classification coverage for chain transport failures,
