@@ -332,6 +332,21 @@ describe('the name of an expired share', () => {
     expect(await node.history()).toMatchObject({ state: 'promoted', memoryLayer: 'SWM' });
   });
 
+  it('is not freed by fetching private content only back from shared memory, which sharing it again still allows', async () => {
+    const node = await open();
+    await node.create();
+    await node.sharePrivate('the only copy');
+    later(31);
+    await node.expire();
+    const pull = () => node.agent.assertion.pullFrom(CG, NAME, 'swm', node.opts);
+
+    await expect(pull()).rejects.toMatchObject({ code: 'KA_PROMOTE_RECOVERY_REQUIRED' });
+
+    await node.publisher.assertionPromote(CG, NAME, AUTHOR, node.opts);
+    await pull();
+    expect(await node.publisher.assertionQueryPrivate(CG, NAME, AUTHOR)).toMatchObject([{ object: '"the only copy"' }]);
+  });
+
   it('is not freed when private content only is shared again after it expired, until that share expires', async () => {
     const node = await open();
     await node.create();

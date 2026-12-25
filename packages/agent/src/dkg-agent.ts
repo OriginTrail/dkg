@@ -3820,7 +3820,7 @@ export class DKGAgent extends DKGAgentBase {
           ...(opts?.recoverExact !== undefined ? { recoverExact: opts.recoverExact } : {}),
           ...(opts?.onConflict !== undefined ? { onConflict: opts.onConflict } : {}),
         });
-        return withExpiredShareReleased(namedShare(contextGraphId, name, pullAgentAddress, opts?.subGraphName),
+        return withExpiredShareReleased({ ...namedShare(contextGraphId, name, pullAgentAddress, opts?.subGraphName), keepPrivateOnly: sourceLayer === 'swm' },
           pull, sourceLayer === 'vm' ? pull : async () => {
             throw Object.assign(
               new Error(`The share of "${name}" in context graph "${contextGraphId}" has expired and is no longer in shared memory. Its name can be used again.`),

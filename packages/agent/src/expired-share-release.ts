@@ -13,6 +13,8 @@ export interface NamedShare {
   readonly name: string;
   readonly agentAddress: string;
   readonly subGraphName?: string;
+  /** Do not free it when the asset has private content only: sharing it again still works. */
+  readonly keepPrivateOnly?: boolean;
 }
 
 /**
@@ -26,7 +28,7 @@ export async function releaseExpiredShare(share: NamedShare): Promise<boolean> {
   if (!(ttl > 0)) return false;
   return share.publisher.releaseExpiredShare(
     share.contextGraphId, share.name, share.agentAddress, new Date(Date.now() - ttl), share.subGraphName,
-    { hasOpenTransaction: ual => hasUnconfirmedPublish(share.store, ual) },
+    { hasOpenTransaction: ual => hasUnconfirmedPublish(share.store, ual), keepPrivateOnly: share.keepPrivateOnly },
   );
 }
 

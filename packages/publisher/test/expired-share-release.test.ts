@@ -90,6 +90,14 @@ describe('releasing the name of an expired share', () => {
     }
   });
 
+  it('leaves an asset with private content only as it is when asked to', async () => {
+    for (const privateOnly of [true, false]) {
+      const asset = await sharedOnce({ privateOnly });
+      await expire(asset);
+      expect(await release(asset, { keepPrivateOnly: true }), `private only: ${privateOnly}`).toBe(!privateOnly);
+    }
+  });
+
   const cases: Array<[string, (asset: Asset) => Promise<unknown>]> = [
     ['shared memory still has the data', ({ store, shared }) => store.insert([q(ENTITY_3, SCHEMA, '"Carol"', shared.sharedGraphUri)])],
     ['shared memory still has the head', ({ store, shared }) => store.insert([

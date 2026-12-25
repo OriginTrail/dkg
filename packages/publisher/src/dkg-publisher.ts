@@ -8694,7 +8694,7 @@ export class DKGPublisher implements Publisher {
     agentAddress: string,
     sharedBefore: Date,
     subGraphName?: string,
-    conditions: Pick<ExpiredShareInput, 'hasOpenTransaction'> = {},
+    conditions: Pick<ExpiredShareInput, 'hasOpenTransaction' | 'keepPrivateOnly'> = {},
   ): Promise<boolean> {
     DKGPublisher.validateOptionalSubGraph(subGraphName);
     const share: ExpiredShareInput = {

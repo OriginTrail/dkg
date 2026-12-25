@@ -33,6 +33,11 @@ export interface ExpiredShareInput {
   readonly hasPrivateDraft: () => Promise<boolean>;
   /** Whether a publish of the asset, sent without a job, has a transaction that is still open. */
   readonly hasOpenTransaction?: (ual: string) => Promise<boolean>;
+  /**
+   * Leave the name of an asset without public content as it is. The clean-up
+   * keeps its private content, and only sharing it again gives that back.
+   */
+  readonly keepPrivateOnly?: boolean;
 }
 
 export interface ExpiredShare {
@@ -75,7 +80,7 @@ export async function readExpiredShare(input: ExpiredShareInput): Promise<Expire
   const ual = assertSafeIri(reservedUal);
   const [published, completed, ...inUse] = await Promise.all([
     readPublishedVersion(store, metaGraph, ual, values(VM_CURRENT_ASSERTION_PRED)),
-    only('swmShareComplete', 'true') || hasPublicContent(store, metaGraph, input),
+    (!input.keepPrivateOnly && only('swmShareComplete', 'true')) || hasPublicContent(store, metaGraph, input),
     // The head and the operations of the asset. The clean-up keeps both for a copy that this node still owes.
     askOrAssume(store, `ASK { GRAPH <${assertSafeIri(contextGraphSharedMemoryMetaUri(contextGraphId, subGraphName))}> {
       { <${ual}#dkg-swm-head> ?p ?o } UNION { VALUES ?ual { <${ual}> ${sparqlString(ual)} } ?operation <${DKG}kaUal> ?ual }
