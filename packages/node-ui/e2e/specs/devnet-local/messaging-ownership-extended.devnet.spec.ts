@@ -42,9 +42,11 @@ test.describe('Prolonged inter-node messaging soak', () => {
 test.describe('Participants of a private graph (API)', () => {
   test('its owner can add an agent, see it in the list, and remove it again', async () => {
     await requireDevnetNode(test, 2);
-    const agent = await registerAgent(2, 'participant');
+    // A node tells the others about its main agent only, so node 1 knows the key of this one.
+    const identity = await devnetApiFetch('/api/agent/identity', { nodeNum: 2 });
+    expect(identity.status).toBe(200);
+    const agent = (await identity.json()) as { agentAddress: string };
     expect(agent.agentAddress).toMatch(/^0x[a-fA-F0-9]{40}$/);
-    expect(agent.authToken.length).toBeGreaterThan(0);
 
     const id = `participants-${Date.now()}`;
     const created = await devnetApiFetch('/api/context-graph/create', {
@@ -62,7 +64,16 @@ test.describe('Participants of a private graph (API)', () => {
     const address = agent.agentAddress.toLowerCase();
     expect(await participants()).not.toContain(address);
 
-    // Node 2 registered the agent a moment ago; node 1 can add it once it has the agent's key.
+    // Nobody can encrypt for an agent whose key node 1 doesn't have, so that one is refused.
+    const second = await registerAgent(2, 'participant');
+    expect(second.agentAddress).toMatch(/^0x[a-fA-F0-9]{40}$/);
+    expect(second.authToken.length).toBeGreaterThan(0);
+    const refused = await addParticipant(id, second.agentAddress);
+    expect(refused.status).toBe(400);
+    expect(await refused.text()).toContain('PRIVATE_RECIPIENT_NOT_READY');
+    expect(await participants()).not.toContain(second.agentAddress.toLowerCase());
+
+    // Right after the network's start node 2's announcement may still be on its way.
     await expect.poll(async () => {
       const added = await addParticipant(id, agent.agentAddress);
       return added.ok ? 'added' : `${added.status} ${await added.text()}`;
