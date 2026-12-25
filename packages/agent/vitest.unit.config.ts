@@ -513,6 +513,7 @@ export default defineConfig({
       "test/vm-recovery-footprint-bridge.test.ts",
       "test/vm-recovery-footprint-bridge-adversarial.test.ts",
       "test/finalization-reconcile-local-state.test.ts",
+      "test/published-content-in-old-share.test.ts",
       "test/startup-jitter.test.ts",
       "test/finalization-lifecycle-logger.test.ts",
       "test/finalization-handler.test.ts",
