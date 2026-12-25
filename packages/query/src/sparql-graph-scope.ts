@@ -14,6 +14,7 @@ import {
 } from './sparql-rewrite-result.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 import { applyGraphDataset, applyEmptyGraphDataset, hasAlternatives, hasRepeatedCompoundPath, hasRepeatedPath, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
+import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
 import { graphSubselectLimit } from './sparql-subselect-limit.js';
 import { equalRowsAreOneMatch, numberUnionBranches } from './sparql-dedup-pattern.js';
 import { buildDeduplicatedGraphPattern, projectsEveryVariable } from './sparql-dedup-graph-pattern.js';
@@ -295,9 +296,10 @@ export function rewriteGraphSet(
         distinct, hidden: numbered?.variables, emptyProjection: empty?.variable,
       })));
     }
-    // Under a graph variable, a repeated path in parentheses could take each round from another graph on Blazegraph.
-    // It gets a branch per graph, and so does every repeated path on the route that writes branches anyway.
-    if (engine !== 'oxigraph' && (hasRepeatedCompoundPath(scope) || (policy === 'union-only' && hasRepeatedPath(scope)))) {
+    // A repeated path in parentheses keeps its graph for certain only with a constant graph. It gets a branch per graph,
+    // up to a limit that keeps the query short: above it, the table. `union-only` writes branches anyway, without a limit.
+    if (engine !== 'oxigraph' && (policy === 'union-only' ? hasRepeatedPath(scope)
+      : hasRepeatedCompoundPath(scope) && new Set(graphUris).size <= MAX_CALLER_GRAPH_BRANCHES)) {
       strategies.unshift((input, graphs) => wrapWithGraphUnion(input, [...new Set(graphs)], alternatives ? { empty } : undefined));
     }
     if (policy === 'deduplicated-values-union' || policy === 'distinct-values-union') {

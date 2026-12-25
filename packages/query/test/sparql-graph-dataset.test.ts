@@ -259,6 +259,30 @@ describe('rewriteGraphSet with a known and an unknown engine', () => {
     expect(rewriteGraphSet(source, allowed, 'values-union', 'oxigraph').kind).toBe('ready');
   });
 
+  it.each([
+    ['values-union', '?s (<urn:a>/<urn:b>)+ ?o'],
+    ['values-union', '?s (<urn:a>|<urn:b>)* ?o'],
+    ['values-union', '?s (!<urn:a>)+ ?o'],
+    ['deduplicated-values-union', '{ ?s (<urn:a>/<urn:b>)+ ?o } UNION { ?s <urn:p> ?o }'],
+    ['distinct-values-union', '{ ?s (<urn:a>/<urn:b>)+ ?o } UNION { ?s <urn:p> ?o }'],
+  ] as const)('reads a repeated group with a branch per graph up to 128 graphs, and with the table above (%s, %s)', (policy, pattern) => {
+    const wide = Array.from({ length: 129 }, (_, index) => `urn:wide:${index}`);
+    const source = scope(`SELECT ?s ?o WHERE { ${pattern} }`);
+    const branches = (text: string) => text.match(/GRAPH <urn:wide:\d+>/g)?.length ?? 0;
+    for (const engine of ['blazegraph', null] as const) {
+      // A graph listed twice counts once.
+      const fits = ready(rewriteGraphSet(source, [...wide.slice(0, 128), wide[0]!], policy, engine));
+      expect(branches(fits)).toBe(128);
+      expect(fits).not.toContain('GRAPH ?__dkgViewGraph');
+      const table = ready(rewriteGraphSet(source, wide, policy, engine));
+      expect(branches(table)).toBe(0);
+      expect(table).toContain('GRAPH ?__dkgViewGraph');
+      expect(table).toContain('FROM NAMED <urn:wide:128>');
+      // Shared memory without a view has always had a branch per graph.
+      expect(branches(ready(rewriteGraphSet(source, wide, 'union-only', engine)))).toBe(129);
+    }
+  });
+
   it('bounds the total expansion across multiple GRAPH operands', () => {
     const source = scope('SELECT * WHERE { GRAPH ?g { ?s (<urn:a>|<urn:b>)+ ?o } GRAPH ?h { ?s (<urn:a>|<urn:b>)+ ?o } }');
     const allowed = Array.from({ length: 65 }, (_, index) => `urn:large:${index}`);
