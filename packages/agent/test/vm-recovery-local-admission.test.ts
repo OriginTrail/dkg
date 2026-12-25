@@ -173,7 +173,7 @@ describe('VM recovery under node-local admission pressure', () => {
     );
     internals.vmReconcileScheduling = runtime;
     const yielded = vi.spyOn(runtime, 'yieldLocalAdmissionTurn');
-    const continued = vi.spyOn(runtime, 'triggerLive');
+    const continued = vi.spyOn(runtime, 'continueLive');
     vi.useFakeTimers();
     try {
       // Another graph was refused earlier and is waiting for the node's sync admission.

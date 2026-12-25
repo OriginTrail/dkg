@@ -55,6 +55,7 @@ import type {
   ContextGraphStorageRangeOptions,
 } from './chain-adapter.js';
 import { buildPublicContextGraphRegistryScanPlan, buildCursorContextGraphRegistryScanPlan, CONTEXT_GRAPH_REGISTRY_LIVE_SCAN_POLICY, type ContextGraphRegistryLiveScanPlan, type ContextGraphRegistryRepairScanPlan } from './context-graph-registry-scan-policy.js';
+import type { IndexedContextGraphCount } from './indexed-context-graph-count.js';
 import { readEvmContextGraphStorageRange } from './evm-context-graph-storage-range-read.js';
 
 type ContextGraphAuthorityMutation = 'addParticipantAgent' | 'removeParticipantAgent';
@@ -967,9 +968,10 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
    * node's own tick followed — and `verifyContextGraphBinding` still
    * cross-checks the local id on the admission path this reaches.
    *
-   * Negative bindings and counts never use the log: unlike a durable positive
-   * binding or already-known ordinal, they may change in the block immediately
-   * after the tick's head observation. Every other refusal — a cold log, a
+   * Negative bindings and the unpinned count never use the log: unlike a durable
+   * positive binding or already-known ordinal, they may change in the block right
+   * after the tick's head observation (`getIndexedContextGraphKCCount` answers
+   * with that block instead). Every other refusal — a cold log, a
    * stalled tick, a held fork suspicion, a backfill that has not reached the
    * graph's creation block, an ordinal past what the log holds — runs the
    * `eth_call` exactly as it did before the log existed.
@@ -1024,6 +1026,18 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       [contextGraphId],
     );
     return BigInt(count);
+  }
+
+  /** The count as of the index's last pass, with that pass's block. Never a chain request. */
+  async getIndexedContextGraphKCCount(
+    contextGraphId: bigint,
+  ): Promise<IndexedContextGraphCount | undefined> {
+    await this.init();
+    const fromLog = await this.knowledgeAssetsFromLogFor(this.requireContextGraphStorage());
+    const list = await fromLog?.readModel.readContextGraphKaList(contextGraphId, { view: 'latest' });
+    return list !== undefined && fromLog !== undefined && this.chainEventLogBindingIsCurrent(fromLog.binding)
+      ? { count: BigInt(list.kaIds.length), blockNumber: list.throughBlockNumber }
+      : undefined;
   }
 
   async getContextGraphKCAt(contextGraphId: bigint, index: bigint): Promise<bigint> {
