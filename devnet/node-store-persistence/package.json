@@ -11,6 +11,7 @@
     "ethers": "^6.16.0"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^7",
     "vitest": "^4.0.18"
   }
 }

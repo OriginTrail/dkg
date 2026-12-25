@@ -523,7 +523,13 @@ describe('2. a publish is readable as published iff it confirmed on-chain (RC11 
     }
     expect(notBack, 'cores that did not come back').toEqual([]);
 
-    // The restarted cores first have to find their peers, so a missing quorum is tried again for a while.
+    // An edge does not dial a restarted core again by itself for minutes; connect them as an operator would.
+    for (const node of stopped) {
+      const multiaddr = readFileSync(join(DEVNET_DIR, `node${node.num}`, 'multiaddr'), 'utf8').trim();
+      const connected = await postJson(NODE5_API, '/api/connect', { multiaddr }, state.node5Token);
+      expect(connected.status, `node5 connects to node${node.num}: ${JSON.stringify(connected.body)}`).toBe(200);
+    }
+    // The nodes may still be exchanging what they support, so a missing quorum is tried again for a while.
     let again = await publishFromEdge(name);
     for (const until = Date.now() + 180_000; again.status !== 200 && isQuorumError(again.body) && Date.now() < until;) {
       await sleep(5_000);
