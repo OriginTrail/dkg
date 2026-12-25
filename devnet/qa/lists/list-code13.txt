@@ -1,0 +1,10 @@
+# The new owner's settings and the member list in their final form.
+run chain-types 600 pnpm --filter @origintrail-official/dkg-chain exec tsc --noEmit -p tsconfig.json
+run publisher-types 600 pnpm --filter @origintrail-official/dkg-publisher exec tsc --noEmit -p tsconfig.json
+run agent-types 600 pnpm --filter @origintrail-official/dkg-agent exec tsc --noEmit -p tsconfig.json
+run new-owner 900 pnpm --filter @origintrail-official/dkg-publisher exec vitest run --config vitest.unit.config.ts test/ka-update-new-owner.test.ts test/ka-graph-update-handler.test.ts test/ka-graph-workspace-receiver.test.ts
+run chain-unit 900 pnpm --filter @origintrail-official/dkg-chain exec vitest run --config vitest.unit.config.ts test/mock-adapter-parity.test.ts test/finalized-vm-chain-scanner.unit.test.ts
+run catalog-unit 1200 pnpm --filter @origintrail-official/dkg-agent exec vitest run --config vitest.unit.config.ts test/rfc64-finalized-vm-composer-v1.test.ts test/rfc64-finalized-vm-held-copy-v1.test.ts test/rfc64-finalized-vm-runtime-v1.test.ts test/rfc64-finalized-vm-agent-precommit-v1.test.ts test/rfc64-superseded-catalog-row-v1.integration.test.ts test/rfc64-public-catalog-reconciliation-failure-v1.test.ts
+run late-member 1200 pnpm --filter @origintrail-official/dkg-agent exec vitest run --config vitest.unit.config.ts test/share-member-list-refresh.test.ts test/curator-meta-member-list.test.ts test/core-hosted-definition.test.ts test/cg-resolve-refresh.test.ts test/swm-write-gate-refresh.test.ts test/swm-write-gate-refresh-wiring.test.ts test/recipient-authority-stability.test.ts test/join-approval-metadata-refetch.test.ts test/private-cg-membership-bootstrap.test.ts
+run skill 600 pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.unit.config.ts test/skill-endpoint.test.ts
+run update-route-chain 900 pnpm --filter @origintrail-official/dkg exec vitest run test/agent-chat-update-route.test.ts
