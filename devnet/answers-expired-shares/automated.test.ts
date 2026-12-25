@@ -20,6 +20,8 @@ const scene = new Scene('answers-expired-shares');
 const { data } = scene;
 /** The step before left the nodes with the data; without it the next one would only repeat its failure. */
 let ready = false;
+/** When every node had the shares. A node may count a share's age from its arrival. */
+let arrivedAt = 0;
 
 const lifetimes = new Map<DevnetNode, number>();
 const LIFETIME = '/api/settings/shared-memory-ttl';
@@ -51,20 +53,21 @@ afterAll(async () => {
 }, 3 * MINUTE);
 
 describe('shares that expire', () => {
-  it(scene.notRun || 'every kind of store takes part', () => {
-    scene.expectEveryStore();
-  });
+  it('every kind of store takes part', (ctx) => scene.expectEveryStore(ctx));
 
-  it('published and shared assets arrive on every node', async () => {
+  it('published and shared assets arrive on every node, on one of them through the signed catalog alone', async () => {
     await scene.makeGraph();
+    await scene.temporaryNodeIsCaughtUp();
     for (const task of data.published) await scene.publish(task);
-    for (const task of data.shared) await scene.share(task);
     await scene.everyNodeShows(PUBLISHED_VIEW, data);
+    const { node, olderCatchUp } = await scene.shareWhileTemporaryNodeIsOff(data.shared);
     await scene.everyNodeShows(SHARED_VIEW, data);
+    arrivedAt = Date.now();
+    expect(olderCatchUp(), `node${node.num} got its shares through the catalog alone; without that the run says nothing about such shares`).toEqual([]);
     ready = true;
-  }, 12 * MINUTE);
+  }, 15 * MINUTE);
 
-  it('shares expire on every node, published assets stay, and a new share arrives', async () => {
+  it('shares expire on every node, published assets stay, and a new share does not bring the old ones back', async () => {
     expect(ready, 'the data arrived in the step before').toBe(true);
     await scene.everyNodeShows(SHARED_VIEW, data);
     for (const node of scene.nodes) {
@@ -74,7 +77,7 @@ describe('shares that expire', () => {
       lifetimes.set(node, ttlMs > 0 && ttlMs < DAY ? 30 * DAY : ttlMs);
     }
     try {
-      while (Date.now() < scene.lastSharedAt + MINUTE + 5_000) await sleep(1_000);
+      while (Date.now() < arrivedAt + MINUTE + 5_000) await sleep(1_000);
       const expired = { published: data.published, shared: [] };
       // All nodes at once. One that is done first can still get a share back from one that is not, and would
       // keep it until its next clean-up 15 minutes later: that clean-up is what each further round stands for.
@@ -91,13 +94,18 @@ describe('shares that expire', () => {
         return seen.flat().join('\n');
       });
 
+      // With the usual lifetimes again: a node that misses the new share at first can still fetch it later than a
+      // minute after, and an old share that comes back stays to be seen.
+      await restoreLifetimes();
       // The empty answer above means something only when the same question finds a share that is not old.
       await scene.share(data.sharedLater);
       const after = { published: data.published, shared: [data.sharedLater] };
       await scene.everyNodeShows(SHARED_VIEW, after, 2 * MINUTE);
+      // The new share can arrive before something else that brings the old ones along.
+      await scene.everyNodeKeepsShowing(SHARED_VIEW, after, MINUTE);
       for (const route of ROUTES) await scene.everyNodeShows(route, after, 30_000);
     } finally {
       await restoreLifetimes();
     }
-  });
+  }, 12 * MINUTE);
 });

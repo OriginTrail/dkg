@@ -125,7 +125,16 @@ class EmbeddedNode extends TemporaryEdges {
   get markName(): string { return '.answers-on-every-store'; }
 }
 
-export interface TemporaryNode { node: DevnetNode; remove: () => string | null }
+/** The switches of a node's own older catch-up, which copies shares from a peer together with the peer's record of them. */
+const WITHOUT_OLDER_CATCH_UP = { DKG_SYNC_ON_CONNECT_ENABLED: '0', DKG_SYNC_RECONCILER_ENABLED: '0' };
+
+export interface TemporaryNode {
+  node: DevnetNode;
+  stop: () => Promise<void>;
+  /** Starts it again without its older catch-up; the function it gives says what that catch-up wrote for a graph since then. */
+  startWithoutOlderCatchUp: () => Promise<(contextGraphId: string) => string[]>;
+  remove: () => string | null;
+}
 
 export async function addEmbeddedNode(): Promise<TemporaryNode> {
   const first = readNodeConfig(1);
@@ -153,7 +162,17 @@ export async function addEmbeddedNode(): Promise<TemporaryNode> {
     const left = remove();
     throw left ? new Error(`${(error as Error).message}; ${left}`) : error;
   }
-  return { node: readNodeConfig(number), remove };
+  return {
+    node: readNodeConfig(number),
+    remove,
+    stop: () => edges.stop(record),
+    startWithoutOlderCatchUp: async () => {
+      const from = devnet.logSize(number);
+      await edges.restart({ ...record, env: { ...ports, ...WITHOUT_OLDER_CATCH_UP } });
+      return (contextGraphId) => devnet.logSince(number, from).split('\n')
+        .filter((line: string) => line.includes(`SWM sync for "${contextGraphId}": materialized`));
+    },
+  };
 }
 
 // ───────────────────────── going down and coming back ─────────────────────────

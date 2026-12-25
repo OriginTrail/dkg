@@ -23,4 +23,4 @@ docker pull oxigraph/oxigraph:latest
 DKG_REQUIRE_ALL_STORES=1 pnpm test:devnet:answers-on-every-store
 ```
 
-A store the devnet does not have is reported as `NOT RUN`. With `DKG_REQUIRE_ALL_STORES=1` that is a failure. `devnet.sh` does not download the Oxigraph image: without it, nodes 5 and 6 run the managed server.
+When the devnet lacks a kind of store, the first test counts as skipped and says `NOT RUN on …`; the others run on the stores that are there. With `DKG_REQUIRE_ALL_STORES=1` it fails. `devnet.sh` does not download the Oxigraph image: without it, nodes 5 and 6 run the managed server.

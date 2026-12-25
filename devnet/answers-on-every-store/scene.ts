@@ -4,8 +4,8 @@
  * embedded store, one public graph that node 1 writes, and what every node has
  * to show. Shared by answers-on-every-store and answers-expired-shares.
  */
-import { expect } from 'vitest';
-import { detectDevnet, subscribeToGraph, type DevnetNode } from '../_bootstrap/harness.js';
+import { expect, type TestContext } from 'vitest';
+import { detectDevnet, sleep, subscribeToGraph, type DevnetNode } from '../_bootstrap/harness.js';
 import {
   addEmbeddedNode, ask, brief, canRetry, request, storesOfDevnet, until,
   type Answer, type Ask, type StoreKind, type TemporaryNode,
@@ -46,7 +46,6 @@ export class Scene {
   nodes: DevnetNode[] = [];
   writer!: DevnetNode;
   graph = '';
-  lastSharedAt = 0;
   private temporary: TemporaryNode | undefined;
 
   constructor(private readonly suite: string) {}
@@ -75,9 +74,11 @@ export class Scene {
     return this.nodesOf(store).find((node) => node.num !== this.writer.num)!;
   }
 
-  expectEveryStore(): void {
+  /** Fails when a kind of store is missing that has to be there; by hand, without that demand, the test counts as skipped. */
+  expectEveryStore(ctx: TestContext): void {
     expect(REQUIRE_ALL ? missing : [], `DKG_REQUIRE_ALL_STORES=1, but ${this.notRun}`).toEqual([]);
     expect(present.filter((store) => this.readerOf(store) === undefined), 'every kind has a node that only reads').toEqual([]);
+    if (this.notRun) ctx.skip(this.notRun);
   }
 
   asking(question: Question, route: Route, held: Held): Ask {
@@ -93,6 +94,48 @@ export class Scene {
       `node${node.num} shows the right tasks on ${route.name}`, limitMs, async () => (await ask(node, this.asking(EVERY_TITLE, route, held))).problem,
     )));
     expect(waiting.flatMap((w) => (w.status === 'rejected' ? [String(w.reason.message)] : []))).toEqual([]);
+  }
+
+  /** After every node has shown exactly these titles: they go on doing so for this long. "Try again" is no answer and passes, but not alone. */
+  async everyNodeKeepsShowing(route: Route, held: Held, forMs: number): Promise<void> {
+    const wrong = await Promise.all(this.nodes.map(async (node) => {
+      const began = Date.now();
+      let right = 0;
+      do {
+        const { answer, problem } = await ask(node, this.asking(EVERY_TITLE, route, held));
+        if (problem === null) right += 1;
+        else if (!canRetry(answer)) return [`node${node.num}, ${Math.round((Date.now() - began) / 1000)} s after the right rows: ${problem}`];
+        await sleep(2_000);
+      } while (Date.now() - began < forMs);
+      return right === 0 ? [`node${node.num}: only "try again" for ${forMs / 1000} s`] : [];
+    }));
+    expect(wrong.flat(), `every node keeps showing the right tasks on ${route.name}`).toEqual([]);
+  }
+
+  // ── The temporary node, away while node 1 shares ──
+
+  /**
+   * Shares these tasks while the temporary node is off, and starts it again
+   * without its older catch-up: only the signed catalog can bring it the
+   * shares then. The subscription has to be complete before the stop. An
+   * incomplete one is caught up at the start in the older way, whatever the
+   * switches say.
+   */
+  async shareWhileTemporaryNodeIsOff(tasks: readonly Task[]): Promise<{ node: DevnetNode; olderCatchUp: () => string[] }> {
+    const { node, stop, startWithoutOlderCatchUp } = this.temporary!;
+    await stop();
+    for (const task of tasks) await this.share(task);
+    const written = await startWithoutOlderCatchUp();
+    return { node, olderCatchUp: () => written(this.graph) };
+  }
+
+  async temporaryNodeIsCaughtUp(): Promise<void> {
+    const { node } = this.temporary!;
+    await until(`node${node.num} has caught up its subscription`, 4 * MINUTE, async () => {
+      const answer = await request(node, 'GET', '/api/context-graph/subscriptions');
+      const row = answer.json?.subscriptions?.find((one: { contextGraphId: string }) => one.contextGraphId === this.graph);
+      return row?.synced === true ? null : row ? JSON.stringify(row) : brief(answer);
+    });
   }
 
   // ── Writing, all on node 1 ──
@@ -118,7 +161,6 @@ export class Scene {
     await steadily(`share ${task.title}`, () => request(this.writer, 'POST', '/api/knowledge-assets', {
       contextGraphId: this.graph, name: assetName(task), quads: statementsOf(task), alsoShareSwm: true,
     }, 90_000), () => this.onAsset(task, 'swm/share'));
-    this.lastSharedAt = Date.now();
   }
 
   async publish(task: Task): Promise<void> {
