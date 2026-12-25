@@ -47,9 +47,8 @@
  * Run:
  *   pnpm test:devnet:core-peers-features
  *
- * Runtime: ~11-14 minutes (the fill-the-gap test stops + restarts a core and
- * waits a couple of reconcile sweeps; a kept share is offered again to a Core
- * that refused it after five minutes).
+ * Runtime: ~3-6 minutes (the fill-the-gap test stops + restarts a core and
+ * waits a couple of reconcile sweeps).
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { execFile, spawn } from 'node:child_process';
@@ -502,7 +501,7 @@ describe('Phase C — sinceBatchId is additive; normal sync is unaffected', () =
  * Edge, the graph is public, the share goes into a sub-graph (the root's content
  * travels in the author's catalog) and no Core subscribes to the graph or follows
  * it at the author's node: then it goes straight to the connected Cores, `cores=4`
- * in the author's log. A share by a Core never does. Each scene checks that it is
+ * in the author's log. A share by a Core never does. The test checks that it is
  * on this way, and says NOT RUN when it is not.
  *
  * The times, from the code:
@@ -512,81 +511,29 @@ describe('Phase C — sinceBatchId is additive; normal sync is unaffected', () =
  *  - the author's queue repeats a send that timed out after 5 s, at its next pass
  *    (every 30 s): 50 s after the share at the latest. The watch for missing
  *    acknowledgements sends it again 30 to 35 s after the share.
- *  - a share that no Core confirmed is kept for 30 min and offered every 30 s. A
- *    Core that refuses it is asked again after 5 min
- *    (OWED_PUBLIC_SHARE_REFUSAL_HOLD_MS), and it is signed again once it is 4 min
- *    old, as nobody takes a share that was signed more than 5 min ago
- *    (GOSSIP_ENVELOPE_FRESHNESS_MS).
  *  - a Core that refuses a share gets none of that graph's next shares for 10 min,
  *    unless it took one in the 10 min before (SHARE_HOLDER_ACCEPT_TTL_MS).
+ *
+ * A share that no Core confirmed is kept for 30 min and offered again. That has no
+ * test here: a Core may subscribe to a graph it finds at any moment, and then takes
+ * the first send. packages/agent/test/swm-share-holder-cores.test.ts has it.
  */
 describe('Shares — a Core that is stopped for a moment', () => {
   const STOPPED = 3;
   /** Below the earliest repeat, 20 s after a share: what arrives by then came with the first send. */
   const DIRECT_MS = 15_000;
   const RETRY_MS = 90_000;
-  const REFUSAL_HOLD_MS = 5 * 60_000;
   const cores = (): DevnetNode[] => CORE_NODES.map((n) => nodes[n]!);
-  let kept: { owner: busy.Author; sent: busy.Share } | undefined;
 
   // The gap test above restarted one of the Cores 2 to 4, which the Edges are not connected to since.
   beforeAll(async () => {
     for (const edge of [5, 6]) await busy.connectToCores(nodes[edge]!, cores());
   }, 480_000);
 
-  it('a share that no Core confirmed is kept', async () => {
-    const owner = await busy.identify(nodes[5]!);
-    const graph = await busy.createPublicGraph(owner, 'kept');
-    const asset = await busy.draft(owner, { contextGraphId: graph, subGraphName: busy.SUB_GRAPH }, 'kept');
-    const root = await busy.draft(owner, { contextGraphId: graph }, 'kept-root');
-    const before = await busy.openRepeats(owner);
-
-    // Nothing is published into the graph yet, so no Core hosts it: three refuse the share, the stopped one says nothing.
-    const { sent, first } = await busy.whileStopped(nodes[STOPPED]!, async () => {
-      const made = await busy.share(owner, asset);
-      return { sent: made, first: await busy.fanOutOf(owner, made) };
-    });
-    if (first.enumerated !== 0 || first.followers !== 0 || first.cores !== 4 || first.rejected !== 3 || first.unanswered !== 1) {
-      throw busy.notRun(`three Cores should have refused the share and one not answered: ${first.line}`);
-    }
-    // publicShareFallbackAfterFanout (packages/agent/src/swm/public-share-fallback-delivery.ts) keeps it as `unconfirmed`.
-    // When only a share that every Core refused was kept, nothing kept this one.
-    const keptLine = await waitFor('the author keeps the share', 10_000, 200, async () =>
-      busy.linesSince(5, sent.marks).find((line) => line.includes(`op=${sent.op} `) && line.includes('; kept for ')) ?? null,
-    ).catch(() => '');
-    expect(keptLine, `node5 does not keep a share that one Core never answered: ${first.line}`).not.toBe('');
-    const keptAt = Date.now();
-
-    // Every repeat of the first send has to end before a Core hosts the graph. Else it would bring the share, kept or not.
-    let seen = '';
-    await waitFor('the first repeats of the share are over', 150_000, 1_000, async () => {
-      const now = await busy.openRepeats(owner);
-      const refused = busy.refusals(STOPPED, owner, sent);
-      seen = `${JSON.stringify(now)}, before the share ${JSON.stringify(before)}, refused by node${STOPPED} ${refused} times`;
-      // 45 s: the first offer of the kept share comes after 30 s, and its refusal starts the five minutes.
-      return Date.now() - keptAt > 45_000 && refused >= 2 && now.queued <= before.queued
-        && now.watched <= before.watched && now.givenUp > before.givenUp ? true : null;
-    }).catch((err: Error) => { throw busy.notRun(`${err.message}; last seen: ${seen}`); });
-
-    // A publish into the root makes the Cores hosts. It carries nothing of the sub-graph. A Core becomes a host
-    // when it signs the confirmation, so the Core that was stopped is among those that confirm.
-    await busy.share(owner, root);
-    await busy.publish(owner, root);
-    await busy.untilHosted([nodes[STOPPED]!], graph);
-    if (busy.appliedAt(STOPPED, owner, sent) !== null) throw busy.notRun(`node${STOPPED} has the share already, by one of the first repeats`);
-    kept = { owner, sent };
-  }, 480_000);
-
-  // This takes about two of the five minutes until the kept share is offered to node 3 again.
   it('a Core that takes a share on a retry gets the next ones directly, also after it refused one', async () => {
     const owner = await busy.identify(nodes[5]!);
     const author = await busy.identify(nodes[6]!);
-    const graph = await busy.createPublicGraph(owner, 'retried');
-    const root = await busy.draft(owner, { contextGraphId: graph }, 'retried-root');
-    await busy.share(owner, root);
-    const beforePublish = busy.markLogs();
-    await busy.publish(owner, root);
-    await busy.untilHosted(cores(), graph);
+    const { graph, root, beforePublish } = await busy.createHostedGraph(owner, cores(), 'retried');
     // A Core that starts to host a graph asks its connected peers once for the graph's catalog, and follows the
     // graph from then on at each peer that has it. Node 6 joins after that, so no Core follows the graph there.
     await busy.untilCatalogAsked(owner, cores(), beforePublish);
@@ -640,37 +587,4 @@ describe('Shares — a Core that is stopped for a moment', () => {
     }
     expect(await busy.sharedValues(nodes[STOPPED]!, asset), `what node${STOPPED} holds of the share made during its stop`).toEqual([asset.value]);
   }, 600_000);
-
-  it('the kept share reaches the Core once it hosts the graph, and the next ones come directly', async () => {
-    if (!kept) throw busy.notRun('no share was kept in the first test of this group');
-    const { owner, sent } = kept;
-    // Refused for the first time about 50 s after the share, asked again 5 min later in the next pass, sent within 15 s.
-    const at = await waitFor(`node${STOPPED} takes the kept share`, Math.max(1_000, sent.at + 450_000 - Date.now()), 1_000, async () =>
-      busy.appliedAt(STOPPED, owner, sent),
-    ).catch((err: Error) => {
-      throw new Error(`${err.message}, 450 s after the share; it refused it ${busy.refusals(STOPPED, owner, sent)} times`);
-    });
-    const afterMs = at - sent.at;
-    busy.say(`the kept share: node${STOPPED} after ${Math.round(afterMs / 1_000)} s`);
-    // Older than 5 min, the first envelope is refused by everybody: this one was signed again, and only a kept share is.
-    if (afterMs < REFUSAL_HOLD_MS) throw busy.notRun(`the share came after ${afterMs} ms, when a repeat of the first send could still bring it`);
-    let values: string[] = [];
-    await waitFor(`node${STOPPED} answers with the kept share`, 30_000, 1_000, async () => {
-      values = await busy.sharedValues(nodes[STOPPED]!, sent.asset);
-      return values.length === 1 && values[0] === sent.asset.value ? true : null;
-    }).catch((err: Error) => { throw new Error(`${err.message}; last seen: ${JSON.stringify(values)}`); });
-
-    let last = sent.asset;
-    for (const label of ['kept-next', 'kept-second-next']) {
-      last = await busy.draft(owner, { contextGraphId: sent.asset.contextGraphId, subGraphName: busy.SUB_GRAPH }, label);
-      const next = await busy.share(owner, last);
-      const seenAt = await busy.arrivals([STOPPED], owner, next, DIRECT_MS);
-      busy.say(`${label} share: ${busy.describeArrivals(seenAt)}`);
-      expect(seenAt.has(STOPPED), `node${STOPPED} should have the ${label} share within ${DIRECT_MS / 1_000} s`).toBe(true);
-    }
-    // Three confirmations are enough, so whose are used is said, not required.
-    const confirmedBy = await busy.publish(owner, last);
-    const stoppedPeer = (await busy.identify(nodes[STOPPED]!)).peerId;
-    busy.say(`the publish confirmed with ${confirmedBy.length} Cores, node${STOPPED} ${confirmedBy.includes(stoppedPeer) ? 'among them' : 'not among them'}`);
-  }, 720_000);
 });
