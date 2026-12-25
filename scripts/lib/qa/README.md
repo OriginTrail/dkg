@@ -283,7 +283,7 @@ a skip flag.
 
 The workflow **Network tests** (`.github/workflows/network-tests.yml`) builds once
 and then runs every suite on a fresh six-node devnet of its own, up to 15 at the
-same time. All 82 suites take about an hour and three quarters (estimated, not
+same time. All 83 suites take about an hour and three quarters (estimated, not
 measured yet); the 35 of a release run take about an hour side by side and about
 three and a half hours in a row. The nightly calls it on
 `testnet-canary` with the word `night` (see
@@ -300,12 +300,13 @@ gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
 
 - **One suite several times** (`times`, up to 10) tells a flake from a defect: the
   table says how often it passed. One run starts at most 80 networks: all suites once
-  need 69 and the run in a row one more; the suites of a release run need 22, so they
+  need 70 and the run in a row one more; the suites of a release run need 22, so they
   can run three times.
 - **In a row** (`in_a_row`) runs all suites on one network: first
-  `devnet-comprehensive.sh` without any selection, with its complete report, then
-  the extras marked `inARow`. Some defects only show on a network that has been used for a while,
-  so the side-by-side run does not replace it.
+  `devnet-comprehensive.sh` with everything but the upgrade suite, then the extras
+  marked `inARow`, and the upgrade suite last: it replaces the network, and the extras
+  are there to meet the used one. Some defects only show on a network that has been
+  used for a while, so the side-by-side run does not replace it.
 - **Two halves of one test share a network** when the second reads what the first left behind:
   `rc11-promote-finish` waits for the job that `rc11-promote-crash` interrupted. In
   the list the second one carries `after`. Asked for alone, it brings the first one
