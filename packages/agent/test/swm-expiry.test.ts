@@ -24,6 +24,7 @@ const META = contextGraphSharedMemoryMetaUri(CG);
 const DKG = 'http://dkg.io/ontology/';
 const AUTHOR = '0x1111111111111111111111111111111111111111';
 const HOUR = 60 * 60_000;
+const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
 const child = (root: string) => `${root}/.well-known/genid/b0`;
 const assetGraph = (n: number) => `${DATA}/0x2222222222222222222222222222222222222222/${n}`;
 const quad = (graph: string, subject: string, predicate = 'http://schema.org/name', object = '"x"'): Quad => ({ graph, subject, predicate, object });
@@ -31,7 +32,7 @@ const quad = (graph: string, subject: string, predicate = 'http://schema.org/nam
 function operation(id: string, ageMs: number, roots: readonly string[] = []): Quad[] {
   const subject = `urn:dkg:share:${CG}:${id}`;
   return [
-    quad(META, subject, 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', `${DKG}WorkspaceOperation`),
+    quad(META, subject, RDF_TYPE, `${DKG}WorkspaceOperation`),
     quad(META, subject, `${DKG}shareOperationId`, `"${id}"`),
     quad(META, subject, `${DKG}publishedAt`, xsdDateTimeLiteral(new Date(Date.now() - ageMs))),
     ...roots.map((root) => quad(META, subject, `${DKG}rootEntity`, root)),
@@ -530,6 +531,18 @@ describe('shared-memory expiry', () => {
       expect((await headOf(store))?.shareOperationIds).toEqual(['signed']);
     });
 
+    it('does not leave it to one that the same run removes, as one of its two times is over', async () => {
+      const store = open();
+      await store9(store, 'share', 2 * HOUR, { takesHead: true });
+      const copied = await store9(store, 'copied', 0);
+      await store.insert([quad(META, copied, `${DKG}publishedAt`, xsdDateTimeLiteral(new Date(Date.now() - 2 * HOUR)))]);
+
+      await expect(host(store, 'edge', HOUR).run()).resolves.toBe(2);
+
+      expect([await size(store, META, copied), await size(store, graph9), await headOf(store)]).toEqual([0, 0, undefined]);
+      expect(await gone(store)).toBe(true);
+    });
+
     it.each([
       ['other content', { quads: content('two') }],
       ['another version', { version: 2 }],
@@ -546,11 +559,12 @@ describe('shared-memory expiry', () => {
     });
   });
 
-  it('keeps a head when only one of the two times of its other operation keeps that', async () => {
+  it('lets a head go with its other operation when only one of the two times of that keeps it', async () => {
     const store = open();
     const copy = await share(store, 8, HOUR);
     const other = `${copy.op}:signed`;
     await store.insert([
+      quad(META, other, RDF_TYPE, `${DKG}WorkspaceOperation`),
       quad(META, other, `${DKG}shareOperationId`, '"v2-8"'),
       ...[HOUR, 400 * 24 * HOUR].map((age) => quad(META, other, `${DKG}publishedAt`, xsdDateTimeLiteral(new Date(Date.now() - age)))),
       ...storageAckLedgerEntryQuads({
@@ -559,8 +573,9 @@ describe('shared-memory expiry', () => {
       }),
     ]);
 
-    await expect(host(store, 'core').run()).resolves.toBe(1);
+    // An operation is as old as its earliest time, and this one is past what a Core keeps for the chain.
+    await expect(host(store, 'core').run()).resolves.toBe(2);
 
-    expect([await size(store, copy.graph), await size(store, META, copy.op)]).toEqual([1, 0]);
+    expect([await size(store, copy.graph), await size(store, META, copy.op), await size(store, META, other)]).toEqual([0, 0, 0]);
   });
 });

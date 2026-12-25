@@ -300,13 +300,13 @@ describe('knowledge-asset SWM staging', () => {
     if (externalSnapshots) expect(fixture.snapshotStore.getSnapshot).toHaveBeenCalledOnce();
   });
 
-  it.each(['public', 'ownerOnly'] as const)('leaves the head of its own %s share in place when a direct update carries the same content', async (accessPolicy) => {
-    const fixture = await createReusableOperation({ accessPolicy });
+  it.each([{ accessPolicy: 'public' as const }, { accessPolicy: 'ownerOnly' as const }, ALLOW_LIST])('leaves the head of its own share in place when a direct update carries the same content ($accessPolicy)', async (settings) => {
+    const fixture = await createReusableOperation(settings);
     const before = await resolveKnowledgeAssetWorkspaceHead(fixture.headInput);
 
     // A direct update names no access policy.
     const staged = await fixture.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
-      ...fixture.input, shareOperationId: 'direct-update', accessPolicy: undefined, timestamp: new Date(),
+      ...fixture.input, shareOperationId: 'direct-update', accessPolicy: undefined, allowedPeers: undefined, timestamp: new Date(),
     });
 
     expect(await resolveKnowledgeAssetWorkspaceHead(fixture.headInput)).toEqual(before);
@@ -315,6 +315,11 @@ describe('knowledge-asset SWM staging', () => {
     await expect(resolveKnowledgeAssetOperationPublicQuads({
       ...fixture.headInput, assertionVersion: VERSION, shareOperationId: 'direct-update',
     })).resolves.toMatchObject({ publicQuadsDigest: staged.publicQuadsDigest });
+    // With the settings of the share: the head goes over to the update when the share expires.
+    await storeKnowledgeAssetWorkspaceHead({ ...fixture.headInput, assertionVersion: VERSION, shareOperationId: 'direct-update' });
+    expect(await resolveKnowledgeAssetWorkspaceHead(fixture.headInput)).toMatchObject({
+      shareOperationIds: ['direct-update'], access: before!.access,
+    });
   });
 
   it.each([

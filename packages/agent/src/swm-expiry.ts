@@ -15,7 +15,7 @@
  */
 
 import {
-  GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, WORKSPACE_OWNER_PREDICATE, createOperationContext, isSafeIri, sparqlIri,
+  GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, WORKSPACE_OWNER_PREDICATE, createOperationContext, isSafeIri, sparqlIri, sparqlString,
 } from '@origintrail-official/dkg-core';
 import { deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type TripleStore } from '@origintrail-official/dkg-storage';
 import {
@@ -233,7 +233,7 @@ async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOp
       // The timestamp is checked again: the same operation can be stored anew
       // while this run is on its way.
       const owned = await store.query(
-        `SELECT ?opId ?assertionGraph WHERE {
+        `SELECT ?assertionGraph WHERE {
           GRAPH <${metaGraph}> {
             <${subject}> <${DKG}shareOperationId> ?opId ; <${DKG}publishedAt> ?opTs .
             <${headSubject}> <${DKG}shareOperationId> ?opId .
@@ -244,16 +244,9 @@ async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOp
         { source: 'agent.swmCleanup.currentHeadOwner' },
       );
       if (owned.type !== 'bindings' || owned.bindings.length === 0) return;
-      const { opId, assertionGraph } = owned.bindings[0]!;
       const heir = await operationThatNeedsTheCopy(scope, { subject, kaUal, headSubject });
-      if (heir !== undefined) {
-        // Added before the old one goes, so that a run that is cut short leaves a head that can be read.
-        const name = (object: string) => [{ graph: metaGraph, subject: headSubject, predicate: `${DKG}shareOperationId`, object }];
-        if (heir === opId) return;
-        await store.insert(name(heir), { source: 'agent.swmCleanup.passHeadOn' });
-        await store.delete(name(opId!), { source: 'agent.swmCleanup.passHeadOn' });
-        return;
-      }
+      if (heir !== undefined) return passHeadOn(scope, headSubject, heir);
+      const assertionGraph = owned.bindings[0]?.['assertionGraph'];
       if (assertionGraph && isSafeIri(assertionGraph)) await store.dropGraph(assertionGraph);
       await deleteByPatternWithoutCount(store, { graph: metaGraph, subject: headSubject });
     });
@@ -275,7 +268,6 @@ async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOp
 async function operationThatNeedsTheCopy(
   scope: SwmExpiryScope, { subject, kaUal, headSubject }: { subject: string; kaUal: string; headSubject: string },
 ): Promise<string | undefined> {
-  // With their times: an operation can have two, and one of them may keep it.
   const others = async (source: string, condition = '') => {
     const found = await scope.store.query(
       `SELECT DISTINCT ?aliasOp ?aliasOpId ?aliasTs WHERE {
@@ -298,15 +290,36 @@ async function operationThatNeedsTheCopy(
       { source },
     );
     return (found.type === 'bindings' ? found.bindings : []).map(({ aliasOp, aliasOpId, aliasTs }) => ({
-      id: aliasOpId!, time: Date.parse(stripLiteral(aliasTs!)), key: JSON.stringify([aliasOp, aliasTs]),
+      operation: aliasOp!, id: aliasOpId!, time: Date.parse(stripLiteral(aliasTs!)),
     }));
   };
-  const newest = (operations: Awaited<ReturnType<typeof others>>) => operations.sort((a, b) => b.time - a.time)[0]?.id;
   const all = await others('agent.swmCleanup.headOperations');
-  const fresh = all.filter(({ time }) => time >= Date.parse(scope.cutoff));
-  if (all.length === 0 || fresh.length > 0) return newest(fresh);
-  const free = await others('agent.swmCleanup.freeHeadOperations', scope.storageAckNotRetained('', '?aliasOp', '?aliasTs', 'Alias'));
-  return newest(all.filter(({ key }) => !free.some((operation) => operation.key === key)));
+  const isOver = ({ time }: { time: number }) => time < Date.parse(scope.cutoff);
+  // An operation can have two times. This run removes it when one of them is over and nothing keeps it.
+  const free = all.some(isOver)
+    ? (await others('agent.swmCleanup.freeHeadOperations', scope.storageAckNotRetained('', '?aliasOp', '?aliasTs', 'Alias'))).filter(isOver)
+    : [];
+  return all
+    .filter(({ operation }) => !free.some((gone) => gone.operation === operation))
+    .sort((a, b) => b.time - a.time)[0]?.id;
+}
+
+/**
+ * Let the head name `shareOperationId` alone. In one request, as a head that names two operations with
+ * different settings cannot be read.
+ */
+async function passHeadOn({ store, metaGraph }: SwmExpiryScope, headSubject: string, shareOperationId: string): Promise<void> {
+  const predicate = `${DKG}shareOperationId`;
+  const row = (id: string) => `GRAPH <${metaGraph}> { <${headSubject}> <${predicate}> ${id} }`;
+  const source = 'agent.swmCleanup.passHeadOn';
+  if (await tryUpdateWithTouchedGraphs(
+    store,
+    `DELETE { ${row('?old')} } INSERT { ${row(sparqlString(stripLiteral(shareOperationId)))} } WHERE { ${row('?old')} }`,
+    [metaGraph],
+    { source, writtenGraphs: [metaGraph] },
+  )) return;
+  await deleteByPatternWithoutCount(store, { graph: metaGraph, subject: headSubject, predicate }, { source });
+  await store.insert([{ graph: metaGraph, subject: headSubject, predicate, object: shareOperationId }], { source });
 }
 
 /** The operations' own rows, then this core's signed-ACK records of them. */
