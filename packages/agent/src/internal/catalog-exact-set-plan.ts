@@ -17,45 +17,41 @@ function transition(nextAssets: Rfc64CatalogSuccessorAssetInputV1[],
   return { nextAssets, currentAsset, targetAsset };
 }
 
+/**
+ * The next signed version on the way from `current` to `target`; both are in KA order. A version
+ * changes one KA, and each takes longer the more rows the catalog has. So what members wait for goes
+ * first: assets the catalog lacks, then newer versions of those it holds, and what leaves it last. A
+ * full catalog frees a row before each new asset, so rows that should leave cannot hold one back.
+ */
 export function planNextRfc64CatalogExactSetV1(
   current: readonly Rfc64CatalogSuccessorAssetInputV1[],
   target: readonly Rfc64CatalogSuccessorAssetInputV1[],
 ): Rfc64CatalogTransitionV1 {
-  let currentIndex = 0;
-  let targetIndex = 0;
-  while (currentIndex < current.length || targetIndex < target.length) {
-    const currentAsset = current[currentIndex];
-    const targetAsset = target[targetIndex];
-    if (currentAsset === undefined) {
-      return insertOrFreeRfc64CatalogCapacityV1(current, target, targetAsset!);
-    }
-    if (targetAsset === undefined) {
+  const held = new Map(current.map((asset, index) => [asset.seal.reservedKaId, index]));
+  const missing = target.find(({ seal }) => !held.has(seal.reservedKaId));
+  if (missing !== undefined) return insertOrFreeRfc64CatalogCapacityV1(current, target, missing);
+  for (const targetAsset of target) {
+    const currentIndex = held.get(targetAsset.seal.reservedKaId)!;
+    const currentAsset = current[currentIndex]!;
+    if (sameRfc64SuccessorAssetV1(currentAsset, targetAsset)) continue;
+    if (
+      BigInt(targetAsset.seal.assertionVersion) === BigInt(currentAsset.seal.assertionVersion)
+      ||
+      BigInt(targetAsset.seal.assertionVersion)
+        > BigInt(currentAsset.seal.assertionVersion) + 1n
+    ) {
+      // A revised unpublished draft reuses its number; an inventory may also skip versions.
+      // After target authorization, remove first and insert on the following successor.
       return transition(current.filter((_, index) => index !== currentIndex), currentAsset, targetAsset);
     }
-    const comparison = compareRfc64CatalogAssetsByKaIdV1(currentAsset, targetAsset);
-    if (comparison < 0) return transition(current.filter((_, index) => index !== currentIndex), currentAsset, undefined);
-    if (comparison > 0) {
-      return insertOrFreeRfc64CatalogCapacityV1(current, target, targetAsset);
-    }
-    if (!sameRfc64SuccessorAssetV1(currentAsset, targetAsset)) {
-      if (
-        BigInt(targetAsset.seal.assertionVersion) === BigInt(currentAsset.seal.assertionVersion)
-        ||
-        BigInt(targetAsset.seal.assertionVersion)
-          > BigInt(currentAsset.seal.assertionVersion) + 1n
-      ) {
-        // A revised unpublished draft reuses its number; an inventory may also skip versions.
-        // After target authorization, remove first and insert on the following successor.
-        return transition(current.filter((_, index) => index !== currentIndex), currentAsset, targetAsset);
-      }
-      const next = [...current];
-      next[currentIndex] = targetAsset;
-      return transition(next, currentAsset, targetAsset);
-    }
-    currentIndex += 1;
-    targetIndex += 1;
+    const next = [...current];
+    next[currentIndex] = targetAsset;
+    return transition(next, currentAsset, targetAsset);
   }
-  throw new Error('RFC-64 exact-set planner was called for an already-converged target');
+  const wanted = new Set(target.map(({ seal }) => seal.reservedKaId));
+  const leaving = current.findIndex(({ seal }) => !wanted.has(seal.reservedKaId));
+  if (leaving === -1) throw new Error('RFC-64 exact-set planner was called for an already-converged target');
+  return transition(current.filter((_, index) => index !== leaving), current[leaving], undefined);
 }
 
 function insertOrFreeRfc64CatalogCapacityV1(

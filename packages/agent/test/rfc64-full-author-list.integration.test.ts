@@ -155,6 +155,29 @@ describe('an author with more shares than the list has room for', () => {
       .toEqual([true, true, true, true, false]);
   }, 120_000);
 
+  it('lists a new share before it takes the expired ones off a full list', async () => {
+    const receiver = await startAgent('full-list-new-first-receiver');
+    const author = await startAgent('full-list-new-first-author', [receiver.peerId]);
+    await connectBothWays(author, receiver);
+    const old = await shareMany(author, 1, 4);
+    await whenDelivered(author, receiver);
+    await expireShares(author);
+    const steps = author as unknown as { applyRfc64CatalogSuccessorV1: (...of: unknown[]) => Promise<unknown> };
+    const step = steps.applyRfc64CatalogSuccessorV1.bind(author);
+    const lists: string[][] = [];
+    vi.spyOn(steps, 'applyRfc64CatalogSuccessorV1').mockImplementation(async (...of) => {
+      lists.push((of[3] as SharedAssetV1[]).map((asset) => asset.seal.kaUal));
+      return step(...of);
+    });
+    const [later] = await shareMany(author, 5, 5);
+    await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    await whenDelivered(author, receiver);
+    expect(lists.map((list) => list.length)).toEqual([3, 4, 3, 2, 1]);
+    expect(lists.map((list) => list.includes(later!.kaUal))).toEqual([false, true, true, true, true]);
+    expect(memberCatalog(receiver)).toMatchObject({ inventoryRowCount: '1' });
+    expect(await Promise.all([later!, ...old].map((asset) => sharedCopy(receiver, asset)))).toEqual([true, false, false, false, false]);
+  }, 120_000);
+
   it('takes the expired shares out together also when some went a short while before', async () => {
     const author = await startAgent('full-list-expired-twice');
     await shareMany(author, 1, 8);
