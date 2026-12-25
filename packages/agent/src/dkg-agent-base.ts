@@ -610,6 +610,7 @@ export class DKGAgentBase {
           return agent.fetchSyncPages(ctx, remotePeerId, contextGraphId, false, phase, graphUri, fetchContext.deadline, {
             snapshotRef: request.snapshotRef, sinceBatchId: request.sinceBatchId,
             signal: fetchContext.signal,
+            lifetime: options.lifetime,
             manifestDigest: request.manifestDigest,
             manifestPrefixDigestAtOffset: request.manifestPrefixDigestAtOffset,
             durableResumeBoundary: request.durableResumeBoundary,

@@ -993,8 +993,10 @@ function nextSelectedSwmMetaRequesterScope(): SelectedSwmMetaRetentionScope {
 
 function waitForSyncPageFetch(
   entry: InFlightSyncPageFetch,
-  signal: AbortSignal | undefined,
+  { signal, lifetime }: Pick<SyncPageFetchOptions, 'signal' | 'lifetime'>,
 ): Promise<SyncPageResult> {
+  // Publish the physical lifetime before this waiter can detach.
+  lifetime?.trackPhysicalFetch(entry.promise);
   if (signal?.aborted) return Promise.reject(asSyncFetchAbortError(signal.reason));
   entry.waiters += 1;
 
@@ -5715,7 +5717,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           ownerSource: existing.ownerSource,
           joinerSource: pageFetchSource,
         });
-        return waitForSyncPageFetch(existing, signal);
+        return waitForSyncPageFetch(existing, options);
       }
       if (coalescingKey && existingLane) {
         existingLane.delete(coalescingKey);
@@ -5849,7 +5851,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       }
       coalescingLane.set(coalescingKey, entry);
     }
-    return waitForSyncPageFetch(entry, signal);
+    return waitForSyncPageFetch(entry, options);
   }
 
   /**

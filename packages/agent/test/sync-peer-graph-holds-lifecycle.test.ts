@@ -16,6 +16,9 @@ vi.mock('../src/sync/requester/page-fetch.js', async (importOriginal) => ({
 }));
 
 import { createOperationContext } from '@origintrail-official/dkg-core';
+import { DKGAgentBase } from '../src/dkg-agent-base.js';
+import { graphPageTransport } from '../src/durable-recovery-graph.js';
+import { fetchFreshContextGraphMeta } from '../src/sync/requester/fresh-meta-fetch.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
 import { toSyncTransportFailureError } from '../src/sync/error-tags.js';
 import { formatSyncNotServable } from '../src/sync/not-servable.js';
@@ -136,6 +139,43 @@ describe('a graph a peer cannot serve is held for that peer', () => {
   });
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it.each(['fresh', 'recovery'])('keeps the physical META turn while an aborted %s transport drains', async mode => {
+    const { agent } = lifecycleAgent();
+    const host = (DKGAgentBase as any).createDurableRecoveryCapabilities(agent);
+    const recovery = graphPageTransport(host, { forceFreshSession: false });
+    const owner = new AbortController();
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    serve();
+    fetchSyncPagesMock.mockImplementationOnce(async () => {
+      await pending;
+      return page('big', 'meta');
+    });
+    const deadline = () => Date.now() + 30_000;
+    const fresh = (signal?: AbortSignal) => fetchFreshContextGraphMeta(agent as never, ctx, PEER, 'big', { signal, deadline });
+    const first = mode === 'fresh' ? fresh(owner.signal) : recovery.fetchSyncPages({
+      ctx, remotePeerId: PEER, contextGraphId: 'big', phase: 'meta',
+      graphUri: 'did:dkg:context-graph:big/_meta', fetchContext: { deadline: deadline(), signal: owner.signal },
+    });
+    const settled = vi.fn();
+    const result = first.then(() => settled('success'), error => settled(error.name));
+    const successor = fresh();
+    try {
+      expect(fetchSyncPagesMock).toHaveBeenCalledOnce();
+      owner.abort('request ended');
+      await new Promise(resolve => setImmediate(resolve));
+      expect(fetchSyncPagesMock.mock.calls[0]![0].signal?.aborted).toBe(true);
+      if (mode === 'fresh') expect(settled).toHaveBeenCalledWith('AbortError');
+      else expect(settled).not.toHaveBeenCalled();
+      expect(fetchSyncPagesMock).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      await Promise.all([result, successor]);
+    }
+    expect(settled).toHaveBeenCalledWith('AbortError');
+    expect(fetchSyncPagesMock).toHaveBeenCalledTimes(2);
   });
 
   it('sends the fetch once, reports the hold, and then syncs only the other graphs', async () => {

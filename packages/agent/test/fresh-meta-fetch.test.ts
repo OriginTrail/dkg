@@ -10,6 +10,8 @@
 import { contextGraphMetaGraphUri, createOperationContext, type OperationContext } from '@origintrail-official/dkg-core';
 import { describe, expect, it, vi } from 'vitest';
 
+import { fetchDurableMeta } from '../src/sync/requester/durable-meta-transport.js';
+import { graphPageTransport } from '../src/durable-recovery-graph.js';
 import { withSyncAdmissionSource } from '../src/sync/attempt-telemetry.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
 import { fetchFreshContextGraphMeta } from '../src/sync/requester/fresh-meta-fetch.js';
@@ -67,7 +69,7 @@ describe('fetchFreshContextGraphMeta', () => {
     expect(result.completed).toBe(true);
     expect(syncCheckpoints.has(checkpoint)).toBe(false);
     expect(agent.fetchSyncPages).toHaveBeenCalledWith(
-      ctx, PEER, GRAPH, false, 'meta', contextGraphMetaGraphUri(GRAPH), 1_234, { signal, forceFreshSession: true },
+      ctx, PEER, GRAPH, false, 'meta', contextGraphMetaGraphUri(GRAPH), 1_234, { signal, forceFreshSession: true, lifetime: { trackPhysicalFetch: expect.any(Function) } },
     );
     expect(agent.runContextGraphSyncWithBackpressure).toHaveBeenCalledWith(
       ctx, GRAPH, 'durable', 'durable:control-plane', expect.any(Function), { operationSignal: signal, source: 'control-plane' },
@@ -82,6 +84,104 @@ describe('fetchFreshContextGraphMeta', () => {
 
     expect(agent.fetchSyncPages).toHaveBeenCalledOnce();
     expect(agent.runContextGraphSyncWithBackpressure).not.toHaveBeenCalled();
+  });
+
+  it.each(['ordinary', 'fresh'])('shares the responder turn with recovery when %s starts first', async first => {
+    const { agent } = fetchAgent();
+    const events: string[] = [];
+    let finish!: () => void;
+    const held = new Promise<void>(resolve => { finish = resolve; });
+    const fetchPages = vi.fn(async (request: { phase: string }) => {
+      events.push(request.phase);
+      if (events.length === 1) await held;
+      return {} as never;
+    });
+    const transport = graphPageTransport({ owner: agent, transport: { fetchPages, stream: vi.fn() } },
+      { forceFreshSession: false });
+    const serve = agent.fetchSyncPages.getMockImplementation()!;
+    agent.fetchSyncPages.mockImplementation(async (...args) => {
+      events.push('fresh');
+      if (events.length === 1) await held;
+      return serve(...args);
+    });
+    const ordinary = (phase: 'meta' | 'data' = 'meta', ms = 10_000) => transport.fetchSyncPages({
+      ctx, remotePeerId: PEER, contextGraphId: GRAPH, phase, graphUri: 'urn:g',
+      fetchContext: { deadline: Date.now() + ms },
+    });
+    const fresh = () => fetchFreshContextGraphMeta(agent, ctx, PEER, GRAPH, { deadline: () => Date.now() + 10_000 });
+    const a = first === 'ordinary' ? ordinary() : fresh();
+    const start = first === 'ordinary' ? 'meta' : 'fresh';
+    try {
+      await expect(ordinary('meta', 10)).rejects.toThrow('metadata session wait');
+      const b = first === 'ordinary' ? fresh() : ordinary();
+      await ordinary('data');
+      expect(events).toEqual([start, 'data']);
+      finish();
+      await Promise.all([a, b]);
+      expect(events).toEqual([start, 'data', start === 'meta' ? 'fresh' : 'meta']);
+    } finally {
+      finish();
+    }
+  });
+
+  it.each(['fresh', 'ordinary'])('drains a cancelled active %s turn before a successor enters', async mode => {
+    const { agent } = fetchAgent();
+    const controller = new AbortController();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const active = vi.fn(async () => {
+      await gate;
+      return {} as never;
+    });
+    const transport = graphPageTransport({ owner: agent, transport: { fetchPages: active, stream: vi.fn() } },
+      { forceFreshSession: false });
+    if (mode === 'fresh') agent.fetchSyncPages.mockImplementationOnce(active);
+    const deadline = () => Date.now() + 10_000;
+    const first = mode === 'fresh'
+      ? fetchFreshContextGraphMeta(agent, ctx, PEER, GRAPH, { signal: controller.signal, deadline })
+      : transport.fetchSyncPages({
+        ctx, remotePeerId: PEER, contextGraphId: GRAPH, phase: 'meta', graphUri: 'urn:g',
+        fetchContext: { deadline: deadline(), signal: controller.signal },
+      });
+    expect(active).toHaveBeenCalledOnce();
+    const successor = vi.fn(deadline);
+    const second = fetchFreshContextGraphMeta(agent, ctx, PEER, GRAPH, { deadline: successor });
+    const settled = vi.fn();
+    const completion = first.then(() => settled('drained'), error => settled(error.name));
+    try {
+      controller.abort();
+      await new Promise(resolve => setImmediate(resolve));
+      if (mode === 'fresh') expect(settled).toHaveBeenCalledWith('AbortError');
+      else expect(settled).not.toHaveBeenCalled();
+      expect(successor).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await Promise.all([completion, second]);
+    }
+    expect(settled).toHaveBeenCalledWith('AbortError');
+    expect(successor).toHaveBeenCalledOnce();
+  });
+
+  it('retains the turn when a waiter fails before its physical request settles', async () => {
+    const owner = {};
+    let release!: () => void;
+    const drained = new Promise<void>(resolve => { release = resolve; });
+    const request = { kind: 'recovery' as const, deadline: Date.now() + 10_000 };
+    const session = fetchDurableMeta(owner, PEER, GRAPH, request, async lifetime => {
+      lifetime.trackPhysicalFetch(drained);
+      throw new Error('waiter detached');
+    });
+    const outcome = expect(session).rejects.toThrow('waiter detached');
+    const next = vi.fn(async () => ({} as never));
+    const successor = fetchDurableMeta(owner, PEER, GRAPH, request, next);
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(next).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await Promise.all([outcome, successor]);
+    }
+    expect(next).toHaveBeenCalledOnce();
   });
 
   it('runs one fetch from a peer for a graph at a time, and others side by side', async () => {
