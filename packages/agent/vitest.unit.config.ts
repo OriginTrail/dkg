@@ -595,6 +595,7 @@ export default defineConfig({
       "test/messenger-substrate.test.ts",
       "test/messenger-outbox-budget.test.ts",
       "test/context-graph-join-policy.test.ts",
+      "test/pending-join-approvals.test.ts",
       // #3366 — a busy store is no verdict on a joining agent's key.
       "test/join-admission-store-busy.test.ts",
       "test/bounded-operation.test.ts",
