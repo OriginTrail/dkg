@@ -133,7 +133,9 @@ describe('a confirmed publish that was not marked', () => {
     const { agent, store, values, confirm } = await startAgent('notes');
     await agent.assertion.create(CG, NAME, { subGraphName: 'notes' });
     const { root } = await confirm('one');
-    const host = { store, writeLocks: agent.writeLocks, stampPublishedLifecycle: agent.publishedNamedKaVmLifecycleWriter };
+    const host = {
+      store, writeLocks: agent.writeLocks, stampPublishedLifecycle: agent.publishedNamedKaVmLifecycleWriter, forgetTransactions: async () => {},
+    };
     const asset = { contextGraphId: CG, name: NAME, agentAddress: WALLET.address };
     expect(await finishConfirmedPublish(host, asset)).toBe(false);
     expect(await finishConfirmedPublish(host, { ...asset, subGraphName: 'notes' })).toBe(true);
