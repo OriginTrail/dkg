@@ -1938,7 +1938,7 @@ cmd_start() {
   # registry — V10 publish paths consult `ContextGraphs` + `ContextGraphStorage`
   # and surface the resulting uint256 id as `v10Id` in the API. Registering
   # on the V9 contract left nodes with no V10 record to look up, so every
-  # VM publish in scripts/devnet-test.sh failed with
+  # VM publish into the graph failed with
   # "Context graph \"devnet-test\" is not registered on-chain".
   #
   # We now delegate to `POST /api/context-graph/register` on node 1, which

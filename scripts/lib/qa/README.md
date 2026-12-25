@@ -153,14 +153,13 @@ Small direct fixes with parent-shell tests:
   API error into empty bindings. Its separate physical store checks remain.
 
 The inspected release-selected inventory is the union of comprehensive,
-full-sweep, and rfc38-all, plus the RC12 release validator:
+full-sweep, and rfc38-all:
 
 ```
 _devnet-full-sweep.sh
 devnet-probe-cg-phonebook.sh
 devnet-probe-hub-rotation.sh
 devnet-probe-multi-rpc-failover.sh
-devnet-rc12-release-validation.sh
 devnet-soak-rs.sh
 devnet-swm-soak-gate.sh
 devnet-test-cli-invite.sh

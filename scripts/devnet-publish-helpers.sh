@@ -122,7 +122,7 @@ devnet_create_shared_ka() {
   return "$status"
 }
 
-# Publish statuses the devnet harness treats as success (matches devnet-test.sh).
+# Publish statuses the devnet harness treats as success.
 _devnet_publish_status_ok() {
   case "$1" in
     confirmed|finalized|tentative) return 0 ;;
