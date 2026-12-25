@@ -3,6 +3,7 @@ import { PressureSnapshotCollector } from './pressure-snapshot-collector.js';
 import { resolveSnapshotGarbageCollectionConfig, snapshotGarbageCollectionWatermarks, DEFAULT_SNAPSHOT_GC_REFERENCE_FILESYSTEM_BYTES, type ResolvedSnapshotGarbageCollectionConfig } from './workspace-snapshot-gc-config.js';
 import { InvalidWorkspaceSnapshotError } from './workspace-snapshot-error.js';
 import { FinalizedSnapshotCollector, SNAPSHOT_RETIREMENT_PATTERN } from './finalized-snapshot-collector.js';
+import { SnapshotPageIndexSweeper } from './snapshot-page-index-sweeper.js';
 import {
   mkdir,
   readdir,
@@ -123,6 +124,8 @@ export interface SnapshotPageIndexStore {
   get(snapshotDigest: string): Promise<SnapshotPageIndexRecord | null>;
   upsert(record: SnapshotPageIndexRecord): Promise<void>;
   delete?(snapshotDigest: string): Promise<void>;
+  /** At most `limit` snapshot digests in order, after `afterDigest` ('' starts). With `delete`, enables the sweep of orphaned rows. */
+  list?(afterDigest: string, limit: number): Promise<readonly string[]>;
 }
 
 const SNAPSHOT_PAGE_INDEX_VERSION = 1;
@@ -187,6 +190,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
   readonly lifecycle: WorkspaceSnapshotLifecycle;
   private readonly finalizedCollector: FinalizedSnapshotCollector;
   private readonly pressureCollector: PressureSnapshotCollector;
+  private readonly pageIndexSweeper: SnapshotPageIndexSweeper;
 
   constructor(
     private readonly directory: string,
@@ -220,18 +224,18 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
           } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
         }
       },
-      removeDerivedState: async hash => {
-        this.pageIndexCache.delete(hash);
-        this.validationCache.delete(hash);
-        await this.pageIndexStore?.delete?.(`sha256:${hash}`);
-      },
+      removeDerivedState: async hash => { await this.removeDerivedState(hash); },
     });
     this.pressureCollector = new PressureSnapshotCollector(this.lifecycleGate, {
       log: this.log,
       isSnapshotReferenced: options.isSnapshotReferenced,
       isRetired: async hash => this.gcConfig.finalizedCleanupEnabled
         && await existingFileSize(this.finalizedCollector.path(hash)) !== null,
-      onDeleted: hash => { this.pageIndexCache.delete(hash); },
+      removeDerivedState: hash => this.removeDerivedState(hash),
+    });
+    this.pageIndexSweeper = new SnapshotPageIndexSweeper(this.lifecycleGate, {
+      pageIndexStore, log: this.log,
+      removeDerivedState: hash => this.removeDerivedState(hash),
     });
     this.lifecycle = {
       // A reference-aware collector must also protect the gap before operation metadata commits.
@@ -467,6 +471,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
     let deletedTempBytes = 0;
     let skippedActiveFiles = 0;
     let failedDeletions = 0;
+    let derivedStateFailed = false;
     const now = this.now();
     const files = await listSnapshotStoreFiles(this.directory);
     const targetAvailableBytes = Math.max(
@@ -527,6 +532,13 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
       skippedActiveFiles += pressure.busy;
       referencedSnapshots += pressure.referenced;
       failedDeletions += pressure.failed;
+      derivedStateFailed = pressure.derivedStateFailed;
+    }
+    // Housekeeping for the periodic pass, not for one that a write started. An index store
+    // that just failed is left alone until the next pass.
+    if (requiredWriteBytes === 0 && !derivedStateFailed) {
+      await this.pageIndexSweeper.sweep(new Set(
+        files.filter(file => SNAPSHOT_FILE_PATTERN.test(file.name)).map(file => file.hash)));
     }
 
     return {
@@ -581,6 +593,17 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
     ) {
       this.logGarbageCollection(result);
     }
+  }
+
+  /** What every deletion of a snapshot file cleans up. The caller holds the exclusive GC lease. */
+  private async removeDerivedState(hash: string): Promise<boolean> {
+    // Reads prefer the `.nq` file and only it is indexed: while it exists (only an older `.json` copy
+    // was removed, or the snapshot was written again) its derived state stays.
+    if (await existingFileSize(snapshotPath(this.directory, hash, 'nq')) !== null) return false;
+    this.pageIndexCache.delete(hash);
+    this.validationCache.delete(hash);
+    await this.pageIndexStore?.delete?.(canonicalSnapshotDigest(hash));
+    return true;
   }
 
   /** Keep the GC lease from source selection through descriptor retirement. */
