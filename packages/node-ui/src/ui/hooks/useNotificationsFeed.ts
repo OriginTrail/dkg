@@ -38,7 +38,7 @@ import {
 // mock mode (withFallback). approve/reject/markRead are called directly on the
 // real api, matching the existing PendingJoinRequestsSection pattern.
 import { api } from '../api-wrapper.js';
-import { useNodeEvents } from './useNodeEvents.js';
+import { announceJoinDecision, useNodeEvents } from './useNodeEvents.js';
 import { useVisibilityPolling } from './useVisibilityPolling.js';
 import { CURATOR_ONLY, couldNot } from '../lib/error-copy.js';
 import { truncateAddress } from '../lib/format.js';
@@ -326,7 +326,8 @@ export function useNotificationsFeed(): UseNotificationsFeed {
   useNodeEvents(
     useCallback(
       (event) => {
-        if (event.type === 'notification') debouncedLoad();
+        // After its own approve or deny the feed loads straight away.
+        if (event.type === 'notification' && event.from !== 'bell') debouncedLoad();
       },
       [debouncedLoad],
     ),
@@ -372,6 +373,7 @@ export function useNotificationsFeed(): UseNotificationsFeed {
   const approve = useCallback(async (cgId: string, agentAddress: string): Promise<ActionResult> => {
     try {
       await approveJoinRequest(cgId, agentAddress);
+      announceJoinDecision('join_approved', cgId, 'bell');
       // Do NOT remove the row here — let the reconciled feed drop it. Refresh
       // so the pinned row disappears and the badge updates.
       load();
@@ -386,6 +388,7 @@ export function useNotificationsFeed(): UseNotificationsFeed {
   const deny = useCallback(async (cgId: string, agentAddress: string): Promise<ActionResult> => {
     try {
       await rejectJoinRequest(cgId, agentAddress);
+      announceJoinDecision('join_rejected', cgId, 'bell');
       load();
       return { ok: true };
     } catch (err) {

@@ -290,6 +290,20 @@ async function scanPinnedInventory(
   }
 }
 
+/** Who owns this asset at the block of the snapshot. Throws when the chain does not answer, or has no such asset. */
+export async function readFinalizedKnowledgeAssetOwnerInSnapshotV1(
+  session: StrictCurrentFinalizedEvmSnapshotSessionV1,
+  knowledgeAssetStorageAddress: EvmAddressV1,
+  kaId: string,
+): Promise<EvmAddressV1 | null> {
+  const [encoded] = await readBatches(session, [Object.freeze({
+    to: knowledgeAssetStorageAddress,
+    data: KNOWLEDGE_ASSET_STORAGE_INTERFACE.encodeFunctionData('ownerOf', [BigInt(kaId)]),
+    maxReturnBytes: UINT256_RETURN_BYTES,
+  })]);
+  return decodeNullableAddress(KNOWLEDGE_ASSET_STORAGE_INTERFACE, 'ownerOf', encoded!);
+}
+
 async function readFinalizedVmAssertions(
   session: StrictCurrentFinalizedEvmSnapshotSessionV1,
   knowledgeAssetStorageAddress: EvmAddressV1,
@@ -436,7 +450,7 @@ function decodeBytes32(
 
 function decodeNullableAddress(
   abi: ethers.Interface,
-  functionName: 'getLatestMerkleRootAuthor' | 'getLatestMerkleRootPublisher',
+  functionName: 'getLatestMerkleRootAuthor' | 'getLatestMerkleRootPublisher' | 'ownerOf',
   encoded: string,
 ): EvmAddressV1 | null {
   const decoded = decodeCanonicalResult(abi, functionName, encoded);

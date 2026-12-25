@@ -10,6 +10,7 @@
 import type {
   AuthorCatalogScopeV1,
   Digest32V1,
+  KaIdV1,
   VerifiedCatalogSealBindingV1,
 } from '@origintrail-official/dkg-core';
 
@@ -93,6 +94,12 @@ export interface Rfc64PublicCatalogNativeAppliedHeadLifecycleV1<
   ) => void
     | TPostHeadExtension
     | Promise<void | TPostHeadExtension>) | null;
+  /**
+   * Rows whose finalized version was signed by somebody else, to whom the
+   * asset was transferred. The receiver takes their activation back before the
+   * head commits, so shared memory does not show the former owner's version.
+   */
+  readonly supersededKaIds?: readonly KaIdV1[];
 }
 
 /** Backward-compatible root receiver result plus the explicit post-head lifecycle. */

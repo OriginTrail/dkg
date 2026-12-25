@@ -43,7 +43,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
-import { workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
+import { swmKaWriteLockKey, workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { produceSparseAuthorCatalogSuccessorV1 } from '../src/rfc64/author-catalog-producer.js';
@@ -2616,6 +2616,28 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
     );
     expect(applied.appliedHeadStatus).toBe('applied');
     await expect(fixture.receiverStore.hasGraph(swmGraphOfFirstRow)).resolves.toBe(true);
+  }, 30_000);
+
+  it('puts a row into shared memory only when it has the asset\'s write lock', async () => {
+    const fixture = await setupLiveReceiver();
+    await fixture.bootstrap();
+    const key = swmKaWriteLockKey(CONTEXT_GRAPH_ID, undefined, UAL);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const writeLocks = new Map([[key, held]]);
+    const receiver = fixture.createReceiver(fixture.receiverPersistence.inventory,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, writeLocks);
+    const synchronized = fixture.synchronize(fixture.announcement, receiver);
+    try {
+      // The receiver queues behind the holder, and the row isn't in the store yet.
+      await vi.waitFor(() => expect(writeLocks.get(key)).not.toBe(held), { timeout: 20_000 });
+      await expect(fixture.receiverStore.hasGraph(swmGraphOfFirstRow)).resolves.toBe(false);
+    } finally {
+      release();
+      await synchronized;
+    }
+    await expect(fixture.receiverStore.hasGraph(swmGraphOfFirstRow)).resolves.toBe(true);
+    expect(writeLocks.has(key)).toBe(false);
   }, 30_000);
 
   it('passes a cancellation through admission without wrapping it', async () => {
