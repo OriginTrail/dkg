@@ -1139,7 +1139,7 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     }));
 
     await expect(internals.reconcileChainOrdinal('66', onChainCgId, 0, undefined))
-      .resolves.toEqual({ status: 'already', blockNumber: 0 });
+      .resolves.toEqual({ status: 'already', blockNumber: 0, kaId: expect.any(BigInt) });
 
     expect(reconcile.calls).toHaveLength(1);
     expect(reconcile.calls[0]?.[0]).toMatchObject({
@@ -1323,15 +1323,15 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     }));
 
     await expect(internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, 100))
-      .resolves.toEqual({ status: 'already', blockNumber: 100 });
+      .resolves.toEqual({ status: 'already', blockNumber: 100, kaId: expect.any(BigInt) });
     await expect(internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, 100))
-      .resolves.toEqual({ status: 'already', blockNumber: 100 });
+      .resolves.toEqual({ status: 'already', blockNumber: 100, kaId: expect.any(BigInt) });
 
     finalizedBlock = 101;
     blockHash = `0x${'11'.repeat(32)}`;
     latestRoot = rootB;
     await expect(internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, 101))
-      .resolves.toEqual({ status: 'already', blockNumber: 101 });
+      .resolves.toEqual({ status: 'already', blockNumber: 101, kaId: expect.any(BigInt) });
 
     expect(readSnapshot.calls).toHaveLength(2);
     expect(snapshotIsCurrent.calls).toHaveLength(1);
@@ -1395,10 +1395,10 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     await internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, 100);
     publisher = '0x3333333333333333333333333333333333333333';
     await expect(internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, 100))
-      .resolves.toEqual({ status: 'already', blockNumber: 100 });
+      .resolves.toEqual({ status: 'already', blockNumber: 100, kaId: expect.any(BigInt) });
     validatorThrows = true;
     await expect(internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, 100))
-      .resolves.toEqual({ status: 'already', blockNumber: 100 });
+      .resolves.toEqual({ status: 'already', blockNumber: 100, kaId: expect.any(BigInt) });
 
     expect(snapshotIsCurrent.calls).toHaveLength(2);
     expect(getLatestMerkleRoot.calls).toHaveLength(3);
@@ -1481,9 +1481,9 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     }));
 
     await expect(internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, 100))
-      .resolves.toEqual({ status: 'already', blockNumber: 100 });
+      .resolves.toEqual({ status: 'already', blockNumber: 100, kaId: expect.any(BigInt) });
     await expect(internals.reconcileChainOrdinal(localCgId, onChainCgId, 0, 100))
-      .resolves.toEqual({ status: 'already', blockNumber: 100 });
+      .resolves.toEqual({ status: 'already', blockNumber: 100, kaId: expect.any(BigInt) });
 
     expect(readSnapshot.calls).toHaveLength(2);
     expect(getLatestMerkleRoot.calls).toHaveLength(2);
@@ -1503,7 +1503,7 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     }));
 
     await expect(internals.reconcileChainOrdinal('67', onChainCgId, 0, undefined))
-      .resolves.toEqual({ status: 'already', blockNumber: 0 });
+      .resolves.toEqual({ status: 'already', blockNumber: 0, kaId: expect.any(BigInt) });
 
     const storageAddress = await internals.chain.getDKGKnowledgeAssetsAddress();
     expect(reconcile.calls).toHaveLength(1);
@@ -1652,7 +1652,7 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
       const reads = countRootReads(chain);
 
       await expect(internals.reconcileChainOrdinal(localCgId, contextGraphId, 0, 100))
-        .resolves.toEqual({ status: 'reconciled', blockNumber: 100 });
+        .resolves.toEqual({ status: 'reconciled', blockNumber: 100, kaId: expect.any(BigInt) });
       const rootReads = reads.getLatestMerkleRoot.calls.length;
       const publisherReads = reads.getLatestMerkleRootPublisher.calls.length;
       expect(rootReads).toBeGreaterThan(0);
@@ -1672,7 +1672,7 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
       const slotKey = (internals as any).vmReconcileRotationPolicy.slotKey(target);
       (internals as any).vmReconcileRotationPolicy.prepare(target, ['12D3KooWSettledPeer']);
       await expect(internals.reconcileChainOrdinal(localCgId, contextGraphId, 0, 101))
-        .resolves.toEqual({ status: 'already', blockNumber: 101 });
+        .resolves.toEqual({ status: 'already', blockNumber: 101, kaId: expect.any(BigInt) });
       expect(reads.getLatestMerkleRoot.calls).toHaveLength(rootReads);
       expect(reads.getLatestMerkleRootPublisher.calls).toHaveLength(publisherReads);
       expect((internals as any).vmReconcileRotationPolicy.inspection.has(slotKey)).toBe(false);
@@ -1824,7 +1824,7 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     await stageKnowledgeAssetSharedMemory(internals.store, internals.chain, localCgId, 1n, entity, value);
 
     await expect(internals.reconcileChainOrdinal(localCgId, contextGraphId, 0, undefined))
-      .resolves.toEqual({ status: 'reconciled', blockNumber: 0 });
+      .resolves.toEqual({ status: 'reconciled', blockNumber: 0, kaId: expect.any(BigInt) });
     expect(fetch.calls).toHaveLength(0);
     await expect(graphHoldsTriple(
       internals.store,

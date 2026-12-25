@@ -18,12 +18,13 @@
  *
  *   2. **Reorg safety.** Base/Sepolia can reorg shallowly. Promotion itself is
  *      verified against chain at the time and may happen eagerly, but the
- *      *watermark advance* waits until the completed ordinal's registration
- *      block is buried by `confirmationDepth`. A reorg that drops a shallow
- *      registration therefore just means the sweep re-checks that ordinal — the
- *      cursor never strands ahead of canonical state. A depth alone is no
- *      protection where blocks are fast (five blocks are one second on Base),
- *      so the advance also waits `CONFIRMATION_AGE_MS`, whichever is longer.
+ *      *watermark advance* waits until `confirmationDepth` blocks and
+ *      `CONFIRMATION_AGE_MS` have passed, whichever is longer (five blocks are
+ *      one second on Base). The wait alone protects nothing: a reorg during it
+ *      can put another asset at the ordinal. So the ordinal is read once more
+ *      after the wait ({@link absorbReread}). The same asset passes; with
+ *      another one the completion is dropped and the sweep visits the ordinal
+ *      again.
  *
  * Semantics: `watermark === N` means ordinals `[0, N)` are durably in VM, and
  * `N` is the next ordinal to reconcile. The chain-head ordinal is the CG's KC
@@ -45,7 +46,9 @@ export const CONFIRMATION_AGE_MS = 10_000;
 export interface CompletionObservation {
   /** The chain head the completing pass observed. */
   blockNumber: number;
-  /** When it observed that head, on the monotonic clock of the passes. */
+  /** The asset that was completed: the one at this ordinal at the time. */
+  kaId?: bigint;
+  /** When it was completed, on the monotonic clock of the passes. */
   observedAtMs?: number;
 }
 
@@ -93,6 +96,66 @@ export function createCursorState(watermark = 0): CursorState {
   };
 }
 
+function isPastGate(
+  { blockNumber, observedAtMs }: CompletionObservation,
+  chainHeadBlock: number,
+  confirmationDepth: number,
+  age?: ConfirmationAge,
+): boolean {
+  if (confirmationDepth <= 0) return true;
+  const tooRecent = age !== undefined && observedAtMs !== undefined
+    && age.nowMs - observedAtMs < age.minimumMs;
+  return !tooRecent && chainHeadBlock - blockNumber >= confirmationDepth;
+}
+
+/**
+ * The completed ordinals that have waited long enough and that the watermark
+ * would pass next, lowest first: those to read once more.
+ */
+export function ordinalsToReread(
+  state: CursorState,
+  headOrdinal: number,
+  chainHeadBlock: number,
+  confirmationDepth: number,
+  age: ConfirmationAge,
+  limit: number,
+): number[] {
+  const out: number[] = [];
+  for (let i = state.watermark; i < headOrdinal && out.length < limit; i += 1) {
+    const completed = state.ahead.get(i);
+    if (!completed || !isPastGate(completed, chainHeadBlock, confirmationDepth, age)) break;
+    out.push(i);
+  }
+  return out;
+}
+
+/**
+ * Settle `ordinals` (from {@link ordinalsToReread}) with the assets that the
+ * chain has there now. The watermark passes the same asset. Another asset drops
+ * the completion, so the ordinal is outstanding again. An unread one
+ * (`undefined`) keeps its completion and is read again by the next pass.
+ * Returns the dropped ordinals.
+ */
+export function absorbReread(
+  state: CursorState,
+  ordinals: readonly number[],
+  kaIds: readonly (bigint | undefined)[],
+): number[] {
+  const dropped: number[] = [];
+  ordinals.forEach((ordinal, index) => {
+    const kaId = kaIds[index];
+    if (kaId === undefined) return;
+    if (kaId !== state.ahead.get(ordinal)?.kaId) {
+      state.ahead.delete(ordinal);
+      dropped.push(ordinal);
+    } else if (ordinal === state.watermark) {
+      state.ahead.delete(ordinal);
+      state.watermark += 1;
+    }
+  });
+  return dropped;
+}
+
 /**
  * Absorb as many consecutive completed ordinals into the watermark as the
  * contiguity + confirmation-depth rules allow. Returns the (possibly advanced)
@@ -104,7 +167,10 @@ export function createCursorState(watermark = 0): CursorState {
  * enough when `chainHeadBlock - registrationBlock >= confirmationDepth`. A
  * non-positive `confirmationDepth` disables the reorg gate (absorb as soon as
  * contiguous) — useful for chains that can't reorg (mock / no-chain). With
- * `age`, the ordinal must also have been observed `age.minimumMs` ago.
+ * `age`, the ordinal must also have been completed `age.minimumMs` ago.
+ *
+ * This looks at the wait only. Where the chain can be asked again, the
+ * reconciler goes through {@link ordinalsToReread} instead.
  */
 export function absorbConfirmed(
   state: CursorState,
@@ -113,11 +179,7 @@ export function absorbConfirmed(
   age?: ConfirmationAge,
 ): number {
   while (state.ahead.has(state.watermark)) {
-    const { blockNumber, observedAtMs } = state.ahead.get(state.watermark)!;
-    const tooShallow = chainHeadBlock - blockNumber < confirmationDepth;
-    const tooRecent = age !== undefined && observedAtMs !== undefined
-      && age.nowMs - observedAtMs < age.minimumMs;
-    if (confirmationDepth > 0 && (tooShallow || tooRecent)) {
+    if (!isPastGate(state.ahead.get(state.watermark)!, chainHeadBlock, confirmationDepth, age)) {
       // Next contiguous ordinal is reconciled but not yet past the reorg
       // gate — stop here; a later tick will absorb it.
       break;

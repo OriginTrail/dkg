@@ -297,7 +297,7 @@ describe('ordinary native cold recovery call profile', () => {
       f.installVerifiedFetch();
       const result = await f.runBatch(initial.recovery);
       expect(result.kind).toBe('completed');
-      expect(result.outcomes).toEqual([[0, { status: 'already', blockNumber: 100 }]]);
+      expect(result.outcomes).toEqual([[0, { status: 'already', blockNumber: 100, kaId: f.kaId }]]);
       expect(ordinal).toHaveBeenCalledTimes(2);
       expect(latestRoot).toHaveBeenCalledTimes(1);
       expect(count).toHaveBeenCalledTimes(1);
