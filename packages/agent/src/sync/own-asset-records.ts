@@ -5,9 +5,10 @@ import type { Quad, QueryOptions, TripleStore } from '@origintrail-official/dkg-
 
 const DKG = 'http://dkg.io/ontology/';
 const META_GRAPH = /^did:dkg:context-graph:(.+)\/_meta$/;
+const SHARE_OPERATION_ID = `${DKG}shareOperationId`;
 const NAMES_PER_REQUEST = 128;
 
-interface OwnRows { readonly lifecycle: string; readonly seal: boolean; readonly asset?: OwnAsset }
+interface OwnRows { readonly lifecycle: string; readonly seal: boolean; readonly event?: true; readonly asset?: OwnAsset }
 export interface OwnAsset { readonly contextGraphId: string; readonly agentAddress: string; readonly name: string; readonly subGraphName?: string }
 
 export interface OwnAssetRecords {
@@ -50,29 +51,42 @@ export async function withoutOwnAssetRecords(
   }
   if (own.size === 0) return { quads, publishedElsewhere: [] };
 
-  /** The subjects this node has rows of, with their states and memory layers. */
-  const held = new Map<string, { states: Set<string>; layers: Set<string> }>();
+  /** The subjects this node has rows of, with their states, memory layers and shares. */
+  const held = new Map<string, { states: Set<string>; layers: Set<string>; shares: Set<string> }>();
   for (const [graph, wanted] of subjects) {
     const all = [...wanted];
     for (let at = 0; at < all.length; at += NAMES_PER_REQUEST) {
       // sparql-scan-allow: R4 -- one metadata graph; ?s is VALUES-bound to at most 128 exact subjects
       const result = await store.query(
-        `SELECT DISTINCT ?s ?state ?layer WHERE {
+        `SELECT DISTINCT ?s ?state ?layer ?share WHERE {
           VALUES ?s { ${all.slice(at, at + NAMES_PER_REQUEST).map(sparqlIri).join(' ')} }
-          GRAPH ${sparqlIri(graph)} { ?s ?p ?o . OPTIONAL { ?s <${DKG}state> ?state } OPTIONAL { ?s <${DKG}memoryLayer> ?layer } }
+          GRAPH ${sparqlIri(graph)} { ?s ?p ?o . OPTIONAL { ?s <${DKG}state> ?state } OPTIONAL { ?s <${DKG}memoryLayer> ?layer }
+            OPTIONAL { ?s <${SHARE_OPERATION_ID}> ?share } }
         }`,
         { ...options, source: 'agent.sync.ownAssetRecords' },
       );
       if (result.type !== 'bindings') throw new Error('Cannot read the records of the own assets in a synced page');
-      for (const { s, state, layer } of result.bindings) {
+      for (const { s, state, layer, share } of result.bindings) {
         if (!s) continue;
-        const rows = held.get(s) ?? { states: new Set<string>(), layers: new Set<string>() };
+        const rows = held.get(s) ?? { states: new Set<string>(), layers: new Set<string>(), shares: new Set<string>() };
         held.set(s, rows);
         if (state) rows.states.add(state.replace(/^"|"$/g, ''));
         if (layer) rows.layers.add(layer.replace(/^"|"$/g, ''));
+        if (share) rows.shares.add(share);
       }
     }
   }
+  // A record names its last share, and so does the event of that share. A page can also have other events only.
+  const servedShares = new Map<string, string[]>();
+  for (const [{ predicate, object }, { lifecycle }] of own) {
+    if (predicate === SHARE_OPERATION_ID) servedShares.set(lifecycle, [...servedShares.get(lifecycle) ?? [], object]);
+  }
+  const events = await missingRows(store, records.filter(quad => {
+    const rows = own.get(quad);
+    const record = rows?.event && held.get(rows.lifecycle);
+    return record && record.states.size > 0 && record.shares.size > 0
+      && (servedShares.get(rows!.lifecycle)?.some(share => record.shares.has(share)) ?? true);
+  }), options);
   const kept: Quad[] = [];
   const states: Quad[] = [];
   const publishedElsewhere = new Map<string, OwnAsset>();
@@ -89,9 +103,36 @@ export async function withoutOwnAssetRecords(
         || record.layers.has(MemoryLayer.VerifiableMemory))) kept.push(quad);
     } else if (rows.asset && quad.predicate === VM_CURRENT_ASSERTION_PRED && record.states.has('promoted')) {
       publishedElsewhere.set(rows.lifecycle, rows.asset);
+    } else if (events.has(quad)) {
+      // It can end between the record and its events as well. They add nothing that the record decides by.
+      kept.push(quad);
     }
   }
   return { quads: [...kept, ...states], publishedElsewhere: [...publishedElsewhere.values()] };
+}
+
+/** Those of `quads`, all in metadata graphs, that the store does not have. */
+async function missingRows(store: TripleStore, quads: readonly Quad[], options: QueryOptions): Promise<ReadonlySet<Quad>> {
+  const missing = new Set(quads);
+  for (const graph of new Set(quads.map(quad => quad.graph))) {
+    const inGraph = quads.filter(quad => quad.graph === graph);
+    const subjects = [...new Set(inGraph.map(quad => quad.subject))];
+    const stored = new Set<string>();
+    for (let at = 0; at < subjects.length; at += NAMES_PER_REQUEST) {
+      // sparql-scan-allow: R4 -- one metadata graph; ?s is VALUES-bound to at most 128 exact subjects
+      const result = await store.query(
+        `SELECT ?s ?p ?o WHERE {
+          VALUES ?s { ${subjects.slice(at, at + NAMES_PER_REQUEST).map(sparqlIri).join(' ')} }
+          GRAPH ${sparqlIri(graph)} { ?s ?p ?o }
+        }`,
+        { ...options, source: 'agent.sync.ownAssetEvents' },
+      );
+      if (result.type !== 'bindings') throw new Error('Cannot read the events of the own assets in a synced page');
+      for (const { s, p, o } of result.bindings) stored.add(`${s} ${p} ${o}`);
+    }
+    for (const quad of inGraph) if (stored.has(`${quad.subject} ${quad.predicate} ${quad.object}`)) missing.delete(quad);
+  }
+  return missing;
 }
 
 function ownRows({ graph, subject }: Quad, authors: ReadonlySet<string>): OwnRows | undefined {
@@ -104,7 +145,7 @@ function ownRows({ graph, subject }: Quad, authors: ReadonlySet<string>): OwnRow
     const inRoot = authors.has(first.toLowerCase());
     if (!inRoot && !authors.has(second.toLowerCase())) return undefined;
     const event = subject.indexOf('/event/', records.length);
-    if (event >= 0) return { lifecycle: subject.slice(0, event), seal: false };
+    if (event >= 0) return { lifecycle: subject.slice(0, event), seal: false, event: true };
     const [agentAddress, subGraphName] = inRoot ? [first] : [second, first];
     const name = subject.slice(records.length + (inRoot ? '' : `${first}:`).length + agentAddress!.length + 1);
     return { lifecycle: subject, seal: false, asset: { contextGraphId, agentAddress: agentAddress!, name, subGraphName } };
