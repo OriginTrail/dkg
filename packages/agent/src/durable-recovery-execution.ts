@@ -82,6 +82,7 @@ export async function runDurableRecovery(request: DurableRecoveryRequest): Promi
             host, authority, ctx, remotePeerId, contextGraphId, remainingContextGraphs,
             options: { ...graphOptions, onPhase, onAccessDenied, sinceBatchIdFor,
               exactAssetFetchPolicy, exactRecoveryTransportMode: options?.exactRecoveryTransportMode,
+              maxBusyRetries: options?.maxBusyRetries,
             },
           });
           if (detailed.exactFetchDisposition !== undefined) {
