@@ -317,6 +317,7 @@ import {
   vmRecoveryPreparationFor,
   type VmRecoveryPreparationScope,
 } from './vm-recovery-preparation.js';
+import { forgetVmRecoverySize, forgetVmRecoverySizes, vmRecoverySizingReader } from './vm-recovery-size-memory.js';
 import { planVmRecoveryTransport, VmRecoveryTransportPreparation, VM_EXACT_MICROBATCH_LIMITS } from './vm-recovery-transport-plan.js';
 import { EXACT_BATCH_STREAM_PROTOCOL } from './sync/exact-batch-stream-contract.js';
 import { exactBatchStreamUnsupported } from './sync/exact-batch-stream-capability.js';
@@ -3393,6 +3394,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     ctx: OperationContext,
     options: { readonly eventIdentity?: KnowledgeAssetUpdateIdentity; readonly signal?: AbortSignal } = {},
   ): Promise<VmRefreshTarget[]> {
+    forgetVmRecoverySize(this, kaId);
     const { signal } = options;
     const eventIdentity = Object.freeze(options.eventIdentity ? { ...options.eventIdentity } : { eventKind: 'legacy-unpositioned' as const });
     const { blockNumber, blockHash, txHash: eventTxHash } = eventIdentity;
@@ -5762,6 +5764,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     this.vmReconcileExactPeerCapabilities?.clear();
     this.vmReconcilePublicCoreTransportPreferencePolicy?.clear();
     this.vmRefreshQueue?.clear();
+    forgetVmRecoverySizes(this);
     // Cancel speculative sizing reads and let shutdown wait for them to settle.
     const preparation = existingVmRecoveryPreparation(this);
     if (preparation && this.workLifetime) {
@@ -6346,15 +6349,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const ctx = createOperationContext('system');
     // Advisory sizing preparation (opt-in, default off). Created lazily and
     // owned by this host; every hint is bound to this exact recovery operation.
-    const readUpdateContextForPreparation = this.chain.getKnowledgeAssetUpdateContext;
     const experimentPolicy = resolveVmRecoveryExperimentPolicy(this.config.vmRecoveryPrefetchEnabled, existingVmRecoveryPreparation(this)?.limits);
     const preparation = experimentPolicy.prefetchEnabled
-      ? vmRecoveryPreparationFor(
-        this,
-        typeof readUpdateContextForPreparation === 'function'
-          ? { readUpdateContext: (id, readOptions) => readUpdateContextForPreparation.call(this.chain, id, readOptions) }
-          : null,
-      )
+      ? vmRecoveryPreparationFor(this, vmRecoverySizingReader(this, this.chain))
       : undefined;
     const preparationScope: VmRecoveryPreparationScope = {
       localCgId,
@@ -6824,12 +6821,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
             .map(candidate => ({ kaId: candidate.target.kaId })),
         } : {}),
       }, {
-        createSizingReader: () => {
-          const readContext = this.chain.getKnowledgeAssetUpdateContext;
-          return typeof readContext === 'function'
-            ? { readUpdateContext: (kaId, readOptions) => readContext.call(this.chain, kaId, readOptions) }
-            : null;
-        },
+        createSizingReader: () => vmRecoverySizingReader(this, this.chain),
         resolvePublicAccess: async contextGraphId => (await withRpcUsageSite(
           CG_AUTH_RPC_SITES.vmSizing,
           // This bounded observation controls soft sizing only. Canonical
