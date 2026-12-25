@@ -55,6 +55,7 @@ import { parseSimpleNQuads } from './publish-handler.js';
 import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
 import { replaceCatalogQuads } from './catalog-persistence.js';
 import { ACKCommitSequence } from './ack-commit-sequence.js';
+import { LifecycleAddressUnavailableError, currentLifecycleAddress, type StorageAckDigestDomain } from './storage-ack-digest-domain.js';
 import { GraphScopedACKPersistence, assertPersistQuadTermsSafe, type GraphScopedACKPersistenceRequest, type GraphScopedAckCopy, type GraphScopedACKPersistenceResult, type StorageAckPriorVersionRequest } from './graph-scoped-ack-persistence.js';
 import {
   type LocalStorageAckHeadExpectation,
@@ -451,7 +452,7 @@ export type StorageAckVmPromotionVerdict =
       readonly message: string;
     };
 
-export interface StorageACKHandlerConfig {
+export interface StorageACKHandlerConfig extends StorageAckDigestDomain {
   nodeRole: 'core' | 'edge';
   nodeIdentityId: bigint;
   signerWallet: ethers.Wallet;
@@ -462,17 +463,6 @@ export interface StorageACKHandlerConfig {
    * publisher is writing into a sub-graph partition.
    */
   contextGraphSharedMemoryUri: (cgId: string, subGraphName?: string) => string;
-  /**
-   * Numeric EVM chain id (e.g. 31337n for hardhat). Part of the H5 prefix
-   * on the V10 ACK digest — without this the signature will not match the
-   * publisher's or the on-chain contract's expectation.
-   */
-  chainId: bigint;
-  /**
-   * Deployed address of `KnowledgeAssetsV10` on the handler's chain. Part
-   * of the H5 prefix on the V10 ACK digest.
-   */
-  kav10Address: string;
   /** Shared publisher/agent lock domain for graph-scoped SWM KA writes. */
   workspaceWriteLocks?: Map<string, Promise<void>>;
   /** Atomic negative-completeness witness for root graph-scoped ACK writes. */
@@ -1370,6 +1360,9 @@ export class StorageACKHandler {
     const work = Promise.resolve().then(() => {
       externalSignal?.throwIfAborted();
       return workFactory(signal);
+    }).catch((err: unknown) => {
+      if (!(err instanceof LifecycleAddressUnavailableError)) throw err;
+      return this.declineTemporarilyUnavailable(cgIdForDecline ?? '', err.message, err.cause);
     });
     if (deadlineMs <= 0) return { response: work, completion: work };
 
@@ -1588,7 +1581,7 @@ export class StorageACKHandler {
 
       const digest = computePublishACKDigest(
         this.config.chainId,
-        this.config.kav10Address,
+        await currentLifecycleAddress(this.config, signal),
         contextGraphIdBigInt,
         merkleRoot,
         BigInt(intent.kaCount),
@@ -1937,7 +1930,7 @@ export class StorageACKHandler {
     // `chainId` and `kav10Address` are threaded in via StorageACKHandlerConfig.
     const digest = computePublishACKDigest(
       this.config.chainId,
-      this.config.kav10Address,
+      await currentLifecycleAddress(this.config, signal),
       contextGraphIdBigInt,
       merkleRoot,
       BigInt(verifiedKACount),
@@ -2482,7 +2475,7 @@ export class StorageACKHandler {
     // bind the same `newTokenAmount` wire value.
     const digest = computeUpdateACKDigest(
       this.config.chainId,
-      this.config.kav10Address,
+      await currentLifecycleAddress(this.config, signal),
       contextGraphIdBigInt,
       kaIdBigInt,
       preUpdateMerkleRootCount,
