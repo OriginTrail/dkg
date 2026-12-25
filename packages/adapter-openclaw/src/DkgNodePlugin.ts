@@ -36,7 +36,7 @@ import {
   type LocalAgentIntegrationRecord,
   type LocalAgentIntegrationTransport,
 } from './dkg-client.js';
-import { homeSetWithAddress, tokenOfConfiguredHome } from './token-address.js';
+import { homeSetWithAddress, logHeldBackToken, tokenOfConfiguredHome } from './token-address.js';
 import { DkgChannelPlugin } from './DkgChannelPlugin.js';
 import { HookSurface } from './HookSurface.js';
 import { ChatTurnWriter } from './ChatTurnWriter.js';
@@ -614,6 +614,7 @@ export class DkgNodePlugin {
     // Subsequent multi-phase calls should upgrade missing integrations without
     // recreating servers/watchers, then re-register any tool surfaces.
     if (this.initialized) {
+      logHeldBackToken(this.client, api.logger); // updateConfig may have replaced the client
       if (runtimeEnabled) {
         // Retry typed-hook installs if the first register() call used a
         // setup-runtime api where api.on was undefined. HookSurface records
@@ -657,6 +658,7 @@ export class DkgNodePlugin {
     this.client = new DkgDaemonClient({ baseUrl: daemonUrl, dkgHome: this.dkgHome, apiToken: tokenOfConfiguredHome(this.config) });
     this.publisher = createDkgPublisherExtension(this.client);
     this.initialized = true;
+    logHeldBackToken(this.client, api.logger);
     // R17.2 — Defer `ChatTurnWriter` construction to runtime-enabled
     // modes. The constructor calls `mkdirSync` + reads the watermark
     // file via `initFromFile`; doing that at `setup-only` load
