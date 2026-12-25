@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent, agentFromPrivateKey, revokeCustodialWorkspaceEncryptionKey } from '../src/index.js';
@@ -22,6 +22,26 @@ describe('private participant readiness at common admission boundary', () => {
     const before = await (agent as any).getPrivateContextGraphParticipants(graph);
     await expect(agent.inviteAgentToContextGraph(graph, target, owner.agentAddress)).rejects.toThrow(/PRIVATE_RECIPIENT_NOT_READY/);
     expect(await (agent as any).getPrivateContextGraphParticipants(graph)).toEqual(before);
+  });
+  it('looks up a member this node has not met, and adds it once its profile is there', async () => {
+    const { agent, owner, graph } = await boot();
+    const member = agentFromPrivateKey(ethers.Wallet.createRandom().privateKey, 'member');
+    // Only the network is replaced: what an Edge gets from a Core's phonebook.
+    const lookUp = vi.spyOn(agent, 'ensureAgentsInOnDemandPhonebook').mockImplementation(async (wallets) => {
+      await (agent as any).persistAgentToStore(member);
+      return new Set(wallets);
+    });
+    await agent.inviteAgentToContextGraph(graph, member.agentAddress, owner.agentAddress);
+    expect(await (agent as any).getPrivateContextGraphParticipants(graph)).toContain(member.agentAddress);
+    expect(lookUp.mock.calls.map(([wallets, signal]) => [wallets, signal instanceof AbortSignal])).toEqual([[[member.agentAddress], true]]);
+  });
+  it('looks nobody up for a caller who does not own the graph, or for a public graph', async () => {
+    const stranger = ethers.Wallet.createRandom().address, target = ethers.Wallet.createRandom().address;
+    const closed = await boot(), open = await boot(false);
+    const lookUps = [closed, open].map(({ agent }) => vi.spyOn(agent, 'ensureAgentsInOnDemandPhonebook'));
+    await expect(closed.agent.inviteAgentToContextGraph(closed.graph, target, stranger)).rejects.toThrow(/Only the context graph creator/);
+    await open.agent.inviteAgentToContextGraph(open.graph, target, open.owner.agentAddress);
+    for (const lookUp of lookUps) expect(lookUp).not.toHaveBeenCalled();
   });
   it('admits a verified key and rejects a forged or revoked key', async () => {
     const { agent, owner, graph } = await boot();

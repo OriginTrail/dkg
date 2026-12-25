@@ -8,7 +8,6 @@
 import { contextGraphPublishTopic, contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphDataUri, contextGraphMetaUri, encodePublishRequest, SYSTEM_CONTEXT_GRAPHS, DKG_ONTOLOGY, createOperationContext, escapeSparqlLiteral, CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, contextGraphMetadataGraphs, contextGraphMetadataHomeGraph, type ContextGraphIdV1, type EvmAddressV1, type NetworkIdV1, assertRdfLiteralMutf8Safe } from '@origintrail-official/dkg-core';
 import { GraphManager, deleteByPatternWithoutCount, type Quad } from '@origintrail-official/dkg-storage';
 import { classifyContextGraphRegistrationFailure, CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcUsageSite, type ContextGraphStorageEntry, type CreateOnChainContextGraphResult } from '@origintrail-official/dkg-chain';
-import { resolveWorkspaceAgentRecipientKeys } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { buildAuthoritativePublicMetaQuads } from './context-graph-public-meta-proof.js';
 import { replaceContextGraphMetadataFact } from './context-graph-metadata-fact.js';
@@ -1671,7 +1670,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     // validate recipient readiness before changing the authoritative roster.
     if (registeredParticipantMutation.kind === 'registered-private' || membershipMeta.accessPolicy === 'private') {
       try {
-        await resolveWorkspaceAgentRecipientKeys(this.store, normalizedAgentAddress);
+        await this.recipientKeysForAdmission(normalizedAgentAddress);
       } catch (error) {
         throw new Error(`PRIVATE_RECIPIENT_NOT_READY: ${normalizedAgentAddress} needs a verified active encryption key before admission to ${contextGraphId}: ${error instanceof Error ? error.message : String(error)}`);
       }

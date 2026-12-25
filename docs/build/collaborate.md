@@ -65,6 +65,8 @@ If the graph is unknown or empty, inspect read authority, peer reachability, sub
 
 An open subscription is not an invitation to a private graph. The graph's curator manages agent membership and publication authority. Use the installed CLI's `context-graph request-join`, `join-requests`, and `approve-join` flow with the exact graph and curator peer ID, or have the authorized curator add the required agent address. An agent that the curator added still sends `request-join` once: only then does its node get the graph's definition and its shared memory. Without it, `subscribe` succeeds and published assets arrive, but reads of shared memory are denied. Inspect each command's `--help` before supplying its required identity/signature options.
 
+Adding an agent to a private graph needs its encryption key, which its node publishes with its profile. A curator's node that has not met the agent looks the profile up. While it finds none, it refuses with `PRIVATE_RECIPIENT_NOT_READY`; try again once the agent's node is online.
+
 An agent that the curator added by wallet address only has to subscribe, once the change is on chain:
 
 ```bash

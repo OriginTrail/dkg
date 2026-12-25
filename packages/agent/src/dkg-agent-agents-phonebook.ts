@@ -18,9 +18,10 @@ import {
   SYSTEM_CONTEXT_GRAPHS,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
-import { resolveWorkspaceAgentRecipientKeys, type PublishResult } from '@origintrail-official/dkg-publisher';
+import { resolveWorkspaceAgentRecipientKeys, type PublishResult, type WorkspaceAgentRecipient } from '@origintrail-official/dkg-publisher';
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
 import { agentProfileResendsFor, AgentProfileResends } from './p2p/agent-profile-resends.js';
+import { SWM_RECIPIENT_KEY_FETCH_WAIT_MS } from './dkg-agent-constants.js';
 import { AGENT_REGISTRY_CONTEXT_GRAPH } from './profile.js';
 import { resolveBooleanSwitch } from './sync/backpressure.js';
 import { systemContextGraphSyncOptionsOf } from './sync/system-context-graph-policy.js';
@@ -105,6 +106,17 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
     } catch {
       return new Set();
     }
+  }
+
+  /**
+   * The verified keys of an agent that its owner adds to a private graph by
+   * wallet address. An Edge keeps no `agents` phonebook, so an agent it has not
+   * met is looked up in a Core's first, as for a share. Throws when no verified
+   * key is known after that.
+   */
+  async recipientKeysForAdmission(this: DKGAgent, agentAddress: string): Promise<WorkspaceAgentRecipient[]> {
+    await this.ensureAgentsInOnDemandPhonebook([agentAddress], AbortSignal.timeout(SWM_RECIPIENT_KEY_FETCH_WAIT_MS));
+    return resolveWorkspaceAgentRecipientKeys(this.store, agentAddress);
   }
 
   /**
