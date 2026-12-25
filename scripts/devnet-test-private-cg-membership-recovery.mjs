@@ -8,8 +8,8 @@
 //      publishes another asset of the sub-graph. Then it is stopped.
 //   2. Node 6 isn't a member: its subscription is refused (403), it doesn't
 //      follow the graph and has nothing of it in its store.
-//   3. The curator starts again. Node 6 asks to join, the request reaches the
-//      curator, and the curator approves it.
+//   3. The curator starts again, and node 6 connects to it. Node 6 asks to
+//      join, the request reaches the curator, and the curator approves it.
 //   4. Node 6 follows the graph and holds both assets, each in its place, and
 //      the published one in the verifiable memory of the sub-graph.
 //   5. The curator is stopped again and node 6 restarted: it still follows the
@@ -17,6 +17,9 @@
 //
 // "Nothing" in step 2 counts because the same look finds all three assets in
 // the store of the curator before it.
+// Node 6 connects by the curator's address. A join request names only a peer
+// ID, and that such an ID is found without a connection is not covered here:
+// a local network can't look it up.
 // Exit code: 0 when every check passed, else 1.
 // Env: DEVNET_DIR, API_PORT_BASE, LIBP2P_PORT_BASE, HARDHAT_PORT, and JOIN_WAIT_SEC (240),
 // the longest wait. A request that wasn't delivered is sent again after 5, 15,
@@ -124,6 +127,8 @@ async function join() {
   await startCurator();
 
   const approved = await check(`the join request of node ${MEMBER} reaches the restarted curator, which approves it`, async () => {
+    // The two Edges had no connection before, and a restart would have ended it.
+    await devnet.connect(MEMBER, CURATOR);
     const signed = await devnet.ask(MEMBER, 'POST', route('sign-join'), {});
     const request = { delegation: signed.delegation, curatorPeerId: curator.peerId, agentName: 'private-join' };
     await until(async () => {
