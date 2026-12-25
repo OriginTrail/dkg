@@ -230,7 +230,7 @@ export function LayerContent({
 
   const unreadBody = unread && (
     <div className="v10-docs-placeholder v10-layer-empty-shell v10-layer-empty-fill">
-      <LayerReadState layer={layer} state={unread} onRetry={memory.refresh} />
+      <LayerReadState layer={layer} state={unread} memory={memory} />
     </div>
   );
 
@@ -289,7 +289,7 @@ export function LayerContent({
                 contextGraphId={contextGraphId}
                 onComplete={memory.refresh}
                 readState={unread}
-                onRetry={memory.refresh}
+                memory={memory}
               />
               {!unread && (
                 <EntityList

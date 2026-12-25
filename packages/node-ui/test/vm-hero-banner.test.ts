@@ -251,7 +251,7 @@ describe('a memory layer that shows nothing is not called empty before it was re
     document.body.appendChild(container);
     const root = createRoot(container);
     const refresh = vi.fn();
-    const show = (status: 'loading' | 'error' | 'ok') => act(async () => {
+    const show = (status: 'loading' | 'error' | 'ok', read = { loading: status === 'loading', canRetry: true }) => act(async () => {
       root.render(React.createElement(LayerContent, {
         layer,
         entities: [],
@@ -260,7 +260,7 @@ describe('a memory layer that shows nothing is not called empty before it was re
         contextGraphId: 'cg-unread',
         memory: {
           counts: { wm: 0, swm: 0, vm: 0, total: 0 },
-          loading: status === 'loading',
+          ...read,
           error: null,
           layerStatus: { wm: status, swm: status, vm: status },
           refresh,
@@ -281,6 +281,11 @@ describe('a memory layer that shows nothing is not called empty before it was re
     expect(container.textContent).not.toContain(saysEmpty);
     await act(async () => { retry()!.click(); });
     expect(refresh).toHaveBeenCalledTimes(1);
+    await show('error', { loading: true, canRetry: true });
+    expect((retry() as HTMLButtonElement).disabled, 'while the retry runs').toBe(true);
+    await show('error', { loading: false, canRetry: false });
+    expect(retry(), 'when another read cannot help').toBeUndefined();
+    expect(container.textContent).toContain(`${title} status unavailable.`);
 
     await show('ok');
     expect(container.textContent).toContain(saysEmpty);

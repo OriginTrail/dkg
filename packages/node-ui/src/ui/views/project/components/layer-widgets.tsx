@@ -2,7 +2,7 @@ import React, { useId, useMemo, useState, useCallback } from 'react';
 import type { ReactNode } from 'react';
 import { LayerGlyph } from '../../../components/ds/Badge.js';
 import { listAssertions, promoteAssertion, describePromoteError, publishAssertionsToVm, type ConvictionCostCovered } from '../../../api.js';
-import type { MemoryEntity } from '../../../hooks/useMemoryEntities.js';
+import type { MemoryData, MemoryEntity } from '../../../hooks/useMemoryEntities.js';
 import { useProjectProfileContext } from '../../../hooks/useProjectProfile.js';
 import { entityMeta, layerNoun, LAYER_CONFIG, VM_TRIPLE_STAT } from '../helpers.js';
 import { EmptyState, StatStrip, toneForLayer } from '../../../components/ContextGraphPrimitives.js';
@@ -362,12 +362,13 @@ export function PublishVmWidget({ count, contextGraphId, onComplete, onResult }:
 // ─── A layer that shows nothing and is not known to be empty ──
 
 export type LayerUnread = 'loading' | 'unavailable';
+export type ReadMemory = Pick<MemoryData, 'layerStatus' | 'loading' | 'error' | 'canRetry' | 'refresh'>;
 
 /** Said instead of a layer's empty text while it is read, and after a read that failed. */
-export function LayerReadState({ layer, state, onRetry }: {
+export function LayerReadState({ layer, state, memory }: {
   layer: 'wm' | 'swm' | 'vm';
   state: LayerUnread;
-  onRetry?: () => void;
+  memory?: ReadMemory;
 }) {
   const { title, trustLevel } = LAYER_CONFIG[layer];
   if (state === 'loading') {
@@ -390,14 +391,14 @@ export function LayerReadState({ layer, state, onRetry }: {
         title={`${title} status unavailable.`}
         description={`This node could not read the ${trustLevel} layer right now.`}
       />
-      {onRetry && <RetryButton onClick={onRetry} />}
+      {memory?.canRetry && <RetryButton disabled={memory.loading} onClick={memory.refresh} />}
     </div>
   );
 }
 
 // ─── Horizontal widget strip (stats + types + CTA) for the Entities tab ──
 
-export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCount = entityCount, tripleCount, contextGraphId, onComplete, readState, onRetry }: {
+export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCount = entityCount, tripleCount, contextGraphId, onComplete, readState, memory }: {
   layer: 'wm' | 'swm' | 'vm';
   entities: MemoryEntity[];
   entityCount: number;
@@ -408,7 +409,7 @@ export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCou
   onComplete?: () => void;
   /** Set when a zero count does not mean the layer is empty. */
   readState?: LayerUnread;
-  onRetry?: () => void;
+  memory?: ReadMemory;
 }) {
   // Latest promote/publish outcome, lifted from the action widget so the "✓ Promoted
   // N triples" feedback survives that widget unmounting the instant the acted-on layer
@@ -419,7 +420,7 @@ export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCou
     return (
       <div className="v10-layer-widgets-strip empty">
         {actionResult}
-        {readState ? <LayerReadState layer={layer} state={readState} onRetry={onRetry} /> : (
+        {readState ? <LayerReadState layer={layer} state={readState} memory={memory} /> : (
           <EmptyState
             compact
             tone={toneForLayer(layer)}
