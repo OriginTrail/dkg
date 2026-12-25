@@ -240,6 +240,7 @@ describe('EPCIS async capture publisher readiness', () => {
     });
   });
 
+  /** A capture that `publishAsync` refuses before it writes anything; what comes later is in epcis-capture-write-stages. */
   async function captureFailingWith(failure: unknown) {
     const ctx = createContext({
       req: createRequest({ epcisDocument: VALID_OBJECT_EVENT_DOC }),
@@ -253,8 +254,7 @@ describe('EPCIS async capture publisher readiness', () => {
 
   it.each([
     ['a busy store', new StoreSchedulerBusyError('queue_full', 'normal', 'insert'), '1'],
-    ['a store read past its deadline', new StoreOperationTimeoutError({ backend: 'sparql-http', operation: 'query' }), '1'],
-    ['a store write that was not started', new StoreOperationTimeoutError({ backend: 'blazegraph', operation: 'insert', outcome: 'not_started' }), '1'],
+    ['a store operation past its deadline', new StoreOperationTimeoutError({ backend: 'blazegraph', operation: 'insert', outcome: 'indeterminate', storeOperation: 'insert' }), '1'],
     ['a sub-graph still being looked up', new SubGraphLookupUnavailableError('epcis-test', 'events'), '30'],
     ['a share prerequisite that could not be read', createPromoteRetryableFailure(new Error('recipient authority unavailable')), '1'],
     ['a graph authority that could not be read', Object.assign(new Error('authority circuit is open'), { code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', reason: 'authority-circuit-open' }), '1'],
@@ -264,21 +264,6 @@ describe('EPCIS async capture publisher readiness', () => {
     expect(answer.status).toBe(503);
     expect(answer.body).toEqual({ error: 'EnqueueFailed', message: failure.message, retryable: true });
     expect(answer.retryAfter).toBe(retryAfter);
-  });
-
-  it.each([
-    ['the write of the job itself', 'replaceSubjectAndInsert'],
-    ['an earlier write', 'insert'],
-  ] as const)('does not invite a resend after a deadline on %s, and says where to look', async (_case, operation) => {
-    const failure = new StoreOperationTimeoutError({ backend: 'sparql-http', operation });
-    const answer = await captureFailingWith(failure);
-    const message = String(answer.body['message']);
-
-    expect(answer.status).toBe(503);
-    expect(answer.body).toEqual({ error: 'EnqueueFailed', message, retryable: false });
-    expect(answer.retryAfter).toBeUndefined();
-    expect(message.startsWith(`${failure.message}. The capture may have been stored`)).toBe(true);
-    expect(message).toMatch(/GET \/api\/publisher\/jobs\?contextGraphId=\S+ \(or `dkg publisher jobs --context-graph \S+`\)/);
   });
 
   it('takes whole web addresses out of the message of a refused capture', async () => {
@@ -364,7 +349,7 @@ describe('EPCIS async capture publisher readiness', () => {
         content: { private: expect.any(Array) },
         // 3825614158 — the authenticated submitter is stamped as the admission owner on every
         // capture, beside the client's publish options.
-        opts: { accessPolicy: 'allowList', allowedPeers: ['peer-a'], admittedByAgentAddress: '0x0' },
+        opts: { accessPolicy: 'allowList', allowedPeers: ['peer-a'], admittedByAgentAddress: '0x0', onContentWrite: expect.any(Function) },
       },
     ]);
   });
@@ -394,7 +379,7 @@ describe('EPCIS async capture publisher readiness', () => {
       {
         contextGraphId: 'per-request-cg',
         content: { private: expect.any(Array) },
-        opts: { subGraphName: 'research', admittedByAgentAddress: '0x0' },
+        opts: { subGraphName: 'research', admittedByAgentAddress: '0x0', onContentWrite: expect.any(Function) },
       },
     ]);
   });

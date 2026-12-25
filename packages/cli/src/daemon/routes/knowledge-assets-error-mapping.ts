@@ -1,7 +1,6 @@
 import { formatPromoteMessage } from '../promote-stage-diagnostics.js';
 import { AsyncLiftJobConflictError, LiftJobPendingChainProofError, isKnowledgeAssetWorkspaceHeadCorruptError } from '@origintrail-official/dkg-publisher';
 import { CATALOG_PUBLICATION_ADMISSION_CODE, isRetryableContextGraphAuthorityUnavailableError } from '@origintrail-official/dkg-agent';
-import { isReadOnlyStoreOperation, isStoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import { classifyPromoteAdmissionError } from './promote-admission-response.js';
 import type { AssertionFailureResponse } from './assertion-failure-response.js';
 import {
@@ -312,20 +311,15 @@ function classifyAssertionErrorBody(e: any): AssertionFailureResponse {
 
 /**
  * For a route with an answer of its own, such as EPCIS capture: whether the
- * knowledge-asset write routes answer `e` as a retryable 503, the
- * `Retry-After` they send with it, and whether a store write may have happened
- * all the same.
+ * knowledge-asset write routes answer `e` as a retryable 503, and the
+ * `Retry-After` they send with it. It says nothing of what was already written.
  */
-export function classifyRetryableUnavailable(
-  e: unknown,
-): { headers?: Record<string, string>; writeOutcomeUnknown: boolean } | undefined {
+export function classifyRetryableUnavailable(e: unknown): { headers?: Record<string, string> } | undefined {
   if (isRetryableContextGraphAuthorityUnavailableError(e)) {
-    return { headers: { 'Retry-After': PUBLISH_AUTHORITY_RETRY_AFTER_SECONDS }, writeOutcomeUnknown: false };
+    return { headers: { 'Retry-After': PUBLISH_AUTHORITY_RETRY_AFTER_SECONDS } };
   }
   const { status, body, headers } = classifyAssertionError(e);
-  if (status !== 503 || body.retryable !== true) return undefined;
-  const read = isStoreOperationTimeoutError(e) && e.storeOperation !== undefined && isReadOnlyStoreOperation(e.storeOperation);
-  return { headers, writeOutcomeUnknown: body.outcome === 'indeterminate' && !read };
+  return status === 503 && body.retryable === true ? { headers } : undefined;
 }
 
 export function respondAssertionError(res: RequestContext["res"], e: any, context?: PromoteRecoveryContext): void {

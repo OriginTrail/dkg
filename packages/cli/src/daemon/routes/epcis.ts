@@ -393,12 +393,12 @@ function resolveSubGraphName(input: unknown): ResolveResult<string | undefined> 
   return { ok: true, value: input };
 }
 
-/** What we tell a caller whose capture may have been queued although the store did not confirm it. */
+/** What we tell a caller whose capture failed once its content had begun to be written. */
 function lookBeforeResending(contextGraphId: string): string {
   return 'The capture may have been stored, and sending it again would add a new asset. First look for its publish job: '
     + `GET /api/publisher/jobs?contextGraphId=${encodeURIComponent(contextGraphId)} (or \`dkg publisher jobs `
-    + `--context-graph ${contextGraphId}\`) lists the jobs of this context graph with the time each was accepted. `
-    + 'Send the capture again only if none was accepted for it.';
+    + `--context-graph ${contextGraphId}\`) lists the jobs of this context graph. A job does not show its events, `
+    + 'so compare the time it was accepted with the time you sent this capture.';
 }
 
 export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
@@ -539,6 +539,8 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
     const sg = resolveSubGraphName(bodySubGraphName);
     if (!sg.ok) return jsonResponse(res, sg.status, sg.body);
 
+    // publishAsync says when it begins to write the content; a capture sent again after that could add it twice.
+    let contentWritten = false;
     const epcisPublisher: EpcisAsyncPublisher = {
       async publishAsync(contextGraphId, content, opts) {
         return agent.publishAsync(
@@ -558,6 +560,7 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
              * allow-list ever widens. Authorization only — never an author-selection input.
              */
             admittedByAgentAddress: requestAgentAddress,
+            onContentWrite: () => { contentWritten = true; },
           },
         );
       },
@@ -597,16 +600,13 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
       if (code === "OVERSIZED_RDF_LITERAL") {
         return jsonResponse(res, 400, oversizedRdfLiteralResponseBody(err));
       }
-      const retry = classifyRetryableUnavailable(err);
-      // The job is written last and a capture sent again is a new asset: a resend is only safe
-      // where the job cannot have been stored.
-      const mayBeStored = retry?.writeOutcomeUnknown === true;
+      const retry = contentWritten ? undefined : classifyRetryableUnavailable(err);
       const message = sanitizeRpcMessage(err instanceof Error ? err.message : String(err));
       return jsonResponse(res, 503, {
         error: "EnqueueFailed",
-        message: mayBeStored ? `${message.replace(/\.$/, '')}. ${lookBeforeResending(cg.value)}` : message,
-        ...(retry ? { retryable: !mayBeStored } : {}),
-      }, undefined, mayBeStored ? undefined : retry?.headers);
+        message: contentWritten ? `${message.replace(/\.$/, '')}. ${lookBeforeResending(cg.value)}` : message,
+        ...(contentWritten || retry ? { retryable: !contentWritten } : {}),
+      }, undefined, retry?.headers);
     }
   }
 }
