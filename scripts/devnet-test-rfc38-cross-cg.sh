@@ -10,13 +10,16 @@
 #
 # Both CGs publish private content. Then we assert:
 #
-#   1. Member of CG-A (N6) can decrypt CG-A's content and verify-
-#      batch passes.
+#   1. Member of CG-A (N6) reads CG-A's content in its own copy.
 #   2. Member of CG-A (N6) does NOT see CG-B's content in its local
 #      SPARQL view of CG-B's SWM graph (no chain key for CG-B).
 #   3. Member of CG-A (N6) attempting an explicit catchup against
-#      CG-B is DENIED by the curator's auth gate (Private sync auth
-#      allowed=false), and zero triples land.
+#      CG-B is DENIED by the curator's auth gate: the request reaches
+#      the curator, its log says allowed=false for N6's agent, and
+#      zero triples land. (Neither CG is registered on chain; N6
+#      would not even ask for a registered one.)
+#   4. CG-B's content is not in N6's store either. The same query
+#      finds it in the curator's store, and CG-A's in N6's store.
 #
 # This is the privacy floor for the substrate-decoupling design:
 # even though CG-A members are subscribed to the same SWM topic on
@@ -75,6 +78,9 @@ CURATOR_PEER=$(api_call "$CURATOR_NODE"  GET /api/agent/identity | node -e 'let 
 STAMP=$(date +%s)
 CG_A="${CURATOR_AGENT}/xcg-A-${STAMP}"   # N6 is a member
 CG_B="${CURATOR_AGENT}/xcg-B-${STAMP}"   # N6 is NOT a member
+# Of this run only, so that a search in a store finds nothing older.
+SECRET_A="shared-secret-A-${STAMP}"
+SECRET_B="curator-only-secret-B-${STAMP}"
 
 log "Curator:    $CURATOR_AGENT  (peer=$CURATOR_PEER, node $CURATOR_NODE)"
 log "Member-A:   $MEMBER_AGENT  (node $MEMBER_NODE) — member of CG-A only"
@@ -116,13 +122,14 @@ sleep 2
 act "2. Curator writes private content to BOTH CGs"
 # ===========================================================================
 log "Writing to CG-A..."
-WRITE_A=$(devnet_create_shared_ka "$CURATOR_NODE" "$(cat <<EOF
+PAYLOAD_A=$(cat <<EOF
 { "contextGraphId": "$CG_A",
   "quads": [
-    { "subject": "urn:xcg:${STAMP}/A/secret", "predicate": "http://schema.org/value", "object": "\"shared-secret-A\"", "graph": "" }
+    { "subject": "urn:xcg:${STAMP}/A/secret", "predicate": "http://schema.org/value", "object": "\"$SECRET_A\"", "graph": "" }
   ] }
 EOF
-)")
+)
+WRITE_A=$(devnet_create_shared_ka "$CURATOR_NODE" "$PAYLOAD_A")
 log "write A: $WRITE_A"
 [ "$(parse_json "$WRITE_A" '.triplesWritten')" = "1" ] || fail "CG-A write failed: $WRITE_A"
 
@@ -130,41 +137,17 @@ log "Writing to CG-B..."
 WRITE_B=$(devnet_create_shared_ka "$CURATOR_NODE" "$(cat <<EOF
 { "contextGraphId": "$CG_B",
   "quads": [
-    { "subject": "urn:xcg:${STAMP}/B/secret", "predicate": "http://schema.org/value", "object": "\"curator-only-secret-B\"", "graph": "" }
+    { "subject": "urn:xcg:${STAMP}/B/secret", "predicate": "http://schema.org/value", "object": "\"$SECRET_B\"", "graph": "" }
   ] }
 EOF
 )")
 log "write B: $WRITE_B"
 [ "$(parse_json "$WRITE_B" '.triplesWritten')" = "1" ] || fail "CG-B write failed: $WRITE_B"
 
-sleep 3
-
 # ===========================================================================
-act "3. Member of CG-A can decrypt + verify CG-A content"
+act "3. Member of CG-A reads CG-A's content"
 # ===========================================================================
-A_SPARQL="SELECT ?o WHERE { <urn:xcg:${STAMP}/A/secret> <http://schema.org/value> ?o }"
-rfc38_swm_read "$MEMBER_NODE" "$CG_A" "$A_SPARQL" o warn
-A_BINDINGS=$RFC38_ROW_COUNT
-if [ "$A_BINDINGS" -ge 1 ]; then
-  log "✓ member-A sees CG-A's plaintext (decryption succeeded)"
-else
-  # Decryption may not have completed before our query — try one
-  # explicit catchup as a tie-breaker (member is in CG-A's allowlist
-  # so this should succeed).
-  log "no bindings on first query — triggering explicit catchup as tie-breaker"
-  api_call "$MEMBER_NODE" POST /api/shared-memory/catchup "$(cat <<EOF
-{ "contextGraphId": "$CG_A", "peerId": "$CURATOR_PEER" }
-EOF
-)" >/dev/null
-  sleep 2
-  rfc38_swm_read "$MEMBER_NODE" "$CG_A" "$A_SPARQL" o warn
-  A_BINDINGS=$RFC38_ROW_COUNT
-  if [ "$A_BINDINGS" -ge 1 ]; then
-    log "✓ member-A sees CG-A's plaintext after catchup"
-  else
-    warn "member-A still does NOT see CG-A's plaintext — sender-key handshake may have failed"
-  fi
-fi
+rfc38_wait_quads "$MEMBER_NODE" "$CG_A" "$PAYLOAD_A" "member-A"
 
 # ===========================================================================
 act "4. ISOLATION CHECK 1: Member of CG-A does NOT see CG-B in local SWM"
@@ -173,7 +156,7 @@ act "4. ISOLATION CHECK 1: Member of CG-A does NOT see CG-B in local SWM"
 rfc38_swm_read "$MEMBER_NODE" "$CG_B" "SELECT ?o WHERE { ?s ?p ?o }" o
 B_BINDINGS=$RFC38_ROW_COUNT
 # If there are ANY bindings here, none may hold the value the curator wrote.
-if grep -q "curator-only-secret-B" <<<"$RFC38_ROWS"; then
+if grep -qF "$SECRET_B" <<<"$RFC38_ROWS"; then
   fail "PRIVACY LEAK: member-A can see CG-B's plaintext secret ($B_BINDINGS bindings)"
 elif [ "$B_BINDINGS" = "0" ]; then
   log "✓ member-A's local SWM view of CG-B is empty (no decryption possible without key)"
@@ -189,39 +172,22 @@ act "5. ISOLATION CHECK 2: Member-A catchup against CG-B is DENIED"
 # passes and the request actually goes over the wire to the curator.
 # The curator's canonical meta-graph has ONLY the curator in CG-B's
 # allowlist → the curator's responder must reject.
-api_call "$MEMBER_NODE" POST /api/context-graph/create "$(cat <<EOF
-{ "id": "$CG_B", "name": "xcg B ${STAMP} (member tries)",
-  "accessPolicy": 1, "publishPolicy": 0,
-  "allowedAgents": ["$MEMBER_AGENT"] }
-EOF
-)" >/dev/null || true
-
-CURATOR_LOG_BASE=$(wc -l < "$(node_log "$CURATOR_NODE")" 2>/dev/null | tr -d ' ' || echo 0)
-
-rfc38_outsider_catchup "$MEMBER_NODE" "$CG_B" "$CURATOR_PEER" member-A
-
-log "Polling curator log for CG-B denial..."
-DENIAL=0
-for _ in $(seq 1 45); do
-  CURATOR_NEW=$(tail -n "+$((CURATOR_LOG_BASE + 1))" "$(node_log "$CURATOR_NODE")")
-  if grep -qE "(Denied sync request for \"$CG_B\"|Private sync auth for \"$CG_B\".*signer=$MEMBER_AGENT.*allowed=false)" <<<"$CURATOR_NEW"; then
-    DENIAL=1
-    break
-  fi
-  sleep 1
-done
-if [ "$DENIAL" = "1" ]; then
-  log "✓ curator's sync responder denied member-A's CG-B catchup"
-else
-  warn "no denial line found for CG-B (45s) — auth may not have been invoked"
-  { printf '%s' "$CURATOR_NEW" | grep -iE "xcg-B|sync auth|denied" | tail -10 | sed 's/^/    /'; } || true
-fi
+rfc38_outsider_gets_nothing curator "$MEMBER_NODE" "$MEMBER_AGENT" "$CG_B" "$CURATOR_NODE" "$CURATOR_PEER" member-A
 
 # ===========================================================================
-act "6. POSITIVE CONTROL: curator can still decrypt + verify CG-B"
+act "6. ISOLATION CHECK 3: CG-B's content is not in member-A's store"
+# ===========================================================================
+# Read in the stores themselves. The store of member-A has to show CG-A's value
+# first: this way of looking does see what the node holds.
+rfc38_store_rows "$MEMBER_NODE" "?s ?p \"$SECRET_A\""
+[ "$RFC38_STORE_ROWS" -ge 1 ] || fail "control: the store of member-A does not show CG-A's value, which member-A reads"
+rfc38_only_member_stores "$CURATOR_NODE" "$MEMBER_NODE" "$SECRET_B" "CG-B's value"
+
+# ===========================================================================
+act "7. POSITIVE CONTROL: curator can still decrypt + verify CG-B"
 # ===========================================================================
 rfc38_swm_read "$CURATOR_NODE" "$CG_B" "SELECT ?o WHERE { <urn:xcg:${STAMP}/B/secret> <http://schema.org/value> ?o }" o
-if grep -q "curator-only-secret-B" <<<"$RFC38_ROWS"; then
+if grep -qF "$SECRET_B" <<<"$RFC38_ROWS"; then
   log "✓ curator can still decrypt CG-B (positive control)"
 else
   fail "regression: curator cannot decrypt its OWN CG-B"
@@ -233,8 +199,8 @@ log "  RFC-38 CROSS-CG ISOLATION test: PASS"
 log "================================================================"
 log "  CG-A:           $CG_A  (member-A is in allowlist)"
 log "  CG-B:           $CG_B  (member-A NOT in allowlist)"
-log "  Member-A view of CG-A:    ${A_BINDINGS} binding(s) — has key"
-log "  Member-A view of CG-B:    ${B_BINDINGS} binding(s) — no plaintext leak ✓"
-log "  Member-A catchup of CG-B: 0 triples (denied) ✓"
+log "  Member-A view of CG-A:    its value ✓"
+log "  Member-A view of CG-B:    ${B_BINDINGS} binding(s), without its value; not in the store either ✓"
+log "  Member-A catchup of CG-B: 0 triples (refused by the curator) ✓"
 log "  Curator view of CG-B:     contains plaintext (positive control) ✓"
 log "================================================================"
