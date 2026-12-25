@@ -101,20 +101,21 @@ const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`
 /** Run a publish, keeping every transaction it signs until {@link forgetUnconfirmedPublishes}. */
 export async function publishKeepingTransactions<T>(
   agent: DKGAgent,
-  input: { contextGraphId: string; name: string; kaUal: string; isUpdate: boolean; opts?: FinalizedAssertionVmPublishOptions },
+  input: { contextGraphId: string; name: string; kaUal: string; merkleRoot: Uint8Array; isUpdate: boolean; opts?: FinalizedAssertionVmPublishOptions },
   publish: (onPhase: PhaseCallback) => Promise<T>,
 ): Promise<T> {
-  const { contextGraphId, name, kaUal, isUpdate, opts } = input;
+  const { contextGraphId, name, kaUal, merkleRoot, isUpdate, opts } = input;
   const { publishing } = runtimeOf(agent);
   // Read beside the publish, so that it adds no wait before the send. An update stages its content anew before it
   // signs, so there the read comes first.
-  const intent = (isUpdate ? readUpdateRequest(agent, input) : agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name, opts))
-    .then((request) => ({ request }), (error: unknown) => ({ error }));
+  const readIntent = () => isUpdate ? readUpdateRequest(agent, input) : agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name, opts);
+  const intent = readIntent().catch(() => undefined);
   if (isUpdate) await intent;
   const write = async (txHash: string, signedAtMs: number): Promise<void> => {
-    const read = await intent;
-    if ('error' in read) throw read.error;
-    await keepTransaction(agent, { txHash, signedAtMs, request: read.request });
+    // A read that failed says nothing about the next one.
+    const request = await intent ?? await readIntent();
+    if (bareRoot(request.sealMerkleRoot) !== bareRoot(ethers.hexlify(merkleRoot))) throw new Error('the asset has other content now');
+    await keepTransaction(agent, { txHash, signedAtMs, request });
   };
   const signed: { readonly txHash: string; written: Promise<void> }[] = [];
   const keep = async (txHash: string): Promise<void> => {

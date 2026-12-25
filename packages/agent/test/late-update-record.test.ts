@@ -232,6 +232,16 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
     await expectRecorded(node, first, second);
   });
 
+  it('is recorded also when the first read of what it carries failed', async () => {
+    const { first, second, ...node } = await publishedOnce();
+    vi.spyOn(node.agent, 'resolveFinalizedAssertionVmPublishIntent').mockRejectedValueOnce(new Error('store is busy'));
+    await expect(node.publish()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(1) });
+    expect(await records()).toHaveLength(1);
+    chain.mine(second);
+    await settleUnconfirmedPublishes(node.agent);
+    await expectRecorded(node, first, second);
+  });
+
   it('is in the store before it is sent, and asked about by no timer turn while its own publish waits', async () => {
     const { first, second, ...node } = await publishedOnce();
     chain.onSigned = async () => {

@@ -256,7 +256,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
     let result: PublishResult;
     if (operationPlan.kind === 'update') {
-    result = await publishKeepingTransactions(this, { contextGraphId, name, kaUal: seal.kaUal, isUpdate: true, opts },
+    result = await publishKeepingTransactions(this, { contextGraphId, name, kaUal: seal.kaUal, merkleRoot: seal.merkleRoot, isUpdate: true, opts },
       (onPhase) => executeSealedKnowledgeAssetVmUpdate({
         host: this, publisher, seal, packedKaId, contextGraphId,
         publicQuads: canonicalSwmQuads, privateQuads: canonicalPrivateQuads,
@@ -296,7 +296,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       }
 
     } else {
-        result = await publishKeepingTransactions(this, { contextGraphId, name, kaUal: seal.kaUal, isUpdate: false, opts },
+        result = await publishKeepingTransactions(this, { contextGraphId, name, kaUal: seal.kaUal, merkleRoot: seal.merkleRoot, isUpdate: false, opts },
         (onPhase) => this.publishFromSharedMemory(
         contextGraphId,
         'all',

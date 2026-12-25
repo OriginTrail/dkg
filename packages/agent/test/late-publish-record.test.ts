@@ -4,7 +4,7 @@ import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js';
-import type { DKGAgent } from '../src/dkg-agent.js';
+import { DKGAgent } from '../src/dkg-agent.js';
 import { ConfirmedCatalogObligationErrorV1 } from '../src/confirmed-catalog-obligation-error.js';
 import { settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
@@ -53,7 +53,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
   let chain: PublishChain;
   const allocator = makeTestKaNumberAllocator();
   beforeEach(() => { store = new OxigraphStore(); chain = new PublishChain(); });
-  afterEach(() => { vi.useRealTimers(); return store.close(); });
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); return store.close(); });
   const later = (ms: number) => vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + ms });
 
   /** A node process over the same store. Its publish signs `txHash`, then the wait for the receipt ends. */
@@ -384,6 +384,26 @@ describe('a first publish whose transaction is mined after the wait for it ended
     await timedOutPublish();
     expect(recordsAtSend).toEqual([0]);
     await vi.waitFor(async () => expect(await records()).toHaveLength(1), { timeout: 4_000 });
+  });
+
+  it.each([[1, 'before the send'], [2, 'beside the send']])('is kept when the first reads of what it publishes fail (%i), %s', async (failures) => {
+    const read = vi.spyOn(DKGAgent.prototype, 'resolveFinalizedAssertionVmPublishIntent');
+    for (let i = 0; i < failures; i++) read.mockRejectedValueOnce(new Error('store is busy'));
+    const { sealed, ...node } = await timedOutPublish();
+    expect(recordsAtSend).toEqual([failures === 1 ? 1 : 0]);
+    await vi.waitFor(async () => expect(await records()).toHaveLength(1), { timeout: 4_000 });
+    chain.confirm(sealed);
+    await settleUnconfirmedPublishes(node.agent);
+    await expectRecorded(node, sealed);
+  });
+
+  it('is not kept with content that is not the one it carries', async () => {
+    const read = vi.spyOn(DKGAgent.prototype, 'resolveFinalizedAssertionVmPublishIntent');
+    const other = { sealMerkleRoot: `0x${'99'.repeat(32)}` } as Awaited<ReturnType<DKGAgent['resolveFinalizedAssertionVmPublishIntent']>>;
+    read.mockRejectedValueOnce(new Error('store is busy')).mockResolvedValue(other);
+    await timedOutPublish();
+    await new Promise(resolve => setTimeout(resolve, 1_500));
+    expect(await records()).toEqual([]);
   });
 
   it('is sent after five seconds when the write of its record hangs', async () => {
