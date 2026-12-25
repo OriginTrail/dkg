@@ -92,6 +92,31 @@ describe('what a stream setback costs its peer in one graph\'s recovery', () => 
     expect(policy.inSetbackStreak(CG, CORE, T0 + LIMITS.streakWindowMs + 1)).toBe(false);
   });
 
+  it('asks a busy peer again inside a fetch only when it is the last free stream peer', () => {
+    const policy = new VmRecoveryStreamSetbackPolicy();
+    const peers = ['a', 'b', 'c', 'd'], stream = new Set(peers);
+    const turn = (peerId: string, candidates: readonly string[] = [...peers, 'edge']) => policy.busyTurn(CG, peerId, candidates, stream, T0 + 1);
+    // Nobody else to ask, or not a stream peer: as before.
+    expect(turn('a', ['a', 'edge'])).toBeUndefined();
+    expect(turn('edge')).toBeUndefined();
+    for (const peerId of ['a', 'b', 'c']) {
+      const { maxBusyRetries, holdOffMs } = turn(peerId)!;
+      expect(maxBusyRetries).toBe(0);
+      // A round is seven requests, each worth a fourth of the 17 s of pauses and the ten seconds that the BUSY took.
+      expect(holdOffMs(10_000)).toBe(7 * (4_250 + 10_000));
+      expect(holdOffMs(0)).toBe(7 * 4_250);
+      expect(holdOffMs(60 * 60_000)).toBe(LIMITS.maxHoldOffMs);
+      expect(policy.recordSetback(CG, peerId, 'responder-busy', T0, holdOffMs(10_000)))
+        .toEqual({ keepsTurn: true, holdOffMs: 99_750 });
+    }
+    const last = turn('d')!;
+    expect(last.maxBusyRetries).toBe(3);
+    // Its four requests, once for each of the three others.
+    expect(last.holdOffMs(17_000 + 4 * 10_000)).toBe(3 * 57_000);
+    expect(policy.busyTurn(CG, 'd', ['d', 'a'], new Set(['d', 'a']), T0 + 1)!.holdOffMs(57_000)).toBe(5 * 14_250);
+    expect(last.holdOffMs(1)).toBe(LIMITS.holdOffMs);
+  });
+
   it('forgets service older than one streak window', () => {
     const policy = new VmRecoveryStreamSetbackPolicy();
     policy.recordServed(CG, CORE, T0);
