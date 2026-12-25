@@ -180,7 +180,9 @@ describe('pulling a private graph from the peer that approved the join', () => {
   it.each([
     {
       name: 'goes on with the other graphs of a peer that refuses some, and does not pause it',
-      failure: () => Object.assign(new Error('Sync denied'), { syncDenied: true }),
+      failure: (graphId: string) => Object.assign(
+        new Error(`Sync denied by ${OWNER_PEER} for "${graphId}" (meta)`), { syncDenied: true },
+      ),
       asksTheReadableGraph: true,
       pauses: undefined,
     },
@@ -191,8 +193,9 @@ describe('pulling a private graph from the peer that approved the join', () => {
       pauses: 1,
     },
   ])('$name', async ({ failure, asksTheReadableGraph, pauses }) => {
-    // Three rounds in a row that never reached the peer end the batch.
-    const failing = ['left-1', 'left-2', 'left-3'].map((name) => `${OWNER}/${name}`);
+    // Three rounds in a row that never reached the peer end the batch. The names
+    // contain words that a broken connection's message has too.
+    const failing = ['closed-beta', 'presets', 'aborted-trial'].map((name) => `${OWNER}/${name}`);
     const readable = `${OWNER}/still-member`;
     const graphIds = [...failing, readable];
     const h = await createMember();
@@ -217,7 +220,7 @@ describe('pulling a private graph from the peer that approved the join', () => {
     h.internals.createSwmTargetExecutorSessionV1 = () => ({
       recoverPrivateTarget: async ({ contextGraphId }: { contextGraphId: string }) => {
         asked.push(contextGraphId);
-        if (contextGraphId !== readable) throw failure();
+        if (contextGraphId !== readable) throw failure(contextGraphId);
         return { completed: true, insertedDataQuads: 1, insertedMetaQuads: 1, droppedDataTriples: 0 };
       },
     });

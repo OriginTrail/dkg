@@ -350,7 +350,9 @@ describe('requester per-CG priority admission', () => {
     },
     {
       name: 'counts each refused Context Graph as denied, with no reason to pause the peer',
-      failure: () => Object.assign(new Error('Sync denied'), { syncDenied: true }),
+      failure: (graphId: string) => Object.assign(
+        new Error(`Sync denied by peer for "${graphId}" (meta)`), { syncDenied: true },
+      ),
       counters: { failedPeers: 0, failedPhases: 0, deniedPhases: 2, backoffWorthyFailures: 0 },
     },
     {
@@ -359,7 +361,8 @@ describe('requester per-CG priority admission', () => {
       counters: { failedPeers: 0, failedPhases: 2, deniedPhases: 0, backoffWorthyFailures: 0 },
     },
   ])('$name', async ({ failure, counters }) => {
-    const contextGraphIds = ['private-a', 'private-b'];
+    // Words that a broken connection's message has too.
+    const contextGraphIds = ['closed-beta', 'presets'];
     let createTargetExecutorSession:
       | ReturnType<typeof createSwmTargetExecutorSessionFactoryForTest>
       | undefined;
@@ -367,7 +370,7 @@ describe('requester per-CG priority admission', () => {
       config: { syncContextGraphPriorities: {} },
       store: {},
       listSubGraphs: async () => [],
-      fetchSyncPages: async () => { throw failure(); },
+      fetchSyncPages: async (_ctx: unknown, _peerId: string, graphId: string) => { throw failure(graphId); },
       createContextGraphSyncDeadline: () => Date.now() + 1_000,
       runContextGraphSyncWithBackpressure: async (
         _ctx: unknown,
