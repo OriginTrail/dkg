@@ -12,21 +12,23 @@
 # This script exhaustively exercises a public CG across all four
 # Phase A surfaces, using only the daemon HTTP API:
 #
-#   1. PUBLIC PUBLISH SWEEP — edge curator publishes a public CG
-#      with multiple KAs (root entities). Confirms publish path
-#      didn't degrade. Cross-checks merkleRoot via /api/kc/:id.
-#
-#   2. ANONYMOUS CATCHUP SWEEP — a non-member outsider node calls
+#   1. ANONYMOUS CATCHUP SWEEP — the edge curator writes 10 triples
+#      to a public CG that no other node follows. A non-member
+#      outsider node, with none of the triples in its store, then
+#      subscribes to the CG without its shared memory, and calls
 #      /api/shared-memory/catchup against the curator with NO
-#      authentication / membership. Public CGs MUST serve anyone;
-#      curated CGs reject the same call. The outsider first knows
-#      the CG locally (otherwise the route skips it without asking
-#      any peer), and its authority index must reach the CG's
-#      creation block before it admits the CG for shared memory, so
-#      the call is repeated while the route still skips the CG. We
-#      assert the curator's leg completed and the curator's auth
-#      gate did not log a denial. inserted may be 0: the publisher
-#      drains a KA's SWM after VM promotion.
+#      membership. Public CGs MUST serve anyone. We assert that the
+#      curator's leg completed, that the outsider then reads all 10
+#      triples in its own shared memory, and that the curator's log
+#      has no denial. This comes before the publish, which empties
+#      the shared memory. The outsider's authority index must reach
+#      the CG's creation block before it admits the CG for shared
+#      memory, so the call is repeated while the route still skips
+#      the CG.
+#
+#   2. PUBLIC PUBLISH SWEEP — the curator publishes those triples as
+#      multiple KAs (root entities). Confirms publish path didn't
+#      degrade. Cross-checks merkleRoot via /api/kc/:id.
 #
 #   3. VERIFY-BATCH SWEEP — explicit-quads verify-batch must
 #      succeed against the published merkleRoot. Tampered quads
@@ -46,6 +48,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=devnet-publish-helpers.sh
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
+# shellcheck source=devnet-privacy-helpers.sh
+source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 HARDHAT_PORT="${HARDHAT_PORT:-8545}"
 API_PORT_BASE=9201
@@ -107,7 +111,7 @@ log "Outsider: $OUTSIDER_AGENT (node $OUTSIDER_NODE)"
 log "CG:       $CG_ID"
 
 # ===========================================================================
-act "1. PUBLIC PUBLISH SWEEP"
+act "1. ANONYMOUS CATCHUP SWEEP (outsider, no membership)"
 # ===========================================================================
 
 CREATE=$(api_call "$CURATOR_NODE" POST /api/context-graph/create "$(cat <<EOF
@@ -146,81 +150,19 @@ WRITTEN=$(parse_json "$WRITE_RESP" '.triplesWritten')
 [ "$WRITTEN" = "10" ] || fail "expected 10 triples written, got '$WRITTEN'"
 log "✓ 10 triples written to SWM"
 
-sleep 2
-
-PUB_RESP=$(devnet_publish_swm_all_roots "$CURATOR_NODE" "$CG_ID" false)
-devnet_publish_load_state
-log "publish response: $PUB_RESP"
-
-STATUS=$(parse_json "$PUB_RESP" '.status')
-TX=$(parse_json    "$PUB_RESP" '.txHash')
-KC=$(parse_json    "$PUB_RESP" '.kaId')
-[ "$STATUS" = "confirmed" ] || fail "expected status=confirmed, got '$STATUS'"
-[[ "$TX" =~ ^0x[0-9a-fA-F]{64}$ ]] || fail "invalid txHash '$TX'"
-log "✓ public CG publish: kaId=$KC tx=$TX"
-
-PUBLISH_COUNT=$(devnet_publish_root_count)
-[ "$PUBLISH_COUNT" = "5" ] || fail "expected 5 root publishes, got $PUBLISH_COUNT"
-devnet_kcs_readback_all_published 1 || fail "KCS read-back failed"
-
-KC=$(devnet_publish_ka_id_at 0)
-MERKLE_ROOT=$(devnet_kc_merkle_root "$CURATOR_NODE" "$KC")
-[[ "$MERKLE_ROOT" =~ ^0x[0-9a-fA-F]{64}$ ]] || fail "invalid merkleRoot from /api/kc/$KC"
-log "✓ chain merkleRoot (first root): $MERKLE_ROOT"
-
-# Public publishes MUST NOT carry the curated chain-key AEAD wrap
-EDGE_LOG=$(node_log "$CURATOR_NODE")
-RECENT=$(tail -n 500 "$EDGE_LOG")
-if grep -qE "LU-5: curated CG ${CG_ID//\//\\/} .* wrapping inline ACK payload" <<<"$RECENT"; then
-  fail "regression: public CG triggered LU-5 chain-key AEAD wrap"
-fi
-log "✓ public CG did NOT trigger curated chain-key AEAD wrap"
-
-# Public publishes MUST NOT carry the [ciphertext] byteSize marker
-if grep -qE "Submitting V10 on-chain publish tx \([0-9]+ KAs, byteSize=[0-9]+ \[ciphertext\],.*kc.*$KC\b" <<<"$RECENT" 2>/dev/null; then
-  # Heuristic — exact KC mention is unlikely in the publisher line, so use a softer check:
-  true
-fi
-log "✓ public CG publish path looks clean (no ciphertext marker on its tx submit)"
-
-# ===========================================================================
-act "2. ANONYMOUS CATCHUP SWEEP (outsider, no membership)"
-# ===========================================================================
-
-# The outsider is a CORE NODE so it has the libp2p peer and can talk
-# to the curator without any pre-existing membership. For public CGs
-# the curator's responder MUST serve without auth.
-# The Core discovers registered public graphs from chain authority without
-# joining their member roster. Wait for the outsider's own chain-backed view;
-# a foreign wallet-scoped create would neither install nor prove that view.
-OUTSIDER_ACTIVE=false
-for _ in $(seq 1 60); do
-  OUTSIDER_ACTIVE=$(api_call "$OUTSIDER_NODE" GET /api/context-graph/list | \
-    CG_ID="$CG_ID" ON_CHAIN_ID="$ON_CHAIN_ID" node -e '
-      let body = "";
-      process.stdin.on("data", chunk => body += chunk);
-      process.stdin.on("end", () => {
-        try {
-          const graph = JSON.parse(body).contextGraphs?.find(row => row.id === process.env.CG_ID);
-          // The list projection leaves active=null until full enumeration;
-          // the catch-up request below makes the live access decision.
-          console.log(graph?.onChain
-            && graph.onChain.active !== false
-            && graph.onChain.id === process.env.ON_CHAIN_ID
-            && graph.accessPolicy === "public" ? "true" : "false");
-        } catch { console.log("false"); }
-      });
-    ')
-  [ "$OUTSIDER_ACTIVE" = true ] && break
-  sleep 3
-done
-[ "$OUTSIDER_ACTIVE" = true ] || fail "outsider has no active chain-backed public view of $CG_ID"
-log "✓ outsider sees the curator's active public on-chain graph without membership"
-OUTSIDER_LOG_BASE=$(wc -l < "$(node_log "$OUTSIDER_NODE")" 2>/dev/null | tr -d ' ' || echo 0)
-CURATOR_LOG_BASE=$(wc -l < "$(node_log "$CURATOR_NODE")" 2>/dev/null | tr -d ' ' || echo 0)
+# A Core learns of a registered public graph by itself only once something is
+# published in it. Its store has nothing of this one yet: the triples can only
+# come from the curator, by what the outsider asks for from here on.
+DOC_A="<urn:lu10:${STAMP}/doc-a> ?p ?o"
+rfc38_store_rows "$OUTSIDER_NODE" "$DOC_A"
+[ "$RFC38_STORE_ROWS" = 0 ] || fail "the outsider's store has $RFC38_STORE_ROWS triples of doc-a before it followed the CG, so the catch-up would prove nothing"
+rfc38_subscribe "$OUTSIDER_NODE" "$CG_ID" false
+log "✓ outsider had none of the triples, and now follows the public CG without membership"
+OUTSIDER_LOG_BASE=$(rfc38_log_mark "$OUTSIDER_NODE")
+CURATOR_LOG_BASE=$(rfc38_log_mark "$CURATOR_NODE")
 
 # Classifies a catch-up response and prints "<kind>|<diagnostic>". The kind is
-# completed (the curator's leg ran and succeeded), skipped (the route asked no
+# completed (the curator's leg ran and brought triples), skipped (the route asked no
 # peer) or failed. The retry loop below decides on the kind alone, so the
 # diagnostic wording can change without changing the retry policy.
 catchup_outcome() {
@@ -235,17 +177,17 @@ catchup_outcome() {
     if (!leg) done("failed", "no result for the curator peer");
     const legError = leg.swmError ?? (Array.isArray(leg.errors) ? leg.errors.join("; ") : undefined);
     if (legError) done("failed", "curator leg failed: " + legError);
+    if (!(Number(j.totalInsertedTriples) > 0)) done("failed", "the curator leg brought no triples");
     done("completed", "");
   '
 }
 
 log "Outsider calls catchup against curator (anonymous, public CG)..."
-# The list above shows the CG as soon as the outsider's chain poller sees
-# its creation event, but the outsider admits the CG for shared memory only
-# once its finalized authority index has passed the creation block. On a busy
-# devnet the node's RPC limiter can hold that index a minute or more behind
-# the head, and until then the route skips the CG without asking any peer
-# (peersAttempted=0). Keep asking while the CG is skipped, up to a bound.
+# The outsider admits the CG for shared memory only once its finalized
+# authority index has passed the creation block. On a busy devnet the node's
+# RPC limiter can hold that index a minute or more behind the head, and until
+# then the route skips the CG without asking any peer (peersAttempted=0). Keep
+# asking while the CG is skipped, up to a bound.
 # A leg that ran and failed (responder busy) still gets three tries.
 CATCH_SKIP_DEADLINE=$((SECONDS + 180))
 CATCH_LEG_FAILURES=0
@@ -277,17 +219,59 @@ fi
 
 CATCH_TOTAL=$(parse_json "$CATCHUP" '.totalInsertedTriples')
 log "outsider catchup: curator leg completed after $attempt attempt(s), inserted=$CATCH_TOTAL"
+# The count includes the metadata of each asset, which is written again even when
+# the outsider has the triples already, so a leg that was served is never at 0.
+rfc38_wait_quads "$OUTSIDER_NODE" "$CG_ID" "$QUADS_PAYLOAD" outsider
+rfc38_store_rows "$OUTSIDER_NODE" "$DOC_A"
+[ "$RFC38_STORE_ROWS" -ge 1 ] || fail "control: the outsider reads doc-a but its store shows none of it, so the 0 before the catch-up proved nothing"
 
 # Critical: curator MUST NOT have logged a denial line for this CG.
-sleep 1
 CURATOR_NEW=$(tail -n "+$((CURATOR_LOG_BASE + 1))" "$(node_log "$CURATOR_NODE")")
-if grep -qE "Denied sync request for \"$CG_ID\"" <<<"$CURATOR_NEW"; then
+if grep -qE "Denied (member-recovery )?sync request for \"$CG_ID\"" <<<"$CURATOR_NEW"; then
   fail "regression: curator denied a public-CG anonymous catchup"
 fi
-if grep -qE "Private sync auth for \"$CG_ID\".*allowed=false" <<<"$CURATOR_NEW"; then
+if grep -qE "sync auth for \"$CG_ID\".*allowed=false" <<<"$CURATOR_NEW"; then
   fail "regression: curator's private-sync auth fired allowed=false for public CG"
 fi
 log "✓ curator did not deny — public CGs are served without auth"
+
+# ===========================================================================
+act "2. PUBLIC PUBLISH SWEEP"
+# ===========================================================================
+
+PUB_RESP=$(devnet_publish_swm_all_roots "$CURATOR_NODE" "$CG_ID" false)
+devnet_publish_load_state
+log "publish response: $PUB_RESP"
+
+STATUS=$(parse_json "$PUB_RESP" '.status')
+TX=$(parse_json    "$PUB_RESP" '.txHash')
+KC=$(parse_json    "$PUB_RESP" '.kaId')
+[ "$STATUS" = "confirmed" ] || fail "expected status=confirmed, got '$STATUS'"
+[[ "$TX" =~ ^0x[0-9a-fA-F]{64}$ ]] || fail "invalid txHash '$TX'"
+log "✓ public CG publish: kaId=$KC tx=$TX"
+
+PUBLISH_COUNT=$(devnet_publish_root_count)
+[ "$PUBLISH_COUNT" = "5" ] || fail "expected 5 root publishes, got $PUBLISH_COUNT"
+devnet_kcs_readback_all_published 1 || fail "KCS read-back failed"
+
+KC=$(devnet_publish_ka_id_at 0)
+MERKLE_ROOT=$(devnet_kc_merkle_root "$CURATOR_NODE" "$KC")
+[[ "$MERKLE_ROOT" =~ ^0x[0-9a-fA-F]{64}$ ]] || fail "invalid merkleRoot from /api/kc/$KC"
+log "✓ chain merkleRoot (first root): $MERKLE_ROOT"
+
+# Public publishes MUST NOT carry the curated chain-key AEAD wrap
+RECENT=$(tail -n "+$((CURATOR_LOG_BASE + 1))" "$(node_log "$CURATOR_NODE")")
+if grep -qE "LU-5: curated CG ${CG_ID//\//\\/} .* wrapping inline ACK payload" <<<"$RECENT"; then
+  fail "regression: public CG triggered LU-5 chain-key AEAD wrap"
+fi
+log "✓ public CG did NOT trigger curated chain-key AEAD wrap"
+
+# Nor may they be submitted as a curated catalog, which only curated CGs have.
+SUBMITS=$(grep -F 'Submitting V10 on-chain publish tx (' <<<"$RECENT") || fail "the curator's log has no on-chain publish since the write"
+if grep -qF '[catalog]' <<<"$SUBMITS"; then
+  fail "regression: public CG was published as a curated catalog"
+fi
+log "✓ public CG was submitted with its public content, not as a curated catalog"
 
 # ===========================================================================
 act "3. VERIFY-BATCH SWEEP (explicit quads, public CG)"
@@ -391,7 +375,7 @@ log "  LU-10 public-CG regression sweep: PASS"
 log "================================================================"
 log "  Public CG:      $CG_ID  (onChainId=$ON_CHAIN_ID)"
 log "  Publish:        kaId=$KC tx=$TX merkleRoot=$MERKLE_ROOT"
-log "  Anon catchup:   curator served, inserted=$CATCH_TOTAL"
+log "  Anon catchup:   curator served, inserted=$CATCH_TOTAL, outsider reads 10 of 10 triples"
 log "  Verify-batch:   ok=true on correct quads, root-mismatch on tampered"
 log "  Attestation:    mint+verify both ok / wrong-leaf rejected"
 log "================================================================"
