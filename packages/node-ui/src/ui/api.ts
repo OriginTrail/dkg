@@ -406,7 +406,7 @@ export async function createContextGraph(
   name: string,
   description?: string,
   opts?: { allowedAgents?: string[]; accessPolicy?: number; publishPolicy?: number; register?: boolean },
-): Promise<{ created: string; uri: string; registered?: boolean; onChainId?: string; registerError?: string }> {
+): Promise<{ created: string; uri: string; registered?: boolean; onChainId?: string; registerError?: string; registerErrorCode?: string }> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 30_000);
   try {
@@ -435,7 +435,7 @@ export async function createContextGraph(
       const errBody = await res.json().catch(() => ({}));
       throw new Error((errBody as { error?: string })?.error ?? `HTTP ${res.status}`);
     }
-    const result = await res.json() as { created: string; uri: string; registered?: boolean; onChainId?: string; registerError?: string };
+    const result = await res.json() as { created: string; uri: string; registered?: boolean; onChainId?: string; registerError?: string; registerErrorCode?: string };
     invalidateQueryCache(id);
     return result;
   } catch (err: any) {

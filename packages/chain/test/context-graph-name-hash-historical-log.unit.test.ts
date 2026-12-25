@@ -1,10 +1,13 @@
+import { ethers } from 'ethers';
 import { describe, expect, it, vi } from 'vitest';
 import {
   CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS,
 } from '../src/evm-context-graph-name-hash-fence.js';
 import { CG_REGISTRY_MAX_SCAN_PAGES } from '../src/evm-adapter-base.js';
+import { withRpcRequestContext } from '../src/rpc-request-transport.js';
 import {
   callsForMethod,
+  deferred,
   fixture,
   historicalFixture,
   NAME_HASH,
@@ -33,7 +36,7 @@ describe('historical Context Graph name-hash reverse resolution', () => {
     await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).resolves.toBe(77n);
     expect(callsForMethod(readContractWithOptions, 'getLatestContextGraphId')).toHaveLength(1);
     expect(callsForMethod(readContractWithOptions, 'getNameHash')).toHaveLength(0);
-    expect(historical).toHaveBeenCalledWith([NAME_HASH], NAME_HASH, undefined);
+    expect(historical).toHaveBeenCalledWith([NAME_HASH], NAME_HASH, undefined, expect.objectContaining({ requests: 65 }));
   });
 
   it('falls back to exact-topic deploy-anchored pages and verifies the live slot', async () => {
@@ -211,9 +214,9 @@ describe('historical Context Graph name-hash reverse resolution', () => {
   it('keeps the historical fallback fail-closed on duplicate numeric slots', async () => {
     const { adapter, getNameHash } = historicalFixture([[42n, 43n]]);
 
-    await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(
-      /ambiguous.*2 numeric ids/i,
-    );
+    await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toMatchObject({
+      code: 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS', message: expect.stringMatching(/ambiguous.*2 numeric ids/i),
+    });
     expect(getNameHash).not.toHaveBeenCalled();
   });
 
@@ -228,7 +231,10 @@ describe('historical Context Graph name-hash reverse resolution', () => {
       }],
     });
 
-    await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(
+    // In the foreground 65 names are read one by one instead.
+    await expect(withRpcRequestContext({ requestClass: 'background' }, () => (
+      adapter.resolveContextGraphIdByNameHash(NAME_HASH)
+    ))).rejects.toThrow(
       new RegExp(`budget ${CG_REGISTRY_MAX_SCAN_PAGES} pages`),
     );
     expect(queryEventLogsPage).not.toHaveBeenCalled();
@@ -307,9 +313,10 @@ describe('historical Context Graph name-hash reverse resolution', () => {
       };
     });
 
-    await expect(fixture.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(
-      /canonical chain anchor changed during historical scan/i,
-    );
+    await expect(fixture.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toMatchObject({
+      code: 'CONTEXT_GRAPH_NAME_HASH_OVERTAKEN',
+      message: expect.stringMatching(/canonical chain anchor changed during historical scan/i),
+    });
     expect(fixture.getNameHash).not.toHaveBeenCalled();
   });
 
@@ -323,11 +330,12 @@ describe('historical Context Graph name-hash reverse resolution', () => {
       };
     });
 
-    await expect(scenario.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(
-      `registry high-water changed from ${
+    await expect(scenario.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toMatchObject({
+      code: 'CONTEXT_GRAPH_NAME_HASH_OVERTAKEN',
+      message: expect.stringContaining(`registry high-water changed from ${
         CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS + 1n
-      } to ${CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS + 2n} during historical scan`,
-    );
+      } to ${CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS + 2n} during historical scan`),
+    });
     expect(scenario.getNameHash).toHaveBeenCalledWith(42n);
   });
 
@@ -350,4 +358,124 @@ describe('historical Context Graph name-hash reverse resolution', () => {
   });
 
 
+});
+
+describe('a registry above the fast cap without Multicall3', () => {
+  const name = (id: bigint) => ethers.zeroPadValue(ethers.toBeHex(id), 32);
+  const lookUp = (adapter: any, ids: readonly bigint[], signal?: AbortSignal) =>
+    adapter.resolveContextGraphIdsByNameHashes(ids.map(name), { signal });
+
+  /** `graphs` graphs with a name each, on a chain whose creation logs take `pages` pages. */
+  function longRegistry(graphs: bigint, pages: number) {
+    const scenario = historicalFixture(Array.from({ length: pages }, () => []));
+    let latestId = graphs;
+    const provider = scenario.adapter.providers[0];
+    let atAnchor = graphs;
+    const slotReads: bigint[] = [];
+    scenario.adapter.rebindContract = vi.fn(() => ({
+      getLatestContextGraphId: async (options?: { blockTag?: number }) => options === undefined ? latestId : atAnchor,
+      getNameHash: async (id: bigint) => {
+        slotReads.push(id);
+        return name(id);
+      },
+    }));
+    return {
+      ...scenario,
+      provider,
+      slotReads,
+      /** One more graph, in a block after the anchor of a lookup that is running. */
+      register: () => { latestId += 1n; },
+      mine: () => { atAnchor = latestId; },
+    };
+  }
+
+  it('reads the names one by one where that takes fewer requests than the log pages', async () => {
+    const { adapter, queryEventLogsPage, slotReads, register, mine } = longRegistry(100n, 101);
+
+    await expect(lookUp(adapter, [100n, 101n])).resolves.toEqual(new Map([[name(100n), 100n], [name(101n), null]]));
+    expect(new Set(slotReads).size).toBe(100);
+
+    // The next lookup reads the new graph only, and checks what it found.
+    register();
+    mine();
+    slotReads.length = 0;
+    await expect(lookUp(adapter, [101n])).resolves.toEqual(new Map([[name(101n), 101n]]));
+    expect(slotReads).toEqual([101n, 101n]);
+    expect(queryEventLogsPage).not.toHaveBeenCalled();
+  });
+
+  it('reads the names one by one also where the log scan is over its page budget', async () => {
+    const { adapter, queryEventLogsPage } = longRegistry(100n, CG_REGISTRY_MAX_SCAN_PAGES + 1);
+
+    await expect(withRpcRequestContext({ requestClass: 'background' }, () => lookUp(adapter, [100n])))
+      .rejects.toThrow(`budget ${CG_REGISTRY_MAX_SCAN_PAGES} pages`);
+    await expect(lookUp(adapter, [100n, 101n])).resolves.toEqual(new Map([[name(100n), 100n], [name(101n), null]]));
+    expect(queryEventLogsPage).not.toHaveBeenCalled();
+  });
+
+  it('counts a request for every endpoint, and scans the logs where they are shorter', async () => {
+    const { adapter, provider, queryEventLogsPage, slotReads } = longRegistry(100n, 101);
+    adapter.providers = [provider, { ...provider }];
+    adapter.rpcUrls = ['http://rpc-a.invalid', 'http://rpc-b.invalid'];
+
+    await expect(lookUp(adapter, [101n])).resolves.toEqual(new Map([[name(101n), null]]));
+    expect(queryEventLogsPage).toHaveBeenCalledTimes(101);
+    expect(slotReads).toEqual([]);
+  });
+
+  it('keeps the log scan in the background, also while another lookup reads the names', async () => {
+    const { adapter, queryEventLogsPage, slotReads } = longRegistry(100n, 101);
+    const held = deferred<void>();
+    const connect = adapter.rebindContract();
+    adapter.rebindContract = vi.fn(() => ({
+      ...connect,
+      getNameHash: async (id: bigint) => { await held.promise; return connect.getNameHash(id); },
+    }));
+    const foreground = lookUp(adapter, [100n]);
+
+    await expect(withRpcRequestContext({ requestClass: 'background' }, () => lookUp(adapter, [101n])))
+      .resolves.toEqual(new Map([[name(101n), null]]));
+    expect(queryEventLogsPage).toHaveBeenCalledTimes(101);
+    expect(slotReads).toEqual([]);
+
+    held.resolve();
+    await expect(foreground).resolves.toEqual(new Map([[name(100n), 100n]]));
+  });
+
+  it('keeps the names only when the registry had all graphs at the anchor block', async () => {
+    const { adapter, slotReads } = longRegistry(100n, 101);
+    const connect = adapter.rebindContract();
+    adapter.rebindContract = vi.fn(() => ({
+      ...connect,
+      getLatestContextGraphId: async (options?: { blockTag?: number }) => options === undefined ? 100n : 99n,
+    }));
+
+    await expect(lookUp(adapter, [101n])).resolves.toEqual(new Map([[name(101n), null]]));
+    await expect(lookUp(adapter, [101n])).resolves.toEqual(new Map([[name(101n), null]]));
+    expect(slotReads).toHaveLength(200);
+  });
+
+  it('checks the registry once more after a single name was verified', async () => {
+    const { adapter, slotReads, register } = longRegistry(100n, 101);
+    const connect = adapter.rebindContract();
+    adapter.rebindContract = vi.fn(() => ({
+      ...connect,
+      getNameHash: async (id: bigint) => { if (slotReads.length === 100) register(); return connect.getNameHash(id); },
+    }));
+
+    await expect(adapter.resolveContextGraphIdByNameHash(name(100n))).rejects.toThrow('registry advanced from 100 to 101');
+    expect(slotReads).toHaveLength(101);
+  });
+
+  it('answers nothing when a graph is registered while it reads the names', async () => {
+    const { adapter, slotReads, register } = longRegistry(100n, 101);
+    const connect = adapter.rebindContract();
+    adapter.rebindContract = vi.fn(() => ({
+      ...connect,
+      getNameHash: async (id: bigint) => { if (id === 50n) register(); return connect.getNameHash(id); },
+    }));
+
+    await expect(lookUp(adapter, [101n])).rejects.toThrow('registry advanced from 100 to 101');
+    expect(slotReads).toHaveLength(100);
+  });
 });

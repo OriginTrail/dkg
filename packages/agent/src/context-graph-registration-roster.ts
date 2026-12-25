@@ -54,3 +54,30 @@ export async function addRegistrationParticipantAgent(
   roster.markDirty(contextGraphId);
   return roster.participantAgents(contextGraphId);
 }
+
+/**
+ * A roster that keeps additions to itself until `store`, so that a registration
+ * that is refused after one adds nothing. It lists them like stored ones: an
+ * agent that was revoked is not listed.
+ */
+export function heldBackRegistrationRoster(
+  roster: RegistrationRoster,
+  revokedAgents: (contextGraphId: string) => Promise<readonly string[]>,
+): RegistrationRoster & { readonly store: (contextGraphId: string) => Promise<void> } {
+  const held: Quad[] = [];
+  return {
+    insert: async (quads) => { held.push(...quads); },
+    markDirty: () => {},
+    participantAgents: async (contextGraphId) => {
+      const listed = await roster.participantAgents(contextGraphId);
+      if (held.length === 0) return listed;
+      const known = new Set([...listed, ...await revokedAgents(contextGraphId)].map((agent) => agent.toLowerCase()));
+      return [...listed, ...held.map(({ object }) => object.slice(1, -1)).filter((agent) => !known.has(agent.toLowerCase()))];
+    },
+    store: async (contextGraphId) => {
+      if (held.length === 0) return;
+      await roster.insert(held);
+      roster.markDirty(contextGraphId);
+    },
+  };
+}
