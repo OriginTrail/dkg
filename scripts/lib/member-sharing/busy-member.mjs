@@ -12,9 +12,12 @@ import { SettledSubscribeRefusal } from './graphs.mjs';
 import { heldAt, watched } from './observation.mjs';
 import { traceAdmissions } from '../qa/admission-trace.mjs';
 import {
-  admissionsBySlot, attemptVerdict, besideTransfer, busySlotCovered, generalSlotIdleFor, heldTransfer, nextLargeSize, transferChain, transferSettled,
+  admissionsBySlot, attemptVerdict, besideTransfer, busySlotCovered, generalSlotIdleFor, heldTransfer, nextLargeSize, ownerLargeSize, transferChain, transferSettled,
 } from '../qa/busy-slot.mjs';
 import { describe } from '../qa/member-sharing.mjs';
+
+const seconds = ms => Math.round(ms / 1000);
+const sizeText = size => `${size.assets} assets of ${size.triples} triples`;
 
 /**
  * The large graph, written by `author` (the feeder, or the owner): `assets`
@@ -35,13 +38,50 @@ export async function fillBigGraph(io, author, graph, { assets, triples, stamp }
   }
 }
 
+/**
+ * The large graph of case 6's attempt `attempt`, kept away from the Cores and
+ * filled with `size` ({ assets, triples per asset }). The first is the
+ * owner's. A later one is written by a feeder that holds nothing yet, started
+ * for it (member 2 dials it through node 2), or put in place of the one that
+ * wrote the attempt before (once `audit` saw it out of the public graph): the
+ * owner, whose writes case 6 waits for, holds no more than before, and no node
+ * holds the large graphs of several attempts. Without a feeder the owner
+ * writes it, no larger than it can take (ownerLargeSize).
+ *
+ * A freshly started feeder has died within seconds, with nothing in its log,
+ * and that says nothing about the writes. So a feeder that fails while it
+ * writes the graph is given up and the owner writes the graph instead. It
+ * needs no audit: no write is made while a large graph is written, so it has
+ * carried none. Throws when the owner fails too. `ctx` is { edges, graphs, io,
+ * say, stamp, audit (when) }. Returns the graph, with the `size` it carries.
+ */
+export async function writeLargeGraph(ctx, attempt, size) {
+  const { edges, say, audit } = ctx;
+  const author = await edges.prepareLargeGraphAuthor(attempt, () => audit(`before attempt ${attempt} of case 6`));
+  if (author === edges.owner) return createLargeGraph(ctx, author, attempt, attempt > 1 ? ownerLargeSize(size) : size);
+  say(`feeder ${author.label} up, holding nothing yet, and dialed by member2`);
+  try {
+    return await createLargeGraph(ctx, author, attempt, size);
+  } catch (error) {
+    await edges.giveUpFeeder(error);
+    return createLargeGraph(ctx, edges.owner, attempt, ownerLargeSize(size));
+  }
+}
+
+/** The graph of writeLargeGraph, on `author`, carrying `size`. */
+async function createLargeGraph({ graphs, io, say, stamp }, author, attempt, size) {
+  const graph = await graphs.createGraph(attempt === 1 ? 'large' : `large${attempt}`, { accessPolicy: 0, publishPolicy: 1, register: false }, { by: author });
+  await graphs.keepCoresOut(graph);
+  const started = Date.now();
+  await fillBigGraph(io, author, graph, { ...size, stamp });
+  say(`large graph ${graph.key} written: ${sizeText(size)} in ${seconds(Date.now() - started)} s`);
+  return { ...graph, size };
+}
+
 /** The admissions member 2's trace holds now (null when it wrote none). */
 function readTrace(file) {
   try { return traceAdmissions(readFileSync(file, 'utf8')); } catch { return null; }
 }
-
-const seconds = ms => Math.round(ms / 1000);
-const sizeText = size => `${size.assets} assets of ${size.triples} triples`;
 
 /**
  * Case 6. The node's own evidence must show the transfer in the slot: its
@@ -62,10 +102,12 @@ const sizeText = size => `${size.assets} assets of ${size.triples} triples`;
  * it up before the writes could start, another attempt follows, up to
  * `attempts` in all: member 2 subscribes to a new large graph (`largeGraph`),
  * sized from the rate its trace measured for the last transfer to hold the
- * slot past the window the last writes needed, within what one node holds
- * well (nextLargeSize), and the three writes are made again. Only the last
- * attempt is judged as the case: its writes as usual, and a write of it
- * received after the slot was free, or a transfer never admitted to the
+ * slot for as long as a write can take to arrive, its bound, or the window the
+ * last writes needed if that was longer, within what one node holds well
+ * (nextLargeSize), and the three writes are made again. A subscribe the node
+ * refused ends only its attempt, and another follows in the same way.
+ * Only the last attempt is judged as the case: its writes as usual, and a write
+ * of it received after the slot was free, or a transfer never admitted to the
  * general slot, as not exercised. A write never received fails the case at
  * once, whatever the slot did; so does a node that writes no trace or runs
  * another sync policy, and a trace that shows another admission in the one
@@ -77,16 +119,22 @@ const sizeText = size => `${size.assets} assets of ${size.triples} triples`;
  * admitMs (how long the transfer has to take the general slot, 60 s), idleMs
  * (how long the general slot must have been free before the subscribe, 1.5 s),
  * sizing (options of nextLargeSize) }; `pub` is a graph and `big` a large
- * graph, with its `size` ({ assets, triples per asset }).
+ * graph, with its `size` ({ assets, triples per asset }). Returns a function
+ * that says, once the transfer of the attempt judged is over, how long it held
+ * the slot in all: the margin that attempt had. Returns undefined instead when
+ * no writes were judged.
  */
 export async function busyMember(ctx, pub, big) {
-  const { report, attempts = 1, largeGraph, graphs, edges } = ctx;
+  const { report, attempts = 1, largeGraph, graphs, edges, boundMs } = ctx;
   for (let attempt = 1; ; attempt += 1) {
     const outcome = await busyAttempt(ctx, pub, big, { attempt, attempts });
-    if (!outcome.again) return undefined;
-    // A lost subscribe is no evidence about graph size. Grow only following an observed transfer attempt.
+    if (!outcome.again) return outcome.heldInAll;
+    // The next transfer must hold the slot for as long as a write can take to arrive, not only as long as the last
+    // writes took. With no window measured (the transfer was over before the writes), the next graph is at least
+    // twice as large. A subscribe the node refused says nothing about the size, so the next graph is as large.
+    const { heldMs = null, neededMs = null } = outcome.measured ?? {};
     const size = outcome.subscription === 'unconfirmed' ? big.size : nextLargeSize(
-      big.size, outcome.measured, { ...(outcome.measured.neededMs === null ? { minGrowth: 2 } : {}), ...ctx.sizing },
+      big.size, { heldMs, neededMs: Math.max(neededMs ?? 0, boundMs) }, { ...(neededMs === null ? { minGrowth: 2 } : {}), ...ctx.sizing },
     );
     const sizing = size.expectedHoldMs == null ? 'no rate was measured' : `sized to hold the slot about ${seconds(size.expectedHoldMs)} s at the rate measured`;
     report.note(`case 6, attempt ${attempt} of ${attempts}: ${outcome.why}; attempt ${attempt + 1} transfers a large graph of ${sizeText(size)}, ${sizing}`);
@@ -117,9 +165,10 @@ async function retireAttemptSubscription(graphs, member, graph, subscription, re
 
 /**
  * One attempt of case 6 (see busyMember). Reports the attempt and returns
- * { again: false } when it is judged as the case. A retry has an explicit
- * subscription state; only a confirmed subscription carries transfer measurements.
- * `judge` reports it as the case after all (when the next one cannot start).
+ * { again: false, heldInAll (see busyMember) } when it is judged as the case.
+ * A retry has an explicit subscription state; only a confirmed subscription
+ * carries transfer measurements. `judge` reports it as the case after all
+ * (when the next one cannot start).
  */
 async function busyAttempt(ctx, pub, big, { attempt, attempts }) {
   const { devnet, edges, io, report, precondition, boundMs, sub, admitMs = 60_000, idleMs = 1_500 } = ctx;
@@ -220,7 +269,14 @@ async function busyAttempt(ctx, pub, big, { attempt, attempts }) {
   if (verdict.exercised || verdict.missing.length > 0 || contradicted || last) {
     judge();
     report.note(noteText);
-    return { again: false };
+    const heldInAll = () => {
+      const whole = transferChain(admitted.transfer, readTrace(member2.trace), { isTransfer });
+      const end = whole.at(-1);
+      if (!end) return `case 6${of}: the trace no longer shows member2's transfer of the large graph`;
+      const past = Math.max(0, seconds(end.heldUntil - until));
+      return `case 6${of}: member2's transfer of the large graph held its general sync slot ${seconds(end.heldUntil - whole[0].startedAt)} s in all${end.releasedAt === null ? ' so far' : ''}, ${past} s past the last receipt check`;
+    };
+    return { again: false, heldInAll };
   }
   report.note(noteText);
   const neededMs = Math.max(...verdict.late.map(i => receipts[i])) - start;

@@ -168,6 +168,9 @@ const asset = { contextGraphId: 'g', name: 'i3251-s-20', subGraphName: 's', quad
 test('an answer to a share names an admitted job, one the node could not confirm, one it did not admit, or none', () => {
   assert.equal(shareAdmission(reply(200, { jobId: 'job-1' })), 'admitted');
   assert.equal(shareAdmission(reply(200, {})), null);
+  // The asset has a job already: the one to follow. Another 409 names none.
+  assert.equal(shareAdmission(reply(409, { existingJobId: 'job-9' })), 'admitted');
+  assert.equal(shareAdmission(reply(409, { error: 'conflict' })), null);
   assert.equal(shareAdmission(unconfirmed('job-2')), 'indeterminate');
   assert.equal(shareAdmission(notAdmitted), 'not_admitted');
   // The same 503 without the job it says it could not confirm, or not marked retryable, or another 503: no job, no resend.
@@ -214,6 +217,11 @@ test('a share the node did not admit is sent again after its Retry-After, while 
   assert.equal(node.shares().length, 2);
   // The first resend waits 1 s (the node asked for none longer).
   assert.ok(Date.now() - started >= 950, `${Date.now() - started} ms`);
+  // A share sent again can meet the job of the first: that job is followed.
+  const running = shareApi([notAdmitted, reply(409, { existingJobId: 'job-44' })], [reply(200, { state: 'succeeded' })]);
+  const met = await createObservation({ api: running.api }, config).createAndShare(owner, asset, { createTimeoutMs: 1_000, jobTimeoutMs: 5_000, pollMs: 10 });
+  assert.equal(met.error, undefined, met.error);
+  assert.deepEqual(running.jobReads(), ['GET /api/knowledge-assets/swm/share-jobs/job-44']);
   // A node that asks for longer than the 1 s back-off gets its wait: the share goes again only after 2 s.
   const patient = shareApi([{ ...notAdmitted, retryAfter: '2' }, reply(200, { jobId: 'job-42' })], [reply(200, { state: 'succeeded' })]);
   const waited = await createObservation({ api: patient.api }, config).createAndShare(owner, asset, { createTimeoutMs: 1_000, jobTimeoutMs: 5_000, pollMs: 10 });
