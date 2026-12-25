@@ -1,0 +1,6 @@
+# Updates by an asset's new owner: the packages' own tests.
+run publisher-unit 900 pnpm --filter @origintrail-official/dkg-publisher exec vitest run --config vitest.unit.config.ts test/ka-update-new-owner.test.ts test/ka-graph-update-handler.test.ts test/ka-graph-update-ack.test.ts test/ka-update-submit-failure.test.ts test/ka-update-single-record-write.test.ts
+run publisher-chain 1200 pnpm --filter @origintrail-official/dkg-publisher exec vitest run test/greenfield-ka-update-e2e.test.ts test/ka-update.test.ts test/ka-graph-publish-storage.test.ts
+run chain-unit 900 pnpm --filter @origintrail-official/dkg-chain exec vitest run --config vitest.unit.config.ts test/canonical-finalization-receipt.unit.test.ts test/evm-adapter.unit.test.ts
+run cli-unit 900 pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.unit.config.ts test/agent-chat-update-route.test.ts
+run agent-unit 900 pnpm --filter @origintrail-official/dkg-agent exec vitest run --config vitest.unit.config.ts test/rootless-update-boundary.test.ts test/encrypt-inline-policy.test.ts test/ka-graph-finalization-handler.test.ts test/vm-refresh-after-update.test.ts
