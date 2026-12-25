@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-import { PrefixManager, StyleEngine, type GraphNode } from '@origintrail-official/dkg-graph-viz';
+import { GraphModel, PrefixManager, StyleEngine } from '@origintrail-official/dkg-graph-viz';
 import { buildLayerGraphOptions } from '../src/ui/views/project/helpers.js';
 import { graphPalette } from '../src/ui/graph-palette.js';
 import { describe, expect, it } from 'vitest';
@@ -59,8 +59,13 @@ describe('SWM graph agent tint = agent chip colour', () => {
 describe.each(['dark', 'light'] as const)('SWM canvas colours in %s mode', (theme) => {
   it('renders a distinct root and reference with the real graph style resolver', () => {
     const palette = graphPalette(theme);
-    const root = { id: 'urn:root', types: ['https://schema.org/Thing'] } as GraphNode;
-    const reference = { id: 'urn:reference', types: [] } as unknown as GraphNode;
+    const model = new GraphModel();
+    model.addTriples([
+      { subject: 'urn:root', predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', object: 'https://schema.org/Thing' },
+      { subject: 'urn:root', predicate: 'https://schema.org/mentions', object: 'urn:reference' },
+    ]);
+    const root = model.getNode('urn:root')!;
+    const reference = model.getNode('urn:reference')!;
     const color = agentHexForUri(AGENTS[0]!);
     const style = buildLayerGraphOptions('swm', palette, { [root.id]: color }).style;
     const engine = new StyleEngine(style, new PrefixManager());

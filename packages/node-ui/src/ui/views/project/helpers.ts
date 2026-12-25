@@ -278,8 +278,8 @@ export function buildLayerGraphOptions(
       predicateColors: codePredicateColors(palette),
       classAppearance: graphClassAppearance(palette),
       namespaceColors: neutraliseBuiltinNamespaces(color),
-      // StyleEngine keeps previous overrides when the property is absent.
-      // Explicitly clear them on an empty result, error or layer change.
+      // Always the complete set: an empty one takes earlier tints off a graph
+      // that stays open (empty result, error, attribution that is gone).
       nodeColors: nodeColors ?? {},
       defaultNodeColor: color,
       defaultEdgeColor: isVM ? palette.layer.verified : palette.neutral.edge, // VM: layer-purple edges; WM/SWM neutral (C15)
