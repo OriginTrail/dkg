@@ -366,6 +366,10 @@ export {
   markContextGraphRegistrationNotSubmitted,
   type ContextGraphRegistrationFailureDisposition,
 } from './context-graph-registration-error.js';
+export type {
+  ContextGraphNameLookupOptions,
+  SentContextGraphRegistration,
+} from './context-graph-registration-transaction.js';
 export {
   // Surfaced for the daemon /api/status counter + the CLI failover loop.
   // Test-only hook exported so cross-package route tests can reset the exact

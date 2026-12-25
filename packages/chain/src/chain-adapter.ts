@@ -10,6 +10,7 @@ import type { ContextGraphAuthorityIndexRevisionReader } from './context-graph-a
 export type { ContextGraphAuthorityIndexRevisionReader } from './context-graph-authority-index-reader.js';
 import type { IndexedContextGraphCount, IndexedContextGraphCountReader } from './indexed-context-graph-count.js';
 export type { IndexedContextGraphCount, IndexedContextGraphCountReader } from './indexed-context-graph-count.js';
+import type { BeforeRegistrationBroadcast, ContextGraphNameLookupOptions, ContextGraphRegistrationTransactionReader } from './context-graph-registration-transaction.js';
 import type { RandomSamplingAvailability } from './random-sampling-availability.js';
 import type { RandomSamplingReadContextReader } from './random-sampling-read-context.js';
 import type { KnowledgeAssetVersionSnapshotReadOptions } from './ka-version-snapshot-report.js';
@@ -880,12 +881,12 @@ export interface CreateOnChainContextGraphParams {
    * required for registered CGs.
    *
    * Omit (or pass `'0x' + '0'.repeat(64)`) to opt out — host-mode
-   * discovery for that CG then relies on the gossip-beacon path
-   * (Option β) exclusively. We recommend always passing a non-zero
-   * hash; the opt-out branch exists only to keep the contract
-   * surface forward-compatible.
+   * discovery for that CG then relies on the gossip-beacon path (Option β) exclusively. We
+   * recommend always passing a non-zero hash; the opt-out keeps the contract surface forward-compatible.
    */
   nameHash?: string;
+  /** Gets the signed registration before it is sent; see {@link BeforeRegistrationBroadcast}. */
+  beforeBroadcast?: BeforeRegistrationBroadcast;
 }
 
 export interface CreateOnChainContextGraphResult extends Omit<TxResult, 'contextGraphId'> {
@@ -1520,7 +1521,7 @@ export function operationalSigningOf(
  * V9 introduces publisher-namespaced UALs: did:dkg:{chainId}/{publisherAddress}/{localKAId}
  * Publishers reserve ID ranges via their signer address, then batch-mint KAs from those ranges.
  */
-export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraphCountReader {
+export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraphCountReader, ContextGraphRegistrationTransactionReader {
   /** Complete coherent public chain evidence for explicit snapshot recovery. */
   readPublicGraphSnapshot?(contextGraphId: string, onChainId: string, options?: ChainReadOptions): Promise<import('./public-graph-snapshot.js').PublicGraphSnapshot>;
 
@@ -2682,14 +2683,13 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
    * Request-scoped bulk equivalent of the exact current name-hash lookup.
    * Returns every unique lowercase bytes32 key supplied by the caller,
    * including null for proven misses. A partial or ambiguous batch MUST reject.
-   * Absence from a returned map is never proof of non-registration.
-   * Implementations page historical creation inventory by block range and
-   * share fences across the complete input batch. They must not reuse a
-   * persistent negative snapshot for an independent call.
+   * Absence from a returned map is never proof of non-registration. The historical
+   * creation inventory is paged by block range, with fences shared by the batch.
+   * A persistent negative snapshot must not be reused for an independent call.
    */
   resolveContextGraphIdsByNameHashes?(
     nameHashes: readonly string[],
-    options?: ChainReadOptions,
+    options?: ContextGraphNameLookupOptions,
   ): Promise<ReadonlyMap<string, bigint | null>>;
 }
 

@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * A registration whose transaction is never mined: refused because its nonce was used, or dropped.
+ * The owner can register the graph again once that is certain, and never pays twice before.
+ *
+ * The chain is scripted: one wallet, what is mined and what is final, and what each endpoint knows
+ * of it. The proof that a transaction can't be mined any more is the EVM adapter's own code.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { EVMChainAdapter, MockChainAdapter, type CreateOnChainContextGraphParams } from '@origintrail-official/dkg-chain';
+import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
+import { DKGAgent } from '../src/index.js';
+
+type End = 'mined' | 'refused for its nonce' | 'no answer';
+
+/** What an endpoint knows: the wallet's next nonce and how many graphs there are. */
+interface View { count: number; graphs: number }
+
+function scriptedChain(endpointCount = 1) {
+  const chain = new MockChainAdapter('gnosis:100');
+  const wallet = chain.signerAddress;
+  const mine = chain.createOnChainContextGraph.bind(chain);
+  const state = {
+    /** The wallet's next nonce, with mined transactions only. */
+    count: 5,
+    graphs: 0,
+    end: 'no answer' as End,
+    /** Each registration that was sent. */
+    sent: [] as Array<{ nonce: number; params: CreateOnChainContextGraphParams }>,
+    /** Per endpoint: its finalized block, and `undefined` when it is down. */
+    finalized: Array.from({ length: endpointCount }, (): View | undefined => ({ count: 5, graphs: 0 })),
+    /** What the endpoints behind the name lookup know; undefined: everything. */
+    lookupKnows: undefined as number | undefined,
+    keepsRecord: true,
+  };
+  const now = (): View => ({ count: state.count, graphs: state.graphs });
+
+  chain.createOnChainContextGraph = async (params) => {
+    const nonce = state.count;
+    const txHash = `0x${(state.sent.length + 1).toString(16).padStart(64, '0')}`;
+    if (state.keepsRecord) await params.beforeBroadcast?.({ txHash, from: wallet, nonce });
+    state.sent.push({ nonce, params });
+    if (state.end === 'mined') {
+      state.count += 1;
+      state.graphs += 1;
+      return mine(params);
+    }
+    if (state.end === 'no answer') throw Object.assign(new Error(`tx ${txHash} timed out waiting for a receipt`), { code: 'RPC_TIMEOUT', txHash });
+    state.count += 1;
+    throw Object.assign(new Error('nonce too low'), { code: 'NONCE_EXPIRED' });
+  };
+
+  const lookUp = chain.resolveContextGraphIdsByNameHashes.bind(chain);
+  chain.resolveContextGraphIdsByNameHashes = async (names, options: { newestContextGraphId?: bigint } = {}) => {
+    const known = state.lookupKnows ?? state.graphs;
+    if (known < Number(options.newestContextGraphId ?? 0n)) throw new Error('the endpoints are behind');
+    return known < state.graphs ? new Map(names.map((name) => [name, null])) : lookUp(names);
+  };
+
+  const evm: any = new EVMChainAdapter({
+    rpcUrl: 'http://127.0.0.1:59998', hubAddress: `0x${'01'.padStart(40, '0')}`, chainId: 'gnosis:100',
+    privateKey: '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80',
+  });
+  evm.init = async () => {};
+  evm.contracts = { contextGraphStorage: {} };
+  evm.providers = state.finalized.map((_view, index) => {
+    const view = () => {
+      const known = state.finalized[index];
+      if (known === undefined) throw new Error('connection refused');
+      return known;
+    };
+    return {
+      getNetwork: async () => ({ chainId: 100n }),
+      getBlock: async (tag: string) => { expect(tag).toBe('finalized'); view(); return { number: 100 }; },
+      getTransactionCount: async (address: string) => { expect(address).toBe(wallet); return view().count; },
+      graphs: async () => BigInt(view().graphs),
+    };
+  });
+  evm.validatedRpcEndpoint = (provider: unknown) => ({ providerForRequest: async () => provider });
+  evm.rebindContract = (_storage: unknown, provider: any) => ({ getLatestContextGraphId: () => provider.graphs() });
+  const proof = vi.fn(evm.readFinalizedRegistryPastNonce.bind(evm));
+  Object.assign(chain, { readFinalizedRegistryPastNonce: proof });
+
+  return {
+    chain, state, wallet, proof,
+    /** Another transaction of the wallet is mined. */
+    otherTransaction: () => { state.count += 1; },
+    /** The first registration is mined after all. */
+    mineFirst: async () => { state.count += 1; state.graphs += 1; await mine(state.sent[0]!.params); },
+    /** Everything up to now is final, at every endpoint or at these. */
+    settle: (...endpoints: number[]) => {
+      state.finalized = state.finalized.map((view, index) => (endpoints.length === 0 || endpoints.includes(index) ? now() : view));
+    },
+  };
+}
+
+const agents: DKGAgent[] = [];
+afterEach(() => { agents.length = 0; vi.restoreAllMocks(); });
+
+async function node(chain: MockChainAdapter, store: TripleStore): Promise<any> {
+  const agent = await DKGAgent.create({ name: `left-pending-${agents.length}`, chainAdapter: chain, store }) as any;
+  agents.push(agent);
+  agent.node = { peerId: '12D3KooWLeftPending', libp2p: { getPeers: () => [] } };
+  agent.gossip = { subscribe: vi.fn(), onMessage: vi.fn(), publish: vi.fn(async () => undefined) };
+  return agent;
+}
+
+const ID = 'left-pending';
+
+/** A graph whose first registration ended like `end`. */
+async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord = true, store = new OxigraphStore() as TripleStore } = {}) {
+  const script = scriptedChain(endpoints);
+  const { chain, state, wallet } = script;
+  Object.assign(state, { end, keepsRecord });
+  let agent = await node(chain, store);
+  await agent.createContextGraph({ id: ID, name: ID, private: true, callerAgentAddress: wallet });
+  const register = (): Promise<any> => agent.registerContextGraph(ID, { callerAgentAddress: wallet });
+  const status = (): Promise<string> => agent.readLocalContextGraphRegistrationStatus(ID);
+  await expect(register()).rejects.toThrow(end === 'no answer' ? 'timed out' : 'nonce too low');
+  expect(await status()).toBe('pending');
+  Object.assign(state, { end: 'mined', keepsRecord: true });
+  return {
+    ...script, register, status, agent: () => agent,
+    restart: async () => { agent = await node(chain, store); },
+    /** Registering again leaves the graph pending and sends nothing. */
+    staysPending: async (reason: RegExp = /can't|may still be|check of it/) => {
+      const before = state.sent.length;
+      const error: Error = await register().catch((cause: Error) => cause);
+      expect(error.message).toContain('has a pending registration outcome');
+      expect(error.message).toMatch(reason);
+      expect(state.sent).toHaveLength(before);
+      expect(await status()).toBe('pending');
+      return error.message;
+    },
+  };
+}
+
+describe('a registration that is left pending', () => {
+  it.each([
+    ['was refused because its nonce was used', 'refused for its nonce', false],
+    ['was dropped, and another transaction used its nonce', 'no answer', true],
+  ] as const)('is sent again once it %s in a final block', async (_case, end, needsOther) => {
+    const { otherTransaction, settle, staysPending, register, restart, status, state } = await leftOpen(end);
+    if (needsOther) {
+      // Nobody has used the nonce, so the transaction may still be in the pool of some endpoint.
+      expect(await staysPending()).toMatch(/with nonce 5 on gnosis:100 is not known to be mined.*no second one is sent/);
+      settle();
+      await staysPending();
+      otherTransaction();
+    }
+    // Used, but not final yet.
+    await staysPending();
+    settle();
+    await restart();
+
+    await expect(register()).resolves.toMatchObject({ onChainId: '1' });
+    expect(state.sent.map(({ nonce }) => nonce)).toEqual([5, 6]);
+    expect(await status()).toBe('registered');
+  });
+
+  it('is sent again by the first publish, too', async () => {
+    const { settle, agent, wallet, state, status } = await leftOpen('refused for its nonce');
+    const publish = () => agent().ensureRegisteredForPublish(ID, { callerAgentAddress: wallet });
+    await expect(publish()).rejects.toMatchObject({ registrationOutcomeOpen: true });
+    expect(state.sent).toHaveLength(1);
+
+    settle();
+    await Promise.all([publish(), publish()]);
+    expect(state.sent).toHaveLength(2);
+    expect(await status()).toBe('registered');
+  });
+
+  it('is used when it is mined late', async () => {
+    const { mineFirst, settle, register, state } = await leftOpen('no answer');
+    await mineFirst();
+    settle();
+    await expect(register()).resolves.toMatchObject({ onChainId: '1' });
+    expect(state.sent).toHaveLength(1);
+  });
+
+  it('is not sent again while the name lookup knows less than the block that has it', async () => {
+    const { mineFirst, settle, staysPending, register, state } = await leftOpen('no answer');
+    await mineFirst();
+    settle();
+    state.lookupKnows = 0;
+    await staysPending(/check of it did not finish.*Try again in a moment/);
+    state.lookupKnows = undefined;
+    await expect(register()).resolves.toMatchObject({ onChainId: '1' });
+    expect(state.sent).toHaveLength(1);
+  });
+
+  it('needs more than half of the endpoints', async () => {
+    const { settle, staysPending, register, state } = await leftOpen('refused for its nonce', { endpoints: 3 });
+    settle(0);
+    await staysPending();
+    state.finalized[1] = undefined;
+    await staysPending();
+    settle(0, 2);
+    await expect(register()).resolves.toMatchObject({ onChainId: '1' });
+    expect(state.sent).toHaveLength(2);
+  });
+
+  it('is sent again once when several calls come together', async () => {
+    const { settle, register, state, status } = await leftOpen('refused for its nonce');
+    settle();
+    const outcomes = await Promise.allSettled([register(), register(), register()]);
+    expect(outcomes.filter(({ status: end }) => end === 'fulfilled')).toHaveLength(1);
+    expect(state.sent).toHaveLength(2);
+    expect(await status()).toBe('registered');
+  });
+
+  it('is not sent again on what was known before another call sent a new one', async () => {
+    const { settle, register, state, status, proof } = await leftOpen('refused for its nonce');
+    settle();
+    // The first call has its proof and is held there, while the second one sends a new registration.
+    const known = Promise.withResolvers<void>();
+    const letGo = Promise.withResolvers<void>();
+    const readProof = proof.getMockImplementation()!;
+    proof.mockImplementationOnce(async (...args: unknown[]) => {
+      const answer = await readProof(...args);
+      known.resolve();
+      await letGo.promise;
+      return answer;
+    });
+    const held = register();
+    await known.promise;
+    state.end = 'no answer';
+    await expect(register()).rejects.toThrow('timed out');
+    expect(state.sent).toHaveLength(2);
+    letGo.resolve();
+
+    await expect(held).rejects.toThrow('has a pending registration outcome');
+    expect(state.sent).toHaveLength(2);
+    expect(await status()).toBe('pending');
+  });
+
+  it('keeps the nonce of the second one when that is left open as well', async () => {
+    const { settle, otherTransaction, register, staysPending, state } = await leftOpen('refused for its nonce');
+    settle();
+    state.end = 'no answer';
+    await expect(register()).rejects.toThrow('timed out');
+    expect(await staysPending()).toContain('with nonce 6');
+    otherTransaction();
+    settle();
+    state.end = 'mined';
+    await expect(register()).resolves.toMatchObject({ onChainId: '1' });
+    expect(state.sent.map(({ nonce }) => nonce)).toEqual([5, 6, 7]);
+  });
+
+  it('stays pending without a record of its transaction, as after an earlier version', async () => {
+    const { settle, otherTransaction, staysPending, proof, mineFirst, register, state } = await leftOpen('no answer', { keepsRecord: false });
+    otherTransaction();
+    settle();
+    expect(await staysPending(/no record of its transaction/)).toContain('create the graph under another id');
+    expect(proof).not.toHaveBeenCalled();
+    await mineFirst();
+    await expect(register()).resolves.toMatchObject({ onChainId: '1' });
+    expect(state.sent).toHaveLength(1);
+  });
+
+  it('stays pending on another chain, whose nonces say nothing about it', async () => {
+    const { settle, staysPending, chain, proof } = await leftOpen('refused for its nonce');
+    settle();
+    Object.assign(chain, { chainId: 'base:8453' });
+    await staysPending();
+    expect(proof).not.toHaveBeenCalled();
+  });
+
+  it('is sent again from a store without updates, too', async () => {
+    const store = new OxigraphStore() as TripleStore;
+    Reflect.set(store, 'update', undefined);
+    const { settle, register, staysPending, state } = await leftOpen('refused for its nonce', { store });
+    await staysPending();
+    settle();
+    await expect(register()).resolves.toMatchObject({ onChainId: '1' });
+    expect(state.sent).toHaveLength(2);
+  });
+
+  it('is not sent when its record cannot be stored, and can be sent on the next try', async () => {
+    const { chain, state, wallet } = scriptedChain();
+    state.end = 'mined';
+    const agent = await node(chain, new OxigraphStore());
+    await agent.createContextGraph({ id: ID, name: ID, private: true, callerAgentAddress: wallet });
+    const insert = agent.store.insert.bind(agent.store);
+    agent.store.insert = async (quads: unknown, options: { source?: string } | undefined) => {
+      // The adapter marks a failure before the send like this.
+      if (options?.source === 'agent.contextGraph.sentRegistration.keep') throw Object.assign(new Error('store is down'), { transactionSubmitted: false });
+      return insert(quads, options);
+    };
+    await expect(agent.registerContextGraph(ID, { callerAgentAddress: wallet })).rejects.toThrow('store is down');
+    expect(state.sent).toHaveLength(0);
+    expect(await agent.readLocalContextGraphRegistrationStatus(ID)).toBe('unregistered');
+    agent.store.insert = insert;
+    await expect(agent.registerContextGraph(ID, { callerAgentAddress: wallet })).resolves.toMatchObject({ onChainId: '1' });
+  });
+});

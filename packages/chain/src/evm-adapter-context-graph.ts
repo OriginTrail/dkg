@@ -40,7 +40,7 @@ import { readAdaptiveEvmLogRange } from './evm-log-range.js';
 import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
 import { isRetryableRpcError, isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
 import { isContextGraphAuthorityIndexRetryableError } from './context-graph-authority-index.js';
-import type { ContractWriteSender } from './unmined-spends.js';
+import type { ContractWriteSender } from './unmined-spends.js'; import type { ContextGraphNameLookupOptions } from './context-graph-registration-transaction.js';
 import { markContextGraphRegistrationNotSubmitted, nameRefusedRegistrationWallet } from
   './context-graph-registration-error.js';
 import {
@@ -679,7 +679,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
         createArgs,
         this.signer,
         'create on-chain context graph',
-        { spendsTrac: ethers.MaxUint256, approveFirst: approveIfOneIsUnmined },
+        { spendsTrac: ethers.MaxUint256, approveFirst: approveIfOneIsUnmined, beforeBroadcast: params.beforeBroadcast },
       );
 
     // OT-RFC-53: when the registration deposit is active, createContextGraph
@@ -1474,9 +1474,9 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
 
   async resolveContextGraphIdsByNameHashes(
     nameHashes: readonly string[],
-    options: ChainReadOptions = {},
+    options: ContextGraphNameLookupOptions = {},
   ): Promise<ReadonlyMap<string, bigint | null>> {
-    return this.getContextGraphNameHashResolver().resolveMany(nameHashes, options.signal);
+    return this.getContextGraphNameHashResolver().resolveMany(nameHashes, options.signal, options.newestContextGraphId);
   }
 
   /** See ChainAdapter.hasContextGraphNameRegistry. */

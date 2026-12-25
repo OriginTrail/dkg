@@ -142,6 +142,10 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // Optional finalized snapshot capability requires a canonical block hash and
   // deployment addresses. Fixtures opt in explicitly; the mock must not invent evidence.
   'readPublicGraphSnapshot',
+  // Optional: whether the transaction of a registration can still be mined, from the wallet's count
+  // at a finalized block. The mock mines at once and signs nothing. Without the method a pending
+  // registration stays pending, so the mock never says that a second one may be sent.
+  'readFinalizedRegistryPastNonce',
   // TypeScript `private` is erased at runtime; these are adapter-internal
   // helpers that survived into the prototype and are not part of the
   // ChainAdapter contract. They must remain EVM-only.

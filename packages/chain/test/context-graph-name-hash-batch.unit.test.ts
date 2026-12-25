@@ -180,7 +180,7 @@ describe('bounded Context Graph name-hash batch resolution', () => {
     await scenario.adapter.resolveContextGraphIdsByNameHashes([OTHER_HASH]);
     expect(resolveNames.mock.calls).toEqual([
       [[NAME_HASH], NAME_HASH],
-      [[OTHER_HASH], null],
+      [[OTHER_HASH], null, 0n],
     ]);
   });
 

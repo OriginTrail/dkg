@@ -24,7 +24,7 @@ import {
   logTooFewAnswers,
   normalizeContextGraphNameHash,
   readContextGraphNameHashesTogether,
-  requireAllCreationEvents, requireRegistryCounterMajority, settledSoonAfterMajority,
+  requireAllCreationEvents, requireRegistryCounterMajority, requireRegistryReaches, settledSoonAfterMajority,
   warnNamesNotReadTogether,
 } from './evm-context-graph-name-hash-batch.js';
 import {
@@ -171,7 +171,7 @@ export interface EvmContextGraphNameHashSource {
   /** Moves with every refresh that read new names, also when they are not kept. */
   readonly currentSlotRevision: number;
   resolve(normalizedNameHash: string): Promise<bigint | null>;
-  resolveMany(normalizedNameHashes: readonly string[]): Promise<ReadonlyMap<string, bigint | null>>;
+  resolveMany(normalizedNameHashes: readonly string[], newestId?: bigint): Promise<ReadonlyMap<string, bigint | null>>;
   invalidate(): void;
 }
 
@@ -215,12 +215,12 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     return (await this.resolveNames([normalizedNameHash], normalizedNameHash).catch(logTooFewAnswers)).get(normalizedNameHash)!;
   }
 
-  /** Fresh batch proof; cached current slots still require all temporal fences. */
-  async resolveMany(normalizedNameHashes: readonly string[]): Promise<ReadonlyMap<string, bigint | null>> {
+  /** Fresh batch proof; cached current slots still require all temporal fences. No answer below `newestId` graphs. */
+  async resolveMany(normalizedNameHashes: readonly string[], newestId = 0n): Promise<ReadonlyMap<string, bigint | null>> {
     activeRpcRequestAbortSignal()?.throwIfAborted();
     const names = normalizedNameHashes.filter((name) => name !== ethers.ZeroHash);
     if (names.length === 0) return new Map(normalizedNameHashes.map((name) => [name, null]));
-    const bindings = await this.resolveNames(names, null).catch(logTooFewAnswers);
+    const bindings = await this.resolveNames(names, null, newestId).catch(logTooFewAnswers);
     activeRpcRequestAbortSignal()?.throwIfAborted();
     return new Map(normalizedNameHashes.map((name) => {
       if (name === ethers.ZeroHash) return [name, null] as const;
@@ -236,6 +236,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
   private async resolveNames(
     normalizedNameHashes: readonly string[],
     historicalNameHashFilter: string | null,
+    newestId = 0n,
   ): Promise<ReadonlyMap<string, bigint | null>> {
     await this.initialize();
     activeRpcRequestAbortSignal()?.throwIfAborted();
@@ -253,9 +254,9 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     // Without a majority there is no answer in any lane, so none is started.
     requireRegistryCounterMajority(highWaterSnapshot, 'current-slot resolution');
     const { latestId } = highWaterSnapshot;
+    requireRegistryReaches(latestId, newestId);
     const before = this.lastAnswered;
-    if (before !== undefined && latestId < before.latestId
-      && sameContextGraphNameHashSlotScope(before.scope, requestScope.scope)) {
+    if (before !== undefined && latestId < before.latestId && sameContextGraphNameHashSlotScope(before.scope, requestScope.scope)) {
       // Fewer graphs than before: a reorg, or the endpoint that had them is the one without an answer.
       requireRegistryCounterMajority(highWaterSnapshot, 'current-slot resolution', before.latestId);
     }
@@ -268,7 +269,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
         normalizedNameHashes, requestScope, highWaterSnapshot, multicall3, historicalNameHashFilter === null || long,
       );
       return current.mode === 'historical'
-        ? this.resolveHistoricalMany(normalizedNameHashes, historicalNameHashFilter, current.missing)
+        ? this.resolveHistoricalMany(normalizedNameHashes, historicalNameHashFilter, current.missing, undefined, newestId)
         : current.bindings;
     };
     // The log scan grows with every block, single reads only with every graph. Other lookups wait for
@@ -277,7 +278,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const scanOnly = latestId > CONTEXT_GRAPH_NAME_HASH_BATCHED_ENUMERATION_MAX_IDS
       || activeRpcRequestContext().requestClass === 'background';
     const bindings = await (long
-      ? this.resolveHistoricalMany(normalizedNameHashes, historicalNameHashFilter, undefined, scanOnly ? undefined : { requests, readSlots }) : readSlots());
+      ? this.resolveHistoricalMany(normalizedNameHashes, historicalNameHashFilter, undefined, scanOnly ? undefined : { requests, readSlots }, newestId) : readSlots());
     if (this.bindingEpoch === requestScope.epoch) this.lastAnswered = { scope: requestScope.scope, latestId };
     return bindings;
   }
@@ -706,13 +707,13 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     nameHashFilter: string | null,
     missing?: ContextGraphNameHashQuorumError,
     instead?: { readonly requests: number; readonly readSlots: () => Promise<ReadonlyMap<string, bigint | null>> },
+    newestId = 0n,
   ): Promise<ReadonlyMap<string, bigint | null>> {
     activeRpcRequestAbortSignal()?.throwIfAborted();
     const scopeToken = await this.captureScopeToken();
     const scan = await this.prepareHistoricalScan();
     const { fromBlock, head, pageSize } = scan;
-    const pages = fromBlock > head
-      ? 0
+    const pages = fromBlock > head ? 0
       : Math.ceil((head - fromBlock + 1) / pageSize);
     if (instead !== undefined && instead.requests <= pages) return instead.readSlots();
     if (!Number.isSafeInteger(pages) || pages > CG_REGISTRY_MAX_SCAN_PAGES) {
@@ -737,8 +738,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       requireRegistryCounterMajority(currentBoundary, 'historical scan', currentBoundary.latestId);
       if (currentBoundary.latestId !== scannedRegistryHighWater) {
         throw contextGraphNameHashOvertakenError(
-          `resolveContextGraphIdByNameHash: registry high-water changed from ` +
-          `${scannedRegistryHighWater.toString()} to ` +
+          `resolveContextGraphIdByNameHash: registry high-water changed from ${scannedRegistryHighWater.toString()} to ` +
           `${currentBoundary.latestId.toString()} during historical scan`,
         );
       }
@@ -778,7 +778,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     }
 
     await assertScanCurrent();
-    if (nameHashFilter === null) requireAllCreationEvents(created.size, scannedRegistryHighWater);
+    if (nameHashFilter === null) requireAllCreationEvents(created.size, scannedRegistryHighWater, newestId);
     const bindings = new Map<string, bigint | null>();
     for (const [nameHash, ids] of idsByHash) {
       if (ids.size > 1) {

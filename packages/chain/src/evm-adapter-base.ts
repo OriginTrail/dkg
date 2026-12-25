@@ -50,7 +50,7 @@ import type {
 } from './chain-adapter.js';
 import { HubResolutionCache } from './hub-resolution-cache.js';
 import { SignerTxSerializer } from './signer-tx-serializer.js';
-import { SentNonces } from './sent-nonces.js';
+import { SentNonces } from './sent-nonces.js'; import { runBeforeBroadcast } from './context-graph-registration-transaction.js';
 import { floorPublishTokenAmount, withSpan, getMetrics } from '@origintrail-official/dkg-core';
 import { loadAbi } from './evm-adapter-abi.js';
 import { errorCode, errorMessage, errorStatus, enrichEvmError, isCausedByRemoteSigner, isHubStaleError, isInsufficientFundsError, InsufficientPublisherFundsError, PcaFundingUnknownError, formatNoFundedPublisherWalletMessage, type PublisherWalletBalance } from './evm-adapter-errors.js';
@@ -2252,8 +2252,8 @@ export class EVMChainAdapterBase {
         const prepared = await this.prepareAcrossProviders(contract, method, args, signer, label, opts);
         const { signedTx, txHash, nonce } = await this.signPreparedTransaction(prepared);
         span.setAttribute('dkg.tx_hash', txHash);
-        // No caller of a standalone write keeps its hash before the receipt
-        // returns, so any of its same-nonce replacements may be the one mined.
+        await runBeforeBroadcast(opts?.beforeBroadcast, { txHash, from: signer.address, nonce });
+        // No caller relies on the hash alone, so any same-nonce replacement may be the one mined.
         return this.sendSignedTransactionAndWait(signedTx, txHash, label, {
           signer,
           nonce,

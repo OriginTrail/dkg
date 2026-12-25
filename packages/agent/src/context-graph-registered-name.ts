@@ -30,7 +30,7 @@ const MAX_REGISTRATIONS_OF_ONE_NAME = 8;
 const MAX_OVERTAKEN_LOOKUPS = 8;
 const OVERTAKEN_LOOKUP_PAUSE_MS = 2_000;
 
-type NameLookupChain = Pick<ChainAdapter,
+export type NameLookupChain = Pick<ChainAdapter,
   'resolveContextGraphIdByNameHash' | 'resolveContextGraphIdsByNameHashes' | 'readContextGraphStorageRange'
   | 'getContextGraphLiveAuthority'>;
 
@@ -50,6 +50,8 @@ export interface ContextGraphNameClaim {
   readonly localMembers: () => Promise<readonly string[]>;
   /** How long the read of a registration that was found may take. */
   readonly timeoutMs: number;
+  /** A Context Graph that is on chain already. Endpoints that don't know it yet give no answer about the name. */
+  readonly newestContextGraphId?: bigint;
 }
 
 /**
@@ -113,11 +115,12 @@ export function looksUpContextGraphNames(chain: NameLookupChain): boolean {
  */
 async function lookUpContextGraphName(
   chain: NameLookupChain,
-  nameHash: string,
+  { nameHash, newestContextGraphId }: ContextGraphNameClaim,
   signal: AbortSignal,
 ): Promise<bigint | null> {
   if (typeof chain.resolveContextGraphIdsByNameHashes === 'function') {
-    const onChainId = (await chain.resolveContextGraphIdsByNameHashes([nameHash], { signal })).get(nameHash);
+    const options = newestContextGraphId === undefined ? { signal } : { signal, newestContextGraphId };
+    const onChainId = (await chain.resolveContextGraphIdsByNameHashes([nameHash], options)).get(nameHash);
     if (onChainId === undefined) throw new Error('the lookup left the name out of its answer');
     return onChainId;
   }
@@ -138,7 +141,7 @@ export async function findOwnContextGraphRegistration(
   let onChainId: bigint | null;
   try {
     onChainId = await runBoundedOperation(
-      (signal) => withRetry(() => lookUpContextGraphName(chain, claim.nameHash, signal), {
+      (signal) => withRetry(() => lookUpContextGraphName(chain, claim, signal), {
         maxAttempts: MAX_OVERTAKEN_LOOKUPS, baseDelayMs: OVERTAKEN_LOOKUP_PAUSE_MS, maxDelayMs: OVERTAKEN_LOOKUP_PAUSE_MS,
         isRetryable: isContextGraphNameHashOvertaken, signal,
       }),
