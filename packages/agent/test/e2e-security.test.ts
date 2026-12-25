@@ -178,6 +178,8 @@ describe('Private triple confidentiality via GossipSub', () => {
 
     // Agent B should NOT have the private triples: no query returns them, and
     // no graph of its store holds them. A's store does, in the same search.
+    // Look a little later, so that a message sent after the public one counts too.
+    await sleep(3000);
     for (const predicate of ['http://ex.org/apiKey', 'http://ex.org/modelWeights']) {
       expect(await storeHolds(agentA, predicate), `${predicate} at the publisher`).toBe(true);
       expect(await storeHolds(agentB, predicate), `${predicate} at the receiver`).toBe(false);
