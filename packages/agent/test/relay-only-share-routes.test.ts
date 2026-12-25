@@ -20,6 +20,7 @@ import {
   SHARE_HOLDER_REFUSAL_TTL_MS,
   ShareHolderRefusals,
   chooseHoldingCores,
+  connectToGraphOwner,
   coreHostsPublicGraph,
   needsHoldingCores,
   routeShareToGraphOwner,
@@ -105,6 +106,22 @@ describe('the route of a share to the graph\'s owner', () => {
       },
     };
   }
+
+  it('goes on, in a search for the owner\'s own node, until a peer has shown that it is that', async () => {
+    const others = ['reached-1', 'reached-2', 'reached-3'];
+    const asked: string[] = [];
+    const search = (owners: readonly string[], connected: readonly string[], shown: string) => {
+      const { route, connects } = ports({ owners, connected, reachable: [...others, OWNER_1] });
+      const isOwnersNode = async (peerId: string) => { asked.push(peerId); return peerId === shown; };
+      return connectToGraphOwner({ ...route, isOwnersNode }, GRAPH).then((found) => ({ found, connects }));
+    };
+    // Connected ones are asked first, and a peer that was reached is not a failed attempt.
+    expect(await search([...others, OWNER_1], [OWNER_2, others[2]!], OWNER_1))
+      .toEqual({ found: [OWNER_1], connects: ['reached-1', 'reached-2', OWNER_1] });
+    expect(asked).toEqual(['reached-3', 'reached-1', 'reached-2', OWNER_1]);
+    expect(await search([others[0]!, OWNER_1], [others[0]!, OWNER_1], OWNER_1)).toEqual({ found: [OWNER_1], connects: [] });
+    expect(await search(others, [], OWNER_1)).toEqual({ found: [], connects: others });
+  });
 
   it('makes a connected owner a follower without connecting again', async () => {
     const { route, followers, connects } = ports({ owners: [OWNER_1, OWNER_2], connected: [OWNER_2] });
