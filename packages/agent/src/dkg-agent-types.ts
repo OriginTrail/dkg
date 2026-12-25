@@ -1,4 +1,4 @@
-import type { SwmSenderKeySkippedRun } from './internal/swm-sender-key-skipped-runs.js';
+import type { SwmSenderKeySkippedRun } from './internal/swm-sender-key-skipped-runs.js'; import type { SwmSenderKeyAppliedShares } from './internal/swm-sender-key-applied-shares.js';
 import type { SwmCatchupDiagnostics } from './sync/swm-catchup-rounds.js';
 import type { LocalFirstWriteProvenance } from './context-graph-write-provenance.js';
 import type { CoreChainCacheNetwork } from './core-chain-cache-config.js';
@@ -161,8 +161,8 @@ export type LocalSwmSenderKeyReceiveState = {
   senderSigningPublicKey: Uint8Array;
   createdAtMs: number;
   skippedChainKeys: Map<number, Uint8Array>;
-  /** Unopened messages of long gaps, oldest first. In memory only: a restart drops them. */
-  skippedRuns?: readonly SwmSenderKeySkippedRun[];
+  /** Unopened messages of long gaps, oldest first, and the shares applied. In memory only: a restart drops them. */
+  skippedRuns?: readonly SwmSenderKeySkippedRun[]; appliedShares?: SwmSenderKeyAppliedShares;
 };
 
 /**
