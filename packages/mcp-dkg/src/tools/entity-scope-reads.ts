@@ -7,11 +7,18 @@ const notReadyNote = (shown: string): string =>
 
 type ReadPart = 'published data' | 'working memory';
 
+const onlyPartRead = (nothing: string, onlyRead: ReadPart): string =>
+  `${nothing} in ${onlyRead}, the part that could be read. `
+  + 'Shared memory is not ready yet, so it could not be read. Try again in a moment.';
+
 /** The answer of an entity read that found nothing, in the view asked for or in the part that could be read. */
 export const noTriplesAnswer = (subject: string, view: string, onlyRead?: ReadPart): string => onlyRead
-  ? `No triples found for ${subject} in ${onlyRead}, the part that could be read. `
-    + 'Shared memory is not ready yet, so it could not be read. Try again in a moment.'
+  ? onlyPartRead(`No triples found for ${subject}`, onlyRead)
   : `No triples found for ${subject} (view=${view}).`;
+
+/** The answer of an activity list with nothing in it: nothing is shown then, so it names what was read. */
+export const noActivityAnswer = (onlyRead?: ReadPart): string =>
+  onlyRead ? onlyPartRead('No activity found', onlyRead) : '(no activity)';
 
 /**
  * Read from each scope. A shared memory that is not ready yet, shortly after a
@@ -41,7 +48,7 @@ export async function readEntityScopes<Scopes extends readonly object[], Result>
 
 /** One query, by the same rule: its answer, and the note when shared memory was left out. */
 export async function queryWithNote(client: DkgClient, args: QueryArgs) {
-  const { results, note } = await readEntityScopes([args], (scope, notReadyIsFinal) =>
+  const { results, note, onlyRead } = await readEntityScopes([args], (scope, notReadyIsFinal) =>
     client.query({ ...scope, notReadyIsFinal }));
-  return { ...results[0]!, note };
+  return { ...results[0]!, note, onlyRead };
 }
