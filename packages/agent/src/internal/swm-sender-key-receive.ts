@@ -5,6 +5,7 @@ import { DKGAgentBase } from '../dkg-agent-base.js';
 import type { DKGAgent } from '../dkg-agent.js';
 import { swmReceiverStateKey } from '../dkg-agent-swm-state.js';
 import type { LocalSwmSenderKeyReceiveState } from '../dkg-agent-types.js';
+import { repeatedShareOutcome, withAppliedShare } from './swm-sender-key-applied-shares.js';
 import { withoutSkippedMessage } from './swm-sender-key-skipped-runs.js';
 import { withKeyedLocks, type SharedMemoryApplyOutcome } from '@origintrail-official/dkg-publisher';
 
@@ -47,6 +48,17 @@ export class SwmSenderKeyReceiveMethods extends DKGAgentBase {
       if (state.membershipHash !== message.membershipHash) {
         const reason = `Sender Key membership hash mismatch for ${senderAgentAddress} epoch ${message.epochId}`;
         throw new Error(reason);
+      }
+      // A second copy of a share that was applied: its key is used up, and there is nothing left to do.
+      const repeated = messageIndex < state.nextMessageIndex ? repeatedShareOutcome(state.appliedShares, message) : undefined;
+      if (repeated) {
+        this.log.debug(
+          ctx,
+          `SWM sender-key share received again, already applied: senderAgent=${senderAgentAddress} ` +
+          `contextGraph=${contextGraphId}${message.subGraphName ? `/${message.subGraphName}` : ''} ` +
+          `epoch=${message.epochId} messageIndex=${messageIndex}`,
+        );
+        return repeated;
       }
 
       const decrypted = await decryptSwmSenderKeyCandidate(message, state, SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT);
@@ -99,6 +111,7 @@ export class SwmSenderKeyReceiveMethods extends DKGAgentBase {
         while (keys.size > SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT) keys.delete(Math.min(...keys.keys()));
         state.skippedRuns = state.skippedRuns?.slice(-SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT);
         await this.saveSwmSenderKeyState({ key, previous: previous!, next: state });
+        state.appliedShares = withAppliedShare(state.appliedShares, message, outcome);
       }
     });
   }
