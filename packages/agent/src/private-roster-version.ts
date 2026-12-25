@@ -6,6 +6,21 @@ import { tryUpdateWithTouchedGraphs, type Quad, type QueryOptions, type TripleSt
 export const RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 = 'https://dkg.network/ontology#rfc64RosterVersion';
 export const RFC64_PRIVATE_ROSTER_VERSION_RADIX_V1 = 10_000_000_000_000n;
 
+/** The value of one stored or received generation; throws when it is no canonical generation of this lane. */
+export function parsePrivateRosterGeneration(term: unknown): bigint {
+  if (typeof term !== 'string') throw new Error('RFC-64 private roster version is not a literal');
+  const lexical = term.match(/^"([0-9]+)"(?:\^\^<[^>]+>)?$/u)?.[1]
+    ?? (/^[0-9]+$/u.test(term) ? term : undefined);
+  if (lexical === undefined || !/^(0|[1-9][0-9]*)$/u.test(lexical)) {
+    throw new Error('RFC-64 private roster version is not canonical');
+  }
+  const value = BigInt(lexical);
+  if (value >= RFC64_PRIVATE_ROSTER_VERSION_RADIX_V1) {
+    throw new Error('RFC-64 private roster version exceeds its generation lane');
+  }
+  return value;
+}
+
 /** Validate every held value, including obsolete ones, and convert each once. */
 export async function readPrivateRosterGeneration(store: TripleStore, contextGraphId: string): Promise<string> {
   const subject = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
@@ -16,17 +31,7 @@ export async function readPrivateRosterGeneration(store: TripleStore, contextGra
   if (result.type !== 'bindings') return '0';
   let newest = 0n;
   for (const row of result.bindings) {
-    const raw = row['version'];
-    if (typeof raw !== 'string') throw new Error('RFC-64 private roster version is not a literal');
-    const lexical = raw.match(/^"([0-9]+)"(?:\^\^<[^>]+>)?$/u)?.[1]
-      ?? (/^[0-9]+$/u.test(raw) ? raw : undefined);
-    if (lexical === undefined || !/^(0|[1-9][0-9]*)$/u.test(lexical)) {
-      throw new Error('RFC-64 private roster version is not canonical');
-    }
-    const value = BigInt(lexical);
-    if (value >= RFC64_PRIVATE_ROSTER_VERSION_RADIX_V1) {
-      throw new Error('RFC-64 private roster version exceeds its generation lane');
-    }
+    const value = parsePrivateRosterGeneration(row['version']);
     if (value > newest) newest = value;
   }
   return newest.toString(10);
