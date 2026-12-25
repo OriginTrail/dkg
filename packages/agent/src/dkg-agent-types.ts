@@ -1528,7 +1528,7 @@ export interface DKGAgentConfig extends NodeHeldAuthorConfig, Pick<EVMAdapterCon
    * Fetch the `agents` phonebook once, bounded and on demand, when a public
    * wallet-scoped Context Graph needs its owner's profile to reach holders
    * (subscribe, saved-subscription restore, or VM recovery with an empty
-   * curator tier). Default true; inert when `agents` already syncs on every
+   * curator tier), or a private one's owner to pull from. Default true; inert when `agents` already syncs on every
    * connect (see `syncSystemContextGraphsOnConnect`). Env
    * DKG_ON_DEMAND_AGENTS_PHONEBOOK wins.
    */

@@ -478,6 +478,7 @@ export default defineConfig({
       "test/system-context-graph-policy.test.ts",
       "test/on-demand-agents-phonebook.test.ts",
       "test/on-demand-agents-phonebook-agent.test.ts",
+      "test/private-graph-owner-pull.test.ts",
       "test/peer-profile-follow-up.test.ts",
       "test/peer-profile-follow-up-agent.test.ts",
       "test/sync-requester-bailout.test.ts",
