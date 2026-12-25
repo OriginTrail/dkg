@@ -180,12 +180,14 @@ ensure_built() {
 find_hardhat_pid_by_port() {
   command -v lsof >/dev/null 2>&1 || return 1
 
-  local raw_pids pid cmdline
+  local raw_pids pid cmdline owner_dir
   raw_pids=$(lsof -nP -iTCP:"$HARDHAT_PORT" -sTCP:LISTEN -t 2>/dev/null | sort -u || true)
   for pid in $raw_pids; do
     cmdline=$(ps -p "$pid" -o command= 2>/dev/null || true)
     case "$cmdline" in
-      *"$REPO_ROOT"*hardhat*"node --port $HARDHAT_PORT"*)
+      *hardhat/internal/cli/bootstrap*" node --port $HARDHAT_PORT --no-deploy --config $HARDHAT_CONFIG")
+        owner_dir=$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' || true)
+        [ "$owner_dir" = "$(cd "$REPO_ROOT/packages/evm-module" && pwd -P)" ] || continue
         echo "$pid"
         return 0
         ;;
@@ -218,25 +220,62 @@ refresh_hardhat_pidfile() {
   return 1
 }
 
+hardhat_artifact_key() {
+  node "$REPO_ROOT/scripts/lib/devnet-hardhat-artifacts.mjs" "$REPO_ROOT/packages/evm-module" "$HARDHAT_CONFIG"
+}
+
+# Never use a stale pidfile as permission to signal another process. The PID
+# must still own this checkout's Hardhat listener on precisely this port.
+stop_owned_hardhat() {
+  local pid="$1" remaining="${2:-150}"
+  if ! [[ "$pid" =~ ^[1-9][0-9]*$ ]] || [ "$(find_hardhat_pid_by_port || true)" != "$pid" ]; then
+    log "ERROR: Cannot verify Hardhat ownership on $HARDHAT_PORT. Check the listener and lsof."
+    return 1
+  fi
+  kill -TERM "$pid" || return 1
+  while [ "$remaining" -gt 0 ]; do
+    if ! kill -0 "$pid" 2>/dev/null && hardhat_port_free; then
+      rm -f "$DEVNET_DIR/hardhat.pid"
+      return 0
+    fi
+    remaining=$((remaining - 1))
+    sleep 0.1
+  done
+  log "ERROR: Hardhat PID $pid or port $HARDHAT_PORT still active. Deployment files retained."
+  return 1
+}
+
+hardhat_port_free() {
+  if lsof -nP -iTCP:"$HARDHAT_PORT" -sTCP:LISTEN -t >/dev/null 2>&1; then return 1; fi
+  node -e '
+    const server = require("node:net").createServer();
+    server.once("error", () => process.exit(1));
+    server.listen(Number(process.argv[1]), "127.0.0.1", () => server.close());
+  ' "$HARDHAT_PORT"
+}
+
+# Tie the deployment to its process and generated addresses too. An old
+# empty marker cannot establish which contracts are running.
+hardhat_deployment_key() {
+  node -e '
+    const fs = require("node:fs");
+    const hash = require("node:crypto").createHash("sha256");
+    hash.update(JSON.stringify(process.argv.slice(1, 4)));
+    for (const file of process.argv.slice(4)) hash.update(fs.readFileSync(file));
+    console.log(hash.digest("hex"));
+  ' "$DEVNET_ARTIFACT_KEY" "$1" "$HARDHAT_PORT" "$DEVNET_DIR/hardhat/hub_address" \
+    "$REPO_ROOT/packages/evm-module/deployments/localhost_contracts.json"
+}
+
 start_hardhat() {
   local pidfile="$DEVNET_DIR/hardhat.pid"
-  local existing_pid
-
-  existing_pid=$(refresh_hardhat_pidfile || true)
-  if [ -n "$existing_pid" ]; then
-    log "Hardhat node already running (PID $existing_pid)"
-    return 0
+  if ! command -v lsof >/dev/null 2>&1; then
+    log "ERROR: Install lsof to verify Hardhat listener ownership before starting the devnet."
+    return 1
   fi
-
-  log "Starting Hardhat node on port $HARDHAT_PORT..."
+  local existing_pid marker="$DEVNET_DIR/hardhat/deployed"
   mkdir -p "$DEVNET_DIR/hardhat"
-
   cd "$REPO_ROOT/packages/evm-module"
-
-  # Remove stale deployment artifacts + marker so the fresh chain starts clean
-  rm -f "$REPO_ROOT/packages/evm-module/deployments/hardhat_contracts.json"
-  rm -f "$REPO_ROOT/packages/evm-module/deployments/localhost_contracts.json"
-  rm -f "$DEVNET_DIR/hardhat/deployed"
 
   # Focused smoke check for the devnet config itself: compile with it DIRECTLY
   # before booting anything. A typo in the config, a base-config shape drift
@@ -250,6 +289,27 @@ start_hardhat() {
     tail -20 "$DEVNET_DIR/hardhat/compile.log" >&2
     exit 1
   fi
+
+  DEVNET_ARTIFACT_KEY=$(hardhat_artifact_key) || return 1
+  existing_pid=$(refresh_hardhat_pidfile || true)
+  if [ -n "$existing_pid" ]; then
+    if [ -s "$marker" ] &&
+        [ -s "$DEVNET_DIR/hardhat/hub_address" ] && [ -s deployments/localhost_contracts.json ] &&
+        [ "$(cat "$marker")" = "$(hardhat_deployment_key "$existing_pid")" ] &&
+        [ "$(find_hardhat_pid_by_port || true)" = "$existing_pid" ]; then
+      log "Hardhat node already running (PID $existing_pid), deployed artifacts unchanged"
+      return 0
+    fi
+    log "Hardhat deployment is stale or unverified. Restarting the local chain."
+    stop_owned_hardhat "$existing_pid" || return 1
+  fi
+  if ! hardhat_port_free; then
+    log "ERROR: port $HARDHAT_PORT already occupied. Refusing to replace the deployment."
+    return 1
+  fi
+  log "Starting Hardhat node on port $HARDHAT_PORT..."
+  rm -f deployments/hardhat_contracts.json deployments/localhost_contracts.json
+  rm -f "$marker" "$DEVNET_DIR/hardhat/hub_address"
 
   # --config "$HARDHAT_CONFIG" (defined up top): devnet-only solc 0.8.24 + cancun.
   # The full rationale lives in packages/evm-module/hardhat.devnet.config.ts.
@@ -298,6 +358,10 @@ start_hardhat() {
          -X POST -H "Content-Type: application/json" \
          -d '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' \
          > /dev/null 2>&1; then
+      if [ "$(find_hardhat_pid_by_port || true)" != "$hh_pid" ]; then
+        log "ERROR: cannot verify the new Hardhat listener on port $HARDHAT_PORT"
+        return 1
+      fi
       log "Hardhat node ready"
       enable_hardhat_interval_mining
       return 0
@@ -412,8 +476,8 @@ deploy_contracts() {
   fi
 
   if [ -z "$hub_addr" ]; then
-    log "WARNING: Could not extract Hub address. Check $DEVNET_DIR/hardhat/deploy.log"
-    hub_addr="0x0000000000000000000000000000000000000000"
+    log "ERROR: Missing Hub address. Check $DEVNET_DIR/hardhat/deploy.log"
+    return 1
   fi
 
   echo "$hub_addr" > "$DEVNET_DIR/hardhat/hub_address"
@@ -452,7 +516,20 @@ deploy_contracts() {
     " 2>&1 | while read -r line; do log "$line"; done
   fi
 
-  touch "$marker"
+  local deployed_key
+  deployed_key=$(hardhat_artifact_key) || return 1
+  if [ "$deployed_key" != "$DEVNET_ARTIFACT_KEY" ]; then
+    log "ERROR: Contract artifacts changed during deployment. Run start again."
+    return 1
+  fi
+  local pid
+  pid=$(cat "$DEVNET_DIR/hardhat.pid") || return 1
+  if [ -z "$pid" ] || [ "$(find_hardhat_pid_by_port || true)" != "$pid" ]; then
+    log "ERROR: Hardhat listener changed during deployment."
+    return 1
+  fi
+  hardhat_deployment_key "$pid" > "$marker.tmp" || return 1
+  mv "$marker.tmp" "$marker" || return 1
   log "Contracts deployed. Hub address: $hub_addr"
 }
 
@@ -1575,8 +1652,7 @@ cmd_start() {
   # Stop any already-running devnet nodes so they pick up the config we are about to write
   stop_devnet_nodes_only
 
-  # The chain was just freshly deployed (start_hardhat wiped the deployment
-  # artifacts + marker above), so ANY persisted per-node store state is STALE —
+  # The chain may have been freshly deployed. Persisted state can be stale —
   # it references the OLD chain. The critical case: a node's store still holds
   # the `dkg:contextGraphOnChainId` triple from a previous run, so
   # `registerContextGraph` below short-circuits on a stale "already registered"
@@ -2097,11 +2173,9 @@ cmd_stop() {
   local pid
   pid=$(refresh_hardhat_pidfile || true)
   if [ -n "$pid" ]; then
-    kill "$pid" 2>/dev/null || true
+    stop_owned_hardhat "$pid" || return 1
     log "Stopped Hardhat (PID $pid)"
-    sleep 1
   fi
-  rm -f "$DEVNET_DIR/hardhat.pid"
 
   stop_blazegraph
   stop_oxigraph_servers
