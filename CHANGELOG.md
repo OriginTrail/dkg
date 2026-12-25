@@ -352,6 +352,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   `GET /api/context-graphs/pending-redeliveries` lists them, and `POST
   /api/context-graph/{id}/redeliver-approval` sends one again. Before, the
   list was always empty. (#NNNN)
+- When the dashboard can't read a memory layer, it says so and offers to read
+  it again. Before, the layer looked empty. A join request you have answered
+  disappears from every place at once, and the discount shown belongs to the
+  last publish. (#4502)
 - The dashboard lists the publishes made through the publish queue, too, with
   their transactions. The panel at the bottom says when it can't load instead
   of looking empty. (#NNNN)

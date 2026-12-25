@@ -79,7 +79,7 @@ import { swmKaWriteLockKey, withKeyedLocks, workspacePublicQuadsDigest } from '@
 import { ethers } from 'ethers';
 
 import { parseNQuads } from '../dkg-agent-utils.js';
-import { keepLaterShareThanListedV1, laterShareOutlivesRowV1 } from '../internal/later-share-than-listed.js';
+import { endRowBesideLaterShareV1, keepLaterShareThanListedV1, restoreSealsBesideLaterSharesV1 } from '../internal/later-share-than-listed.js';
 import type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from
   './public-catalog-native-committed-head-token-v1.js';
 export type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from
@@ -1277,9 +1277,11 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         cause: unknown,
         failureStage: 'semantic transition' | 'catalog applied-head precommit',
       ): Promise<void> => {
-        if (!semanticMutationAttempted) return;
         try {
-          await restoreSemanticTransitionV1(this.options.store, transitionJournal.filter((place) => !kept.has(place)));
+          if (semanticMutationAttempted) {
+            await restoreSemanticTransitionV1(this.options.store, transitionJournal.filter((place) => !kept.has(place)));
+          }
+          await restoreSealsBesideLaterSharesV1(this.options.store, kept);
         } catch (rollbackCause) {
           fail(
             'catalog-native-receiver-activation',
@@ -1291,10 +1293,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
       try {
         for (const [index, removal] of plannedRemovals.entries()) {
           throwIfAborted(signal);
-          if (await laterShareOutlivesRowV1(this.options.store, trustedCatalogScope, transitionJournal[index]!, endedRows[index]!)) {
-            kept.add(transitionJournal[index]!);
-            continue;
-          }
+          if (await endRowBesideLaterShareV1(this.options.store, trustedCatalogScope, transitionJournal[index]!, kept, endedRows[index]!)) continue;
           semanticMutationAttempted = true;
           const outcome = await deactivateExactOwnedPublicProjection(this.options.store, removal);
           if (outcome === 'removed') removedRows.push(removal);
