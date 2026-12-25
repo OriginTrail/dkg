@@ -67,7 +67,7 @@ A core that already ACK-signed the abandoned draft declines its replacement tran
 
 | `code` | What happened | What to do |
 |---|---|---|
-| `PROMOTE_RETRYABLE_FAILURE` | Something the share depends on was temporarily unavailable, so the share did not complete. | Observe the recovery job when owned; otherwise wait for the prerequisite and retry the same asset. |
+| `PROMOTE_RETRYABLE_FAILURE` | Something the share depends on was temporarily unavailable, so the share did not complete. | Observe the recovery job when owned; otherwise wait for the prerequisite and retry the same asset. If `causeCode` is `SNAPSHOT_STORAGE_CAPACITY` or `DISK_FULL`, the node lacks room: free some first. |
 | `KA_SHARE_INVENTORY_SIGNER_UNAVAILABLE` | The graph requires a signed inventory head, but the node cannot sign as this asset’s author. | Configure that local or external author signer, then retry the same sealed asset. No recovery owner was admitted and WM was not consumed. |
 | `SWM_INVENTORY_TOO_LARGE` | The author's signed share inventory in this graph reached its size limit while the share was processed. The job stays `failed` with `lastError.code: fatal`. | Keep the original job ID. Once assets have left the inventory (publishing removes them from a public graph's inventory), recover that same job and wait for its succeeded receipt before publishing it. In a registered private graph assets stay in the inventory, which holds up to 1,000,000 of them per author; at that limit, share into another graph. |
 | `PROMOTE_POST_COMMIT_FAILURE` | Shared Working Memory was written, but a step after it failed. | Observe the recovery job; the worker repairs the same operation automatically. If `causeCode` is `SNAPSHOT_STORAGE_CAPACITY` or `DISK_FULL`, the node lacks room: free some first. |
@@ -122,7 +122,7 @@ Durable synchronous sharing requires an available share worker and a store suppo
 
 ### Refused draft changes: `recoveryReason`
 
-`409 KA_PROMOTE_RECOVERY_REQUIRED` means that the node will not change the asset's draft because it cannot confirm that an earlier share finished. `recoveryReason` in the response, and in the daemon log event `knowledge_asset_recovery_required`, names the first check that failed. It is a diagnostic: `retryAction` and `retryPhase` are the same for every reason.
+`409 KA_PROMOTE_RECOVERY_REQUIRED` means that the node will not change the asset's draft because it cannot confirm that an earlier share finished. `recoveryReason` in the response, and in the daemon log event `knowledge_asset_recovery_required`, names the first check that failed. It is a diagnostic: `retryAction` and `retryPhase` are the same for every reason. When the node lacked room on its disk, the response also has the `causeCode` `SNAPSHOT_STORAGE_CAPACITY` or `DISK_FULL`: free some first.
 
 | `recoveryReason` | What the node found |
 |---|---|

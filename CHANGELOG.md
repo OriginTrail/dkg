@@ -486,12 +486,6 @@ All notable changes to the DKG V10 node are documented here. The format is based
   `SNAPSHOT_STORAGE_CAPACITY`, and so do `lastError` of the share job and the
   node's log. Before, only the fixed text of the code was there. Codes and
   statuses stay the same.
-- A new asset gets a number of its own also when the disk is full. Before, the
-  node could give out a number it had not been able to save, and gave it out
-  again later. The next create then answered `409 KA_SLOT_ALREADY_CLAIMED`, or,
-  in another context graph, made a second asset with the same UAL. Now the
-  create fails with `database or disk is full` and can be repeated once there is
-  room.
 - When the node can't save a new time limit for shared memory
   (`PUT /api/settings/shared-memory-ttl`), it now goes on with the old one.
   Before, it answered with an error but used the new limit until the next
@@ -499,12 +493,17 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - `GET /api/diagnostics/rpc-usage` names four chain reads that it used to count
   as `other`: `chronos.startTime`, `chronos.epochLength`,
   `authorityProjection.absentNameHead` and
-  `authorityProjection.absentNameAnchor`. The list of labels is version 8.
+  `authorityProjection.absentNameAnchor`. The list of labels is version 8, and
+  `kas.getMerkleRootAuthorByIndex` is new in it. A client that checks the exact
+  list needs the new one.
 - A page of 1,000 EPCIS events, the largest size, links to the next page.
   Before, the answer looked complete after the first 1,000 events.
 - A proof that starts right after the worker that calculates proofs has crashed
   no longer fails with it. Before, the late end of the old worker cancelled the
   new proof, and the new worker was never stopped.
+- A version of an asset that is shared while an older one is being published or
+  updated stays in shared memory, on the node that publishes and on those that
+  receive it.
 - A node that was off no longer shows an old version of an asset beside the
   published one after it comes back. The shares it missed can arrive after the
   published state. One that a later published version has overtaken is no longer
