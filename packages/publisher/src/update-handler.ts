@@ -31,6 +31,7 @@ import { hasValidGraphScopedContent } from './graph-publish-envelope.js';
 import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
 import { dropPublishedShare } from './newer-catalog-share.js';
 import { isReceivedUpdateByNewOwner } from './update-by-new-owner.js';
+import { inheritedAccessPolicy, storedPrivateContent } from './inherited-access-policy.js';
 import {
   promoteUpdatedKaToPerCgId,
   resolveUalByBatchId,
@@ -678,8 +679,8 @@ export class UpdateHandler {
     const byNewOwner = verifiedAuthorAddress !== undefined && await isReceivedUpdateByNewOwner(
       this.chain, this.store, recorded, verifiedAuthorAddress, (message) => this.log.warn(ctx, message));
     const kept: Partial<typeof prior> = byNewOwner ? {} : prior;
-    const accessPolicy = kept.accessPolicy
-      ?? (graphUpdate.privateTripleCount > 0 ? 'ownerOnly' : 'public');
+    const accessPolicy = inheritedAccessPolicy(
+      { accessPolicy: kept.accessPolicy, hasPrivateContent: kept.hasPrivateContent ?? false }, graphUpdate.privateTripleCount > 0);
     const metadata = generateGraphKnowledgeAssetMetadata(
       {
         ual: graphUpdate.scope.ual,
@@ -817,6 +818,7 @@ export class UpdateHandler {
     ual: string,
   ): Promise<{
     accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
+    hasPrivateContent: boolean;
     allowedPeers: string[];
     publisherPeerId?: string;
     authorAddress?: string;
@@ -825,9 +827,10 @@ export class UpdateHandler {
     contentScopeVersion?: number;
   }> {
     const result = await this.store.query(
-      `SELECT ?policy ?allowedPeer ?publisherPeerId ?attributedTo ?subGraphName ?version ?scopeVersion WHERE {
+      `SELECT ?policy ?privateCount ?allowedPeer ?publisherPeerId ?attributedTo ?subGraphName ?version ?scopeVersion WHERE {
          GRAPH <${metaGraph}> {
            OPTIONAL { <${ual}> <${DKG_NS}accessPolicy> ?policy }
+           OPTIONAL { <${ual}> <${DKG_NS}privateTripleCount> ?privateCount }
            OPTIONAL { <${ual}> <${DKG_NS}allowedPeer> ?allowedPeer }
            OPTIONAL { <${ual}> <${DKG_NS}publisherPeerId> ?publisherPeerId }
            OPTIONAL { <${ual}> <${PROV_NS}wasAttributedTo> ?attributedTo }
@@ -837,7 +840,7 @@ export class UpdateHandler {
          }
        }`,
     );
-    if (result.type !== 'bindings') return { allowedPeers: [] };
+    if (result.type !== 'bindings') return { hasPrivateContent: false, allowedPeers: [] };
     const allowedPeers = new Set<string>();
     let accessPolicy: 'public' | 'ownerOnly' | 'allowList' | undefined;
     let publisherPeerId: string | undefined;
@@ -869,12 +872,9 @@ export class UpdateHandler {
     }
     return {
       accessPolicy,
+      hasPrivateContent: storedPrivateContent(result.bindings.map((row) => stripRdfLiteral(row['privateCount']))),
       allowedPeers: [...allowedPeers],
-      publisherPeerId,
-      authorAddress,
-      subGraphName,
-      assertionVersion,
-      contentScopeVersion,
+      publisherPeerId, authorAddress, subGraphName, assertionVersion, contentScopeVersion,
     };
   }
 

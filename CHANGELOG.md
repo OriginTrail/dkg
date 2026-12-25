@@ -481,6 +481,9 @@ the stored formats, so a node updates from 10.2.4 by restarting.
   (`PUT /api/settings/shared-memory-ttl`), it now goes on with the old one.
   Before, it answered with an error but used the new limit until the next
   start.
+- The access policy of an update that names none is now worked out by one rule,
+  on the publishing node and on nodes that receive the update. The rule takes
+  the content of both versions into account. (#4512)
 
 ### Documentation
 

@@ -117,6 +117,7 @@ describe('UpdateHandler graph-scoped updates', () => {
 
   async function seedPriorMetadata(options: {
     accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
+    privateTripleCount?: number;
     subGraphName?: string;
   } = {}): Promise<void> {
     const accessPolicy = options.accessPolicy ?? 'allowList';
@@ -126,6 +127,9 @@ describe('UpdateHandler graph-scoped updates', () => {
       { subject: UAL, predicate: `${DKG}accessPolicy`, object: `"${accessPolicy}"`, graph: META },
       ...(accessPolicy === 'allowList'
         ? [{ subject: UAL, predicate: `${DKG}allowedPeer`, object: '"peer-a"', graph: META }]
+        : []),
+      ...(options.privateTripleCount !== undefined
+        ? [{ subject: UAL, predicate: `${DKG}privateTripleCount`, object: `"${options.privateTripleCount}"^^<${XSD}integer>`, graph: META }]
         : []),
       ...(options.subGraphName
         ? [{ subject: UAL, predicate: `${DKG}subGraphName`, object: `"${options.subGraphName}"`, graph: META }]
@@ -467,6 +471,29 @@ describe('UpdateHandler graph-scoped updates', () => {
     expect(policies).toMatchObject({
       type: 'bindings',
       bindings: [{ policy: '"ownerOnly"' }],
+    });
+  });
+
+  it.each([
+    { label: 'gives the first private triples the default for private content', stored: 0, received: 1, expected: 'ownerOnly' },
+    { label: 'does the same if the version before has no private count', stored: undefined, received: 1, expected: 'ownerOnly' },
+    { label: 'keeps public if the version before had private triples', stored: 2, received: 1, expected: 'public' },
+    { label: 'keeps public if the update has no private triples', stored: 0, received: 0, expected: 'public' },
+  ])('$label', async ({ stored, received, expected }) => {
+    await seedPriorMetadata({ accessPolicy: 'public', privateTripleCount: stored });
+    const publicQuads: Quad[] = [{ subject: 'urn:new', predicate: 'urn:p:value', object: '"new"', graph: '' }];
+    const privateQuads: Quad[] = [{ subject: 'urn:secret', predicate: 'urn:p:value', object: '"hidden"', graph: '' }];
+
+    await handler.handle(message(publicQuads, privateQuads.slice(0, received)), 'forwarding-peer');
+
+    const rows = await store.query(
+      `SELECT ?version ?policy WHERE { GRAPH <${META}> {
+        <${UAL}> <${DKG}assertionVersion> ?version ; <${DKG}accessPolicy> ?policy .
+      } }`,
+    );
+    expect(rows).toMatchObject({
+      type: 'bindings',
+      bindings: [{ version: `"2"^^<${XSD}integer>`, policy: `"${expected}"` }],
     });
   });
 
