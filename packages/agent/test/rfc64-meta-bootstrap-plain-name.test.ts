@@ -456,6 +456,100 @@ describe('RFC-64 metadata bootstrap of a plain-named graph this node asked to jo
     expect(node.localApprovedAgentByCG.get(NAME)).toBe(first.toLowerCase());
   });
 
+  /** Two local agents ask, the first one while the second one's request is on its way. */
+  async function twoAsk(node: Node, first: () => Promise<unknown>, second: () => Promise<unknown>) {
+    const one = localAgentAddress(node);
+    const two = (await node.registerAgent('second-member')).agentAddress;
+    const ends = [Promise.withResolvers<void>(), Promise.withResolvers<void>()] as const;
+    const onTheWay = [Promise.withResolvers<void>(), Promise.withResolvers<void>()] as const;
+    node.peerResolver = { connect: async () => { throw new Error('no route'); } };
+    node.messenger = { sendReliable: async (_peer: string, _protocol: string, payload: Uint8Array) => {
+      const { delegation } = JSON.parse(new TextDecoder().decode(payload));
+      const index = delegation.agentAddress.toLowerCase() === one.toLowerCase() ? 0 : 1;
+      onTheWay[index].resolve();
+      await ends[index].promise;
+      return index === 0 ? first() : second();
+    } };
+    const ask = async (address: string) => node.forwardJoinRequest(
+      NAME, await node.signJoinRequest(NAME, address), undefined, CURATOR_PEER_ID,
+    );
+    const asking = [ask(one)];
+    await onTheWay[0].promise;
+    asking.push(ask(two));
+    await onTheWay[1].promise;
+    expect(node.localApprovedAgentByCG.get(NAME)).toBe(two.toLowerCase());
+    for (const index of [0, 1] as const) {
+      ends[index].resolve();
+      await asking[index];
+    }
+    return { one: one.toLowerCase() };
+  }
+
+  it('installs it from the chain when the requests of two agents failed one after the other', async () => {
+    const subject = await subscriber({ before: (node) => twoAsk(node, refused, unsendable) });
+
+    expect(subject.node.localApprovedAgentByCG.has(NAME)).toBe(false);
+    await expect(subject.subscribeProved()).resolves.toBe('chain-attested');
+  });
+
+  it('goes back to the first agent when only the second one\'s request failed', async () => {
+    const subject = await subscriber();
+    const { one } = await twoAsk(subject.node, accepted, refused);
+
+    expect(subject.node.localApprovedAgentByCG.get(NAME)).toBe(one);
+  });
+
+  it('does not go back to an agent whose request the curator rejected meanwhile', async () => {
+    const subject = await subscriber();
+    const { node } = subject;
+    await twoAsk(node, accepted, async () => {
+      const member = localAgentAddress(node);
+      const { requestGeneration } = await node.readRequesterJoinRequestState(NAME, member);
+      await expect(node.finalizeRequesterJoinRejection({
+        contextGraphId: NAME, agentAddress: member, requestGeneration,
+        expectedCuratorPeerId: CURATOR_PEER_ID, source: 'join-rejected',
+      })).resolves.toBe(true);
+      return refused();
+    });
+
+    expect(node.localApprovedAgentByCG.has(NAME)).toBe(false);
+  });
+
+  it('goes back to an approval that has no request on record', async () => {
+    const subject = await subscriber();
+    const { node } = subject;
+    const first = localAgentAddress(node).toLowerCase();
+    // As a start restores it from the membership an older version saved.
+    node.localApprovedAgentByCG.set(NAME, first);
+    const second = (await node.registerAgent('second-member')).agentAddress;
+    node.messenger = { sendReliable: refused };
+    node.peerResolver = { connect: async () => { throw new Error('no route'); } };
+
+    await node.forwardJoinRequest(NAME, await node.signJoinRequest(NAME, second), undefined, CURATOR_PEER_ID);
+
+    expect(node.localApprovedAgentByCG.get(NAME)).toBe(first);
+  });
+
+  it.each([
+    ['takes the entry back', false],
+    ['keeps the entry of an approval', true],
+  ])('%s when the join state cannot be put back after a failed request', async (_label, approvedMeanwhile) => {
+    const subject = await subscriber();
+    const { node } = subject;
+    const member = localAgentAddress(node);
+    vi.spyOn(node, 'restoreRequesterJoinStateAfterFailedForward').mockRejectedValue(new Error('store closed'));
+
+    await expect(askToJoin(node, async () => {
+      if (approvedMeanwhile) {
+        const { requestGeneration } = await node.readRequesterJoinRequestState(NAME, member);
+        await node.applyRequesterJoinDecision(NAME, member, requestGeneration, 'approved', CURATOR_PEER_ID);
+      }
+      return refused();
+    })).rejects.toThrow('store closed');
+
+    expect(node.localApprovedAgentByCG.get(NAME)).toBe(approvedMeanwhile ? member.toLowerCase() : undefined);
+  });
+
   it('keeps the entry of an approval that arrives before the request ends in an error', async () => {
     const subject = await subscriber();
     const { node } = subject;
