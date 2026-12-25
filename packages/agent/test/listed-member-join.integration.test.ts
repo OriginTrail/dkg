@@ -590,7 +590,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await listing()).toMatchObject({ kind: 'listed', agents: [member.address, expect.any(String), expect.any(String)] });
     Reflect.set(member.agent, 'defaultAgentAddress', second.agentAddress);
     expect(await listing()).toMatchObject({ kind: 'listed', agents: [second.agentAddress, member.address, third.agentAddress] });
-    await member.agent.signJoinRequest(contextGraphId, third.agentAddress);
+    await member.agent.rememberJoinIntent(contextGraphId, third.agentAddress);
     expect(await listing()).toMatchObject({
       kind: 'listed', agents: [third.agentAddress, second.agentAddress, member.address],
     });
@@ -611,34 +611,50 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(read).not.toHaveBeenCalled();
   }, 60_000);
 
-  it('forgets the agent it signed for when the curator\'s node did not take the request', async () => {
+  it('remembers the agent it asks for only while the request or its approval stands', async () => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
     const member = await startNode('Member', chain);
+    await connect(member.agent, curator.agent);
     const { contextGraphId } = await privateGraph(curator.agent, curator.address, { allowedAgents: [member.address] });
     member.agent.setContextGraphSubscription(contextGraphId, { subscribed: true, synced: false });
+    const own = member.address.toLowerCase();
     const intents = Reflect.get(member.agent, 'localApprovedAgentByCG') as Map<string, string>;
-    const forward = vi.spyOn(member.agent, 'forwardJoinRequest')
-      .mockResolvedValue({ delivered: 0, errors: ['busy'], refusal: 'busy' });
+    const messenger = Reflect.get(member.agent, 'messenger') as {
+      sendReliable(peerId: string, protocol: string, payload: Uint8Array, options?: object): Promise<unknown>;
+    };
+    const deliver = messenger.sendReliable.bind(messenger);
+    const request = vi.spyOn(messenger, 'sendReliable').mockResolvedValue({
+      delivered: true, response: new TextEncoder().encode(JSON.stringify({ ok: false, error: 'busy' })),
+    });
     const send = () => member.agent.sendListedMemberJoin(contextGraphId, member.address, curator.agent.peerId);
     expect(await send()).toEqual({ accepted: false, reason: 'busy' });
     expect(intents.has(contextGraphId)).toBe(false);
     // A choice made before stays.
-    intents.set(contextGraphId, member.address.toLowerCase());
+    intents.set(contextGraphId, own);
     await send();
-    expect(intents.has(contextGraphId)).toBe(true);
+    expect(intents.get(contextGraphId)).toBe(own);
     // So does another agent's, also after an error.
     intents.set(contextGraphId, '0x1');
-    forward.mockRejectedValueOnce(new Error('store busy'));
-    expect(await send()).toEqual({ accepted: false, reason: 'store busy' });
+    request.mockRejectedValueOnce(new Error('connection lost'));
+    expect(await send()).toEqual({ accepted: false, reason: expect.stringContaining('connection lost') });
     expect(intents.get(contextGraphId)).toBe('0x1');
-    // Without a profile nothing is signed, the choice stays, and the user is told why.
-    intents.set(contextGraphId, member.address.toLowerCase());
+    // Without a profile no request goes out, the choice stays, and the user is told why.
+    const sent = request.mock.calls.length;
     vi.spyOn(member.agent, 'ensureProfilePublished').mockRejectedValueOnce(new Error('profile not out'));
     expect(await send()).toEqual({ accepted: false, reason: 'profile not out' });
-    expect(intents.get(contextGraphId)).toBe(member.address.toLowerCase());
-    forward.mockResolvedValue({ delivered: 0, queued: true, errors: [] });
-    expect(await send()).toEqual({ accepted: true });
+    expect(request).toHaveBeenCalledTimes(sent);
+    expect(intents.get(contextGraphId)).toBe('0x1');
+    // The curator approves, but its answer to the request is lost on the way.
+    intents.delete(contextGraphId);
+    request.mockImplementationOnce(async (...args) => {
+      await deliver(...args);
+      await eventually(() => joinState(member.agent, contextGraphId, member.address), isApproved);
+      throw new Error('connection lost');
+    });
+    expect(await send()).toEqual({ accepted: false, reason: expect.stringContaining('connection lost') });
+    expect(await joinState(member.agent, contextGraphId, member.address)).toMatchObject({ status: 'approved' });
+    expect(intents.get(contextGraphId)).toBe(own);
   }, 60_000);
 
   it('proves a node only for a graph its own wallet still curates', async () => {

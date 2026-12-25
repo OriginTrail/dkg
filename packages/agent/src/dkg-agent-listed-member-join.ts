@@ -365,35 +365,30 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
     }
   }
 
-  /** The ordinary join request, to a peer that has proved it is the curator's. */
+  /**
+   * The ordinary join request, to a peer that has proved it is the curator's.
+   * One that did not go out leaves the agent remembered for this graph as it was
+   * (`rememberJoinIntent`).
+   */
   async sendListedMemberJoin(
     this: DKGAgent,
     contextGraphId: string,
     agentAddress: string,
     curatorPeerId: string,
   ): Promise<{ accepted: true } | { accepted: false; reason: string }> {
-    let previousIntent = this.localApprovedAgentByCG.get(contextGraphId);
-    let reason: string;
     try {
       // As the request-join route does: no request before this node's profile is out.
       await this.ensureProfilePublished();
       if (!this.awaitsSubscribedMetadata(contextGraphId)) return { accepted: false, reason: 'the graph no longer waits for it' };
-      previousIntent = this.localApprovedAgentByCG.get(contextGraphId);
       const delegation = await this.signJoinRequest(contextGraphId, agentAddress);
       const result = await this.forwardJoinRequest(
         contextGraphId, delegation, this.localAgents.get(agentAddress)?.name, curatorPeerId, { automatic: true },
       );
       if (result.delivered > 0 || result.queued === true || result.alreadyMember === true) return { accepted: true };
-      reason = result.refusal ?? result.errors[0] ?? 'no reason given';
+      return { accepted: false, reason: result.refusal ?? result.errors[0] ?? 'no reason given' };
     } catch (error: unknown) {
-      reason = reasonOf(error);
+      return { accepted: false, reason: reasonOf(error) };
     }
-    // Signing recorded the agent as this graph's; without a request the earlier choice stands.
-    if (this.localApprovedAgentByCG.get(contextGraphId) === agentAddress.toLowerCase()) {
-      if (previousIntent === undefined) this.localApprovedAgentByCG.delete(contextGraphId);
-      else this.localApprovedAgentByCG.set(contextGraphId, previousIntent);
-    }
-    return { accepted: false, reason };
   }
 
   /**
