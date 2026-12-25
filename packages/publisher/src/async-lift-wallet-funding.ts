@@ -35,6 +35,12 @@
  * A wallet that is back and refused again within an hour goes on from the wait it came from, also
  * after a reading that showed enough (#3639): an endpoint can keep refusing what a balance covers.
  *
+ * The refused transaction need not be the publication: the Context Graph's registration before it is
+ * paid by the node's primary wallet, and such a refusal names that wallet. Only the named wallet is
+ * kept out then. The wallet that claimed the job goes on claiming, so nothing would hold the job
+ * back: its next retry waits as long as the refused wallet does. Several jobs can wait for the same
+ * registration, so a refusal during that wait joins it, and only one after it doubles the wait.
+ *
  * State is in memory. After a restart a wallet that is still short is refused once more before
  * it is kept out again; the refused job itself keeps its retry schedule in the store.
  */
@@ -70,7 +76,7 @@ interface WalletExclusion {
   /** No claim and no new reading before this. */
   until: number;
   /** The cost the node stated for the refused transaction. */
-  readonly requiredNativeWei?: bigint;
+  requiredNativeWei?: bigint;
   /** Carried by the refusal or read right after it: a later reading above it shows a top-up. */
   balancesAtRefusal?: AsyncLiftWalletBalances;
 }
@@ -90,6 +96,7 @@ interface WalletFundingRecord {
 }
 
 export class AsyncLiftWalletFunding {
+  /** By lower-case id: a refusal can name a wallet in another spelling than the queue does. */
   private readonly wallets = new Map<string, WalletFundingRecord>();
   /** When the last publication known to have reached the chain was sent, by any wallet. */
   private lastPaidAt = 0;
@@ -104,7 +111,7 @@ export class AsyncLiftWalletFunding {
   /** May this wallet claim the candidate job now? Synchronous; it may start a reading. */
   mayClaim(walletId: string): boolean {
     const now = this.options.now();
-    const wallet = this.wallets.get(walletId);
+    const wallet = this.wallets.get(walletId.toLowerCase());
     const excluded = wallet?.excluded;
     if (!wallet || !excluded) return true;
     if (now < excluded.until) return false;
@@ -123,11 +130,40 @@ export class AsyncLiftWalletFunding {
     return true;
   }
 
-  /** The chain refused this wallet's publication for funds, definitively. */
-  recordRefusal(walletId: string, error: unknown): void {
+  /**
+   * The chain refused, for funds and definitively, a transaction of the job this wallet claimed. The
+   * wallet the refusal names is kept out, by default the claiming one. Returns the time before which
+   * the job must not run again: `0` when the claiming wallet's own wait paces it.
+   */
+  recordRefusal(claimedBy: string, error: unknown): number {
+    const named = walletNamedByRefusal(error);
+    const claimantRefused = named === undefined || named.toLowerCase() === claimedBy.toLowerCase();
+    if (claimantRefused) {
+      this.keepOut(claimedBy, error);
+      return 0;
+    }
+    return this.joinRunningWait(named, error) ?? this.keepOut(named, error);
+  }
+
+  /**
+   * Another job was refused for a wallet that is waiting already: the same shortage, seen again. The
+   * wait stays as it is, and so do the balances of the first refusal; the highest stated cost counts.
+   * Returns when the wait ends, or `undefined` when none is running.
+   */
+  private joinRunningWait(walletId: string, error: unknown): number | undefined {
+    const running = this.wallets.get(walletId.toLowerCase())?.excluded;
+    if (!running || this.options.now() >= running.until) return undefined;
+    const cost = refusedTransactionCostWei(error);
+    if (cost !== undefined && cost > (running.requiredNativeWei ?? 0n)) running.requiredNativeWei = cost;
+    return running.until;
+  }
+
+  /** Keep this wallet out of claims for its next wait. Returns when that wait ends. */
+  private keepOut(walletId: string, error: unknown): number {
     const now = this.options.now();
     const wallet = this.walletRecord(walletId);
-    const prior = wallet.excluded;
+    // A wallet outside the queue never claims, so nothing else ends its exclusion.
+    const prior = wallet.excluded && now - wallet.excluded.until < WALLET_FUNDING_EVIDENCE_TTL_MS ? wallet.excluded : undefined;
     const cameBack = wallet.cameBack;
     const cooldownMs = nextCooldownMs(prior
       ?? (cameBack && now - cameBack.at < WALLET_FUNDING_EVIDENCE_TTL_MS ? cameBack : undefined));
@@ -150,6 +186,7 @@ export class AsyncLiftWalletFunding {
         pca: balances.pca ?? null,
       };
     });
+    return exclusion.until;
   }
 
   /** A publication reached the chain, so some wallet could pay for it when it was sent. */
@@ -187,10 +224,11 @@ export class AsyncLiftWalletFunding {
   }
 
   private walletRecord(walletId: string): WalletFundingRecord {
-    let wallet = this.wallets.get(walletId);
+    const key = walletId.toLowerCase();
+    let wallet = this.wallets.get(key);
     if (!wallet) {
       wallet = {};
-      this.wallets.set(walletId, wallet);
+      this.wallets.set(key, wallet);
     }
     return wallet;
   }
@@ -286,6 +324,19 @@ function balancesCarriedByRefusal(error: unknown, walletId: string): AsyncLiftWa
       if (own) return { native: weiOrNull(own.nativeWei), trac: weiOrNull(own.tracWei) };
     } catch {
       // A refusal is recorded on the failure path: an unreadable one carries nothing.
+    }
+  }
+  return undefined;
+}
+
+/** The wallet a refusal names as the one that could not pay; the chain adapter names it for a registration. */
+function walletNamedByRefusal(error: unknown): string | undefined {
+  for (const current of errorChain(error)) {
+    try {
+      const named = (current as { refusedWalletAddress?: unknown }).refusedWalletAddress;
+      if (typeof named === 'string' && named !== '') return named;
+    } catch {
+      // An unreadable refusal names no wallet.
     }
   }
   return undefined;

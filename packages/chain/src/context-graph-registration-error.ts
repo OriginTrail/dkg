@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { isChainRpcTransportError } from './chain-rpc-transport-error.js';
+import { isInsufficientFundsError } from './evm-adapter-errors.js';
 import { isTransactionNotSubmitted } from './transaction-submission.js';
 
 const DEFINITIVE_CONTEXT_GRAPH_REGISTRATION_ERROR_CODES = new Set([
@@ -71,4 +72,22 @@ export function markContextGraphRegistrationNotSubmitted(error: unknown): Error 
     new Error(failure.message, { cause: error }),
     { contextGraphRegistrationSubmitted: false as const },
   );
+}
+
+/**
+ * A registration refused for lack of native gas names the wallet that was to pay for it. That is
+ * the adapter's primary signer, while the publication waiting for the registration may be paid by
+ * another wallet, whose funds this refusal says nothing about. The address is a non-enumerable
+ * property and stays out of the message. The error is not replaced, so
+ * {@link classifyContextGraphRegistrationFailure} reads it as before. Any other error is untouched.
+ */
+export function nameRefusedRegistrationWallet<T>(error: T, walletAddress: string): T {
+  if (!(error instanceof Error) || !Object.isExtensible(error) || !isInsufficientFundsError(error)) return error;
+  Object.defineProperty(error, 'refusedWalletAddress', { configurable: true, enumerable: false, value: walletAddress });
+  try {
+    error.message = `The node's primary wallet cannot pay for registering the Context Graph: ${error.message}`;
+  } catch {
+    // A read-only message stays as it is.
+  }
+  return error;
 }
