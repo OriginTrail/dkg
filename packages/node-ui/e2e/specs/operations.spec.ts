@@ -72,18 +72,11 @@ test.describe('Operations View (rc.12 Observability)', () => {
     await expect(legend.getByText('Verify', { exact: true })).toBeVisible();
   });
 
-  test('operations list renders rows or an empty state', async ({ page }) => {
-    // A live devnet records real operations (publish/query/sync/gossip), so the
-    // panel may show rows OR — on a very quiet node — the empty state. Both are
-    // valid; assert the All-Operations surface resolves to one of them.
-    const empty = page.getByText('No operations recorded');
-    const rows = page.locator('table tbody tr');
-    await expect
-      .poll(async () =>
-        (await empty.isVisible().catch(() => false)) ||
-        (await rows.first().isVisible().catch(() => false)),
-      )
-      .toBe(true);
+  test('operations list shows the publish the setup made', async ({ page }) => {
+    // global-setup publishes one entity through this node before any spec runs.
+    await page.getByTitle('Filter by operation type').selectOption('publish');
+    await expect(page.locator('table tbody tr').first()).toContainText(/publish/i, { timeout: 20_000 });
+    await expect(page.getByText('No operations recorded')).toHaveCount(0);
   });
 
   test('switching to Hardware sub-tab shows hardware metrics shell', async ({ page }) => {
@@ -126,14 +119,23 @@ test.describe('Operations View (rc.12 Observability)', () => {
     await expect(page.getByText('Error hotspots')).toBeVisible();
   });
 
-  test('Errors sub-tab has time range selector', async ({ page }) => {
+  test('Errors sub-tab reads the time range that is chosen', async ({ page }) => {
     await page.locator('button').filter({ hasText: 'Errors' }).click();
-    await expect(page.getByText('Error hotspots')).toBeVisible();
+    const period = page.getByRole('combobox', { name: 'Period', exact: true });
+    await expect(period).toHaveValue('24h');
+    const read = page.waitForRequest((request) => {
+      const url = new URL(request.url());
+      return url.pathname.endsWith('/api/error-hotspots')
+        && url.searchParams.get('periodMs') === String(7 * 24 * 60 * 60_000);
+    }, { timeout: 15_000 });
+    await period.selectOption('7d');
+    await read;
+    await expect(period).toHaveValue('7d');
   });
 
   test('shows an operations total count', async ({ page }) => {
-    // Live node → the total is whatever has been recorded (≥ 0), not a fixed 0.
-    await expect(page.getByText(/\d+ total/).first()).toBeVisible();
+    // The setup's publish is counted, so the total is never 0.
+    await expect(page.getByText(/\b[1-9]\d* total/).first()).toBeVisible({ timeout: 20_000 });
   });
 
   test('Observability tab is closable', async ({ centerPanel }) => {

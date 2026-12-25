@@ -301,7 +301,7 @@ export class DkgMemorySearchManager implements MemorySearchManager {
           .query(plan.sparql, {
             contextGraphId: plan.contextGraphId,
             ...(plan.subGraphName !== undefined ? { subGraphName: plan.subGraphName } : {}),
-            view: plan.view, agentAddress,
+            view: plan.view, agentAddress, notReadyIsFinal: plan.view === 'shared-working-memory', // the other layers answer
             ...(options?.caller === 'hook' ? { once: true } : {}), // that caller waits 250 ms
           })
           .then(r => ({ plan, bindings: extractBindings(r), succeeded: true, error: undefined as unknown }))

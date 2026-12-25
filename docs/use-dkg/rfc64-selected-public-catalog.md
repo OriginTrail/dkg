@@ -219,10 +219,17 @@ private provider identities.
 Private VM recovery fails closed. The accepted roster must bind to the exact
 policy digest. The catalog author and the content provider must be current
 members. Content requests use the private V2 scoped protocols; the public V1
-protocols do not serve private data. If chain truth lists an author asset but
-the authorized catalog cannot supply its bytes, status reports
-`known-incomplete` with reason `no-authorized-provider`. The receiver does not
-use a public or curator fallback.
+protocols do not serve private data. The chain lists an author's assets for the
+whole graph, while a catalog covers one of its sub-graphs. An author asset
+without a row in the catalog is therefore accepted when the node already holds
+the exact finalized version, in whichever sub-graph. An asset that was
+transferred and then updated by its new owner can no longer be supplied by the
+former owner's catalog, even if that catalog still has a row for it. The new
+version must be held in the sub-graph that the catalog covers, and the former
+owner's row is not shown in shared memory. If the node does not hold the
+version, status reports `known-incomplete` with reason
+`no-authorized-provider`, and the head is tried again. The receiver does not use
+a public or curator fallback.
 
 Release 2 private VM recovery supports only the root catalog
 (`subGraphName: null`). A private named-subgraph catalog is rejected before any
@@ -561,9 +568,9 @@ node reports it as described below.
   Publishing itself is not refused: the asset is finalized as usual and only
   its catalog row waits. On a private graph registered on chain, a node that
   applies the graph's catalogs (see the 818 limit below) refuses an author's
-  head while one of the author's finalized assets has no row in it, so a full
-  catalog stops that author's lane on such nodes (completion reason
-  `no-authorized-provider`).
+  head while one of the author's finalized assets has no row in it and the node
+  does not hold its finalized version either, so a full catalog can stop that
+  author's lane on such nodes (completion reason `no-authorized-provider`).
 - **Authors with a catalog in one graph: 64.** A node tracks the catalog heads
   of at most 64 authors per graph. Catalog replay, which a node uses to catch
   up on a graph's catalog heads from its peers, covers at most 64 heads per

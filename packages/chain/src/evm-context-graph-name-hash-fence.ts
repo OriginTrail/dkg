@@ -14,7 +14,9 @@ import { CG_REGISTRY_MAX_SCAN_PAGES } from './evm-adapter-constants.js';
 import { activeRpcRequestAbortSignal, activeRpcRequestContext, withRpcRequestContext, withRpcRequestTimeout } from './rpc-request-transport.js';
 import { classifyRpcRetryDisposition } from './evm-adapter-rpc.js';
 import {
-  agreedContextGraphNameHash,
+  agreedNameOfEndpointsThatHaveTheGraph, rereadEmptyContextGraphName, waitForContextGraphSlotRead, type ContextGraphEndpointBlocks,
+} from './evm-context-graph-empty-name.js';
+import {
   answeredSoon,
   ContextGraphNameHashQuorumError,
   contextGraphRegistryAdvancedError,
@@ -526,6 +528,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const scanController = new AbortController();
     const slots: ContextGraphNameHashSlot[] = [];
     let nextId = firstId;
+    const blocks: ContextGraphEndpointBlocks = new Map();
     let failed = false;
     let firstFailure: unknown;
     const worker = async (): Promise<void> => {
@@ -539,6 +542,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
             contextGraphId,
             scanController.signal,
             highWaterSnapshot,
+            blocks,
           );
           slots.push({ id: contextGraphId, nameHash: currentHash });
         } catch (cause) {
@@ -658,11 +662,15 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     return this.dependencies.rpcUrls()[this.dependencies.providers().indexOf(provider)] ?? '';
   }
 
-  /** One slot from every covering provider; see agreedContextGraphNameHash for the rule. */
+  /**
+   * One slot from every covering provider; see agreedContextGraphNameHash for the rule.
+   * An empty name is read again in one block with the counter; `blocks` shares these blocks.
+   */
   async readCurrentNameHash(
     contextGraphId: bigint,
     signal?: AbortSignal,
     capturedHighWaterSnapshot?: ContextGraphNameHashProviderHighWaters,
+    blocks: ContextGraphEndpointBlocks = new Map(),
   ): Promise<string | null> {
     await this.dependencies.initialize();
     const cgs = this.dependencies.requireContextGraphStorage();
@@ -675,13 +683,21 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       ([, highWater]) => highWater >= contextGraphId,
     );
     signal?.throwIfAborted();
-    const reads = await Promise.allSettled(coveringProviders.map(([provider]) =>
-      this.loadProviderNameHash(cgs, provider, contextGraphId, signal)));
+    const reads = await Promise.allSettled(coveringProviders.map(async ([provider]) =>
+      await this.loadProviderNameHash(cgs, provider, contextGraphId, signal)
+        ?? rereadEmptyContextGraphName(contextGraphId, provider, blocks, {
+          latestBlockNumber: () => withRpcRequestTimeout(
+            CONTEXT_GRAPH_NAME_HASH_GOVERNED_READ_TIMEOUT_MS,
+            'resolveContextGraphIdByNameHash current-slot block number', () => provider.getBlockNumber(),
+          ),
+          counterAt: (blockNumber) => this.loadProviderHighWater(cgs, provider, 'current', blockNumber),
+          nameAt: (blockNumber) => this.loadProviderNameHash(cgs, provider, contextGraphId, signal, blockNumber),
+        })));
     if (signal?.aborted) signal.throwIfAborted();
 
     const silentRpcUrls = [...highWaterSnapshot.unavailableRpcUrls ?? [], ...coveringProviders.flatMap(([provider], index) =>
       reads[index]!.status === 'rejected' ? [this.rpcUrlOf(provider)] : [])];
-    return agreedContextGraphNameHash(contextGraphId, reads, unavailableProviderCount, silentRpcUrls);
+    return agreedNameOfEndpointsThatHaveTheGraph(contextGraphId, reads, unavailableProviderCount, silentRpcUrls);
   }
 
   /** Scans the creation logs, unless `instead` answers with no more requests than there are pages. */
@@ -983,14 +999,13 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     provider: JsonRpcProvider,
     contextGraphId: bigint,
     signal?: AbortSignal,
+    blockTag?: number,
   ): Promise<string | null> {
     signal?.throwIfAborted();
-    const startRead = () => Promise.resolve(
-      this.dependencies.rebindContract(
-        contextGraphStorage,
-        provider,
-      ).getNameHash(contextGraphId) as Promise<string>,
-    );
+    const storage = this.dependencies.rebindContract(contextGraphStorage, provider);
+    const startRead = () => Promise.resolve((blockTag === undefined
+      ? storage.getNameHash(contextGraphId)
+      : storage.getNameHash(contextGraphId, { blockTag })) as Promise<string>);
     const raw: string = await withRpcRequestTimeout(
       CONTEXT_GRAPH_NAME_HASH_GOVERNED_READ_TIMEOUT_MS,
       `resolveContextGraphIdByNameHash current-slot getNameHash(${contextGraphId.toString()})`,
@@ -1003,21 +1018,4 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     );
     return normalizeContextGraphNameHash(raw);
   }
-}
-
-function waitForContextGraphSlotRead<T>(
-  work: Promise<T>,
-  signal: AbortSignal | undefined,
-): Promise<T> {
-  if (!signal) return work;
-  signal.throwIfAborted();
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(
-      signal.reason instanceof Error
-        ? signal.reason
-        : Object.assign(new Error('Context Graph slot read aborted'), { name: 'AbortError' }),
-    );
-    signal.addEventListener('abort', onAbort, { once: true });
-    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
-  });
 }

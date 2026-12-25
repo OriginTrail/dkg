@@ -367,6 +367,17 @@ describe('keepSharedMemoryAuthorSeal', () => {
     expect(await hasShareCompleteMarker(store)).toBe(true);
   });
 
+  it.each([[1, 2], [2, 1]])('keeps version 2 alone when versions %i and %i arrive at the same time', async (...versions) => {
+    const store = new OxigraphStore();
+    const shares = await Promise.all(versions.map((version) => verifiedOf(version === 1 ? 'one' : 'two', version)));
+    await Promise.all(shares.map((share) => keepSharedMemoryAuthorSeal(store, share)));
+    const rows = await rowsOf(store, contextGraphAssertionUri(CG, AUTHOR.address, NAME, SUB));
+    expect(rows.filter((row) => row.predicate === ASSERTION_SEAL_PREDICATES.ASSERTION_VERSION)).toHaveLength(1);
+    const kept = await keptSeal(store);
+    expect(kept?.seal.assertionVersion).toBe('2');
+    expect(ethers.hexlify(kept!.seal.merkleRoot)).toBe(ethers.hexlify(rootOf('two')));
+  });
+
   it('does not bind a name this node published when it holds no seal of it', async () => {
     const store = new OxigraphStore();
     await store.insert([{

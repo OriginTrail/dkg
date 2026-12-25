@@ -552,6 +552,7 @@ export function createNativeGate1FixtureOwner(options: {
         scope: Readonly<AuthorCatalogScopeV1>,
         request: Readonly<{ replay: boolean }>,
       ) => ReturnType<typeof acquireRfc64LegacySwmBoundaryReceiverLeaseV1>,
+      writeLocks?: Map<string, Promise<void>>,
     ) => new Rfc64PublicCatalogNativeReceiverV1({
       headTransport: { fetchCatalogHead: receiverHeadFetch },
       contentTransport,
@@ -563,6 +564,7 @@ export function createNativeGate1FixtureOwner(options: {
       beforeAppliedHeadCommit,
       resolveColdBootstrapLegacySwmGraphAllowlist,
       acquireLegacySwmBoundaryLease,
+      writeLocks,
     });
     const createCasObservedReceiver = (contentTransport?: Pick<
       Rfc64PublicCatalogNativeTransportV1,

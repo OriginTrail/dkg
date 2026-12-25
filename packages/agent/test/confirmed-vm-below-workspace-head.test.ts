@@ -445,6 +445,61 @@ describe('confirmed VM below a workspace head of another version', () => {
     });
   });
 
+  // A share is published as it is: head and copy name the same version. The digest in the head
+  // covers the text as it was sent, and this store gives such values back in another spelling.
+  describe('of the version the head names', () => {
+    const SENT = [
+      { ...triple('urn:asset:one', ''), object: String.raw`"30 April \u2013 3 May"` },
+      { ...triple('urn:asset:two', ''), object: '"007"^^<http://www.w3.org/2001/XMLSchema#integer>' },
+    ];
+
+    async function publishRespelled(subGraphName?: string) {
+      const published = await stageGraph(undefined, subGraphName);
+      const merkleRoot = await replayThroughSync(published, '1', SENT);
+      await stageVersion(published, '1', SENT);
+      const settle = (asked: Partial<GraphReconcileInput> = {}) => reconcile(
+        chainAtVersionOne(published.message, { latestRoot: ethers.hexlify(merkleRoot) }, { getLatestMerkleRoot: async () => merkleRoot }),
+        published.message, { merkleRoot, ...asked },
+      );
+      return { ...published, merkleRoot, settle };
+    }
+
+    it.each([undefined, 'named-scope'])('settles when the store spells the values in another way (sub-graph %s)', async (subGraphName) => {
+      const { settle, vmGraph } = await publishRespelled(subGraphName);
+      const respelled = await store.query(`SELECT ?o WHERE { GRAPH <${vmGraph}> { ?s ?p ?o } } ORDER BY ?s`);
+      expect(respelled).toMatchObject({ bindings: [{ o: '"30 April – 3 May"' }, { o: integer(7) }] });
+      const before = await storeRows();
+
+      await expect(settle()).resolves.toBe('already-confirmed');
+      expect(await storeRows()).toEqual(before);
+    });
+
+    it.each<[string, (published: Published) => Promise<unknown>]>([
+      ['holds another value', async ({ vmGraph }) => {
+        await store.deleteByPattern({ graph: vmGraph, subject: 'urn:asset:two' });
+        await store.insert([{ ...SENT[1]!, object: integer(8), graph: vmGraph }]);
+      }],
+      ['lost a triple', ({ vmGraph }) => store.deleteByPattern({ graph: vmGraph, subject: 'urn:asset:one' })],
+      ['was confirmed at another root', () => setMetadata('merkleRoot', `"${OTHER_ROOT}"`)],
+      ['lies under another graph', () => setMetadata('assertionGraph', 'did:dkg:context-graph:elsewhere/_verifiable_memory/x/7')],
+      ['lost the route to its sub-graph', () => setMetadata('authenticatedSubGraphName')],
+      ['is routed to another sub-graph', () => setMetadata('authenticatedSubGraphName', '"elsewhere"')],
+    ])('does not settle when the copy %s', async (_name, spoil) => {
+      const published = await publishRespelled('named-scope');
+      await spoil(published);
+      await store.dropGraph(published.swmGraph);
+      const before = await storeRows();
+
+      await expect(published.settle({ subGraphName: 'named-scope' })).resolves.toBe('no-swm');
+      expect(await storeRows()).toEqual(before);
+    });
+
+    it('does not settle at another root of the chain', async () => {
+      const { settle } = await publishRespelled();
+      await expect(settle({ merkleRoot: ethers.getBytes(OTHER_ROOT) })).resolves.toBe('no-swm');
+    });
+  });
+
   describe('leaves the KA unsettled', () => {
     it.each<[string, (published: Published) => Promise<unknown>]>([
       ['has no metadata', () => store.deleteByPattern({ graph: META, subject: UAL })],

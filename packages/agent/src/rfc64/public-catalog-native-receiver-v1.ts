@@ -75,7 +75,7 @@ import {
   type TripleStore,
   invalidateSwmMaterializationWitness,
 } from '@origintrail-official/dkg-storage';
-import { workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
+import { swmKaWriteLockKey, withKeyedLocks, workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 
 import { parseNQuads } from '../dkg-agent-utils.js';
@@ -148,6 +148,7 @@ import {
   deactivateRfc64CatalogOwnedProjectionV1 as deactivateExactOwnedPublicProjection,
   deriveRfc64PublicSwmGraphV1 as derivePublicSwmGraph,
   planRfc64CatalogOwnedRowRemovalV1 as planOwnedRowRemoval,
+  releaseRfc64SupersededCatalogRowsV1 as releaseSupersededRows,
   restoreRfc64SemanticTransitionV1 as restoreSemanticTransitionV1,
   snapshotRfc64SemanticTransitionV1 as snapshotSemanticTransitionV1,
   transitionLocationFromRfc64RemovalV1 as transitionLocationFromRemoval,
@@ -213,6 +214,8 @@ export interface Rfc64PublicCatalogNativeReceiverOptionsV1<
     Pick<Rfc64KaBundleOperationsV1, 'putKaBundle'>
     & Partial<Pick<Rfc64KaBundleOperationsV1, 'readKaBundleByDigest'>>;
   readonly store: TripleStore;
+  /** The node's shared-memory write locks: no cleanup of an asset runs between its check and a newer row. */
+  readonly writeLocks?: Map<string, Promise<void>>;
   /** Use the service's configured verifier for both network and cache paths. */
   readonly verifyIssuerSignature?: (
     envelope: SignedControlEnvelopeV1,
@@ -453,6 +456,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
     signal: AbortSignal | undefined,
     failureMessage: string,
     rollback?: (cause: unknown) => Promise<void>,
+    release?: (supersededKaIds: readonly KaIdV1[]) => Promise<void>,
   ): Promise<Readonly<{
     transaction: Rfc64PublicCatalogNativePrecommitTransactionV1 | null;
     afterAppliedHead: ((
@@ -480,6 +484,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         } else if (isAppliedHeadLifecycleV1<TPostHeadExtension>(returned)) {
           transaction = returned.transaction;
           afterAppliedHead = returned.afterAppliedHead;
+          await release?.(returned.supersededKaIds ?? []);
         } else {
           throw new TypeError('catalog applied-head precommit returned an invalid lifecycle');
         }
@@ -1292,14 +1297,12 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         for (const prepared of preparedRows) {
           throwIfAborted(signal);
           semanticMutationAttempted = true;
-          const activation = await activateExactPublicProjection(
-            this.options.store,
-            head,
-            prepared.row,
-            prepared.projectionMetadata.kaUal,
-            prepared.projectionBytes,
-            Number(prepared.projectionMetadata.publicTripleCount),
-            prepared.sealBinding,
+          const { kaUal, publicTripleCount } = prepared.projectionMetadata;
+          const activation = await withKeyedLocks(
+            this.options.writeLocks ?? new Map(),
+            [swmKaWriteLockKey(head.payload.contextGraphId, undefined, kaUal)],
+            () => activateExactPublicProjection(this.options.store, head, prepared.row, kaUal,
+              prepared.projectionBytes, Number(publicTripleCount), prepared.sealBinding),
           );
           activatedRows.push(Object.freeze({
             ...activation.evidence,
@@ -1362,6 +1365,8 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           cause,
           'catalog applied-head precommit',
         ),
+        (kaIds) => releaseSupersededRows(this.options.store, trustedCatalogScope.contextGraphId,
+          [...predecessorRows, ...preparedRows.map(({ row }) => row)], transitionJournal, kaIds),
       );
 
       let appliedHeadStatus: 'applied' | 'existing';

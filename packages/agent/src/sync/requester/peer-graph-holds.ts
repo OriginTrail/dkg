@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { SyncNotSentError } from '../error-tags.js';
 import { readSyncNotServableReply, type SyncNotServable, type SyncNotServableReason } from '../not-servable.js';
 
 /** First hold after a peer could not serve a whole-graph sync of a graph. */
@@ -162,10 +163,10 @@ export function describeSyncPeerGraphHold(hold: SyncPeerGraphHold, now = Date.no
 
 /**
  * A fetch that was not sent because its hold is in force. It is this node's own
- * decision, not a failure of the peer or of the transport, and it is worded so
- * that nothing classifies it as either.
+ * decision, not a failure of the peer or of the transport. Its class says so,
+ * because its text names the graph and can contain any word.
  */
-export class SyncPeerGraphHeldError extends Error {
+export class SyncPeerGraphHeldError extends SyncNotSentError {
   constructor(readonly hold: SyncPeerGraphHold, now = Date.now()) {
     super(`not sent: ${describeSyncPeerGraphHold(hold, now)}`);
     this.name = 'SyncPeerGraphHeldError';

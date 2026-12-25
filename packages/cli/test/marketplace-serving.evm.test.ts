@@ -87,9 +87,9 @@ import { requestAuthentication } from './_helpers/request-authentication.js';
 
 // A node asks again, on its reconcile sweep, for a Knowledge Asset it failed to fetch. When a fetch breaks
 // off (a page that times out on a busy runner) and the node cannot resolve the graph's curator, as the
-// buyer here cannot, the asset is not asked for again until its collection window ends: ten minutes by
-// default, far past this file's waits. So this file's nodes sweep every 5 s with a 20 s window, and that
-// retry lands inside the waits. Set before the agent package loads, which reads them once; `beforeAll`
+// buyer here cannot, the asset is asked for again only after a pause: about a minute by default, then
+// three times as long after each round, which is past most of this file's waits. So this file's nodes sweep
+// every 5 s and pause for 20 s at most, and that retry lands inside the waits. Set before the agent package loads, which reads them once; `beforeAll`
 // checks that it did.
 const reconcileTimers = vi.hoisted(() => {
   const timers = { DKG_VM_RECONCILE_INTERVAL_MS: '5000', DKG_VM_RECONCILE_BACKOFF_MAX_MS: '20000' };

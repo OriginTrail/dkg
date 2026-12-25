@@ -57,6 +57,8 @@ describe('targeted published descriptor repair', () => {
       if (failure === 'private-controls') h.chain.getContextGraphAccessPolicy.mockResolvedValue(1);
       const before = await h.all();
       await expect(repairPublishedDescriptor(h.host, { ...h.input, dryRun: false })).rejects.toMatchObject({ code: expect.stringMatching(/REPAIR_REFUSED|RECOVERY_INCONSISTENT/) });
+      if (failure === 'chain-author') await expect(repairPublishedDescriptor(h.host, h.input))
+        .rejects.toThrow('the current version is by another author than the UAL names');
       if (failure === 'duplicate') await expect(repairPublishedDescriptor(h.host, { ...h.input, dryRun: false }))
         .rejects.toThrow('missing or ambiguous lifecycle identity');
       if (['draft', 'swm-draft', 'identity', 'version', 'multivalue'].includes(failure)) {

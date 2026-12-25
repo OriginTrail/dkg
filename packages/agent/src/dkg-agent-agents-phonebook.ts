@@ -34,13 +34,18 @@ import {
   type OnDemandAgentsPhonebookDeps,
 } from './sync/on-demand-agents-phonebook.js';
 import { PeerProfileFollowUp, peerProfileFollowUpFor } from './sync/peer-profile-follow-up.js';
-import type { GraphOwnerRoutePorts } from './swm/relay-only-share-routes.js';
+import { connectToGraphOwner, type GraphOwnerRoutePorts } from './swm/relay-only-share-routes.js';
+import { isApprovedJoinOwnerPeer } from './sync/approved-join-owner-peer.js';
 import type { PeerSyncSession } from './sync/peer-sync-session.js';
 
 /** Wall-clock budget of one follow-up pull of a peer's `agents` graph. */
 const PEER_PROFILE_PULL_TIMEOUT_MS = 60_000;
 /** Peers of a wallet one lookup returns; the route tries them a few at a time. */
 const AGENT_CURRENT_PEERS_LIMIT = 64;
+/** Time limit for the search for a private graph's owner and the connection to it, a phonebook fetch included. */
+const PRIVATE_GRAPH_OWNER_TIMEOUT_MS = 60_000;
+/** Per agent: the graphs whose owner is being looked for. */
+const privateGraphOwnerLookups = new WeakMap<object, Map<string, Promise<void>>>();
 
 export class AgentsPhonebookMethods extends DKGAgentBase {
   /**
@@ -129,6 +134,59 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
     if (wallet === undefined || !owner.fromPhonebook || !noneLeft) return owner.peerIds;
     await this.ensureAgentsInOnDemandPhonebook([wallet], signal, 'peer');
     return (await lookUp()).peerIds;
+  }
+
+  /** Whether the peer approved this node's join as the graph's owner; see `isApprovedJoinOwnerPeer`. */
+  async approvedJoinAsOwner(
+    this: DKGAgent,
+    contextGraphId: string,
+    ownerAddress: string,
+    remotePeerId: string,
+  ): Promise<boolean> {
+    return isApprovedJoinOwnerPeer(this, {
+      contextGraphId,
+      ownerAddress,
+      remotePeerId,
+      readApprovedAgent: () => this.localApprovedAgentByCG.get(contextGraphId),
+      readMetadataRevision: () => this.contextGraphMetaProjection
+        .readContextGraphAuthorityFactsRevision(contextGraphId),
+      timeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs,
+    });
+  }
+
+  /**
+   * Connect to a private graph's owner, the only peer its shared memory is
+   * pulled from. A member who was on the list from the start sent no join
+   * request, so nothing told its Edge which peer that is: the node asks the
+   * phonebook for the owner's peer. Nothing happens while the peer that approved
+   * this node's join is connected, on the owner's own node, and for a graph with
+   * pinned providers. Calls for one graph share one lookup. Never throws.
+   */
+  connectPrivateGraphOwner(this: DKGAgent, contextGraphId: string): Promise<void> {
+    const lookups = privateGraphOwnerLookups.get(this) ?? new Map<string, Promise<void>>();
+    privateGraphOwnerLookups.set(this, lookups);
+    const running = lookups.get(contextGraphId);
+    if (running) return running;
+    const lookup = (async () => {
+      const owner = deriveCuratorDidFromCgId(contextGraphId)?.slice(AGENT_DID_PREFIX.length);
+      if (
+        owner === undefined
+        || this.resolveRfc64CompleteSwmProviderPeerIdsV1(contextGraphId).length > 0
+        || !(await this.isPrivateContextGraph(contextGraphId))
+      ) return;
+      const ports = this.graphOwnerConnectionPortsV1();
+      const member = this.localApprovedAgentByCG.get(contextGraphId);
+      const approver = member && (await this.readRequesterJoinRequestState(contextGraphId, member))?.curatorPeerId;
+      if (approver && ports.isConnected(approver) && await this.approvedJoinAsOwner(contextGraphId, owner, approver)) return;
+      await connectToGraphOwner({
+        ...ports,
+        ownerPeerIds: (_id, signal) => this.lookUpGraphOwnerPeers(contextGraphId, ports, signal),
+        connect: async (peerId, signal) => await ports.connect(peerId, signal)
+          && this.waitForSyncProtocol({ toString: () => peerId }, signal),
+      }, contextGraphId, { timeoutMs: PRIVATE_GRAPH_OWNER_TIMEOUT_MS });
+    })().catch(() => undefined).finally(() => lookups.delete(contextGraphId));
+    lookups.set(contextGraphId, lookup);
+    return lookup;
   }
 
   /**

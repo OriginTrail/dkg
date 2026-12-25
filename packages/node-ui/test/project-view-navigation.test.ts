@@ -182,9 +182,12 @@ vi.mock('../src/ui/api.js', () => ({
   listParticipants: vi.fn(async () => ({ allowedAgents: [] })),
 }));
 
+const nodeEvents = vi.hoisted(() => ({
+  emit: (_event: { type: string; from?: string; data: Record<string, unknown> }) => {},
+}));
 vi.mock('../src/ui/hooks/useNodeEvents.js', () => ({
   subscribeNodeEvents: () => () => {},
-  useNodeEvents: () => {},
+  useNodeEvents: (handler: typeof nodeEvents.emit) => { nodeEvents.emit = handler; },
   useMemoryGraphEvents: () => {},
 }));
 
@@ -858,6 +861,27 @@ describe('ProjectView entity detail navigation', () => {
     expect(pushStateSpy).not.toHaveBeenCalled();
 
     pushStateSpy.mockRestore();
+  });
+
+  it('reads the participants again when a join request of this Context Graph is approved', async () => {
+    await flush();
+    const reads = () => apiWrapperMock.listParticipants.mock.calls.length;
+    const before = reads();
+    expect(before).toBeGreaterThan(0);
+    const emit = async (type: string, contextGraphId: string, from?: string) => {
+      await act(async () => { nodeEvents.emit({ type, from, data: { contextGraphId } }); });
+      await flush();
+    };
+
+    await emit('join_approved', 'another-graph');
+    await emit('join_rejected', 'cg-test');
+    // The page asks for the list itself after its own approval.
+    await emit('join_approved', 'cg-test', 'overview');
+    expect(reads()).toBe(before);
+    await emit('join_approved', 'cg-test', 'bell');
+    expect(reads()).toBe(before + 1);
+    await emit('join_approved', 'cg-test');
+    expect(reads()).toBe(before + 2);
   });
 
   it('does not pass participants loaded for another Context Graph into Overview', async () => {

@@ -106,7 +106,7 @@ describe('knowledge-assets mutation error mapping', () => {
     } as unknown as RequestContext);
     expect(promote).toHaveBeenCalledOnce();
     expect(record.status, record.body).toBe(207);
-    expect(JSON.parse(record.body)).toMatchObject({ status: 'wm-sealed',
+    expect(JSON.parse(record.body)).toMatchObject({ status: 'wm-sealed', sealed: true, publishReady: false,
       recoveryState: 'inspection-required', retryable: false,
       errors: [{ phase: 'swm-share', error: '[promote:assertionScopedQuads] Scoped assertion read failed at [rpc]' }],
     });
@@ -258,6 +258,26 @@ describe('knowledge-assets mutation error mapping', () => {
       contextGraphId: 'cg', retryKnowledgeAssetName: 'same-asset',
     });
 
+  });
+
+  it.each([
+    ['SNAPSHOT_STORAGE_CAPACITY', 'the node has less free disk space than it keeps in reserve', 'Insufficient capacity: 12 bytes available'],
+    ['DISK_FULL', "the node's disk is full", "ENOSPC: no space left on device, open '/srv/node-home/snapshot.nq.tmp'"],
+  ])('names the lack of room behind a committed share beside the code: %s', (causeCode, words, message) => {
+    const { record, res } = fakeResponse();
+    const cause = Object.assign(new Error(message), { code: causeCode === 'DISK_FULL' ? 'ENOSPC' : causeCode });
+    respondAssertionError(res, {
+      code: 'PROMOTE_POST_COMMIT_FAILURE',
+      message: 'A promote post-commit step failed after Shared Memory was committed',
+      cause: Object.assign(new Error('inner step'), { cause }),
+    }, { contextGraphId: 'cg', name: 'same-asset', phase: 'share' });
+    expect(record.status).toBe(503);
+    expect(JSON.parse(record.body)).toEqual({
+      code: 'PROMOTE_POST_COMMIT_FAILURE', causeCode, retryable: true,
+      error: `A promote post-commit step failed after Shared Memory was committed: ${words}`,
+      retryAction: 'resume_existing_knowledge_asset', retryPhase: 'swm-share',
+      contextGraphId: 'cg', retryKnowledgeAssetName: 'same-asset',
+    });
   });
 
   describe('a share whose prerequisite is temporarily unavailable', () => {
@@ -492,6 +512,17 @@ describe('knowledge-assets mutation error mapping', () => {
         subGraphName: 'documents',
       });
     });
+  });
+
+  it.each([
+    ['KA_NOT_FOUND', 'wm-discard', 404, { code: 'KA_NOT_FOUND' }],
+    ['LEGACY_KA_READ_ONLY', 'wm-discard', 409, { code: 'LEGACY_KA_READ_ONLY' }],
+    ['LEGACY_KA_READ_ONLY', 'wm-write', 500, {}],
+  ])('answers %s in %s with %i', (code, phase, status, typed) => {
+    const { record, res } = fakeResponse();
+    respondAssertionError(res, { code, message: 'the reason' }, { contextGraphId: 'cg', name: 'a', phase });
+    expect(record.status).toBe(status);
+    expect(JSON.parse(record.body)).toEqual({ error: 'the reason', ...typed });
   });
 
   it('maps an inactive WM discard precondition to a typed conflict', () => {
