@@ -654,7 +654,7 @@ describe('the name of an expired share', () => {
     }) as SwmAuthorInventoryRowV1;
     /** Whether the row can leave the list now. */
     const canGo = async ({ store, publisher }: Node, row: SwmAuthorInventoryRowV1, sharedMemoryTtlMs?: number) => {
-      const rows = expiredInventoryRowsV1({ store, publisher, sharedMemoryTtlMs }, CG as ContextGraphIdV1, author);
+      const rows = expiredInventoryRowsV1({ store, publisher, writeLocks: new Map(), sharedMemoryTtlMs }, CG as ContextGraphIdV1, author);
       return rows !== undefined && rows.isDue(row) && await rows.isGone(row);
     };
     const expired = async () => {
