@@ -138,7 +138,7 @@
       "about": "A node says why its publisher is not ready" },
     { "id": "issue-1585-named-ka-swm", "group": "regression", "script": "scripts/devnet-test-issue-1585-named-ka-swm.sh", "skip": "SKIP_REGRESSIONS", "after": "issue-1561-rpc-throttle-retry", "minutes": 4,
       "about": "Unsealed shares are refused, and named assets do not disturb each other in shared memory" },
-    { "id": "swm-recovery", "group": "regression", "script": "scripts/devnet-test-swm-recovery.sh", "skip": "SKIP_REGRESSIONS", "after": "issue-1561-rpc-throttle-retry", "minutes": 6,
+    { "id": "swm-recovery", "group": "regression", "script": "scripts/devnet-test-swm-recovery.sh", "skip": "SKIP_REGRESSIONS", "after": "issue-1561-rpc-throttle-retry", "minutes": 7,
       "about": "A member that missed an update gets the current value in place of the old one: by itself in a public graph, and through the explicit recovery in a private one" },
     { "id": "issue-1580-bounded-outbox-drain", "group": "regression", "script": "scripts/devnet-test-issue-1580-bounded-outbox-drain.sh", "skip": "SKIP_REGRESSIONS", "after": "issue-1561-rpc-throttle-retry", "minutes": 2,
       "about": "One pass over 250 waiting messages takes 100 at most" },
