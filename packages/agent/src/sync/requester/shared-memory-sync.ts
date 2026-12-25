@@ -55,7 +55,7 @@ import {
 } from '../graph-scoped-swm-recovery.js';
 import { admitServedSubGraphNames } from './served-sub-graph-admission.js';
 import { fetchPublicSwmDataPhase } from './public-swm-data-phase.js';
-import type { SharedMemorySnapshotMaterializer } from './swm-snapshot-materializer.js';
+import type { SharedMemorySnapshotMaterializer, StoredWorkspaceHeadState } from './swm-snapshot-materializer.js';
 import {
   createRecoveryExecutionAdmission,
   type RecoveryExecutionAdmission,
@@ -66,7 +66,7 @@ import {
   type FinalizedTwinReconciler,
   type HeldFinalizedTwinCheck,
 } from './graph-scoped-snapshot-commit.js';
-import { storedVersionOutranksDescriptor } from './swm-stored-head-proof.js';
+import { storedHeadOutranksDescriptor } from './swm-stored-head-proof.js';
 
 const sharedMemorySyncFetchSharingIdentity = createSyncFetchSharingIdentity();
 const directSnapshotWalkFetchSharingIdentity = createSyncFetchSharingIdentity();
@@ -769,7 +769,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
       /**
        * True when the stored head already certifies exactly THIS descriptor's
        * version. Anything else — no head at all, or an older one — must be
-       * rewritten: by this point `storedVersionOutranksDescriptor` has already
+       * rewritten: by this point `storedHeadOutranksDescriptor` has already
        * returned for every stored version that outranks or fails to parse, so a
        * surviving mismatch is a head that under-states what the store holds.
        * That is reachable whenever a pass replaced the graph and stopped before
@@ -850,6 +850,8 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
         }
         await insertVerifiedDescriptorMeta(descriptor);
       };
+      const storedHeadIsNewer = (stored: StoredWorkspaceHeadState, descriptor: GraphScopedSwmRecoveryDescriptor): Promise<boolean> =>
+        storedHeadOutranksDescriptor(stored, descriptor, () => snapshotMaterializer!.isNewerStoredHeadMaterialized(pid, descriptor));
       /**
        * A newer stored head is kept either way; it makes the asset held only
        * with its own content in the store. Without it the asset is missing.
@@ -885,13 +887,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
                 return;
               }
               const storedHead = await snapshotMaterializer!.readStoredHead(descriptor);
-              if (
-                storedHead.version !== null
-                && storedVersionOutranksDescriptor(
-                  storedHead.version,
-                  descriptor.assertionVersion,
-                )
-              ) {
+              if (await storedHeadIsNewer(storedHead, descriptor)) {
                 snapshotCommit.suppressRows(descriptor.metadataQuads.filter(
                   (quad) => quad.subject === descriptor.headSubject,
                 ));
@@ -1065,13 +1061,11 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
                 // Unparseable versions count as newer: when we cannot reason
                 // about ordering we must not destroy. Nor may we "repair" the
                 // head rows here — gossip owns a newer head and its
-                // delete-then-insert already wrote it unambiguously.
+                // delete-then-insert already wrote it unambiguously. A later
+                // share under the same version number is newer in the same way.
                 const storedHead = await snapshotMaterializer.readStoredHead(descriptor);
                 if (deferOrdinaryRootToCatalogAuthority()) return;
-                if (
-                  storedHead.version !== null
-                  && storedVersionOutranksDescriptor(storedHead.version, descriptor.assertionVersion)
-                ) {
+                if (await storedHeadIsNewer(storedHead, descriptor)) {
                   // GH#2273 — the skipped descriptor's HEAD rows must not reach
                   // the round's bulk append either: an older version's rows
                   // union-inserted onto the live head make it multi-VERSIONED,
