@@ -2067,13 +2067,9 @@ cmd_start() {
     local api_port=$((API_PORT_BASE + i - 1))
     local role="edge"
     [ "$i" -le "$NUM_CORE_NODES" ] && role="core"
-    local store_label="oxigraph-worker"
-    if [ "$i" -ge 3 ] && [ "$i" -le 4 ]; then
-      [ "$BLAZEGRAPH_AVAILABLE" = true ] && store_label="blazegraph" || store_label="oxigraph"
-    fi
-    if [ "$i" -ge 5 ]; then
-      [ "$OXIGRAPH_SERVER_AVAILABLE" = true ] && store_label="sparql-http → external Oxigraph" || store_label="oxigraph-server"
-    fi
+    # The store of the node's own config.json; without one it runs the embedded store.
+    local store_label
+    store_label=$(node -e "process.stdout.write(JSON.parse(require('fs').readFileSync('$DEVNET_DIR/node$i/config.json','utf8')).store?.backend??'oxigraph-worker')" 2>/dev/null || printf 'unknown store')
     log "Node $i ($role, $store_label): http://127.0.0.1:$api_port/ui"
   done
   log ""
