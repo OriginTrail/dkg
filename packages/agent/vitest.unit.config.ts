@@ -100,6 +100,7 @@ export default defineConfig({
       "test/publisher-sync-store-composition.test.ts",
       "test/query-local-authority-cancellation.test.ts",
       "test/assertion-write-history.test.ts",
+      "test/authority-index-snapshot-connection.test.ts",
       "test/authority-index-snapshot-runtime.test.ts",
       "test/authority-index-snapshot-service.test.ts",
       "test/authority-index-snapshot-wiring.test.ts",
