@@ -814,7 +814,8 @@ describe('/api/knowledge-assets routes (real daemon, real chain)', () => {
         finalize: true,
       });
       expect(res.status).toBe(201);
-      expect(res.body.status).toBe('wm-sealed');
+      // Sealed, but nothing to publish yet: that takes the share.
+      expect(res.body).toMatchObject({ status: 'wm-sealed', sealed: true, publishReady: false });
       expect(res.body.swmShared).toBeUndefined();
     });
 
