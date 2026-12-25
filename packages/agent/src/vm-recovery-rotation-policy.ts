@@ -246,10 +246,11 @@ export class VmRecoveryRotationPolicy {
   forget(target: Pick<VmRecoveryRotationTarget, 'localCgId' | 'onChainCgId' | 'ordinal'>): void { this.forgetSlot(this.slotKey(target)); }
 
   forgetSlot(key: string): void { this.records.delete(key); }
-  noteDelivered(localCgId: string, peerId: string): void {
-    const now = this.options.now();
+  /** `passStartedAt`: a pass keeps its holder to its end, so what it delivers late starts no new two minutes. */
+  noteDelivered(localCgId: string, peerId: string, passStartedAt: number): void {
     const last = this.deliveredBy.get(localCgId);
-    const since = last?.peerId === peerId && now - last.since < DELIVERER_FIRST_MS ? last.since : now;
+    const since = last?.peerId === peerId && passStartedAt - last.since < DELIVERER_FIRST_MS
+      ? last.since : this.options.now();
     rememberBounded(this.deliveredBy, localCgId, { peerId, since }, this.options.maxAdmissionCursors);
   }
 

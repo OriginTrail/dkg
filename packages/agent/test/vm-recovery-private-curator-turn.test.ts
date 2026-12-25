@@ -213,6 +213,30 @@ describe('the order in which a private graph asks for its missing assets', () =>
     expect(askedPeers(h)).toEqual(Array(5).fill(curator));
   });
 
+  it('comes back to the curator although a slow member delivers to the end of every pass', async () => {
+    const member = '12D3KooWMMMemberNode';
+    const h = await harness({ targetCount: 50, peers: [curator, member], curatorAnswers: ['clean-absent'] });
+    let ahead = 0;
+    h.internals.vmReconcileRotationNow = () => performance.now() + ahead;
+    const answered = h.internals.syncExactKnowledgeAssetsFromPeerDetailed;
+    h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async (peerId, graph, selection, options) => {
+      const uals = selection as readonly string[];
+      const result = await answered(peerId, graph, selection, options);
+      if (peerId !== member) return result;
+      ahead += 50_000; // The member takes 50 seconds for an asset.
+      for (const target of h.targets) if (uals.includes(target.ual)) h.recovered.add(target.ordinal);
+      return { ...result, disposition: 'found' };
+    };
+    const askedFirst: string[] = [];
+    for (let from = 0; from < 50; from += 10) {
+      h.fetched.length = 0;
+      await h.internals.recoverVmReconcileBatch(cg, 1n, h.targets.slice(from, from + 10), 100, () => true);
+      askedFirst.push(askedPeers(h)[from === 0 ? 1 : 0]!);
+      ahead += 5_000;
+    }
+    expect(askedFirst).toEqual([member, curator, curator, curator, curator]);
+  });
+
   it('reuses the holder of a public graph once in a pass, as before', async () => {
     const h = await harness({ targetCount: 4, privateGraph: false });
     await h.run();

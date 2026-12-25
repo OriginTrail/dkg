@@ -34,12 +34,12 @@ describe('VM recovery rotation policy', () => {
     const policy = fixture({ now: 0 }, 1, 2);
     expect(policy.privateHolders('graph-a')).toEqual([]);
     expect(policy.privateHolders('graph-a', ['curator'])).toEqual(['curator']);
-    policy.noteDelivered('graph-a', 'member');
+    policy.noteDelivered('graph-a', 'member', 0);
     expect(policy.privateHolders('graph-a', ['curator'])).toEqual(['member', 'curator']);
-    policy.noteDelivered('graph-a', 'curator');
+    policy.noteDelivered('graph-a', 'curator', 0);
     expect(policy.privateHolders('graph-a', ['other-curator', 'curator'])).toEqual(['curator', 'other-curator']);
-    policy.noteDelivered('graph-b', 'member');
-    policy.noteDelivered('graph-c', 'member');
+    policy.noteDelivered('graph-b', 'member', 0);
+    policy.noteDelivered('graph-c', 'member', 0);
     expect(policy.privateHolders('graph-a')).toEqual([]); // The bound of two dropped the oldest.
     policy.forgetGraph('graph-b');
     expect(policy.privateHolders('graph-b')).toEqual([]);
@@ -47,16 +47,16 @@ describe('VM recovery rotation policy', () => {
     expect(policy.privateHolders('graph-c')).toEqual([]);
   });
 
-  it('gives the first place back to the curators two minutes after another member began to deliver', () => {
+  it('gives the first place back to the curators in the first pass that starts two minutes later', () => {
     const clock = { now: 0 };
     const policy = fixture(clock);
-    policy.noteDelivered('graph', 'member');
+    policy.noteDelivered('graph', 'member', 0);
     clock.now = 119_999;
-    policy.noteDelivered('graph', 'member'); // Delivering on does not prolong it.
     expect(policy.privateHolders('graph', ['curator'])).toEqual(['member', 'curator']);
-    clock.now = 120_000;
+    clock.now = 500_000; // The same pass delivers on, long after the two minutes.
+    policy.noteDelivered('graph', 'member', 0);
     expect(policy.privateHolders('graph', ['curator'])).toEqual(['curator', 'member']);
-    policy.noteDelivered('graph', 'member'); // The curator was asked and did not deliver: two more minutes.
+    policy.noteDelivered('graph', 'member', 500_000); // A new pass asked the curator in vain: two more minutes.
     expect(policy.privateHolders('graph', ['curator'])).toEqual(['member', 'curator']);
   });
 

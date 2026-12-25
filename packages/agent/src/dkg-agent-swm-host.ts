@@ -6642,6 +6642,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
     }
     prepareThisPassTargets();
+    const passStartedAt = this.vmReconcileRotationNow();
     const readAsPrivate = !passAuthority.isPublic && await this.isPrivateContextGraph(localCgId).catch(() => false);
     const privateGraph = (): boolean => readAsPrivate && !passAuthority.isPublic; // A later read in this pass counts.
     if (!isRecoveryCurrent()) return staleRecovery();
@@ -6960,7 +6961,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       const completelyVerified = execution.providerDisposition === 'found'
         && execution.perUalDispositions.length === batchAttempts.length
         && execution.perUalDispositions.every(([, disposition]) => disposition === 'found');
-      if (completelyVerified) this.vmReconcileRotationPolicy.noteDelivered(localCgId, peerId);
+      if (completelyVerified) this.vmReconcileRotationPolicy.noteDelivered(localCgId, peerId, passStartedAt);
       const preferenceSettlement = this.vmReconcilePublicCoreTransportPreferencePolicy.settle(preferenceAttempt, {
         peerId, connectionKey: admittedConnectionKey, completelyVerified,
         publicAccessVerified: publicRecoveryAccessVerified,
