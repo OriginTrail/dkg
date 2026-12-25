@@ -1,0 +1,4 @@
+# Members who were away from a private graph.
+run manifest 600 pnpm test:devnet:manifest
+devnet 6
+run absent-member 2700 pnpm exec vitest run --config devnet/absent-member/vitest.config.ts --reporter=verbose
