@@ -34,7 +34,7 @@
 //
 // Exit code: 0 when every check passed, else 1.
 // Env: DEVNET_DIR, API_PORT_BASE, LIBP2P_PORT_BASE, HARDHAT_PORT, and
-// ASSET_WAIT_SEC (180), the longest wait for an asset on another node.
+// ASSET_WAIT_SEC (420), the longest wait for an asset on another node.
 import { spawn, spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -43,12 +43,13 @@ import { checkRun, devnetFromEnv, everyStep, REPO_ROOT, until } from './lib/devn
 import { pidAlive, readNodePidEntries, sigkillProcesses, verifiedNodeProcesses } from './lib/devnet-node-process-control.ts';
 import { brief } from './lib/member-sharing/devnet.mjs';
 import { parseObservation } from './lib/qa/query-observation.mjs';
-import { checkVerdict, createScene, difference, LAYERS, line, made, named, storeUpdateUrl, withQuery, withReadGraphs } from './lib/qa/read-graphs.mjs';
+import { checkVerdict, createScene, difference, LAYERS, line, made, markedWhileStopping, named, storeUpdateUrl, withQuery, withReadGraphs } from './lib/qa/read-graphs.mjs';
 
 const WRITER = 2, RECEIVERS = [4, 6], SERVING = [WRITER, ...RECEIVERS], OWNER = 5, MEMBER = 6;
 const STORES = { 2: 'oxigraph-server', 4: 'blazegraph', 6: 'sparql-http' };
 const VM = 'verifiable-memory', SWM = 'shared-working-memory', PART = 'parts';
-const ASSET_WAIT = Number(process.env.ASSET_WAIT_SEC || 180);
+const ASSET_WAIT = Number(process.env.ASSET_WAIT_SEC || 420); // a node that asks too early asks again after a minute or more
+const START_WAIT = 180; // a node that has just started loads its shared memory first
 const BUILD_WAIT = 120; // the builder looks for work every 30 s
 const rpcUrl = `http://127.0.0.1:${process.env.HARDHAT_PORT || 8545}`;
 const stamp = Date.now().toString(36);
@@ -146,7 +147,7 @@ const stillRight = (node, graph, wanted) => until(async () => {
   const seen = await look(node, graph, wanted);
   if (seen.wrong) throw new Error(seen.why);
   return seen;
-}, 60);
+}, START_WAIT);
 
 /** A merged question is refused in both layers, with the code the page names. A node that has just started may ask for time first. */
 async function refusesMerged(node, graph) {
@@ -154,7 +155,7 @@ async function refusesMerged(node, graph) {
     const { answer: { status, code, error, rows } } = await until(async () => {
       const answer = await rowsOf(node, graph, layer, 'merged', 'joined');
       return { ok: answer.retryable !== true, answer, why: answer.error };
-    }, 60);
+    }, START_WAIT);
     if (status !== 400 || code !== 'SEMANTICS_UNSUPPORTED') throw new Error(`a merged question about ${layer} got ${error ?? `rows: [${rows}]`}`);
   }
 }
@@ -381,14 +382,24 @@ async function switchOn() {
     await everyNode(SERVING, node => stayedReady(node, servedFrom[node]));
   });
 }
-/** The read graphs are ready and right, and none was built since. The same look found that line when they were built. */
+/**
+ * The read graphs are ready and right, and none was built since. The same look
+ * found that line when they were built. One build is right: when the store of a
+ * node ends before the node does, the node no longer trusts its read graphs and
+ * marks them dirty. Its log has to say so for the stop in question.
+ */
 async function stayedReady(node, from) {
   const list = await ready(node, open);
   await stillRight(node, open);
-  for (const { readGraph } of list) if (built(node, from, readGraph)) throw new Error(`${readGraph} was built again`);
+  for (const { readGraph } of list) {
+    if (!built(node, from, readGraph)) continue;
+    if (!markedWhileStopping(devnet.logSince(node, from), readGraph)) throw new Error(`${readGraph} was built again`);
+    console.log(`  node ${node} built ${readGraph} again: its store had ended before it`);
+  }
 }
 
 async function followWrites() {
+  const from = Object.fromEntries(SERVING.map(node => [node, devnet.logSize(node)]));
   const step = (name, work) => needed(name, async () => {
     await work();
     await everyNode(SERVING, node => arrives(node, open));
@@ -403,13 +414,18 @@ async function followWrites() {
   });
   await step('updates and replaced shares: old names are gone, and a statement that a second asset has stays', async () => {
     await rewrite(WRITER, open, 'makers', VM, [named('ada', 'Ada the Second'), named('bell', 'Bell')]);
-    await rewrite(WRITER, open, 'kit', VM, [made('p3', 'cole'), named('cole', 'Cole')]);
+    // The new name shows that this version has arrived: the statement it loses is still there from the other asset.
+    await rewrite(WRITER, open, 'kit', VM, [made('p3', 'cole'), named('cole', 'Cole the Second')]);
     await rewrite(WRITER, open, 'shared-makers', SWM, [named('dora', 'Dora the Second')]);
   });
   await step('that statement is gone when the second asset has lost it too, and so is one of a replaced share', async () => {
     await rewrite(WRITER, open, 'products', VM, [made('p2', 'bell')]);
     await rewrite(WRITER, open, 'shared-kit', SWM, [made('p6', 'egon'), named('egon', 'Egon')]);
   });
+  // Before the sub-graph: with that one, the read graphs of the whole graph are rightly built again.
+  await check('the writes themselves kept the read graphs up to date: none was built again', () => everyNode(SERVING, async node => {
+    for (const graph of graphsOf(node)) for (const { readGraph } of await ready(node, graph)) if (built(node, from[node], readGraph)) throw new Error(`${readGraph} was built again`);
+  }));
   await step('a sub-graph has read graphs of its own, and the whole graph shows its assets too', async () => {
     const answer = await devnet.settled(WRITER, 'POST', '/api/sub-graph/create', { contextGraphId: open.id, subGraphName: PART });
     if (answer.json?.created !== PART) throw new Error(`the sub-graph was not created: ${brief(answer)}`);
@@ -533,6 +549,9 @@ async function findsDamage(node, direction, attempt = 1) {
     if (early && attempt < 3) return findsDamage(node, direction, attempt + 1);
     throw new Error(merged.error ? `no merged answer: ${merged.error}` : `the check found ${JSON.stringify(found)}, ${answer.why}`);
   }
+  // The look for mismatches in the log finds this one, so it means something when it finds none.
+  await until(() => ({ ok: mismatches(node, from).some(text => text.includes(`<${healthy.readGraph}>`) && text.includes('(full check)')),
+    why: 'the log does not name the mismatch of the full check' }), 15, 500);
   const unseen = difference(damaged, merged.rows, { copies: true });
   if (unseen) throw new Error(`the merged answer doesn't show the damage: ${unseen}`);
   const other = plain.error ?? difference(right, plain.rows);

@@ -1,7 +1,7 @@
 // What the read-graph suite calculates itself (scripts/lib/qa/read-graphs.mjs).
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkVerdict, createScene, difference, line, made, named, storeUpdateUrl, withQuery, withReadGraphs } from '../qa/read-graphs.mjs';
+import { checkVerdict, createScene, difference, line, made, markedWhileStopping, named, storeUpdateUrl, withQuery, withReadGraphs } from '../qa/read-graphs.mjs';
 
 const VM = 'verifiable-memory', SWM = 'shared-working-memory';
 
@@ -69,6 +69,21 @@ test('only a read graph that was compared and is equal counts as consistent', ()
   assert.deepEqual([found.ok, found.mismatches.map(({ readGraph, direction }) => [readGraph, direction])], [false, [['b', 'unheld']]]);
   assert.throws(() => checkVerdict(answer(0, ['a', 'mismatch']), ['a']), /exits 0 with 1 mismatches/);
   assert.throws(() => checkVerdict(answer(1, ['a', 'consistent']), ['a']), /exits 1 with 0 mismatches/);
+});
+
+test('a build after a restart is explained only by a mark that the node made during that stop', () => {
+  const stop = '[10:30:55] Shutting down...', start = '[10:31:03] Starting DKG core node "devnet-node-2"...';
+  const mark = reason => `[read-graph] Marked dirty, to be rebuilt (${reason}): <did:a>, <did:b>`;
+  const back = mark('the store went back to an earlier state');
+  const log = (...lines) => lines.join('\n');
+  assert.equal(markedWhileStopping(log('x', stop, back, start), 'did:b'), true);
+  assert.equal(markedWhileStopping(log('x', stop, back, start), 'did:c'), false);
+  assert.equal(markedWhileStopping(log('x', stop, start), 'did:a'), false);
+  assert.equal(markedWhileStopping(log('x', stop, mark('a write failed'), start), 'did:a'), false);
+  // A store that ends before or after the stop is another matter.
+  assert.equal(markedWhileStopping(log(back, stop, start), 'did:a'), false);
+  assert.equal(markedWhileStopping(log('x', stop, start, back), 'did:a'), false);
+  assert.equal(markedWhileStopping(back, 'did:a'), false);
 });
 
 test('each kind of store has its address for updates, and only a local one', () => {
