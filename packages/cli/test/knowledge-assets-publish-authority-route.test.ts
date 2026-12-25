@@ -235,6 +235,45 @@ describe('POST /api/knowledge-assets/:name/vm/publish — a briefly unavailable 
     },
   );
 
+  it('answers a publish that Shared Memory still held back with a 503 that says what to do', async () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const cause = 'RFC-64 legacy SWM boundary retirement is in progress; retry promotion '
+      + '(fence raised by receiver-lease on the graph, up 30124 ms)';
+    const publish = vi.fn(async () => {
+      throw Object.assign(new Error(cause), { code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS' });
+    });
+    await startWithPublish(publish);
+
+    const res = await postPublish();
+    expect(res).toEqual({ status: 503, retryAfter: '5', body: {
+      code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS',
+      error: 'The node is still applying earlier changes to Shared Memory, so this publish has not started '
+        + 'and nothing was sent to the chain for it. Send the same publish again.',
+      retryable: true,
+    } });
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(daemonEvents(stderr)).toContainEqual({
+      event: 'knowledge_asset_publish_staging_fenced',
+      code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS',
+      cause, contextGraphId: CG_ID, name: ASSERTION_NAME,
+    });
+  });
+
+  it('says that a repeat publishes the newer content when the publish gave way to a share', async () => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    await startWithPublish(vi.fn(async () => {
+      throw Object.assign(new Error('shared again'), {
+        code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS', sharedDuringWait: true,
+      });
+    }));
+    expect(await postPublish()).toEqual({ status: 503, retryAfter: '5', body: {
+      code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS',
+      error: 'The asset was shared again while this publish waited for the node, so this publish has not started '
+        + 'and nothing was sent to the chain for it. Send the same publish again to publish the newer content.',
+      retryable: true,
+    } });
+  });
+
   it('keeps an authority failure that needs a change a server error', async () => {
     await startWithPublishFailure(createContextGraphAuthorityError(
       `Context graph "${CG_ID}" participant authority is invalid`,
