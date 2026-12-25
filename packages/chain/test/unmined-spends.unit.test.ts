@@ -5,6 +5,7 @@
  * What stands in for the chain and the endpoints: helpers/simulated-wallet-chain.ts.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ethers } from 'ethers';
 import { COST, fakeClock, settled, simulatedWalletChain as setup } from './helpers/simulated-wallet-chain.js';
 
 const BLOCK_MS = 5_000;
@@ -146,6 +147,45 @@ describe('a wallet whose last write is not mined yet', () => {
       adapter.contracts.dkgPublishingConvictionNFT.agentToAccountId = async () => { throw new Error('missing response'); };
       expect((await settled(Promise.all([publish(), publish(), update()]))).error).toBeUndefined();
       expect(methods(sent())).toEqual(['publish', 'approve', 'publish', 'approve', 'update']);
+      expect(reverted()).toBe(0);
+    });
+  });
+
+  describe('a publish that was never sent', () => {
+    const refusal = () => { throw Object.assign(new Error('insufficient funds for gas * price + value'), { code: 'INSUFFICIENT_FUNDS' }); };
+
+    it('costs no approval each time it is refused for funds', async () => {
+      const { endpoints, publish, sent } = setup();
+      endpoints[0].onSend = (method) => { if (method === 'publish') refusal(); };
+      for (let i = 0; i < 5; i += 1) expect((await settled(publish())).error).toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+      expect(sent()).toEqual(['12 approve']);
+      endpoints[0].onSend = undefined;
+      expect((await settled(publish())).error).toBeUndefined();
+      expect(sent()).toEqual(['12 approve', '13 publish']);
+    });
+
+    it('costs no approval when the signer or the write-ahead record fails', async () => {
+      const { publish, sent, leaveAllowance } = setup();
+      await settled(publish());
+      leaveAllowance();
+      vi.spyOn(ethers.BaseWallet.prototype, 'signTransaction').mockRejectedValueOnce(new Error('signer refused'));
+      expect((await settled(publish())).error.message).toBe('signer refused');
+      expect((await settled(publish(() => { throw new Error('disk full'); }))).error.message).toContain('disk full');
+      expect((await settled(publish())).error).toBeUndefined();
+      expect(sent()).toEqual(['12 approve', '13 publish', '14 publish']);
+    });
+
+    it('does not forget the publishes before it that are sent and not mined', async () => {
+      const { chain, endpoints, publish, sent, reverted } = setup({ approvalPolicy: { mode: 'replenishing', targetAllowance: 2n * COST, refillBelowFraction: 0 } });
+      chain.blockMs = BLOCK_MS;
+      const first = publish();
+      first.catch(() => {});
+      await vi.advanceTimersByTimeAsync(BLOCK_MS + 1_500);
+      endpoints[0].onSend = refusal;
+      expect((await settled(publish())).error).toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+      endpoints[0].onSend = undefined;
+      expect((await settled(Promise.all([first, publish(), publish()]))).error).toBeUndefined();
+      expect(sent()).toEqual(['12 approve', '13 publish', '14 publish', '15 approve', '16 publish']);
       expect(reverted()).toBe(0);
     });
   });

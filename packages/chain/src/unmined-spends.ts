@@ -17,6 +17,9 @@
 import type { Contract, ethers } from 'ethers';
 import type { EvmSigner } from './evm-signer.js';
 import type { GasLimitBufferOptions } from './gas-limit-buffer.js';
+import { isInsufficientFundsError } from './evm-adapter-errors.js';
+import { isTransactionNotSubmitted } from './transaction-submission.js';
+import { isChainWriteAheadHookError } from './write-ahead-hook-error.js';
 
 export type ContractWriteSender = (
   contract: Contract,
@@ -34,18 +37,50 @@ export interface ContractWriteOptions extends GasLimitBufferOptions {
   approveFirst?: (send: ContractWriteSender) => Promise<void>;
 }
 
+/** Did this error end the write before an endpoint can have taken it? A used nonce doesn't prove that. */
+function isSurelyNotSent(err: unknown): boolean {
+  const { mayHaveBeenAccepted } = (err ?? {}) as { mayHaveBeenAccepted?: unknown };
+  if (mayHaveBeenAccepted !== undefined) return mayHaveBeenAccepted === false;
+  return isTransactionNotSubmitted(err) || isChainWriteAheadHookError(err) || isInsufficientFundsError(err);
+}
+
+interface Spend {
+  readonly spender: string;
+  readonly amount: bigint;
+  /** The lane that prepared it has ended, and it is sent or may be. */
+  sent: boolean;
+}
+
 export class UnminedSpends {
-  private readonly byWallet = new Map<string, Map<number, { spender: string; amount: bigint }>>();
+  private readonly byWallet = new Map<string, Map<number, Spend>>();
 
   /**
    * A write is prepared; the contract it calls is the one that spends. Kept from here on, not from
-   * the accepted broadcast, so that a send with an unknown outcome counts, too. For a write that is
-   * never sent after all, the next one may approve once more than it had to.
+   * the accepted broadcast, so that a send with an unknown outcome counts, too.
    */
   record(wallet: string, transaction: ethers.TransactionRequest, amount = 0n): void {
     if (amount === 0n || transaction.nonce == null) return;
-    const spends = this.byWallet.get(wallet) ?? new Map();
-    this.byWallet.set(wallet, spends.set(transaction.nonce, { spender: String(transaction.to).toLowerCase(), amount }));
+    const spends = this.byWallet.get(wallet) ?? new Map<number, Spend>();
+    this.byWallet.set(wallet, spends.set(transaction.nonce, {
+      spender: String(transaction.to).toLowerCase(), amount, sent: false,
+    }));
+  }
+
+  /** Run a wallet's lane, and forget the write it prepared when that was surely never sent. */
+  async inLane<T>(wallet: string, lane: () => Promise<T>): Promise<T> {
+    let notSent = false;
+    try {
+      return await lane();
+    } catch (err) {
+      notSent = isSurelyNotSent(err);
+      throw err;
+    } finally {
+      const spends = this.byWallet.get(wallet);
+      for (const [nonce, spend] of spends ?? []) {
+        if (notSent && !spend.sent) spends!.delete(nonce);
+        else spend.sent = true;
+      }
+    }
   }
 
   /** What this wallet's transactions without a receipt may still take from `spender`'s allowance. */
@@ -74,7 +109,7 @@ export class UnminedSpends {
 
   private mined(wallet: string, nonce: number): void {
     const spends = this.byWallet.get(wallet);
-    for (const spent of [...spends?.keys() ?? []]) {
+    for (const spent of spends?.keys() ?? []) {
       if (spent <= nonce) spends!.delete(spent);
     }
   }

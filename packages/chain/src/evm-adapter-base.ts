@@ -1937,12 +1937,13 @@ export class EVMChainAdapterBase {
    * Sign a prepared transaction, once: callers sign after preparation and its
    * retries and recoveries are complete, so a signer failure is final whatever
    * it says. It is not endpoint work and has no RPC deadline; an external signer
-   * bounds its own request.
+   * bounds its own request. It sent nothing, and the error is marked as such.
    */
   protected async signPreparedTransaction(prepared: PreparedTransaction): Promise<SignedTransactionEnvelope> {
     // GH#2270 PR-3 r3 — ONE decode of the signed bytes, at signing, for both facts the send
     // window needs. The nonce used to be re-parsed at the dispatch boundary from the same string.
-    const { signedTx, parsed } = await signTransactionOnce(prepared.signer, prepared.transaction);
+    const { signedTx, parsed } = await signTransactionOnce(prepared.signer, prepared.transaction)
+      .catch((err: unknown) => { throw markTransactionNotSubmitted(err); });
     const nonce = Number.isSafeInteger(parsed.nonce) && parsed.nonce >= 0 ? parsed.nonce : undefined;
     return { signedTx, txHash: parsed.hash ?? '0x', ...(nonce === undefined ? {} : { nonce }) };
   }
@@ -2181,7 +2182,7 @@ export class EVMChainAdapterBase {
     writeLabel: string,
   ): Promise<T> {
     return this.signerTxSerializer.run(signer.address, (markProgress) =>
-      fn({
+      this.unminedSpends.inLane(signer.address, () => fn({
         markProgress,
         sendContractTransaction: async (contract, method, args, innerSigner, label, opts) => {
           if (ethers.getAddress(innerSigner.address) !== ethers.getAddress(signer.address)) {
@@ -2201,7 +2202,7 @@ export class EVMChainAdapterBase {
           markProgress();
           return receipt;
         },
-      }),
+      })),
       writeLabel,
     );
   }
@@ -2238,20 +2239,13 @@ export class EVMChainAdapterBase {
         // prepared tx once, then broadcast+confirm it. The V10 path signs the same
         // way and puts its `onBroadcast` WAL checkpoint between signing and broadcast.
         const prepared = await this.prepareAcrossProviders(contract, method, args, signer, label, opts);
-        let signed: SignedTransactionEnvelope;
-        try {
-          signed = await this.signPreparedTransaction(prepared);
-        } catch (err) {
-          // The one signing request failed before any broadcast: no transaction was sent.
-          throw markTransactionNotSubmitted(err);
-        }
-        const { signedTx, txHash } = signed;
+        const { signedTx, txHash, nonce } = await this.signPreparedTransaction(prepared);
         span.setAttribute('dkg.tx_hash', txHash);
         // No caller of a standalone write keeps its hash before the receipt
         // returns, so any of its same-nonce replacements may be the one mined.
         return this.sendSignedTransactionAndWait(signedTx, txHash, label, {
           signer,
-          nonce: signed.nonce,
+          nonce,
           ...(markProgress ? { markProgress } : {}),
         });
       },
