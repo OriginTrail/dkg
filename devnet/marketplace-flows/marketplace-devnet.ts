@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * The marketplace suite's devnet helpers: a node's API with any method, the
- * `marketplace` block of a node's config file, node restarts, the chain's
- * marketplace contracts, and the chain's clock moved to an epoch's start.
+ * The marketplace suite's devnet helpers: a node's API with any method, its
+ * gateway's chat calls, plain and streamed, the `marketplace` block of a
+ * node's config file, node restarts, the chain's marketplace contracts, a
+ * contract replaced through the Hub, and the chain's clock moved to an
+ * epoch's start.
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -13,6 +15,7 @@ import {
   REPO_ROOT,
   fetchRetry,
   readNodeConfig,
+  setEth,
   waitFor,
   type DevnetNode,
   type DevnetState,
@@ -61,13 +64,33 @@ export function ok(answer: Answer, label: string): any {
   return answer.json;
 }
 
-/** A chat completion through node `node`'s marketplace gateway, with an access key's secret. */
-export function chat(node: DevnetNode, secret: string, model: string, maxTokens = 16): Promise<Answer> {
-  return api(node, 'POST', `${MARKETPLACE}/v1/chat/completions`, {
-    model,
-    messages: [{ role: 'user', content: 'Say hello to the devnet.' }],
-    max_tokens: maxTokens,
-  }, secret);
+export const HELLO = { role: 'user', content: 'Say hello to the devnet.' } as const;
+
+/** A chat completion through node `node`'s marketplace gateway, with an access key's secret: `HELLO`, unless `body` says otherwise. */
+export function chat(node: DevnetNode, secret: string, model: string, body: Record<string, unknown> = {}): Promise<Answer> {
+  return api(node, 'POST', `${MARKETPLACE}/v1/chat/completions`, { model, messages: [HELLO], max_tokens: 16, ...body }, secret);
+}
+
+/** A streamed answer: its status and content type, its text, and the data of each server-sent event in it, in order. */
+export interface Streamed {
+  status: number;
+  contentType: string;
+  text: string;
+  events: string[];
+}
+
+/** `chat`, with `stream: true`, read whole. */
+export async function streamedChat(node: DevnetNode, secret: string, model: string, body: Record<string, unknown> = {}): Promise<Streamed> {
+  const res = await fetch(`http://127.0.0.1:${node.apiPort}${MARKETPLACE}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, messages: [HELLO], max_tokens: 16, ...body, stream: true }),
+  });
+  const text = await res.text();
+  const events = text.split('\n\n')
+    .map((frame) => frame.split('\n').filter((line) => line.startsWith('data: ')).map((line) => line.slice('data: '.length)).join('\n'))
+    .filter((data) => data !== '');
+  return { status: res.status, contentType: res.headers.get('content-type') ?? '', text, events };
 }
 
 // ───────────────────────── config files ─────────────────────────
@@ -172,6 +195,66 @@ export async function warpToEpoch(state: DevnetState, chronos: ethers.Contract, 
   await state.provider.send('evm_setNextBlockTimestamp', [Math.max(start + marginSeconds, latest + 1)]);
   await state.provider.send('evm_mine', []);
   expect(Number(await chronos.getCurrentEpoch()), `the chain's epoch after the warp to ${epoch}`).toBe(epoch);
+}
+
+/** The devnet's own build of contract `name`, from `packages/evm-module/artifacts-devnet`: what `devnet.sh` deployed. */
+export function devnetArtifact(name: string): { abi: ethers.InterfaceAbi; bytecode: string } {
+  const file = join(REPO_ROOT, 'packages/evm-module/artifacts-devnet/contracts', `${name}.sol`, `${name}.json`);
+  if (!existsSync(file)) throw new Error(`no devnet build of ${name} (${file}): ./scripts/devnet.sh start compiles it`);
+  const { abi, bytecode } = JSON.parse(readFileSync(file, 'utf8'));
+  return { abi, bytecode };
+}
+
+/**
+ * Replace `name` in the Hub with a new deployment of the devnet's build of it, as a deploy run replaces a contract on
+ * a live network: a deployer of its own deploys it, then the Hub owner registers it and calls its `initialize()` in
+ * one `Hub.setAndReinitializeContracts`, which sets no parameters and forwards no calls. Answers the new address and
+ * the block of the Hub transaction.
+ */
+export async function replaceInHub(state: DevnetState, name: string): Promise<{ address: string; blockNumber: number }> {
+  const hubAddress = await state.hub.getAddress();
+  const hub = new ethers.Contract(hubAddress, abiOf('Hub'), state.provider);
+  const { abi, bytecode } = devnetArtifact(name);
+  const deployer = ethers.Wallet.createRandom().connect(state.provider);
+  await setEth(state, deployer.address, '10');
+  const deployed = await new ethers.ContractFactory(abi, bytecode, deployer).deploy(hubAddress);
+  await deployed.waitForDeployment();
+  const address = ethers.getAddress(await deployed.getAddress());
+  // The devnet's Hub owner is one of the node's unlocked development accounts.
+  const owner = await state.provider.getSigner(await hub.owner());
+  const sent = await (hub.connect(owner) as ethers.Contract).setAndReinitializeContracts([{ name, addr: address }], [], [address], []);
+  const receipt = await sent.wait();
+  expect(receipt?.status, `Hub.setAndReinitializeContracts for ${name}`).toBe(1);
+  expect(ethers.getAddress(await hub.getContractAddress(name)), `the Hub's ${name}`).toBe(address);
+  return { address, blockNumber: receipt!.blockNumber };
+}
+
+/**
+ * The custom error a transaction would revert with if it were sent now, decoded with the errors of the ABIs of
+ * `contracts`; `null` when it would not revert.
+ */
+export async function revertOf(
+  provider: ethers.JsonRpcProvider,
+  tx: { from: string; to: string; data: string },
+  contracts: readonly string[],
+): Promise<{ name: string; args: unknown[] } | null> {
+  const errors = new Map<string, ethers.ErrorFragment>();
+  for (const contract of contracts) {
+    for (const item of abiOf(contract) as Array<{ type?: string }>) {
+      if (item.type !== 'error') continue;
+      const fragment = ethers.ErrorFragment.from(item);
+      errors.set(fragment.format('sighash'), fragment);
+    }
+  }
+  const decoder = new ethers.Interface([...errors.values()]);
+  try {
+    await provider.call(tx);
+    return null;
+  } catch (err) {
+    const data = (err as { data?: string }).data;
+    const parsed = data ? decoder.parseError(data) : null;
+    return parsed ? { name: parsed.name, args: [...parsed.args] } : { name: `undecoded revert ${String(data)}`, args: [] };
+  }
 }
 
 /** The ReceiptsLanded events since `fromBlock`, for `subscriptionIds`. */
