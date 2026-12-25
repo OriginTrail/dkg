@@ -2455,6 +2455,15 @@ describe('graph-scoped finalization handler', () => {
     });
 
     await expect(reconcileGraphScoped(publicHandler, message)).resolves.toBe('promoted');
+    // An earlier release copied version 1 into the graph under the on-chain id.
+    const copyGraph = `did:dkg:context-graph:${CG}/context/42`;
+    const first = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${vmGraph}> { ?s ?p ?o } }`);
+    await store.insert([
+      ...(first.type === 'quads' ? first.quads : []).map(quad => ({ ...quad, graph: copyGraph })),
+      { subject: UAL, predicate: 'http://dkg.io/ontology/merkleRoot', graph: `${copyGraph}/_meta`,
+        object: `"${Buffer.from(message.kcMerkleRoot).toString('hex')}"` },
+    ]);
+    expect(await store.countQuads(copyGraph)).toBeGreaterThan(0);
 
     await stageNewerWorkspaceAssertion(
       swmGraph,
@@ -2486,6 +2495,8 @@ describe('graph-scoped finalization handler', () => {
     await expect(reconcileGraphScoped(publicHandler, message, reconcileUpdate)).resolves.toBe('already-confirmed');
 
     expect(await store.countQuads(vmGraph)).toBe(2);
+    expect(await store.countQuads(copyGraph)).toBe(0);
+    expect(await store.countQuads(`${copyGraph}/_meta`)).toBe(0);
     expect(await store.countQuads(swmGraph)).toBe(2);
     await expect(store.query(
       `ASK { GRAPH <${vmGraph}> { <urn:asset:newer-unpublished> `
