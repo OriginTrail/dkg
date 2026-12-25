@@ -21,7 +21,7 @@ async function requireLatest(target) {
   }
   const base = registry.href.endsWith('/') ? registry.href : `${registry.href}/`;
   // Scoped names are requested as @scope%2Fname, as npm does.
-  const response = await fetch(new URL(`-/package/${target.identifier.replace('/', '%2F')}/dist-tags`, base));
+  const response = await fetch(new URL(`-/package/${target.identifier.replaceAll('/', '%2F')}/dist-tags`, base));
   if (!response.ok) throw new Error(`npm dist-tags for ${target.identifier}: HTTP ${response.status}`);
   const { latest } = /** @type {Record<string, string | undefined>} */ (await response.json());
   if (latest !== target.version) {
