@@ -19,6 +19,8 @@ import { encodeRootlessWorkspaceRequest, rootlessSharedMemoryGraphFromWire } fro
 import { DKGAgent } from '../src/index.js';
 import { swmReceiverStateKey } from '../src/dkg-agent-swm-state.js';
 import type { LocalSwmSenderKeyReceiveState } from '../src/dkg-agent-types.js';
+import { createSwmAckQuorum } from '../src/swm/ack-quorum.js';
+import { repeatedShareOutcome, withAppliedShare, SWM_SENDER_KEY_APPLIED_SHARE_LIMIT } from '../src/internal/swm-sender-key-applied-shares.js';
 import * as receiveOwnership from '../src/internal/swm-sender-key-receive.js';
 
 // Counts ratchet steps; the real function still runs.
@@ -127,7 +129,7 @@ describe('Sender Key receive acceptance', () => {
     expect(legacy).toHaveBeenCalledTimes(mode === 'legacy' ? 1 : 0);
   });
 
-  it('retries the same encrypted bytes after a temporary store refusal, then rejects replay', async () => {
+  it('retries the same encrypted bytes after a temporary store refusal, then answers a further copy as done', async () => {
     const f = await fixture();
     const bytes = await f.wire(await f.message(5));
     f.refuse(true);
@@ -142,9 +144,76 @@ describe('Sender Key receive acceptance', () => {
     await expect(f.handler.handle(bytes, PEER)).resolves.toMatchObject({ applied: true });
     await expect(f.agent.store.hasGraph(graph)).resolves.toBe(true);
     expect(f.state().nextMessageIndex).toBe(6);
-    await expect(f.handler.handle(bytes, PEER)).resolves.toMatchObject({
-      applied: false, reason: expect.stringContaining('replay rejected'),
+    await expect(f.handler.handle(bytes, PEER)).resolves.toMatchObject({ applied: true, insertedTriples: 0 });
+  });
+
+  it('answers a second copy of an applied share as done, on both ways in and without an error in the log', async () => {
+    const f = await fixture();
+    vi.spyOn(f.agent, 'getOrCreateSharedMemoryHandler').mockReturnValue(f.handler);
+    const logs = (owner: object) => (owner as { log: Record<'debug' | 'info' | 'warn' | 'error', (...args: unknown[]) => void> }).log;
+    const error = vi.spyOn(logs(f.handler), 'error'), debug = vi.spyOn(logs(f.agent), 'debug');
+    const message = await f.message(3);
+    const bytes = await f.wire(message);
+    await expect(f.agent.handleSwmUpdate(bytes, PEER)).resolves.toEqual(new Uint8Array());
+    const saved = await readFile(f.statePath, 'utf8');
+    await expect(f.agent.handleSwmUpdate(bytes, PEER)).resolves.toEqual(new Uint8Array());
+    // By gossip, in an envelope of its own.
+    await expect(f.handler.handle(await f.wire(message), PEER)).resolves.toEqual({
+      applied: true, cgId: CG, subGraphName: undefined, shareOperationId: 'retry-share', publisherPeerId: PEER, insertedTriples: 0,
     });
+    expect(error).not.toHaveBeenCalled();
+    expect(debug.mock.calls.filter(([, line]) => String(line).includes('already applied'))).toHaveLength(2);
+    expect(await readFile(f.statePath, 'utf8')).toBe(saved);
+    await expect(f.agent.decryptWorkspacePayloadWithSenderKey(message, CG, CTX)).rejects.toThrow('replay rejected for index 3');
+  });
+
+  it('refuses a different message under the index of an applied share, and logs it', async () => {
+    const f = await fixture();
+    const error = vi.spyOn((f.handler as unknown as { log: { error: (...args: unknown[]) => void } }).log, 'error');
+    const first = await f.message(0);
+    await expect(f.handler.handle(await f.wire(first), PEER)).resolves.toMatchObject({ applied: true });
+    const other = await f.message(0, f.share('urn:retry:other', 'other-share'));
+    const damaged = { ...first, ciphertext: first.ciphertext.map((byte, at) => (at === 0 ? byte ^ 1 : byte)) };
+    for (const message of [other, damaged]) {
+      await expect(f.handler.handle(await f.wire(message), PEER)).resolves.toMatchObject({
+        applied: false, retryable: true, reason: 'Sender Key replay rejected for index 0',
+      });
+    }
+    expect(error).toHaveBeenCalledTimes(2);
+  });
+
+  it('ends the repeats of a sender that missed the first answer', async () => {
+    const receiver = await fixture(), sender = (await fixture()).agent;
+    vi.spyOn(receiver.agent, 'getOrCreateSharedMemoryHandler').mockReturnValue(receiver.handler);
+    const payload = await receiver.wire(await receiver.message(0));
+    await receiver.agent.handleSwmUpdate(payload, PEER); // The answer is lost.
+    const sendReliable = vi.fn(async (_peer: string, _protocol: string, data: Uint8Array) => ({
+      delivered: true, attempts: 1, messageId: 'repeat', response: await receiver.agent.handleSwmUpdate(data, PEER),
+    }));
+    Object.defineProperty(sender, 'messenger', { value: { sendReliable }, configurable: true });
+    vi.spyOn(sender, 'isPeerDialable').mockResolvedValue(true);
+    let repeat: Promise<void> | undefined;
+    const quorum = createSwmAckQuorum({ substrateTopUp: args => { repeat = sender.invokeSwmSubstrateTopUpForTests(args); } });
+    Object.defineProperty(sender, 'swmAckQuorum', { value: quorum, configurable: true });
+    quorum.track({
+      shareOperationId: 'retry-share', cgId: CG, expectedMembers: ['member'], payload, watchdogMs: 0, enumerationSource: 'agent-roster',
+    });
+    for (let tick = 0; tick < 3; tick++) { quorum.tick(); await repeat; }
+    expect(sendReliable).toHaveBeenCalledTimes(1);
+    expect(quorum.stats()).toMatchObject({ completed: 1, pending: 0 });
+  });
+
+  it('remembers a bounded number of applied shares and gives up the oldest', async () => {
+    const f = await fixture();
+    const base = await f.message(0);
+    const at = (messageIndex: number) => ({ ...base, messageIndex });
+    let shares: ReturnType<typeof withAppliedShare>;
+    for (let index = 0; index <= SWM_SENDER_KEY_APPLIED_SHARE_LIMIT; index++) {
+      shares = withAppliedShare(shares, at(index), { applied: true, shareOperationId: `share-${index}`, publisherPeerId: PEER });
+    }
+    expect(shares!.size).toBe(SWM_SENDER_KEY_APPLIED_SHARE_LIMIT);
+    expect(repeatedShareOutcome(shares, at(0))).toBeUndefined();
+    expect(repeatedShareOutcome(shares, at(1))).toMatchObject({ applied: true, shareOperationId: 'share-1' });
   });
 
 
@@ -448,7 +517,7 @@ describe('Sender Key receive acceptance', () => {
       await expect(stored(share)).resolves.toMatchObject({ value: true });
     }
     for (const { bytes } of missed) {
-      await expect(replay(bytes)).resolves.toMatchObject({ applied: false, reason: expect.stringContaining('replay rejected') });
+      await expect(replay(bytes)).resolves.toMatchObject({ applied: true, insertedTriples: 0 });
     }
     expect(f.state().nextMessageIndex).toBe(101);
     expect(f.state().skippedChainKeys.size).toBe(0);
