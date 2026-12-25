@@ -1,0 +1,3 @@
+# Which row blocks the list of node 1's author after the contract got a new address and back?
+devnet 6
+run why-a 3000 bash devnet/qa/why.sh start probe-hub-rotation probe-multi-rpc-failover
