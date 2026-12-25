@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# run-phase.sh PHASE: one phase of the network scripts on a fresh six-node devnet, on a hosted Linux runner. Trial branch only.
+# Results in $OUT/results.txt and at the end of the job's log; one log per script; the nodes' logs in $OUT/nodes.
+set -o pipefail
+ROOT=$(cd "$(dirname "$0")/../.." && pwd); LIVE=$ROOT/devnet/live; OUT=${OUT:-$ROOT/out}; mkdir -p "$OUT"; cd "$ROOT" || exit 2
+export DEVNET_RPC_BUDGET=shipped DEVNET_ENABLE_PUBLISHER=1 DEVNET_BLAZEGRAPH_PORT=19999 DEVNET_NODE_READY_TIMEOUT=600 NO_COLOR=1
+PHASE=${1:?phase}; BAD=; HOLDER=
+note() { echo "$(date -u +%H:%M:%SZ) $*" | tee -a "$OUT/results.txt"; }
+# The devnet prints local bearer tokens. They stay out of logs and artifacts.
+mask() { sed -E '/[Tt]oken:|[Bb]earer /d'; }
+save_logs() {
+  local n b f; for n in .devnet/node[0-9]*; do [ -d "$n" ] || continue; b=${n##*/}; mkdir -p "$OUT/nodes/$b"
+    for f in "$n"/daemon.log*; do [ -f "$f" ] && mask < "$f" > "$OUT/nodes/$b/${f##*/}"; done; done
+  # Suites that add nodes of their own keep those nodes' logs in a folder of their run.
+  find .devnet -mindepth 2 -maxdepth 6 -type f \( -name 'daemon.log*' -o -name '*.log' \) -not -path '.devnet/node[0-9]*' -not -path '.devnet/hardhat/*' 2>/dev/null | head -80 | while read -r f; do b=${f#.devnet/}; mkdir -p "$OUT/nodes/$(dirname "$b")"; mask < "$f" > "$OUT/nodes/$b"; done
+  for f in deploy.log deploy-1.log; do [ -f ".devnet/hardhat/$f" ] && mkdir -p "$OUT/nodes/chain" && cp ".devnet/hardhat/$f" "$OUT/nodes/chain/"; done; return 0
+}
+finish() {
+  save_logs; timeout 300 ./scripts/devnet.sh stop 2>&1 | mask > "$OUT/devnet-stop.log"; [ -n "$HOLDER" ] && kill "$HOLDER" 2>/dev/null
+  note "DONE $PHASE, failed:${BAD:- nothing}"
+  { echo "### $PHASE"; echo '```'; tail -120 "$OUT/results.txt"; echo '```'; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+  [ -z "$BAD" ]
+}
+start_devnet() {
+  # A machine that has just started can need more than the three seconds devnet.sh gives Docker, and nodes 3 and 4 then get no Blazegraph.
+  local i; for i in $(seq 1 40); do timeout 10 docker info > /dev/null 2>&1 && break; sleep 3; done
+  timeout --kill-after=60 1800 ./scripts/devnet.sh start 6 2>&1 | mask > "$OUT/devnet-start.log"
+  [ "${PIPESTATUS[0]}" = 0 ] || { note "the devnet did not start"; tail -25 "$OUT/devnet-start.log"; BAD="$BAD start"; finish; exit 1; }
+  grep -q 'nodes 3-4: blazegraph' "$OUT/devnet-start.log" || note "ATTENTION: nodes 3 and 4 run without Blazegraph"
+  note "devnet up: $(grep -oE 'node[0-9]+.{0,40}(oxigraph-server|blazegraph|sparql-http)' "$OUT/devnet-start.log" | sort -u | head -6 | tr '\n' ';')"
+}
+SHOW='RESULT|WRONG|REFUSED|missed|FAIL|XPASS|✗|×|Tests |=== SUMMARY|\[#[0-9]+\]|DIFFERENT|NO ANSWER|AssertionError|Error:'
+run() {
+  local name=$1 s=$2 b rc; shift 2; b=$(date +%s); echo "::group::$name"
+  timeout --kill-after=120 "$s" "$@" 2>&1 | mask | sed -E 's/\x1b\[[0-9;]*m//g' > "$OUT/$name.log"; rc=${PIPESTATUS[0]}; tail -60 "$OUT/$name.log" | cut -c1-600; echo "::endgroup::"
+  [ "$rc" = 0 ] || BAD="$BAD $name"
+  note "$name: exit $rc after $(( $(date +%s) - b )) s"; grep -E "$SHOW" "$OUT/$name.log" | tail -30 | cut -c1-500 | sed 's/^/          /' | tee -a "$OUT/results.txt"
+}
+live() { local name=$1 s=$2; shift 2; run "$name${TAG:-}" "$s" node "$LIVE/$name.mjs" --devnet "$ROOT/.devnet" "$@"; }
+# The scripts that add a node 7 keep its log in out/ before they remove its folder.
+added_node_log() { [ -f "$ROOT/out/node7-daemon.log" ] || return 0; mkdir -p "$OUT/nodes/node7"; mask < "$ROOT/out/node7-daemon.log" > "$OUT/nodes/node7/daemon.log"; }
+restarts() {
+  local n P; timeout 1200 node "$LIVE/swm-restart.mjs" setup --devnet .devnet --state "$OUT/restart-state.json" > "$OUT/restart-setup.log" 2>&1 || BAD="$BAD restart-setup"; note "restarts, setup: $(tail -1 "$OUT/restart-setup.log")"
+  for n in 1 3 5 2 6; do
+    node "$LIVE/swm-restart.mjs" watch --devnet .devnet --state "$OUT/restart-state.json" --node $n --max 600 > "$OUT/restart-watch-node$n.log" 2>&1 & P=$!; sleep 1
+    timeout 700 ./scripts/devnet.sh restart-node $n 2>&1 | mask > "$OUT/restart-node$n.log"; [ "${PIPESTATUS[0]}" = 0 ] || note "node$n: the restart command failed"
+    wait $P || BAD="$BAD restart-node$n"; note "$(tail -1 "$OUT/restart-watch-node$n.log" | cut -c1-900)"
+  done
+}
+# Kills the chain once, three seconds into the first deployment.
+break_first_deployment() {
+  local i log=.devnet/hardhat/deploy.log pid
+  for i in $(seq 1 1200); do [ -s "$log" ] && break; sleep 0.5; done
+  [ -s "$log" ] || { echo "no deployment seen"; return 1; }
+  sleep 3; pid=$(cat .devnet/hardhat.pid 2>/dev/null)
+  ps -o command= -p "${pid:-0}" 2>/dev/null | grep -q "hardhat.* node" || { echo "no chain process to kill"; return 1; }
+  kill -9 "$pid"; echo "killed the chain in the middle of the deployment"
+}
+trap 'BAD="$BAD stopped"; finish; exit 143' TERM INT
+# "mktemp -d -t name" works on macOS only; Linux wants a pattern.
+sed -i -E 's/(mktemp -d -t [a-z0-9-]+)\)/\1.XXXXXX)/' scripts/devnet-*.sh
+note "$PHASE on $(git log -1 --format=%h), $(nproc) processors"
+case $PHASE in
+  union) start_devnet; live union-live 1200 --expect fixed; live update-view-live 1200 --expect fixed;;
+  # The same questions on the release before, where some of them miss assets or show an old value: passes when they still do.
+  view) start_devnet; live update-view-live 1200 --expect fixed;;
+  before) start_devnet; live union-live 1200 --expect old; live update-view-live 1200 --expect old;;
+  early) start_devnet; live early-share-live 3600;;
+  assets) start_devnet; run ka-lifecycle-cli 2400 pnpm test:devnet:ka-lifecycle-cli; run pr1385-subgraph-rs 1800 pnpm test:devnet:pr1385-subgraph-rs;;
+  funds) start_devnet; live funds-live 2400 --tree "$ROOT" --expect fixed; run issue-1573-fundability 900 ./scripts/devnet-test-issue-1573-publish-fundability.sh;;
+  late) start_devnet; live late-publish-live 2700 --tree "$ROOT" --expect fixed; added_node_log; run issue-1562-receipt-timeout 900 ./scripts/devnet-test-issue-1562-receipt-timeout.sh;;
+  # The scripts that were brought up to what the node does now.
+  sharing-scripts) start_devnet; run issue-1585-named-ka-swm 3600 ./scripts/devnet-test-issue-1585-named-ka-swm.sh; run swm-recovery 900 ./scripts/devnet-test-swm-recovery.sh;;
+  receipt) start_devnet; for i in 1 2 3; do run issue-1562-receipt-timeout-$i 900 ./scripts/devnet-test-issue-1562-receipt-timeout.sh; done;;
+  sync-proof) start_devnet; run public-cg-sync-proof 3000 env DEVNET_DIR=.devnet API_PORT_BASE=9201 NUM_NODES=6 SKIP_OUTAGE=1 node devnet/public-cg-sync-proof/proof.mjs;;
+  promotion) start_devnet; run one-graph-promotion 5400 node ./scripts/devnet-test-one-graph-promotion.mjs;;
+  peers) start_devnet; run core-peers-features 3600 pnpm test:devnet:core-peers-features --reporter=default;;
+  hash) start_devnet; run public-cg-hash-subscription 5400 pnpm test:devnet:public-cg-hash-subscription --reporter=default;;
+  deploy)
+    break_first_deployment > "$OUT/deploy-break.log" 2>&1 & P=$!; start_devnet; wait $P || BAD="$BAD deploy-break"
+    note "$(cat "$OUT/deploy-break.log"); $(grep -c 'Starting the chain again' "$OUT/devnet-start.log") new chain"
+    grep -q 'Starting the chain again' "$OUT/devnet-start.log" || BAD="$BAD deploy"
+    sleep 60; run rpc-quiet-window 1800 pnpm test:devnet:rpc-quiet-window --reporter=default;;
+  old-copies) start_devnet; live old-copies-live 1200 --tree "$ROOT" --expect fixed; TAG=-oxigraph; live old-copies-live 1200 --tree "$ROOT" --expect fixed --node 1;;
+  old-shares) start_devnet; live old-shares-live 2400 --tree "$ROOT" --expect fixed; TAG=-oxigraph; live old-shares-live 2400 --tree "$ROOT" --expect fixed --node 1;;
+  starts) start_devnet; live starts-live 4800 --tree "$ROOT" --expect fixed;;
+  restarts) start_devnet; restarts;;
+  hub) start_devnet; run hub-rotation-probe 1500 bash ./scripts/devnet-probe-hub-rotation.sh;;
+  # Who writes first into somebody else's new public graph, and how long until that write is taken?
+  first-write) start_devnet; live first-write-live 1320 --tree "$ROOT"; added_node_log;;
+  # The same check on a network with a dozen graphs, after many Hub events, with every answer that isn't a 200 written down.
+  hub-load|hub-load-2) start_devnet; live hub-live 1800 --tree "$ROOT"; run hub-rotation-probe 1500 bash ./scripts/devnet-probe-hub-rotation.sh;;
+  # The check failed twice right after the sharing suite: the same order here, with every answer written down.
+  after-sharing*)
+    start_devnet; run issue-3251-member-sharing 5400 env API_PORT_BASE=${API_PORT_BASE:-9201} node ./scripts/devnet-test-issue-3251-member-sharing.mjs
+    live hub-live 1800 --tree "$ROOT" --graphs 0 --rotations 5 --rounds 24; run hub-rotation-probe 1500 bash ./scripts/devnet-probe-hub-rotation.sh;;
+  # All suites before it, and my questions in the check's own place.
+  after-suites*)
+    start_devnet; export OUT SKIP_SOAK=1 SKIP_UI=1; cp scripts/devnet-probe-hub-rotation.sh scripts/devnet-probe-hub-rotation.original.sh; cp "$LIVE/hub-check-in-suites.sh" scripts/devnet-probe-hub-rotation.sh; chmod +x scripts/devnet-probe-hub-rotation.sh
+    run comprehensive 19000 env RESULTS_DIR="$OUT/comprehensive" ./scripts/devnet-comprehensive.sh
+    grep -E '^\|' "$OUT/comprehensive/REPORT.md" 2>/dev/null | tee -a "$OUT/results.txt"
+    grep -E "slow:|event [0-9]+:|slowest:|all:|RESULT|FAIL|lost readable" "$OUT/hub-live-in-suites.log" "$OUT/probe-in-suites.log" 2>/dev/null | cut -c1-300 | tee -a "$OUT/results.txt";;
+  ports)
+    # Another program holds port 9210, as it does on some computers: the suite's node 10 has to take another one.
+    node -e "require('node:net').createServer().listen(9210, '127.0.0.1')" & HOLDER=$!; sleep 1
+    start_devnet; run issue-3251-member-sharing 7200 node ./scripts/devnet-test-issue-3251-member-sharing.mjs
+    grep -E 'gets API port|node numbers in use|feeder .* up|case 6, attempt|case [0-9] (PASS|FAIL) |NOT PASSED|Results \(t' "$OUT/issue-3251-member-sharing.log" | cut -c1-300 | sed 's/^/          /' | tee -a "$OUT/results.txt"
+    grep -q 'node10 gets API port' "$OUT/issue-3251-member-sharing.log" || { note "node 10 got no other port"; BAD="$BAD port-9210"; };;
+  # Many publishes in a row into a private graph: how long until two members hold them all? One of them reads the chain through an endpoint with a request limit.
+  burst) start_devnet; live private-burst-live 1800 --tree "$ROOT" --expect fixed;;
+  burst-slow) start_devnet; live private-burst-live 1800 --tree "$ROOT" --expect fixed --rpc-delay 40;;
+  burst-old) start_devnet; live private-burst-live 1800 --tree "$ROOT" --expect old;;
+  # Names of shares whose time is up. For two minutes every node removes shares after 20 seconds, so nothing else runs beside it.
+  # Does a public asset survive when its author goes offline right after publishing, and can it be updated soon after its first publish?
+  gone-author) start_devnet; live gone-author-live 3900 --tree "$ROOT" --expect fixed --only 2,6,20;;
+  gone-author-updates) start_devnet; live gone-author-live 3900 --tree "$ROOT" --expect fixed --only updates;;
+  gone-author-old) start_devnet; live gone-author-live 3900 --tree "$ROOT" --expect old --only 2,6,20;;
+  gone-author-updates-old) start_devnet; live gone-author-live 3900 --tree "$ROOT" --expect old --only updates;;
+  gone-author-stopped) start_devnet; live gone-author-live 3900 --tree "$ROOT" --expect old --only 6 --cores-catalog off;;
+  expired-names) start_devnet; live expired-names-live 1500 --tree "$ROOT" --expect fixed;;
+  expired-names-oxigraph) start_devnet; live expired-names-live 1500 --tree "$ROOT" --expect fixed --node 1;;
+  expired-names-edge) start_devnet; live expired-names-live 1500 --tree "$ROOT" --expect fixed --node 5;;
+  expired-names-old) start_devnet; live expired-names-live 1500 --tree "$ROOT" --expect old;;
+  marketplace) start_devnet; run marketplace-flows 3600 pnpm test:devnet:marketplace-flows;;
+  suites) start_devnet; export SKIP_SOAK=1; run comprehensive 19000 env RESULTS_DIR="$OUT/comprehensive" ./scripts/devnet-comprehensive.sh; grep -E '^\|' "$OUT/comprehensive/REPORT.md" 2>/dev/null | tee -a "$OUT/results.txt";;
+  soak) start_devnet; export SOAK_ONLY=1; run soak 14000 env RESULTS_DIR="$OUT/comprehensive" ./scripts/devnet-comprehensive.sh; grep -E '^\|' "$OUT/comprehensive/REPORT.md" 2>/dev/null | tee -a "$OUT/results.txt";;
+  *) note "unknown phase $PHASE"; BAD=" unknown";;
+esac
+finish
