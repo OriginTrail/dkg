@@ -192,7 +192,8 @@ export interface BackgroundContractRead<T> {
  * Capped on every node: see the aggregate request. The wait for the node's own
  * request admission counts against the cap. A foreground read on a node with
  * one endpoint has none of its own, so its group gets one that outlasts a full
- * queue: otherwise a busy node would let no group through.
+ * queue of the default request budget: otherwise a busy node would let no group
+ * through.
  */
 const MULTICALL3_AGGREGATE_READ_OPTS: Readonly<Record<RpcRequestClass, ReadOpts>> = Object.freeze({
   foreground: Object.freeze({ policy: 'sharedPointRead' }),
