@@ -1,5 +1,6 @@
 import type { Rfc64CatalogSelectionV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 export type { Rfc64CatalogSelectionV1, Rfc64CatalogConnectionReplayStatusV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
+import { qaCount } from './internal/qa-count.js';
 import { selectCatalogReplayGraphsV1, resolveCatalogReplayRolesV1, type CatalogReplayRolesV1 } from './rfc64/catalog-replay-selection-v1.js';
 import { createCatalogReplayTransportV1, type CatalogReplayTransportV1 } from './rfc64/catalog-replay-transport-v1.js';
 import { Rfc64CatalogReplayRunReporterV1 } from './rfc64/catalog-replay-run-reporter-v1.js';
@@ -1535,7 +1536,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
         })().catch(() => null)
       : await withRpcUsageSite(
           CG_AUTH_RPC_SITES.rfc64Roster,
-          () => this.getMemberRecoveryRosterSource(contextGraphId),
+          () => { qaCount('ROSTER-READ'); return this.getMemberRecoveryRosterSource(contextGraphId); },
         ).catch(() => null);
     if (gate === null || gate.length === 0) return null;
     const members = new Set<EvmAddressV1>();

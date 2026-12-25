@@ -10,6 +10,7 @@
  */
 
 
+import { qaCount } from './internal/qa-count.js';
 import { contextGraphBindingAbortReason, raceContextGraphBindingAgainstAbort } from './internal/context-graph-binding-abort.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ApprovedPrivateReplicaAuthority } from './approved-private-replica.js';
@@ -766,7 +767,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       >;
     }> = {},
   ): Promise<FinalizedContextGraphAuthorityTargetsResolutionV1> {
-    const { onRpcRead, durableBindingHints, ...chainReadOptions } = options;
+    const { onRpcRead, durableBindingHints, ...readOptions } = options;
     const indexReader = this.chain.contextGraphAuthorityIndexRevisionReader;
     if (indexReader === undefined) return { kind: 'legacy-current' };
 
@@ -783,6 +784,15 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     if (reverseBindingTargets.length === 0) {
       return { kind: 'finalized-index', targets };
     }
+    const qaKey = qaCount('NAME-READ', `of ${contextGraphIds.length > 1 ? 'many' : 'one'} ${readOptions.freshness ?? 'live'}`);
+    const qaServed = readOptions.onContextGraphAuthorityProjectionServed;
+    const chainReadOptions = {
+      ...readOptions,
+      onContextGraphAuthorityProjectionServed: (served: Parameters<NonNullable<typeof qaServed>>[0]) => {
+        qaCount('NAME-SERVED', `${served.source} for ${qaKey.slice(0, 400)}`, false);
+        qaServed?.(served);
+      },
+    };
 
     const resolveSnapshots = indexReader.resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes;
     if (resolveSnapshots !== undefined) {

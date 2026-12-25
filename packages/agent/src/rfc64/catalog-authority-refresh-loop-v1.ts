@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { qaCount } from '../internal/qa-count.js';
 import { CoalescingRecurringTask } from '../coalescing-recurring-task.js';
 import { RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1 } from
   './catalog-authority-config-v1.js';
@@ -444,6 +445,7 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
 
   readonly trigger = (): void => {
     if (!this.#started) return;
+    qaCount('REFRESH-ASKED');
     this.#fullPassRequested = true;
     this.#passActivityRevision += 1;
     this.#passOwner?.request();
@@ -512,6 +514,7 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
       safety = !initial && (pass - 1)
         % RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1.safetyRevalidationIntervalCount === 0;
     }
+    qaCount('REFRESH-PASS', retryContextGraphIds !== null ? 'retry' : safety ? 'safety' : initial ? 'initial' : 'ordinary', false);
     let revisions: Rfc64CatalogAuthorityRevisionReadV1 = new Map();
     let ordinaryFailureFallbackContextGraphIds: ReadonlySet<string> | undefined;
     try {
