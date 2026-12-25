@@ -134,6 +134,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
   graph's catalog off on nodes that hear of it from another member first. Of
   each member the newest 16 signed delegations are read, and one that comes
   from another node is stored only with its member's signature. (#4513)
+- A member who was removed from a private context graph and is invited again
+  is a member on every node of the graph again, and stays one after a refresh
+  or a restart. The curator's node now states when it removed a member and
+  when it took one back, and the later of the two counts. If somebody who was
+  invited again before this update is still left out on some nodes, update the
+  curator's nodes, then remove and invite that member once more. (#4523)
 - The provenance trail of an entity shows when it was created and promoted,
   and by which agent, from the node's own records. Before, these steps had no
   time and could name the wrong agent. (#4389)
