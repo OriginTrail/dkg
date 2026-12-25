@@ -1,0 +1,2 @@
+devnet 6 DEVNET_ENABLE_PUBLISHER=1
+run publish-under-trouble 3000 DKG_REQUIRE_ALL_STORES=1 pnpm exec vitest run --config devnet/publish-under-trouble/vitest.config.ts --reporter=verbose
