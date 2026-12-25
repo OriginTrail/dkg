@@ -1,4 +1,7 @@
-import { isStorageShortageCode, jobFailureReason, withStorageShortage, type PromoteJob, type PromoteJobState } from '@origintrail-official/dkg-publisher';
+import {
+  isStorageShortageCode, JOB_FAILURE_REASON_MAX_LENGTH, jobFailureReason, withStorageShortage,
+  type PromoteJob, type PromoteJobState, type StorageShortageCode,
+} from '@origintrail-official/dkg-publisher';
 
 // ── Async-promote wire schema (RFC §3.2 + §3.3) ──────────────────────────────
 //
@@ -66,6 +69,15 @@ export function isoFromEpochMs(ms: number | undefined): string | undefined {
   return new Date(ms).toISOString();
 }
 
+/** The failure's reason with the lack of room behind it in words, which stay when a long reason is cut to make room for them. */
+function reasonWithStorageShortage(message: string, code: StorageShortageCode | undefined): string {
+  const reason = jobFailureReason(message);
+  const shortage = withStorageShortage('', code);
+  const room = JOB_FAILURE_REASON_MAX_LENGTH - shortage.length;
+  // Never split a surrogate pair, as in `jobFailureReason`.
+  return (reason.length <= room ? reason : `${reason.slice(0, room - 1).replace(/[\ud800-\udbff]$/, '').trimEnd()}…`) + shortage;
+}
+
 export function promoteJobToView(job: PromoteJob): PromoteJobView {
   // `startedAt` reflects the current attempt's lease acquisition; while
   // running the lease is present, after success/failure the queue clears
@@ -89,7 +101,7 @@ export function promoteJobToView(job: PromoteJob): PromoteJobView {
   const lastError: PromoteJobErrorView | undefined = job.attempt.lastError
     ? {
         code: job.attempt.lastError.classification,
-        message: jobFailureReason(withStorageShortage(job.attempt.lastError.message, causeCode)),
+        message: reasonWithStorageShortage(job.attempt.lastError.message, causeCode),
         retryable: job.attempt.lastError.retryable,
         ...(job.attempt.lastError.diagnosticCode ? { diagnosticCode: job.attempt.lastError.diagnosticCode } : {}),
         ...(job.attempt.lastError.authorityReason ? { authorityReason: job.attempt.lastError.authorityReason } : {}),
