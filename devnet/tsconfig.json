@@ -1,6 +1,7 @@
 {
   // Type check of the devnet suites and what they share: pnpm typecheck:devnet:suites, after a build, because the
-  // suites import the packages' dist. The rfc64-* and issue-2052 folders have a tsconfig.json of their own.
+  // suites import the packages' dist. The rfc64-* and issue-2052 folders have a tsconfig.json of their own:
+  // pnpm typecheck:devnet:harnesses.
   "extends": "../tsconfig.base.json",
   "compilerOptions": {
     "noEmit": true,

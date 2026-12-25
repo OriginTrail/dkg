@@ -20,6 +20,27 @@ export function startablePrograms({ files, read, guidesOf, rootScripts }) {
   });
 }
 
+/** The root scripts that `typecheck:devnet:harnesses` runs: every other type check of something in devnet/. */
+export const harnessTypeChecks = (rootScripts) => Object.keys(rootScripts)
+  .filter((name) => name.startsWith('typecheck:') && !['typecheck:devnet:suites', 'typecheck:devnet:harnesses'].includes(name)
+    && /(?:^|\s)(?:devnet\/|@devnet\/)/.test(rootScripts[name]));
+
+/**
+ * The tsconfig files under devnet/ that no root script checks. `packageScripts(folder)`: the scripts of the folder's own
+ * package.json, for a root script that calls its `typecheck` with --filter @devnet/<folder>.
+ */
+export function uncheckedTsconfigs({ files, rootScripts, packageScripts }) {
+  const covered = new Set();
+  for (const name of ['typecheck:devnet:suites', ...harnessTypeChecks(rootScripts)]) {
+    const command = rootScripts[name] ?? '';
+    const project = /\btsc (?:--project|-p) (\S+)/.exec(command)?.[1];
+    if (project) covered.add(project);
+    const folder = /--filter @devnet\/(\S+) typecheck$/.exec(command)?.[1];
+    if (folder && /\btsc (?:--noEmit )?(?:--project|-p) tsconfig\.json/.test(packageScripts(folder).typecheck ?? '')) covered.add(`devnet/${folder}/tsconfig.json`);
+  }
+  return files.filter((file) => !covered.has(file));
+}
+
 const withoutComments = (file, source) => source.split('\n')
   .filter((line) => !(file.endsWith('.sh') ? /^\s*#/ : /^\s*(?:\/\/|\/?\*)/).test(line)).join('\n');
 

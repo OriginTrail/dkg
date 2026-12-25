@@ -9,6 +9,12 @@ export function startablePrograms(input: {
   guidesOf: (folder: string) => string;
   rootScripts: Record<string, string>;
 }): string[];
+export function harnessTypeChecks(rootScripts: Record<string, string>): string[];
+export function uncheckedTsconfigs(input: {
+  files: string[];
+  rootScripts: Record<string, string>;
+  packageScripts: (folder: string) => Record<string, string>;
+}): string[];
 export function placementProblems(input: {
   list: SuitePlaces;
   suites: string[];

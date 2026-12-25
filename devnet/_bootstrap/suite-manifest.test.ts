@@ -5,7 +5,7 @@
 import { describe, it, expect } from 'vitest';
 import { readdirSync, readFileSync, existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { isDevnetScript, isHarness, placementProblems, startablePrograms, type SuitePlaces } from '../../scripts/lib/qa/suite-places.mjs';
+import { isDevnetScript, isHarness, placementProblems, startablePrograms, uncheckedTsconfigs, type SuitePlaces } from '../../scripts/lib/qa/suite-places.mjs';
 
 const DEVNET = resolve(import.meta.dirname, '..');
 const ROOT = resolve(DEVNET, '..');
@@ -100,5 +100,21 @@ describe('devnet suite manifest (suites.json) — drift guard', () => {
     const readSuite = (id: string) => readdirSync(resolve(DEVNET, id)).filter((file) => file.endsWith('.ts'))
       .map((file) => readFileSync(resolve(DEVNET, id, file), 'utf8')).join('\n');
     expect(placementProblems({ list: manifest, suites: onDisk, scripts, harnesses, programs, rootScripts: pkg.scripts, read, readSuite })).toEqual([]);
+  });
+
+  // Harnesses that nobody type-checks go out of date in the same way.
+  it('every tsconfig under devnet/ is checked by typecheck:devnet:suites or typecheck:devnet:harnesses', () => {
+    const scriptsOf = (file: string) => (JSON.parse(readFileSync(file, 'utf8')) as { scripts?: Record<string, string> }).scripts ?? {};
+    const tsconfigs = (folder: string): string[] => readdirSync(resolve(ROOT, folder), { withFileTypes: true }).flatMap((entry) => {
+      const path = `${folder}/${entry.name}`;
+      if (entry.isDirectory()) return entry.name === 'node_modules' ? [] : tsconfigs(path);
+      return /^tsconfig.*\.json$/.test(entry.name) ? [path] : [];
+    });
+    const files = tsconfigs('devnet');
+    expect(files.length).toBeGreaterThan(5);
+    const unchecked = uncheckedTsconfigs({
+      files, rootScripts: scriptsOf(resolve(ROOT, 'package.json')), packageScripts: (folder) => scriptsOf(resolve(DEVNET, folder, 'package.json')),
+    });
+    expect(unchecked, `no type check runs for ${unchecked.join(', ')}: add a root script "typecheck:…" with "tsc --project <file>"`).toEqual([]);
   });
 });
