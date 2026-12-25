@@ -113,6 +113,24 @@ def test_configured_home_goes_with_the_address_next_to_it(provider_factory, node
     assert provider_factory(config)._client._token is None
 
 
+@pytest.mark.parametrize("config_file", ["config.json", "config.yaml"])
+def test_changing_only_the_address_leaves_the_token_of_the_local_home_behind(provider_factory, node_home, config_file):
+    import requests
+
+    # dkg.json as setup writes it for a local node, then with another daemon_url.
+    (node_home / config_file).write_text("{}")
+    config = {"managedBy": "@origintrail-official/dkg-adapter-hermes", "daemon_url": "http://127.0.0.1:9200",
+              "dkg_home": str(node_home)}
+    assert provider_factory(config)._client._token == "home-token"
+    client = provider_factory({**config, "daemon_url": REMOTE})._client
+    assert client._token is None
+
+    response = requests.Response()
+    response.status_code, response.url, response._content = 401, REMOTE, b'{"error": "Unauthorized"}'
+    refusal = client._failure(requests.HTTPError("401 Client Error", response=response), post=True)
+    assert refusal["error"].startswith(f"Unauthorized (No token was sent to {REMOTE}.")
+
+
 def test_refusal_without_a_token_says_what_to_set(client_module, node_home):
     import requests
 
@@ -130,5 +148,5 @@ def test_refusal_without_a_token_says_what_to_set(client_module, node_home):
 
     for error in errors(REMOTE):
         assert error.startswith("Unauthorized (No token was sent to http://192.0.2.10:9200.")
-        assert "Set DKG_AUTH_TOKEN" in error and "dkg_home next to daemon_url" in error
+        assert "Set DKG_AUTH_TOKEN" in error and "set dkg_home to that folder, next to daemon_url" in error
     assert errors("http://127.0.0.1:9200") == ["Unauthorized"] * 3
