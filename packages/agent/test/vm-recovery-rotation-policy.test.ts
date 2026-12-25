@@ -321,14 +321,14 @@ describe('VM recovery rotation while the curator roster is unconfirmed', () => {
     }
     const pauses = askedAt.slice(1).map((at, index) => at - askedAt[index]!);
     for (const [index, pause] of pauses.entries()) {
-      const nominal = Math.min(10 * MINUTE, MINUTE * 2 ** index);
+      const nominal = Math.min(20 * MINUTE, MINUTE * 3 ** index);
       expect(pause, `pause ${index + 1}`).toBeGreaterThanOrEqual(nominal * 0.8);
-      expect(pause, `pause ${index + 1}`).toBeLessThanOrEqual(Math.min(10 * MINUTE, nominal * 1.2) + 1_000);
+      expect(pause, `pause ${index + 1}`).toBeLessThanOrEqual(Math.min(20 * MINUTE, nominal * 1.2) + 1_000);
     }
     const inHour = (hour: number) => askedAt.filter((at) => Math.floor(at / (60 * MINUTE)) === hour).length;
-    expect(inHour(0)).toBeLessThanOrEqual(11);
-    expect(inHour(1)).toBeLessThanOrEqual(8);
-    expect(inHour(2)).toBeLessThanOrEqual(8);
+    expect(inHour(0)).toBeLessThanOrEqual(7);
+    expect(inHour(1)).toBeLessThanOrEqual(4);
+    expect(inHour(2)).toBeLessThanOrEqual(4);
   });
 
   it('keeps the longest pause while the slots are full, and lets every asset have its turn', () => {
@@ -428,7 +428,7 @@ describe('VM recovery rotation while the curator roster is unconfirmed', () => {
       expect(waits()[1]).toContain('rounds=2 ');
 
       holds = true;
-      now += 150_000;
+      now += 220_000;
       const result = await pass();
       expect(h.fetched).toHaveLength(3);
       expect(result.outcomes.get(0)).toEqual({ status: 'reconciled', blockNumber: 100 });
