@@ -19,13 +19,6 @@ All notable changes to the DKG V10 node are documented here. The format is based
   seals answers with `sealed` and `publishReady` beside the status, and
   subscribing to a context graph has `includeSharedMemory` beside
   `includeWorkspace`, with the same value. (#4524)
-- A member that a curator added to a private context graph by wallet address
-  now receives the graph after subscribing, without a join request by hand.
-  Its node finds the curator's node, which proves itself with a signature by
-  the wallet in the graph's ID, and joins by itself. Before, the subscription
-  succeeded and nothing arrived. Both nodes need this version. For a graph
-  that changed owner, or whose ID names no wallet, use `request-join` as
-  before. (#4508)
 
 ### Changed
 
@@ -436,6 +429,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
   bounded queries that end without a result. It no longer warns that a peer
   missed a share when that peer takes the share from that list, and it removes
   temporary config files that an interrupted save left behind. (#4524)
+- A member that a curator added to a private context graph by wallet address
+  now receives the graph after subscribing, without a join request by hand.
+  Its node finds the curator's node, which proves itself with a signature by
+  the wallet in the graph's ID, and joins by itself. Before, the subscription
+  succeeded and nothing arrived. Both nodes need this version. For a graph
+  that changed owner, or whose ID names no wallet, use `request-join` as
+  before. (#4508)
 - A chat message that arrives while a node is still starting is now kept.
   Before, it showed up only in the log, and its sender counted it as
   delivered. (#4525)
@@ -539,6 +539,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   (`PUT /api/settings/shared-memory-ttl`), it now goes on with the old one.
   Before, it answered with an error but used the new limit until the next
   start. (#4525)
+- When a contract address changes, a node with a single RPC endpoint no longer
+  pauses its chain reads for a minute. It cancelled a read of its own then,
+  took that for a failure of the endpoint, and answered with 503 meanwhile. The
+  read now starts over with the new address. (#4525)
 - `GET /api/diagnostics/rpc-usage` names four chain reads that it used to count
   as `other`: `chronos.startTime`, `chronos.epochLength`,
   `authorityProjection.absentNameHead` and
