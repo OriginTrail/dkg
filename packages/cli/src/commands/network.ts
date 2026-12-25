@@ -136,8 +136,12 @@ program
     }
   });
 
-program
-  .command('peer info <peer-id>')
+const peerCmd = program
+  .command('peer')
+  .description('Inspect a single peer');
+
+peerCmd
+  .command('info <peer-id>')
   .description('Inspect connection and sync capability for a specific peer')
   .action(async (peerId: string) => {
     try {
