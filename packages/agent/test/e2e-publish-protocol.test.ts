@@ -475,17 +475,19 @@ describe('E2E: Publish rejected with insufficient receiver signatures', () => {
     await nodeA.start();
     await sleep(500);
 
-    await nodeA.createContextGraph({ id: CONTEXT_GRAPH, name: 'Lonely ContextGraph', description: '' });
-    await nodeA.registerContextGraph(CONTEXT_GRAPH);
-    nodeA.subscribeToContextGraph(CONTEXT_GRAPH);
+    // Its own id: the case before this one registered CONTEXT_GRAPH on this chain.
+    const lonelyGraph = `${CONTEXT_GRAPH}-lonely`;
+    await nodeA.createContextGraph({ id: lonelyGraph, name: 'Lonely ContextGraph', description: '' });
+    await nodeA.registerContextGraph(lonelyGraph);
+    nodeA.subscribeToContextGraph(lonelyGraph);
 
-    await stageRootlessAssertion(nodeA, CONTEXT_GRAPH, 'lonely-data', [
+    await stageRootlessAssertion(nodeA, lonelyGraph, 'lonely-data', [
       { subject: ENTITY_1, predicate: 'http://schema.org/name', object: '"Lonely Data"' },
     ]);
 
     // Self is a candidate, but one core cannot satisfy a two-ACK quorum.
     await expect(
-      nodeA.publishFromFinalizedAssertion(CONTEXT_GRAPH, 'lonely-data'),
+      nodeA.publishFromFinalizedAssertion(lonelyGraph, 'lonely-data'),
     ).rejects.toThrow(/need 2 ACKs but only 1 core peers connected/);
   }, 20_000);
 });

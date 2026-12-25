@@ -562,9 +562,10 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
       NAME_HASH,
     ]);
 
-    await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(
-      /ambiguous.*2 numeric ids/i,
-    );
+    await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toMatchObject({
+      code: 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS', message: expect.stringMatching(/ambiguous.*2 numeric ids\..*Register the graph on this node.*If that is refused, use a graph with another id\.$/i),
+      contextGraphIds: ['1', '4'],
+    });
     expect(callsForMethod(readContractWithOptions, 'getNameHash')).toHaveLength(4);
   });
 
@@ -603,7 +604,8 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(
       /ambiguous.*2 numeric ids/i,
     );
-    expect(getLatestContextGraphId).toHaveBeenCalledTimes(2);
+    // Both endpoints before the names, and both again before the answer.
+    expect(getLatestContextGraphId).toHaveBeenCalledTimes(4);
     expect(getNameHash).toHaveBeenCalledWith(current, 2n);
     expect(adapter.validatedRpcEndpoint).toHaveBeenCalledWith(lagging);
     expect(adapter.validatedRpcEndpoint).toHaveBeenCalledWith(current);
