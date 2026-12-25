@@ -480,14 +480,22 @@ async function forwardOpenClawChannel(
       ...(stream ? { Accept: "text/event-stream" } : {}),
     });
     if (owner && !headers["x-dkg-bridge-token"]) {
+      if (lastFailure) break; // the bridge is only down for now
       return { kind: "error", status: 409, body: {
         code: "SCOPED_CHAT_REQUIRES_BRIDGE", error: "Agent-scoped chat requires the authenticated local OpenClaw bridge",
       } };
     }
-    const availability = await ensureOpenClawBridgeAvailable(target, bridgeAuthToken);
+    const availability = await ensureOpenClawBridgeAvailable(target, bridgeAuthToken, owner !== undefined);
     if (!availability.ok) {
       lastFailure = availability;
       continue;
+    }
+    if (owner && !availability.agentScopedChat) {
+      // An older adapter would answer in the shared chat and keep the turn there.
+      return { kind: "error", status: 409, body: {
+        code: "SCOPED_CHAT_REQUIRES_ADAPTER_UPDATE",
+        error: "OpenClaw still runs an older DKG adapter without a separate chat per agent. Update it (dkg openclaw setup), restart OpenClaw and send the message again.",
+      } };
     }
 
     try {

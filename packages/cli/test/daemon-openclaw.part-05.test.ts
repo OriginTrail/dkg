@@ -368,7 +368,7 @@ describe('OpenClaw channel routing helpers', () => {
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
       const requestUrl = String(url);
       if (requestUrl.endsWith('/health')) {
-        return new Response(JSON.stringify({ ok: true, channel: 'dkg-ui' }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, channel: 'dkg-ui', agentScopedChat: true }), { status: 200 });
       }
       forwardedBodies.push(JSON.parse(String(init?.body)));
       return new Response(JSON.stringify({ text: 'stream context reply', correlationId: 'corr-stream-context' }), {
