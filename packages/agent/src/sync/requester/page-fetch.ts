@@ -712,8 +712,13 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
   }
   const checkpoint = checkpointStore.get(checkpointKey);
   if (!checkpoint) unfinishedSyncResponderSessions.delete(checkpointKey);
+  // A kept session lets a transfer go on where it stopped. An asset selection
+  // that starts at its first row has nothing to go on with, and the peer may
+  // refuse that session until it ends, because its store has changed since.
+  const startsSelectionAgain = !includeSharedMemory && phase === 'data' && assetUals !== undefined
+    && plan.resume.kind === 'fresh';
   const savedResponderSession = plan.checkpointAction === 'reset' || plan.checkpointAction === 'replace'
-    ? undefined : existingSession;
+    || startsSelectionAgain ? undefined : existingSession;
   const responderSessionStartedFresh = savedResponderSession === undefined;
   const responderResumeDecision = plan.resume;
   const verifiedOffset = responderResumeDecision.verifiedOffset;
@@ -795,12 +800,9 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       : undefined,
   );
   let successfulPageSize = adaptivePageSizer.current();
-  const syncSessionId = usesPageSession
-    ? (savedResponderSession?.syncSessionId ?? createResponderSessionId(includeSharedMemory, phase))
-    : undefined;
-  const responderSession = usesPageSession && syncSessionId
+  const responderSession = usesPageSession
     ? {
-      syncSessionId,
+      syncSessionId: savedResponderSession?.syncSessionId ?? createResponderSessionId(includeSharedMemory, phase),
       expiresAt: savedResponderSession?.expiresAt ?? sessionStartedAt + DURABLE_DATA_SYNC_SESSION_TTL_MS,
       responderSessionOffset: savedResponderSession?.responderSessionOffset ?? rawResumedFromOffset,
       ...(manifestDigest ? { manifestDigest } : {}),
@@ -882,7 +884,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
           phase,
           snapshotRef,
           sinceBatchId,
-          syncSessionId,
+          responderSession?.syncSessionId,
           recovery,
           assetUals,
         );
@@ -986,6 +988,9 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         () => adaptivePageSizer.current(),
         (attempt, delay, err) => {
           if (isKnownRetryableSyncTransportInterruption(err)) transportInterruptions += 1;
+          if (responderSession && curOffset === 0 && isSyncResponderSessionInvalidError(err)) {
+            responderSession.syncSessionId = createResponderSessionId(includeSharedMemory, phase);
+          }
           const adjustment = adaptivePageSizer.onRetryFailure(err, signal);
           const pageSizeNote = adjustment.currentPageSize < adjustment.previousPageSize
             ? `; reducing page size ${adjustment.previousPageSize}->${adjustment.currentPageSize}`

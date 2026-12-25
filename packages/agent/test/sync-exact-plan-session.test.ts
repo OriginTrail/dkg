@@ -46,7 +46,7 @@ function deferred<T>() {
 }
 
 describe('page-only exact plan ownership and bounds', () => {
-  it('lets existing requesters immediately rotate a retained token after revision expiry', async () => {
+  it('takes a new token for every fetch of an asset that starts at its first row', async () => {
     const tokens: string[] = [];
     let round = 0;
     const params: Parameters<typeof fetchSyncPages>[0] = {
@@ -78,8 +78,7 @@ describe('page-only exact plan ownership and bounds', () => {
     round = 2;
     await fetchSyncPages(params);
     expect(tokens).toHaveLength(3);
-    expect(tokens[1]).toBe(tokens[0]);
-    expect(tokens[2]).not.toBe(tokens[0]);
+    expect(new Set(tokens).size).toBe(3);
   });
 
   it('physically drains an aborted load and never admits its late result', async () => {
@@ -417,7 +416,7 @@ describe('exact DATA session pagination order', () => {
       f.assertComplete(rows);
       expect(await f.read(rows.length, 'truncated-' + mode, 8_192, [f.assetUal], { maxPageBytes })).toEqual([]);
       if (mode === 'export') {
-        expect(f.cache.stats()).toMatchObject({ exports: pages + 1, cacheHits: 0, fallbacks: {} });
+        expect(f.cache.stats()).toMatchObject({ exports: pages, cacheHits: 0, fallbacks: {} });
       } else {
         expect(f.acquire).toHaveBeenCalledOnce();
       }
