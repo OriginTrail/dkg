@@ -283,7 +283,7 @@ describe('UpdateHandler graph-scoped updates', () => {
     ['starts anew for the first owner, who got the asset back', NEW_OWNER, AUTHOR, anew, 0],
     ['starts anew for a later owner when the chain does not answer', undefined, NEW_OWNER, anew, 1],
     ['starts anew for the first owner too when the chain does not answer', undefined, AUTHOR, anew, 1],
-    ['starts anew when the chain names nobody', ZERO, AUTHOR, anew, 1],
+    ['starts anew when the chain names nobody', ZERO, AUTHOR, anew, 0],
   ])('%s, when the record of a second version lost its author', async (_what, secondAuthor, thirdAuthor, expected, warned) => {
     await seedPriorMetadata();
     await store.deleteByPattern({ graph: META, subject: UAL, predicate: `${PROV}wasAttributedTo` });
