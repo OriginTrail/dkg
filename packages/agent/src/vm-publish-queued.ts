@@ -1,5 +1,5 @@
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
-import { beforeFirstPublish, contextGraphNotRegisteredError } from './internal/registration-for-publish.js';
+import { beforeFirstPublish, contextGraphNotRegisteredError, isNameWithSeveralNumbers } from './internal/registration-for-publish.js';
 import type { QueuedKnowledgeAssetVmPublishExecutionOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
@@ -180,7 +180,8 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
             await beforeFirstPublish(request.contextGraphId, () => this.getContextGraphOnChainId(request.contextGraphId)),
           ) ?? queuedSnapshotOnChainContextGraphId;
         } catch (err) {
-          if (!queuedSnapshotOnChainContextGraphId) throw err;
+          // The queued number is from the store, not from the chain, so it can't say which of several numbers there is meant.
+          if (!queuedSnapshotOnChainContextGraphId || isNameWithSeveralNumbers(err)) throw err;
           this.log.warn(
             ctx,
             `Could not verify queued on-chain cgId ${queuedSnapshotOnChainContextGraphId} for "${request.contextGraphId}" ` +
