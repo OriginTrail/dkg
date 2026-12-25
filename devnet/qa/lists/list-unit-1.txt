@@ -1,0 +1,8 @@
+# Unit tests of the finished parts; no network.
+run manifest 900 pnpm test:devnet:manifest
+run scripts-tests 900 pnpm run test:scripts
+run cli-entry 600 pnpm --filter @origintrail-official/dkg exec vitest run test/cli-entry.test.ts test/devnet-publish-helpers-smoke.test.ts
+run gate2-unit 600 pnpm test:gate2:rfc64-multi-asset-harness:unit
+run disabled-tests 300 node scripts/ci/check-disabled-tests.mjs
+run inventory 600 pnpm test:inventory
+run file-size 300 node scripts/audit-file-size.mjs
