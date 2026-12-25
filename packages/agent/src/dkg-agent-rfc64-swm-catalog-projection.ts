@@ -1,10 +1,9 @@
-import { InventoryAdmissionClosedV1 } from './rfc64/swm-inventory-shadow-runtime-v1.js';
 import type { CatalogLaneV1, CatalogAuthoringLaneDecisionV1 } from './internal/catalog-lane-types.js';
 import { catalogAuthoringApplicability } from './internal/catalog-authoring-applicability.js';
 import { SwmCatalogAuthorityNotReady } from './internal/swm-inventory-write.js';
 // SPDX-License-Identifier: Apache-2.0
 
-import { CatalogRepairConditionErrorV1, CatalogRepairLaneInactiveErrorV1 } from './rfc64/catalog-repair-diagnostics-v1.js';
+import { CatalogRepairConditionErrorV1, CatalogRepairLaneInactiveErrorV1, catalogRepairDiagnosticV1 } from './rfc64/catalog-repair-diagnostics-v1.js';
 /** Selected-CG durable SWM-inventory to signed-catalog projection owner. */
 
 import {
@@ -26,10 +25,7 @@ import {
   type TimestampMsV1,
 } from '@origintrail-official/dkg-core';
 import { withOwnedRpcRequestContext } from '@origintrail-official/dkg-chain';
-import {
-  storeLaneInflightLimit,
-  withDefaultStoreWorkPriority,
-} from '@origintrail-official/dkg-storage';
+import { storeLaneInflightLimit, withDefaultStoreWorkPriority } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 
 import { resolveFinalizedPlacementDecisionV1 } from './internal/finalized-placement-decision.js';
@@ -47,16 +43,10 @@ import {
   raceRfc64AgainstAbortV1 as raceAgainstAbortV1,
   throwIfRfc64AbortedV1 as throwIfAbortedV1,
 } from './rfc64/abort-v1.js';
-import { rfc64SwmInventoryShadowRuntimeV1 } from
-  './rfc64/swm-inventory-shadow-runtime-v1.js';
-import { snapshotRfc64CatalogDeploymentProfileV1 } from
-  './rfc64/catalog-authority-config-v1.js';
-import {
-  catalogHeadDeliveryReportV1,
-  type CatalogHeadDeliveryStatusV1,
-} from './internal/catalog-head-delivery-report.js';
-import type { Rfc64PublicCatalogServiceV1 } from
-  './rfc64/public-catalog-service-v1.js';
+import { InventoryAdmissionClosedV1, rfc64SwmInventoryShadowRuntimeV1 } from './rfc64/swm-inventory-shadow-runtime-v1.js';
+import { snapshotRfc64CatalogDeploymentProfileV1 } from './rfc64/catalog-authority-config-v1.js';
+import { catalogHeadDeliveryReportV1, type CatalogHeadDeliveryStatusV1 } from './internal/catalog-head-delivery-report.js';
+import type { Rfc64PublicCatalogServiceV1 } from './rfc64/public-catalog-service-v1.js';
 import {
   RFC64_CATALOG_HEAD_HANDOFF_CANCELLED_V1,
   RFC64_CATALOG_HEAD_HANDOFF_UNAVAILABLE_V1,
@@ -65,33 +55,25 @@ import {
   type Rfc64CatalogHeadDeliveryOutcomeV1,
   type Rfc64CatalogHeadHandoffV1,
 } from './rfc64/public-catalog-head-delivery-v1.js';
-import type { Rfc64PublicCatalogHeadAnnouncementV1 } from
-  './rfc64/public-catalog-transport-v1.js';
+import type { Rfc64PublicCatalogHeadAnnouncementV1 } from './rfc64/public-catalog-transport-v1.js';
 import { catalogCapacityErrorV1, catalogSnapshotRowsV1, listableSwmInventoryRowsV1, prepareRfc64SwmInventoryCatalogTargetV1, type PrepareRfc64SwmInventoryCatalogTargetInputV1 } from
   './rfc64/swm-inventory-catalog-reconciler-v1.js';
 import {
   resolveRfc64ConfirmedVmRepairCatalogAssetV1,
   resolveRfc64InventoryWorkspaceCatalogAssetV1,
 } from './rfc64/swm-catalog-durable-asset-resolver-v1.js';
-import { markRfc64LegacySwmRepublishedV1 } from
-  './rfc64/legacy-swm-boundary-v1.js';
-import { RFC64_PUBLIC_CATALOG_ANNOUNCE_MAX_PEERS_V1 } from
-  './rfc64/catalog-peers-v1.js';
+import { markRfc64LegacySwmRepublishedV1 } from './rfc64/legacy-swm-boundary-v1.js';
+import { RFC64_PUBLIC_CATALOG_ANNOUNCE_MAX_PEERS_V1 } from './rfc64/catalog-peers-v1.js';
 import { signsThroughExternalSigner } from './external-author-signing.js';
 import { heldAuthorSigner } from './author-signer.js';
 import { rfc64AuthorDigestSignerV1 } from './rfc64/control-envelope-signer-v1.js';
-import {
-  INERT_CATALOG_PLACEMENT_ATTEMPT_V1,
-  type CatalogPlacementAttemptV1,
-} from './internal/catalog-placement-timing.js';
+import { INERT_CATALOG_PLACEMENT_ATTEMPT_V1, type CatalogPlacementAttemptV1 } from './internal/catalog-placement-timing.js';
 import { readOwedPlacementSealV1 } from './internal/owed-placement-seals.js';
 import { expiredInventoryRowsV1 } from './internal/expired-inventory-row.js';
 import { finalizedRowSweepRestsV1, healFinalizedSwmInventoryRowsV1 } from './internal/finalized-row-heal.js';
 import { inventoryRowIdentityV1, inventoryRowRemovalOutcomeV1, sweepExpiredInventoryRowsV1 } from './internal/full-inventory-sweep.js';
 import { claimListRowsV1, listRowClaimsV1, settleListRowClaimsV1 } from './internal/list-row-claims.js';
-import { catalogRepairDiagnosticV1 } from './rfc64/catalog-repair-diagnostics-v1.js';
-import type { Rfc64FinalizedPrivatePlacementRepairV1 } from
-  './rfc64/finalized-private-placement-repair-store-v1.js';
+import type { Rfc64FinalizedPrivatePlacementRepairV1 } from './rfc64/finalized-private-placement-repair-store-v1.js';
 
 const RFC64_DEFAULT_CATALOG_DELEGATION_EXPIRES_AT_V1 =
   '253402300799000' as TimestampMsV1;
