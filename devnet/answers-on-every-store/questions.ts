@@ -185,6 +185,7 @@ export const QUESTIONS: readonly Question[] = [
   },
   {
     name: 'ORDER BY with LIMIT and OFFSET',
+    // sparql-scan-allow: R3 -- OFFSET is what is compared between the stores here, over the few tasks of this scene
     sparql: `SELECT ?s ?n WHERE { ?s ${SIZE} ?n } ORDER BY ?n LIMIT 1 OFFSET 1`,
     want: (tasks) => bySize(tasks).slice(1, 2).map(sizeRow),
     ordered: true,

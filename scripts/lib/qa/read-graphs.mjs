@@ -35,6 +35,7 @@ export function createScene(prefix) {
       return { statements: all.map(line), joined: semantics === 'merged' ? joined(all) : [...new Set(own.flatMap(({ facts }) => joined(facts)))] };
     },
     questions: {
+      // sparql-scan-allow: R1 -- asked through the node's query API for one context graph that holds this scene only
       statements: `SELECT ?s ?p ?o WHERE { ?s ?p ?o . FILTER(?p IN (<${MADE_BY}>, <${NAME}>) && STRSTARTS(STR(?s), "${prefix}")) }`,
       joined: `SELECT ?product ?name WHERE { ?product <${MADE_BY}> ?maker . ?maker <${NAME}> ?name . FILTER(STRSTARTS(STR(?product), "${prefix}")) }`,
     },
