@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, writeFile, mkdir, rm } from 'node:fs/promises';
@@ -92,6 +92,9 @@ async function run(mode: string, populated: 'named' | 'default' | false,
     await endpoint.close(); await rm(home, { recursive: true, force: true });
   }
 }
+
+// Each run may take 30 seconds, and a test starts up to two.
+vi.setConfig({ testTimeout: 120_000 });
 
 describe('storage benchmark safety and RDF boundaries', () => {
   it.each(['atomic', 'rdf'])('refuses populated namespaces before %s writes', async mode => {

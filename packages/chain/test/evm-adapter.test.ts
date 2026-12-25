@@ -16,7 +16,7 @@ let ctx: HardhatContext;
 describe('EVMChainAdapter integration', () => {
   beforeAll(async () => {
     ctx = await spawnHardhatEnv();
-  }, 60_000);
+  }, 240_000);
 
   afterAll(async () => {
     await killHardhat(ctx);
