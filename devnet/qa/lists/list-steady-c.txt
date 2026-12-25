@@ -1,0 +1,3 @@
+# The seed that failed once, with many more rounds than the nightly has, and time enough for them.
+run storage-seed 1500 DKG_PROPERTY_SEED=16716 DKG_PROPERTY_RUNS=40000 pnpm --filter @origintrail-official/dkg-storage exec vitest run test/read-graph-membership.test.ts --testTimeout=900000
+run gate2-unit 600 pnpm test:gate2:rfc64-multi-asset-harness:unit

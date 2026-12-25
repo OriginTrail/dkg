@@ -1,0 +1,2 @@
+# The generated checksums of this branch alone.
+run fp 600 bash devnet/qa/fingerprints.sh

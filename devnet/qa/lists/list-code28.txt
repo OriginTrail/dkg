@@ -1,0 +1,5 @@
+# The chain package's unit tests on a machine whose contracts aren't compiled yet: two deployments start side by side there.
+run hardhat-node 900 pnpm --dir packages/chain exec vitest run --config vitest.unit.config.ts test/hardhat-node.unit.test.ts
+run chain 2400 pnpm --dir packages/chain exec vitest run --config vitest.unit.config.ts
+run marketplace 900 pnpm --dir packages/marketplace exec vitest run
+run types 900 pnpm --dir packages/chain exec tsc --noEmit

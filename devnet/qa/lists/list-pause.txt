@@ -1,0 +1,5 @@
+# A contract gets a new address, again and again, on a network with many graphs: does a node still pause its reads of the chain?
+devnet 6
+run suites 9000 bash devnet/qa/one.sh start v10-rc-validation devnet-full-sweep rfc49-catalog rfc38-all probe-hub-rotation
+run again 5400 bash devnet/qa/repeat.sh 6 bash devnet/qa/one.sh probe-hub-rotation
+run pauses 120 bash devnet/qa/pauses.sh

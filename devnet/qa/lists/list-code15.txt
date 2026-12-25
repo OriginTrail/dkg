@@ -1,0 +1,6 @@
+# The product branch on the newest combination: the proof of the changed lifecycle file, types, and what both sides changed.
+run proof 900 SOURCE_COMMIT=b38d0ad872b0e5675ed3c16e7e9693af44c19589 bash devnet/qa/proof.sh
+run publisher-types 600 pnpm --filter @origintrail-official/dkg-publisher exec tsc --noEmit -p tsconfig.json
+run agent-types 600 pnpm --filter @origintrail-official/dkg-agent exec tsc --noEmit -p tsconfig.json
+run cli-types 600 pnpm --filter @origintrail-official/dkg exec tsc --noEmit -p tsconfig.json
+run update-unit 900 pnpm --filter @origintrail-official/dkg-publisher exec vitest run --config vitest.unit.config.ts test/ka-graph-update-handler.test.ts test/ka-update-new-owner.test.ts test/ka-graph-workspace-receiver.test.ts
