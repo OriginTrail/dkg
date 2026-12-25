@@ -17,6 +17,7 @@ import {
   type LiftJobState,
 } from './lift-job.js';
 import { isStoreOperationProvenNotStarted } from './promote-replay-safety.js';
+import { SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE } from './sub-graph-registration.js';
 import { isKnowledgeAssetWorkspaceHeadCorruptError } from './workspace-resolution.js';
 
 /**
@@ -148,6 +149,9 @@ function classifyKnowledgeAssetVmPublishPreconditionCode(error: unknown): LiftJo
   // before the write-ahead, so nothing was signed, and the fence ends on its own:
   // the auto-retry lane, like a transient workspace read.
   if (structuredCode === RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE) return 'workspace_unavailable';
+  // The graph's owner has not answered yet for a sub-graph this node does not
+  // know. Raised before anything is signed; the next attempt asks again.
+  if (structuredCode === SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE) return 'workspace_unavailable';
   // GH#2273 — multi-valued SWM head: transient local corruption the sync
   // repair heals, NOT a stale intent; the queued request may still be
   // byte-identical to what the head certified at admission.

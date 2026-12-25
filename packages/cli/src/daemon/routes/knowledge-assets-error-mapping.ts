@@ -19,7 +19,7 @@ import {
   isRfc64LegacySwmBoundaryRetirementInProgressError,
   USER_AUTHORED_TRUST_LEVEL_CODE,
 } from '@origintrail-official/dkg-core';
-import { PUBLISH_PRICING_POLICY_UPDATE_UNSUPPORTED_CODE, SUB_GRAPH_NOT_FOUND_CODE } from '@origintrail-official/dkg-publisher';
+import { PUBLISH_PRICING_POLICY_UPDATE_UNSUPPORTED_CODE, SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE, SUB_GRAPH_NOT_FOUND_CODE } from '@origintrail-official/dkg-publisher';
 import {
   isPayloadTooLargeError,
   jsonResponse,
@@ -213,18 +213,46 @@ const ASSERTION_CODE_STATUS: ReadonlyMap<string, number> = new Map([
   // A discard of a name that has no record and no contents.
   ['KA_NOT_FOUND', 404],
   ['KA_WM_LIFECYCLE_CORRUPT', 500],
-  // A write into a sub-graph that neither this node nor the graph's peers it asked hold (#3293).
+  // A write into a sub-graph that neither this node nor the graph's owner holds (#3293).
   [SUB_GRAPH_NOT_FOUND_CODE, 400],
   // Trust metadata is protocol-generated; a write that carries it is the caller's error.
   [USER_AUTHORED_TRUST_LEVEL_CODE, 400],
 ]);
 
+/** Seconds until the node asks again for a sub-graph it has just asked for (`SUB_GRAPH_RESOLUTION_MISS_COOLDOWN_MS`). */
+const SUB_GRAPH_LOOKUP_RETRY_AFTER_SECONDS = '30';
+
+/**
+ * A write into a sub-graph this node does not know, while the owner of its
+ * graph is still being looked up or could not be reached. The sub-graph may
+ * exist, so this is a retryable 503, never the 400 that says to create it.
+ */
+function classifySubGraphLookupUnavailable(e: any): AssertionFailureResponse | undefined {
+  if (e?.code !== SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE) return undefined;
+  return { status: 503, partialDisposition: 'unavailable', body: { error: e.message, code: e.code, retryable: true },
+    headers: { 'Retry-After': SUB_GRAPH_LOOKUP_RETRY_AFTER_SECONDS } };
+}
+
+/** Answers {@link classifySubGraphLookupUnavailable}; false when `e` is something else. */
+export function respondSubGraphLookupUnavailable(res: RequestContext["res"], e: unknown): boolean {
+  const failure = classifySubGraphLookupUnavailable(e);
+  if (failure === undefined) return false;
+  jsonResponse(res, failure.status, failure.body, undefined, failure.headers);
+  return true;
+}
+
 /** Shared typed lifecycle classification; callers retain route-specific recovery. */
 export function respondAssertionCodeError(res: RequestContext["res"], e: any): boolean {
+  if (respondSubGraphLookupUnavailable(res, e)) return true;
   const status = ASSERTION_CODE_STATUS.get(e?.code);
   if (status === undefined) return false;
   jsonResponse(res, status, { error: e.message, code: e.code });
   return true;
+}
+
+/** Only the refusal of a write into a sub-graph this node does not know: the 400 that says to create it, or the 503 above. */
+export function respondSubGraphRefusal(res: RequestContext["res"], e: any): boolean {
+  return (e?.code === SUB_GRAPH_NOT_FOUND_CODE || e?.code === SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE) && respondAssertionCodeError(res, e);
 }
 
 /**
@@ -260,6 +288,8 @@ function classifyAssertionErrorBody(e: any): AssertionFailureResponse {
     return { status: unconfirmed ? 503 : 409, body: { error: e.message, code: e.code,
       curatorDelivery: unconfirmed ? 'unconfirmed' : 'rejected', contextGraphId: e.contextGraphId } };
   }
+  const lookup = classifySubGraphLookupUnavailable(e);
+  if (lookup) return lookup;
   const status = ASSERTION_CODE_STATUS.get(e?.code);
   if (status !== undefined) return { status, body: { error: e.message, code: e.code } };
   const reconcile = classifyReconcileUnavailable(e);
