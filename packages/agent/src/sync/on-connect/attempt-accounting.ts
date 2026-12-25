@@ -207,7 +207,8 @@ export class PeerQueueRetries {
     let last: Recorded<Probe> | undefined;
     let current: Owned<Probe>[] = [];
     for (const entry of entries) {
-      if (entry.lane === 'ordinary') this.observe(entry.scope);
+      // A skipped whole pass covered nothing: one graph's progress after it is not the peer's.
+      if (entry.lane === 'ordinary' && !('refused' in entry && entry.scope === null)) this.observe(entry.scope);
       if ('refused' in entry) {
         this.pending.push({ ...coverage(entry), disposition: 'defer' });
         continue;

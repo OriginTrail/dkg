@@ -140,6 +140,19 @@ describe('sync-on-connect peer-job phase accounting', () => {
     }, PROBE);
   });
 
+  it.each(['already-syncing', 'deferred-backpressure'] as const)(
+    'does not count one graph as the whole peer after a skipped full pass (%s)', async outcome => {
+    const { runner, commitAccounting } = createRunner({ runOrdinary: async scope => scope
+      ? completed({ reconcilerDisposition: 'clear', fresh: true, progress: true })
+      : { outcome, accounting: null } });
+    await runner.runAutomaticSelectedThenOrdinary();
+    await runner.runAutomaticSelectedThenOrdinary(new Set(['A']));
+    runner.finish();
+    expect(commitAccounting).toHaveBeenCalledWith({
+      reconcilerDisposition: 'defer', fresh: false, progress: false,
+    }, PROBE);
+  });
+
   it.each([false, true])('keeps a graph whose catch-up met a busy peer, rollover=%s', async split => {
     const retries = new PeerQueueRetries();
     let busy = true;
