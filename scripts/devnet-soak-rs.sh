@@ -375,7 +375,7 @@ log "Stake snapshot BEFORE soak written to $STAKE_BEFORE"
 # --- 3. Negative scenario A: create/share to unregistered CG ---------------
 
 log "Negative scenario A: create/share to unregistered CG (expect HTTP 4xx)"
-NEG_TMP=$(mktemp -d -t soak-neg)
+NEG_TMP=$(mktemp -d -t soak-neg.XXXXXX)
 trap 'rm -rf "$NEG_TMP"' RETURN
 echo '<urn:soak:bogus:'"$ROUND"'> <urn:soak:p> "neg-test" .' > "$NEG_TMP/neg.nt"
 NEG_RC=0

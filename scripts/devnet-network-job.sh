@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# One job of the workflow "Network tests" (.github/workflows/network-tests.yml), on a fresh Linux machine of GitHub:
+#   start   wait for Docker, fetch the stores' images, start a six-node devnet; fails unless nodes 3 and 4 use Blazegraph
+#   run     run the job's suites through scripts/devnet-comprehensive.sh
+# The DEVNET_* settings, JOB (the job's plan) and NETWORK_WORK (raw output, which is never uploaded) come from the workflow.
+set -uo pipefail
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_ROOT" || exit 2
+: "${NETWORK_WORK:?}" "${JOB:?}"
+mkdir -p "$NETWORK_WORK/results"
+
+# The external Oxigraph of nodes 5 and 6 (0.5.11), under the name devnet.sh looks for.
+OXIGRAPH_IMAGE="oxigraph/oxigraph@sha256:7532c1f9aa5f28c0dc6a4243198f7f6144017fab7429bf6c164a89fec9411767"
+
+masked() { node "$REPO_ROOT/scripts/devnet-network-job.mjs" mask; }
+give_up() { echo "$1" > "$NETWORK_WORK/problem.txt"; echo "::error::$1"; exit 1; }
+
+pull() {
+  local attempt
+  for attempt in 1 2 3; do docker pull --quiet "$1" && return 0; sleep $((attempt * 10)); done
+  return 1
+}
+
+start() {
+  local i token docker_up=false blazegraph_image
+  command -v lsof > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq lsof; } || give_up "lsof could not be installed"
+  # A machine that has just started can need more than the three seconds devnet.sh gives Docker.
+  for i in $(seq 1 40); do timeout 10 docker info > /dev/null 2>&1 && { docker_up=true; break; }; sleep 3; done
+  [ "$docker_up" = true ] || give_up "Docker did not answer"
+  blazegraph_image=$(node packages/cli/blazegraph-image-metadata.cjs blazegraph-image.json image) || give_up "the name of the Blazegraph image could not be read"
+  pull "$blazegraph_image" || give_up "the Blazegraph image could not be fetched"
+  { pull "$OXIGRAPH_IMAGE" && docker tag "$OXIGRAPH_IMAGE" oxigraph/oxigraph:latest; } || give_up "the Oxigraph image could not be fetched"
+
+  # devnet.sh prints the token of the network, so its output goes to a file.
+  timeout --kill-after=60 1800 ./scripts/devnet.sh start 6 > "$NETWORK_WORK/devnet-start.log" 2>&1 \
+    || { tail -40 "$NETWORK_WORK/devnet-start.log" | masked; give_up "the network did not start"; }
+  token=$(grep -v '^#' .devnet/node1/auth.token | head -1)
+  [ -n "$token" ] || give_up "the network has no token"
+  echo "::add-mask::$token"
+  node scripts/devnet-network-job.mjs stores || give_up "nodes 3 and 4 do not use Blazegraph"
+}
+
+# suites NAME SECONDS [ID...]: all comprehensive suites, or only the named ones. SIGTERM lets a suite clean up first.
+suites() {
+  local name=$1 seconds=$2; shift 2
+  echo "::group::$name"
+  RESULTS_DIR="$NETWORK_WORK/results/$name" ONLY_SUITES="$*" DEVNET_CANCEL_GRACE_SECONDS=120 \
+    timeout --kill-after=180 "$seconds" ./scripts/devnet-comprehensive.sh 2>&1 | masked
+  local status=${PIPESTATUS[0]}
+  echo "::endgroup::"
+  return "$status"
+}
+
+run() {
+  local name ids limit began status=0
+  name=$(node -p 'JSON.parse(process.env.JOB).name')
+  ids=$(node -p 'JSON.parse(process.env.JOB).suites.join(" ")')
+  limit=$(node -p 'JSON.parse(process.env.JOB).limit * 60')
+  if [ "$name" != all-in-a-row ]; then suites suites "$limit" $ids; return; fi
+  # First exactly what a local run does, with its complete report; then the extras on the same network.
+  began=$SECONDS
+  suites comprehensive "$limit" || status=1
+  limit=$((limit - SECONDS + began))
+  [ "$limit" -gt 60 ] || { echo "::error::no time left for the other suites"; return 1; }
+  suites extras "$limit" $(node -p 'require("./devnet/suites.json").networkExtras.map(({ id }) => id).join(" ")') || status=1
+  return "$status"
+}
+
+case "${1:-}" in
+  start) start ;;
+  run) run ;;
+  *) echo "usage: $0 start|run" >&2; exit 2 ;;
+esac

@@ -76,6 +76,8 @@ DEVNET_ENABLE_PUBLISHER=1 ./scripts/devnet.sh start 6
 
 Keep the generated devnet report with the release notes. If this gate fails, fix `main` through PR review and rerun the gate before tagging.
 
+The workflow "Network tests" runs the same suites side by side on GitHub's machines, for an earlier answer or to repeat a single suite (see [`scripts/lib/qa/README.md`](./scripts/lib/qa/README.md#side-by-side-on-githubs-machines)). It does not replace this gate.
+
 ## 5) Canary tagging workflow
 
 Create and push the canary/prerelease tag from the devnet-validated `main` commit. Tags **must be signed** (`git tag -s`): the `release:verify-tag` publish preflight in §6a rejects any tag without a PGP/SSH signature block, so an unsigned `git tag -a` tag cannot be published — it fails the release run at the first step.
