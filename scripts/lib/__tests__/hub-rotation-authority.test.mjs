@@ -40,6 +40,19 @@ test('continues through the whole delayed-failure window and permits only early 
   assert.equal(calls, 37);
 });
 
+test('by default waits out the longest first read pause of a node', async () => {
+  const { now, sleep } = clock();
+  // 60 s plus the 20% spread the node may add to its pause.
+  await observeAuthorityTargets(targets, async () => now() < 72_000 ? unavailable : good, { now, sleep });
+  assert.equal(now(), 180_000);
+});
+
+test('by default fails a 503 that outlasts the read pause and its margin', async () => {
+  const { now, sleep } = clock();
+  await assert.rejects(observeAuthorityTargets(targets, async () => unavailable, { now, sleep }), /lost readable authority/);
+  assert.equal(now(), 90_000);
+});
+
 test('detects authority lost minutes after an initially healthy rotation', async () => {
   const timer = clock();
   await assert.rejects(observeAuthorityTargets(targets, async () => timer.now() < 165 ? good : unavailable, timer), /lost readable authority/);
