@@ -226,6 +226,7 @@ export default defineConfig({
       "test/confirmed-operation-rdf-recovery.test.ts",
       "test/vm-recovery-local-admission.test.ts",
       "test/vm-reconcile-read-authority-wait.test.ts",
+      "test/vm-reconcile-read-authority-index.test.ts",
       "test/vm-reconcile-local-rpc-refusal.test.ts",
       "test/vm-reconcile-binding-refusal.test.ts",
       "test/vm-reconcile-overtaken-pass.test.ts",

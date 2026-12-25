@@ -60,7 +60,9 @@ export interface EVMAdapterBaseConfig {
    * read the index declines falls through to the chain.
    *
    * It exists as a switch so that a suspect index can be taken out of the
-   * answer without a deploy.
+   * answer without a deploy. That covers these reads only: the agent's
+   * read-only host and sync checks, and its reconcile passes, ask the index
+   * themselves (`finalized-index-or-live`) and may be allowed by it either way.
    */
   boundedAuthorityReads?: boolean;
   /**
