@@ -186,7 +186,8 @@ When replacing a non-DKG provider, setup performs writes in this order:
    `priorMemoryProvider = { provider, configBackupPath, capturedAt }` recording
    the intent to swap. This write happens **before** any destructive change.
 2. `<hermesHome>/config.yaml.bak.<unix-ts-ms>` is written as a sibling of
-   `config.yaml`, holding the pre-replacement bytes verbatim.
+   `config.yaml`, holding the pre-replacement bytes verbatim and with the same
+   file permissions.
 3. `<hermesHome>/config.yaml` is rewritten with the managed
    `# BEGIN/END DKG ADAPTER HERMES MANAGED` block selecting `memory.provider:
    dkg`.
@@ -201,8 +202,11 @@ never overwritten by re-runs or interrupted re-attempts.
 Restore is invoked by `dkg hermes disconnect --restore-provider`,
 `dkg hermes uninstall` (unconditional), and the Node UI Disconnect button
 (unconditional). It tries surgical line-rewrite of `memory.provider` first
-(preserving unrelated `config.yaml` edits), then falls back to atomic rename
-of the captured backup file. Restore failure does not roll back disconnect —
+(preserving unrelated `config.yaml` edits), then falls back to writing the
+captured backup into `config.yaml`, which keeps its owner, group and mode; the
+backup is removed after that. If the backup is private and `config.yaml` has
+become readable for its group or for everyone since, that access is removed. If `config.yaml` is gone or can't be written, the
+backup is renamed to it. Restore failure does not roll back disconnect —
 the integration stays disconnected and the restore error surfaces as a
 warning on the Node UI row.
 
