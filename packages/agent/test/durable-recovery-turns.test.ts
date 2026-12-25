@@ -532,6 +532,26 @@ describe('durable recovery under local backpressure', () => {
     expect(node.attempts.map(a => a.peerId)).toEqual([PEERS[0], PEERS[0]]);
   });
 
+  it.each([['newer first', [1, 0]], ['older first', [0, 1]]] as const)(
+    'retries with the newest caller\'s peers when eligibility reads overlap (%s)', async (_label, order) => {
+      const gates = [Promise.withResolvers<boolean>(), Promise.withResolvers<boolean>()];
+      const eligible = vi.fn<() => boolean | Promise<boolean>>(() => false);
+      const node = oneSlotNode({ g: ['done'] }, { catalog: eligible });
+      node.takeSlot();
+      expect((await node.run('g', [PEERS[0]])).outcome).toBe('deferred');
+      for (const gate of gates) eligible.mockReturnValueOnce(gate.promise);
+      const callers = [node.run('g', [PEERS[1]]), node.run('g', [PEERS[0]])];
+      for (const index of order) {
+        gates[index]!.resolve(false);
+        expect((await callers[index]!).outcome).toBe('deferred');
+      }
+      node.freeSlot();
+      node.advance(1_000);
+      await node.release('g');
+      await settle(() => node.ran.length === 1);
+      expect(node.attempts.map(a => a.peerId)).toEqual([PEERS[0], PEERS[0]]);
+    });
+
   it('joins recovery when the queued owner starts during a foreground eligibility read', async () => {
     const gate = Promise.withResolvers<boolean>();
     const eligible = vi.fn<() => boolean | Promise<boolean>>(() => false);

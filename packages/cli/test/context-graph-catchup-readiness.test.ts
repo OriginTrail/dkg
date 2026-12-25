@@ -1303,6 +1303,23 @@ describe('catch-up terminal status through the bridge and worker', () => {
     expect(result.cleanPlaneCompletions?.sharedMemory.verifiedDataPeers).toBe(0);
   });
 
+  it.each([
+    ['ordinary reply for a private graph', true], ['fallback reply for a public graph', false],
+  ])('credits no peer when both lanes are disabled: %s', async (_label, isPrivate) => {
+    const { agent, calls } = nodeAgent({
+      isPrivate, dispatchReply: true, peers: ['peer'], legacySyncAllowed: true,
+      selectedLane: { lane: null, active: false },
+      durable: async () => skippedDurableSync('durable-disabled'),
+      ordinarySharedMemory: async () => ({ ...emptySharedMemorySyncResult(), notAttempted: 'durable-disabled' }),
+    });
+    Object.assign(agent, { canUseLegacySharedMemorySyncForContextGraphV1: async () => true });
+    const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
+    expect(calls).toMatchObject({ selectedSharedMemory: 0, ordinarySharedMemory: 1 });
+    expect(result).toMatchObject({ planesNotAttempted: { durable: 'disabled', sharedMemory: 'disabled' },
+      peersResponded: 0, peersSucceeded: 0, deferredBackpressure: 0 });
+    expect(classify(result)).toMatchObject({ jobStatus: 'failed', error: expect.stringContaining('DKG_DURABLE_SYNC_ENABLED') });
+  });
+
   it('keeps counters but no success or penalty after a local eligibility interruption', async () => {
     const { agent } = nodeAgent({
       isPrivate: false, peers: ['peer'], legacySyncAllowed: true, selectedLane: { lane: null, active: false },
@@ -1365,6 +1382,21 @@ describe('catch-up terminal status through the bridge and worker', () => {
     const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
     expect(durable).toHaveBeenCalledTimes(2);
     expect(result).toMatchObject({ planesNotAttempted: { durable: 'catalog-owned' }, sharedMemorySynced: 4, deferredBackpressure: 0 });
+  });
+
+  it('keeps a denial that came before a deferral when the catalog refuses the retry', async () => {
+    const durable = vi.fn()
+      .mockResolvedValueOnce({ ...createIncompleteDurableSyncResult(), deferredBackpressure: 1, deniedPhases: 1 })
+      .mockResolvedValue(skippedDurableSync('catalog-authoritative'));
+    const { agent } = nodeAgent({
+      isPrivate: false, peers: ['peer'], legacySyncAllowed: false, catalogTransportActive: true, dispatchReply: true,
+      selectedLane: { lane: null, active: false }, durable,
+    });
+    const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: false });
+    expect(durable).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ denied: true, deniedPeers: 1, peersSucceeded: 0, deferredBackpressure: 0,
+      diagnostics: { durable: { deniedPhases: 1 } } });
+    expect(result.planesNotAttempted).toBeUndefined();
   });
 
   it.each(['graph', 'peer'])('adds committed %s counters across two deferred retries without granting proof', async owner => {

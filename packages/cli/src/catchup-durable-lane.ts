@@ -63,7 +63,7 @@ export type CatchupDurableResult = Omit<DurableSyncResult, 'notAttempted'>;
  * and the host confirms ownership once the walk is over.
  */
 function admissionOnly(answer: CatchupDurableResult): boolean {
-  return !!answer.deferredBackpressure && !catchupPhaseResponded(answer)
+  return !!answer.deferredBackpressure && !catchupPhaseResponded(answer) && !answer.deniedPhases
     && !answer.checkpointAdvances && !answer.failedPeers && !answer.fetchedDataTriples
     && !answer.fetchedMetaTriples && !answer.insertedTriples && !answer.timedOutPhases;
 }

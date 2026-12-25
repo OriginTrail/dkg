@@ -178,6 +178,11 @@ export class DurableRecoveryRunner {
 
   private readonly turns: DurableRecoveryTurns;
 
+  /** Calls are numbered, so a slow eligibility read cannot put an older caller's inputs over a newer one's. */
+  private lastCall = 0;
+
+  private readonly retryCalls = new Map<string, number>();
+
   constructor(options: { readonly turns?: DurableRecoveryTurns } = {}) {
     this.turns = options.turns ?? new DurableRecoveryTurns();
   }
@@ -203,6 +208,7 @@ export class DurableRecoveryRunner {
       }),
       admissible: () => dependencies.admissionAvailable?.() ?? true,
     };
+    const call = ++this.lastCall;
     if (this.turns.isDeferred(contextGraphId)) {
       // Waiting for capacity is not a lease on the graph. Leave the
       // queued owner intact if today's caller no longer needs the lane.
@@ -214,7 +220,10 @@ export class DurableRecoveryRunner {
         };
         // The retry may have acquired the slot during the eligibility read.
         if (!this.turns.isDeferred(contextGraphId)) return this.run(input);
-        this.turns.setRetry(contextGraphId, retry);
+        if (call > (this.retryCalls.get(contextGraphId) ?? 0)) {
+          this.retryCalls.set(contextGraphId, call);
+          this.turns.setRetry(contextGraphId, retry);
+        }
         return deferredExecution(input.options);
       });
     }
@@ -560,10 +569,10 @@ export class DurableRecoveryRunner {
       const action = await selectAction();
       if ('stop' in action) return finish(action.stop === 'local' ? action : action.stop);
       if (!deps.isRunning()) return finish({ stop: 'local', refusal: true });
-      this.turns.sliceStarting(contextGraphId);
-      const outcome = await (action.kind === 'exact-batch' ? executeExactAction(action) : executeGraphAction(action));
       slices += 1;
       lastPeerId = action.peerId;
+      this.turns.sliceStarting(contextGraphId);
+      const outcome = await (action.kind === 'exact-batch' ? executeExactAction(action) : executeGraphAction(action));
       if (outcome.next === 'deferred') {
         // The round ends here: the next peer would meet the same busy slot. The graph waits its turn.
         this.turns.refused(contextGraphId, retry);

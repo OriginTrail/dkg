@@ -394,8 +394,11 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
         request.graphOwnedDurableRecovery ? 'syncDurableRecovery' : 'syncDurable',
         peerId, request.contextGraphId, priority, source,
       ).catch(() => createFailedPeerDurableSyncResult())),
-      (answer, prior) => classifyCatchupPlane(answer, false)?.responded
-        ? deferredDurableProgress(prior, answer) : null,
+      (answer, prior) => {
+        // A peer's denial is an answer, too: a later local refusal must not erase it.
+        const plane = classifyCatchupPlane(answer, false);
+        return plane?.responded || plane?.progress.denied ? deferredDurableProgress(prior, answer) : null;
+      },
     );
     const syncSharedMemory = planeAttempts<CatchupSharedMemoryPlane>(({ priority, source }) => {
       // A foreground subscribe job is already scoped to one explicit CG. For
