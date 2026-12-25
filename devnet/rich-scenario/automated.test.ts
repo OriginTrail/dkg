@@ -10,9 +10,10 @@ import { readFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers, Wallet } from 'ethers';
 import { buildUpdateSeal } from '../../packages/publisher/test/_helpers/seal.js';
+import { devnetRpc } from '../_bootstrap/devnet-rpc.js';
 
 const REPO_ROOT = resolve(__dirname, '../..');
-const RPC = 'http://127.0.0.1:8545';
+const RPC = devnetRpc();
 const DEVNET_DIR = join(REPO_ROOT, '.devnet');
 /** Bulk WM/SWM/VM publishes (cores have this CG synced from devnet.sh). */
 const BULK_CG = process.env.DEVNET_CONTEXT_GRAPH ?? 'devnet-isolation';

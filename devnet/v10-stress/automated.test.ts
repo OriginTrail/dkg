@@ -61,10 +61,11 @@ import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
 import { devnetProvider } from '../_bootstrap/gas-margin-provider';
 import { runKaPublishLifecycle } from '../_bootstrap/harness';
+import { devnetRpc } from '../_bootstrap/devnet-rpc';
 
 // ───────────────────────────── constants ─────────────────────────────────
 const REPO_ROOT = resolve(__dirname, '../..');
-const RPC = 'http://127.0.0.1:8545';
+const RPC = devnetRpc();
 const DEVNET_DIR = join(REPO_ROOT, '.devnet');
 const HARDHAT_DEPLOYER_KEY =
   '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
