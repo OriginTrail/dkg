@@ -21,7 +21,7 @@ import {
   type AuthorCatalogRowV1, type AuthorCatalogScopeV1, type VerifiedCatalogSealBindingSnapshotV1, type VerifiedCatalogSealBindingV1,
 } from '@origintrail-official/dkg-core';
 import { workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
-import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
+import { deleteByPatternWithoutCount, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 
 import { parseNQuads } from '../dkg-agent-utils.js';
 import type { Rfc64SemanticTransitionPreimageV1 } from '../rfc64/catalog-semantic-authority-transition-v1.js';
@@ -62,9 +62,21 @@ export async function keepLaterShareThanListedV1<Evidence>(
 /**
  * True when a row that has left the list ends without the share that this node
  * holds: other content than the row's was written after the row was applied.
+ * Only the seal goes then. It came with the row, and a seal that no row names
+ * would stop the first list that this node takes after it has lost its place.
  */
-export function laterShareOutlivesRowV1(store: TripleStore, scope: Scope, held: Held, row: Row): Promise<boolean> {
-  return holdsOtherShare(store, scope, held, row, 0);
+export async function endRowBesideLaterShareV1(store: TripleStore, scope: Scope, held: Held, kept: Set<Held>, row: Row): Promise<boolean> {
+  if (!await holdsOtherShare(store, scope, held, row, 0)) return false;
+  kept.add(held);
+  await deleteByPatternWithoutCount(store, { graph: held.sealMetaGraph, subject: held.sealSubject },
+    { source: 'rfc64-public-catalog-native-deactivation' });
+  return true;
+}
+
+/** When a list is taken back, the kept shares stay as they are, and their rows have their seals again. */
+export async function restoreSealsBesideLaterSharesV1(store: TripleStore, kept: ReadonlySet<Held>): Promise<void> {
+  const seals = [...kept].flatMap(({ sealQuads }) => sealQuads.map(quad => ({ ...quad })));
+  if (seals.length > 0) await store.insert(seals, { source: 'rfc64-public-catalog-transition-rollback' });
 }
 
 /** Whether the store has a share of the row's asset, with its content, that is newer or was made after `since`. */

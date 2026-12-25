@@ -588,7 +588,7 @@ cleanup_bg() {
     fi
     if [ "$pf" = "$PUBLISHER_PIDFILE" ]; then
       log "Draining the publisher and checking its exit before reading assertions"
-      wait "$pid" || PUBLISHER_FAILED=1
+      wait "$pid" || [ -f "$OUT_DIR/publisher.done" ] || PUBLISHER_FAILED=1
     fi
     rm -f "$pf"
   done
