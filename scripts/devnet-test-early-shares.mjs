@@ -3,14 +3,16 @@
 // Shares made before a graph is registered on the chain, on a running six-node
 // devnet. Registering a public graph starts a new list of its author's shares,
 // and what was shared before has to be on it, also after an edit: a node that
-// joins later gets those shares from that list.
+// holds those shares refuses a list without them, and then gets none of the
+// author's later shares.
 //
 // Node 5, an Edge, creates a public graph without registering it, and node 6,
 // the other Edge, follows it: a Core would have duties of its own for a public
 // graph, and an Edge as the author leaves the earlier shares to the author's
-// own list. Node 5 shares A, B and C, edits A and shares it again, registers the graph, publishes C at
-// once and shares D. Node 7 is started only then. It has to hold the new A, B
-// and D in shared memory and C as a published asset, and so has node 6.
+// own list. Node 5 shares A, B and C, edits A and shares it again, registers
+// the graph, publishes C at once and shares D. Node 7 is started only then. It
+// has to hold the new A, B and D in shared memory and C as a published asset.
+// Node 6 has to hold the same, and go on taking the author's lists.
 //
 // Nothing takes one share of an unregistered graph away: discard ends a draft,
 // and the lifetime of shares is a setting of a whole node, which would end

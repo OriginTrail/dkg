@@ -125,7 +125,7 @@
     { "id": "publisher-leaves", "group": "assets", "script": "scripts/devnet-test-publisher-leaves.mjs", "minutes": 5,
       "about": "An asset whose publisher is killed right after publishing it, and then after updating it, still arrives on every Core. Adds a node 7 and removes it" },
     { "id": "early-shares", "group": "assets", "script": "scripts/devnet-test-early-shares.mjs", "minutes": 6,
-      "about": "What was shared before a graph was registered, also edited since, reaches a node that joins after the registration. Adds a node 7 and removes it" },
+      "about": "After a public graph is registered, a node that followed it from the start goes on getting the author's shares, also when one from before was edited or published, and a node that joins then gets them all. Adds a node 7 and removes it" },
     { "id": "store-outage", "group": "regression", "script": "scripts/devnet-test-store-outage.sh", "skip": "SKIP_REGRESSIONS", "exit3": "SKIPPED", "minutes": 1,
       "about": "A Core whose store stands still declines with a reason, and confirms again afterwards" },
     { "id": "managed-oxigraph-caller-abort", "group": "regression", "script": "scripts/devnet-test-managed-oxigraph-caller-abort.sh", "skip": "SKIP_REGRESSIONS", "exit3": "SKIPPED", "after": "store-outage", "minutes": 2,
