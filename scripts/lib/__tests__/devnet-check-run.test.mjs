@@ -77,11 +77,11 @@ test('a request is repeated while the node marks its refusal as retryable, and o
   t.after(() => { server.closeAllConnections(); server.close(); });
   const devnet = devnetFromEnv({ DEVNET_DIR: '/nonexistent', API_PORT_BASE: String(server.address().port) });
   const busy = [503, { error: 'busy', retryable: true }], good = [200, { state: 'finalized' }];
-  const settled = (...answers) => { replies = answers; return devnet.settled(1, 'GET', '/x', undefined, 0.05, 1); };
-  assert.equal((await settled(busy, busy, good)).status, 200);
-  assert.equal((await settled([503, { error: 'off' }], good)).status, 503);
-  assert.equal((await settled([500, { error: 'broken', retryable: false }], good)).status, 500);
-  await assert.rejects(settled(busy), /not within 0\.05s, last seen: node 1 GET \/x: HTTP 503 .*busy/);
+  const settled = (answers, seconds = 30) => { replies = answers; return devnet.settled(1, 'GET', '/x', undefined, seconds, 1); };
+  assert.equal((await settled([busy, busy, good])).status, 200);
+  assert.equal((await settled([[503, { error: 'off' }], good])).status, 503);
+  assert.equal((await settled([[500, { error: 'broken', retryable: false }], good])).status, 500);
+  await assert.rejects(settled([busy], 0.05), /not within 0\.05s, last seen: node 1 GET \/x: HTTP 503 .*busy/);
 });
 
 test('a clean-up goes through all of its steps and then says what failed', async () => {
