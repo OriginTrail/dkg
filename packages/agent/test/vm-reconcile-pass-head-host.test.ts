@@ -11,6 +11,7 @@ import {
 import type { OrdinalOutcome } from '../src/chain-reconciler.js';
 import { buildReconciledKnowledgeAssetUal } from '../src/ka-identity.js';
 import type { VmReconcileOrdinalHead } from '../src/internal/vm-reconcile-pass-head.js';
+import { CONFIRMATION_AGE_MS } from '../src/reconcile-cursor.js';
 import type { VmReconcileSchedulingRuntime } from '../src/vm-reconcile-dispatcher.js';
 import type { ContextGraphReconcileResult } from '../src/vm-reconcile-service.js';
 import { createVmRecoveryHostHarness } from './_helpers/vm-recovery-host.js';
@@ -102,7 +103,12 @@ async function hostWithMissingAssets(assets: number) {
     indexSays.answer = listOf(counted, blockNumber);
     return (await runtime.dispatch(localCgId, 'periodic')).watermarkAfter;
   };
+  const realNow = performance.now.bind(performance);
+  let aheadMs = 0;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => realNow() + aheadMs);
   return {
+    /** What was completed by now has waited the ten seconds. Its blocks are another matter. */
+    letTheWaitPass() { aheadMs += CONFIRMATION_AGE_MS; },
     h, seams, chainSays, indexSays, runtime, passes, count, indexed, head, position, checkOrdinals, watermarkAt,
     /** News of the graph, and every pass that follows from it. */
     async news() {
@@ -117,6 +123,7 @@ async function hostWithMissingAssets(assets: number) {
     async close() {
       await runtime.close();
       vi.useRealTimers();
+      clock.mockRestore();
       await h.agent.stop();
     },
   };
@@ -274,14 +281,19 @@ describe('chain reads of a VM sweep that repeats', () => {
     expect(verifiedAt).toContain(1_000);
   });
 
-  it('settles a complete asset once the index is as deep past it as the chain has to be', async () => {
+  it('settles a complete asset once the index is deep enough past it and ten seconds are over', async () => {
     host = await hostWithMissingAssets(1);
     host.checkOrdinals(() => 'confirmed-vm');
     await host.news();
-    // Completed at block 1,000 with a confirmation depth of five.
+    // Completed at block 1,000. It takes five blocks and ten seconds, whichever is longer.
     expect(await host.watermarkAt(990)).toBe(0);
+    expect(await host.watermarkAt(1_005)).toBe(0);
+    host.letTheWaitPass();
     expect(await host.watermarkAt(1_004)).toBe(0);
+    host.position.mockClear();
     expect(await host.watermarkAt(1_005)).toBe(1);
+    // Before it passes, the chain says once more which asset is there, not the index's list.
+    expect(host.position.mock.calls).toEqual([[host.h.contextGraphId, 0n]]);
     expect(host.count).toHaveBeenCalledTimes(1);
     expect(host.head).toHaveBeenCalledTimes(1);
   });
@@ -291,10 +303,12 @@ describe('chain reads of a VM sweep that repeats', () => {
     host.checkOrdinals(() => 'confirmed-vm');
     await host.news();
     host.head.mockClear();
+    host.letTheWaitPass();
     // The second asset is new, so the chain counts once more, at block 1,012.
     Object.assign(host.chainSays, { assets: 2, head: 1_012 });
     expect(await host.watermarkAt(1_010, 2)).toBe(1);
     expect(host.head).toHaveBeenCalledTimes(1);
+    host.letTheWaitPass();
     expect(await host.watermarkAt(1_016, 2)).toBe(1);
     expect(await host.watermarkAt(1_017, 2)).toBe(2);
     expect(host.count).toHaveBeenCalledTimes(2);
@@ -309,6 +323,7 @@ describe('chain reads of a VM sweep that repeats', () => {
     verifiedAt.length = 0;
     expect(await host.watermarkAt(1_010)).toBe(0);
     expect(verifiedAt).toEqual([1_000]);
+    host.letTheWaitPass();
     expect(await host.watermarkAt(1_014)).toBe(0);
     expect(await host.watermarkAt(1_015)).toBe(1);
   });
