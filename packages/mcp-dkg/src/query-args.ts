@@ -35,4 +35,6 @@ export interface QueryArgs {
    * server actually honours to avoid documented-yet-failing inputs.
    */
   minTrust?: 'SelfAttested' | 'Endorsed' | 0 | 1;
+  /** Kept in the client: ask once, even if the node answers "try again shortly". */
+  once?: boolean;
 }

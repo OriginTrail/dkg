@@ -368,7 +368,7 @@ describe('an entity read while shared memory is not ready', () => {
       if (!init?.body) return Response.json({ agentAddress: '0xabc' });
       const body = JSON.parse(String(init.body)) as { graphSuffix?: string; sparql?: string };
       if (body.graphSuffix === '_shared_memory') {
-        return Response.json(sharedAnswer.body, { status: sharedAnswer.status });
+        return Response.json(sharedAnswer.body, { status: sharedAnswer.status, headers: { 'Retry-After': '0' } });
       }
       return Response.json(bindings(body.sparql?.includes('?p ?o') ? rows : []));
     });
@@ -384,6 +384,8 @@ describe('an entity read while shared memory is not ready', () => {
     expect(result.isError).toBeFalsy();
     expect(text(result)).toContain('Ana');
     expect(text(result)).toContain(note);
+    // Its two queries are not repeated: working memory is shown at once.
+    expect(h.fetcher.mock.calls.filter(([, init]) => String(init?.body).includes('"_shared_memory"'))).toHaveLength(2);
   });
 
   it('says so beside an empty working memory', async () => {

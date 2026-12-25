@@ -3,11 +3,8 @@ export type { ProjectRow } from './project-row.js';
 import type { QueryArgs } from './query-args.js';
 import type { KnowledgeAssetShareResult } from './knowledge-asset-share.js';
 /**
- * Thin HTTP client for the DKG daemon. Mirrors the shape of
- * `scripts/lib/dkg-daemon.mjs` (so error messages / payload shapes stay
- * consistent with our Node scripts) but is TypeScript-typed and aware
- * of the v10 endpoint naming (`/api/context-graph/*` vs legacy
- * `/api/context-graph/*`).
+ * Typed HTTP client for the DKG daemon. Error messages and payload shapes
+ * follow `scripts/lib/dkg-daemon.mjs`.
  */
 import type { DkgConfig } from './config.js';
 import { heldBackTokenHelp, missingTokenHttpHint } from './auth-diagnostics.js';
@@ -27,6 +24,8 @@ import type {
   QueryCatalogWriteQuad,
 } from '@origintrail-official/dkg-core/query-catalog';
 import {
+  daemonRetryRequest,
+  repeatDaemonRead,
   resolveDaemonRequestDeadlines,
   type DaemonRequestDeadlines,
 } from '@origintrail-official/dkg-core/daemon-request-deadlines';
@@ -404,7 +403,6 @@ export interface PeerInfo {
   remoteAddrs: Array<string | null>;
 }
 
-
 /**
  * A long Knowledge Asset mutation reached the daemon but no response arrived
  * before the client deadline. The daemon does not abort the operation when the
@@ -463,13 +461,13 @@ export class DkgClient {
     method: HttpMethod,
     route: string,
     body?: unknown,
-    opts: { longMutation?: boolean } = {},
+    opts: { longMutation?: boolean; once?: boolean } = {},
   ): Promise<T> {
     const headers: Record<string, string> = {};
     if (this.auth.token) headers['Authorization'] = `Bearer ${this.auth.token}`;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
 
-    return this.withDeadline(method, route, opts.longMutation === true, async (signal) => {
+    return this.withDeadline(method, route, opts, async (signal) => {
       const res = await this.fetcher(`${this.api}${route}`, {
         method,
         headers,
@@ -489,6 +487,7 @@ export class DkgClient {
           res.status,
           parsed,
           `${method} ${route} → ${res.status}: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}${missingTokenHttpHint(res.status, this.auth.token, heldBackTokenHelp(this.auth))}`,
+          daemonRetryRequest({ method, path: route }, res, parsed),
         );
       }
       return parsed as T;
@@ -496,21 +495,21 @@ export class DkgClient {
   }
 
   /**
-   * Run one daemon round-trip under the shared daemon policy's deadline for
-   * its method and route. The deadline also covers reading the body. A long
+   * Run one daemon request under the shared daemon policy's deadline for its
+   * method and route, which also covers the body and a read's repeats. A long
    * Knowledge Asset mutation that times out reports
    * {@link DkgOutcomeUnknownError}; other timeouts keep fetch's TimeoutError.
    */
   private async withDeadline<T>(
     method: HttpMethod,
     route: string,
-    longMutation: boolean,
+    { longMutation, once }: { longMutation?: boolean; once?: boolean },
     run: (signal: AbortSignal) => Promise<T>,
   ): Promise<T> {
     const timeoutMs = this.deadlines.timeoutMsFor({ method, path: route });
     const signal = AbortSignal.timeout(timeoutMs);
     try {
-      return await run(signal);
+      return await (once ? run(signal) : repeatDaemonRead({ method, path: route }, timeoutMs, () => run(signal)));
     } catch (err) {
       if (longMutation && !(err instanceof DkgHttpError) && (signal.aborted || isDispatcherTimeout(err))) {
         throw new DkgOutcomeUnknownError(method, route, timeoutMs);
@@ -565,7 +564,7 @@ export class DkgClient {
     if (args.agentAddress) body.agentAddress = args.agentAddress;
     if (args.minTrust != null) body.minTrust = args.minTrust;
 
-    const r = await this.request<{ result?: unknown } & Pick<QueryResponse, 'denied'>>('POST', '/api/query', body);
+    const r = await this.request<{ result?: unknown } & Pick<QueryResponse, 'denied'>>('POST', '/api/query', body, { once: args.once });
     return { ...normalizeDaemonQueryResult(r.result, args.sparql), ...(r.denied && { denied: r.denied }) };
   }
 
@@ -1045,7 +1044,7 @@ export class DkgClient {
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (this.auth.token) headers.Authorization = `Bearer ${this.auth.token}`;
     const route = `/api/knowledge-assets/${encodeURIComponent(args.assertionName)}/wm/import-file`;
-    return this.withDeadline('POST', route, true, async (signal) => {
+    return this.withDeadline('POST', route, { longMutation: true }, async (signal) => {
       const res = await this.fetcher(`${this.api}${route}`, {
         method: 'POST',
         headers,
@@ -1060,6 +1059,7 @@ export class DkgClient {
           res.status,
           parsed,
           `POST /api/knowledge-assets/${args.assertionName}/wm/import-file → ${res.status}: ${text}`,
+          daemonRetryRequest({ method: 'POST', path: route }, res, parsed),
         );
       }
       return (await res.json()) as Record<string, unknown>;
