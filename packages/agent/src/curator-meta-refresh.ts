@@ -53,6 +53,7 @@ import {
   withoutMemberList,
 } from './curator-meta-member-list.js';
 import {
+  BEFORE_SHARE_REQUEST_LIMIT_MS,
   isAnswerTakenBeforeShare,
   withinBeforeShareLimit,
   type CuratorMetaBeforeShare,
@@ -416,6 +417,7 @@ async function fetchAuthoritativeMetaSnapshot(
   const omissionWatch = approvedMember !== undefined && options.trustedCuratorPeerId === curatorPeerId
     ? await watchCuratorSnapshotForApprovedMember(agent, contextGraphId, curatorPeerId, approvedMember)
     : undefined;
+  const askedAt = Date.now();
   // A fresh session from offset 0, admitted as control-plane traffic (the
   // attribution of every caller is listed in `fetchFreshContextGraphMeta`).
   const result = await fetchFreshContextGraphMeta(agent, ctx, curatorPeerId, contextGraphId, {
@@ -423,7 +425,13 @@ async function fetchAuthoritativeMetaSnapshot(
     // metadata, so even the small control-plane subset can sit behind many
     // pages. Use the normal bounded sync budget instead of a special 10-second
     // cap that made sufficiently populated private CGs impossible to join.
-    deadline: () => Date.now() + SYNC_TOTAL_TIMEOUT_MS,
+    deadline: () => {
+      const startedAt = Date.now();
+      // A lookup that waited for its turn left the owner too little time to answer:
+      // running into its limit then says nothing about the owner.
+      if (startedAt - askedAt < BEFORE_SHARE_REQUEST_LIMIT_MS / 2) options.beforeShare?.onReached();
+      return startedAt + SYNC_TOTAL_TIMEOUT_MS;
+    },
     signal: options.signal,
   });
   throwIfOperationAborted(options.signal);
@@ -600,7 +608,6 @@ async function executeCuratorMetaRefresh(
     ? connectionResult
     : await connectionResult;
   if (!connected) return false;
-  options.beforeShare?.onReached();
 
   try {
     const snapshot = await fetchAuthoritativeMetaSnapshot(

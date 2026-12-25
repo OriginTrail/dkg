@@ -50,7 +50,7 @@ import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from './private-roster-vers
 
 /** Set by the caller of a refresh before a share. */
 export interface CuratorMetaBeforeShare {
-  /** Called once the owner is connected, before it is asked. */
+  /** Called as the request to the connected owner starts, unless it waited here for most of its time. */
   onReached(): void;
   /** Called with the owner's answer, before anything is written: whether it is stored. */
   onAnswer(isTaken: boolean): void;
