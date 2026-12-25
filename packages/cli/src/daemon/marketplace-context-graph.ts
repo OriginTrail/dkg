@@ -11,17 +11,30 @@ import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import type { OfferAssets, OfferQuad } from '@origintrail-official/dkg-marketplace';
 import { CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS } from './context-graph-readiness-repeat.js';
 import { readLocalAgentSubscriptionAdmission } from './context-graph-subscription-admission.js';
+import { historyForWrite } from './history-for-write.js';
 
 /**
  * Stage `quads` as the asset `name` (created, written and shared, which seals
- * it). Writes add to a draft, so a sealed version is first reopened from the
- * layer it is in and its draft discarded, then the whole offer written anew.
+ * it). Writes add to a draft, so a sealed version is first reopened and its
+ * draft discarded, then the whole offer written anew. A published version is
+ * reopened empty: the new offer replaces all of it, so a published copy that
+ * no longer matches its seal never keeps an offer from being renewed. An offer
+ * whose publish was confirmed while the node stopped is marked as published
+ * first. While the transaction of a first publish is open, this throws and
+ * leaves the offer as it is: once mined, only that content can record it. The
+ * offer job then tries again later. Only after these two is the name of a share
+ * that has expired freed.
  */
 async function stageOfferAsset(agent: DKGAgent, contextGraphId: string, name: string, quads: OfferQuad[]): Promise<void> {
-  const state = (await agent.assertion.history(contextGraphId, name))?.state;
-  if (state === 'promoted' || state === 'published' || state === 'finalized') {
-    await agent.assertion.pullFrom(contextGraphId, name, state === 'promoted' ? 'swm' : 'vm', { onConflict: 'replace' });
+  const asset = await agent.assertion.history(contextGraphId, name);
+  let state = asset?.state;
+  if (state === 'promoted' && await agent.finishConfirmedPublish(contextGraphId, name)) state = 'published';
+  else if (asset?.reservedUal && !asset.vmCurrentAssertion && await agent.settleOpenPublish(asset.reservedUal)) {
+    state = (await agent.assertion.history(contextGraphId, name))?.state;
   }
+  if (state === 'promoted') state = (await historyForWrite(agent, contextGraphId, name))?.state;
+  if (state === 'promoted') await agent.assertion.pullFrom(contextGraphId, name, 'swm', { onConflict: 'replace' });
+  if (state === 'published' || state === 'finalized') await agent.assertion.reopenEmpty(contextGraphId, name);
   if (state !== undefined && state !== 'discarded') await agent.assertion.discard(contextGraphId, name);
   await agent.assertion.create(contextGraphId, name);
   await agent.assertion.write(contextGraphId, name, quads);

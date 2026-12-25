@@ -589,13 +589,19 @@ describe('the Marketplace Context Graph at boot', () => {
     const quads = [{ subject: 'urn:test:offer', predicate: 'urn:test:p', object: '"1"', graph: '' }];
     const steps: string[] = [];
     let state: string | undefined;
+    let expired = false;
     let status = 'confirmed';
+    let confirmedBefore = false;
+    let vmCurrentAssertion: string | undefined;
     const step = (name: string) => vi.fn(async (...args: unknown[]) => { steps.push(`${name}${args[2] === 'swm' || args[2] === 'vm' ? `:${args[2]}` : ''}`); });
     const node = {
       assertion: {
-        history: vi.fn(async () => (state === undefined ? null : { state })),
-        pullFrom: step('pullFrom'), discard: step('discard'), create: step('create'), write: step('write'), promote: step('promote'),
+        history: vi.fn(async () => (state === undefined ? null : { state, reservedUal: 'did:dkg:test/offer-a', vmCurrentAssertion })),
+        releaseExpiredShare: vi.fn(async () => { if (expired) state = 'discarded'; return expired; }),
+        pullFrom: step('pullFrom'), reopenEmpty: step('reopenEmpty'), discard: step('discard'), create: step('create'), write: step('write'), promote: step('promote'),
       },
+      finishConfirmedPublish: vi.fn(async () => confirmedBefore),
+      settleOpenPublish: vi.fn(async () => false),
       publishFromFinalizedAssertion: vi.fn(async () => ({ status, kaId: 42n })),
       recoverRfc64ConfirmedCatalogObligationV1: vi.fn(async () => undefined),
     };
@@ -615,12 +621,35 @@ describe('the Marketplace Context Graph at boot', () => {
     expect(published).toEqual({
       undefined: ['create', 'write', 'promote'],
       promoted: ['pullFrom:swm', 'discard', 'create', 'write', 'promote'],
-      published: ['pullFrom:vm', 'discard', 'create', 'write', 'promote'],
-      finalized: ['pullFrom:vm', 'discard', 'create', 'write', 'promote'],
+      published: ['reopenEmpty', 'discard', 'create', 'write', 'promote'],
+      finalized: ['reopenEmpty', 'discard', 'create', 'write', 'promote'],
       created: ['discard', 'create', 'write', 'promote'],
       discarded: ['create', 'write', 'promote'],
     });
+    // Shared, but the chain confirmed that version: reopened like a published one.
+    [state, confirmedBefore, steps.length] = ['promoted', true, 0];
+    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
+    expect(steps).toEqual(['reopenEmpty', 'discard', 'create', 'write', 'promote']);
+    expect(node.finishConfirmedPublish).toHaveBeenLastCalledWith('graph', 'offer-a');
+    // Shared, and its open transaction is recorded now: the asset is read again, and reopened like a published one.
+    [confirmedBefore, steps.length] = [false, 0];
+    node.settleOpenPublish.mockImplementationOnce(async () => { state = 'published'; return true; });
+    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
+    expect(steps).toEqual(['reopenEmpty', 'discard', 'create', 'write', 'promote']);
+    expect(node.settleOpenPublish).toHaveBeenLastCalledWith('did:dkg:test/offer-a');
+    // Still open: the offer keeps its content. A published version has nothing open to wait for.
+    [state, steps.length] = ['promoted', 0];
+    node.settleOpenPublish.mockRejectedValue(Object.assign(new Error('not confirmed yet'), { code: 'RPC_TIMEOUT' }));
+    await expect(assets.publish('offer-a', quads)).rejects.toMatchObject({ code: 'RPC_TIMEOUT' });
+    expect(steps).toEqual([]);
+    vmCurrentAssertion = 'ab'.repeat(32);
+    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
     expect(node.assertion.write).toHaveBeenLastCalledWith('graph', 'offer-a', quads);
+    // An offer whose share has expired is written like one that was never shared.
+    [state, expired] = ['promoted', true];
+    steps.length = 0;
+    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
+    expect(steps).toEqual(['create', 'write', 'promote']);
     status = 'tentative';
     await expect(assets.publish('offer-a', quads)).rejects.toThrow(/not confirmed on chain \(tentative\)/);
     await assets.recover({ version: 1 });
@@ -641,7 +670,7 @@ describe('the Marketplace Context Graph at boot', () => {
     });
     const node = {
       assertion: {
-        history: vi.fn(async () => ({ state })),
+        history: vi.fn(async () => ({ state })), releaseExpiredShare: vi.fn(async () => false),
         pullFrom: mutation('pullFrom'), discard: mutation('discard'), create: mutation('create'), write: mutation('write'),
         promote: vi.fn(async () => {
           steps.push(unfinished ? 'promote, finishing the one left' : 'promote');
@@ -649,6 +678,7 @@ describe('the Marketplace Context Graph at boot', () => {
           state = 'promoted';
         }),
       },
+      finishConfirmedPublish: vi.fn(async () => false),
       publishFromFinalizedAssertion: vi.fn(async () => ({ status: 'confirmed', kaId: 42n })),
       recoverRfc64ConfirmedCatalogObligationV1: vi.fn(async () => undefined),
     };

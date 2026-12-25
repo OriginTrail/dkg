@@ -144,6 +144,7 @@ type JoinApprovalRetryEntry = {
 
 import { stripLiteral, jsonLdToQuads, type JsonLdContent } from './dkg-agent-utils.js';
 import { PRIVATE_DATA_ANCHOR } from './dkg-agent-constants.js';
+import { withExpiredShareReleased } from './expired-share-release.js';
 
 
 import { ContextGraphNotFoundError, InvalidContentError, type PreSignedAuthorAttestation, type PublishOpts, type PublishAsyncOpts, type PublishAsyncContent } from './dkg-agent-types.js';
@@ -1533,11 +1534,9 @@ export class PublishMethods extends DKGAgentBase {
     // content model. Finalize canonicalizes the complete RDF set once, assigns
     // the UAL, and materializes the exact WM graph; promote moves that graph to
     // SWM and persists the immutable operation snapshot consumed by the queue.
-    await this.publisher.assertionCreate(
-      contextGraphId,
-      assertionName,
-      lifecycleAgentAddress,
-      opts?.subGraphName,
+    await withExpiredShareReleased(
+      { publisher: this.publisher, store: this.store, config: this.config, contextGraphId, name: assertionName, agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName },
+      () => this.publisher.assertionCreate(contextGraphId, assertionName, lifecycleAgentAddress, opts?.subGraphName),
     );
     if (publicQuads.length > 0) {
       await this.publisher.assertionWrite(
@@ -3122,12 +3121,8 @@ export class PublishMethods extends DKGAgentBase {
       guardedLifecycle ?? await readFinalizeLifecycle(this.store, metaGraph, lifecycleUri, !preSigned);
     let assertionVersion = 1n;
     if (hasConfirmedVm) {
-      if (persistedAssertionVersion === undefined) {
-        throw new Error(
-          `Graph-scoped lifecycle <${lifecycleUri}> is missing its assertion version`,
-        );
-      }
-      assertionVersion = BigInt(persistedAssertionVersion) + 1n;
+      // A node that stopped while it wrote the counter has none; the confirmed record numbers the draft below.
+      if (persistedAssertionVersion !== undefined) assertionVersion = BigInt(persistedAssertionVersion) + 1n;
     } else if (persistedAssertionVersion !== undefined) {
       assertionVersion = BigInt(persistedAssertionVersion);
     }
@@ -3275,11 +3270,11 @@ export class PublishMethods extends DKGAgentBase {
     // record that cannot answer. The number is not signed (the attestation binds merkleRoot,
     // author, reservedKaId and scheme), so deriving it here changes no signature.
     if (hasConfirmedVm) {
-      assertionVersion = await this._nextUpdateVersionOrUndefined(
-        reservedKaId,
-        contextGraphId,
-        opts?.subGraphName,
-      ) ?? assertionVersion;
+      const next = await this._nextUpdateVersionOrUndefined(reservedKaId, contextGraphId, opts?.subGraphName);
+      if (next === undefined && persistedAssertionVersion === undefined) {
+        throw new Error(`Graph-scoped lifecycle <${lifecycleUri}> is missing its assertion version`);
+      }
+      assertionVersion = next ?? assertionVersion;
     }
 
     // 8. Build EIP-712 typed data (binds reservedKaId — OT-RFC-43 §F2).

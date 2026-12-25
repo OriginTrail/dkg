@@ -337,6 +337,10 @@ export default defineConfig({
           'test/async-promote-error-classification.test.ts',
           'test/async-promote-publisher-recovery.test.ts',
           'test/async-promote-swm-pointer-recovery.test.ts',
+          // A seller's offer through several versions: real agent, publisher and store, a chain without a node. No hardhat.
+          'test/marketplace-offer-renewal.test.ts',
+          'test/marketplace-offer-open-publish.test.ts',
+          'test/marketplace-offer-stopped-node.test.ts',
           'test/async-promote-bookkeeping-recovery.test.ts',
           'test/async-promote-queue-e2e.test.ts',
           'test/knowledge-assets-1116-share-errors.test.ts',
@@ -348,6 +352,7 @@ export default defineConfig({
       'test/knowledge-assets-stale-update.test.ts',
           'test/knowledge-asset-pull-recovery.test.ts',
           'test/knowledge-assets-sub-graph-refusal.test.ts',
+          'test/expired-share-write-route.test.ts',
           'test/import-artifact-routes.test.ts',
           'test/shared-memory-catchup-durable.test.ts',
           'test/skill-endpoint.test.ts',

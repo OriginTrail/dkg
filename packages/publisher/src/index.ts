@@ -2,6 +2,7 @@ export { journalEntriesContextGraphId } from './async-lift-control-plane.js';
 export { validateSealedKnowledgeAssetPayload } from './assertion-seal-recovery.js';
 export { parseExactPullSource } from './assertion-draft-recovery.js';
 export type { ExactPullSource, AssertionPullFromOptions, AssertionPullFromResult, AssertionDraftEvidence } from './assertion-draft-recovery.js';
+export type { ReopenEmptyResult } from './assertion-reopen-empty.js';
 export {
   decodeEntityShareMetadata,
   ENTITY_SHARE_METADATA_PREDICATES,
@@ -528,6 +529,7 @@ export {
   subtractFinalizedExactQuads,
   type ExactQuadSubtractionResult,
 } from './async-lift-subtraction.js';
+export { isDefinitivePreAcceptanceSendFailure } from './async-lift-pre-acceptance.js';
 export {
   mapPublishResultToLiftJobSuccess,
   mapPublishExceptionToLiftJobFailure,
@@ -618,8 +620,10 @@ export {
 export type { LiftRetentionAccess, LiftRetentionTransaction, VmPublishRetentionAccess } from './async-lift-retention-access.js';
 
 export { assertionLifecycleWriteLockKey } from './store-write-locks.js';
+export { whileVmPublishRuns } from './vm-publish-running.js';
 
-export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates } from './assertion-lifecycle-record.js';
+export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates, readAssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+export { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 
 export { readShareCompletionEvidence, tryCreateShareCompletionEvidence, shareEvidenceMatchesRequest, type ShareCompletionEvidence } from './share-completion-evidence.js';
 export { validateShareReconciliationInput, type ShareReconciliationInput, type ShareReconciliationResult } from './share-reconciliation.js';

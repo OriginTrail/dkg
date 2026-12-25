@@ -221,6 +221,13 @@ const QUEUE_FILES: Readonly<Record<string, QueueFile>> = {
     storeCalls: ['query', 'query'],
     note: 'P1b queue_usage COUNTs, background; the same countByState call also serves the share queue',
   },
+  'packages/publisher/src/expired-share.ts': {
+    role: 'sites',
+    labels: [],
+    storeCalls: ['delete', 'insert', 'query', 'query', 'query', 'query', 'tryReplaceSubjectAtomically'],
+    note: 'reads the publish jobs of one asset through the selectors, under its own label and in the caller\'s lane; '
+      + 'the direct store calls read and write the metadata of the asset, not a queue graph',
+  },
   'packages/publisher/src/legacy-raw-lift-import.ts': {
     role: 'offline',
     labels: [],
