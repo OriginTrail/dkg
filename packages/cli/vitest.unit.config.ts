@@ -516,6 +516,7 @@ export default defineConfig({
           'test/okf-subcommands.test.ts',
           'test/okf-private-lifecycle.test.ts',
           'test/okf-subgraph-roundtrip.test.ts',
+          'test/ontology-install-route.test.ts',
           'test/okf-scoped-verify.test.ts',
           'test/epcis-route-readiness.test.ts',
           'test/epcis-event-graphs.test.ts',
