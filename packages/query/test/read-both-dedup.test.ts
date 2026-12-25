@@ -153,6 +153,16 @@ describe('CONSTRUCT and DESCRIBE answer with every statement once', () => {
     expect(lines(both.quads)).toEqual(kinds(1, 2, 3));
   });
 
+  it('for a statement about a blank node that two assets hold', async () => {
+    const store = new OxigraphStore();
+    await store.insert([q('_:b', NAME, '"same"', VM), q('_:b', NAME, '"same"', SECOND)]);
+    const { quads } = await new DKGQueryEngine(store).query(
+      'CONSTRUCT { ?s ?p ?o } WHERE { GRAPH ?g { ?s ?p ?o } }', { contextGraphId: CG, view: 'verifiable-memory' },
+    );
+    expect(quads).toHaveLength(1);
+    expect(quads![0]).toMatchObject({ subject: expect.stringMatching(/^_:/), predicate: NAME, object: '"same"' });
+  });
+
   it('leaves the rows of a SELECT as they are', async () => {
     const engine = await engineWithTwoAssets();
     const { bindings } = await engine.query(`SELECT ?s WHERE { ${NAMED} }`, { contextGraphId: CG });
