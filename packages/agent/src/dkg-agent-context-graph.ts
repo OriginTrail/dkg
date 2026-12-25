@@ -7,7 +7,7 @@
 
 import { contextGraphPublishTopic, contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphDataUri, contextGraphMetaUri, encodePublishRequest, SYSTEM_CONTEXT_GRAPHS, DKG_ONTOLOGY, createOperationContext, escapeSparqlLiteral, CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, contextGraphMetadataGraphs, contextGraphMetadataHomeGraph, type ContextGraphIdV1, type EvmAddressV1, type NetworkIdV1, assertRdfLiteralMutf8Safe } from '@origintrail-official/dkg-core';
 import { GraphManager, deleteByPatternWithoutCount, type Quad } from '@origintrail-official/dkg-storage';
-import { classifyContextGraphRegistrationFailure, CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcUsageSite, type BeforeRegistrationBroadcast, type ContextGraphStorageEntry, type CreateOnChainContextGraphResult } from '@origintrail-official/dkg-chain';
+import { classifyContextGraphRegistrationFailure, CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, shortRpcText, withRpcUsageSite, type BeforeRegistrationBroadcast, type ContextGraphStorageEntry, type CreateOnChainContextGraphResult } from '@origintrail-official/dkg-chain';
 import { resolveWorkspaceAgentRecipientKeys } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { buildAuthoritativePublicMetaQuads } from './context-graph-public-meta-proof.js';
@@ -803,7 +803,7 @@ export class ContextGraphMethods extends DKGAgentBase {
         }
       } catch (error) {
         if (error instanceof ContextGraphNameTakenError) throw error.whilePending();
-        this.log.warn(ctx, `Context graph "${id}" pending registration could not be reconciled: ${error instanceof Error ? error.message : String(error)}`);
+        this.log.warn(ctx, `Context graph "${id}" pending registration could not be reconciled: ${shortRpcText(error instanceof Error ? error.message : String(error))}`);
       }
       if (reconciledOnChainId === null || reconciledNameHash === null) {
         requireNoRunningRegistration(this.contextGraphRegistrationsInFlight, id);

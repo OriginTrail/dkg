@@ -298,6 +298,7 @@ export function explainOutOfGasRevert(signedTx: string): (err: unknown) => never
 export function isKnownTransactionError(err: unknown): boolean {
   const msg = errorMessage(err).toLowerCase();
   return msg.includes('already known')
+    || msg.includes('alreadyknown') // Nethermind's one word
     || msg.includes('known transaction')
     || msg.includes('already imported')
     || msg.includes('transaction already in mempool')

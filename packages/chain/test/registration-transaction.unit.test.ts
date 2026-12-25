@@ -11,6 +11,8 @@ import { classifyContextGraphRegistrationFailure } from '../src/context-graph-re
 import { isContextGraphNameHashOvertaken } from '../src/context-graph-name-hash-resolver.js';
 import { runBeforeBroadcast, type SentContextGraphRegistration, type SentContextGraphRegistrationCall } from '../src/context-graph-registration-transaction.js';
 import { fixture, historicalFixture, minimalConfig, NAME_HASH, OTHER_HASH } from './context-graph-name-hash-reverse-resolution.fixtures.js';
+import { SentNonces } from '../src/sent-nonces.js';
+import { rpcRefusal } from './helpers/rpc-refusal.js';
 import { fakeClock, settled, simulatedWalletChain } from './helpers/simulated-wallet-chain.js';
 
 const WALLET = `0x${'11'.repeat(20)}`;
@@ -225,6 +227,71 @@ describe('a registration that is sent again', () => {
     adapter.sentNonces.acceptedRegistration(adapter.signer.address, 13, '0x');
     expect((await settled(write())).error).toBeUndefined();
     expect(sent().at(-1)).toBe('16 other');
+  });
+
+  it('does not hold up the next write while a transaction before it is missing, and is mined after that one', async () => {
+    const { adapter, chain, kept, keep, write, sent, again, state } = await lost();
+    // The approval is gone, too, and the node was started again since.
+    Object.assign(chain.states.at(-1)!, { next: 12 });
+    chain.sent.length = 0;
+    adapter.sentNonces = new SentNonces();
+    const provider = adapter.providers[0];
+    const { broadcastTransaction } = provider;
+    const queued: number[] = [];
+    provider.broadcastTransaction = async (signedTx: string) => {
+      const tx = ethers.Transaction.from(signedTx);
+      if (tx.nonce <= chain.states.at(-1)!.next) return broadcastTransaction(signedTx);
+      queued.push(tx.nonce);
+      return tx;
+    };
+    const start = Date.now();
+    const resent = adapter.resendContextGraphRegistration(kept.at(-1)!, keep, current).catch((error: Error) => error);
+    while (queued.length === 0 && Date.now() - start < 1_000) await vi.advanceTimersByTimeAsync(1);
+    expect((await settled(write())).error).toBeUndefined();
+    expect(Date.now() - start).toBeLessThan(1_000);
+    expect((await resent).message).toBe("it has nonce 13, and the wallet's transaction with nonce 12 has to be mined before it");
+    expect(queued).toEqual([13]);
+    expect(sent()).toEqual(['12 other']);
+
+    state.swallow = false;
+    expect(await again()).toMatchObject({ value: 7n });
+    expect(sent()).toEqual(['12 other', '13 createContextGraph']);
+  });
+
+  it('holds the turn of the wallet for one receipt timeout, and raises its fees in it', async () => {
+    const { again, state, swallowed, adapter } = await lost();
+    state.swallow = true;
+    const before = swallowed.length;
+    const { error, tookMs } = await again();
+    expect(error.message).toContain('timed out');
+    expect(tookMs).toBeGreaterThan(adapter.receiptTimeoutMs * 0.8);
+    expect(tookMs).toBeLessThan(adapter.receiptTimeoutMs * 1.2);
+    expect(swallowed.length - before).toBe(3);
+  });
+
+  it('does not add up its fees over many tries', async () => {
+    const { again, state, swallowed } = await lost();
+    state.swallow = true;
+    const first = swallowed[0]!;
+    for (let i = 0; i < 12; i += 1) await again();
+    const last = swallowed.at(-1)!;
+    // Nothing has changed on the chain, so a new registration would offer what the first one did.
+    for (const fee of ['maxFeePerGas', 'maxPriorityFeePerGas'] as const) {
+      expect(last[fee]).toBeGreaterThanOrEqual(first[fee]! * 3n);
+      expect(last[fee]).toBeLessThan(first[fee]! * 4n);
+    }
+    expect(swallowed.at(-2)!.hash).toBe(last.hash);
+    // The chain asks for more now.
+    state.baseFeePerGas = 50_000_000_000n;
+    state.swallow = false;
+    expect(await again()).toMatchObject({ value: 7n });
+  });
+
+  it.each(['already known', 'AlreadyKnown'])('waits for it when the endpoint says "%s"', async (answer) => {
+    const { again, adapter, mine, sent } = await lost();
+    adapter.providers[0].broadcastTransaction = async (signedTx: string) => { await mine(signedTx); throw rpcRefusal(answer, signedTx); };
+    expect(await again()).toMatchObject({ value: 7n });
+    expect(sent()).toEqual(['12 approve', '13 createContextGraph']);
   });
 
   it('is not sent by another wallet or to another contract', async () => {

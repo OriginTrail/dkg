@@ -178,7 +178,7 @@ const MAPPING_ROWS: readonly MappingRow[] = [
     () => Object.assign(withCode('tx 0x12 timed out waiting for a receipt', { code: 'RPC_TIMEOUT', txHash: '0x12' }), { registrationOutcomeOpen: true }),
     to('validated', 'workspace_unavailable', {
       message: 'The context graph is being registered on chain, and the result is not known yet. Nothing was published for this job. '
-        + 'The node tries it again by itself until its tries are spent.',
+        + 'The node tries it again by itself until its tries are spent. Registering the graph by hand shows what is missing.',
     })),
   row('structured: the registration is refused for the name while an earlier one is open', 'validated', 'validated',
     () => Object.assign(withCode('taken.', { code: 'CONTEXT_GRAPH_NAME_TAKEN' }), { registrationOutcomeOpen: true }),

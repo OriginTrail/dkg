@@ -244,9 +244,9 @@ describe('a registration that is left pending', () => {
 
     it.each([
       ['a member was removed', async (agent: any, wallet: string) => agent.removeAgentFromContextGraph(ID, BEN, wallet),
-        `Only in that transaction: ${BEN}. Once`, [ANA]],
+        `Only in that transaction: ${BEN}. To settle this now`, [ANA]],
       ['a member was added', async (agent: any) => note(agent, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, CEM),
-        `Only on this node: ${CEM}. Once`, [ANA, BEN, CEM]],
+        `Only on this node: ${CEM}. To settle this now`, [ANA, BEN, CEM]],
     ] as const)('is not sent again after %s, and the new one has the present members', async (_case, change, differs, present) => {
       const { agent, wallet, staysPending, state, otherTransaction, settle, register, status } = await leftOpen('no answer', { members: [ANA, BEN] });
       const first = lower(state.sent[0]!.params.participantAgents);
@@ -256,7 +256,8 @@ describe('a registration that is left pending', () => {
 
       const answer = await staysPending(/is not sent again, but it may still be mined/);
       expect(answer).toContain(differs);
-      expect(answer).toContain('registers the graph with the members and policies it has then');
+      expect(answer).toContain(`make any other transaction with wallet ${wallet}, for example send 0 to itself (with nonce 5, if you can choose it)`);
+      expect(answer).toContain('registered with the members and policies it has at that time');
       expect(answer).not.toContain('sends the same transaction again');
       expect(state.sentAgain).toHaveLength(0);
       expect(state.graphs).toBe(0);
@@ -345,6 +346,18 @@ describe('a registration that is left pending', () => {
       expect(await staysPending()).toContain('It registers another name.');
       expect(state.sentAgain).toHaveLength(0);
     });
+  });
+
+  it('gives the reason of the endpoint without the transaction', async () => {
+    const { staysPending, state } = await leftOpen('no answer');
+    const signedTx = `0x02${'ab'.repeat(400)}`;
+    state.again = ethers.makeError('could not coalesce error', 'UNKNOWN_ERROR', {
+      error: { code: -32_010, message: 'ReplacementNotAllowed' }, payload: { id: 7, method: 'eth_sendRawTransaction', params: [signedTx] },
+    } as never);
+    expect(state.again.message).toContain(signedTx);
+    const answer = await staysPending(/did not get it mined now: could not coalesce error .*ReplacementNotAllowed/);
+    expect(answer).not.toMatch(/payload|0x[0-9a-f]{65}/);
+    expect(answer).toContain(`transaction 0x${'1'.padStart(64, '0')} of wallet`);
   });
 
   it('is sent again by one of several calls', async () => {

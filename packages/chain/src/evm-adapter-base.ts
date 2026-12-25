@@ -1889,12 +1889,12 @@ export class EVMChainAdapterBase {
   protected async waitForReceiptWithFailover(
     txHash: string,
     label: string,
-    recovery?: StuckTransactionRecovery,
+    recovery?: StuckTransactionRecovery, receiptTimeoutMs = this.receiptTimeoutMs,
   ): Promise<ethers.TransactionReceipt> {
     return waitForRecoverableTransactionReceipt({
       txHash,
       label,
-      receiptTimeoutMs: this.receiptTimeoutMs,
+      receiptTimeoutMs,
       getReceipt: (hash, options) => this.getTransactionReceiptWithFailover(hash, options),
       isReceiptEligible: async (receipt, { deadlineMs }) => (
         await this.receiptFinality.read(receipt, { deadlineMs })
@@ -1903,9 +1903,9 @@ export class EVMChainAdapterBase {
   }
 
   /** Speed-up state for one broadcast transaction; see stuck-transaction-recovery.ts. */
-  protected createStuckTransactionRecovery(target: StuckTransactionTarget): StuckTransactionRecovery | undefined {
+  protected createStuckTransactionRecovery(target: StuckTransactionTarget, receiptTimeoutMs = this.receiptTimeoutMs): StuckTransactionRecovery | undefined {
     return stuckTransactionRecoveryFor(target, {
-      receiptTimeoutMs: this.receiptTimeoutMs,
+      receiptTimeoutMs,
       maxFeePerGasCap: this.maxFeePerGasWei,
       feeFloor: this.feeFloor,
       readHead: (label, read, deadlineMs) => this.readTipProvider(label, read, { deadlineMs }),
@@ -2026,7 +2026,7 @@ export class EVMChainAdapterBase {
   }
 
   /** Broadcast one immutable signed transaction with bounded endpoint-set retries. */
-  private async broadcastSignedTransactionWithRetries(
+  protected async broadcastSignedTransactionWithRetries(
     signedTx: string,
     txHash: string,
     label: string,

@@ -386,6 +386,7 @@ export {
   // GH#2942 — the publisher persists a transport failure's message and must reduce any URL in
   // it (a configured RPC URL can carry an API key) to its host first.
   hostOnlyRpcText,
+  shortRpcText,
 } from './rpc-failover-log.js';
 export {
   // Why a KA version snapshot could not be established: which endpoint gave no view (host

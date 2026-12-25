@@ -9,7 +9,7 @@
  * the same transaction is sent again, which can't cost twice: the chain takes one per nonce. It
  * registers the graph as it was at the first try, so it is only sent while that is still wanted.
  */
-import { hostOnlyRpcText, type BeforeRegistrationBroadcast, type ChainAdapter, type ContextGraphStorageEntry, type SentContextGraphRegistrationCall } from '@origintrail-official/dkg-chain';
+import { shortRpcText, type BeforeRegistrationBroadcast, type ChainAdapter, type ContextGraphStorageEntry, type SentContextGraphRegistrationCall } from '@origintrail-official/dkg-chain';
 import { runBoundedOperation } from './bounded-operation.js';
 import { LOCAL_ACCESS_CURATED } from './dkg-agent-constants.js';
 import { agentsMissingFrom, findOwnContextGraphRegistration, listAgents, type ContextGraphNameClaim, type NameLookupChain } from './context-graph-registered-name.js';
@@ -135,15 +135,16 @@ export function openContextGraphRegistrationError(
   if (outdated !== undefined) {
     return new Error(
       `${pending}: ${transaction} is not known to be mined. It registers the graph as it was then, so it is not sent again, ` +
-      `but it may still be mined.${outdated} Once another transaction of this wallet has used that nonce and its block is final, ` +
-      'which can take 20 minutes or more, registering again registers the graph with the members and policies it has then.',
+      `but it may still be mined.${outdated} To settle this now, make any other transaction with wallet ${sent.from}, for example ` +
+      `send 0 to itself (with nonce ${sent.nonce}, if you can choose it), wait until its block is final, which takes from a few ` +
+      'minutes to half an hour, and register again. The graph is then registered with the members and policies it has at that ' +
+      'time. If you only added members or named another policy, you can also undo that, register again and change it afterwards.',
     );
   }
-  const reason = notMined === undefined ? '' : ` Sending it again did not get it mined now: ${hostOnlyRpcText(notMined instanceof Error ? notMined.message : String(notMined)).replace(/\.$/u, '')}.`;
+  const reason = notMined === undefined ? '' : ` Sending it again did not get it mined now: ${shortRpcText(notMined instanceof Error ? notMined.message : String(notMined)).replace(/\.$/u, '')}.`;
   return new Error(
     `${pending}: ${transaction} is not known to be mined, and it may still be.${reason} Registering again checks the chain and sends the same transaction again, which ` +
     'can\'t cost twice. If another transaction has used that nonce, the node sends a new registration once its block is ' +
-    'final, which can take 20 minutes or more.',
-    { cause: notMined },
+    'final, which takes from a few minutes to half an hour.',
   );
 }
