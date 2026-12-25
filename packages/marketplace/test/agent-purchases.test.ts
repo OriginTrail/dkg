@@ -315,6 +315,15 @@ describe('a purchase', () => {
     expect(await purchases.buy(gateway, ON, { ...ask({ serviceId: B }), quoteId: b.quoteId })).toMatchObject({ repeated: false, serviceId: B });
   });
 
+  it('frees a purchase the wallet had no gas for', async () => {
+    const purchases = agentPurchasesOf(buyer);
+    const { quoteId } = await purchases.quote(gateway, ON, ask());
+    vi.spyOn(chain, 'fundFromWallet').mockRejectedValueOnce(Object.assign(new Error('insufficient funds for gas'), { code: 'INSUFFICIENT_FUNDS' }));
+    await expect(purchases.buy(gateway, ON, { ...ask(), quoteId })).rejects.toThrow('insufficient funds');
+    expect(await purchases.spentOn(epoch + 1)).toBe(0n);
+    expect(await purchases.buy(gateway, ON, { ...ask(), quoteId })).toMatchObject({ repeated: false });
+  });
+
   it('keeps the budget the subscription has, and refuses adding to one whose price cap is below every seller', async () => {
     await operatorFunds(epoch + 1, A, 5n);
     const quote = await agentPurchasesOf(buyer).quote(gateway, ON, ask());

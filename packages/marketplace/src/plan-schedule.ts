@@ -2,7 +2,7 @@
 
 /**
  * The plan's schedule (`GET /api/marketplace/plan/schedule`): every payment
- * the renewal job will make, as it decides them (`renewsEpoch`, `upgradeOf`),
+ * the renewal job will make, as it decides them (`renewsEpoch`, `upgradeNow`),
  * from the running epoch, while the job may still pay for it, to the epoch
  * after which it stops. An epoch already funded is paid, under whichever plan
  * funded it; a plan in force at once also adds to it the services it lacks.
@@ -14,7 +14,7 @@
  * with `…Trac` siblings; times are chain seconds.
  */
 import { subscriptionIdOf, type MarketplaceChainAdapter, type Subscription } from '@origintrail-official/dkg-chain';
-import { renewsEpoch, upgradeOf, type Buyer } from './buyer.js';
+import { renewsEpoch, type Buyer } from './buyer.js';
 import { valueOf, type FundingSource, type PlannedService, type StandingPlan } from './plan.js';
 import { amount, sourceView, type SourceView } from './views.js';
 
@@ -119,15 +119,14 @@ export async function scheduleView(buyer: Buyer, plan: StandingPlan | null): Pro
       const budgets = await chain.getBudgets(subscription.subscriptionId);
       // The running epoch's subscription is this epoch's, not a payment to come.
       if (epoch !== running) push({ from: epoch, to: epoch, state: 'paid', each: subscription.cost, budgets: budgets.length, source: sourceOf(subscription) });
-      const missing = renews ? upgradeOf(plan, budgets) : [];
-      if (missing.length > 0) {
-        // Checked as the job's top-up of it would be.
-        const check = await buyer.dryRunTopUp(subscription.subscriptionId, missing);
-        // One sent before whose outcome is not known is not sent again.
-        const { open } = await buyer.upgradeNow(plan, subscription.subscriptionId, budgets);
-        const refusal = open === undefined ? check.refusal?.code : 'TopUpOutcomeUnknown';
+      // What the job adds, checked as its top-up would be; and what it does not send again, its outcome not known.
+      const { add, open } = renews ? await buyer.upgradeNow(plan, subscription.subscriptionId, budgets) : { add: [], open: [] };
+      for (const services of [add, open]) {
+        if (services.length === 0) continue;
+        const check = await buyer.dryRunTopUp(subscription.subscriptionId, services);
+        const refusal = services === open ? 'TopUpOutcomeUnknown' : check.refusal?.code;
         push({
-          from: epoch, to: epoch, state: refusal ? 'refused' : 'scheduled', each: check.cost, budgets: missing.length, source: sourceOf(subscription),
+          from: epoch, to: epoch, state: refusal ? 'refused' : 'scheduled', each: check.cost, budgets: services.length, source: sourceOf(subscription),
           ...(refusal ? { refusal } : {}), paysAt: paysAt(epoch),
         });
       }

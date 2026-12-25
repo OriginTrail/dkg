@@ -65,9 +65,9 @@
  *   One that went, or that a repeat found on chain, whose answer cannot be
  *   recorded is refused as `TopUpNotRecorded`, naming it: its key stays sent,
  *   so a repeat reads the subscription and sends nothing twice.
- *   One refused before it went (its checks, or the contract in simulation), or
- *   surely never sent (no gas, or no signature), leaves the key free for a
- *   repeat. The keys of a subscription are kept
+ *   One that surely added nothing (refused by its checks or the contract,
+ *   mined and reverted, or never sent, as without gas) leaves the key free
+ *   for a repeat. One sent without a key gets one of its own (`topUp`). The keys of a subscription are kept
  *   until its epoch ends, when a top-up is refused anyway. A key sent with
  *   `keepAfterEpoch`, for a request that names its subscription as the running
  *   epoch's (a plan change's addition), is kept for good: a repeat of that
@@ -86,7 +86,6 @@ import { join } from 'node:path';
 import { ethers } from 'ethers';
 import {
   enrichEvmError,
-  isSurelyNotSent,
   subscriptionIdOf,
   type EpochTimes,
   type MarketplaceChainAdapter,
@@ -101,7 +100,8 @@ export { BASE_CAPPED, accountStanding, type AccountStanding } from './account-st
 import type { ResolvedMarketplaceConfig } from './config.js';
 import { Journal } from './journal.js';
 import {
-  applyTopUp, autoTopUpKey, autoTopUpsOf, planTopUpKey, recordsOf, topUpRequestOf, topUpsNaming, type TopUpDone, type TopUpKey, type TopUpRecord,
+  addedNothing, applyTopUp, autoTopUpKey, autoTopUpsOf, ownTopUpKey, planAdditionOf, planTopUpKey, recordsOf, revertedTxOf, topUpRequestOf,
+  type PlanAddition, type TopUpDone, type TopUpKey, type TopUpRecord,
 } from './top-up-keys.js';
 import {
   budgetsOf, planDigestOf, planFunds, readablePlan, topUpLimitAt, valueOf, type FundingSource, type PlannedService, type StandingPlan,
@@ -343,7 +343,13 @@ export class Buyer {
    * and price cap.
    */
   async topUp(subscriptionId: string, services: PlannedService[]): Promise<SubscriptionTopUp> {
-    return this.exclusive(() => this.sendTopUp(subscriptionId, services));
+    return this.exclusive(async () => {
+      const [id, key, keys] = [subscriptionId.toLowerCase(), ownTopUpKey(), await this.topUpKeysNow()];
+      const sent = await this.sendKept(keys, id, services, key);
+      // It went, and its caller is told so: a record that fails leaves its key sent, for the budgets to tell.
+      await this.recordAnswer(keys, key, doneOf(sent)).catch((err: unknown) => this.log(`a top-up's answer was not recorded: ${String(err)}`));
+      return sent;
+    });
   }
 
   /**
@@ -443,12 +449,12 @@ export class Buyer {
     // the buyer's queue, once the fundings and top-ups before are done: a service one of them added is not added again.
     const open = await this.exclusive(async () => {
       const upgrade = await this.upgradeNow(plan, subscriptionId, await this.chain.getBudgets(subscriptionId));
-      if (upgrade.add.length === 0) return upgrade.open;
+      if (upgrade.add.length === 0) return upgrade.key;
       const key = planTopUpKey(subscriptionId, upgrade.add);
       try {
         const { cost } = await this.keyedTopUp(subscriptionId.toLowerCase(), upgrade.add, key);
         this.log(`added ${upgrade.add.length} service(s) to epoch ${epoch}, cost ${ethers.formatEther(cost ?? 0n)} TRAC`);
-        return upgrade.open;
+        return upgrade.key;
       } catch (err) {
         // Its key free, nothing went. Else it may have: the next ticks look for it, and send nothing.
         if (!(await this.topUpKeysNow()).has(key)) throw err;
@@ -459,20 +465,10 @@ export class Buyer {
     if (open !== undefined) throw new MarketplaceRefusal('TopUpOutcomeUnknown', [open]);
   }
 
-  /**
-   * What the job adds to a subscription whose budgets are `budgets` (`upgradeOf`), less the services a top-up kept for it
-   * names already: that one went, or may have. `open` is the key of one that may have.
-   */
-  async upgradeNow(
-    plan: StandingPlan, subscriptionId: string, budgets: readonly { serviceId: string }[],
-  ): Promise<{ add: PlannedService[]; open: string | undefined }> {
+  /** What the job adds to a subscription whose budgets are `budgets` (`upgradeOf`), and what it waits for (`planAdditionOf`). */
+  async upgradeNow(plan: StandingPlan, subscriptionId: string, budgets: readonly { serviceId: string }[]): Promise<PlanAddition> {
     const missing = upgradeOf(plan, budgets);
-    if (missing.length === 0) return { add: missing, open: undefined };
-    const named = topUpsNaming(await this.topUpKeysNow(), subscriptionId);
-    return {
-      add: missing.filter((s) => !named.has(s.serviceId)),
-      open: missing.map((s) => named.get(s.serviceId)).find((n) => n?.open)?.key,
-    };
+    return missing.length === 0 ? { add: [], open: [] } : planAdditionOf(await this.topUpKeysNow(), subscriptionId, missing);
   }
 
   private renewalFailed(epoch: number, at: number, err: unknown): void {
@@ -521,14 +517,15 @@ export class Buyer {
         } catch (err) {
           // Refused by its checks or the contract, its key free: closed, so none goes for this value again. An answer
           // lost or not recorded leaves the key sent, and an error that is no refusal leaves it to the next tick.
-          const refusal = refusalOf(err);
+          const reverted = revertedTxOf(err);
+          const refusal = reverted === undefined ? refusalOf(err) : { code: 'TopUpReverted', args: [reverted] };
           if (refusal && !keys.has(read.key)) {
             await this.recordTopUp(keys, {
               type: 'closed', key: read.key, request: topUpRequestOf(read.id, services), subscriptionId: read.id, epoch: times.epoch,
               before: Object.fromEntries(read.budgets.map((b) => [b.serviceId.toLowerCase(), b.value.toString()])), ...refusal,
             });
           }
-          throw err;
+          throw reverted === undefined ? err : new MarketplaceRefusal('TopUpReverted', [reverted]);
         }
       });
       if (!sent) return;
@@ -586,25 +583,29 @@ export class Buyer {
       const done: TopUpDone = { txHash: null, blockNumber: null, ...(kept.cost !== undefined ? { cost: kept.cost } : {}) };
       return this.recordAnswer(keys, key, done);
     }
-    let sent: SubscriptionTopUp;
+    return this.recordAnswer(keys, key, doneOf(await this.sendKept(keys, id, services, key, beforeSend, options)));
+  }
+
+  /** A top-up's send under a key not kept yet: recorded before it goes, and the key free again if it surely added nothing. */
+  private async sendKept(
+    keys: Map<string, TopUpKey>, id: string, services: PlannedService[], key: string,
+    beforeSend?: () => Promise<void>, options: { keepAfterEpoch?: boolean } = {},
+  ): Promise<SubscriptionTopUp> {
     try {
-      sent = await this.sendTopUp(id, services, async (epoch, stored, cost) => {
+      return await this.sendTopUp(id, services, async (epoch, stored, cost) => {
         await beforeSend?.();
         await this.recordTopUp(keys, {
-          type: 'sent', key, request, subscriptionId: id, epoch,
+          type: 'sent', key, request: topUpRequestOf(id, services), subscriptionId: id, epoch,
           before: Object.fromEntries(stored.map((b) => [b.serviceId.toLowerCase(), b.value.toString()])),
           cost: cost.toString(),
           ...(options.keepAfterEpoch ? { keepAfterEpoch: true as const } : {}),
         });
       });
     } catch (err) {
-      // A revert (in simulation, or mined) added nothing, nor did one surely never sent: the key is free again. Any
-      // other error leaves it sent.
-      if (keys.has(key) && (enrichEvmError(err) || isSurelyNotSent(err))) await this.recordTopUp(keys, { type: 'refused', key });
+      // Any other error leaves it sent.
+      if (keys.has(key) && addedNothing(err)) await this.recordTopUp(keys, { type: 'refused', key });
       throw err;
     }
-    const done: TopUpDone = { txHash: sent.hash, blockNumber: sent.blockNumber, cost: sent.cost.toString() };
-    return this.recordAnswer(keys, key, done);
   }
 
   /** A top-up's checks, then its send; `beforeSend` runs once nothing but the send is left, told the cost the checks found. */
@@ -775,6 +776,9 @@ export class Buyer {
     return run;
   }
 }
+
+/** A top-up's answer as its record keeps it. */
+const doneOf = (sent: SubscriptionTopUp): TopUpDone => ({ txHash: sent.hash, blockNumber: sent.blockNumber, cost: sent.cost.toString() });
 
 /** A key's answer as `topUpOnceWithCost` gives it: its cost null when its record has none. */
 function costedTopUpOf(done: TopUpDone): CostedTopUp {

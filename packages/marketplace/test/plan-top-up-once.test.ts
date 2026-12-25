@@ -3,8 +3,9 @@
  * A service a plan gains is added to the funded epoch once (`Buyer.tick`),
  * against MockChainAdapter: after a lost answer or a restart no tick pays for
  * it again, whatever the plan says by then, while other services still go; the
- * job says that the outcome is not known until the budgets show it; a payment
- * that surely never went is sent at the next tick; and a new epoch starts anew.
+ * job and the schedule say that the outcome is not known until the budgets
+ * show it; a payment that surely added nothing is sent at the next tick; a
+ * user's top-up counts, with a key or without; and a new epoch starts anew.
  */
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -14,7 +15,7 @@ import { ethers } from 'ethers';
 import {
   ChainRpcTransportError, MockChainAdapter, RpcEndpointsExhaustedError, marketplaceChainOf, subscriptionIdOf, type MarketplaceChainAdapter,
 } from '@origintrail-official/dkg-chain';
-import { Buyer, BuyerStore, parsePlan, type BuyerAlert, type StandingPlan } from '../src/index.js';
+import { Buyer, BuyerStore, Journal, parsePlan, type BuyerAlert, type StandingPlan } from '../src/index.js';
 import { scheduleView } from '../src/plan-schedule.js';
 
 const TRAC = 10n ** 18n;
@@ -40,6 +41,8 @@ const planOf = (services: Record<string, bigint>): StandingPlan => parsePlan({
 const budgets = async (epoch = 1) =>
   Object.fromEntries((await chain.getBudgets(subscriptionIdOf(SIGNER.address, epoch))).map((b) => [b.serviceId, b.value / TRAC]));
 const codes = () => alerts.map((a) => a.code);
+/** What the schedule says of the running epoch, then of later ones. */
+const steps = async (buyer: Buyer) => (await scheduleView(buyer, await buyer.store.readPlan())).steps;
 
 /** The next top-up is sent and its answer lost; `mine` is the chain mining it, later. */
 function loseAnswer(): { mine: () => Promise<unknown> } {
@@ -91,9 +94,12 @@ describe('a service the plan gains', () => {
     expect(codes()).toEqual(['TopUpOutcomeUnknown']);
     expect(alerts[0]!.message).toContain('not known yet whether the payment for the services the plan adds to epoch 1 went through');
     expect(logs.join('\n')).toContain('adding 1 service(s) to epoch 1: timed out after 30000ms');
-    // The schedule announces no payment that will not come.
-    const { steps } = await scheduleView(buyer, await buyer.store.readPlan());
-    expect(steps[0]).toMatchObject({ fromEpoch: 1, state: 'refused', refusal: 'TopUpOutcomeUnknown', budgets: 1 });
+    // The schedule announces no payment that will not come, beside one that will.
+    await buyer.store.writePlan(planOf({ [A]: 10n, [B]: 5n, [C]: 3n }));
+    expect((await steps(buyer)).slice(0, 2)).toMatchObject([
+      { fromEpoch: 1, state: 'scheduled', budgets: 1, each: String(3n * TRAC) },
+      { fromEpoch: 1, state: 'refused', refusal: 'TopUpOutcomeUnknown', budgets: 1, each: String(5n * TRAC) },
+    ]);
   });
 
   it('is not paid again when the plan changes meanwhile, while a service gained later is', async () => {
@@ -119,18 +125,22 @@ describe('a service the plan gains', () => {
     const before = await chain.getBudgets(subscriptionIdOf(SIGNER.address, 1));
     await buyer.tick();
     const sends = vi.spyOn(chain, 'topUpFromWallet');
-    vi.spyOn(chain, 'getBudgets').mockResolvedValueOnce(before);
+    const reads = vi.spyOn(chain, 'getBudgets').mockResolvedValue(before);
     await buyer.tick();
     expect(sends).not.toHaveBeenCalled();
     expect(alerts).toEqual([]);
+    // Nor does the schedule announce it.
+    expect((await steps(buyer))[0]).toMatchObject({ fromEpoch: 2, state: 'scheduled' });
+    reads.mockRestore();
     expect(await budgets()).toEqual({ [A]: 10n, [B]: 5n });
   });
 
-  it("is not paid beside a user's own top-up of it whose outcome is not known", async () => {
+  it.each([['with a key', 'mine'], ['without one', undefined]])("is not paid beside a user's own top-up %s whose outcome is not known", async (_, key) => {
     const lost = loseAnswer();
     const buyer = buyerOf();
+    const id = subscriptionIdOf(SIGNER.address, 1);
     const { services } = planOf({ [B]: 2n });
-    await expect(buyer.topUpOnce(subscriptionIdOf(SIGNER.address, 1), services, 'mine')).rejects.toThrow('timed out');
+    await expect(key ? buyer.topUpOnce(id, services, key) : buyer.topUp(id, services)).rejects.toThrow('timed out');
     await buyer.tick();
     expect(chain.topUpFromWallet).toHaveBeenCalledTimes(1);
     expect(codes()).toEqual(['TopUpOutcomeUnknown']);
@@ -151,6 +161,10 @@ describe('a service the plan gains', () => {
 
   it.each([
     ['the wallet has no gas', () => Object.assign(new Error('insufficient funds for gas'), { code: 'INSUFFICIENT_FUNDS' }), 'Error'],
+    // As the chain adapter's receipt wait throws it: a receipt, and no revert data.
+    ['it was mined and reverted', () => Object.assign(new Error('marketplace topUpFromWallet tx 0xab was mined but reverted (status=0)'), {
+      code: 'CALL_EXCEPTION', receipt: { status: 0, hash: '0xab' },
+    }), 'Error'],
     ['no endpoint took it', () => new RpcEndpointsExhaustedError('broadcast failed', { mayHaveBeenAccepted: false }), 'Error'],
   ])('is paid at the next tick when %s', async (_, error, code) => {
     vi.spyOn(chain, 'topUpFromWallet').mockRejectedValueOnce(error());
@@ -179,6 +193,22 @@ describe('a service the plan gains', () => {
     await buyerOf().tick();
     expect(sends).toHaveBeenCalledTimes(1);
     expect(codes()).toEqual(['TopUpOutcomeUnknown', 'TopUpOutcomeUnknown']);
+  });
+
+  it("lets a user's top-up without a key be sent again, as its caller asks, and answers it though its record fails", async () => {
+    const buyer = buyerOf();
+    const id = subscriptionIdOf(SIGNER.address, 1);
+    const { services } = planOf({ [B]: 2n });
+    const first = await buyer.topUp(id, services);
+    expect(first).toMatchObject({ success: true, value: 2n * TRAC, cost: 2n * TRAC });
+    const append = Journal.prototype.append;
+    vi.spyOn(Journal.prototype, 'append').mockImplementation(async function append_(this: Journal<unknown>, record: unknown) {
+      if ((record as { type?: string }).type === 'done') throw new Error('disk full');
+      return append.call(this, record);
+    });
+    expect((await buyer.topUp(id, services)).hash).not.toBe(first.hash);
+    expect(logs.join('\n')).toContain("a top-up's answer was not recorded: TopUpNotRecorded: disk full");
+    expect(await budgets()).toEqual({ [A]: 10n, [B]: 4n });
   });
 
   it('is paid with the next epoch as a whole, whatever became of the payment before it', async () => {
