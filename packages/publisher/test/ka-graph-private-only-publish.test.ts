@@ -109,7 +109,7 @@ describe('fully private graph-scoped KA publish/update (real paths)', () => {
       quad('urn:private:v2', 'urn:predicate:secret', '"went dark"'),
     ]);
     const privateMerkleRoot = computePrivateRootV10(canonicalPrivate)!;
-    const updated = await publisher.update(first.kaId, {
+    const update = {
       contextGraphId: CONTEXT_GRAPH,
       quads: [],
       privateQuads: canonicalPrivate,
@@ -119,7 +119,10 @@ describe('fully private graph-scoped KA publish/update (real paths)', () => {
       publicTripleCount: 0,
       privateTripleCount: 1,
       privateMerkleRoot,
-    });
+    } as const;
+    // Private content defaults to ownerOnly, so the update has to name the owner, as a first publish does.
+    await expect(publisher.update(first.kaId, update)).rejects.toThrow('requires a non-empty "publisherPeerId"');
+    const updated = await publisher.update(first.kaId, { ...update, publisherPeerId: 'rootless-publisher' });
     expect(updated.ual).toBe(UAL);
 
     // The public-to-private-only transition must remove the public VM graph
@@ -175,6 +178,7 @@ describe('fully private graph-scoped KA publish/update (real paths)', () => {
       publicTripleCount: 0,
       privateTripleCount: 1,
       privateMerkleRoot,
+      publisherPeerId: 'rootless-publisher', // private content defaults to ownerOnly
     });
     expect(updated.ual).toBe(UAL);
     expect(
