@@ -367,7 +367,7 @@ describe('a registry above the fast cap without Multicall3', () => {
 
   /** `graphs` graphs with a name each, on a chain whose creation logs take `pages` pages. */
   function longRegistry(graphs: bigint, pages: number) {
-    const scenario = historicalFixture(Array.from({ length: pages }, () => []));
+    const scenario = historicalFixture(Array.from({ length: pages }, () => []), graphs);
     let latestId = graphs;
     const provider = scenario.adapter.providers[0];
     let atAnchor = graphs;
