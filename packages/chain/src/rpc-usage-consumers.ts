@@ -259,11 +259,14 @@ const RPC_USAGE_SNAPSHOT_HUB_ASSET_NAMES = [
  * v5 adds the seller earnings' reads: an epoch's operator fee, and the split a
  * claim made of the node's reward, with the `EpochStorageV8` Hub lookup.
  *
+ * v8 adds `cgStorage.getContextGraph:cgAuth.listedJoin`: the member list of a
+ * private graph, read before a listed member joins by itself.
+ *
  * v7 adds `profileStorage.getName` for marketplace display names.
  * v6 adds `serviceSubscriptions.version` and `publishingConviction.version`,
  * which the marketplace reads for an account scheduled in full.
  */
-export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 7 as const;
+export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 8 as const;
 
 /** Complete closed vocabulary that the cumulative diagnostic may serialize. */
 export const RPC_USAGE_SNAPSHOT_CONSUMERS: readonly string[] = Object.freeze(
