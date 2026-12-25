@@ -2529,7 +2529,7 @@ export class FinalizationHandler {
     }
     if (share.status === 'found') {
       const stored = await this.applyPublicFinalizedMaterialization({ ...exact.input, ...share.materialization, keepShare: true, retryAs: 'unverified', ctx });
-      if (stored === 'promoted') return giveUpOldShare(this.store, exact.input, share.graph, () => this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead(exact.input, ctx), (why) => this.log.info(ctx, why));
+      if (stored === 'promoted') return giveUpOldShare(ual, () => this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead(exact.input, ctx), (why) => this.log.info(ctx, why));
       if (stored !== 'verified-vm-metadata-pending') return stored;
     }
     if (inOlderLayout) {
