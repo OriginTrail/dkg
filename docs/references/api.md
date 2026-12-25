@@ -37,6 +37,10 @@ The node UI asks for the node token once per browser tab. `auth.dashboardAutoSig
 
 Since 10.2.0, a request that changes state is refused with `403 ORIGIN_NOT_ALLOWED` when it comes from a web page whose origin the node doesn't allow. Add that exact origin to `corsOrigins` in `config.json`. With authentication off, the node answers only requests sent to a loopback address, such as `127.0.0.1`, and others get `403 HOST_NOT_LOOPBACK`. Keep authentication on for remote access.
 
+## Chat with the local agents
+
+A message to the operator's own OpenClaw, Hermes or Prime Agent arrives in the operator's session. `POST /api/openclaw-channel/send`, `/api/hermes-channel/send`, `/api/prime-agent-channel/send` and their `/stream` variants therefore need the node token, or a signed request from an agent in `auth.operatorAgentAddresses`; an agent's token gets `403`.
+
 ## Marketplace status
 
 `GET /api/marketplace/status` takes any valid token and also answers while buying and selling are off. Without a chain connection or Marketplace contracts it answers `503 MarketplaceOff`. See [what each field means](../use-dkg/marketplace.md#check-the-status).
