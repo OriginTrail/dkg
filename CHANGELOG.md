@@ -499,6 +499,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - A proof that starts right after the worker that calculates proofs has crashed
   no longer fails with it. Before, the late end of the old worker cancelled the
   new proof, and the new worker was never stopped.
+- A node that was off no longer shows an old version of an asset beside the
+  published one after it comes back. The shares it missed can arrive after the
+  published state. One that a later published version has overtaken is no longer
+  stored.
 
 ### Documentation
 
