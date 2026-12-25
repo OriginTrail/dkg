@@ -864,11 +864,13 @@ describe('DkgDaemonClient', () => {
 
   it('sendChat should POST to /api/chat', async () => {
     fetchResponses.push(
-      new Response(JSON.stringify({ sent: true }), { status: 200 }),
+      new Response(JSON.stringify({
+        delivered: true, messageId: 'msg-1', phases: { resolve: 1, send: 2, serverTotal: 3 },
+      }), { status: 200 }),
     );
 
     const result = await client.sendChat('12D3KooW...', 'Hello, agent!');
-    expect(result.sent).toBe(true);
+    expect(result).toMatchObject({ delivered: true, messageId: 'msg-1' });
 
     const [url, opts] = fetchCalls[0];
     expect(url).toBe('http://localhost:9200/api/chat');
@@ -879,12 +881,13 @@ describe('DkgDaemonClient', () => {
   });
 
   it('getMessages should GET /api/messages', async () => {
+    const row = { id: 1, ts: 1_700_000_000_000, direction: 'in', peer: 'peer1', peerName: 'ada', text: 'Hi' };
     fetchResponses.push(
-      new Response(JSON.stringify({ messages: [{ from: 'peer1', text: 'Hi' }] }), { status: 200 }),
+      new Response(JSON.stringify({ messages: [row] }), { status: 200 }),
     );
 
     const result = await client.getMessages();
-    expect(result.messages).toHaveLength(1);
+    expect(result.messages).toEqual([row]);
     expect(fetchCalls[0][0]).toBe('http://localhost:9200/api/messages');
   });
 
@@ -995,7 +998,8 @@ describe('DkgDaemonClient', () => {
     fetchResponses.push(
       new Response(JSON.stringify({
         subscribed: 'my-contextGraph',
-        catchup: { jobId: 'job-1', status: 'queued', includeSharedMemory: true },
+        syncMode: 'always-on',
+        catchup: { jobId: 'job-1', status: 'queued', includeWorkspace: true, includeSharedMemory: true },
       }), { status: 200 }),
     );
 
@@ -1012,7 +1016,7 @@ describe('DkgDaemonClient', () => {
 
   it('subscribe passes includeSharedMemory option', async () => {
     fetchResponses.push(
-      new Response(JSON.stringify({ subscribed: 'p1', catchup: { jobId: 'j', status: 'queued', includeSharedMemory: false } }), { status: 200 }),
+      new Response(JSON.stringify({ subscribed: 'p1', syncMode: 'always-on', catchup: { jobId: 'j', status: 'queued', includeWorkspace: false, includeSharedMemory: false } }), { status: 200 }),
     );
 
     await client.subscribe('p1', { includeSharedMemory: false });
