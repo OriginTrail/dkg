@@ -201,7 +201,7 @@ async function ownerOf(kaId) {
 async function treasuryFee(payer) {
   const settings = contract('ParametersStorage', new ethers.Wallet(DEPLOYER_KEY, provider));
   const before = [await settings.protocolTreasury(), await settings.protocolTreasuryFee()];
-  const treasury = ethers.Wallet.createRandom().address;
+  const treasury = ethers.getAddress(ethers.hexlify(ethers.randomBytes(20))); // only receives, so nobody needs its key
   try {
     await sent(settings.setProtocolTreasury(treasury));
     await sent(settings.setProtocolTreasuryFee(FEE_BPS));
@@ -222,7 +222,7 @@ async function treasuryFee(payer) {
 
 async function discount(payer) {
   const committed = ethers.parseEther('500000');
-  const holder = ethers.Wallet.createRandom().connect(provider);
+  const holder = new ethers.Wallet(ethers.id(`devnet fee discount ${stamp}`), provider); // new in every run: an account is locked for good
   await provider.send('hardhat_setBalance', [holder.address, ethers.toQuantity(ethers.parseEther('100'))]);
   // The balances of the token are the mapping in its storage slot 1.
   const slot = ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(['address', 'uint256'], [holder.address, 1n]));

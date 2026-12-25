@@ -2,7 +2,7 @@
 
 import { ethers } from 'ethers';
 import { isChainRpcTransportError } from './chain-rpc-transport-error.js';
-import { enrichEvmError, isInsufficientFundsError } from './evm-adapter-errors.js';
+import { enrichEvmError, errorCode, isInsufficientFundsError } from './evm-adapter-errors.js';
 import { isTransactionNotSubmitted } from './transaction-submission.js';
 
 const DEFINITIVE_CONTEXT_GRAPH_REGISTRATION_ERROR_CODES = new Set([
@@ -83,10 +83,11 @@ export function markContextGraphRegistrationNotSubmitted(error: unknown): Error 
  *
  * Without native gas the node or the adapter refuses the transaction, and the error is not replaced,
  * so {@link classifyContextGraphRegistrationFailure} reads it as before. Without TRAC for the
- * deposit the contract reverts `TooLowBalance`, already when the gas is estimated. That revert has
- * no effect on the chain wherever it surfaces, so it becomes a refusal for funds as well, with the
- * revert as its cause. It says that only the deposit is missing: the wallet may still have what
- * other transactions cost. Any other error is untouched.
+ * deposit the contract reverts `TooLowBalance` when the gas is estimated, before anything is signed.
+ * That becomes a refusal for funds as well, with the revert as its cause. It says that only the
+ * deposit is missing: the wallet may still have what other transactions cost. Any other error is
+ * untouched, also the same revert as the answer to a send: an earlier endpoint may have taken that
+ * registration, and paying for it can be what emptied the wallet.
  */
 export function nameRefusedRegistrationWallet<T>(error: T, walletAddress: string): T | Error {
   const deposit = depositShortfall(error);
@@ -114,9 +115,12 @@ const CANNOT_PAY = 'The node\'s primary wallet cannot pay for registering the Co
 
 const hidden = (value: unknown): PropertyDescriptor => ({ configurable: true, enumerable: false, value });
 
-/** What the contract found in the wallet and what it wanted, from its `TooLowBalance(token, balance, expected)`. */
+/**
+ * What the contract found in the wallet and what it wanted, from its `TooLowBalance(token, balance, expected)`.
+ * Only an estimate's revert is a `CALL_EXCEPTION` with that data; ethers gives a refused send another code.
+ */
 function depositShortfall(error: unknown): { held: bigint; required: bigint } | undefined {
-  if (enrichEvmError(error) !== 'TooLowBalance') return undefined;
+  if (errorCode(error) !== 'CALL_EXCEPTION' || enrichEvmError(error) !== 'TooLowBalance') return undefined;
   const { args } = (error as { revert: { args: ArrayLike<unknown> } }).revert;
   return { held: BigInt(args[1] as bigint), required: BigInt(args[2] as bigint) };
 }

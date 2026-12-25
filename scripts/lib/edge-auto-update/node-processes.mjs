@@ -8,11 +8,14 @@ import { fileURLToPath } from 'node:url';
 /**
  * Whether the command runs one of these programs: by its path, or with node, its
  * options and then the path. A shell, an editor or a `tail` that only names the
- * path doesn't.
+ * path doesn't. Node's own path may hold spaces, so `node` is taken literally.
  */
-const runsOneOf = (command, programs) => programs.some((program) => {
+export const runsOneOf = (command, programs, node = process.execPath) => programs.some((program) => {
   const at = `${command} `.indexOf(`${program} `);
-  return at === 0 || (at > 0 && /^(?:\S*\/)?node(?: -\S+)* $/.test(command.slice(0, at)));
+  if (at <= 0) return at === 0;
+  const before = command.slice(0, at);
+  const options = before.startsWith(`${node} `) ? before.slice(node.length) : before.match(/^(?:\S*\/)?node( .*)$/)?.[1];
+  return options !== undefined && /^(?: -\S+)* $/.test(options);
 });
 
 /**

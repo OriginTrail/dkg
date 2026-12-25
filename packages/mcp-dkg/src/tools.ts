@@ -34,7 +34,7 @@ import {
 import { EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION } from './tools/context-graph-description.js';
 import { concreteContextGraphId, listContextGraphsForScope } from './tools/context-graph-scope.js';
 import { resolveWorkingMemoryAgentAddress, normalizeRequestedAgentAddress } from './tools/working-memory-identity.js';
-import { queryWithNote, readEntityScopes } from './tools/entity-scope-reads.js';
+import { noActivityAnswer, noTriplesAnswer, queryWithNote, readEntityScopes } from './tools/entity-scope-reads.js';
 import { contextGraphDisplayName } from './project-row.js';
 
 type ToolResult = {
@@ -342,7 +342,7 @@ export function registerReadTools(
         // injects one that scopes to the requested CG. Adding our own skips that
         // scoping and lets results bleed across other context graphs on the same
         // node. See `wrapWithGraph` in `packages/query/src/dkg-query-engine.ts`.
-        const { results: resultPairs, note } = await readEntityScopes(scopes, (scope, notReadyIsFinal) => Promise.all([
+        const { results: resultPairs, note, onlyRead } = await readEntityScopes(scopes, (scope, notReadyIsFinal) => Promise.all([
             client.query({
               sparql: `${PREFIXES}
 SELECT DISTINCT ?p ?o WHERE { <${uri}> ?p ?o }`,
@@ -373,7 +373,7 @@ SELECT DISTINCT ?s ?p WHERE { ?s ?p <${uri}> } LIMIT 50`,
               : subGraphName && includeSharedMemory === false
                 ? 'working-memory'
                 : 'working-memory∪swm';
-          return ok(`No triples found for <${uri}> in '${pid}' (view=${scopeLabel}).${note}`);
+          return ok(noTriplesAnswer(`<${uri}> in '${pid}'`, scopeLabel, onlyRead));
         }
         const parts: string[] = [`# ${prettyTerm(uri)}`, `<${uri}>`, ''];
         if (out.length) {
@@ -675,7 +675,7 @@ LIMIT ${Math.max(1, Math.min(limit ?? 25, 200))}`;
           ...scope,
         });
         const rows = r.bindings ?? [];
-        if (!rows.length) return ok(`(no activity)${r.note}`);
+        if (!rows.length) return ok(noActivityAnswer(r.onlyRead));
         const lines = rows.map((b) => {
           const when = prettyTerm(bindingValue(b.when)) || '(undated)';
           const type = prettyTerm(bindingValue(b.t));

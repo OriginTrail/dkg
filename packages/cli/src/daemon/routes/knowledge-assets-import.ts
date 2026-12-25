@@ -32,7 +32,7 @@ import {
   verifyDkgContentHash,
 } from "@origintrail-official/dkg-core";
 import { findReservedSubjectPrefix, isSkolemizedUri, snapshotAssertionScopedGraphs, createAssertionScopedGraphReplacement, type AssertionScopedGraphReplacement, SubGraphNotFoundError } from "@origintrail-official/dkg-publisher";
-import { deleteByPatternWithoutCount } from "@origintrail-official/dkg-storage";
+import { deleteByPatternWithoutCount, type Quad } from "@origintrail-official/dkg-storage";
 import type { RequestContext } from "./context.js";
 import {
   jsonResponse,
@@ -1219,18 +1219,8 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
         }));
       };
       const restoreCreateSnapshot = async (
-        metaSnapshot: Array<{
-          subject: string;
-          predicate: string;
-          object: string;
-          graph: string;
-        }>,
-        dataSnapshot: Array<{
-          subject: string;
-          predicate: string;
-          object: string;
-          graph: string;
-        }>,
+        metaSnapshot: Quad[],
+        dataSnapshot: Quad[],
         hadDataGraphBeforeCreate: boolean,
       ): Promise<void> => {
         const restoreErrors: string[] = [];
@@ -1262,18 +1252,8 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
       };
 
       let preCreateDataGraphExisted = false;
-      let preCreateDataSnapshot: Array<{
-        subject: string;
-        predicate: string;
-        object: string;
-        graph: string;
-      }>;
-      let preCreateMetaSnapshot: Array<{
-        subject: string;
-        predicate: string;
-        object: string;
-        graph: string;
-      }>;
+      let preCreateDataSnapshot: Quad[];
+      let preCreateMetaSnapshot: Quad[];
       try {
         preCreateDataGraphExisted = await agent.store.hasGraph(assertionUri);
         preCreateDataSnapshot = await snapshotCreateDataGraph();
@@ -1428,15 +1408,23 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
       }
 
       let skippedMetaCleanupSucceeded = false;
-      let skippedDataDropSucceeded = false;
+      let draftReplacement: AssertionScopedGraphReplacement | undefined;
       try {
+        // The earlier draft usually lives in its numbered graph. This names the Working Memory graph only.
+        const draftGraph = await agent.publisher.wmGraphUri(contextGraphId!, requestAgentAddress, assertionName, subGraphName);
+        const draft = await snapshotAssertionScopedGraphs(agent.store, draftGraph);
+        // A draft without a number lives in the graph with the asset's name; the snapshot before the create restores that one.
+        draftReplacement = createAssertionScopedGraphReplacement(agent.store, {
+          ...draft, quads: draft.quads.filter((quad) => quad.graph !== assertionUri),
+        });
         await deleteByPatternWithoutCount(agent.store, {
           subject: assertionUri,
           graph: skippedMetaGraph,
         });
         skippedMetaCleanupSucceeded = true;
+        await draftReplacement.drop();
+        // An older version may have left contents in the graph with the asset's name.
         await agent.store.dropGraph(assertionUri);
-        skippedDataDropSucceeded = true;
         await agent.store.insert(skippedMetaQuads);
       } catch (err: any) {
         const writeMsg = err?.message ?? String(err);
@@ -1452,6 +1440,11 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
               `partial _meta cleanup failed: ${partialMetaCleanupErr?.message ?? partialMetaCleanupErr}`,
             );
           }
+        }
+        try {
+          await draftReplacement?.restoreDropped();
+        } catch (dataRollbackErr: any) {
+          rollbackErrors.push(`data rollback failed: ${dataRollbackErr?.message ?? dataRollbackErr}`);
         }
         try {
           await restoreCreateSnapshot(

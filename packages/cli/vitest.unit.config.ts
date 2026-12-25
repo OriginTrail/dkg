@@ -83,12 +83,15 @@ export default defineConfig({
           'test/vm-publish-intent-backfill.test.ts',
           'test/agent-connect-routes.test.ts',
           'test/agent-chat-update-term-validation.test.ts',
+          'test/messages-peer-filter-route.test.ts',
           'test/preferred-relays.test.ts',
           'test/lan-addresses.test.ts',
           'test/reconcile-503-mapping.test.ts',
           'test/sealed-create-retry-route.test.ts',
           // Mock-chain live daemon running scripts/lib/manifest.mjs; no Hardhat.
           'test/import-manifest-live.test.ts',
+          // Mock-chain live daemon with the MCP, OpenClaw and Hermes clients; no Hardhat.
+          'test/client-contract-live.test.ts',
           'test/config.test.ts',
           'test/config-written-whole.test.ts',
           'test/semantic-runtime.test.ts',
@@ -216,6 +219,7 @@ export default defineConfig({
           // (#3251). Agent double and stub runner; no hardhat.
           'test/context-graph-activation-catchup.test.ts',
           'test/context-graph-activation-committed.test.ts',
+          'test/synced-graph-missing-definition.test.ts',
       'test/context-graph-activation-provisional.test.ts',
           // A write into a graph this node is still catching up waits for the
           // catch-up, bounded; a restarted owner's first write into its own
@@ -223,6 +227,7 @@ export default defineConfig({
           'test/context-graph-write-readiness.test.ts',
           'test/context-graph-owner-write-after-restart.test.ts',
           'test/context-graph-write-readiness-shutdown.test.ts',
+          'test/undescribed-graph-first-write.test.ts',
           'test/context-graph-authority-attribution.test.ts',
           'test/context-graph-catchup-readiness.test.ts',
           // Subscribing by an on-chain name hash (Base #33): route, catch-up
@@ -357,6 +362,7 @@ export default defineConfig({
       'test/knowledge-assets-stale-update.test.ts',
           'test/knowledge-asset-pull-recovery.test.ts',
           'test/knowledge-assets-sub-graph-refusal.test.ts',
+          'test/expired-share-write-route.test.ts',
           'test/import-artifact-routes.test.ts',
           'test/shared-memory-catchup-durable.test.ts',
           'test/skill-endpoint.test.ts',
@@ -520,12 +526,14 @@ export default defineConfig({
           'test/okf-subcommands.test.ts',
           'test/okf-private-lifecycle.test.ts',
           'test/okf-subgraph-roundtrip.test.ts',
+          'test/ontology-install-route.test.ts',
           'test/okf-scoped-verify.test.ts',
           'test/epcis-route-readiness.test.ts',
           'test/epcis-event-graphs.test.ts',
           // Notifications-pane redesign (A3) — assertion_activity emitter
           // helper. Pure logic + a tmp SQLite DashboardDB, no hardhat.
           'test/activity-notification.test.ts',
+          'test/published-operation.test.ts',
           // Notifications-pane redesign (A4) — scoped GET/POST route. Real
           // DashboardDB + mocked agent; no hardhat.
           'test/notifications-route.test.ts',
@@ -554,6 +562,7 @@ export default defineConfig({
           'test/context-graph-list-cli.test.ts',
           'test/peer-text-output.test.ts',
           'test/daemon-chat-log-wiring.test.ts',
+          'test/daemon-published-operation-wiring.test.ts',
           'test/context-graph-list-filter-route.test.ts',
           'test/historical-context-graph-discovery.test.ts',
           'test/context-graph-subscriptions-route.test.ts',

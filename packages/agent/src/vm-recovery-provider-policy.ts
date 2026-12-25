@@ -43,6 +43,7 @@ export class VmRecoveryProviderPolicy {
    * `deferredPeerIds` names candidates that cannot be attempted yet. They are
    * passed over, and each keeps a place among the peers this slice may
    * consider, so the peers tried meanwhile cannot crowd it out of the slice.
+   * One place stays free of them, for a peer that can be asked now.
    */
   selectNextCandidate(
     candidatePeerIds: readonly string[],
@@ -51,7 +52,7 @@ export class VmRecoveryProviderPolicy {
   ): string | undefined {
     for (const peerId of candidatePeerIds) {
       if (deferredPeerIds.has(peerId) && !this.#consideredPeerIds.has(peerId)
-        && this.#consideredPeerIds.size < maxPeers) {
+        && this.#consideredPeerIds.size < maxPeers - 1) {
         this.#consideredPeerIds.add(peerId);
       }
     }

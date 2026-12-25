@@ -333,6 +333,8 @@ import { reconcileWarmCoreConnections, type WarmCoreAgent } from './p2p/warm-cor
 import { fetchSyncPages, type SyncPageResult } from './sync/requester/page-fetch.js';
 import { insertWithOversizeGuard } from './sync/oversize-filter.js';
 import { storeAgentProfileQuads } from './agent-profile-updates.js';
+import { admitPeerMetadata, askCuratorsForMembers, type PeerMetadataHost } from './private-graph-member-proof.js';
+import { withoutOwnAssetRecords } from './sync/own-asset-records.js';
 import { compactSyncedPrivateRosterGenerations } from './private-roster-version.js';
 import { OversizeTombstoneLog } from './sync/oversize-tombstones.js';
 import { getSyncCheckpointKey, MemorySyncCheckpointStore, MemoryChangelogCursorStore } from './sync/checkpoint/state.js';
@@ -370,11 +372,10 @@ import type { ContextGraphReconcileResult } from './vm-reconcile-service.js';
 import { createCursorState, type CursorState } from './reconcile-cursor.js';
 import { VmRefreshQueue } from './vm-refresh.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
+// the approvals that still wait there, for listPendingJoinApprovalRetries(),
+// and exports the type of its entries. This local copy of that type is
+// not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
@@ -643,9 +644,8 @@ export class DKGAgentBase {
         processBatch: (...args) => agent.processDurableBatchInWorker(...args),
         parseAndFilter: (...args) => agent.getOrCreateSyncVerifyWorker().parseAndFilter(...args),
       },
-      storeInsert: ({ quads, signal }) => agent.insertSyncedQuadsAndInvalidateListCache(quads, {
-        priority: 'background', source: 'agent.durableSync.storeInsert', signal,
-      }),
+      storeInsert: ({ quads, signal, fromPeerId }) => agent.insertSyncedQuadsAndInvalidateListCache(quads,
+        { priority: 'background', source: 'agent.durableSync.storeInsert', signal, fromPeerId }),
       heldStore,
       materialization: scope => materialization.forOperation(scope),
       checkpoints: {
@@ -1332,8 +1332,8 @@ export class DKGAgentBase {
   protected readonly storageAckDeclineBuckets = new Map<number, Map<string, number>>();
   vmReconcileRotationNow(): number { return performance.now(); }
   protected readonly vmReconcileRotationPolicy = new VmRecoveryRotationPolicy({
-    closed: () => this.vmReconcileRotationClosed,
-    now: () => this.vmReconcileRotationNow(), peerId: () => this.node.peerId.toString(),
+    closed: () => this.vmReconcileRotationClosed, now: () => this.vmReconcileRotationNow(), peerId: () => this.node.peerId.toString(),
+    curatorPeerIds: (localCgId) => this.vmReconcileCuratorPeersByCg.get(localCgId) ?? [],
     maxEntries: DKGAgentBase.VM_RECONCILE_CACHE_MAX_ENTRIES, maxAdmissionCursors: DKGAgentBase.VM_RECONCILE_CG_STATE_MAX_ENTRIES,
     maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS, baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
   });
@@ -1402,9 +1402,8 @@ export class DKGAgentBase {
   // deleted. The substrate's SQLite-backed ProtocolOutbox + its
   // scheduled tick (`Messenger.processOutboxTick`) replace the in-memory
   // queue: persistence across restart, generic per-protocol coverage,
-  // identical backoff-ladder semantics. Operator-facing diagnostics
-  // (`listPendingJoinApprovalRetries`) are stubbed to [] until PR-12
-  // adds a per-protocol substrate-outbox view.
+  // identical backoff-ladder semantics. `listPendingJoinApprovalRetries`
+  // reads the approvals that still wait there.
   /**
    * Periodic tick driving `Messenger.processOutboxTick` for the
    * Universal Messenger substrate outbox (rc.9 PR-3+). The
@@ -1592,22 +1591,21 @@ export class DKGAgentBase {
   }
 
   /**
-   * Sync-ingest store insert (durable sync + registry meta pulls). Guarded by
-   * the oversize filter (OT-RFC-56): quads whose literal exceeds the protocol
-   * size invariant are dropped + tombstoned BEFORE the insert, so the sync
-   * offset cursor can pass poison-literal pages without an endless retry.
+   * Sync-ingest store insert (durable sync + registry meta pulls). Guarded by the oversize filter (OT-RFC-56): quads with
+   * a literal over the protocol size limit are dropped + tombstoned BEFORE the insert, so the sync cursor can pass them.
    */
-  protected async insertSyncedQuadsAndInvalidateListCache(quads: Quad[], options?: QueryOptions): Promise<void> {
-    const inserted = await storeAgentProfileQuads(this.store, quads, (writes) => insertWithOversizeGuard(
+  protected async insertSyncedQuadsAndInvalidateListCache(quads: Quad[], { fromPeerId, ...options }: QueryOptions & { fromPeerId?: string } = {}): Promise<void> {
+    const admitted = await admitPeerMetadata(this as unknown as PeerMetadataHost, quads, fromPeerId);
+    const kept = await withoutOwnAssetRecords(this.store, admitted.quads, () => [...this.localAgents.keys(), this.defaultAgentAddress, this.node.peerId], options);
+    const inserted = await storeAgentProfileQuads(this.store, kept, (writes) => insertWithOversizeGuard(
       (kept) => this.store.insert(kept, options),
-      writes,
-      { recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam) },
-      'durable-sync',
+      writes, { recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam) }, 'durable-sync',
     ), { ...options, syncPage: true });
     if (inserted.length > 0) {
       try { await compactSyncedPrivateRosterGenerations(this.store, inserted, options); }
       finally { this.invalidateListContextGraphsCache(); }
     }
+    askCuratorsForMembers(this as unknown as PeerMetadataHost, admitted.askCurator);
   }
   protected get gossipRegistered() { return this.gossipSession.gossipRegistered; }
   protected get sharedMemoryGossipRegistered() { return this.gossipSession.sharedMemoryGossipRegistered; }

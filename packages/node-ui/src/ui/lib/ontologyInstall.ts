@@ -26,8 +26,8 @@ async function post<T = unknown>(path: string, body: unknown): Promise<T> {
   });
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
-    const msg = (errBody as { error?: string })?.error ?? `HTTP ${res.status}`;
-    throw new Error(msg);
+    const { error, code } = errBody as { error?: string; code?: string };
+    throw Object.assign(new Error(error ?? `HTTP ${res.status}`), { code });
   }
   return res.json() as Promise<T>;
 }
@@ -109,7 +109,8 @@ function getStarter(slug: string): { ttl: string; guide: string } | null {
  * leave both starters' text co-resident). We therefore discard the
  * existing assertion before writing the new quads, the same way
  * `packages/mcp-dkg/src/manifest/publish.ts` does for `project-manifest`.
- * A 404 on first install is expected and swallowed.
+ * A 404 on first install is expected and swallowed. An ontology that was already
+ * shared has no draft: it is reopened first, so that the new one replaces it.
  */
 export async function installOntology(
   contextGraphId: string,
@@ -135,10 +136,22 @@ export async function installOntology(
     guide: starter.guide,
   });
 
-  await post('/api/knowledge-assets/project-ontology/wm/discard', {
+  const discard = () => post('/api/knowledge-assets/project-ontology/wm/discard', {
     contextGraphId,
     subGraphName: 'meta',
-  }).catch((err) => {
+  });
+  await discard().catch(async (err) => {
+    if (err?.code === 'KA_WM_LIFECYCLE_REQUIRED') {
+      const reopened = await post('/api/knowledge-assets/project-ontology/wm/pull-from', {
+        contextGraphId,
+        subGraphName: 'meta',
+        layer: 'swm',
+      }).then(() => true, () => false);
+      // Without a shared version it was discarded before, and the write starts a new draft.
+      // The write itself refuses anything else that can't be replaced.
+      if (reopened) await discard();
+      return;
+    }
     const msg = String(err?.message ?? err);
     if (!/404|not found/i.test(msg)) throw err;
   });

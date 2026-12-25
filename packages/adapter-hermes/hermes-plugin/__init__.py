@@ -1777,6 +1777,11 @@ class DKGMemoryProvider(MemoryProvider):
                 return tool_error("All memory query layers failed; project subgraph recall is unavailable.")
             fallback = _cache_memory_search(query, self._cache, limit)
             fallback["scope"] = project_context_graph if project_context_graph != "agent-context" else None
+            status = self._client.status()
+            # A node that answers, if only with a refusal, is not offline: name what it did not read.
+            if not _client_result_failed(status) or status.get("status"):
+                del fallback["offline"]
+                fallback.update(_left_out_layers(not_searched, all_not_ready))
             return json.dumps(fallback)
         left_out = _left_out_layers(not_searched, all_not_ready)
         if not hits:
@@ -2165,6 +2170,9 @@ class DKGMemoryProvider(MemoryProvider):
         # the opt-in SWM share fails; the client treats 207 as success. Judge from the
         # OUTCOME, not the requested flag (parity with MCP + OpenClaw), so agents don't
         # publish an asset that never reached SWM.
+        unfinished = _unfinished_one_shot_share(name, cg, result)
+        if unfinished is not None:
+            return unfinished
         share_failure = _create_swm_share_error(result, bool(also_share_swm))
         if share_failure is not None:
             return tool_error(
@@ -2292,7 +2300,8 @@ class DKGMemoryProvider(MemoryProvider):
                 # "already registered"/"already exists" is success — continue to
                 # publish. Any other registration failure is fatal: surface it and
                 # do NOT publish.
-                if "already registered" not in error and "already exists" not in error:
+                if registration.get("code") == "CONTEXT_GRAPH_NAME_TAKEN" or (
+                        "already registered" not in error and "already exists" not in error):
                     return json.dumps(registration)
                 # Normalize the already-registered short-circuit to a success
                 # shape (Codex #1084:1810) — leaving the raw {success:false,...} on
@@ -3131,6 +3140,40 @@ def _create_swm_share_error(result: Any, also_share_swm: bool) -> Optional[str]:
     )
 
 
+def _unfinished_one_shot_share(name: str, context_graph_id: str, result: Any) -> Optional[str]:
+    """The create tool's reply when the asset is there and sealed but its share is unfinished.
+
+    The daemon refuses with 503 then, with ``created: true``, the recovery job and
+    ``recoveryState``: ``pending`` says that the node completes the share by itself,
+    which is no error. Returns ``None`` for every other answer. The MCP and OpenClaw
+    adapters say the same; each adapter's tests compare with
+    ``tests/fixtures/partial-outcomes.json``.
+    """
+    if (not isinstance(result, dict) or result.get("success") is not False
+            or result.get("created") is not True or result.get("failedPhase") != "swm-share"):
+        return None
+    job, url = result.get("recoveryJobId"), result.get("recoveryStatusUrl")
+    follow = ""
+    if job:
+        follow = f" Follow recovery job {job} with dkg ka share-job {job}" + (f" or GET {url}." if url else ".")
+    created = f"Created and sealed knowledge asset '{name}' in '{context_graph_id}'"
+    reason = result.get("error")
+    running = result.get("recoveryState") == "pending"
+    if running:
+        text = f"{created}. Its share to Shared Working Memory is still running ({reason}); the node completes it by itself."
+    else:
+        text = f"{created}, but the node could not confirm its share to Shared Working Memory ({reason})."
+    text += (
+        f"{follow} Don't create the asset again and don't publish it yet: call dkg_knowledge_asset_share with the "
+        "same name, and publish once it says that the asset is shared."
+    )
+    if not running:
+        return tool_error(text)
+    kept = {key: result[key] for key in ("created", "assertionUri", "status", "sealed", "publishReady",
+                                         "recoveryJobId", "recoveryStatusUrl") if key in result}
+    return json.dumps({**kept, "name": name, "shareRunning": True, "warning": text})
+
+
 def _annotate_share_seal(result: Any, entities: Any = None) -> Any:
     """Surface the #1116 seal outcome of a knowledge-asset share.
 
@@ -3183,6 +3226,19 @@ def _annotate_vm_publish_partial(result: Any) -> Any:
     """
     if not isinstance(result, dict):
         return result
+    # 207 too: the transaction is confirmed and the entry in the graph's catalog is not
+    # recorded yet. The daemon's ``error`` moves into the warning: beside it, a published
+    # asset would read as failed.
+    if result.get("catalogObligationPending") is True:
+        return {
+            **{key: value for key, value in result.items() if key != "error"},
+            "partial": True,
+            "warning": (
+                "The knowledge asset IS published on-chain and confirmed; only its entry in the context graph's "
+                f"catalog is still pending ({result.get('error')}). Do NOT publish it again. Keep this answer and "
+                "pass it to the node operator: it holds what completes the entry."
+            ),
+        }
     context_graph_error = result.get("contextGraphError")
     if isinstance(context_graph_error, str) and context_graph_error:
         return {

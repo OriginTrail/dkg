@@ -4,6 +4,7 @@ import { admitShareWhileConnected } from '../share-admission-lifetime.js';
 import { handleKnowledgeAssetPullFrom } from './knowledge-asset-pull-from.js';
 import { handleShareJobCollection } from './share-job-collection.js';
 import { handlePublishedDescriptorRepair } from './published-descriptor-repair.js';
+import { historyForWrite } from '../history-for-write.js';
 import { promoteConflictResponse } from './promote-admission-response.js';
 import { partialDurableShareFailure, classifySynchronousShareFailure, synchronousShareFailureDecision } from './durable-share-response.js';
 import { durableSynchronousShare, shareOperationFields, synchronousShareSuccessBody } from './durable-synchronous-share.js';
@@ -102,6 +103,8 @@ import {
   respondAuthorSelectionError,
   respondPublicationPricingPolicyError,
   respondRetryablePublishAuthorityError,
+  classifyPublishStagingFence,
+  respondPublishStagingFence,
 } from './knowledge-assets-error-mapping.js';
 
 import { confirmedCatalogObligationResponse, handleConfirmedCatalogObligationRecovery } from './confirmed-catalog-obligation.js';
@@ -820,7 +823,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       let alreadyExists = false;
       let prior: Awaited<ReturnType<typeof agent.assertion.history>> | null = null;
       try {
-        prior = await agent.assertion.history(resolvedContextGraphId, name, { subGraphName, ...atomicAuthorLane });
+        prior = await historyForWrite(agent, resolvedContextGraphId, name, { subGraphName, ...atomicAuthorLane });
         alreadyExists = prior != null;
       } catch {
         /* treat a failed lookup as "does not exist yet" */
@@ -895,7 +898,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         result.authorAddress = seal.authorAddress;
         if (seal.assertionVersion !== undefined) result.assertionVersion = seal.assertionVersion;
         if (seal.kaUal !== undefined) result.kaUal = seal.kaUal;
-        result.status = "wm-sealed";
+        Object.assign(result, { status: "wm-sealed", sealed: true, publishReady: false });
         emitMemoryGraphChanged?.({ contextGraphId: resolvedContextGraphId, layers: ["wm"], subGraphName, operation: "assertion_finalized", source: "api" });
       }
 
@@ -992,7 +995,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           if (obligation !== null) return jsonResponse(res, 207, { created: true, ...result,
             ...obligation, errors: [...errors, { phase: 'vm-publish', code: obligation.code, error: obligation.error }] });
           if (respondWithPartialStoreFailure(e, 'vm-publish')) return;
-          errors.push({ phase: "vm-publish", error: sanitizeRpcMessage(e?.message ?? String(e)) });
+          errors.push({ phase: "vm-publish", ...(classifyPublishStagingFence(e) ?? { error: sanitizeRpcMessage(e?.message ?? String(e)) }) });
         }
       }
 
@@ -1180,7 +1183,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         const writeAuthorLane = writePreflightCallerAgentAddress
           ? { agentAddress: writePreflightCallerAgentAddress }
           : {};
-        const existing = await agent.assertion.history(contextGraphId, name, { subGraphName, ...writeAuthorLane });
+        const existing = await historyForWrite(agent, contextGraphId, name, { subGraphName, ...writeAuthorLane });
         if (!existing || existing.state === "discarded") {
           // Stamp the kaId under the request token's agent (OT-RFC-43 §F2) so a
           // later finalize as that agent doesn't hit KaIdNamespaceMismatch.
@@ -1502,6 +1505,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         if (obligation !== null) return jsonResponse(res, 207, obligation);
         // Classify the serialized authority marker before reading optional error text.
         if (respondRetryablePublishAuthorityError(res, e, { contextGraphId, name, subGraphName })) return;
+        if (respondPublishStagingFence(res, e, { contextGraphId, name, subGraphName })) return;
         const msg = e?.message ?? String(e);
         // A vm/publish on a KA that hasn't been finalized, or hasn't been
         // shared to SWM, is a caller precondition error (4xx), not a

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { nodeProcesses } from '../edge-auto-update/node-processes.mjs';
+import { nodeProcesses, runsOneOf } from '../edge-auto-update/node-processes.mjs';
 
 const program = fileURLToPath(new URL('../edge-auto-update/node-processes.mjs', import.meta.url));
 
@@ -49,4 +49,16 @@ test('never lists the process that asks or those it was started by', () => {
     writeFileSync(join(prefix, 'bin/dkg'), `import(${JSON.stringify(program)}).then(({ nodeProcesses }) => console.log(JSON.stringify(nodeProcesses(${JSON.stringify(prefix)}))));`);
     assert.equal(spawnSync(process.execPath, [join(prefix, 'bin/dkg'), 'start'], { encoding: 'utf8' }).stdout.trim(), '[]');
   } finally { rmSync(prefix, { recursive: true }); }
+});
+
+test('knows a node by its path, also by one with spaces', () => {
+  const node = '/Users/a/Library/Application Support/fnm/bin/node';
+  const cli = '/tmp/run/bin/dkg';
+  const runs = (command) => runsOneOf(command, [cli], node);
+  for (const command of [`${cli} start`, `node ${cli}`, `/usr/bin/node --no-warnings ${cli} start`, `${node} ${cli} start`, `${node} --no-warnings ${cli} daemon-worker`]) {
+    assert.equal(runs(command), true, command);
+  }
+  for (const command of [`tail -f ${cli}`, `sh -c node ${cli}`, `${node} other.js ${cli}`, `${node}-old ${cli}`, `/Users/a/other folder/node ${cli}`, `${cli}-other start`]) {
+    assert.equal(runs(command), false, command);
+  }
 });

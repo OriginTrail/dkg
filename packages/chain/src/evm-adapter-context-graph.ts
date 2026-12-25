@@ -656,7 +656,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
           // unrelated first-attempt revert (invalid access/publish policy, PCA
           // coherence failure, paused contract, insufficient balance, RPC error)
           // must NOT trigger a state-changing TRAC approval before re-failing.
-          if (!isTooLowAllowanceError(err)) {
+          if (rpcErrorCode(err) !== 'CALL_EXCEPTION' || !isTooLowAllowanceError(err)) { // a refused send may follow an accepted one
             throw err;
           }
           // #1340: read the deposit through the RPC-failover facade (`readContract`),
