@@ -113,7 +113,7 @@ describe('requireSubGraphRegistration', () => {
     );
   });
 
-  it('says to try again, and not to create the sub-graph, while the owner has not answered', async () => {
+  it('says to try again, and names the way out, while the owner has not answered', async () => {
     const resolve = vi.fn<UnregisteredSubGraphResolver>(async () => ({
       registered: false, retryable: true, detail: 'the node of the graph\'s owner could not be reached',
     }));
@@ -125,7 +125,8 @@ describe('requireSubGraphRegistration', () => {
       contextGraphId: CG, subGraphName: SUB_GRAPH,
       message: `This node does not know yet whether context graph "${CG}" has a sub-graph "${SUB_GRAPH}" `
         + '(the node of the graph\'s owner could not be reached). Send the same write again in half a minute. '
-        + 'If this goes on, ask the owner of the graph whether the sub-graph exists.',
+        + 'If the owner can\'t be reached and you know that the sub-graph doesn\'t exist, create it on this node: '
+        + 'POST /api/sub-graph/create.',
     });
     // The check of an exact draft passes it on as it is.
     expect(() => rethrowDraftVerificationFailure(refusal)).toThrow(refusal as Error);
