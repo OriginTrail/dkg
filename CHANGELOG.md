@@ -92,9 +92,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   of that time until its next sync. Before, such a member got these shares
   minutes later, with its next sync.
 - A node that asked for a new asset before the only peer it knows had it asks
-  again after about a minute. The next pauses are three times as long each, up
-  to twenty minutes. Before, it waited ten minutes after every question as long
-  as it did not know the graph's curator.
+  again after about a minute. In the first hour, the next pauses are three times
+  as long each, up to twenty minutes. After that they grow with the time the
+  asset has been missing, up to six hours. Before, the node waited ten minutes
+  after every question as long as it did not know the graph's curator.
 - A peer that refuses the pull of one private graph is no longer paused for its
   other graphs. A refusal counted like a broken connection, which holds back
   every sync with that peer for 5 to 60 minutes. For clients that read the
@@ -113,8 +114,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   asset on the chain can update it. The first update by a new owner doesn't take
   over the former owner's access settings. The route has no field for them, so
   the defaults apply: `ownerOnly` when the new version has a private part, else
-  `public`, with the node's own peer as the publisher. Updating such an asset by
-  its name or through the publish queue is still refused. The answers:
+  `public`, with the node's own peer as the publisher. The same goes for the
+  next share of an author who got the asset back from another owner. Updating
+  an asset of another author by its name or through the publish queue is still
+  refused. The answers:
   - 403 `KA_UPDATE_AUTHOR_NOT_OWNER`, as before, when the signer doesn't own the
     asset;
   - 404 `KA_UPDATE_ASSET_NOT_FOUND`, new, when the asset isn't on the chain;

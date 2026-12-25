@@ -35,7 +35,7 @@ export async function isUpdateByNewOwner(
   return !authors.some((author) => author.toLowerCase() === signer.toLowerCase());
 }
 
-/** The same for an update that the chain has accepted already. If the chain can't say, no settings are taken over. */
+/** The same for an update that the chain has accepted already, and for a share. If the chain can't say, no settings are taken over. */
 export async function isReceivedUpdateByNewOwner(
   chain: VersionAuthors, store: TripleStore, asset: RecordedAsset, signer: string, warn: (message: string) => void,
 ): Promise<boolean> {
@@ -43,7 +43,7 @@ export async function isReceivedUpdateByNewOwner(
     return await isUpdateByNewOwner(chain, store, asset, signer);
   } catch (error) {
     if (!isChainRpcTransportError(error)) throw error;
-    warn(`KA update of ${asset.ual} starts with the default access settings: the chain did not say whose the recorded ones are (${error.code})`);
+    warn(`The new version of ${asset.ual} starts with the default access settings: the chain did not say whose the recorded ones are (${error.code})`);
     return true;
   }
 }

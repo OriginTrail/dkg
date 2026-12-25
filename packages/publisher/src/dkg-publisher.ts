@@ -22,7 +22,7 @@ import { assertKaSlotOwnershipAvailable, assertionAllocationLockKey } from './as
 import { assertWorkingMemoryLifecycleMutable, explainDiscardRefusal } from './working-memory-lifecycle.js';
 import { PublishedSnapshotRetirement } from './published-snapshot-retirement.js';
 import { newerCatalogShareVersion } from './newer-catalog-share.js';
-import { isUpdateByNewOwner } from './update-by-new-owner.js';
+import { isReceivedUpdateByNewOwner, isUpdateByNewOwner } from './update-by-new-owner.js';
 import type { Quad, SharedMemoryGraphScope, TripleStore } from '@origintrail-official/dkg-storage';
 import type { AuthorSigner, ChainAdapter, OnChainPublishResult, AddBatchToContextGraphParams } from '@origintrail-official/dkg-chain';
 import { createWriteAheadHook } from './publisher-write-ahead.js';
@@ -132,7 +132,7 @@ import {
   type StagedKnowledgeAssetSharedWorkingMemoryV1,
 } from './knowledge-asset-swm-staging.js';
 import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
-import { assertUpdateAccess, PrivateContentAccessRecords, type PrivateContentAccess, type PrivateContentVersion } from './private-content-access.js';
+import { assertUpdateAccess, PrivateContentAccessRecords, type PrivateContentAccess, type PrivateContentVersion, type StartsAnew } from './private-content-access.js';
 import { verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
@@ -4480,23 +4480,32 @@ export class DKGPublisher implements Publisher {
    *
    * An update replaces the asset's whole row set in `_meta`. Access fields that the caller leaves out are therefore
    * worked out here: the metadata generator would make a missing policy 'public'.
-   *
-   * An update by a new owner starts with that owner's settings.
    */
   private async resolveGraphScopedUpdateAccessMeta(
     metaGraph: string,
-    { ual, agentAddress, kaNumber }: GraphKnowledgeAssetScope,
+    scope: GraphKnowledgeAssetScope,
     options: UpdateOptions,
     hasPrivateContent: boolean,
     signer: string | undefined,
   ): Promise<PrivateContentAccess> {
     const { contextGraphId, subGraphName } = options;
-    const kaId = (BigInt(agentAddress) << 96n) | BigInt(kaNumber);
     return assertUpdateAccess(await this.privateAccess.resolve(
-      { contextGraphId, ual, subGraphName }, metaGraph, hasPrivateContent, options,
-      async (authors) => signer !== undefined
-        && isUpdateByNewOwner(this.chain, this.store, { ual, agentAddress, kaId, metaGraph, authors }, signer),
+      { contextGraphId, ual: scope.ual, subGraphName }, metaGraph, hasPrivateContent, options, this.startsAnew(scope, metaGraph, signer),
     ));
+  }
+
+  /** A version by a new owner starts with that owner's settings. A share doesn't wait for a chain that gives no answer. */
+  private startsAnew(
+    { ual, agentAddress, kaNumber }: GraphKnowledgeAssetScope, metaGraph: string, signer: string | undefined, forShare = false,
+  ): StartsAnew {
+    const kaId = (BigInt(agentAddress) << 96n) | BigInt(kaNumber);
+    return async (authors) => {
+      if (signer === undefined) return false;
+      const asset = { ual, agentAddress, kaId, metaGraph, authors };
+      return forShare
+        ? isReceivedUpdateByNewOwner(this.chain, this.store, asset, signer, (message) => this.log.warn(createOperationContext('share'), message))
+        : isUpdateByNewOwner(this.chain, this.store, asset, signer);
+    };
   }
 
   async update(kaId: bigint, options: UpdateOptions): Promise<PublishResult> {
@@ -4677,18 +4686,19 @@ export class DKGPublisher implements Publisher {
       }
       updatePrivateRoots = privateRoot ? [privateRoot] : [];
       const metaGraph = options.targetMetaGraphUri ?? this.graphManager.metaGraphUri(contextGraphId);
+      const signer = localOnlyUpdate ? undefined : options.precomputedUpdateAttestation?.authorAddress;
       graphUpdateAccess = await this.resolveGraphScopedUpdateAccessMeta(
         metaGraph,
         graphUpdate.scope,
         options,
         canonicalPrivateQuads.length > 0,
-        localOnlyUpdate ? undefined : options.precomputedUpdateAttestation?.authorAddress,
+        signer,
       );
       if (canonicalPrivateQuads.length > 0) {
         const target: PrivateContentVersion = { contextGraphId, scope: graphUpdate.scope, subGraphName: options.subGraphName };
         // Before the transaction, so that a version whose local write is completed later, from the chain, has it.
         await (options.keepPrivateAccess
-          ? this.privateAccess.keepShare(target, metaGraph, options)
+          ? this.privateAccess.keepShare(target, metaGraph, options, this.startsAnew(graphUpdate.scope, metaGraph, signer))
           : this.privateAccess.record(target, graphUpdateAccess));
       }
     } else {
@@ -8447,13 +8457,14 @@ export class DKGPublisher implements Publisher {
     };
     if (normalizedPrivateQuads.length > 0) {
       const target: PrivateContentVersion = { contextGraphId, scope: contentScope, subGraphName: opts?.subGraphName };
+      const startsAnew = this.startsAnew(contentScope, promoteMetaGraph, contentScope.agentAddress, true);
       // An operation that was claimed before has its record. A job of an earlier release does not say what was named.
       const policyNamed = durablePromoteIntent ? undefined
         : opts?.recoveryBinding ? opts.recoveryBinding.accessPolicyNamed : namesAccessPolicy(opts);
       await (policyNamed === undefined
-        ? this.privateAccess.keepShare(target, promoteMetaGraph, operationIntent)
+        ? this.privateAccess.keepShare(target, promoteMetaGraph, operationIntent, startsAnew)
         : this.privateAccess.recordShare(target, promoteMetaGraph,
-            policyNamed ? operationIntent : { publisherPeerId: operationIntent.publisherPeerId }));
+            policyNamed ? operationIntent : { publisherPeerId: operationIntent.publisherPeerId }, startsAnew));
     }
     if (!durableShareOperationId) {
       await this.store.insert([operationIdQuad, operationIntentQuad]);
