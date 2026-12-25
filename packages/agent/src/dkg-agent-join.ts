@@ -3211,6 +3211,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       // replaces the deleted in-memory JoinApprovalRetryQueue. Note
       // queued counts as "not delivered now" so the caller can log
       // the failure; the substrate keeps trying behind the scenes.
+      const sentAt = Date.now();
       const sendResult = await this.messenger.sendReliable(
         targetPeerId,
         PROTOCOL_JOIN_REQUEST,
@@ -3230,7 +3231,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       // The join request is finalised now — forget the origin peer so
       // the map doesn't grow unbounded over the curator's lifetime.
       this.joinRequestOriginPeers.delete(originKey);
-      noteJoinMessageDelivered(this.messenger, payloadBytes);
+      noteJoinMessageDelivered(this.messenger, payloadBytes, sentAt);
       return { delivered: true, peerId: targetPeerId, error: null };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
