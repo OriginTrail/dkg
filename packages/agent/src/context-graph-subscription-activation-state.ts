@@ -327,6 +327,10 @@ export class ContextGraphSubscriptionActivations {
   isInstalling(id: string): boolean {
     return this.pending.get(id)?.phase.kind === 'installing';
   }
+  /** A saved member subscription that still waits to start; its row in memory is not subscribed yet. */
+  awaitsMember(id: string): boolean {
+    return this.pending.get(id)?.intent.subscribed === true;
+  }
 
   private installedRow(attempt: ActivationAttempt): ContextGraphSub | undefined {
     const phase = attempt.phase;

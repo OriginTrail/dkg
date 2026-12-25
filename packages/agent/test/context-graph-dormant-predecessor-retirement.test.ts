@@ -10,6 +10,7 @@ const HASH = ethers.keccak256(ethers.toUtf8Bytes(LOCAL)).toLowerCase();
 const SLOT = '582';
 interface Internals {
   subscribedContextGraphs: Map<string, ContextGraphSub>;
+  wireIdToLocalCgId: Map<string, string>;
   setContextGraphSubscription(id: string, row: ContextGraphSubInput, options?: { persist?: boolean; deferWireAdoption?: boolean }): ContextGraphSub;
   enqueueContextGraphSubscriptionPersistWrite(id: string, write: () => Promise<void>): Promise<void>;
   enqueueContextGraphMembershipPersistWrite(key: string, write: () => Promise<void>, options?: { strict?: boolean }): Promise<void>;
@@ -76,8 +77,16 @@ describe('durable dormant name predecessor retirement', () => {
     await f.agent.upsertContextGraphMember({ contextGraphId: HASH, principalType: 'node', principalId: f.agent.peerId,
       status: 'active', role: 'subscriber', metadata: { onChainId: SLOT } }, { strict: true });
     expect(f.state.subscribedContextGraphs.get(HASH)?.subscribed).toBe(false);
+    const running = f.state.subscribedContextGraphs.get(HASH);
+    const keepsRunningRow = () => {
+      expect(f.state.subscribedContextGraphs.get(HASH)).toEqual(running);
+      expect(f.agent.getContextGraphSubscriptionRehydrationStatus()?.dormantIds).toContain(HASH);
+      expect(f.state.wireIdToLocalCgId.get(HASH)).toBe(HASH);
+    };
     f.state.setContextGraphSubscription(LOCAL, { subscribed: false, coreHosted: true, onChainId: SLOT, onChainHash: HASH, synced: false });
+    keepsRunningRow();
     await f.drain();
+    keepsRunningRow();
     expect(f.rows()).toContainEqual(expect.objectContaining({ id: LOCAL, coreHosted: true, subscribed: false }));
     expect(f.rows()).toContainEqual(saved);
     expect([...f.members.values()]).toContainEqual(expect.objectContaining({ contextGraphId: HASH, status: 'active' }));
