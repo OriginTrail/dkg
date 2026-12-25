@@ -6,7 +6,7 @@ import { accountSubscriptionChanges, type SubscriptionAccountingChange } from '.
 import { rehydratedSubscriptionReachedSafeState, type PersistedContextGraphSubscriptionActivationOptions, type PersistedContextGraphSubscriptionActivationPorts } from './context-graph-subscription-authority-recovery.js';
 import type { ContextGraphSub, ContextGraphSubscriptionRecord, ContextGraphSubscriptionRehydrationInternalStatus } from './dkg-agent-types.js';
 import type { ContextGraphDormancyReason } from './context-graph-subscription-dormancy.js';
-import { sameSubscriptionIntent, sameDurableSubscriptionIntent, contextGraphSubscriptionAdmissionPremisesEqual, isContextGraphSubscriptionStoredAgain } from './context-graph-subscription-policy.js';
+import { sameSubscriptionIntent, sameDurableSubscriptionIntent, contextGraphSubscriptionAdmissionPremisesEqual, contextGraphSubscriptionAdmissionPremisesHold, isContextGraphSubscriptionStoredAgain } from './context-graph-subscription-policy.js';
 
 type Dormancy = ReadonlyMap<string, ContextGraphDormancyReason>;
 function applyDormancy(dormancy: Map<string, ContextGraphDormancyReason>, id: string, after: ContextGraphDormancyReason | undefined): void {
@@ -429,7 +429,7 @@ export function waitForSubscriptionActivation(
       assertLifetime();
       const current = subscriptions.get(id);
       if (!isContextGraphSubscriptionStoredAgain(captured, current)
-        || !contextGraphSubscriptionAdmissionPremisesEqual(captured, current)
+        || !contextGraphSubscriptionAdmissionPremisesHold(captured, current)
         || ((captured.subscribed || captured.coreHosted) && dormancy.has(id))) throw changed();
     };
     assertCurrent();

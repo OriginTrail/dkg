@@ -166,6 +166,24 @@ it.each(['chain', 'worker', 'reconcile'].flatMap(phase =>
   }, 15_000,
 );
 
+it('finishes a held recovery when the Core records its first hosting of the graph meanwhile', async () => {
+  const h = await createHeldProductionHarness();
+  vi.spyOn(h.chain, 'getContextGraphAccessPolicy').mockResolvedValue(0);
+  vi.spyOn(h.chain, 'isContextGraphActiveOnChain').mockResolvedValue(true);
+  vi.spyOn(h.agent, 'vmReconcileEnabled').mockReturnValue(true);
+  h.pause('worker');
+  const run = h.run();
+  try {
+    await Promise.race([h.entered.promise, run.then(() => { throw new Error('Recovery ended before the paused verification'); })]);
+    await expect(h.agent.recordCoreHostedPublicCg(CG, CG, { nudge: false })).resolves.toBe('recorded');
+    expect(h.internal.subscribedContextGraphs.get(CG)).toMatchObject({ subscribed: true, coreHosted: true });
+  } finally { h.release.resolve(); }
+  const recovered = await run;
+  expect(recovered.outcome).toBe('terminal');
+  expect(recovered.result.verifiedHeldAssets).toBe(1);
+  expect(h.dataRequests()).toBe(0);
+}, 15_000);
+
 it('settles held VM recovery on the first run with finalized snapshot cleanup enabled', async () => {
   const h = await createHeldProductionHarness({ finalizedCleanup: true });
   await h.seedSwmTwin('1');

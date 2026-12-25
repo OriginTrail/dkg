@@ -3,7 +3,7 @@ import { applyAuthoritativeFields } from './context-graph-binding-state.js';
 import type { PersistedNameBinding } from './context-graph-persisted-name-aliases.js';
 import type { ContextGraphSub, ContextGraphSubInput } from './dkg-agent-types.js';
 import type { ContextGraphSubscriptionRollbackSlotRelease } from './context-graph-subscription-authority-recovery.js';
-import { coexistingMember, projectContextGraphWireAdoption, normalizeContextGraphSubscriptionTransition,
+import { addsHostingToSubscription, coexistingMember, projectContextGraphWireAdoption, normalizeContextGraphSubscriptionTransition,
   projectContextGraphSubscriptionPersistence, contextGraphSubscriptionRowsEqual,
   retainsInactiveContextGraphBinding } from './context-graph-subscription-policy.js';
 
@@ -85,7 +85,8 @@ export function projectContextGraphSubscriptionWrite(input: SubscriptionWrite) {
     subscription: canonicalNext, custody, previousWireId, nextWireId,
     continuesLine: previous !== undefined && canonicalNext !== previous
       && previous.subscribed === canonicalNext.subscribed
-      && (previous.coreHosted === true) === (canonicalNext.coreHosted === true),
+      && ((previous.coreHosted === true) === (canonicalNext.coreHosted === true)
+        || addsHostingToSubscription(previous, canonicalNext)),
     requestsNameResolution: (canonicalNext.subscribed === true || canonicalNext.coreHosted === true)
       && previous?.subscribed !== true && previous?.coreHosted !== true,
     reconcilesResponsibility: previous === undefined
