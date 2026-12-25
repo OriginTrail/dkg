@@ -40,7 +40,7 @@ DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 API_PORT_BASE=9201
 CURATOR_NODE=5
 MEMBER_NODE=6
-EVM_RPC="http://127.0.0.1:8545"
+EVM_RPC="http://127.0.0.1:${HARDHAT_PORT:-8545}"
 
 log()  { echo "[lu8-validate] $*"; }
 warn() { echo "[lu8-validate] WARN: $*" >&2; }

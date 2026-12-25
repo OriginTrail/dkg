@@ -192,7 +192,7 @@ describe('peer connection lifecycle', () => {
         const enrich = vi.spyOn(f.agent, 'enrichPeerStoreFromInboundCircuit');
         const queue = vi.spyOn(f.agent, 'queueSyncFromPeerOnConnect');
         const warn = vi.spyOn(f.state.log, 'warn').mockImplementation(() => {});
-        f.dispatchOpen();
+        f.openConnection();
         await vi.waitFor(() => expect(replay.reject).toHaveBeenCalledOnce());
         expect(prepareReplay).toHaveBeenCalledExactlyOnceWith(f.peerId);
         expect(replay.admit).not.toHaveBeenCalled();
@@ -301,7 +301,7 @@ describe('peer connection lifecycle', () => {
         const queue = vi.spyOn(f.agent, 'queueSyncFromPeerOnConnect').mockReturnValue(true);
         const warn = vi.spyOn(f.state.log, 'warn').mockImplementation(() => {});
         const debug = vi.spyOn(f.state.log, 'debug').mockImplementation(() => {});
-        f.dispatchOpen();
+        f.openConnection();
         await vi.waitFor(() => expect(queue).toHaveBeenCalledWith(f.peerId, expect.any(Function)));
         await flushMicrotasks();
         expect(drain).toHaveBeenCalledWith(f.peerId, expect.anything());
@@ -397,9 +397,9 @@ describe('peer connection lifecycle', () => {
       let stopping: Promise<void>;
       if (scenario.gate === 'event') {
         stopping = f.agent.stop();
-        f.dispatchOpen();
+        f.openConnection();
       } else {
-        f.dispatchOpen();
+        f.openConnection();
         await flushMicrotasks();
         expect(admission).toHaveBeenCalledOnce();
         if (scenario.gate === 'enrichment') expect(enrich).toHaveBeenCalledOnce();
@@ -499,17 +499,17 @@ describe('a second, limited connection to a connected peer', () => {
       vi.spyOn(f.agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
       const enrich = vi.spyOn(f.agent, 'enrichPeerStoreFromInboundCircuit').mockRejectedValue(new Error('peer store busy'));
       const warn = vi.spyOn(f.state.log, 'warn');
-      const duplicate = { ...view('circuit-2', 'open', { bytes: 1n }), remotePeer: f.peer, direction: 'inbound' };
-      const elsewhere = { ...view('elsewhere'), remotePeer: { toString: () => '12D3KooWsomeOtherPeer' } };
+      const duplicate = f.connection(view('circuit-2', 'open', { bytes: 1n }));
+      const elsewhere = f.connection({ id: 'elsewhere', remotePeer: f.agent.node.libp2p.peerId });
       const connections = vi.spyOn(f.agent.node.libp2p, 'getConnections')
-        .mockReturnValue([elsewhere, { ...view('direct'), remotePeer: f.peer }, duplicate] as never);
+        .mockReturnValue([elsewhere, f.connection(view('direct')), duplicate]);
       f.openConnection(duplicate);
       await vi.waitFor(() => expect(enrich).toHaveBeenCalledExactlyOnceWith(duplicate));
       await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('peer store busy')));
       expect(admission).not.toHaveBeenCalled();
 
       // The peer's first connection runs it, limited or not; so does a peer's only other connection elsewhere.
-      connections.mockReturnValue([elsewhere, duplicate] as never);
+      connections.mockReturnValue([elsewhere, duplicate]);
       f.openConnection(duplicate);
       await vi.waitFor(() => expect(admission).toHaveBeenCalledOnce());
     } finally {
@@ -528,9 +528,9 @@ describe('a second, limited connection to a connected peer', () => {
       vi.spyOn(f.agent, 'enrichPeerStoreFromInboundCircuit').mockResolvedValue();
       vi.spyOn(f.agent, 'drainPendingSenderKeyForPeer').mockResolvedValue(0);
       const queueSync = vi.spyOn(f.agent, 'queueSyncFromPeerOnConnect').mockReturnValue(true);
-      const circuit = (id: string) => ({ id, status: 'open', limits: { bytes: 1n }, remotePeer: f.peer, direction: 'inbound' });
+      const circuit = (id: string) => f.connection({ id, limits: { bytes: 1n } });
       const first = circuit('circuit-1');
-      const connections = vi.spyOn(f.agent.node.libp2p, 'getConnections').mockReturnValue([first] as never);
+      const connections = vi.spyOn(f.agent.node.libp2p, 'getConnections').mockReturnValue([first]);
       f.openConnection(first);
       await vi.waitFor(() => expect(admission).toHaveBeenCalledTimes(1));
       await flushMicrotasks();
@@ -538,7 +538,7 @@ describe('a second, limited connection to a connected peer', () => {
 
       // A second circuit beside the open one retries admission and schedules catch-up.
       const second = circuit('circuit-2');
-      connections.mockReturnValue([first, second] as never);
+      connections.mockReturnValue([first, second]);
       f.openConnection(second);
       await vi.waitFor(() => expect(queueSync).toHaveBeenCalledOnce());
       expect(admission).toHaveBeenCalledTimes(2);

@@ -58,10 +58,11 @@ import { devnetProvider } from '../_bootstrap/gas-margin-provider';
 import { fundTrac, readNodeConfig, setEth, type DevnetState } from '../_bootstrap/harness';
 import * as lifecycle from '../_bootstrap/node-lifecycle';
 import { expectPublishedValues, readPublishedValues } from '../_bootstrap/published-values';
+import { devnetRpc } from '../_bootstrap/devnet-rpc';
 
 // ───────────────────────────── constants ─────────────────────────────────
 const REPO_ROOT = resolve(__dirname, '../..');
-const RPC = 'http://127.0.0.1:8545';
+const RPC = devnetRpc();
 const HUB = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
 const DEVNET_DIR = join(REPO_ROOT, '.devnet');
 const CONTEXT_GRAPH = 'devnet-test';

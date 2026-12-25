@@ -126,10 +126,14 @@
       "about": "An asset whose publisher is killed right after publishing it, and then after updating it, still arrives on every Core. Adds a node 7 and removes it" },
     { "id": "early-shares", "group": "assets", "script": "scripts/devnet-test-early-shares.mjs", "minutes": 6,
       "about": "After a public graph is registered, a node that followed it from the start goes on getting the author's shares, also when one from before was edited or published, and a node that joins then gets them all. Adds a node 7 and removes it" },
+    { "id": "issue-3198-content-shapes", "group": "assets", "script": "scripts/devnet-test-issue-3198-content-shapes.sh", "env": { "CONTENT_SHAPES_STORES_ONLY": "0", "CONTENT_SHAPES_ONLY": "both", "CONTENT_SHAPES_ALLOW_NO_BLAZEGRAPH": "0" }, "minutes": 5,
+      "about": "Texts with tabs, control characters or letters outside ASCII, and dates and numbers that a store writes in its own way, reach every node with their value, whichever store the author and the reader run. Fails on a network without a node on Blazegraph" },
     { "id": "store-outage", "group": "regression", "script": "scripts/devnet-test-store-outage.sh", "skip": "SKIP_REGRESSIONS", "exit3": "SKIPPED", "minutes": 1,
       "about": "A Core whose store stands still declines with a reason, and confirms again afterwards" },
     { "id": "managed-oxigraph-caller-abort", "group": "regression", "script": "scripts/devnet-test-managed-oxigraph-caller-abort.sh", "skip": "SKIP_REGRESSIONS", "exit3": "SKIPPED", "after": "store-outage", "minutes": 2,
       "about": "A caller that gives up does not get a healthy store restarted, a runaway query does" },
+    { "id": "oxigraph-wal-pause", "group": "regression", "script": "scripts/devnet-test-oxigraph-wal-pause.sh", "skip": "SKIP_REGRESSIONS", "exit3": "SKIPPED", "after": "store-outage", "minutes": 8,
+      "about": "While a node reopens its store at the log size its operator chose, a write is refused as not started and can be sent again; then the node and another one serve it. Restarts that node twice and gives it its settings back" },
     { "id": "issue-1561-rpc-throttle-retry", "group": "regression", "script": "scripts/devnet-test-issue-1561-rpc-throttle-retry.sh", "skip": "SKIP_REGRESSIONS", "minutes": 2,
       "about": "A publish confirms although both RPC endpoints refuse its block with 429 once. Adds a node 7 for the time it runs" },
     { "id": "issue-1562-receipt-timeout", "group": "regression", "script": "scripts/devnet-test-issue-1562-receipt-timeout.sh", "skip": "SKIP_REGRESSIONS", "after": "issue-1561-rpc-throttle-retry", "minutes": 1,
@@ -154,7 +158,7 @@
       "about": "A reconnect does not send a message before its time" },
     { "id": "cg-registration-deposit", "group": "regression", "script": "scripts/devnet-test-cg-registration-deposit.sh", "skip": "SKIP_REGRESSIONS", "after": "issue-1561-rpc-throttle-retry", "minutes": 1,
       "about": "The deposit for a graph registration. Changes a setting of the whole chain and puts it back, so it is the last of its group" },
-    { "id": "upgrade-from-previous-release", "group": "upgrade", "script": "scripts/devnet-test-upgrade.sh", "env": { "DEVNET_UPGRADE_RESULTS": "${RESULTS}/upgrade" },
+    { "id": "upgrade-from-previous-release", "group": "upgrade", "script": "scripts/devnet-test-upgrade.sh", "env": { "DEVNET_UPGRADE_RESULTS": "${RESULTS}/upgrade", "DEVNET_UPGRADE_CONTROL_SKIPS": "1" },
       "skip": "SKIP_UPGRADE", "exit3": "SKIPPED", "minutes": 29,
       "about": "Every node of a network on the previous release restarts on this build with its data. Replaces the network with one of its own, so it is the last one" }
   ],
@@ -276,8 +280,8 @@
       "about": "RFC-64 recovery harness: shares and published assets of a private graph" },
     { "id": "rfc64-cp3-private-provider-failover", "pnpm": "test:m3:rfc64-private-provider-failover", "network": "none", "minutes": 6,
       "about": "RFC-64 recovery harness: a second provider takes over from one that stops" },
-    { "id": "marketplace-flows", "inARow": true, "minutes": 18,
-      "about": "A seller, its buyers and their settlement, plan changes, added funds, a new price and a pause. Moves the chain's clock over three epochs, so it is the last one" }
+    { "id": "marketplace-flows", "inARow": true, "minutes": 22,
+      "about": "A seller, its buyers and their settlement, streamed calls and calls with tools, a contract replaced in the middle of an epoch, plan changes, added funds, a new price and a pause. Moves the chain's clock over three epochs, so it is the last one" }
   ],
   "elsewhere": {
     "devnet/query-catalog-kamstrup/run.mjs": "Needs the query catalog and the helper scripts of another repository next to this one (KAMSTRUP_ROOT), which the workflow doesn't have. Start it by hand with pnpm test:devnet:kamstrup-query-catalog.",

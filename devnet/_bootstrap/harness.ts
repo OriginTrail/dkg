@@ -34,11 +34,12 @@ import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { ethers } from 'ethers';
 import { AUTHORITY_CODE, askWithAuthorityRetry } from '../../scripts/lib/qa/authority-retry.mjs';
+import { devnetRpc } from './devnet-rpc.js';
 import { devnetProvider } from './gas-margin-provider.js';
 import { selectBindings, type SparqlBindingCell } from './select-response.js';
 
 export const REPO_ROOT = resolve(import.meta.dirname, '../..');
-export const RPC = process.env.DEVNET_RPC ?? 'http://127.0.0.1:8545';
+export const RPC = devnetRpc();
 export const DEVNET_DIR = join(REPO_ROOT, '.devnet');
 export const CONTEXT_GRAPH = 'devnet-test';
 

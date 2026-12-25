@@ -292,7 +292,7 @@ export class Rfc64PublicCatalogTransportV1 {
   ) => Promise<Rfc64PublicCatalogAuthorizationV1 | null>;
 
   constructor(
-    private readonly router: ProtocolRouter,
+    private readonly router: Pick<ProtocolRouter, 'send' | 'register' | 'unregister'>,
     private readonly options: Rfc64PublicCatalogTransportOptionsV1,
   ) {
     if (typeof options?.controlObjects?.getVerifiedObject !== 'function') {

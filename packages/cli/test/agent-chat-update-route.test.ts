@@ -29,7 +29,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { ethers } from 'ethers';
 import { buildUpdateAuthorAttestationTypedData } from '@origintrail-official/dkg-core';
-import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
+import { computeFlatKCRootV10, computePrivateRootV10 } from '@origintrail-official/dkg-publisher';
 import { createProvider, getSharedContext } from '../../chain/test/evm-test-context.js';
 import {
   startLiveDaemon,
@@ -201,6 +201,25 @@ describe('POST /api/update — kaId + attestation contract (KC→KA), real daemo
     const res = await postJson(daemon, '/api/update', { kaId: '7', contextGraphId: CG, quads: QUADS });
     expect(res.status).toBe(422);
     expect(res.body.error).toMatch(/precomputedUpdateAttestation/);
+  });
+
+  it('binds both partitions on a mixed update and never echoes the private value', async () => {
+    const quads = QUADS.map(quad => ({ ...quad, graph: '' }));
+    const privateQuads = [{ subject: 'urn:root', predicate: 'urn:email', object: '"bob@secret.test"', graph: '' }];
+    const publicOnly = ethers.hexlify(computeFlatKCRootV10(quads, []));
+    const combined = ethers.hexlify(computeFlatKCRootV10(quads, [computePrivateRootV10(privateQuads)!]));
+    const res = await postJson(daemon, '/api/update', {
+      kaId: '7', contextGraphId: CG, quads, privateQuads,
+      precomputedUpdateAttestation: {
+        authorAddress: '0x' + '22'.repeat(20),
+        expectedNewMerkleRoot: publicOnly,
+        signature: { r: HEX32, vs: HEX32 },
+      },
+    });
+    expect(res.status).toBe(422);
+    expect(res.body.error).toContain('expectedNewMerkleRoot mismatch');
+    expect(res.body.error).toContain(combined);
+    expect(JSON.stringify(res.body)).not.toContain('bob@secret.test');
   });
 
   it('accepts private-only update content at the HTTP boundary', async () => {

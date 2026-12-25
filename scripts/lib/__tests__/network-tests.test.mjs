@@ -53,14 +53,31 @@ test('every suite of the list can run: its file exists, its command is complete,
   assert.throws(() => suiteCommand(suites.find(({ id }) => id === 'devnet-soak-rs'), { REPO_ROOT: '/r' }), /needs SOAK_RS_SECONDS/);
 });
 
-test('a local run without switches takes the 38 comprehensive suites and none of the extras', () => {
+test('a local run without switches takes the 40 comprehensive suites and none of the extras', () => {
   const ids = selectSuites(suites, {}).map(({ id }) => id);
-  assert.equal(ids.length, 38);
+  assert.equal(ids.length, 40);
   assert.ok(suites.filter(({ id }) => ids.includes(id)).every(({ extra }) => !extra));
   // SKIP_RFC49 has always worked with any value, the other switches with 1 only.
-  assert.equal(selectSuites(suites, { SKIP_RFC49: '0', SKIP_PROBES: '0' }).length, 37);
-  assert.equal(selectSuites(suites, { SKIP_PROBES: '1' }).length, 35);
+  assert.equal(selectSuites(suites, { SKIP_RFC49: '0', SKIP_PROBES: '0' }).length, 39);
+  assert.equal(selectSuites(suites, { SKIP_PROBES: '1' }).length, 37);
   assert.deepEqual(selectSuites(suites, { SOAK_ONLY: '1' }).map(({ group }) => group), ['soak', 'soak', 'soak']);
+});
+
+test('the content shapes suite is complete in a run of all suites, whatever shortens it for a run by hand', () => {
+  const command = suiteCommand(suites.find(({ id }) => id === 'issue-3198-content-shapes'), { REPO_ROOT: '/r', CONTENT_SHAPES_STORES_ONLY: '1' });
+  assert.equal(command, 'env CONTENT_SHAPES_STORES_ONLY=0 CONTENT_SHAPES_ONLY=both CONTENT_SHAPES_ALLOW_NO_BLAZEGRAPH=0 /r/scripts/devnet-test-issue-3198-content-shapes.sh');
+});
+
+test('a restart of the same build ends the upgrade suite as skipped in the complete run, and as passed by hand', () => {
+  const suite = suites.find(({ id }) => id === 'upgrade-from-previous-release');
+  assert.equal(suite.exit3, 'SKIPPED');
+  assert.match(suiteCommand(suite, { REPO_ROOT: '/r', RESULTS: '/res' }), /DEVNET_UPGRADE_CONTROL_SKIPS=1 /);
+  const script = read('scripts/devnet-test-upgrade.sh');
+  const end = script.slice(script.lastIndexOf('if [ "$FAIL" -eq 0 ]; then'));
+  const run = (vars) => spawnSync('bash', ['-c', `say() { echo "$*"; }\nFAIL=0; FROM_REF=v1\n${end}`], { env: { PATH: process.env.PATH, ...vars }, encoding: 'utf8' });
+  assert.equal(run({ CONTROL: '1', DEVNET_UPGRADE_CONTROL_SKIPS: '1' }).status, 3);
+  assert.equal(run({ CONTROL: '1' }).status, 0);
+  assert.equal(run({ CONTROL: '0', DEVNET_UPGRADE_CONTROL_SKIPS: '1' }).status, 0);
 });
 
 test('all suites: one network each, but a suite with `after` shares the one of the suite it names', () => {
@@ -70,7 +87,7 @@ test('all suites: one network each, but a suite with `after` shares the one of t
   assert.ok(shared.some((ids) => ids.join(' ') === 'rc11-promote-crash rc11-promote-finish'));
   // The regression scripts share two networks, in the order of the list.
   const regressions = suites.filter(({ group }) => group === 'regression').map(({ id }) => id);
-  assert.deepEqual(shared.filter(([first]) => regressions.includes(first)).sort((a, b) => a.length - b.length), [regressions.slice(0, 2), regressions.slice(2)]);
+  assert.deepEqual(shared.filter(([first]) => regressions.includes(first)).sort((a, b) => a.length - b.length), [regressions.slice(0, 3), regressions.slice(3)]);
   assert.ok(jobs.some((job) => job.suites.join() === 'upgrade-from-previous-release'), 'the upgrade has a network of its own');
   // The nightly waits for the verdict of the required ones, so they start first; the longest of the others next.
   const isRequired = (job) => suites.some(({ id, required }) => required && job.suites.includes(id));

@@ -90,6 +90,8 @@
 #                             it, as for DEVNET_VERSION_LAYOUT). A tag, or
 #                             `current`: no upgrade, the same build restarted on
 #                             its data (a control for this scenario itself).
+#   DEVNET_UPGRADE_CONTROL_SKIPS  1 = a good `current` run ends as skipped (3), so
+#                             that the complete run doesn't count it as an upgrade.
 #   DEVNET_UPGRADE_RESULTS    where logs and read results go
 #                             (default $DEVNET_DIR/upgrade-results/<utc time>).
 #   DEVNET_UPGRADE_BASELINE_WAIT_S  seconds the previous release has to reach the
@@ -709,6 +711,8 @@ if [ -s "$SET_ASIDE" ]; then
   say "note: not judged, because $FROM_REF itself did not bring it: $(paste -sd ';' "$RESULTS/set-aside.labels")"
 fi
 if [ "$FAIL" -eq 0 ]; then
+  # In the complete run a restart of the same build may not count as an upgrade.
+  if [ "$CONTROL" = "1" ] && [ "${DEVNET_UPGRADE_CONTROL_SKIPS:-0}" = "1" ]; then say "SKIP: the restart of the same build went well, but no upgrade was tested"; exit 3; fi
   if [ "$CONTROL" = "1" ]; then say "PASS (control: the build under test restarted on its own data)"; else say "PASS (upgrade from $FROM_REF)"; fi
   exit 0
 fi
