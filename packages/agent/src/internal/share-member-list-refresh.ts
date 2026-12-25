@@ -48,6 +48,7 @@ import { createOperationContext, deriveCuratorDidFromCgId, type OperationContext
 
 import { rememberBounded } from '../bounded-map.js';
 import { BEFORE_SHARE_REQUEST_LIMIT_MS, type CuratorMetaBeforeShare } from '../curator-meta-before-share.js';
+import { forgetLogMessages, isNewLogMessage } from './repeated-log-messages.js';
 
 /**
  * Below the time in which a promote repeats a recipient read that met a change
@@ -109,16 +110,17 @@ async function isOwnersNode(agent: ShareMemberListAgent, contextGraphId: string)
 async function askOwner(
   agent: ShareMemberListAgent, contextGraphId: string, beforeShare: CuratorMetaBeforeShare,
 ): Promise<boolean> {
+  const subject = `member list ${contextGraphId}`;
   try {
-    return !(await isOwnersNode(agent, contextGraphId))
+    const answered = !(await isOwnersNode(agent, contextGraphId))
       && await agent.isPrivateContextGraph(contextGraphId)
       && await agent.refreshMetaFromCurator(contextGraphId, { beforeShare });
+    if (answered) forgetLogMessages(agent, subject);
+    return answered;
   } catch (error) {
-    agent.log.warn(
-      createOperationContext('share'),
-      `Could not ask the owner of "${contextGraphId}" for its member list; shares use the list this node has: `
-      + (error instanceof Error ? error.message : String(error)),
-    );
+    const message = `Could not ask the owner of "${contextGraphId}" for its member list; shares use the list this node has: `
+      + (error instanceof Error ? error.message : String(error));
+    if (isNewLogMessage(agent, subject, message)) agent.log.warn(createOperationContext('share'), message);
     return false;
   }
 }
