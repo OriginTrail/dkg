@@ -65,9 +65,9 @@ interface MissingAssetPeer {
 interface MissingAssetGraph {
   connected: ReadonlySet<string>;
   readonly peers: Map<string, MissingAssetPeer>;
-  turnMs: number;
-  /** The graph has a turn for each `turnMs` since then. */
-  turnsFrom: number;
+  /** The turns it had saved up at `turnsAt`. */
+  turns: number;
+  turnsAt: number;
   /** Which peers this pass asks for which asset. */
   plan: Map<string, readonly string[]>;
 }
@@ -76,9 +76,11 @@ interface MissingAssetGraph {
  * Whom to ask for the assets that no asked peer has.
  *
  * In the first hour an asset is asked for at the ordinary pace. After that it is
- * asked for in turns: one question every 15 seconds, shared evenly between the
- * graphs that have such assets. A turn goes to the peer of the graph that waited
- * longest for one, for the asset that it was asked for the longest time ago. A peer
+ * asked for in turns: one question every 15 seconds for all graphs together. Each
+ * graph's share goes by the square root of its number of such assets: evenly shared,
+ * a large graph would wait for weeks, and by the number itself a small one would. A
+ * turn goes to the peer of the graph that waited longest for one, for the asset that
+ * it was asked for the longest time ago. A peer
  * that does not have an asset is not asked for it again for half the time the asset
  * was missing then, up to six hours.
  *
@@ -109,7 +111,7 @@ export class VmRecoveryMissingAssets {
     if (this.isOlder(asset)) {
       peer.turnAt = now;
       if (peer.questions > 0 && askedAt(asset, peerId) < peer.foundAt) peer.questions -= 1;
-      else graph.turnsFrom += graph.turnMs;
+      else graph.turns -= 1;
       const left = graph.plan.get(slotKey(target))?.filter((planned) => planned !== peerId) ?? [];
       if (left.length > 0) graph.plan.set(slotKey(target), left);
       else graph.plan.delete(slotKey(target));
@@ -151,13 +153,17 @@ export class VmRecoveryMissingAssets {
     for (const peerId of connectedPeerIds) if (!graph.connected.has(peerId)) peerOf(graph, peerId).askAgainAt = 0;
     graph.connected = new Set(connectedPeerIds);
     graph.plan = new Map();
-    const graphsWithOlder = new Set<string>(), older: Array<[string, MissingAsset]> = [];
+    const olderIn = new Map<string, number>(), older: Array<[string, MissingAsset]> = [];
     for (const [key, asset] of this.assets) {
       if (!this.isOlder(asset)) continue;
-      graphsWithOlder.add(asset.localCgId);
+      olderIn.set(asset.localCgId, (olderIn.get(asset.localCgId) ?? 0) + 1);
       if (asset.localCgId === localCgId) older.push([key, asset]);
     }
     if (older.length === 0) return;
+    const weights = [...olderIn.values()].reduce((sum, count) => sum + Math.sqrt(count), 0);
+    const turnMs = VM_MISSING_ASSET_TURN_MS * weights / Math.sqrt(older.length);
+    graph.turns = Math.min(MAX_SAVED_TURNS, graph.turns + (now - graph.turnsAt) / turnMs);
+    graph.turnsAt = now;
     const add = (key: string, peerId: string) => graph.plan.set(key, [...graph.plan.get(key) ?? [], peerId]);
     const peers = candidatePeerIds.map((peerId) => ({ peerId, ...peerOf(graph, peerId) })).sort((left, right) => left.turnAt - right.turnAt);
     const due = (peerId: string, isDue: (asset: MissingAsset) => boolean) => older.filter(([, asset]) => isDue(asset))
@@ -171,8 +177,6 @@ export class VmRecoveryMissingAssets {
     }
     if (graph.plan.size > 0) return;
 
-    graph.turnMs = VM_MISSING_ASSET_TURN_MS * graphsWithOlder.size;
-    graph.turnsFrom = Math.max(graph.turnsFrom, now - MAX_SAVED_TURNS * graph.turnMs);
     const queues: Array<{ peerId: string; keys: string[] }> = [];
     for (const { peerId, askAgainAt } of peers) {
       if (queues.length === MAX_TURNS_PER_PASS) break;
@@ -180,7 +184,7 @@ export class VmRecoveryMissingAssets {
       const keys = due(peerId, (asset) => now >= askAgainFrom(asset, peerId)).map(([key]) => key);
       if (keys.length > 0) queues.push({ peerId, keys: askAgainAt > 0 ? keys.slice(0, 1) : keys });
     }
-    for (let turns = Math.min(MAX_TURNS_PER_PASS, Math.floor((now - graph.turnsFrom) / graph.turnMs)); turns > 0 && queues.length > 0; turns -= 1) {
+    for (let turns = Math.min(MAX_TURNS_PER_PASS, Math.floor(graph.turns + 1e-6)); turns > 0 && queues.length > 0; turns -= 1) {
       const { peerId, keys } = queues.shift()!;
       // A pass asks one peer for an asset, so another asset goes first.
       const [key] = keys.splice(Math.max(0, keys.findIndex((candidate) => !graph.plan.has(candidate))), 1);
@@ -243,7 +247,7 @@ export class VmRecoveryMissingAssets {
 
   private graph(localCgId: string): MissingAssetGraph {
     const graph = this.graphs.get(localCgId)
-      ?? { connected: new Set(), peers: new Map(), turnMs: 0, turnsFrom: -Infinity, plan: new Map() };
+      ?? { connected: new Set(), peers: new Map(), turns: MAX_SAVED_TURNS, turnsAt: 0, plan: new Map() };
     rememberBounded(this.graphs, localCgId, graph, this.options.maxEntries ?? VM_MISSING_ASSET_MAX_ENTRIES);
     return graph;
   }
