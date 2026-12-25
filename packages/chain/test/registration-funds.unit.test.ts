@@ -40,8 +40,8 @@ afterEach(async () => {
   await harness.stopAll();
 });
 
-async function chain(options: { deposit: bigint }) {
-  const state = { native: 0n, trac: 0n, allowance: 0n, burnsAllGas: false };
+async function chain(options: { deposit: bigint; secondEndpoint?: boolean }) {
+  const state = { native: 0n, trac: 0n, allowance: 0n, burnsAllGas: false, losesAnswer: false };
   /** The functions of the transactions the node took, in order. */
   const mined: string[] = [];
   const receipts = new Map<string, unknown>();
@@ -56,7 +56,8 @@ async function chain(options: { deposit: bigint }) {
     number: '0x10', hash: BLOCK_HASH, parentHash: `0x${'cc'.repeat(32)}`, timestamp: '0x1', nonce: '0x0000000000000000', difficulty: '0x0',
     gasLimit: hex(BLOCK_GAS_LIMIT), gasUsed: '0x0', miner: PAYER, extraData: '0x', baseFeePerGas: hex(1_000), transactions: [],
   };
-  const server = await harness.start((call, response) => {
+  /** Both endpoints see the same chain. One that simulates sends refuses a transaction that would revert now. */
+  const endpoint = (simulatesSends: boolean) => harness.start((call, response) => {
     const answer = (result: unknown) => sendJsonRpcResult(response, call, result);
     const refuse = (message: string, data?: string) => sendJsonRpcError(response, call, data === undefined ? -32_000 : 3, message, data);
     switch (call.method) {
@@ -87,8 +88,14 @@ async function chain(options: { deposit: bigint }) {
         const tx = Transaction.from(String(call.params[0]));
         const cost = tx.gasLimit * tx.maxFeePerGas!;
         if (state.native < cost) return refuse(`insufficient funds for gas * price + value: balance ${state.native}, tx cost ${cost}, overshot ${cost - state.native}`);
+        const revert = simulatesSends ? revertOf(tx.data) : undefined;
+        if (revert) return refuse('execution reverted', revert);
         const name = nameOf(tx.data);
         mined.push(name);
+        if (name === 'createContextGraph') {
+          state.trac -= options.deposit;
+          state.allowance -= options.deposit;
+        }
         if (name === 'approve') state.allowance = token.parseTransaction({ data: tx.data })!.args[1] as bigint;
         const logs = name !== 'createContextGraph' ? [] : [{
           ...storage.encodeEventLog('ContextGraphCreated', createdArgs()), address: STORAGE, blockNumber: block.number, blockHash: BLOCK_HASH,
@@ -98,13 +105,20 @@ async function chain(options: { deposit: bigint }) {
           transactionHash: tx.hash, blockHash: BLOCK_HASH, blockNumber: block.number, transactionIndex: '0x0', from: tx.from, to: tx.to, contractAddress: null,
           cumulativeGasUsed: hex(GAS_USED), gasUsed: hex(GAS_USED), effectiveGasPrice: hex(1_000), logsBloom: `0x${'00'.repeat(256)}`, type: '0x2', status: '0x1', logs,
         });
+        if (state.losesAnswer && !simulatesSends) {
+          state.losesAnswer = false;
+          response.destroy();
+          return undefined;
+        }
         return answer(tx.hash);
       }
       default: return refuse(`unexpected ${call.method}`);
     }
   });
+  const urls = [(await endpoint(false)).url];
+  if (options.secondEndpoint) urls.push((await endpoint(true)).url);
   const adapter: any = new EVMChainAdapter({
-    rpcUrl: server.url, privateKey: PAYER_KEY, hubAddress: address('d4'), chainId: 'evm:31337', allowNoAdminSigner: true,
+    rpcUrl: urls[0]!, rpcUrls: urls, privateKey: PAYER_KEY, hubAddress: address('d4'), chainId: 'evm:31337', allowNoAdminSigner: true,
   });
   adapters.push(adapter);
   adapter.initialized = true;
@@ -180,5 +194,20 @@ describe('a registration its wallet cannot pay for', () => {
     node.state.trac = 100n * TRAC;
     await expect(node.register()).resolves.toMatchObject({ success: true, contextGraphId: 7n });
     expect(node.mined).toEqual(['approve', 'createContextGraph']);
+  });
+
+  it.each([
+    // The registration itself used up what the second endpoint then misses.
+    ['TRAC', 'TooLowBalance', 100n, 500n],
+  ])('sends no second registration when the first was taken without an answer and the next endpoint misses %s', async (_name, refusal, trac, allowance) => {
+    const node = await chain({ deposit: 100n * TRAC, secondEndpoint: true });
+    Object.assign(node.state, { native: ONE_ETHER, trac: trac * TRAC, allowance: allowance * TRAC, losesAnswer: true });
+    const error = await node.refused();
+    expect(node.mined).toEqual(['createContextGraph']);
+    expect(enrichEvmError(error)).toBe(refusal);
+    // Nobody may read this as "nothing was sent": the graph stays pending until the chain answers.
+    expect(classifyContextGraphRegistrationFailure(error)).toBe('outcome-ambiguous');
+    expect((error as Error).message).not.toMatch(/insufficient funds|primary wallet/);
+    expect((error as { refusedWalletAddress?: string }).refusedWalletAddress).toBeUndefined();
   });
 });
