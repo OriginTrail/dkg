@@ -17,6 +17,7 @@ import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import { PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE, formatPublishAuthorNotCustodialMessage } from '@origintrail-official/dkg-core';
 import {
   RpcPreconditionError,
+  SubGraphLookupUnavailableError,
   getLiftJobFailurePolicy,
   type ActiveLiftJobClaim,
   type ExecutionFailureEvidence,
@@ -160,6 +161,9 @@ const MAPPING_ROWS: readonly MappingRow[] = [
   row('structured: legacy SWM retirement fence at update staging', 'validated', 'validated',
     () => withCode('RFC-64 legacy SWM boundary retirement is in progress; retry promotion',
       { code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS' }),
+    to('validated', 'workspace_unavailable')),
+  row('structured: the owner has not answered yet for a sub-graph', 'validated', 'validated',
+    () => new SubGraphLookupUnavailableError('graph', 'reports', 'the node of the graph\'s owner could not be reached'),
     to('validated', 'workspace_unavailable')),
   row('structured: fee cap below base fee', 'validated', 'validated',
     () => withCode('fee cap too low', { code: 'FEE_CAP_BELOW_BASE_FEE' }), to('validated', 'fee_cap_below_base_fee')),

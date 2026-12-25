@@ -278,7 +278,13 @@ writable only by your peer ID, never gossiped. Use them to stage knowledge befor
 > If `subGraphName` names a sub-graph this node has not registered, the node asks
 > the graph's owner and connected peers (Cores serve the owner's sub-graphs of a registered
 > graph) and registers it when one holds it; a member also learns them with the graph's
-> definition. When none holds it, assertion operations are refused with HTTP 400 and `code: "SUB_GRAPH_NOT_FOUND"`. Create a new sub-graph before targeting it.
+> definition. While the owner has not answered (it is still being looked up, or its node
+> could not be reached), assertion operations are refused with HTTP 503,
+> `code: "SUB_GRAPH_LOOKUP_UNAVAILABLE"`, `retryable: true` and `Retry-After: 30`: send the
+> same write again after that time, and do not create the sub-graph, since it may exist.
+> When the owner does not hold it, no owner is known, or the graph is your node's own, they
+> are refused with HTTP 400 and `code: "SUB_GRAPH_NOT_FOUND"`: create a new sub-graph before
+> targeting it.
 
 ### Shared Working Memory (SWM) — Team-visible
 
