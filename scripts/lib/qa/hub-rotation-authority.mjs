@@ -91,7 +91,8 @@ export async function captureAuthorityTargets(request, nodes = [1, 2, 3, 4], {
 /**
  * Check through the delayed-failure window. Only a typed "ask again" may settle, in one window for
  * each node and reason: it has to begin in the first `settleMs` and ends `settleMs` later. So a node
- * that never answers again fails after `settleMs`, or after twice that when it answered at first.
+ * that never answers again fails after `settleMs`, or after twice that at most when it answered at
+ * first or when the reason changed.
  * Returns how long after the first question the last such answer came, in milliseconds (0: none did).
  */
 export async function observeAuthorityTargets(targets, request, {
@@ -160,8 +161,10 @@ async function main() {
   } else {
     const targets = JSON.parse(await readFile(statePath, 'utf8'));
     const lastAskedAgainAt = await observeAuthorityTargets(targets, request);
-    console.log(`Registered authority remained readable for ${targets.length} graph/node pairs through 180 seconds`
-      + (lastAskedAgainAt === 0 ? '' : ` (a node last asked for another try ${Math.round(lastAskedAgainAt / 1000)} s after the first question)`));
+    console.log(lastAskedAgainAt === 0
+      ? `Registered authority remained readable for ${targets.length} graph/node pairs through 180 seconds`
+      : `Registered authority is readable for ${targets.length} graph/node pairs at the end of 180 seconds`
+        + ` (a node last asked for another try ${Math.round(lastAskedAgainAt / 1000)} s after the first question)`);
   }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

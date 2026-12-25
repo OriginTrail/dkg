@@ -22,7 +22,7 @@
  *          => Assert a member shares, and a DIFFERENT agent (the curator) can
  *             VM-publish that member's asset successfully. The member's node learns
  *             of that from the chain, and the member can then share the next
- *             version under the same name.
+ *             version under the same name and publish it.
  *
  * Usage: ./scripts/devnet.sh start 6 && node devnet/public-cg-sync-proof/verify-fixes.mjs
  * For a devnet elsewhere set DEVNET_DIR and API_PORT_BASE as for devnet.sh.
@@ -260,8 +260,12 @@ async function main() {
         ? `status=${shared.json?.status} (writable after ${shared.waitedMs}ms)`
         : `${shared.json?.code ?? shared.status} after ${shared.waitedMs}ms: ${JSON.stringify(shared.json).slice(0, 200)}`);
 
+    // Once a step has failed, nobody waits for what it would have led to: the suite's time is for the summary.
+    const waitAfter = async (worked, look, limitMs) => (worked ? waitFor(look, limitMs)
+      : { done: false, waitedMs: 0, note: 'nothing to wait for, the step before failed' });
+
     // Wait for the curator's node to actually hold the member's shared asset.
-    const seen = await waitFor(async () => {
+    const seen = await waitAfter(shared.ok, async () => {
       const b = await sparql(1, curator.token, cgId,
         `SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { <${subject}> ?p ?o } }`);
       const n = Number(String(b[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
@@ -285,7 +289,7 @@ async function main() {
         : `http=${pub.status} after ${pub.waitedMs}ms: ${JSON.stringify(pub.json).slice(0, 260)}`);
 
     // The member's node did not publish it, so it learns of the publish from the chain.
-    const learned = await waitFor(async () => {
+    const learned = await waitAfter(confirmed, async () => {
       const b = await sparql(2, member.token, cgId,
         `SELECT ?o WHERE { <${subject}> <https://schema.org/name> ?o }`, { view: 'verifiable-memory' });
       return { done: b.length > 0, note: `${b.length} values` };
@@ -296,7 +300,7 @@ async function main() {
     // The member opens the published version, adds to it, seals it and shares it.
     const goesOn = '"the member goes on"';
     let version;
-    let refused;
+    let refused = learned.done ? undefined : 'not tried, the member node has no published version to open';
     const waits = [];
     for (const [step, body] of [
       ['wm/pull-from', { layer: 'vm' }],
@@ -304,6 +308,7 @@ async function main() {
       ['wm/finalize', {}],
       ['swm/share', {}],
     ]) {
+      if (refused) break;
       const answer = await postWhenReady(2, `/api/knowledge-assets/${encodeURIComponent(kaName)}/${step}`, member.token,
         { contextGraphId: cgId, ...body }, 60_000, [...NOT_READY, 'KA_PROMOTE_RECOVERY_REQUIRED']);
       version = answer.json?.assertionVersion ?? version;
@@ -311,15 +316,15 @@ async function main() {
       // A share can answer 200 and say that the content did not go out.
       if (!answer.ok || (step === 'swm/share' && answer.json?.swmShared !== true)) {
         refused = `${step}: http=${answer.status} after ${answer.waitedMs}ms: ${JSON.stringify(answer.json).slice(0, 260)}`;
-        break;
       }
     }
     record('#1780: MEMBER shared the next version under the same name', !refused && String(version) === '2',
       refused ?? `version ${version} (${waits.join(', ')})`);
 
-    // One copy has to hold both what the member added and the name from the version before.
+    // One copy has to hold both what the member added and the name from the version before. This looks at the content
+    // only: the member publishes from its own node, so nothing here needs the new seal on the curator's node.
     const nextVersion = `<${subject}> <https://schema.org/description> ${goesOn} ; <https://schema.org/name> ?name .`;
-    const seenNext = await waitFor(async () => {
+    const seenNext = await waitAfter(!refused, async () => {
       const b = await sparql(1, curator.token, cgId, `SELECT ?name WHERE { GRAPH ?g { ${nextVersion} } }`);
       return { done: b.length > 0, note: `${b.length} values` };
     }, 180_000);
@@ -327,15 +332,17 @@ async function main() {
       `${seenNext.done ? '' : 'gave up '}after ${seenNext.waitedMs}ms: ${seenNext.note}`);
 
     // The asset belongs to its author, so the member's own node publishes the next version.
-    const update = await postWhenReady(2, `/api/knowledge-assets/${encodeURIComponent(kaName)}/vm/publish`, member.token,
-      { contextGraphId: cgId }, 60_000);
-    const updated = update.ok && update.json?.status === 'confirmed'
-      && String(update.json.ual).toLowerCase() === String(pub.json?.ual).toLowerCase();
+    const update = refused ? undefined
+      : await postWhenReady(2, `/api/knowledge-assets/${encodeURIComponent(kaName)}/vm/publish`, member.token,
+        { contextGraphId: cgId }, 60_000);
+    const updated = update?.ok === true && update.json?.status === 'confirmed'
+      && Boolean(pub.json?.ual) && String(update.json.ual).toLowerCase() === String(pub.json.ual).toLowerCase();
     record('#1780: MEMBER published the next version of the same asset', updated,
       updated
         ? `confirmed, block=${update.json.blockNumber}`
-        : `http=${update.status} after ${update.waitedMs}ms: ${JSON.stringify(update.json).slice(0, 260)}`);
-    const learnedNext = await waitFor(async () => {
+        : update === undefined ? 'not tried, the next version was not shared'
+          : `http=${update.status} after ${update.waitedMs}ms: ${JSON.stringify(update.json).slice(0, 260)}`);
+    const learnedNext = await waitAfter(updated, async () => {
       const b = await sparql(1, curator.token, cgId, `SELECT ?name WHERE { ${nextVersion} }`, { view: 'verifiable-memory' });
       return { done: b.length > 0, note: `${b.length} values` };
     }, 420_000);
