@@ -10,8 +10,11 @@
 # never neither, and within a limit ["v2"], which then stays.
 #
 # Part 2, a private graph, for POST /api/context-graph/recover-shared-memory.
-# Three things bring a returning member of a private graph up to date by
-# themselves, and all three are out of the way here:
+# Four things bring a returning member of a private graph up to date by
+# themselves, and all four are out of the way here:
+#   - the graph's signed catalog, which the member asks the owner for a few seconds
+#     after its start: the member runs with the catalog's emergency switch on
+#     (rfc64Catalog.rollout.killSwitch), as an operator would set it;
 #   - its own catch-up from the owner: switched off for this start of the member
 #     (DKG_SYNC_ON_CONNECT_ENABLED, DKG_SYNC_RECONCILER_ENABLED);
 #   - the owner's repeats of the share, kept in memory: the owner restarts;
@@ -20,7 +23,9 @@
 #     25 hours old and waits until the owner has given them up. This is a member
 #     that was away for longer than a day.
 # So the member still reads ["v1"], for longer than the queue's 30 s cycle. Then
-# it is told to recover from the owner and has to read exactly ["v2"].
+# it is told to recover from the owner and has to read exactly ["v2"]. The answer
+# counts the assets the recovery wrote and those the member already held in that
+# form: some written and none held, or something else was faster and the test fails.
 #
 # Run:  ./scripts/devnet.sh start 6 && ./scripts/devnet-test-swm-recovery.sh
 set -uo pipefail
@@ -108,7 +113,7 @@ stays() {
   began="$(date +%s)"
   while :; do
     if read_values "$node" "$graph"; then
-      [ "$VALUES" = "$value" ] || fail "$what: node $node shows $VALUES, expected exactly $value"
+      [ "$VALUES" = "$value" ] || fail "$what: node $node shows $VALUES, expected exactly $value (after $reads reads of it, $(( $(date +%s) - began )) s)"
       reads=$((reads + 1))
     fi
     elapsed=$(( $(date +%s) - began ))
@@ -151,8 +156,10 @@ NODE
 # settings and is connected to the others: the next test counts on that.
 TOUCHED=''
 back_to_usual() {
-  local n
+  local n config
   for n in $TOUCHED; do
+    config="$DEVNET_HOME/node$n/config.json"
+    if [ -f "$config.usual" ]; then mv "$config.usual" "$config" || return 1; fi
     "$SCRIPT_DIR/devnet.sh" restart-node "$n" >/dev/null 2>&1
     rejoin_node "$n" || return 1
   done
@@ -168,6 +175,15 @@ stop_node() {
   "$SCRIPT_DIR/devnet.sh" stop-node "$1" >/dev/null || fail "could not stop node $1"
   for _ in $(seq 1 30); do node_up "$1" || return 0; sleep 1; done
   fail "node $1 still answers after its stop"
+}
+# catalog_off <node>: the stopped node starts without the signed catalog, until back_to_usual.
+catalog_off() {
+  local config="$DEVNET_HOME/node$1/config.json"
+  cp -p "$config" "$config.usual" && CONFIG="$config" node -e '
+    const fs = require("fs");
+    const config = JSON.parse(fs.readFileSync(process.env.CONFIG, "utf8"));
+    config.rfc64Catalog = { ...config.rfc64Catalog, rollout: { ...config.rfc64Catalog?.rollout, killSwitch: true } };
+    fs.writeFileSync(process.env.CONFIG, JSON.stringify(config, null, 2));'
 }
 peer_of()  { field "$(body_of "$(api "$1" GET /api/agent/identity)")" peerId; }
 agent_of() { field "$(body_of "$(api "$1" GET /api/agent/identity)")" agentAddress; }
@@ -228,7 +244,8 @@ done
 [ "$queued" = 0 ] || fail "the owner still keeps $queued shares that are 25 hours old"
 stays "$PRIVATE_OWNER_NODE" "$PRIVATE_GRAPH" "$V2" 5 "owner after its restart"
 
-act "private graph: the member comes back without its own catch-up"
+act "private graph: the member comes back without its own catch-up and without the catalog"
+catalog_off "$PRIVATE_MEMBER_NODE" || fail "could not change the settings of node $PRIVATE_MEMBER_NODE"
 DKG_SYNC_ON_CONNECT_ENABLED=0 DKG_SYNC_RECONCILER_ENABLED=0 \
   "$SCRIPT_DIR/devnet.sh" start-node "$PRIVATE_MEMBER_NODE" >/dev/null || fail "could not start node $PRIVATE_MEMBER_NODE"
 rejoin_node "$PRIVATE_MEMBER_NODE" || fail "node $PRIVATE_MEMBER_NODE is not connected to every node"
@@ -236,10 +253,14 @@ stays "$PRIVATE_MEMBER_NODE" "$PRIVATE_GRAPH" "$V1" 45 "member before the recove
 
 act "private graph: the member recovers from the owner"
 body="{\"contextGraphId\":\"$PRIVATE_GRAPH\",\"remotePeerId\":\"$OWNER_PEER\"}"
+stays "$PRIVATE_MEMBER_NODE" "$PRIVATE_GRAPH" "$V1" 0 "member right before the recovery"
 answer="$(api "$PRIVATE_MEMBER_NODE" POST /api/context-graph/recover-shared-memory "$body")"
 log "answer: $(printf '%s' "$answer" | tr '\n' ' ')"
 [ "$(code_of "$answer")" = 200 ] || fail "the recovery was refused"
 [ "$(field "$(body_of "$answer")" completed)" = true ] || fail "the recovery did not complete"
+written="$(field "$(body_of "$answer")" replacedGraphs)"; held="$(field "$(body_of "$answer")" alreadyHeldGraphs)"
+[ "${written:-0}" -ge 1 ] && [ "$held" = 0 ] \
+  || fail "the recovery counts ${written:-no} assets written, expected at least 1, and ${held:-no} already held, expected 0: it did not replace the old value itself"
 stays "$PRIVATE_MEMBER_NODE" "$PRIVATE_GRAPH" "$V2" 10 "member after the recovery"
 
 act "private graph: both nodes again with their usual settings"
