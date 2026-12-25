@@ -30,6 +30,23 @@ describe('VM recovery rotation policy', () => {
     expect(policy.prepare(target, ['peer']).suppressed).toBe(false);
   });
 
+  it('remembers per graph who delivered last, before the curators, within its bound', () => {
+    const policy = fixture({ now: 0 }, 1, 2);
+    expect(policy.privateHolders('graph-a')).toEqual([]);
+    expect(policy.privateHolders('graph-a', ['curator'])).toEqual(['curator']);
+    policy.noteDelivered('graph-a', 'member');
+    expect(policy.privateHolders('graph-a', ['curator'])).toEqual(['member', 'curator']);
+    policy.noteDelivered('graph-a', 'curator');
+    expect(policy.privateHolders('graph-a', ['other-curator', 'curator'])).toEqual(['curator', 'other-curator']);
+    policy.noteDelivered('graph-b', 'member');
+    policy.noteDelivered('graph-c', 'member');
+    expect(policy.privateHolders('graph-a')).toEqual([]); // The bound of two dropped the oldest.
+    policy.forgetGraph('graph-b');
+    expect(policy.privateHolders('graph-b')).toEqual([]);
+    policy.clear();
+    expect(policy.privateHolders('graph-c')).toEqual([]);
+  });
+
   it('hands only the target and original installed record to execution', () => {
     const policy = fixture({ now: 0 }, 1, 2);
     const target = vmRecoveryTarget('graph-a', 0);

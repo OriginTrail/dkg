@@ -72,6 +72,8 @@ interface RotationOptions {
 export class VmRecoveryRotationPolicy {
   private readonly records = new Map<string, MutableRotationRecord>();
   private readonly admissionCursors = new Map<string, number>();
+  /** The peer that last delivered an asset of a graph. */
+  private readonly deliveredBy = new Map<string, string>();
   readonly inspection: Pick<ReadonlyMap<string, VmReconcileRotationRecord>, 'size' | 'get' | 'has' | 'values' | 'entries'>;
 
   constructor(private readonly options: RotationOptions) {
@@ -231,12 +233,23 @@ export class VmRecoveryRotationPolicy {
   forget(target: Pick<VmRecoveryRotationTarget, 'localCgId' | 'onChainCgId' | 'ordinal'>): void { this.forgetSlot(this.slotKey(target)); }
 
   forgetSlot(key: string): void { this.records.delete(key); }
+  noteDelivered(localCgId: string, peerId: string): void {
+    rememberBounded(this.deliveredBy, localCgId, peerId, this.options.maxAdmissionCursors);
+  }
+
+  /** The peers that have a private graph's assets: the one that delivered last, then its curators. */
+  privateHolders(localCgId: string, curatorPeerIds: readonly string[] = []): string[] {
+    const last = this.deliveredBy.get(localCgId);
+    return [...new Set(last === undefined ? curatorPeerIds : [last, ...curatorPeerIds])];
+  }
+
   forgetGraph(localCgId: string): void {
+    this.deliveredBy.delete(localCgId);
     this.admissionCursors.delete(localCgId);
     const prefix = `${localCgId}\0`;
     for (const key of this.records.keys()) if (key.startsWith(prefix)) this.records.delete(key);
   }
-  clear(): void { this.records.clear(); this.admissionCursors.clear(); }
+  clear(): void { this.records.clear(); this.admissionCursors.clear(); this.deliveredBy.clear(); }
 
   recordAttempt(target: VmRecoveryRotationTarget, peerId: string, capturedRecord: VmReconcileRotationRecord): void {
     const key = this.slotKey(target);

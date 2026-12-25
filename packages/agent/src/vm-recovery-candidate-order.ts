@@ -2,6 +2,8 @@ interface CandidateOrderContext {
   /** Already capped curator membership, in the current uncredited rotation. */
   readonly candidatePeerIds: readonly string[];
   readonly preferredPeerId?: string;
+  /** Of a private graph: the peers that have its assets, the best one first. */
+  readonly holderPeerIds?: readonly string[];
   readonly streamPeerIds?: ReadonlySet<string>;
   readonly lastAttemptedPeerId?: string;
   readonly hasSetback: (peerId: string) => boolean;
@@ -15,9 +17,11 @@ export function orderVmRecoveryCandidates(context: CandidateOrderContext): {
 } {
   // Preference reorders existing membership; it never admits a hinted outsider.
   const preferred = context.preferredPeerId;
+  const holders = context.holderPeerIds ?? [];
   const candidates = context.candidatePeerIds.map((peerId, index) => ({
     peerId, index,
-    preferred: peerId === preferred,
+    preferred: peerId === preferred ? holders.length + 1
+      : holders.includes(peerId) ? holders.length - holders.indexOf(peerId) : 0,
     stream: context.streamPeerIds?.has(peerId) === true,
     setback: context.hasSetback(peerId),
     heldOff: context.isHeldOff(peerId),

@@ -149,6 +149,49 @@ describe('private VM recovery after an interrupted curator transfer', () => {
   });
 });
 
+describe('the order in which a private graph asks for its missing assets', () => {
+  it('gets every missing asset of a pass from the curator while it delivers', async () => {
+    const h = await harness({ targetCount: 10 });
+    await h.run();
+    expect(h.recovered.size).toBe(10);
+    expect(askedPeers(h)).toEqual(Array(10).fill(curator));
+  });
+
+  it('comes back to the curator with assets that another peer was asked for meanwhile', async () => {
+    // The curator does not have the second asset yet, so this pass goes on with two Cores.
+    const h = await harness({ targetCount: 6, curatorAnswers: ['found', 'clean-absent'] });
+    await h.run();
+    expect(askedPeers(h)).toEqual([curator, curator, cores[0], cores[1]]);
+    h.fetched.length = 0;
+    await nextPassFrom(h, 2);
+    expect(askedPeers(h)).toEqual(Array(4).fill(curator));
+    expect([...h.recovered].sort()).toEqual([0, 2, 3, 4, 5]);
+  });
+
+  it('asks the member that delivered the last asset before the curator', async () => {
+    const member = '12D3KooWZZMemberNode';
+    const h = await harness({ targetCount: 6, peers: [curator, ...cores, member],
+      curatorAnswers: Array<VmRecoveryFetchAnswer>(6).fill('clean-absent') });
+    const answered = h.internals.syncExactKnowledgeAssetsFromPeerDetailed;
+    h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async (peerId, graph, selection, options) => {
+      const uals = selection as readonly string[];
+      if (peerId === member) for (const target of h.targets) if (uals.includes(target.ual)) h.recovered.add(target.ordinal);
+      const result = await answered(peerId, graph, selection, options);
+      return peerId === member ? { ...result, disposition: 'found' } : result;
+    };
+    for (let pass = 0; pass < 12 && h.recovered.size < 6; pass += 1) await nextPassFrom(h, 0);
+    expect(h.recovered.size).toBe(6);
+    const fromFirstDelivery = askedPeers(h).slice(askedPeers(h).indexOf(member));
+    expect(fromFirstDelivery).toEqual(Array(6).fill(member));
+  });
+
+  it('reuses the holder of a public graph once in a pass, as before', async () => {
+    const h = await harness({ targetCount: 4, privateGraph: false });
+    await h.run();
+    expect(askedPeers(h)).toEqual([curator, curator, cores[0], cores[1]]);
+  });
+});
+
 /** One phase as the page loop returns it to the requester. */
 type PageAnswer = (phase: string, page: { peerId: string; graphUri: string }) => SyncPageResult;
 
