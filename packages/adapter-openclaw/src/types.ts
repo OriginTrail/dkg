@@ -47,6 +47,7 @@ export interface OpenClawPluginApi {
 
   /** Register a long-running background service. */
   registerService?(service: {
+    id: string;
     name: string;
     start: () => Promise<void>;
     stop: () => Promise<void>;

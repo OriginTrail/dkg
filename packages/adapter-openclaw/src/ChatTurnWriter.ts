@@ -30,6 +30,7 @@ import {
  * reset/compaction replays skip same-text occurrences safely.
  */
 
+import { isOwnChannelContext } from "./channel-turn-key.js";
 import { isScopedMarkerCursor, markerCursor, TranscriptMarkers } from "./chat-transcript-markers.js";
 
 interface Logger {
@@ -776,10 +777,9 @@ export class ChatTurnWriter {
   }
 
   async onAgentEnd(event: AgentEndContext, ctx?: any): Promise<void> {
-    // B5 — skip dkg-ui channel; DkgChannelPlugin.queueTurnPersistence
-    // owns UI-channel persistence with richer metadata (correlation IDs,
-    // attachment refs). Avoids double-persist under different sessionIds.
-    if (ctx?.channelId === "dkg-ui") return;
+    // B5 — skip our own channel, whichever agent the chat belongs to: DkgChannelPlugin.queueTurnPersistence
+    // stores it with richer metadata, in the memory of that agent. Here it would land in the node's, too.
+    if (isOwnChannelContext(ctx)) return;
     const sessionId = this.deriveSessionId(ctx);
     if (!sessionId) return;
     const identity = this.identityFieldsFromPayload(ctx);

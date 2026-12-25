@@ -557,6 +557,8 @@ function registerLifecycleService(api, log) {
   const serviceToken = {};
   try {
     api.registerService({
+      // OpenClaw goes by the id and refuses a service without one: then nothing stops us when it stops.
+      id: 'dkg-adapter-openclaw-runtime',
       name: 'dkg-adapter-openclaw-runtime',
       start: async () => {},
       stop: async () => {
