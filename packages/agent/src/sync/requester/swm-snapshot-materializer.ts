@@ -649,7 +649,7 @@ export function createSharedMemorySnapshotMaterializer(deps: {
       //
       // Empty projections have a second control-plane health check below;
       // keep that check on every call instead of memoizing only the graph row.
-      if (expected > 0 && materializationMemo.has(descriptor)) return true;
+      if (expected > 0 && materializationMemo.has(descriptor, validationRevision)) return true;
       // 1) Count gate: exact-IRI scope, so bounded — and cheap enough to run
       // every round. Strictly equal: a short graph is a partial write and must
       // be replaced, not treated as already materialized.

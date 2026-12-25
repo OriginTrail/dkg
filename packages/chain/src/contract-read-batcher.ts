@@ -25,6 +25,7 @@
  * waiting, and the ones that arrive, go out directly until one comes back.
  */
 
+import { PhysicalWork, activePhysicalOwner, trackPhysical, withPhysicalWork } from '@origintrail-official/dkg-core';
 import { AsyncResource } from 'node:async_hooks';
 
 import { rpcRequestAbortReason } from './rpc-request-abort.js';
@@ -69,9 +70,7 @@ export interface ContractReadBatchObservation {
 
 export interface ContractReadBatcherOptions {
   /** One physical request carrying `calls`, answered in the same order. */
-  readonly aggregate: (
-    calls: readonly BatchedContractCall[],
-  ) => Promise<readonly BatchedContractCallResult[]>;
+  readonly aggregate: (calls: readonly BatchedContractCall[]) => Promise<readonly BatchedContractCallResult[]>;
   /** True when the node's own request admission refused the request. */
   readonly isLocalRefusal?: (error: unknown) => boolean;
   readonly maxCallsPerRequest?: number;
@@ -93,6 +92,7 @@ export const DEFAULT_CONTRACT_READ_BATCH_STALL_MS = 5_000;
 export const DEFAULT_CONTRACT_READ_BATCH_MAX_IN_FLIGHT = 4;
 
 interface PendingRead {
+  readonly owner: ReturnType<typeof activePhysicalOwner>;
   readonly read: BatchableContractRead<unknown>;
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: unknown) => void;
@@ -156,7 +156,7 @@ export class ContractReadBatcher {
   }
 
   read<T>(read: BatchableContractRead<T>): Promise<T> {
-    if (!this.accepting) return read.direct();
+    if (!this.accepting) return trackPhysical(read.direct());
     const signals = (read.signals ?? []).filter(
       (signal): signal is AbortSignal => signal !== undefined,
     );
@@ -169,6 +169,7 @@ export class ContractReadBatcher {
         return () => signal.removeEventListener('abort', onAbort);
       });
       const pending: PendingRead = {
+        owner: activePhysicalOwner(),
         read: read as BatchableContractRead<unknown>,
         resolve: resolve as (value: unknown) => void,
         reject,
@@ -274,7 +275,11 @@ export class ContractReadBatcher {
     }
     let results: readonly BatchedContractCallResult[];
     try {
-      results = await this.#options.aggregate(batch.calls);
+      const owners = new Set(batch.entries.flatMap(({ pending }) =>
+        pending.owner ? [pending.owner] : []));
+      const operation = PhysicalWork.start(() => this.#options.aggregate(batch.calls));
+      for (const owner of owners) owner(operation.retirement);
+      results = await operation.result;
       if (results.length !== batch.calls.length) {
         throw new Error(
           `Aggregate call answered ${results.length} of ${batch.calls.length} calls`,
@@ -340,10 +345,11 @@ export class ContractReadBatcher {
     if (pending.settled) return false;
     let direct: Promise<unknown>;
     try {
-      direct = Promise.resolve(pending.read.direct());
+      direct = Promise.resolve(withPhysicalWork(pending.owner, pending.read.direct));
     } catch (error) {
       direct = Promise.reject(error);
     }
+    pending.owner?.(direct);
     direct.then(
       (value) => this.#settle(pending, () => pending.resolve(value)),
       (error) => this.#settle(pending, () => pending.reject(error)),

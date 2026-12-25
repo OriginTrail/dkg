@@ -122,7 +122,7 @@ export function busyRefusal(): ExactBatchFrame {
   return { kind: K.REFUSE, assetIndex: 255, sequence: 0, payload: new TextEncoder().encode('BUSY') };
 }
 
-export async function storedRows(store: OxigraphStore, graph: string) {
+export async function storedRows(store: Pick<OxigraphStore, 'query'>, graph: string) {
   const result = await store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${graph}> { ?s ?p ?o } }`);
   if (result.type !== 'bindings') throw new Error('Fixture SELECT shape mismatch');
   return result.bindings.length;

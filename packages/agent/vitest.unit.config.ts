@@ -420,6 +420,7 @@ export default defineConfig({
       "test/sync-control-plane-refusals.test.ts",
       // #3251 — the safety-net pull of public graphs in use on an Edge.
       "test/recent-shared-memory-pulls.test.ts",
+      "test/recent-shared-memory-membership.test.ts",
       "test/sync-admission-trace.test.ts",
       "test/sync-policy.test.ts",
       "test/catchup-policy.test.ts",
@@ -515,6 +516,8 @@ export default defineConfig({
       "test/vm-reconcile-pass-head-host.test.ts",
       // #2858 — refresh of confirmed VM copies after an on-chain KA update.
       "test/vm-refresh-after-update.test.ts",
+      "test/vm-refresh-physical.test.ts",
+      "test/vm-refresh-retirement.test.ts",
       "test/vm-promotion-gate.test.ts",
       // A KA's latest root and publisher in one batched request; stub and real adapter, no hardhat.
       "test/ka-latest-root-and-publisher.test.ts",
@@ -671,6 +674,7 @@ export default defineConfig({
       // gate that keeps it self-healing, and the digest binding that makes an
       // equal-count version change safe.
       "test/swm-materialization-witness.test.ts",
+      "test/swm-materialization-budget.test.ts",
       "test/replace-subject-agent-wrapper.test.ts",
       "test/mutation-observed-store-control-options.test.ts",
       "test/replace-subject-and-insert-agent-wrapper.test.ts",

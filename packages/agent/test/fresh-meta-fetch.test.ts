@@ -7,7 +7,7 @@
  * one fetch from a peer for a graph at a time (a second fresh session would
  * supersede the first at the responder).
  */
-import { contextGraphMetaGraphUri, createOperationContext, type OperationContext } from '@origintrail-official/dkg-core';
+import { PhysicalWork, contextGraphMetaGraphUri, createOperationContext, type OperationContext } from '@origintrail-official/dkg-core';
 import { describe, expect, it, vi } from 'vitest';
 
 import { fetchDurableMeta } from '../src/sync/requester/durable-meta-transport.js';
@@ -242,6 +242,26 @@ describe('fetchFreshContextGraphMeta', () => {
     expect(agent.fetchSyncPages.mock.calls.map((call) => call[6])).toEqual([1, 3]);
     // The fetch behind the one that gave up still waited for the one ahead of it.
     expect(most.get(`${PEER}\0${GRAPH}`)).toBe(1);
+  });
+
+  it('keeps a cancelled curator fetch owned until the physical page read ends', async () => {
+    const { agent } = fetchAgent();
+    const gate = Promise.withResolvers<never>();
+    const controller = new AbortController();
+    agent.fetchSyncPages.mockImplementationOnce(() => gate.promise);
+    const op = PhysicalWork.start(() => fetchFreshContextGraphMeta(agent, ctx, PEER, GRAPH,
+      { deadline: () => 1, signal: controller.signal }));
+    const retired = vi.fn();
+    void op.retirement.then(retired);
+    try {
+      await vi.waitFor(() => expect(agent.fetchSyncPages).toHaveBeenCalledOnce());
+      controller.abort(new Error('cancelled metadata read'));
+      await expect(op.result).rejects.toThrow('cancelled metadata read');
+      await new Promise(resolve => setImmediate(resolve));
+      expect(retired).not.toHaveBeenCalled();
+    } finally { gate.reject(new Error('retired')); }
+    await op.retirement;
+    expect(retired).toHaveBeenCalledOnce();
   });
 
   it('never starts a fetch whose caller had stopped waiting before it asked', async () => {

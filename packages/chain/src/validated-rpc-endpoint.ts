@@ -1,3 +1,4 @@
+import { trackPhysical } from '@origintrail-official/dkg-core';
 // SPDX-License-Identifier: Apache-2.0
 import { numericChainIdOf } from './configured-chain-id.js';
 import type { JsonRpcProvider } from 'ethers';
@@ -25,7 +26,7 @@ export interface RpcEndpoint {
 export class ValidatedRpcEndpoint implements RpcEndpoint {
   private validatedAt: number | undefined;
   // Admission classes cannot borrow each other's physical validation work.
-  private readonly flights = new AbortableKeyedSingleFlight<RpcRequestClass, void>();
+  private readonly flights = new AbortableKeyedSingleFlight<RpcRequestClass, void>(trackPhysical);
 
   constructor(
     private readonly provider: JsonRpcProvider,
@@ -58,16 +59,16 @@ export class ValidatedRpcEndpoint implements RpcEndpoint {
     const requestClass = activeRpcRequestContext().requestClass;
     return this.flights.run(
       requestClass,
-      (signal) => withOwnedRpcRequestContext({ requestClass, signal }, () => withRpcRequestTimeout(
-        CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS,
-        'configured chainId validation',
-        async () => {
-          const live = BigInt(await this.provider.send('eth_chainId', []));
-          if (live !== this.expectedChainId) {
-            throw new Error(`Configured chainId ${this.expectedChainId} does not match RPC chainId ${live}`);
-          }
-        },
-      )),
+      signal => withOwnedRpcRequestContext({ requestClass, signal }, () => withRpcRequestTimeout(
+          CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS,
+          'configured chainId validation',
+          async () => {
+            const live = BigInt(await this.provider.send('eth_chainId', []));
+            if (live !== this.expectedChainId) {
+              throw new Error(`Configured chainId ${this.expectedChainId} does not match RPC chainId ${live}`);
+            }
+          },
+        )),
       activeRpcRequestAbortSignal(),
       () => { this.validatedAt = this.now(); },
       'Configured chainId validation has no active waiters',

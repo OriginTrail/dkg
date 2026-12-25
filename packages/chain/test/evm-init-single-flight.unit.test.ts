@@ -1,3 +1,4 @@
+import { PhysicalWork } from '@origintrail-official/dkg-core';
 import { captureObservedRpcRequest, type ObservedRpcRequest } from './helpers/observed-rpc-request.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
@@ -6,7 +7,7 @@ import {
   SingleFlightInvalidatedError,
 } from '../src/keyed-ttl-single-flight-cache.js';
 import {
-  withRpcRequestContext,
+  withRpcRequestContext, withRpcRequestTimeout,
 } from '../src/rpc-request-transport.js';
 
 const ADDRESS = '0x0000000000000000000000000000000000000001';
@@ -38,7 +39,7 @@ describe('adapter initialization is shared by the callers that need it', () => {
     else signal.addEventListener('abort', () => done(), { once: true });
   });
 
-  function fixture() {
+  function fixture(throughTransport = false) {
     const adapter: any = new EVMChainAdapter({
       rpcUrl: 'http://127.0.0.1:1', privateKey: PRIVATE_KEY,
       hubAddress: ADDRESS, chainId: 'evm:31337', allowNoAdminSigner: true,
@@ -61,7 +62,8 @@ describe('adapter initialization is shared by the callers that need it', () => {
       if (hold) {
         hold.entered();
         // A read that is cancelled ends at once, whatever the chain is doing.
-        await (hold.answersWhenEnded
+        if (throughTransport) await withRpcRequestTimeout(30_000, name, () => hold.released);
+        else await (hold.answersWhenEnded
           ? hold.released
           : Promise.race([hold.released, cancelled(context.signal)]));
       }
@@ -291,6 +293,24 @@ describe('adapter initialization is shared by the callers that need it', () => {
     const ofTheRun = resolved.filter(({ context }) => context.signal !== undefined);
     expect(ofTheRun.length).toBeGreaterThan(10);
     expect(onProgress).toHaveBeenCalledTimes(resolved.length);
+  });
+
+  it('releases a cancelled starter while shared Hub initialization remains with the joiner', async () => {
+    const { adapter, holdNext } = fixture(true);
+    const held = holdNext('Profile');
+    const leaving = new AbortController();
+    const starter = PhysicalWork.start(() => withRpcRequestContext({ signal: leaving.signal }, () => adapter.init()));
+    const joined = vi.fn();
+    const other = adapter.init().then(joined);
+    try {
+      await held.reached;
+      leaving.abort(new Error('starter cancelled'));
+      await expect(starter.result).rejects.toThrow('starter cancelled');
+      await starter.retirement;
+      expect(joined).not.toHaveBeenCalled();
+    } finally { held.release(); }
+    await other;
+    expect(joined).toHaveBeenCalledOnce();
   });
 
   it('reports nothing to a caller that was cancelled, even before its wait has ended', async () => {

@@ -144,6 +144,8 @@ function makeRouterFixture(opts: {
    * (Codex PR #560 round-2 unregister leak).
    */
   onUnhandle?: (protocolId: string) => void;
+  /** The session signal that ends negotiations at shutdown. */
+  openingSignal?: AbortSignal;
 } = {}): RouterFixture {
   const dialed: Array<{ peer: string; protocols: string | string[] }> = [];
   const streamsByCall: FakeStream[] = [];
@@ -166,7 +168,7 @@ function makeRouterFixture(opts: {
       peerStore: { get: async () => ({ addresses: [] }) },
     },
   } as unknown as DKGNode;
-  const router = new ProtocolRouter(node);
+  const router = new ProtocolRouter(node, { openingSignal: opts.openingSignal });
   return { router, dialedProtocols: dialed, streamsByCall };
 }
 
@@ -389,6 +391,31 @@ describe('ProtocolRouter pooled overlay', () => {
     // the next send retries the pool.
     expect(fixture.router.peerWireVariantFor(PEER_NEW, '/dkg/10.0.1/message')).toBeUndefined();
 
+    await fixture.router.closePooling();
+  });
+
+  it('opens nothing more for a first contact that shutdown cancelled', async () => {
+    const session = new AbortController();
+    const fixture = makeRouterFixture({
+      openingSignal: session.signal,
+      onDial: async (_peer, protocols) => {
+        if (protocols === POOLED_MESSAGE_PROTOCOL) return new Promise<FakeStream>(() => undefined);
+        throw new Error('a one-shot dial started');
+      },
+    });
+    fixture.router.enablePooling('/dkg/10.0.1/message', {
+      keepaliveIntervalMs: 0,
+      idleTimeoutMs: 0,
+      peerIdFromString: (s) => ({ toString: () => s }) as unknown,
+    });
+
+    const sending = fixture.router.send(PEER_NEW, '/dkg/10.0.1/message', new TextEncoder().encode('x'));
+    const failed = expect(sending).rejects.toThrow(/pooled stream reset/);
+    await vi.waitFor(() => expect(fixture.dialedProtocols).toHaveLength(1));
+    session.abort(new Error('node is stopping'));
+    await failed;
+
+    expect(fixture.dialedProtocols).toEqual([{ peer: PEER_NEW, protocols: POOLED_MESSAGE_PROTOCOL }]);
     await fixture.router.closePooling();
   });
 

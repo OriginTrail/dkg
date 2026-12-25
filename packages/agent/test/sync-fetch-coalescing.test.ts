@@ -610,12 +610,12 @@ describe('DKGAgent sync fetch coalescing', () => {
     let failParser = true;
     const agent = await createAgentWithSend(async () => {
       sends++;
-      return new TextEncoder().encode('<not-valid-nquads>');
+      // The retry receives an explicit EOF. A nonempty, unparseable DATA page is not EOF.
+      return new TextEncoder().encode(failParser ? '<not-valid-nquads>' : '');
     });
     (agent as any).getOrCreateSyncVerifyWorker = () => ({
       parseAndFilter: async () => {
-        if (failParser) throw new Error('parse failed');
-        return { quads: [], totalQuads: 0 };
+        throw new Error('parse failed');
       },
     });
 

@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { PhysicalWork } from '@origintrail-official/dkg-core';
+import { describe, it, expect, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -397,4 +398,48 @@ describe('OxigraphWorkerStore resilience', { timeout: 60_000 }, () => {
       await store.close().catch(() => {});
     }
   });
+});
+
+it.each(['reply', 'exit', 'deadline'])('tracks an abandoned worker query through %s', async event => {
+  const store = makeStore({ operationTimeoutMs: event === 'deadline' ? 20 : 60_000 });
+  const worker = Reflect.get(store, 'worker') as import('node:worker_threads').Worker;
+  const send = worker.postMessage.bind(worker);
+  let release!: () => void;
+  const post = vi.spyOn(worker, 'postMessage').mockImplementationOnce(message => {
+    release = () => send(message);
+  });
+  const abort = new AbortController();
+  try {
+    const running = PhysicalWork.start(() => store.query('ASK { ?s ?p ?o }', { signal: abort.signal }));
+    expect(post).toHaveBeenCalledOnce();
+    const retired = vi.fn();
+    void running.retirement.then(retired);
+    if (event === 'deadline') {
+      await expect(running.result).rejects.toMatchObject({ code: 'OXIGRAPH_WORKER_OP_TIMEOUT', method: 'query', timeoutMs: 20 });
+    } else {
+      abort.abort();
+      await expect(running.result).rejects.toThrow();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    expect(retired).not.toHaveBeenCalled();
+    if (event !== 'exit') release();
+    else await worker.terminate();
+    await running.retirement;
+    expect(retired).toHaveBeenCalledOnce();
+  } finally {
+    post.mockRestore();
+    await store.close();
+  }
+});
+
+it('retires a failed worker post immediately and allows another query', async () => {
+  const store = new OxigraphWorkerStore();
+  const worker = Reflect.get(store, 'worker') as import('node:worker_threads').Worker;
+  const post = vi.spyOn(worker, 'postMessage').mockImplementationOnce(() => { throw new Error('post failed'); });
+  try {
+    const op = PhysicalWork.start(() => store.query('ASK { ?s ?p ?o }'));
+    await expect(op.result).rejects.toThrow('post failed');
+    await op.retirement;
+    await expect(store.query('ASK { ?s ?p ?o }')).resolves.toBeDefined();
+  } finally { post.mockRestore(); await store.close(); }
 });

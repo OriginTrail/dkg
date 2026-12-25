@@ -320,7 +320,8 @@ export {
   type RetryAttemptContext,
   type RetryOptions,
 } from './retry.js';
-export { resolveWithinAbort } from './abort-boundary.js';
+export { PhysicalWork, withPhysicalWork, activePhysicalOwner, trackPhysical, resolveOwnedWithinAbort } from './physical-work.js';
+export { resolveWithinAbort, waitForOperation } from './abort-boundary.js';
 export { isTransportTimeoutError, startRequestAbortLifecycle, type RequestAbortLifecycle } from './request-abort-lifecycle.js';
 export {
   RetryQueue,

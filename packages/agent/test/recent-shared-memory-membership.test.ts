@@ -8,6 +8,7 @@ function fixture(ids: string[]) {
   let now = 1_000_000;
   const selected: string[] = [];
   const agent = {
+    resolveOwnerPeer: async () => undefined,
     subscribedContextGraphs: new Map(ids.map(id => [id, { subscribed: true, synced: true, syncMode: 'always-on' }])),
     localAgents: new Map([[wallet, {}]]),
     isPrivateContextGraph: vi.fn(async (_id: string) => false),

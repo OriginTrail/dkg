@@ -373,19 +373,11 @@ import {
 import type { ContextGraphReconcileResult } from './vm-reconcile-service.js';
 import { createCursorState, type CursorState } from './reconcile-cursor.js';
 import { VmRefreshQueue } from './vm-refresh.js';
+import { VmRefreshWork } from './vm-refresh-work.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
 // (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
 // the approvals that still wait there, for listPendingJoinApprovalRetries(),
-// and exports the type of its entries. This local copy of that type is
-// not used.
-type JoinApprovalRetryEntry = {
-  contextGraphId: string;
-  agentAddress: string;
-  attempts: number;
-  firstFailureAt: number;
-  nextAttemptAt: number;
-  lastError: string;
-};
+// and exports the type of its entries.
 import { multiaddr } from '@multiformats/multiaddr';
 import { buildCclPolicyQuads, buildPolicyApprovalQuads, buildPolicyRevocationQuads, hashCclPolicy, type CclPolicyRecord, type PolicyApprovalBinding } from './ccl-policy.js';
 import { CclEvaluator, parseCclPolicy, validateCclPolicy, type CclEvaluationResult, type CclFactTuple } from './ccl-evaluator.js';
@@ -1350,6 +1342,9 @@ export class DKGAgentBase {
     maxAgeMs: DKGAgentBase.VM_REFRESH_MAX_AGE_MS,
     onDue: () => (this as unknown as DKGAgent).triggerDueVmRefreshPasses(),
   });
+  /** Transfers and chain reads of refreshes, counted until each one really ends. */
+  protected readonly vmRefreshAttempts = new VmRefreshWork(DKGAgentBase.VM_REFRESH_MAX_WORKERS, DKGAgentBase.VM_REFRESH_ATTEMPT_TIMEOUT_MS, this.workLifetime);
+  protected readonly vmRefreshReads = new VmRefreshWork(DKGAgentBase.VM_REFRESH_MAX_WORKERS, DKGAgentBase.VM_REFRESH_CHAIN_READ_TIMEOUT_MS, this.workLifetime);
   /** #2858 — the running refresh worker of each graph, at most one per graph. */
   protected readonly vmRefreshWorkers = new Map<string, Promise<void>>();
   /** Last resolved curator peers, used to keep the capped exact-recovery roster authoritative. */

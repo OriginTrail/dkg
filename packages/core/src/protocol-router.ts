@@ -5,6 +5,7 @@ import type { DKGNode } from './node.js';
 import type { PeerResolver } from './network/peer-resolver.js';
 import type { Network } from './network/network.js';
 import { LibP2PNetwork } from './network/libp2p-network.js';
+import { composeAbortSignalsScoped } from './scoped-abort-signals.js';
 import { startRequestAbortLifecycle, type RequestAbortLifecycle } from './request-abort-lifecycle.js';
 import {
   MessageStreamPool,
@@ -141,6 +142,8 @@ export interface AdmissionCheckOptions {
 }
 
 export interface ProtocolRouterOptions {
+  /** Session cancellation fences negotiations while established streams drain. */
+  readonly openingSignal?: AbortSignal;
   maxReadBytes?: number;
   /** Shared outbound transport, normally the same instance used by PeerResolver. */
   network?: Network;
@@ -271,7 +274,7 @@ type AdmittedPeerStreamOperation = (options: OutboundStreamOpenOptions) => Promi
  */
 export type ProtocolRouterPoolingOptions = Omit<
   Partial<MessageStreamPoolOptions>,
-  'rejectInboundStream'
+  'rejectInboundStream' | 'openingSignal'
 >;
 
 
@@ -284,6 +287,7 @@ export class QuietRetryableHandlerError extends Error {
 
 export class ProtocolRouter {
   private readonly node: DKGNode;
+  private readonly openingSignal?: AbortSignal;
   private readonly network: Network;
   private readonly peerResolver?: PeerResolver;
   private readonly isPeerAccepted?: ProtocolRouterOptions['isPeerAccepted'];
@@ -332,6 +336,7 @@ export class ProtocolRouter {
 
   constructor(node: DKGNode, options?: ProtocolRouterOptions) {
     this.node = node;
+    this.openingSignal = options?.openingSignal;
     this.relayOnlyPeers = new RelayOnlyPeerMemory({ publicDirectAddressesOnly: options?.publicDirectAddressesOnly });
     this.network = options?.network ?? new LibP2PNetwork(node);
     this.peerResolver = options?.peerResolver;
@@ -461,7 +466,7 @@ export class ProtocolRouter {
         : ConstructorParameters<typeof MessageStreamPool>[0],
       {
         ...options,
-        protocolId: wireProtocolId,
+        protocolId: wireProtocolId, openingSignal: this.openingSignal,
         maxFrameBytes: options.maxFrameBytes ?? this.maxReadBytes,
         primePeer,
         // Router-owned; `ProtocolRouterPoolingOptions` omits this field so a
@@ -532,13 +537,14 @@ export class ProtocolRouter {
     }));
   }
 
-  /**
-   * Tear down every pooled overlay. Idempotent. The router itself
-   * remains usable for one-shot sends after this — pooling is opt-in
-   * and reversible. Tests call this in `afterEach`; production
-   * daemons call it during shutdown.
-   */
+  /** Stop new pool negotiations before shutdown waits for tracked sends. */
+  stopPooledOpens(): void {
+    for (const { pool } of this.pooledByLogical.values()) pool.stopOpening();
+  }
+
+  /** Tear down overlays. One-shot sends remain usable and pooling can be re-enabled. */
   async closePooling(): Promise<void> {
+    this.stopPooledOpens();
     const overlays = [...this.pooledByLogical.values()];
     this.pooledByLogical.clear();
     this.logicalByWire.clear();
@@ -546,9 +552,7 @@ export class ProtocolRouter {
     for (const overlay of overlays) {
       try {
         await overlay.pool.close();
-      } catch {
-        // ignore — best-effort shutdown
-      }
+      } catch { /* best-effort shutdown */ }
     }
   }
 
@@ -1056,7 +1060,8 @@ export class ProtocolRouter {
         if (
           overallSignal.aborted ||
           overallDeadline.aborted ||
-          stopSignal?.aborted
+          stopSignal?.aborted ||
+          this.openingSignal?.aborted
         ) {
           throw err;
         }
@@ -1934,40 +1939,6 @@ export function composeAbortSignals(
     secondary.addEventListener('abort', forwardSecondary, { once: true });
   }
   return combined.signal;
-}
-
-function composeAbortSignalsScoped(
-  primary: AbortSignal | undefined,
-  secondary: AbortSignal | undefined,
-): { signal: AbortSignal | undefined; dispose: () => void } {
-  if (!primary || !secondary || primary === secondary) {
-    return { signal: primary ?? secondary, dispose: () => undefined };
-  }
-  const combined = new AbortController();
-  let disposed = false;
-  const cleanup = () => {
-    if (disposed) return;
-    disposed = true;
-    primary.removeEventListener('abort', forwardPrimary);
-    secondary.removeEventListener('abort', forwardSecondary);
-  };
-  const forwardPrimary = () => {
-    if (!combined.signal.aborted) combined.abort(primary.reason);
-    cleanup();
-  };
-  const forwardSecondary = () => {
-    if (!combined.signal.aborted) combined.abort(secondary.reason);
-    cleanup();
-  };
-  if (primary.aborted) {
-    combined.abort(primary.reason);
-  } else if (secondary.aborted) {
-    combined.abort(secondary.reason);
-  } else {
-    primary.addEventListener('abort', forwardPrimary, { once: true });
-    secondary.addEventListener('abort', forwardSecondary, { once: true });
-  }
-  return { signal: combined.signal, dispose: cleanup };
 }
 
 function abortStream(stream: AbortableByteStream, reason: unknown): void {

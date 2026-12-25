@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { resolveWithinAbort, withRetry } from '@origintrail-official/dkg-core';
+import { resolveOwnedWithinAbort, withRetry } from '@origintrail-official/dkg-core';
 import { classifyRpcRetryDisposition } from './evm-adapter-rpc.js';
 import { resolveCapMs } from './rpc-read-timeout-policy.js';
 import { runRpcProviderPass } from './rpc-provider-pass.js';
@@ -58,7 +58,7 @@ export async function readFirstProviderWithTransientRetry<TProvider, TResult>(
         throw error;
       }
     };
-    const result = opts.awaitPhysicalSettlement ? await read() : await resolveWithinAbort(read, signal);
+    const result = opts.awaitPhysicalSettlement ? await read() : await resolveOwnedWithinAbort(read, signal);
     return signal?.aborted ? null : result;
   });
 }
