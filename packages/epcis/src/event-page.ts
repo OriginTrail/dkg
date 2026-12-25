@@ -5,6 +5,13 @@ import type { EpcisQueryParams } from './types.js';
 type EventRows = Record<string, string>[];
 
 /**
+ * Whether a query can name this event. A blank node can't be named in another
+ * query, and the query engine refuses any text that names a graph of a
+ * read-graph partition.
+ */
+export const canNameEvent = (event: string): boolean => isSafeIri(event) && !isReadGraphPartitionIri(event);
+
+/**
  * Read one page of event rows. A first query finds the events that can be on
  * the page and a second one reads the fields of only those events, because one
  * query reads the fields of every matching event, whatever the page size.
@@ -25,9 +32,7 @@ export async function readEpcisEventPage(
   const found = await query(buildEpcisPageQuery(params, contextGraphId));
   if (found.length === 0) return [];
   const events = [...new Set(found.map((row) => row.event))];
-  // A blank node can't be named in another query, and the query engine refuses
-  // any text that names a graph of a read-graph partition.
-  if (!events.every((event) => isSafeIri(event) && !isReadGraphPartitionIri(event))) return singleQuery();
+  if (!events.every(canNameEvent)) return singleQuery();
 
   const rows = await query(buildEpcisQuery(params, contextGraphId, events));
   // Each found (event, time) pair has at least one row, and every other pair comes
