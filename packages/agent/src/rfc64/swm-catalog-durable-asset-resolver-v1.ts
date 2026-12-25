@@ -30,6 +30,7 @@ import {
   KnowledgeAssetOperationPublicSnapshotNotFoundError,
   resolveKnowledgeAssetWorkspaceHeadPublicQuads,
   resolvePublishedKnowledgeAssetWorkspaceHead,
+  workspaceHeadIncludesShareOperationId,
   type WorkspacePublicSnapshotStore,
 } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
@@ -156,13 +157,11 @@ async function resolveDurableCatalogAssetV1(
   }));
   throwIfAbortedV1(params.signal);
 
-  // The operation is not compared. A publish of the same version may have stored the copy once more
-  // under an operation of its own, and when the chain refuses it the head goes on naming that one.
-  // What the row signs is its seal and its projection: both are checked against the copy below.
   const inventoryRowDiffers = resolution.kind === 'inventory-row'
     && head !== undefined
     && (
-      head.publicTripleCount !== Number(resolution.row.publicTripleCount)
+      !workspaceHeadIncludesShareOperationId(head, resolution.row.shareOperationId)
+      || head.publicTripleCount !== Number(resolution.row.publicTripleCount)
       || head.privateTripleCount !== Number(resolution.row.privateTripleCount)
     );
   const workspaceHeadMatches = head !== undefined
@@ -211,8 +210,7 @@ async function resolveDurableCatalogAssetV1(
     // lane may fall back, and the confirmed metadata envelope plus the strict
     // author seal still have to prove the exact VM projection.
     if (laneKind !== 'private') {
-      const row = resolution.kind === 'inventory-row' ? resolution.row : undefined;
-      throw new CatalogRepairIntegrityErrorV1(`durable RFC-64 workspace head differs for ${identity.kaUal} ROW v${identity.assertionVersion} op=${row?.shareOperationId} pub=${row?.publicTripleCount} priv=${row?.privateTripleCount} HEAD ${head === undefined ? 'none' : `v${head.assertionVersion} ops=${head.shareOperationIds.join(',')} pub=${head.publicTripleCount} priv=${head.privateTripleCount} access=${head.access.kind}/${head.access.accessPolicy} at=${head.publishedAt}`} SEAL pub=${seal.publicTripleCount} priv=${seal.privateTripleCount}`);
+      throw new CatalogRepairIntegrityErrorV1(`durable RFC-64 workspace head differs for ${identity.kaUal}`);
     }
     projectionQuads = await resolveVerifiedVmProjection();
   }

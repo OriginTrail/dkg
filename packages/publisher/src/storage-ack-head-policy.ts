@@ -62,11 +62,5 @@ export function planStorageAckHeadPersistence(input: {
     return { kind: 'preserve-head' };
   }
 
-  if (!sameContent) return { kind: 'check-conflicts' };
-  // This node's own share of the same version is the very copy it confirms. The head keeps naming
-  // the share: the author's inventory row does, and a publish that the chain refuses leaves the
-  // share in place. A copy of another peer's share is taken over as before.
-  return input.context.kind === 'local' && head.publisherPeerId === input.publisherPeerId.trim()
-    ? { kind: 'preserve-head' }
-    : { kind: 'replace-head' };
+  return sameContent ? { kind: 'replace-head' } : { kind: 'check-conflicts' };
 }
