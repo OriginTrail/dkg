@@ -99,8 +99,10 @@ describe('UpdateHandler graph-scoped updates', () => {
       return;
     }
     const lane = { contextGraphId: CG, subGraphName: null } as Parameters<typeof buildCatalogAssertionScopeV1>[0];
+    const metaGraph = `did:dkg:context-graph:${buildCatalogAssertionScopeV1(lane)}/_meta`;
+    await store.deleteByPattern({ graph: metaGraph, subject: 'urn:catalog:seal' }); // the catalog keeps one seal per asset
     await store.insert(buildAssertionSealQuads({
-      assertionUri: 'urn:catalog:seal', metaGraph: `did:dkg:context-graph:${buildCatalogAssertionScopeV1(lane)}/_meta`,
+      assertionUri: 'urn:catalog:seal', metaGraph,
       merkleRoot: computeFlatKCRootV10([{ ...quad, graph: '' }], []), authorAddress: AUTHOR,
       authorAttestationR: new Uint8Array(32).fill(1), authorAttestationVS: new Uint8Array(32).fill(2), authorSchemeVersion: 1,
       chainId: 20430n, kav10Address: PUBLISHER, reservedKaId: KA_ID, finalizedAtIso: '2026-01-01T00:00:00.000Z',
