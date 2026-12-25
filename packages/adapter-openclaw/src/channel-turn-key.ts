@@ -43,3 +43,10 @@ export function conversationRoute<T extends { sessionKey: string; agentId: strin
 export function isAgentScopedSessionKey(sessionKey: string | undefined): boolean {
   return !!sessionKey && /:dkg-ui:0x[0-9a-f]{40}:(?:owner$|worker:)/i.test(sessionKey);
 }
+
+/** Whether a typed hook of OpenClaw speaks of a chat in our own channel. The channel is in
+ * `channel` or `messageProvider`; since OpenClaw 2026.5.2 `channelId` can name the conversation instead. */
+export function isOwnChannelContext(ctx: { channel?: unknown; messageProvider?: unknown; channelId?: unknown; sessionKey?: unknown } | undefined): boolean {
+  return [ctx?.channel, ctx?.messageProvider, ctx?.channelId].some(name => typeof name === 'string' && name.trim().toLowerCase() === CHANNEL_NAME)
+    || (typeof ctx?.sessionKey === 'string' && isAgentScopedSessionKey(ctx.sessionKey));
+}
