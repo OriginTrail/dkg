@@ -12,6 +12,7 @@
     "pr1370-admin-op-wallet"
   ],
   "all": [
+    "absent-member",
     "ack-candidate-isolation",
     "agent-provenance",
     "agent-restart-gossip",
