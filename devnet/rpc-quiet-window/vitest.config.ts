@@ -11,8 +11,9 @@ const automatedTest = resolve(import.meta.dirname, 'automated.test.ts').replace(
  *   DEVNET_ENABLE_PUBLISHER=1 ./scripts/devnet.sh start 6
  *   pnpm test:devnet:rpc-quiet-window
  *
- * The suite tails daemon rpc_usage logs only; route probes and publishes should
- * not run during the observation window.
+ * The suite counts the rpc_usage lines of the daemon logs and asks the chain whether
+ * anything was published in that time; route probes and publishes should not run
+ * during the observation window.
  */
 export default defineConfig({
   test: {
@@ -22,8 +23,5 @@ export default defineConfig({
     pool: 'forks',
     sequence: { concurrent: false },
     globals: false,
-  },
-  resolve: {
-    modules: [resolve(import.meta.dirname, '../../node_modules'), 'node_modules'],
   },
 });
