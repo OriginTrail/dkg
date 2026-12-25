@@ -111,6 +111,16 @@ function isUnsupportedBeforeStart(error: unknown): boolean {
     || cause instanceof ExperimentalExactBatchUnsupportedError;
 }
 
+/**
+ * Whether the peer said, before it sent anything, that it does not have the
+ * asset. For a request of one asset that is a complete answer. In a batch it
+ * does not say which asset is missing, nor anything about the ones after it.
+ */
+function isAssetMissingAnswer(error: unknown): boolean {
+  const refusal = error instanceof ExactBatchPartialSyncError ? error.refusalObservation : undefined;
+  return refusal?.code === 'ASSET_MISSING' && refusal.startedAssets === 0 && refusal.committedAssets === 0;
+}
+
 /** Whether an exchange stopped for a reason that says nothing about the peer's data. */
 function exactBatchStreamSetback(error: unknown): ExactBatchStreamSetback | undefined {
   if (!(error instanceof ExactBatchPartialSyncError)) return undefined;
@@ -309,11 +319,11 @@ export async function runExactBatchStreamDriver(
   const committed: string[] = [];
   // Set while the last exchange stopped without a verdict on the peer's data.
   let setback: ExactBatchStreamSetback | undefined;
-  const incomplete = (): ExactBatchStreamDriverOutcome => {
+  const incomplete = (exactFetchDisposition: 'incomplete' | 'clean-absent' = 'incomplete'): ExactBatchStreamDriverOutcome => {
     recordDurableSyncDiagnostics(accumulator, { failedPhases: 1 });
     markDurableTerminalBoundary(accumulator, false);
     return { kind: 'settled', detailed: {
-      result: finalizeDurableSyncCompletion(accumulator), exactFetchDisposition: 'incomplete',
+      result: finalizeDurableSyncCompletion(accumulator), exactFetchDisposition,
       committedExactAssetUals: Object.freeze([...committed]),
       ...(setback === undefined ? {} : { exactStreamOutcome: setback }),
     } };
@@ -360,6 +370,9 @@ export async function runExactBatchStreamDriver(
     }
 
     const outstandingAssets = selected.length - committed.length;
+    if (selected.length === 1 && !signal?.aborted && options.isCurrent?.() !== false && isAssetMissingAnswer(error)) {
+      return incomplete('clean-absent');
+    }
     setback = outstandingAssets < 1 || signal?.aborted || options.isCurrent?.() === false
       ? undefined
       : exactBatchStreamSetback(error);
