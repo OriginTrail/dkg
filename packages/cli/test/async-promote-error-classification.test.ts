@@ -340,8 +340,10 @@ describe('classifyPromoteError', () => {
 
   it('shares again later while the owner has not answered for the sub-graph, and not into one nobody registered', () => {
     const waiting = new SubGraphLookupUnavailableError('graph', 'reports', 'the node of the graph\'s owner could not be reached');
+    expect(classifyPromoteError(waiting)).toEqual({ classification: 'transient', retryable: true });
+    // A bound recovery has no limit on its attempts, and an owner that is gone for good never answers.
+    expect(classifyPromoteError(waiting, { boundRecovery: true })).toEqual({ classification: 'fatal', retryable: false });
     for (const options of [{}, { boundRecovery: true }]) {
-      expect(classifyPromoteError(waiting, options)).toEqual({ classification: 'transient', retryable: true });
       expect(classifyPromoteError(new SubGraphNotFoundError('graph', 'reports'), options)).toEqual({ classification: 'fatal', retryable: false });
     }
   });
