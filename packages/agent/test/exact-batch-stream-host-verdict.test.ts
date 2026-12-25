@@ -342,6 +342,33 @@ describe('experimental exact batch actual host completion verdict', () => {
     expect(runDurableSyncDetailed).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['ASSET_MISSING', 1, 'clean-absent'],
+    // A batch does not say which asset is missing, and the other refusals say nothing about the asset.
+    ['ASSET_MISSING', 2, 'incomplete'],
+    ...['RESOURCE_LIMIT', 'DENIED', 'SOURCE_CHANGED', 'UNSUPPORTED'].map((code) => [code, 1, 'incomplete'] as const),
+  ] as const)('answers for %s, refused before any of %i assets, with %s', async (code, assets, disposition) => {
+    const f = fixture(assets);
+    f.frames.splice(0, f.frames.length,
+      { kind: K.REFUSE, assetIndex: 255, sequence: 0, payload: new TextEncoder().encode(code) });
+    expect(await f.run()).toMatchObject({ exactFetchDisposition: disposition, committedExactAssetUals: [],
+      result: { complete: false, insertedTriples: 0 } });
+    expect(exchangeExperimentalExactBatch).toHaveBeenCalledOnce();
+    expect(runDurableSyncDetailed).not.toHaveBeenCalled();
+  });
+
+  it('gives no clear answer for a missing asset when the fetch was cancelled meanwhile', async () => {
+    const f = fixture(1);
+    const owner = new AbortController();
+    vi.mocked(f.session.next).mockImplementation(async () => {
+      owner.abort();
+      return { kind: K.REFUSE, assetIndex: 255, sequence: 0, payload: new TextEncoder().encode('ASSET_MISSING') };
+    });
+    const answer = await f.run(f.selection, 'stream-preferred', { signal: owner.signal }).catch(() => undefined);
+    expect(f.session.next).toHaveBeenCalled();
+    expect(answer?.exactFetchDisposition).not.toBe('clean-absent');
+  });
+
   it('keeps a refused stream-only selection pending and permits a later smaller ordinary fetch', async () => {
     const f = fixture(5);
     f.frames.splice(0, f.frames.length,
