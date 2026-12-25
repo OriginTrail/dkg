@@ -184,6 +184,10 @@ export interface ChainReconcilerDeps {
   persistWatermark: (localCgId: string, watermark: number) => void;
   /** Confirmation depth (blocks) before a completed ordinal advances the watermark. */
   confirmationDepth: number;
+  /** Time a completed ordinal waits as well, for chains with fast blocks. None by default. */
+  confirmationAgeMs?: number;
+  /** Monotonic clock for `confirmationAgeMs`; `performance.now` by default. */
+  now?: () => number;
   log: (msg: string) => void;
   /**
    * Observation only: receives the wall clock of this slice's serial stages
@@ -340,12 +344,13 @@ function holdCompletedOrdinals(
   state: CursorState,
   ordinals: readonly number[],
   outcomes: ReadonlyMap<number, OrdinalOutcome>,
+  observedAtMs: number,
 ): void {
   for (const ordinal of ordinals) {
     const outcome = outcomes.get(ordinal);
     if (outcome?.status !== 'reconciled' && outcome?.status !== 'already') continue;
     if (ordinal < state.watermark || state.ahead.has(ordinal)) continue;
-    state.ahead.set(ordinal, outcome.blockNumber);
+    state.ahead.set(ordinal, { blockNumber: outcome.blockNumber, observedAtMs });
   }
 }
 
@@ -399,6 +404,8 @@ export async function reconcileContextGraph(
   let headBlock: number | undefined;
   let headUnavailable = false;
   const blockStartedAt = performance.now();
+  const headObservedAtMs = deps.now?.() ?? blockStartedAt;
+  const age = { nowMs: headObservedAtMs, minimumMs: deps.confirmationAgeMs ?? 0 };
   try {
     headBlock = await deps.getHeadBlock();
   } catch (err) {
@@ -412,7 +419,7 @@ export async function reconcileContextGraph(
   // Re-absorb any depth-held ordinals as the head advances — a long-running
   // node makes progress on confirmation-depth-blocked ordinals even with no
   // new completions this pass. Skipped when the head is unobservable.
-  if (headBlock !== undefined) absorbConfirmed(state, headBlock, deps.confirmationDepth);
+  if (headBlock !== undefined) absorbConfirmed(state, headBlock, deps.confirmationDepth, age);
 
   let reconciled = 0;
   let processed = 0;
@@ -463,7 +470,7 @@ export async function reconcileContextGraph(
     // and the scan resumes past what it dispatched, so the ordinals that threw
     // or stayed pending are retried with the next cycle like any other gap.
     const keepRejectedPassProgress = (): void => {
-      holdCompletedOrdinals(state, ordinals, outcomes);
+      holdCompletedOrdinals(state, ordinals, outcomes, headObservedAtMs);
       if (highestDispatched === undefined) return;
       state.scanOrdinal = Math.max(
         state.watermark,
@@ -578,9 +585,10 @@ export async function reconcileContextGraph(
         // block as a self-consistent head.
         recordCompletion(
           state,
-          { ordinal, blockNumber: outcome.blockNumber },
+          { ordinal, blockNumber: outcome.blockNumber, observedAtMs: headObservedAtMs },
           headBlock ?? outcome.blockNumber,
           headBlock !== undefined ? deps.confirmationDepth : 0,
+          age,
         );
       }
     }

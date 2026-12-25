@@ -305,7 +305,7 @@ import {
   askVmReconcileAgainAfterOvertakenPass,
   VmReconcileOvertakenError,
 } from './internal/vm-reconcile-overtaken-pass.js';
-import { createCursorState, type CursorState } from './reconcile-cursor.js';
+import { CONFIRMATION_AGE_MS, createCursorState, type CursorState } from './reconcile-cursor.js';
 import { resolveVmRecoveryExperimentPolicy } from './vm-recovery-experiment-policy.js';
 import { VmRecoveryTimingObserver } from './vm-recovery-timing-observer.js';
 import {
@@ -5091,7 +5091,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           target,
         );
       },
-      confirmationDepth: DKGAgentBase.VM_RECONCILE_CONFIRMATION_DEPTH,
+      confirmationDepth: DKGAgentBase.VM_RECONCILE_CONFIRMATION_DEPTH, confirmationAgeMs: CONFIRMATION_AGE_MS,
       log: (msg) => this.log.info(createOperationContext('system'), msg),
       ...(execution?.observePassTimings ? { observePassTimings: execution.observePassTimings } : {}),
     };
