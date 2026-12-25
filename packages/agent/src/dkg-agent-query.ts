@@ -869,7 +869,7 @@ export class QueryMethods extends DKGAgentBase {
           // the independent authority refresh loop may accept its stable
           // catalog generation in the meantime.
           //
-          // Join intent alone does not say the graph is private: signing a
+          // Join intent alone does not say the graph is private: sending a
           // join request records it for public graphs too, and before any
           // metadata arrives. Only a graph whose own `_meta` declares it
           // private is governed by the join proof. Any other graph keeps the
