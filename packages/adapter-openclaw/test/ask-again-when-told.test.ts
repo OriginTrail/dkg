@@ -117,7 +117,10 @@ describe('a node that asks to try again shortly', () => {
     await expect(memory.searchNarrow('winter plans', { caller: 'hook' })).rejects.toThrow('All memory query layers failed');
     expect(fetcher).toHaveBeenCalledTimes(3);
     fetcher.mockClear();
-    await expect(memory.search('winter plans')).rejects.toThrow('All memory query layers failed');
+    // The reason of the first layer, and that the node asks to try again.
+    await expect(memory.search('winter plans')).rejects.toThrow(
+      /^All memory query layers failed.* agent-context-wm: .*the store is busy.*\(The node asks to try again after 0 s\.\)$/,
+    );
     expect(fetcher).toHaveBeenCalledTimes(9);
   });
 
