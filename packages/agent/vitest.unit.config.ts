@@ -113,6 +113,7 @@ export default defineConfig({
       "test/context-graph-meta-projection-priority.test.ts",
       "test/manifest-bound-snapshot-walk.test.ts",
       "test/private-swm-recovery-budget.test.ts",
+      "test/rfc64-refused-replay-peers.test.ts",
       "test/swm-expiry.test.ts",
       "test/expired-share-name.test.ts",
       "test/own-asset-records.test.ts",

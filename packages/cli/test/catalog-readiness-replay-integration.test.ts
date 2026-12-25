@@ -26,6 +26,7 @@ async function fixture() {
     },
   };
   const subscription = { subscribed: true, synced: false, sharedMemorySynced: false };
+  f.agent.getSubscribedContextGraphs = () => new Map([[CG, subscription]]);
   f.agent.markContextGraphSubscriptionState = (_id: string, patch: object) => Object.assign(subscription, patch);
   const verified = vi.spyOn(f.agent, 'withVerifiedPrivateCatalogSubscriptionReadinessV1');
   const syncEvents = vi.fn(() => {

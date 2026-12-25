@@ -1,6 +1,7 @@
 import type { Rfc64CatalogSelectionV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 export type { Rfc64CatalogSelectionV1, Rfc64CatalogConnectionReplayStatusV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 import { selectCatalogReplayGraphsV1, resolveCatalogReplayRolesV1, type CatalogReplayRolesV1 } from './rfc64/catalog-replay-selection-v1.js';
+import { connectedMemberRefusedReplayV1, noteReplayAnswerV1 } from './rfc64/refused-replay-peers-v1.js';
 import { createCatalogReplayTransportV1, type CatalogReplayTransportV1 } from './rfc64/catalog-replay-transport-v1.js';
 import { Rfc64CatalogReplayRunReporterV1 } from './rfc64/catalog-replay-run-reporter-v1.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -914,11 +915,13 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             contextGraphId: contextGraphId as ContextGraphIdV1,
             ...(signal === undefined ? {} : { signal }),
           });
+          noteReplayAnswerV1(this, contextGraphId, remotePeerId);
           return Object.freeze({
             status: 'completed' as const,
             targets: completion.heads,
           });
         } catch (error) {
+          noteReplayAnswerV1(this, contextGraphId, remotePeerId, error);
           if (
             error instanceof Rfc64PublicCatalogTransportErrorV1
             && error.code === 'catalog-transport-policy-denied'
@@ -3430,7 +3433,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           // while the subsequent native fetch is still denied. The replay
           // runtime's settled parity, not an answered request alone, is the
           // evidence that the promised catalog rows were applied, so that
-          // replica keeps this bounded demand alive until the parity is clean.
+          // replica keeps this bounded demand alive until the parity is clean
+          // and no connected member refuses it: that member's list may be missing.
           if (!awaitsProviderAuthorization && !options.retryIncompletePrivate) return;
           const progress = this.rfc64CatalogReplayRecoveryRuntimeV1().status(
             contextGraphId,
@@ -3446,9 +3450,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           // pass; the longer join-derived budget remains join-only.
           if (!awaitsProviderAuthorization) {
             if (!options.retryIncompletePrivate || !incomplete) return;
-          } else if (replay.requested > 0 && !incomplete) {
-            return;
-          }
+          } else if (replay.requested > 0 && !incomplete
+            && !connectedMemberRefusedReplayV1(this, contextGraphId, () => this.node.libp2p.getPeers())) return;
         } catch (error) {
           if (signal.aborted) throw signal.reason ?? error;
           const retryDelayMs = retryDelays[attempt];
