@@ -157,8 +157,8 @@
   "networkExtras": [
     { "id": "ka-lifecycle-cli", "inARow": true, "minutes": 2,
       "about": "The Knowledge Asset commands of the CLI, with the publish queue" },
-    { "id": "core-peers-features", "inARow": true, "minutes": 4,
-      "about": "A Core that was down fetches what it missed from the chain and proves it" },
+    { "id": "core-peers-features", "inARow": true, "minutes": 12,
+      "about": "A Core that was down fetches what it missed from the chain and proves it, and a Core that was stopped for a moment gets the shares it missed and the next ones" },
     { "id": "greenfield-10min", "required": true, "network": { "DEVNET_ENABLE_PUBLISHER": "0", "DEVNET_RPC_BUDGET": "local" }, "minutes": 2,
       "about": "Publish, update by the owner, stake and prove on a new network" },
     { "id": "node-store-persistence", "required": true, "network": { "DEVNET_ENABLE_PUBLISHER": "0", "DEVNET_RPC_BUDGET": "local" }, "minutes": 1,
