@@ -383,6 +383,7 @@ export default defineConfig({
       "test/sync-byte-budget-pages.test.ts",
       "test/sync-exact-serving-recovery.test.ts",
       "test/sync-exact-plan-session.test.ts",
+      "test/sync-exact-restart-after-write.test.ts",
       "test/sync-plan-generation.test.ts",
       "test/sync-append-in-place.test.ts",
       "test/sync-memory-metrics.test.ts",
