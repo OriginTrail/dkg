@@ -14,7 +14,9 @@
 #      finds its own.
 #   3. An Edge subscribes to a public graph that the first Core has just
 #      registered. For that it has to know the owner's node, so within the same
-#      limit it must have the owner's profile, and its log must show the fetch.
+#      limit it must have the owner's profile, and its log must show a complete
+#      fetch for that graph. The Edge is restarted before: after a fetch that
+#      failed, also one of an earlier test, a node asks nobody for ten minutes.
 #      On a network in use an Edge may have the profile already. Then nothing is
 #      fetched, and the probe says NOT RUN for that Edge.
 #
@@ -34,6 +36,7 @@ source "$REPO_ROOT/scripts/devnet-observation-helpers.sh"
 source "$REPO_ROOT/scripts/devnet-lib.sh"
 NUM_NODES="${NUM_NODES:-6}"
 WAIT_SEC="${PHONEBOOK_WAIT_SEC:-180}"
+DEVNET_SH="${DEVNET_SH:-$REPO_ROOT/scripts/devnet.sh}"
 AUTH_TOKEN=$(grep -v '^#' "$DEVNET_DIR/node1/auth.token" 2>/dev/null | head -1 || echo "")
 AUTH_HEADER="Authorization: Bearer $AUTH_TOKEN"
 
@@ -59,6 +62,12 @@ has_profile() {
 }
 # fetches <node>: the lines of its log about a finished phonebook fetch.
 fetches() { cat "$DEVNET_DIR/node$1"/daemon.log.[0-9] "$DEVNET_DIR/node$1/daemon.log" 2>/dev/null | grep 'On-demand agents phonebook fetch: '; }
+# knows_owner <node>: has_profile of the owner, once the node can say. Its status.
+knows_owner() {
+  local state deadline=$(( $(date +%s) + WAIT_SEC ))
+  while has_profile "$1" "$OWNER"; state=$?; [ "$state" -eq 3 ] && [ "$(date +%s)" -lt "$deadline" ]; do sleep 2; done
+  return "$state"
+}
 
 echo "=== Probe: agents graph as a phonebook ==="
 
@@ -126,14 +135,23 @@ echo ""
 echo "--- 3. an Edge fetches the phonebook when it needs it ---"
 OWNER="${CORES[0]:-}"
 lacking=()
+started=()
 for n in ${EDGES[@]+"${EDGES[@]}"}; do
   if [ -z "$OWNER" ]; then break; fi
-  deadline=$(( $(date +%s) + WAIT_SEC ))
-  while has_profile "$n" "$OWNER"; state=$?; [ "$state" -eq 3 ] && [ "$(date +%s)" -lt "$deadline" ]; do sleep 2; done
+  knows_owner "$n"; state=$?
+  if [ "$state" -eq 1 ]; then
+    # What a node remembers of a failed fetch ends with its process.
+    if ! "$DEVNET_SH" restart-node "$n" >/dev/null 2>&1 || ! rejoin_node "$n"; then
+      fail "node $n did not come back from its restart"
+      continue
+    fi
+    started[n]=$(fetches "$n" | wc -l)
+    knows_owner "$n"; state=$?
+  fi
   if [ "$state" -eq 3 ]; then
     fail "node $n could not say within ${WAIT_SEC}s whether it has the profile of node $OWNER"
   elif [ "$state" -eq 0 ]; then
-    echo "  NOT RUN: node $n already has the profile of node $OWNER from before, so it has nothing to fetch"
+    echo "  NOT RUN: node $n already has the profile of node $OWNER, so it has nothing to fetch for it"
   else
     lacking+=("$n")
   fi
@@ -164,7 +182,10 @@ for n in ${lacking[@]+"${lacking[@]}"}; do
       asked=$(date +%s)
     fi
     if has_profile "$n" "$OWNER"; then found=yes; else found=no; fi
-    [ "$(fetches "$n" | wc -l)" -le "$before" ] || fetched=$(fetches "$n" | tail -1 | sed 's/.* peers=/peers=/')
+    # A fetch names the first graph it is for and how many more there are; the
+    # subscription is what asks for one of several.
+    fetched=$(fetches "$n" | tail -n "+$((before + 1))" \
+      | grep -E "( graph=[^ ]*/${graph##*/} | trigger=subscribe graph=[^ ]+ \(\+[0-9]+\) ).* outcome=complete( |\$)" | tail -1 | sed 's/.* peers=/peers=/')
     if [ "$found" = yes ] && [ -n "$fetched" ]; then break; fi
     [ "$(date +%s)" -lt "$deadline" ] || break
     sleep 2
@@ -172,7 +193,9 @@ for n in ${lacking[@]+"${lacking[@]}"}; do
   if [ "$found" = yes ] && [ -n "$fetched" ]; then
     ok "node $n did not have the profile of node $OWNER, fetched the phonebook for a graph of that node, and has it now ($fetched)"
   else
-    fail "node $n subscribed to a graph of node $OWNER; after ${WAIT_SEC}s: profile of node $OWNER there: $found, fetch in its log: ${fetched:-none}, last answer to the subscribe: $(printf '%s' "$answer" | tr '\n' ' ' | cut -c1-300)"
+    other=$(fetches "$n" | tail -n "+$((started[n] + 1))" | tail -1 | sed 's/.*phonebook fetch: //')
+    [ -z "$other" ] || other=", last other fetch since its restart: $other (it asks nobody again before nextFetchInMs is over)"
+    fail "node $n subscribed to a graph of node $OWNER; after ${WAIT_SEC}s: profile of node $OWNER there: $found, complete fetch for the graph in its log: ${fetched:-none}$other, last answer to the subscribe: $(printf '%s' "$answer" | tr '\n' ' ' | cut -c1-300)"
   fi
 done
 
