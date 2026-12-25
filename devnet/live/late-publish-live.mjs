@@ -239,7 +239,11 @@ const NAME = 'http://schema.org/name', route = (name, verb) => `/api/knowledge-a
 let cg;
 /** Creates or writes the asset anew with one value, finalizes and shares it. */
 async function stage(n, asset, value) {
-  let r = await steady(n, 'POST', '/api/knowledge-assets', { contextGraphId: cg, name: asset.name, quads: [{ subject: asset.subject, predicate: NAME, object: `"${value}"` }], alsoShareSwm: true }, 90_000);
+  const create = () => steady(n, 'POST', '/api/knowledge-assets', { contextGraphId: cg, name: asset.name, quads: [{ subject: asset.subject, predicate: NAME, object: `"${value}"` }], alsoShareSwm: true }, 90_000);
+  // A node knows the on-chain id of a graph it subscribed to before it holds the graph's own description, and takes no write until then.
+  const began = Date.now(); let r = await create(), early = 0;
+  while (r.status === 400 && r.json.code === 'CONTEXT_GRAPH_NOT_FOUND' && Date.now() - began < 120_000) { early++; await sleep(2_000); r = await create(); }
+  if (early) say(`node${n}: writes refused with CONTEXT_GRAPH_NOT_FOUND for ${((Date.now() - began) / 1000).toFixed(0)} s after it subscribed (${early} times)`);
   const { merkleRoot, kaUal } = r.json;
   for (let i = 0; i < 15 && (r.status === 207 || (r.status === 503 && r.json.retryable)); i++) { await sleep(2_000); r = await call(n, 'POST', route(asset.name, 'swm/share'), { contextGraphId: cg }, 90_000); }
   if (!good(r) || !merkleRoot) throw failed(`share ${asset.name}`, r);

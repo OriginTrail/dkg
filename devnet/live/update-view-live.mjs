@@ -77,7 +77,11 @@ const statements = (subject, name) => [{ subject, predicate: NAME, object: `"${n
 const route = (asset, verb) => `/api/knowledge-assets/${encodeURIComponent(asset)}/${verb}`;
 
 async function shareAndPublish(n, asset, subject, name) {
-  let r = await call(n, 'POST', '/api/knowledge-assets', { contextGraphId: cg, name: asset, quads: statements(subject, name), alsoShareSwm: true }, 90_000);
+  const create = () => call(n, 'POST', '/api/knowledge-assets', { contextGraphId: cg, name: asset, quads: statements(subject, name), alsoShareSwm: true }, 90_000);
+  // A node knows the on-chain id of a graph it subscribed to before it holds the graph's own description, and takes no write until then.
+  const began = Date.now(); let r = await create(), early = 0;
+  while (r.status === 400 && r.json.code === 'CONTEXT_GRAPH_NOT_FOUND' && Date.now() - began < 120_000) { early++; await sleep(2000); r = await create(); }
+  if (early) say(`node${n}: writes refused with CONTEXT_GRAPH_NOT_FOUND for ${((Date.now() - began) / 1000).toFixed(0)} s after it subscribed (${early} times)`);
   for (let i = 0; i < 20 && (r.status === 207 || (r.status === 503 && r.json.retryable)); i++) { await sleep(2000); r = await call(n, 'POST', route(asset, 'swm/share'), { contextGraphId: cg }, 90_000); }
   if (r.status < 200 || r.status >= 300 || r.status === 207) throw failed(`node${n} create/share ${asset}`, r);
   const pub = await steady(n, route(asset, 'vm/publish'), { contextGraphId: cg }, 150_000);

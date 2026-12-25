@@ -177,7 +177,11 @@ async function publishAll() {
   say(`graph ${cg}, on chain as ${onChainId}; every node subscribes`);
   for (const a of assets) { // one after the other, so that the order on the chain is the order here
     const route = (verb) => `/api/knowledge-assets/${encodeURIComponent(a.name)}/${verb}`;
-    let r = await call(PUBLISHER, 'POST', '/api/knowledge-assets', { contextGraphId: cg, name: a.name, quads: a.quads, alsoShareSwm: true }, 90_000);
+    const create = () => call(PUBLISHER, 'POST', '/api/knowledge-assets', { contextGraphId: cg, name: a.name, quads: a.quads, alsoShareSwm: true }, 90_000);
+    // A node knows the on-chain id of a graph it subscribed to before it holds the graph's own description, and takes no write until then.
+    const began = Date.now(); let r = await create(), early = 0;
+    while (r.status === 400 && r.json.code === 'CONTEXT_GRAPH_NOT_FOUND' && Date.now() - began < 120_000) { early++; await pause(2000); r = await create(); }
+    if (early) say(`node${PUBLISHER}: writes refused with CONTEXT_GRAPH_NOT_FOUND for ${((Date.now() - began) / 1000).toFixed(0)} s after it subscribed (${early} times)`);
     for (let i = 0; i < 20 && (r.status === 207 || (r.status === 503 && r.json.retryable)); i++) { await pause(2000); r = await call(PUBLISHER, 'POST', route('swm/share'), { contextGraphId: cg }, 90_000); }
     if (r.status < 200 || r.status >= 300 || r.status === 207) throw failed(`node${PUBLISHER} create/share ${a.name}`, r);
     const pub = await steady(PUBLISHER, route('vm/publish'), { contextGraphId: cg }, 150_000); if (pub.status !== 200 || !pub.json.kaId || !pub.json.ual) throw failed(`node${PUBLISHER} publish ${a.name} (not confirmed)`, pub);

@@ -24,7 +24,7 @@ start_devnet() {
   [ "${PIPESTATUS[0]}" = 0 ] || { note "the devnet did not start"; tail -25 "$OUT/devnet-start.log"; BAD="$BAD start"; finish; exit 1; }
   note "devnet up: $(grep -oE 'node[0-9]+.{0,40}(oxigraph-server|blazegraph|sparql-http)' "$OUT/devnet-start.log" | sort -u | head -6 | tr '\n' ';')"
 }
-SHOW='RESULT|WRONG|FAIL|XPASS|✗|×|Tests |=== SUMMARY|\[#[0-9]+\]|DIFFERENT|NO ANSWER|AssertionError|Error:'
+SHOW='RESULT|WRONG|REFUSED|missed|FAIL|XPASS|✗|×|Tests |=== SUMMARY|\[#[0-9]+\]|DIFFERENT|NO ANSWER|AssertionError|Error:'
 run() {
   local name=$1 s=$2 b rc; shift 2; b=$(date +%s); echo "::group::$name"
   timeout --kill-after=120 "$s" "$@" 2>&1 | mask | sed -E 's/\x1b\[[0-9;]*m//g' > "$OUT/$name.log"; rc=${PIPESTATUS[0]}; tail -60 "$OUT/$name.log" | cut -c1-600; echo "::endgroup::"
@@ -53,6 +53,10 @@ trap 'BAD="$BAD stopped"; finish; exit 143' TERM INT
 note "$PHASE on $(git log -1 --format=%h), $(nproc) processors"
 case $PHASE in
   union) start_devnet; live union-live 1200 --expect fixed; live update-view-live 1200 --expect fixed;;
+  # The same questions on the release before, where some of them miss assets or show an old value: passes when they still do.
+  view) start_devnet; live update-view-live 1200 --expect fixed;;
+  before) start_devnet; live union-live 1200 --expect old; live update-view-live 1200 --expect old;;
+  early) start_devnet; live early-share-live 3600;;
   assets) start_devnet; run ka-lifecycle-cli 2400 pnpm test:devnet:ka-lifecycle-cli; run pr1385-subgraph-rs 1800 pnpm test:devnet:pr1385-subgraph-rs;;
   funds) start_devnet; live funds-live 2400 --tree "$ROOT" --expect fixed; run issue-1573-fundability 900 ./scripts/devnet-test-issue-1573-publish-fundability.sh;;
   late) start_devnet; live late-publish-live 2700 --tree "$ROOT" --expect fixed; run issue-1562-receipt-timeout 900 ./scripts/devnet-test-issue-1562-receipt-timeout.sh;;
