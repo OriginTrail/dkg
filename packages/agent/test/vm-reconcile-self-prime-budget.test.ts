@@ -24,6 +24,7 @@ interface Internals {
   handleKARegisteredNudge(id: string, ka: bigint, context: ReturnType<typeof createOperationContext>): Promise<string | null>;
   openVmReconcileRotationState(): void;
   closeVmReconcileRotationState(): void;
+  log: { warn(ctx: unknown, message: string): void };
   resolveContextGraphOnChainIdBinding(id: string): Promise<{ onChainId: string; provenance: 'ontology' } | null>;
 }
 const agents: DKGAgent[] = [];
@@ -233,6 +234,20 @@ it('queues no pass after a subscription while the VM reconciler is off', async (
 
   enabled.mockReturnValue(true);
   expect(agent.requestVmReconcilePassAfterSubscribe('registered')).toBe(true);
+});
+
+it('leaves the graph to the sweep and says so when its pass cannot be prepared after a subscription', async () => {
+  const { agent, internals, triggerLive } = await fixture(0);
+  internals.subscribedContextGraphs.set('registered', { subscribed: true, onChainId: '7' });
+  const warn = vi.spyOn(internals.log, 'warn');
+  vi.spyOn(agent, 'vmReconcileEnabled').mockImplementationOnce(() => { throw new Error('no settings'); });
+  expect(agent.requestVmReconcilePassAfterSubscribe('registered')).toBe(false);
+  expect(triggerLive).not.toHaveBeenCalled();
+  expect(warn.mock.calls.map(([, message]) => message))
+    .toEqual(['VM reconcile for "registered" waits for the periodic sweep: no settings']);
+
+  expect(agent.requestVmReconcilePassAfterSubscribe('registered')).toBe(true);
+  expect(warn).toHaveBeenCalledTimes(1);
 });
 
 it('keeps many subscriptions in a row within the queue and leaves the rest to the sweep', async () => {

@@ -80,8 +80,9 @@ export function offerAssetsIn(agent: DKGAgent, contextGraphId: string, admitted:
  * the node starts itself, with the subscribe route's admission: always on,
  * under the on-chain id the admission read, then its catalog responsibility
  * refreshed, as a catch-up refreshes it, so the node shares into it at once.
- * A new subscription then asks once for the assets already published there; one
- * the node held before, as after a restart, leaves them to the periodic sweep.
+ * A new subscription then asks once for the assets already published there, and
+ * so does a saved one that was not active; one that was, as usual after a
+ * restart, leaves them to the periodic sweep.
  * A graph that is not registered on chain is admitted on its owner's signed
  * policy, from a connected peer. An admission that cannot be read yet, as at
  * boot before a peer connects, is asked again after the readiness repeat's
