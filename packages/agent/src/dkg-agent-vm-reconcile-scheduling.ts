@@ -4,6 +4,7 @@
 
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
+import { settleUnconfirmedPublishes } from './late-publish-record.js';
 import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
 import { SYSTEM_CONTEXT_GRAPHS, createOperationContext } from '@origintrail-official/dkg-core';
 
@@ -103,6 +104,8 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
     const sweep = this.prepareVmReconcileSweep();
     if (!sweep) return;
     sweep.scheduling.scheduleSweep(sweep.bound, sweep.unbound, sweep.isLifecycleCurrent);
+    // #2976 — a publish of this node whose transaction outlived its wait.
+    void this.workLifetime.track(settleUnconfirmedPublishes(this, sweep.lifecycleSignal));
   }
 
   /** Complete one finite selected rotation and its bounded discovery allowance. */
