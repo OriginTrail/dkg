@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { assertionLifecycleUri, contextGraphSharedMemoryMetaUri } from '@origintrail-official/dkg-core';
 import { TripleStoreAsyncLiftPublisher, whileVmPublishRuns, type DKGPublisher } from '../src/index.js';
 import { assertionLifecycleWriteLockKey } from '../src/store-write-locks.js';
-import { kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
+import { KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
 import { AGENT, CG, DKG, ENTITY_3, NAME, SCHEMA, makePublisher, q, registerSubGraph, seedShared } from './_helpers/assertion-pull.js';
 import { META, allRows, publishedAsset, setValues } from './_helpers/published-asset.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
@@ -42,6 +42,9 @@ async function newerThanPublished(): Promise<Asset> {
 
 const release = ({ publisher, subGraphName }: Asset, conditions?: Parameters<DKGPublisher['releaseExpiredShare']>[5], sharedBefore = Date.now() + HOUR) =>
   publisher.releaseExpiredShare(CG, NAME, AGENT, new Date(sharedBefore), subGraphName, conditions);
+const publishOf = ({ shared: { kaUal, assertionVersion } }: Asset) => ({
+  ...kaVmPublishRequest({ contextGraphId: CG, name: NAME, kaUal, reservedUal: kaUal, assertionVersion }), agentAddress: AGENT,
+});
 const recordOf = async ({ store, lifecycle }: Asset) => (await allRows(store))
   .filter(row => row.graph === META && row.subject === lifecycle).map(row => `${row.predicate.replace(DKG, '')} ${row.object}`);
 
@@ -107,9 +110,7 @@ describe('releasing the name of an expired share', () => {
     ['another version is confirmed than the record names', ({ store, shared }) => store.insert([
       q(shared.kaUal, `${DKG}status`, '"confirmed"', META), q(shared.kaUal, `${DKG}merkleRoot`, `"${'ab'.repeat(32)}"`, META)])],
     ['a share job owns the asset', async ({ publisher }) => { Object.assign(publisher, { promoteOwnershipReader: async () => ({ jobId: 'share-1' }) }); }],
-    ['a publish of it is queued', ({ store, shared }) => new TripleStoreAsyncLiftPublisher(store).enqueueKnowledgeAssetVmPublish({
-      ...kaVmPublishRequest({ contextGraphId: CG, name: NAME, kaUal: shared.kaUal, reservedUal: shared.kaUal, assertionVersion: shared.assertionVersion }),
-      agentAddress: AGENT })],
+    ['a publish of it is queued', asset => new TripleStoreAsyncLiftPublisher(asset.store).enqueueKnowledgeAssetVmPublish(publishOf(asset))],
   ];
   it.each(cases)('stays taken when %s', async (_, arrange) => {
     const asset = await sharedOnce();
@@ -118,6 +119,23 @@ describe('releasing the name of an expired share', () => {
     const before = await allRows(asset.store);
     expect(await release(asset)).toBe(false);
     expect(await allRows(asset.store)).toEqual(before);
+  });
+
+  it.each([
+    ['waits for funds and its next attempt', 'insufficient funds for gas', {}, 'insufficient_funds', false],
+    ['waits for funds, on a node that does not retry by itself', 'insufficient funds for gas', { autoRetryEnabled: false }, 'insufficient_funds', true],
+    ['has used up its attempts', 'insufficient funds for gas', { maxRetries: 0 }, 'insufficient_funds', true],
+    ['has failed for good', 'execution reverted', {}, 'tx_reverted', true],
+  ])('with a failed publish job that %s', async (_, message, config, code, freed) => {
+    const asset = await sharedOnce();
+    await expire(asset);
+    const queue = new TripleStoreAsyncLiftPublisher(asset.store, config);
+    const id = await queue.enqueueKnowledgeAssetVmPublish(publishOf(asset));
+    await queue.claimNext('wallet-1');
+    await queue.update(id, 'validated', { validation: KA_VM_VALIDATION });
+    const failed = await queue.recordPublishFailure(id, { error: new Error(message), failedFromState: 'broadcast', errorPayloadRef: 'urn:error' });
+    expect(failed).toMatchObject({ status: 'failed', failure: { code } });
+    expect(await release(asset)).toBe(freed);
   });
 
   it('stays taken when the share is younger than the limit, or never happened', async () => {

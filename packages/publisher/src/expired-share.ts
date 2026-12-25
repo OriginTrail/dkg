@@ -6,7 +6,9 @@ import {
 import { tryReplaceSubjectAtomically, type Quad, type QueryResult, type TripleStore } from '@origintrail-official/dkg-storage';
 import { readAssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { DEFAULT_CONTROL_GRAPH_URI, knowledgeAssetVmPublishLifecycleKey } from './async-lift-control-plane.js';
-import { isHeldForChainProof } from './async-lift-retry-disposition.js';
+import { describeRetryProjection } from './async-lift-retry-disposition.js';
+import { isFailedJob } from './async-lift-publisher-utils.js';
+import type { PersistedLiftJob } from './lift-job.js';
 import { LiftJobStoreSelectors } from './lift-job-store-selectors.js';
 import { VM_CURRENT_ASSERTION_PRED, assertionLayerQuad, assertionStateQuad } from './metadata.js';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
@@ -208,7 +210,19 @@ async function readPublishedVersion(
     ? { version: confirmed['version'] } : 'unclear';
 }
 
-/** A publish job that is under way, or whose transaction is unaccounted for. */
+/**
+ * Whether the node still works on this job. A failed one counts while the queue
+ * will take it up again by itself, for example after a shortage of funds, or
+ * has yet to learn what became of its transaction.
+ */
+function isUnfinished(job: PersistedLiftJob): boolean {
+  if (!isFailedJob(job)) return job.status !== 'finalized';
+  // Whether this node retries jobs at all is not known here: a retry that is due counts.
+  const { waitingReason } = describeRetryProjection(job, { autoRetryEnabled: true });
+  return waitingReason === 'backoff' || waitingReason === 'recovery' || waitingReason === 'pending_chain_proof';
+}
+
+/** A publish job that is under way, waits for its next attempt, or whose transaction is unaccounted for. */
 async function publishUnfinished(store: TripleStore, input: ExpiredShareInput): Promise<boolean> {
   const { contextGraphId, name, subGraphName, agentAddress } = input;
   const jobs = new LiftJobStoreSelectors(store, DEFAULT_CONTROL_GRAPH_URI, job => job);
@@ -216,5 +230,5 @@ async function publishUnfinished(store: TripleStore, input: ExpiredShareInput): 
   const keys = [agentAddress, undefined].map(author =>
     knowledgeAssetVmPublishLifecycleKey({ contextGraphId, name, subGraphName, agentAddress: author }));
   const found = await Promise.all(keys.map(key => jobs.vmPublishCandidates(key, { source: 'publisher.expiredShare.publishJobs' })));
-  return found.flat().some(job => job.status === 'failed' ? isHeldForChainProof(job) : job.status !== 'finalized');
+  return found.flat().some(isUnfinished);
 }
