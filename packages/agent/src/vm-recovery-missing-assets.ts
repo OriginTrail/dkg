@@ -68,6 +68,8 @@ interface MissingAssetPeer {
   /** When it last had an older missing asset, and the questions left for that reason. */
   foundAt: number;
   questions: number;
+  /** When the delivery began that these questions belong to. */
+  deliversFrom: number;
 }
 
 interface MissingAssetGraph {
@@ -98,11 +100,13 @@ interface MissingAssetGraph {
  * for an asset that it was never asked for, then for the one asked for the longest
  * time ago. So an author who is back for a short time is asked for the author's own.
  *
- * A peer that has one of these assets may have more: twenty questions to it are due
- * at once, for assets that it was last asked for before that. They use no turns. A
- * pass asks eight of them at most, so a fresh asset has its place in it, and the
- * next pass follows at once. While the peer gives no answer, it gets one of them after
- * half a minute, and then after pauses that double; the others have their turns.
+ * A peer that has one of these assets may have more: that begins a delivery. Twenty
+ * questions to it are due at once, and twenty more with each further find. They use no
+ * turns, and an asset that it says it does not have is not asked for again in the same
+ * delivery. A pass asks up to eight of them and has one turn beside them, so the other
+ * peers don't wait and a fresh asset has its place; the next pass follows at once.
+ * While the peer gives no answer, it gets one of these questions after half a minute,
+ * and then after pauses that double.
  *
  * A peer that was busy, could not be reached or broke off is asked again every
  * quarter of an hour, and when a pass sees it connected again. While it gives no
@@ -134,7 +138,7 @@ export class VmRecoveryMissingAssets {
     const pause = peer.questions > 0 ? VM_MISSING_ASSET_FOUND_PAUSE_MS * 2 ** (peer.unanswered - 1) : Infinity;
     if (this.isOlder(asset)) {
       peer.turnAt = now;
-      if (peer.questions > 0 && askedAt(asset, peerId) < peer.foundAt) peer.questions -= 1;
+      if (peer.questions > 0 && isOpen(asset, peerId, peer)) peer.questions -= 1;
       else {
         graph.turns -= 1;
         graph.authorNext = !this.options.agentsOnPeer?.(peerId).has(asset.author);
@@ -166,6 +170,7 @@ export class VmRecoveryMissingAssets {
     noteAnswer(peer);
     if (askedInTurns) {
       peer.foundAt = this.options.now();
+      if (peer.questions === 0) peer.deliversFrom = peer.foundAt;
       peer.questions += VM_MISSING_ASSET_FOUND_QUESTIONS;
     }
     this.forget(target);
@@ -197,15 +202,16 @@ export class VmRecoveryMissingAssets {
       .sort(([, left], [, right]) => Math.max(askedAt(left, peerId), 0) - Math.max(askedAt(right, peerId), 0) || left.ordinal - right.ordinal);
 
     let room = VM_MISSING_ASSET_FOUND_QUESTIONS_PER_PASS;
-    for (const { peerId, askAgainAt, foundAt, questions } of peers) {
+    for (const { peerId, askAgainAt, foundAt, deliversFrom, questions } of peers) {
       // While it gives no answer, it gets one of them after each pause, and the others have their turns.
       if (room === 0 || questions === 0 || now < askAgainAt) continue;
-      const next = due(peerId, (asset) => askedAt(asset, peerId) < foundAt).slice(0, askAgainAt > 0 ? 1 : Math.min(questions, room));
+      const next = due(peerId, (asset) => isOpen(asset, peerId, { foundAt, deliversFrom })).slice(0, askAgainAt > 0 ? 1 : Math.min(questions, room));
       if (next.length === 0) peerOf(graph, peerId).questions = 0;
       for (const [key] of next) add(key, peerId);
       room -= next.length;
     }
-    if (graph.plan.size > 0) return;
+    // Beside a delivery there is place for one turn.
+    const mostTurns = graph.plan.size > 0 ? 1 : MAX_TURNS_PER_PASS;
 
     const queues: Array<{ peerId: string; keys: string[] }> = [];
     for (const { peerId, askAgainAt } of peers) {
@@ -221,7 +227,7 @@ export class VmRecoveryMissingAssets {
         .map(([key, asset]) => ({ key, peerId, once: askAgainAt > 0, at: Math.max(askedAt(asset, peerId), 0), ordinal: asset.ordinal }));
     }).sort((left, right) => left.at - right.at || left.ordinal - right.ordinal);
     let authorNext = graph.authorNext;
-    for (let turns = Math.min(MAX_TURNS_PER_PASS, Math.floor(graph.turns + 1e-6)); turns > 0 && queues.length > 0; turns -= 1) {
+    for (let turns = Math.min(mostTurns, Math.floor(graph.turns + 1e-6)); turns > 0 && queues.length > 0; turns -= 1) {
       const own = authorNext ? authors[0] : undefined;
       const at = own ? queues.findIndex(({ peerId }) => peerId === own.peerId) : 0;
       const queue = at < 0 ? undefined : queues.splice(at, 1)[0]!;
@@ -321,8 +327,14 @@ function askAgainFrom(asset: MissingAsset, peerId: string): number {
   return at + Math.min(VM_MISSING_ASSET_MAX_PAUSE_MS, Math.max(VM_MISSING_ASSET_FRESH_MS, at - asset.since!) / 2);
 }
 
+/** Whether a delivering peer is still to be asked for the asset: not asked since the delivery began, or left without an answer before the last find. */
+function isOpen(asset: MissingAsset, peerId: string, { foundAt, deliversFrom }: Pick<MissingAssetPeer, 'foundAt' | 'deliversFrom'>): boolean {
+  const at = askedAt(asset, peerId);
+  return at < deliversFrom || (asset.undecided.has(peerId) && at < foundAt);
+}
+
 function peerOf(graph: MissingAssetGraph, peerId: string): MissingAssetPeer {
-  const peer = graph.peers.get(peerId) ?? { turnAt: 0, askAgainAt: 0, unanswered: 0, foundAt: 0, questions: 0 };
+  const peer = graph.peers.get(peerId) ?? { turnAt: 0, askAgainAt: 0, unanswered: 0, foundAt: 0, questions: 0, deliversFrom: 0 };
   rememberBounded(graph.peers, peerId, peer, MAX_PEERS);
   return peer;
 }
