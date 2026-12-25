@@ -14,6 +14,7 @@
  */
 import { buildProjectOntologyTriples } from '@origintrail-official/dkg-core/project-ontology';
 import { authHeaders } from '../api.js';
+import { HttpError } from '../http.js';
 
 // Local POST helper. The api.ts module's `post` is private; re-using
 // `authHeaders` lets us send authenticated JSON to the daemon without
@@ -27,7 +28,7 @@ async function post<T = unknown>(path: string, body: unknown): Promise<T> {
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
     const { error, code } = errBody as { error?: string; code?: string };
-    throw Object.assign(new Error(error ?? `HTTP ${res.status}`), { code });
+    throw Object.assign(new HttpError(res.status, error ?? `HTTP ${res.status}`, errBody), { code });
   }
   return res.json() as Promise<T>;
 }
@@ -97,6 +98,9 @@ function getStarter(slug: string): { ttl: string; guide: string } | null {
   return STARTERS[slug] ?? null;
 }
 
+/** How a reopen answers when there is no shared version: no seal (discarded, never shared), or no shared contents. */
+const NO_SHARED_VERSION = new Set(['UNSEALED_PULL_FROM_BLOCKED', 'PULL_FROM_EMPTY_SOURCE']);
+
 /**
  * Install a starter ontology into the given context graph. Idempotent —
  * re-running with the same starter replaces the assertion.
@@ -146,7 +150,10 @@ export async function installOntology(
         contextGraphId,
         subGraphName: 'meta',
         layer: 'swm',
-      }).then(() => true, () => false);
+      }).then(() => true, (error) => {
+        if (NO_SHARED_VERSION.has(error?.code)) return false;
+        throw error;
+      });
       // Without a shared version it was discarded before, and the write starts a new draft.
       // The write itself refuses anything else that can't be replaced.
       if (reopened) await discard();

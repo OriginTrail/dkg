@@ -6623,7 +6623,7 @@ export class DKGPublisher implements Publisher {
   }
 
   /**
-   * Throws `SubGraphNotFoundError` if `subGraphName` is provided, not registered
+   * Throws a `subGraphRefusal` if `subGraphName` is provided, not registered
    * in the CG's `_meta` graph, and not found by the configured resolver.
    * Mirrors the registration check in `publish()` for mutation paths that would
    * otherwise create new orphaned sub-graph state.
@@ -6736,9 +6736,41 @@ export class DKGPublisher implements Publisher {
     if (await this.hasActiveAssertionSeal(contextGraphId, name, agentAddress, subGraphName)) {
       throw Object.assign(new Error(
         `Knowledge Asset "${name}" is already finalized. Resume sharing or publishing the existing assertion; ` +
-        'to change its content, reopen it with wm/pull-from or discard an unpublished draft before recreating it.',
+        'to change its content, discard it if it was never shared, or reopen its shared or published version with wm/pull-from.',
       ), { code: 'KA_ASSERTION_ALREADY_FINALIZED' });
     }
+  }
+
+  /** What every write into a draft asks for: today's kind of asset, no share under way, an open draft, no seal. */
+  private async assertDraftWritable(contextGraphId: string, name: string, agentAddress: string, subGraphName?: string): Promise<void> {
+    await this.assertGraphScopedLifecycleWritable(contextGraphId, agentAddress, name, subGraphName);
+    await this.assertNoUnfinishedAssertionPromote(contextGraphId, name, agentAddress, subGraphName);
+    await this.assertWorkingMemoryLifecycleMutable(contextGraphId, name, agentAddress, subGraphName);
+    await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress, subGraphName);
+  }
+
+  /**
+   * For a caller that replaces a whole draft: refuse what a write refuses, before anything is stored. A new name and a
+   * discarded asset pass, because the create that follows starts their draft. Until the caller calls the returned
+   * function, other changes of the asset wait, so call no other operation of this asset before that.
+   */
+  async holdReplaceableDraft(contextGraphId: string, name: string, agentAddress: string, subGraphName?: string): Promise<() => void> {
+    DKGPublisher.validateOptionalSubGraph(subGraphName);
+    const check = async () => {
+      const { bindings } = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName);
+      if (!await this.hasActiveAssertionSeal(contextGraphId, name, agentAddress, subGraphName)) {
+        if (bindings.length === 0) return;
+        await this.assertGraphScopedLifecycleWritable(contextGraphId, agentAddress, name, subGraphName);
+        if (bindings.some(row => row.p === 'http://dkg.io/ontology/state' && stripSparqlLiteral(row.o) === 'discarded')) return;
+      }
+      await this.assertDraftWritable(contextGraphId, name, agentAddress, subGraphName);
+    };
+    return new Promise((held, refused) => {
+      this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName, async () => {
+        await check();
+        await new Promise<void>(release => held(release));
+      }).catch(refused);
+    });
   }
 
   private async assertWorkingMemoryLifecycleMutable(
@@ -7703,25 +7735,7 @@ export class DKGPublisher implements Publisher {
     subGraphName?: string,
   ): Promise<void> {
     await this.ensureSubGraphRegistered(contextGraphId, subGraphName);
-    await this.assertGraphScopedLifecycleWritable(
-      contextGraphId,
-      agentAddress,
-      name,
-      subGraphName,
-    );
-    await this.assertNoUnfinishedAssertionPromote(
-      contextGraphId,
-      name,
-      agentAddress,
-      subGraphName,
-    );
-    await this.assertWorkingMemoryLifecycleMutable(
-      contextGraphId,
-      name,
-      agentAddress,
-      subGraphName,
-    );
-    await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress, subGraphName);
+    await this.assertDraftWritable(contextGraphId, name, agentAddress, subGraphName);
     const graphUri = await this.wmGraphUri(contextGraphId, agentAddress, name, subGraphName);
     const scopedGraphs = new Set<string>([graphUri]);
     const quads = input.map((t) => {
@@ -7795,25 +7809,7 @@ export class DKGPublisher implements Publisher {
     subGraphName?: string,
   ): Promise<void> {
     await this.ensureSubGraphRegistered(contextGraphId, subGraphName);
-    await this.assertGraphScopedLifecycleWritable(
-      contextGraphId,
-      agentAddress,
-      name,
-      subGraphName,
-    );
-    await this.assertNoUnfinishedAssertionPromote(
-      contextGraphId,
-      name,
-      agentAddress,
-      subGraphName,
-    );
-    await this.assertWorkingMemoryLifecycleMutable(
-      contextGraphId,
-      name,
-      agentAddress,
-      subGraphName,
-    );
-    await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress, subGraphName);
+    await this.assertDraftWritable(contextGraphId, name, agentAddress, subGraphName);
     rejectOversizedRdfLiterals(input, 'assertionWritePrivate.quads');
     await this.privateStore.storeKnowledgeAssetPrivateDraftTriples(
       contextGraphId,

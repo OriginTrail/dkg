@@ -1551,9 +1551,9 @@ export class JoinRequestMethods extends DKGAgentBase {
     agentAddress: string,
     failedGeneration: string,
     previous: RequesterJoinRequestState | null,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
-    await withRequesterJoinStateLock(this, key, async () => {
+    return withRequesterJoinStateLock(this, key, async () => {
       const current = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
       // A decision may have raced the transport result. Never roll back a
       // terminal decision, nor a newer request that started after this one.
@@ -1562,13 +1562,14 @@ export class JoinRequestMethods extends DKGAgentBase {
         current.requestGeneration !== failedGeneration ||
         current.status !== 'pending'
       ) {
-        return;
+        return false;
       }
       if (previous) {
         await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, previous);
       } else {
         await this.clearRequesterJoinRequestState(contextGraphId, agentAddress);
       }
+      return true;
     });
   }
 
@@ -1681,11 +1682,6 @@ export class JoinRequestMethods extends DKGAgentBase {
       delegateeOpKey,
       agentPrivateKey: agent.privateKey,
     });
-    // Remember our intent so multi-agent post-approval sync binds to
-    // the right agent before `_meta` catches up. Last-write-wins is
-    // intentional: a node that re-signs with a different agent has
-    // changed its intent for this CG.
-    this.localApprovedAgentByCG.set(contextGraphId, addr.toLowerCase());
     const delegation: SignedAgentDelegation = {
       ...signed,
       ...(workspaceEncryptionKeys.length > 0 ? { workspaceEncryptionKeys } : {}),
@@ -3240,6 +3236,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       curatorPeerId,
       { automatic: options.automatic === true && (previousRequesterState === null || previousRequesterState.automatic === true) },
     );
+    const forgetIntent = this.rememberJoinIntent(contextGraphId, delegation.agentAddress);
     let acceptedForDelivery = false;
     try {
     const payload = JSON.stringify({ contextGraphId, delegation, agentName, requestGeneration });
@@ -3355,14 +3352,9 @@ export class JoinRequestMethods extends DKGAgentBase {
       errors: ['Curator peer id resolves to this node; submit the join request locally.'],
     };
     } finally {
-      if (!acceptedForDelivery) {
-        await this.restoreRequesterJoinStateAfterFailedForward(
-          contextGraphId,
-          delegation.agentAddress,
-          requestGeneration,
-          previousRequesterState,
-        );
-      }
+      if (!acceptedForDelivery && await this.restoreRequesterJoinStateAfterFailedForward(
+        contextGraphId, delegation.agentAddress, requestGeneration, previousRequesterState,
+      )) forgetIntent();
     }
   }
 

@@ -147,11 +147,13 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       kaUal: seal.kaUal,
       subGraphName: opts?.subGraphName,
     });
+    // An update of the publish route stages the sealed share again, under its own operation and without access rows.
+    const mayBeStagedAgain = operationPlan.kind === 'update' && opts?.directUpdate === true;
     if (
       !head
-      || !workspaceHeadIncludesShareOperationId(head, shareOperationId)
       || head.assertionVersion !== seal.assertionVersion
-      || head.access.kind !== 'persisted'
+      || (!mayBeStagedAgain
+        && (!workspaceHeadIncludesShareOperationId(head, shareOperationId) || head.access.kind !== 'persisted'))
     ) {
       throw Object.assign(
         new Error(

@@ -5,21 +5,26 @@
  * clock; the peers, the chain and the local look at one position are stand-ins.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createOperationContext } from '@origintrail-official/dkg-core';
+import { PROTOCOL_STORAGE_ACK, createOperationContext } from '@origintrail-official/dkg-core';
 import { reconcileContextGraph } from '../src/chain-reconciler.js';
+import { DeferredVmSweeps } from '../src/internal/vm-reconcile-deferred-sweeps.js';
 import { createCursorState } from '../src/reconcile-cursor.js';
+import { VmRecoveryRotationPolicy } from '../src/vm-recovery-rotation-policy.js';
 import { buildReconciledKnowledgeAssetUal } from '../src/ka-identity.js';
 import {
-  VM_MISSING_ASSET_FRESH_MS as HOUR, VM_MISSING_ASSET_MAX_PAUSE_MS as MAX_PAUSE,
+  VM_MISSING_ASSET_FRESH_MS as HOUR, VM_MISSING_ASSET_MAX_PAUSE_MS as MAX_PAUSE, VM_MISSING_ASSET_UNDECIDED_PAUSE_MS as UNDECIDED_PAUSE,
   VmRecoveryMissingAssets, connectedPeerIds, withStoredAssets,
 } from '../src/vm-recovery-missing-assets.js';
+import { EXACT_BATCH_STREAM_PROTOCOL } from '../src/sync/exact-batch-stream-contract.js';
 import { createVmRecoveryHostHarness, type VmRecoveryFetchAnswer } from './_helpers/vm-recovery-host.js';
 
 const CG = '0x0000000000000000000000000000000000000001/missing-assets';
 const MINUTE = 60_000;
 const ASSETS = '0x0000000000000000000000000000000000000001';
 const CURATOR = '12D3KooWAACurator';
-const PEERS = [CURATOR, ...Array.from({ length: 7 }, (_, index) => `12D3KooWPeer${index}`)];
+const EIGHT_PEERS = [CURATOR, ...Array.from({ length: 7 }, (_, index) => `12D3KooWPeer${index}`)];
+const PEERS = EIGHT_PEERS;
+const BUSY = { disposition: 'incomplete', streamOutcome: 'responder-busy' } as const;
 const agents: Array<{ stop(): Promise<void> }> = [];
 
 beforeEach(() => {
@@ -33,8 +38,11 @@ afterEach(async () => {
   await Promise.all(agents.splice(0).map((agent) => agent.stop()));
 });
 
-/** One missing asset, a sweep every minute, and what each peer answers at a given time. */
-async function network(answer: (peerId: string, elapsedMs: number) => VmRecoveryFetchAnswer = () => 'clean-absent') {
+/** One missing asset, a sweep every minute, and what each peer answers at a given time. `streams` have the exact batch stream. */
+async function network(
+  answer: (peerId: string, elapsedMs: number) => VmRecoveryFetchAnswer = () => 'clean-absent',
+  { peers: PEERS = EIGHT_PEERS, streams = [] }: { peers?: readonly string[]; streams?: readonly string[] } = {},
+) {
   const startedAt = Date.now();
   const elapsed = () => Date.now() - startedAt;
   const connected = new Set(PEERS);
@@ -57,6 +65,12 @@ async function network(answer: (peerId: string, elapsedMs: number) => VmRecovery
   h.internals.resolveCuratorPeerIdsForCg = async () => ({ peerIds: [CURATOR], curatorIsLocal: false, legacyTripleResolved: false });
   h.internals.waitForSyncProtocol = async (peer) => !unready.has(peer.toString());
   h.internals.vmReconcileRotationNow = () => elapsed();
+  if (streams.length > 0) {
+    vi.stubEnv('DKG_EXACT_BATCH_STREAM_ENABLED', '1');
+    for (const peerId of streams) h.internals.peerCapabilityRegistry.observe(peerId, { source: 'identify-snapshot', protocols: [PROTOCOL_STORAGE_ACK] });
+    h.agent.getPeerProtocols = async (peerId) => streams.includes(peerId) ? [EXACT_BATCH_STREAM_PROTOCOL] : [];
+    h.agent.resolveRegisteredContextGraphAuthority = async () => ({ kind: 'public', onChainId: '1' }) as never;
+  }
   // The scan takes the pause from the hook that the agent itself hands to it.
   const target = { kind: 'subscription', onChainId: '1', cursor: createCursorState(0), sub: {} } as unknown as
     Parameters<typeof h.agent.createVmReconcileDeps>[2];
@@ -84,7 +98,7 @@ async function network(answer: (peerId: string, elapsedMs: number) => VmRecovery
 
 /** The same node without the memory of missing assets. */
 function atTheOrdinaryPace() {
-  vi.spyOn(VmRecoveryMissingAssets.prototype, 'noteMissing').mockReturnValue(false);
+  vi.spyOn(VmRecoveryMissingAssets.prototype, 'noteRoundOver').mockReturnValue(false);
 }
 
 describe('an asset that no peer has', () => {
@@ -96,19 +110,32 @@ describe('an asset that no peer has', () => {
     await before.runUntil(24 * HOUR);
 
     const later = quiet.asked.filter(({ at }) => at > 2 * HOUR);
-    expect(later.length).toBeLessThanOrEqual(8);
+    // At most one round over all peers after 2, 3, 4.5, 6.75, 10, 15 and 21 hours, or so.
+    expect(later.length).toBeLessThanOrEqual(7 * PEERS.length);
     expect(quiet.asked.length).toBeLessThan(before.asked.length / 5);
     expect(quiet.looks()).toBeLessThan(before.looks() / 5);
-    // Each round takes the peer whose answer is the oldest.
-    expect(new Set(later.map(({ peerId }) => peerId)).size).toBe(later.length);
+    // Each round asks every peer once.
+    for (const asked of [PEERS, later.map(({ peerId }) => peerId)]) expect(new Set(asked)).toEqual(new Set(PEERS));
+    expect(later.length % PEERS.length).toBe(0);
   }, 60_000);
 
-  it('is asked for exactly as before in the first hour', async () => {
-    const quiet = await network();
-    await quiet.runUntil(HOUR);
+  it.each([['without', []], ['with', PEERS.slice(2)]])('is asked for exactly as before in the first hour, %s stream Cores', async (_name, streams) => {
+    // A peer joins every ten minutes: the ordinary backoff depends on what the others said.
+    const joining = (net: Awaited<ReturnType<typeof network>>) => {
+      let sweep = 0;
+      for (const peerId of PEERS.slice(3)) net.connected.delete(peerId);
+      return () => { if (++sweep % 10 === 0) net.connected.add(PEERS[2 + sweep / 10]!); };
+    };
+    const quiet = await network(undefined, { streams });
+    const missing = vi.spyOn(VmRecoveryRotationPolicy.prototype, 'settle');
+    await quiet.runUntil(HOUR, joining(quiet));
+    // Over the stream "missing" was no proof for the ordinary backoff.
+    for (const [, peerId, disposition] of missing.mock.calls) {
+      if (peerId !== undefined) expect(disposition).toBe(streams.includes(peerId) ? 'incomplete' : 'clean-absent');
+    }
     atTheOrdinaryPace();
-    const before = await network();
-    await before.runUntil(HOUR);
+    const before = await network(undefined, { streams });
+    await before.runUntil(HOUR, joining(before));
     expect(quiet.asked.length).toBeGreaterThan(PEERS.length);
     expect(quiet.asked).toEqual(before.asked);
   });
@@ -121,7 +148,61 @@ describe('an asset that no peer has', () => {
       const peerId = PEERS[1 + sweep % 7]!;
       if (!quiet.connected.delete(peerId)) quiet.connected.add(peerId);
     });
-    expect(quiet.asked.filter(({ at }) => at > 2 * HOUR).length).toBeLessThanOrEqual(8);
+    expect(quiet.asked.filter(({ at }) => at > 2 * HOUR).length).toBeLessThanOrEqual(7 * PEERS.length);
+  }, 60_000);
+
+  const many = (count: number) => [CURATOR, ...Array.from({ length: count - 1 }, (_, index) => `12D3KooWPeer${index}`)];
+  it.each([[5, 14], [30, 14], [30, 2]])('is found by the end of the pause when the last of %i peers has it after %i h', async (count, hours) => {
+    const peers = many(count), holder = peers.at(-1)!;
+    const net = await network((peerId, elapsed) => peerId === holder && elapsed >= hours * HOUR ? 'found' : 'clean-absent', { peers });
+    await net.runUntil(hours * HOUR + Math.min(MAX_PAUSE, hours * HOUR / 2) + 3 * MINUTE);
+    expect(net.recovered.has(0)).toBe(true);
+  }, 60_000);
+
+  it('is found on a node without the stream that comes later, while Cores with it are connected', async () => {
+    const edge = PEERS[7]!, streams = PEERS.slice(1, 6);
+    const net = await network((peerId) => peerId === edge ? 'found' : 'clean-absent', { peers: [...streams, edge], streams });
+    net.connected.delete(edge); net.connected.delete(CURATOR); net.unready.add(CURATOR);
+    await net.runUntil(5 * HOUR);
+    expect(net.recovered.has(0)).toBe(false);
+    net.connected.add(edge);
+    await net.runUntil(8 * HOUR);
+    expect(net.recovered.has(0)).toBe(true);
+  }, 60_000);
+
+  it('is asked for at once when the curator comes without the stream, and rests again when it lacks the asset', async () => {
+    const streams = PEERS.slice(1);
+    for (const has of [true, false]) {
+      const net = await network((peerId) => has && peerId === CURATOR ? 'found' : 'clean-absent', { streams });
+      net.connected.delete(CURATOR); net.unready.add(CURATOR);
+      await net.runUntil(5 * HOUR);
+      const asked = net.asked.length;
+      net.unready.delete(CURATOR); net.connected.add(CURATOR);
+      await net.runUntil(5 * HOUR + 10 * MINUTE);
+      expect(net.recovered.has(0)).toBe(has);
+      expect(net.asked.slice(asked).filter(({ peerId }) => peerId === CURATOR)).toHaveLength(1);
+    }
+  }, 60_000);
+
+  // A private graph is fetched over a protocol that cannot say BUSY: its curator just gives no answer.
+  it.each([
+    [1, 'gives no answer', 70], [1, 'gives no answer', 180], [4, 'gives no answer', 120], [1, 'is busy', 120], [6, 'is busy', 120],
+  ] as const)('is fetched among %i others from a holder that %s for %i min', async (others, what, minutes) => {
+    const peers = PEERS.slice(0, others + 1), holder = PEERS[others]!;
+    const net = await network((peerId, elapsed) => peerId !== holder ? 'clean-absent'
+      : elapsed >= minutes * MINUTE ? 'found' : what === 'is busy' ? BUSY : 'incomplete',
+    { peers, streams: what === 'is busy' ? peers : [] });
+    net.h.internals.preferredSyncPeers.set(CG, CURATOR);
+    await net.runUntil(minutes * MINUTE + UNDECIDED_PAUSE + 2 * MINUTE);
+    expect(net.recovered.has(0)).toBe(true);
+  }, 60_000);
+
+  it('asks a peer that never answers about four times an hour, and the others as rarely as without it', async () => {
+    const net = await network((peerId) => peerId === PEERS[3] ? 'incomplete' : 'clean-absent');
+    await net.runUntil(26 * HOUR);
+    const late = net.asked.filter(({ at }) => at >= 2 * HOUR);
+    expect(late.filter(({ peerId }) => peerId === PEERS[3]).length).toBeLessThanOrEqual(24 * 4 + 7);
+    expect(late.filter(({ peerId }) => peerId !== PEERS[3]).length).toBeLessThanOrEqual(7 * 7);
   }, 60_000);
 
   it.each([[1, 0.5], [12, 6]])('is found when it turns up after %i h, at most %f h and one sweep later', async (hours, atMost) => {
@@ -173,8 +254,11 @@ describe('an asset that no peer has', () => {
     const asked = net.asked.length;
     await net.pass();
     expect(net.asked).toHaveLength(asked);
-    await net.pass(true);
-    expect(net.asked).toHaveLength(asked + 1);
+    // Every peer has its turn, a few in each pass.
+    let byOperator = true;
+    while ((await net.pass(byOperator)).shouldContinueImmediately) byOperator = false;
+    expect(new Set(net.asked.slice(asked).map(({ peerId }) => peerId))).toEqual(new Set(PEERS));
+    expect(net.asked).toHaveLength(asked + PEERS.length);
   });
 
   it('is looked at once an hour at most when sync stores the same share again and again, and at once after a quiet hour', async () => {
@@ -200,6 +284,24 @@ describe('an asset that no peer has', () => {
     net.h.internals.vmReconcileRotationPolicy.noteStored(share);
     expect(await looksIn(start + 2.5 * HOUR + MINUTE)).toBe(1);
     expect(await looksIn(start + 4 * HOUR)).toBe(0);
+  }, 60_000);
+
+  it('leaves its graph the longer time between two sweeps while it rests', async () => {
+    const net = await network();
+    await net.runUntil(20 * HOUR);
+    while ((await net.pass()).processed > 0) vi.setSystemTime(Date.now() + MINUTE);
+    // The scan itself says how much rests, and the sweep's own memory reads it.
+    const sweeps = new DeferredVmSweeps(() => Date.now());
+    let passes = 0;
+    for (let minute = 0; minute < 60; minute += 1, vi.setSystemTime(Date.now() + MINUTE)) {
+      if (sweeps.due([CG]).length === 0) continue;
+      passes += 1;
+      const result = await net.pass();
+      expect(result).toMatchObject({ processed: 0, resting: 1, pending: 1 });
+      sweeps.observe({ contextGraphId: CG, onChainId: '1', source: 'periodic', status: 'pending', attempted: true,
+        watermarkBefore: 0, watermarkAfter: 0, headOrdinal: 1, unresolvedOrdinals: 1, reconciledOrdinals: 0 }, result, false);
+    }
+    expect(passes).toBeLessThanOrEqual(14);
   }, 60_000);
 
   it('is left out of the passes the node starts itself, and not of one that an operator starts', async () => {
@@ -284,11 +386,13 @@ describe('the memory of missing assets', () => {
     now: () => clock.now, curatorPeerIds: () => curators, maxEntries,
   });
   const target = (ordinal: number, localCgId = 'graph') => ({ localCgId, onChainCgId: '1', ordinal, ual: `ual-${ordinal}`, merkleRoot: 'root' });
-  /** Missing since 0, and one more clear answer at `at`. */
+  /** Asks a peer, which says that it does not have the asset. */
+  const ask = (assets: VmRecoveryMissingAssets, asset = target(0), peerId = 'a') => { assets.noteAsked(asset, peerId); assets.noteMissing(asset, peerId); };
+  /** Missing since 0, and a round that ends at `at`. */
   const missing = (assets: VmRecoveryMissingAssets, at: number, asset = target(0), peerId = 'a') => {
-    clock.now = 0; assets.noteAsked(asset, peerId); assets.noteMissing(asset, peerId);
-    clock.now = at; assets.noteAsked(asset, peerId);
-    return assets.noteMissing(asset, peerId);
+    clock.now = 0; ask(assets, asset, peerId);
+    clock.now = at; ask(assets, asset, peerId);
+    return assets.noteRoundOver(asset);
   };
   beforeEach(() => { clock.now = 0; });
 
@@ -296,41 +400,51 @@ describe('the memory of missing assets', () => {
     const assets = memory();
     expect(missing(assets, HOUR - 1)).toBe(false);
     expect(assets.rests(target(0), ['a'])).toBe(false);
+    expect(assets.hasRested(target(0))).toBe(false);
     for (const [age, pause] of [[HOUR, HOUR / 2], [4 * HOUR, 2 * HOUR], [100 * HOUR, MAX_PAUSE]] as const) {
       expect(missing(assets, age)).toBe(true);
       clock.now = age + pause - 1;
       expect(assets.rests(target(0), ['a'])).toBe(true);
+      // A peer that was asked alone meanwhile does not make the pause longer.
+      expect(assets.noteRoundOver(target(0))).toBe(true);
+      expect(assets.duringPause(target(0), ['a'])).toEqual([]);
       clock.now = age + pause;
       expect(assets.rests(target(0), ['a'])).toBe(false);
+      expect(assets.duringPause(target(0), ['a'])).toBeUndefined();
+      expect(assets.hasRested(target(0))).toBe(true);
     }
   });
 
-  it('asks a peer that never answered first, then the oldest answer, and a silent one last', () => {
+  it('starts no pause when no peer said that it does not have the asset', () => {
     const assets = memory();
-    expect(assets.nextRound(target(0), ['a'])).toBeUndefined();
-    expect(assets.hasRested(target(0))).toBe(false);
-    missing(assets, HOUR, target(0), 'late');
-    expect(assets.hasRested(target(0))).toBe(true);
-    expect(assets.nextRound(target(0), ['late', 'new'])).toEqual(['new', 'late']);
-    clock.now = HOUR + 1; assets.noteAsked(target(0), 'later'); assets.noteMissing(target(0), 'later');
-    for (let tries = 0; tries < 3; tries += 1) assets.noteAsked(target(0), 'silent');
-    expect(assets.nextRound(target(0), ['silent', 'later', 'late', 'new'])).toEqual(['new', 'late', 'later', 'silent']);
-    expect(assets.nextRound({ ...target(0), merkleRoot: 'other' }, ['a'])).toBeUndefined();
+    assets.noteAsked(target(0), 'a');
+    clock.now = 9 * HOUR; assets.noteAsked(target(0), 'a');
+    expect(assets.noteRoundOver(target(0))).toBe(false);
+    expect(assets.noteRoundOver(target(77))).toBe(false);
   });
 
-  it('gives a peer without an answer three tries, and again when it reconnects', () => {
+  it('asks a peer without an answer again after a quarter of an hour, alone, for all assets with one request', () => {
     const assets = memory();
-    missing(assets, 4 * HOUR);
-    assets.noteConnected('graph', ['a', 'silent']);
-    for (const rests of [false, false, true]) {
-      assets.noteAsked(target(0), 'silent');
-      expect(assets.rests(target(0), ['a', 'silent'])).toBe(rests);
-    }
-    assets.noteConnected('graph', ['a', 'silent']);
-    expect(assets.rests(target(0), ['a', 'silent'])).toBe(true);
-    assets.noteConnected('graph', ['a']);
-    assets.noteConnected('graph', ['a', 'silent']);
-    expect(assets.rests(target(0), ['a', 'silent'])).toBe(false);
+    const both = [target(0), target(1)], peers = ['a', 'b', 'busy'];
+    const resting = () => both.map((asset) => assets.rests(asset, peers));
+    for (const asset of both) missing(assets, 4 * HOUR, asset);
+    for (const asset of both) assets.noteAsked(asset, 'busy');
+    clock.now += UNDECIDED_PAUSE - 1; expect(resting()).toEqual([true, true]);
+    clock.now += 1; expect(resting()).toEqual([false, false]);
+    expect(assets.rests(target(0), ['a'])).toBe(true);
+    expect(assets.duringPause(target(0), peers)).toEqual(['busy']);
+    // What another peer says decides nothing for it.
+    ask(assets, target(0), 'b'); expect(resting()).toEqual([false, false]);
+    assets.noteAsked(target(0), 'busy'); expect(resting()).toEqual([true, true]);
+    // It answers for one asset: the other one need not wait.
+    assets.noteMissing(target(0), 'busy'); expect(resting()).toEqual([true, false]);
+    assets.noteAsked(target(1), 'busy'); expect(resting()).toEqual([true, true]);
+    assets.noteConnected('graph', peers); assets.noteAsked(target(1), 'busy');
+    assets.noteConnected('graph', peers); expect(resting()).toEqual([true, true]);
+    assets.noteConnected('graph', ['a']); assets.noteConnected('graph', peers); expect(resting()).toEqual([true, false]);
+    assets.endPauses('other'); expect(resting()).toEqual([true, false]);
+    assets.endPauses('graph'); expect(resting()).toEqual([false, false]);
+    expect(assets.duringPause(target(0), peers)).toBeUndefined();
   });
 
   it('waits for a curator that was never asked only while it is connected', () => {
@@ -338,7 +452,7 @@ describe('the memory of missing assets', () => {
     missing(assets, 4 * HOUR);
     expect(assets.rests(target(0), ['a'])).toBe(true);
     expect(assets.rests(target(0), ['a', 'curator'])).toBe(false);
-    assets.noteAsked(target(0), 'curator'); assets.noteMissing(target(0), 'curator');
+    ask(assets, target(0), 'curator');
     expect(assets.rests(target(0), ['a', 'curator'])).toBe(true);
   });
 
@@ -352,10 +466,9 @@ describe('the memory of missing assets', () => {
     fill(); assets.forgetGraph('graph'); expect(resting()).toEqual([false, false, true]);
     fill(); assets.clear(); expect(resting()).toEqual([false, false, false]);
     fill(); missing(assets, 4 * HOUR, target(9)); expect(resting()).toEqual([false, true, true]);
-    expect(assets.noteMissing(target(77), 'a')).toBe(false);
   });
 
-  it('ends the pause of an asset that a write stored, and of no other', () => {
+  it('looks at an asset that a write stored, and at no other, without asking a peer', () => {
     const assets = memory();
     const row = (predicate: string, object: string) => ({ graph: 'g', subject: 'head', predicate, object });
     const kaUal = 'http://dkg.io/ontology/kaUal';
@@ -370,21 +483,26 @@ describe('the memory of missing assets', () => {
     // Some writers put the UAL in angle brackets.
     fill(); assets.noteStored({ quads: [row(kaUal, '<UAL-1>')] }); expect(resting()).toEqual([true, false]);
     fill(); assets.noteStored({ quads: [row(kaUal, 'ual-0')] });
-    // The next round goes on from what is known, and the pause that follows is a full one.
-    expect(assets.nextRound(target(0), ['a', 'new'])).toEqual(['new', 'a']);
+    // An hour after the last look for that reason. Nobody is asked, and the pause goes on.
+    expect(resting()).toEqual([true, true]);
+    clock.now += HOUR; expect(resting()).toEqual([false, true]);
+    expect(assets.duringPause(target(0), ['a', 'new'])).toEqual([]);
+    expect(resting()).toEqual([true, true]);
     fill(); assets.noteStored({ quads: [row('p', 'o')], removals: [{ graph: 'g', subject: 'ual-1' }] });
+    clock.now += HOUR;
     expect(resting()).toEqual([true, false]);
   });
 
-  it('starts no pause for what was stored while the peer answered', () => {
+  it('looks at what was stored while the peer answered', () => {
     const assets = memory();
     missing(assets, 4 * HOUR);
     assets.noteAsked(target(0), 'b');
     assets.noteStored({ quads: [{ graph: 'g', subject: 'head', predicate: 'http://dkg.io/ontology/kaUal', object: 'ual-0' }] });
-    expect(assets.noteMissing(target(0), 'b')).toBe(false);
+    assets.noteMissing(target(0), 'b');
+    expect(assets.noteRoundOver(target(0))).toBe(true);
     expect(assets.rests(target(0), [])).toBe(false);
-    assets.noteAsked(target(0), 'b');
-    expect(assets.noteMissing(target(0), 'b')).toBe(true);
+    ask(assets, target(0), 'b');
+    expect(assets.rests(target(0), [])).toBe(true);
   });
 
   it('keeps its room for missing assets when many others are fetched', () => {

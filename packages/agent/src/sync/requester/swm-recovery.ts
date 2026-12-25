@@ -518,12 +518,12 @@ async function recoverContextGraphSwmUnlocked(
       // Admit the retry-safe graph+metadata sequence once. A lease revoked
       // before admission prevents every mutation; one revoked after graph
       // replacement starts cannot interrupt the related witness/meta writes.
-      await boundary.admitAsyncMutation(async () => {
+      const written = await boundary.admitAsyncMutation(async () => {
         if (!contextGraphEnsured) {
           await deps.ensureContextGraph(deps.contextGraphId);
           contextGraphEnsured = true;
         }
-        await applyVerifiedSwmRecoveryGraphAsset({
+        const { withholdRows } = await applyVerifiedSwmRecoveryGraphAsset({
           contextGraphId: deps.contextGraphId,
           asset: {
             kind: 'replace',
@@ -539,11 +539,15 @@ async function recoverContextGraphSwmUnlocked(
               : { resolveRootAtomicCompanion: deps.resolveRootAtomicCompanion }),
           },
         });
+        // The store has a newer share. Its head must not name this one as well.
+        if (withholdRows.length > 0) return false;
         if (verifiedAssetMeta.length > 0) {
           await deps.store.insert([...verifiedAssetMeta]);
         }
+        return true;
       });
       incrementallyReadyGraphs.add(graphKey);
+      if (!written) continue;
       rewrittenGraphKeys.add(graphKey);
       incrementallyReplacedGraphs += 1;
       incrementallyInsertedDataQuads += asset.quads.length;

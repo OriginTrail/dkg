@@ -7,6 +7,7 @@ import {
   CuratorRejectedError, CuratorUnconfirmedError,
   createPromotePostCommitFailure,
   createPromoteRetryableFailure,
+  SubGraphLookupUnavailableError, SubGraphNotFoundError,
   PROMOTE_STEP_NAMES, tagPromoteError, type PromoteStepName,
 } from '@origintrail-official/dkg-publisher';
 import { classifyExactSwmGraphReplaceFailure } from '../../publisher/test/_helpers/promote-replay-safety.js';
@@ -334,6 +335,14 @@ describe('classifyPromoteError', () => {
         outcome: 'indeterminate',
         message,
       }))).toEqual({ classification: 'fatal', retryable: false });
+    }
+  });
+
+  it('shares again later while the owner has not answered for the sub-graph, and not into one nobody registered', () => {
+    const waiting = new SubGraphLookupUnavailableError('graph', 'reports', 'the node of the graph\'s owner could not be reached');
+    for (const options of [{}, { boundRecovery: true }]) {
+      expect(classifyPromoteError(waiting, options)).toEqual({ classification: 'transient', retryable: true });
+      expect(classifyPromoteError(new SubGraphNotFoundError('graph', 'reports'), options)).toEqual({ classification: 'fatal', retryable: false });
     }
   });
 

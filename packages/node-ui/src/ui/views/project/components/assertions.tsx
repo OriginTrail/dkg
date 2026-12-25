@@ -4,7 +4,7 @@ import { LayerGlyph } from '../../../components/ds/Badge.js';
 import { listAssertionsPage, fetchAssertionPageCounts } from '../../../assertions-page.js';
 import {
   invalidateQueryCache, listAssertions, promoteAssertion, describePromoteResult,
-  describePromoteError, knowledgeAssetPublish, publishAssertionsToVm,
+  knowledgeAssetPublish, publishAssertionsToVm,
   partialPublishWarning, type AssertionInfo,
 } from '../../../api.js';
 import { useMemoryGraphEvents } from '../../../hooks/useNodeEvents.js';
@@ -14,6 +14,7 @@ import { FileText, RefreshCw } from 'lucide-react';
 import { StatusGlyph } from '../../../components/ds/Badge.js';
 import { failed, succeeded, succeededWithWarning, type ActionOutcome } from '../../../lib/actionOutcome.js';
 import { publishOutcome } from '../../../lib/publishOutcome.js';
+import { refusedShareOutcome, shareAll } from '../../../lib/shareOutcome.js';
 import { RetryButton } from '../../../components/ds/RetryButton.js';
 
 export function AssertionsList({ contextGraphId, layer, includeQueryCatalog = false, onComplete, scrollKey }: {
@@ -83,8 +84,7 @@ export function AssertionsList({ contextGraphId, layer, includeQueryCatalog = fa
       refresh();
       onComplete();
     } catch (err: any) {
-      const typed = describePromoteError(assertion.name, err);
-      setOutcome(failed(typed ? typed.message : (err?.message ?? 'Action failed')));
+      setOutcome(refusedShareOutcome(assertion.name, err));
     } finally {
       setBusy(null);
     }
@@ -93,10 +93,6 @@ export function AssertionsList({ contextGraphId, layer, includeQueryCatalog = fa
   const handlePromoteAll = useCallback(async () => {
     setBusy('__all__');
     setOutcome(null);
-    // Issue #864 (Codex review on #874) — track the in-flight
-    // assertion so mid-loop failures surface "<name>: …" instead of
-    // "selected assertion …".
-    let currentAssertion: string | null = null;
     try {
       // Bulk scope is intentionally independent from the display list. When
       // query-catalog visibility is enabled, catalog assertions remain
@@ -112,26 +108,7 @@ export function AssertionsList({ contextGraphId, layer, includeQueryCatalog = fa
       // off-chain, and /vm/publish registers-then-
       // mints only after preconditions pass.
       if (layer === 'wm') {
-        let noopCount = 0;
-        for (const a of bulkAssertions) {
-          currentAssertion = a.name;
-          // PR #710 — see comment on the single-row handler above.
-          const res = await promoteAssertion(
-            contextGraphId,
-            a.name,
-            a.subGraph ? { subGraphName: a.subGraph } : {},
-          );
-          if (res.promotedCount === 0) noopCount += 1;
-        }
-        // Issue #864 — distinguish "some moved, some no-ops" from
-        // "literally nothing moved" so the user gets the truth.
-        const sharedCount = bulkAssertions.length - noopCount;
-        if (sharedCount > 0) {
-          const tail = noopCount > 0 ? ` (${noopCount} already shared or still committing)` : '';
-          setOutcome(succeeded(`Shared ${sharedCount} complete Knowledge Asset${sharedCount !== 1 ? 's' : ''}${tail}`));
-        } else {
-          setOutcome(succeeded('No Knowledge Assets were newly shared — all were already in Shared Memory or still committing.'));
-        }
+        setOutcome(await shareAll(contextGraphId, bulkAssertions));
       } else {
         // Publish each shared assertion as its own Knowledge Asset (Design B) via the
         // shared batch loop (api.ts publishAssertionsToVm) — fail-closed direct publish + 207 partial
@@ -142,8 +119,7 @@ export function AssertionsList({ contextGraphId, layer, includeQueryCatalog = fa
       refresh();
       onComplete();
     } catch (err: any) {
-      const typed = describePromoteError(currentAssertion ?? 'selected assertion', err);
-      setOutcome(failed(typed ? typed.message : (err?.message ?? 'Action failed')));
+      setOutcome(failed(err?.message ?? 'Action failed'));
     } finally {
       setBusy(null);
     }

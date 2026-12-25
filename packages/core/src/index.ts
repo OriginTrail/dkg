@@ -495,6 +495,7 @@ export {
   loadAuthToken,
   toEip55Checksum,
 } from './dkg-home.js';
+export { isThisComputer } from './this-computer.js';
 export * from './node-key-store.js';
 export {
   type Quad as ExtractionQuad,
@@ -572,6 +573,7 @@ export { ProtocolReadLimitError } from './bounded-stream-read.js';
 
 export * from './async-admission-usage.js';
 export * from './async-admission-diagnostic-context.js';
+export * from './write-answer-deadline.js';
 
 // Exact store readback form; unlike the hash canonicalizer, rejects precision loss.
 export { canonicalizeAuthorSealStoreXsdDateTimeValue as canonicalizeExactStoreDateTime } from './xsd-date-time.js';

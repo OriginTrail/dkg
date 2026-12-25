@@ -8,12 +8,14 @@ const KA_UAL = 'http://dkg.io/ontology/kaUal';
 export const VM_MISSING_ASSET_FRESH_MS = 60 * 60_000;
 /** The longest pause between two rounds for an asset that no asked peer has. */
 export const VM_MISSING_ASSET_MAX_PAUSE_MS = 6 * 60 * 60_000;
-/** Tries that a peer which gives no answer is worth before it no longer keeps an asset from resting. */
-export const VM_MISSING_ASSET_UNANSWERED_TRIES = 3;
-/** A store write ends the pause of one asset at most this often: sync writes the rows of a share that is already here again. */
+/** How long a peer that gave no answer is left alone, for all resting assets of a graph that it may have. */
+export const VM_MISSING_ASSET_UNDECIDED_PAUSE_MS = 15 * 60_000;
+/** A store write leads to a look at one resting asset at most this often: sync writes the rows of a share that is already here again. */
 export const VM_MISSING_ASSET_STORED_LOOK_MS = 60 * 60_000;
 /** Assets remembered; one beyond that is asked for at the ordinary pace. */
 export const VM_MISSING_ASSET_MAX_ENTRIES = 5_000;
+/** Peers without an answer that are remembered for one asset. */
+const MAX_UNDECIDED_PEERS = 256;
 
 export interface MissingAssetSlot {
   readonly localCgId: string;
@@ -30,33 +32,42 @@ interface MissingAsset {
   readonly merkleRoot: string;
   /** When a peer first said that it does not have the asset; absent before that. */
   since?: number;
+  /** End of the last pause; 0 before the first one. */
   pauseUntil: number;
-  /** When the share or copy that was stored here since a peer was last asked is due for a look. */
+  /** When the share or copy that was stored here since the last look is due for one. */
   lookAt?: number;
   /** The last look that a store write led to. */
   lookedAt?: number;
-  /** Peers that said so, and when. A disconnected peer keeps its answer. */
-  readonly answeredAt: Map<string, number>;
-  /** Tries since the last answer of a peer that was asked and gave none. */
-  readonly unanswered: Map<string, number>;
+  /** Peers that were asked and did not say whether they have it: busy, out of reach, or broken off. */
+  readonly undecided: Map<string, true>;
+  /** Curators of the graph that said that they do not have it. */
+  readonly curatorsWithout: Set<string>;
 }
 
 /**
  * Which assets no asked peer has, so that they are asked for less and less.
  *
- * In the first hour there is no pause. After that, each clear "I do not have it"
- * gives the asset a pause of half the time it has been missing, up to six hours.
- * Peers that never answered for it come first in the next round, then the one
- * whose answer is the oldest. Only that answer counts: a peer that could not be
- * reached, was busy or broke off ends no round. The pause also ends when such a
- * peer, or a curator of the graph that was never asked, is connected, when a
- * share or a copy of the asset is stored here (at most once an hour), and when the
- * chain records another version. An asset that this node holds is forgotten. The
- * memory is per process and bounded.
+ * In the first hour there is no pause. After that, a round over all connected
+ * peers in which nobody had the asset gives it a pause of half the time it has been
+ * missing, up to six hours. Then comes the next round over all of them, in the
+ * ordinary order. A round without a single "I do not have it" starts no pause.
+ *
+ * A peer that was busy, could not be reached or broke off may be the only one that
+ * has the asset. During the pause it is asked again, alone, every quarter of an
+ * hour, and at once when it is connected again. While it gives no answer, that is
+ * one request for all resting assets of the graph. The same goes for a curator of
+ * the graph that was never asked.
+ *
+ * A share or a copy of the asset that is stored here is looked at (at most once an
+ * hour) without asking anybody. The pause ends when an operator starts a pass and
+ * when the chain records another version. An asset that this node holds is
+ * forgotten. The memory is per process and bounded.
  */
 export class VmRecoveryMissingAssets {
   private readonly assets = new Map<string, MissingAsset>();
   private readonly connected = new Map<string, ReadonlySet<string>>();
+  /** Per graph and peer without an answer: when it is asked again. */
+  private readonly askAgainAt = new Map<string, number>();
 
   constructor(private readonly options: {
     now(): number;
@@ -64,77 +75,80 @@ export class VmRecoveryMissingAssets {
     maxEntries?: number;
   }) {}
 
+  /** A peer is asked for the asset. It counts as one without an answer until it gives one. */
   noteAsked(target: MissingAssetTarget, peerId: string): void {
-    const asset: MissingAsset = this.current(target)
-      ?? { ual: target.ual, merkleRoot: target.merkleRoot, pauseUntil: 0, answeredAt: new Map(), unanswered: new Map() };
-    asset.unanswered.set(peerId, (asset.unanswered.get(peerId) ?? 0) + 1);
-    // A pass looks at the store before it asks a peer.
-    if (asset.lookAt !== undefined && asset.lookAt <= this.options.now()) asset.lookedAt = this.options.now();
-    asset.lookAt = undefined;
-    rememberBounded(this.assets, slotKey(target), asset, this.options.maxEntries ?? VM_MISSING_ASSET_MAX_ENTRIES);
-  }
-
-  /** A peer that was asked does not have the asset. True when the asset rests from now on. */
-  noteMissing(target: MissingAssetTarget, peerId: string): boolean {
-    const asset = this.current(target);
-    if (!asset) return false;
     const now = this.options.now();
-    asset.unanswered.delete(peerId);
-    asset.answeredAt.set(peerId, now);
-    asset.since ??= now;
-    if (now - asset.since < VM_MISSING_ASSET_FRESH_MS) return false;
-    // What was stored while the peer answered has not been looked at yet.
-    asset.pauseUntil = Math.min(asset.lookAt ?? Infinity,
-      now + Math.min(VM_MISSING_ASSET_MAX_PAUSE_MS, (now - asset.since) / 2));
-    return asset.pauseUntil > now;
+    const asset: MissingAsset = this.current(target)
+      ?? { ual: target.ual, merkleRoot: target.merkleRoot, pauseUntil: 0, undecided: new Map(), curatorsWithout: new Set() };
+    rememberBounded(asset.undecided, peerId, true, MAX_UNDECIDED_PEERS);
+    this.remember(this.askAgainAt, peerKey(target.localCgId, peerId), now + VM_MISSING_ASSET_UNDECIDED_PAUSE_MS);
+    // A pass looks at the store before it asks a peer.
+    this.noteLooked(asset, now);
+    this.remember(this.assets, slotKey(target), asset);
   }
 
-  /** A peer that is connected again gets new tries for the assets it gave no answer for. */
+  /** A peer that was asked does not have the asset. */
+  noteMissing(target: MissingAssetTarget, peerId: string): void {
+    this.noteAnswered(target.localCgId, peerId);
+    const asset = this.current(target);
+    if (!asset) return;
+    asset.undecided.delete(peerId);
+    if (this.options.curatorPeerIds(target.localCgId).includes(peerId)) asset.curatorsWithout.add(peerId);
+    asset.since ??= this.options.now();
+  }
+
+  /** The peer answers, so the other assets that it may have need not wait. */
+  noteAnswered(localCgId: string, peerId: string): void { this.askAgainAt.delete(peerKey(localCgId, peerId)); }
+
+  /** Every peer had its turn, and none had the asset. True when it rests from now on. */
+  noteRoundOver(target: MissingAssetTarget): boolean {
+    const asset = this.current(target);
+    const now = this.options.now();
+    if (asset?.since === undefined || now - asset.since < VM_MISSING_ASSET_FRESH_MS) return false;
+    // A peer that was asked alone during the pause does not make it longer.
+    if (now >= asset.pauseUntil) asset.pauseUntil = now + Math.min(VM_MISSING_ASSET_MAX_PAUSE_MS, (now - asset.since) / 2);
+    return true;
+  }
+
+  /** A peer that is connected again is asked at once for the assets it gave no answer for. */
   noteConnected(localCgId: string, peerIds: readonly string[]): void {
     const before = this.connected.get(localCgId);
-    const back = peerIds.filter((peerId) => before?.has(peerId) !== true);
-    rememberBounded(this.connected, localCgId, new Set(peerIds), this.options.maxEntries ?? VM_MISSING_ASSET_MAX_ENTRIES);
-    if (back.length === 0) return;
-    for (const [key, asset] of this.assets) {
-      if (asset.unanswered.size === 0 || !key.startsWith(`${localCgId}\0`)) continue;
-      for (const peerId of back) if (asset.unanswered.has(peerId)) asset.unanswered.set(peerId, 1);
-    }
+    for (const peerId of peerIds) if (before?.has(peerId) !== true) this.noteAnswered(localCgId, peerId);
+    this.remember(this.connected, localCgId, new Set(peerIds));
   }
 
-  /** Whether the asset waits for its next round, given the peers that can be asked now. */
+  /** Whether there is nothing to do for the asset now, given the peers that can be asked. */
   rests(slot: MissingAssetSlot, connectedPeerIds: readonly string[]): boolean {
     const asset = this.assets.get(slotKey(slot));
-    if (!asset || this.options.now() >= asset.pauseUntil) return false;
-    const curators = this.options.curatorPeerIds(slot.localCgId);
-    return !connectedPeerIds.some((peerId) => {
-      const tries = asset.unanswered.get(peerId) ?? 0;
-      return tries > 0
-        ? tries < VM_MISSING_ASSET_UNANSWERED_TRIES
-        : !asset.answeredAt.has(peerId) && curators.includes(peerId);
-    });
+    if (!asset) return false;
+    const now = this.options.now();
+    return now < asset.pauseUntil && now < (asset.lookAt ?? Infinity)
+      && this.undecidedPeers(slot.localCgId, asset, connectedPeerIds).length === 0;
   }
 
-  /** Whether the asset has left the ordinary pace: its rounds follow `nextRound`. */
-  hasRested(target: MissingAssetTarget): boolean {
-    return (this.current(target)?.pauseUntil ?? 0) > 0;
-  }
-
-  /** The peers for the next round of an asset that has rested, best first; undefined at the ordinary pace. */
-  nextRound(target: MissingAssetTarget, candidatePeerIds: readonly string[]): string[] | undefined {
+  /** The only peers to ask while the asset has its pause, possibly none; undefined when all have their turn. */
+  duringPause(target: MissingAssetTarget, candidatePeerIds: readonly string[]): string[] | undefined {
     const asset = this.current(target);
-    if (!asset || asset.pauseUntil === 0) return undefined;
-    const turn = (peerId: string) => (
-      (asset.unanswered.get(peerId) ?? 0) >= VM_MISSING_ASSET_UNANSWERED_TRIES
-        ? Number.MAX_VALUE : asset.answeredAt.get(peerId) ?? -1
-    );
-    return [...candidatePeerIds].sort((left, right) => turn(left) - turn(right));
+    const now = this.options.now();
+    if (!asset || now >= asset.pauseUntil) return undefined;
+    this.noteLooked(asset, now);
+    return this.undecidedPeers(target.localCgId, asset, candidatePeerIds);
+  }
+
+  /** Whether the asset is past the ordinary pace. */
+  hasRested(target: MissingAssetTarget): boolean { return (this.current(target)?.pauseUntil ?? 0) !== 0; }
+
+  /** An operator starts a pass over the graph: all peers have their turn for each of its assets. */
+  endPauses(localCgId: string): void {
+    const now = this.options.now();
+    for (const [key, asset] of this.assets) if (key.startsWith(`${localCgId}\0`)) asset.pauseUntil = Math.min(asset.pauseUntil, now);
   }
 
   /**
    * A write named assets: a share names its asset last, in the row that points to
-   * it, and a copy replaces the rows of the asset itself. Their pause ends, so that
-   * the next pass looks at them, or an hour after the last look for that reason. A
-   * removal alone stores nothing.
+   * it, and a copy replaces the rows of the asset itself. The next pass looks at
+   * them, or an hour after the last look for that reason. A removal alone stores
+   * nothing.
    */
   noteStored({ quads, removals }: StoreMutation): void {
     if (this.assets.size === 0 || !quads?.length) return;
@@ -145,7 +159,6 @@ export class VmRecoveryMissingAssets {
     for (const asset of this.assets.values()) {
       if (!named.has(plainUal(asset.ual))) continue;
       asset.lookAt ??= Math.max(this.options.now(), (asset.lookedAt ?? -Infinity) + VM_MISSING_ASSET_STORED_LOOK_MS);
-      asset.pauseUntil = Math.min(asset.pauseUntil, asset.lookAt);
     }
   }
 
@@ -159,9 +172,28 @@ export class VmRecoveryMissingAssets {
 
   forgetGraph(localCgId: string): void {
     this.connected.delete(localCgId);
-    for (const key of this.assets.keys()) if (key.startsWith(`${localCgId}\0`)) this.assets.delete(key);
+    for (const memory of [this.assets, this.askAgainAt]) {
+      for (const key of memory.keys()) if (key.startsWith(`${localCgId}\0`)) memory.delete(key);
+    }
   }
-  clear(): void { this.assets.clear(); this.connected.clear(); }
+  clear(): void { this.assets.clear(); this.connected.clear(); this.askAgainAt.clear(); }
+
+  /** Those of the peers that may have the asset, did not say so, and are due to be asked. */
+  private undecidedPeers(localCgId: string, asset: MissingAsset, peerIds: readonly string[]): string[] {
+    const curators = this.options.curatorPeerIds(localCgId), now = this.options.now();
+    return peerIds.filter((peerId) => (asset.undecided.has(peerId) || (curators.includes(peerId) && !asset.curatorsWithout.has(peerId)))
+      && now >= (this.askAgainAt.get(peerKey(localCgId, peerId)) ?? 0));
+  }
+
+  private noteLooked(asset: MissingAsset, now: number): void {
+    if (asset.lookAt === undefined || asset.lookAt > now) return;
+    asset.lookedAt = now;
+    asset.lookAt = undefined;
+  }
+
+  private remember<V>(memory: Map<string, V>, key: string, value: V): void {
+    rememberBounded(memory, key, value, this.options.maxEntries ?? VM_MISSING_ASSET_MAX_ENTRIES);
+  }
 
   private current(target: MissingAssetTarget): MissingAsset | undefined {
     const asset = this.assets.get(slotKey(target));
@@ -173,6 +205,8 @@ export class VmRecoveryMissingAssets {
 const plainUal = (ual: string): string => ual.replace(/^<|>$/g, '').toLowerCase();
 
 const slotKey = (slot: MissingAssetSlot): string => `${slot.localCgId}\0${slot.onChainCgId}\0${slot.ordinal}`;
+
+const peerKey = (localCgId: string, peerId: string): string => `${localCgId}\0${peerId}`;
 
 /** Lets the memory see each store write that may have changed something, after its other observer. */
 export function withStoredAssets(inner: StoreMutationObserver, noteStored: (mutation: StoreMutation) => void): StoreMutationObserver {

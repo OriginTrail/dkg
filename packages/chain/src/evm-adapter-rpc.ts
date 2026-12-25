@@ -18,6 +18,7 @@ import {
 } from './evm-adapter-errors.js';
 import { createRpcTimeoutError, type RpcEndpointsExhaustedErrorLike } from './chain-rpc-transport-error.js';
 import { noteRefusalAfterPossibleAcceptance } from './rpc-failover-log.js';
+import { isNonceTooLowError } from './transaction-lookup.js';
 import { RPC_ENDPOINT_SET_RETRIES, RPC_ENDPOINT_SET_RETRY_BACKOFF_MS } from './evm-adapter-constants.js';
 import { ContextGraphAuthorityIndexBootstrapUnavailableError } from
   './context-graph-authority-index-snapshot.js';
@@ -58,7 +59,8 @@ export function sleep(ms: number): Promise<void> {
  *
  * #3591 — a refusal for funds proves the transaction never took effect only while no earlier attempt
  * at the same bytes may have been accepted. After a pass that may have left it with an endpoint, a
- * later refusal proves nothing about that attempt, so the earlier unknown outcome stands.
+ * later refusal proves nothing about that attempt, so the earlier unknown outcome stands. The same
+ * goes for a nonce that is used by then, and for a last pass that reached no endpoint at all.
  */
 export async function retryBroadcastEndpointSet(broadcast: () => Promise<void>): Promise<void> {
   let unknownOutcome: unknown;
@@ -67,8 +69,9 @@ export async function retryBroadcastEndpointSet(broadcast: () => Promise<void>):
       await broadcast();
       return;
     } catch (err) {
-      if (unknownOutcome !== undefined && isInsufficientFundsError(err)) {
-        noteRefusalAfterPossibleAcceptance('broadcast retry', (unknownOutcome as RpcEndpointsExhaustedErrorLike).txHash);
+      const nonceUsed = isNonceTooLowError(err);
+      if (unknownOutcome !== undefined && (nonceUsed || isInsufficientFundsError(err))) {
+        noteRefusalAfterPossibleAcceptance('broadcast retry', (unknownOutcome as RpcEndpointsExhaustedErrorLike).txHash, nonceUsed);
         throw unknownOutcome;
       }
       if (errorCode(err) === 'RPC_ENDPOINTS_EXHAUSTED' && pass < RPC_ENDPOINT_SET_RETRIES) {
@@ -76,7 +79,7 @@ export async function retryBroadcastEndpointSet(broadcast: () => Promise<void>):
         await sleep(RPC_ENDPOINT_SET_RETRY_BACKOFF_MS);
         continue;
       }
-      throw err;
+      throw errorCode(err) === 'RPC_ENDPOINTS_EXHAUSTED' ? unknownOutcome ?? err : err;
     }
   }
 }

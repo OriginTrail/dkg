@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { setTimeout as sleep } from 'node:timers/promises';
+import { isContextGraphNameHashAmbiguous } from '@origintrail-official/dkg-chain';
 import { CG_NOT_REGISTERED_CODE } from '@origintrail-official/dkg-core';
+import { ContextGraphNameTakenError, numbersOfName, severalNumbers } from '../context-graph-registered-name.js';
 
 /** The graph's id can't be looked up now, because this node is registering the graph. */
 export class ContextGraphRegistrationInFlightError extends Error {
@@ -16,11 +18,15 @@ export class ContextGraphRegistrationInFlightError extends Error {
  * error, and the caller goes on as for any unregistered graph: `ensureRegisteredForPublish` waits
  * for the running registration, and then the publish starts again. Never wrap a step after the
  * publish transaction: the caller would send that transaction a second time.
+ *
+ * A name with several numbers on chain has no number for this node yet, either. Registering takes the
+ * one registration that is not retired, after its checks, or refuses and says why.
  */
 export async function beforeFirstPublish<T>(
   contextGraphId: string,
   step: () => Promise<T>,
-  isBeingRegistered = (error: unknown): boolean => error instanceof ContextGraphRegistrationInFlightError,
+  isBeingRegistered = (error: unknown): boolean => error instanceof ContextGraphRegistrationInFlightError
+    || isContextGraphNameHashAmbiguous(error),
 ): Promise<T> {
   try {
     return await step();
@@ -30,11 +36,40 @@ export async function beforeFirstPublish<T>(
   }
 }
 
+/** The graph's id for the check before a registration: `null` for a name with several, which the registration looks at itself. */
+export async function onChainIdBeforeRegistration(lookUp: () => Promise<string | null>): Promise<string | null> {
+  try {
+    return await lookUp();
+  } catch (error) {
+    if (!isContextGraphNameHashAmbiguous(error)) throw error;
+    return null;
+  }
+}
+
+/** After "already registered": does the graph have an id now, from a registration that was faster? */
+export async function hasOnChainIdNow(contextGraphId: string, lookUp: () => Promise<string | null>): Promise<boolean> {
+  try {
+    return Boolean(await lookUp());
+  } catch (error) {
+    if (!isContextGraphNameHashAmbiguous(error)) throw error;
+    throw new ContextGraphNameTakenError(
+      contextGraphId,
+      `this node has it as registered but holds no number for it, and ${severalNumbers(numbersOfName(error))}`,
+    );
+  }
+}
+
 export function contextGraphNotRegisteredError(contextGraphId: string, cause?: unknown): Error {
-  return Object.assign(
-    new Error(`Context graph "${contextGraphId}" is not registered on-chain.`, cause === undefined ? undefined : { cause }),
-    { code: CG_NOT_REGISTERED_CODE },
-  );
+  const message = isContextGraphNameHashAmbiguous(cause)
+    ? `Context graph "${contextGraphId}" is not registered on-chain from this node: its name has more than one number there. ` +
+      'Register it on this node first, which uses the one that is not retired.'
+    : `Context graph "${contextGraphId}" is not registered on-chain.`;
+  return Object.assign(new Error(message, cause === undefined ? undefined : { cause }), { code: CG_NOT_REGISTERED_CODE });
+}
+
+/** Did `beforeFirstPublish` fail because the graph's name has several numbers on chain? */
+export function isNameWithSeveralNumbers(error: unknown): boolean {
+  return error instanceof Error && isContextGraphNameHashAmbiguous(error.cause);
 }
 
 /**

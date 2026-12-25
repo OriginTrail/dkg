@@ -4,6 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DkgDaemonClient, DkgDaemonHttpError, DkgDaemonOutcomeUnknownError } from '../src/dkg-client.js';
 
+// The addresses that this computer has in these tests.
+vi.mock('node:os', async (original) => ({
+  ...await original<typeof import('node:os')>(),
+  networkInterfaces: () => ({ en0: [
+    { family: 'IPv4', address: '192.0.2.44' }, { family: 'IPv6', address: '2001:db8::44', scopeid: 0 },
+  ] }),
+}));
+
 describe('DkgDaemonClient', () => {
   let client: DkgDaemonClient;
   let originalFetch: typeof fetch;
@@ -59,6 +67,25 @@ describe('DkgDaemonClient', () => {
       expect(token('http://192.0.2.8:9300')).toBeUndefined();
       expect(new DkgDaemonClient({ baseUrl: 'http://node.example:9200', dkgHome: home, apiToken: 'chosen' })
         .getAuthToken()).toBe('chosen');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the token of a node home at the addresses of this computer, whatever the home names', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dkg-client-home-'));
+    const token = (baseUrl: string) => new DkgDaemonClient({ baseUrl, dkgHome: home }).getAuthToken();
+    try {
+      writeFileSync(join(home, 'auth.token'), 'home-token\n');
+      for (const config of [undefined, { apiHost: '0.0.0.0' }, { apiHost: '192.0.2.7', apiPort: 9300 }]) {
+        if (config) writeFileSync(join(home, 'config.json'), JSON.stringify(config));
+        for (const own of ['http://0.0.0.0:9200', 'http://[::]:9200', 'http://192.0.2.44:9200', 'http://[2001:db8::44]:9200']) {
+          expect(token(own)).toBe('home-token');
+        }
+        for (const other of ['http://192.0.2.45:9200', 'http://[2001:db8::45]:9200', 'http://192.0.2.44.example.com:9200']) {
+          expect(token(other)).toBeUndefined();
+        }
+      }
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

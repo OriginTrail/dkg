@@ -61,7 +61,7 @@ Named Knowledge Assets use the lifecycle route family below. The active publishi
 |---|---|
 | Create/open WM draft | `POST /api/knowledge-assets` |
 | Write RDF quads | `POST /api/knowledge-assets/{name}/wm/write` |
-| Import a document | `POST /api/knowledge-assets/{name}/wm/import-file` |
+| Import a document | `POST /api/knowledge-assets/{name}/wm/import-file` (replaces the asset's WM draft; `409`, with the asset unchanged, while it is finalized, shared or published: discard a finalized draft that was never shared, or reopen the asset with `wm/pull-from` first) |
 | Check import status | `GET /api/knowledge-assets/{name}/wm/extraction-status` |
 | Finalize/seal | `POST /api/knowledge-assets/{name}/wm/finalize` |
 | Share WM to SWM | `POST /api/knowledge-assets/{name}/swm/share` |
