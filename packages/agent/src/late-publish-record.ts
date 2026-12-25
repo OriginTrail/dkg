@@ -21,7 +21,7 @@ import {
 import {
   VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, computePrivateRootV10, isDefinitivePreAcceptanceSendFailure,
   readConfirmedGraphKnowledgeAssetMetadataEnvelope, withKeyedLocks,
-  type AsyncKnowledgeAssetVmPublishRecoveryInput, type KnowledgeAssetVmPublishRequest, type PhaseCallback,
+  type AsyncKnowledgeAssetVmPublishRecoveryInput, type DKGPublisher, type KnowledgeAssetVmPublishRequest, type PhaseCallback,
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, PrivateContentStore, deleteByPatternWithoutCount } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
@@ -71,7 +71,7 @@ interface Runtime {
   /** How many of this node's own requests publish the asset right now. */
   readonly publishing: Map<string, number>;
   /** By asset: the publish that runs now, see {@link onePublishAtATime}. */
-  readonly running: Map<string, { readonly content: string; readonly result: Promise<unknown> } | 'queued'>;
+  readonly running: Map<string, { readonly content: string; readonly publisher: DKGPublisher; readonly result: Promise<unknown> } | 'queued'>;
   storeIsEmpty: boolean;
   settling: boolean;
   turns: number;
@@ -104,27 +104,33 @@ const errorText = (error: unknown): string => error instanceof Error ? error.mes
 const bareRoot = (root?: string | null): string | undefined => root?.toLowerCase().replace(/^0x/, '') || undefined;
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
 
-const versionOf = (seal: SealedContent): string => `${BigInt(seal.assertionVersion!)} ${bareRoot(ethers.hexlify(seal.merkleRoot))}`;
+/** What a request publishes, and how: two that differ in this would pay for different publishes. */
+const contentOf = (seal: SealedContent, opts?: FinalizedAssertionVmPublishOptions): string => [
+  BigInt(seal.assertionVersion!), bareRoot(ethers.hexlify(seal.merkleRoot)),
+  opts?.publishEpochs, opts?.pricingPolicy, opts?.publisherNodeIdentityIdOverride,
+].join(' ');
 
 /**
  * Publish an asset unless this node is publishing it already: two requests can wait for the same registration, or
  * arrive together, and each would sign a transaction. `publish` calls `claim` once it knows the content, before its
- * first step. A result there is that of the running publish of the same content, to be returned as it is, also when
- * it fails; other content is refused for now.
+ * first step. A result there is that of the running publish of the same content with the same options, to be returned
+ * as it is, also when it fails; anything else is refused for now.
  */
 export async function onePublishAtATime<T>(
-  agent: DKGAgent, publish: (claim: (seal: SealedContent) => Promise<T> | undefined) => Promise<T>,
+  agent: DKGAgent, opts: FinalizedAssertionVmPublishOptions | undefined,
+  publish: (claim: (seal: SealedContent) => Promise<T> | undefined) => Promise<T>,
 ): Promise<T> {
   const { running } = runtimeOf(agent);
+  const publisher = opts?.publisherOverride ?? agent.publisher;
   let claimed: string | undefined;
   const result: Promise<T> = publish((seal) => {
     const other = running.get(seal.kaUal!);
     if (!other) {
       claimed = seal.kaUal!;
-      running.set(claimed, { content: versionOf(seal), result });
+      running.set(claimed, { content: contentOf(seal, opts), publisher, result });
       return undefined;
     }
-    if (other === 'queued' || other.content !== versionOf(seal)) throw publishInProgress(seal.kaUal!);
+    if (other === 'queued' || other.content !== contentOf(seal, opts) || other.publisher !== publisher) throw publishInProgress(seal.kaUal!);
     return other.result as Promise<T>;
   });
   try {
