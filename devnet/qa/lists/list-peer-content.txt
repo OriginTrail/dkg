@@ -1,0 +1,2 @@
+devnet 6
+run peer-content 1500 node devnet/qa/peer-content.mjs
