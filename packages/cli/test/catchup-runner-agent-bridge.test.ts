@@ -9,7 +9,7 @@ vi.mock('node:worker_threads', async (importOriginal) => ({
 
 // The real admission predicate, so bridge doubles select through the agent's
 // own filter rather than a test copy of it.
-const { DKGAgent: RealDKGAgent } = await import('@origintrail-official/dkg-agent');
+const { DKGAgent: RealDKGAgent, skippedDurableSync } = await import('@origintrail-official/dkg-agent');
 describe('WorkerCatchupRunner agent bridge', () => {
   it('does not report a bootstrap-hint peer as the catch-up authority', async () => {
     const { agent, resolutionCalls } = bridgeAgent();
@@ -327,9 +327,9 @@ describe('WorkerCatchupRunner agent bridge', () => {
         recoveryCalls.push(args);
         return { result: { insertedTriples: 3 } };
       },
-    });
+    }, id => legacySyncAllowed.get(id) === true);
 
-    const notAttempted = { kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' };
+    const notAttempted = skippedDurableSync('catalog-authoritative');
     expect((await invokeThroughBridge(agent, 'syncDurable', ['peer-a', 'cg-catalog'])).result)
       .toEqual(notAttempted);
     expect((await invokeThroughBridge(agent, 'syncDurableRecovery', ['peer-a', 'cg-catalog'])).result)
@@ -354,7 +354,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
         recoveryCalls.push(args);
         return { result: { insertedTriples: 2 } };
       },
-    });
+    }, privateMember);
 
     await invokeThroughBridge(agent, 'syncDurable', ['peer-curator', 'cg-private-member']);
     const recovered = await invokeThroughBridge(
@@ -365,7 +365,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(recovered.result).toEqual({ insertedTriples: 2 });
 
     const outsider = await invokeThroughBridge(agent, 'syncDurable', ['peer-curator', 'cg-outsider']);
-    expect(outsider.result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' });
+    expect(outsider.result).toEqual(skippedDurableSync('catalog-authoritative'));
     expect(calls.durable).toHaveLength(1);
     expect(privateMember).toHaveBeenCalledWith('cg-outsider');
   });
@@ -379,11 +379,11 @@ describe('WorkerCatchupRunner agent bridge', () => {
       // current authenticated decision must win for both worker operations.
       resolveRfc64CatalogReceiverAuthorityV1: () => ({ legacySyncAllowed: true }),
       syncDurableRecoveryContextGraph: recovery,
-    });
+    }, admission);
 
     const refused = await invokeThroughBridge(agent, 'syncDurable', ['peer', 'cg-refused']);
     const refusedRecovery = await invokeThroughBridge(agent, 'syncDurableRecovery', ['peer', 'cg-refused']);
-    expect(refused.result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' });
+    expect(refused.result).toEqual(skippedDurableSync('catalog-authoritative'));
     expect(refusedRecovery.result).toEqual(refused.result);
     expect(calls.durable).toEqual([]);
     expect(recovery).not.toHaveBeenCalled();

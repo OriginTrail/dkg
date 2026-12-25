@@ -3,6 +3,7 @@ import { createOperationContext } from '@origintrail-official/dkg-core';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/index.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
+import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import { createSyncWorkAdmission, type SyncWorkAdmission } from '../src/sync/work-admission.js';
 import type { SyncPageResult } from '../src/sync/requester/page-fetch.js';
 
@@ -53,16 +54,101 @@ it('keeps numeric snapshot counters on clean public detailed-sync and no-peer ca
   });
   try {
     await agent.start();
+    const durable = await agent.syncFromPeerDetailed('unused-peer', ['empty-cg']);
+    expect(durable).toMatchObject({ notAttempted: 'durable-disabled', insertedTriples: 0, complete: false });
+    const candidateProbe = vi.spyOn(agent.networkAdmissionCoordinator, 'ensureAdmitted');
+    const admission = vi.spyOn(agent, 'ensurePeerAdmittedForRecovery');
+    const connection = vi.spyOn(agent, 'ensurePeerConnected');
+    const candidate = '12D3KooWPvHB21rJUKQuPb7sZDCyveJmtsL3PryNN3y99n6hqRNh';
+    const recovery = await agent.syncDurableRecoveryContextGraph('empty-cg', {
+      candidatePeerIds: [candidate], candidatesAreSyncCapable: true,
+    });
+    expect(candidateProbe.mock.calls.some(([peer]) => peer === candidate)).toBe(false);
+    expect(admission).not.toHaveBeenCalled();
+    expect(connection).not.toHaveBeenCalled();
+    expect(recovery).toMatchObject({
+      outcome: 'no-progress', result: { notAttempted: 'durable-disabled', complete: false }, slices: 0, peerResults: [],
+    });
     const detailed = await agent.syncSharedMemoryFromPeerDetailed('unused-peer', ['empty-cg']);
     const catchup = await agent.syncContextGraphFromConnectedPeers('empty-cg', { includeSharedMemory: true });
     expect({
       detailed: detailed.snapshotPlaneIncomplete,
       catchup: catchup.diagnostics?.sharedMemory.snapshotPlaneIncomplete,
     }).toEqual({ detailed: 0, catchup: 0 });
+    expect(detailed.notAttempted).toBe('durable-disabled');
     expect(detailed.localYield).toBeUndefined();
     expect(catchup.diagnostics?.sharedMemory.localYield).toBeUndefined();
   } finally {
     await agent.stop();
     vi.unstubAllEnvs();
+  }
+});
+
+it('skips graph-owned recovery before candidate setup when the catalog refuses legacy sync', async () => {
+  vi.stubEnv('DKG_DURABLE_SYNC_ENABLED', '1');
+  const agent = await DKGAgent.create({
+    name: 'CatalogRecoveryGate', listenHost: '127.0.0.1',
+    chainAdapter: new MockChainAdapter(), rfc64CatalogActivation: { enabled: false },
+  });
+  try {
+    await agent.start();
+    const catalog = vi.spyOn(agent, 'canUseLegacyDurableSyncForContextGraphV1').mockResolvedValue(false);
+    const admit = vi.spyOn(agent, 'ensurePeerAdmittedForRecovery').mockResolvedValue(true);
+    const round = vi.spyOn(agent, 'runGraphOwnedDurableRecoveryRound');
+    const candidate = '12D3KooWPvHB21rJUKQuPb7sZDCyveJmtsL3PryNN3y99n6hqRNh';
+    const recovery = await agent.syncDurableRecoveryContextGraph('catalog-cg', {
+      candidatePeerIds: [candidate], candidatesAreSyncCapable: true, restrictToCandidatePeerIds: true,
+    });
+    expect(catalog).toHaveBeenCalledWith('catalog-cg');
+    expect(recovery).toMatchObject({ outcome: 'no-progress', slices: 0, peerResults: [],
+      result: { notAttempted: 'catalog-authoritative', insertedTriples: 0, complete: false } });
+    expect(await agent.syncFromPeerDetailed(candidate, ['catalog-cg'])).toMatchObject({
+      notAttempted: 'catalog-authoritative', insertedTriples: 0, complete: false,
+    });
+    expect(await agent.syncFromPeerDetailed(candidate, [])).toMatchObject({ notAttempted: true });
+    expect(admit).not.toHaveBeenCalled();
+    expect(round).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+    await agent.stop();
+  }
+});
+
+it('lets an approved private member through both durable paths and turns an outsider away before any request', async () => {
+  vi.stubEnv('DKG_DURABLE_SYNC_ENABLED', '1');
+  const agent = await DKGAgent.create({
+    name: 'PrivateMemberDurableGate', listenHost: '127.0.0.1',
+    chainAdapter: new MockChainAdapter(), rfc64CatalogActivation: { enabled: false },
+  });
+  try {
+    await agent.start();
+    // Only the inputs of the decision are replaced, and the transfers behind it.
+    agent.config.rfc64CatalogExecutionPlan = { ...agent.config.rfc64CatalogExecutionPlan, killSwitchActive: false };
+    vi.spyOn(agent, 'resolveRfc64CatalogReceiverAuthorityV1').mockReturnValue({ legacySyncAllowed: false } as never);
+    vi.spyOn(agent, 'rfc64PrivateRootSwmOnLegacyLaneV1').mockImplementation(async id => id === 'member-cg');
+    vi.spyOn(agent, 'ensurePeerAdmittedForRecovery').mockResolvedValue(true);
+    vi.spyOn(agent, 'ensurePeerConnected').mockResolvedValue(undefined as never);
+    const complete = { ...createIncompleteDurableSyncResult(), complete: true };
+    const round = vi.spyOn(agent, 'runGraphOwnedDurableRecoveryRound').mockResolvedValue({
+      result: complete, decision: { strategy: 'legacy' }, admission: 'work-started',
+    });
+    const transfer = vi.spyOn(agent, 'runLegacyDurableSync').mockResolvedValue(complete);
+    const candidate = '12D3KooWPvHB21rJUKQuPb7sZDCyveJmtsL3PryNN3y99n6hqRNh';
+    const recover = (id: string) => agent.syncDurableRecoveryContextGraph(id, {
+      candidatePeerIds: [candidate], candidatesAreSyncCapable: true, restrictToCandidatePeerIds: true,
+    });
+
+    expect((await recover('outsider-cg')).result).toMatchObject({ notAttempted: 'catalog-authoritative' });
+    expect(await agent.syncFromPeerDetailed(candidate, ['outsider-cg'])).toMatchObject({ notAttempted: 'catalog-authoritative' });
+    expect(round).not.toHaveBeenCalled();
+    expect(transfer).not.toHaveBeenCalled();
+
+    expect(await recover('member-cg')).toMatchObject({ outcome: 'terminal', slices: 1, peerId: candidate });
+    expect((await agent.syncFromPeerDetailed(candidate, ['member-cg'])).notAttempted).toBeUndefined();
+    expect(round).toHaveBeenCalledOnce();
+    expect(transfer).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllEnvs();
+    await agent.stop();
   }
 });

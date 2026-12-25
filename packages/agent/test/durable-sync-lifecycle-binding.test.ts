@@ -2515,7 +2515,7 @@ describe('agent composition of the owner exact request', () => {
     });
     const node = { stopSignal: new AbortController().signal };
     const exact = vi.fn(async () => ({ disposition, admission, result: { ...createIncompleteDurableSyncResult(), complete } }));
-    const agentLike: any = { node, syncExactKnowledgeAssetsFromPeerDetailed: exact };
+    const agentLike: any = { node, config: { durableSyncEnabled: true }, syncExactKnowledgeAssetsFromPeerDetailed: exact };
     await LifecycleSyncMethods.prototype.syncDurableRecoveryContextGraph.call(agentLike, contextGraphId);
     return { execute, exact, node };
   }

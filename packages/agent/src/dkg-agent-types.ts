@@ -1185,15 +1185,7 @@ export interface CatchupSyncDiagnostics {
   sharedMemory: SwmCatchupDiagnostics;
 }
 
-export interface DurableSyncResult extends DurableSyncDiagnostics {
-  insertedTriples: number;
-  deniedPhases: number;
-  /**
-   * True only when every requested Context Graph reached a verified terminal state.
-   * Committed-prefix counters remain observable even when the whole run is incomplete.
-   */
-  complete: boolean;
-}
+export type { DurableSyncCounters, DurableSyncResult } from './sync/durable-sync-result.js';
 
 // ── DKGAgent configuration ──────────────────────────────────────────
 

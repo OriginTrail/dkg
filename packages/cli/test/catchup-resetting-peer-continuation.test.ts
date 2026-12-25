@@ -4,7 +4,7 @@ import { runCatchupThroughBridge } from './helpers/catchup-runner-worker-test-ha
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   emptySharedMemorySyncResult,
-  sharedMemoryPeerDeliveriesFor,
+  sharedMemoryPeerDeliveriesFor, skippedDurableSync,
   type DKGAgent,
   type SharedMemorySyncResult,
 } from '@origintrail-official/dkg-agent';
@@ -205,7 +205,10 @@ function catchupNode(node: {
     listAdmittedConnectedPeers: async () => PEERS.map((peerId) => ({ toString: () => peerId })),
     selectCatchupPeers: (peers: Array<{ toString(): string }>) => peers,
     waitForSyncProtocol: async () => true,
-    syncDurableRecoveryContextGraph: async () => {
+    async syncDurableRecoveryContextGraph(id: string) {
+      if (!this.resolveRfc64CatalogReceiverAuthorityV1(id).legacySyncAllowed) {
+        return { result: skippedDurableSync('catalog-authoritative') };
+      }
       durableCalls += 1;
       return { result: createIncompleteDurableSyncResult() };
     },

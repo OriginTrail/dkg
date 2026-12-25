@@ -1,3 +1,4 @@
+import { stubSelectedSwmRetry } from './_helpers/stub-selected-swm-retry.js';
 import { stubDurableSync } from './_helpers/stub-durable-sync.js';
 import { describe, expect, it } from 'vitest';
 import { PeerCapabilityRegistry } from '../src/p2p/peer-capability.js';
@@ -154,10 +155,7 @@ describe('sync-on-connect accounting', () => {
       getConnections: () => [],
     };
     agent.selectedSwmBootstrapAdmission.request(PEER_A, ['selected-cg']);
-    agent.trySelectedSwmRetryFromPeer = async (
-      _peerId: string,
-      onSyncAccounting?: (outcome: { fresh: boolean; progress?: boolean }) => void,
-    ) => runSelectedSharedMemoryRetry({
+    stubSelectedSwmRetry(agent).mockImplementation(async (_peerId, onSyncAccounting) => runSelectedSharedMemoryRetry({
       signal: ACTIVE_SYNC_LIFETIME,
       remotePeer: PEER_A,
       syncingPeers: new InMemoryPeerSyncLease(),
@@ -184,7 +182,7 @@ describe('sync-on-connect accounting', () => {
         if (outcome) onSyncAccounting?.(outcome);
       },
       logInfo: noopLog,
-    });
+    }));
 
     await agent.attemptSelectedSwmRetryWithReconcilerAccounting(PEER_A, {
       connected: true,
