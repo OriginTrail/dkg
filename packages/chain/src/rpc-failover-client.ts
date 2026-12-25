@@ -48,6 +48,7 @@ import { type RpcReadDescriptor, createRpcReadDescriptor, type RpcReadDescriptor
 export { type RpcReadDescriptor, createRpcReadDescriptor, rpcReadDescriptor, type RpcReadDescriptorInput, type ReadOpts } from './rpc-read-descriptor.js';
 import { bufferedGasLimit, wantsGasLimitBuffer, type GasLimitBufferOptions } from './gas-limit-buffer.js';
 import { EndpointBehindError, type NonceWait } from './sent-nonces.js';
+import { endpointsHoldTransaction, isNonceTooLowError } from './transaction-lookup.js';
 import { JsonRpcProvider, Contract, ethers } from 'ethers';
 import type { EvmSigner } from './evm-signer.js';
 import { withSpan, getMetrics } from '@origintrail-official/dkg-core';
@@ -593,9 +594,10 @@ export class RpcFailoverClient {
    * #3591 — callers re-run a job on a refusal for funds, because it proves the transaction never
    * took effect. An endpoint can accept a transaction and lose its answer while the next one, which
    * may lag behind it, still refuses the same bytes. So a refusal surfaces only when no earlier
-   * attempt may have been accepted; otherwise the loop goes on and the outcome stays unknown.
+   * attempt may have been accepted; otherwise the loop goes on and the outcome stays unknown. A nonce
+   * refused as used may then be this transaction's own: it counts as sent if an endpoint holds it.
    */
-  async broadcast(signedTx: string, txHash: string, label: string): Promise<void> {
+  async broadcast(signedTx: string, txHash: string, label: string, sentBefore = false /* by an earlier pass, perhaps */): Promise<void> {
     const chainId = this.chainId();
     return withSpan(
       'chain.tx_submit',
@@ -630,7 +632,9 @@ export class RpcFailoverClient {
               noteRpcServed(`${label} broadcast`, endpoint.rpcUrl, { mode: 'write' });
               return;
             } catch (err) {
-              if (isKnownTransactionError(err)) {
+              const nonceUsed = isNonceTooLowError(err);
+              if (isKnownTransactionError(err)
+                || (nonceUsed && (mayHaveBeenAccepted || sentBefore) && await endpointsHoldTransaction(this, txHash))) {
                 // Already-known / already-mined tx is success for our purposes.
                 span.setAttribute('dkg.tx_hash', txHash);
                 span.addEvent('broadcast.already_known', { attempt: i + 1 });
@@ -655,13 +659,13 @@ export class RpcFailoverClient {
                 }
                 throw err;
               }
-              const refusedAfterPossibleAcceptance = mayHaveBeenAccepted && isInsufficientFundsError(err);
+              const refusedAfterPossibleAcceptance = mayHaveBeenAccepted && (nonceUsed || isInsufficientFundsError(err));
               if (!refusedAfterPossibleAcceptance && !isRpcEndpointFailoverEligible(err)) {
                 this.recordRpcOutcome('eth_sendRawTransaction', this.rpcOutcome(err), { retryable: false });
                 throw err;
               }
               if (refusedAfterPossibleAcceptance) {
-                noteRefusalAfterPossibleAcceptance(`${label} broadcast`, txHash);
+                noteRefusalAfterPossibleAcceptance(`${label} broadcast`, txHash, nonceUsed);
               } else {
                 mayHaveBeenAccepted ||= sendStarted && broadcastAttemptMayHaveBeenAccepted(err);
                 lastRetryable = err;

@@ -1697,8 +1697,9 @@ export class EVMChainAdapterBase {
     signedTx: string,
     txHash: string,
     label: string,
+    sentBefore = false,
   ): Promise<void> {
-    return this.rpcFailover.broadcast(signedTx, txHash, label);
+    return this.rpcFailover.broadcast(signedTx, txHash, label, sentBefore);
   }
 
   /**
@@ -2025,7 +2026,7 @@ export class EVMChainAdapterBase {
     label: string,
   ): Promise<void> {
     return retryBroadcastEndpointSet(
-      () => this.broadcastSignedTransactionWithFailover(signedTx, txHash, label),
+      (sentBefore) => this.broadcastSignedTransactionWithFailover(signedTx, txHash, label, sentBefore),
     );
   }
 
