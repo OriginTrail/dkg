@@ -4,6 +4,7 @@ export type { CoreChainCacheRegistry } from './core-chain-cache-registry.js';
 export { createEvmCoreChainCacheRegistry, CORE_CHAIN_CACHE_MAX_RPC_ENDPOINTS } from './evm-core-chain-cache.js';
 export * from './chain-adapter.js';
 export { ContextGraphNameHashAmbiguousError, isContextGraphNameHashAmbiguous } from './context-graph-name-hash-resolver.js';
+export { RpcEndpointBehindError } from './created-challenge-read.js';
 export { RpcUsageScope } from './rpc-usage-scope.js';
 export {
   CONTEXT_GRAPH_AUTHORITY_INDEX_SNAPSHOT_MAX_BYTES,
