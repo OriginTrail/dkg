@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { withMaterializationLocks } from '@origintrail-official/dkg-publisher';
+import { removeCopyOfReplacedVersion, withMaterializationLocks } from '@origintrail-official/dkg-publisher';
 import { storeLaneInflightLimit, type AtomicAssetReplacement, type QueryOptions, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { VerifiedGraphScopedAsset, GraphScopedMaterializationOutcome } from './graph-scoped-materialization.js';
 import { prepareGraphScopedReplacementUnderLock } from './graph-scoped-replacement.js';
@@ -43,6 +43,11 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
     assertCurrent();
     if (params.unchanged && held === replacements.length && !params.shouldQuarantineCommitted?.()) {
       return params.unchanged();
+    }
+    for (const asset of assets) {
+      await removeCopyOfReplacedVersion(params.store, asset);
+      // A run cancelled meanwhile stops here, with the version the node holds still in place.
+      assertCurrent();
     }
     // Once dispatched, publication and any quarantine drain under every lock.
     const { signal: _signal, ...commitOptions } = options;
