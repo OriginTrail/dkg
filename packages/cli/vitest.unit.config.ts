@@ -364,6 +364,7 @@ export default defineConfig({
           'test/knowledge-asset-pull-recovery.test.ts',
           'test/knowledge-assets-sub-graph-refusal.test.ts',
           'test/expired-share-write-route.test.ts',
+          'test/import-file-over-finished-asset.test.ts',
           'test/import-artifact-routes.test.ts',
           'test/shared-memory-catchup-durable.test.ts',
           'test/skill-endpoint.test.ts',
