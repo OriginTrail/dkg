@@ -119,6 +119,7 @@ import {
   type EvmChainIndexContract,
 } from './evm-chain-index-runtime.js';
 import { EvmChainIndexRuntimeOwner } from './evm-chain-index-runtime-owner.js';
+import { acquireEvmEventScanHorizonLease } from './evm-event-scan-horizon-lease.js';
 // The tick cadence resolver lives with the projection cache because `T` is ONE
 // number on this node: the cache's answer lifetime and the log tick's interval.
 import {
@@ -4500,95 +4501,16 @@ export class EVMChainAdapterBase {
     return this.readTipProvider('getBlockNumber', (p) => p.getBlockNumber());
   }
 
-  /**
-   * Borrow the ONE log's conservative upper bound for publisher event lanes.
-   * Every uncertainty returns `undefined`; the lane runner then performs its
-   * original live head read. The exact contract handle, address, topics and
-   * binding generation are fenced across the await so a Hub rotation or
-   * runtime rebuild cannot lend a retired generation's horizon.
-   *
-   * The two ContextGraphStorage lanes are fenced on that contract;
-   * `KnowledgeAssetUpdated` on DKGKnowledgeAssets, whose rows the log indexes
-   * in its `knowledge-asset` family.
-   */
+  /** Borrow the ONE log's upper bound for a publisher event lane; see evm-event-scan-horizon-lease.ts. */
   async acquireEventScanHorizonLease(
     eventTypes: readonly string[],
   ): Promise<EventScanHorizonLease | undefined> {
-    if (eventTypes.length !== 1) return undefined;
-    const eventType = eventTypes[0] === 'ContextGraphCreated'
-      ? 'ContextGraphCreated' as const
-      : eventTypes[0] === 'KnowledgeAssetRegisteredToContextGraph'
-        ? 'KnowledgeAssetRegisteredToContextGraph' as const
-        : eventTypes[0] === 'KnowledgeAssetUpdated'
-          ? 'KnowledgeAssetUpdated' as const
-          : undefined;
-    if (eventType === undefined) return undefined;
-
-    const currentContract = (): Contract | undefined => (
-      eventType === 'KnowledgeAssetUpdated'
-        ? this.contracts.knowledgeAssetStorage
-        : this.contracts.contextGraphStorage
-    );
-    const binding = this.chainEventLogBinding;
-    const readLease = binding?.readEventScanLease;
-    const contract = currentContract();
-    if (binding === undefined || readLease === undefined || contract === undefined) {
-      return undefined;
-    }
-
-    let address: string;
-    let topic0: string | undefined;
-    try {
-      address = (await contract.getAddress()).toLowerCase();
-      topic0 = contract.interface.getEvent(eventType)?.topicHash.toLowerCase();
-    } catch {
-      return undefined;
-    }
-    if (topic0 === undefined) return undefined;
-
-    try {
-      const logLease = await readLease.call(binding, eventType === 'KnowledgeAssetUpdated'
-        ? { eventType, knowledgeAssetStorageAddress: address, topic0 }
-        : { eventType, contextGraphStorageAddress: address, topic0 });
-      if (
-        logLease === undefined
-        || !this.chainEventLogBindingIsCurrent(binding)
-        || currentContract() !== contract
-        || !Number.isSafeInteger(logLease.throughBlockNumber)
-        || logLease.throughBlockNumber < 0
-      ) return undefined;
-
-      const contractGenerationHolds = async (): Promise<boolean> => {
-        if (
-          !this.chainEventLogBindingIsCurrent(binding)
-          || currentContract() !== contract
-        ) return false;
-        try {
-          const currentAddress = (await contract.getAddress()).toLowerCase();
-          const currentTopic0 = contract.interface
-            .getEvent(eventType)?.topicHash.toLowerCase();
-          return this.chainEventLogBindingIsCurrent(binding)
-            && currentContract() === contract
-            && currentAddress === address
-            && currentTopic0 === topic0;
-        } catch {
-          return false;
-        }
-      };
-      if (!await contractGenerationHolds()) return undefined;
-
-      return Object.freeze({
-        throughBlockNumber: logLease.throughBlockNumber,
-        blocksBehindHead: logLease.blocksBehindHead,
-        holds: async (): Promise<boolean> => {
-          if (!await contractGenerationHolds()) return false;
-          if (!await logLease.holds()) return false;
-          return contractGenerationHolds();
-        },
-      });
-    } catch {
-      return undefined;
-    }
+    return acquireEvmEventScanHorizonLease({
+      isInitialized: () => this.initialized,
+      contracts: () => this.contracts,
+      hubBindingGeneration: () => this.hubBindingGeneration,
+      chainEventLog: () => this.chainEventLogBinding,
+    }, eventTypes);
   }
 
   getProvider(): JsonRpcProvider {
