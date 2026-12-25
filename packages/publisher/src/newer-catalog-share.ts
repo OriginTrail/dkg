@@ -3,10 +3,10 @@
 /**
  * A newer share of an asset that the cleanup after a publication has to leave.
  *
- * Without a head: a version that the signed catalog brought. The catalog receiver replaces an asset's shared graph together with the author's seal in the
- * graph's catalog metadata, and writes no shared-memory head. A cleanup that asks only the head
- * would take a version the author shared while an older one was waiting for the chain for the
- * older one, and remove it.
+ * Without a head: a version that the signed catalog brought. The catalog receiver replaces an
+ * asset's shared graph together with the author's seal in the graph's catalog metadata, and writes
+ * no shared-memory head. A cleanup that asks only the head would take a version the author shared
+ * while an older one was waiting for the chain for the older one, and remove it.
  *
  * With a head of the published version: a share that was made while the publication waited for the
  * chain. Only a confirmed version counts the number up, so it has the number of the publication.

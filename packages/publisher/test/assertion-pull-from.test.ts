@@ -501,6 +501,31 @@ describe('rootless assertionPullFrom', () => {
       .toEqual(new Set(finalized.privateQuads.map(key)));
   });
 
+  it.each([
+    ['other public content', [q(ENTITY_3, SCHEMA, '"Carol"')], false],
+    ['the same public content', [q(ENTITY_1, SCHEMA, '"Alice"'), q(ENTITY_2, SCHEMA, '"Bob"')], false],
+    ['other public content, opened again after a first try broke off', [q(ENTITY_3, SCHEMA, '"Carol"')], true],
+  ])('opens a share without private content beside the private part of a publish with its number (%s)', async (_what, publicQuads, brokeOff) => {
+    const { publisher, store } = await makePublisher();
+    const secret = [q(ENTITY_1, 'urn:test:secret', '"for the owner"')];
+    const published = await seedShared(publisher, store, { privateQuads: secret });
+    // While its publish waits for the chain, the author takes the private content out and shares again.
+    await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    await publisher.assertionDiscard(CG, NAME, AGENT);
+    await seedShared(publisher, store, { publicQuads });
+    // The confirmed publish then stores its own private part, which belongs to the version number.
+    await new PrivateContentStore(store, new GraphManager(store)).replaceKnowledgeAssetPrivateTriples(
+      CG, createGraphKnowledgeAssetScope(published.kaUal, published.assertionVersion), secret,
+    );
+    if (brokeOff) await interruptClear(publisher, store, 4);
+
+    const opened = await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+
+    expect(opened).toMatchObject({ seededPublic: publicQuads.length, seededPrivate: 0 });
+    expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(publicQuads.map(key).sort());
+    expect(await publisher.assertionQueryPrivate(CG, NAME, AGENT)).toEqual([]);
+  });
+
   it('re-opens a fully private KA without inventing a public root', async () => {
     const { publisher, store } = await makePublisher();
     const finalized = await seedShared(publisher, store, {
