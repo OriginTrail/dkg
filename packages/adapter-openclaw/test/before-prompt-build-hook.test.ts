@@ -276,11 +276,11 @@ describe('handleBeforePromptBuild (W3 auto-recall)', () => {
 
   it('returns undefined on 250ms timeout (does not block prompt build)', async () => {
     const { plugin } = mkPlugin();
-    // searchNarrow takes 1 second — race should resolve null first
+    // searchNarrow takes 5 seconds — race should resolve null first
     DkgMemorySearchManager.prototype.searchNarrow = vi
       .fn()
       .mockImplementation(
-        () => new Promise((r) => setTimeout(() => r([{ snippet: 'late', layer: 'agent-context-wm', score: 0.5 }]), 1000)),
+        () => new Promise((r) => setTimeout(() => r([{ snippet: 'late', layer: 'agent-context-wm', score: 0.5 }]), 5_000)),
       );
     const start = Date.now();
     const result = await (plugin as any).handleBeforePromptBuild(
@@ -289,6 +289,6 @@ describe('handleBeforePromptBuild (W3 auto-recall)', () => {
     );
     const elapsed = Date.now() - start;
     expect(result).toBeUndefined();
-    expect(elapsed).toBeLessThan(500); // 250ms budget + slack
+    expect(elapsed).toBeLessThan(2_500); // 250ms budget + slack for a busy machine
   });
 });

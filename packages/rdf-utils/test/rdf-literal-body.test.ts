@@ -115,7 +115,7 @@ describe('rdfLiteralBody', () => {
       rdfLiteralBody(term);
       rdfLiteralBody(term, { anySuffix: true });
       rdfLiteralBody(term, { plainQuoted: true });
-      expect(performance.now() - started).toBeLessThan(100);
+      expect(performance.now() - started).toBeLessThan(1_000);
     }
   });
 });

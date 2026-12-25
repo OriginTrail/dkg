@@ -55,6 +55,7 @@ import { join } from 'node:path';
 import { ethers } from 'ethers';
 import type { DKGAgent } from '../src/index.js';
 import { holdsAuthoritativePublicDefinitionV1 } from '../src/context-graph-meta-confirmation.js';
+import { ownerTieOfferGraph } from '../src/swm/owner-tie-offer.js';
 import {
   CORE_HOSTED_DEFINITION_RETRY_DELAYS_MS,
   coreHostedOwnerPeerTie,
@@ -301,7 +302,8 @@ describe('E2E: a Core that comes to host a registered public graph asks the owne
     });
 
     // The owner's only write before its publish: an assertion shared into the
-    // root, which the catalog owns. The share goes to no follower and no Core.
+    // root, which the catalog owns. The share goes to no follower, and to the
+    // Core only if that follows the graph's topic by then; it refuses it.
     const name = `root-manifest-${RUN}`;
     await owner.assertion.create(contextGraphId, name);
     await owner.assertion.write(
@@ -312,7 +314,11 @@ describe('E2E: a Core that comes to host a registered public graph asks the owne
     await owner.assertion.promote(contextGraphId, name);
     const tied = await pollUntil(() => coreHostedOwnerPeerTie(core, contextGraphId), (peerId) => peerId === owner.peerId, 30_000, 100);
     expect(tied, 'the owner\'s node offered the Core the tie when it shared').toBe(owner.peerId);
-    expect(swmUpdates.mock.calls.filter(([, from]) => from === owner.peerId).length, 'only the offer reached the Core').toBeLessThanOrEqual(1);
+    // The root share, should it get there, is signed by the owner's wallet too and may tie the node before the offer does.
+    const offered = () => swmUpdates.mock.calls.some(([data, from]) => from === owner.peerId && ownerTieOfferGraph(data, from, Date.now()) === contextGraphId);
+    expect(await pollUntil(async () => offered(), Boolean, 30_000, 100), 'the offer reached the Core').toBe(true);
+    const answers = await Promise.all(swmUpdates.mock.calls.flatMap(([, from], i) => (from === owner.peerId ? [swmUpdates.mock.results[i]!.value as Promise<Uint8Array>] : [])));
+    expect(answers.every((answer) => answer.length > 0), 'the Core takes in nothing the owner\'s node sent').toBe(true);
     expect(await holdsCoreHostedOwnerDefinition(core.store, contextGraphId, ownerAddress), 'the Core holds no definition yet').toBe(false);
 
     // POST /api/knowledge-assets/:name/vm/publish: the owner asks the Core for its StorageACK.

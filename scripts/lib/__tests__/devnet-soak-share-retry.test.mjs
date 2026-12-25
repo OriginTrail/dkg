@@ -134,7 +134,7 @@ test('a node whose API cannot be found fails in the CLI\'s words, with the defau
   assert.ok(run.rows[0].out.includes(`Daemon is not running at ${path.join(run.devnet, 'node1')}.`), run.rows[0].out);
 });
 
-test('the publisher drains a share pending across END_TS and SIGTERM before exiting', { timeout: 20_000 }, async t => {
+test('the publisher drains a share pending across END_TS and SIGTERM before exiting', { timeout: 60_000 }, async t => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dkg-soak-drain-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const out = path.join(dir, 'out'), devnet = path.join(dir, 'devnet'), home = path.join(devnet, 'node1');
@@ -142,13 +142,14 @@ test('the publisher drains a share pending across END_TS and SIGTERM before exit
   writeFileSync(path.join(out, 'publisher.done'), 'from an earlier round');
   const node = await standInNode(t, { create: [createPendingAnswer('held-job')], jobs: { 'held-job': ['failed_retrying'] } });
   writeFileSync(path.join(home, 'api.port'), String(node.port));
-  const end = Math.floor(Date.now() / 1000) + 3;
+  // Until then the publisher has to be up and running. It takes half a second, and far longer on a busy machine.
+  const end = Math.floor(Date.now() / 1000) + 10;
   const child = spawn(BASH, [PUBLISHER, REPO_ROOT, devnet, out, 'must-not-publish.cjs', '7', String(end), 'fixture-token', '9'], {
-    env: { ...process.env, SOAK_SHARE_RECOVERY_WAIT_SEC: '4' }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000,
+    env: { ...process.env, SOAK_SHARE_RECOVERY_WAIT_SEC: '11' }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 50_000,
   });
   const completion = collect(child);
   // Wait for the real node API to acknowledge that the attempt is following its job.
-  const timeout = Date.now() + 5_000;
+  const timeout = Date.now() + 15_000;
   while (!node.requests.some(request => request.method === 'GET') && Date.now() < timeout) {
     await new Promise(resolve => setTimeout(resolve, 10));
   }

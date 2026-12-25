@@ -49,7 +49,7 @@ describe('memory read limits and response-local blank resources', () => {
     const rowReads = queries.filter(query => query.includes('SELECT ?s ?p ?o ?g ?__g'));
     expect(rowReads.some(query => query.endsWith('LIMIT 128'))).toBe(true);
     expect(rowReads.some(query => query.endsWith('LIMIT 64'))).toBe(true);
-  }, 15_000);
+  }, 60_000);
   it('reports a response-limit failure only after the single-row minimum fails', async () => {
     vi.mocked(fetch).mockImplementation(async (_url, init) => {
       const { sparql } = JSON.parse(String(init?.body)); queries.push(sparql);

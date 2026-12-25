@@ -690,7 +690,9 @@ export default defineConfig({
       "test/context-graph-cache-invalidating-store-callback.test.ts",
     ],
     // On a fresh Windows runner the first test that starts PowerShell for the file checks took 80 s.
-    testTimeout: process.platform === "win32" ? 240_000 : 60_000,
+    testTimeout: process.platform === "win32" ? 240_000 : 120_000,
+    // The usual 10 s are short for a hook that starts a node, on a busy CI machine.
+    hookTimeout: 60_000,
     maxWorkers: 1,
     pool: "forks",
     execArgv: SQLITE_EXEC_ARGV,

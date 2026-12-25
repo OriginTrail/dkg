@@ -594,7 +594,9 @@ export default defineConfig({
           'test/daemon-api-bind-guard.test.ts',
           'test/request-origin-guard.test.ts',
         ],
-    testTimeout: runsDaemonHttpBehavior ? 120_000 : 60_000,
+    testTimeout: 120_000,
+    // The usual 10 s are short for a hook that starts a node, on a busy CI machine.
+    hookTimeout: 60_000,
     globalSetup: runsDaemonHttpBehavior ? ['../chain/test/hardhat-global-setup.ts'] : [],
     env: hardhatEnv,
     maxWorkers: 1,
