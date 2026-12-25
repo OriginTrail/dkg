@@ -1,0 +1,2 @@
+devnet 6
+run rc11-promote-crash 2400 ./scripts/devnet-test-rc11-promote-crash-recovery.sh
