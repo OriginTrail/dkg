@@ -195,19 +195,30 @@ describe('UpdateHandler graph-scoped updates', () => {
     expect(legacyRoots).toMatchObject({ type: 'boolean', value: false });
   });
 
-  it('names the author from the chain when the asset has a new owner, and keeps the access of the asset', async () => {
-    await seedPriorMetadata();
-    chainAuthor = '0x3333333333333333333333333333333333333333';
+  const NEW_OWNER = '0x3333333333333333333333333333333333333333';
+  const secret: Quad[] = [{ subject: 'urn:secret', predicate: 'urn:p:value', object: '"hidden"', graph: '' }];
+  const former = { policy: ['"allowList"'], peer: ['"original-peer"'], allowed: ['"peer-a"'] };
 
-    await handler.handle(message([{ subject: 'urn:new:a', predicate: 'urn:p:value', object: '"a"', graph: '' }]), 'forwarding-peer');
+  it.each([
+    ['starts with the settings of a new owner, for a version with a private part', NEW_OWNER, secret, { policy: ['"ownerOnly"'], peer: ['"replay-peer"'], allowed: [] }],
+    ['starts with the settings of a new owner, for a version without one', NEW_OWNER, [], { policy: ['"public"'], peer: ['"replay-peer"'], allowed: [] }],
+    ['keeps the settings of the same owner', AUTHOR, secret, former],
+    ['keeps the settings when the record names no author', NEW_OWNER, secret, former],
+  ])('%s', async (what, author, privateQuads, expected) => {
+    await seedPriorMetadata();
+    if (what.includes('no author')) await store.deleteByPattern({ graph: META, subject: UAL, predicate: `${PROV}wasAttributedTo` });
+    chainAuthor = author;
+
+    await handler.handle(message([{ subject: 'urn:new:a', predicate: 'urn:p:value', object: '"a"', graph: '' }], privateQuads), 'forwarding-peer');
 
     const record = await store.query(`SELECT ?p ?o WHERE { GRAPH <${META}> { <${UAL}> ?p ?o } }`);
     const objects = (predicate: string) => record.type === 'bindings'
       ? record.bindings.filter(row => row['p'] === predicate).map(row => row['o']) : [];
     expect(await store.countQuads(vmGraph)).toBe(1);
     expect(objects(`${PROV}wasAttributedTo`)).toEqual([`did:dkg:agent:${chainAuthor}`]);
-    expect(objects(`${DKG}publisherPeerId`)).toEqual(['"original-peer"']);
-    expect(objects(`${DKG}allowedPeer`)).toEqual(['"peer-a"']);
+    expect({
+      policy: objects(`${DKG}accessPolicy`), peer: objects(`${DKG}publisherPeerId`), allowed: objects(`${DKG}allowedPeer`),
+    }).toEqual(expected);
   });
 
   it('declares exactly the graphs its materialization update writes', async () => {

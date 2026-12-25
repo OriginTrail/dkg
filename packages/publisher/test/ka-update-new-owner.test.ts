@@ -9,7 +9,7 @@ import {
   generateEd25519Keypair, knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
-import { DKGPublisher } from '../src/index.js';
+import { DKGPublisher, assertValidPrecomputedUpdateAttestation, computePrivateRootV10 } from '../src/index.js';
 import { buildUpdateSeal, mockSealCtx } from './_helpers/seal.js';
 import { allRows } from './_helpers/published-asset.js';
 
@@ -34,18 +34,18 @@ class OwnedAssetChain extends MockChainAdapter {
 }
 
 /** The first version by FORMER, then a chain that answers `owner` when asked who owns the asset. */
-async function published(owner: () => string) {
+async function published(owner: () => string, settings: object = {}) {
   const store = new OxigraphStore();
   const publisher = new DKGPublisher({
     store, chain: new NoChainAdapter(), eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair(), publisherAddress: FORMER.address,
   });
-  await publisher.publish({ ...envelope, quads: content('one'), publisherPeerId: 'peer', assertionVersion: 1 });
+  await publisher.publish({ ...envelope, quads: content('one'), publisherPeerId: 'peer', assertionVersion: 1, ...settings });
   const chain = new OwnedAssetChain(owner);
   const useChain = (next: ChainAdapter) => { (publisher as unknown as { chain: ChainAdapter }).chain = next; };
   useChain(chain);
-  const update = async (author: ethers.Wallet, more: object = {}) => publisher.update(KA_ID, {
+  const update = async (author: ethers.Wallet, more: { privateQuads?: ReturnType<typeof content>; [option: string]: unknown } = {}) => publisher.update(KA_ID, {
     ...envelope, quads: content('two'), assertionVersion: 2, ...more,
-    precomputedUpdateAttestation: await buildUpdateSeal({ kaId: KA_ID, quads: content('two'), author, ctx: mockSealCtx() }),
+    precomputedUpdateAttestation: await buildUpdateSeal({ kaId: KA_ID, quads: content('two'), privateQuads: more.privateQuads, author, ctx: mockSealCtx() }),
   });
   const values = async (graph: string, subject: string, predicate: string) =>
     (await allRows(store)).filter(row => row.graph === graph && row.subject === subject && row.predicate.endsWith(predicate)).map(row => row.object);
@@ -53,6 +53,11 @@ async function published(owner: () => string) {
     store, publisher, chain, useChain, update,
     held: () => values(VM, 'urn:test:entity', 'value'),
     author: () => values(contextGraphMetaUri(CG), UAL, 'wasAttributedTo'),
+    settings: async () => {
+      const [policy, peer, allowed] = await Promise.all(['accessPolicy', 'publisherPeerId', 'allowedPeer']
+        .map(name => values(contextGraphMetaUri(CG), UAL, name)));
+      return { policy, peer, allowed };
+    },
   };
 }
 
@@ -107,6 +112,66 @@ describe('an update after the asset changed its owner', () => {
     expect(await asset.held()).toEqual(['"one"']);
     await expect(asset.update(FORMER)).resolves.toMatchObject({ status: 'tentative' });
     expect(await asset.held()).toEqual(['"two"']);
+  });
+});
+
+describe('the settings of an asset after an update', () => {
+  const first = { accessPolicy: 'allowList', allowedPeers: ['reader'] };
+  const secret = content('secret');
+  const withPrivatePart = { privateQuads: secret, privateTripleCount: 1, privateMerkleRoot: computePrivateRootV10(secret) };
+
+  it.each([
+    ['ownerOnly for a version with a private part', withPrivatePart, { policy: ['"ownerOnly"'], allowed: [] }],
+    ['public for a version without one', {}, { policy: ['"public"'], allowed: [] }],
+    ['what the new owner names', { accessPolicy: 'allowList', allowedPeers: ['other reader'] }, { policy: ['"allowList"'], allowed: ['"other reader"'] }],
+  ])('start with the new owner: %s', async (_what, more, expected) => {
+    const asset = await published(() => NEXT.address, first);
+    expect(await asset.settings()).toEqual({ policy: ['"allowList"'], peer: ['"peer"'], allowed: ['"reader"'] });
+    await expect(asset.update(NEXT, { publisherPeerId: 'next peer', ...more })).resolves.toMatchObject({ status: 'confirmed' });
+    expect(await asset.settings()).toEqual({ ...expected, peer: ['"next peer"'] });
+  });
+
+  it('are not completed from the former owner\'s when the new owner names only a part of them', async () => {
+    const asset = await published(() => NEXT.address, first);
+    const before = await allRows(asset.store);
+    await expect(asset.update(NEXT, { publisherPeerId: 'next peer', accessPolicy: 'allowList' })).rejects.toThrow(/requires non-empty "allowedPeers"/);
+    await expect(asset.update(NEXT, withPrivatePart)).rejects.toThrow(/requires a non-empty "publisherPeerId"/);
+    expect(asset.chain.submitted).toEqual([]);
+    expect(await allRows(asset.store)).toEqual(before);
+  });
+
+  it.each([['with', withPrivatePart], ['without', {}]])('stay as they are when the owner is the same, for a version %s a private part', async (_which, more) => {
+    const asset = await published(() => FORMER.address, first);
+    await expect(asset.update(FORMER, more)).resolves.toMatchObject({ status: 'confirmed' });
+    expect(await asset.settings()).toEqual({ policy: ['"allowList"'], peer: ['"peer"'], allowed: ['"reader"'] });
+  });
+
+  it('stay as they are when the record names no author', async () => {
+    const asset = await published(() => NEXT.address, first);
+    await asset.store.deleteByPattern({ graph: contextGraphMetaUri(CG), subject: UAL, predicate: 'http://www.w3.org/ns/prov#wasAttributedTo' });
+    await expect(asset.update(NEXT)).resolves.toMatchObject({ status: 'confirmed' });
+    expect(await asset.settings()).toEqual({ policy: ['"allowList"'], peer: ['"peer"'], allowed: ['"reader"'] });
+  });
+});
+
+describe('an update of an asset that does not exist', () => {
+  const missing = () => { throw Object.assign(new Error('execution reverted'), { revert: { name: 'ERC721NonexistentToken' } }); };
+
+  it('is told apart from an owner that could not be read', async () => {
+    const chain = new OwnedAssetChain(missing);
+    const seal = await buildUpdateSeal({ kaId: KA_ID, quads: content('two'), author: NEXT, ctx: mockSealCtx() });
+    const check = () => assertValidPrecomputedUpdateAttestation(chain, KA_ID, seal.expectedNewMerkleRoot, seal);
+    await expect(check()).rejects.toMatchObject({ code: 'KA_UPDATE_ASSET_NOT_FOUND' });
+    chain.getKnowledgeAssetOwner = async () => { throw new Error('the endpoint does not answer'); };
+    await expect(check()).rejects.not.toHaveProperty('code');
+  });
+
+  it('still ends as a failed update at the publisher, with nothing sent or stored', async () => {
+    const asset = await published(missing);
+    const before = await allRows(asset.store);
+    await expect(asset.update(NEXT)).resolves.toMatchObject({ status: 'failed' });
+    expect(asset.chain.submitted).toEqual([]);
+    expect(await allRows(asset.store)).toEqual(before);
   });
 });
 
