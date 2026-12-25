@@ -473,7 +473,7 @@ async function execute(): Promise<void> {
     );
     exact(
       terminalFailure.errorCode,
-      forgedFailedDelta === 1 ? 'catalog-native-receiver-authorization' : null,
+      forgedFailedDelta === 1 ? 'catalog-native-receiver-authorization' : 'catalog-receiver-not-found',
       'terminal failure code',
     );
 
