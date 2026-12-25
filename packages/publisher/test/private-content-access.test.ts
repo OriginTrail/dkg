@@ -21,6 +21,7 @@ import {
   computeFlatKCRootV10,
   computePrivateRootV10,
   generateGraphKnowledgeAssetMetadata,
+  generateKCMetadata,
   listPrivateContentOpenToAll,
   replaceLocallyTrustedKnowledgeAssetControls,
   resolveKnowledgeAssetWorkspaceHead,
@@ -352,7 +353,7 @@ describe('who may read the private part of a Knowledge Asset', () => {
   });
 
   describe('when the owner lists what every node may read', () => {
-    const list = (page: { pageSize?: number; cursor?: string } = {}) => listPrivateContentOpenToAll({
+    const list = (page: { pageSize?: number; pageTimeMs?: number; cursor?: string } = {}) => listPrivateContentOpenToAll({
       store, eventBus: new TypedEventBus(), chainId: '31337', pageSize: 100, ...page,
     });
     const uals = (assets: ReadonlyArray<Pick<Asset, 'kaUal'>>) => assets.map(({ kaUal }) => kaUal).sort();
@@ -385,14 +386,29 @@ describe('who may read the private part of a Knowledge Asset', () => {
       return { kaUal };
     }
 
+    /** Two members in one public root-scoped asset, with the rows that releases up to 10.0.6 wrote. Only the second has a private part. */
+    async function rootScopedWithMembers(number: number) {
+      const kaUal = `did:dkg:31337/${AUTHOR}/${number}`;
+      const members = [`urn:member:${number}-1`, `urn:member:${number}-2`];
+      await privateStore.storePrivateTriples(CG, members[1]!, [triple(members[1]!, 'private 1')]);
+      await store.insert(generateKCMetadata(
+        { ual: kaUal, contextGraphId: CG, merkleRoot: new Uint8Array(32), publisherPeerId: OWNER, accessPolicy: 'public', timestamp: new Date(0) },
+        members.map((rootEntity, index) => ({ rootEntity, kcUal: kaUal, tokenId: BigInt(index + 1), publicTripleCount: 1, privateTripleCount: index })),
+      ));
+      return { asset: { kaUal }, withoutPrivatePart: { kaUal: `${kaUal}/1` }, withPrivatePart: { kaUal: `${kaUal}/2` } };
+    }
+
     it('has exactly the assets whose private part another node gets', async () => {
       const onlyMetadata = await seal(1, { name: 'only-metadata' });
       await publishedMetadata(onlyMetadata, 'public');
+      const several = await rootScopedWithMembers(903);
       const given = [
         await publish('published', 'public'),
         await publishedByEarlierRelease('published-earlier', 'public'),
         await share({ accessPolicy: 'public' }, 1, 'shared'),
         await rootScoped(901, true),
+        several.asset,
+        several.withPrivatePart,
       ];
       const refused = [
         onlyMetadata,
@@ -403,6 +419,7 @@ describe('who may read the private part of a Knowledge Asset', () => {
         await share(FROM_PUBLIC_GRAPH, 1, 'shared-without-policy'),
         await seal(1, { name: 'draft' }),
         await rootScoped(902, false),
+        several.withoutPrivatePart,
       ];
       for (const { kaUal } of given) expect(await ask(kaUal, OTHER)).toEqual(['"private 1"']);
       for (const { kaUal } of refused) expect(await ask(kaUal, OTHER)).toBe('refused');
@@ -437,6 +454,11 @@ describe('who may read the private part of a Knowledge Asset', () => {
       expect((await list()).assets).toEqual([{ ual: part, contextGraphId: CG, state: 'published', privateTripleCount: 1 }]);
     });
 
+    it('does not say how many private triples there are when the metadata has no count', async () => {
+      const { kaUal } = await rootScoped(901, true);
+      expect((await list()).assets).toStrictEqual([{ ual: kaUal, contextGraphId: CG, state: 'published' }]);
+    });
+
     it('comes in pages, also when a page has no asset', async () => {
       const assets = [await publish('one', 'public'), await publish('two', 'public'), await publish('three', 'public')]
         .sort((left, right) => (left.kaUal < right.kaUal ? -1 : 1));
@@ -453,6 +475,18 @@ describe('who may read the private part of a Knowledge Asset', () => {
       } while (cursor !== undefined);
 
       expect(pages).toEqual([[assets[0]!.kaUal], [], [assets[2]!.kaUal]]);
+    });
+
+    it('ends a page when its time is up, and goes on from there in the next one', async () => {
+      const [one, two, three] = uals([await publish('one', 'public'), await publish('two', 'public'), await publish('three', 'public')]);
+
+      const first = await list({ pageTimeMs: 0 });
+      expect(first.assets.map(({ ual }) => ual)).toEqual([one, two]);
+      expect(first.nextCursor).toBe(two);
+
+      const second = await list({ pageTimeMs: 0, cursor: first.nextCursor });
+      expect(second.assets.map(({ ual }) => ual)).toEqual([three]);
+      expect(second.nextCursor).toBeUndefined();
     });
 
     it('names an asset that it cannot check and still has the others', async () => {

@@ -71,7 +71,7 @@ This command lists the assets on your node whose private part every node may rea
 dkg ka list-open-private
 ```
 
-Each line has the UAL, the state and version, the context graph, the name, and the number of private triples. `--json` prints the same as JSON. The command needs the node token and changes nothing. It exits with `1` if it could not check some of the assets, and names them.
+Each line has the UAL, the state and version, the context graph, the name, and the number of private triples, as far as the node knows them. `--json` prints the same as JSON. The command needs the node token and changes nothing. It exits with `1` if it could not check some of the assets, and names them.
 
 An update keeps the access policy of the version before it. To keep the private part of a published asset to your own node:
 
@@ -79,6 +79,8 @@ An update keeps the access policy of the version before it. To keep the private 
 - Over HTTP, call `POST /api/update` twice: first without `privateQuads`, then with them. Wait until the first update is confirmed before you send the second, which then gets `ownerOnly`, the default for private content. If the asset has only a private part, put at least one public triple in the first update, because an update can't be empty.
 
 Then run `dkg ka list-open-private` again to check that the asset is no longer in the list.
+
+An asset that was published with 10.0.6 or an earlier release is read-only, so an update can't change its access policy.
 
 Each update is an on-chain transaction. Nodes that have already read the private part keep what they read.
 

@@ -122,7 +122,7 @@ export class AccessHandler {
       ...(meta.subGraphName === undefined ? {} : { subGraphName: meta.subGraphName }),
       state: version && !version.metadataGraph ? 'shared' : 'published',
       ...(version ? { assertionVersion: version.scope.assertionVersion } : {}),
-      privateTripleCount: meta.privateTripleCount ?? 0,
+      ...(meta.privateTripleCount ? { privateTripleCount: meta.privateTripleCount } : {}),
     };
   }
 

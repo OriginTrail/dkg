@@ -45,7 +45,7 @@ describe('dkg ka list-open-private', () => {
     await run([
       { assets: [asset(1, { name: 'paper', subGraphName: 'drafts', state: 'shared' })], unchecked: [], nextCursor: asset(1).ual },
       { assets: [], unchecked: [], nextCursor: asset(2).ual },
-      { assets: [asset(3, { assertionVersion: undefined })], unchecked: [] },
+      { assets: [asset(3, { assertionVersion: undefined, privateTripleCount: undefined })], unchecked: [] },
     ]);
 
     expect(requested).toEqual([
@@ -55,7 +55,7 @@ describe('dkg ka list-open-private', () => {
     ]);
     expect(printed).toEqual([
       `${asset(1).ual}\tshared version 1\tresearch/drafts\tpaper\t1 private triple(s)`,
-      `${asset(3).ual}\tpublished\tresearch\t-\t3 private triple(s)`,
+      `${asset(3).ual}\tpublished\tresearch\t-\tunknown number of private triple(s)`,
       '2 Knowledge Asset(s) with a private part that every node may read.',
     ]);
     expect(errors).toEqual([]);

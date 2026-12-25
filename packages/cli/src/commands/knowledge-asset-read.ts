@@ -67,7 +67,7 @@ export function registerKnowledgeAssetReadCommands(kaCmd: Command): void {
             asset.assertionVersion === undefined ? asset.state : `${asset.state} version ${asset.assertionVersion}`,
             asset.subGraphName === undefined ? asset.contextGraphId : `${asset.contextGraphId}/${asset.subGraphName}`,
             asset.name ?? '-',
-            `${asset.privateTripleCount} private triple(s)`,
+            `${asset.privateTripleCount ?? 'unknown number of'} private triple(s)`,
           ].join('\t'));
         }
         console.log(`${assets.length} Knowledge Asset(s) with a private part that every node may read.`);
