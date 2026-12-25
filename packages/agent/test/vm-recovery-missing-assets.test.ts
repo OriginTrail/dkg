@@ -7,6 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PROTOCOL_STORAGE_ACK, createOperationContext } from '@origintrail-official/dkg-core';
 import { reconcileContextGraph } from '../src/chain-reconciler.js';
+import { PEER_AGENTS_MAX_PEERS, PEER_AGENTS_READ_AGAIN_MS, PEER_AGENTS_RETRY_MS, VmRecoveryPeerAgents } from '../src/internal/vm-recovery-peer-agents.js';
 import { DeferredVmSweeps } from '../src/internal/vm-reconcile-deferred-sweeps.js';
 import { createCursorState } from '../src/reconcile-cursor.js';
 import { VmRecoveryRotationPolicy } from '../src/vm-recovery-rotation-policy.js';
@@ -42,8 +43,9 @@ afterEach(async () => {
 /** Missing assets, a sweep every minute, and what each peer answers at a given time, after `answerMs`. `streams` have the exact batch stream. */
 async function network(
   answer: (peerId: string, elapsedMs: number, ordinal: number) => VmRecoveryFetchAnswer = () => 'clean-absent',
-  { peers: PEERS = EIGHT_PEERS, streams = [], assets = 1, answerMs = () => 0 }: {
+  { peers: PEERS = EIGHT_PEERS, streams = [], assets = 1, answerMs = () => 0, authorOf }: {
     peers?: readonly string[]; streams?: readonly string[]; assets?: number; answerMs?: (peerId: string) => number;
+    authorOf?: (ordinal: number) => string;
   } = {},
 ) {
   const startedAt = Date.now();
@@ -55,7 +57,7 @@ async function network(
   const h = await createVmRecoveryHostHarness({
     name: 'VmMissingAssets', localCgId: CG, peers: PEERS, targetCount: assets, sizingUnavailable: true,
     targetForOrdinal: (ordinal) => ({ localCgId: CG, onChainCgId: '1', ordinal, kaId: String(ordinal),
-      merkleRoot: 'root', reason: 'no-swm' as const, ual: buildReconciledKnowledgeAssetUal('mock:31337', ASSETS, BigInt(ordinal + 1)) }),
+      merkleRoot: 'root', reason: 'no-swm' as const, ual: authorOf ? `did:dkg:mock:31337/${authorOf(ordinal)}/${ordinal + 1}` : buildReconciledKnowledgeAssetUal('mock:31337', ASSETS, BigInt(ordinal + 1)) }),
     onFetch: (peerId, targets, recovered) => {
       asked.push({ at: elapsed(), peerId, ordinal: targets[0]!.ordinal });
       vi.setSystemTime(Date.now() + answerMs(peerId));
@@ -249,6 +251,26 @@ describe('an asset that no peer has', () => {
     await net.pass();
     expect(net.asked.slice(asked).some(({ ordinal }) => ordinal === assets)).toBe(true);
     expect(net.recovered.size).toBeLessThan(assets / 2);
+  }, 60_000);
+
+  it('is found when its author is back for a short time, beside many others and as the phonebook names the author', async () => {
+    const [author, other] = ['0xAbCdef0000000000000000000000000000000001', '0x00000000000000000000000000000000000000ff'];
+    const assets = 200, own = 137, home = PEERS[7]!;
+    const net = await network((peerId, _elapsed, ordinal) => peerId === home && ordinal === own ? 'found' : 'clean-absent',
+      { assets, authorOf: (ordinal) => ordinal === own ? author : other });
+    const read = vi.spyOn(net.h.agent.discovery, 'findAgentAddressesByPeerId')
+      .mockImplementation(async (peerId) => peerId === home ? [other.replace('ff', 'fe'), author.toLowerCase()] : []);
+    net.connected.delete(home); net.unready.add(home);
+    await net.runUntil(HOUR - MINUTE);
+    // Nobody is looked up before the turns begin.
+    expect(read).not.toHaveBeenCalled();
+    await net.runUntil(5 * HOUR);
+    expect(net.recovered.size).toBe(0);
+    net.connected.add(home); net.unready.delete(home);
+    await net.runUntil(5 * HOUR + 10 * MINUTE);
+    expect([...net.recovered]).toEqual([own]);
+    // Once an hour for each peer at most.
+    expect(read.mock.calls.length).toBeLessThanOrEqual(PEERS.length * 5);
   }, 60_000);
 
   it.each([[0, 1], [1, 0]])('is fetched when the holder breaks off for another asset each time (asset %i)', async (broken, wanted) => {
@@ -566,6 +588,32 @@ describe('the memory of missing assets', () => {
     expect(next()).toHaveLength(IN_ONE_PASS);
   });
 
+  it('gives every second turn to an asset at the node of its own author, and the others as without one', () => {
+    const author = '0x00000000000000000000000000000000000000aa', agents = new Map([['home', new Set(['0xbb', author])]]);
+    const assets = new VmRecoveryMissingAssets({ now: () => clock.now, agentsOnPeer: (peerId) => agents.get(peerId) ?? new Set() });
+    const all = Array.from({ length: 40 }, (_, ordinal) => ({ ...target(ordinal), ual: `did:dkg:base:8453/${ordinal < 30 ? '0xcc' : author.toUpperCase()}/${ordinal}` }));
+    const peers = ['a', 'b', 'c', 'home'];
+    for (const asset of all) missing(assets, 4 * HOUR, asset, ['a', 'b', 'c']);
+    clock.now = 10 * HOUR;
+    /** What each pass asks, one pass a minute. */
+    const passes = Array.from({ length: 10 }, () => {
+      const next = planned(assets, peers, all).map((question) => question.split(' ')).map(([ordinal, peerId]) => ({ ordinal: Number(ordinal), peerId: peerId! }));
+      for (const { ordinal, peerId } of next) ask(assets, all[ordinal], peerId);
+      clock.now += MINUTE;
+      return next;
+    });
+    const own = passes.map((pass) => pass.filter(({ ordinal, peerId }) => peerId === 'home' && ordinal >= 30).map(({ ordinal }) => ordinal));
+    expect(passes.every((pass) => pass.length === 4)).toBe(true);
+    // Two of four, until it was asked for each of its own once. They are not due again then, and the turns are as before.
+    expect(own).toEqual([[30, 31], [32, 33], [34, 35], [36, 37], [38, 39], [], [], [], [], []]);
+    for (const peerId of ['a', 'b', 'c']) expect(passes.slice(0, 5).flat().filter((one) => one.peerId === peerId).length).toBeGreaterThanOrEqual(2);
+    // A turn that was planned and not taken comes first in the next pass.
+    clock.now += 7 * HOUR;
+    const other = planned(assets, peers, all).find((question) => Number(question.split(' ')[0]) < 30)!.split(' ');
+    ask(assets, all[Number(other[0])], other[1]);
+    expect(planned(assets, peers, all).filter((question) => question.endsWith('home') && Number(question.split(' ')[0]) >= 30)).toHaveLength(2);
+  });
+
   it('asks a peer without an answer again after a quarter of an hour, for one asset after the other', () => {
     const assets = memory(), both = [target(0), target(1)], peers = ['a', 'b', 'busy'];
     const next = (connected = peers) => planned(assets, peers, both, connected);
@@ -654,5 +702,47 @@ describe('the memory of missing assets', () => {
     const peer = (id: string) => ({ remotePeer: { toString: () => id } });
     expect(connectedPeerIds({ libp2p: { getConnections: () => [peer('a'), peer('b'), peer('a')] } })).toEqual(['a', 'b']);
     expect(connectedPeerIds(undefined)).toEqual([]);
+  });
+});
+
+describe('the agents on a peer', () => {
+  const settled = () => new Promise((resolve) => { setImmediate(resolve); });
+  function lookup(read: (peerId: string) => Promise<string[]>) {
+    const clock = { now: 0 }, state = { closed: false }, asked: string[] = [];
+    const agents = new VmRecoveryPeerAgents({ now: () => clock.now, closed: () => state.closed, read: (peerId) => { asked.push(peerId); return read(peerId); } });
+    return { agents, clock, state, asked };
+  }
+
+  it('are all of them, read once an hour in the background, also when there is none', async () => {
+    const { agents, clock, asked } = lookup(async (peerId) => peerId === 'two' ? ['0xAA', '0xbb'] : []);
+    expect([...agents.of('two'), ...agents.of('none')]).toEqual([]);
+    await settled();
+    expect([...agents.of('two')]).toEqual(['0xaa', '0xbb']);
+    clock.now = PEER_AGENTS_READ_AGAIN_MS - 1; agents.of('two'); agents.of('none'); await settled();
+    expect(asked).toEqual(['two', 'none']);
+    // What was known stays while it is read again.
+    clock.now += 1; expect(agents.of('two').size).toBe(2); agents.of('none'); await settled();
+    expect(asked).toEqual(['two', 'none', 'two', 'none']);
+  });
+
+  it('are read again some minutes after a failed read, and not after the node has closed', async () => {
+    let fails = true;
+    const { agents, clock, state, asked } = lookup(async () => { if (fails) throw new Error('store is busy'); return ['0xaa']; });
+    agents.of('a'); await settled(); expect(agents.of('a').size).toBe(0);
+    fails = false; clock.now = PEER_AGENTS_RETRY_MS - 1; agents.of('a'); await settled(); expect(asked).toHaveLength(1);
+    clock.now += 1; agents.of('a'); await settled(); expect([...agents.of('a')]).toEqual(['0xaa']);
+    fails = true; clock.now += PEER_AGENTS_READ_AGAIN_MS; agents.of('a'); await settled(); expect([...agents.of('a')]).toEqual(['0xaa']);
+    state.closed = true; agents.of('b'); await settled(); expect(asked).toHaveLength(3);
+  });
+
+  it('are read one peer after the other, for a bounded number of peers', async () => {
+    let running = 0, most = 0;
+    const { agents, clock, asked } = lookup(async () => { most = Math.max(most, running += 1); await settled(); running -= 1; return []; });
+    const all = Array.from({ length: PEER_AGENTS_MAX_PEERS + 10 }, (_, index) => `peer${index}`);
+    for (let round = 0; round < 3; round += 1) for (const peerId of all) agents.of(peerId);
+    await vi.waitFor(() => { expect(asked).toHaveLength(PEER_AGENTS_MAX_PEERS); });
+    await settled(); await settled(); expect([most, asked.length]).toEqual([1, PEER_AGENTS_MAX_PEERS]);
+    clock.now = PEER_AGENTS_READ_AGAIN_MS; agents.of(all.at(-1)!);
+    await vi.waitFor(() => { expect(asked.at(-1)).toBe(all.at(-1)); });
   });
 });

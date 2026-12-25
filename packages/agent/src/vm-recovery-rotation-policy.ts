@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { rememberBounded } from './bounded-map.js';
 import type { OrdinalRecoveryTarget } from './chain-reconciler.js';
+import { VmRecoveryPeerAgents } from './internal/vm-recovery-peer-agents.js';
 import { VmRecoveryMissingAssets } from './vm-recovery-missing-assets.js';
 import type { StoreMutation } from './internal/store-mutation.js';
 
@@ -70,8 +71,8 @@ interface RotationOptions {
   maxAdmissionCursors: number;
   maxBackoffMs: number;
   baseBackoffMs: number;
-  /** Assets that no peer has are asked for in turns after an hour, and not at the ordinary pace. */
-  missingInTurns?: boolean;
+  /** Assets that no peer has are asked for in turns after an hour, and not at the ordinary pace. An author's node is asked first for the author's own. */
+  missingInTurns?: { agentsOnPeer(peerId: string, signal: AbortSignal): Promise<readonly string[]> };
 }
 
 /** How long the peer that delivered last is asked before a private graph's curators. */
@@ -87,7 +88,10 @@ export class VmRecoveryRotationPolicy {
   readonly inspection: Pick<ReadonlyMap<string, VmReconcileRotationRecord>, 'size' | 'get' | 'has' | 'values' | 'entries'>;
 
   constructor(private readonly options: RotationOptions) {
-    this.missing = options.missingInTurns ? new VmRecoveryMissingAssets({ now: options.now }) : undefined;
+    if (options.missingInTurns) {
+      const agents = new VmRecoveryPeerAgents({ now: options.now, closed: options.closed, read: options.missingInTurns.agentsOnPeer });
+      this.missing = new VmRecoveryMissingAssets({ now: options.now, agentsOnPeer: (peerId) => agents.of(peerId) });
+    }
     const records = this.records;
     // A live inspection surface exposes no map mutation operations.
     this.inspection = Object.freeze({
