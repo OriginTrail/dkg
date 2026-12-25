@@ -2,17 +2,24 @@
 #
 # Comprehensive devnet test orchestrator.
 #
-# Runs (in order, on top of an already-started 6-node devnet):
+# Runs the suites under `comprehensive` in devnet/suites.json, in that order, on top
+# of an already-started 6-node devnet. In groups:
 #   1. v10-rc-validation.sh                (15-section API smoke)
 #   2. _devnet-full-sweep.sh               (baseline harnesses)
-#   3. rc11 recovery tests (promote-crash + shutdown-mid-publish)
-#   4. rfc38-all aggregator (lu5/lu5-pub/lu7/lu8/lu9/lu10/e2e/xcg/mm/scale/lj)
-#   5. rc.12 feature probes (hub-rotation, multi-RPC failover, libp2p tunables,
-#      CG-phonebook agent discovery, structured ACK rejection reasons)
+#   3. rfc49 catalog sampling, and rc11 recovery (promote-crash, whose second half
+#      follows the rfc38 suites, and shutdown-mid-publish)
+#   4. rfc38-all aggregator (lu5/lu5-pub/lu7/lu8/lu9/lu10/e2e/xcg/mm/scale/lj) and
+#      sharing between members
+#   5. feature probes (Hub rotation, multi-RPC failover, agents graph as a
+#      phonebook)
 #   6. node-ui smoke
 #   7. large graph catalog (scoped queries on a node of about 100,000 graphs)
 #   8. private share inventory growth (pages, restart, rollback refusal)
 #   9. soak suite (libp2p / SWM / RS)
+#  10. sub-graphs and messages, ownership and fees, EPCIS captures, the MCP server,
+#      a publisher that leaves, shares made before a graph was registered
+#  11. regression scripts, one entry each
+#  12. upgrade from the previous release (replaces the devnet, so it is the last)
 #
 # Bash 3.2 compatible (uses parallel indexed arrays instead of
 # `declare -A`).
@@ -28,14 +35,31 @@
 #                       (default: $REPO_ROOT/.devnet/comprehensive-results/<ts>)
 #   SKIP_SOAK=1         skip the long soak suite
 #   SOAK_ONLY=1         run only the soak suite
+#   ONLY_SUITES="a b"   run only these suites (ids of devnet/suites.json, in
+#                       its order; the networkExtras run only when named here)
+#   SKIP_RFC49=1        skip the rfc49 catalog sampling (any value does)
 #   SKIP_PROBES=1       skip the rc.12-specific probes
 #   SKIP_RFC38_EXTRAS=1 skip the rfc38-all suite
 #   SKIP_UI=1           skip the node-ui smoke
+#   SKIP_REGRESSIONS=1  skip the regression scripts
+#   SKIP_UPGRADE=1      skip the upgrade from the previous release
 #   FAIL_FAST=1         stop on first FAIL
 #   DEVNET_CANCEL_GRACE_SECONDS  cleanup grace before SIGKILL (default 300)
+#   SUITE_LIMIT_SECONDS the same time limit for every suite, 0 for none
+#                       (default: three times its `minutes` in
+#                       devnet/suites.json, and at least ten minutes)
 #   SOAK_RS_SECONDS     length of the devnet-soak-rs run (default 1800)
 #   SOAK_LIBP2P_CYCLES  libp2p-soak cycle count (default 5; each cycle ~60s)
 #   SOAK_SWM_CYCLES     swm-soak cycle count (default 10)
+#   NODE_HEALTH_WAIT_SEC  how long a node may take to answer after a suite
+#                       (default 60) before that suite is said to have left it down
+#
+# A run with a SKIP_ flag, SOAK_ONLY, or a soak shorter than its default is a
+# partial one: useful, but never a complete success (REPORT.json's outcome).
+# REPORT.md lists the warnings and the NOT RUN lines of every suite. A suite
+# that passes but leaves a node down gets the result FAIL:NODE_DOWN. One that
+# reaches its time limit is stopped with everything it started and gets
+# CANCELLED; the run goes on if the chain and the nodes still answer.
 
 set -u
 
@@ -43,6 +67,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TS=$(date -u +'%Y%m%dT%H%M%SZ')
 RESULTS="${RESULTS_DIR:-$REPO_ROOT/.devnet/comprehensive-results/$TS}"
 mkdir -p "$RESULTS"
+RESULTS="$(cd "$RESULTS" && pwd)" # absolute, for the suites that write into it
 # `latest` symlink for convenience. Use the absolute path as the target so
 # it resolves correctly even when RESULTS_DIR is overridden to a directory
 # outside the default `<parent>/<ts>` layout. -sfn makes re-runs atomically
@@ -53,11 +78,17 @@ log() { echo "[orch $(date -u +'%H:%M:%S')] $*" | tee -a "$RESULTS/orchestrator.
 
 # ── Suite registry (parallel arrays; bash 3.2 compatible) ───────
 SUITE_IDS=()
+SUITE_FILES=()
 SUITE_CMDS=()
 SUITE_GROUPS=()
 SUITE_RESULTS=()
 SUITE_LOGS=()
 SUITE_ELAPSEDS=()
+SUITE_NOTES=()
+SUITE_NEEDS=()
+SUITE_LIMITS=()
+DOWN_NODES=""
+LEFT_DOWN=""
 
 START=$(date +%s)
 PARTIAL=0
@@ -65,20 +96,38 @@ FILTERS=""
 INTERRUPTED=0
 ACTIVE_PID=""
 FINAL_EXIT=0
-for flag in SKIP_RFC49 SKIP_RFC38_EXTRAS SKIP_PROBES SKIP_UI SKIP_SOAK SOAK_ONLY; do
+for flag in SKIP_RFC49 SKIP_RFC38_EXTRAS SKIP_PROBES SKIP_UI SKIP_SOAK SKIP_REGRESSIONS SKIP_UPGRADE SOAK_ONLY; do
   value=$(printenv "$flag" 2>/dev/null || true)
   if { [ "$flag" = SKIP_RFC49 ] && [ -n "$value" ]; } || [ "$value" = 1 ]; then
     PARTIAL=1
     FILTERS="${FILTERS}${FILTERS:+,}$flag=$value"
   fi
 done
+# A soak shortened below its default checks less than a release run promises.
+SOAK_LIBP2P_CYCLES="${SOAK_LIBP2P_CYCLES:-5}"
+SOAK_SWM_CYCLES="${SOAK_SWM_CYCLES:-10}"
+SOAK_RS_SECONDS="${SOAK_RS_SECONDS:-1800}"
+for setting in "SOAK_LIBP2P_CYCLES $SOAK_LIBP2P_CYCLES 5" "SOAK_SWM_CYCLES $SOAK_SWM_CYCLES 10" \
+    "SOAK_SWM_SETTLE_S ${SOAK_SWM_SETTLE_S:-300} 300" "SOAK_RS_SECONDS $SOAK_RS_SECONDS 1800" \
+    "SOAK_SKIP_RESTART $((1 - ${SOAK_SKIP_RESTART:-0})) 1"; do
+  read -r name value default <<< "$setting"
+  if ! [ "$value" -ge "$default" ] 2>/dev/null; then
+    PARTIAL=1
+    [ "$name" != SOAK_SKIP_RESTART ] || value=1
+    FILTERS="${FILTERS}${FILTERS:+,}$name=$value"
+  fi
+done
+if [ -n "${ONLY_SUITES:-}" ]; then
+  PARTIAL=1
+  FILTERS="${FILTERS}${FILTERS:+,}ONLY_SUITES=${ONLY_SUITES//,/ }"
+fi
 
 write_report() {
   local destination="$1" phase="$2" idx=0
   {
     while [ "$idx" -lt "${#SUITE_IDS[@]}" ]; do
-      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${SUITE_IDS[$idx]}" "${SUITE_GROUPS[$idx]}" \
-        "${SUITE_RESULTS[$idx]}" "${SUITE_ELAPSEDS[$idx]}" "${SUITE_LOGS[$idx]}" "${SUITE_CMDS[$idx]}"
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${SUITE_IDS[$idx]}" "${SUITE_GROUPS[$idx]}" \
+        "${SUITE_RESULTS[$idx]}" "${SUITE_ELAPSEDS[$idx]}" "${SUITE_LOGS[$idx]}" "${SUITE_CMDS[$idx]}" "${SUITE_NOTES[$idx]}"
       idx=$((idx + 1))
     done
   } | node "$REPO_ROOT/scripts/lib/qa/comprehensive-report.mjs" "$destination" \
@@ -111,30 +160,35 @@ active_group_running() {
   ps -eo pgid=,stat= | awk -v group="$ACTIVE_PID" '$1 == group && $2 !~ /^Z/ { active=1 } END { exit !active }'
 }
 
+# stop_active: end the active suite and everything it started. SIGTERM first, so
+# that it can put the devnet back; SIGKILL after the grace.
+stop_active() {
+  local deadline grace="${DEVNET_CANCEL_GRACE_SECONDS:-300}"
+  case "$grace" in ''|*[!0-9]*) grace=300 ;; esac
+  { [ "$grace" -gt 0 ] && [ "$grace" -le 3600 ]; } 2>/dev/null || grace=300
+  log "Cancelling active suite; allowing up to ${grace}s for recovery cleanup"
+  kill -TERM -- "-$ACTIVE_PID" 2>/dev/null || true
+  deadline=$(( $(date +%s) + 10#$grace ))
+  while active_group_running && [ "$(date +%s)" -lt "$deadline" ]; do sleep 0.1; done
+  if active_group_running; then
+    log "Cleanup grace expired; killing remaining suite processes"
+    kill -KILL -- "-$ACTIVE_PID" 2>/dev/null || true
+    deadline=$(( $(date +%s) + 2 ))
+    while active_group_running && [ "$(date +%s)" -lt "$deadline" ]; do sleep 0.1; done
+    if active_group_running; then log "Suite processes remain active after SIGKILL; recovery is incomplete"; fi
+  fi
+  # Reap the suite once stopped; an uninterruptible process must not turn
+  # the bounded cancellation path into an infinite wait.
+  if ! active_group_running; then wait "$ACTIVE_PID" 2>/dev/null || true; fi
+  ACTIVE_PID=""
+}
+
 cancel() {
-  local signal_exit="$1" deadline grace="${DEVNET_CANCEL_GRACE_SECONDS:-300}"
+  local signal_exit="$1"
   INTERRUPTED=1
   # A second signal must not interrupt the bounded cleanup wait.
   trap '' INT TERM
-  if [ -n "$ACTIVE_PID" ]; then
-    case "$grace" in ''|*[!0-9]*) grace=300 ;; esac
-    { [ "$grace" -gt 0 ] && [ "$grace" -le 3600 ]; } 2>/dev/null || grace=300
-    log "Cancelling active suite; allowing up to ${grace}s for recovery cleanup"
-    kill -TERM -- "-$ACTIVE_PID" 2>/dev/null || true
-    deadline=$(( $(date +%s) + 10#$grace ))
-    while active_group_running && [ "$(date +%s)" -lt "$deadline" ]; do sleep 0.1; done
-    if active_group_running; then
-      log "Cleanup grace expired; killing remaining suite processes"
-      kill -KILL -- "-$ACTIVE_PID" 2>/dev/null || true
-      deadline=$(( $(date +%s) + 2 ))
-      while active_group_running && [ "$(date +%s)" -lt "$deadline" ]; do sleep 0.1; done
-      if active_group_running; then log "Suite processes remain active after SIGKILL; recovery is incomplete"; fi
-    fi
-    # Reap the suite once stopped; an uninterruptible process must not turn
-    # the bounded cancellation path into an infinite wait.
-    if ! active_group_running; then wait "$ACTIVE_PID" 2>/dev/null || true; fi
-    ACTIVE_PID=""
-  fi
+  if [ -n "$ACTIVE_PID" ]; then stop_active; fi
   exit "$signal_exit"
 }
 
@@ -148,8 +202,11 @@ HARDHAT_PORT="${HARDHAT_PORT:-8545}"
 API_PORT_BASE="${API_PORT_BASE:-9201}"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 
-if ! curl -sf "http://127.0.0.1:$HARDHAT_PORT" -X POST -H "Content-Type: application/json" \
-   -d '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' > /dev/null 2>&1; then
+chain_answers() {
+  curl -sf --max-time 10 "http://127.0.0.1:$HARDHAT_PORT" -X POST -H "Content-Type: application/json" \
+    -d '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' > /dev/null 2>&1
+}
+if ! chain_answers; then
   log "FATAL: Hardhat not responding on :$HARDHAT_PORT — start the devnet first ($REPO_ROOT/scripts/devnet.sh start)"
   exit 2
 fi
@@ -167,15 +224,16 @@ fi
 # overnight. Check every node we'll actually exercise so triage time isn't
 # wasted on "test broke" when the truth is "devnet broke".
 NUM_NODES="${NUM_NODES:-6}"
-DOWN_NODES=""
-for n in $(seq 1 "$NUM_NODES"); do
-  port=$((API_PORT_BASE + n - 1))
-  code=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $AUTH" \
-    "http://127.0.0.1:$port/api/status" 2>/dev/null || echo "000")
-  if [ "$code" != "200" ]; then
-    DOWN_NODES="${DOWN_NODES} node${n}(port=$port,http=$code)"
-  fi
-done
+# The nodes that don't answer, as " node3 node5".
+nodes_down() {
+  local n code
+  for n in $(seq 1 "$NUM_NODES"); do
+    code=$(curl -s -o /dev/null --max-time 10 -w "%{http_code}" -H "Authorization: Bearer $AUTH" \
+      "http://127.0.0.1:$((API_PORT_BASE + n - 1))/api/status" 2>/dev/null)
+    [ "$code" = "200" ] || printf ' node%s' "$n"
+  done
+}
+DOWN_NODES=$(nodes_down)
 if [ -n "$DOWN_NODES" ]; then
   log "FATAL: not all $NUM_NODES nodes are reachable. Down:${DOWN_NODES}"
   log "Hint: ./scripts/devnet.sh stop && ./scripts/devnet.sh start"
@@ -185,126 +243,106 @@ export DKG_AUTH="$AUTH"
 log "Devnet is up — all $NUM_NODES nodes healthy. Results dir: $RESULTS"
 
 
+# register <id> <group> <file> <command> <limit in seconds> [<id of the suite it needs>]
 register() {
   SUITE_IDS+=("$1")
   SUITE_GROUPS+=("$2")
-  SUITE_CMDS+=("$3")
+  SUITE_FILES+=("$3")
+  SUITE_CMDS+=("$4")
   SUITE_RESULTS+=("PENDING")
   SUITE_LOGS+=("")
   SUITE_ELAPSEDS+=("0")
+  SUITE_NOTES+=("")
+  case "${SUITE_LIMIT_SECONDS:-}" in ''|*[!0-9]*) SUITE_LIMITS+=("$5") ;; *) SUITE_LIMITS+=("$SUITE_LIMIT_SECONDS") ;; esac
+  SUITE_NEEDS+=("${6:-}")
 }
 
-# Group: smoke
-register "v10-rc-validation"   "smoke" "$REPO_ROOT/scripts/v10-rc-validation.sh"
-
-# Group: sweep
-register "devnet-full-sweep"   "sweep" "$REPO_ROOT/scripts/_devnet-full-sweep.sh"
-
-# Group: cutover — OT-RFC-49 ciphertext->catalog proof (canonical + current).
-# Previously not wired into any orchestrator; included so the cutover (curated
-# publish/update + catalog-root commitment + random-sampling-proves-the-catalog)
-# is exercised by the comprehensive run. Gate off with SKIP_RFC49=1.
-[ -n "${SKIP_RFC49:-}" ] || register "rfc49-catalog" "cutover" "$REPO_ROOT/scripts/devnet-test-rfc49-catalog-sampling.sh"
-
-# Group: rc11 recovery
-register "rc11-promote-crash"  "rc11-recovery" "$REPO_ROOT/scripts/devnet-test-rc11-promote-crash-recovery.sh"
-register "rc11-shutdown-mid"   "rc11-recovery" "$REPO_ROOT/scripts/devnet-test-rc11-shutdown-mid-publish.sh"
-
-# Group: rfc38 extras (the all-aggregator runs lu5/lu5-pub/lu7/lu8/lu9/lu10/e2e/xcg/mm/scale/lj)
-if [ "${SKIP_RFC38_EXTRAS:-0}" != "1" ]; then
-  register "rfc38-all" "rfc38-extras" "$REPO_ROOT/scripts/devnet-test-rfc38-all.sh"
-fi
-
-# Group: issue-3251 — in a context graph whose members reach only its owner
-# (through a relay; no link between the members, no Core carrying the graph),
-# every subscribed member must hold every write within a bound, whoever wrote
-# it: live, at subscribe, after restarts, minutes later, with a member's only
-# sync slot busy, on unregistered, registered and private graphs. It adds three
-# or four temporary nodes (7 to 10) and removes them again. It runs before the
-# rc.12 probes, one of which adds a node 7 of its own, and before the soak.
-register "issue-3251-member-sharing" "issue-3251" "$REPO_ROOT/scripts/devnet-test-issue-3251-member-sharing.mjs"
-
-# Group: rc.12 feature probes
-if [ "${SKIP_PROBES:-0}" != "1" ]; then
-  for p in hub-rotation multi-rpc-failover libp2p-tunables cg-phonebook ack-rejection-reasons; do
-    register "probe-${p}" "rc12-probes" "$REPO_ROOT/scripts/devnet-probe-${p}.sh"
+# The result of a suite by its id; empty when it is not registered.
+result_of() {
+  local idx=0
+  while [ "$idx" -lt "${#SUITE_IDS[@]}" ]; do
+    if [ "${SUITE_IDS[$idx]}" = "$1" ]; then echo "${SUITE_RESULTS[$idx]}"; return 0; fi
+    idx=$((idx + 1))
   done
-fi
+}
 
-# Group: node-ui smoke
-if [ "${SKIP_UI:-0}" != "1" ]; then
-  register "node-ui-smoke" "node-ui" "$REPO_ROOT/scripts/devnet-test-node-ui-smoke.sh"
-fi
+# check_nodes <index>: after a suite, which nodes don't answer? A node that
+# answered before the suite and still doesn't after NODE_HEALTH_WAIT_SEC is
+# this suite's; one that was down already is only noted.
+check_nodes() {
+  local idx="$1" before="$DOWN_NODES" deadline node fresh note="${SUITE_NOTES[$1]}"
+  deadline=$(( $(date +%s) + ${NODE_HEALTH_WAIT_SEC:-60} ))
+  while :; do
+    DOWN_NODES=$(nodes_down)
+    fresh=""
+    for node in $DOWN_NODES; do
+      case "$before " in *" $node "*) ;; *) fresh="$fresh $node" ;; esac
+    done
+    [ -n "$fresh" ] && [ "$(date +%s)" -lt "$deadline" ] || break
+    sleep 2
+  done
+  LEFT_DOWN="$fresh"
+  [ -n "$DOWN_NODES" ] || return 0
+  if [ -n "$fresh" ]; then
+    SUITE_NOTES[$idx]="${note:+$note; }left down:$fresh"
+    [ "${SUITE_RESULTS[$idx]}" != PASS ] || SUITE_RESULTS[$idx]="FAIL:NODE_DOWN"
+  else
+    SUITE_NOTES[$idx]="${note:+$note; }ran while down:$DOWN_NODES"
+  fi
+  log "NODES ${SUITE_IDS[$idx]} ${SUITE_NOTES[$idx]}"
+}
 
-# Group: large-catalog — scoped queries on a small context graph of a node whose
-# store holds about 100,000 graphs, a graph catalog larger than any caller's
-# limit, and the answer to a node-side limit. It loads the graphs into one
-# node's store, restarts that node, and removes the graphs again, so the suites
-# after it meet that node with its usual store.
-register "large-catalog" "large-catalog" "$REPO_ROOT/scripts/devnet-test-large-catalog.sh"
+# collect_warnings <id>: every warning and NOT RUN line of the suite's log and
+# of the logs that its parts wrote into parts/<id>. Counts such as "WARN: 0" are
+# not warnings.
+collect_warnings() {
+  mkdir -p "$RESULTS/warnings"
+  ( cd "$RESULTS" && find "$1.log" "parts/$1" -name '*.log' \
+      -exec grep -HE '(^|[^[:alnum:]_])(WARN(ING)?|NOT RUN)([^[:alnum:]_]|$)|⚠' {} + 2>/dev/null \
+      | grep -vE 'WARN(ING)?S? *[:=] *[0-9]+ *($|[^[:alnum:] ]|[A-Z]+ *[:=])' ) > "$RESULTS/warnings/$1.txt"
+}
 
-# Group: private-inventory — an author's share inventory in a registered private
-# graph only grows. With a lowered paging threshold on node 2, it shares past the
-# threshold, checks that the node moved the inventory to pages, restarts the node
-# and shares again, then checks that a rollback to a release without pages is
-# refused. It restarts node 2 with its usual settings at the end.
-register "private-inventory-growth" "private-inventory" "$REPO_ROOT/scripts/devnet-test-private-inventory-growth.sh"
+# show_log_end <id>: the end of a suite's log, for whoever reads only the output
+# of this run. A group ends with the totals of its parts, so up to eight lines that
+# name a failure come first, from its log and from the logs of its parts. A count
+# such as "FAIL: 3" names none.
+show_log_end() {
+  local named
+  named=$( cd "$RESULTS" && find "$1.log" "parts/$1" -name '*.log' \
+      -exec grep -HaE '\[(FAIL|XX|INCONCLUSIVE)\]|(^|[[:space:]])FAIL[:( ]|^ *(×|✗|✖|❌) ' {} + 2>/dev/null \
+      | grep -avE 'FAIL:? *[0-9]+ *($|[,;|)]|[A-Z]+ *[:=])' | cut -c1-300 | head -n 8 )
+  if [ -n "$named" ]; then
+    log "  lines that name a failure:"
+    printf '%s\n' "$named" | sed 's/^/      /' | tee -a "$RESULTS/orchestrator.log"
+  fi
+  log "  last 12 lines of $RESULTS/$1.log:"
+  tail -n 12 "$RESULTS/$1.log" 2>/dev/null | sed 's/^/      /' | tee -a "$RESULTS/orchestrator.log"
+}
 
-# Group: soak (LONG)
+# The suites and their order are in devnet/suites.json, which the workflow
+# "Network tests" (.github/workflows/network-tests.yml) reads as well. The SKIP_*
+# switches, SOAK_ONLY and ONLY_SUITES select from it.
+SOAK_RECIPIENT_PEER=""
 if [ "${SKIP_SOAK:-0}" != "1" ]; then
   SOAK_RECIPIENT_PEER=$(curl -sf -H "Authorization: Bearer $AUTH" \
     "http://127.0.0.1:$((API_PORT_BASE + 1))/api/status" 2>/dev/null \
     | python3 -c "import sys,json;print(json.load(sys.stdin).get('peerId',''))" 2>/dev/null || echo "")
-  SOAK_LIBP2P_CYCLES="${SOAK_LIBP2P_CYCLES:-5}"
-  SOAK_SWM_CYCLES="${SOAK_SWM_CYCLES:-10}"
-  SOAK_RS_SECONDS="${SOAK_RS_SECONDS:-1800}"
-
-  register "libp2p-soak-short" "soak" \
-    "env DKG_HOME=$DEVNET_DIR/node1 API=http://127.0.0.1:$API_PORT_BASE RECIPIENT_API=http://127.0.0.1:$((API_PORT_BASE + 1)) RECIPIENT_AUTH_FILE=$DEVNET_DIR/node2/auth.token RECIPIENT_PEER_ID=$SOAK_RECIPIENT_PEER RECIPIENT=devnet-node-2 SENDER_TAG=rc12 TOTAL_CYCLES=$SOAK_LIBP2P_CYCLES INTERVAL_S=60 $REPO_ROOT/scripts/libp2p-soak-test.sh"
-
-  # Use a fresh unregistered public graph and two peer daemons. The
-  # registered catalog path is exercised by the RFC-49/64 suites; this
-  # soak measures SWM transport on a proven cross-peer scoped view.
-  register "swm-soak-short" "soak" \
-    "env DEVNET_DIR=$DEVNET_DIR API_PORT_BASE=$API_PORT_BASE SOAK_SWM_CYCLES=$SOAK_SWM_CYCLES SWM_SOAK_RESULTS=$RESULTS/swm-soak-gate $REPO_ROOT/scripts/devnet-swm-soak-gate.sh"
-
-  register "devnet-soak-rs" "soak" \
-    "$REPO_ROOT/scripts/devnet-soak-rs.sh 1 $SOAK_RS_SECONDS"
 fi
-
-# Apply SOAK_ONLY filter
-if [ "${SOAK_ONLY:-0}" = "1" ]; then
-  NEW_IDS=()
-  NEW_CMDS=()
-  NEW_GROUPS=()
-  NEW_RESULTS=()
-  NEW_LOGS=()
-  NEW_ELAPSEDS=()
-  i=0
-  while [ "$i" -lt "${#SUITE_IDS[@]}" ]; do
-    if [ "${SUITE_GROUPS[$i]}" = "soak" ]; then
-      NEW_IDS+=("${SUITE_IDS[$i]}")
-      NEW_CMDS+=("${SUITE_CMDS[$i]}")
-      NEW_GROUPS+=("${SUITE_GROUPS[$i]}")
-      NEW_RESULTS+=("PENDING")
-      NEW_LOGS+=("")
-      NEW_ELAPSEDS+=("0")
-    fi
-    i=$((i + 1))
-  done
-  # Bash 3.2 with nounset rejects expanding an empty array.
-  if [ "${#NEW_IDS[@]}" -eq 0 ]; then
-    SUITE_IDS=(); SUITE_CMDS=(); SUITE_GROUPS=()
-    SUITE_RESULTS=(); SUITE_LOGS=(); SUITE_ELAPSEDS=()
-  else
-    SUITE_IDS=("${NEW_IDS[@]}")
-    SUITE_CMDS=("${NEW_CMDS[@]}")
-    SUITE_GROUPS=("${NEW_GROUPS[@]}")
-    SUITE_RESULTS=("${NEW_RESULTS[@]}")
-    SUITE_LOGS=("${NEW_LOGS[@]}")
-    SUITE_ELAPSEDS=("${NEW_ELAPSEDS[@]}")
-  fi
+if ! SUITE_LIST=$(env REPO_ROOT="$REPO_ROOT" DEVNET_DIR="$DEVNET_DIR" API_PORT_BASE="$API_PORT_BASE" RESULTS="$RESULTS" \
+    SOAK_RECIPIENT_API="http://127.0.0.1:$((API_PORT_BASE + 1))" SOAK_RECIPIENT_PEER="$SOAK_RECIPIENT_PEER" \
+    SOAK_LIBP2P_CYCLES="$SOAK_LIBP2P_CYCLES" SOAK_SWM_CYCLES="$SOAK_SWM_CYCLES" SOAK_RS_SECONDS="$SOAK_RS_SECONDS" \
+    node "$REPO_ROOT/scripts/lib/qa/devnet-suites.mjs" list); then
+  log "FATAL: cannot read the suites from devnet/suites.json"
+  exit 2
 fi
+while IFS=$'\t' read -r id group file cmd limit needs; do
+  [ -z "$id" ] || register "$id" "$group" "$file" "$cmd" "$limit" "$needs"
+done <<EOF
+$SUITE_LIST
+EOF
+
+# Suites whose exit 3 means "could not test anything": SKIPPED, neither a pass nor a failure.
+EXIT3_SKIPS=" $(node "$REPO_ROOT/scripts/lib/qa/devnet-suites.mjs" exit3) "
 
 write_report "$RESULTS/PLAN.json" plan || exit 2
 log "Registered ${#SUITE_IDS[@]} suite(s):"
@@ -323,17 +361,18 @@ while [ "$i" -lt "${#SUITE_IDS[@]}" ]; do
   logfile="$RESULTS/${id}.log"
   SUITE_LOGS[$i]="$logfile"
 
-  # Extract the script path (last token in the command, possibly after env vars)
-  bare_path=""
-  for tok in $cmd; do
-    case "$tok" in
-      *.sh) bare_path="$tok" ;;
-    esac
-  done
-  [ -z "$bare_path" ] && bare_path=$(echo "$cmd" | awk '{print $NF}')
+  needed="${SUITE_NEEDS[$i]}"
+  if [ -n "$needed" ] && [ "$(result_of "$needed")" != PASS ]; then
+    needed_result=$(result_of "$needed")
+    SUITE_RESULTS[$i]="NOT_RUN"
+    SUITE_NOTES[$i]="not run: needs $needed, which ended ${needed_result:-unregistered}"
+    log "NOT RUN  $id: needs $needed, which ended ${needed_result:-unregistered}"
+    i=$((i + 1))
+    continue
+  fi
 
-  if [ ! -e "$bare_path" ]; then
-    log "MISSING: $id ($bare_path)"
+  if [ ! -e "$REPO_ROOT/${SUITE_FILES[$i]}" ]; then
+    log "MISSING: $id (${SUITE_FILES[$i]})"
     SUITE_RESULTS[$i]="MISSING"
     i=$((i + 1))
     if [ "${FAIL_FAST:-0}" = "1" ]; then
@@ -350,25 +389,58 @@ while [ "$i" -lt "${#SUITE_IDS[@]}" ]; do
   SUITE_RESULTS[$i]="RUNNING"
   write_report "$RESULTS/REPORT.json" running || true
   # Bash monitor mode assigns this job a separate process group (Bash 3.2).
+  # A suite that runs others writes their logs into RESULTS_DIR.
   set -m
-  ( cd "$REPO_ROOT" && bash -c "$cmd" ) > "$logfile" 2>&1 &
+  ( cd "$REPO_ROOT" && RESULTS_DIR="$RESULTS/parts/$id" bash -c "$cmd" ) > "$logfile" 2>&1 &
   ACTIVE_PID=$!
   set +m
-  wait "$ACTIVE_PID"
-  ec=$?
-  ACTIVE_PID=""
+  # macOS has no `timeout`, so look every second whether the suite still runs.
+  # Bash reaps it as soon as it ends; the wait below still gives its exit code.
+  limit="${SUITE_LIMITS[$i]}"
+  timed_out=0
+  while kill -0 "$ACTIVE_PID" 2>/dev/null; do
+    if [ "$limit" -gt 0 ] && [ $(( $(date +%s) - suite_start )) -ge "$limit" ]; then timed_out=1; break; fi
+    if [ $(( $(date +%s) - suite_start )) -lt 3 ]; then sleep 0.1; else sleep 1; fi
+  done
+  if [ "$timed_out" -eq 1 ]; then
+    log "TIME LIMIT $id: still running after ${limit}s"
+    stop_active
+    ec=124
+  else
+    wait "$ACTIVE_PID"
+    ec=$?
+    ACTIVE_PID=""
+  fi
   suite_end=$(date +%s)
   elapsed=$((suite_end - suite_start))
   SUITE_ELAPSEDS[$i]="$elapsed"
 
-  if [ "$ec" -eq 0 ]; then
-    SUITE_RESULTS[$i]="PASS"
+  if [ "$timed_out" -eq 1 ]; then
+    SUITE_RESULTS[$i]="CANCELLED"
+    SUITE_NOTES[$i]="stopped at its time limit of $(( (limit + 59) / 60 )) min"
+  elif [ "$ec" -eq 0 ]; then SUITE_RESULTS[$i]="PASS"; else SUITE_RESULTS[$i]="FAIL:$ec"; fi
+  check_nodes "$i"
+  collect_warnings "$id"
+  if [ "$timed_out" -eq 1 ]; then
+    log "CANCELLED $id  (${elapsed}s) — ${SUITE_NOTES[$i]}"
+    show_log_end "$id"
+    # Whatever it was in the middle of: the other suites need a whole network.
+    if [ -n "$LEFT_DOWN" ] || ! chain_answers; then
+      log "The network doesn't answer completely after $id was stopped — aborting"
+      break
+    fi
+    if [ "${FAIL_FAST:-0}" = "1" ]; then
+      log "FAIL_FAST=1 — aborting"
+      break
+    fi
+  elif [ "${SUITE_RESULTS[$i]}" = PASS ]; then
     log "PASS $id  (${elapsed}s)"
+  elif [ "$ec" -eq 3 ] && [ "${EXIT3_SKIPS#* "$id" }" != "$EXIT3_SKIPS" ]; then
+    SUITE_RESULTS[$i]="SKIPPED"
+    log "SKIPPED $id  (${elapsed}s): $(grep -a 'SKIP' "$logfile" 2>/dev/null | tail -1)"
   else
-    SUITE_RESULTS[$i]="FAIL:$ec"
-    log "FAIL $id  (exit=$ec, ${elapsed}s)"
-    log "  last 12 lines of $logfile:"
-    tail -n 12 "$logfile" 2>/dev/null | sed 's/^/      /' | tee -a "$RESULTS/orchestrator.log"
+    log "FAIL $id  (exit=$ec, ${elapsed}s)${SUITE_NOTES[$i]:+ — ${SUITE_NOTES[$i]}}"
+    show_log_end "$id"
     if [ "${FAIL_FAST:-0}" = "1" ]; then
       log "FAIL_FAST=1 — aborting"
       break

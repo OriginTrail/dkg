@@ -56,3 +56,25 @@ test('an API that stays up prevents writes and retains cleanup ownership', t => 
   assert.doesNotMatch(r.stdout, /begin offline write/);
   assert.match(r.stdout, /restore=0\/1/);
 });
+
+test('the clean-up starts every stopped node, also after one that does not come back', () => {
+  const restore = source.match(/^restore_offline_nodes_on_exit\(\) \{\n[\s\S]*?^\}/m)?.[0];
+  const restart = source.match(/^restart_node\(\) \{\n[\s\S]*?^\}/m)?.[0];
+  assert.ok(restore && restart, 'execute the scenario clean-up itself');
+  const run = absent => spawnSync('bash', ['-c', `
+    set -euo pipefail
+    REPO_ROOT=/nonexistent; DEVNET_DIR=/nonexistent; CURATOR_NODE=5; MEMBER_NODE=6; THIRD_MEMBER_NODE=3
+    CURATOR_NEEDS_RESTART=1; MEMBER_NEEDS_RESTART=1; THIRD_NEEDS_RESTART=1
+    log() { echo "$*"; }; warn() { echo "$*" >&2; }; fail() { echo "$*" >&2; exit 1; }
+    wait_for_node_up() { [ "$1" != "${absent}" ] || fail "node $1 did not start"; }
+    ${restart}
+    ${restore}
+    trap 'restore_offline_nodes_on_exit $?' EXIT
+  `], { encoding: 'utf8' });
+  const all = run('none');
+  assert.equal(all.status, 0, all.stderr);
+  const some = run('5');
+  assert.equal(some.status, 1);
+  assert.match(some.stderr, /node 5 did not start\ncurator did not recover/);
+  assert.match(some.stdout, /node 6 restarted\n.*node 3 restarted/);
+});
