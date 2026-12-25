@@ -27,8 +27,9 @@ export interface ApprovedJoinOwnerPeerInput {
  * the approval belongs to the current request of a local agent, was sent by the
  * peer that request was addressed to, and names the wallet in the graph id;
  * the graph's own metadata names the same wallet and peer, lists the agent as a
- * member and holds its unexpired delegation to this node. A removed member, a
- * replaced or rejected request and a changed owner therefore end it.
+ * member and holds its unexpired delegation to this node. A removal, a replaced
+ * or rejected request and a changed owner therefore end it once this node's own
+ * metadata or join state shows them; nothing is read from the chain.
  *
  * A failed read answers `false`: the pull is skipped and the next sync asks again.
  */
