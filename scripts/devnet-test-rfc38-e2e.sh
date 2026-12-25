@@ -15,27 +15,32 @@
 #       on-chain confirmation. Asserts: status=confirmed, txHash valid,
 #       KCS read-back returns merkleRoots and byteSize.
 #
-#   ACT 2 (LU-7 SWMCatchupRequest — late joiner)
-#     • Member (node 6) was offline for the publish window. Calls
-#       POST /api/shared-memory/catchup against the curator's peer for
-#       this curated CG. Asserts: curator's responder log shows
-#       `Private sync auth ... allowed=true` for the member's signer,
-#       and the member's SPARQL view of the CG returns at least one
-#       triple.
-#     • Outsider (node 1) attempts catchup. Asserts: curator's
-#       responder log shows `allowed=false` or `Denied sync request`,
-#       and the outsider's catchup response inserts 0 triples.
+#     • The member reads all 12 triples in its own shared memory before
+#       the publish, which empties it.
+#
+#   ACT 2 (LU-7 SWMCatchupRequest — published data)
+#     • Member (node 6) calls POST /api/shared-memory/catchup, published
+#       data included, against the curator's peer for this curated CG.
+#       Asserts: curator's responder log shows `sync auth ...
+#       allowed=true` for the member's signer, and the member then reads
+#       all 12 published triples in its own verifiable memory.
+#     • Outsider (node 1) attempts catchup. The CG is registered, so its
+#       own node reads the members on chain and refuses: it asks nobody
+#       and gets 0 triples, and its log says so. The curator's refusal is
+#       checked in the lu7 and cross-cg scripts, with a CG that isn't
+#       registered.
 #
 #   ACT 3 (LU-8 verify-batch — member post-decrypt root recompute)
 #     • Member fetches the on-chain merkle root via GET /api/kc/:id.
 #     • Member calls POST /api/shared-memory/verify-batch with the
-#       expected root and lets the daemon pull quads from the local
-#       CG data graph (which got promoted from SWM after publish).
+#       expected root and the 12 triples, which ACT 2 found in the
+#       member's own copy.
 #     • Asserts: ok=true, actualRoot==expectedRoot.
 #     • Forges a tampered quads array, calls verify-batch again,
 #       asserts: ok=false with reason=root-mismatch.
 #     • Reports the failed batch via POST /api/knowledge-assets/batch-rejections/report
-#       — asserts: returns rejection record with a populated digest.
+#       — asserts: returns rejection record with a populated digest,
+#       and the member then reads that record in its own shared memory.
 #
 #   ACT 4 (LU-9 member-attestation — outsider verification path)
 #     • Member calls POST /api/attestation/mint with the (cgId,
@@ -205,7 +210,8 @@ WRITTEN=$(parse_json "$WRITE_RESP" '.triplesWritten')
 [ "$WRITTEN" = "12" ] || fail "expected 12 triples written, got '$WRITTEN' — response: $WRITE_RESP"
 log "✓ 12 triples written to curator's SWM (op=$(parse_json "$WRITE_RESP" '.shareOperationId'))"
 
-sleep 2
+# Before the publish: it empties the shared memory.
+rfc38_wait_quads "$MEMBER_NODE" "$CG_ID" "$QUADS_PAYLOAD" member
 
 log "Publishing curated CG to VM..."
 PUBLISH_RESP=$(devnet_publish_swm_all_roots "$CURATOR_NODE" "$CG_ID" false)
@@ -235,95 +241,43 @@ log "Cross-check: reading all $PUBLISH_COUNT published KCs back from KnowledgeCo
 devnet_kcs_readback_all_published 1 || fail "KC read-back failed"
 
 # ===========================================================================
-# ACT 2 — Member late-joins, catches up via SWMCatchupRequest (LU-7)
+# ACT 2 — Member catches up on the published data via SWMCatchupRequest (LU-7)
 # ===========================================================================
-act 2 "Member late-joins, catches up via SWMCatchupRequest (LU-7)"
-
-CURATOR_LOG_BASE=$(wc -l < "$(node_log "$CURATOR_NODE")" 2>/dev/null | tr -d ' ' || echo 0)
+act 2 "Member catches up on the published data via SWMCatchupRequest (LU-7)"
 
 log "Member calls catchup from curator (curated CG, member-attested)..."
-MEMBER_CATCHUP=$(api_call "$MEMBER_NODE" POST /api/shared-memory/catchup "$(cat <<EOF
-{ "contextGraphId": "$CG_ID", "peerId": "$CURATOR_PEER", "includeDurable": true }
-EOF
-)")
-log "member catchup response: $MEMBER_CATCHUP"
+rfc38_catchup_served "$MEMBER_NODE" "$MEMBER_AGENT" "$CG_ID" "$CURATOR_NODE" "$CURATOR_PEER" '"includeDurable":true' \
+  || fail "the curator's log has no 'sync auth ... allowed=true' for the member since its catch-up: $RFC38_ANSWER"
+MEMBER_CATCHUP=$RFC38_ANSWER
 
 # The catchup endpoint reports both SWM and durable insertions when
-# includeDurable=true. Either layer counts as a successful pull.
-# Under load the SWM leg can hit the per-peer timeout; the auth gate
-# check below is what truly validates LU-7 (it fires for every
-# attempt, regardless of how many pages stream through).
-MEM_SWM=$(parse_json "$MEMBER_CATCHUP" '.totalInsertedTriples')
-MEM_DURABLE=$(parse_json "$MEMBER_CATCHUP" '.totalDurableInsertedTriples')
-MEM_SWM_ERR=$(parse_json "$MEMBER_CATCHUP" '.results[0].swmError')
+# includeDurable=true. Both can be 0: the member's node also fetches what is
+# published by itself. An SWM error is only a warning, because under load that
+# leg can reach the per-peer timeout and the publish has emptied the shared
+# memory. What counts is below: the curator let the member in, and the member
+# holds all that is published.
+MEM_SWM=$(parse_json "$MEMBER_CATCHUP" '.totalInsertedTriples') || true
+MEM_DURABLE=$(parse_json "$MEMBER_CATCHUP" '.totalDurableInsertedTriples') || true
+MEM_SWM_ERR=$(parse_json "$MEMBER_CATCHUP" '.results?.[0]?.swmError') || true
 log "Member inserted: SWM=$MEM_SWM durable=$MEM_DURABLE"
 [ -n "$MEM_SWM_ERR" ] && warn "  SWM error: $MEM_SWM_ERR"
 
-# Auth gate must have fired allowed=true on the curator. Poll the
-# log because the auth log line is emitted by the curator's sync
-# responder thread, which can lag the catchup HTTP response under
-# load.
-log "Polling curator log for member's auth-allowed line..."
-AUTH_ALLOWED=0
-for _ in $(seq 1 30); do
-  CURATOR_NEW=$(tail -n "+$((CURATOR_LOG_BASE + 1))" "$(node_log "$CURATOR_NODE")")
-  if grep -qE "Private sync auth.*signer=${MEMBER_AGENT}.*allowed=true" <<<"$CURATOR_NEW"; then
-    AUTH_ALLOWED=1
-    break
-  fi
-  sleep 1
-done
-if [ "$AUTH_ALLOWED" = "1" ]; then
-  log "✓ curator authorised the member's curated catchup (Private sync auth allowed=true)"
-else
-  warn "did not find 'Private sync auth ... allowed=true' line for member on curator within 30s"
-  { printf '%s' "$CURATOR_NEW" | grep -iE "sync auth|denied|allow" | head -10 | sed 's/^/    /'; } || true
-fi
+log "✓ curator authorised the member's curated catchup"
+RFC38_LAYER=verifiable-memory rfc38_wait_quads "$MEMBER_NODE" "$CG_ID" "$QUADS_PAYLOAD" member
 
-# Outsider attempts the same catchup — must be denied
-log "Outsider (node $OUTSIDER_NODE) pre-creates CG locally with itself in allowlist..."
-api_call "$OUTSIDER_NODE" POST /api/context-graph/create "$(cat <<EOF
-{ "id": "$CG_ID", "name": "RFC-38 E2E ${STAMP} (outsider local)",
-  "accessPolicy": 1, "publishPolicy": 0,
-  "allowedAgents": ["$OUTSIDER_AGENT"] }
-EOF
-)" >/dev/null || true
-
-CURATOR_LOG_BASE2=$(wc -l < "$(node_log "$CURATOR_NODE")" 2>/dev/null | tr -d ' ' || echo 0)
-
-log "Outsider calls catchup from curator (expect denial)..."
-rfc38_outsider_catchup "$OUTSIDER_NODE" "$CG_ID" "$CURATOR_PEER" outsider
-
-log "Polling curator log for denial line..."
-DENIAL_FOUND=0
-for _ in $(seq 1 45); do
-  CURATOR_NEW2=$(tail -n "+$((CURATOR_LOG_BASE2 + 1))" "$(node_log "$CURATOR_NODE")")
-  if grep -qE "(Denied sync request for \"$CG_ID\"|Private sync auth for \"$CG_ID\".*signer=$OUTSIDER_AGENT.*allowed=false)" <<<"$CURATOR_NEW2"; then
-    DENIAL_FOUND=1
-    break
-  fi
-  sleep 1
-done
-if [ "$DENIAL_FOUND" = "1" ]; then
-  log "✓ curator's sync responder denied the outsider"
-else
-  warn "did not find denial line on curator for outsider"
-fi
+log "Outsider (node $OUTSIDER_NODE) calls catchup from curator (expect no data)..."
+rfc38_outsider_gets_nothing itself "$OUTSIDER_NODE" "$OUTSIDER_AGENT" "$CG_ID" "$CURATOR_NODE" "$CURATOR_PEER" outsider
 
 # ===========================================================================
 # ACT 3 — Member verifies the on-chain batch post-decrypt (LU-8)
 # ===========================================================================
 act 3 "Member verifies the on-chain batch post-decrypt (LU-8)"
 
-# The post-decrypt verification path is what an outsider / late
-# joiner runs: they fetch ciphertext, decrypt it, get the original
-# plaintext leaves, and re-hash them. We simulate that by re-passing
-# the 12 user triples we wrote earlier. The publisher's data graph
-# also contains auto-attached `trustLevel` annotations (one per root
-# entity) that are NOT part of the merkle commitment — relying on
-# the "infer-from-data-graph" fallback would include them and the
-# recompute would fail. Explicit-quads input is the correct
-# semantic for "member verifies decrypted batch."
+# The member passes the 12 user triples, which ACT 2 found in its own
+# verifiable memory: a verify call alone would say nothing about what the
+# member holds. The published data also contains auto-attached `trustLevel`
+# annotations (one per root entity) that are NOT part of the merkle
+# commitment, so the member can't just hash all it finds there.
 log "Member calls verify-batch with explicit decrypted quads (12 user triples)..."
 devnet_verify_each_published_root "$MEMBER_NODE" "$CG_ID" "$QUADS_PAYLOAD" \
   || fail "member verify-batch failed for one or more published roots"
@@ -367,7 +321,9 @@ REPORT_RESP=$(api_call "$CURATOR_NODE" POST /api/knowledge-assets/batch-rejectio
 log "report-batch-rejection response: $REPORT_RESP"
 RR_DIGEST=$(parse_json "$REPORT_RESP" '.record.digest')
 [[ "$RR_DIGEST" =~ ^0x[0-9a-fA-F]{64}$ ]] || fail "rejection record digest missing/invalid: '$RR_DIGEST'"
-log "✓ batch rejection record gossiped: digest=$RR_DIGEST"
+[ "$(parse_json "$REPORT_RESP" '.gossiped')" = true ] || fail "the rejection record was not shared: $REPORT_RESP"
+log "✓ batch rejection record shared: digest=$RR_DIGEST"
+rfc38_wait_rejection_record "$MEMBER_NODE" "$CG_ID" "$RR_DIGEST" "the member, who did not report it,"
 
 # ===========================================================================
 # ACT 4 — Member mints attestation, outsider verifies (LU-9)
@@ -458,10 +414,10 @@ log "  Curated CG:        $CG_ID  (onChainId=$ON_CHAIN_ID)"
 log "  Publish:           kaId=$PUBLISH_KC tx=$PUBLISH_TX block=$PUBLISH_BLOCK"
 log "  merkleRoot:        $MERKLE_ROOT"
 log "  Member catchup:    SWM=$MEM_SWM triples / durable=$MEM_DURABLE triples"
-log "  Outsider catchup:  0 triples (correctly denied)"
+log "  Outsider catchup:  0 triples (its own node refused, the CG is registered)"
 log "  Verify-batch:      all published roots actualRoot==expected"
 log "  Tampered verify:   reason=$VB_REASON (correctly rejected)"
-log "  Rejection record:  digest=$RR_DIGEST"
+log "  Rejection record:  digest=$RR_DIGEST (read by the member)"
 log "  Attestation:       signer=$ATT_PAYLOAD_ATTESTER"
 log "  Outsider verify:   ✓ correct leaf  ✗ wrong leaf (both as expected)"
 log "================================================================"
