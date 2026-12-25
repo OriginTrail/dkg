@@ -1,6 +1,7 @@
 /**
  * Core-peers features — devnet validation of the chain-driven VM
- * reconciliation effort (Phases B / C / D / E / F).
+ * reconciliation effort (Phases B / C / D / E / F), and of shares to a Core that is stopped for a
+ * moment.
  *
  * Confirms, against a live 6-node devnet (4 core + 2 edge), that the
  * "full Telegram on top of chain" stack is functional end-to-end:
@@ -10,25 +11,34 @@
  *             V19 `replication_events` table. (Pure API/DB wiring check.)
  *
  *   Phase B + E — publishing a KA to a public CG drives the chain-driven VM
- *             reconciler: cores accumulate replication telemetry, the per-CG
- *             contiguous watermark advances past 0, and the daemon log carries
- *             the structured `chain-promote` grep surface.
+ *             reconciler: on a core, the per-CG contiguous watermark moves past
+ *             where it stood before the publish, and telemetry for that very KA
+ *             is stored and written to the daemon log (`chain-promote`).
  *
  *   Phase D (recording) — when a core signs a StorageACK for a PUBLIC CG it
- *             marks the CG `coreHosted` (cursor inspector Role = host),
- *             persisted across restart.
+ *             marks the CG `coreHosted` (cursor inspector Role = host) without
+ *             subscribing to it. Checked on a graph of the suite's own: every
+ *             node subscribes to `devnet-test` at each start, so that graph
+ *             never shows a core that only hosts.
  *
- *   Phase D (fill-the-gap, headline) — a core taken OFFLINE during a publish
- *             learns the missed KA from chain on restart and fills its own gap
- *             (observable as a `core-fill` replication event and/or the missed
- *             triple landing in that core's verifiable-memory).
+ *   Phase D (fill-the-gap, headline) — a hosting core taken OFFLINE during a
+ *             publish still hosts the graph after its restart, still without a
+ *             subscription, learns the missed KA from chain and fills its own
+ *             gap: a `core-fill` replication event and the exact text in that
+ *             core's verifiable-memory. Then it proves that very KA on chain, in a
+ *             proof period that began after the fill. (A private graph:
+ *             scripts/devnet-test-rfc49-absent-core.sh.)
  *
  *   Phase C — the `sinceBatchId` delta-sync hint is an additive, unsigned,
  *             backward-compatible protocol field with no active production
  *             caller yet (the contiguous-watermark resolver is intentionally
- *             unwired). We assert only that normal catch-up sync is unaffected
- *             — its responder/envelope behaviour is pinned by the agent unit
- *             tests (`sync-responder-cursor`, `sync-envelope-cursor`).
+ *             unwired). We assert only that a publish still reaches the other
+ *             nodes that carry the graph — the responder/envelope behaviour is
+ *             pinned by the agent unit tests (`sync-responder-cursor`,
+ *             `sync-envelope-cursor`).
+ *
+ *   Shares — a Core that stands still while an Edge shares gets the share on a
+ *             retry, and gets the next ones directly again.
  *
  * Preconditions:
  *   pnpm run build
@@ -41,13 +51,15 @@
  * waits a couple of reconcile sweeps).
  */
 import { describe, it, expect, beforeAll } from 'vitest';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import * as http from 'node:http';
 import { ethers } from 'ethers';
-import { runKaPublishLifecycle } from '../_bootstrap/harness';
+import { readNodeConfig, runKaPublishLifecycle, subscribeToGraph, waitFor, type DevnetNode } from '../_bootstrap/harness';
+import { expectPublishedValues } from '../_bootstrap/published-values';
 import * as lifecycle from '../_bootstrap/node-lifecycle';
+import * as busy from './busy-core';
 
 // ───────────────────────────── constants ─────────────────────────────────
 const REPO_ROOT = resolve(__dirname, '../..');
@@ -59,35 +71,11 @@ function detectRpc(): string {
 }
 const RPC = detectRpc();
 const CONTEXT_GRAPH = 'devnet-test';
+const NAME = 'https://schema.org/name';
 const CORE_NODES = [1, 2, 3, 4];
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // ───────────────────────────── node harness ──────────────────────────────
-interface DevnetNode {
-  num: number;
-  apiPort: number;
-  home: string;
-  authToken: string;
-}
-
-function readNodeConfig(num: number): DevnetNode {
-  const home = join(DEVNET_DIR, `node${num}`);
-  if (!existsSync(home)) {
-    throw new Error(`Devnet node${num} home missing — run ./scripts/devnet.sh start 6 first`);
-  }
-  const config = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'));
-  let authToken = '';
-  if (existsSync(join(home, 'auth.token'))) {
-    authToken =
-      readFileSync(join(home, 'auth.token'), 'utf8')
-        .split('\n')
-        .map((l) => l.trim())
-        .find((l) => l.length > 0 && !l.startsWith('#')) ?? '';
-  }
-  return { num, apiPort: config.apiPort, home, authToken };
-}
-
 function api(node: DevnetNode): string {
   return `http://127.0.0.1:${node.apiPort}`;
 }
@@ -145,39 +133,8 @@ const getJson = (node: DevnetNode, path: string) => request('GET', api(node) + p
 const postJson = (node: DevnetNode, path: string, body: unknown) =>
   request('POST', api(node) + path, node.authToken, body);
 
-/** Interpret an `/api/query` ASK response across the shapes the node may emit.
- *  The current store returns `{ result: { bindings: [{ result: "true" }] } }`;
- *  older/simple paths use `{ boolean }` or `{ value }`. Accept all. */
-function askIsTrue(body: any): boolean {
-  if (typeof body?.boolean === 'boolean') return body.boolean;
-  if (typeof body?.value === 'boolean') return body.value;
-  const bindings = body?.result?.bindings;
-  if (Array.isArray(bindings) && bindings.length > 0) {
-    const first = bindings[0] ?? {};
-    const v = first.result ?? first.boolean ?? Object.values(first)[0];
-    return v === true || v === 'true';
-  }
-  return false;
-}
-
 const nodeReachable = (node: DevnetNode): Promise<boolean> =>
   lifecycle.nodeReachable(node.apiPort, { authToken: node.authToken });
-
-async function waitFor<T>(
-  label: string,
-  timeoutMs: number,
-  intervalMs: number,
-  probe: () => Promise<T | null>,
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  let last: T | null = null;
-  while (Date.now() < deadline) {
-    last = await probe();
-    if (last) return last;
-    await sleep(intervalMs);
-  }
-  throw new Error(`timed out after ${timeoutMs}ms waiting for: ${label}`);
-}
 
 const waitForPidsGone = lifecycle.waitForPidsGone;
 
@@ -227,26 +184,28 @@ function runDkgCli(node: DevnetNode, args: string[], timeoutMs = 120_000): Promi
 }
 
 /** Write a unique nquads file and return its path + the subject we can later look for in VM. */
-function makeWitnessFile(name: string): { path: string; subject: string; literal: string } {
+function makeWitnessFile(name: string, contextGraphId: string, extraStatements = 0): { path: string; subject: string; literal: string } {
   const dir = join(__dirname, 'turns');
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   const ts = Date.now().toString(36);
   const subject = `urn:test:core-peers:${name}:${ts}`;
   const literal = `core-peers ${name} ${ts}`;
   const path = join(dir, `${name}-${ts}.nq`);
-  const g = `did:dkg:context-graph:${CONTEXT_GRAPH}`;
+  const g = `did:dkg:context-graph:${contextGraphId}`;
   writeFileSync(
     path,
-    `<${subject}> <https://schema.org/name> "${literal}" <${g}> .\n` +
-      `<${subject}> <https://schema.org/description> "core-peers feature devnet" <${g}> .\n`,
+    `<${subject}> <${NAME}> "${literal}" <${g}> .\n` +
+      `<${subject}> <https://schema.org/description> "core-peers feature devnet" <${g}> .\n` +
+      Array.from({ length: extraStatements }, (_, i) =>
+        `<${subject}> <https://schema.org/text> "part ${i} ${'payload '.repeat(40)}" <${g}> .\n`).join(''),
   );
   return { path, subject, literal };
 }
 
 let publishSeq = 0;
 
-async function publishFromCore(node: DevnetNode, name: string): Promise<{ subject: string; literal: string; kaId?: string; status: string }> {
-  const witness = makeWitnessFile(name);
+async function publishFromCore(node: DevnetNode, name: string, contextGraphId = CONTEXT_GRAPH, extraStatements = 0): Promise<{ subject: string; literal: string; kaId?: string; status: string }> {
+  const witness = makeWitnessFile(name, contextGraphId, extraStatements);
   // #1410 replaced the one-shot `dkg publish <cg> --file` with the KA
   // lifecycle CLI (`ka create --share` then `ka publish`) — argument arrays +
   // Status:/KA ID: stdout parsing live in the shared runKaPublishLifecycle
@@ -254,7 +213,7 @@ async function publishFromCore(node: DevnetNode, name: string): Promise<{ subjec
   // its own CLI spawn (120s timeout).
   const result = await runKaPublishLifecycle((args) => runDkgCli(node, args), {
     kaName: `cpf-pub-${Date.now().toString(36)}-${++publishSeq}`,
-    contextGraphId: CONTEXT_GRAPH,
+    contextGraphId,
     inputFile: witness.path,
   });
   const status = result.status;
@@ -262,7 +221,7 @@ async function publishFromCore(node: DevnetNode, name: string): Promise<{ subjec
   // Greedy publish-outcome gate: exit 0 is not proof of a real publish. Pin a
   // known success status and a positive kaId so a failed/'unknown' status or a
   // missing "KA ID:" line fails here instead of passing as a green publish.
-  const publishOk = ['confirmed', 'finalized', 'tentative'];
+  const publishOk = ['confirmed', 'finalized'];
   expect(
     publishOk,
     `publish status="${status}", expected one of ${publishOk.join('/')}\n${result.raw}`,
@@ -284,12 +243,37 @@ async function ensureIdentity(node: DevnetNode): Promise<void> {
   });
 }
 
-function daemonLogTail(num: number, maxBytes = 2_000_000): string {
+const daemonLog = (num: number): Buffer => {
   const logf = join(DEVNET_DIR, `node${num}`, 'daemon.log');
-  if (!existsSync(logf)) return '';
-  const buf = readFileSync(logf);
-  return buf.subarray(Math.max(0, buf.length - maxBytes)).toString('utf8');
+  return existsSync(logf) ? readFileSync(logf) : Buffer.alloc(0);
+};
+
+/** The node's stored cursor for the graph, if it has one. */
+async function cursorOf(node: DevnetNode, contextGraphId: string): Promise<any | undefined> {
+  const cursors = await getJson(node, '/api/replication/cursors');
+  if (cursors.status !== 200) return undefined;
+  return (cursors.body.cursors as any[]).find((c) => c.context_graph_id === contextGraphId);
 }
+
+/** The node's replication events of the graph since `since` (ms). */
+async function eventsSince(node: DevnetNode, contextGraphId: string, since: number): Promise<any[]> {
+  const events = await getJson(node, `/api/replication/events?cg=${encodeURIComponent(contextGraphId)}&limit=200`);
+  return events.status === 200 ? (events.body.events as any[]).filter((e) => e.ts >= since) : [];
+}
+
+/**
+ * Runs a function of scripts/devnet-proof-helpers.sh, which reads the cores' proof journals and
+ * the receipts of their proofs. Its answer is JSON; when it fails, the error carries what it saw last.
+ */
+const proofHelper = (...command: string[]): Promise<string> => new Promise((resolveP, rejectP) => {
+  execFile('bash', ['-c', '. scripts/devnet-publish-helpers.sh; . scripts/devnet-proof-helpers.sh; "$@"', 'proofs', ...command], {
+    cwd: REPO_ROOT,
+    env: { ...process.env, DEVNET_DIR, HARDHAT_PORT: new URL(RPC).port,
+      CONTRACTS_JSON: join(REPO_ROOT, 'packages/evm-module/deployments/localhost_contracts.json') },
+  }, (error, stdout, stderr) => (error
+    ? rejectP(new Error(`${command[0]} ended with ${error.code ?? error.signal}: ${stdout.trim()}\n${stderr.trim()}`))
+    : resolveP(stdout.trim())));
+});
 
 // ───────────────────────────── fixtures ──────────────────────────────────
 let nodes: Record<number, DevnetNode>;
@@ -350,120 +334,85 @@ describe('Phase F — /api/replication surface is served by every node', () => {
 // ────────── 2. Phase B + E — reconciler runs, watermark + telemetry ─────────
 describe('Phase B + E — chain-driven VM reconciliation + structured telemetry', () => {
   it('a public publish advances a per-CG watermark and emits chain-promote telemetry on a core', async () => {
+    // Where each core stands before the publish. The nodes have reconciled this graph
+    // since they started, so only what comes after this point is about our publish.
+    const before = new Map<number, { ordinal: number; logBytes: number }>();
+    for (const n of CORE_NODES) {
+      const row = await cursorOf(nodes[n]!, CONTEXT_GRAPH);
+      before.set(n, { ordinal: row?.last_reconciled_ordinal ?? 0, logBytes: daemonLog(n).length });
+    }
+    const since = Date.now();
+
     // Publish from a core so the KA is registered on-chain under CONTEXT_GRAPH.
     const pub = await publishFromCore(nodes[1]!, 'reconcile');
     expect(pub.status, `publish status=${pub.status}`).toBe('confirmed');
 
-    // The reconcile sweep (periodic, plus the live KACG nudge) should run on
-    // the cores and advance the contiguous watermark for this CG past 0, with
-    // telemetry persisted. Poll all cores; succeed on the first that shows it.
+    // The reconcile sweep (periodic, plus the live KACG nudge) runs on the cores, takes the
+    // published KA in and moves the contiguous watermark. Succeed on the first core that shows both.
+    const seen: Record<string, string> = {};
     const hit = await waitFor(
-      'a core cursor watermark > 0 for CONTEXT_GRAPH with telemetry',
-      120_000,
+      'a core whose watermark moved and that recorded the published KA',
+      240_000,
       4_000,
       async () => {
         for (const n of CORE_NODES) {
-          const node = nodes[n]!;
-          const cursors = await getJson(node, '/api/replication/cursors');
-          if (cursors.status !== 200) continue;
-          const row = (cursors.body.cursors as any[]).find((c) => c.context_graph_id === CONTEXT_GRAPH);
-          const summary = await getJson(node, '/api/replication/summary?periodMs=86400000');
-          const totalEvents = summary.body?.totalEvents ?? 0;
-          if (row && (row.last_reconciled_ordinal ?? 0) > 0 && totalEvents > 0) {
-            return { node: n, ordinal: row.last_reconciled_ordinal, totalEvents };
-          }
+          const ordinal = (await cursorOf(nodes[n]!, CONTEXT_GRAPH))?.last_reconciled_ordinal ?? 0;
+          const actions = (await eventsSince(nodes[n]!, CONTEXT_GRAPH, since))
+            .filter((e) => String(e.ka_id) === pub.kaId).map((e) => e.action);
+          seen[`node${n}`] = `watermark ${before.get(n)!.ordinal} -> ${ordinal}, events ${actions.join('/') || 'none'}`;
+          if (ordinal > before.get(n)!.ordinal && actions.length > 0) return { node: n };
         }
         return null;
       },
-    );
-    expect(hit.ordinal).toBeGreaterThan(0);
+    ).catch((err: Error) => { throw new Error(`${err.message}; last seen: ${JSON.stringify(seen)}`); });
 
-    // Phase E grep surface: the daemon log carries structured chain-promote lines.
-    const log = daemonLogTail(hit.node);
-    expect(log, `node${hit.node} daemon.log missing 'chain-promote' lines`).toMatch(/chain-promote action=/);
-  }, 200_000);
+    // Phase E grep surface: the daemon log names the same KA in a structured chain-promote line.
+    const log = daemonLog(hit.node);
+    const { logBytes } = before.get(hit.node)!;
+    // A log shorter than before was rotated meanwhile: then all of it is newer.
+    expect(
+      log.subarray(log.length >= logBytes ? logBytes : 0).toString('utf8'),
+      `node${hit.node} daemon.log has no 'chain-promote' line for ka=${pub.kaId}`,
+    ).toMatch(new RegExp(`chain-promote action=\\S+ [^\\n]*\\bka=${pub.kaId}\\b`));
+  }, 400_000);
 });
 
 // ────────────────── 3. Phase D — core-hosted recording + fill ──────────────
 describe('Phase D — Cores host public CGs and fill their own gaps', () => {
-  it('a core marks the public CG core-hosted (cursor Role = host), persisted', async () => {
-    // The publish in suite 2 made every core sign a StorageACK for the public
-    // CONTEXT_GRAPH, which marks it coreHosted. Poll cores for core_hosted=1.
-    const host = await waitFor(
-      'a core cursor with core_hosted=1 for CONTEXT_GRAPH',
-      90_000,
-      4_000,
-      async () => {
-        for (const n of CORE_NODES) {
-          const cursors = await getJson(nodes[n]!, '/api/replication/cursors');
-          if (cursors.status !== 200) continue;
-          const row = (cursors.body.cursors as any[]).find(
-            (c) => c.context_graph_id === CONTEXT_GRAPH && c.core_hosted === 1,
-          );
-          if (row) return { node: n, onChainId: row.on_chain_id };
-        }
-        return null;
-      },
-    );
-    expect(host.node).toBeGreaterThan(0);
-    // core_hosted is only ever set for PUBLIC CGs (curated stay on the
-    // ciphertext host-mode path), so this is also the public-detection proof.
-  }, 120_000);
+  let hostedGraph = '';
+  let victim = 0;
+  let filledKa = '';
 
-  it('a core offline during a publish fills its gap from chain on restart (core-fill)', async () => {
-    // Phase D needs a PURE host-only victim (`core_hosted=1, subscribed=0`) so
-    // the fill can ONLY come from the coreHosted reconcile path — a member-
-    // subscriber would refill via its ordinary subscriber reconcile even if
-    // `coreHosted` were broken, so only a pure host proves the host-only
-    // recovery. On this devnet every core that signs a StorageACK for a public
-    // CG is ALSO auto-subscribed to it, so a host-only core doesn't occur
-    // naturally — we MANUFACTURE one by calling the unsubscribe endpoint (drops
-    // live gossip + sync scope, keeps `coreHosted`). That removes the
-    // finalization gossip fast-path, so the missed publish below can only be
-    // recovered via the chain reconcile sweep. (node1 is the publisher/curator;
-    // the other cores ACK as hosts.)
-    const candidates = CORE_NODES.filter((n) => n !== 1);
-    const picked = await waitFor(
-      'a hosting core (core_hosted=1) for CONTEXT_GRAPH',
-      90_000,
-      4_000,
-      async () => {
-        let anyHost: { victim: number; subscribed: number } | null = null;
-        for (const n of candidates) {
-          const cursors = await getJson(nodes[n]!, '/api/replication/cursors');
-          if (cursors.status !== 200) continue;
-          const row = (cursors.body.cursors as any[]).find(
-            (c) => c.context_graph_id === CONTEXT_GRAPH && c.core_hosted === 1,
-          );
-          if (!row) continue;
-          const entry = { victim: n, subscribed: row.subscribed };
-          anyHost ??= entry;
-          if (row.subscribed !== 1) return entry; // already pure host-only
-        }
-        return anyHost; // else manufacture host-only via unsubscribe below
-      },
-    );
-    const victim = picked.victim;
+  /** The graph's cursor on a core that hosts it and does not subscribe to it. */
+  const hostOnly = (row: any): boolean => row?.core_hosted === 1 && row.subscribed === 0;
+
+  it('a core that signs for a public CG hosts it without subscribing', async () => {
+    const node = nodes[1]!;
+    const created = await runDkgCli(node, ['context-graph', 'create', `core-peers-${Date.now().toString(36)}`,
+      '--name', 'Core peers devnet', '--description', 'A graph that the other cores host and never subscribe to']);
+    expect(created.code, `context-graph create:\n${created.stdout}\n${created.stderr}`).toBe(0);
+    hostedGraph = /^\s*ID:\s+(.+)$/m.exec(created.stdout)?.[1]?.trim() ?? '';
+    expect(hostedGraph, `no context graph ID in:\n${created.stdout}`).toBeTruthy();
+    const registered = await runDkgCli(node, ['context-graph', 'register', hostedGraph], 240_000);
+    expect(registered.code, `context-graph register:\n${registered.stdout}\n${registered.stderr}`).toBe(0);
+
+    // The publish needs the signatures of two other cores, and signing makes them hosts.
+    // core_hosted is only ever set for PUBLIC CGs, so this is also the public-detection proof.
+    const pub = await publishFromCore(node, 'hosted', hostedGraph);
+    expect(pub.status).toBe('confirmed');
+    let seen: unknown;
+    victim = await waitFor(`a core that hosts ${hostedGraph} without a subscription`, 90_000, 2_000, async () => {
+      const rows = await Promise.all([2, 3, 4].map(async (n) => ({ n, row: await cursorOf(nodes[n]!, hostedGraph) })));
+      seen = rows.map(({ n, row }) => ({ n, core_hosted: row?.core_hosted, subscribed: row?.subscribed }));
+      return rows.find(({ row }) => hostOnly(row))?.n ?? null;
+    }).catch((err: Error) => { throw new Error(`${err.message}; last seen: ${JSON.stringify(seen)}`); });
+    // It holds what it signed for, so after the next test only the missed KA is new to it.
+    await expectPublishedValues([nodes[victim]!], { contextGraphId: hostedGraph, subject: pub.subject, predicate: NAME }, [pub.literal]);
+  }, 600_000);
+
+  it('a hosting core that was offline during a publish still hosts after its restart and fills its gap from chain (core-fill)', async () => {
+    if (!victim) throw new Error('NOT RUN: no hosting core from the test before');
     const victimNode = nodes[victim]!;
-
-    // Manufacture the pure host-only state: unsubscribe the live member
-    // subscription while keeping `coreHosted`. Poll the cursors API until it
-    // reports `subscribed=0, core_hosted=1` so we KNOW the gap can only be
-    // filled by the chain reconcile path, not the gossip fast-path.
-    if (picked.subscribed === 1) {
-      const unsub = await postJson(victimNode, '/api/context-graph/unsubscribe', { contextGraphId: CONTEXT_GRAPH });
-      expect(unsub.status, `unsubscribe node${victim} failed`).toBe(200);
-      expect(unsub.body.coreHosted, 'unsubscribe must retain coreHosted').toBe(true);
-      await waitFor(`node${victim} is pure host-only (subscribed=0, core_hosted=1)`, 30_000, 2_000, async () => {
-        const cursors = await getJson(victimNode, '/api/replication/cursors');
-        if (cursors.status !== 200) return null;
-        const row = (cursors.body.cursors as any[]).find(
-          (c) => c.context_graph_id === CONTEXT_GRAPH && c.core_hosted === 1,
-        );
-        return row && row.subscribed === 0 ? true : null;
-      });
-      console.log(`Phase D: manufactured pure host-only core node${victim} via unsubscribe; gap fill must come from chain reconcile.`);
-    }
 
     // 1. Take the victim core OFFLINE. Kill the real worker (daemon.pid) and the
     //    supervisor that would respawn it (devnet.pid), after checking that every
@@ -486,53 +435,30 @@ describe('Phase D — Cores host public CGs and fill their own gaps', () => {
     // suite fails for lack of quorum. The finally below closes that.
     try {
       // 2. Publish a fresh KA to the CG from node1 while the victim is down.
-      const pub = await publishFromCore(nodes[1]!, 'gap');
+      //    About 64 KB, for the proof in the next test: see there.
+      const pub = await publishFromCore(nodes[1]!, 'gap', hostedGraph, 160);
       expect(pub.status).toBe('confirmed');
 
-      // 3. Bring the victim back online.
+      // 3. Bring the victim back online. Nothing is published from here on, so no new
+      //    signature can make it a host again: what it says now is what it had stored.
+      const restartedAt = Date.now();
       await restartNodeAndWait(victim, victimNode, `node${victim} back online`, 90_000);
+      const row = await cursorOf(victimNode, hostedGraph);
+      expect(hostOnly(row), `node${victim} should still host ${hostedGraph} without a subscription: ${JSON.stringify(row)}`).toBe(true);
 
-      // 4. The victim must fill its gap FROM CHAIN after restart. Because it was
-      //    made pure host-only (subscribed=0, core_hosted=1) above, the missed KA
-      //    can ONLY reach its verifiable-memory via the Phase D host-fill path — a
-      //    subscriber reconcile could not have produced it. We require BOTH:
-      //      (i)  the missed triple is in the victim's verifiable-memory, AND
-      //      (ii) chain-path evidence that the reconciler delivered THIS specific
-      //           KA after restart — a `fetch`/`promote`/`core-fill` replication
-      //           event for this ka id, or a `chain-promote action=…` daemon.log
-      //           line naming it. This rules out a coincidental non-chain path.
-      //    `already` is NOT accepted (it means the KA was present pre-restart).
-      expect(pub.kaId, 'gap publish did not report a KA ID — cannot pin chain-path evidence').toBeTruthy();
-      const kaId = pub.kaId!;
-      const chainActions = new Set(['fetch', 'promote', 'core-fill']);
-      const filled = await waitFor(
-        `node${victim} fills the gap from chain (VM witness + chain-path evidence for ka=${kaId})`,
-        240_000,
-        5_000,
-        async () => {
-          const vm = await postJson(victimNode, '/api/query', {
-            sparql: `ASK { <${pub.subject}> <https://schema.org/name> ?o }`,
-            contextGraphId: CONTEXT_GRAPH,
-            view: 'verifiable-memory',
-          });
-          if (!(vm.status === 200 && askIsTrue(vm.body))) return null; // headline proof first
-
-          // Chain-path evidence pinned to THIS ka id.
-          const events = await getJson(victimNode, `/api/replication/events?cg=${encodeURIComponent(CONTEXT_GRAPH)}&limit=200`);
-          if (events.status === 200) {
-            const hit = (events.body.events as any[]).find(
-              (e) => chainActions.has(e.action) && typeof e.ual === 'string' && e.ual.endsWith(`/${kaId}`),
-            );
-            if (hit) return { via: 'chain-fill', evidence: `event:${hit.action} ${hit.ual}` };
-          }
-          const log = daemonLogTail(victim);
-          const m = new RegExp(`chain-promote action=(promote|fetch|core-fill)[^\\n]*\\bka=${kaId}\\b`).exec(log);
-          if (m) return { via: 'chain-fill', evidence: `log:${m[0]}` };
-          return null;
-        },
-      );
-      expect(filled, `node${victim} VM witness landed but no chain-path evidence for ka=${kaId}`).toBeTruthy();
-      console.log(`Phase D fill-the-gap PASS via ${(filled as any).via} — ${(filled as any).evidence}`);
+      // 4. It fills the gap FROM CHAIN. Without a subscription only the host path can do
+      //    that, and only that path records `core-fill`. The missed KA is named by its own
+      //    `fetch` or `promote` event; `already` would mean that it had a copy before.
+      let seen: string[] = [];
+      await waitFor(`node${victim} records the fill of ka=${pub.kaId}`, 240_000, 4_000, async () => {
+        const events = await eventsSince(victimNode, hostedGraph, restartedAt);
+        seen = events.map((e) => `${e.action}${e.ka_id ? ` ka=${e.ka_id}` : ''}`);
+        const named = events.some((e) => String(e.ka_id) === pub.kaId && (e.action === 'fetch' || e.action === 'promote'));
+        return named && events.some((e) => e.action === 'core-fill' && e.reconciled > 0) ? true : null;
+      }).catch((err: Error) => { throw new Error(`${err.message}; events since the restart: ${seen.join(', ') || 'none'}`); });
+      await expectPublishedValues([victimNode], { contextGraphId: hostedGraph, subject: pub.subject, predicate: NAME }, [pub.literal]);
+      expect(hostOnly(await cursorOf(victimNode, hostedGraph)), `node${victim} subscribed meanwhile, so the fill proves nothing about hosting`).toBe(true);
+      filledKa = pub.kaId!;
     } finally {
       // Always bring the victim back, even if the publish or gap-fill threw.
       // Idempotent: no-op when the in-test restart above already succeeded.
@@ -543,16 +469,129 @@ describe('Phase D — Cores host public CGs and fill their own gaps', () => {
       }
     }
   }, 600_000);
+
+  it('that core then proves the asset it had missed', async () => {
+    if (!filledKa) throw new Error('NOT RUN: the core did not fill its gap in the test before');
+    // The contract draws a graph by its value, which follows the size of its assets, and then any
+    // asset of that graph. This graph has two assets and is much larger than what other suites
+    // publish, so on a network of its own this core is asked about the missed one in almost every
+    // second period: 20 periods without it are less than one run in 100,000.
+    const baseline = await proofHelper('devnet_proof_baseline', String(victim));
+    const seen = JSON.parse(await proofHelper('devnet_wait_for_proofs', baseline, filledKa, 'any-core', '20'));
+    expect(seen.asset, `proofs of node${victim}: ${JSON.stringify(seen)}`).toMatchObject({ core: String(victim), kaId: filledKa });
+  }, 600_000);
 });
 
 // ───────────────────── 4. Phase C — no catch-up regression ─────────────────
 describe('Phase C — sinceBatchId is additive; normal sync is unaffected', () => {
-  it('a fresh core publish still reaches confirmed (full-scan sync path intact)', async () => {
+  it('a fresh core publish confirms and reaches another core and an edge with its exact text', async () => {
     // Phase C adds an OPTIONAL unsigned hint with no active production caller
     // yet; its responder/envelope behaviour is unit-pinned. Here we only
-    // confirm the publish + catch-up path (which exercises PROTOCOL_SYNC) is
-    // not regressed by the additive field.
+    // confirm that a publish still arrives where the graph is carried.
     const pub = await publishFromCore(nodes[1]!, 'phasec');
     expect(pub.status).toBe('confirmed');
-  }, 200_000);
+    await expectPublishedValues([nodes[2]!, nodes[5]!], { contextGraphId: CONTEXT_GRAPH, subject: pub.subject, predicate: NAME }, [pub.literal]);
+  }, 400_000);
+});
+
+// ───────────── 5. Shares — a Core that is stopped for a moment ─────────────
+/**
+ * Core 3 stands still while an Edge shares, gets the share on a retry, and gets
+ * the next ones at once again. A share takes this way only where the author is an
+ * Edge, the graph is public, the share goes into a sub-graph (the root's content
+ * travels in the author's catalog) and no Core subscribes to the graph or follows
+ * it at the author's node: then it goes straight to the connected Cores, `cores=4`
+ * in the author's log. A share by a Core never does. The test checks that it is
+ * on this way, and says NOT RUN when it is not.
+ *
+ * The times, from the code:
+ *  - one direct send ends after 15 s (SWM_SUBSTRATE_FANOUT_TIMEOUT_MS). The stop
+ *    lasts until the author has logged that, about 16 s. A connection is given up
+ *    only when a ping stays without an answer for 20 s, so it outlives the stop.
+ *  - the author's queue repeats a send that timed out after 5 s, at its next pass
+ *    (every 30 s): 50 s after the share at the latest. The watch for missing
+ *    acknowledgements sends it again 30 to 35 s after the share.
+ *  - a Core that refuses a share gets none of that graph's next shares for 10 min,
+ *    unless it took one in the 10 min before (SHARE_HOLDER_ACCEPT_TTL_MS).
+ *
+ * A share that no Core confirmed is kept for 30 min and offered again. That has no
+ * test here: a Core may subscribe to a graph it finds at any moment, and then takes
+ * the first send. packages/agent/test/swm-share-holder-cores.test.ts has it.
+ */
+describe('Shares — a Core that is stopped for a moment', () => {
+  const STOPPED = 3;
+  /** Below the earliest repeat, 20 s after a share: what arrives by then came with the first send. */
+  const DIRECT_MS = 15_000;
+  const RETRY_MS = 90_000;
+  /** From node 6 joining the graph to the last share: about 45 s, and a Core must not ask for the catalog meanwhile. */
+  const SCENE_MS = 75_000;
+  const cores = (): DevnetNode[] => CORE_NODES.map((n) => nodes[n]!);
+
+  // The gap test above restarted one of the Cores 2 to 4, which the Edges are not connected to since.
+  beforeAll(async () => {
+    for (const edge of [5, 6]) await busy.connectToCores(nodes[edge]!, cores());
+  }, 480_000);
+
+  it('a Core that takes a share on a retry gets the next ones directly, also after it refused one', async () => {
+    const owner = await busy.identify(nodes[5]!);
+    const author = await busy.identify(nodes[6]!);
+    const { graph, root, beforePublish } = await busy.createHostedGraph(owner, cores(), 'retried');
+    // A Core that asks a peer for the graph's catalog follows the graph there from then on, and a share of that peer
+    // then takes another way. So node 6 joins when every Core has asked, and none will again until the scene is over.
+    await busy.untilNoCoreAsks(owner, cores(), beforePublish, SCENE_MS);
+    const joined = Date.now();
+    const otherWay = (went: busy.FanOut): Error => busy.notRun(
+      `a Core follows the graph at node6 by now or subscribes to it, so the share took another way, ${Math.round((Date.now() - joined) / 1_000)} s after node6 joined: ${went.line}`);
+    const subscribed = await subscribeToGraph(author, graph);
+    expect(subscribed.status, `node6 subscribes: ${JSON.stringify(subscribed.json)}`).toBe(200);
+    await expectPublishedValues([author], { contextGraphId: graph, subject: root.subject, predicate: busy.VALUE }, [root.value]);
+    await busy.createSubGraph(author, graph);
+
+    const place = { contextGraphId: graph, subGraphName: busy.SUB_GRAPH };
+    const asset = await busy.draft(author, place, 'retried');
+    const before = await busy.openRepeats(author);
+    const { sent, first } = await busy.whileStopped(nodes[STOPPED]!, async () => {
+      const made = await busy.share(author, asset);
+      return { sent: made, first: await busy.fanOutOf(author, made) };
+    });
+    if (first.cores === 0) throw otherWay(first);
+    if (first.cores !== 4 || first.unanswered !== 1 || first.rejected !== 0) {
+      throw busy.notRun(`three Cores should have taken the share and one not answered: ${first.line}`);
+    }
+
+    // The retry, and the acknowledgement of the Core that took it.
+    const retried = await busy.arrivals([STOPPED], author, sent, RETRY_MS);
+    expect(retried.has(STOPPED), `node${STOPPED} did not get the share within ${RETRY_MS / 1_000} s: ${first.line}`).toBe(true);
+    busy.say(`the share made during the stop: ${busy.describeArrivals(retried)}`);
+    let seen = '';
+    await waitFor(`node6 hears that node${STOPPED} took the share`, 60_000, 500, async () => {
+      const now = await busy.openRepeats(author);
+      seen = `${JSON.stringify(now)}, before the share ${JSON.stringify(before)}`;
+      return now.watched <= before.watched && now.acknowledged > before.acknowledged ? true : null;
+    }).catch((err: Error) => { throw new Error(`${err.message}; last seen: ${seen}`); });
+
+    // Another value under the same version: every Core holds the first one and refuses this. The refusal looks
+    // like that of a Core that doesn't host the graph. Only a Core that is known to have taken a share stays in,
+    // and for node 3 that is known from the retry alone: the `onAcked` of the share's tracking
+    // (publishWorkspaceGossip in packages/agent/src/dkg-agent-publish.ts). Without it node 3 is left out below.
+    const conflicting = await busy.share(author, await busy.redraft(author, asset, 'another value'));
+    const refused = await busy.fanOutOf(author, conflicting);
+    if (refused.cores === 0) throw otherWay(refused);
+    if (refused.cores !== 4 || refused.rejected !== refused.attempted) throw busy.notRun(`all four Cores should have refused another value of the same version: ${refused.line}`);
+
+    // The next two. The three Cores that never stood still are the measure, for the same share at the same moment.
+    for (const label of ['next', 'second-next']) {
+      const next = await busy.share(author, await busy.draft(author, place, label));
+      const went = await busy.fanOutOf(author, next);
+      if (went.cores === 0) throw otherWay(went);
+      const seenAt = await busy.arrivals(CORE_NODES, author, next, DIRECT_MS);
+      const arrived = `${label} share: ${busy.describeArrivals(seenAt)}; ${went.line}`;
+      busy.say(arrived);
+      expect(went.cores, `the share should go to all four Cores. ${arrived}`).toBe(4);
+      expect([...seenAt.keys()].sort(), `every Core should have the share within ${DIRECT_MS / 1_000} s. ${arrived}`).toEqual(CORE_NODES);
+      const others = Math.max(...CORE_NODES.filter((n) => n !== STOPPED).map((n) => seenAt.get(n)!));
+      expect(seenAt.get(STOPPED)! - others, `node${STOPPED} should get it about as fast as the others. ${arrived}`).toBeLessThan(10_000);
+    }
+    expect(await busy.sharedValues(nodes[STOPPED]!, asset), `what node${STOPPED} holds of the share made during its stop`).toEqual([asset.value]);
+  }, 900_000);
 });
