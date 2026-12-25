@@ -28,6 +28,8 @@ vi.mock('@origintrail-official/dkg-agent', () => import('../../agent/src/index.j
 
 const PLAIN = 'city-bike-stations';
 const OWNED = `0x1111111111111111111111111111111111111111/${PLAIN}`;
+/** A name with a "/" in it names no owner either. */
+const SCOPED_NAME = 'team/bikes';
 const ON_CHAIN_ID = '41';
 const AGENT = '0x2222222222222222222222222222222222222222';
 /** How the write routes ask: with the node's token, and with an agent's own token. */
@@ -208,14 +210,28 @@ describe('a write into a subscribed public graph without a definition', () => {
 
     it.each([
       ['a signed request', signed], ['a request still open after a restart', openAfterRestart], ['an approval', approved],
-    ] as const)('stays an unknown graph under a plain name, as its curator sends the definition: %s', async (_label, join) => {
-      const { node, write } = await subscriber(PLAIN, { synced: true, accepted: 'public' });
-      await node.registerAgent('member');
-      expect((await write()).answer).toMatchObject({ status: 503 });
-      await join(node, PLAIN);
-      for (const caller of ['node', 'agent'] as const) {
-        expect((await write(caller)).answer).toMatchObject(UNKNOWN_GRAPH);
+    ] as const)('stays an unknown graph when its id names no owner, as its curator sends the definition: %s', async (_label, join) => {
+      for (const id of [PLAIN, SCOPED_NAME]) {
+        const { node, write } = await subscriber(id, { synced: true, accepted: 'public' });
+        await node.registerAgent('member');
+        expect((await write()).answer).toMatchObject({ status: 503 });
+        await join(node, id);
+        for (const caller of ['node', 'agent'] as const) {
+          expect({ id, ...(await write(caller)).answer }).toMatchObject({ id, ...UNKNOWN_GRAPH });
+        }
+        await node.stop().catch(() => undefined);
       }
+    });
+
+    it('still waits for the catch-up under a plain name while it is unsynced: the listing knows the graph', async () => {
+      const { node, catchingUp, write } = await subscriber(PLAIN, { accepted: 'public' });
+      await node.registerAgent('member');
+      await signed(node, PLAIN);
+      catchingUp('public');
+
+      const { answer } = await write();
+      expect(answer).toMatchObject({ status: 503, body: { code: 'CONTEXT_GRAPH_NOT_WRITABLE', retryable: true } });
+      expect(answer.body.error).toContain('still catching it up');
     });
 
     it('is still answered "ask again" when its id names the owner: the node fetches that definition itself', async () => {

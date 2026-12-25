@@ -1,6 +1,6 @@
 import { classifyWritePreflightFailure } from '@origintrail-official/dkg-agent/write-preflight-attribution';
 import { recordWritePreflightUnavailable, type WritePreflightDiagnosticFailure, type WritePreflightDiagnostics, type WritePreflightRescueOutcome } from './write-preflight-diagnostics.js';
-import { evaluateExactWritePreflight, rescueWriteTargetWithoutStore, type SubscribedGraphKnowledge } from './write-context-graph-preflight.js';
+import { evaluateExactWritePreflight, isWalletScopedContextGraphId, rescueWriteTargetWithoutStore, type SubscribedGraphKnowledge } from './write-context-graph-preflight.js';
 import type { CoalescingProbeAgent } from './write-preflight-coalescing.js';
 export { WRITE_PREFLIGHT_CHAIN_RESCUE_TIMEOUT_MS } from './write-context-graph-preflight.js';
 import { classifyReconcileUnavailable } from './reconcile-unavailable.js';
@@ -785,10 +785,6 @@ function normalizeContextGraphCallerAddress(
 
 function uniqueStrings(values: Iterable<string>): string[] {
   return [...new Set(values)];
-}
-
-function isWalletScopedContextGraphId(id: string): boolean {
-  return /^0x[0-9a-fA-F]{40}\//.test(id);
 }
 
 function isShadowLikeBareContextGraphRow(row: ExistingContextGraphRow): boolean {

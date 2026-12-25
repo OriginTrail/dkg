@@ -93,6 +93,11 @@ function exactProbeIsStaleSubscription(probe: ContextGraphWritePreflightProbe): 
   );
 }
 
+/** Whether the id starts with its owner's wallet address (`0x…/name`). */
+export function isWalletScopedContextGraphId(id: string): boolean {
+  return /^0x[0-9a-fA-F]{40}\//.test(id);
+}
+
 /** What the agent knows in memory of a graph whose definition its store may lack. */
 export interface SubscribedGraphKnowledge {
   /** The access policy this node accepted from the graph's owner or from the chain, or null while it accepted none. */
@@ -116,15 +121,14 @@ export interface SubscribedGraphKnowledge {
  *    what allows any caller to be told that the graph is known here. A graph
  *    that is private, or whose policy is unknown, is answered as before.
  * A graph known only by its name hash is left out: no definition is ever
- * stored under the hash, so asking again would not help. So is a graph with a
- * plain name whose definition comes from its curator: this node never fetches
- * that one itself. That is asked last: it may read the store.
+ * stored under the hash, so asking again would not help. So is a graph without
+ * a wallet address in front whose definition comes from its curator: this node
+ * never fetches that one itself. That is asked last: it may read the store.
  */
 async function awaitsDefinition(
   agent: SubscribedGraphKnowledge,
   contextGraphId: string,
   probe: ContextGraphWritePreflightProbe,
-  isPlainName: boolean,
 ): Promise<boolean> {
   return probe.storeAvailable
     && probe.exists === false
@@ -133,7 +137,7 @@ async function awaitsDefinition(
     && (agent.readAcceptedRfc64CatalogAccessPolicyV1?.(contextGraphId)
       ?? (contextGraphCatchupAdmittedPublic(contextGraphId) ? 'public' : null)) === 'public'
     && (agent.describeContextGraphIdentity?.(contextGraphId) ?? null) === null
-    && !(isPlainName && await agent.awaitsCuratorDefinitionV1?.(contextGraphId) === true);
+    && !(!isWalletScopedContextGraphId(contextGraphId) && await agent.awaitsCuratorDefinitionV1?.(contextGraphId) === true);
 }
 
 const writePreflightRescueLog = new Logger('daemon-http');
@@ -302,7 +306,7 @@ export async function evaluateExactWritePreflight(
     // writable yet. Under a bare id, content alone still makes it writable
     // (the list leg below).
     if (!(isBareCandidateId && probe.hasLocalContent === true)
-      && await awaitsDefinition(knowledge, candidateId, probe, isBareCandidateId)) {
+      && await awaitsDefinition(knowledge, candidateId, probe)) {
       return { kind: "rejectNonWritable", undescribed: true };
     }
     // Store answered definitively — a deny-ish verdict is authoritative. Bare
