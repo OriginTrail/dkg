@@ -275,6 +275,11 @@ export async function forgetUnconfirmedPublishes(agent: DKGAgent, kaUal: string,
   }
 }
 
+/** Whether a transaction of the asset is kept because its fate is not settled yet. Reads only, also under the asset's lock. */
+export async function hasUnconfirmedPublish(store: DKGAgent['store'], kaUal: string): Promise<boolean> {
+  return (await readRecords({ store }, kaUal)).length > 0;
+}
+
 async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: AbortSignal): Promise<Settlement> {
   const { txHash, request, signedAtMs } = record;
   const resolution = await agent['chain'].resolvePublishTransaction?.(txHash, { signal }) ?? { status: 'not-found' as const };
@@ -426,7 +431,7 @@ async function forgetTransaction(agent: DKGAgent, txHash: string): Promise<void>
 }
 
 /** Newest first. */
-async function readRecords(agent: DKGAgent, kaUal?: string): Promise<UnconfirmedPublish[]> {
+async function readRecords(agent: Pick<DKGAgent, 'store'>, kaUal?: string): Promise<UnconfirmedPublish[]> {
   const found = await agent.store.query(
     `SELECT ?record WHERE { GRAPH <${GRAPH}> { ?tx <${RECORD}> ?record ; <${UAL}> ${kaUal ? `"${kaUal}"` : '?ual'} } }`,
     { source: 'agent.latePublish.records' },
