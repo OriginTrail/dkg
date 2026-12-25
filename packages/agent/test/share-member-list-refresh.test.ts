@@ -42,7 +42,7 @@ import {
   SHARE_MEMBER_LIST_WAIT_MS,
 } from '../src/internal/share-member-list-refresh.js';
 import { LocalContextGraphRegistrationStatusStore } from '../src/local-context-graph-registration-status.js';
-import { SIGNED_DELEGATION_PREDICATE } from '../src/private-graph-member-proof.js';
+import { SIGNED_DELEGATION_PREDICATE, signedPeerWalletsOf } from '../src/private-graph-member-proof.js';
 import { readPrivateRosterGeneration, RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from '../src/private-roster-version.js';
 import { Rfc64CatalogAccessPolicyRegistryV1 } from '../src/rfc64/catalog-access-policy-v1.js';
 import { composeRfc64UnregisteredCatalogAuthorityV1 } from '../src/rfc64/release-native-catalog-authority-v1.js';
@@ -185,6 +185,10 @@ describe('the member list before a share', () => {
       contextGraphMetaProjection: projection,
       fetchSyncPages,
       transportKind: 'legacy-unregistered' as string,
+      getOwnCgMetaFacts: (id: string) => projection.getOwnMetaFacts(id),
+      peerAdvertisesProtocol: async (): Promise<boolean | undefined> => undefined,
+      /** Whether the peer proves that it is a node of the owner. */
+      askForCuratorNodeProof: vi.fn(async (_peer: string, _graph: string, _signal: AbortSignal) => false),
       ensureAgentsInOnDemandPhonebook: vi.fn(async (_wallets: readonly string[]) => new Set<string>()),
       curatorPeerId: OWNER_PEER,
       metaRefreshTimestamps: new Map<string, number>(),
@@ -243,6 +247,8 @@ describe('the member list before a share', () => {
       resolveWorkspaceAgentRecipientsForCurrentAuthority:
         WorkspaceCryptoMethods.prototype.resolveWorkspaceAgentRecipientsForCurrentAuthority,
     };
+    // The owner's wallet has signed a sync request on that peer, so nobody has to ask for a proof.
+    signedPeerWalletsOf(host).note(graph, OWNER_PEER, OWNER.address);
     /** The agents a share made now is encrypted for and sent to. */
     const share = async (): Promise<string[]> => {
       const { recipients } = await WorkspaceCryptoMethods.prototype.resolveWorkspaceRecipientsGated
@@ -271,6 +277,67 @@ describe('the member list before a share', () => {
       expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
     },
   );
+
+  describe('from a peer that has not shown yet that it is a node of the owner', () => {
+    const unshownPeer = async () => {
+      const node = await memberNode();
+      signedPeerWalletsOf(node.host).note(GRAPH, OWNER_PEER, FIRST.address);
+      node.owner.rows = ownerRows([OWNER, FIRST, LATE]);
+      return node;
+    };
+
+    it('takes the list once the peer proves it, and shares with the list this node has until then', async () => {
+      const { host, share, storedRows } = await unshownPeer();
+      const before = await storedRows();
+      for (let turn = 0; turn < 3; turn += 1) {
+        expect(await share()).toEqual(addressesOf(OWNER, FIRST));
+        vi.advanceTimersByTime(SHARE_MEMBER_LIST_FAILED_PAUSE_MS);
+      }
+      expect(await storedRows()).toEqual(before);
+      expect(host.askForCuratorNodeProof).toHaveBeenCalledTimes(3);
+      expect(host.askForCuratorNodeProof).toHaveBeenLastCalledWith(OWNER_PEER, GRAPH, expect.any(AbortSignal));
+      expect(host.log.info.mock.calls.filter(([, message]) => String(message).includes('has not shown')), 'one line').toHaveLength(1);
+
+      host.askForCuratorNodeProof.mockResolvedValue(true);
+      expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+      vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
+      await share();
+      expect(host.askForCuratorNodeProof, 'the proof still holds').toHaveBeenCalledTimes(4);
+    });
+
+    it('asks a peer that does not support the question nothing, and the share waits for nothing', async () => {
+      const { host, owner, share } = await unshownPeer();
+      host.peerAdvertisesProtocol = async () => false;
+      owner.transport = () => new Promise(() => undefined);
+      const waiting = share();
+      expect(await settlesAtOnce(waiting)).toBe(true);
+      expect(await waiting).toEqual(addressesOf(OWNER, FIRST));
+      expect(host.askForCuratorNodeProof).not.toHaveBeenCalled();
+    });
+
+    it('asks for the proof beside the list, and waits no longer than for the list when it is silent', async () => {
+      const { host, share, requests } = await unshownPeer();
+      host.askForCuratorNodeProof.mockImplementation((_peer, _graph, signal) => (
+        untilOperationAborted(new Promise<boolean>(() => undefined), signal)));
+      const waiting = share();
+      await vi.waitFor(() => {
+        expect(host.askForCuratorNodeProof).toHaveBeenCalledTimes(1);
+        expect(requests()).toBe(1);
+      });
+      await vi.advanceTimersByTimeAsync(SHARE_MEMBER_LIST_WAIT_MS);
+      expect(await waiting).toEqual(addressesOf(OWNER, FIRST));
+      await vi.advanceTimersByTimeAsync(BEFORE_SHARE_REQUEST_LIMIT_MS);
+      expect(await settlesAtOnce(share()), 'no share waits again in the pause').toBe(true);
+      expect(requests()).toBe(1);
+    });
+
+    it('leaves the other refreshes as they are', async () => {
+      const { host } = await unshownPeer();
+      expect(await host.refreshMetaFromCurator(GRAPH, {})).toBe(true);
+      expect(host.askForCuratorNodeProof).not.toHaveBeenCalled();
+      expect((await host.getCgMeta(GRAPH)).allowedAgents).toContain(LATE.address);
+    });
+  });
 
   it('leaves the pause of the other refreshes alone, so an unknown author is still looked up at once', async () => {
     const { host, owner, share, requests } = await memberNode();

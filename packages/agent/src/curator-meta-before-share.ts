@@ -9,6 +9,10 @@
  * for one, must rise with every change of the members, and a mixture of old
  * and new rows would contradict itself.
  *
+ * It is stored only from a node that has shown that it is the owner's
+ * (`private-graph-owner-peer.ts`). Otherwise the share goes to the members this
+ * node has on its list. An owner's node that can't show it counts as any other.
+ *
  * It is stored only when no share can fail because of it that would have gone
  * out without it:
  *  - the graph is defined as this node has it, and isn't registered on the
@@ -42,10 +46,12 @@ import { resolveWorkspaceAgentRecipientKeys } from '@origintrail-official/dkg-pu
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 
 import { rememberBounded } from './bounded-map.js';
+import { throwIfOperationAborted } from './bounded-operation.js';
 import { hasActiveApprovedMemberDelegation } from './context-graph-member-proof.js';
 import { DELEGATION_SUBJECT_PREDICATES, memberDelegationPrefix } from './curator-meta-member-list.js';
 import { stripLiteral } from './dkg-agent-utils.js';
 import { forgetLogMessages, isNewLogMessage } from './internal/repeated-log-messages.js';
+import { showsOwnerPeer, type OwnerPeerHost } from './private-graph-owner-peer.js';
 import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from './private-roster-version.js';
 
 /** Set by the caller of a refresh before a share. */
@@ -94,6 +100,29 @@ export async function withinBeforeShareLimit<T>(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * What `read` brings from a peer that has shown that it is the owner's node.
+ * Undefined, and the reading ends, once the peer has not. Both run at the same
+ * time, so that the question costs a share nothing beside a slower answer.
+ */
+export async function readFromOwnerPeer<T>(
+  host: object, contextGraphId: string, peerId: string, ctx: OperationContext,
+  read: (signal: AbortSignal) => Promise<T>, signal: AbortSignal | undefined,
+): Promise<T | undefined> {
+  const end = new AbortController();
+  const both = signal === undefined ? end.signal : AbortSignal.any([signal, end.signal]);
+  const reading = read(both);
+  reading.catch(() => undefined);
+  if (await showsOwnerPeer(host as OwnerPeerHost, contextGraphId, peerId, both)) return reading;
+  throwIfOperationAborted(signal);
+  end.abort(new Error('the peer has not shown that it is a node of the owner'));
+  const agent = host as BeforeShareAgent;
+  const message = `The list of "${contextGraphId}" stays as it is before a share: the peer ${peerId.slice(-8)} has not shown `
+    + 'that it is a node of the graph\'s owner. A node of the owner with an older version can\'t show it';
+  if (isNewLogMessage(agent, `list before a share ${contextGraphId}`, message)) agent.log.info(ctx, message);
+  return undefined;
 }
 
 /** What this needs of the agent, some of which is protected there. */
