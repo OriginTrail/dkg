@@ -29,6 +29,10 @@
  *    id to a live public slot. A member that reaches the graph only through
  *    Cores, which host a registered graph by its chain policy and hold no
  *    declaration, would otherwise never learn it (#3264);
+ *  - a graph whose id names no owner (a plain name, without a wallet address
+ *    in front) takes its definition from the chain alone: there is no curator
+ *    to check a served declaration against, so no peer is asked. A node that
+ *    asked to join a graph gets its definition from the graph's curator;
  *  - it installs only an unambiguous public root definition
  *    (`requirePublicDefinition`), so a peer cannot flip the graph private;
  *  - the serving peer is an unauthenticated relay, so the snapshot's chain
@@ -70,7 +74,7 @@ export type Rfc64CatalogMetadataBootstrapOutcomeV1 =
   | 'already-confirmed'
   | 'no-connected-peers'
   | 'fetched'
-  /** No connected peer served it; the chain registration attested the canonical definition. */
+  /** No declaration came from a peer; the chain registration attested the canonical definition. */
   | 'chain-attested'
   | 'not-found';
 
@@ -169,7 +173,13 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     const expectedCuratorAddress = accepted?.policy.source.kind === 'owner-signed-unregistered'
       ? accepted.policy.source.ownerAddress
       : rfc64UnregisteredAuthorityOwnerV1(contextGraphId) ?? undefined;
-    if (expectedCuratorAddress === undefined) return 'no-accepted-public-policy';
+    // A plain name has no such owner. Only chain evidence can define it then,
+    // and only under its name: a graph known by its name hash alone gets its
+    // definition once the name itself is known.
+    if (
+      expectedCuratorAddress === undefined
+      && (!chainAttestable || this.isWireIdKeyedSubscription(contextGraphId))
+    ) return 'no-accepted-public-policy';
     // "Confirmed" here means the declaration is HELD locally. The readiness
     // confirmation (`hasConfirmedMetaState`) is the wrong predicate for that:
     // an active public chain proof confirms a registered public graph on its
@@ -186,15 +196,49 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
       return 'already-confirmed';
     }
     signal?.throwIfAborted();
+    // A node that asked to join a graph gets its definition from the curator.
+    const namesNoOwner = expectedCuratorAddress === undefined;
+    const awaitsCurator = namesNoOwner && await this.awaitsCuratorDefinitionV1(contextGraphId);
+    // A join state that could not be read is a miss: the caller may try again.
+    if (awaitsCurator === 'unknown') return 'not-found';
+    if (awaitsCurator) return 'no-accepted-public-policy';
+    signal?.throwIfAborted();
     const ctx = createOperationContext('sync');
-    const fromPeers = durabilityPending
+    // Without an owner no peer is asked: nothing could check its declaration.
+    const fromPeers = durabilityPending || expectedCuratorAddress === undefined
       ? 'not-found'
       : await this.pullRfc64PublicDeclarationFromConnectedPeersV1(
         contextGraphId, expectedCuratorAddress, ctx, signal,
       );
     if (fromPeers === 'fetched' || !chainAttestable) return fromPeers;
-    return await this.installChainAttestedRfc64PublicDefinitionV1(contextGraphId, ctx, signal)
-      ?? fromPeers;
+    return await this.installChainAttestedRfc64PublicDefinitionV1(
+      contextGraphId, ctx, namesNoOwner, signal,
+    ) ?? fromPeers;
+  }
+
+  /**
+   * Has a local agent asked to join this graph, or been approved, without a
+   * rejection since? The agent map knows it from the signed request on and,
+   * after a restart, from the approval; a request still open across a restart
+   * is held only in the requester's join state. `unknown` when that state
+   * could not be read. The subscription's `pendingMeta` says nothing here: rows
+   * known from the chain and graphs without metadata carry it too.
+   */
+  private async awaitsCuratorDefinitionV1(
+    this: DKGAgent,
+    contextGraphId: string,
+  ): Promise<boolean | 'unknown'> {
+    let unread = false;
+    for (const agentAddress of this.localAgents.keys()) {
+      if (this.localApprovedAgentByCG.has(contextGraphId)) return true;
+      try {
+        const request = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
+        if (request !== null && request.status !== 'rejected') return true;
+      } catch {
+        unread = true;
+      }
+    }
+    return this.localApprovedAgentByCG.has(contextGraphId) || (unread && 'unknown');
   }
 
   /** First verified public declaration served by a connected peer, installed. */
@@ -254,19 +298,35 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
    * the strict metadata-bootstrap proof binds this exact id (its name hash
    * included) to a live, public slot, and an existing non-public policy is
    * never overwritten. `undefined` when the chain does not attest it now.
+   * With `unlessCuratorAwaited`, also when the node asked to join the graph by
+   * the time the chain has answered.
    */
   private async installChainAttestedRfc64PublicDefinitionV1(
     this: DKGAgent,
     contextGraphId: string,
     ctx: OperationContext,
+    unlessCuratorAwaited: boolean,
     signal?: AbortSignal,
   ): Promise<'chain-attested' | 'already-confirmed' | undefined> {
+    let curatorAwaited = false;
     const repair = await repairChainAttestedPublicMetaProjection(
       this.store,
       contextGraphId,
-      () => this.resolveActivePublicContextGraphChainProof(contextGraphId, ctx, signal),
+      async () => {
+        const proof = await this.resolveActivePublicContextGraphChainProof(contextGraphId, ctx, signal);
+        if (proof.state !== 'public' || !unlessCuratorAwaited) return proof;
+        curatorAwaited = await this.awaitsCuratorDefinitionV1(contextGraphId) !== false;
+        return curatorAwaited ? { state: 'unknown', reason: 'unprovable' } : proof;
+      },
     );
     signal?.throwIfAborted();
+    if (curatorAwaited) {
+      this.log.info(
+        ctx,
+        `RFC-64 metadata bootstrap for "${contextGraphId}": the definition comes from the graph's curator`,
+      );
+      return undefined;
+    }
     if (repair.outcome !== 'projection-complete' && repair.outcome !== 'already-complete') {
       this.log.info(
         ctx,
@@ -286,7 +346,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     this.log.info(
       ctx,
       `RFC-64 metadata bootstrap for "${contextGraphId}" installed the public `
-      + 'definition attested by its chain registration (no connected peer served a declaration)',
+      + 'definition attested by its chain registration (no declaration came from a peer)',
     );
     return 'chain-attested';
   }
