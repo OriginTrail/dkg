@@ -222,7 +222,8 @@ class InvalidLiftPublishResultError extends Error {
 /**
  * GH#2270 — why a failed job is being reaccepted, stated by the caller rather than inferred.
  *  - `retry` CONSUMES one attempt of the shared budget: the automatic sweep and the operator's
- *    `retry()` are both bounded by it, which is what stops a failing job looping forever.
+ *    `retry()` are both bounded by it, which is what stops a failing job looping forever. Only a
+ *    refusal for funds can consume none (#3639).
  *  - `freshClientMandate` RE-ARMS it: a client re-submitting a byte-identical request is new
  *    authority to publish, and the alternative — minting a replacement job for a subject whose
  *    budget is spent — is the durability violation GH#2270 forbids.
@@ -2115,10 +2116,10 @@ export class TripleStoreAsyncLiftPublisher
   private async commitFailure(
     current: LiftJob,
     scope: LiftJobTransitionScope,
-    failure: LiftJobFailureDecision,
+    failure: LiftJobFailureDecision, retryNotBefore = 0,
   ): Promise<LiftJob> {
     const next = this.buildTransitionJob(current, 'failed', { failure: failure.metadata });
-    const failed = this.scheduleRetryIfEligible(next);
+    const failed = this.scheduleRetryIfEligible(next, retryNotBefore);
     this.assertJobMatchesStatus(failed);
     return await scope.commit(failed, 'failed', failure.detail);
   }
@@ -2888,6 +2889,7 @@ export class TripleStoreAsyncLiftPublisher
       ? asyncAdmissionUsage.beginLiftWalletWrite(canonical.claim.walletId, this.now()) : undefined;
     try { await this.persistJobRecord(canonical); } finally { finish?.(); }
     const { status, jobId } = canonical;
+    if (canonical.inclusion) this.walletFunding.recordPayment(canonical.timestamps.broadcastAt);
     if (status === 'accepted') completionTrace.acceptedPrimaryCommitted(jobId);
     if (status === 'finalized') {
       completionTrace.terminalPrimaryCommitted(jobId);
@@ -3077,8 +3079,8 @@ export class TripleStoreAsyncLiftPublisher
       now: () => this.now(),
     });
     // #3591 — the wallet that was refused leaves the claim rotation before the commit releases it.
-    if (failure.metadata.code === 'insufficient_funds' && current.claim) this.walletFunding.recordRefusal(current.claim.walletId, error);
-    return await this.commitFailure(current, scope, failure);
+    const retryNotBefore = failure.metadata.code === 'insufficient_funds' && current.claim ? this.walletFunding.recordRefusal(current.claim.walletId, error) : 0;
+    return await this.commitFailure(current, scope, failure, retryNotBefore);
   }
 
   private async recordBroadcastProgressBeforeSend(session: WorkerLiftJobClaimSession, params: {
@@ -3255,7 +3257,7 @@ export class TripleStoreAsyncLiftPublisher
     return Math.max(1, Math.round(delay * (1 + this.retryJitterRatio * (2 * this.rand() - 1))));
   }
 
-  private scheduleRetryIfEligible(job: LiftJob): LiftJob {
+  private scheduleRetryIfEligible(job: LiftJob, notBefore: number): LiftJob {
     if (!isFailedJob(job) || !this.isAutomaticallyRetryable(job)) return job;
     // The ONE composition (documented on jitteredBackoff): jitter the CAPPED
     // exponential, clamp back under the ceiling — capped retries spread
@@ -3271,7 +3273,7 @@ export class TripleStoreAsyncLiftPublisher
       ...job,
       timestamps: {
         ...job.timestamps,
-        nextRetryAt: now + delay,
+        nextRetryAt: Math.max(now + delay, notBefore),
         updatedAt: now,
       },
     };
@@ -3324,7 +3326,10 @@ export class TripleStoreAsyncLiftPublisher
       ...reset,
       retries: {
         ...reset.retries,
-        retryCount: intent.kind === 'freshClientMandate' ? 0 : current.retries.retryCount + 1,
+        // #3639 — a refusal for funds spends no retry while nobody gets paid. The count stays as it is
+        // then, so what other failures spent stays spent.
+        retryCount: intent.kind === 'freshClientMandate' ? 0
+          : current.retries.retryCount + (this.walletFunding.spendsRetry(current) ? 1 : 0),
         lastRetryReason: current.failure.code,
       },
       timestamps: {

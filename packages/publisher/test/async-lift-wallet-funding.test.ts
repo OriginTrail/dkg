@@ -320,6 +320,49 @@ describe('AsyncLiftWalletFunding (#3591)', () => {
     expect(g.funding.mayClaim('w1')).toBe(true);
   });
 
+  /** Refuse the wallet, check that nothing happens before its wait is over, and ask for it back then. */
+  async function refusedAndBackAfter(g: ReturnType<typeof gate>, cooldown: number, refusal: unknown = STATED) {
+    g.funding.recordRefusal('w1', refusal);
+    await g.settle();
+    const reads = g.reads.length;
+    g.advance(cooldown - 1);
+    expect(g.funding.mayClaim('w1')).toBe(false);
+    // `false` can also mean that a reading has started: then the wait was over already.
+    await g.settle();
+    expect(g.reads).toHaveLength(reads);
+    g.advance(1);
+    g.funding.mayClaim('w1');
+    await g.settle();
+    return g.funding.mayClaim('w1');
+  }
+
+  /** A wallet whose balance reads as enough for the refused transaction. */
+  const funded = () => {
+    const g = gate();
+    g.fund('w1', 2047n);
+    return g;
+  };
+
+  it.each([
+    ['whose balance reads as enough', funded, STATED],
+    ['whose balance cannot be read', () => gate(), STATED],
+    ['whose balance cannot be read, refused with no stated cost', () => gate(), UNSTATED],
+    ['with no reader', () => gate({ reader: null }), STATED],
+  ] as const)('keeps doubling the wait of a wallet %s while the chain keeps refusing it', async (_name, open, refusal) => {
+    const g = open();
+    for (const cooldown of [BASE, 2 * BASE, 4 * BASE, 8 * BASE, 16 * BASE, MAX, MAX]) {
+      expect(await refusedAndBackAfter(g, cooldown, refusal)).toBe(true);
+    }
+  });
+
+  it('starts over at the first wait when the chain refuses a wallet an hour after it came back', async () => {
+    const g = funded();
+    expect(await refusedAndBackAfter(g, BASE)).toBe(true);
+    expect(await refusedAndBackAfter(g, 2 * BASE)).toBe(true);
+    g.advance(EVIDENCE_TTL);
+    expect(await refusedAndBackAfter(g, BASE)).toBe(true);
+  });
+
   it('counts a reader that throws or does not answer as unreadable, and reads once at a time', async () => {
     vi.useFakeTimers();
     let hang = true;
@@ -408,5 +451,91 @@ describe('refusedTransactionCostWei', () => {
     Object.defineProperty(hostile, 'message', { get: () => { throw new Error('no'); } });
     Object.defineProperty(hostile, 'cause', { get: () => { throw new Error('no'); } });
     expect(refusedTransactionCostWei(hostile)).toBeUndefined();
+  });
+});
+
+describe('a refusal that names the wallet it was for', () => {
+  const naming = (wallet: unknown) => Object.assign(new Error(STATED.message), { refusedWalletAddress: wallet });
+
+  it('keeps out only the named wallet, also when a wrapper carries the refusal, and says when to try again', () => {
+    const { funding } = gate();
+    expect(funding.recordRefusal('w1', new Error('registration failed', { cause: naming('0xPAYER') }))).toBe(1_000_000 + BASE);
+    expect(funding.mayClaim('w1')).toBe(true);
+    expect(funding.mayClaim('0xpayer')).toBe(false);
+  });
+
+  it('leaves the pace to the claiming wallet when that is the one refused, in any spelling, or when none is readable', () => {
+    const unreadable = Object.defineProperty(new Error(STATED.message), 'refusedWalletAddress', { get: () => { throw new Error('no'); } });
+    for (const refusal of [STATED, naming('0XAB'), naming(''), naming(7), unreadable]) {
+      const { funding } = gate();
+      expect(funding.recordRefusal('0xab', refusal)).toBe(0);
+      expect(funding.mayClaim('0xab')).toBe(false);
+    }
+  });
+
+  it('joins a wait that is running, and only a refusal after it doubles the wait', () => {
+    const g = gate();
+    const until = 1_000_000 + BASE;
+    for (const claimedBy of ['w1', 'w2', 'w3']) {
+      expect(g.funding.recordRefusal(claimedBy, naming('0xpayer'))).toBe(until);
+      g.advance(1);
+    }
+    g.advance(BASE - 4);
+    expect(g.funding.recordRefusal('w1', naming('0xpayer'))).toBe(until);
+    g.advance(1);
+    expect(g.funding.recordRefusal('w1', naming('0xpayer'))).toBe(until + 2 * BASE);
+    expect(g.funding.recordRefusal('w2', naming('0xpayer'))).toBe(until + 2 * BASE);
+  });
+
+  it.each([
+    ['a higher one', 3_000n, 2_999n],
+    ['the first one, over a lower one', 1_000n, 2_046n],
+  ])('counts the highest cost stated during the wait: %s', async (_name, stated, short) => {
+    const g = gate();
+    g.fund('0xpayer', 5n);
+    g.funding.recordRefusal('w1', naming('0xpayer'));
+    await g.settle();
+    g.funding.recordRefusal('w1', Object.assign(new Error(`insufficient funds: have 5 want ${stated}`), { refusedWalletAddress: '0xpayer' }));
+    expect(g.reads).toEqual(['0xpayer']);
+
+    g.fund('0xpayer', short);
+    g.advance(BASE);
+    g.funding.mayClaim('0xpayer');
+    await g.settle();
+    expect(g.funding.mayClaim('0xpayer')).toBe(false);
+    g.fund('0xpayer', short + 1n);
+    g.advance(2 * BASE);
+    g.funding.mayClaim('0xpayer');
+    await g.settle();
+    expect(g.funding.mayClaim('0xpayer')).toBe(true);
+  });
+
+  it('takes over a cost stated during the wait when the first refusal stated none', async () => {
+    const g = gate();
+    g.fund('0xpayer', 5n);
+    g.funding.recordRefusal('w1', Object.assign(new Error(UNSTATED.message), { refusedWalletAddress: '0xpayer' }));
+    await g.settle();
+    g.funding.recordRefusal('w1', naming('0xpayer'));
+    // More than at the refusal, and still less than the stated 2047.
+    g.fund('0xpayer', 2_046n);
+    g.advance(BASE);
+    g.funding.mayClaim('0xpayer');
+    await g.settle();
+    expect(g.funding.mayClaim('0xpayer')).toBe(false);
+  });
+
+  it('doubles the wait of a wallet outside the queue up to the longest, and starts over after a quiet hour', () => {
+    const g = gate();
+    let now = 1_000_000;
+    const waits = Array.from({ length: 7 }, () => {
+      const wait = g.funding.recordRefusal('w1', naming('0xpayer')) - now;
+      g.advance(wait);
+      now += wait;
+      return wait;
+    });
+    expect(waits).toEqual([BASE, 2 * BASE, 4 * BASE, 8 * BASE, 16 * BASE, MAX, MAX]);
+    g.advance(EVIDENCE_TTL);
+    now += EVIDENCE_TTL;
+    expect(g.funding.recordRefusal('w1', naming('0xpayer')) - now).toBe(BASE);
   });
 });
