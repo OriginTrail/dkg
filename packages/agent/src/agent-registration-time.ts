@@ -5,7 +5,7 @@
  *
  * A profile names the activity that registered its agent, under one IRI per
  * agent, and gives it a `prov:atTime`. A registration happened once, but nodes up
- * to 10.2.4 give it the time of every heartbeat, and a sync hands on all the
+ * to 10.2.5 give it the time of every heartbeat, and a sync hands on all the
  * times its sender holds. So the graph keeps one per registration:
  *
  * - It is the earliest usable one of those held and those that come in. That does
