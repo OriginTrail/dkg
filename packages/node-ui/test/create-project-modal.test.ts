@@ -157,11 +157,11 @@ describe('CreateProjectModal partial registration flow', () => {
     expect(container!.textContent).toContain("Retry registration from the project's Settings when ready.");
   });
 
-  it('gives no advice to retry when the name is taken, and shows the hint of the node', async () => {
+  it('ends after the reason and what still works when the name is taken', async () => {
     createContextGraphMock.mockResolvedValue({
       created: cgId,
       registered: false,
-      registerError: 'Its name is on chain as 7. Use another id.',
+      registerError: 'Its name is on chain as 7',
       registerErrorStatus: 403,
       registerErrorCode: 'CONTEXT_GRAPH_NAME_TAKEN',
       hint: 'CG created locally. Its name cannot be used from this node.',
@@ -178,9 +178,10 @@ describe('CreateProjectModal partial registration flow', () => {
     await flush();
     await flush();
 
-    expect(container!.textContent).toContain('On-chain registration failed: Its name is on chain as 7. Use another id.');
-    expect(container!.textContent).toContain('CG created locally. Its name cannot be used from this node.');
-    expect(container!.textContent).not.toContain('Retry registration');
+    expect(container!.querySelector('.v10-modal-warning')?.textContent).toBe(
+      'On-chain registration failed: Its name is on chain as 7. '
+      + 'Project is created locally and usable for everything except Verifiable Memory publishing.',
+    );
   });
 
   // ─────────────────────────────────────────────────────────────────────
