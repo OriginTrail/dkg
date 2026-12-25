@@ -253,6 +253,18 @@ describe('an asset that no peer has', () => {
     expect(net.recovered.size).toBeLessThan(assets / 2);
   }, 60_000);
 
+  it('is asked for in the turns of the other peers while one delivers over the stream, which ends a pass with its first assets', async () => {
+    const holder = PEERS[7]!, late = 6 * HOUR;
+    const net = await network((peerId, elapsed) => peerId === holder && elapsed >= late ? 'found' : 'clean-absent', { streams: PEERS, assets: 300, answerMs: () => 2_500 });
+    await net.runUntil(late);
+    while (net.recovered.size < 20) if (!(await net.pass()).shouldContinueImmediately) vi.setSystemTime(Date.now() + MINUTE);
+    const asked = net.asked.length, at = Date.now();
+    while (net.recovered.size < 250) if (!(await net.pass()).shouldContinueImmediately) vi.setSystemTime(Date.now() + MINUTE);
+    const others = net.asked.slice(asked).filter(({ peerId }) => peerId !== holder);
+    expect(others.length).toBeGreaterThanOrEqual(Math.floor((Date.now() - at) / MINUTE) * 3);
+    expect(new Set(others.map(({ peerId }) => peerId)).size).toBe(7);
+  }, 60_000);
+
   it('is found when its author is back for a short time, beside many others and as the phonebook names the author', async () => {
     const [author, other] = ['0xAbCdef0000000000000000000000000000000001', '0x00000000000000000000000000000000000000ff'];
     const assets = 200, own = 137, home = PEERS[7]!;

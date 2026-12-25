@@ -84,6 +84,8 @@ interface MissingAssetGraph {
   authorNext: boolean;
   /** Which peers this pass asks for which asset. */
   plan: Map<string, readonly string[]>;
+  /** The asset of its one turn beside a delivery. */
+  turnBeside?: string;
 }
 
 /**
@@ -189,6 +191,7 @@ export class VmRecoveryMissingAssets {
     for (const peerId of connectedPeerIds) if (!graph.connected.has(peerId)) peerOf(graph, peerId).askAgainAt = 0;
     graph.connected = new Set(connectedPeerIds);
     graph.plan = new Map();
+    graph.turnBeside = undefined;
     const olderIn = new Map<string, number>(), older: Array<[string, MissingAsset]> = [];
     for (const [key, asset] of this.assets) {
       if (!this.isOlder(asset)) continue;
@@ -239,6 +242,7 @@ export class VmRecoveryMissingAssets {
       // A pass asks one peer for an asset, so another asset goes first.
       const key = own?.key ?? queue!.keys.find((candidate) => !graph.plan.has(candidate)) ?? queue!.keys[0]!;
       add(key, peerId);
+      if (mostTurns === 1) graph.turnBeside = key;
       authorNext = !own;
       authors = authors.filter((other) => other.key !== key && !(other.once && other.peerId === peerId));
       // The next one of these goes to another author's node.
@@ -247,6 +251,9 @@ export class VmRecoveryMissingAssets {
       if (keys.length > 0) queues.push({ peerId, keys });
     }
   }
+
+  /** Whether this pass asks for it in its turn beside a delivery. That goes first: a pass can end with the first assets that a peer delivers. */
+  isTurnBeside(slot: MissingAssetSlot): boolean { return this.graphs.get(slot.localCgId)?.turnBeside === slotKey(slot); }
 
   /** Whether this pass has nothing to do for the asset. */
   rests(slot: MissingAssetSlot): boolean {

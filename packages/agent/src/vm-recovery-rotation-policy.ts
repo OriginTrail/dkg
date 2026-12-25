@@ -234,6 +234,7 @@ export class VmRecoveryRotationPolicy {
             ? 1 : 0;
           // A fresh asset does not wait for those that are asked for in turns.
           return Number(left.prepared.record?.inTurns ?? false) - Number(right.prepared.record?.inTurns ?? false)
+            || Number(this.missing?.isTurnBeside(right.target) ?? false) - Number(this.missing?.isTurnBeside(left.target) ?? false)
             || rightInstalled - leftInstalled || left.index - right.index;
         });
       return eligible.map(({ target, prepared }) => ({ target, record: prepared.record }));
