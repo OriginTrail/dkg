@@ -531,6 +531,31 @@ describe('shared-memory expiry', () => {
       expect((await headOf(store))?.shareOperationIds).toEqual(['signed']);
     });
 
+    it('takes only the expired name off a head that names others, as a queued publish counts on its own', async () => {
+      const store = open();
+      await store9(store, 'share', 3 * HOUR, { takesHead: true });
+      await store9(store, 'queued', HOUR);
+      await store9(store, 'newer', HOUR / 2);
+      await store9(store, 'not-on-the-head', 0);
+      await store.insert(['queued', 'newer'].map((id) => quad(META, `${KA_UAL}#dkg-swm-head`, `${DKG}shareOperationId`, `"${id}"`)));
+
+      await expect(host(store, 'edge', 2 * HOUR).run()).resolves.toBe(1);
+
+      expect([...(await headOf(store))!.shareOperationIds].sort()).toEqual(['newer', 'queued']);
+      expect(await size(store, graph9)).toBe(1);
+    });
+
+    it('passes it on as well on a store without updates', async () => {
+      const store = open();
+      Object.defineProperty(store, 'update', { value: undefined });
+      await store9(store, 'share', 3 * HOUR, { takesHead: true });
+      await store9(store, 'update', HOUR);
+
+      await expect(host(store, 'edge', 2 * HOUR).run()).resolves.toBe(1);
+
+      expect((await headOf(store))?.shareOperationIds).toEqual(['update']);
+    });
+
     it('does not leave it to one that the same run removes, as one of its two times is over', async () => {
       const store = open();
       await store9(store, 'share', 2 * HOUR, { takesHead: true });
