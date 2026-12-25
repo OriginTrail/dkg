@@ -1,6 +1,6 @@
 // The join requests a curator's node logs (scripts/lib/qa/join-requests.mjs).
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { JOIN_LOG, joinRequestsIn } from '../qa/join-requests.mjs';
 
@@ -32,14 +32,17 @@ test('a graph whose name only begins or ends the same is another graph', () => {
   assert.deepEqual(joinRequestsIn('', graph), []);
 });
 
-const agentSource = file => readFileSync(new URL(`../../../packages/agent/src/${file}`, import.meta.url), 'utf8');
+const agentFile = file => new URL(`../../../packages/agent/src/${file}`, import.meta.url);
+const agentSource = file => readFileSync(agentFile(file), 'utf8');
 
 test('the node still writes the line this reads', () => {
   const source = agentSource('dkg-agent-lifecycle.ts');
   assert.ok(source.includes('`PROTOCOL_JOIN_REQUEST from ${peerTag} for "${contextGraphId}": accepted for admission processing for ${delegation.agentAddress}`'));
 });
 
-test('the node still writes the other lines that the check of a listed member waits for', () => {
+// These lines came to the node with #4525.
+const skip = !existsSync(agentFile('listed-member-join.ts')) && 'this node has no join of listed members yet (#4525)';
+test('the node still writes the other lines that the check of a listed member waits for', { skip }, () => {
   // As the source has them, with the place of the graph's name, which the check looks for in the same line.
   const written = {
     decidedAgainst: ['dkg-agent-join.ts', '`Join request rejected for "${input.contextGraphId}"`'],
