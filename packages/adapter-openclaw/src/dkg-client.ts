@@ -614,7 +614,7 @@ export class DkgDaemonClient {
   /**
    * Discard a Working Memory assertion without promoting it. Returns
    * `{ discarded: true }` on success; the daemon surfaces 400 for invalid
-   * names or missing assertions.
+   * names and 404 for missing assertions.
    */
   async discardAssertion(
     contextGraphId: string,
