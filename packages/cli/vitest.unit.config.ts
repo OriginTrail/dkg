@@ -405,6 +405,7 @@ export default defineConfig({
           'test/blazegraph-container-settings.test.ts',
           'test/blazegraph-image-metadata.test.ts',
           'test/store-identity-tag.test.ts',
+          'test/store-identity-wait.test.ts',
           'test/publisher-runner-lu11.test.ts',
           'test/publisher-runner-ack-transport.test.ts',
           'test/publisher-runtime-snapshot-store-injection.test.ts',
