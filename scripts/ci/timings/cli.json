@@ -529,6 +529,7 @@
   },
   "estimatedBodyWeightsMs": {
     "test/catchup-resetting-peer-continuation.test.ts": 30,
+    "test/full-disk-live.test.ts": 60000,
     "test/knowledge-asset-cli-smoke-lifecycle.test.ts": 49861,
     "test/knowledge-asset-cli-smoke-mapping.test.ts": 47741,
     "test/knowledge-asset-cli-smoke-validation.test.ts": 49816,
