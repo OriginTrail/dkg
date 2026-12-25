@@ -1777,6 +1777,11 @@ class DKGMemoryProvider(MemoryProvider):
                 return tool_error("All memory query layers failed; project subgraph recall is unavailable.")
             fallback = _cache_memory_search(query, self._cache, limit)
             fallback["scope"] = project_context_graph if project_context_graph != "agent-context" else None
+            status = self._client.status()
+            # A node that answers, if only with a refusal, is not offline: name what it did not read.
+            if not _client_result_failed(status) or status.get("status"):
+                del fallback["offline"]
+                fallback.update(_left_out_layers(not_searched, all_not_ready))
             return json.dumps(fallback)
         left_out = _left_out_layers(not_searched, all_not_ready)
         if not hits:

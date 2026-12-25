@@ -272,7 +272,7 @@ A separate `includeSharedMemory: boolean` axis (on `dkg_query` and `dkg_subscrib
 
 ## Capture hook
 
-The package ships a tool-agnostic hook script at `hooks/capture-chat.mjs` that turns every conversation turn into `chat:Turn` triples on the project's `chat` sub-graph and auto-promotes them to SWM so teammates see them immediately. The same script works for Cursor and Claude Code — only the event wiring differs.
+The package ships a tool-agnostic hook script at `hooks/capture-chat.mjs` that turns every conversation turn into `chat:Turn` triples on the project's `chat` sub-graph and auto-promotes them to SWM so teammates see them immediately. A turn is shared once the session's `chat:privacy` setting is known: if the node cannot answer that question (for example while it is still starting), the turn stays in working memory and is shared after a later turn of the same session, unless the session is private. The same script works for Cursor and Claude Code — only the event wiring differs.
 
 ### Cursor — `.cursor/hooks.json`
 
@@ -307,7 +307,7 @@ Merge the following `hooks` block into your existing `~/.claude/settings.json`. 
 
 `DKG_CAPTURE_TOOL=claude-code` ensures turns carry `chat:speakerTool "claude-code"` in the graph so the UI chips them correctly. `DKG_AGENT_URI` lets you attribute Claude Code sessions to a distinct agent entity from your Cursor sessions — recommended (the "one human, two tools" shape in spec §4 of `22_AGENT_ONBOARDING`).
 
-Per-turn state is kept in `~/.cache/dkg-mcp/sessions/*.json`; safe to delete at any time.
+Per-turn state is kept in `~/.cache/dkg-mcp/sessions/*.json`; safe to delete at any time (turns still waiting to be shared then stay in working memory).
 
 ## Troubleshooting
 

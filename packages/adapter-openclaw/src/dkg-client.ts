@@ -510,7 +510,7 @@ export class DkgDaemonClient {
       subGraphName: opts?.subGraphName,
       verifiedGraph: opts?.verifiedGraph,
       minTrust: opts?.minTrust,
-    }, 'default', opts?.once);
+    }, 'default', opts?.once, opts?.notReadyIsFinal);
   }
 
   // ---------------------------------------------------------------------------
@@ -1137,13 +1137,13 @@ export class DkgDaemonClient {
     path: string,
     body: unknown,
     timeoutClass: RequestTimeoutClass = 'default',
-    once = false,
+    once = false, notReadyIsFinal = false,
   ): Promise<T> {
     return this.requestJson<T>(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', ...this.authHeaders() },
       body: JSON.stringify(body),
-    }, timeoutClass, once);
+    }, timeoutClass, once, notReadyIsFinal);
   }
 
   private async put<T>(path: string, body: unknown): Promise<T> {
@@ -1158,7 +1158,7 @@ export class DkgDaemonClient {
     path: string,
     init: RequestInit,
     timeoutClass: RequestTimeoutClass = 'default',
-    once = false,
+    once = false, notReadyIsFinal = false,
   ): Promise<T> {
     const route = { method: init.method ?? 'GET', path };
     return this.withDeadline(path, timeoutClass, (signal, timeoutMs) => {
@@ -1166,7 +1166,7 @@ export class DkgDaemonClient {
         const res = await fetch(`${this.baseUrl}${path}`, { ...init, signal });
         if (!res.ok) {
           const text = await res.text().catch(() => '');
-          throw daemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}`, res, text, route);
+          throw daemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}`, res, text, route, notReadyIsFinal);
         }
         return (await res.json()) as T;
       };

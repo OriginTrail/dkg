@@ -18,6 +18,8 @@
 export interface ContextGraphCatchupProgressSource {
   /** Whether this work is catching the graph up now, or will start again on its own. */
   catchingUp(contextGraphId: string): boolean;
+  /** Whether this work was admitted to the graph as a public one: a caller may then be told the graph is known here. */
+  admittedPublic?(contextGraphId: string): boolean;
   /** A write waits for the graph: start now what can start now. */
   hurry?(contextGraphId: string): void;
 }
@@ -36,6 +38,14 @@ export function registerContextGraphCatchupProgress(source: ContextGraphCatchupP
 export function contextGraphCatchupInProgress(contextGraphId: string): boolean {
   for (const source of sources) {
     if (source.catchingUp(contextGraphId)) return true;
+  }
+  return false;
+}
+
+/** Whether this daemon is catching the graph up, and was admitted to it as a public graph. */
+export function contextGraphCatchupAdmittedPublic(contextGraphId: string): boolean {
+  for (const source of sources) {
+    if (source.admittedPublic?.(contextGraphId) === true) return true;
   }
   return false;
 }
