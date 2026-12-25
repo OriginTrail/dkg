@@ -1,5 +1,5 @@
 {
-  "_comment": "Single source of truth for the devnet suite set. `prCoverage` = the 10.0.2 PR-coverage suites the coverage sweep runs; `all` = every devnet/<dir> that has a vitest.config.ts (excluding _bootstrap). scripts/devnet-1002-coverage-sweep.sh reads prCoverage; devnet/_bootstrap/suite-manifest.test.ts guards this file against package.json / pnpm-workspace.yaml / on-disk drift.",
+  "_comment": "Single source of truth for the devnet suite set. `prCoverage` = the 10.0.2 PR-coverage suites the coverage sweep runs; `all` = every devnet/<dir> that has a vitest.config.ts (excluding _bootstrap). scripts/devnet-1002-coverage-sweep.sh reads prCoverage; devnet/_bootstrap/suite-manifest.test.ts guards this file against package.json / pnpm-workspace.yaml / on-disk drift. `comprehensive` = the suites scripts/devnet-comprehensive.sh runs, in this order; `networkExtras` = devnet/<dir> suites that .github/workflows/network-tests.yml runs besides them. Both are read by scripts/lib/qa/devnet-suites.mjs. `minutes` = the usual time, rounded up; it sets the time limits on GitHub. `skip` = the environment variable that leaves a suite out. `after` = the suite whose traces on the network this one reads: on GitHub the two share a network. `needs` = the suite that has to pass before this one can run; without it this one is reported as not run.",
   "prCoverage": [
     "pr1386-term-canon",
     "pr1385-subgraph-rs",
@@ -45,5 +45,78 @@
     "v10-rs-prune",
     "v10-rs-wallet-rotation",
     "v10-stress"
+  ],
+  "comprehensive": [
+    { "id": "v10-rc-validation", "group": "smoke", "script": "scripts/v10-rc-validation.sh", "minutes": 3,
+      "about": "15 sections of the HTTP API" },
+    { "id": "devnet-full-sweep", "group": "sweep", "script": "scripts/_devnet-full-sweep.sh", "minutes": 15,
+      "about": "Publishing, sharing, invitations, restarts and random sampling" },
+    { "id": "rfc49-catalog", "group": "cutover", "script": "scripts/devnet-test-rfc49-catalog-sampling.sh", "skip": "SKIP_RFC49", "minutes": 6,
+      "about": "OT-RFC-49: private publish and update, the catalog root on chain, and random sampling that proves the catalog" },
+    { "id": "rc11-promote-crash", "group": "rc11-recovery", "script": "scripts/devnet-test-rc11-promote-crash-recovery.sh", "args": ["start"], "minutes": 1,
+      "about": "A node is killed in the middle of a share job and restarted: nobody takes the job over before its lease of 15 minutes has ended. rc11-promote-finish is the second half" },
+    { "id": "rc11-shutdown-mid", "group": "rc11-recovery", "script": "scripts/devnet-test-rc11-shutdown-mid-publish.sh", "minutes": 6,
+      "about": "A Core shuts down in time in the middle of publishes" },
+    { "id": "rfc38-all", "group": "rfc38-extras", "script": "scripts/devnet-test-rfc38-all.sh", "skip": "SKIP_RFC38_EXTRAS", "minutes": 21,
+      "about": "The eleven RFC-38 scenarios, from public publish to late joiner" },
+    { "id": "rc11-promote-finish", "group": "rc11-recovery", "script": "scripts/devnet-test-rc11-promote-crash-recovery.sh", "args": ["finish"], "after": "rc11-promote-crash", "needs": "rc11-promote-crash", "minutes": 17,
+      "about": "The interrupted share job finishes once its lease has ended. The suites in between use up the wait, so it takes a minute in a complete run and 17 alone" },
+    { "id": "issue-3251-member-sharing", "group": "issue-3251", "script": "scripts/devnet-test-issue-3251-member-sharing.mjs", "minutes": 18,
+      "about": "Every member holds every write in a graph whose members reach only its owner. Adds up to four temporary nodes (7 to 10), so it runs before the probe that adds a node 7 of its own, and before the soak" },
+    { "id": "probe-hub-rotation", "group": "rc12-probes", "script": "scripts/devnet-probe-hub-rotation.sh", "skip": "SKIP_PROBES", "minutes": 12,
+      "about": "A contract gets a new address in the Hub and its old one back: nodes publish through whichever is current, and registered graphs stay readable" },
+    { "id": "probe-multi-rpc-failover", "group": "rc12-probes", "script": "scripts/devnet-probe-multi-rpc-failover.sh", "skip": "SKIP_PROBES", "minutes": 6,
+      "about": "A node whose first RPC endpoint is dead publishes, and still does after the endpoint in use dies while it runs. Adds a node 7 and removes it" },
+    { "id": "probe-cg-phonebook", "group": "rc12-probes", "script": "scripts/devnet-probe-cg-phonebook.sh", "skip": "SKIP_PROBES", "minutes": 3,
+      "about": "Every node finds every node's profile in the agents graph, within three minutes" },
+    { "id": "node-ui-smoke", "group": "node-ui", "script": "scripts/devnet-test-node-ui-smoke.sh", "skip": "SKIP_UI", "minutes": 1,
+      "about": "A node serves its UI: the page, and every script and style the page names" },
+    { "id": "large-catalog", "group": "large-catalog", "script": "scripts/devnet-test-large-catalog.sh", "minutes": 3,
+      "about": "Scoped queries on a node of about 100,000 graphs, and the answer to a node-side limit. Removes the graphs again, so later suites meet that node with its usual store" },
+    { "id": "private-inventory-growth", "group": "private-inventory", "script": "scripts/devnet-test-private-inventory-growth.sh", "minutes": 4,
+      "about": "An author's share inventory in a private graph moves to pages, survives a restart, and refuses a rollback to a release without pages. Restarts node 2 with its usual settings at the end" },
+    {
+      "id": "libp2p-soak-short",
+      "group": "soak",
+      "script": "scripts/libp2p-soak-test.sh",
+      "env": {
+        "DKG_HOME": "${DEVNET_DIR}/node1",
+        "API": "http://127.0.0.1:${API_PORT_BASE}",
+        "RECIPIENT_API": "${SOAK_RECIPIENT_API}",
+        "RECIPIENT_AUTH_FILE": "${DEVNET_DIR}/node2/auth.token",
+        "RECIPIENT_PEER_ID": "${SOAK_RECIPIENT_PEER}",
+        "RECIPIENT": "devnet-node-2",
+        "SENDER_TAG": "rc12",
+        "TOTAL_CYCLES": "${SOAK_LIBP2P_CYCLES}",
+        "INTERVAL_S": "60"
+      },
+      "skip": "SKIP_SOAK",
+      "minutes": 10,
+      "about": "Messages between two nodes, one a minute"
+    },
+    {
+      "id": "swm-soak-short",
+      "group": "soak",
+      "script": "scripts/devnet-swm-soak-gate.sh",
+      "env": {
+        "DEVNET_DIR": "${DEVNET_DIR}",
+        "API_PORT_BASE": "${API_PORT_BASE}",
+        "SOAK_SWM_CYCLES": "${SOAK_SWM_CYCLES}",
+        "SWM_SOAK_RESULTS": "${RESULTS}/swm-soak-gate"
+      },
+      "skip": "SKIP_SOAK",
+      "minutes": 12,
+      "about": "Shared memory between two nodes on two fresh unregistered graphs, a public and a private one. The registered path belongs to the RFC-49 and RFC-64 suites"
+    },
+    { "id": "devnet-soak-rs", "group": "soak", "script": "scripts/devnet-soak-rs.sh", "args": ["1", "${SOAK_RS_SECONDS}"], "skip": "SKIP_SOAK", "minutes": 31,
+      "about": "Half an hour of publishing with random sampling: every Core proves, and the one that is stopped half-way proves again after its restart" }
+  ],
+  "networkExtras": [
+    { "id": "ka-lifecycle-cli", "minutes": 2,
+      "about": "The Knowledge Asset commands of the CLI, with the publish queue" },
+    { "id": "core-peers-features", "minutes": 2,
+      "about": "A Core that was down fetches what it missed from the chain" },
+    { "id": "marketplace-flows", "minutes": 9,
+      "about": "A seller, two buyers and their settlement. Moves the chain's clock over two epochs, so it is the last one" }
   ]
 }

@@ -28,6 +28,8 @@
 #                       (default: $REPO_ROOT/.devnet/comprehensive-results/<ts>)
 #   SKIP_SOAK=1         skip the long soak suite
 #   SOAK_ONLY=1         run only the soak suite
+#   ONLY_SUITES="a b"   run only these suites (ids of devnet/suites.json, in
+#                       its order; the networkExtras run only when named here)
 #   SKIP_PROBES=1       skip the rc.12-specific probes
 #   SKIP_RFC38_EXTRAS=1 skip the rfc38-all suite
 #   SKIP_UI=1           skip the node-ui smoke
@@ -60,6 +62,7 @@ log() { echo "[orch $(date -u +'%H:%M:%S')] $*" | tee -a "$RESULTS/orchestrator.
 
 # ── Suite registry (parallel arrays; bash 3.2 compatible) ───────
 SUITE_IDS=()
+SUITE_FILES=()
 SUITE_CMDS=()
 SUITE_GROUPS=()
 SUITE_RESULTS=()
@@ -96,6 +99,10 @@ for setting in "SOAK_LIBP2P_CYCLES $SOAK_LIBP2P_CYCLES 5" "SOAK_SWM_CYCLES $SOAK
     FILTERS="${FILTERS}${FILTERS:+,}$name=$value"
   fi
 done
+if [ -n "${ONLY_SUITES:-}" ]; then
+  PARTIAL=1
+  FILTERS="${FILTERS}${FILTERS:+,}ONLY_SUITES=${ONLY_SUITES//,/ }"
+fi
 
 write_report() {
   local destination="$1" phase="$2" idx=0
@@ -210,18 +217,17 @@ export DKG_AUTH="$AUTH"
 log "Devnet is up — all $NUM_NODES nodes healthy. Results dir: $RESULTS"
 
 
-# register <id> <group> <command> [<id of the suite it needs>]. The command may
-# have arguments. A suite whose needed one did not pass is not run.
+# register <id> <group> <file> <command> [<id of the suite it needs>]
 register() {
-  if [ "${SOAK_ONLY:-0}" = 1 ] && [ "$2" != soak ]; then return 0; fi
   SUITE_IDS+=("$1")
   SUITE_GROUPS+=("$2")
-  SUITE_CMDS+=("$3")
+  SUITE_FILES+=("$3")
+  SUITE_CMDS+=("$4")
   SUITE_RESULTS+=("PENDING")
   SUITE_LOGS+=("")
   SUITE_ELAPSEDS+=("0")
   SUITE_NOTES+=("")
-  SUITE_NEEDS+=("${4:-}")
+  SUITE_NEEDS+=("${5:-}")
 }
 
 # The result of a suite by its id; empty when it is not registered.
@@ -269,83 +275,27 @@ collect_warnings() {
       | grep -vE 'WARN(ING)?S? *[:=] *[0-9]+ *($|[^[:alnum:] ]|[A-Z]+ *[:=])' | sed 's#^\./##' ) > "$RESULTS/warnings/$1.txt"
 }
 
-# Group: smoke
-register "v10-rc-validation"   "smoke" "$REPO_ROOT/scripts/v10-rc-validation.sh"
-
-# Group: sweep
-register "devnet-full-sweep"   "sweep" "$REPO_ROOT/scripts/_devnet-full-sweep.sh"
-
-# Group: cutover — OT-RFC-49 ciphertext->catalog proof (canonical + current).
-# Previously not wired into any orchestrator; included so the cutover (curated
-# publish/update + catalog-root commitment + random-sampling-proves-the-catalog)
-# is exercised by the comprehensive run. Gate off with SKIP_RFC49=1.
-[ -n "${SKIP_RFC49:-}" ] || register "rfc49-catalog" "cutover" "$REPO_ROOT/scripts/devnet-test-rfc49-catalog-sampling.sh"
-
-# Group: rc11 recovery. An interrupted share is taken over once its 15-minute
-# lease has ended, so the crash suite has a second phase further down: the
-# suites in between use up the wait.
-register "rc11-promote-crash"  "rc11-recovery" "$REPO_ROOT/scripts/devnet-test-rc11-promote-crash-recovery.sh start"
-register "rc11-shutdown-mid"   "rc11-recovery" "$REPO_ROOT/scripts/devnet-test-rc11-shutdown-mid-publish.sh"
-
-# Group: rfc38 extras (the all-aggregator runs lu5/lu5-pub/lu7/lu8/lu9/lu10/e2e/xcg/mm/scale/lj)
-if [ "${SKIP_RFC38_EXTRAS:-0}" != "1" ]; then
-  register "rfc38-all" "rfc38-extras" "$REPO_ROOT/scripts/devnet-test-rfc38-all.sh"
-fi
-register "rc11-promote-finish" "rc11-recovery" "$REPO_ROOT/scripts/devnet-test-rc11-promote-crash-recovery.sh finish" rc11-promote-crash
-
-# Group: issue-3251 — in a context graph whose members reach only its owner
-# (through a relay; no link between the members, no Core carrying the graph),
-# every subscribed member must hold every write within a bound, whoever wrote
-# it: live, at subscribe, after restarts, minutes later, with a member's only
-# sync slot busy, on unregistered, registered and private graphs. It adds three
-# or four temporary nodes (7 to 10) and removes them again. It runs before the
-# rc.12 probes, one of which adds a node 7 of its own, and before the soak.
-register "issue-3251-member-sharing" "issue-3251" "$REPO_ROOT/scripts/devnet-test-issue-3251-member-sharing.mjs"
-
-# Group: rc.12 feature probes
-if [ "${SKIP_PROBES:-0}" != "1" ]; then
-  for p in hub-rotation multi-rpc-failover cg-phonebook; do
-    register "probe-${p}" "rc12-probes" "$REPO_ROOT/scripts/devnet-probe-${p}.sh"
-  done
-fi
-
-# Group: node-ui smoke
-if [ "${SKIP_UI:-0}" != "1" ]; then
-  register "node-ui-smoke" "node-ui" "$REPO_ROOT/scripts/devnet-test-node-ui-smoke.sh"
-fi
-
-# Group: large-catalog — scoped queries on a small context graph of a node whose
-# store holds about 100,000 graphs, a graph catalog larger than any caller's
-# limit, and the answer to a node-side limit. It loads the graphs into one
-# node's store, restarts that node, and removes the graphs again, so the suites
-# after it meet that node with its usual store.
-register "large-catalog" "large-catalog" "$REPO_ROOT/scripts/devnet-test-large-catalog.sh"
-
-# Group: private-inventory — an author's share inventory in a registered private
-# graph only grows. With a lowered paging threshold on node 2, it shares past the
-# threshold, checks that the node moved the inventory to pages, restarts the node
-# and shares again, then checks that a rollback to a release without pages is
-# refused. It restarts node 2 with its usual settings at the end.
-register "private-inventory-growth" "private-inventory" "$REPO_ROOT/scripts/devnet-test-private-inventory-growth.sh"
-
-# Group: soak (LONG)
+# The suites and their order are in devnet/suites.json, which the workflow
+# "Network tests" (.github/workflows/network-tests.yml) reads as well. The SKIP_*
+# switches, SOAK_ONLY and ONLY_SUITES select from it.
+SOAK_RECIPIENT_PEER=""
 if [ "${SKIP_SOAK:-0}" != "1" ]; then
   SOAK_RECIPIENT_PEER=$(curl -sf -H "Authorization: Bearer $AUTH" \
     "http://127.0.0.1:$((API_PORT_BASE + 1))/api/status" 2>/dev/null \
     | python3 -c "import sys,json;print(json.load(sys.stdin).get('peerId',''))" 2>/dev/null || echo "")
-
-  register "libp2p-soak-short" "soak" \
-    "env DKG_HOME=$DEVNET_DIR/node1 API=http://127.0.0.1:$API_PORT_BASE RECIPIENT_API=http://127.0.0.1:$((API_PORT_BASE + 1)) RECIPIENT_AUTH_FILE=$DEVNET_DIR/node2/auth.token RECIPIENT_PEER_ID=$SOAK_RECIPIENT_PEER RECIPIENT=devnet-node-2 SENDER_TAG=rc12 TOTAL_CYCLES=$SOAK_LIBP2P_CYCLES INTERVAL_S=60 $REPO_ROOT/scripts/libp2p-soak-test.sh"
-
-  # Use a fresh unregistered public graph and two peer daemons. The
-  # registered catalog path is exercised by the RFC-49/64 suites; this
-  # soak measures SWM transport on a proven cross-peer scoped view.
-  register "swm-soak-short" "soak" \
-    "env DEVNET_DIR=$DEVNET_DIR API_PORT_BASE=$API_PORT_BASE SOAK_SWM_CYCLES=$SOAK_SWM_CYCLES SWM_SOAK_RESULTS=$RESULTS/swm-soak-gate $REPO_ROOT/scripts/devnet-swm-soak-gate.sh"
-
-  register "devnet-soak-rs" "soak" \
-    "$REPO_ROOT/scripts/devnet-soak-rs.sh 1 $SOAK_RS_SECONDS"
 fi
+if ! SUITE_LIST=$(env REPO_ROOT="$REPO_ROOT" DEVNET_DIR="$DEVNET_DIR" API_PORT_BASE="$API_PORT_BASE" RESULTS="$RESULTS" \
+    SOAK_RECIPIENT_API="http://127.0.0.1:$((API_PORT_BASE + 1))" SOAK_RECIPIENT_PEER="$SOAK_RECIPIENT_PEER" \
+    SOAK_LIBP2P_CYCLES="$SOAK_LIBP2P_CYCLES" SOAK_SWM_CYCLES="$SOAK_SWM_CYCLES" SOAK_RS_SECONDS="$SOAK_RS_SECONDS" \
+    node "$REPO_ROOT/scripts/lib/qa/devnet-suites.mjs" list); then
+  log "FATAL: cannot read the suites from devnet/suites.json"
+  exit 2
+fi
+while IFS=$'\t' read -r id group file cmd needs; do
+  [ -z "$id" ] || register "$id" "$group" "$file" "$cmd" "$needs"
+done <<EOF
+$SUITE_LIST
+EOF
 
 write_report "$RESULTS/PLAN.json" plan || exit 2
 log "Registered ${#SUITE_IDS[@]} suite(s):"
@@ -374,17 +324,8 @@ while [ "$i" -lt "${#SUITE_IDS[@]}" ]; do
     continue
   fi
 
-  # Extract the script path (possibly after env vars, before arguments)
-  bare_path=""
-  for tok in $cmd; do
-    case "$tok" in
-      *.sh|*.mjs) bare_path="$tok" ;;
-    esac
-  done
-  [ -z "$bare_path" ] && bare_path=$(echo "$cmd" | awk '{print $NF}')
-
-  if [ ! -e "$bare_path" ]; then
-    log "MISSING: $id ($bare_path)"
+  if [ ! -e "$REPO_ROOT/${SUITE_FILES[$i]}" ]; then
+    log "MISSING: $id (${SUITE_FILES[$i]})"
     SUITE_RESULTS[$i]="MISSING"
     i=$((i + 1))
     if [ "${FAIL_FAST:-0}" = "1" ]; then

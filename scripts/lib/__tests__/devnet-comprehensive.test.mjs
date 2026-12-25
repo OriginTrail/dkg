@@ -19,19 +19,23 @@ function setup(t, { missing = [], fail = {}, first = 'exit 0' } = {}) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(join(dir, 'scripts/lib/qa'), { recursive: true });
   cpSync(join(scripts, 'devnet-comprehensive.sh'), join(dir, 'scripts/devnet-comprehensive.sh'));
-  for (const file of ['comprehensive-report.mjs', 'comprehensive-result.mjs']) cpSync(join(scripts, 'lib/qa', file), join(dir, 'scripts/lib/qa', file));
+  mkdirSync(join(dir, 'devnet/ka-lifecycle-cli'), { recursive: true });
+  cpSync(join(scripts, '../devnet/suites.json'), join(dir, 'devnet/suites.json'));
+  writeFileSync(join(dir, 'devnet/ka-lifecycle-cli/vitest.config.ts'), '');
+  for (const file of ['comprehensive-report.mjs', 'comprehensive-result.mjs', 'devnet-suites.mjs']) cpSync(join(scripts, 'lib/qa', file), join(dir, 'scripts/lib/qa', file));
   mkdirSync(join(dir, '.devnet/node1'), { recursive: true });
   writeFileSync(join(dir, '.devnet/node1/auth.token'), 'fixture-only');
   mkdirSync(join(dir, 'bin'));
   // A node whose number is in down-nodes doesn't answer.
   writeFileSync(join(dir, 'bin/curl'), '#!/bin/bash\ncase "$*" in *http_code*) all="$*"; port="${all##*127.0.0.1:}"; if grep -qx "$((${port%%/*} - 9200))" "$FIXTURE_DOWN" 2>/dev/null; then printf 000; exit 7; fi; printf 200;; *) printf \'{"peerId":"fixture"}\';; esac\n', { mode: 0o755 });
+  writeFileSync(join(dir, 'bin/pnpm'), '#!/bin/bash\necho "pnpm $*"\n', { mode: 0o755 });
   for (const file of suiteFiles) if (!missing.includes(file)) writeFileSync(join(dir, 'scripts', file),
     `#!/bin/bash\n${file === suiteFiles[0] ? first : `exit ${fail[file] ?? 0}`}\n`, { mode: 0o755 });
   return dir;
 }
 function launch(dir, overrides = {}) {
   const env = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, RESULTS_DIR: join(dir, 'results'), NUM_NODES: '1', NODE_HEALTH_WAIT_SEC: '0', FIXTURE_DOWN: join(dir, 'down-nodes') };
-  for (const key of ['SOAK_ONLY', 'SKIP_SOAK', 'SKIP_UI', 'SKIP_PROBES', 'SKIP_RFC38_EXTRAS', 'SKIP_RFC49', 'FAIL_FAST', 'DEVNET_DIR', 'API_PORT_BASE',
+  for (const key of ['SOAK_ONLY', 'SKIP_SOAK', 'SKIP_UI', 'SKIP_PROBES', 'SKIP_RFC38_EXTRAS', 'SKIP_RFC49', 'FAIL_FAST', 'DEVNET_DIR', 'API_PORT_BASE', 'ONLY_SUITES',
     'SOAK_RS_SECONDS', 'SOAK_SWM_CYCLES', 'SOAK_SWM_SETTLE_S', 'SOAK_LIBP2P_CYCLES', 'SOAK_SKIP_RESTART']) delete env[key];
   const child = spawn('bash', [join(dir, 'scripts/devnet-comprehensive.sh')], { env: { ...env, ...overrides } });
   let stdout = '', stderr = '';
@@ -162,16 +166,21 @@ test('the promote-crash suite finishes after the rfc38 extras, and not without i
 });
 
 test('a soak shorter than its default makes the run a partial one', async t => {
-  for (const [setting, value] of [['SOAK_RS_SECONDS', '60'], ['SOAK_SWM_SETTLE_S', '10'], ['SOAK_SKIP_RESTART', '1']]) {
-    const dir = setup(t);
-    const result = await launch(dir, { [setting]: value }).done;
-    assert.equal(result.status, 0, result.stderr);
-    const receipt = matchingReports(dir);
-    assert.deepEqual([receipt.outcome, receipt.selectionOutcome, receipt.filters], ['INCONCLUSIVE', 'PASS', [`${setting}=${value}`]]);
+  const dir = setup(t);
+  const result = await launch(dir, { SOAK_RS_SECONDS: '60' }).done;
+  assert.equal(result.status, 0, result.stderr);
+  const receipt = matchingReports(dir);
+  assert.deepEqual([receipt.outcome, receipt.selectionOutcome, receipt.filters], ['INCONCLUSIVE', 'PASS', ['SOAK_RS_SECONDS=60']]);
+  // The other settings: a report says it even when the run stops before its first suite.
+  writeFileSync(join(dir, 'down-nodes'), '1\n');
+  for (const [env, filters] of [
+    [{ SOAK_SWM_CYCLES: '9', SOAK_SWM_SETTLE_S: '10' }, ['SOAK_SWM_CYCLES=9', 'SOAK_SWM_SETTLE_S=10']],
+    [{ SOAK_LIBP2P_CYCLES: 'few', SOAK_SKIP_RESTART: '1' }, ['SOAK_LIBP2P_CYCLES=few', 'SOAK_SKIP_RESTART=1']],
+    [{ SOAK_RS_SECONDS: '3600', SOAK_SKIP_RESTART: '0' }, []],
+  ]) {
+    assert.equal((await launch(dir, env).done).status, 2);
+    assert.deepEqual([report(dir).partial, report(dir).filters], [filters.length > 0, filters]);
   }
-  const longer = setup(t);
-  await launch(longer, { SOAK_RS_SECONDS: '3600', SOAK_SKIP_RESTART: '0' }).done;
-  assert.equal(matchingReports(longer).outcome, 'PASS');
 });
 
 test('a node that is down after a suite is named with that suite, and only with that one', async t => {
@@ -215,6 +224,28 @@ test('valid exploratory selection remains usable and is explicitly partial', asy
   assert.equal(receipt.outcome, 'INCONCLUSIVE'); assert.equal(receipt.selectionOutcome, 'PASS');
   assert.equal(receipt.partial, true); assert.equal(receipt.completeSuccess, false);
   assert.deepEqual(receipt.filters, ['SKIP_SOAK=1']); assert.match(result.stdout, /PARTIAL exploratory/);
+});
+
+test('ONLY_SUITES runs the named suites, extras too, in the order of the list, and says that the run is partial', async t => {
+  const dir = setup(t);
+  const result = await launch(dir, { ONLY_SUITES: 'ka-lifecycle-cli,devnet-soak-rs rfc49-catalog' }).done;
+  assert.equal(result.status, 0, result.stderr);
+  const receipt = matchingReports(dir);
+  assert.deepEqual(receipt.suites.map(s => [s.id, s.command]), [
+    ['rfc49-catalog', join(dir, 'scripts/devnet-test-rfc49-catalog-sampling.sh')],
+    ['devnet-soak-rs', `${join(dir, 'scripts/devnet-soak-rs.sh')} 1 1800`],
+    ['ka-lifecycle-cli', 'pnpm test:devnet:ka-lifecycle-cli'],
+  ]);
+  assert.equal(readFileSync(join(dir, 'results/ka-lifecycle-cli.log'), 'utf8'), 'pnpm test:devnet:ka-lifecycle-cli\n');
+  assert.equal(receipt.partial, true); assert.equal(receipt.completeSuccess, false);
+  assert.deepEqual(receipt.filters, ['ONLY_SUITES=ka-lifecycle-cli devnet-soak-rs rfc49-catalog']);
+});
+
+test('an unknown name in ONLY_SUITES runs nothing', async t => {
+  const dir = setup(t);
+  const result = await launch(dir, { ONLY_SUITES: 'rfc49-catalog typo' }).done;
+  assert.equal(result.status, 2); assert.match(result.stderr, /unknown suite: typo/);
+  assert.equal(report(dir).totals.registered, 0);
 });
 
 test('legacy exit 2 remains an individual FAIL:2 and does not get reinterpreted', async t => {
