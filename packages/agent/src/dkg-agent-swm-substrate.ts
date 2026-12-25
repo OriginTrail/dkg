@@ -2037,23 +2037,23 @@ export class SwmSubstrateMethods extends DKGAgentBase {
   }
 
   /**
-   * Snapshot of the SwmAckQuorum counters for /api/slo (rc.9
-   * PR-D). Returns pristine zeroes when the quorum tracker hasn't
-   * been lazy-constructed yet (no shares have been published, or
-   * none of them met the tracking preconditions in
-   * `publishWorkspaceGossip`). Safe to call from a fresh daemon.
+   * Snapshot of the SwmAckQuorum counters for /api/slo (rc.9 PR-D).
+   * Returns pristine zeroes when the quorum tracker hasn't been
+   * lazy-constructed yet (no shares have been published, or none of them
+   * met the tracking preconditions in `publishWorkspaceGossip`).
    *
    * Counter semantics (cumulative since process start, except
    * `pending` which is an instantaneous gauge):
-   *   - tracked          — every successful `track()` call
+   *   - tracked          — every successful `track()` call. It can be
+   *                        larger than completed + deadlineExpired +
+   *                        pending: a share that all its expected peers
+   *                        refused, as carried by the catalog, ends as none of these
    *   - completed        — records that reached quorumThreshold
-   *   - watchdogFired    — records where the watchdog fired
-   *                        substrate top-up (at most once per
-   *                        record)
+   *   - watchdogFired    — records where the watchdog fired substrate
+   *                        top-up (at most once per record)
    *   - deadlineExpired  — records reaped at deadlineHardMs
    *                        without reaching quorum
-   *   - pending          — currently tracked (not yet completed
-   *                        or expired)
+   *   - pending          — currently tracked, not yet completed or expired
    *
    * A healthy soak surfaces: `completed >> watchdogFired >>
    * deadlineExpired`. A spike in `deadlineExpired` is the

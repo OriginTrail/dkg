@@ -290,7 +290,7 @@ export interface SwmAckQuorum {
    * A member refused the share for good. It takes a share the catalog carries
    * ({@link TrackInput.carriedByCatalog}) from there, so it is no longer
    * expected and not a miss; nor is it expected for the graph's next such
-   * shares while the fan-out leaves it out for having refused. No effect on
+   * shares for as long as a topic fan-out leaves a refuser out. No effect on
    * other shares, or on a member that acknowledged.
    */
   noteRefused(shareOperationId: string, peerId: string): void;
