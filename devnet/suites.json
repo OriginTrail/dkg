@@ -249,6 +249,8 @@
       "about": "Joining a private graph around restarts: refused before the approval, and both of its assets kept afterwards while the curator is away" },
     { "id": "one-graph-promotion", "script": "scripts/devnet-test-one-graph-promotion.mjs", "minutes": 13,
       "about": "Four Edges write into one graph and publish from it" },
+    { "id": "moved-node", "script": "scripts/devnet-test-moved-node.mjs", "minutes": 6,
+      "about": "A Core and an Edge get another port while the others keep running: they are found again, confirm and receive as before, and go back. Stops and restarts nodes 3, 4 and 5" },
     { "id": "rfc64-m0-public-baseline", "pnpm": "test:m0:rfc64-public-baseline", "network": "none", "minutes": 15,
       "about": "RFC-64 recovery harness: public graphs, from a stopped node to a cold start" },
     { "id": "rfc64-gate2-multi-asset-completeness", "pnpm": "test:gate2:rfc64-multi-asset-harness", "network": "none", "minutes": 10,
