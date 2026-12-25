@@ -366,6 +366,73 @@ describe('a copy of a version that was replaced before the node stopped making c
     expect(await removeOldVersionCopy(f.store, copies[1]!)).toMatchObject({ outcome: 'removed' });
   });
 
+  describe('that says the same about a subject as the copy of another asset', () => {
+    const ORG = 'urn:org:shared';
+    const said = statement(ORG, NAME, 'Old organisation');
+    /** Assets that describe the organisation; the updated ones give it a new name. */
+    const assets = async (f: Awaited<ReturnType<typeof fixture>>, updated: string[], unchanged: string[] = []) => {
+      const made: Asset[] = [];
+      for (const name of [...updated, ...unchanged]) {
+        f.chain.version = 1n;
+        const quads = [statement(`urn:asset:${name}`, NAME, 'Copied'), said];
+        const asset = await f.publish(quads);
+        if (updated.includes(name)) await f.update(asset, [statement(`urn:asset:${name}`, NAME, 'Updated'), statement(ORG, NAME, 'New organisation')]);
+        await f.addOldCopy(asset, quads);
+        made.push(asset);
+      }
+      return made;
+    };
+
+    it('goes, and so do the others, whether one after the other or at once', async () => {
+      for (const atOnce of [false, true]) {
+        const f = await fixture();
+        await assets(f, ['a', 'b', 'c']);
+        expect(await f.names(ORG, 'verifiable-memory')).toEqual(['"New organisation"', '"Old organisation"']);
+        const copies = await f.listOld();
+        const outcomes: string[] = [];
+        const remove = async (copy: (typeof copies)[number]) => { outcomes.push((await removeOldVersionCopy(f.store, copy)).outcome); };
+        if (atOnce) await Promise.all(copies.map(remove));
+        else for (const copy of copies) await remove(copy);
+
+        expect(outcomes).toEqual(['removed', 'removed', 'removed']);
+        expect(await f.store.countQuads(f.scopedData) + await f.store.countQuads(f.scopedMeta)).toBe(0);
+        expect(await f.names(ORG, 'verifiable-memory')).toEqual(['"New organisation"']);
+      }
+    });
+
+    it('leaves the copy of an asset in its first version whole, until that one is updated too', async () => {
+      const f = await fixture();
+      const [, current] = await assets(f, ['a'], ['current']);
+      expect(await removeOldVersionCopy(f.store, (await f.listOld())[0]!)).toMatchObject({ outcome: 'removed' });
+
+      const left = await f.store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${f.scopedData}> { ?s ?p ?o } }`);
+      expect(computeFlatKCRootV10(left.type === 'quads' ? left.quads : [], [])).toEqual(current!.merkleRoot);
+
+      f.chain.version = 1n;
+      await f.update(current!, [statement('urn:asset:current', NAME, 'Updated'), statement(ORG, NAME, 'New organisation')]);
+      expect(await f.names(ORG, 'verifiable-memory')).toEqual(['"New organisation"']);
+      expect(await f.store.countQuads(f.scopedData)).toBe(0);
+    });
+
+    it('takes the statement along when the other copy cannot be confirmed anyway, and stops asking after twenty of those', async () => {
+      for (const [others, name] of [[20, []], [21, ['"Old organisation"']]] as const) {
+        const f = await fixture();
+        await assets(f, ['a']);
+        const meta = contextGraphMetaUri(CG);
+        const row = (subject: string, term: string, object: string, graph: string): Quad => ({ subject, predicate: `http://dkg.io/ontology/${term}`, object, graph });
+        await f.store.insert(Array.from({ length: others }, (_, index) => `did:dkg:31337/0x1111111111111111111111111111111111111111/${index + 1}`).flatMap(ual => [
+          row(ual, 'contentScopeVersion', '"2"', meta), row(ual, 'assertionVersion', '"2"', meta), row(ual, 'assertionGraph', f.ownGraph(ual), meta),
+          row(ual, 'merkleRoot', `"0x${'11'.repeat(32)}"`, f.scopedMeta),
+          { ...statement(ORG, NOTE, ual), graph: f.ownGraph(ual) },
+        ]));
+        const copy = (await f.listOld(50)).find(({ ual }) => !ual.includes('0x1111'))!;
+        expect(await removeOldVersionCopy(f.store, copy)).toMatchObject({ outcome: 'removed' });
+        const held = await f.store.query(`SELECT ?name WHERE { GRAPH <${f.scopedData}> { ?s <${NAME}> ?name } }`);
+        expect(held.type === 'bindings' && held.bindings.map(binding => binding['name'])).toEqual(name);
+      }
+    });
+  });
+
   it('is listed up to a limit, and not any more once it is removed', async () => {
     const f = await fixture();
     const uals: string[] = [];
