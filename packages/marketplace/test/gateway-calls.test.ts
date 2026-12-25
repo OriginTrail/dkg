@@ -363,9 +363,14 @@ describe("a key's budget", () => {
   it('holds across its calls on two services at once', async () => {
     // The key's 1,000 wei: one call may cost 620, so two at once may not.
     await setUp({ models: [MODEL, OTHER_MODEL], keyBudget: 1_000n });
-    const answers = await Promise.all([call(), call({ ...CHAT, model: OTHER_MODEL })]);
-    expect(answers.map((a) => a.status).sort()).toEqual([200, 402]);
-    expect(body(answers.find((a) => a.status === 402)!).error.code).toBe('key_budget');
+    const open = holdSends();
+    const running = [call(), call({ ...CHAT, model: OTHER_MODEL })];
+    // The call that is sent waits at the gate, so the other one asks while the first still holds its 620.
+    const refused = await Promise.race(running);
+    expect(refused).toMatchObject({ status: 402, body: { error: { code: 'key_budget' } } });
+    await vi.waitFor(() => expect(sends).toBe(1));
+    open();
+    expect((await Promise.all(running)).map((a) => a.status).sort()).toEqual([200, 402]);
     expect(sends).toBe(1);
     expect(keys.reservedOf(caller.key.keyId)).toBe(0n);
     // Settled at 120, the next call fits: 120 spent and 620 more is within 1,000.
