@@ -71,6 +71,10 @@ export type ListContextGraphsRow = {
    * join and the graph's member list naming the caller is still on its way
    * (#3421). `callerInvolved` stays `false` until it arrives; another join
    * request is not needed.
+   *
+   * Absent does not prove that no approval is held: a listing on a busy store
+   * leaves it out when it could not be read in time. Such an answer is not
+   * cached, so the next listing reads it again.
    */
   joinState?: 'approved-metadata-pending';
   /**
