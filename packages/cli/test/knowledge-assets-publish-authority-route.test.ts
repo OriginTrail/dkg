@@ -224,6 +224,21 @@ describe('POST /api/knowledge-assets/:name/vm/publish — a briefly unavailable 
     });
   });
 
+  it('says that a repeat publishes the newer content when the publish gave way to a share', async () => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    await startWithPublish(vi.fn(async () => {
+      throw Object.assign(new Error('shared again'), {
+        code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS', sharedDuringWait: true,
+      });
+    }));
+    expect(await postPublish()).toEqual({ status: 503, retryAfter: '5', body: {
+      code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS',
+      error: 'The asset was shared again while this publish waited for the node, so this publish has not started '
+        + 'and nothing was sent to the chain for it. Send the same publish again to publish the newer content.',
+      retryable: true,
+    } });
+  });
+
   it('keeps an authority failure that needs a change a server error', async () => {
     await startWithPublishFailure(createContextGraphAuthorityError(
       `Context graph "${CG_ID}" participant authority is invalid`,

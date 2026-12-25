@@ -71,12 +71,21 @@ const PUBLISH_STAGING_RETRY_AFTER_SECONDS = '5';
  * Working Memory retirement after its staging had waited for it. Staging comes
  * before the chain, so the same publish may be sent again (the async lane
  * retries it as `workspace_unavailable`). The refusal's own message is written
- * for the log; the client gets one that says what to do.
+ * for the log; the client gets one that says what to do. A publish that gave
+ * way to a share which arrived while it waited says that instead.
  */
 export function classifyPublishStagingFence(
   e: unknown,
 ): { code: string; error: string; retryable: true } | undefined {
   if (!isRfc64LegacySwmBoundaryRetirementInProgressError(e)) return undefined;
+  if (gaveWayToShare(e)) {
+    return {
+      code: RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE,
+      error: 'The asset was shared again while this publish waited for the node, so this publish has not started '
+        + 'and nothing was sent to the chain for it. Send the same publish again to publish the newer content.',
+      retryable: true,
+    };
+  }
   return {
     code: RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE,
     error: 'The node is still applying earlier changes to Shared Memory, so this publish has not started '
@@ -85,11 +94,23 @@ export function classifyPublishStagingFence(
   };
 }
 
-/** Answers {@link classifyPublishStagingFence} as a 503; `context` names the publish in the daemon log. */
+/** Whether the staging gave way to a share of the same asset (the publisher's `KnowledgeAssetSharedDuringStagingError`). */
+function gaveWayToShare(e: unknown): boolean {
+  return (e as { sharedDuringWait?: unknown }).sharedDuringWait === true;
+}
+
+/**
+ * Answers {@link classifyPublishStagingFence} as a 503; `context` names the
+ * publish in the daemon log. An update carries its content in the request
+ * (`carriesContent`), so repeating one that gave way to a share would replace
+ * that newer share: this is a 409 that leaves the choice to the caller, not
+ * an answer a client repeats by itself.
+ */
 export function respondPublishStagingFence(
   res: RequestContext["res"],
   e: unknown,
   context: Readonly<Record<string, string | undefined>>,
+  options: { carriesContent?: boolean } = {},
 ): boolean {
   const body = classifyPublishStagingFence(e);
   if (body === undefined) return false;
@@ -99,6 +120,16 @@ export function respondPublishStagingFence(
     cause: optionalErrorString(e as object, 'message'),
     ...context,
   })}\n`);
+  if (options.carriesContent && gaveWayToShare(e)) {
+    jsonResponse(res, 409, {
+      code: body.code,
+      error: 'The asset was shared again while this update waited for the node, so this update has not started '
+        + 'and nothing was sent to the chain for it. Sending the same update again replaces that newer share '
+        + 'with the content of the update.',
+      retryable: false,
+    });
+    return true;
+  }
   jsonResponse(res, 503, body, undefined, { 'Retry-After': PUBLISH_STAGING_RETRY_AFTER_SECONDS });
   return true;
 }

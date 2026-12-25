@@ -9,6 +9,7 @@ import {
 import { GraphManager, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 
 import { DKGPublisher } from '../src/dkg-publisher.js';
+import { swmKaWriteLockKey } from '../src/keyed-lock.js';
 import type { StageKnowledgeAssetSharedWorkingMemoryInputV1 } from '../src/knowledge-asset-swm-staging.js';
 import {
   resolveKnowledgeAssetOperationPublicQuads,
@@ -17,6 +18,7 @@ import {
   storeKnowledgeAssetWorkspaceHead,
 } from '../src/workspace-resolution.js';
 import type { WorkspacePublicSnapshotStore } from '../src/workspace-snapshot-store.js';
+import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 
 const CONTEXT_GRAPH_ID = 'staging-lock-cg';
 const UAL = 'did:dkg:otp:20430/0x1111111111111111111111111111111111111111/7';
@@ -601,6 +603,52 @@ describe('knowledge-asset SWM staging', () => {
         store, graphManager: new GraphManager(store), contextGraphId: CONTEXT_GRAPH_ID, kaUal: UAL,
       })).resolves.toMatchObject({ shareOperationId: 'newer-share' });
     });
+  });
+
+  it('lets a share of the same asset write only after a staging in progress has ended', async () => {
+    const agentAddress = '0x1234567890abcdef1234567890abcdef12345678';
+    const store = new OxigraphStore();
+    const publisher = new DKGPublisher({
+      store, chain: { chainId: 'none' } as never, eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair(),
+    });
+    await publisher.assertionCreate(CONTEXT_GRAPH_ID, 'asset', agentAddress);
+    await publisher.assertionWrite(CONTEXT_GRAPH_ID, 'asset', agentAddress, [...B]);
+    const { kaUal, assertionVersion, sharedGraphUri } = await finalizeRootlessAssertionForTest({
+      publisher, store, contextGraphId: CONTEXT_GRAPH_ID, name: 'asset', agentAddress,
+    });
+
+    // Hold the staging between its graph and its head.
+    let reached!: () => void;
+    let goOn!: () => void;
+    const midway = new Promise<void>((resolve) => { reached = resolve; });
+    const held = new Promise<void>((resolve) => { goOn = resolve; });
+    const insert = store.insert.bind(store);
+    vi.spyOn(store, 'insert').mockImplementation(async (quads) => {
+      if (quads.some((quad) => quad.object === '"publish-operation"')) { reached(); await held; }
+      return insert(quads);
+    });
+    const staging = publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      contextGraphId: CONTEXT_GRAPH_ID, kaUal, assertionVersion, shareOperationId: 'publish-operation', quads: A,
+    });
+    await midway;
+    const waitsForLock = vi.spyOn(publisher.writeLocks, 'set');
+    let shared = false;
+    const share = publisher.assertionPromote(CONTEXT_GRAPH_ID, 'asset', agentAddress, { publisherPeerId: 'peer' })
+      .then((result) => { shared = true; return result; });
+    const lockKey = swmKaWriteLockKey(CONTEXT_GRAPH_ID, undefined, kaUal);
+    while (!shared && !waitsForLock.mock.calls.some(([key]) => key === lockKey)) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    expect(shared).toBe(false);
+    goOn();
+    await staging;
+    const { shareOperationId } = await share;
+
+    const content = await store.query(`SELECT ?o WHERE { GRAPH <${sharedGraphUri}> { ?s ?p ?o } }`);
+    expect(content).toMatchObject({ bindings: [{ o: '"b"' }] });
+    await expect(resolveKnowledgeAssetWorkspaceHead({
+      store, graphManager: new GraphManager(store), contextGraphId: CONTEXT_GRAPH_ID, kaUal,
+    })).resolves.toMatchObject({ shareOperationId });
   });
 });
 

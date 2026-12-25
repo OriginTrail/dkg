@@ -765,7 +765,7 @@ export async function handleAgentChatRoutes(ctx: RequestContext): Promise<void> 
       if (errorCode === "OVERSIZED_RDF_LITERAL") {
         return jsonResponse(res, 400, oversizedRdfLiteralResponseBody(err));
       }
-      if (respondPublishStagingFence(res, err, { contextGraphId, kaId: String(kaId) })) return;
+      if (respondPublishStagingFence(res, err, { contextGraphId, kaId: String(kaId) }, { carriesContent: true })) return;
       if (errorCode === "KA_NAMED_GRAPH_SHARE_UNSUPPORTED") {
         return jsonResponse(res, 400, { error: message });
       }

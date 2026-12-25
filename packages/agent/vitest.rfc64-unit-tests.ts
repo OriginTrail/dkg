@@ -27,6 +27,7 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-legacy-swm-promote-admission-schedules.test.ts",
   // The staging of a publish waits for the same fence, for as long as a request can.
   "test/publish-staging-admission.test.ts",
+  "test/publish-gives-way-to-share.test.ts",
   "test/rfc64-inventory-v1-lifecycle.test.ts",
   // A pre-migration copy and the down-migration let `dkg rollback` return a node to an older release.
   "test/rfc64-inventory-v1-rollback.test.ts",

@@ -4,7 +4,7 @@ import {
 import { assertPromoteSeal } from './assertion-promote-seal.js';
 import { certifyPromoteNoEffectRejection } from './promote-no-effect-rejection.js';
 import { createPromoteOwnershipReader, type PromoteOwnershipReader } from './async-promote-ownership.js';
-import { assertionLifecycleWriteLockKey, writeLocksForStore } from './store-write-locks.js';
+import { assertionLifecycleWriteLockKey, sharesInProgress, writeLocksForStore } from './store-write-locks.js';
 import { assertNoUnfinishedBoundShare, unfinishedBoundShareError } from './bound-share-mutation-guard.js';
 import type { BoundPromoteRequest } from './async-promote-queue-types.js';
 import { readAssertionPromoteEvidence, promoteClaimRefusal } from './assertion-promote-evidence.js';
@@ -8031,13 +8031,15 @@ export class DKGPublisher implements Publisher {
     const promote = () => this.withAssertionLifecycleWriteLock(
       contextGraphId, name, agentAddress, stableOpts?.subGraphName, async () => {
         await stableOpts?.executionAuthority?.assertCurrent();
-        return this.assertionPromoteUnlocked(contextGraphId, name, agentAddress, stableOpts);
+        return sharesInProgress(this.writeLocks).track((begin) =>
+          this.assertionPromoteUnlocked(contextGraphId, name, agentAddress, stableOpts, begin));
       });
     return stableOpts?.executionAuthority ? stableOpts.executionAuthority.run(promote) : promote();
   }
 
   private async assertionPromoteUnlocked(contextGraphId: string, name: string, agentAddress: string,
-    opts?: PublisherAssertionPromoteOptions): Promise<AssertionPromoteResult> {
+    opts: PublisherAssertionPromoteOptions | undefined, beginShare: (kaWriteLockKey: string) => void,
+  ): Promise<AssertionPromoteResult> {
     if (!opts?.recoveryBinding) await tagPromoteStep('assertNoUnfinishedBoundShare', () => assertNoUnfinishedBoundShare(this.promoteOwnershipReader, contextGraphId, name, agentAddress, opts?.subGraphName));
     const boundEvidence = opts?.recoveryBinding
       ? await assertPromoteRecoveryBinding(this.store, contextGraphId, name, agentAddress, opts,
@@ -8073,6 +8075,9 @@ export class DKGPublisher implements Publisher {
     const seal = evidence.seal;
     assertPromoteSeal(seal, sealSubject, opts?.authorAgentAddress);
     const contentScope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
+    // A publish that waited for the same fence as this share gives way to it.
+    const kaWriteLockKey = swmKaWriteLockKey(contextGraphId, opts?.subGraphName, contentScope.ual);
+    beginShare(kaWriteLockKey);
     const immutablePrivateQuads = await tagPromoteStep(
       'knowledgeAssetPrivateQuads',
       () => this.privateStore.getKnowledgeAssetPrivateTriples(
@@ -8548,8 +8553,9 @@ export class DKGPublisher implements Publisher {
     const swmQuads = normalizedQuads.map((q) => ({ ...q, graph: swmGraphUri }));
     let companionCommitted: boolean | undefined = false;
     let promotionFailure: { error: unknown } | undefined;
+    let rootCompanion: Readonly<{ graphUri: string; subject: string; quads: readonly Readonly<Quad>[] }> | undefined;
     try {
-      const rootCompanion = resolvedRootCompanion === undefined
+      rootCompanion = resolvedRootCompanion === undefined
         ? undefined
         : Object.freeze({
             graphUri: resolvedRootCompanion.graphUri,
@@ -8583,11 +8589,16 @@ export class DKGPublisher implements Publisher {
           throw new CuratorUnconfirmedError(contextGraphId);
         }
       }
-
+    } catch (error) {
+      promotionFailure = { error };
+    }
+    const commit = async (): Promise<void> => {
       // The UAL-derived graph is the ownership boundary. Replace the complete
       // graph; never inspect, claim, skip, or delete individual RDF subjects.
       try {
-        if (rootCompanion === undefined) {
+        if (promotionFailure !== undefined) {
+          // Nothing was dispatched; only the companion is left to settle.
+        } else if (rootCompanion === undefined) {
           await this.replaceExactKnowledgeAssetGraph(
             swmGraphUri,
             swmQuads,
@@ -8619,45 +8630,46 @@ export class DKGPublisher implements Publisher {
           companionCommitted = true;
         }
       } catch (error) {
-        throw classifyExactSwmGraphReplaceFailure(error);
+        promotionFailure = { error: classifyExactSwmGraphReplaceFailure(error) };
       }
-    } catch (error) {
-      promotionFailure = { error };
-    }
-    // Settle on both success and failure, before propagating either outcome.
-    // The wrapper above preserves even a rejection with an undefined value.
-    try {
-      resolvedRootCompanion?.settle?.(companionCommitted);
-    } catch (error) {
-      // A proven non-commit propagates the settlement failure as-is. After
-      // dispatch, only a storage-certified never-started settlement with an
-      // unknown compound outcome earns a bounded queue retry; a known commit
-      // or an indeterminate settlement failure stays post-commit fatal.
-      throw classifyPromoteCompanionSettlementFailure(error, companionCommitted);
-    }
-    if (promotionFailure !== undefined) throw promotionFailure.error;
-    await finalizeCommittedAssertionPromote({
-      store: this.store,
-      graphManager: this.graphManager,
-      provenanceEvents: this.provenanceEvents,
-      publicSnapshotStore: this.publicSnapshotStore,
-      dropWorkingMemory: () => this.dropAssertionScopedGraphs(graphUri),
-      markComplete: () => this.markSwmShareCompleteUnlocked(
-        contextGraphId, name, agentAddress, opts?.subGraphName,
-      ),
-    }, {
-      contextGraphId,
-      name,
-      agentAddress,
-      subGraphName: opts?.subGraphName,
-      contentScope,
-      graphUri,
-      swmGraphUri,
-      swmQuads,
-      promotedPrivateRoot,
-      privateTripleCount: normalizedPrivateQuads.length,
-      operationIntent,
-    });
+      // Settle on both success and failure, before propagating either outcome.
+      // The wrapper above preserves even a rejection with an undefined value.
+      try {
+        resolvedRootCompanion?.settle?.(companionCommitted);
+      } catch (error) {
+        // A proven non-commit propagates the settlement failure as-is. After
+        // dispatch, only a storage-certified never-started settlement with an
+        // unknown compound outcome earns a bounded queue retry; a known commit
+        // or an indeterminate settlement failure stays post-commit fatal.
+        throw classifyPromoteCompanionSettlementFailure(error, companionCommitted);
+      }
+      if (promotionFailure !== undefined) throw promotionFailure.error;
+      await finalizeCommittedAssertionPromote({
+        store: this.store,
+        graphManager: this.graphManager,
+        provenanceEvents: this.provenanceEvents,
+        publicSnapshotStore: this.publicSnapshotStore,
+        dropWorkingMemory: () => this.dropAssertionScopedGraphs(graphUri),
+        markComplete: () => this.markSwmShareCompleteUnlocked(
+          contextGraphId, name, agentAddress, opts?.subGraphName,
+        ),
+      }, {
+        contextGraphId,
+        name,
+        agentAddress,
+        subGraphName: opts?.subGraphName,
+        contentScope,
+        graphUri,
+        swmGraphUri,
+        swmQuads,
+        promotedPrivateRoot,
+        privateTripleCount: normalizedPrivateQuads.length,
+        operationIntent,
+      });
+    };
+    // The graph, its snapshot and its head are several writes. Under the asset's write lock no
+    // publish that stages the same asset can land between them and leave a mix of both.
+    await (promotionFailure === undefined ? this.withWriteLocks([kaWriteLockKey], commit) : commit());
     return {
       promotedCount: resumingCommittedSwm ? 0 : swmQuads.length + normalizedPrivateQuads.length,
       gossipPayload,

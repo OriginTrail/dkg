@@ -167,6 +167,23 @@ describe('POST /api/update term validation', () => {
     }
   });
 
+  it('leaves it to the caller whether an update replaces a share that arrived while it waited', async () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const code = 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS';
+    try {
+      const result = await postUpdate({
+        kaId: '1',
+        contextGraphId: 'term-validation-cg',
+        quads: [WELL_FORMED],
+      }, () => Object.assign(new Error('shared again'), { code, sharedDuringWait: true }));
+      expect(result.thrown).toBeUndefined();
+      expect(result.status).toBe(409);
+      expect(result.body).toEqual({ code, retryable: false, error: expect.stringContaining('replaces that newer share') });
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
   it('maps user-authored trust metadata the agent refuses to a 400, not a 500', async () => {
     const result = await postUpdate({
       kaId: '1',
