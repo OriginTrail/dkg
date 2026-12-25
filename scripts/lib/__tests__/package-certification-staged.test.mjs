@@ -216,8 +216,13 @@ test('verify-staged passes once every package is staged or published with the ce
   const other = registry.stageCopy(cli, { bytes: Buffer.from('not the certified tarball') });
   assert.match((await failure(verify())).message, new RegExp(`\\(${other}\\) is not the certified tarball\\. Do not approve it`));
   registry.staged.delete(other);
-  registry.stageCopy(cli);
+  const id = registry.stageCopy(cli);
+  // npm lists a new copy before it offers it for download.
+  registry.fail = step => (step === 'download' ? 'E404' : undefined);
+  assert.match((await failure(verify())).message, /^npm could not download the staged \S+ \(\S+\) \(E404\): npm can take a few minutes to offer a new copy, so try again then$/);
+  registry.fail = () => undefined;
   const progress = await verify();
+  assert.equal(progress.awaitingApproval[1].stageId, id);
   assert.deepEqual([progress.status, progress.awaitingApproval.map(item => item.package)], ['awaiting-approval', [core.name, cli.name]]);
   assert.match(lines.at(-1), /^Approve them as one batch on npmjs\.com: .* run the same command again: it confirms what is published\.$/);
   registry.approve();
@@ -304,12 +309,13 @@ test('npm stages the exact tarball without a terminal or a one-time code, and do
     assert.ok(!call.args.some(arg => /--otp|135791|999999/.test(arg)), `no code in npm's arguments: ${call.args}`);
     if (call.args[1] !== 'download') continue;
     // A fresh folder in the temporary folder, removed afterwards, which holds
-    // npm's cache and is the only place npm may write; no log file.
+    // npm's cache and is the only place npm may write; no log file. The stub
+    // uses the network first, which Node.js 25 and later block without --allow-net.
     assert.match(path.basename(call.cwd), /^dkg-staged-/);
     assert.equal(path.dirname(call.cwd), fs.realpathSync(path.join(f.root, 'tmp')));
     assert.ok(!fs.existsSync(call.cwd), 'the scratch folder is removed');
     assert.deepEqual(call.args.slice(3), ['--cache', path.join(call.cwd, 'cache'), '--logs-max=0', '--no-update-notifier']);
-    assert.equal(call.nodeOptions, `--permission --allow-fs-read=* --allow-fs-write=${JSON.stringify(call.cwd)}`);
+    assert.equal(call.nodeOptions, `--permission --allow-fs-read=* --allow-fs-write=${JSON.stringify(call.cwd)}${process.allowedNodeEnvironmentFlags.has('--allow-net') ? ' --allow-net' : ''}`);
   }
   // A re-run checks both staged copies again and stages nothing; a copy whose
   // bytes changed in the registry is then refused.

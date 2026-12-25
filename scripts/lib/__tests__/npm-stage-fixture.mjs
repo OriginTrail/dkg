@@ -9,12 +9,13 @@ import { spawnSync } from 'node:child_process';
 // errors; each holds NPM_TEXT, which must never reach the release tool's
 // output or errors. Like npm, it saves a download under the name and version
 // the archive gives itself, and it runs with the NODE_OPTIONS it is given, so
-// a confined download is confined here too; a process of its own records each
-// call first. `configure` makes `npm dist-tag ls` fail with an error code for a
-// package (E404: a name the registry does not have yet) and npm refuse to
-// stage one package (E500), gives packages no trusted publisher, or publishes
-// what is staged, as an approval does; `archiveNames` sets the name and version
-// that a staged copy's archive gives itself.
+// a confined download is confined here too, and that download first uses the
+// network; a process of its own records each call first. `configure` makes
+// `npm dist-tag ls` fail with an error code for a package (E404: a name the
+// registry does not have yet) and npm refuse to stage one package (E500), gives
+// packages no trusted publisher, or publishes what is staged, as an approval
+// does; `archiveNames` sets the name and version that a staged copy's archive
+// gives itself.
 export const NPM_TEXT = 'printed-by-npm-only';
 export const SECRET = '135791';
 export function npmShim(f) {
@@ -68,10 +69,18 @@ else if (args[0] === 'view') {
   // As npm 11 names the file: after the archive's own name and version, unchecked.
   const entry = entries().find(item => item.id === args[2]);
   const { name, version } = entry.manifest ?? { name: entry.packageName, version: entry.version };
+  const failed = error => fail(error.code, 'GET /-/stage/' + args[2] + '/tarball');
+  const save = () => {
+    try {
+      fs.copyFileSync(path.join(state, args[2] + '.tgz'), path.resolve(process.cwd(), name.replace('@', '').replace('/', '-') + '-' + version + '-' + args[2] + '.tgz'));
+      console.log('downloaded');
+    } catch (error) { failed(error); }
+  };
+  // Nothing listens there: only a refusal by Node.js itself counts.
   try {
-    fs.copyFileSync(path.join(state, args[2] + '.tgz'), path.resolve(process.cwd(), name.replace('@', '').replace('/', '-') + '-' + version + '-' + args[2] + '.tgz'));
-    console.log('downloaded');
-  } catch (error) { fail(error.code, 'GET /-/stage/' + args[2] + '/tarball'); }
+    const socket = require('node:net').connect(9, '127.0.0.1', () => { socket.destroy(); save(); });
+    socket.on('error', error => (error.code === 'ERR_ACCESS_DENIED' ? failed(error) : save()));
+  } catch (error) { failed(error); }
 } else process.exitCode = 91;
 `);
   fs.writeFileSync(path.join(bin, 'npm'), `#!/bin/sh

@@ -103,6 +103,7 @@ async function checkStaged(npm, pkg, item, channel) {
       return saved.length === 1 && isDeepStrictEqual(fileIdentity(path.join(directory, saved[0])), identity(pkg));
     } finally { fs.rmSync(directory, { recursive: true, force: true }); }
   }).catch(error => {
+    if (error.code === 'E404') throw new Error(`${error.message}: npm can take a few minutes to offer a new copy, so try again then`);
     if (error.code !== 'ERR_ACCESS_DENIED') throw error;
     throw new Error(`${error.message}: npm tried to write outside the download folder, as an archive whose name or version leads elsewhere makes it do. Do not approve it: ${reject}`);
   });

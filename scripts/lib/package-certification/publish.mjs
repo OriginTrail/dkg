@@ -66,6 +66,11 @@ function mutate(command, args) {
   const result = spawnSync(command, args, { stdio: 'inherit' });
   if (result.error || result.status !== 0) throw new Error('npm mutation failed; inspect npm output and obtain a fresh OTP if needed');
 }
+
+// Node's permission model also blocks the network from version 25 on, unless it
+// gets this option, which earlier versions refuse.
+const ALLOW_NET = process.allowedNodeEnvironmentFlags.has('--allow-net') ? ' --allow-net' : '';
+
 // npm without a terminal: stdin is closed, so npm cannot fall back to its
 // interactive or web authentication prompt. The one-time code reaches npm in
 // its environment, never its arguments, and a failure carries npm's error code
@@ -81,7 +86,7 @@ function quietNpm(args, { otp, timeout = 60_000, mutation = false, cwd, confine,
   // npm's default retry delays would outlast this wrapper's timeout.
   if (mutation) env.npm_config_fetch_retries = '0';
   if (otp) env.npm_config_otp = otp;
-  if (confine) env.NODE_OPTIONS = `--permission --allow-fs-read=* --allow-fs-write=${JSON.stringify(confine)}`;
+  if (confine) env.NODE_OPTIONS = `--permission --allow-fs-read=* --allow-fs-write=${JSON.stringify(confine)}${ALLOW_NET}`;
   Object.assign(env, extra);
   return new Promise((resolve, reject) => {
     const child = spawn('npm', args, { stdio: ['ignore', 'pipe', 'pipe'], env, cwd });
