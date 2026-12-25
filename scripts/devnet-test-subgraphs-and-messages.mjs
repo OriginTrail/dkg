@@ -43,13 +43,19 @@ async function shown(node, view, subGraphName) {
   return error ? { error } : { subjects: rows.map(row => bare(row.s)).sort() };
 }
 
-/** Waits until the view of a sub-graph shows its asset, and then nothing else. */
-async function onlyItsOwn(node, view, asset) {
-  const seen = await until(async () => {
-    const { subjects, error } = await shown(node, view, asset.subGraphName);
-    return { ok: subjects?.includes(asset.subject) ?? false, subjects, why: error ?? `[${subjects}]` };
+/** Waits until each sub-graph's view shows its own asset, and then neither may show anything else. */
+async function onlyTheirOwn(node, view) {
+  const both = () => until(async () => {
+    const views = await Promise.all([notes, plans].map(asset => shown(node, view, asset.subGraphName)));
+    return { ok: [notes, plans].every((asset, i) => views[i].subjects?.includes(asset.subject)), views,
+      why: views.map(({ subjects, error }) => error ?? `[${subjects}]`).join(' and ') };
   }, SUBGRAPH_WAIT);
-  if (seen.subjects.length !== 1) throw new Error(`it shows ${seen.subjects.join(', ')}, and only ${asset.subject} belongs there`);
+  await both();
+  // Only a read from after both had arrived can show the one in the view of the other.
+  const { views } = await both();
+  [notes, plans].forEach((asset, i) => {
+    if (views[i].subjects.length !== 1) throw new Error(`${asset.subGraphName} shows ${views[i].subjects.join(', ')}, and only ${asset.subject} belongs there`);
+  });
 }
 
 async function subGraphs() {
@@ -82,9 +88,7 @@ async function subGraphs() {
       }
       return `${places.length} graphs`;
     });
-    for (const asset of [notes, plans]) {
-      await check(`node ${node}: the shared memory of ${asset.subGraphName} shows its own asset only`, () => onlyItsOwn(node, 'shared-working-memory', asset));
-    }
+    await check(`node ${node}: the shared memory of each sub-graph shows its own asset only`, () => onlyTheirOwn(node, 'shared-working-memory'));
   }
 
   const published = await check('node 1 publishes the assets of the two sub-graphs', async () => {
@@ -94,9 +98,7 @@ async function subGraphs() {
   });
   if (!published) throw new Error('nothing to look for in verifiable memory');
   for (const node of READERS) {
-    for (const asset of [notes, plans]) {
-      await check(`node ${node}: the verifiable memory of ${asset.subGraphName} shows its own asset only`, () => onlyItsOwn(node, 'verifiable-memory', asset));
-    }
+    await check(`node ${node}: the verifiable memory of each sub-graph shows its own asset only`, () => onlyTheirOwn(node, 'verifiable-memory'));
   }
 }
 
