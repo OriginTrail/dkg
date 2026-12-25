@@ -136,16 +136,18 @@ export async function findOwnContextGraphRegistration(
   } catch (error) {
     if (isContextGraphNameHashAmbiguous(error)) {
       // One that is retired doesn't count. If none is left, the name is free, and one that is left is meant.
-      const ids = (error as { contextGraphIds?: readonly string[] }).contextGraphIds ?? [];
+      let ids = (error as { contextGraphIds?: readonly string[] }).contextGraphIds ?? [];
       if (ids.length > 0 && ids.length <= MAX_REGISTRATIONS_OF_ONE_NAME) {
         const active = (await Promise.all(ids.map((id) => readContextGraphRegistration(chain, claim, BigInt(id)))))
           .filter(({ entry }) => entry.active);
         if (active.length === 0) return null;
         if (active.length === 1) return requireOwnRegistration(claim, active[0]!);
+        ids = active.map(({ entry }) => entry.contextGraphId);
       }
+      const numbers = `${ids.slice(0, 3).join(', ')}${ids.length > 3 ? ` and ${ids.length - 3} more` : ''}`;
       throw new ContextGraphNameTakenError(
         claim.contextGraphId,
-        'its name has more than one number on chain, and the name does not tell which one to use.',
+        `its name has more than one number on chain${numbers && ` (${numbers})`}, and the node does not choose one for you.`,
       );
     }
     throw registrationLookupError(claim.contextGraphId, error);
