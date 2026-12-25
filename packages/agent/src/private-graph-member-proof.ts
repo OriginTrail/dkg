@@ -142,7 +142,8 @@ function isSignedBy(agentAddress: string, scope: string, encoded: string, terms:
  * The peers or keys each member delegated, by lowercased member address. A
  * delegation counts only with its member's signature over this deployment, this
  * graph and that peer or key, and until it expires. Of each member the newest
- * {@link MAX_SIGNED_DELEGATIONS_PER_MEMBER} are read.
+ * {@link MAX_SIGNED_DELEGATIONS_PER_MEMBER} that it signed are read; others,
+ * which were stored before they were checked, do not take their place.
  */
 export function provenDelegatees(
   meta: ContextGraphMetaRecord,
@@ -172,8 +173,11 @@ export function provenDelegatees(
   }
   for (const [agent, delegations] of current) {
     delegations.sort((left, right) => right.terms.issuedAtMs - left.terms.issuedAtMs);
-    for (const { encoded, terms, value } of delegations.slice(0, MAX_SIGNED_DELEGATIONS_PER_MEMBER)) {
+    let read = 0;
+    for (const { encoded, terms, value } of delegations) {
+      if (read === MAX_SIGNED_DELEGATIONS_PER_MEMBER) break;
       if (!isSignedBy(agent, scope, encoded, terms)) continue;
+      read += 1;
       const values = proven.get(agent) ?? [];
       if (!values.includes(value)) values.push(value);
       proven.set(agent, values);
@@ -284,24 +288,28 @@ async function statesNewerList(host: PeerMetadataHost, contextGraphId: string, s
   return held === undefined || versions.some((version) => version > held);
 }
 
-/** The signed delegations of a page this node does not store: not signed by the wallet they are for, or too many at once. */
-async function unprovenDelegations(
-  host: PeerMetadataHost, contextGraphId: string, known: ContextGraphMetaRecord, rows: readonly Quad[],
-): Promise<Quad[]> {
-  const deploymentId = host.chain?.deploymentId;
-  if (!deploymentId) return []; // Such a node counts none.
+/**
+ * The signed delegations among the rows from a peer that this node does not store: the wallet they are for did not
+ * sign them, or, on a page that is not the curator's, they are too many new ones at once.
+ */
+export async function unprovenDelegations(
+  contextGraphId: string, deploymentId: string | undefined, rows: readonly Quad[],
+  { held = [], limit = Infinity }: { readonly held?: readonly ContextGraphDelegationMeta[]; readonly limit?: number } = {},
+): Promise<ReadonlySet<Quad>> {
+  const unproven = new Set<Quad>();
+  if (!deploymentId) return unproven; // Such a node counts none.
   const scope = joinDelegationScope(deploymentId, contextGraphId);
   const prefix = memberDelegationPrefix(contextGraphId);
-  const held = new Map(known.delegations.map(({ uri, signed }) => [uri, new Set(signed)]));
+  const heldBySubject = new Map(held.map(({ uri, signed }) => [uri, new Set(signed)]));
   const nextSlice = createMainThreadTimeSlice();
-  const unproven: Quad[] = [];
   let checks = 0;
   for (const row of rows) {
+    if (row.predicate !== SIGNED_DELEGATION_PREDICATE || !row.subject.startsWith(prefix)) continue;
     const encoded = stripLiteral(row.object);
-    if (held.get(row.subject)?.has(encoded)) continue;
+    if (heldBySubject.get(row.subject)?.has(encoded)) continue;
     checks += 1;
     const agent = row.subject.slice(prefix.length).toLowerCase();
-    if (checks > MAX_NEW_DELEGATIONS_PER_INSERT || !hasSignatureOf(agent, scope, decodeSignedDelegation(encoded))) unproven.push(row);
+    if (checks > limit || !isSignedBy(agent, scope, encoded, decodeSignedDelegation(encoded))) unproven.add(row);
     await nextSlice();
   }
   return unproven;
@@ -316,7 +324,8 @@ async function unprovenDelegations(
  * adds only this node's own agents and the curator, which admits nobody else.
  * The list's version comes from the curator with it; a newer one in another
  * page says that the list changed, so the curator is asked. A signed delegation
- * can come from any peer, but only with the signature of the wallet it is for.
+ * can come from any peer, but only with the signature of the wallet it is for,
+ * also from the curator.
  */
 export async function admitPeerMetadata(
   host: PeerMetadataHost,
@@ -367,6 +376,9 @@ export async function admitPeerMetadata(
       checks.set(contextGraphId, Date.now() + HELD_LIST_CHECK_RETRY_MS);
       askCurator.push(contextGraphId);
     }
+    const unproven = await unprovenDelegations(contextGraphId, host.chain?.deploymentId, rows,
+      fromCurator ? undefined : { held: known.delegations, limit: MAX_NEW_DELEGATIONS_PER_INSERT });
+    for (const quad of unproven) dropped.add(quad);
     if (fromCurator) {
       if (!holdsOthers) checks.set(contextGraphId, Infinity);
       continue;
@@ -375,8 +387,6 @@ export async function admitPeerMetadata(
     let droppedMemberRow = false;
     const listVersions = rows.filter((quad) => quad.predicate === RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1);
     if (!askCurator.includes(contextGraphId) && await statesNewerList(host, contextGraphId, listVersions)) askCurator.push(contextGraphId);
-    const delegations = rows.filter((quad) => quad.predicate === SIGNED_DELEGATION_PREDICATE);
-    for (const quad of await unprovenDelegations(host, contextGraphId, known, delegations)) dropped.add(quad);
     for (const quad of rows) {
       if (quad.predicate === SIGNED_DELEGATION_PREDICATE) continue;
       const value = stripLiteral(quad.object);

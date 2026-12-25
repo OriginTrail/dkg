@@ -366,12 +366,14 @@ describe('the signed delegations read for one member', () => {
     const oldestFirst = await Promise.all(Array.from(
       { length: MAX_SIGNED_DELEGATIONS_PER_MEMBER + 4 }, (_, index) => signed(member, MAX_SIGNED_DELEGATIONS_PER_MEMBER + 3 - index),
     ));
+    // Newer ones that the member did not sign, from before they were checked, take no one's place.
+    const notSigned = await Promise.all(Array.from({ length: 100 }, (_, index) => signed(other, -1 - index)));
     const prefix = `did:dkg:agent-delegation:${id}:`;
     const meta = {
       id, allowedAgents: [member.address, other.address], participantAgents: [], revokedAgents: [],
       delegations: [
         { uri: `${prefix}${member.address}`, signed: oldestFirst.slice(0, 10) },
-        { uri: `${prefix}${member.address.toLowerCase()}`, signed: oldestFirst.slice(10) },
+        { uri: `${prefix}${member.address.toLowerCase()}`, signed: [...notSigned, ...oldestFirst.slice(10)] },
         { uri: `${prefix}${other.address.toLowerCase()}`, signed: [await signed(other, 0)] },
       ],
     } as unknown as ContextGraphMetaRecord;
@@ -394,6 +396,10 @@ describe('a signed delegation in a page from another peer', () => {
     return {
       member, store, stated,
       page: (rows: Quad[]) => node.insertSyncedQuadsAndInvalidateListCache(rows, { fromPeerId: OTHER_PEER }),
+      pageOfCurator: (rows: Quad[]) => {
+        signedPeerWalletsOf(node).note(id, OTHER_PEER, node.defaultAgentAddress);
+        return node.insertSyncedQuadsAndInvalidateListCache(rows, { fromPeerId: OTHER_PEER });
+      },
       peers: async () => (await node.getContextGraphAllowedDelegateePeers(id)).get(member.address.toLowerCase()),
       stored: async () => {
         const result = await store.query(`SELECT ?o WHERE { GRAPH <${contextGraphMetaGraphUri(id)}> { ?s <${SIGNED_DELEGATION_PREDICATE}> ?o } }`);
@@ -422,6 +428,17 @@ describe('a signed delegation in a page from another peer', () => {
     expect(await stored()).toBe(MAX_NEW_DELEGATIONS_PER_INSERT);
 
     await page(rows);
+    expect(await stored()).toBe(MAX_NEW_DELEGATIONS_PER_INSERT + 1);
+  }, 60_000);
+
+  it('needs the signature on the curator\'s page as well, where their number is not limited', async () => {
+    const { member, stated, pageOfCurator, peers, stored } = await graphWithMember('delegations-of-the-curator');
+    const added = (await Promise.all(Array.from({ length: MAX_NEW_DELEGATIONS_PER_INSERT }, (_, index) => stated(member, `peer-${index}`, 1_000)))).flat();
+
+    await pageOfCurator([...await stated(ethers.Wallet.createRandom(), OTHER_PEER), ...added, ...await stated(member, REMOTE_PEER)]);
+
+    expect((await peers())?.[0]).toBe(REMOTE_PEER);
+    expect(await peers()).not.toContain(OTHER_PEER);
     expect(await stored()).toBe(MAX_NEW_DELEGATIONS_PER_INSERT + 1);
   }, 60_000);
 });
