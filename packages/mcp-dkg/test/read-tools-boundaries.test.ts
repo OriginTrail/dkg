@@ -406,3 +406,65 @@ describe('an entity read while shared memory is not ready', () => {
     expect(text(result)).not.toContain(note);
   });
 });
+
+describe('published and shared data in one query while shared memory is not ready', () => {
+  const notReady = { error: 'Context Graph read authority is unavailable', retryable: true,
+    code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE' };
+  const note = 'Shared memory is not ready yet, so only published data is shown. Try again in a moment.';
+  const row = { p: 'http://schema.org/name', o: '"Ana"', s: 'urn:item', a: 'urn:agent', t: 'urn:Task', n: '2' };
+  function refusing(refusal: Record<string, unknown>, rows: Record<string, unknown>[] = [row]) {
+    const h = harness();
+    h.fetcher.mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { includeSharedMemory?: boolean; graphSuffix?: string };
+      return body.includeSharedMemory === true || body.graphSuffix
+        ? Response.json(refusal, { status: 503, headers: { 'Retry-After': '0' } })
+        : Response.json(bindings(rows));
+    });
+    return h;
+  }
+  const tools: Array<[string, Record<string, unknown>, string, number]> = [
+    ['dkg_get_entity', { uri: 'urn:entity' }, 'Ana', 2],
+    ['dkg_list_activity', {}, 'urn:item', 1],
+    ['dkg_get_agent', { nameOrHandle: 'ana' }, 'Ana', 3],
+  ];
+
+  it.each(tools)('%s %o shows published data and says what is missing', async (name, input, shown, queries) => {
+    const h = refusing(notReady);
+    const result = await h.server.call(name, input);
+    expect(result.isError).toBeFalsy();
+    expect(text(result)).toContain(shown);
+    expect(text(result).split(note)).toHaveLength(2);
+    // Each query is sent with shared memory, and at once again without it.
+    expect(h.bodies().map((body) => body.includeSharedMemory).sort())
+      .toEqual([...Array(queries).fill(false), ...Array(queries).fill(true)]);
+  });
+
+  it.each([
+    ['dkg_get_entity', { uri: 'urn:entity' }, 'No triples found'],
+    ['dkg_list_activity', {}, '(no activity)'],
+    ['dkg_get_agent', { nameOrHandle: 'ana' }, 'Could not resolve an agent'],
+  ])('%s says so when published data has nothing', async (name, input, empty) => {
+    const result = text(await refusing(notReady, []).server.call(name, input));
+    expect(result).toContain(empty);
+    expect(result).toContain(note);
+  });
+
+  it.each(tools)('%s %o keeps any other error, after asking again', async (name, input, _shown, queries) => {
+    const h = refusing({ error: 'store busy', retryable: true });
+    const result = await h.server.call(name, input);
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('store busy');
+    // The entity tool sends two queries side by side; the others stop at their first one.
+    expect(h.bodies().filter((body) => body.includeSharedMemory === true).length).toBeGreaterThan(queries === 2 ? 2 : 1);
+    expect(h.bodies().filter((body) => body.includeSharedMemory === false)).toHaveLength(0);
+  });
+
+  it.each([
+    ['dkg_get_entity', { uri: 'urn:entity' }],
+    ['dkg_list_activity', {}],
+  ])('%s keeps the error when only shared memory was asked for', async (name, input) => {
+    const result = await refusing(notReady).server.call(name, { ...input, view: 'shared-working-memory' });
+    expect(result.isError).toBe(true);
+    expect(text(result)).not.toContain(note);
+  });
+});

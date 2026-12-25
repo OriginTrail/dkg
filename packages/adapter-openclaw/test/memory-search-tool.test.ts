@@ -6,6 +6,8 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { DkgNodePlugin } from '../src/DkgNodePlugin';
+import { DkgDaemonHttpError } from '../src/dkg-client';
+import { DkgMemorySearchManager } from '../src/DkgMemoryPlugin';
 import type { OpenClawPluginApi, OpenClawTool } from '../src/types';
 
 type RegisteredTool = OpenClawTool;
@@ -208,6 +210,65 @@ describe('memory_search tool', () => {
 
     await tool.execute('t-reassert', { query: 'anything' });
     expect(spy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('memory_search names the layers it could not read', () => {
+  const notReady = new DkgDaemonHttpError('not ready', 503, { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true });
+  const row = { uri: 'urn:doc:1', text: 'winter plans for the whole team, written down' };
+  const resolver = {
+    getSession: () => ({ projectContextGraphId: 'team', agentAddress: '0xabc' }),
+    getDefaultAgentAddress: () => '0xabc',
+    listAvailableContextGraphs: () => [],
+  };
+
+  function setup(failures: Record<string, Error>, rows: unknown[] = [row]) {
+    const plugin = new DkgNodePlugin({
+      daemonUrl: 'http://localhost:9200', memory: { enabled: true }, channel: { enabled: false },
+    } as any);
+    const tools: RegisteredTool[] = [];
+    plugin.register(mkApi(tools));
+    const client = (plugin as any).client;
+    client.query = vi.fn(async (_sparql: string, options: { contextGraphId: string; view: string }) => {
+      const failure = failures[`${options.contextGraphId}::${options.view}`];
+      if (failure) throw failure;
+      return { result: { bindings: rows } };
+    });
+    (plugin as any).nodeAgentAddress = '0xabc';
+    (plugin as any).memorySessionResolver = resolver;
+    const search = async () => (await tools.find((t) => t.name === 'memory_search')!
+      .execute('t', { query: 'winter plans' }) as any).details;
+    return { client, search };
+  }
+
+  it.each([['with hits', [row], 2], ['without hits', [], 0]])('%s', async (_case, rows, count) => {
+    const { search } = setup({
+      'agent-context::shared-working-memory': notReady, 'team::shared-working-memory': notReady,
+    }, rows);
+    expect(await search()).toMatchObject({
+      count,
+      not_searched: ['agent-context-swm', 'project-swm'],
+      note: 'The layers in not_searched could not be read, so hits may be missing. '
+        + 'They are not ready yet: ask again in a moment.',
+    });
+  });
+
+  it('gives no advice to ask again when a layer failed for another reason', async () => {
+    const { search } = setup({ 'agent-context::shared-working-memory': notReady, 'team::verifiable-memory': new Error('store failed') });
+    expect(await search()).toMatchObject({
+      not_searched: ['agent-context-swm', 'project-vm'],
+      note: 'The layers in not_searched could not be read, so hits may be missing.',
+    });
+  });
+
+  it('adds nothing when every layer answered, and the memory slot still gets a plain list', async () => {
+    const complete = await setup({}).search();
+    expect(Object.keys(complete)).toEqual(['query', 'count', 'scope', 'hits']);
+
+    const { client } = setup({ 'team::shared-working-memory': notReady });
+    const manager = new DkgMemorySearchManager({ client, resolver });
+    expect(await manager.search('winter plans')).toHaveLength(2);
+    expect(await manager.searchNarrow('winter plans', { caller: 'hook' })).toHaveLength(2);
   });
 });
 

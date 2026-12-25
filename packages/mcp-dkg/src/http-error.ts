@@ -1,4 +1,15 @@
-import type { DaemonRetryRequest } from '@origintrail-official/dkg-core/daemon-request-deadlines';
+import {
+  DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE,
+  type DaemonRetryRequest,
+} from '@origintrail-official/dkg-core/daemon-request-deadlines';
+
+/** The answer for shared memory that a node is still loading, shortly after a start. */
+export function isNotReadyAnswer(status: number, body: unknown): boolean {
+  return status === 503 && (body as { code?: unknown } | null | undefined)?.code === DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE;
+}
+
+export const isNotReady = (error: unknown): boolean =>
+  error instanceof DkgHttpError && isNotReadyAnswer(error.status, error.body);
 
 export class DkgHttpError extends Error {
   readonly status: number;
