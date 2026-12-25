@@ -62,7 +62,7 @@ export interface Rfc64FinalizedVmAgentPrecommitTransactionV1
   readonly kind: 'rfc64-finalized-vm-agent-precommit-transaction-v1';
   readonly materializationReceipts:
     readonly Readonly<FinalizedVmMaterializationReceiptV1>[];
-  /** Rows that the chain has gone past: a new owner's version, or a newer one of the author; see the applied-head lifecycle. */
+  /** Rows of assets which belong to somebody else now; see the applied-head lifecycle. */
   readonly supersededKaIds?: readonly KaIdV1[];
 }
 
@@ -208,7 +208,7 @@ export function createRfc64FinalizedVmAgentPrecommitV1(
       kind: 'rfc64-finalized-vm-agent-precommit-transaction-v1',
       materializationReceipts: result.receipts,
       supersededKaIds: Object.freeze(result.composed.existingMaterializationChecks
-        .filter(({ reason }) => reason === 'other-signer' || reason === 'older-row')
+        .filter(({ reason }) => reason === 'other-signer')
         .map(({ candidate }) => candidate.kaId as KaIdV1)),
       commit: () => materializer.commit(),
       rollback: (cause?: unknown) => materializer.rollback(cause),
