@@ -29,6 +29,7 @@ import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
 import { computeTripleHashV10 as computeTripleHash, computeFlatKCRootV10 as computeFlatKCRoot } from './merkle.js';
 import { hasValidGraphScopedContent } from './graph-publish-envelope.js';
 import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
+import { dropPublishedShare } from './newer-catalog-share.js';
 import {
   promoteUpdatedKaToPerCgId,
   resolveUalByBatchId,
@@ -154,6 +155,7 @@ export class UpdateHandler {
    * `kc-not-synced` for them, exactly as before this fix).
    */
   private readonly resolveOnChainCgId?: ResolveOnChainCgId;
+  private readonly writeLocks: Map<string, Promise<void>>;
 
   constructor(
     store: TripleStore,
@@ -162,6 +164,8 @@ export class UpdateHandler {
     options?: {
       knownBatchContextGraphs?: Map<string, string>;
       resolveOnChainCgId?: ResolveOnChainCgId;
+      /** The node's shared-memory write locks. */
+      writeLocks?: Map<string, Promise<void>>;
     },
   ) {
     this.store = store;
@@ -170,6 +174,7 @@ export class UpdateHandler {
     this.eventBus = eventBus;
     this.knownBatchContextGraphs = options?.knownBatchContextGraphs ?? new Map();
     this.resolveOnChainCgId = options?.resolveOnChainCgId;
+    this.writeLocks = options?.writeLocks ?? new Map();
   }
 
   async handle(data: Uint8Array, fromPeerId: string): Promise<void> {
@@ -607,12 +612,6 @@ export class UpdateHandler {
       graphUpdate.scope,
       graphUpdate.subGraphName,
     );
-    const swmGraph = knowledgeAssetLayerGraphUri(
-      request.contextGraphId,
-      MemoryLayer.SharedWorkingMemory,
-      graphUpdate.scope,
-      graphUpdate.subGraphName,
-    );
     const metaGraph = contextGraphMetaUri(request.contextGraphId);
     const validation = validateCanonicalGraphScopedKnowledgeAssetPayload(
       parsed,
@@ -732,7 +731,6 @@ export class UpdateHandler {
             { code: 'KA_MATERIALIZATION_ATOMIC_UPDATE_UNSUPPORTED' },
           );
         }
-        await this.store.dropGraph(swmGraph);
         return 'applied' as const;
       },
     );
@@ -743,6 +741,8 @@ export class UpdateHandler {
       );
       return;
     }
+    const newer = await dropPublishedShare(this.store, this.writeLocks, { contextGraphId: request.contextGraphId, ...graphUpdate });
+    if (newer !== undefined) this.log.info(ctx, `Kept the shared version ${newer} of ${graphUpdate.scope.ual}`);
 
     if (verifiedBlockNumber !== undefined) {
       this.appliedUpdates.set(`${request.contextGraphId}:${request.batchId}`, {

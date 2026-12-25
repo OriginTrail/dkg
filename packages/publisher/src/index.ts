@@ -627,7 +627,7 @@ export type { LiftRetentionAccess, LiftRetentionTransaction, VmPublishRetentionA
 export { assertionLifecycleWriteLockKey } from './store-write-locks.js';
 
 export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates, readAssertionLifecycleRecord } from './assertion-lifecycle-record.js';
-export { newerCatalogShareVersion } from './newer-catalog-share.js';
+export { dropPublishedShare, newerCatalogShareVersion } from './newer-catalog-share.js';
 export { SWM_SHARE_COMPLETE_PRED, keepSharedMemoryAuthorSeal, verifySharedMemoryAuthorSeal } from './shared-memory-author-seal.js';
 
 export { readShareCompletionEvidence, tryCreateShareCompletionEvidence, shareEvidenceMatchesRequest, type ShareCompletionEvidence } from './share-completion-evidence.js';
