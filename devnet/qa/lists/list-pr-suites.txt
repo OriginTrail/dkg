@@ -1,0 +1,7 @@
+devnet 6
+run pr1386 1500 pnpm exec vitest run --config devnet/pr1386-term-canon/vitest.config.ts --reporter=verbose
+run pr1369 900 pnpm exec vitest run --config devnet/pr1369-folded-private-ack/vitest.config.ts --reporter=verbose
+run pr1388 1500 pnpm exec vitest run --config devnet/pr1388-okf-integration/vitest.config.ts --reporter=verbose
+run pr1385 1500 pnpm exec vitest run --config devnet/pr1385-subgraph-rs/vitest.config.ts --reporter=verbose
+run verify-fixes 1500 node devnet/public-cg-sync-proof/verify-fixes.mjs
+run rpc-quiet-window 1200 pnpm exec vitest run --config devnet/rpc-quiet-window/vitest.config.ts --reporter=verbose
