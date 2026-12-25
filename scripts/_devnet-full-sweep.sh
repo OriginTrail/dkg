@@ -38,7 +38,7 @@ if [ "${SOAK:-0}" = "1" ]; then
   SCRIPTS+=("soak-rs")
 fi
 
-declare -a RESULTS
+RESULTS=()
 
 # The warnings a suite printed, one per line: "[WARN] ...", "[tag] WARN: ...",
 # "WARNING: ..." and "⚠ ...", without colours. Totals ("WARN: 3") and what node

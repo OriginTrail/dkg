@@ -35,7 +35,7 @@ SCENARIOS=(
   "lj:devnet-test-rfc38-late-joiner.sh:RFC-38 late-joiner (curator/member recovery, outage behavior, and no private core custody)"
 )
 
-declare -a RESULTS
+RESULTS=()
 
 START_TS=$(date +%s)
 log "Run started at $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
