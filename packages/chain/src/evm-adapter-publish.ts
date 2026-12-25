@@ -677,7 +677,8 @@ export class PublishMethods extends EVMChainAdapterBase {
             // Absence counts only when every storage reports it.
             if (kaMinted !== false) break;
           }
-          if (sealed && !await canonicalBlock(provider, block.number, block.hash)) return null;
+          // An answer about the token that says neither: another endpoint may know.
+          if (sealed && (kaMinted === null || !await canonicalBlock(provider, block.number, block.hash))) return null;
           return { blockNumber: block.number, blockHash: block.hash, accountNonce, kaMinted };
         },
         { signal: options.signal, snapshotIdentity: { chainId: this.chainId, sealed } },

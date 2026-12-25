@@ -209,17 +209,21 @@ describe('multi-RPC read failover (real loopback providers)', () => {
     expect(rpc.hits('eth_getLogs')).toBe(0);
   });
 
-  it.each([true, false])('asks the next endpoint when one does not hold the state of the proof block (first=%s)', async first => {
+  it.each([
+    [true, AUTHOR, 'No state available for block 0x10', 1], [false, AUTHOR, 'No state available for block 0x10', 1],
+    [true, KAS, 'an answer nobody expected', 3], [false, KAS, 'an answer nobody expected', 3],
+  ] as const)('asks the next endpoint when one does not hold the state of the proof block (first=%s, asked %s: %s)', async (first, unanswered, message, asked) => {
     const calls: string[] = [];
-    const without = trackServer(await startLoopbackRpc({ results: { eth_getBlockByNumber: block, eth_getTransactionCount: '0x9' },
-      errorFor: ({ method }) => method === 'eth_call' ? { code: -32000, message: 'No state available for block 0x10' } : undefined }));
+    const without = trackServer(await startLoopbackRpc({ ...replacedStorages([], []),
+      errorFor: ({ method, params }) => method === 'eth_call' && (params[0] as { to: string }).to === unanswered
+        ? { code: -32000, message } : undefined }));
     const healthy = trackServer(await startLoopbackRpc(replacedStorages([], calls)));
     const [one, two] = first ? [without, healthy] : [healthy, without];
     const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: one.url, rpcUrls: [two.url] })));
     await withRpcRequestContext({ expectedChainId: 31337n }, async () => {
       expect(await a.readFinalizedChainProofSnapshot({ address: AUTHOR, kaId: 1n, lifecycleAddress: AUTHOR })).toMatchObject({ kaMinted: false });
     });
-    expect(without.hits('eth_call')).toBe(first ? 1 : 0);
+    expect(without.hits('eth_call')).toBe(first ? asked : 0);
   });
 
   it('does not take a proof from a block that changed, nor from an endpoint of another network', async () => {
