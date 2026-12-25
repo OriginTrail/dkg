@@ -177,6 +177,31 @@ describe('an asset that no peer has', () => {
     expect(net.asked).toHaveLength(asked + 1);
   });
 
+  it('is looked at once an hour at most when sync stores the same share again and again, and at once after a quiet hour', async () => {
+    const net = await network();
+    const share = { quads: [{ graph: 'g', subject: 'urn:head', predicate: 'http://dkg.io/ontology/kaUal',
+      object: buildReconciledKnowledgeAssetUal('mock:31337', ASSETS, 1n) }] };
+    const looksIn = async (untilMs: number, beforeSweep?: () => void) => {
+      const before = net.looks();
+      await net.runUntil(untilMs, beforeSweep);
+      return net.looks() - before;
+    };
+    // Up to a round, so that the pause of six hours that follows it covers the rest.
+    await net.runUntil(20 * HOUR);
+    for (const asked = net.asked.length; net.asked.length === asked;) await net.runUntil(Date.now() - 1_800_000_000_000 + MINUTE);
+    const start = Date.now() - 1_800_000_000_000;
+    let sweep = 0, writes = 0;
+    expect(await looksIn(start + HOUR, () => {
+      if (sweep++ % 6 === 0) { writes += 1; net.h.internals.vmReconcileRotationPolicy.noteStored(share); }
+    })).toBe(1);
+    expect(writes).toBe(10);
+    // The last of those writes is looked at when the hour is over, and then it is quiet.
+    expect(await looksIn(start + 2.5 * HOUR)).toBe(1);
+    net.h.internals.vmReconcileRotationPolicy.noteStored(share);
+    expect(await looksIn(start + 2.5 * HOUR + MINUTE)).toBe(1);
+    expect(await looksIn(start + 4 * HOUR)).toBe(0);
+  }, 60_000);
+
   it('is left out of the passes the node starts itself, and not of one that an operator starts', async () => {
     const { h } = await network();
     h.agent.canReadContextGraph = async () => true;
@@ -292,6 +317,9 @@ describe('the memory of missing assets', () => {
     assets.noteStored({ everything: true });
     expect(resting()).toEqual([true, true]);
     assets.noteStored({ quads: [row(kaUal, 'ual-0')] }); expect(resting()).toEqual([false, true]);
+    // Some writers put the UAL in angle brackets.
+    fill(); assets.noteStored({ quads: [row(kaUal, '<UAL-1>')] }); expect(resting()).toEqual([true, false]);
+    fill(); assets.noteStored({ quads: [row(kaUal, 'ual-0')] });
     // The next round goes on from what is known, and the pause that follows is a full one.
     expect(assets.nextRound(target(0), ['a', 'new'])).toEqual(['new', 'a']);
     fill(); assets.noteStored({ quads: [row('p', 'o')], removals: [{ graph: 'g', subject: 'ual-1' }] });
