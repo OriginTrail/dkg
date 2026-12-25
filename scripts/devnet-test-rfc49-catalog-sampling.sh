@@ -21,6 +21,7 @@
 #   6. An update keeps the catalog commitment, a core proves the asset again in
 #      a period that began after the update, the member's Verifiable Memory
 #      follows the update, and still no core holds a private triple.
+#   7. What the curator shares after its updates still reaches the member.
 #
 # What it does not show: that the zero of (3) is due to the cores' default
 # `swmHostMode.stripCiphertext`. Under the default catalog authority no core
@@ -683,6 +684,16 @@ wait_member_vm "SECONDUPDATE" "offline during the update" 300 \
   || fail "member edge$EDGE_MEMBER's Verifiable Memory did NOT converge to the second update after restarting (#2858)"
 pass "member edge$EDGE_MEMBER's Verifiable Memory exactly replaced the first update's payload after restart"
 assert_private_only_member_side "after the second update"
+
+# ---------------------------------------------------------------------------
+# 10. What the curator shares after the updates still reaches the member. The
+#     curator's signed list names the version before an update, of which it has
+#     no copy any more; that entry must not hold up the list.
+# ---------------------------------------------------------------------------
+CONTEXT_GRAPH="$CG_ID" READERS="$EDGE_CURATOR $EDGE_MEMBER" \
+  node "$REPO_ROOT/scripts/lib/qa/share-arrives.mjs" "$EDGE_CURATOR" \
+  || fail "what the curator shares after the updates does not reach the member"
+pass "what the curator shares after the updates reaches the member"
 
 # ---------------------------------------------------------------------------
 echo ""

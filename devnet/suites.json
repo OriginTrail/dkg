@@ -56,7 +56,7 @@
     { "id": "devnet-full-sweep", "group": "sweep", "script": "scripts/_devnet-full-sweep.sh", "minutes": 15,
       "about": "Publishing, sharing, invitations, restarts and random sampling" },
     { "id": "rfc49-catalog", "group": "cutover", "script": "scripts/devnet-test-rfc49-catalog-sampling.sh", "skip": "SKIP_RFC49", "minutes": 2,
-      "about": "OT-RFC-49: private publish and update, the catalog root on chain, and random sampling that proves the catalog" },
+      "about": "OT-RFC-49: private publish and update, the catalog root on chain, random sampling that proves the catalog, and a later share that still reaches the member" },
     { "id": "rc11-promote-crash", "group": "rc11-recovery", "script": "scripts/devnet-test-rc11-promote-crash-recovery.sh", "args": ["start"], "minutes": 1,
       "about": "A node is killed in the middle of a share job and restarted: nobody takes the job over before its lease of 15 minutes has ended. rc11-promote-finish is the second half" },
     { "id": "rc11-shutdown-mid", "group": "rc11-recovery", "script": "scripts/devnet-test-rc11-shutdown-mid-publish.sh", "minutes": 2,

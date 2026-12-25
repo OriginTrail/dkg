@@ -5,9 +5,10 @@
 //   node scripts/lib/qa/share-arrives.mjs <node>...
 //
 // Each node named shares one new asset. Every node of the devnet that follows
-// the graph has to show exactly that asset in its shared memory within
-// ARRIVE_SEC (150). DEVNET_DIR, API_PORT_BASE and CONTEXT_GRAPH (devnet-test)
-// as in the probes.
+// the graph, or each of READERS ("5 6") where the suite knows who has to get
+// it, has to show exactly that asset in its shared memory within ARRIVE_SEC
+// (150). DEVNET_DIR, API_PORT_BASE and CONTEXT_GRAPH (devnet-test) as in the
+// probes.
 import { pathToFileURL } from 'node:url';
 import { bare, checkRun, devnetFromEnv, until } from '../devnet-check-run.mjs';
 import { shareOne } from '../devnet-publish-one.mjs';
@@ -49,9 +50,11 @@ export async function shareArrives({ devnet, writer, readers, contextGraphId, se
 }
 
 async function main(writers) {
-  if (writers.length === 0 || writers.some(node => !/^\d+$/.test(node))) throw new Error('usage: share-arrives.mjs <node>...');
+  const named = (process.env.READERS ?? '').split(' ').filter(Boolean);
+  if (writers.length === 0 || [...writers, ...named].some(node => !/^\d+$/.test(node))) throw new Error('usage: share-arrives.mjs <node>...');
   const seconds = Number(process.env.ARRIVE_SEC || 150), contextGraphId = process.env.CONTEXT_GRAPH || 'devnet-test';
-  const devnet = devnetFromEnv(), { check, finish } = checkRun(), readers = await followersOf(devnet, contextGraphId);
+  const devnet = devnetFromEnv(), { check, finish } = checkRun();
+  const readers = named.length > 0 ? named.map(Number) : await followersOf(devnet, contextGraphId);
   for (const writer of writers.map(Number)) {
     await check(`a share of node ${writer} reaches the nodes ${readers.join(', ')}`,
       () => shareArrives({ devnet, writer, readers, contextGraphId, seconds }));
