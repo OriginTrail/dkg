@@ -23,6 +23,7 @@ import { ACCESS_ROW_ROOT_PREDICATES, memberDelegationPrefix } from './curator-me
 import { joinDelegationScope } from './dkg-agent-helpers.js';
 import { strip, stripLiteral } from './dkg-agent-utils.js';
 import type { ContextGraphDelegationMeta, ContextGraphMetaRecord } from './internal/context-graph-meta-record.js';
+import { parsePrivateRosterGeneration, RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from './private-roster-version.js';
 
 /**
  * The whole signed delegation in one row of its subject, next to the plain rows.
@@ -226,6 +227,7 @@ export interface PeerMetadataHost extends CuratorPeerHost {
   readonly localAgents: ReadonlyMap<string, unknown>;
   getCgMeta(contextGraphId: string): Promise<ContextGraphMetaRecord>;
   getOwnCgMetaFacts(contextGraphId: string): Promise<ContextGraphMetaRecord>;
+  readRfc64PrivateRosterVersionV1(contextGraphId: string): Promise<string>;
   refreshMetaFromCurator(contextGraphId: string): Promise<boolean>;
 }
 
@@ -250,6 +252,16 @@ function curatorWalletOf(contextGraphId: string, own: ContextGraphMetaRecord): s
   return held.length === 1 ? held[0] : undefined;
 }
 
+/** Whether one of the list versions a page states is newer than the one held, or the held one can't be read. */
+async function statesNewerList(host: PeerMetadataHost, contextGraphId: string, stated: readonly Quad[]): Promise<boolean> {
+  const versions = stated.flatMap(({ object }) => {
+    try { return [parsePrivateRosterGeneration(object)]; } catch { return []; }
+  });
+  if (versions.length === 0) return false;
+  const held = await host.readRfc64PrivateRosterVersionV1(contextGraphId).then((version) => BigInt(version), () => undefined);
+  return held === undefined || versions.some((version) => version > held);
+}
+
 /**
  * The part of a peer's metadata page this node stores, and the graphs whose
  * member list it should ask the curator for.
@@ -257,6 +269,8 @@ function curatorWalletOf(contextGraphId: string, own: ContextGraphMetaRecord): s
  * A private graph's member list comes from its curator: with the curator's
  * refresh, or in a page from a peer proven to be the curator's. Any other page
  * adds only this node's own agents and the curator, which admits nobody else.
+ * The list's version comes from the curator with it; a newer one in another
+ * page says that the list changed, so the curator is asked.
  */
 export async function admitPeerMetadata(
   host: PeerMetadataHost,
@@ -268,7 +282,8 @@ export async function admitPeerMetadata(
     const contextGraphId = META_GRAPH.exec(quad.graph)?.[1];
     if (contextGraphId === undefined) continue;
     const isRootRow = quad.subject === contextGraphDataGraphUri(contextGraphId)
-      && (MEMBER_ROWS.has(quad.predicate) || OWNER_ROWS.has(quad.predicate));
+      && (MEMBER_ROWS.has(quad.predicate) || OWNER_ROWS.has(quad.predicate)
+        || quad.predicate === RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1);
     // Join requests are the curator's own records; no node serves them.
     if (!isRootRow && !quad.subject.startsWith(joinRequestPrefix(contextGraphId))) continue;
     const rows = governed.get(contextGraphId);
@@ -311,6 +326,8 @@ export async function admitPeerMetadata(
     }
     let gated = known.hasAgentGate || known.hasPeerGate;
     let droppedMemberRow = false;
+    const listVersions = rows.filter((quad) => quad.predicate === RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1);
+    if (!askCurator.includes(contextGraphId) && await statesNewerList(host, contextGraphId, listVersions)) askCurator.push(contextGraphId);
     for (const quad of rows) {
       const value = stripLiteral(quad.object);
       if (OWNER_ROWS.has(quad.predicate) && quad.subject === contextGraphDataGraphUri(contextGraphId)) {

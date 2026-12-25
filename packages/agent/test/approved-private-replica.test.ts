@@ -47,6 +47,7 @@ import { TEST_SNAPSHOT_CONFIG } from '../../../scripts/testing/snapshot-storage.
 import { retainedAuthorityReaderFixture } from '../../chain/test/helpers/retained-authority-reader.js';
 import { RpcEndpointsExhaustedError } from '@origintrail-official/dkg-chain';
 import { isApprovedPrivateReplicaDelegationActive } from '../src/approved-private-replica.js';
+import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from '../src/private-roster-version.js';
 import { localGossipSigner } from '../src/external-author-signing.js';
 import { resolveRfc64WalletNamespaceOwnerV1 } from '../src/rfc64/unregistered-authority-seed-store-v1.js';
 import { createSwmRecoveryMutationRuntimeV1 } from '../src/sync/requester/swm-recovery-apply.js';
@@ -2703,6 +2704,76 @@ describe('approved private bare-name replica authorization', () => {
     // Participant approval never installs a reusable catalog policy snapshot.
     expect(fixture.receiver.readAcceptedRfc64CatalogAccessPolicyV1(CONTEXT_GRAPH_ID))
       .toBeNull();
+  });
+});
+
+describe('a change of the member list on an approved private replica', () => {
+  const ADDED = '0x3333333333333333333333333333333333333333';
+
+  /** A member's node that holds the curator's list at version 1000; the curator's node does not answer. */
+  async function replicaWithList() {
+    const fixture = await approvedBareNameReplicaFixture({ additionalAllowedAgents: [OUTSIDER] });
+    const { receiver, graph, subject, memberAddress } = fixture;
+    const row = (predicate: string, object: string): Quad => ({ graph, subject, predicate, object });
+    const version = (value: number) => row(
+      RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1,
+      `"${value}"^^<http://www.w3.org/2001/XMLSchema#integer>`,
+    );
+    const members = (...added: string[]) => [OWNER, memberAddress, OUTSIDER, ...added]
+      .map((address) => row(D.DKG_ALLOWED_AGENT, JSON.stringify(address)));
+    await receiver.store.insert([version(1000)]);
+    const askCurator = vi.spyOn(receiver, 'refreshMetaFromCurator').mockResolvedValue(false);
+    const page = (quads: Quad[], fromPeerId: string): Promise<void> => (receiver as unknown as {
+      insertSyncedQuadsAndInvalidateListCache(quads: Quad[], options: { fromPeerId: string }): Promise<void>;
+    }).insertSyncedQuadsAndInvalidateListCache(quads, { fromPeerId });
+    const listInUse = async () => {
+      const authority = await receiver.reconcileRfc64CatalogAccessAuthorityV1(
+        CONTEXT_GRAPH_ID, undefined, { kind: 'finalized-absence' },
+      );
+      return {
+        version: authority?.roster?.version,
+        members: authority?.roster?.members.map(({ agentAddress }) => agentAddress),
+      };
+    };
+    expect(await listInUse()).toEqual({ version: '1000', members: [OUTSIDER, OWNER, memberAddress].sort() });
+    return { ...fixture, askCurator, listInUse, members, page, row, version };
+  }
+
+  it('keeps the list in use while only another member\'s node reports the change, and then takes the curator\'s', async () => {
+    const { askCurator, listInUse, memberAddress, members, page, version } = await replicaWithList();
+    const changed = [...members(ADDED), version(2000)];
+
+    await page(changed, THIRD_ALLOWED_PEER);
+    expect(await listInUse()).toEqual({ version: '1000', members: [OUTSIDER, OWNER, memberAddress].sort() });
+    expect(askCurator).toHaveBeenCalledWith(CONTEXT_GRAPH_ID);
+
+    await page(changed, CURATOR_PEER);
+    expect(await listInUse()).toEqual({ version: '2000', members: [ADDED, OUTSIDER, OWNER, memberAddress].sort() });
+  });
+
+  it('drops a removed member at once, whichever node reports the removal', async () => {
+    const { listInUse, memberAddress, page, receiver, row, version } = await replicaWithList();
+    const stopReceiving = vi.spyOn(
+      Reflect.get(receiver, 'rfc64PublicCatalogServiceV1') as { deactivateReceiverContextGraph(id: string): void },
+      'deactivateReceiverContextGraph',
+    );
+    const removal = [row(D.DKG_REVOKED_AGENT, JSON.stringify(OUTSIDER)), version(2000)];
+
+    await page(removal, THIRD_ALLOWED_PEER);
+    expect(await listInUse()).toEqual({ version: '1000', members: [OWNER, memberAddress].sort() });
+    // The catalog starts over with the new list, as it does for a new version.
+    expect(stopReceiving).toHaveBeenCalledExactlyOnceWith(CONTEXT_GRAPH_ID);
+
+    await page(removal, CURATOR_PEER);
+    expect(await listInUse()).toEqual({ version: '2000', members: [OWNER, memberAddress].sort() });
+  });
+
+  it('takes the curator\'s list at the version it holds', async () => {
+    const { listInUse, memberAddress, members, page, version } = await replicaWithList();
+
+    await page([...members(ADDED), version(1000)], CURATOR_PEER);
+
+    expect(await listInUse()).toEqual({ version: '1000', members: [ADDED, OUTSIDER, OWNER, memberAddress].sort() });
   });
 });
 
