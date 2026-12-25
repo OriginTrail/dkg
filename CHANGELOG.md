@@ -607,6 +607,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
   nodes that already followed the graph no longer got what you shared after the
   registration. If a share is only partly on your node, the log names it, and
   the node tries again at least every 10 minutes. (#4525)
+- After you subscribe a node to a registered context graph, it now fetches the
+  assets already published there as soon as its first catch-up is over. Before,
+  they came only when the node's periodic round reached the graph: up to a
+  minute later, or several on a node with many graphs. The same goes for the
+  marketplace's catalog after you turn buying or selling on. (#4537)
 
 ### Documentation
 

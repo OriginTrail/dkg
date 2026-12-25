@@ -545,8 +545,10 @@ describe('the Marketplace Context Graph at boot', () => {
     listLocalAgents: () => [],
     getDefaultAgentAddress: () => OTHER,
     resolveContextGraphSubscriptionBootstrapAuthority: vi.fn(async () => answers.shift() ?? { outcome: 'unavailable' }),
+    getSubscribedContextGraphs: vi.fn(() => new Map<string, { subscribed: boolean }>()),
     subscribeToContextGraph: vi.fn(),
     reconcileRfc64CatalogResponsibilityV1: vi.fn(async () => undefined),
+    requestVmReconcilePassAfterSubscribe: vi.fn(() => true),
   });
   afterEach(() => { vi.useRealTimers(); });
 
@@ -568,6 +570,32 @@ describe('the Marketplace Context Graph at boot', () => {
     expect(onAdmitted).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(3_600_000);
     expect(node.resolveContextGraphSubscriptionBootstrapAuthority).toHaveBeenCalledTimes(3);
+  });
+
+  it('asks once for the offers already published, after a new subscription, and not for one the node held before', async () => {
+    vi.useFakeTimers();
+    const admitted = { outcome: 'allowed', onChainId: 7n };
+    const held = new Map<string, { subscribed: boolean }>();
+    const node = nodeAnswering(admitted, admitted, admitted);
+    node.getSubscribedContextGraphs.mockReturnValue(held);
+    node.subscribeToContextGraph.mockImplementation(() => { held.set('graph', { subscribed: true }); });
+    // The first attempt ends after it subscribed; the next one completes it.
+    node.reconcileRfc64CatalogResponsibilityV1.mockRejectedValueOnce(new Error('the store is busy'));
+    subscribeWhenAdmitted(node as unknown as DKGAgent, 'graph');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(node.subscribeToContextGraph).toHaveBeenCalledTimes(1);
+    expect(node.requestVmReconcilePassAfterSubscribe).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(node.requestVmReconcilePassAfterSubscribe.mock.calls).toEqual([['graph']]);
+    expect(node.requestVmReconcilePassAfterSubscribe.mock.invocationCallOrder[0])
+      .toBeGreaterThan(node.reconcileRfc64CatalogResponsibilityV1.mock.invocationCallOrder[1]!);
+
+    // The node's next start: the subscription is restored before the marketplace runs.
+    const onAdmitted = vi.fn();
+    subscribeWhenAdmitted(node as unknown as DKGAgent, 'graph', { onAdmitted });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onAdmitted).toHaveBeenCalledTimes(1);
+    expect(node.requestVmReconcilePassAfterSubscribe).toHaveBeenCalledTimes(1);
   });
 
   it('subscribes to no graph that refuses the node, and asks no more once stopped', async () => {
