@@ -90,6 +90,7 @@ export default defineConfig({
           // Mock-chain live daemon running scripts/lib/manifest.mjs; no Hardhat.
           'test/import-manifest-live.test.ts',
           'test/config.test.ts',
+          'test/config-written-whole.test.ts',
           'test/semantic-runtime.test.ts',
           'test/semantic-runtime-inbox.test.ts',
           'test/semantic-runtime-bound-inbox.test.ts',
