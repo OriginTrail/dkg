@@ -219,6 +219,7 @@ export default defineConfig({
       "test/sync-envelope-cursor.test.ts",
       "test/w2-ual-parity.test.ts",
       "test/rfc64-receiver-admission-deferral.test.ts",
+      "test/rfc64-catalog-head-applied-log.test.ts",
       "test/rfc64-precommit-owner-attribution.test.ts",
       "test/exact-assets.test.ts",
       "test/exact-batch-stream-contract.test.ts",
