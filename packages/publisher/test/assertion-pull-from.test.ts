@@ -111,6 +111,7 @@ describe('rootless assertionPullFrom', () => {
       expect(new Set((await restarted.assertionQueryPrivate(CG, NAME, AGENT)).map(key)))
         .toEqual(new Set(finalized.privateQuads.map(key)));
     },
+    180_000, // a restart of the store may take 60 s, and its first answer another 30 s
   );
 
   it.each(['marker', 'archive-root', 'archive-version', 'remaining-field', 'operation-digest',
