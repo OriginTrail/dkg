@@ -1,0 +1,2 @@
+devnet 6
+run rfc38-all 3600 ./scripts/devnet-test-rfc38-all.sh

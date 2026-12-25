@@ -1,0 +1,2 @@
+# Deliberate breaks, area daemon, part 2 of 4.
+run mutants-daemon-2 14000 python3 devnet/qa/mutants.py run devnet/qa/daemon.patches 2 4

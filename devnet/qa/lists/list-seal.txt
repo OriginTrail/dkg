@@ -1,0 +1,3 @@
+# The seal suite again and again on a network that is busy with a soak: once, a share was not in the author's own shared memory right after its answer.
+devnet 6
+run seal 5400 bash devnet/qa/seal.sh 20
