@@ -1,4 +1,4 @@
-import type { SharedMemoryApplyOutcome, WorkspaceSenderKeyReceiver, WorkspaceSenderKeyDecryptor } from './workspace-sender-key-receive.js';
+import { refuseRepeatFromOtherPeer, type SharedMemoryApplyOutcome, type WorkspaceSenderKeyReceiver, type WorkspaceSenderKeyDecryptor } from './workspace-sender-key-receive.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import {
   deleteByPatternWithoutCount,
@@ -1134,7 +1134,7 @@ export class SharedMemoryHandler {
           this.log.warn(ctx, `SWM write rejected: ${reason}`);
           return { applied: false, reason, retryable: false };
         }
-        return await this.workspaceSenderKeyReceiver(decoded.senderKeyMessage, contextGraphId, ctx, async plaintext => {
+        return refuseRepeatFromOtherPeer(await this.workspaceSenderKeyReceiver(decoded.senderKeyMessage, contextGraphId, ctx, async plaintext => {
           let decodedRequest: WorkspacePublishRequestMsg;
           try { decodedRequest = decodeWorkspacePublishRequest(plaintext); }
           catch (error) {
@@ -1147,7 +1147,7 @@ export class SharedMemoryHandler {
           }
           applicationOutcome = await this.applyWorkspaceRequest(decodedRequest, applyContext);
           return applicationOutcome;
-        });
+        }), applyContext, reason => this.log.warn(ctx, `SWM write rejected: ${reason}`));
       }
       if (decoded.encryptedPayload) {
         // Same must-vs-may split as the Sender-Key branch above: acceptance is
