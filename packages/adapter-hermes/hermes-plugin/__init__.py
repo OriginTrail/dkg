@@ -1727,9 +1727,8 @@ class DKGMemoryProvider(MemoryProvider):
                 context_graphs.append(cg)
 
         hits: List[Dict[str, Any]] = []
-        successful_queries = 0
+        successful_queries, refusal, all_not_ready = 0, "", True
         not_searched: List[str] = []
-        all_not_ready = True
         for cg in context_graphs:
             for view, weight in (
                 ("working-memory", 1.0),
@@ -1751,6 +1750,7 @@ class DKGMemoryProvider(MemoryProvider):
                 if _client_result_failed(result):
                     not_searched.append(_memory_search_layer(cg, view))
                     all_not_ready = all_not_ready and result.get("code") == "CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE"
+                    refusal = refusal or (f" {not_searched[-1]}: {result['error']}" if cg == project_context_graph and result.get("error") else "")
                     continue
                 successful_queries += 1
                 for binding in _extract_query_bindings(result):
@@ -1774,7 +1774,7 @@ class DKGMemoryProvider(MemoryProvider):
 
         if not hits and successful_queries == 0:
             if sub_graph_name is not None:
-                return tool_error("All memory query layers failed; project subgraph recall is unavailable.")
+                return tool_error("All memory query layers failed; project subgraph recall is unavailable." + refusal)
             fallback = _cache_memory_search(query, self._cache, limit)
             fallback["scope"] = project_context_graph if project_context_graph != "agent-context" else None
             status = self._client.status()
