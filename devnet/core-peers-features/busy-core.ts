@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * What the scenes with a Core that is stopped for a moment need: a public graph
+ * What the test with a Core that is stopped for a moment needs: a public graph
  * of an Edge, drafts and their shares, what the author's log says about who a
  * share went to, when a Core applied it, and the stop itself.
  *
@@ -79,7 +79,7 @@ export async function connectToCores(node: DevnetNode, cores: readonly DevnetNod
 }
 
 /** A public graph on the chain, with one sub-graph, into which anybody may publish. */
-export async function createPublicGraph(owner: Author, label: string): Promise<string> {
+async function createPublicGraph(owner: Author, label: string): Promise<string> {
   const created = await post(owner, '/api/context-graph/create', {
     id: `${owner.address}/busy-core-${label}-${RUN}`, name: `busy core ${label}`, accessPolicy: 0, publishPolicy: 1, register: true,
   }, `creates the graph ${label}`);
@@ -135,11 +135,9 @@ export async function share(author: Author, asset: Asset): Promise<Share> {
   return { asset, op: answer.shareOperationId, at, marks };
 }
 
-/** Publishes a shared asset; resolves with the peers whose confirmations the publish used. */
-export async function publish(author: Author, asset: Asset): Promise<string[]> {
+async function publish(author: Author, asset: Asset): Promise<void> {
   const answer = await post(author, assetRoute(asset, 'vm/publish'), placeOf(asset), `publishes ${asset.name}`);
   if (answer.status !== 'confirmed') throw new Error(`node${author.num} publishes ${asset.name}: ${JSON.stringify(answer)}`);
-  return answer.storageAckPeerIds ?? [];
 }
 
 /** The asset's values in the node's shared memory. */
@@ -150,17 +148,40 @@ export async function sharedValues(node: DevnetNode, asset: Asset): Promise<stri
   return rows.map((row) => literalText(row.o)).sort();
 }
 
-/** Waits until each of these Cores hosts the graph: a Core does once it has signed the confirmation of a publish. */
-export async function untilHosted(cores: readonly DevnetNode[], graph: string): Promise<void> {
-  let missing: number[] = [];
-  await waitFor(`the Cores host ${graph}`, 90_000, 1_000, async () => {
-    const hosting = await Promise.all(cores.map(async (core) => {
-      const { status, json } = await getJson(core, '/api/replication/cursors');
-      return status === 200 && (json.cursors as any[]).some((row) => row.context_graph_id === graph && row.core_hosted === 1);
+/**
+ * Waits until each of these Cores hosts the graph: a Core does once it has signed the confirmation of a publish.
+ * Resolves with the Cores that subscribe to it as well.
+ */
+async function untilHosted(cores: readonly DevnetNode[], graph: string): Promise<number[]> {
+  let rows: { num: number; row: any }[] = [];
+  return waitFor(`the Cores host ${graph}`, 90_000, 1_000, async () => {
+    rows = await Promise.all(cores.map(async ({ num }, index) => {
+      const { status, json } = await getJson(cores[index]!, '/api/replication/cursors');
+      return { num, row: status === 200 ? (json.cursors as any[]).find((row) => row.context_graph_id === graph) : undefined };
     }));
-    missing = cores.filter((_, index) => !hosting[index]).map((core) => core.num);
-    return missing.length === 0 ? true : null;
-  }).catch((err: Error) => { throw notRun(`${err.message}; not yet: node ${missing.join(', ')}`); });
+    return rows.every(({ row }) => row?.core_hosted === 1) ? rows.filter(({ row }) => row.subscribed !== 0).map(({ num }) => num) : null;
+  }).catch((err: Error) => {
+    throw notRun(`${err.message}; not yet: node ${rows.filter(({ row }) => row?.core_hosted !== 1).map(({ num }) => num).join(', ')}`);
+  });
+}
+
+/**
+ * A public graph with one published asset, which every Core hosts and none subscribes to. A Core subscribes to a
+ * graph that it finds in its store before it hosts it, and it looks after each sync with a peer that connected. One
+ * that hosts the graph already leaves it at that. So when a Core was faster than the publish, a new graph is made.
+ */
+export async function createHostedGraph(owner: Author, cores: readonly DevnetNode[], label: string): Promise<{ graph: string; root: Asset; beforePublish: Map<number, number> }> {
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    const graph = await createPublicGraph(owner, `${label}-${attempt}`);
+    const root = await draft(owner, { contextGraphId: graph }, `${label}-root-${attempt}`);
+    await share(owner, root);
+    const beforePublish = markLogs();
+    await publish(owner, root);
+    const subscribed = await untilHosted(cores, graph);
+    if (subscribed.length === 0) return { graph, root, beforePublish };
+    say(`node ${subscribed.join(', ')} subscribes to ${graph}; another graph is made`);
+  }
+  throw notRun('each of five new graphs had a Core that subscribed to it before it hosted it');
 }
 
 /**
@@ -181,11 +202,11 @@ export async function untilCatalogAsked(owner: DevnetNode, cores: readonly Devne
 // ───────────────────────────── logs ─────────────────────────────
 
 const logOf = (num: number): string => join(DEVNET_DIR, `node${num}`, 'daemon.log');
-export const markLogs = (): Map<number, number> =>
+const markLogs = (): Map<number, number> =>
   new Map(ALL_NODES.map((num) => [num, existsSync(logOf(num)) ? statSync(logOf(num)).size : 0]));
 
 /** The node's whole log lines since the mark. A log shorter than its mark was rotated: then all of it is newer. */
-export function linesSince(num: number, marks: Map<number, number>): string[] {
+function linesSince(num: number, marks: Map<number, number>): string[] {
   if (!existsSync(logOf(num))) return [];
   const file = openSync(logOf(num), 'r');
   try {
@@ -209,7 +230,7 @@ function timeOf(line: string): number {
 }
 
 /** When `core` applied the share that `author` sent to it, in ms of the epoch. */
-export function appliedAt(core: number, author: Author, sent: Share): number | null {
+function appliedAt(core: number, author: Author, sent: Share): number | null {
   const line = linesSince(core, sent.marks).find((text) => text.includes(' event=swm_update_applied ')
     && text.includes(` peer=${author.peerId} `) && text.includes(` shareOperationId=${sent.op} `));
   return line === undefined ? null : timeOf(line);
@@ -227,14 +248,10 @@ export async function arrivals(cores: readonly number[], author: Author, sent: S
 export const describeArrivals = (seen: Map<number, number>): string =>
   [...seen].map(([core, ms]) => `node${core} after ${(ms / 1_000).toFixed(1)} s`).join(', ') || 'no Core';
 
-/** How often `core` refused a share of the author's into the graph. */
-export const refusals = (core: number, author: Author, sent: Share): number => linesSince(core, sent.marks)
-  .filter((text) => text.includes(`dropping share from ${author.peerId} (permanent rejection)`) && text.includes(`"${sent.asset.contextGraphId}"`)).length;
-
 /** Who the share went to and what they answered: the author's own line, written once every send has ended. */
-export interface FanOut { line: string; enumerated: number; attempted: number; delivered: number; rejected: number; unanswered: number; cores: number; followers: number }
+export interface FanOut { line: string; attempted: number; rejected: number; unanswered: number; cores: number }
 
-/** Only one share into a graph is on its way at a time in these scenes, so the first line after it is its own. */
+/** Only one share into a graph is on its way at a time in this test, so the first line after it is its own. */
 export async function fanOutOf(author: Author, sent: Share, limitMs = 25_000): Promise<FanOut> {
   const line = await waitFor(`node${author.num} says who got ${sent.asset.name}`, limitMs, 100, async () =>
     linesSince(author.num, sent.marks).find((text) => text.includes(`SWM substrate fan-out cgId=${sent.asset.contextGraphId} `)) ?? null,
@@ -242,21 +259,17 @@ export async function fanOutOf(author: Author, sent: Share, limitMs = 25_000): P
   const counts = new Map([...line.slice(line.indexOf(' source=')).matchAll(/ (\w+)=(\d+)/g)].map(([, key, count]) => [key, Number(count)]));
   const count = (key: string): number => counts.get(key) ?? 0;
   return {
-    line, enumerated: count('enumerated'), attempted: count('attempted'), delivered: count('delivered'), rejected: count('rejected'),
-    unanswered: count('queued') + count('inFlight') + count('failed'), cores: count('cores'), followers: count('followers'),
+    line, attempted: count('attempted'), rejected: count('rejected'),
+    unanswered: count('queued') + count('inFlight') + count('failed'), cores: count('cores'),
   };
 }
 
-/**
- * The author's repeats that are still open: messages in its queue, and shares it watches for an acknowledgement. A
- * watched share ends acknowledged, or given up: when everybody refused it, or after five minutes.
- */
-export async function openRepeats(author: Author): Promise<{ queued: number; watched: number; acknowledged: number; givenUp: number }> {
+/** The author's shares that it still watches for an acknowledgement, and how many were acknowledged so far. */
+export async function openRepeats(author: Author): Promise<{ watched: number; acknowledged: number }> {
   const { status, json } = await getJson(author, '/api/slo');
-  const { outbox, swm } = json ?? {};
-  if (status !== 200 || outbox === undefined || swm?.shareAckQuorum === undefined) throw notRun(`node${author.num} does not say what it still sends: ${says({ status, json })}`);
-  const { pending, completed, deadlineExpired } = swm.shareAckQuorum;
-  return { queued: outbox.queuedEntries, watched: pending, acknowledged: completed, givenUp: deadlineExpired };
+  const quorum = json?.swm?.shareAckQuorum;
+  if (status !== 200 || quorum === undefined) throw notRun(`node${author.num} does not say what it still sends: ${says({ status, json })}`);
+  return { watched: quorum.pending, acknowledged: quorum.completed };
 }
 
 // ───────────────────────────── the stop ─────────────────────────────
