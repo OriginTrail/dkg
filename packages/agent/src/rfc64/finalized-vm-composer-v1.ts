@@ -82,13 +82,16 @@ export interface FinalizedVmMaterializationPlanRowV1 {
 /**
  * Why this lane can't supply a finalized version:
  * - `newer-row`: its row for the asset is a newer, not yet finalized version;
+ * - `older-row`: its row for the asset is an older version of the same author.
+ *   An update can reach the chain without a row of its own, and then the lane
+ *   goes on naming the version before it;
  * - `no-row`: it has no row for the asset. The chain does not say in which
  *   sub-graph an asset is, so the asset may belong to another lane of the author;
  * - `other-signer`: the version was signed by somebody else, to whom the asset
  *   was transferred. The lane's author can't write a row for it any more, unless
  *   they got the asset back: see `newerRow`.
  */
-export type FinalizedVmExistingMaterializationReasonV1 = 'newer-row' | 'no-row' | 'other-signer';
+export type FinalizedVmExistingMaterializationReasonV1 = 'newer-row' | 'older-row' | 'no-row' | 'other-signer';
 
 export interface FinalizedVmExistingMaterializationCheckV1 {
   /**
@@ -304,6 +307,12 @@ export function composeFinalizedVmSetV1(
       existingMaterializationChecks.push(Object.freeze({ candidate, reason: 'newer-row' }));
       continue;
     }
+    if (match === 'older-row') {
+      // Members get the update from the chain, not from this lane. Until this
+      // node holds it, the head waits; the other rows then come with it.
+      existingMaterializationChecks.push(Object.freeze({ candidate, reason: 'older-row' }));
+      continue;
+    }
     placementsByKaId.delete(candidate.kaId);
 
     const row = Object.freeze({
@@ -350,7 +359,7 @@ function classifyCandidatePlacement(
   assertedAtKav10Address: EvmAddressV1,
   authorship: ReturnType<typeof readVerifiedAuthorCatalogRowAuthorshipV1>,
   sealBinding: ReturnType<typeof readVerifiedCatalogSealBindingV1>,
-): 'exact-finalized-placement' | 'newer-swm-only' | 'other-signer' | 'other-signer-newer-row' {
+): 'exact-finalized-placement' | 'newer-swm-only' | 'older-row' | 'other-signer' | 'other-signer-newer-row' {
   const seal = sealBinding.seal;
   if (
     candidate.chainId !== seal.assertedAtChainId
@@ -375,10 +384,8 @@ function classifyCandidatePlacement(
     return placementVersion > candidateVersion ? 'other-signer-newer-row' : 'other-signer';
   }
   if (placementVersion > candidateVersion) return 'newer-swm-only';
-  if (
-    placementVersion !== candidateVersion
-    || candidate.assertionRoot !== seal.assertionMerkleRoot
-  ) {
+  if (placementVersion < candidateVersion) return 'older-row';
+  if (candidate.assertionRoot !== seal.assertionMerkleRoot) {
     fail(
       'finalized-vm-composition-mismatch',
       `catalog placement for KA ${candidate.kaId} differs from finalized chain truth`,

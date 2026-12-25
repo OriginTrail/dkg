@@ -253,11 +253,22 @@ describe('RFC-64 finalized VM placement composition', () => {
       reason: 'newer-row',
     }]);
 
-    const stalePlacement = await createPlacement(KA_2, ROOT_2, true, '1');
+    const otherRoot = await createPlacement(KA_2, ROOT_3, true, '2');
     expectCode(
-      () => composeFinalizedVmSetV1(requestFor([stalePlacement])),
+      () => composeFinalizedVmSetV1(requestFor([otherRoot])),
       'finalized-vm-composition-mismatch',
     );
+  });
+
+  it('asks for a held copy of a version that is newer than the row of its own author', async () => {
+    const olderRow = await createPlacement(KA_2, ROOT_2, true, '1');
+
+    const composed = composeFinalizedVmSetV1(requestFor([olderRow]));
+
+    expect(composed.materializations).toEqual([]);
+    expect(composed.existingMaterializationChecks).toEqual([{
+      candidate: requestFor([olderRow]).inventory.rows[1], reason: 'older-row',
+    }]);
   });
 
   it('asks for a held copy of a version signed by a later owner, whatever version its row has', async () => {

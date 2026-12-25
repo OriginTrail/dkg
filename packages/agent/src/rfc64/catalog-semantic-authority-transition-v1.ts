@@ -169,8 +169,9 @@ export async function restoreRfc64SemanticTransitionV1(
 /**
  * Take back the activation of rows whose finalized version somebody else
  * signed: the asset was transferred, and the lane's author does not speak for
- * it any more. Whoever reads shared memory must not get the row's content
- * beside, or in place of, what the new owner shared or published. The location
+ * it any more. The same goes for a row that is older than its author's own
+ * finalized version. Whoever reads shared memory must not get the row's content
+ * beside, or in place of, what was shared or published after it. The location
  * gets back what it held before this transition, unless that was already a
  * version from this lane (the applied rows and those of the new head); then
  * nothing stays there. Each row is released under the asset's write lock, and

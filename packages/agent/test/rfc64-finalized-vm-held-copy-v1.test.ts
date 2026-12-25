@@ -423,6 +423,43 @@ describe('an asset that was transferred and updated by its new owner', () => {
   });
 });
 
+describe('an asset whose author updated it without a row for the new version', () => {
+  const member = async () => {
+    const node = await memberNode(
+      [{ number: 1n, value: 'updated', version: '2' }, { number: 2n, value: 'next asset', version: '1' }],
+      [await row(1n, 'as published', '1'), await row(2n, 'next asset', '1')],
+    );
+    await node.store.insert(content('next asset').map(quad => ({
+      ...quad, graph: contextGraphLayerUri(GRAPH, MemoryLayer.SharedWorkingMemory, AUTHOR, 2),
+    })));
+    return node;
+  };
+
+  it('lets the head advance with the author\'s next asset once the update is held', async () => {
+    const node = await member();
+    await expectIncomplete(node.apply());
+    expect(await node.verified(2n)).toBe(0);
+
+    await node.hold(1n, 'updated', '2');
+
+    const transaction = await node.apply();
+    expect(transaction.materializationReceipts.map(({ ual }) => ual)).toEqual([rfc64VmUal(2n)]);
+    expect(await node.verified(2n)).toBe(1);
+    // The receiver has written the older version to shared memory by then, and takes it out again.
+    expect(transaction.supersededKaIds).toEqual([rfc64VmPackKaId(1n)]);
+  });
+
+  it.each([
+    ['the version of the row', 'as published', '1'],
+    ['another root', 'something else', '2'],
+  ])('keeps the lane incomplete while the node holds %s', async (_what, value, version) => {
+    const node = await member();
+    await node.hold(1n, value, version);
+    await expectIncomplete(node.apply());
+    expect(await node.verified(2n)).toBe(0);
+  });
+});
+
 describe('a row newer than the version that another owner signed', () => {
   const transferred = (owner?: EvmAddressV1) => [{ number: 1n, value: 'new owner', version: '2', author: NEW_OWNER, owner }];
   const member = async (owner: EvmAddressV1 | undefined, rowVersion: string) => {

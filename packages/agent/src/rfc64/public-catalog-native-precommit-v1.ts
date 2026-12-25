@@ -96,8 +96,9 @@ export interface Rfc64PublicCatalogNativeAppliedHeadLifecycleV1<
     | Promise<void | TPostHeadExtension>) | null;
   /**
    * Rows whose finalized version was signed by somebody else, to whom the
-   * asset was transferred. The receiver takes their activation back before the
-   * head commits, so shared memory does not show the former owner's version.
+   * asset was transferred, or is a newer one of the same author. The receiver
+   * takes their activation back before the head commits, so shared memory does
+   * not show a version that the chain has gone past.
    */
   readonly supersededKaIds?: readonly KaIdV1[];
 }
