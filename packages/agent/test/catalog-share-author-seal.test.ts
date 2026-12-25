@@ -160,6 +160,19 @@ describe('the seal of a catalog share, when the curator publishes the asset', ()
     expect((await publish()).seal.authorAddress).toBe(MEMBER.address);
   });
 
+  it('goes through the seals of the graph only when no author is named', async () => {
+    await receive();
+    const query = vi.spyOn(store, 'query');
+    const scans = () => query.mock.calls.filter(([, options]) => options?.source === 'agent.assertionAuthor.catalogScan').length;
+    expect(await agent.resolveAssertionAuthor(CG, NAME, { callerAgentAddress: CURATOR.address })).toBe(MEMBER.address);
+    expect(scans()).toBe(1);
+    const lowerCase = MEMBER.address.toLowerCase();
+    expect(await agent.resolveAssertionAuthor(CG, NAME, { callerAgentAddress: CURATOR.address, selectedAuthorAgentAddress: lowerCase }))
+      .toBe(MEMBER.address);
+    expect(await agent.resolveAssertionAuthor(CG, NAME, { callerAgentAddress: lowerCase })).toBe(MEMBER.address);
+    expect(scans()).toBe(1);
+  });
+
   it('prefers the caller\'s own asset, and never takes an author of this node from the catalog', async () => {
     await receive();
     await receive({ author: CURATOR, title: 'Own', place: 'meta' });

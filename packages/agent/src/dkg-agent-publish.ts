@@ -4106,7 +4106,7 @@ export class PublishMethods extends DKGAgentBase {
       ...(opts.selectedAuthorAgentAddress !== undefined
         ? { selectedAuthorAgentAddress: opts.selectedAuthorAgentAddress }
         : {}),
-      otherAuthors: () => catalogShareAuthors(this.catalogShareSealHost(), { contextGraphId, name, subGraphName: opts.subGraphName }),
+      otherAuthors: (only) => catalogShareAuthors(this.catalogShareSealHost(), { contextGraphId, name, subGraphName: opts.subGraphName }, only),
     });
   }
 
