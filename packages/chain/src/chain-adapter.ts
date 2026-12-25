@@ -586,12 +586,12 @@ export interface ContextGraphOnChain {
 
 /** Deterministic finalized authority generation used by RFC-64 policy composition. */
 /**
- * Live (latest-block) authority for one context graph, from ONE
- * `ContextGraphStorage.getContextGraph(uint256)` read: liveness, access policy
- * and participant roster at a single block. Three separate reads at `latest`
- * can straddle a deactivation or a membership change; one storage read cannot.
+ * Live (latest-block) authority for one context graph, from ONE storage read:
+ * separate reads can straddle a deactivation or a membership change. `owner`
+ * (lowercase) is absent from a reader that does not carry it.
  */
 export interface ContextGraphLiveAuthority {
+  readonly owner?: string;
   readonly active: boolean;
   readonly accessPolicy: number;
   readonly participantAgents: readonly string[];
@@ -1410,13 +1410,12 @@ export interface KnowledgeAssetVersionSnapshot {
 /** Options honored only by the shared live-authority read. */
 export interface ContextGraphLiveAuthorityReadOptions extends ChainReadOptions {
   /**
-   * Explicit transport priority for this read. Only
-   * `getContextGraphLiveAuthority` consults it today, to partition its shared
-   * flights so a foreground gate read never waits behind a throttled
-   * background one. Omitted means the caller's ambient class, which is what an
-   * unshared read would have used anyway.
+   * Transport priority of this read. It partitions the shared flights, so a foreground gate read
+   * never waits behind a throttled background one. Omitted: the caller's ambient class.
    */
   requestClass?: RpcRequestClass;
+  /** Time per endpoint: the one second of a security gate when omitted, or that of any other point read. */
+  policy?: 'pointRead';
   /**
    * How fresh this caller's answer has to be. Defaults to `'live'`.
    *
@@ -2675,9 +2674,9 @@ export interface ChainAdapter extends MarketplaceCapability {
    * that selected a CG after its creation event fell outside the live poller's
    * lookback still needs an authoritative hash -> numeric-id binding before it
    * can evaluate policy or authorize SWM. Implementations MUST fail closed on
-   * ambiguous matches. Implementations may impose a fixed fast-enumeration
-   * budget and MUST switch before per-slot reads when the current high-water id
-   * exceeds it.
+   * ambiguous matches, with a `ContextGraphNameHashAmbiguousError`.
+   * Implementations may impose a fixed fast-enumeration budget and MUST switch
+   * before per-slot reads when the current high-water id exceeds it.
    */
   resolveContextGraphIdByNameHash?(
     nameHash: string,
