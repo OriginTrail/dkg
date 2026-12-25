@@ -219,8 +219,9 @@ afterAll(async () => {
   if (planSaved) await api(buyer, 'PUT', `${M}/plan`, { renew: false, source: { kind: 'wallet' }, services: [budgetOf(SERVICE_A)] }).catch(() => undefined);
   if (accessKey) await api(buyer, 'POST', `${M}/keys/${accessKey.keyId}/revoke`).catch(() => undefined);
   if (accountKey) await api(accountBuyer, 'POST', `${M}/keys/${accountKey.keyId}/revoke`).catch(() => undefined);
-  await putConfigsBack(savedConfigs);
   await stub?.close();
+  // Last: it fails when a node could not be put back.
+  await putConfigsBack(savedConfigs);
 }, 900_000);
 
 describe.sequential('the marketplace on devnet nodes', () => {

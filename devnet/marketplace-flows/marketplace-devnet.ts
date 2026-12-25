@@ -124,17 +124,22 @@ export async function restartNode(num: number, timeoutMs = 180_000): Promise<voi
   });
 }
 
-/** Put back the config files `saved` holds, and restart the nodes whose file changed. */
+/**
+ * Put back the config files `saved` holds, and restart the nodes whose file changed. Every node gets its turn; then it
+ * fails if one could not be put back or did not come up again, so that no suite ends green with a node down.
+ */
 export async function putConfigsBack(saved: ReadonlyMap<number, string>): Promise<void> {
+  const failed: string[] = [];
   for (const [num, text] of saved) {
     try {
       if (configText(num) === text) continue;
       restoreConfig(num, text);
       await restartNode(num);
     } catch (err) {
-      console.warn(`cleanup: could not put node${num} back: ${(err as Error).message}`);
+      failed.push(`node${num}: ${(err as Error).message}`);
     }
   }
+  if (failed.length > 0) throw new Error(`cleanup: could not put back ${failed.join('; ')}`);
 }
 
 /** The marketplace status once buying and selling are as `want` says. */

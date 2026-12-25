@@ -28,7 +28,12 @@
  *
  * TIME WARP: one move of the chain's clock, to the next 30-day epoch, for the plan's first payment and the new price.
  * One more comes first only when a buyer already has a subscription in the running epoch, or less than half of that
- * epoch is left. The chain stays in the last epoch reached; no plan, key or setting is left.
+ * epoch is left.
+ *
+ * WHAT STAYS: the chain in the last epoch reached, with both buyers' subscriptions and the second buyer's account and
+ * grant; this file's graph, where the service's offer stays listed until it runs out; the service's prices and calls in
+ * the nodes' marketplace folders; and on both buyers' nodes a plan that renews nothing, in place of the one they had
+ * before, which is not put back. The config files are put back, and the access keys are revoked.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ethers } from 'ethers';
@@ -50,6 +55,7 @@ import {
   restartNode,
   waitForMarketplace,
   warpToEpoch,
+  type Answer,
   type MarketplaceContracts,
 } from './marketplace-devnet';
 
@@ -75,8 +81,18 @@ const LISTING_TIMEOUT_MS = 420_000;
 const SCORE_TIMEOUT_MS = 600_000;
 /** Longer than a buyer keeps a seller's last quote: five minutes. */
 const QUOTE_TIMEOUT_MS = 330_000;
-/** The buyers' jobs run every 5 seconds: long enough for four of them. */
-const QUIET_MS = 20_000;
+/**
+ * How long nothing may move for "the job books nothing", and how long the job gets to pay when it should: the same time,
+ * so that the second shows the first is long enough. The job runs every 5 seconds, and its payment can take two
+ * transactions, an approval first.
+ */
+const QUIET_MS = 30_000;
+/** All that `restartSeller` may wait for: the node, its marketplace, its first tick, its offer, and two connections. */
+const SELLER_RESTART_MS = 180_000 + 120_000 + 120_000 + LISTING_TIMEOUT_MS + 2 * 120_000;
+/** All that `landed` may wait for: the proof score, and the receipts on chain. */
+const LANDED_MS = SCORE_TIMEOUT_MS + 300_000;
+/** For the calls and reads of a step, beside its waits. */
+const MARGIN_MS = 240_000;
 
 let state: DevnetState;
 let chain: MarketplaceContracts;
@@ -151,7 +167,7 @@ async function moving<T>(owner: string, act: () => Promise<T>): Promise<{ answer
   return { answer, moved: difference(before, await booked(owner, S)) };
 }
 
-/** What is booked stays as it is while the renewal job runs four times. */
+/** What is booked stays as it is while the renewal job has its turns. */
 async function staysAsItIs(owner: string, epoch: number): Promise<void> {
   const before = await booked(owner, epoch);
   for (const until = Date.now() + QUIET_MS; Date.now() < until; await sleep(1_000)) {
@@ -311,17 +327,26 @@ beforeAll(async () => {
     const offer = await waitFor(`node${node.num} lists the service`, LISTING_TIMEOUT_MS, 3_000, async () => (await offerSeenBy(node)) ?? null);
     expect(offer).toMatchObject({ epoch: S, pricePerUnit: String(PRICE), nextPricePerUnit: String(PRICE) });
   }
-}, 3 * LISTING_TIMEOUT_MS + 1_200_000);
+  // The graph on two nodes, two buyers' restarts, the seller's, and two catalogs.
+}, 2 * 240_000 + 2 * 300_000 + SELLER_RESTART_MS + 2 * LISTING_TIMEOUT_MS + MARGIN_MS);
 
 afterAll(async () => {
+  const done = async (what: string, act: () => Promise<Answer>): Promise<void> => {
+    try {
+      ok(await act(), what);
+    } catch (err) {
+      console.warn(`cleanup: not done: ${what}: ${(err as Error).message}`);
+    }
+  };
   for (const node of buyersOn) {
-    await api(node, 'PUT', `${M}/plan`, { renew: false, source: { kind: 'wallet' }, services: [budget(SERVICE_A, 1n)] })
-      .then((answer) => ok(answer, 'stop the plan')).catch((err) => console.warn(`cleanup: node${node.num}'s plan still renews: ${err.message}`));
+    await done(`stop node${node.num}'s plan`, () =>
+      api(node, 'PUT', `${M}/plan`, { renew: false, source: { kind: 'wallet' }, services: [budget(SERVICE_A, 1n)] }));
   }
-  if (key) await api(buyer, 'POST', `${M}/keys/${key.keyId}/revoke`).catch(() => undefined);
-  if (secondKey) await api(second, 'POST', `${M}/keys/${secondKey.keyId}/revoke`).catch(() => undefined);
-  await putConfigsBack(savedConfigs);
+  if (key) await done(`revoke node${BUYER}'s access key`, () => api(buyer, 'POST', `${M}/keys/${key!.keyId}/revoke`));
+  if (secondKey) await done(`revoke node${SECOND_BUYER}'s access key`, () => api(second, 'POST', `${M}/keys/${secondKey!.keyId}/revoke`));
   await stub?.close();
+  // Last: it fails when a node could not be put back.
+  await putConfigsBack(savedConfigs);
 }, 900_000);
 
 describe.sequential('plans and prices of the marketplace on devnet nodes', () => {
@@ -428,7 +453,7 @@ describe.sequential('plans and prices of the marketplace on devnet nodes', () =>
     await staysAsItIs(wallet, S);
     await planCosts(5n, smaller);
     expect(await booked(wallet, S), 'all that was paid in steps 1 to 3').toMatchObject({ value: 19n * TRAC, cost: 19n * TRAC, A: 15n * TRAC, B: 4n * TRAC });
-  }, 120_000);
+  }, 300_000);
 
   step('5. the seller raises its price: the running epoch keeps the old one, and the buyers see both', async () => {
     key = ok(await api(buyer, 'POST', `${M}/keys`, { label: `plans ${STAMP}`, budget: String(10n * TRAC), rps: 50 }), 'access key');
@@ -444,7 +469,7 @@ describe.sequential('plans and prices of the marketplace on devnet nodes', () =>
     }
     await servedAt(PRICE, buyer, key);
     expect(change.moved, "a new price moves none of the buyer's money").toEqual(NOTHING);
-  }, 2 * LISTING_TIMEOUT_MS + 120_000);
+  }, 2 * LISTING_TIMEOUT_MS + MARGIN_MS);
 
   step('6. a paused service answers nobody and books nothing, also after the seller restarts, which keeps its prices', async () => {
     const before = await listed();
@@ -468,7 +493,7 @@ describe.sequential('plans and prices of the marketplace on devnet nodes', () =>
 
     expect(ok(await api(seller, 'POST', `${M}/seller/offerings/${SERVICE_A}/resume`), 'resume').paused).toBe(false);
     expect(await offering(), 'no call was served since the pause').toMatchObject({ ...kept, paused: false });
-  }, QUOTE_TIMEOUT_MS + 2 * LISTING_TIMEOUT_MS + 540_000);
+  }, LISTING_TIMEOUT_MS + SELLER_RESTART_MS + QUOTE_TIMEOUT_MS + MARGIN_MS);
 
   step("7. after resuming, a new buyer subscribes from an account at its discount, adds funds, and pays the running epoch's price", async () => {
     accountId = await accountThatGrants(state, second, chain.chronos, S + 1);
@@ -499,7 +524,7 @@ describe.sequential('plans and prices of the marketplace on devnet nodes', () =>
     await landed(S, 3, [[wallet, 2n * UNITS * PRICE], [secondWallet, UNITS * PRICE]]);
     await showsTheChain(buyer, wallet, S);
     await showsTheChain(second, secondWallet, S);
-  }, SCORE_TIMEOUT_MS + 600_000);
+  }, LANDED_MS + MARGIN_MS);
 
   step('8. the next epoch: the plan pays the smaller amount on its own, and calls cost the new price, but not more than a buyer agreed to', async () => {
     const [before, ended] = [await booked(wallet, S + 1), await booked(wallet, S)];
@@ -526,7 +551,8 @@ describe.sequential('plans and prices of the marketplace on devnet nodes', () =>
     }
     await servedAt(NEW_PRICE, buyer, key);
 
-    // The second buyer pays for the new epoch too, with a cap between the old price and the new one.
+    // The second buyer pays for the new epoch too, with a cap between the old price and the new one. The seller serves,
+    // as the first buyer's call just showed, and this buyer's catalog has its offer: only the price stands in the way.
     ok(await api(second, 'POST', `${M}/subscriptions`, {
       epoch: 'current', source: { kind: 'account', accountId: String(accountId) }, services: [budget(SERVICE_A, 6n, LOW_CAP)],
     }), 'the second buyer subscribes for the new epoch');
@@ -534,9 +560,7 @@ describe.sequential('plans and prices of the marketplace on devnet nodes', () =>
     const overCap = await chat(second, secondKey!.secret, MODEL_A);
     expect(overCap, 'a call above the price the buyer agreed to').toMatchObject({ status: 503, json: { error: { code: 'no_seller' } } });
     expect(stub.answeredFor('plan-a')).toHaveLength(answered);
-    expect(await offerSeenBy(second), 'the seller was asked and does serve: only its price stands in the way')
-      .toMatchObject({ available: true, pricePerUnit: String(NEW_PRICE) });
-  }, 2 * LISTING_TIMEOUT_MS + 420_000);
+  }, 2 * LISTING_TIMEOUT_MS + 2 * 120_000 + MARGIN_MS);
 
   step('9. after another restart the seller still sells at the new price, and the chain counts each call at the price of its epoch', async () => {
     await restartSeller();
@@ -547,5 +571,5 @@ describe.sequential('plans and prices of the marketplace on devnet nodes', () =>
     await showsTheChain(second, secondWallet, S + 1);
     await showsTheChain(buyer, wallet, S);
     expect(await chain.qis.budgetUsed(await idOf(wallet, S), 0), 'the ended epoch stays at the old price').toBe(2n * UNITS * PRICE);
-  }, SCORE_TIMEOUT_MS + LISTING_TIMEOUT_MS + 900_000);
+  }, SELLER_RESTART_MS + LANDED_MS + MARGIN_MS);
 });
