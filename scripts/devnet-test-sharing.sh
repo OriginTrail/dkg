@@ -385,36 +385,48 @@ N2SECRET_QUERY="SELECT ?name WHERE { <urn:sharing:n2secret> $NAME ?name }"
 N4_HAS_N2=false
 sharing_expect_count fail "Node 1 read of Node 2's SWM data" "Node 1 sees Node 2's shared data (after {polls} polls)" "Node 1 has no data of Node 2's share within 60s" \
   "$N1_PORT" 60 1 "$N2SECRET_QUERY" name rows "$SWM"
-# Node 2 asks Node 1 for the member list before it shares. It leaves a new member
-# out as long as it has no usable key of that member, and logs that. Only with
-# that line in its log may the first share miss Node 4 now; section 17 requires it
-# later. Until then Node 2 shares again until a share reaches Node 4 directly. It asks
-# Node 1 only after a pause: 20 times what the last answer took (at most 5 s), 30 s
-# after a refusal, 2 minutes after a request that ran into its limit.
+# Such a graph is the subject here: in one that Node 2 knows from the chain it takes the members from there.
+for i in $(seq 1 10); do
+  N2_AUTHORITY=$(c "http://127.0.0.1:${N2_PORT}/api/context-graph/$CG_ID/authority")
+  [[ "$(json_get "$N2_AUTHORITY" contextGraphId)" == "$CG_ID" ]] && break
+  sleep 1
+done
+check "Node 2 knows the graph, and no id of it on the chain" "$(json_get "$N2_AUTHORITY" contextGraphId) $(json_get "$N2_AUTHORITY" onChainId)" "$CG_ID __NONE__"
+
+# Node 2 asks Node 1 for the member list before it shares. Its first share may still
+# miss Node 4: it waits only 1.5 s for the answer, and it can't use the answer while
+# it has no usable key of the new member. So it shares again until two shares in a
+# row reach Node 4, each within 20 s. A single one proves nothing: Node 4's periodic
+# sync can bring it too, but not two that close together. Node 2 asks Node 1 only
+# after a pause: 20 times what the last answer took (at most 5 s), 30 s after a
+# refusal, 2 minutes after a request that ran into its limit. Section 17 requires
+# the first share in any case.
 N2_DRAFTS=n2-private-draft
 N2_AGAIN_LIMIT_S=240
-N2_AGAIN_QUERY="SELECT ?name WHERE { ?s $NAME ?name FILTER(STRSTARTS(STR(?s), \"urn:sharing:n2again-\")) }"
 late_member_gets_share() {
-  local i=0 member
-  member=$(printf '%s' "$N4_ADDR" | tr '[:upper:]' '[:lower:]') # as the log writes it
-  if ! SHARING_LOG_WAIT=5 sharing_log_wait "$DEVNET_DIR/node2/daemon.log" 0 "$CG_ID[^ ]* lists the new member $member" > /dev/null; then
-    echo "  Node 2 had Node 4's key at its first share: that share must reach Node 4"
-    sharing_expect_count fail "Node 4 read of Node 2's SWM data" "Node 4 sees Node 2's first share (after {polls} polls)" "Node 4, approved after Node 2, has no data of Node 2's share within 60s" \
-      "$N4_PORT" 60 1 "$N2SECRET_QUERY" name rows "$SWM" && N4_HAS_N2=true
-    return
-  fi
-  echo "  Node 2 did not have Node 4's key at its first share: one of its next shares must reach Node 4"
-  while [ $(($(date +%s) - N2_SHARED_AT)) -lt "$N2_AGAIN_LIMIT_S" ]; do
+  local i=0 in_a_row=0 query="$N2SECRET_QUERY"
+  while :; do
+    if sharing_wait_for_count "$N4_PORT" 20 1 "$query" name rows "$SWM"; then
+      in_a_row=$((in_a_row + 1))
+      [ "$i" -gt 0 ] || N4_HAS_N2=true
+      echo "  Node 4 has share $((i + 1)) of Node 2 (after $SHARING_WAIT_POLLS polls)"
+    else
+      in_a_row=0
+      echo "  Node 4 has no share $((i + 1)) of Node 2 after 20 polls"
+    fi
+    if [ "$in_a_row" -ge 2 ]; then
+      ok "Node 4, approved after Node 2, gets Node 2's shares: two in a row ($((i + 1)) made, $(($(date +%s) - N2_SHARED_AT))s after the first)"
+      return
+    fi
+    # The share that has to confirm the one before is still made after the limit.
+    [ "$in_a_row" -eq 1 ] || [ $(($(date +%s) - N2_SHARED_AT)) -lt "$N2_AGAIN_LIMIT_S" ] || break
     i=$((i + 1))
     wm_draft "Node 2 wrote another draft ($i)" "$N2_PORT" "$CG_ID" "n2-again-$i" "$(ql "urn:sharing:n2again-$i" 'http://schema.org/name' 'Node2 Data Again')" 1
     swm_share "Node 2 shared it ($i)" "$N2_PORT" "$CG_ID" "n2-again-$i"
     N2_DRAFTS="$N2_DRAFTS n2-again-$i"
-    if sharing_wait_for_count "$N4_PORT" 20 1 "$N2_AGAIN_QUERY" name rows "$SWM"; then
-      ok "Node 4 sees a later share of Node 2 ($i made, $(($(date +%s) - N2_SHARED_AT))s after the first)"
-      return
-    fi
+    query="SELECT ?name WHERE { <urn:sharing:n2again-$i> $NAME ?name }"
   done
-  fail "Node 4, approved after Node 2, has none of the $i shares Node 2 made in the ${N2_AGAIN_LIMIT_S}s after its first"
+  fail "Node 4, approved after Node 2, never got two shares of Node 2 in a row ($((i + 1)) made in ${N2_AGAIN_LIMIT_S}s)"
 }
 late_member_gets_share
 
