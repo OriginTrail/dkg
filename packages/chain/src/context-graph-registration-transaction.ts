@@ -14,7 +14,7 @@
  * get its nonce from an endpoint, which counts a transaction that it still holds.
  */
 
-import type { ChainReadOptions, ReplacementBroadcastSignal } from './chain-adapter.js';
+import type { ChainReadOptions, CreateOnChainContextGraphParams, ReplacementBroadcastSignal } from './chain-adapter.js';
 import { markTransactionNotSubmitted } from './transaction-submission.js';
 
 /** A signed registration, before it is sent. */
@@ -29,6 +29,10 @@ export interface SentContextGraphRegistration {
 
 /** Awaited between the signature and the send. If it fails, nothing is sent. */
 export type BeforeRegistrationBroadcast = (signed: SentContextGraphRegistration) => Promise<void>;
+
+/** What a signed registration puts on chain. */
+export type SentContextGraphRegistrationCall = Readonly<Required<Pick<CreateOnChainContextGraphParams,
+  'nameHash' | 'accessPolicy' | 'publishPolicy' | 'publishAuthorityAccountId' | 'participantAgents'>>>;
 
 export interface ContextGraphNameLookupOptions extends ChainReadOptions {
   /** The lookup has no answer while the endpoints know fewer Context Graphs than this. */
@@ -49,11 +53,13 @@ export interface ContextGraphRegistrationTransactionReader {
    * Send this registration again and wait until it is mined; the graph's id, if the receipt has it.
    * Only ever sends with the nonce of `sent`. A failure says nothing about the first send: the
    * registration can still be mined, whatever the error is. `beforeBroadcast` gets each version
-   * with higher fees before it is sent.
+   * with higher fees before it is sent. `requireCurrent` runs when it is the wallet's turn, with
+   * what the transaction says, or `undefined` if that can't be read. If it fails, nothing is sent.
    */
   resendContextGraphRegistration?(
     sent: SentContextGraphRegistration,
-    beforeBroadcast?: BeforeRegistrationBroadcast,
+    beforeBroadcast: BeforeRegistrationBroadcast,
+    requireCurrent: (call: SentContextGraphRegistrationCall | undefined) => Promise<void>,
   ): Promise<bigint | undefined>;
 }
 

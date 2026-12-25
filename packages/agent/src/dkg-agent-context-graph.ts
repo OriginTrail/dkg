@@ -779,7 +779,7 @@ export class ContextGraphMethods extends DKGAgentBase {
         const claim = await nameClaimFor(reconciledIsCurated ? LOCAL_ACCESS_CURATED : LOCAL_ACCESS_OPEN);
         const { nameHash } = claim;
         open = await lookUpOpenContextGraphRegistration(this.chain, claim, sent);
-        open = await sendOpenContextGraphRegistrationAgain(this.chain, claim, sent, open, keepSent, asRegistration);
+        open = await sendOpenContextGraphRegistrationAgain(this.chain, claim, sent, open, opts ?? {}, keepSent, asRegistration);
         const resolvedOnChainId = open.own?.contextGraphId;
         if (resolvedOnChainId !== undefined) {
           await storeOwner(reconciledIsCurated);

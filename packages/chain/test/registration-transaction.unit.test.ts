@@ -9,7 +9,7 @@ import { ethers } from 'ethers';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import { classifyContextGraphRegistrationFailure } from '../src/context-graph-registration-error.js';
 import { isContextGraphNameHashOvertaken } from '../src/context-graph-name-hash-resolver.js';
-import { runBeforeBroadcast, type SentContextGraphRegistration } from '../src/context-graph-registration-transaction.js';
+import { runBeforeBroadcast, type SentContextGraphRegistration, type SentContextGraphRegistrationCall } from '../src/context-graph-registration-transaction.js';
 import { fixture, historicalFixture, minimalConfig, NAME_HASH, OTHER_HASH } from './context-graph-name-hash-reverse-resolution.fixtures.js';
 import { fakeClock, settled, simulatedWalletChain } from './helpers/simulated-wallet-chain.js';
 
@@ -62,6 +62,9 @@ describe('the transaction of a registration, before it is sent', () => {
 });
 
 describe('a registration that is sent again', () => {
+  const GRAPH = { accessPolicy: 1, publishPolicy: 0, publishAuthorityAccountId: 5n, participantAgents: [WALLET], nameHash: NAME_HASH } as const;
+  const current = async () => undefined;
+
   /** The create got an accepted answer and was then lost. `held`: the endpoint still counts it. */
   async function lost({ held = false } = {}) {
     fakeClock();
@@ -86,13 +89,14 @@ describe('a registration that is sent again', () => {
 
     const kept: SentContextGraphRegistration[] = [];
     const keep = async (registration: SentContextGraphRegistration) => { kept.push(registration); };
-    const { error } = await settled(adapter.createOnChainContextGraph({ accessPolicy: 1, publishPolicy: 0, beforeBroadcast: keep }));
+    const { error } = await settled(adapter.createOnChainContextGraph({ ...GRAPH, beforeBroadcast: keep }));
     expect(error.message).toContain('timed out');
     expect(sim.sent()).toEqual(['12 approve']);
     state.swallow = false;
     return {
       ...sim, state, swallowed, kept, keep, mine: broadcastTransaction as (signedTx: string) => Promise<unknown>,
-      again: (sent = kept.at(-1)!, hook = keep) => settled<bigint>(adapter.resendContextGraphRegistration(sent, hook)),
+      again: (sent = kept.at(-1)!, hook = keep, requireCurrent: (call: SentContextGraphRegistrationCall | undefined) => Promise<void> = current) => (
+        settled<bigint>(adapter.resendContextGraphRegistration(sent, hook, requireCurrent))),
     };
   }
 
@@ -162,17 +166,63 @@ describe('a registration that is sent again', () => {
     expect(sent()).toEqual(['12 approve', '13 other']);
   });
 
+  it('does not push out the registration of another graph that has got the nonce, which can be sent again itself', async () => {
+    const { again, adapter, kept, keep, sent, state, chain } = await lost();
+    const first = kept.at(-1)!;
+    // The allowance is enough for both, so the second one needs no approval, which would take the nonce.
+    vi.spyOn(adapter.unminedSpends, 'total').mockReturnValue(0n);
+    state.swallow = true;
+    await settled(adapter.createOnChainContextGraph({ ...GRAPH, nameHash: OTHER_HASH, beforeBroadcast: keep }));
+    state.swallow = false;
+    expect(kept.at(-1)).toMatchObject({ nonce: 13 });
+    expect((await again(first)).error.message).toBe('another transaction of this node has nonce 13');
+    expect(sent()).toEqual(['12 approve']);
+    expect(await again()).toMatchObject({ value: 7n });
+    expect(chain.sent.at(-1)!.hash).toBe(kept.at(-1)!.txHash);
+  });
+
+  it('is sent only while its caller still wants what it says, asked when it is the turn of the wallet', async () => {
+    const { again, adapter, kept, keep, sent, endpoints: [endpoint] } = await lost();
+    const sends = endpoint!.asked.sends;
+    const refuse = vi.fn(async () => { throw new Error('a member was removed'); });
+    expect((await again(undefined, undefined, refuse)).error.message).toBe('a member was removed');
+    expect(refuse).toHaveBeenCalledWith({ ...GRAPH, participantAgents: [WALLET] });
+    expect(endpoint!.asked.sends).toBe(sends);
+
+    // After a restart the node knows nothing of the nonce, and here it can't read the transaction either.
+    adapter.sentNonces.uses.clear();
+    const { signedTx, ...record } = kept.at(-1)!;
+    const other = ethers.Transaction.from(signedTx);
+    Object.assign(other, { data: '0x12345678', signature: null });
+    const unknown = vi.fn(async () => { throw new Error('unknown'); });
+    expect((await again({ ...record, signedTx: await adapter.signer.signTransaction(other) }, undefined, unknown)).error.message).toBe('unknown');
+    expect(unknown).toHaveBeenCalledWith(undefined);
+    expect(endpoint!.asked.sends).toBe(sends);
+
+    // The wallet is busy: the question waits for its turn, too.
+    const free = Promise.withResolvers<void>();
+    const before = adapter.withSerializedSignerWrite(adapter.signer, () => free.promise, 'a write before it');
+    const wanted = vi.fn(current);
+    const last = adapter.resendContextGraphRegistration(kept.at(-1)!, keep, wanted);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(wanted).not.toHaveBeenCalled();
+    free.resolve();
+    expect((await settled(Promise.all([before, last]))).error).toBeUndefined();
+    expect(wanted).toHaveBeenCalledOnce();
+    expect(sent()).toEqual(['12 approve', '13 createContextGraph']);
+  });
+
   it('comes before a write that is asked for right after it, and leaves the next nonces as they are', async () => {
     const { adapter, chain, kept, keep, write, sent } = await lost();
     chain.blockMs = 3_000;
-    const first = adapter.resendContextGraphRegistration(kept.at(-1)!, keep);
+    const first = adapter.resendContextGraphRegistration(kept.at(-1)!, keep, current);
     await vi.advanceTimersByTimeAsync(10);
     expect(sent().at(-1)).toBe('13 createContextGraph');
     expect((await settled(Promise.all([first, write()]))).error).toBeUndefined();
     expect((await settled(write())).error).toBeUndefined();
     expect(sent()).toEqual(['12 approve', '13 createContextGraph', '14 other', '15 other']);
 
-    adapter.sentNonces.acceptedRegistration(adapter.signer.address, 13);
+    adapter.sentNonces.acceptedRegistration(adapter.signer.address, 13, '0x');
     expect((await settled(write())).error).toBeUndefined();
     expect(sent().at(-1)).toBe('16 other');
   });

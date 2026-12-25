@@ -295,13 +295,13 @@ async function requireOwnRegistration(
   return entry;
 }
 
-function agentsMissingFrom(list: readonly string[], agents: readonly string[]): string[] {
+export function agentsMissingFrom(list: readonly string[], agents: readonly string[]): string[] {
   const listed = new Set(list.map((agent) => agent.toLowerCase()));
   return agents.filter((agent) => !listed.has(agent.toLowerCase()));
 }
 
 /** One sentence with the first three agents and how many more there are. */
-function listAgents(where: string, agents: readonly string[]): string {
+export function listAgents(where: string, agents: readonly string[]): string {
   if (agents.length === 0) return '';
   return ` ${where}: ${agents.slice(0, 3).join(', ')}${agents.length > 3 ? ` and ${agents.length - 3} more` : ''}.`;
 }

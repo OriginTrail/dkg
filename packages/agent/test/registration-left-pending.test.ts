@@ -8,8 +8,10 @@
  * of it. The proof that a transaction can't be mined any more is the EVM adapter's own code.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { EVMChainAdapter, MockChainAdapter, type BeforeRegistrationBroadcast, type CreateOnChainContextGraphParams, type SentContextGraphRegistration } from '@origintrail-official/dkg-chain';
+import { EVMChainAdapter, MockChainAdapter, type BeforeRegistrationBroadcast, type CreateOnChainContextGraphParams, type SentContextGraphRegistration, type SentContextGraphRegistrationCall } from '@origintrail-official/dkg-chain';
 import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
+import { DKG_ONTOLOGY } from '@origintrail-official/dkg-core';
+import { ethers } from 'ethers';
 import { DKGAgent } from '../src/index.js';
 import { LocalContextGraphRegistrationStatusStore, type SentRegistrationRecord } from '../src/local-context-graph-registration-status.js';
 
@@ -37,6 +39,8 @@ function scriptedChain(endpointCount = 1) {
     /** What comes of a registration that is sent again while its nonce is free, and each of these. */
     again: 'no answer' as 'mined' | 'no answer' | Error,
     sentAgain: [] as SentContextGraphRegistration[],
+    /** Whether the adapter can read what the transaction registers. */
+    readable: true,
   };
   const now = (): View => ({ count: state.count, graphs: state.graphs });
 
@@ -55,13 +59,22 @@ function scriptedChain(endpointCount = 1) {
     throw Object.assign(new Error('nonce too low'), { code: 'NONCE_EXPIRED' });
   };
 
-  const resend = async (sent: SentContextGraphRegistration, beforeBroadcast?: BeforeRegistrationBroadcast) => {
+  const resend = async (
+    sent: SentContextGraphRegistration,
+    beforeBroadcast?: BeforeRegistrationBroadcast,
+    requireCurrent?: (call: SentContextGraphRegistrationCall | undefined) => Promise<void>,
+  ) => {
+    const { params } = state.sent.find(({ nonce }) => nonce === sent.nonce)!;
+    await requireCurrent?.(state.readable ? {
+      nameHash: params.nameHash!, accessPolicy: params.accessPolicy, publishPolicy: params.publishPolicy,
+      publishAuthorityAccountId: params.publishAuthorityAccountId ?? 0n, participantAgents: params.participantAgents ?? [],
+    } : undefined);
     if (sent.nonce < state.count) throw new Error('nonce too low');
     state.sentAgain.push(sent);
     if (state.again === 'mined') {
       state.count += 1;
       state.graphs += 1;
-      await mine(state.sent.find(({ nonce }) => nonce === sent.nonce)!.params);
+      await mine(params);
       return BigInt(state.graphs);
     }
     if (state.again !== 'no answer') throw state.again;
@@ -129,13 +142,15 @@ async function node(chain: MockChainAdapter, store: TripleStore): Promise<any> {
 const ID = 'left-pending';
 
 /** A graph whose first registration ended like `end`. */
-async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord = true, store = new OxigraphStore() as TripleStore } = {}) {
+async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord = true, store = new OxigraphStore() as TripleStore, members = [] as string[], isPrivate = true } = {}) {
   const script = scriptedChain(endpoints);
   const { chain, state, wallet } = script;
   Object.assign(state, { end, keepsRecord });
   let agent = await node(chain, store);
-  await agent.createContextGraph({ id: ID, name: ID, private: true, callerAgentAddress: wallet });
-  const register = (): Promise<any> => agent.registerContextGraph(ID, { callerAgentAddress: wallet });
+  await agent.createContextGraph({
+    id: ID, name: ID, callerAgentAddress: wallet, ...(isPrivate ? { private: true } : {}), ...(members.length > 0 ? { allowedAgents: members } : {}),
+  });
+  const register = (named: object = {}): Promise<any> => agent.registerContextGraph(ID, { callerAgentAddress: wallet, ...named });
   const status = (): Promise<string> => agent.readLocalContextGraphRegistrationStatus(ID);
   await expect(register()).rejects.toThrow(end === 'no answer' ? 'timed out' : 'nonce too low');
   expect(await status()).toBe('pending');
@@ -144,9 +159,9 @@ async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord
     ...script, register, status, agent: () => agent,
     restart: async () => { agent = await node(chain, store); },
     /** Registering again leaves the graph pending and sends nothing. */
-    staysPending: async (reason: RegExp = /may still be|check of it/) => {
+    staysPending: async (reason: RegExp = /may still be|check of it/, named: object = {}) => {
       const before = state.sent.length;
-      const error: Error = await register().catch((cause: Error) => cause);
+      const error: Error = await register(named).catch((cause: Error) => cause);
       expect(error.message).toContain('has a pending registration outcome');
       expect(error.message).toMatch(reason);
       expect(state.sent).toHaveLength(before);
@@ -216,6 +231,120 @@ describe('a registration that is left pending', () => {
     await mineFirst();
     await expect(register()).resolves.toMatchObject({ onChainId: '1' });
     expect([state.sent.length, state.graphs]).toEqual([1, 1]);
+  });
+
+  describe('when the owner has changed the graph since', () => {
+    const [ANA, BEN, CEM, DEA] = ['a1', 'b2', 'c3', 'd4'].map((byte) => ethers.getAddress(`0x${byte.repeat(20)}`)) as [string, string, string, string];
+    /** What adding or removing a member leaves in the graph's metadata. */
+    const note = async (agent: any, predicate: string, member: string): Promise<void> => {
+      await agent.store.insert([{ graph: `did:dkg:context-graph:${ID}/_meta`, subject: `did:dkg:context-graph:${ID}`, predicate, object: `"${member}"` }]);
+      agent.contextGraphMetaProjection.markDirty(ID);
+    };
+    const lower = (agents: readonly string[] = []) => agents.map((agent) => agent.toLowerCase()).sort();
+
+    it.each([
+      ['a member was removed', async (agent: any, wallet: string) => agent.removeAgentFromContextGraph(ID, BEN, wallet),
+        `Only in that transaction: ${BEN}. Once`, [ANA]],
+      ['a member was added', async (agent: any) => note(agent, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, CEM),
+        `Only on this node: ${CEM}. Once`, [ANA, BEN, CEM]],
+    ] as const)('is not sent again after %s, and the new one has the present members', async (_case, change, differs, present) => {
+      const { agent, wallet, staysPending, state, otherTransaction, settle, register, status } = await leftOpen('no answer', { members: [ANA, BEN] });
+      const first = lower(state.sent[0]!.params.participantAgents);
+      expect(first).toEqual(expect.arrayContaining(lower([ANA, BEN])));
+      state.again = 'mined';
+      await change(agent(), wallet);
+
+      const answer = await staysPending(/is not sent again, but it may still be mined/);
+      expect(answer).toContain(differs);
+      expect(answer).toContain('registers the graph with the members and policies it has then');
+      expect(answer).not.toContain('sends the same transaction again');
+      expect(state.sentAgain).toHaveLength(0);
+      expect(state.graphs).toBe(0);
+
+      otherTransaction();
+      await staysPending();
+      settle();
+      await expect(register()).resolves.toMatchObject({ onChainId: '1' });
+      expect(state.sent.map(({ nonce }) => nonce)).toEqual([5, 6]);
+      expect(lower(state.sent[1]!.params.participantAgents)).toEqual(lower([...present, ...first.filter((agentAddress) => !lower([ANA, BEN]).includes(agentAddress))]));
+      expect(await status()).toBe('registered');
+    });
+
+    it('is not sent again by the first publish, either', async () => {
+      const { agent, wallet, state, status } = await leftOpen('no answer', { members: [ANA] });
+      state.again = 'mined';
+      await agent().removeAgentFromContextGraph(ID, ANA, wallet);
+      await expect(agent().ensureRegisteredForPublish(ID, { callerAgentAddress: wallet })).rejects.toThrow(`Only in that transaction: ${ANA}.`);
+      expect([state.sent.length, state.sentAgain.length]).toEqual([1, 0]);
+      expect(await status()).toBe('pending');
+    });
+
+    it('sees a removal that ends while the wallet is busy, and lets none begin until it is done', async () => {
+      const { chain, agent, wallet, staysPending, state } = await leftOpen('no answer', { members: [ANA, BEN] });
+      state.again = 'mined';
+      const resend = (chain as any).resendContextGraphRegistration;
+      Object.assign(chain, {
+        resendContextGraphRegistration: async (...args: unknown[]) => {
+          await expect(agent().removeAgentFromContextGraph(ID, BEN, wallet)).rejects.toThrow('authority is unavailable');
+          await note(agent(), DKG_ONTOLOGY.DKG_REVOKED_AGENT, ANA);
+          return resend(...args);
+        },
+      });
+      expect(await staysPending()).toContain(`Only in that transaction: ${ANA}.`);
+      expect(state.sentAgain).toHaveLength(0);
+    });
+
+    it('is sent again when only the order and the case of the members differ', async () => {
+      const { state, register } = await leftOpen('no answer', { members: [ANA, BEN] });
+      state.again = 'mined';
+      const { params } = state.sent[0]!;
+      state.sent[0]!.params = { ...params, participantAgents: params.participantAgents!.map((agent) => agent.toLowerCase()).reverse() };
+      await expect(register()).resolves.toMatchObject({ onChainId: '1' });
+      expect(state.sentAgain).toHaveLength(1);
+    });
+
+    it('names at most three agents', async () => {
+      const { state, staysPending } = await leftOpen('no answer', { members: [ANA] });
+      const { params } = state.sent[0]!;
+      state.sent[0]!.params = { ...params, participantAgents: [...params.participantAgents!, BEN, CEM, DEA, `0x${'e5'.repeat(20)}`] };
+      expect(await staysPending()).toContain(`Only in that transaction: ${BEN}, ${CEM}, ${DEA} and 1 more.`);
+    });
+
+    it.each([
+      ['private', false, 1, 'It registers a private graph, and the graph on this node is public now.'],
+      ['public', true, 0, 'It registers a public graph, and the graph on this node is private now.'],
+    ])('is not sent again when it registers a %s graph and the graph is not', async (_case, isPrivate, accessPolicy, differs) => {
+      const { state, staysPending } = await leftOpen('no answer', { isPrivate });
+      state.again = 'mined';
+      expect(state.sent[0]!.params.accessPolicy).toBe(1 - accessPolicy);
+      state.sent[0]!.params = { ...state.sent[0]!.params, accessPolicy };
+      expect(await staysPending()).toContain(differs);
+      expect(state.sentAgain).toHaveLength(0);
+    });
+
+    it.each([
+      [{ accessPolicy: 0 }, 'It has accessPolicy 1, and this call asks for 0.'],
+      [{ publishPolicy: 1 }, 'It has publishPolicy 0, and this call asks for 1.'],
+      [{ publishAuthorityAccountId: 5n }, 'It has publishAuthorityAccountId 0, and this call asks for 5.'],
+    ])('is not sent again for a call that names %o, and is for one that names the same as before', async (named, differs) => {
+      const { state, staysPending, register } = await leftOpen('no answer');
+      state.again = 'mined';
+      expect(await staysPending(undefined, named)).toContain(differs);
+      expect(state.sentAgain).toHaveLength(0);
+      await expect(register({ accessPolicy: 1, publishPolicy: 0 })).resolves.toMatchObject({ onChainId: '1' });
+      expect(state.sentAgain).toHaveLength(1);
+    });
+
+    it('is not sent again when it has another name or cannot be read', async () => {
+      const { state, staysPending } = await leftOpen('no answer');
+      state.again = 'mined';
+      state.readable = false;
+      expect(await staysPending()).toContain("What it registers can't be read.");
+      state.readable = true;
+      state.sent[0]!.params = { ...state.sent[0]!.params, nameHash: `0x${'0'.repeat(64)}` };
+      expect(await staysPending()).toContain('It registers another name.');
+      expect(state.sentAgain).toHaveLength(0);
+    });
   });
 
   it('is sent again by one of several calls', async () => {

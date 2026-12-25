@@ -19,6 +19,7 @@
  * from the endpoint's own count and leaves no gap below it.
  */
 
+import { ethers } from 'ethers';
 import type { EvmSigner } from './evm-signer.js';
 import { isRetryableRpcError, sleep } from './evm-adapter-rpc.js';
 import { withRpcRequestTimeout } from './rpc-request-transport.js';
@@ -26,7 +27,7 @@ import { withRpcRequestTimeout } from './rpc-request-transport.js';
 /** How long a write waits for an endpoint to catch up. */
 export const NONCE_WAIT_MS = 10_000;
 
-const OTHER_NONCES_KEPT = 100;
+const NONCES_KEPT = 100;
 
 /** The pause before each new round over the endpoints; the last one repeats. */
 const ROUND_PAUSES_MS = [0, 250, 500, 1_000];
@@ -72,8 +73,8 @@ export class NonceWait {
 
 export class SentNonces {
   private readonly next = new Map<string, number>();
-  /** The latest nonces that went to anything but a registration. */
-  private readonly others = new Map<string, number[]>();
+  /** The latest nonces, and for a registration the hash of its data. */
+  private readonly uses = new Map<string, Array<{ nonce: number; registration?: string }>>();
 
   /**
    * An endpoint accepted this wallet's transaction. Called in the wallet's lane, so the latest call
@@ -82,17 +83,24 @@ export class SentNonces {
   accepted(address: string, nonce: number | undefined): void {
     if (nonce === undefined) return;
     this.next.set(address, nonce + 1);
-    this.others.set(address, [...this.others.get(address) ?? [], nonce].slice(-OTHER_NONCES_KEPT));
+    this.used(address, { nonce });
   }
 
   /** The same for a registration, which can be sent again when the wallet has sent more after it. */
-  acceptedRegistration(address: string, nonce: number | undefined): void {
-    if (nonce !== undefined) this.next.set(address, Math.max(this.next.get(address) ?? 0, nonce + 1));
+  acceptedRegistration(address: string, nonce: number | undefined, data: string): void {
+    if (nonce === undefined) return;
+    this.next.set(address, Math.max(this.next.get(address) ?? 0, nonce + 1));
+    this.used(address, { nonce, registration: ethers.keccak256(data) });
   }
 
-  /** Has this node given the nonce to something else? A registration sent again could push that out. */
-  usedByAnother(address: string, nonce: number): boolean {
-    return this.others.get(address)?.includes(nonce) ?? false;
+  /** Did the nonce last go to anything but this registration? Sending it again could push that out. */
+  usedByAnother(address: string, nonce: number, data: string): boolean {
+    const last = this.uses.get(address)?.filter((use) => use.nonce === nonce).at(-1);
+    return last !== undefined && last.registration !== ethers.keccak256(data);
+  }
+
+  private used(address: string, use: { nonce: number; registration?: string }): void {
+    this.uses.set(address, [...this.uses.get(address) ?? [], use].slice(-NONCES_KEPT));
   }
 
   /**

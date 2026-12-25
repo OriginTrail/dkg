@@ -6,11 +6,13 @@
  * Registering with another nonce while the first transaction can still be mined costs the owner
  * twice. So the graph stays pending until the chain shows either the registration or, at a finalized
  * block, that the wallet has used the nonce and the graph's name is still not registered. Until then
- * the same transaction is sent again, which can't cost twice: the chain takes one per nonce.
+ * the same transaction is sent again, which can't cost twice: the chain takes one per nonce. It
+ * registers the graph as it was at the first try, so it is only sent while that is still wanted.
  */
-import { hostOnlyRpcText, type BeforeRegistrationBroadcast, type ChainAdapter, type ContextGraphStorageEntry } from '@origintrail-official/dkg-chain';
+import { hostOnlyRpcText, type BeforeRegistrationBroadcast, type ChainAdapter, type ContextGraphStorageEntry, type SentContextGraphRegistrationCall } from '@origintrail-official/dkg-chain';
 import { runBoundedOperation } from './bounded-operation.js';
-import { findOwnContextGraphRegistration, type ContextGraphNameClaim, type NameLookupChain } from './context-graph-registered-name.js';
+import { LOCAL_ACCESS_CURATED } from './dkg-agent-constants.js';
+import { agentsMissingFrom, findOwnContextGraphRegistration, listAgents, type ContextGraphNameClaim, type NameLookupChain } from './context-graph-registered-name.js';
 import type { SentRegistrationRecord } from './local-context-graph-registration-status.js';
 
 type OpenRegistrationChain = NameLookupChain
@@ -23,7 +25,12 @@ export interface OpenContextGraphRegistration {
   readonly neverMined: boolean;
   /** Why sending it again did not get it mined. */
   readonly notMined?: unknown;
+  /** What it says differently from now, when it is not sent again for that. */
+  readonly outdated?: string;
 }
+
+/** What a call to register names itself. */
+type NamedRegistrationOptions = Partial<Pick<SentContextGraphRegistrationCall, 'accessPolicy' | 'publishPolicy' | 'publishAuthorityAccountId'>>;
 
 /** Look the name up, in a registry that is as new as the block at which the nonce was used. */
 export async function lookUpOpenContextGraphRegistration(
@@ -47,15 +54,45 @@ export async function sendOpenContextGraphRegistrationAgain(
   claim: ContextGraphNameClaim,
   sent: SentRegistrationRecord | undefined,
   open: OpenContextGraphRegistration,
+  named: NamedRegistrationOptions,
   beforeBroadcast: BeforeRegistrationBroadcast,
   whileRegistering: <T>(step: () => Promise<T>) => Promise<T>,
 ): Promise<OpenContextGraphRegistration> {
   if (open.own !== null || open.neverMined || sent === undefined || sent.chainId !== chain.chainId
     || typeof chain.resendContextGraphRegistration !== 'function') return open;
-  const mined = await whileRegistering(() => chain.resendContextGraphRegistration!(sent, beforeBroadcast)
+  let outdated = '';
+  const requireCurrent = async (call: SentContextGraphRegistrationCall | undefined): Promise<void> => {
+    outdated = await outdatedIn(call, claim, named);
+    if (outdated !== '') throw new Error('the graph has changed since');
+  };
+  const mined = await whileRegistering(() => chain.resendContextGraphRegistration!(sent, beforeBroadcast, requireCurrent)
     .then((newestContextGraphId) => ({ newestContextGraphId }), (notMined: unknown) => ({ notMined })));
+  if (outdated !== '') return { ...open, outdated };
   if ('notMined' in mined) return { ...open, ...mined };
   return { own: await findOwnContextGraphRegistration(chain, { ...claim, ...mined }), neverMined: false };
+}
+
+/**
+ * What the transaction says differently from the graph on this node and from the call, one sentence
+ * each, or an empty text. Its participants get the content of a private graph, and a public one
+ * stays public, so what the owner has changed since must not come on chain.
+ */
+async function outdatedIn(call: SentContextGraphRegistrationCall | undefined, claim: ContextGraphNameClaim, named: NamedRegistrationOptions): Promise<string> {
+  if (call === undefined) return ' What it registers can\'t be read.';
+  const access = (policy: number) => (policy === LOCAL_ACCESS_CURATED ? 'private' : 'public');
+  let differs = call.nameHash.toLowerCase() === claim.nameHash ? '' : ' It registers another name.';
+  if (call.accessPolicy !== claim.accessPolicy) {
+    differs += ` It registers a ${access(call.accessPolicy)} graph, and the graph on this node is ${access(claim.accessPolicy)} now.`;
+  } else if (claim.accessPolicy === LOCAL_ACCESS_CURATED) {
+    const members = await claim.localMembers();
+    differs += listAgents('Only in that transaction', agentsMissingFrom(members, call.participantAgents))
+      + listAgents('Only on this node', agentsMissingFrom(call.participantAgents, members));
+  }
+  for (const option of ['accessPolicy', 'publishPolicy', 'publishAuthorityAccountId'] as const) {
+    const wanted = named[option];
+    if (wanted != null && String(wanted) !== String(call[option])) differs += ` It has ${option} ${call[option]}, and this call asks for ${wanted}.`;
+  }
+  return differs;
 }
 
 /** `null` when it isn't known: the transaction may still be mined then. */
@@ -93,11 +130,18 @@ export function openContextGraphRegistrationError(
       'the chain. If the transactions of the node\'s wallet show that it was never mined, create the graph under another id.',
     );
   }
-  const { notMined } = open;
+  const { notMined, outdated } = open;
+  const transaction = `transaction ${sent.txHash} of wallet ${sent.from} with nonce ${sent.nonce} on ${sent.chainId}`;
+  if (outdated !== undefined) {
+    return new Error(
+      `${pending}: ${transaction} is not known to be mined. It registers the graph as it was then, so it is not sent again, ` +
+      `but it may still be mined.${outdated} Once another transaction of this wallet has used that nonce and its block is final, ` +
+      'which can take 20 minutes or more, registering again registers the graph with the members and policies it has then.',
+    );
+  }
   const reason = notMined === undefined ? '' : ` Sending it again did not get it mined now: ${hostOnlyRpcText(notMined instanceof Error ? notMined.message : String(notMined)).replace(/\.$/u, '')}.`;
   return new Error(
-    `${pending}: transaction ${sent.txHash} of wallet ${sent.from} with nonce ${sent.nonce} on ${sent.chainId} is not known ` +
-    `to be mined, and it may still be.${reason} Registering again checks the chain and sends the same transaction again, which ` +
+    `${pending}: ${transaction} is not known to be mined, and it may still be.${reason} Registering again checks the chain and sends the same transaction again, which ` +
     'can\'t cost twice. If another transaction has used that nonce, the node sends a new registration once its block is ' +
     'final, which can take 20 minutes or more.',
     { cause: notMined },

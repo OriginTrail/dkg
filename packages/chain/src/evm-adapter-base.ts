@@ -2011,7 +2011,8 @@ export class EVMChainAdapterBase {
     // stays bounded. A stuck transaction's same-nonce replacement is the
     // receipt wait's own, bounded step (stuck-transaction-recovery.ts).
     await this.broadcastSignedTransactionWithRetries(signedTx, txHash, label);
-    if (speedUp) this.sentNonces[speedUp.beforeBroadcast ? 'acceptedRegistration' : 'accepted'](speedUp.signer.address, speedUp.nonce);
+    if (speedUp?.beforeBroadcast) this.sentNonces.acceptedRegistration(speedUp.signer.address, speedUp.nonce, ethers.Transaction.from(signedTx).data);
+    else if (speedUp) this.sentNonces.accepted(speedUp.signer.address, speedUp.nonce);
     const recovery = speedUp && this.createStuckTransactionRecovery({
       signer: speedUp.signer,
       signedTx,

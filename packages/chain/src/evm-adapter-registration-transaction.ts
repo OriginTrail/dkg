@@ -2,7 +2,7 @@
 import { ethers, type Contract } from 'ethers';
 import type { ChainReadOptions } from './chain-adapter.js';
 import { numericChainIdOf } from './configured-chain-id.js';
-import { runBeforeBroadcast, type BeforeRegistrationBroadcast, type SentContextGraphRegistration } from './context-graph-registration-transaction.js';
+import { runBeforeBroadcast, type BeforeRegistrationBroadcast, type SentContextGraphRegistration, type SentContextGraphRegistrationCall } from './context-graph-registration-transaction.js';
 import { EVMChainAdapterBase } from './evm-adapter-base.js';
 import { applyTransactionFeeCap } from './evm-fee-cap.js';
 import { priceEip1559Fees, readSuggestedPriorityFee, replacementFees, replacementTransactionRequest, signedEip1559Fees } from './evm-fee-policy.js';
@@ -20,6 +20,16 @@ export function createdContextGraphId(storage: Contract | undefined, receipt: et
     } catch { /* not this contract */ }
   }
   return undefined;
+}
+
+/** The arguments of `createContextGraph` in a transaction, or `undefined` when it isn't such a call. */
+function sentRegistrationCall(contextGraphs: Contract, data: string): SentContextGraphRegistrationCall | undefined {
+  try {
+    const [participantAgents, , accessPolicy, publishPolicy, , publishAuthorityAccountId, nameHash] = contextGraphs.interface.decodeFunctionData('createContextGraph', data);
+    return { nameHash, accessPolicy: Number(accessPolicy), publishPolicy: Number(publishPolicy), publishAuthorityAccountId, participantAgents: [...participantAgents] };
+  } catch {
+    return undefined;
+  }
 }
 
 export class RegistrationTransactionMethods extends EVMChainAdapterBase {
@@ -61,7 +71,8 @@ export class RegistrationTransactionMethods extends EVMChainAdapterBase {
    */
   async resendContextGraphRegistration(
     sent: SentContextGraphRegistration,
-    beforeBroadcast: BeforeRegistrationBroadcast = async () => undefined,
+    beforeBroadcast: BeforeRegistrationBroadcast,
+    requireCurrent: (call: SentContextGraphRegistrationCall | undefined) => Promise<void>,
   ): Promise<bigint | undefined> {
     await this.init();
     const { signer } = this;
@@ -71,7 +82,8 @@ export class RegistrationTransactionMethods extends EVMChainAdapterBase {
     if (tx.to !== ethers.getAddress(await this.contracts.contextGraphs!.getAddress())) throw new Error('registrations go to another contract now');
     const { nonce } = tx;
     const receipt = await this.withSerializedSignerWrite(signer, async ({ markProgress }) => {
-      if (this.sentNonces.usedByAnother(signer.address, nonce)) throw new Error(`another transaction of this node has nonce ${nonce}`);
+      if (this.sentNonces.usedByAnother(signer.address, nonce, tx.data)) throw new Error(`another transaction of this node has nonce ${nonce}`);
+      await requireCurrent(sentRegistrationCall(this.contracts.contextGraphs!, tx.data));
       const next = await this.pricedForNow(sent.signedTx, beforeBroadcast);
       this.unminedSpends.record(signer.address, { to: tx.to, nonce }, ethers.MaxUint256);
       return this.sendSignedTransactionAndWait(next.signedTx, next.txHash, 'create on-chain context graph', { signer, nonce, markProgress, beforeBroadcast });
