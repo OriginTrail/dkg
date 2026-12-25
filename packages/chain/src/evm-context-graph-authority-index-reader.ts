@@ -60,7 +60,7 @@ import { withRpcUsageConsumer } from './rpc-usage.js';
 
 import { readEvmContextGraphAuthorityIndexRpcV1, readOwnedAuthorityIndexRpcV1, retryCachedAuthorityIndexHeadV1 } from './evm-context-graph-authority-index-rpc.js';
 export { readEvmContextGraphAuthorityIndexRpcV1 } from './evm-context-graph-authority-index-rpc.js';
-import { contextGraphAuthorityAnchorUnavailableV1 } from './context-graph-authority-index-errors.js';
+import { ContextGraphAuthorityIndexClearedError, contextGraphAuthorityAnchorUnavailableV1 } from './context-graph-authority-index-errors.js';
 export { contextGraphAuthorityAnchorUnavailableV1 } from './context-graph-authority-index-errors.js';
 
 /** A local log revision moved; this is not evidence of an RPC outage. */
@@ -427,7 +427,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     const lookup = await dependencies.resolveContractDeployBlock(address, label, 'ContextGraphStorage');
     return { lookup, coverageFrom: await dependencies.index.deploymentCoverageFromBlockNumber(scope, lookup) };
   };
-  const rescanFinalizedProjection = async <T>(
+  const scanFinalizedProjection = async <T>(
     operationLabel: string,
     options: ContextGraphAuthorityReadOptions,
     project: (
@@ -679,7 +679,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
       {
         signal: options.signal,
         isRetryable: (error: unknown) => (
-          !options.signal?.aborted && (
+          !options.signal?.aborted && !(error instanceof ContextGraphAuthorityIndexClearedError) && (
             isContextGraphAuthorityIndexRetryableError(error)
             || isRpcEndpointFailoverEligible(error)
           )
@@ -687,6 +687,23 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
         policy: 'durablePagedLogScan',
       },
     );
+  };
+
+  /**
+   * A scan starts over when the index is reset under it, for example because the
+   * Hub names another contract. No endpoint failed then, and the next scan asks
+   * for the contracts anew. Every round needs a reset of its own.
+   */
+  const rescanFinalizedProjection = async <T>(
+    ...input: Parameters<typeof scanFinalizedProjection<T>>
+  ): ReturnType<typeof scanFinalizedProjection<T>> => {
+    for (;;) {
+      try {
+        return await scanFinalizedProjection(...input);
+      } catch (error) {
+        if (closed || !(error instanceof ContextGraphAuthorityIndexClearedError)) throw error;
+      }
+    }
   };
 
   /**
