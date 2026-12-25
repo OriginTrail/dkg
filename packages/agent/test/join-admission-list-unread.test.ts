@@ -8,7 +8,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
+import { DKGEvent, PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import {
   DKGAgent,
@@ -21,6 +21,7 @@ import { joinDelegationScope } from '../src/dkg-agent-helpers.js';
 
 const CONTEXT_GRAPH = 'join-admission-list-unread';
 const CARRIER = '12D3KooWJoinAdmissionListCarrier';
+const UNANSWERED = { name: 'RetryableJoinAdmissionError' };
 const UNREAD = { kind: 'unavailable', reason: 'chain-access-policy-timeout', onChainId: 7n } as const;
 
 describe('a join request while the curator cannot read its member list', () => {
@@ -48,26 +49,36 @@ describe('a join request while the curator cannot read its member list', () => {
     await agent.start();
     const owner = await agent.registerAgent('owner', { framework: 'test' });
     (agent as any).defaultAgentAddress = owner.agentAddress;
-    await agent.createContextGraph({
-      id: CONTEXT_GRAPH, name: 'Unread member list', description: '', accessPolicy: 1,
-      callerAgentAddress: owner.agentAddress,
+    const notices: string[] = [];
+    agent.eventBus.on(DKGEvent.JOIN_REQUEST_RECEIVED, (data) => { notices.push((data as { agentAddress: string }).agentAddress); });
+    const createGraph = (id: string) => agent.createContextGraph({
+      id, name: 'Unread member list', description: '', accessPolicy: 1, callerAgentAddress: owner.agentAddress,
     });
+    await createGraph(CONTEXT_GRAPH);
 
-    const requester = async (name: string, invited: boolean) => {
-      const wallet = ethers.Wallet.createRandom();
+    const requester = async (
+      name: string, invited: boolean,
+      { graph = CONTEXT_GRAPH, carrier = CARRIER, wallet = ethers.Wallet.createRandom() as ethers.HDNodeWallet } = {},
+    ) => {
       await (agent as any).persistAgentToStore(agentFromPrivateKey(wallet.privateKey, name));
-      if (invited) await agent.inviteAgentToContextGraph(CONTEXT_GRAPH, wallet.address, owner.agentAddress);
+      if (invited) await agent.inviteAgentToContextGraph(graph, wallet.address, owner.agentAddress);
       const issuedAtMs = Date.now();
       const delegation = await signAgentDelegation({
-        agentAddress: wallet.address, scope: joinDelegationScope(chain.deploymentId, CONTEXT_GRAPH),
-        issuedAtMs, expiresAtMs: issuedAtMs + 60 * 60_000, delegateePeerId: CARRIER,
+        agentAddress: wallet.address, scope: joinDelegationScope(chain.deploymentId, graph),
+        issuedAtMs, expiresAtMs: issuedAtMs + 60 * 60_000, delegateePeerId: carrier,
         delegateeOpKey: ethers.Wallet.createRandom().address, agentPrivateKey: wallet.privateKey,
       });
-      const payload = new TextEncoder().encode(JSON.stringify({ contextGraphId: CONTEXT_GRAPH, delegation, agentName: name }));
+      const payload = new TextEncoder().encode(JSON.stringify({ contextGraphId: graph, delegation, agentName: name }));
       const handler = (agent as any).messenger.handlers.get(PROTOCOL_JOIN_REQUEST);
       return {
-        send: async () => JSON.parse(new TextDecoder().decode(await handler(payload, CARRIER))),
-        status: () => agent.getJoinRequestStatus(CONTEXT_GRAPH, wallet.address),
+        send: async () => JSON.parse(new TextDecoder().decode(await handler(payload, carrier))),
+        sendLocally: () => agent.processIncomingJoinRequest(graph, delegation, name, agent.peerId),
+        reject: () => agent.rejectJoinRequest(graph, wallet.address, owner.agentAddress),
+        status: () => agent.getJoinRequestStatus(graph, wallet.address),
+        listed: async () => (await agent.listPendingJoinRequests(graph, owner.agentAddress))
+          .some(({ agentAddress }) => agentAddress.toLowerCase() === wallet.address.toLowerCase()),
+        notices: () => notices.filter((address) => address.toLowerCase() === wallet.address.toLowerCase()).length,
+        wallet,
       };
     };
     /** From here on the chain does not say who the members are; the result ends that. */
@@ -75,20 +86,116 @@ describe('a join request while the curator cannot read its member list', () => {
       const silent = vi.spyOn(agent as any, 'resolveSwmRegisteredAuthority').mockResolvedValue(UNREAD);
       return () => silent.mockRestore();
     };
-    return { agent, owner, requester, chainFallsSilent };
+    return { agent, owner, requester, createGraph, chainFallsSilent };
   }
 
-  it('leaves an invited agent\'s request unanswered, and admits it when it comes again', async () => {
-    const { requester, chainFallsSilent } = await curator();
+  it.each([['an invited agent', true], ['a stranger', false]] as const)(
+    'shows the owner the request of %s once, leaves it unanswered, and decides the repeat', async (_who, invited) => {
+      const { requester, chainFallsSilent } = await curator();
+      const joiner = await requester('joiner', invited);
+
+      const chainAnswers = chainFallsSilent();
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        await expect(joiner.send()).rejects.toMatchObject(UNANSWERED);
+        expect(await joiner.listed()).toBe(true);
+        expect(joiner.notices()).toBe(1);
+      }
+
+      chainAnswers();
+      await expect(joiner.send()).resolves.toMatchObject(invited ? { ok: true, alreadyMember: true } : { ok: true, status: 'pending' });
+      expect(await joiner.status()).toBe(invited ? 'approved' : 'pending');
+      expect(await joiner.listed()).toBe(!invited);
+      expect(joiner.notices()).toBe(1);
+    }, 30_000,
+  );
+
+  it('does not refuse a request that finds no room among the pending ones', async () => {
+    const { agent, requester, chainFallsSilent } = await curator();
     const member = await requester('invited', true);
-
     const chainAnswers = chainFallsSilent();
-    await expect(member.send()).rejects.toMatchObject({ name: 'RetryableJoinAdmissionError' });
-    expect(await member.status()).toBeNull();
+    vi.spyOn(agent, 'countPendingJoinRequests').mockResolvedValue(1_000);
 
+    await expect(member.send()).rejects.toMatchObject({ ...UNANSWERED, message: expect.stringContaining('could not be read') });
+    expect(await member.status()).toBeNull();
     chainAnswers();
     await expect(member.send()).resolves.toMatchObject({ ok: true, alreadyMember: true });
   }, 30_000);
+
+  it('neither refuses nor reopens the repeat of an approved request', async () => {
+    const { requester, chainFallsSilent } = await curator();
+    const member = await requester('invited', true);
+    const chainAnswers = chainFallsSilent();
+    await expect(member.send()).rejects.toMatchObject(UNANSWERED);
+    chainAnswers();
+    await expect(member.send()).resolves.toMatchObject({ ok: true, alreadyMember: true });
+    expect(await member.status()).toBe('approved');
+
+    const chainAnswersAgain = chainFallsSilent();
+    await expect(member.send()).rejects.toMatchObject(UNANSWERED);
+    expect(await member.status()).toBe('approved');
+    expect(member.notices()).toBe(1);
+    chainAnswersAgain();
+    await expect(member.send()).resolves.toMatchObject({ ok: true, alreadyMember: true });
+  }, 30_000);
+
+  it('keeps the owner\'s rejection of a listed agent when the outbox repeats the request', async () => {
+    const { requester, chainFallsSilent } = await curator();
+    const member = await requester('invited', true);
+    const chainAnswers = chainFallsSilent();
+    await expect(member.send()).rejects.toMatchObject(UNANSWERED);
+    await member.reject();
+
+    chainAnswers();
+    const answer = await member.send();
+    expect(answer).toMatchObject({ ok: false, error: expect.stringMatching(/already rejected/) });
+    expect(await member.status()).toBe('rejected');
+  }, 30_000);
+
+  it('stores and answers a request handed in on the owner\'s own node, which no outbox repeats', async () => {
+    const { agent, requester, chainFallsSilent } = await curator();
+    const local = await requester('local', false, { carrier: agent.peerId });
+    chainFallsSilent();
+
+    await expect(local.sendLocally()).resolves.toEqual({ status: 'pending', autoApproved: false, reason: 'member-list-unread' });
+    expect(await local.listed()).toBe(true);
+    expect(local.notices()).toBe(1);
+  }, 30_000);
+
+  it('counts an answer owed for one graph for the sender\'s requests to the others, until all are given', async () => {
+    const { requester, createGraph, chainFallsSilent } = await curator();
+    const first = await requester('one-agent', true);
+    const others = [];
+    for (const graph of [`${CONTEXT_GRAPH}-2`, `${CONTEXT_GRAPH}-3`]) {
+      await createGraph(graph);
+      others.push(await requester('one-agent', true, { graph, wallet: first.wallet }));
+    }
+    const [second, third] = others;
+    const started = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(started);
+    const chainAnswers = chainFallsSilent();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await expect(first.send()).rejects.toMatchObject(UNANSWERED);
+      await expect(second.send()).rejects.toMatchObject(UNANSWERED);
+    }
+    // The third graph's first request is the seventh within a minute.
+    const overLimit = { ...UNANSWERED, message: expect.stringMatching(/agent rate limit/) };
+    await expect(third.send()).rejects.toMatchObject(overLimit);
+
+    // The chain is back. With two of three answered, the last is still owed.
+    chainAnswers();
+    clock.mockReturnValue(started + 61_000);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await expect(first.send()).resolves.toMatchObject({ ok: true });
+      await expect(second.send()).resolves.toMatchObject({ ok: true });
+    }
+    await expect(third.send()).rejects.toMatchObject(overLimit);
+    clock.mockReturnValue(started + 122_000);
+    await expect(third.send()).resolves.toMatchObject({ ok: true });
+
+    // Nothing is owed any more: over the limit the sender is refused.
+    for (let attempt = 0; attempt < 5; attempt += 1) await expect(third.send()).resolves.toMatchObject({ ok: true });
+    await expect(third.send()).resolves.toMatchObject({ ok: false, error: expect.stringMatching(/agent rate limit/) });
+  }, 60_000);
 
   it('never refuses the repeats for their number, while a sender it owes no answer still is', async () => {
     const { agent, requester, chainFallsSilent } = await curator();
@@ -124,18 +231,17 @@ describe('a join request while the curator cannot read its member list', () => {
     await expect(member.send()).resolves.toMatchObject({ ok: true, alreadyMember: true });
   }, 60_000);
 
-  it('stores a stranger\'s request as pending when the list was read, and keeps it so through a silent repeat', async () => {
+  it('keeps a request that was pending already through a silent repeat', async () => {
     const { requester, chainFallsSilent } = await curator();
     const stranger = await requester('stranger', false);
-
     await expect(stranger.send()).resolves.toMatchObject({ ok: true, status: 'pending' });
-    expect(await stranger.status()).toBe('pending');
 
     const chainAnswers = chainFallsSilent();
-    await expect(stranger.send()).rejects.toMatchObject({ name: 'RetryableJoinAdmissionError' });
-    expect(await stranger.status()).toBe('pending');
+    await expect(stranger.send()).rejects.toMatchObject(UNANSWERED);
+    expect(await stranger.listed()).toBe(true);
     chainAnswers();
     await expect(stranger.send()).resolves.toMatchObject({ ok: true, status: 'pending' });
+    expect(stranger.notices()).toBe(1);
   }, 30_000);
 
   it('does not open a graph on an unread member count, but shows and closes it', async () => {

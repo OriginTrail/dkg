@@ -15,56 +15,64 @@
 import { DEFAULT_PROTOCOL_OUTBOX_MAX_AGE_MS } from '@origintrail-official/dkg-core';
 import { RETRYABLE_JOIN_ADMISSION_ERROR_NAME } from '../context-graph-join-admission-key-read.js';
 
-/** Two per request, its agent and its carrier peer. Beyond that the oldest are forgotten. */
-const MAX_REMEMBERED_SENDERS = 20_000;
+/** Beyond this many requests the oldest are forgotten. */
+const MAX_OWED_REQUESTS = 10_000;
 
-/** Per agent: the graph and its sender, and until when its outbox may repeat the request. */
-const deferredSenders = new WeakMap<object, Map<string, number>>();
-
-const senderKey = (contextGraphId: string, sender: string) => `${contextGraphId}\0${sender.toLowerCase()}`;
-
-function remember(agent: object, key: string): void {
-  let senders = deferredSenders.get(agent);
-  if (senders === undefined) deferredSenders.set(agent, senders = new Map());
-  // Written anew, so the map's order is the order of the last deferral.
-  senders.delete(key);
-  senders.set(key, Date.now() + DEFAULT_PROTOCOL_OUTBOX_MAX_AGE_MS);
-  if (senders.size > MAX_REMEMBERED_SENDERS) senders.delete(senders.keys().next().value!);
+interface JoinRequestSenders {
+  readonly contextGraphId: string;
+  readonly agentAddress: string;
+  readonly carrierPeerId: string;
 }
 
-/** Decide a join request, and remember its senders when it is left unanswered. */
+/** Per agent: the requests still owed an answer, and until when an outbox may repeat them. */
+const owedAnswers = new WeakMap<object, Map<string, { senders: readonly string[]; until: number }>>();
+
+function owedBy(agent: object) {
+  let owed = owedAnswers.get(agent);
+  if (owed === undefined) owedAnswers.set(agent, owed = new Map());
+  return owed;
+}
+
+/** Decide a join request, and remember it for as long as it is left unanswered. */
 export async function decideJoinRequest<T>(
   agent: object,
-  request: { contextGraphId: string; agentAddress: string; carrierPeerId: string },
+  { contextGraphId, agentAddress, carrierPeerId }: JoinRequestSenders,
   decide: () => Promise<T>,
 ): Promise<T> {
+  const owed = owedBy(agent);
+  const senders = [agentAddress.toLowerCase(), carrierPeerId];
+  const key = [contextGraphId, ...senders].join('\0');
+  let unanswered = false;
   try {
     return await decide();
   } catch (error) {
-    if (error instanceof Error && error.name === RETRYABLE_JOIN_ADMISSION_ERROR_NAME) {
-      remember(agent, senderKey(request.contextGraphId, request.agentAddress));
-      remember(agent, senderKey(request.contextGraphId, request.carrierPeerId));
-    }
+    unanswered = error instanceof Error && error.name === RETRYABLE_JOIN_ADMISSION_ERROR_NAME;
     throw error;
+  } finally {
+    // Removed first, so the map's order is the order of the last deferral.
+    owed.delete(key);
+    if (unanswered) {
+      owed.set(key, { senders, until: Date.now() + DEFAULT_PROTOCOL_OUTBOX_MAX_AGE_MS });
+      if (owed.size > MAX_OWED_REQUESTS) owed.delete(owed.keys().next().value!);
+    }
   }
 }
 
 /**
  * Apply a join ingress limit to `sender`, a carrier peer or a requesting
  * agent. Its refusal is final, unless the curator still owes the sender an
- * answer for this graph.
+ * answer. The limits count a sender's requests for all graphs together, so an
+ * answer owed for any of them counts here.
  */
-export function applyJoinIngressLimit<T>(
-  agent: object,
-  contextGraphId: string,
-  sender: string,
-  limit: () => T,
-): T {
+export function applyJoinIngressLimit<T>(agent: object, sender: string, limit: () => T): T {
   try {
     return limit();
   } catch (error) {
-    const key = senderKey(contextGraphId, sender);
-    if (!(error instanceof Error) || (deferredSenders.get(agent)?.get(key) ?? 0) <= Date.now()) throw error;
+    const now = Date.now();
+    const isOwed = [...owedBy(agent).values()].some(({ senders, until }) => (
+      until > now && (senders[0] === sender.toLowerCase() || senders[1] === sender)
+    ));
+    if (!(error instanceof Error) || !isOwed) throw error;
     const unanswered = new Error(error.message, { cause: error });
     unanswered.name = RETRYABLE_JOIN_ADMISSION_ERROR_NAME;
     throw unanswered;

@@ -701,7 +701,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     contextGraphId: string,
     carrierPeerId: string,
   ): () => void {
-    return applyJoinIngressLimit(this, contextGraphId, carrierPeerId, () => (
+    return applyJoinIngressLimit(this, carrierPeerId, () => (
       this.reserveContextGraphJoinIngressSlot(contextGraphId, carrierPeerId)
     ));
   }
@@ -739,7 +739,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     contextGraphId: string,
     agentAddress: string,
   ): void {
-    applyJoinIngressLimit(this, contextGraphId, agentAddress, () => this.chargeContextGraphJoinIngressBuckets([
+    applyJoinIngressLimit(this, agentAddress, () => this.chargeContextGraphJoinIngressBuckets([
       {
         kind: 'cg',
         value: contextGraphId,
@@ -1060,14 +1060,15 @@ export class JoinRequestMethods extends DKGAgentBase {
     carrierPeerId: string,
     options: { ingressReserved?: boolean } = {},
   ): Promise<IncomingJoinRequestDecision> {
-    const sender = { contextGraphId, agentAddress: delegation.agentAddress, carrierPeerId };
-    return decideJoinRequest(this, sender, () => this.createContextGraphJoinAdmission().process({
+    const request = { contextGraphId, agentAddress: delegation.agentAddress, carrierPeerId };
+    return decideJoinRequest(this, request, () => this.createContextGraphJoinAdmission().process({
       contextGraphId,
       delegation,
       requestGeneration: this.getJoinRequestGeneration(delegation),
       agentName,
       carrierPeerId,
       ingressReserved: options.ingressReserved === true,
+      carrierIsThisNode: carrierPeerId === this.peerId,
     }));
   }
 
@@ -1129,6 +1130,9 @@ export class JoinRequestMethods extends DKGAgentBase {
         ),
       getJoinRequestStatus: (contextGraphId, agentAddress) =>
         this.getJoinRequestStatus(contextGraphId, agentAddress),
+      isRejectedJoinRequest: async (contextGraphId, delegation) =>
+        (await this.getStoredJoinRequestGeneration(contextGraphId, delegation.agentAddress, 'rejected'))
+          ?.toLowerCase() === this.getJoinRequestGeneration(delegation),
       hasJoinRequestRecord: (contextGraphId, agentAddress) =>
         this.hasJoinRequestRecord(contextGraphId, agentAddress),
       markJoinRequestApproved: (contextGraphId, agentAddress) =>

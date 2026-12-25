@@ -103,6 +103,7 @@ function harness(keyReads: Array<() => void>, overrides: Partial<ContextGraphJoi
     prepareMemberRefresh: async () => ({}) as PreparedContextGraphAgentInviteMutation,
     commitPreparedMemberRefresh: async () => {},
     getJoinRequestStatus: async () => null,
+    isRejectedJoinRequest: async () => false,
     hasJoinRequestRecord: async () => true,
     markJoinRequestApproved: async () => {},
     flushJoinApprovalDurably: async () => {},
@@ -179,7 +180,8 @@ describe('automatic join admission when the store is busy (#3366)', () => {
     expect(host.getRetryableAdmission(CONTEXT_GRAPH, signed)).toBeNull();
     expect(host.commitPreparedJoinRequestApproval).not.toHaveBeenCalled();
     expect(policyStore.markAutomaticApprovalRepairPending).not.toHaveBeenCalled();
-    expect(host.emitPendingJoinRequest).not.toHaveBeenCalled();
+    // The request is stored and undecided. Its repeat is not new, so the owner hears of it now or never.
+    expect(host.emitPendingJoinRequest).toHaveBeenCalledTimes(1);
     expect(pendingAudit()).toEqual([]);
   });
 
@@ -354,35 +356,18 @@ describe('automatic join admission when the store is busy (#3366)', () => {
 
 describe('join admission when the member list cannot be read', () => {
   const unread = () => { throw new JoinAdmissionMembersUnreadError(CONTEXT_GRAPH, 'chain-access-policy-timeout'); };
-  const LISTS = { member: [OWNER_ADDRESS, AGENT], stranger: [OWNER_ADDRESS] };
 
-  it('stores nothing for an invited agent, and admits it when it asks again', async () => {
-    let list: () => string[] = unread;
-    const storePendingJoinRequest = vi.fn(async () => true);
-    const { host, process, pendingAudit } = harness([ok], {
-      getActiveMembers: async () => list(), storePendingJoinRequest,
+  it('does not finish a recorded approval that the owner has rejected since', async () => {
+    const run = harness([ok], {
+      getActiveMembers: async () => [OWNER_ADDRESS, AGENT], isRejectedJoinRequest: async () => true,
     });
-
-    await expect(process()).rejects.toMatchObject({ name: 'RetryableJoinAdmissionError' });
-    expect(storePendingJoinRequest).not.toHaveBeenCalled();
-    expect(host.emitPendingJoinRequest).not.toHaveBeenCalled();
-    expect(host.markRetryableAdmission).not.toHaveBeenCalled();
-    expect(pendingAudit()).toEqual([]);
-
-    list = () => LISTS.member;
-    await expect(process()).resolves.toMatchObject({ status: 'approved', alreadyMember: true });
-    expect(storePendingJoinRequest).not.toHaveBeenCalled();
-    expect(host.notifyJoinApproval).toHaveBeenCalledTimes(1);
-  });
-
-  it('defers the repair of a recorded approval as well', async () => {
-    const run = harness([ok], { getActiveMembers: async () => unread() });
     run.policyStore.getAutomaticApprovalRepair.mockResolvedValue(
       { policyEpoch: POLICY.updatedAt, actor: OWNER_DID, agentAddress: AGENT } as never,
     );
 
-    await expect(run.process()).rejects.toBeInstanceOf(JoinAdmissionMembersUnreadError);
+    await expect(run.process()).rejects.toThrow(/already rejected/);
     expect(run.policyStore.commitAutomaticApproval).not.toHaveBeenCalled();
+    expect(run.host.notifyJoinApproval).not.toHaveBeenCalled();
   });
 
   it('does not compare the member limit with a count that could not be read', async () => {
@@ -401,7 +386,7 @@ describe('join admission when the member list cannot be read', () => {
     const target = { ownerDid: OWNER_DID, ownerAgentAddress: OWNER_ADDRESS, memberCount: 1 };
     const { host, policyStore, process, pendingAudit } = harness([ok], {
       assertJoinPolicyTarget: async () => (reserved && last === 'count' ? unread() : target),
-      getActiveMembers: async () => (reserved && last === 'list' ? unread() : LISTS.stranger),
+      getActiveMembers: async () => (reserved && last === 'list' ? unread() : [OWNER_ADDRESS]),
     });
     policyStore.reserveAutomaticApproval.mockImplementation(async () => {
       reserved = true;
