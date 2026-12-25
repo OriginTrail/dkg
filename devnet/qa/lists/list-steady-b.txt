@@ -1,0 +1,4 @@
+run hardhat-node 2700 devnet/qa/repeat.sh 10 pnpm --filter @origintrail-official/dkg-chain exec vitest run test/hardhat-node.unit.test.ts
+run kafka 2400 devnet/qa/repeat.sh 5 pnpm --filter @origintrail-official/dkg-kafka-plugin exec vitest run test/kafka-plugin-api.e2e.test.ts
+run large-catalog 1800 DKG_LARGE_CATALOG_ENGINE=oxigraph devnet/qa/repeat.sh 5 pnpm --filter @origintrail-official/dkg-query exec vitest run --config vitest.large-catalog.config.ts
+run gate0-types 900 pnpm typecheck:gate0:rfc64-persistence-lifecycle
