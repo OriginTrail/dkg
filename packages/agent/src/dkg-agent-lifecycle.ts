@@ -4422,13 +4422,14 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             }
             // No peer in the phonebook, as on an Edge: the owner's peer is then
             // the one that approved this node's join, while that approval holds.
+            const known = curatorPeers.length > 0;
             if (
-              curatorPeers.length === 0
-              && this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true
+              this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true
+              && !curatorPeers.includes(remotePeerId)
             ) {
-              if (await this.approvedJoinAsOwner(contextGraphId, structuralAgent, remotePeerId)) return [remotePeerId];
+              if (!known && await this.approvedJoinAsOwner(contextGraphId, structuralAgent, remotePeerId)) return [remotePeerId];
               // Not waited for: the pull from the owner is one of its own.
-              void this.pullFromPrivateGraphOwnerOnceFound(contextGraphId);
+              void this.pullFromPrivateGraphOwnerIfDue(contextGraphId, known);
             }
             return curatorPeers;
           },

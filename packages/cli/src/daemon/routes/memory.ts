@@ -729,8 +729,8 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
         continue;
       }
       // Only the owner's peer serves a private graph's shared memory: find it before the peers are chosen. A peer
-      // the caller names is asked without that, unless this node does not know yet whether it is the owner's.
-      if (canUseSharedMemory && (!peerIdParam || !await privateCuratorPeersForContextGraph(cgId))) {
+      // the caller names is asked without that when this node knows it as the owner's.
+      if (canUseSharedMemory && !(peerIdParam && (await privateCuratorPeersForContextGraph(cgId))?.includes(peerIdParam))) {
         await withTimeout(Promise.resolve(agent.connectPrivateGraphOwner?.(cgId)), PER_PEER_SWM_BUDGET_MS, `Owner lookup for ${cgId}`)
           .catch((err: any) => console.warn(`[shared-memory] catch-up goes on without the owner's peer: ${err?.message ?? String(err)}`));
       }

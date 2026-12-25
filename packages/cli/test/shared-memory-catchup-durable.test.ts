@@ -1288,26 +1288,28 @@ describe('POST /api/shared-memory/catchup durable leg', () => {
       expect(await catchup(graph('own'), own)).not.toHaveProperty('hint');
     });
 
-    it('asks a peer the caller names without looking for the owner, and says when it is not the owner\'s', async () => {
+    it('asks the owner\'s peer that the caller names without looking for it, and says when a named peer is another one', async () => {
       const agent = memberAgent({
         connected: ['private-core', 'private-owner'], owner: ['private-owner'], pull: () => ({ insertedTriples: 3 }),
       });
       const body = await catchup(graph('named'), agent, { peerId: 'private-owner' });
       expect(body).toMatchObject({ ok: true, totalInsertedTriples: 3 });
       expect(body).not.toHaveProperty('hint');
-      const other = await catchup(graph('named'), agent, { peerId: 'private-core' });
-      expect(other.hint).toMatch(/the peer private-core does not belong to the private graph's owner/);
-      expect(other.hint).not.toMatch(/connected/);
       expect(agent.connectPrivateGraphOwner).not.toHaveBeenCalled();
+      const other = await catchup(graph('named'), agent, { peerId: 'private-core' });
+      expect(other.hint).toMatch(/the peer private-core is not among the peers of the private graph's owner that this node knows/);
+      expect(other.hint).not.toMatch(/connected/);
     });
 
-    it('looks for the owner first when it does not know whether the named peer is the owner\'s', async () => {
-      const owner: string[] = [];
+    it.each([
+      ['no peer of the owner', []],
+      ['only the peer that the owner had before', ['private-former']],
+    ])('looks for the owner first when it knows %s and the caller names a peer', async (_known, owner: string[]) => {
       const agent = memberAgent({
         connected: ['private-owner'],
         owner,
         connectPrivateGraphOwner: async () => { owner.push('private-owner'); },
-        pull: () => (owner.length > 0 ? { insertedTriples: 5 } : { insertedTriples: 0, notAsked: NOT_ASKED }),
+        pull: () => (owner.includes('private-owner') ? { insertedTriples: 5 } : { insertedTriples: 0, notAsked: NOT_ASKED }),
       });
       const body = await catchup(graph('named-unknown'), agent, { peerId: 'private-owner' });
       expect(body).toMatchObject({ ok: true, totalInsertedTriples: 5 });

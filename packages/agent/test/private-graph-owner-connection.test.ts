@@ -20,10 +20,12 @@ const GRAPH = `${OWNER}/listed-from-the-start`;
 const OWNER_PEER = '12D3KooWHgiPDA9sub2NCvWnCM1hAgK6YcXZYBzi7hALYMHGtgxm';
 const CORE_PEER = '12D3KooWCoreAAAAAAAA';
 const MEMBER_PEER = '12D3KooWListedMember';
+const PULLED = { insertedTriples: 1, failedPeers: 0, failedPhases: 0, timedOutPhases: 0 };
 
 describe('connecting to the owner of a private graph', () => {
   const agents: DKGAgent[] = [];
   afterEach(async () => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     await Promise.all(agents.splice(0).map(async (agent) => {
       await agent.stop().catch(() => {});
@@ -89,9 +91,9 @@ describe('connecting to the owner of a private graph', () => {
     )).targets.map(({ contextGraphId }) => contextGraphId);
     /** Waits for the look-ups the passes started and did not wait for. */
     const background: Promise<void>[] = [];
-    const pullOnceFound = internals.pullFromPrivateGraphOwnerOnceFound.bind(agent);
-    internals.pullFromPrivateGraphOwnerOnceFound = (graphId: string) => {
-      const run = pullOnceFound(graphId);
+    const pullIfDue = internals.pullFromPrivateGraphOwnerIfDue.bind(agent);
+    internals.pullFromPrivateGraphOwnerIfDue = (graphId: string, ownerIsKnown: boolean) => {
+      const run = pullIfDue(graphId, ownerIsKnown);
       background.push(run);
       return run;
     };
@@ -159,7 +161,7 @@ describe('connecting to the owner of a private graph', () => {
   it('pulls from an owner that was connected before the phonebook named it', async () => {
     const h = await createMember();
     h.connected.add(OWNER_PEER);
-    const pull = vi.spyOn(h.internals, 'syncSharedMemoryFromPeerDetailed').mockResolvedValue({ insertedTriples: 1 });
+    const pull = vi.spyOn(h.internals, 'syncSharedMemoryFromPeerDetailed').mockResolvedValue(PULLED);
     // The sync of the connection itself: the owner is not known yet.
     expect(await h.plan(OWNER_PEER)).toEqual([]);
     await vi.waitFor(() => expect(pull).toHaveBeenCalledTimes(1));
@@ -167,9 +169,63 @@ describe('connecting to the owner of a private graph', () => {
     expect(h.dials).toEqual([]);
   });
 
+  /** Passes over the Core, each after the pause of the one before. */
+  const passes = async (h: Awaited<ReturnType<typeof createMember>>, count: number) => {
+    for (let pass = 0; pass < count; pass += 1) {
+      await h.plan(CORE_PEER);
+      await h.settled();
+      vi.setSystemTime(Date.now() + 60_000);
+    }
+  };
+
+  it('connects to an owner whose profile arrives after a look-up in vain', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const h = await createMember({ listed: false });
+    await passes(h, 1);
+    expect(h.dials).toEqual([]);
+    await h.listOwner();
+    await passes(h, 2);
+    expect(h.dials).toEqual([OWNER_PEER]);
+  });
+
+  it('pulls from a connected owner whose profile arrives after a look-up in vain, once', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const h = await createMember({ listed: false });
+    h.connected.add(OWNER_PEER);
+    const pull = vi.spyOn(h.internals, 'syncSharedMemoryFromPeerDetailed').mockResolvedValue(PULLED);
+    await passes(h, 1);
+    expect(pull).not.toHaveBeenCalled();
+    await h.listOwner();
+    await passes(h, 3);
+    expect(pull).toHaveBeenCalledExactlyOnceWith(OWNER_PEER, [GRAPH], { source: 'reconcile' });
+  });
+
+  it.each([
+    ['broke off', { ...PULLED, insertedTriples: 0, failedPhases: 1 }],
+    ['ran out of time', { ...PULLED, timedOutPhases: 1 }],
+    ['found no free slot', { ...PULLED, insertedTriples: 0, deferredBackpressure: 1 }],
+  ])('pulls again from a connected owner when the pull %s, three times at most', async (_how, inVain) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const h = await createMember();
+    h.connected.add(OWNER_PEER);
+    const pull = vi.spyOn(h.internals, 'syncSharedMemoryFromPeerDetailed').mockResolvedValue(inVain);
+    await passes(h, 2);
+    expect(pull).toHaveBeenCalledTimes(2);
+    pull.mockResolvedValueOnce(PULLED);
+    await passes(h, 3);
+    expect(pull).toHaveBeenCalledTimes(3);
+
+    // For a graph that never gets a complete answer, too, the regular passes take over.
+    const other = await createMember();
+    other.connected.add(OWNER_PEER);
+    const pullInVain = vi.spyOn(other.internals, 'syncSharedMemoryFromPeerDetailed').mockResolvedValue(inVain);
+    await passes(other, 6);
+    expect(pullInVain).toHaveBeenCalledTimes(3);
+  });
+
   it('leaves the pull from an owner it connected to itself to that connection', async () => {
     const h = await createMember();
-    const pull = vi.spyOn(h.internals, 'syncSharedMemoryFromPeerDetailed').mockResolvedValue({ insertedTriples: 1 });
+    const pull = vi.spyOn(h.internals, 'syncSharedMemoryFromPeerDetailed').mockResolvedValue(PULLED);
     await h.plan(CORE_PEER);
     await h.settled();
     expect(h.dials).toEqual([OWNER_PEER]);

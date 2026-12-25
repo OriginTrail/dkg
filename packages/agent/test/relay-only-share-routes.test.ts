@@ -287,6 +287,22 @@ describe('the owner peers of a graph', () => {
     expect(resolve).toHaveBeenCalledTimes(2);
   });
 
+  it('are looked up without the pause of a look-up that ran when they were forgotten', async () => {
+    let answer!: (peerIds: string[]) => void;
+    const resolve = vi.fn(() => new Promise<string[]>((done) => { answer = done; }));
+    const owners = new GraphOwnerPeers(resolve, () => 0);
+    const overtaken = owners.lookUp(GRAPH);
+    owners.forget(GRAPH);
+    answer([]);
+    await expect(overtaken).resolves.toEqual([]);
+    expect(owners.lookedUpLately(GRAPH)).toBe(false);
+
+    const next = owners.of(GRAPH);
+    answer([OWNER_1]);
+    await expect(next).resolves.toEqual([OWNER_1]);
+    expect(owners.lookedUpLately(GRAPH)).toBe(true);
+  });
+
   it('let a peer a connection failed to be tried again after the pause', () => {
     let now = 0;
     const owners = new GraphOwnerPeers(async () => [OWNER_1], () => now);

@@ -156,6 +156,8 @@ export class GraphOwnerPeers {
   readonly #now: () => number;
   readonly #byGraph = new Map<string, { readonly at: number; readonly peerIds: readonly string[] }>();
   readonly #failedAt = new Map<string, number>();
+  /** The latest look-up of each graph while it runs, until {@link forget}: only its answer is kept. */
+  readonly #running = new Map<string, object>();
 
   constructor(
     resolve: (contextGraphId: string, signal?: AbortSignal) => Promise<readonly string[]>,
@@ -181,7 +183,11 @@ export class GraphOwnerPeers {
 
   /** The owner's peers, looked up now whatever is remembered; the answer is what {@link of} reuses. */
   async lookUp(contextGraphId: string, signal?: AbortSignal): Promise<readonly string[]> {
+    const lookUp = {};
+    this.#running.set(contextGraphId, lookUp);
     const peerIds = await this.#resolve(contextGraphId, signal).catch((): readonly string[] => []);
+    if (this.#running.get(contextGraphId) !== lookUp) return peerIds;
+    this.#running.delete(contextGraphId);
     this.#byGraph.delete(contextGraphId);
     if (this.#byGraph.size >= MAX_CACHED_GRAPHS) this.#byGraph.delete(this.#byGraph.keys().next().value as string);
     this.#byGraph.set(contextGraphId, { at: this.#now(), peerIds });
@@ -194,9 +200,10 @@ export class GraphOwnerPeers {
     return cached !== undefined && this.#now() - cached.at < GRAPH_OWNER_RETRY_AFTER_MS;
   }
 
-  /** Something changed that can make the owner known: the next look-up does not wait for the pause. */
+  /** Something changed that can make the owner known: the next look-up does not wait for the pause, also not for that of one that runs now. */
   forget(contextGraphId: string): void {
     this.#byGraph.delete(contextGraphId);
+    this.#running.delete(contextGraphId);
   }
 
   mayConnect(peerId: string): boolean {

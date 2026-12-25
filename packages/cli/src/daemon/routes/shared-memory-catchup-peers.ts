@@ -57,7 +57,7 @@ export function swmNobodyAskedHint(input: {
   let reason = 'the peer of the private graph\'s owner is not known, and no connected peer supports the sync.';
   if (ownerPeerIds !== undefined) {
     if (namedPeerId !== undefined && !ownerPeerIds.includes(namedPeerId)) {
-      reason = `the peer ${namedPeerId} does not belong to the private graph's owner.`;
+      reason = `the peer ${namedPeerId} is not among the peers of the private graph's owner that this node knows.`;
     } else if (ownerPeerIds.some((peerId) => connectedPeerIds.includes(peerId))) {
       reason = 'the connected peer of the private graph\'s owner does not support the sync.';
     } else {

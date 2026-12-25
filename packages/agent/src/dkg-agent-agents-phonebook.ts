@@ -22,6 +22,7 @@ import {
 import { isWorkspaceAgentEncryptionKeyMissingError, resolveWorkspaceAgentRecipientKeys, type PublishResult } from '@origintrail-official/dkg-publisher';
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
 import { agentProfileResendsFor, AgentProfileResends } from './p2p/agent-profile-resends.js';
+import { rememberBounded } from './bounded-map.js';
 import { SWM_RECIPIENT_KEY_FETCH_WAIT_MS } from './dkg-agent-constants.js';
 import { AGENT_REGISTRY_CONTEXT_GRAPH } from './profile.js';
 import { resolveBooleanSwitch } from './sync/backpressure.js';
@@ -46,8 +47,37 @@ const PEER_PROFILE_PULL_TIMEOUT_MS = 60_000;
 const AGENT_CURRENT_PEERS_LIMIT = 64;
 /** Time limit for the search for a private graph's owner and the connection to it, a phonebook fetch included. */
 const PRIVATE_GRAPH_OWNER_TIMEOUT_MS = 60_000;
+/** What came of the search for a private graph's owner. */
+export interface PrivateGraphOwnerSearch {
+  /** The owner's peers that were connected already: a new connection starts a sync of its own, one that was there does not. */
+  readonly connectedBefore: readonly string[];
+  /** There is an owner to pull from, and none of its peers could be reached. */
+  readonly unreached: boolean;
+}
 /** Per agent: the graphs whose owner is being looked for. */
-const privateGraphOwnerLookups = new WeakMap<object, Map<string, Promise<readonly string[]>>>();
+const privateGraphOwnerLookups = new WeakMap<object, Map<string, Promise<PrivateGraphOwnerSearch>>>();
+/** Per agent: private graphs that wait for a pull from their owner, and how many pulls were in vain. */
+const privateGraphOwnerPullsDue = new WeakMap<object, Map<string, number>>();
+const OWNER_PULLS_DUE_MAX = 1_024;
+/** After this many pulls in vain, the regular passes over the owner's peer are enough. */
+const OWNER_PULL_ATTEMPTS = 3;
+
+/** Pulls a private graph from its owner's peers. Whether one of them gave a complete answer; also true without a peer to ask. */
+async function pullPrivateGraphFrom(agent: DKGAgent, peerIds: readonly string[], contextGraphId: string): Promise<boolean> {
+  const ctx = createOperationContext('sync');
+  let complete = peerIds.length === 0;
+  for (const peerId of peerIds) {
+    try {
+      if (!await agent.ensurePeerAdmittedForRecovery(peerId, ctx, 'Private graph owner')) continue;
+      const pull = await agent.syncSharedMemoryFromPeerDetailed(peerId, [contextGraphId], { source: 'reconcile' });
+      const inVain = pull.failedPeers + pull.failedPhases + pull.timedOutPhases + (pull.deferredBackpressure ?? 0);
+      if (inVain === 0 && pull.notAsked === undefined) complete = true;
+    } catch (error) {
+      agent['log'].debug(ctx, `Could not pull "${contextGraphId}" from its owner ${peerId.slice(-8)}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return complete;
+}
 
 export class AgentsPhonebookMethods extends DKGAgentBase {
   /**
@@ -125,11 +155,13 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
     contextGraphId: string,
     agentAddress: string,
     callerAgentAddress?: string,
+    { ofRequest = false }: { readonly ofRequest?: boolean } = {},
   ): Promise<void> {
     try {
-      await this.assertContextGraphOwner(contextGraphId, callerAgentAddress, 'manage members');
-      if ((await this.getCgMeta(contextGraphId)).accessPolicy !== 'private' && !await this.isPrivateContextGraph(contextGraphId)) return;
       const wallet = ethers.getAddress(agentAddress);
+      await this.assertContextGraphOwner(contextGraphId, callerAgentAddress, 'manage members');
+      if (ofRequest && !await this.loadPendingJoinDelegation(contextGraphId, wallet)) return;
+      if ((await this.getCgMeta(contextGraphId)).accessPolicy !== 'private' && !await this.isPrivateContextGraph(contextGraphId)) return;
       const unknown = await resolveWorkspaceAgentRecipientKeys(this.store, wallet)
         // Only an unknown key is worth a look: not a store that can't answer.
         .then(() => false, isWorkspaceAgentEncryptionKeyMissingError);
@@ -212,25 +244,26 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
    * that approved this node's join is connected, on the owner's own node, and
    * for a graph with pinned providers. Calls for one graph share one lookup.
    *
-   * Answers with the owner's peers that were connected already: a connection
-   * made here starts a sync of its own, one that was there does not. Never throws.
+   * Never throws.
    */
-  connectPrivateGraphOwner(this: DKGAgent, contextGraphId: string): Promise<readonly string[]> {
-    const lookups = privateGraphOwnerLookups.get(this) ?? new Map<string, Promise<readonly string[]>>();
+  connectPrivateGraphOwner(this: DKGAgent, contextGraphId: string): Promise<PrivateGraphOwnerSearch> {
+    const lookups = privateGraphOwnerLookups.get(this) ?? new Map<string, Promise<PrivateGraphOwnerSearch>>();
     privateGraphOwnerLookups.set(this, lookups);
     const running = lookups.get(contextGraphId);
     if (running) return running;
-    const lookup = (async (): Promise<readonly string[]> => {
+    const lookup = (async (): Promise<PrivateGraphOwnerSearch> => {
       const owner = deriveCuratorDidFromCgId(contextGraphId)?.slice(AGENT_DID_PREFIX.length);
       if (
         owner === undefined
         || this.resolveRfc64CompleteSwmProviderPeerIdsV1(contextGraphId).length > 0
         || !(await this.isPrivateContextGraph(contextGraphId))
-      ) return [];
+      ) return { connectedBefore: [], unreached: false };
       const ports = this.graphOwnerConnectionPortsV1();
       const member = this.localApprovedAgentByCG.get(contextGraphId);
       const approver = member && (await this.readRequesterJoinRequestState(contextGraphId, member))?.curatorPeerId;
-      if (approver && ports.isConnected(approver) && await this.approvedJoinAsOwner(contextGraphId, owner, approver)) return [];
+      if (approver && ports.isConnected(approver) && await this.approvedJoinAsOwner(contextGraphId, owner, approver)) {
+        return { connectedBefore: [], unreached: false };
+      }
       let dialled = false;
       const owners = await connectToGraphOwner({
         ...ports,
@@ -241,29 +274,31 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
             && this.waitForSyncProtocol({ toString: () => peerId }, signal);
         },
       }, contextGraphId, { timeoutMs: PRIVATE_GRAPH_OWNER_TIMEOUT_MS });
-      return dialled ? [] : owners;
-    })().catch((): readonly string[] => []).finally(() => lookups.delete(contextGraphId));
+      return { connectedBefore: dialled ? [] : owners, unreached: owners.length === 0 };
+    })().catch(() => ({ connectedBefore: [], unreached: true })).finally(() => lookups.delete(contextGraphId));
     lookups.set(contextGraphId, lookup);
     return lookup;
   }
 
   /**
-   * For a background pass that does not know a private graph's owner: connect to
-   * the owner, and pull the graph from an owner that was connected already. One
-   * lookup per graph and pause, however many peers the passes go through; a new
+   * For a background pass over a private graph: when this node does not know a
+   * peer of the graph's owner, look for the owner, connect to it, and pull the
+   * graph from an owner that was connected already. That stays due until it is
+   * done, also when the owner becomes known some other way. One look-up per
+   * graph and pause, however many peers the passes go through; a new
    * subscription ends the pause. Never throws.
    */
-  async pullFromPrivateGraphOwnerOnceFound(this: DKGAgent, contextGraphId: string): Promise<void> {
+  async pullFromPrivateGraphOwnerIfDue(this: DKGAgent, contextGraphId: string, ownerIsKnown: boolean): Promise<void> {
+    const due = privateGraphOwnerPullsDue.get(this) ?? new Map<string, number>();
+    privateGraphOwnerPullsDue.set(this, due);
+    if (!ownerIsKnown && !due.has(contextGraphId)) rememberBounded(due, contextGraphId, 0, OWNER_PULLS_DUE_MAX);
+    if (!due.has(contextGraphId)) return;
     if (privateGraphOwnerLookups.get(this)?.has(contextGraphId) || this.graphOwnerPeers().lookedUpLately(contextGraphId)) return;
-    const ctx = createOperationContext('sync');
-    for (const peerId of await this.connectPrivateGraphOwner(contextGraphId)) {
-      try {
-        if (!await this.ensurePeerAdmittedForRecovery(peerId, ctx, 'Private graph owner')) continue;
-        await this.syncSharedMemoryFromPeerDetailed(peerId, [contextGraphId], { source: 'reconcile' });
-      } catch (error) {
-        this.log.debug(ctx, `Could not pull "${contextGraphId}" from its owner ${peerId.slice(-8)}: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
+    const { connectedBefore, unreached } = await this.connectPrivateGraphOwner(contextGraphId);
+    if (unreached) return;
+    const attempts = (due.get(contextGraphId) ?? 0) + 1;
+    if (await pullPrivateGraphFrom(this, connectedBefore, contextGraphId) || attempts >= OWNER_PULL_ATTEMPTS) due.delete(contextGraphId);
+    else due.set(contextGraphId, attempts);
   }
 
   /**

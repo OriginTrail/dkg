@@ -2238,9 +2238,7 @@ export class JoinRequestMethods extends DKGAgentBase {
   async approveJoinRequest(this: DKGAgent, contextGraphId: string, agentAddress: string, callerAgentAddress?: string): Promise<void> {
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
     // A request can come without its agent's key: from an older node, or for an agent whose keys the sender does not hold.
-    if (await this.loadPendingJoinDelegation(contextGraphId, agentAddress)) {
-      await this.lookUpRecipientKeyBeforeAdmission(contextGraphId, agentAddress, callerAgentAddress);
-    }
+    await this.lookUpRecipientKeyBeforeAdmission(contextGraphId, agentAddress, callerAgentAddress, { ofRequest: true });
     return this.withContextGraphJoinAdmissionLock(contextGraphId, (admissionLockToken) =>
       withCuratorJoinRequestStoreLock(this, key, () =>
         this.commitJoinRequestApproval(

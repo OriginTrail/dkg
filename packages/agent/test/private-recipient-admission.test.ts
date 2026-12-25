@@ -93,6 +93,13 @@ describe('private participant readiness at common admission boundary', () => {
     // Without a request there is nothing to look up.
     await expect(agent.approveJoinRequest(graph, member.agentAddress, owner.agentAddress)).rejects.toThrow(/No pending join request/);
     expect(lookUp).not.toHaveBeenCalled();
+    // The request is read only for the graph's owner, and only for an address.
+    const readRequest = vi.spyOn(agent, 'loadPendingJoinDelegation');
+    const refused = [[member.agentAddress, member.agentAddress], ['not an address', owner.agentAddress]] as const;
+    for (const [address, caller] of refused) {
+      await agent.lookUpRecipientKeyBeforeAdmission(graph, address, caller, { ofRequest: true });
+    }
+    expect(readRequest).not.toHaveBeenCalled();
 
     await agent.storePendingJoinRequest(graph, await signAgentDelegation({
       agentAddress: member.agentAddress,
