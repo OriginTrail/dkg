@@ -340,4 +340,11 @@ export class StorageReadMethods extends EVMChainAdapterBase {
     );
     return author;
   }
+
+  async getKnowledgeAssetVersionAuthor(kaId: bigint, version: bigint): Promise<string> {
+    await this.init();
+    return this.readContract<string>(
+      this.requireKCStorage(), 'kas.getMerkleRootAuthorByIndex', 'getMerkleRootAuthorByIndex', kaId, version - 1n,
+    );
+  }
 }

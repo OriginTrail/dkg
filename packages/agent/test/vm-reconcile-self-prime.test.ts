@@ -915,8 +915,8 @@ describe('GH #1098 — VM reconcile sweep self-primes onChainId for a pre-subscr
 
     const resolveOnChainId = vi.spyOn(chain, 'resolveContextGraphIdByNameHash')
       .mockResolvedValue(298n);
+    // The mock reports no block height, so the watermark moves in the same pass.
     chain.getContextGraphKCCount = vi.fn(async () => 1n);
-    Object.assign(chain, { getBlockNumber: vi.fn(async () => 100) });
     const reconcileOrdinal = vi.fn(async (
       _localCgId: string,
       _onChainCgId: bigint,

@@ -1496,14 +1496,13 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     }
   }
 
-  // GET /api/context-graphs/pending-redeliveries — operator diagnostic for
-  // join-approvals currently stuck in the retry queue across all curated CGs.
-  // Useful for "is anyone still waiting on an approval that failed to deliver?"
-  // dashboards. Read-only; the actual retry firing happens via the periodic
-  // tick + on-connect listener inside the agent.
+  // GET /api/context-graphs/pending-redeliveries — join approvals that have not
+  // reached the member yet and wait in the messenger's outbox, for the graphs
+  // whose join requests the caller may list. Read-only; the outbox tries again
+  // by itself, and redeliver-approval above does it at once.
   if (req.method === "GET" && path === '/api/context-graphs/pending-redeliveries') {
     try {
-      const entries = agent.listPendingJoinApprovalRetries();
+      const entries = await agent.listPendingJoinApprovalRetries(requestAgentAddress);
       return jsonResponse(res, 200, { pending: entries });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2116,7 +2115,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           syncMode: effectiveSyncMode,
           catchup: {
             status: existingJob.status,
-            includeWorkspace: existingJob.includeWorkspace,
+            includeWorkspace: existingJob.includeWorkspace, includeSharedMemory: existingJob.includeWorkspace,
             jobId: existingJob.jobId,
           },
         }));
@@ -2173,7 +2172,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           syncMode: effectiveSyncMode,
           catchup: {
             status: "done",
-            includeWorkspace: shouldSyncSharedMemory,
+            includeWorkspace: shouldSyncSharedMemory, includeSharedMemory: shouldSyncSharedMemory,
             jobId,
           },
         }));
@@ -2247,7 +2246,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       syncMode: effectiveSyncMode,
       catchup: {
         status: "queued",
-        includeWorkspace: shouldSyncSharedMemory,
+        includeWorkspace: shouldSyncSharedMemory, includeSharedMemory: shouldSyncSharedMemory,
         jobId,
       },
     }));

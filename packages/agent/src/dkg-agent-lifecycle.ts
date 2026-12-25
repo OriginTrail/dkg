@@ -217,6 +217,7 @@ import  {
   mergeSamePeerSharedMemoryDiagnostics,
   recordSharedMemoryPhaseFailure,
 } from './sync/shared-memory-diagnostics.js';
+import { recordSharedMemorySyncError } from './sync/requester/shared-memory-error-accounting.js';
 import {
   createSelectedSwmMetaFetcher,
   type SelectedSwmMetaFetcher,
@@ -262,6 +263,7 @@ import type {
 } from './sync/shared-memory-freshness.js';
 import {
   formatPrivateRecoverySkip,
+  privateRecoveryNotAsked,
   planPrivateRecoverySource,
 } from './sync/private-recovery-source-planner.js';
 import { mapWithConcurrency } from './map-with-concurrency.js';
@@ -1039,6 +1041,8 @@ function jitteredIntervalMs(intervalMs: number, ratio: number | undefined): numb
 
 type SharedMemorySyncContextGraphPlan = {
   readonly targets: readonly Readonly<Rfc64SwmRecoveryTargetV1>[];
+  /** Why the peer is not asked for a private graph that was left out. */
+  readonly notAsked?: string;
 };
 
 function sharedMemoryPlanContextGraphIds(
@@ -4303,6 +4307,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // AND pollutes the curator back (proven on devnet). PUBLIC CGs keep the union path
     // (correct for cold-start / empty target).
     const targets: Rfc64SwmRecoveryTargetV1[] = [];
+    let notAsked: string | undefined;
     // Memoized agent-registry lookup: resolve a curator WALLET -> its libp2p peer
     // via the AGENTS registry (the authoritative agent->peer map), bypassing the
     // dkg:curator/dkg:creator `_meta` triples — a member that pre-created the CG
@@ -4407,6 +4412,16 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               cachedAgents = undefined;
               curatorPeers = await resolveAgentPeers(structuralAgent);
             }
+            // No peer in the phonebook, as on an Edge: the owner's peer is then
+            // the one that approved this node's join, while that approval holds.
+            if (
+              curatorPeers.length === 0
+              && this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true
+            ) {
+              if (await this.approvedJoinAsOwner(contextGraphId, structuralAgent, remotePeerId)) return [remotePeerId];
+              // Not waited for: the connection to the owner starts a sync of its own.
+              void this.connectPrivateGraphOwner(contextGraphId);
+            }
             return curatorPeers;
           },
           resolveLegacyCuratorPeer: async () => {
@@ -4434,6 +4449,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             remotePeerId,
           );
           this.log[skipLog.level](ctx, skipLog.message);
+          notAsked = privateRecoveryNotAsked(recoverySource) ?? notAsked;
         }
         continue;
       }
@@ -4462,7 +4478,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       targets.push({ contextGraphId, lane: 'selected-public' });
     }
     return enforceRfc64CompleteProviderAuthority(
-      { targets },
+      { targets, ...(notAsked === undefined ? {} : { notAsked }) },
       remotePeerId,
       (contextGraphId) => this.resolveRfc64CompleteSwmProviderPeerIdsV1(contextGraphId),
       (contextGraphId, peerId) => this.log.debug(
@@ -6298,11 +6314,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             } catch (error) {
               if (getSyncBackpressureBusyError(error)) throw error;
               this.log.warn(ctx, `Curator-recovery for private CG "${contextGraphId}" from ${remotePeerId} failed: ${error instanceof Error ? error.message : String(error)}`);
-              return {
-                ...emptySharedMemorySyncResult(),
-                failedPeers: 1,
-                backoffWorthyFailures: 1,
-              };
+              // A refusal concerns this graph alone: the peer is not paused for it.
+              const result = emptySharedMemorySyncResult();
+              recordSharedMemorySyncError(result, error);
+              return result;
             }
           },
         });
@@ -6367,10 +6382,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         }),
         // Mirrors the durable fanout: a failed CG round is already recorded in
         // the merged counters and must not cost the remaining CGs their turn.
-        // `failedPeers` is the peer-never-responded signal on the public lane;
-        // the private curator-recovery lane also reports it for its whole-round
-        // failures, which the consecutive-failure guard bounds instead of
-        // aborting on the first one.
+        // `failedPeers` is the peer-never-responded signal on both lanes, which
+        // the consecutive-failure guard bounds instead of aborting on the first
+        // one. A refused private recovery is an answer and doesn't count here.
         isPeerTransportFailure: (part) => Boolean(
           stopOnBackoffWorthyFailure && part.failedPeers > 0,
         ),
@@ -6391,7 +6405,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             `Selected RFC-64 SWM continuation from ${remotePeerId.slice(-8)} stopped on local backpressure`,
           );
         }
-        return execution(initialSummary, completedTargetKeys);
+        return execution(
+          work.length === 0 && plan.notAsked ? { ...initialSummary, notAsked: plan.notAsked } : initialSummary,
+          completedTargetKeys,
+        );
       }
 
       const continuationExecution = await runSelectedSwmContinuations({
@@ -6678,6 +6695,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
 
     return runSyncSingleFlight(this, singleFlightKey, async (): Promise<ContextGraphCatchupResult> => {
       const isPrivateContextGraph = await this.isPrivateContextGraph(contextGraphId);
+      if (isPrivateContextGraph && includeSharedMemory && mode === 'foreground') await this.connectPrivateGraphOwner(contextGraphId);
 
       const preferredPeerId = await this.resolvePreferredSyncPeerId(contextGraphId);
       if (preferredPeerId && await this.ensurePeerAdmittedForRecovery(preferredPeerId, ctx, 'Preferred catchup peer')) {

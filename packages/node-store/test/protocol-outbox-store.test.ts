@@ -49,4 +49,23 @@ describe('SqliteProtocolOutboxStore inspection reads', () => {
     expect(store.duePage(10_000, 0)).toEqual([]);
     expect(store.duePage(10_000, 5)).toHaveLength(1);
   });
+
+  it('reports an attempt whose commit failed, and leaves the entry as it was', () => {
+    store.enqueue('peer-a', PROTO, 'm-1', new Uint8Array([1]), 'timeout', 1_000);
+    // A full disk refuses the commit, after the statement has returned its row. A reference that is
+    // checked only at the commit fails at the same moment.
+    db.db.pragma('foreign_keys = ON');
+    db.db.exec(`
+      CREATE TABLE test_room (id INTEGER PRIMARY KEY);
+      CREATE TABLE test_save (room INTEGER REFERENCES test_room(id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TRIGGER test_refuse_commit AFTER UPDATE ON protocol_outbox
+      BEGIN INSERT INTO test_save VALUES (1); END;
+    `);
+    const again = () => store.enqueue('peer-a', PROTO, 'm-1', new Uint8Array([1]), 'reset', 2_000);
+    expect(again).toThrow(/constraint failed/i);
+    expect(store.getEntry('peer-a', PROTO, 'm-1')).toMatchObject({ attempts: 1, lastError: 'timeout' });
+
+    db.db.exec('DROP TRIGGER test_refuse_commit');
+    expect(again()).toMatchObject({ attempts: 2, lastError: 'reset' });
+  });
 });
