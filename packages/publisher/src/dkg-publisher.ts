@@ -21,6 +21,7 @@ import { assertExpectedKaSlotMatchesLifecycle, assertExpectedKaSlotMatchesAlloca
 import { assertKaSlotOwnershipAvailable, assertionAllocationLockKey } from './assertion-ka-slot-ownership.js';
 import { assertWorkingMemoryLifecycleMutable, explainDiscardRefusal } from './working-memory-lifecycle.js';
 import { PublishedSnapshotRetirement } from './published-snapshot-retirement.js';
+import { newerCatalogShareVersion } from './newer-catalog-share.js';
 import type { Quad, SharedMemoryGraphScope, TripleStore } from '@origintrail-official/dkg-storage';
 import type { AuthorSigner, ChainAdapter, OnChainPublishResult, AddBatchToContextGraphParams } from '@origintrail-official/dkg-chain';
 import { createWriteAheadHook } from './publisher-write-ahead.js';
@@ -7195,7 +7196,8 @@ export class DKGPublisher implements Publisher {
    * holds the per-KA SWM write lock and runs only while the head it finds is
    * at or below that version: a newer head keeps its graph, operation rows,
    * snapshot and StorageACK copies, and so does a head that cannot be
-   * resolved (returning false). Without a version the caller must hold that lock and
+   * resolved (returning false). A newer share that the signed catalog brought
+   * has no head; its seal and content keep it. Without a version the caller must hold that lock and
    * have ruled out a newer head itself.
    */
   async clearPublishedKnowledgeAssetSwm(
@@ -7251,6 +7253,12 @@ export class DKGPublisher implements Publisher {
             `Kept graph-scoped KA SWM ${kaScope.ual} after finalized version ${finalizedVersion}: ` +
               `its head is at version ${headResolution.head.assertionVersion}`,
           );
+          return true;
+        }
+        const newerShare = await newerCatalogShareVersion(this.store, { contextGraphId, subGraphName, scope: kaScope }, finalizedVersion);
+        if (newerShare !== undefined) {
+          this.log.info(ctx, `Kept graph-scoped KA SWM ${kaScope.ual} after finalized version ${finalizedVersion}: ` +
+            `the catalog has shared version ${newerShare}`);
           return true;
         }
         return this.clearPublishedKnowledgeAssetSwmUnlocked(contextGraphId, scope, subGraphName, ctx, kaScope).then(() => true);

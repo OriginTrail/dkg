@@ -208,7 +208,8 @@ All notable changes to the DKG V10 node are documented here. The format is based
   member shared into the root of the graph. The curator's node now also uses
   the author's seal that arrived with the signed catalog, after it has checked
   the signature and the content. Before, the publish answered
-  `409 ASSERTION_AUTHOR_NOT_RESIDENT`. (#1780)
+  `409 ASSERTION_AUTHOR_NOT_RESIDENT`. A newer version that the member shares
+  while the publish waits for the chain stays in shared memory. (#1780)
 - The new owner of an asset can update it with `POST /api/update`. Before, the
   node refused every signature but the first author's, also after the asset had
   changed hands. The UAL stays the same, and only the address that owns the
