@@ -339,6 +339,7 @@ export default defineConfig({
           'test/async-promote-swm-pointer-recovery.test.ts',
           // A seller's offer through several versions: real agent, publisher and store, a chain without a node. No hardhat.
           'test/marketplace-offer-renewal.test.ts',
+          'test/marketplace-offer-stopped-node.test.ts',
           'test/async-promote-bookkeeping-recovery.test.ts',
           'test/async-promote-queue-e2e.test.ts',
           'test/knowledge-assets-1116-share-errors.test.ts',

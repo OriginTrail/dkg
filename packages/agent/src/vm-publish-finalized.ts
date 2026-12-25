@@ -11,8 +11,17 @@ import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '
 import { validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, assertionLifecycleWriteLockKey, withKeyedLocks, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
+import { finishConfirmedPublish } from './finish-confirmed-publish.js';
 
 export class FinalizedVmPublishMethods extends DKGAgentBase {
+  /** Mark an asset of the default agent as published when the chain confirmed it and only that step is missing. */
+  async finishConfirmedPublish(this: DKGAgent, contextGraphId: string, name: string): Promise<boolean> {
+    return finishConfirmedPublish(
+      { store: this.store, writeLocks: this.writeLocks, stampPublishedLifecycle: this.publishedNamedKaVmLifecycleWriter },
+      { contextGraphId, name, agentAddress: this.defaultAgentAddress ?? this.peerId },
+    );
+  }
+
   async publishFromFinalizedAssertion(this: DKGAgent,
     contextGraphId: string,
     name: string,
