@@ -577,11 +577,12 @@ describe('the memory of missing assets', () => {
   it('asks a peer that had an asset and gives no answer for one more after half a minute, then after longer and longer pauses', () => {
     const assets = memory(), all = Array.from({ length: 30 }, (_, ordinal) => target(ordinal)), others = all.slice(1);
     for (const asset of all) missing(assets, 4 * HOUR, asset, ['holder', 'other']);
-    clock.now = 6 * HOUR; assets.noteFound(target(0), 'holder', true); clock.now += 1;
+    clock.now = 6 * HOUR; assets.noteAsked(target(0), 'holder'); assets.noteFound(target(0), 'holder', true); clock.now += 1;
     const next = () => planned(assets, ['holder', 'other'], others);
     const toHolder = () => next().filter((question) => question.endsWith('holder')).map((question) => target(Number(question.split(' ')[0])));
-    expect(next()).toEqual(others.slice(0, IN_ONE_PASS).map(({ ordinal }) => `${ordinal} holder`));
-    // Two questions of one pass without an answer are one pause, and the other peer has its turns meanwhile.
+    // The other peer has one turn beside them.
+    expect(next()).toEqual([...others.slice(0, IN_ONE_PASS).map(({ ordinal }) => `${ordinal} holder`), `${IN_ONE_PASS + 1} other`]);
+    // Two questions of one pass without an answer are one pause, and the other peer has all turns meanwhile.
     assets.noteAsked(target(1), 'holder'); assets.noteAsked(target(2), 'holder');
     expect(next()).toEqual(['1 other', '2 other', '3 other', '4 other']);
     for (const seconds of [30, 60, 120, 240, 480, 900, 900]) {
@@ -594,6 +595,41 @@ describe('the memory of missing assets', () => {
     expect(toHolder()).toHaveLength(IN_ONE_PASS);
     assets.noteAsked(target(4), 'holder'); clock.now += 30_000;
     expect(toHolder()).toHaveLength(1);
+  });
+
+  it('asks a peer that has every second asset for each of them once in a delivery, and again only without an answer', () => {
+    const assets = memory(), peers = ['a', 'b'], left = new Set(Array.from({ length: 80 }, (_, ordinal) => ordinal)), count = new Map<number, number>();
+    for (const ordinal of left) missing(assets, 4 * HOUR, target(ordinal), peers);
+    clock.now += MINUTE; assets.noteFound(target(0), 'b', true); left.delete(0);
+    const next = () => planned(assets, peers, [...left].map((ordinal) => target(ordinal))).map((question) => Number(question.split(' ')[0]));
+    clock.now += 1;
+    for (let pass = next(), passes = 0; pass.length > 0 && passes < 100; pass = next(), passes += 1) {
+      for (const ordinal of pass) {
+        clock.now += 1_000; count.set(ordinal, (count.get(ordinal) ?? 0) + 1);
+        // It gives no answer to one question, once.
+        if (ordinal === 7 && count.get(ordinal) === 1) { assets.noteAsked(target(ordinal), 'b'); clock.now += 30_000; continue; }
+        if (ordinal % 2) { ask(assets, target(ordinal), 'b'); continue; }
+        assets.noteAsked(target(ordinal), 'b'); assets.noteFound(target(ordinal), 'b', true); left.delete(ordinal);
+      }
+    }
+    expect([...left].every((ordinal) => ordinal % 2 === 1)).toBe(true);
+    expect([...count].filter(([, questions]) => questions > 1)).toEqual([[7, 2]]);
+  });
+
+  it('gives one turn to the other peers in each pass of a delivery', () => {
+    const assets = memory(), all = Array.from({ length: 100 }, (_, ordinal) => target(ordinal)), others = all.slice(1), peers = ['holder', 'b', 'c'];
+    for (const asset of all) missing(assets, 4 * HOUR, asset, peers);
+    clock.now = 7 * HOUR;
+    for (let more = 0; more < 3; more += 1) { assets.noteAsked(target(0), 'holder'); assets.noteFound(target(0), 'holder', true); }
+    const turns: string[] = [];
+    for (let pass = 0; pass < 6; pass += 1) {
+      clock.now += TURN;
+      const next = planned(assets, peers, others).map((question) => question.split(' ') as [string, string]);
+      expect(next.filter(([, peerId]) => peerId === 'holder')).toHaveLength(IN_ONE_PASS);
+      turns.push(...next.map(([, peerId]) => peerId).filter((peerId) => peerId !== 'holder'));
+      for (const [ordinal, peerId] of next) ask(assets, target(Number(ordinal)), peerId);
+    }
+    expect(turns).toEqual(['b', 'c', 'b', 'c', 'b', 'c']);
   });
 
   it('gives every second turn to an asset at the node of its own author, and the others as without one', () => {
