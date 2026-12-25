@@ -1,3 +1,5 @@
+import { setTimeout as wait } from 'node:timers/promises';
+
 import type {
   ChainIdV1,
   Digest32V1,
@@ -23,6 +25,7 @@ import {
 } from './strict-current-finalized-evm-batch-executor.js';
 import {
   cancelled,
+  isRateLimited,
   timedOut,
   unavailable,
 } from './strict-current-finalized-evm-errors.js';
@@ -77,6 +80,13 @@ export interface StrictFinalizedSnapshotTransportV1 {
     consume: (session: StrictFinalizedSnapshotTransportSessionV1) => Promise<T>,
   ): Promise<T>;
 }
+
+/**
+ * A scan makes several requests per row, and public endpoints allow only so
+ * many a second. A request refused for that reason is sent again, unchanged, to
+ * the same endpoint after these pauses. Any other failure ends the snapshot.
+ */
+const SNAPSHOT_RATE_LIMIT_PAUSES_MS_V1 = Object.freeze([250, 500, 1_000, 2_000]);
 
 const SNAPSHOT_PREFLIGHT_PROBE_ADDRESS_V1 =
   '0x0000000000000000000000000000000000000000' as EvmAddressV1;
@@ -285,7 +295,7 @@ function createPinnedSnapshotRpcClient(
   totalDeadline: DeadlineScopeV1,
 ): SnapshotRpcV1 {
   let requestId = lastRequestId;
-  return async (method: string, params: readonly unknown[]): Promise<unknown> => {
+  const send = async (method: string, params: readonly unknown[]): Promise<unknown> => {
     if (request.signal.aborted) {
       throw cancelled('Current-finalized snapshot was cancelled');
     }
@@ -318,6 +328,18 @@ function createPinnedSnapshotRpcClient(
     } finally {
       rpcDeadline.close();
     }
+  };
+  return async (method: string, params: readonly unknown[]): Promise<unknown> => {
+    for (const pauseMs of SNAPSHOT_RATE_LIMIT_PAUSES_MS_V1) {
+      try {
+        return await send(method, params);
+      } catch (cause) {
+        if (!isRateLimited(cause)) throw cause;
+      }
+      // Cut short by a cancelled request or the total deadline, which `send` then reports.
+      await wait(pauseMs, undefined, { signal: totalDeadline.signal }).catch(() => undefined);
+    }
+    return send(method, params);
   };
 }
 
