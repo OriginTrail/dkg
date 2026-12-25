@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 const script = name => readFileSync(new URL(`../../${name}`, import.meta.url), 'utf8');
 
@@ -21,55 +22,62 @@ test('the sealed-share script takes the 201 of a create for success, and nothing
   assert.equal(check(409), 'BAD B-setup create failed (HTTP 409): body');
 });
 
-const UNAVAILABLE = '{"error":"still loading","code":"CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE","retryable":true}';
+const NOT_YET = [503, '{"error":"still loading","code":"CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE","retryable":true}'];
+const holds = (...values) => [200, JSON.stringify({ result: { bindings: values.map(value => ({ v: `"${value}"` })) } })];
 
-/** The recovery script's read after a restart; the node answers `replies` in turn (the last one repeats). */
-function readAfterRestart(...replies) {
+/** Runs `call` with the recovery script's own reads; the node answers `replies` in turn (the last one repeats), and time passes only in `sleep`. */
+function recoveryReads(call, ...replies) {
   const source = script('devnet-test-swm-recovery.sh');
-  const helpers = [
-    /^api_call\(\) \{[\s\S]*?^\}/m, /^parse_json\(\).*$/m, /^api_read_retrying\(\) \{[\s\S]*?^\}/m,
-  ].map(pattern => source.match(pattern)?.[0]);
-  const fail = source.match(/^fail\(\).*$/m)?.[0];
-  assert.ok(helpers.every(Boolean) && fail, 'execute the script\'s own read and retry');
-  const cases = replies.map(([status, body], i) =>
-    `${i === replies.length - 1 ? '*' : i + 1}) printf '%s' '${body}' > "$out"; printf ${status};;`).join('\n');
-  return spawnSync('bash', ['-c', `
-    set -euo pipefail
-    TMPDIR="$(mktemp -d)"; trap 'rm -rf "$TMPDIR"' EXIT
-    node_port() { echo 1; }; node_token() { echo t; }
-    curl() {
-      local out; while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done
-      echo . >> "$TMPDIR/asked"
-      case "$(grep -c . "$TMPDIR/asked")" in
+  const parts = [/^fail\(\).*$/m, /^log\(\).*$/m, /^(?:ARRIVAL_LIMIT_S|SETTLED_READS|NOT_YET_LIMIT_S|SCHEMA_NAME|V1|V2)=.*$/gm,
+    /^VALUES=''\nread_values\(\) \{[\s\S]*?^\}/m, /^arrives\(\) \{[\s\S]*?^\}/m, /^stays\(\) \{[\s\S]*?^\}/m].map(pattern => source.match(pattern));
+  assert.ok(parts.every(Boolean), 'execute the script\'s own reads');
+  const cases = replies.map(([status, body], i) => `${i === replies.length - 1 ? '*' : i + 1}) printf '%s\\n' ${status} '${body}' ;;`).join('\n');
+  const { status, stdout, stderr } = spawnSync('bash', ['-c', `
+    set -uo pipefail
+    DEVNET_DIR=/nowhere; API_PORT_BASE=1; ROOT=urn:x
+    . "$LIB"
+    WORK="$(mktemp -d)"; trap 'rm -r "$WORK"' EXIT; echo 1000 > "$WORK/now"
+    date() { cat "$WORK/now"; }; sleep() { echo $(( $(cat "$WORK/now") + $1 )) > "$WORK/now"; }
+    api() { echo . >> "$WORK/asked"; case "$(grep -c . "$WORK/asked")" in
       ${cases}
-      esac
-    }
-    sleep() { echo "slept $1" >&2; }
-    ${fail}
-    ${source.match(/^READ_RETRY_LIMIT_SECS=.*$/m)[0]}
-    ${helpers.join('\n')}
-    api_read_retrying 2 POST /api/query '{}'
-  `], { encoding: 'utf8' });
+    esac; }
+    ${parts.map(part => (part.index === undefined ? part.join('\n') : part[0])).join('\n')}
+    ${call}
+  `], { encoding: 'utf8', env: { ...process.env, LIB: fileURLToPath(new URL('../../devnet-lib.sh', import.meta.url)) } });
+  return { status, stdout, stderr };
 }
+const ARRIVES = 'arrives 2 cg "$V1" "$V2" test';
+const STAYS = 'stays 2 cg "$V1" 8 test';
 
-test('a read right after a restart is asked again while the node says not yet, for a minute', () => {
-  const answered = readAfterRestart([503, UNAVAILABLE], [503, UNAVAILABLE], [200, '{"result":{"bindings":[]}}']);
-  assert.equal(answered.status, 0, answered.stderr);
-  assert.equal(answered.stdout, '{"result":{"bindings":[]}}\n');
-  assert.equal(answered.stderr.match(/^slept 3$/gm).length, 2);
-
-  const never = readAfterRestart([503, UNAVAILABLE]);
-  assert.equal(never.status, 1);
-  assert.match(never.stderr, /FAIL: node 2 still answers 503 CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE after 60 s/);
-  assert.equal(never.stderr.match(/^slept 3$/gm).length, 20);
-
-  for (const reply of [[503, '{"error":"busy"}'], [500, '{"retryable":true}']]) {
-    const once = readAfterRestart(reply);
-    assert.equal(once.status, 1);
-    assert.match(once.stderr, /FAIL: node 2 did not answer the read/);
-    assert.doesNotMatch(once.stderr, /slept/);
+test('a member may show the old value until it shows the new one, whether or not anybody saw the old one', () => {
+  for (const replies of [[NOT_YET, holds('v1'), holds('v1'), holds('v2')], [NOT_YET, holds('v2')]]) {
+    const settled = recoveryReads(ARRIVES, ...replies);
+    assert.equal(settled.status, 0, settled.stderr);
+    assert.match(settled.stdout, new RegExp(`shows \\["v2"\\] \\(after ${replies.length - 2} reads`));
   }
+});
 
-  const reads = script('devnet-test-swm-recovery.sh').match(/^(MEMBER_BEFORE|AFTER)="\$\(swm_values .*$/gm);
-  assert.deepEqual(reads?.map(line => line.includes('api_read_retrying')), [true, true]);
+test('both values, neither, the old one again, or only the old one fails', () => {
+  for (const [replies, message] of [
+    [[holds('v1'), holds('v2', 'v1')], /shows \["v1","v2"\], expected exactly/],
+    [[holds('v1'), holds()], /shows \[\], expected exactly/],
+    [[holds('v2'), holds('v1')], /showed \["v2"\] and then \["v1"\] again/],
+    [[holds('v1')], /did not settle on \["v2"\] within 180 s, read last: \["v1"\]/],
+    [[NOT_YET], /read last: only "not yet"/],
+    [[[500, '{"retryable":true}']], /did not answer the read/],
+    [[[503, '{"error":"busy"}']], /did not answer the read/],
+    [[[200, '{}']], /without a result/],
+  ]) {
+    const { status, stderr } = recoveryReads(ARRIVES, ...replies);
+    assert.equal(status, 1, String(message));
+    assert.match(stderr, message);
+  }
+});
+
+test('a value that has to stay is read for the whole time, and one other answer fails', () => {
+  const stayed = recoveryReads(STAYS, NOT_YET, holds('v1'));
+  assert.equal(stayed.status, 0, stayed.stderr);
+  assert.match(stayed.stdout, /\(8 reads\)/);
+  assert.match(recoveryReads(STAYS, holds('v1'), holds('v1'), holds('v1'), holds('v1'), holds('v1'), holds('v1'), holds('v2')).stderr, /shows \["v2"\], expected exactly \["v1"\]/);
+  assert.match(recoveryReads(STAYS, NOT_YET).stderr, /answered only 0 reads in 128 s/);
 });
