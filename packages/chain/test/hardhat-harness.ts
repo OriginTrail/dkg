@@ -66,11 +66,10 @@ export async function waitForNode(url: string, timeoutMs = 30_000): Promise<bool
   return false;
 }
 
-const hardhatCli = () => require.resolve('hardhat/internal/cli/bootstrap', { paths: [EVM_MODULE_DIR] });
-
 /** A deploy compiles the contracts by itself. Do it first where two deploys run at once: they write the same files. */
 export async function compileContracts(): Promise<void> {
-  const proc = spawn(process.execPath, [hardhatCli(), 'compile', '--config', 'hardhat.node.config.ts'],
+  const hardhatCli = require.resolve('hardhat/internal/cli/bootstrap', { paths: [EVM_MODULE_DIR] });
+  const proc = spawn(process.execPath, [hardhatCli, 'compile', '--config', 'hardhat.node.config.ts'],
     { cwd: EVM_MODULE_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
   await ownProcess(proc, { label: 'Compile' }).waitForExit();
 }
@@ -78,8 +77,9 @@ export async function compileContracts(): Promise<void> {
 export async function deployContracts(rpcUrl: string): Promise<string> {
   const deploymentsDirectory = await mkdtemp(path.join(tmpdir(), 'dkg-hardhat-deploy-'));
   try {
+    const hardhatCli = require.resolve('hardhat/internal/cli/bootstrap', { paths: [EVM_MODULE_DIR] });
     const proc = spawn(process.execPath,
-      [hardhatCli(), 'deploy', '--network', 'localhost', '--config', 'hardhat.node.config.ts'],
+      [hardhatCli, 'deploy', '--network', 'localhost', '--config', 'hardhat.node.config.ts'],
       { cwd: EVM_MODULE_DIR, stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...process.env, RPC_LOCALHOST: rpcUrl, DKG_TEST_DEPLOYMENTS_DIR: deploymentsDirectory } });
     const { stdout } = await ownProcess(proc, { label: 'Deploy' }).waitForExit();
@@ -323,9 +323,10 @@ export async function setMinimumRequiredSignatures(
 
 /** Start only the owned RPC child; successful bind output supplies its actual port. */
 export async function startHardhatNode(startupTimeout = process.env.CI ? 120_000 : 60_000): Promise<{ owner: OwnedProcess; rpcUrl: string }> {
+  const hardhatCli = require.resolve('hardhat/internal/cli/bootstrap', { paths: [EVM_MODULE_DIR] });
   const hardhatProcess = spawn(
     process.execPath,
-    ['--max-old-space-size=2048', hardhatCli(), 'node', '--no-deploy', '--hostname', '127.0.0.1', '--port', '0', '--config', 'hardhat.node.config.ts'],
+    ['--max-old-space-size=2048', hardhatCli, 'node', '--no-deploy', '--hostname', '127.0.0.1', '--port', '0', '--config', 'hardhat.node.config.ts'],
     { cwd: EVM_MODULE_DIR, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env } },
   );
   const owner = ownProcess(hardhatProcess, { label: 'Hardhat node' });
