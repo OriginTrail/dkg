@@ -11,6 +11,8 @@ mask() { sed -E '/[Tt]oken:|[Bb]earer /d'; }
 save_logs() {
   local n b f; for n in .devnet/node[0-9]*; do [ -d "$n" ] || continue; b=${n##*/}; mkdir -p "$OUT/nodes/$b"
     for f in "$n"/daemon.log*; do [ -f "$f" ] && mask < "$f" > "$OUT/nodes/$b/${f##*/}"; done; done
+  # Suites that add nodes of their own keep those nodes' logs in a folder of their run.
+  find .devnet -mindepth 2 -maxdepth 6 -type f \( -name 'daemon.log*' -o -name '*.log' \) -not -path '.devnet/node[0-9]*' -not -path '.devnet/hardhat/*' 2>/dev/null | head -80 | while read -r f; do b=${f#.devnet/}; mkdir -p "$OUT/nodes/$(dirname "$b")"; mask < "$f" > "$OUT/nodes/$b"; done
   for f in deploy.log deploy-1.log; do [ -f ".devnet/hardhat/$f" ] && mkdir -p "$OUT/nodes/chain" && cp ".devnet/hardhat/$f" "$OUT/nodes/chain/"; done; return 0
 }
 finish() {
@@ -74,6 +76,8 @@ case $PHASE in
   starts) start_devnet; live starts-live 4800 --tree "$ROOT" --expect fixed;;
   restarts) start_devnet; restarts;;
   hub) start_devnet; run hub-rotation-probe 1500 bash ./scripts/devnet-probe-hub-rotation.sh;;
+  # The same check on a network with a dozen graphs, after many Hub events, with every answer that isn't a 200 written down.
+  hub-load|hub-load-2) start_devnet; live hub-live 1800 --tree "$ROOT"; run hub-rotation-probe 1500 bash ./scripts/devnet-probe-hub-rotation.sh;;
   ports)
     # Another program holds port 9210, as it does on some computers: the suite's node 10 has to take another one.
     node -e "require('node:net').createServer().listen(9210, '127.0.0.1')" & HOLDER=$!; sleep 1
