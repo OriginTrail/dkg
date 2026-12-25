@@ -1026,6 +1026,10 @@ jobs:
       - name: "RFC-64 Gate 0 lifecycle harness unit tests (POSIX)"
         if: matrix.sidecars
         run: pnpm test:gate0:rfc64-persistence-lifecycle:unit
+      # Its directory-durability cases run on POSIX only, so the Windows leg leaves them out.
+      - name: "RFC-64 devnet evidence unit tests (POSIX)"
+        if: matrix.sidecars
+        run: pnpm test:devnet:rfc64-evidence
       - name: "RFC-64 rollout transition certificate (Oxigraph)"
         if: matrix.sidecars
         run: node --import tsx --test devnet/rfc64-gate1-public-open/rollout-store-fixture.test.ts devnet/rfc64-gate1-public-open/rollout-transition.test.ts

@@ -165,6 +165,13 @@
     "prerequisites": ["pnpm frozen install"]
   },
   {
+    "pattern": "devnet/_bootstrap/rfc64-evidence.test.ts",
+    "lane": "inventory-windows",
+    "reason": "Evidence file checks run on the Windows inventory evidence leg and on the Linux tornado-agent sidecar shard, which also runs the POSIX-only cases",
+    "cadence": "required",
+    "command": "pnpm test:devnet:rfc64-evidence"
+  },
+  {
     "pattern": "devnet/**",
     "lane": "devnet",
     "reason": "Developer and certification suites; suite manifest and root scripts document prerequisites",
