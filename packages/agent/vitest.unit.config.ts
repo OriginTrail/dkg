@@ -24,6 +24,7 @@ export default defineConfig({
       "test/agent-keystore-writes.test.ts",
       "test/agent-registration-recovery.test.ts",
       "test/registration-for-publish.test.ts",
+      "test/publish-during-registration.test.ts",
       "test/private-recipient-admission.test.ts",
       "test/join-encryption-key-cache.test.ts",
       "test/agent-rotate-encryption-key.test.ts",

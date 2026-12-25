@@ -1,5 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0
 import { setTimeout as sleep } from 'node:timers/promises';
+import { CG_NOT_REGISTERED_CODE } from '@origintrail-official/dkg-core';
+
+/** The graph's id can't be looked up now, because this node is registering the graph. */
+export class ContextGraphRegistrationInFlightError extends Error {
+  constructor(contextGraphId: string) {
+    super(`Context Graph "${contextGraphId}" registration is in flight; chain binding discovery is suspended`);
+  }
+}
+
+/**
+ * Run a step of a publish that needs the graph's id, before the publish sends anything.
+ *
+ * While the graph is being registered it is not registered yet. So the step fails with that known
+ * error, and the caller goes on as for any unregistered graph: `ensureRegisteredForPublish` waits
+ * for the running registration, and then the publish starts again. Never wrap a step after the
+ * publish transaction: the caller would send that transaction a second time.
+ */
+export async function beforeFirstPublish<T>(
+  contextGraphId: string,
+  step: () => Promise<T>,
+  isBeingRegistered = (error: unknown): boolean => error instanceof ContextGraphRegistrationInFlightError,
+): Promise<T> {
+  try {
+    return await step();
+  } catch (error) {
+    if (!isBeingRegistered(error)) throw error;
+    throw contextGraphNotRegisteredError(contextGraphId, error);
+  }
+}
+
+export function contextGraphNotRegisteredError(contextGraphId: string, cause?: unknown): Error {
+  return Object.assign(
+    new Error(`Context graph "${contextGraphId}" is not registered on-chain.`, cause === undefined ? undefined : { cause }),
+    { code: CG_NOT_REGISTERED_CODE },
+  );
+}
 
 /**
  * First publishes into one Context Graph that arrive together need one registration. The first one
@@ -63,7 +99,11 @@ async function registerAfterOthers({ isRegisteringElsewhere, register }: Registr
   }
 }
 
-/** `registerContextGraph` refuses a second call for a graph before it sends anything. */
+/**
+ * Another registration was running when this one looked for the graph's id or began, so nothing was
+ * sent. `registerContextGraph` refuses a second call for a graph before it sends anything.
+ */
 function isRefusedAsInFlight(error: unknown): boolean {
-  return error instanceof Error && error.message.endsWith('registration is already in flight');
+  return error instanceof ContextGraphRegistrationInFlightError
+    || (error instanceof Error && error.message.endsWith('registration is already in flight'));
 }
