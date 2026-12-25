@@ -4,13 +4,14 @@ import { LayerGlyph } from '../../../components/ds/Badge.js';
 import { listAssertions, promoteAssertion, describePromoteError, publishAssertionsToVm, type ConvictionCostCovered } from '../../../api.js';
 import type { MemoryEntity } from '../../../hooks/useMemoryEntities.js';
 import { useProjectProfileContext } from '../../../hooks/useProjectProfile.js';
-import { entityMeta, layerNoun, VM_TRIPLE_STAT } from '../helpers.js';
+import { entityMeta, layerNoun, LAYER_CONFIG, VM_TRIPLE_STAT } from '../helpers.js';
 import { EmptyState, StatStrip, toneForLayer } from '../../../components/ContextGraphPrimitives.js';
 import { useVmPublishGate } from '../../../pages/conviction/useVmPublishGate.js';
 import { PublishEligibilityChipView } from '../../../pages/conviction/PublishEligibilityChip.js';
 import { PcaPrimerLink } from '../../../pages/conviction/PcaPrimer.js';
 import { DiscountAppliedBadge } from '../../../components/Pca/index.js';
 import { X } from 'lucide-react';
+import { RetryButton } from '../../../components/ds/RetryButton.js';
 import { StatusGlyph } from '../../../components/ds/Badge.js';
 import { failed, succeeded, type ActionOutcome } from '../../../lib/actionOutcome.js';
 import { publishOutcome } from '../../../lib/publishOutcome.js';
@@ -114,6 +115,10 @@ export function LayerStatsWidget({ entities, entityCount, triples, layer }: {
 
 // ─── Shared layer-action scaffolding (promote + publish) ─────────────────────
 
+/** A promote or publish result, with the discount confirmed for that very publish (B8).
+ *  They are one value, so a later result can never keep an earlier badge. */
+type LayerOutcome = ActionOutcome & { discount?: ConvictionCostCovered };
+
 /**
  * The busy/outcome lifecycle shared by the promote and publish CTAs — STATE only.
  * `run(body, formatError)` clears state, executes the body (which returns its outcome,
@@ -124,19 +129,19 @@ export function LayerStatsWidget({ entities, entityCount, triples, layer }: {
  * the runner stays generic and never leaks promote wording onto publish).
  */
 function useLayerAction(
-  onResult?: (outcome: ActionOutcome | null) => void,
+  onResult?: (outcome: LayerOutcome | null) => void,
   onComplete?: () => void,
 ) {
   const [busy, setBusy] = useState(false);
-  const [outcome, setOutcome] = useState<ActionOutcome | null>(null);
+  const [outcome, setOutcome] = useState<LayerOutcome | null>(null);
 
   const run = useCallback(
-    async (body: () => Promise<ActionOutcome>, formatError: (err: unknown) => string) => {
+    async (body: () => Promise<LayerOutcome>, formatError: (err: unknown) => string) => {
       setBusy(true);
       setOutcome(null);
       // Completion follows the execution path: a body that resolves completed (with a
       // warning or not), one that throws did not. The tone only decides how it looks.
-      let next: ActionOutcome;
+      let next: LayerOutcome;
       let completed = false;
       try {
         next = await body();
@@ -158,26 +163,31 @@ function useLayerAction(
 
 /** One promote/publish outcome line. #1464 — a failure renders under a DISTINCT testid so it
  *  can't be mistaken for a successful result by a testid-agnostic reader (the mask that hid the
- *  promote failure). */
-function LayerActionFeedback({ outcome }: { outcome: ActionOutcome }) {
+ *  promote failure). A discounted publish has its badge (B8) under the line. */
+function LayerActionFeedback({ outcome }: { outcome: LayerOutcome }) {
   return (
-    <div
-      data-testid={outcome.tone === 'danger' ? 'layer-action-error' : 'layer-action-result'}
-      data-tone={outcome.tone}
-      className="action-outcome v10-layer-action-result"
-    >
-      <StatusGlyph tone={outcome.tone} /> {outcome.text}
-    </div>
+    <>
+      <div
+        data-testid={outcome.tone === 'danger' ? 'layer-action-error' : 'layer-action-result'}
+        data-tone={outcome.tone}
+        className="action-outcome v10-layer-action-result"
+      >
+        <StatusGlyph tone={outcome.tone} /> {outcome.text}
+      </div>
+      {/* The CONFIRMED discount (from the on-chain CostCovered event); renders nothing unless
+          this publish drew on a PCA (#9). Distinct from the S5 predictive chip. */}
+      <DiscountAppliedBadge convictionCostCovered={outcome.discount} />
+    </>
   );
 }
 
 /** The GenWidget shell shared by the two CTAs: context line + result/error + optional
- *  extras (badge/chip/gate) + the action button(s). */
+ *  extras (chip/gate) + the action button(s). */
 function LayerActionShell({ title, footnote, context, outcome, extras, children }: {
   title: string;
   footnote: string;
   context: ReactNode;
-  outcome: ActionOutcome | null;
+  outcome: LayerOutcome | null;
   extras?: ReactNode;
   children: ReactNode;
 }) {
@@ -197,7 +207,7 @@ interface LayerActionProps {
   onComplete?: () => void;
   /** Lift the latest outcome to the parent strip so it survives this widget
    * unmounting when the promoted/published layer empties (entityCount → 0). */
-  onResult?: (outcome: ActionOutcome | null) => void;
+  onResult?: (outcome: LayerOutcome | null) => void;
 }
 
 /** WM → SWM bulk-promote CTA. Off-chain; never touches the PCA eligibility probe. */
@@ -273,9 +283,8 @@ function PcaFeeNote() {
 }
 
 /** SWM → VM publish CTA. Consumes the PCA spend-gate (`useVmPublishGate`) for the DANGER
- *  gate + the eligibility chip, and owns the confirmed post-publish discount badge (B8). */
+ *  gate + the eligibility chip, and puts the confirmed discount (B8) on its result. */
 export function PublishVmWidget({ count, contextGraphId, onComplete, onResult }: LayerActionProps) {
-  const [costCovered, setCostCovered] = useState<ConvictionCostCovered | null>(null);
   const { busy, outcome, run } = useLayerAction(onResult, onComplete);
   // Pure-policy hook: gate decision + resolved eligibility. ALL presentation lives here.
   const gate = useVmPublishGate(contextGraphId);
@@ -292,7 +301,6 @@ export function PublishVmWidget({ count, contextGraphId, onComplete, onResult }:
     if (gate.blocked) return;
     void run(
       async () => {
-        setCostCovered(null);
         // SWM -> VM: publish each shared assertion as ONE Knowledge Asset (Design B) via the
         // per-assertion vm/publish path. No pre-register: the daemon runs preconditions first
         // and only auto-registers on its CG_NOT_REGISTERED retry, so a doomed publish never
@@ -300,10 +308,10 @@ export function PublishVmWidget({ count, contextGraphId, onComplete, onResult }:
         const assertions = await listAssertions(contextGraphId, 'swm', { includeCounts: false });
         // Shared batch loop (api.ts publishAssertionsToVm) — uniform partial/error accounting.
         const r = await publishAssertionsToVm(contextGraphId, assertions);
+        if (r.published === 0 && assertions.length === 0) return succeeded('Nothing to publish — promote assertions to Shared Memory first.');
+        const result = publishOutcome(r, { failedNoun: 'assertion' });
         // B8 (#1365 r3) — the CONFIRMED discount aggregated across the BATCH. Absent → hidden.
-        if (r.published > 0) setCostCovered(r.convictionCostCovered ?? null);
-        else if (assertions.length === 0) return succeeded('Nothing to publish — promote assertions to Shared Memory first.');
-        return publishOutcome(r, { failedNoun: 'assertion' });
+        return r.published > 0 ? { ...result, discount: r.convictionCostCovered } : result;
       },
       // Publish-appropriate: the raw message (matches the old catch, which fell through
       // describePromoteError → null for publish errors). Never says "an assertion".
@@ -321,10 +329,6 @@ export function PublishVmWidget({ count, contextGraphId, onComplete, onResult }:
       outcome={outcome}
       extras={
         <>
-          {/* B8 — the CONFIRMED post-publish discount (from the on-chain CostCovered event);
-              renders nothing unless this publish drew on a PCA (#9). Distinct from the S5
-              predictive chip. */}
-          <DiscountAppliedBadge convictionCostCovered={costCovered} />
           {/* S5 — the PCA fall-through chip, fed STRAIGHT from the gate's single eligibility
               read (no prop re-listing). id=verdictId so the button can reference it. Shown
               only when a PCA is tracked. */}
@@ -355,9 +359,45 @@ export function PublishVmWidget({ count, contextGraphId, onComplete, onResult }:
   );
 }
 
+// ─── A layer that shows nothing and is not known to be empty ──
+
+export type LayerUnread = 'loading' | 'unavailable';
+
+/** Said instead of a layer's empty text while it is read, and after a read that failed. */
+export function LayerReadState({ layer, state, onRetry }: {
+  layer: 'wm' | 'swm' | 'vm';
+  state: LayerUnread;
+  onRetry?: () => void;
+}) {
+  const { title, trustLevel } = LAYER_CONFIG[layer];
+  if (state === 'loading') {
+    return (
+      <EmptyState
+        busy
+        compact
+        tone={toneForLayer(layer)}
+        title={`Loading ${title}…`}
+        description={`${layerNoun(layer, 2)} are being read from the ${trustLevel} layer.`}
+      />
+    );
+  }
+  return (
+    <div className="ds-retry-row ds-center">
+      <EmptyState
+        compact
+        tone={toneForLayer(layer)}
+        icon={<LayerGlyph layer={layer} />}
+        title={`${title} status unavailable.`}
+        description={`This node could not read the ${trustLevel} layer right now.`}
+      />
+      {onRetry && <RetryButton onClick={onRetry} />}
+    </div>
+  );
+}
+
 // ─── Horizontal widget strip (stats + types + CTA) for the Entities tab ──
 
-export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCount = entityCount, tripleCount, contextGraphId, onComplete }: {
+export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCount = entityCount, tripleCount, contextGraphId, onComplete, readState, onRetry }: {
   layer: 'wm' | 'swm' | 'vm';
   entities: MemoryEntity[];
   entityCount: number;
@@ -366,29 +406,34 @@ export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCou
   tripleCount: number;
   contextGraphId?: string;
   onComplete?: () => void;
+  /** Set when a zero count does not mean the layer is empty. */
+  readState?: LayerUnread;
+  onRetry?: () => void;
 }) {
   // Latest promote/publish outcome, lifted from the action widget so the "✓ Promoted
   // N triples" feedback survives that widget unmounting the instant the acted-on layer
   // empties (entityCount → 0) and the strip swaps to the empty state.
-  const [lastAction, setLastAction] = useState<ActionOutcome | null>(null);
-  const actionResult = lastAction && <LayerActionFeedback outcome={lastAction} />;
+  const [lastAction, setLastAction] = useState<LayerOutcome | null>(null);
+  const actionResult = lastAction && <div><LayerActionFeedback outcome={lastAction} /></div>;
   if (entityCount === 0) {
     return (
       <div className="v10-layer-widgets-strip empty">
         {actionResult}
-        <EmptyState
-          compact
-          tone={toneForLayer(layer)}
-          icon={<LayerGlyph layer={layer} />}
-          title={`No ${layerNoun(layer, 2).toLowerCase()} yet`}
-          description={
-            layer === 'wm'
-              ? 'Import data or chat with agents to populate Working Memory.'
-              : layer === 'swm'
-                ? 'Seal and share complete Knowledge Assets from Working Memory with the team.'
-                : 'Publish complete Knowledge Assets from Shared Working Memory to verify them on-chain.'
-          }
-        />
+        {readState ? <LayerReadState layer={layer} state={readState} onRetry={onRetry} /> : (
+          <EmptyState
+            compact
+            tone={toneForLayer(layer)}
+            icon={<LayerGlyph layer={layer} />}
+            title={`No ${layerNoun(layer, 2).toLowerCase()} yet`}
+            description={
+              layer === 'wm'
+                ? 'Import data or chat with agents to populate Working Memory.'
+                : layer === 'swm'
+                  ? 'Seal and share complete Knowledge Assets from Working Memory with the team.'
+                  : 'Publish complete Knowledge Assets from Shared Working Memory to verify them on-chain.'
+            }
+          />
+        )}
       </div>
     );
   }
