@@ -165,6 +165,28 @@ describe('an asset that was transferred and updated by its new owner', () => {
     expect(await node.store.query('SELECT * WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o')).toEqual(before);
   });
 
+  it('lets a head with a new asset of the former owner advance beside it', async () => {
+    const node = await memberNode(
+      [...chain, { number: 2n, value: 'next asset', version: '1' }],
+      [await row(1n, 'former owner', '1'), await row(2n, 'next asset', '1')],
+    );
+    await node.store.insert(content('next asset').map(quad => ({
+      ...quad, graph: contextGraphLayerUri(GRAPH, MemoryLayer.SharedWorkingMemory, AUTHOR, 2),
+    })));
+    await expectIncomplete(node.apply());
+    expect(await node.verified(2n)).toBe(0);
+
+    await node.hold(1n, 'new owner', '2');
+
+    const transaction = await node.apply();
+    expect(transaction.materializationReceipts.map(({ ual }) => ual)).toEqual([rfc64VmUal(2n)]);
+    expect(await node.verified(2n)).toBe(1);
+    const held = await node.store.query(
+      `SELECT ?o WHERE { GRAPH <${contextGraphLayerUri(GRAPH, MemoryLayer.VerifiableMemory, AUTHOR, 1)}> { ?s ?p ?o } }`,
+    );
+    expect(held).toMatchObject({ bindings: [{ o: '"new owner"' }] });
+  });
+
   it.each([
     ['the former owner\'s version', 'former owner', '1', undefined],
     ['another root', 'something else', '2', undefined],
