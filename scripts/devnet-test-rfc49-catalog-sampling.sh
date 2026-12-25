@@ -686,11 +686,13 @@ pass "member edge$EDGE_MEMBER's Verifiable Memory exactly replaced the first upd
 assert_private_only_member_side "after the second update"
 
 # ---------------------------------------------------------------------------
-# 10. What the curator shares after the updates still reaches the member. The
-#     curator's signed list names the version before an update, of which it has
-#     no copy any more; that entry must not hold up the list.
+# 10. What the curator shares after the updates still reaches the member, and
+#     with it the curator's signed list, from which a member that was away gets
+#     it. That list goes on naming the version before an update: the curator
+#     has no copy of it any more, and the member holds the newer one. Neither
+#     may hold up the list.
 # ---------------------------------------------------------------------------
-CONTEXT_GRAPH="$CG_ID" READERS="$EDGE_CURATOR $EDGE_MEMBER" \
+CONTEXT_GRAPH="$CG_ID" READERS="$EDGE_CURATOR $EDGE_MEMBER" LISTED=1 \
   node "$REPO_ROOT/scripts/lib/qa/share-arrives.mjs" "$EDGE_CURATOR" \
   || fail "what the curator shares after the updates does not reach the member"
 pass "what the curator shares after the updates reaches the member"
