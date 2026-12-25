@@ -13,7 +13,10 @@
 
 import {
   BoundedLruCache,
+  LEGACY_TRUST_LEVEL_PREDICATE,
   MemoryLayer,
+  TRUST_LEVEL_PREDICATE,
+  WORKSPACE_OWNER_PREDICATE,
   assertSafeIri,
   contextGraphDataUri,
   contextGraphLayerUriCandidates,
@@ -77,7 +80,7 @@ interface PublicMaterialization {
 }
 
 export type PublishedContentInOldShare =
-  | { readonly status: 'found'; readonly graph: string; readonly materialization: PublicMaterialization }
+  | { readonly status: 'found'; readonly materialization: PublicMaterialization }
   | { readonly status: 'none' }
   /** The chain or the store gave no answer: nothing is known, so ask again later. */
   | { readonly status: 'unknown'; readonly reason: string };
@@ -157,7 +160,6 @@ async function compareOldShares(
     const assertionVersion = await chain.getMerkleRootCount(asset.kaId);
     return {
       status: 'found',
-      graph: graphUri,
       materialization: {
         scope: createGraphKnowledgeAssetScope(asset.ual, assertionVersion),
         head: { publicTripleCount, privateTripleCount: 0 },
@@ -169,30 +171,37 @@ async function compareOldShares(
 }
 
 /**
- * Take the old share away in the visit that stored the published copy from it: the pass does not come back to a
- * settled asset. `readBack` reads the stored copy again, compares it with the chain's root and only then removes what
- * lies in the asset's share graphs. If it does not get there, the asset stays unsettled and the next pass repeats it.
- * The share can also lie in the graph of the asset's other spelling. A row there that the published copy lacks can be
- * unpublished work, so then both stay.
+ * Whether the asset's share, in either spelling of its graph, has a row that the published copy lacks. Such a row can
+ * be unpublished work: without a record of its own, nothing tells what a share belongs to.
  */
-export async function giveUpOldShare(
-  store: TripleStore, asset: AssetInNamespace, storedFrom: string, readBack: () => Promise<string | undefined>, log: (message: string) => void,
-): Promise<'promoted' | 'unverified'> {
+export async function shareSaysMoreThanPublished(store: TripleStore, asset: AssetInNamespace): Promise<boolean> {
   const published = knowledgeAssetLayerGraphUri(
     asset.contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(asset.ual, 1), asset.subGraphName,
   );
+  for (const graph of shareGraphs(asset)) {
+    const more = await store.query(
+      `ASK { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } FILTER NOT EXISTS { GRAPH <${assertSafeIri(published)}> { ?s ?p ?o } }
+        FILTER(?p NOT IN (<${TRUST_LEVEL_PREDICATE}>, <${LEGACY_TRUST_LEVEL_PREDICATE}>, <${WORKSPACE_OWNER_PREDICATE}>)) }`,
+      { source: 'agent.finalization.oldShare.more' },
+    );
+    if (more.type !== 'boolean' || more.value) return true;
+  }
+  return false;
+}
+
+/**
+ * Take the old share away in the visit that stored the published copy from it: the pass does not come back to a
+ * settled asset. `readBack` reads the stored copy again, compares it with the chain's root and only then removes the
+ * share, unless that says more. If it does not get there, the asset stays unsettled and the next pass repeats it.
+ */
+export async function giveUpOldShare(
+  ual: string, readBack: () => Promise<string | undefined>, log: (message: string) => void,
+): Promise<'promoted' | 'unverified'> {
   try {
-    for (const graph of shareGraphs(asset).filter(uri => uri !== storedFrom)) {
-      const more = await store.query(
-        `ASK { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } FILTER NOT EXISTS { GRAPH <${assertSafeIri(published)}> { ?s ?p ?o } } }`,
-        { source: 'agent.finalization.oldShare.more' },
-      );
-      if (more.type !== 'boolean' || more.value) return 'promoted';
-    }
     if (await readBack() === 'already-confirmed') return 'promoted';
-    log(`Chain-reconcile: kept the old share of ${asset.ual}, as its published copy could not be read back; next pass tries again`);
+    log(`Chain-reconcile: kept the old share of ${ual}, as its published copy could not be read back; next pass tries again`);
   } catch (error) {
-    log(`Chain-reconcile: old share of ${asset.ual} not removed, next pass tries again: ${error instanceof Error ? error.message : String(error)}`);
+    log(`Chain-reconcile: old share of ${ual} not removed, next pass tries again: ${error instanceof Error ? error.message : String(error)}`);
   }
   return 'unverified';
 }
