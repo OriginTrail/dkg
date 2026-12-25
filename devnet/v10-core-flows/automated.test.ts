@@ -481,7 +481,7 @@ describe('2. a publish is readable as published iff it confirmed on-chain (RC11 
     expect(r.body.status, `edge publish: ${JSON.stringify(r.body)}`).toBe('confirmed');
     expect(BigInt(r.body.kaId ?? '0'), `edge publish: ${JSON.stringify(r.body)}`).toBeGreaterThan(0n);
     await expectPublishedValues(nodes(5, 1), statement, [text]);
-  }, 300_000);
+  }, 600_000);
 
   it('a publish without a quorum leaves nothing readable, and the same publish works once the cores are back', async () => {
     const name = `core-flows-no-quorum-${Date.now().toString(36)}`;
@@ -547,7 +547,7 @@ describe('2. a publish is readable as published iff it confirmed on-chain (RC11 
     );
     expect(await assets.ownerOf(BigInt(again.body.kaId))).toMatch(/^0x/);
     await expect(assets.ownerOf(BigInt(again.body.kaId), { blockTag: blockWhileDown })).rejects.toThrow(/revert/);
-  }, 840_000);
+  }, 1_080_000);
 });
 
 // ───────────────────────── 3. NFT staking withdraw ───────────────────────

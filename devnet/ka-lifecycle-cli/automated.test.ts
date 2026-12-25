@@ -690,7 +690,7 @@ describe('KA lifecycle CLI on devnet', () => {
     expect(await publish('ka publish of the update'), 'the update made another asset').toBe(kaId);
 
     await expectPublishedValues(readers, statement, ['value after']);
-  }, 900_000);
+  }, 1_200_000);
 
   it('publisher publish-async remains an operational alias for named KA VM publish', async () => {
     const { node, contextGraphId } = suite;

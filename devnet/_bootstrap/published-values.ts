@@ -61,12 +61,13 @@ export async function readPublishedValues(
  * Wait until every node in `nodes` answers with exactly `values`, no more and no fewer, in both
  * ways of reading. A value that an update replaced therefore fails this for as long as a node
  * still answers it. "Not yet" from a node is asked again, any other error ends the wait. The failure names each node and reading that differs, and what it said last.
+ * A node that asks its peers for a new asset too early asks again after a minute, and after three more: hence the seven minutes.
  */
 export async function expectPublishedValues(
   nodes: readonly DevnetNode[],
   statement: PublishedStatement,
   values: readonly string[],
-  { timeoutMs = 180_000, intervalMs = 2_000 } = {},
+  { timeoutMs = 420_000, intervalMs = 2_000 } = {},
 ): Promise<void> {
   const wanted = JSON.stringify([...values].sort());
   const deadline = Date.now() + timeoutMs;

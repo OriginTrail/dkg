@@ -440,7 +440,7 @@ describe('Devnet greenfield 10min — publish, update, stake, random sampling', 
     await expectPublishedValues([node, s.nodes[peer]!], { contextGraphId: CONTEXT_GRAPH, subject, predicate: NAME }, ['v1-publish']);
     published.set(from, { kaId, ual, merkle, subject });
     console.log(`phase 1 PASS: node${from} kaId=${kaId} ual=${ual} merkle=${merkle}`);
-  }, 300_000);
+  }, 600_000);
 
   it.each(PUBLISHERS)('phase 2: an update from node $from via /api/update + precomputedUpdateAttestation replaces the value there and on node $peer', async ({ from, peer }) => {
     const s = state.v!;
@@ -500,7 +500,7 @@ describe('Devnet greenfield 10min — publish, update, stake, random sampling', 
     // An update replaces: the new value alone, on the node that made it and on one that carries the graph.
     await expectPublishedValues([node, s.nodes[peer]!], { contextGraphId: CONTEXT_GRAPH, subject: before.subject, predicate: NAME }, ['v2-updated']);
     console.log(`phase 2 PASS: node${from} tx=${body.txHash} merkle=${merkle} ual unchanged=${before.ual}`);
-  }, 300_000);
+  }, 600_000);
 
   it('phase 3: V10 conviction staking createConviction → withdraw', async () => {
     const s = state.v!;

@@ -408,7 +408,7 @@ describe('Phase D — Cores host public CGs and fill their own gaps', () => {
     }).catch((err: Error) => { throw new Error(`${err.message}; last seen: ${JSON.stringify(seen)}`); });
     // It holds what it signed for, so after the next test only the missed KA is new to it.
     await expectPublishedValues([nodes[victim]!], { contextGraphId: hostedGraph, subject: pub.subject, predicate: NAME }, [pub.literal]);
-  }, 600_000);
+  }, 900_000);
 
   it('a hosting core that was offline during a publish still hosts after its restart and fills its gap from chain (core-fill)', async () => {
     if (!victim) throw new Error('NOT RUN: no hosting core from the test before');
@@ -468,7 +468,7 @@ describe('Phase D — Cores host public CGs and fill their own gaps', () => {
         console.warn(`Phase D cleanup: failed to restore node${victim}: ${(cleanupErr as Error).message}`);
       }
     }
-  }, 600_000);
+  }, 900_000);
 
   it('that core then proves the asset it had missed', async () => {
     if (!filledKa) throw new Error('NOT RUN: the core did not fill its gap in the test before');
@@ -491,7 +491,7 @@ describe('Phase C — sinceBatchId is additive; normal sync is unaffected', () =
     const pub = await publishFromCore(nodes[1]!, 'phasec');
     expect(pub.status).toBe('confirmed');
     await expectPublishedValues([nodes[2]!, nodes[5]!], { contextGraphId: CONTEXT_GRAPH, subject: pub.subject, predicate: NAME }, [pub.literal]);
-  }, 400_000);
+  }, 600_000);
 });
 
 // ───────────── 5. Shares — a Core that is stopped for a moment ─────────────
