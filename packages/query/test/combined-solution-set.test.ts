@@ -173,14 +173,13 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(built.bindings).toEqual([]);
   });
 
-  it('refuses to count a top-level UNION over both parts, and answers what the refusal suggests', async () => {
+  it('counts a UNION over both parts, with and without more braces', async () => {
     const union = `{ ?s <${NAME}> ?o } UNION { ?s <${KIND}> ?o }`;
-    await expect(query(`SELECT (COUNT(*) AS ?n) WHERE { ${union} }`)).rejects.toThrow(/^Scoped query violation: includeSharedMemory cannot be combined with a UNION/);
-    await expect(query(`SELECT ?s WHERE { ${union} } GROUP BY ?s`)).rejects.toThrow(/one more pair of braces around the whole UNION.* VALUES or a property path/);
-    // e is held by both parts, and its two matches count twice in a UNION.
-    expect(await rows(`SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { { ${union} } }`)).toEqual([{ n: '14', d: '9' }]);
-    // A question without an aggregate is not refused.
-    expect((await query(`SELECT ?s WHERE { ${union} } LIMIT 3`)).bindings).not.toEqual([]);
+    for (const pattern of [union, `{ ${union} }`]) {
+      // e is held by both parts, and its two matches count twice in a UNION.
+      expect(await rows(`SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { ${pattern} }`)).toEqual([{ n: '14', d: '9' }]);
+      expect(await rows(`SELECT ?s WHERE { ${pattern} } GROUP BY ?s`)).toHaveLength(6);
+    }
     expect(await rows(`SELECT (COUNT(*) AS ?n) WHERE { VALUES ?p { <${NAME}> <${KIND}> } ?s ?p ?o }`)).toEqual([{ n: '12' }]);
     expect(await rows(`SELECT (COUNT(*) AS ?n) WHERE { ?s <${NAME}>|<${KIND}> ?o }`)).toEqual([{ n: '12' }]);
   });

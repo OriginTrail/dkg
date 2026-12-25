@@ -13,10 +13,10 @@ import {
   type SparqlRewriteResult,
 } from './sparql-rewrite-result.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { applyGraphDataset, applyEmptyGraphDataset, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
+import { applyGraphDataset, applyEmptyGraphDataset, hasAlternatives, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
 import { graphSubselectLimit } from './sparql-subselect-limit.js';
 import { equalRowsAreOneMatch } from './sparql-dedup-pattern.js';
-import { buildDeduplicatedGraphPattern } from './sparql-dedup-graph-pattern.js';
+import { buildDeduplicatedGraphPattern, projectsEveryVariable } from './sparql-dedup-graph-pattern.js';
 import { hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
 import { createGraphAccess, type GraphAccess } from './sparql-graph-access.js';
 import { createBlankNodeRenamer, createVariableAllocator, type VariableAllocator } from './sparql-rewrite-names.js';
@@ -49,7 +49,6 @@ export type GraphScopeRewriteResult = SparqlRewriteResult<
 
 export type GraphScopeUnsupportedReason =
   | 'missing-where'
-  | 'nested-union'
   | 'strategy-rejected'
   | 'no-projected-variables';
 
@@ -149,14 +148,15 @@ export function wrapWithGraph(
   ));
 }
 
-export function wrapWithGraphUnion(
+/** One branch per graph. Blazegraph refuses a branch that is itself only a UNION: see `hasAlternatives`. */
+function wrapWithGraphUnion(
   scope: PreparedGraphScope,
   graphUris: readonly string[],
 ): GraphScopeRewriteResult {
   if (scope.hasGraphClause) return ready(transitionGraphScope(scope, scope.source));
   if (graphUris.length === 0) return ready(transitionGraphScope(scope, scope.source));
   if (!scope.where) return unsupported('missing-where');
-  const { openEnd, close, hasUnion } = scope.where;
+  const { openEnd, close } = scope.where;
   const before = scope.source.slice(0, openEnd);
   const inner = scope.source.slice(openEnd, close);
   const after = scope.source.slice(close);
@@ -166,7 +166,6 @@ export function wrapWithGraphUnion(
       `${before} GRAPH <${assertSafeIri(graphUris[0])}> { ${inner} } ${after}`,
     ));
   }
-  if (hasUnion) return unsupported('nested-union');
   const branchSource = createBlankNodeRenamer(scope);
   const branches = graphUris
     .map((graph) => `{ GRAPH <${assertSafeIri(graph)}> { ${branchSource(openEnd, close)} } }`)
@@ -199,8 +198,7 @@ function wrapWithProjectedGraphSubselect(
       `${scope.source.slice(0, openEnd)} GRAPH <${assertSafeIri(graphs[0])}> { ${inner} } ${scope.source.slice(close)}`,
     ));
   }
-  if (hasUnion) return unsupported('nested-union');
-  const built = buildPattern(inner, graphs);
+  const built = buildPattern(hasUnion ? `{ ${inner} }` : inner, graphs);
   if (!built) return unsupported('strategy-rejected');
   const { pattern, distinct, emptyProjection } = built;
 
@@ -260,12 +258,19 @@ export function rewriteGraphSet(
     const allocate = createVariableAllocator(scope);
     const access = createGraphAccess(graphAccess, [...new Set(graphUris)], allocate, engine);
     const strategies = [wrapWithGraphUnion];
-    if (policy !== 'union-only') {
+    // Blazegraph fails on a branch whose pattern comes down to a UNION, also after it has moved a FILTER, a
+    // BIND or braces out of the way. A pattern with alternatives is therefore always read through the table.
+    const alternatives = hasAlternatives(scope);
+    if (policy !== 'union-only' || alternatives) {
       const distinct = policy === 'distinct-values-union' && equalRowsAreOneMatch(scope);
-      strategies.unshift((input, graphs) => wrapWithProjectedGraphSubselect(input, graphs, inner => ({ pattern: access.fallback(inner), distinct })));
-      if (policy !== 'values-union') {
-        strategies.unshift((input, graphs) => wrapWithDeduplicatedGraphSelection(input, graphs, access, allocate));
-      }
+      const emptyProjection = alternatives && !scope.whereVariables.length ? allocate('__dkgNoVariable') : undefined;
+      // Blazegraph counts no row that binds no variable. `*` shows the variable, so there it stays unbound.
+      const bindEmpty = emptyProjection && !projectsEveryVariable(scope) ? ` BIND(true AS ${emptyProjection})` : '';
+      strategies.unshift((input, graphs) => wrapWithProjectedGraphSubselect(input, graphs,
+        inner => ({ pattern: `${access.fallback(inner)}${bindEmpty}`, distinct, emptyProjection })));
+    }
+    if (policy === 'deduplicated-values-union' || policy === 'distinct-values-union') {
+      strategies.unshift((input, graphs) => wrapWithDeduplicatedGraphSelection(input, graphs, access, allocate));
     }
     let last = unsupported('strategy-rejected');
     for (const strategy of strategies) {
@@ -284,24 +289,17 @@ export function rewriteSingleGraph(scope: PreparedGraphScope, graphUri: string, 
 
 export type GraphRouteSelection = readonly string[] | { readonly kind: 'empty'; readonly absentGraph: string };
 
-/** Apply a graph-set policy and its single-graph compatibility fallback. */
+/** Apply a graph-set policy, or read the root graph where no graph was selected. */
 export function rewriteGraphRoute(
   scope: PreparedGraphScope,
   graphUris: GraphRouteSelection,
   fallbackGraphUri: string,
   policy: GraphSetRoutingPolicy,
-  fallbackPolicy: 'compatibility' | 'preserve-scope' = 'compatibility',
   engine: SparqlEngineFamily | null = null,
 ): GraphDatasetRewriteResult<GraphScopeUnsupportedReason> {
-  if ('kind' in graphUris) {
-    return rewriteGraphSet(scope, graphUris, policy, engine);
-  }
-  if (graphUris.length > 0) {
-    const selected = rewriteGraphSet(scope, graphUris, policy, engine);
-    if (selected.kind === 'ready') return selected;
-    if (fallbackPolicy === 'preserve-scope' && graphUris.some(graph => graph !== fallbackGraphUri)) return selected;
-  }
-  return rewriteSingleGraph(scope, fallbackGraphUri, engine);
+  return 'kind' in graphUris || graphUris.length > 0
+    ? rewriteGraphSet(scope, graphUris, policy, engine)
+    : rewriteSingleGraph(scope, fallbackGraphUri, engine);
 }
 
 /**

@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: Apache-2.0
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { contextGraphLayerUri, MemoryLayer, TrustLevel } from '@origintrail-official/dkg-core';
+import { BlazegraphStore, OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { DKGQueryEngine } from '../src/dkg-query-engine.js';
+import type { QueryOptions } from '../src/query-engine.js';
+
+// CI's tornado-blazegraph lane runs this file on a live server; elsewhere it runs on Oxigraph.
+const endpoint = process.env.BLAZEGRAPH_TEST_URL;
+if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !endpoint) throw new Error('Blazegraph CI endpoint is required');
+
+const ID = `union-${randomUUID()}`;
+const MIRROR = `${ID}-mirror`;
+const AGENT = '0x1111111111111111111111111111111111111111';
+const uri = (id: string) => `did:dkg:context-graph:${id}`;
+const [NAME, KIND, NEXT, HAS, SECRET] = ['urn:p:name', 'urn:p:kind', 'urn:p:next', 'urn:p:has', 'urn:p:secret'];
+const quad = (subject: string, predicate: string, object: string, graph: string): Quad => ({ subject, predicate, object, graph });
+
+const PUBLISHED = [uri(ID), `${uri(ID)}/_verifiable_memory/a/1`, `${uri(ID)}/_verifiable_memory/a/2`];
+const SHARED = [`${uri(ID)}/_shared_memory/a/1`, `${uri(ID)}/_shared_memory/a/2`];
+const PRIVATE = [1, 2].map(n => contextGraphLayerUri(ID, MemoryLayer.WorkingMemory, AGENT, n));
+const OUTSIDE = [`${uri(`${ID}-other`)}/_verifiable_memory/a/1`, `urn:unlisted:${ID}`, `${uri(ID)}/_shared_memory_meta`];
+
+/** What each graph holds: two items in a chain, one with a kind, one with two hidden parts. */
+const items = (graph: string, prefix: string): Quad[] => [
+  quad(`urn:${prefix}:1`, NAME, `"${prefix}-1"`, graph), quad(`urn:${prefix}:2`, NAME, `"${prefix}-2"`, graph),
+  quad(`urn:${prefix}:1`, KIND, 'urn:kind:x', graph), quad(`urn:${prefix}:1`, NEXT, `urn:${prefix}:2`, graph),
+  quad(`urn:${prefix}:2`, HAS, `urn:${prefix}:part1`, graph), quad(`urn:${prefix}:2`, HAS, `urn:${prefix}:part2`, graph),
+];
+const data: Quad[] = [
+  ...PUBLISHED.flatMap((graph, n) => items(graph, `published${n}`)),
+  ...SHARED.flatMap((graph, n) => items(graph, `shared${n}`)),
+  ...PRIVATE.flatMap((graph, n) => items(graph, `private${n}`)),
+  ...OUTSIDE.flatMap((graph, n) => [...items(graph, `outside${n}`), quad(`urn:outside${n}:1`, SECRET, '"outside"', graph),
+    // Statements of other graphs about an item in scope.
+    quad('urn:published0:1', SECRET, '"outside"', graph), quad('urn:published0:2', NEXT, `urn:outside${n}:1`, graph)]),
+  // One statement in the root graph and in the asset's own graph.
+  ...[uri(MIRROR), `${uri(MIRROR)}/_verifiable_memory/a/1`].map(graph => quad('urn:both', NAME, '"both"', graph)),
+];
+
+const ROUTES: readonly { name: string; graphs: readonly string[]; options: QueryOptions }[] = [
+  { name: 'no view', graphs: PUBLISHED, options: {} },
+  { name: 'shared memory without a view', graphs: SHARED, options: { graphSuffix: '_shared_memory' } },
+  { name: 'the verifiable-memory view', graphs: PUBLISHED, options: { view: 'verifiable-memory' } },
+  { name: 'the shared-working-memory view', graphs: SHARED, options: { view: 'shared-working-memory' } },
+  { name: 'the working-memory view', graphs: PRIVATE, options: { view: 'working-memory', agentAddress: AGENT } },
+];
+const TOGETHER = { name: 'published and shared data', graphs: [...PUBLISHED, ...SHARED], options: { includeSharedMemory: true } as QueryOptions };
+
+const [A, B] = [`{ ?s <${NAME}> ?o }`, `{ ?s <${KIND}> ?o }`];
+const PATTERNS: readonly (readonly [name: string, pattern: string])[] = [
+  ['two branches', `${A} UNION ${B}`],
+  ['three branches', `${A} UNION ${B} UNION { ?s <${NEXT}> ?o }`],
+  ['branches that match the same', `${A} UNION ${A}`],
+  ['more braces', `{ ${A} UNION ${B} }`],
+  ['still more braces', `{ { ${A} UNION ${B} } }`],
+  ['two UNIONs in a row', `${A} UNION ${B} { ?s <${NAME}> ?x } UNION { ?s <${HAS}> ?x }`],
+  ['a triple beside it', `?s <${NEXT}> ?n . ${A} UNION ${B}`],
+  ['a triple after it', `${A} UNION ${B} ?s <${NEXT}> ?n`],
+  ['OPTIONAL beside it', `${A} UNION ${B} OPTIONAL { ?s <${NEXT}> ?n }`],
+  ['OPTIONAL in a branch', `{ ?s <${NAME}> ?o OPTIONAL { ?s <${NEXT}> ?n } } UNION ${B}`],
+  ['FILTER beside it', `${A} UNION ${B} FILTER(ISIRI(?o) || CONTAINS(?o, "-2"))`],
+  ['FILTER in a branch', `{ ?s <${NAME}> ?o FILTER(CONTAINS(?o, "-2")) } UNION ${B}`],
+  ['FILTER NOT EXISTS in a branch', `{ ?s <${NAME}> ?o FILTER NOT EXISTS { ?s <${NEXT}> ?n } } UNION ${B}`],
+  ['BIND in a branch', `{ ?s <${NAME}> ?o BIND("name" AS ?from) } UNION { ?s <${KIND}> ?o BIND("kind" AS ?from) }`],
+  ['MINUS in a branch', `{ ?s <${NAME}> ?o MINUS { ?s <${KIND}> ?k } } UNION ${B}`],
+  ['MINUS beside it', `${A} UNION ${B} MINUS { ?s <${HAS}> ?h }`],
+  ['VALUES in a branch', `{ VALUES ?p { <${NAME}> <${NEXT}> } ?s ?p ?o } UNION ${B}`],
+  ['a nested SELECT in a branch', `{ SELECT ?s ?o WHERE { ?s <${NAME}> ?o } } UNION ${B}`],
+  ['an anonymous blank node in a branch', `{ ?s <${HAS}> [] } UNION ${B}`],
+  ['a named blank node in each branch', `{ ?s <${HAS}> _:a } UNION { ?s <${KIND}> _:b }`],
+  ['a sequence path in a branch', `{ ?s <${NEXT}>/<${HAS}> ?o } UNION ${B}`],
+  ['an alternative path in a branch', `{ ?s <${NAME}>|<${NEXT}> ?o } UNION ${B}`],
+  ['a repeated path in a branch', `{ ?s <${NEXT}>+ ?o } UNION ${B}`],
+  ['only an alternative path', `?s <${NAME}>|<${KIND}> ?o`],
+  ['only an alternative path in parentheses', `?s (<${NAME}>|<${KIND}>) ?o`],
+  ['only an alternative path with a repeated part', `?s <${KIND}>|<${NEXT}>+ ?o`],
+  ['a UNION inside EXISTS', `?s <${NAME}> ?o FILTER EXISTS { { ?s <${KIND}> ?k } UNION { ?s <${SECRET}> ?k } }`],
+  ['a branch that nothing in scope matches', `${A} UNION { ?s <${SECRET}> ?o }`],
+];
+
+type Row = Record<string, string>;
+const bag = (rows: readonly Row[]) => rows.map(row => JSON.stringify(Object.fromEntries(Object.entries(row).sort()))).sort();
+const value = (term: string | undefined) => /^"([^"]*)"/.exec(term ?? '')?.[1] ?? term;
+/** The store, answering as it does and named as Blazegraph: the engine then sends it Blazegraph's query text. */
+const asBlazegraph = (store: TripleStore) => new Proxy(store, { get(target, key) {
+  if (key === 'sparqlEngine') return 'blazegraph';
+  const found = Reflect.get(target, key, target);
+  return typeof found === 'function' ? found.bind(target) : found;
+} });
+
+let store: TripleStore;
+beforeAll(async () => {
+  store = endpoint ? new BlazegraphStore(endpoint, { timeout: 20_000 }) : new OxigraphStore();
+  await store.insert(data);
+}, 30_000);
+afterAll(async () => {
+  for (const graph of new Set(data.map(({ graph }) => graph))) await store?.dropGraph(graph).catch(() => {});
+  await store?.close().catch(() => {});
+}, 30_000);
+
+/** The answer that the store gives for each graph alone, put together. */
+async function graphByGraph(graphs: readonly string[], pattern: string): Promise<Row[]> {
+  const rows: Row[] = [];
+  for (const graph of graphs) {
+    const answer = await store.query(`SELECT * FROM <${graph}> FROM NAMED <${graph}> WHERE { GRAPH <${graph}> { ${pattern} } }`);
+    if (answer.type === 'bindings') rows.push(...answer.bindings);
+  }
+  return rows;
+}
+
+/** The texts that read content, as the store got them. */
+async function textsSent(run: () => Promise<unknown>): Promise<string[]> {
+  const sent = vi.spyOn(store, 'query');
+  try {
+    await run();
+    return sent.mock.calls.map(([text]) => text).filter(text => text.includes('urn:p:'));
+  } finally { sent.mockRestore(); }
+}
+
+describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])('a UNION over several graphs (%s)', (kind) => {
+  const query = (sparql: string, options: QueryOptions) => new DKGQueryEngine(kind === 'Blazegraph query text' ? asBlazegraph(store) : store)
+    .query(sparql, { contextGraphId: ID, ...options });
+  const select = async (sparql: string, options: QueryOptions) => (await query(sparql, options)).bindings;
+  const count = async (pattern: string, options: QueryOptions) => value((await select(`SELECT (COUNT(*) AS ?n) WHERE { ${pattern} }`, options))[0]?.n);
+
+  describe.each(ROUTES)('$name', ({ graphs, options }) => {
+    it.each(PATTERNS)('reads every graph for %s', async (_name, pattern) => {
+      const expected = await graphByGraph(graphs, pattern);
+      expect(expected.length).toBeGreaterThan(0);
+      const found = await select(`SELECT * WHERE { ${pattern} }`, options);
+      expect(bag(found)).toEqual(bag(expected));
+      expect(JSON.stringify(found)).not.toContain('outside');
+      expect(await count(pattern, options)).toBe(String(expected.length));
+    });
+
+    it('applies DISTINCT, ORDER BY, LIMIT, OFFSET and GROUP BY to the whole answer', async () => {
+      const union = `${A} UNION ${B}`;
+      const rows = await graphByGraph(graphs, union);
+      const objects = [...new Set(rows.map(row => row.o!))].filter(o => o.startsWith('"')).sort();
+      const literals = `${union} FILTER(ISLITERAL(?o))`;
+      expect((await select(`SELECT ?o WHERE { ${literals} } ORDER BY ?o`, options)).map(row => row.o)).toEqual(objects);
+      expect((await select(`SELECT ?o WHERE { ${literals} } ORDER BY ?o LIMIT 2 OFFSET 1`, options)).map(row => row.o)).toEqual(objects.slice(1, 3));
+      expect(await select(`SELECT ?s WHERE { ${union} } LIMIT 3`, options)).toHaveLength(3);
+      // Each graph holds the same kind.
+      expect(await select(`SELECT DISTINCT ?o WHERE { ${A} UNION ${B} FILTER(ISIRI(?o)) }`, options)).toEqual([{ o: 'urn:kind:x' }]);
+      const groups = await select(`SELECT ?o (COUNT(?s) AS ?n) WHERE { ${union} } GROUP BY ?o HAVING(COUNT(?s) > 1)`, options);
+      expect(groups.map(row => [row.o, value(row.n)])).toEqual([['urn:kind:x', String(graphs.length)]]);
+    });
+
+    it('builds CONSTRUCT, ASK and DESCRIBE from every graph', async () => {
+      const subjects = [...new Set((await graphByGraph(graphs, `${A} UNION ${B}`)).map(row => row.s!))].sort();
+      const built = await query(`CONSTRUCT { ?s <urn:out> ?o } WHERE { ${A} UNION ${B} }`, options);
+      expect([...new Set(built.quads?.map(({ subject }) => subject))].sort()).toEqual(subjects);
+      expect(built.bindings).toEqual([]);
+      const last = subjects.at(-1)!;
+      expect((await query(`ASK { { <${last}> <${NAME}> ?o } UNION { <${last}> <${SECRET}> ?o } }`, options)).bindings).toEqual([{ result: 'true' }]);
+      expect((await query(`ASK { { <urn:outside0:1> <${NAME}> ?o } UNION { ?s <${SECRET}> ?o } }`, options)).bindings).toEqual([{ result: 'false' }]);
+      const described = (await query(`DESCRIBE ?s WHERE { ${A} UNION { ?s <${SECRET}> ?o } }`, options)).quads ?? [];
+      expect(JSON.stringify(described)).not.toContain('outside');
+      expect([...new Set(described.map(({ subject }) => subject))].sort()).toEqual(subjects);
+    });
+
+    it('answers a UNION without variables', async () => {
+      const last = graphs.at(-1)!;
+      const [subject, object] = data.filter(q => q.graph === last && q.predicate === KIND).map(q => [q.subject, q.object])[0]!;
+      const union = `{ <${subject}> <${KIND}> <${object}> } UNION { <${subject}> <${NEXT}> <urn:nothing> }`;
+      const other = `{ <${subject}> <${SECRET}> "outside" } UNION { <urn:outside0:1> <${KIND}> <${object}> }`;
+      expect((await query(`ASK { ${union} }`, options)).bindings).toEqual([{ result: 'true' }]);
+      expect((await query(`ASK { ${other} }`, options)).bindings).toEqual([{ result: 'false' }]);
+      expect(await count(union, options)).toBe('1');
+      expect(await count(other, options)).toBe('0');
+      for (const row of await select(`SELECT * WHERE { ${union} }`, options)) expect(row).toEqual({});
+    });
+
+    it('gives one row for a count without a match', async () => {
+      expect(await count(`{ ?s <${SECRET}> ?o } UNION { <urn:outside0:1> <${NAME}> ?o }`, options)).toBe('0');
+    });
+
+    it('sends one query, over exactly the graphs of its scope', async () => {
+      for (const sparql of [`SELECT * WHERE { ${A} UNION ${B} }`, `SELECT DISTINCT ?s WHERE { ${A} UNION ${B} } ORDER BY ?s LIMIT 5`, `ASK { ${A} UNION ${B} }`,
+        // Blazegraph fails on these in a branch per graph.
+        `SELECT DISTINCT ?s WHERE { { { ${A} UNION ${B} } } }`, `SELECT ?s ?o WHERE { ?s <${NAME}>|<${KIND}> ?o }`, `SELECT ?s ?o WHERE { ?s <${KIND}>|<${NEXT}>+ ?o }`]) {
+        const texts = await textsSent(() => query(sparql, options));
+        expect(texts, sparql).toHaveLength(1);
+        const listed = (clause: RegExp) => [...texts[0]!.matchAll(clause)].map(([, graph]) => graph).sort();
+        // A view lists its base graph also when that holds nothing.
+        const allowed = listed(/FROM NAMED <([^>]+)>/g);
+        expect(allowed.filter(graph => graph !== `${uri(ID)}/_shared_memory`)).toEqual([...graphs].sort());
+        expect(listed(/FROM <([^>]+)>/g)).toEqual(kind === 'Oxigraph' ? [] : allowed);
+        expect(texts[0]).not.toContain('GRAPH <');
+      }
+    });
+
+    it('keeps a GRAPH in one branch inside the scope', async () => {
+      await expect(query(`SELECT * WHERE { ${A} UNION { GRAPH <${OUTSIDE[0]}> { ?s <${KIND}> ?o } } }`, options)).rejects.toThrow(/outside the allowed graph set/);
+      await expect(query(`SELECT * WHERE { ${A} UNION { GRAPH ?g { ?s <${KIND}> ?o } } }`, options)).rejects.toThrow(/GRAPH variables must appear at the top level/);
+      const named = await select(`SELECT ?g ?s ?o WHERE { GRAPH ?g { { ?s <${SECRET}> ?o } UNION ${B} } }`, options);
+      // Without a view, a caller's own GRAPH may also read the metadata graph.
+      expect(named.map(row => row.g).filter(graph => options.view || graph !== OUTSIDE[2]).sort()).toEqual([...graphs].sort());
+    });
+  });
+
+  describe(TOGETHER.name, () => {
+    const { graphs, options } = TOGETHER;
+    it.each(PATTERNS)('counts %s over both parts', async (_name, pattern) => {
+      expect(await count(pattern, options)).toBe(String((await graphByGraph(graphs, pattern)).length));
+    });
+
+    it('groups over both parts in one query, and leaves other questions to one query for each part', async () => {
+      const groups = `SELECT ?o (COUNT(?s) AS ?n) WHERE { ${A} UNION ${B} } GROUP BY ?o ORDER BY DESC(?n) LIMIT 1`;
+      expect((await select(groups, options)).map(row => [row.o, value(row.n)])).toEqual([['urn:kind:x', String(graphs.length)]]);
+      expect(await textsSent(() => query(groups, options))).toHaveLength(1);
+      const plain = `SELECT ?s ?o WHERE { ${A} UNION ${B} }`;
+      expect(bag(await select(plain, options))).toEqual(bag(await graphByGraph(graphs, `${A} UNION ${B}`)));
+      expect(await textsSent(() => query(plain, options))).toHaveLength(2);
+    });
+  });
+
+  it('gives a statement once for each graph that holds it, with and without more braces', async () => {
+    for (const pattern of [`${A} UNION ${B}`, `{ ${A} UNION ${B} }`]) {
+      for (const options of [{ contextGraphId: MIRROR }, { contextGraphId: MIRROR, view: 'verifiable-memory' as const }]) {
+        const row = { s: 'urn:both', o: '"both"' };
+        expect(await select(`SELECT ?s ?o WHERE { ${pattern} }`, options)).toEqual([row, row]);
+        expect(await select(`SELECT DISTINCT ?s ?o WHERE { ${pattern} }`, options)).toEqual([row]);
+      }
+    }
+  });
+
+  it('answers nothing for a UNION that asks for a trust level, as before', async () => {
+    expect(await select(`SELECT * WHERE { ${A} UNION ${B} }`, { view: 'verifiable-memory', minTrust: TrustLevel.ConsensusVerified })).toEqual([]);
+  });
+});

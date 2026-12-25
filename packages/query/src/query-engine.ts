@@ -27,7 +27,7 @@ export interface QueryOptions extends StoreQueryOptions {
   materializationBudget?: QueryMaterializationBudget;
   contextGraphId?: string;
   timeout?: number;
-  /** Reject compatibility routing that would omit selected graphs. */
+  /** @deprecated No effect: a scoped read always covers every graph of its scope. */
   requireCompleteGraphScope?: boolean;
   /** When set to '_shared_memory', query runs over the context graph's shared memory graph only. */
   graphSuffix?: '_shared_memory';

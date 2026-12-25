@@ -74,6 +74,14 @@ export function hasRepeatedPath(scope: PreparedSparqlQuery): boolean {
   return tokens.some((_token, index) => isRepeatedPathOperator(tokens, index));
 }
 
+/** True when the query holds a UNION, or a path with alternatives (`a|b`), at any depth. */
+export function hasAlternatives(scope: PreparedSparqlQuery): boolean {
+  const { tokens, prologue } = scope.prepared;
+  return tokens.some((token, index) => index > prologue.endTokenIndex && (isSparqlKeyword(tokens, index, 'UNION')
+    // `||` is the logical operator of an expression.
+    || (isSymbol(token, '|') && !isSymbol(tokens[index - 1], '|') && !isSymbol(tokens[index + 1], '|'))));
+}
+
 /** Atomic paths retain their GRAPH binding; compound paths need constant targets. */
 function needsConstantCallerGraphs(scope: PreparedSparqlQuery): boolean {
   if (hasNestedSelect(scope) || hasCallerGraphAssignments(scope)) return true;

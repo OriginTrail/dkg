@@ -1,6 +1,5 @@
 import { graphCandidates, graphCandidateIris, mergeGraphCandidates, type GraphCandidate } from './graph-candidates.js';
 import type { SparqlEngineFamily } from '@origintrail-official/dkg-storage';
-import { ScopedQueryViolationError } from './scoped-query-error.js';
 import { reportGraphScopeRewrite } from './query-scope-meters.js';
 import { rewriteGraphRoute, rewriteGraphSet, type GraphRouteSelection, type PreparedGraphScope } from './sparql-graph-scope.js';
 
@@ -17,7 +16,6 @@ interface RouteGraphOptions {
 
 interface LegacyRouteScopeOptions extends RouteTarget, RouteGraphOptions {
   authorizedDataset: GraphRouteSelection;
-  fallbackPolicy?: 'compatibility' | 'preserve-scope';
 }
 
 /** The graphs a read of these targets covers, listed target by target. */
@@ -41,7 +39,7 @@ async function selectRouteGraphs(
  * instead of replacing it with an unfiltered prefix scan here.
  */
 export async function resolveLegacyRouteScope(scope: PreparedGraphScope, {
-  root, family, discover, authorizedDataset, selectHeld, fallbackPolicy = 'compatibility', engine = null,
+  root, family, discover, authorizedDataset, selectHeld, engine = null,
 }: LegacyRouteScopeOptions): Promise<PreparedGraphScope> {
   if (scope.hasGraphClause) {
     const rewritten = rewriteGraphSet(scope, authorizedDataset, 'union-only', engine);
@@ -50,7 +48,7 @@ export async function resolveLegacyRouteScope(scope: PreparedGraphScope, {
   const selected = await selectRouteGraphs([{ root, family }], { discover, selectHeld });
   return reportGraphScopeRewrite(rewriteGraphRoute(scope,
     selected, root,
-    family === 'data' ? 'deduplicated-values-union' : 'union-only', fallbackPolicy, engine));
+    family === 'data' ? 'deduplicated-values-union' : 'union-only', engine));
 }
 
 /**
@@ -61,13 +59,6 @@ export async function resolveLegacyRouteScope(scope: PreparedGraphScope, {
 export async function resolveCombinedRouteScope(
   scope: PreparedGraphScope, targets: readonly RouteTarget[], options: RouteGraphOptions,
 ): Promise<PreparedGraphScope> {
-  const rewritten = rewriteGraphSet(scope, await selectRouteGraphs(targets, options), 'distinct-values-union', options.engine);
-  if (rewritten.kind === 'unsupported' && rewritten.reason === 'nested-union') {
-    throw new ScopedQueryViolationError(
-      'includeSharedMemory cannot be combined with a UNION at the top level of a query that counts or groups. '
-        + 'Put one more pair of braces around the whole UNION, as in WHERE { { { ... } UNION { ... } } }, or write '
-        + 'the alternatives with VALUES or a property path (<a>|<b>).',
-    );
-  }
-  return reportGraphScopeRewrite(rewritten);
+  return reportGraphScopeRewrite(
+    rewriteGraphSet(scope, await selectRouteGraphs(targets, options), 'distinct-values-union', options.engine));
 }
