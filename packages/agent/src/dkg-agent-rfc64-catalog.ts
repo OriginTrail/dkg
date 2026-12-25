@@ -5112,7 +5112,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
               observed,
             );
             if (evidence.appliedHeadStatus === 'applied' && evidence.activatedTripleCount > 0) {
-              this.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { contextGraphId: trustedCatalogScope.contextGraphId, layers: ['swm'] });
+              // Tells the dashboard. The list's own regular pass keeps the graph complete, so this asks for no extra pulls.
+              this.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { contextGraphId: trustedCatalogScope.contextGraphId, layers: ['swm'], activity: false });
             }
             return evidence;
           };

@@ -79,7 +79,7 @@ export function projectContextGraphSubscriptionWrite(input: {
 
 /** Options for subscribing this node to one context graph. */
 export interface ContextGraphSubscribeOptions {
-  /** User activity renews safety-net pulls independently of persistence. Startup sets false. */
+  /** User activity renews safety-net pulls independently of persistence. Startup and discovery set false. */
   activity?: boolean;
   trackSyncScope?: boolean;
   persist?: boolean;

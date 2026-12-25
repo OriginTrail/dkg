@@ -834,6 +834,8 @@ describe('recent shared-memory pull runtime (#3251)', () => {
       agent.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { contextGraphId: GRAPH, layers: ['vm'] });
       agent.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { layers: ['swm'] });
       agent.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, null);
+      // Data of an author's signed list: the dashboard hears of it, no pull is asked for.
+      agent.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { contextGraphId: GRAPH, layers: ['swm'], activity: false });
       clock += INTERVAL;
       expect(await runtime.tick()).toBe(0);
 

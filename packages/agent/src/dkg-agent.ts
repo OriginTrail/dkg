@@ -1972,6 +1972,7 @@ export class DKGAgent extends DKGAgentBase {
       && options.allowCoreCompatibilityActivation !== false
     ) {
       this.subscribeToContextGraph(contextGraphId, {
+        activity: false,
         trackSyncScope: options.trackSyncScope,
         persist: options.persist,
         syncMode: 'always-on',

@@ -218,11 +218,14 @@ export function startRecentSharedMemoryPulls(
     ),
   }, options);
 
-  // A shared-memory write that reached this node means the graph is in use.
+  // A shared-memory write that reached this node means the graph is in use,
+  // unless its sender says no: each pull of a catalog-owned graph asks every
+  // connected peer to replay its heads.
   const onMemoryGraphChanged = (data: unknown): void => {
-    const event = data as { contextGraphId?: unknown; layers?: unknown } | null;
+    const event = data as { contextGraphId?: unknown; layers?: unknown; activity?: unknown } | null;
     if (typeof event?.contextGraphId !== 'string') return;
     if (!Array.isArray(event.layers) || !event.layers.includes('swm')) return;
+    if (event.activity === false) return;
     pulls.noteActivity(event.contextGraphId);
   };
   agent.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, onMemoryGraphChanged);

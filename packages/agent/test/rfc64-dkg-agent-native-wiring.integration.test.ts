@@ -1977,7 +1977,7 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       catalogVersion: '1',
       inventoryRowCount: '1',
     });
-    expect(activity).toHaveBeenCalledExactlyOnceWith({ contextGraphId: CONTEXT_GRAPH_ID, layers: ['swm'] });
+    expect(activity).toHaveBeenCalledExactlyOnceWith({ contextGraphId: CONTEXT_GRAPH_ID, layers: ['swm'], activity: false });
     await provider.synchronizeRfc64PublicCatalogFromProviderV1({
       remotePeerId: author.peerId,
       scope: { networkId: NETWORK_ID, contextGraphId: CONTEXT_GRAPH_ID,
