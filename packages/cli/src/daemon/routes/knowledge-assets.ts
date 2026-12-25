@@ -103,6 +103,8 @@ import {
   respondAuthorSelectionError,
   respondPublicationPricingPolicyError,
   respondRetryablePublishAuthorityError,
+  classifyPublishStagingFence,
+  respondPublishStagingFence,
 } from './knowledge-assets-error-mapping.js';
 
 import { confirmedCatalogObligationResponse, handleConfirmedCatalogObligationRecovery } from './confirmed-catalog-obligation.js';
@@ -993,7 +995,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           if (obligation !== null) return jsonResponse(res, 207, { created: true, ...result,
             ...obligation, errors: [...errors, { phase: 'vm-publish', code: obligation.code, error: obligation.error }] });
           if (respondWithPartialStoreFailure(e, 'vm-publish')) return;
-          errors.push({ phase: "vm-publish", error: sanitizeRpcMessage(e?.message ?? String(e)) });
+          errors.push({ phase: "vm-publish", ...(classifyPublishStagingFence(e) ?? { error: sanitizeRpcMessage(e?.message ?? String(e)) }) });
         }
       }
 
@@ -1503,6 +1505,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         if (obligation !== null) return jsonResponse(res, 207, obligation);
         // Classify the serialized authority marker before reading optional error text.
         if (respondRetryablePublishAuthorityError(res, e, { contextGraphId, name, subGraphName })) return;
+        if (respondPublishStagingFence(res, e, { contextGraphId, name, subGraphName })) return;
         const msg = e?.message ?? String(e);
         // A vm/publish on a KA that hasn't been finalized, or hasn't been
         // shared to SWM, is a caller precondition error (4xx), not a
