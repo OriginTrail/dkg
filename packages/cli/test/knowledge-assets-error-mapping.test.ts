@@ -509,7 +509,7 @@ describe('knowledge-assets mutation error mapping', () => {
   it('maps an inactive WM discard precondition to a typed conflict', () => {
     const { record, res } = fakeResponse();
     // The message the engine throws (assertWorkingMemoryLifecycleMutable).
-    const message = 'Assertion "shared-ka" is not an active Working Memory draft; reopen it before mutating it';
+    const message = 'Assertion "shared-ka" is not an active Working Memory draft; reopen it with wm/pull-from before changing it';
     respondAssertionError(res, { code: 'KA_WM_LIFECYCLE_REQUIRED', message });
 
     expect(record.status).toBe(409);
