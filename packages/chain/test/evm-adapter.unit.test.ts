@@ -2069,11 +2069,11 @@ describe('EVMChainAdapter constructor / getters (no init)', () => {
         (err as any).code = 'NONCE_EXPIRED';
         throw err;
       }),
-      getTransactionReceipt: recorder(async () => null),
+      getTransaction: recorder(async () => null), getTransactionReceipt: recorder(async () => null),
     };
     const backup = {
       broadcastTransaction: recorder(async () => ({ hash: txHash })),
-      getTransactionReceipt: recorder(async () => null),
+      getTransaction: recorder(async () => null), getTransactionReceipt: recorder(async () => null),
     };
     (a as any).providers = [primary, backup];
 

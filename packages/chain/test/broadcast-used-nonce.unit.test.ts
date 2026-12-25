@@ -59,19 +59,33 @@ describe('RpcFailoverClient.broadcast: a used nonce after an attempt that may ha
   it.each([
     ['is the first answer', [endpoint([usedNonce]), endpoint([undefined])]],
     ['follows a throttled request, which sent nothing', [endpoint([retryable429]), endpoint([usedNonce])]],
-  ])('stays a refusal when it %s, without a lookup', async (_name, endpoints) => {
+  ])('stays a refusal when it %s and no endpoint holds the transaction', async (_name, endpoints) => {
     await expect(makeClient(endpoints, URLS).broadcast('0xsigned', HASH, 'unit write'))
       .rejects.toMatchObject({ code: 'NONCE_EXPIRED' });
-    for (const { getTransaction } of endpoints) expect(getTransaction.calls).toEqual([]);
+    for (const { getTransaction } of endpoints) expect(getTransaction.calls).toEqual([[HASH]]);
+  });
+
+  it('counts the transaction as sent when a refusal is the first answer and an endpoint holds it', async () => {
+    // A gateway that sent it to two servers: one took it, the other one answered.
+    const gateway = endpoint([usedNonce], { hash: HASH, blockNumber: 7 });
+    await expect(makeClient([gateway], URLS.slice(0, 1)).broadcast('0xsigned', HASH, 'unit write')).resolves.toBeUndefined();
+    expect(gateway.broadcastTransaction.calls).toHaveLength(1);
+  });
+
+  it('reports an unknown outcome when a refusal is the first answer and the lookup gets none', async () => {
+    const client = makeClient([endpoint([usedNonce], new Error('missing response'))], URLS.slice(0, 1));
+    const thrown: any = await client.broadcast('0xsigned', HASH, 'unit write').catch((error) => error);
+    expect(thrown).toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED', txHash: HASH, mayHaveBeenAccepted: true });
+    expect(thrown.message).toContain('no endpoint answered whether it has the transaction');
   });
 });
 
 describe('a used nonce on the second pass over the endpoints', () => {
-  async function twoPasses(held: unknown) {
+  async function twoPasses(held: unknown, second = usedNonce) {
     vi.useFakeTimers();
-    const only = endpoint([lostAnswer, usedNonce], held);
+    const only = endpoint([lostAnswer, second], held);
     const client = makeClient([only], URLS.slice(0, 1));
-    const outcome = retryBroadcastEndpointSet((sentBefore) => client.broadcast('0xsigned', HASH, 'unit write', sentBefore))
+    const outcome = retryBroadcastEndpointSet(() => client.broadcast('0xsigned', HASH, 'unit write'))
       .then(() => 'sent', (error) => error);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(only.broadcastTransaction.calls).toHaveLength(2);
@@ -84,6 +98,8 @@ describe('a used nonce on the second pass over the endpoints', () => {
 
   it('leaves the outcome of the first pass standing when it does not', async () => {
     expect(await twoPasses(null)).toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED', txHash: HASH, mayHaveBeenAccepted: true });
+    // Nor does a second pass that sent nothing at all.
+    expect(await twoPasses(null, retryable429)).toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED', mayHaveBeenAccepted: true });
   });
 });
 

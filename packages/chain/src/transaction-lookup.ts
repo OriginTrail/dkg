@@ -10,11 +10,11 @@ export function isNonceTooLowError(err: unknown): boolean {
 }
 
 /**
- * Does any endpoint hold this transaction, pending or mined? Asked when a send was refused although
- * an earlier attempt may have been accepted. No answer in time counts as no: the caller then reports
- * an unknown outcome, never a failed one.
+ * Does any endpoint hold this transaction, pending or mined? Asked when a send was refused for a
+ * used nonce, which may be this transaction's own. Undefined when no endpoint answered in time: the
+ * outcome is then unknown, never a failure.
  */
-export async function endpointsHoldTransaction(client: Pick<RpcFailoverClient, 'read'>, txHash: string): Promise<boolean> {
+export async function endpointsHoldTransaction(client: Pick<RpcFailoverClient, 'read'>, txHash: string): Promise<boolean | undefined> {
   try {
     const found = await client.read('transaction lookup', (provider) => provider.getTransaction(txHash), {
       isEmptyResult: (value) => value === null,
@@ -22,6 +22,6 @@ export async function endpointsHoldTransaction(client: Pick<RpcFailoverClient, '
     });
     return found !== null;
   } catch {
-    return false;
+    return undefined;
   }
 }

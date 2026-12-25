@@ -153,17 +153,24 @@ describe('a context graph registration whose transaction was never sent', () => 
 
   it('fails definitively when the create is refused for a used nonce, unless an earlier answer was lost', async () => {
     const { adapter } = await registration({ refuse: () => false });
-    // The real send: an endpoint refuses the bytes at once, or loses its answer and refuses them then.
+    // The real send. The endpoint refuses the bytes at once, or loses its answer and refuses them then.
     delete adapter.sendSignedTransactionAndWait;
     const usedNonce = Object.assign(new Error('nonce has already been used: nonce too low'), { code: 'NONCE_EXPIRED' });
     const broadcast = vi.fn(async () => { throw usedNonce; });
-    const provider = { broadcastTransaction: broadcast, getTransaction: async () => null };
+    let lookup: () => Promise<unknown> = async () => null;
+    const provider = { broadcastTransaction: broadcast, getTransaction: async () => lookup() };
     adapter.providers = [provider];
     adapter.validatedRpcEndpoint = () => ({ rpcUrl: 'http://127.0.0.1:1', providerForRequest: async () => provider });
 
     const refused = await adapter.createOnChainContextGraph(PARAMS).catch((err: unknown) => err);
     expect(refused).toMatchObject({ code: 'NONCE_EXPIRED' });
     expect(classifyContextGraphRegistrationFailure(refused)).toBe('definitive-failure');
+
+    // Nor is it settled when no endpoint answers whether it has the transaction.
+    lookup = async () => { throw new Error('missing response'); };
+    const unanswered = await adapter.createOnChainContextGraph(PARAMS).catch((err: unknown) => err);
+    expect(classifyContextGraphRegistrationFailure(unanswered)).toBe('outcome-ambiguous');
+    lookup = async () => null;
 
     broadcast.mockRejectedValueOnce(Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }));
     const unknown = await adapter.createOnChainContextGraph(PARAMS).catch((err: unknown) => err);

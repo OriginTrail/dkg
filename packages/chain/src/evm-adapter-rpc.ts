@@ -60,14 +60,13 @@ export function sleep(ms: number): Promise<void> {
  * #3591 — a refusal for funds proves the transaction never took effect only while no earlier attempt
  * at the same bytes may have been accepted. After a pass that may have left it with an endpoint, a
  * later refusal proves nothing about that attempt, so the earlier unknown outcome stands. The same
- * goes for a nonce that is used by then: `broadcast` learns that an earlier pass may have been
- * accepted, looks the transaction up, and passes the refusal on only when no endpoint has it.
+ * goes for a nonce that is used by then, and for a last pass that reached no endpoint at all.
  */
-export async function retryBroadcastEndpointSet(broadcast: (sentBefore: boolean) => Promise<void>): Promise<void> {
+export async function retryBroadcastEndpointSet(broadcast: () => Promise<void>): Promise<void> {
   let unknownOutcome: unknown;
   for (let pass = 0; ; pass += 1) {
     try {
-      await broadcast(unknownOutcome !== undefined);
+      await broadcast();
       return;
     } catch (err) {
       const nonceUsed = isNonceTooLowError(err);
@@ -80,7 +79,7 @@ export async function retryBroadcastEndpointSet(broadcast: (sentBefore: boolean)
         await sleep(RPC_ENDPOINT_SET_RETRY_BACKOFF_MS);
         continue;
       }
-      throw err;
+      throw errorCode(err) === 'RPC_ENDPOINTS_EXHAUSTED' ? unknownOutcome ?? err : err;
     }
   }
 }

@@ -595,9 +595,10 @@ export class RpcFailoverClient {
    * took effect. An endpoint can accept a transaction and lose its answer while the next one, which
    * may lag behind it, still refuses the same bytes. So a refusal surfaces only when no earlier
    * attempt may have been accepted; otherwise the loop goes on and the outcome stays unknown. A nonce
-   * refused as used may then be this transaction's own: it counts as sent if an endpoint holds it.
+   * refused as used may be this transaction's own, even at the first answer, because a gateway may
+   * have sent it to several servers: it counts as sent if an endpoint holds it.
    */
-  async broadcast(signedTx: string, txHash: string, label: string, sentBefore = false /* by an earlier pass, perhaps */): Promise<void> {
+  async broadcast(signedTx: string, txHash: string, label: string): Promise<void> {
     const chainId = this.chainId();
     return withSpan(
       'chain.tx_submit',
@@ -633,8 +634,8 @@ export class RpcFailoverClient {
               return;
             } catch (err) {
               const nonceUsed = isNonceTooLowError(err);
-              if (isKnownTransactionError(err)
-                || (nonceUsed && (mayHaveBeenAccepted || sentBefore) && await endpointsHoldTransaction(this, txHash))) {
+              const held = nonceUsed && await endpointsHoldTransaction(this, txHash);
+              if (isKnownTransactionError(err) || held) {
                 // Already-known / already-mined tx is success for our purposes.
                 span.setAttribute('dkg.tx_hash', txHash);
                 span.addEvent('broadcast.already_known', { attempt: i + 1 });
@@ -646,11 +647,8 @@ export class RpcFailoverClient {
               if (classifyRpcRetryDisposition(err) === 'retry-later') {
                 this.recordRpcOutcome('eth_sendRawTransaction', this.rpcOutcome(err), { retryable: true });
                 if (errorCode(err) === 'RPC_REQUEST_GOVERNOR_QUEUE_FULL') {
-                  // A signed write is already in progress at this boundary. The
-                  // current raw attempt did not start, but an earlier endpoint
-                  // may have accepted the same transaction before its response
-                  // failed. Preserve the hash and an indeterminate operation
-                  // outcome at the HTTP boundary.
+                  // This attempt did not start, but an earlier endpoint may have accepted the
+                  // same transaction. Keep the hash and an open outcome at the HTTP boundary.
                   throw new ChainRpcTransportError(
                     'RPC_REQUEST_GOVERNOR_QUEUE_FULL',
                     hostOnlyRpcText(errorMessage(err)),
@@ -659,6 +657,7 @@ export class RpcFailoverClient {
                 }
                 throw err;
               }
+              if (held === undefined) mayHaveBeenAccepted = true;
               const refusedAfterPossibleAcceptance = mayHaveBeenAccepted && (nonceUsed || isInsufficientFundsError(err));
               if (!refusedAfterPossibleAcceptance && !isRpcEndpointFailoverEligible(err)) {
                 this.recordRpcOutcome('eth_sendRawTransaction', this.rpcOutcome(err), { retryable: false });
@@ -666,6 +665,7 @@ export class RpcFailoverClient {
               }
               if (refusedAfterPossibleAcceptance) {
                 noteRefusalAfterPossibleAcceptance(`${label} broadcast`, txHash, nonceUsed);
+                lastRetryable ??= new Error('no endpoint answered whether it has the transaction');
               } else {
                 mayHaveBeenAccepted ||= sendStarted && broadcastAttemptMayHaveBeenAccepted(err);
                 lastRetryable = err;
