@@ -15,6 +15,8 @@
  *     - its own freshly-created context graphs / sub-graphs.
  *   NEVER remove a real node's operational wallet, transfer a node's identity,
  *   or pollute the shared `devnet-test` CG with state a later suite depends on.
+ *   One exception: v10-rs-wallet-rotation takes a wallet off node 1's identity and
+ *   puts it back. If it is stopped in between, restarting node 1 registers it again.
  *
  * TIME-WARP INVARIANT:
  *   evm_increaseTime advances the SHARED chain clock irreversibly and breaks
