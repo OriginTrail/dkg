@@ -1,0 +1,3 @@
+# Shares made before a graph is registered, for a node that joins afterwards; twice on one network.
+devnet 6
+run early 3600 bash devnet/qa/repeat.sh 2 node scripts/devnet-test-early-shares.mjs

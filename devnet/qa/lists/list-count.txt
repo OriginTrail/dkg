@@ -1,0 +1,4 @@
+# Who asks the chain about context graphs, and how often: after the first suites of the release run, and then with nothing going on.
+devnet 6
+run suites 5400 bash devnet/qa/one.sh start v10-rc-validation devnet-full-sweep rfc49-catalog rfc38-all
+run idle 1500 sleep 1260
