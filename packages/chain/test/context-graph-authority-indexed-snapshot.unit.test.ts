@@ -458,7 +458,7 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
       getAddress: async () => movedTo,
     };
     (harness.adapter as any).finalizeKnownHubRotation();
-    await expect(pending).resolves.toMatchObject(Array.from({ length: reads }, () => ({ contextGraphId: '9' })));
+    await expect(pending).resolves.toMatchObject(Array.from({ length: reads }, () => ({ contextGraphId: '9', governanceContract: movedTo })));
     expect(new Set(addresses)).toEqual(new Set([GOVERNANCE, movedTo]));
   });
 

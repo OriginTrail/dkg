@@ -51,5 +51,6 @@ it('real concurrent setups use distinct RPCs, isolated deployment manifests and 
     for (const stop of stops) await stop();
     await new Promise<void>((resolve) => contender.close(() => resolve()));
   }
-  // Longer than the harness's own 120 s for a node to start, so that its message, which has the node's output, is seen.
-}, 240_000);
+  // Longer than compiling the contracts and the harness's own 120 s for a node to start, so that its message, which has
+  // the node's output, is seen.
+}, 360_000);
