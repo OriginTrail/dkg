@@ -66,6 +66,14 @@ export async function waitForNode(url: string, timeoutMs = 30_000): Promise<bool
   return false;
 }
 
+/** A deploy compiles the contracts by itself. Do it first where two deploys run at once: they write the same files. */
+export async function compileContracts(): Promise<void> {
+  const hardhatCli = require.resolve('hardhat/internal/cli/bootstrap', { paths: [EVM_MODULE_DIR] });
+  const proc = spawn(process.execPath, [hardhatCli, 'compile', '--config', 'hardhat.node.config.ts'],
+    { cwd: EVM_MODULE_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+  await ownProcess(proc, { label: 'Compile' }).waitForExit();
+}
+
 export async function deployContracts(rpcUrl: string): Promise<string> {
   const deploymentsDirectory = await mkdtemp(path.join(tmpdir(), 'dkg-hardhat-deploy-'));
   try {
