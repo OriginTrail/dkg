@@ -55,6 +55,7 @@ import {
   type RpcRequestGovernorPolicyInput,
 } from '@origintrail-official/dkg-chain';
 import { runtimeAssetRoots } from './runtime-assets.js';
+import { assertHermesChannelResponseTimeoutConfig } from './daemon/hermes-response-timeout.js';
 import type { SemanticRuntimeNodeSettings } from './semantic-runtime-node-settings.js';
 
 /**
@@ -580,6 +581,8 @@ export interface LocalAgentIntegrationConfig {
   name?: string;
   description?: string;
   enabled?: boolean;
+  /** Absolute Hermes channel forward deadline in milliseconds. Default 900000; maximum 86400000. */
+  responseTimeoutMs?: number;
   transport?: LocalAgentIntegrationTransport;
   capabilities?: LocalAgentIntegrationCapabilities;
   manifest?: LocalAgentIntegrationManifest;
@@ -2486,6 +2489,7 @@ function mergePersistedConfig(raw: unknown): DkgConfig {
   // `"autoUpdate": false` (or true) is short for `{ "enabled": false }`; read as an object, it was ignored.
   const autoUpdate: unknown = config.autoUpdate;
   if (typeof autoUpdate === 'boolean') config.autoUpdate = { enabled: autoUpdate };
+  assertHermesChannelResponseTimeoutConfig(config);
   return config;
 }
 
