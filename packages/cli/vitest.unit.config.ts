@@ -176,6 +176,7 @@ export default defineConfig({
           // Node-wide routes accept only node-admin callers. Pure route
           // handlers plus one live daemon on the mock chain; no hardhat.
           'test/node-admin-scope-routes.test.ts',
+          'test/peer-info-command.test.ts',
           'test/daemon-operator-scope-live.test.ts',
           // Operator-only CPU profile: route, recorder and command with a fake
           // inspector session; real profiles in a child process and in one
