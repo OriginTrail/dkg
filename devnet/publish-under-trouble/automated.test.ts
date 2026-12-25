@@ -114,7 +114,7 @@ describe('2 and 3. a node of our own publishes', () => {
     await chain.allow([...node.opWallets.map((wallet) => wallet.address), ...queueWallets]);
     graph = await createGraph(node, 'own', true);
   });
-  beforeEach(() => own.startIfDown());
+  beforeEach(async () => { await own.startIfDown(); });
 
   it('finishes queued publishes, each with one transaction', async () => {
     const from = await chain.block();
@@ -386,7 +386,13 @@ describe('4. Blazegraph stops answering', () => {
 describe('5. at the end', () => {
   it('no asset got a second transaction later, and none waits for a block', async () => {
     expect(expected.size, 'assets that the tests above counted').toBeGreaterThan(0);
+    if (temporary) {
+      expect(temporary.node, 'the temporary node was added; without it nobody can say what it would have sent').toBeDefined();
+      // A test above that failed can have left it off, and a node that is off sends nothing: its turn begins with this start.
+      if (await temporary.startIfDown()) lastCount = Date.now();
+    }
     await sleep(Math.max(0, lastCount + ONE_MORE_TURN_MS - Date.now()));
+    if (temporary) expect(await temporary.isDown(), 'the temporary node is down after its last turn, so what it would have sent is not known').toBe(false);
     const all = [...expected.values()];
     const assets = all.map(({ asset }) => asset);
     // First those that wait, then the blocks: one that is mined in between is counted.

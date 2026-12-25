@@ -11,6 +11,7 @@ import * as lifecycle from '../_bootstrap/node-lifecycle.js';
 import { selectBindings } from '../_bootstrap/select-response.js';
 import { openDevnet } from '../../scripts/lib/member-sharing/devnet.mjs';
 import { NODE_CANDIDATES, TemporaryEdges } from '../../scripts/lib/member-sharing/temporary-edges.mjs';
+import { olderCatchUpLines } from './older-catch-up.js';
 import { difference, plainValue, type Row } from './questions.js';
 
 // ───────────────────────── stores ─────────────────────────
@@ -131,7 +132,7 @@ const WITHOUT_OLDER_CATCH_UP = { DKG_SYNC_ON_CONNECT_ENABLED: '0', DKG_SYNC_RECO
 export interface TemporaryNode {
   node: DevnetNode;
   stop: () => Promise<void>;
-  /** Starts it again without its older catch-up; the function it gives says what that catch-up wrote for a graph since then. */
+  /** Starts it again without its older catch-up; the function it gives says what that catch-up wrote to the log about a graph since then. */
   startWithoutOlderCatchUp: () => Promise<(contextGraphId: string) => string[]>;
   remove: () => string | null;
 }
@@ -169,8 +170,11 @@ export async function addEmbeddedNode(): Promise<TemporaryNode> {
     startWithoutOlderCatchUp: async () => {
       const from = devnet.logSize(number);
       await edges.restart({ ...record, env: { ...ports, ...WITHOUT_OLDER_CATCH_UP } });
-      return (contextGraphId) => devnet.logSince(number, from).split('\n')
-        .filter((line: string) => line.includes(`SWM sync for "${contextGraphId}": materialized`));
+      return (contextGraphId) => {
+        const log = devnet.logSince(number, from);
+        if (!log.trim()) throw new Error(`node${number} wrote nothing to its daemon.log since its start, so the log says nothing about its older catch-up`);
+        return olderCatchUpLines(log, contextGraphId);
+      };
     },
   };
 }

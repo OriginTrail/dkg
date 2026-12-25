@@ -16,8 +16,8 @@ const file = (name: string): string => resolve(import.meta.dirname, name).replac
  */
 export default defineConfig({
   test: {
-    // The live suite, and the checks of its questions and of its watch, which need no devnet.
-    include: [file('questions.test.ts'), file('watch.test.ts'), file('automated.test.ts')],
+    // The live suite, and the checks of its questions, its log lines and its watch, which need no devnet.
+    include: [file('questions.test.ts'), file('older-catch-up.test.ts'), file('watch.test.ts'), file('automated.test.ts')],
     testTimeout: 420_000,
     hookTimeout: 300_000,
     pool: 'forks',

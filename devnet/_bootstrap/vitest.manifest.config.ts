@@ -24,7 +24,7 @@ const suiteHelperTests = [
   'subscription-persist-restart/log-window',
   'openclaw-persist-turn/settle',
   'mixed-version/release-layout',
-  'answers-on-every-store/questions',
+  'answers-on-every-store/{questions,older-catch-up}',
 ].map(helper => resolve(import.meta.dirname, `../${helper}.test.ts`).replace(/\\/g, '/'));
 
 export default defineConfig({

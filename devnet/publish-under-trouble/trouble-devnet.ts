@@ -420,9 +420,14 @@ export class TemporaryNode {
     await this.untilUp();
   }
 
-  /** For a test that follows one which failed while the node was stopped. */
-  async startIfDown(): Promise<void> {
-    if ((await api(this.node, 'GET', '/api/status', undefined, 15_000)).status === 0) await this.start();
+  /** Whether it gives no answer at all. */
+  isDown = async (): Promise<boolean> => (await api(this.node, 'GET', '/api/status', undefined, 15_000)).status === 0;
+
+  /** For a test that follows one which failed while the node was stopped. True when it had to be started. */
+  async startIfDown(): Promise<boolean> {
+    const down = await this.isDown();
+    if (down) await this.start();
+    return down;
   }
 
   /** kill -9 of the worker and of the supervisor that would start it again. */

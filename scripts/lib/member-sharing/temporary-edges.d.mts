@@ -20,4 +20,7 @@ export class TemporaryEdges {
   /** What is left behind, or null when the node and its folder are gone. */
   removeOwnNode(number: number): string | null;
   start(node: TemporaryNodeRecord): Promise<void>;
+  stop(node: { number: number }): Promise<void>;
+  /** Also starts one that was stopped, with the record's environment. */
+  restart(node: TemporaryNodeRecord): Promise<void>;
 }
