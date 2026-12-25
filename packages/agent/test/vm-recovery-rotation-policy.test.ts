@@ -485,4 +485,54 @@ describe('VM recovery rotation while the curator roster is unconfirmed', () => {
       await h.agent.stop();
     }
   });
+
+  it('the host keeps the pause for the peers already asked when another peer connects during a fetch', async () => {
+    const localCgId = '0x0000000000000000000000000000000000000001/joins-during-fetch';
+    const [first, second, third] = ['12D3KooWFirst', '12D3KooWSecond', '12D3KooWThird'] as const;
+    const connected: string[] = [first];
+    const h = await createVmRecoveryHostHarness({
+      name: 'ExactVmJoinDuringFetch', localCgId, peers: [first], targetCount: 1,
+      targetForOrdinal: (ordinal) => vmRecoveryTarget(localCgId, ordinal),
+      onFetch: (peerId) => {
+        if (peerId === second && !connected.includes(third)) connected.push(third);
+        return 'clean-absent';
+      },
+    });
+    try {
+      h.internals.node.libp2p.getConnections = () =>
+        connected.map((peerId) => ({ remotePeer: { toString: () => peerId } }));
+      h.internals.resolveCuratorPeerIdsForCg = async () => (
+        { peerIds: [], curatorIsLocal: false, legacyTripleResolved: false, lookupFailed: true });
+      let now = 1_000;
+      h.internals.vmReconcileRotationNow = () => now;
+      const pass = async () => { h.internals.clearVmReconcileActiveFetchCooldown(localCgId); return h.run(); };
+      const asked = () => h.fetched.map(({ peerId }) => peerId);
+      const record = () => [...h.internals.vmReconcileRotationPolicy.inspection.values()][0]!;
+
+      await pass();
+      expect(asked()).toEqual([first]);
+      const pauseEndsAt = record().nextRetryAt;
+      expect(pauseEndsAt).toBeGreaterThan(now + 40_000);
+
+      connected.push(second);
+      now += 10_000;
+      await pass();
+      expect(connected, 'the third peer connected while the second was asked').toEqual([first, second, third]);
+      expect(asked()).toEqual([first, second]);
+      expect(record().curatorRosterConfirmed).toBe(false);
+      expect(record().nextRetryAt).toBe(pauseEndsAt);
+
+      for (let sweeps = 0; sweeps < 3; sweeps += 1) {
+        now += 10_000;
+        await pass();
+        expect(asked(), 'only the new peer is asked within the pause').toEqual([first, second, third]);
+      }
+
+      now = pauseEndsAt;
+      await pass();
+      expect(asked(), 'the next round begins when the pause ends').toHaveLength(4);
+    } finally {
+      await h.agent.stop();
+    }
+  });
 });

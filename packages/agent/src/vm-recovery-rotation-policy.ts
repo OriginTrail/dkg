@@ -10,8 +10,10 @@ export interface VmRecoveryRotationTarget extends OrdinalRecoveryTarget {
 
 /**
  * While the curator is unknown, the pause between two rounds grows threefold, up to twice the ordinary
- * maximum: an asset asked for too early comes soon, and one that no peer has is not asked for more often
- * in its first hour than with one round per ordinary maximum. After that hour it rests.
+ * maximum: an asset asked for too early comes soon, and one that no peer has is asked for about as often in
+ * its first hour as with one round per ordinary maximum (with ten minutes: six rounds, or seven when the
+ * spread shortens the pauses, against six). After that hour it rests, but only once a peer has clearly
+ * answered that it does not have the asset; without such an answer these pauses go on.
  */
 const UNCONFIRMED_PAUSE_GROWTH = 3;
 const UNCONFIRMED_LONGEST_PAUSE_FACTOR = 2;
