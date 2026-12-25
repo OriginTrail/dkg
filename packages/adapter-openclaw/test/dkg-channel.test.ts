@@ -4224,6 +4224,25 @@ describe('DkgChannelPlugin', () => {
     expect(plugin.getSessionAgentAddress('session-b')).toBeUndefined();
   });
 
+  it.each(['owner', 'reader'])('never falls back to the default agent for the session of a scoped %s once its turn is over', async identity => {
+    const agentAddress = '0x00000000000000000000000000000000000000AB';
+    const capture: { address?: string; sessions: string[] } = { sessions: [] };
+    const api = makeApi() as any;
+    api.runtime = makeDispatchObservingRuntime(plugin, 'shared', '', capture);
+    api.cfg = { session: { dmScope: 'main' }, agents: {} };
+    vi.spyOn(client, 'storeChatTurn').mockResolvedValue(undefined);
+    plugin.register(api);
+
+    await plugin.processInbound('Hello', 'late-recall', identity, { agentAddress });
+    await plugin.processInbound('Hello', 'unscoped', identity);
+
+    const [scoped, unscoped] = capture.sessions;
+    expect(capture.address).toBeUndefined();
+    expect(() => plugin.getSessionAgentAddress(scoped)).toThrow(/session mismatch/i);
+    expect(plugin.getSessionAgentAddress(unscoped)).toBeUndefined();
+    expect(plugin.getSessionAgentAddress(undefined)).toBeUndefined();
+  });
+
   it('processInbound stamps the UI-selected context graph onto an ALS-scoped dispatch store that slot-backed recall can observe (Codex B6)', async () => {
     const capture: { inScope?: string | undefined; address?: string } = {};
     const api = makeApi() as any;

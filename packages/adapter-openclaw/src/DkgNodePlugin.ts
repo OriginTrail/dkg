@@ -2665,18 +2665,18 @@ export class DkgNodePlugin {
     // still hanging on the daemon, the next turn must NOT be
     // suppressed under the old key — it would lose project-scoped
     // recall for the new project.
-    const projectCgForKey =
-      this.memorySessionResolver.getSession(ctx?.sessionKey)?.projectContextGraphId ?? '';
-    const recallSessionKey = JSON.stringify([
-      ctx?.channelId ?? 'unknown',
-      ctx?.accountId ?? '',
-      ctx?.conversationId ?? '',
-      ctx?.sessionKey ?? '__default__',
-      projectCgForKey,
-    ]);
-    if (this.autoRecallInFlight.has(recallSessionKey)) return undefined;
-
     try {
+      const projectCgForKey =
+        this.memorySessionResolver.getSession(ctx?.sessionKey)?.projectContextGraphId ?? '';
+      const recallSessionKey = JSON.stringify([
+        ctx?.channelId ?? 'unknown',
+        ctx?.accountId ?? '',
+        ctx?.conversationId ?? '',
+        ctx?.sessionKey ?? '__default__',
+        projectCgForKey,
+      ]);
+      if (this.autoRecallInFlight.has(recallSessionKey)) return undefined;
+
       const manager = new DkgMemorySearchManager({
         client: this.client,
         resolver: this.memorySessionResolver,

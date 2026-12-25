@@ -37,3 +37,9 @@ export function conversationRoute<T extends { sessionKey: string; agentId: strin
     : identity && identity !== 'owner' ? sanitizeIdentity(identity) : undefined;
   return suffix ? { ...resolved, sessionKey: `agent:${resolved.agentId}:${suffix}` } : { ...resolved };
 }
+
+/** Whether `conversationRoute` built this session key for one verified agent. An unscoped
+ * identity can't produce such a key: `sanitizeIdentity` strips its colons. */
+export function isAgentScopedSessionKey(sessionKey: string | undefined): boolean {
+  return !!sessionKey && /:dkg-ui:0x[0-9a-f]{40}:(?:owner$|worker:)/i.test(sessionKey);
+}

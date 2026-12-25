@@ -42,7 +42,7 @@ import {
   scrubStaleWorkspaceAliases,
 } from './openclaw-config.js';
 
-import { CHANNEL_NAME, conversationPeer, conversationRoute, turnKey, turnSession } from './channel-turn-key.js';
+import { CHANNEL_NAME, conversationPeer, conversationRoute, isAgentScopedSessionKey, turnKey, turnSession } from './channel-turn-key.js';
 export { CHANNEL_NAME };
 const DEFAULT_CHANNEL_ACCOUNT_ID = 'default';
 const TURN_PERSIST_RETRY_DELAYS_MS = [250, 1_000] as const;
@@ -549,8 +549,8 @@ export class DkgChannelPlugin {
   /** Only the daemon-authenticated bridge supplies an address. Never take it from a user chat identity. */
   getSessionAgentAddress(sessionKey: string | undefined): string | undefined {
     const store = this.dispatchContext.getStore();
-    if (store?.agentAddress && sessionKey && store.sessionKey && sessionKey !== store.sessionKey) {
-      // Returning undefined would let the memory resolver substitute the default agent.
+    if (store?.agentAddress ? sessionKey && store.sessionKey && sessionKey !== store.sessionKey : isAgentScopedSessionKey(sessionKey)) {
+      // Returning undefined would let the memory resolver substitute the default agent, also in a hook run outside the turn.
       throw new Error('Session mismatch during agent-scoped memory recall');
     }
     return store?.agentAddress;
