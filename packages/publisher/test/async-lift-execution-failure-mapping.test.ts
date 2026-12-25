@@ -175,7 +175,9 @@ const MAPPING_ROWS: readonly MappingRow[] = [
       message: 'its name is on chain as 7 This job has ended. When the reason is gone, queue the publish again.',
     })),
   row('structured: the name of the context graph has several numbers on chain', 'validated', 'validated',
-    () => withCode('ambiguous name', { code: 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS' }), to('validated', 'authority_forbidden')),
+    () => withCode('ambiguous name', { code: 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS' }), to('validated', 'authority_forbidden', {
+      message: 'ambiguous name This job has ended. When the reason is gone, queue the publish again.',
+    })),
   row('structured: author is not custodial', 'validated', 'validated',
     () => withCode('no custodial key', { code: PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE }), to('validated', 'authority_forbidden')),
   row('structured: authority gate, transient reason', 'validated', 'validated',
