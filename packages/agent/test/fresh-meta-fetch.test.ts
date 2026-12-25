@@ -124,6 +124,43 @@ describe('fetchFreshContextGraphMeta', () => {
     }
   });
 
+  it('lets a fetch of named assets run beside one of the whole graph, and beside one of other assets', async () => {
+    const { agent } = fetchAgent();
+    const assets = (...numbers: number[]) => numbers.map(number => `did:dkg:evm:31337/0x${'11'.repeat(20)}/${number}`);
+    const started: string[] = [];
+    let finish!: () => void;
+    const held = new Promise<void>(resolve => { finish = resolve; });
+    const fetchPages = vi.fn(async (_request: unknown, options: { assetUals?: readonly string[] }) => {
+      started.push(options.assetUals?.map(ual => ual.split('/').at(-1)).join('+') ?? 'full');
+      await held;
+      return {} as never;
+    });
+    const transport = graphPageTransport({ owner: agent, transport: { fetchPages, stream: vi.fn() } },
+      { forceFreshSession: false });
+    const ordinary = (exactAssetUals?: string[], ms = 10_000) => transport.fetchSyncPages({
+      ctx, remotePeerId: PEER, contextGraphId: GRAPH, phase: 'meta', graphUri: 'urn:g', exactAssetUals,
+      fetchContext: { deadline: Date.now() + ms },
+    });
+    const serve = agent.fetchSyncPages.getMockImplementation()!;
+    agent.fetchSyncPages.mockImplementation(async (...args) => {
+      started.push('fresh');
+      await held;
+      return serve(...args);
+    });
+    const running = [fetchFreshContextGraphMeta(agent, ctx, PEER, GRAPH, { deadline: () => Date.now() + 10_000 })];
+    try {
+      running.push(ordinary(assets(1, 2)), ordinary(assets(3)));
+      expect(started).toEqual(['fresh', '1+2', '3']);
+      // The responder holds one session for the whole graph and one for each set of assets, in any order.
+      await expect(ordinary(undefined, 10)).rejects.toThrow('metadata session wait');
+      await expect(ordinary(assets(2, 1), 10)).rejects.toThrow('metadata session wait');
+      expect(started).toHaveLength(3);
+    } finally {
+      finish();
+      await Promise.all(running);
+    }
+  });
+
   it.each(['fresh', 'ordinary'])('drains a cancelled active %s turn before a successor enters', async mode => {
     const { agent } = fetchAgent();
     const controller = new AbortController();

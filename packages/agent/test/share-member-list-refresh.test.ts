@@ -46,6 +46,7 @@ import { SIGNED_DELEGATION_PREDICATE } from '../src/private-graph-member-proof.j
 import { readPrivateRosterGeneration, RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from '../src/private-roster-version.js';
 import { Rfc64CatalogAccessPolicyRegistryV1 } from '../src/rfc64/catalog-access-policy-v1.js';
 import { composeRfc64UnregisteredCatalogAuthorityV1 } from '../src/rfc64/release-native-catalog-authority-v1.js';
+import { fetchDurableMeta } from '../src/sync/requester/durable-meta-transport.js';
 import { signedKeyQuads } from './_helpers/signed-private-keys.js';
 
 const OWNER_PEER = '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M';
@@ -719,6 +720,29 @@ describe('the member list before a share', () => {
     await vi.advanceTimersByTimeAsync(SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
     await askInVain(SHARE_MEMBER_LIST_SLOW_PAUSE_MS);
   });
+
+  it.each([['all', 60_000], ['most', 3_000]])(
+    'does not count a lookup that waited for its turn for %s of its time as a slow owner', async (_what, turnMs) => {
+      const { host, owner, share, requests } = await memberNode();
+      const lookups = vi.spyOn(host, 'runContextGraphSyncWithBackpressure');
+      owner.transport = () => new Promise(() => undefined);
+      for (const asked of [1, 2, 3]) {
+        // A recovery of the graph reads its metadata from the owner.
+        const recovery = fetchDurableMeta(host, OWNER_PEER, GRAPH, { kind: 'recovery', deadline: Date.now() + 120_000 },
+          () => new Promise((resolve) => { setTimeout(() => resolve({} as never), turnMs); }));
+        const waiting = share();
+        await vi.waitFor(() => expect(lookups).toHaveBeenCalledTimes(asked));
+        await vi.advanceTimersByTimeAsync(BEFORE_SHARE_REQUEST_LIMIT_MS);
+        expect(await waiting).toEqual(addressesOf(OWNER, FIRST));
+        await vi.advanceTimersByTimeAsync(SHARE_MEMBER_LIST_SLOW_PAUSE_MS);
+        await recovery;
+      }
+      expect(requests()).toBe(turnMs < BEFORE_SHARE_REQUEST_LIMIT_MS ? 3 : 0);
+      owner.transport = async () => undefined;
+      owner.rows = ownerRows([OWNER, FIRST, LATE]);
+      expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+    },
+  );
 
   it('does not lengthen the pause while the owner can\'t be reached, so that it is found soon after it is back', async () => {
     const { host, owner, share, requests } = await memberNode();

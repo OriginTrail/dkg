@@ -42,12 +42,22 @@ export function graphScopedSyncOnConnectPeerOutcome(
   return { ...outcome, fresh: false, progress: false };
 }
 
+/** The longest an accepted graph waits while others keep being accepted. */
+const LONGEST_BATCH_MS = 60_000;
+/** After this long without a new graph the next one waits the shortest time again. */
+const BATCH_RESET_MS = 60_000;
+
 /**
  * Coalesce the graphs whose accepted authority changed within one quiet
  * window into a single catch-up. Distinct graphs restart the quiet window, but
- * the oldest accepted graph waits at most two windows during continuous discovery.
+ * the oldest accepted graph waits at most two windows. While graphs keep being
+ * accepted, as after a restart of a node with many of them, that limit doubles
+ * from batch to batch up to a minute, because every batch is a pass with every
+ * connected peer. It starts over after a minute without a new graph.
  */
 export class AuthorityAcceptedCatchupBatch {
+  private latestMs = 0;
+  private acceptedAt = Number.NEGATIVE_INFINITY;
   private active: {
     graphs: Set<string>;
     quiet: ReturnType<typeof setTimeout>;
@@ -60,14 +70,18 @@ export class AuthorityAcceptedCatchupBatch {
   ) {}
 
   add(contextGraphId: string): void {
+    if (this.active?.graphs.has(contextGraphId)) return;
+    const now = Date.now();
+    const isFirst = now - this.acceptedAt >= BATCH_RESET_MS;
+    this.acceptedAt = now;
     if (this.active) {
-      if (this.active.graphs.has(contextGraphId)) return;
       this.active.graphs.add(contextGraphId);
       this.active.quiet.refresh();
       return;
     }
     const quiet = setTimeout(this.flush, this.delayMs);
-    const deadline = setTimeout(this.flush, 2 * this.delayMs);
+    this.latestMs = isFirst ? 2 * this.delayMs : Math.min(2 * this.latestMs, LONGEST_BATCH_MS);
+    const deadline = setTimeout(this.flush, this.latestMs);
     quiet.unref?.();
     deadline.unref?.();
     this.active = { graphs: new Set([contextGraphId]), quiet, deadline };
