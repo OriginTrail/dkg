@@ -1590,13 +1590,11 @@ export class DKGAgentBase {
     return this.oversizeTombstoneLogInstance;
   }
 
-  /**
-   * Sync-ingest store insert (durable sync + registry meta pulls). Guarded by the oversize filter (OT-RFC-56): quads with
-   * a literal over the protocol size limit are dropped + tombstoned BEFORE the insert, so the sync cursor can pass them.
-   */
+  /** Sync-ingest store insert (durable sync + registry meta pulls). Guarded by the oversize filter (OT-RFC-56): quads with
+   * a literal over the protocol size limit are dropped + tombstoned BEFORE the insert, so the sync cursor can pass them. */
   protected async insertSyncedQuadsAndInvalidateListCache(quads: Quad[], { fromPeerId, ...options }: QueryOptions & { fromPeerId?: string } = {}): Promise<void> {
     const admitted = await admitPeerMetadata(this as unknown as PeerMetadataHost, quads, fromPeerId);
-    const kept = await withoutOwnAssetRecords(this.store, admitted.quads, () => [...this.localAgents.keys(), this.defaultAgentAddress, this.node.peerId], options);
+    const { quads: kept, publishedElsewhere } = await withoutOwnAssetRecords(this.store, admitted.quads, () => [...this.localAgents.keys(), this.defaultAgentAddress, this.node.peerId], options);
     const inserted = await storeAgentProfileQuads(this.store, kept, (writes) => insertWithOversizeGuard(
       (kept) => this.store.insert(kept, options),
       writes, { recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam) }, 'durable-sync',
@@ -1605,6 +1603,7 @@ export class DKGAgentBase {
       try { await compactSyncedPrivateRosterGenerations(this.store, inserted, options); }
       finally { this.invalidateListContextGraphsCache(); }
     }
+    for (const asset of publishedElsewhere) await (this as unknown as DKGAgent).finishConfirmedPublish(asset.contextGraphId, asset.name, asset);
     askCuratorsForMembers(this as unknown as PeerMetadataHost, admitted.askCurator);
   }
   protected get gossipRegistered() { return this.gossipSession.gossipRegistered; }
