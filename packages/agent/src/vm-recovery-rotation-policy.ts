@@ -47,6 +47,8 @@ interface MutableRotationRecord {
   nextRetryAt: number;
   /** Rounds in a row in which every known peer was asked in vain while the curator roster was unconfirmed. */
   unconfirmedRounds: number;
+  /** A pause began and `takeUnconfirmedPause` has not looked at it yet. */
+  pauseIsNew?: boolean;
 }
 
 type ReadonlyRotationField<T> = T extends Set<infer Value> ? ReadonlySet<Value> : T;
@@ -75,6 +77,8 @@ interface RotationOptions {
 export class VmRecoveryRotationPolicy {
   private readonly records = new Map<string, MutableRotationRecord>();
   private readonly admissionCursors = new Map<string, number>();
+  /** The last pause reported for each graph, so that a graph with many missing assets gets one log line for it. */
+  private readonly reportedPauses = new Map<string, { readonly rounds: number; readonly endsAt: number }>();
   readonly inspection: Pick<ReadonlyMap<string, VmReconcileRotationRecord>, 'size' | 'get' | 'has' | 'values' | 'entries'>;
 
   constructor(private readonly options: RotationOptions) {
@@ -236,10 +240,11 @@ export class VmRecoveryRotationPolicy {
   forgetSlot(key: string): void { this.records.delete(key); }
   forgetGraph(localCgId: string): void {
     this.admissionCursors.delete(localCgId);
+    this.reportedPauses.delete(localCgId);
     const prefix = `${localCgId}\0`;
     for (const key of this.records.keys()) if (key.startsWith(prefix)) this.records.delete(key);
   }
-  clear(): void { this.records.clear(); this.admissionCursors.clear(); }
+  clear(): void { this.records.clear(); this.admissionCursors.clear(); this.reportedPauses.clear(); }
 
   recordAttempt(target: VmRecoveryRotationTarget, peerId: string, capturedRecord: VmReconcileRotationRecord): void {
     const key = this.slotKey(target);
@@ -460,20 +465,34 @@ export class VmRecoveryRotationPolicy {
     );
   }
 
-  /** The targets whose known peers were all asked in vain while the curator roster is unconfirmed, for the log. */
-  unconfirmedPause(targets: readonly VmRecoveryRotationTarget[]): {
+  /**
+   * For the log: the targets of one graph whose known peers were all asked in vain while the curator roster
+   * is unconfirmed. Only a pause that began since the last call is returned, and while a returned pause runs
+   * the graph's others are not, unless one is in an earlier round (an asset that went missing just now).
+   */
+  takeUnconfirmedPause(targets: readonly VmRecoveryRotationTarget[]): {
     readonly assets: number; readonly peers: number; readonly rounds: number; readonly retryInMs: number;
   } | undefined {
     const now = this.options.now();
     const waiting = targets.flatMap((target) => {
-      const record = this.current(target);
-      return record?.phase === 'collecting' && record.nextRetryAt > now ? [record] : [];
+      const record = this.records.get(this.slotKey(target));
+      return record?.fingerprint === this.fingerprint(target)
+        && record.phase === 'collecting' && record.nextRetryAt > now ? [record] : [];
     });
-    return waiting.length === 0 ? undefined : {
+    const begun = waiting.filter((record) => record.pauseIsNew);
+    if (begun.length === 0) return undefined;
+    for (const record of begun) record.pauseIsNew = false;
+    const { localCgId } = begun[0]!;
+    const rounds = Math.min(...begun.map((record) => record.unconfirmedRounds));
+    const endsAt = Math.min(...begun.map((record) => record.nextRetryAt));
+    const reported = this.reportedPauses.get(localCgId);
+    if (reported && now < reported.endsAt && rounds >= reported.rounds) return undefined;
+    rememberBounded(this.reportedPauses, localCgId, { rounds, endsAt }, this.options.maxAdmissionCursors);
+    return {
       assets: waiting.length,
-      peers: Math.max(...waiting.map((record) => record.candidatePeerIds.size)),
-      rounds: Math.max(...waiting.map((record) => record.unconfirmedRounds)),
-      retryInMs: Math.ceil(Math.min(...waiting.map((record) => record.nextRetryAt)) - now),
+      peers: Math.max(...begun.map((record) => record.candidatePeerIds.size)),
+      rounds,
+      retryInMs: Math.ceil(endsAt - now),
     };
   }
 
@@ -595,6 +614,7 @@ export class VmRecoveryRotationPolicy {
       // other assets wait for a slot: keep the longest pause then, or taking
       // turns in the slots would multiply the requests to the same few peers.
       record.unconfirmedRounds += 1;
+      record.pauseIsNew = true;
       record.nextRetryAt = this.options.now() + (this.records.size >= this.options.maxEntries
         ? this.options.maxBackoffMs
         : this.retryPauseMs(slotKey, record, record.unconfirmedRounds));

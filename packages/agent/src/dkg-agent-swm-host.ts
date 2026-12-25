@@ -6963,7 +6963,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
     }
 
-    const pause = this.vmReconcileRotationPolicy.unconfirmedPause(eligible.map(({ target }) => target));
+    const pause = this.vmReconcileRotationPolicy.takeUnconfirmedPause(eligible.map(({ target }) => target));
     if (pause) {
       this.log.info(ctx, `VM exact fetch for "${localCgId}" waits: every known peer was asked without success `
         + `and the graph's curator could not be resolved (assets=${pause.assets} peers=${pause.peers} rounds=${pause.rounds} `

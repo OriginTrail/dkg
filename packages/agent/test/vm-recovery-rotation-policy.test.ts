@@ -352,9 +352,9 @@ describe('VM recovery rotation while the curator roster is unconfirmed', () => {
     const absent = () => 'clean-absent' as const;
     const next = (peers: string[]) => { clock.now += 1_000; return sweep(policy, [target], peers, absent); };
     expect([next(['a', 'b']), next(['a', 'b']), next(['a', 'b'])]).toEqual([['a'], ['b'], []]);
-    expect(policy.unconfirmedPause([target])).toMatchObject({ assets: 1, peers: 2, rounds: 1 });
+    expect(policy.takeUnconfirmedPause([target])).toMatchObject({ assets: 1, peers: 2, rounds: 1 });
     expect([next(['a', 'b', 'c']), next(['a', 'b', 'c'])]).toEqual([['c'], []]);
-    expect(policy.unconfirmedPause([target])).toMatchObject({ peers: 3, rounds: 2 });
+    expect(policy.current(target)).toMatchObject({ phase: 'collecting', unconfirmedRounds: 2 });
   });
 
   it('gives a roster that becomes confirmed its own first pause', () => {
@@ -366,7 +366,27 @@ describe('VM recovery rotation while the curator roster is unconfirmed', () => {
     const record = policy.current(target)!;
     expect(record).toMatchObject({ phase: 'backoff', failures: 1, unconfirmedRounds: 0 });
     expect(record.nextRetryAt - clock.now).toBeLessThanOrEqual(72_000);
-    expect(policy.unconfirmedPause([target])).toBeUndefined();
+    expect(policy.takeUnconfirmedPause([target])).toBeUndefined();
+  });
+
+  it('reports a pause once per graph, and an asset that went missing meanwhile', () => {
+    const clock = { now: 0 };
+    const policy = fixture(clock);
+    const [first, second, third, late] = [0, 1, 2, 3].map((ordinal) => vmRecoveryTarget('many', ordinal));
+    const elsewhere = vmRecoveryTarget('other', 0);
+    const report = (...targets: VmRecoveryRotationTarget[]) => {
+      sweep(policy, targets, ['core'], () => 'clean-absent');
+      return policy.takeUnconfirmedPause(targets);
+    };
+    expect(report(first!, second!)).toMatchObject({ assets: 2, rounds: 1 });
+    clock.now += 1_000;
+    expect(report(first!, second!), 'the same pause').toBeUndefined();
+    expect(report(third!), 'another asset of the graph in the same round').toBeUndefined();
+    expect(report(elsewhere), 'another graph').toMatchObject({ assets: 1, rounds: 1 });
+    clock.now += 80_000;
+    expect(report(first!, second!), 'the next round').toMatchObject({ assets: 2, rounds: 2 });
+    clock.now += 1_000;
+    expect(report(late!), 'an asset in its first round').toMatchObject({ assets: 1, rounds: 1 });
   });
 
   it('the host looks for the curator in every pass, asks the holder again after the pause and logs the wait', async () => {
@@ -394,17 +414,23 @@ describe('VM recovery rotation while the curator roster is unconfirmed', () => {
       const pass = async () => { h.internals.clearVmReconcileActiveFetchCooldown(localCgId); return h.run(); };
 
       await pass();
-      holds = true;
       now += 30_000;
       await pass();
       expect(h.fetched).toHaveLength(1);
       expect(lookups).toBe(2);
-      expect(waits()).toHaveLength(2);
-      expect(waits()[1]).toMatch(/could not be resolved \(assets=1 peers=1 rounds=1 retryInMs=\d+ retryAt=\d{4}-\d\d-\d\dT/);
+      expect(waits(), 'one line for the two passes of a pause').toHaveLength(1);
+      expect(waits()[0]).toMatch(/could not be resolved \(assets=1 peers=1 rounds=1 retryInMs=\d+ retryAt=\d{4}-\d\d-\d\dT/);
 
       now += 45_000;
-      const result = await pass();
+      await pass();
       expect(h.fetched).toHaveLength(2);
+      expect(waits(), 'another line for the next round').toHaveLength(2);
+      expect(waits()[1]).toContain('rounds=2 ');
+
+      holds = true;
+      now += 150_000;
+      const result = await pass();
+      expect(h.fetched).toHaveLength(3);
       expect(result.outcomes.get(0)).toEqual({ status: 'reconciled', blockNumber: 100 });
       expect(waits()).toHaveLength(2);
     } finally {
