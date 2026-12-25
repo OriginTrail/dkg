@@ -9,6 +9,7 @@ import { ethers } from 'ethers';
 import { retryBroadcastEndpointSet } from '../src/evm-adapter-rpc.js';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import { _resetRpcFailoverStatsForTest } from '../src/rpc-failover-log.js';
+import { TRANSACTION_LOOKUP_REPEAT_MS } from '../src/transaction-lookup.js';
 import { makeClient, recorder, retryable429 } from './rpc-failover-test-helpers.js';
 
 const URLS = ['https://primary.example', 'https://backup.example'];
@@ -17,9 +18,10 @@ const lostAnswer = () => Object.assign(new Error('This operation was aborted'), 
 const usedNonce = () => Object.assign(
   new Error('nonce has already been used: nonce too low: next nonce 13, tx nonce 12'), { code: 'NONCE_EXPIRED' });
 
-/** An endpoint whose sends end as `sends` says, in turn, and whose lookup gives `held`. */
-function endpoint(sends: Array<(() => Error) | undefined>, held: unknown = null) {
+/** An endpoint whose sends end as `sends` says, in turn, and whose lookups give `lookups`, in turn. */
+function endpoint(sends: Array<(() => Error) | undefined>, ...lookups: unknown[]) {
   let send = 0;
+  let lookup = 0;
   return {
     broadcastTransaction: recorder(async (_signedTx: string) => {
       const failure = sends[Math.min(send, sends.length - 1)];
@@ -28,10 +30,20 @@ function endpoint(sends: Array<(() => Error) | undefined>, held: unknown = null)
       return {};
     }),
     getTransaction: recorder(async (_hash: string) => {
+      const held = lookups[Math.min(lookup, lookups.length - 1)] ?? null;
+      lookup += 1;
       if (held instanceof Error) throw held;
       return held;
     }),
   };
+}
+
+/** How a send ends, with the pause between two lookups on a fake clock. */
+async function outcomeOf(work: () => Promise<unknown>, withinMs = 2 * TRANSACTION_LOOKUP_REPEAT_MS + 1_000): Promise<any> {
+  vi.useFakeTimers();
+  const outcome = work().then(() => 'sent', (error) => error);
+  await vi.advanceTimersByTimeAsync(withinMs);
+  return outcome;
 }
 
 beforeEach(() => { vi.spyOn(console, 'warn').mockImplementation(() => undefined); });
@@ -51,7 +63,7 @@ describe('RpcFailoverClient.broadcast: a used nonce after an attempt that may ha
     ['the lookup fails', new Error('missing response')],
   ])('reports an unknown outcome that names the transaction when %s', async (_name, held) => {
     const client = makeClient([endpoint([lostAnswer], held), endpoint([usedNonce], held)], URLS);
-    const thrown: any = await client.broadcast('0xsigned', HASH, 'unit write').catch((error) => error);
+    const thrown = await outcomeOf(() => client.broadcast('0xsigned', HASH, 'unit write'));
     expect(thrown).toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED', txHash: HASH, mayHaveBeenAccepted: true });
     expect(thrown.message).not.toMatch(/nonce/i);
   });
@@ -60,9 +72,22 @@ describe('RpcFailoverClient.broadcast: a used nonce after an attempt that may ha
     ['is the first answer', [endpoint([usedNonce]), endpoint([undefined])]],
     ['follows a throttled request, which sent nothing', [endpoint([retryable429]), endpoint([usedNonce])]],
   ])('stays a refusal when it %s and no endpoint holds the transaction', async (_name, endpoints) => {
-    await expect(makeClient(endpoints, URLS).broadcast('0xsigned', HASH, 'unit write'))
-      .rejects.toMatchObject({ code: 'NONCE_EXPIRED' });
-    for (const { getTransaction } of endpoints) expect(getTransaction.calls).toEqual([[HASH]]);
+    expect(await outcomeOf(() => makeClient(endpoints, URLS).broadcast('0xsigned', HASH, 'unit write')))
+      .toMatchObject({ code: 'NONCE_EXPIRED' });
+    for (const { getTransaction } of endpoints) expect(getTransaction.calls).toEqual([[HASH], [HASH]]);
+  });
+
+  it.each([
+    ['counts the transaction as sent when an endpoint holds it only a few seconds later', { hash: HASH, blockNumber: null }, 'sent'],
+    ['reports an unknown outcome when the second lookup gets no answer', new Error('missing response'),
+      { code: 'RPC_ENDPOINTS_EXHAUSTED', txHash: HASH, mayHaveBeenAccepted: true }],
+  ])('%s', async (_name, second, expected) => {
+    const gateway = endpoint([usedNonce], null, second);
+    const outcome = await outcomeOf(() => makeClient([gateway], URLS.slice(0, 1)).broadcast('0xsigned', HASH, 'unit write'));
+    if (typeof expected === 'string') expect(outcome).toBe(expected);
+    else expect(outcome).toMatchObject(expected);
+    expect(gateway.broadcastTransaction.calls).toHaveLength(1);
+    expect(gateway.getTransaction.calls).toHaveLength(2);
   });
 
   it('counts the transaction as sent when a refusal is the first answer and an endpoint holds it', async () => {
@@ -74,7 +99,7 @@ describe('RpcFailoverClient.broadcast: a used nonce after an attempt that may ha
 
   it('reports an unknown outcome when a refusal is the first answer and the lookup gets none', async () => {
     const client = makeClient([endpoint([usedNonce], new Error('missing response'))], URLS.slice(0, 1));
-    const thrown: any = await client.broadcast('0xsigned', HASH, 'unit write').catch((error) => error);
+    const thrown = await outcomeOf(() => client.broadcast('0xsigned', HASH, 'unit write'));
     expect(thrown).toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED', txHash: HASH, mayHaveBeenAccepted: true });
     expect(thrown.message).toContain('no endpoint answered whether it has the transaction');
   });
@@ -82,12 +107,9 @@ describe('RpcFailoverClient.broadcast: a used nonce after an attempt that may ha
 
 describe('a used nonce on the second pass over the endpoints', () => {
   async function twoPasses(held: unknown, second = usedNonce) {
-    vi.useFakeTimers();
     const only = endpoint([lostAnswer, second], held);
     const client = makeClient([only], URLS.slice(0, 1));
-    const outcome = retryBroadcastEndpointSet(() => client.broadcast('0xsigned', HASH, 'unit write'))
-      .then(() => 'sent', (error) => error);
-    await vi.advanceTimersByTimeAsync(5_000);
+    const outcome = await outcomeOf(() => retryBroadcastEndpointSet(() => client.broadcast('0xsigned', HASH, 'unit write')));
     expect(only.broadcastTransaction.calls).toHaveLength(2);
     return outcome;
   }

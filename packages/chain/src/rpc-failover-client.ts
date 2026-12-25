@@ -47,7 +47,7 @@
 import { type RpcReadDescriptor, createRpcReadDescriptor, type RpcReadDescriptorInput, type ReadOpts } from './rpc-read-descriptor.js';
 export { type RpcReadDescriptor, createRpcReadDescriptor, rpcReadDescriptor, type RpcReadDescriptorInput, type ReadOpts } from './rpc-read-descriptor.js';
 import { bufferedGasLimit, wantsGasLimitBuffer, type GasLimitBufferOptions } from './gas-limit-buffer.js';
-import { EndpointBehindError, type NonceWait } from './sent-nonces.js';
+import { WalletCountBehindError, type NonceWait } from './sent-nonces.js';
 import { endpointsHoldTransaction, isNonceTooLowError } from './transaction-lookup.js';
 import { JsonRpcProvider, Contract, ethers } from 'ethers';
 import type { EvmSigner } from './evm-signer.js';
@@ -530,7 +530,7 @@ export class RpcFailoverClient {
         noteRpcServed(`${label} preparation`, endpoint.rpcUrl, { mode: 'read', key: this.servedWriteKey('tx-preparation') });
         return { transaction, signer: rpcSigner };
       } catch (err) {
-        if (!(err instanceof EndpointBehindError) && !isRpcEndpointFailoverEligible(err)) throw err;
+        if (!(err instanceof WalletCountBehindError) && !isRpcEndpointFailoverEligible(err)) throw err;
         lastRetryable = err;
         attempt.recordFailure(); // de-prefer a failed backend
         if (i < attempts.length - 1) {
@@ -538,7 +538,7 @@ export class RpcFailoverClient {
         }
       }
     }
-    if (lastRetryable instanceof EndpointBehindError) throw lastRetryable;
+    if (lastRetryable instanceof WalletCountBehindError) throw lastRetryable;
     if (lastRetryable) noteRpcExhaustion(`${label} preparation`, canonical.map((e) => e.rpcUrl));
     // Single provider → the provider's own text; multiple → a host list plus that text. EITHER WAY it passes
     // through `hostOnlyRpcText`: ethers embeds the request URL in an HTTP-level error and a configured rpcUrl may

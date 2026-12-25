@@ -2077,8 +2077,13 @@ describe('EVMChainAdapter constructor / getters (no init)', () => {
     };
     (a as any).providers = [primary, backup];
 
-    await expect((a as any).sendSignedTransactionAndWait(signedTx, txHash, 'unit write'))
-      .rejects.toMatchObject({ code: 'NONCE_EXPIRED' });
+    vi.useFakeTimers(); // the endpoints are asked for the transaction twice, 5 seconds apart
+    try {
+      const refused = expect((a as any).sendSignedTransactionAndWait(signedTx, txHash, 'unit write'))
+        .rejects.toMatchObject({ code: 'NONCE_EXPIRED' });
+      await vi.advanceTimersByTimeAsync(6_000);
+      await refused;
+    } finally { vi.useRealTimers(); }
     expect(primary.broadcastTransaction.calls).toHaveLength(1);
     expect(backup.broadcastTransaction.calls).toEqual([]);
     expect(primary.getTransactionReceipt.calls).toEqual([]);

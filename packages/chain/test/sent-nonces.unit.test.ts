@@ -5,6 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NONCE_WAIT_MS } from '../src/sent-nonces.js';
+import { TRANSACTION_LOOKUP_REPEAT_MS } from '../src/transaction-lookup.js';
 import { fakeClock, settled, simulatedWalletChain as setup, type SimulatedEndpoint } from './helpers/simulated-wallet-chain.js';
 
 const catchesUpAfter = (endpoint: SimulatedEndpoint, ms: number, behind = 1) => {
@@ -22,7 +23,7 @@ describe('a write after a transaction of this node', () => {
   });
 
   it('waits for the endpoint and approves again, when it still shows the allowance the last publish used up', async () => {
-    const { chain, endpoints, publish, write, sent, reverted } = setup();
+    const { chain, endpoints, publish, sent, reverted } = setup();
     expect((await settled(publish())).error).toBeUndefined();
     catchesUpAfter(endpoints[0], 3_000);
     const recorded: Array<{ txHash: string; nonce?: number }> = [];
@@ -132,7 +133,7 @@ describe('a write after a transaction of this node', () => {
     endpoints[0].behind = 1;
     const second = await settled(publish());
     expect(second.error).toMatchObject({ code: 'NONCE_EXPIRED' });
-    expect(second.tookMs).toBeLessThanOrEqual(NONCE_WAIT_MS + 50);
+    expect(second.tookMs).toBeLessThanOrEqual(NONCE_WAIT_MS + TRANSACTION_LOOKUP_REPEAT_MS + 50);
     expect(sent()).toEqual(['12 approve', '13 publish']);
   });
 
@@ -172,7 +173,7 @@ describe('a write after a transaction of this node', () => {
     const outcome = await settled(write());
     // Behind on one, silent on the other: the wait ends, and the write is refused at the used nonce.
     expect(outcome.error).toMatchObject({ code: 'NONCE_EXPIRED' });
-    expect(outcome.tookMs).toBeLessThanOrEqual(NONCE_WAIT_MS + 100);
+    expect(outcome.tookMs).toBeLessThanOrEqual(NONCE_WAIT_MS + TRANSACTION_LOOKUP_REPEAT_MS + 100);
     expect(sent()).toEqual(['12 other']);
   });
 });

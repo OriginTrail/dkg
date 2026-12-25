@@ -30,10 +30,10 @@ export const NONCE_WAIT_MS = 10_000;
 const ROUND_PAUSES_MS = [0, 250, 500, 1_000];
 
 /** An endpoint that has not seen this wallet's last transaction yet, so it can't prepare the next. */
-export class EndpointBehindError extends Error {
+export class WalletCountBehindError extends Error {
   constructor(readonly nonce: number, atLeast: number) {
     super(`the endpoint gave nonce ${nonce}, but this wallet's transactions up to ${atLeast - 1} are sent`);
-    this.name = 'EndpointBehindError';
+    this.name = 'WalletCountBehindError';
   }
 }
 
@@ -58,7 +58,7 @@ export class NonceWait {
     const nonce = await withRpcRequestTimeout(this.limit(timeoutMs), label, () => signer.getNonce('pending'));
     if (nonce >= this.atLeast) return nonce;
     if (!this.started) this.deadlineMs = Date.now() + NONCE_WAIT_MS;
-    throw new EndpointBehindError(nonce, this.atLeast);
+    throw new WalletCountBehindError(nonce, this.atLeast);
   }
 
   /** From here on any count will do, without a limit. */
@@ -93,7 +93,7 @@ export class SentNonces {
         return await prepare(wait);
       } catch (err) {
         // While waiting, endpoints that fail are waited for like those that are behind.
-        if (!(err instanceof EndpointBehindError) && !(wait.started && isRetryableRpcError(err))) throw err;
+        if (!(err instanceof WalletCountBehindError) && !(wait.started && isRetryableRpcError(err))) throw err;
         if (round === 0) console.warn(`[chain] ${label}: ${(err as Error).message}; asking again`);
       }
       const pause = ROUND_PAUSES_MS[Math.min(round, ROUND_PAUSES_MS.length - 1)];
