@@ -82,8 +82,22 @@ export function describeUnfinishedOneShotShare(
       };
 }
 
-/** The create tool's reply when the one-shot's share failed (207 with a `swm-share` error). */
-export function describeFailedOneShotShare(name: string, projectId: string, quadCount: number, error?: string): string {
+/**
+ * The create tool's reply when the one-shot's share failed (207 with a `swm-share` error).
+ * `recoveryState` `completed` says that the share has gone out all the same: its job finished.
+ */
+export function describeFailedOneShotShare(
+  name: string,
+  projectId: string,
+  quadCount: number,
+  error?: string,
+  recoveryState?: unknown,
+): string {
+  if (recoveryState === 'completed') {
+    return `Created and sealed knowledge asset '${name}' in '${projectId}', but the share reported an error`
+      + `${error ? ` (${error})` : ''}. The node reports the share's job as completed, so the asset is in Shared Working `
+      + "Memory. Don't create the asset again; publish it with dkg_knowledge_asset_publish.";
+  }
   return `Created and sealed knowledge asset '${name}' in '${projectId}' (${quadCount} quad(s)), `
     + `but the opt-in Shared Working Memory share FAILED${error ? `: ${error}` : ''}. `
     + 'The asset did NOT reach Shared Working Memory and is NOT publish-ready — do not publish yet; '

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { TripleStoreAsyncPromoteQueue, CuratorRejectedError } from '@origintrail-official/dkg-publisher';
+import { TripleStoreAsyncPromoteQueue, CuratorRejectedError, PromoteStaleAdmissionError } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { createPromotePostCommitFailure, createPromoteRetryableFailure } from '@origintrail-official/dkg-publisher';
 import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
@@ -10,7 +10,8 @@ import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME, ROOTLESS_AUTHO
 /** The answers that the MCP, OpenClaw and Hermes adapters' tests take for the daemon's. */
 const partialOutcomes = JSON.parse(readFileSync(
   new URL('../../../tests/fixtures/partial-outcomes.json', import.meta.url), 'utf-8',
-)) as { oneShotShare: Array<{ httpStatus: number; answer: Record<string, unknown> }> };
+)) as { oneShotShare: Array<{ httpStatus: number; answer: Record<string, unknown> }>;
+  oneShotShareCompleted: { httpStatus: number; answer: Record<string, unknown> } };
 
 describe('knowledge asset share-errors', () => {
   const harness = createKnowledgeAssetRouteHarness();
@@ -157,6 +158,29 @@ describe('knowledge asset share-errors', () => {
     else expect(body).toMatchObject({ recoveryJobId: expect.any(String),
       recoveryState: kind === 'pending' ? 'pending' : 'inspection-required', retryable: kind === 'pending' });
     if (kind !== 'terminal') expect(body).toMatchObject({ created: true, partial: true, failedPhase: 'swm-share', sealed: true, publishReady: false });
+  });
+
+  it('one-shot whose share another call has completed answers the 207 that the adapters read', async () => {
+    let admittedOperationId = '';
+    const assertion: Record<string, unknown> = { create: async () => 'did:dkg:assertion:completed', write: async () => {},
+      finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: ROOTLESS_AUTHOR }),
+      promote: async () => ({ promotedCount: 1, sealed: true, publishReady: true }) };
+    await startWith(assertion);
+    const admit = assertion.admitDurableShare as (request: any, workerId: string) => Promise<unknown>;
+    assertion.admitDurableShare = async (request: any, workerId: string) => {
+      admittedOperationId = request.recoveryBinding.intent.operationId;
+      return admit(request, workerId);
+    };
+    expect((await post('swm/share', { contextGraphId: CG_ID })).status).toBe(200);
+    assertion.admitDurableShare = async () => { throw new PromoteStaleAdmissionError(admittedOperationId); };
+
+    const res = await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME, finalize: true, alsoShareSwm: true,
+      quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"v"' }] });
+
+    const known = partialOutcomes.oneShotShareCompleted;
+    expect(res.status).toBe(known.httpStatus);
+    expect(res.body).toMatchObject({ recoveryState: 'completed', publishReady: false, errors: known.answer.errors });
+    expect(res.body).not.toHaveProperty('swmShared');
   });
 
   it('preserves retryable share metadata in a one-shot 207 without repeating creation', async () => {

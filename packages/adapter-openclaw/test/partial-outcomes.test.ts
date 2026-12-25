@@ -13,6 +13,7 @@ const outcomes = JSON.parse(readFileSync(
   new URL('../../../tests/fixtures/partial-outcomes.json', import.meta.url), 'utf-8',
 )) as {
   oneShotShare: Array<{ case: string; httpStatus: number; running: boolean; answer: Record<string, unknown>; reply: string }>;
+  oneShotShareCompleted: { httpStatus: number; answer: Record<string, unknown>; reply: string };
   publishCatalogPending: { httpStatus: number; answer: Record<string, unknown>; warning: string };
 };
 
@@ -65,6 +66,12 @@ describe('a one-shot create whose share is not finished', () => {
       expect(result).toEqual({ error: reply });
     }
     expect(paths).toEqual([CREATE]);
+  });
+
+  it('says that the asset is shared when the job of the share has completed', async () => {
+    const { httpStatus, answer, reply } = outcomes.oneShotShareCompleted;
+    answers[CREATE] = { status: httpStatus, body: answer };
+    expect(await call('dkg_knowledge_asset_create', oneShot)).toEqual({ error: reply });
   });
 
   it('still reports a create that did nothing as failed', async () => {

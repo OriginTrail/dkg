@@ -3114,12 +3114,10 @@ ATOMIC_SHARE_SIGNING_RECOVERY = (
 
 
 def _create_swm_share_error(result: Any, also_share_swm: bool) -> Optional[str]:
-    """Return the share-failure tail when a create one-shot's opt-in SWM share failed.
+    """The rest of the create tool's reply when the one-shot's share failed, else ``None``.
 
-    The daemon returns 207 + ``errors:[{phase:"swm-share"}]`` when create+seal lands but
-    the opt-in ``also_share_swm`` tail fails; the client treats 207 as success. So judge
-    from the OUTCOME (parity with the MCP + OpenClaw adapters), not the requested flag.
-    Returns ``None`` when the share succeeded or was not requested.
+    The daemon answers 207 with ``errors:[{phase:"swm-share"}]`` then, which the client takes for
+    success. ``recoveryState`` ``completed`` says that the share has gone out all the same.
     """
     if not also_share_swm or not isinstance(result, dict):
         return None
@@ -3130,9 +3128,11 @@ def _create_swm_share_error(result: Any, also_share_swm: bool) -> Optional[str]:
     ) if isinstance(errors, list) else None
     if share_error is None and result.get("publishReady") is not False:
         return None
-    detail = ""
-    if isinstance(share_error, dict) and share_error.get("error"):
-        detail = ": " + str(share_error["error"])
+    reason = str(share_error.get("error") or "") if isinstance(share_error, dict) else ""
+    if result.get("recoveryState") == "completed":  # the call failed, the share's job did not
+        return ("the share reported an error" + (f" ({reason})" if reason else "") + ". The node reports the share's job as "
+                "completed, so the asset is in Shared Working Memory. Don't create the asset again; publish it with dkg_knowledge_asset_publish.")
+    detail = ": " + reason if reason else ""
     return (
         "the opt-in Shared Working Memory share FAILED" + detail + ". The asset did NOT "
         "reach Shared Working Memory and is NOT publish-ready -- do not publish yet; retry "

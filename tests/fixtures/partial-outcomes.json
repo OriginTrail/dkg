@@ -91,6 +91,34 @@
       "reply": "Created and sealed knowledge asset 'notes' in 'team', but the node could not confirm its share to Shared Working Memory (The share could not be recorded). Don't create the asset again and don't publish it yet: call dkg_knowledge_asset_share with the same name, and publish once it says that the asset is shared."
     }
   ],
+  "oneShotShareCompleted": {
+    "httpStatus": 207,
+    "answer": {
+      "created": true,
+      "name": "notes",
+      "assertionUri": "did:dkg:context-graph:team/assertion/0x1111111111111111111111111111111111111111/notes",
+      "alreadyExists": false,
+      "status": "wm-sealed",
+      "written": 1,
+      "merkleRoot": "0x3434343434343434343434343434343434343434343434343434343434343434",
+      "authorAddress": "0x1111111111111111111111111111111111111111",
+      "sealed": true,
+      "publishReady": false,
+      "recoveryJobId": "promote-7f3a",
+      "recoveryState": "completed",
+      "recoveryStatusUrl": "/api/knowledge-assets/swm/share-jobs/promote-7f3a",
+      "retryable": false,
+      "errors": [
+        {
+          "phase": "swm-share",
+          "error": "Another share operation completed admission before this prepared request",
+          "code": "SHARE_ADMISSION_STALE",
+          "retryable": false
+        }
+      ]
+    },
+    "reply": "Created and sealed knowledge asset 'notes' in 'team', but the share reported an error (Another share operation completed admission before this prepared request). The node reports the share's job as completed, so the asset is in Shared Working Memory. Don't create the asset again; publish it with dkg_knowledge_asset_publish."
+  },
   "publishCatalogPending": {
     "httpStatus": 207,
     "answer": {

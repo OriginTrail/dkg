@@ -80,6 +80,12 @@ def test_one_shot_create_with_an_unfinished_share(call, daemon, outcome):
     assert daemon.posts == [CREATE]
 
 
+def test_a_share_whose_job_has_completed_is_said_to_be_shared(call, daemon):
+    completed = OUTCOMES["oneShotShareCompleted"]
+    daemon.answers[CREATE] = (completed["httpStatus"], completed["answer"])
+    assert call("dkg_knowledge_asset_create", ONE_SHOT)["error"] == completed["reply"]
+
+
 def test_a_create_that_did_nothing_is_still_a_failure(call, daemon):
     daemon.answers[CREATE] = (503, {"code": "STORE_BUSY", "error": "The store is busy", "retryable": True})
     result = call("dkg_knowledge_asset_create", ONE_SHOT)

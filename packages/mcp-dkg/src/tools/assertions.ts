@@ -333,10 +333,10 @@ export function registerAssertionTools(
 
         const shareError = errors.find((e) => e?.phase === 'swm-share');
         if (share && (shareError || publishReady === false)) {
-          // Create + seal landed, but the requested SWM share did NOT — the asset is a
-          // sealed private WM draft, NOT publish-ready. Surface as an error so the agent
-          // doesn't publish an asset that never reached Shared Working Memory.
-          return errResult(`${describeFailedOneShotShare(name, pid, kaQuads.length, shareError?.error)}\n\n${jsonBlock}`);
+          // Create + seal landed, but the call that asked for the SWM share failed. Surface
+          // as an error, with a sentence that fits `recoveryState`: the asset is a sealed
+          // private WM draft, unless the share's job has completed all the same.
+          return errResult(`${describeFailedOneShotShare(name, pid, kaQuads.length, shareError?.error, r.recoveryState)}\n\n${jsonBlock}`);
         }
 
         const landed = share
