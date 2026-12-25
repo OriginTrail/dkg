@@ -6,9 +6,14 @@
 //   1. An asset changes its owner on the chain. An update signed by the former
 //      owner is refused, one signed by the new owner is confirmed, and a third
 //      node then holds the new content instead of the old.
-//   2. With a treasury and a fee of 5% set, a publish that a wallet pays itself
+//   2. The same in a private graph, with a second member. The update by the new
+//      owner goes through the node of the former one. The member gets the new
+//      version, and also what the former owner shares afterwards while the
+//      member is off: that comes with the former owner's catalog, in which the
+//      asset they gave away can't be renewed any more.
+//   3. With a treasury and a fee of 5% set, a publish that a wallet pays itself
 //      sends exactly that share of its cost to the treasury.
-//   3. A publish by a wallet of a conviction account costs that account the
+//   4. A publish by a wallet of a conviction account costs that account the
 //      price less its discount, and the wallet nothing.
 //
 // Publishing goes through an Edge none of whose wallets belongs to a conviction
@@ -23,7 +28,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { minedTransaction, publishOne } from './lib/devnet-publish-one.mjs';
+import { minedTransaction, publishOne, shareOne } from './lib/devnet-publish-one.mjs';
 import { bare, checkRun, devnetFromEnv, REPO_ROOT, until } from './lib/devnet-check-run.mjs';
 
 const { ethers } = createRequire(join(REPO_ROOT, 'packages/evm-module/package.json'))('ethers');
@@ -52,45 +57,40 @@ const eventsOf = (receipt, from, name) => receipt.logs.filter(log => same(log.ad
   .map(log => from.interface.parseLog(log)).filter(event => event?.name === name).map(event => event.args);
 
 /** One new asset with one value, published through a node: its subject, its id and the receipt. */
-async function publish(node, what) {
+async function publish(node, what, contextGraphId = GRAPH) {
   const name = `${what}-${stamp}`, subject = `urn:ownership:${name}`;
-  const done = await publishOne({ client: await devnet.client(node), name, contextGraphId: GRAPH,
+  const done = await publishOne({ client: await devnet.client(node), name, contextGraphId,
     quads: content(subject, 'first'), receipt: hash => minedTransaction(rpcUrl, hash) });
-  return { subject, kaId: String(done.kaId), receipt: await provider.getTransactionReceipt(done.txHash) };
+  return { subject, contextGraphId, kaId: String(done.kaId), receipt: await provider.getTransactionReceipt(done.txHash) };
 }
 const content = (subject, value) => [{ subject, predicate: 'http://schema.org/name', object: JSON.stringify(value), graph: '' }];
 
-/** Waits until a node's verifiable memory holds this value for the subject, and no other. */
-const holds = (node, subject, value) => until(async () => {
-  const { rows, error } = await devnet.rows(node, { contextGraphId: GRAPH, view: 'verifiable-memory',
+/** Waits until a node's verifiable memory, or another view, holds this value for the subject, and no other. */
+const holds = (node, { subject, contextGraphId }, value, view = 'verifiable-memory') => until(async () => {
+  const { rows, error } = await devnet.rows(node, { contextGraphId, view,
     sparql: `SELECT DISTINCT ?v WHERE { <${subject}> <http://schema.org/name> ?v }` });
   const values = rows?.map(row => bare(row.v).replace(/^"|"$/g, ''));
   return { ok: values?.length === 1 && values[0] === value, why: error ?? `node ${node} holds [${values}]` };
 }, ASSET_WAIT);
 
 /** An update of the asset, signed with this key, sent to a node. */
-function update(node, { kaId, subject }, value, key) {
+function update(node, { kaId, subject, contextGraphId }, value, key) {
   const quads = content(subject, value);
   const sealed = spawnSync(process.execPath, [join(REPO_ROOT, 'scripts/devnet-update-seal.mjs'), '--key', key, '--ka-id', kaId, '--quads-json', JSON.stringify(quads)],
     { encoding: 'utf8', env: { ...process.env, RPC_URL: rpcUrl } });
   const { ok, error, precomputedUpdateAttestation } = JSON.parse(sealed.stdout || '{"error":"no answer"}');
   if (!ok) throw new Error(`the update could not be signed: ${error}`);
-  return devnet.api(node, 'POST', '/api/update', { kaId, contextGraphId: GRAPH, quads, precomputedUpdateAttestation }, { timeoutMs: 180_000 });
+  return devnet.api(node, 'POST', '/api/update', { kaId, contextGraphId, quads, precomputedUpdateAttestation }, { timeoutMs: 180_000 });
 }
 
 async function ownership(payer, other) {
   const next = walletsOf(other)[0];
   const asset = await publish(payer, 'owner');
   const former = await ownerOf(asset.kaId);
-  await holds(other, asset.subject, 'first');
-  await holds(THIRD_NODE, asset.subject, 'first');
+  await holds(other, asset, 'first');
+  await holds(THIRD_NODE, asset, 'first');
 
-  const moved = await check('the asset changes its owner', async () => {
-    const signer = new ethers.Wallet(former.privateKey, provider);
-    await sent(assetsOnChain.connect(signer)['safeTransferFrom(address,address,uint256)'](former.address, next.address, asset.kaId));
-    const owner = await assetsOnChain.ownerOf(asset.kaId);
-    if (!same(owner, next.address)) throw new Error(`the chain names ${owner}, not ${next.address}`);
-  });
+  const moved = await check('the asset changes its owner', () => transfer(asset, former, next));
   if (!moved) throw new Error('without a new owner there is nothing more to check');
   await check('an update signed by the former owner is refused', async () => {
     const root = await assetsOnChain.getLatestMerkleRoot(asset.kaId);
@@ -99,12 +99,75 @@ async function ownership(payer, other) {
     if (await assetsOnChain.getLatestMerkleRoot(asset.kaId) !== root) throw new Error('the chain has new content all the same');
   });
   await check('an update signed by the new owner is confirmed, and replaces the content on another node', async () => {
-    const answer = await update(other, asset, 'second', next.privateKey);
-    if (answer.status !== 200 || answer.json?.status !== 'confirmed') throw new Error(`HTTP ${answer.status} ${answer.text.slice(0, 300)}`);
-    if (!(await minedTransaction(rpcUrl, answer.json.txHash)).ok) throw new Error(`the chain has no successful transaction ${answer.json.txHash}`);
-    const author = await assetsOnChain.getLatestMerkleRootAuthor(asset.kaId);
-    if (!same(author, next.address)) throw new Error(`the chain names ${author} as the author of the update`);
-    await holds(THIRD_NODE, asset.subject, 'second');
+    await updateAsOwner(other, asset, next);
+    await holds(THIRD_NODE, asset, 'second');
+  });
+}
+
+async function transfer({ kaId }, from, to) {
+  const signer = new ethers.Wallet(from.privateKey, provider);
+  await sent(assetsOnChain.connect(signer)['safeTransferFrom(address,address,uint256)'](from.address, to.address, kaId));
+  const owner = await assetsOnChain.ownerOf(kaId);
+  if (!same(owner, to.address)) throw new Error(`the chain names ${owner}, not ${to.address}`);
+}
+
+/** The value 'second', signed by the owner and sent to a node: confirmed there, and theirs on the chain. */
+async function updateAsOwner(node, asset, owner) {
+  const answer = await update(node, asset, 'second', owner.privateKey);
+  if (answer.status !== 200 || answer.json?.status !== 'confirmed') throw new Error(`HTTP ${answer.status} ${answer.text.slice(0, 300)}`);
+  if (!(await minedTransaction(rpcUrl, answer.json.txHash)).ok) throw new Error(`the chain has no successful transaction ${answer.json.txHash}`);
+  const author = await assetsOnChain.getLatestMerkleRootAuthor(asset.kaId);
+  if (!same(author, owner.address)) throw new Error(`the chain names ${author} as the author of the update`);
+}
+
+async function devnetSh(...args) {
+  const { status, output } = await devnet.devnetSh(args);
+  if (status !== 0) throw new Error(`devnet.sh ${args.join(' ')}: ${output.slice(-300)}`);
+}
+
+async function privateGraph(curator, member) {
+  const [own, theirs] = await Promise.all([curator, member].map(node => devnet.ask(node, 'GET', '/api/agent/identity')));
+  const next = walletsOf(member)[0];
+  let asset, former;
+  const ready = await check(`node ${member} is a member of a private graph and holds an asset published there`, async () => {
+    const id = `${own.agentAddress}/ownership-${stamp}`;
+    const made = await devnet.ask(curator, 'POST', '/api/context-graph/create', { id, name: `ownership ${stamp}`,
+      accessPolicy: 1, publishPolicy: 0, allowedAgents: [own.agentAddress, theirs.agentAddress], register: true });
+    if (made.created !== id || !made.onChainId) throw new Error(`the graph was not created and registered: ${JSON.stringify(made).slice(0, 300)}`);
+    await devnet.connect(member, curator);
+    await until(async () => {
+      const answer = await devnet.api(member, 'POST', '/api/context-graph/subscribe', { contextGraphId: id, includeSharedMemory: true });
+      return { ok: answer.status === 200, why: `HTTP ${answer.status} ${answer.text.slice(0, 200)}` };
+    }, 120, 5000);
+    asset = await publish(curator, 'private-owner', id);
+    former = await ownerOf(asset.kaId);
+    await holds(member, asset, 'first');
+  });
+  if (!ready) throw new Error('without the asset on both nodes there is nothing to transfer');
+
+  const updated = await check('its new owner updates it through the node of the former one, and the member gets the new version', async () => {
+    await transfer(asset, former, next);
+    await updateAsOwner(curator, asset, next);
+    await holds(member, asset, 'second');
+  });
+  if (!updated) throw new Error('without the update the catalog of the former owner is not put to the test');
+
+  await check('the member gets what the former owner shares afterwards, while the member is off', async () => {
+    const name = `after-transfer-${stamp}`, shared = { subject: `urn:ownership:${name}`, contextGraphId: asset.contextGraphId };
+    await devnetSh('stop-node', String(member));
+    try {
+      await until(() => {
+        const open = devnet.nodePorts(member).filter(port => devnet.listening(port));
+        return { ok: open.length === 0, why: `node ${member} still listens on ${open}` };
+      }, 60);
+      await shareOne({ client: await devnet.client(curator), name, contextGraphId: asset.contextGraphId, quads: content(shared.subject, 'shared') });
+      await holds(curator, shared, 'shared', 'shared-working-memory');
+    } finally {
+      await devnetSh('restart-node', String(member));
+    }
+    await devnet.connect(member, curator);
+    await holds(member, shared, 'shared', 'shared-working-memory');
+    await holds(member, asset, 'second');
   });
 }
 
@@ -186,7 +249,10 @@ await check('an Edge pays its publishes itself', async () => {
 });
 if (payer !== undefined) {
   console.log('=== A new owner ===');
-  await check('the part ran to its end', () => ownership(payer, EDGES.find(node => node !== payer)));
+  const other = EDGES.find(node => node !== payer);
+  await check('the part ran to its end', () => ownership(payer, other));
+  console.log('=== A new owner in a private graph ===');
+  await check('the part ran to its end', () => privateGraph(payer, other));
   console.log('=== The fee of the treasury ===');
   await check('the part ran to its end', () => treasuryFee(payer));
   console.log('=== The discount of a conviction account ===');
