@@ -19,6 +19,7 @@ import  {
 } from '@origintrail-official/dkg-core';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 
+import type { StartStoreRead } from '../start-store-read.js';
 import { createRfc64DurableFileStoreV1 } from './durable-file-store-v1.js';
 import {
   decodeRfc64BindingValueV1,
@@ -109,12 +110,17 @@ const rfc64LegacySwmBoundaryStatesV1 =
  * Existing graph-scoped SWM heads remain readable through the legacy store but
  * are never inferred into a signed catalog. Only a later normal share/update
  * may durably retire a captured entry.
+ *
+ * `readStore` runs the two store reads and may repeat them: each is one SELECT
+ * and the check of its rows. The capture is written, and the state of the
+ * boundary set, only after a read has succeeded.
  */
 export async function initializeRfc64LegacySwmBoundaryV1(
   owner: object,
   persistenceRoot: string,
   store: TripleStore,
   fenceOptions?: Rfc64LegacySwmFenceOptionsV1,
+  readStore: StartStoreRead = (_what, read) => read(),
 ): Promise<void> {
   const durableFiles = createRfc64DurableFileStoreV1<'capture' | 'republished'>(
     persistenceRoot,
@@ -125,7 +131,7 @@ export async function initializeRfc64LegacySwmBoundaryV1(
     label: 'RFC-64 legacy SWM boundary capture',
   });
   const capture = existing === null
-    ? await captureRfc64LegacySwmBoundaryV1(store)
+    ? await readStore('the legacy shared-memory heads', (signal) => captureRfc64LegacySwmBoundaryV1(store, signal))
     : parseRfc64LegacySwmBoundaryCaptureV1(existing);
   if (
     existing !== null
@@ -169,7 +175,10 @@ export async function initializeRfc64LegacySwmBoundaryV1(
     });
     entryCount += 1;
   }
-  const lateEntries = await readRfc64LateLegacySwmBoundaryEntriesV1(store);
+  const lateEntries = await readStore(
+    'the legacy shared-memory markers',
+    (signal) => readRfc64LateLegacySwmBoundaryEntriesV1(store, signal),
+  );
   if (entryCount + lateEntries.length > RFC64_LEGACY_SWM_HEAD_LIMIT_V1) {
     throw new Error(
       `RFC-64 legacy SWM boundary exceeds head limit ` +
@@ -851,6 +860,7 @@ async function retireCanonicalRfc64LegacySwmAssetsV1(
 
 async function readRfc64LateLegacySwmBoundaryEntriesV1(
   store: TripleStore,
+  signal?: AbortSignal,
 ): Promise<readonly Rfc64LateLegacySwmBoundaryEntryV1[]> {
   const result = await store.query(
     `SELECT ?marker ?entry WHERE { ` +
@@ -860,6 +870,7 @@ async function readRfc64LateLegacySwmBoundaryEntriesV1(
     {
       source: 'agent.rfc64.legacySwmBoundary.readLate',
       priority: 'background',
+      ...(signal === undefined ? {} : { signal }),
     },
   );
   if (result.type !== 'bindings') {
@@ -895,6 +906,7 @@ async function readRfc64LateLegacySwmBoundaryEntriesV1(
 
 async function captureRfc64LegacySwmBoundaryV1(
   store: TripleStore,
+  signal?: AbortSignal,
 ): Promise<Readonly<Rfc64LegacySwmBoundaryCaptureV1>> {
   // Derive the head-side UAL from the selective operation binding before
   // reading suffix-bearing heads. BIND is an explicit SPARQL algebra boundary,
@@ -923,6 +935,7 @@ async function captureRfc64LegacySwmBoundaryV1(
     {
       source: 'agent.rfc64.legacySwmBoundary.readHeads',
       priority: 'background',
+      ...(signal === undefined ? {} : { signal }),
     },
   );
   if (result.type !== 'bindings') {
