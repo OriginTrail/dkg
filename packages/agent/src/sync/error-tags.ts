@@ -159,6 +159,7 @@ export function isKnownRetryableSyncTransportInterruption(error: unknown): boole
   if (
     isSyncValidationRejection(error)
     || didSyncPeerRespond(error)
+    || error instanceof SyncNotSentError
     || isChainRpcTransportError(error)
     || isSyncLocalRequestFailure(error)
   ) return false;
