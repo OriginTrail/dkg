@@ -1,0 +1,4 @@
+# The helper tests under devnet/ that need no network.
+run answers-unit 600 pnpm exec vitest run --config devnet/answers-on-every-store/vitest.config.ts devnet/answers-on-every-store/questions.test.ts devnet/answers-on-every-store/watch.test.ts
+run bootstrap 1200 pnpm test:devnet:manifest
+run scripts-tests 2400 node --test scripts/lib/__tests__/*.test.mjs
