@@ -118,8 +118,9 @@
 // other by themselves.
 //
 // Temporary node numbers. The suite takes the first three free of 7, 8, 9 and
-// 10 (no folder, nothing listening on the node's API or libp2p port), and
-// keeps the fourth, when it is free too, for the feeder. A node
+// 10 (no folder, nothing listening on the node's libp2p port), and keeps the
+// fourth, when it is free too, for the feeder. A number whose API port is in
+// use gets another free one, and the report says which. A node
 // folder of its own carries a mark that addnode writes right after it created
 // the folder (with one mkdir, which fails on a folder that exists), before the
 // daemon starts: a start that fails or is interrupted (a signal while the node
@@ -142,7 +143,7 @@
 //   MEMBER_SHARING_LATER_SECS    age of the members' subscription in case 5 (300)
 //   MEMBER_SHARING_NODES         temporary nodes owner,member1,member2[,feeder] (default:
 //                                those of 7, 8, 9, 10 with no folder and no listener
-//                                on their API or libp2p port, in that order)
+//                                on their libp2p port, in that order)
 //   MEMBER_SHARING_BIG_ASSETS    assets of the large graph of case 6's first attempt (64)
 //   MEMBER_SHARING_BIG_TRIPLES   triples per asset of that graph (2000)
 //   MEMBER_SHARING_BUSY_ATTEMPTS attempts case 6 may make (3)
