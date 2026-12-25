@@ -91,6 +91,15 @@ export function checkVerdict({ status, json }, wanted) {
     why: wanted.map((readGraph, at) => `${outcomes[at]} ${readGraph}`).join(', ') || 'nothing to check' };
 }
 
+/**
+ * Whether a node's log says that it took a read graph out of service during its
+ * stop, because its store had already ended. `log` begins before that stop.
+ */
+export function markedWhileStopping(log, readGraph) {
+  const stop = log.split('] Shutting down...')[1]?.split('] Starting DKG ')[0] ?? '';
+  return stop.split('\n').some(text => text.startsWith('[read-graph] Marked dirty, to be rebuilt (the store went back to an earlier state): ') && text.includes(`<${readGraph}>`));
+}
+
 /** Where the store of a devnet node takes updates. */
 export function storeUpdateUrl({ backend, options } = {}) {
   const url = { blazegraph: options?.url, 'sparql-http': options?.updateEndpoint,
