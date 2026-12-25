@@ -40,7 +40,7 @@ import { readAdaptiveEvmLogRange } from './evm-log-range.js';
 import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
 import { isRetryableRpcError, isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
 import { isContextGraphAuthorityIndexRetryableError } from './context-graph-authority-index.js';
-import { markContextGraphRegistrationNotSubmitted } from
+import { markContextGraphRegistrationNotSubmitted, nameRefusedRegistrationWallet } from
   './context-graph-registration-error.js';
 import {
   contextGraphAuthorityAnchorUnavailableV1,
@@ -700,7 +700,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
         }
       },
       () => this.contextGraphAuthorityIndex?.dropProjections(),
-    );
+    ).catch((error: unknown) => { throw nameRefusedRegistrationWallet(error, this.signer.address); });
 
     let contextGraphId: bigint | undefined;
     for (const log of receipt.logs) {
