@@ -48,7 +48,10 @@ export class SqliteKaNumberStore implements KaNumberStore {
     // `1 - 1 = 0` is returned there too — uniform either way.
     // `safeIntegers(true)` opts INTO bigint returns so the counter is
     // exact past `Number.MAX_SAFE_INTEGER` (codex PR #976 F6).
-    const row = this.db
+    // `all`, not `get`: SQLite commits only after it has returned the row, and
+    // `get` drops an error of that commit. On a full disk it would hand out a
+    // number that was not saved, and hand it out again afterwards.
+    const [row] = this.db
       .prepare(
         `INSERT INTO ka_numbers (author_address, next_number)
          VALUES (?, 1)
@@ -56,7 +59,7 @@ export class SqliteKaNumberStore implements KaNumberStore {
          RETURNING next_number - 1 AS number`,
       )
       .safeIntegers(true)
-      .get(author) as { number: bigint };
+      .all(author) as [{ number: bigint }];
     return row.number;
   }
 
