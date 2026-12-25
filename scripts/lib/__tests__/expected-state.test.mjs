@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import {
-  awaitExpectations, classifyRead, describeRestart, describeResult, expectationsExit, literalText, queryFor, restartExit, validateExpectations, watchRestart,
+  awaitExpectations, classifyRead, describeRestart, describeResult, expectationsExit, literalText, queryFor, restartExit, undeliveredShares, validateExpectations, watchRestart,
 } from '../qa/expected-state.mjs';
 
 const cli = fileURLToPath(new URL('../qa/expected-state-cli.mjs', import.meta.url));
@@ -186,6 +186,17 @@ function runCli(args) {
   });
 }
 
+test('shares that never arrived are named; anything else that is missing or wrong is not set aside', () => {
+  const result = (label, overrides = {}) => ({ label, view: 'shared-working-memory', met: false, last: { state: 'different', values: [] }, ...overrides });
+  const held = result('held', { met: true, last: { state: 'met', values: ['asset v2'] } });
+  assert.deepEqual(undeliveredShares([held, result('share 1'), result('share 2')], 2), ['share 1', 'share 2']);
+  assert.deepEqual(undeliveredShares([held], 2), []);
+  assert.equal(undeliveredShares([result('share 1'), result('share 2'), result('share 3')], 2), null, 'too many');
+  assert.equal(undeliveredShares([result('share 1'), result('published', { view: 'verifiable-memory' })], 2), null, 'a published asset');
+  assert.equal(undeliveredShares([result('old value', { last: { state: 'different', values: ['asset v1'] } })], 2), null, 'another value');
+  assert.equal(undeliveredShares([result('unread', { last: { state: 'settling' } })], 2), null, 'no valid read');
+});
+
 test('the command reads each node with its own token and reports per expectation', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'dkg-expected-state-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -225,6 +236,14 @@ test('the command reads each node with its own token and reports per expectation
   const wrong = await runCli([file, ...common]);
   assert.equal(wrong.status, 1, wrong.stderr);
   assert.match(wrong.stdout, /^WRONG +stale copy: read \["asset v1"\], expected \["asset v2"\]$/m);
+
+  // The results of a call are what `--undelivered-shares` takes.
+  await runCli([file, ...common, '--out', out]);
+  const setAside = await runCli([out, '--undelivered-shares', '2']);
+  assert.deepEqual([setAside.status, setAside.stdout], [1, ''], 'a stale copy is no undelivered share');
+  writeFileSync(out, JSON.stringify([{ label: 'missing share', view: 'shared-working-memory', met: false, last: { state: 'different', values: [] } }]));
+  const named = await runCli([out, '--undelivered-shares', '2']);
+  assert.deepEqual([named.status, named.stdout], [0, 'missing share\n']);
 
   writeFileSync(file, JSON.stringify([expectation({ label: 'writer copy', contextGraphId: 'graph-c', values: ['asset v2'], tolerated: ['asset v1'] })]));
   const tolerated = await runCli([file, ...common, '--out', out]);

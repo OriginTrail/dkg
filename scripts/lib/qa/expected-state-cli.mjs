@@ -4,10 +4,15 @@
 //   node scripts/lib/qa/expected-state-cli.mjs <expectations.json>
 //     [--devnet-dir .devnet] [--api-port-base 9201] [--timeout-s 300] [--interval-s 3] [--out results.json]
 //     [--through-restart N]
+//   node scripts/lib/qa/expected-state-cli.mjs <results.json> --undelivered-shares MAX
 //
 // With --through-restart it is started before node N is restarted and reads only
 // that node's expectations, all the time: every answer after the restart must be
 // the expected rows or a retryable 503.
+//
+// With --undelivered-shares it reads nothing from the network. It prints the labels
+// of the unmet reads in the results of an earlier call, when each is a share that
+// did not arrive and there are at most MAX of them. Otherwise it exits with 1.
 //
 // Prints one line per expectation. Exit 0: all met. 1: a valid read showed
 // another state at the deadline. 2: an unmet expectation was never validly
@@ -16,12 +21,12 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
-  awaitExpectations, describeRestart, describeResult, expectationsExit, queryFor, restartExit, validateExpectations, watchRestart,
+  awaitExpectations, describeRestart, describeResult, expectationsExit, queryFor, restartExit, undeliveredShares, validateExpectations, watchRestart,
 } from './expected-state.mjs';
 
 function parseArgs(argv) {
-  const options = { devnetDir: '.devnet', apiPortBase: 9201, timeoutS: 300, intervalS: 3, throughRestart: null, out: null, file: null };
-  const names = { '--devnet-dir': 'devnetDir', '--api-port-base': 'apiPortBase', '--timeout-s': 'timeoutS', '--interval-s': 'intervalS', '--through-restart': 'throughRestart', '--out': 'out' };
+  const options = { devnetDir: '.devnet', apiPortBase: 9201, timeoutS: 300, intervalS: 3, throughRestart: null, undeliveredShares: null, out: null, file: null };
+  const names = { '--devnet-dir': 'devnetDir', '--api-port-base': 'apiPortBase', '--timeout-s': 'timeoutS', '--interval-s': 'intervalS', '--through-restart': 'throughRestart', '--undelivered-shares': 'undeliveredShares', '--out': 'out' };
   for (let i = 0; i < argv.length; i++) {
     const key = names[argv[i]];
     if (key) {
@@ -40,6 +45,10 @@ function parseArgs(argv) {
   if (options.throughRestart !== null) {
     options.throughRestart = Number(options.throughRestart);
     if (!Number.isInteger(options.throughRestart) || options.throughRestart < 1) throw new Error('--through-restart must be a node number');
+  }
+  if (options.undeliveredShares !== null) {
+    options.undeliveredShares = Number(options.undeliveredShares);
+    if (!Number.isInteger(options.undeliveredShares) || options.undeliveredShares < 1) throw new Error('--undelivered-shares must be a positive number');
   }
   return options;
 }
@@ -62,6 +71,11 @@ async function wait(expectations, read, options) {
 
 try {
   const options = parseArgs(process.argv.slice(2));
+  if (options.undeliveredShares !== null) {
+    const labels = undeliveredShares(JSON.parse(readFileSync(options.file, 'utf8')), options.undeliveredShares);
+    for (const label of labels ?? []) console.log(label);
+    process.exit(labels === null ? 1 : 0);
+  }
   const expectations = validateExpectations(JSON.parse(readFileSync(options.file, 'utf8')));
   const tokens = new Map();
   const tokenOf = node => {

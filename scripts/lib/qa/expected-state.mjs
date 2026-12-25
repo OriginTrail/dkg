@@ -166,6 +166,16 @@ export function expectationsExit(results) {
   return results.some(result => !result.met && result.last?.state === 'different') ? 1 : 2;
 }
 
+/**
+ * The labels of the unmet results when each of them is a share that did not arrive, a valid read of shared memory
+ * with no row at all, and there are at most `max`. Otherwise null. Takes the results as `--out` writes them.
+ */
+export function undeliveredShares(results, max) {
+  const unmet = results.filter(result => !result.met);
+  const missing = ({ view, last }) => view === 'shared-working-memory' && last?.state === 'different' && last.values.length === 0;
+  return unmet.length <= max && unmet.every(missing) ? unmet.map(({ label }) => label) : null;
+}
+
 /** One line per result, for a suite log. No token, no response body. */
 export function describeResult(result) {
   const { expectation, met, afterMs, polls, last } = result;

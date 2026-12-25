@@ -77,7 +77,8 @@
 #   0 = the upgrade was exercised and every check held.
 #   3 = the upgrade was NOT exercised: the previous release could not be
 #       resolved, built, started, written through, or did not reach the
-#       expected state itself. Nothing here says anything about the build
+#       expected state itself (one or two lost shares aside, see
+#       DEVNET_UPGRADE_BASELINE_WAIT_S). Nothing here says anything about the build
 #       under test, and it is never a pass.
 #   other non-zero = a check failed on or after the first upgraded node.
 #
@@ -93,6 +94,9 @@
 #                             (default $DEVNET_DIR/upgrade-results/<utc time>).
 #   DEVNET_UPGRADE_BASELINE_WAIT_S  seconds the previous release has to reach the
 #                             written state (default 300).
+#                             One or two shares that the previous release itself
+#                             never brought to a node are set aside and named, and
+#                             the upgrade is tested with everything else.
 #   DEVNET_UPGRADE_SERVE_WAIT_S     seconds an upgraded network has to serve
 #                             again what it held (default 240).
 #   DEVNET_UPGRADE_RECEIVE_WAIT_S   seconds new writes have to arrive after the
@@ -314,7 +318,8 @@ report_builds() {
 # `tolerated` is empty, or the one value that may be read beside `value`.
 EXPECT_BEFORE="$RESULTS/expected-before.tsv"   # written before the upgrade
 EXPECT_AFTER="$RESULTS/expected-after.tsv"     # the state after the writes on the upgraded network
-: > "$EXPECT_BEFORE"; : > "$EXPECT_AFTER"
+SET_ASIDE="$RESULTS/set-aside.tsv"             # shares the previous release itself did not bring to a node
+: > "$EXPECT_BEFORE"; : > "$EXPECT_AFTER"; : > "$SET_ASIDE"
 expect() { # <file> <label> <node> <graph> <view> <subject> <value> [tolerated]
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "$5" "$6" "$7" "${8:-}" >> "$1"
 }
@@ -326,16 +331,20 @@ expect_updated() {
     "$3" "$5" "$VM" "$(subject "$2" "$4" asset)" "$6"
 }
 
-# check_state <name> <tsv> <seconds>: wait for every read of the list. 0 all met,
-# 1 a valid read showed another state, 2 a read never became valid.
-check_state() {
-  local name="$1" tsv="$2" seconds="$3" status
-  TSV="$tsv" node -e '
+# expected_json <tsv> <file>: the list as the command that reads the nodes takes it.
+expected_json() {
+  TSV="$1" node -e '
     const lines = require("fs").readFileSync(process.env.TSV, "utf8").split("\n").filter(Boolean);
     process.stdout.write(JSON.stringify(lines.map((line) => {
       const [label, node, contextGraphId, view, subject, value, tolerated] = line.split("\t");
       return { label, node: Number(node), contextGraphId, view, subject, values: [value], ...(tolerated ? { tolerated: [tolerated] } : {}) };
-    })));' > "$RESULTS/$name.expected.json" || return 2
+    })));' > "$2"
+}
+# check_state <name> <tsv> <seconds>: wait for every read of the list. 0 all met,
+# 1 a valid read showed another state, 2 a read never became valid.
+check_state() {
+  local name="$1" tsv="$2" seconds="$3" status
+  expected_json "$tsv" "$RESULTS/$name.expected.json" || return 2
   node "$SCRIPT_DIR/lib/qa/expected-state-cli.mjs" "$RESULTS/$name.expected.json" \
     --devnet-dir "$DEVNET_DIR" --api-port-base "$API_PORT_BASE" --timeout-s "$seconds" --interval-s 3 \
     --out "$RESULTS/$name.results.json" > "$RESULTS/$name.log" 2>&1
@@ -474,8 +483,17 @@ for w in "${WRITERS[@]}"; do
 done
 
 step "2. the previous release reaches the written state (up to ${BASELINE_WAIT_S}s)"
-check_state before-upgrade "$EXPECT_BEFORE" "$BASELINE_WAIT_S" \
-  || skip "$FROM_REF did not reach the state written through it (reads above; results: $RESULTS/before-upgrade.results.json)"
+if ! check_state before-upgrade "$EXPECT_BEFORE" "$BASELINE_WAIT_S"; then
+  # That the previous release lost a share says nothing about the build under test, and the other reads are worth the upgrade.
+  node "$SCRIPT_DIR/lib/qa/expected-state-cli.mjs" "$RESULTS/before-upgrade.results.json" --undelivered-shares 2 > "$RESULTS/set-aside.labels" \
+    || skip "$FROM_REF did not reach the state written through it (reads above; results: $RESULTS/before-upgrade.results.json)"
+  awk -F'\t' 'NR == FNR { aside[$0]; next } $1 in aside' "$RESULTS/set-aside.labels" "$EXPECT_BEFORE" > "$SET_ASIDE"
+  for file in "$EXPECT_BEFORE" "$EXPECT_AFTER"; do
+    awk -F'\t' 'NR == FNR { aside[$0]; next } !($1 in aside)' "$RESULTS/set-aside.labels" "$file" > "$file.kept" && mv "$file.kept" "$file"
+  done
+  expected_json "$EXPECT_BEFORE" "$RESULTS/before-upgrade.expected.json" || skip "the list of reads could not be written again"
+  say "  set aside, because $FROM_REF itself did not bring it: $(paste -sd ';' "$RESULTS/set-aside.labels")"
+fi
 for w in "${WRITERS[@]}"; do
   m="$(member_of "$w")"
   for kind in public private; do
@@ -660,6 +678,11 @@ else
   bad "$(grep -c -v '^ok ' "$RESULTS/after-upgrade.log") of $(wc -l < "$EXPECT_AFTER" | tr -d ' ') reads do not hold on the upgraded network (results: $RESULTS/after-upgrade.results.json)"
 fi
 
+if [ -s "$SET_ASIDE" ]; then
+  step "5. the shares that $FROM_REF did not bring, read on the upgraded network (informational)"
+  check_state set-aside "$SET_ASIDE" 30 || say "  still missing after the upgrade; not judged"
+fi
+
 # Informational, never part of the verdict: what each node logged since it came
 # up on the build under test. A pass with hundreds of errors is worth a look.
 step "log lines since each node's last start (informational)"
@@ -681,6 +704,9 @@ say "──────── SUMMARY ────────"
 say "from $FROM_REF (${FROM_COMMIT:0:9}) to ${NEW_COMMIT:0:9}; checks passed=$PASS failed=$FAIL; $(( $(date +%s) - BEGAN ))s; results: $RESULTS"
 if [ -s "$RESULTS/tolerated-reads.tsv" ]; then
   say "note: reads before the next update that also returned the version an updated asset was published with (tolerated, see the header): $(tr '\t\n' '= ' < "$RESULTS/tolerated-reads.tsv")"
+fi
+if [ -s "$SET_ASIDE" ]; then
+  say "note: not judged, because $FROM_REF itself did not bring it: $(paste -sd ';' "$RESULTS/set-aside.labels")"
 fi
 if [ "$FAIL" -eq 0 ]; then
   if [ "$CONTROL" = "1" ]; then say "PASS (control: the build under test restarted on its own data)"; else say "PASS (upgrade from $FROM_REF)"; fi
