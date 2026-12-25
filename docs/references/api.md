@@ -51,7 +51,7 @@ The node limits how much it takes on at once. Change the values in `config.json`
 
 ## Subscribe and catch-up answers
 
-Check the status and `code` of these answers, not the wording of `error`. The codes are new in 10.2.7; an older node sends the same status with `error` alone.
+Check the status and `code` of these answers, not the wording of `error`. The codes are new in 10.2.7; an older node sends the `403` and `404` answers with `error` alone.
 
 | Request | Answer | Meaning |
 | --- | --- | --- |
@@ -60,7 +60,7 @@ Check the status and `code` of these answers, not the wording of `error`. The co
 | `GET /api/sync/catchup-status?contextGraphId=<id>` | `404 CATCHUP_GRAPH_JOB_EVICTED` | There was one, and the node no longer keeps it. Subscribe with `forceCatchup: true` for a new one. |
 | `GET /api/sync/catchup-status?jobId=<id>` | `404 CATCHUP_JOB_NOT_FOUND` | No job with this id that the caller may see. |
 
-With both `jobId` and `contextGraphId`, `jobId` decides. An empty `jobId` gets a `400`.
+With both `jobId` and `contextGraphId`, `jobId` decides. An empty `jobId` gets a `400`; before 10.2.7 it got a `404` when `contextGraphId` was there too.
 
 ## Marketplace status
 
