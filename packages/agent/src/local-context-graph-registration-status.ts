@@ -168,11 +168,21 @@ export class LocalContextGraphRegistrationStatusStore {
     this.#markProjectionDirty = options.markProjectionDirty;
   }
 
+  /**
+   * The status row can be replaced by the metadata of another node of the same owner, which doesn't
+   * know of a registration that was sent from here. The record is only on this node and goes with
+   * every change that this node makes. So while there is one, also a damaged one, the graph is
+   * pending, unless it is registered.
+   */
   async read(contextGraphId: string): Promise<LocalContextGraphRegistrationStatus | null> {
     const graph = contextGraphMetaGraphUri(contextGraphId);
     const subject = `did:dkg:context-graph:${contextGraphId}`;
     const result = await this.#store.query(
-      `SELECT ?status WHERE { GRAPH <${graph}> { <${subject}> <${DKG_ONTOLOGY.DKG_REGISTRATION_STATUS}> ?status } }`,
+      `SELECT ?status ?sent WHERE {
+        { GRAPH <${graph}> { <${subject}> <${DKG_ONTOLOGY.DKG_REGISTRATION_STATUS}> ?status } }
+        UNION
+        { GRAPH <${SENT_REGISTRATIONS_GRAPH}> { <${subject}> <${SENT_REGISTRATION}> ?sent } }
+      }`,
       { source: 'agent.contextGraph.registrationStatus' },
     );
     if (result.type !== 'bindings') return null;
@@ -180,11 +190,11 @@ export class LocalContextGraphRegistrationStatusStore {
       .map((binding) => binding['status'])
       .filter((status): status is string => status !== undefined)
       .map(stripRegistrationStatusLiteral));
-    if (statuses.size !== 1) return statuses.size > 1 ? 'pending' : null;
-    const status = [...statuses][0];
-    return status === 'registered' || status === 'unregistered' || status === 'pending'
-      ? status
-      : null;
+    if (statuses.size > 1) return 'pending';
+    const [status] = statuses;
+    if (status === 'registered') return status;
+    if (result.bindings.some((binding) => binding['sent'] !== undefined)) return 'pending';
+    return status === 'unregistered' || status === 'pending' ? status : null;
   }
 
   /** The record of the pending registration, or undefined when there is none, as after an earlier version. */

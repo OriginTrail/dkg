@@ -7,9 +7,12 @@
  * The chain is scripted: one wallet, what is mined and what is final, and what each endpoint knows
  * of it. The proof that a transaction can't be mined any more is the EVM adapter's own code.
  */
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EVMChainAdapter, MockChainAdapter, type BeforeRegistrationBroadcast, type CreateOnChainContextGraphParams, type SentContextGraphRegistration, type SentContextGraphRegistrationCall } from '@origintrail-official/dkg-chain';
-import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
+import { BlazegraphStore, OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import { DKG_ONTOLOGY } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { DKGAgent } from '../src/index.js';
@@ -157,7 +160,7 @@ async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord
   Object.assign(state, { end: 'mined', keepsRecord: true });
   return {
     ...script, register, status, agent: () => agent,
-    restart: async () => { agent = await node(chain, store); },
+    restart: async (reopened: TripleStore = store) => { agent = await node(chain, reopened); },
     /** Registering again leaves the graph pending and sends nothing. The same call can succeed later, or needs a step before. */
     staysPending: async (reason: RegExp = /may still be|check of it/, named: object = {}) => {
       const before = state.sent.length;
@@ -417,6 +420,58 @@ describe('a registration that is left pending', () => {
     });
   });
 
+  describe('when the metadata of another node of the same owner arrives', () => {
+    const OTHER = '12D3KooWOtherNodeOfTheOwner';
+    /** Refresh the graph from the owner's other node, which holds the metadata of the graph with this status. */
+    const refresh = async (agent: any, status: string) => {
+      const graph = `did:dkg:context-graph:${ID}/_meta`;
+      const held = await agent.store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${graph}> { ?s ?p ?o } }`);
+      const quads = held.bindings.map(({ s, p, o }: Record<string, string>) => ({
+        subject: s, predicate: p, object: p === DKG_ONTOLOGY.DKG_REGISTRATION_STATUS ? `"${status}"` : o, graph,
+      }));
+      agent.node.libp2p.getConnections = () => [{ remotePeer: { toString: () => OTHER } }];
+      agent.fetchSyncPages = async () => ({ quads, completed: true, resumedFromOffset: 0, checkpointKey: 'other' });
+      expect(await agent.refreshMetaFromCurator(ID, { trustedCuratorPeerId: OTHER, force: true })).toBe(true);
+      const row = await agent.store.query(`SELECT ?o WHERE { GRAPH <${graph}> { <did:dkg:context-graph:${ID}> <${DKG_ONTOLOGY.DKG_REGISTRATION_STATUS}> ?o } }`);
+      expect(row.bindings).toEqual([{ o: `"${status}"` }]);
+    };
+
+    it.each([['at once', false], ['after a restart', true]])('stays pending and is sent again with its own nonce %s', async (_when, restarts) => {
+      const dir = mkdtempSync(join(tmpdir(), 'left-pending-'));
+      try {
+        const file = join(dir, 'store.nq');
+        const { agent, register, restart, state, status } = await leftOpen('no answer', { store: new OxigraphStore(file) });
+        const sentRecord = () => new LocalContextGraphRegistrationStatusStore({ store: agent().store, markProjectionDirty: () => undefined }).readSent(ID);
+        const signed = (await sentRecord())!;
+        await refresh(agent(), 'unregistered');
+        if (restarts) {
+          await agent().store.close();
+          await restart(new OxigraphStore(file));
+        }
+        const left = await status();
+
+        state.again = 'mined';
+        await register();
+        // One registration, from one transaction.
+        expect([state.sent.length, state.graphs]).toEqual([1, 1]);
+        expect(state.sentAgain).toEqual([expect.objectContaining({ nonce: 5, signedTx: signed.signedTx })]);
+        expect([left, await status(), await sentRecord()]).toEqual(['pending', 'registered', undefined]);
+        await agent().store.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('is registered when that node says so, and nothing is sent again', async () => {
+      const { agent, register, state, status } = await leftOpen('no answer');
+      state.again = 'mined';
+      await refresh(agent(), 'registered');
+      expect(await status()).toBe('registered');
+      await expect(register()).rejects.toThrow('is already registered on-chain');
+      expect([state.sent.length, state.sentAgain.length]).toEqual([1, 0]);
+    });
+  });
+
   it('gives the reason of the endpoint without the transaction', async () => {
     const { staysPending, state } = await leftOpen('no answer');
     const signedTx = `0x02${'ab'.repeat(400)}`;
@@ -618,6 +673,48 @@ describe('the record of a sent registration', () => {
     expect(await statuses.readSent(ID)).toBeUndefined();
     await statuses.keepSent(ID, record);
     expect(await statuses.readSent(ID)).toEqual(record);
+  });
+
+  it.each([['with updates', true], ['without updates', false]])('keeps the graph pending until this node changes the status itself, in a store %s', async (_case, updates) => {
+    const { store, statuses } = open();
+    if (!updates) Reflect.set(store, 'update', undefined);
+    const status = (value: string) => ({ subject: `did:dkg:context-graph:${ID}`, predicate: DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, object: `"${value}"`, graph: `did:dkg:context-graph:${ID}/_meta` });
+    /** The status row is replaced past this class. */
+    const replaced = async (...values: string[]) => {
+      await store.deleteByPattern({ subject: status('').subject, predicate: DKG_ONTOLOGY.DKG_REGISTRATION_STATUS });
+      await store.insert(values.map(status));
+      return statuses.read(ID);
+    };
+    expect(await statuses.read(ID)).toBeNull();
+    expect(await replaced('something else')).toBeNull();
+    await statuses.set(ID, 'pending');
+    await statuses.keepSent(ID, record);
+    for (const other of [['unregistered'], [], ['something else'], ['unregistered', 'registered']]) expect(await replaced(...other)).toBe('pending');
+    expect(await replaced('registered')).toBe('registered');
+
+    await statuses.set(ID, 'unregistered');
+    expect([await statuses.read(ID), await statuses.readSent(ID)]).toEqual(['unregistered', undefined]);
+    // A damaged record says as much, and names no transaction.
+    await store.insert([quad('"no record"')]);
+    expect([await statuses.read(ID), await statuses.readSent(ID)]).toEqual(['pending', undefined]);
+    // The record of another graph says nothing.
+    await statuses.set(ID, 'unregistered');
+    await store.insert([{ ...encoded(record), subject: 'did:dkg:context-graph:another' }]);
+    expect(await statuses.read(ID)).toBe('unregistered');
+  });
+
+  it('is read together with the status in one question, from a Blazegraph store too', async () => {
+    const row = (name: string, value: string) => ({ [name]: { type: 'literal', value } });
+    const answers = [[row('status', 'unregistered')], [row('status', 'unregistered'), row('sent', 'e30')], [row('sent', 'e30')], [row('status', 'registered'), row('sent', 'e30')], []];
+    const asked = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(
+      JSON.stringify({ head: { vars: ['status', 'sent'] }, results: { bindings: answers[asked.mock.calls.length - 1] } }),
+      { headers: { 'Content-Type': 'application/sparql-results+json' } },
+    ));
+    const statuses = new LocalContextGraphRegistrationStatusStore({ store: new BlazegraphStore('http://store.invalid/sparql'), markProjectionDirty: () => undefined });
+    const read: unknown[] = [];
+    for (const _answer of answers) read.push(await statuses.read(ID));
+    expect(read).toEqual(['unregistered', 'pending', 'pending', 'registered', null]);
+    expect(asked).toHaveBeenCalledTimes(answers.length);
   });
 
   it('is the one with the higher nonce when a stop between two writes left two', async () => {
