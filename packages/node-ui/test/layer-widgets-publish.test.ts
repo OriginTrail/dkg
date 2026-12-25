@@ -454,6 +454,23 @@ describe('PromoteWidget — promote flow (#1382)', () => {
     await unmount();
   });
 
+  it('shares the rest after a share that the node is still completing, and shows it as a note', async () => {
+    const { HttpError } = await import('../src/ui/http.js');
+    apiMocks.listAssertions.mockResolvedValue([{ name: 'a1' }, { name: 'a2' }]);
+    apiMocks.promoteAssertion.mockRejectedValueOnce(new HttpError(503, 'store is busy', { recoveryState: 'pending' }));
+    const onComplete = vi.fn();
+    const { container, unmount } = await render(
+      React.createElement(PromoteWidget, { count: 2, contextGraphId: 'cg', onComplete }),
+    );
+    await clickPromote(container);
+    for (let i = 0; i < 30 && !onComplete.mock.calls.length; i++) await flush();
+    const shown = container.querySelector('[data-testid="layer-action-result"]');
+    expect(shown?.textContent).toMatch(/Shared 1 complete Knowledge Asset to Shared Memory\. Still being shared: a1\./);
+    expect(shown?.getAttribute('data-tone')).toBe('pending');
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    await unmount();
+  });
+
   // #1464 — THE MASK: a THROWN promote must render under a DISTINCT `layer-action-error` testid,
   // never the success `layer-action-result`. Before this split both shared one testid, so the
   // devnet e2e (which reads `layer-action-result` testid-agnostically and only rejects the literal
