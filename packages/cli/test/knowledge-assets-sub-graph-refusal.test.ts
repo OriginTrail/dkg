@@ -1,7 +1,9 @@
 /**
  * #3293: a write into a sub-graph that is not registered on the node, and that
  * the graph's peers do not hold either, is refused with HTTP 400 and the code
- * SUB_GRAPH_NOT_FOUND on every write route, never with a 500. Driven over real
+ * SUB_GRAPH_NOT_FOUND on every write route, never with a 500. While the graph's
+ * owner has not answered yet, the refusal is a retryable 503 instead, which does
+ * not say to create a sub-graph that may well exist. Driven over real
  * HTTP against `handleKnowledgeAssetsRoutes` with a minimal fake agent (the
  * pattern of knowledge-assets-1116-share-errors.test.ts); the agent and
  * publisher sides are pinned in their packages
@@ -11,7 +13,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
-import { SubGraphNotFoundError, SUB_GRAPH_NOT_FOUND_CODE } from '@origintrail-official/dkg-publisher';
+import { SubGraphLookupUnavailableError, SubGraphNotFoundError, SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE, SUB_GRAPH_NOT_FOUND_CODE } from '@origintrail-official/dkg-publisher';
 import { handleKnowledgeAssetsRoutes } from '../src/daemon/routes/knowledge-assets.js';
 import { daemonState } from '../src/daemon/state.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
@@ -106,7 +108,7 @@ describe('write into a sub-graph nobody holds (#3293)', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    return { status: res.status, body: await res.json() as Record<string, unknown> };
+    return { status: res.status, retryAfter: res.headers.get('retry-after'), body: await res.json() as Record<string, unknown> };
   }
 
   async function importFile(subGraphName: string) {
@@ -123,7 +125,7 @@ describe('write into a sub-graph nobody holds (#3293)', () => {
       headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
       body,
     });
-    return { status: res.status, body: await res.json() as Record<string, unknown> };
+    return { status: res.status, retryAfter: res.headers.get('retry-after'), body: await res.json() as Record<string, unknown> };
   }
 
   const expectRefusal = (res: { status: number; body: Record<string, unknown> }) => {
@@ -132,6 +134,56 @@ describe('write into a sub-graph nobody holds (#3293)', () => {
     expect(String(res.body.error)).toContain(`Sub-graph "${SUB_GRAPH}" has not been registered in context graph "${CG_ID}"`);
     expect(String(res.body.error)).toContain(DETAIL);
   };
+
+  describe('while the owner of the graph has not answered yet', () => {
+    const UNREACHED = 'none of the 1 peer(s) of the context graph asked holds it; the node of the graph\'s owner could not be reached';
+    const waiting = async (): Promise<never> => { throw new SubGraphLookupUnavailableError(CG_ID, SUB_GRAPH, UNREACHED); };
+    const scope = { contextGraphId: CG_ID, subGraphName: SUB_GRAPH };
+    const quads = [{ subject: 'urn:test:3293', predicate: 'http://schema.org/name', object: '"report"', graph: '' }];
+
+    it.each([
+      ['create', '', { ...scope, name: ASSERTION_NAME, quads }],
+      ['wm/write', `/${ASSERTION_NAME}/wm/write`, { ...scope, quads }],
+      ['wm/pull-from', `/${ASSERTION_NAME}/wm/pull-from`, { ...scope, layer: 'swm' }],
+      ['swm/share', `/${ASSERTION_NAME}/swm/share`, scope],
+      ['vm/publish', `/${ASSERTION_NAME}/vm/publish`, scope],
+      ['wm/import-file', undefined, {}],
+    ])('%s answers a retryable 503 that does not say to create the sub-graph', async (_route, path, body) => {
+      daemonState.promoteWorkerAvailable = true;
+      await startWith({
+        promoteQueue: { enqueueAndClaim: vi.fn() },
+        assertion: { history: async () => null, create: waiting, pullFrom: waiting, prepareDurableShare: waiting },
+        publishFromFinalizedAssertion: waiting,
+        resolveSubGraphRegistration: async () => ({ registered: false, retryable: true, detail: UNREACHED }),
+      });
+
+      const res = path === undefined ? await importFile(SUB_GRAPH) : await post(path, body);
+      expect(res.body).toMatchObject({ code: SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE, retryable: true });
+      expect(res.status).toBe(503);
+      expect(res.retryAfter).toBe('30');
+      expect(String(res.body.error)).toContain(UNREACHED);
+      expect(String(res.body.error)).not.toMatch(/create/i);
+    });
+
+    it('a create that also shares answers it too when only the share meets it', async () => {
+      daemonState.promoteWorkerAvailable = true;
+      await startWith({
+        promoteQueue: { enqueueAndClaim: vi.fn() },
+        assertion: {
+          history: async () => null,
+          create: async () => ({ assertionUri: 'urn:draft' }),
+          write: async () => undefined,
+          finalize: async () => ({ merkleRoot: `0x${'11'.repeat(32)}` }),
+          prepareDurableShare: waiting,
+        },
+      });
+
+      const res = await post('', { ...scope, name: ASSERTION_NAME, quads, alsoShareSwm: true });
+      expect(res.body).toMatchObject({ code: SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE, retryable: true, created: true });
+      expect(res.status).toBe(503);
+      expect(res.retryAfter).toBe('30');
+    });
+  });
 
   it('POST /api/knowledge-assets answers 400 SUB_GRAPH_NOT_FOUND, not 500', async () => {
     await startWith({
