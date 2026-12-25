@@ -10,7 +10,7 @@
  * connect, the reconciler and a publish can't be taken for a share's arrival.
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   DEVNET_DIR, REPO_ROOT, getJson, postJson, queryNode, sleep, waitFor, type DevnetNode,
@@ -52,6 +52,30 @@ export async function identify(node: DevnetNode): Promise<Author> {
   const answer = await getJson(node, '/api/agent/identity');
   if (answer.status !== 200 || !answer.json?.agentAddress || !answer.json?.peerId) throw new Error(`node${node.num} does not say who it is: ${says(answer)}`);
   return { ...node, address: answer.json.agentAddress, peerId: answer.json.peerId };
+}
+
+/** What a peer supports that signs confirmations: by this a node knows that the peer is a Core. */
+const CORE_PROTOCOL = /^\/dkg\/[\d.]+\/storage-ack$/;
+
+/**
+ * Connects `node` to every one of these Cores. A node dials its Cores only when it starts, and a Core that starts
+ * again dials only the Cores before it. So after a restart of a Core nobody connects the Edges to it again, and a
+ * share of theirs doesn't go to it. A connection counts once the node knows that the peer is a Core.
+ */
+export async function connectToCores(node: DevnetNode, cores: readonly DevnetNode[]): Promise<void> {
+  for (const core of cores) {
+    const multiaddr = readFileSync(join(DEVNET_DIR, `node${core.num}`, 'multiaddr'), 'utf8').trim();
+    const peerId = multiaddr.slice(multiaddr.lastIndexOf('/') + 1);
+    let seen = '';
+    await waitFor(`node${node.num} is connected to the Core node${core.num}`, 60_000, 1_000, async () => {
+      const { status, json } = await getJson(node, `/api/peer-info?peerId=${encodeURIComponent(peerId)}`);
+      seen = `HTTP ${status}, connected: ${json?.connected}, protocols: ${JSON.stringify(json?.protocols)}`;
+      if (status !== 200) return null;
+      if (json.connected === true) return (json.protocols as string[]).some((protocol) => CORE_PROTOCOL.test(protocol)) ? true : null;
+      seen = `${seen}; connect: ${says(await postJson(node, '/api/connect', { multiaddr }))}`;
+      return null;
+    }).catch((err: Error) => { throw notRun(`${err.message}; last seen: ${seen}`); });
+  }
 }
 
 /** A public graph on the chain, with one sub-graph, into which anybody may publish. */
@@ -139,6 +163,21 @@ export async function untilHosted(cores: readonly DevnetNode[], graph: string): 
   }).catch((err: Error) => { throw notRun(`${err.message}; not yet: node ${missing.join(', ')}`); });
 }
 
+/**
+ * Waits until each Core has asked the graph's owner for its catalog since the mark, and none did in the last 10 s.
+ * A Core asks when it starts to host the graph, and again when the owner names a newer catalog.
+ */
+export async function untilCatalogAsked(owner: DevnetNode, cores: readonly DevnetNode[], marks: Map<number, number>): Promise<void> {
+  const tails = await Promise.all(cores.map(async (core) => (await identify(core)).peerId.slice(-8)));
+  let last = '';
+  await waitFor('every Core has asked for the catalog, and none asks any more', 120_000, 1_000, async () => {
+    const asked = linesSince(owner.num, marks)
+      .filter((line) => line.includes('RFC-64 catalog head(s) to ') && tails.some((tail) => line.includes(tail)));
+    last = asked.at(-1) ?? 'nobody asked';
+    return tails.every((tail) => asked.some((line) => line.includes(tail))) && Date.now() - timeOf(last) > 10_000 ? true : null;
+  }).catch((err: Error) => { throw notRun(`${err.message}; last seen: ${last}`); });
+}
+
 // ───────────────────────────── logs ─────────────────────────────
 
 const logOf = (num: number): string => join(DEVNET_DIR, `node${num}`, 'daemon.log');
@@ -162,14 +201,18 @@ export function linesSince(num: number, marks: Map<number, number>): string[] {
   }
 }
 
-/** When `core` applied the share that `author` sent to it, in ms of the epoch; to the second, as the log has it. */
+/** The time of a log line in ms of the epoch; to the second, as the log has it. */
+function timeOf(line: string): number {
+  const at = Date.parse(line.slice(0, 19).replace(' ', 'T'));
+  if (Number.isNaN(at)) throw new Error(`a log line without a time: ${line}`);
+  return at;
+}
+
+/** When `core` applied the share that `author` sent to it, in ms of the epoch. */
 export function appliedAt(core: number, author: Author, sent: Share): number | null {
   const line = linesSince(core, sent.marks).find((text) => text.includes(' event=swm_update_applied ')
     && text.includes(` peer=${author.peerId} `) && text.includes(` shareOperationId=${sent.op} `));
-  if (line === undefined) return null;
-  const at = Date.parse(line.slice(0, 19).replace(' ', 'T'));
-  if (Number.isNaN(at)) throw new Error(`node${core} log line without a time: ${line}`);
-  return at;
+  return line === undefined ? null : timeOf(line);
 }
 
 /** How long after the share each of these Cores applied it, looked at until all did or the limit is over. */
@@ -189,7 +232,7 @@ export const refusals = (core: number, author: Author, sent: Share): number => l
   .filter((text) => text.includes(`dropping share from ${author.peerId} (permanent rejection)`) && text.includes(`"${sent.asset.contextGraphId}"`)).length;
 
 /** Who the share went to and what they answered: the author's own line, written once every send has ended. */
-export interface FanOut { line: string; enumerated: number; delivered: number; rejected: number; unanswered: number; cores: number; followers: number }
+export interface FanOut { line: string; enumerated: number; attempted: number; delivered: number; rejected: number; unanswered: number; cores: number; followers: number }
 
 /** Only one share into a graph is on its way at a time in these scenes, so the first line after it is its own. */
 export async function fanOutOf(author: Author, sent: Share, limitMs = 25_000): Promise<FanOut> {
@@ -199,7 +242,7 @@ export async function fanOutOf(author: Author, sent: Share, limitMs = 25_000): P
   const counts = new Map([...line.slice(line.indexOf(' source=')).matchAll(/ (\w+)=(\d+)/g)].map(([, key, count]) => [key, Number(count)]));
   const count = (key: string): number => counts.get(key) ?? 0;
   return {
-    line, enumerated: count('enumerated'), delivered: count('delivered'), rejected: count('rejected'),
+    line, enumerated: count('enumerated'), attempted: count('attempted'), delivered: count('delivered'), rejected: count('rejected'),
     unanswered: count('queued') + count('inFlight') + count('failed'), cores: count('cores'), followers: count('followers'),
   };
 }

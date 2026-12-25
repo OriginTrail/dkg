@@ -529,6 +529,11 @@ describe('Shares — a Core that is stopped for a moment', () => {
   const cores = (): DevnetNode[] => CORE_NODES.map((n) => nodes[n]!);
   let kept: { owner: busy.Author; sent: busy.Share } | undefined;
 
+  // The gap test above restarted one of the Cores 2 to 4, which the Edges are not connected to since.
+  beforeAll(async () => {
+    for (const edge of [5, 6]) await busy.connectToCores(nodes[edge]!, cores());
+  }, 480_000);
+
   it('a share that no Core confirmed is kept', async () => {
     const owner = await busy.identify(nodes[5]!);
     const graph = await busy.createPublicGraph(owner, 'kept');
@@ -576,19 +581,15 @@ describe('Shares — a Core that is stopped for a moment', () => {
   it('a Core that takes a share on a retry gets the next ones directly, also after it refused one', async () => {
     const owner = await busy.identify(nodes[5]!);
     const author = await busy.identify(nodes[6]!);
-    const beforePublish = busy.markLogs();
     const graph = await busy.createPublicGraph(owner, 'retried');
     const root = await busy.draft(owner, { contextGraphId: graph }, 'retried-root');
     await busy.share(owner, root);
+    const beforePublish = busy.markLogs();
     await busy.publish(owner, root);
     await busy.untilHosted(cores(), graph);
     // A Core that starts to host a graph asks its connected peers once for the graph's catalog, and follows the
     // graph from then on at each peer that has it. Node 6 joins after that, so no Core follows the graph there.
-    const coreTails = await Promise.all(cores().map(async (core) => (await busy.identify(core)).peerId.slice(-8)));
-    await waitFor('every Core has asked for the catalog', 90_000, 500, async () => {
-      const log = busy.linesSince(5, beforePublish);
-      return coreTails.every((tail) => log.some((line) => line.includes('RFC-64 catalog head(s) to ') && line.includes(tail))) ? true : null;
-    }).catch((err: Error) => { throw busy.notRun(err.message); });
+    await busy.untilCatalogAsked(owner, cores(), beforePublish);
     const subscribed = await subscribeToGraph(author, graph);
     expect(subscribed.status, `node6 subscribes: ${JSON.stringify(subscribed.json)}`).toBe(200);
     await expectPublishedValues([author], { contextGraphId: graph, subject: root.subject, predicate: busy.VALUE }, [root.value]);
@@ -622,7 +623,7 @@ describe('Shares — a Core that is stopped for a moment', () => {
     // (publishWorkspaceGossip in packages/agent/src/dkg-agent-publish.ts). Without it node 3 is left out below.
     const conflicting = await busy.share(author, await busy.redraft(author, asset, 'another value'));
     const refused = await busy.fanOutOf(author, conflicting);
-    if (refused.cores !== 4 || refused.rejected < 4) throw busy.notRun(`all four Cores should have refused another value of the same version: ${refused.line}`);
+    if (refused.cores !== 4 || refused.rejected !== refused.attempted) throw busy.notRun(`all four Cores should have refused another value of the same version: ${refused.line}`);
 
     // The next two. The three Cores that never stood still are the measure, for the same share at the same moment.
     for (const label of ['next', 'second-next']) {
