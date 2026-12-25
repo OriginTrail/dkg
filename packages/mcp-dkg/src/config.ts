@@ -389,7 +389,7 @@ function loadConfiguredCredential(cwd: string, overrideApi: string | null): Reso
     defaultProject: project,
     agentUri: asString(agent.uri) ?? envAgent ?? null,
     capture: {
-      autoShare: asBool(fromFile.autoShare ?? capture.autoShare, true),
+      autoShare: asBool(fromFile.autoShare, true) && asBool(capture.autoShare, true),
       defaultPrivacy: asPrivacy(capture.privacy ?? capture.defaultPrivacy),
       subGraph: asString(capture.subGraph) ?? 'chat',
       assertion: asString(capture.assertion) ?? 'chat-log',
