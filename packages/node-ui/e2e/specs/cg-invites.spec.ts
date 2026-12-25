@@ -96,6 +96,7 @@ test.describe('Context Graph invites — a member joins and leaves', () => {
     await expect(request).toHaveCount(0, { timeout: 30_000 });
     await expect(dialog).toContainText('No pending join requests.');
     await expect(onProjectPage, 'it leaves the project page without a reload').toHaveCount(0, { timeout: 15_000 });
+    await expect(page.locator('[data-section="join-requests"]')).toContainText('No pending join requests.');
     await expect.poll(() => isAllowed(graph.id, agent.address), { message: 'node 1 lists the new member', timeout: 15_000 }).toBe(true);
     expect(await pendingRequestNames(graph.id)).not.toContain(agent.name);
     await expect.poll(() => answerToJoiningNode(graph.id), { message: 'what node 2 was told', timeout: 60_000 }).toBe('join_approved');
