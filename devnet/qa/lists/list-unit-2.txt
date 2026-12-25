@@ -1,0 +1,2 @@
+run manifest 900 pnpm test:devnet:manifest
+run types-publish 600 pnpm exec tsc --noEmit --skipLibCheck --target es2022 --module esnext --moduleResolution bundler --allowImportingTsExtensions --strict --types node devnet/publish-under-trouble/automated.test.ts
