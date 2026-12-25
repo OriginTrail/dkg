@@ -46,17 +46,24 @@ describe('a queued publish while another publish of the asset is open', () => {
     expect(await queue.processNext('wallet')).toMatchObject({ jobId, status: 'finalized' });
   });
 
-  it('stays failed after its last try, about seven minutes later, and runs again once it is submitted again', async () => {
+  it('is not counted for half an hour, stays failed after ten more tries, and runs again once it is submitted again', async () => {
     const { queue, jobId, other } = await besideOpenPublish();
     const start = now;
-    let tries = 0;
+    const pauses: number[] = [];
+    const counts: number[] = [];
     for (let job = await queue.processNext('wallet'); job; job = await queue.processNext('wallet')) {
-      tries += 1;
       expect(job).toMatchObject({ jobId, ...waiting });
-      now = job.timestamps.nextRetryAt ?? now;
+      counts.push(job.retries.retryCount);
+      const next = job.timestamps.nextRetryAt;
+      if (next === undefined) break;
+      pauses.push((next - now) / 1_000);
+      now = next;
     }
-    expect(tries).toBe(11);
-    expect((now - start) / 60_000).toBeCloseTo(7, 0);
+    expect(pauses.slice(0, 8)).toEqual([5, 5, 10, 20, 40, 60, 60, 60]);
+    expect(counts.filter(count => count === 0).length).toBe(counts.length - 10);
+    expect(counts.at(-1)).toBe(10);
+    expect((now - start) / 60_000).toBeGreaterThan(35);
+    expect((now - start) / 60_000).toBeLessThan(40);
     now += 3_600_000;
     expect(await queue.processNext('wallet')).toBeNull();
 
