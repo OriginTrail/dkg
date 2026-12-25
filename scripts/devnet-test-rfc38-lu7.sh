@@ -32,6 +32,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
 # shellcheck source=devnet-privacy-helpers.sh
 source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
+# shellcheck source=devnet-curated-join-helpers.sh
+source "$SCRIPT_DIR/devnet-curated-join-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 API_PORT_BASE=9201
 CURATOR_NODE=5
@@ -80,6 +82,8 @@ log "Curator:  agent=$CURATOR_AGENT peer=$CURATOR_PEER (node $CURATOR_NODE)"
 log "Member:   agent=$MEMBER_AGENT (node $MEMBER_NODE)"
 log "Outsider: agent=$OUTSIDER_AGENT (node $OUTSIDER_NODE)"
 
+rfc38_connect_member "$MEMBER_NODE" "$CURATOR_NODE"
+
 STAMP=$(date +%s)
 
 # One curated CG: its name, whether it is registered on chain, and who has to
@@ -121,14 +125,13 @@ EOF
   written=$(devnet_create_shared_ka "$CURATOR_NODE" "$payload")
   [ "$(parse_json "$written" '.triplesWritten')" = 10 ] || fail "expected 10 triples written: $written"
 
-  rfc38_catchup_served "$MEMBER_NODE" "$MEMBER_AGENT" "$CG" "$CURATOR_NODE" "$CURATOR_PEER" \
-    || fail "the curator's log has no 'sync auth ... allowed=true' for the member's catch-up of $CG: $RFC38_ANSWER"
+  rfc38_catchup_served "$MEMBER_NODE" "$MEMBER_AGENT" "$CG" "$CURATOR_NODE" "$CURATOR_PEER"
   INSERTED=$(parse_json "$RFC38_ANSWER" '.totalInsertedTriples') || true
   log "✓ curator authorised the member's catch-up"
   rfc38_wait_quads "$MEMBER_NODE" "$CG" "$payload" "the member after its catch-up (inserted: $INSERTED)"
 
   log "Outsider (node $OUTSIDER_NODE) asks the curator for the same CG..."
-  rfc38_outsider_gets_nothing "$refuser" "$OUTSIDER_NODE" "$OUTSIDER_AGENT" "$CG" "$CURATOR_NODE" "$CURATOR_PEER" outsider
+  rfc38_outsider_gets_nothing "$refuser" "$OUTSIDER_NODE" "$OUTSIDER_AGENT" "$CG" "$CURATOR_NODE" "$CURATOR_PEER" outsider "$ON_CHAIN"
 }
 
 log ""

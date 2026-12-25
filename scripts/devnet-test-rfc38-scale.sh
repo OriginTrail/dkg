@@ -33,6 +33,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
 # shellcheck source=devnet-privacy-helpers.sh
 source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
+# shellcheck source=devnet-curated-join-helpers.sh
+source "$SCRIPT_DIR/devnet-curated-join-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 HARDHAT_PORT="${HARDHAT_PORT:-8545}"
 API_PORT_BASE=9201
@@ -82,6 +84,8 @@ CG_ID="${CURATOR_AGENT}/scale-${STAMP}"
 log "Curator: $CURATOR_AGENT"
 log "Member:  $MEMBER_AGENT"
 log "CG:      $CG_ID  (target: $TRIPLE_COUNT triples)"
+
+rfc38_connect_member "$MEMBER_NODE" "$CURATOR_NODE"
 
 # ===========================================================================
 act "1. Pre-create CG on both curator and member"
