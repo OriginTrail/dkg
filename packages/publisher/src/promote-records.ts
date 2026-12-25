@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { jobSubject, literal, classifyJobPayload, knownPromoteJob, parseIntegerLiteral } from './async-promote-queue-utils.js';
-import type { PromoteRecordInspection } from './async-promote-queue-types.js';
+import type { PromoteJob, PromoteRecordInspection } from './async-promote-queue-types.js';
 
 type Value = { kind: 'missing' } | { kind: 'single'; term: string } | { kind: 'conflicting' };
 interface RecordValues { state: Value; payload: Value }
@@ -81,5 +81,28 @@ export function claimRecord(subject: string, record: Terms) {
     .map(term => knownPromoteJob(classifyJobPayload(term))).filter(job => job !== null);
   const held = record.states.has('running') || record.states.has(literal('running'))
     || readable.some(job => job.state === 'running');
-  return { ...decision, holders: held ? readable : [] };
+  const holders = held ? readable : [];
+  return { ...decision, holders, damaged: decision.inspection && holders.length ? { subject, holders } : undefined };
+}
+
+/** A damaged running record: the jobs its payloads describe. */
+export interface DamagedRecord { subject: string; holders: readonly PromoteJob[] }
+
+/** It keeps its lane as long as any lease in it runs, and ends with the last one. */
+export function damagedLeaseExpiry({ holders }: DamagedRecord): number {
+  return Math.max(...holders.map(job => job.lease?.expiresAt ?? 0));
+}
+
+/**
+ * The job to end it as, under the subject's own id so that a healthy record of another id stays
+ * untouched. Of several payloads the one which got furthest counts: it must not be taken for a share
+ * that never started.
+ */
+export function damagedRecordJob({ subject, holders }: DamagedRecord): { job: PromoteJob; renamed: boolean } | undefined {
+  const [job] = [...holders].sort((a, b) =>
+    Number(b.commitMarker?.promoteStarted === true) - Number(a.commitMarker?.promoteStarted === true) || b.updatedAt - a.updatedAt);
+  const prefix = jobSubject('');
+  if (!job || !subject.startsWith(prefix)) return undefined;
+  const jobId = subject.slice(prefix.length);
+  return { job: { ...job, jobId }, renamed: jobId !== job.jobId };
 }

@@ -1,5 +1,5 @@
 import { controlStoreOptions, type TripleStore } from '@origintrail-official/dkg-storage';
-import { promoteRecordTerms, claimRecord } from './promote-records.js';
+import { promoteRecordTerms, claimRecord, type DamagedRecord } from './promote-records.js';
 import type { PromoteJob, PromoteRecordInspection } from './async-promote-queue-types.js';
 import { ACTIVE_PROMOTE_STATES, PROMOTE_PAYLOAD, PROMOTE_STATE, comparePromoteJobs,
   expectBindings, literal } from './async-promote-queue-utils.js';
@@ -27,13 +27,15 @@ export async function readWorkerSnapshot(store: TripleStore, graphUri: string, s
   const jobs: PromoteJob[] = [];
   const holders: PromoteJob[] = [];
   const recoverable: PromoteJob[] = [];
+  const damaged: DamagedRecord[] = [];
   for (const [subject, record] of subjects) {
     const assessed = claimRecord(subject, record);
     holders.push(...assessed.holders);
     if (assessed.inspection) inspection.push(assessed.inspection);
+    if (assessed.damaged) damaged.push(assessed.damaged);
     if (!assessed.job) continue;
     jobs.push(assessed.job);
     if (assessed.job.state === 'running') recoverable.push(assessed.job);
   }
-  return { inspection, jobs: jobs.sort(comparePromoteJobs), holders, recoverable: recoverable.sort(comparePromoteJobs) };
+  return { inspection, damaged, jobs: jobs.sort(comparePromoteJobs), holders, recoverable: recoverable.sort(comparePromoteJobs) };
 }
