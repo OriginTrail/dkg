@@ -17,14 +17,14 @@ import { finishConfirmedPublish } from './finish-confirmed-publish.js';
 type FinalizedVmPublishResult = PublishResult & { assertionUri: string; seal: AssertionSeal; sharedMemoryClearError?: string };
 
 export class FinalizedVmPublishMethods extends DKGAgentBase {
-  /** Mark an asset of the default agent as published when the chain confirmed it and only that step is missing. */
-  async finishConfirmedPublish(this: DKGAgent, contextGraphId: string, name: string): Promise<boolean> {
+  /** Mark an asset, by default one of the default agent, as published when the chain confirmed it and only that step is missing. */
+  async finishConfirmedPublish(this: DKGAgent, contextGraphId: string, name: string, owner?: { agentAddress: string; subGraphName?: string }): Promise<boolean> {
     return finishConfirmedPublish(
       {
         store: this.store, writeLocks: this.writeLocks, stampPublishedLifecycle: this.publishedNamedKaVmLifecycleWriter,
         forgetTransactions: (kaUal, merkleRoot) => forgetUnconfirmedPublishes(this, kaUal, merkleRoot),
       },
-      { contextGraphId, name, agentAddress: this.defaultAgentAddress ?? this.peerId },
+      { contextGraphId, name, agentAddress: owner?.agentAddress ?? this.defaultAgentAddress ?? this.peerId, subGraphName: owner?.subGraphName },
     );
   }
 
