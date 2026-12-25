@@ -1,6 +1,8 @@
 import { handleKnowledgeAssetsRoutes } from '../src/daemon/routes/knowledge-assets.js';
 import type { ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
+import { generateKeyPair } from '@libp2p/crypto/keys';
+import { peerIdFromPrivateKey } from '@libp2p/peer-id';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AllowedHttpAuthentication } from '../src/auth.js';
 import type { DkgConfig } from '../src/config.js';
@@ -84,15 +86,28 @@ describe('node-wide status routes require node-admin scope', () => {
   it('requests and discloses peer graph holds only to operators', async () => {
     const syncGraphHolds = { total: 1, entries: [{ contextGraphId: 'private-graph' }] };
     const getPeerDiagnostics = vi.fn(async () => ({ connections: [], syncGraphHolds }));
-    const route = '/api/peer-info?peerId=peer';
+    const peerId = peerIdFromPrivateKey(await generateKeyPair('Ed25519')).toString();
+    const route = `/api/peer-info?peerId=${peerId}`;
     const agent = { getPeerDiagnostics };
     const limited = await callRoute(handleAgentChatRoutes, 'GET', route, AGENT, { agent });
     expect(limited.status).toBe(200);
     expect(limited.body).not.toHaveProperty('syncGraphHolds');
-    expect(getPeerDiagnostics).toHaveBeenLastCalledWith('peer', { includeSyncGraphHolds: false });
+    expect(getPeerDiagnostics).toHaveBeenLastCalledWith(peerId, { includeSyncGraphHolds: false });
     const full = await callRoute(handleAgentChatRoutes, 'GET', route, OPERATOR, { agent });
     expect(full.body.syncGraphHolds).toEqual(syncGraphHolds);
-    expect(getPeerDiagnostics).toHaveBeenLastCalledWith('peer', { includeSyncGraphHolds: true });
+    expect(getPeerDiagnostics).toHaveBeenLastCalledWith(peerId, { includeSyncGraphHolds: true });
+
+    // Pasted with a line break: still the same peer, in the question and in the answer.
+    const padded = await callRoute(handleAgentChatRoutes, 'GET', `${route}%0A`, OPERATOR, { agent });
+    expect(padded).toEqual({ status: 200, body: expect.objectContaining({ peerId }) });
+    expect(getPeerDiagnostics).toHaveBeenLastCalledWith(peerId, { includeSyncGraphHolds: true });
+  });
+
+  it.each(['info', 'some-agent-name', '12D3KooW...abcd'])('GET /api/peer-info: %s is no peer id → 400, and nothing is looked up', async (value) => {
+    const getPeerDiagnostics = vi.fn();
+    const res = await callRoute(handleAgentChatRoutes, 'GET', `/api/peer-info?peerId=${value}`, OPERATOR, { agent: { getPeerDiagnostics } });
+    expect(res).toEqual({ status: 400, body: { error: 'Invalid "peerId": expected a full libp2p peer ID', code: 'INVALID_PEER_ID' } });
+    expect(getPeerDiagnostics).not.toHaveBeenCalled();
   });
 
   it('POST /api/shutdown: agent token → 403 and the node keeps running', async () => {
