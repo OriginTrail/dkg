@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-import type { DKGAgent } from '@origintrail-official/dkg-agent';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { DKGAgent } from '@origintrail-official/dkg-agent';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
 import {
   TripleStoreAsyncLiftPublisher,
@@ -8,7 +8,10 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { createKnowledgeAssetVmPublishHandler } from '../src/daemon/lifecycle.js';
-import type { ChainAdapter } from '@origintrail-official/dkg-chain';
+import { Interface } from 'ethers';
+import { startLoopbackRpc } from '../../chain/test/loopback-rpc-harness.js';
+import { loadAbi } from '../../chain/src/evm-adapter-abi.js';
+import { EVMChainAdapter, activeRpcRequestContext, type ChainAdapter } from '@origintrail-official/dkg-chain';
 import { createChainProofResolver, type PublisherChainAdapters } from '../src/publisher-chain-proof.js';
 import {
   createKnowledgeAssetVmPublishRecoveryResolver,
@@ -19,7 +22,7 @@ describe('named KA publisher recovery wiring', () => {
   it('preserves the queued graph UAL while generic recovery retains the public token UAL', async () => {
     const txHash = `0x${'ab'.repeat(32)}` as `0x${string}`;
     const blockHash = `0x${'bc'.repeat(32)}` as `0x${string}`;
-    const walletId = '0x1111111111111111111111111111111111111111';
+    const walletId = `0x${'ab'.repeat(20)}`;
     const kaNumber = 7n;
     const kaId = (BigInt(walletId) << 96n) | kaNumber;
     const graphUal = `did:dkg:evm:31337/${walletId}/${kaNumber}`;
@@ -42,7 +45,7 @@ describe('named KA publisher recovery wiring', () => {
       blockTimestamp: 1_700_000_077,
       publisherAddress: walletId,
     }));
-    const resolveCanonicalFinalizationReceipt = vi.fn(async () => ({
+    const resolveCanonicalFinalizationReceipt = vi.fn(async (_hash: string) => ({
       status: 'confirmed' as const,
       receipt: {
         txHash,
@@ -62,8 +65,8 @@ describe('named KA publisher recovery wiring', () => {
     const finalityGate = vi.fn(async () => true);
     // GH#2270 PR-3 r2 — the factories take a wallet→ADAPTER map, so tests supply one directly
     // instead of a publisher whose private `chain` field had to be asserted through.
-    const publishers: PublisherChainAdapters = new Map([[walletId, {
-      chainId: 'evm:31337',
+    const publishers: PublisherChainAdapters = new Map([[walletId.replaceAll('b', 'B'), {
+      chainId: 'evm:31337', getEvmChainId: async () => 31337n,
       resolvePublishByTxHash,
       // r17 — a receipt-only adapter is inconclusive in both directions, so a row whose subject is
       // UAL handling uses the tri-state lookup rather than testing through a shape that now holds.
@@ -80,12 +83,12 @@ describe('named KA publisher recovery wiring', () => {
         jobType: 'knowledge-asset-vm-publish',
         knowledgeAssetVmPublish: {
           contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-          kaUal: graphUal,
+          kaUal: graphUal, sealChainId: '0x7a69',
         },
       },
       broadcast: { txHash, walletId },
     } as LiftJobBroadcast;
-    const lookup = { txHash, walletId, operationKind: 'create' as const };
+    const lookup = { txHash, walletId, sealChainId: '31337', operationKind: 'create' as const };
     // Compatibility row: this adapter does not transport a canonicalReceipt on its generic
     // verdict. Passing that verdict recovery into the named resolver must keep the established
     // canonical-receipt + finality fallback unchanged.
@@ -93,7 +96,21 @@ describe('named KA publisher recovery wiring', () => {
     expect(generic.status).toBe('recovered');
     const verdictRecovery = generic.status === 'recovered' ? generic.recovery : undefined;
     expect(verdictRecovery?.canonicalCreate).toBeUndefined();
-    const resolved = await resolver(job, lookup, verdictRecovery);
+    expect(await resolver(job, { ...lookup, sealChainId: '31338' }, verdictRecovery)).toBeNull();
+    if (job.request?.jobType !== 'knowledge-asset-vm-publish') throw new Error('missing named request');
+    const otherJob = { ...job, request: { ...job.request, knowledgeAssetVmPublish: {
+      ...job.request.knowledgeAssetVmPublish, sealChainId: '31338' as const,
+    } } };
+    expect(await resolver(otherJob, lookup, verdictRecovery)).toBeNull();
+    const lifecycle = '0x3333333333333333333333333333333333333333';
+    const sealed = { ...job, request: { ...job.request, knowledgeAssetVmPublish: {
+      ...job.request.knowledgeAssetVmPublish, sealKav10Address: lifecycle as `0x${string}`,
+    } } };
+    expect(await resolver(sealed, { ...lookup, sealKav10Address: walletId }, verdictRecovery)).toBeNull();
+    expect(resolveCanonicalFinalizationReceipt).not.toHaveBeenCalled();
+    const resolved = await resolver(sealed, lookup, verdictRecovery);
+    expect(resolveCanonicalFinalizationReceipt).toHaveBeenCalledWith(txHash,
+      expect.objectContaining({ sealedLifecycleAddress: lifecycle }));
 
     // r24 (3820376690) — this read now carries the pass deadline as a second argument, so the
     // PAYLOAD is the observable rather than the call's arity.
@@ -113,7 +130,8 @@ describe('named KA publisher recovery wiring', () => {
         endKAId: kaId.toString(),
         publisherAddress: walletId,
       },
-      publishProof: { merkleRoot, authorAddress: walletId, txIndex: 4, operationKind: 'create' },
+      publishProof: { merkleRoot, authorAddress: walletId, txIndex: 4, operationKind: 'create',
+        knowledgeAssetsContract: '0xABCDEFabcdefABCDEFabcdefABCDEFabcdefABCD' },
     });
 
     expect(generic).toMatchObject({
@@ -131,7 +149,7 @@ describe('named KA publisher recovery wiring', () => {
     expect(finalityGate).toHaveBeenCalledOnce();
   });
 
-  it('carries one canonical CREATE proof through verdict and named finalization without re-reading it', async () => {
+  it.each([true, false])('carries CREATE provenance through named finalization without re-reading (emitter=%s)', async emitted => {
     const txHash = `0x${'a1'.repeat(32)}` as `0x${string}`;
     const blockHash = `0x${'b1'.repeat(32)}` as `0x${string}`;
     const walletId = '0x1111111111111111111111111111111111111111';
@@ -142,7 +160,7 @@ describe('named KA publisher recovery wiring', () => {
     const publish = {
       batchId: kaId,
       kaId,
-      knowledgeAssetsContract,
+      ...(emitted ? { knowledgeAssetsContract } : {}),
       merkleRoot: Buffer.from(merkleRoot.slice(2), 'hex'),
       authorAddress,
       startKAId: kaId,
@@ -165,7 +183,7 @@ describe('named KA publisher recovery wiring', () => {
       kaId,
       startKAId: kaId,
       endKAId: kaId,
-      knowledgeAssetsContract,
+      ...(emitted ? { knowledgeAssetsContract } : {}),
     };
     const duplicateReceiptRead = vi.fn(async () => {
       throw new Error('carried evidence must make the second receipt read unreachable');
@@ -180,6 +198,8 @@ describe('named KA publisher recovery wiring', () => {
         publish,
         canonicalReceipt,
       })),
+      getDKGKnowledgeAssetsAddressAtBlock: async () => knowledgeAssetsContract,
+      getDKGKnowledgeAssetsAddress: async () => walletId,
       resolveCanonicalFinalizationReceipt: duplicateReceiptRead,
       isReceiptBlockFinalAndCanonical: duplicateHeaderRead,
     } as unknown as ChainAdapter;
@@ -206,6 +226,7 @@ describe('named KA publisher recovery wiring', () => {
       startKAId: kaId.toString(),
       endKAId: kaId.toString(),
       knowledgeAssetsContract,
+      ...(emitted ? { receiptEmitter: knowledgeAssetsContract } : {}),
       chainId: 'evm:31337',
     });
 
@@ -236,8 +257,20 @@ describe('named KA publisher recovery wiring', () => {
       },
       publishProof: { merkleRoot, authorAddress, txIndex: 4, operationKind: 'create' },
     });
+    expect(named?.publishProof.knowledgeAssetsContract).toBe(emitted ? knowledgeAssetsContract : undefined);
+    expect(named?.finalization.ual).toBe(`did:dkg:evm:31337/${authorAddress}/7`);
+    expect(verdictRecovery?.finalization.ual).toContain(knowledgeAssetsContract);
     expect(duplicateReceiptRead).not.toHaveBeenCalled();
     expect(duplicateHeaderRead).not.toHaveBeenCalled();
+
+    const wrong = { ...canonicalReceipt, knowledgeAssetsContract: authorAddress,
+      ...(emitted ? {} : { txIndex: 99 }) };
+    const other = new Map([[walletId, { ...chain, resolvePublishTransaction: async () =>
+      ({ status: 'confirmed' as const, publish, canonicalReceipt: wrong }) } as ChainAdapter]]);
+    const fallback = await createChainProofResolver(other)(lookup);
+    if (fallback.status !== 'recovered') throw new Error('lost the confirmed publish');
+    expect(fallback.recovery.canonicalCreate).toBeUndefined();
+    expect(fallback.recovery.finalization.ual).toContain(knowledgeAssetsContract);
   });
 
   it('refuses stale or mismatched transported CREATE evidence without hiding it behind a fresh read', async () => {
@@ -303,6 +336,7 @@ describe('named KA publisher recovery wiring', () => {
       },
     } as const;
     const mutations = [
+      { ...base, canonicalCreate: { ...base.canonicalCreate, chainId: 'evm:31338' } },
       { ...base, canonicalCreate: { ...base.canonicalCreate, txHash: otherHash } },
       { ...base, canonicalCreate: { ...base.canonicalCreate, merkleRoot: otherRoot } },
       { ...base, canonicalCreate: { ...base.canonicalCreate, kaId: (kaId + 1n).toString() } },
@@ -310,6 +344,7 @@ describe('named KA publisher recovery wiring', () => {
     ];
 
     const resolver = createKnowledgeAssetVmPublishRecoveryResolver(publishers);
+    await expect(resolver(job, lookup, base as never)).resolves.not.toBeNull();
     for (const mutated of mutations) {
       await expect(resolver(job, lookup, mutated as never)).resolves.toBeNull();
     }
@@ -321,7 +356,8 @@ describe('named KA publisher recovery wiring', () => {
   it('resolves a queued UPDATE through verifyKAUpdate, bound to the intended root [GH#2270 r4]', async () => {
     const txHash = `0x${'ee'.repeat(32)}` as `0x${string}`;
     const blockHash = `0x${'bd'.repeat(32)}` as `0x${string}`;
-    const walletId = '0x1111111111111111111111111111111111111111';
+    const walletId = `0x${'ab'.repeat(20)}`;
+    const recorded = walletId.replace('ab', 'aB');
     const author = '0x3333333333333333333333333333333333333333';
     const kaNumber = 7n;
     const kaId = (BigInt(author) << 96n) | kaNumber;
@@ -338,8 +374,8 @@ describe('named KA publisher recovery wiring', () => {
     // would prove the lane fell through to the create path. This drives the resolver with NO
     // verdict recovery — the LIVE-lane path — so it verifies once itself, behind the finality
     // gate (PR #2300 r2).
-    const publishers: PublisherChainAdapters = new Map([[walletId, {
-      chainId: 'evm:31337',
+    const publishers: PublisherChainAdapters = new Map([[walletId.replaceAll('b', 'B'), {
+      chainId: 'evm:31337', getEvmChainId: async () => 31337n,
       verifyKAUpdate,
       isReceiptBlockFinalAndCanonical: vi.fn(async () => true),
     } as unknown as ChainAdapter]]);
@@ -355,11 +391,11 @@ describe('named KA publisher recovery wiring', () => {
           seal: { authorAddress: author },
         },
       },
-      broadcast: { txHash, walletId },
+      broadcast: { txHash, walletId: recorded },
     } as unknown as LiftJobBroadcast;
     const lookup = {
       txHash,
-      walletId,
+      walletId: recorded, sealChainId: '31337',
       publishIdentityKaId: kaId.toString(),
       operationKind: 'update' as const,
       intendedUpdateRoot: intendedRoot,
@@ -379,6 +415,9 @@ describe('named KA publisher recovery wiring', () => {
       publishProof: { merkleRoot: intendedRoot, authorAddress: author, txIndex: 3, operationKind: 'update' },
     });
     expect(verifyKAUpdate.mock.calls[0].slice(0, 3)).toEqual([txHash, kaId, walletId]);
+
+    expect(lookup.walletId).toBe(recorded);
+    expect(job.broadcast.walletId).toBe(recorded);
 
     // A verified update for the WRONG root is someone else's update: null, and the job stays
     // held. (PR #2300 r1 — each negative sub-case asks about a DISTINCT transaction: the shared
@@ -444,7 +483,8 @@ describe('named KA publisher recovery wiring', () => {
         blockTimestamp: 1_700_000_009,
         publisherAddress: walletId,
       })),
-      getDKGKnowledgeAssetsAddress: vi.fn(async () => '0x2222222222222222222222222222222222222222'),
+      getDKGKnowledgeAssetsAddress: vi.fn(async () => walletId),
+      getDKGKnowledgeAssetsAddressAtBlock: vi.fn(async (height?: number) => height === 9 ? '0x2222222222222222222222222222222222222222' : walletId),
     };
     const publisher = chain as unknown as ChainAdapter;
 
@@ -453,7 +493,8 @@ describe('named KA publisher recovery wiring', () => {
       { txHash, walletId },
     );
 
-    expect(chain.getDKGKnowledgeAssetsAddress).toHaveBeenCalledOnce();
+    expect(chain.getDKGKnowledgeAssetsAddress).not.toHaveBeenCalled();
+    expect(chain.getDKGKnowledgeAssetsAddressAtBlock.mock.calls).toEqual([[9]]);
     expect(resolved?.finalization.ual).toBe(
       `did:dkg:evm:31337/0x2222222222222222222222222222222222222222/${kaId}`,
     );
@@ -530,18 +571,71 @@ describe('named KA publisher recovery wiring', () => {
     expect(finalizeRecoveredQueuedKnowledgeAssetVmPublish).toHaveBeenCalledWith(input);
   });
 
-  it('selects the claimed wallet publisher for runtime recovery finalization', async () => {
+  it('accepts only the locked spelling for live preflight and execution while the signer is busy', async () => {
+    const id = `0x${'Be'.repeat(20)}`;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const execute = vi.fn(async () => { await pending; throw new Error('finished'); });
+    const preflight = vi.fn();
+    const scoped = scopeKnowledgeAssetVmPublishHandler(new Map([[id, {} as DKGPublisher]]), { execute, preflight })!;
+    const active = scoped.execute({ walletId: id } as never);
+    try {
+      const alias = { walletId: id.toLowerCase() } as never;
+      expect(() => scoped.execute(alias)).toThrow(/No publisher/);
+      expect(() => scoped.preflight!(alias)).toThrow(/No publisher/);
+      expect(execute).toHaveBeenCalledOnce();
+      expect(preflight).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await expect(active).rejects.toThrow('finished');
+    }
+  });
+
+  it.each(['scope', 'backup', 'no eligible view'])(
+    'selects the claimed wallet publisher for runtime recovery finalization (%s)', async mode => {
     const walletA = '0x1111111111111111111111111111111111111111';
-    const walletB = '0x2222222222222222222222222222222222222222';
+    const walletB = `0x${'be'.repeat(20)}`;
     const publisherA = { wallet: 'A' } as unknown as DKGPublisher;
     const publisherB = { wallet: 'B' } as unknown as DKGPublisher;
-    const finalizeRecovered = vi.fn(async () => undefined);
-    const scoped = scopeKnowledgeAssetVmPublishHandler(
-      new Map([[walletA, publisherA], [walletB, publisherB]]),
-      {
-        execute: async () => { throw new Error('not used'); },
-        finalizeRecovered,
+    const storage = '0x5555555555555555555555555555555555555555';
+    const viewRead = vi.fn();
+    const deferred = vi.fn();
+    const localBinding = vi.fn(async () => undefined);
+    const primary = await startLoopbackRpc({ results: { eth_chainId: '0x7a6a' } });
+    onTestFinished(() => primary.close());
+    const abi = new Interface(loadAbi('DKGKnowledgeAssets'));
+    const backup = await startLoopbackRpc({ results: {
+      eth_chainId: mode === 'backup' ? '0x7a69' : '0x7a6a',
+      eth_getBlockByNumber: {
+        number: '0xa', hash: '0x' + '77'.repeat(32), parentHash: '0x' + 'bc'.repeat(32),
+        timestamp: '0x1', nonce: '0x0000000000000000', gasLimit: '0x5208',
+        gasUsed: '0x5208', difficulty: '0x1', extraData: '0x', miner: walletA, transactions: [],
       },
+    }, respond: ({ method, params }) => {
+      if (method !== 'eth_call') return;
+      const tx = params[0] as { to: string; data: string };
+      if (tx.to !== storage || params[1] !== '0xa') return '0x';
+      const fn = abi.parseTransaction(tx)!.name;
+      return abi.encodeFunctionResult(fn, fn === 'getKnowledgeAssetUpdateContext'
+        ? [2n, 1n, 10n, 1n, 100n, false, 1n] : [fn === 'getLatestMerkleRoot' ? '0x' + '12'.repeat(32) : walletA]);
+    } });
+    onTestFinished(() => backup.close());
+    const chain = new EVMChainAdapter({
+      rpcUrl: primary.url, rpcUrls: [backup.url], chainId: 'evm:31337', staticNetwork: false,
+      hubAddress: walletA, allowNoAdminSigner: true, privateKey: '0x' + '01'.repeat(32),
+    });
+    onTestFinished(() => chain.destroy());
+    // Stop at the local graph lookup after the production agent has validated the view.
+    const agent = Object.assign(Object.create(DKGAgent.prototype), {
+      chain, namedKaRecoveryPendingLog: { versionViewRead: viewRead, deferred },
+      getContextGraphOnChainId: localBinding,
+    }) as DKGAgent;
+    const finalizeRecovered = vi.fn(async () => { expect(activeRpcRequestContext().expectedChainId).toBe(31337n); });
+    const scoped = scopeKnowledgeAssetVmPublishHandler(
+      new Map([[walletA, publisherA], [walletB.replaceAll('b', 'B'), publisherB]]),
+      createKnowledgeAssetVmPublishHandler(mode === 'scope'
+        ? { finalizeRecoveredQueuedKnowledgeAssetVmPublish: finalizeRecovered } as unknown as DKGAgent
+        : agent),
     );
     const txHash = `0x${'ef'.repeat(32)}` as `0x${string}`;
     const authorAddress = '0x3333333333333333333333333333333333333333';
@@ -588,6 +682,7 @@ describe('named KA publisher recovery wiring', () => {
           publisherAddress: walletB,
         },
         publishProof: {
+          knowledgeAssetsContract: storage, operationKind: 'create',
           merkleRoot: request.sealMerkleRoot,
           authorAddress: request.seal.authorAddress,
           txIndex: 4,
@@ -609,8 +704,19 @@ describe('named KA publisher recovery wiring', () => {
       broadcast: { txHash, walletId: walletB, merkleRoot: request.sealMerkleRoot },
     });
 
-    expect(await runtimePublisher.recover()).toBe(1);
-
+    const recovered = await runtimePublisher.recover();
+    expect(activeRpcRequestContext().expectedChainId).toBeUndefined();
+    if (mode !== 'scope') {
+      expect(primary.hits('eth_call')).toBe(0);
+      expect(backup.hits('eth_call')).toBe(mode === 'backup' ? 4 : 0);
+      expect(viewRead).toHaveBeenCalledTimes(mode === 'backup' ? 1 : 0);
+      expect(localBinding).toHaveBeenCalledTimes(mode === 'backup' ? 1 : 0);
+      expect(deferred).toHaveBeenCalledOnce();
+      const held = await runtimePublisher.getStatus(jobId);
+      expect(held?.status).toBe('broadcast');
+      return;
+    }
+    expect(recovered).toBe(1);
     expect(finalizeRecovered).toHaveBeenCalledWith(expect.objectContaining({
       walletId: walletB,
       publisher: publisherB,

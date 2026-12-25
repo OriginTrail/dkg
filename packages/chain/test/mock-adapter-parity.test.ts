@@ -85,6 +85,12 @@ const EVM_INTERNAL_METHODS = new Set<string>([
   // TS-private receipt facts/history beneath the verifier and confirmation reader.
   // TypeScript erases private visibility on the prototype; the mock implements
   // the public capabilities from its event state without ethers logs or root history.
+  // Sealed reads resolve a Hub storage contract at the receipt block.
+  // These private/protected bindings have no offline contract handle to mirror.
+  'receiptSource',
+  'sealedStorageAt',
+  'snapshotBlock', // Private endpoint check and confirmed header read.
+  'snapshotStoragePolicy', // Private binding policy for version reads.
   'firstMatchingUpdateReceiptFacts',
   'authenticateUpdateReceipt',
   // Physical EVM contract-binding and one-log generation fences. These are
@@ -117,6 +123,9 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // OPINION: the mock returning a number here would override the operator's
   // configured value in mock mode rather than deferring to it.
   'getFinalityConfirmations',
+  // Optional scan reuse is an explicit capability. Without a stable source epoch,
+  // the mock keeps independent event reads; it must not invent EVM binding evidence.
+  'getEventScanSourceId',
   'getProvider',            // returns a JsonRpcProvider; mock has none
   'getReadProvider',        // @deprecated bare-primary accessor; mock has no RPC provider
   'getSignerAddress',       // mock exposes `signerAddress` as a field

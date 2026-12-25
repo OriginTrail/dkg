@@ -1,5 +1,7 @@
 import type { PublisherPublishPlan } from './publisher-plan.js';
 export type { PublisherPublishPlan } from './publisher-plan.js';
+import type { EventScanHorizonLease } from './event-scan-capabilities.js';
+export type { EventScanHorizonLease } from './event-scan-capabilities.js';
 import type { CanonicalFinalizationReceiptReadOptions } from './canonical-finalization-receipt-options.js';
 export type { CanonicalFinalizationReceiptReadOptions } from './canonical-finalization-receipt-options.js';
 import type { PreBroadcastSignal, ReplacementBroadcastSignal } from './transaction-broadcast-types.js';
@@ -22,7 +24,6 @@ import type { ContextGraphAuthorityProjectionServedEvidence } from
   './context-graph-authority-index-projection.js';
 export type { ContextGraphAuthorityIndexId } from
   './context-graph-authority-index-id.js';
-
 /**
  * The Publishing-Conviction-Account read methods the funded-wallet selector
  * needs from the conviction mixin. Declared as a shared interface so a rename or
@@ -40,7 +41,6 @@ export interface ConvictionReader {
   /** @deprecated Use requestBrowserWalletRpc for new browser-read features. */
   requestPublishingConvictionRpc?(method: PcaRpcMethod, params?: unknown[]): Promise<unknown>;
 }
-
 /** Inputs for one adapter-owned, cost-aware publisher planning decision. */
 export interface PublisherPublishPlanRequest {
   contextGraphId: bigint;
@@ -61,7 +61,6 @@ export interface PublisherPublishPlanRequest {
   /** Exact signer pin for an explicit publisher address/private key. */
   publisherAddress?: string;
 }
-
 /** Normalize the current and deprecated planning names to one exact quantity. */
 export function publisherPublishPlanByteSize(
   request: PublisherPublishPlanRequest,
@@ -306,14 +305,9 @@ export interface OnChainPublishResult {
   effectiveGasPrice?: bigint;
   gasCostWei?: bigint;
   tokenAmount?: bigint;
-  /**
-   * B8 — present only when this publish drew on a Publishing Conviction
-   * Account (the `CostCovered` event was emitted). The cost fields are bigint
-   * (serialized as decimal strings via the daemon's bigint→string JSON replacer);
-   * `epoch` is a small int (number). The UI derives the discount bps from
-   * `baseCost`/`discountedCost`. Absent for a normal (non-PCA) publish → the
-   * confirmed-discount badge degrades hidden.
-   */
+  /** Optional signer and allocation diagnostics for a PCA-covered publish. */
+  publishAttribution?: import('./publish-attribution.js').PublishAttribution;
+  /** Confirmed CostCovered amounts, in wei, when the PCA actually paid. */
   convictionCostCovered?: {
     accountId: bigint;
     epoch: number;
@@ -489,6 +483,7 @@ export interface FinalizedChainProofSnapshot {
 }
 
 export interface KAUpdateVerification {
+  knowledgeAssetsContract?: string; // Storage which emitted the verified V10 event.
   verified: boolean;
   /** The merkle root stored on-chain for this batch (from KnowledgeBatchUpdated event). */
   onChainMerkleRoot?: Uint8Array;
@@ -500,18 +495,6 @@ export interface KAUpdateVerification {
   /** Chain-truth Merkle-root array length after this update. */
   merkleRootCount?: bigint;
   authorAddress?: string; // who signed this version, from the update event; after a transfer not the UAL's author
-}
-
-/**
- * A process-local lease over one conservative background event-scan boundary, with no chain-head,
- * finality or authorization meaning (`blocksBehindHead` is for log lines only). Consumers must re-check
- * `holds()` after every awaited dispatch and immediately before advancing or persisting their cursor.
- */
-export interface EventScanHorizonLease {
-  readonly throughBlockNumber: number;
-  readonly coveredFromBlock?: number; // the first block the log holds; below it a scan reads from an endpoint
-  readonly blocksBehindHead?: number;
-  holds(): Promise<boolean>;
 }
 
 /**
@@ -1373,8 +1356,8 @@ export interface IdentityReadOptions extends ChainReadOptions {
   ownership?: 'shared' | 'independent';
 }
 
-/** Read options for resolving one publish transaction's receipt. */
 export interface PublishReceiptReadOptions extends ChainReadOptions {
+  sealedLifecycleAddress?: string;
   /**
    * The caller never reads `blockTimestamp`. The adapter then skips the extra
    * block-header lookup that only that field needs, which keeps the lookup at
@@ -1401,6 +1384,8 @@ export interface KnowledgeAssetVersionSnapshot {
   blockHash?: string;
   knowledgeAssetStorageAddress?: string;
   knowledgeAssetStorageGeneration?: number;
+  /** Receipt-pinned snapshots keep their address independently of live generations. */
+  receiptPinned?: true;
 }
 
 /** Options honored only by the shared live-authority read. */
@@ -1606,7 +1591,7 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
    */
   resolvePublishTransaction?(
     txHash: string,
-    options?: ChainReadOptions,
+    options?: PublishReceiptReadOptions,
   ): Promise<PublishTransactionResolution>;
 
   /**
@@ -1651,7 +1636,7 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
    * unpinned reads.
    */
   readFinalizedChainProofSnapshot?(
-    params: { address: string; kaId: bigint },
+    params: { address: string; kaId: bigint; lifecycleAddress?: string; signedNonce?: number },
     options?: ChainReadOptions,
   ): Promise<FinalizedChainProofSnapshot | null>;
 
@@ -1682,7 +1667,7 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
     txHash: string,
     batchId: bigint,
     publisherAddress: string,
-    options?: ChainReadOptions,
+    options?: PublishReceiptReadOptions,
   ): Promise<KAUpdateVerification>;
 
   /**
@@ -1702,6 +1687,9 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
     eventTypes: readonly string[],
   ): Promise<EventScanHorizonLease | undefined>;
 
+  /** Opaque live-event source epoch. Undefined disables poll-local scan reuse.
+   * Must change when contract bindings reset; indexed reads need their own lease. */
+  getEventScanSourceId?(): string | undefined;
   // Events
   listenForEvents(filter: EventFilter): AsyncIterable<ChainEvent>;
 
@@ -2069,6 +2057,8 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
 
   /** Deployed `DKGKnowledgeAssets` (or legacy `KnowledgeCollectionStorage`) address. */
   getDKGKnowledgeAssetsAddress?(): Promise<string>;
+  /** Fallback for old receipts without an emitter. Never use this as proof of the emitter. */
+  getDKGKnowledgeAssetsAddressAtBlock?(blockNumber: number): Promise<string>;
 
   /**
    * Live ERC-721 owner of a V10 Knowledge Asset. Update preparation requires
@@ -2258,11 +2248,10 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
   getKnowledgeAssetsLifecycleAddress(): Promise<string>;
 
   /**
-   * Returns the numeric EVM chain id (e.g. 31337n for hardhat). Distinct
-   * from `chainId` above, which is namespaced (`evm:31337`, `mock:31337`)
-   * and not directly parseable with `BigInt()`. Required — used by the
-   * publisher to build the H5-prefixed publish digests.
+   * Adapters with endpoint validation need no startup observation.
    */
+  readonly recoveryIdentity?: { readonly configuredChainId?: bigint; validate(expected: bigint): Promise<bigint> };
+  /** Numeric chain ID for publisher digests, distinct from the namespaced chainId. */
   getEvmChainId(): Promise<bigint>;
 
   /**
@@ -2398,7 +2387,7 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
   knowledgeAssetVersionSnapshotIsCurrent?(
     kaId: bigint,
     snapshot: KnowledgeAssetVersionSnapshot,
-    options?: ChainReadOptions,
+    options?: KnowledgeAssetVersionSnapshotReadOptions,
   ): Promise<boolean>;
 
   /**

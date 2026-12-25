@@ -17,7 +17,7 @@ import { jobFailureReason } from './job-failure-reason.js';
  * Counts one expired-lease transition as soon as its write has committed, so a
  * later job's failing read or write in the same sweep cannot drop it.
  */
-export function countLeaseRecovery(summary: PromoteRecoverySummary, outcome: keyof PromoteRecoverySummary): void {
+export function countLeaseRecovery(summary: PromoteRecoverySummary, outcome: 'reclaimed' | 'abandoned'): void {
   summary[outcome] += 1;
   asyncAdmissionUsage.recordShareLeaseRecovery({ reclaimed: 0, abandoned: 0, [outcome]: 1 });
 }
