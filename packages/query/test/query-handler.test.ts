@@ -162,6 +162,17 @@ describe('QueryHandler', () => {
       expect(response.error).toContain('SERVICE');
     });
 
+    it('does not call ENTITIES_BY_TYPE results truncated when there are exactly as many as asked for', async () => {
+      const response = await handler.handle(
+        makeRequest({ lookupType: 'ENTITIES_BY_TYPE', rdfType: SCHEMA_PERSON, limit: 2 }),
+        'peer-1',
+      );
+
+      expect(response.entityUris).toHaveLength(2);
+      expect(response.resultCount).toBe(2);
+      expect(response.truncated).toBe(false);
+    });
+
     it('limits ENTITIES_BY_TYPE results', async () => {
       const response = await handler.handle(
         makeRequest({

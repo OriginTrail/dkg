@@ -102,7 +102,7 @@ import {
   respondAmbiguousAssertionAuthor,
   respondAuthorSelectionError,
   respondPublicationPricingPolicyError,
-  respondRetryablePublishAuthorityError, respondSubGraphLookupUnavailable,
+  respondRetryablePublishAuthorityError, respondSubGraphRefusal,
   classifyPublishStagingFence,
   respondPublishStagingFence,
 } from './knowledge-assets-error-mapping.js';
@@ -842,12 +842,12 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           : { reservedKaId: atomicCreateAuthor.reservedKaId }),
         onDisposition: (disposition) => { createDisposition = disposition; },
       });
-      // The engine reports whether create opened a draft or observed an active
-      // seal while it still holds the lifecycle lock. That closes the race
-      // between the pre-read and create without adding an unconditional second
-      // store read: a successful create must remain successful when an optional
-      // store tail is unavailable after the mutation.
-      let sealedStatus = typeof prior?.status === 'string' && prior.status !== 'draft-open'
+      // The engine reports under the lifecycle lock whether create opened a draft
+      // or observed an active seal, so an opened draft answers `draft-open` whatever
+      // was read before. No unconditional second store read: a successful create
+      // must remain successful when an optional store tail is unavailable after
+      // the mutation.
+      let sealedStatus = createDisposition !== 'created' && typeof prior?.status === 'string' && prior.status !== 'draft-open'
         ? prior.status
         : undefined;
       const sealedCreateNoop = createDisposition === 'sealed-noop'
@@ -1529,7 +1529,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         // relabel an author-selection failure whose message happens to contain
         // "is not finalized" as a generic VM_PUBLISH_PRECONDITION.
         if (respondCatalogPublicationAdmissionError(res, e)) return;
-        if (respondPublicationPricingPolicyError(res, e) || respondSubGraphLookupUnavailable(res, e)) return;
+        if (respondPublicationPricingPolicyError(res, e) || respondSubGraphRefusal(res, e)) return;
         if (respondAuthorSelectionError(res, e)) return;
         if (respondIfStoreUnavailable(res, e)) return;
         // GH#2958 — the finalized version is not the next publishable one (the async lane maps

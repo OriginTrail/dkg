@@ -193,6 +193,7 @@ import {
   oversizedRdfLiteralResponseBody,
   safeDecodeURIComponent,
   safeParseJson,
+  sanitizeRpcMessage,
   validateOptionalSubGraphName,
   validateRequiredContextGraphId,
   validateEntities,
@@ -320,6 +321,7 @@ import {
 } from '../local-agents.js';
 
 import { actorFromRequestContext, type RequestContext } from './context.js';
+import { classifyRetryableUnavailable } from './knowledge-assets-error-mapping.js';
 
 type ResolveOk<T> = { ok: true; value: T };
 type ResolveErr = { ok: false; status: number; body: object };
@@ -389,6 +391,14 @@ function resolveSubGraphName(input: unknown): ResolveResult<string | undefined> 
     return { ok: false, status: 400, body: { error: 'InvalidContent', message: `Invalid "subGraphName": ${v.reason}` } };
   }
   return { ok: true, value: input };
+}
+
+/** What we tell a caller whose capture failed once its content had begun to be written. */
+function lookBeforeResending(contextGraphId: string): string {
+  return 'The capture may have been stored, and sending it again would add a new asset. First look for its publish job: '
+    + `GET /api/publisher/jobs?contextGraphId=${encodeURIComponent(contextGraphId)} (or \`dkg publisher jobs `
+    + `--context-graph ${contextGraphId}\`) lists the jobs of this context graph. A job does not show its events, `
+    + 'so compare the time it was accepted with the time you sent this capture.';
 }
 
 export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
@@ -529,6 +539,8 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
     const sg = resolveSubGraphName(bodySubGraphName);
     if (!sg.ok) return jsonResponse(res, sg.status, sg.body);
 
+    // publishAsync says when it begins to write the content; a capture sent again after that could add it twice.
+    let contentWritten = false;
     const epcisPublisher: EpcisAsyncPublisher = {
       async publishAsync(contextGraphId, content, opts) {
         return agent.publishAsync(
@@ -548,6 +560,7 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
              * allow-list ever widens. Authorization only — never an author-selection input.
              */
             admittedByAgentAddress: requestAgentAddress,
+            onContentWrite: () => { contentWritten = true; },
           },
         );
       },
@@ -587,10 +600,13 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
       if (code === "OVERSIZED_RDF_LITERAL") {
         return jsonResponse(res, 400, oversizedRdfLiteralResponseBody(err));
       }
+      const retry = contentWritten ? undefined : classifyRetryableUnavailable(err);
+      const message = sanitizeRpcMessage(err instanceof Error ? err.message : String(err));
       return jsonResponse(res, 503, {
         error: "EnqueueFailed",
-        message: err instanceof Error ? err.message : String(err),
-      });
+        message: contentWritten ? `${message.replace(/\.$/, '')}. ${lookBeforeResending(cg.value)}` : message,
+        ...(contentWritten || retry ? { retryable: !contentWritten } : {}),
+      }, undefined, retry?.headers);
     }
   }
 }

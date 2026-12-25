@@ -1,16 +1,20 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { TripleStoreAsyncPromoteQueue, CuratorRejectedError } from '@origintrail-official/dkg-publisher';
+import { TripleStoreAsyncPromoteQueue, CuratorRejectedError, PromoteStaleAdmissionError } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
+import { LegacyKnowledgeAssetReadOnlyError } from '@origintrail-official/dkg-core';
 import { createPromotePostCommitFailure, createPromoteRetryableFailure } from '@origintrail-official/dkg-publisher';
 import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import { daemonState } from '../src/daemon/state.js';
+import { runPromoteJob } from '../src/daemon/worker/async-promote-worker.js';
 import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME, ROOTLESS_AUTHOR } from './_helpers/knowledge-asset-route.js';
 
 /** The answers that the MCP, OpenClaw and Hermes adapters' tests take for the daemon's. */
 const partialOutcomes = JSON.parse(readFileSync(
   new URL('../../../tests/fixtures/partial-outcomes.json', import.meta.url), 'utf-8',
-)) as { oneShotShare: Array<{ httpStatus: number; answer: Record<string, unknown> }> };
+)) as { oneShotShare: Array<{ httpStatus: number; answer: Record<string, unknown> }>;
+  oneShotShareCompleted: { httpStatus: number; answer: Record<string, unknown> };
+  oneShotShareInspectionRequired: { httpStatus: number; answer: Record<string, unknown> } };
 
 describe('knowledge asset share-errors', () => {
   const harness = createKnowledgeAssetRouteHarness();
@@ -159,6 +163,106 @@ describe('knowledge asset share-errors', () => {
     if (kind !== 'terminal') expect(body).toMatchObject({ created: true, partial: true, failedPhase: 'swm-share', sealed: true, publishReady: false });
   });
 
+  it('one-shot whose share another call has completed answers the 207 that the adapters read', async () => {
+    let admittedOperationId = '';
+    const assertion: Record<string, unknown> = { create: async () => 'did:dkg:assertion:completed', write: async () => {},
+      finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: ROOTLESS_AUTHOR }),
+      promote: async () => ({ promotedCount: 1, sealed: true, publishReady: true }) };
+    await startWith(assertion);
+    const admit = assertion.admitDurableShare as (request: any, workerId: string) => Promise<unknown>;
+    assertion.admitDurableShare = async (request: any, workerId: string) => {
+      admittedOperationId = request.recoveryBinding.intent.operationId;
+      return admit(request, workerId);
+    };
+    expect((await post('swm/share', { contextGraphId: CG_ID })).status).toBe(200);
+    assertion.admitDurableShare = async () => { throw new PromoteStaleAdmissionError(admittedOperationId); };
+
+    const res = await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME, finalize: true, alsoShareSwm: true,
+      quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"v"' }] });
+
+    const known = partialOutcomes.oneShotShareCompleted;
+    expect(res.status).toBe(known.httpStatus);
+    expect(res.body).toMatchObject({ recoveryState: 'completed', publishReady: false, errors: known.answer.errors });
+    expect(res.body).not.toHaveProperty('swmShared');
+  });
+
+  it('one-shot whose share job has to be looked at answers the 207 that the adapters read', async () => {
+    await startWith({ create: async () => 'did:dkg:assertion:rejected', write: async () => {},
+      finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: ROOTLESS_AUTHOR }),
+      promote: async () => { throw new CuratorRejectedError('team'); } });
+
+    const res = await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME, finalize: true, alsoShareSwm: true,
+      quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"v"' }] });
+
+    const known = partialOutcomes.oneShotShareInspectionRequired;
+    expect(res.status).toBe(known.httpStatus);
+    expect(res.body).toMatchObject({ recoveryState: 'inspection-required', retryable: false, errors: known.answer.errors });
+    expect(res.body.recoveryJobId).toEqual(expect.any(String));
+  });
+
+  /** A one-shot create whose share job has failed, with the job's recover, status and clear routes wired to the queue. */
+  async function failedOneShotShareJob(promote: (queue: TripleStoreAsyncPromoteQueue) => Promise<unknown>) {
+    let queue!: TripleStoreAsyncPromoteQueue;
+    const assertion: Record<string, unknown> = { create: async () => 'did:dkg:assertion:held', write: async () => {},
+      finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: ROOTLESS_AUTHOR }),
+      promote: async () => promote(queue) };
+    await startWith(assertion);
+    queue = new TripleStoreAsyncPromoteQueue(harness.shareStore!);
+    Object.assign(assertion, { recoverPromoteAsync: (id: string) => queue.recover(id),
+      getPromoteAsyncStatus: (id: string) => queue.getStatus(id), clearPromoteAsync: (id: string) => queue.clearTerminalJob(id) });
+    const share = (name: string) => postRoot({ contextGraphId: CG_ID, name, finalize: true, alsoShareSwm: true,
+      quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"v"' }] });
+    const jobRoute = async (jobId: string, verb: 'recover' | 'clear') => {
+      const res = await fetch(`${harness.baseUrl}/api/knowledge-assets/swm/share-jobs/${jobId}/${verb}`, { method: 'POST' });
+      return { status: res.status, body: await res.json() as Record<string, unknown> };
+    };
+    const first = await share(ASSERTION_NAME);
+    expect(first.body).toMatchObject({ recoveryState: 'inspection-required' });
+    return { queue, share, jobRoute, jobId: String(first.body.recoveryJobId), assertion };
+  }
+
+  it('lets recover-share-job, not another share, get an inspection-required share going again', async () => {
+    let refused = true;
+    const held = await failedOneShotShareJob(async () => {
+      if (refused) throw new CuratorRejectedError('team');
+      return { promotedCount: 1, sealed: true, publishReady: true };
+    });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const again = await post('swm/share', { contextGraphId: CG_ID });
+      expect(again.status).toBe(409);
+      expect(again.body).toMatchObject({ code: 'SHARE_OWNER_CONFLICT', recoveryJobId: held.jobId });
+    }
+
+    refused = false;
+    expect(await held.jobRoute(held.jobId, 'recover')).toMatchObject({ status: 200, body: { state: 'queued' } });
+    // What the daemon's worker does with the queued job.
+    const job = (await held.queue.claimNext('worker'))!;
+    const outcome = await runPromoteJob({ job, queue: held.queue, workerId: 'worker', now: Date.now,
+      heartbeatIntervalMs: 60_000, log: () => {},
+      runPromote: async () => ({ promotedCount: 1, sealed: true, publishReady: true }) });
+    expect(outcome.outcome).toBe('succeeded');
+    expect((await held.queue.getStatus(held.jobId))?.state).toBe('succeeded');
+    expect((await post('swm/share', { contextGraphId: CG_ID })).status).toBe(200);
+  });
+
+  it('keeps the job of a partial promote: recovery and clearing are refused, another name can be shared', async () => {
+    let partial = true;
+    const held = await failedOneShotShareJob(async (queue) => {
+      if (!partial) return { promotedCount: 1, sealed: true, publishReady: true };
+      const [running] = await queue.list({ state: ['running'] });
+      await queue.recordCommitMarker(running!.jobId, running!.lease!.claimToken, 'swmInserted');
+      throw new CuratorRejectedError('team');
+    });
+    partial = false;
+
+    const recovery = await held.jobRoute(held.jobId, 'recover');
+    expect(recovery.status).toBe(409);
+    expect(recovery.body['error']).toMatch(/^Cannot recover job .*partial promote ambiguity/);
+    expect((await held.jobRoute(held.jobId, 'clear')).status).toBe(409);
+    expect((await post('swm/share', { contextGraphId: CG_ID })).status).toBe(409);
+    expect((await held.share('another-name')).body).toMatchObject({ swmShared: true });
+  });
+
   it('preserves retryable share metadata in a one-shot 207 without repeating creation', async () => {
     let vmCalls = 0;
     const create = vi.fn(async () => 'did:dkg:assertion:retryable-share');
@@ -220,6 +324,18 @@ describe('knowledge asset share-errors', () => {
     expect(await queue.getStatus(res.body.recoveryJobId)).toMatchObject({ state: 'failed_retrying',
       attempt: { lastError: { diagnosticCode: 'PROMOTE_POST_COMMIT_FAILURE', retryable: true } } });
     expect(await queue.clearTerminalJob(res.body.recoveryJobId)).toEqual({ outcome: 'rejected', reason: 'nonterminal' });
+  });
+
+  it.each(['create', 'wm/write', 'wm/finalize', 'swm/share'])('%s answers 409 for an asset of the old kind', async (verb) => {
+    const refuse = async () => { throw new LegacyKnowledgeAssetReadOnlyError(); };
+    await startWith({ history: async () => null, create: refuse, write: refuse, finalize: refuse, promote: refuse });
+
+    const res = verb === 'create'
+      ? await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME })
+      : await post(verb, { contextGraphId: CG_ID, quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"v"' }] });
+
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'LEGACY_KA_READ_ONLY', error: new LegacyKnowledgeAssetReadOnlyError().message });
   });
 
   it('wm/finalize (layer:swm): rejects read-only before invoking the engine', async () => {
