@@ -183,6 +183,20 @@ All notable changes to the DKG V10 node are documented here. The format is based
   answer. Before, all of them had to. With fewer answers it is a 503 with the
   code `RPC_ENDPOINT_MAJORITY_UNAVAILABLE`, and a publish job tries again
   later. (#4414)
+- The new owner of an asset can update it with `POST /api/update`. Before, the
+  node refused every signature but the first author's, also after the asset had
+  changed hands. The UAL stays the same, and only the address that owns the
+  asset on the chain can update it. An update by a new owner starts with that
+  owner's settings. Updating such an asset by its name or through the publish
+  queue is still refused. A signature that doesn't fit is now a 422 with the
+  code `KA_UPDATE_ATTESTATION_INVALID`, and an asset that doesn't exist on the
+  chain a 404 with `KA_UPDATE_ASSET_NOT_FOUND`.
+- The catalog of an author in a private context graph advances again when the
+  author also has published assets in a sub-graph, or when an asset in it has
+  been updated by a new owner. Before, members refused every later version of
+  that catalog. A member now needs to hold the published version of those
+  assets, which it gets through sync. Catalogs of the sub-graphs themselves are
+  still not supported in a private graph.
 
 ### Documentation
 
