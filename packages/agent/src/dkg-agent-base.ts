@@ -1892,8 +1892,8 @@ export class DKGAgentBase {
    */
   protected readonly joinRequestOriginPeers = new Map<string, string>();
   /**
-   * Requester-side hint: which local agent did WE pick when signing the
-   * join-delegation for a given context graph?
+   * Requester-side hint: which local agent did WE ask to join a given
+   * context graph as?
    *
    * Used by `findLocalAgentForContextGraph` to bind sync envelopes to
    * the actually-approved agent in the brief window between
@@ -1905,9 +1905,9 @@ export class DKGAgentBase {
    * next `_meta` round-trip propagated the allowlist.
    *
    * Populated in two places:
-   *  1. `signJoinRequest` — the moment we sign for a CG, we know our
-   *     intent. Single-agent nodes are a no-op here (the default IS the
-   *     agent), but it's free to maintain.
+   *  1. `forwardJoinRequest` — when the request goes to the curator, and
+   *     taken back if it is refused or can't be sent. A no-op on a
+   *     single-agent node (the default IS the agent), but free to keep.
    *  2. The `join-approved` handler — definitive: the curator just
    *     told us this exact agent was promoted. Survives sign-then-restart
    *     because the curator's notification re-establishes the hint.
