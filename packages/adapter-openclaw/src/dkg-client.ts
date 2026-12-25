@@ -14,42 +14,11 @@ import {
   type AgentListOptions,
 } from './agent-list.js';
 import type { DkgQueryOptions } from './query-options.js';
+import { repeatDaemonRead } from '@origintrail-official/dkg-core/daemon-request-deadlines';
+import { daemonHttpError, DkgDaemonHttpError } from './daemon-http-error.js';
 
 export type { AgentListOptions } from './agent-list.js';
-
-/**
- * Typed daemon HTTP error. Carries the response `status` and the parsed JSON
- * `body` (when the daemon returned JSON) so callers can branch structurally
- * (e.g. a 409 `UNSEALED_SHARE_BLOCKED` recovery hint) instead of re-parsing
- * JSON out of the message string. The human-readable `message` is preserved
- * verbatim (`DKG daemon <path> responded <status>: <text>`) for back-compat
- * with the existing `responded NNN` substring checks (e.g. the chat-turns 404
- * probe and the `wm/import-file` 404 path).
- */
-export class DkgDaemonHttpError extends Error {
-  readonly status: number;
-  readonly body?: unknown;
-  constructor(message: string, status: number, body?: unknown) {
-    super(message);
-    this.name = 'DkgDaemonHttpError';
-    this.status = status;
-    this.body = body;
-  }
-}
-
-/**
- * Build a {@link DkgDaemonHttpError} from a non-2xx daemon response. Attempts to
- * parse `text` as JSON for the typed `body`; a non-JSON body leaves `body`
- * undefined (the raw text still appears in the message). The message format is
- * fixed -- do NOT change it without auditing the `responded ` substring checks.
- */
-function daemonHttpError(message: string, status: number, text: string): DkgDaemonHttpError {
-  let body: unknown;
-  if (text) {
-    try { body = JSON.parse(text); } catch { body = undefined; }
-  }
-  return new DkgDaemonHttpError(message, status, body);
-}
+export { DkgDaemonHttpError } from './daemon-http-error.js';
 
 /** Deadline for reads and quick mutations, which answer from local daemon state. */
 export const DAEMON_DEFAULT_TIMEOUT_MS = 30_000;
@@ -541,7 +510,7 @@ export class DkgDaemonClient {
       subGraphName: opts?.subGraphName,
       verifiedGraph: opts?.verifiedGraph,
       minTrust: opts?.minTrust,
-    });
+    }, 'default', opts?.once);
   }
 
   // ---------------------------------------------------------------------------
@@ -777,8 +746,7 @@ export class DkgDaemonClient {
         const text = await res.text().catch(() => '');
         throw daemonHttpError(
           `DKG daemon /api/knowledge-assets/${name}/wm/import-file responded ${res.status}: ${text}`,
-          res.status,
-          text,
+          res, text, { method: 'POST', path },
         );
       }
       return (await res.json()) as Record<string, unknown>;
@@ -1169,12 +1137,13 @@ export class DkgDaemonClient {
     path: string,
     body: unknown,
     timeoutClass: RequestTimeoutClass = 'default',
+    once = false,
   ): Promise<T> {
     return this.requestJson<T>(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', ...this.authHeaders() },
       body: JSON.stringify(body),
-    }, timeoutClass);
+    }, timeoutClass, once);
   }
 
   private async put<T>(path: string, body: unknown): Promise<T> {
@@ -1189,31 +1158,36 @@ export class DkgDaemonClient {
     path: string,
     init: RequestInit,
     timeoutClass: RequestTimeoutClass = 'default',
+    once = false,
   ): Promise<T> {
-    return this.withDeadline(path, timeoutClass, async (signal) => {
-      const res = await fetch(`${this.baseUrl}${path}`, { ...init, signal });
-      if (!res.ok) {
-        const text = await res.text().catch(() => '');
-        throw daemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}`, res.status, text);
-      }
-      return (await res.json()) as T;
+    const route = { method: init.method ?? 'GET', path };
+    return this.withDeadline(path, timeoutClass, (signal, timeoutMs) => {
+      const send = async (): Promise<T> => {
+        const res = await fetch(`${this.baseUrl}${path}`, { ...init, signal });
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          throw daemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}`, res, text, route);
+        }
+        return (await res.json()) as T;
+      };
+      return once ? send() : repeatDaemonRead(route, timeoutMs, send);
     });
   }
 
   /**
-   * Run one daemon round-trip under its route's deadline. The deadline also covers
-   * reading the body, so a long mutation whose answer never fully arrives is
-   * reported as outcome-unknown rather than as a transport failure.
+   * Run one daemon request under its route's deadline. The deadline also covers
+   * a read's repeats and reading the body, so a long mutation whose answer never
+   * fully arrives is reported as outcome-unknown, not as a transport failure.
    */
   private async withDeadline<T>(
     path: string,
     timeoutClass: RequestTimeoutClass,
-    run: (signal: AbortSignal) => Promise<T>,
+    run: (signal: AbortSignal, timeoutMs: number) => Promise<T>,
   ): Promise<T> {
     const timeoutMs = timeoutClass === 'longMutation' ? this.longMutationTimeoutMs : this.timeoutMs;
     const signal = AbortSignal.timeout(timeoutMs);
     try {
-      return await run(signal);
+      return await run(signal, timeoutMs);
     } catch (err) {
       if (
         timeoutClass === 'longMutation'

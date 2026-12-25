@@ -31,6 +31,7 @@
 
 import { sparqlString, validateSubGraphName } from '@origintrail-official/dkg-core';
 import { concreteContextGraphId, type DkgDaemonClient } from './dkg-client.js';
+import { unreadLayers, type MemorySearchOutcome } from './unread-layers.js';
 import type {
   DkgOpenClawConfig,
   MemoryEmbeddingProbeResult,
@@ -161,17 +162,15 @@ export class DkgMemorySearchManager implements MemorySearchManager {
     options?: MemorySearchOptions,
   ): Promise<MemorySearchResult[]> {
     const cap = options?.maxResults ?? 5;
-    return this.runSearch(query, { ...options, maxResults: cap });
+    return (await this.runSearch(query, { ...options, maxResults: cap })).hits;
   }
 
   async search(query: string, options?: MemorySearchOptions): Promise<MemorySearchResult[]> {
-    return this.runSearch(query, options);
+    return (await this.runSearch(query, options)).hits;
   }
 
-  private async runSearch(
-    query: string,
-    options?: MemorySearchOptions,
-  ): Promise<MemorySearchResult[]> {
+  /** `search`, and the layers that could not be read: for the tool, which names them. */
+  async runSearch(query: string, options?: MemorySearchOptions): Promise<MemorySearchOutcome> {
     // B37: The clamped value is interpolated directly into the SPARQL
     // `LIMIT` clause below, so it must be an integer. A fractional
     // input like `2.5` would produce `LIMIT 2.5`, which is invalid
@@ -217,12 +216,12 @@ export class DkgMemorySearchManager implements MemorySearchManager {
         'Returning empty result set for this call; lazy re-probe has been scheduled by the resolver, ' +
         'so the next search after the probe lands will proceed normally.',
       );
-      return [];
+      return { hits: [] };
     }
 
     const keywords = query.toLowerCase().split(/\s+/).filter(k => k.length >= 2);
     if (keywords.length === 0) {
-      return [];
+      return { hits: [] };
     }
     const filter = keywords
       .map(k => `CONTAINS(LCASE(STR(?text)), ${sparqlString(k)})`)
@@ -302,15 +301,15 @@ export class DkgMemorySearchManager implements MemorySearchManager {
           .query(plan.sparql, {
             contextGraphId: plan.contextGraphId,
             ...(plan.subGraphName !== undefined ? { subGraphName: plan.subGraphName } : {}),
-            view: plan.view,
-            agentAddress,
+            view: plan.view, agentAddress,
+            ...(options?.caller === 'hook' ? { once: true } : {}), // that caller waits 250 ms
           })
-          .then(r => ({ plan, bindings: extractBindings(r), succeeded: true }))
+          .then(r => ({ plan, bindings: extractBindings(r), succeeded: true, error: undefined as unknown }))
           .catch(err => {
             this.deps.logger?.warn?.(
               `[dkg-memory] ${plan.layer} search failed (cg=${plan.contextGraphId}, view=${plan.view}): ${errorMessage(err)}`,
             );
-            return { plan, bindings: [] as any[], succeeded: false };
+            return { plan, bindings: [] as any[], succeeded: false, error: err as unknown };
           }),
       ),
     );
@@ -393,7 +392,8 @@ export class DkgMemorySearchManager implements MemorySearchManager {
     }
 
     const ranked = Array.from(best.values()).sort((a, b) => b._rank - a._rank);
-    return ranked.slice(0, limit).map(({ _rank, ...rest }) => rest);
+    const unread = settled.filter(s => !s.succeeded).map(s => ({ layer: s.plan.layer, error: s.error }));
+    return { hits: ranked.slice(0, limit).map(({ _rank, ...rest }) => rest), ...unreadLayers(unread) };
   }
 
   async readFile(request: MemoryReadFileRequest): Promise<MemoryReadFileResult> {
