@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { NoChainAdapter, verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
-import {
-  DKG_ONTOLOGY as D, DKGEvent, contextGraphDataGraphUri, contextGraphMetaGraphUri,
-  type SignedAuthorCatalogHeadEnvelopeV1,
-} from '@origintrail-official/dkg-core';
+import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
+import { DKGEvent, type SignedAuthorCatalogHeadEnvelopeV1 } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readinessApplied, readinessHead, readinessTarget } from '../../agent/test/_helpers/private-catalog-readiness-fixture.js';
+import { CURATOR_PEER, GRAPH, MEMBER, startPrivateMember } from '../../agent/test/_helpers/private-member-agent.js';
 import { RFC64_ROLLOUT_DEPLOYMENT, createRfc64RolloutAgentHarness } from '../../agent/test/_helpers/rfc64-rollout-agent-harness.js';
 import type { Rfc64PersistenceV1 } from '../../agent/src/rfc64/persistence-v1.js';
 import { Rfc64PeerRefusedReplayErrorV1 } from '../../agent/src/rfc64/public-catalog-transport-v1.js';
@@ -23,58 +21,13 @@ vi.mock('@origintrail-official/dkg-agent', () => import('../../agent/src/index.j
  * answers and the chain's "no such name" are scripted.
  */
 
-const GRAPH = 'members-only';
-const OWNER = `0x${'4b'.repeat(20)}`;
-const CURATOR_PEER = '12D3KooWHgiPDA9sub2NCvWnCM1hAgK6YcXZYBzi7hALYMHGtgxm';
 const OTHER_MEMBER_PEER = '12D3KooWCbanSuoj9F3KTrfescwN7dRvhkpvJzBYLzrZHKHhycdg';
-const MEMBER = new ethers.Wallet(`0x${'42'.repeat(32)}`);
 
 const h = createRfc64RolloutAgentHarness();
 afterEach(async () => { vi.restoreAllMocks(); await h.cleanup(); });
 
 async function memberNode() {
-  const lookups = vi.fn(async () => new Map());
-  const agent = await h.startAgent({
-    name: 'quiet-private-member',
-    config: {
-      rfc64CatalogDeploymentProfile: RFC64_ROLLOUT_DEPLOYMENT,
-      chainAdapter: Object.assign(new NoChainAdapter(), {
-        resolveContextGraphIdByNameHash: async () => null,
-        contextGraphAuthorityIndexRevisionReader: {
-          resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes: lookups,
-          whenIdle: async () => undefined,
-          readContextGraphAuthorityIndexRevisions: async () => new Map(),
-        },
-      }),
-    },
-  });
-  const member = (await agent.registerAgent('member', {
-    publicKey: ethers.SigningKey.computePublicKey(MEMBER.signingKey.publicKey, true),
-  })).agentAddress.toLowerCase();
-  (Reflect.get(agent, 'localApprovedAgentByCG') as Map<string, string>).set(GRAPH, member);
-  await agent.writeRequesterJoinRequestState(GRAPH, member, {
-    status: 'approved', requestGeneration: `0x${'12'.repeat(32)}`,
-    curatorPeerId: CURATOR_PEER, curatorAgentAddress: OWNER, curatorAuthorityEra: '0',
-  });
-  const facts = (subject: string, rows: [string, string][]) => rows
-    .map(([predicate, object]) => ({ graph: contextGraphMetaGraphUri(GRAPH), subject, predicate, object }));
-  await agent.store.insert([
-    ...facts(contextGraphDataGraphUri(GRAPH), [
-      [D.RDF_TYPE, D.DKG_CONTEXT_GRAPH],
-      [D.DKG_ACCESS_POLICY, '"private"'],
-      [D.DKG_CREATOR, `did:dkg:agent:${CURATOR_PEER}`],
-      [D.DKG_CURATOR, `did:dkg:agent:${OWNER}`],
-      [D.DKG_REGISTRATION_STATUS, '"unregistered"'],
-      [D.DKG_ALLOWED_AGENT, `"${OWNER}"`],
-      [D.DKG_ALLOWED_AGENT, `"${member}"`],
-    ]),
-    ...facts(`did:dkg:agent-delegation:${GRAPH}:${member}`, [
-      [D.DKG_DELEGATION_AGENT, `"${member}"`],
-      [D.DKG_DELEGATION_ISSUED_AT, `"${Date.now() - 1_000}"`],
-      [D.DKG_ALLOWED_DELEGATEE_PEER, `"${agent.peerId}"`],
-    ]),
-  ]);
-
+  const { agent, member, lookups, follow } = await startPrivateMember(h);
   let provenance: ReturnType<ContextGraphReadinessStore['getContextGraphReadinessProvenance']> = null;
   registerProjectSyncedReadinessPersistence({
     agent, log: () => undefined,
@@ -121,12 +74,7 @@ async function memberNode() {
       ...readinessApplied(head), expectedCurrentCatalogHeadDigest: previous?.objectDigest ?? null,
     } as never);
   };
-  // As a join leaves it: subscribed, with the definition, and with nothing proven yet.
-  (Reflect.get(agent, 'subscribedContextGraphs') as Map<string, object>).set(GRAPH, {
-    subscribed: true, pendingMeta: true, metaSynced: true, synced: false, syncMode: 'always-on',
-  });
-  agent.subscribeToContextGraph(GRAPH);
-  await agent.reconcileRfc64CatalogAccessAuthorityV1(GRAPH, undefined, { kind: 'finalized-absence' });
+  await follow();
   const row = () => agent.getSubscribedContextGraphs().get(GRAPH);
   const askedOf = (peer: string) => requests.mock.calls.filter(([input]) => (input as { remotePeerId: string }).remotePeerId === peer).length;
   return { agent, peers, refusing, requests, askedOf, lookups, curatorShares, applies, row, provenance: () => provenance };
