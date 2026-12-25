@@ -1,0 +1,274 @@
+### storage/private-old-stamp-kept
+# the stamp of an earlier version of an asset's private data stays beside the new one; when the new version arrives in parts, a later part can wipe the parts before it
+--- a/packages/storage/src/private-store.ts
++++ b/packages/storage/src/private-store.ts
+@@ -391,7 +391,6 @@
+           // commitment marker. Repeated stores under the SAME commitment fall
+           // through to the append+dedup path below (chunked/retry-safe).
+           await this.deleteRootPrivateSlice(graphUri, rootEntity);
+-          await deleteByPatternWithoutCount(this.store, { graph: graphUri, subject: markerSubject });
+           await this.store.insert([{
+             subject: markerSubject,
+             predicate: PRIVATE_COMMITMENT_PRED,
+
+### storage/embedded-replace-subject-not-saved
+# replacing a record in the embedded store is not written to disk by itself; after a crash the old record is back
+--- a/packages/storage/src/adapters/oxigraph.ts
++++ b/packages/storage/src/adapters/oxigraph.ts
+@@ -448,7 +448,6 @@
+     const update = buildAtomicSubjectReplaceUpdate(graphUri, subject, quads);
+     statements.checkIris.replaceSubject(graphUri, subject, quads);
+     this.writable.update(withReadGraphOperations(update, options));
+-    this.scheduleFlush();
+     this.writeGen.recordWrite(withReadGraphs({ kind: 'graphs', graphs: [graphUri] }, options));
+   }
+ 
+
+### storage/embedded-asset-group-not-saved
+# a group of assets stored in one step in the embedded store is not written to disk by itself; after a crash the assets are gone
+--- a/packages/storage/src/adapters/oxigraph.ts
++++ b/packages/storage/src/adapters/oxigraph.ts
+@@ -386,7 +386,6 @@
+     statements.checkIris.replaceAssetGroup(assets);
+     options?.signal?.throwIfAborted();
+     this.writable.update(withReadGraphOperations(plan.update, options));
+-    this.scheduleFlush();
+     this.writeGen.recordWrite(withReadGraphs({ kind: 'graphs', graphs: plan.graphs }, options));
+   }
+ 
+
+### storage/large-value-delete-skips-stored-copy
+# deleting by a large value without naming a graph no longer finds shared memory's copy, which is kept under a placeholder; the deleted record stays readable
+--- a/packages/storage/src/shared-memory-literal-blob-store.ts
++++ b/packages/storage/src/shared-memory-literal-blob-store.ts
+@@ -361,7 +361,7 @@
+ 
+     // Without a graph constraint, preserve normal deleteByPattern semantics for
+     // inline triples while also deleting the SWM placeholder form.
+-    return [pattern, placeholderPattern];
++    return pattern;
+   }
+ 
+   private async hydrateQueryResult(result: QueryResult, options?: QueryOptions): Promise<QueryResult> {
+
+### storage/gateway-error-taken-as-final
+# a passing 502 or 504 from the store's endpoint counts as a final error; the read is reported as failed instead of tried again later
+--- a/packages/storage/src/store-read-transport-failure.ts
++++ b/packages/storage/src/store-read-transport-failure.ts
+@@ -32,7 +32,7 @@
+   constructor(readonly status: number, message: string) { super(message); }
+ }
+ 
+-const TRANSIENT_READ_STATUS = new Set([408, 429, 502, 503, 504]);
++const TRANSIENT_READ_STATUS = new Set([408, 429, 503]);
+ const TRANSPORT_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN',
+   'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
+ 
+
+### storage/blazegraph-group-error-ignored
+# an error answer of Blazegraph while a group of assets is loaded is ignored and the next step runs; assets can be replaced by nothing or by a part
+--- a/packages/storage/src/adapters/blazegraph.ts
++++ b/packages/storage/src/adapters/blazegraph.ts
+@@ -876,7 +876,6 @@
+     if (responsePolicy === 'bulk group') {
+       // Bulk staging bounds and drains every response before the next write.
+       await deadline.waitFor(readResponseTextBounded(response, 64 * 1024));
+-      if (!response.ok) throw new Error(`Blazegraph bulk group failed (${response.status})`);
+     } else if (!response.ok) {
+       const text = await deadline.waitFor(response.text().catch(() => ''));
+       const excerpt = text.slice(0, responsePolicy === 'insert' ? 200 : 300);
+
+### random-sampling/old-period-length-used
+# a challenge just created is timed with the period length read before it; when the length changes, the node waits or gives up at the wrong block
+--- a/packages/random-sampling/src/prover.ts
++++ b/packages/random-sampling/src/prover.ts
+@@ -540,7 +540,7 @@
+         // A challenge created by this transaction pins the then-effective
+         // duration. Unlike an older challenge, it cannot carry a duration from
+         // a previous epoch's schedule.
+-        observedDurationInBlocks = challenge.proofingPeriodDurationInBlocks;
++        observedDurationInBlocks = status.proofingPeriodDurationInBlocks;
+         suppliedContextGraphId = created.contextGraphId;
+       } catch (err) {
+         if (err instanceof NoEligibleContextGraphError) {
+
+### random-sampling/unreadable-asset-not-paused
+# an asset whose stored description lacks its root entities is not set aside; the node reads it again at every step of the period
+--- a/packages/random-sampling/src/prover.ts
++++ b/packages/random-sampling/src/prover.ts
+@@ -711,7 +711,6 @@
+             chunkId: chunkId.toString(),
+             error: { code: 'KCRootEntitiesNotFoundError', message: err.message.slice(0, 200) },
+           });
+-          this.markDataCorrupted(kaId);
+           return { kind: 'data-corrupted', kaId, cgId, reason: 'meta-graph-bug' };
+         }
+         throw err;
+
+### random-sampling/partial-asset-taken-as-whole
+# an asset of which only a part has arrived is taken as whole; its proof fails and it is reported as damaged instead of as not here yet
+--- a/packages/random-sampling/src/ka-extractor.ts
++++ b/packages/random-sampling/src/ka-extractor.ts
+@@ -606,7 +606,7 @@
+         graph: assertionGraph,
+       }))
+     : [];
+-  if (triples.length !== publicTripleCount) {
++  if (triples.length > publicTripleCount) {
+     throw new KCDataMissingError(cgId, kaId, ual, []);
+   }
+ 
+
+### random-sampling/catalog-stamp-counted
+# statements added to a catalog after publishing are counted in its proof; the root differs and every proof for that catalog fails
+--- a/packages/random-sampling/src/catalog-extractor.ts
++++ b/packages/random-sampling/src/catalog-extractor.ts
+@@ -118,7 +118,7 @@
+ 
+   // Strip the post-publish stamps so the rebuilt set == the producer's
+   // committed set (the on-chain `getCatalogRoot` preimage).
+-  const triples = catalogCommittedLeaves(rawTriples);
++  const triples = rawTriples;
+ 
+   if (triples.length === 0) {
+     throw new CatalogLeavesMissingError(input.contextGraphId, catalogGraph);
+
+### core/language-tag-case-kept
+# a text tagged @EN gives another hash than the @en the store returns; an asset with such a text no longer matches its published root
+--- a/packages/core/src/crypto/term-canon.ts
++++ b/packages/core/src/crypto/term-canon.ts
+@@ -94,7 +94,7 @@
+   // \uXXXX / \t / \U… to raw UTF-8 and re-emits only \ " \n \r escaped).
+   const lex = normalizeEscaping(literal.body);
+ 
+-  if (lang !== undefined) return `"${lex}"@${lang.toLowerCase()}`;
++  if (lang !== undefined) return `"${lex}"@${lang}`;
+   if (dt === undefined || dt === XSD_STRING_DATATYPE) return `"${lex}"`; // plain / xsd:string
+ 
+   try {
+
+### core/float-not-rounded
+# xsd:float values keep double precision when hashed; an asset with such a number no longer matches its published root once read back
+--- a/packages/core/src/crypto/term-canon.ts
++++ b/packages/core/src/crypto/term-canon.ts
+@@ -204,7 +204,6 @@
+ // ── xsd:double / xsd:float ─────────────────────────────────────────────────────
+ function canonDouble(lex: string, isFloat: boolean): string {
+   let n = parseXsdDouble(lex);
+-  if (isFloat) n = Math.fround(n);
+   if (Number.isNaN(n)) return 'NaN';
+   if (n === Infinity) return 'INF';
+   if (n === -Infinity) return '-INF';
+
+### core/large-integer-rewritten
+# a negative integer too large for the store's number type is rewritten although the store keeps it as written; the hash differs from the stored asset's
+--- a/packages/core/src/crypto/term-canon.ts
++++ b/packages/core/src/crypto/term-canon.ts
+@@ -166,7 +166,7 @@
+ function canonIntegerTerm(lex: string): string | null {
+   if (!/^[+-]?\d+$/.test(lex)) return null;     // at most one sign; "+-1" etc. → verbatim
+   const v = BigInt(lex.replace(/^\+/, ''));      // BigInt rejects a leading '+'
+-  if (v < I64_MIN || v > I64_MAX) return null;   // outside i64 → verbatim (xsd:integer included)
++  if (v > I64_MAX) return null;   // outside i64 → verbatim (xsd:integer included)
+   return `"${v.toString()}"^^<${XSD_INTEGER}>`;
+ }
+ 
+
+### core/negative-offset-as-positive
+# a time west of Greenwich (-05:00) is converted as if it lay east; its hash is that of another moment
+--- a/packages/core/src/xsd-date-time.ts
++++ b/packages/core/src/xsd-date-time.ts
+@@ -159,7 +159,7 @@
+   if (rollsToNextDay) days += 1n;
+   const localHour = rollsToNextDay ? 0 : hour;
+   const signedOffsetMinutes = offsetSign === '-'
+-    ? -((offsetHour * 60) + offsetMinute)
++    ? ((offsetHour * 60) + offsetMinute)
+     : (offsetHour * 60) + offsetMinute;
+   const utcMinutes = (localHour * 60) + minute - signedOffsetMinutes;
+   days += BigInt(Math.floor(utcMinutes / 1440));
+
+### core/read-limit-per-piece
+# the limit on what is read from a peer holds for each piece, not for their sum; a peer can send without end and fill the node's memory
+--- a/packages/core/src/bounded-stream-read.ts
++++ b/packages/core/src/bounded-stream-read.ts
+@@ -17,7 +17,7 @@
+   let total = 0;
+   for await (const chunk of stream) {
+     const buf = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk.subarray());
+-    total += buf.length;
++    total = buf.length;
+     if (total > maxBytes) {
+       if ('abort' in stream && typeof (stream as Stream).abort === 'function') {
+         (stream as Stream).abort(new Error('read limit exceeded'));
+
+### core/old-position-in-new-list
+# when a peer's list of records has changed, a sync goes on at the old position instead of at the start; the records before it are never fetched
+--- a/packages/core/src/sync-checkpoint-state.ts
++++ b/packages/core/src/sync-checkpoint-state.ts
+@@ -218,7 +218,7 @@
+     assertOffset(key, responderSessionOffset, 'responder session offset');
+   }
+   const bindingMatches = existing?.manifestDigest === manifestDigest;
+-  const offset = bindingMatches ? existing?.offset ?? 0 : 0;
++  const offset = existing?.offset ?? 0;
+   const rawOffset = responderSessionOffset
+     ?? (bindingMatches ? existing?.responderSessionOffset ?? offset : 0);
+   return {
+
+### query/rate-limit-never-resets
+# a peer that once went over its limit of questions per minute is refused until the node restarts
+--- a/packages/query/src/query-handler.ts
++++ b/packages/query/src/query-handler.ts
+@@ -344,7 +344,7 @@
+     const now = Date.now();
+     let bucket = this.rateBuckets.get(peerId);
+ 
+-    if (!bucket || now >= bucket.resetAt) {
++    if (!bucket) {
+       bucket = { count: 0, resetAt: now + 60_000 };
+       this.rateBuckets.set(peerId, bucket);
+     }
+
+### query/full-answer-called-cut
+# an answer with exactly as many rows as asked for is marked as cut short although nothing is missing
+--- a/packages/query/src/query-handler.ts
++++ b/packages/query/src/query-handler.ts
+@@ -519,7 +519,7 @@
+       operationId: opId,
+       status: 'OK',
+       bindings: JSON.stringify(bindings),
+-      truncated: result.bindings.length > limit,
++      truncated: result.bindings.length >= limit,
+       resultCount: result.bindings.length,
+     };
+   }
+
+### query/row-limit-of-peers-not-applied
+# a peer can ask for any number of rows; the node's own limit of 1,000 no longer holds
+--- a/packages/query/src/query-handler.ts
++++ b/packages/query/src/query-handler.ts
+@@ -164,7 +164,7 @@
+       // conservatively when any imported graph needs unsupported acceptance.
+       const evidenceScope = request.lookupType === 'ENTITY_BY_UAL' ? undefined : contextGraphId;
+       await this.deps.assertReadEvidence?.(evidenceScope);
+-      const limit = Math.min(request.limit ?? DEFAULT_LIMIT, MAX_LIMIT);
++      const limit = request.limit ?? DEFAULT_LIMIT;
+       const timeout = Math.min(request.timeout ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
+       const contextGraphPolicy = this.contextGraphPolicy(contextGraphId);
+ 
+
+### query/rows-merged-by-value-only
+# when published and shared data are answered together, two rows with the same values in different columns count as one; a row is missing
+--- a/packages/query/src/dkg-query-engine.ts
++++ b/packages/query/src/dkg-query-engine.ts
+@@ -1111,7 +1111,7 @@
+ }
+ 
+ function bindingKey(row: Record<string, string>): string {
+-  const entries = Object.entries(row).sort(([a], [b]) => a.localeCompare(b));
++  const entries = Object.values(row).sort((a, b) => a.localeCompare(b));
+   return JSON.stringify(entries);
+ }
+ 
+
