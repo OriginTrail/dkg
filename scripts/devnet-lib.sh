@@ -4,9 +4,8 @@
 # (`. "$REPO_ROOT/scripts/devnet-lib.sh"`), do not execute it.
 #
 # Centralizes the node auth / HTTP / JSON-extraction helpers that were copied
-# (and drifting) across devnet-test-*.sh and devnet-soak.sh. Result accounting
-# (ok/bad/log and the PASS/FAIL counters) is deliberately left in each script:
-# the prefixes differ and devnet-soak.sh uses a timestamped tee-to-logfile log().
+# (and drifting) across devnet-test-*.sh. Result accounting (ok/bad/log and the
+# PASS/FAIL counters) is deliberately left in each script: the prefixes differ.
 #
 # Contract — the sourcing script must export/set before use:
 #   DEVNET_DIR        path to the devnet home (.devnet)
