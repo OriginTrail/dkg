@@ -9,7 +9,7 @@ vi.mock('../src/ui/hooks/useVmReceiptSummary.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/ui/hooks/useVmReceiptSummary.js')>()),
   useVmReceiptSummary: () => ({ summary: null, loading: false, error: null }),
 }));
-import { LayerContent, VerifiableMemoryHeroBanner } from '../src/ui/views/project/components.js';
+import { LayerContent, SubGraphDetailView, VerifiableMemoryHeroBanner } from '../src/ui/views/project/components.js';
 import type { MemoryEntity } from '../src/ui/hooks/useMemoryEntities.js';
 
 function memoryEntity(uri: string, types: string[]): MemoryEntity {
@@ -291,6 +291,57 @@ describe('a memory layer that shows nothing is not called empty before it was re
     expect(container.textContent).toContain(saysEmpty);
     expect(container.textContent).not.toContain('status unavailable');
     expect(retry()).toBeUndefined();
+
+    await act(async () => { root.unmount(); });
+    container.remove();
+  });
+});
+
+describe('a sub-graph page that shows nothing is not called empty before it was read', () => {
+  beforeEach(() => {
+    (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+    document.body.innerHTML = '';
+    vi.stubGlobal('fetch', () => new Promise(() => {}));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['items', 'No entities yet'],
+    ['graph', 'No triples in demo'],
+    ['docs', 'No documents in this layer yet.'],
+  ] as const)('%s tab: loading, then the layer that failed, then empty', async (activeTab, saysEmpty) => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const show = (wm: 'loading' | 'ok', swm: 'loading' | 'error' | 'ok') => act(async () => {
+      root.render(React.createElement(SubGraphDetailView, {
+        slug: 'demo',
+        contextGraphId: 'cg-unread',
+        rawMemory: {
+          entities: new Map(), entityList: [], allTriples: [], graphTriples: [], trustMap: new Map(),
+          counts: { wm: 0, swm: 0, vm: 0, total: 0 }, loading: wm === 'loading', error: null, partial: false,
+          layerStatus: { wm, swm, vm: 'ok' }, canRetry: true, refresh: () => {},
+        } as any,
+        activeTab,
+        onTabChange: () => {},
+        onNodeClick: () => {},
+        onSelectEntity: () => {},
+      }));
+    });
+
+    await show('loading', 'loading');
+    expect(container.textContent).toContain('Loading Working Memory…');
+    expect(container.textContent).not.toContain(saysEmpty);
+
+    await show('ok', 'error');
+    expect(container.textContent).toContain('Shared Working Memory status unavailable.');
+    expect(container.textContent).not.toContain(saysEmpty);
+
+    await show('ok', 'ok');
+    expect(container.textContent).toContain(saysEmpty);
 
     await act(async () => { root.unmount(); });
     container.remove();

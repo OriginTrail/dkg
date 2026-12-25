@@ -364,6 +364,11 @@ export function PublishVmWidget({ count, contextGraphId, onComplete, onResult }:
 export type LayerUnread = 'loading' | 'unavailable';
 export type ReadMemory = Pick<MemoryData, 'layerStatus' | 'loading' | 'error' | 'canRetry' | 'refresh'>;
 
+export function unreadState(memory: ReadMemory, layer: 'wm' | 'swm' | 'vm'): LayerUnread | undefined {
+  const status = memory.layerStatus?.[layer] ?? (memory.loading ? 'loading' : memory.error ? 'error' : 'ok');
+  return status === 'ok' ? undefined : status === 'loading' ? 'loading' : 'unavailable';
+}
+
 /** Said instead of a layer's empty text while it is read, and after a read that failed. */
 export function LayerReadState({ layer, state, memory }: {
   layer: 'wm' | 'swm' | 'vm';
