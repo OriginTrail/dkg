@@ -6,8 +6,8 @@ import { fileURLToPath } from 'node:url';
 
 export const IN_A_ROW = 'all-in-a-row';
 export const MAX_TIMES = 10;
-// GitHub refuses a matrix with more.
-const MOST_JOBS = 256;
+// What one run may start: every suite once (69 networks) and the run in a row, with a little room.
+export const MAX_JOBS = 80;
 // GitHub stops a job after six hours, whatever its own limit says.
 const LONGEST_JOB_MINUTES = 355;
 // Install, download the build, start the network and save the logs.
@@ -122,7 +122,7 @@ export function planJobs(suites, { selection = 'all', times = 1, inARow = false 
   }
   if (inARow) jobs.push(job(IN_A_ROW, suitesInARow(suites), 0, all));
   if (!jobs.length) throw new Error('no suite selected');
-  if (jobs.length > MOST_JOBS) throw new Error(`${jobs.length} jobs are more than GitHub takes (${MOST_JOBS}): name fewer suites, or run them less often`);
+  if (jobs.length > MAX_JOBS) throw new Error(`this would start ${jobs.length} networks, at most ${MAX_JOBS} are allowed: name fewer suites or repeat them less often`);
   return jobs.sort((a, b) => b.minutes - a.minutes);
 }
 

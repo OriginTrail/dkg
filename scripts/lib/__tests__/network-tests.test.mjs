@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import { IN_A_ROW, needsNetwork, planJobs, previousRelease, readSuites, rootScript, selectSuites, suiteCommand, suiteFile, suitesInARow } from '../qa/devnet-suites.mjs';
+import { IN_A_ROW, MAX_JOBS, needsNetwork, planJobs, previousRelease, readSuites, rootScript, selectSuites, suiteCommand, suiteFile, suitesInARow } from '../qa/devnet-suites.mjs';
 import { collectSecrets, createMasker, saveLogs } from '../qa/network-logs.mjs';
 import { annotations, jobResult, nodeStores, runTable, storeProblem, storesInWords, summarizeRun } from '../qa/network-report.mjs';
 
@@ -83,7 +83,12 @@ test('one suite, one suite several times, and all in a row', () => {
   assert.throws(() => planJobs(suites, { selection: 'rfc49' }), /unknown suite: rfc49\. Known: v10-rc-validation/);
   assert.throws(() => planJobs(suites, { selection: 'none' }), /no suite selected/);
   assert.throws(() => planJobs(suites, { selection: '' }), /no suite selected/);
-  assert.throws(() => planJobs(suites, { times: '10' }), /jobs are more than GitHub takes \(256\)/);
+  // Every suite once and the run in a row fit, with a little room; every suite twice does not.
+  const once = planJobs(suites, { inARow: true }).length;
+  assert.ok(once <= MAX_JOBS - 5, `${once} networks leave no room below the limit of ${MAX_JOBS}: raise it`);
+  assert.equal(planJobs(suites, { selection: 'comprehensive', times: '3', inARow: true }).length, 3 * planJobs(suites, { selection: 'comprehensive' }).length + 1);
+  assert.throws(() => planJobs(suites, { times: '2' }), /would start \d+ networks, at most 80/);
+  assert.throws(() => planJobs(suites, { selection: suites.map(({ id }) => id).join(' '), times: '10' }), /at most 80/, 'naming them all is no way around it');
   for (const times of ['0', '11', '1.5', 'x']) assert.throws(() => planJobs(suites, { times }), /whole number from 1 to 10/, times);
 });
 
@@ -144,6 +149,16 @@ test('keys, tokens and addresses do not get into the saved logs; hashes and loop
   ]);
 });
 
+test('a key after its name is masked with a colon, an equals sign or a space between them; sentences and addresses stay readable', () => {
+  const mask = createMasker(), key = 'd5'.repeat(32), address = `0x${'1f'.repeat(20)}`;
+  for (const before of ['--private-key ', 'PRIVATE_KEY ', 'PRIVATE_KEY=', 'adminKey=', 'x-api-key: ', 'signing key: ', 'token ']) {
+    assert.equal(mask(`${before}${key} next`), `${before}<hidden> next`);
+    assert.equal(mask(`${before}0x${key} next`), `${before}<hidden> next`);
+  }
+  assert.equal(mask('token refreshed successfully, private key operations finished'), 'token refreshed successfully, private key operations finished');
+  assert.equal(mask(`Token: ${address}, admin key ${address}`), 'Token: <wallet-1>, admin key <wallet-1>');
+});
+
 test('a network without Blazegraph on nodes 3 and 4 is a problem, also when every suite passed', (t) => {
   const dir = temporary(t);
   for (const [node, backend] of Object.entries({ ...STORES, node4: 'oxigraph' })) write(path.join(dir, node, 'config.json'), JSON.stringify({ store: { backend } }));
@@ -161,7 +176,7 @@ test('a network without Blazegraph on nodes 3 and 4 is a problem, also when ever
   const job = { name: 'one', suites: ['one', 'two'] };
   const result = jobResult({ ...job, reportDirs: [path.join(dir, 'results/suites')], stores, commit: COMMIT, version: '1.2.3', attempt: 1, problem: null });
   assert.deepEqual(result.suites, [{ id: 'one', result: 'PASS', seconds: 90 }, { id: 'two', result: 'NOT_RUN', seconds: 0 }]);
-  const run = summarizeRun([{ name: 'one', suites: ['one'] }], [result], COMMIT);
+  const run = summarizeRun([{ name: 'one', suites: ['one'] }], [result], COMMIT, 'success');
   assert.equal(run.passed, false);
   assert.match(runTable(run), /\| one \| one \| \*\*PASS\*\*; no Blazegraph on node4/);
 });
@@ -172,50 +187,78 @@ const passing = (name, ids, overrides = {}) => ({ name, commit: COMMIT, version:
 test('the table has a row for every planned suite, and only a full set of passes passes', () => {
   const jobs = [{ name: 'a-1', suites: ['a'] }, { name: 'a-2', suites: ['a'] }, { name: 'b', suites: ['b', 'c'] }];
   const good = [passing('a-1', ['a']), passing('a-2', ['a']), passing('b', ['b', 'c'])];
-  const all = summarizeRun(jobs, good, COMMIT);
+  const all = summarizeRun(jobs, good, COMMIT, 'success');
   assert.equal(all.passed, true);
   assert.match(runTable(all), /all passed/);
   assert.ok(runTable(all).includes(`| b | b | PASS | 1.5 | 1.2.3 (${COMMIT.slice(0, 10)}) | 1-2 oxigraph-server, 3-4 blazegraph, 5-6 sparql-http |`));
   assert.ok(runTable(all).includes('| a | 2 of 2 |'));
 
-  const failing = summarizeRun(jobs, [good[0], passing('a-2', [], { attempt: 2, suites: [{ id: 'a', result: 'FAIL:1', seconds: 3 }] })], COMMIT);
+  const failing = summarizeRun(jobs, [good[0], passing('a-2', [], { attempt: 2, suites: [{ id: 'a', result: 'FAIL:1', seconds: 3 }] })], COMMIT, 'success');
   const table = runTable(failing);
   assert.equal(failing.passed, false);
   assert.match(table, /3 of 4 did not pass/);
   assert.match(table, /\*\*FAIL \(exit 1\)\*\*; attempt 2/);
   assert.match(table, /\| c \| b \| \*\*no result from the job\*\*/);
   assert.ok(table.includes('| a | 1 of 2 |'), 'a flake shows');
-  const skipping = summarizeRun([jobs[0]], [passing('a-1', [], { suites: [{ id: 'a', result: 'SKIPPED', seconds: 1 }] })], COMMIT);
+  const skipping = summarizeRun([jobs[0]], [passing('a-1', [], { suites: [{ id: 'a', result: 'SKIPPED', seconds: 1 }] })], COMMIT, 'success');
   assert.match(runTable(skipping), /\*\*SKIPPED \(could not test anything\)\*\*/);
 
   for (const result of ['FAIL:3', 'SKIPPED', 'CANCELLED', 'NOT_RUN', 'MISSING', 'RUNNING']) {
-    assert.equal(summarizeRun([jobs[0]], [passing('a-1', [], { suites: [{ id: 'a', result, seconds: 1 }] })], COMMIT).passed, false, result);
+    assert.equal(summarizeRun([jobs[0]], [passing('a-1', [], { suites: [{ id: 'a', result, seconds: 1 }] })], COMMIT, 'success').passed, false, result);
   }
-  assert.equal(summarizeRun([jobs[0]], [passing('a-1', ['a'], { commit: 'b'.repeat(40) })], COMMIT).passed, false, 'another commit');
-  assert.equal(summarizeRun([], [], COMMIT).passed, false, 'nothing ran');
+  assert.equal(summarizeRun([jobs[0]], [passing('a-1', ['a'], { commit: 'b'.repeat(40) })], COMMIT, 'success').passed, false, 'another commit');
+  assert.equal(summarizeRun([], [], COMMIT, 'success').passed, false, 'nothing ran');
 });
 
 test('an advisory suite that fails is marked and warns, a required one fails the run', () => {
   const jobs = [{ name: 'a', suites: ['a'], advisory: false }, { name: 'b', suites: ['b'], advisory: true }];
   const failed = { suites: [{ id: 'b', result: 'FAIL:1', seconds: 3 }] };
-  const warned = summarizeRun(jobs, [passing('a', ['a']), passing('b', [], failed)], COMMIT);
+  const warned = summarizeRun(jobs, [passing('a', ['a']), passing('b', [], failed)], COMMIT, 'success');
   assert.equal(warned.passed, true);
   assert.match(runTable(warned), /1 of 2 did not pass, none of them required/);
   assert.match(runTable(warned), /\| b \| b \| \*\*FAIL \(exit 1\)\*\*; only a warning \|/);
   assert.deepEqual(annotations(warned), ['::warning title=b::FAIL (exit 1)']);
-  const lost = summarizeRun(jobs, [passing('b', ['b'])], COMMIT);
+  // GitHub calls a job with continue-on-error a success, so a job that decides must have failed or been cancelled.
+  for (const networkResult of ['failure', 'cancelled']) {
+    const ended = summarizeRun(jobs, [passing('a', ['a']), passing('b', [], failed)], COMMIT, networkResult);
+    assert.equal(ended.passed, false, networkResult);
+    assert.doesNotMatch(runTable(ended), /none of them required/);
+    assert.ok(runTable(ended).includes(`**The jobs of this run ended as "${networkResult}".**`));
+  }
+  // The other way round: a required suite that failed fails the run, even if GitHub said otherwise.
+  assert.equal(summarizeRun([{ ...jobs[1], advisory: false }], [passing('b', [], failed)], COMMIT, 'success').passed, false);
+  const lost = summarizeRun(jobs, [passing('b', ['b'])], COMMIT, 'success');
   assert.equal(lost.passed, false);
   assert.match(annotations(lost)[0], /^::error title=a::no result from the job/);
-  assert.equal(summarizeRun([jobs[1]], [passing('b', ['b'])], COMMIT).passed, false, 'nothing that decides ran');
+  assert.equal(summarizeRun([jobs[1]], [passing('b', ['b'])], COMMIT, 'success').passed, false, 'nothing that decides ran');
 });
 
-test('the summary command fails the run when a job left no result', (t) => {
+test('a result file of an earlier attempt does not pass a run whose jobs did not end well', () => {
+  const jobs = [{ name: 'a', suites: ['a'] }, { name: 'b', suites: ['b'] }];
+  // Job b ran again and was cancelled before it could replace the file of its first attempt.
+  const files = [passing('a', ['a']), passing('b', ['b'])];
+  for (const networkResult of ['cancelled', 'failure', 'skipped', undefined]) {
+    const run = summarizeRun(jobs, files, COMMIT, networkResult);
+    assert.equal(run.passed, false, networkResult);
+    assert.doesNotMatch(runTable(run), /all passed/);
+    assert.ok(runTable(run).includes(`**The jobs of this run ended as "${networkResult}".**`));
+  }
+  // "Re-run failed jobs": a keeps its file, b replaced its own, and GitHub calls the whole a success.
+  const again = summarizeRun(jobs, [files[0], passing('b', ['b'], { attempt: 2 })], COMMIT, 'success');
+  assert.equal(again.passed, true);
+  assert.match(runTable(again), /all passed[^]*\| b \| b \| PASS; attempt 2 \|/);
+  assert.doesNotMatch(runTable(again), /ended as/);
+});
+
+test('the summary command fails the run when a job left no result or did not end well', (t) => {
   const dir = temporary(t);
   write(path.join(dir, 'results/a.json'), JSON.stringify(passing('a', ['a'])));
-  const summary = (jobs) => spawnSync(process.execPath, [path.join(root, 'scripts/devnet-network-job.mjs'), 'summary', 'results'], {
-    cwd: dir, encoding: 'utf8', env: { ...process.env, JOBS: JSON.stringify(jobs), COMMIT, GITHUB_STEP_SUMMARY: path.join(dir, 'summary.md') } });
+  const summary = (jobs, NETWORK_RESULT = 'success') => spawnSync(process.execPath, [path.join(root, 'scripts/devnet-network-job.mjs'), 'summary', 'results'], {
+    cwd: dir, encoding: 'utf8', env: { ...process.env, JOBS: JSON.stringify(jobs), COMMIT, NETWORK_RESULT, GITHUB_RUN_ATTEMPT: '2', GITHUB_STEP_SUMMARY: path.join(dir, 'summary.md') } });
   assert.equal(summary([{ name: 'a', suites: ['a'] }]).status, 0);
   assert.equal(summary([{ name: 'a', suites: ['a'] }, { name: 'b', suites: ['b'] }]).status, 1);
+  assert.equal(summary([{ name: 'a', suites: ['a'] }], 'cancelled').status, 1);
+  assert.equal(summary([{ name: 'a', suites: ['a'] }], '').status, 1, 'the workflow has to say how the jobs ended');
   assert.match(fs.readFileSync(path.join(dir, 'summary.md'), 'utf8'), /1 of 2 did not pass/);
 });
 
@@ -328,6 +371,13 @@ test('the workflow starts by hand or in the nightly, reads only, needs no secret
       assert.doesNotMatch(step.run ?? '', /\$\{\{/, step.name);
     }
   }
+  assert.ok(workflow.on.workflow_dispatch.inputs.times.description.includes(`at most ${MAX_JOBS} networks`));
+  const table = workflow.jobs.summary.steps.find(({ name }) => name === 'Write the table');
+  assert.equal(table.env.NETWORK_RESULT, '${{ needs.network.result }}');
+  // The commit that was checked out: GITHUB_SHA can be the id of an annotated tag.
+  assert.match(workflow.jobs.build.steps.find(({ id }) => id === 'checkout').run, /git rev-parse HEAD/);
+  assert.equal(workflow.jobs.build.outputs.commit, '${{ steps.checkout.outputs.commit }}');
+  assert.doesNotMatch(source, /\$GITHUB_SHA|github\.sha/);
   const { env, steps } = workflow.jobs.network;
   assert.deepEqual(Object.fromEntries(Object.entries(env).filter(([name]) => name.startsWith('DEVNET_'))), {
     DEVNET_ENABLE_PUBLISHER: '1', DEVNET_RPC_BUDGET: 'shipped', DEVNET_BLAZEGRAPH_PORT: '19999', DEVNET_NODE_READY_TIMEOUT: '600', DEVNET_REQUIRE_ALL_BACKENDS: '1' });

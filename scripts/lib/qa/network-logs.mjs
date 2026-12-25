@@ -43,6 +43,12 @@ export function collectSecrets(devnetDir) {
   return [...found];
 }
 
+const KEY_NAME = '(?:(?:private|admin|api|signing)[-_ ]?key|secret|mnemonic|password|token)';
+// An address after such a name is not hidden here: it gets its label.
+const NAMED_KEY = new RegExp(`(${KEY_NAME}\\\\?["']?\\s*[:=]\\s*\\\\?["']?)(?!<hidden>|0x[0-9a-f]{40}\\b)[^\\s"'\\\\,}]{8,}`, 'gi');
+// With only a space between them, the value has to look like a key: "token refreshed" is a sentence.
+const NAMED_KEY_AFTER_SPACE = new RegExp(`(${KEY_NAME}\\s+["']?)(?!0x[0-9a-f]{40}\\b)[\\w-]{20,}`, 'gi');
+
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** A function that masks one line. */
@@ -59,7 +65,8 @@ export function createMasker(secrets = []) {
   return (line) => (exact ? line.replace(exact, '<hidden>') : line)
     .replace(/dkg_at_[\w-]+/g, '<hidden>')
     .replace(/\b(bearer\s+)(?!<hidden>)[^\s"'\\]+/gi, '$1<hidden>')
-    .replace(/((?:private[-_ ]?key|secret|mnemonic|password|token)\\?["']?\s*[:=]\s*\\?["']?)(?!<hidden>)[^\s"'\\,}]{8,}/gi, '$1<hidden>')
+    .replace(NAMED_KEY, '$1<hidden>')
+    .replace(NAMED_KEY_AFTER_SPACE, '$1<hidden>')
     // An address, plain or padded to 32 bytes as in chain logs. Hashes stay: they are needed to follow a transaction.
     .replace(/0x(?:0{24})?([0-9a-f]{40})(?![0-9a-f])/gi, (all, address) => /^0+$/.test(address) ? all : label('wallet', address))
     .replace(/(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.]*\d)/g, (ip) =>

@@ -298,7 +298,9 @@ gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
 ```
 
 - **One suite several times** (`times`, up to 10) tells a flake from a defect: the
-  table says how often it passed.
+  table says how often it passed. One run starts at most 80 networks: all suites once
+  need 69 and the run in a row one more; the suites of a release run need 22, so they
+  can run three times.
 - **In a row** (`in_a_row`) runs all suites on one network: first
   `devnet-comprehensive.sh` without any selection, with its complete report, then
   the extras marked `inARow`. Some defects only show on a network that has been used for a while,
@@ -319,8 +321,17 @@ gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
   another store.
 - **The result** is one table on the page of the run: suite, result, minutes,
   version and commit, and the store of each node. A suite without a result counts
-  as failed. The table is kept for 14 days and the logs for 7, with keys, tokens
-  and addresses masked (an address keeps one label in all logs of a job).
+  as failed, and so does a run in which any job did not end well, whatever its rows
+  say. "Re-run failed jobs" keeps the results of the jobs that passed. The table is
+  kept for 14 days and the logs for 7.
+- **Masked in the logs:** the values in the network's own key and token files; what
+  follows `Bearer`, or a name like private key, admin key, API key, secret, password or
+  token; agent tokens; wallet addresses that start with `0x`; IPv4 addresses, and IPv6
+  addresses in the form `/ip6/…`. An address keeps one label in all logs of a job.
+  **Not masked:** a key that a suite makes up and prints without such a name,
+  the words of a mnemonic, addresses without `0x` or inside call data, IPv6 addresses in
+  brackets, peer ids and transaction hashes. All of them belong to a network that is
+  gone when the job ends.
 
 The versions before this workflow have no list of suites, so it cannot test them.
 Everybody can read its logs: never run it with a fix that is not public yet.
