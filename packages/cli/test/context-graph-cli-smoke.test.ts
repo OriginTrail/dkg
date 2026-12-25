@@ -41,7 +41,8 @@ describe.sequential('context-graph CLI smoke', () => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
       requests.push({ url: req.url, body });
 
-      if (body.subGraphName === 'duplicate') {
+      // The daemon answers 200 for a sub-graph that is there already; older ones refused it.
+      if (body.subGraphName === 'refused-duplicate') {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Sub-graph already exists' }));
         return;
@@ -98,7 +99,7 @@ describe.sequential('context-graph CLI smoke', () => {
     }]);
   });
 
-  it('treats an already-registered sub-graph as success', async () => {
+  it('treats an older daemon\'s "already exists" refusal as success', async () => {
     const env = { ...process.env, DKG_HOME: dkgHome, DKG_API_PORT: apiPort };
 
     const result = await execFileAsync('node', [
@@ -106,10 +107,10 @@ describe.sequential('context-graph CLI smoke', () => {
       'context-graph',
       'create-sub-graph',
       'research',
-      'duplicate',
+      'refused-duplicate',
     ], { env });
 
-    expect(result.stdout).toContain('Sub-graph "duplicate" already exists in context graph "research"');
+    expect(result.stdout).toContain('Sub-graph "refused-duplicate" already exists in context graph "research"');
     expect(result.stderr).toBe('');
   });
 
