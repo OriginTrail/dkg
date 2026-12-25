@@ -159,7 +159,7 @@ export function respondAssertionCodeError(res: RequestContext["res"], e: any): b
  * VM publishing keeps its own mapping so chain failures remain server errors.
  */
 export function classifyAssertionError(e: any, context?: PromoteRecoveryContext): AssertionFailureResponse {
-  if (context?.phase === 'wm-discard' && e?.code === 'LEGACY_KA_READ_ONLY') {
+  if ((context?.phase === 'wm-discard' || context?.phase === 'wm-import-file') && e?.code === 'LEGACY_KA_READ_ONLY') {
     return { status: 409, body: { error: e.message, code: e.code } };
   }
   const recovery = classifyPromoteRecoveryError(e, context);
