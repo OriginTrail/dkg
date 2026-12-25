@@ -495,6 +495,9 @@ describe('knowledge asset read model — ordinal cache', () => {
             const expected = await referenceKaList(log.store, contextGraphId, view);
             const context = `seed ${seed} step ${step} ${view} graph ${contextGraphId}`;
             expect(await cached.readContextGraphKaList(contextGraphId, { view }), context).toEqual(expected);
+            expect(await cached.readContextGraphKaListEnd(contextGraphId, { view }), context).toEqual(expected && {
+              count: BigInt(expected.kaIds.length), lastKaId: expected.kaIds.at(-1), blockNumber: expected.throughBlockNumber,
+            });
             if (expected === undefined) {
               stats.refused += 1;
               await expect(cached.readContextGraphKaAt(contextGraphId, 0n, { view }), context)

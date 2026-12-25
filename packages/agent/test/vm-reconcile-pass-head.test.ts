@@ -9,22 +9,27 @@ import {
   createVmReconcilePassHead,
   VM_RECONCILE_LIVE_COUNT_MAX_AGE_MS,
   VmReconcileLiveCounts,
-  type VmReconcileHeadOnDemand,
 } from '../src/internal/vm-reconcile-pass-head.js';
 import { VmReconcileQueueClosedError } from '../src/vm-reconcile-service.js';
 
 const CG = 'graph-a';
+
+/** The index's answer for a graph whose assets carry their positions as ids. */
+const listOf = (count: bigint, blockNumber: number): IndexedContextGraphCount => (
+  { count, lastKaId: count === 0n ? undefined : count - 1n, blockNumber }
+);
 
 function fixture() {
   const clock = { now: 0 };
   const state = {
     live: 10n,
     head: 1_000,
-    indexed: { count: 10n, blockNumber: 990 } as IndexedContextGraphCount | undefined,
+    indexed: listOf(10n, 990) as IndexedContextGraphCount | undefined,
     current: true,
   };
   const chain = {
     getContextGraphKCCount: vi.fn(async (_id: bigint) => state.live),
+    getContextGraphKCAt: vi.fn(async (_id: bigint, index: bigint, _listed?: IndexedContextGraphCount) => index),
     getIndexedContextGraphKCCount: vi.fn(async (_id: bigint) => state.indexed),
     getBlockNumber: vi.fn(async () => state.head),
   };
@@ -46,8 +51,7 @@ describe('VM reconcile pass head', () => {
     const first = f.pass();
     expect(await first.getKCCount(7n)).toBe(10);
     expect(await first.getHeadBlock()).toBe(1_000);
-    expect(first.forOrdinals(1_000)).toBe(1_000);
-    expect(f.chain.getIndexedContextGraphKCCount).not.toHaveBeenCalled();
+    expect(first.forOrdinals(1_000).countedAt).toBe(1_000);
 
     for (let count = 0; count < 5; count += 1) {
       const next = f.pass();
@@ -59,26 +63,34 @@ describe('VM reconcile pass head', () => {
     expect(f.chain.getBlockNumber).toHaveBeenCalledTimes(1);
   });
 
-  it('follows the index when it has walked further registrations', async () => {
+  it('asks the chain once when the index has walked further registrations', async () => {
     const f = fixture();
     await f.pass().getKCCount(7n);
-    f.state.indexed = { count: 12n, blockNumber: 1_010 };
-    const next = f.pass();
-    expect(await next.getKCCount(7n)).toBe(12);
-    expect(await next.getHeadBlock()).toBe(1_010);
-    expect(f.chain.getContextGraphKCCount).toHaveBeenCalledTimes(1);
+    f.state.live = 13n;
+    f.state.indexed = listOf(12n, 1_010);
+    // The chain has one more: the index is behind, or has missed one.
+    expect(await f.pass().getKCCount(7n)).toBe(13);
+    f.state.indexed = listOf(13n, 1_020);
+    expect(await f.pass().getKCCount(7n)).toBe(13);
+    expect(f.chain.getContextGraphKCCount).toHaveBeenCalledTimes(3);
+    const agreed = f.pass();
+    expect(await agreed.getKCCount(7n)).toBe(13);
+    expect(await agreed.getHeadBlock()).toBe(1_020);
+    expect(f.chain.getContextGraphKCCount).toHaveBeenCalledTimes(3);
   });
 
-  it('asks the chain again after news of the graph, once', async () => {
+  it('asks the chain again after news of the graph, until the index has it too', async () => {
     const f = fixture();
     await f.pass().getKCCount(7n);
     f.liveCounts.expire(CG);
     f.state.live = 11n;
     expect(await f.pass().getKCCount(7n)).toBe(11);
     expect(f.chain.getContextGraphKCCount).toHaveBeenCalledTimes(2);
-    f.state.indexed = { count: 11n, blockNumber: 1_001 };
+    f.state.indexed = listOf(11n, 1_001);
+    // The index had not walked the new asset yet: once more, until both agree.
     expect(await f.pass().getKCCount(7n)).toBe(11);
-    expect(f.chain.getContextGraphKCCount).toHaveBeenCalledTimes(2);
+    expect(await f.pass().getKCCount(7n)).toBe(11);
+    expect(f.chain.getContextGraphKCCount).toHaveBeenCalledTimes(3);
   });
 
   it('keeps a count due when the news arrives while the chain answers', async () => {
@@ -86,6 +98,7 @@ describe('VM reconcile pass head', () => {
     let answer!: (count: bigint) => void;
     f.chain.getContextGraphKCCount.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
     const overtaken = f.pass().getKCCount(7n);
+    await vi.waitFor(() => expect(f.chain.getContextGraphKCCount).toHaveBeenCalledOnce());
     f.liveCounts.expire(CG);
     answer(10n);
     expect(await overtaken).toBe(10);
@@ -96,7 +109,7 @@ describe('VM reconcile pass head', () => {
   it('asks the chain while the index says less than the chain already did', async () => {
     const f = fixture();
     await f.pass().getKCCount(7n);
-    f.state.indexed = { count: 9n, blockNumber: 980 };
+    f.state.indexed = listOf(9n, 980);
     const behind = f.pass();
     expect(await behind.getKCCount(7n)).toBe(10);
     expect(await behind.getHeadBlock()).toBe(1_000);
@@ -130,7 +143,7 @@ describe('VM reconcile pass head', () => {
   it('asks the chain for a graph whose name was bound to another on-chain graph', async () => {
     const f = fixture();
     await f.pass().getKCCount(7n);
-    f.state.indexed = { count: 40n, blockNumber: 990 };
+    // Both lists look the same, but nobody has compared this one.
     f.state.live = 41n;
     expect(await f.pass().getKCCount(8n)).toBe(41);
     expect(f.chain.getContextGraphKCCount).toHaveBeenLastCalledWith(8n);
@@ -171,7 +184,7 @@ describe('VM reconcile pass head', () => {
     const pass = f.pass();
     await pass.getKCCount(7n);
     const headBlock = await pass.getHeadBlock();
-    const head = () => pass.forOrdinals(headBlock) as VmReconcileHeadOnDemand;
+    const head = () => pass.forOrdinals(headBlock);
     expect(head().countedAt).toBe(990);
     expect(f.chain.getBlockNumber).not.toHaveBeenCalled();
     expect(await Promise.all([head().read(), head().read()])).toEqual([1_000, 1_000]);
@@ -183,7 +196,21 @@ describe('VM reconcile pass head', () => {
     const f = fixture();
     const pass = f.pass();
     await pass.getKCCount(7n);
-    expect(pass.forOrdinals(await pass.getHeadBlock())).toBe(1_000);
+    const head = pass.forOrdinals(await pass.getHeadBlock());
+    expect([head.countedAt, await head.read()]).toEqual([1_000, 1_000]);
+    expect(f.chain.getBlockNumber).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads a position again after a fetch from a peer, for a reorg can have put another asset there', async () => {
+    const f = fixture();
+    const pass = f.pass();
+    await pass.getKCCount(7n);
+    const { kaIdAt } = pass.forOrdinals(await pass.getHeadBlock());
+    expect(await kaIdAt(7n, 9)).toBe(9n);
+    // That one was read together with the count.
+    expect(f.chain.getContextGraphKCAt).toHaveBeenCalledExactlyOnceWith(7n, 9n);
+    f.chain.getContextGraphKCAt.mockResolvedValue(90n);
+    expect(await kaIdAt(7n, 9)).toBe(90n);
   });
 
   it('tells the pass why it has no head block, but not that its graph was rebound', async () => {
@@ -205,7 +232,7 @@ describe('VM reconcile pass head', () => {
     await pass.getKCCount(7n);
     const refusal = new Error('local budget');
     f.chain.getBlockNumber.mockRejectedValueOnce(refusal);
-    const head = () => (pass.forOrdinals(990) as VmReconcileHeadOnDemand).read();
+    const head = () => pass.forOrdinals(990).read();
     expect(await Promise.allSettled([head(), head()])).toEqual([
       { status: 'rejected', reason: refusal }, { status: 'rejected', reason: refusal },
     ]);

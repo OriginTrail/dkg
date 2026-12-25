@@ -812,15 +812,16 @@ describe('core VM-promotion guarantees', () => {
       (internals as any).reconcileStorageAckCopy = async () => false;
       await seedCopy(internals.store, { namespace: 'watched-cg', n: 10, ageMs: 2 * HOUR });
       const scheduling = internals.ensureVmReconcileScheduling();
-      const lastCount = () => scheduling.liveCounts.current('watched-cg', 55n);
-      await scheduling.liveCounts.read('watched-cg', 55n, async () => 1);
-      expect(lastCount()).toBe(1);
+      const listed = { count: 1n, lastKaId: 10n, blockNumber: 100 };
+      const agreed = () => scheduling.liveCounts.agreedOn('watched-cg', 55n, listed);
+      scheduling.liveCounts.compare('watched-cg', 55n)(listed);
+      expect(agreed()).toBe(true);
       const swept: unknown[] = [];
-      vi.spyOn(scheduling, 'triggerPeriodic').mockImplementation((key) => { swept.push([key, lastCount()]); });
+      vi.spyOn(scheduling, 'triggerPeriodic').mockImplementation((key) => { swept.push([key, agreed()]); });
 
       await internals.runVmPromotionAudit();
 
-      expect(swept).toEqual([['watched-cg', undefined]]);
+      expect(swept).toEqual([['watched-cg', false]]);
     });
 
     it('stamps a copy chain-absent only on a second observation, past the TTL', async () => {
