@@ -87,6 +87,10 @@ it('lists a publish that reached the chain with its transaction hash', async () 
       },
     } as DkgConfig, Date.now(), resolveShutdownPolicy(undefined));
 
+    // The queue's publishers are handed the same bus, so that a queued publish is listed too.
+    await vi.waitFor(() => expect(mocks.startPublisherRuntimeWithOutcome).toHaveBeenCalled());
+    expect(mocks.startPublisherRuntimeWithOutcome.mock.calls[0]![0].eventBus).toBe(eventBus);
+
     const result = await publishOn(eventBus);
     expect(result.status).toBe('confirmed');
 
