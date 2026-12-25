@@ -366,7 +366,7 @@ const KA_HIGH_WATER_DEFAULT_PAGE_SIZE = 2_000;
 
 export { CG_REGISTRY_REORG_BUFFER_BLOCKS } from './evm-adapter-constants.js';
 import { CG_REGISTRY_REORG_BUFFER_BLOCKS } from './evm-adapter-constants.js';
-import { createBuyerAccountScan, createBuyerGrantScan } from './buyer-account-scan.js';
+import { createBuyerGrantScan } from './buyer-grant-scan.js';
 
 // Keep generic Hub binding invalidation responsive for read paths while still
 // replacing four hidden ethers subscription pollers with one owned log poller.
@@ -871,9 +871,8 @@ export class EVMChainAdapterBase {
   protected static readonly SIGNER_IDENTITY_ID_ZERO_TTL_MS = SIGNER_IDENTITY_ID_ZERO_TTL_MS;
 
   protected readonly pcaReadCache = new PcaReadCache();
-  /** The marketplace's `BuyerAdded` scans (see `createBuyerAccountScan` and `createBuyerGrantScan`). */
-  protected readonly buyerAccountScan = createBuyerAccountScan();
-  protected readonly buyerGrantScan = createBuyerGrantScan();
+  /** The marketplace's scan of the grants to a buyer. */
+  protected readonly buyerGrantScan: ReturnType<typeof createBuyerGrantScan>;
 
   /**
    * #1583 — resolved-address memo for `resolveContract`. Caches the Hub-resolved
@@ -1548,6 +1547,7 @@ export class EVMChainAdapterBase {
     this.tokenAddress = config.tokenAddress ? ethers.getAddress(config.tokenAddress) : undefined;
     this.chainId = config.chainId ?? 'evm:31337';
     this.feeFloor = chainFeeFloor(numericChainIdOf(this.chainId));
+    this.buyerGrantScan = createBuyerGrantScan(this.chainId, config.buyerGrantsFile);
     this.contextGraphRegistryScanCursor = new ContextGraphRegistryScanCursor({
       chainId: this.chainId,
       deploymentId: this.deploymentId,
