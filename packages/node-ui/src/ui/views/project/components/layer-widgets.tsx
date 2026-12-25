@@ -274,7 +274,10 @@ function PcaFeeNote() {
 
 /** SWM → VM publish CTA. Consumes the PCA spend-gate (`useVmPublishGate`) for the DANGER
  *  gate + the eligibility chip, and owns the confirmed post-publish discount badge (B8). */
-export function PublishVmWidget({ count, contextGraphId, onComplete, onResult }: LayerActionProps) {
+export function PublishVmWidget({ count, contextGraphId, onComplete, onResult, onDiscount }: LayerActionProps & {
+  /** Lifts the confirmed discount to the parent strip, beside the outcome `onResult` lifts. */
+  onDiscount?: (covered: ConvictionCostCovered | null) => void;
+}) {
   const [costCovered, setCostCovered] = useState<ConvictionCostCovered | null>(null);
   const { busy, outcome, run } = useLayerAction(onResult, onComplete);
   // Pure-policy hook: gate decision + resolved eligibility. ALL presentation lives here.
@@ -293,6 +296,7 @@ export function PublishVmWidget({ count, contextGraphId, onComplete, onResult }:
     void run(
       async () => {
         setCostCovered(null);
+        onDiscount?.(null);
         // SWM -> VM: publish each shared assertion as ONE Knowledge Asset (Design B) via the
         // per-assertion vm/publish path. No pre-register: the daemon runs preconditions first
         // and only auto-registers on its CG_NOT_REGISTERED retry, so a doomed publish never
@@ -301,7 +305,10 @@ export function PublishVmWidget({ count, contextGraphId, onComplete, onResult }:
         // Shared batch loop (api.ts publishAssertionsToVm) — uniform partial/error accounting.
         const r = await publishAssertionsToVm(contextGraphId, assertions);
         // B8 (#1365 r3) — the CONFIRMED discount aggregated across the BATCH. Absent → hidden.
-        if (r.published > 0) setCostCovered(r.convictionCostCovered ?? null);
+        if (r.published > 0) {
+          setCostCovered(r.convictionCostCovered ?? null);
+          onDiscount?.(r.convictionCostCovered ?? null);
+        }
         else if (assertions.length === 0) return succeeded('Nothing to publish — promote assertions to Shared Memory first.');
         return publishOutcome(r, { failedNoun: 'assertion' });
       },
@@ -309,7 +316,7 @@ export function PublishVmWidget({ count, contextGraphId, onComplete, onResult }:
       // describePromoteError → null for publish errors). Never says "an assertion".
       (err: any) => err?.message ?? 'Action failed',
     );
-  }, [contextGraphId, run, gate.blocked]);
+  }, [contextGraphId, run, gate.blocked, onDiscount]);
 
   if (count === 0) return null;
 
@@ -373,7 +380,13 @@ export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCou
   // N triples" feedback survives that widget unmounting the instant the acted-on layer
   // empties (entityCount → 0) and the strip swaps to the empty state.
   const [lastAction, setLastAction] = useState<ActionOutcome | null>(null);
-  const actionResult = lastAction && <LayerActionFeedback outcome={lastAction} />;
+  const [lastDiscount, setLastDiscount] = useState<ConvictionCostCovered | null>(null);
+  const actionResult = lastAction && (
+    <div>
+      <LayerActionFeedback outcome={lastAction} />
+      <DiscountAppliedBadge convictionCostCovered={lastDiscount} />
+    </div>
+  );
   if (entityCount === 0) {
     return (
       <div className="v10-layer-widgets-strip empty">
@@ -406,7 +419,7 @@ export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCou
         <div className="v10-layer-widgets-strip-action">
           {layer === 'wm'
             ? <PromoteWidget count={actionEntityCount} contextGraphId={contextGraphId} onComplete={onComplete} onResult={setLastAction} />
-            : <PublishVmWidget count={actionEntityCount} contextGraphId={contextGraphId} onComplete={onComplete} onResult={setLastAction} />}
+            : <PublishVmWidget count={actionEntityCount} contextGraphId={contextGraphId} onComplete={onComplete} onResult={setLastAction} onDiscount={setLastDiscount} />}
         </div>
       )}
     </div>

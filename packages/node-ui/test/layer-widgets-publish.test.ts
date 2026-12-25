@@ -556,6 +556,21 @@ describe('LayerWidgetStrip — action-result survives the widget unmount (OVzK3)
     await unmount();
   });
 
+  it('keeps the discount badge with the result line after publish empties the swm layer', async () => {
+    apiMocks.publishAssertionsToVm.mockResolvedValue({
+      published: 1, total: 1, partial: 0, failures: [],
+      convictionCostCovered: { accountId: '7', epoch: 1284, baseCost: '1000', discountedCost: '700', drawnFromEpoch: '700', drawnFromTopUp: '0' },
+    });
+    const { container, unmount } = await render(React.createElement(StripHarness, { layer: 'swm' }));
+    await clickBtn(container, 'widget-publish-vm-btn');
+    for (let i = 0; i < 40 && !container.querySelector('[data-testid="layer-action-result"]'); i++) await flush();
+    expect(container.querySelector('[data-testid="widget-publish-vm-btn"]')).toBeNull();
+    const badges = container.querySelectorAll('[data-testid="pca-discount-badge"]');
+    expect(badges).toHaveLength(1);
+    expect(badges[0].textContent).toContain('Discount applied — −30% via PCA #7');
+    await unmount();
+  });
+
   it('marks a partial publish as a warning, and keeps the warning after the widget unmounts', async () => {
     apiMocks.listAssertions.mockResolvedValue([{ name: 'a', graphUri: 'g' }, { name: 'b', graphUri: 'g2' }]);
     apiMocks.publishAssertionsToVm.mockResolvedValue({ published: 1, total: 2, partial: 1, partialError: 'registry write pending', failures: [] });
