@@ -61,6 +61,8 @@ interface MissingAsset {
 interface MissingAssetPeer {
   /** When it was last asked for an older missing asset. */
   turnAt: number;
+  /** When it was last asked for an asset of an author that lives on it. */
+  ownAt: number;
   /** Set while it gives no answer: when it is asked again. */
   askAgainAt: number;
   /** How many pauses in a row it has had for that. */
@@ -96,9 +98,10 @@ interface MissingAssetGraph {
  * that does not have an asset is not asked for it again for half the time the asset
  * was missing then, up to six hours.
  *
- * Every second turn goes to the node of an asset's own author, if one is due: first
- * for an asset that it was never asked for, then for the one asked for the longest
- * time ago. So an author who is back for a short time is asked for the author's own.
+ * Every second turn goes to the node of an asset's own author, if one is due: to the
+ * node that waited longest for such a turn, first for an asset that it was never asked
+ * for, then for the one asked for the longest time ago. So an author who is back for a
+ * short time is asked for the author's own, also beside the node of many other authors.
  *
  * A peer that has one of these assets may have more: that begins a delivery. Twenty
  * questions to it are due at once, and twenty more with each further find. They use no
@@ -142,6 +145,7 @@ export class VmRecoveryMissingAssets {
       else {
         graph.turns -= 1;
         graph.authorNext = !this.options.agentsOnPeer?.(peerId).has(asset.author);
+        if (!graph.authorNext) peer.ownAt = now;
       }
       const left = graph.plan.get(slotKey(target))?.filter((planned) => planned !== peerId) ?? [];
       if (left.length > 0) graph.plan.set(slotKey(target), left);
@@ -220,12 +224,12 @@ export class VmRecoveryMissingAssets {
       const keys = due(peerId, (asset) => now >= askAgainFrom(asset, peerId)).map(([key]) => key);
       if (keys.length > 0) queues.push({ peerId, keys: askAgainAt > 0 ? keys.slice(0, 1) : keys });
     }
-    let authors = peers.flatMap(({ peerId, askAgainAt }) => {
+    let authors = peers.flatMap(({ peerId, askAgainAt, ownAt }) => {
       const agents = this.options.agentsOnPeer?.(peerId);
       if (!agents?.size || now < askAgainAt) return [];
       return older.filter(([, asset]) => agents.has(asset.author) && now >= askAgainFrom(asset, peerId))
-        .map(([key, asset]) => ({ key, peerId, once: askAgainAt > 0, at: Math.max(askedAt(asset, peerId), 0), ordinal: asset.ordinal }));
-    }).sort((left, right) => left.at - right.at || left.ordinal - right.ordinal);
+        .map(([key, asset]) => ({ key, peerId, ownAt, once: askAgainAt > 0, at: Math.max(askedAt(asset, peerId), 0), ordinal: asset.ordinal }));
+    }).sort((left, right) => left.ownAt - right.ownAt || left.at - right.at || left.ordinal - right.ordinal);
     let authorNext = graph.authorNext;
     for (let turns = Math.min(mostTurns, Math.floor(graph.turns + 1e-6)); turns > 0 && queues.length > 0; turns -= 1) {
       const own = authorNext ? authors[0] : undefined;
@@ -237,6 +241,8 @@ export class VmRecoveryMissingAssets {
       add(key, peerId);
       authorNext = !own;
       authors = authors.filter((other) => other.key !== key && !(other.once && other.peerId === peerId));
+      // The next one of these goes to another author's node.
+      if (own) authors = [...authors.filter((other) => other.peerId !== peerId), ...authors.filter((other) => other.peerId === peerId)];
       const keys = own?.once ? [] : queue?.keys.filter((other) => other !== key) ?? [];
       if (keys.length > 0) queues.push({ peerId, keys });
     }
@@ -334,7 +340,7 @@ function isOpen(asset: MissingAsset, peerId: string, { foundAt, deliversFrom }: 
 }
 
 function peerOf(graph: MissingAssetGraph, peerId: string): MissingAssetPeer {
-  const peer = graph.peers.get(peerId) ?? { turnAt: 0, askAgainAt: 0, unanswered: 0, foundAt: 0, questions: 0, deliversFrom: 0 };
+  const peer = graph.peers.get(peerId) ?? { turnAt: 0, ownAt: 0, askAgainAt: 0, unanswered: 0, foundAt: 0, questions: 0, deliversFrom: 0 };
   rememberBounded(graph.peers, peerId, peer, MAX_PEERS);
   return peer;
 }
