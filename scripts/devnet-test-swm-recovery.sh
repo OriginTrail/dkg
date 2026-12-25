@@ -156,14 +156,16 @@ NODE
 # settings and is connected to the others: the next test counts on that.
 TOUCHED=''
 back_to_usual() {
-  local n config
+  local n config missing=''
   for n in $TOUCHED; do
     config="$DEVNET_HOME/node$n/config.json"
-    if [ -f "$config.usual" ]; then mv "$config.usual" "$config" || return 1; fi
+    if [ -f "$config.usual" ] && ! mv "$config.usual" "$config"; then missing="$missing $n"; fi
     "$SCRIPT_DIR/devnet.sh" restart-node "$n" >/dev/null 2>&1
-    rejoin_node "$n" || return 1
+    rejoin_node "$n" || missing="$missing $n"
   done
-  TOUCHED=''
+  # Every node had its turn; the ones that failed get another one at the exit.
+  TOUCHED="$missing"
+  [ -z "$missing" ]
 }
 trap 'result=$?; back_to_usual || { echo "[swm-rec] FAIL: a node is not back in the network" >&2; result=1; }; exit $result' EXIT
 trap 'exit 130' INT
