@@ -14,6 +14,7 @@ import type { KnowledgeAssetUpdateIdentity } from '@origintrail-official/dkg-cha
 import { orderVmRecoveryCandidates } from './vm-recovery-candidate-order.js';
 import { readLatestMerkleRootAndPublisher } from './ka-latest-root-and-publisher.js';
 import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
+import { clearOldVersionCopies } from './internal/old-version-copies.js';
 import {
   isCanonicalAuthoritativeContextGraphId, localContextGraphIdMatchesCommittedNameHash,
 } from './context-graph-binding-state.js';
@@ -4515,7 +4516,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           isTargetCurrent,
         )
       ) {
-        // RS heal is bounded, best-effort maintenance. Run it only after the
+        // Both steps are bounded, best-effort maintenance. Run them only after the
         // useful VM slice completed and only when that slice has no urgent
         // continuation. Store pressure must defer maintenance, never erase the
         // main reconcile result or prevent foreground ordinal progress. A slice
@@ -4523,12 +4524,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
         // continuation in that pass.
         if (target.kind === 'subscription') {
           try {
-            await this.healStrandedScopedKCs(
-              localCgId,
-              target,
-              isTargetCurrent,
-              lifecycleSignal,
-            );
+            await this.healStrandedScopedKCs(localCgId, target, isTargetCurrent, lifecycleSignal);
+            if (isTargetCurrent()) {
+              await clearOldVersionCopies({ agent: this, store: this.store, log: this.log }, localCgId, target.onChainId, isTargetCurrent);
+            }
           } catch (err) {
             // Defensive isolation at the dispatcher boundary: the heal method
             // reduces known pressure to a deferred result, but a future repair
