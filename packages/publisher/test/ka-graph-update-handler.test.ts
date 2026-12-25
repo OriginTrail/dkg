@@ -119,6 +119,25 @@ describe('UpdateHandler graph-scoped updates', () => {
     });
   }
 
+  it('removes the copy that an earlier release made of the replaced version', async () => {
+    await seedPriorMetadata({ accessPolicy: 'public' });
+    const scopedData = `did:dkg:context-graph:${CG}/context/42`;
+    const old = { subject: 'urn:asset:one', predicate: 'urn:p:value', object: '"old"' };
+    const merkleRoot = `"${Buffer.from(computeFlatKCRootV10([{ ...old, graph: '' }], [])).toString('hex')}"`;
+    await store.insert([
+      { ...old, graph: vmGraph }, { ...old, graph: scopedData },
+      ...[META, `${scopedData}/_meta`].map(graph => ({ subject: UAL, predicate: `${DKG}merkleRoot`, object: merkleRoot, graph })),
+      { subject: 'urn:asset:other', predicate: 'urn:p:value', object: '"kept"', graph: scopedData },
+    ]);
+
+    await handler.handle(message([{ ...old, object: '"new"', graph: vmGraph }]), 'forwarding-peer');
+
+    const held = await store.query('SELECT ?g ?o WHERE { GRAPH ?g { ?s <urn:p:value> ?o } } ORDER BY ?o');
+    expect(held.type === 'bindings' && held.bindings.map(row => [row['g'], row['o']]))
+      .toEqual([[scopedData, '"kept"'], [vmGraph, '"new"']]);
+    expect(await store.countQuads(`${scopedData}/_meta`)).toBe(0);
+  });
+
   it.each([
     { label: 'no triples', overrides: { publicTripleCount: 0, privateTripleCount: 0 } },
     {
