@@ -23,6 +23,8 @@ import { runCuratorMetaRefresh, type CuratorMetaRefreshOptions } from '../src/cu
 import { BEFORE_SHARE_REQUEST_LIMIT_MS } from '../src/curator-meta-before-share.js';
 import { META_REFRESH_COOLDOWN_MS } from '../src/dkg-agent-constants.js';
 import { createListContextGraphsCacheInvalidatingStore } from '../src/dkg-agent-base.js';
+import { ContextGraphMethods } from '../src/dkg-agent-context-graph.js';
+import { ContextGraphRegistryMethods } from '../src/dkg-agent-cg-registry.js';
 import { WorkspaceCryptoMethods } from '../src/dkg-agent-crypto.js';
 import { OwnershipMethods } from '../src/dkg-agent-ownership.js';
 import { AgentRegistryMethods } from '../src/dkg-agent-registry.js';
@@ -30,13 +32,17 @@ import { createProjectionMutationObserver } from '../src/internal/projection-mut
 import {
   SHARE_MEMBER_LIST_FAILED_PAUSE_MS,
   SHARE_MEMBER_LIST_MIN_PAUSE_MS,
+  SHARE_MEMBER_LIST_SLOW_MAX_PAUSE_MS,
   SHARE_MEMBER_LIST_SLOW_PAUSE_MS,
   SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS,
   SHARE_MEMBER_LIST_WAIT_MS,
 } from '../src/internal/share-member-list-refresh.js';
+import { LocalContextGraphRegistrationStatusStore } from '../src/local-context-graph-registration-status.js';
 import { signedKeyQuads } from './_helpers/signed-private-keys.js';
 
 const OWNER_PEER = '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M';
+const FIRST_PEER = '12D3KooWAbLiM6Xy2TfXtFpUrXqttnTSuctW8Lo1mkauaijsNrWw';
+const LATE_PEER = '12D3KooWBzj7Hg2cKCdsKL6QcjC5UbLztKTvzCZQHaT4P4ZyJEAA';
 const [OWNER, FIRST, LATE] = ['a1', 'a2', 'a3'].map((byte) => new ethers.Wallet(`0x${byte.repeat(32)}`)) as unknown as
   [ethers.HDNodeWallet, ethers.HDNodeWallet, ethers.HDNodeWallet];
 const GRAPH = `${OWNER.address.toLowerCase()}/late-member`;
@@ -53,7 +59,7 @@ const rootRow = (predicate: string, object: string): Quad =>
 
 /** What a node learns of a member's key from its profile. */
 const keyOf = (wallet: ethers.HDNodeWallet): Quad[] =>
-  signedKeyQuads(wallet, `12D3KooWMember${[OWNER, FIRST, LATE].indexOf(wallet)}`);
+  signedKeyQuads(wallet, [OWNER_PEER, FIRST_PEER, LATE_PEER][[OWNER, FIRST, LATE].indexOf(wallet)]);
 
 /** The owner's `_meta` of the graph with these members. */
 function ownerRows(members: readonly ethers.HDNodeWallet[], revoked: readonly ethers.HDNodeWallet[] = []): Quad[] {
@@ -62,6 +68,7 @@ function ownerRows(members: readonly ethers.HDNodeWallet[], revoked: readonly et
     rootRow(DKG_ONTOLOGY.DKG_ACCESS_POLICY, '"private"'),
     rootRow(DKG_ONTOLOGY.DKG_CREATOR, `did:dkg:agent:${OWNER_PEER}`),
     rootRow(DKG_ONTOLOGY.DKG_CURATOR, `did:dkg:agent:${OWNER.address}`),
+    rootRow(DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, '"unregistered"'),
     ...members.map(({ address }) => rootRow(DKG_ONTOLOGY.DKG_ALLOWED_AGENT, `"${address}"`)),
     ...revoked.map(({ address }) => rootRow(DKG_ONTOLOGY.DKG_REVOKED_AGENT, `"${address}"`)),
     ...members.flatMap(({ address }) => {
@@ -74,6 +81,15 @@ function ownerRows(members: readonly ethers.HDNodeWallet[], revoked: readonly et
   ];
 }
 
+const peerRow = (peer: string): Quad => rootRow(DKG_ONTOLOGY.DKG_ALLOWED_PEER, `"${peer}"`);
+
+/** The owner's rows once the graph's registration on the chain has begun, and once it is done. */
+const registering = (rows: readonly Quad[], status: 'pending' | 'registered'): Quad[] => [
+  ...rows.filter(({ predicate }) => predicate !== DKG_ONTOLOGY.DKG_REGISTRATION_STATUS),
+  rootRow(DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, `"${status}"`),
+  ...(status === 'registered' ? [rootRow(`${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainId`, '"7"')] : []),
+];
+
 describe('the member list before a share', () => {
   const stores: OxigraphStore[] = [];
   beforeEach(() => {
@@ -84,6 +100,32 @@ describe('the member list before a share', () => {
     vi.restoreAllMocks();
     await Promise.all(stores.splice(0).map((store) => store.close()));
   });
+
+  /** The owner's rows after the owner invited these peers, one after the other, the way its node writes them. */
+  async function afterPeerInvitations(rows: readonly Quad[], ...peers: readonly string[]): Promise<Quad[]> {
+    const store = new OxigraphStore();
+    stores.push(store);
+    await store.insert([...rows]);
+    const ownersNode = {
+      peerId: OWNER_PEER,
+      store,
+      log: { info: () => undefined, warn: () => undefined },
+      contextGraphExists: async () => true,
+      getContextGraphOwner: async () => `did:dkg:agent:${OWNER.address}`,
+      assertCallerIsOwner: () => undefined,
+      getCgMeta: (id: string) => new ContextGraphMetaProjection(store).get(id),
+      getContextGraphAllowedPeers: ContextGraphRegistryMethods.prototype.getContextGraphAllowedPeers,
+      invalidateListContextGraphsCache: () => undefined,
+      warnIfAllowlistWriteOnPublicCg: async () => undefined,
+      upsertContextGraphMember: () => undefined,
+    };
+    for (const peer of peers) {
+      await ContextGraphMethods.prototype.inviteToContextGraph.call(ownersNode as never, GRAPH, peer);
+    }
+    const written = await store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${META}> { ?s ?p ?o } }`);
+    if (written.type !== 'bindings') throw new Error('expected the rows of the owner');
+    return written.bindings.map((row) => ({ subject: row['s']!, predicate: row['p']!, object: row['o']!, graph: META }));
+  }
 
   /** The first member's node. It joined when the list was the owner and itself. */
   async function memberNode(keys: readonly ethers.HDNodeWallet[] = [OWNER, FIRST, LATE], graph = GRAPH) {
@@ -109,22 +151,26 @@ describe('the member list before a share', () => {
       return { quads: inGraph(graph, owner.rows), checkpointKey: 'late-member', resumedFromOffset: 0, completed: true };
     });
     const host = {
-      peerId: '12D3KooWMember1',
+      peerId: FIRST_PEER,
       store,
       contextGraphMetaProjection: projection,
       fetchSyncPages,
       transportKind: 'legacy-unregistered' as string,
-      allowedPeers: [] as string[],
       ensureAgentsInOnDemandPhonebook: vi.fn(async (_wallets: readonly string[]) => new Set<string>()),
       curatorPeerId: OWNER_PEER,
       metaRefreshTimestamps: new Map<string, number>(),
       node: { libp2p: { getConnections: () => [{ remotePeer: { toString: () => OWNER_PEER } }] } },
+      /** Only without a connection to the owner. It gives up with its caller. */
+      peerResolver: {
+        connect: vi.fn((_peer: string, options: { signal?: AbortSignal }) =>
+          untilOperationAborted(new Promise<{ status: string }>(() => undefined), options.signal)),
+      },
       runContextGraphSyncWithBackpressure: <T>(
         _ctx: OperationContext, _graph: string, _lane: string, _label: string, work: () => Promise<T>,
       ) => work(),
       oversizeTombstoneLog: { record: () => undefined },
       invalidateListContextGraphsCache: () => undefined,
-      subscribedContextGraphs: new Map([[graph, {}]]),
+      subscribedContextGraphs: new Map<string, { onChainId?: string }>([[graph, {}]]),
       localAgents: new Map<string, unknown>([[FIRST.address, {}]]),
       getCgMeta: (id: string, options?: { signal?: AbortSignal }) => projection.get(id, options),
       getContextGraphCurator: OwnershipMethods.prototype.getContextGraphCurator,
@@ -138,9 +184,25 @@ describe('the member list before a share', () => {
       resolveCuratorPeerId: async () => host.curatorPeerId,
       refreshMetaFromCurator: (id: string, options: CuratorMetaRefreshOptions) =>
         runCuratorMetaRefresh(host, id, options),
-      resolveSwmTransportAuthority: vi.fn(async () => (host.transportKind === 'private-roster'
-        ? { kind: 'private-roster', participantAgents: addressesOf(OWNER, FIRST) }
-        : { kind: host.transportKind, allowedPeers: host.allowedPeers })),
+      // As the real one decides: a graph bound to the chain takes its members from there, and an
+      // approved member may share while its copy calls the graph unregistered and allows its peer.
+      resolveSwmTransportAuthority: vi.fn(async () => {
+        if (host.transportKind === 'plaintext') return { kind: 'plaintext' };
+        if (host.transportKind === 'private-roster') {
+          return { kind: 'private-roster', participantAgents: addressesOf(OWNER, FIRST) };
+        }
+        if (host.subscribedContextGraphs.get(graph)?.onChainId !== undefined) {
+          return { kind: 'private-roster', participantAgents: addressesOf(OWNER, FIRST, LATE) };
+        }
+        if (host.transportKind === 'legacy-unregistered') return { kind: 'legacy-unregistered' };
+        const { allowedPeers } = await projection.get(graph);
+        const status = await new LocalContextGraphRegistrationStatusStore({
+          store, markProjectionDirty: () => undefined,
+        }).read(graph);
+        return status === 'unregistered' && (allowedPeers.length === 0 || allowedPeers.includes(host.peerId))
+          ? { kind: 'approved-private-replica', allowedPeers }
+          : { kind: 'unavailable', reason: 'finalized-name-absence-unaccepted', detail: 'no current proof' };
+      }),
       getContextGraphAllowedPeers: async () => null,
       resolveWorkspaceAgentRecipientsForCurrentAuthority:
         WorkspaceCryptoMethods.prototype.resolveWorkspaceAgentRecipientsForCurrentAuthority,
@@ -288,17 +350,75 @@ describe('the member list before a share', () => {
   it('leaves out a new member whose key no allowed peer advertises, and adds it with its peer', async () => {
     const { host, owner, share } = await memberNode();
     host.transportKind = 'approved-private-replica';
-    const peerRows = (count: number) => Array.from({ length: count }, (_, index) =>
-      rootRow(DKG_ONTOLOGY.DKG_ALLOWED_PEER, `"12D3KooWMember${index}"`));
-    host.allowedPeers = ['12D3KooWMember0', '12D3KooWMember1'];
-    owner.rows = [...ownerRows([OWNER, FIRST, LATE]), ...peerRows(2)];
+    owner.rows = [...ownerRows([OWNER, FIRST, LATE]), ...[OWNER_PEER, FIRST_PEER].map(peerRow)];
     expect(await share()).toEqual(addressesOf(OWNER, FIRST));
 
-    host.allowedPeers = [...host.allowedPeers, '12D3KooWMember2'];
-    owner.rows = [...ownerRows([OWNER, FIRST, LATE]), ...peerRows(3)];
+    owner.rows = [...owner.rows, peerRow(LATE_PEER)];
     vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
     expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
   });
+
+  it.each([
+    ['this node\'s own', LATE_PEER, FIRST_PEER],
+    ['another member\'s', FIRST_PEER, LATE_PEER],
+  ])('still reaches every member when the owner\'s first invitation by peer leaves out %s peer', async (_whose, invited, leftOut) => {
+    const { host, owner, share } = await memberNode();
+    host.transportKind = 'approved-private-replica';
+    owner.rows = ownerRows([OWNER, FIRST, LATE]);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+
+    owner.rows = await afterPeerInvitations(ownerRows([OWNER, FIRST, LATE]), invited);
+    expect(owner.rows.filter(({ predicate }) => predicate === DKG_ONTOLOGY.DKG_ALLOWED_PEER).map(({ object }) => object).sort())
+      .toEqual([`"${OWNER_PEER}"`, `"${invited}"`].sort());
+    vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+    expect((await host.getCgMeta(GRAPH)).allowedPeers).toEqual([]);
+
+    // With everybody invited nobody loses anything, and the list is taken.
+    owner.rows = await afterPeerInvitations(ownerRows([OWNER, FIRST, LATE]), invited, leftOut);
+    vi.advanceTimersByTime(SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+    expect([...(await host.getCgMeta(GRAPH)).allowedPeers].sort()).toEqual([OWNER_PEER, FIRST_PEER, LATE_PEER].sort());
+  });
+
+  it('takes the new members of an answer whose allowed peers it leaves out', async () => {
+    const { host, owner, share } = await memberNode();
+    host.transportKind = 'approved-private-replica';
+    owner.rows = await afterPeerInvitations(ownerRows([OWNER, FIRST, LATE]), LATE_PEER);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+  });
+
+  it('takes the allowed peers when only a removed member would lose its way', async () => {
+    const { host, owner, share } = await memberNode();
+    host.transportKind = 'approved-private-replica';
+    owner.rows = ownerRows([OWNER, FIRST, LATE]);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+    owner.rows = await afterPeerInvitations(ownerRows([OWNER, FIRST], [LATE]), FIRST_PEER);
+    vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST));
+    expect([...(await host.getCgMeta(GRAPH)).allowedPeers].sort()).toEqual([OWNER_PEER, FIRST_PEER].sort());
+  });
+
+  it.each(['pending', 'registered'] as const)(
+    'shares on when the owner\'s answer says that the graph\'s registration is %s, which another refresh stores', async (status) => {
+      const { host, owner, share, store } = await memberNode([OWNER, FIRST]);
+      host.transportKind = 'approved-private-replica';
+      const storedStatus = () => new LocalContextGraphRegistrationStatusStore({
+        store, markProjectionDirty: () => undefined,
+      }).read(GRAPH);
+      owner.rows = registering(ownerRows([OWNER, FIRST, LATE]), status);
+      expect(await share()).toEqual(addressesOf(OWNER, FIRST));
+      await store.insert(keyOf(LATE));
+      vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
+      expect(await share(), 'the new member is taken all the same').toEqual(addressesOf(OWNER, FIRST, LATE));
+      expect(await storedStatus()).toBe('unregistered');
+      expect(host.subscribedContextGraphs.get(GRAPH)?.onChainId).toBeUndefined();
+
+      expect(await ordinaryRefresh(host)).toBe(true);
+      expect(await storedStatus()).toBe(status);
+      expect(host.subscribedContextGraphs.get(GRAPH)?.onChainId).toBe(status === 'registered' ? '7' : undefined);
+    },
+  );
 
   it('takes a removed member off the list also when the key of a new one is missing', async () => {
     const { owner, share } = await memberNode([OWNER, FIRST]);
@@ -398,6 +518,50 @@ describe('the member list before a share', () => {
     expect(requests()).toBe(3);
   });
 
+  it('asks a reached owner whose answers take too long less and less often, and often again after an answer', async () => {
+    const { owner, share, requests } = await memberNode();
+    const minute = 60_000;
+    let asked = 0;
+    const askInVain = async (pause: number) => {
+      owner.transport = () => new Promise(() => undefined);
+      const waiting = share();
+      asked += 1;
+      await vi.waitFor(() => expect(requests()).toBe(asked));
+      await vi.advanceTimersByTimeAsync(BEFORE_SHARE_REQUEST_LIMIT_MS);
+      expect(await waiting).toEqual(addressesOf(OWNER, FIRST));
+      await vi.advanceTimersByTimeAsync(pause - 1_000);
+      await share();
+      expect(requests(), `in the pause of ${pause / minute} minutes`).toBe(asked);
+      await vi.advanceTimersByTimeAsync(1_000);
+    };
+    for (const pause of [2 * minute, 6 * minute, 18 * minute, 30 * minute, 30 * minute]) await askInVain(pause);
+    expect(SHARE_MEMBER_LIST_SLOW_MAX_PAUSE_MS).toBe(30 * minute);
+
+    owner.transport = async () => undefined;
+    await share();
+    asked += 1;
+    expect(requests()).toBe(asked);
+    await vi.advanceTimersByTimeAsync(SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
+    await askInVain(SHARE_MEMBER_LIST_SLOW_PAUSE_MS);
+  });
+
+  it('does not lengthen the pause while the owner can\'t be reached, so that it is found soon after it is back', async () => {
+    const { host, owner, share, requests } = await memberNode();
+    const { getConnections } = host.node.libp2p;
+    host.node.libp2p.getConnections = () => [];
+    for (const dialled of [1, 2, 3]) {
+      const waiting = share();
+      await vi.waitFor(() => expect(host.peerResolver.connect).toHaveBeenCalledTimes(dialled));
+      await vi.advanceTimersByTimeAsync(BEFORE_SHARE_REQUEST_LIMIT_MS);
+      expect(await waiting).toEqual(addressesOf(OWNER, FIRST));
+      await vi.advanceTimersByTimeAsync(SHARE_MEMBER_LIST_SLOW_PAUSE_MS);
+    }
+    expect(requests()).toBe(0);
+    host.node.libp2p.getConnections = getConnections;
+    owner.rows = ownerRows([OWNER, FIRST, LATE]);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+  });
+
   it('asks less often while the answers change nothing, and often again after a change', async () => {
     const { owner, share, requests } = await memberNode();
     await share();
@@ -458,7 +622,7 @@ describe('the member list before a share', () => {
 
   it('asks nobody on the owner\'s node, for a registered graph and for a public one', async () => {
     for (const change of [
-      { curatorPeerId: '12D3KooWMember1' },
+      { curatorPeerId: FIRST_PEER },
       { transportKind: 'private-roster' },
       { transportKind: 'plaintext' },
       { isPrivateContextGraph: async () => false },

@@ -3,12 +3,21 @@
 /**
  * What the refresh of a graph's member list before a share does differently
  * from the other curator refreshes (`curator-meta-refresh.ts`):
- *  - it never makes a share fail that would have gone out without it. A share
- *    needs a key for every member on this node's list, so a member who is new
- *    to that list and whose key this node doesn't have is left out of what is
- *    stored, with its delegation. The node asks for the key in the background,
- *    and a later refresh adds the member once the key is here. Members leave
- *    the list at once;
+ *  - it never makes a share fail that would have gone out without it. So it
+ *    takes only this of the answer, and the rest comes with the other
+ *    refreshes, as before:
+ *     - members who are new to this node's list, with their delegations. A
+ *       share needs a key for every member on the list, so one whose key this
+ *       node doesn't have is left out. The node asks for the key in the
+ *       background, and a later refresh adds the member once the key is here;
+ *     - members who are no longer on the owner's list. They leave at once;
+ *     - the allowed peers, unless a member who stays on the list would lose
+ *       its only way to get the share. The owner's first invitation by peer
+ *       does that: it names the owner's and the invited peer alone.
+ *    The delegations of the members who stay, the graph's definition and its
+ *    registration on the chain are left as they are here. A node that joined
+ *    may share only while they fit together, and a registered graph takes its
+ *    members from the chain, whose keys this node may not all have;
  *  - what the owner's list says about removed members is kept, so that an older
  *    list row that arrives again with a sync does not bring one back. The
  *    answer comes from the owner itself: a removal stored here that the answer
@@ -30,11 +39,13 @@ import { resolveWorkspaceAgentRecipientKeys } from '@origintrail-official/dkg-pu
 import { deleteByPatternWithoutCount, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 
 import { rememberBounded } from './bounded-map.js';
-import { DELEGATION_SUBJECT_PREDICATES, memberDelegationPrefix } from './curator-meta-member-list.js';
+import { DELEGATION_SUBJECT_PREDICATES, isMemberListQuad, memberDelegationPrefix } from './curator-meta-member-list.js';
 import { stripLiteral } from './dkg-agent-utils.js';
 
 /** Set by the caller of a refresh before a share. */
 export interface CuratorMetaBeforeShare {
+  /** Called once the owner is connected, before it is asked. */
+  onReached(): void;
   /** Called right before the owner's answer is stored: whether it changes this node's copy. */
   onAnswer(changed: boolean): void;
 }
@@ -46,6 +57,12 @@ export interface CuratorMetaBeforeShare {
  */
 export const BEFORE_SHARE_REQUEST_LIMIT_MS = 5_000;
 const WARNED_MEMBERS_MAX = 1_024;
+/** Kept also when they are written here after the held rows were read. */
+const REGISTRATION_PREDICATES: readonly string[] = [
+  `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainId`,
+  `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainHash`,
+  DKG_ONTOLOGY.DKG_REGISTRATION_STATUS,
+];
 
 /** `request` with a signal that aborts at {@link BEFORE_SHARE_REQUEST_LIMIT_MS}. */
 export async function withinBeforeShareLimit<T>(
@@ -66,8 +83,10 @@ export async function withinBeforeShareLimit<T>(
 }
 
 export interface MemberListUpdate {
-  /** The rows to store instead of the answer's. */
+  /** The member list to store instead of the answer. */
   readonly quads: Quad[];
+  /** The root predicates whose rows stay as they are here. */
+  readonly keptRootPredicates: readonly string[];
   /** Stored removals that the owner took back. */
   readonly liftedRemovals: readonly Quad[];
   /** New members left out until their key is here. */
@@ -117,48 +136,76 @@ async function hasUsableKey(store: TripleStore, agent: string, allowedPeers: Rea
   }
 }
 
+/**
+ * Whether the answer's allowed peers would end the way of a share to a member
+ * who stays on the list, or leave out this node, which then may not share.
+ */
+async function endsRoute(
+  agent: { readonly store: TripleStore; readonly peerId: string },
+  staying: Iterable<string>,
+  heldPeers: ReadonlySet<string>,
+  peers: ReadonlySet<string>,
+): Promise<boolean> {
+  if (peers.size === 0 || [...heldPeers].sort().join() === [...peers].sort().join()) return false;
+  if (!peers.has(agent.peerId) && (heldPeers.size === 0 || heldPeers.has(agent.peerId))) return true;
+  for (const member of staying) {
+    if (!(await hasUsableKey(agent.store, member, peers)) && await hasUsableKey(agent.store, member, heldPeers)) return true;
+  }
+  return false;
+}
+
 /** What to store of the owner's answer. Throws when the held rows can't be read; nothing is stored then. */
 export async function planMemberListUpdate(
-  store: TripleStore, contextGraphId: string, answer: readonly Quad[],
+  agent: { readonly store: TripleStore; readonly peerId: string }, contextGraphId: string, answer: readonly Quad[],
 ): Promise<MemberListUpdate> {
   const root = contextGraphDataGraphUri(contextGraphId);
+  const delegationPrefix = memberDelegationPrefix(contextGraphId);
   const isListed = (quad: Quad) => quad.subject === root
     && (quad.predicate === DKG_ONTOLOGY.DKG_ALLOWED_AGENT || quad.predicate === DKG_ONTOLOGY.DKG_PARTICIPANT_AGENT);
   const isRemoval = (quad: Quad) => quad.subject === root && quad.predicate === DKG_ONTOLOGY.DKG_REVOKED_AGENT;
+  const isPeer = (quad: Quad) => quad.subject === root && quad.predicate === DKG_ONTOLOGY.DKG_ALLOWED_PEER;
   const membersOf = (rows: readonly Quad[]): Set<string> => {
     const removed = new Set(rows.filter(isRemoval).map(agentOf));
-    return new Set(rows.filter(isListed).map(agentOf).filter((agent) => !removed.has(agent)));
+    return new Set(rows.filter(isListed).map(agentOf).filter((member) => !removed.has(member)));
   };
-
-  const held = await readHeldRows(store, contextGraphId);
-  const heldMembers = membersOf(held);
-  const members = membersOf(answer);
-  const allowedPeers = new Set(answer
-    .filter((quad) => quad.subject === root && quad.predicate === DKG_ONTOLOGY.DKG_ALLOWED_PEER)
-    .map((quad) => stripLiteral(quad.object).trim()));
-
-  const waiting = new Set<string>();
-  // Without a list no share goes out anyway, and the first one is stored whole.
-  if (heldMembers.size > 0) {
-    for (const agent of members) {
-      if (!heldMembers.has(agent) && !(await hasUsableKey(store, agent, allowedPeers))) waiting.add(agent);
-    }
-  }
-  const delegationPrefix = memberDelegationPrefix(contextGraphId);
-  const quads = answer.filter((quad) => !(
-    (isListed(quad) && waiting.has(agentOf(quad)))
+  const peersOf = (rows: readonly Quad[]) => new Set(rows.filter(isPeer).map((quad) => stripLiteral(quad.object).trim()));
+  /** The rows that name one of these members, and their delegations. */
+  const rowsOf = (rows: readonly Quad[], members: ReadonlySet<string>) => rows.filter((quad) => (
+    (isListed(quad) && members.has(agentOf(quad)))
     || (quad.subject.startsWith(delegationPrefix)
-      && waiting.has(quad.subject.slice(delegationPrefix.length).toLowerCase()))
+      && members.has(quad.subject.slice(delegationPrefix.length).toLowerCase()))
   ));
 
+  const held = await readHeldRows(agent.store, contextGraphId);
+  const heldMembers = membersOf(held);
+  const members = membersOf(answer);
+  const staying = new Set([...heldMembers].filter((member) => members.has(member)));
+  const peerRows = (await endsRoute(agent, staying, peersOf(held), peersOf(answer)) ? held : answer).filter(isPeer);
+  const allowedPeers = peersOf(peerRows);
+
+  const added = new Set<string>();
+  const waitingForKey: string[] = [];
+  for (const member of members) {
+    if (heldMembers.has(member)) continue;
+    // Without a list no share goes out anyway, and the first one is taken with every member.
+    if (heldMembers.size === 0 || await hasUsableKey(agent.store, member, allowedPeers)) added.add(member);
+    else waitingForKey.push(member);
+  }
+
+  const quads = [...rowsOf(held, staying), ...rowsOf(answer, added), ...peerRows, ...answer.filter(isRemoval)];
   const liftedRemovals = held.filter((quad) => isRemoval(quad) && members.has(agentOf(quad)));
   // The replacement keeps the removals this node holds, also those the answer doesn't name.
   const after = new Set([...quads, ...held.filter(isRemoval)].map(rowKey));
-  const heldKeys = new Set(held.map(rowKey));
+  const heldKeys = new Set(held.filter((quad) => isMemberListQuad(contextGraphId, quad)).map(rowKey));
   return {
     quads,
+    keptRootPredicates: [...new Set([
+      DKG_ONTOLOGY.DKG_REVOKED_AGENT,
+      ...REGISTRATION_PREDICATES,
+      ...held.filter((quad) => !isMemberListQuad(contextGraphId, quad)).map(({ predicate }) => predicate),
+    ])],
     liftedRemovals,
-    waitingForKey: [...waiting],
+    waitingForKey,
     changed: liftedRemovals.length > 0
       || after.size !== heldKeys.size
       || [...after].some((key) => !heldKeys.has(key)),

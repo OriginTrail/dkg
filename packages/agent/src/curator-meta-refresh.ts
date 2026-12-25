@@ -227,6 +227,8 @@ interface AuthoritativeMetaSnapshot {
    * an empty member list, and one this node holds stays as it is.
    */
   relayedMemberList?: Quad[];
+  /** Before a share: the root rows the replacement leaves alone (`curator-meta-before-share.ts`). */
+  keptRootPredicates?: readonly string[];
 }
 
 const CURATOR_AGENT_DID_PREFIX = 'did:dkg:agent:';
@@ -561,7 +563,7 @@ async function atomicallyReplaceCuratorMetaSnapshot(
     agent.oversizeTombstoneLog.record(filtered.dropped, 'curator-meta-refresh');
     throw new Error('Refusing partial curator metadata replacement: snapshot contains oversized literals');
   }
-  const projection = prepareCuratorMetaReplacement(contextGraphId, metaGraph, snapshot, keepsLocalMemberList);
+  const projection = prepareCuratorMetaReplacement(contextGraphId, metaGraph, snapshot, keepsLocalMemberList, authoritative.keptRootPredicates);
   // Preparation performs no writes. Revalidate immediately before activation.
   if (!(await activationHolds())) return false;
   invalidateTargetProjections();
@@ -596,9 +598,8 @@ async function executeCuratorMetaRefresh(
   const connected = typeof connectionResult === 'boolean'
     ? connectionResult
     : await connectionResult;
-  if (!connected) {
-    return false;
-  }
+  if (!connected) return false;
+  options.beforeShare?.onReached();
 
   try {
     const fetched = await fetchAuthoritativeMetaSnapshot(
@@ -612,8 +613,10 @@ async function executeCuratorMetaRefresh(
     // The limit of a refresh before a share ends here: what follows is local.
     const update = options.beforeShare === undefined
       ? undefined
-      : await planMemberListUpdate(agent.store, contextGraphId, fetched.quads);
-    const snapshot = update === undefined ? fetched : { ...fetched, quads: update.quads };
+      : await planMemberListUpdate(agent, contextGraphId, fetched.quads);
+    const snapshot: AuthoritativeMetaSnapshot = update === undefined
+      ? fetched
+      : { ...fetched, quads: update.quads, keptRootPredicates: update.keptRootPredicates };
     if (!preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot.quads)) {
       // Counted, so a caller that retries failed refreshes does not fetch it again.
       noteCuratorRegistrationRefusal(agent, contextGraphId, curatorPeerId, refresh);
@@ -639,8 +642,9 @@ async function executeCuratorMetaRefresh(
     // The relayed snapshot carries no binding claims any more (stripped above);
     // skipping the binding step keeps the subscription row untouched even if a
     // future field slipped past the strip list. Chain bindings for such a
-    // graph arrive only through the finalized-index / name-hash paths.
-    if (options.ignoreRegistrationBinding !== true) {
+    // graph arrive only through the finalized-index / name-hash paths. Before a
+    // share the registration stays as it is, too.
+    if (options.ignoreRegistrationBinding !== true && update === undefined) {
       applyCuratorRegistrationBinding(agent, contextGraphId, snapshot.quads);
     }
     await learnPeerSubGraphs(agent, contextGraphId, snapshot.subGraphs, curatorPeerId, ctx);
