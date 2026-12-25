@@ -19,7 +19,8 @@
  * any of its content has reached the member (#3293). When the resolver could
  * not get the owner's answer yet, the refusal is a
  * {@link SubGraphLookupUnavailableError} instead: the sub-graph may well exist,
- * so the writer is told to try again, not to create it.
+ * so the writer is told to try again, and to create it only when the owner
+ * can't be reached and the writer knows that it does not exist.
  */
 
 import { assertSafeIri, contextGraphSubGraphUri } from '@origintrail-official/dkg-core';
@@ -70,7 +71,8 @@ export class SubGraphLookupUnavailableError extends Error {
     super(
       `This node does not know yet whether context graph "${contextGraphId}" has a sub-graph "${subGraphName}"`
       + (detail ? ` (${detail})` : '')
-      + '. Send the same write again in half a minute. If this goes on, ask the owner of the graph whether the sub-graph exists.',
+      + '. Send the same write again in half a minute. If the owner can\'t be reached and you know that the '
+      + 'sub-graph doesn\'t exist, create it on this node: POST /api/sub-graph/create.',
     );
     this.name = 'SubGraphLookupUnavailableError';
   }
