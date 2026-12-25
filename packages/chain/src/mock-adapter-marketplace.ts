@@ -48,7 +48,7 @@ import {
   type EpochFunding,
   type EpochTimes,
   type EpochTotals,
-  type KnowledgeAssetExtension,
+  type KnowledgeAssetExtension, type KnowledgeAssetExtensionOptions,
   type MarketplaceChain,
   type MarketplaceChainAdapter,
   type MarketplaceContracts,
@@ -132,7 +132,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   abstract getEvmChainId(): Promise<bigint>;
   abstract getPublishingConvictionAccountInfo(accountId: bigint): Promise<V10PublishingConvictionAccountInfo | null>;
   /** On MockChainAdapter, beside the Knowledge Assets it extends (mock-adapter.ts). */
-  abstract extendKnowledgeAssetLifetime(kaId: bigint, epochs: number, opts?: MarketplaceWriteOptions): Promise<KnowledgeAssetExtension>;
+  abstract extendKnowledgeAssetLifetime(kaId: bigint, epochs: number, opts?: KnowledgeAssetExtensionOptions): Promise<KnowledgeAssetExtension>;
   abstract signTypedDataAs(
     address: string,
     domain: ethers.TypedDataDomain,
