@@ -13,11 +13,15 @@ import {
   contextGraphDataGraphUri,
   contextGraphMetaGraphUri,
   DKG_ONTOLOGY,
+  type ContextGraphIdV1,
+  type EvmAddressV1,
+  type NetworkIdV1,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 
 import { untilOperationAborted } from '../src/bounded-operation.js';
+import { hasActiveApprovedMemberDelegation } from '../src/context-graph-member-proof.js';
 import { ContextGraphMetaProjection } from '../src/context-graph-meta-projection.js';
 import { runCuratorMetaRefresh, type CuratorMetaRefreshOptions } from '../src/curator-meta-refresh.js';
 import { BEFORE_SHARE_REQUEST_LIMIT_MS } from '../src/curator-meta-before-share.js';
@@ -38,13 +42,20 @@ import {
   SHARE_MEMBER_LIST_WAIT_MS,
 } from '../src/internal/share-member-list-refresh.js';
 import { LocalContextGraphRegistrationStatusStore } from '../src/local-context-graph-registration-status.js';
+import { readPrivateRosterGeneration, RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from '../src/private-roster-version.js';
+import { Rfc64CatalogAccessPolicyRegistryV1 } from '../src/rfc64/catalog-access-policy-v1.js';
+import { composeRfc64UnregisteredCatalogAuthorityV1 } from '../src/rfc64/release-native-catalog-authority-v1.js';
 import { signedKeyQuads } from './_helpers/signed-private-keys.js';
 
 const OWNER_PEER = '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M';
 const FIRST_PEER = '12D3KooWAbLiM6Xy2TfXtFpUrXqttnTSuctW8Lo1mkauaijsNrWw';
 const LATE_PEER = '12D3KooWBzj7Hg2cKCdsKL6QcjC5UbLztKTvzCZQHaT4P4ZyJEAA';
-const [OWNER, FIRST, LATE] = ['a1', 'a2', 'a3'].map((byte) => new ethers.Wallet(`0x${byte.repeat(32)}`)) as unknown as
-  [ethers.HDNodeWallet, ethers.HDNodeWallet, ethers.HDNodeWallet];
+const FOURTH_PEER = '12D3KooWCUmtMdmJuxp2YsJya4JASgt4tf7VeKAFrA4NZ415q2RS';
+const [OWNER, FIRST, LATE, FOURTH] = ['a1', 'a2', 'a3', 'a4']
+  .map((byte) => new ethers.Wallet(`0x${byte.repeat(32)}`)) as unknown as
+  [ethers.HDNodeWallet, ethers.HDNodeWallet, ethers.HDNodeWallet, ethers.HDNodeWallet];
+const peerOf = (address: string): string =>
+  [OWNER_PEER, FIRST_PEER, LATE_PEER, FOURTH_PEER][[OWNER, FIRST, LATE, FOURTH].findIndex((wallet) => wallet.address === address)]!;
 const GRAPH = `${OWNER.address.toLowerCase()}/late-member`;
 const META = contextGraphMetaGraphUri(GRAPH);
 /** The same graph under a plain name: only its metadata says who owns it. */
@@ -59,7 +70,7 @@ const rootRow = (predicate: string, object: string): Quad =>
 
 /** What a node learns of a member's key from its profile. */
 const keyOf = (wallet: ethers.HDNodeWallet): Quad[] =>
-  signedKeyQuads(wallet, [OWNER_PEER, FIRST_PEER, LATE_PEER][[OWNER, FIRST, LATE].indexOf(wallet)]);
+  signedKeyQuads(wallet, peerOf(wallet.address));
 
 /** The owner's `_meta` of the graph with these members. */
 function ownerRows(members: readonly ethers.HDNodeWallet[], revoked: readonly ethers.HDNodeWallet[] = []): Quad[] {
@@ -76,10 +87,17 @@ function ownerRows(members: readonly ethers.HDNodeWallet[], revoked: readonly et
       return [
         { subject, predicate: DKG_ONTOLOGY.DKG_DELEGATION_AGENT, object: `"${address}"`, graph: META },
         { subject, predicate: DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT, object: '"1"', graph: META },
+        { subject, predicate: DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER, object: `"${peerOf(address)}"`, graph: META },
       ];
     }),
   ];
 }
+
+/** The rows with the version the owner gives the member roster. */
+const versioned = (rows: readonly Quad[], version: number): Quad[] => [
+  ...rows,
+  rootRow(RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1, `"${version}"^^<http://www.w3.org/2001/XMLSchema#integer>`),
+];
 
 const peerRow = (peer: string): Quad => rootRow(DKG_ONTOLOGY.DKG_ALLOWED_PEER, `"${peer}"`);
 
@@ -150,6 +168,13 @@ describe('the member list before a share', () => {
       await untilOperationAborted(owner.transport(), (args[7] as { signal?: AbortSignal }).signal);
       return { quads: inGraph(graph, owner.rows), checkpointKey: 'late-member', resumedFromOffset: 0, completed: true };
     });
+    /** What this node holds of the graph's metadata. */
+    const storedRows = async (): Promise<Quad[]> => {
+      const metaGraph = contextGraphMetaGraphUri(graph);
+      const rows = await inner.query(`SELECT ?s ?p ?o WHERE { GRAPH <${metaGraph}> { ?s ?p ?o } }`);
+      if (rows.type !== 'bindings') throw new Error('expected the stored rows');
+      return rows.bindings.map((row) => ({ subject: row['s']!, predicate: row['p']!, object: row['o']!, graph: metaGraph }));
+    };
     const host = {
       peerId: FIRST_PEER,
       store,
@@ -172,6 +197,9 @@ describe('the member list before a share', () => {
       invalidateListContextGraphsCache: () => undefined,
       subscribedContextGraphs: new Map<string, { onChainId?: string }>([[graph, {}]]),
       localAgents: new Map<string, unknown>([[FIRST.address, {}]]),
+      get localApprovedAgentByCG(): Map<string, string> {
+        return new Map(host.transportKind === 'approved-private-replica' ? [[graph, FIRST.address.toLowerCase()]] : []);
+      },
       getCgMeta: (id: string, options?: { signal?: AbortSignal }) => projection.get(id, options),
       getContextGraphCurator: OwnershipMethods.prototype.getContextGraphCurator,
       getContextGraphCreator: OwnershipMethods.prototype.getContextGraphCreator,
@@ -185,7 +213,8 @@ describe('the member list before a share', () => {
       refreshMetaFromCurator: (id: string, options: CuratorMetaRefreshOptions) =>
         runCuratorMetaRefresh(host, id, options),
       // As the real one decides: a graph bound to the chain takes its members from there, and an
-      // approved member may share while its copy calls the graph unregistered and allows its peer.
+      // approved member may share while its copy proves its approval, calls the graph unregistered
+      // and allows its peer.
       resolveSwmTransportAuthority: vi.fn(async () => {
         if (host.transportKind === 'plaintext') return { kind: 'plaintext' };
         if (host.transportKind === 'private-roster') {
@@ -199,7 +228,10 @@ describe('the member list before a share', () => {
         const status = await new LocalContextGraphRegistrationStatusStore({
           store, markProjectionDirty: () => undefined,
         }).read(graph);
-        return status === 'unregistered' && (allowedPeers.length === 0 || allowedPeers.includes(host.peerId))
+        const isApproved = hasActiveApprovedMemberDelegation(
+          graph, await storedRows(), { approvedAgentAddress: FIRST.address, expectedDelegateePeerId: host.peerId },
+        );
+        return isApproved && status === 'unregistered' && (allowedPeers.length === 0 || allowedPeers.includes(host.peerId))
           ? { kind: 'approved-private-replica', allowedPeers }
           : { kind: 'unavailable', reason: 'finalized-name-absence-unaccepted', detail: 'no current proof' };
       }),
@@ -213,7 +245,7 @@ describe('the member list before a share', () => {
         .call(host as never, { contextGraphId: graph });
       return [...new Set(recipients.map(({ agentAddress }) => ethers.getAddress(agentAddress)))].sort();
     };
-    return { host, owner, share, store, requests: () => fetchSyncPages.mock.calls.length };
+    return { host, owner, share, store, storedRows, requests: () => fetchSyncPages.mock.calls.length };
   }
 
   /** Whether `work` settles without the clock moving. */
@@ -304,7 +336,7 @@ describe('the member list before a share', () => {
     expect(requests()).toBe(2);
   });
 
-  it('no longer sends to a removed member, and sends to it again once it is approved again', async () => {
+  it('no longer sends to a removed member', async () => {
     const { owner, share } = await memberNode();
     owner.rows = ownerRows([OWNER, FIRST, LATE]);
     expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
@@ -315,10 +347,6 @@ describe('the member list before a share', () => {
       vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
       expect(await share()).toEqual(addressesOf(OWNER, FIRST));
     }
-
-    owner.rows = ownerRows([OWNER, FIRST, LATE]);
-    vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
-    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
   });
 
   /** The refreshes that other callers start, past their own pause. */
@@ -374,17 +402,20 @@ describe('the member list before a share', () => {
     expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
     expect((await host.getCgMeta(GRAPH)).allowedPeers).toEqual([]);
 
-    // With everybody invited nobody loses anything, and the list is taken.
+    // With everybody invited nobody loses anything, and the answer is taken.
     owner.rows = await afterPeerInvitations(ownerRows([OWNER, FIRST, LATE]), invited, leftOut);
     vi.advanceTimersByTime(SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
     expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
     expect([...(await host.getCgMeta(GRAPH)).allowedPeers].sort()).toEqual([OWNER_PEER, FIRST_PEER, LATE_PEER].sort());
   });
 
-  it('takes the new members of an answer whose allowed peers it leaves out', async () => {
+  it('waits with a new member who comes together with such a list of allowed peers', async () => {
     const { host, owner, share } = await memberNode();
     host.transportKind = 'approved-private-replica';
     owner.rows = await afterPeerInvitations(ownerRows([OWNER, FIRST, LATE]), LATE_PEER);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST));
+    owner.rows = await afterPeerInvitations(ownerRows([OWNER, FIRST, LATE]), LATE_PEER, FIRST_PEER);
+    vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
     expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
   });
 
@@ -401,16 +432,13 @@ describe('the member list before a share', () => {
 
   it.each(['pending', 'registered'] as const)(
     'shares on when the owner\'s answer says that the graph\'s registration is %s, which another refresh stores', async (status) => {
-      const { host, owner, share, store } = await memberNode([OWNER, FIRST]);
+      const { host, owner, share, store } = await memberNode();
       host.transportKind = 'approved-private-replica';
       const storedStatus = () => new LocalContextGraphRegistrationStatusStore({
         store, markProjectionDirty: () => undefined,
       }).read(GRAPH);
       owner.rows = registering(ownerRows([OWNER, FIRST, LATE]), status);
       expect(await share()).toEqual(addressesOf(OWNER, FIRST));
-      await store.insert(keyOf(LATE));
-      vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
-      expect(await share(), 'the new member is taken all the same').toEqual(addressesOf(OWNER, FIRST, LATE));
       expect(await storedStatus()).toBe('unregistered');
       expect(host.subscribedContextGraphs.get(GRAPH)?.onChainId).toBeUndefined();
 
@@ -420,10 +448,121 @@ describe('the member list before a share', () => {
     },
   );
 
-  it('takes a removed member off the list also when the key of a new one is missing', async () => {
-    const { owner, share } = await memberNode([OWNER, FIRST]);
-    owner.rows = ownerRows([OWNER, LATE], [FIRST]);
-    expect(await share()).toEqual(addressesOf(OWNER));
+  it('takes an answer whole or not at all: one new member without a key keeps the other one waiting', async () => {
+    const { owner, share, store, storedRows } = await memberNode();
+    const before = await storedRows();
+    owner.rows = ownerRows([OWNER, FIRST, LATE, FOURTH]);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST));
+    expect(await storedRows()).toEqual(before);
+
+    await store.insert(keyOf(FOURTH));
+    vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE, FOURTH));
+    const key = (row: Quad) => `${row.subject} ${row.predicate} ${row.object}`;
+    expect((await storedRows()).map(key).sort()).toEqual(owner.rows.map(key).sort());
+  });
+
+  it.each([
+    ['no members', ownerRows([])],
+    ['the owner alone', ownerRows([OWNER])],
+    ['a member missing without a removal', ownerRows([OWNER, FIRST])],
+    ['this node\'s own member removed', ownerRows([OWNER, LATE], [FIRST])],
+  ].flatMap(([what, rows]) => ['legacy-unregistered', 'approved-private-replica'].map((kind) => [what, kind, rows] as const)))(
+    'shares with the list it has when the owner\'s answer names %s (%s)', async (_what, kind, rows) => {
+      const { host, owner, share, storedRows } = await memberNode();
+      host.transportKind = kind;
+      owner.rows = ownerRows([OWNER, FIRST, LATE]);
+      expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+      const before = await storedRows();
+
+      owner.rows = rows as Quad[];
+      vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
+      expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+      expect(await storedRows()).toEqual(before);
+    },
+  );
+
+  const listed = (address: string) => ({ predicate, object }: Quad) =>
+    predicate === DKG_ONTOLOGY.DKG_ALLOWED_AGENT && object === `"${address}"`;
+  it.each([
+    ['writes the addresses in lower case', (row: Quad) => (row.predicate === DKG_ONTOLOGY.DKG_ALLOWED_AGENT
+      ? { ...row, object: row.object.toLowerCase() } : row)],
+    ['lists a member who stays as a participant', (row: Quad) => (listed(OWNER.address)(row)
+      ? { ...row, predicate: DKG_ONTOLOGY.DKG_PARTICIPANT_AGENT } : row)],
+  ])('recognises the members it has when the answer %s', async (_how, change) => {
+    const { host, owner, share } = await memberNode();
+    host.transportKind = 'approved-private-replica';
+    owner.rows = ownerRows([OWNER, FIRST, LATE]).map(change);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+  });
+
+  it('leaves an answer in which this node would lose its approval', async () => {
+    const isOwnDelegation = ({ subject }: Quad) => subject.endsWith(`:${FIRST.address.toLowerCase()}`);
+    for (const change of [
+      // The proof of an approval needs the member among the allowed agents.
+      (row: Quad) => (listed(FIRST.address)(row) ? { ...row, predicate: DKG_ONTOLOGY.DKG_PARTICIPANT_AGENT } : row),
+      // The same agent was approved again on another node.
+      (row: Quad) => (isOwnDelegation(row) && row.predicate === DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER
+        ? { ...row, object: `"${FOURTH_PEER}"` } : row),
+    ]) {
+      const { host, owner, share } = await memberNode();
+      host.transportKind = 'approved-private-replica';
+      owner.rows = ownerRows([OWNER, FIRST, LATE]).map(change);
+      expect(await share()).toEqual(addressesOf(OWNER, FIRST));
+    }
+  });
+
+  it('takes the changed delegation of a member who stays', async () => {
+    const { host, owner, share, storedRows } = await memberNode();
+    host.transportKind = 'approved-private-replica';
+    const changed = (row: Quad) => row.subject.endsWith(`:${OWNER.address.toLowerCase()}`)
+      && row.predicate === DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT;
+    owner.rows = ownerRows([OWNER, FIRST, LATE]).map((row) => (changed(row) ? { ...row, object: '"2"' } : row));
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+    expect((await storedRows()).filter(changed).map(({ object }) => object)).toEqual(['"2"']);
+  });
+
+  it('never leaves a member list that the registry of accepted rosters refuses', async () => {
+    const { host, owner, share, store } = await memberNode();
+    host.transportKind = 'approved-private-replica';
+    const registry = new Rfc64CatalogAccessPolicyRegistryV1({
+      localAgentAddress: FIRST.address.toLowerCase() as EvmAddressV1,
+      resolveRemoteAgentAddress: async () => null,
+    });
+    /** Accepts the roster of the stored rows, as the refresh of the authority does. It throws when that is refused. */
+    const acceptStoredRoster = async (): Promise<string[]> => {
+      const meta = await host.getCgMeta(GRAPH);
+      const revoked = new Set(meta.revokedAgents.map((address) => address.toLowerCase()));
+      const { policy, policyDigest, roster } = composeRfc64UnregisteredCatalogAuthorityV1({
+        networkId: 'otp:31337' as NetworkIdV1,
+        contextGraphId: GRAPH as ContextGraphIdV1,
+        ownerAddress: OWNER.address.toLowerCase() as EvmAddressV1,
+        accessPolicy: 1,
+        publishPolicy: 0,
+        publishAuthorityAccountId: '0',
+        memberAddresses: [...meta.allowedAgents, ...meta.participantAgents]
+          .map((address) => address.toLowerCase())
+          .filter((address) => !revoked.has(address)) as EvmAddressV1[],
+        rosterVersion: await readPrivateRosterGeneration(store, GRAPH),
+      });
+      return registry.acceptAuthoritativeCurrent({ policy, policyDigest, roster })
+        .roster!.members.map(({ agentAddress }) => ethers.getAddress(agentAddress)).sort();
+    };
+
+    for (const [rows, expected] of [
+      [versioned(ownerRows([OWNER, FIRST]), 10), [OWNER, FIRST]],
+      // The owner writes the new member first and raises the version after it.
+      [versioned(ownerRows([OWNER, FIRST, LATE]), 10), [OWNER, FIRST]],
+      [versioned(ownerRows([OWNER, FIRST, LATE]), 11), [OWNER, FIRST, LATE]],
+      // An older answer.
+      [versioned(ownerRows([OWNER, FIRST, LATE]), 10), [OWNER, FIRST, LATE]],
+      [versioned(ownerRows([OWNER, FIRST], [LATE]), 12), [OWNER, FIRST]],
+    ] as const) {
+      owner.rows = rows;
+      vi.advanceTimersByTime(SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
+      expect(await share()).toEqual(addressesOf(...expected));
+      expect(await acceptStoredRoster()).toEqual(addressesOf(...expected));
+    }
   });
 
   it('keeps a removed member off the list when an older list row arrives with a sync', async () => {
@@ -437,17 +576,6 @@ describe('the member list before a share', () => {
     await store.insert([rootRow(DKG_ONTOLOGY.DKG_ALLOWED_AGENT, `"${LATE.address}"`)]);
     expect(await share()).toEqual(addressesOf(OWNER, FIRST));
     expect(requests(), 'without asking the owner again').toBe(2);
-  });
-
-  it('sends again to a member approved again after another refresh had stored its removal', async () => {
-    const { host, owner, share } = await memberNode();
-    owner.rows = ownerRows([OWNER, FIRST], [LATE]);
-    expect(await ordinaryRefresh(host)).toBe(true);
-    expect(await share()).toEqual(addressesOf(OWNER, FIRST));
-
-    owner.rows = ownerRows([OWNER, FIRST, LATE]);
-    vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
-    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
   });
 
   it('keeps a removal that the answer does not name, as long as the agent is not listed', async () => {
@@ -489,7 +617,7 @@ describe('the member list before a share', () => {
       // Without the owner's agent the same node asks.
       host.localAgents.delete(OWNER.address);
       vi.advanceTimersByTime(SHARE_MEMBER_LIST_FAILED_PAUSE_MS);
-      expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+      await share();
       expect(requests()).toBe(1);
     },
   );

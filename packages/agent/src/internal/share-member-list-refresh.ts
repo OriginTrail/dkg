@@ -13,11 +13,10 @@
  * out without it. So
  *  - an owner that doesn't answer stops no share: it goes out with the list
  *    this node has;
- *  - a new member whose encryption key this node doesn't have stays off the
- *    list until the key is here, because a share needs a key for every member
- *    on it. Removed members leave at once;
- *  - what else the answer says is left out where it could stop a share, and
- *    comes with the other refreshes (`curator-meta-before-share.ts`);
+ *  - the owner's answer is taken as a whole, and only when it can't stop a
+ *    share (`curator-meta-before-share.ts`). An answer with a new member whose
+ *    encryption key this node doesn't have waits until the key is here,
+ *    because a share needs a key for every member on the list;
  *  - an answer that arrives after the wait can change the list while a share
  *    reads it. That share reads it once more.
  *
@@ -86,7 +85,7 @@ interface GraphRequest {
   running?: Promise<boolean>;
   /** No request starts before this. */
   nextAt: number;
-  /** The shortest pause after an answer: doubled by each one that changes nothing. */
+  /** The shortest pause after an answer: doubled by each one that is not stored. */
   idlePauseMs: number;
   /** The pause after the next request that runs into its limit. */
   slowPauseMs: number;
@@ -133,9 +132,9 @@ function startRequest(
   };
   let reached = false;
   const onReached = () => { reached = true; };
-  const onAnswer = (changed: boolean) => {
-    if (changed) request.changedAt = now();
-    request.idlePauseMs = changed
+  const onAnswer = (isTaken: boolean) => {
+    if (isTaken) request.changedAt = now();
+    request.idlePauseMs = isTaken
       ? SHARE_MEMBER_LIST_MIN_PAUSE_MS
       : Math.min(request.idlePauseMs * 2, SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
   };
