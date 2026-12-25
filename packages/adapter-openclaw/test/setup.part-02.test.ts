@@ -162,9 +162,7 @@ describe('writeDkgConfig', () => {
       // (cli/src/config.ts), so future hub/RPC rotations propagate without
       // a config rewrite. autoUpdate likewise omits repo/branch/etc. but
       // keeps the `enabled` flag mirrored from the network default because
-      // several consumers (/api/status, /api/info, telemetry log pusher,
-      // resolveAutoUpdateEnabled) read `config.autoUpdate?.enabled` directly
-      // without a network fallback. fakeNetwork has no autoUpdate, so
+      // `dkg doctor` reads it from the config alone. fakeNetwork has no autoUpdate, so
       // nothing should be written at all here.
       expect(config.chain).toBeUndefined();
       expect(config.autoUpdate).toBeUndefined();
