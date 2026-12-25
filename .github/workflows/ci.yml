@@ -779,16 +779,20 @@ jobs:
           DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-query exec vitest run test/graph-set-dedup-backend.test.ts
           DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-query exec vitest run test/unscoped-read-graph-oracle.test.ts
           DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-query exec vitest run test/view-merged-query.test.ts test/merged-view-cross-process.test.ts
-          DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-storage exec vitest run --no-file-parallelism test/read-graph-member-revision.test.ts test/read-graph-snapshot-import.test.ts
+          DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-storage exec vitest run --no-file-parallelism test/read-graph-member-revision.test.ts test/read-graph-snapshot-import.test.ts test/changelog.integration.test.ts test/storage.test.ts
           DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-query exec vitest run test/qualification-merged-meaning.test.ts
           DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-query exec vitest run test/qualification-merged-working-memory.test.ts
+          DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-query exec vitest run test/explicit-graph-membership.test.ts
 
       - name: "EPCIS, publisher, agent and rollout Blazegraph integration tests (no mocks)"
         if: matrix.group == 'services'
         env:
           BLAZEGRAPH_TEST_URL: http://127.0.0.1:9999/bigdata/namespace/kb/sparql
+          # One publisher case restarts the store itself, not only its client.
+          BLAZEGRAPH_TEST_CONTAINER: ${{ job.services.blazegraph.id }}
         run: |
           DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-epcis exec vitest run test/external-event-query.test.ts
+          DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.unit.config.ts test/epcis-event-graphs.test.ts
           pnpm --filter @origintrail-official/dkg-publisher exec vitest run --config vitest.blazegraph.config.ts
           pnpm --filter @origintrail-official/dkg-agent exec vitest run --config vitest.blazegraph.config.ts
           pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.native-bootstrap.config.ts
@@ -830,9 +834,9 @@ jobs:
 
       # #2974: the CLI provisions a container of the same image with a bounded JVM heap that exits on running out of memory. On real Docker, the
       # options must reach the JVM, and an out-of-memory error must end the container so that its restart policy brings it back with its journal.
-      - name: "Provisioned Blazegraph container restarts after running out of heap (real Docker)"
+      - name: "Provisioned Blazegraph container: its store, and a restart after running out of heap (real Docker)"
         if: matrix.group == 'services'
-        timeout-minutes: 7
+        timeout-minutes: 9
         run: pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.blazegraph-docker.config.ts
 
       - name: Upload store conformance packet

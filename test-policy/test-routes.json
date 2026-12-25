@@ -296,6 +296,18 @@
     ]
   },
   {
+    "pattern": "packages/cli/test-live/blazegraph-docker-store.test.ts",
+    "lane": "tornado-blazegraph",
+    "reason": "The store of a container the CLI provisions from the blazegraph-image.json image: write and read back, both wipes after a chain reset, the identity tag, and a second provisioning that reuses the container, on real Docker in the required Blazegraph CI lane",
+    "cadence": "required",
+    "command": "pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.blazegraph-docker.config.ts",
+    "prerequisites": [
+      "built runtime packages",
+      "Docker with the blazegraph-image.json image",
+      "free loopback ports 19970-19979"
+    ]
+  },
+  {
     "pattern": "packages/cli/test-live/blazegraph-docker-heap-move.test.ts",
     "lane": "tornado-blazegraph",
     "reason": "dkg store blazegraph-heap puts a container created before 10.2.2 back as it was when a check fails, moves it onto the bounded heap with its journal, volume, port, networks and all its other settings, compared field by field as docker container inspect shows them, in one of three --apply runs that start together, and refuses one whose journal is inside the container (#2974), on real Docker in the required Blazegraph CI lane",
