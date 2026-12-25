@@ -1,9 +1,9 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DashboardDB, SCHEMA_VERSION } from '@origintrail-official/dkg-node-ui';
-import type { SnapshotPageIndexRecord } from '@origintrail-official/dkg-publisher';
+import { FileWorkspacePublicSnapshotStore, type SnapshotPageIndexRecord } from '@origintrail-official/dkg-publisher';
 import { SqliteSnapshotPageIndexStore } from '../src/daemon/snapshot-page-index-store.js';
 import { createPublicSnapshotStore } from '../src/publisher-runner.js';
 
@@ -90,6 +90,44 @@ describe('SqliteSnapshotPageIndexStore', () => {
     await store.delete(DIGEST);
     expect(await store.get(DIGEST)).toBeNull();
     expect(await store.get(other.snapshotDigest)).toEqual(other);
+  });
+
+  it('lists digests in order, a page at a time', async () => {
+    directory = await mkdtemp(join(tmpdir(), 'dkg-snapshot-index-db-'));
+    dashboard = new DashboardDB({ dataDir: directory });
+    const store = new SqliteSnapshotPageIndexStore(dashboard);
+    const digests = ['a', 'b', 'c'].map((digit) => `sha256:${digit.repeat(64)}`);
+    for (const snapshotDigest of [...digests].reverse()) {
+      await store.upsert({ ...makeRecord(new Uint8Array(16), 'listed'), snapshotDigest });
+    }
+
+    expect(await store.list('', 2)).toEqual(digests.slice(0, 2));
+    expect(await store.list(digests[1]!, 2)).toEqual(digests.slice(2));
+    expect(await store.list(digests[2]!, 2)).toEqual([]);
+  });
+
+  it('removes the SQLite row with an evicted snapshot, and sweeps a row that was orphaned earlier', async () => {
+    directory = await mkdtemp(join(tmpdir(), 'dkg-snapshot-index-db-'));
+    dashboard = new DashboardDB({ dataDir: directory });
+    const pageIndexes = new SqliteSnapshotPageIndexStore(dashboard);
+    const snapshotDirectory = join(directory, 'snapshots');
+    const [evicted, kept, orphaned] = ['a', 'b', 'c'].map((digit) => `sha256:${digit.repeat(64)}`) as [string, string, string];
+    let availableBytes = 1024 ** 3;
+    const snapshots = new FileWorkspacePublicSnapshotStore(snapshotDirectory, pageIndexes, {
+      gc: { triggerFreeBytes: 1024 ** 2, targetFreeBytes: 1024 ** 3, hardReserveBytes: 0, minAgeMs: 60_000 },
+      getAvailableBytes: async () => availableBytes,
+    });
+    snapshots.stopGarbageCollection();
+    const quads = [{ subject: 'urn:s', predicate: 'urn:p', object: '"o"', graph: '' }];
+    await snapshots.putSnapshot({ digest: evicted, quads });
+    await snapshots.putSnapshot({ digest: kept, quads });
+    await pageIndexes.upsert({ ...makeRecord(new Uint8Array(16), 'orphaned'), snapshotDigest: orphaned });
+    await utimes(join(snapshotDirectory, 'aa', 'aa', `${'a'.repeat(64)}.nq`), 0, 0);
+    availableBytes = 0;
+
+    expect(await snapshots.collectGarbage()).toMatchObject({ deletedSnapshots: 1, failedDeletions: 0 });
+    expect(await pageIndexes.list('', 10)).toEqual([kept]);
+    expect(await snapshots.getSnapshotPage(kept, 0, 1)).toEqual(quads);
   });
 
   it('migrates an existing version-30 node database before adapter use', async () => {
