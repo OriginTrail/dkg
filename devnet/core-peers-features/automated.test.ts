@@ -24,7 +24,9 @@
  *             publish still hosts the graph after its restart, still without a
  *             subscription, learns the missed KA from chain and fills its own
  *             gap: a `core-fill` replication event and the exact text in that
- *             core's verifiable-memory.
+ *             core's verifiable-memory. Then it proves that very KA on chain, in a
+ *             proof period that began after the fill. (A private graph:
+ *             scripts/devnet-test-rfc49-absent-core.sh.)
  *
  *   Phase C — the `sinceBatchId` delta-sync hint is an additive, unsigned,
  *             backward-compatible protocol field with no active production
@@ -45,7 +47,7 @@
  * waits a couple of reconcile sweeps).
  */
 import { describe, it, expect, beforeAll } from 'vitest';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import * as http from 'node:http';
@@ -177,7 +179,7 @@ function runDkgCli(node: DevnetNode, args: string[], timeoutMs = 120_000): Promi
 }
 
 /** Write a unique nquads file and return its path + the subject we can later look for in VM. */
-function makeWitnessFile(name: string, contextGraphId: string): { path: string; subject: string; literal: string } {
+function makeWitnessFile(name: string, contextGraphId: string, extraStatements = 0): { path: string; subject: string; literal: string } {
   const dir = join(__dirname, 'turns');
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   const ts = Date.now().toString(36);
@@ -188,15 +190,17 @@ function makeWitnessFile(name: string, contextGraphId: string): { path: string; 
   writeFileSync(
     path,
     `<${subject}> <${NAME}> "${literal}" <${g}> .\n` +
-      `<${subject}> <https://schema.org/description> "core-peers feature devnet" <${g}> .\n`,
+      `<${subject}> <https://schema.org/description> "core-peers feature devnet" <${g}> .\n` +
+      Array.from({ length: extraStatements }, (_, i) =>
+        `<${subject}> <https://schema.org/text> "part ${i} ${'payload '.repeat(40)}" <${g}> .\n`).join(''),
   );
   return { path, subject, literal };
 }
 
 let publishSeq = 0;
 
-async function publishFromCore(node: DevnetNode, name: string, contextGraphId = CONTEXT_GRAPH): Promise<{ subject: string; literal: string; kaId?: string; status: string }> {
-  const witness = makeWitnessFile(name, contextGraphId);
+async function publishFromCore(node: DevnetNode, name: string, contextGraphId = CONTEXT_GRAPH, extraStatements = 0): Promise<{ subject: string; literal: string; kaId?: string; status: string }> {
+  const witness = makeWitnessFile(name, contextGraphId, extraStatements);
   // #1410 replaced the one-shot `dkg publish <cg> --file` with the KA
   // lifecycle CLI (`ka create --share` then `ka publish`) — argument arrays +
   // Status:/KA ID: stdout parsing live in the shared runKaPublishLifecycle
@@ -251,6 +255,20 @@ async function eventsSince(node: DevnetNode, contextGraphId: string, since: numb
   const events = await getJson(node, `/api/replication/events?cg=${encodeURIComponent(contextGraphId)}&limit=200`);
   return events.status === 200 ? (events.body.events as any[]).filter((e) => e.ts >= since) : [];
 }
+
+/**
+ * Runs a function of scripts/devnet-proof-helpers.sh, which reads the cores' proof journals and
+ * the receipts of their proofs. Its answer is JSON; when it fails, the error carries what it saw last.
+ */
+const proofHelper = (...command: string[]): Promise<string> => new Promise((resolveP, rejectP) => {
+  execFile('bash', ['-c', '. scripts/devnet-publish-helpers.sh; . scripts/devnet-proof-helpers.sh; "$@"', 'proofs', ...command], {
+    cwd: REPO_ROOT,
+    env: { ...process.env, DEVNET_DIR, HARDHAT_PORT: new URL(RPC).port,
+      CONTRACTS_JSON: join(REPO_ROOT, 'packages/evm-module/deployments/localhost_contracts.json') },
+  }, (error, stdout, stderr) => (error
+    ? rejectP(new Error(`${command[0]} ended with ${error.code ?? error.signal}: ${stdout.trim()}\n${stderr.trim()}`))
+    : resolveP(stdout.trim())));
+});
 
 // ───────────────────────────── fixtures ──────────────────────────────────
 let nodes: Record<number, DevnetNode>;
@@ -358,6 +376,7 @@ describe('Phase B + E — chain-driven VM reconciliation + structured telemetry'
 describe('Phase D — Cores host public CGs and fill their own gaps', () => {
   let hostedGraph = '';
   let victim = 0;
+  let filledKa = '';
 
   /** The graph's cursor on a core that hosts it and does not subscribe to it. */
   const hostOnly = (row: any): boolean => row?.core_hosted === 1 && row.subscribed === 0;
@@ -411,7 +430,8 @@ describe('Phase D — Cores host public CGs and fill their own gaps', () => {
     // suite fails for lack of quorum. The finally below closes that.
     try {
       // 2. Publish a fresh KA to the CG from node1 while the victim is down.
-      const pub = await publishFromCore(nodes[1]!, 'gap', hostedGraph);
+      //    About 64 KB, for the proof in the next test: see there.
+      const pub = await publishFromCore(nodes[1]!, 'gap', hostedGraph, 160);
       expect(pub.status).toBe('confirmed');
 
       // 3. Bring the victim back online. Nothing is published from here on, so no new
@@ -433,6 +453,7 @@ describe('Phase D — Cores host public CGs and fill their own gaps', () => {
       }).catch((err: Error) => { throw new Error(`${err.message}; events since the restart: ${seen.join(', ') || 'none'}`); });
       await expectPublishedValues([victimNode], { contextGraphId: hostedGraph, subject: pub.subject, predicate: NAME }, [pub.literal]);
       expect(hostOnly(await cursorOf(victimNode, hostedGraph)), `node${victim} subscribed meanwhile, so the fill proves nothing about hosting`).toBe(true);
+      filledKa = pub.kaId!;
     } finally {
       // Always bring the victim back, even if the publish or gap-fill threw.
       // Idempotent: no-op when the in-test restart above already succeeded.
@@ -442,6 +463,17 @@ describe('Phase D — Cores host public CGs and fill their own gaps', () => {
         console.warn(`Phase D cleanup: failed to restore node${victim}: ${(cleanupErr as Error).message}`);
       }
     }
+  }, 600_000);
+
+  it('that core then proves the asset it had missed', async () => {
+    if (!filledKa) throw new Error('NOT RUN: the core did not fill its gap in the test before');
+    // The contract draws a graph by its value, which follows the size of its assets, and then any
+    // asset of that graph. This graph has two assets and is much larger than what other suites
+    // publish, so on a network of its own this core is asked about the missed one in almost every
+    // second period: 20 periods without it are less than one run in 100,000.
+    const baseline = await proofHelper('devnet_proof_baseline', String(victim));
+    const seen = JSON.parse(await proofHelper('devnet_wait_for_proofs', baseline, filledKa, 'any-core', '20'));
+    expect(seen.asset, `proofs of node${victim}: ${JSON.stringify(seen)}`).toMatchObject({ core: String(victim), kaId: filledKa });
   }, 600_000);
 });
 

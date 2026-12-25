@@ -95,12 +95,14 @@ run() {
   limit=$(node -p 'JSON.parse(process.env.JOB).limit * 60')
   if [ "$NETWORK" = none ]; then alone "$limit" "$ids"; return; fi
   if [ "$name" != all-in-a-row ]; then suites suites "$limit" $ids; return; fi
-  # First exactly what a local run does, with its complete report; then the extras on the same network.
+  # What a local run does, then the extras on the same, used network. The upgrade suite replaces the network, so it comes last.
   began=$SECONDS
-  suites comprehensive "$limit" || status=1
-  limit=$((limit - SECONDS + began))
-  [ "$limit" -gt 60 ] || { echo "::error::no time left for the other suites"; return 1; }
-  suites extras "$limit" $(node scripts/lib/qa/devnet-suites.mjs extras-in-a-row) || status=1
+  SKIP_UPGRADE=1 suites comprehensive "$limit" || status=1
+  time_left() { [ $((limit - SECONDS + began)) -gt 60 ] || { echo "::error::no time left for the other suites"; return 1; }; }
+  time_left || return 1
+  suites extras $((limit - SECONDS + began)) $(node scripts/lib/qa/devnet-suites.mjs extras-in-a-row) || status=1
+  time_left || return 1
+  suites upgrade $((limit - SECONDS + began)) upgrade-from-previous-release || status=1
   return "$status"
 }
 

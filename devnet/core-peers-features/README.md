@@ -11,6 +11,7 @@ End-to-end devnet gate for the chain-driven VM reconciliation effort
 | **B + E** | A public publish drives the reconciler: a core's per-CG contiguous watermark moves past where it stood before, and telemetry for that very KA is stored and appears in `daemon.log` as `chain-promote`. |
 | **D (recording)** | A core that signs a StorageACK for a public CG marks it `coreHosted` (cursor inspector Role = `host`) without subscribing, on a graph the suite creates itself. |
 | **D (fill-the-gap)** | That core, taken **offline during a publish**, still hosts the graph after its restart, still without a subscription, and fills its own gap from chain: a `core-fill` replication event newer than the restart, and the missed text in its verifiable-memory. |
+| **D (proof)** | The same core then proves that very asset on chain, in a proof period that began after the fill. The asset is about 64 KB, so that the contract draws it often. |
 | **C** | With the additive, unsigned `sinceBatchId` hint in place, a publish still reaches another core and an edge with its exact text. (Its responder/envelope behaviour is unit-pinned in `packages/agent/test/sync-{responder,envelope}-cursor.test.ts`; it has no active production caller yet, so it isn't independently triggerable on devnet.) |
 
 ## Run
