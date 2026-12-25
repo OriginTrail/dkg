@@ -879,7 +879,7 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
       hasOpenClawChannel: hasConfiguredLocalAgentChat(config, 'openclaw'),
       localAgentIntegrations,
       connectedLocalAgentIds: localAgentIntegrations.filter((integration) => integration.enabled).map((integration) => integration.id),
-      autoUpdate: resolveAutoUpdateEnabled(config),
+      autoUpdate: resolveAutoUpdateEnabled(),
       // The static summary plus process-wide endpoint observability (see status-chain-rpc.ts).
       chain: publicChainSummary ? { ...publicChainSummary, ...chainRpcStatusFields(routeRpcTransport) } : null,
       updateAvailable:
@@ -914,7 +914,7 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
       peers: uniquePeers.size,
       contextGraphs: resolveContextGraphs(config).length,
       telemetry: config.telemetry?.enabled ?? false,
-      autoUpdate: resolveAutoUpdateEnabled(config),
+      autoUpdate: resolveAutoUpdateEnabled(),
       auth: config.auth?.enabled !== false,
     });
   }
