@@ -202,6 +202,7 @@ export {
 } from './chain-discovery-scan.js';
 import { createDaemonLocalLlmService } from './local-llm-service.js';
 import { buyerGrantsFile } from '@origintrail-official/dkg-marketplace';
+import { registerJoinNotifications } from './join-notifications.js';
 import { startMarketplace } from './marketplace-buyer.js';
 import { appendBoundedDaemonLogDiagnostic } from './daemon-log-diagnostics.js';
 import {
@@ -2329,7 +2330,11 @@ async function runDaemonInnerWithStartupOwnership(
     log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag}: ${peerTextLine(text)}`);
   });
 
+  // Connected node-UI SSE dashboard clients, which the /api/events handler further down adds.
+  const sseClients = createDaemonSseRegistry();
+
   // Register before network startup: approvals can arrive as soon as the messenger is live.
+  registerJoinNotifications({ eventBus: agent.eventBus, dashboard: dashDb, broadcast: sseBroadcast, emitNotification });
   registerProjectSyncedReadinessPersistence({
     agent,
     store: dashDb,
@@ -2807,10 +2812,6 @@ async function runDaemonInnerWithStartupOwnership(
     },
   };
 
-  // Connected node-UI SSE dashboard clients. Declared here (before the metrics
-  // collector) so the presence gate below can consult it; the /api/events
-  // handler further down populates it.
-  const sseClients = createDaemonSseRegistry();
   const detachedHttpResponses = createDaemonDetachedResponseRegistry();
 
   // Metrics presence gate (#1066 Item 1): the metric COUNT getters are
@@ -3113,8 +3114,6 @@ async function runDaemonInnerWithStartupOwnership(
   });
 
   // SSE (Server-Sent Events) broadcast: real-time push to connected UI clients.
-  // `sseClients` is declared earlier (by the metrics collector) so the metrics
-  // presence gate can consult it.
   function sseBroadcast(event: string, payload: Record<string, unknown>) {
     const data = JSON.stringify(payload);
     const msg = `event: ${event}\ndata: ${data}\n\n`;
@@ -3139,86 +3138,6 @@ async function runDaemonInnerWithStartupOwnership(
       type: event.type,
     });
   }
-
-  agent.eventBus.on(DKGEvent.JOIN_REQUEST_RECEIVED, (data: any) => {
-    try {
-      dashDb.insertNotification({
-        ts: Date.now(),
-        type: "join_request",
-        title: "Join request received",
-        message: `${data.agentName ?? shortId(data.agentAddress)} wants to join project ${shortId(data.contextGraphId)}`,
-        source: "access-control",
-        // R2-1: the scoping key MUST be on the top-level `context_graph_id`
-        // column (not only in `meta`) — the scoped read filters on the column
-        // (getNotificationsForContextGraphs), so without this the row is NULL-
-        // scoped and dropped from the bell entirely.
-        contextGraphId: data.contextGraphId,
-        meta: JSON.stringify({
-          contextGraphId: data.contextGraphId,
-          agentAddress: data.agentAddress,
-          agentName: data.agentName,
-        }),
-      });
-      sseBroadcast("join_request", {
-        contextGraphId: data.contextGraphId,
-        agentAddress: data.agentAddress,
-        agentName: data.agentName,
-      });
-      emitNotification({ contextGraphId: data.contextGraphId, type: "join_request" });
-    } catch {
-      /* never crash */
-    }
-  });
-
-  agent.eventBus.on(DKGEvent.JOIN_APPROVED, (data: any) => {
-    try {
-      dashDb.insertNotification({
-        ts: Date.now(),
-        type: "join_approved",
-        title: "Join approved",
-        message: `You have been approved to join project ${shortId(data.contextGraphId)}`,
-        source: "access-control",
-        // R2-1: top-level scoping column so the scoped read returns it.
-        contextGraphId: data.contextGraphId,
-        meta: JSON.stringify({
-          contextGraphId: data.contextGraphId,
-          agentAddress: data.agentAddress,
-        }),
-      });
-      sseBroadcast("join_approved", {
-        contextGraphId: data.contextGraphId,
-        agentAddress: data.agentAddress,
-      });
-      emitNotification({ contextGraphId: data.contextGraphId, type: "join_approved" });
-    } catch {
-      /* never crash */
-    }
-  });
-
-  agent.eventBus.on(DKGEvent.JOIN_REJECTED, (data: any) => {
-    try {
-      dashDb.insertNotification({
-        ts: Date.now(),
-        type: "join_rejected",
-        title: "Join request rejected",
-        message: `Your request to join project ${shortId(data.contextGraphId)} was declined by the curator.`,
-        source: "access-control",
-        // R2-1: top-level scoping column so the scoped read returns it.
-        contextGraphId: data.contextGraphId,
-        meta: JSON.stringify({
-          contextGraphId: data.contextGraphId,
-          agentAddress: data.agentAddress,
-        }),
-      });
-      sseBroadcast("join_rejected", {
-        contextGraphId: data.contextGraphId,
-        agentAddress: data.agentAddress,
-      });
-      emitNotification({ contextGraphId: data.contextGraphId, type: "join_rejected" });
-    } catch {
-      /* never crash */
-    }
-  });
 
   agent.eventBus.on(DKGEvent.PROJECT_SYNCED, (data: any) => {
     try {

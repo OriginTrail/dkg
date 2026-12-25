@@ -376,6 +376,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - A chat message that arrives while a node is still starting is now kept.
   Before, it showed up only in the log, and its sender counted it as
   delivered. (#NNNN)
+- The notifications also tell of a join request, an approval or a refusal
+  that waited for a node while it was off. It arrives while the node is still
+  starting, and before, nothing was noted then. (#NNNN)
 - A starter ontology can be installed in a context graph again after it was
   shared. When the shared one can't be reopened, the dashboard says why.
   (#NNNN)
