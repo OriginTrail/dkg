@@ -640,12 +640,15 @@ describe('the Marketplace Context Graph at boot', () => {
     expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
     expect(steps).toEqual(['reopenEmpty', 'discard', 'create', 'write', 'promote']);
     expect(node.settleOpenPublish).toHaveBeenLastCalledWith('did:dkg:test/offer-a');
-    // Still open: the offer keeps its content. A published version has nothing open to wait for.
-    [state, steps.length] = ['promoted', 0];
+    // Still open: the offer keeps its content, also when that is a renewal of a published version.
+    steps.length = 0;
     node.settleOpenPublish.mockRejectedValue(Object.assign(new Error('not confirmed yet'), { code: 'RPC_TIMEOUT' }));
-    await expect(assets.publish('offer-a', quads)).rejects.toMatchObject({ code: 'RPC_TIMEOUT' });
+    for (vmCurrentAssertion of [undefined, 'ab'.repeat(32)]) {
+      state = 'promoted';
+      await expect(assets.publish('offer-a', quads)).rejects.toMatchObject({ code: 'RPC_TIMEOUT' });
+    }
     expect(steps).toEqual([]);
-    vmCurrentAssertion = 'ab'.repeat(32);
+    node.settleOpenPublish.mockResolvedValue(false);
     expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
     expect(node.assertion.write).toHaveBeenLastCalledWith('graph', 'offer-a', quads);
     // An offer whose share has expired is written like one that was never shared.

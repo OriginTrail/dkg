@@ -167,6 +167,7 @@ export default defineConfig({
       "test/publish-finalized-agent-lane.test.ts",
       "test/vm-publish-workflow.test.ts",
       "test/late-publish-record.test.ts",
+      "test/late-update-record.test.ts",
       "test/publish-foreign-author-resolution.test.ts",
       "test/async-vm-publish-seal-control.test.ts",
       "test/finalize-version-after-abandoned-update.test.ts",
