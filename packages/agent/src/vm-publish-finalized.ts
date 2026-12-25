@@ -5,7 +5,7 @@ import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
-import { forgetUnconfirmedPublishes, publishKeepingTransactions, settleEarlierPublish } from './late-publish-record.js';
+import { forgetUnconfirmedPublishes, publishKeepingTransactions, settleBeforeReplacing, settleEarlierPublish } from './late-publish-record.js';
 import { storeAdmissionRetrier } from './store-admission-retry.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
@@ -18,9 +18,20 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
   /** Mark an asset of the default agent as published when the chain confirmed it and only that step is missing. */
   async finishConfirmedPublish(this: DKGAgent, contextGraphId: string, name: string): Promise<boolean> {
     return finishConfirmedPublish(
-      { store: this.store, writeLocks: this.writeLocks, stampPublishedLifecycle: this.publishedNamedKaVmLifecycleWriter },
+      {
+        store: this.store, writeLocks: this.writeLocks, stampPublishedLifecycle: this.publishedNamedKaVmLifecycleWriter,
+        forgetTransactions: (kaUal, merkleRoot) => forgetUnconfirmedPublishes(this, kaUal, merkleRoot),
+      },
       { contextGraphId, name, agentAddress: this.defaultAgentAddress ?? this.peerId },
     );
+  }
+
+  /**
+   * Call this before replacing the content of an asset that is not recorded as published: a first publish whose wait
+   * ended can still be mined. Returns whether the asset is recorded as published now, and throws while that is open.
+   */
+  async settleOpenPublish(this: DKGAgent, kaUal: string): Promise<boolean> {
+    return settleBeforeReplacing(this, kaUal);
   }
 
   async publishFromFinalizedAssertion(this: DKGAgent,
