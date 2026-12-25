@@ -114,8 +114,9 @@ function needsConstantCallerGraphs(scope: PreparedSparqlQuery): boolean {
 /** True when a `+`, `*` or `?` repeats a path in parentheses or a negation, not a single step. */
 export function hasRepeatedCompoundPath(scope: PreparedSparqlQuery): boolean {
   const { tokens } = scope.prepared;
-  return tokens.some((_token, index) => repeatsPath(scope, index)
-    && (isSymbol(tokens[index - 1], ')') || isSymbol(tokens[index - 2], '!')));
+  return tokens.some((_token, index) => repeatsPath(scope, index) && (isSymbol(tokens[index - 1], ')')
+    // `!<a>*` and `!^<a>*`.
+    || isSymbol(tokens[index - (isSymbol(tokens[index - 2], '^') ? 3 : 2)], '!')));
 }
 
 /**
