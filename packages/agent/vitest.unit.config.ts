@@ -283,6 +283,7 @@ export default defineConfig({
       "test/context-graph-registration-refused.test.ts",
       "test/sync-verify-collapsed.test.ts",
       "test/sync-verify-rootless.test.ts",
+      "test/nquads-text-forms.test.ts",
       "test/sync-control-metadata-admission.test.ts",
       "test/sync-responder-per-cgid-meta.test.ts",
       "test/changelog-delta-page.test.ts",
