@@ -504,7 +504,8 @@ it.each(['fulfilled', 'rejected'])('retires a %s authority read before shutdown'
   const run = internals.resolveVmReconcileTarget('cg-0').catch(() => undefined);
   try {
     await vi.waitFor(() => expect(canRead).toHaveBeenCalledOnce());
-    expect(internals.workLifetime.physicalRuns.has(authority)).toBe(true);
+    // The whole check is held, whichever reads it takes.
+    expect(internals.workLifetime.physicalRuns.size).toBe(1);
     if (outcome === 'fulfilled') fulfill(true);
     else reject(new Error('authority unavailable'));
     await run;
