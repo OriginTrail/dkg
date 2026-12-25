@@ -196,11 +196,23 @@ refused_not_started() {
     && [ "$(field "$(body_of "$1")" outcome)" = "not_started" ] && [ "$(field "$(body_of "$1")" retryable)" = "true" ]
 }
 
+# A write that is already on its way when the pause begins gets its answer only
+# after the store is back: its share waits to record what became of it. So each
+# write runs beside the look at the log, and the pause is seen when it begins.
+FILL="$RESULTS/fill.response"; FILL_PID=""; FILL_SENT=0
 began=$(date +%s); writes=0; refused=0; paused=0; other=""
 while [ $(( $(date +%s) - began )) -lt "$WAIT_S" ]; do
   if logged "$PAUSE_LINE"; then paused=1; break; fi
-  writes=$((writes + 1))
-  response="$(api "$TARGET" POST /api/knowledge-assets "$(asset_body "walp-$STAMP-fill-$writes" 300 "$STAMP-fill-$writes")")"
+  writes=$((writes + 1)); FILL_SENT=$(date +%s)
+  body="$(asset_body "walp-$STAMP-fill-$writes" 300 "$STAMP-fill-$writes")"
+  { api "$TARGET" POST /api/knowledge-assets "$body" > "$FILL"; date +%s > "$FILL.at"; } &
+  FILL_PID=$!
+  while kill -0 "$FILL_PID" 2>/dev/null; do
+    if logged "$PAUSE_LINE"; then paused=1; break 2; fi
+    sleep 0.2
+  done
+  wait "$FILL_PID"; FILL_PID=""
+  response="$(cat "$FILL")"
   if shared "$response"; then :
   elif refused_not_started "$response"; then refused=$((refused + 1)); sleep 2
   else other="HTTP $(code_of "$response"): $(body_of "$response" | head -c 300)"; sleep 2
@@ -220,9 +232,12 @@ NAME="walp-$STAMP-retried"
 SUBJECT="urn:dkg-wal-pause:$STAMP-retried:0"
 VALUE="$STAMP-retried statement 0 $(printf 'x%.0s' $(seq 1 160))"
 BODY="$(asset_body "$NAME" 1 "$STAMP-retried")"
+late=0; ! logged 'server restarted and healthy' || late=1
 response="$(api "$TARGET" POST /api/knowledge-assets "$BODY")"
 if refused_not_started "$response"; then
   ok "a write during the pause is refused as retryable and not started (HTTP 503, STORE_OPERATION_TIMEOUT): $(field "$(body_of "$response")" error)"
+elif shared "$response" && [ "$late" = 1 ]; then
+  bad "the store was back before a write could be sent during the pause: nothing was learned about such a write"
 elif shared "$response"; then
   bad "a write sent right after the pause began was accepted: the node logged the pause and kept admitting store work"
 else
@@ -241,6 +256,13 @@ if ! shared "$response"; then
   else
     bad "the refused write did not succeed within ${RETRY_S}s ($attempts attempts; last answer HTTP $(code_of "$response"): $(body_of "$response" | head -c 300))"
   fi
+fi
+
+if [ -n "$FILL_PID" ]; then
+  wait "$FILL_PID"; response="$(cat "$FILL")"
+  if shared "$response"; then how="as shared"; elif refused_not_started "$response"; then how="as retryable and not started"
+  else how="with HTTP $(code_of "$response"): $(body_of "$response" | head -c 300)"; fi
+  say "the write that was on its way when the pause began was answered after $(( $(cat "$FILL.at") - FILL_SENT ))s, $how"
 fi
 
 # ---------------------------------------------------------------------------
