@@ -127,6 +127,29 @@ function eventsWithFieldsRead(sparql: string): string[] | 'every event' | 'no fi
   return start ? [...start.matchAll(/<urn:page:([^>]+)>/g)].map(([, name]) => name) : 'every event';
 }
 
+/** Follow the next links from `params`. A page is the event times on it. `before` runs in front of each query. */
+async function followPages(
+  store: OxigraphStore | BlazegraphStore, params: Record<string, string>, before: (query: number) => Promise<void> = async () => {},
+): Promise<{ pages: unknown[][]; queries: number }> {
+  const pages: unknown[][] = [];
+  let queries = 0;
+  let next: URLSearchParams | undefined = new URLSearchParams(params);
+  while (next && pages.length < 10) {
+    const { body, headers } = await handleEventsQuery(next, {
+      contextGraphId: CG, basePath: '/api/epcis/events',
+      queryEngine: { query: async (sparql) => {
+        await before(++queries);
+        const result = await store.query(sparql);
+        if (result.type !== 'bindings') throw new Error('Expected event bindings');
+        return { bindings: result.bindings };
+      } },
+    });
+    pages.push(body.epcisBody.queryResults.resultsBody.eventList.map((event) => event.eventTime));
+    next = headers?.link ? new URL(headers.link.slice(1, headers.link.indexOf('>')), 'http://localhost').searchParams : undefined;
+  }
+  return { pages, queries };
+}
+
 // A cold live store takes seconds to answer this query, so every case gets the limit of the other live suites.
 describe.each(backends)('$name capture/query', { timeout: 30_000 }, ({ create }) => {
 it('excludes the EPCISDocument container from an unfiltered event query', async () => {
@@ -598,6 +621,25 @@ describe.each(['urn:epcis:CustomEvent', 'https://example.org/CustomEvent'])('ext
       await store.dropGraph(contextGraphDataUri(CG)); await store.close();
     }
   });
+
+  it('pages the events of the class, and nothing that lacks a timing field', async () => {
+    const store = create();
+    const at = (year: number) => `${year}-03-01T08:00:00Z`;
+    try {
+      await store.insert([
+        ...[2023, 2024, 2025].flatMap((year) => eventRows(String(year), eventType, at(year), '+00:00')),
+        ...eventRows('ordinary', eventType),
+        // The newest of all, so it would be first in line for a page.
+        ...eventRows('missing-offset', eventType, at(2026)),
+        ...eventRows('missing-time', eventType, undefined, '+00:00'),
+        ...eventRows('standard', `${EPCIS}ObjectEvent`, at(2024), '+00:00'),
+      ]);
+      // Two queries a page: the first one alone already leaves out what is no event.
+      expect(await followPages(store, { eventType, perPage: '1' })).toEqual({ pages: [[at(2025)], [at(2024)], [at(2023)]], queries: 6 });
+    } finally {
+      await store.dropGraph(contextGraphDataUri(CG)); await store.close();
+    }
+  });
 });
 
 it('filters the exact event identity without leaking an adjacent event or another context graph', async () => {
@@ -878,6 +920,33 @@ describe('pages of events', { timeout: 120_000 }, () => {
       expect(first.times).toEqual([at(6), at(3)]);
       const second = await read(first.next as URLSearchParams);
       expect(second).toEqual({ times: [at(2), at(1)], next: undefined });
+    } finally { await store.dropGraph(graph); await store.close(); }
+  });
+
+  it.each([
+    // The page is the one before the new event came. After that it moves the others down by one, as with any offset paging.
+    ['a newer event is added', [], [[9, 8], [8, 7], [7]]],
+    // The removed event is gone from the page, and the ones that stay are all shown.
+    ['a newer event is added and another removed', ['b'], [[9, 7], [7, 7]]],
+  ] as const)('skips no event that was there all along when %s between the two queries', async (_change, removed, expected) => {
+    const store = create();
+    const graph = contextGraphDataUri(CG);
+    const at = (day: number) => `2024-03-${String(day).padStart(2, '0')}T08:00:00Z`;
+    const event = (id: string, day: number, steps: string[] = []): Quad[] => [
+      ...eventRows(id, `${EPCIS}ObjectEvent`, at(day)),
+      { subject: `urn:event:${id}`, predicate: `${DKG}epcisEventType`, object: `${EPCIS}ObjectEvent`, graph },
+      ...steps.map((step) => ({ subject: `urn:event:${id}`, predicate: `${EPCIS}bizStep`, object: `urn:step:${step}`, graph })),
+    ];
+    try {
+      // The last one has two rows, which can fill the place of a removed event.
+      await store.insert([...event('a', 9), ...event('b', 8), ...event('c', 7, ['one', 'two'])]);
+      const { pages, queries } = await followPages(store, { perPage: '2' }, async (query) => {
+        if (query !== 2) return;
+        await store.insert(event('d', 10));
+        for (const id of removed) await store.update(`DELETE WHERE { GRAPH <${graph}> { <urn:event:${id}> ?p ?o } }`);
+      });
+      expect(pages).toEqual(expected.map((page) => page.map(at)));
+      expect(queries).toBe(expected.length * 2);
     } finally { await store.dropGraph(graph); await store.close(); }
   });
 
