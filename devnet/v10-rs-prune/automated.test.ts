@@ -157,7 +157,7 @@ async function publish(node: DevnetNode, cg: string, name: string, epochs: numbe
     inputFile: file,
     publishArgs: ['--publish-epochs', String(epochs)],
   });
-  expect(['confirmed', 'finalized', 'tentative'], `ka publish ${name} status=${r.status}\n${r.raw}`).toContain(r.status);
+  expect(['confirmed', 'finalized'], `ka publish ${name} status=${r.status}\n${r.raw}`).toContain(r.status);
   expect(r.kaId, `ka publish ${name} surfaced no KA ID\n${r.raw}`).toBeDefined();
   return r.kaId!;
 }

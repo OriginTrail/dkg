@@ -1,12 +1,5 @@
 import { createHash } from 'node:crypto';
 
-import {
-  contextGraphLayerUri,
-  MemoryLayer,
-  parseDeterministicKnowledgeAssetUal,
-} from '@origintrail-official/dkg-core';
-import { ethers } from 'ethers';
-
 import { stableJson } from '../rfc64-persistence-lifecycle/evidence.js';
 import {
   assertRuntimeProcessIdentityV1,
@@ -390,12 +383,12 @@ function verifyWireSynchronization(
   // Scoped provider closures intentionally collapse an unauthorized or
   // missing object into the indistinguishable not-found result. Preserve the
   // stronger authorization code when the receiver reaches that check, while
-  // accepting the generic terminal record produced by a fail-closed not-found.
+  // accepting the code that a head nobody has is recorded with.
   if (
     negative.expectedFailureCode !== 'catalog-native-receiver-authorization'
-    && negative.expectedFailureCode !== null
+    && negative.expectedFailureCode !== 'catalog-receiver-not-found'
   ) {
-    fail(`${path}.failureCode`, 'must be authorization or null for a fail-closed rejection');
+    fail(`${path}.failureCode`, 'must be the code of an unauthorized or of a missing catalog head');
   }
   digest(negative.attemptedCatalogHeadDigest, `${path}.attemptedCatalogHeadDigest`);
   const author = address(negative.catalogAuthorAddress, `${path}.catalogAuthorAddress`);
@@ -419,16 +412,7 @@ function verifyWireSynchronization(
     inventories,
   );
   exactJson(negative.semanticAfter, negative.semanticBefore, `${path}.semanticAfter`);
-  const semanticProjections = verifySemanticState(
-    negative.semanticBefore,
-    `${path}.semanticBefore`,
-    wire.rows,
-  );
-  verifyLifecycleReceiptProjectionDigests(
-    wire.lifecycleReceipts,
-    semanticProjections,
-    `${path}.positiveInventoryBefore.finalizedSwmRetirementLifecycleReceipts`,
-  );
+  verifySemanticState(negative.semanticBefore, `${path}.semanticBefore`, wire.rows);
   return {
     semantic: negative.semanticBefore,
     verifiedControlObjectCount: wire.verifiedControlObjectCount,
@@ -441,7 +425,6 @@ function verifyPositiveWireInventory(
   inventories: { authored: Gate2AuthoredInventory; received: Gate2ReceivedInventory },
 ): {
   rows: readonly WireRow[];
-  lifecycleReceipts: readonly Readonly<LifecycleReceipt>[];
   verifiedControlObjectCount: number;
 } {
   const wire = closedRecord(value, path, [
@@ -504,110 +487,20 @@ function verifyPositiveWireInventory(
   if (new Set(rows.map((row) => row.swmGraph)).size !== rows.length) {
     fail(`${path}.rows`, 'SWM graphs must be distinct per KA');
   }
-  const lifecycleReceipts = verifyLifecycleReceipts(
+  // A receipt says that an asset moved from shared to verifiable memory. Only a
+  // private catalog with a policy from the chain does that. The catalog here is
+  // open, so its rows stay in shared memory and any receipt is wrong. The
+  // contents of receipts are checked in rfc64-cp2-private-swm-vm-recovery.
+  closedArray(
     wire.finalizedSwmRetirementLifecycleReceipts,
     `${path}.finalizedSwmRetirementLifecycleReceipts`,
-    rows,
-    inventories.authored.catalogScope.contextGraphId,
+    0,
   );
-  return { rows: Object.freeze(rows), lifecycleReceipts, verifiedControlObjectCount };
+  return { rows: Object.freeze(rows), verifiedControlObjectCount };
 }
 
 interface WireRow extends AssetRowV1 {
   readonly swmGraph: string;
-}
-
-interface LifecycleReceipt {
-  readonly kaUal: string;
-  readonly vmPostReadDigest: string;
-}
-
-const FINALIZED_VM_POST_READ_DIGEST_DOMAIN_V1 = ethers.toUtf8Bytes(
-  'OT-RFC-64:finalized-vm-post-read:v1\0',
-);
-
-function verifyLifecycleReceipts(
-  value: unknown,
-  path: string,
-  rows: readonly WireRow[],
-  contextGraphId: string,
-): readonly Readonly<LifecycleReceipt>[] {
-  return Object.freeze(closedArray(value, path, rows.length).map((entry, index) => {
-    const receiptPath = `${path}[${index}]`;
-    const receipt = closedRecord(entry, receiptPath, [
-      'assertionVersion',
-      'contextGraphId',
-      'kaUal',
-      'kind',
-      'swmReconciliationOutcome',
-      'vmGraphIri',
-      'vmMaterializationStatus',
-      'vmPostReadDigest',
-    ]);
-    const row = rows[index]!;
-    exact(
-      receipt.kind,
-      'rfc64-finalized-swm-retirement-lifecycle-receipt-v2',
-      `${receiptPath}.kind`,
-    );
-    exact(receipt.contextGraphId, contextGraphId, `${receiptPath}.contextGraphId`);
-    exact(receipt.kaUal, row.kaUal, `${receiptPath}.kaUal`);
-    exact(receipt.assertionVersion, '1', `${receiptPath}.assertionVersion`);
-    let parsedUal: ReturnType<typeof parseDeterministicKnowledgeAssetUal>;
-    try {
-      parsedUal = parseDeterministicKnowledgeAssetUal(row.kaUal);
-    } catch (cause) {
-      fail(`${receiptPath}.kaUal`, cause instanceof Error ? cause.message : String(cause));
-    }
-    exact(
-      receipt.vmGraphIri,
-      contextGraphLayerUri(
-        contextGraphId,
-        MemoryLayer.VerifiableMemory,
-        parsedUal.agentAddress,
-        parsedUal.kaNumber,
-      ),
-      `${receiptPath}.vmGraphIri`,
-    );
-    exact(
-      receipt.vmMaterializationStatus,
-      'materialized',
-      `${receiptPath}.vmMaterializationStatus`,
-    );
-    exact(
-      receipt.swmReconciliationOutcome,
-      'retired',
-      `${receiptPath}.swmReconciliationOutcome`,
-    );
-    return Object.freeze({
-      kaUal: row.kaUal,
-      vmPostReadDigest: digest(receipt.vmPostReadDigest, `${receiptPath}.vmPostReadDigest`),
-    });
-  }));
-}
-
-function verifyLifecycleReceiptProjectionDigests(
-  receipts: readonly Readonly<LifecycleReceipt>[],
-  lineFramedProjections: readonly string[],
-  path: string,
-): void {
-  receipts.forEach((receipt, index) => {
-    const projection = lineFramedProjections[index]!;
-    if (!projection.endsWith('\n') || projection.endsWith('\n\n') || projection.includes('\r')) {
-      fail(
-        `${path}[${index}].vmPostReadDigest`,
-        'semantic projection must have exactly one trailing LF',
-      );
-    }
-    exact(
-      receipt.vmPostReadDigest,
-      ethers.keccak256(ethers.concat([
-        FINALIZED_VM_POST_READ_DIGEST_DOMAIN_V1,
-        ethers.toUtf8Bytes(projection.slice(0, -1)),
-      ])).toLowerCase(),
-      `${path}[${index}].vmPostReadDigest`,
-    );
-  });
 }
 
 const KA_PROJECTION_DIGEST_DOMAIN_V1 = 'dkg-ka-projection-v1\n';
@@ -616,10 +509,9 @@ function verifySemanticState(
   value: unknown,
   path: string,
   rows: readonly WireRow[],
-): readonly string[] {
+): void {
   const semantic = closedArray(value, path, 3);
   const projections = new Set<string>();
-  const orderedProjections: string[] = [];
   semantic.forEach((entry, index) => {
     const state = closedRecord(entry, `${path}[${index}]`, ['kaId', 'readBack']);
     exact(state.kaId, rows[index]!.kaId, `${path}[${index}].kaId`);
@@ -640,7 +532,6 @@ function verifySemanticState(
       256 * 1024,
     );
     projections.add(projection);
-    orderedProjections.push(projection);
     exact(
       sha256Digest(KA_PROJECTION_DIGEST_DOMAIN_V1, projection),
       rows[index]!.contentDigest,
@@ -648,7 +539,6 @@ function verifySemanticState(
     );
   });
   if (projections.size !== rows.length) fail(path, 'semantic projections must be distinct per KA');
-  return Object.freeze(orderedProjections);
 }
 
 function verifyRestart(
