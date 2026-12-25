@@ -328,7 +328,7 @@ export class DiscoveryClient implements AgentPeerDiscovery {
     const addressMatch = agentAddressMatch(agentAddress);
     const queryOptions = { contextGraphId: AGENT_REGISTRY_CONTEXT_GRAPH, signal: options.signal };
     const profileRows = await this.engine.query(`
-      SELECT DISTINCT (STR(?storedPeerId) AS ?peerId) (STR(?storedLastSeen) AS ?lastSeen) WHERE {
+      SELECT DISTINCT ?agent (STR(?storedPeerId) AS ?peerId) (STR(?storedLastSeen) AS ?lastSeen) WHERE {
         ?agent a <${DKG}Agent> ;
                <${DKG}peerId> ?storedPeerId .
         ${addressMatch}
@@ -340,23 +340,27 @@ export class DiscoveryClient implements AgentPeerDiscovery {
     `, queryOptions);
     options.signal?.throwIfAborted();
     const dateRows = await this.engine.query(`
-      SELECT DISTINCT (STR(?storedDate) AS ?datedPeer) WHERE {
+      SELECT DISTINCT ?agent (STR(?storedDate) AS ?datedPeer) WHERE {
         ?agent <${AGENT_DATED_PEER_PREDICATE}> ?storedDate .
         ${addressMatch}
       }
       LIMIT ${MAX_AGENT_PEER_PAGE_SIZE}
     `, queryOptions);
     options.signal?.throwIfAborted();
+    // Peer-specific dates override lastSeen only on the subject that published them.
+    const dateKey = (agent: string | undefined, peer: string) => JSON.stringify([agent, peer]);
     const dated = new Map<string, number>();
     for (const row of dateRows.bindings) {
       const parsed = parseAgentDatedPeer(row['datedPeer'] ?? '', nowMs);
-      if (parsed !== undefined) dated.set(parsed.peerId, Math.max(parsed.seen.ms, dated.get(parsed.peerId) ?? UNDATED));
+      if (!parsed) continue;
+      const key = dateKey(row['agent'], parsed.peerId);
+      dated.set(key, Math.max(parsed.seen.ms, dated.get(key) ?? UNDATED));
     }
     const newestByPeer = new Map<string, number>();
     for (const row of profileRows.bindings) {
       const peerId = stripQuotes(row['peerId'] ?? '');
       if (peerId.length === 0) continue;
-      const lastSeenMs = dated.get(peerId) ?? usableLastSeenMs(stripQuotes(row['lastSeen'] ?? ''), nowMs) ?? UNDATED;
+      const lastSeenMs = dated.get(dateKey(row['agent'], peerId)) ?? usableLastSeenMs(stripQuotes(row['lastSeen'] ?? ''), nowMs) ?? UNDATED;
       if (lastSeenMs >= (newestByPeer.get(peerId) ?? UNDATED)) newestByPeer.set(peerId, lastSeenMs);
     }
     return [...newestByPeer]
