@@ -4,7 +4,7 @@ import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
 import type { PublicFinalizeOptions, PublicFinalizeResult, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
 import { queryAssertionHistory } from './assertion-history-query.js';
 import { PublicSnapshotSessionMethods } from './public-snapshot-session.js';
-import type { AssertionPullFromOptions, AssertionPullFromResult, StorageAckCopyCleanupWriter } from '@origintrail-official/dkg-publisher';
+import type { AssertionPullFromOptions, AssertionPullFromResult, ReopenEmptyResult, StorageAckCopyCleanupWriter } from '@origintrail-official/dkg-publisher';
 import { StorageACKAdmission } from './storage-ack-admission.js';
 import { runStorageACKOperation } from './storage-ack-diagnostics.js';
 import { requireStorageACKContextGraphId } from './internal/storage-ack-context-graph.js';
@@ -3799,18 +3799,18 @@ export class DKGAgent extends DKGAgentBase {
         sourceLayer: 'swm' | 'vm',
         opts?: AssertionPullFromOptions & { agentAddress?: string },
       ): Promise<AssertionPullFromResult> {
-        const pullAgentAddress = opts?.agentAddress ?? agentAddress;
-        return agent.publisher.assertionPullFrom(contextGraphId, name, pullAgentAddress, sourceLayer, {
+        return agent.publisher.assertionPullFrom(contextGraphId, name, opts?.agentAddress ?? agentAddress, sourceLayer, {
           ...(opts?.subGraphName !== undefined ? { subGraphName: opts.subGraphName } : {}),
           ...(opts?.recoverExact !== undefined ? { recoverExact: opts.recoverExact } : {}),
           ...(opts?.onConflict !== undefined ? { onConflict: opts.onConflict } : {}),
         });
       },
+      /** Reopen a published KA as an empty draft, to replace its whole content. The published copy is not read. */
+      reopenEmpty: (contextGraphId: string, name: string): Promise<ReopenEmptyResult> => agent.publisher.assertionReopenEmpty(contextGraphId, name, agentAddress),
       ...durableAssertionShareMethods(agent, agentAddress,
         message => agent.log.warn(createOperationContext('share'), message)),
       async discard(contextGraphId: string, name: string, opts?: { subGraphName?: string; agentAddress?: string }): Promise<void> {
-        const discardAgentAddress = opts?.agentAddress ?? agentAddress;
-        return agent.publisher.assertionDiscard(contextGraphId, name, discardAgentAddress, opts?.subGraphName);
+        return agent.publisher.assertionDiscard(contextGraphId, name, opts?.agentAddress ?? agentAddress, opts?.subGraphName);
       },
 
       /**
