@@ -552,7 +552,12 @@ node reports it as described below.
   asset finds its author's catalog full, its placement is refused once with the
   diagnostic kind `catalog_full`, parked, and attempted again when a row is
   free. On a public graph the share-time projection refuses an inventory of
-  more than 1,024 rows as a whole, so the catalog keeps its last head.
+  more than 1,024 shares with public content as a whole, so the catalog keeps
+  its last head. That refusal also takes expired shares out of the inventory,
+  at most once an hour, and the catalog goes on once the others fit. The
+  exception is an inventory that has moved to pages, which only a registered
+  private graph has. The log line `catalog_full` names the graph, the author,
+  the author's number of rows and what frees one, at most once an hour.
   `rfc64Catalog.authorCatalogCapacity` in the node status counts the scopes at
   the limit (`scopesAtCap`) and the parked placements (`parkedPlacements`).
   Private placement failure diagnostics retain the `catalog_full` count and

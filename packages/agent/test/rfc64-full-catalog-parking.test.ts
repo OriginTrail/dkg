@@ -21,6 +21,7 @@ import {
 import { Rfc64SwmCatalogProjectionOwnerV1 } from '../src/dkg-agent-rfc64-swm-catalog-projection-supervisor.js';
 import { AuthorCatalogFullErrorV1 } from '../src/internal/author-catalog-capacity.js';
 import {
+  FULL_CATALOG_HELP_V1,
   FULL_CATALOG_NAMED_SCOPES_SWEEP_V1,
   FULL_CATALOG_RECHECK_INTERVAL_MS_V1,
   FullCatalogParkingV1,
@@ -399,6 +400,7 @@ describe('finalized-private placements of a full author catalog', () => {
       rows: CAP,
       rowCap: CAP,
       parkedPlacements: 2,
+      help: FULL_CATALOG_HELP_V1,
     }]);
     // The refusal is not also written as an ordinary repair failure.
     expect(s.lines('catalog_private_repair_failed')).toEqual([]);
@@ -667,7 +669,7 @@ describe('share-time projection of a full author catalog', () => {
     expect(s.capacity()).toEqual({ parkedPlacements: 0, scopesAtCap: 1 });
     expect(s.lines('catalog_full')).toEqual([{
       event: 'catalog_full', contextGraphId: FULL_GRAPH, authorAddress: AUTHOR,
-      refused: 'projection', rows, rowCap: CAP, parkedPlacements: 0,
+      refused: 'projection', rows, rowCap: CAP, parkedPlacements: 0, help: FULL_CATALOG_HELP_V1,
     }]);
     expect(s.lines('catalog_repair_failed')).toEqual([]);
 
@@ -693,17 +695,17 @@ describe('share-time projection of a full author catalog', () => {
     model.fill(NEW_A);
     const s = supervisor(model);
     // The order a node sees: the share is refused first, by the projection target's own bound,
-    // which is raised before the catalog is read and so reports no row count.
+    // which is raised before the catalog is read and counts the rows of the author's inventory.
     s.reconcile.mockImplementation(async () => {
       throw new Rfc64SwmInventoryCatalogReconcilerErrorV1(
-        'swm-catalog-reconcile-capacity', 'bounded catalog target exceeds its rows',
+        'swm-catalog-reconcile-capacity', 'bounded catalog target exceeds its rows', {}, 1_500,
       );
     });
     s.shareTimeRequest();
     await s.owner.whenIdle();
     expect(s.lines('catalog_full')).toEqual([{
       event: 'catalog_full', contextGraphId: FULL_GRAPH, authorAddress: AUTHOR,
-      refused: 'projection', rows: null, rowCap: CAP, parkedPlacements: 0,
+      refused: 'projection', rows: 1_500, rowCap: CAP, parkedPlacements: 0, help: FULL_CATALOG_HELP_V1,
     }]);
 
     // Minutes later the publications are confirmed and their placements parked. That is a line
@@ -714,7 +716,7 @@ describe('share-time projection of a full author catalog', () => {
     expect(s.lines('catalog_full')).toHaveLength(2);
     expect(s.lines('catalog_full')[1]).toEqual({
       event: 'catalog_full', contextGraphId: FULL_GRAPH, authorAddress: AUTHOR,
-      refused: 'placement', rows: CAP, rowCap: CAP, parkedPlacements: 3,
+      refused: 'placement', rows: CAP, rowCap: CAP, parkedPlacements: 3, help: FULL_CATALOG_HELP_V1,
     });
     expect(s.capacity()).toEqual({ parkedPlacements: 3, scopesAtCap: 1 });
 

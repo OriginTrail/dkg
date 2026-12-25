@@ -83,6 +83,8 @@ Some shares stay longer than the limit:
 
 Members receive shares through a signed list that the author keeps for each context graph. After the author's node has removed an expired share, it takes the share off this list with the author's next share, and the new share reaches the members. With the new list, members also drop their copy of the expired share. In a registered private graph they keep it until their own limit removes it. A share stays on the list while a publish of it is unfinished; if the author's node no longer has its content, new shares reach the members once that publish has ended.
 
+A list holds at most 1,024 shares of one author in one context graph. Shares with private content only are not listed and do not count. When an author has more, the list stays as it is, and members do not get the shares that came after it was full. The list goes on once enough of the shares are published or expired. The author's node looks for expired shares of a full list with the next share, at most once an hour. In a private graph registered on chain nothing leaves the list, so share further assets into another graph there. The author's node reports a full list in its log as `catalog_full`, with the graph, the number of shares and the limit.
+
 ## Query Knowledge
 
 A useful query connects records into evidence for a task: which products use a component, which findings cite a source, or what a collaborating agent has contributed. Query the selected graph and memory layer, and preserve the source and version details needed to explain the answer.

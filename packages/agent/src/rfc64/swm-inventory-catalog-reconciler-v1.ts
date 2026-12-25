@@ -65,6 +65,8 @@ export class Rfc64SwmInventoryCatalogReconcilerErrorV1 extends Error {
     readonly code: Rfc64SwmInventoryCatalogReconcilerErrorCodeV1,
     message: string,
     options: ErrorOptions = {},
+    /** With `swm-catalog-reconcile-capacity`: how many rows the inventory has for the catalog. */
+    readonly rowCount?: number,
   ) {
     super(`[${code}] ${message}`, options);
     this.name = 'Rfc64SwmInventoryCatalogReconcilerErrorV1';
@@ -112,9 +114,7 @@ export async function prepareRfc64SwmInventoryCatalogTargetV1(
     bucketCount: '1',
   }) as AuthorCatalogScopeV1;
   const assets = await mapWithConcurrencyAbortAndDrain(
-    // A catalog carries public content and has no form for a share without any. Such a row is left
-    // out, so that the author's other shares are still listed.
-    rows.filter((row) => row.publicTripleCount !== '0'),
+    listableRows(rows),
     resolveConcurrencyV1(input.resolveConcurrency),
     async (row, _index, signal): Promise<Rfc64PublicCatalogSuccessorAssetInputV1> => {
       let resolved: Rfc64PublicCatalogSuccessorAssetInputV1;
@@ -154,10 +154,18 @@ export function catalogSnapshotRowsV1(source: PrepareRfc64SwmInventoryCatalogTar
   return { head: { objectDigest }, rows: verifyPagedCatalogRows(payload.namespace, payload.root, source.pages) };
 }
 
+/**
+ * A catalog carries public content and has no form for a share without any. Such a row is left out,
+ * so that the author's other shares are still listed, and it takes no row of the catalog either.
+ */
+function listableRows(rows: readonly Readonly<SwmAuthorInventoryRowV1>[]): readonly Readonly<SwmAuthorInventoryRowV1>[] {
+  return rows.filter((row) => row.publicTripleCount !== '0');
+}
+
 function checkCatalogCapacity(count: number): void {
   if (count > RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1) {
-    fail('swm-catalog-reconcile-capacity',
-      `bounded R1.1 catalog target exceeds ${RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1} rows`);
+    throw new Rfc64SwmInventoryCatalogReconcilerErrorV1('swm-catalog-reconcile-capacity',
+      `bounded R1.1 catalog target exceeds ${RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1} rows`, {}, count);
   }
 }
 
@@ -165,6 +173,7 @@ async function authenticateCatalogSnapshot(source: PrepareRfc64SwmInventoryCatal
   if (source && typeof source === 'object' && 'pages' in source) {
     const head = parsePagedInventoryHead(source.head);
     const { pages } = source;
+    // The pages of a larger inventory are not read, so here every row counts.
     checkCatalogCapacity(head.payload.root?.count ?? 0);
     return {
       rows: verifyPagedCatalogRows(head.payload.namespace, head.payload.root, pages),
@@ -173,7 +182,7 @@ async function authenticateCatalogSnapshot(source: PrepareRfc64SwmInventoryCatal
     };
   }
   const { head, rows } = snapshotInventory(source);
-  checkCatalogCapacity(rows.length);
+  checkCatalogCapacity(listableRows(rows).length);
   try {
     await verifyControlEnvelopeIssuerSignatureV1(head);
   } catch (cause) {

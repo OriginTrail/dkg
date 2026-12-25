@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * GH#3134 — expired shares of an author whose list has no room for all of the author's shares. The
+ * projection refuses such an inventory before it reads any row's shared copy, so it never comes to
+ * the failure that sweeps expired rows out (`finalized-row-heal.ts`), and the list would stay full
+ * of shares that no node holds any more. So a refusal for a full list sweeps as well: at most once
+ * an hour for each graph and author, in parts of at most `PART_ROWS` rows. Once a part has removed
+ * something the sweep hands back, so that the lists of other graphs and authors get their turn, and
+ * the next attempt goes on where it stopped, also when the inventory fits the list by then.
+ */
+import type { SwmAuthorInventoryRowV1 } from '@origintrail-official/dkg-core';
+
+type Row = Readonly<SwmAuthorInventoryRowV1>;
+
+export const FULL_INVENTORY_SWEEP_INTERVAL_MS_V1 = 60 * 60_000;
+const PART_ROWS = 100;
+
+interface FullInventorySweepV1 {
+  readonly startedAtMs: number;
+  /** The assets whose rows this sweep has looked at. */
+  readonly examined: Set<string>;
+  finished: boolean;
+}
+
+const SWEEPS_V1 = new WeakMap<object, Map<string, FullInventorySweepV1>>();
+
+/** The row of exactly this share: the same content shared again has the same version and seal. */
+export function inventoryRowIdentityV1(
+  { kaUal, assertionVersion, sealDigest, shareOperationId }: Row,
+): Pick<SwmAuthorInventoryRowV1, 'kaUal' | 'assertionVersion' | 'sealDigest' | 'shareOperationId'> {
+  return { kaUal, assertionVersion, sealDigest, shareOperationId };
+}
+
+/** Whether a sweep of this scope has stopped after a part. */
+export function fullInventorySweepIsUnderWayV1(owner: object, scope: string): boolean {
+  return SWEEPS_V1.get(owner)?.get(scope)?.finished === false;
+}
+
+/** Look at the next expired rows of one full inventory. Answers how many rows went. */
+export async function sweepFullInventoryV1(
+  owner: object,
+  /** One graph and author. */
+  scope: string,
+  /** The rows whose time is up by their own date, which costs no read. */
+  due: readonly Row[],
+  /** Removes those of a part that may go, all in one signed successor of the inventory. */
+  removePart: (part: readonly Row[]) => Promise<number>,
+  now: () => number = Date.now,
+): Promise<number> {
+  let sweeps = SWEEPS_V1.get(owner);
+  if (sweeps === undefined) SWEEPS_V1.set(owner, sweeps = new Map());
+  let sweep = sweeps.get(scope);
+  if (sweep === undefined || now() - sweep.startedAtMs >= FULL_INVENTORY_SWEEP_INTERVAL_MS_V1) {
+    sweep = { startedAtMs: now(), examined: new Set(), finished: false };
+    sweeps.set(scope, sweep);
+  }
+  if (sweep.finished) return 0;
+  const { examined } = sweep;
+  const left = due.filter(({ kaUal }) => !examined.has(kaUal));
+  let removed = 0;
+  let offset = 0;
+  for (; removed === 0 && offset < left.length; offset += PART_ROWS) {
+    const part = left.slice(offset, offset + PART_ROWS);
+    // A part that fails, because the store is busy, is looked at again by the next attempt.
+    removed = await removePart(part);
+    for (const { kaUal } of part) examined.add(kaUal);
+  }
+  if (offset >= left.length) {
+    sweep.finished = true;
+    examined.clear();
+  }
+  return removed;
+}

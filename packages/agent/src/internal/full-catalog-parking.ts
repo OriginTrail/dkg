@@ -18,6 +18,7 @@ import {
 import { CATALOG_FULL_RETRY_INTERVAL_MS_V1 } from '../rfc64/catalog-repair-retry-v1.js';
 import type { Rfc64FinalizedPrivatePlacementRepairV1 } from
   '../rfc64/finalized-private-placement-repair-store-v1.js';
+import { Rfc64SwmInventoryCatalogReconcilerErrorV1 } from '../rfc64/swm-inventory-catalog-reconciler-v1.js';
 import { findAuthorCatalogFullErrorV1 } from './author-catalog-capacity.js';
 
 /**
@@ -60,6 +61,9 @@ import { findAuthorCatalogFullErrorV1 } from './author-catalog-capacity.js';
  * interval the retry class gives the share-time projection of a full catalog.
  */
 export const FULL_CATALOG_RECHECK_INTERVAL_MS_V1 = CATALOG_FULL_RETRY_INTERVAL_MS_V1;
+/** For the operator, in the log line of a full catalog. */
+export const FULL_CATALOG_HELP_V1 = 'New shares wait for a free row. A row is free once a listed share is published or its '
+  + 'time in shared memory is up. A private graph registered on chain keeps its rows: share further assets into another graph.';
 /** Scopes whose list of held assets is kept; a list is at most a catalog's rows of UALs. */
 export const MAX_FULL_CATALOG_DETAILED_SCOPES_V1 = 64;
 /** Named scopes above which times that no longer suppress a log line are dropped. */
@@ -269,8 +273,10 @@ export class FullCatalogParkingV1 {
       const scope = this.#scopes.get(scopeKey);
       if (scope !== undefined && namedScopeV1(scope) === namedScopeV1(repair)) parkedPlacements += 1;
     }
-    // The projection target's own bound reports no row count.
-    this.#name(repair, 'projection', findAuthorCatalogFullErrorV1(error)?.rowCount ?? null, parkedPlacements);
+    // The rows the catalog holds, or those of an inventory that is larger than a catalog.
+    const rows = findAuthorCatalogFullErrorV1(error)?.rowCount
+      ?? (error instanceof Rfc64SwmInventoryCatalogReconcilerErrorV1 ? error.rowCount : undefined) ?? null;
+    this.#name(repair, 'projection', rows, parkedPlacements);
     return true;
   }
 
@@ -394,6 +400,7 @@ export class FullCatalogParkingV1 {
         rows,
         rowCap: MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
         parkedPlacements,
+        help: FULL_CATALOG_HELP_V1,
       }));
     } catch { /* Diagnostics must not alter repair state or waiter settlement. */ }
   }

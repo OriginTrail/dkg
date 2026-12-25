@@ -21,6 +21,7 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, storeLaneInflightLimit, type TripleStore } from '@origintrail-official/dkg-storage';
 
+import { createMainThreadTimeSlice, yieldMainThread } from '../main-thread-time-slice.js';
 import { mapWithConcurrencyDrained } from '../map-with-concurrency.js';
 import type { ExpiredInventoryRowsV1 } from './expired-inventory-row.js';
 
@@ -84,6 +85,11 @@ export async function healFinalizedSwmInventoryRowsV1(
     signal?: AbortSignal;
     /** One exact removal: the row, if it is still the inventory's, goes in its own successor. */
     removeRow: (row: Readonly<SwmAuthorInventoryRowV1>) => Promise<FinalizedRowRemovalOutcomeV1>;
+    /**
+     * Given when the snapshot holds only some of its head's rows: the ones that may go are removed
+     * together, in one successor, and the head does not count as swept. Answers how many went.
+     */
+    removePart?: (rows: readonly Readonly<SwmAuthorInventoryRowV1>[]) => Promise<number>;
     now?: () => number;
   }>,
 ): Promise<number> {
@@ -96,11 +102,13 @@ export async function healFinalizedSwmInventoryRowsV1(
   const now = input.now ?? Date.now;
   const head = input.snapshot.head.objectDigest;
   const swept = state.sweptHeads.get(key);
-  if (swept?.head === head && now() - swept.atMs < FINALIZED_ROW_RESWEEP_INTERVAL_MS_V1) return 0;
+  if (input.removePart === undefined && swept?.head === head && now() - swept.atMs < FINALIZED_ROW_RESWEEP_INTERVAL_MS_V1) return 0;
   state.passes += 1;
   const graphManager = new GraphManager(input.store);
   let removed = 0;
   let failed = false;
+  const giveOthersATurn = createMainThreadTimeSlice();
+  const together: Readonly<SwmAuthorInventoryRowV1>[] = [];
   try {
     const eligible = async (row: Readonly<SwmAuthorInventoryRowV1>) => {
       input.signal?.throwIfAborted();
@@ -120,8 +128,13 @@ export async function healFinalizedSwmInventoryRowsV1(
     for (let offset = 0; offset < input.snapshot.rows.length; offset += ELIGIBILITY_BATCH_SIZE) {
       const batch = input.snapshot.rows.slice(offset, offset + ELIGIBILITY_BATCH_SIZE);
       const candidates = await mapWithConcurrencyDrained(batch, concurrency, eligible);
+      await giveOthersATurn();
       for (const [index, row] of batch.entries()) {
         input.signal?.throwIfAborted();
+        if (input.removePart !== undefined) {
+          if (candidates[index]) together.push(row);
+          continue;
+        }
         // Another removal may wait on a signer or commit. Recheck this candidate's current
         // metadata before its exact-row mutation; a shared copy may have returned meanwhile.
         if (!candidates[index] || !await eligible(row)) continue;
@@ -138,11 +151,17 @@ export async function healFinalizedSwmInventoryRowsV1(
         }
       }
     }
+    if (together.length > 0) {
+      // Signing the rest of a large inventory anew is one long step.
+      await yieldMainThread();
+      removed = await input.removePart!(together);
+      await yieldMainThread();
+    }
   } finally {
     state.rows += removed;
   }
   // A head with an eligible row that could not be removed stays eligible for the next sweep.
-  if (!failed) state.sweptHeads.set(key, Object.freeze({ head, atMs: now() }));
+  if (!failed && input.removePart === undefined) state.sweptHeads.set(key, Object.freeze({ head, atMs: now() }));
   return removed;
 }
 

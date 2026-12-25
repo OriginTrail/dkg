@@ -7,6 +7,7 @@ import { CatalogRepairConditionErrorV1, CatalogRepairLaneInactiveErrorV1 } from 
 /** Selected-CG durable SWM-inventory to signed-catalog projection owner. */
 
 import {
+  MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
   assertCanonicalDeterministicUalV1,
   assertCanonicalEvmAddress,
   assertContextGraphIdV1,
@@ -84,6 +85,7 @@ import {
 import { readOwedPlacementSealV1 } from './internal/owed-placement-seals.js';
 import { expiredInventoryRowsV1 } from './internal/expired-inventory-row.js';
 import { healFinalizedSwmInventoryRowsV1 } from './internal/finalized-row-heal.js';
+import { fullInventorySweepIsUnderWayV1, inventoryRowIdentityV1, sweepFullInventoryV1 } from './internal/full-inventory-sweep.js';
 import { catalogRepairDiagnosticV1 } from './rfc64/catalog-repair-diagnostics-v1.js';
 import type { Rfc64FinalizedPrivatePlacementRepairV1 } from
   './rfc64/finalized-private-placement-repair-store-v1.js';
@@ -538,6 +540,8 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
    * shared-memory copy out of the author's inventory, once per inventory head: those of finalized
    * assets, which a finalized private lane keeps, and those of expired shares
    * (`healFinalizedSwmInventoryRowsV1`). True when rows went and the projection runs again.
+   * One refused because the list is full sweeps expired shares alone, at most once an hour
+   * (`sweepFullInventoryV1`), and runs again at once when the others fit.
    */
   private async healRfc64SwmInventoryAfterProjectionFailureV1(
     this: DKGAgent,
@@ -546,31 +550,35 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
     failure: unknown,
     params: ReconcileRfc64PublicCatalogFromSwmInventoryParamsV1,
   ): Promise<boolean> {
-    if (catalogRepairDiagnosticV1(failure).kind !== 'integrity') return false;
+    const { kind } = catalogRepairDiagnosticV1(failure);
+    // A larger inventory in pages has more rows than one attempt may read.
+    const full = kind === 'catalog_full' && !('pages' in snapshot);
+    if (kind !== 'integrity' && !full) return false;
     const ctx = createOperationContext('system');
     const scope = Object.freeze({ ...lane.scopeBase, authorAddress: params.authorAddress }) as SwmAuthorInventoryScopeV1;
     const scopeDigest = computeSwmAuthorInventoryScopeDigestV1(scope);
+    const sweepScope = `${scopeDigest}\n${params.authorAddress}`;
     try {
       const inventory = catalogSnapshotRowsV1(snapshot);
-      const healed = await healFinalizedSwmInventoryRowsV1(this, {
+      const expired = expiredInventoryRowsV1(
+        { store: this.store, publisher: this.publisher, writeLocks: this.writeLocks, sharedMemoryTtlMs: this.config.sharedMemoryTtlMs },
+        params.contextGraphId, params.authorAddress,
+      );
+      const sweep = (rows: typeof inventory.rows, removePart?: (part: typeof inventory.rows) => Promise<number>) => healFinalizedSwmInventoryRowsV1(this, {
         store: this.store,
         contextGraphId: params.contextGraphId,
         authorAddress: params.authorAddress,
-        snapshot: inventory,
+        snapshot: { head: inventory.head, rows },
         keepsFinalizedRows: lane.acceptsFinalizedVmRepair,
-        expired: expiredInventoryRowsV1(
-          { store: this.store, publisher: this.publisher, writeLocks: this.writeLocks, sharedMemoryTtlMs: this.config.sharedMemoryTtlMs },
-          params.contextGraphId, params.authorAddress,
-        ),
+        expired,
+        removePart,
         ...(params.signal === undefined ? {} : { signal: params.signal }),
         removeRow: async (row) => {
           const result = await this.removeRfc64SwmAuthorInventoryRowV1({
             contextGraphId: params.contextGraphId,
             scope,
             // With its operation: the same content shared again has the same version and seal.
-            expectedRow: {
-              assertionVersion: row.assertionVersion, kaUal: row.kaUal, sealDigest: row.sealDigest, shareOperationId: row.shareOperationId,
-            },
+            expectedRow: inventoryRowIdentityV1(row),
             ...(params.signal === undefined ? {} : { signal: params.signal }),
           });
           switch (result.status) {
@@ -581,10 +589,19 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
           }
         },
       });
+      const inParts = full || (fullInventorySweepIsUnderWayV1(this, sweepScope) && !('pages' in snapshot));
+      let healed = !inParts ? 0 : await sweepFullInventoryV1(this, sweepScope, inventory.rows.filter((row) => expired?.isDue(row) === true),
+        (part) => sweep(part, async (rows) => (await this.removeRfc64SwmAuthorInventoryConfirmedRowV1({
+          scope, expectedRow: inventoryRowIdentityV1(rows[0]!), moreRows: rows.slice(1).map(inventoryRowIdentityV1), signal: params.signal,
+        })).removedRows ?? 0),
+      );
+      if (healed === 0 && !full) healed = await sweep(inventory.rows);
       if (healed > 0) {
         this.log.info(ctx, `RFC-64 SWM inventory of ${params.authorAddress} in ${params.contextGraphId}: `
           + `removed ${healed} row(s) of finalized assets or expired shares whose shared-memory copy is gone`);
       }
+      // Still too many: the supervisor comes back at once, as the inventory changed, after the other lists.
+      if (full) return healed > 0 && inventory.rows.length - healed <= MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1;
       // A row that other work removed or replaced since the failed read may have been its cause.
       return healed > 0 || this.rfc64PersistenceV1?.swmAuthorInventory
         .readSwmAuthorInventoryHeadDigestV1(scopeDigest, params.authorAddress) !== inventory.head.objectDigest;
