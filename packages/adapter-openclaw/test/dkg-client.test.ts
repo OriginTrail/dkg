@@ -375,7 +375,9 @@ describe('DkgDaemonClient', () => {
 
   it('createAssertion should POST to /api/knowledge-assets', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response(JSON.stringify({ assertionUri: 'urn:test:assertion:1' }), { status: 200 }),
+      new Response(JSON.stringify({
+        name: 'chat-turns', assertionUri: 'urn:test:assertion:1', alreadyExists: false, status: 'draft-open',
+      }), { status: 201 }),
     );
 
     const result = await client.createAssertion('agent-context', 'chat-turns');
@@ -390,7 +392,18 @@ describe('DkgDaemonClient', () => {
     expect(result).toEqual({ assertionUri: 'urn:test:assertion:1', alreadyExists: false });
   });
 
-  it('createAssertion should swallow 400 "already exists" into alreadyExists:true', async () => {
+  it('createAssertion reports a name that is taken with the URI of the asset that holds it', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({
+        name: 'chat-turns', assertionUri: 'urn:test:assertion:1', alreadyExists: true, status: 'draft-open',
+      }), { status: 201 }),
+    );
+
+    expect(await client.createAssertion('agent-context', 'chat-turns'))
+      .toEqual({ assertionUri: 'urn:test:assertion:1', alreadyExists: true });
+  });
+
+  it('createAssertion takes the "already exists" refusal of an older daemon as alreadyExists:true', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(JSON.stringify({ error: 'Assertion "chat-turns" already exists in context graph "agent-context"' }), { status: 400 }),
     );
