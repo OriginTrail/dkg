@@ -3687,7 +3687,7 @@ export class DKGAgent extends DKGAgentBase {
       return { author, allocateKaNumber };
     };
     const namedShare = (contextGraphId: string, name: string, author: string, subGraphName?: string): NamedShare => ({
-      publisher: agent.publisher, config: agent.config, contextGraphId, name, agentAddress: author, subGraphName,
+      publisher: agent.publisher, store: agent.store, config: agent.config, contextGraphId, name, agentAddress: author, subGraphName,
     });
     function finalize(contextGraphId: string, name: string, opts: PublicFinalizeOptions & WithFinalizeGuard):
       Promise<PublicFinalizeResult & WithFinalizeOutcome>;

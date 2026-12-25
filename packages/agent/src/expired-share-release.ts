@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { DKGPublisher } from '@origintrail-official/dkg-publisher';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
 import { DEFAULT_SWM_TTL_MS } from './dkg-agent-constants.js';
+import { hasUnconfirmedPublish } from './late-publish-record.js';
 
 export interface NamedShare {
   readonly publisher: Pick<DKGPublisher, 'releaseExpiredShare'>;
+  readonly store: TripleStore;
   /** Has the node's time limit for shared memory; 0 means that nothing expires. */
   readonly config: { readonly sharedMemoryTtlMs?: number };
   readonly contextGraphId: string;
@@ -23,6 +26,7 @@ export async function releaseExpiredShare(share: NamedShare): Promise<boolean> {
   if (!(ttl > 0)) return false;
   return share.publisher.releaseExpiredShare(
     share.contextGraphId, share.name, share.agentAddress, new Date(Date.now() - ttl), share.subGraphName,
+    { hasOpenTransaction: ual => hasUnconfirmedPublish(share.store, ual) },
   );
 }
 

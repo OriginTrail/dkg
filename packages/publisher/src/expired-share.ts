@@ -31,6 +31,8 @@ export interface ExpiredShareInput {
   readonly sharedBefore: Date;
   readonly graphHasQuads: (graph: string) => Promise<boolean>;
   readonly hasPrivateDraft: () => Promise<boolean>;
+  /** Whether a publish of the asset, sent without a job, has a transaction that is still open. */
+  readonly hasOpenTransaction?: (ual: string) => Promise<boolean>;
 }
 
 export interface ExpiredShare {
@@ -81,6 +83,7 @@ export async function readExpiredShare(input: ExpiredShareInput): Promise<Expire
     input.graphHasQuads(sharedMemoryGraph),
     input.graphHasQuads(graphOf(MemoryLayer.WorkingMemory)),
     input.hasPrivateDraft(),
+    input.hasOpenTransaction?.(ual),
     publishUnfinished(store, input),
   ]);
   if (published === 'unclear' || !completed || inUse.some(Boolean)) return undefined;

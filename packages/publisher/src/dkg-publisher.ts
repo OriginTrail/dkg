@@ -8694,10 +8694,11 @@ export class DKGPublisher implements Publisher {
     agentAddress: string,
     sharedBefore: Date,
     subGraphName?: string,
+    conditions: Pick<ExpiredShareInput, 'hasOpenTransaction'> = {},
   ): Promise<boolean> {
     DKGPublisher.validateOptionalSubGraph(subGraphName);
     const share: ExpiredShareInput = {
-      store: this.store, contextGraphId, name, agentAddress, subGraphName, sharedBefore,
+      store: this.store, contextGraphId, name, agentAddress, subGraphName, sharedBefore, ...conditions,
       graphHasQuads: graph => this.assertionScopedHasQuads(graph),
       hasPrivateDraft: async () =>
         (await this.privateStore.getKnowledgeAssetPrivateDraftTriples(contextGraphId, agentAddress, name, subGraphName)).length > 0,

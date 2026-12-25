@@ -1535,7 +1535,7 @@ export class PublishMethods extends DKGAgentBase {
     // the UAL, and materializes the exact WM graph; promote moves that graph to
     // SWM and persists the immutable operation snapshot consumed by the queue.
     await withExpiredShareReleased(
-      { publisher: this.publisher, config: this.config, contextGraphId, name: assertionName, agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName },
+      { publisher: this.publisher, store: this.store, config: this.config, contextGraphId, name: assertionName, agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName },
       () => this.publisher.assertionCreate(contextGraphId, assertionName, lifecycleAgentAddress, opts?.subGraphName),
     );
     if (publicQuads.length > 0) {
