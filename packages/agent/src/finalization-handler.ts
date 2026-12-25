@@ -82,7 +82,7 @@ import {
   resolveConfirmedGraphScopedVm,
   resolveLocallyConfirmedGraphScopedVm,
 } from './confirmed-graph-scoped-vm-resolver.js';
-import { createUnmatchedOldShares, findPublishedContentInOldShare, hasGraphScopedMetadata } from './published-content-in-old-share.js';
+import { createUnmatchedOldShares, findPublishedContentInOldShare, giveUpOldShare, hasGraphScopedMetadata } from './published-content-in-old-share.js';
 import {
   exceedsExactGraphReadLimit,
   verifyExactGraphContent,
@@ -1690,7 +1690,7 @@ export class FinalizationHandler {
     recordUnchanged?: () => Promise<boolean>;
     /** VM repair keeps the receipt recovery diagnostic in its defer log. */
     unavailableReason?: string;
-    /** The content came from an old share, which this write leaves as it is. */
+    /** The content came from an old share, which goes only once the copy is read back. */
     keepShare?: boolean;
     /** The answer when the chain gives no authority, except for a private graph, which is final. */
     retryAs?: Retry;
@@ -2501,11 +2501,10 @@ export class FinalizationHandler {
   }
 
   /**
-   * Normal chain reconciliation: the exact operation, then the historical
-   * confirmed marker of a KA materialized before per-KA graphs. A KA with no
-   * local graph-scoped state answers `no-swm` and the caller fetches it from
-   * peers, unless its own old share gives the chain root: then the confirmed
-   * copy is stored from it. Historical workspace operations are never searched.
+   * Normal chain reconciliation: the exact operation, then the historical confirmed marker of a KA
+   * materialized before per-KA graphs. A KA with no local graph-scoped state answers `no-swm` and the
+   * caller fetches it from peers, unless its own old share gives the chain root: then the confirmed
+   * copy is stored from it, and the share goes. Historical operations are never searched.
    */
   async handleChainReconciledKC(
     rawInput: ChainReconciledKCInput,
@@ -2530,6 +2529,7 @@ export class FinalizationHandler {
     }
     if (share.status === 'found') {
       const stored = await this.applyPublicFinalizedMaterialization({ ...exact.input, ...share.materialization, keepShare: true, retryAs: 'unverified', ctx });
+      if (stored === 'promoted') return giveUpOldShare(this.store, exact.input, share.graph, () => this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead(exact.input, ctx), (why) => this.log.info(ctx, why));
       if (stored !== 'verified-vm-metadata-pending') return stored;
     }
     if (inOlderLayout) {
