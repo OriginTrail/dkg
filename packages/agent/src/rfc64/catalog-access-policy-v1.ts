@@ -249,7 +249,6 @@ export function withRfc64CatalogAccessAuthorizationScopeV1<Value>(
 
 const EVM_ADDRESS = /^0x[0-9a-f]{40}$/u;
 const ZERO_ADDRESS = `0x${'0'.repeat(40)}`;
-const ZERO_DIGEST = `0x${'0'.repeat(64)}` as Digest32V1;
 const MAX_PEER_ID_BYTES = 256;
 const UTF8 = new TextEncoder();
 
@@ -541,8 +540,8 @@ function assertAuthoritativeMonotonicPolicyTransition(
     // event-derived era/version. The exact event block remains provenance in
     // the policy object (and therefore changes policyDigest), but a periodic
     // authoritative refresh must be able to replace the orphaned coordinates.
-    // Only provenance may differ: policy semantics and the roster generation
-    // must remain byte-identical after their digest backlink is neutralized.
+    // Only provenance may differ: policy semantics must remain byte-identical,
+    // and the roster may not go back to an older version.
     return;
   }
   const currentEra = BigInt(current.policy.era);
@@ -554,15 +553,15 @@ function assertAuthoritativeMonotonicPolicyTransition(
       successorEra > currentEra
       || (successorEra === currentEra && successorVersion > currentVersion)
     );
-  const rosterAdvanced = successor.policyDigest === current.policyDigest
+  // A removal, or this node's own agent, can reach a node before the curator's next
+  // version does: the list may change at the version held, but never go back to an older one.
+  const rosterCurrent = successor.policyDigest === current.policyDigest
     && current.roster !== null
     && successor.roster !== null
     && successorEra === currentEra
-    && BigInt(successor.roster.version) > BigInt(current.roster.version);
-  if (!policyAdvanced && !rosterAdvanced) {
-    throw new Error(
-      'RFC-64 authoritative policy/roster transition does not advance its high-water',
-    );
+    && BigInt(successor.roster.version) >= BigInt(current.roster.version);
+  if (!policyAdvanced && !rosterCurrent) {
+    throw new Error('RFC-64 authoritative policy/roster transition does not advance its high-water');
   }
 }
 
@@ -594,25 +593,15 @@ function isFinalizedChainReorgReplacement(
     // roster appearing or disappearing is a generation change, not a re-mine.
     return current.roster === null && successor.roster === null;
   }
-  if (
-    canonicalizeMemberRosterPayloadV1({
-      ...current.roster,
-      policyDigest: ZERO_DIGEST,
-    }) === canonicalizeMemberRosterPayloadV1({
-      ...successor.roster,
-      policyDigest: ZERO_DIGEST,
-    })
-  ) return true;
   // The event block can be re-mined in the same refresh window in which the
-  // roster legitimately advances. That combination reaches none of the three
-  // acceptance paths otherwise: the byte-identical roster check above rejects
-  // it, `policyAdvanced` needs an era/version bump the re-mine does not
-  // produce, and `rosterAdvanced` requires an unchanged policyDigest that the
-  // new block coordinates have already changed. The node would stay wedged on
-  // the orphaned digest until restart — the exact failure this gate exists to
-  // recover from. Only a strict advance within the same era is admitted, so a
-  // roster rollback still fails closed.
-  return BigInt(successor.roster.version) > BigInt(current.roster.version);
+  // roster legitimately changes. That combination reaches none of the other
+  // acceptance paths: `policyAdvanced` needs an era/version bump the re-mine
+  // does not produce, and `rosterCurrent` requires an unchanged policyDigest
+  // that the new block coordinates have already changed. The node would stay
+  // wedged on the orphaned digest until restart — the exact failure this gate
+  // exists to recover from. As there, the list may change at the version held
+  // within the same era, but a roster rollback still fails closed.
+  return BigInt(successor.roster.version) >= BigInt(current.roster.version);
 }
 
 /**

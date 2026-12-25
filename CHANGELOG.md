@@ -169,6 +169,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - The Programs page shows Programs as off until they are switched on. Before,
   a node where nobody had switched them on listed every tool and refused only
   at the approval. (#4385)
+- A member's node takes the version of a private graph's member list together
+  with the list, from the curator. A change of the list no longer turns the
+  graph's catalog off on nodes that hear of it from another member first. Of
+  each member the newest 16 signed delegations are read, and one that comes
+  from another node is stored only with its member's signature. (#4513)
 - The provenance trail of an entity shows when it was created and promoted,
   and by which agent, from the node's own records. Before, these steps had no
   time and could name the wrong agent. (#4389)
