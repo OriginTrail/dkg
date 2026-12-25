@@ -13,7 +13,7 @@ import {
   type SparqlRewriteResult,
 } from './sparql-rewrite-result.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { applyGraphDataset, applyEmptyGraphDataset, hasAlternatives, hasRepeatedCompoundPath, hasRepeatedPath, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
+import { applyGraphDataset, applyEmptyGraphDataset, hasAlternatives, hasNestedSelect, hasRepeatedCompoundPath, hasRepeatedPathStep, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
 import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
 import { graphSubselectLimit } from './sparql-subselect-limit.js';
 import { equalRowsAreOneMatch, numberUnionBranches } from './sparql-dedup-pattern.js';
@@ -297,9 +297,10 @@ export function rewriteGraphSet(
       })));
     }
     // A repeated path in parentheses keeps its graph for certain only with a constant graph. It gets a branch per graph,
-    // up to a limit that keeps the query short: above it, the table. `union-only` writes branches anyway, without a limit.
-    if (engine !== 'oxigraph' && (policy === 'union-only' ? hasRepeatedPath(scope)
-      : hasRepeatedCompoundPath(scope) && new Set(graphUris).size <= MAX_CALLER_GRAPH_BRANCHES)) {
+    // up to a limit that keeps the query short: above it, the table. So does a query with a nested SELECT, whose count,
+    // DISTINCT or LIMIT must cover all graphs. `union-only` writes branches anyway, for both and without a limit.
+    if (engine !== 'oxigraph' && (policy === 'union-only' ? hasRepeatedPathStep(scope)
+      : hasRepeatedCompoundPath(scope) && !hasNestedSelect(scope) && new Set(graphUris).size <= MAX_CALLER_GRAPH_BRANCHES)) {
       strategies.unshift((input, graphs) => wrapWithGraphUnion(input, [...new Set(graphs)], alternatives ? { empty } : undefined));
     }
     if (policy === 'deduplicated-values-union' || policy === 'distinct-values-union') {

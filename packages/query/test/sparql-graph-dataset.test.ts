@@ -11,7 +11,10 @@ import type { QueryOptions, QueryResult } from '../src/query-engine.js';
 import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 import {
   hasNestedSelect,
+  hasAlternatives,
+  hasRepeatedCompoundPath,
   hasRepeatedPath,
+  hasRepeatedPathStep,
   planGraphDataset,
   readsNeedGraphList,
   withDatasetClauses,
@@ -78,6 +81,20 @@ describe('hasRepeatedPath', () => {
     'SELECT * WHERE { ?s <urn:p> ?n FILTER(?n + 1 > 2) }',
   ])('finds no repeat in %s', (query) => {
     expect(hasRepeatedPath(scope(query))).toBe(false);
+  });
+
+  it.each([
+    ...['COUNT(*) + 1', 'COUNT(*) * 2', 'SUM(?o) * 2', 'STRLEN(<urn:x>) * 2', '(?o) * 2', '(1 + 2) * 2'].map(term => `SELECT (${term} AS ?n) WHERE { ?s ?p ?o }`),
+    'SELECT ?s WHERE { ?s ?p ?o } GROUP BY ?s HAVING(COUNT(*) * 2 > 3) ORDER BY DESC(COUNT(*) + 1)',
+    'SELECT ?s WHERE { ?s ?p ?o FILTER((?o) * 2 > 3 && !?o * 2 > 3) }',
+  ])('takes no arithmetic for a path in %s', (query) => {
+    // The route may still be the one for repeated paths; the answer is the same there.
+    for (const holds of [hasAlternatives, hasRepeatedCompoundPath, hasRepeatedPathStep]) expect(holds(scope(query))).toBe(false);
+  });
+
+  it.each(['(<urn:a>/<urn:b>)+', '(<urn:a>|a)*', '(^<urn:a>)?', '!<urn:a>*', '!(<urn:a>|^<urn:b>)+', '((<urn:a>)*/<urn:b>)*'])('finds a repeated group in %s', (path) => {
+    expect(hasRepeatedCompoundPath(scope(`SELECT (COUNT(*) * 2 AS ?n) WHERE { ?s ${path} ?o }`))).toBe(true);
+    expect(hasRepeatedCompoundPath(scope(`SELECT ?s WHERE { <urn:s> ${path} ?o }`))).toBe(true);
   });
 });
 
@@ -280,6 +297,15 @@ describe('rewriteGraphSet with a known and an unknown engine', () => {
       expect(table).toContain('FROM NAMED <urn:wide:128>');
       // Shared memory without a view has always had a branch per graph.
       expect(branches(ready(rewriteGraphSet(source, wide, 'union-only', engine)))).toBe(129);
+    }
+  });
+
+  it.each(['deduplicated-values-union', 'distinct-values-union', 'values-union'] as const)('keeps the table for a repeated group beside a nested SELECT (%s)', (policy) => {
+    const source = scope('SELECT ?n WHERE { { SELECT (COUNT(*) AS ?n) WHERE { ?s (<urn:a>/<urn:b>)+ ?o } } }');
+    for (const engine of ['blazegraph', null] as const) {
+      const text = ready(rewriteGraphSet(source, graphs, policy, engine));
+      expect(text).toContain('GRAPH ?__dkgViewGraph');
+      expect(text).not.toContain('UNION');
     }
   });
 

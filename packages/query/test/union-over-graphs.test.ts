@@ -32,7 +32,16 @@ const items = (graph: string, prefix: string): Quad[] => [
 const chain = ([first, second]: readonly string[], prefix: string): Quad[] => [
   [first, 1, NEXT, 2], [second, 2, HAS, 3], [first, 3, NEXT, 4], [second, 4, HAS, 5], [first, 5, NEXT, 6], [second, 6, NEXT, 7], [second, 7, HAS, 8],
 ].map(([graph, from, predicate, to]) => quad(`urn:${prefix}:chain${from}`, predicate as string, `urn:${prefix}:chain${to}`, graph as string));
+/** Per layer, one item in the first graph and two in the second. Item 3 is published and shared. A path leads from each item to the next. */
+const COUNTS = `${ID}-counts`;
+const [SIZE, AFTER] = ['urn:p:size', 'urn:p:after'];
+const counted = ([first, second]: readonly string[], from: number): Quad[] => [[first, from], [second, from + 1], [second, from + 2]].flatMap(([graph, n]) => [
+  quad(`urn:count:${n}`, SIZE, `"${n}"`, graph as string), quad(`urn:count:${n}`, KIND, 'urn:kind:x', graph as string),
+  quad(`urn:count:${n}`, AFTER, `urn:count:${Number(n) + 1}`, graph as string),
+]);
 const data: Quad[] = [
+  ...counted([uri(COUNTS), `${uri(COUNTS)}/_verifiable_memory/a/1`], 1), ...counted([1, 2].map(n => `${uri(COUNTS)}/_shared_memory/a/${n}`), 3),
+  ...counted([1, 2].map(n => contextGraphLayerUri(COUNTS, MemoryLayer.WorkingMemory, AGENT, n)), 1),
   ...chain(PUBLISHED, 'published'), ...chain(SHARED, 'shared'), ...chain(PRIVATE, 'private'),
   ...PUBLISHED.flatMap((graph, n) => items(graph, `published${n}`)),
   ...SHARED.flatMap((graph, n) => items(graph, `shared${n}`)),
@@ -107,12 +116,13 @@ const PATTERNS: readonly (readonly [name: string, pattern: string])[] = [
 type Row = Record<string, string>;
 const bag = (rows: readonly Row[]) => rows.map(row => JSON.stringify(Object.fromEntries(Object.entries(row).sort()))).sort();
 const value = (term: string | undefined) => /^"([^"]*)"/.exec(term ?? '')?.[1] ?? term;
-/** The store, answering as it does and named as Blazegraph: the engine then sends it Blazegraph's query text. */
-const asBlazegraph = (store: TripleStore) => new Proxy(store, { get(target, key) {
-  if (key === 'sparqlEngine') return 'blazegraph';
+/** The store, answering as it does and named as another: the engine then sends it that one's query text. */
+const named = (store: TripleStore, engine: 'blazegraph' | undefined) => new Proxy(store, { get(target, key) {
+  if (key === 'sparqlEngine') return engine;
   const found = Reflect.get(target, key, target);
   return typeof found === 'function' ? found.bind(target) : found;
 } });
+const asBlazegraph = (store: TripleStore) => named(store, 'blazegraph');
 
 let store: TripleStore;
 beforeAll(async () => {
@@ -270,5 +280,55 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
 
   it('answers nothing for a UNION that asks for a trust level, as before', async () => {
     expect(await select(`SELECT * WHERE { ${A} UNION ${B} }`, { view: 'verifiable-memory', minTrust: TrustLevel.ConsensusVerified })).toEqual([]);
+  });
+});
+
+describe.each(endpoint ? ['Blazegraph', 'no engine named'] : ['Oxigraph', 'Blazegraph query text', 'no engine named'])('arithmetic and repeated groups beside a count (%s)', (kind) => {
+  const ITEMS = `?s <${SIZE}> ?o OPTIONAL { ?s <${KIND}> ?k }`;
+  const BRANCHES = `{ ?s <${SIZE}> ?o } UNION { ?s <${KIND}> ?o }`;
+  const REPEATED = `?s (<${AFTER}>|<${HAS}>)+ ?x`;
+  const inner = (variables: string, select: string) => `SELECT ${variables} WHERE { { ${select} } }`;
+  const numbers = (...list: number[]) => list.map(n => ({ y: String(n) }));
+  const items = (...list: number[]) => list.map(n => ({ s: `urn:count:${n}` }));
+  const kinds = (...list: number[]) => list.map(n => ({ k: 'urn:kind:x', y: String(n) }));
+  // Shared memory without a view answers a nested SELECT once per share. Only Oxigraph reads an alternative beside a repeated path as one set there.
+  const perShare = <T>(each: T, together: T) => (kind === 'Oxigraph' ? together : each);
+
+  // The answer on each route with published or private data and on the shared view; over both parts; on shared memory without a view.
+  const QUESTIONS: readonly (readonly [name: string, sparql: string, layer: Row[], both: Row[], shared: Row[], sharedView?: Row[]])[] = [
+    ['COUNT(*) + 1', `SELECT (COUNT(*) + 1 AS ?y) WHERE { ${ITEMS} }`, numbers(4), numbers(6), numbers(4)],
+    ['COUNT(*) * 2', `SELECT (COUNT(*) * 2 AS ?y) WHERE { ${ITEMS} }`, numbers(6), numbers(10), numbers(6)],
+    ['COUNT(*) * 2 of a UNION', `SELECT (COUNT(*) * 2 AS ?y) WHERE { ${BRANCHES} }`, numbers(12), numbers(20), numbers(12)],
+    ['HAVING(COUNT(*) * 2 > 3)', `SELECT ?s WHERE { ${ITEMS} } GROUP BY ?s HAVING(COUNT(*) * 2 > 3)`, [], [], []],
+    ['HAVING(COUNT(*) + 1 > 3)', `SELECT ?k (COUNT(*) AS ?y) WHERE { ${ITEMS} } GROUP BY ?k HAVING(COUNT(*) + 1 > 3)`, kinds(3), kinds(5), kinds(3)],
+    ['ORDER BY DESC(COUNT(*) + 1)', `SELECT ?k (COUNT(*) AS ?y) WHERE { ${ITEMS} } GROUP BY ?k ORDER BY DESC(COUNT(*) + 1)`, kinds(3), kinds(5), kinds(3)],
+    ['ORDER BY DESC(COUNT(*) * 2)', `SELECT ?k (COUNT(*) AS ?y) WHERE { ${ITEMS} } GROUP BY ?k ORDER BY DESC(COUNT(*) * 2)`, kinds(3), kinds(5), kinds(3)],
+    // A nested count covers every graph of the scope, and a statement that both parts hold for each of them.
+    ['a nested COUNT(*) + 1', inner('?y', `SELECT (COUNT(*) + 1 AS ?y) WHERE { ${ITEMS} }`), numbers(4), numbers(7), numbers(2, 3)],
+    ['a nested COUNT(*) * 2', inner('?y', `SELECT (COUNT(*) * 2 AS ?y) WHERE { ${ITEMS} }`), numbers(6), numbers(12), numbers(2, 4)],
+    ['a nested COUNT(*) + 1 of a UNION', inner('?y', `SELECT (COUNT(*) + 1 AS ?y) WHERE { ${BRANCHES} }`), numbers(7), numbers(13), numbers(7)],
+    ['a nested COUNT(*) * 2 of a UNION', inner('?y', `SELECT (COUNT(*) * 2 AS ?y) WHERE { ${BRANCHES} }`), numbers(12), numbers(24), numbers(12)],
+    ['a nested HAVING(COUNT(*) * 2 > 3)', inner('?k ?y', `SELECT ?k (COUNT(*) AS ?y) WHERE { ${ITEMS} } GROUP BY ?k HAVING(COUNT(*) * 2 > 3)`), kinds(3), kinds(6), kinds(2)],
+    ['a nested ORDER BY DESC(COUNT(*) + 1)', inner('?k ?y', `SELECT ?k (COUNT(*) AS ?y) WHERE { ${ITEMS} } GROUP BY ?k ORDER BY DESC(COUNT(*) + 1)`), kinds(3), kinds(6), kinds(1, 2)],
+    ['a nested count of a repeated group', inner('?y', `SELECT (COUNT(*) AS ?y) WHERE { ${REPEATED} }`), numbers(4), numbers(8), perShare(numbers(1, 3), numbers(4))],
+    ['a nested DISTINCT over a repeated group', inner('?k', `SELECT DISTINCT ?k WHERE { ${REPEATED} . ?s <${KIND}> ?k }`),
+      [{ k: 'urn:kind:x' }], [{ k: 'urn:kind:x' }], perShare([{ k: 'urn:kind:x' }, { k: 'urn:kind:x' }], [{ k: 'urn:kind:x' }])],
+    ['a nested GROUP BY over a repeated group', inner('?k ?y', `SELECT ?k (COUNT(*) AS ?y) WHERE { ${REPEATED} . ?s <${KIND}> ?k } GROUP BY ?k`), kinds(4), kinds(8), perShare(kinds(1, 3), kinds(4))],
+    ['a nested LIMIT over a repeated group', inner('?s', `SELECT ?s WHERE { ${REPEATED} } ORDER BY ?s LIMIT 1`), items(1), perShare(items(1, 3, 4), items(1, 3)), perShare(items(3, 4), items(3)), items(3)],
+  ];
+  const ask = async (sparql: string, options: QueryOptions) => {
+    const asked = kind === 'no engine named' ? named(store, undefined) : kind === 'Blazegraph query text' ? asBlazegraph(store) : store;
+    const { bindings } = await new DKGQueryEngine(asked).query(sparql, { contextGraphId: COUNTS, ...options });
+    return bag(bindings.map(row => Object.fromEntries(Object.entries(row).map(([key, term]) => [key, value(term)!]))));
+  };
+
+  describe.each(ROUTES)('$name', ({ name, options }) => {
+    it.each(QUESTIONS)('answers %s', async (_name, sparql, layer, _both, shared, sharedView = layer) => {
+      const expected = name === 'shared memory without a view' ? shared : name === 'the shared-working-memory view' ? sharedView : layer;
+      expect(await ask(sparql, options)).toEqual(bag(expected));
+    });
+  });
+  it.each(QUESTIONS)('answers %s over published and shared data together', async (_name, sparql, _layer, both) => {
+    expect(await ask(sparql, { includeSharedMemory: true })).toEqual(bag(both));
   });
 });

@@ -74,6 +74,26 @@ export function hasRepeatedPath(scope: PreparedSparqlQuery): boolean {
   return tokens.some((_token, index) => isRepeatedPathOperator(tokens, index));
 }
 
+/** Whether the token repeats a path, and is not arithmetic after a function call or a count: `COUNT(*) * 2`, `(?a) * 2`. */
+function repeatsPath(scope: PreparedSparqlQuery, index: number): boolean {
+  const { tokens } = scope.prepared;
+  if (!isRepeatedPathOperator(tokens, index)) return false;
+  if (!isSymbol(tokens[index - 1], ')')) return true;
+  const opening = scope.structure.parentheses.matchingTokenIndexes[index - 1] ?? -1;
+  // A word before the parentheses is a function. The step `a` never stands right before a path.
+  if (opening < 0 || tokens[opening - 1]?.kind === 'word') return false;
+  const path = tokens.slice(opening + 1, index - 1);
+  const isStep = (part: SparqlLexicalToken) => part.kind === 'iri' || part.kind === 'prefixed-name'
+    || (part.kind === 'word' && part.logicalValue === 'a');
+  return path.some(isStep) && path.every(part => isStep(part)
+    || (part.kind === 'symbol' && ['/', '|', '^', '!', '(', ')', '*', '+', '?'].includes(part.logicalValue)));
+}
+
+/** As `hasRepeatedPath`, without the arithmetic: for a choice that can change an answer, not only its route. */
+export function hasRepeatedPathStep(scope: PreparedSparqlQuery): boolean {
+  return scope.prepared.tokens.some((_token, index) => repeatsPath(scope, index));
+}
+
 /**
  * True when the query holds, at any depth, a UNION or a path that Blazegraph reads as
  * one: with alternatives (`a|b`), or with a step that may be left out (`a?`, `a*`).
@@ -81,7 +101,7 @@ export function hasRepeatedPath(scope: PreparedSparqlQuery): boolean {
 export function hasAlternatives(scope: PreparedSparqlQuery): boolean {
   const { tokens, prologue } = scope.prepared;
   return tokens.some((token, index) => index > prologue.endTokenIndex && (isSparqlKeyword(tokens, index, 'UNION')
-    || (!isSymbol(token, '+') && isRepeatedPathOperator(tokens, index))
+    || (!isSymbol(token, '+') && repeatsPath(scope, index))
     // `||` is the logical operator of an expression.
     || (isSymbol(token, '|') && !isSymbol(tokens[index - 1], '|') && !isSymbol(tokens[index + 1], '|'))));
 }
@@ -94,18 +114,8 @@ function needsConstantCallerGraphs(scope: PreparedSparqlQuery): boolean {
 /** True when a `+`, `*` or `?` repeats a path in parentheses or a negation, not a single step. */
 export function hasRepeatedCompoundPath(scope: PreparedSparqlQuery): boolean {
   const { tokens } = scope.prepared;
-  return tokens.some((token, index) => {
-    if (!isSymbol(token, '+') && !isSymbol(token, '*') && !isSymbol(token, '?')) return false;
-    if (isSymbol(tokens[index - 2], '!')) return true;
-    if (!isSymbol(tokens[index - 1], ')')) return false;
-    const opening = scope.structure.parentheses.matchingTokenIndexes[index - 1] ?? -1;
-    if (opening < 0) return false;
-    const path = tokens.slice(opening + 1, index - 1);
-    // Multiplication after a function call is not a compound property path.
-    return path.length > 0 && path.every(part => part.kind === 'iri' || part.kind === 'prefixed-name'
-      || (part.kind === 'word' && part.logicalValue === 'a')
-      || (part.kind === 'symbol' && ['/', '|', '^', '!', '(', ')', '*', '+', '?'].includes(part.logicalValue)));
-  });
+  return tokens.some((_token, index) => repeatsPath(scope, index)
+    && (isSymbol(tokens[index - 1], ')') || isSymbol(tokens[index - 2], '!')));
 }
 
 /**
