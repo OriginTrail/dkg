@@ -104,6 +104,8 @@ afterEach(async () => {
 });
 
 interface MemberOptions {
+  /** Another graph this node follows as well, of which it holds nothing. */
+  readonly alsoFollows?: string;
   readonly connected: readonly string[];
   /** The peers that hold the sub-graph; every other peer answers with the definition alone. */
   readonly holders?: readonly string[];
@@ -151,7 +153,7 @@ async function memberNode(options: MemberOptions) {
     },
     peerCapabilityRegistry: { supportsCore: (peerId: string) => peerId.startsWith('12D3KooWCore') },
     localContextGraphProvenance: { hasLocalCreate: () => false },
-    subscribedContextGraphs: new Map([[GRAPH, { subscribed: true }]]),
+    subscribedContextGraphs: new Map([GRAPH, options.alsoFollows ?? GRAPH].map((id) => [id, { subscribed: true }])),
     contextGraphMetaProjection: new ContextGraphMetaProjection(store),
     syncCheckpoints: new Map<string, number>(),
     getCgMeta: ContextGraphResolveMethods.prototype.getCgMeta,
@@ -253,7 +255,9 @@ describe('a member\'s first write into a sub-graph of a public graph whose defin
     const refusal = await firstWrite(member).catch((error: unknown) => error);
     expect(refusal).toBeInstanceOf(SubGraphLookupUnavailableError);
     expect((refusal as Error).message).toContain('none of the 3 peer(s) of the context graph asked holds it; this node knows no node of the graph\'s owner');
-    expect((refusal as Error).message).not.toMatch(/create/i);
+    expect((refusal as Error).message).not.toContain('Create it first');
+    // An owner that is gone for good never answers: the writer is told the way out.
+    expect((refusal as Error).message).toMatch(/can't be reached and you know that the sub-graph doesn't exist, create it on this node: .*POST \/api\/sub-graph\/create/);
     expect(member.asked).toHaveLength(SUB_GRAPH_RESOLUTION_MAX_PEERS);
     // Tried again at once: no peer is asked, nor the phonebook.
     await expect(firstWrite(member)).rejects.toBeInstanceOf(SubGraphLookupUnavailableError);
@@ -317,7 +321,8 @@ describe('what a write waits for when no connected peer holds the sub-graph', ()
     }
     return { outcome: await work, tookMs };
   }
-  const resolution = (member: Awaited<ReturnType<typeof memberNode>>, name: string) => timed(member.agent.resolveSubGraphRegistration(GRAPH, name));
+  const resolution = (member: Awaited<ReturnType<typeof memberNode>>, name: string, graph = GRAPH) => (
+    timed(member.agent.resolveSubGraphRegistration(graph, name)));
 
   const waits: ReadonlyArray<[string, Partial<MemberOptions>, () => Partial<MemberOptions>]> = [
     ['the dial to an owner that is offline', { offline: [OWNER_NODE] }, () => ({ registry: [ownerEntry(OWNER_NODE)] })],
@@ -362,6 +367,39 @@ describe('what a write waits for when no connected peer holds the sub-graph', ()
       outcome: { registered: false, retryable: true, detail: 'no peer of the context graph could be asked: the node of the graph\'s owner could not be reached' },
     });
     expect(member.asked).toEqual([]);
+  });
+
+  describe('and nothing names an owner of the graph', () => {
+    const PLAIN = 'city-bike-stations';
+
+    it.each([
+      ['no peer is there to ask', { connected: [] }, 'no peer of the context graph was there to ask'],
+      ['no peer answers', { connected: CORES.slice(0, 1), silent: CORES }, 'no peer of the context graph could be asked: out of time'],
+      ['the peers do not hold it', { connected: CORES }, REFUSED],
+    ])('leaves the sub-graph to the writer when %s', async (_name, options: MemberOptions, detail) => {
+      const member = await memberNode({ alsoFollows: PLAIN, answerMs: ANSWER_MS, ...options });
+
+      // Without `retryable` the write is told to create it.
+      await expect(resolution(member, REPORTS, PLAIN)).resolves.toMatchObject({ outcome: { registered: false, detail } });
+      expect((await resolution(member, REPORTS, PLAIN)).outcome).not.toHaveProperty('retryable');
+    });
+
+    it('leaves it to a writer that shares a longer lookup, too', async () => {
+      const member = await memberNode({ alsoFollows: PLAIN, connected: CORES, silent: CORES });
+      const longer = resolution(member, REPORTS, PLAIN);
+      await timed(pause(100));
+
+      const { outcome } = await timed(resolveUnregisteredSubGraphFromPeers(member.agent, PLAIN, REPORTS, { timeoutMs: 1_000 }));
+      expect(outcome).toEqual({ registered: false, detail: 'no peer of the context graph could be asked: out of time' });
+      await longer;
+    });
+
+    it('asks to try again when the time ran out before the node could tell whose the graph is', async () => {
+      const member = await memberNode({ alsoFollows: PLAIN, connected: CORES });
+      vi.spyOn(member.agent, 'resolveCuratorPeerId').mockImplementation(() => new Promise(() => undefined));
+
+      expect((await resolution(member, REPORTS, PLAIN)).outcome).toMatchObject({ registered: false, retryable: true });
+    });
   });
 
   it('keeps what the peers answered when the time runs out', async () => {
