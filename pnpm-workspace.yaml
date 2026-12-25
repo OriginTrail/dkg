@@ -48,3 +48,4 @@ packages:
   - "devnet/swm-host-store-durability"
   - "devnet/marketplace-flows"
   - "devnet/publish-under-trouble"
+  - "devnet/absent-member"
