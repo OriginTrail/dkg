@@ -9,7 +9,7 @@ export interface ContractViewDescriptor {
   readonly batchable: boolean;
 }
 
-/** Caller-independent storage views approved for background Multicall execution. */
+/** Caller-independent storage views approved for Multicall execution. */
 export const BATCHABLE_CONTRACT_VIEWS = Object.freeze({
   kaToContextGraph: Object.freeze({ method: 'kaToContextGraph', label: 'cgStorage.kaToContextGraph', batchable: true }),
   getContextGraphKaAt: Object.freeze({ method: 'getContextGraphKaAt', label: 'cgStorage.getContextGraphKaAt', batchable: true }),

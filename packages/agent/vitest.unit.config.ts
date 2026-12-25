@@ -294,6 +294,7 @@ export default defineConfig({
       "test/store-content-fence.test.ts",
       "test/durable-recovery-missing-assets.test.ts",
       "test/durable-held-asset-chain-state.test.ts",
+      "test/durable-held-asset-grouped-checks.test.ts",
       "test/durable-recovery-slice-yield.test.ts",
       "test/durable-recovery-admission-backoff.test.ts",
       "test/durable-recovery-stored-prefix.test.ts",
