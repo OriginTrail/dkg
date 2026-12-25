@@ -398,12 +398,14 @@ export async function removeTemporaryEdges(): Promise<void> {
     const home = join(DEVNET_DIR, `node${num}`);
     const mark = join(home, MARK);
     if (!existsSync(mark) || readFileSync(mark, 'utf8').trim() !== RUN) continue;
-    // A node that does not stop keeps its folder, and the next one is removed all the same.
-    try { await devnetSh(['stop-node', String(num)]); } catch (error) { failed.push(`node${num}: ${String(error)}`); continue; }
-    const kept = join(DEVNET_DIR, 'absent-member');
-    mkdirSync(kept, { recursive: true });
-    if (existsSync(join(home, 'daemon.log'))) copyFileSync(join(home, 'daemon.log'), join(kept, `node${num}-${RUN}.log`));
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
+    // A node that does not stop, or can't be removed, keeps its folder, and the next one is removed all the same.
+    try {
+      await devnetSh(['stop-node', String(num)]);
+      const kept = join(DEVNET_DIR, 'absent-member');
+      mkdirSync(kept, { recursive: true });
+      if (existsSync(join(home, 'daemon.log'))) copyFileSync(join(home, 'daemon.log'), join(kept, `node${num}-${RUN}.log`));
+      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
+    } catch (error) { failed.push(`node${num}: ${String(error)}`); }
   }
   if (failed.length > 0) throw new Error(`temporary nodes are left: ${failed.join('; ')}`);
 }

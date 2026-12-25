@@ -297,6 +297,22 @@ collect_warnings() {
       | grep -vE 'WARN(ING)?S? *[:=] *[0-9]+ *($|[^[:alnum:] ]|[A-Z]+ *[:=])' ) > "$RESULTS/warnings/$1.txt"
 }
 
+# show_log_end <id>: the end of a suite's log, for whoever reads only the output
+# of this run. A group ends with the totals of its parts, so up to eight lines that
+# name a failure come first, from its log and from the logs of its parts.
+show_log_end() {
+  local named
+  named=$( cd "$RESULTS" && find "$1.log" "parts/$1" -name '*.log' \
+      -exec grep -HaE '\[(FAIL|XX)\]|(^|[[:space:]])FAIL[:( ]|^ *(×|✗|✖) ' {} + 2>/dev/null \
+      | grep -avE 'FAIL(ED)?:? *0([^0-9]|$)' | cut -c1-300 | head -n 8 )
+  if [ -n "$named" ]; then
+    log "  lines that name a failure:"
+    printf '%s\n' "$named" | sed 's/^/      /' | tee -a "$RESULTS/orchestrator.log"
+  fi
+  log "  last 12 lines of $RESULTS/$1.log:"
+  tail -n 12 "$RESULTS/$1.log" 2>/dev/null | sed 's/^/      /' | tee -a "$RESULTS/orchestrator.log"
+}
+
 # The suites and their order are in devnet/suites.json, which the workflow
 # "Network tests" (.github/workflows/network-tests.yml) reads as well. The SKIP_*
 # switches, SOAK_ONLY and ONLY_SUITES select from it.
@@ -401,8 +417,7 @@ while [ "$i" -lt "${#SUITE_IDS[@]}" ]; do
   collect_warnings "$id"
   if [ "$timed_out" -eq 1 ]; then
     log "CANCELLED $id  (${elapsed}s) — ${SUITE_NOTES[$i]}"
-    log "  last 12 lines of $logfile:"
-    tail -n 12 "$logfile" 2>/dev/null | sed 's/^/      /' | tee -a "$RESULTS/orchestrator.log"
+    show_log_end "$id"
     # Whatever it was in the middle of: the other suites need a whole network.
     if [ -n "$LEFT_DOWN" ] || ! chain_answers; then
       log "The network doesn't answer completely after $id was stopped — aborting"
@@ -419,8 +434,7 @@ while [ "$i" -lt "${#SUITE_IDS[@]}" ]; do
     log "SKIPPED $id  (${elapsed}s): $(grep -a 'SKIP' "$logfile" 2>/dev/null | tail -1)"
   else
     log "FAIL $id  (exit=$ec, ${elapsed}s)${SUITE_NOTES[$i]:+ — ${SUITE_NOTES[$i]}}"
-    log "  last 12 lines of $logfile:"
-    tail -n 12 "$logfile" 2>/dev/null | sed 's/^/      /' | tee -a "$RESULTS/orchestrator.log"
+    show_log_end "$id"
     if [ "${FAIL_FAST:-0}" = "1" ]; then
       log "FAIL_FAST=1 — aborting"
       break

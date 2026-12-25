@@ -343,6 +343,19 @@ EOF
 }
 query_member_count() { query_count "$MEMBER_NODE" "$1"; }
 
+# Cores drop the encrypted content of private shares by default. "No other core
+# has it" says something only while they do.
+require_cores_strip_ciphertext() {
+  local N
+  for N in "${CORE_NODES[@]}"; do
+    python3 - "$(node_dir "$N")/config.json" <<'PYCONFIG' || fail "core $N does not have private-ciphertext stripping enabled"
+import json,sys
+c=json.load(open(sys.argv[1]))
+assert c.get('swmHostMode',{}).get('stripCiphertext') is not False
+PYCONFIG
+  done
+}
+
 CURATOR_AGENT=$(api_call "$CURATOR_NODE"      GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
 CURATOR_PEER=$(api_call "$CURATOR_NODE"       GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).peerId))')
 MEMBER_AGENT=$(api_call "$MEMBER_NODE"        GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
@@ -420,6 +433,7 @@ if [ "$ONLY_B" = 1 ]; then
     fail "SCENARIO B: third member has ${N_B:-an unknown number} of 7 triples after its catch-up from the other member while the curator was offline (peersAttempted=$(parse_json "$CATCHUP_B" '.peersAttempted'), inserted=$INSERTED_B); asked through recover-shared-memory, the same member brought $(query_count "$THIRD_MEMBER_NODE" "$CG_B") of 7"
   fi
   # Where they came from: the curator did not run, and no other core has them.
+  require_cores_strip_ciphertext
   if curl -s --max-time 1 -o /dev/null "http://127.0.0.1:$(node_port "$CURATOR_NODE")/api/status" \
     || [ "$(wc -c < "$(node_log "$CURATOR_NODE")")" -ne "$CURATOR_LOG_SIZE" ]; then
     fail "the curator ran while the third member got its triples, so they may be from it"
@@ -549,15 +563,7 @@ act "SCENARIO D: private late joiner recovers from an authorized member"
 CG_D="${CURATOR_AGENT}/lj-D-${STAMP}"
 log "Create curated CG: $CG_D (allowlist=[curator, member])"
 
-# Default OT-RFC-49 policy strips private ciphertext on cores. Check the
-# actual node config before using zero host-mode entries as an invariant.
-for N in "${CORE_NODES[@]}"; do
-  python3 - "$(node_dir "$N")/config.json" <<'PYCONFIG' || fail "core $N does not have private-ciphertext stripping enabled"
-import json,sys
-c=json.load(open(sys.argv[1]))
-assert c.get('swmHostMode',{}).get('stripCiphertext') is not False
-PYCONFIG
-done
+require_cores_strip_ciphertext
 
 host_entries_for_graph() {
   local node="$1" cg="$2" wire stats

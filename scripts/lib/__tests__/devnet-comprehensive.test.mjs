@@ -306,6 +306,16 @@ test('legacy exit 2 remains an individual FAIL:2 and does not get reinterpreted'
   assert.equal(receipt.outcome, 'FAIL'); assert.equal(receipt.suites[0].result, 'FAIL:2');
 });
 
+test('a failed suite shows the lines that name a failure, its parts\' logs included, and then the end of its log', async t => {
+  const dir = setup(t, { first: `mkdir -p "$RESULTS_DIR"; echo '  [FAIL] node 4 has no data' > "$RESULTS_DIR/sharing.log"
+    echo '[XX] the first part went wrong'; for i in $(seq 1 20); do echo "line $i"; done; echo 'PASS: 3 FAIL: 0'; exit 1` });
+  const { stdout } = await launch(dir, { FAIL_FAST: '1' }).done;
+  const shown = stdout.slice(stdout.indexOf('FAIL v10-rc-validation'));
+  assert.match(shown, /lines that name a failure:\n +v10-rc-validation\.log:\[XX\] the first part went wrong\n +parts\/v10-rc-validation\/sharing\.log: +\[FAIL\] node 4 has no data\n/);
+  assert.match(shown, /last 12 lines of [^\n]*v10-rc-validation\.log:\n +line 10\n[^]* +line 20\n +PASS: 3 FAIL: 0\n/);
+  assert.doesNotMatch(shown, /:PASS: 3 FAIL: 0|line 9\n/);
+});
+
 test('confirmed failure and missing evidence are both retained', async t => {
   const dir = setup(t, { first: 'exit 1', missing: [suiteFiles[1]] });
   assert.equal((await launch(dir).done).status, 1);

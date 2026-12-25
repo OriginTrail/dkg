@@ -169,6 +169,11 @@ elif [ "${#lacking[@]}" -gt 0 ]; then
   fi
 fi
 for n in ${lacking[@]+"${lacking[@]}"}; do
+  # A node subscribes again to its saved graphs when it starts, and that can fetch too.
+  if knows_owner "$n"; then
+    echo "  NOT RUN: node $n got the profile of node $OWNER after its restart, so it has nothing to fetch for it"
+    continue
+  fi
   before=$(fetches "$n" | wc -l)
   found=no fetched="" answer=""
   body="{\"contextGraphId\":\"$graph\"}"
