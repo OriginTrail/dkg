@@ -371,9 +371,14 @@ mkdir -p "$RESULTS_DIR"; echo "selection=[$ONLY_SUITES]"
 env REPO_ROOT=/r DEVNET_DIR=/d API_PORT_BASE=1 RESULTS=/x SOAK_RECIPIENT_API=u SOAK_RECIPIENT_PEER=p SOAK_LIBP2P_CYCLES=1 SOAK_SWM_CYCLES=1 SOAK_RS_SECONDS=1 \\
   node scripts/lib/qa/devnet-suites.mjs list | node -e 'const ids = require("fs").readFileSync(0, "utf8").trim().split("\\n").map(l => l.split("\\t")[0]);
     console.log(JSON.stringify({ suites: ids.map(id => ({ id, result: id === "marketplace-flows" ? "FAIL:1" : "PASS", elapsedSeconds: 60 })) }))' > "$RESULTS_DIR/REPORT.json"
+# The upgrade starts a network of its own, with other keys.
+[ "$ONLY_SUITES" != upgrade-from-previous-release ] || { echo another > .devnet/node1/auth.token; echo 'the second network' > .devnet/node1/daemon.log; }
 [ -z "$ONLY_SUITES" ]
 `);
   for (const [node, backend] of Object.entries(STORES)) write(path.join(dir, '.devnet', node, 'config.json'), JSON.stringify({ store: { backend } }));
+  const token = 'T0k3n'.repeat(8);
+  write(path.join(dir, '.devnet/node1/auth.token'), `${token}\n`);
+  write(path.join(dir, '.devnet/node1/daemon.log'), `the first network, ${token}\n`);
   const [job] = planJobs(suites, { selection: 'none', inARow: true });
   const env = { ...process.env, PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`, JOB: JSON.stringify(job), NETWORK_WORK: work, NETWORK_OUT: out };
   delete env.DEVNET_DIR;
@@ -389,6 +394,10 @@ env REPO_ROOT=/r DEVNET_DIR=/d API_PORT_BASE=1 RESULTS=/x SOAK_RECIPIENT_API=u S
   assert.deepEqual(result.suites.map(({ id }) => id), suitesInARow(suites).map(({ id }) => id));
   assert.deepEqual(result.suites.filter((suite) => suite.result !== 'PASS'), [{ id: 'marketplace-flows', result: 'FAIL:1', seconds: 60, note: '', notRun: 0 }]);
   assert.ok(fs.existsSync(path.join(out, 'logs/run/results/comprehensive/REPORT.json')), 'the complete report is kept');
+  assert.equal(fs.readFileSync(path.join(out, 'logs/devnet-before-upgrade/node1/daemon.log'), 'utf8'), 'the first network, <hidden>\n',
+    'the logs of the network that the upgrade replaces are kept, with its keys hidden');
+  assert.deepEqual(fs.readdirSync(path.join(out, 'logs/devnet-before-upgrade/node1')), ['daemon.log'], 'and no key file');
+  assert.equal(fs.readFileSync(path.join(out, 'logs/devnet/node1/daemon.log'), 'utf8'), 'the second network\n');
 
   // One suite: only that one is asked for, and the reason why a network was unusable gets into its result.
   const [single] = planJobs(suites, { selection: 'rfc49-catalog' });

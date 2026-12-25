@@ -94,13 +94,14 @@ async function copyMasked(source, target, mask) {
 
 /**
  * Copies every log under `roots` ({ devnet: the nodes' own folder, run: what the job wrote }) to `target`/<name>. Returns how many.
+ * A name that starts with "devnet" is a devnet's folder, where a file named after a key holds one.
  */
 export async function saveLogs(roots, target, mask) {
   let count = 0;
   for (const [name, root] of Object.entries(roots)) {
     for (const file of files(root)) {
       const base = basename(file);
-      if (!LOG_FILE.test(base) || (name === 'devnet' && KEY_FILE.test(base) && !PLAIN_LOG.test(base))) continue;
+      if (!LOG_FILE.test(base) || (name.startsWith('devnet') && KEY_FILE.test(base) && !PLAIN_LOG.test(base))) continue;
       // Characters that an artifact's file names may not hold.
       await copyMasked(file, join(target, name, file.slice(root.length + 1).replace(/[":<>|*?\r\n]/g, '_')), mask);
       count++;

@@ -106,6 +106,7 @@ run() {
   time_left || return 1
   suites extras $((limit - SECONDS + began)) $(node scripts/lib/qa/devnet-suites.mjs extras-in-a-row) || status=1
   time_left || return 1
+  node scripts/devnet-network-job.mjs save-devnet devnet-before-upgrade || status=1
   suites upgrade $((limit - SECONDS + began)) upgrade-from-previous-release || status=1
   return "$status"
 }
