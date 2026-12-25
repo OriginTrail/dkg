@@ -252,6 +252,7 @@ import {
 } from '../../scripts/markitdown-bundle-validation.mjs';
 import { type ExtractionStatusRecord, getExtractionStatusRecord, setExtractionStatusRecord } from '../extraction-status.js';
 import { FileStore } from '../file-store.js';
+import { peerTextLine } from '../peer-text.js';
 import { createEntitySearch } from '../entity-search/runtime.js';
 import { VectorStore, OpenAIEmbeddingProvider, type EmbeddingProvider } from '../vector-store.js';
 import { parseBoundary, parseMultipart, MultipartParseError } from '../http/multipart.js';
@@ -2313,7 +2314,7 @@ async function runDaemonInnerWithStartupOwnership(
       }
       if (writeOutcome === 'deduped') {
         const cgTag = verifiedContextGraphId ? ` cg=${shortId(verifiedContextGraphId)}` : '';
-        log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag} (deduped): ${text}`);
+        log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag} (deduped): ${peerTextLine(text)}`);
         return;
       }
       // ADR-001: inbound peer chat no longer produces a bell notification —
@@ -2323,7 +2324,7 @@ async function runDaemonInnerWithStartupOwnership(
       // bell-pane `chat_message` notification.
     }
     const cgTag = verifiedContextGraphId ? ` cg=${shortId(verifiedContextGraphId)}` : '';
-    log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag}: ${text}`);
+    log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag}: ${peerTextLine(text)}`);
   });
 
   // Register before network startup: approvals can arrive as soon as the messenger is live.
