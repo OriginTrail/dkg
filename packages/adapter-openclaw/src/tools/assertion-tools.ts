@@ -18,7 +18,7 @@ export function buildAssertionTools(ctx: DkgToolHost): OpenClawTool[] {
       description:
         'Step 1 of the canonical flow (create → write → finalize → share → publish). Create a per-agent ' +
         'Working Memory draft for a knowledge asset. Idempotent: a duplicate name returns ' +
-        '`{ assertionUri: null, alreadyExists: true }`. ' +
+        'its `assertionUri` with `alreadyExists: true`. ' +
         'ONE-SHOT (optional): pass non-empty `quads` to write + seal in this one call — it STOPS at a ' +
         'sealed Working Memory draft (private; does NOT auto-share). Add `also_share_swm: true` to also share ' +
         'to Shared Working Memory in the same call, landing a publish-ready knowledge asset in SWM (the ' +
