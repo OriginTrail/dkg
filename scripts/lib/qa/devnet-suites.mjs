@@ -131,7 +131,7 @@ function main([command]) {
   const suites = readSuites();
   if (command === 'list') {
     for (const suite of selectSuites(suites, env)) {
-      console.log([suite.id, suite.group, suiteFile(suite), suiteCommand(suite, env)].join('\t'));
+      console.log([suite.id, suite.group, suiteFile(suite), suiteCommand(suite, env), suite.needs ?? ''].join('\t'));
     }
   } else if (command === 'jobs') {
     console.log(JSON.stringify(planJobs(suites, { selection: env.SUITES, times: env.TIMES, inARow: env.IN_A_ROW === 'true' })));

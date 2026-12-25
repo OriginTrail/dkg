@@ -37,6 +37,7 @@ test('every suite of the list can run: its file exists, its command is complete,
       assert.ok(scripts[rootScript(suite)], suite.id);
       if (needsNetwork(suite)) assert.ok(scripts[rootScript(suite)].includes(`devnet/${suite.id}/`), suite.id);
     } else if (!suite.script.endsWith('.mjs') || !suite.extra) assert.ok(fs.statSync(path.join(root, suite.script)).mode & 0o100, `${suite.script} is executable`);
+    if (suite.needs) assert.equal(suite.needs, suite.after, `${suite.id} runs on the network of ${suite.needs}`);
     if (suite.after) assert.ok(suites.findIndex(({ id }) => id === suite.after) < suites.indexOf(suite), `${suite.id} runs after ${suite.after}`);
     // Settings of a network that only the first of its suites could have asked for would be lost.
     if (suite.after) assert.equal(suite.network ?? suite.required, undefined, suite.id);
@@ -47,13 +48,13 @@ test('every suite of the list can run: its file exists, its command is complete,
   assert.throws(() => suiteCommand(suites.find(({ id }) => id === 'devnet-soak-rs'), { REPO_ROOT: '/r' }), /needs SOAK_RS_SECONDS/);
 });
 
-test('a local run without switches takes the 18 comprehensive suites and none of the extras', () => {
+test('a local run without switches takes the 17 comprehensive suites and none of the extras', () => {
   const ids = selectSuites(suites, {}).map(({ id }) => id);
-  assert.equal(ids.length, 18);
+  assert.equal(ids.length, 17);
   assert.ok(suites.filter(({ id }) => ids.includes(id)).every(({ extra }) => !extra));
   // SKIP_RFC49 has always worked with any value, the other switches with 1 only.
-  assert.equal(selectSuites(suites, { SKIP_RFC49: '0', SKIP_PROBES: '0' }).length, 17);
-  assert.equal(selectSuites(suites, { SKIP_PROBES: '1' }).length, 13);
+  assert.equal(selectSuites(suites, { SKIP_RFC49: '0', SKIP_PROBES: '0' }).length, 16);
+  assert.equal(selectSuites(suites, { SKIP_PROBES: '1' }).length, 14);
   assert.deepEqual(selectSuites(suites, { SOAK_ONLY: '1' }).map(({ group }) => group), ['soak', 'soak', 'soak']);
 });
 
@@ -61,7 +62,7 @@ test('all suites: one network each, but a suite that reads the traces of another
   const jobs = planJobs(suites);
   assert.deepEqual(jobs.flatMap((job) => job.suites).sort(), suites.map(({ id }) => id).sort());
   assert.deepEqual(jobs.filter((job) => job.suites.length > 1).map((job) => job.suites),
-    [['devnet-full-sweep', 'probe-cg-phonebook', 'probe-ack-rejection-reasons']]);
+    [['rc11-promote-crash', 'rc11-promote-finish']]);
   assert.deepEqual(jobs.map(({ minutes }) => minutes), jobs.map(({ minutes }) => minutes).sort((a, b) => b - a), 'the longest first');
   assert.ok(jobs.every((job) => !job.advisory), 'started by hand, every suite has to pass');
   for (const job of planJobs(suites, { inARow: true })) {
@@ -70,8 +71,8 @@ test('all suites: one network each, but a suite that reads the traces of another
 });
 
 test('one suite, one suite several times, and all in a row', () => {
-  assert.deepEqual(planJobs(suites, { selection: 'probe-ack-rejection-reasons' }).map((job) => [job.name, job.suites]),
-    [['devnet-full-sweep', ['devnet-full-sweep', 'probe-ack-rejection-reasons']]], 'it brings the suite along whose logs it reads');
+  assert.deepEqual(planJobs(suites, { selection: 'rc11-promote-finish' }).map((job) => [job.name, job.suites]),
+    [['rc11-promote-crash', ['rc11-promote-crash', 'rc11-promote-finish']]], 'it brings the suite along whose job it waits for');
   assert.deepEqual(planJobs(suites, { selection: 'rfc49-catalog', times: '3' }).map((job) => [job.name, job.suites]),
     [1, 2, 3].map((copy) => [`rfc49-catalog-${copy}`, ['rfc49-catalog']]));
   assert.deepEqual(planJobs(suites, { selection: 'none', inARow: true }).map((job) => [job.name, job.suites]), [[IN_A_ROW, suitesInARow(suites).map(({ id }) => id)]]);

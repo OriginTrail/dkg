@@ -146,10 +146,9 @@ Small direct fixes with parent-shell tests:
 - `v10-rc-validation.sh`: four absence observations (peer/private email,
   publisher/private email, peer WM, and subgraph/root view) no longer default
   invalid observations to zero.
-- `devnet-probe-cg-phonebook.sh`: both COUNT observations validate transport,
-  envelope, alias `n`, row cardinality and integer term. Invalid cross-peer
-  evidence can no longer become an advisory warning/pass. Valid zero retains
-  the existing advisory behavior.
+- `devnet-probe-cg-phonebook.sh`: every COUNT observation validates transport,
+  envelope, alias `n`, row cardinality and integer term. A valid zero for one
+  node's profile on another is asked again up to a limit, and then fails.
 - `devnet-test-invite-flow.sh`: outsider API visibility check no longer turns an
   API error into empty bindings. Its separate physical store checks remain.
 
@@ -158,10 +157,8 @@ full-sweep, and rfc38-all, plus the RC12 release validator:
 
 ```
 _devnet-full-sweep.sh
-devnet-probe-ack-rejection-reasons.sh
 devnet-probe-cg-phonebook.sh
 devnet-probe-hub-rotation.sh
-devnet-probe-libp2p-tunables.sh
 devnet-probe-multi-rpc-failover.sh
 devnet-rc12-release-validation.sh
 devnet-soak-rs.sh
@@ -240,6 +237,15 @@ exit from that one finalized snapshot and `summarizeComprehensive`; the shell no
 longer maintains a second set of totals. Both reports include all six totals,
 individual suite states, overall/selection outcomes, interruption and filters.
 
+After every suite the runner asks each node for its status. One that stopped
+answering during the suite, and still doesn't after NODE_HEALTH_WAIT_SEC (60),
+is named with that suite, whose result becomes FAIL:NODE_DOWN if it had passed;
+later suites only get the note that they ran without it. REPORT.md counts and
+quotes each suite's WARN and NOT RUN lines, those of its parts' logs included
+(all of them are in warnings/<suite>.txt). A soak shorter than its default makes
+the run a partial one. A suite that needs another one's result is NOT_RUN, with
+the reason, when that one did not pass.
+
 Suites run in separate Bash process groups. Cancellation sends SIGTERM to the
 active group, allows recovery/EXIT cleanup and its descendants to finish, then
 reaps the suite before finalizing the reports. The grace defaults to 300 seconds to allow RFC49’s sequential restart/health
@@ -294,11 +300,10 @@ gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
   `devnet-comprehensive.sh` without any selection, with its complete report, then
   the extras marked `inARow`. Some defects only show on a network that has been used for a while,
   so the side-by-side run does not replace it.
-- **Two suites share the network of `devnet-full-sweep`**, because they read what
-  an earlier suite left behind. `probe-ack-rejection-reasons` publishes nothing and
-  reads the nodes' logs; on a fresh network it would pass without having seen a
-  publish. `probe-cg-phonebook` takes a profile that has not arrived yet as a
-  warning. In the list they carry `after`. Asked for alone, they bring the sweep along.
+- **Two suites share one network** when the second reads what the first left behind:
+  `rc11-promote-finish` waits for the job that `rc11-promote-crash` interrupted. In
+  the list the second one carries `after`. Asked for alone, it brings the first one
+  along. With `needs` as well, it is reported as not run when the first one failed.
 - **The network** has the settings of a release run: publisher on, the shipped RPC
   budget, managed Oxigraph on nodes 1-2, Blazegraph on 3-4, external Oxigraph on
   5-6. A suite can add settings of its own (`network`), which the table doesn't

@@ -31,7 +31,7 @@ export function jobResult({ name, suites, network, reportDirs, stores, commit, v
 
 const WORDS = {
   CANCELLED: 'stopped (time limit)', RUNNING: 'stopped (time limit)', PENDING: 'not run', NOT_RUN: 'not run',
-  MISSING: 'suite file missing', NO_RESULT: 'no result from the job',
+  MISSING: 'suite file missing', 'FAIL:NODE_DOWN': 'FAIL (left a node down)', NO_RESULT: 'no result from the job',
 };
 const inWords = (result) => WORDS[result] ?? result.replace(/^FAIL:3$/, 'FAIL (skipped itself, exit 3)').replace(/^FAIL:(\d+)$/, 'FAIL (exit $1)');
 

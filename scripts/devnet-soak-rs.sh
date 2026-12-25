@@ -7,8 +7,8 @@
 # What this exercises end-to-end (positive scenarios):
 #   - Random Sampling prover: each core node ticks every 5s, picks an
 #     eligible challenge, builds + submits proofs across many proof
-#     periods. We assert each core successfully submits across the
-#     soak window.
+#     periods. Each core must have made a proof inside the soak, counted
+#     from the chain's own events.
 #   - Publishing: a steady workload of creates with a share (the request
 #     `dkg ka create --share` sends) + `dkg ka publish` spreads KCs across
 #     two registered context graphs, distributing publishes round-robin
@@ -19,19 +19,28 @@
 #     (scripts/devnet-soak-rs-publisher.sh, scripts/devnet-soak-rs-share.mjs).
 #   - Stake & reward accounting: 10 distinct wallets stake on the 4
 #     core identities (asymmetrically — cores 1+2 carry 100k each,
-#     cores 3+4 carry 75k each). We snapshot
-#     `getNetNodeEpochRewards` and `getNodeEpochScorePerStake` over
-#     time and assert they grow on the proving cores.
+#     cores 3+4 carry 75k each). No core's stake may shrink and score
+#     must accrue on chain. Rewards are only reported: they are paid at
+#     the end of an epoch, which a soak rarely reaches.
 #
 # Negative scenarios woven into the run:
-#   - Publish to an unregistered context graph → expect HTTP 4xx,
-#     nothing on chain.
+#   - Create and share into a context graph that does not exist → the
+#     node must refuse it and name that graph as unknown.
 #   - Edge nodes (5, 6) MUST report `enabled=false` for RS for the
 #     entire soak. Any non-zero submitted count from an edge node
 #     is a failure (would mean the role gate broke).
-#   - Mid-soak, gracefully stop one core node, wait one proof period,
-#     then restart it. Assert it resumes submitting proofs without
-#     manual intervention (`dkg start` re-binds the prover loop).
+#   - Mid-soak, gracefully stop one core node, wait 120 s, then restart
+#     it. The chain must show a proof from it after the restart, made
+#     without manual intervention (`dkg start` re-binds the prover loop).
+#
+# How long is long enough: a proof period is 100 blocks, about 90 s here.
+#   - A proof from every core needs three periods: a soak of 300 s or more.
+#   - A proof after the restart needs the 120 s stop, about 40 s for the start
+#     and three periods: 450 s from the stop to the end, so a soak of 900 s
+#     or more with the restart half-way.
+# A shorter soak still runs, but leaves out what it has no time for (and does
+# not stop the core at all): findings.md and the last lines printed say NOT
+# RUN, with the reason. Only a soak without a NOT RUN line is a full one.
 #
 # Output:
 #   $DEVNET_DIR/soak-r${ROUND}/
@@ -53,8 +62,8 @@
 #   SNAPSHOT_INTERVAL_SEC   seconds between observer snapshots (default 60)
 #   CORE_RESTART_AT_FRAC    when (as fraction of total duration) to
 #                           bounce one core (default 0.5)
-#   SOAK_EPOCH_LENGTH_SEC   override Chronos.epochLength (default 1800)
-#   SOAK_SKIP_RESTART=1     skip the mid-soak core restart scenario
+#   SOAK_SKIP_RESTART=1     skip the mid-soak core restart scenario (reported
+#                           as NOT RUN)
 #   SOAK_SHARE_RECOVERY_WAIT_SEC
 #                           seconds to wait for a share job that owns a share
 #                           before the publish counts as failed (default 300)
@@ -68,7 +77,8 @@ API_PORT_BASE="${API_PORT_BASE:-9201}"
 PUBLISH_INTERVAL_SEC="${PUBLISH_INTERVAL_SEC:-30}"
 SNAPSHOT_INTERVAL_SEC="${SNAPSHOT_INTERVAL_SEC:-60}"
 CORE_RESTART_AT_FRAC="${CORE_RESTART_AT_FRAC:-0.5}"
-SOAK_EPOCH_LENGTH_SEC="${SOAK_EPOCH_LENGTH_SEC:-1800}"
+MIN_PROOFS_SEC=300
+MIN_AFTER_STOP_SEC=450
 NUM_CORES=4
 NUM_EDGE=2
 NUM_NODES=$((NUM_CORES + NUM_EDGE))
@@ -96,6 +106,9 @@ PUBLISHER_PIDFILE="$OUT_DIR/publisher.pid"
 OBSERVER_PIDFILE="$OUT_DIR/observer.pid"
 EVENT_PIDFILE="$OUT_DIR/event-listener.pid"
 mkdir -p "$OUT_DIR"
+# An earlier soak with the same number left its records here, and everything
+# below appends: only this soak's own may count.
+rm -f "$TIMESERIES" "$PUBLISH_LOG" "$EVENTS_LOG" "$RESTART_WINDOW_FILE" "$OUT_DIR/negative-results.jsonl" "$FINDINGS"
 
 CONTRACTS_JSON="$REPO_ROOT/packages/evm-module/deployments/localhost_contracts.json"
 EVM_ABI_DIR="$REPO_ROOT/packages/evm-module/abi"
@@ -133,7 +146,7 @@ log "Round $ROUND, duration ${DURATION_SEC}s, output dir $OUT_DIR"
 #   ./scripts/devnet.sh clean && ./scripts/devnet.sh start 6
 # We deliberately do NOT touch parameters.json from this script — it is in the
 # Solidity test path and shipping a patched value would break unrelated CI.
-EPOCH_LEN_SEC=$(node -e '
+EPOCH_LEN_SEC=$(cd "$REPO_ROOT/packages/evm-module" && node -e '
 const { ethers } = require("ethers");
 const fs = require("fs");
 (async () => {
@@ -143,7 +156,9 @@ const fs = require("fs");
   console.log((await ch.epochLength()).toString());
 })().catch(()=>console.log("?"));
 ' 2>/dev/null || echo "?")
-if [ "$EPOCH_LEN_SEC" != "?" ]; then
+if [ "$EPOCH_LEN_SEC" = "?" ]; then
+  log "  Chronos.epochLength could not be read — whether the soak reaches an epoch transition is unknown."
+else
   if [ "$EPOCH_LEN_SEC" -gt "$DURATION_SEC" ] 2>/dev/null; then
     log "  Chronos.epochLength=${EPOCH_LEN_SEC}s > duration=${DURATION_SEC}s — soak will NOT observe an epoch transition."
     log "  Reward distribution (setNetNodeEpochRewards / delegator-roll updates) only fires at epoch finalize."
@@ -374,7 +389,7 @@ log "Stake snapshot BEFORE soak written to $STAKE_BEFORE"
 
 # --- 3. Negative scenario A: create/share to unregistered CG ---------------
 
-log "Negative scenario A: create/share to unregistered CG (expect HTTP 4xx)"
+log "Negative scenario A: create/share to unregistered CG (the node must refuse it as unknown)"
 NEG_TMP=$(mktemp -d -t soak-neg.XXXXXX)
 trap 'rm -rf "$NEG_TMP"' RETURN
 echo '<urn:soak:bogus:'"$ROUND"'> <urn:soak:p> "neg-test" .' > "$NEG_TMP/neg.nt"
@@ -384,8 +399,11 @@ DKG_HOME="$DEVNET_DIR/node1" node "$CLI_JS" ka create "soak-neg-${ROUND}" --cont
 if [ "$NEG_RC" -eq 0 ]; then
   log "  WARNING: create/share to unregistered CG SUCCEEDED - that should have failed"
   echo '{"scenario":"create_share_unregistered_cg","result":"unexpected_success"}' >> "$OUT_DIR/negative-results.jsonl"
+elif ! grep -qF "Unknown contextGraphId \"does-not-exist-$ROUND\"" "$OUT_DIR/neg-create-share-bogus-cg.log"; then
+  log "  WARNING: create/share to unregistered CG failed (rc=$NEG_RC), but not because the graph is unknown: $(tail -1 "$OUT_DIR/neg-create-share-bogus-cg.log")"
+  echo "{\"scenario\":\"create_share_unregistered_cg\",\"result\":\"failed_for_another_reason\",\"rc\":$NEG_RC}" >> "$OUT_DIR/negative-results.jsonl"
 else
-  log "  OK: create/share to unregistered CG correctly failed (rc=$NEG_RC)"
+  log "  OK: create/share to unregistered CG correctly refused (rc=$NEG_RC)"
   echo "{\"scenario\":\"create_share_unregistered_cg\",\"result\":\"correctly_rejected\",\"rc\":$NEG_RC}" >> "$OUT_DIR/negative-results.jsonl"
 fi
 
@@ -580,8 +598,21 @@ trap cleanup_bg EXIT
 
 # --- 8. Mid-soak negative scenario: bounce one core node -------------------
 
-if [ "${SOAK_SKIP_RESTART:-0}" != "1" ]; then
-  RESTART_DELAY=$(awk -v d="$DURATION_SEC" -v f="$CORE_RESTART_AT_FRAC" 'BEGIN { printf "%d", d * f }')
+PROOFS_NOT_RUN=""
+RESTART_NOT_RUN=""
+RESTART_DELAY=$(awk -v d="$DURATION_SEC" -v f="$CORE_RESTART_AT_FRAC" 'BEGIN { printf "%d", d * f }')
+if [ "$DURATION_SEC" -lt "$MIN_PROOFS_SEC" ]; then
+  PROOFS_NOT_RUN="the soak lasts ${DURATION_SEC}s and needs ${MIN_PROOFS_SEC}s"
+  log "NOT RUN: a proof from every core (${PROOFS_NOT_RUN})"
+fi
+if [ "${SOAK_SKIP_RESTART:-0}" = "1" ]; then
+  RESTART_NOT_RUN="SOAK_SKIP_RESTART=1"
+elif [ $((DURATION_SEC - RESTART_DELAY)) -lt "$MIN_AFTER_STOP_SEC" ]; then
+  RESTART_NOT_RUN="a stop at +${RESTART_DELAY}s leaves $((DURATION_SEC - RESTART_DELAY))s of the soak and needs ${MIN_AFTER_STOP_SEC}s"
+fi
+if [ -n "$RESTART_NOT_RUN" ]; then
+  log "NOT RUN: the restart of a core (${RESTART_NOT_RUN})"
+else
   RESTART_AT_TS=$((START_TS + RESTART_DELAY))
   RESTART_NODE=2
   log "Will bounce core node ${RESTART_NODE} at +${RESTART_DELAY}s (fraction ${CORE_RESTART_AT_FRAC})"
@@ -595,7 +626,7 @@ while true; do
   remaining=$((END_TS - now))
   if [ "$remaining" -le 0 ]; then break; fi
 
-  if [ "${SOAK_SKIP_RESTART:-0}" != "1" ] && [ "$restart_done" -eq 0 ] && [ "$now" -ge "$RESTART_AT_TS" ]; then
+  if [ -z "$RESTART_NOT_RUN" ] && [ "$restart_done" -eq 0 ] && [ "$now" -ge "$RESTART_AT_TS" ]; then
     log "MID-SOAK INTERVENTION: stopping core node ${RESTART_NODE} for ~120s"
     restart_log="$OUT_DIR/node${RESTART_NODE}-restart.log"
     restart_stop_ts=$(date +%s)
@@ -604,6 +635,7 @@ while true; do
       "$REPO_ROOT/scripts/devnet.sh" stop-node "$RESTART_NODE" >> "$restart_log" 2>&1
     log "  stopped node ${RESTART_NODE} via devnet.sh stop-node (see $restart_log)"
     sleep 120
+    restart_start_ts=$(date +%s)
     log "  restarting node ${RESTART_NODE} via devnet.sh restart-node..."
     DEVNET_DIR="$DEVNET_DIR" HARDHAT_PORT="$HARDHAT_PORT" API_PORT_BASE="$API_PORT_BASE" \
       "$REPO_ROOT/scripts/devnet.sh" restart-node "$RESTART_NODE" >> "$restart_log" 2>&1
@@ -623,8 +655,8 @@ while true; do
     if [ -z "$restart_ready_ts" ]; then
       fail "node ${RESTART_NODE} API did not recover after restart"
     fi
-    printf '{"node":%d,"stopTs":%d,"stopIso":"%s","apiReadyTs":%d,"apiReadyIso":"%s","graceSec":45}\n' \
-      "$RESTART_NODE" "$restart_stop_ts" "$restart_stop_iso" "$restart_ready_ts" "$restart_ready_iso" \
+    printf '{"node":%d,"stopTs":%d,"stopIso":"%s","startTs":%d,"apiReadyTs":%d,"apiReadyIso":"%s","graceSec":45}\n' \
+      "$RESTART_NODE" "$restart_stop_ts" "$restart_stop_iso" "$restart_start_ts" "$restart_ready_ts" "$restart_ready_iso" \
       > "$RESTART_WINDOW_FILE"
     restart_done=1
   fi
@@ -658,7 +690,8 @@ log "Stake snapshot AFTER soak written to $STAKE_AFTER"
 
 log "Running assertions and writing findings to $FINDINGS"
 
-cd "$REPO_ROOT/packages/evm-module" && \
+EXIT_RC=0
+cd "$REPO_ROOT/packages/evm-module"
 OUT_DIR="$OUT_DIR" \
 TIMESERIES="$TIMESERIES" \
 PUBLISH_LOG="$PUBLISH_LOG" \
@@ -672,9 +705,10 @@ ROUND="$ROUND" \
 DURATION_SEC="$DURATION_SEC" \
 NUM_CORES="$NUM_CORES" \
 NUM_EDGE="$NUM_EDGE" \
-node "$REPO_ROOT/scripts/devnet-soak-rs-summary.mjs"
+PROOFS_NOT_RUN="$PROOFS_NOT_RUN" \
+RESTART_NOT_RUN="$RESTART_NOT_RUN" \
+node "$REPO_ROOT/scripts/devnet-soak-rs-summary.mjs" || EXIT_RC=$?
 
-EXIT_RC=$?
 if [ $EXIT_RC -eq 0 ]; then
   log "=== Soak round $ROUND PASS — see $FINDINGS ==="
 else
