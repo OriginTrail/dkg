@@ -21,6 +21,8 @@ interface NamedAsset { contextGraphId: string; name: string; agentAddress: strin
  */
 export async function finishConfirmedPublish(host: {
   store: TripleStore; writeLocks: Map<string, Promise<void>>; stampPublishedLifecycle: PublishedNamedKaVmLifecycleWriter;
+  /** Drops what the node keeps about transactions for this content: none is open any more. */
+  forgetTransactions: (kaUal: string, merkleRoot: string) => Promise<void>;
 }, asset: NamedAsset): Promise<boolean> {
   const { contextGraphId, name, agentAddress, subGraphName } = asset;
   return withKeyedLocks(host.writeLocks, [assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, subGraphName)], async () => {
@@ -32,6 +34,8 @@ export async function finishConfirmedPublish(host: {
       predicate: SWM_SHARE_COMPLETE_PRED,
     });
     await host.stampPublishedLifecycle(published);
+    // The asset is marked, so this must not fail it. What stays is dropped by the timer.
+    await host.forgetTransactions(published.publishedUal!, published.merkleRoot).catch(() => undefined);
     return true;
   });
 }
