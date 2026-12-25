@@ -10,7 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   MemoryLayer, TypedEventBus, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, contextGraphSharedMemoryMetaUri,
-  contextGraphSubGraphUri, createGraphKnowledgeAssetScope, generateEd25519Keypair, knowledgeAssetLayerGraphUri,
+  contextGraphSubGraphUri, createGraphKnowledgeAssetScope, createOperationContext, generateEd25519Keypair, knowledgeAssetLayerGraphUri,
   type ContextGraphIdV1, type EvmAddressV1, type SwmAuthorInventoryRowV1,
 } from '@origintrail-official/dkg-core';
 import { DKGPublisher, TripleStoreAsyncLiftPublisher, assertionLifecycleWriteLockKey, generateGraphKnowledgeAssetMetadata, whileVmPublishRuns } from '@origintrail-official/dkg-publisher';
@@ -116,8 +116,12 @@ describe('the name of an expired share', () => {
         publisherPeerId: 'peer', accessPolicy: 'public', timestamp: new Date(START),
       }, { status: 'confirmed', confirmation: { kind: 'finalized-materialization',
         provenance: { batchId: seal.reservedKaId, materializedVersion: { blockNumber: 1, txIndex: 0 } } } }));
-      await store.dropGraph(shared);
-      await store.deleteByPattern({ graph: contextGraphSharedMemoryMetaUri(CG, subGraphName) });
+      // The clean-up that every confirmed version runs: a hand-made one would hide what it leaves.
+      const { kaNumber } = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
+      await publisher.clearPublishedKnowledgeAssetSwm(
+        CG, { kind: 'named-lifecycle', identity: { agentAddress: AUTHOR, kaNumber: BigInt(kaNumber) } }, subGraphName,
+        createOperationContext('publishFromSWM'), seal.kaUal, seal.assertionVersion,
+      );
     };
     /** What a confirmed publish of `seal` leaves on the node that sent it. */
     const publish = async (seal: Seal) => {
@@ -301,6 +305,15 @@ describe('the name of an expired share', () => {
     expect(await node.history()).toMatchObject({ state: 'published', publishedUal: one.kaUal });
   });
 
+  /** An update through the API takes the number of a share that waits: it stages content of its own, and then its version is confirmed. */
+  const updateBeside = async (node: Node, share: Seal) => {
+    await node.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      contextGraphId: CG, shareOperationId: 'the-update', kaUal: share.kaUal, assertionVersion: share.assertionVersion,
+      quads: [q('urn:report', 'urn:text', '"from the API"')], privateTripleCount: 0, publisherPeerId: 'peer', agentAddress: AUTHOR, timestamp: new Date(),
+    });
+    await node.store.deleteByPattern({ graph: META, subject: share.kaUal });
+    await node.confirm({ ...share, merkleRoot: new Uint8Array(32).fill(7) });
+  };
   it.each([30 * DAY, 0])('goes on from an update that did not name the asset and took the number of its share (time limit %i)', async (limit) => {
     const node = await open();
     node.agent.config.sharedMemoryTtlMs = limit;
@@ -309,8 +322,7 @@ describe('the name of an expired share', () => {
     await node.agent.assertion.pullFrom(CG, NAME, 'vm', node.opts);
     const two = await node.share('two');
     expect(two.assertionVersion).toBe('2');
-    await node.store.deleteByPattern({ graph: META, subject: two.kaUal });
-    await node.confirm({ ...two, merkleRoot: new Uint8Array(32).fill(7) });
+    await updateBeside(node, two);
     await expect(node.agent.assertion.pullFrom(CG, NAME, 'swm', node.opts)).rejects.toMatchObject({
       code: 'PULL_FROM_EMPTY_SOURCE', message: expect.stringContaining('the asset was published since'),
     });
@@ -344,8 +356,7 @@ describe('the name of an expired share', () => {
   /** Its share has the number of a version that an update published without the name. */
   const publishedBesideItsShare = async (node: Node) => {
     const one = await newerThanPublished(node);
-    await node.store.deleteByPattern({ graph: META, subject: one.kaUal });
-    await node.confirm({ ...one, assertionVersion: '2', merkleRoot: new Uint8Array(32).fill(7) });
+    await updateBeside(node, { ...one, assertionVersion: '2' });
     return one;
   };
   it.each([
