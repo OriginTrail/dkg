@@ -438,6 +438,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
         return await read();
       } catch (error) {
         if (closed || !(error instanceof ContextGraphAuthorityIndexClearedError)) throw error;
+        console.warn('[chain] QA-WHY read starts over');
       }
     }
   };

@@ -414,7 +414,7 @@ export class Rfc64AuthorityReadCoordinatorV1 {
       this.#recordSuccess(poolEvidence.value, admittedGeneration);
       return result;
     } catch (error) {
-      if (isRpcEndpointsExhaustedError(error)) this.#open(error);
+      if (isRpcEndpointsExhaustedError(error)) { console.warn(`QA-WHY circuit opens: ${String((error as { message?: unknown }).message).slice(0, 300)}`); this.#open(error); }
       throw error;
     }
   }

@@ -811,6 +811,7 @@ export class RpcFailoverClient {
     let retryAfterMs: number | undefined;
     // Attempts that timed out because their requests waited in this node's own admission queue.
     const timedOutOnLocalWait = new Set<(typeof attempts)[number]>();
+    const qaAttempts: string[] = [];
     const result = await runRpcProviderPass(attempts, (attempt, index) => {
       // Prepare an immutable budget before observers, then attach it to this
       // attempt's runner so validation and request share the same deadline.
@@ -832,6 +833,7 @@ export class RpcFailoverClient {
         let localWaitMs = 0;
         const onStageEnd = (stage: RpcRequestWindow) => {
           localWaitMs += stage.localWaitMs;
+          qaAttempts.push(`stage took ${Date.now() - attemptStartedAt} ms of ${attemptBudgetMs ?? 'no limit'}, waited ${Math.round(localWaitMs)} ms here, expired=${stage.expired}`);
           if (stage.expired && attemptBudgetMs !== undefined && localWaitUsedUpAttempt(localWaitMs, attemptBudgetMs)) {
             timedOutOnLocalWait.add(attempt);
           }
@@ -900,6 +902,7 @@ export class RpcFailoverClient {
       // the error's `rpcUrls` stays a stable configured-order contract
       // regardless of the per-op reorder.
       const detail = hostOnlyRpcText(errorMessage(lastRetryable));
+      console.warn(`[chain] QA-WHY exhausted ${label}: ${errorCode(lastRetryable)} ${detail.slice(0, 200)} | ${qaAttempts.slice(-4).join(' / ')} | local=${timedOutOnLocalWait.size}`);
       const message = canonical.length <= 1
         ? detail
         : `${label} read failed on all configured RPC endpoints ` +

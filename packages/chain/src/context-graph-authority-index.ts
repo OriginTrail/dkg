@@ -397,6 +397,7 @@ export class ContextGraphAuthorityIndex {
   }
 
   clear(): void {
+    if (!this.#closed) console.warn(`[chain] QA-WHY index reset, scans under way: ${this.#activeScans.size}`);
     this.#lifecycleAbort.abort(new ContextGraphAuthorityIndexClearedError());
     this.#lifecycleAbort = new AbortController();
     this.#repository.clear();
