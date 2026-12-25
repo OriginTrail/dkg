@@ -37,9 +37,9 @@ type SelectQuery = (sparql: string) => Promise<{ bindings?: Array<Record<string,
  * The relations are read by independent queries, never one UNION. A read of the
  * working-memory view can span more than one graph (a by-name read also includes
  * the assertion's scoped child graphs, and an agent address can have several
- * candidate layer graphs), and the query engine refuses a UNION combined with
- * DISTINCT or LIMIT across graphs, so a single UNION query fails the whole read
- * on such a node. A subject that is not a safe IRI is skipped. A relation that
+ * candidate layer graphs), and up to 10.2.5 the query engine refused a UNION
+ * combined with DISTINCT or LIMIT across graphs, so a single UNION query failed
+ * the whole read on such a node. A subject that is not a safe IRI is skipped. A relation that
  * cannot be read fails the call: a delta that silently left the transitions out
  * would show the first report of a turn that has since completed.
  */
