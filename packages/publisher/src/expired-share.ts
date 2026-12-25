@@ -82,10 +82,7 @@ export async function readExpiredShare(input: ExpiredShareInput): Promise<Expire
   const [published, completed, ...inUse] = await Promise.all([
     readPublishedVersion(store, metaGraph, ual, values(VM_CURRENT_ASSERTION_PRED)),
     (!input.keepPrivateOnly && only('swmShareComplete', 'true')) || hasPublicContent(store, metaGraph, input),
-    // The head and the operations of the asset. The clean-up keeps both for a copy that this node still owes.
-    askOrAssume(store, `ASK { GRAPH <${assertSafeIri(contextGraphSharedMemoryMetaUri(contextGraphId, subGraphName))}> {
-      { <${ual}#dkg-swm-head> ?p ?o } UNION { VALUES ?ual { <${ual}> ${sparqlString(ual)} } ?operation <${DKG}kaUal> ?ual }
-    } }`),
+    describedInSharedMemory(store, contextGraphId, ual, subGraphName),
     input.graphHasQuads(sharedMemoryGraph),
     input.graphHasQuads(graphOf(MemoryLayer.WorkingMemory)),
     input.hasPrivateDraft(),
@@ -133,6 +130,37 @@ export async function clearExpiredShareRecord(store: TripleStore, input: Expired
     if (before.length > 0) await store.delete(before, options);
     if (after.length > 0) await store.insert(after, options);
   }
+}
+
+/** What tells one share of an asset apart, whatever its lifecycle record says by now. */
+export interface GoneShareInput {
+  readonly contextGraphId: string;
+  readonly name: string;
+  readonly agentAddress: string;
+  readonly subGraphName?: string;
+  readonly kaUal: string;
+  /** The graph that holds the shared content of the asset. */
+  readonly sharedMemoryGraph: string;
+}
+
+/**
+ * Whether nothing of the asset is left in shared memory and no publish job of
+ * it is unfinished. It does not ask why the share is gone: a caller that wants
+ * expired shares only compares the time of the share as well. The lifecycle
+ * record is not asked, because the name may be in use for a new draft already.
+ */
+export async function isShareGone(store: TripleStore, share: GoneShareInput): Promise<boolean> {
+  // One after the other: a share that is still there costs one read.
+  return !await describedInSharedMemory(store, share.contextGraphId, assertSafeIri(share.kaUal), share.subGraphName)
+    && !await askOrAssume(store, `ASK { GRAPH <${assertSafeIri(share.sharedMemoryGraph)}> { ?s ?p ?o } }`)
+    && !await publishUnfinished(store, share);
+}
+
+/** The head and the operations of the asset. The clean-up keeps both for a copy that this node still owes. */
+function describedInSharedMemory(store: TripleStore, contextGraphId: string, ual: string, subGraphName?: string): Promise<boolean> {
+  return askOrAssume(store, `ASK { GRAPH <${assertSafeIri(contextGraphSharedMemoryMetaUri(contextGraphId, subGraphName))}> {
+      { <${ual}#dkg-swm-head> ?p ?o } UNION { VALUES ?ual { <${ual}> ${sparqlString(ual)} } ?operation <${DKG}kaUal> ?ual }
+    } }`);
 }
 
 /** Anything but a clear "no" counts as "yes". */
@@ -222,6 +250,8 @@ function isUnfinished(job: PersistedLiftJob): boolean {
 }
 
 /** A publish job that is under way, waits for its next attempt, or whose transaction is unaccounted for. */
-async function publishUnfinished(store: TripleStore, input: ExpiredShareInput): Promise<boolean> {
+async function publishUnfinished(
+  store: TripleStore, input: Pick<ExpiredShareInput, 'contextGraphId' | 'name' | 'subGraphName' | 'agentAddress'>,
+): Promise<boolean> {
   return (await readPublishJobs(store, input, 'publisher.expiredShare.publishJobs')).some(isUnfinished);
 }

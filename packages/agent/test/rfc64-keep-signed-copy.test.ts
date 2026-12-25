@@ -17,8 +17,11 @@ import {
 import { GraphManager, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it } from 'vitest';
+import { FinalizationHandler } from '../src/finalization-handler.js';
 import { DKGAgent } from '../src/index.js';
 import { holdsOwedSignedCopyV1 } from '../src/internal/signed-copy-retention.js';
+import { reconcileFinalizedSwmTwinFromProjection } from '../src/sync/requester/finalized-swm-twin-reconciliation.js';
+import { PUBLISHER, legacyFinalizationChain, reconcileGraphScoped } from './_helpers/graph-finalization-fixture.js';
 import { createNativeGate1FixtureOwner } from './helpers/native-gate1-fixture.js';
 import { AUTHOR, CONTEXT_GRAPH_ID as CG, SECOND_KA_ID, SECOND_KA_NUMBER, SECOND_UAL } from './helpers/native-gate1-fixture-values.js';
 
@@ -68,6 +71,16 @@ async function sign(store: OxigraphStore, quads: Quad[], version = 1, ageMs = 0,
     store, graphManager: new GraphManager(store), contextGraphId: CG, kaUal: SECOND_UAL, assertionVersion: version, shareOperationId: id,
   });
   return op;
+}
+
+/** One run of the shared-memory expiry of a Core, for shares older than a minute. */
+function expire(store: OxigraphStore): Promise<number> {
+  const quiet = () => {};
+  return DKGAgent.prototype.cleanupExpiredSharedMemory.call({
+    store, config: { nodeRole: 'core', sharedMemoryTtlMs: 60_000 }, log: { info: quiet, warn: quiet }, swmCleanupInFlight: null,
+    writeLocks: new Map(), workspaceOwnedEntities: new Map(),
+    ensureStorageAckLedgerReady: async () => true, listStorageAckLedgerNamespaces: async () => [CG],
+  } as unknown as DKGAgent);
 }
 
 /** A receiver that has applied the author's list of two assets. */
@@ -199,17 +212,11 @@ describe('a catalog row that ends while a signed copy is owed', () => {
     const { fixture, store, copy } = await twoAssets();
     const op = await sign(store, copy, 1, HOUR);
     await fixture.synchronizeAny(fixture.removalAnnouncement);
-    const quiet = () => {};
-    const expire = () => DKGAgent.prototype.cleanupExpiredSharedMemory.call({
-      store, config: { nodeRole: 'core', sharedMemoryTtlMs: 60_000 }, log: { info: quiet, warn: quiet }, swmCleanupInFlight: null,
-      writeLocks: new Map(), workspaceOwnedEntities: new Map(),
-      ensureStorageAckLedgerReady: async () => true, listStorageAckLedgerNamespaces: async () => [CG],
-    } as unknown as DKGAgent);
 
-    await expect(expire()).resolves.toBe(0);
+    await expect(expire(store)).resolves.toBe(0);
     expect(await stored(store)).toEqual(copy);
     await store.update(storageAckLedgerMarkUpdate(op, STORAGE_ACK_LEDGER_PREDICATES.unregisteredAt, new Date()));
-    await expect(expire()).resolves.toBe(1);
+    await expect(expire(store)).resolves.toBe(1);
     expect(await stored(store)).toEqual([]);
     expect(await rows(store, STORAGE_ACK_LEDGER_GRAPH, op)).toEqual([]);
   }, 30_000);
@@ -258,6 +265,54 @@ describe('telling a signed copy from another one', () => {
     await expect(holds(store, respelled)).resolves.toBe(true);
     await store.deleteByPattern({ graph: META, subject: op, predicate: `${DKG}privateMerkleRoot` });
     await expect(holds(store, respelled)).resolves.toBe(false);
+  });
+
+  /** One look at the chain for the asset, by the real handler. The chain holds `root` for it. */
+  function checkChain(store: OxigraphStore, root: Uint8Array) {
+    const block = 500, kaId = BigInt(SECOND_KA_ID);
+    const chain = legacyFinalizationChain(4, {
+      isContextGraphActiveOnChain: async () => true, getContextGraphAccessPolicy: async () => 0, getMerkleRootCount: async () => 1n,
+      getLatestMerkleRoot: async () => root, getLatestMerkleRootAuthor: async () => AUTHOR, getKAContextGraphId: async () => 42n,
+      readKnowledgeAssetVersionSnapshot: async () => ({
+        latestRoot: ethers.hexlify(root), rootCount: 1n, latestAuthor: AUTHOR, latestPublisher: PUBLISHER, blockNumber: block,
+      }),
+    });
+    const handler = new FinalizationHandler(store, chain, {
+      reconcileConfirmedGraphScopedSwmTwin: async (evidence) => {
+        await reconcileFinalizedSwmTwinFromProjection({ store, writeLocks: new Map(), evidence, retire: async ({ swmGraph }) => { await store.dropGraph(swmGraph); } });
+      },
+    });
+    return reconcileGraphScoped(handler, { kcMerkleRoot: root, batchId: kaId } as never, {
+      contextGraphId: CG, ual: SECOND_UAL, kaId, versionBlock: block, minFinalizedBlock: block,
+    });
+  }
+  const DATE = `"2026-07-20T16:18:24.000Z"^^<${XSD}dateTime>`;
+
+  it('takes a public asset over from a kept copy that the store spells in another way, and then lets the copy expire', async () => {
+    const store = open(), signed = valued(DATE);
+    await sign(store, signed, 1, HOUR);
+    const held = await stored(store);
+    expect(workspacePublicQuadsDigest(held)).not.toBe(workspacePublicQuadsDigest(signed));
+    await expect(holds(store, held)).resolves.toBe(true);
+    await expect(expire(store)).resolves.toBe(0);
+
+    await expect(checkChain(store, computeFlatKCRootV10(signed, []))).resolves.toBe('promoted');
+
+    expect(await rows(store, GRAPH.replace('/_shared_memory/', '/_verifiable_memory/'))).toEqual(await rows(store, GRAPH));
+    expect(await stored(store)).toEqual(held);
+    await expect(holds(store, held)).resolves.toBe(false);
+    await expect(expire(store)).resolves.toBe(1);
+    expect(await stored(store)).toEqual([]);
+  });
+
+  it('still owes such a copy of an asset with a private part after a look at the chain', async () => {
+    const store = open(), signed = valued(DATE), privateRoot = ethers.getBytes(ethers.id('private part'));
+    await sign(store, signed, 1, HOUR, privateRoot);
+    const held = await stored(store);
+    await expect(checkChain(store, computeFlatKCRootV10(signed, [privateRoot]))).resolves.toBe('no-swm');
+    await expect(holds(store, held)).resolves.toBe(true);
+    await expect(expire(store)).resolves.toBe(0);
+    expect(await stored(store)).toEqual(held);
   });
 
   it('answers at once beside 8,000 other signed copies, and does not read a copy without need', async () => {

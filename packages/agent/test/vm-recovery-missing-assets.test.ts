@@ -38,24 +38,27 @@ afterEach(async () => {
   await Promise.all(agents.splice(0).map((agent) => agent.stop()));
 });
 
-/** One missing asset, a sweep every minute, and what each peer answers at a given time. `streams` have the exact batch stream. */
+/** Missing assets, a sweep every minute, and what each peer answers at a given time, after `answerMs`. `streams` have the exact batch stream. */
 async function network(
-  answer: (peerId: string, elapsedMs: number) => VmRecoveryFetchAnswer = () => 'clean-absent',
-  { peers: PEERS = EIGHT_PEERS, streams = [] }: { peers?: readonly string[]; streams?: readonly string[] } = {},
+  answer: (peerId: string, elapsedMs: number, ordinal: number) => VmRecoveryFetchAnswer = () => 'clean-absent',
+  { peers: PEERS = EIGHT_PEERS, streams = [], assets = 1, answerMs = () => 0 }: {
+    peers?: readonly string[]; streams?: readonly string[]; assets?: number; answerMs?: (peerId: string) => number;
+  } = {},
 ) {
   const startedAt = Date.now();
   const elapsed = () => Date.now() - startedAt;
   const connected = new Set(PEERS);
   const unready = new Set<string>();
-  const asked: Array<{ at: number; peerId: string }> = [];
+  const asked: Array<{ at: number; peerId: string; ordinal: number }> = [];
   let looks = 0;
   const h = await createVmRecoveryHostHarness({
-    name: 'VmMissingAssets', localCgId: CG, peers: PEERS, targetCount: 1, sizingUnavailable: true,
+    name: 'VmMissingAssets', localCgId: CG, peers: PEERS, targetCount: assets, sizingUnavailable: true,
     targetForOrdinal: (ordinal) => ({ localCgId: CG, onChainCgId: '1', ordinal, kaId: String(ordinal),
       merkleRoot: 'root', reason: 'no-swm' as const, ual: buildReconciledKnowledgeAssetUal('mock:31337', ASSETS, BigInt(ordinal + 1)) }),
     onFetch: (peerId, targets, recovered) => {
-      asked.push({ at: elapsed(), peerId });
-      const given = answer(peerId, elapsed());
+      asked.push({ at: elapsed(), peerId, ordinal: targets[0]!.ordinal });
+      vi.setSystemTime(Date.now() + answerMs(peerId));
+      const given = answer(peerId, elapsed(), targets[0]!.ordinal);
       if (given === 'found') for (const target of targets) recovered.add(target.ordinal);
       return given;
     },
@@ -81,7 +84,7 @@ async function network(
   const cursor = createCursorState(0);
   const pass = (byOperator = false) => reconcileContextGraph({
     restingOrdinals: byOperator ? operatorDeps.restingOrdinals : restingOrdinals, maxOrdinalsPerPass,
-    getKCCount: async () => 1, getHeadBlock: async () => 100,
+    getKCCount: async () => assets, getHeadBlock: async () => 100,
     reconcileOrdinal: (cg, onChainCgId, ordinal, head) => { looks += 1; return h.internals.reconcileChainOrdinal(cg, onChainCgId, ordinal, head); },
     recoverPendingOrdinals: (cg, onChainCgId, targets, head) => h.internals.recoverVmReconcileBatch(cg, onChainCgId, targets, head, () => true),
     persistWatermark: () => {}, confirmationDepth: 0, log: () => {},
@@ -195,6 +198,36 @@ describe('an asset that no peer has', () => {
     net.h.internals.preferredSyncPeers.set(CG, CURATOR);
     await net.runUntil(minutes * MINUTE + UNDECIDED_PAUSE + 2 * MINUTE);
     expect(net.recovered.has(0)).toBe(true);
+  }, 60_000);
+
+  it('has its rounds and pauses in time among many others, while one Core is busy and another peer is slow to give no answer', async () => {
+    const assets = 150, peers = PEERS.slice(0, 6), [busy, silent, free] = peers, late = 15 * HOUR;
+    const net = await network((peerId, elapsed) => peerId === busy ? BUSY : peerId === silent ? 'incomplete'
+      : peerId === peers.at(-1) && elapsed >= late ? 'found' : 'clean-absent',
+    { peers, streams: peers.filter((peerId) => peerId !== silent), assets, answerMs: (peerId) => peerId === silent ? 40_000 : 3_000 });
+    await net.runUntil(late);
+    const rounds = Array.from({ length: assets }, (_, ordinal) =>
+      net.asked.filter((ask) => ask.peerId === free && ask.ordinal === ordinal && ask.at >= 3 * HOUR).map(({ at }) => at));
+    // A round is not begun again before the pause, and no pause follows another.
+    expect(Math.max(...rounds.map((at) => at.length))).toBeLessThanOrEqual(5);
+    const longest = Math.max(...rounds.flatMap((at) => at.slice(1).map((next, index) => next - at[index]! - Math.min(MAX_PAUSE, at[index]! / 2))));
+    // Beside the pause, a round over all these assets takes its time.
+    expect(longest).toBeLessThan(2 * HOUR);
+    // One that turns up is found when its pause is over.
+    await net.runUntil(late + MAX_PAUSE + HOUR);
+    expect(net.recovered.size).toBe(assets);
+  }, 60_000);
+
+  it('begins a round after each pause, also when a peer that was asked alone answers after the pause', async () => {
+    const [silent, free] = PEERS;
+    const net = await network((peerId) => peerId === silent ? 'incomplete' : 'clean-absent',
+      { peers: PEERS.slice(0, 3), answerMs: (peerId) => peerId === silent ? 10 * MINUTE : 0 });
+    await net.runUntil(60 * HOUR);
+    const rounds = net.asked.filter(({ at, peerId }) => peerId === free && at >= HOUR).map(({ at }) => at);
+    expect(rounds.length).toBeGreaterThan(8);
+    for (const [index, at] of rounds.slice(1).entries()) {
+      expect(at - rounds[index]!).toBeLessThan(Math.min(MAX_PAUSE, rounds[index]! / 2) + HOUR);
+    }
   }, 60_000);
 
   it('asks a peer that never answers about four times an hour, and the others as rarely as without it', async () => {

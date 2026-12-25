@@ -68,12 +68,15 @@ export async function laterShareOfSameVersionIsHeld(
 const contentOf = ({ publicQuadsDigest, privateMerkleRoot }: Pick<KnowledgeAssetWorkspaceHead, 'publicQuadsDigest' | 'privateMerkleRoot'>) =>
   `${publicQuadsDigest} ${privateMerkleRoot ?? ''}`.toLowerCase();
 
+/** Cores sign copies of a share, some of them long after it was made, so the earliest stamp dates it. NaN without one. */
+export const sharedAtOf = (head: KnowledgeAssetWorkspaceHead): number =>
+  Math.min(...head.operationAliases.map(alias => Number(alias.publishedAt ?? Number.NaN)));
+
 /** A newer version, or a later share under the same version. */
 function headIsNewer(head: KnowledgeAssetWorkspaceHead, descriptor: GraphScopedSwmRecoveryDescriptor): boolean {
   const [stored, served] = [BigInt(head.assertionVersion), BigInt(descriptor.assertionVersion)];
   if (stored !== served) return stored > served;
-  // Cores sign copies of a share, some of them long after it was made, so the earliest stamp dates each side.
-  const storedAt = Math.min(...head.operationAliases.map(alias => Number(alias.publishedAt ?? Number.NaN)));
+  const storedAt = sharedAtOf(head);
   const servedAt = earliestWorkspaceOperationTimestamp(
     descriptor.metadataQuads.filter(row => row.predicate === `${DKG}publishedAt`).map(row => row.object));
   if (servedAt === undefined) return false;
@@ -83,6 +86,26 @@ function headIsNewer(head: KnowledgeAssetWorkspaceHead, descriptor: GraphScopedS
   // The clean-up goes by the time of the share that the head names, so the later one stays for the same content too. A
   // publish needs to know who may read it, though: a head that does not say so is replaced.
   return head.accessPolicyExplicit && storedAt > servedAt;
+}
+
+/** The KA's stored head as every reader resolves it, or undefined without one or with a corrupt one, which proves nothing. */
+export async function resolveStoredHead(
+  store: TripleStore, contextGraphId: string, { kaUal, subGraphName }: Pick<GraphScopedSwmRecoveryDescriptor, 'kaUal' | 'subGraphName'>,
+): Promise<KnowledgeAssetWorkspaceHead | undefined> {
+  try {
+    return await resolveKnowledgeAssetWorkspaceHead({
+      store,
+      graphManager: new GraphManager(store),
+      contextGraphId,
+      kaUal,
+      subGraphName,
+      queryOptions: { priority: 'background', source: 'agent.sharedMemorySync.storedHeadProof.resolveHead' },
+    });
+  } catch (error) {
+    // A failed read is not an answer: it propagates, and the round records a materialization failure.
+    if (isKnowledgeAssetWorkspaceHeadCorruptError(error)) return undefined;
+    throw error;
+  }
 }
 
 /**
@@ -97,22 +120,7 @@ export async function newerStoredHeadIsMaterialized(
   contextGraphId: string,
   descriptor: GraphScopedSwmRecoveryDescriptor,
 ): Promise<boolean> {
-  let head: Awaited<ReturnType<typeof resolveKnowledgeAssetWorkspaceHead>>;
-  try {
-    head = await resolveKnowledgeAssetWorkspaceHead({
-      store,
-      graphManager: new GraphManager(store),
-      contextGraphId,
-      kaUal: descriptor.kaUal,
-      subGraphName: descriptor.subGraphName,
-      queryOptions: { priority: 'background', source: 'agent.sharedMemorySync.storedHeadProof.resolveHead' },
-    });
-  } catch (error) {
-    // A corrupt head proves nothing. A failed read is not an answer: it
-    // propagates, and the round records a materialization failure.
-    if (isKnowledgeAssetWorkspaceHeadCorruptError(error)) return false;
-    throw error;
-  }
+  const head = await resolveStoredHead(store, contextGraphId, descriptor);
   if (head === undefined || !headIsNewer(head, descriptor)) return false;
   // For the same content, a copy that this node could not serve is replaced by the one that the peer serves.
   if (head.assertionVersion === descriptor.assertionVersion && contentOf(head) === contentOf(descriptor)) {
@@ -124,7 +132,7 @@ export async function newerStoredHeadIsMaterialized(
   return graphHoldsContent(store, head.assertionGraph, head);
 }
 
-async function graphHoldsContent(store: TripleStore, graph: string, head: KnowledgeAssetWorkspaceHead): Promise<boolean> {
+export async function graphHoldsContent(store: TripleStore, graph: string, head: KnowledgeAssetWorkspaceHead): Promise<boolean> {
   // Bounded by one KA's graph: the same read `isGraphAssetMaterialized` makes.
   const content = await store.query(
     `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`,

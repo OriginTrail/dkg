@@ -166,6 +166,12 @@ const QUEUE_FILES: Readonly<Record<string, QueueFile>> = {
       L('claimCandidates')].sort(),
     storeCalls: ['query', 'query', 'query', 'query', 'query', 'query', 'query', 'query'],
   },
+  'packages/publisher/src/queued-publish-jobs.ts': {
+    role: 'sites',
+    labels: [],
+    storeCalls: [],
+    note: 'reads the publish jobs of one asset through the selectors, under the label and in the lane that the caller names',
+  },
   'packages/publisher/src/lift-job-listing-selectors.ts': {
     role: 'sites',
     labels: [L('listPage'), L('stats')].sort(),
