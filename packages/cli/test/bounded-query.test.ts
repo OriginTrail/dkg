@@ -772,3 +772,39 @@ it('returns a retryable 503 while a locally created graph restores its SWM autho
   expect(retry.res.statusCode).toBe(200);
   expect(execute).toHaveBeenCalledOnce();
 });
+
+it('logs a request that got no result, once a minute per graph and code, without the query', async () => {
+  let now = 0;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  const lines: string[] = [];
+  const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(chunk => { lines.push(String(chunk)); return true; });
+  const ask = async (contextGraphId: string, tookMs: number, answer: () => unknown) => {
+    const read = context({ query: async () => { now += tookMs; return answer(); } }, { contextGraphId, maxRows: 1,
+      sparql: 'SELECT ?s WHERE { ?s <urn:secret-predicate> ?o }' });
+    await handleBoundedQueryRoutes(read.ctx);
+    return JSON.parse(read.res.body).code as string | undefined;
+  };
+  const tooManyRows = () => ({ bindings: [{ s: 'urn:a' }, { s: 'urn:b' }] });
+  const storeTooLarge = () => { throw Object.assign(new Error('too large'), { code: 'STORE_RESPONSE_TOO_LARGE' }); };
+  const broken = () => { throw new Error('SELECT ?s WHERE { ?s <urn:secret-predicate> ?o } failed'); };
+  const logged = () => lines.filter(line => line.includes('Bounded query answered'))
+    .map(line => line.slice(line.indexOf('Bounded query answered')).trimEnd());
+  try {
+    expect(await ask('logged-a', 5, tooManyRows)).toBe('QUERY_RESULT_TOO_LARGE');
+    expect(await ask('logged-a', 5, storeTooLarge)).toBe('QUERY_RESULT_TOO_LARGE');
+    expect(await ask('logged-a', 7, broken)).toBe('QUERY_UNAVAILABLE');
+    expect(await ask('logged-b', 2_500, () => ({ bindings: [] }))).toBe('QUERY_DEADLINE_EXCEEDED');
+    expect(await ask('logged-a', 1, () => ({ bindings: [] }))).toBeUndefined();
+    expect(logged()).toEqual([
+      'Bounded query answered QUERY_RESULT_TOO_LARGE cg=logged-a after 5ms [WARN]',
+      'Bounded query answered QUERY_UNAVAILABLE cg=logged-a after 7ms [WARN]',
+      'Bounded query answered QUERY_DEADLINE_EXCEEDED cg=logged-b after 2500ms [WARN]',
+    ]);
+
+    now += 60_000;
+    await ask('logged-a', 3, tooManyRows);
+    expect(logged().at(-1)).toBe(
+      'Bounded query answered QUERY_RESULT_TOO_LARGE cg=logged-a after 3ms (1 more since the last warning) [WARN]');
+    expect(lines.join('')).not.toContain('secret-predicate');
+  } finally { clock.mockRestore(); stderr.mockRestore(); }
+});
