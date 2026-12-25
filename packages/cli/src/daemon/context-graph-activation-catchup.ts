@@ -78,7 +78,8 @@ const systemContextGraphs = new Set<string>(Object.values(SYSTEM_CONTEXT_GRAPHS)
 /**
  * What one catch-up did: started a job, found none wanted, could not read the
  * admission, found the subscription under its cleartext id, to catch up anew,
- * or got no answer yet for the definition of a synced graph.
+ * or got no answer yet for the definition of a synced graph, from this node's
+ * store or from the chain.
  */
 type CatchUpOutcome = 'started' | 'skipped' | 'unavailable' | 'no-definition-yet' | { readonly requeue: string };
 
@@ -324,7 +325,15 @@ async function catchUp(
   const synced = isSynced(input, contextGraphId);
   if (!wanted(input, contextGraphId, live, synced)) return 'skipped';
   if (synced) {
-    if (!(await lacksRegisteredDefinition(input, contextGraphId))) return 'skipped';
+    let lacksDefinition: boolean;
+    try {
+      lacksDefinition = await lacksRegisteredDefinition(input, contextGraphId);
+    } catch (error) {
+      // A store that is busy right after a start says nothing about the graph: look again later.
+      input.log(`[catchup] could not tell whether "${contextGraphId}" has its definition: ${error instanceof Error ? error.message : String(error)}`);
+      return 'no-definition-yet';
+    }
+    if (!lacksDefinition) return 'skipped';
     if (!definitions.graphs.has(contextGraphId) && definitions.graphs.size >= DEFINITION_LOOKUPS_PER_START) {
       if (!definitions.boundReported) {
         input.log(`[catchup] ${DEFINITION_LOOKUPS_PER_START} synced graphs had no definition here and were looked up; the next start begins at another graph`);
