@@ -6993,25 +6993,19 @@ export class DKGPublisher implements Publisher {
     }
   }
 
-  /** Load the immutable access/sub-graph identity of an existing graph KA. */
+  /**
+   * Load the immutable author and sub-graph of an existing graph KA. This runs once the chain has the update, so it asks
+   * for nothing else: a copy that came from a peer has no access rows (`resolveGraphScopedUpdateAccessMeta` settles them).
+   */
   private async readGraphKnowledgeAssetIdentity(
     metaGraph: string,
     ual: string,
-  ): Promise<{
-    accessPolicy: 'public' | 'ownerOnly' | 'allowList';
-    allowedPeers: string[];
-    publisherPeerId: string;
-    authorAddress?: string;
-    subGraphName?: string;
-  }> {
+  ): Promise<{ authorAddress?: string; subGraphName?: string }> {
     const dkg = 'http://dkg.io/ontology/';
     const result = await this.store.query(
-      `SELECT ?scopeVersion ?policy ?allowedPeer ?publisherPeerId ?attributedTo ?subGraphName WHERE {
+      `SELECT ?scopeVersion ?attributedTo ?subGraphName WHERE {
          GRAPH <${assertSafeIri(metaGraph)}> {
            OPTIONAL { <${assertSafeIri(ual)}> <${dkg}contentScopeVersion> ?scopeVersion }
-           OPTIONAL { <${assertSafeIri(ual)}> <${dkg}accessPolicy> ?policy }
-           OPTIONAL { <${assertSafeIri(ual)}> <${dkg}allowedPeer> ?allowedPeer }
-           OPTIONAL { <${assertSafeIri(ual)}> <${dkg}publisherPeerId> ?publisherPeerId }
            OPTIONAL { <${assertSafeIri(ual)}> <http://www.w3.org/ns/prov#wasAttributedTo> ?attributedTo }
            OPTIONAL { <${assertSafeIri(ual)}> <${dkg}subGraphName> ?subGraphName }
          }
@@ -7020,13 +7014,12 @@ export class DKGPublisher implements Publisher {
     if (result.type !== 'bindings' || result.bindings.length === 0) {
       throw new Error(`Graph-scoped KA update requires existing metadata for ${ual}`);
     }
-    const values = (name: string): Set<string> => new Set(
-      result.bindings
-        .map((row) => rdfLexicalValue(row[name]))
-        .filter((value): value is string => value !== undefined && value.length > 0),
-    );
     const single = (name: string, required: boolean): string | undefined => {
-      const found = values(name);
+      const found = new Set(
+        result.bindings
+          .map((row) => rdfLexicalValue(row[name]))
+          .filter((value): value is string => value !== undefined && value.length > 0),
+      );
       if (found.size > 1 || (required && found.size !== 1)) {
         throw new Error(
           `Graph-scoped KA update found ambiguous or missing ${name} metadata for ${ual}`,
@@ -7037,26 +7030,12 @@ export class DKGPublisher implements Publisher {
     if (single('scopeVersion', true) !== String(GRAPH_KA_CONTENT_SCOPE_VERSION)) {
       throw new Error(`Graph-scoped KA update requires V2 metadata for ${ual}`);
     }
-    const policy = single('policy', true);
-    if (policy !== 'public' && policy !== 'ownerOnly' && policy !== 'allowList') {
-      throw new Error(`Graph-scoped KA update has invalid access policy for ${ual}`);
-    }
-    const allowedPeers = [...values('allowedPeer')];
-    if (
-      (policy === 'allowList' && allowedPeers.length === 0)
-      || (policy !== 'allowList' && allowedPeers.length > 0)
-    ) {
-      throw new Error(`Graph-scoped KA update has inconsistent allow-list metadata for ${ual}`);
-    }
     const attributedTo = single('attributedTo', false);
     const subGraphName = single('subGraphName', false);
     const authorMatch = attributedTo
       ? /^did:dkg:agent:(0x[0-9a-f]{40})$/i.exec(attributedTo)
       : null;
     return {
-      accessPolicy: policy,
-      allowedPeers,
-      publisherPeerId: single('publisherPeerId', true)!,
       ...(authorMatch ? { authorAddress: authorMatch[1] } : {}),
       ...(subGraphName ? { subGraphName } : {}),
     };
