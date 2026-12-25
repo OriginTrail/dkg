@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { isNotYet, lexical, queryNode, sleep, type DevnetNode, type SparqlBindingCell } from './harness.js';
+import { getJson, isNotYet, lexical, queryNode, sleep, type DevnetNode, type SparqlBindingCell } from './harness.js';
 
 /** The two ways a user reads a published statement: the view by name, and a query that names no view. */
 const READINGS = [
@@ -55,6 +55,17 @@ export async function readPublishedValues(
     });
     return { reading: name, values: [...new Set(rows.map((row) => literalText(row.o)))].sort() };
   }));
+}
+
+/**
+ * How long it can take until `node` has looked at each of its graphs on the chain: four a minute, in turn (twice
+ * DKG_VM_RECONCILE_CONCURRENCY), and the first ones up to a minute after its start. A graph it has only just begun to
+ * follow waits for its turn as well.
+ */
+export async function roundOfGraphsMs(node: DevnetNode): Promise<number> {
+  const { status, json } = await getJson(node, '/api/replication/cursors');
+  if (status !== 200) throw new Error(`node${node.num} does not say which graphs it follows: HTTP ${status} ${JSON.stringify(json)}`);
+  return (Math.ceil(json.cursors.length / 4) + 2) * 60_000;
 }
 
 /**

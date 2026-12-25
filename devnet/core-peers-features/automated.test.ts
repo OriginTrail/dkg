@@ -539,7 +539,7 @@ describe('Shares — a Core that is stopped for a moment', () => {
 
   /** The whole of it with a graph of its own; `scene` is part of every name. */
   async function play(owner: busy.Author, author: busy.Author, scene: string): Promise<void> {
-    const { graph, root, beforePublish } = await busy.createHostedGraph(owner, cores(), scene);
+    const { graph, beforePublish } = await busy.createHostedGraph(owner, cores(), scene);
     // A Core that asks a peer for the graph's catalog follows the graph there from then on, and a share of that peer
     // then takes another way. So node 6 joins when every Core has asked, and none will again until the scene is over.
     await busy.untilNoCoreAsks(owner, cores(), beforePublish, SCENE_MS);
@@ -548,8 +548,8 @@ describe('Shares — a Core that is stopped for a moment', () => {
       `a Core follows the graph at node6 by now or subscribes to it, so the share took another way, ${Math.round((Date.now() - joined) / 1_000)} s after node6 joined: ${went.line}`);
     const subscribed = await subscribeToGraph(author, graph);
     expect(subscribed.status, `node6 subscribes: ${JSON.stringify(subscribed.json)}`).toBe(200);
-    await expectPublishedValues([author], { contextGraphId: graph, subject: root.subject, predicate: busy.VALUE }, [root.value]);
-    await busy.createSubGraph(author, graph);
+    // Not until the published asset is there too: with many graphs that takes node 6 minutes, and by then a Core asks.
+    await busy.untilSubGraphKnown(author, graph);
 
     const place = { contextGraphId: graph, subGraphName: busy.SUB_GRAPH };
     const asset = await busy.draft(author, place, scene);

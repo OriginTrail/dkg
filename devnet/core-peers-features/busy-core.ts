@@ -97,8 +97,18 @@ async function createPublicGraph(owner: Author, label: string): Promise<string> 
   return graph;
 }
 
-export const createSubGraph = (node: DevnetNode, graph: string): Promise<unknown> =>
+const createSubGraph = (node: DevnetNode, graph: string): Promise<unknown> =>
   post(node, '/api/sub-graph/create', { contextGraphId: graph, subGraphName: SUB_GRAPH }, `creates the sub-graph of ${graph}`);
+
+/** Waits until a node that has just subscribed knows the graph's sub-graph, so that it can write there. */
+export async function untilSubGraphKnown(node: DevnetNode, graph: string): Promise<void> {
+  let last = '';
+  await waitFor(`node${node.num} knows the sub-graph of ${graph}`, 60_000, 500, async () => {
+    const answer = await getJson(node, `/api/sub-graph/list?contextGraphId=${encodeURIComponent(graph)}`);
+    last = says(answer);
+    return answer.status === 200 && (answer.json.subGraphs as any[]).some((row) => row.name === SUB_GRAPH) ? true : null;
+  }).catch((err: Error) => { throw notRun(`${err.message}; last answer: ${last}`); });
+}
 
 // ───────────────────────────── assets ─────────────────────────────
 
@@ -171,7 +181,7 @@ async function untilHosted(cores: readonly DevnetNode[], graph: string): Promise
  * graph that it finds in its store before it hosts it, and it looks after each sync with a peer that connected. One
  * that hosts the graph already leaves it at that. So when a Core was faster than the publish, a new graph is made.
  */
-export async function createHostedGraph(owner: Author, cores: readonly DevnetNode[], label: string): Promise<{ graph: string; root: Asset; beforePublish: Map<number, number> }> {
+export async function createHostedGraph(owner: Author, cores: readonly DevnetNode[], label: string): Promise<{ graph: string; beforePublish: Map<number, number> }> {
   for (let attempt = 1; attempt <= 5; attempt += 1) {
     const graph = await createPublicGraph(owner, `${label}-${attempt}`);
     const root = await draft(owner, { contextGraphId: graph }, `${label}-root-${attempt}`);
@@ -179,7 +189,7 @@ export async function createHostedGraph(owner: Author, cores: readonly DevnetNod
     const beforePublish = markLogs();
     await publish(owner, root);
     const subscribed = await untilHosted(cores, graph);
-    if (subscribed.length === 0) return { graph, root, beforePublish };
+    if (subscribed.length === 0) return { graph, beforePublish };
     say(`node ${subscribed.join(', ')} subscribes to ${graph}; another graph is made`);
   }
   throw notRun('each of five new graphs had a Core that subscribed to it before it hosted it');

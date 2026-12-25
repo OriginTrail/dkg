@@ -47,6 +47,7 @@ import {
   type DevnetNode,
   type DevnetState,
 } from '../_bootstrap/harness';
+import { roundOfGraphsMs } from '../_bootstrap/published-values';
 import { answerText, COMPLETION_TOKENS, PROMPT_TOKENS, startBackendStub, type BackendStub } from './backend-stub';
 import {
   MARKETPLACE as M,
@@ -277,7 +278,8 @@ describe.sequential('the marketplace on devnet nodes', () => {
       expect(saved.restartNeeded).toBe(true);
       await restartNode(node.num);
       await waitForMarketplace(node, { buying: true });
-      const catalog = await waitFor(`node${node.num} lists the service with no epoch`, LISTING_TIMEOUT_MS, 3_000, async () => {
+      // It follows the marketplace's graph only since this start, and may look at all its other graphs before.
+      const catalog = await waitFor(`node${node.num} lists the service with no epoch`, LISTING_TIMEOUT_MS + await roundOfGraphsMs(node), 3_000, async () => {
         const c = await api(node, 'GET', `${M}/catalog`);
         return (c.json?.services ?? []).some((s: any) => s.serviceId === SERVICE_NOW) ? c.json : null;
       });
@@ -295,7 +297,7 @@ describe.sequential('the marketplace on devnet nodes', () => {
       await waitFor(`node${node.num} no longer lists the service with no epoch`, LISTING_TIMEOUT_MS, 3_000, async () =>
         (await catalogOf(node)).services.some((s: any) => s.serviceId === SERVICE_NOW) ? null : true);
     }
-  }, 4 * LISTING_TIMEOUT_MS + 480_000);
+  }, 4 * LISTING_TIMEOUT_MS + 2 * 900_000 + 480_000);
 
   step('1c. in the next epoch the seller lists both services, and both buyers see the offers; a service from the epoch that ended is refused', async () => {
     await warpToEpoch(state, chain.chronos, E + 1);
