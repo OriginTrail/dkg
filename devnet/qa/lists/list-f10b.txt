@@ -1,0 +1,9 @@
+# The scripts that replace the big old ones.
+devnet 6 DEVNET_ENABLE_PUBLISHER=1
+run subgraphs-and-messages 1200 ./scripts/devnet-test-subgraphs-and-messages.mjs
+run ownership-and-fees 1200 ./scripts/devnet-test-ownership-and-fees.mjs
+run epcis 1500 ./scripts/devnet-test-epcis.mjs
+run swm-late-joiner-subgraph 900 ./scripts/devnet-test-swm-late-joiner-subgraph.sh
+run private-cg-membership-recovery 1500 ./scripts/devnet-test-private-cg-membership-recovery.mjs
+run edge-update-flow 1200 pnpm test:devnet:edge-update-flow
+run devnet-soak-rs 2700 ./scripts/devnet-soak-rs.sh 1 1200
