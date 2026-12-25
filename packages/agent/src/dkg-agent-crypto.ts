@@ -3073,10 +3073,10 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
   async decryptWorkspacePayloadWithSenderKey(this: DKGAgent,
     message: SwmSenderKeyMessageMsg, contextGraphId: string, ctx: OperationContext,
   ): Promise<Uint8Array> {
-    let plaintext!: Uint8Array;
-    await this.receiveWorkspacePayloadWithSenderKey(message, contextGraphId, ctx, async bytes => {
-      plaintext = bytes; return { applied: true };
-    });
+    let plaintext: Uint8Array | undefined;
+    await this.receiveWorkspacePayloadWithSenderKey(message, contextGraphId, ctx, async bytes => { plaintext = bytes; return { applied: true }; });
+    // A share that was applied before is not opened again.
+    if (!plaintext) throw new Error(`Sender Key replay rejected for index ${uint64ForProto(message.messageIndex)}`);
     return plaintext;
   }
 
