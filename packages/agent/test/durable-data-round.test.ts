@@ -1,3 +1,8 @@
+import { ContextGraphResolveMethods } from '../src/dkg-agent-cg-resolve.js';
+import { registerTestSyncHandler, TEST_SYNC_PROTOCOL } from './_helpers/sync-responder.js';
+import { parseAndFilterNQuads } from '../src/sync-verify-worker-impl.js';
+import { runDurableSync, type DurableSyncContext } from '../src/sync/requester/durable-sync.js';
+import { uniformDurableSyncBudget } from './durable-sync-test-helpers.js';
 import { describe, expect, it, vi } from 'vitest';
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import type { Quad } from '@origintrail-official/dkg-storage';
@@ -12,6 +17,12 @@ import {
 } from '../src/sync/requester/durable-data-round.js';
 import { planBoundedGraphScopedDurableBatch } from '../src/sync/durable-integrity.js';
 import { estimateQuadHeapBytes } from '../src/sync/memory-telemetry.js';
+import { DKGNode, ProtocolRouter } from '@origintrail-official/dkg-core';
+import { multiaddr } from '@multiformats/multiaddr';
+import { encodeSyncRefusal, formatSyncNotServable } from '../src/sync/not-servable.js';
+import { OxigraphStore, StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
+import { createSyncResponderCooling, SyncCoolingFailure } from '../src/sync/responder/serve-cooling.js';
+import { SyncPeerGraphHeldError, trackSyncWalk, SyncPeerGraphHolds } from '../src/sync/requester/peer-graph-holds.js';
 import { fetchSyncPages, type SyncPageProgress } from '../src/sync/requester/page-fetch.js';
 
 const CG_ID = 'durable-round-cg';
@@ -147,6 +158,43 @@ function dataFetchParams(
     logDebug: () => {},
     ...overrides,
   };
+}
+
+function settleDelta(
+  params: Parameters<typeof fetchSyncPages>[0],
+  graphs = [CG_ID],
+  visited: string[] = [],
+  stored: Quad[] = [],
+) {
+  const checkpoints = params.checkpointStore;
+  const context: DurableSyncContext = {
+    ctx: params.ctx, remotePeerId: params.remotePeerId, contextGraphIds: graphs,
+    stopOnBackoffWorthyFailure: true, sinceBatchIdFor: () => '5',
+    durableSyncBudget: uniformDurableSyncBudget(() => Date.now() + 120_000),
+    fetchSyncPages: async ({ phase, contextGraphId, sinceBatchId }) => {
+      if (phase === 'data') {
+        visited.push(contextGraphId);
+        if (contextGraphId === CG_ID) {
+          expect(sinceBatchId).toBe('5');
+          return fetchSyncPages(params);
+        }
+      }
+      return {
+        quads: [], bytesReceived: 0, resumedFromOffset: 0, nextOffset: 0,
+        checkpointKey: contextGraphId + phase, completed: true, timedOut: false,
+      };
+    },
+    processDurableBatchInWorker: async data => ({
+      verifiedData: data, verifiedMeta: [], consumedUnpersistedMetaTriples: 0,
+      totalFetchedDataQuads: data.length, totalFetchedMetaQuads: 0,
+      rejectedKcs: 0, emptyResponses: 0, metaOnlyResponses: 0, verifiedPrivateOnlyResponses: 0, dataRejectedMissingMeta: 0,
+    }),
+    storeInsert: async ({ quads }) => { stored.push(...quads); },
+    deleteCheckpoint: key => checkpoints.delete(key),
+    setCheckpoint: (key, checkpoint) => checkpoints.set(key, checkpoint.offset, Date.now(), checkpoint.responderSessionOffset),
+    logDebug: () => {}, logInfo: () => {}, logWarn: () => {},
+  };
+  return runDurableSync(context);
 }
 
 describe('full-graph durable data round boundary', () => {
@@ -375,10 +423,11 @@ describe('full-graph durable data round boundary', () => {
       .toBeLessThan(manifest.manifestRowCount);
   });
 
-  it.each(['complete', 'bounded', 'transport', 'abort', 'parse'] as const)(
+  it.each(['complete', 'bounded', 'transport', 'refused', 'abort', 'parse'] as const)(
     'retains the verified raw cursor before settlement after %s fetch', async (ending) => {
       const responder = syntheticResponder(syntheticManifest(6, 5));
       const checkpointStore = new MemorySyncCheckpointStore();
+      const holds = new SyncPeerGraphHolds({ now: () => 100, random: () => 0 });
       const remotePeerId = `${PEER}-unsettled-${ending}`;
       const key = getSyncCheckpointKey(remotePeerId, CG_ID, false, 'data');
       checkpointStore.setManifestBoundOffset(key, 5, DIGEST, Date.now(), PREFIX);
@@ -388,14 +437,16 @@ describe('full-graph durable data round boundary', () => {
       let calls = 0;
       const pending = fetchSyncPages(dataFetchParams(responder, {
         remotePeerId, checkpointStore, manifestDigest: DIGEST,
+        pageHold: trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false }).page,
         manifestPrefixDigestAtOffset: () => PREFIX, syncPageSize: 5, signal: controller.signal,
         shouldStopAfterPage: ending === 'bounded' ? () => true : undefined,
         send: async (...args) => {
           if (++calls === 2) {
+            if (ending === 'refused') throw new Error(formatSyncNotServable('too-large', 25 * 60_000));
             if (ending === 'transport') throw new Error('stream reset');
             if (ending === 'abort') { controller.abort(new Error('caller cancelled')); throw controller.signal.reason; }
           }
-          return responder.send(...args);
+          return responder.send(args[0], args[1], args[2]);
         },
         parseAndFilter: async (text) => {
           if (calls === 2 && ending === 'parse') throw new Error('invalid page');
@@ -409,11 +460,402 @@ describe('full-graph durable data round boundary', () => {
         expect(result.rawResumedFromOffset).toBe(7);
         expect(result.rawNextOffset).toBeGreaterThan(7);
         expect(result.completed).toBe(ending === 'complete');
+
+        if (ending === 'refused') {
+          expect(result.quads.length).toBeGreaterThan(0);
+          expect(holds.current({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'full', stage: 'continuation' })).toMatchObject({ reason: 'too-large', refusals: 1, heldUntil: 100 + 25 * 60_000 });
+        } else {
+          expect(holds.snapshot()).toEqual([]);
+        }
       }
       expect(checkpointStore.get(key)).toMatchObject({ offset: 5, responderSessionOffset: 7,
         manifestDigest: DIGEST, manifestPrefixDigest: PREFIX, responderSessionId: 'stored-session' });
     },
   );
+
+  it('negotiates a real delta continuation refusal over the one-shot router', async () => {
+    const store = new OxigraphStore();
+    const client = new DKGNode({ listenAddresses: ['/ip4/127.0.0.1/tcp/0'], enableMdns: false });
+    const server = new DKGNode({ listenAddresses: ['/ip4/127.0.0.1/tcp/0'], enableMdns: false });
+    try {
+      const graph = `did:dkg:context-graph:${CG_ID}/context/1`;
+      await store.insert(rowsOf(0, 12).map(row => ({ ...row, graph })));
+      await Promise.all([client.start(), server.start()]);
+      const router = new ProtocolRouter(client);
+      const target = new ProtocolRouter(server);
+      await client.libp2p.dial(multiaddr(server.multiaddrs.find(a => a.includes('/tcp/'))!));
+      const api = ContextGraphResolveMethods.prototype;
+      const agent = Object.assign(Object.create(api), {
+        peerId: client.peerId, chain: {}, isPrivateContextGraph: async () => false,
+        subscribedContextGraphs: new Map([[CG_ID, { synced: true, metaSynced: true }]]),
+        hasConfirmedMetaState: async () => true, findLocalAgentForContextGraph: async () => undefined,
+      });
+      const parsed: ReturnType<typeof api.parseSyncRequest>[] = [];
+      const responder = registerTestSyncHandler(store, {
+        parseSyncRequest: bytes => {
+          const request = api.parseSyncRequest.call(agent, bytes);
+          parsed.push(request);
+          return request;
+        },
+      });
+      const listing = vi.spyOn(store, 'listGraphs');
+      vi.useFakeTimers({ toFake: ['Date'] });
+      target.register(TEST_SYNC_PROTOCOL, async (bytes, peer) => {
+        if (parsed.length === 1) {
+          // Expire only the graph list memo. The responder session is live.
+          vi.setSystemTime(Date.now() + 11_000);
+          listing.mockRejectedValueOnce(new StoreOperationTimeoutError({
+            backend: 'oxigraph-server', operation: 'query', storeOperation: 'query', timeoutMs: 30_000,
+          }));
+        }
+        return new TextEncoder().encode(await responder.invokeBytes(bytes, peer.toString()));
+      });
+      const holds = new SyncPeerGraphHolds();
+      const result = await fetchSyncPages(dataFetchParams(syntheticResponder(syntheticManifest(1, 12)), {
+        remotePeerId: server.peerId, protocolSync: TEST_SYNC_PROTOCOL, sinceBatchId: '5', syncPageSize: 5,
+        forceFreshSession: true, syncPageRetryAttempts: 3,
+        pageHold: trackSyncWalk(holds, server.peerId, CG_ID, { phase: 'data', includeSharedMemory: false, sinceBatchId: '5' }).page,
+        buildSyncRequest: api.buildSyncRequest.bind(agent),
+        parseAndFilter: async (...args) => parseAndFilterNQuads(...args),
+        send: (peer, protocol, data) => router.send(peer, protocol, data, { payloadReuse: 'single-use' }),
+      }));
+      expect(result).toMatchObject({ completed: false, nextOffset: 5 });
+      expect(parsed.map(p => p.offset)).toEqual([0, 5]);
+      expect(parsed[0]?.syncSessionId).toBeTruthy();
+      expect(parsed[1]).toMatchObject({
+        phase: 'data', sinceBatchId: '5', syncSessionId: parsed[0]!.syncSessionId, refusalV1: true,
+      });
+      expect(holds.current({ peerId: server.peerId, contextGraphId: CG_ID, phase: 'data', selection: 'batch', stage: 'continuation' }))
+        .toMatchObject({ reason: 'store-deadline', heldUntil: Date.now() + 60_000 });
+      expect(holds.current({ peerId: server.peerId, contextGraphId: CG_ID, phase: 'data', selection: 'batch', stage: 'start' })).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      await Promise.allSettled([client.stop(), server.stop(), store.close()]);
+    }
+  }, 30_000);
+
+  it('distinguishes a one-shot refusal from a bare reset after a successful page', async () => {
+    const [client, server] = [0, 1].map(() => new DKGNode({
+      listenAddresses: ['/ip4/127.0.0.1/tcp/0'], enableMdns: false,
+    }));
+    try {
+      await Promise.all([client.start(), server.start()]);
+      const router = new ProtocolRouter(client);
+      const target = new ProtocolRouter(server);
+      await client.libp2p.dial(multiaddr(server.multiaddrs.find(a => a.includes('/tcp/'))!));
+      for (const refused of [true, false]) {
+        const responder = syntheticResponder(syntheticManifest(6, 5));
+        const protocolSync = `/dkg/test/one-shot/${refused}`;
+        const offsets: number[] = [];
+        target.register(protocolSync, async (bytes, peer) => {
+          offsets.push(JSON.parse(new TextDecoder().decode(bytes)).offset);
+          if (!responder.requests.length) return responder.send(peer.toString(), protocolSync, bytes);
+          if (!refused) throw new Error('stream reset');
+          return encodeSyncRefusal({ reason: 'too-large', retryAfterMs: 900_000 });
+        });
+        const holds = new SyncPeerGraphHolds();
+        const pending = fetchSyncPages(dataFetchParams(responder, {
+          remotePeerId: server.peerId, syncPageSize: 5, protocolSync, forceFreshSession: true, syncPageRetryAttempts: 3,
+          pageHold: trackSyncWalk(holds, server.peerId, CG_ID, { phase: 'data', includeSharedMemory: false }).page,
+          send: (peer, protocol, data) => router.send(peer, protocol, data, { payloadReuse: 'single-use' }),
+        }));
+
+        expect(await pending).toMatchObject({ completed: false, nextOffset: 5, timedOut: !refused });
+        expect(holds.snapshot()).toHaveLength(refused ? 1 : 0);
+        expect(offsets).toEqual(refused ? [0, 5] : [0, 5, 5, 5]);
+      }
+    } finally {
+      await Promise.allSettled([client.stop(), server.stop()]);
+    }
+  }, 30_000);
+
+  it('resumes a batch-ID walk after the first advertised cooldown, before session expiry', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const responder = syntheticResponder(syntheticManifest(6, 5));
+      const remotePeerId = PEER + '-delta';
+      const checkpointStore = new MemorySyncCheckpointStore();
+      let token: string | undefined;
+      const expires = Date.now() + 600_000;
+      const params: Partial<Parameters<typeof fetchSyncPages>[0]> = {
+        remotePeerId, checkpointStore, sinceBatchId: '5', syncPageSize: 5,
+        buildSyncRequest: async (cg, offset, limit, _swm, _peer, _phase, _ref, _batch, session) => {
+          if (offset === 0) {
+            expect(token).toBeUndefined();
+            expect(session).toBeTruthy();
+            token = session;
+          } else if (!token || token !== session || Date.now() >= expires) {
+            throw new Error('unknown or expired responder token');
+          }
+          return responder.buildSyncRequest(cg, offset, limit);
+        },
+      };
+      const cooling = createSyncResponderCooling({ logWarn: () => {} });
+      const key = getSyncCheckpointKey(remotePeerId, CG_ID, false, 'data', undefined, '5');
+      const holds = new SyncPeerGraphHolds();
+      params.pageHold = trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false, sinceBatchId: '5' }).page;
+      let calls = 0;
+      const pending = settleDelta(dataFetchParams(responder, {
+        ...params,
+        send: async (...args) => {
+          if (++calls === 2) {
+            vi.setSystemTime(Date.now() + 5_000);
+            let frame: Uint8Array | undefined;
+            await cooling.run({ phase: 'data', stage: 'continuation', selection: 'delta', plane: 'durable', contextGraphId: CG_ID },
+              async () => { throw new StoreOperationTimeoutError({
+                backend: 'oxigraph-server', operation: 'query', storeOperation: 'query', timeoutMs: 30_000,
+              }); }).catch(error => {
+                if (!(error instanceof SyncCoolingFailure)) throw error;
+                frame = encodeSyncRefusal(error.refusal);
+              });
+            return frame!;
+          }
+          vi.setSystemTime(Date.now() + 10_000);
+          return responder.send(args[0], args[1], args[2]);
+        },
+      }));
+
+      const first = await pending;
+      expect(first.complete).toBe(false);
+      expect(checkpointStore.get(key)).toMatchObject({ offset: 5, responderSessionOffset: 5, responderSessionId: token });
+      expect(holds.current({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'batch', stage: 'continuation' })?.heldUntil).toBe(Date.now() + 60_000);
+      expect(checkpointStore.get(key)?.responderSessionExpiresAtMs).toBe(expires);
+      expect(holds.current({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'batch', stage: 'continuation' })).toBeDefined();
+      vi.setSystemTime(Date.now() + 60_000);
+      expect(holds.current({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'batch', stage: 'continuation' })).toBeUndefined();
+      responder.requests.length = 0;
+      const resumed = await settleDelta(dataFetchParams(responder, params));
+      expect(resumed.resumedPhases).toBe(1);
+      expect(responder.requests[0]!.offset).toBe(5);
+      expect(resumed.complete).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rechecks graph holds between physical attempts', async () => {
+    const responder = syntheticResponder(syntheticManifest(6, 5));
+    const holds = new SyncPeerGraphHolds();
+    const remotePeerId = PEER + '-retry';
+    const pageHold = trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false }).page;
+    let sent = 0;
+    const ready = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const walk = fetchSyncPages(dataFetchParams(responder, {
+      remotePeerId, pageHold, syncPageSize: 5, syncPageRetryAttempts: 3,
+      buildSyncRequest: async (cg, offset, limit) => {
+        if (sent === 2) { ready.resolve(); await resume.promise; }
+        return responder.buildSyncRequest(cg, offset, limit);
+      },
+      send: async (peer, protocol, bytes) => {
+        if (++sent === 1) return responder.send(peer, protocol, bytes);
+        throw new Error('stream reset');
+      },
+    }));
+    await ready.promise;
+    holds.refused({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'full', stage: 'continuation' }, { reason: 'store-deadline' });
+    resume.resolve();
+    const result = await walk;
+    expect(result).toMatchObject({ completed: false, timedOut: false, heldContinuation: true, nextOffset: 5 });
+    expect(sent).toBe(2);
+  });
+
+  it.each(['refusal', 'transport'])('accounts for a first-page %s across graphs', async mode => {
+    const responder = syntheticResponder(syntheticManifest(6, 5));
+    const holds = new SyncPeerGraphHolds();
+    const remotePeerId = PEER + '-initial-' + mode;
+    const pageHold = trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false, sinceBatchId: '5' }).page;
+    const visited: string[] = [];
+    const round = await settleDelta(dataFetchParams(responder, {
+      remotePeerId, pageHold, sinceBatchId: '5', syncPageRetryAttempts: 1,
+      send: async () => {
+        if (mode === 'transport') throw new Error('stream reset');
+        return encodeSyncRefusal({ reason: 'store-deadline' });
+      },
+    }), [CG_ID, 'another-graph'], visited);
+    expect(round.backoffWorthyFailures).toBe(mode === 'transport' ? 1 : 0);
+    if (mode === 'refusal') expect(visited).toEqual([CG_ID, 'another-graph']);
+  });
+
+  it('a continuation hold accepts offset zero and prevents the next send', async () => {
+    const responder = syntheticResponder(syntheticManifest(6, 5));
+    const holds = new SyncPeerGraphHolds();
+    const remotePeerId = `${PEER}-held`;
+    holds.refused({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'full', stage: 'continuation' }, { reason: 'store-deadline' });
+    const pageHold = trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false }).page;
+    const prefix = await fetchSyncPages(dataFetchParams(responder, { remotePeerId, pageHold, syncPageSize: 5 }));
+    expect(prefix).toMatchObject({ completed: false, timedOut: false, heldContinuation: true, nextOffset: 5 });
+    expect(responder.requests.map(request => request.offset)).toEqual([0]);
+  });
+
+  it.each(['local', 'wire'])('settles a %s held continuation and continues to the next graph without peer backoff', async mode => {
+    const responder = syntheticResponder(syntheticManifest(6, 5));
+    const holds = new SyncPeerGraphHolds();
+    const remotePeerId = PEER + '-held-delta';
+    if (mode === 'local') holds.refused({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'batch', stage: 'continuation' }, { reason: 'store-deadline' });
+    const pageHold = trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false, sinceBatchId: '5' }).page;
+    const params = dataFetchParams(responder, { remotePeerId, pageHold, syncPageSize: 5, sinceBatchId: '5',
+      send: async (peer, protocol, bytes) => responder.requests.length
+        ? encodeSyncRefusal({ reason: 'store-deadline' }) : responder.send(peer, protocol, bytes),
+    });
+    const visited: string[] = [];
+    const stored: Quad[] = [];
+    const save = params.checkpointStore.set.bind(params.checkpointStore);
+    const key = getSyncCheckpointKey(remotePeerId, CG_ID, false, 'data', undefined, '5');
+    const subjects = Array.from({ length: 5 }, (_, i) => `urn:durable-round:subject:${i}`);
+    const beforeSave: string[][] = [];
+    vi.spyOn(params.checkpointStore, 'set').mockImplementation((...args) => {
+      if (args[0] === key && args[1] === 5) beforeSave.push(stored.map(quad => quad.subject));
+      return save(...args);
+    });
+    const round = await settleDelta(params, [CG_ID, 'another-graph'], visited, stored);
+    expect(beforeSave).toEqual([subjects]);
+    expect(stored.map(quad => quad.subject)).toEqual(subjects);
+    expect(visited).toEqual([CG_ID, 'another-graph']);
+    expect(round).toMatchObject({ complete: false, timedOutPhases: 0, backoffWorthyFailures: 0 });
+    expect(params.checkpointStore.get(getSyncCheckpointKey(remotePeerId, CG_ID, false, 'data', undefined, '5')))
+      .toMatchObject({ offset: 5, responderSessionOffset: 5 });
+  });
+
+  it('replays uncommitted delta rows with the same token after a refusal and a failed insert', async () => {
+    const responder = syntheticResponder(syntheticManifest(6, 5));
+    const remotePeerId = PEER + '-failed-delta';
+    const key = getSyncCheckpointKey(remotePeerId, CG_ID, false, 'data', undefined, '5');
+    const checkpointStore = new MemorySyncCheckpointStore();
+    const token = 'uncommitted-delta';
+    checkpointStore.set(key, 5, Date.now(), 5);
+    checkpointStore.setResponderSession(key, token, Date.now() + 480_000, Date.now(), undefined, undefined, 5);
+    const attempts: Array<[number, string | undefined]> = [];
+    const params = dataFetchParams(responder, {
+      remotePeerId, checkpointStore, sinceBatchId: '5', syncPageSize: 5,
+      buildSyncRequest: async (cg, offset, limit, _swm, _peer, _phase, _ref, _batch, session) => {
+        attempts.push([offset, session]);
+        return responder.buildSyncRequest(cg, offset, limit);
+      },
+      send: async (peer, protocol, bytes) => attempts.length === 2
+        ? encodeSyncRefusal({ reason: 'store-deadline' }) : responder.send(peer, protocol, bytes),
+    });
+    const stored: Quad[] = [];
+    const insert = vi.spyOn(stored, 'push').mockImplementationOnce(() => { throw new Error('insert failed'); });
+    await settleDelta(params, [CG_ID], [], stored);
+    expect(insert).toHaveBeenCalledOnce();
+    expect(stored).toHaveLength(0);
+    expect(checkpointStore.get(key)).toMatchObject({ offset: 5, responderSessionOffset: 5, responderSessionId: token });
+    await settleDelta(params, [CG_ID], [], stored);
+    expect(attempts.slice(0, 3)).toEqual([[5, token], [10, token], [5, token]]);
+    expect(stored[0]?.subject).toBe('urn:durable-round:subject:5');
+  });
+
+  it.each(['held', 'refused'])('keeps a saved delta cursor on the first resumed page (%s)', async mode => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const remotePeerId = PEER + '-resume-' + mode;
+      const key = getSyncCheckpointKey(remotePeerId, CG_ID, false, 'data', undefined, '5');
+      const checkpointStore = new MemorySyncCheckpointStore();
+      const expiry = Date.now() + 480_000;
+      const token = 'existing-delta-' + mode;
+      checkpointStore.set(key, 5, Date.now(), 5);
+      checkpointStore.setResponderSession(key, token, expiry, Date.now(), undefined, undefined, 5);
+      const holds = new SyncPeerGraphHolds();
+      const responder = syntheticResponder(syntheticManifest(3, 5));
+      const refusal = { reason: 'store-deadline' as const, retryAfterMs: 60_000 };
+      if (mode === 'held') holds.refused({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'batch', stage: 'continuation' }, refusal, expiry - 1000);
+      const attempts: Array<[number, string | undefined]> = [];
+      const params = dataFetchParams(responder, {
+        checkpointStore, remotePeerId, sinceBatchId: '5', syncPageSize: 5,
+        pageHold: trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false, sinceBatchId: '5' }).page,
+        buildSyncRequest: async (cg, offset, limit, _swm, _peer, _phase, _ref, _batch, session) => {
+          attempts.push([offset, session]);
+          return responder.buildSyncRequest(cg, offset, limit);
+        },
+        send: async () => encodeSyncRefusal(refusal),
+      });
+      await expect(fetchSyncPages(params)).rejects.toThrow();
+      expect(holds.current({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'batch', stage: 'continuation' })?.heldUntil).toBe(Date.now() + 60_000);
+      expect(attempts).toEqual(mode === 'held' ? [] : [[5, token]]);
+      expect(checkpointStore.get(key)).toMatchObject({
+        offset: 5, responderSessionOffset: 5, responderSessionId: token, responderSessionExpiresAtMs: expiry,
+      });
+      vi.setSystemTime(Date.now() + 60_000);
+      attempts.length = 0;
+      const next = await fetchSyncPages({ ...params, deadline: Date.now() + 60_000, send: responder.send });
+      expect(next.completed).toBe(true);
+      expect(attempts[0]).toEqual([5, token]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([true, false])('preserves the saved checkpoint if held before construction=%s', async early => {
+    const remotePeerId = PEER + '-fresh-held';
+    const checkpointStore = new MemorySyncCheckpointStore();
+    const key = getSyncCheckpointKey(remotePeerId, CG_ID, false, 'data');
+    checkpointStore.setManifestBoundOffset(key, 5, DIGEST, Date.now(), PREFIX);
+    checkpointStore.setResponderSession(key, 'stored-session', Date.now() + 60_000, Date.now(), DIGEST, PREFIX, 7);
+    const saved = { ...checkpointStore.get(key) };
+    const holds = new SyncPeerGraphHolds();
+    const hold = () => holds.refused({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'full', stage: 'start' },
+      { reason: 'store-deadline' });
+    const responder = syntheticResponder(syntheticManifest(3, 5));
+    if (early) hold();
+    const ready = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const pending = fetchSyncPages(dataFetchParams(responder, {
+      remotePeerId, checkpointStore, forceFreshSession: true,
+      pageHold: trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false }).page,
+      buildSyncRequest: async (cg, offset, limit) => {
+        ready.resolve(); await resume.promise;
+        return responder.buildSyncRequest(cg, offset, limit);
+      },
+    }));
+    if (!early) {
+      await ready.promise;
+      hold();
+      resume.resolve();
+    }
+    await expect(pending).rejects.toBeInstanceOf(SyncPeerGraphHeldError);
+    expect(responder.requests).toHaveLength(0);
+    expect(checkpointStore.get(key)).toEqual(saved);
+  });
+
+  it.each(['denied', 'malformed', 'accepted', 'empty'])('settles a DATA probe only on accepted input (%s)', async mode => {
+    let now = 0;
+    const holds = new SyncPeerGraphHolds({ now: () => now, baseMs: 10, random: () => 0 });
+    const remotePeerId = PEER + '-probe-' + mode;
+    const target = { peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'full', stage: 'start' } as const;
+    holds.refused(target, { reason: 'store-deadline' });
+    now = 10;
+    const responder = syntheticResponder(syntheticManifest(1, 5));
+    const attempt = fetchSyncPages(dataFetchParams(responder, {
+      remotePeerId, pageHold: trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false }).page,
+      send: mode === 'malformed' ? async () => new TextEncoder().encode('garbage') : mode === 'denied' || mode === 'empty'
+        ? async () => new TextEncoder().encode(mode === 'denied' ? '#DENIED' : '') : responder.send,
+      parseAndFilter: mode === 'malformed' ? async (...args) => parseAndFilterNQuads(...args) : responder.parseAndFilter,
+    }));
+    const failed = mode === 'denied' || mode === 'malformed';
+    if (failed) await expect(attempt).rejects.toThrow();
+    else await expect(attempt).resolves.toMatchObject({ completed: true });
+    expect(holds.refused(target, { reason: 'store-deadline' })?.refusals).toBe(failed ? 2 : 1);
+  });
+
+  it('clears a served start and protects a newer overlapping refusal', async () => {
+    let now = 10;
+    const holds = new SyncPeerGraphHolds({ now: () => now, baseMs: 10, random: () => 0 });
+    const peer = `${PEER}-new`;
+    const refuse = () => holds.refused({ peerId: peer, contextGraphId: CG_ID, phase: 'data', selection: 'full', stage: 'start' }, { reason: 'store-deadline' });
+    const page = trackSyncWalk(holds, peer, CG_ID, { phase: 'data', includeSharedMemory: false }).page!;
+    refuse();
+    now += 10;
+    page(5).served();
+    expect(refuse()?.refusals).toBe(2);
+    now += 20;
+    page(0).served();
+    page(5).served();
+    expect(refuse()?.refusals).toBe(1);
+    now += 10;
+    const admitted = page(0);
+    refuse();
+    admitted.served();
+    expect(holds.current({ peerId: peer, contextGraphId: CG_ID, phase: 'data', selection: 'full', stage: 'start' })?.refusals).toBe(2);
+  });
 
   it('primes a fresh responder session to a proven boundary whose token is gone', async () => {
     const rowsPerGraph = 5;
@@ -421,20 +863,54 @@ describe('full-graph durable data round boundary', () => {
     const responder = syntheticResponder(manifest);
     const checkpointStore = new MemorySyncCheckpointStore();
     const remotePeerId = `${PEER}-prime`;
+    let now = 10;
+    const holds = new SyncPeerGraphHolds({ now: () => now, baseMs: 10, random: () => 0 });
+    const pageHold = trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false }).page;
     const checkpointKey = getSyncCheckpointKey(remotePeerId, CG_ID, false, 'data');
     // A verified boundary of this generation, written without a responder
     // token (an expired session, a restart, or another peer's prefix).
     checkpointStore.setManifestBoundOffset(checkpointKey, 15, DIGEST, Date.now(), PREFIX);
     const info: string[] = [];
+    holds.refused({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'full', stage: 'start' }, { reason: 'store-deadline' });
+    await expect(fetchSyncPages(dataFetchParams(responder, {
+      remotePeerId, checkpointStore, pageHold, manifestDigest: DIGEST,
+      manifestPrefixDigestAtOffset: offset => offset === 15 ? PREFIX : undefined,
+    }))).rejects.toBeInstanceOf(SyncPeerGraphHeldError);
+    expect(responder.requests).toHaveLength(0);
+    expect(checkpointStore.get(checkpointKey)?.offset).toBe(15);
+    expect(checkpointStore.get(checkpointKey)?.responderSessionId).toBeUndefined();
+    now += 10;
+    const sessions: [number, string | undefined][] = [];
+    const capture: Parameters<typeof fetchSyncPages>[0]['buildSyncRequest'] = async (cg, offset, limit, _shared, _peer, _phase, _ref, _batch, session) => {
+      sessions.push([offset, session]);
+      return responder.buildSyncRequest(cg, offset, limit);
+    };
+    for (const mode of ['malformed', 'refused']) {
+      await expect(fetchSyncPages(dataFetchParams(responder, {
+        remotePeerId, pageHold, checkpointStore, manifestDigest: DIGEST, buildSyncRequest: capture,
+        manifestPrefixDigestAtOffset: offset => offset === 15 ? PREFIX : undefined,
+        send: async () => mode === 'malformed' ? new TextEncoder().encode('garbage') : encodeSyncRefusal({ reason: 'store-deadline' }),
+        parseAndFilter: async (...args) => parseAndFilterNQuads(...args),
+      }))).rejects.toThrow();
+      expect(checkpointStore.get(checkpointKey)?.offset).toBe(15);
+      expect(checkpointStore.get(checkpointKey)?.responderSessionId).toBeUndefined();
+    }
+    expect(holds.snapshot()[0]?.refusals).toBe(2);
+    now += 20;
 
     const result = await fetchSyncPages(dataFetchParams(responder, {
-      remotePeerId,
+      remotePeerId, pageHold, buildSyncRequest: capture,
       checkpointStore,
       manifestDigest: DIGEST,
       manifestPrefixDigestAtOffset: (offset) => (offset === 15 ? PREFIX : undefined),
       logInfo: (_ctx, message) => { info.push(message); },
     }));
 
+    expect(sessions.slice(0, 4).map(([offset]) => offset)).toEqual([0, 0, 0, 15]);
+    expect(sessions[2]![1]).toBeTruthy();
+    expect(sessions[2]![1]).not.toBe(sessions[1]![1]);
+    expect(sessions[3]![1]).toBe(sessions[2]![1]);
+    expect(holds.snapshot()).toHaveLength(0);
     // One discarded prime page at zero, then the verified boundary onward.
     expect(responder.requests[0]!.offset).toBe(0);
     expect(responder.requests.slice(1).map(({ offset }) => offset)[0]).toBe(15);
