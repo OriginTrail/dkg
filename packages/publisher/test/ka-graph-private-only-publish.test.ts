@@ -111,7 +111,7 @@ describe('fully private graph-scoped KA publish/update (real paths)', () => {
     const privateMerkleRoot = computePrivateRootV10(canonicalPrivate)!;
     const update = {
       contextGraphId: CONTEXT_GRAPH,
-      quads: [],
+      quads: [] as Quad[],
       privateQuads: canonicalPrivate,
       contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
       kaUal: UAL,
@@ -119,7 +119,7 @@ describe('fully private graph-scoped KA publish/update (real paths)', () => {
       publicTripleCount: 0,
       privateTripleCount: 1,
       privateMerkleRoot,
-    } as const;
+    };
     // Private content defaults to ownerOnly, so the update has to name the owner, as a first publish does.
     await expect(publisher.update(first.kaId, update)).rejects.toThrow('requires a non-empty "publisherPeerId"');
     const updated = await publisher.update(first.kaId, { ...update, publisherPeerId: 'rootless-publisher' });
