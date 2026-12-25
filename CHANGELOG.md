@@ -155,6 +155,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
   answer. Before, all of them had to. With fewer answers it is a 503 with the
   code `RPC_ENDPOINT_MAJORITY_UNAVAILABLE`, and a publish job tries again
   later. (#4414)
+- The access policy of an update that names none is now worked out by one rule,
+  on the publishing node and on nodes that receive the update. The rule takes
+  the content of both versions into account. (#4512)
 
 ### Documentation
 
