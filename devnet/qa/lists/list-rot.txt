@@ -1,0 +1,3 @@
+# The contract rotation with the last step: later shares arrive.
+devnet 6
+run rot 2400 bash scripts/devnet-probe-hub-rotation.sh
