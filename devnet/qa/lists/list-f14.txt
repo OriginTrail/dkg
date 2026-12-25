@@ -1,0 +1,4 @@
+devnet 6
+run wallet-rotation 1500 pnpm test:devnet:v10-rs-wallet-rotation
+run ka-lifecycle-cli 1500 pnpm test:devnet:ka-lifecycle-cli
+run wallet-rotation-again 1500 pnpm test:devnet:v10-rs-wallet-rotation

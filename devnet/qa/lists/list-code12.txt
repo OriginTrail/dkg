@@ -1,0 +1,7 @@
+# The pauses for missing assets, the API limits once more, and the GH-3475 proof recorded again.
+run proof 900 SOURCE_COMMIT=c772f33d2e05cf1c501dce5c9a19f3c574de359c bash devnet/qa/proof.sh
+run agent-types 600 pnpm --filter @origintrail-official/dkg-agent exec tsc --noEmit -p tsconfig.json
+run early 1200 pnpm --filter @origintrail-official/dkg-agent exec vitest run --config vitest.unit.config.ts test/vm-recovery-rotation-policy.test.ts test/vm-recovery-microbatch-host.test.ts test/vm-recovery-local-admission.test.ts test/vm-recovery-private-curator-turn.test.ts test/vm-recovery-core-transport-preference.test.ts test/vm-recovery-experimental-stream-host.test.ts test/vm-recovery-missing-assets.test.ts
+run early-chain 1500 pnpm --filter @origintrail-official/dkg-agent exec vitest run test/core-fills-gap.test.ts test/e2e-update-seen-by-readers.test.ts
+run api-limits 600 pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.unit.config.ts test/api-limits-live.test.ts
+run market-serving 1200 pnpm --filter @origintrail-official/dkg exec vitest run test/marketplace-serving.evm.test.ts
