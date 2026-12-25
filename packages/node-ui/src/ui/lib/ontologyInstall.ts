@@ -14,6 +14,7 @@
  */
 import { buildProjectOntologyTriples } from '@origintrail-official/dkg-core/project-ontology';
 import { authHeaders } from '../api.js';
+import { HttpError } from '../http.js';
 
 // Local POST helper. The api.ts module's `post` is private; re-using
 // `authHeaders` lets us send authenticated JSON to the daemon without
@@ -27,7 +28,7 @@ async function post<T = unknown>(path: string, body: unknown): Promise<T> {
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
     const { error, code } = errBody as { error?: string; code?: string };
-    throw Object.assign(new Error(error ?? `HTTP ${res.status}`), { code });
+    throw Object.assign(new HttpError(res.status, error ?? `HTTP ${res.status}`, errBody), { code });
   }
   return res.json() as Promise<T>;
 }
