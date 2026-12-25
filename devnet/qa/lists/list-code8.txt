@@ -1,0 +1,6 @@
+# The late member, after its last correction.
+run agent-types 600 pnpm --filter @origintrail-official/dkg-agent exec tsc --noEmit -p tsconfig.json
+run cli-types 600 pnpm --filter @origintrail-official/dkg exec tsc --noEmit -p tsconfig.json
+run late-member 900 pnpm --filter @origintrail-official/dkg-agent exec vitest run --config vitest.unit.config.ts test/share-member-list-refresh.test.ts test/curator-meta-member-list.test.ts test/cg-resolve-refresh.test.ts test/swm-write-gate-refresh.test.ts test/swm-write-gate-refresh-wiring.test.ts test/recipient-authority-stability.test.ts test/recipient-gossip-reconcile.test.ts test/publish-recipient-authority-repeat.test.ts test/join-approval-metadata-refetch.test.ts test/private-cg-membership-bootstrap.test.ts test/issue-865-public-cg-allowlist.test.ts
+run late-member-chain 1200 pnpm --filter @origintrail-official/dkg-agent exec vitest run test/swm-gossip-signing.test.ts test/request-authorize.test.ts test/e2e-join-approved-metadata-pending.test.ts test/e2e-swm-relay-only-curated-member.test.ts test/exact-asset-fetch.test.ts test/published-descriptor-repair.test.ts
+run chat-route 900 pnpm --filter @origintrail-official/dkg exec vitest run test/agent-chat-update-route.test.ts

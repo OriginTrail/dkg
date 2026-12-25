@@ -1,0 +1,3 @@
+# The suites whose last corrections have not run on a network yet.
+devnet 6
+run suites 3600 bash devnet/qa/one.sh start issue-1585-named-ka-swm core-peers-features issue-1585-named-ka-swm core-peers-features
