@@ -185,6 +185,9 @@ export default defineConfig({
           'test/cpu-profile-command.test.ts',
           'test/cpu-profile-real.test.ts',
           'test/cpu-profile-live.test.ts',
+          // A node whose home lies on a small file system that fills up: one live
+          // daemon on the mock chain. Linux only, mounts a tmpfs with sudo.
+          'test/full-disk-live.test.ts',
           // Node-admin read-graph commands: routes on a real read-graph layer, command and client.
           'test/read-graphs-route.test.ts',
           'test/daemon-read-graph-rollback-wiring.test.ts',
