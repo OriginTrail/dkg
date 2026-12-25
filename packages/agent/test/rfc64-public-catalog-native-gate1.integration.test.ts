@@ -216,6 +216,42 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
     expect(sealRead.bindings).toHaveLength(1);
   }, 30_000);
 
+  it('takes the first list after registration when a share from before it was published in the meantime', async () => {
+    const fixture = await setupLiveReceiver();
+    const store = fixture.receiverStore;
+    const secondGraph = `${contextGraphWorkspaceGraphUri(CONTEXT_GRAPH_ID)}/${AUTHOR}/${SECOND_KA_NUMBER}`;
+    const { metaGraph, subject } = deriveCanonicalGraphScopedAuthorSealPlacementV1({
+      contextGraphId: CONTEXT_GRAPH_ID,
+      subGraphName: null,
+      authorAddress: AUTHOR,
+      assertionCoordinate: fixture.secondRowBundle.row.assertionCoordinate,
+    });
+    const secondSeal = () => store.query(`ASK { GRAPH <${metaGraph}> { <${subject}> ?p ?o } }`);
+    const governedHead = () => fixture.receiverPersistence.inventory.readAppliedCatalogHeadV1(
+      computeAuthorCatalogScopeDigestV1(fixture.governedScope),
+      AUTHOR,
+    );
+    await expect(fixture.synchronizeAny(fixture.multiAssetAnnouncement))
+      .resolves.toMatchObject({ inventoryRowCount: 2 });
+
+    // Its content is still here, so the author may not have carried it over yet: nothing is taken away.
+    await expect(fixture.synchronizeGoverned()).rejects.toMatchObject({
+      message: expect.stringContaining('omitted by the fetched exact head'),
+    });
+    expect(governedHead()).toBeNull();
+    await expect(store.hasGraph(secondGraph)).resolves.toBe(true);
+    await expect(secondSeal()).resolves.toMatchObject({ value: true });
+
+    // Publishing it retires the shared content and leaves the seal.
+    await store.dropGraph(secondGraph);
+    await expect(fixture.synchronizeGoverned())
+      .resolves.toMatchObject({ inventoryRowCount: 1, appliedHeadStatus: 'applied' });
+    expect(governedHead()).toMatchObject({ inventoryRowCount: '1' });
+    await expect(secondSeal()).resolves.toMatchObject({ value: false });
+    await expect(store.hasGraph(`${contextGraphWorkspaceGraphUri(CONTEXT_GRAPH_ID)}/${AUTHOR}/${KA_NUMBER}`))
+      .resolves.toBe(true);
+  }, 30_000);
+
   it('preserves a durably marked omitted legacy root graph during cold bootstrap', async () => {
     const fixture = await setupLiveReceiver();
     const owner = {};

@@ -155,6 +155,7 @@ import {
   transitionLocationFromRfc64RemovalV1 as transitionLocationFromRemoval,
   type Rfc64SemanticTransitionLocationV1,
 } from './catalog-semantic-authority-transition-v1.js';
+import { endedOwnerListRowsV1 } from '../internal/ended-owner-list-rows.js';
 import { withSignedCopyGraphsV1 } from '../internal/signed-copy-retention.js';
 import {
   assertDirectAuthorCatalogIssuerDelegationBindingV1,
@@ -1177,10 +1178,11 @@ export class Rfc64PublicCatalogNativeReceiverV1<
     // Every bounded successor is a complete signed exact set. A receiver with
     // no applied-head record can therefore initialize directly from the
     // authenticated current snapshot without replaying historical versions.
+    // Only what is left of ended rows of the list before registration goes.
     // Existing receivers still reconstruct their exact durable predecessor so
     // only rows owned by that applied closure may be removed.
     const predecessorRows = historyDisposition === 'cold-bootstrap'
-      ? Object.freeze([]) as readonly Readonly<AuthorCatalogRowV1>[]
+      ? await endedOwnerListRowsV1(this.options, trustedCatalogScope, preparedRows, this.#verifyIssuerSignature)
       : historyDisposition === 'replay'
         // A fresh receiver may initialize directly from a bounded current
         // exact set and therefore has no obligation to stage version N-1.
@@ -1220,22 +1222,21 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           );
         }
       }
+      const targetKaIds = new Set(preparedRows.map(({ row }) => row.kaId));
+      const endedRows = predecessorRows.filter((row) => !targetKaIds.has(row.kaId));
+      const plannedRemovals = endedRows.map((row) => planOwnedRowRemoval(trustedCatalogScope, row));
+      const transitionLocations = [
+        ...plannedRemovals.map((removal) => transitionLocationFromRemoval(removal)),
+        ...preparedRows.map((prepared) => transitionLocationFromTarget(head, prepared.row, prepared.sealBinding)),
+      ];
       if (historyDisposition === 'cold-bootstrap') {
         await assertColdBootstrapHasNoOmittedSemanticStateV1(
           this.options.store,
           trustedCatalogScope,
-          preparedRows.map((prepared) => transitionLocationFromTarget(
-            head,
-            prepared.row,
-            prepared.sealBinding,
-          )),
+          transitionLocations,
           async () => legacySwmBoundaryEvidence.graphAllowlist,
         );
       }
-      const targetKaIds = new Set(preparedRows.map(({ row }) => row.kaId));
-      const endedRows = predecessorRows.filter((row) => !targetKaIds.has(row.kaId));
-      const plannedRemovals = endedRows.map((row) => planOwnedRowRemoval(trustedCatalogScope, row));
-
       try {
         // Every exact bundle crossed its immutable durability barrier directly
         // after verification above. This preserves restart/failover progress
@@ -1255,17 +1256,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         );
       }
 
-      const transitionJournal = await snapshotSemanticTransitionV1(
-        this.options.store,
-        [
-          ...plannedRemovals.map((removal) => transitionLocationFromRemoval(removal)),
-          ...preparedRows.map((prepared) => transitionLocationFromTarget(
-            head,
-            prepared.row,
-            prepared.sealBinding,
-          )),
-        ],
-      );
+      const transitionJournal = await snapshotSemanticTransitionV1(this.options.store, transitionLocations);
       const kept = new Set<(typeof transitionJournal)[number]>();
       const removedRows: Rfc64PublicCatalogNativeRemovedRowEvidenceV1[] = [];
       const activatedRows: Rfc64PublicCatalogNativeActivatedRowEvidenceV1[] = [];
