@@ -13,39 +13,77 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const HOOK = fileURLToPath(new URL('../hooks/capture-chat.mjs', import.meta.url));
 
-/** What the node does with the next privacy question or share. */
+const CHAT = 'http://dkg.io/ontology/chat/';
+const SESSION = 'urn:dkg:chat:session:s1';
+
+type Triple = { subject: string; predicate: string; object: string };
+/** What the node does with the next question or share instead of its usual answer. */
 type Reply = { status: number; body: unknown } | 'silent';
-const flags = (...values: string[]): Reply =>
-  ({ status: 200, body: { result: { bindings: values.map((value) => ({ p: `"${value}"` })) } } });
-const notMarked = flags('team');
 const stillLoading: Reply = { status: 503, body: { error: 'still loading', retryable: true } };
-const accepted: Reply = { status: 200, body: { swmShared: true } };
+/** A caller whose access is not confirmed yet gets an ordinary answer without rows. */
+const notConfirmed: Reply = { status: 200, body: { result: { type: 'bindings', bindings: [] } } };
 
 let root: string;
 let server: http.Server;
 let api: string;
+let drafts: Map<string, Triple[]>;
+let sharedMemory: Triple[];
+let writeReplies: Reply[];
 let questions: Reply[];
 let shareReplies: Reply[];
 let asked: number;
 let shared: string[];
+/** Called while a question is open, before it is answered. */
+let onQuestion: (() => void) | undefined;
+
+/**
+ * Answers a question from what was written and shared: drafts only for a GRAPH
+ * variable with `includeContextGraphPartitions`, as the query engine does.
+ */
+function answer(body: Record<string, unknown>): Reply {
+  if (body.contextGraphId !== 'team-cg' || body.subGraphName !== 'chat') return notConfirmed;
+  const sparql = String(body.sparql);
+  const seen = body.includeSharedMemory === true ? [...sharedMemory] : [];
+  if (body.includeContextGraphPartitions === true && /GRAPH \?\w+/.test(sparql)) seen.push(...[...drafts.values()].flat());
+  // Every pattern has the form `<subject> <predicate> ?name`.
+  const bindings = [...sparql.matchAll(/<([^>]+)> <([^>]+)> \?(\w+)/g)].flatMap(([, subject, predicate, name]) => seen
+    .filter((triple) => triple.subject === subject && triple.predicate === predicate)
+    .map((triple) => ({ [name]: triple.object })));
+  return { status: 200, body: { result: { type: 'bindings', bindings } } };
+}
 
 beforeEach(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-capture-held-'));
   fs.mkdirSync(path.join(root, '.dkg'));
+  drafts = new Map();
+  sharedMemory = [];
+  writeReplies = [];
   questions = [];
   shareReplies = [];
+  onQuestion = undefined;
   asked = 0;
   shared = [];
   server = http.createServer((req, res) => {
-    req.resume();
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      const asset = decodeURIComponent(req.url?.split('/').at(-3) ?? '');
       let reply: Reply = { status: 200, body: {} };
       if (req.url === '/api/query') {
         asked += 1;
-        reply = questions.shift() ?? notMarked;
+        onQuestion?.();
+        reply = questions.shift() ?? answer(body);
+      } else if (req.url?.endsWith('/wm/write')) {
+        reply = writeReplies.shift() ?? reply;
+        if (reply !== 'silent' && reply.status === 200) drafts.set(asset, [...(drafts.get(asset) ?? []), ...body.quads]);
       } else if (req.url?.endsWith('/swm/share')) {
-        reply = shareReplies.shift() ?? accepted;
-        if (reply !== 'silent' && reply.status === 200) shared.push(req.url.split('/').at(-3)!);
+        reply = shareReplies.shift() ?? { status: 200, body: { swmShared: true } };
+        if (reply !== 'silent' && reply.status === 200) {
+          shared.push(asset);
+          sharedMemory.push(...(drafts.get(asset) ?? []));
+          drafts.delete(asset);
+        }
       }
       if (reply === 'silent') return;
       res.writeHead(reply.status, { 'Content-Type': 'application/json' });
@@ -63,14 +101,11 @@ afterEach(async () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+const configFile = () => path.join(root, '.dkg', 'config.yaml');
+const configure = (...lines: string[]) => fs.writeFileSync(configFile(), ['contextGraph: team-cg', ...lines, ''].join('\n'));
+
 function workspace(settings: { autoShare?: boolean; privacy?: string } = {}) {
-  fs.writeFileSync(path.join(root, '.dkg', 'config.yaml'), [
-    'contextGraph: team-cg',
-    `autoShare: ${settings.autoShare ?? true}`,
-    'capture:',
-    `  privacy: ${settings.privacy ?? 'team'}`,
-    '',
-  ].join('\n'));
+  configure(`autoShare: ${settings.autoShare ?? true}`, 'capture:', `  privacy: ${settings.privacy ?? 'team'}`);
 }
 
 function startHook(event: string, payload: Record<string, unknown>): ChildProcess {
@@ -81,6 +116,7 @@ function startHook(event: string, payload: Record<string, unknown>): ChildProces
       USERPROFILE: root,
       DKG_WORKSPACE: root,
       DKG_API: api,
+      DKG_PROJECT: 'team-cg',
       DKG_CAPTURE_LOG: path.join(root, 'hook.log'),
     },
     stdio: ['pipe', 'ignore', 'inherit'],
@@ -98,9 +134,28 @@ async function turn(number: number) {
 
 const name = (number: number) => `chat-log-s1-turn-${number}`;
 const hookLog = () => fs.readFileSync(path.join(root, 'hook.log'), 'utf8');
-const state = () => JSON.parse(fs.readFileSync(path.join(root, '.cache', 'dkg-mcp', 'sessions', 's1.json'), 'utf8'));
+const stateDir = () => path.join(root, '.cache', 'dkg-mcp', 'sessions');
+const stateFile = () => path.join(stateDir(), 's1.json');
+const state = () => JSON.parse(fs.readFileSync(stateFile(), 'utf8'));
+const editState = (change: (state: Record<string, any>) => void) => {
+  const current = state();
+  change(current);
+  fs.writeFileSync(stateFile(), JSON.stringify(current));
+};
+/** The operator sets a flag with a direct write to a draft of their own. */
+const flagInDraft = (value: string) =>
+  drafts.set('my-flag', [{ subject: SESSION, predicate: `${CHAT}privacy`, object: `"${value}"` }]);
+const flagsIn = (asset: string) => (drafts.get(asset) ?? [])
+  .filter((triple) => triple.subject === SESSION && triple.predicate === `${CHAT}privacy`).map((triple) => triple.object);
 
-describe('capture-chat: a turn is shared once the privacy setting is known', () => {
+describe('capture-chat: a turn is shared once the hook knows that the session is not private', () => {
+  it('shares every turn of a team session', async () => {
+    await turn(1);
+    await turn(2);
+    expect(shared).toEqual([name(1), name(2)]);
+    expect(state().unshared).toBeUndefined();
+  });
+
   it('holds a turn while the node is loading and shares it after a later turn', async () => {
     questions = [stillLoading];
     await turn(1);
@@ -110,21 +165,21 @@ describe('capture-chat: a turn is shared once the privacy setting is known', () 
     expect(hookLog()).not.toContain('is private');
 
     await turn(2);
-    expect(shared).toEqual([name(1), name(2)]);
+    expect(shared).toEqual([name(2), name(1)]);
     expect(state().unshared).toBeUndefined();
   });
 
-  it('never shares a held turn when the session turns out to be private', async () => {
-    questions = [stillLoading, flags('private')];
+  it('holds a turn when the node answers without rows, as for access it has not confirmed', async () => {
+    questions = [notConfirmed];
     await turn(1);
+    expect(shared).toEqual([]);
+    expect(state().unshared).toEqual([name(1)]);
+
+    flagInDraft('private');
     await turn(2);
     expect(shared).toEqual([]);
     expect(state().unshared).toBeUndefined();
     expect(hookLog()).toContain('auto-share skipped: session s1 is private');
-
-    // Marked private is final for those turns, whatever is read later.
-    await turn(3);
-    expect(shared).toEqual([name(3)]);
   });
 
   it('shares nothing while the question keeps failing', async () => {
@@ -137,6 +192,13 @@ describe('capture-chat: a turn is shared once the privacy setting is known', () 
     expect(hookLog()).toContain('3 turn(s) stay in working memory');
   });
 
+  it('holds a turn when the answer has a flag but not the turn, so the drafts were not read', async () => {
+    questions = [{ status: 200, body: { result: { bindings: [{ flag: '"team"' }] } } }];
+    await turn(1);
+    expect(shared).toEqual([]);
+    expect(state().unshared).toEqual([name(1)]);
+  });
+
   it('keeps a turn on the list when the hook is stopped while the question is open', async () => {
     questions = ['silent'];
     await finished(startHook('beforeSubmitPrompt', { prompt: 'question 1' }));
@@ -147,34 +209,124 @@ describe('capture-chat: a turn is shared once the privacy setting is known', () 
     expect(shared).toEqual([]);
 
     await turn(2);
-    expect(shared).toEqual([name(1), name(2)]);
+    expect(shared).toEqual([name(2), name(1)]);
   });
 
-  it('keeps a session private when any of its flags says so', async () => {
-    questions = [flags('team', 'private')];
+  it('writes the session with the first turn that can be stored', async () => {
+    writeReplies = [stillLoading];
+    await turn(1);
+    expect(drafts.size).toBe(0);
+    await turn(2);
+    await turn(3);
+    expect(shared).toEqual([name(2), name(3)]);
+  });
+});
+
+describe('capture-chat: a private session', () => {
+  it.each(['private', '"private"@en', '"private"^^<http://www.w3.org/2001/XMLSchema#string>'])(
+    'counts a flag that is only in a draft (%s)', async (value) => {
+      await turn(1);
+      drafts.set('my-flag', [{ subject: SESSION, predicate: `${CHAT}privacy`, object: value.includes('"') ? value : `"${value}"` }]);
+      await turn(2);
+      expect(shared).toEqual([name(1)]);
+      expect(state().unshared).toBeUndefined();
+      expect(hookLog()).toContain('auto-share skipped: session s1 is private');
+    });
+
+  it('holds a turn when the flag has a value the hook does not know', async () => {
+    flagInDraft('friends');
     await turn(1);
     expect(shared).toEqual([]);
-    expect(hookLog()).toContain('auto-share skipped: session s1 is private');
+    expect(state().unshared).toEqual([name(1)]);
   });
 
-  it('shares nothing of a session that is private by the workspace default', async () => {
-    // The session's own flag is still in working memory, so the node answers with none.
+  it('stays private when the setting is private for the first turn and team later', async () => {
     workspace({ privacy: 'private' });
-    questions = [flags()];
     await turn(1);
+    expect(flagsIn(name(1))).toEqual(['"private"']);
+    workspace();
+    await turn(2);
+    // The flag in the graph is enough, without the hook's own note of it.
+    editState((current) => { delete current.private; });
+    await turn(3);
     expect(shared).toEqual([]);
     expect(state().unshared).toBeUndefined();
-
-    // A flag the node does hold speaks for the session.
-    questions = [flags('team')];
-    await turn(2);
-    expect(shared).toEqual([name(2)]);
   });
 
-  it('shares a session that is not marked anywhere under the team default', async () => {
-    questions = [flags()];
+  it('counts a private setting from the turn it is set on, held turns included', async () => {
     await turn(1);
+    questions = [stillLoading];
+    await turn(2);
+    expect(state().unshared).toEqual([name(2)]);
+
+    workspace({ privacy: 'private' });
+    await turn(3);
+    expect(flagsIn(name(3))).toEqual(['"private"']);
+    workspace();
+    await turn(4);
     expect(shared).toEqual([name(1)]);
+    expect(state().unshared).toBeUndefined();
+  });
+
+  it('counts a private setting even when that turn cannot be stored', async () => {
+    questions = [stillLoading];
+    await turn(1);
+    workspace({ privacy: 'private' });
+    writeReplies = [stillLoading];
+    await turn(2);
+    workspace();
+    await turn(3);
+    expect(shared).toEqual([]);
+  });
+
+  it('asks again before each held turn', async () => {
+    questions = [stillLoading, stillLoading];
+    await turn(1);
+    await turn(2);
+    asked = 0;
+    onQuestion = () => { if (asked === 2) flagInDraft('private'); };
+    await turn(3);
+    expect(shared).toEqual([name(3)]);
+    expect(asked).toBe(2);
+    expect(state().unshared).toBeUndefined();
+  });
+});
+
+describe('capture-chat: the workspace settings', () => {
+  it.each([
+    ['capture.defaultPrivacy', ['capture:', '  defaultPrivacy: private']],
+    ['an inline capture', ['capture: { privacy: private }']],
+    ['a capital letter', ['capture:', '  privacy: Private']],
+    ['capture.autoShare', ['capture:', '  autoShare: false']],
+    ['autoShare as text', ['autoShare: "false"']],
+    ['autoShare: no', ['autoShare: no']],
+  ])('honours %s', async (_label, lines) => {
+    configure(...lines);
+    await turn(1);
+    expect([...drafts.keys()]).toEqual([name(1)]);
+    expect(shared).toEqual([]);
+    expect(state().unshared).toBeUndefined();
+  });
+
+  it.each([
+    ['broken YAML', () => fs.writeFileSync(configFile(), 'contextGraph: team-cg\ncapture: { privacy: private')],
+    ['a list', () => fs.writeFileSync(configFile(), '- private\n')],
+    ['a capture that is no list of settings', () => configure('capture: private')],
+    ['an unknown value', () => configure('capture:', '  privacy: friends')],
+    ['a folder in its place', () => { fs.rmSync(configFile()); fs.mkdirSync(configFile()); }],
+  ])('holds turns with %s and shares them once the settings can be read', async (_label, spoil) => {
+    spoil();
+    await turn(1);
+    expect(asked).toBe(0);
+    expect(shared).toEqual([]);
+    expect(state().unshared).toEqual([name(1)]);
+    expect(flagsIn(name(1))).toEqual([]);
+    expect(hookLog()).toContain('turns are held, not shared');
+
+    fs.rmSync(configFile(), { recursive: true });
+    workspace();
+    await turn(2);
+    expect(shared).toEqual([name(2), name(1)]);
   });
 
   it('asks nothing and holds nothing with autoShare off', async () => {
@@ -186,25 +338,117 @@ describe('capture-chat: a turn is shared once the privacy setting is known', () 
     expect(shared).toEqual([]);
     expect(state().unshared).toBeUndefined();
   });
+});
 
-  it('keeps a turn whose share may pass next time, without holding up the others', async () => {
-    shareReplies = [stillLoading];
+describe('capture-chat: two hooks of one session at once', () => {
+  it('keeps what another hook wrote while this one waited for the node', async () => {
+    await turn(1);
+    await finished(startHook('beforeSubmitPrompt', { prompt: 'question 2' }));
+    // While turn 2 is being answered for, another hook holds a turn and the next prompt arrives.
+    onQuestion = () => {
+      onQuestion = undefined;
+      editState((current) => Object.assign(current, {
+        unshared: [...(current.unshared ?? []), name(9)], pendingPrompt: 'question 10', pendingTurnIndex: 10, maxAssignedTurnIndex: 10,
+      }));
+    };
+    await finished(startHook('afterAgentResponse', { text: 'answer 2' }));
+    expect(shared).toEqual([name(1), name(2)]);
+    expect(state()).toMatchObject({ unshared: [name(9)], pendingPrompt: 'question 10', pendingTurnIndex: 10 });
+  });
+
+  it('keeps a prompt that arrives while the turn before it is stored', async () => {
+    await finished(startHook('beforeSubmitPrompt', { prompt: 'question 1' }));
+    writeReplies = ['silent'];
+    const first = startHook('afterAgentResponse', { text: 'answer 1' });
+    await vi.waitFor(() => expect(writeReplies).toEqual([]), { timeout: 10_000 });
+    await finished(startHook('beforeSubmitPrompt', { prompt: 'question 2' }));
+    server.closeAllConnections();
+    await finished(first);
+    expect(state()).toMatchObject({ pendingPrompt: 'question 2', pendingTurnIndex: 2 });
+  });
+
+  it('does not share or list a turn again that another hook took off the list', async () => {
+    onQuestion = () => { onQuestion = undefined; editState((current) => { delete current.unshared; }); };
+    await turn(1);
+    expect(shared).toEqual([]);
+    expect(state().unshared).toBeUndefined();
+  });
+});
+
+describe('capture-chat: a state file that cannot be parsed', () => {
+  it('is kept, and its held turns and turn numbers go on', async () => {
+    questions = [stillLoading];
+    await turn(1);
+    const broken = `${fs.readFileSync(stateFile(), 'utf8').trimEnd().slice(0, -1)}, "lastEv`;
+    fs.writeFileSync(stateFile(), broken);
+    await turn(2);
+    expect(shared).toEqual([name(2), name(1)]);
+    const kept = fs.readdirSync(stateDir()).filter((file) => file.includes('.broken-'));
+    expect(kept).toHaveLength(1);
+    expect(fs.readFileSync(path.join(stateDir(), kept[0]), 'utf8')).toBe(broken);
+    expect(hookLog()).toContain(`still waiting to be shared: ${name(1)}`);
+  });
+
+  it('keeps a session private that a private setting made so', async () => {
+    workspace({ privacy: 'private' });
+    writeReplies = [stillLoading];
+    await turn(1);
+    fs.writeFileSync(stateFile(), fs.readFileSync(stateFile(), 'utf8').slice(0, -1));
+    workspace();
+    await turn(2);
+    expect(shared).toEqual([]);
+    expect(flagsIn(name(2))).toEqual(['"private"']);
+  });
+
+  it('gives an empty file no turn number that was used before', async () => {
+    await turn(1);
+    fs.writeFileSync(stateFile(), '');
+    await turn(2);
+    expect(shared[0]).toBe(name(1));
+    expect(Number(/-turn-(\d+)$/.exec(shared[1])![1])).toBeGreaterThan(1_000_000);
+    expect(hookLog()).toContain('none that could be read');
+  });
+
+  it('leaves no temporary file behind', async () => {
+    await turn(1);
+    expect(fs.readdirSync(stateDir())).toEqual(['s1.json']);
+  });
+});
+
+describe('capture-chat: a share the node refuses', () => {
+  it.each([401, 403, 409, 429, 503])('tries again after a later turn (%d), without holding up the others', async (status) => {
+    const refused: Reply = { status, body: { error: 'not now' } };
+    shareReplies = [refused];
     await turn(1);
     expect(shared).toEqual([]);
     expect(state().unshared).toEqual([name(1)]);
+    expect(hookLog()).toContain(`${name(1)} was not shared and stays in working memory; it is tried again after a later turn`);
 
-    shareReplies = [stillLoading];
+    shareReplies = [{ status: 200, body: {} }, refused];
     await turn(2);
-    expect(state().unshared).toEqual([name(2), name(1)]);
+    expect(shared).toEqual([name(2)]);
+    expect(state().unshared).toEqual([name(1)]);
 
     await turn(3);
-    expect(shared).toEqual([name(2), name(1), name(3)]);
+    expect(shared).toEqual([name(2), name(3), name(1)]);
+    expect(state().unshared).toBeUndefined();
   });
 
-  it('drops a turn whose share the node refuses for good', async () => {
-    shareReplies = [{ status: 404, body: { error: 'no such knowledge asset' } }];
+  it.each([400, 404, 413])('drops a turn the node refuses for good (%d)', async (status) => {
+    shareReplies = [{ status, body: { error: 'no such knowledge asset' } }];
     await turn(1);
     expect(state().unshared).toBeUndefined();
-    expect(hookLog()).toContain('share turn:');
+    expect(hookLog()).toContain('the node refused it for good');
   });
+});
+
+it('gives each turn of a session with a long id a Knowledge Asset of its own', async () => {
+  const id = 'long-'.repeat(20);
+  for (const number of [1, 2]) {
+    await finished(startHook('beforeSubmitPrompt', { conversation_id: id, prompt: `question ${number}` }));
+    await finished(startHook('afterAgentResponse', { conversation_id: id, text: `answer ${number}` }));
+  }
+  expect(new Set(shared).size).toBe(2);
+  expect(shared.map((asset) => asset.length)).toEqual([80, 80]);
+  expect(shared.map((asset) => asset.slice(-7))).toEqual(['-turn-1', '-turn-2']);
 });

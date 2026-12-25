@@ -60,6 +60,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { mayReceiveFileToken } from './token-address.mjs';
+import {
+  PRIVACY, findConfigFile, isMap, isThere, readAutoShare, readConfigFile, readPrivacy,
+} from './workspace-config.mjs';
 
 // ── Constants ─────────────────────────────────────────────────
 const EVENT = process.argv[2] ?? 'unknown';
@@ -120,59 +123,7 @@ function log(msg) {
   }
 }
 
-// ── Config loader (walks upward for .dkg/config.yaml) ─────────
-// We intentionally avoid a YAML dep here — the hook runs under Cursor's
-// constrained environment and bundling `yaml` would slow every event.
-// The config shape we care about is line-oriented enough that a tiny
-// hand-rolled parser covers every realistic case.
-export function parseDotDkgConfig(yamlText) {
-  const lines = yamlText.split(/\r?\n/);
-  const cfg = { node: {}, agent: {}, capture: {} };
-  let stack = [cfg];
-  let indents = [-1];
-  for (const rawLine of lines) {
-    const line = rawLine.replace(/#.*$/, '').replace(/\s+$/, '');
-    if (!line.trim()) continue;
-    const indent = line.match(/^ */)[0].length;
-    while (indents.length > 1 && indent <= indents[indents.length - 1]) {
-      stack.pop();
-      indents.pop();
-    }
-    const m = line.trim().match(/^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/);
-    if (!m) continue;
-    const key = m[1];
-    const valRaw = m[2];
-    const parent = stack[stack.length - 1];
-    if (valRaw === '' || valRaw === undefined) {
-      parent[key] = {};
-      stack.push(parent[key]);
-      indents.push(indent);
-    } else {
-      const val = valRaw
-        .replace(/^["']|["']$/g, '')
-        .trim();
-      if (val === 'true') parent[key] = true;
-      else if (val === 'false') parent[key] = false;
-      else if (/^-?\d+$/.test(val)) parent[key] = parseInt(val, 10);
-      else parent[key] = val;
-    }
-  }
-  return cfg;
-}
-
-function findConfigFile(start) {
-  let dir = path.resolve(start);
-  const root = path.parse(dir).root;
-  while (true) {
-    const candidate = path.join(dir, '.dkg', 'config.yaml');
-    if (fs.existsSync(candidate)) return candidate;
-    if (dir === root) return null;
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
-  }
-}
-
+// ── Config loader ─────────────────────────────────────────────
 export function loadConfig() {
   const envApi = process.env.DKG_API ?? process.env.DEVNET_API;
   const envToken = process.env.DKG_TOKEN ?? process.env.DEVNET_TOKEN;
@@ -181,12 +132,17 @@ export function loadConfig() {
 
   const cwd = process.env.DKG_WORKSPACE ?? process.cwd();
   const cfgPath = findConfigFile(cwd);
-  let fromFile = { node: {}, agent: {}, capture: {} };
+  let fromFile = {};
+  let privacy = 'team';
   if (cfgPath) {
     try {
-      fromFile = parseDotDkgConfig(fs.readFileSync(cfgPath, 'utf-8'));
+      fromFile = readConfigFile(cfgPath);
+      const value = fromFile.capture?.privacy ?? fromFile.capture?.defaultPrivacy;
+      privacy = readPrivacy(value);
+      if (!privacy) log(`capture.privacy in ${cfgPath} is none of ${PRIVACY.join(', ')}; turns are held, not shared`);
     } catch (err) {
-      log(`could not parse ${cfgPath}: ${err?.message ?? err}`);
+      privacy = null;
+      log(`could not read ${cfgPath}; turns are held, not shared: ${err?.message ?? err}`);
     }
   }
 
@@ -228,8 +184,8 @@ export function loadConfig() {
     agent: fromFile.agent?.uri ?? envAgent ?? null,
     subGraph: fromFile.capture?.subGraph ?? 'chat',
     assertion: fromFile.capture?.assertion ?? 'chat-log',
-    privacy: fromFile.capture?.privacy ?? 'team',
-    autoShare: fromFile.autoShare !== false,
+    privacy,
+    autoShare: readAutoShare(fromFile.autoShare ?? fromFile.capture?.autoShare),
     // `tool` intentionally prefers DKG_CAPTURE_TOOL when the per-tool
     // hook script exports it — each tool's hook command line wires
     // `cursor` or `claude-code` explicitly, and that runtime signal
@@ -244,18 +200,67 @@ function sessionStatePath(sessionKey) {
   return path.join(STATE_DIR, `${sessionKey}.json`);
 }
 
-function loadSessionState(sessionKey) {
-  try {
-    const raw = fs.readFileSync(sessionStatePath(sessionKey), 'utf-8');
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
+function newSessionState(sessionKey) {
+  return {
+    sessionKey,
+    sessionUri: sessionUri(sessionKey),
+    startedAt: new Date().toISOString(),
+    turnIndex: 0,
+    pendingPrompt: null,
+  };
 }
 
+function loadSessionState(sessionKey) {
+  const file = sessionStatePath(sessionKey);
+  if (!isThere(file)) return null;
+  const raw = fs.readFileSync(file, 'utf-8');
+  try {
+    const state = JSON.parse(raw);
+    if (isMap(state) && Array.isArray(state.unshared ?? [])) return state;
+  } catch { /* handled below */ }
+  return recoverSessionState(sessionKey, file, raw);
+}
+
+/**
+ * Start again from a state file that cannot be parsed. The file is kept beside
+ * the new one. What can still be read is taken over: the turns waiting to be
+ * shared (each is asked about before it is shared), a private setting and the
+ * highest turn number, so that no later turn is written into an earlier turn's Knowledge Asset. When
+ * no number is left, the clock gives one no earlier turn can have.
+ */
+function recoverSessionState(sessionKey, file, raw) {
+  const kept = `${file}.broken-${Date.now()}`;
+  fs.renameSync(file, kept);
+  const list = raw.includes('"unshared"') ? raw.slice(raw.indexOf('"unshared"')) : '';
+  const unshared = [...list.matchAll(/"([\w.-]+-turn-\d+)"/g)].map((match) => match[1]);
+  const numbers = [...raw.matchAll(/[tT]urnIndex"\s*:\s*(\d+)\s*[,}]/g)].map((match) => Number(match[1]));
+  numbers.push(...unshared.map(turnNumber));
+  const turnIndex = numbers.length ? Math.max(...numbers) : Math.floor(Date.now() / 1000);
+  const state = { ...newSessionState(sessionKey), turnIndex, ...(unshared.length ? { unshared } : {}) };
+  if (/"private"\s*:\s*true/.test(raw)) state.private = true;
+  saveSessionState(sessionKey, state);
+  log(`state of session ${sessionKey} could not be parsed; kept as ${kept}. Going on after turn #${turnIndex}, ` +
+    `still waiting to be shared: ${unshared.join(', ') || 'none that could be read'}`);
+  return state;
+}
+
+/** Written beside the file and then moved over it, so no reader sees half a file. */
 function saveSessionState(sessionKey, state) {
   fs.mkdirSync(STATE_DIR, { recursive: true });
-  fs.writeFileSync(sessionStatePath(sessionKey), JSON.stringify(state, null, 2));
+  const file = sessionStatePath(sessionKey);
+  const next = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(next, JSON.stringify(state, null, 2));
+  fs.renameSync(next, file);
+}
+
+/**
+ * Change the state as it is on disk now. Another hook of the same session may
+ * have written to it since this one read it, so an older copy is never saved.
+ */
+function updateSessionState(sessionKey, change) {
+  const state = loadSessionState(sessionKey) ?? newSessionState(sessionKey);
+  change(state);
+  saveSessionState(sessionKey, state);
 }
 
 // ── stdin / payload parsing ───────────────────────────────────
@@ -435,104 +440,130 @@ export async function shareAssertionAtomically(cfg, assertionName = cfg.assertio
   });
 }
 
+/** Names over 80 characters are shortened in the middle: they stay unique and end in the turn's number. */
 function perTurnAssertionName(cfg, sessionKey, turnIdx) {
-  const base = cfg.assertion ?? 'chat-log';
-  return sanitiseSlug(`${base}-${sessionKey}-turn-${turnIdx}`);
+  const base = `${cfg.assertion ?? 'chat-log'}-${sessionKey}`;
+  const end = `-turn-${turnIdx}`;
+  if (base.length + end.length <= 80) return sanitiseSlug(base + end);
+  const hash = crypto.createHash('sha256').update(base).digest('hex').slice(0, 12);
+  return `${sanitiseSlug(base).slice(0, 67 - end.length)}-${hash}${end}`;
+}
+
+const turnNumber = (assertionName) => Number(/-turn-(\d+)$/.exec(assertionName)?.[1]);
+
+/**
+ * The question asked before a turn is shared: which privacy flags does the
+ * session carry, in the caller's own drafts, shared memory or published data?
+ * It also asks for the turn itself, which is only in the drafts at that point:
+ * an answer that has it has read the drafts, where a session's own flag stays
+ * until its first turn is shared.
+ */
+export function privacyQuestion(session, turn) {
+  return {
+    sparql: `SELECT DISTINCT ?turnSession ?flag WHERE {
+      GRAPH ?g {
+        { <${turn}> <${P.inSession}> ?turnSession } UNION { <${session}> <${P.privacy}> ?flag }
+      }
+    }`,
+    includeSharedMemory: true,
+    includeContextGraphPartitions: true,
+  };
 }
 
 /**
- * Read whether a session's turns may be auto-promoted to SWM.
- *
- *   'private' — the session has an explicit `chat:privacy "private"` flag;
- *               the operator opted out for this thread (via direct daemon
- *               writes or the node UI; the V9 MCP tool that used to flip
- *               this in-band is retired). Also when the node holds no flag
- *               and `capture.privacy` is private: a session's own flag is in
- *               working memory until it is shared, where the question below
- *               does not look.
- *   'share'   — otherwise, once the node has answered.
- *   'unknown' — the question failed (a node that is still starting answers
- *               503, and a question can run into a time limit). Nothing is
- *               shared then: the turn waits for a later answer.
- *
- * Re-reads each turn (no cache) so a mid-session privacy flip is
- * respected — caching once-per-session leaked private turns into SWM
- * in the V9 implementation.
+ * What an answer to that question says about sharing the turn. No rows never
+ * mean "not private": a node answers that way both when there are none and when
+ * it has not confirmed the caller's access yet.
  */
-async function readSharingSetting(cfg, state) {
+export function sharingSetting(rows) {
+  if (!Array.isArray(rows)) return { setting: 'unknown', reason: 'no bindings in the answer' };
+  const flags = rows.filter((row) => row.flag).map((row) => String(row.flag)
+    .replace(/^"([^"]*)".*$/, '$1').trim().toLowerCase());
+  // A session can carry several flags, in no particular order: one "private" is enough.
+  if (flags.includes('private')) return { setting: 'private' };
+  if (!rows.some((row) => row.turnSession)) return { setting: 'unknown', reason: 'the node did not return the turn' };
+  if (!flags.length) return { setting: 'unknown', reason: 'the node returned no privacy flag' };
+  if (!flags.every((flag) => PRIVACY.includes(flag))) return { setting: 'unknown', reason: 'the flag has an unknown value' };
+  return { setting: 'share' };
+}
+
+/**
+ * Read whether one turn may be shared now.
+ *
+ *   'private' — a flag of the session says so. It can come from this hook or
+ *               from the operator (a direct write or the node UI).
+ *   'share'   — the node returned the turn and the session's flags, and every
+ *               flag is `team` or `public`.
+ *   'unknown' — anything else, a failed question included. The turn waits.
+ *
+ * Asked for every turn, never cached, so a flag set in mid-session counts.
+ */
+async function readSharingSetting(cfg, state, assertionName) {
+  if (!cfg.privacy) return { setting: 'unknown', reason: 'the workspace settings could not be read' };
   try {
-    const q = `
-      SELECT ?p WHERE {
-        <${state.sessionUri}> <${P.privacy}> ?p .
-      }`;
+    const turn = turnUri(state.sessionKey, turnNumber(assertionName));
     const body = await postJson(cfg.api, '/api/query', cfg.token, {
       contextGraphId: cfg.project,
       subGraphName: cfg.subGraph,
-      sparql: q,
-      includeSharedMemory: true,
+      ...privacyQuestion(state.sessionUri, turn),
     });
-    const rows = body?.result?.bindings;
-    if (!Array.isArray(rows)) throw new Error('/api/query → no bindings in the answer');
-    // A session can carry more than one flag (the default it was written with and
-    // a later "private"), in no particular order: any "private" one counts.
-    const flags = rows.map((row) => String(row.p ?? '')
-      .replace(/^"|"$/g, '').replace(/"\^\^<.*>$/, '').replace(/"@.+$/, ''));
-    if (!flags.length) flags.push(cfg.privacy);
-    return { setting: flags.includes('private') ? 'private' : 'share' };
+    return sharingSetting(body?.result?.bindings);
   } catch (err) {
     return { setting: 'unknown', reason: err?.message ?? String(err) };
   }
 }
 
-/**
- * Rewrite only the list of waiting turns. The state file is read again
- * because the next prompt's hook may have written to it meanwhile.
- */
-function saveWaitingTurns(sessionKey, names) {
-  const state = loadSessionState(sessionKey);
-  if (!state) return;
-  if (names.length) state.unshared = names;
-  else delete state.unshared;
-  saveSessionState(sessionKey, state);
+/** The turn itself cannot be shared. Every other refusal (access, a conflict, a busy node) may pass. */
+const REFUSED_FOR_GOOD = [400, 404, 410, 413, 422];
+
+const waitingTurns = (sessionKey) => loadSessionState(sessionKey)?.unshared ?? [];
+
+/** Take one turn off the list as it is on disk now, or move it to its end. */
+function takeOffList(sessionKey, name, { tryAgain = false } = {}) {
+  updateSessionState(sessionKey, (state) => {
+    if (!state.unshared?.includes(name)) return;
+    state.unshared = state.unshared.filter((other) => other !== name);
+    if (tryAgain) state.unshared.push(name);
+    if (!state.unshared.length) delete state.unshared;
+  });
 }
 
 /**
- * Share every turn of this session that is in working memory and not yet
- * shared: the one just written and any held back earlier. The list lives in
- * the session's state file, so a turn stays on it until it is shared or the
- * session turns out to be private.
+ * Share the turns of this session that wait in working memory: the one just
+ * written, then those held back earlier. The list lives in the session's state
+ * file, so a turn stays on it until it is shared, the node refuses it for good
+ * or the session turns out to be private. The first turn that has to wait ends
+ * the round and goes to the end of the list, so it cannot hold up the others.
  */
-async function shareWaitingTurns(cfg, state) {
+async function shareWaitingTurns(cfg, state, newest) {
   const { sessionKey } = state;
-  let waiting = state.unshared ?? [];
-  if (!waiting.length) return;
-  const { setting, reason } = await readSharingSetting(cfg, state);
-  if (setting === 'unknown') {
-    log(`share held: could not read the privacy setting of session ${sessionKey} (${reason}); ` +
-      `${waiting.length} turn(s) stay in working memory until a later turn can read it`);
-    return;
-  }
-  if (setting === 'private') {
-    saveWaitingTurns(sessionKey, []);
-    log(`auto-share skipped: session ${sessionKey} is private`);
-    return;
-  }
-  for (const name of waiting) {
-    let again = false;
+  for (const name of [newest, ...waitingTurns(sessionKey).filter((other) => other !== newest)]) {
+    const { setting, reason } = await readSharingSetting(cfg, state, name);
+    if (setting === 'private') {
+      updateSessionState(sessionKey, (current) => { delete current.unshared; });
+      log(`auto-share skipped: session ${sessionKey} is private`);
+      return;
+    }
+    if (setting === 'unknown') {
+      takeOffList(sessionKey, name, { tryAgain: true });
+      log(`share held: could not read the privacy setting of session ${sessionKey} (${reason}); ` +
+        `${waitingTurns(sessionKey).length} turn(s) stay in working memory until a later turn can read it`);
+      return;
+    }
+    // Another hook may have shared this turn or found the session private meanwhile.
+    if (!waitingTurns(sessionKey).includes(name)) continue;
     try {
       // Each assertion contains the complete turn and session payload, so share
       // that Knowledge Asset atomically; entity arrays are a retired subset mode.
       await shareAssertionAtomically(cfg, name);
+      takeOffList(sessionKey, name);
     } catch (e) {
-      // No answer, "busy" and a server error may pass; any other refusal will not.
-      again = !e.status || e.status === 429 || e.status >= 500;
-      log(`share turn: ${e.message}`);
+      const tryAgain = !REFUSED_FOR_GOOD.includes(e.status);
+      takeOffList(sessionKey, name, { tryAgain });
+      log(`share turn: ${name} was not shared and stays in working memory; ` +
+        `${tryAgain ? 'it is tried again after a later turn' : 'the node refused it for good'}: ${e.message}`);
+      if (tryAgain) return;
     }
-    waiting = waiting.filter((other) => other !== name);
-    // A turn to try again goes to the end, so it cannot keep the others waiting.
-    if (again) waiting.push(name);
-    saveWaitingTurns(sessionKey, waiting);
-    if (again) return;
   }
 }
 
@@ -569,15 +600,9 @@ function sessionTriples(cfg, state, payload) {
 
 // ── Event handlers ────────────────────────────────────────────
 
-async function handleBeforeSubmitPrompt(cfg, payload) {
+async function handleBeforeSubmitPrompt(payload) {
   const sessionKey = extractSessionKey(payload);
-  const state = loadSessionState(sessionKey) ?? {
-    sessionKey,
-    sessionUri: sessionUri(sessionKey),
-    startedAt: new Date().toISOString(),
-    turnIndex: 0,
-    pendingPrompt: null,
-  };
+  const state = loadSessionState(sessionKey) ?? newSessionState(sessionKey);
   state.pendingPrompt = extractText(payload) ?? '';
   state.pendingPromptAt = new Date().toISOString();
   // Reserve a UNIQUE turn slot for this prompt. `maxAssignedTurnIndex`
@@ -603,19 +628,13 @@ async function handleBeforeSubmitPrompt(cfg, payload) {
 
 async function handleAfterAgentResponse(cfg, payload) {
   const sessionKey = extractSessionKey(payload);
-  const state = loadSessionState(sessionKey) ?? {
-    sessionKey,
-    sessionUri: sessionUri(sessionKey),
-    startedAt: new Date().toISOString(),
-    turnIndex: 0,
-    pendingPrompt: null,
-  };
+  const state = loadSessionState(sessionKey) ?? newSessionState(sessionKey);
   // Consume the slot reserved by handleBeforeSubmitPrompt. This is
   // unique per prompt by construction (see the comment there). Older
   // state files written before the maxAssignedTurnIndex contract was
   // introduced won't have `pendingTurnIndex`; fall back to the legacy
   // turnIndex+1 calc so an in-flight upgrade doesn't lose a turn.
-  // We DON'T advance state.turnIndex yet — only after writeTriples()
+  // We DON'T advance turnIndex yet — only after writeTriples()
   // succeeds — so reads of state.turnIndex elsewhere still reflect
   // "last successfully committed turn".
   const idx = state.pendingTurnIndex ?? (state.turnIndex + 1);
@@ -626,14 +645,24 @@ async function handleAfterAgentResponse(cfg, payload) {
   const meta = extractMeta(payload);
   const hash = crypto.createHash('sha256').update(userText + '\0' + asstText).digest('hex').slice(0, 32);
 
+  // A private setting counts at once for every turn not shared yet, and for the
+  // rest of the session, also when a call to the node fails below.
+  if (cfg.privacy === 'private' && !state.private) {
+    updateSessionState(sessionKey, (current) => {
+      current.private = true;
+      delete current.unshared;
+    });
+  }
+  if (state.private) cfg = { ...cfg, privacy: 'private' };
+
   if (!cfg.project) { log('no project configured — skipping turn write'); return; }
   await ensureSubGraph(cfg);
 
-  // Bootstrap: the V9 `sessionStart` hook is retired, so EVERY first
-  // turn of a session needs to also emit the Session triples alongside
-  // the Turn so the UI / MCP always sees a proper `chat:Session` entity
-  // pointing to its `chat:Turn`s.
-  const bootstrapSession = idx === 1 && !state.sessionWritten;
+  // Bootstrap: the V9 `sessionStart` hook is retired, so the first turn
+  // that is stored also emits the Session triples, so the UI / MCP always
+  // sees a proper `chat:Session` entity pointing to its `chat:Turn`s. They
+  // hold the session's privacy flag, so they wait until the setting is known.
+  const bootstrapSession = !state.sessionWritten && cfg.privacy !== null;
   const triples = [
     { subject: turn, predicate: P.type, object: URI(T.Turn) },
     { subject: turn, predicate: P.inSession, object: URI(state.sessionUri) },
@@ -665,6 +694,9 @@ async function handleAfterAgentResponse(cfg, payload) {
   triples.push({ subject: state.sessionUri, predicate: P.modified, object: LIT(now, NS.xsd + 'dateTime') });
   if (bootstrapSession) {
     triples.push(...sessionTriples(cfg, state, payload));
+  } else if (cfg.privacy === 'private') {
+    // Made private in mid-session: the session's flag has to say so, too.
+    triples.push({ subject: state.sessionUri, predicate: P.privacy, object: LIT('private') });
   }
 
   let writeOk = false;
@@ -672,13 +704,6 @@ async function handleAfterAgentResponse(cfg, payload) {
   try {
     await writeTriples(cfg, triples, turnAssertion);
     writeOk = true;
-    state.turnIndex = idx;
-    state.pendingPrompt = null;
-    state.pendingTurnIndex = null;
-    if (bootstrapSession) state.sessionWritten = true;
-    // With auto-share off nothing waits, including turns held back before.
-    if (cfg.autoShare) state.unshared = [...(state.unshared ?? []), turnAssertion];
-    else delete state.unshared;
     log(`wrote turn #${idx} for session ${sessionKey}${bootstrapSession ? ' (bootstrapped session)' : ''}`);
   } catch (err) {
     // Slot idx is ABANDONED — `maxAssignedTurnIndex` was already
@@ -698,11 +723,25 @@ async function handleAfterAgentResponse(cfg, payload) {
     log(`turn write failed (turn #${idx} abandoned; slot will not be reused): ${err?.message ?? err}`);
   }
 
-  state.lastEventAt = now;
   // Saved before the node is asked about sharing: if the hook is stopped while
   // it waits, the turn is still on the list.
-  saveSessionState(sessionKey, state);
-  if (writeOk) await shareWaitingTurns(cfg, state);
+  updateSessionState(sessionKey, (current) => {
+    current.lastEventAt = now;
+    if (!writeOk) return;
+    current.turnIndex = Math.max(current.turnIndex ?? 0, idx);
+    // The next prompt may be waiting already; its text and number stay.
+    if ((current.pendingTurnIndex ?? idx) === idx) {
+      current.pendingPrompt = null;
+      current.pendingTurnIndex = null;
+    }
+    if (bootstrapSession) current.sessionWritten = true;
+    // With auto-share off or a private setting nothing waits, including turns held back before.
+    if (cfg.autoShare && !current.private) {
+      current.unshared = [...new Set([...(current.unshared ?? []), turnAssertion])];
+    } else delete current.unshared;
+  });
+  if (writeOk && cfg.privacy === 'private') log(`auto-share skipped: session ${sessionKey} is private`);
+  else if (writeOk && cfg.autoShare) await shareWaitingTurns(cfg, state, turnAssertion);
   return writeOk;
 }
 
@@ -721,8 +760,8 @@ const isMainModule = (() => {
 
 if (isMainModule) (async () => {
   const payload = await readStdinJson();
-  const cfg = loadConfig();
-  log(`cfg: api=${cfg.api} project=${cfg.project} agent=${cfg.agent} token=${cfg.token ? '[set]' : '[empty]'} autoShare=${cfg.autoShare}`);
+  const cfg = EVENT === 'beforeSubmitPrompt' || EVENT === 'UserPromptSubmit' ? null : loadConfig();
+  if (cfg) log(`cfg: api=${cfg.api} project=${cfg.project} agent=${cfg.agent} token=${cfg.token ? '[set]' : '[empty]'} autoShare=${cfg.autoShare}`);
   try {
     switch (EVENT) {
       // Cursor native events + Claude Code equivalents:
@@ -734,7 +773,7 @@ if (isMainModule) (async () => {
       // referencing them are no-ops.
       case 'beforeSubmitPrompt':
       case 'UserPromptSubmit':
-        await handleBeforeSubmitPrompt(cfg, payload);
+        await handleBeforeSubmitPrompt(payload);
         break;
       case 'afterAgentResponse':
       case 'Stop':
