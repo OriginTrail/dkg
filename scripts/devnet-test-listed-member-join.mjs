@@ -32,6 +32,13 @@
 // addresses, and a devnet has no others. In 6 and 7 the member's node may still
 // know the curator's address from before.
 //
+// The curator's node needs the member's encryption key to add it, and an Edge
+// that has never met the member looks it up at a Core. Whether that was needed
+// depends on what ran on the network before: the store of node 5 is read for the
+// key first, and the output says which case it was. An agent made for this run can't take
+// the place of node 6's own, because a node publishes only the profile of its
+// default agent.
+//
 // Left to packages/agent/test/listed-member-join*.test.ts, which has a mock
 // chain: which peer may answer as the curator's, a graph that changed owner,
 // curators on an earlier version, unsubscribing meanwhile, a request that nobody
@@ -39,13 +46,17 @@
 // last one can't be made here, because a subscription without a place on the
 // list is refused.
 //
-// Every node runs at the end, and nodes 5 and 6 are connected, also after a
-// failure. After SIGINT or SIGTERM the nodes that are off are started.
+// At the end, also after a failure, every node runs, nodes 5 and 6 are connected,
+// and node 6 has unsubscribed from the graphs of this run; node 5, which created
+// them, keeps them. After SIGINT or SIGTERM only the nodes that are off are
+// started, and the subscriptions stay.
 // Exit code: 0 when every check passed, else 1.
 // Env: DEVNET_DIR, API_PORT_BASE, LIBP2P_PORT_BASE; JOIN_WAIT_SEC (180), the
-// longest wait after a subscription; and RETURN_WAIT_SEC (240), the longest one
+// longest wait after a subscription; and RETURN_WAIT_SEC (360), the longest one
 // after the curator is back. The node tries 3 s after the subscription, then
 // 5, 15, 30, 60 and 120 s after each attempt, which takes up to a minute itself.
+// So after a curator that was away for a minute or two, up to three minutes can
+// pass before it is asked, and the earlier asset takes a moment more.
 import { spawn } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -53,12 +64,12 @@ import { bare, checkRun, devnetFromEnv, everyStep, REPO_ROOT, until } from './li
 import { shareOne } from './lib/devnet-publish-one.mjs';
 import { brief, sleep } from './lib/member-sharing/devnet.mjs';
 import { subscriptionState } from './lib/qa/context-graph-listing.mjs';
-import { joinRequestsIn } from './lib/qa/join-requests.mjs';
+import { JOIN_LOG, joinRequestsIn } from './lib/qa/join-requests.mjs';
 import { connectionsObservation, inScope, sharedMemoryScope } from './lib/qa/member-sharing.mjs';
 
 const CURATOR = 5, MEMBER = 6, CORES = [1, 2, 3, 4];
 const JOIN_WAIT = Number(process.env.JOIN_WAIT_SEC || 180);
-const RETURN_WAIT = Number(process.env.RETURN_WAIT_SEC || 240);
+const RETURN_WAIT = Number(process.env.RETURN_WAIT_SEC || 360);
 /** A chain read, a proof and a request are done in seconds; the member's first three attempts begin within this time. */
 const FIRST_TRIES = 40;
 const stamp = Date.now().toString(36);
@@ -204,6 +215,10 @@ async function holds(node, graph, asset, seconds) {
 /** How often a node has the earlier asset of a graph in its store, whatever graph it is in. */
 const inStore = (node, graph) => devnet.stored(node, `<${subject(graph.earlier)}> <${predicate}> ?v`);
 
+/** How many encryption keys of an agent node 5 has in its store, also those that came with a join request. */
+const keysOf = ({ agentAddress }) => devnet.stored(CURATOR,
+  `?agent <https://dkg.network/ontology#publicEncryptionKey> ?key FILTER(LCASE(STR(?agent)) = "did:dkg:agent:${agentAddress.toLowerCase()}")`);
+
 /** Which of the graphs a node follows. */
 async function follows(node, ...asked) {
   const answer = await devnet.api(node, 'GET', '/api/context-graph/list');
@@ -253,7 +268,14 @@ async function prepare() {
   await needed(`node ${CURATOR} registers six private graphs and shares an asset in each`, async () => {
     for (const graph of Object.values(graphs)) if (graph !== named) await create(graph);
   });
+  let known;
+  await needed(`node ${CURATOR} has the key of its own agent in its store, so the look for the key of node ${MEMBER}'s agent counts`, async () => {
+    if (keysOf(curator) === 0) throw new Error('the look finds no key of its own agent');
+    known = keysOf(member) > 0;
+    return known ? 'that one is there too, from before this run' : 'that one is not there';
+  });
   const added = await check(`node ${CURATOR} adds the agent of node ${MEMBER} by its address alone`, async () => {
+    const mark = devnet.logSize(CURATOR);
     let refusals = 0;
     const { answer } = await until(async () => {
       const now = await addByAddress(subscribed);
@@ -262,10 +284,14 @@ async function prepare() {
       return { ok: !early, answer: now, why: brief(now) };
     }, 60, 5000);
     if (answer.status !== 200) throw new Error(brief(answer));
-    return refusals === 0 ? 'at once' : `after ${refusals} refusal(s), as its profile was missing`;
+    // The line may be written a moment after the answer.
+    const lookedUp = () => until(() => ({ ok: devnet.logSince(CURATOR, mark).includes(JOIN_LOG.keyLookup) }), 5, 500).then(() => true, () => false);
+    const how = known ? 'its key was known already, so the look-up was not needed'
+      : await lookedUp() ? 'its key was looked up at a Core' : 'its key was not known, and the log names no look-up';
+    return `${how}; ${refusals === 0 ? 'at once' : `after ${refusals} refusal(s)`}`;
   });
   if (!added) {
-    // A share fetches the profiles of the members, which adding one does not.
+    // The share looks the key up in its own way, so that the rest can still run.
     await needed(`node ${CURATOR} can add it after a share to a graph that named it from the start`, async () => {
       await create(named, [curator.agentAddress, member.agentAddress]);
       await add(subscribed);
@@ -368,9 +394,6 @@ async function nothingByItself() {
   }
 }
 
-/** What the member's node logs when it finds that the curator rejected it, and when an attempt reached no node of the curator. */
-const REJECTED = 'rejected the join request of agent', NOBODY = 'no node of the curator answered';
-
 async function rejectedBefore() {
   const { rejected } = graphs;
   await needed('the curator rejects a request that the member sent by hand, and the member knows it', async () => {
@@ -383,7 +406,7 @@ async function rejectedBefore() {
     await until(async () => ({ ok: await openRequest(rejected), why: 'the curator lists no request of the member' }), 120);
     const answer = await devnet.ask(CURATOR, 'POST', route(rejected, 'reject-join'), { agentAddress: member.agentAddress });
     if (answer.status !== 'rejected') throw new Error(JSON.stringify(answer).slice(0, 300));
-    await hasNoted(rejected, 'Join request rejected for', mark, 120);
+    await hasNoted(rejected, JOIN_LOG.decidedAgainst, mark, 120);
     rejected.asked = requests(rejected).length;
     if (rejected.asked === 0) throw new Error('the look finds no request in the log of the curator, so it shows nothing');
   });
@@ -391,7 +414,7 @@ async function rejectedBefore() {
     await add(rejected);
     const mark = devnet.logSize(MEMBER);
     await subscribe(rejected, overApi);
-    await hasNoted(rejected, REJECTED, mark, 90);
+    await hasNoted(rejected, JOIN_LOG.notAskingAgain, mark, 90);
     await noFurtherRequest();
   });
 }
@@ -409,8 +432,8 @@ async function curatorAway() {
   const tried = await check('the member subscribes while the curator is off, and its node finds nobody to ask', async () => {
     const mark = devnet.logSize(MEMBER);
     await subscribe(later, overApi);
-    await hasNoted(later, NOBODY, mark, 120);
-    return /no node of the curator answered \(\d+ asked\)/.exec(noted(later, NOBODY, mark))?.[0];
+    await hasNoted(later, JOIN_LOG.nobodyAnswered, mark, 120);
+    return /no node of the curator answered \(\d+ asked\)/.exec(noted(later, JOIN_LOG.nobodyAnswered, mark))?.[0];
   });
   await restart(CURATOR);
   if (tried) {
@@ -441,9 +464,19 @@ async function curatorAway() {
   }
   await check('the rejected member has not asked again after its restart either', async () => {
     if (!rejected.subscribedAt) throw new Error('it had not subscribed');
-    await hasNoted(rejected, REJECTED, mark, 90);
+    await hasNoted(rejected, JOIN_LOG.notAskingAgain, mark, 90);
     await noFurtherRequest();
   });
+}
+
+/** Ends the member's subscriptions to the graphs of this run. */
+async function unsubscribe() {
+  const all = Object.values(graphs);
+  await everyStep((await follows(MEMBER, ...all)).map(graph => async () => {
+    await devnet.ask(MEMBER, 'POST', '/api/context-graph/unsubscribe', { contextGraphId: graph.id });
+  }));
+  const left = await follows(MEMBER, ...all);
+  if (left.length > 0) throw new Error(`node ${MEMBER} still follows [${left.map(({ use }) => use)}]`);
 }
 
 async function leaveAsBefore() {
@@ -452,6 +485,7 @@ async function leaveAsBefore() {
     ...[...down].map(node => () => restart(node)),
     () => devnet.connect(MEMBER, CURATOR),
     ...[CURATOR, MEMBER].flatMap(node => CORES.map(core => () => devnet.connect(node, core))),
+    unsubscribe,
   ]);
 }
 
@@ -462,6 +496,6 @@ await check('the run got to its end', async () => {
   await rejectedBefore();
   await curatorAway();
 });
-await check('every node runs and is connected again', leaveAsBefore);
+await check(`every node runs and is connected again, and node ${MEMBER} has left the graphs of this run`, leaveAsBefore);
 console.log(`Times:\n${times.map(line => `  ${line}`).join('\n') || '  none'}`);
 process.exitCode = finish();

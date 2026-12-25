@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { joinRequestsIn } from '../qa/join-requests.mjs';
+import { JOIN_LOG, joinRequestsIn } from '../qa/join-requests.mjs';
 
 const wallet = `0x${'aB'.repeat(20)}`, agent = `0x${'1c'.repeat(20)}`;
 const graph = `${wallet}/plans`;
@@ -32,7 +32,27 @@ test('a graph whose name only begins or ends the same is another graph', () => {
   assert.deepEqual(joinRequestsIn('', graph), []);
 });
 
+const agentSource = file => readFileSync(new URL(`../../../packages/agent/src/${file}`, import.meta.url), 'utf8');
+
 test('the node still writes the line this reads', () => {
-  const source = readFileSync(new URL('../../../packages/agent/src/dkg-agent-lifecycle.ts', import.meta.url), 'utf8');
+  const source = agentSource('dkg-agent-lifecycle.ts');
   assert.ok(source.includes('`PROTOCOL_JOIN_REQUEST from ${peerTag} for "${contextGraphId}": accepted for admission processing for ${delegation.agentAddress}`'));
+});
+
+test('the node still writes the other lines that the check of a listed member waits for', () => {
+  // As the source has them, with the place of the graph's name, which the check looks for in the same line.
+  const written = {
+    decidedAgainst: ['dkg-agent-join.ts', '`Join request rejected for "${input.contextGraphId}"`'],
+    notAskingAgain: ['listed-member-join.ts', '`The curator of private context graph "${contextGraphId}" rejected the join request of agent `'],
+    nobodyAnswered: ['listed-member-join.ts', '`no node of the curator answered (${asked.size} asked). If '],
+    keyLookup: ['sync/on-demand-agents-phonebook.ts', '`On-demand agents phonebook fetch: trigger=${trigger} `'],
+  };
+  assert.deepEqual(Object.keys(written).sort(), Object.keys(JOIN_LOG).sort());
+  for (const [name, [file, text]] of Object.entries(written)) {
+    const source = agentSource(file);
+    assert.ok(source.includes(text), `${file} no longer has ${text}`);
+    assert.ok(text.replace('${trigger}', 'share-recipient').includes(JOIN_LOG[name]), `${name} is not part of ${text}`);
+  }
+  assert.ok(agentSource('listed-member-join.ts').includes('`Context graph "${contextGraphId}": its listed member has not joined yet, ${outcome.reason}. `'));
+  assert.ok(agentSource('sync/on-demand-agents-phonebook.ts').includes("| 'share-recipient'"));
 });
