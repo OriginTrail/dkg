@@ -1153,7 +1153,7 @@ describe('VM refresh worker (#2858)', () => {
     await expect(internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx, nudgeOptions({ blockNumber: 90 })))
       .resolves.toEqual([]);
     await expect(internals.reconcileChainOrdinal(CG, ON_CHAIN_CG, 0, 200))
-      .resolves.toEqual({ status: 'already', blockNumber: 200 });
+      .resolves.toEqual({ status: 'already', blockNumber: 200, kaId: expect.any(BigInt) });
     expect(rootReads.calls.length).toBe(rootReadsBefore);
     expect(fetches.calls).toHaveLength(1);
   });
