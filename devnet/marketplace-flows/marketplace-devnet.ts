@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * The marketplace suite's devnet helpers: a node's API with any method, the
- * `marketplace` block of a node's config file, node restarts, the chain's
- * marketplace contracts, and the chain's clock moved to an epoch's start.
+ * `marketplace` block of a node's config file, node restarts, a Marketplace
+ * Context Graph of a test's own, a Conviction Account that grants a buyer, the
+ * chain's marketplace contracts, and the chain's clock moved to an epoch's start.
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -11,6 +12,7 @@ import { ethers } from 'ethers';
 import {
   DEVNET_DIR,
   REPO_ROOT,
+  createFreshPca,
   fetchRetry,
   readNodeConfig,
   waitFor,
@@ -99,6 +101,12 @@ export function marketplaceFile(num: number, name: string): any {
   return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
 }
 
+/** A seller that ticks every 5 seconds and lands whatever the devnet's gas price is. */
+export const QUICK_SELLER = {
+  tickSeconds: 5,
+  landing: { baseFeeCeilingGwei: 1_000, lastStretchBaseFeeCeilingGwei: 1_000, completedMarginSeconds: 0 },
+};
+
 // ───────────────────────── restarts ─────────────────────────
 
 const PATHS: lifecycle.DevnetPaths = { repoRoot: REPO_ROOT, devnetDir: DEVNET_DIR };
@@ -116,6 +124,19 @@ export async function restartNode(num: number, timeoutMs = 180_000): Promise<voi
   });
 }
 
+/** Put back the config files `saved` holds, and restart the nodes whose file changed. */
+export async function putConfigsBack(saved: ReadonlyMap<number, string>): Promise<void> {
+  for (const [num, text] of saved) {
+    try {
+      if (configText(num) === text) continue;
+      restoreConfig(num, text);
+      await restartNode(num);
+    } catch (err) {
+      console.warn(`cleanup: could not put node${num} back: ${(err as Error).message}`);
+    }
+  }
+}
+
 /** The marketplace status once buying and selling are as `want` says. */
 export function waitForMarketplace(
   node: DevnetNode,
@@ -129,6 +150,56 @@ export function waitForMarketplace(
     if (want.selling !== undefined && status.json.selling !== want.selling) return null;
     return status.json;
   });
+}
+
+// ───────────────────────── graph and account ─────────────────────────
+
+/**
+ * A Marketplace Context Graph of the test's own, registered by `owner`. The Core Nodes `holders` hold it too, to sign
+ * for the seller's offers. The seller and the buyers subscribe themselves, as their marketplace starts, once the graph
+ * admits them.
+ */
+export async function createMarketplaceGraph(owner: DevnetNode, id: string, holders: readonly DevnetNode[]): Promise<void> {
+  const created = ok(await api(owner, 'POST', '/api/context-graph/create', {
+    id,
+    name: `Devnet marketplace ${id}`,
+    description: 'devnet marketplace-flows suite: the Marketplace Context Graph',
+    accessPolicy: 0,
+    publishPolicy: 1,
+    register: true,
+  }), `create ${id}`);
+  expect(created.registered, `register ${id}: ${JSON.stringify(created)}`).toBe(true);
+  for (const node of holders) {
+    // Asked again while the node cannot read the new graph's authority on chain yet (a retryable 503).
+    const subscribed = await waitFor(`node${node.num} subscribes to ${id}`, 120_000, 3_000, async () => {
+      const answer = await api(node, 'POST', '/api/context-graph/subscribe', { contextGraphId: id });
+      return answer.status === 503 && answer.json?.retryable === true ? null : answer;
+    });
+    ok(subscribed, `node${node.num} subscribes to ${id}`);
+    await waitFor(`node${node.num} holds ${id} with its on-chain id`, 120_000, 2_000, async () => {
+      const listed = await api(node, 'GET', '/api/context-graph/list');
+      const graph = (listed.json?.contextGraphs ?? []).find((g: any) => g.id === id);
+      return graph?.onChainId ? graph : null;
+    });
+  }
+}
+
+/**
+ * A Conviction Account of a fresh wallet that grants `node`'s buyer wallet until 30 days after `untilEpoch` ends: the
+ * node prepares what the owner sends, and the owner's wallet sends it. Its 50,000 TRAC get a discount.
+ */
+export async function accountThatGrants(state: DevnetState, node: DevnetNode, chronos: ethers.Contract, untilEpoch: number): Promise<bigint> {
+  const { accountId, admin: owner } = await createFreshPca(state, { committedTrac: 50_000n * TRAC });
+  const accountsOfOwner = async () => ok(await api(node, 'GET', `${MARKETPLACE}/accounts/of/${owner.address}`), 'accounts of the owner').accounts;
+  expect(await accountsOfOwner()).toEqual([expect.objectContaining({ accountId: String(accountId), serviceSpending: false, grant: null })]);
+
+  const prepared = ok(await api(node, 'POST', `${MARKETPLACE}/accounts/${accountId}/wallet-grant`, {
+    owner: owner.address, maxCostPerEpoch: String(100n * TRAC), expiresAt: Number(await chronos.timestampForEpoch(untilEpoch + 1)) + 30 * 86_400,
+  }), 'prepare the grant');
+  expect(prepared.transactions.map((t: any) => t.purpose)).toEqual(['service-spending', 'add-buyer']);
+  for (const tx of prepared.transactions) await sendPrepared(owner, state.provider, tx);
+  expect((await accountsOfOwner())[0]).toMatchObject({ serviceSpending: true, grant: { live: true } });
+  return accountId;
 }
 
 // ───────────────────────── chain ─────────────────────────
