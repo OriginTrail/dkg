@@ -1,0 +1,2 @@
+# Deliberate breaks, area stores, part 4 of 4.
+run mutants-stores-4 14000 python3 devnet/qa/mutants.py run devnet/qa/stores.patches 4 4

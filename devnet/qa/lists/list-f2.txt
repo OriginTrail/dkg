@@ -1,0 +1,3 @@
+devnet 6
+run v10-rc-validation 1800 ./scripts/v10-rc-validation.sh
+run full-sweep 4200 ./scripts/_devnet-full-sweep.sh
