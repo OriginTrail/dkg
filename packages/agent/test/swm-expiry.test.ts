@@ -412,4 +412,79 @@ describe('shared-memory expiry', () => {
     expect(await size(inner, META)).toBe(0);
     expect(calls.length / 50).toBeLessThanOrEqual(5);
   });
+
+  it('removes shares without going through the metadata of all others for each of them', async () => {
+    const store = open();
+    const others = 4_000;
+    await store.insert(Array.from({ length: others }, (_, i) => [
+      ...operation(`fresh-${i}`, 0), quad(META, `did:dkg:otp:20430/${AUTHOR}/${10_000 + i}#dkg-swm-head`, `${DKG}shareOperationId`, `"fresh-${i}"`),
+    ]).flat());
+    for (let n = 0; n < 50; n += 1) await share(store, n, HOUR);
+    const query = store.query.bind(store);
+    let ms = 0;
+    store.query = async (sparql, options) => {
+      const start = performance.now();
+      const result = await query(sparql, options);
+      if (['graphScopedMetadata', 'currentHeadOwner', 'headOperations'].includes(options?.source?.split('.').pop() ?? '')) ms += performance.now() - start;
+      return result;
+    };
+    let once = Infinity;
+    for (let i = 0; i < 3; i += 1) {
+      const start = performance.now();
+      await query(`SELECT ?op WHERE { GRAPH <${META}> { ?op <${DKG}shareOperationId> ?id ; <${DKG}publishedAt> ?ts } }`);
+      once = Math.min(once, performance.now() - start);
+    }
+
+    await expect(host(store).run()).resolves.toBe(50);
+
+    expect(await size(store, META)).toBe(others * 4);
+    // Compared with reading all shares once. It was more than fifty times that.
+    expect(ms).toBeLessThan(once * 10);
+  });
+
+  it.each([
+    ['still owed', [], true],
+    ['given up', ['storageAckUnregisteredAt'], false],
+    ['replaced', ['storageAckSupersededAt'], false],
+    ['past the longest time, but seen on chain', ['storageAckRegisteredAt'], true],
+    ['past the longest time', [], false],
+  ] as const)('looks at every operation of a head: another copy is %s', async (state, stamps, stays) => {
+    const store = open();
+    const copy = await share(store, 6, HOUR);
+    // No operation by its type, so the run does not list it itself.
+    const other = `${copy.op}:signed`;
+    const age = state.startsWith('past') ? 400 * 24 * HOUR : HOUR;
+    await store.insert([
+      quad(META, other, `${DKG}shareOperationId`, '"v2-6"'), quad(META, other, `${DKG}publishedAt`, xsdDateTimeLiteral(new Date(Date.now() - age))),
+      ...storageAckLedgerEntryQuads({
+        operationSubject: other, namespace: CG, metaGraph: META, contextGraphId: '55', kaUal: copy.kaUal,
+        assertionVersion: 1, operation: 'publish', signedAt: new Date(Date.now() - age),
+      }),
+      ...stamps.map((stamp) => quad(STORAGE_ACK_LEDGER_GRAPH, other, `${DKG}${stamp}`, xsdDateTimeLiteral(new Date()))),
+    ]);
+
+    await expect(host(store, 'core').run()).resolves.toBe(1);
+
+    expect(await size(store, META, copy.op)).toBe(0);
+    expect(await size(store, copy.graph)).toBe(stays ? 1 : 0);
+    expect(await size(store, META, copy.head) > 0).toBe(stays);
+  });
+
+  it('keeps a head when only one of the two times of its other operation keeps that', async () => {
+    const store = open();
+    const copy = await share(store, 8, HOUR);
+    const other = `${copy.op}:signed`;
+    await store.insert([
+      quad(META, other, `${DKG}shareOperationId`, '"v2-8"'),
+      ...[HOUR, 400 * 24 * HOUR].map((age) => quad(META, other, `${DKG}publishedAt`, xsdDateTimeLiteral(new Date(Date.now() - age)))),
+      ...storageAckLedgerEntryQuads({
+        operationSubject: other, namespace: CG, metaGraph: META, contextGraphId: '55', kaUal: copy.kaUal,
+        assertionVersion: 1, operation: 'publish', signedAt: new Date(Date.now() - HOUR),
+      }),
+    ]);
+
+    await expect(host(store, 'core').run()).resolves.toBe(1);
+
+    expect([await size(store, copy.graph), await size(store, META, copy.op)]).toEqual([1, 0]);
+  });
 });
