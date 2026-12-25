@@ -82,7 +82,7 @@ Then run `dkg ka list-open-private` again to check that the asset is no longer i
 
 An asset that was published with 10.0.6 or an earlier release is read-only, so an update can't change its access policy.
 
-Each update is an on-chain transaction. Nodes that have already read the private part keep what they read.
+Each update is an on-chain transaction, and it needs a signature of the asset's current owner for exactly its content (`precomputedUpdateAttestation`). `POST /api/update` does not reach an asset in a sub-graph: use the SDK with `subGraphName` there. Nodes that have already read the private part keep what they read.
 
 ## Synchronous share failures
 
