@@ -15,6 +15,8 @@ import {
 } from '../src/ui/hooks/useVerifiableMemoryAnchors.js';
 import { parseVmReceiptRows, useVmReceiptsResource, VmReceiptsProvider, type VmReceiptsResource } from '../src/ui/hooks/useVmReceipts.js';
 
+vi.mock('../src/ui/lib/nodeEventStream.js', () => import('./helpers/event-source-stream.js'));
+
 const anchorsFromReceiptRows = (rows: Array<Record<string, unknown>>, cg: string) => newestFirst(parseVmReceiptRows(rows, cg));
 /** Render `child` under the graph's receipt owner, as ProjectView does. */
 const owned = (id: string, child: React.ReactElement) => React.createElement(function Owner() {
