@@ -20,7 +20,7 @@ import { ethers } from 'ethers';
 import { resolveActivePublicContextGraphChainProof as resolveStrictActivePublicChainProof, type ActivePublicContextGraphChainProof } from './active-public-context-graph-chain-proof.js';
 import { resolveContextGraphAgentGateAuthorityDecision } from './internal/context-graph-authority/context-graph-agent-gate-authority.js';
 import { resolveLiveOnChainAccessPolicyState as resolveLiveAccessPolicyState, type LiveOnChainAccessPolicyState } from './internal/context-graph-authority/context-graph-access-policy.js';
-import { createContextGraphAuthorityError, createRecipientAuthorityChangedError, isContextGraphAuthorityUnavailableMarker, isRetryableContextGraphAuthorityUnavailableReason, type ContextGraphAgentGateAuthority } from './internal/context-graph-authority/context-graph-authority.js';
+import { createContextGraphAuthorityError, createRecipientAuthorityChangedError, isContextGraphAuthorityUnavailableMarker, isRetryableContextGraphAuthorityUnavailableError, isRetryableContextGraphAuthorityUnavailableReason, type ContextGraphAgentGateAuthority } from './internal/context-graph-authority/context-graph-authority.js';
 import type { RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
 import { resolveSwmMemberRecoveryAuthorityDecision, resolveSwmRegisteredAuthorityDecision, resolveSwmTransportAuthorityDecision, type SwmRegisteredAuthorityReadOptions, type SwmTransportAuthority } from './internal/context-graph-authority/swm-transport-authority.js';
 import { noRosterFrom } from './internal/context-graph-authority/unanswered-authority-read.js';
@@ -28,7 +28,7 @@ import { FANOUT_RESPONSE_REJECTED, FANOUT_RESPONSE_RETRYABLE } from './swm/subst
 import { ownerTieOfferGraph } from './swm/owner-tie-offer.js';
 import { coreHostedOwnerPeerTie } from './core-hosted-definition.js';
 import { refuseUnlistedWorkspaceSigner } from './internal/context-graph-authority/approved-member-metadata-pending.js';
-import { refreshMemberListBeforeShare } from './internal/share-member-list-refresh.js';
+import { readAgainAfterMemberListChange, refreshMemberListBeforeShare } from './internal/share-member-list-refresh.js';
 import { SyncTargetSupersededError } from './sync/error-tags.js';
 import { resolveAssetUalFromKaIdentity } from './ka-identity.js';
 
@@ -1408,7 +1408,12 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     // this keeps state I/O out of the authority-fenced interval between the
     // final recipient recheck and sender-key epoch selection/creation.
     await this.loadSwmSenderKeyState();
-    return this.resolveWorkspaceAgentRecipientsForCurrentAuthority(input, { beforeShare: true });
+    return readAgainAfterMemberListChange(
+      this,
+      input.contextGraphId,
+      (isRepeat) => this.resolveWorkspaceAgentRecipientsForCurrentAuthority(input, { beforeShare: !isRepeat }),
+      isRetryableContextGraphAuthorityUnavailableError,
+    );
   }
 
   /**
