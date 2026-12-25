@@ -9,7 +9,7 @@ import type { RpcEndpoint } from './validated-rpc-endpoint.js';
 
 import { Contract, ethers, type JsonRpcProvider } from 'ethers';
 
-import { ContextGraphNameHashAmbiguousError } from './context-graph-name-hash-resolver.js';
+import { ContextGraphNameHashAmbiguousError, contextGraphNameHashOvertakenError } from './context-graph-name-hash-resolver.js';
 import { CG_REGISTRY_MAX_SCAN_PAGES } from './evm-adapter-constants.js';
 import { activeRpcRequestAbortSignal, activeRpcRequestContext, withRpcRequestContext, withRpcRequestTimeout } from './rpc-request-transport.js';
 import { classifyRpcRetryDisposition } from './evm-adapter-rpc.js';
@@ -338,7 +338,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     if (rebuild || staged.length > 0) {
       const currentAnchorHash = await this.loadAnchorHash(nextAnchor.blockNumber);
       if (currentAnchorHash?.toLowerCase() !== nextAnchor.blockHash) {
-        throw new Error(
+        throw contextGraphNameHashOvertakenError(
           'resolveContextGraphIdByNameHash: canonical chain anchor changed ' +
           'during current-slot refresh',
         );
@@ -393,7 +393,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     // The last read of all, so that it covers the ones before it.
     if (verifyFinalBoundary || multicall3 !== undefined) {
       if ((await this.loadAnchorHash(nextAnchor.blockNumber))?.toLowerCase() !== nextAnchor.blockHash) {
-        throw new Error(
+        throw contextGraphNameHashOvertakenError(
           'resolveContextGraphIdByNameHash: canonical chain anchor changed during verification',
         );
       }
@@ -586,7 +586,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       this.bindingEpoch !== token.epoch
       || !sameContextGraphNameHashSlotScope(token.scope, scopeAfter)
     ) {
-      throw new Error(
+      throw contextGraphNameHashOvertakenError(
         'resolveContextGraphIdByNameHash: chain provider or ContextGraphStorage ' +
         `binding changed during ${lane}`,
       );
@@ -720,7 +720,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       const currentBoundary = await this.loadProviderHighWaters();
       requireRegistryCounterMajority(currentBoundary, 'historical scan', currentBoundary.latestId);
       if (currentBoundary.latestId !== scannedRegistryHighWater) {
-        throw new Error(
+        throw contextGraphNameHashOvertakenError(
           `resolveContextGraphIdByNameHash: registry high-water changed from ` +
           `${scannedRegistryHighWater.toString()} to ` +
           `${currentBoundary.latestId.toString()} during historical scan`,
@@ -778,7 +778,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     if (verification !== undefined) {
       requireRegistryCounterMajority(verification, 'historical scan', verification.latestId);
       if (verification.latestId !== scannedRegistryHighWater) {
-        throw new Error('resolveContextGraphIdsByNameHashes: registry high-water changed during historical batch');
+        throw contextGraphNameHashOvertakenError('resolveContextGraphIdsByNameHashes: registry high-water changed during historical batch');
       }
     }
     await this.verifyCurrentBindings(bindings, verification);
@@ -940,7 +940,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
         () => provider.getBlock(anchor.head),
       );
       if (block?.hash?.toLowerCase() !== anchor.headHash) {
-        throw new Error(
+        throw contextGraphNameHashOvertakenError(
           'resolveContextGraphIdByNameHash: canonical chain anchor changed ' +
           'during historical scan',
         );

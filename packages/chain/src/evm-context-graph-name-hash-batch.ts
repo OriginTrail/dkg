@@ -18,6 +18,7 @@
 import type { Contract, Interface } from 'ethers';
 
 import { ChainRpcTransportError, createRpcTimeoutError } from './chain-rpc-transport-error.js';
+import { contextGraphNameHashOvertakenError } from './context-graph-name-hash-resolver.js';
 import { CONTEXT_GRAPH_NAME_HASH_LATE_COUNTER_WAIT_MS } from './evm-adapter-constants.js';
 import { errorMessage, errorStatus } from './evm-adapter-errors.js';
 import { classifyRpcRetryDisposition, isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
@@ -253,7 +254,7 @@ export async function readContextGraphNameHashesTogether(
 
 /** A graph was registered while the lookup ran, maybe under the same name. */
 export function contextGraphRegistryAdvancedError(from: bigint, to: bigint): Error {
-  return new Error(
+  return contextGraphNameHashOvertakenError(
     `resolveContextGraphIdByNameHash: Context Graph registry advanced from ` +
     `${from.toString()} to ${to.toString()} during current-slot resolution`,
   );

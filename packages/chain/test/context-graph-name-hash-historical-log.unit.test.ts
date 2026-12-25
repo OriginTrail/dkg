@@ -313,9 +313,10 @@ describe('historical Context Graph name-hash reverse resolution', () => {
       };
     });
 
-    await expect(fixture.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(
-      /canonical chain anchor changed during historical scan/i,
-    );
+    await expect(fixture.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toMatchObject({
+      code: 'CONTEXT_GRAPH_NAME_HASH_OVERTAKEN',
+      message: expect.stringMatching(/canonical chain anchor changed during historical scan/i),
+    });
     expect(fixture.getNameHash).not.toHaveBeenCalled();
   });
 
@@ -329,11 +330,12 @@ describe('historical Context Graph name-hash reverse resolution', () => {
       };
     });
 
-    await expect(scenario.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(
-      `registry high-water changed from ${
+    await expect(scenario.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toMatchObject({
+      code: 'CONTEXT_GRAPH_NAME_HASH_OVERTAKEN',
+      message: expect.stringContaining(`registry high-water changed from ${
         CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS + 1n
-      } to ${CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS + 2n} during historical scan`,
-    );
+      } to ${CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS + 2n} during historical scan`),
+    });
     expect(scenario.getNameHash).toHaveBeenCalledWith(42n);
   });
 

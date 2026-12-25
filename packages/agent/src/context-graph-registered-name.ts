@@ -12,8 +12,11 @@
  * Two nodes that register within the same few seconds can still both find the
  * name free: only the contract could refuse the second one.
  */
-import { hostOnlyRpcText, isContextGraphNameHashAmbiguous, type ChainAdapter, type ContextGraphLiveAuthority, type ContextGraphStorageEntry } from '@origintrail-official/dkg-chain';
-import { deriveCuratorDidFromCgId } from '@origintrail-official/dkg-core';
+import {
+  hostOnlyRpcText, isContextGraphNameHashAmbiguous, isContextGraphNameHashOvertaken,
+  type ChainAdapter, type ContextGraphLiveAuthority, type ContextGraphStorageEntry,
+} from '@origintrail-official/dkg-chain';
+import { deriveCuratorDidFromCgId, withRetry } from '@origintrail-official/dkg-core';
 import { runBoundedOperation } from './bounded-operation.js';
 import { CONTEXT_GRAPH_NAME_HASH_RESOLUTION_TIMEOUT_MS, LOCAL_ACCESS_CURATED } from './dkg-agent-constants.js';
 import {
@@ -22,6 +25,9 @@ import {
 
 /** With more registrations of one name than this, none of them is read. */
 const MAX_REGISTRATIONS_OF_ONE_NAME = 8;
+
+/** Lookups of one name in a row, about ten seconds with the pauses, while other registrations keep overtaking them. */
+const MAX_OVERTAKEN_LOOKUPS = 8;
 
 type NameLookupChain = Pick<ChainAdapter,
   'resolveContextGraphIdByNameHash' | 'resolveContextGraphIdsByNameHashes' | 'readContextGraphStorageRange'
@@ -120,7 +126,9 @@ export async function findOwnContextGraphRegistration(
   let onChainId: bigint | null;
   try {
     onChainId = await runBoundedOperation(
-      (signal) => lookUpContextGraphName(chain, claim.nameHash, signal),
+      (signal) => withRetry(() => lookUpContextGraphName(chain, claim.nameHash, signal), {
+        maxAttempts: MAX_OVERTAKEN_LOOKUPS, baseDelayMs: 200, maxDelayMs: 2_000, isRetryable: isContextGraphNameHashOvertaken, signal,
+      }),
       { label: 'the name lookup', timeoutMs: lookupTimeoutMs },
     );
   } catch (error) {

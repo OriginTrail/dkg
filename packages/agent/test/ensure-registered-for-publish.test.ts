@@ -9,7 +9,7 @@
  * `dkg-agent-on-chain-policy.test.ts` / `encrypt-inline-policy.test.ts`.
  */
 import { describe, it, expect, vi } from 'vitest';
-import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { contextGraphNameHashOvertakenError, MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, contextGraphMetaGraphUri, DKG_ONTOLOGY } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { findOwnContextGraphRegistration } from '../src/context-graph-registered-name.js';
@@ -319,6 +319,64 @@ describe('registering a graph whose name is on chain', () => {
     await here.registerContextGraph(id, { callerAgentAddress: owner });
     expect(registrations).toHaveBeenCalledTimes(1);
     expect(await status(here, id)).toBe('registered');
+  });
+
+  it('looks again when other registrations overtake the lookup, and registers once', async () => {
+    const chain = new MockChainAdapter();
+    const owner = chain.signerAddress;
+    const id = `${owner}/overtaken`;
+    const here = await nodeWithGraph(chain, id, 0);
+    const registrations = vi.spyOn(chain, 'createOnChainContextGraph');
+    const overtaken = async () => { throw contextGraphNameHashOvertakenError('registry advanced from 2 to 3'); };
+    const lookups = vi.spyOn(chain, 'resolveContextGraphIdsByNameHashes').mockImplementationOnce(overtaken).mockImplementationOnce(overtaken);
+
+    await here.registerContextGraph(id, { callerAgentAddress: owner });
+
+    expect(lookups).toHaveBeenCalledTimes(3);
+    expect(registrations).toHaveBeenCalledTimes(1);
+    expect(await status(here, id)).toBe('registered');
+  });
+
+  it('uses the registration that overtook the lookup when it is the owner\'s own', async () => {
+    const chain = new MockChainAdapter();
+    const owner = chain.signerAddress;
+    const id = `${owner}/overtaken-by-itself`;
+    const here = await nodeWithGraph(chain, id, 0);
+    let onChainId = '';
+    vi.spyOn(chain, 'resolveContextGraphIdsByNameHashes').mockImplementationOnce(async () => {
+      onChainId = await registerAs(chain, owner, id);
+      throw contextGraphNameHashOvertakenError('registry advanced from 0 to 1');
+    });
+    const registrations = vi.spyOn(chain, 'createOnChainContextGraph');
+
+    const registered = await here.registerContextGraph(id, { callerAgentAddress: owner });
+
+    expect(registered).toEqual({ onChainId, alreadyOnChain: true });
+    expect(registrations).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives up after eight lookups that were all overtaken, and sends nothing', async () => {
+    vi.useFakeTimers();
+    try {
+      let lookups = 0;
+      const busy = {
+        resolveContextGraphIdsByNameHashes: async () => {
+          throw contextGraphNameHashOvertakenError(`registry advanced from ${++lookups} to ${lookups + 1}`);
+        },
+      };
+      const outcome = findOwnContextGraphRegistration(busy, {
+        contextGraphId: 'busy', nameHash: ethers.id('busy'), curator: CURATOR, wallet: undefined, accessPolicy: 0,
+        namedCurators: async () => [], localMembers: async () => [], timeoutMs: 20,
+      }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(12_000);
+
+      expect(await outcome).toMatchObject({
+        code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', message: expect.stringMatching(/nothing was sent.*registry advanced from 8 to 9/),
+      });
+      expect(lookups).toBe(8);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('sends nothing after an answer that leaves the name out', async () => {
