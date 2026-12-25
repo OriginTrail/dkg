@@ -40,6 +40,16 @@ export interface StartedContextGraphCatchupJob {
   readonly settled: Promise<void>;
 }
 
+/** What the admission proved of a graph that is registered on chain and public; the graph's definition can be taken from the chain then. */
+export function registeredPublicProof(
+  authority: AllowedContextGraphSubscriptionAuthority,
+  contextGraphId: string,
+): { contextGraphId: string; onChainId: string } | undefined {
+  return authority.source === 'registered-chain' && authority.reason === 'chain-public' && authority.onChainId !== undefined
+    ? { contextGraphId, onChainId: authority.onChainId.toString(10) }
+    : undefined;
+}
+
 /**
  * Mint one catch-up job and start it detached. Synchronous up to the mint, so
  * a caller that checked `daemonState.catchupAcceptingJobs` without awaiting
@@ -52,11 +62,6 @@ export function startContextGraphCatchupJob(
   const store = input.store;
   const shouldSyncSharedMemory = input.includeSharedMemory;
   const readAuthority = input.admissionAuthority;
-  const registeredPublicProofFor = (verifiedContextGraphId: string) => readAuthority.source === 'registered-chain'
-    && readAuthority.reason === 'chain-public'
-    && readAuthority.onChainId !== undefined
-    ? { contextGraphId: verifiedContextGraphId, onChainId: readAuthority.onChainId.toString(10) }
-    : undefined;
 
   const jobId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const job: CatchupJob = {
@@ -104,7 +109,7 @@ export function startContextGraphCatchupJob(
       return agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
         id,
         undefined,
-        registeredPublicProofFor(id),
+        registeredPublicProof(readAuthority, id),
       ).catch(() => undefined);
     };
     let metadataPull = await pullMetadata(targetContextGraphId);
