@@ -253,8 +253,8 @@
       "about": "RFC-64 recovery harness: shares and published assets of a private graph" },
     { "id": "rfc64-cp3-private-provider-failover", "pnpm": "test:m3:rfc64-private-provider-failover", "network": "none", "minutes": 10,
       "about": "RFC-64 recovery harness: a second provider takes over from one that stops" },
-    { "id": "marketplace-flows", "inARow": true, "minutes": 9,
-      "about": "A seller, two buyers and their settlement. Moves the chain's clock over two epochs, so it is the last one" }
+    { "id": "marketplace-flows", "inARow": true, "minutes": 18,
+      "about": "A seller, its buyers and their settlement, plan changes, added funds, a new price and a pause. Moves the chain's clock over three epochs, so it is the last one" }
   ],
   "elsewhere": {
     "test:gate0:rfc64-persistence-lifecycle": "Runs on Windows, where it matters most, in rfc64-inventory-windows.yml. Its own tests also run on Linux in ci.yml.",
