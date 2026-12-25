@@ -1060,7 +1060,8 @@ export class ProtocolRouter {
         if (
           overallSignal.aborted ||
           overallDeadline.aborted ||
-          stopSignal?.aborted
+          stopSignal?.aborted ||
+          this.openingSignal?.aborted
         ) {
           throw err;
         }

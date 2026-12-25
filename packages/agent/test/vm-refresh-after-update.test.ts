@@ -460,6 +460,14 @@ describe('VmRefreshQueue', () => {
       expect(wakes).toEqual([]);
     });
 
+    it('comes one base interval after an attempt found no free place', () => {
+      const { queue, wakes } = wakingQueue();
+      queue.offer(inGraph('g'));
+      queue.settle(inGraph('g'), { outcome: 'retry', retryReason: 'capacity' });
+      vi.advanceTimersByTime(60_000);
+      expect(wakes).toEqual([{ at: 60_000, due: ['g'] }]);
+    });
+
     it('moves on to the next target once the earliest one is dropped', () => {
       const { queue, wakes } = wakingQueue();
       queue.offer(inGraph('first'), 30_000);

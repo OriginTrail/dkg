@@ -8,15 +8,18 @@ import { countingReads } from './support/counting-vm-reads.js';
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { DKGAgent } from '../src/index.js';
+import type { VmRefreshWork } from '../src/vm-refresh-work.js';
 import { OxigraphWorkerStore } from '@origintrail-official/dkg-storage';
-import { type MessageStreamPool, PhysicalWork, resolveOwnedWithinAbort } from '@origintrail-official/dkg-core';
+import { type MessageStreamPool, PhysicalWork, resolveOwnedWithinAbort, trackPhysical } from '@origintrail-official/dkg-core';
 import { MockChainAdapter, activeRpcRequestAbortSignal, withRpcRequestTimeout } from '@origintrail-official/dkg-chain';
 
 import {
   CG,
   localRootHex, localVersion,
+  materialize,
   refreshFixture,
   logLines,
+  nudgeOptions,
   ctx,
 } from './support/vm-refresh-member.js';
 
@@ -523,6 +526,43 @@ describe('VM refresh physical retirement', () => {
       expect(internals.vmRefreshQueue.snapshot().map(row => row.ual)).toEqual([first.ual]);
     } finally { aggregate.resolve(); pending.resolve(new Uint8Array(32)); }
     await internals.workLifetime.drain();
+  });
+
+  it.each(['the local copy changed', 'a newer update came'])('reads the live root again after a deferral when %s', async change => {
+    const { stall, bootMember } = refreshFixture();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { internals, kas, chain, updateOnChain, view, rootReads, snapshotReads } = await bootMember();
+    const ka = kas[0]!;
+    const versionB = { label: 'B', assertionVersion: 2n };
+    const busy = stall<void>();
+    const reads: VmRefreshWork = Reflect.get(internals, 'vmRefreshReads');
+    // One slot is taken, and the live read keeps the other: none is left for the pinned check.
+    const other = reads.run('other', 'other read', undefined, () => busy.promise);
+    const latest = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(async (id) => {
+      trackPhysical(busy.promise);
+      return rootReads(id);
+    });
+    view.laggingRoot = true;
+    await internals.handleKAUpdatedNudge(ka.kaId, updateOnChain(7n, versionB), ctx, nudgeOptions({ blockNumber: 100, logIndex: 0 }));
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(internals.vmRefreshQueue.pressure().graphs[0]?.nextRetry).toMatchObject({ reason: 'capacity', failures: 0 });
+    expect(latest).toHaveBeenCalledTimes(1);
+    expect(snapshotReads.calls).toHaveLength(0);
+    busy.resolve();
+    await other;
+    await new Promise(resolve => setImmediate(resolve));
+    view.laggingRoot = false;
+    view.blockNumber = 101;
+
+    const rootC = updateOnChain(7n, { label: 'C', assertionVersion: 3n });
+    if (change === 'the local copy changed') await materialize(internals.store, ka.ual, ka.kaId, versionB);
+    else await internals.handleKAUpdatedNudge(ka.kaId, rootC, ctx, nudgeOptions({ blockNumber: 101, logIndex: 0 }));
+    vi.setSystemTime(Math.max(Date.now(), internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt));
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+
+    expect(latest).toHaveBeenCalledTimes(2);
+    expect(await localRootHex(internals.store, ka.ual)).toBe(ethers.hexlify(rootC));
+    expect(internals.vmRefreshQueue.size).toBe(0);
   });
 
   it('checks the same root version after direct fallback while its aggregate still drains', async () => {

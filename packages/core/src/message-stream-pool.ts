@@ -733,10 +733,10 @@ export class MessageStreamPool {
       () => new PooledStreamResetError('pooled negotiation timed out'));
     const { signal } = lifetime;
     try {
-      const dial = () => this.negotiate(peerIdStr, signal);
+      const dial = (dialSignal: AbortSignal) => this.negotiate(peerIdStr, dialSignal);
       const state = await resolveOwnedWithinAbort(() => this.primePeer
         ? this.discovery.open(peerIdStr, signal, this.openTimeoutMs, discovery, this.primePeer, dial)
-        : dial(), signal);
+        : dial(signal), signal);
       if (!state) throw signal.reason;
       return state;
     } finally {

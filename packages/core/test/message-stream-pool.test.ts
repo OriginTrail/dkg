@@ -240,6 +240,7 @@ describe('MessageStreamPool', () => {
     const pool = new MessageStreamPool(node, { peerIdFromString: stubPeerIdFromString,
       openTimeoutMs: 100, primePeer: prime, idleTimeoutMs: 0, keepaliveIntervalMs: 0 });
     const owner = new Set<Promise<unknown>>();
+    const retryOwner = new Set<Promise<unknown>>();
     try {
       const send = () => pool.send(PEER_A, Uint8Array.of(1));
       const first = withPhysicalWork(op => owner.add(op), send);
@@ -252,7 +253,7 @@ describe('MessageStreamPool', () => {
         await failure;
         await flush();
         reachable = true;
-        result = send();
+        result = withPhysicalWork(op => retryOwner.add(op), send);
       } else release();
       await vi.advanceTimersByTimeAsync(1);
       expect(node.state.dials.get(PEER_A)).toBe(2);
@@ -261,11 +262,83 @@ describe('MessageStreamPool', () => {
       expect(prime).toHaveBeenCalledOnce();
       const retired = vi.fn();
       const done = Promise.allSettled(owner).then(retired);
+      // The second open runs beside the query of the first, and is charged for it too.
+      const retryRetired = vi.fn();
+      const retryDone = Promise.allSettled(retryOwner).then(retryRetired);
       await flush();
-      if (failure) expect(retired).not.toHaveBeenCalled();
+      if (failure) {
+        expect(retryOwner.size).toBeGreaterThan(0);
+        expect(retired).not.toHaveBeenCalled();
+        expect(retryRetired).not.toHaveBeenCalled();
+      }
       release();
       await done;
+      await retryDone;
     } finally { release(); await pool.close(); vi.useRealTimers(); }
+  });
+
+  it.each([true, false])('dials a found route in time while a known route hangs (heeds its signal: %s)', async heeds => {
+    vi.useFakeTimers();
+    const hanging = new FakeStream();
+    let finish!: (stream: FakeStream) => void, cachedSignal!: AbortSignal;
+    let dials = 0;
+    const node = makeFakeNode({ onDial: async (_id, signal) => {
+      if (++dials > 1) return new FakeStream();
+      cachedSignal = signal!;
+      return new Promise<FakeStream>((resolve, reject) => {
+        finish = resolve;
+        if (heeds) signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+      });
+    } });
+    const pool = new MessageStreamPool(node, { peerIdFromString: stubPeerIdFromString, openTimeoutMs: 100,
+      idleTimeoutMs: 0, keepaliveIntervalMs: 0,
+      primePeer: () => new Promise<void>(resolve => { setTimeout(resolve, 60); }) });
+    const owner = new Set<Promise<unknown>>();
+    try {
+      const sending = withPhysicalWork(op => owner.add(op), () => pool.send(PEER_A, Uint8Array.of(1)));
+      // The known route is dialled at 50, the answer comes at 60, and half of
+      // the 40 left then stay with the known route.
+      await vi.advanceTimersByTimeAsync(79);
+      expect(dials).toBe(1);
+      expect(cachedSignal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(cachedSignal.aborted).toBe(true);
+      expect(dials).toBe(2);
+      node.state.streams.get(PEER_A)!.feed(encodeFrame(FrameType.RESPONSE, Uint8Array.of(2)));
+      await expect(sending).resolves.toEqual(Uint8Array.of(2));
+
+      const retired = vi.fn();
+      const done = Promise.allSettled(owner).then(retired);
+      await flush();
+      if (!heeds) {
+        // The first dial still counts, and a stream it opens late is closed.
+        expect(retired).not.toHaveBeenCalled();
+        finish(hanging);
+        await flush();
+        expect(hanging.abortReason).not.toBeNull();
+      }
+      await done;
+      expect(pool.size()).toBe(1);
+    } finally { finish(hanging); await pool.close(); vi.useRealTimers(); }
+  });
+
+  it('keeps a slow known route that opens soon after the lookup answered', async () => {
+    vi.useFakeTimers();
+    const node = makeFakeNode({ onDial: () => new Promise<FakeStream>(resolve => {
+      setTimeout(() => resolve(new FakeStream()), 25);
+    }) });
+    const pool = new MessageStreamPool(node, { peerIdFromString: stubPeerIdFromString, openTimeoutMs: 100,
+      idleTimeoutMs: 0, keepaliveIntervalMs: 0,
+      primePeer: () => new Promise<void>(resolve => { setTimeout(resolve, 60); }) });
+    try {
+      const sending = pool.send(PEER_A, Uint8Array.of(1));
+      await vi.advanceTimersByTimeAsync(75);
+      node.state.streams.get(PEER_A)!.feed(encodeFrame(FrameType.RESPONSE, Uint8Array.of(2)));
+      await expect(sending).resolves.toEqual(Uint8Array.of(2));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(node.state.dials.get(PEER_A)).toBe(1);
+      expect(node.state.streams.get(PEER_A)!.abortReason).toBeNull();
+    } finally { await pool.close(); vi.useRealTimers(); }
   });
 
   it('times out callers but holds a shared slot through late dial cleanup', async () => {
