@@ -68,13 +68,15 @@ export function classifyPromoteRecoveryError(
     const causeCode = attributionToken(cause, 'code');
     const causeReason = attributionToken(cause, 'reason');
     const site = attributionToken(cause, 'site');
+    // A lack of room is named as in the answer and in the worker's log.
+    const loggedCauseCode = storageShortageCode(e) ?? causeCode;
     const causeSite = causeCode === 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE'
       && site && RECIPIENT_AUTHORITY_SITES.has(site) ? site : undefined;
     process.stderr.write(`[DKG-Daemon] ${JSON.stringify({
       event: 'knowledge_asset_share_prerequisite_unavailable',
       code: e.code,
       step: diagnosticPromoteStage(e),
-      ...(causeCode ? { causeCode } : {}),
+      ...(loggedCauseCode ? { causeCode: loggedCauseCode } : {}),
       ...(causeReason ? { causeReason } : {}),
       ...(causeSite ? { causeSite } : {}),
       ...context,

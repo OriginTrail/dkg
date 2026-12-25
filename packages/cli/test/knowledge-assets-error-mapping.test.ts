@@ -305,6 +305,19 @@ describe('knowledge-assets mutation error mapping', () => {
       expect(stderr).toHaveBeenCalled();
     });
 
+    it('logs a full disk under the same code as the answer', () => {
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      const { record, res } = fakeResponse();
+      respondAssertionError(res, {
+        code: 'PROMOTE_RETRYABLE_FAILURE', message: 'A promote prerequisite is temporarily unavailable',
+        cause: Object.assign(new Error('write failed'), { code: 'ENOSPC' }),
+      }, { contextGraphId: 'cg', name: 'same-asset', phase: 'swm-share' });
+      expect(JSON.parse(record.body).causeCode).toBe('DISK_FULL');
+      expect(loggedEvents(stderr)).toMatchObject([
+        { event: 'knowledge_asset_share_prerequisite_unavailable', causeCode: 'DISK_FULL' },
+      ]);
+    });
+
     it('does not report that nothing started, because the draft is already sealed', () => {
       vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
       const { record, res } = fakeResponse();
