@@ -287,6 +287,7 @@ export {
   isHubBindingNotFoundError,
 } from './hub-contract-not-found-error.js';
 export * from './marketplace.js';
+export type { EventScanFile } from './incremental-event-scan.js';
 export {
   OperationalKeyUnavailableError,
   isExternalEvmSigner,

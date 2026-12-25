@@ -268,14 +268,19 @@ export interface ConsentSigned {
   consent: Consent;
 }
 
-/**
- * `accountsPending`: the node was still reading the account list, or its read failed: `accounts` is the list it read last.
- * `accountsError`: why the last read that finished failed, when it did and none has succeeded since.
- * `consents`: not in the node's answer yet (pending-routes.ts): the consents this node signed, which it does not keep today.
- */
-export interface AccountsAnswer { accounts: Account[]; accountsPending?: boolean; accountsError?: string; consents?: ConsentSigned[] }
+/** An answer that lists the node's accounts. */
+export interface AccountListAnswer {
+  accounts: Account[];
+  /** The node was still reading the account list, or its read failed: `accounts` is the list it read last, and may be empty. */
+  accountsPending?: boolean;
+  /** Why the node's last account-list read that finished failed, when it did and none has succeeded since. */
+  accountsError?: string;
+}
 
-export interface Funding {
+/** `consents`: not in the node's answer yet (pending-routes.ts): the consents this node signed, which it does not keep today. */
+export interface AccountsAnswer extends AccountListAnswer { consents?: ConsentSigned[] }
+
+export interface Funding extends AccountListAnswer {
   buyerWallet: {
     address: string;
     eth: string;
@@ -285,11 +290,6 @@ export interface Funding {
     walletContractAllowance: string;
     walletContractAllowanceTrac: string;
   };
-  accounts: Account[];
-  /** The node was still reading the account list, or its read failed: `accounts` is the list it read last, and may be empty. */
-  accountsPending?: boolean;
-  /** Why the node's last account-list read that finished failed, when it did and none has succeeded since. */
-  accountsError?: string;
   epoch: number;
   epochEndsAt: number;
 }
