@@ -418,10 +418,9 @@ const MAX_POST_APPROVAL_CURATOR_SYNC_ROUNDS = 64;
 /** A recovery owner stops starting new assets after this scheduling quantum. */
 const DURABLE_RECOVERY_SETTLEMENT_SLICE_TIMEOUT_MS = 120_000;
 
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// pending-join-approvals.ts reads the approvals that still wait in the
+// substrate outbox, for listPendingJoinApprovalRetries(), and exports the
+// type of its entries. This local copy of that type is not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
