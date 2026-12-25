@@ -2069,16 +2069,21 @@ describe('EVMChainAdapter constructor / getters (no init)', () => {
         (err as any).code = 'NONCE_EXPIRED';
         throw err;
       }),
-      getTransactionReceipt: recorder(async () => null),
+      getTransaction: recorder(async () => null), getTransactionReceipt: recorder(async () => null),
     };
     const backup = {
       broadcastTransaction: recorder(async () => ({ hash: txHash })),
-      getTransactionReceipt: recorder(async () => null),
+      getTransaction: recorder(async () => null), getTransactionReceipt: recorder(async () => null),
     };
     (a as any).providers = [primary, backup];
 
-    await expect((a as any).sendSignedTransactionAndWait(signedTx, txHash, 'unit write'))
-      .rejects.toMatchObject({ code: 'NONCE_EXPIRED' });
+    vi.useFakeTimers(); // the endpoints are asked for the transaction twice, 5 seconds apart
+    try {
+      const refused = expect((a as any).sendSignedTransactionAndWait(signedTx, txHash, 'unit write'))
+        .rejects.toMatchObject({ code: 'NONCE_EXPIRED' });
+      await vi.advanceTimersByTimeAsync(6_000);
+      await refused;
+    } finally { vi.useRealTimers(); }
     expect(primary.broadcastTransaction.calls).toHaveLength(1);
     expect(backup.broadcastTransaction.calls).toEqual([]);
     expect(primary.getTransactionReceipt.calls).toEqual([]);
@@ -6155,7 +6160,7 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
     expect(maxInFlight).toBe(2);
     for (const call of prepareAcross.calls) {
       expect(call[4]).toBe('V10 publish');
-      expect(call[5]).toEqual({ gasLimitBufferBps: 2_500 });
+      expect(call[5]).toEqual({ gasLimitBufferBps: 2_500, spendsTrac: 1n });
     }
   });
 
@@ -6170,7 +6175,7 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
 
     expect(prepareAcross.calls).toHaveLength(1);
     expect(prepareAcross.calls[0][4]).toBe('V10 update');
-    expect(prepareAcross.calls[0][5]).toEqual({ gasLimitBufferBps: 2_500 });
+    expect(prepareAcross.calls[0][5]).toEqual({ gasLimitBufferBps: 2_500, spendsTrac: 1n });
   });
 
   // The 🔴 fix: BOTH write paths recover from a pre-broadcast
