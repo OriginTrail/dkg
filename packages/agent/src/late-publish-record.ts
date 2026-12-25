@@ -58,6 +58,8 @@ type Settlement =
   | { readonly state: 'recorded'; readonly publish: OnChainPublishResult }
   | { readonly state: 'pending'; readonly retryAtMs: number }
   | { readonly state: 'confirmed-only'; readonly error: Error }
+  /** Confirmed, but the chain has a newer version, which this node does not hold yet: this one is never recorded. */
+  | { readonly state: 'overtaken'; readonly error: Error }
   /** Nothing to wait for: never mined, or a newer version has replaced this one. */
   | { readonly state: 'gone' };
 
@@ -197,6 +199,7 @@ export async function settleEarlierPublish(
         + 'content is an update of it. Re-open the shared copy with wm/pull-from (layer "swm"), then finalize, share '
         + 'and publish it.');
     }
+    if (settlement.state === 'overtaken') throw settlement.error;
     if (settlement.state === 'confirmed-only') {
       if (!isEdited) throw settlement.error;
       throw staleError(`${settlement.error.message}. The asset was edited after that transaction was signed, so this node `
@@ -311,7 +314,8 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
   if (!receipt) {
     const canonical = await agent['chain'].resolveCanonicalFinalizationReceipt?.(txHash, { signal, includeKnowledgeAssetUpdates: isUpdate });
     if (minedUpdate && canonical?.status === 'rejected' && Date.now() >= pending.retryAtMs) {
-      // An endpoint without old state cannot prove which version the update wrote: hold nothing back for that.
+      // The endpoint that answered has no state of that block, so it cannot prove which version the update wrote. Such
+      // an answer does not move on to the next endpoint: hold nothing back for that.
       if (Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS) await forgetTransaction(agent, txHash);
       return { state: 'gone' };
     }
@@ -336,6 +340,15 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
     }
     await recordAsPublished(agent, request, receipt.kaId);
   } catch (error) {
+    const newest = await agent['chain'].readKnowledgeAssetVersionSnapshot?.(receipt.kaId, { signal }).catch(() => null);
+    if (newest && newest.rootCount > BigInt(request.assertionVersion!)) {
+      const isHere = await holdsVersion(agent, request, newest);
+      if (isHere || Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS) await forgetTransaction(agent, txHash);
+      return isHere ? { state: 'gone' } : { state: 'overtaken', error: staleError(
+        `Version ${request.assertionVersion} of ${request.kaUal} is confirmed with transaction ${txHash}, but the chain already `
+          + `has version ${newest.rootCount}, which this node does not hold yet. Nothing was sent. Once the node has that version, `
+          + 'finalize, share and publish your content as the next one.') };
+    }
     return { state: 'confirmed-only', error: createRpcTimeoutError(
       `Publish transaction ${txHash} for ${request.kaUal} is confirmed, but its content is not recorded as published `
         + `yet; the node tries again: ${errorText(error)}`,
@@ -358,10 +371,18 @@ async function isReplacedByNewerVersion(
   if (published === undefined || published === bareRoot(request.sealMerkleRoot)) return false;
   const local = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(agent.store, { contextGraphId, ual: request.kaUal! });
   if (local.state !== 'confirmed' || bareRoot(ethers.hexlify(local.envelope.merkleRoot)) !== published) return false;
-  const version = BigInt(local.envelope.assertionVersion);
-  if (version <= BigInt(request.assertionVersion!)) return false;
+  if (BigInt(local.envelope.assertionVersion) <= BigInt(request.assertionVersion!)) return false;
   const onChain = await agent['chain'].readKnowledgeAssetVersionSnapshot?.(kaId, { signal });
-  return !!onChain && onChain.rootCount === version && bareRoot(onChain.latestRoot) === published;
+  return !!onChain && await holdsVersion(agent, request, onChain);
+}
+
+/** Is the version that the chain names the one this node holds as published? */
+async function holdsVersion(
+  agent: DKGAgent, { contextGraphId, kaUal }: KnowledgeAssetVmPublishRequest, version: { rootCount: bigint; latestRoot: string },
+): Promise<boolean> {
+  const local = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(agent.store, { contextGraphId, ual: kaUal! });
+  return local.state === 'confirmed' && BigInt(local.envelope.assertionVersion) === version.rootCount
+    && bareRoot(ethers.hexlify(local.envelope.merkleRoot)) === bareRoot(version.latestRoot);
 }
 
 /**

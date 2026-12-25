@@ -316,6 +316,50 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
     expect(chain.sent).toHaveLength(1);
   });
 
+  describe('and the chain already has a third version from elsewhere', () => {
+    const thirdRoot = new Uint8Array(32).fill(7);
+    async function overtaken() {
+      const node = await timedOutUpdate();
+      chain.mine(node.second);
+      chain.readKnowledgeAssetVersionSnapshot = async () => ({ latestRoot: ethers.hexlify(thirdRoot), rootCount: 3n,
+        latestAuthor: wallet.address, latestPublisher: wallet.address, blockNumber: 9 });
+      return node;
+    }
+    /** The node takes the third version over. */
+    async function holdThird(ual: string, kaId: bigint) {
+      await store.deleteByPattern({ graph: META, subject: ual });
+      await store.insert(generateGraphKnowledgeAssetMetadata(
+        { ual, contextGraphId, assertionVersion: '3', merkleRoot: thirdRoot, publicTripleCount: 1, privateTripleCount: 0, publisherPeerId: 'other',
+          assertionGraph: knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 3)),
+          accessPolicy: withPrivatePart ? 'ownerOnly' : 'public', timestamp: new Date(0) },
+        { status: 'confirmed', confirmation: { kind: 'finalized-materialization',
+          provenance: { batchId: kaId, materializedVersion: { blockNumber: 9, txIndex: 0 } } } }));
+    }
+
+    it('is waited for no longer once the node holds that one, and its content can follow as the fourth', async () => {
+      const { second, ...node } = await overtaken();
+      await holdThird(second.kaUal, second.reservedKaId!);
+      await expect(node.agent.settleOpenPublish(second.kaUal)).resolves.toBe(false);
+      expect(await records()).toEqual([]);
+      await expect(node.publish()).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+      expect(chain.sent).toHaveLength(1);
+      await shareVersion(node, 'fourth', 'swm');
+      expect(await node.agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name)).toMatchObject({ assertionVersion: '4' });
+    });
+
+    it('blocks no renewal while the node does not hold that one, and a repeat says why nothing is sent', async () => {
+      const { second, ...node } = await overtaken();
+      await expect(node.publish()).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE',
+        message: expect.stringContaining('the chain already has version 3, which this node does not hold yet. Nothing was sent.') });
+      await expect(node.agent.settleOpenPublish(second.kaUal)).resolves.toBe(false);
+      expect(chain.sent).toHaveLength(1);
+      expect(await records()).toHaveLength(1);
+      later(8 * 24 * 60 * MINUTE);
+      await settleUnconfirmedPublishes(node.agent);
+      expect(await records()).toEqual([]);
+    });
+  });
+
   it('is recorded beside a draft that was re-opened meanwhile, whose publish is then the third version', async () => {
     const { second, ...node } = await timedOutUpdate();
     await reopenShare(node);
@@ -362,7 +406,7 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
     });
   });
 
-  it('holds nothing back for good when no endpoint can prove which version it wrote, and is still recorded later', async () => {
+  it('holds nothing back for good when the proof which version it wrote is missing, and is still recorded later', async () => {
     const { first, second, ...node } = await timedOutUpdate();
     chain.mine(second);
     const receipt = chain.receipts.get(hashOf(1))!;
