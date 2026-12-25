@@ -891,6 +891,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
             onOpenPrimer={handleOpenPrimer}
           />
           <PendingJoinRequestsSection
+            key={contextGraphId}
             contextGraphId={contextGraphId}
             curatorStatus={curatorStatusForOverview({
               cg,
@@ -986,10 +987,12 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
       <ProgramEditorDialog open={showProgramEditor} contextGraphId={contextGraphId} onClose={() => setShowProgramEditor(false)}
         onSaved={rawMemory.refresh} onExecution={(iri, layer) => { setShowProgramEditor(false); handleNavigate(iri, undefined, layer); }} />
       <ShareProjectModal
+        key={cg.id}
         open={showShare}
         onClose={() => setShowShare(false)}
         contextGraphId={cg.id}
         contextGraphName={cg.name}
+        accessPolicy={cg.accessPolicy}
       />
     </div>
     </AgentsContext.Provider>

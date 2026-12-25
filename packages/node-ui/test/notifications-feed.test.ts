@@ -149,6 +149,11 @@ describe('classifyActionError', () => {
     expect(r.ok === false && r.roleError).toBe(true);
   });
 
+  it('does not take a context graph named after curators for a role error', () => {
+    const r = classifyActionError(new Error('Context graph "0xabc/curators" does not exist'));
+    expect(r.ok === false && r.roleError).toBe(false);
+  });
+
   it('treats a network/transient error as a non-role failure', () => {
     const r = classifyActionError(new Error('HTTP 503'));
     expect(r.ok).toBe(false);
