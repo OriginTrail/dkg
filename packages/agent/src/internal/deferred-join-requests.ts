@@ -18,10 +18,12 @@ import { RETRYABLE_JOIN_ADMISSION_ERROR_NAME } from '../context-graph-join-admis
 /** Beyond this many requests the oldest are forgotten. */
 const MAX_OWED_REQUESTS = 10_000;
 
-interface JoinRequestSenders {
+interface SignedJoinRequest {
   readonly contextGraphId: string;
   readonly agentAddress: string;
   readonly carrierPeerId: string;
+  /** Tells one signed request of an agent from the next: the outbox may repeat both. */
+  readonly requestGeneration: string;
 }
 
 /** Per agent: the requests still owed an answer, and until when an outbox may repeat them. */
@@ -36,12 +38,12 @@ function owedBy(agent: object) {
 /** Decide a join request, and remember it for as long as it is left unanswered. */
 export async function decideJoinRequest<T>(
   agent: object,
-  { contextGraphId, agentAddress, carrierPeerId }: JoinRequestSenders,
+  { contextGraphId, agentAddress, carrierPeerId, requestGeneration }: SignedJoinRequest,
   decide: () => Promise<T>,
 ): Promise<T> {
   const owed = owedBy(agent);
   const senders = [agentAddress.toLowerCase(), carrierPeerId];
-  const key = [contextGraphId, ...senders].join('\0');
+  const key = [contextGraphId, ...senders, requestGeneration].join('\0');
   let unanswered = false;
   try {
     return await decide();

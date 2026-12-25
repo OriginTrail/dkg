@@ -1060,11 +1060,12 @@ export class JoinRequestMethods extends DKGAgentBase {
     carrierPeerId: string,
     options: { ingressReserved?: boolean } = {},
   ): Promise<IncomingJoinRequestDecision> {
-    const request = { contextGraphId, agentAddress: delegation.agentAddress, carrierPeerId };
+    const requestGeneration = this.getJoinRequestGeneration(delegation);
+    const request = { contextGraphId, agentAddress: delegation.agentAddress, carrierPeerId, requestGeneration };
     return decideJoinRequest(this, request, () => this.createContextGraphJoinAdmission().process({
       contextGraphId,
       delegation,
-      requestGeneration: this.getJoinRequestGeneration(delegation),
+      requestGeneration,
       agentName,
       carrierPeerId,
       ingressReserved: options.ingressReserved === true,

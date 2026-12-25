@@ -197,6 +197,22 @@ describe('a join request while the curator cannot read its member list', () => {
     await expect(third.send()).resolves.toMatchObject({ ok: false, error: expect.stringMatching(/agent rate limit/) });
   }, 60_000);
 
+  it('goes on owing an agent\'s newer request its answer when it refuses the older one', async () => {
+    const { requester, chainFallsSilent } = await curator();
+    const started = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(started);
+    const older = await requester('one-agent', true);
+    clock.mockReturnValue(started + 1);
+    const newer = await requester('one-agent', false, { wallet: older.wallet });
+    chainFallsSilent();
+    await expect(older.send()).rejects.toMatchObject(UNANSWERED);
+    for (let attempt = 0; attempt < 4; attempt += 1) await expect(newer.send()).rejects.toMatchObject(UNANSWERED);
+
+    // The outbox repeats the older one too. That is final for it, and only for it.
+    await expect(older.send()).resolves.toMatchObject({ ok: false, error: expect.stringMatching(/Stale join request/) });
+    await expect(newer.send()).rejects.toMatchObject({ ...UNANSWERED, message: expect.stringMatching(/agent rate limit/) });
+  }, 30_000);
+
   it('never refuses the repeats for their number, while a sender it owes no answer still is', async () => {
     const { agent, requester, chainFallsSilent } = await curator();
     const member = await requester('invited', true);

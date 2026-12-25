@@ -412,22 +412,19 @@ export class ContextGraphJoinAdmission {
     // generation/terminal state have accepted this request.
     this.host.validateEncryptionKeyBundle(request.delegation, request.carrierPeerId);
     const isNew = await this.persistPendingUnderLock(request, unread);
-    // The owner is told of a request once, when it is stored, also if it stays
-    // unanswered: its repeat is not new any more.
-    const tellOwner = () => {
-      if (!isNew) return;
-      const { contextGraphId, delegation, agentName } = request;
-      this.host.emitPendingJoinRequest({ contextGraphId, agentAddress: delegation.agentAddress, agentName });
-    };
+    let decision: IncomingJoinRequestDecision | undefined;
     try {
-      // Stored for the owner to see and decide; the repeat is decided on a list that was read.
+      // Stored for the owner to see; the repeat is decided on a list that was read.
       if (unread) throw unread;
-      const decision = await this.evaluatePolicyUnderLock(request);
-      if (decision.status === 'pending') tellOwner();
+      decision = await this.evaluatePolicyUnderLock(request);
       return decision;
-    } catch (error) {
-      if (error instanceof JoinAdmissionMembersUnreadError || error instanceof JoinAdmissionDeferredError) tellOwner();
-      throw error;
+    } finally {
+      // The owner is told of a request once, when it is stored: also when it stays
+      // unanswered, for its repeat is not new any more.
+      if (isNew && (decision === undefined || decision.status === 'pending')) {
+        const { contextGraphId, delegation, agentName } = request;
+        this.host.emitPendingJoinRequest({ contextGraphId, agentAddress: delegation.agentAddress, agentName });
+      }
     }
   }
 

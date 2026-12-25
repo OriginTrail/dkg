@@ -511,10 +511,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - An invited agent no longer has to wait for an approval by hand because the
   owner's node couldn't read the private context graph's member list from the
   chain when the join request arrived. The owner sees the request as pending at
-  once and can decide on it. The agent's node sends it again by itself for up
-  to a day, and the first repeat that finds the list readable lets the agent
-  in, unless the owner has rejected the request. Until then, open enrollment admits nobody and can't be
-  turned on, and the join policy is shown without a member count. (#NNNN)
+  once and can reject it. The agent's node sends it again by itself for up to a
+  day, and the first repeat that finds the list readable lets the agent in,
+  unless the owner has rejected the request. Until then, open enrollment admits
+  nobody and can't be turned on, and the join policy is shown without a member
+  count. (#NNNN)
 
 ### Documentation
 

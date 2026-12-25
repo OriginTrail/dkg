@@ -327,7 +327,7 @@ describe('automatic join admission when the store is busy (#3366)', () => {
   );
 
   it.each(['membership', 'audit', 'profile', 'notice'] as const)(
-    'retains the repair reservation after a %s commit failure', async step => {
+    'retains the repair reservation after a %s commit failure, and tells the owner of the stored request', async step => {
       const fail = () => { throw new Error('commit interrupted'); };
       const run = harness([ok], {
         ...(step === 'membership' ? { commitPreparedJoinRequestApproval: async () => fail() } : {}),
@@ -340,7 +340,7 @@ describe('automatic join admission when the store is busy (#3366)', () => {
       expect(run.policyStore.releaseAutomaticApproval).not.toHaveBeenCalled();
       expect(run.host.markRetryableAdmission).toHaveBeenCalledWith(CONTEXT_GRAPH, run.signed, POLICY.updatedAt);
       expect(run.pendingAudit()).toEqual([]);
-      expect(run.host.emitPendingJoinRequest).not.toHaveBeenCalled();
+      expect(run.host.emitPendingJoinRequest).toHaveBeenCalledTimes(1);
     },
   );
 
