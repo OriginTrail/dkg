@@ -334,6 +334,11 @@ function memberNode(peers: Peers, options: MemberOptions = {}) {
     // Its registry and the phonebook list no node of the owner's wallet.
     discovery: { findCurrentAgentPeerIds: async () => [] },
     ensureAgentsInOnDemandPhonebook: async () => new Set<string>(),
+    // A dial to an owner it is not connected to succeeds.
+    graphOwnerConnectionPortsV1: () => ({
+      isConnected: () => false, connect: async () => true, mayConnect: () => true, failedRecently: () => false,
+      inConnectOrder: (peerIds: readonly string[]) => peerIds, connectFailed: () => undefined, connectSucceeded: () => undefined,
+    }),
     resolveSubGraphRegistration: ContextGraphRegistryMethods.prototype.resolveSubGraphRegistration,
   };
   const agent = Object.defineProperties(

@@ -13,10 +13,12 @@ import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { GraphManager } from '@origintrail-official/dkg-storage';
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import {
+  computeFlatKCRootV10,
   storeKnowledgeAssetOperationPublicQuads,
   storeKnowledgeAssetWorkspaceHead,
 } from '@origintrail-official/dkg-publisher';
 import { GossipPublishHandler } from '../src/gossip-publish-handler.js';
+import { DKGAgent } from '../src/index.js';
 import { buildAgentProfile } from '../src/profile.js';
 import type { ContextGraphDiscoveryMetadata, ContextGraphSub } from '../src/index.js';
 
@@ -432,6 +434,72 @@ describe('GossipPublishHandler', () => {
         `<http://dkg.io/ontology/allowedPeer> "12D3KooWAttacker" } }`,
     );
     expect(attacker).toMatchObject({ type: 'boolean', value: false });
+  });
+
+  it.each([
+    ['keeps a newer share that arrives while the publish is checked', '2', ['"newer"']],
+    ['drops the share of the published version', '1', []],
+  ])('%s', async (_, sharedVersion, left) => {
+    const author = '0x70997970c51812dc3a010c7d01b50e0d17dc79c8';
+    const packedKaId = (BigInt(author) << 96n) | 61n;
+    const ual = `did:dkg:base:8453/${author}/61`;
+    const scope = createGraphKnowledgeAssetScope(ual, 1);
+    const vmGraph = knowledgeAssetLayerGraphUri(CONTEXT_GRAPH, MemoryLayer.VerifiableMemory, scope);
+    const swmGraph = knowledgeAssetLayerGraphUri(CONTEXT_GRAPH, MemoryLayer.SharedWorkingMemory, scope);
+    const store = new OxigraphStore();
+    const share = async (version: string, value: string) => {
+      const operation = { store, graphManager: new GraphManager(store), contextGraphId: CONTEXT_GRAPH,
+        shareOperationId: `share-${version}`, kaUal: ual, assertionVersion: version };
+      const quad: Quad = { subject: 'urn:asset:one', predicate: 'urn:p:value', object: `"${value}"`, graph: '' };
+      await storeKnowledgeAssetOperationPublicQuads({ ...operation, quads: [quad], privateTripleCount: 0,
+        publisherPeerId: '12D3KooWPublisher', accessPolicy: 'public' });
+      await storeKnowledgeAssetWorkspaceHead(operation);
+      await store.dropGraph(swmGraph);
+      await store.insert([{ ...quad, graph: swmGraph }]);
+      return quad;
+    };
+    const valuesIn = async (graph: string) => {
+      const found = await store.query(`SELECT ?o WHERE { GRAPH <${graph}> { ?s <urn:p:value> ?o } }`);
+      return found.type === 'bindings' ? found.bindings.map((row) => row['o']) : [];
+    };
+    const published = await share('1', 'published');
+    const txHash = `0x${'22'.repeat(32)}`;
+    const chain = {
+      chainId: 'base:8453',
+      getKAContextGraphId: async () => 7n,
+      async *listenForEvents() {
+        if (sharedVersion !== '1') await share(sharedVersion, 'newer');
+        yield { type: 'KCCreated', blockNumber: 10, data: { txHash, publisherAddress: author,
+          merkleRoot: computeFlatKCRootV10([published], []), startKAId: String(packedKaId), endKAId: String(packedKaId) } };
+      },
+    } as unknown as ChainAdapter;
+    const handler = new GossipPublishHandler(store, chain, new Map(), {
+      contextGraphExists: async () => true, getContextGraphOwner: async () => null, getContextGraphOnChainId: async () => '7',
+    });
+
+    await handler.handlePublishMessage(encodePublishRequest({
+      ual, contextGraphId: CONTEXT_GRAPH, kas: [], txHash, blockNumber: 10,
+      nquads: new TextEncoder().encode(`<urn:asset:one> <urn:p:value> "published" <${vmGraph}> .`),
+      publisherIdentity: new Uint8Array(32), publisherAddress: author, startKAId: packedKaId, endKAId: packedKaId,
+      chainId: 'base:8453', publisherSignatureR: new Uint8Array(0), publisherSignatureVs: new Uint8Array(0),
+      contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, assertionVersion: '1', publicTripleCount: 1,
+      privateTripleCount: 0, accessPolicy: 'public', allowedPeers: [],
+    }), CONTEXT_GRAPH, undefined, '12D3KooWPublisher');
+
+    // The chain confirmed the publish, so the published copy is stored and only the share is in question.
+    expect(await valuesIn(vmGraph)).toEqual(['"published"']);
+    expect(await store.query(`ASK { GRAPH <did:dkg:context-graph:${CONTEXT_GRAPH}/_meta> {
+      <${ual}> <http://dkg.io/ontology/status> "confirmed" } }`)).toMatchObject({ type: 'boolean', value: true });
+    expect(await valuesIn(swmGraph)).toEqual(left);
+  });
+
+  it('shares the agent\'s write locks with the publish and the update handler', () => {
+    const agent = Object.assign(Object.create(DKGAgent.prototype), {
+      store: new OxigraphStore(), chain: { chainId: 'none' }, publisher: { knownBatchContextGraphs: new Map() },
+      subscribedContextGraphs: new Map(), writeLocks: new Map(),
+    });
+    expect(agent.getOrCreateGossipPublishHandler().writeLocks).toBe(agent.writeLocks);
+    expect(agent.getOrCreateUpdateHandler().writeLocks).toBe(agent.writeLocks);
   });
 
   it('fails on-chain verification when the KA belongs to another Context Graph', async () => {

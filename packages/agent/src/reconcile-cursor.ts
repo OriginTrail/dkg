@@ -21,7 +21,9 @@
  *      *watermark advance* waits until the completed ordinal's registration
  *      block is buried by `confirmationDepth`. A reorg that drops a shallow
  *      registration therefore just means the sweep re-checks that ordinal — the
- *      cursor never strands ahead of canonical state.
+ *      cursor never strands ahead of canonical state. A depth alone is no
+ *      protection where blocks are fast (five blocks are one second on Base),
+ *      so the advance also waits `CONFIRMATION_AGE_MS`, whichever is longer.
  *
  * Semantics: `watermark === N` means ordinals `[0, N)` are durably in VM, and
  * `N` is the next ordinal to reconcile. The chain-head ordinal is the CG's KC
@@ -32,6 +34,27 @@
  * watermark to SQLite only when it changes) and the in-memory `ahead` map.
  */
 
+/**
+ * How long a completed ordinal waits before the watermark may pass it, however
+ * many blocks the chain makes meanwhile. Five blocks take longer than this on a
+ * chain with blocks of 5 seconds, so it only counts on faster ones.
+ */
+export const CONFIRMATION_AGE_MS = 10_000;
+
+/** What the reorg gate knows about a completed ordinal. */
+export interface CompletionObservation {
+  /** The chain head the completing pass observed. */
+  blockNumber: number;
+  /** When it observed that head, on the monotonic clock of the passes. */
+  observedAtMs?: number;
+}
+
+/** The time side of the reorg gate; without it only the depth counts. */
+export interface ConfirmationAge {
+  nowMs: number;
+  minimumMs: number;
+}
+
 export interface CursorState {
   /**
    * Contiguous watermark: ordinals `[0, watermark)` are durably promoted to
@@ -40,12 +63,12 @@ export interface CursorState {
   watermark: number;
   /**
    * Completed-but-not-yet-absorbed ordinals above the watermark, mapped to the
-   * chain block their registration was observed at. An ordinal stays here when
-   * it completed out of order (a lower ordinal is still missing) OR when it is
-   * not yet buried by `confirmationDepth`. In-memory only — on restart the
+   * chain block and time their registration was observed at. An ordinal stays
+   * here when it completed out of order (a lower ordinal is still missing) OR
+   * when it is not yet past the reorg gate. In-memory only — on restart the
    * sweep re-derives everything from chain + the persisted watermark.
    */
-  ahead: Map<number, number>;
+  ahead: Map<number, CompletionObservation>;
   /**
    * In-memory fair-scan cursor for bounded reconcile slices. A pass starts at
    * this ordinal and advances toward the observed chain head; after reaching
@@ -57,9 +80,8 @@ export interface CursorState {
 }
 
 /** A reconciled ordinal plus the chain block its registration was observed at. */
-export interface CompletedOrdinal {
+export interface CompletedOrdinal extends CompletionObservation {
   ordinal: number;
-  blockNumber: number;
 }
 
 export function createCursorState(watermark = 0): CursorState {
@@ -81,18 +103,23 @@ export function createCursorState(watermark = 0): CursorState {
  * `chainHeadBlock` is the current chain head; an ordinal is buried deeply
  * enough when `chainHeadBlock - registrationBlock >= confirmationDepth`. A
  * non-positive `confirmationDepth` disables the reorg gate (absorb as soon as
- * contiguous) — useful for chains that can't reorg (mock / no-chain).
+ * contiguous) — useful for chains that can't reorg (mock / no-chain). With
+ * `age`, the ordinal must also have been observed `age.minimumMs` ago.
  */
 export function absorbConfirmed(
   state: CursorState,
   chainHeadBlock: number,
   confirmationDepth: number,
+  age?: ConfirmationAge,
 ): number {
   while (state.ahead.has(state.watermark)) {
-    const registrationBlock = state.ahead.get(state.watermark)!;
-    if (confirmationDepth > 0 && chainHeadBlock - registrationBlock < confirmationDepth) {
-      // Next contiguous ordinal is reconciled but not yet buried deeply
-      // enough — stop here; a later tick (higher head) will absorb it.
+    const { blockNumber, observedAtMs } = state.ahead.get(state.watermark)!;
+    const tooShallow = chainHeadBlock - blockNumber < confirmationDepth;
+    const tooRecent = age !== undefined && observedAtMs !== undefined
+      && age.nowMs - observedAtMs < age.minimumMs;
+    if (confirmationDepth > 0 && (tooShallow || tooRecent)) {
+      // Next contiguous ordinal is reconciled but not yet past the reorg
+      // gate — stop here; a later tick will absorb it.
       break;
     }
     state.ahead.delete(state.watermark);
@@ -111,12 +138,14 @@ export function recordCompletion(
   completed: CompletedOrdinal,
   chainHeadBlock: number,
   confirmationDepth: number,
+  age?: ConfirmationAge,
 ): number {
   // Already absorbed (a duplicate/late event for an ordinal below the
   // watermark) — nothing to do.
   if (completed.ordinal < state.watermark) return state.watermark;
-  state.ahead.set(completed.ordinal, completed.blockNumber);
-  return absorbConfirmed(state, chainHeadBlock, confirmationDepth);
+  const { ordinal, ...observation } = completed;
+  state.ahead.set(ordinal, observation);
+  return absorbConfirmed(state, chainHeadBlock, confirmationDepth, age);
 }
 
 /**

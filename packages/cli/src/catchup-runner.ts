@@ -776,6 +776,8 @@ class WorkerCatchupRunner implements CatchupRunner {
         const [contextGraphId, includeSharedMemory = true] = args as [string, boolean?];
         if (includeSharedMemory) this.selectedLaneWait.begin(contextGraphId);
         const isPrivateContextGraph = await agent.isPrivateContextGraph(contextGraphId);
+        // Only the owner's peer serves a private graph's shared memory: find it first.
+        if (isPrivateContextGraph && includeSharedMemory) await agent.connectPrivateGraphOwner?.(contextGraphId);
         // ONE resolution, two notions. Ranking uses whatever peer is available;
         // letting one peer's answer stand for the whole graph requires the
         // stricter notion, because a join-approval bootstrap hint is

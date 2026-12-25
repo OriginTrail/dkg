@@ -25,6 +25,7 @@ import {
   type SubGraphNameV1,
 } from '@origintrail-official/dkg-core';
 import {
+  readFinalizedKnowledgeAssetOwnersInSnapshotV1,
   scanFinalizedVmChainInventoryInSnapshotV1,
   type FinalizedContextGraphReadV1,
   type FinalizedVmChainCandidateV1,
@@ -42,9 +43,11 @@ import {
   resolveAndVerifyRfc64FinalizedPolicyInSnapshotV1,
 } from './finalized-policy-verifier-v1.js';
 import {
+  FinalizedVmCompositionErrorV1,
   composeFinalizedVmSetV1,
   type ComposedFinalizedVmSetV1,
   type FinalizedVmCatalogLaneV1,
+  type FinalizedVmExistingMaterializationReasonV1,
   type FinalizedVmPlacementEvidenceV1,
 } from './finalized-vm-composer-v1.js';
 
@@ -78,10 +81,19 @@ export interface FinalizedVmExistingMaterializationVerificationRequestV1 {
   readonly catalogLane: Readonly<FinalizedVmCatalogLaneV1>;
   readonly finalizedContextGraph: Readonly<FinalizedContextGraphReadV1>;
   readonly candidate: Readonly<FinalizedVmChainCandidateV1>;
+  readonly reason: FinalizedVmExistingMaterializationReasonV1;
   readonly signal: AbortSignal;
 }
 
-/** Read-only positive proof that one exact chain-finalized VM is already durable. */
+/** The store was read, and it does not hold the exact finalized version. */
+export class FinalizedVmNotHeldErrorV1 extends Error {
+  override readonly name = 'FinalizedVmNotHeldErrorV1';
+}
+
+/**
+ * Read-only positive proof that one exact chain-finalized VM is already durable.
+ * Rejects with FinalizedVmNotHeldErrorV1 when it is not.
+ */
 export interface FinalizedVmExistingMaterializationVerifierV1 {
   (request: FinalizedVmExistingMaterializationVerificationRequestV1): Promise<void>;
 }
@@ -211,14 +223,14 @@ export function createFinalizedVmRuntimeV1(
         );
         assertExactAnchor(finalizedContextGraph, inventory);
 
-        const composed = composeFinalizedVmSetV1({
+        const composed = await keepNewerRowsOfPresentOwners(composeFinalizedVmSetV1({
           assertedAtKav10Address: config.knowledgeAssetsLifecycleAddress,
           catalogAuthorAddress: request.catalogAuthorAddress,
           catalogLane: request.catalogLane,
           finalizedContextGraph,
           inventory,
           placements: request.placements,
-        });
+        }), (kaIds) => readFinalizedKnowledgeAssetOwnersInSnapshotV1(session, inventory, kaIds));
         return Object.freeze({
           finalizedContextGraph,
           inventory,
@@ -238,10 +250,22 @@ export function createFinalizedVmRuntimeV1(
             catalogLane: verified.composed.catalogLane,
             finalizedContextGraph: verified.finalizedContextGraph,
             candidate: prepared.candidate,
+            reason: prepared.reason,
             signal: request.signal,
           }));
         } catch (cause) {
           if (request.signal.aborted) request.signal.throwIfAborted();
+          // A version of another owner than the lane's author can't come from this lane either.
+          const fromElsewhere = prepared.reason !== 'newer-row'
+            || prepared.candidate.attestedAuthorAddress !== prepared.candidate.authorAddress;
+          if (fromElsewhere && cause instanceof FinalizedVmNotHeldErrorV1) {
+            // Not wrapped: the receiver reports exactly this class as known-incomplete.
+            throw new FinalizedVmCompositionErrorV1(
+              'finalized-vm-composition-incomplete',
+              `known-incomplete: no-authorized-provider for finalized KA ${prepared.candidate.kaId}`,
+              { cause },
+            );
+          }
           fail(
             'finalized-vm-runtime-materialization',
             `exact existing finalized VM proof failed at ordinal ${prepared.candidate.ordinal}`,
@@ -297,6 +321,28 @@ export function createFinalizedVmRuntimeV1(
     }
   };
   return Object.freeze(runtime);
+}
+
+/**
+ * An author who got an asset back shares newer versions of it before one of them
+ * is published, and until then the chain names the owner in between as the
+ * signer. Such a row is an ordinary newer row. An owner that can't be read
+ * refuses the head, like every other read of this snapshot; it is tried again.
+ */
+async function keepNewerRowsOfPresentOwners(
+  composed: Readonly<ComposedFinalizedVmSetV1>,
+  readOwners: (kaIds: readonly string[]) => Promise<readonly (EvmAddressV1 | null)[]>,
+): Promise<Readonly<ComposedFinalizedVmSetV1>> {
+  const newer = composed.existingMaterializationChecks.filter(({ newerRow }) => newerRow);
+  if (newer.length === 0) return composed;
+  const owners = await readOwners(newer.map(({ candidate }) => candidate.kaId));
+  const kept = new Set(newer.filter(({ candidate }, index) => owners[index] === candidate.authorAddress));
+  return Object.freeze({
+    ...composed,
+    existingMaterializationChecks: Object.freeze(composed.existingMaterializationChecks.map((check) => (
+      kept.has(check) ? Object.freeze({ candidate: check.candidate, reason: 'newer-row' as const }) : check
+    ))),
+  });
 }
 
 function isTransactionalMaterializerV1(
