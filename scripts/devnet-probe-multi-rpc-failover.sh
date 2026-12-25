@@ -128,11 +128,21 @@ PROXY_PID=""
 publish rpc-probe-after-cut || fail "node $NEW_NODE cannot publish after the endpoint it used died"
 ok "node $NEW_NODE published after the endpoint it used died"
 
-health=$(body_of "$(api "$NEW_NODE" GET /api/chain/rpc-health)")
-states=$(printf '%s' "$health" | node -e '
-  let d = ""; process.stdin.on("data", c => d += c).on("end", () => {
-    try { console.log(JSON.parse(d).rpcs.map(rpc => rpc.ok === true).join(" ")); } catch { console.log("unreadable"); }
-  });')
+# "skipped-…" is no verdict: the node was too busy to measure. Ask again.
+states=""
+for _ in $(seq 1 15); do
+  health=$(body_of "$(api "$NEW_NODE" GET /api/chain/rpc-health)")
+  states=$(printf '%s' "$health" | node -e '
+    let d = ""; process.stdin.on("data", c => d += c).on("end", () => {
+      try {
+        const { rpcs } = JSON.parse(d);
+        console.log(rpcs.some(rpc => String(rpc.status).startsWith("skipped")) ? "not measured" : rpcs.map(rpc => rpc.ok === true).join(" "));
+      } catch { console.log("unreadable"); }
+    });')
+  [ "$states" = "not measured" ] || break
+  sleep 2
+done
+[ "$states" != "not measured" ] || fail "node $NEW_NODE did not measure its endpoints within 30s; answered last: $health"
 [ "$states" = "false false true" ] || fail "node $NEW_NODE reports its endpoints as '$states', expected 'false false true': $health"
 ok "node $NEW_NODE reports two dead endpoints and one that works"
 
