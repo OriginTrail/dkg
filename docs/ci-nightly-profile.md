@@ -29,8 +29,9 @@ follow the original run link before considering another dispatch.
 The nightly profile also calls the workflow
 [Network tests](../.github/workflows/network-tests.yml) with the word `night`. It
 builds the same commit once more and then runs every suite of
-[`devnet/suites.json`](../devnet/suites.json), up to 15 at the same time and each
-on a fresh six-node network of its own. The recovery harnesses of RFC-64 run there,
+[`devnet/suites.json`](../devnet/suites.json), up to 15 at the same time, on fresh
+six-node networks. Only the short regression scripts and the two halves of one test
+share a network. The recovery harnesses of RFC-64 run there,
 too; they start their own nodes.
 
 A suite marked `"required": true` turns the nightly red when it fails or leaves no
@@ -49,10 +50,12 @@ or a recovery harness that nothing starts. To give it a place in `devnet/suites.
 - Add an entry to `networkExtras`, with its usual time in `minutes`. The time limit
   follows from it: twice that, plus 15 minutes.
 - Settings that the network has to start with go into `network`, those of the suite
-  itself into `env`. Use `after` only for a suite that reads what another one left.
+  itself into `env`. Use `after` only for a suite that reads what another one left, or
+  that is too short for a network of its own.
 - Start without `required`. Add it once the suite has passed for a week of nights.
-- A script that can't check something in its environment ends with exit code 3. The
-  table then says that it skipped itself, and doesn't count it as passed.
+- A script that can't test anything in its environment ends with exit code 3 and has
+  `"exit3": "SKIPPED"` in its entry. The table then says SKIPPED, and doesn't count
+  it as passed.
 - What the workflow can't or shouldn't start goes into `elsewhere`, with the reason.
 
 Scheduled polling changes activate when `nightly-ci.yml` reaches `main`.

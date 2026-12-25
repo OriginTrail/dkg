@@ -180,6 +180,8 @@
       "about": "The publishing allowance of a conviction account" },
     { "id": "rich-scenario", "minutes": 5,
       "about": "Several nodes publish, update and stake over one longer story" },
+    { "id": "publish-under-trouble", "env": { "DKG_REQUIRE_ALL_STORES": "1" }, "minutes": 15,
+      "about": "Every asset gets onto the chain with exactly one transaction: with empty wallets, late blocks, a killed node and Cores whose store falls silent. Adds a node 7" },
     { "id": "conviction-emission-bell", "minutes": 1,
       "about": "How the emission of a conviction account is spread over its lock" },
     { "id": "subscription-persist-restart", "minutes": 2,

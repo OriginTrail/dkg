@@ -287,8 +287,9 @@ a skip flag.
 
 The workflow **Network tests** (`.github/workflows/network-tests.yml`) builds once
 and then runs every suite on a fresh six-node devnet of its own, up to 15 at the
-same time. All 74 suites take about an hour and a half (estimated, not measured
-yet); the 18 of a release run about 50 minutes. The nightly calls it on
+same time. All 77 suites take about an hour and three quarters (estimated, not
+measured yet); the 32 of a release run take about an hour side by side and about
+three and a half hours in a row. The nightly calls it on
 `testnet-canary` with the word `night` (see
 [the nightly profile](../../../docs/ci-nightly-profile.md#devnet-suites)). Start it
 by hand for a branch or tag:
@@ -307,7 +308,7 @@ gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
   `devnet-comprehensive.sh` without any selection, with its complete report, then
   the extras marked `inARow`. Some defects only show on a network that has been used for a while,
   so the side-by-side run does not replace it.
-- **Two suites share one network** when the second reads what the first left behind:
+- **Two halves of one test share a network** when the second reads what the first left behind:
   `rc11-promote-finish` waits for the job that `rc11-promote-crash` interrupted. In
   the list the second one carries `after`. Asked for alone, it brings the first one
   along. With `needs` as well, it is reported as not run when the first one failed.
@@ -494,13 +495,12 @@ Observed with Node 22.23.2 and macOS Bash 3.2.57:
 | `pnpm test:inventory` | exit 0; 2,108 test files across 22 packages/secondary systems |
 | Seven Bash syntax checks; unstaged/staged diff checks | exit 0 |
 
-The final source passed both full lanes after these four temporary mutations
+The final source passed both full lanes after these three temporary mutations
 were restored. Every selected mutation regression exited **1**:
 
 | Mutation | Selected regression | Intended failure |
 | --- | --- | --- |
 | Restore the prior immediate cancellation implementation | `interruption waits.*\(SIGTERM\)$` | runner exits before delayed recovery marker exists |
-| Restore RC's permissive missing-result/bindings reader in its callable assertion | `actual rc_private_peer_privacy assertion handles API error` | parent reports PASS/exit 0 for an HTTP-200 API error, expected 1 |
 | Restore invite's permissive missing-result/bindings reader in its callable assertion | `actual invite_outsider_privacy assertion handles API error` | parent reports PASS/exit 0 for an HTTP-200 API error, expected 1 |
 | Negate the numeric WM inclusion predicate | `generated WM query and owner control execute against numeric-only WM RDF` | selected graph set contains shared memory and omits the numeric WM seed |
 
