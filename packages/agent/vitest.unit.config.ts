@@ -528,6 +528,7 @@ export default defineConfig({
       "test/named-ka-recovery-version-cause.test.ts",
       "test/exact-asset-fetch-version-cause.test.ts",
       "test/vm-refresh-version-cause.test.ts",
+      "test/public-content-by-chain-root.test.ts",
       "test/ka-graph-finalization-handler.test.ts",
       "test/confirmed-vm-below-workspace-head.test.ts",
       "test/confirmed-vm-settlement-writers.test.ts",

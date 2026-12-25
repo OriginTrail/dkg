@@ -65,6 +65,18 @@ All notable changes to the DKG V10 node are documented here. The format is based
   limits of a query do not matter here. A copy with access settings that the
   node has no matching record of still waits until sync has written it again.
   The staged version stays as it is. (#4382)
+- A node no longer downloads an asset again and again that it already holds.
+  With each share a node records a fingerprint of the text, letter by letter.
+  A store may give some values back in its own spelling: Blazegraph, for
+  example, writes a date without milliseconds with three zeros. Then nothing on
+  the node fits the fingerprint, and the VM reconcile took the asset for
+  missing on every pass. The same happened with fingerprints of escaped text
+  from before #2813, and if another draft had been shared under the version
+  that was published. Now the confirmed copy settles the asset under the
+  conditions of #4382, also if it has the version of the share. If there is no
+  confirmed copy, a public share whose content gives the Merkle root on the
+  chain becomes one. Before, a node with such a store could not confirm a share
+  with such dates that came from a peer. (#4500)
 - A Core collects the proof of an older asset in a large context graph in a
   fraction of a second. It now reads the asset by name. Before, the store
   went through the whole graph, which could take longer than its limit of 30

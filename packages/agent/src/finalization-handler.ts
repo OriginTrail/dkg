@@ -65,6 +65,7 @@ import {
   type FinalizationRecoveryReplayOutcome,
 } from './finalization-recovery.js';
 import { FinalizationRecoveryWorker } from './finalization-recovery-worker.js';
+import { findPublicContentByChainRoot } from './public-content-by-chain-root.js';
 import type { VerifiedMemoryCopyReader } from './finalization-recovery-verified-memory.js';
 import { resolveExactVerifiedMemoryCopy, reportUnmatchedGraphScopedSwmHead } from './finalization-verified-memory-copy.js';
 import { resolveConfirmedVmBelowWorkspaceHead } from './confirmed-vm-below-workspace-head.js';
@@ -1248,17 +1249,7 @@ export class FinalizationHandler {
     input: GraphScopedReconcileInput,
     ctx: OperationContext,
   ): Promise<GraphScopedReconcileOutcome | undefined> {
-    const {
-      contextGraphId,
-      ual,
-      assertionVersion,
-      merkleRoot,
-      kaId,
-      batchId,
-      versionBlock,
-      subGraphName,
-      trustedAssertionEvidence,
-    } = input;
+    const { contextGraphId, ual, subGraphName, trustedAssertionEvidence } = input;
     // Historical UAL shapes cannot name a V2 per-KA graph. Do not let the
     // strict V2 parser turn those into a terminal "corrupt head" result.
     try {
@@ -1290,16 +1281,7 @@ export class FinalizationHandler {
         // verify the exact VM graph against current chain truth. This remains
         // fail-closed: absent, invalid, stale, or root-mismatched VM state is
         // still reported as no-swm.
-        return (await this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead({
-          contextGraphId,
-          ual,
-          assertionVersion,
-          merkleRoot,
-          kaId,
-          batchId,
-          versionBlock,
-          ...(subGraphName ? { subGraphName } : {}),
-        }, ctx)) ?? 'no-swm';
+        return (await this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead(input, ctx)) ?? 'no-swm';
       }
       // Named recovery carries receipt/seal-validated immutable evidence. A
       // torn mutable head must not block exact recovery of that assertion.
@@ -1307,18 +1289,7 @@ export class FinalizationHandler {
     const source: GraphScopedAssertionSource | undefined = trustedAssertionEvidence
       ? { trustedAssertionEvidence, workspaceHead }
       : workspaceHead && { workspaceHead };
-    if (!source) {
-      return this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead({
-        contextGraphId,
-        ual,
-        assertionVersion,
-        merkleRoot,
-        kaId,
-        batchId,
-        versionBlock,
-        ...(subGraphName ? { subGraphName } : {}),
-      }, ctx);
-    }
+    if (!source) return this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead(input, ctx);
 
     let tooLarge: unknown;
     const outcome = await this.reconcileGraphScopedAssertion(input, source, ctx).catch((error: unknown) => {
@@ -1330,15 +1301,22 @@ export class FinalizationHandler {
     // The workspace head did not settle the KA, so the confirmed copy beside it answers for itself.
     // Only this place asks it. If it does not settle the KA either, the outcome or size error above
     // stands. A caller with its own evidence asked about that version, not the copy.
+    // `no-swm` means that the stored content is not what the head describes. The head then has no say
+    // about a copy at its own version either: the store may only spell the same values in another way.
     const below = await resolveConfirmedVmBelowWorkspaceHead(this.store, this.chain, {
-      ...input, headAssertionVersion: source.workspaceHead.assertionVersion,
+      ...input, headAssertionVersion: outcome === 'no-swm' ? undefined : source.workspaceHead.assertionVersion,
     });
     this.log.info(ctx, below.status === 'settled'
-      ? `Chain-reconcile: confirmed VM version ${below.assertionVersion} of ${ual} is current; its workspace head names version ${source.workspaceHead.assertionVersion}`
+      ? `Chain-reconcile: confirmed VM version ${below.assertionVersion} of ${ual} is current; its workspace head (version ${source.workspaceHead.assertionVersion}) does not describe it`
       : `Chain-reconcile: confirmed VM does not settle ${ual} in place of its workspace head (${below.reason})`);
     if (below.status === 'settled') return 'already-confirmed';
     if (tooLarge) throw tooLarge;
-    return outcome;
+    if (outcome !== 'no-swm') return outcome;
+    // Without such a copy, public rows with the root of the chain are enough, however the store spells them.
+    const head = source.workspaceHead;
+    const rows = await findPublicContentByChainRoot(this.store, input, head);
+    const stored = rows && await this.applyPublicFinalizedMaterialization({ ...input, ...rows, head, ctx });
+    return stored === undefined || stored === 'verified-vm-metadata-pending' ? outcome : stored;
   }
 
   /**
