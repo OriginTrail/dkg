@@ -71,6 +71,11 @@ const PEER = { toString: () => 'publisher-peer' };
 const UPDATE_TX_HASH = `0x${'42'.padStart(64, '0')}`;
 
 class ProducerUpdateChain extends MockChainAdapter {
+  /** What the update costs at the moment; it goes up as soon as somebody has asked for it. */
+  private price = 1000n;
+  /** The amount the update was sent with. As on the EVM adapter, today's price unless the caller names one. */
+  sentTokenAmount?: bigint;
+
   constructor() {
     super('otp:20430', AUTHOR);
   }
@@ -81,10 +86,12 @@ class ProducerUpdateChain extends MockChainAdapter {
   }
 
   async getUpdateAckDigestFields() {
+    const newTokenAmount = this.price;
+    this.price += 500n;
     return {
       contextGraphId: BigInt(TARGET_CG_ID),
       preUpdateMerkleRootCount: 1n,
-      newTokenAmount: 1000n,
+      newTokenAmount,
       mintAmount: 0n,
       burnTokenIds: [],
     };
@@ -93,6 +100,7 @@ class ProducerUpdateChain extends MockChainAdapter {
   override async updateKnowledgeCollectionV10(
     params: V10UpdateKAParams,
   ): Promise<TxResult> {
+    this.sentTokenAmount = params.boundNewTokenAmount ?? this.price;
     await params.onBroadcast?.({ txHash: UPDATE_TX_HASH });
     return {
       success: true,
@@ -144,6 +152,7 @@ type CapturedUpdateParams = Parameters<V10UpdateACKProvider>[0];
 interface GraphUpdateRun {
   result: PublishResult;
   params: CapturedUpdateParams;
+  sentTokenAmount?: bigint;
   privateRoot?: Uint8Array;
 }
 
@@ -262,6 +271,7 @@ async function runGraphUpdate(
   return {
     result,
     params: captured,
+    sentTokenAmount: chain.sentTokenAmount,
     ...(privateRoot === undefined ? {} : { privateRoot }),
   };
 }
@@ -478,6 +488,16 @@ describe('StorageACKHandler graph-scoped updates', () => {
     expect(params.newByteSize).toBe(BigInt(stagingQuads.length));
     expect(new TextDecoder().decode(stagingQuads)).toContain(`<${EXACT_VM_GRAPH}>`);
     expect(new TextDecoder().decode(stagingQuads)).not.toContain(`<${EXACT_SWM_GRAPH}>`);
+  });
+
+  it('sends an update with the amount the Cores signed, also when the price has gone up since', async () => {
+    const { result, params, sentTokenAmount } = await runGraphUpdate({
+      publicQuads: [{ subject: 'urn:entity:producer', predicate: 'urn:p:value', object: '"v2"', graph: '' }],
+    });
+
+    expect(result.status).toBe('confirmed');
+    expect(params.newTokenAmount).toBe(1000n);
+    expect(sentTokenAmount).toBe(1000n);
   });
 
   it('inlines an exact-limit public-only graph update', async () => {
