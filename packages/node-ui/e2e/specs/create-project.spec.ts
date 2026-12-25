@@ -130,12 +130,18 @@ test.describe('Create Context Graph Modal (rc.12)', () => {
       await createProjectModal.fill(name, 'Made by a browser test');
       await createProjectModal.submit();
 
-      // The last step offers to connect a workspace, which this test leaves out.
+      // The last step offers to connect a workspace, which this test leaves out. When the graph is
+      // made but its manifest is not, the dialog closes instead, so that is a way to end too.
       const wire = page.getByRole('dialog', { name: `Wire workspace for ${name}` });
-      await expect(wire, `the dialog moves on after the creation; logged: ${problems.join(' | ') || 'nothing'}`).toBeVisible({ timeout: 60_000 });
+      await expect.poll(async () => {
+        if (await wire.isVisible()) return 'done';
+        if (!(await createProjectModal.isOpen())) return 'done';
+        return (await createProjectModal.errorMsg.allInnerTexts()).join(' ') || 'still creating';
+      }, { message: 'the dialog gets through the creation', timeout: 60_000 }).toBe('done');
+      expect(problems, 'every step of the creation went through').toEqual([]);
+      await expect(wire, 'the dialog offers to connect a workspace').toBeVisible();
       await wire.getByRole('button', { name: 'Skip for now' }).click();
       await expect(wire).toBeHidden();
-      expect(problems, 'every step of the creation went through').toEqual([]);
 
       await expect(page.locator(sel.center.activeTab)).toContainText(name);
       await expect.poll(() => leftPanel.getProjectNames(), { message: 'the sidebar lists the graph', timeout: 15_000 }).toContain(name);
