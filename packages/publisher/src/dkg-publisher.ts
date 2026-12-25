@@ -4894,11 +4894,7 @@ export class DKGPublisher implements Publisher {
               : { status: 'tentative' },
           );
           // Before the content, as in a first publish: a record that arrives after a stop in between finds them.
-          await replaceLocallyTrustedKnowledgeAssetControls(
-            this.store,
-            graphUpdate.scope.ual,
-            metadata,
-          );
+          await replaceLocallyTrustedKnowledgeAssetControls(this.store, graphUpdate.scope.ual, metadata);
           // Also without a `version`: an update confirmed on chain has none when its publisher could not be read back.
           await removeCopyOfReplacedVersion(this.store, { ...graphUpdate.scope, assertionGraph: dataGraph, metaGraph: labelMeta });
           await this.replaceExactKnowledgeAssetGraph(dataGraph, allSkolemizedQuads, 'Graph-scoped KA update');
