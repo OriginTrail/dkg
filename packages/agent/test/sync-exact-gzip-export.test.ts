@@ -115,7 +115,7 @@ describe('native exact compressed export integration', () => {
       expect(bodies.filter((body) => body.byteLength > 0).every(isExactSyncGzipFrame)).toBe(true);
       expect(envelopes.every((value) => value.requesterSignatureR && value.responseEncoding === EXACT_SYNC_GZIP_ENCODING)).toBe(true);
       expect(f.authorize).toHaveBeenCalledTimes(bodies.length);
-      expect(f.physicalReads.filter((read) => read.source === 'sync.responder.exactAssetExport.payload')).toHaveLength(3);
+      expect(f.physicalReads.filter((read) => read.source === 'sync.responder.exactAssetExport.payload')).toHaveLength(2);
       expect(f.physicalReads.filter((read) => read.source === 'sync.responder.readExactGraphRowsPage')).toHaveLength(0);
       const metadata = await f.invoke({ ...f.base, phase: 'meta' });
       const decoded = await decodeNegotiatedExactSyncResponse(metadata, { allowCompression: true });
