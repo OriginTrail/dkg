@@ -34,6 +34,28 @@ body_of() { printf '%s' "$1" | tail -n +2; }
 # node_up <node> -> exit 0 when the node's daemon answers /api/status with HTTP 200.
 node_up() { [ "$(code_of "$(api "$1" GET /api/status)")" = "200" ]; }
 
+# listens <port> -> exit 0 when something listens on that port of this machine.
+listens() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+# Extra nodes ----------------------------------------------------------------
+# remove_extra_node <node> <log prefix>: stops a node that a script added, keeps
+# its log as <log prefix>-node<node>.log, and removes its folder. Returns 1, and
+# leaves the folder, when the node still answers: the suites after a script that
+# adds a node expect the devnet's usual nodes.
+remove_extra_node() {
+  local n="${1:?a node number}" logs="${2:?a log prefix}" scripts
+  scripts="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  # stop-node finds every process of the node; the pid file names only one.
+  "$scripts/devnet.sh" stop-node "$n" > "$logs-stop.log" 2>&1
+  cp "$DEVNET_DIR/node$n/daemon.log" "$logs-node$n.log" 2>/dev/null
+  if listens "$(node_port "$n")"; then
+    echo "  FAIL: node $n still answers after stop-node (see $logs-stop.log)"
+    return 1
+  fi
+  rm -rf "$DEVNET_DIR/node$n"
+  echo "  node $n stopped and removed"
+}
+
 # JSON: field <json> <dot.path> -> value ("" if missing; objects/arrays JSON'd) -
 field() { J="$2" node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{let j;try{j=JSON.parse(d)}catch(e){process.stdout.write("");return}let v=j;for(const k of process.env.J.split("."))v=(v==null?undefined:v[k]);process.stdout.write(v==null?"":(typeof v==="object"?JSON.stringify(v):String(v)))})' <<<"$1"; }
 
