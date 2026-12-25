@@ -1,0 +1,3 @@
+# Which row blocks a list after a member's shares and the contract's new address, and what follows from it?
+devnet 6
+run why-d 4800 bash devnet/qa/why.sh start issue-3251-member-sharing rc11-shutdown-mid probe-hub-rotation subgraphs-and-messages issue-1585-named-ka-swm
