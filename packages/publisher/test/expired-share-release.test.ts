@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/** When the name of an expired share is freed, what its record says afterwards, and when the name stays taken. */
+import { describe, expect, it } from 'vitest';
+import { assertionLifecycleUri, contextGraphSharedMemoryMetaUri } from '@origintrail-official/dkg-core';
+import { TripleStoreAsyncLiftPublisher, whileVmPublishRuns, type DKGPublisher } from '../src/index.js';
+import { assertionLifecycleWriteLockKey } from '../src/store-write-locks.js';
+import { KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
+import { AGENT, CG, DKG, ENTITY_3, NAME, SCHEMA, makePublisher, q, registerSubGraph, seedShared } from './_helpers/assertion-pull.js';
+import { META, allRows, publishedAsset, setValues } from './_helpers/published-asset.js';
+import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
+
+type Node = Awaited<ReturnType<typeof makePublisher>>;
+type Shared = { kaUal: string; assertionVersion: string; sharedGraphUri: string };
+type Asset = Node & { shared: Shared; subGraphName?: string; lifecycle: string };
+const HOUR = 60 * 60_000;
+
+/** The clean-up of shared memory: the shared data and everything that describes it. */
+async function expire({ store, shared, subGraphName }: Asset): Promise<void> {
+  await store.dropGraph(shared.sharedGraphUri);
+  await store.dropGraph(contextGraphSharedMemoryMetaUri(CG, subGraphName));
+}
+
+async function sharedOnce({ subGraphName, privateOnly = false }: { subGraphName?: string; privateOnly?: boolean } = {}): Promise<Asset> {
+  const node = await makePublisher();
+  if (subGraphName) await registerSubGraph(node.store, subGraphName);
+  const shared = await seedShared(node.publisher, node.store, {
+    subGraphName, ...(privateOnly ? { publicQuads: [], privateQuads: [q(ENTITY_3, 'urn:test:secret', '"for the owner"')] } : {}),
+  });
+  return { ...node, shared, subGraphName, lifecycle: assertionLifecycleUri(CG, AGENT, NAME, subGraphName) };
+}
+
+/** Version 1 is published, and version 2 is shared. */
+async function newerThanPublished(): Promise<Asset> {
+  const { publisher, store, lifecycle } = await publishedAsset();
+  await publisher.assertionReopenEmpty(CG, NAME, AGENT);
+  await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"Carol"')]);
+  const shared = await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT, assertionVersion: '2' });
+  await publisher.assertionPromote(CG, NAME, AGENT);
+  return { publisher, store, shared, lifecycle };
+}
+
+const release = ({ publisher, subGraphName }: Asset, conditions?: Parameters<DKGPublisher['releaseExpiredShare']>[5], sharedBefore = Date.now() + HOUR) =>
+  publisher.releaseExpiredShare(CG, NAME, AGENT, new Date(sharedBefore), subGraphName, conditions);
+const publishOf = ({ shared: { kaUal, assertionVersion } }: Asset) => ({
+  ...kaVmPublishRequest({ contextGraphId: CG, name: NAME, kaUal, reservedUal: kaUal, assertionVersion }), agentAddress: AGENT,
+});
+const recordOf = async ({ store, lifecycle }: Asset) => (await allRows(store))
+  .filter(row => row.graph === META && row.subject === lifecycle).map(row => `${row.predicate.replace(DKG, '')} ${row.object}`);
+
+describe('releasing the name of an expired share', () => {
+  it.each([[undefined, true], ['notes', true], [undefined, false]] as const)(
+    'frees it with its asset number (sub-graph %s, record replaced in one step: %s)', async (subGraphName, oneStep) => {
+      const asset = await sharedOnce({ subGraphName });
+      const numbers = (rows: string[]) => rows.filter(row => /^(kaId|reservedUal) /.test(row));
+      const before = numbers(await recordOf(asset));
+      expect(before).toHaveLength(2);
+      await expire(asset);
+      if (!oneStep) Object.assign(asset.store, { replaceSubject: undefined });
+
+      expect(await release(asset)).toBe(true);
+
+      const record = await recordOf(asset);
+      expect(numbers(record)).toEqual(before);
+      expect(record.filter(row => row.startsWith('state '))).toEqual(['state "discarded"']);
+      expect(record.filter(row => /^(memoryLayer|assertionGraph|shareOperationId|promoteOperationIntent|swmCurrentAssertion|swmShareComplete) /.test(row))).toEqual([]);
+      // Nothing is left to free, and the name takes new content under the same number.
+      expect(await release(asset)).toBe(false);
+      const again = await seedShared(asset.publisher, asset.store, { subGraphName, publicQuads: [q(ENTITY_3, SCHEMA, '"Carol"')] });
+      expect(again.kaUal).toBe(asset.shared.kaUal);
+    });
+
+  it.each([true, false])('goes back to the published version when a newer share expired (in one step: %s)', async (oneStep) => {
+    const asset = await newerThanPublished();
+    await expire(asset);
+    if (!oneStep) Object.assign(asset.store, { replaceSubject: undefined });
+
+    expect(await release(asset)).toBe(true);
+
+    const record = await recordOf(asset);
+    const integer = '^^<http://www.w3.org/2001/XMLSchema#integer>';
+    expect(record).toEqual(expect.arrayContaining(['state "published"', 'memoryLayer "VM"', `assertionVersion "1"${integer}`]));
+    expect(record.filter(row => /^(state|memoryLayer|assertionVersion|vmCurrentAssertion) /.test(row))).toHaveLength(4);
+    expect(await asset.publisher.assertionReopenEmpty(CG, NAME, AGENT)).toEqual({ kaUal: asset.shared.kaUal, assertionVersion: '1' });
+  });
+
+  it('needs the completion marker only for an asset without public content', async () => {
+    for (const [privateOnly, completed, freed] of [[false, false, true], [true, true, true], [true, false, false]] as const) {
+      const asset = await sharedOnce({ privateOnly });
+      await expire(asset);
+      if (!completed) await asset.publisher.clearSwmShareComplete(CG, NAME, AGENT);
+      expect(await release(asset), `private only: ${privateOnly}, completed: ${completed}`).toBe(freed);
+    }
+  });
+
+  it('leaves an asset with private content only as it is when asked to', async () => {
+    for (const privateOnly of [true, false]) {
+      const asset = await sharedOnce({ privateOnly });
+      await expire(asset);
+      expect(await release(asset, { keepPrivateOnly: true }), `private only: ${privateOnly}`).toBe(!privateOnly);
+    }
+  });
+
+  const cases: Array<[string, (asset: Asset) => Promise<unknown>]> = [
+    ['shared memory still has the data', ({ store, shared }) => store.insert([q(ENTITY_3, SCHEMA, '"Carol"', shared.sharedGraphUri)])],
+    ['shared memory still has the head', ({ store, shared }) => store.insert([
+      q(`${shared.kaUal}#dkg-swm-head`, `${DKG}shareOperationId`, '"op"', contextGraphSharedMemoryMetaUri(CG))])],
+    ['the record names two layers', ({ store, lifecycle }) => store.insert([q(lifecycle, `${DKG}memoryLayer`, '"WM"', META)])],
+    ['the time of the share cannot be read', ({ store, lifecycle }) => setValues(store, lifecycle, `${DKG}promoteOperationIntent`, ['"not json"'])],
+    ['another version is confirmed than the record names', ({ store, shared }) => store.insert([
+      q(shared.kaUal, `${DKG}status`, '"confirmed"', META), q(shared.kaUal, `${DKG}merkleRoot`, `"${'ab'.repeat(32)}"`, META)])],
+    ['a share job owns the asset', async ({ publisher }) => { Object.assign(publisher, { promoteOwnershipReader: async () => ({ jobId: 'share-1' }) }); }],
+    ['a publish of it is queued', asset => new TripleStoreAsyncLiftPublisher(asset.store).enqueueKnowledgeAssetVmPublish(publishOf(asset))],
+  ];
+  it.each(cases)('stays taken when %s', async (_, arrange) => {
+    const asset = await sharedOnce();
+    await expire(asset);
+    await arrange(asset);
+    const before = await allRows(asset.store);
+    expect(await release(asset)).toBe(false);
+    expect(await allRows(asset.store)).toEqual(before);
+  });
+
+  it.each([
+    ['waits for funds and its next attempt', 'insufficient funds for gas', {}, 'insufficient_funds', false],
+    ['waits for funds, on a node that does not retry by itself', 'insufficient funds for gas', { autoRetryEnabled: false }, 'insufficient_funds', true],
+    ['has used up its attempts', 'insufficient funds for gas', { maxRetries: 0 }, 'insufficient_funds', true],
+    ['has failed for good', 'execution reverted', {}, 'tx_reverted', true],
+  ])('with a failed publish job that %s', async (_, message, config, code, freed) => {
+    const asset = await sharedOnce();
+    await expire(asset);
+    const queue = new TripleStoreAsyncLiftPublisher(asset.store, config);
+    const id = await queue.enqueueKnowledgeAssetVmPublish(publishOf(asset));
+    await queue.claimNext('wallet-1');
+    await queue.update(id, 'validated', { validation: KA_VM_VALIDATION });
+    const failed = await queue.recordPublishFailure(id, { error: new Error(message), failedFromState: 'broadcast', errorPayloadRef: 'urn:error' });
+    expect(failed).toMatchObject({ status: 'failed', failure: { code } });
+    expect(await release(asset)).toBe(freed);
+  });
+
+  it('stays taken when the share is younger than the limit, or never happened', async () => {
+    const asset = await sharedOnce();
+    await expire(asset);
+    expect(await release(asset, undefined, Date.now() - HOUR)).toBe(false);
+    const node = await makePublisher();
+    await node.publisher.assertionCreate(CG, NAME, AGENT);
+    expect(await release({ ...node, shared: asset.shared, lifecycle: asset.lifecycle })).toBe(false);
+  });
+
+  it('stays taken until the transaction of a publish without a job is settled', async () => {
+    const asset = await sharedOnce();
+    await expire(asset);
+    const asked: string[] = [];
+    const open = (answer: boolean) => ({ hasOpenTransaction: async (ual: string) => { asked.push(ual); return answer; } });
+    expect(await release(asset, open(true))).toBe(false);
+    expect(await release(asset, open(false))).toBe(true);
+    expect(asked).toEqual([asset.shared.kaUal, asset.shared.kaUal]);
+  });
+
+  it('stays taken until the last of the running publishes has ended', async () => {
+    const asset = await sharedOnce();
+    await expire(asset);
+    const key = assertionLifecycleWriteLockKey(CG, NAME, AGENT);
+    await whileVmPublishRuns(asset.publisher, key, async () => {
+      await whileVmPublishRuns(asset.publisher, key, async () => { expect(await release(asset)).toBe(false); });
+      expect(await release(asset)).toBe(false);
+    });
+    expect(await release(asset)).toBe(true);
+  });
+});
