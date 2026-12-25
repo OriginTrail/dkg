@@ -9,11 +9,14 @@ import type { RpcEndpoint } from './validated-rpc-endpoint.js';
 
 import { Contract, ethers, type JsonRpcProvider } from 'ethers';
 
+import { ContextGraphNameHashAmbiguousError, contextGraphNameHashOvertakenError } from './context-graph-name-hash-resolver.js';
 import { CG_REGISTRY_MAX_SCAN_PAGES } from './evm-adapter-constants.js';
-import { activeRpcRequestAbortSignal, withRpcRequestContext, withRpcRequestTimeout } from './rpc-request-transport.js';
+import { activeRpcRequestAbortSignal, activeRpcRequestContext, withRpcRequestContext, withRpcRequestTimeout } from './rpc-request-transport.js';
 import { classifyRpcRetryDisposition } from './evm-adapter-rpc.js';
 import {
-  agreedContextGraphNameHash,
+  agreedNameOfEndpointsThatHaveTheGraph, rereadEmptyContextGraphName, waitForContextGraphSlotRead, type ContextGraphEndpointBlocks,
+} from './evm-context-graph-empty-name.js';
+import {
   answeredSoon,
   ContextGraphNameHashQuorumError,
   contextGraphRegistryAdvancedError,
@@ -21,7 +24,7 @@ import {
   logTooFewAnswers,
   normalizeContextGraphNameHash,
   readContextGraphNameHashesTogether,
-  requireRegistryCounterMajority,
+  requireRegistryCounterMajority, settledSoonAfterMajority,
   warnNamesNotReadTogether,
 } from './evm-context-graph-name-hash-batch.js';
 import {
@@ -39,8 +42,8 @@ import {
  * Most ids read with one getNameHash request each. Keep the complete cold-path
  * refresh tightly bounded under the default governor: the range reads are
  * accompanied by chain-id, high-water, and canonical-head fences. Above this
- * deliberately small threshold an exact-topic event scan is substantially
- * cheaper and avoids a multi-minute per-slot sweep.
+ * deliberately small threshold an exact-topic event scan can be substantially
+ * cheaper: without Multicall3, the lookup takes the one with fewer requests.
  */
 export const CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS = 64n;
 
@@ -259,16 +262,22 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const multicall3 = latestId <= 1n || latestId > CONTEXT_GRAPH_NAME_HASH_BATCHED_ENUMERATION_MAX_IDS
       ? undefined
       : await (latestId > CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS ? multicall3Check : answeredSoon(multicall3Check));
-    const current = await this.enqueueCurrentSlotResolution(
-      normalizedNameHashes,
-      requestScope,
-      highWaterSnapshot,
-      multicall3,
-      historicalNameHashFilter === null,
-    );
-    const bindings = current.mode === 'historical'
-      ? await this.resolveHistoricalMany(normalizedNameHashes, historicalNameHashFilter, current.missing)
-      : current.bindings;
+    const long = multicall3 === undefined && latestId > CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS;
+    const readSlots = async (): Promise<ReadonlyMap<string, bigint | null>> => {
+      const current = await this.enqueueCurrentSlotResolution(
+        normalizedNameHashes, requestScope, highWaterSnapshot, multicall3, historicalNameHashFilter === null || long,
+      );
+      return current.mode === 'historical'
+        ? this.resolveHistoricalMany(normalizedNameHashes, historicalNameHashFilter, current.missing)
+        : current.bindings;
+    };
+    // The log scan grows with every block, single reads only with every graph. Other lookups wait for
+    // single reads, so they are not for the background and its few requests a second.
+    const requests = Number(latestId - (this.currentSlotState?.highWater ?? 0n)) * highWaterSnapshot.providerHighWaters.size;
+    const scanOnly = latestId > CONTEXT_GRAPH_NAME_HASH_BATCHED_ENUMERATION_MAX_IDS
+      || activeRpcRequestContext().requestClass === 'background';
+    const bindings = await (long
+      ? this.resolveHistoricalMany(normalizedNameHashes, historicalNameHashFilter, undefined, scanOnly ? undefined : { requests, readSlots }) : readSlots());
     if (this.bindingEpoch === requestScope.epoch) this.lastAnswered = { scope: requestScope.scope, latestId };
     return bindings;
   }
@@ -309,39 +318,29 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
         `invalid negative id ${latestId.toString()}`,
       );
     }
-    if (latestId > (multicall3 === undefined
-      ? CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS
-      : CONTEXT_GRAPH_NAME_HASH_BATCHED_ENUMERATION_MAX_IDS)) {
-      return { mode: 'historical' };
-    }
 
     const previous = this.currentSlotState;
     let rebuild = previous === undefined
       || !sameContextGraphNameHashSlotScope(previous.scope, requestScope.scope)
       || latestId < previous.highWater;
+    // The new anchor first: a reorg between the two reads must not keep names of the old branch.
+    let nextAnchor = rebuild || latestId !== previous?.highWater ? await this.captureAnchor() : previous.anchor;
     if (!rebuild && previous !== undefined) {
       const currentAnchorHash = await this.loadAnchorHash(previous.anchor.blockNumber);
       rebuild = currentAnchorHash?.toLowerCase() !== previous.anchor.blockHash;
+      if (rebuild && nextAnchor === previous.anchor) nextAnchor = await this.captureAnchor();
     }
 
     const firstId = rebuild ? 1n : (previous?.highWater ?? 0n) + 1n;
-    const nextAnchor = rebuild || firstId <= latestId
-      ? await this.captureAnchor()
-      : previous?.anchor;
     const staged = firstId <= latestId
       ? await this.loadSlots(firstId, latestId, highWaterSnapshot, multicall3)
       : [];
     if (staged instanceof ContextGraphNameHashQuorumError) return { mode: 'historical', missing: staged };
 
-    if (nextAnchor === undefined) {
-      throw new Error(
-        'resolveContextGraphIdByNameHash: current-slot refresh has no chain anchor',
-      );
-    }
     if (rebuild || staged.length > 0) {
       const currentAnchorHash = await this.loadAnchorHash(nextAnchor.blockNumber);
       if (currentAnchorHash?.toLowerCase() !== nextAnchor.blockHash) {
-        throw new Error(
+        throw contextGraphNameHashOvertakenError(
           'resolveContextGraphIdByNameHash: canonical chain anchor changed ' +
           'during current-slot refresh',
         );
@@ -366,25 +365,25 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       state = nextState;
     }
 
-    const bindings = new Map<string, bigint | null>();
-    for (const nameHash of normalizedNameHashes) {
-      const ids = state?.idsByHash.get(nameHash) ?? [];
-      if (ids.length > 1) {
-        throw new Error(
-          `resolveContextGraphIdByNameHash: ambiguous ${nameHash}; ` +
-          `getNameHash commits it to ${ids.length} numeric ids`,
-        );
-      }
-      bindings.set(nameHash, ids[0] ?? null);
-    }
-
+    // Before "several numbers" is an answer too: it has to name every graph with the name.
     const verification = await this.loadProviderHighWaters();
     requireRegistryCounterMajority(verification, 'current-slot resolution');
     if (verification.latestId !== latestId) {
       throw contextGraphRegistryAdvancedError(latestId, verification.latestId);
     }
+
+    const bindings = new Map<string, bigint | null>();
+    for (const nameHash of normalizedNameHashes) {
+      const ids = state?.idsByHash.get(nameHash) ?? [];
+      if (ids.length > 1) {
+        throw new ContextGraphNameHashAmbiguousError(
+          `resolveContextGraphIdByNameHash: ambiguous ${nameHash}; getNameHash commits it to ${ids.length} numeric ids`, ids,
+        );
+      }
+      bindings.set(nameHash, ids[0] ?? null);
+    }
     const counterRead = await this.verifyCurrentBindings(bindings, verification, multicall3);
-    const keep = multicall3 === undefined || nextState === undefined
+    const keep = (multicall3 === undefined && latestId <= CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS) || nextState === undefined
       || await this.anchorHasAllGraphs(nextAnchor, highWaterSnapshot);
     if (verifyFinalBoundary || (multicall3 !== undefined && !counterRead)) {
       const finalBoundary = await this.loadProviderHighWaters();
@@ -396,7 +395,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     // The last read of all, so that it covers the ones before it.
     if (verifyFinalBoundary || multicall3 !== undefined) {
       if ((await this.loadAnchorHash(nextAnchor.blockNumber))?.toLowerCase() !== nextAnchor.blockHash) {
-        throw new Error(
+        throw contextGraphNameHashOvertakenError(
           'resolveContextGraphIdByNameHash: canonical chain anchor changed during verification',
         );
       }
@@ -529,6 +528,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const scanController = new AbortController();
     const slots: ContextGraphNameHashSlot[] = [];
     let nextId = firstId;
+    const blocks: ContextGraphEndpointBlocks = new Map();
     let failed = false;
     let firstFailure: unknown;
     const worker = async (): Promise<void> => {
@@ -542,6 +542,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
             contextGraphId,
             scanController.signal,
             highWaterSnapshot,
+            blocks,
           );
           slots.push({ id: contextGraphId, nameHash: currentHash });
         } catch (cause) {
@@ -589,7 +590,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       this.bindingEpoch !== token.epoch
       || !sameContextGraphNameHashSlotScope(token.scope, scopeAfter)
     ) {
-      throw new Error(
+      throw contextGraphNameHashOvertakenError(
         'resolveContextGraphIdByNameHash: chain provider or ContextGraphStorage ' +
         `binding changed during ${lane}`,
       );
@@ -618,8 +619,8 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     await this.dependencies.initialize();
     const cgs = this.dependencies.requireContextGraphStorage();
     const providers = [...this.dependencies.providers()];
-    const reads = await Promise.allSettled(providers.map((provider) =>
-      this.loadProviderHighWater(cgs, provider, 'current')));
+    const reads = await settledSoonAfterMajority(providers.length, (index) =>
+      this.loadProviderHighWater(cgs, providers[index]!, 'current'));
     const providerHighWaters = new Map(reads.flatMap((result, index) =>
       result.status === 'fulfilled'
         ? [[providers[index]!, result.value] as const]
@@ -661,11 +662,15 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     return this.dependencies.rpcUrls()[this.dependencies.providers().indexOf(provider)] ?? '';
   }
 
-  /** One slot from every covering provider; see agreedContextGraphNameHash for the rule. */
+  /**
+   * One slot from every covering provider; see agreedContextGraphNameHash for the rule.
+   * An empty name is read again in one block with the counter; `blocks` shares these blocks.
+   */
   async readCurrentNameHash(
     contextGraphId: bigint,
     signal?: AbortSignal,
     capturedHighWaterSnapshot?: ContextGraphNameHashProviderHighWaters,
+    blocks: ContextGraphEndpointBlocks = new Map(),
   ): Promise<string | null> {
     await this.dependencies.initialize();
     const cgs = this.dependencies.requireContextGraphStorage();
@@ -678,19 +683,29 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       ([, highWater]) => highWater >= contextGraphId,
     );
     signal?.throwIfAborted();
-    const reads = await Promise.allSettled(coveringProviders.map(([provider]) =>
-      this.loadProviderNameHash(cgs, provider, contextGraphId, signal)));
+    const reads = await Promise.allSettled(coveringProviders.map(async ([provider]) =>
+      await this.loadProviderNameHash(cgs, provider, contextGraphId, signal)
+        ?? rereadEmptyContextGraphName(contextGraphId, provider, blocks, {
+          latestBlockNumber: () => withRpcRequestTimeout(
+            CONTEXT_GRAPH_NAME_HASH_GOVERNED_READ_TIMEOUT_MS,
+            'resolveContextGraphIdByNameHash current-slot block number', () => provider.getBlockNumber(),
+          ),
+          counterAt: (blockNumber) => this.loadProviderHighWater(cgs, provider, 'current', blockNumber),
+          nameAt: (blockNumber) => this.loadProviderNameHash(cgs, provider, contextGraphId, signal, blockNumber),
+        })));
     if (signal?.aborted) signal.throwIfAborted();
 
     const silentRpcUrls = [...highWaterSnapshot.unavailableRpcUrls ?? [], ...coveringProviders.flatMap(([provider], index) =>
       reads[index]!.status === 'rejected' ? [this.rpcUrlOf(provider)] : [])];
-    return agreedContextGraphNameHash(contextGraphId, reads, unavailableProviderCount, silentRpcUrls);
+    return agreedNameOfEndpointsThatHaveTheGraph(contextGraphId, reads, unavailableProviderCount, silentRpcUrls);
   }
 
+  /** Scans the creation logs, unless `instead` answers with no more requests than there are pages. */
   private async resolveHistoricalMany(
     normalizedNameHashes: readonly string[],
     nameHashFilter: string | null,
     missing?: ContextGraphNameHashQuorumError,
+    instead?: { readonly requests: number; readonly readSlots: () => Promise<ReadonlyMap<string, bigint | null>> },
   ): Promise<ReadonlyMap<string, bigint | null>> {
     activeRpcRequestAbortSignal()?.throwIfAborted();
     const scopeToken = await this.captureScopeToken();
@@ -699,6 +714,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const pages = fromBlock > head
       ? 0
       : Math.ceil((head - fromBlock + 1) / pageSize);
+    if (instead !== undefined && instead.requests <= pages) return instead.readSlots();
     if (!Number.isSafeInteger(pages) || pages > CG_REGISTRY_MAX_SCAN_PAGES) {
       // The scan was only a way around the endpoints that did not answer.
       if (missing !== undefined) throw missing;
@@ -720,7 +736,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       const currentBoundary = await this.loadProviderHighWaters();
       requireRegistryCounterMajority(currentBoundary, 'historical scan', currentBoundary.latestId);
       if (currentBoundary.latestId !== scannedRegistryHighWater) {
-        throw new Error(
+        throw contextGraphNameHashOvertakenError(
           `resolveContextGraphIdByNameHash: registry high-water changed from ` +
           `${scannedRegistryHighWater.toString()} to ` +
           `${currentBoundary.latestId.toString()} during historical scan`,
@@ -763,9 +779,9 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const bindings = new Map<string, bigint | null>();
     for (const [nameHash, ids] of idsByHash) {
       if (ids.size > 1) {
-        throw new Error(
-          `resolveContextGraphIdByNameHash: ambiguous ${nameHash}; ` +
-          `ContextGraphCreated committed it to ${ids.size} numeric ids`,
+        await assertHistoricalRegistryCurrent();
+        throw new ContextGraphNameHashAmbiguousError(
+          `resolveContextGraphIdByNameHash: ambiguous ${nameHash}; ContextGraphCreated committed it to ${ids.size} numeric ids`, [...ids],
         );
       }
       bindings.set(nameHash, ids.values().next().value ?? null);
@@ -778,7 +794,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     if (verification !== undefined) {
       requireRegistryCounterMajority(verification, 'historical scan', verification.latestId);
       if (verification.latestId !== scannedRegistryHighWater) {
-        throw new Error('resolveContextGraphIdsByNameHashes: registry high-water changed during historical batch');
+        throw contextGraphNameHashOvertakenError('resolveContextGraphIdsByNameHashes: registry high-water changed during historical batch');
       }
     }
     await this.verifyCurrentBindings(bindings, verification);
@@ -940,7 +956,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
         () => provider.getBlock(anchor.head),
       );
       if (block?.hash?.toLowerCase() !== anchor.headHash) {
-        throw new Error(
+        throw contextGraphNameHashOvertakenError(
           'resolveContextGraphIdByNameHash: canonical chain anchor changed ' +
           'during historical scan',
         );
@@ -983,14 +999,13 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     provider: JsonRpcProvider,
     contextGraphId: bigint,
     signal?: AbortSignal,
+    blockTag?: number,
   ): Promise<string | null> {
     signal?.throwIfAborted();
-    const startRead = () => Promise.resolve(
-      this.dependencies.rebindContract(
-        contextGraphStorage,
-        provider,
-      ).getNameHash(contextGraphId) as Promise<string>,
-    );
+    const storage = this.dependencies.rebindContract(contextGraphStorage, provider);
+    const startRead = () => Promise.resolve((blockTag === undefined
+      ? storage.getNameHash(contextGraphId)
+      : storage.getNameHash(contextGraphId, { blockTag })) as Promise<string>);
     const raw: string = await withRpcRequestTimeout(
       CONTEXT_GRAPH_NAME_HASH_GOVERNED_READ_TIMEOUT_MS,
       `resolveContextGraphIdByNameHash current-slot getNameHash(${contextGraphId.toString()})`,
@@ -1003,21 +1018,4 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     );
     return normalizeContextGraphNameHash(raw);
   }
-}
-
-function waitForContextGraphSlotRead<T>(
-  work: Promise<T>,
-  signal: AbortSignal | undefined,
-): Promise<T> {
-  if (!signal) return work;
-  signal.throwIfAborted();
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(
-      signal.reason instanceof Error
-        ? signal.reason
-        : Object.assign(new Error('Context Graph slot read aborted'), { name: 'AbortError' }),
-    );
-    signal.addEventListener('abort', onAbort, { once: true });
-    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
-  });
 }

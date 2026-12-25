@@ -12,8 +12,11 @@
 // an explicit `pcaAccountId` against the EFFECTIVE policy, keep `pcaAccountId`
 // explicit-only (never read/forward the stored PCA id), and stay best-effort
 // (warn, don't 500) on a stored-read failure.
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { createServer } from 'node:http';
+import { Command } from 'commander';
+import { ApiClient } from '../src/api-client.js';
+import { registerContextGraphCommand } from '../src/commands/context-graph.js';
 import { handleContextGraphRoutes } from '../src/daemon/routes/context-graph.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 
@@ -21,6 +24,7 @@ describe('POST /api/context-graph/register — effective publishPolicy resolutio
   async function runRegisterRouteCaptureOpts(
     body: Record<string, unknown>,
     agentOverrides: Record<string, any>,
+    route: 'register' | 'create' = 'register',
   ): Promise<{ status: number; json: any; registerOpts: any; storedReads: Array<any[]> }> {
     const contextGraphId = String(body.id ?? body.contextGraphId);
     let registerOpts: any = null;
@@ -79,7 +83,7 @@ describe('POST /api/context-graph/register — effective publishPolicy resolutio
       await new Promise<void>((resolve) => routeServer.listen(0, '127.0.0.1', resolve));
       const address = routeServer.address();
       if (!address || typeof address === 'string') throw new Error('no port');
-      const resp = await fetch(`http://127.0.0.1:${address.port}/api/context-graph/register`, {
+      const resp = await fetch(`http://127.0.0.1:${address.port}/api/context-graph/${route}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -206,5 +210,105 @@ describe('POST /api/context-graph/register — effective publishPolicy resolutio
     );
     expect(status).toBe(503);
     expect(json.error).toMatch(/not deployed on this Hub/);
+  });
+
+  it('answers a retryable 503 while the chain does not say whether the name is registered', async () => {
+    const { status, json } = await runRegisterRouteCaptureOpts({ id: 'no-answer-cg' }, {
+      registerContextGraph: async () => {
+        throw Object.assign(new Error('Could not check on chain, so nothing was sent.'), {
+          code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', reason: 'chain-name-binding-unavailable',
+        });
+      },
+    });
+    expect(status).toBe(503);
+    expect(json).toEqual({
+      error: 'Could not check on chain, so nothing was sent.',
+      code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE',
+      retryable: true,
+    });
+  });
+
+  it('answers 403 for a name that is on chain and not usable, never the 409 that clients read as registered', async () => {
+    const { status, json } = await runRegisterRouteCaptureOpts({ id: 'taken-cg' }, {
+      registerContextGraph: async () => {
+        throw Object.assign(new Error('Its name is on chain as 7.'), { code: 'CONTEXT_GRAPH_NAME_TAKEN' });
+      },
+    });
+    expect(status).toBe(403);
+    expect(json).toEqual({ error: 'Its name is on chain as 7.', code: 'CONTEXT_GRAPH_NAME_TAKEN' });
+  });
+
+  it.each([
+    ['CONTEXT_GRAPH_NAME_TAKEN', 403, /cannot be used from this node: registerError says what to do/],
+    ['CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', 503, /Use POST \/api\/context-graph\/register to retry/],
+  ])('advises another try after a create only where it can help (%s)', async (code, registerErrorStatus, hint) => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const { status, json } = await runRegisterRouteCaptureOpts({ id: 'new-cg', name: 'New', register: true }, {
+      createContextGraph: async () => undefined,
+      getSubscribedContextGraphs: () => new Map(),
+      registerContextGraph: async () => {
+        throw Object.assign(new Error('Nothing was sent.'), { code, reason: 'chain-name-binding-unavailable' });
+      },
+    }, 'create').finally(() => vi.restoreAllMocks());
+    expect(status).toBe(200);
+    expect(json).toMatchObject({
+      created: 'new-cg', registered: false, registerError: 'Nothing was sent.', registerErrorStatus, registerErrorCode: code, hint: expect.stringMatching(hint),
+    });
+  });
+
+  it('says that no transaction was sent when the same owner had registered the graph before', async () => {
+    const takenOver = await runRegisterRouteCaptureOpts({ id: 'twice-cg' }, {
+      registerContextGraph: async () => ({ onChainId: '7', alreadyOnChain: true }),
+    });
+    expect(takenOver.status).toBe(200);
+    expect(takenOver.json).toMatchObject({
+      registered: 'twice-cg', onChainId: '7', alreadyOnChain: true, hint: expect.stringMatching(/sent no transaction/),
+    });
+
+    const registered = await runRegisterRouteCaptureOpts({ id: 'first-cg' }, {});
+    expect(registered.json).not.toHaveProperty('alreadyOnChain');
+    expect(registered.json.hint).toMatch(/registered on-chain/);
+  });
+});
+
+describe('dkg context-graph register', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  async function printed(answer: Record<string, unknown>, args: string[]): Promise<{ lines: string[]; request: unknown[] }> {
+    const registerContextGraph = vi.fn(async () => answer);
+    vi.spyOn(ApiClient, 'connect').mockResolvedValue({ registerContextGraph } as unknown as ApiClient);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const program = new Command().name('dkg').exitOverride();
+    registerContextGraphCommand(program);
+    await program.parseAsync(['node', 'dkg', 'context-graph', 'register', ...args]);
+    expect(registerContextGraph).toHaveBeenCalledTimes(1);
+    return { lines: log.mock.calls.map(([line]) => String(line)), request: registerContextGraph.mock.calls[0] };
+  }
+
+  it('prints the number and the PCA account of a graph that was registered now', async () => {
+    const { lines, request } = await printed(
+      { registered: 'my-cg', onChainId: '7' }, ['my-cg', '--publish-policy', '0', '--pca-account-id', '12'],
+    );
+    expect(request).toEqual(['my-cg', { accessPolicy: undefined, publishPolicy: 0, pcaAccountId: '12' }]);
+    expect(lines).toEqual([
+      'Context graph registered on-chain:',
+      '  ID:         my-cg',
+      '  On-chain:   7',
+      '  PCA account id: 12',
+      '  You can now publish SWM to Verifiable Memory.',
+    ]);
+  });
+
+  it('says that the graph was on chain already, without a PCA account that was not used', async () => {
+    const { lines } = await printed(
+      { registered: 'my-cg', onChainId: '7', alreadyOnChain: true, hint: 'No transaction was sent.' },
+      ['my-cg', '--publish-policy', '0', '--pca-account-id', '12'],
+    );
+    expect(lines).toEqual([
+      'Context graph was on chain already:',
+      '  ID:         my-cg',
+      '  On-chain:   7',
+      '  No transaction was sent.',
+    ]);
   });
 });

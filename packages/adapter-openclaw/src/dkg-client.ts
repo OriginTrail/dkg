@@ -54,8 +54,8 @@ function daemonHttpError(message: string, status: number, text: string): DkgDaem
 export const DAEMON_DEFAULT_TIMEOUT_MS = 30_000;
 
 /**
- * Deadline for the long synchronous Knowledge Asset mutations: `vm/publish`,
- * `swm/share`, `wm/import-file`, and a create that also shares or publishes.
+ * Deadline for the long synchronous mutations: `vm/publish`, `swm/share`, `wm/import-file`,
+ * a create that also shares or publishes, and the registration of a context graph.
  * `vm/publish` holds the request open for the publisher's storage-ACK window
  * (`ACK_TIMEOUT_MS`, 120 s, in packages/publisher/src/ack-collector.ts) plus chain
  * confirmation, and an auto-register transaction when the context graph is not
@@ -1107,7 +1107,7 @@ export class DkgDaemonClient {
     id: string,
     opts?: { accessPolicy?: number },
   ): Promise<{ registered: string; onChainId: string; txHash?: string; hint?: string }> {
-    return this.post('/api/context-graph/register', { id: normalizeContextGraphId(id), ...opts });
+    return this.post('/api/context-graph/register', { id: normalizeContextGraphId(id), ...opts }, 'longMutation');
   }
 
   // ---------------------------------------------------------------------------
