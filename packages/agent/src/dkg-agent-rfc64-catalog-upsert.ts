@@ -21,6 +21,7 @@ import type {
   Rfc64CatalogSuccessorAssetInputV1,
 } from './dkg-agent-rfc64-catalog.js';
 import {
+  readKaUalsLeftOutByAppliedHeadV1,
   rfc64CatalogMutationMemoryV1,
   type Rfc64CatalogMutationStateV1,
   type Rfc64CatalogMutationV1,
@@ -447,12 +448,16 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
     return authority;
   }
 
-  /** The assets an author's catalog holds now. */
-  async readRfc64ListedKaUalsV1(this: DKGAgent, scope: AuthorCatalogScopeV1): Promise<ReadonlySet<string>> {
+  /** The assets an author's catalog holds now, and those with a claim to its free rows (`list-row-claims.ts`). */
+  async readRfc64ListedKaUalsV1(this: DKGAgent, scope: AuthorCatalogScopeV1, claims: ReadonlySet<string> | undefined):
+  Promise<Readonly<{ listed: ReadonlySet<string>; claimed: ReadonlySet<string> }>> {
     const persistence = this.rfc64PersistenceV1;
     if (persistence === undefined) throw new Error('RFC-64 persistence is unavailable');
     const state = await this.readRfc64CatalogMutationStateV1(persistence, scope);
-    return new Set((state?.assets ?? []).map(({ seal }) => seal.kaUal));
+    return {
+      listed: new Set((state?.assets ?? []).map(({ seal }) => seal.kaUal)),
+      claimed: claims ?? (state === null ? new Set() : await readKaUalsLeftOutByAppliedHeadV1(persistence, state)),
+    };
   }
 
   /**

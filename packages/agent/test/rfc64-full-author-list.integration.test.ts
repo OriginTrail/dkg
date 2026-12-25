@@ -7,6 +7,12 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('@origintrail-official/dkg-core', async (importOriginal) => (
   { ...await importOriginal<typeof import('@origintrail-official/dkg-core')>(), MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1: 4 }
 ));
+/** A node that has just started has no claims in memory. */
+const memory = vi.hoisted(() => ({ lost: false }));
+vi.mock('../src/internal/list-row-claims.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/internal/list-row-claims.js')>();
+  return { ...actual, listRowClaimsV1: (...of: Parameters<typeof actual.listRowClaimsV1>) => memory.lost ? undefined : actual.listRowClaimsV1(...of) };
+});
 
 import {
   asFinalizedPrivateLane,
@@ -105,6 +111,65 @@ describe('an author with more shares than the list has room for', () => {
     await published(listed[3]!);
     expect(await held([updated, first!, middle!, last!])).toEqual([true, true, true, true]);
     expect(capacity()).toEqual({ parkedPlacements: 0, scopesAtCap: 0 });
+  }, 120_000);
+
+  it.each([
+    'another share comes in between',
+    'the second step fails',
+    'the second step fails and the node restarts',
+  ])('keeps the row of a listed share that is revised when %s', async (event) => {
+    const receiver = await startAgent('full-list-revised-receiver');
+    const author = await startAgent('full-list-revised-author', [receiver.peerId]);
+    await connectBothWays(author, receiver);
+    const between = event === 'another share comes in between';
+    const listed = await shareMany(author, 11, 14);
+    // The older share waits already, or takes the author past the limit after the failure.
+    const older = between ? await shareMany(author, 1, 1) : [];
+    await whenDelivered(author, receiver);
+    const steps = author as unknown as { applyRfc64CatalogSuccessorV1: (...of: unknown[]) => Promise<unknown> };
+    const step = steps.applyRfc64CatalogSuccessorV1.bind(author);
+    let taken = 0;
+    const applied = vi.spyOn(steps, 'applyRfc64CatalogSuccessorV1').mockImplementation(async (...of) => {
+      taken += 1;
+      if (between && taken === 1) {
+        const before = inventoryRows(author).length;
+        await share(author, 20n, 'asset-20', '1', false);
+        await vi.waitFor(() => expect(inventoryRows(author)).toHaveLength(before + 1), 10_000);
+      }
+      if (!between && taken === 2) throw new Error('the store is busy');
+      return step(...of);
+    });
+    // The same version with another text: its row leaves the list in one step and is back in the next.
+    const revised = await share(author, 13n, 'asset-13', '1', true, 'public', false, '-revised');
+    expect(taken).toBe(2);
+    applied.mockRestore();
+    if (!between) {
+      memory.lost = event.endsWith('restarts');
+      older.push(...await shareMany(author, 1, 1));
+      memory.lost = false;
+    }
+    await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    await whenDelivered(author, receiver);
+    expect(memberCatalog(receiver)).toMatchObject({ inventoryRowCount: '4' });
+    expect(await Promise.all([listed[0]!, listed[1]!, revised, listed[3]!, older[0]!].map((asset) => sharedCopy(receiver, asset))))
+      .toEqual([true, true, true, true, false]);
+  }, 120_000);
+
+  it('takes the expired shares out together also when some went a short while before', async () => {
+    const author = await startAgent('full-list-expired-twice');
+    await shareMany(author, 1, 8);
+    await expireShares(author);
+    await shareMany(author, 9, 9);
+    expect(inventoryRows(author)).toHaveLength(1);
+    const removed = vi.spyOn(author, 'removeRfc64SwmAuthorInventoryConfirmedRowV1');
+    await shareMany(author, 10, 20);
+    await expireShares(author);
+    const later = await shareMany(author, 21, 21);
+    await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    // One signature for all twelve.
+    expect(removed.mock.calls.map(([{ moreRows }]) => 1 + (moreRows?.length ?? 0))).toEqual([12]);
+    expect(inventoryRows(author)).toEqual(uals(later));
+    expect(projectionRepair(author)).toMatchObject({ outcome: 'reconciled', inventoryRowCount: '1' });
   }, 120_000);
 
   it('lists the other shares when only those with private content alone take the author past the limit', async () => {

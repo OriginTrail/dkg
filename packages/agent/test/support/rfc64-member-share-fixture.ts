@@ -157,16 +157,18 @@ export async function share(
   settle = true,
   accessPolicy: 'public' | 'ownerOnly' = 'public',
   privateOnly = false,
+  /** Another text under the same version: a share that is revised before it is published. */
+  revision = '',
 ): Promise<SharedAssetV1> {
   const quads: readonly Quad[] = privateOnly ? [] : [{
     subject: `https://example.org/member-asset-${kaNumber}`,
     predicate: 'https://schema.org/name',
-    object: `"Member asset ${kaNumber}"`,
+    object: `"Member asset ${kaNumber}${revision}"`,
     graph: '',
   }];
   const seal = await memberSeal(kaNumber, quads, assertionVersion, privateOnly ? PRIVATE_ROOT : undefined);
   const assertionSeal = assertionSealFromCanonical(seal);
-  const shareOperationId = `${assertionCoordinate}-share-${assertionVersion}`;
+  const shareOperationId = `${assertionCoordinate}-share-${assertionVersion}${revision}`;
   const assertionUri = contextGraphAssertionUri(CONTEXT_GRAPH_ID, MEMBER, assertionCoordinate);
   // A new version's seal replaces the assertion's previous one.
   await agent.store.deleteByPattern({ graph: contextGraphMetaUri(CONTEXT_GRAPH_ID), subject: assertionUri });

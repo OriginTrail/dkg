@@ -555,12 +555,16 @@ node reports it as described below.
   more than 1,024 shares with public content keeps the assets the catalog
   holds, with their newer versions, and gives free rows to the shares that have
   waited longest; the later ones wait. A share that waits never takes the row
-  of a listed one. In a registered private graph such an inventory is refused
-  as a whole, and the catalog keeps its last head. While there are too many
-  shares, expired ones are taken out of the inventory in parts, at most once an
-  hour, unless it has moved to pages, which only a registered private graph
-  has. The log line `catalog_full` names the graph, the author, the author's
-  number of rows and what frees one, at most once an hour.
+  of a listed one, also while that one is being revised. When a listed share
+  has expired, the next projection takes all expired ones out of the inventory,
+  up to 100 under one signature. In a registered private graph an inventory
+  with too many shares is refused as a whole, and the catalog keeps its last
+  head; there the refused projection takes the expired shares out at most once
+  an hour. An inventory in pages, which only such a graph has, does not do
+  this, and counts shares with private content only as well. The log line
+  `catalog_full` names the graph, the author, the author's number of rows, how
+  many shares wait (`waitingShares`) or what was refused (`refused`), and what
+  frees a row, at most once an hour.
   `rfc64Catalog.authorCatalogCapacity` in the node status counts the scopes at
   the limit (`scopesAtCap`) and the parked placements (`parkedPlacements`).
   Private placement failure diagnostics retain the `catalog_full` count and

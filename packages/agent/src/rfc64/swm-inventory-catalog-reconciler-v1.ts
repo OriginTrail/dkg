@@ -85,10 +85,11 @@ export interface PrepareRfc64SwmInventoryCatalogTargetInputV1 {
   /**
    * The assets the author's catalog holds now, for a catalog that may leave shares waiting. An
    * inventory with more shares than a catalog has rows is refused without it. With it the catalog
-   * keeps every asset it holds that the author still shares, whatever is shared later, and its free
-   * rows go to the shares that have waited longest.
+   * keeps every asset it holds that the author still shares, whatever is shared later. Its free
+   * rows go to the claimed ones first, whose row an unfinished projection has taken off, and then to
+   * the shares that have waited longest.
    */
-  readonly listedKaUals?: () => Promise<ReadonlySet<string>>;
+  readonly listedKaUals?: () => Promise<Readonly<{ listed: ReadonlySet<string>; claimed: ReadonlySet<string> }>>;
   /** Resolve the exact durable shared projection and seal named by one signed row. */
   readonly resolveAsset: (
     row: Readonly<SwmAuthorInventoryRowV1>,
@@ -178,15 +179,18 @@ export function listableSwmInventoryRowsV1(rows: readonly Readonly<SwmAuthorInve
 }
 
 /**
- * Members drop their copy of an asset that leaves the catalog, so the rows it holds stay first. What
- * is free goes to the oldest of the others, in inventory order where two were shared at one time.
+ * Members drop their copy of an asset that leaves the catalog, so the rows it holds stay first, then
+ * those being revised. What is free goes to the oldest of the others, in inventory order where two
+ * were shared at one time.
  */
 function fillCatalogRows(
   listable: readonly Readonly<SwmAuthorInventoryRowV1>[],
-  listed: ReadonlySet<string>,
+  { listed, claimed }: Readonly<{ listed: ReadonlySet<string>; claimed: ReadonlySet<string> }>,
 ): readonly Readonly<SwmAuthorInventoryRowV1>[] {
   const chosen = new Set(listable.filter(({ kaUal }) => listed.has(kaUal)));
-  const waiting = listable.filter((row) => !chosen.has(row)).sort((left, right) => Number(BigInt(left.sharedAt) - BigInt(right.sharedAt)));
+  const waiting = listable.filter((row) => !chosen.has(row)).sort((left, right) => (
+    Number(claimed.has(right.kaUal)) - Number(claimed.has(left.kaUal)) || Number(BigInt(left.sharedAt) - BigInt(right.sharedAt))
+  ));
   for (const row of waiting.slice(0, RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1 - chosen.size)) chosen.add(row);
   return listable.filter((row) => chosen.has(row));
 }

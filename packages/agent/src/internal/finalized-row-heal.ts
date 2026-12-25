@@ -37,15 +37,17 @@ export interface FinalizedRowHealCountsV1 {
 
 /**
  * An unchanged inventory head is swept again after this long: whether a row may go also depends on
- * its asset's verified copy and shared copy, which change without the inventory changing.
+ * its asset's verified copy and shared copy, which change without the inventory changing. Each
+ * sweep of the same head that takes nothing out doubles the pause, up to the longest one.
  */
 export const FINALIZED_ROW_RESWEEP_INTERVAL_MS_V1 = 60_000;
+export const FINALIZED_ROW_RESWEEP_MAX_INTERVAL_MS_V1 = 60 * 60_000;
 
 interface FinalizedRowHealStateV1 {
   passes: number;
   rows: number;
   /** Per graph and author, the last inventory head whose every row a sweep examined, and when. */
-  readonly sweptHeads: Map<string, Readonly<{ head: string; atMs: number }>>;
+  readonly sweptHeads: Map<string, Readonly<{ head: string; atMs: number; pauseMs: number }>>;
 }
 
 const STATES_V1 = new WeakMap<object, FinalizedRowHealStateV1>();
@@ -59,9 +61,21 @@ export function finalizedRowHealCountsV1(owner: object): FinalizedRowHealCountsV
   });
 }
 
+/** Whether every row of this head was examined so short a while ago that another sweep would find the same. */
+export function finalizedRowSweepRestsV1(
+  owner: object,
+  { contextGraphId, authorAddress, snapshot }: Readonly<{
+    contextGraphId: string; authorAddress: string; snapshot: Readonly<{ head: Readonly<{ objectDigest: string }> }>;
+  }>,
+  now: () => number = Date.now,
+): boolean {
+  const swept = STATES_V1.get(owner)?.sweptHeads.get(`${contextGraphId}\n${authorAddress}`);
+  return swept?.head === snapshot.head.objectDigest && now() - swept.atMs < swept.pauseMs;
+}
+
 /**
- * One pass over one inventory snapshot, unless its head was swept less than
- * `FINALIZED_ROW_RESWEEP_INTERVAL_MS_V1` ago: remove each row whose asset is finalized at or above
+ * One pass over one inventory snapshot, unless its head was swept a short while ago
+ * (`finalizedRowSweepRestsV1`): remove each row whose asset is finalized at or above
  * the row's version and has no shared-memory head left, and each row of an unpublished share that
  * has expired. The head counts as swept once every row
  * was examined and every eligible one removed, so a failed removal is tried again by the next
@@ -87,7 +101,8 @@ export async function healFinalizedSwmInventoryRowsV1(
     removeRow: (row: Readonly<SwmAuthorInventoryRowV1>) => Promise<FinalizedRowRemovalOutcomeV1>;
     /**
      * Given when the snapshot holds only some of its head's rows: the ones that may go are removed
-     * together, in one successor, and the head does not count as swept. Answers how many went.
+     * together, in one successor, and the head does not count as swept. Answers how many went. One
+     * row alone goes through `removeRow`, and its failure rejects.
      */
     removePart?: (rows: readonly Readonly<SwmAuthorInventoryRowV1>[]) => Promise<number>;
     now?: () => number;
@@ -101,9 +116,8 @@ export async function healFinalizedSwmInventoryRowsV1(
   const key = `${input.contextGraphId}\n${input.authorAddress}`;
   const now = input.now ?? Date.now;
   const head = input.snapshot.head.objectDigest;
-  const swept = state.sweptHeads.get(key);
-  if (input.removePart === undefined && swept?.head === head && now() - swept.atMs < FINALIZED_ROW_RESWEEP_INTERVAL_MS_V1) return 0;
-  state.passes += 1;
+  if (input.removePart === undefined && finalizedRowSweepRestsV1(owner, input, now)) return 0;
+  if (input.snapshot.rows.length > 0) state.passes += 1;
   const graphManager = new GraphManager(input.store);
   let removed = 0;
   let failed = false;
@@ -151,7 +165,11 @@ export async function healFinalizedSwmInventoryRowsV1(
         }
       }
     }
-    if (together.length > 0) {
+    if (together.length === 1) {
+      const outcome = await input.removeRow(together[0]!);
+      if (outcome === 'failed') throw new Error(`the inventory row of ${together[0]!.kaUal} could not be removed`);
+      if (outcome === 'removed') removed = 1;
+    } else if (together.length > 1) {
       // Signing the rest of a large inventory anew is one long step.
       await yieldMainThread();
       removed = await input.removePart!(together);
@@ -161,7 +179,12 @@ export async function healFinalizedSwmInventoryRowsV1(
     state.rows += removed;
   }
   // A head with an eligible row that could not be removed stays eligible for the next sweep.
-  if (!failed && input.removePart === undefined) state.sweptHeads.set(key, Object.freeze({ head, atMs: now() }));
+  if (!failed && input.removePart === undefined) {
+    const before = state.sweptHeads.get(key);
+    const pauseMs = before?.head === head
+      ? Math.min(before.pauseMs * 2, FINALIZED_ROW_RESWEEP_MAX_INTERVAL_MS_V1) : FINALIZED_ROW_RESWEEP_INTERVAL_MS_V1;
+    state.sweptHeads.set(key, Object.freeze({ head, atMs: now(), pauseMs }));
+  }
   return removed;
 }
 

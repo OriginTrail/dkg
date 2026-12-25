@@ -102,6 +102,23 @@ describe('the sweep of rows of finalized assets (GH#3134)', () => {
     expect(finalizedRowHealCountsV1(inventory)).toEqual({ finalizedRowHealPasses: 2, finalizedRowsHealed: 1 });
   });
 
+  it('doubles the pause up to an hour while an unchanged head has nothing to take out', async () => {
+    const store = new OxigraphStore();
+    const inventory = fakeInventory([row(1n, '1')]);
+    let clock = 1_000_000;
+    const passesAfter = async (minutes: number) => {
+      clock += minutes * 60_000;
+      await healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), now: () => clock });
+      return finalizedRowHealCountsV1(inventory)!.finalizedRowHealPasses;
+    };
+    const passes = [];
+    for (const minutes of [0, 1, 1, 1, 3, 1, 8, 16, 32, 59, 1, 60]) passes.push(await passesAfter(minutes));
+    expect(passes).toEqual([1, 2, 2, 3, 3, 4, 5, 6, 7, 7, 8, 9]);
+    // Another head is swept at once, and starts with the short pause.
+    inventory.commit([row(2n, '1')]);
+    expect([await passesAfter(0), await passesAfter(1)]).toEqual([10, 11]);
+  });
+
   it('tries a removal that failed again at the next sweep of the same head', async () => {
     const store = new OxigraphStore();
     const stale = row(1n, '1');

@@ -141,13 +141,14 @@ function supervisor(model: ReturnType<typeof node>, options: { readHead?: boolea
   let laneActive = true;
   let laneUnavailable: Error | undefined;
   const warn = vi.fn();
+  const servesGraph = vi.fn(() => true);
   const reconcile = vi.fn(async (): Promise<null> => null);
   const resolvePlacement = vi.fn((contextGraphId: string) => pinnedPrivatePlacementAuthorityV1(model.state.markers.find(row => row.contextGraphId === contextGraphId)!, laneActive, laneUnavailable));
   const owner = new Rfc64SwmCatalogProjectionOwnerV1({
     resolvePartition: () => ({ retryIntervalMs: 5_000, track2Policies: [], track2Targets: [], recoveryProviderPeerIds: [] }) as never,
     listDurableInventoryScopes: () => [],
     listLocalAuthorAddresses: () => [AUTHOR],
-    acceptsPublicRootLane: () => true,
+    acceptsPublicRootLane: servesGraph,
     readFinalizedPlacementAuthority: resolvePlacement,
     readRepairObservation: () => ({ kind: 'active', revision }),
     readPrivateFailure: () => null,
@@ -164,7 +165,7 @@ function supervisor(model: ReturnType<typeof node>, options: { readHead?: boolea
     .map(([, message]) => JSON.parse(String(message)) as Record<string, unknown>)
     .filter((line) => line.event === event);
   return {
-    owner, warn, reconcile, resolvePlacement, lines,
+    owner, warn, reconcile, resolvePlacement, servesGraph, lines,
     capacity: () => owner.status()?.authorCatalogCapacity,
     /** One supervisor pass now, as a start or a new marker asks for. */
     pass: async () => { owner.start(ctx); await owner.whenIdle(); },
@@ -701,7 +702,18 @@ describe('share-time projection of a full author catalog', () => {
     await s.owner.whenIdle();
     expect(s.owner.status()?.repairs).toEqual([expect.objectContaining({ outcome: 'reconciled', inventoryRowCount: String(CAP) })]);
     expect(s.capacity()).toEqual({ parkedPlacements: 0, scopesAtCap: 1 });
-    expect(s.lines('catalog_full')).toEqual([expect.objectContaining({ refused: 'projection', rows: CAP + 3, rowCap: CAP })]);
+    // Nothing was refused: the catalog was written, and three shares wait.
+    expect(s.lines('catalog_full')).toEqual([{
+      event: 'catalog_full', contextGraphId: FULL_GRAPH, authorAddress: AUTHOR,
+      waitingShares: 3, rows: CAP + 3, rowCap: CAP, parkedPlacements: 0, help: FULL_CATALOG_HELP_V1,
+    }]);
+    // It counts only while the node keeps a catalog for the graph.
+    s.servesGraph.mockReturnValue(false);
+    expect(s.capacity()).toEqual({ parkedPlacements: 0, scopesAtCap: 0 });
+    s.servesGraph.mockImplementation(() => { throw new Error('not known yet'); });
+    expect(s.capacity()).toEqual({ parkedPlacements: 0, scopesAtCap: 1 });
+    s.servesGraph.mockReturnValue(true);
+    expect(s.capacity()).toEqual({ parkedPlacements: 0, scopesAtCap: 1 });
 
     s.setInventoryHead('inventory-2');
     s.shareTimeRequest();

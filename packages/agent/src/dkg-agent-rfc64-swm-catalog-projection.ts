@@ -85,8 +85,9 @@ import {
 } from './internal/catalog-placement-timing.js';
 import { readOwedPlacementSealV1 } from './internal/owed-placement-seals.js';
 import { expiredInventoryRowsV1 } from './internal/expired-inventory-row.js';
-import { healFinalizedSwmInventoryRowsV1 } from './internal/finalized-row-heal.js';
-import { fullInventorySweepIsUnderWayV1, inventoryRowIdentityV1, inventoryRowRemovalOutcomeV1, sweepFullInventoryV1 } from './internal/full-inventory-sweep.js';
+import { finalizedRowSweepRestsV1, healFinalizedSwmInventoryRowsV1 } from './internal/finalized-row-heal.js';
+import { inventoryRowIdentityV1, inventoryRowRemovalOutcomeV1, sweepExpiredInventoryRowsV1 } from './internal/full-inventory-sweep.js';
+import { claimListRowsV1, listRowClaimsV1, settleListRowClaimsV1 } from './internal/list-row-claims.js';
 import { catalogRepairDiagnosticV1 } from './rfc64/catalog-repair-diagnostics-v1.js';
 import type { Rfc64FinalizedPrivatePlacementRepairV1 } from
   './rfc64/finalized-private-placement-repair-store-v1.js';
@@ -463,7 +464,8 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
         signal: params.signal,
         // The list of a private graph registered on chain never drops a row, so its shares cannot take turns.
         ...(lane.projectionTargetPolicy === 'exact-replacement' && {
-          listedKaUals: () => this.readRfc64ListedKaUalsV1({ ...inventoryScope, bucketCount: '1' } as AuthorCatalogScopeV1),
+          listedKaUals: () => this.readRfc64ListedKaUalsV1({ ...inventoryScope, bucketCount: '1' } as AuthorCatalogScopeV1,
+            listRowClaimsV1(this, inventoryScopeKey)),
         }),
         // As wide as the store lane these reads run in, and no wider.
         resolveConcurrency: storeLaneInflightLimit(this.store),
@@ -481,6 +483,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
         return null;
       });
       if (prepared === null) continue;
+      claimListRowsV1(this, inventoryScopeKey, prepared.assets);
       throwIfAbortedV1(params.signal);
       lane.service.acceptedPolicySnapshotForCatalogScope(prepared.catalogScope);
       const deployment = await this.resolveRfc64AutoPublishDeploymentProfileV1(
@@ -526,13 +529,9 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
         throwIfAbortedV1(params.signal);
         continue;
       }
-      await markRfc64LegacySwmRepublishedV1(
-        this,
-        params.contextGraphId,
-        prepared.assets.map((asset) => Object.freeze({
-          kaUal: asset.seal.kaUal,
-          assertionVersion: asset.seal.assertionVersion,
-        })),
+      settleListRowClaimsV1(this, inventoryScopeKey);
+      await markRfc64LegacySwmRepublishedV1(this, params.contextGraphId,
+        prepared.assets.map(({ seal: { kaUal, assertionVersion } }) => Object.freeze({ kaUal, assertionVersion })),
       );
       const { sourceCurrent: _sourceCurrent, ...result } = reconciled;
       return Object.freeze({
@@ -548,8 +547,8 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
    * shared-memory copy out of the author's inventory, once per inventory head: those of finalized
    * assets, which a finalized private lane keeps, and those of expired shares
    * (`healFinalizedSwmInventoryRowsV1`). True when rows went and the projection runs again.
-   * With more shares than the list has rows, expired ones go in parts, at most once an hour
-   * (`sweepFullInventoryV1`). A part that leaves too many ends the attempt as a full list does.
+   * Expired ones go in parts; for a list that is refused as full, at most once an hour
+   * (`sweepExpiredInventoryRowsV1`). A part that leaves too many ends the attempt as a full list does.
    */
   private async healRfc64SwmInventoryAfterProjectionFailureV1(
     this: DKGAgent,
@@ -590,13 +589,16 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
           ...(params.signal === undefined ? {} : { signal: params.signal }),
         })),
       });
-      const inParts = full || (rows > MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1) || (fullInventorySweepIsUnderWayV1(this, sweepScope) && !('pages' in snapshot));
-      let healed = !inParts ? 0 : await sweepFullInventoryV1(this, sweepScope, inventory.rows.filter((row) => expired?.isDue(row) === true),
+      // An inventory in pages gives up one row at a time.
+      const due = new Set('pages' in snapshot ? [] : inventory.rows.filter((row) => expired?.isDue(row) === true));
+      const rests = !full && finalizedRowSweepRestsV1(this, { ...params, snapshot: inventory });
+      let healed = rests ? 0 : await sweepExpiredInventoryRowsV1(this, sweepScope, [...due],
         (part) => sweep(part, async ([first, ...more]) => (await this.removeRfc64SwmAuthorInventoryConfirmedRowV1({
           scope, expectedRow: inventoryRowIdentityV1(first!), moreRows: more.map(inventoryRowIdentityV1), signal: params.signal,
         })).removedRows ?? 0),
+        { atOnce: !full, everyPart: inventory.rows.length <= MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 },
       );
-      if (healed === 0 && !full) healed = await sweep(inventory.rows);
+      if (healed === 0 && !full) healed = await sweep(inventory.rows.filter((row) => !due.has(row)));
       if (healed > 0) {
         this.log.info(ctx, `RFC-64 SWM inventory of ${params.authorAddress} in ${params.contextGraphId}: `
           + `removed ${healed} row(s) of finalized assets or expired shares whose shared-memory copy is gone`);
