@@ -55,7 +55,7 @@ import {
 } from '../graph-scoped-swm-recovery.js';
 import { admitServedSubGraphNames } from './served-sub-graph-admission.js';
 import { fetchPublicSwmDataPhase } from './public-swm-data-phase.js';
-import type { SharedMemorySnapshotMaterializer } from './swm-snapshot-materializer.js';
+import type { SharedMemorySnapshotMaterializer, StoredWorkspaceHeadState } from './swm-snapshot-materializer.js';
 import {
   createRecoveryExecutionAdmission,
   type RecoveryExecutionAdmission,
@@ -66,7 +66,7 @@ import {
   type FinalizedTwinReconciler,
   type HeldFinalizedTwinCheck,
 } from './graph-scoped-snapshot-commit.js';
-import { storedVersionOutranksDescriptor } from './swm-stored-head-proof.js';
+import { storedVersionCertifiesDescriptor, storedVersionOutranksDescriptor } from './swm-stored-head-proof.js';
 
 const sharedMemorySyncFetchSharingIdentity = createSyncFetchSharingIdentity();
 const directSnapshotWalkFetchSharingIdentity = createSyncFetchSharingIdentity();
@@ -767,24 +767,6 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
         contextGraphEnsured = true;
       };
       /**
-       * True when the stored head already certifies exactly THIS descriptor's
-       * version. Anything else — no head at all, or an older one — must be
-       * rewritten: by this point `storedVersionOutranksDescriptor` has already
-       * returned for every stored version that outranks or fails to parse, so a
-       * surviving mismatch is a head that under-states what the store holds.
-       * That is reachable whenever a pass replaced the graph and stopped before
-       * the head swap, and it never self-heals through partial rounds — which is
-       * the only kind of round #2050's scenario gets.
-       */
-      const headCertifiesDescriptor = (stored: string | null, descriptorVersion: string): boolean => {
-        if (stored === null) return false;
-        try {
-          return BigInt(stored) === BigInt(descriptorVersion);
-        } catch {
-          return false;
-        }
-      };
-      /**
        * Write this descriptor's verified metadata, and count each distinct row
        * once. The filter is defensive only: on the public lane descriptors are
        * parsed from `processed.verifiedMeta` itself and `metadataQuads` is a
@@ -863,6 +845,13 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
         logWarn(ctx, `SWM sync for "${pid}": the stored head of ${descriptor.kaUal} is newer, but its content is not here`);
         return false;
       };
+      /** A later share of the same version by this node stays: nothing of the earlier one that a member still has comes in. */
+      const keepsOwnLaterShare = async (stored: StoredWorkspaceHeadState, descriptor: GraphScopedSwmRecoveryDescriptor): Promise<boolean> => {
+        if (!await snapshotMaterializer!.isOwnLaterShareMaterialized(pid, descriptor, stored)) return false;
+        snapshotCommit.suppressRows(descriptor.metadataQuads);
+        summary.alreadyHeldAssets += 1;
+        return true;
+      };
       // Graph-backed legacy descriptors do not enter the immutable snapshot
       // manifest: their source bytes travel in the aggregate data phase. An
       // already-materialized root can nevertheless predate late-boundary
@@ -898,6 +887,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
                 await supersededAssetIsHeld(descriptor);
                 return;
               }
+              if (await keepsOwnLaterShare(storedHead, descriptor)) return;
               let exactGraph = await snapshotMaterializer!
                 .readExactMaterializedGraph(descriptor);
               const materializedNewGraph = exactGraph === null;
@@ -1091,6 +1081,10 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
                     + `stored version ${storedHead.version} (descriptor ${descriptor.assertionVersion}); skipping`);
                   return;
                 }
+                if (await keepsOwnLaterShare(storedHead, descriptor)) {
+                  materializedKeys.add(graphKey);
+                  return;
+                }
                 // (b) Exact content already present. Count AND digest: a
                 // marker-only or short graph is the pre-fix broken state and
                 // must be REPAIRED; an equal-count graph with a different
@@ -1149,7 +1143,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
                   // means the KA stays unreadable no matter how many passes run.
                   if (
                     storedHead.needsRepair
-                    || !headCertifiesDescriptor(storedHead.version, descriptor.assertionVersion)
+                    || !storedVersionCertifiesDescriptor(storedHead.version, descriptor.assertionVersion)
                   ) {
                     await repairOrReplaceHead(descriptor);
                   } else if (

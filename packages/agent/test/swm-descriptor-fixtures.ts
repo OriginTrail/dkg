@@ -54,6 +54,9 @@ export interface ShareOptions {
   privateTripleCount?: number;
   privateMerkleRoot?: Uint8Array;
   accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
+  /** The node that shared it, and when; by default another node, at the epoch. */
+  publisherPeerId?: string;
+  timestamp?: Date;
 }
 
 export type SwmShare = ReturnType<ReturnType<typeof swmFixtures>['share']>;
@@ -94,13 +97,13 @@ export function swmFixtures(contextGraphId: string) {
         ...(opts.privateMerkleRoot === undefined
           ? {}
           : { privateMerkleRoot: opts.privateMerkleRoot }),
-        publisherPeerId: 'peer-source',
+        publisherPeerId: opts.publisherPeerId ?? 'peer-source',
         // Production share paths always stamp the effective policy row (see
         // the async-lift options default); a policy-less op is the
         // OLD-metadata interop shape, constructed per-row where a test needs
         // it — the preserve gate refuses winners without the explicit row.
         accessPolicy: opts.accessPolicy ?? 'public',
-        timestamp: new Date(0),
+        timestamp: opts.timestamp ?? new Date(0),
       }, metaGraph),
       { subject: operationSubject, predicate: `${DKG}publicQuadsDigest`, object: `"${digest}"`, graph: metaGraph },
       { subject: operationSubject, predicate: `${DKG}publicSnapshotRef`, object: `"${digest}"`, graph: metaGraph },

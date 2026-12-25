@@ -2163,6 +2163,8 @@ export interface AssertionDiscardedMeta {
   assertionName: string;
   subGraphName?: string;
   timestamp: Date;
+  /** Where the asset was, if not in working memory: the share it was discarded from had expired. */
+  fromLayer?: MemoryLayer;
 }
 
 export function generateAssertionDiscardedMetadata(meta: AssertionDiscardedMeta, opts?: LifecycleMetadataOptions): { insert: Quad[]; delete: Quad[] } {
@@ -2181,12 +2183,14 @@ export function generateAssertionDiscardedMetadata(meta: AssertionDiscardedMeta,
       // dangling edge in lite mode.
       mq(subject, `${PROV}wasInvalidatedBy`, eventUri, metaGraph),
       // RFC ka-metadata-trim Phase 2: no `dkg:fromLayer`/`dkg:toLayer`
-      // (AssertionDiscarded ⇒ WM→none, derived by the history reader) and no
-      // `prov:wasAssociatedWith` (subject `prov:wasAttributedTo` fallback).
+      // (AssertionDiscarded ⇒ WM→none, derived by the history reader; an
+      // expired share names its layer) and no `prov:wasAssociatedWith`
+      // (subject `prov:wasAttributedTo` fallback).
       mq(eventUri, `${RDF}type`, `${PROV}Activity`, metaGraph),
       mq(eventUri, `${RDF}type`, `${DKG}AssertionDiscarded`, metaGraph),
       mq(eventUri, `${PROV}startedAtTime`, dateLit(meta.timestamp), metaGraph),
       mq(eventUri, `${PROV}used`, subject, metaGraph),
+      ...(meta.fromLayer ? [mq(eventUri, `${DKG}fromLayer`, lit(meta.fromLayer), metaGraph)] : []),
     );
   }
   if (meta.subGraphName) {

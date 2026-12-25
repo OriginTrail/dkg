@@ -74,6 +74,8 @@ export interface SwmTargetExecutorPortsV1 {
     SharedMemorySyncContext['resolveRootSnapshotAtomicCompanion'];
   readonly recordDrops: OversizeGuardHooks['recordDrops'];
   readonly invalidateListContextGraphsCache: () => void;
+  /** The peer id that this node's own shares name. */
+  readonly ownPeerId?: () => string;
   readonly recoveryMutation: SwmRecoveryMutationRuntimeV1;
   readonly setCheckpoint: RecoverContextGraphSwmOptions['setCheckpoint'];
   readonly deleteCheckpoint: RecoverContextGraphSwmOptions['deleteCheckpoint'];
@@ -173,6 +175,7 @@ export class SwmTargetExecutorV1 {
       store: ports.store,
       writeLocks: ports.writeLocks,
       invalidateListContextGraphsCache: ports.invalidateListContextGraphsCache,
+      ownPeerId: ports.ownPeerId,
     });
     this.#recoveryMutation = ports.recoveryMutation;
     this.#syncedSubGraphs = new SyncedSubGraphRegistration({

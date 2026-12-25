@@ -311,7 +311,9 @@ describe('catalog placement wait attribution', () => {
     const agent = Object.create(DKGAgent.prototype) as DKGAgent;
     const finalize = vi.fn(async (_input: unknown, _ctx: unknown) => {});
     (agent as any)._finalizeRecoveredQueuedKnowledgeAssetVmPublish = finalize;
-    (agent as any).namedKaRecoveryPendingLog = new NamedKaRecoveryPendingLog();
+    Object.assign(agent, {
+      namedKaRecoveryPendingLog: new NamedKaRecoveryPendingLog(), publisher: {}, defaultAgentAddress: `0x${'11'.repeat(20)}`,
+    });
     await agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish({
       job: { jobId: 'job-recovered' },
       request: { contextGraphId: 'recovered-cg', name: 'recovered' },

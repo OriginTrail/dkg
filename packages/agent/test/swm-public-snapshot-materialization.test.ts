@@ -247,6 +247,7 @@ function harness(overrides: HarnessOverrides = {}) {
           events.push('version-read');
           return overrides.storedHead?.() ?? { version: null, needsRepair: false, shareOperationId: null };
         },
+        isOwnLaterShareMaterialized: async () => false,
         // A newer stored head here is gossip's, written with its content.
         isNewerStoredHeadMaterialized: async () => {
           events.push('newer-head-content-checked');

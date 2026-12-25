@@ -12,6 +12,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { EVMChainAdapter } from '@origintrail-official/dkg-chain';
+import { assertionLifecycleWriteLockKey, isVmPublishRunning } from '@origintrail-official/dkg-publisher';
 import type { DKGAgent } from '../src/dkg-agent.js';
 import { PublishMethods } from '../src/dkg-agent-publish.js';
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
@@ -41,12 +42,14 @@ function recoveryFinalizer(chain: unknown) {
   const warned: string[] = [];
   const host = {
     chain,
+    publisher: {},
+    defaultAgentAddress: AUTHOR,
     log: { warn: (_ctx: unknown, line: string) => { warned.push(line); }, info: () => {} },
     namedKaRecoveryPendingLog: new NamedKaRecoveryPendingLog({ now: () => clock.now }),
     // The step after the version read. An agent without the graph's on-chain id defers there.
     getContextGraphOnChainId: async () => undefined,
     _finalizeRecoveredQueuedKnowledgeAssetVmPublish:
-      PublishMethods.prototype._finalizeRecoveredQueuedKnowledgeAssetVmPublish,
+      PublishMethods.prototype._finalizeRecoveredQueuedKnowledgeAssetVmPublish as () => Promise<void>,
   };
   const input = {
     walletId: 'wallet-1',
@@ -141,6 +144,16 @@ describe('finalizeRecoveredQueuedKnowledgeAssetVmPublish — the pending warning
     await tick();
 
     expect(warned).toEqual([FIRST_LINE, FIRST_LINE]);
+  });
+
+  it('counts as a running publish of the asset until it ends', async () => {
+    const { host, tick } = recoveryFinalizer(chainWithSnapshotRead(unavailableRead(NO_ENDPOINT_SERVES)));
+    const { contextGraphId, name, agentAddress = AUTHOR, subGraphName } = baseRequest();
+    const isRunning = () => isVmPublishRunning(host.publisher, assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, subGraphName));
+    let during: boolean | undefined;
+    host._finalizeRecoveredQueuedKnowledgeAssetVmPublish = async () => { during = isRunning(); };
+    expect(await tick()).toBeUndefined();
+    expect([during, isRunning()]).toEqual([true, false]);
   });
 
   it('from the chain adapter to the log line: a refused pinned read is named, and its URL is not', async () => {

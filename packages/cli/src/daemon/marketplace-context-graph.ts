@@ -11,6 +11,7 @@ import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import type { OfferAssets, OfferQuad } from '@origintrail-official/dkg-marketplace';
 import { CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS } from './context-graph-readiness-repeat.js';
 import { readLocalAgentSubscriptionAdmission } from './context-graph-subscription-admission.js';
+import { historyForWrite } from './history-for-write.js';
 
 /**
  * Stage `quads` as the asset `name` (created, written and shared, which seals
@@ -18,7 +19,7 @@ import { readLocalAgentSubscriptionAdmission } from './context-graph-subscriptio
  * layer it is in and its draft discarded, then the whole offer written anew.
  */
 async function stageOfferAsset(agent: DKGAgent, contextGraphId: string, name: string, quads: OfferQuad[]): Promise<void> {
-  const state = (await agent.assertion.history(contextGraphId, name))?.state;
+  const state = (await historyForWrite(agent, contextGraphId, name))?.state;
   if (state === 'promoted' || state === 'published' || state === 'finalized') {
     await agent.assertion.pullFrom(contextGraphId, name, state === 'promoted' ? 'swm' : 'vm', { onConflict: 'replace' });
   }

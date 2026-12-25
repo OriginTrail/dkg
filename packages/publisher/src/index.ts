@@ -618,8 +618,11 @@ export {
 export type { LiftRetentionAccess, LiftRetentionTransaction, VmPublishRetentionAccess } from './async-lift-retention-access.js';
 
 export { assertionLifecycleWriteLockKey } from './store-write-locks.js';
+export { isVmPublishRunning, whileVmPublishRuns } from './vm-publish-running.js';
+export { readConfirmedVersion } from './expired-share.js';
+export { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 
-export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates } from './assertion-lifecycle-record.js';
+export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates, readAssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 
 export { readShareCompletionEvidence, tryCreateShareCompletionEvidence, shareEvidenceMatchesRequest, type ShareCompletionEvidence } from './share-completion-evidence.js';
 export { validateShareReconciliationInput, type ShareReconciliationInput, type ShareReconciliationResult } from './share-reconciliation.js';

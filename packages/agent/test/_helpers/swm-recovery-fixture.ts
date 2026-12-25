@@ -45,11 +45,13 @@ export async function recoveryStatusValues(store: OxigraphStore): Promise<string
 export function completeRecoveryApplyDeps(
   store: OxigraphStore,
   writeLocks = new Map<string, Promise<void>>(),
+  ownPeerId?: string,
 ) {
   const snapshotMaterializer = createSharedMemorySnapshotMaterializer({
     store,
     writeLocks,
     invalidateListContextGraphsCache: () => undefined,
+    ...(ownPeerId === undefined ? {} : { ownPeerId: () => ownPeerId }),
   });
   const ownership = new Map<string, Map<string, string>>();
   return {

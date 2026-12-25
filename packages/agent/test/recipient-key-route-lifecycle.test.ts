@@ -36,9 +36,10 @@ describe('recipient fence lifecycle owner', () => {
       const before = projection.recipientKeyRouteFence.revision;
       const store = createListContextGraphsCacheInvalidatingStore(raw, () => {}, createProjectionMutationObserver(() => projection));
       const invalidate = vi.fn();
-      const host = { store, contextGraphMetaProjection: projection, invalidateListContextGraphsCache: invalidate,
-        oversizeTombstoneLog: { record: vi.fn() } };
-      await (DKGAgentBase.prototype as any).insertSyncedQuadsAndInvalidateListCache.call(host, [key]);
+      const host = Object.assign(Object.create(DKGAgentBase.prototype), { store, contextGraphMetaProjection: projection,
+        invalidateListContextGraphsCache: invalidate });
+      Object.defineProperty(host, 'oversizeTombstoneLog', { value: { record: vi.fn() } });
+      await host.insertSyncedQuadsAndInvalidateListCache([key]);
       expect(invalidate).toHaveBeenCalledOnce();
       expect(begin).toHaveBeenCalledOnce();
       expect(projection.recipientKeyRouteFence.revision).toBe(before + 1);

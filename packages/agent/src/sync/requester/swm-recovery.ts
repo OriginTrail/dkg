@@ -450,6 +450,9 @@ async function recoverContextGraphSwmUnlocked(
   const rewrittenGraphKeys = new Set<string>();
   /** Graph keys whose exact content the store already held, so this run wrote none of it. */
   const heldGraphKeys = new Set<string>();
+  /** Graph keys whose stored later share of this node's own stays, and the served rows that must not be written. */
+  const keptOwnShares = new Set<string>();
+  const withheldRowKeys = new Set<string>();
   let incrementallyReplacedGraphs = 0;
   let incrementallyInsertedDataQuads = 0;
   let incrementallyInsertedMetaQuads = 0;
@@ -523,7 +526,7 @@ async function recoverContextGraphSwmUnlocked(
           await deps.ensureContextGraph(deps.contextGraphId);
           contextGraphEnsured = true;
         }
-        await applyVerifiedSwmRecoveryGraphAsset({
+        const applied = await applyVerifiedSwmRecoveryGraphAsset({
           contextGraphId: deps.contextGraphId,
           asset: {
             kind: 'replace',
@@ -539,11 +542,18 @@ async function recoverContextGraphSwmUnlocked(
               : { resolveRootAtomicCompanion: deps.resolveRootAtomicCompanion }),
           },
         });
-        if (verifiedAssetMeta.length > 0) {
+        if (applied.keptOwnLaterShare) {
+          keptOwnShares.add(graphKey);
+          for (const quad of applied.withholdRows) withheldRowKeys.add(canonicalQuadKey(quad));
+        } else if (verifiedAssetMeta.length > 0) {
           await deps.store.insert([...verifiedAssetMeta]);
         }
       });
       incrementallyReadyGraphs.add(graphKey);
+      if (keptOwnShares.has(graphKey)) {
+        heldGraphKeys.add(graphKey);
+        continue;
+      }
       rewrittenGraphKeys.add(graphKey);
       incrementallyReplacedGraphs += 1;
       incrementallyInsertedDataQuads += asset.quads.length;
@@ -706,6 +716,7 @@ async function recoverContextGraphSwmUnlocked(
   const graphAssets: VerifiedSwmRecoveryGraphApply[] = [];
   for (const descriptor of graphScopedDescriptors) {
     const graphKey = `${descriptor.metaGraph}\u0000${descriptor.assertionGraph}`;
+    if (keptOwnShares.has(graphKey)) continue;
     const retainedSnapshotRef = descriptor.snapshotSource.locator.kind === 'store'
       ? descriptor.snapshotSource.locator.ref
       : undefined;
@@ -740,7 +751,8 @@ async function recoverContextGraphSwmUnlocked(
     rootData: processed.verifiedData,
     roots: processed.entityCreators,
     graphAssets,
-    verifiedMeta: processed.verifiedMeta,
+    verifiedMeta: withheldRowKeys.size === 0 ? processed.verifiedMeta
+      : processed.verifiedMeta.filter((quad) => !withheldRowKeys.has(canonicalQuadKey(quad))),
   });
   const applied = await applyVerifiedSwmRecoveryPlan({
     plan: applyPlan,

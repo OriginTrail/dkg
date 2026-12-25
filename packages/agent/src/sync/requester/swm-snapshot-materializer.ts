@@ -16,24 +16,23 @@ import { deleteSwmOperationMetadata } from '../swm-operation-published-at.js';
  */
 import { assertSafeIri, isSafeIri } from '@origintrail-official/dkg-core';
 import {
+  isDecodableWorkspaceOperationRows,
   swmKaWriteLockKey,
   tryReplaceGraphWithDurableRootCompanionAtomically,
   withKeyedLocks,
   workspacePublicQuadsDigest,
   type DurableRootAtomicCompanion,
 } from '@origintrail-official/dkg-publisher';
-import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import {
+  type Quad, type TripleStore,
   deleteByPatternWithoutCount,
   invalidateSwmMaterializationWitness,
   readSwmMaterializationWitness,
   writeSwmMaterializationWitness,
 } from '@origintrail-official/dkg-storage';
-import type { GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recovery.js';
-import { operationIdentityKey } from '../graph-scoped-swm-recovery.js';
+import { operationIdentityKey, type GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recovery.js';
 import { createSwmMaterializationMemo } from './swm-materialization-memo.js';
-import { newerStoredHeadIsMaterialized } from './swm-stored-head-proof.js';
-import { isDecodableWorkspaceOperationRows } from '@origintrail-official/dkg-publisher';
+import { newerStoredHeadIsMaterialized, ownLaterShareIsMaterialized } from './swm-stored-head-proof.js';
 
 const DKG = 'http://dkg.io/ontology/';
 const RDF_TYPE_IRI = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
@@ -82,7 +81,6 @@ function storedWinnerHasResponderType(storedRows: readonly Quad[]): boolean {
   return storedRows.some((row) =>
     row.predicate === RDF_TYPE_IRI && row.object === `${DKG}WorkspaceOperation`);
 }
-
 
 /** What the local store currently records on one KA's SWM head subject. */
 export interface StoredWorkspaceHeadState {
@@ -251,11 +249,10 @@ export interface SharedMemorySnapshotMaterializer {
     | { outcome: 'preserved'; withholdRows: readonly Quad[] }
     | { outcome: 'replace' }
   >;
-  /**
-   * True only when the stored head is newer than the descriptor and its own
-   * committed content is in the store. Keeping a newer head is not holding it.
-   */
+  /** True only when the stored head is newer than the descriptor and its own content is stored. Keeping it is not holding it. */
   isNewerStoredHeadMaterialized(contextGraphId: string, descriptor: GraphScopedSwmRecoveryDescriptor): Promise<boolean>;
+  /** True only when `stored` is another share of the same version, made later by this node itself, and its content is stored. */
+  isOwnLaterShareMaterialized(contextGraphId: string, descriptor: GraphScopedSwmRecoveryDescriptor, stored: StoredWorkspaceHeadState): Promise<boolean>;
   /**
    * Canonical graph-asset meta replacement (delete head + kaUal-owned linked
    * operation subjects) over THIS materializer's store — the one cleanup
@@ -276,6 +273,8 @@ export function createSharedMemorySnapshotMaterializer(deps: {
    */
   writeLocks: Map<string, Promise<void>>;
   invalidateListContextGraphsCache: () => void;
+  /** The peer id that this node's own shares name; without it no share counts as its own. */
+  ownPeerId?: () => string;
 }): SharedMemorySnapshotMaterializer {
   // #2079 operator override, default ON. Blank is UNSET, not false:
   // `DKG_SWM_MATERIALIZATION_WITNESS=` is the normal compose/.env shape for
@@ -638,6 +637,8 @@ export function createSharedMemorySnapshotMaterializer(deps: {
 
     isNewerStoredHeadMaterialized: (contextGraphId, descriptor) => newerStoredHeadIsMaterialized(deps.store, contextGraphId, descriptor),
 
+    isOwnLaterShareMaterialized: (contextGraphId, descriptor, stored) => ownLaterShareIsMaterialized(deps.store, contextGraphId, descriptor, stored, deps.ownPeerId?.()),
+
     isGraphAssetMaterialized: async (descriptor) => {
       const expected = descriptor.publicQuadsCount;
       if (!Number.isSafeInteger(expected) || expected < 0) return false;
@@ -719,7 +720,6 @@ export function createSharedMemorySnapshotMaterializer(deps: {
           deps.store,
           descriptor.assertionGraph,
           descriptor.publicQuadsDigest,
-
           { priority: 'background', source: 'agent.sharedMemorySync.snapshotMaterializer.witnessWrite' },
         ).catch(() => false);
       }

@@ -12,7 +12,7 @@ import {
 import {
   type Quad,
 } from '@origintrail-official/dkg-storage';
-import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { PROV_WAS_REVISION_OF, VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 
 const MEMORY_LAYER_PRED = 'http://dkg.io/ontology/memoryLayer';
 const STATE_PRED = 'http://dkg.io/ontology/state';
@@ -35,6 +35,18 @@ export interface PublishedNamedKaVmLifecycleInput {
 }
 
 import type { StoreMutation } from './store-mutation.js';
+
+/** The node that stands for an earlier published version of an asset, by its root without `0x`. */
+export const priorAssertionUri = (lifecycleUri: string, root: string) => `${lifecycleUri}#assertion-${root}`;
+
+/** That the published version of an asset follows the one with the root `prior`. */
+export function priorAssertionQuads(lifecycleUri: string, prior: string, graph: string): Quad[] {
+  const priorUri = priorAssertionUri(lifecycleUri, prior);
+  return [
+    { subject: lifecycleUri, predicate: PROV_WAS_REVISION_OF, object: priorUri, graph },
+    { subject: priorUri, predicate: VM_CURRENT_ASSERTION_PRED, object: sparqlString(prior), graph },
+  ];
+}
 
 /** One validated source of truth for query scope and observer scope; no caller-supplied hints. */
 export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecycleInput): {
@@ -97,9 +109,7 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
   if (input.priorAssertion !== undefined) {
     const prior = input.priorAssertion.toLowerCase().replace(/^0x/, '');
     if (!/^[0-9a-f]{64}$/.test(prior)) throw new Error('Invalid prior assertion for named KA VM lifecycle');
-    const priorUri = `${lifecycleUri}#assertion-${prior}`;
-    appendOnly.push(replacement(lifecycleUri, 'http://www.w3.org/ns/prov#wasRevisionOf', priorUri),
-      replacement(priorUri, VM_CURRENT_ASSERTION_PRED, sparqlString(prior)));
+    appendOnly.push(...priorAssertionQuads(lifecycleUri, prior, metaGraph));
     deletions.push({ graph: metaGraph, subject: lifecycleUri, predicate: WM_CURRENT_ASSERTION_PRED });
   }
   const renderTriple = ({ subject, predicate, object }: Quad) =>
