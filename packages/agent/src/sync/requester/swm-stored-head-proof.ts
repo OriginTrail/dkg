@@ -27,9 +27,10 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recovery.js';
+import { stripMetadataLiteral } from '../metadata-literal.js';
 import type { StoredWorkspaceHeadState } from './swm-snapshot-materializer.js';
 
-const PUBLISHED_AT = 'http://dkg.io/ontology/publishedAt';
+const DKG = 'http://dkg.io/ontology/';
 
 /**
  * True when the locally stored head version outranks the descriptor we are
@@ -63,17 +64,27 @@ export async function laterShareOfSameVersionIsHeld(
     && stored.shareOperationId !== descriptor.shareOperationId && await isNewerHeld();
 }
 
-/** A newer version, or a later share of other content under the same version. */
+/** Whether the head and the descriptor say, each of them itself, that different peers may read the asset. */
+function accessDiffers(head: KnowledgeAssetWorkspaceHead, descriptor: GraphScopedSwmRecoveryDescriptor): boolean {
+  const served = (field: string) => descriptor.metadataQuads
+    .filter(row => row.subject === descriptor.operationSubject && row.predicate === `${DKG}${field}`)
+    .map(row => stripMetadataLiteral(row.object)).sort().join();
+  return head.accessPolicyExplicit && served('accessPolicy') !== ''
+    && (served('accessPolicy') !== head.accessPolicy || served('allowedPeer') !== [...head.allowedPeers].sort().join());
+}
+
+/** A newer version, or a later share under the same version, with other content or for other peers. */
 function headIsNewer(head: KnowledgeAssetWorkspaceHead, descriptor: GraphScopedSwmRecoveryDescriptor): boolean {
   const [stored, served] = [BigInt(head.assertionVersion), BigInt(descriptor.assertionVersion)];
   if (stored !== served) return stored > served;
   // Operations of the same content, such as the copies that Cores sign, are one share.
   if (head.publicQuadsDigest.toLowerCase() === descriptor.publicQuadsDigest.toLowerCase()
-    && head.privateMerkleRoot?.toLowerCase() === descriptor.privateMerkleRoot?.toLowerCase()) return false;
+    && head.privateMerkleRoot?.toLowerCase() === descriptor.privateMerkleRoot?.toLowerCase()
+    && !accessDiffers(head, descriptor)) return false;
   // Such a copy can be signed long after the share was made, so the earliest stamp dates each side.
   const storedAt = Math.min(...head.operationAliases.map(alias => Number(alias.publishedAt ?? Number.NaN)));
   const servedAt = earliestWorkspaceOperationTimestamp(
-    descriptor.metadataQuads.filter(row => row.predicate === PUBLISHED_AT).map(row => row.object));
+    descriptor.metadataQuads.filter(row => row.predicate === `${DKG}publishedAt`).map(row => row.object));
   return servedAt !== undefined && storedAt > servedAt;
 }
 
