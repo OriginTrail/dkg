@@ -690,6 +690,26 @@ describe('share-time projection of a full author catalog', () => {
     expect(s.lines('catalog_full')).toHaveLength(2);
   });
 
+  it('names a full catalog that leaves shares waiting, and counts it until none wait', async () => {
+    const s = supervisor(node());
+    const projected = (waitingShares?: number) => ({
+      status: 'existing', appliedHead: null, successorsApplied: 0, targetAssetCount: CAP, inventoryHeadObjectDigest: 'inventory-1',
+      ...(waitingShares === undefined ? {} : { waitingShares }),
+    }) as never;
+    s.reconcile.mockResolvedValueOnce(projected(3)).mockResolvedValueOnce(projected());
+    s.shareTimeRequest();
+    await s.owner.whenIdle();
+    expect(s.owner.status()?.repairs).toEqual([expect.objectContaining({ outcome: 'reconciled', inventoryRowCount: String(CAP) })]);
+    expect(s.capacity()).toEqual({ parkedPlacements: 0, scopesAtCap: 1 });
+    expect(s.lines('catalog_full')).toEqual([expect.objectContaining({ refused: 'projection', rows: CAP + 3, rowCap: CAP })]);
+
+    s.setInventoryHead('inventory-2');
+    s.shareTimeRequest();
+    await s.owner.whenIdle();
+    expect(s.capacity()).toEqual({ parkedPlacements: 0, scopesAtCap: 0 });
+    expect(s.lines('catalog_full')).toHaveLength(1);
+  });
+
   it('writes the line for the first parked placement although the projection was named before it', async () => {
     const model = node();
     model.fill(NEW_A);

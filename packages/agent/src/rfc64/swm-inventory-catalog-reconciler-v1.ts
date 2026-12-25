@@ -82,6 +82,13 @@ export interface PrepareRfc64SwmInventoryCatalogTargetInputV1 {
    * once: a wider fan-out queues its surplus reads behind their own siblings.
    */
   readonly resolveConcurrency?: number;
+  /**
+   * The assets the author's catalog holds now, for a catalog that may leave shares waiting. An
+   * inventory with more shares than a catalog has rows is refused without it. With it the catalog
+   * keeps every asset it holds that the author still shares, whatever is shared later, and its free
+   * rows go to the shares that have waited longest.
+   */
+  readonly listedKaUals?: () => Promise<ReadonlySet<string>>;
   /** Resolve the exact durable shared projection and seal named by one signed row. */
   readonly resolveAsset: (
     row: Readonly<SwmAuthorInventoryRowV1>,
@@ -95,6 +102,8 @@ export interface PreparedRfc64SwmInventoryCatalogTargetV1 {
   readonly catalogScope: Readonly<AuthorCatalogScopeV1>;
   /** Canonical inventory order, which is also mathematical packed-KA order. */
   readonly assets: readonly Readonly<Rfc64PublicCatalogSuccessorAssetInputV1>[];
+  /** Shares the catalog has no row for yet. */
+  readonly waitingShares: number;
 }
 
 /**
@@ -105,7 +114,9 @@ export interface PreparedRfc64SwmInventoryCatalogTargetV1 {
 export async function prepareRfc64SwmInventoryCatalogTargetV1(
   input: PrepareRfc64SwmInventoryCatalogTargetInputV1,
 ): Promise<PreparedRfc64SwmInventoryCatalogTargetV1> {
-  const { rows, inventoryScope, inventoryHeadObjectDigest } = await authenticateCatalogSnapshot(input?.snapshot);
+  const { rows, inventoryScope, inventoryHeadObjectDigest } = await authenticateCatalogSnapshot(
+    input?.snapshot, input?.listedKaUals !== undefined,
+  );
   if (typeof input?.resolveAsset !== 'function') {
     fail('swm-catalog-reconcile-input', 'resolveAsset must be a function');
   }
@@ -113,8 +124,11 @@ export async function prepareRfc64SwmInventoryCatalogTargetV1(
     ...inventoryScope,
     bucketCount: '1',
   }) as AuthorCatalogScopeV1;
+  const listable = listableSwmInventoryRowsV1(rows);
+  const target = listable.length <= RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1 || input.listedKaUals === undefined
+    ? listable : fillCatalogRows(listable, await input.listedKaUals());
   const assets = await mapWithConcurrencyAbortAndDrain(
-    listableRows(rows),
+    target,
     resolveConcurrencyV1(input.resolveConcurrency),
     async (row, _index, signal): Promise<Rfc64PublicCatalogSuccessorAssetInputV1> => {
       let resolved: Rfc64PublicCatalogSuccessorAssetInputV1;
@@ -141,6 +155,7 @@ export async function prepareRfc64SwmInventoryCatalogTargetV1(
     inventoryScope,
     catalogScope,
     assets: Object.freeze(assets),
+    waitingShares: listable.length - target.length,
   });
 }
 
@@ -158,18 +173,34 @@ export function catalogSnapshotRowsV1(source: PrepareRfc64SwmInventoryCatalogTar
  * A catalog carries public content and has no form for a share without any. Such a row is left out,
  * so that the author's other shares are still listed, and it takes no row of the catalog either.
  */
-function listableRows(rows: readonly Readonly<SwmAuthorInventoryRowV1>[]): readonly Readonly<SwmAuthorInventoryRowV1>[] {
+export function listableSwmInventoryRowsV1(rows: readonly Readonly<SwmAuthorInventoryRowV1>[]): readonly Readonly<SwmAuthorInventoryRowV1>[] {
   return rows.filter((row) => row.publicTripleCount !== '0');
 }
 
-function checkCatalogCapacity(count: number): void {
-  if (count > RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1) {
-    throw new Rfc64SwmInventoryCatalogReconcilerErrorV1('swm-catalog-reconcile-capacity',
-      `bounded R1.1 catalog target exceeds ${RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1} rows`, {}, count);
-  }
+/**
+ * Members drop their copy of an asset that leaves the catalog, so the rows it holds stay first. What
+ * is free goes to the oldest of the others, in inventory order where two were shared at one time.
+ */
+function fillCatalogRows(
+  listable: readonly Readonly<SwmAuthorInventoryRowV1>[],
+  listed: ReadonlySet<string>,
+): readonly Readonly<SwmAuthorInventoryRowV1>[] {
+  const chosen = new Set(listable.filter(({ kaUal }) => listed.has(kaUal)));
+  const waiting = listable.filter((row) => !chosen.has(row)).sort((left, right) => Number(BigInt(left.sharedAt) - BigInt(right.sharedAt)));
+  for (const row of waiting.slice(0, RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1 - chosen.size)) chosen.add(row);
+  return listable.filter((row) => chosen.has(row));
 }
 
-async function authenticateCatalogSnapshot(source: PrepareRfc64SwmInventoryCatalogTargetInputV1['snapshot']) {
+export function catalogCapacityErrorV1(count: number): Rfc64SwmInventoryCatalogReconcilerErrorV1 {
+  return new Rfc64SwmInventoryCatalogReconcilerErrorV1('swm-catalog-reconcile-capacity',
+    `bounded R1.1 catalog target exceeds ${RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1} rows`, {}, count);
+}
+
+function checkCatalogCapacity(count: number): void {
+  if (count > RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1) throw catalogCapacityErrorV1(count);
+}
+
+async function authenticateCatalogSnapshot(source: PrepareRfc64SwmInventoryCatalogTargetInputV1['snapshot'], sharesMayWait: boolean) {
   if (source && typeof source === 'object' && 'pages' in source) {
     const head = parsePagedInventoryHead(source.head);
     const { pages } = source;
@@ -182,7 +213,7 @@ async function authenticateCatalogSnapshot(source: PrepareRfc64SwmInventoryCatal
     };
   }
   const { head, rows } = snapshotInventory(source);
-  checkCatalogCapacity(listableRows(rows).length);
+  if (!sharesMayWait) checkCatalogCapacity(listableSwmInventoryRowsV1(rows).length);
   try {
     await verifyControlEnvelopeIssuerSignatureV1(head);
   } catch (cause) {

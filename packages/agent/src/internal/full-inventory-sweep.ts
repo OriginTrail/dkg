@@ -11,6 +11,8 @@
  */
 import type { SwmAuthorInventoryRowV1 } from '@origintrail-official/dkg-core';
 
+import type { FinalizedRowRemovalOutcomeV1 } from './finalized-row-heal.js';
+
 type Row = Readonly<SwmAuthorInventoryRowV1>;
 
 export const FULL_INVENTORY_SWEEP_INTERVAL_MS_V1 = 60 * 60_000;
@@ -30,6 +32,16 @@ export function inventoryRowIdentityV1(
   { kaUal, assertionVersion, sealDigest, shareOperationId }: Row,
 ): Pick<SwmAuthorInventoryRowV1, 'kaUal' | 'assertionVersion' | 'sealDigest' | 'shareOperationId'> {
   return { kaUal, assertionVersion, sealDigest, shareOperationId };
+}
+
+/** What an exact removal of one row came to, in the terms of the sweep. */
+export function inventoryRowRemovalOutcomeV1({ status }: Readonly<{ status: string }>): FinalizedRowRemovalOutcomeV1 {
+  switch (status) {
+    case 'applied': return 'removed';
+    case 'absent': return 'missing';
+    case 'failed': return 'failed';
+    default: throw new Error(`Unexpected inventory removal status: ${status}`);
+  }
 }
 
 /** Whether a sweep of this scope has stopped after a part. */

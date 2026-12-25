@@ -137,6 +137,8 @@ export class FullCatalogParkingV1 {
   readonly #parked = new Map<string, string>();
   /** When each graph and author was last named in the log, for each of the two refused paths. */
   readonly #namedAtMs = new Map<string, number>();
+  /** The graphs and authors whose last projection left shares waiting for a free row. */
+  readonly #waiting = new Set<string>();
   /** The applied head of each full scope as the current pass read it: one read a scope a pass. */
   readonly #passHeads = new Map<string, AppliedHeadV1 | null | undefined>();
   /**
@@ -280,9 +282,23 @@ export class FullCatalogParkingV1 {
     return true;
   }
 
+  /** A share-time projection went through; `waitingShares` had no row, and the log names them as a refusal's. */
+  projectionDone(
+    repair: Readonly<{ contextGraphId: string; authorAddress: string }>,
+    listedShares: number,
+    waitingShares: number,
+  ): void {
+    if (waitingShares === 0) {
+      this.#waiting.delete(namedScopeV1(repair));
+      return;
+    }
+    this.#waiting.add(namedScopeV1(repair));
+    this.#name(repair, 'projection', listedShares + waitingShares, 0);
+  }
+
   /** Supervisor status: two counts. `repairs` are the supervisor's share-time projection repairs. */
   status(repairs: readonly ProjectionRepairV1[]): Readonly<AuthorCatalogCapacityStatusV1> {
-    const named = new Set<string>();
+    const named = new Set<string>(this.#waiting);
     const full = new Set<string>();
     for (const [scopeKey, scope] of this.#scopes) {
       // A scope whose applied head shows a free row is no longer at its cap; the next pass

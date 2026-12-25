@@ -13,6 +13,7 @@ import {
   captured,
   connectBothWays,
   expireShares,
+  finalizationRetiresTwin,
   healCounts,
   inventoryRows,
   memberCatalog,
@@ -22,6 +23,7 @@ import {
   startAgent,
   stopAgentsAfterEach,
   whenDelivered,
+  writeCuratorPublication,
   type SharedAssetV1,
 } from './support/rfc64-member-share-fixture.js';
 import type { DKGAgent } from '../src/index.js';
@@ -62,6 +64,46 @@ describe('an author with more shares than the list has room for', () => {
     expect(projectionRepair(author)).toMatchObject({ outcome: 'reconciled' });
     expect(memberCatalog(receiver)).toMatchObject({ inventoryRowCount: '1' });
     expect(await sharedCopy(receiver, later!)).toBe(true);
+  }, 120_000);
+
+  it('keeps what a full list holds, still updates it, and gives a free row to the share that waited longest', async () => {
+    const receiver = await startAgent('full-list-turns-receiver');
+    const author = await startAgent('full-list-turns-author', [receiver.peerId]);
+    const capacity = () => author.readRfc64SwmCatalogProjectionSupervisorStatusV1()?.authorCatalogCapacity;
+    const published = async (asset: SharedAssetV1) => {
+      await writeCuratorPublication(author, asset);
+      await finalizationRetiresTwin(author, asset);
+      await author.awaitInFlightRfc64SwmInventoryObserversV1();
+      await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+      await whenDelivered(author, receiver);
+    };
+    const held = (shares: readonly SharedAssetV1[]) => Promise.all(shares.map((asset) => sharedCopy(receiver, asset)));
+    await connectBothWays(author, receiver);
+    const listed = await shareMany(author, 11, 14);
+    // One of the later shares has the lowest number, which comes first in the list, and the earliest date.
+    const [last] = await shareMany(author, 16, 16);
+    const [middle] = await shareMany(author, 15, 15);
+    const [first] = await shareMany(author, 1, 1);
+    await whenDelivered(author, receiver);
+    expect(memberCatalog(receiver)).toMatchObject({ inventoryRowCount: '4', catalogVersion: '4' });
+    expect(await held([...listed, first!, middle!, last!])).toEqual([true, true, true, true, false, false, false]);
+    expect(projectionRepair(author)).toMatchObject({ outcome: 'reconciled' });
+    expect(projectionRepair(author)).not.toHaveProperty('waitingShares');
+    expect(capacity()).toEqual({ parkedPlacements: 0, scopesAtCap: 1 });
+
+    // A newer version of a listed share takes its row.
+    const updated = await share(author, 13n, 'asset-13', '2');
+    await whenDelivered(author, receiver);
+    expect(await held([updated, first!])).toEqual([true, false]);
+
+    await published(listed[1]!);
+    expect(memberCatalog(receiver)).toMatchObject({ inventoryRowCount: '4' });
+    expect(await held([listed[0]!, updated, listed[3]!, first!, middle!, last!])).toEqual([true, true, true, true, false, false]);
+    await published(listed[0]!);
+    expect(await held([updated, listed[3]!, first!, middle!, last!])).toEqual([true, true, true, true, false]);
+    await published(listed[3]!);
+    expect(await held([updated, first!, middle!, last!])).toEqual([true, true, true, true]);
+    expect(capacity()).toEqual({ parkedPlacements: 0, scopesAtCap: 0 });
   }, 120_000);
 
   it('lists the other shares when only those with private content alone take the author past the limit', async () => {

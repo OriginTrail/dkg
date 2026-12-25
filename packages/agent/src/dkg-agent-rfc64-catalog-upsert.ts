@@ -447,6 +447,14 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
     return authority;
   }
 
+  /** The assets an author's catalog holds now. */
+  async readRfc64ListedKaUalsV1(this: DKGAgent, scope: AuthorCatalogScopeV1): Promise<ReadonlySet<string>> {
+    const persistence = this.rfc64PersistenceV1;
+    if (persistence === undefined) throw new Error('RFC-64 persistence is unavailable');
+    const state = await this.readRfc64CatalogMutationStateV1(persistence, scope);
+    return new Set((state?.assets ?? []).map(({ seal }) => seal.kaUal));
+  }
+
   /**
    * The verified state of the scope's applied head: from memory while the durable applied head
    * and the scope's accepted policy are the ones it was read under, else from the durable store.

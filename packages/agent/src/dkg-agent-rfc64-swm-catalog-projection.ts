@@ -13,6 +13,7 @@ import {
   assertContextGraphIdV1,
   computeSwmAuthorInventoryScopeDigestV1,
   createOperationContext,
+  type AuthorCatalogScopeV1,
   type AuthorLaneScopeV1,
   type CatalogSealDeploymentProfileV1,
   type CanonicalDeterministicUalV1,
@@ -65,7 +66,7 @@ import {
 } from './rfc64/public-catalog-head-delivery-v1.js';
 import type { Rfc64PublicCatalogHeadAnnouncementV1 } from
   './rfc64/public-catalog-transport-v1.js';
-import { catalogSnapshotRowsV1, prepareRfc64SwmInventoryCatalogTargetV1, type PrepareRfc64SwmInventoryCatalogTargetInputV1 } from
+import { catalogCapacityErrorV1, catalogSnapshotRowsV1, listableSwmInventoryRowsV1, prepareRfc64SwmInventoryCatalogTargetV1, type PrepareRfc64SwmInventoryCatalogTargetInputV1 } from
   './rfc64/swm-inventory-catalog-reconciler-v1.js';
 import {
   resolveRfc64ConfirmedVmRepairCatalogAssetV1,
@@ -85,7 +86,7 @@ import {
 import { readOwedPlacementSealV1 } from './internal/owed-placement-seals.js';
 import { expiredInventoryRowsV1 } from './internal/expired-inventory-row.js';
 import { healFinalizedSwmInventoryRowsV1 } from './internal/finalized-row-heal.js';
-import { fullInventorySweepIsUnderWayV1, inventoryRowIdentityV1, sweepFullInventoryV1 } from './internal/full-inventory-sweep.js';
+import { fullInventorySweepIsUnderWayV1, inventoryRowIdentityV1, inventoryRowRemovalOutcomeV1, sweepFullInventoryV1 } from './internal/full-inventory-sweep.js';
 import { catalogRepairDiagnosticV1 } from './rfc64/catalog-repair-diagnostics-v1.js';
 import type { Rfc64FinalizedPrivatePlacementRepairV1 } from
   './rfc64/finalized-private-placement-repair-store-v1.js';
@@ -109,6 +110,8 @@ export interface ReconcileRfc64PublicCatalogFromSwmInventoryParamsV1 {
 export interface ReconcileRfc64PublicCatalogFromSwmInventoryResultV1
   extends ReconcileRfc64PublicRootCatalogExactSetResultV1 {
   readonly inventoryHeadObjectDigest: Digest32V1;
+  /** Shares a full catalog has no row for yet; absent when there are none. */
+  readonly waitingShares?: number;
 }
 
 interface ResolvedRfc64CatalogAuthoringLaneBaseV1 {
@@ -458,6 +461,10 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
       const prepared = await prepareRfc64SwmInventoryCatalogTargetV1({
         snapshot,
         signal: params.signal,
+        // The list of a private graph registered on chain never drops a row, so its shares cannot take turns.
+        ...(lane.projectionTargetPolicy === 'exact-replacement' && {
+          listedKaUals: () => this.readRfc64ListedKaUalsV1({ ...inventoryScope, bucketCount: '1' } as AuthorCatalogScopeV1),
+        }),
         // As wide as the store lane these reads run in, and no wider.
         resolveConcurrency: storeLaneInflightLimit(this.store),
         resolveAsset: (row, signal) => resolveRfc64InventoryWorkspaceCatalogAssetV1({
@@ -531,6 +538,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
       return Object.freeze({
         ...result,
         inventoryHeadObjectDigest: prepared.inventoryHeadObjectDigest as Digest32V1,
+        ...(prepared.waitingShares > 0 && { waitingShares: prepared.waitingShares }),
       });
     }
   }
@@ -540,8 +548,8 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
    * shared-memory copy out of the author's inventory, once per inventory head: those of finalized
    * assets, which a finalized private lane keeps, and those of expired shares
    * (`healFinalizedSwmInventoryRowsV1`). True when rows went and the projection runs again.
-   * One refused because the list is full sweeps expired shares alone, at most once an hour
-   * (`sweepFullInventoryV1`), and runs again at once when the others fit.
+   * With more shares than the list has rows, expired ones go in parts, at most once an hour
+   * (`sweepFullInventoryV1`). A part that leaves too many ends the attempt as a full list does.
    */
   private async healRfc64SwmInventoryAfterProjectionFailureV1(
     this: DKGAgent,
@@ -558,41 +566,34 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
     const scope = Object.freeze({ ...lane.scopeBase, authorAddress: params.authorAddress }) as SwmAuthorInventoryScopeV1;
     const scopeDigest = computeSwmAuthorInventoryScopeDigestV1(scope);
     const sweepScope = `${scopeDigest}\n${params.authorAddress}`;
+    let left = 0;
     try {
       const inventory = catalogSnapshotRowsV1(snapshot);
+      const rows = listableSwmInventoryRowsV1(inventory.rows).length;
       const expired = expiredInventoryRowsV1(
         { store: this.store, publisher: this.publisher, writeLocks: this.writeLocks, sharedMemoryTtlMs: this.config.sharedMemoryTtlMs },
         params.contextGraphId, params.authorAddress,
       );
-      const sweep = (rows: typeof inventory.rows, removePart?: (part: typeof inventory.rows) => Promise<number>) => healFinalizedSwmInventoryRowsV1(this, {
+      const sweep = (swept: typeof inventory.rows, removePart?: (part: typeof inventory.rows) => Promise<number>) => healFinalizedSwmInventoryRowsV1(this, {
         store: this.store,
         contextGraphId: params.contextGraphId,
         authorAddress: params.authorAddress,
-        snapshot: { head: inventory.head, rows },
+        snapshot: { head: inventory.head, rows: swept },
         keepsFinalizedRows: lane.acceptsFinalizedVmRepair,
         expired,
         removePart,
         ...(params.signal === undefined ? {} : { signal: params.signal }),
-        removeRow: async (row) => {
-          const result = await this.removeRfc64SwmAuthorInventoryRowV1({
-            contextGraphId: params.contextGraphId,
-            scope,
-            // With its operation: the same content shared again has the same version and seal.
-            expectedRow: inventoryRowIdentityV1(row),
-            ...(params.signal === undefined ? {} : { signal: params.signal }),
-          });
-          switch (result.status) {
-            case 'applied': return 'removed';
-            case 'absent': return 'missing';
-            case 'failed': return 'failed';
-            default: throw new Error(`Unexpected inventory removal status: ${result.status}`);
-          }
-        },
+        removeRow: async (row) => inventoryRowRemovalOutcomeV1(await this.removeRfc64SwmAuthorInventoryRowV1({
+          contextGraphId: params.contextGraphId,
+          scope,
+          expectedRow: inventoryRowIdentityV1(row),
+          ...(params.signal === undefined ? {} : { signal: params.signal }),
+        })),
       });
-      const inParts = full || (fullInventorySweepIsUnderWayV1(this, sweepScope) && !('pages' in snapshot));
+      const inParts = full || (rows > MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1) || (fullInventorySweepIsUnderWayV1(this, sweepScope) && !('pages' in snapshot));
       let healed = !inParts ? 0 : await sweepFullInventoryV1(this, sweepScope, inventory.rows.filter((row) => expired?.isDue(row) === true),
-        (part) => sweep(part, async (rows) => (await this.removeRfc64SwmAuthorInventoryConfirmedRowV1({
-          scope, expectedRow: inventoryRowIdentityV1(rows[0]!), moreRows: rows.slice(1).map(inventoryRowIdentityV1), signal: params.signal,
+        (part) => sweep(part, async ([first, ...more]) => (await this.removeRfc64SwmAuthorInventoryConfirmedRowV1({
+          scope, expectedRow: inventoryRowIdentityV1(first!), moreRows: more.map(inventoryRowIdentityV1), signal: params.signal,
         })).removedRows ?? 0),
       );
       if (healed === 0 && !full) healed = await sweep(inventory.rows);
@@ -600,10 +601,10 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
         this.log.info(ctx, `RFC-64 SWM inventory of ${params.authorAddress} in ${params.contextGraphId}: `
           + `removed ${healed} row(s) of finalized assets or expired shares whose shared-memory copy is gone`);
       }
-      // Still too many: the supervisor comes back at once, as the inventory changed, after the other lists.
-      if (full) return healed > 0 && inventory.rows.length - healed <= MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1;
+      if (full && healed === 0) return false;
+      left = healed === 0 ? 0 : rows - healed;
       // A row that other work removed or replaced since the failed read may have been its cause.
-      return healed > 0 || this.rfc64PersistenceV1?.swmAuthorInventory
+      if (left <= MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1) return healed > 0 || this.rfc64PersistenceV1?.swmAuthorInventory
         .readSwmAuthorInventoryHeadDigestV1(scopeDigest, params.authorAddress) !== inventory.head.objectDigest;
     } catch (cause) {
       // A cancelled sweep ends the projection attempt with its cancellation.
@@ -612,6 +613,8 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
         + (cause instanceof Error ? cause.message : String(cause)));
       return false;
     }
+    // The supervisor comes back at once, as the inventory changed, after the lists of other graphs.
+    throw catalogCapacityErrorV1(left);
   }
 
   private resolveRfc64CatalogAuthoringLaneDecisionV1(
