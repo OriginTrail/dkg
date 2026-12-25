@@ -24,6 +24,8 @@ vi.mock('../src/ui/api.js', async (orig) => ({
 vi.mock('../src/ui/assertions-page.js', () => pageMocks);
 vi.mock('../src/ui/hooks/useNodeEvents.js', () => ({ useMemoryGraphEvents: () => undefined }));
 
+const { HttpError } = await import('../src/ui/http.js');
+const stillRunning = () => new HttpError(503, 'store is busy', { recoveryState: 'pending' });
 const { AssertionsList } = await import('../src/ui/views/project/components/assertions.js');
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -104,5 +106,34 @@ describe('AssertionsList outcome tone', () => {
     await clickText(c, 'Share all complete Knowledge Assets');
     expect(outcome(c, 'assertion-promote-result')?.textContent).toContain('Shared 2 complete Knowledge Assets');
     expect(outcome(c, 'assertion-promote-result')?.getAttribute('data-tone')).toBe('success');
+  });
+
+  it('a share that the node is still completing is a note, for one row and for all', async () => {
+    apiMocks.promoteAssertion.mockRejectedValue(stillRunning());
+    const c = await renderList('wm');
+    for (const button of ['Share complete Knowledge Asset', 'Share all complete Knowledge Assets']) {
+      await clickText(c, button);
+      expect(outcome(c, 'assertion-promote-result')?.textContent, button).toContain('ill being shared');
+      expect(outcome(c, 'assertion-promote-result')?.getAttribute('data-tone'), button).toBe('pending');
+    }
+  });
+
+  it('sharing all goes on after a refused one, says what came of each, and refreshes the list', async () => {
+    apiMocks.listAssertions.mockResolvedValue([A, B, { name: 'gamma', graphUri: 'g-gamma', subGraph: 'drafts' }]);
+    apiMocks.promoteAssertion
+      .mockRejectedValueOnce(stillRunning())
+      .mockRejectedValueOnce(new HttpError(500, 'disk full'))
+      .mockResolvedValue({ promotedCount: 3 });
+    const c = await renderList('wm');
+    pageMocks.listAssertionsPage.mockClear();
+    await clickText(c, 'Share all complete Knowledge Assets');
+    expect(apiMocks.promoteAssertion.mock.calls.map((call) => call[1])).toEqual(['alpha', 'beta', 'gamma']);
+    expect(apiMocks.promoteAssertion).toHaveBeenLastCalledWith('cg', 'gamma', { subGraphName: 'drafts' });
+    const shown = outcome(c, 'assertion-promote-result');
+    expect(shown?.textContent?.trim()).toBe('Shared 1 complete Knowledge Asset to Shared Memory. '
+      + 'Still being shared: alpha. The node completes this by itself: refresh in a minute, and don’t publish before it is in Shared Memory. '
+      + 'Could not be shared: beta. disk full');
+    expect(shown?.getAttribute('data-tone')).toBe('warning');
+    expect(pageMocks.listAssertionsPage).toHaveBeenCalled();
   });
 });
