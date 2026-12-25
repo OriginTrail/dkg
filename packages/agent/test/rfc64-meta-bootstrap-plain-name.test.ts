@@ -316,9 +316,6 @@ describe('RFC-64 metadata bootstrap of a plain-named graph this node asked to jo
     ['a request sent to the curator', requestSent],
     ['an approval', approved],
     ['a request still open after a restart', async (node: Node) => { await requestSent(node); restarted(node); }],
-    ['a join state that cannot be read', (node: Node) => {
-      vi.spyOn(node, 'readRequesterJoinRequestState').mockRejectedValue(new Error('store closed'));
-    }],
   ])('leaves the definition to the curator after %s', async (_label, before) => {
     const subject = await subscriber({ before, accepted: FINALIZED_PUBLIC_POLICY });
 
@@ -350,6 +347,33 @@ describe('RFC-64 metadata bootstrap of a plain-named graph this node asked to jo
     expect(isPublicMetaDurabilityPending(subject.node.store, NAME)).toBe(false);
     // The catch-up job's second attempt leaves it to the curator as well.
     await expect(subject.subscribeProved()).resolves.toBe('no-accepted-public-policy');
+    expect(await subject.rows()).toEqual([]);
+  });
+
+  it('tries again later when its join state cannot be read', async () => {
+    const subject = await subscriber();
+    const joinState = vi.spyOn(subject.node, 'readRequesterJoinRequestState')
+      .mockRejectedValue(new Error('store closed'));
+
+    // A miss: the catch-up job repeats it, and nothing is written until the state is known.
+    await expect(subject.subscribeProved()).resolves.toBe('not-found');
+    expect(subject.chainInstall).not.toHaveBeenCalled();
+    expect(await subject.rows()).toEqual([]);
+
+    joinState.mockRestore();
+    await expect(subject.subscribeProved()).resolves.toBe('chain-attested');
+  });
+
+  it('writes nothing when its join state can no longer be read after the chain has answered', async () => {
+    const subject = await subscriber();
+    const readChain = subject.node.resolveFinalizedOnChainAccessPolicyState.bind(subject.node);
+    vi.spyOn(subject.node, 'resolveActivePublicContextGraphChainProof').mockImplementation(async (id) => {
+      expect(await readChain(id)).toBe(0);
+      vi.spyOn(subject.node, 'readRequesterJoinRequestState').mockRejectedValue(new Error('store closed'));
+      return { state: 'public' };
+    });
+
+    await expect(subject.subscribeProved()).resolves.toBe('not-found');
     expect(await subject.rows()).toEqual([]);
   });
 

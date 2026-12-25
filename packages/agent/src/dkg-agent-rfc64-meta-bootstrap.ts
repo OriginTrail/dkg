@@ -198,9 +198,10 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     signal?.throwIfAborted();
     // A node that asked to join a graph gets its definition from the curator.
     const namesNoOwner = expectedCuratorAddress === undefined;
-    if (namesNoOwner && await this.awaitsCuratorDefinitionV1(contextGraphId)) {
-      return 'no-accepted-public-policy';
-    }
+    const awaitsCurator = namesNoOwner && await this.awaitsCuratorDefinitionV1(contextGraphId);
+    // A join state that could not be read is a miss: the caller may try again.
+    if (awaitsCurator === 'unknown') return 'not-found';
+    if (awaitsCurator) return 'no-accepted-public-policy';
     signal?.throwIfAborted();
     const ctx = createOperationContext('sync');
     // Without an owner no peer is asked: nothing could check its declaration.
@@ -219,18 +220,25 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
    * Has a local agent asked to join this graph, or been approved, without a
    * rejection since? The agent map knows it from the signed request on and,
    * after a restart, from the approval; a request still open across a restart
-   * is held only in the requester's join state. A state that cannot be read
-   * counts as open. The subscription's `pendingMeta` says nothing here: rows
+   * is held only in the requester's join state. `unknown` when that state
+   * could not be read. The subscription's `pendingMeta` says nothing here: rows
    * known from the chain and graphs without metadata carry it too.
    */
-  private async awaitsCuratorDefinitionV1(this: DKGAgent, contextGraphId: string): Promise<boolean> {
+  private async awaitsCuratorDefinitionV1(
+    this: DKGAgent,
+    contextGraphId: string,
+  ): Promise<boolean | 'unknown'> {
+    let unread = false;
     for (const agentAddress of this.localAgents.keys()) {
       if (this.localApprovedAgentByCG.has(contextGraphId)) return true;
-      const status = await this.readRequesterJoinRequestState(contextGraphId, agentAddress)
-        .then((request) => request?.status, () => 'pending' as const);
-      if (status !== undefined && status !== 'rejected') return true;
+      try {
+        const request = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
+        if (request !== null && request.status !== 'rejected') return true;
+      } catch {
+        unread = true;
+      }
     }
-    return this.localApprovedAgentByCG.has(contextGraphId);
+    return this.localApprovedAgentByCG.has(contextGraphId) || (unread && 'unknown');
   }
 
   /** First verified public declaration served by a connected peer, installed. */
@@ -307,7 +315,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
       async () => {
         const proof = await this.resolveActivePublicContextGraphChainProof(contextGraphId, ctx, signal);
         if (proof.state !== 'public' || !unlessCuratorAwaited) return proof;
-        curatorAwaited = await this.awaitsCuratorDefinitionV1(contextGraphId);
+        curatorAwaited = await this.awaitsCuratorDefinitionV1(contextGraphId) !== false;
         return curatorAwaited ? { state: 'unknown', reason: 'unprovable' } : proof;
       },
     );
