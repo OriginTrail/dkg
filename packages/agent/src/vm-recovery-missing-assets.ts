@@ -16,6 +16,8 @@ const MAX_SAVED_TURNS = 20;
 const MAX_TURNS_PER_PASS = 4;
 /** Questions that one asset found at a peer adds for it. */
 export const VM_MISSING_ASSET_FOUND_QUESTIONS = 20;
+/** Such questions that one pass asks, of all peers: fewer than it has room for, so that a fresh asset doesn't wait for them. */
+export const VM_MISSING_ASSET_FOUND_QUESTIONS_PER_PASS = 8;
 /** How long a peer that gave no answer is left alone, for all older missing assets of a graph. */
 export const VM_MISSING_ASSET_UNDECIDED_PAUSE_MS = 15 * 60_000;
 /** A store write leads to a look at one resting asset at most this often: sync writes the rows of a share that is already here again. */
@@ -85,7 +87,9 @@ interface MissingAssetGraph {
  * was missing then, up to six hours.
  *
  * A peer that has one of these assets may have more: twenty questions to it are due
- * at once, for assets that it was last asked for before that. They use no turns.
+ * at once, for assets that it was last asked for before that. They use no turns. A
+ * pass asks eight of them at most, so a fresh asset has its place in it, and the
+ * next pass follows at once. They wait while the peer gives no answer.
  *
  * A peer that was busy, could not be reached or broke off is asked again every
  * quarter of an hour, and when a pass sees it connected again. While it gives no
@@ -169,11 +173,14 @@ export class VmRecoveryMissingAssets {
     const due = (peerId: string, isDue: (asset: MissingAsset) => boolean) => older.filter(([, asset]) => isDue(asset))
       .sort(([, left], [, right]) => Math.max(askedAt(left, peerId), 0) - Math.max(askedAt(right, peerId), 0) || left.ordinal - right.ordinal);
 
-    for (const { peerId, foundAt, questions } of peers) {
-      if (questions === 0) continue;
-      const next = due(peerId, (asset) => askedAt(asset, peerId) < foundAt).slice(0, Math.min(questions, VM_MISSING_ASSET_FOUND_QUESTIONS));
+    let room = VM_MISSING_ASSET_FOUND_QUESTIONS_PER_PASS;
+    for (const { peerId, askAgainAt, foundAt, questions } of peers) {
+      // While it gives no answer, the turns go on for it and for the others.
+      if (room === 0 || questions === 0 || askAgainAt > 0) continue;
+      const next = due(peerId, (asset) => askedAt(asset, peerId) < foundAt).slice(0, Math.min(questions, room));
       if (next.length === 0) peerOf(graph, peerId).questions = 0;
       for (const [key] of next) add(key, peerId);
+      room -= next.length;
     }
     if (graph.plan.size > 0) return;
 

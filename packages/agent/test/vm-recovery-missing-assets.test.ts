@@ -13,7 +13,7 @@ import { VmRecoveryRotationPolicy } from '../src/vm-recovery-rotation-policy.js'
 import { buildReconciledKnowledgeAssetUal } from '../src/ka-identity.js';
 import {
   VM_MISSING_ASSET_FRESH_MS as HOUR, VM_MISSING_ASSET_MAX_PAUSE_MS as MAX_PAUSE, VM_MISSING_ASSET_UNDECIDED_PAUSE_MS as UNDECIDED_PAUSE,
-  VM_MISSING_ASSET_FOUND_QUESTIONS as FOUND_QUESTIONS, VM_MISSING_ASSET_TURN_MS as TURN,
+  VM_MISSING_ASSET_FOUND_QUESTIONS as FOUND_QUESTIONS, VM_MISSING_ASSET_FOUND_QUESTIONS_PER_PASS as IN_ONE_PASS, VM_MISSING_ASSET_TURN_MS as TURN,
   VmRecoveryMissingAssets, connectedPeerIds, withStoredAssets,
 } from '../src/vm-recovery-missing-assets.js';
 import { EXACT_BATCH_STREAM_PROTOCOL } from '../src/sync/exact-batch-stream-contract.js';
@@ -235,6 +235,20 @@ describe('an asset that no peer has', () => {
     expect([...net.recovered]).toEqual([assets, assets + 1]);
     await net.runUntil(late + 45 * MINUTE);
     expect(net.recovered.size).toBe(assets + 2);
+  }, 60_000);
+
+  it('is asked for at once when it is fresh, also while a peer delivers many older ones', async () => {
+    const assets = 100, [other, holder] = [PEERS[3]!, PEERS[7]!];
+    const net = await network((peerId, elapsed, ordinal) => peerId === (ordinal === assets ? other : holder) && elapsed > 5 * HOUR ? 'found' : 'clean-absent',
+      { assets: assets + 1, answerMs: () => 2_000 });
+    net.setCount(assets);
+    await net.runUntil(5 * HOUR);
+    while (net.recovered.size < 20) if (!(await net.pass()).shouldContinueImmediately) vi.setSystemTime(Date.now() + MINUTE);
+    net.setCount(assets + 1);
+    const asked = net.asked.length;
+    await net.pass();
+    expect(net.asked.slice(asked).some(({ ordinal }) => ordinal === assets)).toBe(true);
+    expect(net.recovered.size).toBeLessThan(assets / 2);
   }, 60_000);
 
   it.each([[0, 1], [1, 0]])('is fetched when the holder breaks off for another asset each time (asset %i)', async (broken, wanted) => {
@@ -503,24 +517,53 @@ describe('the memory of missing assets', () => {
     run(6, 1).forEach((count, graph) => expect(Math.abs(count - share(1)[graph]!)).toBeLessThan(0.5));
   });
 
-  it('asks a peer that had an asset for twenty others at once, and for twenty more with each further one', () => {
+  it('asks a peer that had an asset for twenty others, and for twenty more with each further one, eight in a pass', () => {
     const assets = memory(), all = Array.from({ length: 60 }, (_, ordinal) => target(ordinal));
-    for (const asset of all) missing(assets, 4 * HOUR, asset, ['a', 'b']);
-    clock.now += MINUTE; expect(planned(assets, ['a', 'b'], all)).toEqual([]);
+    for (const asset of all) missing(assets, 4 * HOUR, asset, ['a', 'b', 'c']);
+    const peers = ['a', 'b', 'c'], others = all.slice(1);
+    clock.now += MINUTE; expect(planned(assets, peers, all)).toEqual([]);
     // One at the ordinary pace says nothing about these.
-    assets.noteFound(target(99), 'b', false); expect(planned(assets, ['a', 'b'], all)).toEqual([]);
+    assets.noteFound(target(99), 'b', false); expect(planned(assets, peers, all)).toEqual([]);
     assets.noteFound(target(0), 'b', true); clock.now += 1;
-    const others = all.slice(1);
-    const next = planned(assets, ['a', 'b'], others);
-    expect(next).toEqual(others.slice(0, FOUND_QUESTIONS).map(({ ordinal }) => `${ordinal} b`));
-    for (const asset of others.slice(0, 19)) ask(assets, asset, 'b');
-    expect(planned(assets, ['a', 'b'], others)).toEqual(['20 b']);
-    assets.noteAsked(target(20), 'b'); assets.noteFound(target(20), 'b', true); clock.now += 1;
-    expect(planned(assets, ['a', 'b'], others.slice(20))).toHaveLength(FOUND_QUESTIONS);
+    /** Passes that follow each other until nothing is due. */
+    const passes = () => {
+      const asked: string[][] = [];
+      for (let next = planned(assets, peers, others); next.length > 0; next = planned(assets, peers, others)) {
+        asked.push(next);
+        for (const question of next) ask(assets, target(Number(question.split(' ')[0])), question.split(' ')[1]);
+      }
+      return asked;
+    };
+    const first = passes();
+    expect(first.map((pass) => pass.length)).toEqual([IN_ONE_PASS, IN_ONE_PASS, FOUND_QUESTIONS - 2 * IN_ONE_PASS]);
+    expect(first.flat()).toEqual(others.slice(0, FOUND_QUESTIONS).map(({ ordinal }) => `${ordinal} b`));
+    // Two such peers share the eight.
+    for (const peerId of ['b', 'c']) { assets.noteAsked(target(0), peerId); assets.noteFound(target(0), peerId, true); }
+    clock.now += 1;
+    const second = passes();
+    expect(second.every((pass) => pass.length <= IN_ONE_PASS)).toBe(true);
+    expect(second.flat().filter((question) => question.endsWith('b'))).toHaveLength(FOUND_QUESTIONS);
+    expect(second.flat().filter((question) => question.endsWith('c'))).toHaveLength(FOUND_QUESTIONS);
     // Nothing is left that it was not asked for since then.
-    const rest = others.filter(({ ordinal }) => ordinal !== 20);
-    for (const asset of rest) ask(assets, asset, 'b');
-    expect(planned(assets, ['a', 'b'], rest)).toEqual([]);
+    clock.now += 1;
+    for (let more = 0; more < 3; more += 1) assets.noteFound(target(0), 'b', true);
+    clock.now += 1;
+    expect(passes().flat()).toHaveLength(others.length);
+    expect(planned(assets, peers, others)).toEqual([]);
+  });
+
+  it('goes on with the turns while a peer that had an asset gives no answer, and with its questions when it answers again', () => {
+    const assets = memory(), all = Array.from({ length: 30 }, (_, ordinal) => target(ordinal)), others = all.slice(1);
+    for (const asset of all) missing(assets, 4 * HOUR, asset, ['holder', 'other']);
+    clock.now = 6 * HOUR; assets.noteFound(target(0), 'holder', true); clock.now += 1;
+    const next = () => planned(assets, ['holder', 'other'], others);
+    expect(next()).toEqual(others.slice(0, IN_ONE_PASS).map(({ ordinal }) => `${ordinal} holder`));
+    assets.noteAsked(target(1), 'holder');
+    expect(next()).toEqual(['1 other', '2 other', '3 other', '4 other']);
+    // After its pause it has one question among them, and with an answer all of them.
+    clock.now += UNDECIDED_PAUSE; expect(next().filter((question) => question.endsWith('holder'))).toHaveLength(1);
+    ask(assets, target(2), 'holder');
+    expect(next()).toHaveLength(IN_ONE_PASS);
   });
 
   it('asks a peer without an answer again after a quarter of an hour, for one asset after the other', () => {
