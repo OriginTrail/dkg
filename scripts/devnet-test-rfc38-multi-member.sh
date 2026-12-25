@@ -20,14 +20,13 @@
 #      the allowlist. All three pre-create the CG locally so the
 #      sender-key handshake can complete.
 #   2. Curator writes 6 triples to SWM.
-#   3. Curator publishes to VM; record kaId + on-chain merkleRoot.
-#   4. Each non-curator member calls /api/shared-memory/catchup
-#      against the curator. Both should succeed (auth allowed=true)
-#      and either inline-gossip OR explicit catchup should land
-#      decrypted plaintext.
+#   3. All three members read the 6 triples in their own shared
+#      memory. The outsider (N1, a core) has none of it in its store;
+#      the same query finds it in a member's store.
+#   4. Curator publishes to VM; record kaId + on-chain merkleRoot.
 #   5. Each member independently calls /api/shared-memory/verify-batch
-#      with explicit decrypted quads → all must return ok=true with
-#      the same actualRoot.
+#      with the quads step 3 found in its own copy → all must return
+#      ok=true with the same actualRoot.
 #   6. Each member mints an attestation for the same leaf. All
 #      three attestations must have different signers but identical
 #      payload contents (chainId, kavAddress, contextGraphId,
@@ -35,7 +34,8 @@
 #   7. An outsider verifies all three attestations. All three must
 #      pass with leafCheck=match — proving the attestation envelope
 #      is portable across the verifier surface regardless of
-#      which member minted it.
+#      which member minted it. Its store still has none of the
+#      content after that.
 #
 # Re-runnable: timestamp-suffixed CG id.
 #
@@ -52,6 +52,10 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=devnet-publish-helpers.sh
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
+# shellcheck source=devnet-privacy-helpers.sh
+source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
+# shellcheck source=devnet-curated-join-helpers.sh
+source "$SCRIPT_DIR/devnet-curated-join-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 HARDHAT_PORT="${HARDHAT_PORT:-8545}"
 API_PORT_BASE=9201
@@ -106,6 +110,8 @@ log "Edge member:  $EDGE_MEMBER_AGENT   (node $EDGE_MEMBER_NODE)"
 log "Bridge core:  $BRIDGE_CORE_AGENT   (node $BRIDGE_CORE_NODE)"
 log "CG:           $CG_ID"
 
+rfc38_connect_member "$EDGE_MEMBER_NODE" "$CURATOR_NODE"
+
 # ===========================================================================
 act "1. All three parties pre-create CG locally with the same allowlist"
 # ===========================================================================
@@ -138,12 +144,12 @@ EOF
 sleep 3
 
 # ===========================================================================
-act "2. Curator writes 6 triples + publishes"
+act "2. Curator writes 6 triples; every member reads them; publish"
 # ===========================================================================
 QUADS_PAYLOAD=$(STAMP="$STAMP" CG_ID="$CG_ID" node -e '
   const stamp = process.env.STAMP;
   const cgId = process.env.CG_ID;
-  const persons = [["alpha","alpha-fact"],["beta","beta-fact"],["gamma","gamma-fact"]];
+  const persons = [["alpha","alpha-fact-"+stamp],["beta","beta-fact-"+stamp],["gamma","gamma-fact-"+stamp]];
   const quads = [];
   for (const [name, fact] of persons) {
     const entity = "urn:mm:" + stamp + "/" + name;
@@ -160,7 +166,13 @@ if [ "$WRITTEN" != "6" ]; then
 fi
 log "✓ 6 triples written to SWM"
 
-sleep 2
+# Before the publish: it empties the shared memory.
+rfc38_wait_quads "$CURATOR_NODE"     "$CG_ID" "$QUADS_PAYLOAD" curator
+rfc38_wait_quads "$EDGE_MEMBER_NODE" "$CG_ID" "$QUADS_PAYLOAD" edge-member
+rfc38_wait_quads "$BRIDGE_CORE_NODE" "$CG_ID" "$QUADS_PAYLOAD" bridge-core
+for fact in alpha beta gamma; do
+  rfc38_only_member_stores "$EDGE_MEMBER_NODE" "$OUTSIDER_NODE" "${fact}-fact-${STAMP}" "the ${fact} fact"
+done
 
 PUB_RESP=$(devnet_publish_swm_all_roots "$CURATOR_NODE" "$CG_ID" false)
 devnet_publish_load_state
@@ -244,12 +256,19 @@ for i in 0 1 2; do
   log "✓ outsider verified attestation from $SIGNER"
 done
 
+# The outsider is a core that acknowledged the publish and has seen the
+# attestations. The curator, a member too, holds what it published.
+for fact in alpha beta gamma; do
+  rfc38_only_member_stores "$CURATOR_NODE" "$OUTSIDER_NODE" "${fact}-fact-${STAMP}" "the ${fact} fact, published,"
+done
+
 log ""
 log "================================================================"
 log "  RFC-38 MULTI-MEMBER test: PASS"
 log "================================================================"
 log "  Curated CG:    $CG_ID  (onChainId=$ON_CHAIN_ID)"
 log "  Members:       3 ($CURATOR_AGENT, $EDGE_MEMBER_AGENT, $BRIDGE_CORE_AGENT)"
+log "  Data:          6 of 6 triples read by each member, none in the outsider's store"
 log "  Publish:       kaId=$KC merkleRoot=$MERKLE_ROOT"
 log "  verify-batch:  3 of 3 members confirmed actualRoot==expected"
 log "  Attestations:  3 of 3 cross-verified by outsider with leafCheck=match"
