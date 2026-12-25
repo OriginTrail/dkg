@@ -8049,7 +8049,8 @@ export class DKGPublisher implements Publisher {
     // A publish that waited for the same fence as this share gives way to it.
     const kaWriteLockKey = swmKaWriteLockKey(contextGraphId, opts?.subGraphName, contentScope.ual);
     beginShare(kaWriteLockKey);
-    const immutablePrivateQuads = await tagPromoteStep(
+    // As in assertion-pull-source.ts: what another version with this number left is not part of the share.
+    const immutablePrivateQuads = seal.privateTripleCount === 0 ? [] : await tagPromoteStep(
       'knowledgeAssetPrivateQuads',
       () => this.privateStore.getKnowledgeAssetPrivateTriples(
         contextGraphId,

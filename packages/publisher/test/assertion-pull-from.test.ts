@@ -502,10 +502,13 @@ describe('rootless assertionPullFrom', () => {
   });
 
   it.each([
-    ['other public content', [q(ENTITY_3, SCHEMA, '"Carol"')], false],
-    ['the same public content', [q(ENTITY_1, SCHEMA, '"Alice"'), q(ENTITY_2, SCHEMA, '"Bob"')], false],
-    ['other public content, opened again after a first try broke off', [q(ENTITY_3, SCHEMA, '"Carol"')], true],
-  ])('opens a share without private content beside the private part of a publish with its number (%s)', async (_what, publicQuads, brokeOff) => {
+    ['other public content', [q(ENTITY_3, SCHEMA, '"Carol"')], undefined],
+    ['the same public content', [q(ENTITY_1, SCHEMA, '"Alice"'), q(ENTITY_2, SCHEMA, '"Bob"')], undefined],
+    ['other public content, opened again after a first try broke off', [q(ENTITY_3, SCHEMA, '"Carol"')], 'broke off'],
+    ['other public content, shared again before', [q(ENTITY_3, SCHEMA, '"Carol"')], 'shared again'],
+    ['the same public content, shared again before', [q(ENTITY_1, SCHEMA, '"Alice"'), q(ENTITY_2, SCHEMA, '"Bob"')], 'shared again'],
+    ['other public content, shared by an older release', [q(ENTITY_3, SCHEMA, '"Carol"')], 'no intent'],
+  ])('opens a share without private content beside the private part of a publish with its number (%s)', async (_what, publicQuads, before) => {
     const { publisher, store } = await makePublisher();
     const secret = [q(ENTITY_1, 'urn:test:secret', '"for the owner"')];
     const published = await seedShared(publisher, store, { privateQuads: secret });
@@ -517,7 +520,16 @@ describe('rootless assertionPullFrom', () => {
     await new PrivateContentStore(store, new GraphManager(store)).replaceKnowledgeAssetPrivateTriples(
       CG, createGraphKnowledgeAssetScope(published.kaUal, published.assertionVersion), secret,
     );
-    if (brokeOff) await interruptClear(publisher, store, 4);
+    if (before === 'broke off') await interruptClear(publisher, store, 4);
+    if (before === 'shared again') await publisher.assertionPromote(CG, NAME, AGENT);
+    if (before === 'no intent') {
+      // Its share is told by its content alone, and sharing it once more has nothing to do.
+      await store.deleteByPattern({
+        graph: contextGraphMetaUri(CG), subject: assertionLifecycleUri(CG, AGENT, NAME), predicate: `${DKG}promoteOperationIntent`,
+      });
+      await expect(publisher.prepareAssertionPromoteRecovery(CG, NAME, AGENT, undefined, true))
+        .resolves.toMatchObject({ completedResult: { promotedCount: 0 } });
+    }
 
     const opened = await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
 
