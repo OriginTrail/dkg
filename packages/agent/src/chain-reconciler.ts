@@ -160,6 +160,11 @@ export interface ChainReconcilerDeps {
    */
   recentOrdinalsPerPass?: number;
   /**
+   * The outstanding ordinals that no asked peer has and that wait for their next
+   * round. A pass leaves them out, so they cost no look and slow down no other.
+   */
+  restingOrdinals?: (localCgId: string, onChainCgId: bigint) => (ordinal: number) => boolean;
+  /**
    * Fetch one exact batch containing only locally-missing KAs, then re-run
    * local verification for those ordinals. Undefined preserves scan-only
    * behavior for callers/tests that do not provide network recovery.
@@ -413,7 +418,8 @@ export async function reconcileContextGraph(
   let processed = 0;
   let staleTarget = false;
   let recovery: PendingOrdinalRecoveryDisposition = { kind: 'not-attempted' };
-  const outstandingBefore = ordinalsToReconcile(state, head);
+  const rests = deps.restingOrdinals?.(localCgId, onChainCgId);
+  const outstandingBefore = ordinalsToReconcile(state, head).filter((ordinal) => !rests?.(ordinal));
   const configuredLimit = deps.maxOrdinalsPerPass;
   const passLimit = configuredLimit === undefined
     ? Number.POSITIVE_INFINITY
