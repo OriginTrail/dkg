@@ -107,26 +107,27 @@ export class KnowledgeAssetSharedDuringStagingError extends Error {
  * for the same fence. So a staging that waited gives way to a share: to one
  * that landed meanwhile, and to one that is still on its way. A share writes
  * under the asset's write lock too, so nothing changes between this check and
- * the staging's own writes.
+ * the staging's own writes. The clean-up that it waited for is no share: it may
+ * have removed the head of an earlier version meanwhile.
  */
 export async function stageKnowledgeAssetSharedWorkingMemoryStorageV1(
   input: StageKnowledgeAssetSharedWorkingMemoryStorageInputV1,
 ): Promise<StagedKnowledgeAssetSharedWorkingMemoryV1> {
   const awaitAdmission = input.resolveDurableRootAtomicCompanion?.awaitAdmission;
-  const { ual } = createGraphKnowledgeAssetScope(input.kaUal, input.assertionVersion);
+  const { ual, assertionVersion } = createGraphKnowledgeAssetScope(input.kaUal, input.assertionVersion);
   const lockKey = swmKaWriteLockKey(input.contextGraphId, input.subGraphName, ual);
   /** What the asset's head named when the fence first refused this staging. */
-  let contentBefore: string | undefined;
+  let headBefore: HeadRead | undefined;
   const underWriteLock: UnderWriteLock = (work) => withKeyedLocks(input.writeLocks, [lockKey], async () => {
-    if (contentBefore !== undefined && (
+    if (headBefore !== undefined && (
       sharesInProgress(input.writeLocks).has(lockKey)
-      || await readHeadContent(input, ual) !== contentBefore
+      || sharedSince(headBefore, await readHead(input, ual), BigInt(assertionVersion))
     )) throw new KnowledgeAssetSharedDuringStagingError(ual);
     try {
       return await work();
     } catch (error) {
       if (awaitAdmission !== undefined && isRfc64LegacySwmBoundaryRetirementInProgressError(error)) {
-        contentBefore ??= await readHeadContent(input, ual);
+        headBefore ??= await readHead(input, ual);
       }
       throw error;
     }
@@ -150,11 +151,22 @@ export async function stageKnowledgeAssetSharedWorkingMemoryStorageV1(
   }
 }
 
-/** Which content the asset's SWM head names now; comparable, not parseable. */
-async function readHeadContent(
+/** Which content the asset's SWM head names, and of which version. `content` is comparable, not parseable. */
+interface HeadRead {
+  readonly content: string;
+  readonly version?: bigint;
+}
+
+/** Whether a share changed the head. A head of a version before the staged one that is gone was cleaned up. */
+function sharedSince(before: HeadRead, now: HeadRead, stagedVersion: bigint): boolean {
+  if (now.content === 'missing' && before.version !== undefined && before.version < stagedVersion) return false;
+  return now.content !== before.content;
+}
+
+async function readHead(
   input: StageKnowledgeAssetSharedWorkingMemoryStorageInputV1,
   kaUal: string,
-): Promise<string> {
+): Promise<HeadRead> {
   const resolution = await tryResolveKnowledgeAssetWorkspaceHead({
     store: input.store,
     graphManager: input.graphManager,
@@ -162,9 +174,12 @@ async function readHeadContent(
     kaUal,
     subGraphName: input.subGraphName,
   });
-  if (resolution.status !== 'resolved') return resolution.status;
+  if (resolution.status !== 'resolved') return { content: resolution.status };
   const { assertionVersion, publicQuadsDigest, privateMerkleRoot } = resolution.head;
-  return JSON.stringify([assertionVersion, publicQuadsDigest, privateMerkleRoot?.toLowerCase()]);
+  return {
+    content: JSON.stringify([assertionVersion, publicQuadsDigest, privateMerkleRoot?.toLowerCase()]),
+    version: BigInt(assertionVersion),
+  };
 }
 
 /**
