@@ -574,18 +574,26 @@ describe('the memory of missing assets', () => {
     expect(planned(assets, peers, others)).toEqual([]);
   });
 
-  it('goes on with the turns while a peer that had an asset gives no answer, and with its questions when it answers again', () => {
+  it('asks a peer that had an asset and gives no answer for one more after half a minute, then after longer and longer pauses', () => {
     const assets = memory(), all = Array.from({ length: 30 }, (_, ordinal) => target(ordinal)), others = all.slice(1);
     for (const asset of all) missing(assets, 4 * HOUR, asset, ['holder', 'other']);
     clock.now = 6 * HOUR; assets.noteFound(target(0), 'holder', true); clock.now += 1;
     const next = () => planned(assets, ['holder', 'other'], others);
+    const toHolder = () => next().filter((question) => question.endsWith('holder')).map((question) => target(Number(question.split(' ')[0])));
     expect(next()).toEqual(others.slice(0, IN_ONE_PASS).map(({ ordinal }) => `${ordinal} holder`));
-    assets.noteAsked(target(1), 'holder');
+    // Two questions of one pass without an answer are one pause, and the other peer has its turns meanwhile.
+    assets.noteAsked(target(1), 'holder'); assets.noteAsked(target(2), 'holder');
     expect(next()).toEqual(['1 other', '2 other', '3 other', '4 other']);
-    // After its pause it has one question among them, and with an answer all of them.
-    clock.now += UNDECIDED_PAUSE; expect(next().filter((question) => question.endsWith('holder'))).toHaveLength(1);
-    ask(assets, target(2), 'holder');
-    expect(next()).toHaveLength(IN_ONE_PASS);
+    for (const seconds of [30, 60, 120, 240, 480, 900, 900]) {
+      clock.now += seconds * 1_000 - 1; expect(toHolder()).toEqual([]);
+      clock.now += 1; const [one, ...more] = toHolder();
+      expect(more).toEqual([]); assets.noteAsked(one!, 'holder');
+    }
+    // With an answer it has all of them, and the pauses start again with the short one.
+    ask(assets, target(3), 'holder');
+    expect(toHolder()).toHaveLength(IN_ONE_PASS);
+    assets.noteAsked(target(4), 'holder'); clock.now += 30_000;
+    expect(toHolder()).toHaveLength(1);
   });
 
   it('gives every second turn to an asset at the node of its own author, and the others as without one', () => {
