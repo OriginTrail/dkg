@@ -59,6 +59,7 @@ export function stubAgent(store: TripleStore, defaultAgentAddress: string) {
   agent.config = confirmedPublicationCatalogConfigV1();
   agent.log = makeLog();
   agent.defaultAgentAddress = defaultAgentAddress;
+  agent.localAgents = new Map([[defaultAgentAddress, {}]]);
   Object.defineProperty(agent, 'peerId', {
     value: '12D3KooWQz2bQbQueABKRSjV9koF8VYsXk5TdCsUmPf5zAEZg3q6',
     configurable: true,
