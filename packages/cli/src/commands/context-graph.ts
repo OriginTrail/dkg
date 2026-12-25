@@ -210,10 +210,10 @@ contextGraphCmd
         publishPolicy: opts.publishPolicy != null ? Number(opts.publishPolicy) : undefined,
         pcaAccountId,
       });
-      console.log(`Context graph registered on-chain:`);
+      console.log(result.alreadyOnChain ? 'Context graph was on chain already:' : 'Context graph registered on-chain:');
       console.log(`  ID:         ${id}`);
       console.log(`  On-chain:   ${result.onChainId}`);
-      if (pcaAccountId) {
+      if (pcaAccountId && !result.alreadyOnChain) {
         console.log(`  PCA account id: ${pcaAccountId}`);
       }
       console.log(`  ${result.hint ?? 'You can now publish SWM to Verifiable Memory.'}`);
