@@ -90,9 +90,11 @@ done
 # ---------------------------------------------------------------------------
 
 VERDACCIO_PORT="${VERDACCIO_PORT:-4873}"
-# Allow the operator to pre-create a scratch root (useful for debugging
-# state between runs); otherwise mktemp.
-SCRATCH_ROOT="${EDGE_UPDATE_SCRATCH:-$(mktemp -d -t dkg-edge-update.XXXXXX)}"
+# EDGE_UPDATE_SCRATCH says where the scratch root goes. The root itself is always
+# a new folder: at the end the script removes it and stops every node whose CLI
+# is installed in it, which must be neither another run's nor a real one.
+SCRATCH_ROOT="$(mktemp -d "${EDGE_UPDATE_SCRATCH:-${TMPDIR:-/tmp}}/dkg-edge-update.XXXXXX")"
+SCRATCH_ROOT="$(cd "$SCRATCH_ROOT" && pwd -P)"
 KEEP_SCRATCH="${EDGE_UPDATE_KEEP_SCRATCH:-0}"
 
 NPM_PREFIX="$SCRATCH_ROOT/npm-global"

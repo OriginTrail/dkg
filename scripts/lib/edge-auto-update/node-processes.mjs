@@ -6,10 +6,20 @@ import { existsSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 /**
+ * Whether the command runs one of these programs: by its path, or with node, its
+ * options and then the path. A shell, an editor or a `tail` that only names the
+ * path doesn't.
+ */
+const runsOneOf = (command, programs) => programs.some((program) => {
+  const at = `${command} `.indexOf(`${program} `);
+  return at === 0 || (at > 0 && /^(?:\S*\/)?node(?: -\S+)* $/.test(command.slice(0, at)));
+});
+
+/**
  * Every process that runs the CLI installed under `prefix`, and what those
  * started. The prefix belongs to one run of the script, so no other node has it
  * in its command. A PID file doesn't do: it names only the worker, and between
- * two workers nobody.
+ * two workers nobody. This process and those it was started by are never among them.
  */
 export function nodeProcesses(prefix) {
   const listed = spawnSync('ps', ['-axww', '-o', 'pid=', '-o', 'ppid=', '-o', 'command='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
@@ -18,9 +28,12 @@ export function nodeProcesses(prefix) {
     .map(([, pid, parent, command]) => ({ pid: Number(pid), parent: Number(parent), command }));
   if (!all.some(({ pid }) => pid === process.pid)) throw new Error('the list of processes lacks this one');
   const programs = [...new Set([prefix, existsSync(prefix) ? realpathSync(prefix) : prefix])]
-    .flatMap((folder) => [`${folder}/bin/dkg `, `${folder}/lib/node_modules/@origintrail-official/dkg/dist/cli.js `]);
-  const found = new Set(all.filter(({ command }) => programs.some((program) => `${command} `.includes(program))));
-  for (const { pid } of found) for (const child of all) if (child.parent === pid) found.add(child);
+    .flatMap((folder) => [`${folder}/bin/dkg`, `${folder}/lib/node_modules/@origintrail-official/dkg/dist/cli.js`]);
+  const own = new Set();
+  for (let pid = process.pid; pid > 0 && !own.has(pid); pid = all.find((one) => one.pid === pid)?.parent ?? 0) own.add(pid);
+  const others = all.filter(({ pid }) => !own.has(pid));
+  const found = new Set(others.filter(({ command }) => runsOneOf(command, programs)));
+  for (const { pid } of found) for (const child of others) if (child.parent === pid) found.add(child);
   return [...found];
 }
 
