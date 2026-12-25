@@ -6,6 +6,7 @@
  * it by itself, and a wallet that can pay claims it; while none can, it waits as `accepted`. A job
  * whose transaction may have been sent keeps its wallet and its hold throughout, across a restart.
  */
+import { Interface } from 'ethers';
 import { describe, expect, it } from 'vitest';
 import { NO_FUNDED_PUBLISHER_WALLET_CODE } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
@@ -19,6 +20,7 @@ import {
 } from '../src/async-lift-wallet-funding.js';
 import { retryBroadcastEndpointSet } from '../../chain/src/evm-adapter-rpc.js';
 import { RpcFailoverClient } from '../../chain/src/rpc-failover-client.js';
+import { nameRefusedRegistrationWallet } from '../../chain/src/context-graph-registration-error.js';
 import {
   KA_VM_EXECUTOR_TX_HASH, kaVmPublishRequest, kaVmRecoveryEvidence, recoveredResolution, stageKnowledgeAssetShareSnapshot,
 } from '../../../scripts/testing/ka-vm-publish.js';
@@ -72,6 +74,10 @@ function fixture(store = new OxigraphStore()) {
   const attempted: string[] = [];
   /** Errors the next executions throw before signing anything. */
   const beforeSigning: unknown[] = [];
+  /** Errors every execution of a publication throws before signing anything, by request name. */
+  const refuseByName = new Map<string, () => unknown>();
+  /** The publications whose transaction the node took, in order. */
+  const sent: string[] = [];
   /** Wallets whose balances cannot be read. */
   const unreadable = new Set<string>();
   /** Wallets whose next send is ambiguous: the write-ahead is recorded, then the RPC times out. */
@@ -86,6 +92,8 @@ function fixture(store = new OxigraphStore()) {
       attempted.push(request.name);
       const early = beforeSigning.shift();
       if (early !== undefined) throw early;
+      const refused = refuseByName.get(request.name);
+      if (refused) throw refused();
       if (tracShort.has(walletId) && (coverage.get(walletId) ?? 0n) === 0n) {
         throw Object.assign(new Error('No operational wallet has enough funds to publish'), { code: NO_FUNDED_PUBLISHER_WALLET_CODE });
       }
@@ -99,6 +107,7 @@ function fixture(store = new OxigraphStore()) {
       if (!covered) {
         throw new Error(`insufficient funds for gas * price + value: address 0x00000000000000000000000000000000000000a1 have ${balances.get(walletId) ?? 0n} want ${cost}`);
       }
+      sent.push(request.name);
       await publishOptions.onBroadcastAccepted?.({ txHash, operationKind: 'create' });
       return completeResult();
     },
@@ -110,6 +119,8 @@ function fixture(store = new OxigraphStore()) {
     signed,
     attempted,
     beforeSigning,
+    refuseByName,
+    sent,
     unreadable,
     ambiguous,
     tracShort,
@@ -692,5 +703,94 @@ describe('a registration refused for funds before the publication', () => {
     f.beforeSigning.length = 0;
     await pollEveryMinute(f, publisher, 'funded', (elapsed) => elapsed <= WALLET_FUNDING_COOLDOWN_MAX_MS);
     expect((await publisher.getStatus(jobId))?.status).toBe('finalized');
+  });
+
+  /** The adapter's own error when the primary wallet has gas but not the TRAC for the registration deposit. */
+  const missingDeposit = (walletAddress: string) => nameRefusedRegistrationWallet(Object.assign(
+    new Error('execution reverted (unknown custom error)'),
+    { code: 'CALL_EXCEPTION', data: new Interface(['error TooLowBalance(address,uint256,uint256)']).encodeErrorResult('TooLowBalance', [`0x${'a1'.repeat(20)}`, 0n, 10n ** 20n]) },
+  ), walletAddress);
+
+  /** Refuses `unregistered` while the primary wallet is short; every ten minutes another job is there to be paid for. */
+  async function shortageWhileOthersArePaid(
+    f: ReturnType<typeof fixture>, publisher: TripleStoreAsyncLiftPublisher, walletId: string, refused: () => unknown, hours: number,
+  ) {
+    f.refuseByName.set('unregistered', refused);
+    const { jobId } = await refuseOn(f, publisher, walletId, 'unregistered');
+    const others: string[] = [];
+    for (let minute = 0; minute < hours * 60; minute += 1) {
+      if (minute % 10 === 0) others.push(await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ name: `other-${minute}` })));
+      await publisher.processNext(walletId);
+      await settle();
+      f.clock.now += 60_000;
+    }
+    return { jobId, others: await Promise.all(others.map((other) => publisher.getStatus(other))) };
+  }
+
+  it.each([
+    ['gas', () => refusedRegistration('0xNode')],
+    ['the TRAC for the deposit', () => missingDeposit('0xNode')],
+  ])('keeps the job while the primary wallet is short of %s, however many other jobs are paid for, and publishes it once', async (_name, refused) => {
+    const f = fixture();
+    f.fund('funded', 10_000n);
+    const publisher = f.publisher({ maxRetries: 3 });
+    await stageKnowledgeAssetShareSnapshot({ store: f.store });
+    const { jobId, others } = await shortageWhileOthersArePaid(f, publisher, 'funded', refused, 12);
+
+    const waiting = await publisher.getStatus(jobId);
+    expect(waiting).toMatchObject({ status: 'failed', failure: { code: 'insufficient_funds' }, retries: { retryCount: 0 } });
+    expect(publisher.describeConfiguredRetryState(waiting!)).toMatchObject({ autoRetryEligible: true, waitingReason: 'backoff' });
+    // Nothing of the job was sent, its attempts are few, and every other job was sent once.
+    expect(f.sent.filter((name) => name === 'unregistered')).toEqual([]);
+    expect(f.attempted.filter((name) => name === 'unregistered').length).toBeLessThanOrEqual(80);
+    expect(others.map((job) => job?.status)).toEqual(others.map(() => 'finalized'));
+    expect(f.sent).toHaveLength(others.length);
+
+    f.refuseByName.clear();
+    await pollEveryMinute(f, publisher, 'funded', (elapsed) => elapsed <= WALLET_FUNDING_COOLDOWN_MAX_MS);
+    expect((await publisher.getStatus(jobId))?.status).toBe('finalized');
+    expect(f.sent.filter((name) => name === 'unregistered')).toHaveLength(1);
+  });
+
+  it('says that TRAC is missing, and lets a queue wallet that lacks only the deposit go on with other jobs', async () => {
+    const f = fixture();
+    f.fund('0xnode', 10_000n);
+    const publisher = f.publisher({ maxRetries: 3 });
+    await stageKnowledgeAssetShareSnapshot({ store: f.store });
+    const { jobId, others } = await shortageWhileOthersArePaid(f, publisher, '0xnode', () => missingDeposit('0xNODE'), 6);
+
+    const waiting = await publisher.getStatus(jobId);
+    expect(waiting).toMatchObject({ status: 'failed', failure: { code: 'insufficient_funds' }, retries: { retryCount: 0 } });
+    expect(waiting?.failure?.message).toContain('TRAC is missing. The registration deposit is 100.0 TRAC, and the wallet holds 0.0 TRAC.');
+    // Each of the others is sent by that wallet as soon as it is there.
+    expect(others.map((job) => job!.timestamps.broadcastAt)).toEqual(others.map((job) => job!.timestamps.acceptedAt));
+  });
+
+  it('ends a job whose registration is too expensive for a wallet that pays for other jobs', async () => {
+    const f = fixture();
+    f.fund('0xnode', 10_000n);
+    const publisher = f.publisher({ maxRetries: 3 });
+    await stageKnowledgeAssetShareSnapshot({ store: f.store });
+    const { jobId } = await shortageWhileOthersArePaid(f, publisher, '0xnode', () => refusedRegistration('0xNODE'), 12);
+    const ended = await publisher.getStatus(jobId);
+    expect(ended).toMatchObject({ status: 'failed', failure: { code: 'insufficient_funds' }, retries: { retryCount: 3 } });
+    expect(ended?.timestamps.nextRetryAt).toBeUndefined();
+  });
+
+  it('spends no retry for a refusal from before a restart, whatever was paid for since', async () => {
+    const f = fixture();
+    f.fund('funded', 10_000n);
+    await stageKnowledgeAssetShareSnapshot({ store: f.store });
+    f.refuseByName.set('unregistered', () => refusedRegistration('0xNode'));
+    const before = f.publisher();
+    const { jobId } = await refuseOn(f, before, 'funded', 'unregistered');
+    f.clock.now += WALLET_FUNDING_COOLDOWN_BASE_MS;
+    expect(await before.processNext('funded')).toMatchObject({ jobId, status: 'failed', retries: { retryCount: 0 } });
+
+    const after = f.publisher();
+    const other = await after.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ name: 'other' }));
+    expect(await after.processNext('funded')).toMatchObject({ jobId: other, status: 'finalized' });
+    f.clock.now += WALLET_FUNDING_COOLDOWN_MAX_MS;
+    expect(await after.processNext('funded')).toMatchObject({ jobId, status: 'failed', retries: { retryCount: 0 } });
   });
 });
