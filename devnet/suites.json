@@ -15,6 +15,7 @@
     "ack-candidate-isolation",
     "agent-provenance",
     "agent-restart-gossip",
+    "answers-on-every-store",
     "conviction-emission-bell",
     "core-peers-features",
     "edge-update-flow",
