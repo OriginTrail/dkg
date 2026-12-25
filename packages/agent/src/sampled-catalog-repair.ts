@@ -8,28 +8,41 @@
  * can't prove the asset. So on the VM reconcile timer a Core looks at its last
  * proof attempt: if that lacked fitting data and the asset has a catalog root
  * on the chain, it asks other Cores for the catalog. An answer is stored only
- * if its root is the one on the chain; the prover's next tick then finds it.
+ * if its root is the one on the chain and it passes the same check as when the
+ * Core confirms a publish; the prover's next tick then finds it.
+ *
+ * The chain holds a root per asset, the store one catalog per name of the
+ * graph. Catalogs under different names lie side by side and the prover picks
+ * the fitting one. Two different catalogs under the same name exist only after
+ * publishes of an older kind; of those the store keeps the one asked for last,
+ * here as after a confirmed publish. To keep both, each would need a graph of
+ * its own that the prover, the confirm path and the catalog sync all know.
  */
 
 import {
-  catalogCommittedLeaves, computeCatalogRoot, contextGraphCatalogUri, createOperationContext, type CatalogTriple,
+  catalogCommittedLeaves, catalogPartitionProblem, contextGraphCatalogUri, contextGraphDataUri, createOperationContext,
+  type CatalogTriple,
 } from '@origintrail-official/dkg-core';
-import { CatalogLeavesMissingError, extractCatalogLeavesFromStore } from '@origintrail-official/dkg-random-sampling';
+import { fittingCatalogLeaves } from '@origintrail-official/dkg-random-sampling';
+import { tryReplaceGraphAtomically, type Quad } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from './dkg-agent.js';
 
 /** Cores asked in one turn, one after the other; the next turn goes on with the ones after them. */
 const CORES_PER_TURN = 3;
 const CORE_TIMEOUT_MS = 15_000;
-/** After a turn without a fitting catalog the graph waits this long, then twice as long each time. */
+/** After a turn without a fitting catalog its root waits this long, then twice as long each time. */
 const FIRST_PAUSE_MS = 60_000;
 const LONGEST_PAUSE_MS = 60 * 60_000;
-/** A catalog is a handful of statements about the graph; a longer answer is refused. */
-const MAX_CATALOG_QUADS = 10_000;
+const MAX_PAUSES = 1_000;
+/** A catalog is about four short statements per name of the graph; a longer answer is refused. */
+const MAX_CATALOG_QUADS = 500;
+const MAX_CATALOG_BYTES = 1024 * 1024;
 
+interface MissedAsset { readonly kaId: bigint; readonly cgId: bigint }
 interface RepairState {
   running: boolean;
-  /** Graphs that no asked Core could help with, by on-chain id. */
-  readonly pauses: Map<bigint, { readonly until: number; readonly lengthMs: number }>;
+  /** By graph and catalog root, the oldest turn first: when Cores may be asked for this root again. */
+  readonly pauses: Map<string, { readonly until: number; readonly lengthMs: number }>;
 }
 const states = new WeakMap<DKGAgent, RepairState>();
 
@@ -38,78 +51,100 @@ export async function repairSampledCatalog(agent: DKGAgent, signal: AbortSignal)
   // An Edge has no prover, so it never gets past this line.
   const missed = agent.getRandomSamplingStatus().loop?.lastOutcome;
   if (missed?.kind !== 'kc-not-synced' && missed?.kind !== 'data-corrupted') return;
-  const { kaId, cgId } = missed;
   const state: RepairState = states.get(agent) ?? { running: false, pauses: new Map() };
   states.set(agent, state);
-  const pause = state.pauses.get(cgId);
-  if (state.running || (pause && Date.now() < pause.until)) return;
+  if (state.running) return;
   const connected = new Set(agent.node.libp2p.getConnections().map((connection) => connection.remotePeer.toString()));
   const cores = [...connected].filter((peerId) => agent['peerCapabilityRegistry'].supportsCore(peerId)).sort();
   if (cores.length === 0) return;
 
   state.running = true;
-  let fits = false;
   try {
-    fits = await ensureFittingCatalog(agent, kaId, cgId, cores, signal);
+    await repair(agent, missed, cores, state.pauses, signal);
   } catch (err) {
-    if (!signal.aborted) warn(agent, cgId, err);
+    if (!signal.aborted) warn(agent, missed.cgId, err);
   } finally {
     state.running = false;
   }
-  if (fits) state.pauses.delete(cgId);
-  else if (!signal.aborted) {
-    const lengthMs = pause ? Math.min(pause.lengthMs * 2, LONGEST_PAUSE_MS) : FIRST_PAUSE_MS;
-    state.pauses.set(cgId, { until: Date.now() + lengthMs, lengthMs });
-  }
 }
 
-/** Whether the store holds the catalog with the asset's root on the chain, after asking for it if need be. */
-async function ensureFittingCatalog(
-  agent: DKGAgent, kaId: bigint, cgId: bigint, cores: string[], signal: AbortSignal,
-): Promise<boolean> {
+async function repair(
+  agent: DKGAgent, asset: MissedAsset, cores: string[], pauses: RepairState['pauses'], signal: AbortSignal,
+): Promise<void> {
+  const { kaId, cgId } = asset;
   const root = await agent['chain'].getCatalogRoot?.(kaId);
   // No catalog root: a public asset, which VM reconcile fetches itself.
-  if (!root || root.every((byte) => byte === 0)) return false;
-  const fits = (leaves: readonly CatalogTriple[]) => leaves.length > 0
-    && Buffer.from(root).equals(computeCatalogRoot(leaves).root);
-  if (fits(await heldCatalog(agent, cgId))) return true;
+  if (!root || root.every((byte) => byte === 0)) return;
+  const key = `${cgId}:${Buffer.from(root).toString('hex')}`;
+  const pause = pauses.get(key);
+  if (pause && Date.now() < pause.until) return;
+  const held = await heldCatalog(agent, cgId);
+  pauses.delete(key);
+  if (fittingCatalogLeaves(catalogCommittedLeaves(held), root)) return;
 
-  const ctx = createOperationContext('sync');
-  const graph = contextGraphCatalogUri(String(cgId));
   const asked = agent.selectCatchupPeerWindow(cores, {
-    maxPeers: CORES_PER_TURN, peerRotationKey: `sampled-catalog:${cgId}`,
+    maxPeers: CORES_PER_TURN, peerRotationKey: `sampled-catalog:${key}`,
   });
-  for (const core of asked) {
+  const ctx = createOperationContext('sync');
+  for (const core of asked.map(String)) {
     signal.throwIfAborted();
-    let leaves: CatalogTriple[];
     try {
-      leaves = await fetchCatalog(agent, core.toString(), cgId, signal);
+      const leaves = fittingCatalogLeaves(await fetchCatalog(agent, core, cgId, signal), root);
+      const problem = leaves ? contentProblem(leaves, cgId) : `has no statements with the root of asset ${kaId}`;
+      if (leaves && !problem) {
+        const stored = await storeCatalog(agent, asset, root, held, leaves);
+        agent['log'].info(ctx, stored
+          ? `Stored the catalog of private graph ${cgId} from Core ${core}: it has the root of asset ${kaId}`
+          : `Left the catalog of private graph ${cgId} as it is: it or the root of asset ${kaId} changed meanwhile`);
+        return;
+      }
+      agent['log'].info(ctx, `The catalog of private graph ${cgId} from Core ${core} ${problem}`);
     } catch (err) {
       signal.throwIfAborted();
       warn(agent, cgId, err);
-      continue;
     }
-    if (!fits(leaves)) {
-      agent['log'].info(ctx, `Core ${core} has no catalog of private graph ${cgId} with the root of asset ${kaId}`);
-      continue;
-    }
-    // The root covers the whole graph, so nothing else may stay in it.
-    await agent.store.dropGraph(graph);
-    await agent.store.insert(leaves.map((leaf) => ({ ...leaf, graph })));
-    await agent.store.flush?.();
-    agent['log'].info(ctx, `Stored the catalog of private graph ${cgId} from Core ${core}: it has the root of asset ${kaId}`);
-    return true;
   }
-  return false;
+  const lengthMs = pause ? Math.min(pause.lengthMs * 2, LONGEST_PAUSE_MS) : FIRST_PAUSE_MS;
+  pauses.set(key, { until: Date.now() + lengthMs, lengthMs });
+  if (pauses.size > MAX_PAUSES) pauses.delete(pauses.keys().next().value!);
 }
 
-async function heldCatalog(agent: DKGAgent, cgId: bigint): Promise<CatalogTriple[]> {
-  try {
-    return await extractCatalogLeavesFromStore({ store: agent.store, contextGraphId: cgId });
-  } catch (err) {
-    if (err instanceof CatalogLeavesMissingError) return [];
-    throw err;
+/**
+ * Replace what is held under the same name and keep the rest. While other Cores
+ * were asked, a publish may have changed the root or, by its request to
+ * confirm, the catalog: then nothing is written and the answer is false.
+ */
+async function storeCatalog(
+  agent: DKGAgent, { kaId, cgId }: MissedAsset, root: Uint8Array, heldBefore: readonly Quad[], leaves: readonly CatalogTriple[],
+): Promise<boolean> {
+  const rootNow = await agent['chain'].getCatalogRoot!(kaId);
+  const held = await heldCatalog(agent, cgId);
+  if (!Buffer.from(rootNow).equals(root) || fingerprint(held) !== fingerprint(heldBefore)) return false;
+  const graph = contextGraphCatalogUri(String(cgId));
+  const otherNames = held.filter((quad) => quad.subject !== leaves[0]!.subject);
+  if (!await tryReplaceGraphAtomically(agent.store, graph, [...otherNames, ...leaves].map((quad) => ({ ...quad, graph })))) {
+    throw new Error('the store cannot replace a graph in one step');
   }
+  await agent.store.flush?.();
+  return true;
+}
+
+const fingerprint = (quads: readonly Quad[]): string => JSON.stringify(
+  quads.map((quad) => [quad.subject, quad.predicate, quad.object].join(' ')).sort(),
+);
+
+async function heldCatalog(agent: DKGAgent, cgId: bigint): Promise<Quad[]> {
+  const graph = contextGraphCatalogUri(String(cgId));
+  const result = await agent.store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${graph}> { ?s ?p ?o } }`);
+  if (result.type !== 'quads') throw new Error('the store did not return the held catalog');
+  return result.quads;
+}
+
+/** The same check as when this Core confirms a publish. The name is the one the statements give, as it is in that request. */
+function contentProblem(leaves: readonly CatalogTriple[], cgId: bigint): string | undefined {
+  const prefix = contextGraphDataUri('');
+  const subject = leaves[0]!.subject;
+  return catalogPartitionProblem(leaves, subject.startsWith(prefix) ? [String(cgId), subject.slice(prefix.length)] : [String(cgId)]);
 }
 
 /** The committed part of a Core's catalog, not checked yet; empty if the Core can't be asked or its answer is partial. */
@@ -121,7 +156,8 @@ async function fetchCatalog(agent: DKGAgent, core: string, cgId: bigint, lifetim
   const graph = contextGraphCatalogUri(String(cgId));
   // Every question starts at the first row: a kept position would leave rows out, and the root would not fit.
   const answer = await agent.fetchSyncPages(ctx, core, String(cgId), false, 'catalog', graph, Date.now() + CORE_TIMEOUT_MS, {
-    signal, forceFreshSession: true, ephemeralRequesterState: true, maxAcceptedQuads: MAX_CATALOG_QUADS,
+    signal, forceFreshSession: true, ephemeralRequesterState: true,
+    maxAcceptedQuads: MAX_CATALOG_QUADS, maxAcceptedHeapBytesEstimate: MAX_CATALOG_BYTES,
   });
   return answer.completed ? catalogCommittedLeaves(answer.quads.filter((quad) => quad.graph === graph)) : [];
 }
