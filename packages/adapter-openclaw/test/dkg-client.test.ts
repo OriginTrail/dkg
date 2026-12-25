@@ -253,6 +253,20 @@ describe('DkgDaemonClient', () => {
     });
   });
 
+  it('forwards only the selected WM namespace without changing the bearer or shared reads', async () => {
+    const scoped = new DkgDaemonClient({ apiToken: 'test-client' });
+    for (const addr of [undefined, 'second-agent']) {
+      fetchResponses.push(new Response('{}'));
+      await scoped.query('ASK {}', { contextGraphId: 'agent-context', view: 'working-memory', agentAddress: addr });
+      const init = fetchCalls.at(-1)![1]!;
+      expect(init.headers).toMatchObject({ Authorization: 'Bearer test-client' });
+      expect(JSON.parse(String(init.body)).agentAddress).toBe(addr);
+    }
+    fetchResponses.push(new Response('{}'));
+    await scoped.query('ASK {}');
+    expect(JSON.parse(String(fetchCalls.at(-1)![1]!.body))).not.toHaveProperty('agentAddress');
+  });
+
   it('query should forward view + agentAddress + assertionName for WM reads', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(JSON.stringify({}), { status: 200 }),
@@ -722,7 +736,7 @@ describe('DkgDaemonClient', () => {
       new Response(JSON.stringify({}), { status: 200 }),
     );
 
-    await client.storeChatTurn('session-1', 'Hello', 'Hi there', { turnId: 'turn-1' });
+    await client.storeChatTurn('session-1', 'Hello', 'Hi there', { turnId: 'turn-1', agentAddress: '0x0000000000000000000000000000000000000002' });
 
     const [url, opts] = fetchCalls[0];
     expect(url).toBe('http://localhost:9200/api/openclaw-channel/persist-turn');
@@ -732,6 +746,7 @@ describe('DkgDaemonClient', () => {
     expect(body.userMessage).toBe('Hello');
     expect(body.assistantReply).toBe('Hi there');
     expect(body.turnId).toBe('turn-1');
+    expect(body.agentAddress).toBe('0x0000000000000000000000000000000000000002');
   });
 
   // ---------------------------------------------------------------------------

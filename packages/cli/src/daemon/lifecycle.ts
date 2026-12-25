@@ -103,7 +103,6 @@ import {
   DashboardDB,
   MetricsCollector,
   OperationTracker,
-  handleNodeUIRequest,
   ChatMemoryManager,
   LogPushWorker,
   OtlpLogWorker,
@@ -235,7 +234,7 @@ import { daemonCpuProfiles } from './cpu-profile.js';
 import { daemonReadGraphRequests } from './routes/read-graphs.js';
 import { observeShareConnections } from './share-connection-timing.js';
 import { beginAsyncAdmissionTrace } from './async-admission-trace.js';
-import { authenticateHttpRequest, canAdministerNode, loadTokens } from '../auth.js';
+import { authenticateHttpRequest, loadTokens } from '../auth.js';
 import { isKnownAgentKeySigner, normalizeOperatorAgentAddresses } from '../agent-http-auth.js';
 import { answerRequestOriginRules } from './request-origin-guard.js';
 import { SqliteAgentHttpNonceStore } from '../agent-http-nonce-store.js';
@@ -489,7 +488,7 @@ import {
   refreshLocalAgentIntegrationFromUi,
 } from './local-agents.js';
 
-import { handleRequest } from './handle-request.js';
+import { dispatchDaemonRequest } from './dispatch-daemon-request.js';
 import { configureApiQueryPriority } from './api-query-priority.js';
 import { configureWritePreflightCoalescing } from './write-preflight-coalescing.js';
 import { startRetention, type RetentionHandle } from './retention-sweeps.js';
@@ -3531,10 +3530,7 @@ async function runDaemonInnerWithStartupOwnership(
       // handler (below) so it only fires after rate-limit, admission, and auth
       // have accepted the request — a rejected/unauthenticated request cannot
       // open the store-metrics gate.
-      const handled = await handleNodeUIRequest(req, res, reqUrl, dashDb, nodeUiStaticDir, undefined, metricsCollector, uiToken, memoryManager, llmSettings, telemetrySettings, resolveCorsOrigin(req, corsAllowed), relayStatsProvider, () => metricsPresence.mark(), canAdministerNode(authentication));
-      if (handled) return;
-
-      await handleRequest({
+      await dispatchDaemonRequest({
         req,
         res,
         authentication,
@@ -3577,6 +3573,10 @@ async function runDaemonInnerWithStartupOwnership(
         emitMemoryGraphChanged,
         emitNotification,
         requestShutdown: () => { void shutdown(0); },
+      }, {
+        url: reqUrl, staticDir: nodeUiStaticDir, metricsCollector, uiToken, llmSettings,
+        telemetrySettings, corsOrigin: resolveCorsOrigin(req, corsAllowed), relayStatsProvider,
+        markMetricsConsumer: () => metricsPresence.mark(),
       });
     } catch (err: any) {
       // Single top-level error→HTTP mapping (in http-utils.ts

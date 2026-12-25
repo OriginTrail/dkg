@@ -66,6 +66,15 @@ With both `jobId` and `contextGraphId`, `jobId` decides. An empty `jobId` gets a
 
 `GET /api/marketplace/status` takes any valid token and also answers while buying and selling are off. Without a chain connection or Marketplace contracts it answers `503 MarketplaceOff`. See [what each field means](../use-dkg/marketplace.md#check-the-status).
 
+## Peer diagnostics
+
+`GET /api/peer-info?peerId=<peer id>` answers what the node knows about one peer: its connections, protocols and sync state. For a node admin it also holds `syncGraphHolds`: the context graphs this node waits to fetch again from that peer, after the peer could not serve a whole-graph sync of them. Other callers don't get the field.
+
+- `total` counts them. `entries` lists up to 64, soonest release first.
+- Each entry has `contextGraphId`, `scope`, `reason` (`store-deadline` or `too-large`), `refusals` and `heldUntil` (epoch milliseconds).
+
+A hold is about one graph at one peer. The node goes on syncing other graphs with that peer, and the held graph with other peers.
+
 ## Knowledge Asset Lifecycle
 
 Named Knowledge Assets use the lifecycle route family below. The active publishing path is create, write, finalize, share, then publish; VM publishing always operates on a named KA that has already been shared to SWM.

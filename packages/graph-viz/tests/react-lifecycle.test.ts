@@ -10,7 +10,7 @@ vi.mock('../src/core/rdf-graph-viz.js', () => ({ RdfGraphViz: class {
   model = { clear: this.clear };
   zoomToFit = vi.fn(); centerOnNode = vi.fn();
   applyView = vi.fn(); refresh = vi.fn(); destroy = vi.fn(); setStyle = vi.fn();
-  styleEngine = { setNodeColors: vi.fn(), config: { nodeColors: { 'urn:kept': '#111111' } } };
+  styleEngine = { replaceNodeColors: vi.fn(), config: { nodeColors: { 'urn:kept': '#111111' } } };
   constructor() { state.viz = this; }
   on(name: string, callback: (value: any) => void) {
     this.handlers.set(name, callback); return () => this.handlers.delete(name);
@@ -80,7 +80,7 @@ describe('React graph updates', () => {
     expect(state.viz[method]).toHaveBeenCalledOnce();
     const signal = state.viz[method].mock.calls[0][1] as AbortSignal;
     expect(signal.aborted).toBe(false);
-    expect(state.viz.styleEngine.setNodeColors).toHaveBeenCalledWith(colors);
+    expect(state.viz.styleEngine.replaceNodeColors).toHaveBeenCalledWith(colors);
     expect(state.viz.applyView).toHaveBeenCalledWith(view);
     act(() => root.unmount()); expect(signal.aborted).toBe(true);
   });

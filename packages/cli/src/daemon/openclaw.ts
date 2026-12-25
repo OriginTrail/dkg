@@ -523,8 +523,10 @@ export function shouldTryNextOpenClawTarget(status: number): boolean {
 export async function ensureOpenClawBridgeAvailable(
   target: OpenClawChannelTarget,
   bridgeAuthToken: string | undefined,
+  agentScoped = false, // asks the bridge itself: the adapter behind it may have changed since the cached answer
 ): Promise<{
   ok: boolean;
+  agentScopedChat?: boolean;
   status?: number;
   details?: string;
   offline?: boolean;
@@ -539,15 +541,11 @@ export async function ensureOpenClawBridgeAvailable(
   }
 
   const cachedBridgeHealth = daemonState.openClawBridgeHealth;
-  const cacheValid = isOpenClawBridgeHealthCacheValid(cachedBridgeHealth);
+  const cacheValid = !agentScoped && isOpenClawBridgeHealthCacheValid(cachedBridgeHealth);
   if (cacheValid && cachedBridgeHealth) {
     return cachedBridgeHealth.ok
       ? { ok: true }
-      : {
-          ok: false,
-          details: "Bridge health check cached as unavailable",
-          offline: true,
-        };
+      : { ok: false, details: "Bridge health check cached as unavailable", offline: true };
   }
 
   try {
@@ -569,7 +567,7 @@ export async function ensureOpenClawBridgeAvailable(
       };
     }
     daemonState.openClawBridgeHealth = { ok: true, ts: Date.now() };
-    return { ok: true };
+    return agentScoped ? { ok: true, agentScopedChat: (await healthRes.json().catch(() => null))?.agentScopedChat === true } : { ok: true };
   } catch (err: any) {
     const error = isAbortSignalTimeoutError(err) ? formatOpenClawHealthTimeout(target, 3_000) : err.message;
     daemonState.openClawBridgeHealth = { ok: false, ts: Date.now(), error };
