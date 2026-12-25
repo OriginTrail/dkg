@@ -11,6 +11,7 @@ vi.mock('../src/ui/hooks/useVmReceiptSummary.js', async (importOriginal) => ({
 }));
 import { LayerContent, SubGraphDetailView, VerifiableMemoryHeroBanner } from '../src/ui/views/project/components.js';
 import type { MemoryEntity } from '../src/ui/hooks/useMemoryEntities.js';
+import { ProjectProfileContext } from '../src/ui/hooks/useProjectProfile.js';
 
 function memoryEntity(uri: string, types: string[]): MemoryEntity {
   return {
@@ -312,12 +313,18 @@ describe('a sub-graph page that shows nothing is not called empty before it was 
     ['items', 'No entities yet'],
     ['graph', 'No triples in demo'],
     ['docs', 'No documents in this layer yet.'],
+    ['timeline', 'No timeline values yet.'],
   ] as const)('%s tab: loading, then the layer that failed, then empty', async (activeTab, saysEmpty) => {
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
+    // A profile with a time field, which is what gives a sub-graph its Timeline tab.
+    const profile = {
+      forSubGraph: () => ({ timelinePredicate: 'urn:p:created' }), forType: () => ({}), view: () => undefined,
+      chipsFor: () => [], savedQueryCatalogsFor: () => [], savedQueriesFor: () => [],
+    } as any;
     const show = (wm: 'loading' | 'ok', swm: 'loading' | 'error' | 'ok') => act(async () => {
-      root.render(React.createElement(SubGraphDetailView, {
+      root.render(React.createElement(ProjectProfileContext.Provider, { value: profile }, React.createElement(SubGraphDetailView, {
         slug: 'demo',
         contextGraphId: 'cg-unread',
         rawMemory: {
@@ -329,7 +336,7 @@ describe('a sub-graph page that shows nothing is not called empty before it was 
         onTabChange: () => {},
         onNodeClick: () => {},
         onSelectEntity: () => {},
-      }));
+      })));
     });
 
     await show('loading', 'loading');
