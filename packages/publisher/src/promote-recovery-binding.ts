@@ -17,6 +17,8 @@ export interface PromoteRecoveryBinding {
   readonly sealDigest: string;
   readonly intent: PromoteOperationIntent;
   readonly inventoryRequired: boolean;
+  /** Whether the caller of the share named the intent's access policy. Missing where that is not known. */
+  readonly accessPolicyNamed?: boolean;
 }
 
 export function recoveryBindingConflict(message: string): Error {
@@ -32,11 +34,17 @@ export class PromoteStaleAdmissionError extends Error {
   }
 }
 
+/** Whether the caller of a share named its access policy, or left it to the context graph or the content. */
+export function namesAccessPolicy(opts?: PublisherAssertionPromoteOptions): boolean {
+  return opts?.accessPolicy !== undefined && opts.accessPolicyNamed !== false;
+}
+
 function assertBindingHeader(value: unknown): asserts value is Omit<PromoteRecoveryBinding, 'intent'> & { intent: { operationId: string } } {
   const candidate = value as Partial<PromoteRecoveryBinding> | undefined;
   if (candidate?.version !== 1 || typeof candidate.sealDigest !== 'string'
     || !/^0x[0-9a-f]{64}$/.test(candidate.sealDigest)
     || typeof candidate.inventoryRequired !== 'boolean'
+    || !['boolean', 'undefined'].includes(typeof candidate.accessPolicyNamed)
     || typeof candidate.intent?.operationId !== 'string'
     || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(candidate.intent.operationId)) {
     throw recoveryBindingConflict('Missing or invalid immutable share recovery binding');
@@ -56,7 +64,8 @@ export function validatePromoteRecoveryBinding(value: unknown): PromoteRecoveryB
   assertBindingHeader(value);
   const intent = validatePromoteOperationIntent(value.intent, value.intent.operationId);
   return Object.freeze({ version: 1, sealDigest: value.sealDigest, intent,
-    inventoryRequired: value.inventoryRequired });
+    inventoryRequired: value.inventoryRequired,
+    ...(value.accessPolicyNamed === undefined ? {} : { accessPolicyNamed: value.accessPolicyNamed }) });
 }
 
 export type PromoteRecoveryAdmission = PromoteRecoveryBinding | { completedResult: AssertionPromoteResult };
@@ -120,7 +129,8 @@ export async function preparePromoteRecoveryBinding(
     : createPromoteOperationIntent({ operationId: createShareOperationId(), timestampMs: Date.now(),
       publisherPeerId: opts?.publisherPeerId, confirmationRequired: opts?.confirmBeforeCommit !== undefined,
       accessPolicy: opts?.accessPolicy ?? (seal.privateTripleCount ? 'ownerOnly' : 'public'), allowedPeers: opts?.allowedPeers });
-  return validatePromoteRecoveryBinding({ version: 1, intent, inventoryRequired, sealDigest });
+  return validatePromoteRecoveryBinding({ version: 1, intent, inventoryRequired, sealDigest,
+    ...(operation.kind === 'complete' ? {} : { accessPolicyNamed: namesAccessPolicy(opts) }) });
 }
 
 /** Recheck immutable stored evidence before entering any replay mutation. */

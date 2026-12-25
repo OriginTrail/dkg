@@ -15,9 +15,11 @@ import {
   ASSERTION_AUTHOR_NOT_RESIDENT_CODE,
   ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE,
   PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE,
+  RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE,
+  isRfc64LegacySwmBoundaryRetirementInProgressError,
   USER_AUTHORED_TRUST_LEVEL_CODE,
 } from '@origintrail-official/dkg-core';
-import { PUBLISH_PRICING_POLICY_UPDATE_UNSUPPORTED_CODE, SUB_GRAPH_NOT_FOUND_CODE } from '@origintrail-official/dkg-publisher';
+import { PUBLISH_PRICING_POLICY_UPDATE_UNSUPPORTED_CODE, SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE, SUB_GRAPH_NOT_FOUND_CODE } from '@origintrail-official/dkg-publisher';
 import {
   isPayloadTooLargeError,
   jsonResponse,
@@ -58,6 +60,84 @@ export function respondRetryablePublishAuthorityError(
   })}\n`);
   jsonResponse(res, 503, { code: e.code, error: sanitizeRpcMessage(message), retryable: true },
     undefined, { 'Retry-After': PUBLISH_AUTHORITY_RETRY_AFTER_SECONDS });
+  return true;
+}
+
+/** Seconds a client waits before sending a publish again that the node has already held back for its own bound. */
+const PUBLISH_STAGING_RETRY_AFTER_SECONDS = '5';
+
+/**
+ * A publish of a new version that still met the fence of a legacy Shared
+ * Working Memory retirement after its staging had waited for it. Staging comes
+ * before the chain, so the same publish may be sent again (the async lane
+ * retries it as `workspace_unavailable`). The refusal's own message is written
+ * for the log; the client gets one that says what to do. A publish that gave
+ * way to a share which arrived while it waited says that instead. A publish that
+ * met another one of the same asset, also a queued one whose transaction is open,
+ * is answered the same way.
+ */
+export function classifyPublishStagingFence(
+  e: unknown,
+): { code: string; error: string; retryable: boolean; existingJobId?: string } | undefined {
+  if (e instanceof LiftJobPendingChainProofError) {
+    return { code: e.code, error: e.message, retryable: e.retryable, existingJobId: e.existingJobId };
+  }
+  const { code, message } = (e ?? {}) as { code?: unknown; message?: string };
+  if (code === 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS') return { code, error: String(message), retryable: true };
+  if (!isRfc64LegacySwmBoundaryRetirementInProgressError(e)) return undefined;
+  if (gaveWayToShare(e)) {
+    return {
+      code: RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE,
+      error: 'The asset was shared again while this publish waited for the node, so this publish has not started '
+        + 'and nothing was sent to the chain for it. Send the same publish again to publish the newer content.',
+      retryable: true,
+    };
+  }
+  return {
+    code: RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE,
+    error: 'The node is still applying earlier changes to Shared Memory, so this publish has not started '
+      + 'and nothing was sent to the chain for it. Send the same publish again.',
+    retryable: true,
+  };
+}
+
+/** Whether the staging gave way to a share of the same asset (the publisher's `KnowledgeAssetSharedDuringStagingError`). */
+function gaveWayToShare(e: unknown): boolean {
+  return (e as { sharedDuringWait?: unknown }).sharedDuringWait === true;
+}
+
+/**
+ * Answers {@link classifyPublishStagingFence} as a 503; `context` names the
+ * publish in the daemon log. An update carries its content in the request
+ * (`carriesContent`), so repeating one that gave way to a share would replace
+ * that newer share: this is a 409 that leaves the choice to the caller, with
+ * `PUBLISH_INTENT_STALE` because the fence's own code means "send it again".
+ */
+export function respondPublishStagingFence(
+  res: RequestContext["res"],
+  e: unknown,
+  context: Readonly<Record<string, string | undefined>>,
+  options: { carriesContent?: boolean } = {},
+): boolean {
+  const body = classifyPublishStagingFence(e);
+  if (body === undefined) return false;
+  process.stderr.write(`[DKG-Daemon] ${JSON.stringify({
+    event: 'knowledge_asset_publish_staging_fenced',
+    code: body.code,
+    cause: optionalErrorString(e as object, 'message'),
+    ...context,
+  })}\n`);
+  if (options.carriesContent && gaveWayToShare(e)) {
+    jsonResponse(res, 409, {
+      code: 'PUBLISH_INTENT_STALE',
+      error: 'The asset was shared again while this update waited for the node, so this update has not started '
+        + 'and nothing was sent to the chain for it. Sending the same update again replaces that newer share '
+        + 'with the content of the update.',
+      retryable: false,
+    });
+    return true;
+  }
+  jsonResponse(res, 503, body, undefined, body.retryable ? { 'Retry-After': PUBLISH_STAGING_RETRY_AFTER_SECONDS } : {});
   return true;
 }
 
@@ -137,19 +217,49 @@ const ASSERTION_CODE_STATUS: ReadonlyMap<string, number> = new Map([
   ['KA_RESERVED_ID_MISMATCH', 409],
   ['ASSERTION_EMPTY', 409],
   ['KA_WM_LIFECYCLE_REQUIRED', 409],
+  // A discard of a name that has no record and no contents.
+  ['KA_NOT_FOUND', 404],
   ['KA_WM_LIFECYCLE_CORRUPT', 500],
-  // A write into a sub-graph that neither this node nor the graph's peers it asked hold (#3293).
+  // A write into a sub-graph that neither this node nor the graph's owner holds (#3293).
   [SUB_GRAPH_NOT_FOUND_CODE, 400],
   // Trust metadata is protocol-generated; a write that carries it is the caller's error.
   [USER_AUTHORED_TRUST_LEVEL_CODE, 400],
 ]);
 
+/** Seconds until the node asks again for a sub-graph it has just asked for (`SUB_GRAPH_RESOLUTION_MISS_COOLDOWN_MS`). */
+const SUB_GRAPH_LOOKUP_RETRY_AFTER_SECONDS = '30';
+
+/**
+ * A write into a sub-graph this node does not know, while the owner of its
+ * graph is still being looked up or could not be reached. The sub-graph may
+ * exist, so this is a retryable 503, never the 400 that says to create it.
+ */
+function classifySubGraphLookupUnavailable(e: any): AssertionFailureResponse | undefined {
+  if (e?.code !== SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE) return undefined;
+  return { status: 503, partialDisposition: 'unavailable', body: { error: e.message, code: e.code, retryable: true },
+    headers: { 'Retry-After': SUB_GRAPH_LOOKUP_RETRY_AFTER_SECONDS } };
+}
+
+/** Answers {@link classifySubGraphLookupUnavailable}; false when `e` is something else. */
+export function respondSubGraphLookupUnavailable(res: RequestContext["res"], e: unknown): boolean {
+  const failure = classifySubGraphLookupUnavailable(e);
+  if (failure === undefined) return false;
+  jsonResponse(res, failure.status, failure.body, undefined, failure.headers);
+  return true;
+}
+
 /** Shared typed lifecycle classification; callers retain route-specific recovery. */
 export function respondAssertionCodeError(res: RequestContext["res"], e: any): boolean {
+  if (respondSubGraphLookupUnavailable(res, e)) return true;
   const status = ASSERTION_CODE_STATUS.get(e?.code);
   if (status === undefined) return false;
   jsonResponse(res, status, { error: e.message, code: e.code });
   return true;
+}
+
+/** Only the refusal of a write into a sub-graph this node does not know: the 400 that says to create it, or the 503 above. */
+export function respondSubGraphRefusal(res: RequestContext["res"], e: any): boolean {
+  return (e?.code === SUB_GRAPH_NOT_FOUND_CODE || e?.code === SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE) && respondAssertionCodeError(res, e);
 }
 
 /**
@@ -157,6 +267,9 @@ export function respondAssertionCodeError(res: RequestContext["res"], e: any): b
  * VM publishing keeps its own mapping so chain failures remain server errors.
  */
 export function classifyAssertionError(e: any, context?: PromoteRecoveryContext): AssertionFailureResponse {
+  if ((context?.phase === 'wm-discard' || context?.phase === 'wm-import-file') && e?.code === 'LEGACY_KA_READ_ONLY') {
+    return { status: 409, body: { error: e.message, code: e.code } };
+  }
   const recovery = classifyPromoteRecoveryError(e, context);
   if (recovery) return recovery;
   const failure = classifyAssertionErrorBody(e);
@@ -182,6 +295,8 @@ function classifyAssertionErrorBody(e: any): AssertionFailureResponse {
     return { status: unconfirmed ? 503 : 409, body: { error: e.message, code: e.code,
       curatorDelivery: unconfirmed ? 'unconfirmed' : 'rejected', contextGraphId: e.contextGraphId } };
   }
+  const lookup = classifySubGraphLookupUnavailable(e);
+  if (lookup) return lookup;
   const status = ASSERTION_CODE_STATUS.get(e?.code);
   if (status !== undefined) return { status, body: { error: e.message, code: e.code } };
   const reconcile = classifyReconcileUnavailable(e);

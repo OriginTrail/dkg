@@ -529,6 +529,7 @@ import {
   type ContextGraphReadAuthorityDecision,
 } from './context-graph-read-authority.js';
 
+import { createStartStoreRead } from './start-store-read.js';
 import { deterministicStartupJitterMs, scheduleAfterStartupJitter } from './startup-jitter.js';
 import {
   projectContextGraphDormancy,
@@ -1463,18 +1464,22 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     });
   }
 
-  async start(this: DKGAgent): Promise<void> {
+  /**
+   * `signal` ends the wait for a slow store before the network is up, and the
+   * start with it. The rest of the start doesn't watch it: use `stop()` after.
+   */
+  async start(this: DKGAgent, options: { readonly signal?: AbortSignal } = {}): Promise<void> {
     backgroundWorkRetirementOf(this).assertCanReopen();
     if (this.started) return;
     bindSyncScheduler(this, resolveAgentSyncGlobalBackpressure(this.config));
     try {
-      await LifecycleSyncMethods.prototype.startBoundAgent.call(this);
+      await LifecycleSyncMethods.prototype.startBoundAgent.call(this, options.signal);
     } finally {
       if (!this.started) releaseSyncScheduler(this);
     }
   }
 
-  private async startBoundAgent(this: DKGAgent): Promise<void> {
+  private async startBoundAgent(this: DKGAgent, startSignal: AbortSignal | undefined): Promise<void> {
     this.storageACKRegistrationRuntime.retireCurrentGeneration();
     this.chain.contextGraphAuthorityIndexSnapshots?.open();
     // Validate and capture the substrate before persistence/network startup.
@@ -1521,6 +1526,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           this.rfc64PersistenceV1.rootPath,
           this.store,
           { onFenceEvent: rfc64LegacySwmFenceEventLoggerV1(this.log, ctx) },
+          createStartStoreRead({
+            backend: this.config.storeConfig?.backend,
+            signal: startSignal,
+            warn: (message) => this.log.warn(ctx, message),
+          }),
         );
         await reconcileRfc64CatalogAuthorityPlanV1(
           this.rfc64PersistenceV1,
@@ -5492,7 +5502,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           await this.store.dropGraph(op.graph);
           if (op.op === 'upsert') {
             await this.insertSyncedQuadsAndInvalidateListCache(op.quads, {
-              priority: 'background', source: 'agent.changelogSync.apply',
+              priority: 'background', source: 'agent.changelogSync.apply', fromPeerId: remotePeerId,
             });
             if (op.graph.endsWith('/_meta')) insertedMetaTriples += op.quads.length;
             else insertedDataTriples += op.quads.length;

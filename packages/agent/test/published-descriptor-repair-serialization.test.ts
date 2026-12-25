@@ -33,7 +33,7 @@ describe('repair and the real agent draft writer share their lifecycle lock', ()
     const entered = gate(); const release = gate();
     const before = await h.all();
     const read = h.chain.readKnowledgeAssetVersionSnapshot;
-    const insert = h.store.insert.bind(h.store);
+    const replaceSubject = h.store.replaceSubject!.bind(h.store);
     let writerReachedStore = false;
     let proofReachedChain = false;
     read.mockImplementation(async () => {
@@ -41,12 +41,12 @@ describe('repair and the real agent draft writer share their lifecycle lock', ()
       if (first === 'repair') { entered.release(); await release.held; }
       return h.snapshot;
     });
-    vi.spyOn(h.store, 'insert').mockImplementation(async quads => {
+    vi.spyOn(h.store, 'replaceSubject').mockImplementation(async (graph, subject, quads, options) => {
       if (quads.some(q => q.subject === h.subject && q.predicate === DKG + 'state' && q.object === '"created"')) {
         writerReachedStore = true;
         if (first === 'writer') { entered.release(); await release.held; }
       }
-      return insert(quads);
+      return replaceSubject(graph, subject, quads, options);
     });
     const repair = () => agent.repairPublishedKnowledgeAssetDescriptor({ ...input, dryRun: false });
     const create = () => agent.assertion.create(h.input.contextGraphId, h.input.name, { agentAddress: author });

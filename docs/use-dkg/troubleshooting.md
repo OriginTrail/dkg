@@ -52,7 +52,10 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9200/api/agent/identity
   of your own should do the same. If the answer stays, check the node's RPC
   endpoints. From 10.2.5, a shared-memory query of a graph that is public on-chain
   can also get it shortly after a start or a new subscription, while the node is
-  still loading that graph.
+  still loading that graph. From 10.2.6 this includes a saved graph that still
+  waits to be picked up after a start. A node picks up 64 graphs at a time.
+  `maxRehydratedContextGraphSubscriptions` in its config sets another number,
+  and `0` means no limit.
 - To see whether admission, the store or the workers are slow, read the
   `async_admission_usage` line in `dkg logs`. The daemon writes it every five
   minutes. How to read it: [Monitor Store and Queue Pressure](backpressure-observability.md).

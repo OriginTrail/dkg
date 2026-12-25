@@ -6,7 +6,7 @@ import { TypedEventBus, generateEd25519Keypair, assertionLifecycleUri, contextGr
   ASSERTION_SEAL_PREDICATES, SwmGossipPayloadTooLargeError } from '@origintrail-official/dkg-core';
 import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher, TripleStoreAsyncPromoteQueue, getPromoteFailureDisposition } from '../src/index.js';
-import { storeKnowledgeAssetOperationPublicQuads, storeKnowledgeAssetWorkspaceHead } from '../src/workspace-resolution.js';
+import { resolveKnowledgeAssetWorkspaceHead, storeKnowledgeAssetOperationPublicQuads, storeKnowledgeAssetWorkspaceHead } from '../src/workspace-resolution.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 const CG = 'bound-mutation', NAME = 'asset', AUTHOR = `0x${'11'.repeat(20)}`;
 const triples = [{subject:'urn:asset',predicate:'urn:value',object:'"original"'}];
@@ -109,7 +109,9 @@ describe('bound ownership extends the publisher lifecycle mutation fence', () =>
     expect(await store.countQuads(seal.sharedGraphUri)).toBe(0);
     const job = await queue.enqueueAndClaim(request, 'owner');
     await publisher.assertionPromote(CG, NAME, AUTHOR, { recoveryBinding: request.recoveryBinding });
-    expect(await publisher.prepareAssertionPromoteRecovery(CG, NAME, AUTHOR, undefined, true, preflight)).toEqual(request.recoveryBinding);
+    // A stored operation does not say who named its access policy. The access of its private part was recorded with it.
+    expect(await publisher.prepareAssertionPromoteRecovery(CG, NAME, AUTHOR, undefined, true, preflight))
+      .toEqual({ ...request.recoveryBinding, accessPolicyNamed: undefined });
     expect(preflight).toHaveBeenCalledTimes(1);
     expect((await queue.getStatus(job.jobId))?.request.recoveryBinding).toEqual(request.recoveryBinding);
   });
@@ -318,6 +320,15 @@ describe('a refused draft change names the recovery check that failed (#2902)', 
     await storeKnowledgeAssetOperationPublicQuads({ ...other, quads: seal.publicQuads, publisherPeerId: 'test-peer' });
     await storeKnowledgeAssetWorkspaceHead(other);
   }
+  /** A sync adds a newer record of the same share under another id. The head then names both and selects the newer one. */
+  async function addEqualShare({ store, seal, head, operationId }: Shared) {
+    const asset = { store, graphManager: new GraphManager(store), contextGraphId: CG, kaUal: seal.kaUal };
+    const { publisherPeerId, accessPolicy, allowedPeers } = (await resolveKnowledgeAssetWorkspaceHead(asset))!;
+    await storeKnowledgeAssetOperationPublicQuads({ ...asset, assertionVersion: '1', shareOperationId: 'equal-share', quads: seal.publicQuads,
+      publisherPeerId, accessPolicy, allowedPeers, timestamp: new Date(Date.now() + 60_000) });
+    await store.insert([{ graph: swmMeta, subject: head, predicate: `${DKG}shareOperationId`, object: '"equal-share"' }]);
+    expect((await resolveKnowledgeAssetWorkspaceHead(asset))!.operationAliases.map(alias => alias.shareOperationId)).toEqual(['equal-share', operationId]);
+  }
   const integer = (value: number) => `"${value}"^^<http://www.w3.org/2001/XMLSchema#integer>`;
   const consumePointer = async ({ store }: Shared) => {
     await drop(store, meta, lifecycle, `${DKG}shareOperationId`);
@@ -353,6 +364,10 @@ describe('a refused draft change names the recovery check that failed (#2902)', 
     ['the operation record is gone', 'share-tail-corrupt', f => drop(f.store, swmMeta, f.record)],
     ['an intact record and SWM head are not of the sealed version', 'share-tail-mismatch',
       f => replace(f.store, meta, activeSeal, ASSERTION_SEAL_PREDICATES.ASSERTION_VERSION, integer(2))],
+    ['the recorded share is not the selected one of an SWM head that is not of the sealed version', 'share-tail-mismatch', async f => {
+      await addEqualShare(f);
+      await replace(f.store, meta, activeSeal, ASSERTION_SEAL_PREDICATES.ASSERTION_VERSION, integer(2));
+    }],
   ])('when %s: %s', async (_case, recoveryReason, damage) => {
     const f = await shared();
     await damage(f);

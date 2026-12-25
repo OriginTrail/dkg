@@ -12,12 +12,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import { createMulticall3, MULTICALL3_ADDRESS } from '../src/evm-multicall-wire.js';
 import { _resetRpcFailoverStatsForTest, _setRpcFailoverClockForTest } from '../src/rpc-failover-log.js';
+import { withRpcRequestContext } from '../src/rpc-request-transport.js';
 import { isTransientRpcTransportFailureWithoutTransaction } from '../src/chain-rpc-transport-error.js';
 import { MULTICALL3_RUNTIME_CODE } from './fixtures/multicall3-runtime-code.js';
 import {
   CHAIN_ID_HEX, createLoopbackJsonRpcTestHarness, sendJsonRpcError, sendJsonRpcResult, type LoopbackJsonRpcRequest,
 } from './loopback-rpc-harness.js';
 import { minimalConfig, NAME_HASH, resolverInternals } from './context-graph-name-hash-reverse-resolution.fixtures.js';
+
+// Half a second instead of four for the endpoints that never answer.
+vi.mock('../src/evm-adapter-constants.js', async (original) => ({
+  ...await original<typeof import('../src/evm-adapter-constants.js')>(),
+  CONTEXT_GRAPH_NAME_HASH_LATE_COUNTER_WAIT_MS: 500,
+}));
 
 const STORAGE = '0x00000000000000000000000000000000000000c6';
 const HEAD = 100;
@@ -39,6 +46,12 @@ interface Endpoint {
   refuse?: Refusal;
   /** It answers everything but the request for all names. */
   refuseTogether?: boolean;
+  /** So many reads of one name come from a server behind this address that is a block behind and lacks the newest graph. */
+  laggingNameReads?: number;
+  /** Those servers also answer the reads of a given block, which they don't have yet. */
+  lagsInGivenBlocks?: boolean;
+  /** It leaves the creation events of these graphs out of its logs, without an error. */
+  withoutEventsOf?: readonly number[];
   /** It goes down when its counter is read for the n-th time. */
   diesAtCounter?: number;
 }
@@ -69,7 +82,7 @@ afterEach(async () => {
 
 /** A registry with `graphs` graphs, read through `count` endpoints. */
 async function registry(graphs: number, count = 3, { multicall3 = true, headBlock = HEAD } = {}) {
-  const chain = { graphs, names: new Map<number, string>(), logScans: 0 };
+  const chain = { graphs, names: new Map<number, string>(), logScans: 0, afterNames: undefined as (() => void) | undefined };
   const endpoints: Endpoint[] = [];
   const word = (value: bigint | number) => ethers.toBeHex(value, 32);
   const known = (endpoint: Endpoint) => endpoint.graphs ?? chain.graphs;
@@ -89,6 +102,9 @@ async function registry(graphs: number, count = 3, { multicall3 = true, headBloc
       const head = endpoint.graphs === undefined ? headBlock : headBlock - 1;
       if (first?.data === COUNTER && second === 'latest' && ++counterReads === endpoint.diesAtCounter) endpoint.refuse = down;
       if (endpoint.refuse) return endpoint.refuse(response, call);
+      if (chain.afterNames && ((call.method === 'eth_getLogs' && Number(first.toBlock) >= 95) || (call.method === 'eth_call' && first.data !== COUNTER))) {
+        response.once('finish', chain.afterNames);
+      }
       switch (call.method) {
         case 'eth_chainId': return answer(CHAIN_ID_HEX);
         case 'eth_blockNumber': return answer(ethers.toQuantity(head));
@@ -106,7 +122,14 @@ async function registry(graphs: number, count = 3, { multicall3 = true, headBloc
           });
         }
         case 'eth_call': {
-          if (first.to.toLowerCase() === STORAGE) return answer(view(endpoint, first.data));
+          if (first.to.toLowerCase() === STORAGE) {
+            if (first.data !== COUNTER && endpoint.laggingNameReads && (second === 'latest' || endpoint.lagsInGivenBlocks)) {
+              endpoint.laggingNameReads -= 1;
+              if (second !== 'latest') return sendJsonRpcError(response, call, -32000, 'header not found');
+              return answer(view({ ...endpoint, graphs: chain.graphs - 1 }, first.data));
+            }
+            return answer(view(endpoint, first.data));
+          }
           if (endpoint.refuseTogether) return down(response, call);
           const [calls] = multicallInterface.decodeFunctionData('aggregate3', first.data);
           return answer(multicallInterface.encodeFunctionResult('aggregate3', [
@@ -118,7 +141,7 @@ async function registry(graphs: number, count = 3, { multicall3 = true, headBloc
           const [topic, , , name] = first.topics as (string | null)[];
           if (Number(first.fromBlock) > 95 || Number(first.toBlock) < 95) return answer([]);
           return answer(Array.from({ length: known(endpoint) }, (_, at) => BigInt(at + 1))
-            .filter((id) => name == null || nameAt(endpoint, id) === name)
+            .filter((id) => !endpoint.withoutEventsOf?.includes(Number(id)) && (name == null || nameAt(endpoint, id) === name))
             .map((id) => ({
               address: STORAGE, topics: [topic, word(id), word(1), nameAt(endpoint, id)], data: '0x',
               blockNumber: '0x5f', blockHash: word(96), transactionHash: word(id), transactionIndex: '0x0',
@@ -163,6 +186,33 @@ describe('Context Graph name lookup without an answer from every endpoint', () =
       await expect(r.lookupMany([nameOf(3), nameOf(4), NAME_HASH]))
         .resolves.toEqual(new Map([[nameOf(3), 3n], [nameOf(4), 4n], [NAME_HASH, null]]));
       expect(r.chain.logScans > 0).toBe(scans);
+    });
+
+    it('answers from two of three endpoints when the third takes requests and never answers', async () => {
+      const r = await registry(graphs, 3, options);
+      r.endpoints[2]!.refuse = (response, call) => {
+        if (call.method === 'eth_chainId') sendJsonRpcResult(response, call, CHAIN_ID_HEX);
+      };
+
+      await expect(r.lookupMany([nameOf(graphs), NAME_HASH]))
+        .resolves.toEqual(new Map([[nameOf(graphs), BigInt(graphs)], [NAME_HASH, null]]));
+    }, 20_000);
+
+    it.each(['lookup', 'lookupMany'] as const)('names every graph with the name or gives no answer, when one is added during the %s', async (how) => {
+      const last = graphs + 1;
+      const r = await registry(last, 1, options);
+      for (const id of [last - 1, last, last + 1]) r.chain.names.set(id, NAME_HASH);
+      const ask = (): Promise<unknown> => how === 'lookup' ? r.lookup(NAME_HASH) : r.lookupMany([NAME_HASH]);
+      const several = (...ids: number[]) => ({ code: 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS', contextGraphIds: ids.map(String) });
+      await expect(ask()).rejects.toMatchObject(several(last - 1, last));
+
+      r.fence.invalidate();
+      r.chain.afterNames = () => { r.chain.graphs = last + 1; };
+      const error = await ask().catch((reason: unknown) => reason) as Error;
+      expect(error.message).toMatch(new RegExp(`from ${last} to ${last + 1}`));
+      expect(error).not.toHaveProperty('contextGraphIds');
+
+      await expect(ask()).rejects.toMatchObject(several(last - 1, last, last + 1));
     });
 
     it('gives no answer from one of three, one of two or none of one', async () => {
@@ -228,6 +278,25 @@ describe('Context Graph name lookup without an answer from every endpoint', () =
       .rejects.toThrow(/incomplete registry high-water coverage during historical scan; 1 of 2 backends responded, need 2/);
   });
 
+  it.each([
+    ['one of several graphs with the name', [70, 71, 72]],
+    ['the only graph with the name', [72]],
+    ['a graph with another name', [70]],
+  ])('gives no answer from logs that lack %s', async (_case, named) => {
+    const r = await registry(75, 1, { multicall3: false });
+    for (const id of named) r.chain.names.set(id, NAME_HASH);
+    r.endpoints[0]!.withoutEventsOf = [72];
+
+    const error = await r.lookupMany([NAME_HASH]).catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ message: expect.stringMatching(/has 75 Context Graphs, but the creation events of only 74 came back/) });
+    expect(error).not.toHaveProperty('contextGraphIds');
+
+    r.endpoints[0]!.withoutEventsOf = undefined;
+    const answer = r.lookupMany([NAME_HASH]);
+    if (named.length > 1) await expect(answer).rejects.toMatchObject({ contextGraphIds: named.map(String) });
+    else await expect(answer).resolves.toEqual(new Map([[NAME_HASH, BigInt(named[0]!)]]));
+  });
+
   describe('on a chain with more blocks than the log scan may read', () => {
     const headBlock = 100_000_000;
     const tooFew = async (r: Registry, message: RegExp) => {
@@ -267,7 +336,10 @@ describe('Context Graph name lookup without an answer from every endpoint', () =
 
     it('still says that the scan is too long when every endpoint answers', async () => {
       const r = await registry(75, 3, { multicall3: false, headBlock });
-      await expect(r.lookup(NAME_HASH)).rejects.toThrow(/historical ContextGraphCreated scan would need \d+ eth_getLogs calls/);
+      await expect(withRpcRequestContext({ requestClass: 'background' }, () => r.lookup(NAME_HASH)))
+        .rejects.toThrow(/historical ContextGraphCreated scan would need \d+ eth_getLogs calls/);
+      // Somebody who waits for the answer gets it from single reads.
+      await expect(r.lookup(NAME_HASH)).resolves.toBeNull();
     });
   });
 
@@ -348,6 +420,65 @@ describe('Context Graph name lookup without an answer from every endpoint', () =
     r.endpoints[2]!.refuse = undefined;
     r.chain.graphs = graphs;
     await expect(r.lookupMany([NAME_HASH])).resolves.toEqual(new Map([[NAME_HASH, null]]));
+  });
+
+  describe('while a server behind an RPC address lacks the newest graph', () => {
+    const newest = 5;
+    const lagging = async (count: number, settings: Partial<Endpoint>) => {
+      const r = await registry(newest, count, { multicall3: false });
+      // Graphs 1 and 2 have no name at all.
+      for (const id of [1, 2]) r.chain.names.set(id, ethers.ZeroHash);
+      Object.assign(r.endpoints[0]!, settings);
+      return r;
+    };
+
+    it.each([1, 3])('reads its name again in a block that has the graph (%i endpoints)', async (count) => {
+      const r = await lagging(count, { laggingNameReads: newest });
+      await expect(r.lookupMany([nameOf(newest), NAME_HASH]))
+        .resolves.toEqual(new Map([[nameOf(newest), BigInt(newest)], [NAME_HASH, null]]));
+    });
+
+    it('gives no answer when it is the only endpoint and has no newer block, and answers the next lookup', async () => {
+      const r = await lagging(1, { laggingNameReads: 100, lagsInGivenBlocks: true });
+      await expect(r.lookupMany([nameOf(newest)])).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_NAME_HASH_OVERTAKEN' });
+      expect(r.fence.currentSlotRevision).toBe(0);
+
+      r.endpoints[0]!.laggingNameReads = 0;
+      await expect(r.lookupMany([nameOf(newest)])).resolves.toEqual(new Map([[nameOf(newest), BigInt(newest)]]));
+    });
+
+    it('answers from the other two of three endpoints', async () => {
+      const r = await lagging(3, { laggingNameReads: 1_000, lagsInGivenBlocks: true });
+      await expect(r.lookupMany([nameOf(newest), NAME_HASH]))
+        .resolves.toEqual(new Map([[nameOf(newest), BigInt(newest)], [NAME_HASH, null]]));
+    });
+
+    it('counts an endpoint that goes down before the second read as one without an answer', async () => {
+      const r = await lagging(1, { diesAtCounter: undefined });
+      r.endpoints[0]!.refuse = (response, call) => {
+        if (call.method === 'eth_blockNumber') return down(response, call);
+        const [first, second] = call.params as [any, any];
+        if (call.method === 'eth_chainId') return sendJsonRpcResult(response, call, CHAIN_ID_HEX);
+        if (call.method === 'eth_getBlockByNumber') {
+          return sendJsonRpcResult(response, call, {
+            number: ethers.toQuantity(HEAD), hash: nameOf(1), parentHash: nameOf(2), timestamp: '0x1', nonce: '0x0000000000000000',
+            difficulty: '0x0', gasLimit: '0x1', gasUsed: '0x0', miner: ethers.ZeroAddress, extraData: '0x', transactions: [],
+          });
+        }
+        if (call.method === 'eth_getCode') return sendJsonRpcResult(response, call, second === undefined ? '0x1234' : '0x');
+        return sendJsonRpcResult(response, call, first.data === COUNTER ? ethers.toBeHex(1, 32) : ethers.ZeroHash);
+      };
+      await expect(r.lookupMany([NAME_HASH])).rejects.toMatchObject({ code: 'RPC_ENDPOINT_MAJORITY_UNAVAILABLE' });
+    });
+
+    it('answers every lookup among graphs that have no name', async () => {
+      const r = await lagging(2, {});
+      for (let id = 1; id <= newest; id += 1) r.chain.names.set(id, ethers.ZeroHash);
+      for (let lookup = 0; lookup < 3; lookup += 1) {
+        await expect(r.lookupMany([NAME_HASH])).resolves.toEqual(new Map([[NAME_HASH, null]]));
+        r.fence.invalidate();
+      }
+    });
   });
 
   it('says what to do without naming an endpoint, and names the silent ones once in the log', async () => {

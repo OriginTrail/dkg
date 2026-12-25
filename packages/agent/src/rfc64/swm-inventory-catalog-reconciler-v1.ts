@@ -112,7 +112,9 @@ export async function prepareRfc64SwmInventoryCatalogTargetV1(
     bucketCount: '1',
   }) as AuthorCatalogScopeV1;
   const assets = await mapWithConcurrencyAbortAndDrain(
-    rows,
+    // A catalog carries public content and has no form for a share without any. Such a row is left
+    // out, so that the author's other shares are still listed.
+    rows.filter((row) => row.publicTripleCount !== '0'),
     resolveConcurrencyV1(input.resolveConcurrency),
     async (row, _index, signal): Promise<Rfc64PublicCatalogSuccessorAssetInputV1> => {
       let resolved: Rfc64PublicCatalogSuccessorAssetInputV1;
@@ -140,6 +142,16 @@ export async function prepareRfc64SwmInventoryCatalogTargetV1(
     catalogScope,
     assets: Object.freeze(assets),
   });
+}
+
+/** The rows of a snapshot, flat or in pages, with the digest of the head that signs them. */
+export function catalogSnapshotRowsV1(source: PrepareRfc64SwmInventoryCatalogTargetInputV1['snapshot']): Readonly<{
+  head: Readonly<{ objectDigest: string }>;
+  rows: readonly Readonly<SwmAuthorInventoryRowV1>[];
+}> {
+  if (!('pages' in source)) return source;
+  const { objectDigest, payload } = parsePagedInventoryHead(source.head);
+  return { head: { objectDigest }, rows: verifyPagedCatalogRows(payload.namespace, payload.root, source.pages) };
 }
 
 function checkCatalogCapacity(count: number): void {

@@ -255,7 +255,7 @@ describe('RandomSamplingProver — mid-period update (content pinning)', () => {
       _content: Uint8Array,
       _proof: Uint8Array[],
     ) => {
-      throw new MerkleRootMismatchError('0xbad', '0xexpected');
+      throw new MerkleRootMismatchError(`0x${'00'.repeat(32)}`, `0x${Buffer.from(root).toString('hex')}`);
     });
     const challenge = makeChallenge({
       knowledgeAssetId: fixture.kaId,

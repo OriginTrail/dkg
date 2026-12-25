@@ -23,7 +23,8 @@ export function versionGapError(kaUal: string, sealVersion: bigint | string | nu
   const recovery = sealed > requiredVersion
     ? 'Re-open the draft with wm/pull-from (layer "swm" keeps the shared content), then finalize and share it again.'
     : 'The published version has moved on since this draft was finalized: re-base it with wm/pull-from '
-      + '(layer "vm"), re-apply your edits, then finalize and share it again.';
+      + '(layer "vm") and re-apply your edits, or re-open the shared content with layer "swm" to replace the '
+      + 'published version with it. Then finalize and share it again.';
   return Object.assign(
     new Error(
       `Cannot publish the update of ${kaUal}: this finalized version is numbered ${sealed}, but the next `

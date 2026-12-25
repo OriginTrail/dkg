@@ -8,6 +8,8 @@ import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot } from 'react-dom/client';
 
+vi.mock('../src/ui/lib/nodeEventStream.js', () => import('./helpers/event-source-stream.js'));
+
 const fetchAgentsMock = vi.fn();
 const fetchConnectionsMock = vi.fn();
 const fetchLocalAgentIntegrationsMock = vi.fn();

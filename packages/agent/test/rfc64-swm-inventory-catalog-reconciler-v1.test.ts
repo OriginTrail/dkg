@@ -64,6 +64,24 @@ const DEPLOYMENT = Object.freeze({
 }) as CatalogSealDeploymentProfileV1;
 
 describe('RFC-64 R1.1 signed SWM inventory to catalog target', () => {
+  it('leaves out a share without public content, and lists the others', async () => {
+    const seals = await Promise.all([1n, 2n].map((n) => authorSeal(n)));
+    const [listed, privateOnly] = seals.map((seal, i) => ({
+      ...inventoryRow(seal!, PROJECTION), assertionCoordinate: `draft-${i}`, shareOperationId: `share-${i}`,
+      ...(i === 1 ? { publicTripleCount: '0', privateTripleCount: '1' } : {}),
+    } as SwmAuthorInventoryRowV1));
+    const resolved: string[] = [];
+    const target = await prepareRfc64SwmInventoryCatalogTargetV1({
+      snapshot: await signedSnapshot([listed!, privateOnly!], AUTHOR_WALLET),
+      resolveAsset: async (row) => {
+        resolved.push(row.kaUal);
+        return { assertionCoordinate: row.assertionCoordinate, projectionBytes: PROJECTION, seal: seals[0]! };
+      },
+    });
+    expect(resolved).toEqual([listed!.kaUal]);
+    expect(target.assets.map(({ seal }) => seal.kaUal)).toEqual([listed!.kaUal]);
+  });
+
   it('stops dispatch and drains admitted siblings before reporting a failed repair', async () => {
     const seals = await Promise.all(Array.from({ length: 10 }, (_, i) => authorSeal(BigInt(i + 1))));
     const rows = seals.map((seal, i) => ({

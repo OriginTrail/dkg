@@ -100,6 +100,8 @@ export interface RpcRequestContext {
   readonly admissionPriority?: RpcRequestAdmissionPriority;
   readonly signal?: AbortSignal;
   readonly responseStallPolicy?: RpcResponseStallPolicy;
+  /** Set by {@link withGroupedContractReads}; nested scopes inherit it, owned and detached work does not. */
+  readonly groupsContractReads?: true;
   /** Set by {@link withRpcRequestTimeout}; nested scopes inherit it. */
   readonly attemptProgress?: RpcAttemptProgress;
 }
@@ -139,8 +141,24 @@ export function withRpcRequestContext<T>(input: RpcRequestContextInput, fn: () =
     ...(admissionPriority === undefined ? {} : { admissionPriority }),
     ...(signal === undefined ? {} : { signal }),
     ...(responseStallPolicy === undefined ? {} : { responseStallPolicy }),
+    ...(parent.groupsContractReads === undefined ? {} : { groupsContractReads: true }),
     ...(parent.attemptProgress === undefined ? {} : { attemptProgress: parent.attemptProgress }),
   }, fn));
+}
+
+/**
+ * Let the batchable views `fn` reads share requests in the foreground class as
+ * well (see `evm-background-read-batching.ts`). For a caller that needs its
+ * answers soon, but asks for so many that one request each is a burden:
+ * background reads already share theirs, under a budget that can hold them
+ * back for longer than such a caller has.
+ *
+ * It changes how a read travels, not what it answers. A shared request serves
+ * several callers, so none of them cancels it; each caller's wait still ends
+ * on its own signals.
+ */
+export function withGroupedContractReads<T>(fn: () => T): T {
+  return rpcRequestContext.run({ ...activeRpcRequestContext(), groupsContractReads: true }, fn);
 }
 
 /**

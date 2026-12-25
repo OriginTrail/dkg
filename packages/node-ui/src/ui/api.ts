@@ -22,6 +22,7 @@ import {
   del,
   requestLongMutation,
 } from './http.js';
+import { describeShareStillRunning } from './share-still-running.js';
 import type { QueryCatalogReadResponse } from '@origintrail-official/dkg-core/query-catalog';
 
 // Re-export the shared transport so existing `../api.js` consumers of these
@@ -406,7 +407,7 @@ export async function createContextGraph(
   name: string,
   description?: string,
   opts?: { allowedAgents?: string[]; accessPolicy?: number; publishPolicy?: number; register?: boolean },
-): Promise<{ created: string; uri: string; registered?: boolean; onChainId?: string; registerError?: string }> {
+): Promise<{ created: string; uri: string; registered?: boolean; onChainId?: string; registerError?: string; registerErrorCode?: string }> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 30_000);
   try {
@@ -435,7 +436,7 @@ export async function createContextGraph(
       const errBody = await res.json().catch(() => ({}));
       throw new Error((errBody as { error?: string })?.error ?? `HTTP ${res.status}`);
     }
-    const result = await res.json() as { created: string; uri: string; registered?: boolean; onChainId?: string; registerError?: string };
+    const result = await res.json() as { created: string; uri: string; registered?: boolean; onChainId?: string; registerError?: string; registerErrorCode?: string };
     invalidateQueryCache(id);
     return result;
   } catch (err: any) {
@@ -1044,8 +1045,7 @@ export const promoteAssertion = (
 //     (already-promoted re-click, discarded draft, or — the rc.12
 //     bug from issue #864 — a transient state where _meta indicates
 //     persistence but the data graph isn't visible yet). Surface that
-//     ambiguity instead of the misleading literal "Promoted 0 triples
-//     to Shared Memory" toast.
+//     instead of a misleading "Promoted 0 triples to Shared Memory" toast.
 //   • An HttpError with `body.code === 'ASSERTION_NOT_PERSISTED'`
 //     (the new 409 from the /promote route) means we caught the
 //     inconsistency on the daemon side. Re-render the daemon's hint
@@ -1053,7 +1053,7 @@ export const promoteAssertion = (
 //     the user understands re-import is the recovery path.
 export type PromoteOutcome =
   | { kind: 'success'; promotedCount: number; message: string }
-  | { kind: 'noop'; message: string }
+  | { kind: 'noop' | 'running'; message: string }
   | { kind: 'not-persisted'; message: string; expectedTripleCount?: number }
   | { kind: 'payload-too-large'; message: string; actualBytes?: number; limitBytes?: number };
 
@@ -1107,7 +1107,7 @@ export function describePromoteError(
       };
     }
   }
-  return null;
+  return describeShareStillRunning(assertionName, err);
 }
 
 // --- File preview ---

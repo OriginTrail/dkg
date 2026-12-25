@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: Apache-2.0
+import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { DEFAULT_CONTROL_GRAPH_URI, knowledgeAssetVmPublishLifecycleKey } from './async-lift-control-plane.js';
+import { LiftJobPendingChainProofError } from './async-lift-publisher-types.js';
+import { hasAutomaticRecoveryExit, isHeldForChainProof } from './async-lift-retry-disposition.js';
+import { isFailedJob, isKnowledgeAssetVmPublishJobRequest } from './async-lift-publisher-utils.js';
+import type { KnowledgeAssetVmPublishRequest, PersistedLiftJob } from './lift-job.js';
+import { LiftJobStoreSelectors } from './lift-job-store-selectors.js';
+
+type PublishedName = Pick<KnowledgeAssetVmPublishRequest, 'contextGraphId' | 'name' | 'subGraphName'> & { readonly agentAddress: string };
+
+/** Every job, in any state, that publishes this asset. */
+export async function readPublishJobs(store: TripleStore, asset: PublishedName, source: string): Promise<PersistedLiftJob[]> {
+  const jobs = new LiftJobStoreSelectors(store, DEFAULT_CONTROL_GRAPH_URI, job => job);
+  // A request that names no author is for the default agent.
+  const keys = [asset.agentAddress, undefined].map(agentAddress => knowledgeAssetVmPublishLifecycleKey({ ...asset, agentAddress }));
+  return (await Promise.all(keys.map(key => jobs.vmPublishCandidates(key, { source })))).flat();
+}
+
+/**
+ * For a publish that has no job itself: throws while a queued publish of the
+ * same version has a transaction out whose fate is open, because a second one
+ * would pay for the same content again.
+ */
+export async function refuseBesideQueuedTransaction(
+  store: TripleStore, asset: PublishedName, assertionVersion: string | number | bigint,
+): Promise<void> {
+  for (const job of await readPublishJobs(store, asset, 'publisher.directPublish.queuedJobs')) {
+    const request = isKnowledgeAssetVmPublishJobRequest(job.request) ? job.request.knowledgeAssetVmPublish : undefined;
+    if (BigInt(request?.assertionVersion ?? 0) !== BigInt(assertionVersion)) continue;
+    const isOpen = isFailedJob(job) ? isHeldForChainProof(job) : job.status === 'broadcast' || job.status === 'included';
+    if (!isOpen) continue;
+    throw new LiftJobPendingChainProofError(
+      `The queued publish ${job.jobId} of "${asset.name}" has sent a transaction that is not settled yet. No second transaction `
+        + 'was sent. The job records the asset as published once the chain confirms it; GET /api/publisher/job shows its state.'
+        + (isFailedJob(job) ? ' If the transaction was dropped, the job can stay held: look the transaction up on chain, then remove '
+          + `the job with "dkg publisher clear-job ${job.jobId} --allow-pending-transaction".` : ''),
+      job.jobId, !isFailedJob(job) || hasAutomaticRecoveryExit(job),
+    );
+  }
+}

@@ -58,7 +58,20 @@ It reports queued and in-flight counts, their limits, oldest ages, rejection cou
 
 The order is `stalled` > `saturated` > `degraded` > `healthy`. A rejection stays visible for 60 seconds, so a short burst is not missed between samples.
 
-On `sync-global` every lane shares one pool. When the pool is full, every lane with queued work reads `saturated`, because its next admission would be refused. A lane with nothing queued stays `healthy`. Those rows carry `stateReasons` (`depth`, `age`, `rejection`, `active_age`), which say which signals fired.
+On `sync-global` the lanes share pools. Most work uses the `general` pool. Two reserves add slots for work that must not wait for a large transfer: `shared-memory`, with a queue of its own, and `control-plane`, whose work waits in the general queue. Each pool is judged against its own limits. When a pool's queue is full, every lane with work waiting in it reads `saturated`, because its next admission would be refused, whatever room the other pools have. A lane with nothing queued stays `healthy`. Those rows carry `stateReasons` (`depth`, `age`, `rejection`, `active_age`), which say which signals fired.
+
+`pools` in the diagnostics shows each pool:
+
+```json
+"totals": { "queued": 20, "queueLimit": 36, "inflight": 10, "inflightLimit": 12 },
+"pools": [
+  { "pool": "general", "queued": 20, "queueLimit": 20, "inflight": 10, "inflightLimit": 10 },
+  { "pool": "shared-memory", "queued": 0, "queueLimit": 16, "inflight": 0, "inflightLimit": 1 },
+  { "pool": "control-plane", "queued": 0, "queueLimit": 0, "inflight": 0, "inflightLimit": 1 }
+]
+```
+
+`totals` and the limits on a lane add all pools together. A lane with waiting work names the queue it was judged on in `poolPressure`. The log lines carry both fields. Busy slots alone never change a state. A pool without a queue (`queueLimit` 0) is full when `inflight` reaches `inflightLimit`; the state shows it only once work is refused.
 
 A state is evidence, not a root cause. A stalled store operation can come from Blazegraph, Oxigraph, the disk or a caller that never finishes. Use the operation summaries and the nearby store log lines to go further.
 
@@ -185,13 +198,14 @@ The scheduler gauges carry `scheduler` and `lane` attributes:
 | Metric | Shows |
 | --- | --- |
 | `dkg.backpressure.queue_depth`, `dkg.backpressure.inflight` | This lane's own waiting and running work |
-| `dkg.backpressure.pressure_depth`, `dkg.backpressure.pressure_inflight` | The counts the lane's state is judged on |
+| `dkg.backpressure.pressure_depth`, `dkg.backpressure.pressure_inflight` | The counts that belong with `queue_limit` and `inflight_limit`. On `sync-global` they add all pools together, and the state is judged on each pool alone (see below) |
 | `dkg.backpressure.queue_limit`, `dkg.backpressure.inflight_limit` | The configured ceilings |
+| `dkg.backpressure.pool_queue_depth`, `dkg.backpressure.pool_queue_limit`, `dkg.backpressure.pool_inflight`, `dkg.backpressure.pool_inflight_limit` | Each `sync-global` pool against its own limits, with a `pool` attribute instead of `lane` |
 | `dkg.backpressure.oldest_queued_age_ms`, `dkg.backpressure.oldest_active_age_ms` | Head-of-line age and oldest running work |
 | `dkg.backpressure.events_total` | Lifecycle and rejection events |
 | `dkg.backpressure.queue_wait_ms`, `dkg.backpressure.active_duration_ms` | Histograms of finished waits and run times |
 
-Compute utilization as `pressure_depth / queue_limit`, not `queue_depth / queue_limit`. On `sync-global` every lane reports the same pool figures, so never sum them across lanes.
+Compute utilization as `pressure_depth / queue_limit`, not `queue_depth / queue_limit`. On `sync-global` compute it as `pool_queue_depth / pool_queue_limit`: the lane figures there count all pools together, so they can look low while one pool is full. Never sum them across lanes. Where the `syncAdmission` setting splits admission into partitions, a lane can fill its own part of the general queue first. `poolPressure` in the diagnostics and the log shows that.
 
 The store scheduler adds `dkg.store.scheduler_queue_wait_ms`, `dkg.store.scheduler_operation_duration_ms` and `dkg.store.scheduler_rejections_total`, labelled by `priority`. The control path's schedulers report `priority="control"`. The async queues add `dkg.async_admission.*`, `dkg.async_queue.*`, `dkg.async_share.*` and `dkg.async_lift.*` instruments; the field reference lists them.
 

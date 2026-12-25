@@ -81,6 +81,9 @@ UI_LOGFILE="$DEVNET_DIR/node-ui.log"
 # stay on the same config -- a split would compile with one solc but execute on
 # another hardfork -- so the path is defined ONCE here and reused by both.
 HARDHAT_CONFIG="hardhat.devnet.config.ts"
+# The PID of the Hardhat node this run of the script has started. It stays empty
+# when the chain was already running: other processes may be using that one.
+HARDHAT_STARTED_PID=""
 NUM_OP_WALLETS=3
 # Hardhat block interval (ms). Without interval mining, Hardhat only mines
 # when a tx arrives → block.number / block.timestamp freeze the moment the
@@ -286,6 +289,7 @@ start_hardhat() {
       process.stdout.write(String(child.pid) + "\n");
     ')
   echo "$hh_pid" > "$pidfile"
+  HARDHAT_STARTED_PID="$hh_pid"
   log "Hardhat node started (PID $hh_pid)"
 
   # Wait for it to be ready
@@ -329,6 +333,57 @@ enable_hardhat_interval_mining() {
   fi
 }
 
+# The deploy command and nothing else, so that a caller can test how it ended
+# without switching `set -e` off for any other step.
+run_hardhat_deploy() {
+  RPC_LOCALHOST="http://127.0.0.1:$HARDHAT_PORT" \
+    npx hardhat deploy --network localhost --config "$HARDHAT_CONFIG" \
+    > "$DEVNET_DIR/hardhat/deploy.log" 2>&1
+}
+
+show_failed_deploy() {
+  log "ERROR: Contract deployment failed. Last lines of $DEVNET_DIR/hardhat/deploy.log:"
+  tail -30 "$DEVNET_DIR/hardhat/deploy.log" >&2
+}
+
+# Stops the node of HARDHAT_STARTED_PID and waits until the process has ended
+# and nothing accepts a connection on the port (curl's exit code 7).
+stop_started_hardhat() {
+  local i answer
+  kill "$HARDHAT_STARTED_PID" 2>/dev/null || true
+  for i in $(seq 1 30); do
+    answer=0
+    curl -s -m 1 -o /dev/null "http://127.0.0.1:$HARDHAT_PORT" || answer=$?
+    if [ "$answer" -eq 7 ] && ! kill -0 "$HARDHAT_STARTED_PID" 2>/dev/null; then
+      rm -f "$DEVNET_DIR/hardhat.pid"
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+# A failed deployment leaves some contracts on the chain, and another one there
+# would put them all at other addresses. So it is tried once more only when this
+# run has started the chain, and on a new chain.
+deploy_again_on_new_chain() {
+  show_failed_deploy
+  [ -n "$HARDHAT_STARTED_PID" ] || exit 1
+  log "Stopping the Hardhat node started just now (PID $HARDHAT_STARTED_PID) to deploy once more on a new one..."
+  if ! stop_started_hardhat; then
+    log "ERROR: Hardhat port $HARDHAT_PORT is still in use. Not deploying again."
+    exit 1
+  fi
+  mv "$DEVNET_DIR/hardhat/deploy.log" "$DEVNET_DIR/hardhat/deploy-1.log"
+  mv "$DEVNET_DIR/hardhat/node.log" "$DEVNET_DIR/hardhat/node-1.log"
+  log "Starting the chain again. The logs of the first attempt are deploy-1.log and node-1.log in $DEVNET_DIR/hardhat"
+  start_hardhat
+  if ! run_hardhat_deploy; then
+    show_failed_deploy
+    exit 1
+  fi
+}
+
 deploy_contracts() {
   local marker="$DEVNET_DIR/hardhat/deployed"
 
@@ -339,9 +394,9 @@ deploy_contracts() {
 
   log "Deploying contracts to local Hardhat node..."
   cd "$REPO_ROOT/packages/evm-module"
-  RPC_LOCALHOST="http://127.0.0.1:$HARDHAT_PORT" \
-    npx hardhat deploy --network localhost --config "$HARDHAT_CONFIG" \
-    > "$DEVNET_DIR/hardhat/deploy.log" 2>&1
+  if ! run_hardhat_deploy; then
+    deploy_again_on_new_chain
+  fi
 
   # Extract Hub address from deployment log
   local hub_addr
@@ -627,12 +682,26 @@ devnet_chain_config_block() {
 EOCHAIN
 }
 
+# The API port of a node: the apiPort of its config.json (addnode can give a
+# node another one, DEVNET_ADDNODE_API_PORT), else API_PORT_BASE + num - 1.
+node_api_port() {
+  local config="$DEVNET_DIR/node$1/config.json" port=""
+  if [ -f "$config" ]; then
+    port=$(NODE_CONFIG="$config" node -e '
+      const { apiPort } = JSON.parse(require("fs").readFileSync(process.env.NODE_CONFIG, "utf8"));
+      if (Number.isInteger(apiPort)) process.stdout.write(String(apiPort));
+    ' 2>/dev/null || true)
+  fi
+  echo "${port:-$((API_PORT_BASE + $1 - 1))}"
+}
+
+# Usage: create_node_config <num> [api port, instead of API_PORT_BASE + num - 1]
 create_node_config() {
   local node_num="$1"
   local node_dir="$DEVNET_DIR/node${node_num}"
   mkdir -p "$node_dir"
 
-  local api_port=$((API_PORT_BASE + node_num - 1))
+  local api_port="${2:-$((API_PORT_BASE + node_num - 1))}"
   local libp2p_port=$((LIBP2P_PORT_BASE + node_num - 1))
   local key_idx=$((node_num - 1))
   local node_role="edge"
@@ -1201,7 +1270,8 @@ start_node() {
 
   # Wait for API to be ready — relay node (1) gets extra time since first boot
   # compiles Solidity contracts which is CPU-intensive.
-  local api_port=$((API_PORT_BASE + node_num - 1))
+  local api_port
+  api_port=$(node_api_port "$node_num")
   local auth_token=""
   local -a auth_args=()
   if [ -f "$DEVNET_DIR/node1/auth.token" ]; then
@@ -1224,7 +1294,7 @@ start_node() {
   local i
   for i in $(seq 1 "$max_wait"); do
     [ -n "$node_pid" ] || node_pid=$(refresh_node_pidfile "$node_num" || true)
-    if curl -sf "${auth_args[@]}" "http://127.0.0.1:$api_port/api/status" > /dev/null 2>&1; then
+    if curl -sf ${auth_args[@]+"${auth_args[@]}"} "http://127.0.0.1:$api_port/api/status" > /dev/null 2>&1; then
       [ -n "$node_pid" ] || node_pid=$(refresh_node_pidfile "$node_num" || true)
       log "Node $node_num ready (PID ${node_pid:-unknown}, API http://127.0.0.1:$api_port)"
       ready=true
@@ -1248,7 +1318,7 @@ start_node() {
   local peer_id=""
   for attempt in $(seq 1 10); do
     local peer_info
-    peer_info=$(curl -sf "${auth_args[@]}" "http://127.0.0.1:$api_port/api/status" 2>/dev/null || echo "{}")
+    peer_info=$(curl -sf ${auth_args[@]+"${auth_args[@]}"} "http://127.0.0.1:$api_port/api/status" 2>/dev/null || echo "{}")
     peer_id=$(echo "$peer_info" | node -e "
       let d=''; process.stdin.on('data',c=>d+=c);
       process.stdin.on('end',()=>{
@@ -2097,7 +2167,7 @@ sweep_ports_for_devnet() {
   local -a ports=("$HARDHAT_PORT")
   local i
   for i in $(seq 1 "$NUM_NODES"); do
-    ports+=("$((API_PORT_BASE + i - 1))")
+    ports+=("$(node_api_port "$i")")
     ports+=("$((LIBP2P_PORT_BASE + i - 1))")
   done
 
@@ -2186,7 +2256,8 @@ cmd_status() {
     [ -d "$node_dir" ] || continue
     local node_num
     node_num=$(basename "$node_dir" | sed 's/node//')
-    local api_port=$((API_PORT_BASE + node_num - 1))
+    local api_port
+    api_port=$(node_api_port "$node_num")
     local pidfile="$node_dir/devnet.pid"
     local pid=""
 
@@ -2249,6 +2320,9 @@ cmd_clean() {
 # Usage: devnet.sh addnode <num> [core|edge]
 #   DEVNET_ADDNODE_CONFIG_OVERRIDES='{"key": value, ...}'  config.json members
 #                                   to set before the node's first start
+#   DEVNET_ADDNODE_API_PORT=<port>  the node's API port, instead of
+#                                   API_PORT_BASE + num - 1; every later
+#                                   command reads it from the node's config.json
 cmd_addnode() {
   local node_num="${2:-}"
   local role="${3:-core}"
@@ -2268,6 +2342,13 @@ cmd_addnode() {
     core|edge) ;;
     *) echo "[devnet] role must be 'core' or 'edge'"; exit 1 ;;
   esac
+  local api_port="${DEVNET_ADDNODE_API_PORT:-}"
+  if [ -n "$api_port" ]; then
+    if ! [[ "$api_port" =~ ^[1-9][0-9]{3,4}$ ]] || [ "$api_port" -lt 1024 ] || [ "$api_port" -gt 65535 ]; then
+      echo "[devnet] DEVNET_ADDNODE_API_PORT must be a whole number from 1024 to 65535; node${node_num} was not started"
+      exit 1
+    fi
+  fi
   local hardhat_pid
   hardhat_pid=$(refresh_hardhat_pidfile || true)
   if [ -z "$hardhat_pid" ]; then
@@ -2295,7 +2376,7 @@ cmd_addnode() {
     esac
     printf '%s\n' "${DEVNET_ADDNODE_MARK_TEXT:-}" > "$DEVNET_DIR/node${node_num}/$DEVNET_ADDNODE_MARK_NAME"
   fi
-  DEVNET_NODE_ROLE_OVERRIDE="$role" create_node_config "$node_num"
+  DEVNET_NODE_ROLE_OVERRIDE="$role" create_node_config "$node_num" "$api_port"
 
   # A test that needs the new node to differ from the first second it runs
   # (the addresses it announces, for one: what a peer has once learnt about a

@@ -55,7 +55,7 @@ Use stable IRIs for entities, predicates with documented meanings, and source id
 
 In a fresh conversation under the same authorized identity, ask the agent to read `atlas-note` from `$CG`, answer only from the retrieved evidence, and identify the source and WM layer. If the relevant relationship is absent, the right result is a missing-evidence report.
 
-WM writes are additive. For an existing shared/published KA, use the [pull-from/edit lifecycle](../use-dkg/knowledge-asset-lifecycle.md#editing-a-published-knowledge-asset); appending a contradictory fact does not replace an earlier value. Discard/recreate a draft only when that replacement is intended.
+WM writes are additive. For an existing shared/published KA, use the [pull-from/edit lifecycle](../use-dkg/knowledge-asset-lifecycle.md#editing-a-published-knowledge-asset); appending a contradictory fact does not replace an earlier value. Discard/recreate a draft only when that replacement is intended. Importing a file again replaces the whole draft; the node refuses it while the asset is finalized, shared or published.
 
 Seal and share only after reviewing the extracted content and destination policy:
 

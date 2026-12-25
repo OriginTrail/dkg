@@ -14,6 +14,9 @@ import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
+
+vi.mock('../src/ui/lib/nodeEventStream.js', () => import('./helpers/event-source-stream.js'));
+
 // The app always renders the panel inside a router (its Details link navigates).
 const inRouter = (el: React.ReactElement) => React.createElement(MemoryRouter, null, el);
 

@@ -112,7 +112,9 @@ describe('DKGAgent assertion promote boundary', () => {
           confirmBeforeCommit: expect.any(Function),
           resolveWorkspaceRecipients: expect.any(Function),
           encryptWorkspacePayload: expect.any(Function),
-          ...(expectedPolicy === undefined ? {} : { accessPolicy: expectedPolicy }),
+          ...(expectedPolicy === undefined ? {} : {
+            accessPolicy: expectedPolicy, accessPolicyNamed: options.accessPolicy !== undefined,
+          }),
           ...(options.allowedPeers === undefined ? {} : { allowedPeers: ['peer-a'] }),
         },
       );

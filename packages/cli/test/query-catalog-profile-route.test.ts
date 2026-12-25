@@ -534,6 +534,26 @@ describe('/api/profile/query-catalog/write', () => {
     });
   });
 
+  it('writes a catalog again whose share has expired', async () => {
+    const agent = fakeCatalogAgent();
+    const first = writeContext(agent);
+    await handleMemoryRoutes(first.context);
+    const { assertionName } = JSON.parse(first.response.body);
+    let state = 'promoted';
+    agent.assertion.history.mockImplementation(async () => ({
+      state, status: 'draft', assertionGraph: agent._test.assertionGraphs.get(assertionName),
+    }));
+    const releaseExpiredShare = vi.fn(async () => { state = 'discarded'; return true; });
+    Object.assign(agent.assertion, { releaseExpiredShare });
+
+    const again = writeContext(agent);
+    await handleMemoryRoutes(again.context);
+
+    expect(releaseExpiredShare).toHaveBeenCalledWith(CONTEXT_GRAPH_ID, assertionName, { subGraphName: 'meta' });
+    expect(agent.assertion.create).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(again.response.body)).toMatchObject({ triplesWritten: catalogWrite().quads.length, alreadyExists: false });
+  });
+
   it('makes an exact retry idempotent and repairs a partial append', async () => {
     const agent = fakeCatalogAgent();
     const first = writeContext(agent);

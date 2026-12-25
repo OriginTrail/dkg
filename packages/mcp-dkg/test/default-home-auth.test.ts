@@ -12,7 +12,9 @@ import { FakeClient, FakeServer } from './harness.js';
 const fixture = vi.hoisted(() => ({ home: '' }));
 vi.mock('node:os', async (original) => {
   const actual = await original<typeof import('node:os')>();
-  return { ...actual, homedir: () => fixture.home, default: { ...actual, homedir: () => fixture.home } };
+  const networkInterfaces = () => ({ en0: [{ family: 'IPv4', address: '192.0.2.44' }] });
+  const stubs = { homedir: () => fixture.home, networkInterfaces };
+  return { ...actual, ...stubs, default: { ...actual, ...stubs } };
 });
 let root: string;
 function write(file: string, contents: string) {
@@ -98,7 +100,9 @@ describe('MCP default node home', () => {
     expect(loadConfig(root)).toMatchObject({ api: 'http://localhost:9300', token: 'development-token' });
   });
 
-  it.each(['https://remote.example:9300', 'http://remote.example:9300', 'http://localhost:9400'])('does not forward automatically discovered credentials to %s', (api) => {
+  it.each([
+    'https://remote.example:9300', 'http://remote.example:9300', 'http://localhost:9400', 'http://192.0.2.45:9300', 'http://192.0.2.44:9400',
+  ])('does not forward automatically discovered credentials to %s', (api) => {
     write(path.join(root, '.dkg/config.json'), '{"apiPort":9300,"contextGraphs":["local-only"]}');
     write(path.join(root, '.dkg/auth.token'), 'local-secret');
     vi.stubEnv('DKG_API', api);
@@ -107,7 +111,9 @@ describe('MCP default node home', () => {
     expect(loadConfig(root)).toMatchObject({ api, token: 'explicit-token', defaultProject: null });
   });
 
-  it.each(['http://localhost:9300', 'http://127.0.0.1:9300', 'http://[::1]:9300'])('permits the same local endpoint %s', (api) => {
+  it.each([
+    'http://localhost:9300', 'http://127.0.0.1:9300', 'http://[::1]:9300', 'http://0.0.0.0:9300', 'http://192.0.2.44:9300',
+  ])('permits the same local endpoint %s', (api) => {
     write(path.join(root, '.dkg/config.json'), '{"apiPort":9300,"contextGraphs":["local-only"]}');
     write(path.join(root, '.dkg/auth.token'), 'local-secret');
     vi.stubEnv('DKG_API', api);

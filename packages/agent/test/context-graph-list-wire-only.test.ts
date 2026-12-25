@@ -89,6 +89,7 @@ function fakeAgent() {
     getContextGraphCurator: async () => undefined,
     isPrivateContextGraph: async (id: string) => id !== PUBLIC_ID,
     curatorDidMatchesChecksumAgent: () => false,
+    localApprovedAgentByCG: new Map<string, string>(),
     callerIsAllowlistedAgentParticipant: async (id: string) => {
       allowlistLookups.push(id);
       return false;

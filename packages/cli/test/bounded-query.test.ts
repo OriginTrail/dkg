@@ -561,27 +561,6 @@ it.each([undefined, 'agent-a', 'legacy-peer', 'agent-b', '0x52908400098527886E0F
   } finally { await store.close(); }
 });
 
-it.each(['complete', 'page'] as const)('never claims a complete %s result after narrowing a graph set', async mode => {
-  const store = new OxigraphStore();
-  try {
-    await store.insert([{ subject: 'urn:vm-only', predicate: 'urn:p', object: '"match"',
-      graph: 'did:dkg:context-graph:test/_verifiable_memory/a' }]);
-    const engine = new DKGQueryEngine(store);
-    const agent = composedAgent({ store, queryEngine: engine, log: { info() {} }, peerId: 'fixture',
-      resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'public',
-        source: 'registered-chain', reason: 'fixture', metadataBootstrap: 'eligible' }),
-      subscribedContextGraphs: new Map() });
-    const read = context(agent, {
-      mode, sparql: 'SELECT ?s WHERE { { ?s <urn:p> ?o } UNION { ?s <urn:q> ?o } } ORDER BY ?s',
-    });
-    await handleBoundedQueryRoutes(read.ctx);
-    expect(read.res.statusCode).toBe(400);
-    expect(JSON.parse(read.res.body).error).toContain('graph rewrite is unsupported');
-    expect(JSON.parse(read.res.body)).not.toHaveProperty('result');
-    expect(JSON.parse(read.res.body)).not.toHaveProperty('resultComplete');
-  } finally { await store.close(); }
-});
-
 it.each(['unknown', 'thrown', 'ontology'] as const)('preserves metadata chain-proof %s without inventing denial', async proof => {
   const execute = vi.fn(async () => ({ bindings: [] }));
   const agent = composedAgent({ queryEngine: { query: execute }, log: { info() {} }, peerId: 'fixture',
@@ -614,30 +593,86 @@ it.each(['unknown', 'thrown', 'ontology'] as const)('preserves metadata chain-pr
 });
 
 
-it.each(['complete', 'page'].flatMap(mode => ['verifiable-memory', 'shared-working-memory'].map(view => ({ mode, view }))))(
-  'rejects an unsupported $view $mode UNION as a client error', async ({ mode, view }) => {
+describe.each([undefined, 'verifiable-memory', 'shared-working-memory'])('a UNION over several graphs (view: %s)', view => {
+  const root = 'did:dkg:context-graph:test';
+  const graphs = view === 'shared-working-memory' ? [`${root}/_shared_memory`, `${root}/_shared_memory/a`, `${root}/_shared_memory/b`]
+    : [root, `${root}/_verifiable_memory/a`, `${root}/_verifiable_memory/b`];
+  const sparql = 'SELECT ?s WHERE { { ?s <urn:p> ?o } UNION { ?s <urn:q> ?o } } ORDER BY ?s';
+  const quad = (name: string, predicate: string, graph: string, object = '"match"') => ({ subject: `urn:${name}`, predicate, object, graph });
+  // One statement in two graphs, and one item that both branches match.
+  const statements = [quad('d', 'urn:p', graphs[0]), quad('b', 'urn:p', graphs[1]), quad('a', 'urn:q', graphs[2]),
+    quad('c', 'urn:p', graphs[0]), quad('c', 'urn:p', graphs[1]), quad('e', 'urn:p', graphs[2]), quad('e', 'urn:q', graphs[2])];
+  const expected = ['urn:a', 'urn:b', 'urn:c', 'urn:c', 'urn:d', 'urn:e', 'urn:e'];
+
+  async function ask(payload: Record<string, unknown>, quads = statements) {
     const store = new OxigraphStore();
-    const root = 'did:dkg:context-graph:test';
-    const prefix = view === 'verifiable-memory' ? `${root}/_verifiable_memory` : `${root}/_shared_memory`;
     try {
-      await store.insert(['a', 'b'].map(id => ({ subject: `urn:${id}`, predicate: 'urn:p', object: '"match"', graph: `${prefix}/${id}` })));
-      const engine = new DKGQueryEngine(store);
-      const agent = composedAgent({ queryEngine: engine, store, log: { info() {} }, peerId: 'fixture',
+      await store.insert([...quads, quad('outside', 'urn:p', 'did:dkg:context-graph:other')]);
+      const agent = composedAgent({ store, queryEngine: new DKGQueryEngine(store), log: { info() {} }, peerId: 'fixture',
         resolveSharedMemoryReadAdmission: async () => ({ outcome: 'allowed' }),
-        resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'public', source: 'registered-chain', reason: 'fixture', metadataBootstrap: 'eligible' }),
+        resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'public',
+          source: 'registered-chain', reason: 'fixture', metadataBootstrap: 'eligible' }),
         subscribedContextGraphs: new Map() });
-      const read = context(agent, {
-        mode, view, sparql: 'SELECT ?s WHERE { { ?s <urn:p> ?o } UNION { ?s <urn:q> ?o } } ORDER BY ?s',
-      });
+      const read = context(agent, { view, sparql, ...payload });
       await handleBoundedQueryRoutes(read.ctx);
-      expect(read.res.statusCode, read.res.body).toBe(400);
-      const body = JSON.parse(read.res.body);
-      expect(body.error).toContain('Multi-graph query');
-      expect(body).not.toHaveProperty('result');
-      expect(body.retryable).not.toBe(true);
+      return { status: read.res.statusCode, body: JSON.parse(read.res.body) };
     } finally { await store.close(); }
-  },
-);
+  }
+
+  it('calls a result complete that holds the rows of every graph, in the order asked for', async () => {
+    const { status, body } = await ask({ maxRows: expected.length });
+    expect(status, JSON.stringify(body)).toBe(200);
+    expect(body).toMatchObject({ mode: 'complete', resultComplete: true });
+    expect(body.result.bindings.map((row: { s: string }) => row.s)).toEqual(expected);
+    // Without ORDER BY the row limit is applied inside the read, too.
+    const unordered = await ask({ maxRows: expected.length, sparql: sparql.replace(' ORDER BY ?s', '') });
+    expect(unordered.body.resultComplete).toBe(true);
+    expect(unordered.body.result.bindings.map((row: { s: string }) => row.s).sort()).toEqual(expected);
+  });
+
+  it.each([sparql, sparql.replace(' ORDER BY ?s', '')])('returns no result when one row does not fit: %s', async query => {
+    const { status, body } = await ask({ maxRows: expected.length - 1, sparql: query });
+    expect(status).toBe(422);
+    expect(body.code).toBe('QUERY_RESULT_TOO_LARGE');
+    expect(body).not.toHaveProperty('result');
+    expect(body).not.toHaveProperty('resultComplete');
+  });
+
+  it('pages through the rows of every graph without a gap or a repeat', async () => {
+    const found: string[] = [];
+    for (let offset = 0; offset < expected.length; offset += 3) {
+      const { status, body } = await ask({ mode: 'page', maxRows: 3, offset });
+      expect(status, JSON.stringify(body)).toBe(200);
+      const rows = body.result.bindings.map((row: { s: string }) => row.s);
+      expect(body).toMatchObject({ mode: 'page', resultComplete: false, pageComplete: true,
+        hasMore: offset + 3 < expected.length, offset, nextOffset: offset + rows.length });
+      found.push(...rows);
+    }
+    expect(found).toEqual(expected);
+  });
+
+  it.each(['complete', 'page'])('holds the byte limit over all graphs together in %s mode', async mode => {
+    // Ten texts of 60,000 bytes in each of two graphs: one graph fits, both together don't.
+    const large = graphs.slice(0, 2).flatMap((graph, g) => Array.from({ length: 10 }, (_, n) => quad(`large${g}${n}`, 'urn:p', graph, `"${'x'.repeat(60_000)}"`)));
+    const question = { mode, maxRows: 20, sparql: sparql.replace('SELECT ?s', 'SELECT ?s ?o') };
+    const one = await ask(question, large.slice(0, 10));
+    expect(one.status).toBe(200);
+    expect(one.body.result.bindings).toHaveLength(10);
+    const { status, body } = await ask(question, large);
+    expect(status).toBe(422);
+    expect(body.code).toBe('QUERY_RESULT_TOO_LARGE');
+    expect(body).not.toHaveProperty('result');
+  });
+
+  it.each(['complete', 'page'])('still refuses a graph variable in one branch as a client error in %s mode', async mode => {
+    const { status, body } = await ask({ mode, sparql: 'SELECT ?s WHERE { { ?s <urn:p> ?o } UNION { GRAPH ?g { ?s <urn:q> ?o } } } ORDER BY ?s' });
+    expect(status, JSON.stringify(body)).toBe(400);
+    expect(body.error).toContain('GRAPH variables must appear at the top level');
+    expect(body).not.toHaveProperty('result');
+    expect(body).not.toHaveProperty('resultComplete');
+    expect(body.retryable).not.toBe(true);
+  });
+});
 
 const bindingFidelityCases = (['complete', 'page'] as const).flatMap(mode =>
   ['message', 'error', 'detail', 'details'].flatMap(key => [
@@ -736,4 +771,40 @@ it('returns a retryable 503 while a locally created graph restores its SWM autho
   await handleBoundedQueryRoutes(retry.ctx);
   expect(retry.res.statusCode).toBe(200);
   expect(execute).toHaveBeenCalledOnce();
+});
+
+it('logs a request that got no result, once a minute per graph and code, without the query', async () => {
+  let now = 0;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  const lines: string[] = [];
+  const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(chunk => { lines.push(String(chunk)); return true; });
+  const ask = async (contextGraphId: string, tookMs: number, answer: () => unknown) => {
+    const read = context({ query: async () => { now += tookMs; return answer(); } }, { contextGraphId, maxRows: 1,
+      sparql: 'SELECT ?s WHERE { ?s <urn:secret-predicate> ?o }' });
+    await handleBoundedQueryRoutes(read.ctx);
+    return JSON.parse(read.res.body).code as string | undefined;
+  };
+  const tooManyRows = () => ({ bindings: [{ s: 'urn:a' }, { s: 'urn:b' }] });
+  const storeTooLarge = () => { throw Object.assign(new Error('too large'), { code: 'STORE_RESPONSE_TOO_LARGE' }); };
+  const broken = () => { throw new Error('SELECT ?s WHERE { ?s <urn:secret-predicate> ?o } failed'); };
+  const logged = () => lines.filter(line => line.includes('Bounded query answered'))
+    .map(line => line.slice(line.indexOf('Bounded query answered')).trimEnd());
+  try {
+    expect(await ask('logged-a', 5, tooManyRows)).toBe('QUERY_RESULT_TOO_LARGE');
+    expect(await ask('logged-a', 5, storeTooLarge)).toBe('QUERY_RESULT_TOO_LARGE');
+    expect(await ask('logged-a', 7, broken)).toBe('QUERY_UNAVAILABLE');
+    expect(await ask('logged-b', 2_500, () => ({ bindings: [] }))).toBe('QUERY_DEADLINE_EXCEEDED');
+    expect(await ask('logged-a', 1, () => ({ bindings: [] }))).toBeUndefined();
+    expect(logged()).toEqual([
+      'Bounded query answered QUERY_RESULT_TOO_LARGE cg=logged-a after 5ms [WARN]',
+      'Bounded query answered QUERY_UNAVAILABLE cg=logged-a after 7ms [WARN]',
+      'Bounded query answered QUERY_DEADLINE_EXCEEDED cg=logged-b after 2500ms [WARN]',
+    ]);
+
+    now += 60_000;
+    await ask('logged-a', 3, tooManyRows);
+    expect(logged().at(-1)).toBe(
+      'Bounded query answered QUERY_RESULT_TOO_LARGE cg=logged-a after 3ms (1 more since the last warning) [WARN]');
+    expect(lines.join('')).not.toContain('secret-predicate');
+  } finally { clock.mockRestore(); stderr.mockRestore(); }
 });

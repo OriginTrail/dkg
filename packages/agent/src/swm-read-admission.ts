@@ -130,7 +130,7 @@ export function assertSharedMemoryQueryReadiness(
   admission: SwmReadAdmission,
   readAuthority: ContextGraphReadAuthorityDecision | undefined,
   callerAgentAddress: string | undefined,
-  node: { hasLocalCreate(): boolean; isLocalAgent(address: string): boolean },
+  node: { hasLocalCreate(): boolean; isLocalAgent(address: string): boolean; isSavedGraphStillLoading(): boolean },
 ): void {
   if (readAuthority?.outcome !== 'allowed'
     || admitContextGraphReadCaller(readAuthority, callerAgentAddress).outcome !== 'admitted') return;
@@ -140,7 +140,9 @@ export function assertSharedMemoryQueryReadiness(
   if (publicOnChain && admission.outcome === 'unavailable' && admission.source === 'confirmed-metadata') {
     throw notReady('shared-memory-metadata-unconfirmed', 'chain');
   }
-  if (admission.outcome !== 'pending') return;
+  // A saved graph that is not picked up yet is not followed yet, so it is denied rather than pending.
+  const waits = publicOnChain && admission.outcome === 'denied' && node.isSavedGraphStillLoading();
+  if (admission.outcome !== 'pending' && !waits) return;
   if (!publicOnChain && (!node.hasLocalCreate()
     || (callerAgentAddress !== undefined && !node.isLocalAgent(callerAgentAddress)))) return;
   throw notReady('shared-memory-catalog-authority-pending', 'local-state');
