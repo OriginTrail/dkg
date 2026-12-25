@@ -51,16 +51,21 @@
 // as before. So is every write this node may not make: the preflight refuses
 // those before it reaches this wait.
 
+import { startWriteAnswerDeadline } from '@origintrail-official/dkg-core';
 import { contextGraphCatchupInProgress, hurryContextGraphCatchup } from './context-graph-catchup-progress.js';
 
 /** How long a write waits for its graph's catch-up, and how often it looks. Test seam. */
 export const writeReadinessWait = {
-  /**
-   * Well inside the 30 s that clients give a quick write (the OpenClaw
-   * adapter's default deadline), with room left for the write itself: a write
-   * that waits this long still gets its answer, never the client's own timeout.
-   */
+  /** Inside `answerWithinMs`, with time left for the lookup of a sub-graph the write names. */
   timeoutMs: 20_000,
+  /**
+   * All waits of one write together, this one and the lookup of a sub-graph
+   * this node has not registered (`peer-sub-graph-registration.ts` in the agent
+   * package), which takes what is left. Inside the 30 s that clients give a
+   * quick write (the OpenClaw and Hermes adapters' default deadline), with room
+   * for the write itself, so that the waits alone never use up the client's time.
+   */
+  answerWithinMs: 25_000,
   pollMs: 250,
 };
 
@@ -197,6 +202,7 @@ export async function resolveAwaitingWriteReadiness(
   refuse: (raw: string, outcome: WriteReadinessOutcome, undescribed?: boolean) => null,
   request?: WriteReadinessRequest,
 ): Promise<string | null> {
+  startWriteAnswerDeadline(writeReadinessWait.answerWithinMs);
   const first = await resolveOnce(false);
   if (first === null || typeof first === 'string') return first;
   const outcome = await awaitContextGraphWriteReadiness(agent, first.notWritable, request);
