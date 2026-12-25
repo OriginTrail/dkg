@@ -97,6 +97,9 @@ function getStarter(slug: string): { ttl: string; guide: string } | null {
   return STARTERS[slug] ?? null;
 }
 
+/** How a reopen answers when there is no shared version: no seal (discarded, never shared), or no shared contents. */
+const NO_SHARED_VERSION = new Set(['UNSEALED_PULL_FROM_BLOCKED', 'PULL_FROM_EMPTY_SOURCE']);
+
 /**
  * Install a starter ontology into the given context graph. Idempotent —
  * re-running with the same starter replaces the assertion.
@@ -146,7 +149,10 @@ export async function installOntology(
         contextGraphId,
         subGraphName: 'meta',
         layer: 'swm',
-      }).then(() => true, () => false);
+      }).then(() => true, (error) => {
+        if (NO_SHARED_VERSION.has(error?.code)) return false;
+        throw error;
+      });
       // Without a shared version it was discarded before, and the write starts a new draft.
       // The write itself refuses anything else that can't be replaced.
       if (reopened) await discard();
