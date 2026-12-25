@@ -75,7 +75,7 @@ suites() {
 
 # alone SECONDS ID: one suite without a devnet, with the same kind of report.
 alone() {
-  local seconds=$1 id=$2 results="$NETWORK_WORK/results/suites" command record began=$SECONDS status=0 result=PASS
+  local seconds=$1 id=$2 results="$NETWORK_WORK/results/suites" command record not_run began=$SECONDS status=0 result=PASS
   mkdir -p "$results"
   command=$(ONLY_SUITES="$id" node scripts/lib/qa/devnet-suites.mjs list | cut -f 4)
   [ -n "$command" ] || { echo "::error::$id has no command"; return 1; }
@@ -86,7 +86,9 @@ alone() {
   tail -200 "$results/$id.log" | masked
   echo "::endgroup::"
   case $status in 0) ;; 124|137) result=CANCELLED ;; *) result="FAIL:$status" ;; esac
-  printf '{"suites":[{"id":"%s","result":"%s","elapsedSeconds":%d}]}\n' "$id" "$result" $((SECONDS - began)) > "$results/REPORT.json"
+  not_run=$(grep -w 'NOT RUN' "$results/$id.log" | sort -u | wc -l)
+  printf '{"suites":[{"id":"%s","result":"%s","elapsedSeconds":%d,"notRun":%d}]}\n' \
+    "$id" "$result" $((SECONDS - began)) "$not_run" > "$results/REPORT.json"
   return "$status"
 }
 

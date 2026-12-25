@@ -84,7 +84,9 @@ const SOAK_DEFAULTS = { SOAK_LIBP2P_CYCLES: 5, SOAK_SWM_CYCLES: 10, SOAK_RS_SECO
 export function suiteLimit(suite, env = {}) {
   const settings = JSON.stringify([suite.args ?? [], suite.env ?? {}]);
   const longer = Object.entries(SOAK_DEFAULTS).filter(([name]) => settings.includes(`\${${name}}`)).map(([name, usual]) => Number(env[name]) / usual || 1);
-  return Math.ceil(Math.max(10, 3 * suite.minutes * Math.max(1, ...longer)) * 60);
+  // The soak of shared memory waits this long at its end; five minutes are in its `minutes`.
+  const settle = settings.includes('${SOAK_SWM_CYCLES}') ? Math.max(0, Number(env.SOAK_SWM_SETTLE_S || 300) - 300) : 0;
+  return Math.ceil(Math.max(10, 3 * suite.minutes * Math.max(1, ...longer)) * 60) + settle;
 }
 
 /** What can run one after the other on the same network: the comprehensive suites, then the extras marked for it. */

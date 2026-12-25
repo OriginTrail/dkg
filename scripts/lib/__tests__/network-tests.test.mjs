@@ -91,6 +91,9 @@ test('a suite is stopped after three times its usual time, never under ten minut
   assert.equal(suiteLimit(soak, { SOAK_RS_SECONDS: '7200' }), 4 * 3 * 60 * soak.minutes);
   assert.equal(suiteLimit(soak, { SOAK_RS_SECONDS: '60' }), 3 * 60 * soak.minutes, 'a shorter one keeps the usual limit');
   assert.equal(suiteLimit(suites[0], { SOAK_RS_SECONDS: '7200' }), suiteLimit(suites[0]), 'only the soak that uses the setting');
+  const sharing = suites.find(({ id }) => id === 'swm-soak-short');
+  assert.equal(suiteLimit(sharing, { SOAK_SWM_SETTLE_S: '300' }), suiteLimit(sharing));
+  assert.equal(suiteLimit(sharing, { SOAK_SWM_SETTLE_S: '3600' }), suiteLimit(sharing) + 3300, 'the time to settle comes on top');
 });
 
 test('one suite, one suite several times, and all in a row', () => {
@@ -394,6 +397,7 @@ env REPO_ROOT=/r DEVNET_DIR=/d API_PORT_BASE=1 RESULTS=/x SOAK_RECIPIENT_API=u S
   for (const [exit, result] of [[0, 'PASS'], [7, 'FAIL:7'], [124, 'CANCELLED']]) {
     fs.rmSync(work, { recursive: true, force: true });
     tool('bin/pnpm', `#!/bin/bash\necho "started $*"
+printf 'NOT RUN: a restart\\nNOT RUN: a restart\\nNOT RUN: a second node\\n'
 mkdir -p devnet/another-harness/artifacts; echo '{"author":"0x${'1f'.repeat(20)}","exit":${exit}}' > devnet/another-harness/artifacts/record.json; exit ${exit}\n`);
     const own = { ...env, JOB: JSON.stringify(harness) };
     const started = spawnSync('bash', [path.join(dir, 'scripts/devnet-network-job.sh'), 'start'], { env: own, encoding: 'utf8' });
@@ -403,7 +407,7 @@ mkdir -p devnet/another-harness/artifacts; echo '{"author":"0x${'1f'.repeat(20)}
     assert.match(ran.stdout, /started test:m0:rfc64-public-baseline/);
     spawnSync(process.execPath, [path.join(dir, 'scripts/devnet-network-job.mjs'), 'save'], { env: own });
     const kept = JSON.parse(fs.readFileSync(path.join(out, 'result/rfc64-m0-public-baseline.json'), 'utf8'));
-    assert.deepEqual([kept.suites[0].result, kept.problem, kept.stores], [result, null, 'no devnet']);
+    assert.deepEqual([kept.suites[0].result, kept.suites[0].notRun, kept.problem, kept.stores], [result, 2, null, 'no devnet']);
     assert.equal(fs.readFileSync(path.join(out, 'logs/run/results/suites/record.jsonl'), 'utf8'), `{"author":"<wallet-1>","exit":${exit}}\n`,
       'what a harness recorded is kept, masked, also when it fails');
   }
@@ -435,9 +439,10 @@ test('a network starts, and its suite runs, with the settings the suite asks for
   write(path.join(dir, '.devnet/node1/auth.token'), 'made-up-token\n');
   for (const [node, backend] of Object.entries(STORES)) write(path.join(dir, '.devnet', node, 'config.json'), JSON.stringify({ store: { backend } }));
   const go = (command, id) => {
-    const env = { ...process.env, PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`, JOB: JSON.stringify(planJobs(suites, { selection: id })[0]),
+    // Only the settings named here: the machine that runs this test may have its own for a devnet.
+    const around = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('DEVNET_')));
+    const env = { ...around, PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`, JOB: JSON.stringify(planJobs(suites, { selection: id })[0]),
       NETWORK_WORK: work, GITHUB_ENV: githubEnv, DEVNET_RPC_BUDGET: 'shipped' };
-    for (const name of ['DEVNET_DIR', 'DEVNET_PREV_VERSION', 'DEVNET_VERSION_LAYOUT']) delete env[name];
     const ran = spawnSync('bash', [path.join(dir, 'scripts/devnet-network-job.sh'), command], { env, encoding: 'utf8' });
     assert.equal(ran.status, 0, ran.stdout + ran.stderr);
     return fs.readFileSync(path.join(dir, command === 'start' ? 'start-env' : 'suite-env'), 'utf8');
