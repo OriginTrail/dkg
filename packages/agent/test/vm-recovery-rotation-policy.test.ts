@@ -345,6 +345,16 @@ describe('VM recovery rotation while the curator roster is unconfirmed', () => {
     expect([...askedFor].sort()).toEqual([0, 1, 2, 3, 4, 5]);
   });
 
+  /** One question per missing peer and second, as passes that follow each other at once ask them. */
+  function peersOf(policy: VmRecoveryRotationPolicy, clock: { now: number }, target: VmRecoveryRotationTarget, answer: Answer) {
+    const asked: Array<{ at: number; peer: string }> = [];
+    return { asked, runUntil: (untilMs: number, peers: (at: number) => readonly string[]) => {
+      for (; clock.now < untilMs; clock.now += 1_000) {
+        for (const peer of sweep(policy, [target], peers(clock.now), () => answer)) asked.push({ at: clock.now, peer });
+      }
+    } };
+  }
+
   it('asks every known peer once, in turn, before it pauses, and a new peer at once', () => {
     const clock = { now: 0 };
     const policy = fixture(clock);
@@ -352,10 +362,49 @@ describe('VM recovery rotation while the curator roster is unconfirmed', () => {
     const absent = () => 'clean-absent' as const;
     const next = (peers: string[]) => { clock.now += 1_000; return sweep(policy, [target], peers, absent); };
     expect([next(['a', 'b']), next(['a', 'b']), next(['a', 'b'])]).toEqual([['a'], ['b'], []]);
-    expect(policy.takeUnconfirmedPause([target])).toMatchObject({ assets: 1, peers: 2, rounds: 1 });
+    expect(policy.takeUnconfirmedPause('several')).toMatchObject({ assets: 1, peers: 2, rounds: 1 });
+    const pauseEnd = policy.current(target)!.nextRetryAt;
     expect([next(['a', 'b', 'c']), next(['a', 'b', 'c'])]).toEqual([['c'], []]);
-    expect(policy.current(target)).toMatchObject({ phase: 'collecting', unconfirmedRounds: 2 });
+    // Only the new peer was asked: that is no second round, and the others are asked again when they would have been.
+    expect(policy.current(target)).toMatchObject({ phase: 'collecting', nextRetryAt: pauseEnd });
+    expect(policy.takeUnconfirmedPause('several'), 'no new pause').toBeUndefined();
   });
+
+  it.each(['clean-absent', 'incomplete'] as const)('asks the first peer again as soon when others join each minute ("%s")', (answer) => {
+    const timesOfFirst = (joiners: number) => {
+      const clock = { now: 0 };
+      const run = peersOf(fixture(clock), clock, vmRecoveryTarget('joiners', 0), answer);
+      run.runUntil(60 * MINUTE, (at) => ['a', 'b', 'c', 'd', 'e'].slice(0, 1 + Math.min(joiners, Math.floor(at / MINUTE))));
+      return run.asked.filter(({ peer }) => peer === 'a').map(({ at }) => at);
+    };
+    const alone = timesOfFirst(0);
+    const joined = timesOfFirst(4);
+    expect(alone[1]).toBeLessThanOrEqual(73_000);
+    expect(joined).toHaveLength(alone.length);
+    // A pause begins when the last peer of the round was asked, one second for each peer later.
+    for (const [index, at] of joined.entries()) expect(at - alone[index]!).toBeLessThanOrEqual(index * 5_000);
+  });
+
+  it('does not lengthen the pause when peers that leave cut it short', () => {
+    const clock = { now: 0 };
+    const policy = fixture(clock);
+    const run = peersOf(policy, clock, vmRecoveryTarget('leavers', 0), 'clean-absent');
+    run.runUntil(5 * MINUTE, (at) => ['a', 'b', 'c', 'd', 'e'].slice(0, Math.max(1, 5 - Math.floor(at / 10_000))));
+    const first = run.asked.filter(({ peer }) => peer === 'a').map(({ at }) => at);
+    const afterTheLast = first.filter((at) => at >= 40_000);
+    expect(afterTheLast[1]! - afterTheLast[0]!).toBeLessThanOrEqual(73_000);
+  });
+
+  it.each([[5, 'incomplete'], [5, 'clean-absent'], [15, 'incomplete'], [15, 'clean-absent']] as const)(
+    'does not start over when the only peer drops every %i minutes ("%s")', (period, answer) => {
+      const clock = { now: 0 };
+      const run = peersOf(fixture(clock), clock, vmRecoveryTarget('drops', 0), answer);
+      run.runUntil(6 * 60 * MINUTE, (at) => (at % (period * MINUTE) >= (period - 1) * MINUTE ? [] : ['a']));
+      // After the first hour only when the peer is back: the pause is longer than the time it stays.
+      const later = run.asked.filter(({ at }) => at >= 60 * MINUTE);
+      expect(later.length).toBeLessThanOrEqual(5 * 60 / period);
+    },
+  );
 
   it('gives a roster that becomes confirmed its own first pause', () => {
     const clock = { now: 0 };
@@ -364,29 +413,28 @@ describe('VM recovery rotation while the curator roster is unconfirmed', () => {
     for (; clock.now < 60 * MINUTE; clock.now += MINUTE) sweep(policy, [target], ['core'], () => 'clean-absent');
     expect(sweep(policy, [target], ['core'], () => 'clean-absent', true)).toEqual(['core']);
     const record = policy.current(target)!;
-    expect(record).toMatchObject({ phase: 'backoff', failures: 1, unconfirmedRounds: 0 });
+    expect(record).toMatchObject({ phase: 'backoff', failures: 1 });
     expect(record.nextRetryAt - clock.now).toBeLessThanOrEqual(72_000);
-    expect(policy.takeUnconfirmedPause([target])).toBeUndefined();
+    expect(policy.takeUnconfirmedPause('confirmed-later')).toBeUndefined();
   });
 
-  it('reports a pause once per graph, and an asset that went missing meanwhile', () => {
+  it('reports a pause once per graph with all assets that wait, and one that went missing meanwhile', () => {
     const clock = { now: 0 };
     const policy = fixture(clock);
     const [first, second, third, late] = [0, 1, 2, 3].map((ordinal) => vmRecoveryTarget('many', ordinal));
-    const elsewhere = vmRecoveryTarget('other', 0);
-    const report = (...targets: VmRecoveryRotationTarget[]) => {
+    const report = (graph: string, ...targets: VmRecoveryRotationTarget[]) => {
       sweep(policy, targets, ['core'], () => 'clean-absent');
-      return policy.takeUnconfirmedPause(targets);
+      return policy.takeUnconfirmedPause(graph);
     };
-    expect(report(first!, second!)).toMatchObject({ assets: 2, rounds: 1 });
+    expect(report('many', first!, second!)).toMatchObject({ assets: 2, rounds: 1 });
     clock.now += 1_000;
-    expect(report(first!, second!), 'the same pause').toBeUndefined();
-    expect(report(third!), 'another asset of the graph in the same round').toBeUndefined();
-    expect(report(elsewhere), 'another graph').toMatchObject({ assets: 1, rounds: 1 });
+    expect(report('many', first!, second!), 'the same pause').toBeUndefined();
+    expect(report('many', third!), 'another asset of the graph in the same round').toBeUndefined();
+    expect(report('other', vmRecoveryTarget('other', 0)), 'another graph').toMatchObject({ assets: 1, rounds: 1 });
     clock.now += 80_000;
-    expect(report(first!, second!), 'the next round').toMatchObject({ assets: 2, rounds: 2 });
+    expect(report('many', first!, second!), 'the next round').toMatchObject({ assets: 2, rounds: 2 });
     clock.now += 1_000;
-    expect(report(late!), 'an asset in its first round').toMatchObject({ assets: 1, rounds: 1 });
+    expect(report('many', late!), 'an asset in its first round').toMatchObject({ assets: 3, rounds: 1 });
   });
 
   it('the host looks for the curator in every pass, asks the holder again after the pause and logs the wait', async () => {
