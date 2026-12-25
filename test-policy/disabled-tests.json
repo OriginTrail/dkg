@@ -343,20 +343,6 @@
     "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
   },
   {
-    "key": "packages/node-ui/e2e/specs/devnet/wm-swm-vm-ui-cycle.devnet.spec.ts:D1:02e207f7be9f72a11790811f6e8b49459d05d4a7",
-    "path": "packages/node-ui/e2e/specs/devnet/wm-swm-vm-ui-cycle.devnet.spec.ts",
-    "api": "test.skip",
-    "count": 1,
-    "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
-  },
-  {
-    "key": "packages/node-ui/e2e/specs/devnet/wm-swm-vm-ui-cycle.devnet.spec.ts:D1:8fd764dca0477a514b658cca9118cf1353028d6a",
-    "path": "packages/node-ui/e2e/specs/devnet/wm-swm-vm-ui-cycle.devnet.spec.ts",
-    "api": "test.skip",
-    "count": 1,
-    "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
-  },
-  {
     "key": "packages/node-ui/e2e/specs/publishing-conviction.spec.ts:D1:068f33df4dcb38151eb9c7039aff30efb5545a68",
     "path": "packages/node-ui/e2e/specs/publishing-conviction.spec.ts",
     "api": "test.skip",
@@ -527,13 +513,6 @@
   {
     "key": "packages/node-ui/e2e/specs/publishing-conviction.spec.ts:D1:232ebcb2ac5bb43c76cb45f5206603852d0ccd7d",
     "path": "packages/node-ui/e2e/specs/publishing-conviction.spec.ts",
-    "api": "test.fixme",
-    "count": 1,
-    "reason": "#3462: pre-existing on canary cc4506c847; newly visible through Playwright fixture imports. Deferred UI scenarios and network availability guards require separate execution triage."
-  },
-  {
-    "key": "packages/node-ui/e2e/specs/devnet/wm-swm-vm-ui-cycle.devnet.spec.ts:D1:cb67fcef66af591be251a6f2f09b2df4cef36465",
-    "path": "packages/node-ui/e2e/specs/devnet/wm-swm-vm-ui-cycle.devnet.spec.ts",
     "api": "test.fixme",
     "count": 1,
     "reason": "#3462: pre-existing on canary cc4506c847; newly visible through Playwright fixture imports. Deferred UI scenarios and network availability guards require separate execution triage."
