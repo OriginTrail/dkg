@@ -324,6 +324,7 @@ describe('applySwmRecovery (per-root replace, not union)', () => {
       })).resolves.toEqual({
         replacedRoots: 1,
         replacedGraphs: 1,
+        keptGraphs: [],
         insertedRootQuads: rootData.length,
         insertedGraphQuads: graphData.length,
         insertedMetaQuads: verifiedMeta.length,
