@@ -62,6 +62,7 @@ const DEPLOYMENT = Object.freeze({
   assertedAtChainId: '20430',
   assertedAtKav10Address: KAV10,
 }) as CatalogSealDeploymentProfileV1;
+const PRIVATE_ROOT = `0x${'5e'.repeat(32)}` as Digest32V1;
 const DELEGATION_EXPIRES_AT = '1893456000000' as TimestampMsV1;
 const INVENTORY_SCOPE_DIGEST = computeSwmAuthorInventoryScopeDigestV1({
   networkId: NETWORK_ID,
@@ -202,8 +203,59 @@ describe('a member asset that a curator publishes (GH#3134)', () => {
     expect(healCounts(member)).toEqual({ finalizedRowHealPasses: 1, finalizedRowsHealed: 0 });
   }, 120_000);
 
-  it('stalls on a row with no shared-memory copy and no finalized asset, which the sweep keeps, once per head', async () => {
+  it('takes an expired share out with the next one, which reaches the members, and they drop the old copy', async () => {
+    const receiver = await startAgent('expired-share-receiver');
+    const member = await startAgent('expired-share-member', [receiver.peerId]);
+    await connectBothWays(member, receiver);
+    const a = await share(member, 1n, 'member-asset-a');
+    await whenDelivered(member, receiver);
+    expect(await sharedCopy(receiver, a)).toBe(true);
+
+    // The share is older than the limit; nobody ever published it.
+    await expect(expireShares(member)).resolves.toBe(1);
+    expect(await sharedCopy(member, a)).toBe(false);
+    expect(inventoryRows(member)).toEqual([a.kaUal]);
+
+    const b = await share(member, 2n, 'member-asset-b');
+    expect(inventoryRows(member)).toEqual([b.kaUal]);
+    expect(projectionRepair(member)).toMatchObject({ outcome: 'reconciled', consecutiveFailures: 0 });
+    expect(healCounts(member)).toEqual({ finalizedRowHealPasses: 1, finalizedRowsHealed: 1 });
+    await whenDelivered(member, receiver);
+    expect(memberCatalog(receiver)).toMatchObject({
+      currentCatalogHeadDigest: memberCatalog(member)!.currentCatalogHeadDigest,
+      inventoryRowCount: '1',
+    });
+    expect(await sharedCopy(receiver, b)).toBe(true);
+    expect(await sharedCopy(receiver, a)).toBe(false);
+  }, 120_000);
+
+  it.each([
+    ['unregistered', { projectionTargetPolicy: 'exact-replacement', acceptsFinalizedVmRepair: false }],
+    ['registered', { projectionTargetPolicy: 'monotonic-union', acceptsFinalizedVmRepair: true }],
+  ])('takes an expired share out of the list of a private graph, too (%s)', async (kind, fields) => {
+    const member = await startAgent(`expired-share-private-${kind}`);
+    const lane = asPrivateLane(member, fields);
+    const a = await share(member, 1n, 'member-asset-a', '1', true, 'ownerOnly');
+    await expect(expireShares(member)).resolves.toBe(1);
+    const b = await share(member, 2n, 'member-asset-b', '1', true, 'ownerOnly');
+    lane.mockRestore();
+    expect(inventoryRows(member)).toEqual([b.kaUal]);
+    expect(a.kaUal).not.toBe(b.kaUal);
+    expect(healCounts(member)).toMatchObject({ finalizedRowsHealed: 1 });
+  }, 120_000);
+
+  it('lists the other shares of an author who also shared private content only', async () => {
+    const member = await startAgent('private-only-share');
+    const hidden = await share(member, 1n, 'member-asset-hidden', '1', true, 'public', true);
+    const b = await share(member, 2n, 'member-asset-b');
+    expect(inventoryRows(member)).toEqual([hidden.kaUal, b.kaUal]);
+    expect(memberCatalog(member)).toMatchObject({ inventoryRowCount: '1' });
+    expect(projectionRepair(member)).toMatchObject({ outcome: 'reconciled', consecutiveFailures: 0 });
+  }, 120_000);
+
+  it('stalls on a row with no shared-memory copy and no finalized asset where shares do not expire, once per head', async () => {
     const member = await startAgent('finalized-twin-heal-unfinalized');
+    neverExpires(member);
     const a = await share(member, 1n, 'member-asset-a');
     const catalogWithA = memberCatalog(member);
     // A's shared copy goes, and nothing finalized A.
@@ -316,6 +368,7 @@ describe('a member asset that a curator publishes (GH#3134)', () => {
 
   it('keeps a finalized row without its shared copy on a finalized private lane when another row fails the projection', async () => {
     const member = await startAgent('finalized-twin-private-heal');
+    neverExpires(member);
     const a = await share(member, 1n, 'member-asset-a');
     const x = await share(member, 2n, 'member-asset-x');
     // A is finalized and its shared copy retired; X's shared copy is gone and nothing finalized X.
@@ -338,9 +391,9 @@ describe('a member asset that a curator publishes (GH#3134)', () => {
     lane.mockRestore();
     expect(causes(failure).some((cause) => cause instanceof CatalogRepairIntegrityErrorV1)).toBe(true);
 
-    // That lane keeps its rows: nothing was swept, and A's row stays.
+    // That lane keeps its rows: nothing went, and A's row stays.
     expect(inventoryRows(member)).toEqual([a.kaUal, x.kaUal].sort());
-    expect(healCounts(member)).toBeUndefined();
+    expect(healCounts(member)).toMatchObject({ finalizedRowsHealed: 0 });
   }, 120_000);
 
   it('keeps the row on a lane whose catalog places finalized assets', async () => {
@@ -489,14 +542,16 @@ async function share(
   assertionCoordinate: string,
   assertionVersion = '1',
   settle = true,
+  accessPolicy: 'public' | 'ownerOnly' = 'public',
+  privateOnly = false,
 ): Promise<SharedAssetV1> {
-  const quads: readonly Quad[] = [{
+  const quads: readonly Quad[] = privateOnly ? [] : [{
     subject: `https://example.org/member-asset-${kaNumber}`,
     predicate: 'https://schema.org/name',
     object: `"Member asset ${kaNumber}"`,
     graph: '',
   }];
-  const seal = await memberSeal(kaNumber, quads, assertionVersion);
+  const seal = await memberSeal(kaNumber, quads, assertionVersion, privateOnly ? PRIVATE_ROOT : undefined);
   const assertionSeal = assertionSealFromCanonical(seal);
   const shareOperationId = `${assertionCoordinate}-share-${assertionVersion}`;
   const assertionUri = contextGraphAssertionUri(CONTEXT_GRAPH_ID, MEMBER, assertionCoordinate);
@@ -519,6 +574,7 @@ async function share(
     assertionVersion: assertionSeal.assertionVersion!,
     publicTripleCount: assertionSeal.publicTripleCount!,
     privateTripleCount: assertionSeal.privateTripleCount!,
+    ...(assertionSeal.privateMerkleRoot ? { privateMerkleRoot: assertionSeal.privateMerkleRoot } : {}),
   }));
   const graphManager = new GraphManager(agent.store);
   await storeKnowledgeAssetOperationPublicQuads({
@@ -529,9 +585,10 @@ async function share(
     kaUal: seal.kaUal,
     assertionVersion: seal.assertionVersion,
     quads,
-    privateTripleCount: 0,
+    privateTripleCount: privateOnly ? 1 : 0,
+    ...(privateOnly ? { privateMerkleRoot: ethers.getBytes(PRIVATE_ROOT) } : {}),
     publisherPeerId: agent.peerId,
-    accessPolicy: 'public',
+    accessPolicy,
     agentAddress: MEMBER,
     timestamp: new Date(seal.assertionFinalizedAt),
   });
@@ -666,6 +723,10 @@ function holdNextInventorySignature(agent: DKGAgent) {
 
 /** The graph's authoring lane, as a finalized private graph's: its catalog keeps finalized rows. */
 function asFinalizedPrivateLane(agent: DKGAgent) {
+  return asPrivateLane(agent, { projectionTargetPolicy: 'monotonic-union', acceptsFinalizedVmRepair: true });
+}
+
+function asPrivateLane(agent: DKGAgent, fields: Record<string, unknown>) {
   type LaneDecision = { status: string; lane?: Record<string, unknown> };
   const lanes = agent as unknown as {
     resolveRfc64CatalogAuthoringLaneDecisionV1: (contextGraphId: string, subGraphName: string | null) => LaneDecision;
@@ -675,9 +736,27 @@ function asFinalizedPrivateLane(agent: DKGAgent) {
     const decision = decide(contextGraphId, subGraphName);
     return decision.status !== 'active' ? decision : {
       ...decision,
-      lane: { ...decision.lane, kind: 'private', projectionTargetPolicy: 'monotonic-union', acceptsFinalizedVmRepair: true },
+      lane: { ...decision.lane, kind: 'private', ...fields },
     };
   });
+}
+
+function neverExpires(agent: DKGAgent): void {
+  (agent as unknown as { config: { sharedMemoryTtlMs?: number } }).config.sharedMemoryTtlMs = 0;
+}
+
+/** The clean-up of shared memory; the shares of these tests are older than its limit. Answers how many it removed. */
+async function expireShares(agent: DKGAgent): Promise<number> {
+  await agent.store.insert([{
+    subject: `did:dkg:context-graph:${CONTEXT_GRAPH_ID}`, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
+    object: 'https://dkg.network/ontology#ContextGraph', graph: contextGraphMetaUri(CONTEXT_GRAPH_ID),
+  }]);
+  return agent.cleanupExpiredSharedMemory();
+}
+
+async function sharedCopy(agent: DKGAgent, asset: SharedAssetV1): Promise<boolean> {
+  return agent.store.hasGraph(knowledgeAssetLayerGraphUri(
+    CONTEXT_GRAPH_ID, MemoryLayer.SharedWorkingMemory, createGraphKnowledgeAssetScope(asset.kaUal, asset.assertionVersion)));
 }
 
 function healCounts(agent: DKGAgent) {
@@ -730,9 +809,10 @@ async function memberSeal(
   kaNumber: bigint,
   publicQuads: readonly Quad[],
   assertionVersion: string,
+  privateRoot?: Digest32V1,
 ): Promise<CanonicalGraphScopedAuthorSealV1> {
   const kaId = ((BigInt(MEMBER) << 96n) | kaNumber).toString();
-  const assertionMerkleRoot = ethers.hexlify(computeFlatKCRootV10([...publicQuads], [])) as Digest32V1;
+  const assertionMerkleRoot = ethers.hexlify(computeFlatKCRootV10([...publicQuads], privateRoot ? [ethers.getBytes(privateRoot)] : [])) as Digest32V1;
   const typedData = buildAuthorAttestationTypedData({
     chainId: BigInt(DEPLOYMENT.assertedAtChainId),
     kav10Address: DEPLOYMENT.assertedAtKav10Address,
@@ -759,8 +839,8 @@ async function memberSeal(
     kaUal: `did:dkg:${NETWORK_ID}/${MEMBER}/${kaNumber}`,
     assertionVersion,
     publicTripleCount: String(publicQuads.length),
-    privateTripleCount: '0',
-    privateMerkleRoot: null,
+    privateTripleCount: privateRoot ? '1' : '0',
+    privateMerkleRoot: privateRoot ?? null,
   } as unknown as CanonicalGraphScopedAuthorSealV1;
   assertCanonicalGraphScopedAuthorSealV1(seal);
   return seal;
@@ -782,6 +862,7 @@ function assertionSealFromCanonical(seal: CanonicalGraphScopedAuthorSealV1): Ass
     assertionVersion: seal.assertionVersion,
     publicTripleCount: Number(seal.publicTripleCount),
     privateTripleCount: Number(seal.privateTripleCount),
+    ...(seal.privateMerkleRoot ? { privateMerkleRoot: ethers.getBytes(seal.privateMerkleRoot) } : {}),
     rootEntities: [],
   };
 }

@@ -73,11 +73,25 @@ export interface RemoveRfc64SwmAuthorInventoryInputV1 {
   readonly maxCasAttempts?: number;
 }
 
-/** Canonical identity required to remove exactly one confirmed SWM row. */
+/**
+ * Canonical identity required to remove exactly one confirmed SWM row. The same content shared again
+ * has the same version and seal; with `shareOperationId` only the row of that one share goes.
+ */
 export type Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1 = Pick<
   SwmAuthorInventoryRowV1,
   'kaUal' | 'assertionVersion' | 'sealDigest'
->;
+> & Partial<Pick<SwmAuthorInventoryRowV1, 'shareOperationId'>>;
+
+/** Whether the inventory's current row is the one that `expected` names. */
+export function isExpectedSwmInventoryRowV1(
+  row: Readonly<SwmAuthorInventoryRowV1> | null | undefined,
+  expected: Readonly<Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1>,
+): row is Readonly<SwmAuthorInventoryRowV1> {
+  return !!row
+    && row.assertionVersion === expected.assertionVersion
+    && row.sealDigest === expected.sealDigest
+    && (expected.shareOperationId === undefined || row.shareOperationId === expected.shareOperationId);
+}
 
 /** Validate and freeze one upsert; the flat and paged writers share these checks. */
 export function prepareSwmInventoryUpsertInputV1(input: MaintainRfc64SwmAuthorInventoryInputV1): Readonly<{
@@ -163,6 +177,7 @@ export function prepareSwmInventoryRemovalInputV1(input: RemoveRfc64SwmAuthorInv
         kaUal: canonicalUal.ual,
         assertionVersion: input.expectedRow.assertionVersion,
         sealDigest: input.expectedRow.sealDigest,
+        ...(input.expectedRow.shareOperationId === undefined ? {} : { shareOperationId: input.expectedRow.shareOperationId }),
       }),
       issuedAt: input.issuedAt,
       signer,
