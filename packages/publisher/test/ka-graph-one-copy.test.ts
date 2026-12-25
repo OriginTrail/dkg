@@ -16,6 +16,7 @@ import {
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
 import { ChangelogStore, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { AccessHandler, DKGPublisher, listOldVersionCopies, removeOldVersionCopy } from '../src/index.js';
+import { removeCopyOfReplacedVersion } from '../src/replaced-version-copy.js';
 import { computeFlatKCRootV10, computePrivateRootV10 } from '../src/merkle.js';
 import { buildScopedMinimalMeta } from '../src/metadata.js';
 import type { PrecomputedPublishAttestation } from '../src/publisher.js';
@@ -330,6 +331,10 @@ describe('a copy of a version that was replaced before the node stopped making c
     const remove = vi.spyOn(f.store, 'delete');
 
     expect(await removeOldVersionCopy(f.store, (await f.listOld())[0]!)).toEqual({ outcome: 'incomplete', statementsRead: 1 });
+    // An update asks the same: the write after it can still fail.
+    await removeCopyOfReplacedVersion(f.store, {
+      ual: asset.ual, assertionVersion: 4, assertionGraph: f.ownGraph(asset.ual), metaGraph: contextGraphMetaUri(CG),
+    });
     expect(remove).not.toHaveBeenCalled();
     expect(await f.store.countQuads(f.scopedData)).toBe(2);
 

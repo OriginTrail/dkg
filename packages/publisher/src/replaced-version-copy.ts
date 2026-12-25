@@ -16,9 +16,10 @@ const log = new Logger('ReplacedVersionCopy');
  * which the verifiable-memory view reads too. Call this under the KA's materialization lock, right before an
  * update replaces the KA's own graph: it removes the copy, of the version being replaced or of an earlier one.
  *
- * Statements are removed only when together they give the Merkle root stored with the copy. The KA's own graph is
- * not touched, and statements that a root-scoped KA is proven from stay. Best effort: a failure is logged and never
- * fails the update; `listOldVersionCopies` finds the copy again then.
+ * Statements are removed only when together they give the Merkle root stored with the copy, and only while the KA's
+ * own graph gives the KA's current one: the update that follows can still fail. The own graph is not touched, and
+ * statements that a root-scoped KA is proven from stay. Best effort: a failure is logged and never fails the update;
+ * `listOldVersionCopies` finds the copy again then.
  */
 export async function removeCopyOfReplacedVersion(store: TripleStore, update: {
   ual: string; assertionVersion: string | number | bigint; assertionGraph: string; metaGraph: string;
@@ -62,8 +63,6 @@ export interface OldVersionCopyResult { outcome: 'none' | 'removed' | 'kept' | '
 
 /**
  * Remove one copy that `listOldVersionCopies` returned, under the KA's lock and by the same rules as an update does.
- * An update writes the KA's own graph anew right after it; here nothing does. So the own graph has to be whole first:
- * a later version can have the content of an earlier one, and then the copy may be the only complete place.
  */
 export async function removeOldVersionCopy(store: TripleStore, copy: OldVersionCopy): Promise<OldVersionCopyResult> {
   return withMaterializationLock(copy.metaGraph, copy.ual, () => removeCopies(store, copy, copy.scopedMeta));
@@ -93,7 +92,8 @@ async function removeCopies(
   result.statementsRead += current.length;
   const givesRoot = (statements: Quad[], row: Record<string, string>, root: string | undefined) => root !== undefined
     && toHex(computeFlatKCRootV10(statements, row['privateRoot'] ? [hexBytes(row['privateRoot'])] : [])) === hex(root);
-  if (onlyIn && !rows.every((row) => givesRoot(current, row, row['currentRoot']))) return { ...result, outcome: 'incomplete' };
+  // A later version can have the content of an earlier one, and then the copy may be the only complete place.
+  if (!rows.every((row) => givesRoot(current, row, row['currentRoot']))) return { ...result, outcome: 'incomplete' };
   for (const row of rows) {
     const scopedMeta = row['scopedMeta'];
     const scopedData = scopedMeta.slice(0, -'/_meta'.length);
