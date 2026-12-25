@@ -12,7 +12,9 @@
  *   4. An SWM-only KA can be reopened from SWM, edited, finalized, and
  *      re-shared without VM publishing.
  *   5. A VM-published KA can be reopened from VM, edited, finalized, re-shared,
- *      and published again as an update.
+ *      and published again as an update; and an update that changes a value
+ *      replaces it, on the node that made it and on another one, once from a node
+ *      on Oxigraph and once from node 3 (Blazegraph where Docker answers).
  *   6. `dkg publisher publish-async <context-graph> <name>` remains an
  *      operational alias for async VM publish.
  *   7. Removed direct/legacy surfaces stay removed.
@@ -30,17 +32,20 @@ import {
   runDkgCli,
   queryNode,
   postJson,
+  subscribeToGraph,
   waitFor,
   lexical,
   parseLastJsonBlock,
   type CliResult,
   type DevnetNode,
 } from '../_bootstrap/harness.js';
+import { expectPublishedValues, runsOnBlazegraph } from '../_bootstrap/published-values.js';
 
 const PREDICATE = 'https://schema.org/name';
 
 interface Suite {
   node: DevnetNode;
+  nodes: Record<number, DevnetNode>;
   contextGraphId: string;
   subGraphName: string;
 }
@@ -462,7 +467,10 @@ beforeAll(async () => {
   );
   expectCliOk(sub, 'context-graph create-sub-graph');
 
-  suite = { node, contextGraphId, subGraphName };
+  const subscribed = await subscribeToGraph(detected.nodes[3]!, contextGraphId);
+  expect(subscribed.status, `node3 subscribe: ${JSON.stringify(subscribed.json)}`).toBeLessThan(300);
+
+  suite = { node, nodes: detected.nodes, contextGraphId, subGraphName };
 }, 240_000);
 
 describe('KA lifecycle CLI on devnet', () => {
@@ -645,6 +653,44 @@ describe('KA lifecycle CLI on devnet', () => {
     await assertVerifiableSubject(node, contextGraphId, initial.subject, 'vm update initial');
     await assertVerifiableSubject(node, contextGraphId, update.subject, 'vm update edited');
   });
+
+  it.each([1, 3])('an update from node %i replaces a value: the old one is gone there and on another node', async (num) => {
+    const { contextGraphId } = suite;
+    const node = suite.nodes[num]!;
+    // Nodes 1 and 3 run on different stores: each is once the one that updates and once the one that receives.
+    const readers = [node, suite.nodes[num === 1 ? 3 : 1]!];
+    if (num === 3) runsOnBlazegraph(node, 'an update from its publishing node, through the CLI');
+    const name = unique(`replace-node${num}`);
+    const { filePath, subject } = writeNtFixture(name, 'value before');
+    const statement = { contextGraphId, subject, predicate: PREDICATE };
+
+    const publish = async (label: string): Promise<string> => {
+      const published = await runDkgCli(node, ['ka', 'publish', name, '-c', contextGraphId], 240_000);
+      expectCliOk(published, label);
+      expect(published.stdout, `${label} did not confirm`).toMatch(/Status:\s+confirmed/i);
+      const kaId = /KA ID:\s+(\d+)/i.exec(published.stdout)?.[1];
+      expect(kaId, `${label} printed no KA ID:\n${published.stdout}`).toBeTruthy();
+      return kaId!;
+    };
+    const share = (inputFile: string) =>
+      runDkgCli(node, ['ka', 'create', name, '-c', contextGraphId, '--input-file', inputFile, '--share'], 180_000);
+
+    expectCliOk(await share(filePath), 'ka create --share before the update');
+    const kaId = await publish('ka publish before the update');
+    await expectPublishedValues(readers, statement, ['value before']);
+
+    // Writing only adds to a draft, so a changed value takes an empty one: open the published
+    // version, throw its draft away, and create it again with the new content. The asset stays the same.
+    for (const args of [['pull-from', '--layer', 'vm'], ['discard']]) {
+      const [verb, ...options] = args;
+      expectCliOk(await runDkgCli(node, ['ka', verb!, name, '-c', contextGraphId, ...options], 60_000), `ka ${verb}`);
+    }
+    writeFileSync(filePath, `<${subject}> <${PREDICATE}> "value after" .\n`, 'utf8');
+    expectCliOk(await share(filePath), 'ka create --share for the update');
+    expect(await publish('ka publish of the update'), 'the update made another asset').toBe(kaId);
+
+    await expectPublishedValues(readers, statement, ['value after']);
+  }, 900_000);
 
   it('publisher publish-async remains an operational alias for named KA VM publish', async () => {
     const { node, contextGraphId } = suite;
