@@ -137,6 +137,7 @@ test('the publisher drains a share pending across END_TS and SIGTERM before exit
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const out = path.join(dir, 'out'), devnet = path.join(dir, 'devnet'), home = path.join(devnet, 'node1');
   mkdirSync(out); mkdirSync(home, { recursive: true });
+  writeFileSync(path.join(out, 'publisher.done'), 'from an earlier round');
   const node = await standInNode(t, { create: [createPendingAnswer('held-job')], jobs: { 'held-job': ['failed_retrying'] } });
   writeFileSync(path.join(home, 'api.port'), String(node.port));
   const end = Math.floor(Date.now() / 1000) + 3;
@@ -152,6 +153,7 @@ test('the publisher drains a share pending across END_TS and SIGTERM before exit
   assert.ok(node.requests.some(request => request.method === 'GET'));
   child.kill('SIGTERM');
   assert.equal(readFileSync(path.join(out, 'publish.jsonl'), 'utf8'), '', 'attempt is still in flight');
+  assert.equal(existsSync(path.join(out, 'publisher.done')), false);
   const result = await completion;
   assert.equal(result.status, 0, result.stderr);
   const rows = jsonLines(path.join(out, 'publish.jsonl'));
@@ -160,6 +162,26 @@ test('the publisher drains a share pending across END_TS and SIGTERM before exit
   assert.equal(rows[0].share_recovery.state, 'failed_retrying');
   assert.equal(rows[0].share_recovery.settled, false);
   assert.ok(Date.now() >= end * 1000, 'the pending job crossed the soak deadline');
+  assert.equal(existsSync(path.join(out, 'publisher.done')), true, 'the parent can tell that the log is complete');
+});
+
+test('a publisher that SIGTERM meets on its way out has not failed; one without a complete log has', async t => {
+  const soak = readFileSync(path.join(REPO_ROOT, 'scripts', 'devnet-soak-rs.sh'), 'utf8');
+  const cleanUp = soak.match(/^cleanup_bg\(\) \{\n[\s\S]*?\n\}\n/m)?.[0];
+  assert.ok(cleanUp);
+  const failed = async (publisher) => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'dkg-soak-end-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const script = `OUT_DIR=$1; PUBLISHER_PIDFILE=$1/publisher.pid; OBSERVER_PIDFILE=$1/none; EVENT_PIDFILE=$1/none; log() { :; }
+${cleanUp}
+( ${publisher} ) & echo $! > "$PUBLISHER_PIDFILE"
+while [ ! -f "$OUT_DIR/ready" ]; do sleep 0.05; done
+cleanup_bg; echo "failed=\${PUBLISHER_FAILED:-0}"`;
+    return (await collect(spawn(BASH, ['-c', script, 'soak', dir], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000 }))).stdout;
+  };
+  // The signal ends the stand-in at once, as it ends a node process whose handlers are gone.
+  assert.match(await failed('touch "$OUT_DIR/publisher.done" "$OUT_DIR/ready"; exec sleep 5'), /failed=0/);
+  assert.match(await failed('touch "$OUT_DIR/ready"; exec sleep 5'), /failed=1/);
 });
 
 // The soak's other inputs, made up so that every other check passes: four
