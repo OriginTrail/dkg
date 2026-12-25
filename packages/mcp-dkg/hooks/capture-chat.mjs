@@ -408,7 +408,9 @@ async function postJson(api, route, token, body) {
   });
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`${route} → ${res.status}: ${text.slice(0, 300)}`);
+    const error = new Error(`${route} → ${res.status}: ${text.slice(0, 300)}`);
+    error.status = res.status;
+    throw error;
   }
   return text ? JSON.parse(text) : {};
 }
@@ -439,40 +441,98 @@ function perTurnAssertionName(cfg, sessionKey, turnIdx) {
 }
 
 /**
- * Resolve whether a session should auto-promote to SWM.
+ * Read whether a session's turns may be auto-promoted to SWM.
  *
- * Rules (in order):
- *   1. If `cfg.autoShare` is false for this operator, never promote.
- *   2. If the session has an explicit `chat:privacy "private"` flag in
- *      any memory layer, never promote — the operator explicitly opted
- *      out for this thread (via direct daemon writes or the node UI;
- *      the V9 MCP tool that used to flip this in-band is retired).
- *   3. Otherwise, promote.
+ *   'private' — the session has an explicit `chat:privacy "private"` flag;
+ *               the operator opted out for this thread (via direct daemon
+ *               writes or the node UI; the V9 MCP tool that used to flip
+ *               this in-band is retired). Also when the node holds no flag
+ *               and `capture.privacy` is private: a session's own flag is in
+ *               working memory until it is shared, where the question below
+ *               does not look.
+ *   'share'   — otherwise, once the node has answered.
+ *   'unknown' — the question failed (a node that is still starting answers
+ *               503, and a question can run into a time limit). Nothing is
+ *               shared then: the turn waits for a later answer.
  *
  * Re-reads each turn (no cache) so a mid-session privacy flip is
  * respected — caching once-per-session leaked private turns into SWM
  * in the V9 implementation.
  */
-async function shouldPromote(cfg, state) {
-  if (!cfg.autoShare) return false;
+async function readSharingSetting(cfg, state) {
   try {
     const q = `
       SELECT ?p WHERE {
         <${state.sessionUri}> <${P.privacy}> ?p .
-      } LIMIT 1`;
+      }`;
     const body = await postJson(cfg.api, '/api/query', cfg.token, {
       contextGraphId: cfg.project,
       subGraphName: cfg.subGraph,
       sparql: q,
       includeSharedMemory: true,
     });
-    const row = body?.result?.bindings?.[0];
-    const raw = row ? String(row.p ?? '') : '';
-    const privacy = raw.replace(/^"|"$/g, '').replace(/"\^\^<.*>$/, '').replace(/"@.+$/, '') || 'team';
-    return privacy !== 'private';
+    const rows = body?.result?.bindings;
+    if (!Array.isArray(rows)) throw new Error('/api/query → no bindings in the answer');
+    // A session can carry more than one flag (the default it was written with and
+    // a later "private"), in no particular order: any "private" one counts.
+    const flags = rows.map((row) => String(row.p ?? '')
+      .replace(/^"|"$/g, '').replace(/"\^\^<.*>$/, '').replace(/"@.+$/, ''));
+    if (!flags.length) flags.push(cfg.privacy);
+    return { setting: flags.includes('private') ? 'private' : 'share' };
   } catch (err) {
-    log(`shouldPromote: privacy query failed (${err?.message ?? err}); falling back to cfg.autoShare=${cfg.autoShare}`);
-    return cfg.autoShare;
+    return { setting: 'unknown', reason: err?.message ?? String(err) };
+  }
+}
+
+/**
+ * Rewrite only the list of waiting turns. The state file is read again
+ * because the next prompt's hook may have written to it meanwhile.
+ */
+function saveWaitingTurns(sessionKey, names) {
+  const state = loadSessionState(sessionKey);
+  if (!state) return;
+  if (names.length) state.unshared = names;
+  else delete state.unshared;
+  saveSessionState(sessionKey, state);
+}
+
+/**
+ * Share every turn of this session that is in working memory and not yet
+ * shared: the one just written and any held back earlier. The list lives in
+ * the session's state file, so a turn stays on it until it is shared or the
+ * session turns out to be private.
+ */
+async function shareWaitingTurns(cfg, state) {
+  const { sessionKey } = state;
+  let waiting = state.unshared ?? [];
+  if (!waiting.length) return;
+  const { setting, reason } = await readSharingSetting(cfg, state);
+  if (setting === 'unknown') {
+    log(`share held: could not read the privacy setting of session ${sessionKey} (${reason}); ` +
+      `${waiting.length} turn(s) stay in working memory until a later turn can read it`);
+    return;
+  }
+  if (setting === 'private') {
+    saveWaitingTurns(sessionKey, []);
+    log(`auto-share skipped: session ${sessionKey} is private`);
+    return;
+  }
+  for (const name of waiting) {
+    let again = false;
+    try {
+      // Each assertion contains the complete turn and session payload, so share
+      // that Knowledge Asset atomically; entity arrays are a retired subset mode.
+      await shareAssertionAtomically(cfg, name);
+    } catch (e) {
+      // No answer, "busy" and a server error may pass; any other refusal will not.
+      again = !e.status || e.status === 429 || e.status >= 500;
+      log(`share turn: ${e.message}`);
+    }
+    waiting = waiting.filter((other) => other !== name);
+    // A turn to try again goes to the end, so it cannot keep the others waiting.
+    if (again) waiting.push(name);
+    saveWaitingTurns(sessionKey, waiting);
+    if (again) return;
   }
 }
 
@@ -616,13 +676,9 @@ async function handleAfterAgentResponse(cfg, payload) {
     state.pendingPrompt = null;
     state.pendingTurnIndex = null;
     if (bootstrapSession) state.sessionWritten = true;
-    if (await shouldPromote(cfg, state)) {
-      // Each assertion contains the complete turn and session payload, so share
-      // that Knowledge Asset atomically; entity arrays are a retired subset mode.
-      await shareAssertionAtomically(cfg, turnAssertion).catch((e) => log(`share turn: ${e.message}`));
-    } else if (cfg.autoShare) {
-      log(`auto-share skipped: session ${sessionKey} is private`);
-    }
+    // With auto-share off nothing waits, including turns held back before.
+    if (cfg.autoShare) state.unshared = [...(state.unshared ?? []), turnAssertion];
+    else delete state.unshared;
     log(`wrote turn #${idx} for session ${sessionKey}${bootstrapSession ? ' (bootstrapped session)' : ''}`);
   } catch (err) {
     // Slot idx is ABANDONED — `maxAssignedTurnIndex` was already
@@ -643,7 +699,10 @@ async function handleAfterAgentResponse(cfg, payload) {
   }
 
   state.lastEventAt = now;
+  // Saved before the node is asked about sharing: if the hook is stopped while
+  // it waits, the turn is still on the list.
   saveSessionState(sessionKey, state);
+  if (writeOk) await shareWaitingTurns(cfg, state);
   return writeOk;
 }
 

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, StoreSchedulerBusyError, activeDefaultStoreWorkPriority, type Quad } from '@origintrail-official/dkg-storage';
-import { clearOldVersionCopies, OLD_VERSION_COPIES_CLEARED_GRAPH, OLD_VERSION_COPIES_STEP } from '../src/internal/old-version-copies.js';
+import { clearOldVersionCopies, OLD_VERSION_COPIES_PAGE, OLD_VERSION_COPIES_STEP } from '../src/internal/old-version-copies.js';
 import { createVmRecoveryHostHarness } from './_helpers/vm-recovery-host.js';
 
 const DKG = 'http://dkg.io/ontology/';
@@ -15,12 +15,13 @@ const ual = (number: number) => `did:dkg:otp:2043/${AUTHOR}/${number}`;
 function updatedAsset(number: number, graph = CG, copies = COPIES): Quad[] {
   const assertionGraph = `${graph}/_verifiable_memory/${AUTHOR}/${number}`;
   const statement = (value: string, held: string): Quad => ({ subject: `urn:asset:${number}`, predicate: NAME, object: `"${value}"`, graph: held });
-  const copied = [statement('old', copies)];
-  const rows = { contentScopeVersion: '"2"', assertionVersion: '"2"', assertionGraph };
+  const root = (quad: Quad) => `"${Buffer.from(computeFlatKCRootV10([quad], [])).toString('hex')}"`;
+  const [old, current] = [statement('old', copies), statement('new', assertionGraph)];
+  const rows = { contentScopeVersion: '"2"', assertionVersion: '"2"', assertionGraph, merkleRoot: root(current) };
   return [
-    ...copied, statement('new', assertionGraph),
+    old, current,
     ...Object.entries(rows).map(([name, object]) => ({ subject: ual(number), predicate: DKG + name, object, graph: `${graph}/_meta` })),
-    { subject: ual(number), predicate: `${DKG}merkleRoot`, object: `"${Buffer.from(computeFlatKCRootV10(copied, [])).toString('hex')}"`, graph: `${copies}/_meta` },
+    { subject: ual(number), predicate: `${DKG}merkleRoot`, object: root(old), graph: `${copies}/_meta` },
   ];
 }
 
@@ -68,20 +69,45 @@ describe('clearing old copies of updated assets', () => {
     expect(hasGraph).toHaveBeenCalledOnce();
   });
 
-  it('leaves a copy it cannot confirm, says so once, and does not look at the graph again after a restart', async () => {
-    await store.insert([...updatedAsset(1), ...updatedAsset(2),
+  it('leaves what it cannot confirm and what the asset may still need, and says so once per start', async () => {
+    await store.insert([...updatedAsset(1), ...updatedAsset(2), ...updatedAsset(3),
       { subject: 'urn:asset:1', predicate: 'urn:note', object: '"from another asset"', graph: COPIES }]);
+    // Asset 3 lost its own statement.
+    await store.dropGraph(`${CG}/_verifiable_memory/${AUTHOR}/3`);
+    const line = `Old copies of updated assets in "old-copies": 1 removed, 2 left, because they can't be confirmed or are still needed. `
+      + `The verifiable-memory view can show earlier values for ${ual(1)}. The stored statements don't give the Merkle root of ${ual(3)}`;
     const step = start();
     await step();
     await step();
-    expect(await store.countQuads(COPIES)).toBe(2);
-    expect(messages('info')).toHaveLength(1);
-    expect(messages('info')[0]).toMatch(`1 removed, 1 left, because they can't be confirmed or an older asset needs them. The verifiable-memory view can show earlier values for ${ual(1)}`);
+    expect(await store.countQuads(COPIES)).toBe(3);
+    expect(messages('info')).toEqual([line]);
 
-    const query = vi.spyOn(store, 'query');
     await start()();
-    expect(query.mock.calls.map(([sparql]) => sparql)).toEqual([expect.stringContaining(`ASK { GRAPH <${OLD_VERSION_COPIES_CLEARED_GRAPH}>`)]);
-    expect(messages('info')).toHaveLength(1);
+    expect(messages('info')).toEqual([line, line.replace('1 removed', '0 removed')]);
+    expect(await store.countQuads(COPIES)).toBe(3);
+  });
+
+  it('finds a copy that became an old one after the graph was through', async () => {
+    await store.insert(updatedAsset(1));
+    await start()();
+    expect(await copiesLeft()).toBe(0);
+    // A later update could not remove its copy, or a release up to 10.2.5 ran in between.
+    await store.insert(updatedAsset(2));
+    await start()();
+    expect(await copiesLeft()).toBe(0);
+  });
+
+  it('gets past the copies that stay when they fill a whole page', async () => {
+    const list = vi.spyOn(store, 'query');
+    const stay = Array.from({ length: OLD_VERSION_COPIES_PAGE + 1 }, (_, index) => index + 1);
+    await store.insert(stay.flatMap(number => updatedAsset(number)));
+    await store.insert(stay.map(number => ({ subject: `urn:asset:${number}`, predicate: 'urn:note', object: '"from another asset"', graph: COPIES })));
+    await store.insert(updatedAsset(stay.length + 1));
+    const step = start();
+    for (let pass = 0; pass < stay.length && messages('info').length === 0; pass += 1) await step();
+    expect(messages('info')[0]).toMatch(`: 1 removed, ${stay.length} left,`);
+    expect(messages('info')[0]).toMatch(/ and 496 more$/);
+    expect(list.mock.calls.filter(([, options]) => options?.source === 'publisher.oldVersionCopies.page')).toHaveLength(2);
   });
 
   it('asks the store once and writes nothing for a graph without copies', async () => {

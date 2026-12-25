@@ -38,7 +38,8 @@ import {
   type WorkspacePublicSnapshotStore,
 } from '@origintrail-official/dkg-publisher';
 import type { SyncPhase } from '../auth/request-build.js';
-import { didSyncPeerRespond, isSyncBackoffWorthyError, isSyncPermanentRejection, isSyncTransportFailure } from '../error-tags.js';
+import { isSyncPermanentRejection } from '../error-tags.js';
+import { recordSharedMemorySyncError } from './shared-memory-error-accounting.js';
 import {
   isNamedSubgraphSharedMemoryDataGraph,
   isNamedSubgraphSharedMemoryMetaGraph,
@@ -439,7 +440,6 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
     }
   };
 
-  let peerFailed = false;
   const shouldStopAfterBackoffWorthyFailure = (contextGraphId: string, reason: string): boolean => {
     if (!stopOnBackoffWorthyFailure) return false;
     logInfo(ctx, `Stopping SWM sync fanout for ${remotePeerId} after "${contextGraphId}" (${reason})`);
@@ -1534,31 +1534,11 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
         // guard should have filtered this before the insert.
         logWarn(ctx, `PERMANENT ingest rejection for "${pid}" reached the SWM sync catch — an insert seam is missing the oversize guard (sync/oversize-filter.ts): ${err instanceof Error ? err.message : String(err)}`);
       }
-      const backoffWorthy = isSyncBackoffWorthyError(err);
-      if (backoffWorthy) {
-        summary.backoffWorthyFailures += 1;
-      }
-      if ((err as Error & { syncDenied?: boolean }).syncDenied) {
-        summary.deniedPhases += 1;
-      } else if (
-        peerRespondedForContextGraph ||
-        didSyncPeerRespond(err) ||
-        !isSyncTransportFailure(err)
-      ) {
-        recordSharedMemoryPhaseFailure(
-          summary,
-          isSyncTransportFailure(err) ? 'transport' : 'materialization',
-        );
-      } else {
-        peerFailed = true;
-      }
+      const backoffWorthy = recordSharedMemorySyncError(summary, err, peerRespondedForContextGraph);
       if (backoffWorthy && shouldStopAfterBackoffWorthyFailure(pid, 'backoff-worthy failure')) {
         break;
       }
     }
-  }
-  if (peerFailed) {
-    summary.failedPeers = 1;
   }
   if (summary.insertedTriples > 0) {
     logInfo(ctx, `SWM sync complete: ${summary.insertedTriples} triples from ${remotePeerId}`);

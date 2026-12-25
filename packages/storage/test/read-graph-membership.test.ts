@@ -259,9 +259,11 @@ function referenceViewMember(graph: string, layer: MemoryLayer.VerifiableMemory 
   const routeFiltered = (prefix: string) => graph.startsWith(prefix) && !graph.includes('/_meta') && !graph.includes('/staging/');
   const resolve = (sub?: string) => {
     const base = sub ? `${root}/${sub}` : root;
+    // Membership adds one exclusion here: the layer's own bare staging graph, not a deeper name that ends the same.
+    const layerFiltered = (prefix: string) => routeFiltered(prefix) && graph !== `${prefix}staging`;
     return layer === VM
-      ? graph === base || routeFiltered(`${base}/_verifiable_memory/`)
-      : graph === `${base}/_shared_memory` || routeFiltered(`${base}/_shared_memory/`);
+      ? graph === base || layerFiltered(`${base}/_verifiable_memory/`)
+      : graph === `${base}/_shared_memory` || layerFiltered(`${base}/_shared_memory/`);
   };
   let selected = resolve(subGraphName);
   if (subGraphName === undefined) {
@@ -274,10 +276,9 @@ function referenceViewMember(graph: string, layer: MemoryLayer.VerifiableMemory 
   for (const child of snapshot.childContextGraphRoots) {
     if (child.startsWith(`${root}/`) && (graph === child || graph.startsWith(`${child}/`))) selected = false;
   }
-  // Added by membership: reserved partitions anywhere, and a shared layer's bare staging graph.
+  // Also added by membership: reserved partitions anywhere.
   const segments = graph.split('/');
   if (['_private', '_rules', READ_GRAPH_SEGMENT, '_shared_memory_meta'].some((segment) => segments.slice(1).includes(segment))) selected = false;
-  if (/\/_(?:shared|verifiable)_memory\/staging$/.test(graph)) selected = false;
   return selected;
 }
 

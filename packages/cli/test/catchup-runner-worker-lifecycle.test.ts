@@ -345,6 +345,24 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(posted.result.connectedPeers).toBe(3);
   });
 
+  it.each([
+    { graph: 'private', isPrivate: true, includeSharedMemory: true, steps: ['connect cg-owner', 'resolve'] },
+    { graph: 'private', isPrivate: true, includeSharedMemory: false, steps: ['resolve'] },
+    { graph: 'public', isPrivate: false, includeSharedMemory: true, steps: ['resolve'] },
+  ])('connects to the owner first only for shared memory of a private graph ($graph, $includeSharedMemory)', async (input) => {
+    const steps: string[] = [];
+    const { agent } = bridgeAgent({
+      isPrivateContextGraph: async () => input.isPrivate,
+      connectPrivateGraphOwner: async (contextGraphId: string) => { steps.push(`connect ${contextGraphId}`); },
+      resolveSyncPeerWithProvenance: async () => {
+        steps.push('resolve');
+        return { peerId: 'peer-owner', provenance: 'registry' };
+      },
+    });
+    await invokeThroughBridge(agent, 'prepareCatchup', ['cg-owner', input.includeSharedMemory]);
+    expect(steps).toEqual(input.steps);
+  });
+
   it('keeps connected fallback peers when the preferred curator connection fails', async () => {
     const { agent } = bridgeAgent({
       resolveSyncPeerWithProvenance: async () => ({

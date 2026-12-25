@@ -3,8 +3,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-import { sel } from '../helpers/selectors.js';
-import { PRIMARY_CG } from '../helpers/real-node.js';
+import { createVisibleDevnetContextGraph } from '../helpers/devnet-context-graph.js';
 
 /**
  * Import → Working-Memory round-trip under the rc.17 uniform per-KA layout.
@@ -15,85 +14,59 @@ import { PRIMARY_CG } from '../helpers/real-node.js';
  * WM view (and every WM panel/widget) actually reads — so a freshly imported
  * document showed ZERO content in Working Memory even though the bytes landed.
  *
- * The existing `triple-counts` WM test only asserts "doesn't crash"; this drives
- * a REAL import through the UI and asserts the content surfaces (entities,
- * counts, graph render), which is the user-visible contract.
+ * This drives a REAL import through the UI and asserts the content surfaces
+ * (entity card, triple count, graph), which is the user-visible contract. The
+ * import goes into a context graph of its own, so nothing else can provide the
+ * content the checks look for.
  */
-test.describe('Import → Working Memory round-trip (per-KA)', () => {
-  test.describe.configure({ mode: 'serial' });
+test('a markdown import surfaces its entity, triples and graph in the WM layer', async ({
+  page,
+  shell,
+  leftPanel,
+  importFilesModal,
+  projectLayer,
+}) => {
+  const stamp = Date.now();
+  const title = `Roundtrip ${stamp}`;
+  const cg = await createVisibleDevnetContextGraph(`import-roundtrip-${stamp}`, `Import roundtrip ${stamp}`);
+  await shell.goto();
+  await leftPanel.expandProject(cg.name);
 
-  // One real import shared across the assertions below (each import is a real
-  // create+finalize+write round-trip, so we do it once and inspect the result).
-  test('a markdown import surfaces its triples + entities in the WM layer', async ({
-    page,
-    shell,
-    leftPanel,
-    importFilesModal,
-    projectLayer,
-  }) => {
-    await shell.goto();
-    await leftPanel.expandProject(PRIMARY_CG);
+  const dir = mkdtempSync(join(tmpdir(), 'e2e-wm-roundtrip-'));
+  const fpath = join(dir, `roundtrip-${stamp}.md`);
+  writeFileSync(
+    fpath,
+    `# ${title}\n\n## Drugs\n- Warfarin interacts with aspirin\n- Metformin treats diabetes\n- Ibuprofen relieves pain\n`,
+  );
 
-    const stamp = Date.now();
-    const dir = mkdtempSync(join(tmpdir(), 'e2e-wm-roundtrip-'));
-    const fname = `roundtrip-${stamp}.md`;
-    const fpath = join(dir, fname);
-    writeFileSync(
-      fpath,
-      `# Roundtrip ${stamp}\n\n## Drugs\n- Warfarin interacts with aspirin\n- Metformin treats diabetes\n- Ibuprofen relieves pain\n`,
-    );
+  // ── Import through the UI ────────────────────────────────────────────────
+  await projectLayer.clickImport();
+  await expect(importFilesModal.overlay).toBeVisible();
+  await importFilesModal.selectFile(fpath);
+  await expect(importFilesModal.importBtn).toBeEnabled();
+  await importFilesModal.startImport();
+  // The import is a real create→finalize→write; give the result panel room. The panel is
+  // shown for a failed import too: its status is what says how it ended.
+  await expect(importFilesModal.result).toBeVisible({ timeout: 60_000 });
+  await expect(importFilesModal.result).toHaveAttribute('data-import-status', 'success');
+  await importFilesModal.clickDone();
 
-    // ── Import through the UI ────────────────────────────────────────────────
-    await projectLayer.clickImport();
-    await expect(importFilesModal.overlay).toBeVisible();
-    await importFilesModal.selectFile(fpath);
-    await expect(importFilesModal.importBtn).toBeEnabled();
-    await importFilesModal.startImport();
-    // The import is a real create→finalize→write; give the result panel room.
-    await expect(importFilesModal.result).toBeVisible({ timeout: 60_000 });
-    await importFilesModal.clickDone();
+  // ── Working Memory must now show the imported content ─────────────────────
+  await projectLayer.switchLayer('Working Memory');
+  await expect(
+    projectLayer.entityCard(title).first(),
+    'the imported document is listed by its title',
+  ).toBeVisible({ timeout: 20_000 });
+  await expect(projectLayer.readProblem).toHaveCount(0);
 
-    // ── Working Memory must now show the imported content ─────────────────────
-    await projectLayer.switchLayer('Working Memory');
-    await expect(page.locator('.v10-me-error')).toBeHidden();
-    const body = page.locator('.v10-layer-expand-body').first();
-    await expect(body).toBeVisible({ timeout: 20_000 });
-
-    // The KA must surface as real entity/triple content. Pre-fix this region was
-    // empty (data sat in the orphaned legacy graph). Accept any of the canonical
-    // entity-content signals the shared MemoryLayerView renders.
-    const wmContent = page.locator(
-      '.v10-entity-card, .v10-entity-card-triples, .v10-item-count',
-    );
-    await expect(wmContent.first()).toBeVisible({ timeout: 20_000 });
-
-    // ── The triple count must be positive (the "right amount of triples") ─────
+  // ── The triple count must be positive (the "right amount of triples") ─────
+  await expect.poll(async () => {
     const cells = await projectLayer.getStatStripCells();
-    const tripleCell = cells.find((c) => c.label.toLowerCase().includes('triple'));
-    expect(tripleCell, 'WM stat strip should expose a triple count').toBeTruthy();
-    const tripleCount = Number(String(tripleCell?.value ?? '').replace(/[^0-9]/g, ''));
-    expect(tripleCount, 'imported markdown must yield >0 WM triples').toBeGreaterThan(0);
-  });
+    const triples = cells.find((c) => c.label.toLowerCase().includes('triple'));
+    return Number((triples?.value ?? 'no triple count').replace(/,/g, ''));
+  }, { message: 'triples counted in Working Memory', timeout: 20_000 }).toBeGreaterThan(0);
 
-  test('the imported WM content renders in graph view without error', async ({
-    page,
-    shell,
-    leftPanel,
-    projectLayer,
-  }) => {
-    await shell.goto();
-    await leftPanel.expandProject(PRIMARY_CG);
-    await projectLayer.switchLayer('Working Memory');
-    await expect(page.locator('.v10-me-error')).toBeHidden();
-
-    // Toggle into graph render mode (the RDF graph canvas) and assert it mounts.
-    const graphToggle = page
-      .locator(`${sel.center.content} button`)
-      .filter({ hasText: /graph/i })
-      .first();
-    if (await graphToggle.isVisible().catch(() => false)) {
-      await graphToggle.click();
-      await expect(page.locator(sel.layer.graphCanvas).first()).toBeVisible({ timeout: 20_000 });
-    }
-  });
+  // ── The document and its section are linked, so the graph draws them ──────
+  await projectLayer.openLayerTab('Graph');
+  await expect(page.locator('.v10-graph-canvas canvas').first()).toBeVisible({ timeout: 20_000 });
 });
