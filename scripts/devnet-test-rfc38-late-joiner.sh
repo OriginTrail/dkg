@@ -11,7 +11,8 @@
 # retain curated ciphertext under the current strip policy; this suite
 # checks member recovery and the zero-custody boundary together.
 #
-# Five scenarios:
+# Five scenarios. A, C, D and E run together; B runs alone, with the argument
+# `member-from-member`, and has its own entry in devnet/suites.json:
 #
 #   SCENARIO A — member-from-curator catchup (baseline, curator online):
 #     • Curator (N5) creates curated CG with [N5, N6] in allowlist.
@@ -28,10 +29,9 @@
 #     • N3 (third member) calls catchup against N6 (second member).
 #       Asserts: the catch-up inserts triples and N3 reads all 7 —
 #       proves any current member can serve any other member.
-#     • If it does not, the suite goes on with the other scenarios and
-#       fails at the end. It then also shows whether N6 serves N3 when
+#     • If it does not, the failure also says whether N6 serves N3 when
 #       asked through /api/context-graph/recover-shared-memory.
-#     • Curator comes back online for the rest of the suite.
+#     • Curator comes back online at the end.
 #
 #   SCENARIO C — outsider catchup, curator offline:
 #     • Curator (N5) creates a THIRD curated CG with [N5, N3] in
@@ -41,8 +41,11 @@
 #     • N6 (non-member who somehow knows the CG id) tries to catch up
 #       from whoever is there.
 #     • Asserts: the CG is registered, so N6's own node refuses to ask
-#       for its shared memory; the host-mode request goes out, and N3,
-#       which holds the triples, refuses it; N6 applies zero, and none is in its store.
+#       for its shared memory, and its log says so; N6 applies zero, and
+#       none is in its store. A host-mode request still goes to the cores.
+#       They serve nobody there, members included, so their answer shows
+#       nothing about membership. That another node refuses by the member
+#       list is what cross-cg and lu7's second scenario show.
 #     • Curator comes back online.
 #
 #   SCENARIO D — private member reconnect under the current transport:
@@ -70,12 +73,19 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
 # shellcheck source=devnet-privacy-helpers.sh
 source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
+# shellcheck source=devnet-curated-join-helpers.sh
+source "$SCRIPT_DIR/devnet-curated-join-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 API_PORT_BASE=9201
 CURATOR_NODE=5
 MEMBER_NODE=6
 THIRD_MEMBER_NODE=3
 CORE_NODES=(1 2 3 4)
+case "$*" in
+  '') ONLY_B=0 ;;
+  member-from-member) ONLY_B=1 ;;
+  *) echo "usage: $0 [member-from-member]" >&2; exit 2 ;;
+esac
 
 log()  { echo "[lj] $*"; }
 warn() { echo "[lj] WARN: $*" >&2; }
@@ -247,21 +257,8 @@ republish_agent_profile() {
 }
 
 connect_member_to() {
-  local target="$1" multiaddr body response
-  multiaddr=$(cat "$(node_dir "$target")/multiaddr" 2>/dev/null) ||
-    fail "multiaddr of node $target is unavailable"
-  body=$(MULTIADDR="$multiaddr" node -e '
-    console.log(JSON.stringify({multiaddr:process.env.MULTIADDR}));
-  ')
-  for _ in 1 2 3; do
-    response=$(api_call_agent "$MEMBER_NODE" POST /api/connect "$body") || response=""
-    if [ -n "$response" ] && [ "$(parse_json "$response" '.connected')" = true ]; then
-      log "✓ member reconnected to node $target"
-      return 0
-    fi
-    sleep 5
-  done
-  fail "member could not reconnect to node $target"
+  devnet_connect_member_to_curator "$MEMBER_NODE" "$1" || fail "member could not connect to node $1: $DEVNET_CONNECT_ANSWER"
+  log "✓ member connected to node $1"
 }
 
 # Poll `/api/connections` on $node until $targetPeer is in the
@@ -298,7 +295,7 @@ wait_for_peer_link() {
 # Create a registered curated CG at the curator and pre-create it on the other
 # members: context graph, label, allowlist (JSON), members' nodes.
 create_private_graph() {
-  local cg="$1" label="$2" allowed="$3" node register answer onchain
+  local cg="$1" label="$2" allowed="$3" node register answer
   shift 3
   for node in "$CURATOR_NODE" "$@"; do
     register=false; [ "$node" != "$CURATOR_NODE" ] || register=true
@@ -307,9 +304,9 @@ create_private_graph() {
       log "  node $node pre-created CG_$label"
       continue
     fi
-    onchain=$(parse_json "$answer" '.onChainId') || true
-    [ -n "$onchain" ] || fail "curator CG_$label create failed: $answer"
-    log "  curator created+registered: onChainId=$onchain"
+    ON_CHAIN=$(parse_json "$answer" '.onChainId') || true
+    [ -n "$ON_CHAIN" ] || fail "curator CG_$label create failed: $answer"
+    log "  curator created+registered: onChainId=$ON_CHAIN"
   done
 }
 
@@ -359,7 +356,65 @@ connect_member_to "$CURATOR_NODE"
 sleep 5
 
 STAMP=$(date +%s)
-FAILED_B=0
+
+if [ "$ONLY_B" = 1 ]; then
+  # ===========================================================================
+  act "SCENARIO B: member-from-member catchup (curator offline)"
+  # ===========================================================================
+  CG_B="${CURATOR_AGENT}/lj-B-${STAMP}"
+  log "Create curated CG: $CG_B (allowlist=[curator, member, third-member])"
+
+  create_private_graph "$CG_B" B "[\"$CURATOR_AGENT\",\"$MEMBER_AGENT\",\"$THIRD_AGENT\"]" "$MEMBER_NODE" "$THIRD_MEMBER_NODE"
+  sleep 3
+
+  log "Stopping third member (node $THIRD_MEMBER_NODE) before anything is written..."
+  kill_node "$THIRD_MEMBER_NODE"
+
+  # The curator's handshake with the member burns its ~20s deadline on a stale
+  # dial, so look at the link before the write.
+  wait_for_peer_link "$CURATOR_NODE" "$MEMBER_PEER"
+  write_private_triples "$CG_B" B 0 7
+  # How the member got the data is incidental, but it needs all of it before the
+  # curator goes down.
+  rfc38_wait_quads "$MEMBER_NODE" "$CG_B" "$WRITTEN_PAYLOAD" member
+
+  log "Killing curator (node $CURATOR_NODE), then starting the third member..."
+  kill_node "$CURATOR_NODE"
+  restart_node "$THIRD_MEMBER_NODE"
+  connect_member_to "$THIRD_MEMBER_NODE"
+  wait_for_peer_link "$THIRD_MEMBER_NODE" "$MEMBER_PEER"
+  # A node that has just started may not answer reads of the graph yet.
+  for _ in $(seq 1 30); do
+    N_B_PRE=$(query_count "$THIRD_MEMBER_NODE" "$CG_B") || true
+    [ -z "$N_B_PRE" ] || break
+    sleep 2
+  done
+  [ "$N_B_PRE" = 0 ] || fail "third member was offline during the write and has '$N_B_PRE' of the 7 triples before its catch-up, expected 0: the catch-up would prove nothing"
+
+  # The documented way to recover from a specific member while the curator is
+  # offline is a catch-up with that member's peerId.
+  log "Third-member ($THIRD_MEMBER_NODE) catchup against member ($MEMBER_NODE, peer=$MEMBER_PEER)..."
+  for attempt in 1 2 3; do
+    [ "$attempt" = 1 ] || sleep 5
+    CATCHUP_B=$(api_call_agent "$THIRD_MEMBER_NODE" POST /api/shared-memory/catchup "{ \"contextGraphId\": \"$CG_B\", \"peerId\": \"$MEMBER_PEER\" }")
+    INSERTED_B=$(parse_json "$CATCHUP_B" '.totalInsertedTriples') || true
+    [ -n "$INSERTED_B" ] || fail "third-member catchup returned no result: $CATCHUP_B"
+    log "  catchup response (attempt $attempt/3): $CATCHUP_B"
+    [ "$INSERTED_B" = 0 ] || break
+  done
+  N_B=$(query_count "$THIRD_MEMBER_NODE" "$CG_B")
+  if [ "$INSERTED_B" = 0 ] || [ "$N_B" != 7 ]; then
+    # Whether the member would serve the third member is worth knowing here: this
+    # route asks exactly the peer it is given.
+    RECOVERY_B=$(api_call_agent "$THIRD_MEMBER_NODE" POST /api/context-graph/recover-shared-memory "{ \"contextGraphId\": \"$CG_B\", \"remotePeerId\": \"$MEMBER_PEER\" }") || true
+    warn "  recover-shared-memory from the same member: $RECOVERY_B"
+    fail "SCENARIO B: third member's catch-up from the other member brought $N_B of 7 triples while the curator was offline (peersAttempted=$(parse_json "$CATCHUP_B" '.peersAttempted'), inserted=$INSERTED_B); asked through recover-shared-memory, the same member brought $(query_count "$THIRD_MEMBER_NODE" "$CG_B") of 7"
+  fi
+  log "✓ SCENARIO B: third-member resync via OTHER MEMBER brought all 7 triples (inserted: $INSERTED_B)"
+  log "RFC-38 LATE-JOINER test, member-from-member: PASS"
+  # The curator comes back with the restore at the exit.
+  exit 0
+fi
 
 # ===========================================================================
 act "SCENARIO A: member-from-curator catchup (baseline)"
@@ -398,75 +453,6 @@ done
 log "✓ SCENARIO A: member sees all 5 triples via SPARQL"
 
 # ===========================================================================
-act "SCENARIO B: member-from-member catchup (curator offline)"
-# ===========================================================================
-CG_B="${CURATOR_AGENT}/lj-B-${STAMP}"
-log "Create curated CG: $CG_B (allowlist=[curator, member, third-member])"
-
-create_private_graph "$CG_B" B "[\"$CURATOR_AGENT\",\"$MEMBER_AGENT\",\"$THIRD_AGENT\"]" "$MEMBER_NODE" "$THIRD_MEMBER_NODE"
-sleep 3
-
-log "Stopping third member (node $THIRD_MEMBER_NODE) before anything is written..."
-kill_node "$THIRD_MEMBER_NODE"
-
-# The curator's handshake with the member burns its ~20s deadline on a stale
-# dial, so look at the link before the write.
-wait_for_peer_link "$CURATOR_NODE" "$MEMBER_PEER"
-write_private_triples "$CG_B" B 0 7
-# How the member got the data is incidental, but it needs all of it before the
-# curator goes down.
-rfc38_wait_quads "$MEMBER_NODE" "$CG_B" "$WRITTEN_PAYLOAD" member
-
-log "Killing curator (node $CURATOR_NODE), then starting the third member..."
-kill_node "$CURATOR_NODE"
-restart_node "$THIRD_MEMBER_NODE"
-connect_member_to "$THIRD_MEMBER_NODE"
-wait_for_peer_link "$THIRD_MEMBER_NODE" "$MEMBER_PEER"
-# A node that has just started may not answer reads of the graph yet.
-for _ in $(seq 1 30); do
-  N_B_PRE=$(query_count "$THIRD_MEMBER_NODE" "$CG_B") || true
-  [ -z "$N_B_PRE" ] || break
-  sleep 2
-done
-[ "$N_B_PRE" = 0 ] || fail "third member was offline during the write and has '$N_B_PRE' of the 7 triples before its catch-up, expected 0: the catch-up would prove nothing"
-
-# The documented way to recover from a specific member while the curator is
-# offline is a catch-up with that member's peerId.
-log "Third-member ($THIRD_MEMBER_NODE) catchup against member ($MEMBER_NODE, peer=$MEMBER_PEER)..."
-for attempt in 1 2 3; do
-  [ "$attempt" = 1 ] || sleep 5
-  CATCHUP_B=$(api_call_agent "$THIRD_MEMBER_NODE" POST /api/shared-memory/catchup "{ \"contextGraphId\": \"$CG_B\", \"peerId\": \"$MEMBER_PEER\" }")
-  INSERTED_B=$(parse_json "$CATCHUP_B" '.totalInsertedTriples') || true
-  [ -n "$INSERTED_B" ] || fail "third-member catchup returned no result: $CATCHUP_B"
-  log "  catchup response (attempt $attempt/3): $CATCHUP_B"
-  [ "$INSERTED_B" = 0 ] || break
-done
-N_B=$(query_count "$THIRD_MEMBER_NODE" "$CG_B")
-if [ "$INSERTED_B" -gt 0 ] && [ "$N_B" = 7 ]; then
-  RESULT_B="member-to-member catch-up with curator offline, 7 triples"
-  log "✓ SCENARIO B: third-member resync via OTHER MEMBER brought all 7 triples (inserted: $INSERTED_B)"
-else
-  # The other scenarios don't depend on this one, so the suite goes on and
-  # fails at the end. Whether the member would serve the third member is worth
-  # knowing here: this route asks exactly the peer it is given.
-  RESULT_B="third member's catch-up from the other member brought $N_B of 7 triples while the curator was offline (peersAttempted=$(parse_json "$CATCHUP_B" '.peersAttempted'), inserted=$INSERTED_B)"
-  warn "SCENARIO B: $RESULT_B"
-  RECOVERY_B=$(api_call_agent "$THIRD_MEMBER_NODE" POST /api/context-graph/recover-shared-memory "{ \"contextGraphId\": \"$CG_B\", \"remotePeerId\": \"$MEMBER_PEER\" }") || true
-  RESULT_B="$RESULT_B; asked through recover-shared-memory, the same member brought $(query_count "$THIRD_MEMBER_NODE" "$CG_B") of 7"
-  warn "  recover-shared-memory from the same member: $RECOVERY_B"
-  FAILED_B=1
-fi
-
-log "Restarting curator..."
-restart_node "$CURATOR_NODE"
-connect_member_to "$CURATOR_NODE"
-log "✓ curator back online"
-
-# Give the rejoined curator time to settle libp2p before any
-# downstream test relies on it.
-sleep 5
-
-# ===========================================================================
 act "SCENARIO C: outsider catchup with the curator offline"
 # ===========================================================================
 CG_C="${CURATOR_AGENT}/lj-C-${STAMP}"
@@ -485,9 +471,12 @@ kill_node "$CURATOR_NODE"
 log "✓ curator down"
 
 # Node 6 is a member in the other scenarios and NOT in CG_C's allowlist. It
-# creates the CG locally with an allowlist of its own. The CG is registered, so
-# its node still reads the members on chain and refuses to ask for the shared
-# memory. What is left is the host-mode request to the cores.
+# creates the CG locally with an allowlist of its own. Its node knows by then
+# that the CG is registered, so it reads the members on chain and refuses to ask
+# for the shared memory. That refusal has to be in its log before the catch-up:
+# "asked nobody" is also the answer of a node that could not tell. What is left
+# is the host-mode request to the cores, which serve nobody.
+rfc38_wait_registration "$MEMBER_NODE" "$ON_CHAIN"
 MEMBER_LOG_MARK=$(rfc38_log_mark "$MEMBER_NODE")
 api_call_agent "$MEMBER_NODE" POST /api/context-graph/create "$(cat <<EOF
 { "id": "$CG_C", "name": "lj-C late ${STAMP}",
@@ -495,6 +484,9 @@ api_call_agent "$MEMBER_NODE" POST /api/context-graph/create "$(cat <<EOF
   "allowedAgents": ["$MEMBER_AGENT"] }
 EOF
 )" >/dev/null || true
+rfc38_log_wait "$MEMBER_NODE" "$MEMBER_LOG_MARK" "denied for \"$CG_C\": local node is not authorized" \
+  || fail "the outsider's log does not say that its node is not authorized for CG_C, so asking nobody would not show a refusal"
+log "✓ the outsider's own node refused: ${RFC38_LINE#*\] }"
 
 log "Outsider (node $MEMBER_NODE) catchup against whoever is there..."
 CATCHUP_C=$(api_call_agent "$MEMBER_NODE" POST /api/shared-memory/catchup "{ \"contextGraphId\": \"$CG_C\" }")
@@ -521,14 +513,14 @@ log "  catchup response: peersAttempted=$PEERS_ATTEMPTED_C hostPeersAttempted=$H
 [ "$PEERS_ATTEMPTED_C" = 0 ] \
   || fail "outsider asked '$PEERS_ATTEMPTED_C' peer(s) for the shared memory of a registered CG it is no member of — its own node should have refused (response: $CATCHUP_C)"
 rfc38_log_wait "$MEMBER_NODE" "$MEMBER_LOG_MARK" "host-catchup denied by=$THIRD_PEER cg=$CG_C" \
-  || fail "the outsider's log has no refusal of its host-mode request by the third member, which holds the triples (host-mode peers asked: $HOST_PEERS_ATTEMPTED_C)"
+  || fail "the outsider's log does not show that core $THIRD_MEMBER_NODE turned its host-mode request down, as cores do for everybody (host-mode peers asked: $HOST_PEERS_ATTEMPTED_C)"
 
 log "Restarting curator..."
 restart_node "$CURATOR_NODE"
 connect_member_to "$CURATOR_NODE"
 log "✓ curator back online"
 rfc38_only_member_stores "$CURATOR_NODE" "$MEMBER_NODE" "value-C-0" "CG_C's first value"
-log "✓ SCENARIO C: outsider got nothing: its own node did not ask for the shared memory, and $HOST_PEERS_ATTEMPTED_C host-mode peer(s) gave 0 triples"
+log "✓ SCENARIO C: outsider got nothing: its own node refused to ask for the shared memory, and $HOST_PEERS_ATTEMPTED_C host-mode peer(s) gave 0 triples"
 
 # Give the rejoined curator time to settle libp2p before the next
 # scenario relies on it.
@@ -659,15 +651,12 @@ sleep 5
 assert_no_private_core_custody "$CG_E"
 log "✓ SCENARIO E: auto-discovery retained zero private ciphertext on cores"
 
-[ "$FAILED_B" = 0 ] || fail "SCENARIO B: $RESULT_B (scenarios A, C, D and E passed)"
-
 log ""
 log "================================================================"
 log "  RFC-38 LATE-JOINER test: PASS"
 log "================================================================"
 log "  CG_A: curator-to-member catch-up, $N_A triples"
-log "  CG_B: $RESULT_B"
-log "  CG_C: outsider's own node refused, and so did the third member's; zero triples"
+log "  CG_C: outsider's own node refused; zero triples (cores serve nobody)"
 log "  CG_D: private member recovered $N_D_POST triples after curator returned"
 log "  CG_E: chain/beacon auto-discovery retained zero private ciphertext"
 log "================================================================"
