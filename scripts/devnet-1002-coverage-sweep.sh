@@ -1,26 +1,22 @@
 #!/usr/bin/env bash
 #
-# DKG 10.0.2 coverage comprehensive sweep (long-running).
+# DKG 10.0.2 coverage sweep (long-running): the PR-coverage suites again and again
+# on one running devnet, to find those that fail now and then (proof timing, two
+# writers of one copy, shared-memory convergence).
 #
-# ORDER MATTERS (learned the hard way): the stability loop runs on a HEALTHY
-# devnet FIRST; the destructive shell orchestrator (which restarts nodes and can
-# leave the devnet degraded) runs LAST so it can't poison the loop. Every
-# stability round is HEALTH-GUARDED — if the devnet goes unreachable the loop
-# ABORTS immediately instead of hammering a dead devnet.
+# 1. One pass of the suites under `prCoverage` in devnet/suites.json, and
+#    v10-end-to-end.
+# 2. The same suites in a loop until TARGET_SECONDS are over, with a pass rate per
+#    suite. The devnet's health is checked before each round: when it can't be
+#    reached, the loop ends instead of running on a dead devnet.
 #
-# Phases:
-#   1. ONE PASS of the 7 new PR-coverage suites + v10-end-to-end (baseline).
-#   2. STABILITY LOOP of those suites until (TARGET - ORCH reserve) elapses,
-#      health-guarded, aggregating per-suite pass-rates → surfaces intermittents
-#      (RS timing, finalization dual-home race, SWM convergence).
-#   3. (opt-in, LAST) devnet-comprehensive.sh WITH soak — destructive; runs only
-#      if RUN_ORCHESTRATOR=1, time-boxed, and nothing runs after it.
+# It doesn't start devnet-comprehensive.sh, which restarts nodes and takes about four
+# hours: run that on a devnet of its own.
 #
-# Sequential, native-oxigraph only (no emulated blazegraph node) → bounded load.
+# Sequential. pr1386-term-canon compares two backends, so nodes 3-4 need Blazegraph
+# (start Docker before `devnet.sh start 6`).
 #
-# Env: TARGET_SECONDS (default 14400=4h) · RUN_ORCHESTRATOR (default 0) ·
-#      ORCH_RESERVE_SECONDS (default 5400=1.5h if orchestrator on, else 0) ·
-#      SOAK_RS_SECONDS (default 1800) · STABILITY_SUITES (override list)
+# Env: TARGET_SECONDS (default 14400=4h) · STABILITY_SUITES (override list)
 set -u
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$REPO_ROOT"
@@ -29,9 +25,6 @@ RESULTS="${RESULTS_DIR:-$REPO_ROOT/.devnet/1002-sweep/$TS}"; mkdir -p "$RESULTS"
 ln -sfn "$RESULTS" "$(dirname "$RESULTS")/latest" 2>/dev/null || true
 SUMMARY="$RESULTS/summary.log"; START=$(date +%s)
 TARGET_SECONDS="${TARGET_SECONDS:-14400}"
-RUN_ORCHESTRATOR="${RUN_ORCHESTRATOR:-0}"
-SOAK_RS_SECONDS="${SOAK_RS_SECONDS:-1800}"
-if [ "$RUN_ORCHESTRATOR" = "1" ]; then ORCH_RESERVE_SECONDS="${ORCH_RESERVE_SECONDS:-5400}"; else ORCH_RESERVE_SECONDS=0; fi
 
 # Suite list is single-sourced in devnet/suites.json (guarded against drift by
 # devnet/_bootstrap/suite-manifest.test.ts). Read the PR-coverage set from there.
@@ -42,7 +35,6 @@ STABILITY_SUITES="${STABILITY_SUITES:-${NEW_SUITES[*]} v10-end-to-end}"
 
 log() { echo "[1002-sweep $(date -u +'%H:%M:%S')] $*" | tee -a "$SUMMARY"; }
 elapsed() { echo $(( $(date +%s) - START )); }
-loop_deadline() { echo $(( TARGET_SECONDS - ORCH_RESERVE_SECONDS )); }
 
 # devnet health: all 6 node APIs + hardhat reachable. Returns 0 healthy / 1 not.
 # BLIP-TOLERANT: a single probe can transiently ECONNRESET / time out on a busy
@@ -80,22 +72,23 @@ tally() { # $1=name $2=pass|fail|skip
   esac
 }
 
-# Run one suite. Echoes pass|fail|skip. A run whose only outcome is skipped tests
-# is 'skip' (NOT fail — some existing suites skip when a precondition is absent).
+# Run one suite. Echoes pass|fail|skip. A run that ends well but only skipped tests
+# is 'skip' (some existing suites skip when a precondition is absent).
 run_suite() { # $1=suiteDir $2=logTag
   local dir="$1" tag="$2" rc logf="$RESULTS/${2}.log"
   [ -f "devnet/$dir/vitest.config.ts" ] || { echo skip; return; }
-  pnpm vitest run --config "devnet/$dir/vitest.config.ts" > "$logf" 2>&1; rc=$?
-  if [ $rc -eq 0 ]; then echo pass; return; fi
-  # non-zero: distinguish "all skipped" (benign) from a real failure.
-  if grep -qE "Tests +[0-9]+ skipped" "$logf" && ! grep -qE "Tests +[0-9]+ failed" "$logf"; then
-    echo skip; return
-  fi
+  # Without colours, which would stand between the words that we look for below.
+  NO_COLOR=1 pnpm vitest run --config "devnet/$dir/vitest.config.ts" > "$logf" 2>&1; rc=$?
+  # vitest exits 0 when it skipped everything, so a pass needs a test that ran.
+  # When a beforeAll fails it also reports the tests as skipped, with a non-zero exit.
+  if [ $rc -ne 0 ]; then echo fail; return; fi
+  if grep -qE "Tests +([0-9]+ [a-z ]+\| )*[0-9]+ passed" "$logf"; then echo pass; return; fi
+  if grep -qE "Tests +[0-9]+ skipped" "$logf"; then echo skip; return; fi
   echo fail
 }
 
 # ── Pre-flight ────────────────────────────────────────────────────
-log "10.0.2 sweep. target=${TARGET_SECONDS}s orch=${RUN_ORCHESTRATOR} loop_deadline=$(loop_deadline)s results=$RESULTS"
+log "10.0.2 sweep. target=${TARGET_SECONDS}s results=$RESULTS"
 # Fail fast if the suite manifest drifted from disk/pnpm-workspace/package.json —
 # else NEW_SUITES (read from suites.json) could silently under-test.
 if ! pnpm vitest run --config devnet/_bootstrap/vitest.manifest.config.ts > "$RESULTS/manifest-guard.log" 2>&1; then
@@ -110,17 +103,17 @@ log "═══ PHASE 1: baseline one pass (${STABILITY_SUITES}) ═══"
 for s in $STABILITY_SUITES; do r=$(run_suite "$s" "P1-$s"); log "  $(printf '%-6s' "$r") $s"; tally "$s" "$r"; done
 
 # ── Phase 2: health-guarded stability loop ────────────────────────
-log "═══ PHASE 2: stability loop until $(loop_deadline)s elapsed (health-guarded) ═══"
+log "═══ PHASE 2: stability loop until ${TARGET_SECONDS}s elapsed (health-guarded) ═══"
 ROUND=0; ABORTED=0
-while [ "$(elapsed)" -lt "$(loop_deadline)" ]; do
+while [ "$(elapsed)" -lt "$TARGET_SECONDS" ]; do
   if ! healthy; then
     log "⚠ DEVNET UNHEALTHY before round $((ROUND+1)) — ABORTING stability loop (elapsed $(elapsed)s). Not looping on a dead devnet."
     ABORTED=1; break
   fi
   ROUND=$(( ROUND + 1 ))
-  log "── round $ROUND (elapsed $(elapsed)s / $(loop_deadline)s) ──"
+  log "── round $ROUND (elapsed $(elapsed)s / ${TARGET_SECONDS}s) ──"
   for s in $STABILITY_SUITES; do
-    [ "$(elapsed)" -lt "$(loop_deadline)" ] || break
+    [ "$(elapsed)" -lt "$TARGET_SECONDS" ] || break
     r=$(run_suite "$s" "P2-r${ROUND}-$s")
     [ "$r" = "pass" ] || log "    $r $s (round $ROUND)"
     tally "$s" "$r"
@@ -128,48 +121,20 @@ while [ "$(elapsed)" -lt "$(loop_deadline)" ]; do
 done
 [ "$ABORTED" = "0" ] && log "PHASE 2 done: $ROUND rounds."
 
-# ── Phase 3: destructive orchestrator LAST (opt-in) ───────────────
-# ORCH_RC: "" = didn't run; 0 = ok; 124/137 = hit the time-box cap (EXPECTED,
-# non-fatal); any other non-zero = a real orchestrator failure (gates the sweep).
-ORCH_RC=""
-if [ "$RUN_ORCHESTRATOR" = "1" ] && healthy; then
-  TO_BIN=""; command -v gtimeout >/dev/null 2>&1 && TO_BIN=gtimeout || { command -v timeout >/dev/null 2>&1 && TO_BIN=timeout; }
-  CAP=$(( TARGET_SECONDS - $(elapsed) - 60 )); [ "$CAP" -lt 300 ] && CAP=300
-  log "═══ PHASE 3 (LAST): devnet-comprehensive.sh WITH soak (SOAK_RS_SECONDS=$SOAK_RS_SECONDS, cap=${CAP}s) — destructive, runs last ═══"
-  if [ -n "$TO_BIN" ]; then
-    SOAK_RS_SECONDS="$SOAK_RS_SECONDS" RESULTS_DIR="$RESULTS/orchestrator" "$TO_BIN" -k 60 "$CAP" \
-      bash "$REPO_ROOT/scripts/devnet-comprehensive.sh" > "$RESULTS/orchestrator.log" 2>&1
-    ORCH_RC=$?
-  else
-    SOAK_RS_SECONDS="$SOAK_RS_SECONDS" RESULTS_DIR="$RESULTS/orchestrator" \
-      bash "$REPO_ROOT/scripts/devnet-comprehensive.sh" > "$RESULTS/orchestrator.log" 2>&1
-    ORCH_RC=$?
-  fi
-  log "PHASE 3 (orchestrator) exit=$ORCH_RC — see orchestrator.log + orchestrator/"
-elif [ "$RUN_ORCHESTRATOR" = "1" ]; then
-  log "PHASE 3 skipped — devnet not healthy after stability loop."
-  ORCH_RC="skipped"
-fi
-
 # ── Aggregate + exit code ─────────────────────────────────────────
 # Exit non-zero so callers/CI can gate on this sweep (otReviewAgent #1397):
 #   0 = all pass (skips allowed) · 1 = one or more suites FAILED ·
-#   2 = health-guarded loop aborted (infra) · 3 = orchestrator failed.
-TOTAL_FAILS=0
+#   2 = health-guarded loop aborted (infra).
+TOTAL_FAILS=0; TOTAL_SKIPS=0
 log "═══ PASS-RATES ($ROUND stability rounds + 1 baseline) ═══"
 for i in "${!TALLY_NAMES[@]}"; do
   p=${TALLY_PASS[$i]}; f=${TALLY_FAIL[$i]}; k=${TALLY_SKIP[$i]}; tot=$(( p + f + k ))
-  TOTAL_FAILS=$(( TOTAL_FAILS + f ))
+  TOTAL_FAILS=$(( TOTAL_FAILS + f )); TOTAL_SKIPS=$(( TOTAL_SKIPS + k ))
   log "  $(printf '%-38s' "${TALLY_NAMES[$i]}") ${p}/${tot} pass$( [ "$f" -gt 0 ] && echo "  ⚠ ${f} FAIL" )$( [ "$k" -gt 0 ] && echo "  (${k} skip)" )"
 done
-# Orchestrator counts as failed on any non-zero EXCEPT the expected time-box
-# cap (124 = timeout, 137 = SIGKILL after -k grace) and "skipped"/"" (didn't run).
-ORCH_FAILED=0
-case "$ORCH_RC" in ""|skipped|0|124|137) ;; *) ORCH_FAILED=1 ;; esac
-log "TOTAL elapsed $(elapsed)s. aborted=$ABORTED. suite-failures=$TOTAL_FAILS. orchestrator=${ORCH_RC:-n/a}. Results: $RESULTS"
+log "TOTAL elapsed $(elapsed)s. aborted=$ABORTED. suite-failures=$TOTAL_FAILS. Results: $RESULTS"
 log "10.0.2 coverage sweep complete."
 if [ "$TOTAL_FAILS" -gt 0 ]; then log "EXIT 1 — $TOTAL_FAILS suite failure(s)."; exit 1; fi
 if [ "$ABORTED" != "0" ]; then log "EXIT 2 — health-guarded loop aborted (infra), no suite failures."; exit 2; fi
-if [ "$ORCH_FAILED" = "1" ]; then log "EXIT 3 — orchestrator failed (exit=$ORCH_RC), no suite failures."; exit 3; fi
-log "EXIT 0 — all pass."
+if [ "$TOTAL_SKIPS" -gt 0 ]; then log "EXIT 0 — no failures, but $TOTAL_SKIPS suite run(s) SKIPPED and checked nothing."; else log "EXIT 0 — all pass."; fi
 exit 0

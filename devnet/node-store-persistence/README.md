@@ -24,6 +24,10 @@ What it checks, on real nodes:
    nothing about this deployment. A head that merely moved since before the
    Context Graph was registered would not do: registering mines a block before the
    publish does.
+4. The published asset is readable, with its exact text (quotes, a line break and
+   letters beyond ASCII included), on all six nodes: each subscribes to the graph
+   and must answer with that text alone, in the verifiable-memory view and in the
+   default query.
 
 The suite opens every database **read-only** (a live node owns it, and
 `DashboardDB`'s constructor migrates and prunes) and never touches the shared

@@ -15,30 +15,26 @@
 # What this does (in order):
 #   1. Validates devnet is running and core nodes (1-4) have on-chain
 #      identities. Resolves auth token from .devnet/node1/auth.token.
-#   2. Publishes a fresh KC into a fresh open-policy V10 CG by delegating
-#      to devnet-test-publish.sh. Without a published KC inside an
-#      open CG, `_pickWeightedChallenge` reverts with `NoEligibleContextGraph`
-#      and the prover returns no-challenge forever.
-#   3. Polls each core node's `/api/random-sampling/status` until at
-#      least one reports `submittedCount > 0` (or RS_TIMEOUT seconds
-#      elapse). A daemon restart resets this in-process counter while its
-#      submitted proof remains in the WAL and on-chain, so the timeout path
-#      verifies a persisted proof before reporting failure.
-#   4. Verifies the current challenge is solved on-chain, or verifies the
-#      persisted submitProof receipt when the daemon was restarted after a
-#      previous proof period.
-#   5. Reads the on-chain proof-period score for the verified submission.
-#   6. Asserts the prover's WAL has the expected trail
-#      [challenge, extracted, built, submitted] for the latest period.
+#   2. Creates and registers a public context graph for this run and publishes
+#      one asset of about 8 KB into it with the CLI. The contract draws a graph
+#      by its value, which follows the size of its assets, and then an asset of
+#      that graph. As the only asset of its graph, and larger than what the
+#      other suites publish, this one is drawn every few challenges.
+#   3. Takes a baseline of every core's proof journal and of the chain, then
+#      opens new proof periods until every core has landed a proof since, and
+#      one of those proofs is of the asset from step 2. Proofs from before the
+#      baseline never count (lib/devnet-proof-journal.mjs has the exact rule,
+#      which includes the receipt of the transaction).
+#   4. Checks that every core's status route counted all the proofs that its
+#      journal has since the baseline.
+#   5. Reads the on-chain proof-period score of each core's proof: 0 fails.
 #
 # Exit codes:
-#   0     end-to-end RS pipeline pinned (a real on-chain proof landed).
-#   != 0  failure; tail-end of the prover's WAL + status JSON dumped to stderr.
+#   0     every core landed a new on-chain proof, one of them of the new asset.
+#   != 0  failure; the message carries each core's last journal entry.
 #
 # Knobs:
-#   RS_TIMEOUT  Seconds to wait for first submitted proof (default 60).
-#               Devnet ticks every 5s so 60s comfortably covers ~10 ticks
-#               plus chain confirmation latency.
+#   RS_ROUNDS   Proof periods to open at most (default 12, about 20 s each).
 #   DEVNET_DIR  Override the devnet data dir (default `.devnet`).
 #   HARDHAT_PORT  Override hardhat RPC port (default 8545).
 
@@ -48,7 +44,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 HARDHAT_PORT="${HARDHAT_PORT:-8545}"
 API_PORT_BASE="${API_PORT_BASE:-9201}"
-RS_TIMEOUT="${RS_TIMEOUT:-60}"
+RS_ROUNDS="${RS_ROUNDS:-12}"
 NUM_CORE_NODES=4
 
 CONTRACTS_JSON="$REPO_ROOT/packages/evm-module/deployments/localhost_contracts.json"
@@ -56,6 +52,10 @@ EVM_ABI_DIR="$REPO_ROOT/packages/evm-module/abi"
 
 log()  { echo "[rs-test] $*"; }
 fail() { log "FAIL: $*"; exit 1; }
+# shellcheck source=devnet-publish-helpers.sh
+source "$REPO_ROOT/scripts/devnet-publish-helpers.sh"
+# shellcheck source=devnet-proof-helpers.sh
+source "$REPO_ROOT/scripts/devnet-proof-helpers.sh"
 
 # --- 1. Preconditions ---------------------------------------------------------
 
@@ -98,49 +98,36 @@ for n in $(seq 1 $NUM_CORE_NODES); do
   log "  node ${n}: enabled=true, identityId=${identity}"
 done
 
-# --- 2. Publish a KC so the chain has eligible RS material ------------------
-#
-# We publish into `devnet-test` (the CG devnet.sh registers via the
-# agent's /api/context-graph/register endpoint, with publishPolicy=1).
-# Using a known-registered CG avoids the "not registered on-chain"
-# preflight that rejects directly-created CGs (the cleaner path is for
-# devnet bootstrap to register, then everyone publishes through the
-# already-registered CG — same shape as production).
+# --- 2. Publish the asset that has to be proven ------------------------------
 
-CG_NAME="devnet-test"
+STAMP="$(date +%s)"
+CG_NAME="rs-proof-${STAMP}"
 NODE_DIR="$DEVNET_DIR/node1"
 DAEMON_LOG="$NODE_DIR/daemon.log"
 CLI_JS="$REPO_ROOT/packages/cli/dist/cli.js"
 [ -f "$CLI_JS" ] || fail "missing $CLI_JS (run pnpm run build)"
 [ -f "$DAEMON_LOG" ] || fail "missing $DAEMON_LOG"
 
-TMP_RDF_DIR=$(mktemp -d -t rs-publish)
+TMP_RDF_DIR=$(mktemp -d -t rs-publish.XXXXXX)
 TMP_RDF="$TMP_RDF_DIR/fixture.nq"
 trap 'rm -rf "$TMP_RDF_DIR" /tmp/rs-publish.log' EXIT
 
-# Resolve devnet-test's numeric on-chain id (registered by devnet.sh).
 TOKEN_HEADER="Authorization: Bearer $AUTH_TOKEN"
-CG_NUMERIC_ID=$(curl -sS --max-time 10 -H "$TOKEN_HEADER" \
-  "http://127.0.0.1:${API_PORT_BASE}/api/context-graph/list" \
-  | python3 -c "
-import sys, json
-d = json.load(sys.stdin)
-for g in d.get('contextGraphs', []):
-    if g.get('id') == '$CG_NAME':
-        print(g.get('onChainId', ''))
-        break
-" 2>/dev/null || echo '')
-[ -n "$CG_NUMERIC_ID" ] || fail "could not resolve on-chain id for CG '$CG_NAME' on node 1"
-log "Resolved $CG_NAME → on-chain cgId=$CG_NUMERIC_ID"
+CREATE_RESP=$(curl -sS --max-time 120 -X POST -H "$TOKEN_HEADER" -H 'Content-Type: application/json' \
+  -d "{\"id\":\"${CG_NAME}\",\"name\":\"Random sampling ${STAMP}\",\"accessPolicy\":0,\"publishPolicy\":1,\"register\":true}" \
+  "http://127.0.0.1:${API_PORT_BASE}/api/context-graph/create") || fail "context graph create request failed"
+CG_NUMERIC_ID=$(devnet_json_field "$CREATE_RESP" '.onChainId') || CG_NUMERIC_ID=""
+[ -n "$CG_NUMERIC_ID" ] || fail "context graph $CG_NAME was not registered on-chain: $CREATE_RESP"
+log "Created $CG_NAME → on-chain cgId=$CG_NUMERIC_ID"
 
-# RDF fixture lives in the data graph for this CG. SWM validation
-# requires the named graph to match `did:dkg:context-graph:<NAME>`
-# (the agent's local CG identifier — numeric on-chain ids are an
-# implementation detail).
-SUBJECT="urn:test:rs-smoke:$(date +%s)"
-cat > "$TMP_RDF" <<EOF
-<${SUBJECT}> <urn:test:predicate> "rs-devnet-smoke" <did:dkg:context-graph:${CG_NAME}> .
-EOF
+# SWM validation requires the named graph `did:dkg:context-graph:<NAME>` (the
+# agent's local identifier; numeric on-chain ids are an implementation detail).
+CG_NAME="$CG_NAME" STAMP="$STAMP" node -e '
+  const { CG_NAME, STAMP } = process.env;
+  for (let i = 0; i < 40; i++) {
+    console.log(`<urn:test:rs-smoke:${STAMP}/${i}> <urn:test:predicate> "rs-devnet-smoke ${i} ${"payload ".repeat(12)}" <did:dkg:context-graph:${CG_NAME}> .`);
+  }
+' > "$TMP_RDF"
 
 # Snapshot daemon log line count so we can find ONLY the new
 # `On-chain confirmed` line written for this publish.
@@ -150,10 +137,10 @@ else
   BASELINE_LINES=0
 fi
 
-log "Publishing 1 quad into $CG_NAME (cgId=$CG_NUMERIC_ID) via CLI..."
+log "Publishing 40 quads into $CG_NAME (cgId=$CG_NUMERIC_ID) via CLI..."
 # #1410 replaced the one-shot `dkg publish <cg> --file` with the two-step KA
 # lifecycle: `ka create --share` (WM → finalize → SWM) then `ka publish` (→ VM).
-RS_KA_NAME="rs-smoke-$(date +%s)"
+RS_KA_NAME="rs-smoke-${STAMP}"
 set +e
 DKG_HOME="$NODE_DIR" node "$CLI_JS" ka create "$RS_KA_NAME" \
   --context-graph-id "$CG_NAME" --input-file "$TMP_RDF" --share \
@@ -189,276 +176,88 @@ done
 [ -n "$PUB_KC_ID" ] || { tail -n 50 "$DAEMON_LOG" >&2; fail "publish did not confirm on-chain within 60s"; }
 log "Publish OK (kaId=$PUB_KC_ID into cgId=$CG_NUMERIC_ID)"
 
-# --- 3. Wait for first submitted proof across the core fleet ----------------
+# --- 3. Every core lands a new proof, one of them of the published asset ------
 
-log "Waiting up to ${RS_TIMEOUT}s for any core node to submit a RS proof (5s tick cadence)..."
-SUCCESS_NODE=""
-SUCCESS_PORT=""
-SUCCESS_IDENTITY=""
-SUCCESS_TX=""
-SUCCESS_OUTCOME=""
-SUCCESS_PERSISTED=0
-SUCCESS_EPOCH=""
-SUCCESS_PERIOD=""
+submitted_count() {
+  local answer
+  answer=$(curl -sS --max-time 10 -H "$TOKEN_HEADER" \
+    "http://127.0.0.1:$((API_PORT_BASE + $1 - 1))/api/random-sampling/status" 2>/dev/null) || return 1
+  devnet_json_field "$answer" '.loop?.submittedCount'
+}
 
-for attempt in $(seq 1 "$RS_TIMEOUT"); do
-  for n in $(seq 1 $NUM_CORE_NODES); do
-    port=$((API_PORT_BASE + n - 1))
-    status_json=$(curl -sS --max-time 5 \
-      -H "Authorization: Bearer $AUTH_TOKEN" \
-      "http://127.0.0.1:${port}/api/random-sampling/status" 2>/dev/null || echo '{}')
-    submitted=$(echo "$status_json" | python3 -c "
-import sys, json
-try:
-    d = json.load(sys.stdin)
-    print(d.get('loop', {}).get('submittedCount', 0) if d.get('loop') else 0)
-except Exception:
-    print(0)
-" 2>/dev/null || echo '0')
-    if [ "$submitted" -gt 0 ] 2>/dev/null; then
-      SUCCESS_NODE="$n"
-      SUCCESS_PORT="$port"
-      SUCCESS_IDENTITY=$(echo "$status_json" | python3 -c "import sys,json;print(json.load(sys.stdin).get('identityId','0'))")
-      SUCCESS_TX=$(echo "$status_json" | python3 -c "
-import sys, json
-try:
-    print(json.load(sys.stdin).get('loop', {}).get('lastSubmittedTxHash', ''))
-except Exception:
-    print('')
-")
-      SUCCESS_OUTCOME=$(echo "$status_json" | python3 -c "
-import sys, json
-try:
-    print(json.dumps(json.load(sys.stdin).get('loop', {}).get('lastOutcome', {})))
-except Exception:
-    print('{}')
-")
-      break 2
-    fi
-  done
-  sleep 1
+COUNT_BEFORE=()
+for n in $(seq 1 $NUM_CORE_NODES); do
+  COUNT_BEFORE[$n]=$(submitted_count "$n") || fail "node $n: cannot read the random-sampling status"
 done
+# shellcheck disable=SC2046
+BASELINE=$(devnet_proof_baseline $(seq 1 $NUM_CORE_NODES)) || fail "could not take the proof baseline"
+log "Baseline: $BASELINE"
+log "Waiting for a new proof from every core and for one of kaId=$PUB_KC_ID (at most $RS_ROUNDS periods)..."
+WAIT_RC=0
+SEEN=$(devnet_wait_for_proofs "$BASELINE" "$PUB_KC_ID" every-core "$RS_ROUNDS") || WAIT_RC=$?
+[ "$WAIT_RC" -ne 2 ] || fail "the proof journals could not be checked"
+[ "$WAIT_RC" -eq 0 ] \
+  || fail "no new proof from every core with one of kaId=$PUB_KC_ID within $RS_ROUNDS periods. Seen last: $SEEN"
+ASSET_CORE=$(devnet_json_field "$SEEN" '.asset.core')
+ASSET_TX=$(devnet_json_field "$SEEN" '.asset.txHash')
+[ "$(devnet_json_field "$SEEN" '.asset.cgId')" = "$CG_NUMERIC_ID" ] \
+  || fail "the proven asset is not in context graph $CG_NUMERIC_ID: $SEEN"
+log "Core $ASSET_CORE proved the published asset: tx=$ASSET_TX"
+log "Proofs since the baseline: $(devnet_json_field "$SEEN" '.proofs.map(p => `core${p.core}: cg ${p.cgId} period ${p.periodStartBlock}`).join(", ")')"
 
-if [ -z "$SUCCESS_NODE" ]; then
-  # Earlier suites restart core daemons. Their in-process submittedCount
-  # resets, but the append-only WAL and on-chain receipt survive. Accept only
-  # a complete WAL trail whose submitProof transaction succeeded against the
-  # deployed RandomSampling contract. The existing score check below still
-  # validates the recorded epoch and proof period.
-  PERSISTED_PROOF=$(
-    cd "$REPO_ROOT/packages/evm-module" && \
-    RS_WAL_DIR="$DEVNET_DIR" RS_RPC_URL="http://127.0.0.1:${HARDHAT_PORT}" \
-    RS_DEPLOYMENTS="$CONTRACTS_JSON" RS_ABI_DIR="$EVM_ABI_DIR" \
-    RS_CORE_COUNT="$NUM_CORE_NODES" node -e '
+# --- 4. The status routes counted them ----------------------------------------
+
+# A core writes the journal row just before it counts, so allow a moment.
+for n in $(seq 1 $NUM_CORE_NODES); do
+  LANDED=$(devnet_json_field "$SEEN" ".submitted[$n]")
+  WANTED=$(( ${COUNT_BEFORE[$n]:-0} + LANDED ))
+  COUNT_NOW=""
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    COUNT_NOW=$(submitted_count "$n") || COUNT_NOW=""
+    [ "${COUNT_NOW:-0}" -ge "$WANTED" ] && break
+    sleep 1
+  done
+  [ "${COUNT_NOW:-0}" -ge "$WANTED" ] \
+    || fail "core $n landed $LANDED proof(s) since the baseline, but its status route reports submittedCount=${COUNT_NOW:-unreadable} (before: ${COUNT_BEFORE[$n]:-0}, expected at least $WANTED)"
+done
+log "Every core's status route counted its proofs"
+
+# --- 5. Each of these proofs earned a score -----------------------------------
+
+SCORES=$(
+  cd "$REPO_ROOT/packages/evm-module" && \
+  RPC_URL="http://127.0.0.1:${HARDHAT_PORT}" \
+  CONTRACTS_JSON="$CONTRACTS_JSON" \
+  ABI_DIR="$EVM_ABI_DIR" \
+  SEEN="$SEEN" \
+  node -e '
+const { ethers } = require("ethers");
 const fs = require("fs");
 const path = require("path");
-const { ethers } = require("ethers");
+
 (async () => {
-  const contracts = JSON.parse(fs.readFileSync(process.env.RS_DEPLOYMENTS, "utf8")).contracts;
-  const randomSampling = contracts.RandomSampling?.evmAddress;
-  const storage = contracts.RandomSamplingStorage?.evmAddress;
-  if (!randomSampling || !storage) process.exit(2);
-  const abi = JSON.parse(fs.readFileSync(path.join(process.env.RS_ABI_DIR, "RandomSamplingStorage.json"), "utf8"));
-  const provider = new ethers.JsonRpcProvider(process.env.RS_RPC_URL);
-  const rss = new ethers.Contract(storage, abi, provider);
-  const numeric = (value) => typeof value === "string" && /^[0-9]+$/.test(value);
-  for (let node = 1; node <= Number(process.env.RS_CORE_COUNT); node++) {
-    const wal = path.join(process.env.RS_WAL_DIR, `node${node}`, "random-sampling.wal");
-    if (!fs.existsSync(wal)) continue;
-    const records = fs.readFileSync(wal, "utf8").split(/\n+/).filter(Boolean).flatMap((line) => {
-      try { return [JSON.parse(line)]; } catch { return []; }
-    });
-    for (const proof of records.filter((row) => row.status === "submitted").reverse()) {
-      if (![proof.identityId, proof.kaId, proof.epoch, proof.periodStartBlock].every(numeric)
-          || !/^0x[0-9a-fA-F]{64}$/.test(proof.txHash ?? "")) continue;
-      const samePeriod = records.filter((row) =>
-        String(row.identityId) === proof.identityId
-        && String(row.kaId) === proof.kaId
-        && String(row.epoch) === proof.epoch
-        && String(row.periodStartBlock) === proof.periodStartBlock);
-      let position = -1;
-      const completeTrail = ["challenge", "extracted", "built", "submitted"].every((stage) => {
-        position = samePeriod.findIndex((row, index) => index > position && row.status === stage);
-        return position >= 0;
-      });
-      if (!completeTrail) continue;
-      try {
-        const receipt = await provider.getTransactionReceipt(proof.txHash);
-        if (receipt?.status !== 1 || receipt.to?.toLowerCase() !== randomSampling.toLowerCase()) continue;
-        await rss.getNodeEpochProofPeriodScore(
-          BigInt(proof.identityId), BigInt(proof.epoch), BigInt(proof.periodStartBlock));
-        const challenge = await rss.getNodeChallenge(BigInt(proof.identityId));
-        const isCurrent = String(challenge[0]) === proof.kaId
-          && String(challenge[3]) === proof.epoch
-          && String(challenge[4]) === proof.periodStartBlock;
-        if (isCurrent && challenge[6] !== true) continue;
-        console.log(JSON.stringify({
-          node, identityId: proof.identityId, txHash: proof.txHash,
-          epoch: proof.epoch, periodStartBlock: proof.periodStartBlock,
-        }));
-        return;
-      } catch { /* Try an earlier WAL submission or another core. */ }
-    }
+  const provider = new ethers.JsonRpcProvider(process.env.RPC_URL);
+  const contracts = JSON.parse(fs.readFileSync(process.env.CONTRACTS_JSON, "utf8")).contracts;
+  const rssAddr = contracts.RandomSamplingStorage?.evmAddress;
+  if (!rssAddr) throw new Error("RandomSamplingStorage not deployed");
+  const rssAbi = JSON.parse(fs.readFileSync(path.join(process.env.ABI_DIR, "RandomSamplingStorage.json"), "utf8"));
+  const rss = new ethers.Contract(rssAddr, rssAbi, provider);
+  const none = [];
+  for (const p of JSON.parse(process.env.SEEN).proofs) {
+    const score = await rss.getNodeEpochProofPeriodScore(BigInt(p.identityId), BigInt(p.epoch), BigInt(p.periodStartBlock));
+    console.log(`core${p.core} period ${p.periodStartBlock}: score ${score}`);
+    if (score === 0n) none.push(p.txHash);
   }
-  process.exit(2);
-})().catch(() => process.exit(2));
-' 2>/dev/null
-  ) || PERSISTED_PROOF=""
-  if [ -n "$PERSISTED_PROOF" ]; then
-    SUCCESS_NODE=$(printf '%s' "$PERSISTED_PROOF" | jq -r '.node')
-    SUCCESS_PORT=$((API_PORT_BASE + SUCCESS_NODE - 1))
-    SUCCESS_IDENTITY=$(printf '%s' "$PERSISTED_PROOF" | jq -r '.identityId')
-    SUCCESS_TX=$(printf '%s' "$PERSISTED_PROOF" | jq -r '.txHash')
-    SUCCESS_EPOCH=$(printf '%s' "$PERSISTED_PROOF" | jq -r '.epoch')
-    SUCCESS_PERIOD=$(printf '%s' "$PERSISTED_PROOF" | jq -r '.periodStartBlock')
-    SUCCESS_OUTCOME='{"kind":"persisted-wal-proof"}'
-    SUCCESS_PERSISTED=1
-    log "Verified a persisted submitted proof after daemon restart (node=$SUCCESS_NODE, period=$SUCCESS_PERIOD)"
-  else
-    log "No core node reported submittedCount>0 within ${RS_TIMEOUT}s. Last status snapshots:"
-    for n in $(seq 1 $NUM_CORE_NODES); do
-      port=$((API_PORT_BASE + n - 1))
-      snap=$(curl -sS --max-time 5 -H "Authorization: Bearer $AUTH_TOKEN" \
-        "http://127.0.0.1:${port}/api/random-sampling/status" 2>/dev/null || echo '{}')
-      log "  node $n: $snap"
-    done
-    fail "prover did not submit any proof — check daemon logs and /api/random-sampling/status"
-  fi
-fi
-
-log "Submitted: node=${SUCCESS_NODE} idId=${SUCCESS_IDENTITY} tx=${SUCCESS_TX}"
-log "  outcome: ${SUCCESS_OUTCOME}"
-
-# --- 4. Confirm on-chain that the challenge is marked solved ---------------
-
-if [ "$SUCCESS_PERSISTED" -eq 1 ]; then
-  # The current challenge may belong to a later period. The fallback above
-  # checked the successful on-chain receipt and full WAL trail for this period.
-  CH_EPOCH="$SUCCESS_EPOCH"
-  CH_PERIOD="$SUCCESS_PERIOD"
-  SOLVED=true
-  log "Verified persisted submitProof receipt for epoch=${CH_EPOCH}, periodStartBlock=${CH_PERIOD}"
-else
-  log "Verifying on-chain RandomSamplingStorage.getNodeChallenge(${SUCCESS_IDENTITY}).solved == true..."
-  CHALLENGE_INFO=$(
-  cd "$REPO_ROOT/packages/evm-module" && \
-  RPC_URL="http://127.0.0.1:${HARDHAT_PORT}" \
-  CONTRACTS_JSON="$CONTRACTS_JSON" \
-  ABI_DIR="$EVM_ABI_DIR" \
-  IDENTITY_ID="$SUCCESS_IDENTITY" \
-  node -e '
-const { ethers } = require("ethers");
-const fs = require("fs");
-const path = require("path");
-
-(async () => {
-  const provider = new ethers.JsonRpcProvider(process.env.RPC_URL);
-  const contracts = JSON.parse(fs.readFileSync(process.env.CONTRACTS_JSON, "utf8")).contracts;
-  const rssAddr = contracts.RandomSamplingStorage?.evmAddress;
-  if (!rssAddr) throw new Error("RandomSamplingStorage not deployed");
-  const rssAbi = JSON.parse(fs.readFileSync(path.join(process.env.ABI_DIR, "RandomSamplingStorage.json"), "utf8"));
-  const rss = new ethers.Contract(rssAddr, rssAbi, provider);
-  const ch = await rss.getNodeChallenge(BigInt(process.env.IDENTITY_ID));
-  // Tuple shape (matches RandomSamplingLib.Challenge):
-  //   knowledgeAssetId, chunkId, kaStorage, epoch, activeProofPeriodStartBlock, proofingPeriodDurationInBlocks, solved
-  console.log(JSON.stringify({
-    kaId: ch[0].toString(),
-    chunkId: ch[1].toString(),
-    epoch: ch[3].toString(),
-    periodStartBlock: ch[4].toString(),
-    solved: ch[6],
-  }));
-})().catch(e => { console.error("[verify-challenge] " + (e?.shortMessage || e?.message || String(e))); process.exit(1); });
-' 2>&1
-) || { log "node script output: $CHALLENGE_INFO"; fail "RandomSamplingStorage.getNodeChallenge call failed"; }
-
-  SOLVED=$(echo "$CHALLENGE_INFO" | python3 -c "import sys,json;print(json.load(sys.stdin)['solved'])" 2>/dev/null || echo 'unknown')
-  CH_EPOCH=$(echo "$CHALLENGE_INFO" | python3 -c "import sys,json;print(json.load(sys.stdin)['epoch'])" 2>/dev/null || echo '0')
-  CH_PERIOD=$(echo "$CHALLENGE_INFO" | python3 -c "import sys,json;print(json.load(sys.stdin)['periodStartBlock'])" 2>/dev/null || echo '0')
-
-  if [ "$SOLVED" != "True" ] && [ "$SOLVED" != "true" ]; then
-    log "Challenge NOT solved on-chain — chain disagrees with prover status?"
-    log "  challenge: $CHALLENGE_INFO"
-    fail "RandomSamplingStorage.getNodeChallenge.solved is not true"
-  fi
-  log "On-chain solved=true (epoch=${CH_EPOCH}, periodStartBlock=${CH_PERIOD})"
-fi
-
-# --- 5. Confirm the score was credited --------------------------------------
-
-log "Verifying on-chain getNodeEpochProofPeriodScore(${SUCCESS_IDENTITY}, ${CH_EPOCH}, ${CH_PERIOD}) > 0..."
-SCORE=$(
-  cd "$REPO_ROOT/packages/evm-module" && \
-  RPC_URL="http://127.0.0.1:${HARDHAT_PORT}" \
-  CONTRACTS_JSON="$CONTRACTS_JSON" \
-  ABI_DIR="$EVM_ABI_DIR" \
-  IDENTITY_ID="$SUCCESS_IDENTITY" \
-  CH_EPOCH="$CH_EPOCH" \
-  CH_PERIOD="$CH_PERIOD" \
-  node -e '
-const { ethers } = require("ethers");
-const fs = require("fs");
-const path = require("path");
-
-(async () => {
-  const provider = new ethers.JsonRpcProvider(process.env.RPC_URL);
-  const contracts = JSON.parse(fs.readFileSync(process.env.CONTRACTS_JSON, "utf8")).contracts;
-  const rssAddr = contracts.RandomSamplingStorage?.evmAddress;
-  if (!rssAddr) throw new Error("RandomSamplingStorage not deployed");
-  const rssAbi = JSON.parse(fs.readFileSync(path.join(process.env.ABI_DIR, "RandomSamplingStorage.json"), "utf8"));
-  const rss = new ethers.Contract(rssAddr, rssAbi, provider);
-  const s = await rss.getNodeEpochProofPeriodScore(
-    BigInt(process.env.IDENTITY_ID),
-    BigInt(process.env.CH_EPOCH),
-    BigInt(process.env.CH_PERIOD),
-  );
-  console.log(s.toString());
+  if (none.length > 0) throw new Error("accepted proofs without a score: " + none.join(", "));
 })().catch(e => { console.error("[verify-score] " + (e?.shortMessage || e?.message || String(e))); process.exit(1); });
 ' 2>&1
-) || { log "node script output: $SCORE"; fail "getNodeEpochProofPeriodScore call failed"; }
-
-if [ "$SCORE" = "0" ]; then
-  log "WARNING: on-chain score is 0 for (id=$SUCCESS_IDENTITY, epoch=$CH_EPOCH, period=$CH_PERIOD)"
-  log "This can happen on freshly-staked devnets where the score-input factors haven't"
-  log "warmed up yet (P(t) over the last 4 epochs is 0). The submission landed and the"
-  log "challenge is solved — we don't fail here, but flag it so the operator knows."
-else
-  log "On-chain score=${SCORE} (18-decimal scaled; non-zero confirms RFC-26 inputs are warm)"
-fi
-
-# --- 6. Tail the prover's WAL for the expected trail ------------------------
-
-WAL_PATH="$DEVNET_DIR/node${SUCCESS_NODE}/random-sampling.wal"
-if [ -f "$WAL_PATH" ]; then
-  log "Sampling tail of WAL at $WAL_PATH..."
-  TRAIL=$(tail -n 10 "$WAL_PATH" \
-    | python3 -c "
-import sys, json
-trail = []
-for line in sys.stdin:
-    line = line.strip()
-    if not line: continue
-    try: trail.append(json.loads(line).get('status', '?'))
-    except Exception: pass
-print(','.join(trail))
-")
-  log "  WAL trail: ${TRAIL}"
-  case "$TRAIL" in
-    *"submitted"*) log "  WAL trail contains 'submitted' — full pipeline recorded";;
-    *) log "  WARNING: WAL trail missing 'submitted' marker (TRAIL=${TRAIL})";;
-  esac
-else
-  log "WAL file not found at $WAL_PATH (the agent should have written one — config drift?)"
-fi
+) || fail "getNodeEpochProofPeriodScore: $SCORES"
+printf '%s\n' "$SCORES" | sed 's/^/[rs-test]   /'
 
 log ""
 log "=== Random Sampling devnet smoke: PASS ==="
-log "  prover node:          ${SUCCESS_NODE} (api :${SUCCESS_PORT})"
-log "  prover identityId:    ${SUCCESS_IDENTITY}"
-log "  submitProof tx:       ${SUCCESS_TX}"
-log "  on-chain solved:      ${SOLVED}"
-log "  on-chain score:       ${SCORE}"
-log "  challenge epoch:      ${CH_EPOCH}"
-log "  challenge periodStart: ${CH_PERIOD}"
+log "  every core (1-${NUM_CORE_NODES}) landed a proof in a period opened after the publish"
+log "  published asset:      $PUB_KC_ID (cgId=$CG_NUMERIC_ID)"
+log "  proven by core:       $ASSET_CORE, tx $ASSET_TX"
 log ""
 exit 0
