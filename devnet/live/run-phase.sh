@@ -76,6 +76,8 @@ case $PHASE in
   starts) start_devnet; live starts-live 4800 --tree "$ROOT" --expect fixed;;
   restarts) start_devnet; restarts;;
   hub) start_devnet; run hub-rotation-probe 1500 bash ./scripts/devnet-probe-hub-rotation.sh;;
+  # The same check on a network with a dozen graphs, after many Hub events, with every answer that isn't a 200 written down.
+  hub-load|hub-load-2) start_devnet; live hub-live 1800 --tree "$ROOT"; run hub-rotation-probe 1500 bash ./scripts/devnet-probe-hub-rotation.sh;;
   ports)
     # Another program holds port 9210, as it does on some computers: the suite's node 10 has to take another one.
     node -e "require('node:net').createServer().listen(9210, '127.0.0.1')" & HOLDER=$!; sleep 1
