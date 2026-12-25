@@ -49,10 +49,18 @@ export async function handleSharedMemoryTtlSettingsRequest(input: {
       return true;
     }
     const ttlMs = Math.round(ttlDays * DAY_MS);
+    // A save writes the running config as it is when its turn comes, so the value goes in before it.
+    // When the save fails the value goes out again, unless another request has changed it meanwhile.
+    const before = { sharedMemoryTtlMs: config.sharedMemoryTtlMs, workspaceTtlMs: config.workspaceTtlMs };
     config.sharedMemoryTtlMs = ttlMs;
     config.workspaceTtlMs = ttlMs;
+    try {
+      await input.saveConfig(config);
+    } catch (err) {
+      if (config.sharedMemoryTtlMs === ttlMs) Object.assign(config, before);
+      throw err;
+    }
     input.setSharedMemoryTtlMs(ttlMs);
-    await input.saveConfig(config);
     jsonResponse(res, 200, { ok: true, ttlMs, ttlDays });
   } catch (err: any) {
     if (err instanceof PayloadTooLargeError) throw err;

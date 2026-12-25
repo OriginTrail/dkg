@@ -239,6 +239,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   and the node's log also carry a `causeCode`, `DISK_FULL` or
   `SNAPSHOT_STORAGE_CAPACITY`. Before, only the fixed text of the code was
   there. Codes and statuses stay the same.
+- When the node can't save a new time limit for shared memory
+  (`PUT /api/settings/shared-memory-ttl`), it now goes on with the old one.
+  Before, it answered with an error but used the new limit until the next
+  start.
 
 ### Documentation
 

@@ -280,6 +280,7 @@ describe.runIf(process.platform === 'linux')('a node whose disk fills up', () =>
         expect(after).toEqual(before);
         expect(answer.text).toMatch(NAMES_FULL_DISK);
       }
+      expect((await call('GET', TTL)).body.ttlMs, 'the running node and its file differ').toBe(after.sharedMemoryTtlMs);
       expect(await halfWrittenConfigs()).toEqual([]);
     }, 30_000);
 
