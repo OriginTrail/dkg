@@ -31,7 +31,8 @@
  *    declaration, would otherwise never learn it (#3264);
  *  - a graph whose id names no owner (a plain name, without a wallet address
  *    in front) takes its definition from the chain alone: there is no curator
- *    to check a served declaration against, so no peer is asked;
+ *    to check a served declaration against, so no peer is asked. A node that
+ *    asked to join a graph gets its definition from the graph's curator;
  *  - it installs only an unambiguous public root definition
  *    (`requirePublicDefinition`), so a peer cannot flip the graph private;
  *  - the serving peer is an unauthenticated relay, so the snapshot's chain
@@ -195,6 +196,12 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
       return 'already-confirmed';
     }
     signal?.throwIfAborted();
+    // A node that asked to join a graph gets its definition from the curator.
+    const namesNoOwner = expectedCuratorAddress === undefined;
+    if (namesNoOwner && await this.awaitsCuratorDefinitionV1(contextGraphId)) {
+      return 'no-accepted-public-policy';
+    }
+    signal?.throwIfAborted();
     const ctx = createOperationContext('sync');
     // Without an owner no peer is asked: nothing could check its declaration.
     const fromPeers = durabilityPending || expectedCuratorAddress === undefined
@@ -203,8 +210,27 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
         contextGraphId, expectedCuratorAddress, ctx, signal,
       );
     if (fromPeers === 'fetched' || !chainAttestable) return fromPeers;
-    return await this.installChainAttestedRfc64PublicDefinitionV1(contextGraphId, ctx, signal)
-      ?? fromPeers;
+    return await this.installChainAttestedRfc64PublicDefinitionV1(
+      contextGraphId, ctx, namesNoOwner, signal,
+    ) ?? fromPeers;
+  }
+
+  /**
+   * Has a local agent asked to join this graph, or been approved, without a
+   * rejection since? The agent map knows it from the signed request on and,
+   * after a restart, from the approval; a request still open across a restart
+   * is held only in the requester's join state. A state that cannot be read
+   * counts as open. The subscription's `pendingMeta` says nothing here: rows
+   * known from the chain and graphs without metadata carry it too.
+   */
+  private async awaitsCuratorDefinitionV1(this: DKGAgent, contextGraphId: string): Promise<boolean> {
+    for (const agentAddress of this.localAgents.keys()) {
+      if (this.localApprovedAgentByCG.has(contextGraphId)) return true;
+      const status = await this.readRequesterJoinRequestState(contextGraphId, agentAddress)
+        .then((request) => request?.status, () => 'pending' as const);
+      if (status !== undefined && status !== 'rejected') return true;
+    }
+    return this.localApprovedAgentByCG.has(contextGraphId);
   }
 
   /** First verified public declaration served by a connected peer, installed. */
@@ -264,19 +290,35 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
    * the strict metadata-bootstrap proof binds this exact id (its name hash
    * included) to a live, public slot, and an existing non-public policy is
    * never overwritten. `undefined` when the chain does not attest it now.
+   * With `unlessCuratorAwaited`, also when the node asked to join the graph by
+   * the time the chain has answered.
    */
   private async installChainAttestedRfc64PublicDefinitionV1(
     this: DKGAgent,
     contextGraphId: string,
     ctx: OperationContext,
+    unlessCuratorAwaited: boolean,
     signal?: AbortSignal,
   ): Promise<'chain-attested' | 'already-confirmed' | undefined> {
+    let curatorAwaited = false;
     const repair = await repairChainAttestedPublicMetaProjection(
       this.store,
       contextGraphId,
-      () => this.resolveActivePublicContextGraphChainProof(contextGraphId, ctx, signal),
+      async () => {
+        const proof = await this.resolveActivePublicContextGraphChainProof(contextGraphId, ctx, signal);
+        if (proof.state !== 'public' || !unlessCuratorAwaited) return proof;
+        curatorAwaited = await this.awaitsCuratorDefinitionV1(contextGraphId);
+        return curatorAwaited ? { state: 'unknown', reason: 'unprovable' } : proof;
+      },
     );
     signal?.throwIfAborted();
+    if (curatorAwaited) {
+      this.log.info(
+        ctx,
+        `RFC-64 metadata bootstrap for "${contextGraphId}": the definition comes from the graph's curator`,
+      );
+      return undefined;
+    }
     if (repair.outcome !== 'projection-complete' && repair.outcome !== 'already-complete') {
       this.log.info(
         ctx,

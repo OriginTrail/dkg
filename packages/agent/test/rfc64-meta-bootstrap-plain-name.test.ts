@@ -45,6 +45,8 @@ interface SubscriberOptions {
   readonly subscribeAs?: string;
   /** The RFC-64 policy this node accepted; default none yet. */
   readonly accepted?: unknown;
+  /** What happened on this node before the subscribe. */
+  readonly before?: (node: DKGAgent & Record<string, any>) => unknown;
 }
 
 /** A node that just subscribed the graph over the API; a connected peer offers a declaration. */
@@ -67,6 +69,8 @@ async function subscriber(options: SubscriberOptions = {}) {
     subscribedTopics: [],
   };
   const id = options.subscribeAs ?? NAME;
+  await node.registerAgent('member');
+  await options.before?.(node);
   if (id === NAME_HASH) node.stageOnChainContextGraphBindingFromNameHash(NAME_HASH, ON_CHAIN_ID);
   node.subscribeToContextGraph(id, { onChainId: ON_CHAIN_ID });
   vi.spyOn(node, 'readAcceptedRfc64CatalogAccessSnapshotV1').mockReturnValue(options.accepted ?? null);
@@ -271,5 +275,139 @@ describe('RFC-64 metadata bootstrap of a registered public graph with a plain na
     await expect(subject.subscribeProved(controller.signal)).rejects.toThrow('caller gave up');
 
     expect(await subject.rows()).toEqual([]);
+  });
+});
+
+describe('RFC-64 metadata bootstrap of a plain-named graph this node asked to join', () => {
+  const CURATOR_PEER_ID = '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M';
+  const GENERATION = `0x${'5c'.repeat(32)}`;
+  type Node = DKGAgent & Record<string, any>;
+
+  function localAgentAddress(node: Node): string {
+    const [address] = node.localAgents.keys();
+    expect(address).toBeDefined();
+    return address;
+  }
+
+  /** What the join route calls first. */
+  const signRequest = (node: Node, id = NAME) => node.signJoinRequest(id, localAgentAddress(node));
+
+  /** The request as the node records it when it sends it to the curator. */
+  const requestSent = (node: Node) =>
+    node.setRequesterJoinRequestPending(NAME, localAgentAddress(node), GENERATION, CURATOR_PEER_ID);
+
+  /** The curator's approval, as its handler records it. */
+  async function approved(node: Node): Promise<void> {
+    await requestSent(node);
+    await expect(node.applyRequesterJoinDecision(
+      NAME, localAgentAddress(node), GENERATION, 'approved', CURATOR_PEER_ID,
+    )).resolves.toBe(true);
+    node.localApprovedAgentByCG.set(NAME, localAgentAddress(node).toLowerCase());
+  }
+
+  /** What a restart leaves of an open request: the store, and nothing in memory. */
+  function restarted(node: Node): void {
+    node.localApprovedAgentByCG.clear();
+    node.requesterJoinStateCache().clear();
+  }
+
+  it.each([
+    ['a signed request', (node: Node) => signRequest(node)],
+    ['a request sent to the curator', requestSent],
+    ['an approval', approved],
+    ['a request still open after a restart', async (node: Node) => { await requestSent(node); restarted(node); }],
+    ['a join state that cannot be read', (node: Node) => {
+      vi.spyOn(node, 'readRequesterJoinRequestState').mockRejectedValue(new Error('store closed'));
+    }],
+  ])('leaves the definition to the curator after %s', async (_label, before) => {
+    const subject = await subscriber({ before, accepted: FINALIZED_PUBLIC_POLICY });
+
+    await expect(subject.subscribeProved()).resolves.toBe('no-accepted-public-policy');
+    await expect(subject.activated()).resolves.toBe('no-accepted-public-policy');
+
+    expect(subject.chainInstall).not.toHaveBeenCalled();
+    subject.expectNoPeerAsked();
+    expect(await subject.rows()).toEqual([]);
+  });
+
+  it.each([
+    ['approval', approved],
+    ['request', (node: Node) => signRequest(node)],
+  ])('leaves it to the curator when the %s arrives while the chain is read', async (_label, arrive) => {
+    const subject = await subscriber();
+    const readChain = subject.node.resolveFinalizedOnChainAccessPolicyState.bind(subject.node);
+    let answered = 0;
+    vi.spyOn(subject.node, 'resolveActivePublicContextGraphChainProof').mockImplementation(async (id) => {
+      expect(await readChain(id)).toBe(0);
+      if (answered++ === 0) await arrive(subject.node);
+      return { state: 'public' };
+    });
+
+    await expect(subject.subscribeProved()).resolves.toBe('not-found');
+
+    expect(subject.chainInstall).toHaveBeenCalledOnce();
+    expect(await subject.rows()).toEqual([]);
+    expect(isPublicMetaDurabilityPending(subject.node.store, NAME)).toBe(false);
+    // The catch-up job's second attempt leaves it to the curator as well.
+    await expect(subject.subscribeProved()).resolves.toBe('no-accepted-public-policy');
+    expect(await subject.rows()).toEqual([]);
+  });
+
+  it('keeps the definition the curator sent', async () => {
+    const subject = await subscriber({
+      before: async (node) => { await approved(node); await node.store.insert(definition('public')); },
+    });
+
+    await expect(subject.subscribeProved()).resolves.toBe('already-confirmed');
+
+    expect(subject.chainInstall).not.toHaveBeenCalled();
+  });
+
+  it('installs it from the chain again once the curator has rejected the request', async () => {
+    const subject = await subscriber({
+      before: async (node) => {
+        await signRequest(node);
+        await requestSent(node);
+        await expect(node.finalizeRequesterJoinRejection({
+          contextGraphId: NAME,
+          agentAddress: localAgentAddress(node),
+          requestGeneration: GENERATION,
+          expectedCuratorPeerId: CURATOR_PEER_ID,
+          source: 'join-request-outbox-response',
+        })).resolves.toBe(true);
+      },
+    });
+
+    await expect(subject.subscribeProved()).resolves.toBe('chain-attested');
+  });
+
+  it('installs it from the chain when only another graph was asked for', async () => {
+    const subject = await subscriber({ before: (node) => signRequest(node, 'another-graph') });
+
+    await expect(subject.subscribeProved()).resolves.toBe('chain-attested');
+  });
+
+  it.each([
+    ['by its hash', (node: Node) => {
+      expect(node.stageOnChainContextGraphBindingFromNameHash(NAME_HASH, ON_CHAIN_ID)).toBe(NAME_HASH);
+    }],
+    // A Core that hosts a graph learns the name from the first share it carries.
+    ['by its hash and then by its name', (node: Node) => {
+      node.stageOnChainContextGraphBindingFromNameHash(NAME_HASH, ON_CHAIN_ID);
+      node.setContextGraphSubscription(NAME, {
+        syncMode: 'always-on', subscribed: false, synced: false, pendingMeta: true, onChainHash: NAME_HASH,
+      }, { persist: false });
+    }],
+  ])('installs it from the chain for a graph seen on chain %s before the subscribe', async (label, before) => {
+    const subject = await subscriber({ before });
+    const row = subject.node.subscribedContextGraphs.get(NAME);
+    expect(row).toMatchObject({ subscribed: true, onChainId: ON_CHAIN_ID });
+    // The flag outlives the subscribe, so it does not tell an approval.
+    if (label.includes('name')) expect(row.pendingMeta).toBe(true);
+
+    await expect(subject.subscribeProved()).resolves.toBe('chain-attested');
+
+    subject.expectNoPeerAsked();
+    expect(await subject.rows()).toHaveLength(2);
   });
 });
