@@ -29,7 +29,8 @@ import {
   createOperationContext,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
-import { enrichEvmError, isChainRpcTransportError } from '@origintrail-official/dkg-chain';
+import { enrichEvmError, isChainRpcTransportError, sanitizeRpcMessage } from '@origintrail-official/dkg-chain';
+export { sanitizeRpcMessage } from '@origintrail-official/dkg-chain';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { isListContextGraphsBudgetExceeded } from '@origintrail-official/dkg-agent/context-graph-list-budget-error';
 import {
@@ -367,17 +368,6 @@ export function respondIfReconcileUnavailable(res: ServerResponse, e: any): bool
   if (!body) return false;
   jsonResponse(res, 503, body);
   return true;
-}
-
-/**
- * Strip http(s) URLs from a chain error message before it is returned in an
- * HTTP response body. The adapter's multi-provider `RPC_ENDPOINTS_EXHAUSTED`
- * message embeds `this.rpcUrls.join(', ')`, and with default-backup inheritance
- * an operator-set private `chain.rpcUrl` may carry an API key — so a response
- * body must never echo raw RPC URLs (the failover logger is already host-only).
- */
-export function sanitizeRpcMessage(msg: string): string {
-  return msg.replace(/https?:\/\/[^\s,)'"]+/gi, "[rpc]");
 }
 
 /**
