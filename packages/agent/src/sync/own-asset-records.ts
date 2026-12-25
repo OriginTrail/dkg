@@ -20,12 +20,14 @@ interface OwnRows { readonly lifecycle: string; readonly seal: boolean }
 export async function withoutOwnAssetRecords(
   store: TripleStore, quads: Quad[], ownAuthors: () => Iterable<string | undefined>, options: QueryOptions = {},
 ): Promise<Quad[]> {
-  // Pages of data need no more than this.
-  if (!quads.some(({ graph }) => META_GRAPH.test(graph))) return quads;
+  // Other pages need no more than this.
+  const records = quads.filter(({ graph, subject }) => META_GRAPH.test(graph)
+    && (subject.startsWith('urn:dkg:assertion:') || subject.includes('/assertion/')));
+  if (records.length === 0) return quads;
   const authors = new Set([...ownAuthors()].flatMap(author => author ? [author.toLowerCase()] : []));
   const own = new Map<Quad, OwnRows>();
   const subjects = new Map<string, Set<string>>();
-  for (const quad of quads) {
+  for (const quad of records) {
     const rows = ownRows(quad, authors);
     if (!rows) continue;
     own.set(quad, rows);
