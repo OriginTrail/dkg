@@ -677,9 +677,8 @@ if [ -n "${CURATOR_ADDR:-}" ]; then
   done
   log "member edge$EDGE_MEMBER reconnects to the curator after restarting: $CONNECT_RESP"
 fi
-# After a restart the member recovers the curator's shared memory, which stages
-# the update; the refresh then waits its staged-version delay and the next
-# reconcile sweep, so allow more time than the online case.
+# After a restart the member learns of the update from the chain and fetches it
+# with one of its next reconcile sweeps, so allow more time than the online case.
 wait_member_vm "SECONDUPDATE" "offline during the update" 300 \
   || fail "member edge$EDGE_MEMBER's Verifiable Memory did NOT converge to the second update after restarting (#2858)"
 pass "member edge$EDGE_MEMBER's Verifiable Memory exactly replaced the first update's payload after restart"
