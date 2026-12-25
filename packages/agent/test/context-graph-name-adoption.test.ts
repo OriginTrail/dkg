@@ -584,10 +584,10 @@ describe('restart with a saved name-hash subscription', () => {
   it('never treats a hash-shaped cleartext row as a placeholder', () => {
     const hashShapedCleartext = `0x${'ab'.repeat(32)}`;
     const rows = [
-      { id: hashShapedCleartext, onChainHash: ethers.keccak256(ethers.toUtf8Bytes(hashShapedCleartext)) },
+      { subscribed: true, id: hashShapedCleartext, onChainHash: ethers.keccak256(ethers.toUtf8Bytes(hashShapedCleartext)) },
       // The saved placeholder must own the same slot as the durable cleartext
       // row before cleanup can establish that they are the same graph.
-      { id: NAME_HASH, onChainHash: NAME_HASH, onChainId: ON_CHAIN_ID },
+      { subscribed: true, id: NAME_HASH, onChainHash: NAME_HASH, onChainId: ON_CHAIN_ID },
     ];
     // No row is the preimage of NAME_HASH, so the placeholder stays active.
     expect(partitionSupersededContextGraphNamePlaceholders(rows).superseded).toEqual([]);

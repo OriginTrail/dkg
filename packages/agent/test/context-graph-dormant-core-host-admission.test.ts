@@ -22,6 +22,7 @@ const MODES = ['disabled', 'capped'] as const;
 type Mode = typeof MODES[number];
 
 interface State {
+  recordResolvedCoreHosting(request: import('../src/core-hosted-public-cg-record-decision.js').CoreHostingRequest): Promise<string>;
   node: unknown;
   store: TripleStore;
   subscribedContextGraphs: Map<string, ContextGraphSub>;
@@ -80,7 +81,7 @@ async function fixture(mode: Mode, restore = true) {
   vi.spyOn(agent, 'installContextGraphSubscription').mockImplementation((id) => state.subscribedContextGraphs.get(id)!);
   if (restore) await agent.rehydrateContextGraphSubscriptions(null);
   const policy = vi.spyOn(chain, 'getContextGraphAccessPolicy');
-  const nudge = vi.spyOn(agent, 'recordCoreHostedPublicCg');
+  const nudge = vi.spyOn(state, 'recordResolvedCoreHosting');
   const drain = () => state.enqueueContextGraphSubscriptionPersistWrite(LOCAL, async () => undefined);
   save.mockClear(); remove.mockClear();
   return { agent, state, chain, original, save, remove, policy, nudge, drain, rows: () => rows };
@@ -143,7 +144,9 @@ describe('automatic Core custody of retained dormant identities', () => {
     expect(f.state.vmPromotionBackfillSettled.has(LOCAL)).toBe(false);
     expect(f.state.vmPromotionBackfillBackoff.has(LOCAL)).toBe(true);
     expect(f.policy).not.toHaveBeenCalled();
-    expect(f.nudge).toHaveBeenCalledWith(ID, LOCAL, { durable: true, nudge: false });
+    expect(f.nudge).toHaveBeenCalledWith({
+      contextGraphId: ID, localCgId: LOCAL, durable: true, nudge: false, evidence: { source: 'ledger' },
+    });
   });
 
   it('rechecks recorded dormancy if native restoration completes during the policy read', async () => {

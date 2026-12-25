@@ -49,6 +49,19 @@ The node limits how much it takes on at once. Change the values in `config.json`
 
 `rateLimit.exempt` lists the paths that are never counted. It takes the place of the default list, `/api/status` and `/.well-known/skill.md`. The environment variables `DKG_MAX_INFLIGHT` and `DKG_MAX_CONNECTIONS` win over the file.
 
+## Subscribe and catch-up answers
+
+Check the status and `code` of these answers, not the wording of `error`. The codes are new in 10.2.7; an older node sends the `403` and `404` answers with `error` alone.
+
+| Request | Answer | Meaning |
+| --- | --- | --- |
+| `POST /api/context-graph/subscribe` | `403 CONTEXT_GRAPH_READ_DENIED` | No agent of this caller may read the graph. Ask its curator for an invitation. |
+| `GET /api/sync/catchup-status?contextGraphId=<id>` | `404 CATCHUP_GRAPH_JOB_NOT_FOUND` | No catch-up job for this graph that the caller may see. |
+| `GET /api/sync/catchup-status?contextGraphId=<id>` | `404 CATCHUP_GRAPH_JOB_EVICTED` | There was one, and the node no longer keeps it. Subscribe with `forceCatchup: true` for a new one. |
+| `GET /api/sync/catchup-status?jobId=<id>` | `404 CATCHUP_JOB_NOT_FOUND` | No job with this id that the caller may see. |
+
+With both `jobId` and `contextGraphId`, `jobId` decides. An empty `jobId` gets a `400`; before 10.2.7 it got a `404` when `contextGraphId` was there too.
+
 ## Marketplace status
 
 `GET /api/marketplace/status` takes any valid token and also answers while buying and selling are off. Without a chain connection or Marketplace contracts it answers `503 MarketplaceOff`. See [what each field means](../use-dkg/marketplace.md#check-the-status).

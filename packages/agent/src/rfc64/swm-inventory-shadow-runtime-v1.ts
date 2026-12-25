@@ -88,6 +88,17 @@ export interface Rfc64SwmAuthorInventoryShadowStatusV1 {
   readonly lastError: string | null;
 }
 
+/** Admission was refused before the inventory operation started. */
+export type InventoryAdmissionV1<T> =
+  | { readonly kind: 'refused' }
+  | { readonly kind: 'admitted'; readonly completion: Promise<T> };
+export class InventoryAdmissionClosedV1 extends Error {
+  constructor() {
+    super('RFC-64 SWM inventory observer runtime is closed');
+    this.name = 'AbortError';
+  }
+}
+
 /** Feature-owned process-local state for detached SWM inventory shadow work. */
 export class Rfc64SwmInventoryShadowRuntimeV1 {
   readonly #stats = {
@@ -154,11 +165,14 @@ export class Rfc64SwmInventoryShadowRuntimeV1 {
     return true;
   }
 
+  /** Only a closed queue refuses synchronously. Once admitted, every failure belongs to the work. */
+  tryRunExclusive<T>(assetKey: string, observer: () => Promise<T>): InventoryAdmissionV1<T> {
+    return this.#closed ? { kind: 'refused' } : { kind: 'admitted', completion: this.enqueue(assetKey, observer, true) };
+  }
+
   runExclusive<T>(assetKey: string, observer: () => Promise<T>): Promise<T> {
-    if (this.#closed) {
-      return Promise.reject(new Error('RFC-64 SWM inventory observer runtime is closed'));
-    }
-    return this.enqueue(assetKey, observer, true);
+    const admission = this.tryRunExclusive(assetKey, observer);
+    return admission.kind === 'admitted' ? admission.completion : Promise.reject(new InventoryAdmissionClosedV1());
   }
 
   /**
@@ -188,7 +202,7 @@ export class Rfc64SwmInventoryShadowRuntimeV1 {
 
   runInventoryWriteExclusive<T>(write: Readonly<Rfc64SwmInventoryWriteV1>, observer: () => Promise<T>): Promise<T> {
     if (this.#closed) {
-      return Promise.reject(new Error('RFC-64 SWM inventory observer runtime is closed'));
+      return Promise.reject(new InventoryAdmissionClosedV1());
     }
     return this.enqueue(rfc64SwmInventoryAssetKeyV1(write), observer, true, [], inventoryLaneKeyV1(write));
   }

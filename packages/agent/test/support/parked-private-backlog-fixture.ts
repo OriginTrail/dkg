@@ -4,6 +4,7 @@
  * proportions 3,406 V1 to 128 V2. V2 seals are well formed but unsigned:
  * nothing on the supervisor's path checks an author signature.
  */
+import { admittedPlacement } from './admitted-placement.js';
 import { vi } from 'vitest';
 import {
   MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
@@ -106,6 +107,8 @@ export function parkedBacklogNodeV1(markers: Marker[], options: { full?: readonl
     ? catalogScopeDigestV1(repair.contextGraphId, repair.inventoryScope.era)
     : catalogScopeDigestV1(repair.contextGraphId, state.era));
   const calls = {
+    list: vi.fn(async () => state.markers),
+    reconcile: vi.fn(async (): Promise<null> => null),
     authority: vi.fn((contextGraphId: string): FinalizedPlacementAuthorityV1 => {
       if (state.unavailable !== undefined) return { status: 'unavailable', error: state.unavailable };
       if (!state.active) return { status: 'inactive' };
@@ -132,13 +135,13 @@ export function parkedBacklogNodeV1(markers: Marker[], options: { full?: readonl
     listLocalAuthorAddresses: () => [],
     acceptsPublicRootLane: () => true,
     readFinalizedPlacementAuthority: calls.authority,
-    readRepairObservation: () => ({ kind: 'inactive' }),
+    readRepairObservation: () => ({ kind: 'unavailable' }),
     listFinalizedPrivateRepairs: () => state.markers,
-    listFinalizedPrivateRepairsAsync: async () => { state.listings += 1; return state.markers; },
+    listFinalizedPrivateRepairsAsync: async () => { state.listings += 1; return calls.list(); },
     readPrivateFailure: calls.failureReads,
     writePrivateFailures: calls.failureWrites,
-    repairFinalizedPrivatePlacement: calls.place,
-    reconcile: async () => null,
+    repairFinalizedPrivatePlacement: admittedPlacement(calls.place),
+    reconcile: calls.reconcile,
     readAppliedCatalogHead: calls.head as never,
     warn: () => {},
   });

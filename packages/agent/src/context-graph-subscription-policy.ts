@@ -93,8 +93,8 @@ export function isContextGraphSubscriptionStoredAgain(
 
 /**
  * Whether a row that was stored again still gives graph-scoped sync work the
- * premises it started under: the same admission, lifetime, chain binding and
- * metadata state. Readiness bookkeeping (`synced`, `sharedMemorySynced`), the
+ * premises it started under: the same admission (a first hosting may have been
+ * added), lifetime, chain binding and metadata state. Readiness bookkeeping (`synced`, `sharedMemorySynced`), the
  * reconcile watermark and descriptive fields may differ: a store of verified
  * chain data reads none of them. A row that appeared or went away is never
  * the same premises. Whether the row was stored again at all, rather than
@@ -106,10 +106,29 @@ export function contextGraphSubscriptionSyncPremisesEqual(
   current: ContextGraphSub | undefined,
 ): boolean {
   if (captured === undefined || current === undefined) return false;
-  return contextGraphSubscriptionAdmissionPremisesEqual(captured, current)
+  return contextGraphSubscriptionAdmissionPremisesHold(captured, current)
     // `metaSynced === false` and an absent value are read differently.
     && captured.metaSynced === current.metaSynced
     && (captured.pendingMeta === true) === (current.pendingMeta === true);
+}
+
+/** A Core starts to host a graph it already subscribes to: the subscription goes on, nothing is taken from it. */
+export function addsHostingToSubscription(
+  previous: Pick<ContextGraphSub, 'subscribed' | 'coreHosted'>,
+  next: Pick<ContextGraphSub, 'subscribed' | 'coreHosted'>,
+): boolean {
+  return previous.subscribed === true && next.subscribed === true
+    && previous.coreHosted !== true && next.coreHosted === true;
+}
+
+/** The admission premises of work in flight: they hold when a first hosting was added, not when it was lost. */
+export function contextGraphSubscriptionAdmissionPremisesHold(
+  captured: ContextGraphSub | undefined,
+  current: ContextGraphSub | undefined,
+): boolean {
+  if (captured === undefined || current === undefined) return false;
+  return contextGraphSubscriptionAdmissionPremisesEqual(captured,
+    addsHostingToSubscription(captured, current) ? { ...current, coreHosted: captured.coreHosted } : current);
 }
 
 /** Admission and chain binding, before metadata readiness has been established. */
@@ -139,6 +158,14 @@ export function retainsInactiveContextGraphBinding(
       previous.onChainId === next.onChainId
       && (previous.onChainHash === undefined || previous.onChainHash === next.onChainHash)
     ));
+}
+
+/** Hosting a copy under its name does not transfer an existing subscription. */
+export function coexistingMember(
+  destination: Pick<ContextGraphSubscriptionRecord, 'coreHosted' | 'subscribed'>,
+  predecessor: Pick<ContextGraphSubscriptionRecord, 'subscribed'>,
+): boolean {
+  return destination.coreHosted === true && !destination.subscribed && predecessor.subscribed;
 }
 
 /** Identity-only writes cannot retire already admitted wire custody. */

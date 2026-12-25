@@ -1,5 +1,5 @@
 import type { PrivatePlacementFailureStateV1 } from './rfc64/private-placement-failure-state-v1.js';
-import { FinalizedPrivatePlacementOwnerV1, type Rfc64FinalizedPrivatePlacementRepairRequestV1 } from './internal/finalized-private-placement-owner.js';
+import { FinalizedPrivatePlacementOwnerV1, type PrivatePlacementAttemptV1, type Rfc64FinalizedPrivatePlacementRepairRequestV1 } from './internal/finalized-private-placement-owner.js';
 export type { Rfc64FinalizedPrivatePlacementRepairRequestV1 } from './internal/finalized-private-placement-owner.js';
 // SPDX-License-Identifier: Apache-2.0
 import { SwmCatalogAuthorityNotReady } from './internal/swm-inventory-write.js';
@@ -35,7 +35,6 @@ import {
   type CatalogRepairDiagnosticV1,
 } from './rfc64/catalog-repair-diagnostics-v1.js';
 import { CatalogRepairRetryV1, type CatalogRepairObservationV1 } from './rfc64/catalog-repair-retry-v1.js';
-import { finalizedPrivateRepairKeyV1 } from './internal/finalized-private-placement-key.js';
 import {
   FullCatalogParkingV1,
   type AuthorCatalogCapacityStatusV1,
@@ -43,7 +42,6 @@ import {
 } from './internal/full-catalog-parking.js';
 import {
   catalogPlacementTimingV1,
-  type CatalogPlacementAttemptV1,
   type CatalogPlacementTimingV1,
   type CatalogPlacementWaiterObserverV1,
   type FinalizedPrivatePlacementQueueStatusV1,
@@ -113,7 +111,6 @@ interface ProjectionSupervisorStateV1 {
   readonly repairs: MutableAuthorRepairStatusV1[];
   readonly runner: CoalescingRecurringTask;
   publicMutationTimer: ReturnType<typeof setTimeout> | undefined;
-  readonly privatePlacement: FinalizedPrivatePlacementOwnerV1;
   pass: number;
   lastPassStartedAtMs: number | null;
   lastPassCompletedAtMs: number | null;
@@ -141,10 +138,7 @@ interface ProjectionOwnerDependenciesV1 {
     Rfc64FinalizedPrivatePlacementRepairV1
   >[];
   /** `placement` is the admitted attempt's recorder (GH#3081, observation only). */
-  readonly repairFinalizedPrivatePlacement: (
-    repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
-    placement: CatalogPlacementAttemptV1,
-  ) => Promise<void>;
+  readonly repairFinalizedPrivatePlacement: PrivatePlacementAttemptV1;
   readonly reconcile: (params: Readonly<{
     readonly contextGraphId: ContextGraphIdV1;
     readonly authorAddress: EvmAddressV1;
@@ -160,22 +154,33 @@ interface ProjectionOwnerDependenciesV1 {
 /** Feature-local owner for projection admission, mutable repair state, and its runner. */
 export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwnerV1 {
   readonly #dependencies: ProjectionOwnerDependenciesV1;
-  readonly #timing: () => CatalogPlacementTimingV1;
   readonly #fullCatalogs: FullCatalogParkingV1;
   #state: ProjectionSupervisorStateV1 | undefined;
-  #admissionClosed = false;
+  readonly #privatePlacement: FinalizedPrivatePlacementOwnerV1;
+  #phase: 'open' | 'draining-observers' | 'closing' | 'closed' = 'open';
+
+  get #publicClosed(): boolean {
+    return this.#phase === 'closing' || this.#phase === 'closed';
+  }
   #discoveryPending = false;
 
   constructor(dependencies: ProjectionOwnerDependenciesV1) {
     this.#dependencies = dependencies;
-    this.#timing = dependencies.placementTiming ?? (() => catalogPlacementTimingV1(this));
+    const timing = dependencies.placementTiming ?? (() => catalogPlacementTimingV1(this));
     this.#fullCatalogs = new FullCatalogParkingV1(dependencies);
+    this.#privatePlacement = new FinalizedPrivatePlacementOwnerV1(dependencies,
+      { timing, fullCatalogs: this.#fullCatalogs },
+      () => dependencies.resolvePartition()?.retryIntervalMs ?? DEFAULT_PROJECTION_RETRY_INTERVAL_MS_V1);
   }
 
-  /** Observe a real inactive edge without reopening admission or starting work. */
-  observeLaneAvailability(contextGraphId: string): void {
-    if (this.#admissionClosed || this.#state === undefined) return;
-    for (const repair of this.#state.repairs) {
+  authoringActive(id: string): boolean { return this.#privatePlacement.authoringActive(id); }
+  policyReady(id: string): void { this.#privatePlacement.policyReady(id); }
+
+  observeLaneAvailability(contextGraphId: string, wasAuthoring = false): void {
+    // An already admitted attempt can still persist a failure during close.
+    this.#privatePlacement.observeLaneAvailability(contextGraphId, wasAuthoring);
+    if (this.#publicClosed) return;
+    for (const repair of this.#state?.repairs ?? []) {
       if (repair.contextGraphId !== contextGraphId) continue;
       try {
         if (!this.#dependencies.acceptsPublicRootLane(repair.contextGraphId)) {
@@ -183,11 +188,20 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
         }
       } catch { /* Scheduling hints must not reject a subscription transition. */ }
     }
-    this.#state.privatePlacement.observeLaneAvailability(contextGraphId);
   }
 
   start(ctx: OperationContext): void {
-    this.#admissionClosed = false;
+    if (this.#phase === 'closing' || this.#phase === 'draining-observers') {
+      throw new Error('RFC-64 projection is closing. Retry startup after retirement.');
+    }
+    this.#closing = undefined;
+    this.#phase = 'open';
+    this.#privatePlacement.start();
+    this.refresh(ctx);
+  }
+
+  refresh(ctx: OperationContext): void {
+    if (this.#publicClosed) return;
     const partition = this.#dependencies.resolvePartition();
     const localAuthors = this.#dependencies.listLocalAuthorAddresses();
     const repairs: MutableAuthorRepairStatusV1[] = [];
@@ -198,9 +212,11 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
     this.#discoverDurableRepairs(repairs, ctx);
     // Discover even an empty private queue in the background, never by decoding
     // its durable markers on the startup caller's stack.
+    const retryIntervalMs = partition?.retryIntervalMs ?? DEFAULT_PROJECTION_RETRY_INTERVAL_MS_V1;
+    this.#privatePlacement.refresh(ctx, retryIntervalMs);
     const existing = this.#state;
     if (existing !== undefined) {
-      if (existing.runner.closed || existing.privatePlacement.closed) return;
+      if (existing.runner.closed) return;
       let publicRepairRequested = false;
       for (const repair of repairs) {
         const current = existing.repairs.find((candidate) => (
@@ -225,19 +241,10 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
         }
       }
       if (publicRepairRequested) existing.runner.request();
-      existing.privatePlacement.requestPass();
       return;
     }
-    const retryIntervalMs = partition?.retryIntervalMs
-      ?? DEFAULT_PROJECTION_RETRY_INTERVAL_MS_V1;
-    this.#state = this.#createState(
-      retryIntervalMs,
-      retryIntervalMs,
-      repairs,
-      ctx,
-    );
+    this.#state = this.#createState(retryIntervalMs, repairs, ctx);
     if (repairs.length > 0 || this.#discoveryPending) this.#state.runner.request();
-    this.#state.privatePlacement.requestPass();
   }
 
   request(params: Readonly<{
@@ -245,7 +252,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
     readonly authorAddress: EvmAddressV1;
     readonly ctx: OperationContext;
   }>): boolean {
-    if (this.#admissionClosed) return false;
+    if (this.#publicClosed) return false;
     if (!this.#dependencies.acceptsPublicRootLane(params.contextGraphId)) {
       this.#state?.repairs.find((repair) => repair.contextGraphId === params.contextGraphId
         && repair.authorAddress === params.authorAddress)?.retry.observe({ kind: 'inactive' });
@@ -283,61 +290,74 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
     /** GH#3081 — told about this waiter's cooldown skips and the attempt that releases it. */
     readonly observer?: CatalogPlacementWaiterObserverV1;
   }>): Rfc64FinalizedPrivatePlacementRepairRequestV1 {
-    if (this.#admissionClosed) {
-      this.#timing().owed(finalizedPrivateRepairKeyV1(params.repair));
-      try { params.observer?.released(); } catch { /* A refusal releases observation without an attempt. */ }
-      return Object.freeze({ accepted: false, whenAttempted: Promise.resolve() });
-    }
-    return this.#ensureState(params.ctx).privatePlacement.request(params.repair, params.observer);
+    return this.#privatePlacement.request(params.ctx, params.repair, params.observer);
   }
 
   #ensureState(ctx: OperationContext): ProjectionSupervisorStateV1 {
     if (this.#state !== undefined) return this.#state;
     const retryIntervalMs = this.#dependencies.resolvePartition()?.retryIntervalMs ?? DEFAULT_PROJECTION_RETRY_INTERVAL_MS_V1;
-    return this.#state = this.#createState(retryIntervalMs, retryIntervalMs, [], ctx);
+    return this.#state = this.#createState(retryIntervalMs, [], ctx);
   }
 
   status(): Readonly<Rfc64SwmCatalogProjectionSupervisorStatusV1> | null {
     const state = this.#state;
-    if (state === undefined) return null;
+    if (!state && this.#privatePlacement.retryIntervalMs === undefined) return null;
+    const repairs = state?.repairs ?? [];
     return Object.freeze({
-      running: state.runner.running || state.privatePlacement.running,
-      pass: state.pass,
-      retryIntervalMs: state.retryIntervalMs ?? 0,
-      lastPassStartedAtMs: state.lastPassStartedAtMs,
-      lastPassCompletedAtMs: state.lastPassCompletedAtMs,
-      repairs: Object.freeze(state.repairs.map(({
+      running: !!state?.runner.running || this.#privatePlacement.running,
+      pass: state?.pass ?? 0,
+      retryIntervalMs: state?.retryIntervalMs ?? this.#privatePlacement.retryIntervalMs ?? 0,
+      lastPassStartedAtMs: state?.lastPassStartedAtMs ?? null,
+      lastPassCompletedAtMs: state?.lastPassCompletedAtMs ?? null,
+      repairs: Object.freeze(repairs.map(({
         dirty: _dirty, pendingMutationRequest: _pendingMutationRequest, retry, ...repair
       }) => (
         Object.freeze({ ...repair, consecutiveFailures: retry.consecutiveFailures,
           nextAttemptAtMs: retry.nextAttemptAtMs })
       ))),
-      finalizedPrivatePlacement: state.privatePlacement.status(),
-      authorCatalogCapacity: this.#fullCatalogs.status(state.repairs),
+      finalizedPrivatePlacement: this.#privatePlacement.status(),
+      authorCatalogCapacity: this.#fullCatalogs.status(repairs),
       finalizedRowHeal: this.#dependencies.readFinalizedRowHealCounts?.(),
     });
   }
 
   /** Operator action: retain every obligation, clear only scheduling hints for still-owed failed rows. */
   retryFailedPrivate(ctx: OperationContext): number {
-    if (this.#admissionClosed) throw new Error('Catalog repair owner is closed');
-    return this.#ensureState(ctx).privatePlacement.retryFailed();
+    return this.#privatePlacement.retryFailed(ctx);
   }
 
   async whenIdle(): Promise<void> {
-    const state = this.#state;
-    if (state === undefined) return;
-    await Promise.all([state.runner.whenIdle(), state.privatePlacement.whenIdle()]);
+    await Promise.all([this.#state?.runner.whenIdle(), this.#privatePlacement.whenIdle()]);
   }
 
-  async close(): Promise<void> {
-    this.#admissionClosed = true;
+  closeAdmission(): void {
+    // Already admitted observers can still owe a public projection during their drain.
+    if (this.#phase !== 'open') return;
+    this.#phase = 'draining-observers';
+    this.#privatePlacement.closeAdmission();
+  }
+
+  #closing?: Promise<void>;
+
+  close(): Promise<void> {
+    return this.#closing ??= this.#retire();
+  }
+
+  async #retire(): Promise<void> {
+    this.closeAdmission();
+    this.#phase = 'closing';
     const state = this.#state;
-    if (state === undefined) return;
-    clearTimeout(state.publicMutationTimer);
-    state.publicMutationTimer = undefined;
-    await Promise.all([state.runner.close(), state.privatePlacement.close()]);
-    this.#state = undefined;
+    if (state) {
+      clearTimeout(state.publicMutationTimer);
+      state.publicMutationTimer = undefined;
+    }
+    try {
+      const drains = await Promise.allSettled([state?.runner.close(), this.#privatePlacement.close()]);
+      for (const result of drains) if (result.status === 'rejected') throw result.reason;
+    } finally {
+      this.#state = undefined;
+      this.#phase = 'closed';
+    }
   }
 
   #discoverDurableRepairs(repairs: MutableAuthorRepairStatusV1[], ctx: OperationContext): void {
@@ -349,7 +369,6 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
 
   #createState(
     retryIntervalMs: number | undefined,
-    finalizedPrivateRetryIntervalMs: number,
     repairs: MutableAuthorRepairStatusV1[],
     ctx: OperationContext,
   ): ProjectionSupervisorStateV1 {
@@ -382,15 +401,11 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
       },
       closingMessage: 'RFC-64 SWM catalog projection closing',
     });
-    const privatePlacement = new FinalizedPrivatePlacementOwnerV1(this.#dependencies, {
-      retryIntervalMs: finalizedPrivateRetryIntervalMs, timing: this.#timing, fullCatalogs: this.#fullCatalogs, ctx,
-    });
     state = {
       retryIntervalMs,
       repairs,
       runner,
       publicMutationTimer: undefined,
-      privatePlacement,
       pass: 0,
       lastPassStartedAtMs: null,
       lastPassCompletedAtMs: null,
@@ -418,7 +433,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
   #schedulePublicMutationWake(state: ProjectionSupervisorStateV1): void {
     clearTimeout(state.publicMutationTimer);
     state.publicMutationTimer = undefined;
-    if (this.#state !== state || this.#admissionClosed || state.runner.closed) return;
+    if (this.#state !== state || this.#publicClosed || state.runner.closed) return;
     let earliest = Infinity;
     for (const repair of state.repairs) {
       if (repair.pendingMutationRequest) {
@@ -428,7 +443,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
     if (!Number.isFinite(earliest)) return;
     state.publicMutationTimer = setTimeout(() => {
       state.publicMutationTimer = undefined;
-      if (this.#state !== state || this.#admissionClosed || state.runner.closed) return;
+      if (this.#state !== state || this.#publicClosed || state.runner.closed) return;
       for (const repair of state.repairs) {
         if (repair.pendingMutationRequest) repair.dirty = true;
       }
@@ -552,15 +567,28 @@ function projectionOwnerV1(agent: DKGAgent): Rfc64SwmCatalogProjectionOwnerV1 {
 }
 
 export class Rfc64SwmCatalogProjectionSupervisorMethods extends DKGAgentBase {
-  observeRfc64SwmCatalogProjectionLaneAvailabilityV1(
-    this: DKGAgent,
-    contextGraphId: string,
-  ): void {
-    // Subscription selection can be initialized before the workload is bound.
-    projectionOwnersV1.get(this)?.observeLaneAvailability(contextGraphId);
+  isRfc64PrivatePlacementAuthoringActiveV1(this: DKGAgent, id: string): boolean {
+    return projectionOwnersV1.get(this)?.authoringActive(id) ?? false;
   }
 
-  /** Rediscover signed inventory ownership and selected local-author scopes. */
+  observeRfc64SwmCatalogProjectionLaneAvailabilityV1(
+    this: DKGAgent,
+    contextGraphId: string, wasAuthoring = false,
+  ): void {
+    // Subscription selection can be initialized before the workload is bound.
+    projectionOwnersV1.get(this)?.observeLaneAvailability(contextGraphId, wasAuthoring);
+  }
+
+  notifyRfc64PrivatePlacementPolicyReadyV1(this: DKGAgent, id: string): void {
+    projectionOwnersV1.get(this)?.policyReady(id);
+  }
+
+  /** Activation can request discovery but cannot reopen a stopped supervisor. */
+  refreshRfc64SwmCatalogProjectionSupervisorV1(this: DKGAgent, ctx: OperationContext): void {
+    projectionOwnerV1(this).refresh(ctx);
+  }
+
+  /** Explicit startup, including a completed standalone close/restart. */
   startRfc64SwmCatalogProjectionSupervisorV1(
     this: DKGAgent,
     ctx: OperationContext,

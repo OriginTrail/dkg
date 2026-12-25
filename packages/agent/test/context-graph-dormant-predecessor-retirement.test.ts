@@ -10,6 +10,7 @@ const HASH = ethers.keccak256(ethers.toUtf8Bytes(LOCAL)).toLowerCase();
 const SLOT = '582';
 interface Internals {
   subscribedContextGraphs: Map<string, ContextGraphSub>;
+  wireIdToLocalCgId: Map<string, string>;
   setContextGraphSubscription(id: string, row: ContextGraphSubInput, options?: { persist?: boolean; deferWireAdoption?: boolean }): ContextGraphSub;
   enqueueContextGraphSubscriptionPersistWrite(id: string, write: () => Promise<void>): Promise<void>;
   enqueueContextGraphMembershipPersistWrite(key: string, write: () => Promise<void>, options?: { strict?: boolean }): Promise<void>;
@@ -70,6 +71,29 @@ async function fixture(initial: ContextGraphSubscriptionRecord[] = [predecessor(
 }
 
 describe('durable dormant name predecessor retirement', () => {
+  it('keeps a dormant member and its membership when a host-only row is saved', async () => {
+    const saved = predecessor();
+    const f = await fixture([saved]);
+    await f.agent.upsertContextGraphMember({ contextGraphId: HASH, principalType: 'node', principalId: f.agent.peerId,
+      status: 'active', role: 'subscriber', metadata: { onChainId: SLOT } }, { strict: true });
+    expect(f.state.subscribedContextGraphs.get(HASH)?.subscribed).toBe(false);
+    const running = f.state.subscribedContextGraphs.get(HASH);
+    const keepsRunningRow = () => {
+      expect(f.state.subscribedContextGraphs.get(HASH)).toEqual(running);
+      expect(f.agent.getContextGraphSubscriptionRehydrationStatus()?.dormantIds).toContain(HASH);
+      expect(f.state.wireIdToLocalCgId.get(HASH)).toBe(HASH);
+    };
+    f.state.setContextGraphSubscription(LOCAL, { subscribed: false, coreHosted: true, onChainId: SLOT, onChainHash: HASH, synced: false });
+    keepsRunningRow();
+    await f.drain();
+    keepsRunningRow();
+    expect(f.rows()).toContainEqual(expect.objectContaining({ id: LOCAL, coreHosted: true, subscribed: false }));
+    expect(f.rows()).toContainEqual(saved);
+    expect([...f.members.values()]).toContainEqual(expect.objectContaining({ contextGraphId: HASH, status: 'active' }));
+    expect(f.remove).not.toHaveBeenCalledWith(HASH);
+    expect(f.membershipStore.delete).not.toHaveBeenCalledWith(HASH, 'node', f.agent.peerId);
+  });
+
   it.each([false, true])('does not resurrect hash member intent after cleartext unsubscribe, saved host=%s', async host => {
     const f = await fixture([predecessor({ coreHosted: host })]);
     expect(f.state.subscribedContextGraphs.get(HASH)).toMatchObject({ subscribed: false, coreHosted: false, onChainId: SLOT });
@@ -318,7 +342,7 @@ describe('durable dormant name predecessor retirement', () => {
 
 
 describe('legacy missing-hash retirement requires captured native wire identity', () => {
-  const destination = { id: LOCAL, onChainId: SLOT, onChainHash: HASH, coreHosted: false };
+  const destination = { id: LOCAL, onChainId: SLOT, onChainHash: HASH, coreHosted: false, subscribed: true };
   const saved = predecessor({ onChainHash: undefined });
   it('accepts exact captured raw-wire identity after the canonical commit', () => {
     expect(matchingContextGraphNamePredecessors([saved], destination, false, predecessor())).toEqual([saved]);

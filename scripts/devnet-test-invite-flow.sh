@@ -15,6 +15,7 @@ set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEVNET_DIR="$SCRIPT_DIR/../.devnet"
+source "$SCRIPT_DIR/devnet-subscription-helpers.sh"
 source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
 source "$SCRIPT_DIR/devnet-sharing-helpers.sh"
 
@@ -350,38 +351,10 @@ pre_curator_count=$(store_subject_count 1 "$PRE_SUBJECT") || fail "cannot inspec
 ok "curator stored the historical SWM asset before N2 joined"
 
 hr "Step 3 — N2 attempts to subscribe before being allowlisted (expect: refused)"
-subscribe_body="{\"contextGraphId\":\"$CG_ID\"}"
-preapproval_refused=no
-for attempt in $(seq 1 30); do
-  sub_resp=$(api "$N2" POST /api/context-graph/subscribe "$subscribe_body")
-  code=$(echo "$sub_resp" | jq_field code)
-  if [ "$code" = CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE ]; then
-    note "pre-approval authority pending (attempt $attempt/30)"
-    sleep 5
-    continue
-  fi
-  error=$(echo "$sub_resp" | jq_field error)
-  case "$error" in
-    *"not authorized"*|*"invite you first"*) preapproval_refused=yes; break ;;
-  esac
-  if [ "$(echo "$sub_resp" | jq_field subscribed)" = "$CG_ID" ]; then
-    catchup_resp=$(api "$N2" GET "/api/sync/catchup-status?contextGraphId=$CG_ID")
-    catchup_status=$(echo "$catchup_resp" | jq_field status)
-    if [ "$catchup_status" = denied ]; then
-      data_synced=$(echo "$catchup_resp" | jq_field result.dataSynced)
-      swm_synced=$(echo "$catchup_resp" | jq_field result.sharedMemorySynced)
-      [ "$data_synced" = 0 ] && [ "$swm_synced" = 0 ] || fail "pre-approval catch-up denied after transferring data: $catchup_resp"
-      preapproval_refused=yes
-      break
-    fi
-    [ "$catchup_status" != done ] || fail "N2 caught up before approval: $catchup_resp"
-    note "pre-approval catch-up returned ${catchup_status:-pending}; waiting for explicit denial"
-    sleep 5
-    continue
-  fi
-  fail "N2's pre-approval response was not an explicit refusal: $sub_resp"
-done
-[ "$preapproval_refused" = yes ] || fail "N2 never received an explicit pre-approval refusal: $sub_resp"
+# Each refusal gets a single deadline across admissions and interrupted jobs.
+refusal_timeout_seconds=150
+devnet_expect_refusal "$N2" "$CG_ID" "$refusal_timeout_seconds" 5 ||
+  fail "N2 never received an explicit pre-approval refusal"
 ok "N2 was refused before approval"
 pre_widget_member_count=$(store_subject_count 2 "did:example:widget" \
   "http://www.w3.org/2000/01/rdf-schema#label") || fail "cannot inspect N2's pre-approval VM store"
@@ -483,79 +456,44 @@ hr "Step 7 — N2 subscribes after approval (retry bounded authority reads)"
 # but a just-started devnet may still have a cold finalized authority index.
 # Retry only the documented transient 503; a foreground job's zero delta
 # needs exact historical data in the member's backing store before it passes.
-subscribed=no
-for attempt in $(seq 1 30); do
-  sub2_resp=$(api "$N2" POST /api/context-graph/subscribe "$subscribe_body")
-  sub2_id=$(echo "$sub2_resp" | jq_field subscribed)
-  if [ "$sub2_id" = "$CG_ID" ]; then subscribed=yes; break; fi
-  sub2_code=$(echo "$sub2_resp" | jq_field code)
-  [ "$sub2_code" = CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE ] || fail "N2 subscription denied after approval: $sub2_resp"
-  note "registered authority pending (attempt $attempt/30)"
-  sleep 5
-done
-[ "$subscribed" = yes ] || fail "N2 never subscribed after approval: $sub2_resp"
+catchup_resp=$(devnet_approved_catchup "$N2" "$CG_ID") ||
+  fail "N2 did not subscribe and finish the approved historical catch-up"
 ok "N2 subscribed to the registered graph"
-
-catchup_done=no
-catchup_retries=0
-for attempt in $(seq 1 90); do
-  catchup_resp=$(api "$N2" GET "/api/sync/catchup-status?contextGraphId=$CG_ID")
-  catchup_status=$(echo "$catchup_resp" | jq_field status)
-  case "$catchup_status" in
-    done)
-      historical_synced=$(echo "$catchup_resp" | jq_field result.sharedMemorySynced)
-      if ! [[ "$historical_synced" =~ ^[1-9][0-9]*$ ]]; then
-        # The on-connect lane can deliver SWM independently of this foreground
-        # job. Its zero delta is acceptable only after the exact pre-join
-        # subject appears below the API read-authority gate.
-        swm_background_count=0
-        for settle in $(seq 1 30); do
-          swm_background_count=$(store_subject_count 2 "$PRE_SUBJECT") ||
-            fail "cannot inspect N2's post-approval SWM store"
-          [ "$swm_background_count" -ge 1 ] && break
-          sleep 3
-        done
-        [ "$swm_background_count" -ge 1 ] ||
-          fail "catch-up completed without the historical SWM asset: $catchup_resp"
-        note "historical SWM arrived outside the foreground catch-up"
-      fi
-      durable_synced=$(echo "$catchup_resp" | jq_field result.dataSynced)
-      if ! [[ "$durable_synced" =~ ^[1-9][0-9]*$ ]]; then
-        # A concurrent graph-level sync can deliver VM outside this foreground
-        # catch-up, leaving its own delta count at zero. The asset was
-        # absent before approval; require it in this run's backing-store graph.
-        # Chain reconciliation may commit it shortly after the foreground job
-        # completes, so give that independent path a bounded settling window.
-        widget_background_count=0
-        for settle in $(seq 1 30); do
-          widget_background_count=$(store_subject_count 2 "did:example:widget" \
-            "http://www.w3.org/2000/01/rdf-schema#label") ||
-            fail "cannot inspect N2's post-approval VM store"
-          [ "$widget_background_count" -ge 1 ] && break
-          sleep 3
-        done
-        [ "$widget_background_count" -ge 1 ] ||
-          fail "catch-up completed without the historical VM asset: $catchup_resp"
-        note "historical VM arrived through graph-level sync before the foreground catch-up"
-      fi
-      catchup_done=yes
-      break
-      ;;
-    denied) fail "approved member's catch-up was denied: $catchup_resp" ;;
-    failed|unreachable|deferred)
-      [ "$catchup_retries" -lt 3 ] || fail "approved member's catch-up kept failing: $catchup_resp"
-      catchup_retries=$((catchup_retries + 1))
-      retry_resp=$(api "$N2" POST /api/context-graph/subscribe "$subscribe_body")
-      retry_id=$(echo "$retry_resp" | jq_field subscribed)
-      retry_code=$(echo "$retry_resp" | jq_field code)
-      [ "$retry_id" = "$CG_ID" ] || [ "$retry_code" = CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE ] ||
-        fail "approved member's catch-up retry was refused: $retry_resp"
-      note "catch-up retry $catchup_retries after $catchup_status"
-      ;;
-  esac
-  sleep 3
-done
-[ "$catchup_done" = yes ] || fail "approved member's historical catch-up never completed: $catchup_resp"
+historical_synced=$(echo "$catchup_resp" | jq_field result.sharedMemorySynced)
+if ! [[ "$historical_synced" =~ ^[1-9][0-9]*$ ]]; then
+  # The on-connect lane can deliver SWM independently of this foreground
+  # job. Its zero delta is acceptable only after the exact pre-join
+  # subject appears below the API read-authority gate.
+  swm_background_count=0
+  for settle in $(seq 1 30); do
+    swm_background_count=$(store_subject_count 2 "$PRE_SUBJECT") ||
+      fail "cannot inspect N2's post-approval SWM store"
+    [ "$swm_background_count" -ge 1 ] && break
+    sleep 3
+  done
+  [ "$swm_background_count" -ge 1 ] ||
+    fail "catch-up completed without the historical SWM asset: $catchup_resp"
+  note "historical SWM arrived outside the foreground catch-up"
+fi
+durable_synced=$(echo "$catchup_resp" | jq_field result.dataSynced)
+if ! [[ "$durable_synced" =~ ^[1-9][0-9]*$ ]]; then
+  # A concurrent graph-level sync can deliver VM outside this foreground
+  # catch-up, leaving its own delta count at zero. The asset was
+  # absent before approval; require it in this run's backing-store graph.
+  # Chain reconciliation may commit it shortly after the foreground job
+  # completes, so give that independent path a bounded settling window.
+  widget_background_count=0
+  for settle in $(seq 1 30); do
+    widget_background_count=$(store_subject_count 2 "did:example:widget" \
+      "http://www.w3.org/2000/01/rdf-schema#label") ||
+      fail "cannot inspect N2's post-approval VM store"
+    [ "$widget_background_count" -ge 1 ] && break
+    sleep 3
+  done
+  [ "$widget_background_count" -ge 1 ] ||
+    fail "catch-up completed without the historical VM asset: $catchup_resp"
+  note "historical VM arrived through graph-level sync before the foreground catch-up"
+fi
 ok "N2 received historical VM and SWM after approval"
 
 widget_member_count=$(store_subject_count 2 "did:example:widget" \
@@ -658,34 +596,8 @@ done
 ok "N2 holds the curator's exact private SWM triple"
 
 hr "Step 8 — N3 is refused and has no private SWM triple"
-outsider_refused=no
-for attempt in $(seq 1 30); do
-  sub3_resp=$(api "$N3" POST /api/context-graph/subscribe "$subscribe_body")
-  if [ "$(echo "$sub3_resp" | jq_field code)" = CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE ]; then
-    sleep 5
-    continue
-  fi
-  sub3_error=$(echo "$sub3_resp" | jq_field error)
-  case "$sub3_error" in
-    *"not authorized"*|*"invite you first"*) outsider_refused=yes; break ;;
-  esac
-  if [ "$(echo "$sub3_resp" | jq_field subscribed)" = "$CG_ID" ]; then
-    outside_catchup=$(api "$N3" GET "/api/sync/catchup-status?contextGraphId=$CG_ID")
-    outside_status=$(echo "$outside_catchup" | jq_field status)
-    if [ "$outside_status" = denied ]; then
-      [ "$(echo "$outside_catchup" | jq_field result.dataSynced)" = 0 ] &&
-      [ "$(echo "$outside_catchup" | jq_field result.sharedMemorySynced)" = 0 ] ||
-        fail "N3 received private data before denial: $outside_catchup"
-      outsider_refused=yes
-      break
-    fi
-    [ "$outside_status" != done ] || fail "N3 caught up to private data: $outside_catchup"
-    sleep 5
-    continue
-  fi
-  fail "N3 subscription was not an authorization refusal: $sub3_resp"
-done
-[ "$outsider_refused" = yes ] || fail "N3 never returned an explicit authorization refusal: $sub3_resp"
+devnet_expect_refusal "$N3" "$CG_ID" "$refusal_timeout_seconds" 5 ||
+  fail "N3 never received an explicit authorization refusal"
 ok "N3's subscription was refused by the private graph's agent gate"
 invite_outsider_privacy "$N3" "$TOKEN" "$SUBJECT" "$CG_ID"
 curator_live_count=$(store_subject_count 1 "$SUBJECT") || fail "cannot inspect curator's live SWM store"
