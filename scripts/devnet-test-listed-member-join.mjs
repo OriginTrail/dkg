@@ -33,9 +33,11 @@
 // know the curator's address from before.
 //
 // The curator's node needs the member's encryption key to add it, and an Edge
-// that has never met the member looks it up at a Core. Whether that was needed
-// depends on what ran on the network before: the store of node 5 is read for the
-// key first, and the output says which case it was. An agent made for this run can't take
+// that has no usable one asks a Core's phonebook. Whether it has one depends on
+// what ran on the network before, so the output gives two facts: whether a key was
+// stored before, by node 5's store, and whether the node asked, by its log. A
+// stored key alone doesn't settle it: the node takes only a verified one that
+// isn't revoked. An agent made for this run can't take
 // the place of node 6's own, because a node publishes only the profile of its
 // default agent.
 //
@@ -47,8 +49,8 @@
 // list is refused.
 //
 // At the end, also after a failure, every node runs, nodes 5 and 6 are connected,
-// and node 6 has unsubscribed from the graphs of this run; node 5, which created
-// them, keeps them. After SIGINT or SIGTERM only the nodes that are off are
+// and node 6 has unsubscribed from every graph it was to subscribe to in this run;
+// node 5, which created them, keeps them. After SIGINT or SIGTERM only the nodes that are off are
 // started, and the subscriptions stay.
 // Exit code: 0 when every check passed, else 1.
 // Env: DEVNET_DIR, API_PORT_BASE, LIBP2P_PORT_BASE; JOIN_WAIT_SEC (180), the
@@ -178,6 +180,7 @@ async function subscribe(graph, ask) {
   graph.subscribedAt = Date.now();
 }
 const overApi = async (graph, syncMode) => {
+  graph.tried = true;
   const answer = await devnet.api(MEMBER, 'POST', '/api/context-graph/subscribe', { contextGraphId: graph.id, includeSharedMemory: true, ...(syncMode ? { syncMode } : {}) });
   return { ok: answer.status === 200, refused: [0, 403, 503].includes(answer.status), status: answer.status, syncMode: answer.json?.syncMode, why: brief(answer) };
 };
@@ -191,6 +194,7 @@ const dkg = (...args) => new Promise(done => {
   child.on('close', status => done({ status, output: output.trim() }));
 });
 const overCli = (...options) => async graph => {
+  graph.tried = true;
   const { status, output } = await dkg('subscribe', ...options, graph.id);
   graph.printed = output;
   return { ok: status === 0, refused: /not authorized to read|unavailable|retry/i.test(output), why: `exit ${status}: ${output.slice(-300)}` };
@@ -215,7 +219,7 @@ async function holds(node, graph, asset, seconds) {
 /** How often a node has the earlier asset of a graph in its store, whatever graph it is in. */
 const inStore = (node, graph) => devnet.stored(node, `<${subject(graph.earlier)}> <${predicate}> ?v`);
 
-/** How many encryption keys of an agent node 5 has in its store, also those that came with a join request. */
+/** How many encryption keys of an agent node 5 has in its store, whether or not the node would take them. */
 const keysOf = ({ agentAddress }) => devnet.stored(CURATOR,
   `?agent <https://dkg.network/ontology#publicEncryptionKey> ?key FILTER(LCASE(STR(?agent)) = "did:dkg:agent:${agentAddress.toLowerCase()}")`);
 
@@ -268,27 +272,28 @@ async function prepare() {
   await needed(`node ${CURATOR} registers six private graphs and shares an asset in each`, async () => {
     for (const graph of Object.values(graphs)) if (graph !== named) await create(graph);
   });
-  let known;
   await needed(`node ${CURATOR} has the key of its own agent in its store, so the look for the key of node ${MEMBER}'s agent counts`, async () => {
     if (keysOf(curator) === 0) throw new Error('the look finds no key of its own agent');
-    known = keysOf(member) > 0;
-    return known ? 'that one is there too, from before this run' : 'that one is not there';
+    return `a key of that one was ${keysOf(member) > 0 ? '' : 'not '}stored before`;
   });
   const added = await check(`node ${CURATOR} adds the agent of node ${MEMBER} by its address alone`, async () => {
     const mark = devnet.logSize(CURATOR);
-    let refusals = 0;
-    const { answer } = await until(async () => {
-      const now = await addByAddress(subscribed);
-      const early = now.status === 400 && now.text.includes('PRIVATE_RECIPIENT_NOT_READY');
-      if (early) refusals += 1;
-      return { ok: !early, answer: now, why: brief(now) };
-    }, 60, 5000);
-    if (answer.status !== 200) throw new Error(brief(answer));
     // The line may be written a moment after the answer.
-    const lookedUp = () => until(() => ({ ok: devnet.logSince(CURATOR, mark).includes(JOIN_LOG.keyLookup) }), 5, 500).then(() => true, () => false);
-    const how = known ? 'its key was known already, so the look-up was not needed'
-      : await lookedUp() ? 'its key was looked up at a Core' : 'its key was not known, and the log names no look-up';
-    return `${how}; ${refusals === 0 ? 'at once' : `after ${refusals} refusal(s)`}`;
+    const lookUp = () => until(() => ({ ok: devnet.logSince(CURATOR, mark).includes(JOIN_LOG.keyLookup) }), 5, 500)
+      .then(() => 'the node asked a Core\'s phonebook', () => 'the node did not ask a Core\'s phonebook');
+    let refusals = 0;
+    try {
+      const { answer } = await until(async () => {
+        const now = await addByAddress(subscribed);
+        const early = now.status === 400 && now.text.includes('PRIVATE_RECIPIENT_NOT_READY');
+        if (early) refusals += 1;
+        return { ok: !early, answer: now, why: brief(now) };
+      }, 60, 5000);
+      if (answer.status !== 200) throw new Error(brief(answer));
+    } catch (error) {
+      throw new Error(`${error.message}; ${await lookUp()}`);
+    }
+    return `${await lookUp()}; ${refusals === 0 ? 'at once' : `after ${refusals} refusal(s)`}`;
   });
   if (!added) {
     // The share looks the key up in its own way, so that the rest can still run.
@@ -469,15 +474,15 @@ async function curatorAway() {
   });
 }
 
-/** Ends the member's subscriptions to the graphs of this run. */
-async function unsubscribe() {
-  const all = Object.values(graphs);
-  await everyStep((await follows(MEMBER, ...all)).map(graph => async () => {
-    await devnet.ask(MEMBER, 'POST', '/api/context-graph/unsubscribe', { contextGraphId: graph.id });
-  }));
-  const left = await follows(MEMBER, ...all);
-  if (left.length > 0) throw new Error(`node ${MEMBER} still follows [${left.map(({ use }) => use)}]`);
-}
+/**
+ * Ends the member's subscription to every graph it was to subscribe to, whatever
+ * its list says: a join that still waits may be missing there. A graph that it
+ * doesn't follow answers the same.
+ */
+const unsubscribe = () => everyStep(Object.values(graphs).filter(({ tried }) => tried).map(graph => async () => {
+  const { subscribed } = await devnet.ask(MEMBER, 'POST', '/api/context-graph/unsubscribe', { contextGraphId: graph.id });
+  if (subscribed !== false) throw new Error(`node ${MEMBER} still follows the graph "${graph.use}"`);
+}));
 
 async function leaveAsBefore() {
   await everyStep([
