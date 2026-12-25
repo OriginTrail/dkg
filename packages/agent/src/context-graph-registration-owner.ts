@@ -73,9 +73,11 @@ export async function resolveContextGraphRegistrationOwner(
  * - This node as creator/contact and `owner` as curator, unless the graph has
  *   that curator already. The lookup before it can take minutes, so the owner
  *   is read again: a curator that was synced meanwhile is never replaced.
- * - That the graph is private, if only its list of agents or peers says so
- *   here. On chain it is private for good, so it has to stay private when the
- *   list becomes empty, and a member accepts the metadata only if it says so.
+ * - That the graph is private, if its own metadata has no access policy. On
+ *   chain it is private for good, so it has to stay private here when its list
+ *   of agents becomes empty, and a member accepts the metadata only if it says
+ *   so. What other graphs say about it can change and doesn't count. If its own
+ *   metadata says "public", nothing is written and the registration stops.
  *
  * Can be repeated. The caller flushes the store with its next status.
  *
@@ -101,7 +103,14 @@ export async function storeContextGraphRegistrationOwner(
   const metaGraph = contextGraphMetaUri(id);
   const subject = contextGraphDataUri(id);
   const quads: Quad[] = [];
-  if (options.curated && await agent.getExplicitAccessPolicy(id) === null) {
+  const ownPolicy = options.curated ? (await agent.getOwnCgMetaFacts(id)).accessPolicy?.trim().toLowerCase() : undefined;
+  if (ownPolicy === 'public') {
+    throw new Error(
+      `Context graph "${id}" is public according to its own metadata, but would be registered as private, so nothing was sent. ` +
+      'A registration can\'t be changed from private to public later. Check the access policy of the context graph on this node.',
+    );
+  }
+  if (options.curated && ownPolicy !== 'private') {
     quads.push(
       { subject, predicate: DKG_ONTOLOGY.RDF_TYPE, object: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH, graph: metaGraph },
       { subject, predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY, object: '"private"', graph: metaGraph },

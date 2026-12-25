@@ -164,6 +164,39 @@ describe('a registration of a graph without a curator here', () => {
       expect(hasAuthoritativePrivateMetaDefinition(id, await metadata())).toBe(true);
     });
 
+    /** Another access policy for the graph arrives while its name is looked up. */
+    function policyDuringLookup(agent: any, chain: MockChainAdapter, id: string, policy: string, graph: string) {
+      vi.spyOn(chain, 'resolveContextGraphIdsByNameHashes').mockImplementationOnce(async (names) => {
+        await agent.store.insert([{
+          subject: contextGraphDataUri(id), predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY, object: `"${policy}"`, graph,
+        }]);
+        agent.contextGraphMetaProjection.markDirty(id);
+        return new Map(names.map((name) => [name, null]));
+      });
+    }
+
+    it.each(['public', 'private'])('says that it is private in its own metadata when the catalogue says %s meanwhile', async (policy) => {
+      const id = `catalogue-${policy}-${hasCurator}`;
+      const { agent, chain, owner, sent } = await nodeWithListedGraph(id, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, MEMBER);
+      policyDuringLookup(agent, chain, id, policy, contextGraphDataUri('ontology'));
+
+      await agent.registerContextGraph(id, { callerAgentAddress: owner });
+      expect(sent.mock.calls[0]![0]).toMatchObject({ accessPolicy: 1 });
+      expect((await agent.getOwnCgMetaFacts(id)).accessPolicy).toBe('private');
+      expect(await agent.isPrivateContextGraph(id)).toBe(true);
+    });
+
+    it('sends nothing when its own metadata says public meanwhile', async () => {
+      const id = `own-public-${hasCurator}`;
+      const { agent, chain, owner, sent } = await nodeWithListedGraph(id, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, MEMBER);
+      policyDuringLookup(agent, chain, id, 'public', contextGraphMetaUri(id));
+      const before = await rows(agent, id);
+
+      await expect(agent.registerContextGraph(id, { callerAgentAddress: owner })).rejects.toThrow('is public according to its own metadata');
+      expect(sent).not.toHaveBeenCalled();
+      expect(await rows(agent, id)).toEqual([...before, `${contextGraphMetaUri(id)} ${DKG_ONTOLOGY.DKG_ACCESS_POLICY} "public"`].sort());
+    });
+
     it('leaves the graph as it was when somebody else has the name', async () => {
       const id = `listed-taken-${hasCurator}`;
       const { agent, chain, owner } = await nodeWithListedGraph(id, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, MEMBER);
