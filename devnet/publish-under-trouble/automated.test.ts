@@ -12,9 +12,11 @@
  *   3. A transaction that is mined late, or while its node is down after kill -9.
  *   4. Cores whose Blazegraph stops answering, and a publisher whose own
  *      Blazegraph stops when its transaction is mined.
+ *   5. All assets of the parts above, counted once more at the end.
  *
  * Counts come from the chain's blocks, failed transactions included, not from
- * what a node says. Parts 2 and 3 run on a seventh node of their own.
+ * what a node says. Parts 2 and 3 run on a seventh node of their own, which
+ * stays until the end: a second transaction would come from it.
  *
  * Preconditions and the run command: see vitest.config.ts.
  */
@@ -25,7 +27,7 @@ import {
   Blazegraph, Chain, MAX_RETRIES, NEVER, ONCE, PATHS, TemporaryNode,
   api, createGraph, enqueue, jobOf, logSince, logSize, publish, refusedForFunds, says, shareAsset, shareAssets,
   subscribe, until, untilFinalized, untilPublished, untilRead, watchStatus,
-  type Answer, type Asset, type Graph, type JobView,
+  type Answer, type Asset, type ChainRecord, type Graph, type JobView,
 } from './trouble-devnet';
 
 /** For so long the node goes on taking a wallet it has just emptied for a funded one (PUBLISHER_FUNDING_CACHE_TTL_MS). */
@@ -34,18 +36,26 @@ const BALANCE_CACHE_MS = 15_000;
 const WALLET_COOLDOWN_MS = 30_000;
 /** A node looks after its open publishes about 45 s after a start and every 60 s from then on; this is two turns and some room. */
 const BY_ITSELF_MS = 200_000;
+/** From the last count of a test to the last count of all: every node has looked after its open publishes once more. */
+const ONE_MORE_TURN_MS = 75_000;
 /** Longer than a store read may take (30 s), so that reads fail during the pause and are not only slow. */
 const STORE_PAUSE_MS = 35_000;
 
 let state: DevnetState;
 let chain: Chain;
 let blazegraph: Blazegraph | string;
+let temporary: TemporaryNode | undefined;
+/** What the chain must show of every asset at the end, by name. */
+const expected = new Map<string, { asset: Asset; record: ChainRecord }>();
+let firstBlock = 0;
+let lastCount = 0;
 
 beforeAll(async () => {
   const found = await detectDevnet();
   if (!found) throw new Error('No devnet runs here. Start one: DEVNET_ENABLE_PUBLISHER=1 ./scripts/devnet.sh start 6');
   state = found;
   chain = await Chain.open(state);
+  firstBlock = await chain.block();
   blazegraph = await Blazegraph.find(state.nodes[3]!);
 });
 
@@ -58,11 +68,15 @@ const putBack = async (): Promise<void> => {
   }
 };
 afterEach(putBack);
-afterAll(putBack);
+afterAll(async () => {
+  try { await putBack(); } finally { await temporary?.remove(); }
+});
 
 /** Each asset is on the chain exactly once, or not at all when it is in `never`. */
 async function expectOnChain(from: number, once: Asset[], never: Asset[] = []): Promise<void> {
   const wanted = Object.fromEntries([...once.map((asset) => [asset.name, ONCE]), ...never.map((asset) => [asset.name, NEVER])]);
+  for (const asset of [...once, ...never]) expected.set(asset.name, { asset, record: wanted[asset.name] });
+  lastCount = Date.now();
   expect(await chain.records([...once, ...never], from), 'the assets and their transactions in the blocks since the test began').toEqual(wanted);
 }
 
@@ -72,36 +86,35 @@ describe('1. a public graph of somebody else', () => {
   it('takes the first write of a node that does not own it, and the owner reads that', async () => {
     // Plain names, and nobody else writes first: the writer has only the chain to learn the graph from.
     const pairs = [{ owner: state.nodes[1]!, writer: state.nodes[5]! }, { owner: state.nodes[2]!, writer: state.nodes[3]! }];
+    const from = await chain.block();
     const graphs: Graph[] = [];
     for (const { owner } of pairs) graphs.push(await createGraph(owner, `first-write-${owner.num}`, true));
-    await Promise.all(pairs.map(async ({ owner, writer }, i) => {
+    const written = await Promise.all(pairs.map(async ({ owner, writer }, i) => {
       await subscribe(writer, graphs[i]!);
       const asset = await shareAsset(writer, graphs[i]!, `from-${writer.num}`, 120_000);
       await untilRead(owner, asset, 'shared-working-memory', 120_000);
+      return asset;
     }));
+    await expectOnChain(from, [], written); // shared, and never published
   });
 });
 
 describe('2 and 3. a node of our own publishes', () => {
-  let temporary: TemporaryNode;
+  let own: TemporaryNode;
   let node: DevnetNode;
   let graph: Graph;
 
   beforeAll(async () => {
-    temporary = new TemporaryNode(state);
-    await temporary.add();
-    node = temporary.node;
+    own = temporary = new TemporaryNode(state);
+    await own.add();
+    node = own.node;
     // One wallet for the queue, so its jobs run one after another, and not the primary one, which registers graphs.
-    const queueWallets = await temporary.useQueueWallets(1);
+    const queueWallets = await own.useQueueWallets(1);
     // With mining off a node must not wait for an approval it sends before the publish.
     await chain.allow([...node.opWallets.map((wallet) => wallet.address), ...queueWallets]);
     graph = await createGraph(node, 'own', true);
   });
-  beforeEach(() => temporary.startIfDown());
-  afterAll(async () => {
-    await putBack();
-    await temporary?.remove();
-  });
+  beforeEach(() => own.startIfDown());
 
   it('finishes queued publishes, each with one transaction', async () => {
     const from = await chain.block();
@@ -137,11 +150,11 @@ describe('2 and 3. a node of our own publishes', () => {
     const answer = await api(node, 'POST', '/api/publisher/cancel', { jobId: cancelled.jobId });
     expect(answer.status, `cancel: ${says(answer)}`).toBe(200);
 
-    await temporary.stop();
+    await own.stop();
     await chain.resume();
     // Nothing else can have finished: the node was stopped before the first block.
     await until('the first transaction is mined while the node is down', 30_000, async () => (await chain.records([first], from))[first.name]!.created === 1, () => `sent as ${sent}`);
-    await temporary.start();
+    await own.start();
 
     await untilFinalized(node, [first, second, last], 240_000);
     const gone = await api(node, 'GET', `/api/publisher/job?id=${encodeURIComponent(cancelled.jobId!)}`);
@@ -156,7 +169,7 @@ describe('2 and 3. a node of our own publishes', () => {
     const needsPrimary = await shareAsset(node, fresh, 'first');
     const other = await shareAsset(node, graph, 'meanwhile');
 
-    await setEth(state, temporary.primary, '0');
+    await setEth(state, own.primary, '0');
     await enqueue(node, needsPrimary);
     let job: JobView | undefined;
     const refusal = await until('the registration is refused', 90_000, async () => {
@@ -164,14 +177,14 @@ describe('2 and 3. a node of our own publishes', () => {
       return job.status === 'failed' && job;
     }, () => job?.text ?? '', 200);
     expect(refusal.failure, 'why the first publish waits').toMatch(/^insufficient_funds/);
-    expect(temporary.refusedForGas, 'refusals by the chain for a sender without gas').toBeGreaterThan(0);
+    expect(own.refusedForGas, 'refusals by the chain for a sender without gas').toBeGreaterThan(0);
 
     const [done] = await untilFinalized(node, [await enqueue(node, other)], 120_000);
     expect(done!.claimedAt! - refusal.failedAt!, 'the funded wallet took the other job before a refused wallet\'s wait was over (ms)').toBeLessThan(WALLET_COOLDOWN_MS - 5_000);
     const held = await jobOf(node, needsPrimary);
     expect([held.ended, held.retryCount, await chain.registrations(fresh)], `ended, tries, registrations while it waits: ${held.text}`).toEqual([false, 0, 0]);
 
-    await setEth(state, temporary.primary);
+    await setEth(state, own.primary);
     await untilFinalized(node, [needsPrimary], 240_000);
     expect(await chain.registrations(fresh), 'registrations of the graph').toBe(1);
     await expectOnChain(from, [needsPrimary, other]);
@@ -179,7 +192,7 @@ describe('2 and 3. a node of our own publishes', () => {
 
   it('keeps queued publishes waiting while the wallets have no TRAC, and finishes them after a top-up', async () => {
     // Every wallet refuses the job once, a few seconds apart, and is then left alone. So there are more wallets than tries.
-    const wallets = await temporary.useQueueWallets(MAX_RETRIES + 2);
+    const wallets = await own.useQueueWallets(MAX_RETRIES + 2);
     const from = await chain.block();
     const [before, ...assets] = await shareAssets(node, graph, ['funded', 'no-trac-1', 'no-trac-2', 'no-trac-3']) as [Asset, Asset, Asset, Asset];
     await untilFinalized(node, [await enqueue(node, before)], 120_000); // these wallets can publish
@@ -255,13 +268,13 @@ describe('2 and 3. a node of our own publishes', () => {
     await publishTooLate(answered);
     const request = publish(node, cutOff);
     await until('the second publish sends its transaction', 60_000, async () => (await chain.waiting(cutOff)).length === 1, undefined, 200);
-    await temporary.kill();
+    await own.kill();
     expect((await request).status, 'the publish that was under way got no answer').toBe(0);
     // A node may replace a waiting transaction by one that pays more; the one that waits now is the one that is mined.
     const hashes = [(await chain.waiting(answered))[0]!, (await chain.waiting(cutOff))[0]!];
     await chain.resume();
     await until('both transactions are mined while the node is down', 30_000, async () => await chain.succeeded(hashes[0]!) && await chain.succeeded(hashes[1]!));
-    await temporary.start();
+    await own.start();
     await Promise.all([answered, cutOff].map((asset) => untilPublished(node, asset, BY_ITSELF_MS)));
     await repeatOnceMined(cutOff, hashes[1]!);
     for (const asset of [answered, cutOff]) await untilRead(node, asset, 'verifiable-memory', 30_000);
@@ -367,5 +380,18 @@ describe('4. Blazegraph stops answering', () => {
     await Promise.all([publisher, reader].map((node) => untilRead(node, asset, 'verifiable-memory', 180_000)));
     expect(readNodePids(PATHS, publisher.num), 'node3\'s processes: no restart').toEqual(pids);
     await expectOnChain(from, [asset]);
+  });
+});
+
+describe('5. at the end', () => {
+  it('no asset got a second transaction later, and none waits for a block', async () => {
+    expect(expected.size, 'assets that the tests above counted').toBeGreaterThan(0);
+    await sleep(Math.max(0, lastCount + ONE_MORE_TURN_MS - Date.now()));
+    const all = [...expected.values()];
+    const assets = all.map(({ asset }) => asset);
+    // First those that wait, then the blocks: one that is mined in between is counted.
+    const waiting = await Promise.all(assets.map(async (asset) => ({ name: asset.name, hashes: await chain.waiting(asset) })));
+    expect(waiting.filter(({ hashes }) => hashes.length), 'assets with a transaction that waits for a block').toEqual([]);
+    expect(await chain.records(assets, firstBlock), 'every asset of this run and its transactions').toEqual(Object.fromEntries(all.map(({ asset, record }) => [asset.name, record])));
   });
 });
