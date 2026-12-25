@@ -100,7 +100,7 @@ export async function readExpiredShare(input: ExpiredShareInput): Promise<Expire
   const sharedMemoryGraph = graphOf(MemoryLayer.SharedWorkingMemory);
   const [completed, ...inUse] = await Promise.all([
     (!input.keepPrivateOnly && only('swmShareComplete', 'true')) || hasPublicContent(store, metaGraph, input),
-    describedInSharedMemory(store, contextGraphId, ual, subGraphName),
+    describedInSharedMemory(store, contextGraphId, ual, subGraphName, published === 'none' ? undefined : published.number),
     input.graphHasQuads(sharedMemoryGraph),
     input.graphHasQuads(graphOf(MemoryLayer.WorkingMemory)),
     input.hasPrivateDraft(),
@@ -140,9 +140,10 @@ export async function clearExpiredShareRecord(store: TripleStore, input: Expired
   if (await tryReplaceSubjectAtomically(store, graph, subject, [...kept, ...expired.publishedRows], options)) return;
 
   // Never remove the rows that are kept: they hold the number of the asset. The
-  // version goes first, because sealing the next draft needs one, and a release
-  // that is cut short here still starts again.
-  const isVersion = (row: Quad) => row.predicate === `${DKG}assertionVersion`;
+  // published version goes first, because the next draft is numbered from it. A
+  // release that is cut short here starts again, at the latest when the share is
+  // older than the time limit.
+  const isVersion = (row: Quad) => row.predicate === `${DKG}assertionVersion` || row.predicate === VM_CURRENT_ASSERTION_PRED;
   const old = rows.filter(row => !kept.includes(row));
   for (const part of [isVersion, (row: Quad) => !isVersion(row)]) {
     const [before, after] = [old.filter(part), expired.publishedRows.filter(part)];
@@ -178,10 +179,20 @@ export async function remainsOfShare(store: TripleStore, share: GoneShareInput):
   return hasContent ? 'content' : 'nothing';
 }
 
-/** The head and the operations of the asset. The clean-up keeps both for a copy that this node still owes. */
-function describedInSharedMemory(store: TripleStore, contextGraphId: string, ual: string, subGraphName?: string): Promise<boolean> {
+/**
+ * The head and the operations of the asset. The clean-up keeps both for a copy that this node still owes. With
+ * `published`, operations up to this version do not count: they hold nothing any more, and once a version is confirmed
+ * only the operation that the head names is removed. A share that an update overtook leaves its own until it expires.
+ */
+function describedInSharedMemory(
+  store: TripleStore, contextGraphId: string, ual: string, subGraphName?: string, published?: bigint,
+): Promise<boolean> {
+  const isOver = `?operation <${DKG}assertionVersion> ?version FILTER(?version <= ${published})`;
   return askOrAssume(store, `ASK { GRAPH <${assertSafeIri(contextGraphSharedMemoryMetaUri(contextGraphId, subGraphName))}> {
-      { <${ual}#dkg-swm-head> ?p ?o } UNION { VALUES ?ual { <${ual}> ${sparqlString(ual)} } ?operation <${DKG}kaUal> ?ual }
+      { <${ual}#dkg-swm-head> ?p ?o } UNION {
+        VALUES ?ual { <${ual}> ${sparqlString(ual)} } ?operation <${DKG}kaUal> ?ual
+        ${published === undefined ? '' : `FILTER NOT EXISTS { ${isOver} }`}
+      }
     } }`);
 }
 

@@ -137,7 +137,7 @@ import { verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type Res
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
 import { reopenPublishedAssertionEmpty, type ReopenEmptyResult } from './assertion-reopen-empty.js';
-import { clearExpiredShareRecord, readExpiredShare, type ExpiredShareInput } from './expired-share.js';
+import { clearExpiredShareRecord, readExpiredShare, type ExpiredShare, type ExpiredShareInput } from './expired-share.js';
 import { isVmPublishRunning } from './vm-publish-running.js';
 import { promoteTailRecoveryReason, unfinishedPromoteError, type PromoteRecoveryReason } from './promote-recovery-reason.js';
 import type { DurableRootAtomicCompanionResolver, DurableRootCompanionAdmissionWait } from
@@ -8740,7 +8740,7 @@ export class DKGPublisher implements Publisher {
       if (!await this.hasSwmShareComplete(contextGraphId, name, agentAddress, subGraphName)) {
         await this.markSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName);
       }
-      await this.discardAssertionRecordUnlocked(contextGraphId, name, agentAddress, subGraphName, true);
+      await this.discardAssertionRecordUnlocked(contextGraphId, name, agentAddress, subGraphName, expired);
       await this.deleteStoreByPatternWithoutCount({ graph: contextGraphMetaUri(contextGraphId), subject: expired.sharedMemoryGraph });
       await clearExpiredShareRecord(this.store, share, expired);
       this.log.info(createOperationContext('share'), `The share of "${name}" in "${contextGraphId}" is no longer in shared memory; its name is free again`);
@@ -8754,7 +8754,7 @@ export class DKGPublisher implements Publisher {
     name: string,
     agentAddress: string,
     subGraphName?: string,
-    shareExpired = false,
+    expiredShare?: ExpiredShare,
   ): Promise<void> {
     const graphUri = await this.wmGraphUri(contextGraphId, agentAddress, name, subGraphName);
     // Drop the assertion data graph AND clean up any `_meta` rows keyed
@@ -8784,7 +8784,7 @@ export class DKGPublisher implements Publisher {
       assertionName: name,
       subGraphName,
       timestamp: new Date(),
-      ...(shareExpired ? { fromLayer: MemoryLayer.SharedWorkingMemory } : {}),
+      ...(expiredShare ? { fromLayer: MemoryLayer.SharedWorkingMemory } : {}),
     }, { provenanceEvents: this.provenanceEvents });
     // #1095: discarding an open WM DRAFT of a KA that already has a
     // confirmed VM version must not mark the KA itself "discarded" — the
@@ -8801,8 +8801,10 @@ export class DKGPublisher implements Publisher {
         <${lifecycleSubject}> <${VM_CURRENT_ASSERTION_PRED}> ?vm
       } } LIMIT 1`,
     );
+    // The published version that an expired share goes back to: the record may not name it yet.
+    const releasedTo = expiredShare?.publishedRows.find((row) => row.predicate === VM_CURRENT_ASSERTION_PRED)?.object;
     const confirmedVmMerkleHex = stripSparqlLiteral(
-      vmPointerRes.type === 'bindings' ? vmPointerRes.bindings[0]?.['vm'] : undefined,
+      releasedTo ?? (vmPointerRes.type === 'bindings' ? vmPointerRes.bindings[0]?.['vm'] : undefined),
     )?.replace(/^0x/i, '').toLowerCase();
     const hasVmVersion = confirmedVmMerkleHex !== undefined;
     let preserveSwmRecoverySeal = false;
@@ -8902,7 +8904,7 @@ export class DKGPublisher implements Publisher {
     // "publishable full share", and a published KA is correctly NOT re-publishable
     // as a fresh full share (its seal is the published one, used only for VM ops).
     // The release of an expired share needs the marker to start again, and drops it last.
-    if (!shareExpired) {
+    if (!expiredShare) {
       await this.deleteStoreByPatternWithoutCount({
         graph: metaGraph,
         subject: lifecycleSubject,

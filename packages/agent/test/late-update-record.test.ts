@@ -21,8 +21,9 @@ const META = contextGraphMetaUri(contextGraphId);
 const hashOf = (send: number) => `0x${send.toString(16).padStart(64, '0')}`;
 const bare = (sealed: AssertionFinalizeResult) => ethers.hexlify(sealed.merkleRoot).slice(2);
 
-/** Signs each update, hands it to the caller's hook as the adapter does, and then stops waiting for it. */
+/** Signs each update, hands it to the caller's hook as the adapter does, and then stops waiting for it, or not if it `confirms`. */
 class UpdateChain extends MockChainAdapter {
+  confirms = false;
   sent: string[] = [];
   answers = new Map<string, PublishTransactionResolution>();
   receipts = new Map<string, CanonicalFinalizationReceipt>();
@@ -33,12 +34,13 @@ class UpdateChain extends MockChainAdapter {
   override async getEvmChainId() { return 31337n; }
   override async getKnowledgeAssetsLifecycleAddress() { return `0x${'11'.repeat(20)}`; }
   async getKnowledgeAssetOwner() { return wallet.address; }
-  override async updateKnowledgeCollectionV10(params: Parameters<MockChainAdapter['updateKnowledgeCollectionV10']>[0]): Promise<never> {
+  override async updateKnowledgeCollectionV10(params: Parameters<MockChainAdapter['updateKnowledgeCollectionV10']>[0]) {
     if (this.refuseBeforeSigning) throw this.refuseBeforeSigning;
     const txHash = hashOf(this.sent.length + 1);
     await params.onBroadcast?.({ txHash } as never);
     this.sent.push(txHash);
     await this.onSigned();
+    if (this.confirms) return { ...this.txResult(true), hash: txHash, publisherAddress: wallet.address };
     throw createRpcTimeoutError(`tx ${txHash} timed out waiting for a receipt`, { txHash });
   }
   override async resolvePublishTransaction(hash: string) { return this.answers.get(hash) ?? { status: 'not-found' as const }; }
@@ -69,7 +71,8 @@ class UpdateChain extends MockChainAdapter {
   }
 }
 
-describe.each(['public', 'private'] as const)('an update in a %s graph whose transaction is mined after the wait for it ended', (access) => {
+/** Unless a test says otherwise, the transaction is mined after the wait for it has ended. */
+describe.each(['public', 'private'] as const)('an update of a named asset in a %s graph', (access) => {
   const withPrivatePart = access === 'private';
   let store: OxigraphStore;
   let chain: UpdateChain;
@@ -192,6 +195,20 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
       expect(JSON.stringify(await node.agent.assertion.queryPrivate(contextGraphId, name))).toContain('secret second');
     }
   }
+
+  it('through the API that is confirmed at once frees the name of the share whose number it took', async () => {
+    const node = await publishedOnce();
+    chain.confirms = true;
+    const updated = await updateDirectly(node, node.second.reservedKaId!, 'through the API');
+    expect(updated.status).toBe('confirmed');
+    expect(await node.history()).toMatchObject({ state: 'promoted', vmCurrentAssertion: bare(node.first) });
+
+    await node.agent.assertion.create(contextGraphId, name);
+
+    expect(await node.history()).toMatchObject({ state: 'created', vmCurrentAssertion: ethers.hexlify(updated.merkleRoot).slice(2) });
+    await write(node, 'third');
+    expect((await sealAndShare(node)).assertionVersion).toBe('3');
+  });
 
   it('is sent once when two requests for it arrive together, and both get its result', async () => {
     const node = await publishedOnce();

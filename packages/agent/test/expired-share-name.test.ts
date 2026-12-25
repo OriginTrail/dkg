@@ -9,7 +9,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  MemoryLayer, TypedEventBus, assertionLifecycleUri, contextGraphMetaUri, contextGraphSharedMemoryMetaUri,
+  MemoryLayer, TypedEventBus, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, contextGraphSharedMemoryMetaUri,
   contextGraphSubGraphUri, createGraphKnowledgeAssetScope, generateEd25519Keypair, knowledgeAssetLayerGraphUri,
   type ContextGraphIdV1, type EvmAddressV1, type SwmAuthorInventoryRowV1,
 } from '@origintrail-official/dkg-core';
@@ -341,9 +341,17 @@ describe('the name of an expired share', () => {
     await node.share('two');
     return one;
   };
+  /** Its share has the number of a version that an update published without the name. */
+  const publishedBesideItsShare = async (node: Node) => {
+    const one = await newerThanPublished(node);
+    await node.store.deleteByPattern({ graph: META, subject: one.kaUal });
+    await node.confirm({ ...one, assertionVersion: '2', merkleRoot: new Uint8Array(32).fill(7) });
+    return one;
+  };
   it.each([
     { what: 'the first version', arrange: firstVersion, next: '1' },
     { what: 'a newer version than the published one', arrange: newerThanPublished, next: '2' },
+    { what: 'a version whose number an update has taken', arrange: publishedBesideItsShare, next: '3' },
   ])('is usable wherever its release was cut short: $what', async ({ arrange, next }) => {
     for (const { again, oneStep } of [{ again: false, oneStep: true }, { again: true, oneStep: true }, { again: true, oneStep: false }]) {
       let released = false;
@@ -375,6 +383,28 @@ describe('the name of an expired share', () => {
         expect(await node.history(), place).toMatchObject({ state: 'promoted', memoryLayer: 'SWM' });
       }
     }
+  });
+
+  it.each([1, 5])('does not lose the published version when opening its share again had stopped (%i rows of the seal were gone)', async (gone) => {
+    const node = await open();
+    const one = await firstVersion(node);
+    // The seal is archived first. Then its active copy goes, one row after the other.
+    const seal = contextGraphAssertionUri(CG, AUTHOR, NAME);
+    const remove = node.store.deleteByPattern.bind(node.store);
+    let removed = 0;
+    const stopping = async (...[pattern, options]: Parameters<typeof remove>) => {
+      if (pattern.graph === META && pattern.subject === seal && removed++ === gone) throw new Error('the store went away');
+      return remove(pattern, options);
+    };
+    const spies = (['deleteByPattern', 'deleteByPatternWithoutCount'] as const)
+      .map(name => vi.spyOn(node.store, name as 'deleteByPattern').mockImplementation(stopping));
+    await expect(node.agent.assertion.pullFrom(CG, NAME, 'swm', node.opts)).rejects.toThrow('the store went away');
+    for (const spy of spies) spy.mockRestore();
+    // Another node publishes this very share.
+    await node.confirm(one);
+
+    await expect(node.agent.assertion.pullFrom(CG, NAME, 'vm', node.opts)).resolves.toMatchObject({ seeded: 1 });
+    expect((await node.share('two')).assertionVersion).toBe('2');
   });
 
   it('is left with the same record by a store that cannot replace it in one step', async () => {

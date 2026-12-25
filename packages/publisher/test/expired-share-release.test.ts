@@ -2,7 +2,10 @@
 
 /** When the name of an expired share is freed, what its record says afterwards, and when the name stays taken. */
 import { describe, expect, it, vi } from 'vitest';
-import { ASSERTION_SEAL_PREDICATES, assertionLifecycleUri, contextGraphAssertionUri, contextGraphSharedMemoryMetaUri } from '@origintrail-official/dkg-core';
+import {
+  ASSERTION_SEAL_PREDICATES, assertionLifecycleUri, contextGraphAssertionUri, contextGraphSharedMemoryMetaUri, createGraphKnowledgeAssetScope,
+  createOperationContext,
+} from '@origintrail-official/dkg-core';
 import { TripleStoreAsyncLiftPublisher, remainsOfShare, whileVmPublishRuns, type DKGPublisher } from '../src/index.js';
 import { assertionLifecycleWriteLockKey } from '../src/store-write-locks.js';
 import { KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
@@ -60,6 +63,8 @@ function failAtChange(store: Asset['store'], nth: number): () => number {
   }
   return () => changes;
 }
+const operationsOf = async ({ store }: Asset) => (await allRows(store))
+  .filter(row => row.subject.startsWith('urn:dkg:share:') && row.predicate === `${DKG}shareOperationId`).map(row => row.subject);
 const recordOf = async ({ store, lifecycle }: Asset) => (await allRows(store))
   .filter(row => row.graph === META && row.subject === lifecycle).map(row => `${row.predicate.replace(DKG, '')} ${row.object}`);
 
@@ -151,16 +156,61 @@ describe('releasing the name of an expired share', () => {
       const changes = failAtChange(asset.store, nth);
       return { asset, result: await release(asset, ...conditions).catch((error: Error) => error.message), changes: changes() };
     };
-    const { result, changes } = await cutShortAt(Infinity);
+    const { asset: whole, result, changes } = await cutShortAt(Infinity);
     expect(result).toBe(true);
     expect(changes).toBeGreaterThan(3);
+    const expected = await recordOf(whole);
 
     for (let nth = 1; nth <= changes; nth += 1) {
       const { asset, result } = await cutShortAt(nth);
       expect(result, `change ${nth} of ${changes}`).toBe(STOPPED);
       expect(await release(asset, ...conditions), `after change ${nth} of ${changes}`).toBe(true);
-      expect(await recordOf(asset)).toEqual(expect.arrayContaining(['state "published"', 'memoryLayer "VM"']));
+      expect(await recordOf(asset), `after change ${nth} of ${changes}`).toEqual(expected);
     }
+  });
+
+  it.each([1, 2])('frees it after an update through the API while the next version waited in shared memory (shared %i times)', async (times) => {
+    const asset = await newerThanPublished(), { publisher, store, shared } = asset;
+    if (times === 2) {
+      await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+      await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"Caroline"')]);
+      await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT, assertionVersion: '2' });
+      await publisher.assertionPromote(CG, NAME, AGENT);
+    }
+    const waiting = await operationsOf(asset);
+    // The update stages its own content under the same number, and takes the shared copy away once it is confirmed.
+    const { kaUal, assertionVersion } = shared, publicQuads = [q(ENTITY_3, SCHEMA, '"From the API"')];
+    await publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      contextGraphId: CG, shareOperationId: 'the-update', kaUal, assertionVersion, quads: publicQuads, privateTripleCount: 0,
+      publisherPeerId: 'peer', agentAddress: AGENT, timestamp: new Date(),
+    });
+    await publishedWithoutTheName(asset, 2);
+    expect(await release(asset, ...YOUNG), 'still in shared memory').toBe(false);
+    const { kaNumber } = createGraphKnowledgeAssetScope(kaUal, assertionVersion);
+    await publisher.clearPublishedKnowledgeAssetSwm(
+      CG, { kind: 'named-lifecycle', identity: { agentAddress: AGENT, kaNumber: BigInt(kaNumber) } }, undefined,
+      createOperationContext('update'), kaUal, assertionVersion, { publicQuads },
+    );
+    // The clean-up removes the entry of the update, and leaves those of the shares that it overtook.
+    expect(waiting.length).toBeGreaterThanOrEqual(times);
+    expect(await operationsOf(asset)).toEqual(waiting);
+
+    expect(await release(asset, ...YOUNG)).toBe(true);
+    expect(await publisher.assertionReopenEmpty(CG, NAME, AGENT)).toEqual({ kaUal, assertionVersion: '2' });
+  });
+
+  it.each([['the published version', '2', true], ['a later version', '3', false], ['a version that is not known', undefined, false]] as const)(
+    'with an operation of %s left in shared memory', async (_what, version, freed) => {
+    const asset = await newerThanPublished();
+    await publishedWithoutTheName(asset, 2);
+    await expire(asset);
+    const row = (predicate: string, object: string) => q('urn:dkg:share:left', `${DKG}${predicate}`, object, contextGraphSharedMemoryMetaUri(CG));
+    await asset.store.insert([
+      row('kaUal', asset.shared.kaUal),
+      ...(version ? [row('assertionVersion', `"${version}"^^<http://www.w3.org/2001/XMLSchema#integer>`)] : []),
+    ]);
+
+    expect(await release(asset, ...YOUNG)).toBe(freed);
   });
 
   it('goes back to an older version that was published without the name once the share has expired', async () => {
