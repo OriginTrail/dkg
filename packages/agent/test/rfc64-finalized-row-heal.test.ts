@@ -1,6 +1,6 @@
 /**
  * GH#3134 — the sweep of an author's SWM inventory removes only rows whose asset is finalized at
- * or above the row's version and whose shared-memory head is gone, and counts a head as swept only
+ * or above the row's version and whose shared-memory head is gone, or whose share has expired, and counts a head as swept only
  * once it examined every row of it.
  */
 import {
@@ -22,6 +22,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { setImmediate } from 'node:timers/promises';
 import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 
+import type { ExpiredInventoryRowsV1 } from '../src/internal/expired-inventory-row.js';
 import {
   FINALIZED_ROW_RESWEEP_INTERVAL_MS_V1,
   type FinalizedRowRemovalOutcomeV1,
@@ -257,6 +258,73 @@ describe('the sweep of rows of finalized assets (GH#3134)', () => {
     } finally { await store.close(); }
   });
 
+  describe('and rows of expired shares', () => {
+    const expiredRows = (due: readonly SwmAuthorInventoryRowV1[], isGone: ExpiredInventoryRowsV1['isGone'] = async () => true) => {
+      const asked: string[] = [];
+      return { asked, isDue: (target: SwmAuthorInventoryRowV1) => due.includes(target),
+        isGone: async (target: SwmAuthorInventoryRowV1) => { asked.push(target.kaUal); return isGone(target); } };
+    };
+
+    it('removes them together with the finalized ones, and reads nothing more for a share whose time is not up', async () => {
+      const store = new OxigraphStore();
+      const [finalized, expired, fresh] = [row(1n, '1'), row(2n, '1'), row(3n, '1')];
+      await finalize(store, finalized, '1');
+      const inventory = fakeInventory([finalized, expired, fresh]);
+      const rule = expiredRows([expired]);
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), expired: rule })).toBe(2);
+      expect(inventory.current.rows).toEqual([fresh]);
+      // Once for the batch and once right before the removal.
+      expect(rule.asked).toEqual([expired.kaUal, expired.kaUal]);
+    });
+
+    it('removes the newer version of a published asset when only that version expired', async () => {
+      const store = new OxigraphStore();
+      const edited = row(1n, '2');
+      await finalize(store, edited, '1');
+      const inventory = fakeInventory([edited]);
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), expired: expiredRows([edited]) })).toBe(1);
+    });
+
+    it('keeps the finalized rows of a finalized private lane, and removes only the expired ones there', async () => {
+      const store = new OxigraphStore();
+      const [finalized, old, expired] = [row(1n, '1'), row(2n, '1'), row(3n, '1')];
+      await finalize(store, finalized, '1');
+      await finalize(store, old, '1');
+      const inventory = fakeInventory([finalized, old, expired]);
+      const reads = vi.spyOn(store, 'query');
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, {
+        ...sweep(store, inventory), keepsFinalizedRows: true, expired: expiredRows([]),
+      })).toBe(0);
+      expect(reads).not.toHaveBeenCalled();
+      expect(await healFinalizedSwmInventoryRowsV1({}, {
+        ...sweep(store, inventory), keepsFinalizedRows: true, expired: expiredRows([old, expired]),
+      })).toBe(1);
+      expect(inventory.current.rows).toEqual([finalized, old]);
+    });
+
+    it('keeps a row whose share comes back while another removal waits', async () => {
+      const store = new OxigraphStore();
+      const [first, again] = [row(1n, '1'), row(2n, '1')];
+      const inventory = fakeInventory([first, again]);
+      let sharedAgain = false;
+      const rule = expiredRows([first, again], async target => target === first || !sharedAgain);
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), expired: rule, removeRow: async (target) => {
+        sharedAgain = true;
+        return inventory.removeRow(target);
+      } })).toBe(1);
+      expect(inventory.current.rows).toEqual([again]);
+    });
+
+    it('removes nothing while the store is busy, and tries the same head again', async () => {
+      const store = new OxigraphStore();
+      const expired = row(1n, '1');
+      const inventory = fakeInventory([expired]);
+      const busy = expiredRows([expired], async () => { throw new Error('the store is busy'); });
+      await expect(healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), expired: busy })).rejects.toThrow('the store is busy');
+      expect(inventory.removed).toEqual([]);
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), expired: expiredRows([expired]) })).toBe(1);
+    });
+  });
 });
 
 function row(kaNumber: bigint, assertionVersion: string): SwmAuthorInventoryRowV1 {

@@ -35,6 +35,7 @@ import {
   snapshotNamesCurator,
   withoutMemberList,
 } from '../src/curator-meta-member-list.js';
+import { signedDelegationQuads, TEST_DEPLOYMENT } from './_helpers/signed-delegation.js';
 
 const OWNER = new ethers.Wallet(`0x${'81'.repeat(32)}`).address.toLowerCase() as EvmAddressV1;
 const HELD_MEMBER = new ethers.Wallet(`0x${'82'.repeat(32)}`).address.toLowerCase();
@@ -135,6 +136,7 @@ function asSeenThrough(store: OxigraphStore, path: ReplacementPath): TripleStore
 /** A node that asks one peer, `SERVING_PEER_ID`, for the graph's metadata and gets `snapshot`. */
 function refreshAgent(store: TripleStore, snapshot: readonly Quad[]) {
   return {
+    chain: { deploymentId: TEST_DEPLOYMENT },
     metaRefreshTimestamps: new Map<string, number>(),
     runContextGraphSyncWithBackpressure: async <T>(
       _ctx: OperationContext,
@@ -216,6 +218,18 @@ describe.each(['subject replacement', 'staged update'] as const)('a node\'s memb
     expect(keysOf(installed)).toEqual(keysOf([...snapshot, LOCAL_REVOCATION]));
     expect(hasActiveApprovedMemberDelegation(contextGraphId, installed,
       { approvedAgentAddress: SERVED_MEMBER, expectedDelegateePeerId: SERVING_PEER_ID })).toBe(true);
+  });
+
+  it('installs a signed delegation only with its member\'s signature', async () => {
+    const [member, other] = [ethers.Wallet.createRandom(), ethers.Wallet.createRandom()];
+    const signed = await signedDelegationQuads(contextGraphId, member, { peerId: SERVING_PEER_ID });
+    const [, notSigned] = await signedDelegationQuads(contextGraphId, other, { peerId: HELD_PEER_ID, storedFor: member.address });
+    const store = await holding([...HELD_DEFINITION, ...HELD_MEMBER_LIST, ...signed, notSigned!]);
+    const agent = refreshAgent(asSeenThrough(store, path), [...served(OWNER), ...signed, notSigned!]);
+
+    expect(await runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, { ...RELAYED, acceptMemberList: true })).toBe(true);
+
+    expect(await projectionOf(store)).toEqual(keysOf([...served(OWNER), ...signed, LOCAL_REVOCATION]));
   });
 
   it.each([false, true])('isolates a public-only caller from a private definition (force=%s)', async force => {

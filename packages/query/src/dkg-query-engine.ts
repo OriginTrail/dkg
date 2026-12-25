@@ -13,7 +13,8 @@ import { type ContentPartition } from './content-partition-policy.js';
 import { classifyScopedContentGraph, isKnownChildContextGraphPartition, queryOptionNamingReadGraphPartition } from './scoped-content-partition.js';
 import { stripSparqlLiteralValue } from './query-binding.js';
 import { readScopedContentGraphCatalog, readRegisteredViewSubGraphs, readChildContextGraphAuthority } from './scoped-content-graph-catalog.js';
-import { resolveLegacyRouteScope } from './legacy-route-scope.js';
+import { resolveCombinedRouteScope, resolveLegacyRouteScope } from './legacy-route-scope.js';
+import { hasAggregation } from './sparql-solution-set-modifiers.js';
 import { resolveQueryReadPlan, type QueryReadPlan } from './query-read-plan.js';
 import { classifyMeteredQuery, meterQueryScope, reportRoutedGraphs, reportGraphScopeRewrite, startRoutedRead } from './query-scope-meters.js';
 import { storeOptions } from './query-store-options.js';
@@ -64,7 +65,6 @@ import {
 import {
   validateReadOnlySparql,
   emptyResultForSparql,
-  detectSparqlQueryForm,
 } from './sparql-guard.js';
 import {
   assertExplicitGraphIrisAllowed,
@@ -289,13 +289,18 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     // classified same-CG content selected for this caller and sub-graph.
     const routedScope = 'kind' in datasetGraphs ? initialGraphScope : prepareCallerGraphAssignments(this.sparqlEngine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(initialGraphScope,
       datasetGraphs, { boundByDataset: boundByGraphDataset(this.sparqlEngine, initialGraphScope, datasetGraphs) })));
+    const routeOptions = { discover: (prefix: string) => this.discoverGraphsByPrefix(prefix, reads), engine: this.sparqlEngine,
+      selectHeld: this.sparqlEngine === 'oxigraph' && requiresHeldGraphDataset(initialGraphScope)
+        ? (held: readonly GraphCandidate[]) => heldGraphSelection(held, catalogReads, options?.signal) : undefined };
     const resolve = (target: { root: string; family: 'data' | 'shared-memory' }) => resolveLegacyRouteScope(
-      routedScope, { ...target, discover: prefix => this.discoverGraphsByPrefix(prefix, reads),
-        fallbackPolicy: plan.fallbackPolicy, engine: this.sparqlEngine, authorizedDataset: datasetGraphs,
-        selectHeld: this.sparqlEngine === 'oxigraph' && requiresHeldGraphDataset(initialGraphScope)
-          ? candidates => heldGraphSelection(candidates, catalogReads, options?.signal) : undefined });
+      routedScope, { ...target, ...routeOptions, authorizedDataset: datasetGraphs });
     const route = plan.policy.execution;
     if (route.kind === 'combined') {
+      // A count or a group covers both parts, so it cannot be put together from two answers. ORDER BY, LIMIT
+      // and OFFSET alone still apply to each part: callers rely on getting rows of both.
+      if (!routedScope.hasGraphClause && hasAggregation(routedScope)) {
+        return this.execAndNormalize(await resolveCombinedRouteScope(routedScope, [route.data, route.sharedMemory], routeOptions), reads);
+      }
       const dataScope = await resolve(route.data);
       const sharedScope = await resolve(route.sharedMemory);
       const dataResult = await this.execCallerQuery(dataScope, reads);
@@ -677,107 +682,11 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       );
     }
 
-    if (view === 'verifiable-memory') {
-      const rewritten = rewriteGraphSet(
-        effectiveScope,
-        datasetGraphs,
-        'deduplicated-values-union',
-        this.sparqlEngine,
-      );
-      if (rewritten.kind === 'ready') {
-        return this.execAndNormalize(reportGraphScopeRewrite(rewritten), reads);
-      }
-    }
-
-    return this.queryMultipleGraphs(effectiveScope, datasetGraphs, reads);
-  }
-
-  private async queryMultipleGraphs(
-    scope: PreparedGraphScope,
-    graphs: readonly string[],
-    reads: StoreReadLane,
-  ): Promise<QueryResult> {
-    const sparql = scope.source;
-    if (graphs.length === 0) return { bindings: [] };
-    const oneGraph = (graph: string) => reportGraphScopeRewrite(rewriteSingleGraph(scope, graph, this.sparqlEngine));
-    if (graphs.length === 1) {
-      return this.execAndNormalize(oneGraph(graphs[0]), reads);
-    }
-    // Prefer a single `VALUES ?g { … } GRAPH ?g { … }` query: it scopes the
-    // read to the named-graph set as ONE basic graph pattern iterated over a
-    // table, instead of one `{ GRAPH <g> { … } }` UNION branch per graph. A
-    // per-graph UNION over the ~1.4k SWM graphs of a large public context
-    // graph builds a ~1.4k-branch UnionNode that makes the oxigraph-server
-    // planner blow up and drop the socket ("fetch failed", issue #1596); the
-    // VALUES form plans in constant depth. LIMIT/ORDER BY/DISTINCT/aggregate
-    // semantics are preserved because those modifiers stay in the outer query
-    // around the injected block.
-    const graphSetRewrite = rewriteGraphSet(scope, graphs, 'values-union', this.sparqlEngine);
-    if (graphSetRewrite.kind === 'ready') {
-      return this.execAndNormalize(reportGraphScopeRewrite(graphSetRewrite), reads);
-    }
-    // Residual shapes the graph-set policy declines (an inner top-level
-    // UNION or no locatable WHERE block) keep
-    // the original union / per-graph fallback so the #789 form-aware
-    // cross-graph merge below is preserved unchanged.
-    // Fallback: the inner body contains a UNION so we cannot safely wrap
-    // in a single query without either crashing Blazegraph (nested
-    // UnionNode) or leaking a helper variable. Run per-graph and merge
-    // results in a FORM-AWARE way (Codex review on #789): flattening
-    // every form into `bindings` silently corrupts CONSTRUCT/DESCRIBE
-    // (drops `quads`), ASK (drops the boolean), and SELECT result sets
-    // (concatenation can't honour cross-graph LIMIT/ORDER BY/DISTINCT/
-    // aggregates). This path is rare (a user UNION over a multi-graph
-    // view), but it must not return the wrong shape.
-    const form = detectSparqlQueryForm(sparql);
-
-    if (form === 'CONSTRUCT' || form === 'DESCRIBE') {
-      // Graph-shaped results: the correct cross-graph merge is the union
-      // of the per-graph triple sets (deduped — the same triple can be
-      // constructed from multiple source graphs).
-      const merged: Quad[] = [];
-      for (const g of graphs) {
-        const r = await this.execAndNormalize(oneGraph(g), reads);
-        if (r.quads) merged.push(...r.quads);
-      }
-      return { bindings: [], quads: dedupeQuads(merged) };
-    }
-
-    if (form === 'ASK') {
-      // Boolean result: true iff the pattern matches in ANY graph.
-      // Short-circuit on the first positive graph.
-      for (const g of graphs) {
-        const r = await this.execAndNormalize(oneGraph(g), reads);
-        if (r.bindings[0]?.result === 'true') {
-          return { bindings: [{ result: 'true' }] };
-        }
-      }
-      return { bindings: [{ result: 'false' }] };
-    }
-
-    // SELECT (and UNKNOWN, which validateReadOnlySparql should already
-    // have rejected upstream). Per-graph concatenation is only correct
-    // when there are NO solution-set modifiers — DISTINCT/ORDER BY/
-    // LIMIT/OFFSET/GROUP BY/HAVING/aggregates all operate over the full
-    // solution set and cannot be reconstructed from per-graph slices.
-    // Rather than silently return duplicate / mis-ordered / over-limit
-    // rows, reject the unsupported shape explicitly so the caller gets a
-    // clear error instead of wrong data.
-    if (hasCrossGraphUnsafeModifier(scope)) {
-      throw new ScopedQueryViolationError(
-        'Multi-graph query combines an inner UNION with a solution-set ' +
-          'modifier (DISTINCT/ORDER BY/LIMIT/OFFSET/GROUP BY/aggregate). ' +
-          'This shape cannot be evaluated across graphs without corrupting ' +
-          'the modifier semantics. Scope the query to a single graph (pass ' +
-          'contextGraphId) or remove the inner UNION.',
-      );
-    }
-    const all: Record<string, string>[] = [];
-    for (const g of graphs) {
-      const r = await this.execAndNormalize(oneGraph(g), reads);
-      all.push(...r.bindings);
-    }
-    return { bindings: all };
+    // One query with a table of the graphs (`GRAPH ?g { … }`), not a branch per graph: a branch for each of
+    // ~1.4k shared-memory graphs makes the Oxigraph server drop the socket ("fetch failed", issue #1596),
+    // and DISTINCT, ORDER BY, LIMIT and aggregates stay in the outer query, over the whole answer.
+    return this.execAndNormalize(reportGraphScopeRewrite(rewriteGraphSet(effectiveScope, datasetGraphs,
+      view === 'verifiable-memory' ? 'deduplicated-values-union' : 'values-union', this.sparqlEngine)), reads);
   }
 
   private async discoverGraphsByPrefix(
@@ -980,7 +889,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       return { bindings: result.bindings };
     }
     if (result.type === 'quads') {
-      return { bindings: [], quads: result.quads };
+      return { bindings: [], quads: dedupeQuads(result.quads) };
     }
     if (result.type === 'boolean') {
       return { bindings: [{ result: String(result.value) }] };
@@ -1206,53 +1115,15 @@ function bindingKey(row: Record<string, string>): string {
   return JSON.stringify(entries);
 }
 
+// `CONSTRUCT` and `DESCRIBE` answer with a set of statements, but a store can give one statement for every
+// match, and one that is in several graphs matches in each. Blank nodes go by the label the store gave them.
 function dedupeQuads(quads: Quad[]): Quad[] {
-  const seen = new Set<string>();
-  const out: Quad[] = [];
+  const distinct = new Map<string, Quad>();
   for (const q of quads) {
     const key = `${q.subject}\u0000${q.predicate}\u0000${q.object}\u0000${q.graph}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(q);
+    if (!distinct.has(key)) distinct.set(key, q);
   }
-  return out;
-}
-
-/**
- * True when a SELECT carries a solution-set modifier whose semantics
- * cannot be reconstructed from per-graph result slices: DISTINCT,
- * ORDER BY, LIMIT, OFFSET, GROUP BY, HAVING, or an aggregate function
- * in the projection. Used by the per-graph multi-graph fallback (the
- * inner-UNION case in `queryMultipleGraphs`) to reject shapes that
- * would otherwise return duplicate / mis-ordered / over-limit rows.
- *
- * Consume the canonical prepared token stream so active UCHAR spellings are
- * decoded exactly as they will be for execution while strings, comments, and
- * IRI bodies remain opaque. The aggregate check is intentionally broad — any
- * standard aggregate invalidates naive concatenation because per-graph
- * partial aggregates cannot be combined post-hoc.
- */
-function hasCrossGraphUnsafeModifier(scope: PreparedGraphScope): boolean {
-  const tokens = scope.prepared.tokens;
-  const singleWordModifiers = new Set(['DISTINCT', 'HAVING', 'LIMIT', 'OFFSET']);
-  const aggregates = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'SAMPLE', 'GROUP_CONCAT']);
-  for (let index = 0; index < tokens.length; index++) {
-    const token = tokens[index];
-    if (token?.kind !== 'word') continue;
-    if (singleWordModifiers.has(token.upper)) return true;
-    const next = tokens[index + 1];
-    if (
-      (token.upper === 'ORDER' || token.upper === 'GROUP')
-      && next?.kind === 'word'
-      && next.upper === 'BY'
-    ) return true;
-    if (
-      aggregates.has(token.upper)
-      && next?.kind === 'symbol'
-      && next.logicalValue === '('
-    ) return true;
-  }
-  return false;
+  return [...distinct.values()];
 }
 
 /** Route visibility is derived from inventory, independently of content authority. */

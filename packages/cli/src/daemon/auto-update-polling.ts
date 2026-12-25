@@ -30,6 +30,7 @@ import { resolveUpdateJitterMs } from './auto-update-jitter.js';
 import { createGitUpdateRunCheck, createNpmUpdateRunCheck } from './auto-update-runner.js';
 import { DAEMON_EXIT_CODE_RESTART } from './manifest.js';
 import {
+  daemonState,
   resolveAutoUpdatePollingMode,
   resolveStandaloneInstall,
   type LastUpdateCheck,
@@ -327,14 +328,16 @@ export interface DaemonAutoUpdateContext {
 
 /**
  * The daemon's auto-update handoff: resolve its mode from the config, start
- * polling with the deadline under the DKG home, and return the polling so
- * shutdown can stop it. `start` is injectable for tests.
+ * polling with the deadline under the DKG home, record whether that installs
+ * updates (what `/api/status`, `/api/info` and the log exporter report), and
+ * return the polling so shutdown can stop it. `start` is injectable for tests.
  */
 export function startDaemonAutoUpdate(
   daemon: DaemonAutoUpdateContext,
   start: typeof startDaemonUpdatePolling = startDaemonUpdatePolling,
 ): UpdatePolling {
-  const polling = start(resolveDaemonUpdateMode(daemon.config, daemon.network), {
+  const state = resolveDaemonUpdateMode(daemon.config, daemon.network);
+  const polling = start(state, {
     dkgHome: dkgDir(),
     isShuttingDown: daemon.isShuttingDown,
     setUpdating: daemon.setUpdating,
@@ -342,6 +345,8 @@ export function startDaemonAutoUpdate(
     lastUpdateCheck: daemon.lastUpdateCheck,
     onRestart: () => daemon.shutdown(DAEMON_EXIT_CODE_RESTART),
   });
+  // Git mode with an invalid repo or ref does not poll, so the mode alone does not tell.
+  daemonState.autoUpdateEnabled = polling !== null && (state.mode === 'git' || state.mode === 'npm-auto-apply');
   return {
     stop() {
       polling?.stop();

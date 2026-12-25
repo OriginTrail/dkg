@@ -4,6 +4,8 @@ import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 
+vi.mock('../src/ui/lib/nodeEventStream.js', () => import('./helpers/event-source-stream.js'));
+
 // ─────────────────────────────────────────────────────────────────────
 // Header mounts <NotificationsBell/> — the bell + dropdown were EXTRACTED
 // out of Header in the notifications-pane redesign. NotificationsBell drives

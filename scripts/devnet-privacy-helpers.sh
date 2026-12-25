@@ -39,3 +39,80 @@ invite_outsider_privacy() {
   if [ "$count" = 0 ]; then ok "N3's public query cannot read private SWM"
   else fail "outsider N3 read private SWM"; fi
 }
+
+# RFC-38 suites (lu7, e2e, cross-cg). Caller supplies node_port, node_token,
+# log, warn and a fail that exits 1. An answer that is no evidence fails the
+# suite with its HTTP status; the message never carries the body.
+
+# A catch-up that must be denied: node, context graph, curator peer, who asks.
+# No field of the answer shows whether the curator refused the sync. The route
+# answers HTTP 200 and counts what was stored, so only a numeric
+# totalInsertedTriples of 0 shows that nothing came.
+# The count is also 0 when the asking node refused by itself or could not reach
+# the curator: whether the curator denied it is only in the curator's log. The
+# answer is logged, as it carries counts and peer errors; a read's answer is not.
+rfc38_outsider_catchup() {
+  local node="$1" context="$2" peer="$3" who="$4" frame http total
+  # The route takes up to 110 s for a peer, longer under gossip load.
+  local DKG_OBSERVATION_MAXTIME="${DKG_OBSERVATION_MAXTIME:-240}"
+  frame=$(devnet_capture -X POST -H "Authorization: Bearer $(node_token "$node")" -H 'Content-Type: application/json' \
+    --data "{\"contextGraphId\":\"$context\",\"peerId\":\"$peer\"}" \
+    "http://127.0.0.1:$(node_port "$node")/api/shared-memory/catchup") || true
+  http=$(printf '%s\n' "$frame" | sed -n 2p)
+  log "$who catchup response (HTTP ${http:-none}): $(printf '%s\n' "$frame" | tail -n +3)"
+  total=$(printf '%s' "$frame" | node -e '
+    const [exit, http, ...body] = require("node:fs").readFileSync(0, "utf8").split("\n");
+    let answer;
+    try { answer = JSON.parse(body.join("\n")); } catch { /* no answer */ }
+    const total = answer?.totalInsertedTriples;
+    if (exit !== "0" || http !== "200" || answer?.error !== undefined || !Number.isInteger(total) || total < 0) process.exit(2);
+    console.log(total);
+  ') || fail "$who catchup proves no denial (HTTP ${http:-none}): the answer has no valid totalInsertedTriples"
+  [ "$total" = 0 ] || fail "$who got $total triples of $context — expected 0 (curator should have denied)"
+  log "✓ $who catchup inserted 0 triples"
+}
+
+# Whether the captured answer on stdin is a 503 that the node marks as retryable:
+# read authority unavailable, or a store that is busy or too slow.
+_rfc38_retryable_503() {
+  node -e '
+    const [exit, http, ...body] = require("node:fs").readFileSync(0, "utf8").split("\n");
+    let answer;
+    try { answer = JSON.parse(body.join("\n")); } catch { /* no answer */ }
+    process.exit(exit === "0" && http === "503" && answer?.retryable === true ? 0 : 1);
+  '
+}
+
+# One shared-memory read: node, context graph, SPARQL, a binding every row has.
+# Leaves the validated rows in RFC38_ROWS (JSON) and their number in
+# RFC38_ROW_COUNT. A retryable 503 is asked again, no sooner than its Retry-After
+# says; any other invalid answer fails at once. A healthy node can still give
+# that 503 after the last retry, while it admits a new graph or its store is
+# under load. This fails too, unless the fifth argument is `warn`: then the read
+# counts as no rows. Use `warn` only where no rows is a warning, never to prove
+# absence.
+rfc38_swm_read() {
+  local node="$1" context="$2" sparql="$3" binding="$4" unavailable="${5:-fail}" frame http headers delay status retryable retries=0
+  local DKG_OBSERVATION_MAXTIME="${DKG_OBSERVATION_MAXTIME:-240}"
+  headers=$(mktemp "${TMPDIR:-/tmp}/dkg-observation-headers.XXXXXX") || fail "no temporary file for a read"
+  while :; do
+    status=0; retryable=0
+    frame=$(DEVNET_CAPTURE_HEADERS="$headers" devnet_query_api_frame "http://127.0.0.1:$(node_port "$node")" "$(node_token "$node")" \
+      "$sparql" "{\"contextGraphId\":\"$context\",\"graphSuffix\":\"_shared_memory\"}") || true
+    RFC38_ROWS=$(printf '%s' "$frame" | devnet_observe bindings "$binding" api) || status=$?
+    [ "$status" -ne 0 ] && printf '%s' "$frame" | _rfc38_retryable_503 || break
+    retryable=1
+    delay=$(devnet_authority_retry_wait "$retries" "$headers") || break
+    retries=$((retries + 1))
+    sleep "$delay"
+  done
+  rm -f "$headers"
+  http=$(printf '%s\n' "$frame" | sed -n 2p)
+  if [ "$retryable" -eq 1 ] && [ "$unavailable" = warn ]; then
+    warn "node $node cannot read the shared memory of $context yet (HTTP $http, still retryable after the last retry)"
+    RFC38_ROWS='[]'; RFC38_ROW_COUNT=0
+    return 0
+  fi
+  [ "$status" -eq 0 ] || fail "node $node gave no valid answer to a shared-memory read of $context (HTTP ${http:-none})"
+  RFC38_ROW_COUNT=$(printf '%s' "$frame" | devnet_observe rows "$binding" api) || fail "no row count for a read of $context"
+}

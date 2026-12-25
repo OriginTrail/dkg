@@ -3,6 +3,8 @@ import type { ContextGraphReconcileResult } from '../vm-reconcile-service.js';
 
 export type SweepSlice = {
   processed: number;
+  /** Positions left out because their assets rest: there is nothing to do for them yet. */
+  resting?: number;
   localAdmissionDeferred?: boolean;
   shouldContinueImmediately: boolean;
   staleTarget: boolean;
@@ -30,13 +32,14 @@ export class DeferredVmSweeps {
     this.clear(key);
     if (pass.source !== 'periodic' || pass.status !== 'pending' || !pass.attempted ||
         pass.watermarkAfter !== pass.watermarkBefore || pass.reconciledOrdinals !== 0 ||
-        pass.unresolvedOrdinals === 0 || slice.processed < pass.headOrdinal - pass.watermarkBefore ||
+        pass.unresolvedOrdinals === 0 || slice.processed + (slice.resting ?? 0) < pass.headOrdinal - pass.watermarkBefore ||
         slice.localAdmissionDeferred || slice.shouldContinueImmediately || slice.staleTarget || refused) return;
     // A changed binding, head or watermark gets the ordinary cadence again.
     const signature = [pass.onChainId, pass.headOrdinal, pass.watermarkBefore].join('/');
     const repeats = previous?.signature === signature ? Math.min(previous.repeats + 1, 3) : 0;
     // First miss costs no delay. Repeated misses wait 2, 4 and at most 5
-    // minutes, keeping a safety net even when a node misses a chain event.
+    // minutes, keeping a safety net even when a node misses a chain event. One
+    // that its chain index missed too shows with the hourly live asset count.
     const delay = [0, 120_000, 240_000, 300_000][repeats]!;
     if (this.stalls.size >= 1_024) this.clear(this.stalls.keys().next().value!);
     this.stalls.set(key, { signature, repeats, retryAt: this.now() + delay });

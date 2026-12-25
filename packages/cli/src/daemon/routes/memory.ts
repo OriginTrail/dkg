@@ -1,6 +1,6 @@
 import { buildMemoryTurnIdentity, memoryTurnToQuads, writeMemoryTurnAssertion } from '../memory-turn.js';
 import { requireContextGraphReadAuthority } from './context-graph-read-authority.js';
-import { SUB_GRAPH_NOT_FOUND_CODE } from '@origintrail-official/dkg-publisher';
+import { respondSubGraphRefusal } from './knowledge-assets-error-mapping.js';
 // daemon/routes/memory.ts
 //
 // Route handlers for shared-memory / workspace write + publish + conditional-write, memory turn/search.
@@ -1564,10 +1564,8 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
       if (err?.code === "OVERSIZED_RDF_LITERAL") {
         return jsonResponse(res, 400, oversizedRdfLiteralResponseBody(err));
       }
-      // A sub-graph neither this node nor the graph's peers hold (#3293).
-      if (err?.code === SUB_GRAPH_NOT_FOUND_CODE) {
-        return jsonResponse(res, 400, { code: err.code, error: err.message });
-      }
+      // A sub-graph this node does not know (#3293).
+      if (respondSubGraphRefusal(res, err)) return;
       return jsonResponse(res, 500, { error: `Failed to write turn to ${targetLayer}: ${err.message}` });
     }
     emitMemoryGraphChanged?.({

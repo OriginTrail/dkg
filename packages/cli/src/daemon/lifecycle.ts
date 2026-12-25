@@ -201,6 +201,7 @@ export {
   createChainDiscoveryScanRunner,
 } from './chain-discovery-scan.js';
 import { createDaemonLocalLlmService } from './local-llm-service.js';
+import { buyerGrantsFile } from '@origintrail-official/dkg-marketplace';
 import { startMarketplace } from './marketplace-buyer.js';
 import { appendBoundedDaemonLogDiagnostic } from './daemon-log-diagnostics.js';
 import {
@@ -251,6 +252,7 @@ import {
 } from '../../scripts/markitdown-bundle-validation.mjs';
 import { type ExtractionStatusRecord, getExtractionStatusRecord, setExtractionStatusRecord } from '../extraction-status.js';
 import { FileStore } from '../file-store.js';
+import { peerTextLine } from '../peer-text.js';
 import { createEntitySearch } from '../entity-search/runtime.js';
 import { VectorStore, OpenAIEmbeddingProvider, type EmbeddingProvider } from '../vector-store.js';
 import { parseBoundary, parseMultipart, MultipartParseError } from '../http/multipart.js';
@@ -454,6 +456,7 @@ import {
 import { resumeOpenClawConnect } from './openclaw-resume-connect.js';
 import { buildChatAcl } from './chat-acl.js';
 import { recordAssertionActivity, localNodeInvolvedInContextGraph } from './activity-notification.js';
+import { trackPublishedOperation } from './published-operation.js';
 import {
   type LocalAgentIntegrationDefinition,
   type LocalAgentIntegrationRecord,
@@ -489,6 +492,7 @@ import { handleRequest } from './handle-request.js';
 import { configureApiQueryPriority } from './api-query-priority.js';
 import { configureWritePreflightCoalescing } from './write-preflight-coalescing.js';
 import { startRetention, type RetentionHandle } from './retention-sweeps.js';
+import { removeConfigLeftovers } from '../config-saves.js';
 import { resolveRetentionConfig } from '../retention-config.js';
 import { readGraphStoreSettings, resolveQueryConfig } from '../read-graphs-config.js';
 import { assertQueryConfigFitsNode } from '../update/read-graph-rollback-target.js';
@@ -911,6 +915,7 @@ export async function runDaemon(foreground: boolean): Promise<void> {
     // Claim PID + shutdown policy together so lifecycle commands never have
     // to coordinate independent ownership files.
     await daemonRuntimeState.claim(process.pid, shutdownPolicy);
+    await removeConfigLeftovers(dkgDir());
     await runDaemonInner(foreground, config, startedAt, shutdownPolicy, startupStop);
   } catch (err) {
     // A stop makes the start fail too, and that would end the process with 1 before the stop is done.
@@ -1618,7 +1623,7 @@ async function runDaemonInnerWithStartupOwnership(
     managedOxigraph, runtimeStore, runtimeStoreConfig,
     dataDir: dkgDir(), chainResetMarker: network?.chainResetMarker,
     randomSamplingWalPath: config.randomSampling?.walPath,
-    nodeName: config.name, log,
+    nodeName: config.name, log, signal: startupStop.signal,
   });
 
   // Operational keys from ~/.dkg/wallets.json, or an external signer (chain.signer).
@@ -1953,6 +1958,7 @@ async function runDaemonInnerWithStartupOwnership(
     localContextGraphAuthorityHistoryStore: protocolStores.localContextGraphAuthorityHistoryStore,
     localContextGraphAuthorityIndexStore: protocolStores.localContextGraphAuthorityIndexStore,
     chainEventLogStore: protocolStores.chainEventLogStore,
+    buyerGrantsFile: buyerGrantsFile(join(dkgDir(), 'marketplace')),
     contextGraphSubscriptionStore: {
       loadAll: async () => dashDb.listContextGraphSubscriptions().map((row) => ({
         id: row.context_graph_id,
@@ -2190,6 +2196,7 @@ async function runDaemonInnerWithStartupOwnership(
       publicSnapshotStore,
       log,
       startupSignal,
+      eventBus: agent.eventBus,
     }),
   });
   // Holds the running async-promote worker lifecycle (PR #3 of the
@@ -2311,7 +2318,7 @@ async function runDaemonInnerWithStartupOwnership(
       }
       if (writeOutcome === 'deduped') {
         const cgTag = verifiedContextGraphId ? ` cg=${shortId(verifiedContextGraphId)}` : '';
-        log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag} (deduped): ${text}`);
+        log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag} (deduped): ${peerTextLine(text)}`);
         return;
       }
       // ADR-001: inbound peer chat no longer produces a bell notification —
@@ -2321,7 +2328,7 @@ async function runDaemonInnerWithStartupOwnership(
       // bell-pane `chat_message` notification.
     }
     const cgTag = verifiedContextGraphId ? ` cg=${shortId(verifiedContextGraphId)}` : '';
-    log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag}: ${text}`);
+    log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag}: ${peerTextLine(text)}`);
   });
 
   // Register before network startup: approvals can arrive as soon as the messenger is live.
@@ -2336,7 +2343,7 @@ async function runDaemonInnerWithStartupOwnership(
   await startupStop.settled(); // Nothing waits for a start that begins after the stop.
   agentStarting = true;
   try {
-    await agent.start();
+    await agent.start({ signal: startupStop.signal });
   } finally {
     agentStarting = false;
   }
@@ -2881,7 +2888,7 @@ async function runDaemonInnerWithStartupOwnership(
         error: `Telemetry streaming is not available for ${networkKey} (no syslog endpoint configured)`,
       };
     }
-    const autoUpdateEnabled = config.autoUpdate?.enabled ?? false;
+    const autoUpdateEnabled = daemonState.autoUpdateEnabled;
     const result = daemonLogController.startExporter(mode, () => {
       const worker = new LogPushWorker({
         host: syslogEndpoint.host,
@@ -3044,13 +3051,7 @@ async function runDaemonInnerWithStartupOwnership(
 
   // Track publishes via KC_PUBLISHED event (covers GossipSub-received publishes)
   agent.eventBus.on(DKGEvent.KC_PUBLISHED, (data: any) => {
-    const ctx = createOperationContext("publish");
-    const kaId = data.kaId != null ? String(data.kaId) : undefined;
-    tracker.start(ctx, {
-      contextGraphId: data.contextGraphId,
-      details: { kaId, source: "gossipsub" },
-    });
-    tracker.complete(ctx, { tripleCount: data.tripleCount });
+    trackPublishedOperation(tracker, data);
     try {
       // ADR-001: the raw `kc_published` bell notification is removed — it
       // fired for ANY CG overheard on gossip (not just the user's), the

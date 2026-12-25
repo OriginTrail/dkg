@@ -96,14 +96,6 @@ const WELL_FORMED: Array<[string, (statements: SparqlStatements) => Plan, Plan]>
       sparql: 'SELECT (COUNT(*) AS ?c) WHERE { GRAPH <http://ex.org/g> { ?s ?p ?o } }',
     },
   ],
-  [
-    'countQuads across the store',
-    (statements) => statements.countQuads(),
-    {
-      operation: 'countQuads',
-      sparql: 'SELECT (COUNT(*) AS ?c) WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }',
-    },
-  ],
 ];
 
 describe('sparqlStatements', () => {
@@ -117,6 +109,18 @@ describe('sparqlStatements', () => {
     } finally {
       observed.restore();
     }
+  });
+
+  // Blazegraph's default graph holds every named graph's quads too, so adding both would count each quad twice.
+  it.each([
+    ['oxigraph', '{ ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } }'],
+    ['sparql-http', '{ ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } }'],
+    ['blazegraph', 'GRAPH ?g { ?s ?p ?o }'],
+  ] as const)('%s counts every quad of the store once', (adapter, where) => {
+    expect(sparqlStatements(adapter).countQuads()).toEqual({
+      operation: 'countQuads',
+      sparql: `SELECT (COUNT(*) AS ?c) WHERE { ${where} }`,
+    });
   });
 
   it.each(ADAPTERS)('%s refuses an invalid term in every update, reporting it once under the update\'s operation', (adapter) => {

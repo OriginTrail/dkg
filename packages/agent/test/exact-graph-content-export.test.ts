@@ -213,13 +213,8 @@ describe('native recovery sizing call profile', () => {
       const result = await harness.run();
       expect(harness.fetched.map(({ uals }) => uals.length)).toEqual([1, 1, 1, 1, 1, 1]);
       expect(result.attemptedOrdinals).toEqual([0, 1, 2, 3, 4, 5]);
-      expect(sizing.mock.calls.map(([kaId]) => Number(kaId))).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9,
-        3, 4, 5, 6, 7, 8, 9,
-        5, 6, 7, 8, 9,
-      ]);
-      expect(sizing).toHaveBeenCalledTimes(21);
-      expect(new Set(sizing.mock.calls.map(([kaId]) => kaId)).size).toBe(9);
+      // Three batches are planned from the same ten assets; each size is read for the first of them only.
+      expect(sizing.mock.calls.map(([kaId]) => Number(kaId))).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
       expect(publicAuthority).toHaveBeenCalledTimes(3);
     } finally {
       await harness.agent.stop();
@@ -297,7 +292,9 @@ describe('ordinary native cold recovery call profile', () => {
       f.installVerifiedFetch();
       const result = await f.runBatch(initial.recovery);
       expect(result.kind).toBe('completed');
-      expect(result.outcomes).toEqual([[0, { status: 'already', blockNumber: 100 }]]);
+      expect(result.outcomes).toEqual([{
+        ordinal: 0, committed: false, refusal: undefined, outcome: { status: 'already', blockNumber: 100, kaId: f.kaId },
+      }]);
       expect(ordinal).toHaveBeenCalledTimes(2);
       expect(latestRoot).toHaveBeenCalledTimes(1);
       expect(count).toHaveBeenCalledTimes(1);
@@ -331,11 +328,12 @@ describe('ordinary native cold recovery call profile', () => {
 
       expect(result.kind).toBe('completed');
       // Ordinal 0 is still owed: the outcome names B (not materialized), never the fetched A.
-      expect(result.outcomes).toEqual([[0, expect.objectContaining({
-        status: 'pending',
-        recovery: expect.objectContaining({ kaId: kaIdB.toString(), reason: 'no-swm' }),
-      })]]);
-      expect(result.outcomes[0]![1].recovery.ual).not.toBe(initial.recovery.ual);
+      expect(result.outcomes).toMatchObject([{
+        ordinal: 0, committed: false, refusal: undefined, outcome: {
+          status: 'pending', recovery: { kaId: kaIdB.toString(), reason: 'no-swm' },
+        },
+      }]);
+      expect(result.outcomes[0]!.outcome.recovery.ual).not.toBe(initial.recovery.ual);
       expect(ordinal).toHaveBeenCalledTimes(2);
     } finally {
       await f.agent.stop();

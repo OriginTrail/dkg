@@ -32,7 +32,7 @@ import type { Rfc64PersistenceV1 } from '../src/rfc64/persistence-v1.js';
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 import { Rfc64PublicCatalogNativeReceiverV1 } from '../src/rfc64/public-catalog-native-receiver-v1.js';
 import { generateGraphKnowledgeAssetMetadata, readGraphKnowledgeAssetMetadataEnvelope, withMaterializationLock } from '@origintrail-official/dkg-publisher';
-import type { Quad } from '@origintrail-official/dkg-storage';
+import { UnsupportedTripleStoreCapabilityError, type Quad } from '@origintrail-official/dkg-storage';
 import { RFC64_PUBLIC_CATALOG_BUNDLE_FETCH_RESPONSE_MAX_BYTES_V1 } from '../src/rfc64/public-catalog-native-transport-v1.js';
 import { ethers } from 'ethers';
 import {
@@ -344,7 +344,10 @@ describe('catalog revisions of an unpublished assertion number', () => {
     expect((await catalog(agent)).current).toEqual(before.current);
   });
 
-  it('waits for production metadata insertion and pruning before reconciling a newer version', async () => {
+  it.each([
+    ['replacement in one update', true, 'confirmed'],
+    ['insertion and pruning', false, 'invalid'],
+  ])('waits for production metadata %s before reconciling a newer version', async (_write, singleUpdate, whilePaused) => {
     const { agent, project } = await author();
     const first = await seedDurableWorkspaceAssetV1(agent, 'revision', 1n);
     await record(agent, first); await project();
@@ -369,16 +372,20 @@ describe('catalog revisions of an unpublished assertion number', () => {
       assertionGraph: graph }, { status: 'confirmed', confirmation: { kind: 'finalized-materialization', provenance: {
       batchId: BigInt(seal.reservedKaId), materializedVersion: { blockNumber: 125, txIndex: 0 },
     } } });
-    let inserted!: () => void, release!: () => void, paused = false, settled = false;
-    const ready = new Promise<void>(resolve => { inserted = resolve; });
+    let reached!: () => void, release!: () => void, paused = false, settled = false;
+    const ready = new Promise<void>(resolve => { reached = resolve; });
     const gate = new Promise<void>(resolve => { release = resolve; });
-    const insert = agent.store.insert.bind(agent.store);
-    vi.spyOn(agent.store, 'insert').mockImplementation(async rows => {
-      await insert(rows);
+    const pauseAt = async (rows: readonly Quad[]) => {
       if (!paused && rows.some(row => row.subject === seal.kaUal
         && row.predicate === 'http://dkg.io/ontology/assertionVersion')) {
-        paused = true; inserted(); await gate;
+        paused = true; reached(); await gate;
       }
+    };
+    const insert = agent.store.insert.bind(agent.store), replaceSubject = agent.store.replaceSubject!.bind(agent.store);
+    vi.spyOn(agent.store, 'insert').mockImplementation(async rows => { await insert(rows); await pauseAt(rows); });
+    vi.spyOn(agent.store, 'replaceSubject').mockImplementation(async (target, subject, rows, options) => {
+      if (!singleUpdate && subject === seal.kaUal) throw new UnsupportedTripleStoreCapabilityError('replaceSubject', 'test');
+      await pauseAt(rows); await replaceSubject(target, subject, rows, options);
     });
     // Narrow fixture boundary into the production metadata replacement primitive.
     const publisher = agent.publisher as unknown as {
@@ -392,10 +399,11 @@ describe('catalog revisions of an unpublished assertion number', () => {
     try {
       await Promise.race([ready, writer.then(() => { throw new Error('metadata writer did not pause'); })]);
       expect((await readGraphKnowledgeAssetMetadataEnvelope(agent.store,
-        { contextGraphId: CONTEXT_GRAPH_ID, ual: seal.kaUal })).state).toBe('invalid');
+        { contextGraphId: CONTEXT_GRAPH_ID, ual: seal.kaUal })).state).toBe(whilePaused);
       outcome = project().then(result => ({ result }), error => ({ error: error as unknown }))
         .finally(() => { settled = true; });
-      await new Promise(resolve => setTimeout(resolve, 100));
+      // Without the lock the pass is through in a fraction of this time.
+      await Promise.race([outcome, new Promise(resolve => setTimeout(resolve, 1_500))]);
       expect(settled ? await outcome : 'waiting-for-writer').toBe('waiting-for-writer');
     } finally { release(); await writer; }
     expect(await outcome).toMatchObject({ result: { status: 'advanced', targetAssetCount: 1 } });
@@ -461,11 +469,19 @@ describe('catalog revisions of an unpublished assertion number', () => {
     });
     await record(agent, draft);
     let writerEntered = false, calls = 0;
-    const insert = agent.store.insert.bind(agent.store);
-    vi.spyOn(agent.store, 'insert').mockImplementation(async rows => {
-      if (rows.some(q => q.subject === original.seal.kaUal && q.graph === contextGraphMetaUri(CONTEXT_GRAPH_ID)))
-        writerEntered = true;
-      return insert(rows);
+    // The first sign of the publisher under the lock: its asset graph, then the record in one update.
+    const written: string[] = [], vmGraph = knowledgeAssetLayerGraphUri(CONTEXT_GRAPH_ID, MemoryLayer.VerifiableMemory,
+      createGraphKnowledgeAssetScope(original.seal.kaUal, original.seal.assertionVersion));
+    const replaceGraph = agent.store.replaceGraph!.bind(agent.store), replaceSubject = agent.store.replaceSubject!.bind(agent.store);
+    vi.spyOn(agent.store, 'replaceGraph').mockImplementation(async (graph, ...rest) => {
+      if (graph === vmGraph) { writerEntered = true; written.push('content'); }
+      return replaceGraph(graph, ...rest);
+    });
+    vi.spyOn(agent.store, 'replaceSubject').mockImplementation(async (graph, subject, ...rest) => {
+      if (subject === original.seal.kaUal && graph === contextGraphMetaUri(CONTEXT_GRAPH_ID)) {
+        writerEntered = true; written.push('record');
+      }
+      return replaceSubject(graph, subject, ...rest);
     });
     let confirmed!: () => void;
     const chainConfirmed = new Promise<void>(resolve => { confirmed = resolve; });
@@ -490,7 +506,7 @@ describe('catalog revisions of an unpublished assertion number', () => {
     try { await project(); } finally { if (publication) await publication; }
     expect(publication).toBeDefined();
     await expect(publication).resolves.toMatchObject({ status: 'confirmed', ual: original.seal.kaUal });
-    expect(writerEntered).toBe(true);
+    expect(written).toEqual(['content', 'record']);
     expect(await readGraphKnowledgeAssetMetadataEnvelope(agent.store, {
       contextGraphId: CONTEXT_GRAPH_ID, ual: original.seal.kaUal,
     })).toMatchObject({ state: 'confirmed', envelope: {

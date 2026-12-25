@@ -98,9 +98,9 @@ const EVM_INTERNAL_METHODS = new Set<string>([
   // its in-memory membership state and has no contract handle to bind.
   'readRandomSamplingLifecycleMembership',
   'contractBindingAddress',
-  // TS-private plan of the two marketplace `BuyerAdded` scans, behind the public `listBuyerAccounts` and
+  // TS-private read of the marketplace's `BuyerAdded` events, behind the public `listBuyerAccounts` and
   // `grantDigest`. The mock answers both from its in-memory grants and has no event logs to page through.
-  'buyerAddedPlan',
+  'buyerGrants',
 ]);
 
 // Methods that are *intentionally* absent from the mock or from NoChainAdapter.
@@ -131,6 +131,9 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // which never keeps a wallet out.
   'readPublisherWalletBalances',
   'getRequiredPublishTokenAmount', // TODO: missing on mock, cross-check below
+  // Optional: the asset count out of the persisted one-log, with the block it is true for. The
+  // mock keeps no such log; without the method its callers read `getContextGraphKCCount`.
+  'getIndexedContextGraphKCCount',
   // Snapshot reuse requires a finalized block hash plus the exact physical
   // DKGKnowledgeAssets address and binding generation. Mock snapshots
   // intentionally carry none of that EVM evidence, so absence preserves the

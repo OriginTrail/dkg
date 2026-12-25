@@ -23,6 +23,8 @@ describe('daemon native bootstrap eligibility', () => {
     await writeFile(join(dir, STOP_REQUEST_FILE), '42');
     // So does one that was cut off while it wrote its request.
     await writeFile(join(dir, `${STOP_REQUEST_FILE}.tmp.42.mbk1x2y3`), '4');
+    // And a save of the config that was cut off.
+    await writeFile(join(dir, 'config.json.tmp.42.mbk1x2y3'), '{');
     expect(await checkDaemonCheckpointEligibility(dir, { nodeRole: 'edge', publicSnapshotBootstrap: spec })).toBe('fresh');
     await writeFile(join(dir, 'community.db'), 'preserved');
     await expect(checkDaemonCheckpointEligibility(dir, { nodeRole: 'edge', publicSnapshotBootstrap: spec })).rejects.toThrow('initialized');

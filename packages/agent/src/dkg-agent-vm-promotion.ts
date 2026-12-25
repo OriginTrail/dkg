@@ -942,7 +942,11 @@ export class VmPromotionMethods extends DKGAgentBase {
     for (const [namespace, sample] of stalledNamespaces) {
       const scheduling = this.vmReconcileScheduling;
       const retried = scheduling !== undefined && this.isVmReconcileTargetSelected(namespace);
-      if (retried) scheduling.triggerPeriodic(namespace);
+      if (retried) {
+        // The chain has an asset this node lacks. The index may have missed it, so its count won't do.
+        scheduling.liveCounts.expire(namespace);
+        scheduling.triggerPeriodic(namespace);
+      }
       this.log.warn(
         ctx,
         `VM promotion watchdog: "${namespace}" has ACKed Knowledge Assets registered on chain but not in VM ` +

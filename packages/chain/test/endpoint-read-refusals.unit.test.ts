@@ -301,6 +301,15 @@ describe('EndpointStickiness complete refusal-aware plan', () => {
       expect(settle(order, 'stickyRead', ['served'], memory)).toEqual([PRIMARY]);
     });
 
+    it('keeps the place of a substitute that an earlier read put first', () => {
+      const memory = new EndpointReadRefusals({ now: () => 0 });
+      memory.recordFailure(LABEL, REFUSER, refused403(), 'ordinary');
+      const order = stickyOrder(REFUSER, PRIMARY, THIRD);
+      expect(settle(order, 'stickyRead', [retryable429(), 'served'], memory)).toEqual([PRIMARY, THIRD]);
+      expect(settle(order, 'stickyRead', [INCONCLUSIVE, 'served'], memory)).toEqual([THIRD, PRIMARY]);
+      expect(settle(order, 'stickyRead', ['served'], memory)).toEqual([THIRD]);
+    });
+
     it('gives that place to a substitute that returned the receipt', () => {
       const memory = new EndpointReadRefusals({ now: () => 0 });
       memory.recordFailure(LABEL, REFUSER, refused403(), 'ordinary');

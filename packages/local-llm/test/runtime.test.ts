@@ -80,6 +80,57 @@ describe('DkgLocalLlmRuntime', () => {
     expect(runtime.getSessionHistory()).toHaveLength(2);
   });
 
+  describe('when history goes before any tool result', () => {
+    const ASK = 'local_llm_ask_user';
+    const question = 'Which order do you mean? Please give its identifier.';
+
+    /** A turn whose first request is over the context size and whose later ones get `responses`. */
+    async function turnAfterHistoryGoes(prompt: string, ...responses: Response[]) {
+      const mcp = makeMcp();
+      const fetcher = vi.fn()
+        .mockResolvedValueOnce(answerResponse('The order discussed is urn:order:123.'))
+        .mockImplementationOnce(async () => contextRejected());
+      for (const response of responses) fetcher.mockResolvedValueOnce(response);
+      const runtime = await DkgLocalLlmRuntime.create({ mcp, fetch: fetcher as typeof fetch, projectId: 'testing' });
+      await runtime.run('hello');
+      const result = await runtime.run(prompt).catch((error: Error) => error);
+      const requests = fetcher.mock.calls.slice(1).map(([, init]) => JSON.parse(String(init?.body)));
+      const offered = requests.map(({ tools }) => (tools ?? []).map((tool: { function: { name: string } }) => tool.function.name));
+      return { mcp, runtime, result, requests, offered };
+    }
+
+    it('lets the model ask the user for the identifier it lost', async () => {
+      const { mcp, runtime, result, requests, offered } = await turnAfterHistoryGoes(
+        'Which query catalog queries are saved for that order?', toolResponse(ASK, { question }),
+      );
+      expect(requests).toHaveLength(2);
+      expect(offered[0]).not.toContain(ASK);
+      expect(offered[1]).toEqual([...offered[0], ASK]);
+      expect(requests[1].tool_choice).toBe('required');
+      expect(requests[1].messages[0].content).not.toContain('urn:order:123');
+      expect(requests[1].messages[0].content).toContain(`ask for the missing identifier if needed, with ${ASK}`);
+      expect(result).toMatchObject({ answer: question, toolCalls: [] });
+      expect(mcp.callTool).not.toHaveBeenCalled();
+      expect(runtime.getSessionHistory().at(-1)).toMatchObject({ assistant: question, evidence: [] });
+    });
+
+    it('still takes no answer without evidence', async () => {
+      const prompt = 'Which query catalog queries are saved?';
+      const unsupported = 'There are no saved queries.';
+      const repaired = await turnAfterHistoryGoes(prompt, answerResponse(unsupported),
+        toolResponse('dkg_query_catalog_list', {}), answerResponse('One saved query: supply/lifecycle.'));
+      expect(repaired.result).toMatchObject({ answer: 'One saved query: supply/lifecycle.' });
+      expect(repaired.mcp.callTool).toHaveBeenCalledOnce();
+
+      // Nor one put in the place of the question.
+      const disguised = await turnAfterHistoryGoes(prompt, toolResponse(ASK, { question: unsupported }), answerResponse(unsupported));
+      expect(disguised.requests[2].messages.at(-1).content).toContain(`${ASK} takes one question to the user`);
+      expect(String(disguised.result)).toContain('One-retry limit reached');
+      expect(disguised.runtime.getSessionHistory()).toHaveLength(1);
+      expect(disguised.mcp.callTool).not.toHaveBeenCalled();
+    });
+  });
+
   it('can finish from unchanged current evidence without tool schemas when the request still exceeds context', async () => {
     const mcp = makeMcp();
     const fetcher = vi.fn()

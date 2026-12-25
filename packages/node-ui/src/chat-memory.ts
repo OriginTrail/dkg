@@ -1028,11 +1028,11 @@ export class ChatMemoryManager {
       //
       // The completed turns are an independent subquery over the listed
       // sessions' turns, joined to the messages on the assistant Message. The
-      // query must not use a UNION: a read of the working-memory view can span
+      // query does not use a UNION: a read of the working-memory view can span
       // more than one graph (a by-name read also includes the assertion's scoped
       // child graphs, and an agent address can have several candidate layer
-      // graphs), and the query engine refuses a UNION combined with ORDER BY
-      // across graphs, so the whole list would come back empty. An OPTIONAL
+      // graphs), and up to 10.2.5 the query engine refused a UNION combined with
+      // ORDER BY across graphs, so the whole list came back empty. An OPTIONAL
       // join of `turnId` onto every message would cost more on this query, and
       // would pair a message that has no `turnId` with the transitions of the
       // session's other turns.

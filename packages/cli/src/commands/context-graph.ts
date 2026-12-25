@@ -31,6 +31,7 @@ import {
 } from '../config.js';
 import { ApiClient } from '../api-client.js';
 import { formatContextGraphInfo, formatContextGraphListTable } from '../context-graph-list-format.js';
+import { peerName } from '../peer-text.js';
 import { parsePositiveIntegerOption, parsePositiveMsOption } from '../cli-option-parsers.js';
 import { promptStoreBackend, applyStoreFlagsToConfig } from '../store-wizard.js';
 import { runConfiguredSourceWorker } from '../source-worker-runner.js';
@@ -210,10 +211,10 @@ contextGraphCmd
         publishPolicy: opts.publishPolicy != null ? Number(opts.publishPolicy) : undefined,
         pcaAccountId,
       });
-      console.log(`Context graph registered on-chain:`);
+      console.log(result.alreadyOnChain ? 'Context graph was on chain already:' : 'Context graph registered on-chain:');
       console.log(`  ID:         ${id}`);
       console.log(`  On-chain:   ${result.onChainId}`);
-      if (pcaAccountId) {
+      if (pcaAccountId && !result.alreadyOnChain) {
         console.log(`  PCA account id: ${pcaAccountId}`);
       }
       console.log(`  ${result.hint ?? 'You can now publish SWM to Verifiable Memory.'}`);
@@ -442,8 +443,10 @@ contextGraphCmd
       }
       console.log(`Join requests for "${contextGraphId}":`);
       for (const req of result.requests) {
-        const name = req.agentName ? ` (${req.agentName})` : '';
-        const ts = req.timestamp ? ` — ${req.timestamp}` : '';
+        const name = req.name ? ` (${peerName(req.name)})` : '';
+        // The requester signed this time, so it can be a number that is no date.
+        const date = new Date(req.timestamp || NaN);
+        const ts = Number.isNaN(date.getTime()) ? '' : ` — ${date.toISOString()}`;
         console.log(`  [${req.status}] ${req.agentAddress}${name}${ts}`);
       }
     } catch (err) {

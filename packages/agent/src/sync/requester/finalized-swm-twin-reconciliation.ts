@@ -27,6 +27,7 @@ import {
   type Quad,
   type TripleStore,
 } from '@origintrail-official/dkg-storage';
+import { shareSaysMoreThanPublished } from '../../published-content-in-old-share.js';
 import type { VerifiedGraphScopedAsset } from './graph-scoped-materialization.js';
 import type { GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recovery.js';
 import {
@@ -144,10 +145,14 @@ export function createRetireConfirmedGraphScopedSwmTwinIfOrphaned(params: {
             + `${candidate.assertionVersion}`,
           ctx,
         );
+        // That head vouched for a version no newer than the confirmed one, so its rows can go although they differ.
+        return params.retire(candidate, ctx);
       }
       // Any current mutable head owns the stable per-KA SWM graph. Preserve it
       // regardless of version; the verified VM copy remains independently safe.
       if (currentHead !== undefined) return;
+      // Without a head nothing vouches for rows that the confirmed copy lacks: they can be unpublished work.
+      if (await shareSaysMoreThanPublished(params.store, candidate)) return;
       await params.retire(candidate, ctx);
     });
   };

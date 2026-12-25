@@ -39,10 +39,20 @@ export function openDevnet({ repoRoot, dir, apiPortBase, libp2pPortBase, adminTo
   const token = adminToken || readToken(join(dir, 'node1', 'auth.token'));
   const script = join(repoRoot, 'scripts/devnet.sh');
   const nodeDir = node => join(dir, `node${numberOf(node)}`);
+  const nodeConfig = node => {
+    try { return JSON.parse(readFileSync(join(nodeDir(node), 'config.json'), 'utf8')); } catch { return null; }
+  };
+  // The API ports given to temporary nodes whose usual one is in use: node number -> port.
+  const givenPorts = new Map();
+  /**
+   * A node's API port: what its config.json names (also for a node an earlier
+   * run left), before it has one the port it was given, else the usual one.
+   */
+  const apiPort = node => nodeConfig(node)?.apiPort ?? givenPorts.get(numberOf(node)) ?? apiPortBase + numberOf(node) - 1;
 
   async function api(node, method, path, body, { token: bearer = token, timeoutMs = 60_000 } = {}) {
     try {
-      const response = await fetch(`http://127.0.0.1:${apiPortBase + numberOf(node) - 1}${path}`, {
+      const response = await fetch(`http://127.0.0.1:${apiPort(node)}${path}`, {
         method,
         headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json' },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -63,9 +73,11 @@ export function openDevnet({ repoRoot, dir, apiPortBase, libp2pPortBase, adminTo
    * (a run that is being interrupted cancels a node's start).
    */
   function devnetSh(args, env = {}, timeoutMs = 300_000, { signal } = {}) {
+    // addnode gets the API port given to the node, and none it merely inherits from this process.
+    const port = args[0] === 'addnode' ? { DEVNET_ADDNODE_API_PORT: String(givenPorts.get(Number(args[1])) ?? '') } : {};
     return new Promise(resolve => {
       const child = spawn('bash', [script, ...args], {
-        cwd: repoRoot, env: { ...process.env, DEVNET_DIR: dir, ...env }, stdio: ['ignore', 'pipe', 'pipe'],
+        cwd: repoRoot, env: { ...process.env, DEVNET_DIR: dir, ...port, ...env }, stdio: ['ignore', 'pipe', 'pipe'],
       });
       let output = '';
       child.stdout.on('data', chunk => { output += chunk; });
@@ -90,9 +102,6 @@ export function openDevnet({ repoRoot, dir, apiPortBase, libp2pPortBase, adminTo
     return { status: result.status, output: `${result.stdout ?? ''}${result.stderr ?? ''}`.trim() };
   }
 
-  const nodeConfig = node => {
-    try { return JSON.parse(readFileSync(join(nodeDir(node), 'config.json'), 'utf8')); } catch { return null; }
-  };
   /** The numbers of the devnet's node folders. */
   const nodeNumbers = () => readdirSync(dir).map(entry => /^node(\d+)$/.exec(entry)?.[1]).filter(Boolean).map(Number);
   const multiaddrOf = node => {
@@ -117,10 +126,24 @@ export function openDevnet({ repoRoot, dir, apiPortBase, libp2pPortBase, adminTo
       s.on('connect', () => process.exit(0)); s.on('error', () => process.exit(1)); setTimeout(() => process.exit(1), 1000);`], { timeout: 5000 });
     return probe.status === 0;
   }
-  const nodePorts = node => [apiPortBase + numberOf(node) - 1, libp2pPortBase + numberOf(node) - 1];
+  const nodePorts = node => [apiPort(node), libp2pPortBase + numberOf(node) - 1];
+  /**
+   * Gives a node, for its addnode, the first of the ten ports from
+   * apiPortBase + 100 on that is free and no other node was given; null when
+   * there is none.
+   */
+  function giveSpareApiPort(node) {
+    const given = new Set(givenPorts.values());
+    for (let port = apiPortBase + 100; port < apiPortBase + 110; port++) {
+      if (given.has(port) || listening(port)) continue;
+      givenPorts.set(numberOf(node), port);
+      return port;
+    }
+    return null;
+  }
 
   return {
     dir, adminToken: token, api, devnetSh, devnetShSync, nodeDir, nodeConfig, nodeNumbers, multiaddrOf,
-    logFile, logSize, logSince, listening, nodePorts,
+    logFile, logSize, logSince, listening, nodePorts, giveSpareApiPort,
   };
 }

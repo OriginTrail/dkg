@@ -155,7 +155,8 @@
 //   ONE_GRAPH_BOUND_SECS, ONE_GRAPH_RECOVERY_SECS, ONE_GRAPH_SYNCED_SECS (above)
 //   ONE_GRAPH_NODES           the temporary nodes curator,edgeA,edgeB,late
 //                             (default: the first four of 7, 8, 9, 10 with no
-//                             folder and no listener on their ports)
+//                             folder and no listener on their libp2p port; one
+//                             whose API port is in use gets another)
 //   ONE_GRAPH_LARGE_ASSETS    assets of the large graph of case 6 (24)
 //   ONE_GRAPH_LARGE_TRIPLES   triples per asset of that graph (3000)
 //   ONE_GRAPH_KEEP_NODES=1    leave the temporary nodes running (debugging)

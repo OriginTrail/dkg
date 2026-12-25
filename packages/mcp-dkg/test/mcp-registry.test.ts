@@ -239,7 +239,7 @@ describe('promotion.mjs', () => {
     return { ...run, calls: lines.map((line) => JSON.parse(line) as string[]) };
   };
   afterAll(() => registry.close());
-  const expectedPath = `/-/package/${packageJson.name.replace('/', '%2F')}/dist-tags`;
+  const expectedPath = `/-/package/${packageJson.name.replaceAll('/', '%2F')}/dist-tags`;
 
   it('passes when "latest" is the listed version', async () => {
     const run = await promoted({ latest: '10.2.4', canary: '10.2.4' });

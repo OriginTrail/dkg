@@ -1655,6 +1655,7 @@ export class DKGNode {
         this.node = null;
       }
       this.stopAbortController = null;
+      this.peerAddressRenewal = undefined;
     }
   }
 
