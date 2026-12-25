@@ -13,10 +13,10 @@ import { join } from 'node:path';
 
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import {
-  MemoryLayer, computeCanonicalGraphScopedAuthorSealDigestV1, computeKaProjectionDigestV1, contextGraphMetaUri,
+  ASSERTION_SEAL_PREDICATES, MemoryLayer, computeCanonicalGraphScopedAuthorSealDigestV1, computeKaProjectionDigestV1, contextGraphMetaUri,
   contextGraphSharedMemoryMetaUri, createGraphKnowledgeAssetScope, deriveCanonicalGraphScopedAuthorSealPlacementV1,
   encodeCanonicalCgSharedPublicRootProjectionV1, knowledgeAssetLayerGraphUri, projectCanonicalGraphScopedAuthorSealRowsV1,
-  type AssertionCoordinateV1, type SwmAuthorInventoryRowV1,
+  type AssertionCoordinateV1, type CanonicalGraphScopedAuthorSealV1, type SwmAuthorInventoryRowV1,
 } from '@origintrail-official/dkg-core';
 import {
   assertionLifecycleWriteLockKey, swmKaWriteLockKey, whileVmPublishRuns, withKeyedLocks, type DKGPublisher,
@@ -38,6 +38,7 @@ const agents: DKGAgent[] = [];
 const tempDirs: string[] = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   for (const agent of agents.splice(0)) await agent.stop().catch(() => undefined);
   await Promise.all(tempDirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
@@ -64,6 +65,8 @@ async function startAgent(name: string, peers: readonly string[] = []) {
 
 describe('an expired share that a list brings back to its author', () => {
   it('leaves the list with the next share, which reaches the other node, and its name is free again', async () => {
+    // The store hands a full second back without its zeros, and the seal of the share says when it was finished.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-25T10:00:00.000Z') });
     const member = await startAgent('member');
     const author = await startAgent('author', [member.peerId]);
     for (const agent of [author, member]) {
@@ -86,6 +89,7 @@ describe('an expired share that a list brings back to its author', () => {
 
     const config = (author as unknown as { config: { sharedMemoryTtlMs?: number } }).config;
     config.sharedMemoryTtlMs = 1;
+    vi.setSystemTime(Date.now() + 5_000);
     await author.store.insert([{
       subject: `did:dkg:context-graph:${CG}`, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
       object: 'https://dkg.network/ontology#ContextGraph', graph: contextGraphMetaUri(CG),
@@ -126,11 +130,12 @@ describe('what a list has left of an expired share', () => {
   const { metaGraph, subject: sealSubject } = deriveCanonicalGraphScopedAuthorSealPlacementV1(PLACE);
   const quad = (subject: string, predicate: string, object: string, graph: string): Quad => ({ subject, predicate, object, graph });
   const DKG = 'http://dkg.io/ontology/';
+  const FINISHED_AT = ASSERTION_SEAL_PREDICATES.ASSERTION_FINALIZED_AT;
 
   /** A store with the content and the seal as a list writes them, and the row of that list. */
-  async function returned(content = CONTENT) {
+  async function returned(content = CONTENT, finishedAt = '2026-07-20T01:00:07.123Z') {
     const store = new OxigraphStore();
-    const seal = await authorSealV1(1n, '1', content);
+    const seal = { ...await authorSealV1(1n, '1', content), assertionFinalizedAt: finishedAt } as CanonicalGraphScopedAuthorSealV1;
     await store.insert(content.map(row => ({ ...row, graph: GRAPH })));
     await store.insert(projectCanonicalGraphScopedAuthorSealRowsV1(seal, PLACE).map(row => ({ ...row })));
     const row = {
@@ -146,6 +151,10 @@ describe('what a list has left of an expired share', () => {
     return {
       store, row, writeLocks, publisher,
       isGone: () => rows.isGone(row),
+      finishedAt: async () => {
+        const found = await store.query(`SELECT ?at { GRAPH <${metaGraph}> { <${sealSubject}> <${FINISHED_AT}> ?at } }`);
+        return found.type === 'bindings' ? found.bindings.map(({ at }) => at!.split('"')[1]) : [];
+      },
       left: async () => ({ content: await has(GRAPH), seal: await has(metaGraph, sealSubject) }),
     };
   }
@@ -159,6 +168,14 @@ describe('what a list has left of an expired share', () => {
     expect(await node.left()).toEqual(NOTHING);
     expect(await node.isGone()).toBe(true);
   });
+
+  it.each([['.123Z', '.123Z'], ['.120Z', '.12Z'], ['.100Z', '.1Z'], ['.000Z', 'Z']])(
+    'goes whatever the store makes of the time in the seal (%s comes back as %s)', async (signed, stored) => {
+      const node = await returned(CONTENT, `2026-07-20T01:00:07${signed}`);
+      expect(await node.finishedAt()).toEqual([`2026-07-20T01:00:07${stored}`]);
+      expect(await node.isGone()).toBe(true);
+      expect(await node.left()).toEqual(NOTHING);
+    });
 
   // A share from 10.0.6 or earlier: its operation names the entities and not the asset, and it has no
   // head. Published assets exist that a node has in this form only.
@@ -193,6 +210,9 @@ describe('what a list has left of an expired share', () => {
       const other = await authorSealV1(1n, '1', PROJECTION_QUADS);
       await store.insert(projectCanonicalGraphScopedAuthorSealRowsV1(other, PLACE).map(row => ({ ...row })));
     }, WHOLE],
+    ['a second time in the seal', ({ store }) => store.insert([
+      quad(sealSubject, FINISHED_AT, '"2026-07-20T01:00:08.120Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>', metaGraph),
+    ]), WHOLE],
     ['a head', ({ store }) => store.insert([quad(`${UAL}#dkg-swm-head`, `${DKG}assertionVersion`, '"1"', OPERATIONS)]), WHOLE],
     ['an operation', ({ store }) => store.insert([quad('urn:operation', `${DKG}kaUal`, `"${UAL}"`, OPERATIONS)]), WHOLE],
   ])('stays when there is %s', async (_what, change, left) => {

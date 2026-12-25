@@ -3,6 +3,7 @@
 import {
   DEFAULT_CG_SHARED_PROJECTION_VERIFICATION_LIMITS_V1,
   MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
+  canonicalizeAuthorSealStoreRoundTripRowV1,
   computeCanonicalGraphScopedAuthorSealDigestV1,
   computeKaProjectionDigestV1,
   contextGraphWorkspaceGraphUri,
@@ -295,8 +296,9 @@ export function semanticPreimageHasSealOfCatalogRowV1(
   preimage: Readonly<Rfc64SemanticTransitionPreimageV1>,
 ): boolean {
   try {
+    // A store may hand the time back in a shorter spelling: `…:00.120Z` as `…:00.12Z`.
     const decoded = decodeCanonicalGraphScopedAuthorSealRenderedRowsV1(
-      preimage.sealQuads,
+      preimage.sealQuads.map(canonicalizeAuthorSealStoreRoundTripRowV1),
       removal.sealCoordinate,
     );
     return computeCanonicalGraphScopedAuthorSealDigestV1(decoded.payload)
