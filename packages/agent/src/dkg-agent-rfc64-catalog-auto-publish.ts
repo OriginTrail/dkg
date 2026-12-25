@@ -6,7 +6,6 @@ import type { AfterDurableSwmPromotionParamsV1, ObserveRfc64DurableSwmPromotionP
 export type { AfterDurableSwmPromotionParamsV1, ObserveRfc64DurableSwmPromotionParamsV1, TransferRfc64ConfirmedVmParamsV1, ConfirmedInventoryRemovalOutcomeV1, BoundDurableSwmPromotionParamsV1 } from './internal/promote/swm-handoff-types.js';
 import { repairConfirmedPlacement } from './internal/confirmed-placement-repair.js';
 import { requireInventoryRemovalLane, type SwmInventoryAttemptOutcome, SwmInventoryWriteFailure, type SwmInventoryWriteOutcome } from './internal/swm-inventory-write.js';
-import { judgeUnpreparedOwnerListRow, type UnpreparedOwnerListRowReason } from './internal/owner-list-carry-over.js';
 import { finishDurableShare } from './internal/promote/durable-share-inventory.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -23,6 +22,7 @@ import {
   assertSwmAuthorInventoryShareOperationIdV1,
   canonicalGraphScopedAuthorSealFromAssertionSealV1,
   computeCanonicalGraphScopedAuthorSealDigestV1,
+  computeAuthorCatalogScopeDigestV1,
   computeKaProjectionDigestV1,
   computeSwmAuthorInventoryScopeDigestV1,
   contextGraphMetaUri,
@@ -30,6 +30,7 @@ import {
   encodeCanonicalCgSharedPublicRootProjectionV1,
   assertSafeIri,
   parseCanonicalDecimalU64,
+  parseDeterministicKnowledgeAssetUal,
   type AssertionCoordinateV1,
   type AssertionSeal,
   type AuthorCatalogScopeV1,
@@ -44,6 +45,9 @@ import {
   type TimestampMsV1,
 } from '@origintrail-official/dkg-core';
 import { GraphManager, isStoreOperationNotStarted, isStoreSchedulerBusyError, type Quad } from '@origintrail-official/dkg-storage';
+import {
+  verifyControlEnvelopeIssuerSignatureV1,
+} from '@origintrail-official/dkg-chain';
 import {
   readConfirmedGraphKnowledgeAssetMetadataEnvelope,
   resolveKnowledgeAssetOperationPublicQuads,
@@ -75,6 +79,8 @@ import { throwIfRfc64AbortedV1 as throwIfAbortedV1 } from './rfc64/abort-v1.js';
 import {
   type Rfc64FinalizedPrivatePlacementRepairV1,
 } from './rfc64/finalized-private-placement-repair-store-v1.js';
+import { loadExactAppliedCatalogRowsV1 } from
+  './rfc64/applied-catalog-authority-transition-v1.js';
 import type { CatalogPlacementAttemptV1 } from './internal/catalog-placement-timing.js';
 import { transferSelectedConfirmedVmCatalogV1, type ConfirmedVmOwnershipOutcome } from './internal/confirmed-vm-catalog-observer.js';
 
@@ -98,8 +104,21 @@ type PreparedRfc64SwmAuthorInventoryRowV1 = Readonly<{
   issuedAt: TimestampMsV1;
 }> | Readonly<{
   status: 'stale';
-  reason: UnpreparedOwnerListRowReason;
+  reason: 'vm-confirmed' | 'missing-seal' | 'workspace-mismatch' | 'policy-mismatch' | 'uncommitted';
 }>;
+
+function rfc64PromotionInventoryRowIdentityV1(row: SwmAuthorInventoryRowV1): string {
+  const parsed = parseDeterministicKnowledgeAssetUal(row.kaUal);
+  const packedKaId = (BigInt(parsed.agentAddress) << 96n) | BigInt(parsed.kaNumber);
+  return [
+    packedKaId.toString(),
+    row.assertionCoordinate,
+    row.assertionVersion,
+    row.projectionDigest,
+    row.sealDigest,
+  ].join('\n');
+}
+
 
 class Rfc64SwmInventoryAuthorityTransitionV1 extends Error {
   constructor() {
@@ -182,14 +201,11 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
    * therefore remains durable but is invisible to the ordinary projection
    * lookup for the new authority. Re-observe every row through the normal
    * workspace/seal/VM-confirmation boundary instead of copying signed state.
-   * A row whose content is here under another operation goes over as it is.
-   * A row whose share has ended (published, replaced or gone) stays behind, so
-   * the new list names exactly what is shared now. A receiver that still has
-   * the content of such a row, or a seal of the author that neither this list
-   * nor the one before names, refuses the new list and keeps what it has. A row
-   * that is unclear stops the whole author: the old generation remains the
-   * durable retry marker until the complete new projection commits, then an
-   * exact-head CAS retires it.
+   * A stale source row fails the whole source snapshot closed: selectively
+   * dropping it would publish a smaller exact catalog before cross-generation
+   * cleanup has durably established that omission. The old generation remains
+   * the durable retry marker until the complete new projection commits, then
+   * an exact-head CAS retires it.
    */
   async promoteRfc64OwnerSignedSwmInventoriesV1(
     this: DKGAgent,
@@ -256,6 +272,72 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
         const current = await readOwnerSnapshot();
         if (current?.head.objectDigest !== source.head.objectDigest) continue;
 
+        // The owner inventory starts at v0 with one row. Every later upsert or
+        // removal advances the version once while adding at most one row, so
+        // version + 1 === row count proves the entire durable source lineage
+        // is additions-only. Without this proof, even a missing/reset applied
+        // catalog could have announced an earlier row that is absent now.
+        if (
+          BigInt(source.head.payload.version) + 1n
+            !== BigInt(source.head.payload.totalRows)
+        ) {
+          throw new Error(
+            'RFC-64 owner inventory promotion requires an additions-only source lineage',
+          );
+        }
+
+        // An owner catalog can momentarily lag its inventory because inventory
+        // commits before detached catalog projection. It can also have remote
+        // receivers on any earlier announced head. Only an additions-only
+        // lineage proves every earlier receiver row is a subset of this exact
+        // source snapshot; a removal/replacement increments catalogVersion
+        // without increasing inventoryRowCount and therefore fails closed.
+        const ownerCatalogScope = Object.freeze({
+          ...ownerScope,
+          bucketCount: '1',
+        }) as AuthorCatalogScopeV1;
+        const ownerApplied = persistence.inventory.readAppliedCatalogHeadV1(
+          computeAuthorCatalogScopeDigestV1(ownerCatalogScope),
+          authorAddress,
+        );
+        if (ownerApplied !== null) {
+          if (BigInt(ownerApplied.catalogVersion) !== BigInt(ownerApplied.inventoryRowCount)) {
+            throw new Error(
+              'RFC-64 owner inventory promotion requires an additions-only applied catalog lineage',
+            );
+          }
+          const storedOwnerHead = await persistence.controlObjects.getVerifiedObjectByDigest({
+            objectDigest: ownerApplied.currentCatalogHeadDigest,
+            verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1,
+          });
+          if (storedOwnerHead === null) {
+            throw new Error('RFC-64 owner inventory applied catalog head is not staged');
+          }
+          const appliedRows = await loadExactAppliedCatalogRowsV1(
+            persistence.controlObjects,
+            storedOwnerHead,
+            ownerCatalogScope,
+            verifyControlEnvelopeIssuerSignatureV1,
+          );
+          const sourceIdentities = source.rows
+            .map(rfc64PromotionInventoryRowIdentityV1)
+            .sort();
+          const appliedIdentities = appliedRows.map((row) => [
+            row.kaId,
+            row.assertionCoordinate,
+            row.assertionVersion,
+            row.projectionDigest,
+            row.sealDigest,
+          ].join('\n')).sort();
+          if (
+            sourceIdentities.length !== appliedIdentities.length
+            || sourceIdentities.some((identity, index) => identity !== appliedIdentities[index])
+          ) {
+            throw new Error(
+              'RFC-64 owner inventory differs from its exact applied catalog row set',
+            );
+          }
+        }
         const targetScope = Object.freeze({
           ...lane.scopeBase,
           authorAddress,
@@ -287,24 +369,16 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
             // a source candidate prepared under the prior generation.
             const graphManager = new GraphManager(this.store);
             const liveRows = new Map<string, SwmAuthorInventoryRowV1>();
-            const unclear: string[] = [];
+            const staleRows: Array<Readonly<{
+              assertionCoordinate: AssertionCoordinateV1;
+              reason: Extract<
+                PreparedRfc64SwmAuthorInventoryRowV1,
+                { status: 'stale' }
+              >['reason'];
+            }>> = [];
             let issuedAt = '0' as TimestampMsV1;
-            const addLive = (row: SwmAuthorInventoryRowV1, rowIssuedAt: TimestampMsV1): void => {
-              liveRows.set(row.kaUal, row);
-              if (BigInt(rowIssuedAt) > BigInt(issuedAt)) issuedAt = rowIssuedAt;
-            };
-            // The finalized generation is authoritative for any duplicate
-            // UAL. Keeping its row prevents a delayed source migration from
-            // overwriting a newer target update. A target removal is protected
-            // by the same lock and the liveness revalidation below.
-            const target = persistence.swmAuthorInventory.readSwmAuthorInventorySnapshotV1(
-              targetScopeDigest,
-              authorAddress,
-            );
-            const targetKaUals = new Set(target?.rows.map(({ kaUal }) => kaUal));
             for (const row of source.rows) {
               throwIfAbortedV1(signal);
-              if (targetKaUals.has(row.kaUal)) continue;
               const prepared = await this.prepareRfc64SwmAuthorInventoryRowV1(
                 {
                   contextGraphId,
@@ -312,31 +386,39 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
                   assertionCoordinate: row.assertionCoordinate,
                   lifecycleAgentAddress: authorAddress,
                   shareOperationId: row.shareOperationId,
-                  // The name may already have the seal of a later draft.
-                  sealDigest: row.sealDigest,
                 },
                 { graphManager },
               );
               if (prepared.status === 'stale') {
-                const state = await judgeUnpreparedOwnerListRow({
-                  store: this.store, publicSnapshotStore: this.publicSnapshotStore,
-                  contextGraphId, authorAddress, row, reason: prepared.reason, signal,
-                });
-                if (state === 'unclear') unclear.push(`${row.assertionCoordinate} (${prepared.reason})`);
-                if (state === 'here') addLive(row, Math.max(Date.now(), Number(row.sharedAt)).toString() as TimestampMsV1);
+                staleRows.push(Object.freeze({
+                  assertionCoordinate: row.assertionCoordinate,
+                  reason: prepared.reason === 'uncommitted' ? 'workspace-mismatch' : prepared.reason,
+                }));
                 continue;
               }
               if (computeSwmAuthorInventoryScopeDigestV1(prepared.scope) !== targetScopeDigest) {
                 throw new Error('RFC-64 owner inventory promotion changed target scope');
               }
-              addLive(prepared.row, prepared.issuedAt);
+              liveRows.set(prepared.row.kaUal, prepared.row);
+              if (BigInt(prepared.issuedAt) > BigInt(issuedAt)) issuedAt = prepared.issuedAt;
             }
-            if (unclear.length > 0) {
+            if (staleRows.length > 0) {
+              const first = staleRows[0]!;
               throw new Error(
-                `${unclear.length} share(s) on the owner-signed list are neither here in full nor gone, first ${unclear[0]}`,
+                `RFC-64 owner inventory promotion found ${staleRows.length} stale source row(s); `
+                + `first=${first.assertionCoordinate}:${first.reason}`,
               );
             }
 
+            // The finalized generation is authoritative for any duplicate
+            // UAL. Keeping its row prevents a delayed source migration from
+            // overwriting a newer target update. A target removal is protected
+            // by the same lock and the liveness revalidation above.
+            const target = persistence.swmAuthorInventory.readSwmAuthorInventorySnapshotV1(
+              targetScopeDigest,
+              authorAddress,
+            );
+            for (const targetRow of target?.rows ?? []) liveRows.delete(targetRow.kaUal);
             newlyMergedRows = liveRows.size;
             if (liveRows.size === 0) return;
             await mergeRfc64SwmAuthorInventoryRowsV1(
