@@ -1100,6 +1100,13 @@ jobs:
         run: node scripts/ci/apply-ci-profile.mjs
       - name: "CLI tests (shard ${{ matrix.shard }}/${{ matrix.shards }})"
         run: node scripts/ci/run-vitest-lanes.mjs --job "$GITHUB_JOB" --row "$DKG_CI_ROW"
+      # No published converter fits a branch, and without one a node imports only text. Build it as a release does, and convert real files.
+      - name: "Document conversion (PDF, Word, HTML, CSV)"
+        if: matrix.shard == 1
+        timeout-minutes: 8
+        run: |
+          pnpm --filter @origintrail-official/dkg markitdown:build
+          pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.markitdown.config.ts
       - name: "Publisher pause/resume process-death durability (Oxigraph)"
         if: matrix.shard == 1
         timeout-minutes: 3

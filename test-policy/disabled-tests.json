@@ -203,20 +203,6 @@
     "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
   },
   {
-    "key": "packages/cli/test/document-processor-e2e.test.ts:D1:6e8acc0c3bd2c7706b3c4f000718039aad0926af",
-    "path": "packages/cli/test/document-processor-e2e.test.ts",
-    "api": "describe.skipIf",
-    "count": 1,
-    "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
-  },
-  {
-    "key": "packages/cli/test/document-processor-e2e.test.ts:D1:cb70e88af2b15e6071e81be3ef4ad8d95647f8a2",
-    "path": "packages/cli/test/document-processor-e2e.test.ts",
-    "api": "describe.skipIf",
-    "count": 1,
-    "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
-  },
-  {
     "key": "packages/cli/test/oxigraph-binary.test.ts:D1:651794b694e53e8b6b4f401089db2a2904301629",
     "path": "packages/cli/test/oxigraph-binary.test.ts",
     "api": "it.skipIf",
