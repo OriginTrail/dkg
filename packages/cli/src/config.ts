@@ -816,9 +816,10 @@ export interface DkgConfig extends Pick<DKGAgentConfig, 'syncResponderSnapshotLi
   syncSystemContextGraphsOnConnect?: boolean;
   /**
    * Fetch the `agents` phonebook once, bounded and on demand, when a public
-   * wallet-scoped Context Graph needs its owner's profile to reach holders.
-   * Default true; inert when `agents` already syncs on every connect. Set
-   * false to disable. Env DKG_ON_DEMAND_AGENTS_PHONEBOOK wins.
+   * wallet-scoped Context Graph needs its owner's profile to reach holders,
+   * or a private one's owner to pull from. Default true; inert when `agents`
+   * already syncs on every connect. Set false to disable. Env
+   * DKG_ON_DEMAND_AGENTS_PHONEBOOK wins.
    */
   onDemandAgentsPhonebook?: boolean;
   /** Emergency switch for durable/SWM sync execution. Env DKG_DURABLE_SYNC_ENABLED wins. */
