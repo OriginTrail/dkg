@@ -1,3 +1,5 @@
+import type { AttributionInput, PublishAttribution } from './publish-attribution.js';
+export type { AttributionInput, PublishAttribution };
 import type { PublisherPublishPlan } from './publisher-plan.js';
 export type { PublisherPublishPlan } from './publisher-plan.js';
 import type { EventScanHorizonLease } from './event-scan-capabilities.js';
@@ -305,8 +307,8 @@ export interface OnChainPublishResult {
   effectiveGasPrice?: bigint;
   gasCostWei?: bigint;
   tokenAmount?: bigint;
-  /** Optional signer and allocation diagnostics for a PCA-covered publish. */
-  publishAttribution?: import('./publish-attribution.js').PublishAttribution;
+  /** What {@link ChainAdapter.readPublishAttribution} needs besides this result, for a PCA-covered publish. */
+  attributionInput?: AttributionInput;
   /** Confirmed CostCovered amounts, in wei, when the PCA actually paid. */
   convictionCostCovered?: {
     accountId: bigint;
@@ -1639,6 +1641,12 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
     params: { address: string; kaId: bigint; lifecycleAddress?: string; signedNonce?: number },
     options?: ChainReadOptions,
   ): Promise<FinalizedChainProofSnapshot | null>;
+
+  /**
+   * Signer and allocation facts of a publish that a conviction account paid for. Up to 2 s of reads, so
+   * only for a caller that shows them, and only once the publish is recorded.
+   */
+  readPublishAttribution?(result: OnChainPublishResult): Promise<PublishAttribution | undefined>;
 
   /**
    * Recovery-only receipt capability with mandatory canonical ordering.

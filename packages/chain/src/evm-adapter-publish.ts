@@ -11,10 +11,11 @@ import { decodeV9UpdateReceiptLog, decodeV10UpdateReceiptLog, type UpdateReceipt
  */
 
 import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
-import { EVMChainAdapterBase, decodeConvictionCostCovered, type EvmSigner } from './evm-adapter-base.js';
+import { EVMChainAdapterBase, decodeConvictionCostCovered, isHistoricalStateUnavailable, type EvmSigner } from './evm-adapter-base.js';
 import { ethers, Contract } from 'ethers';
-import { canonicalBlock, sealedCreateStorage, storageAtReceipt, sealedUpdateHistory, storageAtSpentNonce } from './sealed-recovery-storage.js';
+import { canonicalBlock, emittedBy, emptyView, sealedCreateStorages, storageAtReceipt, sealedUpdateHistory } from './sealed-recovery-storage.js';
 
+import { attributionEvidence, publishAttribution, type PublishAttribution } from './publish-attribution.js';
 import type {
   BatchMintParams,
   BatchMintResult,
@@ -824,6 +825,16 @@ export class PublishMethods extends EVMChainAdapterBase {
     return canonicalReceipt
       ? { status: 'confirmed', receipt: canonicalReceipt }
       : { status: 'rejected' };
+  }
+
+  /** Optional facts about a mined publish: reads which fail leave them unknown, never the publish. */
+  async readPublishAttribution(result: OnChainPublishResult): Promise<PublishAttribution | undefined> {
+    const { convictionCostCovered: cost, attributionInput: input, blockNumber } = result;
+    if (!cost || !input) return undefined;
+    const evidence = await this.readTipProvider('publish.attribution', provider =>
+      attributionEvidence(provider, this.hubAddress, { blockNumber, blockHash: input.blockHash }, input.signerWallet, cost.accountId),
+    { deadlineMs: Date.now() + 2_000 }).catch(() => null);
+    return publishAttribution(input.signerWallet, input.publisherNodeIdentityId, cost, evidence);
   }
 
   /** Apply header-read policy once, outside either event-format decoder. */
