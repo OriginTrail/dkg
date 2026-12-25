@@ -34,6 +34,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
   to 0.07 in a local test. (#4395)
 - Text with many line breaks or quotes takes up to seven times less memory
   while a node holds it, for example during a sync. (#4400)
+- The sweep for missing assets takes a graph's asset count from the node's own
+  index of the chain while nothing new is reported for the graph, and asks the
+  RPC endpoint again after an hour. The newest block comes from the index too,
+  unless a pass has to check a copy against the chain. Before, every pass asked
+  for the count, and every pass with work for the block, several times a minute
+  for a graph with assets that no peer delivers. (#4466)
 - The MCP server sends a token that is kept in a file (`auth.token`,
   `node.token` or `node.tokenFile`) only to this computer or to the address
   named with it. For a node on another computer, set `DKG_API` and that node's

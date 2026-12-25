@@ -860,22 +860,24 @@ describe('knowledge asset read model — ordinal cache proofs', () => {
     expect(log.fullReads()).toBe(2);
   });
 
-  it('keeps the 64 most recently read lists', async () => {
+  it('keeps the 512 most recently read lists', async () => {
+    const kept = 512;
     const rows: ChainEventLogRow[] = [];
-    for (let graph = 1; graph <= 65; graph += 1) {
+    for (let graph = 1; graph <= kept + 1; graph += 1) {
       rows.push(creation(BigInt(graph), { blockNumber: CREATED, logIndex: graph }));
       rows.push(registration(BigInt(graph), BigInt(graph) * 10n, { blockNumber: 20, logIndex: graph }));
     }
     const log = await seededLog(rows);
-    for (let graph = 1; graph <= 65; graph += 1) {
+    for (let graph = 1; graph <= kept + 1; graph += 1) {
       await expect(log.readModel.readContextGraphKaAt(BigInt(graph), 0n)).resolves.toMatchObject({
         kaId: BigInt(graph) * 10n,
       });
     }
-    expect(log.fullReads()).toBe(65);
-    await log.readModel.readContextGraphKaAt(65n, 0n);
-    expect(log.fullReads()).toBe(65);
+    expect(log.fullReads()).toBe(kept + 1);
+    // The oldest list that is still kept, and the one that made room.
+    await log.readModel.readContextGraphKaAt(2n, 0n);
+    expect(log.fullReads()).toBe(kept + 1);
     await log.readModel.readContextGraphKaAt(1n, 0n);
-    expect(log.fullReads()).toBe(66);
+    expect(log.fullReads()).toBe(kept + 2);
   });
 });
