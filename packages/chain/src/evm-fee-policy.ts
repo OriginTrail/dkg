@@ -21,7 +21,7 @@
 import { Transaction, type ethers } from 'ethers';
 import { applyTransactionFeeCap } from './evm-fee-cap.js';
 import type { EvmSigner } from './evm-signer.js';
-import { explainGasEstimateFailure } from './gas-estimate-funds.js';
+import { populateWithinFunds } from './gas-estimate-funds.js';
 
 const GWEI = 1_000_000_000n;
 
@@ -230,8 +230,7 @@ export async function prepareTransactionWithFees(
   const request = maxFeePerGasWei === undefined
     ? priced.transaction
     : applyTransactionFeeCap(priced.transaction, maxFeePerGasWei, priced.baseFeePerGas);
-  const filled = await signer.populateTransaction(request)
-    .catch(async (error: unknown) => { throw await explainGasEstimateFailure(error, signer, request); });
+  const filled = await populateWithinFunds(signer, request);
   if (maxFeePerGasWei === undefined) return filled;
   let baseFeePerGas = priced.baseFeePerGas;
   if (baseFeePerGas === undefined && filled.maxFeePerGas !== null && filled.maxFeePerGas !== undefined) {

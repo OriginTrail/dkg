@@ -26,6 +26,7 @@ const storage = new Interface(loadAbi('ContextGraphStorage'));
 const token = new Interface(['function allowance(address,address) view returns (uint256)', 'function approve(address,uint256) returns (bool)']);
 const parameters = new Interface(['function contextGraphRegistrationDeposit() view returns (uint96)']);
 const GAS_USED = 100_000n;
+const FEE = 3_001n;
 const BLOCK_GAS_LIMIT = 30_000_000n;
 const TRAC = 10n ** 18n;
 const ONE_ETHER = 10n ** 18n;
@@ -75,12 +76,15 @@ async function chain(options: { deposit: bigint; secondEndpoint?: boolean }) {
           : parameters.encodeFunctionResult('contextGraphRegistrationDeposit', [options.deposit]));
       }
       case 'eth_estimateGas': {
-        // go-ethereum: what the balance buys at the offered fee caps the gas the call is run with.
+        // What the balance buys at the offered fee caps the gas the call is run with. The words are
+        // those of a default Base endpoint, which says `allowance` only below the base cost.
         const request = call.params[0] as { data: string; maxFeePerGas?: string };
         const fee = BigInt(request.maxFeePerGas ?? 0);
         const affordable = fee === 0n ? BLOCK_GAS_LIMIT : state.native / fee;
         const limit = affordable < BLOCK_GAS_LIMIT ? affordable : BLOCK_GAS_LIMIT;
-        if (state.burnsAllGas || limit < GAS_USED) return refuse(`gas required exceeds allowance (${limit})`);
+        if (limit < 21_000n) return refuse(`gas required exceeds allowance (${limit})`);
+        if (state.burnsAllGas || limit < GAS_USED / 2n) return refuse(`out of gas: gas required exceeds: ${limit}`);
+        if (limit < GAS_USED) return refuse('execution reverted');
         const revert = revertOf(request.data);
         return revert ? refuse('execution reverted', revert) : answer(hex(GAS_USED));
       }
@@ -162,6 +166,35 @@ describe('a registration its wallet cannot pay for', () => {
     node.state.native = ONE_ETHER;
     await expect(node.register()).resolves.toMatchObject({ success: true, contextGraphId: 7n });
     expect(node.mined).toEqual(['createContextGraph']);
+  });
+
+  // The adapter signs with three times the base fee of 1,000 wei plus a tip of 1.
+  it.each([
+    ['30,000 gas ("out of gas")', 30_000n],
+    ['60,000 gas ("execution reverted")', 60_000n],
+    ['99,999 gas ("execution reverted")', 99_999n],
+  ])('names a wallet that pays for %s, with the cost, and is sent once after a top-up', async (_name, affordable) => {
+    const node = await chain({ deposit: 0n });
+    node.state.native = affordable * FEE;
+    const error = await node.refused();
+    expect(error).toMatchObject({ code: 'INSUFFICIENT_FUNDS', refusedWalletAddress: PAYER });
+    expect((error as Error).message).toBe('The node\'s primary wallet cannot pay for registering the Context Graph: '
+      + `insufficient funds for gas: balance ${affordable * FEE}, tx cost ${GAS_USED * FEE}`);
+    expect(classifyContextGraphRegistrationFailure(error)).toBe('definitive-failure');
+    expect(node.mined).toEqual([]);
+
+    node.state.native = GAS_USED * FEE;
+    await expect(node.register()).resolves.toMatchObject({ success: true, contextGraphId: 7n });
+    expect(node.mined).toEqual(['createContextGraph']);
+  });
+
+  it('says that TRAC is missing when the wallet is short of gas money as well', async () => {
+    const node = await chain({ deposit: 100n * TRAC });
+    Object.assign(node.state, { native: 60_000n * FEE, trac: 3n * TRAC, allowance: 100n * TRAC });
+    const error = await node.refused();
+    expect(error).toMatchObject({ code: 'INSUFFICIENT_FUNDS', refusedWalletAddress: PAYER, refusedForDeposit: true });
+    expect(enrichEvmError(error)).toBe('TooLowBalance');
+    expect(node.mined).toEqual([]);
   });
 
   it('leaves the same answer alone when the wallet has gas and the call is what fails', async () => {
