@@ -173,10 +173,10 @@ describe('RFC-64 unregistered authority seed fetch (agent)', () => {
     });
     vi.spyOn(receiver, 'isLocalFirstUnregisteredContextGraph').mockResolvedValue(false);
 
-    // Signing a join request records this node's join intent for the graph,
+    // Sending a join request records this node's join intent for the graph,
     // public or private, before any of its metadata or its seed is held here.
     const joiner = await receiver.registerAgent('joiner');
-    await receiver.signJoinRequest(contextGraphId, joiner.agentAddress);
+    receiver.rememberJoinIntent(contextGraphId, joiner.agentAddress);
     expect(Reflect.get(receiver, 'localApprovedAgentByCG').get(contextGraphId))
       .toBe(joiner.agentAddress.toLowerCase());
     if (sharedPrivateClaim) {
