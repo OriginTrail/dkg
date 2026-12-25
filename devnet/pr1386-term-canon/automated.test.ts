@@ -193,7 +193,7 @@ describe('PR #1386 — V10 leaf term canonicalization', () => {
       );
 
       const pub = await publishViaCli(node1, CONTEXT_GRAPH, path);
-      // publishViaCli already asserts status ∈ confirmed/finalized/tentative and
+      // publishViaCli already asserts status ∈ confirmed/finalized and
       // kaId > 0; pin to confirmed for a single-node CLI publish on devnet.
       expect(pub.status.toLowerCase()).toBe('confirmed');
       expect(pub.kaId ?? 0n).toBeGreaterThan(0n);

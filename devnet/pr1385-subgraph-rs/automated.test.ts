@@ -245,7 +245,7 @@ describe('PR #1385 — RS extraction reads named sub-graph KAs (live 6-node devn
         },
       );
       expect(
-        ['confirmed', 'finalized', 'tentative'],
+        ['confirmed', 'finalized'],
         `sub-graph publish status="${result.status}"\n${result.raw}`,
       ).toContain(result.status);
       expect(result.kaId, `sub-graph publish surfaced no "KA ID:"\n${result.raw}`).toBeDefined();

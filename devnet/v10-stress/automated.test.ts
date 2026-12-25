@@ -311,7 +311,7 @@ async function publishViaCli(
   // 'unknown'/failed status — or a missing id (e.g. a "KC ID:" → "KA ID:" output
   // rename that drifts past this regex after the KC→KA transition) — fails
   // loudly here instead of slipping through every caller as a green publish.
-  const publishOk = ['confirmed', 'finalized', 'tentative'];
+  const publishOk = ['confirmed', 'finalized'];
   expect(
     publishOk,
     `ka publish status="${result.status}", expected one of ${publishOk.join('/')}\n${result.raw}`,

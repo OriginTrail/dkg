@@ -212,7 +212,7 @@ async function publishFromCore(node: DevnetNode, name: string, contextGraphId = 
   // Greedy publish-outcome gate: exit 0 is not proof of a real publish. Pin a
   // known success status and a positive kaId so a failed/'unknown' status or a
   // missing "KA ID:" line fails here instead of passing as a green publish.
-  const publishOk = ['confirmed', 'finalized', 'tentative'];
+  const publishOk = ['confirmed', 'finalized'];
   expect(
     publishOk,
     `publish status="${status}", expected one of ${publishOk.join('/')}\n${result.raw}`,

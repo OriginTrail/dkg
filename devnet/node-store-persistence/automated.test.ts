@@ -362,7 +362,7 @@ describe('KA numbering is durable protocol state', () => {
       contextGraphId: contextGraphId!,
       inputFile,
     });
-    expect(['confirmed', 'finalized', 'tentative'], `publish status ${result.status}\n${result.raw}`).toContain(result.status);
+    expect(['confirmed', 'finalized'], `publish status ${result.status}\n${result.raw}`).toContain(result.status);
     expect(result.kaId, `publish surfaced no KA id\n${result.raw}`).toBeGreaterThan(0n);
 
     // The counter moved forward and is stored in the dashboard file (same file).

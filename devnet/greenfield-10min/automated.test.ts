@@ -212,7 +212,7 @@ async function publishViaCli(
   // rename that drifts past this regex after the KC→KA transition) — fails
   // loudly here instead of slipping through every caller as a green publish.
   // (helper returns `status` already lowercased)
-  const publishOk = ['confirmed', 'finalized', 'tentative'];
+  const publishOk = ['confirmed', 'finalized'];
   expect(
     publishOk,
     `ka publish status="${result.status}", expected one of ${publishOk.join('/')}\n${result.raw}`,

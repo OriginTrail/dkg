@@ -279,8 +279,7 @@ export interface KaLifecycleOptions {
  * suite keeps its own node/env/timeout mechanics — while this helper owns the
  * argument contract and the stdout contract (`Status:`, `KA ID:`, `Tx hash:`).
  * Throws on a non-zero exit of either step. Status/kaId ASSERTIONS stay with
- * callers: accepted statuses differ per scenario (e.g. tentative-tolerant
- * suites). `status` is returned lowercased; `kaId` is undefined when no
+ * callers. `status` is returned lowercased; `kaId` is undefined when no
  * "KA ID:" line was printed.
  */
 export async function runKaPublishLifecycle(
@@ -320,7 +319,8 @@ export async function runKaPublishLifecycle(
   };
 }
 
-const PUBLISH_OK = ['confirmed', 'finalized', 'tentative'];
+// A publish counts when the chain has it. A `tentative` one did not reach it.
+const PUBLISH_OK = ['confirmed', 'finalized'];
 let publishSeq = 0;
 
 export async function publishViaCli(
