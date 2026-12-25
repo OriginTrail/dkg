@@ -22,8 +22,11 @@ finish() {
   [ -z "$BAD" ]
 }
 start_devnet() {
+  # A machine that has just started can need more than the three seconds devnet.sh gives Docker, and nodes 3 and 4 then get no Blazegraph.
+  local i; for i in $(seq 1 40); do timeout 10 docker info > /dev/null 2>&1 && break; sleep 3; done
   timeout --kill-after=60 1800 ./scripts/devnet.sh start 6 2>&1 | mask > "$OUT/devnet-start.log"
   [ "${PIPESTATUS[0]}" = 0 ] || { note "the devnet did not start"; tail -25 "$OUT/devnet-start.log"; BAD="$BAD start"; finish; exit 1; }
+  grep -q 'nodes 3-4: blazegraph' "$OUT/devnet-start.log" || note "ATTENTION: nodes 3 and 4 run without Blazegraph"
   note "devnet up: $(grep -oE 'node[0-9]+.{0,40}(oxigraph-server|blazegraph|sparql-http)' "$OUT/devnet-start.log" | sort -u | head -6 | tr '\n' ';')"
 }
 SHOW='RESULT|WRONG|REFUSED|missed|FAIL|XPASS|✗|×|Tests |=== SUMMARY|\[#[0-9]+\]|DIFFERENT|NO ANSWER|AssertionError|Error:'
@@ -76,8 +79,20 @@ case $PHASE in
   starts) start_devnet; live starts-live 4800 --tree "$ROOT" --expect fixed;;
   restarts) start_devnet; restarts;;
   hub) start_devnet; run hub-rotation-probe 1500 bash ./scripts/devnet-probe-hub-rotation.sh;;
+  # Who writes first into somebody else's new public graph, and how long until that write is taken?
+  first-write) start_devnet; live first-write-live 1320 --tree "$ROOT"; mkdir -p "$OUT/nodes/node7"; [ -f "$ROOT/out/node7-daemon.log" ] && mask < "$ROOT/out/node7-daemon.log" > "$OUT/nodes/node7/daemon.log";;
   # The same check on a network with a dozen graphs, after many Hub events, with every answer that isn't a 200 written down.
   hub-load|hub-load-2) start_devnet; live hub-live 1800 --tree "$ROOT"; run hub-rotation-probe 1500 bash ./scripts/devnet-probe-hub-rotation.sh;;
+  # The check failed twice right after the sharing suite: the same order here, with every answer written down.
+  after-sharing*)
+    start_devnet; run issue-3251-member-sharing 5400 env API_PORT_BASE=${API_PORT_BASE:-9201} node ./scripts/devnet-test-issue-3251-member-sharing.mjs
+    live hub-live 1800 --tree "$ROOT" --graphs 0 --rotations 5 --rounds 24; run hub-rotation-probe 1500 bash ./scripts/devnet-probe-hub-rotation.sh;;
+  # All suites before it, and my questions in the check's own place.
+  after-suites*)
+    start_devnet; export OUT SKIP_SOAK=1 SKIP_UI=1; cp scripts/devnet-probe-hub-rotation.sh scripts/devnet-probe-hub-rotation.original.sh; cp "$LIVE/hub-check-in-suites.sh" scripts/devnet-probe-hub-rotation.sh; chmod +x scripts/devnet-probe-hub-rotation.sh
+    run comprehensive 19000 env RESULTS_DIR="$OUT/comprehensive" ./scripts/devnet-comprehensive.sh
+    grep -E '^\|' "$OUT/comprehensive/REPORT.md" 2>/dev/null | tee -a "$OUT/results.txt"
+    grep -E "slow:|event [0-9]+:|slowest:|all:|RESULT|FAIL|lost readable" "$OUT/hub-live-in-suites.log" "$OUT/probe-in-suites.log" 2>/dev/null | cut -c1-300 | tee -a "$OUT/results.txt";;
   ports)
     # Another program holds port 9210, as it does on some computers: the suite's node 10 has to take another one.
     node -e "require('node:net').createServer().listen(9210, '127.0.0.1')" & HOLDER=$!; sleep 1
