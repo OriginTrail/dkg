@@ -148,7 +148,8 @@ Small direct fixes with parent-shell tests:
   invalid observations to zero.
 - `devnet-probe-cg-phonebook.sh`: every COUNT observation validates transport,
   envelope, alias `n`, row cardinality and integer term. A valid zero for one
-  node's profile on another is asked again up to a limit, and then fails.
+  node's profile on another is asked again up to a limit, and then fails. On an
+  Edge it is also the starting point: the Edge then has to fetch the profile.
 - `devnet-test-invite-flow.sh`: outsider API visibility check no longer turns an
   API error into empty bindings. Its separate physical store checks remain.
 
