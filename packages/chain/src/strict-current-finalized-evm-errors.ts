@@ -1,6 +1,7 @@
 import { CurrentFinalizedEvmCallErrorV1 } from './current-finalized-evm-read-profile.js';
 
 const ANCHOR_DEPENDENT_RESOURCE_LIMITS_V1 = new WeakSet<object>();
+const RATE_LIMITED_V1 = new WeakSet<object>();
 const AUTHENTICATED_REVERT_DATA_V1 = new WeakMap<CurrentFinalizedEvmCallErrorV1, string>();
 
 /** Package-internal evidence available only for errors minted by this transport. */
@@ -16,6 +17,17 @@ export function unavailable(message: string, cause?: unknown): CurrentFinalizedE
     message,
     cause === undefined ? undefined : { cause },
   );
+}
+
+/** The endpoint works but was asked too fast (HTTP 429): the same request may be sent again a little later. */
+export function rateLimited(message: string): CurrentFinalizedEvmCallErrorV1 {
+  const error = unavailable(message);
+  RATE_LIMITED_V1.add(error);
+  return error;
+}
+
+export function isRateLimited(error: unknown): boolean {
+  return error instanceof CurrentFinalizedEvmCallErrorV1 && RATE_LIMITED_V1.has(error);
 }
 
 export function timedOut(message: string): CurrentFinalizedEvmCallErrorV1 {
