@@ -150,7 +150,7 @@ describe('knowledge asset share-errors', () => {
     if (kind === 'before-admission') expect(body.recoveryJobId).toBeUndefined();
     else expect(body).toMatchObject({ recoveryJobId: expect.any(String),
       recoveryState: kind === 'pending' ? 'pending' : 'inspection-required', retryable: kind === 'pending' });
-    if (kind !== 'terminal') expect(body).toMatchObject({ created: true, partial: true, failedPhase: 'swm-share' });
+    if (kind !== 'terminal') expect(body).toMatchObject({ created: true, partial: true, failedPhase: 'swm-share', sealed: true, publishReady: false });
   });
 
   it('preserves retryable share metadata in a one-shot 207 without repeating creation', async () => {
