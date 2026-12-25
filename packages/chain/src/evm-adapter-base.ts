@@ -50,6 +50,7 @@ import type {
 } from './chain-adapter.js';
 import { HubResolutionCache } from './hub-resolution-cache.js';
 import { SignerTxSerializer } from './signer-tx-serializer.js';
+import { SentNonces } from './sent-nonces.js';
 import { floorPublishTokenAmount, withSpan, getMetrics } from '@origintrail-official/dkg-core';
 import { loadAbi } from './evm-adapter-abi.js';
 import { errorCode, errorMessage, errorStatus, enrichEvmError, isCausedByRemoteSigner, isHubStaleError, isInsufficientFundsError, InsufficientPublisherFundsError, PcaFundingUnknownError, formatNoFundedPublisherWalletMessage, type PublisherWalletBalance } from './evm-adapter-errors.js';
@@ -667,15 +668,15 @@ export class EVMChainAdapterBase {
    * confirm) per operational wallet. The round-robin pool can route two
    * concurrent writes to the same wallet; without this they each read the
    * same `pending` nonce before either broadcasts and the second reverts
-   * `Nonce too low` (OriginTrail/dkg#953). Cross-wallet concurrency is
-   * preserved.
-   */
-  /**
+   * `Nonce too low` (OriginTrail/dkg#953). Other wallets stay concurrent.
+   *
    * GH#1574 — configured in the constructor once `receiptTimeoutMs` is known.
    * Health is based on time since meaningful progress; the receipt deadline is
    * only a floor for the observational threshold and never cancels the holder.
    */
   protected readonly signerTxSerializer: SignerTxSerializer;
+
+  private readonly sentNonces = new SentNonces();
 
   /**
    * Lowercased addresses of operational wallets CONFIRMED registered on-chain
@@ -2005,6 +2006,7 @@ export class EVMChainAdapterBase {
     // stays bounded. A stuck transaction's same-nonce replacement is the
     // receipt wait's own, bounded step (stuck-transaction-recovery.ts).
     await this.broadcastSignedTransactionWithRetries(signedTx, txHash, label);
+    if (speedUp) this.sentNonces.accepted(speedUp.signer.address, speedUp.nonce);
     const recovery = speedUp && this.createStuckTransactionRecovery({
       signer: speedUp.signer,
       signedTx,
@@ -2036,10 +2038,8 @@ export class EVMChainAdapterBase {
    * #953: the round-robin signer pool can route two concurrent writes to the
    * SAME wallet. Without serialization both `populateTransaction` calls read
    * the same `pending` nonce before either is broadcast, so the second tx
-   * reverts `Nonce too low` on chain and the publish degrades to a tentative
-   * `kaId:0`. Holding the per-wallet lock until the prior tx is mined keeps
-   * the nonce monotonic; cross-wallet writes are unaffected (different keys
-   * run concurrently).
+   * is refused as `Nonce too low`. Holding the per-wallet lock until an endpoint
+   * accepts the prior tx keeps the nonce monotonic; other wallets run concurrently.
    *
    * `buildSignedTx` runs INSIDE the lock so the nonce read can't race a
    * concurrent same-wallet send. `onBroadcast` is the durable WAL checkpoint:
@@ -2094,6 +2094,7 @@ export class EVMChainAdapterBase {
         preBroadcastTxHash,
         `V10 ${label}`,
       );
+      this.sentNonces.accepted(signer.address, nonce);
       ctx.markProgress();
       try {
         await onBroadcastAccepted?.({ txHash: preBroadcastTxHash, nonce });
@@ -2130,12 +2131,9 @@ export class EVMChainAdapterBase {
   }
 
   /**
-   * Thin delegator to `this.rpcFailover.prepareTransaction` — the per-endpoint
-   * preparation loop (which runs `prepareSignerTransaction` through the injected
-   * hook). Called by `prepareV10WithAllowanceRecovery` (the `forcedReapprove`
-   * latch owner) and `sendContractTransaction`, whose callers sign the prepared
-   * tx once afterwards. STRICTLY pre-signing — the caller owns the
-   * signature, the WAL split and the broadcast.
+   * `this.rpcFailover.prepareTransaction`, the per-endpoint preparation loop (it
+   * runs `prepareSignerTransaction`), at a nonce not behind what this node sent
+   * (sent-nonces.ts). STRICTLY pre-signing: the caller owns signature, WAL and broadcast.
    */
   protected async prepareAcrossProviders(
     contract: Contract,
@@ -2145,7 +2143,9 @@ export class EVMChainAdapterBase {
     label: string,
     opts?: GasLimitBufferOptions,
   ): Promise<PreparedTransaction> {
-    return this.rpcFailover.prepareTransaction(contract, method, args, signer, label, opts);
+    const prepared = await this.rpcFailover.prepareTransaction(contract, method, args, signer, label, opts);
+    return this.sentNonces.catchUp(prepared, label,
+      (atLeast) => this.rpcFailover.pendingNonce(signer.address, `${label} pending nonce`, atLeast));
   }
 
   /**

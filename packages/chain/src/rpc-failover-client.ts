@@ -450,9 +450,8 @@ export class RpcFailoverClient {
     opts?: GasLimitBufferOptions,
   ): Promise<PreparedTransaction> {
     const canonical = this.getEndpoints();
-    // 'nonceWrite': the state machine starts a fresh-nonce populate on a backend
-    // ONLY if a prior populate proved it (else canonical primary-first = the
-    // authoritative nonce source) — the nonce-staleness guard.
+    // 'nonceWrite', the nonce-staleness guard: a populate starts on a backend ONLY if a
+    // prior write proved it, else primary-first (the authoritative nonce source).
     const attempts = this.stickiness.attempts(canonical, 'nonceWrite');
     let lastRetryable: unknown;
     for (let i = 0; i < attempts.length; i += 1) {
@@ -524,9 +523,8 @@ export class RpcFailoverClient {
           `${label} signer population via RPC #${i + 1}`,
           () => this.prepareForSigning(rpcSigner, populated),
         );
-        // Prepared (nonce read) on this endpoint → 'nonceWrite' marks it WRITE-proven
-        // (nonce-safe) so it's preferred for the read-your-write ops that follow (the
-        // caller's broadcast + receipt + confirming re-reads) AND for subsequent populates.
+        // Prepared (nonce read) on this endpoint → 'nonceWrite' marks it WRITE-proven, so it's preferred for the
+        // caller's broadcast, receipt and confirming re-reads AND for subsequent populates.
         attempt.recordSuccess();
         noteRpcServed(`${label} preparation`, endpoint.rpcUrl, { mode: 'read', key: this.servedWriteKey('tx-preparation') });
         return { transaction, signer: rpcSigner };
@@ -565,25 +563,27 @@ export class RpcFailoverClient {
   }
 
   /**
-   * A wallet's pending nonce, read where a write's preparation reads its nonce: in the 'nonceWrite' order, so on a
-   * write-proven backend first. A caller deciding whether a nonce is still free sees the mempool its writes reach.
-   * Read only: no outcome is recorded, so it never moves the preference.
+   * A wallet's pending nonce, read where a write's preparation reads its nonce: in the 'nonceWrite' order, which it never
+   * moves. The first answer that has reached `atLeast`, or the first of all when every endpoint is behind it.
    */
-  async pendingNonce(address: string, label: string): Promise<number> {
+  async pendingNonce(address: string, label: string, atLeast = 0): Promise<number> {
     const attempts = this.stickiness.attempts(this.getEndpoints(), 'nonceWrite');
     let lastRetryable: unknown = new Error(`${label}: no RPC endpoint`);
-    for (let i = 0; i < attempts.length; i += 1) {
-      const { endpoint } = attempts[i];
+    let first: number | undefined;
+    for (const [i, { endpoint }] of attempts.entries()) {
       try {
         const provider = await this.providerForAttempt(endpoint, RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS, `${label} chainId validation via RPC #${i + 1}`);
-        return await withRpcRequestTimeout<number>(RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS, `${label} via RPC #${i + 1}`,
+        const count = await withRpcRequestTimeout<number>(RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS, `${label} via RPC #${i + 1}`,
           () => provider.getTransactionCount(address, 'pending'));
+        if (count >= atLeast) return count;
+        first ??= count;
       } catch (err) {
         if (!isRpcEndpointFailoverEligible(err)) throw err;
         lastRetryable = err;
       }
     }
-    throw lastRetryable;
+    if (first === undefined) throw lastRetryable;
+    return first;
   }
 
   /**
