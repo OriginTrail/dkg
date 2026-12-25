@@ -11,6 +11,8 @@ mask() { sed -E '/[Tt]oken:|[Bb]earer /d'; }
 save_logs() {
   local n b f; for n in .devnet/node[0-9]*; do [ -d "$n" ] || continue; b=${n##*/}; mkdir -p "$OUT/nodes/$b"
     for f in "$n"/daemon.log*; do [ -f "$f" ] && mask < "$f" > "$OUT/nodes/$b/${f##*/}"; done; done
+  # Suites that add nodes of their own keep those nodes' logs in a folder of their run.
+  find .devnet -mindepth 2 -maxdepth 6 -type f \( -name 'daemon.log*' -o -name '*.log' \) -not -path '.devnet/node[0-9]*' -not -path '.devnet/hardhat/*' 2>/dev/null | head -80 | while read -r f; do b=${f#.devnet/}; mkdir -p "$OUT/nodes/$(dirname "$b")"; mask < "$f" > "$OUT/nodes/$b"; done
   for f in deploy.log deploy-1.log; do [ -f ".devnet/hardhat/$f" ] && mkdir -p "$OUT/nodes/chain" && cp ".devnet/hardhat/$f" "$OUT/nodes/chain/"; done; return 0
 }
 finish() {
@@ -60,6 +62,7 @@ case $PHASE in
   assets) start_devnet; run ka-lifecycle-cli 2400 pnpm test:devnet:ka-lifecycle-cli; run pr1385-subgraph-rs 1800 pnpm test:devnet:pr1385-subgraph-rs;;
   funds) start_devnet; live funds-live 2400 --tree "$ROOT" --expect fixed; run issue-1573-fundability 900 ./scripts/devnet-test-issue-1573-publish-fundability.sh;;
   late) start_devnet; live late-publish-live 2700 --tree "$ROOT" --expect fixed; run issue-1562-receipt-timeout 900 ./scripts/devnet-test-issue-1562-receipt-timeout.sh;;
+  receipt) start_devnet; for i in 1 2 3; do run issue-1562-receipt-timeout-$i 900 ./scripts/devnet-test-issue-1562-receipt-timeout.sh; done;;
   sync-proof) start_devnet; run public-cg-sync-proof 3000 env DEVNET_DIR=.devnet API_PORT_BASE=9201 NUM_NODES=6 SKIP_OUTAGE=1 node devnet/public-cg-sync-proof/proof.mjs;;
   promotion) start_devnet; run one-graph-promotion 5400 node ./scripts/devnet-test-one-graph-promotion.mjs;;
   peers) start_devnet; run core-peers-features 3600 pnpm test:devnet:core-peers-features --reporter=default;;
