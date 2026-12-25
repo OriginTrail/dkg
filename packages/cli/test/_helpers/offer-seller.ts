@@ -35,13 +35,16 @@ class OfferChain extends MockChainAdapter {
   updates = 0;
   /** What the next update meets in place of a confirmation. */
   failNext: Error | undefined;
+  /** The hash that the next update signs before it meets `failNext`. */
+  signNext: string | undefined;
   constructor() { super('mock:31337', wallet.address); }
   override async getEvmChainId() { return 31337n; }
   override async getKnowledgeAssetsLifecycleAddress() { return `0x${'11'.repeat(20)}`; }
   async getKnowledgeAssetOwner() { return wallet.address; }
-  override async updateKnowledgeCollectionV10() {
+  override async updateKnowledgeCollectionV10(params: Parameters<MockChainAdapter['updateKnowledgeCollectionV10']>[0]) {
     const failure = this.failNext;
-    this.failNext = undefined;
+    if (this.signNext) await params.onBroadcast?.({ txHash: this.signNext } as never);
+    this.failNext = this.signNext = undefined;
     if (failure) throw failure;
     this.updates += 1;
     return { success: true, hash: `0x${this.updates.toString(16).padStart(64, '0')}`, blockNumber: 1 + this.updates, txIndex: 0, publisherAddress: wallet.address };
