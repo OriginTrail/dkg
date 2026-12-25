@@ -26,8 +26,9 @@
 #          none of the second. One triple written after the removal that
 #          reaches M2, from whichever node, fails the test.
 #   6. The curator gives M1 a fresh sender key and M2 none.
-#   7. M2 asks the curator and M1 for the graph's shared memory and
-#      gets nothing.
+#   7. M2's node is told to fetch the graph's shared memory from the
+#      curator and from M1. It refuses by itself, as it reads the members
+#      from the chain: no request leaves it, and nothing arrives.
 #   8. (Sanity) Curator's own store has all 6 triples.
 #
 # Re-runnable: timestamp-suffixed CG id.
@@ -387,13 +388,13 @@ PY
 log "✓ curator gave M1 fresh epoch $POST_EPOCH and sent no post-revoke setup to M2"
 
 # ===========================================================================
-act "7. The removed member asks for the graph's shared memory and gets nothing"
+act "7. The removed member's node refuses to fetch the graph's shared memory"
 # ===========================================================================
 # M2's own node already refuses, as it reads the members from the chain, so no
 # request reaches the other nodes. What counts is that nothing arrives.
-rfc38_outsider_catchup "$M2_NODE" "$CG_ID" "$CURATOR_PEER" "M2, asking the curator,"
-rfc38_outsider_catchup "$M2_NODE" "$CG_ID" "$M1_PEER" "M2, asking M1,"
-assert_m2_store "after asking the curator and M1"
+rfc38_outsider_catchup "$M2_NODE" "$CG_ID" "$CURATOR_PEER" "M2, told to ask the curator,"
+rfc38_outsider_catchup "$M2_NODE" "$CG_ID" "$M1_PEER" "M2, told to ask M1,"
+assert_m2_store "after both fetches"
 
 log ""
 log "================================================================"
@@ -404,5 +405,5 @@ log "  Pre-revoke:        3 triples; all 3 members could read."
 log "  Revoked:           M2 ($M2_AGENT)"
 log "  Post-revoke:       3 NEW triples; M1 reads all 6."
 log "  Encryption-side:   ✓ curator rotated epoch for M1 without setting up M2."
-log "  Removed member:    holds the 3 triples from before, none from after; its requests got nothing."
+log "  Removed member:    holds the 3 triples from before, none from after; its own node refuses to fetch more."
 log "================================================================"

@@ -13,8 +13,9 @@
 # then the curator goes offline. We then assert:
 #
 #   (a) The members still hold the batch, and a node that is not a member
-#       gets nothing of it, even when it keeps a member list of its own
-#       that names it: the graph's members are those on the chain.
+#       gets nothing of it, before and after the publish, even when it keeps
+#       a member list of its own that names it: the graph's members are
+#       those on the chain.
 #   (b) For an OPEN publishPolicy CG, a non-curator member can call
 #       /api/knowledge-assets/<name>/vm/publish to finish the path to VM without
 #       the curator coming back online.
@@ -31,7 +32,8 @@
 #   4. M1 + M2 confirm they still have the 4 triples (no regression);
 #      N1, not a member, asks for the batch and gets none of it.
 #   5. M1 (non-curator) calls /api/knowledge-assets/<name>/vm/publish. Must
-#      succeed: status=confirmed + a txHash.
+#      succeed: status=confirmed + a txHash. N1 asks again and still has
+#      none of the batch.
 #   6. Outsider (N1) fetches the on-chain KC and verifies the
 #      merkleRoot decodes; this proves the publish landed without
 #      the curator's continued participation.
@@ -334,23 +336,39 @@ act "4b. A node that is not a member gets nothing of the batch"
 OUTSIDER_AGENT=$(api_call "$OUTSIDER_NODE" GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
 ALLOWED_LOCAL='["'"$CURATOR_AGENT"'", "'"$M1_AGENT"'", "'"$M2_AGENT"'", "'"$OUTSIDER_AGENT"'"]'
 log "Not a member: $OUTSIDER_AGENT (node $OUTSIDER_NODE)"
-# Its own node may accept or refuse this local record; neither makes it a member.
-api_call "$OUTSIDER_NODE" POST /api/context-graph/create "$(cat <<EOF
+# Its own node keeps this record; it doesn't make the node a member.
+CREATE_LOCAL=$(api_call "$OUTSIDER_NODE" POST /api/context-graph/create "$(cat <<EOF
 { "id": "$CG_ID", "name": "curator-offline ${STAMP} (not a member)",
   "accessPolicy": 1, "publishPolicy": 1, "allowedAgents": $ALLOWED_LOCAL }
 EOF
-)" >/dev/null || true
+)")
+[ "$(parse_json "$CREATE_LOCAL" '.created' || true)" = "$CG_ID" ] \
+  || fail "node $OUTSIDER_NODE did not keep its own member list, so asking with one is untested: $CREATE_LOCAL"
 stored_batch_rows() {
   devnet_storage_query "$DEVNET_DIR" "$(node_port "$1")" \
     "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?s), \"urn:com:${STAMP}/\")) }" s rows \
     || fail "node $1's store gave no valid answer"
 }
-for _ in 1 2 3 4 5; do count_triples "$OUTSIDER_NODE" >/dev/null; done
-MEMBER_ROWS=$(stored_batch_rows "$M1_NODE")
-[ "$MEMBER_ROWS" -ge 4 ] || fail "M1's store shows $MEMBER_ROWS rows of the batch, expected 4: this look can't prove an absence"
-OUTSIDER_ROWS=$(stored_batch_rows "$OUTSIDER_NODE")
-[ "$OUTSIDER_ROWS" -eq 0 ] || fail "node $OUTSIDER_NODE is not a member and stores $OUTSIDER_ROWS rows of the batch"
-log "✓ M1 stores $MEMBER_ROWS rows of the batch, node $OUTSIDER_NODE none after five requests"
+# Node 1 asks all its peers for the batch until five requests were answered,
+# then its store is read. M1's store shows that this look finds the batch.
+outsider_asks_and_has_none() {
+  local stage="$1" answered=0 answer="" member_rows outsider_rows
+  for _ in $(seq 1 15); do
+    answer=$(api_call "$OUTSIDER_NODE" POST /api/shared-memory/catchup "{\"contextGraphId\":\"$CG_ID\"}") || answer="no answer"
+    if printf '%s' "$answer" | jq -e '.error == null and (.peersAttempted | type) == "number"' >/dev/null 2>&1; then
+      answered=$((answered + 1))
+    fi
+    [ "$answered" -lt 5 ] || break
+    sleep 1
+  done
+  [ "$answered" -eq 5 ] || fail "$stage: only $answered of 15 requests of node $OUTSIDER_NODE were answered, the last: $answer"
+  member_rows=$(stored_batch_rows "$M1_NODE")
+  [ "$member_rows" -ge 4 ] || fail "$stage: M1's store shows $member_rows rows of the batch, expected 4: this look can't prove an absence"
+  outsider_rows=$(stored_batch_rows "$OUTSIDER_NODE")
+  [ "$outsider_rows" -eq 0 ] || fail "$stage: node $OUTSIDER_NODE is not a member and stores $outsider_rows rows of the batch"
+  log "✓ $stage: M1 stores $member_rows rows of the batch, node $OUTSIDER_NODE none after $answered answered requests"
+}
+outsider_asks_and_has_none "before the publish"
 
 # ===========================================================================
 act "5. M1 (non-curator) publishes to VM with the curator still offline"
@@ -367,6 +385,7 @@ fi
 PUBLISHED=$(devnet_publish_root_count)
 [ "$PUBLISHED" = 4 ] || fail "M1 published $PUBLISHED assets, expected 4"
 log "✓ M1 published all 4 assets to VM without curator, the last: kaId=$KC tx=$TX"
+outsider_asks_and_has_none "after the publish"
 
 # ===========================================================================
 act "6. Outsider verifies the published KC's merkleRoot exists on chain"
@@ -391,5 +410,5 @@ log "  Curated CG:    $CG_ID  (onChainId=$ON_CHAIN_ID, publishPolicy=open)"
 log "  Triples in:    4 (M1-written named KA, gossiped to members)"
 log "  Curator:       SIGTERMed before publish"
 log "  M1 published:  kaId=$KC tx=$TX merkleRoot=$MERKLE_ROOT"
-log "  Outsider:      observed merkleRoot on chain"
+log "  Outsider:      observed merkleRoot on chain, stores nothing of the batch"
 log "================================================================"
