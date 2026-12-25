@@ -4,7 +4,9 @@
  * `scripts/devnet.sh start` is required.
  */
 import { test, expect } from '../../fixtures/base.js';
-import { devnetApiFetch, waitForDevnetStatus, requireDevnetPrecondition, requireDevnetNode } from '../../helpers/devnet.js';
+import { waitForDevnetStatus, requireDevnetNode } from '../../helpers/devnet.js';
+import { buildTestQuads, createWmAssertion } from '../../helpers/devnet-publish.js';
+import { PRIMARY_CG } from '../../helpers/real-node.js';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -14,50 +16,31 @@ test.beforeAll(async () => {
 });
 
 test.describe('Publishing lifecycle (devnet)', () => {
-  test('UI loads real Context Graphs from devnet daemon', async ({ shell, leftPanel, page }) => {
+  test('UI loads the devnet graph from the daemon', async ({ shell, leftPanel }) => {
     await shell.goto();
-    await page.waitForTimeout(2000);
-    const names = await leftPanel.getProjectNames();
-    expect(names.length).toBeGreaterThan(0);
+    await expect.poll(() => leftPanel.getProjectNames(), {
+      message: 'context graphs in the left panel', timeout: 20_000,
+    }).toContainEqual(expect.stringContaining(PRIMARY_CG));
   });
 
-  test('operations view shows publish operations after devnet activity', async ({ shell, leftPanel, page }) => {
+  test('operations view shows a finished publish', async ({ shell, leftPanel, page }) => {
+    // global-setup publishes one entity through this node before any spec runs.
     await shell.goto();
     await leftPanel.openObservability();
     await expect(page.getByRole('heading', { name: 'Observability' })).toBeVisible();
-    // Devnet may or may not have operations — assert the view loads without crash.
-    await expect(page.locator('.v10-me-error')).toBeHidden();
+    await page.getByTitle('Filter by operation type').selectOption('publish');
+    const row = page.locator('table tbody tr').filter({ hasText: /publish/i }).filter({ hasText: 'Done' });
+    await expect(row.first()).toBeVisible({ timeout: 20_000 });
   });
 
   test('API publish endpoint accepts WM assertion create', async () => {
-    const cgs = await devnetApiFetch('/api/context-graphs');
-    expect(cgs.ok).toBe(true);
-    const body = (await cgs.json()) as { contextGraphs: Array<{ id: string; name: string }> };
-    const cg = body.contextGraphs[0];
-    requireDevnetPrecondition(test, !cg, 'No context graphs on devnet');
-
     const stamp = Date.now();
-    const res = await devnetApiFetch('/api/knowledge-assets', {
-      method: 'POST',
-      body: JSON.stringify({
-        contextGraphId: cg.id,
-        name: `e2e-ui-${stamp}`,
-        quads: [
-          {
-            subject: `urn:e2e:ui:entity:${stamp}`,
-            predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
-            object: 'http://dkg.io/ontology/core/Entity',
-          },
-          {
-            subject: `urn:e2e:ui:entity:${stamp}`,
-            predicate: 'http://www.w3.org/2000/01/rdf-schema#label',
-            object: `"E2E UI Entity ${stamp}"`,
-          },
-        ],
-        finalize: true,
-        alsoShareSwm: false,
-      }),
+    const res = await createWmAssertion({
+      contextGraphId: PRIMARY_CG,
+      name: `e2e-ui-${stamp}`,
+      quads: buildTestQuads(PRIMARY_CG, stamp, `E2E UI Entity ${stamp}`),
+      alsoShareSwm: false,
     });
-    expect(res.ok).toBe(true);
+    expect(res.ok, `WM create failed: ${res.status} ${res.body}`).toBe(true);
   });
 });

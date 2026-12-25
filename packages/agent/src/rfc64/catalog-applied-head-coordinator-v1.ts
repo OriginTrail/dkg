@@ -146,6 +146,9 @@ async function createFinalizedVmAppliedHeadLifecycleV1(
   return Object.freeze({
     kind: 'rfc64-public-catalog-native-applied-head-lifecycle-v1',
     transaction,
+    ...(finalizedVmTransaction.supersededKaIds === undefined
+      ? {}
+      : { supersededKaIds: finalizedVmTransaction.supersededKaIds }),
     afterAppliedHead: async (committedHead) => {
       if (!vmTransactionCommitted) {
         throw new Error(
