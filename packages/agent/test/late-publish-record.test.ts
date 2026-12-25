@@ -569,6 +569,26 @@ describe('a first publish whose transaction is mined after the wait for it ended
       node.agent.preflightQueuedKnowledgeAssetVmPublishExecution(request ?? await queued(node));
     const waits = { code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' };
 
+    it('is finished by its job when the transaction is mined after ten minutes', async () => {
+      const { sealed, ...node } = await timedOutPublish();
+      chain.answers.set(txHash, { status: 'pending-mempool' });
+      const start = 1_000_000;
+      let now = start;
+      const queue = new TripleStoreAsyncLiftPublisher(store, { now: () => now, rand: () => 0.5, knowledgeAssetVmPublishHandler: {
+        preflight: async ({ request }) => node.agent.preflightQueuedKnowledgeAssetVmPublishExecution(request),
+        execute: async () => { throw new Error('nothing may be sent'); },
+      } });
+      const jobId = await queue.enqueueKnowledgeAssetVmPublish(await queued(node));
+      while (now < start + 600_000) {
+        const job = await queue.processNext('wallet');
+        expect(job).toMatchObject({ jobId, status: 'failed', failure: { code: 'workspace_unavailable' }, retries: { retryCount: 0 } });
+        now = job!.timestamps.nextRetryAt!;
+      }
+      chain.confirm(sealed);
+      expect(await queue.processNext('wallet')).toMatchObject({ jobId, status: 'finalized' });
+      await expectRecorded(node, sealed);
+    });
+
     it('waits while the transaction is open, and finds the asset published once it is mined', async () => {
       const { sealed, ...node } = await timedOutPublish();
       const request = await queued(node);
