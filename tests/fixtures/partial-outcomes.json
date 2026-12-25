@@ -1,0 +1,116 @@
+{
+  "_comment": "What the daemon answers when a Knowledge Asset operation is done in part, and what an agent is told about it. The MCP, OpenClaw and Hermes adapters keep their own code for this (see share-seal-warnings.json); each adapter's tests give it these answers and compare its reply. The daemon's own tests compare the answers with the routes (partialDurableShareFailure and confirmedCatalogObligationResponse in packages/cli/src/daemon/routes).",
+  "oneShotShare": [
+    {
+      "case": "the share is still running",
+      "httpStatus": 503,
+      "running": true,
+      "answer": {
+        "created": true,
+        "name": "notes",
+        "assertionUri": "did:dkg:context-graph:team/assertion/0x1111111111111111111111111111111111111111/notes",
+        "alreadyExists": false,
+        "status": "wm-sealed",
+        "written": 1,
+        "merkleRoot": "0x3434343434343434343434343434343434343434343434343434343434343434",
+        "authorAddress": "0x1111111111111111111111111111111111111111",
+        "sealed": true,
+        "publishReady": false,
+        "code": "PROMOTE_POST_COMMIT_FAILURE",
+        "error": "A promote post-commit step failed after Shared Memory was committed",
+        "retryAction": "resume_existing_knowledge_asset",
+        "retryPhase": "swm-share",
+        "contextGraphId": "team",
+        "retryKnowledgeAssetName": "notes",
+        "retryable": true,
+        "recoveryJobId": "promote-7f3a",
+        "recoveryState": "pending",
+        "recoveryStatusUrl": "/api/knowledge-assets/swm/share-jobs/promote-7f3a",
+        "partial": true,
+        "phase": "swm-share",
+        "failedPhase": "swm-share"
+      },
+      "reply": "Created and sealed knowledge asset 'notes' in 'team'. Its share to Shared Working Memory is still running (A promote post-commit step failed after Shared Memory was committed); the node completes it by itself. Follow recovery job promote-7f3a with dkg ka share-job promote-7f3a or GET /api/knowledge-assets/swm/share-jobs/promote-7f3a. Don't create the asset again and don't publish it yet: call dkg_knowledge_asset_share with the same name, and publish once it says that the asset is shared."
+    },
+    {
+      "case": "the share's job has to be looked at",
+      "httpStatus": 503,
+      "running": false,
+      "answer": {
+        "created": true,
+        "name": "notes",
+        "assertionUri": "did:dkg:context-graph:team/assertion/0x1111111111111111111111111111111111111111/notes",
+        "alreadyExists": false,
+        "status": "wm-sealed",
+        "written": 1,
+        "merkleRoot": "0x3434343434343434343434343434343434343434343434343434343434343434",
+        "authorAddress": "0x1111111111111111111111111111111111111111",
+        "sealed": true,
+        "publishReady": false,
+        "code": "STORE_OPERATION_TIMEOUT",
+        "error": "Store operation timed out",
+        "outcome": "indeterminate",
+        "backend": "blazegraph",
+        "operation": "insert",
+        "retryable": false,
+        "recoveryJobId": "promote-7f3a",
+        "recoveryState": "inspection-required",
+        "recoveryStatusUrl": "/api/knowledge-assets/swm/share-jobs/promote-7f3a",
+        "partial": true,
+        "phase": "swm-share",
+        "failedPhase": "swm-share",
+        "retryAction": "retry_same_knowledge_asset",
+        "retryKnowledgeAssetName": "notes"
+      },
+      "reply": "Created and sealed knowledge asset 'notes' in 'team', but the node could not confirm its share to Shared Working Memory (Store operation timed out). Follow recovery job promote-7f3a with dkg ka share-job promote-7f3a or GET /api/knowledge-assets/swm/share-jobs/promote-7f3a. Don't create the asset again and don't publish it yet: call dkg_knowledge_asset_share with the same name, and publish once it says that the asset is shared."
+    },
+    {
+      "case": "the share has no job",
+      "httpStatus": 503,
+      "running": false,
+      "answer": {
+        "created": true,
+        "name": "notes",
+        "assertionUri": "did:dkg:context-graph:team/assertion/0x1111111111111111111111111111111111111111/notes",
+        "alreadyExists": false,
+        "status": "wm-sealed",
+        "written": 1,
+        "merkleRoot": "0x3434343434343434343434343434343434343434343434343434343434343434",
+        "authorAddress": "0x1111111111111111111111111111111111111111",
+        "sealed": true,
+        "publishReady": false,
+        "code": "SHARE_RECOVERY_UNAVAILABLE",
+        "error": "The share could not be recorded",
+        "retryable": true,
+        "partial": true,
+        "phase": "swm-share",
+        "failedPhase": "swm-share",
+        "retryAction": "retry_same_knowledge_asset",
+        "retryKnowledgeAssetName": "notes"
+      },
+      "reply": "Created and sealed knowledge asset 'notes' in 'team', but the node could not confirm its share to Shared Working Memory (The share could not be recorded). Don't create the asset again and don't publish it yet: call dkg_knowledge_asset_share with the same name, and publish once it says that the asset is shared."
+    }
+  ],
+  "publishCatalogPending": {
+    "httpStatus": 207,
+    "answer": {
+      "code": "CONFIRMED_CATALOG_OBLIGATION_PENDING",
+      "error": "Confirmed publication catalog obligation was not durably recorded; recovery is required",
+      "status": "confirmed",
+      "catalogObligationPending": true,
+      "txHash": "0xabababababababababababababababababababababababababababababababab",
+      "blockNumber": 42,
+      "confirmedTransaction": {
+        "txHash": "0xabababababababababababababababababababababababababababababababab",
+        "blockNumber": 42,
+        "txIndex": 0,
+        "kaId": "7",
+        "batchId": "7",
+        "startKAId": "7",
+        "endKAId": "7"
+      },
+      "retryAction": "repair_confirmed_catalog_evidence"
+    },
+    "warning": "The knowledge asset IS published on-chain and confirmed; only its entry in the context graph's catalog is still pending (Confirmed publication catalog obligation was not durably recorded; recovery is required). Do NOT publish it again. Keep this answer and pass it to the node operator: it holds what completes the entry."
+  }
+}

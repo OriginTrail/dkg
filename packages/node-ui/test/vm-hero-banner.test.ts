@@ -9,8 +9,9 @@ vi.mock('../src/ui/hooks/useVmReceiptSummary.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/ui/hooks/useVmReceiptSummary.js')>()),
   useVmReceiptSummary: () => ({ summary: null, loading: false, error: null }),
 }));
-import { LayerContent, VerifiableMemoryHeroBanner } from '../src/ui/views/project/components.js';
+import { LayerContent, SubGraphDetailView, VerifiableMemoryHeroBanner } from '../src/ui/views/project/components.js';
 import type { MemoryEntity } from '../src/ui/hooks/useMemoryEntities.js';
+import { ProjectProfileContext } from '../src/ui/hooks/useProjectProfile.js';
 
 function memoryEntity(uri: string, types: string[]): MemoryEntity {
   return {
@@ -222,5 +223,134 @@ describe('VerifiableMemoryHeroBanner', () => {
     expect(container.textContent).toContain('View full layer');
 
     await unmount();
+  });
+});
+
+describe('a memory layer that shows nothing is not called empty before it was read', () => {
+  beforeEach(() => {
+    (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+    document.body.innerHTML = '';
+    // The Graph tab asks the node about the graph; no answer comes, and none is needed here.
+    vi.stubGlobal('fetch', () => new Promise(() => {}));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['wm', 'Working Memory', 'items', 'No entities yet'],
+    ['wm', 'Working Memory', 'graph', 'No triples in Working Memory'],
+    ['wm', 'Working Memory', 'docs', 'No documents in this layer yet.'],
+    ['swm', 'Shared Working Memory', 'items', 'No entities yet'],
+    ['swm', 'Shared Working Memory', 'graph', 'No triples in Shared Working Memory'],
+    ['swm', 'Shared Working Memory', 'docs', 'No documents in this layer yet.'],
+    ['vm', 'Verifiable Memory', 'graph', 'No triples in Verifiable Memory'],
+    ['vm', 'Verifiable Memory', 'docs', 'No documents in this layer yet.'],
+  ] as const)('%s (%s), %s tab: loading, then unavailable with a retry, then empty', async (layer, title, activeTab, saysEmpty) => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const refresh = vi.fn();
+    const show = (status: 'loading' | 'error' | 'ok', read = { loading: status === 'loading', canRetry: true }) => act(async () => {
+      root.render(React.createElement(LayerContent, {
+        layer,
+        entities: [],
+        tripleCount: 0,
+        layerTriples: [],
+        contextGraphId: 'cg-unread',
+        memory: {
+          counts: { wm: 0, swm: 0, vm: 0, total: 0 },
+          ...read,
+          error: null,
+          layerStatus: { wm: status, swm: status, vm: status },
+          refresh,
+        } as any,
+        activeTab,
+        onTabChange: () => {},
+        onSelectEntity: () => {},
+      }));
+    });
+    const retry = () => [...container.querySelectorAll('button')].find(button => button.textContent === 'Retry');
+
+    await show('loading');
+    expect(container.textContent).toContain(`Loading ${title}…`);
+    expect(container.textContent).not.toContain(saysEmpty);
+
+    await show('error');
+    expect(container.textContent).toContain(`${title} status unavailable.`);
+    expect(container.textContent).not.toContain(saysEmpty);
+    await act(async () => { retry()!.click(); });
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await show('error', { loading: true, canRetry: true });
+    expect((retry() as HTMLButtonElement).disabled, 'while the retry runs').toBe(true);
+    await show('error', { loading: false, canRetry: false });
+    expect(retry(), 'when another read cannot help').toBeUndefined();
+    expect(container.textContent).toContain(`${title} status unavailable.`);
+
+    await show('ok');
+    expect(container.textContent).toContain(saysEmpty);
+    expect(container.textContent).not.toContain('status unavailable');
+    expect(retry()).toBeUndefined();
+
+    await act(async () => { root.unmount(); });
+    container.remove();
+  });
+});
+
+describe('a sub-graph page that shows nothing is not called empty before it was read', () => {
+  beforeEach(() => {
+    (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+    document.body.innerHTML = '';
+    vi.stubGlobal('fetch', () => new Promise(() => {}));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['items', 'No entities yet'],
+    ['graph', 'No triples in demo'],
+    ['docs', 'No documents in this layer yet.'],
+    ['timeline', 'No timeline values yet.'],
+  ] as const)('%s tab: loading, then the layer that failed, then empty', async (activeTab, saysEmpty) => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    // A profile with a time field, which is what gives a sub-graph its Timeline tab.
+    const profile = {
+      forSubGraph: () => ({ timelinePredicate: 'urn:p:created' }), forType: () => ({}), view: () => undefined,
+      chipsFor: () => [], savedQueryCatalogsFor: () => [], savedQueriesFor: () => [],
+    } as any;
+    const show = (wm: 'loading' | 'ok', swm: 'loading' | 'error' | 'ok') => act(async () => {
+      root.render(React.createElement(ProjectProfileContext.Provider, { value: profile }, React.createElement(SubGraphDetailView, {
+        slug: 'demo',
+        contextGraphId: 'cg-unread',
+        rawMemory: {
+          entities: new Map(), entityList: [], allTriples: [], graphTriples: [], trustMap: new Map(),
+          counts: { wm: 0, swm: 0, vm: 0, total: 0 }, loading: wm === 'loading', error: null, partial: false,
+          layerStatus: { wm, swm, vm: 'ok' }, canRetry: true, refresh: () => {},
+        } as any,
+        activeTab,
+        onTabChange: () => {},
+        onNodeClick: () => {},
+        onSelectEntity: () => {},
+      })));
+    });
+
+    await show('loading', 'loading');
+    expect(container.textContent).toContain('Loading Working Memory…');
+    expect(container.textContent).not.toContain(saysEmpty);
+
+    await show('ok', 'error');
+    expect(container.textContent).toContain('Shared Working Memory status unavailable.');
+    expect(container.textContent).not.toContain(saysEmpty);
+
+    await show('ok', 'ok');
+    expect(container.textContent).toContain(saysEmpty);
+
+    await act(async () => { root.unmount(); });
+    container.remove();
   });
 });

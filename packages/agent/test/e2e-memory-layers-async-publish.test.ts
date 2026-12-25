@@ -28,6 +28,8 @@ import {
   ENTITY_BASE,
   registerGraph,
   writeDraft,
+  reopenEmpty,
+  expectPublishedNames,
   shareReady,
   processIntent,
 } from './_helpers/memory-layers.js';
@@ -148,8 +150,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
 
     // UPDATE branch: reopen the published assertion, revise, promote - the second intent
     // resolves to the update rails.
-    const reopened = await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
-    expect(reopened.seeded).toBe(1);
+    await reopenEmpty(agent, CG_ID, name);
     await agent.assertion.write(CG_ID, name, [
       { subject: root, predicate: 'http://schema.org/name', object: '"Confirm Forward v2"' },
     ]);
@@ -180,6 +181,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     expect(updateHookForwarded).toBe(handlerHooks[1]);
     expect(updateFired).toHaveLength(1);
     expect(updateFired[0]).toMatch(/^0x[0-9a-f]+$/i);
+    await expectPublishedNames(agent, CG_ID, root, ['"Confirm Forward v2"']);
   }, 90_000);
 
   it('async VM publish executes the queued share snapshot after live SWM is drained', async () => {

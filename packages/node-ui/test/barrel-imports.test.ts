@@ -71,7 +71,8 @@ async function bundle(input: string, plugins: Plugin[], external: Array<string |
   return { loaded, modules: Object.keys(chunk.modules).sort(), rendered, code: chunk.code };
 }
 
-describe('direct barrel imports', () => {
+// Two builds of more than 600 modules take 3 to 5 s on a hosted runner that is busy with other files.
+describe('direct barrel imports', { timeout: 30_000 }, () => {
   it('imports each name from the module that defines it, keeping line numbers', () => {
     const code = "import {\n  one,\n  deux as d,\n} from 'pure-barrel';\nexport const value = one() + d;\n";
     const result = transform(code)!;
