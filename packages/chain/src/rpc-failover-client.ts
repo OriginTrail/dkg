@@ -44,10 +44,10 @@
  * telemetry have one owner.
  */
 
-
 import { type RpcReadDescriptor, createRpcReadDescriptor, type RpcReadDescriptorInput, type ReadOpts } from './rpc-read-descriptor.js';
 export { type RpcReadDescriptor, createRpcReadDescriptor, rpcReadDescriptor, type RpcReadDescriptorInput, type ReadOpts } from './rpc-read-descriptor.js';
 import { bufferedGasLimit, wantsGasLimitBuffer, type GasLimitBufferOptions } from './gas-limit-buffer.js';
+import { EndpointBehindError, type NonceWait } from './sent-nonces.js';
 import { JsonRpcProvider, Contract, ethers } from 'ethers';
 import type { EvmSigner } from './evm-signer.js';
 import { withSpan, getMetrics } from '@origintrail-official/dkg-core';
@@ -448,6 +448,7 @@ export class RpcFailoverClient {
     signer: EvmSigner,
     label: string,
     opts?: GasLimitBufferOptions,
+    nonceWait?: NonceWait, // passes over endpoints that are behind this wallet's own transactions
   ): Promise<PreparedTransaction> {
     const canonical = this.getEndpoints();
     // 'nonceWrite', the nonce-staleness guard: a populate starts on a backend ONLY if a
@@ -458,18 +459,17 @@ export class RpcFailoverClient {
       const attempt = attempts[i];
       const endpoint = attempt.endpoint;
       try {
-        const provider = await this.providerForAttempt(
-          endpoint,
-          RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS,
-          `${label} chainId validation via RPC #${i + 1}`,
-        );
+        const provider = await this.providerForAttempt(endpoint, nonceWait?.limit(RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS)
+          ?? RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS, `${label} chainId validation via RPC #${i + 1}`);
         const rpcSigner = this.rebindSigner(signer, provider);
+        const nonce = await nonceWait?.readNonce(rpcSigner, `${label} nonce via RPC #${i + 1}`, RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS);
         const connected = this.rebindContract(contract, rpcSigner) as any;
         const populated = await withRpcRequestTimeout<ethers.TransactionRequest>(
           RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS,
           `${label} transaction population via RPC #${i + 1}`,
           () => connected[method].populateTransaction(...args) as Promise<ethers.TransactionRequest>,
         );
+        if (nonce !== undefined) populated.nonce = nonce;
         if (wantsGasLimitBuffer(opts) && populated.gasLimit == null) {
           try {
             const est = (await withRpcRequestTimeout<bigint>(
@@ -529,7 +529,7 @@ export class RpcFailoverClient {
         noteRpcServed(`${label} preparation`, endpoint.rpcUrl, { mode: 'read', key: this.servedWriteKey('tx-preparation') });
         return { transaction, signer: rpcSigner };
       } catch (err) {
-        if (!isRpcEndpointFailoverEligible(err)) throw err;
+        if (!(err instanceof EndpointBehindError) && !isRpcEndpointFailoverEligible(err)) throw err;
         lastRetryable = err;
         attempt.recordFailure(); // de-prefer a failed backend
         if (i < attempts.length - 1) {
@@ -537,14 +537,12 @@ export class RpcFailoverClient {
         }
       }
     }
+    if (lastRetryable instanceof EndpointBehindError) throw lastRetryable;
     if (lastRetryable) noteRpcExhaustion(`${label} preparation`, canonical.map((e) => e.rpcUrl));
-    // Single provider → carry the code on a new error with the provider's own
-    // text (no second endpoint to name, so the message reads cleaner). Multiple
-    // providers → a host list plus that text. EITHER WAY the text passes through
-    // `hostOnlyRpcText`: ethers embeds the request URL in an HTTP-level error and
-    // a configured rpcUrl may carry an API key, while this message reaches HTTP
-    // clients (e.g. the create+publish 207 tail), logs and the publisher's
-    // persisted failure records. The original error stays reachable as `cause`.
+    // Single provider → the provider's own text; multiple → a host list plus that text. EITHER WAY it passes
+    // through `hostOnlyRpcText`: ethers embeds the request URL in an HTTP-level error and a configured rpcUrl may
+    // carry an API key, while this message reaches HTTP clients (e.g. the create+publish 207 tail), logs and the
+    // publisher's persisted failure records. The original error stays reachable as `cause`.
     const message = canonical.length <= 1
       ? hostOnlyRpcText(errorMessage(lastRetryable))
       : `${label} transaction preparation failed on all configured RPC endpoints ` +
@@ -563,27 +561,25 @@ export class RpcFailoverClient {
   }
 
   /**
-   * A wallet's pending nonce, read where a write's preparation reads its nonce: in the 'nonceWrite' order, which it never
-   * moves. The first answer that has reached `atLeast`, or the first of all when every endpoint is behind it.
+   * A wallet's pending nonce, read where a write's preparation reads its nonce: in the 'nonceWrite' order, so on a
+   * write-proven backend first. A caller deciding whether a nonce is still free sees the mempool its writes reach.
+   * Read only: no outcome is recorded, so it never moves the preference.
    */
-  async pendingNonce(address: string, label: string, atLeast = 0): Promise<number> {
+  async pendingNonce(address: string, label: string): Promise<number> {
     const attempts = this.stickiness.attempts(this.getEndpoints(), 'nonceWrite');
     let lastRetryable: unknown = new Error(`${label}: no RPC endpoint`);
-    let first: number | undefined;
-    for (const [i, { endpoint }] of attempts.entries()) {
+    for (let i = 0; i < attempts.length; i += 1) {
+      const { endpoint } = attempts[i];
       try {
         const provider = await this.providerForAttempt(endpoint, RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS, `${label} chainId validation via RPC #${i + 1}`);
-        const count = await withRpcRequestTimeout<number>(RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS, `${label} via RPC #${i + 1}`,
+        return await withRpcRequestTimeout<number>(RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS, `${label} via RPC #${i + 1}`,
           () => provider.getTransactionCount(address, 'pending'));
-        if (count >= atLeast) return count;
-        first ??= count;
       } catch (err) {
         if (!isRpcEndpointFailoverEligible(err)) throw err;
         lastRetryable = err;
       }
     }
-    if (first === undefined) throw lastRetryable;
-    return first;
+    throw lastRetryable;
   }
 
   /**

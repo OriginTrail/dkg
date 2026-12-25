@@ -2132,7 +2132,7 @@ export class EVMChainAdapterBase {
 
   /**
    * `this.rpcFailover.prepareTransaction`, the per-endpoint preparation loop (it
-   * runs `prepareSignerTransaction`), at a nonce not behind what this node sent
+   * runs `prepareSignerTransaction`), on an endpoint not behind what this node sent
    * (sent-nonces.ts). STRICTLY pre-signing: the caller owns signature, WAL and broadcast.
    */
   protected async prepareAcrossProviders(
@@ -2143,9 +2143,8 @@ export class EVMChainAdapterBase {
     label: string,
     opts?: GasLimitBufferOptions,
   ): Promise<PreparedTransaction> {
-    const prepared = await this.rpcFailover.prepareTransaction(contract, method, args, signer, label, opts);
-    return this.sentNonces.catchUp(prepared, label,
-      (atLeast) => this.rpcFailover.pendingNonce(signer.address, `${label} pending nonce`, atLeast));
+    return this.sentNonces.prepare(signer.address, label, (nonceWait) =>
+      this.rpcFailover.prepareTransaction(contract, method, args, signer, label, opts, nonceWait));
   }
 
   /**
