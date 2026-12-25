@@ -128,13 +128,31 @@ function isLocalAuthor(host: CatalogShareSealHost, author: string): boolean {
   return host.localAuthors().some((local) => knowledgeAssetAgentAddressesEqual(local, author));
 }
 
-/** The other authors whose seal for this name a catalog share brought to this node of the graph's curator. */
-export async function catalogShareAuthors(host: CatalogShareSealHost, asset: SharedAssetNameV1): Promise<string[]> {
+/**
+ * The other authors whose seal for this name a catalog share brought to this node of the graph's curator;
+ * with `only`, that author if they are one of them. Their seal is read by its exact name. All of them can
+ * only be found by going through the seals of the graph's catalog metadata.
+ */
+export async function catalogShareAuthors(
+  host: CatalogShareSealHost, asset: SharedAssetNameV1, only?: string,
+): Promise<string[]> {
+  const authors = only === undefined ? await namesakeAuthors(host.store, asset) : [only];
+  const others = authors.filter((author) => EVM_ADDRESS.test(author) && !isLocalAuthor(host, author));
+  if (others.length === 0) return [];
+  const complete: string[] = [];
+  for (const author of others) {
+    // `_meta` names authors in EIP-55 form, and so does the seal this node keeps from the catalog's.
+    if (await readCatalogShareAuthorSeal(host.store, asset, author)) complete.push(ethers.getAddress(author.toLowerCase()));
+  }
+  return complete.length > 0 && await host.isCuratorOf(asset.contextGraphId) ? complete : [];
+}
+
+async function namesakeAuthors(store: TripleStore, asset: SharedAssetNameV1): Promise<string[]> {
   const subjects = catalogSubjectsOfName(asset);
   if (subjects === undefined) return [];
   const { metaGraph, prefix, suffix } = subjects;
   // sparql-scan-allow: R4 -- exact catalog metadata graph and one bound seal predicate, fenced by the exact subject prefix and suffix of this name
-  const found = await host.store.query(
+  const found = await store.query(
     `SELECT DISTINCT ?s WHERE {
       GRAPH <${assertSafeIri(metaGraph)}> {
         ?s <${ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT}> ?root .
@@ -143,16 +161,8 @@ export async function catalogShareAuthors(host: CatalogShareSealHost, asset: Sha
       }
     }`, { source: 'agent.assertionAuthor.catalogScan' },
   );
-  const authors = (found.type === 'bindings' ? found.bindings : [])
-    .map((row) => row['s']!.slice(prefix.length, -suffix.length))
-    .filter((author) => EVM_ADDRESS.test(author) && !isLocalAuthor(host, author));
-  if (authors.length === 0 || !await host.isCuratorOf(asset.contextGraphId)) return [];
-  const complete: string[] = [];
-  for (const author of authors) {
-    // `_meta` names authors in EIP-55 form, and so does the seal this node keeps from the catalog's.
-    if (await readCatalogShareAuthorSeal(host.store, asset, author)) complete.push(ethers.getAddress(author));
-  }
-  return complete;
+  return (found.type === 'bindings' ? found.bindings : [])
+    .map((row) => row['s']!.slice(prefix.length, -suffix.length));
 }
 
 /** The held content is not what the seal commits to. */

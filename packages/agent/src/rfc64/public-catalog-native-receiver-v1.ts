@@ -214,7 +214,7 @@ export interface Rfc64PublicCatalogNativeReceiverOptionsV1<
     Pick<Rfc64KaBundleOperationsV1, 'putKaBundle'>
     & Partial<Pick<Rfc64KaBundleOperationsV1, 'readKaBundleByDigest'>>;
   readonly store: TripleStore;
-  /** The node's shared-memory write locks: no cleanup of an asset runs between its check and a newer row. */
+  /** Shared-memory write locks, held while a row is written. The way back from a refused head takes none: it also restores what was removed meanwhile. */
   readonly writeLocks?: Map<string, Promise<void>>;
   /** Use the service's configured verifier for both network and cache paths. */
   readonly verifyIssuerSignature?: (

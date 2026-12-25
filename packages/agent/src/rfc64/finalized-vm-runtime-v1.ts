@@ -38,6 +38,7 @@ import {
   assertAcceptedRfc64CatalogPolicyRosterV1,
   type AcceptedRfc64CatalogAccessSnapshotV1,
 } from './catalog-access-policy-v1.js';
+import { mapWithConcurrencyDrained } from '../map-with-concurrency.js';
 import {
   Rfc64FinalizedPolicyVerifierErrorV1,
   resolveAndVerifyRfc64FinalizedPolicyInSnapshotV1,
@@ -51,6 +52,8 @@ import {
   type FinalizedVmPlacementEvidenceV1,
 } from './finalized-vm-composer-v1.js';
 
+/** How many copies that were not proved before are read at a time. */
+const EXISTING_MATERIALIZATION_CHECK_CONCURRENCY_V1 = 4;
 const MAX_VM_GRAPH_IRI_BYTES_V1 = 8 * 1024;
 const UTF8 = new TextEncoder();
 
@@ -96,6 +99,15 @@ export class FinalizedVmNotHeldErrorV1 extends Error {
  */
 export interface FinalizedVmExistingMaterializationVerifierV1 {
   (request: FinalizedVmExistingMaterializationVerificationRequestV1): Promise<void>;
+  /**
+   * Those of these requests, all of one lane, whose copy was proved before and
+   * is unchanged. They need no other check. It takes a few store requests in
+   * all, not a few for each asset.
+   */
+  readonly provedBefore?: (
+    requests: readonly FinalizedVmExistingMaterializationVerificationRequestV1[],
+    signal: AbortSignal,
+  ) => Promise<ReadonlySet<FinalizedVmExistingMaterializationVerificationRequestV1>>;
 }
 
 /** Idempotently materialize one already-authorized row and post-read the exact VM graph. */
@@ -241,38 +253,7 @@ export function createFinalizedVmRuntimeV1(
 
     const receipts: Readonly<FinalizedVmMaterializationReceiptV1>[] = [];
     try {
-      for (const prepared of verified.composed.existingMaterializationChecks) {
-        request.signal.throwIfAborted();
-        try {
-          await config.verifyExistingMaterialization(Object.freeze({
-            acceptedPolicy: request.acceptedPolicy,
-            acceptedPolicyDigest: request.acceptedPolicyDigest,
-            catalogLane: verified.composed.catalogLane,
-            finalizedContextGraph: verified.finalizedContextGraph,
-            candidate: prepared.candidate,
-            reason: prepared.reason,
-            signal: request.signal,
-          }));
-        } catch (cause) {
-          if (request.signal.aborted) request.signal.throwIfAborted();
-          // A version of another owner than the lane's author can't come from this lane either.
-          const fromElsewhere = prepared.reason !== 'newer-row'
-            || prepared.candidate.attestedAuthorAddress !== prepared.candidate.authorAddress;
-          if (fromElsewhere && cause instanceof FinalizedVmNotHeldErrorV1) {
-            // Not wrapped: the receiver reports exactly this class as known-incomplete.
-            throw new FinalizedVmCompositionErrorV1(
-              'finalized-vm-composition-incomplete',
-              `known-incomplete: no-authorized-provider for finalized KA ${prepared.candidate.kaId}`,
-              { cause },
-            );
-          }
-          fail(
-            'finalized-vm-runtime-materialization',
-            `exact existing finalized VM proof failed at ordinal ${prepared.candidate.ordinal}`,
-            cause,
-          );
-        }
-      }
+      await verifyExistingMaterializations(config.verifyExistingMaterialization, request, verified);
       for (const prepared of verified.composed.materializations) {
         request.signal.throwIfAborted();
         let untrustedReceipt: FinalizedVmMaterializationReceiptV1;
@@ -321,6 +302,74 @@ export function createFinalizedVmRuntimeV1(
     }
   };
   return Object.freeze(runtime);
+}
+
+/**
+ * Every finalized version which the lane can't supply must be held. The graph's
+ * shares wait for this, so what was proved for an earlier head is asked for
+ * together, and the rest is read a few assets at a time. The failure reported
+ * is that of the first asset in chain order.
+ */
+async function verifyExistingMaterializations(
+  verify: FinalizedVmExistingMaterializationVerifierV1,
+  request: RuntimeRequestSnapshotV1,
+  { composed, finalizedContextGraph }: VerifiedSnapshotV1,
+): Promise<void> {
+  const requests = composed.existingMaterializationChecks.map(({ candidate, reason }) => Object.freeze({
+    acceptedPolicy: request.acceptedPolicy,
+    acceptedPolicyDigest: request.acceptedPolicyDigest,
+    catalogLane: composed.catalogLane,
+    finalizedContextGraph,
+    candidate,
+    reason,
+    signal: request.signal,
+  }));
+  if (requests.length === 0) return;
+  request.signal.throwIfAborted();
+  let proved: ReadonlySet<FinalizedVmExistingMaterializationVerificationRequestV1> | undefined;
+  try {
+    proved = await verify.provedBefore?.(requests, request.signal);
+  } catch (cause) {
+    if (request.signal.aborted) request.signal.throwIfAborted();
+    fail('finalized-vm-runtime-materialization', 'existing finalized VM copies could not be read', cause);
+  }
+  const unproved = requests.filter((check) => !proved?.has(check));
+  let first: { readonly index: number; readonly cause: unknown } | undefined;
+  await mapWithConcurrencyDrained(unproved, EXISTING_MATERIALIZATION_CHECK_CONCURRENCY_V1, async (check, index) => {
+    try {
+      request.signal.throwIfAborted();
+      await verify(check);
+    } catch (cause) {
+      if (first === undefined || index < first.index) first = { index, cause };
+      throw cause;
+    }
+  }).catch((cause: unknown) => {
+    if (request.signal.aborted) request.signal.throwIfAborted();
+    if (first === undefined) throw cause;
+    failExistingMaterialization(unproved[first.index]!, first.cause);
+  });
+}
+
+function failExistingMaterialization(
+  { candidate, reason }: FinalizedVmExistingMaterializationVerificationRequestV1,
+  cause: unknown,
+): never {
+  // A version of another owner than the lane's author can't come from this lane either.
+  const fromElsewhere = reason !== 'newer-row'
+    || candidate.attestedAuthorAddress !== candidate.authorAddress;
+  if (fromElsewhere && cause instanceof FinalizedVmNotHeldErrorV1) {
+    // Not wrapped: the receiver reports exactly this class as known-incomplete.
+    throw new FinalizedVmCompositionErrorV1(
+      'finalized-vm-composition-incomplete',
+      `known-incomplete: no-authorized-provider for finalized KA ${candidate.kaId}`,
+      { cause },
+    );
+  }
+  fail(
+    'finalized-vm-runtime-materialization',
+    `exact existing finalized VM proof failed at ordinal ${candidate.ordinal}`,
+    cause,
+  );
 }
 
 /**

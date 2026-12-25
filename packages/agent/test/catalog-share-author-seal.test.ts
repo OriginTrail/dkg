@@ -160,6 +160,19 @@ describe('the seal of a catalog share, when the curator publishes the asset', ()
     expect((await publish()).seal.authorAddress).toBe(MEMBER.address);
   });
 
+  it('goes through the seals of the graph only when no author is named', async () => {
+    await receive();
+    const query = vi.spyOn(store, 'query');
+    const scans = () => query.mock.calls.filter(([, options]) => options?.source === 'agent.assertionAuthor.catalogScan').length;
+    expect(await agent.resolveAssertionAuthor(CG, NAME, { callerAgentAddress: CURATOR.address })).toBe(MEMBER.address);
+    expect(scans()).toBe(1);
+    const lowerCase = MEMBER.address.toLowerCase();
+    expect(await agent.resolveAssertionAuthor(CG, NAME, { callerAgentAddress: CURATOR.address, selectedAuthorAgentAddress: lowerCase }))
+      .toBe(MEMBER.address);
+    expect(await agent.resolveAssertionAuthor(CG, NAME, { callerAgentAddress: lowerCase })).toBe(MEMBER.address);
+    expect(scans()).toBe(1);
+  });
+
   it('prefers the caller\'s own asset, and never takes an author of this node from the catalog', async () => {
     await receive();
     await receive({ author: CURATOR, title: 'Own', place: 'meta' });
@@ -231,11 +244,18 @@ describe('the seal of a catalog share, when the curator publishes the asset', ()
     const { scope } = await receive({ title: 'Second', version });
     await store.dropGraph(sharedGraph(MEMBER));
     await store.insert([{ ...content(held), graph: sharedGraph(MEMBER) }]);
+    // The newer share says less than the published copy, so only its seal tells that it is a newer one.
+    const published = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, scope);
+    await store.insert(['First', 'Second'].map((title) => ({ ...content(title), graph: published })));
+    const query = vi.spyOn(store, 'query');
     const retire = vi.fn(async () => {});
     await createRetireConfirmedGraphScopedSwmTwinIfOrphaned({ store, writeLocks: new Map(), retire })({
       contextGraphId: CG, ual: scope.ual, agentAddress: scope.agentAddress, kaNumber: 7n, assertionVersion: confirmed,
     }, createOperationContext('system'));
     expect(retire).toHaveBeenCalledTimes(retired);
+    const reads = query.mock.calls.map(([, options]) => options).filter((options) => options?.source?.includes('newerCatalogShare'));
+    expect(reads.length).toBeGreaterThan(0);
+    for (const read of reads) expect(read).toMatchObject({ priority: 'background' });
   });
 
   it('the clean-up of a copy with a torn shared-memory head keeps a newer share too, and removes the head', async () => {

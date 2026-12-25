@@ -15,6 +15,8 @@ export interface ConfirmedGraphScopedVmResolutionInput {
   kaId: bigint;
   batchId: bigint;
   subGraphName?: string;
+  /** Take the copy in whichever sub-graph its own record names; `subGraphName` is then not looked at. */
+  anySubGraph?: boolean;
   /** Whole-asset limits of the caller, when they differ from those of an exact graph read. */
   readLimits?: { maxQuadCount: number; maxNQuadsBytes: number };
 }
@@ -99,7 +101,7 @@ async function resolveConfirmedGraphScopedVmAgainst(
     scope.ual !== input.ual
     || packedKaId !== input.kaId
     || envelope.batchId !== input.batchId
-    || input.subGraphName !== envelope.subGraphName
+    || (!input.anySubGraph && input.subGraphName !== envelope.subGraphName)
   ) {
     return { status: 'invalid', reason: 'identity' };
   }

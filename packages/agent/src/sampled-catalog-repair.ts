@@ -39,10 +39,16 @@ const MAX_CATALOG_QUADS = 500;
 const MAX_CATALOG_BYTES = 1024 * 1024;
 
 interface MissedAsset { readonly kaId: bigint; readonly cgId: bigint }
+interface Pause { readonly until: number; readonly lengthMs: number }
 interface RepairState {
   running: boolean;
+  /**
+   * The asset whose root was read last, and when to read it again. The last proof attempt
+   * names the same asset until the next one, a public asset's too, and the timer fires every minute.
+   */
+  looked?: Pause & { readonly kaId: bigint };
   /** By graph and catalog root, the oldest turn first: when Cores may be asked for this root again. */
-  readonly pauses: Map<string, { readonly until: number; readonly lengthMs: number }>;
+  readonly pauses: Map<string, Pause>;
 }
 const states = new WeakMap<DKGAgent, RepairState>();
 
@@ -60,7 +66,7 @@ export async function repairSampledCatalog(agent: DKGAgent, signal: AbortSignal)
 
   state.running = true;
   try {
-    await repair(agent, missed, cores, state.pauses, signal);
+    await repair(agent, missed, cores, state, signal);
   } catch (err) {
     if (!signal.aborted) warn(agent, missed.cgId, err);
   } finally {
@@ -69,18 +75,30 @@ export async function repairSampledCatalog(agent: DKGAgent, signal: AbortSignal)
 }
 
 async function repair(
-  agent: DKGAgent, asset: MissedAsset, cores: string[], pauses: RepairState['pauses'], signal: AbortSignal,
+  agent: DKGAgent, asset: MissedAsset, cores: string[], state: RepairState, signal: AbortSignal,
 ): Promise<void> {
   const { kaId, cgId } = asset;
+  const { pauses } = state;
+  const before = state.looked?.kaId === kaId ? state.looked : undefined;
+  if (before && Date.now() < before.until) return;
+  // Stands when the read fails, and when the fitting catalog is there and only the next proof is awaited.
+  state.looked = { kaId, ...pauseAfter(before) };
   const root = await agent['chain'].getCatalogRoot?.(kaId);
   // No catalog root: a public asset, which VM reconcile fetches itself.
-  if (!root || root.every((byte) => byte === 0)) return;
+  if (!root || root.every((byte) => byte === 0)) {
+    state.looked = { kaId, until: Date.now() + LONGEST_PAUSE_MS, lengthMs: LONGEST_PAUSE_MS };
+    return;
+  }
   const key = `${cgId}:${Buffer.from(root).toString('hex')}`;
   const pause = pauses.get(key);
-  if (pause && Date.now() < pause.until) return;
+  if (pause && Date.now() < pause.until) {
+    state.looked = { kaId, ...pause };
+    return;
+  }
   const held = await heldCatalog(agent, cgId);
   pauses.delete(key);
   if (fittingCatalogLeaves(catalogCommittedLeaves(held), root)) return;
+  state.looked = undefined;
 
   const asked = agent.selectCatchupPeerWindow(cores, {
     maxPeers: CORES_PER_TURN, peerRotationKey: `sampled-catalog:${key}`,
@@ -104,9 +122,15 @@ async function repair(
       warn(agent, cgId, err);
     }
   }
-  const lengthMs = pause ? Math.min(pause.lengthMs * 2, LONGEST_PAUSE_MS) : FIRST_PAUSE_MS;
-  pauses.set(key, { until: Date.now() + lengthMs, lengthMs });
+  const next = pauseAfter(pause);
+  pauses.set(key, next);
+  state.looked = { kaId, ...next };
   if (pauses.size > MAX_PAUSES) pauses.delete(pauses.keys().next().value!);
+}
+
+function pauseAfter(last: Pause | undefined): Pause {
+  const lengthMs = last ? Math.min(last.lengthMs * 2, LONGEST_PAUSE_MS) : FIRST_PAUSE_MS;
+  return { until: Date.now() + lengthMs, lengthMs };
 }
 
 /**
@@ -164,5 +188,5 @@ async function fetchCatalog(agent: DKGAgent, core: string, cgId: bigint, lifetim
 
 function warn(agent: DKGAgent, cgId: bigint, err: unknown): void {
   agent['log'].warn(createOperationContext('sync'),
-    `Could not get the catalog of private graph ${cgId}: ${err instanceof Error ? err.message : String(err)}`);
+    `Could not get the catalog of context graph ${cgId}: ${err instanceof Error ? err.message : String(err)}`);
 }

@@ -237,6 +237,46 @@ describe('a held version that was read and proved once', () => {
   });
 });
 
+describe('300 held assets of the author in another sub-graph', () => {
+  it('are proved a few at a time at first, and with a few store requests for every later head', async () => {
+    const numbers = Array.from({ length: 300 }, (_, index) => BigInt(index + 2));
+    const node = await memberNode([
+      { number: 1n, value: 'root lane', version: '1' },
+      ...numbers.map(number => ({ number, value: `asset ${number}`, version: '1' })),
+    ], [await row(1n, 'root lane', '1')]);
+    await node.store.insert(content('root lane').map(quad => ({
+      ...quad, graph: contextGraphLayerUri(GRAPH, MemoryLayer.SharedWorkingMemory, AUTHOR, 1),
+    })));
+    for (const number of numbers) await node.hold(number, `asset ${number}`, '1', 'research');
+    let requests = 0;
+    let open = 0;
+    let atMost = 0;
+    const counted = <Args extends unknown[], R>(ask: (...args: Args) => Promise<R>) => async (...args: Args): Promise<R> => {
+      requests += 1;
+      atMost = Math.max(atMost, open += 1);
+      try {
+        await new Promise(resolve => setImmediate(resolve));
+        return await ask(...args);
+      } finally { open -= 1; }
+    };
+    node.store.query = counted(node.store.query.bind(node.store));
+    node.store.countQuads = counted(node.store.countQuads.bind(node.store));
+
+    await node.apply();
+    expect(requests).toBeGreaterThan(300);
+    expect(atMost).toBe(4);
+
+    requests = 0;
+    await node.apply();
+    // Records and counts of 300 assets, and what the one row of the lane takes.
+    expect(requests).toBeLessThan(30);
+
+    // One changed copy among them is still noticed.
+    await node.store.dropGraph(contextGraphLayerUri(GRAPH, MemoryLayer.VerifiableMemory, AUTHOR, 250, 'research'));
+    await expectIncomplete(node.apply());
+  });
+});
+
 describe('an asset that was transferred and updated by its new owner', () => {
   const chain = [{ number: 1n, value: 'new owner', version: '2', author: NEW_OWNER }];
   const member = async () => memberNode(chain, [await row(1n, 'former owner', '1')]);

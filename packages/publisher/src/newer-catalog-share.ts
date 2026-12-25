@@ -14,7 +14,7 @@ import {
   isSwmMerkleExcludedQuad, knowledgeAssetLayerGraphUri, parseAssertionSealQuads,
   type AssertionSeal, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
-import { GraphManager, loadSharedMemoryQuadsForScope, type TripleStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, loadSharedMemoryQuadsForScope, type StoreWorkPriority, type TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { skolemizeKnowledgeAssetParts } from './auto-partition.js';
 import { swmKaWriteLockKey, withKeyedLocks } from './keyed-lock.js';
@@ -44,7 +44,7 @@ function sealOrUndefined(rows: Parameters<typeof parseAssertionSealQuads>[0], su
  * The version above `version` whose catalog seal commits to exactly what the asset's shared graph
  * holds now, or undefined. The content decides, not the seal alone: a recovery may have staged the
  * published version over a newer share, and that copy is not the newer version. The caller holds
- * the asset's shared-memory write lock.
+ * the asset's shared-memory write lock, and passes the priority of its other reads.
  */
 export async function newerCatalogShareVersion(
   store: TripleStore,
@@ -54,6 +54,7 @@ export async function newerCatalogShareVersion(
     readonly scope: Pick<GraphKnowledgeAssetScope, 'ual' | 'agentAddress' | 'kaNumber'>;
   },
   version: bigint,
+  priority?: StoreWorkPriority,
 ): Promise<bigint | undefined> {
   const { contextGraphId, scope } = asset;
   const subGraphName = asset.subGraphName || undefined;
@@ -61,7 +62,7 @@ export async function newerCatalogShareVersion(
   if (metaGraph === undefined) return undefined;
   const found = await store.query(
     `CONSTRUCT { ?seal ?p ?o } WHERE { GRAPH <${assertSafeIri(metaGraph)}> { ?seal <${ASSERTION_SEAL_PREDICATES.KA_UAL}> <${assertSafeIri(scope.ual)}> ; ?p ?o } }`,
-    { source: 'publisher.swm.newerCatalogShare' },
+    { source: 'publisher.swm.newerCatalogShare', priority },
   );
   const rows = found.type === 'quads' ? found.quads : [];
   const newer = [...new Set(rows.map((row) => row.subject))]
@@ -74,7 +75,7 @@ export async function newerCatalogShareVersion(
     new GraphManager(store).sharedMemoryUri(contextGraphId, subGraphName),
     'all',
     { kind: 'named-lifecycle', identity: { agentAddress: scope.agentAddress, kaNumber: BigInt(scope.kaNumber) } },
-    { quadFilter: (quad) => !isSwmMerkleExcludedQuad(quad), querySource: 'publisher.swm.newerCatalogShare.content' },
+    { quadFilter: (quad) => !isSwmMerkleExcludedQuad(quad), querySource: 'publisher.swm.newerCatalogShare.content', queryOptions: { priority } },
   );
   if (held.length === 0) return undefined;
   const { publicQuads } = await skolemizeKnowledgeAssetParts(held, [], { allowCanonicalSkolemTerms: true });

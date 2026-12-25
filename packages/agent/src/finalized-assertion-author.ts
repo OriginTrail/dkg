@@ -56,9 +56,10 @@ export interface ResolveFinalizedAssertionAuthorParams {
   /**
    * Authors whose seal for this name is kept elsewhere: a catalog share brings it
    * into the graph's catalog metadata. Asked only when `_meta` does not already
-   * hold the selected author's or the caller's own seal.
+   * hold the selected author's or the caller's own seal. With an address it answers
+   * for that author alone, which takes no scan of the catalog metadata.
    */
-  otherAuthors?: () => Promise<readonly string[]>;
+  otherAuthors?: (only?: string) => Promise<readonly string[]>;
 }
 
 /**
@@ -159,13 +160,13 @@ export async function resolveFinalizedAssertionAuthor(
   // resident candidate fails closed below.
   // 1. Without a selection, prefer the caller's own KA (preserves today's self-publish exactly).
   const wanted = selectedAuthorAgentAddress !== undefined ? selectedAuthorAgentAddress : callerAgentAddress || undefined;
-  const wantedCandidate = () => (wanted === undefined
-    ? undefined : candidates.find((a) => knowledgeAssetAgentAddressesEqual(a, wanted)));
-  const resident = wantedCandidate();
+  const resident = wanted === undefined
+    ? undefined : candidates.find((a) => knowledgeAssetAgentAddressesEqual(a, wanted));
   if (resident) return resident;
-  candidates.push(...(await otherAuthors?.() ?? []));
-  const found = wantedCandidate();
+  const found = wanted === undefined ? undefined : (await otherAuthors?.(wanted))?.[0];
   if (found) return found;
+  // Whoever else has this name makes it ambiguous, or is named in the refusal below.
+  candidates.push(...(await otherAuthors?.() ?? []));
   if (selectedAuthorAgentAddress !== undefined) {
     throw Object.assign(
       new Error(
