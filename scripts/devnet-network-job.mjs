@@ -20,6 +20,9 @@ const { env } = process;
 const devnet = env.DEVNET_DIR || join(ROOT, '.devnet');
 const [command, argument] = process.argv.slice(2);
 const needed = (name) => { if (!env[name]) throw new Error(`${name} is not set`); return env[name]; };
+// What `save-devnet` has to hide, for `save`: suite logs name the keys of a network that is gone by then.
+// It is in the folder of the raw output, which is never uploaded, and its name is not one that saveLogs copies.
+const hiddenBefore = () => join(needed('NETWORK_WORK'), 'hidden-values.json');
 
 if (command === 'stores') {
   const stores = nodeStores(devnet), problem = storeProblem(stores);
@@ -41,11 +44,14 @@ if (command === 'stores') {
   // The result first: the table needs it even when a log cannot be saved.
   mkdirSync(join(out, 'result'), { recursive: true });
   writeFileSync(join(out, 'result', `${job.name}.json`), `${JSON.stringify(result, null, 2)}\n`);
-  const count = await saveLogs({ devnet, run: work }, join(out, 'logs'), createMasker(collectSecrets(devnet)));
+  const before = existsSync(hiddenBefore()) ? JSON.parse(readFileSync(hiddenBefore(), 'utf8')) : [];
+  const count = await saveLogs({ devnet, run: work }, join(out, 'logs'), createMasker([...collectSecrets(devnet), ...before]));
   console.log(`${count} logs saved`);
 } else if (command === 'save-devnet' && /^devnet-[\w-]+$/.test(argument ?? '')) {
   // With the keys of this devnet: the next one has others.
-  const count = await saveLogs({ [argument]: devnet }, join(needed('NETWORK_OUT'), 'logs'), createMasker(collectSecrets(devnet)));
+  const secrets = collectSecrets(devnet);
+  writeFileSync(hiddenBefore(), JSON.stringify(secrets), { mode: 0o600 });
+  const count = await saveLogs({ [argument]: devnet }, join(needed('NETWORK_OUT'), 'logs'), createMasker(secrets));
   console.log(`${count} logs saved as ${argument}`);
 } else if (command === 'summary') {
   const results = existsSync(argument) ? readdirSync(argument).filter((name) => name.endsWith('.json')).map((name) => JSON.parse(readFileSync(join(argument, name), 'utf8'))) : [];
