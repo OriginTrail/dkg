@@ -19,6 +19,9 @@
  *  - an answer that arrives after the wait can change the list while a share
  *    reads it. That share reads it once more.
  *
+ * A node of the graph's owner asks nobody, also when it isn't the graph's home:
+ * the owner manages the members there too, so it uses the list it has.
+ *
  * What a share pays for the answer is bounded:
  *  - one request per graph at a time. The shares that start while it runs wait
  *    for the same answer, and none waits for it longer than
@@ -36,7 +39,7 @@
  * A request that outlasts the wait goes on, and the next share uses its result.
  */
 
-import { createOperationContext, type OperationContext } from '@origintrail-official/dkg-core';
+import { createOperationContext, deriveCuratorDidFromCgId, type OperationContext } from '@origintrail-official/dkg-core';
 
 import { rememberBounded } from '../bounded-map.js';
 import { BEFORE_SHARE_REQUEST_LIMIT_MS, type CuratorMetaBeforeShare } from '../curator-meta-before-share.js';
@@ -62,6 +65,9 @@ const TRACKED_GRAPHS_MAX = 1_024;
 
 /** What this needs of the agent, whose log is protected there. */
 interface ShareMemberListAgent {
+  readonly localAgents: ReadonlyMap<string, unknown>;
+  /** Whether the graph's metadata names this node or one of its agents as the owner. */
+  isCuratorOf(contextGraphId: string): Promise<boolean>;
   isPrivateContextGraph(contextGraphId: string): Promise<boolean>;
   /** False when this node is the owner's, and when the owner could not be asked. */
   refreshMetaFromCurator(contextGraphId: string, options: { beforeShare: CuratorMetaBeforeShare }): Promise<boolean>;
@@ -83,11 +89,19 @@ interface GraphRequest {
 const requestsByAgent = new WeakMap<object, Map<string, GraphRequest>>();
 const now = (): number => performance.now();
 
+/** Whether the owner is one of this node's agents: by the graph's id, or by its metadata where the id is a plain name. */
+async function isOwnersNode(agent: ShareMemberListAgent, contextGraphId: string): Promise<boolean> {
+  const owner = deriveCuratorDidFromCgId(contextGraphId)?.toLowerCase();
+  return [...agent.localAgents.keys()].some((address) => `did:dkg:agent:${address.toLowerCase()}` === owner)
+    || agent.isCuratorOf(contextGraphId);
+}
+
 async function askOwner(
   agent: ShareMemberListAgent, contextGraphId: string, beforeShare: CuratorMetaBeforeShare,
 ): Promise<boolean> {
   try {
-    return await agent.isPrivateContextGraph(contextGraphId)
+    return !(await isOwnersNode(agent, contextGraphId))
+      && await agent.isPrivateContextGraph(contextGraphId)
       && await agent.refreshMetaFromCurator(contextGraphId, { beforeShare });
   } catch (error) {
     agent.log.warn(
