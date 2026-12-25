@@ -19,7 +19,6 @@ import {
   AUTHOR_CATALOG_ISSUER_DELEGATION_OBJECT_TYPE_V1,
   AUTHOR_CATALOG_BUCKET_OBJECT_TYPE_V1,
   AUTHOR_CATALOG_DIRECTORY_NODE_OBJECT_TYPE_V1,
-  ASSERTION_SEAL_PREDICATES,
   MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
   ZERO_DIGEST32_V1,
   assertAuthorCatalogHeadScopeBindingV1,
@@ -34,7 +33,6 @@ import {
   assertSignedAuthorCatalogDirectoryNodeEnvelopeV1,
   assertSignedAuthorCatalogHeadEnvelopeV1,
   assertSignedAuthorCatalogIssuerDelegationEnvelopeV1,
-  buildCatalogAssertionScopeV1,
   canonicalizeAuthorCatalogBucketPayloadBytesV1,
   canonicalizeAuthorSealStoreRoundTripRowV1,
   computeAuthorCatalogScopeDigestV1,
@@ -156,6 +154,7 @@ import {
   type Rfc64SemanticTransitionLocationV1,
 } from './catalog-semantic-authority-transition-v1.js';
 import { endedOwnerListRowsV1, removeEndedOwnerListSealV1 } from '../internal/ended-owner-list-rows.js';
+import { assertNoOmittedAuthorSealsV1 } from '../internal/first-list-seals.js';
 import { withSignedCopyGraphsV1 } from '../internal/signed-copy-retention.js';
 import {
   assertDirectAuthorCatalogIssuerDelegationBindingV1,
@@ -1257,7 +1256,8 @@ export class Rfc64PublicCatalogNativeReceiverV1<
       }
 
       const transitionJournal = await snapshotSemanticTransitionV1(this.options.store, transitionLocations);
-      const kept = new Set<(typeof transitionJournal)[number]>();
+      // With the write lock of each kept place's asset.
+      const kept = new Map<(typeof transitionJournal)[number], string>();
       const removedRows: Rfc64PublicCatalogNativeRemovedRowEvidenceV1[] = [];
       const activatedRows: Rfc64PublicCatalogNativeActivatedRowEvidenceV1[] = [];
       const activatedPrecommitRows: Rfc64PublicCatalogNativePrecommitRowPlanV1[] = [];
@@ -1272,7 +1272,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           if (semanticMutationAttempted) {
             await restoreSemanticTransitionV1(this.options.store, transitionJournal.filter((place) => !kept.has(place)));
           }
-          await restoreSealsBesideLaterSharesV1(this.options.store, kept);
+          await restoreSealsBesideLaterSharesV1(this.options.store, this.options.writeLocks ?? new Map(), kept);
         } catch (rollbackCause) {
           fail(
             'catalog-native-receiver-activation',
@@ -2118,7 +2118,6 @@ async function assertColdBootstrapHasNoOmittedSemanticStateV1(
   ) => Promise<ReadonlySet<string>>) | undefined,
 ): Promise<void> {
   const allowedGraphs = new Set(targets.map((target) => target.swmGraph));
-  const allowedSealSubjects = new Set(targets.map((target) => target.sealSubject));
   const swmPrefix = `${contextGraphWorkspaceGraphUri(scope.contextGraphId)}`
     + `/${scope.authorAddress}/`;
   let existingGraphs: string[];
@@ -2164,36 +2163,7 @@ async function assertColdBootstrapHasNoOmittedSemanticStateV1(
     );
   }
 
-  const metaGraph = `did:dkg:context-graph:${buildCatalogAssertionScopeV1(scope)}/_meta`;
-  let sealSubjects;
-  try {
-    sealSubjects = await store.query(
-      `SELECT DISTINCT ?s WHERE { GRAPH <${metaGraph}> { `
-        + `?s <${ASSERTION_SEAL_PREDICATES.AUTHOR_ADDRESS}> `
-        + `${JSON.stringify(scope.authorAddress)} } } `
-        + `LIMIT ${MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 + 1}`,
-      {
-        source: 'rfc64-cold-bootstrap-namespace-proof',
-        maxResponseBytes: 1024 * 1024,
-      },
-    );
-  } catch (cause) {
-    fail(
-      'catalog-native-receiver-history',
-      'cold bootstrap could not prove the author-seal namespace is exact',
-      cause,
-    );
-  }
-  if (
-    sealSubjects.type !== 'bindings'
-    || sealSubjects.bindings.length > MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1
-    || sealSubjects.bindings.some(({ s }) => typeof s !== 'string' || !allowedSealSubjects.has(s))
-  ) {
-    fail(
-      'catalog-native-receiver-history',
-      'cold bootstrap found author-seal materialization omitted by the fetched exact head',
-    );
-  }
+  await assertNoOmittedAuthorSealsV1(store, scope, new Set(targets.map((target) => target.sealSubject)));
 }
 
 async function resolveLegacySwmBoundaryEvidenceV1(

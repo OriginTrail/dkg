@@ -25,6 +25,7 @@ import {
 } from './helpers/native-gate1-fixture-values.js';
 import { createNativeGate1FixtureOwner } from './helpers/native-gate1-fixture.js';
 import {
+  ASSERTION_SEAL_PREDICATES,
   CONTEXT_GRAPH_SHARED_PROJECTION_ID_V1,
   assertAuthorCatalogRowV1,
   computeAuthorCatalogRowDigestV1,
@@ -46,6 +47,7 @@ import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-stora
 import { swmKaWriteLockKey, workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { assertNoOmittedAuthorSealsV1 } from '../src/internal/first-list-seals.js';
 import { produceSparseAuthorCatalogSuccessorV1 } from '../src/rfc64/author-catalog-producer.js';
 import {
   Rfc64PublicCatalogNativeReceiverV1,
@@ -302,6 +304,71 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
     await expect(store.countQuads(secondGraph)).resolves.toBe(content.quads.length);
     await expect(secondSeal()).resolves.toMatchObject({ value: true });
   }, 30_000);
+
+  it.each([
+    ['is applied', false],
+    ['is taken back', true],
+  ])('leaves the seal of another share alone that arrives while the first list after registration %s', async (_case, refused) => {
+    const fixture = await setupLiveReceiver();
+    const store = fixture.receiverStore;
+    const secondGraph = `${contextGraphWorkspaceGraphUri(CONTEXT_GRAPH_ID)}/${AUTHOR}/${SECOND_KA_NUMBER}`;
+    const { metaGraph, subject } = deriveCanonicalGraphScopedAuthorSealPlacementV1({
+      contextGraphId: CONTEXT_GRAPH_ID,
+      subGraphName: null,
+      authorAddress: AUTHOR,
+      assertionCoordinate: fixture.secondRowBundle.row.assertionCoordinate,
+    });
+    const seal = async () => {
+      const found = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${metaGraph}> { ?s ?p ?o FILTER(?s = <${subject}>) } }`);
+      if (found.type !== 'quads') throw new Error('seal query was not quads');
+      return found.quads.map(({ predicate, object }) => `${predicate} ${object}`).sort();
+    };
+    await fixture.synchronizeAny(fixture.multiAssetAnnouncement);
+    await store.dropGraph(secondGraph);
+    const time = ASSERTION_SEAL_PREDICATES.ASSERTION_FINALIZED_AT;
+    const other = (await seal()).map((row) => (row.startsWith(time)
+      ? `${time} "2026-12-25T18:00:00.123Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>` : row)).sort();
+    expect(other).not.toEqual(await seal());
+    const arrive = async () => {
+      await store.deleteByPattern({ graph: metaGraph, subject });
+      await store.insert(other.map((row) => {
+        const [predicate] = row.split(' ', 1);
+        return { subject, predicate: predicate!, object: row.slice(predicate!.length + 1), graph: metaGraph };
+      }));
+    };
+    if (!refused) {
+      // Right after the receiver has seen that the ended share has no content here.
+      const hasGraph = store.hasGraph.bind(store);
+      vi.spyOn(store, 'hasGraph').mockImplementation(async (graph, options) => {
+        if (graph === secondGraph) await arrive();
+        return hasGraph(graph, options);
+      });
+    }
+    const synchronized = fixture.synchronizeGoverned(fixture.createReceiver(fixture.receiverPersistence.inventory,
+      undefined, undefined, undefined, refused ? async () => {
+        await arrive();
+        throw new Error('the new list is refused');
+      } : undefined));
+    if (refused) await expect(synchronized).rejects.toThrow();
+    else await expect(synchronized).resolves.toMatchObject({ inventoryRowCount: 1, appliedHeadStatus: 'applied' });
+    await expect(seal()).resolves.toEqual(other);
+  }, 30_000);
+
+  it('checks as many seals as a first list and the ended rows before it have together', async () => {
+    const store = new OxigraphStore();
+    const scope = { contextGraphId: CONTEXT_GRAPH_ID, subGraphName: null, authorAddress: AUTHOR } as never;
+    const { metaGraph } = deriveCanonicalGraphScopedAuthorSealPlacementV1({
+      contextGraphId: CONTEXT_GRAPH_ID, subGraphName: null, authorAddress: AUTHOR, assertionCoordinate: 'any' as never,
+    });
+    const seals = Array.from({ length: 1_100 }, (_, n) => `urn:seal:${n}`);
+    await store.insert(seals.map((subject) => ({
+      subject, predicate: ASSERTION_SEAL_PREDICATES.AUTHOR_ADDRESS, object: `"${AUTHOR}"`, graph: metaGraph,
+    })));
+    await expect(assertNoOmittedAuthorSealsV1(store, scope, new Set(seals))).resolves.toBeUndefined();
+    await expect(assertNoOmittedAuthorSealsV1(store, scope, new Set(seals.slice(1)))).rejects.toMatchObject({
+      message: expect.stringContaining('omitted by the fetched exact head'),
+    });
+  });
 
   it('preserves a durably marked omitted legacy root graph during cold bootstrap', async () => {
     const fixture = await setupLiveReceiver();

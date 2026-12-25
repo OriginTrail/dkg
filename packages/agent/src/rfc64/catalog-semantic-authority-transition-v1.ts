@@ -404,7 +404,7 @@ function readExactTransitionGraphV1(store: TripleStore, swmGraph: string): Promi
   });
 }
 
-async function readExactSealSubjectRowsV1(
+export async function readExactSealSubjectRowsV1(
   store: TripleStore,
   metaGraph: string,
   subject: string,

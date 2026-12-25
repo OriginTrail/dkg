@@ -27,7 +27,8 @@ import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-offi
 
 import { loadExactAppliedCatalogRowsV1 } from '../rfc64/applied-catalog-authority-transition-v1.js';
 import {
-  planRfc64CatalogOwnedRowRemovalV1, type Rfc64CatalogOwnedRowRemovalV1, type Rfc64SemanticTransitionPreimageV1,
+  planRfc64CatalogOwnedRowRemovalV1, semanticPreimageHasSealOfCatalogRowV1, snapshotRfc64SemanticTransitionV1,
+  type Rfc64CatalogOwnedRowRemovalV1, type Rfc64SemanticTransitionPreimageV1,
 } from '../rfc64/catalog-semantic-authority-transition-v1.js';
 import type { Rfc64ControlObjectOperationsV1 } from '../rfc64/control-object-store-v1.js';
 import type { Rfc64InventoryV1OperationsV1 } from '../rfc64/inventory-v1/index.js';
@@ -61,29 +62,30 @@ export async function endedOwnerListRowsV1(
   const ended: Row[] = [];
   for (const row of rows) {
     if (listedIds.has(row.kaId)) continue;
-    if (!await hasContent(receiver.store, planRfc64CatalogOwnedRowRemovalV1(scope, row))) ended.push(row);
+    const { swmGraph } = planRfc64CatalogOwnedRowRemovalV1(scope, row);
+    if (!await receiver.store.hasGraph(swmGraph, { source: 'rfc64-public-catalog-ended-owner-row' })) ended.push(row);
   }
   return ended;
 }
 
 /**
- * Remove what is left of an ended row: its seal, never content. The asset may
- * have been shared again, or stored for a signature, since the look above; then
- * the seal stays as well. `kept` takes the place, so that a rollback puts the
- * seal back and leaves the content alone, too.
+ * Remove what is left of an ended row: its own seal, never content. The asset
+ * may have been shared again, or stored for a signature, since the look above;
+ * then the seal stays as well, and so does the seal of another share of the
+ * name. `kept` takes the place, so that a rollback puts the seal back and leaves
+ * the content alone, too.
  */
 export async function removeEndedOwnerListSealV1(
   store: TripleStore, writeLocks: Map<string, Promise<void>>, contextGraphId: string,
   removal: Readonly<Rfc64CatalogOwnedRowRemovalV1>, held: Readonly<Rfc64SemanticTransitionPreimageV1>,
-  kept: Set<Readonly<Rfc64SemanticTransitionPreimageV1>>,
+  kept: Map<Readonly<Rfc64SemanticTransitionPreimageV1>, string>,
 ): Promise<void> {
-  kept.add(held);
-  await withKeyedLocks(writeLocks, [swmKaWriteLockKey(contextGraphId, undefined, removal.kaUal)], async () => {
-    if (await hasContent(store, removal)) return;
+  const lock = swmKaWriteLockKey(contextGraphId, undefined, removal.kaUal);
+  kept.set(held, lock);
+  await withKeyedLocks(writeLocks, [lock], async () => {
+    const [now] = await snapshotRfc64SemanticTransitionV1(store, [held]);
+    if (now!.graphQuads.length > 0 || !semanticPreimageHasSealOfCatalogRowV1(removal, now!)) return;
     await deleteByPatternWithoutCount(store, { graph: held.sealMetaGraph, subject: held.sealSubject },
       { source: 'rfc64-public-catalog-native-deactivation' });
   });
 }
-
-const hasContent = (store: TripleStore, { swmGraph }: Readonly<{ swmGraph: string }>): Promise<boolean> =>
-  store.hasGraph(swmGraph, { source: 'rfc64-public-catalog-ended-owner-row' });
