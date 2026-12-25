@@ -593,12 +593,14 @@ describe('the Marketplace Context Graph at boot', () => {
     const steps: string[] = [];
     let state: string | undefined;
     let status = 'confirmed';
+    let confirmedBefore = false;
     const step = (name: string) => vi.fn(async (...args: unknown[]) => { steps.push(`${name}${args[2] === 'swm' || args[2] === 'vm' ? `:${args[2]}` : ''}`); });
     const node = {
       assertion: {
         history: vi.fn(async () => (state === undefined ? null : { state })),
         pullFrom: step('pullFrom'), reopenEmpty: step('reopenEmpty'), discard: step('discard'), create: step('create'), write: step('write'), promote: step('promote'),
       },
+      finishConfirmedPublish: vi.fn(async () => confirmedBefore),
       publishFromFinalizedAssertion: vi.fn(async () => ({ status, kaId: 42n })),
       recoverRfc64ConfirmedCatalogObligationV1: vi.fn(async () => undefined),
     };
@@ -623,6 +625,11 @@ describe('the Marketplace Context Graph at boot', () => {
       created: ['discard', 'create', 'write', 'promote'],
       discarded: ['create', 'write', 'promote'],
     });
+    // Shared, but the chain confirmed that version: reopened like a published one.
+    [state, confirmedBefore, steps.length] = ['promoted', true, 0];
+    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
+    expect(steps).toEqual(['reopenEmpty', 'discard', 'create', 'write', 'promote']);
+    expect(node.finishConfirmedPublish).toHaveBeenLastCalledWith('graph', 'offer-a');
     expect(node.assertion.write).toHaveBeenLastCalledWith('graph', 'offer-a', quads);
     status = 'tentative';
     await expect(assets.publish('offer-a', quads)).rejects.toThrow(/not confirmed on chain \(tentative\)/);
@@ -652,6 +659,7 @@ describe('the Marketplace Context Graph at boot', () => {
           state = 'promoted';
         }),
       },
+      finishConfirmedPublish: vi.fn(async () => false),
       publishFromFinalizedAssertion: vi.fn(async () => ({ status: 'confirmed', kaId: 42n })),
       recoverRfc64ConfirmedCatalogObligationV1: vi.fn(async () => undefined),
     };

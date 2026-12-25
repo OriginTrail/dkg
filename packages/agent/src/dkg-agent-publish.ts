@@ -3122,12 +3122,8 @@ export class PublishMethods extends DKGAgentBase {
       guardedLifecycle ?? await readFinalizeLifecycle(this.store, metaGraph, lifecycleUri, !preSigned);
     let assertionVersion = 1n;
     if (hasConfirmedVm) {
-      if (persistedAssertionVersion === undefined) {
-        throw new Error(
-          `Graph-scoped lifecycle <${lifecycleUri}> is missing its assertion version`,
-        );
-      }
-      assertionVersion = BigInt(persistedAssertionVersion) + 1n;
+      // A node that stopped while it wrote the counter has none; the confirmed record numbers the draft below.
+      if (persistedAssertionVersion !== undefined) assertionVersion = BigInt(persistedAssertionVersion) + 1n;
     } else if (persistedAssertionVersion !== undefined) {
       assertionVersion = BigInt(persistedAssertionVersion);
     }
@@ -3275,11 +3271,11 @@ export class PublishMethods extends DKGAgentBase {
     // record that cannot answer. The number is not signed (the attestation binds merkleRoot,
     // author, reservedKaId and scheme), so deriving it here changes no signature.
     if (hasConfirmedVm) {
-      assertionVersion = await this._nextUpdateVersionOrUndefined(
-        reservedKaId,
-        contextGraphId,
-        opts?.subGraphName,
-      ) ?? assertionVersion;
+      const next = await this._nextUpdateVersionOrUndefined(reservedKaId, contextGraphId, opts?.subGraphName);
+      if (next === undefined && persistedAssertionVersion === undefined) {
+        throw new Error(`Graph-scoped lifecycle <${lifecycleUri}> is missing its assertion version`);
+      }
+      assertionVersion = next ?? assertionVersion;
     }
 
     // 8. Build EIP-712 typed data (binds reservedKaId — OT-RFC-43 §F2).
