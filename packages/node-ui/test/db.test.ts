@@ -816,6 +816,29 @@ describe('DashboardDB — operation cost', () => {
   });
 });
 
+describe('DashboardDB — spending summary', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('each period counts the paid publishes since its start, and "all" counts every one', () => {
+    const now = Date.UTC(2026, 5, 30);
+    vi.useFakeTimers({ toFake: ['Date'], now });
+    const day = 86_400_000;
+    for (const [ageDays, trac] of [[0.5, 1], [3, 2], [20, 4], [100, 8]]) {
+      const operation_id = `paid-${ageDays}`;
+      db.insertOperation({ operation_id, operation_name: 'publish', started_at: now - ageDays * day });
+      db.setOperationCost({ operation_id, gas_cost_eth: 0.001, trac_cost: trac });
+    }
+
+    const { periods } = db.getSpendingSummary();
+    expect(periods.map(({ label, publishCount, totalTrac }) => ({ label, publishCount, totalTrac }))).toEqual([
+      { label: '24h', publishCount: 1, totalTrac: 1 },
+      { label: '7d', publishCount: 2, totalTrac: 3 },
+      { label: '30d', publishCount: 3, totalTrac: 7 },
+      { label: 'all', publishCount: 4, totalTrac: 15 },
+    ]);
+  });
+});
+
 describe('DashboardDB — operation stats', () => {
   beforeEach(() => {
     const now = Date.now();
