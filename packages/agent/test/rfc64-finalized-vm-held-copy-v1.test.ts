@@ -32,7 +32,9 @@ const rpcHarness = createLoopbackJsonRpcTestHarness();
 afterEach(async () => { await rpcHarness.stopAll(); });
 
 const NEW_OWNER = `0x${'77'.repeat(20)}` as EvmAddressV1;
-const content = (value: string): Quad[] => [{ subject: 'urn:test:asset', predicate: 'urn:test:value', object: `"${value}"`, graph: '' }];
+/** One triple for each line of `value`. */
+const content = (value: string): Quad[] => value.split('\n')
+  .map(line => ({ subject: 'urn:test:asset', predicate: 'urn:test:value', object: `"${line}"`, graph: '' }));
 const rootOf = (value: string) => ethers.hexlify(computeFlatKCRootV10(content(value), [])).toLowerCase() as Digest32V1;
 
 interface OnChain { readonly number: bigint; readonly value: string; readonly version: string; readonly author?: EvmAddressV1 }
@@ -80,7 +82,7 @@ async function memberNode(chain: readonly OnChain[], rows: readonly FinalizedVmP
       await store.insert([...generateGraphKnowledgeAssetMetadata({
         contextGraphId: GRAPH, ual: rfc64VmUal(number), merkleRoot: ethers.getBytes(rootOf(value)), publisherPeerId: 'peer',
         accessPolicy: 'ownerOnly', allowedPeers: [], timestamp: new Date('2026-07-22T08:00:00.000Z'), assertionVersion: version,
-        authorAddress: AUTHOR, publicTripleCount: 1, privateTripleCount: 0, assertionGraph: graph, ...(subGraphName ? { subGraphName } : {}),
+        authorAddress: AUTHOR, publicTripleCount: content(value).length, privateTripleCount: 0, assertionGraph: graph, ...(subGraphName ? { subGraphName } : {}),
       }, {
         status: 'confirmed',
         confirmation: {
@@ -139,6 +141,20 @@ describe('an asset of the author that has no row in the root lane of a private g
     await node.hold(2n, value, version, 'research', stored);
     await expectIncomplete(node.apply());
     expect(await node.verified(1n)).toBe(0);
+  });
+
+  it('lets the head advance beside a held version of 12 MB, a size that a catalog row may have too', async () => {
+    const large = Array.from({ length: 600 }, (_, line) => `${line} ${'x'.repeat(20_000)}`).join('\n');
+    const node = await memberNode(
+      [chain[0]!, { number: 2n, value: large, version: '2' }], [await row(1n, 'root lane', '1')],
+    );
+    await node.store.insert(content('root lane').map(quad => ({
+      ...quad, graph: contextGraphLayerUri(GRAPH, MemoryLayer.SharedWorkingMemory, AUTHOR, 1),
+    })));
+    await node.hold(2n, large, '2');
+
+    const transaction = await node.apply();
+    expect(transaction.materializationReceipts.map(({ ual }) => ual)).toEqual([rfc64VmUal(1n)]);
   });
 
   it('is not called incomplete when the store could not be read', async () => {

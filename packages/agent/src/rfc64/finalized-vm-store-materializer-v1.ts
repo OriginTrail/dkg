@@ -78,6 +78,11 @@ export function createFinalizedVmStoreExistingMaterializationVerifierV1(
       kaId: BigInt(request.candidate.kaId),
       batchId: BigInt(request.candidate.kaId),
       ...(subGraphName === undefined ? {} : { subGraphName }),
+      // Whatever a catalog row may bring can also be held already.
+      readLimits: {
+        maxQuadCount: DEFAULT_CG_SHARED_PROJECTION_VERIFICATION_LIMITS_V1.maxPublicTriples,
+        maxNQuadsBytes: DEFAULT_CG_SHARED_PROJECTION_VERIFICATION_LIMITS_V1.maxProjectionBytes,
+      },
     });
     request.signal.throwIfAborted();
     if (isCurrent?.() === false) {
