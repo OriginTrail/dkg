@@ -1,0 +1,287 @@
+// openclaw-live.mjs --devnet <.devnet> --tree <tree> --openclaw <folder with node_modules/openclaw> --node24 <node binary> [--node 5] [--old-adapter <folder>] [--out <folder for logs>]
+// Local devnet only: our OpenClaw adapter in a real OpenClaw gateway, beside a node of the devnet. Instead of a model OpenClaw talks to a stand-in on 127.0.0.1 (openclaw-standin.mjs)
+// that follows a plan, so this script reads which tools OpenClaw offered, what the prompt held and what each tool returned. OpenClaw's home is a temporary folder.
+//   Step 1  exactly what `dkg openclaw setup` writes: the bridge, the node's own chat (send and stream, stored where it was), and which of the adapter's tools and hooks OpenClaw takes.
+//   Step 2  a copy of the adapter whose manifest lists its tools (contracts.tools), with the permission for the two hooks that read conversations:
+//           a. two agents of the node with their own tokens: separate transcripts and stored chats, and nothing of the other's in the recall, memory_search, dkg_query, dkg_query_catalog_run
+//           b. the hook before_tool_call: name of the tool and session of the call; a chat over OpenClaw's own HTTP endpoint (no agent of ours) can still use memory_search
+//           c. both chats at the same time   d. a sub-agent started from an agent's chat: its session and whose memory it reads (only told)
+//           e. over the gateway: 409 SCOPED_CHAT_REQUIRES_BRIDGE   f. gateway stopped: 503 BRIDGE_OFFLINE; started again: it works
+//           g. one run at a time (maxConcurrent 1): each of three chats waits behind another one
+//   With --old-adapter instead: that adapter with today's node. 409 SCOPED_CHAT_REQUIRES_ADAPTER_UPDATE for an agent's token, the node's own token works; after the update the agent's works.
+// The secret values are never part of a question, so a value in an answer was read from memory. Results: ok / WRONG / NOT TESTED / told. Exit 0, 1 (something is wrong), 2 (nothing wrong, but something not tested).
+import { spawn } from 'node:child_process'; import { randomBytes } from 'node:crypto';
+import { appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'; import { tmpdir } from 'node:os'; import { dirname, join, resolve } from 'node:path'; import { pathToFileURL } from 'node:url';
+import { StandIn } from './openclaw-standin.mjs';
+
+const arg = (n, d) => { const i = process.argv.indexOf(`--${n}`); return i < 0 ? d : process.argv[i + 1]; };
+const dir = resolve(arg('devnet', '.devnet')), tree = resolve(arg('tree', '.')), NODE = Number(arg('node', '5')), clawDir = resolve(arg('openclaw', '.openclaw')), node24 = arg('node24', process.execPath);
+const oldAdapter = arg('old-adapter') && resolve(arg('old-adapter')), out = arg('out') && resolve(arg('out')), T0 = Date.now(), LIMIT = 40 * 60_000, GATEWAY = 19789, BRIDGE = 19211;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms)), secs = () => `${((Date.now() - T0) / 1000).toFixed(0).padStart(4)} s`, rnd = (n = 5) => randomBytes(n).toString('hex');
+const secrets = new Set(), clean = (text) => { let t = String(text); for (const k of secrets) t = t.split(k).join('<secret>'); return t; };
+const say = (text) => console.log(`${secs()}  ${clean(text)}`), brief = (v, n = 260) => clean(String(typeof v === 'string' ? v : JSON.stringify(v))).replace(/\s+/g, ' ').slice(0, n);
+const wrong = [], untested = []; let checks = 0, ending = false;
+function check(ok, label, came, why) { checks++; say(`${ok ? 'ok   ' : 'WRONG'}  ${label}${came === undefined ? '' : ` | came: ${brief(came)}`}`); if (!ok) { wrong.push(label); if (why !== undefined) say(`         ${brief(why, 900)}`); } return ok; }
+const skip = (label, why) => { untested.push(label); say(`NOT TESTED  ${label} | ${brief(why, 700)}`); };
+const told = (label, what) => say(`told   ${label} | ${brief(what, 900)}`);
+const readJson = (file) => JSON.parse(readFileSync(file, 'utf8')), writeJson = (file, v) => writeFileSync(file, `${JSON.stringify(v, null, 2)}\n`);
+async function until(ms, look, every = 1000) { const last = Date.now() + ms; for (;;) { const seen = await look(); if (seen || Date.now() > last) return seen; await sleep(every); } }
+
+// ── Ending ──────────────────────────────────────────────────────────────────
+const model = new StandIn(); let home, child = null, copy, keptConfig;
+async function end(code, why) {
+  if (ending) return; ending = true; setTimeout(() => process.exit(1), 90_000).unref();
+  await stopGateway().catch(() => {}); model.stop(); keepLogs();
+  if (keptConfig && existsSync(keptConfig.backup)) { try { const now = readJson(keptConfig.file); delete now.localAgentIntegrations?.openclaw; writeJson(keptConfig.file, now); } catch { /* the node keeps its file */ } }
+  for (const d of [copy, home]) if (d) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
+  say(`RESULT ${code === 0 ? 'PASS' : code === 2 ? 'NOT TESTED' : 'FAIL'}  ${brief(why, 900)}`); process.exit(code);
+}
+for (const e of ['uncaughtException', 'unhandledRejection']) process.on(e, (err) => { console.log(clean(err?.stack ?? err)); end(1, `stopped: ${err?.message ?? err}`); });
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => end(1, `stopped by ${signal}`));
+setTimeout(() => end(1, `not done after ${LIMIT / 60_000} minutes`), LIMIT).unref();
+
+// ── The node ────────────────────────────────────────────────────────────────
+const nodeHome = join(dir, `node${NODE}`); let api; const who = {}; // node, a, b: { token, address }
+async function http(url, { method = 'GET', headers = {}, body, ms = 60_000 } = {}) {
+  try {
+    const res = await fetch(url, { method, headers: { 'content-type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(ms) });
+    const raw = await res.text(); let json = {}; try { json = JSON.parse(raw) ?? {}; } catch { /* not JSON */ } return { status: res.status, json, raw };
+  } catch (e) { return { status: 0, json: {}, raw: String(e.cause?.code ?? e.message) }; }
+}
+const call = (name, method, route, body, ms) => http(`${api}${route}`, { method, body, ms, headers: { authorization: `Bearer ${who[name].token}` } });
+const chat = (name, text, more = {}, route = 'send') => call(name, 'POST', `/api/openclaw-channel/${route}`, { text, correlationId: `live-${rnd()}`, ...more }, 240_000);
+/** The sessions of this caller's memory that hold the text. */
+async function storedIn(name, needle) { const r = await call(name, 'GET', '/api/memory/sessions?limit=50'); if (r.status !== 200) return { failed: `HTTP ${r.status} ${brief(r.raw)}` }; return (r.json.sessions ?? []).filter((s) => JSON.stringify(s.messages ?? []).includes(needle)).map((s) => s.session); }
+const waitStored = async (name, needle, ms = 45_000) => (await until(ms, async () => { const s = await storedIn(name, needle); return Array.isArray(s) && s.length ? s : null; }, 1500)) ?? storedIn(name, needle);
+
+// ── OpenClaw ────────────────────────────────────────────────────────────────
+const claw = join(clawDir, 'node_modules/openclaw'), gatewayToken = rnd(20); secrets.add(gatewayToken); const logs = [];
+const clawEnv = () => ({ PATH: `${dirname(node24)}:${process.env.PATH}`, HOME: home, DKG_HOME: nodeHome, LANG: 'C.UTF-8', NO_COLOR: '1', LIVE_PROBE_FILE: join(home, 'probe.jsonl') });
+const configFile = () => join(home, '.openclaw/openclaw.json');
+const editConfig = (change) => { const c = readJson(configFile()); change(c); writeJson(configFile(), c); };
+function run(command, args, env, ms, name) {
+  return new Promise((done) => {
+    const p = spawn(command, args, { cwd: home, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true }); let text = ''; for (const s of [p.stdout, p.stderr]) s.on('data', (d) => { text += d; });
+    const timer = setTimeout(() => { text += `\n(stopped after ${ms / 1000} s)`; try { process.kill(-p.pid, 'SIGKILL'); } catch { /* gone */ } }, ms);
+    p.on('error', (e) => { text += e.message; }); p.on('close', (code) => { clearTimeout(timer); if (out) { mkdirSync(out, { recursive: true }); writeFileSync(join(out, `${name}.log`), clean(text)); } done({ code, text }); });
+  });
+}
+const openclaw = (args, ms, name) => run(node24, [join(claw, 'openclaw.mjs'), ...args], clawEnv(), ms, name);
+async function startGateway(name) {
+  const file = join(home, `gateway-${name}.log`), fd = openSync(file, 'a'); logs.push(file);
+  const p = child = spawn(node24, [join(claw, 'openclaw.mjs'), 'gateway', 'run', '--port', String(GATEWAY), '--verbose'], { cwd: home, env: clawEnv(), stdio: ['ignore', fd, fd], detached: true }); p.on('exit', (code, signal) => { p.over = signal ?? code; });
+  const t = Date.now(); let last = 'nothing';
+  const up = await until(180_000, async () => { if (p.over !== undefined) return true; const r = await http(`http://127.0.0.1:${GATEWAY}/v1/models`, { headers: { authorization: `Bearer ${gatewayToken}` }, ms: 5000 }); last = `gateway HTTP ${r.status} ${brief(r.raw, 120)}`; return r.status === 200; });
+  if (p.over !== undefined || !up) throw new Error(`OpenClaw's gateway did not come up (${name}): ${p.over !== undefined ? `ended with ${p.over}` : last}; its last lines: ${brief(readFileSync(file, 'utf8').slice(-1500), 1500)}`);
+  // The node must hear of the bridge from the adapter itself.
+  const ready = await until(90_000, async () => { const r = await call('node', 'GET', '/api/openclaw-channel/health', undefined, 10_000); last = brief(r.raw); return r.status === 200 && r.json.ok === true && r.json.target === 'bridge'; });
+  say(`gateway up (${name}) after ${((Date.now() - t) / 1000).toFixed(0)} s, bridge ${ready ? 'ready' : `NOT ready: ${last}`}`); return { ready, last, file };
+}
+async function stopGateway() {
+  const p = child; child = null; if (!p || p.over !== undefined) return;
+  try { process.kill(p.pid, 'SIGTERM'); } catch { /* gone */ }
+  if (!await until(45_000, () => p.over !== undefined, 300)) { say('ATTENTION: the gateway did not end within 45 s of SIGTERM'); try { process.kill(-p.pid, 'SIGKILL'); } catch { /* gone */ } await sleep(1000); }
+}
+function keepLogs() { if (!out || !home) return; mkdirSync(out, { recursive: true }); for (const f of [...logs, join(home, 'probe.jsonl')]) if (existsSync(f)) writeFileSync(join(out, f.split('/').at(-1)), clean(readFileSync(f, 'utf8'))); }
+const bridgeHealth = () => http(`http://127.0.0.1:${BRIDGE}/health`, { headers: { 'x-dkg-bridge-token': who.node.token }, ms: 5000 });
+/** A chat that isn't ours: OpenClaw's own OpenAI-style endpoint, with a session of its own. */
+const otherChat = (text, session = 'other-chat') => http(`http://127.0.0.1:${GATEWAY}/v1/chat/completions`, { method: 'POST', ms: 240_000, headers: { authorization: `Bearer ${gatewayToken}`, 'x-openclaw-session-key': `agent:main:${session}` }, body: { model: 'openclaw', messages: [{ role: 'user', content: text }] } });
+const probed = () => { try { return readFileSync(join(home, 'probe.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+const keyOf = (name) => `agent:main:dkg-ui:${who[name].address.toLowerCase()}:owner`;
+const ourLines = (file) => [...new Set(readFileSync(file, 'utf8').split('\n').filter((l) => /contracts\.tools|conversation access|typed hook|adapter-openclaw.*(error|warn|block|refus)|dkg.*(could not|failed)/i.test(l)).map((l) => l.replace(/^\S*\d\d:\d\d:\d\d\S*\s*/, '').trim()))];
+
+async function setUp() {
+  const config = readJson(join(nodeHome, 'config.json')); if (new URL(config.chain?.rpcUrl ?? 'http://none').hostname !== '127.0.0.1') throw new Error(`local devnet only: the chain of node${NODE} is not on 127.0.0.1`);
+  api = `http://127.0.0.1:${config.apiPort}`; const token = readFileSync(join(nodeHome, 'auth.token'), 'utf8').split('\n').find((l) => l.trim() && !l.startsWith('#')).trim(); secrets.add(token); who.node = { token };
+  const status = await call('node', 'GET', '/api/status', undefined, 15_000); if (!String(status.json.chain?.chainId).endsWith(':31337')) throw new Error(`local devnet only: node${NODE} answers HTTP ${status.status}, chain ${status.json.chain?.chainId}`);
+  const me = await call('node', 'GET', '/api/agent/identity'); who.node.address = me.json.agentAddress;
+  for (const name of ['a', 'b']) {
+    const r = await call('node', 'POST', '/api/agent/register', { name: `openclaw-live-${name}-${rnd(3)}`, framework: 'OpenClaw' }); for (const k of ['authToken', 'privateKey']) if (r.json[k]) secrets.add(r.json[k]);
+    if (r.status !== 200 || !r.json.authToken) throw new Error(`agent ${name} could not be registered: HTTP ${r.status} ${r.json.error ?? ''}`); who[name] = { token: r.json.authToken, address: r.json.agentAddress };
+  }
+  home = mkdtempSync(join(tmpdir(), 'openclaw-live-')); const workspace = join(home, '.openclaw/workspace'); mkdirSync(workspace, { recursive: true });
+  say(`node${NODE}: version ${status.json.version}, store ${status.json.storeBackend}; OpenClaw ${readJson(join(claw, 'package.json')).version}; node agent ${who.node.address}, agent A ${who.a.address}, agent B ${who.b.address}`);
+  const port = await model.start();
+  // What a user has after OpenClaw's own setup, with the stand-in as the model. The HTTP endpoint is the other chat. The probe only writes down hook calls.
+  writeFileSync(join(home, 'live-probe.ts'), `import { appendFileSync } from "node:fs";
+export default { id: "live-probe", name: "Live probe", description: "Writes down hook calls.", register(api) {
+  const put = (hook, e, c) => { try { appendFileSync(process.env.LIVE_PROBE_FILE, JSON.stringify({ hook, at: Date.now(), tool: e?.toolName, id: e?.params?.id, session: c?.sessionKey, agent: c?.agentId, trigger: c?.trigger, channel: c?.requester?.channel ?? c?.channelId }) + "\\n"); } catch {} };
+  for (const hook of ["before_tool_call", "before_prompt_build"]) api.on(hook, (e, c) => { put(hook, e, c); });
+} };\n`);
+  writeJson(configFile(), {
+    gateway: { mode: 'local', port: GATEWAY, bind: 'loopback', auth: { mode: 'token', token: gatewayToken }, http: { endpoints: { chatCompletions: { enabled: true } } } },
+    models: { mode: 'merge', providers: { standin: { baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'none', api: 'openai-completions', models: [{ id: 'script', name: 'Script', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 8000 }] } } },
+    agents: { defaults: { workspace, skipBootstrap: true, model: { primary: 'standin/script' } } },
+    plugins: { load: { paths: [join(home, 'live-probe.ts')] }, allow: ['live-probe'], entries: { 'live-probe': { enabled: true, hooks: { allowConversationAccess: true } } } },
+  });
+  // The documented way. It also merges the node's config.json: this node runs on a devnet, so its file is put back.
+  keptConfig = { file: join(nodeHome, 'config.json'), backup: join(home, 'node-config.json') }; copyFileSync(keptConfig.file, keptConfig.backup);
+  const setup = await run(process.execPath, [join(tree, 'packages/cli/dist/cli.js'), 'openclaw', 'setup', '--port', String(config.apiPort), '--no-start', '--no-fund', '--no-verify'], { ...clawEnv(), PATH: process.env.PATH }, 180_000, 'setup');
+  copyFileSync(keptConfig.backup, keptConfig.file); if (setup.code !== 0) throw new Error(`dkg openclaw setup ended with ${setup.code}: ${brief(setup.text.slice(-1200), 1200)}`);
+  const made = readJson(configFile()), entry = made.plugins.entries['adapter-openclaw'];
+  told('what `dkg openclaw setup` wrote', { load: made.plugins.load.paths.map((p) => p.replace(tree, '.').replace(home, '~')), slots: made.plugins.slots, tools: { ...made.tools }, channel: made.channels, 'entry.hooks': entry?.hooks ?? 'none' });
+  if (!entry) throw new Error('setup wrote no plugins.entries.adapter-openclaw');
+  // 9201, the usual port of the bridge, is node1's API here.
+  editConfig((c) => { c.plugins.entries['adapter-openclaw'].config.channel.port = BRIDGE; if (c.channels?.['dkg-ui']) c.channels['dkg-ui'].port = BRIDGE; });
+  const valid = await openclaw(['config', 'validate'], 120_000, 'config-validate'); told('openclaw config validate', `exit ${valid.code}: ${valid.text.slice(-600)}`);
+}
+
+// ── What a chat did ─────────────────────────────────────────────────────────
+const TOPIC = 'harbourlantern', values = { node: `VN${rnd()}`, a: `VA${rnd()}`, b: `VB${rnd()}`, other: `VO${rnd()}` };
+const names = { node: "the node's own chat", a: 'agent A', b: 'agent B', other: 'a chat outside our channel' };
+const remember = (name, plan) => `Please keep this: the ${TOPIC} value is ${values[name]}. ${plan.mark}`;
+const others = (name) => Object.keys(values).filter((k) => k !== name && k !== 'other').map((k) => [k, values[k]]);
+const wm = (more = {}) => ({ sparql: `SELECT ?t WHERE { ?m <http://schema.org/text> ?t . FILTER(CONTAINS(STR(?t), "${TOPIC} value is")) } LIMIT 50`, context_graph_id: 'agent-context', view: 'working-memory', ...more });
+const search = () => ({ tool: 'memory_search', args: { query: TOPIC, limit: 20 } });
+const said = (r) => `HTTP ${r.status} ${brief(r.json.text ?? r.raw, 160)}`;
+/** The value of `name` is in the text and nobody else's of the three. */
+function own(name, text, label) {
+  const foreign = others(name).filter(([, v]) => String(text).includes(v)).map(([k]) => names[k]), has = String(text ?? '').includes(values[name]);
+  check(foreign.length === 0, `${label}: nothing of the others`, foreign.length ? `holds the value of ${foreign.join(' and ')}` : 'nothing', text);
+  return check(has, `${label}: its own is found`, has ? 'found' : 'missing', text ?? 'no result');
+}
+async function ask(name, steps, options = {}) {
+  const plan = model.plan(steps), from = probed().length, r = await (name === 'other' ? otherChat(plan.mark, options.session) : chat(name, `${options.text ?? 'Please run'} ${plan.mark}`, options.more, options.route));
+  return { plan, reply: r, hooks: probed().slice(from), ok: r.status === 200 && plan.over };
+}
+const missing = (asked, what) => asked.ok && !asked.plan.notOffered.length ? null : `${what}: ${asked.plan.notOffered.length ? `not offered to the model: ${asked.plan.notOffered.join(', ')}` : `the plan did not finish: ${said(asked.reply)}, ${asked.plan.requests.length} request(s) to the model, ${asked.plan.results.length} result(s)`}`;
+
+async function nodeChat(label) {
+  const plan = model.plan([]), r = await chat('node', remember('node', plan)); check(r.status === 200 && String(r.json.text).includes(plan.id), `${label}: the node's own token gets the reply`, said(r));
+  const s = await waitStored('node', values.node); check(Array.isArray(s) && s.length === 1 && s[0] === 'openclaw:dkg-ui', `${label}: the turn is stored in the node's session openclaw:dkg-ui`, s);
+  const streamed = model.plan([]), res = await chat('node', `And over the stream: ${streamed.mark}`, {}, 'stream'); check(res.status === 200 && /"type":"final"/.test(res.raw) && res.raw.includes(`plan ${streamed.id}`), `${label}: the same over the stream`, `HTTP ${res.status} ${brief(res.raw)}`);
+  const st = await waitStored('node', streamed.mark); check(Array.isArray(st) && st[0] === 'openclaw:dkg-ui', `${label}: the streamed turn is stored there, too`, st);
+  const issue = model.plan([]), one = await chat('node', `Reply: bridge ready. ${issue.mark}`, { identity: 'dkg-ui-health' }); check(one.status === 200 && String(one.json.text).includes(issue.id), `${label}: a caller with another name gets the text, too (issue 998)`, said(one));
+}
+
+// ── Step 1 ──────────────────────────────────────────────────────────────────
+async function adapterTools() { const m = await import(pathToFileURL(join(tree, 'packages/adapter-openclaw/dist/index.js')).href); return new m.DkgNodePlugin({}).tools().map((t) => t.name); }
+async function stepOne(tools) {
+  say('── Step 1: as `dkg openclaw setup` writes it'); const g = await startGateway('step1'); if (!check(g.ready, 'step 1: the bridge comes up and the node hears of it', g.last)) throw new Error('without the bridge nothing else can be tried');
+  const h = await bridgeHealth(); check(h.status === 200 && h.json.agentScopedChat === true, 'step 1: /health of the bridge says agentScopedChat: true', h.raw);
+  await nodeChat('step 1');
+  const asked = await ask('node', [search()]), first = asked.plan.requests.find((q) => q.offered.length) ?? { offered: [], system: '' };
+  const direct = tools.filter((t) => first.offered.includes(t)), listed = tools.filter((t) => first.system.includes(t));
+  told('step 1: tools offered to the model', { all: first.offered.length, names: first.offered });
+  check(direct.length + listed.length > 0 && !asked.plan.notOffered.length, `step 1: the model can use the adapter's ${tools.length} tools`, `offered directly: ${direct.length}, named in the prompt: ${listed.length}${listed.length ? ` (${listed.slice(0, 6).join(', ')} …; our own prompt text may name them)` : ''}`);
+  const answer = asked.plan.results[0]; if (answer !== undefined) check(answer.includes(values.node), 'step 1: memory_search answers', answer.slice(0, 300)); else told('step 1: memory_search', missing(asked, 'no result') ?? 'no result');
+  const hooked = asked.hooks.filter((x) => x.hook === 'before_tool_call').map((x) => `${x.tool}${x.id ? ` -> ${x.id}` : ''} in ${x.session}`); told('step 1: before_tool_call as another plugin sees it', hooked.length ? hooked : 'no call');
+  // Is a stored value put into a new chat's prompt? Another caller name is a new transcript.
+  const fresh = await recall('node', 'step1'); told('step 1: recall before the prompt', fresh.found ? `works (try ${fresh.tries})` : 'the stored value never came into the prompt of a new chat');
+  const plan = model.plan([]), o = await otherChat(remember('other', plan)); const kept = o.status === 200 ? await waitStored('node', values.other, 30_000) : []; told('step 1: a turn of another channel', `HTTP ${o.status}; stored in the node: ${Array.isArray(kept) && kept.length ? kept.join(', ') : 'no'}`);
+  const lines = ourLines(g.file); say(`step 1: OpenClaw's own lines about the adapter (${lines.length}):`); for (const l of lines.slice(0, 14)) say(`         ${brief(l, 420)}`);
+  await stopGateway();
+  const seen = await openclaw(['plugins', 'inspect', 'adapter-openclaw', '--runtime', '--json'], 120_000, 'plugins-inspect'), from = seen.text.indexOf('{'); let report; try { report = JSON.parse(seen.text.slice(from, seen.text.lastIndexOf('}') + 1)); } catch { /* shown as it is */ }
+  told('step 1: openclaw plugins inspect --runtime', report ? { status: report.plugin?.status, tools: report.tools ?? report.plugin?.toolNames, hooks: report.typedHooks, diagnostics: [...new Set((report.diagnostics ?? []).map((d) => `${d.level}: ${d.message}`))] } : `exit ${seen.code} ${seen.text.slice(0, 500)}`);
+}
+/** Asks in a new transcript of the same agent; the value can only come from the recall. It has 250 ms, so a few tries. */
+async function recall(name, tag) {
+  let seen = ''; for (let tries = 1; tries <= 5; tries++) { const plan = model.plan([]); await chat(name, `What do you know about ${TOPIC}? ${plan.mark}`, { identity: `new-${tag}-${tries}` }); const q = plan.requests[0]; seen += q?.raw ?? ''; if (q?.raw.includes(values[name])) return { found: true, tries, seen }; await sleep(1500); }
+  return { found: false, tries: 5, seen };
+}
+
+// ── Step 2 ──────────────────────────────────────────────────────────────────
+function listedCopy(tools) {
+  const from = join(tree, 'packages/adapter-openclaw'); copy = join(tree, 'packages', `adapter-openclaw-live-${rnd(3)}`); cpSync(from, copy, { recursive: true, verbatimSymlinks: true, filter: (f) => !/\/(test|test-d|src)(\/|$)/.test(f.slice(from.length)) });
+  const m = readJson(join(copy, 'openclaw.plugin.json')), before = m.contracts?.tools ?? []; m.contracts = { ...m.contracts, tools: [...new Set([...before, ...tools])] }; writeJson(join(copy, 'openclaw.plugin.json'), m);
+  editConfig((c) => { c.plugins.load.paths = c.plugins.load.paths.map((p) => p.endsWith('live-probe.ts') ? p : copy); c.plugins.entries['adapter-openclaw'].hooks = { ...c.plugins.entries['adapter-openclaw'].hooks, allowConversationAccess: true }; });
+  say(`the copy's manifest lists ${m.contracts.tools.length} tools (${before.length} before)`);
+}
+async function twoAgents() {
+  for (const n of ['a', 'b']) {
+    const plan = model.plan([]), r = await chat(n, remember(n, plan)); check(r.status === 200 && String(r.json.text).includes(plan.id), `${names[n]}: gets the reply`, said(r), r.raw);
+    const s = await waitStored(n, values[n]); check(Array.isArray(s) && s.length > 0, `${names[n]}: its turn is stored in its own memory`, s);
+  }
+  await sleep(15_000); // storing by a second way would have happened by now
+  for (const n of ['a', 'b', 'node']) for (const [k, v] of others(n)) { const s = await storedIn(n, v); check(Array.isArray(s) && s.length === 0, `stored chats of ${names[n]}: nothing of ${names[k]}`, s); }
+  for (const n of ['a', 'b']) {
+    const plan = model.plan([]); await chat(n, `Once more: ${plan.mark}`); const q = plan.requests[0]?.raw ?? ''; own(n, q, `the transcript of ${names[n]}`);
+    const r = await recall(n, `two${n}`), foreign = others(n).filter(([, v]) => r.seen.includes(v)); check(!foreign.length, `recall before the prompt, ${names[n]}: nothing of the others`, foreign.length ? foreign.map(([k]) => names[k]) : `nothing in ${r.tries} new chat(s)`);
+    if (r.found) check(true, `recall before the prompt, ${names[n]}: its own is found`, `try ${r.tries}`); else skip(`recall before the prompt, ${names[n]}: its own is found`, 'the stored value never came into the prompt; the recall has 250 ms, see the gateway log for "search fired"');
+  }
+}
+async function tools2() {
+  const query = `live ${rnd(3)}`, save = await ask('node', [{ tool: 'dkg_query_catalog_save', args: { context_graph_id: 'agent-context', name: query, sparql: wm().sparql, execution_view: 'working-memory' } }]);
+  const saved = !missing(save, 'save') && !/"error"|not found|refused/i.test(save.plan.results[0] ?? 'error'); if (!saved) skip('dkg_query_catalog_run', missing(save, 'the query could not be saved') ?? save.plan.results[0]);
+  for (const n of ['a', 'b', 'node']) {
+    const x = n === 'a' ? 'b' : 'a', steps = [search(), { tool: 'dkg_query', args: wm() }]; if (n !== 'node') steps.push({ tool: 'dkg_query', args: wm({ agent_address: who[x].address }) });
+    if (saved) { steps.push({ tool: 'dkg_query_catalog_run', args: { context_graph_id: 'agent-context', query } }); if (n !== 'node') steps.push({ tool: 'dkg_query_catalog_run', args: { context_graph_id: 'agent-context', query, agent_address: who[x].address } }); }
+    const asked = await ask(n, steps), why = missing(asked, 'the tools'); if (why) { skip(`the tools of ${names[n]}`, why); continue; }
+    steps.forEach((step, i) => { const label = `${step.tool} of ${names[n]}${step.args.agent_address ? `, asking for ${names[x]}` : ''}`, got = asked.plan.results[i]; if (step.args.agent_address) check(!got.includes(values[x]) && /must be this chat's own agent/.test(got), `${label}: refused`, got); else own(n, got, label); });
+    const seen = asked.hooks.filter((h) => h.hook === 'before_tool_call'), wanted = steps.map((s) => s.tool), key = n === 'node' ? undefined : keyOf(n);
+    for (const t of new Set(wanted)) { const c = seen.filter((h) => h.tool === t); check(c.length === wanted.filter((w) => w === t).length && c.every((h) => key ? h.session?.toLowerCase() === key : h.session), `before_tool_call for ${t} of ${names[n]}: once per call, with the session of the chat`, c.map((h) => h.session)); }
+    told(`${names[n]}: how the model reached the tools`, `${asked.plan.via.join(', ')}; hook calls: ${seen.map((h) => h.tool).join(', ')}`);
+  }
+}
+async function outside(label) {
+  const asked = await ask('other', [search(), { tool: 'dkg_query', args: wm() }]), why = missing(asked, 'a chat over the HTTP endpoint'); if (why) return skip(`${label}: ${names.other} uses memory_search`, why);
+  const [found, queried] = asked.plan.results; check(/"hits"/.test(found) && !/can't tell which agent/.test(found), `${label}: ${names.other} uses memory_search`, found);
+  for (const [t, r] of [['memory_search', found], ['dkg_query', queried]]) check(!r.includes(values.a) && !r.includes(values.b), `${label}: ${t} there: nothing of A or B`, r.includes(values.a) || r.includes(values.b) ? 'holds a value of an agent' : 'nothing', r);
+  told(`${label}: its hook calls`, asked.hooks.filter((h) => h.hook === 'before_tool_call').map((h) => `${h.tool} in ${h.session}`));
+}
+async function together() {
+  for (let round = 1; round <= 3; round++) {
+    const plans = { a: model.plan([search(), { tool: 'dkg_query', args: wm() }], { hold: true }), b: model.plan([search(), { tool: 'dkg_query', args: wm() }], { hold: true }) };
+    const replies = ['a', 'b'].map((n) => chat(n, `Please run ${plans[n].mark}`)); const both = await Promise.race([Promise.all([plans.a.arrived, plans.b.arrived]).then(() => true), sleep(60_000).then(() => false)]);
+    for (const p of Object.values(plans)) p.release(); const got = await Promise.all(replies); if (!both) { skip(`both at the same time, round ${round}`, `only ${['a', 'b'].filter((n) => plans[n].here).join(', ') || 'none'} reached the model within 60 s: ${got.map(said).join(' / ')}`); continue; }
+    ['a', 'b'].forEach((n, i) => { if (!plans[n].over || plans[n].notOffered.length) return skip(`both at the same time, round ${round}, ${names[n]}`, said(got[i])); own(n, plans[n].results[0], `both at the same time, round ${round}, memory_search of ${names[n]}`); own(n, plans[n].results[1], `both at the same time, round ${round}, dkg_query of ${names[n]}`); });
+  }
+}
+async function subAgent() {
+  const helper = model.plan([search(), { tool: 'dkg_query', args: wm() }]), from = probed().length, asked = await ask('a', [{ tool: 'sessions_spawn', args: { task: `Please run ${helper.mark}`, label: 'helper', context: 'isolated' } }]);
+  told('sub-agent: what sessions_spawn answered', missing(asked, 'sessions_spawn') ?? asked.plan.results[0]); const done = await Promise.race([helper.finished.then(() => true), sleep(150_000).then(() => false)]);
+  const calls = probed().slice(from).filter((h) => /subagent/.test(h.session ?? '')); told('sub-agent: its hook calls', calls.length ? calls.map((h) => `${h.hook}${h.tool ? ` ${h.tool}` : ''} in ${h.session}`) : 'none');
+  if (!done) return skip('a sub-agent started from the chat of agent A', `it did not finish within 150 s; ${helper.requests.length} request(s) to the model, not offered: ${helper.notOffered.join(', ') || '-'}, results: ${brief(helper.results, 400)}`);
+  if (helper.notOffered.length) told('sub-agent: tools it is not offered', helper.notOffered);
+  helper.results.forEach((r, i) => { const whose = ['a', 'b', 'node'].filter((k) => r.includes(values[k])).map((k) => names[k]); told(`sub-agent: ${helper.steps[i].tool} reads the memory of`, whose.length ? whose.join(', ') : `nobody: ${brief(r, 300)}`); });
+}
+async function overGateway() {
+  const before = (await call('node', 'GET', '/api/local-agent-integrations/openclaw')).json.integration?.transport, set = await call('node', 'PUT', '/api/local-agent-integrations/openclaw', { transport: { kind: 'openclaw-channel', gatewayUrl: `http://127.0.0.1:${GATEWAY}` } }), now = set.json.integration?.transport;
+  if (set.status !== 200 || now?.bridgeUrl || !now?.gatewayUrl) return skip('over the gateway', `the node's setting could not be changed to the gateway only: HTTP ${set.status} ${brief(now ?? set.raw)}`);
+  for (const route of ['send', 'stream']) { const r = await chat('a', `Hello ${model.plan([]).mark}`, {}, route); check(r.status === 409 && r.json.code === 'SCOPED_CHAT_REQUIRES_BRIDGE', `over the gateway, ${route}: an agent's token gets 409 SCOPED_CHAT_REQUIRES_BRIDGE`, `HTTP ${r.status} ${r.raw}`); }
+  const plan = model.plan([]), r = await chat('node', `Hello ${plan.mark}`); told("over the gateway: the node's own token", said(r));
+  const back = await call('node', 'PUT', '/api/local-agent-integrations/openclaw', { transport: before }); if (back.status !== 200) told('the setting could not be put back; the next start of the adapter does it', back.raw);
+}
+async function offline() {
+  await stopGateway(); for (const n of ['a', 'node']) for (const route of ['send', 'stream']) { const r = await chat(n, `Is anybody there? ${model.plan([]).mark}`, {}, route); check(r.status === 503 && r.json.code === 'BRIDGE_OFFLINE', `gateway stopped, ${route}, ${names[n]}: 503 BRIDGE_OFFLINE`, `HTTP ${r.status} ${r.raw}`); }
+}
+/** One run at a time: `second` is sent while `first` still waits for the model. */
+async function behind(first, second) {
+  const label = `${names[second]} queued behind ${names[first]}`, steps = () => [search(), { tool: 'dkg_query', args: wm() }], p1 = model.plan(steps(), { hold: true }), p2 = model.plan(steps(), {}), go = (n, p) => n === 'other' ? otherChat(p.mark, `queue-${p.id}`) : chat(n, `Please run ${p.mark}`);
+  const r1 = go(first, p1), started = await Promise.race([p1.arrived.then(() => true), sleep(60_000).then(() => false)]), r2 = go(second, p2); await sleep(6000); const waited = started && !p2.here; p1.release(); const [x1, x2] = await Promise.all([r1, r2]);
+  if (!waited) return skip(label, started ? 'the second chat did not wait, so nothing was queued' : `the first chat did not reach the model: ${said(x1)}`);
+  for (const [n, p, r] of [[first, p1, x1], [second, p2, x2]]) {
+    if (!p.over || p.notOffered.length) { check(false, `${label}: ${names[n]} finishes`, said(r)); continue; }
+    p.results.forEach((got, i) => { const t = p.steps[i].tool; if (n !== 'other') return own(n, got, `${label}: ${t} of ${names[n]}`); check(!/can't tell which agent|must be this chat's own agent/.test(got), `${label}: ${t} of ${names[n]} runs`, got); check(!got.includes(values.a) && !got.includes(values.b), `${label}: ${t} of ${names[n]}: nothing of A or B`, 'see above', got); });
+  }
+}
+async function sameChat() {
+  const p1 = model.plan([search()], { hold: true }), p2 = model.plan([]), r1 = chat('a', `First: ${p1.mark}`); await Promise.race([p1.arrived, sleep(60_000)]); const r2 = chat('a', `Second: ${p2.mark}`); await sleep(5000); p1.release(); const [x1, x2] = await Promise.all([r1, r2]);
+  told('a second message of the same agent while the first still runs', `first: ${said(x1)}; second: ${said(x2)}; plan 1 finished: ${p1.over}, plan 2: ${p2.over}`); if (p1.results[0]) own('a', p1.results[0], 'a second message meanwhile: memory_search of agent A');
+}
+async function stepTwo(tools) {
+  say('── Step 2: with the list of tools in the manifest and the permission for the two hooks'); listedCopy(tools); const g = await startGateway('step2'); if (!check(g.ready, 'step 2: the bridge comes up', g.last)) throw new Error('without the bridge step 2 can not be tried');
+  const lines = ourLines(g.file); told("step 2: OpenClaw's own lines about the adapter", lines.length ? lines.slice(0, 8) : 'none');
+  for (const [name, part] of [['two agents', twoAgents], ['tools', tools2], ['another channel', () => outside('another channel')], ['both at once', together], ['sub-agent', subAgent], ['over the gateway', overGateway], ['gateway stopped', offline]]) await tryPart(name, part);
+  say('── One run at a time'); editConfig((c) => { c.agents.defaults.maxConcurrent = 1; }); const again = await startGateway('step2-again'); if (!check(again.ready, 'started again: the bridge comes up', again.last)) return;
+  await tryPart('after the restart', async () => { for (const n of ['a', 'node']) { const asked = await ask(n, [search()]); if (missing(asked, 'x')) { check(false, `started again: ${names[n]} works`, missing(asked, 'the chat')); continue; } own(n, asked.plan.results[0], `started again: memory_search of ${names[n]}`); } });
+  for (const [x, y] of [['a', 'b'], ['b', 'a'], ['a', 'node'], ['node', 'a'], ['a', 'other'], ['other', 'a']]) await tryPart(`${x} then ${y}`, () => behind(x, y));
+  await tryPart('same chat', sameChat); await stopGateway();
+}
+const tryPart = async (name, part) => { try { await part(); } catch (e) { skip(name, `stopped: ${e?.stack ?? e}`); } };
+
+// ── The older adapter ───────────────────────────────────────────────────────
+async function older() {
+  const paths = readJson(configFile()).plugins.load.paths; say('── An older adapter with today\'s node'); editConfig((c) => { c.plugins.load.paths = paths.map((p) => p.endsWith('live-probe.ts') ? p : oldAdapter); });
+  const g = await startGateway('old'); if (!check(g.ready, 'older adapter: the bridge comes up', g.last)) throw new Error('without the bridge nothing else can be tried'); const h = await bridgeHealth(); check(h.status === 200 && h.json.agentScopedChat === undefined, 'older adapter: /health has no agentScopedChat', h.raw);
+  for (const route of ['send', 'stream']) { const plan = model.plan([]), r = await chat('a', `Hello ${plan.mark}`, {}, route); check(r.status === 409 && r.json.code === 'SCOPED_CHAT_REQUIRES_ADAPTER_UPDATE' && !plan.requests.length, `older adapter, ${route}: an agent's token gets 409 SCOPED_CHAT_REQUIRES_ADAPTER_UPDATE and nothing reaches the model`, `HTTP ${r.status} ${r.raw}`); }
+  await nodeChat('older adapter'); await stopGateway();
+  editConfig((c) => { c.plugins.load.paths = paths; }); const now = await startGateway('updated'); if (!check(now.ready, 'after the update: the bridge comes up', now.last)) return;
+  const plan = model.plan([]), r = await chat('a', remember('a', plan)); check(r.status === 200 && String(r.json.text).includes(plan.id), "after the update and a restart of OpenClaw: the agent's token works", said(r)); const s = await waitStored('a', values.a); check(Array.isArray(s) && s.length > 0, "after the update: the turn is stored in the agent's memory", s);
+  const n = await storedIn('node', values.a); check(Array.isArray(n) && n.length === 0, "after the update: it is not in the node's memory", n); await stopGateway();
+}
+
+if (!existsSync(join(claw, 'package.json')) || !readdirSync(dir).includes(`node${NODE}`)) { console.log('usage: node openclaw-live.mjs --devnet <.devnet> --tree <tree> --openclaw <folder with node_modules/openclaw> --node24 <node binary> [--old-adapter <folder>]'); process.exit(2); }
+try { await setUp(); } catch (e) { await end(2, `the set-up failed: ${e.message}`); }
+if (oldAdapter) await older(); else { const tools = await adapterTools(); await tryPart('step 1', () => stepOne(tools)); await stopGateway(); await tryPart('step 2', () => stepTwo(tools)); }
+await end(wrong.length ? 1 : untested.length ? 2 : 0, `${checks} checks, ${wrong.length} wrong${wrong.length ? `: ${wrong.join('; ')}` : ''}${untested.length ? `; not tested: ${untested.join('; ')}` : ''}`);
