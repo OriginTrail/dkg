@@ -76,6 +76,7 @@ import {
   type PendingOrdinalRecoveryResult,
 } from '../src/chain-reconciler.js';
 import { packKnowledgeAssetIdFromIdentity } from '../src/ka-identity.js';
+import { CONFIRMATION_AGE_MS } from '../src/reconcile-cursor.js';
 import {
   graphHoldsTriple,
   knowledgeAssetSharedMemoryGraph,
@@ -1747,10 +1748,16 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
       await expect(first.internals.runVmReconcileForCg(localCgId, 'manual'))
         .resolves.toMatchObject({ unresolvedOrdinals: 0 });
       expect(first.visited.mock.calls.map(([, , ordinal]) => ordinal)).toEqual([0, 1]);
-      // The watermark follows once the settled ordinals are past the reorg depth.
+      // The watermark follows once the settled ordinals are past the reorg depth
+      // and as old as it asks for.
       headBlock += 100;
       await expect(first.internals.runVmReconcileForCg(localCgId, 'manual'))
+        .resolves.toMatchObject({ watermarkAfter: 0, unresolvedOrdinals: 0 });
+      const realNow = performance.now.bind(performance);
+      const later = vi.spyOn(performance, 'now').mockImplementation(() => realNow() + CONFIRMATION_AGE_MS);
+      await expect(first.internals.runVmReconcileForCg(localCgId, 'manual'))
         .resolves.toMatchObject({ watermarkAfter: 2, unresolvedOrdinals: 0 });
+      later.mockRestore();
       expect(first.visited).toHaveBeenCalledTimes(2);
       expect(savedRows.get(localCgId)).toMatchObject({ coreHosted: true, lastReconciledOrdinal: 2 });
 
