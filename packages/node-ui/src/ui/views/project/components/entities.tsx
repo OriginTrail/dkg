@@ -216,10 +216,11 @@ export function LayerContent({
     () => entities.filter(entity => !isQueryCatalogConfigurationEntity(entity)).length,
     [entities],
   );
-  const vmLayerStatus = memory.layerStatus?.vm ?? (memory.loading ? 'loading' : memory.error ? 'error' : 'ok');
-  const isInitialVerifiableMemoryLoad = layer === 'vm' && vmLayerStatus === 'loading' && entities.length === 0;
-  const isVerifiableMemoryUnavailable = layer === 'vm' && vmLayerStatus === 'error' && entities.length === 0;
-  const isEmptyVerifiableMemory = layer === 'vm' && vmLayerStatus === 'ok' && entities.length === 0;
+  const layerStatus = memory.layerStatus?.[layer] ?? (memory.loading ? 'loading' : memory.error ? 'error' : 'ok');
+  const isInitialVerifiableMemoryLoad = layer === 'vm' && layerStatus === 'loading' && entities.length === 0;
+  // A layer that could not be read and shows nothing is unavailable, not empty.
+  const isLayerUnavailable = layerStatus === 'error' && entities.length === 0;
+  const isEmptyVerifiableMemory = layer === 'vm' && layerStatus === 'ok' && entities.length === 0;
   const entityCount = memory.counts[layer];
 
   const handleTab = (tab: LayerContentTab) => (e: React.MouseEvent) => {
@@ -262,7 +263,7 @@ export function LayerContent({
 
       {activeTab === 'items' && (
         <div className="v10-layer-expand-body entities-tab" data-cg-scroll-key={`layer:${layer}:items`}>
-          {layer === 'vm' && !isInitialVerifiableMemoryLoad && !isVerifiableMemoryUnavailable && (
+          {layer === 'vm' && !isInitialVerifiableMemoryLoad && !isLayerUnavailable && (
             <VerifiableMemoryHeroBanner
               entities={entities}
               vmTriples={layerTriples}
@@ -279,16 +280,6 @@ export function LayerContent({
                 description="Knowledge Assets are being read from the verified layer."
               />
             </div>
-          ) : isVerifiableMemoryUnavailable ? (
-            <div className="v10-layer-widgets-strip empty">
-              <EmptyState
-                compact
-                tone="vm"
-                icon={<LayerGlyph layer="vm" />}
-                title="Verifiable Memory status unavailable."
-                description="This node could not read the verified layer right now."
-              />
-            </div>
           ) : !isEmptyVerifiableMemory && (
             <>
               <LayerWidgetStrip
@@ -299,12 +290,15 @@ export function LayerContent({
                 tripleCount={tripleCount}
                 contextGraphId={contextGraphId}
                 onComplete={memory.refresh}
+                unavailable={isLayerUnavailable}
               />
-              <EntityList
-                entities={entities}
-                layerKey={layer}
-                onSelectEntity={onSelectEntity}
-              />
+              {!isLayerUnavailable && (
+                <EntityList
+                  entities={entities}
+                  layerKey={layer}
+                  onSelectEntity={onSelectEntity}
+                />
+              )}
             </>
           )}
           {footer}

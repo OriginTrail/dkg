@@ -4,7 +4,7 @@ import { LayerGlyph } from '../../../components/ds/Badge.js';
 import { listAssertions, promoteAssertion, describePromoteError, publishAssertionsToVm, type ConvictionCostCovered } from '../../../api.js';
 import type { MemoryEntity } from '../../../hooks/useMemoryEntities.js';
 import { useProjectProfileContext } from '../../../hooks/useProjectProfile.js';
-import { entityMeta, layerNoun, VM_TRIPLE_STAT } from '../helpers.js';
+import { entityMeta, layerNoun, LAYER_CONFIG, VM_TRIPLE_STAT } from '../helpers.js';
 import { EmptyState, StatStrip, toneForLayer } from '../../../components/ContextGraphPrimitives.js';
 import { useVmPublishGate } from '../../../pages/conviction/useVmPublishGate.js';
 import { PublishEligibilityChipView } from '../../../pages/conviction/PublishEligibilityChip.js';
@@ -357,7 +357,7 @@ export function PublishVmWidget({ count, contextGraphId, onComplete, onResult }:
 
 // ─── Horizontal widget strip (stats + types + CTA) for the Entities tab ──
 
-export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCount = entityCount, tripleCount, contextGraphId, onComplete }: {
+export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCount = entityCount, tripleCount, contextGraphId, onComplete, unavailable = false }: {
   layer: 'wm' | 'swm' | 'vm';
   entities: MemoryEntity[];
   entityCount: number;
@@ -366,6 +366,8 @@ export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCou
   tripleCount: number;
   contextGraphId?: string;
   onComplete?: () => void;
+  /** The layer could not be read, so a zero count does not mean it is empty. */
+  unavailable?: boolean;
 }) {
   // Latest promote/publish outcome, lifted from the action widget so the "✓ Promoted
   // N triples" feedback survives that widget unmounting the instant the acted-on layer
@@ -380,9 +382,11 @@ export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCou
           compact
           tone={toneForLayer(layer)}
           icon={<LayerGlyph layer={layer} />}
-          title={`No ${layerNoun(layer, 2).toLowerCase()} yet`}
+          title={unavailable ? `${LAYER_CONFIG[layer].title} status unavailable.` : `No ${layerNoun(layer, 2).toLowerCase()} yet`}
           description={
-            layer === 'wm'
+            unavailable
+              ? `This node could not read the ${LAYER_CONFIG[layer].trustLevel} layer right now.`
+              : layer === 'wm'
               ? 'Import data or chat with agents to populate Working Memory.'
               : layer === 'swm'
                 ? 'Seal and share complete Knowledge Assets from Working Memory with the team.'
