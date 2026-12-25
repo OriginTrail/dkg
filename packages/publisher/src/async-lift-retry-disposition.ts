@@ -830,10 +830,7 @@ function describeRetryAction(
   }
 }
 
-/**
- * The blocker of a job still in flight that recovery looked at and could not settle. It has no retry
- * to wait for, so its projection names none; without this nothing would say why it does not move.
- */
+/** Why a job still in flight does not move: recovery could not settle it, and it has no retry to wait for. */
 export function inFlightRetryBlocker(lastCheck: AsyncLiftLastChainCheck): LiftJobRetryBlocker {
   return { ...blockerOf('chain_recheck_pending'), lastCheck };
 }
