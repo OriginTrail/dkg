@@ -21,6 +21,7 @@ import {
   normTerm,
   postJson,
   queryNode,
+  sleep,
   subscribeToGraph,
   type DevnetNode,
   type DevnetState,
@@ -102,6 +103,10 @@ async function expectOnlyMembersHave(value: string): Promise<void> {
   for (const node of [curator, member]) {
     expect(await storedTriples(node), `node${node.num}, in the graph, stores it`).toBeGreaterThan(0);
   }
+  await expectNothingOutside();
+}
+
+async function expectNothingOutside(): Promise<void> {
   const held = await Promise.all(outsiders.map(async (node) => `node${node.num}: ${await storedTriples(node)}`));
   expect(held, 'triples in the stores of the nodes outside the graph').toEqual(outsiders.map((node) => `node${node.num}: 0`));
 }
@@ -177,5 +182,11 @@ describe('private context graph', () => {
     });
     expect(updated.json?.status, `update: ${updated.status} ${JSON.stringify(updated.json)}`).toBe('confirmed');
     await expectOnlyMembersHave(second);
-  }, 480_000);
+    // A node looks for assets it lacks once a minute: watch the stores for longer than that.
+    const until = Date.now() + 75_000;
+    while (Date.now() < until) {
+      await sleep(5_000);
+      await expectNothingOutside();
+    }
+  }, 600_000);
 });
