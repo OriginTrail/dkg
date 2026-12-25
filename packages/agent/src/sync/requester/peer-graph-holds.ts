@@ -8,6 +8,8 @@ export const SYNC_PEER_GRAPH_HOLD_BASE_MS = 10 * 60_000;
 export const SYNC_PEER_GRAPH_HOLD_MAX_MS = 60 * 60_000;
 /** A hold is lengthened by up to this fraction, never shortened. */
 export const SYNC_PEER_GRAPH_HOLD_JITTER = 0.2;
+/** Shortest time between two fetches sent in spite of the same hold. */
+export const SYNC_PEER_GRAPH_HOLD_EARLY_ASK_MS = 60_000;
 const SYNC_PEER_GRAPH_HOLD_MAX_ENTRIES = 4_096;
 
 export interface SyncHoldTarget {
@@ -24,6 +26,14 @@ export interface SyncPeerGraphHold extends SyncHoldTarget {
   /** Consecutive refusals; that fetch has not completed from this peer in between. */
   readonly refusals: number;
   readonly heldUntil: number;
+  /** Last time the hold was lifted before its end. */
+  readonly liftedAt?: number;
+  /** Lifted, and not refused since. */
+  readonly lifted?: true;
+}
+
+function inForce(hold: SyncPeerGraphHold, at: number): boolean {
+  return at < hold.heldUntil && hold.lifted !== true;
 }
 
 /**
@@ -60,6 +70,11 @@ function describeScope(target: SyncHoldTarget): string {
  * hold doubles with each consecutive refusal up to a cap, the fetch is sent
  * again when it ends, and it clears once the fetch completes from that peer.
  * Other graphs of the peer and other peers of the graph are not affected.
+ *
+ * Two things lift a hold before it ends, because the peer may answer
+ * differently now: a catch-up the user started, and a new connection of the
+ * peer, which may have been restarted. Each lifts it at most once a minute. If
+ * the peer refuses again, the hold goes on to the end it had, no longer.
  *
  * The hold is enforced where every such fetch passes, the page fetch itself:
  * while it is in force the fetch fails at once with
@@ -98,7 +113,13 @@ export class SyncPeerGraphHolds {
     const key = this.key(operation);
     const at = this.now();
     const previous = this.entries.get(key);
-    if (previous && at < previous.heldUntil) return undefined;
+    if (previous && at < previous.heldUntil) {
+      if (previous.lifted !== true) return undefined;
+      const { lifted: _lifted, ...resumed } = previous;
+      const hold: SyncPeerGraphHold = { ...resumed, reason: reply.reason };
+      this.entries.set(key, hold);
+      return hold;
+    }
     const refusals = (previous?.refusals ?? 0) + 1;
     const own = Math.min(this.baseMs * 2 ** Math.min(refusals - 1, 30), this.maxMs);
     // The responder's own time left is honoured up to the cap, so a peer cannot
@@ -114,6 +135,7 @@ export class SyncPeerGraphHolds {
       get scope() { return describeScope(this); },
       reason: reply.reason,
       refusals,
+      ...(previous?.liftedAt === undefined ? {} : { liftedAt: previous.liftedAt }),
       heldUntil: at + (probe ? period : Math.ceil(period * (1 + this.random() * SYNC_PEER_GRAPH_HOLD_JITTER))),
     };
     this.entries.delete(key);
@@ -122,12 +144,30 @@ export class SyncPeerGraphHolds {
     return hold;
   }
 
-  /** Only retire the refusal history observed at admission. */
-  begin(operation: SyncHoldTarget, report?: (hold: SyncPeerGraphHold) => void) {
+  /** A new connection of the peer: it may have been restarted, so each of its held fetches may be sent once. */
+  peerConnected(peerId: string): void {
+    for (const [key, hold] of this.entries) if (hold.peerId === peerId) this.lift(key);
+  }
+
+  /** Lift a hold in force, unless that was done less than a minute ago. */
+  private lift(key: string): void {
+    const hold = this.entries.get(key);
+    const at = this.now();
+    if (hold === undefined || !inForce(hold, at)) return;
+    if (hold.liftedAt !== undefined && at < hold.liftedAt + SYNC_PEER_GRAPH_HOLD_EARLY_ASK_MS) return;
+    this.entries.set(key, { ...hold, liftedAt: at, lifted: true });
+  }
+
+  /**
+   * Only retire the refusal history observed at admission. `userStarted` sends
+   * the fetch in spite of a hold (see {@link lift}).
+   */
+  begin(operation: SyncHoldTarget, report?: (hold: SyncPeerGraphHold) => void, userStarted = false) {
     const key = this.key(operation);
+    if (userStarted) this.lift(key);
     const previous = this.entries.get(key);
     return {
-      held: previous && previous.heldUntil > this.now() ? new SyncPeerGraphHeldError(previous, this.now()) : undefined,
+      held: previous && inForce(previous, this.now()) ? new SyncPeerGraphHeldError(previous, this.now()) : undefined,
       assertAvailable: () => {
         const held = this.current(operation);
         if (held) throw new SyncPeerGraphHeldError(held, this.now());
@@ -145,13 +185,13 @@ export class SyncPeerGraphHolds {
 
   current(target: SyncHoldTarget): SyncPeerGraphHold | undefined {
     const hold = this.entries.get(this.key(target));
-    return hold !== undefined && this.now() < hold.heldUntil ? hold : undefined;
+    return hold !== undefined && inForce(hold, this.now()) ? hold : undefined;
   }
 
   /** Holds in force, for diagnostics. */
   snapshot(): SyncPeerGraphHold[] {
     const at = this.now();
-    return [...this.entries.values()].filter((hold) => at < hold.heldUntil);
+    return [...this.entries.values()].filter((hold) => inForce(hold, at));
   }
 
   private prune(at: number): void {
@@ -198,16 +238,16 @@ export class SyncPeerGraphHeldError extends SyncNotSentError {
 
 export function trackSyncWalk(
   holds: SyncPeerGraphHolds, peerId: string, contextGraphId: string,
-  fetch: Parameters<typeof syncPeerGraphHoldScope>[0],
+  fetch: Parameters<typeof syncPeerGraphHoldScope>[0] & { readonly userStarted?: boolean },
   onHold?: (hold: SyncPeerGraphHold) => void,
 ) {
   const scope = syncPeerGraphHoldScope(fetch);
   const data = fetch.phase === 'data';
-  const walk = scope && !data ? holds.begin({ peerId, contextGraphId, ...scope, stage: 'walk' }, onHold) : undefined;
+  const walk = scope && !data ? holds.begin({ peerId, contextGraphId, ...scope, stage: 'walk' }, onHold, fetch.userStarted) : undefined;
   return {
     heldAtStart: walk?.held,
     page: !data || !scope ? undefined : (offset: number) => {
-      const page = holds.begin({ peerId, contextGraphId, ...scope, stage: offset === 0 ? 'start' : 'continuation' }, onHold);
+      const page = holds.begin({ peerId, contextGraphId, ...scope, stage: offset === 0 ? 'start' : 'continuation' }, onHold, fetch.userStarted);
       if (page.held) throw page.held;
       return page;
     },

@@ -17,6 +17,7 @@ vi.mock('../src/sync/requester/page-fetch.js', async (importOriginal) => ({
 
 import { createOperationContext } from '@origintrail-official/dkg-core';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
+import { withSyncAdmissionSource } from '../src/sync/attempt-telemetry.js';
 import { toSyncTransportFailureError } from '../src/sync/error-tags.js';
 import { formatSyncNotServable } from '../src/sync/not-servable.js';
 import {
@@ -167,6 +168,20 @@ describe('a graph a peer cannot serve is held for that peer', () => {
     expect(second.complete).toBe(false);
     // No second report while the hold is in force.
     expect(holdReports(warnings)).toHaveLength(1);
+  });
+
+  it('sends a catch-up the user started in spite of the hold, and no other', async () => {
+    const { agent } = lifecycleAgent();
+    await runRound(agent, ['big']);
+    serve();
+    fetchSyncPagesMock.mockClear();
+    for (const source of ['reconcile', 'catchup-background'] as const) {
+      await withSyncAdmissionSource(source, () => runRound(agent, ['big']));
+    }
+    expect(fetchSyncPagesMock).not.toHaveBeenCalled();
+    await expect(withSyncAdmissionSource('catchup-foreground', () => runRound(agent, ['big'])))
+      .resolves.toMatchObject({ complete: true });
+    expect(syncPeerGraphHoldsFor(agent).snapshot()).toEqual([]);
   });
 
   it('reports nothing complete when the only graph asked for is held', async () => {

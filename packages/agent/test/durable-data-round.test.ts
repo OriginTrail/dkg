@@ -668,7 +668,7 @@ describe('full-graph durable data round boundary', () => {
     holds.refused({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'full', stage: 'continuation' }, { reason: 'store-deadline' });
     resume.resolve();
     const result = await walk;
-    expect(result).toMatchObject({ completed: false, timedOut: false, heldContinuation: true, nextOffset: 5 });
+    expect(result).toMatchObject({ completed: false, timedOut: false, nextOffset: 5 });
     expect(sent).toBe(2);
     // No further request is built, which can read the store and sign.
     expect(built).toEqual([0, 5, 5]);
@@ -735,7 +735,7 @@ describe('full-graph durable data round boundary', () => {
     holds.refused({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'full', stage: 'continuation' }, { reason: 'store-deadline' });
     const pageHold = trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false }).page;
     const prefix = await fetchSyncPages(dataFetchParams(responder, { remotePeerId, pageHold, syncPageSize: 5 }));
-    expect(prefix).toMatchObject({ completed: false, timedOut: false, heldContinuation: true, nextOffset: 5 });
+    expect(prefix).toMatchObject({ completed: false, timedOut: false, nextOffset: 5 });
     expect(responder.requests.map(request => request.offset)).toEqual([0]);
   });
 

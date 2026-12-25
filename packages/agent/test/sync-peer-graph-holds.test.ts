@@ -115,6 +115,53 @@ describe('per-peer graph holds', () => {
     expect(ledger.snapshot()).toEqual([first]);
   });
 
+  describe('asking before the hold ends', () => {
+    const fetch = { peerId: PEER, contextGraphId: 'big', phase: 'data', selection: 'full', stage: 'start' } as const;
+    const refuse = (admission: ReturnType<SyncPeerGraphHolds['begin']>) => {
+      admission.failed(toSyncTransportFailureError(new Error(formatSyncNotServable('store-deadline', 1_000))));
+    };
+
+    it('lets a catch-up of the user ask once a minute, and goes on to the same end if the peer refuses again', () => {
+      const { ledger, advance } = holds();
+      const hold = ledger.refused(fetch, { reason: 'store-deadline' })!;
+      const user = () => ledger.begin(fetch, undefined, true);
+      expect(ledger.begin(fetch).held).toBeInstanceOf(SyncPeerGraphHeldError);
+
+      const asked = user();
+      expect(asked.held).toBeUndefined();
+      expect(() => asked.assertAvailable()).not.toThrow();
+      refuse(asked);
+      // Neither longer nor counted as one more of the rounds that double it.
+      expect(ledger.current(fetch)).toMatchObject({ refusals: 1, heldUntil: hold.heldUntil });
+      expect(user().held).toBeInstanceOf(SyncPeerGraphHeldError);
+      advance(59_999);
+      expect(user().held).toBeInstanceOf(SyncPeerGraphHeldError);
+      advance(1);
+      expect(user().held).toBeUndefined();
+    });
+
+    it('asks a peer again that has a new connection, and no other one', () => {
+      const { ledger } = holds();
+      ledger.refused(fetch, { reason: 'store-deadline' });
+      ledger.refused({ ...fetch, stage: 'continuation' }, { reason: 'store-deadline' });
+      ledger.refused({ ...fetch, peerId: OTHER_PEER }, { reason: 'store-deadline' });
+      ledger.peerConnected(PEER);
+      expect(ledger.snapshot().map(({ peerId }) => peerId)).toEqual([OTHER_PEER]);
+      refuse(ledger.begin(fetch));
+      expect(ledger.current(fetch)).toMatchObject({ refusals: 1 });
+      // A connection that comes and goes does not lift it again within the minute.
+      ledger.peerConnected(PEER);
+      expect(ledger.current(fetch)).toBeDefined();
+    });
+
+    it('forgets the refusals once the peer serves', () => {
+      const { ledger } = holds();
+      ledger.refused(fetch, { reason: 'store-deadline' });
+      ledger.begin(fetch, undefined, true).served();
+      expect(ledger.refused(fetch, { reason: 'store-deadline' })).toMatchObject({ refusals: 1 });
+    });
+  });
+
   it('honours the time the responder asks for, up to its own cap', () => {
     const { ledger, now } = holds();
     const longer = ledger.refused({ peerId: PEER, contextGraphId: 'a', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline', retryAfterMs: 25 * 60_000 })!;

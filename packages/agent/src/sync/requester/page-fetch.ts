@@ -185,8 +185,6 @@ function createResponderSessionId(includeSharedMemory: boolean, phase: SyncPhase
 }
 
 interface SyncPageResultFields {
-  /** Continuation suppressed locally. Its accepted prefix can still settle. */
-  heldContinuation?: true;
   quads: Quad[];
   /** Absolute raw responder row coordinate for every retained quad. */
   quadRawOffsets?: number[];
@@ -779,7 +777,6 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     rawNextOffset: offset,
     checkpointKey,
     ...(interruptions > 0 ? { transportInterruptions: interruptions } : {}),
-    ...(outcome === 'held' ? { heldContinuation: true } : {}),
     ...sharedMemoryCompletionFields(outcome === 'held' ? 'incomplete' : outcome),
   });
   // Ordinary unknown paths start conservatively; a bounded exact singleton

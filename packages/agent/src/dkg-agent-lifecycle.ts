@@ -3149,9 +3149,15 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       queueSync: (remotePeer, onError) => this.queueSyncFromPeerOnConnect(remotePeer, onError),
     };
     this.node.libp2p.addEventListener('connection:open', (evt) => {
-      void peerEvents.run(() => syncOpenedPeerConnection({
-        ports: connectionSyncPorts, session: peerEvents, ctx, log: this.log,
-      }, evt.detail), (error) => handleSyncError(evt.detail.remotePeer.toString(), error));
+      void peerEvents.run(() => {
+        // Before the sync it queues: the peer may answer now what it refused before.
+        if (!connectionSyncPorts.isRedundantConnection(evt.detail)) {
+          syncPeerGraphHoldsFor(this).peerConnected(evt.detail.remotePeer.toString());
+        }
+        return syncOpenedPeerConnection({
+          ports: connectionSyncPorts, session: peerEvents, ctx, log: this.log,
+        }, evt.detail);
+      }, (error) => handleSyncError(evt.detail.remotePeer.toString(), error));
     }, { signal });
 
     this.node.libp2p.addEventListener('connection:close', (evt) => {
@@ -5646,7 +5652,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     } = options;
     const holds = syncPeerGraphHoldsFor(this);
     const report = (hold: Parameters<typeof describeSyncPeerGraphHold>[0]) => this.log.warn(ctx, describeSyncPeerGraphHold(hold));
-    const walk = trackSyncWalk(holds, remotePeerId, contextGraphId, { includeSharedMemory, phase, assetUals, recovery, sinceBatchId }, report);
+    const walk = trackSyncWalk(holds, remotePeerId, contextGraphId, {
+      includeSharedMemory, phase, assetUals, recovery, sinceBatchId,
+      userStarted: activeSyncAdmissionSource() === 'catchup-foreground',
+    }, report);
     if (walk.heldAtStart) return Promise.reject(walk.heldAtStart);
     const effectiveWorkAdmission = workAdmission ?? composeSyncWorkAdmission({
       deadline,
