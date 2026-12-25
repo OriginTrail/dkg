@@ -99,13 +99,15 @@ export interface SubscribedGraphKnowledge {
   readAcceptedRfc64CatalogAccessPolicyV1?(contextGraphId: string): 'public' | 'private' | null;
   /** What to tell about an id that is not the graph's own name (its on-chain name hash); null for a name. */
   describeContextGraphIdentity?(contextGraphId: string): object | null;
+  /** Whether the graph's curator sends the definition, because a local agent asked to join; `unknown` when that could not be read. */
+  awaitsCuratorDefinitionV1?(contextGraphId: string): Promise<boolean | 'unknown'>;
 }
 
 /**
  * Whether this node is subscribed to a public graph and only lacks its
  * definition: "not writable yet", where a subscription that is really stale,
- * or an id nobody has heard of, stays an unknown graph. Three facts, all
- * without a store or chain read of their own:
+ * or an id nobody has heard of, stays an unknown graph. Three facts, none of
+ * which reads the store or the chain once more:
  *  - the store answered, and holds no definition of the graph;
  *  - the subscription is live now. A row that is only persisted is dormant:
  *    nothing brings its definition;
@@ -114,20 +116,24 @@ export interface SubscribedGraphKnowledge {
  *    what allows any caller to be told that the graph is known here. A graph
  *    that is private, or whose policy is unknown, is answered as before.
  * A graph known only by its name hash is left out: no definition is ever
- * stored under the hash, so asking again would not help.
+ * stored under the hash, so asking again would not help. So is a graph with a
+ * plain name whose definition comes from its curator: this node never fetches
+ * that one itself. That is asked last: it may read the store.
  */
-function awaitsDefinition(
+async function awaitsDefinition(
   agent: SubscribedGraphKnowledge,
   contextGraphId: string,
   probe: ContextGraphWritePreflightProbe,
-): boolean {
+  isPlainName: boolean,
+): Promise<boolean> {
   return probe.storeAvailable
     && probe.exists === false
     && probe.accessPolicy !== 'private'
     && probe.inMemorySubscription?.subscribed === true
     && (agent.readAcceptedRfc64CatalogAccessPolicyV1?.(contextGraphId)
       ?? (contextGraphCatchupAdmittedPublic(contextGraphId) ? 'public' : null)) === 'public'
-    && (agent.describeContextGraphIdentity?.(contextGraphId) ?? null) === null;
+    && (agent.describeContextGraphIdentity?.(contextGraphId) ?? null) === null
+    && !(isPlainName && await agent.awaitsCuratorDefinitionV1?.(contextGraphId) === true);
 }
 
 const writePreflightRescueLog = new Logger('daemon-http');
@@ -295,7 +301,8 @@ export async function evaluateExactWritePreflight(
     // Subscribed, public, and only the definition is missing: known, and not
     // writable yet. Under a bare id, content alone still makes it writable
     // (the list leg below).
-    if (!(isBareCandidateId && probe.hasLocalContent === true) && awaitsDefinition(knowledge, candidateId, probe)) {
+    if (!(isBareCandidateId && probe.hasLocalContent === true)
+      && await awaitsDefinition(knowledge, candidateId, probe, isBareCandidateId)) {
       return { kind: "rejectNonWritable", undescribed: true };
     }
     // Store answered definitively — a deny-ish verdict is authoritative. Bare

@@ -29,7 +29,8 @@ import { migrateActivatedContextGraphReadiness } from '../context-graph-readines
 // subscription is looked at too, after all unsynced ones: one local read, and
 // where the definition of a registered graph is missing, the definition alone
 // is fetched: no content, and no readiness changes. A node with hundreds of
-// graphs stays bounded: one graph at a time, and the chain is read for at most
+// graphs stays bounded: one graph at a time, each for at most
+// `DEFINITION_LOOKUP_TIMEOUT_MS`, and the chain is read for at most
 // `DEFINITION_LOOKUPS_PER_START` of them.
 
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
@@ -63,13 +64,14 @@ export const ACTIVATION_ADMISSION_RETRY_DELAYS_MS = CONTEXT_GRAPH_READINESS_REPE
 
 /**
  * For how many synced graphs one start of the node reads the chain to get a
- * missing definition. A graph whose definition arrived no longer counts at the
- * next start, so that one goes on with the others.
+ * missing definition. Some graphs never get one here, a private one for
+ * example, and would take the same places at every start: so each start begins
+ * at another graph, and the others get their turn.
  */
 export const DEFINITION_LOOKUPS_PER_START = 200;
 
-/** How long one definition may take to arrive before the next graph has its turn. */
-const DEFINITION_LOOKUP_TIMEOUT_MS = 30_000;
+/** How long one graph's admission and definition may take together before the next graph has its turn. */
+export const DEFINITION_LOOKUP_TIMEOUT_MS = 30_000;
 
 const systemContextGraphs = new Set<string>(Object.values(SYSTEM_CONTEXT_GRAPHS));
 
@@ -109,9 +111,10 @@ export function startActivationCatchups(input: ActivationCatchupInput): () => vo
   const live = (): boolean => !stopped;
   // A write that finds a graph unsynced waits while this has it queued, in
   // hand, or due for another admission read (`context-graph-write-readiness.ts`).
+  // No write waits for a synced graph, so `syncedQueue` doesn't count.
   const unregisterProgress = registerContextGraphCatchupProgress({
     catchingUp: (contextGraphId) => current === contextGraphId
-      || queue.includes(contextGraphId) || syncedQueue.includes(contextGraphId) || retries.get(contextGraphId)?.timer !== undefined,
+      || queue.includes(contextGraphId) || retries.get(contextGraphId)?.timer !== undefined,
   });
 
   const enqueue = (contextGraphId: string): void => {
@@ -137,7 +140,10 @@ export function startActivationCatchups(input: ActivationCatchupInput): () => vo
       retries.delete(contextGraphId);
       input.log(
         `[catchup] the ${what} of "${contextGraphId}" could not be read after its activation, `
-          + `${retry.asked + 1} times; subscribe again to catch it up`,
+          + `${retry.asked + 1} times; ${isSynced(input, contextGraphId)
+            // Subscribing alone changes nothing for a graph that counts as synced.
+            ? 'subscribe again with "forceCatchup": true (dkg subscribe <context-graph> --repair) to get it'
+            : 'subscribe again to catch it up'}`,
       );
       return;
     }
@@ -201,7 +207,9 @@ export function startActivationCatchups(input: ActivationCatchupInput): () => vo
     // unsynced ones first: the first one queued starts at once.
     const restored = [...agent.getSubscribedContextGraphs()].filter(([, subscription]) => subscription.subscribed === true);
     for (const [contextGraphId, subscription] of restored) if (subscription.synced !== true) activated(contextGraphId);
-    for (const [contextGraphId, subscription] of restored) if (subscription.synced === true) activated(contextGraphId);
+    const synced = restored.filter(([, subscription]) => subscription.synced === true);
+    const first = Math.floor(Math.random() * synced.length);
+    for (const [contextGraphId] of [...synced.slice(first), ...synced.slice(0, first)]) activated(contextGraphId);
   } catch (error) {
     stop();
     throw error;
@@ -246,18 +254,50 @@ async function lacksRegisteredDefinition(input: ActivationCatchupInput, contextG
   return await agent.getExplicitAccessPolicy(contextGraphId) === null;
 }
 
-/** Fetch the definition of a synced graph that the admission proved registered and public. */
+/**
+ * Look up the definition of a synced graph, for at most
+ * `DEFINITION_LOOKUP_TIMEOUT_MS`: neither the admission read nor the fetch may
+ * hold up the graphs behind it. Both get a signal, but the fetch may first wait
+ * for one the agent began by itself, which has none; so the time ends the
+ * wait here as well, and what is still running then changes nothing here.
+ */
+async function lookUpDefinition(
+  input: ActivationCatchupInput,
+  contextGraphId: string,
+  live: () => boolean,
+  stopped: AbortSignal,
+): Promise<CatchUpOutcome> {
+  const limit = new AbortController();
+  const timer = setTimeout(() => limit.abort(), DEFINITION_LOOKUP_TIMEOUT_MS);
+  timer.unref?.();
+  const signal = AbortSignal.any([stopped, limit.signal]);
+  const ended = new Promise<CatchUpOutcome>((resolve) => {
+    signal.addEventListener('abort', () => resolve('no-definition-yet'), { once: true });
+  });
+  try {
+    return await Promise.race([ended, fetchDefinition(input, contextGraphId, live, signal)]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Fetch the definition of a synced graph, if the admission proves the graph registered and public. */
 async function fetchDefinition(
   input: ActivationCatchupInput,
   contextGraphId: string,
-  proof: ReturnType<typeof registeredPublicProof>,
-  stopped: AbortSignal,
+  live: () => boolean,
+  signal: AbortSignal,
 ): Promise<CatchUpOutcome> {
+  const admission = await readLocalAgentSubscriptionAdmission(input.agent, contextGraphId, signal);
+  const adoptedContextGraphId = currentContextGraphId(input, contextGraphId);
+  if (adoptedContextGraphId !== contextGraphId) return { requeue: adoptedContextGraphId };
+  if (admission === 'unavailable') return 'unavailable';
+  if (admission === 'denied' || signal.aborted || !wanted(input, contextGraphId, live, true)) return 'skipped';
+  const proof = registeredPublicProof(admission.authority, contextGraphId);
   if (proof === undefined) return 'skipped';
-  const signal = AbortSignal.any([stopped, AbortSignal.timeout(DEFINITION_LOOKUP_TIMEOUT_MS)]);
   const outcome = await input.agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(contextGraphId, signal, proof)
     .catch(() => 'not-found' as const);
-  if (outcome === 'not-found' || outcome === 'no-connected-peers') return 'no-definition-yet';
+  if (signal.aborted || outcome === 'not-found' || outcome === 'no-connected-peers') return 'no-definition-yet';
   input.log(`[catchup] "${contextGraphId}" counted as synced without its definition; looked it up (${outcome})`);
   return 'started';
 }
@@ -287,12 +327,13 @@ async function catchUp(
     if (!(await lacksRegisteredDefinition(input, contextGraphId))) return 'skipped';
     if (!definitions.graphs.has(contextGraphId) && definitions.graphs.size >= DEFINITION_LOOKUPS_PER_START) {
       if (!definitions.boundReported) {
-        input.log(`[catchup] ${DEFINITION_LOOKUPS_PER_START} synced graphs had no definition here and were looked up; the next start goes on with the others`);
+        input.log(`[catchup] ${DEFINITION_LOOKUPS_PER_START} synced graphs had no definition here and were looked up; the next start begins at another graph`);
       }
       definitions.boundReported = true;
       return 'skipped';
     }
     definitions.graphs.add(contextGraphId);
+    return lookUpDefinition(input, contextGraphId, live, definitions.stopped);
   }
   const admission = await readLocalAgentSubscriptionAdmission(input.agent, contextGraphId);
   // Adopted under its cleartext id while the admission was read: that id is
@@ -302,8 +343,7 @@ async function catchUp(
   if (admission === 'unavailable') return 'unavailable';
   if (admission === 'denied') return 'skipped';
   // No await from here to the mint, as on the subscribe route.
-  if (!wanted(input, contextGraphId, live, synced)) return 'skipped';
-  if (synced) return fetchDefinition(input, contextGraphId, registeredPublicProof(admission.authority, contextGraphId), definitions.stopped);
+  if (!wanted(input, contextGraphId, live, false)) return 'skipped';
   input.log(`[catchup] catching up "${contextGraphId}": its subscription came back unsynced`);
   const job = {
     agent: input.agent,

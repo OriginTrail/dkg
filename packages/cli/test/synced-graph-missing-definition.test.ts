@@ -13,6 +13,7 @@ import { ethers } from 'ethers';
 import { DKGAgent } from '../../agent/src/index.js';
 import {
   ACTIVATION_ADMISSION_RETRY_DELAYS_MS,
+  DEFINITION_LOOKUP_TIMEOUT_MS,
   DEFINITION_LOOKUPS_PER_START,
   startActivationCatchups,
 } from '../src/daemon/context-graph-activation-catchup.js';
@@ -67,6 +68,7 @@ describe('the definition of a graph that counts as synced', () => {
     daemonState.catchupRunner = previousRunner;
     readinessRepeatTimers.set = originalTimers.set;
     readinessRepeatTimers.clear = originalTimers.clear;
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -87,6 +89,8 @@ describe('the definition of a graph that counts as synced', () => {
   /** A member node (agent double) that holds the definitions of `described` only. */
   function node(described: Iterable<string> = []) {
     const member = memberEdge();
+    // Each start begins at a random graph; here at the first one, unless a test says otherwise.
+    vi.spyOn(Math, 'random').mockReturnValue(0);
     const held = new Set(described);
     const pulls: string[] = [];
     const reads: string[] = [];
@@ -177,14 +181,82 @@ describe('the definition of a graph that counts as synced', () => {
     expect(member.node.admissionCallers).toHaveLength(DEFINITION_LOOKUPS_PER_START);
     expect(most).toBe(1);
     expect(runs).toEqual([]);
-    expect(logs.filter((line) => line.includes('the next start goes on'))).toHaveLength(1);
+    expect(logs.filter((line) => line.includes('the next start begins at another graph'))).toHaveLength(1);
 
-    // The next start finds the first ones defined, and goes on with the rest.
+    // The next start finds the first ones defined, and looks up the rest.
     stop();
     member.pulls.length = 0;
     start(member.agent);
     await waitUntil(() => (member.pulls.length === 25 ? true : undefined), 'the others');
     expect(member.pulls).toEqual(ids.slice(DEFINITION_LOOKUPS_PER_START));
+  });
+
+  it('is looked up for other graphs at another start, when the first ones never get one', async () => {
+    const ids = Array.from({ length: DEFINITION_LOOKUPS_PER_START + 25 }, (_, index) => `${CG}-${index}`);
+    const member = node();
+    member.state.outcome = 'no-accepted-public-policy';
+    for (const id of ids) member.restore({ ...SYNCED }, id);
+    const lookedUp = async () => {
+      member.reads.length = 0;
+      member.pulls.length = 0;
+      start(member.agent);
+      await waitUntil(() => (member.reads.length === ids.length ? true : undefined), 'every graph to be looked at');
+      await settled();
+      stop();
+      return [...member.pulls];
+    };
+
+    expect(await lookedUp()).toEqual(ids.slice(0, DEFINITION_LOOKUPS_PER_START));
+    vi.mocked(Math.random).mockReturnValue(0.9);
+    const from = Math.floor(0.9 * ids.length);
+    expect(await lookedUp()).toEqual([...ids.slice(from), ...ids.slice(0, from)].slice(0, DEFINITION_LOOKUPS_PER_START));
+  });
+
+  it.each(['fetch', 'admission read'] as const)('holds up the next graph for 30 seconds at most when its %s never answers', async (stuck) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const member = node();
+    let answer!: () => void;
+    const late = new Promise<void>((resolve) => { answer = resolve; });
+    let first = true;
+    /** Holds the first call until `answer`, and ignores its signal, as a fetch does that waits for one of the agent's own. */
+    const hold = async <T>(value: T): Promise<T> => {
+      if (first) { first = false; await late; }
+      return value;
+    };
+    if (stuck === 'fetch') member.state.pull = () => hold('chain-attested');
+    else member.node.authority = () => hold(REGISTERED_PUBLIC);
+    member.restore({ ...SYNCED });
+    member.restore({ ...SYNCED }, `${CG}-next`);
+    const before = stuck === 'fetch' ? [CG] : [];
+    start(member.agent);
+
+    expect(DEFINITION_LOOKUP_TIMEOUT_MS).toBe(30_000);
+    await vi.advanceTimersByTimeAsync(DEFINITION_LOOKUP_TIMEOUT_MS - 1);
+    expect({ pulls: member.pulls, armed: armed.length }).toEqual({ pulls: before, armed: 0 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(member.pulls).toEqual([...before, `${CG}-next`]);
+    // It is asked for again later; an answer that comes after the time changes nothing.
+    expect(armed.map((timer) => timer.delayMs)).toEqual([ACTIVATION_ADMISSION_RETRY_DELAYS_MS[0]]);
+    const said = [...logs];
+    answer();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(member.pulls).toEqual([...before, `${CG}-next`]);
+    expect(logs).toEqual(said);
+  });
+
+  it('is given up after the last repeat, and the log says what brings it', async () => {
+    const member = node();
+    member.state.outcome = 'not-found';
+    member.restore({ ...SYNCED });
+    start(member.agent);
+    for (const _delay of ACTIVATION_ADMISSION_RETRY_DELAYS_MS) {
+      await waitUntil(() => (armed.length === 1 ? true : undefined), 'the next repeat');
+      armed.shift()!.callback();
+    }
+    await waitUntil(() => (logs.at(-1)?.includes('9 times') ? true : undefined), 'the last answer');
+
+    expect(armed).toEqual([]);
+    expect(logs.at(-1)).toContain('subscribe again with "forceCatchup": true (dkg subscribe <context-graph> --repair) to get it');
   });
 
   it('waits until every unsynced subscription had its turn', async () => {

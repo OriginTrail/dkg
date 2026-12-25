@@ -222,9 +222,10 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
    * after a restart, from the approval; a request still open across a restart
    * is held only in the requester's join state. `unknown` when that state
    * could not be read. The subscription's `pendingMeta` says nothing here: rows
-   * known from the chain and graphs without metadata carry it too.
+   * known from the chain and graphs without metadata carry it too. The daemon's
+   * write check asks this as well, before it tells a writer to try again.
    */
-  private async awaitsCuratorDefinitionV1(
+  async awaitsCuratorDefinitionV1(
     this: DKGAgent,
     contextGraphId: string,
   ): Promise<boolean | 'unknown'> {

@@ -33,11 +33,16 @@
 // once, retryable, and from then on no write waits. A write whose client
 // disconnects stops waiting too. Neither is resolved again.
 //
-// A public graph this node is subscribed to but holds no definition of yet
-// waits the same way (`write-context-graph-preflight.ts`, `awaitsDefinition`),
-// and is refused as not writable yet however the wait ended: the graph is
-// known, and only its definition is missing here. That a write never repeats
-// by itself is why the answer says what to do.
+// A waiting write holds one of the daemon's request slots, so only a few wait
+// at a time (`MAX_WAITING_WRITES`, over all graphs). The others are refused at
+// once, with the answer of a wait whose bound passed.
+//
+// A write into a public graph this node is subscribed to but holds no
+// definition of yet (`write-context-graph-preflight.ts`, `awaitsDefinition`)
+// waits the same way while the graph is unsynced; one that counts as synced
+// has no catch-up to wait for. Either is refused as not writable yet however
+// the wait ended: the graph is known, and only its definition is missing here.
+// That a write never repeats by itself is why the answer says what to do.
 //
 // Nothing else changes. A graph that nothing is catching up is refused at once,
 // as before. So is every write this node may not make: the preflight refuses
@@ -56,6 +61,13 @@ export const writeReadinessWait = {
   pollMs: 250,
 };
 
+/**
+ * How many writes may wait at a time, over all graphs. The daemon takes 64
+ * requests at a time by default (`DKG_MAX_INFLIGHT`), and a waiting write
+ * keeps its place for as long as it waits: this leaves most of them free.
+ */
+export const MAX_WAITING_WRITES = 16;
+
 /** How a write's wait for its graph ended. */
 export type WriteReadinessOutcome =
   /** The subscription is proven synced. */
@@ -64,7 +76,7 @@ export type WriteReadinessOutcome =
   | 'not-catching-up'
   /** The write waited, and the catch-up stopped without proving the graph, or the subscription went. */
   | 'stopped'
-  /** The graph was still being caught up when the bound passed. */
+  /** The graph was still being caught up when the bound passed, or when too many writes waited already. */
   | 'timed-out'
   /** The daemon began to shut down: the write is refused now, retryable, and never resolved again. */
   | 'shutting-down'
@@ -83,7 +95,7 @@ export interface WriteReadinessRequest {
   removeListener?(event: 'close', listener: () => void): unknown;
 }
 
-/** Wakes the writes that wait now. */
+/** Wakes the writes that wait now. One that need not wait is in here only while it finds that out. */
 const waiting = new Set<() => void>();
 /** Shutdown began: no write waits from then on. */
 let waitsEnded = false;
@@ -127,6 +139,7 @@ export interface KnownNotWritableAnswer {
  * synced yet, at most `writeReadinessWait.timeoutMs`. Returns at once when
  * there is nothing to wait for, when shutdown has begun, or when `request`
  * has closed; shutdown and a closing request also end a wait in progress.
+ * Returns `timed-out` at once while `MAX_WAITING_WRITES` others wait.
  */
 export async function awaitContextGraphWriteReadiness(
   agent: ContextGraphSubscriptionReader,
@@ -150,7 +163,7 @@ export async function awaitContextGraphWriteReadiness(
       }
       hurryContextGraphCatchup(contextGraphId);
       const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) return 'timed-out';
+      if (remainingMs <= 0 || (!waited && waiting.size > MAX_WAITING_WRITES)) return 'timed-out';
       await new Promise<void>((resolve) => {
         wake = resolve;
         setTimeout(resolve, Math.min(writeReadinessWait.pollMs, remainingMs)).unref?.();
