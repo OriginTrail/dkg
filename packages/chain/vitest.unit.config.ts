@@ -29,6 +29,8 @@ export default defineConfig({
     ],
     exclude: ['**/node_modules/**', '**/dist/**'],
     testTimeout: 30_000,
+    // The usual 10 s are short for a hook that starts a node, on a busy CI machine.
+    hookTimeout: 60_000,
     maxWorkers: 1,
   },
 });

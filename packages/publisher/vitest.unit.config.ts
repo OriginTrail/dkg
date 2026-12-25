@@ -212,6 +212,8 @@ export default defineConfig({
       'test/durable-root-atomic-companion.test.ts',
     ],
     testTimeout: 60_000,
+    // The usual 10 s are short for a hook that starts a node, on a busy CI machine.
+    hookTimeout: 60_000,
     maxWorkers: 1,
   },
 });
