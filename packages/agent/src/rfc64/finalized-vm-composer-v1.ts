@@ -85,7 +85,8 @@ export interface FinalizedVmMaterializationPlanRowV1 {
  * - `no-row`: it has no row for the asset. The chain does not say in which
  *   sub-graph an asset is, so the asset may belong to another lane of the author;
  * - `other-signer`: the version was signed by somebody else, to whom the asset
- *   was transferred. The lane's author can't write a row for it any more.
+ *   was transferred. The lane's author can't write a row for it any more, unless
+ *   they got the asset back: see `newerRow`.
  */
 export type FinalizedVmExistingMaterializationReasonV1 = 'newer-row' | 'no-row' | 'other-signer';
 
@@ -97,6 +98,11 @@ export interface FinalizedVmExistingMaterializationCheckV1 {
    */
   readonly candidate: Readonly<FinalizedVmChainCandidateV1>;
   readonly reason: FinalizedVmExistingMaterializationReasonV1;
+  /**
+   * Beside `other-signer`: the lane's row is newer than that version. It stands,
+   * as a `newer-row`, if its author owns the asset now. Only the chain can say.
+   */
+  readonly newerRow?: true;
 }
 
 export interface ComposedFinalizedVmSetV1 {
@@ -281,8 +287,10 @@ export function composeFinalizedVmSetV1(
       placement.authorship,
       placement.sealBinding,
     );
-    if (match === 'other-signer') {
-      existingMaterializationChecks.push(Object.freeze({ candidate, reason: 'other-signer' }));
+    if (match === 'other-signer' || match === 'other-signer-newer-row') {
+      existingMaterializationChecks.push(Object.freeze({
+        candidate, reason: 'other-signer', ...(match === 'other-signer' ? {} : { newerRow: true as const }),
+      }));
       continue;
     }
     if (match === 'newer-swm-only') {
@@ -342,7 +350,7 @@ function classifyCandidatePlacement(
   assertedAtKav10Address: EvmAddressV1,
   authorship: ReturnType<typeof readVerifiedAuthorCatalogRowAuthorshipV1>,
   sealBinding: ReturnType<typeof readVerifiedCatalogSealBindingV1>,
-): 'exact-finalized-placement' | 'newer-swm-only' | 'other-signer' {
+): 'exact-finalized-placement' | 'newer-swm-only' | 'other-signer' | 'other-signer-newer-row' {
   const seal = sealBinding.seal;
   if (
     candidate.chainId !== seal.assertedAtChainId
@@ -361,9 +369,11 @@ function classifyCandidatePlacement(
   }
   // The chain accepts a version only from the asset's owner at that time, so
   // another signer than the lane's author means the asset was transferred.
-  if (candidate.attestedAuthorAddress !== seal.authorAddress) return 'other-signer';
   const candidateVersion = BigInt(candidate.assertionVersion);
   const placementVersion = BigInt(seal.assertionVersion);
+  if (candidate.attestedAuthorAddress !== seal.authorAddress) {
+    return placementVersion > candidateVersion ? 'other-signer-newer-row' : 'other-signer';
+  }
   if (placementVersion > candidateVersion) return 'newer-swm-only';
   if (
     placementVersion !== candidateVersion

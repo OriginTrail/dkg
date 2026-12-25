@@ -25,6 +25,7 @@ import {
   type SubGraphNameV1,
 } from '@origintrail-official/dkg-core';
 import {
+  readFinalizedKnowledgeAssetOwnerInSnapshotV1,
   scanFinalizedVmChainInventoryInSnapshotV1,
   type FinalizedContextGraphReadV1,
   type FinalizedVmChainCandidateV1,
@@ -222,14 +223,16 @@ export function createFinalizedVmRuntimeV1(
         );
         assertExactAnchor(finalizedContextGraph, inventory);
 
-        const composed = composeFinalizedVmSetV1({
+        const composed = await keepNewerRowsOfPresentOwners(composeFinalizedVmSetV1({
           assertedAtKav10Address: config.knowledgeAssetsLifecycleAddress,
           catalogAuthorAddress: request.catalogAuthorAddress,
           catalogLane: request.catalogLane,
           finalizedContextGraph,
           inventory,
           placements: request.placements,
-        });
+        }), (kaId) => readFinalizedKnowledgeAssetOwnerInSnapshotV1(
+          session, config.knowledgeAssetStorageAddress, kaId,
+        ));
         return Object.freeze({
           finalizedContextGraph,
           inventory,
@@ -317,6 +320,25 @@ export function createFinalizedVmRuntimeV1(
     }
   };
   return Object.freeze(runtime);
+}
+
+/**
+ * An author who got an asset back shares newer versions of it before one of them
+ * is published, and until then the chain names the owner in between as the
+ * signer. Such a row is an ordinary newer row. An owner that can't be read
+ * refuses the head, like every other read of this snapshot; it is tried again.
+ */
+async function keepNewerRowsOfPresentOwners(
+  composed: Readonly<ComposedFinalizedVmSetV1>,
+  readOwner: (kaId: string) => Promise<EvmAddressV1 | null>,
+): Promise<Readonly<ComposedFinalizedVmSetV1>> {
+  const checks = [...composed.existingMaterializationChecks];
+  for (const [index, { candidate, newerRow }] of checks.entries()) {
+    if (newerRow && await readOwner(candidate.kaId) === candidate.authorAddress) {
+      checks[index] = Object.freeze({ candidate, reason: 'newer-row' });
+    }
+  }
+  return Object.freeze({ ...composed, existingMaterializationChecks: Object.freeze(checks) });
 }
 
 function isTransactionalMaterializerV1(
