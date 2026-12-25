@@ -146,10 +146,13 @@ require_core_zero_custody() {
   log "✓ $stage: Core holds zero private host-mode entries"
 }
 
-stored_subjects() {
+# Status 2 and no number when the store can't be read.
+read_stored_subjects() {
   devnet_storage_query "$DEVNET_DIR" "$(node_port "$1")" \
-    "SELECT DISTINCT ?s WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?s), \"$2\")) }" s rows ||
-    fail "node $1's store gave no valid answer"
+    "SELECT DISTINCT ?s WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?s), \"$2\")) }" s rows
+}
+stored_subjects() {
+  read_stored_subjects "$@" || fail "node $1's store gave no valid answer"
 }
 
 # The counters above are what the Core says about itself; this is its store.
@@ -267,9 +270,11 @@ bash "$SCRIPT_DIR/devnet.sh" restart-node "$CORE_NODE" >/dev/null 2>&1 ||
   fail "Core did not restart after SIGKILL"
 NEW_CORE_PEER=$(api_call "$CORE_NODE" GET /api/status | jq -r '.peerId // empty')
 [ "$NEW_CORE_PEER" = "$ORIGINAL_CORE_PEER" ] || fail "restarted Core changed peer identity"
+# The store may refuse reads for a moment after the restart: no answer is asked
+# again, as long as the wait lasts.
 OWN_AFTER=""
 for _ in $(seq 1 30); do
-  OWN_AFTER=$(stored_subjects "$CORE_NODE" "urn:urrown:$STAMP/" 2>/dev/null || true)
+  OWN_AFTER=$(read_stored_subjects "$CORE_NODE" "urn:urrown:$STAMP/" 2>/dev/null) || OWN_AFTER=""
   [ "$OWN_AFTER" != 20 ] || break
   sleep 2
 done
