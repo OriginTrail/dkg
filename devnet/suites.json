@@ -126,6 +126,8 @@
       "about": "An asset whose publisher is killed right after publishing it, and then after updating it, still arrives on every Core. Adds a node 7 and removes it" },
     { "id": "early-shares", "group": "assets", "script": "scripts/devnet-test-early-shares.mjs", "minutes": 6,
       "about": "After a public graph is registered, a node that followed it from the start goes on getting the author's shares, also when one from before was edited or published, and a node that joins then gets them all. Adds a node 7 and removes it" },
+    { "id": "issue-3198-content-shapes", "group": "assets", "script": "scripts/devnet-test-issue-3198-content-shapes.sh", "env": { "CONTENT_SHAPES_STORES_ONLY": "0", "CONTENT_SHAPES_ONLY": "both", "CONTENT_SHAPES_ALLOW_NO_BLAZEGRAPH": "0" }, "minutes": 5,
+      "about": "Texts with tabs, control characters or letters outside ASCII, and dates and numbers that a store writes in its own way, reach every node with their value, whichever store the author and the reader run. Fails on a network without a node on Blazegraph" },
     { "id": "store-outage", "group": "regression", "script": "scripts/devnet-test-store-outage.sh", "skip": "SKIP_REGRESSIONS", "exit3": "SKIPPED", "minutes": 1,
       "about": "A Core whose store stands still declines with a reason, and confirms again afterwards" },
     { "id": "managed-oxigraph-caller-abort", "group": "regression", "script": "scripts/devnet-test-managed-oxigraph-caller-abort.sh", "skip": "SKIP_REGRESSIONS", "exit3": "SKIPPED", "after": "store-outage", "minutes": 2,
