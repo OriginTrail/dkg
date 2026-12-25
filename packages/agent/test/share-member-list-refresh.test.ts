@@ -24,6 +24,8 @@ import { BEFORE_SHARE_REQUEST_LIMIT_MS } from '../src/curator-meta-before-share.
 import { META_REFRESH_COOLDOWN_MS } from '../src/dkg-agent-constants.js';
 import { createListContextGraphsCacheInvalidatingStore } from '../src/dkg-agent-base.js';
 import { WorkspaceCryptoMethods } from '../src/dkg-agent-crypto.js';
+import { OwnershipMethods } from '../src/dkg-agent-ownership.js';
+import { AgentRegistryMethods } from '../src/dkg-agent-registry.js';
 import { createProjectionMutationObserver } from '../src/internal/projection-mutation-observer.js';
 import {
   SHARE_MEMBER_LIST_FAILED_PAUSE_MS,
@@ -39,6 +41,11 @@ const [OWNER, FIRST, LATE] = ['a1', 'a2', 'a3'].map((byte) => new ethers.Wallet(
   [ethers.HDNodeWallet, ethers.HDNodeWallet, ethers.HDNodeWallet];
 const GRAPH = `${OWNER.address.toLowerCase()}/late-member`;
 const META = contextGraphMetaGraphUri(GRAPH);
+/** The same graph under a plain name: only its metadata says who owns it. */
+const PLAIN_NAME = 'late-member-plain';
+const inGraph = (graph: string, rows: readonly Quad[]): Quad[] => rows.map((row) => ({
+  ...row, subject: row.subject.replace(GRAPH, graph), graph: row.graph.replace(GRAPH, graph),
+}));
 const addressesOf = (...wallets: ethers.HDNodeWallet[]) => wallets.map(({ address }) => address).sort();
 
 const rootRow = (predicate: string, object: string): Quad =>
@@ -79,7 +86,7 @@ describe('the member list before a share', () => {
   });
 
   /** The first member's node. It joined when the list was the owner and itself. */
-  async function memberNode(keys: readonly ethers.HDNodeWallet[] = [OWNER, FIRST, LATE]) {
+  async function memberNode(keys: readonly ethers.HDNodeWallet[] = [OWNER, FIRST, LATE], graph = GRAPH) {
     const inner = new OxigraphStore();
     stores.push(inner);
     let projection!: ContextGraphMetaProjection;
@@ -88,7 +95,7 @@ describe('the member list before a share', () => {
     );
     projection = new ContextGraphMetaProjection(store);
     await store.insert([
-      ...ownerRows([OWNER, FIRST]),
+      ...inGraph(graph, ownerRows([OWNER, FIRST])),
       ...keys.flatMap(keyOf),
     ]);
     const owner = {
@@ -99,7 +106,7 @@ describe('the member list before a share', () => {
     // Like the real one, it stops as soon as its caller gives up.
     const fetchSyncPages = vi.fn(async (...args: unknown[]) => {
       await untilOperationAborted(owner.transport(), (args[7] as { signal?: AbortSignal }).signal);
-      return { quads: [...owner.rows], checkpointKey: 'late-member', resumedFromOffset: 0, completed: true };
+      return { quads: inGraph(graph, owner.rows), checkpointKey: 'late-member', resumedFromOffset: 0, completed: true };
     });
     const host = {
       peerId: '12D3KooWMember1',
@@ -117,14 +124,20 @@ describe('the member list before a share', () => {
       ) => work(),
       oversizeTombstoneLog: { record: () => undefined },
       invalidateListContextGraphsCache: () => undefined,
-      subscribedContextGraphs: new Map([[GRAPH, {}]]),
+      subscribedContextGraphs: new Map([[graph, {}]]),
+      localAgents: new Map<string, unknown>([[FIRST.address, {}]]),
+      getCgMeta: (id: string, options?: { signal?: AbortSignal }) => projection.get(id, options),
+      getContextGraphCurator: OwnershipMethods.prototype.getContextGraphCurator,
+      getContextGraphCreator: OwnershipMethods.prototype.getContextGraphCreator,
+      getContextGraphOwner: OwnershipMethods.prototype.getContextGraphOwner,
+      isCuratorOf: AgentRegistryMethods.prototype.isCuratorOf,
       syncCheckpoints: new Map<string, number>(),
       log: { warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() },
       loadSwmSenderKeyState: async () => undefined,
       isPrivateContextGraph: async () => true,
       resolveCuratorPeerId: async () => host.curatorPeerId,
-      refreshMetaFromCurator: (graph: string, options: CuratorMetaRefreshOptions) =>
-        runCuratorMetaRefresh(host, graph, options),
+      refreshMetaFromCurator: (id: string, options: CuratorMetaRefreshOptions) =>
+        runCuratorMetaRefresh(host, id, options),
       resolveSwmTransportAuthority: vi.fn(async () => (host.transportKind === 'private-roster'
         ? { kind: 'private-roster', participantAgents: addressesOf(OWNER, FIRST) }
         : { kind: host.transportKind, allowedPeers: host.allowedPeers })),
@@ -135,7 +148,7 @@ describe('the member list before a share', () => {
     /** The agents a share made now is encrypted for and sent to. */
     const share = async (): Promise<string[]> => {
       const { recipients } = await WorkspaceCryptoMethods.prototype.resolveWorkspaceRecipientsGated
-        .call(host as never, { contextGraphId: GRAPH });
+        .call(host as never, { contextGraphId: graph });
       return [...new Set(recipients.map(({ agentAddress }) => ethers.getAddress(agentAddress)))].sort();
     };
     return { host, owner, share, store, requests: () => fetchSyncPages.mock.calls.length };
@@ -338,6 +351,28 @@ describe('the member list before a share', () => {
     );
     expect(stored).toMatchObject({ type: 'boolean', value: true });
   });
+
+  it.each([['its id', GRAPH], ['its metadata', PLAIN_NAME]])(
+    'uses the list it has on every node of the owner, whom the graph names in %s', async (_where, graph) => {
+      const { host, owner, share, store, requests } = await memberNode(undefined, graph);
+      // The graph's home is another node of the owner's (`OWNER_PEER`), and still lists the member removed here.
+      host.localAgents.set(OWNER.address, {});
+      await store.insert(inGraph(graph, [rootRow(DKG_ONTOLOGY.DKG_REVOKED_AGENT, `"${LATE.address}"`)]));
+      owner.rows = ownerRows([OWNER, FIRST, LATE]);
+      expect(await share()).toEqual(addressesOf(OWNER, FIRST));
+      expect(requests()).toBe(0);
+      const kept = await store.query(
+        `ASK { GRAPH <${contextGraphMetaGraphUri(graph)}> { ?graph <${DKG_ONTOLOGY.DKG_REVOKED_AGENT}> "${LATE.address}" } }`,
+      );
+      expect(kept).toMatchObject({ type: 'boolean', value: true });
+
+      // Without the owner's agent the same node asks.
+      host.localAgents.delete(OWNER.address);
+      vi.advanceTimersByTime(SHARE_MEMBER_LIST_FAILED_PAUSE_MS);
+      expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+      expect(requests()).toBe(1);
+    },
+  );
 
   it('gives up a slow request at its limit, lets the other refreshes go on, and pauses longer', async () => {
     const { host, owner, share, requests } = await memberNode();
