@@ -27,7 +27,7 @@ import {
   withWriteAnswerClock,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
-import { DKGPublisher, generateSubGraphRegistration, hasSubGraphRegistration, SubGraphNotFoundError } from '@origintrail-official/dkg-publisher';
+import { DKGPublisher, generateSubGraphRegistration, hasSubGraphRegistration, SubGraphLookupUnavailableError, SubGraphNotFoundError } from '@origintrail-official/dkg-publisher';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
@@ -117,6 +117,8 @@ interface MemberOptions {
   readonly silent?: readonly string[];
   /** How long a peer takes to answer. */
   readonly answerMs?: number;
+  /** The wallets of this node. */
+  readonly wallets?: readonly string[];
 }
 
 async function memberNode(options: MemberOptions) {
@@ -138,6 +140,7 @@ async function memberNode(options: MemberOptions) {
   const agent = {
     store, writeLocks, discovery,
     peerId: MEMBER_NODE,
+    hasLocalAgent: (address: string) => (options.wallets ?? [MEMBER]).some((wallet) => wallet.toLowerCase() === address.toLowerCase()),
     log: { info: vi.fn(), warn: vi.fn(), debug: vi.fn() },
     node: {
       libp2p: {
@@ -244,17 +247,32 @@ describe('a member\'s first write into a sub-graph of a public graph whose defin
     expect(member.asked).toEqual([CORES[0], CORES[1], EDGE, OWNER_NODE]);
   });
 
-  it.each([3, 20, 100])('still asks three of %i connected peers and refuses the write when no owner is found', async (count) => {
+  it.each([3, 20, 100])('still asks three of %i connected peers and says to try again when no owner is found', async (count) => {
     const member = await memberNode({ connected: Array.from({ length: count }, (_, index) => core(index)) });
 
     const refusal = await firstWrite(member).catch((error: unknown) => error);
-    expect(refusal).toBeInstanceOf(SubGraphNotFoundError);
-    expect((refusal as Error).message).toContain('none of the 3 peer(s) of the context graph asked holds it');
+    expect(refusal).toBeInstanceOf(SubGraphLookupUnavailableError);
+    expect((refusal as Error).message).toContain('none of the 3 peer(s) of the context graph asked holds it; this node knows no node of the graph\'s owner');
+    expect((refusal as Error).message).not.toMatch(/create/i);
     expect(member.asked).toHaveLength(SUB_GRAPH_RESOLUTION_MAX_PEERS);
     // Tried again at once: no peer is asked, nor the phonebook.
-    await expect(firstWrite(member)).rejects.toBeInstanceOf(SubGraphNotFoundError);
+    await expect(firstWrite(member)).rejects.toBeInstanceOf(SubGraphLookupUnavailableError);
     expect(member.asked).toHaveLength(SUB_GRAPH_RESOLUTION_MAX_PEERS);
     expect(member.phonebookFetch).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['the owner answered that it does not hold it', { connected: [...CORES, OWNER_NODE], registry: [ownerEntry(OWNER_NODE)] }],
+    ['this node\'s own wallet owns the graph', { connected: CORES, wallets: [OWNER] }],
+    ['this node\'s own wallet owns the graph and no peer is there', { connected: [], wallets: [OWNER] }],
+  ])('says to create the sub-graph when %s', async (_name, options: MemberOptions) => {
+    const member = await memberNode(options);
+
+    const refusal = await firstWrite(member).catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(SubGraphNotFoundError);
+    expect((refusal as Error).message).toContain('Create it first');
+    expect((refusal as Error).message).not.toContain('owner');
+    expect(member.phonebookFetch).not.toHaveBeenCalled();
   });
 
   it('asks the connected peers as before when the registry cannot be read', async () => {
@@ -271,7 +289,7 @@ describe('what a write waits for when no connected peer holds the sub-graph', ()
   const ANSWER_MS = 200;
   const REFUSED = 'none of the 3 peer(s) of the context graph asked holds it';
   const NOT_REACHED = `${REFUSED}; the node of the graph's owner could not be reached`;
-  const LOOKING = `${REFUSED}; this node is still looking for the node of the graph's owner, so a new try in half a minute can succeed`;
+  const LOOKING = `${REFUSED}; this node is still looking for the node of the graph's owner`;
   /** A connected peer's three answers, with room for the store's work in between. */
   const THREE_ANSWERS_MS = 3 * ANSWER_MS + 400;
   const pause = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
@@ -320,20 +338,20 @@ describe('what a write waits for when no connected peer holds the sub-graph', ()
     const member = await memberNode({ connected: CORES, offline: [OWNER_NODE], answerMs: ANSWER_MS, registry: [ownerEntry(OWNER_NODE)] });
 
     const first = await resolution(member, REPORTS);
-    expect(first.outcome).toEqual({ registered: false, detail: NOT_REACHED });
+    expect(first.outcome).toEqual({ registered: false, detail: NOT_REACHED, retryable: true });
     expect(first.tookMs).toBeGreaterThanOrEqual(SUB_GRAPH_RESOLUTION_OWNER_TIMEOUT_MS);
     expect(first.tookMs).toBeLessThan(SUB_GRAPH_RESOLUTION_OWNER_TIMEOUT_MS + THREE_ANSWERS_MS);
     expect(member.asked).toHaveLength(SUB_GRAPH_RESOLUTION_MAX_PEERS);
 
     // Another name soon after does not wait for the owner again.
     const second = await resolution(member, TYPO);
-    expect(second.outcome).toEqual({ registered: false, detail: NOT_REACHED });
+    expect(second.outcome).toEqual({ registered: false, detail: NOT_REACHED, retryable: true });
     expect(second.tookMs).toBeLessThan(THREE_ANSWERS_MS);
     expect(member.dialled).toEqual([OWNER_NODE]);
 
     // The peers answered, so the same name is not asked for again for half a minute.
     await timed(pause(20_000));
-    await expect(member.agent.resolveSubGraphRegistration(GRAPH, REPORTS)).resolves.toMatchObject({ detail: expect.stringMatching(/^asked \d+ s ago: none of the 3/) });
+    await expect(member.agent.resolveSubGraphRegistration(GRAPH, REPORTS)).resolves.toMatchObject({ detail: expect.stringMatching(/^asked \d+ s ago: none of the 3/), retryable: true });
     expect(member.asked).toHaveLength(2 * SUB_GRAPH_RESOLUTION_MAX_PEERS);
   });
 
@@ -341,7 +359,7 @@ describe('what a write waits for when no connected peer holds the sub-graph', ()
     const member = await memberNode({ connected: [], offline: [OWNER_NODE], registry: [ownerEntry(OWNER_NODE)] });
 
     await expect(resolution(member, REPORTS)).resolves.toMatchObject({
-      outcome: { registered: false, detail: 'no peer of the context graph could be asked: the node of the graph\'s owner could not be reached' },
+      outcome: { registered: false, retryable: true, detail: 'no peer of the context graph could be asked: the node of the graph\'s owner could not be reached' },
     });
     expect(member.asked).toEqual([]);
   });
@@ -351,7 +369,7 @@ describe('what a write waits for when no connected peer holds the sub-graph', ()
 
     // The whole time is over before the ten seconds of the owner are.
     const { outcome, tookMs } = await timed(resolveUnregisteredSubGraphFromPeers(member.agent, GRAPH, REPORTS, { timeoutMs: 5_000 }));
-    expect(outcome).toEqual({ registered: false, detail: NOT_REACHED });
+    expect(outcome).toEqual({ registered: false, detail: NOT_REACHED, retryable: true });
     expect(tookMs).toBeLessThanOrEqual(5_100);
   });
 
@@ -365,7 +383,7 @@ describe('what a write waits for when no connected peer holds the sub-graph', ()
     });
 
     const first = await resolution(member, REPORTS);
-    expect(first.outcome).toEqual({ registered: false, detail: LOOKING });
+    expect(first.outcome).toEqual({ registered: false, detail: LOOKING, retryable: true });
     expect(first.tookMs).toBeLessThan(SUB_GRAPH_RESOLUTION_PHONEBOOK_WAIT_MS + THREE_ANSWERS_MS);
 
     // Less than half a minute later the owner is listed, and the refusal no longer stands in the way.
@@ -380,7 +398,7 @@ describe('what a write waits for when no connected peer holds the sub-graph', ()
     const member = await memberNode({ connected: CORES, answerMs: ANSWER_MS });
 
     const { outcome, tookMs } = await resolution(member, REPORTS);
-    expect(outcome).toEqual({ registered: false, detail: REFUSED });
+    expect(outcome).toEqual({ registered: false, detail: `${REFUSED}; this node knows no node of the graph's owner`, retryable: true });
     expect(tookMs).toBeLessThan(THREE_ANSWERS_MS);
   });
 
@@ -407,7 +425,7 @@ describe('what a write waits for when no connected peer holds the sub-graph', ()
       const member = await memberNode({ connected: CORES, holders: [OWNER_NODE], answerMs: 800, registry: [ownerEntry(OWNER_NODE)] });
 
       const first = await afterWaiting(member, 20_000);
-      expect(first.outcome).toMatchObject({ registered: false, detail: NOT_TRIED });
+      expect(first.outcome).toMatchObject({ registered: false, detail: NOT_TRIED, retryable: true });
       expect(first.tookMs).toBeLessThan(3_000);
       expect(member.dialled).toEqual([]);
 
@@ -458,6 +476,14 @@ describe('what a write waits for when no connected peer holds the sub-graph', ()
 });
 
 describe('a graph this node does not hold as public', () => {
+  it('counts the wallet in the graph\'s id as an owner that has not answered', async () => {
+    const member = await memberNode({ connected: CORES, held: definition('private') });
+
+    await expect(firstWrite(member)).rejects.toBeInstanceOf(SubGraphLookupUnavailableError);
+    expect(member.registryLookup).not.toHaveBeenCalled();
+    expect(member.phonebookFetch).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['a private definition', definition('private')],
     ['no definition', []],
