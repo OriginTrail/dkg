@@ -5,6 +5,7 @@ import { captureAuthorityTargets, observeAuthorityTargets } from '../qa/hub-rota
 const good = { status: 200, body: { resultComplete: true, result: { type: 'bindings', bindings: [{ n: '0' }] } } };
 const unavailable = { status: 503, body: { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true } };
 const denied = { status: 403, body: { code: 'QUERY_ACCESS_DENIED' } };
+const outOfTime = { status: 503, body: { code: 'QUERY_DEADLINE_EXCEEDED', retryable: true } };
 const targets = [{ node: 1, id: 'registered' }];
 function clock() { let time = 0; return { now: () => time, sleep: async ms => { time += ms; }, durationMs: 180, settleMs: 30, intervalMs: 5 }; }
 
@@ -40,6 +41,23 @@ test('continues through the whole delayed-failure window and permits only early 
   assert.equal(calls, 37);
 });
 
+test('asks again when a question ran out of its two seconds early on', async () => {
+  const timer = clock(); let calls = 0;
+  await observeAuthorityTargets(targets, async () => { calls++; return calls === 2 ? outOfTime : good; }, timer);
+  assert.equal(timer.now(), 180);
+  assert.equal(calls, 37);
+});
+
+test('fails when questions still run out of time after the tolerance, and says what the node answered', async () => {
+  const timer = clock();
+  await assert.rejects(observeAuthorityTargets(targets, async () => outOfTime, timer), /lost readable authority after rotation \(HTTP 503 QUERY_DEADLINE_EXCEEDED, \d+ s after/);
+  assert.equal(timer.now(), 30);
+});
+
+test('names the status alone when an answer has no code', async () => {
+  await assert.rejects(observeAuthorityTargets(targets, async () => ({ status: 500, body: {} }), clock()), /\(HTTP 500, 0 s after/);
+});
+
 test('by default waits out the longest first read pause of a node', async () => {
   const { now, sleep } = clock();
   // 60 s plus the 20% spread the node may add to its pause.
@@ -62,7 +80,8 @@ test('detects authority lost minutes after an initially healthy rotation', async
 for (const reply of [denied, { status: 200, body: {} },
   { status: 200, body: { ...good.body, error: 'bad' } },
   { status: 200, body: { ...good.body, resultComplete: false } },
-  { status: 200, body: { ...good.body, result: { type: 'bindings', bindings: [{ n: 'garbage' }] } } }, { status: 503, body: { code: 'OTHER', retryable: true } }]) {
+  { status: 200, body: { ...good.body, result: { type: 'bindings', bindings: [{ n: 'garbage' }] } } }, { status: 503, body: { code: 'OTHER', retryable: true } },
+  { status: 503, body: { code: 'QUERY_DEADLINE_EXCEEDED' } }]) {
   test(`never converts ${reply.status}/${reply.body.code ?? 'malformed'} into a settling or absent graph`, async () => {
     await assert.rejects(observeAuthorityTargets(targets, async () => reply, clock()), /lost readable authority/);
   });

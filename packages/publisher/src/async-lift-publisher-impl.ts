@@ -2923,7 +2923,7 @@ export class TripleStoreAsyncLiftPublisher
       ? asyncAdmissionUsage.beginLiftWalletWrite(canonical.claim.walletId, this.now()) : undefined;
     try { await this.persistJobRecord(canonical); } finally { finish?.(); }
     const { status, jobId } = canonical;
-    if (canonical.inclusion) this.walletFunding.recordPayment(canonical.timestamps.broadcastAt);
+    if (canonical.inclusion) this.walletFunding.recordPayment(canonical.timestamps.broadcastAt, canonical.broadcast?.walletId);
     if (status === 'accepted') completionTrace.acceptedPrimaryCommitted(jobId);
     if (status === 'finalized') {
       completionTrace.terminalPrimaryCommitted(jobId);
@@ -3113,7 +3113,7 @@ export class TripleStoreAsyncLiftPublisher
       now: () => this.now(),
     });
     // #3591 — the wallet that was refused leaves the claim rotation before the commit releases it.
-    const retryNotBefore = failure.metadata.code === 'insufficient_funds' && current.claim ? this.walletFunding.recordRefusal(current.claim.walletId, error) : 0;
+    const retryNotBefore = failure.metadata.code === 'insufficient_funds' && current.claim ? this.walletFunding.recordRefusal(current.claim.walletId, error, current.jobId) : 0;
     return await this.commitFailure(current, scope, failure, retryNotBefore);
   }
 
@@ -3360,7 +3360,7 @@ export class TripleStoreAsyncLiftPublisher
       ...reset,
       retries: {
         ...reset.retries,
-        // #3639 — a refusal for funds spends no retry while nobody gets paid. The count stays as it is
+        // #3639 — a refusal for funds can spend no retry (`spendsRetry`). The count stays as it is
         // then, so what other failures spent stays spent.
         retryCount: intent.kind === 'freshClientMandate' ? 0
           : current.retries.retryCount + (this.walletFunding.spendsRetry(current) ? 1 : 0),

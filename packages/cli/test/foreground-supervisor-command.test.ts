@@ -373,10 +373,11 @@ describe('a supervisor says how its worker ended', () => {
       "const { join } = require('node:path');",
       'const home = process.env.DKG_HOME;',
       "const says = (file, text) => existsSync(join(home, file)) && readFileSync(join(home, file), 'utf8') === text;",
-      "writeFileSync(join(home, 'daemon.pid'), String(process.pid));",
       "setInterval(() => { if (says('test-over', '')) process.exit(0); }, 50);",
       'setTimeout(() => process.exit(0), 25_000);',
       reacts,
+      // Last: a command can stop the worker as soon as it has this.
+      "writeFileSync(join(home, 'daemon.pid'), String(process.pid));",
     ].join('\n'),
     async (home, supervisorLines) => {
       const supervisor = runDaemonSupervisor();
