@@ -35,6 +35,8 @@ const joinRequestPrefix = (contextGraphId: string): string => `did:dkg:join-requ
 const AGENT_DID_PREFIX = 'did:dkg:agent:';
 const ZERO_ADDRESS = `0x${'0'.repeat(40)}`;
 const MAX_VERIFIED_DELEGATIONS = 4_096;
+/** A member needs one per node; a renewal leaves the older one behind until the curator's next answer. */
+export const MAX_SIGNED_DELEGATIONS_PER_MEMBER = 16;
 const MAX_SIGNED_PEER_WALLETS = 4_096;
 /** Members sign a sync request on every connect and reconcile, so a live member renews this many times over. */
 export const SIGNED_PEER_WALLET_TTL_MS = 24 * 60 * 60 * 1_000;
@@ -131,7 +133,8 @@ function isSignedBy(agentAddress: string, scope: string, encoded: string, terms:
 /**
  * The peers or keys each member delegated, by lowercased member address. A
  * delegation counts only with its member's signature over this deployment, this
- * graph and that peer or key, and until it expires.
+ * graph and that peer or key, and until it expires. Of each member the newest
+ * {@link MAX_SIGNED_DELEGATIONS_PER_MEMBER} are read.
  */
 export function provenDelegatees(
   meta: ContextGraphMetaRecord,
@@ -144,6 +147,7 @@ export function provenDelegatees(
   const members = new Set([...meta.allowedAgents, ...meta.participantAgents].map((agent) => agent.toLowerCase()));
   for (const agent of meta.revokedAgents) members.delete(agent.toLowerCase());
   const now = Date.now();
+  const current = new Map<string, { readonly encoded: string; readonly terms: DelegationTerms; readonly value: string }[]>();
   for (const { uri, signed } of meta.delegations) {
     const agent = uri.slice(memberDelegationPrefix(meta.id).length).toLowerCase();
     if (!members.has(agent)) continue;
@@ -152,6 +156,14 @@ export function provenDelegatees(
       const value = terms[field];
       if (!value || !(terms.issuedAtMs <= now + 5_000)) continue;
       if (terms.expiresAtMs !== undefined && !(terms.expiresAtMs > now)) continue;
+      const delegations = current.get(agent);
+      if (delegations === undefined) current.set(agent, [{ encoded, terms, value }]);
+      else delegations.push({ encoded, terms, value });
+    }
+  }
+  for (const [agent, delegations] of current) {
+    delegations.sort((left, right) => right.terms.issuedAtMs - left.terms.issuedAtMs);
+    for (const { encoded, terms, value } of delegations.slice(0, MAX_SIGNED_DELEGATIONS_PER_MEMBER)) {
       if (!isSignedBy(agent, scope, encoded, terms)) continue;
       const values = proven.get(agent) ?? [];
       if (!values.includes(value)) values.push(value);

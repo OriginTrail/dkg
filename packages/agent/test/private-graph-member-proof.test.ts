@@ -20,7 +20,11 @@ import { DKGAgent, agentFromPrivateKey } from '../src/index.js';
 import { buildAgentProfile } from '../src/profile.js';
 import { signAgentDelegation } from '../src/auth/agent-delegation.js';
 import { joinDelegationScope } from '../src/dkg-agent-helpers.js';
-import { SIGNED_DELEGATION_PREDICATE, SIGNED_PEER_WALLET_TTL_MS, signedPeerWalletsOf } from '../src/private-graph-member-proof.js';
+import {
+  MAX_SIGNED_DELEGATIONS_PER_MEMBER, SIGNED_DELEGATION_PREDICATE, SIGNED_PEER_WALLET_TTL_MS, encodeSignedDelegation, provenDelegatees,
+  signedPeerWalletsOf,
+} from '../src/private-graph-member-proof.js';
+import type { ContextGraphMetaRecord } from '../src/internal/context-graph-meta-record.js';
 import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from '../src/private-roster-version.js';
 import { Rfc64CatalogAccessPolicyRegistryV1 } from '../src/rfc64/catalog-access-policy-v1.js';
 import { signedDelegationQuads } from './_helpers/signed-delegation.js';
@@ -348,6 +352,36 @@ describe('a delegation its agent signed', () => {
     await store.insert(unsignedDelegationRows(id, member.address, ethers.Wallet.createRandom().address, OTHER_PEER));
     expect((await node.getContextGraphAllowedDelegateePeers(id)).size).toBe(0);
   }, 60_000);
+});
+
+describe('the signed delegations read for one member', () => {
+  it('are the newest ones, whatever the case of their subject', async () => {
+    const id = 'many-delegations';
+    const [member, other] = [ethers.Wallet.createRandom(), ethers.Wallet.createRandom()];
+    const scope = joinDelegationScope('mock:31337', id);
+    const issuedAtMs = Date.now() - 60_000;
+    const signed = async (wallet: ethers.HDNodeWallet, age: number) => encodeSignedDelegation(await signAgentDelegation({
+      agentAddress: wallet.address, agentPrivateKey: wallet.privateKey, issuedAtMs: issuedAtMs - age, scope, delegateePeerId: `peer-${age}`,
+    }));
+    const oldestFirst = await Promise.all(Array.from(
+      { length: MAX_SIGNED_DELEGATIONS_PER_MEMBER + 4 }, (_, index) => signed(member, MAX_SIGNED_DELEGATIONS_PER_MEMBER + 3 - index),
+    ));
+    const prefix = `did:dkg:agent-delegation:${id}:`;
+    const meta = {
+      id, allowedAgents: [member.address, other.address], participantAgents: [], revokedAgents: [],
+      delegations: [
+        { uri: `${prefix}${member.address}`, signed: oldestFirst.slice(0, 10) },
+        { uri: `${prefix}${member.address.toLowerCase()}`, signed: oldestFirst.slice(10) },
+        { uri: `${prefix}${other.address.toLowerCase()}`, signed: [await signed(other, 0)] },
+      ],
+    } as unknown as ContextGraphMetaRecord;
+
+    const proven = provenDelegatees(meta, 'mock:31337', 'delegateePeerId');
+
+    expect(proven.get(member.address.toLowerCase())).toEqual(
+      Array.from({ length: MAX_SIGNED_DELEGATIONS_PER_MEMBER }, (_, age) => `peer-${age}`));
+    expect(proven.get(other.address.toLowerCase())).toEqual(['peer-0']);
+  });
 });
 
 describe('a sync request the wallet of a member signed', () => {
