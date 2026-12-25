@@ -260,6 +260,7 @@ import type {
   SelectedSharedMemoryRequestedScope,
   SelectedSharedMemorySyncResult,
 } from './sync/shared-memory-freshness.js';
+import { isApprovedJoinOwnerPeer } from './sync/approved-join-owner-peer.js';
 import {
   formatPrivateRecoverySkip,
   planPrivateRecoverySource,
@@ -4407,6 +4408,21 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               cachedAgents = undefined;
               curatorPeers = await resolveAgentPeers(structuralAgent);
             }
+            // No peer in the phonebook, as on an Edge: the owner's peer is then
+            // the one that approved this node's join, while that approval holds.
+            if (
+              curatorPeers.length === 0
+              && this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true
+              && await isApprovedJoinOwnerPeer(this, {
+                contextGraphId,
+                ownerAddress: structuralAgent,
+                remotePeerId,
+                readApprovedAgent: () => this.localApprovedAgentByCG.get(contextGraphId),
+                readMetadataRevision: () => this.contextGraphMetaProjection
+                  .readContextGraphAuthorityFactsRevision(contextGraphId),
+                timeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs,
+              })
+            ) return [remotePeerId];
             return curatorPeers;
           },
           resolveLegacyCuratorPeer: async () => {

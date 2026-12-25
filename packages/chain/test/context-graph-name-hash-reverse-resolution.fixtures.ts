@@ -71,6 +71,7 @@ export function providerQuorumFixture(options: {
   const adapter: any = new EVMChainAdapter(minimalConfig());
   adapter.initialized = true;
   adapter.init = vi.fn(async () => {});
+  for (const provider of options.providers) Object.assign(provider, { getBlockNumber: async () => 100 });
   adapter.providers = [...options.providers];
   adapter.rpcUrls = options.providers.map(
     (_provider, index) => `http://provider-${index}.invalid`,
@@ -91,9 +92,12 @@ export function providerQuorumFixture(options: {
     }
     return options.readNameHash(provider, contextGraphId);
   });
+  // Reads with a block belong to the check of an empty name and are not counted.
   adapter.rebindContract = vi.fn((_contract: unknown, provider: object) => ({
-    getLatestContextGraphId: () => getLatestContextGraphId(provider),
-    getNameHash: (contextGraphId: bigint) => getNameHash(provider, contextGraphId),
+    getLatestContextGraphId: async (at?: { blockTag: number }) =>
+      at === undefined ? getLatestContextGraphId(provider) : options.readHighWater?.(provider) ?? ethers.MaxUint256,
+    getNameHash: async (contextGraphId: bigint, at?: { blockTag: number }) =>
+      at === undefined ? getNameHash(provider, contextGraphId) : options.readNameHash!(provider, contextGraphId),
   }));
   const { fence } = resolverInternals(adapter);
   const anchorHash = `0x${'11'.repeat(32)}`;
@@ -127,6 +131,7 @@ export function fixture(
       number: typeof blockNumber === 'number' ? blockNumber : 100,
       hash: `0x${'11'.repeat(32)}`,
     })),
+    getBlockNumber: vi.fn(async () => 100),
   };
   adapter.providers = [currentProvider];
   adapter.rpcUrls = ['http://127.0.0.1:59998'];
@@ -152,21 +157,24 @@ export function fixture(
     throw new Error(`Unexpected contract read ${method}`);
   });
   adapter.readContractWithOptions = readContractWithOptions;
+  // Reads with a block belong to the check of an empty name and are not counted.
   adapter.rebindContract = vi.fn(() => ({
-    getLatestContextGraphId: () => readContractWithOptions(
+    getLatestContextGraphId: async (at?: { blockTag: number }) => at !== undefined ? latestId : readContractWithOptions(
       contextGraphStorage,
       'cgStorage.getLatestContextGraphId',
       'getLatestContextGraphId',
       [],
       {},
     ),
-    getNameHash: (contextGraphId: bigint) => readContractWithOptions(
-      contextGraphStorage,
-      'cgStorage.getNameHash',
-      'getNameHash',
-      [contextGraphId],
-      {},
-    ),
+    getNameHash: async (contextGraphId: bigint, at?: { blockTag: number }) => at !== undefined
+      ? hashes.get(contextGraphId) ?? ethers.ZeroHash
+      : readContractWithOptions(
+        contextGraphStorage,
+        'cgStorage.getNameHash',
+        'getNameHash',
+        [contextGraphId],
+        {},
+      ),
   }));
   const resolveContractDeployBlock = vi.fn(async () => {
     throw new Error('historical deploy lookup must not run on the fast path');

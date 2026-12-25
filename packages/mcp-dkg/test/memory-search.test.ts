@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { DkgHttpError } from '../src/client.js';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { DkgClient, DkgHttpError } from '../src/client.js';
 import { registerMemorySearchTool } from '../src/tools/memory-search.js';
 import { FakeServer, FakeClient, makeConfig } from './harness.js';
 
@@ -207,6 +207,32 @@ describe('dkg_memory_search names the layers it could not read', () => {
     });
     expect(text).toContain('notSearched: agent-context-swm, project-vm. These could not be read, so hits may be missing.');
     expect(text).not.toContain('ask again');
+  });
+
+  // The real client, so that it is its own repeating of reads that is seen.
+  it.each([
+    ['names shared memory left out at once when the other layers answer', ['shared-working-memory'], 1],
+    ['still asks the other layers again when no layer is ready', ['working-memory', 'shared-working-memory', 'verifiable-memory'], 3],
+  ])('%s', async (_case, refusedViews, otherAsks) => {
+    const asked: string[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+      if (!init?.body) return Response.json({ agentAddress: '0xabc' });
+      const { view } = JSON.parse(String(init.body)) as { view: string };
+      asked.push(view);
+      return refusedViews.includes(view)
+        ? Response.json({ error: 'not ready', retryable: true, code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE' },
+          { status: 503, headers: { 'Retry-After': '0' } })
+        : Response.json({ result: { bindings: [] } });
+    });
+    const server = new FakeServer();
+    const config = makeConfig();
+    registerMemorySearchTool(server.asMcpServer(), new DkgClient({ config, fetcher }), config);
+    await server.call('dkg_memory_search', { query: 'winter plans', projectId: 'team' });
+
+    const asks = (view: string) => asked.filter((other) => other === view).length;
+    expect(asks('shared-working-memory')).toBe(2);
+    expect(asks('working-memory')).toBe(2 * otherAsks);
+    expect(asks('verifiable-memory')).toBe(2 * otherAsks);
   });
 
   it('says nothing when every layer answered', async () => {

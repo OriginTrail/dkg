@@ -18,7 +18,9 @@
 import {
   assertSafeIri,
   contextGraphDataGraphUri,
+  contextGraphMetaGraphUri,
   DKG_ONTOLOGY,
+  sparqlString,
 } from '@origintrail-official/dkg-core';
 import { PreparedSubjectProjection, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { stripLiteral } from './dkg-agent-utils.js';
@@ -70,6 +72,54 @@ export function withoutMemberList(contextGraphId: string, snapshot: readonly Qua
 /** The member-list rows of a snapshot. */
 export function memberListOf(contextGraphId: string, snapshot: readonly Quad[]): Quad[] {
   return snapshot.filter((quad) => isMemberListQuad(contextGraphId, quad));
+}
+
+/**
+ * The snapshot with its revocations applied instead of kept: without the
+ * revocation rows and without the agents they name. A revocation this node
+ * stores outlasts every later snapshot ({@link prepareCuratorMetaReplacement}),
+ * so an agent that was removed and approved again would stay off this node's
+ * list. Leaving its rows out keeps it off the list for as long as the owner does.
+ */
+export function withoutRevokedMembers(contextGraphId: string, snapshot: readonly Quad[]): Quad[] {
+  const root = contextGraphDataGraphUri(contextGraphId);
+  const agentOf = (quad: Quad) => stripLiteral(quad.object).trim().toLowerCase();
+  const ofRoot = (quad: Quad, ...predicates: string[]) => quad.subject === root && predicates.includes(quad.predicate);
+  const revoked = new Set(snapshot.filter((quad) => ofRoot(quad, DKG_ONTOLOGY.DKG_REVOKED_AGENT)).map(agentOf));
+  return snapshot.filter((quad) => !ofRoot(quad, DKG_ONTOLOGY.DKG_REVOKED_AGENT) && !(
+    ofRoot(quad, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, DKG_ONTOLOGY.DKG_PARTICIPANT_AGENT) && revoked.has(agentOf(quad))
+  ));
+}
+
+/**
+ * Whether the store already holds exactly what an authoritative replacement
+ * with `snapshot` would leave, so that it needs no write. The revocations the
+ * replacement keeps don't count; `snapshot` carries none.
+ */
+export async function holdsCuratorProjection(
+  store: TripleStore, contextGraphId: string, snapshot: readonly Quad[],
+): Promise<boolean> {
+  const graph = `<${assertSafeIri(contextGraphMetaGraphUri(contextGraphId))}>`;
+  const root = `<${assertSafeIri(contextGraphDataGraphUri(contextGraphId))}>`;
+  const anchors = DELEGATION_SUBJECT_PREDICATES.map((predicate) => `<${assertSafeIri(predicate)}>`).join(' ');
+  // sparql-scan-allow: R4 -- subject discovery uses indexed predicate anchors in one graph.
+  const result = await store.query(`
+    SELECT DISTINCT ?s ?p ?o WHERE {
+      { GRAPH ${graph} { ${root} ?p ?o . FILTER(?p != <${DKG_ONTOLOGY.DKG_REVOKED_AGENT}>) } BIND(${root} AS ?s) }
+      UNION
+      { GRAPH ${graph} {
+        VALUES ?anchor { ${anchors} }
+        ?s ?anchor ?anchorValue .
+        FILTER(STRSTARTS(STR(?s), ${sparqlString(memberDelegationPrefix(contextGraphId))}))
+        ?s ?p ?o .
+      } }
+    }
+  `, { source: 'agent.metaRefresh.readHeldProjection' });
+  if (result.type !== 'bindings') return false;
+  const rowKey = (subject?: string, predicate?: string, object?: string) => JSON.stringify([subject, predicate, object]);
+  const held = new Set(result.bindings.map((row) => rowKey(row['s'], row['p'], row['o'])));
+  const wanted = new Set(snapshot.map((quad) => rowKey(quad.subject, quad.predicate, quad.object)));
+  return held.size === wanted.size && [...wanted].every((key) => held.has(key));
 }
 
 /** Whether the snapshot's root names `curatorAddress` (an EVM address) as its curator. */

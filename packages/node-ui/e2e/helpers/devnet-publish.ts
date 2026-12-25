@@ -317,7 +317,7 @@ export async function runWmSwmVmPipeline(opts: {
   contextGraphId: string;
   stamp?: number;
   nodeNum?: number;
-}): Promise<{ assertionName: string; label: string; kaId?: string; httpStatus?: number; contextGraphError?: string }> {
+}): Promise<{ assertionName: string; label: string; status?: string; kaId?: string; txHash?: string; httpStatus?: number; contextGraphError?: string }> {
   const stamp = opts.stamp ?? Date.now();
   const assertionName = `e2e-ui-pipeline-${stamp}`;
   const label = `E2E Pipeline ${stamp}`;
@@ -353,7 +353,7 @@ export async function runWmSwmVmPipeline(opts: {
       nodeNum: opts.nodeNum,
     });
 
-    return { assertionName, label, kaId: vm.kaId, httpStatus: vm.httpStatus, contextGraphError: vm.contextGraphError };
+    return { assertionName, label, ...vm };
   });
 }
 
@@ -373,6 +373,21 @@ export async function addParticipant(cgId: string, agentAddress: string, nodeNum
     nodeNum,
     body: JSON.stringify({ agentAddress }),
   });
+}
+
+/**
+ * How node `viewer` lists node `other` in its agents: "connected", "disconnected", or what the
+ * list said instead, so that a failing poll shows it.
+ */
+export async function nodeAsSeenBy(viewer: number, other: number): Promise<string> {
+  const status = await devnetApiFetch('/api/status', { nodeNum: other });
+  if (!status.ok) return `node${other} answered its status with ${status.status}`;
+  const { peerId } = (await status.json()) as { peerId?: string };
+  const res = await devnetApiFetch('/api/agents', { nodeNum: viewer });
+  if (!res.ok) return `the agent list answered ${res.status}`;
+  const { agents = [] } = (await res.json()) as { agents?: Array<{ peerId?: string; connectionStatus?: string }> };
+  return agents.find((agent) => peerId && agent.peerId === peerId)?.connectionStatus
+    ?? `not among ${agents.length} agents`;
 }
 
 export function devnetNodeHome(num: number): string | null {

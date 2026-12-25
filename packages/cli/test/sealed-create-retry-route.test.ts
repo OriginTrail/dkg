@@ -58,6 +58,7 @@ describe('sealed create retry over real HTTP with an isolated mock chain', () =>
     const created = await postJson(daemon, '/api/knowledge-assets', payload('original'));
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     expect(created.body.merkleRoot).toMatch(/^0x[0-9a-f]{64}$/i);
+    expect(created.body).toMatchObject({ status: 'wm-sealed', sealed: true, publishReady: false });
     stream = await openEventStream(daemon);
   }, 60_000);
   afterAll(async () => {

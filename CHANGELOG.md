@@ -63,6 +63,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Fixed
 
+- An Edge that joins a private graph now reads what the graph's owner shared
+  before it joined. Such a share comes only with a pull from the owner, and an
+  Edge skipped that pull until something filled its `agents` phonebook. A node
+  now also pulls from the peer that approved its join request, for as long as
+  that approval and its membership hold and the phonebook names no peer of the
+  owner. A member who was listed without a join request waits for the phonebook
+  as before.
 - Removing shares that are past the shared-memory time limit, 30 days by
   default, no longer keeps the store busy. A node now asks the store where the
   data of an expired share is and deletes only there. Before, it tried every
@@ -183,6 +190,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
   answer. Before, all of them had to. With fewer answers it is a 503 with the
   code `RPC_ENDPOINT_MAJORITY_UNAVAILABLE`, and a publish job tries again
   later. (#4414)
+- The curator of a registered public context graph can publish an asset that a
+  member shared into the root of the graph. The curator's node now also uses
+  the author's seal that arrived with the signed catalog, after it has checked
+  the signature and the content. Before, the publish answered
+  `409 ASSERTION_AUTHOR_NOT_RESIDENT`. (#1780)
 
 ### Documentation
 
