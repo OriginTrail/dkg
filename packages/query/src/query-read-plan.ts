@@ -35,7 +35,7 @@ export function resolveQueryReadPlan(scope: PreparedGraphScope, options: QueryOp
   return { kind: 'scoped', policy,
     fallbackPolicy: options.requireCompleteGraphScope ? 'preserve-scope' : 'compatibility',
     excludedGraphPrefixes: [...(options.excludeGraphPrefixes ?? [])],
-    discovery: { contentPrefixes, privatePartitions: !!options.includePrivate && needsDiscovery,
+    discovery: { contentPrefixes, privatePartitions: options.includePrivate === true && needsDiscovery,
       // Complete dynamic routes use the catalog inventory for prefix reads;
       // private discovery adds metadata queries within the same owned admission.
       catalog: !expandGraphVariables ? { kind: 'none' }

@@ -171,6 +171,7 @@ export {
   type WorkspaceGossipScope,
   type PrepareWorkspaceGossip,
 } from './workspace-gossip-payload.js';
+export { isOwnerTieOfferRequest, OWNER_TIE_OFFER_OPERATION_PREFIX } from './owner-tie-offer-request.js';
 export {
   isWorkspaceAgentEncryptionKeyMissingError,
   resolveWorkspaceAgentRecipients,
@@ -567,6 +568,7 @@ export { accessError, isAccessError, ACCESS_ERROR_CODES, type AccessError, type 
 export { AccessClient, RequestOwnedAccessClient, type AccessResult, type RequestOwnedAccessResult, type AccessClientRequestOptions, type RequestOwnedAccessSendSurface } from './access-client.js';
 export * from './share-batching.js';
 export { withKeyedLocks, tryWithKeyedLocks, swmKaWriteLockKey } from './keyed-lock.js';
+export { deletePublishedRootData } from './published-root-cleanup.js';
 
 export { withSnapshotScope, snapshotOperation, WorkspaceSnapshotScope, snapshotReferenceCheck, type WorkspaceSnapshotLifecycle } from './workspace-snapshot-lifecycle.js';
 
@@ -580,6 +582,7 @@ export { DEFAULT_PROMOTE_RETRY_TUNING, createDefaultPromoteBackoff, resolvePromo
 
 export { PromoteStaleAdmissionError, validatePromoteRecoveryBinding, type PromoteRecoveryBinding } from './promote-recovery-binding.js';
 export { UnfinishedBoundShareError } from './bound-share-mutation-guard.js';
+export { PROMOTE_RECOVERY_REASONS, isPromoteRecoveryReason, type PromoteRecoveryReason } from './promote-recovery-reason.js';
 export { overlayLocallyAuthenticatedGraphKnowledgeAssetMetadataV1 } from './graph-knowledge-asset-metadata.js';
 
 export { withMaterializationLocks } from './materialization-lock-group.js';

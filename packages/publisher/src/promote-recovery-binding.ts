@@ -1,5 +1,6 @@
 import { assertPromoteAuthor } from './assertion-promote-seal.js';
 import type { PromoteOwnershipReader } from './async-promote-ownership.js';
+import type { PromoteRecoveryReason } from './promote-recovery-reason.js';
 import { readAssertionPromoteEvidence } from './assertion-promote-evidence.js';
 import {
   canonicalGraphScopedAuthorSealFromAssertionSealV1,
@@ -96,7 +97,8 @@ export async function preparePromoteRecoveryBinding(
     if (owner) {
       await retireCompletion();
       throw Object.assign(new Error('The admitted share lost its immutable intent; its original recovery owner requires inspection'),
-        { code: 'KA_PROMOTE_RECOVERY_REQUIRED', recoveryJobId: owner.jobId });
+        { code: 'KA_PROMOTE_RECOVERY_REQUIRED', recoveryReason: 'share-intent-missing' satisfies PromoteRecoveryReason,
+          recoveryJobId: owner.jobId });
     }
     const completedResult = await verifyCompleted(seal, operation.kind === 'legacy' ? operation.operationId : undefined);
     if (completedResult) return { completedResult };

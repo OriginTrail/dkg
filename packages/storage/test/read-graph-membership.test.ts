@@ -12,6 +12,7 @@ import {
   READ_GRAPH_MEMBERSHIP_RULE_VERSION,
   isReadGraphMember,
   matchesGraphNameTest,
+  mayHoldManyAssets,
   readGraphMembership,
   readGraphsOfMemberGraph,
   registeredSubGraphNames,
@@ -188,6 +189,33 @@ describe('read-graph membership, working memory', () => {
     expect(plain.addressesOf('a b')).toEqual([]);
     const same = workingMemoryIdentityRule({ defaultAgentAddress: AGENT, peerId: AGENT_MIXED });
     expect(same.addressesOf(AGENT)).toEqual([AGENT]);
+  });
+});
+
+describe('the hint whether a member can hold many assets', () => {
+  const root = 'did:dkg:context-graph:0xabc/proj';
+  const snapshot = registry('0xabc/proj', ['code']);
+  const scope = readScope('0xabc/proj');
+  const cases: ReadonlyArray<readonly [name: string, key: ReadGraphKey, one: readonly string[], many: readonly string[]]> = [
+    ['verifiable memory', { scope, layer: VM },
+      [`${root}/_verifiable_memory/${AGENT}/1`, `${root}/code/_verifiable_memory/${AGENT}/2`],
+      [root, `${root}/code`, `${root}/context/7`, `${root}/_verifiable_memory/7`, `${root}/_verifiable_memory/team`, `${root}/code/_verifiable_memory/7`]],
+    ['shared memory', { scope, layer: SWM },
+      [`${root}/_shared_memory/${AGENT}/1`, `${root}/code/_shared_memory/${AGENT}/2`],
+      [`${root}/_shared_memory`, `${root}/code/_shared_memory`]],
+    ['working memory', { scope, layer: WM, agentAddress: AGENT },
+      [`${root}/_working_memory/${AGENT}/1`, `${root}/code/_working_memory/${AGENT}/2`, `${root}/assertion/${AGENT}/draft`,
+        `${root}/assertion/${AGENT}/draft/_named_graph/Zm9v`], []],
+    ['older spellings of an asset\'s address', { scope, layer: VM }, [`${root}/_verifiable_memory/${AGENT_MIXED}/1`, `${root}/_verifiable_memory/${PEER}/2`], []],
+    ['names of no known layout, which count as many', { scope, layer: VM }, [],
+      [`${root}/_verifiable_memory/7/extra`, `${root}/_verifiable_memory/${AGENT}/draft`, `${root}/_verifiable_memory/${AGENT}/1/extra`]],
+    ['older shared-memory names of no known layout', { scope, layer: SWM }, [], [`${root}/_shared_memory/asset`, `${root}/_shared_memory/legacy/x`]],
+  ];
+
+  it.each(cases)('%s', (_name, key, one, many) => {
+    expect(members(key, snapshot, [...one, ...many])).toEqual([...one, ...many]);
+    expect(one.filter((graph) => mayHoldManyAssets(key, graph))).toEqual([]);
+    expect(many.filter((graph) => !mayHoldManyAssets(key, graph))).toEqual([]);
   });
 });
 

@@ -10,7 +10,7 @@
 import { withSwmSenderKeyReceiveLock } from './internal/swm-sender-key-receive.js';
 import { acquireSwmSenderKeyEpoch, type SwmSenderKeyEpochRequest } from './swm-sender-key-epoch-setup.js';
 import { swmSenderKeySetupFailure, type SwmSenderKeyRejectingAgent } from './swm-sender-key-setup-failure.js';
-import { collectProjectedDelegatees } from './internal/workspace-projected-delegatees.js';
+import { provenDelegatees } from './private-graph-member-proof.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { hasVerifiedEncryptionCustody } from './encryption-key-enrollment.js';
 import { PROTOCOL_SWM_SENDER_KEY, encodeGossipEnvelope, computeGossipSigningPayload, GOSSIP_ENVELOPE_VERSION, GOSSIP_TYPE_WORKSPACE_PUBLISH, redactLogEntry, createOperationContext, logKaLifecycleEvent, WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519, WORKSPACE_RECIPIENT_ENCRYPTION_KEY_PURPOSE, decodeWorkspaceEncryptionKey, SWM_SENDER_KEY_PACKAGE_ACK_TYPE, SWM_SENDER_KEY_PACKAGE_ACK_RETRYABLE_REASON_CODES, SWM_SENDER_KEY_PACKAGE_VERSION, computeSwmSenderKeyPackageAAD, decodeWorkspacePublishRequest, decodeSwmSenderKeyPackage, decodeSwmSenderKeyPackageAck, decryptSwmSenderKeyPackage, encodeSwmSenderKeyMessage, encodeSwmSenderKeyPackage, encodeSwmSenderKeyPackageAck, encryptSwmSenderKeyMessage, encryptSwmSenderKeyPackage, generateEd25519Keypair, generateSwmSenderChainKey, generateSwmSenderEpochId, ratchetSwmSenderChainKey, uint64ForProto, type OperationContext, type SwmSenderKeyMessageMsg, type SwmSenderKeyPackageAckReasonCode, type SwmSenderKeyPackageMsg, type WorkspaceRecipientEncryptionKey, tryCanonicalPeerIdString } from '@origintrail-official/dkg-core';
@@ -25,6 +25,8 @@ import type { RegisteredContextGraphAuthority } from './registered-context-graph
 import { resolveSwmMemberRecoveryAuthorityDecision, resolveSwmRegisteredAuthorityDecision, resolveSwmTransportAuthorityDecision, type SwmRegisteredAuthorityReadOptions, type SwmTransportAuthority } from './internal/context-graph-authority/swm-transport-authority.js';
 import { noRosterFrom } from './internal/context-graph-authority/unanswered-authority-read.js';
 import { FANOUT_RESPONSE_REJECTED, FANOUT_RESPONSE_RETRYABLE } from './swm/substrate-fanout.js';
+import { ownerTieOfferGraph } from './swm/owner-tie-offer.js';
+import { coreHostedOwnerPeerTie } from './core-hosted-definition.js';
 import { refuseUnlistedWorkspaceSigner } from './internal/context-graph-authority/approved-member-metadata-pending.js';
 import { SyncTargetSupersededError } from './sync/error-tags.js';
 import { resolveAssetUalFromKaIdentity } from './ka-identity.js';
@@ -607,7 +609,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     options: { signal?: AbortSignal } = {},
   ): Promise<Map<string, string[]>> {
     const meta = await this.getCgMeta(contextGraphId, { signal: options.signal });
-    return collectProjectedDelegatees(meta, 'allowedPeers', (value) => value);
+    return provenDelegatees(meta, this.chain?.deploymentId, 'delegateePeerId');
   }
 
   /**
@@ -624,7 +626,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     options: { signal?: AbortSignal } = {},
   ): Promise<Map<string, string[]>> {
     const meta = await this.getCgMeta(contextGraphId, { signal: options.signal });
-    return collectProjectedDelegatees(meta, 'allowedKeys', (value) => value.toLowerCase());
+    return provenDelegatees(meta, this.chain?.deploymentId, 'delegateeOpKey');
   }
 
   hasLocalAgentInGate(this: DKGAgent, agentGateAddresses: readonly string[]): boolean {
@@ -2789,6 +2791,18 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     }
     // Permanent rejection: signal via the 1-byte sentinel so the
     // sender records `rejected` (not `delivered`) and stops here.
+    // An owner tie offer ends here too, by design: its tie was read before
+    // this handler ran, and it carries no share to drop. Only the log line
+    // differs; the answer is the same.
+    const offeredGraph = ownerTieOfferGraph(data, fromPeerId, Date.now());
+    if (offeredGraph !== null) {
+      const tied = coreHostedOwnerPeerTie(this, offeredGraph) === fromPeerId;
+      this.log.debug(
+        createOperationContext('share'),
+        `SWM substrate receiver got an owner tie offer from ${fromPeerId} for context graph "${offeredGraph}": it carries no share to apply, and that node ${tied ? 'is' : 'is not'} tied to the graph`,
+      );
+      return FANOUT_RESPONSE_REJECTED;
+    }
     this.log.warn(
       createOperationContext('share'),
       `SWM substrate receiver dropping share from ${fromPeerId} (permanent rejection): ${outcome.reason}`,

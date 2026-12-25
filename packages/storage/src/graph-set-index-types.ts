@@ -16,9 +16,11 @@ export type GraphSetMutationSource =
   | 'update';
 
 export type TouchedGraphMutationSource =
+  | 'insert'
   | 'delete'
   | 'deleteByPattern'
   | 'deleteBySubjectPrefix'
+  | 'dropGraph'
   | 'replaceGraph'
   | 'replaceGraphAndSubject'
   | 'replaceAssetGroup'
@@ -55,6 +57,6 @@ export type GraphSetDiagnosticEvent =
     }
   | {
       type: 'probe-retry-exhausted';
-      source: TouchedGraphMutationSource;
+      source: PendingFullRefreshSource;
       probeCount: number;
     };

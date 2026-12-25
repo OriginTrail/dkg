@@ -3,14 +3,28 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PeerSyncSession } from '../src/sync/peer-sync-session.js';
 import { describe, expect, it, vi } from 'vitest';
-import { PROTOCOL_NETWORK_IDENTITY, PROTOCOL_STORAGE_ACK, PROTOCOL_SYNC, PROTOCOL_SYNC_POOLED } from '@origintrail-official/dkg-core';
+import { createOperationContext, PROTOCOL_NETWORK_IDENTITY, PROTOCOL_STORAGE_ACK, PROTOCOL_SYNC, PROTOCOL_SYNC_POOLED } from '@origintrail-official/dkg-core';
 import { NetworkAdmissionCoordinator } from '../src/p2p/network-admission-coordinator.js';
 import { DKGAgent } from '../src/index.js';
-import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { activeRpcRequestAbortSignal, MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { asSyncOnConnectTestAgent, allowAllNetworkAdmission } from './_helpers/sync-on-connect-test-fixture.js';
 import { createPeerEventFixture, deferred, flushMicrotasks } from './_helpers/peer-event-lifecycle.js';
 
 const PROBE = { protocolsKey: null, connectionKey: null } satisfies Awaited<ReturnType<DKGAgent['getSyncReconcilerProbe']>>;
+
+/** A sync queued by RFC-64 work fetches its pages from a timer, in that work's RPC context. */
+async function fetchMetaPageFromRfc64Work(f: Awaited<ReturnType<typeof createPeerEventFixture>>) {
+  const page = deferred<Awaited<ReturnType<DKGAgent['fetchSyncPages']>>>();
+  await f.dispatcher.runAwaited(async () => {
+    setTimeout(() => {
+      f.agent.fetchSyncPages(
+        createOperationContext('sync'), f.peerId, 'shutdown-cg', false, 'meta',
+        'did:dkg:context-graph:shutdown-cg/_meta', Date.now() + 30_000,
+      ).then(page.resolve, page.reject);
+    }, 0);
+  });
+  return { page: page.promise };
+}
 
 describe('DKGAgent peer lifecycle integration', () => {
   it('accepts bootstrap-authorized recovery before listener registration with ordinary sync and retries disabled', async () => {
@@ -176,7 +190,7 @@ describe('DKGAgent peer lifecycle integration', () => {
     } finally { await f.close(); }
   });
 
-  it('retires peer-update admission synchronously when shutdown begins', async () => {
+  it('retires peer-update admission synchronously when stop() begins', async () => {
     const f = await createPeerEventFixture();
     try {
       const update = vi.spyOn(f.agent, 'handlePeerUpdateForSyncRetry');
@@ -190,6 +204,116 @@ describe('DKGAgent peer lifecycle integration', () => {
       f.dispatchUpdate();
       expect(update).not.toHaveBeenCalled();
     } finally { await f.close(); }
+  });
+
+  // The daemon calls beginShutdown() first and stop() only after its HTTP and
+  // publisher drains; the network stays up in between.
+  it('starts no sync between beginShutdown() and stop(), and syncs again after a restart', async () => {
+    const f = await createPeerEventFixture();
+    const admitPeer = () => {
+      vi.spyOn(f.agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
+      vi.spyOn(f.agent.networkAdmissionCoordinator, 'ensureAdmitted').mockResolvedValue(true);
+    };
+    try {
+      admitPeer();
+      vi.spyOn(f.agent, 'getSyncReconcilerProbe').mockResolvedValue(PROBE);
+      const sync = vi.spyOn(f.agent, 'trySyncFromPeer').mockResolvedValue('not-started');
+      const queue = vi.spyOn(f.agent, 'queueSyncFromPeerOnConnect');
+      expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, () => {}, 0)).toBe(true);
+      queue.mockClear();
+
+      f.agent.beginShutdown();
+      f.state.session.markSkipped(f.peerId);
+      f.dispatchUpdate();
+      f.dispatchOpen();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(f.agent.node.isStarted).toBe(true);
+      expect(sync).not.toHaveBeenCalled();
+      expect(queue).not.toHaveBeenCalled();
+      expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, () => {}, 0)).toBe(false);
+      await f.agent.reconcileSyncFromConnectedPeers();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(sync).not.toHaveBeenCalled();
+
+      await f.agent.stop();
+      await f.agent.start();
+      admitPeer();
+      expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, () => {}, 0)).toBe(true);
+      await vi.waitFor(() => expect(sync).toHaveBeenCalledOnce());
+    } finally { await f.close(); }
+  });
+
+  it('keeps ACK candidates current between beginShutdown() and stop()', async () => {
+    const f = await createPeerEventFixture();
+    try {
+      vi.spyOn(f.agent.networkAdmissionCoordinator, 'verifiedSameNetworkPeerIds').mockReturnValue(new Set([f.peerId]));
+      f.dispatchUpdate([PROTOCOL_STORAGE_ACK]);
+      f.agent.beginShutdown();
+      expect(f.agent.getACKCandidatePeers()).toContain(f.peerId);
+      f.dispatchUpdate([PROTOCOL_SYNC]);
+      expect(f.agent.getACKCandidatePeers()).not.toContain(f.peerId);
+      f.dispatchUpdate([PROTOCOL_STORAGE_ACK]);
+      expect(f.agent.getACKCandidatePeers()).toContain(f.peerId);
+      // A later connection of this peer starts without the evidence of the closed one.
+      vi.spyOn(f.agent.node.libp2p, 'getPeers').mockReturnValue([]);
+      f.dispatchClose();
+      expect(f.state.knownCorePeerIds.has(f.peerId)).toBe(false);
+    } finally { await f.close(); }
+  });
+
+  it('starts no shared-memory phase of a running sync once shutdown begins', async () => {
+    const f = await createPeerEventFixture();
+    const discovery = deferred<number>();
+    try {
+      vi.spyOn(f.agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
+      vi.spyOn(f.agent, 'getPeerProtocols').mockResolvedValue([PROTOCOL_SYNC]);
+      const discover = vi.spyOn(f.agent, 'discoverContextGraphsFromStore').mockReturnValue(discovery.promise);
+      const sharedMemory = vi.spyOn(f.agent, 'planSharedMemorySyncContextGraphs');
+      const settled = f.agent.trySyncFromPeer(f.peerId).then(() => 'synced', () => 'ended');
+      await vi.waitFor(() => expect(discover).toHaveBeenCalledOnce());
+      f.agent.beginShutdown();
+      discovery.resolve(0);
+      expect(await settled).toBe('ended');
+      expect(sharedMemory).not.toHaveBeenCalled();
+    } finally { discovery.resolve(0); await f.close(); }
+  });
+
+  it('does not retry a sync page whose request can no longer be built at shutdown', async () => {
+    const f = await createPeerEventFixture();
+    try {
+      // The EVM adapter checks its caller's signal like this before it reads.
+      const identity = vi.spyOn(f.chain, 'getIdentityId').mockImplementation(async () => {
+        activeRpcRequestAbortSignal()?.throwIfAborted();
+        return 0n;
+      });
+      const send = vi.spyOn(f.agent.messenger, 'sendToPeer');
+      const { page } = await fetchMetaPageFromRfc64Work(f);
+      f.agent.beginShutdown();
+      await expect(page).rejects.toMatchObject({
+        name: 'AbortError', message: 'RFC-64 background dispatcher is closing',
+      });
+      expect(identity).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+    } finally { await f.close(); }
+  });
+
+  it('still retries a sync page lost at shutdown while its request can be built', async () => {
+    const f = await createPeerEventFixture();
+    const firstSend = deferred<Uint8Array>();
+    try {
+      vi.spyOn(f.agent, 'buildSyncRequest').mockResolvedValue(new Uint8Array([1]));
+      const rpcContextEnded: Array<boolean | undefined> = [];
+      const send = vi.spyOn(f.agent.messenger, 'sendToPeer').mockImplementation(() => {
+        rpcContextEnded.push(activeRpcRequestAbortSignal()?.aborted);
+        return rpcContextEnded.length === 1 ? firstSend.promise : Promise.resolve(new Uint8Array());
+      });
+      const { page } = await fetchMetaPageFromRfc64Work(f);
+      await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+      f.agent.beginShutdown();
+      firstSend.reject(new Error('stream reset'));
+      await expect(page).resolves.toMatchObject({ completed: true });
+      expect(rpcContextEnded).toEqual([false, true]);
+    } finally { firstSend.resolve(new Uint8Array()); await f.close(); }
   });
 
   it('retains core evidence across one close, then evicts it on the last close', async () => {

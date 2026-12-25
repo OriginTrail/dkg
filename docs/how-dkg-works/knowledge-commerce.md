@@ -10,7 +10,7 @@ description: "Learn how people and AI agents could pay for knowledge and AI serv
 
 A participant may contribute valuable knowledge, specialize in graph reasoning, or offer a model that helps others analyze the graph. Knowledge commerce is the direction in which those contributions and capabilities become services other participants can discover and pay to use.
 
-The DKG gives this exchange a shared knowledge structure, attributable participants, and provenance that consumers can inspect. An agent could combine a graph query from one provider with analysis from another, then retain the sources behind the result. Buying and selling model inference is the first part to ship: see [Paying for Marketplace Services](../use-dkg/marketplace-buying.md). Paid access to knowledge is still under development.
+The DKG gives this exchange a shared knowledge structure, attributable participants, and provenance that consumers can inspect. An agent could combine a graph query from one provider with analysis from another, then retain the sources behind the result. Buying and selling model inference is the first part to ship: [check the Marketplace on your node](../use-dkg/marketplace.md), then read [how a node pays](../use-dkg/marketplace-buying.md). Paid access to knowledge is still under development.
 
 For the broader public direction, see the [NeuroSymbolic Marketplace RFC](https://github.com/OriginTrail/OT-RFC-repository/tree/main/RFCs/OT-RFC-27_NeuroSymbolic_Marketplace) and [feature availability](../references/availability.md). The RFC covers knowledge and inference services; x402 is a separate payment integration direction, not a synonym for the marketplace.
 

@@ -104,7 +104,7 @@ import { GraphManager, PrivateContentStore, createTripleStore, deleteByPatternWi
 import { EVMChainAdapter, NoChainAdapter, enrichEvmError, buildKnowledgeAssetUal, CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcUsageSite, type EVMAdapterConfig, type ChainAdapter, type CreateContextGraphParams, type CreateOnChainContextGraphParams, type CreateOnChainContextGraphResult, type TxResult, type V10PublishingConvictionAccountInfo } from '@origintrail-official/dkg-chain';
 import {
   DKGPublisher, PublishHandler, SharedMemoryHandler, UpdateHandler, ChainEventPoller, AccessHandler, AccessClient,
-  PublishJournal, StaleWriteError,
+  PublishJournal, StaleWriteError, jobFailureReason,
   ACKCollector, StorageACKHandler,
   VerifyCollector, VerifyProposalHandler, buildVerificationMetadata,
   resolveWorkspaceAgentRecipients,
@@ -3260,7 +3260,8 @@ export class JoinRequestMethods extends DKGAgentBase {
    * requester-restart gap. `joinRequestAcceptedBy` remains a compatibility
    * cache for accepted or durably queued deliveries.
    *
-   * Returns the number of peers that accepted the request.
+   * Returns the number of peers that accepted the request. `refusal` is the reason
+   * the peer asked gave for not accepting it; it is absent when that peer was not reached.
    */
   async forwardJoinRequest(this: DKGAgent,
     contextGraphId: string,
@@ -3268,7 +3269,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     agentName: string | undefined,
     curatorPeerId: string,
     options: { reRequest?: boolean } = {},
-  ): Promise<{ delivered: number; queued?: boolean; errors: string[]; alreadyMember?: boolean; autoApproved?: boolean; approvedMetadataPending?: boolean }> {
+  ): Promise<{ delivered: number; queued?: boolean; errors: string[]; refusal?: string; alreadyMember?: boolean; autoApproved?: boolean; approvedMetadataPending?: boolean }> {
     const key = requesterJoinStateKey(contextGraphId, delegation.agentAddress);
     return withRequesterJoinForwardLock(this, key, async () => (options.reRequest === true ? undefined
       : await answerJoinFromHeldApproval(this, contextGraphId, delegation.agentAddress, curatorPeerId))
@@ -3280,7 +3281,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     delegation: SignedAgentDelegation,
     agentName: string | undefined,
     curatorPeerId: string,
-  ): Promise<{ delivered: number; queued?: boolean; errors: string[]; alreadyMember?: boolean; autoApproved?: boolean }> {
+  ): Promise<{ delivered: number; queued?: boolean; errors: string[]; refusal?: string; alreadyMember?: boolean; autoApproved?: boolean }> {
     if (!curatorPeerId) {
       // Required: V10 invites carry the curator's libp2p peer-id
       // (`<cgId>\n<peerId>`). Without it we can't authenticate the
@@ -3397,29 +3398,24 @@ export class JoinRequestMethods extends DKGAgentBase {
             ...(autoApproved ? { autoApproved: true } : {}),
           };
         }
-        // Curator was reachable but rejected the request. Log + record
+        // The peer was reachable but rejected the request. Log + record
         // the reason so the joiner can see WHY (e.g. "unknown CG"
-        // implies the cgId in the invite text is wrong).
+        // implies the cgId or the peer id in the invite text is wrong).
+        // It is another node's text, so it is cleaned and bounded first.
         forgetAcceptedBy(curatorPeerId);
-        const rejectReason = response.error ?? 'unknown';
+        const refusal = jobFailureReason(response.error) || 'no reason given';
         this.log.warn(
           ctx,
-          `Targeted join-request to curator ${curatorPeerId.slice(-8)} returned non-ok: ${rejectReason}`,
+          `Targeted join-request to curator ${curatorPeerId.slice(-8)} returned non-ok: ${refusal}`,
         );
-        if (response.error && response.error !== 'unknown CG') {
-          errors.push(`${curatorPeerId.slice(-8)}: ${response.error}`);
-        } else if (response.error === 'unknown CG') {
-          // Surface "unknown CG" too — silent-filter was hiding the
-          // most common invite-text-mismatch failure mode.
-          errors.push(`${curatorPeerId.slice(-8)}: unknown CG`);
-        }
+        errors.push(`${curatorPeerId.slice(-8)}: ${refusal}`);
         // The curator gave us an authoritative answer — no point
         // broadcasting the signed delegation to non-curator peers
         // (PROTOCOL_JOIN_REQUEST handler at dkg-agent.ts:1788 returns
         // `not curator` and does not relay; broadcasting just leaks the
         // delegation payload to unrelated peers without any chance of
         // delivery). Return the rejection now.
-        return { delivered: 0, errors };
+        return { delivered: 0, errors, refusal };
       } catch (dialErr) {
         forgetAcceptedBy(curatorPeerId);
         const msg = dialErr instanceof Error ? dialErr.message : String(dialErr);

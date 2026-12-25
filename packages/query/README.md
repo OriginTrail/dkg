@@ -92,6 +92,24 @@ it match a value from another group. When the engine can't tell, or when the
 comparison is in a `MINUS` or a subquery inside the `EXISTS`, it adds none and
 Blazegraph answers as it does without this step.
 
+An `EXISTS` nested in another one gets an outer variable only when the one
+around it mentions that variable too. So the group that tests the nested
+`EXISTS` also declares what is needed there, at every level in between, if the
+variable is bound in every solution outside. The same goes for an outer variable
+that a `BIND` inside the `EXISTS` reads. A group in an `OPTIONAL`, a `MINUS` or a
+subquery gets no such declaration.
+
+A query gets all of these declarations or none, because a test that sees only
+some of its variables can turn a right answer into a wrong one. It gets none when
+a needed variable can be unbound outside, comes from `VALUES` or `BIND`, or is
+needed in an `OPTIONAL`, a `MINUS` or a subquery. The same holds when deep nesting
+would add more than 64 KiB of variable names. The comparisons described first
+keep their declarations either way.
+
+The engine goes by the last place outside that binds the variable. If a triple
+always binds it, but a later `OPTIONAL`, `UNION`, subquery or `VALUES` mentions
+it again, the query gets none of these declarations either.
+
 Every other store gets the query as it is, because only Blazegraph needs the
 declarations. The engine does not know what runs behind a SPARQL endpoint
 configured as `sparql-http`, so it leaves those queries alone too. A Blazegraph

@@ -575,6 +575,7 @@ describe('durable sync lifecycle chain binding', () => {
     await storeInsert!({ quads: [], signal: controller.signal });
 
     expect(insertSyncedQuadsAndInvalidateListCache).toHaveBeenCalledWith([], {
+      fromPeerId: 'peer-store-signal',
       priority: 'background',
       source: 'agent.durableSync.storeInsert',
       signal: controller.signal,
