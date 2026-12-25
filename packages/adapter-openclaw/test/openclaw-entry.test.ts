@@ -2246,6 +2246,17 @@ describe('openclaw-entry: which token goes to which node', () => {
     expect(token()).toBe('stub-token-of-named');
   });
 
+  it.each(['config.json', 'config.yaml'])('leaves the token of a node home with a %s behind when only the daemonUrl is changed', async (file) => {
+    const { entry, token } = await loadRealEntry();
+    const dkgHome = homeWithToken('named');
+    writeFileSync(join(dkgHome, file), '{}');
+    entry(gatewayApi({ entry: { daemonUrl: LOCAL, dkgHome } }));
+    expect(token()).toBe('stub-token-of-named');
+    entry(gatewayApi({ entry: { daemonUrl: REMOTE, dkgHome } }));
+    expect(token()).toBeUndefined();
+    expect(warnings).toContainEqual(expect.stringContaining(`No token was sent to ${REMOTE}`));
+  });
+
   it('checks the address when an overlay replaces only the dkgHome at registration', async () => {
     const { entry, token } = await loadRealEntry();
     entry(gatewayApi({
