@@ -142,6 +142,45 @@ describe('restoreBackupSync', () => {
   });
 
   it.each([
+    ['0600', 0o600, 0o644, 0o600], ['0600', 0o600, 0o660, 0o600], ['0640', 0o640, 0o666, 0o660],
+    ['0604', 0o604, 0o664, 0o604], ['0400', 0o400, 0o644, 0o600],
+  ])('takes away the access of users who could not read a %s backup, before its content is in the file', (_octal, backupMode, mode, expected) => {
+    const { ino } = statSync(file('config', 'live', mode));
+    file('backup', 'backup', backupMode);
+    const write = fs.writeFileSync;
+    const seen: number[] = [];
+    vi.spyOn(fs, 'writeFileSync').mockImplementation((path, ...rest) => { seen.push(modeOf(String(path))); write(path, ...rest); });
+    restore();
+    if (posix) expect(seen).toEqual([expected]);
+    expect(readFileSync(at('config'), 'utf8')).toBe('backup');
+    expect(statSync(at('config')).ino).toBe(ino);
+    expectMode(at('config'), expected);
+  });
+
+  it('does not lock out the group of the file for a backup that could not be given that group', () => {
+    file('config', 'live', 0o640);
+    file('backup', 'backup', 0o600);
+    const stat = fs.statSync;
+    vi.spyOn(fs, 'statSync').mockImplementation(((path: string, options?: fs.StatSyncOptions) => {
+      const found = stat(path, options);
+      if (found && path === at('backup')) found.gid = Number(found.gid) + 1;
+      return found;
+    }) as typeof fs.statSync);
+    restore();
+    expect(readFileSync(at('config'), 'utf8')).toBe('backup');
+    expectMode(at('config'), 0o640);
+  });
+
+  it('restores into a file whose mode only its owner can change', () => {
+    file('config', 'live', 0o644);
+    file('backup', 'backup', 0o600);
+    vi.spyOn(fs, 'chmodSync').mockImplementation(refuse);
+    restore();
+    expect(readFileSync(at('config'), 'utf8')).toBe('backup');
+    expect(fs.existsSync(at('backup'))).toBe(false);
+  });
+
+  it.each([
     ['the file is gone', undefined, 0o640, 0o640],
     ['a 0600 file cannot be written', 0o600, 0o644, 0o600],
     ['a file without any permission cannot be written', 0, 0o644, 0o600],

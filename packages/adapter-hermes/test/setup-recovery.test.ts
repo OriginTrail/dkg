@@ -24,7 +24,8 @@ vi.mock('node:fs', async (importOriginal) => {
       return real.chmodSync(...args);
     },
     fchownSync: (...args: Parameters<typeof real.fchownSync>) => {
-      if (fault.chown) throw new Error('not permitted');
+      // Only root gives a file to another owner; a member may still give it to the group.
+      if (fault.chown && args[1] !== -1) throw new Error('not permitted');
       return real.fchownSync(...args);
     },
   };
@@ -162,6 +163,12 @@ describe('provider restoration', () => {
       const before = access();
       restores();
       expect(access()).toEqual(before);
+    });
+    it('closes a config.yaml that became readable by others after a private one was backed up', () => {
+      prepare(0o600, false);
+      chmodSync(live(), 0o644);
+      restores();
+      if (process.platform !== 'win32') expect(statSync(live()).mode & 0o777).toBe(0o600);
     });
     it('restores from an older backup whose mode it may not change', () => {
       prepare(0o600);
