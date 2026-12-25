@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { appendFileSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -512,15 +512,23 @@ exit "$FAIL"`, { PRIVACY: privacy, OPERATION: operation, URL: url });
   if (name.includes('error') || name === 'malformed' || name === 'missing binding') assert.match(result.stderr, /INCONCLUSIVE/);
 });
 
-// Node 6's profile is the one whose lookup on node 5 gets the response of the case.
-for (const [name, crossResponse, http, expected] of [
+// Node 6's profile is the one whose lookup on node 4 gets the response of the case. Nodes 5 and 6 are Edges: they
+// hold only their own profile until they subscribe to node 1's graph, unless `edges` says otherwise.
+for (const [name, crossResponse, http, expected, edges = 'fetch'] of [
   ['valid positive', body('1').replace('cnt', 'n'), 200, 0],
+  ['Edges that already have the profile', body('1').replace('cnt', 'n'), 200, 0, 'known'],
+  ['an Edge that fetches nothing', body('1').replace('cnt', 'n'), 200, 'no fetch', 'never'],
+  ['a profile that came without a fetch', body('1').replace('cnt', 'n'), 200, 'no log', 'silent'],
   ['a profile that is not there', body('0').replace('cnt', 'n'), 200, 'missing'],
   ['missing COUNT', empty, 200, 1],
   ['digit-containing garbage', body('broken12count').replace('cnt', 'n'), 200, 1],
   ['HTTP error', body('0').replace('cnt', 'n'), 503, 1],
 ]) test(`complete phonebook fixture script handles ${name}`, async t => {
-  const lookups = new Set();
+  const lookups = new Set(), subscribed = new Set();
+  const dir = mkdtempSync(join(tmpdir(), 'dkg-phonebook-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const node of ['node1', 'node5', 'node6']) mkdirSync(join(dir, node));
+  // A fetch from before the probe is no evidence.
+  for (const node of ['node5', 'node6']) writeFileSync(join(dir, node, 'daemon.log'), 'On-demand agents phonebook fetch: trigger=subscribe peers=[old] outcome=failed\n');
   const url = await serve(t, (req, res) => {
     let input = ''; req.on('data', c => input += c);
     req.on('end', () => {
@@ -528,14 +536,22 @@ for (const [name, crossResponse, http, expected] of [
         const query = JSON.parse(input);
         assert.equal(query.contextGraphId, 'agents');
         const asked = `${req.headers['x-fixture-port']}:${/"fixture-peer-(\d+)"/.exec(query.sparql)[1]}`;
-        const cross = asked === '9205:9206';
+        const cross = asked === '9204:9206';
+        const [port, of] = asked.split(':');
+        const held = port < '9205' || port === of || edges === 'known' || subscribed.has(port);
         lookups.add(asked);
-        res.writeHead(cross ? http : 200); res.end(cross ? crossResponse : body('1').replace('cnt', 'n'));
-      } else res.end(JSON.stringify(req.url === '/api/identity' ? { hasIdentity: true } : { peerId: `fixture-peer-${req.headers['x-fixture-port']}` }));
+        res.writeHead(cross ? http : 200); res.end(cross ? crossResponse : body(held ? '1' : '0').replace('cnt', 'n'));
+      } else if (req.url === '/api/agent/identity') res.end('{"agentAddress":"0xowner"}');
+      else if (req.url === '/api/context-graph/create') { assert.equal(JSON.parse(input).register, true); res.end('{"onChainId":"7"}'); }
+      else if (req.url === '/api/context-graph/subscribe') {
+        assert.match(JSON.parse(input).contextGraphId, /^0xowner\/phonebook-probe-/);
+        const port = req.headers['x-fixture-port'];
+        if (edges !== 'never') subscribed.add(port);
+        if (edges === 'fetch') appendFileSync(join(dir, `node${port - 9200}`, 'daemon.log'), 'On-demand agents phonebook fetch: trigger=subscribe peers=[core] outcome=complete\n');
+        res.end('{"subscribed":true}');
+      } else res.end(JSON.stringify(req.url === '/api/identity' ? { hasIdentity: true } : { peerId: `fixture-peer-${req.headers['x-fixture-port']}`, nodeRole: req.headers['x-fixture-port'] < '9205' ? 'core' : 'edge' }));
     });
   });
-  const dir = mkdtempSync(join(tmpdir(), 'dkg-phonebook-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
-  mkdirSync(join(dir, 'node1'));
   writeFileSync(join(dir, 'node1/auth.token'), 'fixture-only');
   const result = await runShell(`curl(){
 local args=() arg
@@ -549,9 +565,13 @@ export -f curl
 bash "$PROBE"`, { URL: url, DEVNET_DIR: dir, API_PORT_BASE: '9201', NUM_NODES: '6', PHONEBOOK_WAIT_SEC: '0', PROBE: join(scripts, 'devnet-probe-cg-phonebook.sh') });
   assert.equal(result.status, expected === 0 ? 0 : 1, result.stderr);
   if (expected === 0) {
-    assert.match(result.stdout, /Probe summary: PASS=7 FAIL=0/);
-    assert.equal(lookups.size, 36, 'every node looks up every node');
-  } else if (expected === 'missing') assert.match(result.stdout, /Probe summary: PASS=6 FAIL=1 ===\n {2}- node 5 has no profile of node 6 after 0s/);
+    assert.match(result.stdout, edges === 'fetch' ? /Probe summary: PASS=9 FAIL=0/ : /Probe summary: PASS=7 FAIL=0/);
+    assert.equal((result.stdout.match(/fetched the phonebook .*\(peers=\[core\] outcome=complete\)/g) ?? []).length, edges === 'fetch' ? 2 : 0);
+    assert.equal((result.stdout.match(/NOT RUN: node [56] already has/g) ?? []).length, edges === 'known' ? 2 : 0);
+    assert.equal(lookups.size, 28, 'every Core looks up every node, every Edge itself and the owner');
+  } else if (expected === 'missing') assert.match(result.stdout, /Probe summary: PASS=8 FAIL=1 ===\n {2}- node 4 has no profile of node 6 after 0s/);
+  else if (expected === 'no fetch') assert.match(result.stdout, /PASS=7 FAIL=2 ===\n {2}- node 5 .*profile of node 1 there: no, fetch in its log: none/);
+  else if (expected === 'no log') assert.match(result.stdout, /PASS=7 FAIL=2 ===\n {2}- node 5 .*profile of node 1 there: yes, fetch in its log: none/);
   else { assert.match(result.stderr, /INCONCLUSIVE/); assert.doesNotMatch(result.stdout, /Probe summary/); }
 });
 
