@@ -103,13 +103,14 @@ function listsDifferentIris(scope: PreparedSparqlQuery, index: number): boolean 
   const closing = scope.structure.braces.matchingTokenIndexes[index + 2] ?? -1;
   for (let at = index + 3; at < closing; at++) {
     const token = tokens[at];
+    if (token.kind !== 'iri' && token.kind !== 'prefixed-name') return false;
     let iri = token.logicalValue;
     if (token.kind === 'prefixed-name') {
       const colon = iri.indexOf(':');
       const base = scope.prefixes.get(iri.slice(0, colon));
       if (base === undefined || iri.includes('\\')) return false;
       iri = `${base}${iri.slice(colon + 1)}`;
-    } else if (token.kind !== 'iri') return false;
+    }
     if (!/^[a-z][a-z0-9+.-]*:/i.test(iri) || seen.has(iri)) return false;
     seen.add(iri);
   }
