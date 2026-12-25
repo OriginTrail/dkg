@@ -2,8 +2,8 @@
 /**
  * Registration of a public context graph starts a new list of the author's
  * shares. What was shared before is carried over from the owner-signed list.
- * This file says which of its rows no longer have a share, and how often a
- * carry-over that did not work is tried again.
+ * This file says what became of a row that could not simply be prepared again,
+ * and how often a carry-over that did not work is tried again.
  */
 import {
   type Logger,
@@ -11,51 +11,78 @@ import {
   createGraphKnowledgeAssetScope,
   createOperationContext,
   knowledgeAssetLayerGraphUri,
+  type ContextGraphIdV1,
   type EvmAddressV1,
   type SwmAuthorInventoryRowV1,
 } from '@origintrail-official/dkg-core';
 import {
   isShareGone,
   resolvePublishedKnowledgeAssetWorkspaceHead,
-  workspaceHeadIncludesShareOperationId,
+  type WorkspacePublicSnapshotStore,
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from '../dkg-agent.js';
+import { catalogRepairDiagnosticV1 } from '../rfc64/catalog-repair-diagnostics-v1.js';
+import { resolveRfc64InventoryWorkspaceCatalogAssetV1 } from '../rfc64/swm-catalog-durable-asset-resolver-v1.js';
 
 /** Why a row of the former list could not be prepared for the new one. */
 export type UnpreparedOwnerListRowReason =
   | 'vm-confirmed' | 'missing-seal' | 'workspace-mismatch' | 'policy-mismatch' | 'uncommitted';
 
 /**
- * Whether the share that a row of the former list names has ended: published,
- * replaced by a later share, or gone from shared memory. A later share has a
- * row of its own. A share that is still here, or only half gone, has not ended.
+ * - `ended`: published, replaced by a newer version, shared for fewer readers
+ *   than a public list may have, or gone from shared memory. The row stays off.
+ * - `here`: this node holds exactly what the row names, so the row goes over.
+ *   That includes a Core that keeps the copy it signed for after the share has
+ *   ended: its row has not ended until that copy has gone.
+ * - `unclear`: anything else, for example a share that is only half here.
  */
-export async function ownerListShareEnded(
-  store: TripleStore,
-  contextGraphId: string,
-  agentAddress: EvmAddressV1,
-  row: Readonly<SwmAuthorInventoryRowV1>,
-  reason: UnpreparedOwnerListRowReason,
-): Promise<boolean> {
-  if (reason === 'vm-confirmed' || reason === 'policy-mismatch') return true;
-  const { kaUal, assertionVersion, shareOperationId } = row;
+export type OwnerListRowState = 'ended' | 'here' | 'unclear';
+
+export async function judgeUnpreparedOwnerListRow(request: Readonly<{
+  store: TripleStore;
+  publicSnapshotStore?: WorkspacePublicSnapshotStore;
+  contextGraphId: ContextGraphIdV1;
+  authorAddress: EvmAddressV1;
+  row: Readonly<SwmAuthorInventoryRowV1>;
+  reason: UnpreparedOwnerListRowReason;
+  signal?: AbortSignal;
+}>): Promise<OwnerListRowState> {
+  const { store, contextGraphId, authorAddress, row, reason } = request;
+  // With 'policy-mismatch' the share is still here, but it is not for everybody, so a public list must not name it.
+  if (reason === 'vm-confirmed' || reason === 'policy-mismatch') return 'ended';
+  const { kaUal, assertionVersion } = row;
   const head = await resolvePublishedKnowledgeAssetWorkspaceHead({
     store, graphManager: new GraphManager(store), contextGraphId, kaUal,
   });
-  if (head !== undefined) {
-    const newer = BigInt(head.assertionVersion) - BigInt(assertionVersion);
-    return newer > 0n || (newer === 0n && !workspaceHeadIncludesShareOperationId(head, shareOperationId));
+  if (head === undefined) {
+    const gone = await isShareGone(store, {
+      contextGraphId, name: row.assertionCoordinate, agentAddress: authorAddress, kaUal,
+      sharedMemoryGraph: knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory,
+        createGraphKnowledgeAssetScope(kaUal, assertionVersion)),
+    });
+    return gone ? 'ended' : 'unclear';
   }
-  return isShareGone(store, {
-    contextGraphId, name: row.assertionCoordinate, agentAddress, kaUal,
-    sharedMemoryGraph: knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory,
-      createGraphKnowledgeAssetScope(kaUal, assertionVersion)),
-  });
+  const newer = BigInt(head.assertionVersion) - BigInt(assertionVersion);
+  if (newer !== 0n) return newer > 0n ? 'ended' : 'unclear';
+  if (head.access.accessPolicy !== 'public') return 'ended';
+  // The head may name another operation than the row: when another node publishes the asset and this one signs
+  // for it, the copy is stored once more, and if the chain refuses the publish, the head goes on naming that copy.
+  // The list has one row for each asset, so no other row stands for the share. What counts is the content.
+  try {
+    await resolveRfc64InventoryWorkspaceCatalogAssetV1({
+      store, contextGraphId, authorAddress, row, laneKind: 'public',
+      publicSnapshotStore: request.publicSnapshotStore, signal: request.signal,
+    });
+    return 'here';
+  } catch (error) {
+    if (catalogRepairDiagnosticV1(error).kind === 'integrity') return 'unclear';
+    throw error;
+  }
 }
 
 const FIRST_PAUSE_MS = 60_000;
-const LONGEST_PAUSE_MS = 60 * 60_000;
+const LONGEST_PAUSE_MS = 10 * 60_000;
 
 interface Pause { readonly failures: number; readonly retryAtMs: number; readonly reason: string }
 const pausesByAgent = new WeakMap<object, Map<string, Pause>>();
@@ -64,7 +91,8 @@ const pausesByAgent = new WeakMap<object, Map<string, Pause>>();
  * Carry the former lists over. Every refresh of the graph's authority asks for
  * it, about once a minute. A first failure rejects while the caller has quick
  * retries left. After those, this resolves, so that the caller still asks its
- * peers for their lists, and the next tries come after 1, 2, 4 ... 60 minutes.
+ * peers for their lists, and the next tries come after 1, 2, 4, 8 and then
+ * every 10 minutes, so that a repaired cause does not wait long.
  * The log has one warning for each reason, not one for each try.
  */
 export async function carryOverOwnerLists(
@@ -86,7 +114,7 @@ export async function carryOverOwnerLists(
     const reason = error instanceof Error ? error.message : String(error);
     pauses.set(key, { failures, retryAtMs: Date.now() + pauseMs, reason });
     const message = `The shares made in "${contextGraphId}" before its registration are not on the author's new list yet: `
-      + `${reason}. Trying again in ${pauseMs / 60_000} min, then after longer pauses`;
+      + `${reason}. Trying again in ${pauseMs / 60_000} min, and later at least every ${LONGEST_PAUSE_MS / 60_000} min`;
     request.log[previous?.reason === reason ? 'debug' : 'warn'](createOperationContext('system'), message);
   }
 }

@@ -1964,6 +1964,52 @@ describe('RFC-64 rollout authority integration', () => {
     expectCarriedOverV1(fixture, [LATE_AUTHORITY_SECOND_SHARE.assertionCoordinate]);
   });
 
+  it('carries a share over whose head names the copy that this node stored to sign for it', async () => {
+    const fixture = await prepareLateAuthorityPromotionFixtureV1({
+      name: 'late-authority-signed-copy',
+      assertionCoordinate: 'late-authority-signed-copy',
+      shareOperationId: 'late-authority-signed-copy-operation',
+      kaNumber: 93n,
+    });
+    await seedRfc64SwmWorkspaceV1(fixture.agent, LATE_AUTHORITY_SECOND_SHARE);
+    await addToOwnerSignedListV1(fixture, LATE_AUTHORITY_SECOND_SHARE);
+    const sourceRow = readOwnerSignedListV1(fixture)!.rows.find(({ kaUal }) => kaUal === fixture.kaUal);
+    // Another node published the asset and the chain refused it: same content, another operation.
+    await moveHeadToOtherOperationV1(fixture, 'late-authority-copy-to-sign', PROJECTION_QUADS);
+
+    await expect(fixture.agent.promoteRfc64OwnerSignedSwmInventoriesV1(
+      CONTEXT_GRAPH_ID,
+    )).resolves.toMatchObject({ authors: 1, rows: 2 });
+    expectCarriedOverV1(fixture, [
+      fixture.assertionCoordinate, LATE_AUTHORITY_SECOND_SHARE.assertionCoordinate,
+    ]);
+    expect(fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
+      inventoryScopeDigest: fixture.targetScopeDigest,
+      authorAddress: AUTHOR,
+    })?.rows).toContainEqual(sourceRow);
+  });
+
+  it('stops without a change while the head of a listed share names other content of the same version', async () => {
+    const fixture = await prepareLateAuthorityPromotionFixtureV1({
+      name: 'late-authority-other-content',
+      assertionCoordinate: 'late-authority-other-content',
+      shareOperationId: 'late-authority-other-content-operation',
+      kaNumber: 93n,
+    });
+    const sourceBefore = readOwnerSignedListV1(fixture);
+    await moveHeadToOtherOperationV1(fixture, 'late-authority-other-content-second',
+      PROJECTION_QUADS.map((quad) => (quad.object === '"Alice"' ? { ...quad, object: '"Bob"' } : quad)));
+
+    await expect(fixture.agent.promoteRfc64OwnerSignedSwmInventoriesV1(
+      CONTEXT_GRAPH_ID,
+    )).rejects.toThrow(/neither here in full nor gone, first late-authority-other-content \(uncommitted\)/u);
+    expect(readOwnerSignedListV1(fixture)?.head.objectDigest).toBe(sourceBefore?.head.objectDigest);
+    expect(fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
+      inventoryScopeDigest: fixture.targetScopeDigest,
+      authorAddress: AUTHOR,
+    })).toBeNull();
+  });
+
   it('stops without a change while a listed share is only half here', async () => {
     const fixture = await prepareLateAuthorityPromotionFixtureV1({
       name: 'late-authority-half-share',
@@ -8310,6 +8356,30 @@ async function addToOwnerSignedListV1(
       signDigest: (digest: Uint8Array) => AUTHOR_WALLET.signMessage(digest),
     }),
   });
+}
+
+/** The same version of the fixture's asset, stored once more under another operation that the head then names. */
+async function moveHeadToOtherOperationV1(
+  fixture: LateAuthorityFixtureV1, shareOperationId: string, quads: readonly Quad[],
+): Promise<void> {
+  const common = {
+    store: fixture.agent.store,
+    graphManager: new GraphManager(fixture.agent.store),
+    contextGraphId: CONTEXT_GRAPH_ID,
+    kaUal: fixture.kaUal,
+    assertionVersion: '1',
+    shareOperationId,
+  };
+  await storeKnowledgeAssetOperationPublicQuads({
+    ...common,
+    quads: [...quads],
+    privateTripleCount: 0,
+    publisherPeerId: 'another-peer',
+    accessPolicy: 'public',
+    agentAddress: AUTHOR,
+    timestamp: new Date(),
+  });
+  await storeKnowledgeAssetWorkspaceHead(common);
 }
 
 /** The new inventory and the catalog that peers get name exactly these shares; the former list is done. */

@@ -542,6 +542,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - A share that expires no longer takes the shared copy away from an update of
   the same version, or from a Core that has confirmed it for a publish that is
   still under way. (#NNNN)
+- When you register a public context graph on chain, everything you shared
+  there before is now also found by nodes that join later, and by nodes that
+  were offline then. Before, if one of those shares had been edited, published
+  or removed, or had expired by the time of the registration, the other shares
+  from before it could stay unknown to such nodes, and some nodes didn't take
+  your later shares either. If a share is only partly on your node, the log
+  names it, and the node tries again at least every 10 minutes. (#NNNN)
 
 ### Documentation
 

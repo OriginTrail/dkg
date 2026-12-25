@@ -45,14 +45,14 @@ describe('carrying the shares from before a registration over', () => {
       await node.refresh();
       await vi.advanceTimersByTimeAsync(MINUTE - 6_000);
     }
-    // Four at first (three quick retries), then after 1, 2, 4, 8, 16, 32 and 60 minutes.
-    expect(node.promote).toHaveBeenCalledTimes(4 + 7);
+    // Four at first (three quick retries), then after 1, 2, 4 and 8 minutes, and every 10 minutes from minute 15 on.
+    expect(node.promote).toHaveBeenCalledTimes(4 + 4 + 16);
     expect(node.log.warn).toHaveBeenCalledTimes(1);
     expect(node.log.warn.mock.calls[0]![1]).toMatch(/"public-cg" before its registration.*share is only half here/u);
     expect(node.onError).not.toHaveBeenCalled();
 
     reason = 'another reason';
-    for (let minute = 0; minute < 61; minute += 1) {
+    for (let minute = 0; minute < 11; minute += 1) {
       await node.refresh();
       await vi.advanceTimersByTimeAsync(MINUTE - 6_000);
     }
