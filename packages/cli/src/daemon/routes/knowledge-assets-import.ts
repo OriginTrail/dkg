@@ -864,16 +864,20 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
   assertionImportLocks.set(assertionUri, chainedLock);
   await previousLock;
 
+  let releaseDraft: () => void = () => {};
   try {
     const previousExtractionStatusRecord = getExtractionStatusRecord(
       extractionStatus,
       assertionUri,
     );
-    // Asked before anything is stored, and again before the draft is replaced:
-    // the asset can be finalized or shared while its file is being read.
-    const refused = () => refuseImportOverFinishedAsset(
-      ctx, { contextGraphId: contextGraphId!, name: assertionName, subGraphName }, assertionUri, previousExtractionStatusRecord,
+    // Asked before anything is stored and again before and after the create,
+    // which leaves a finalized asset alone without saying so: the asset can be
+    // finalized or shared while its file is being read. The last time, other
+    // changes of the asset wait until the draft is replaced.
+    const refused = (hold = (release: () => void) => release()) => refuseImportOverFinishedAsset(
+      ctx, { contextGraphId: contextGraphId!, name: assertionName, subGraphName }, assertionUri, previousExtractionStatusRecord, hold,
     );
+    const holdDraft = (release: () => void) => { releaseDraft = release; };
     if (await refused()) return;
 
     // Persist the original upload to the file store.
@@ -1334,6 +1338,7 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
         }
       }
 
+      if (await refused(holdDraft)) return;
       const skippedMetaQuads: Array<{
         subject: string;
         predicate: string;
@@ -1887,6 +1892,8 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
         }
       }
 
+      if (await refused(holdDraft)) return;
+
       // rc.17 uniform per-KA WM: `assertionCreate` above minted the KA number and
       // registered the canonical `…/_working_memory/{addr}/{number}` graph (plus the
       // `_meta` `dkg:assertionGraph` pointer at it). The import data + provenance were
@@ -2152,6 +2159,7 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
     // the queue — if another waiter has chained on after us, its
     // chained promise has already replaced our slot in the map
     // and we leave it alone.
+    releaseDraft();
     releaseLock();
     if (assertionImportLocks.get(assertionUri) === chainedLock) {
       assertionImportLocks.delete(assertionUri);
