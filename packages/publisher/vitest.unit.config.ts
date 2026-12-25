@@ -171,6 +171,7 @@ export default defineConfig({
       'test/assertion-reopen-empty.test.ts',
       'test/assertion-lifecycle-reset.test.ts',
       'test/ka-update-single-record-write.test.ts',
+      'test/ka-update-new-owner.test.ts',
       'test/assertion-draft-recovery.test.ts',
       'test/ka-graph-update-ack.test.ts',
       'test/ka-graph-update-handler.test.ts',
