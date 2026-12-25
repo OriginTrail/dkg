@@ -170,6 +170,11 @@ const MAPPING_ROWS: readonly MappingRow[] = [
       message: 'Another publish of this asset is running, or its transaction is not settled yet. Nothing was sent for this job. '
         + 'The node tries it again by itself.',
     }))),
+  row('structured: the share expired while the job waited', 'claimed', 'claimed',
+    () => withCode('The share of "secret" has expired', { code: 'PUBLISH_SHARE_EXPIRED' }), to('claimed', 'publish_intent_stale', {
+      message: 'The share of this asset has expired while the job waited, so nothing was published. '
+        + 'Share the asset again, then queue the publish again.',
+    })),
   row('structured: corrupt workspace head', 'claimed', 'claimed', corruptHeadError, to('claimed', 'workspace_unavailable')),
   row('structured: not a full share', 'validated', 'validated',
     () => withCode('not a complete full share', { code: 'PUBLISH_NOT_FULL_SHARE' }), to('validated', 'canonicalization_failed')),
