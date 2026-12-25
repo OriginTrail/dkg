@@ -1,0 +1,4 @@
+# Files with a chain of their own that go through the share step.
+run publisher 3000 pnpm --dir packages/publisher exec vitest run test/dkg-publisher.test.ts test/async-lift-publisher.test.ts test/ka-update.test.ts test/completed-vm-supersession.test.ts
+run agent 3000 pnpm --dir packages/agent exec vitest run test/ka-graph-finalization-recovery.test.ts test/publish-jsonld.test.ts test/rfc64-dkg-agent-native-wiring.integration.test.ts test/rfc64-finalized-twin-inventory-row.integration.test.ts
+run cli 1800 pnpm --dir packages/cli exec vitest run test/epcis-capture-publication.test.ts test/skill-endpoint.test.ts test/marketplace-routes.test.ts

@@ -1,0 +1,2 @@
+devnet 6
+run rc11-shutdown-mid 1800 ./scripts/devnet-test-rc11-shutdown-mid-publish.sh

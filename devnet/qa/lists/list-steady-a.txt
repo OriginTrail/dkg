@@ -1,0 +1,4 @@
+run node-ui 1500 devnet/qa/repeat.sh 10 pnpm --filter @origintrail-official/dkg-node-ui exec vitest run test/barrel-imports.test.ts test/code-block.test.ts
+run storage 1500 devnet/qa/repeat.sh 10 pnpm --filter @origintrail-official/dkg-storage exec vitest run test/oxigraph-persistence.test.ts test/read-graph-membership.test.ts
+run storage-seed 900 DKG_PROPERTY_SEED=16716 DKG_PROPERTY_RUNS=40000 pnpm --filter @origintrail-official/dkg-storage exec vitest run test/read-graph-membership.test.ts
+run oxigraph-managed 1200 devnet/qa/repeat.sh 5 pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.unit.config.ts test/oxigraph-managed.test.ts
