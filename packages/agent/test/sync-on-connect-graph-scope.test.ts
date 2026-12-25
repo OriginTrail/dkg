@@ -85,6 +85,40 @@ describe('sync-on-connect graph scope', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('waits longer from batch to batch while graphs keep being accepted, and starts over after a quiet minute', async () => {
+    vi.useFakeTimers();
+    const startedAt = Date.now();
+    const batches: number[] = [];
+    const batch = new AuthorityAcceptedCatchupBatch(3_000, () => batches.push((Date.now() - startedAt) / 1_000));
+    let graph = 0;
+    const accept = async (count: number, everyMs: number) => {
+      for (let i = 0; i < count; i += 1) {
+        batch.add(`cg-${graph += 1}`);
+        await vi.advanceTimersByTimeAsync(everyMs);
+      }
+    };
+    // Two graphs a second for 280 s. A batch starts with the first graph after the one before it.
+    await accept(560, 500);
+    expect(batches).toHaveLength(7);
+    const waits = batches.map((at, i) => Math.round(at - (batches[i - 1] ?? 0)));
+    expect(waits.slice(0, 5)).toEqual([6, 12, 24, 48, 60]);
+    expect(Math.max(...waits)).toBeLessThanOrEqual(61);
+
+    // The quiet window still ends a batch as soon as no more graphs come.
+    await vi.advanceTimersByTimeAsync(2_500);
+    const before = batches.length;
+    batch.add('single');
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(batches).toHaveLength(before + 1);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    const again = (Date.now() - startedAt) / 1_000;
+    await accept(14, 500);
+    expect(batches.at(-1)).toBe(again + 6);
+    await vi.runAllTimersAsync();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('runs one catch-up for the graphs added in one quiet window and starts a new batch after it', async () => {
     vi.useFakeTimers();
     const batches: string[][] = [];
