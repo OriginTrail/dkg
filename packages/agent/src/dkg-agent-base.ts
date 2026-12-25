@@ -1403,9 +1403,8 @@ export class DKGAgentBase {
   // deleted. The substrate's SQLite-backed ProtocolOutbox + its
   // scheduled tick (`Messenger.processOutboxTick`) replace the in-memory
   // queue: persistence across restart, generic per-protocol coverage,
-  // identical backoff-ladder semantics. Operator-facing diagnostics
-  // (`listPendingJoinApprovalRetries`) are stubbed to [] until PR-12
-  // adds a per-protocol substrate-outbox view.
+  // identical backoff-ladder semantics. `listPendingJoinApprovalRetries`
+  // reads the approvals that still wait there.
   /**
    * Periodic tick driving `Messenger.processOutboxTick` for the
    * Universal Messenger substrate outbox (rc.9 PR-3+). The
