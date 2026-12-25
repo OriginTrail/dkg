@@ -68,9 +68,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
   Edge skipped that pull until something filled its `agents` phonebook. A node
   now also pulls from the peer that approved its join request, for as long as
   that approval and its membership hold and the phonebook names no peer of the
-  owner. A member who was listed without a join request waits for the phonebook
-  as before, and so does one whose graph has changed owner on the chain or is
-  still being registered, or whose approval doesn't name the owner's wallet.
+  owner. Without such a peer, for example for a member who was on the list from
+  the start and never sent a join request, the node asks the phonebook for the
+  owner's peer and connects to it. A catch-up that somebody asked for waits for
+  that, up to a minute. When no peer could be asked for a private graph's shared
+  memory, the answer of `POST /api/shared-memory/catchup` now gives the reason,
+  in `swmError` of the peers or in `hint`.
 - A share into a private context graph that isn't registered on the chain also
   reaches members who were approved after the sharing node had joined. The node
   now asks the graph's owner for the member list before it shares, with a pause

@@ -292,6 +292,20 @@ describe('pulling a private graph from the peer that approved the join', () => {
     expect(await plan(h.agent, OWNER_PEER, [GRAPH])).toEqual([]);
   });
 
+  it('asks the phonebook for the owner only while that peer is not connected', async () => {
+    const h = await createMember();
+    await h.follow(GRAPH);
+    await h.approve(GRAPH);
+    let connected = OWNER_PEER;
+    h.internals.node.libp2p.getPeers = () => [{ toString: () => connected }];
+    const asked = vi.spyOn(h.agent, 'ensureAgentsInOnDemandPhonebook').mockResolvedValue(new Set<string>());
+    await h.agent.connectPrivateGraphOwner(GRAPH);
+    expect(asked).not.toHaveBeenCalled();
+    connected = CORE_PEER;
+    await h.agent.connectPrivateGraphOwner(GRAPH);
+    expect(asked).toHaveBeenCalledExactlyOnceWith([OWNER], expect.anything(), 'peer');
+  });
+
   it('changes nothing for a member who was listed without a join request', async () => {
     const h = await createMember();
     await h.follow(GRAPH);

@@ -261,9 +261,9 @@ import type {
   SelectedSharedMemoryRequestedScope,
   SelectedSharedMemorySyncResult,
 } from './sync/shared-memory-freshness.js';
-import { isApprovedJoinOwnerPeer } from './sync/approved-join-owner-peer.js';
 import {
   formatPrivateRecoverySkip,
+  privateRecoveryNotAsked,
   planPrivateRecoverySource,
 } from './sync/private-recovery-source-planner.js';
 import { mapWithConcurrency } from './map-with-concurrency.js';
@@ -1041,6 +1041,8 @@ function jitteredIntervalMs(intervalMs: number, ratio: number | undefined): numb
 
 type SharedMemorySyncContextGraphPlan = {
   readonly targets: readonly Readonly<Rfc64SwmRecoveryTargetV1>[];
+  /** Why the peer is not asked for a private graph that was left out. */
+  readonly notAsked?: string;
 };
 
 function sharedMemoryPlanContextGraphIds(
@@ -4305,6 +4307,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // AND pollutes the curator back (proven on devnet). PUBLIC CGs keep the union path
     // (correct for cold-start / empty target).
     const targets: Rfc64SwmRecoveryTargetV1[] = [];
+    let notAsked: string | undefined;
     // Memoized agent-registry lookup: resolve a curator WALLET -> its libp2p peer
     // via the AGENTS registry (the authoritative agent->peer map), bypassing the
     // dkg:curator/dkg:creator `_meta` triples — a member that pre-created the CG
@@ -4414,16 +4417,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             if (
               curatorPeers.length === 0
               && this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true
-              && await isApprovedJoinOwnerPeer(this, {
-                contextGraphId,
-                ownerAddress: structuralAgent,
-                remotePeerId,
-                readApprovedAgent: () => this.localApprovedAgentByCG.get(contextGraphId),
-                readMetadataRevision: () => this.contextGraphMetaProjection
-                  .readContextGraphAuthorityFactsRevision(contextGraphId),
-                timeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs,
-              })
-            ) return [remotePeerId];
+            ) {
+              if (await this.approvedJoinAsOwner(contextGraphId, structuralAgent, remotePeerId)) return [remotePeerId];
+              // Not waited for: the connection to the owner starts a sync of its own.
+              void this.connectPrivateGraphOwner(contextGraphId);
+            }
             return curatorPeers;
           },
           resolveLegacyCuratorPeer: async () => {
@@ -4451,6 +4449,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             remotePeerId,
           );
           this.log[skipLog.level](ctx, skipLog.message);
+          notAsked = privateRecoveryNotAsked(recoverySource) ?? notAsked;
         }
         continue;
       }
@@ -4479,7 +4478,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       targets.push({ contextGraphId, lane: 'selected-public' });
     }
     return enforceRfc64CompleteProviderAuthority(
-      { targets },
+      { targets, ...(notAsked === undefined ? {} : { notAsked }) },
       remotePeerId,
       (contextGraphId) => this.resolveRfc64CompleteSwmProviderPeerIdsV1(contextGraphId),
       (contextGraphId, peerId) => this.log.debug(
@@ -6406,7 +6405,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             `Selected RFC-64 SWM continuation from ${remotePeerId.slice(-8)} stopped on local backpressure`,
           );
         }
-        return execution(initialSummary, completedTargetKeys);
+        return execution(
+          work.length === 0 && plan.notAsked ? { ...initialSummary, notAsked: plan.notAsked } : initialSummary,
+          completedTargetKeys,
+        );
       }
 
       const continuationExecution = await runSelectedSwmContinuations({
@@ -6693,6 +6695,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
 
     return runSyncSingleFlight(this, singleFlightKey, async (): Promise<ContextGraphCatchupResult> => {
       const isPrivateContextGraph = await this.isPrivateContextGraph(contextGraphId);
+      if (isPrivateContextGraph && includeSharedMemory && mode === 'foreground') await this.connectPrivateGraphOwner(contextGraphId);
 
       const preferredPeerId = await this.resolvePreferredSyncPeerId(contextGraphId);
       if (preferredPeerId && await this.ensurePeerAdmittedForRecovery(preferredPeerId, ctx, 'Preferred catchup peer')) {
