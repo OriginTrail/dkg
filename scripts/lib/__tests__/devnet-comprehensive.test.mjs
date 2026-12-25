@@ -12,7 +12,7 @@ const suiteFiles = ['v10-rc-validation.sh', '_devnet-full-sweep.sh', 'devnet-tes
   'devnet-test-rc11-promote-crash-recovery.sh', 'devnet-test-rc11-shutdown-mid-publish.sh', 'devnet-test-rfc38-all.sh',
   ...['hub-rotation', 'multi-rpc-failover', 'cg-phonebook'].map(p => `devnet-probe-${p}.sh`),
   'devnet-test-node-ui-smoke.sh', 'devnet-test-large-catalog.sh', 'devnet-test-private-inventory-growth.sh',
-  'libp2p-soak-test.sh', 'devnet-swm-soak-gate.sh', 'devnet-soak-rs.sh',
+  'libp2p-soak-test.sh', 'devnet-swm-soak-gate.sh', 'devnet-soak-rs.sh', 'devnet-test-issue-3198-content-shapes.sh',
   ...['store-outage', 'managed-oxigraph-caller-abort', 'issue-1561-rpc-throttle-retry', 'issue-1562-receipt-timeout',
     'issue-1567-global-cli-rollback', 'issue-1573-publish-fundability', 'issue-1576-publisher-readiness', 'issue-1585-named-ka-swm',
     'swm-recovery', 'issue-1580-bounded-outbox-drain', 'issue-1577-ack-outbox-ownership', 'curator-ack-gate',

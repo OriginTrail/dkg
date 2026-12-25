@@ -53,14 +53,19 @@ test('every suite of the list can run: its file exists, its command is complete,
   assert.throws(() => suiteCommand(suites.find(({ id }) => id === 'devnet-soak-rs'), { REPO_ROOT: '/r' }), /needs SOAK_RS_SECONDS/);
 });
 
-test('a local run without switches takes the 38 comprehensive suites and none of the extras', () => {
+test('a local run without switches takes the 39 comprehensive suites and none of the extras', () => {
   const ids = selectSuites(suites, {}).map(({ id }) => id);
-  assert.equal(ids.length, 38);
+  assert.equal(ids.length, 39);
   assert.ok(suites.filter(({ id }) => ids.includes(id)).every(({ extra }) => !extra));
   // SKIP_RFC49 has always worked with any value, the other switches with 1 only.
-  assert.equal(selectSuites(suites, { SKIP_RFC49: '0', SKIP_PROBES: '0' }).length, 37);
-  assert.equal(selectSuites(suites, { SKIP_PROBES: '1' }).length, 35);
+  assert.equal(selectSuites(suites, { SKIP_RFC49: '0', SKIP_PROBES: '0' }).length, 38);
+  assert.equal(selectSuites(suites, { SKIP_PROBES: '1' }).length, 36);
   assert.deepEqual(selectSuites(suites, { SOAK_ONLY: '1' }).map(({ group }) => group), ['soak', 'soak', 'soak']);
+});
+
+test('the content shapes suite is complete in a run of all suites, whatever shortens it for a run by hand', () => {
+  const command = suiteCommand(suites.find(({ id }) => id === 'issue-3198-content-shapes'), { REPO_ROOT: '/r', CONTENT_SHAPES_STORES_ONLY: '1' });
+  assert.equal(command, 'env CONTENT_SHAPES_STORES_ONLY=0 CONTENT_SHAPES_ONLY=both CONTENT_SHAPES_ALLOW_NO_BLAZEGRAPH=0 /r/scripts/devnet-test-issue-3198-content-shapes.sh');
 });
 
 test('all suites: one network each, but a suite with `after` shares the one of the suite it names', () => {
