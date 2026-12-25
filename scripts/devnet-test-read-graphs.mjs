@@ -120,7 +120,7 @@ async function rowsOf(node, graph, layer, semantics, question, { part, scene = g
   const answer = await devnet.api(node, 'POST', '/api/query', { contextGraphId: graph.id, view: layer, sparql: scene.questions[question],
     ...(semantics ? { semantics } : {}), ...(part ? { subGraphName: part } : {}) });
   const read = parseObservation({ transportExit: answer.status === 0 ? 1 : 0, httpStatus: answer.status, body: answer.text, format: 'api', mode: 'bindings', binding: null });
-  if (read.outcome !== 'PASS') return { error: brief(answer), status: answer.status, code: answer.json?.code };
+  if (read.outcome !== 'PASS') return { error: brief(answer), status: answer.status, code: answer.json?.code, retryable: answer.json?.retryable };
   if (answer.json.semantics !== (semantics ?? 'per-asset')) return { error: `the answer names the semantics ${answer.json.semantics}`, status: 200 };
   return { rows: scene.read(question, read.rows) };
 }
@@ -148,10 +148,13 @@ const stillRight = (node, graph, wanted) => until(async () => {
   return seen;
 }, 60);
 
-/** A merged question is refused in both layers, with the code the page names. */
+/** A merged question is refused in both layers, with the code the page names. A node that has just started may ask for time first. */
 async function refusesMerged(node, graph) {
   for (const layer of Object.keys(LAYERS)) {
-    const { status, code, error, rows } = await rowsOf(node, graph, layer, 'merged', 'joined');
+    const { answer: { status, code, error, rows } } = await until(async () => {
+      const answer = await rowsOf(node, graph, layer, 'merged', 'joined');
+      return { ok: answer.retryable !== true, answer, why: answer.error };
+    }, 60);
     if (status !== 400 || code !== 'SEMANTICS_UNSUPPORTED') throw new Error(`a merged question about ${layer} got ${error ?? `rows: [${rows}]`}`);
   }
 }
