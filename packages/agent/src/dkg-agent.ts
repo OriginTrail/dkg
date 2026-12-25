@@ -132,7 +132,7 @@ import {
 } from './context-graph-discovery-options.js';
 export type { DiscoverContextGraphsFromChainOptions } from './context-graph-discovery-options.js';
 import {
-  awaitRfc64LegacySwmPromoteAdmissionV1, endRfc64LegacySwmBoundaryAdmissionWaitsV1, prepareRfc64LateLegacySwmBoundaryV1,
+  awaitRfc64LegacySwmPromoteAdmissionV1, awaitRfc64LegacySwmPublishAdmissionV1, endRfc64LegacySwmBoundaryAdmissionWaitsV1, prepareRfc64LateLegacySwmBoundaryV1,
 } from './rfc64/legacy-swm-boundary-v1.js';
 import { enrichEvmError, buildKnowledgeAssetUal, isContextGraphChainScanPartialError, withRpcRequestContext, type ChainAdapter, type ChainEventLogBinding, type ContextGraphOnChain, type CreateContextGraphParams, type CreateOnChainContextGraphParams, type CreateOnChainContextGraphResult, type TxResult, type V10PublishingConvictionAccountInfo } from '@origintrail-official/dkg-chain';
 import {
@@ -167,7 +167,7 @@ import {
   type WorkspaceAgentRecipient,
   type WorkspaceAgentRecipientResolution,
   type WorkspaceAgentRecipientResolverInput,
-  type WorkspaceSenderKeyEncryptInput, type DurableRootPromotionIdentity,
+  type WorkspaceSenderKeyEncryptInput, type DurableRootMaterializationIdentity, type DurableRootPromotionIdentity,
   type SharedMemoryPublicSnapshotStorageConfig, type WorkspacePublicSnapshotStore,
   DEFAULT_REQUIRED_ACKS, assertionLifecycleAuthorCandidates,
 } from '@origintrail-official/dkg-publisher';
@@ -1584,7 +1584,7 @@ export class DKGAgent extends DKGAgentBase {
           await awaitRfc64LegacySwmPromoteAdmissionV1(agentRef, input.contextGraphId, input.kaUal);
         },
       }),
-      resolveDurableRootMaterializationAtomicCompanion: (input) => {
+      resolveDurableRootMaterializationAtomicCompanion: Object.assign((input: Readonly<DurableRootMaterializationIdentity>) => {
         if (resolvedConfig.dataDir === undefined) return;
         if (agentRef === undefined) {
           throw new Error('RFC-64 legacy SWM write-ahead owner is unavailable');
@@ -1596,7 +1596,13 @@ export class DKGAgent extends DKGAgentBase {
           input.shareOperationId,
           input.assertionVersion,
         );
-      },
+      }, {
+        // The staging of a publish waits too, for as long as a request or a queue slot can.
+        awaitAdmission: async (input: Readonly<{ contextGraphId: string; kaUal: string; limitMs?: number }>) => {
+          if (resolvedConfig.dataDir === undefined || agentRef === undefined) return;
+          await awaitRfc64LegacySwmPublishAdmissionV1(agentRef, input.contextGraphId, input.kaUal, input.limitMs);
+        },
+      }),
     });
 
     try {
