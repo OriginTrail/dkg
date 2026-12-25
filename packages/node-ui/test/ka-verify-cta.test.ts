@@ -21,13 +21,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const apiMocks = vi.hoisted(() => ({
   knowledgeAssetPublish: vi.fn(),
   promoteAssertion: vi.fn(),
+  describePromoteError: vi.fn(() => null as { kind: string; message: string } | null),
 }));
 
 vi.mock('../src/ui/api.js', () => ({
   promoteAssertion: apiMocks.promoteAssertion,
   knowledgeAssetPublish: apiMocks.knowledgeAssetPublish,
   describePromoteResult: (_n: string, r: unknown) => r,
-  describePromoteError: () => null,
+  describePromoteError: apiMocks.describePromoteError,
   partialPublishWarning: () => '',
   PARTIAL_PUBLISH_STATUS_SUFFIX: 'binding incomplete',
 }));
@@ -101,6 +102,28 @@ describe('VerifyOnDkgButton — entity-level SWM→VM publish CTA (#1087 named-K
       { subGraphName: 'sg1' },
     );
     expect(apiMocks.promoteAssertion.mock.calls[0]).not.toContain('urn:e:hero');
+    await unmount();
+  });
+
+  it.each([
+    [{ kind: 'running', message: 'still being shared' }, '.v10-ka-verify-hint[role="status"]', false],
+    [{ kind: 'not-persisted', message: 'no content' }, '.v10-ka-verify-err', true],
+  ])('shows a refused share as a note while the node completes it, else as an error (%j)', async (typed, selector, again) => {
+    profileRef.current = {
+      forType: () => ({ promoteLabel: 'Share it' }),
+      forSubGraph: () => ({ sourceAssertion: 'character-sheet' }),
+    };
+    apiMocks.promoteAssertion.mockRejectedValue(new Error('refused'));
+    apiMocks.describePromoteError.mockReturnValueOnce(typed);
+    const { container, unmount } = await render(
+      React.createElement(VerifyOnDkgButton, { entity: workingEntity, contextGraphId: 'cg-1', onVerified: vi.fn() }),
+    );
+    await act(async () => { (container.querySelector('button.v10-ka-verify-btn') as HTMLButtonElement).click(); });
+    await flush();
+    expect(container.querySelector(selector)?.textContent).toContain(typed.message);
+    expect(container.querySelectorAll('.v10-ka-verify-err')).toHaveLength(again ? 1 : 0);
+    // While the share goes on there is nothing to send again.
+    expect(Boolean(container.querySelector('button.v10-ka-verify-btn'))).toBe(again);
     await unmount();
   });
 
