@@ -34,6 +34,9 @@ answer before the first byte. The seller does not send individual tokens.
 Charges are the same as for a plain call. Refusals keep their HTTP status
 and JSON body.
 
+A request that leaves out `stream`, or sets it to `null` or `false`, gets one
+JSON answer. Any other value that isn't a boolean is refused with HTTP 400.
+
 ## How the node pays
 
 - **Up front, for each epoch.** The plan pays each service's monthly amount for the next epoch, shortly before that epoch begins. A plan saved with `dkg marketplace plan set` starts with the next epoch, unless you name a later one with `--from`. `dkg marketplace plan schedule` lists the payments to come.

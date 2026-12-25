@@ -42,7 +42,8 @@ import {
   scrubStaleWorkspaceAliases,
 } from './openclaw-config.js';
 
-export const CHANNEL_NAME = 'dkg-ui';
+import { CHANNEL_NAME, conversationPeer, conversationRoute, isAgentScopedSessionKey, turnKey, turnSession } from './channel-turn-key.js';
+export { CHANNEL_NAME };
 const DEFAULT_CHANNEL_ACCOUNT_ID = 'default';
 const TURN_PERSIST_RETRY_DELAYS_MS = [250, 1_000] as const;
 const CHANNEL_RESPONSE_TIMEOUT_MS = 15 * 60_000;
@@ -70,11 +71,6 @@ function buildStreamErrorEvent(err: any): Record<string, unknown> {
   return isAgentResponseTimeoutError(err)
     ? { type: 'error', ...buildAgentTimeoutResponseBody() }
     : { type: 'error', error: err?.message ?? String(err) };
-}
-
-/** Strip identity to safe characters and cap length to prevent injection into session keys / URIs. */
-function sanitizeIdentity(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'unknown';
 }
 
 function finalizeAgentReplyText(text: string): string {
@@ -304,6 +300,7 @@ interface PendingRequest {
 }
 
 interface PersistTurnOptions {
+  agentAddress?: string;
   persistenceState?: 'stored' | 'failed' | 'pending';
   failureReason?: string | null;
   attachmentRefs?: OpenClawAttachmentRef[];
@@ -315,6 +312,8 @@ interface PersistTurnOptions {
 }
 
 interface ExternalTurnMarkerPersistOptions {
+  agentAddress?: string;
+  queueKey: string;
   sessionKey?: string;
   turnId: string;
   user: string;
@@ -328,6 +327,7 @@ type ChannelOutboundReplyWithMarkerAliases = ChannelOutboundReply & {
 };
 
 interface InboundChatOptions {
+  agentAddress?: string;
   attachmentRefs?: OpenClawAttachmentRef[];
   contextEntries?: ChatContextEntry[];
   /**
@@ -360,6 +360,7 @@ interface InboundChatOptions {
  * wrong.
  */
 interface DkgDispatchContext {
+  agentAddress?: string;
   /** UI-selected project context graph stamped on the turn envelope. */
   uiContextGraphId?: string;
   /** The OpenClaw-resolved sessionKey this dispatch is running on. */
@@ -367,6 +368,11 @@ interface DkgDispatchContext {
   /** Turn correlation id, for diagnostics. */
   correlationId?: string;
 }
+
+const scopedRuntimeError = {
+  code: 'SCOPED_CHAT_REQUIRES_RUNTIME',
+  error: 'Agent-scoped chat requires OpenClaw runtime.channel with session routing',
+};
 
 function normalizeChatContextEntry(raw: unknown): ChatContextEntry | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -540,27 +546,17 @@ export class DkgChannelPlugin {
     this.chatTurnWriter = writer;
   }
 
-  /**
-   * Read the UI-selected project context graph for the currently-running
-   * dispatch. Used by `DkgMemorySessionResolver` inside `DkgNodePlugin`
-   * to scope slot-backed memory recall to the user's current project.
-   *
-   * Implementation: reads from AsyncLocalStorage, so the value is only
-   * visible to code running inside the dispatch's async call tree. The
-   * `sessionKey` argument is used as a sanity check — if the dispatch
-   * stamped a different sessionKey than the caller is asking about, we
-   * return `undefined` rather than a mismatched CG. Tool calls made
-   * during the dispatch all share the same sessionKey, so the check
-   * costs nothing in practice.
-   *
-   * Returns `undefined` when:
-   * - the caller is not inside an active dispatch (no ALS store),
-   * - the dispatch carried no `uiContextGraphId` (non-UI turn, or user
-   *   deselected the project),
-   * - the caller's `sessionKey` does not match the dispatch's
-   *   `sessionKey` (defensive: indicates a misuse where the resolver
-   *   is being called from outside the owning dispatch's call tree).
-   */
+  /** Only the daemon-authenticated bridge supplies an address. Never take it from a user chat identity. */
+  getSessionAgentAddress(sessionKey: string | undefined): string | undefined {
+    const store = this.dispatchContext.getStore();
+    if (store?.agentAddress ? sessionKey && store.sessionKey && sessionKey !== store.sessionKey : isAgentScopedSessionKey(sessionKey)) {
+      // Returning undefined would let the memory resolver substitute the default agent, also in a hook run outside the turn.
+      throw new Error('Session mismatch during agent-scoped memory recall');
+    }
+    return store?.agentAddress;
+  }
+
+  /** Read the project only in the matching async dispatch. */
   getSessionProjectContextGraphId(sessionKey: string | undefined): string | undefined {
     const store = this.dispatchContext.getStore();
     if (!store) return undefined;
@@ -1006,16 +1002,16 @@ export class DkgChannelPlugin {
     }
   }
 
-  private deletePendingTurnPersistence(correlationId: string): void {
-    const job = this.pendingTurnPersistence.get(correlationId);
+  private deletePendingTurnPersistence(queueKey: string): void {
+    const job = this.pendingTurnPersistence.get(queueKey);
     if (job?.timer) clearTimeout(job.timer);
-    this.pendingTurnPersistence.delete(correlationId);
+    this.pendingTurnPersistence.delete(queueKey);
     this.notifyStopIdle();
   }
 
-  private reservePendingTurnPersistence(correlationId: string, allowDuringShutdown: boolean): void {
-    if (this.pendingTurnPersistence.has(correlationId)) return;
-    this.pendingTurnPersistence.set(correlationId, {
+  private reservePendingTurnPersistence(queueKey: string, allowDuringShutdown: boolean): void {
+    if (this.pendingTurnPersistence.has(queueKey)) return;
+    this.pendingTurnPersistence.set(queueKey, {
       attempt: 0,
       timer: null,
       allowDuringShutdown,
@@ -1031,10 +1027,10 @@ export class DkgChannelPlugin {
     this.notifyStopIdle();
   }
 
-  private deletePendingMarkerPersistence(correlationId: string): void {
-    const job = this.pendingMarkerPersistence.get(correlationId);
+  private deletePendingMarkerPersistence(queueKey: string): void {
+    const job = this.pendingMarkerPersistence.get(queueKey);
     if (job?.timer) clearTimeout(job.timer);
-    this.pendingMarkerPersistence.delete(correlationId);
+    this.pendingMarkerPersistence.delete(queueKey);
     this.notifyStopIdle();
   }
 
@@ -1380,7 +1376,10 @@ export class DkgChannelPlugin {
     if (runtime?.channel && cfg) {
       api.logger.info?.(`[dkg-channel] Dispatching for: ${correlationId}`);
       try {
-        const reply = await this.dispatchViaPluginSdk(text, correlationId, identity, contextAttachmentRefs, sanitizedContextEntries, uiContextGraphId);
+        const reply = await this.dispatchViaPluginSdk(text, correlationId, identity, {
+          attachmentRefs: contextAttachmentRefs, contextEntries: sanitizedContextEntries,
+          uiContextGraphId, agentAddress: opts?.agentAddress,
+        });
         const sessionKey = typeof reply.sessionKey === 'string' ? reply.sessionKey : undefined;
         // Fire-and-forget: persist turn to DKG graph for Agent Hub visualization
         this.queueTurnPersistence(text, reply.text, correlationId, identity, {
@@ -1388,7 +1387,7 @@ export class DkgChannelPlugin {
           sessionKey,
           markerUser: markerUserMessage,
           markerUserAliases: reply.markerUserAliases,
-          ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
+          agentAddress: opts?.agentAddress, ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
         }, true);
         const publicReply = { ...reply };
         delete publicReply.markerUserAliases;
@@ -1401,26 +1400,15 @@ export class DkgChannelPlugin {
       api.logger.warn?.(`[dkg-channel] No runtime.channel (${!!runtime?.channel}) or cfg (${!!cfg}) — falling back`);
     }
 
+    // The legacy router picks its session after recall has started and may share one transcript.
+    if (opts?.agentAddress) throw new Error(scopedRuntimeError.error);
     if (typeof api.routeInboundMessage === 'function') {
       api.logger.info?.(`[dkg-channel] Dispatching via api.routeInboundMessage for: ${correlationId}`);
-      // B13: The plugin-sdk dispatch path (dispatchViaPluginSdk) runs the
-      // turn inside an ALS scope so slot-backed tool calls can observe the
-      // UI-selected `uiContextGraphId`. The `routeInboundMessage` fallback
-      // used when `runtime.channel` is unavailable must do the same, or
-      // tool calls fired during this dispatch will read an empty ALS store
-      // and silently degrade recall to `agent-context` only. We deliberately
-      // do not guess a sessionKey here: legacy routes may resolve a different
-      // OpenClaw session, and sending a synthetic key can split transcript
-      // state from the real route. Marker persistence uses only the key
-      // returned by routeInboundMessage.
-      const dispatchContext: DkgDispatchContext = {
-        uiContextGraphId,
-        correlationId,
-      };
+      const dispatchContext: DkgDispatchContext = { uiContextGraphId, correlationId };
       const reply = await this.runWithDispatchContext(dispatchContext, () =>
         api.routeInboundMessage!({
           channelName: CHANNEL_NAME,
-          senderId: identity || 'owner',
+          senderId: conversationPeer(identity),
           senderIsOwner: true,
           text: buildAgentBody(text, { attachmentRefs: contextAttachmentRefs, contextEntries: sanitizedContextEntries }),
           correlationId,
@@ -1463,9 +1451,7 @@ export class DkgChannelPlugin {
     text: string,
     correlationId: string,
     identity: string,
-    attachmentRefs?: OpenClawAttachmentRef[],
-    contextEntries?: ChatContextEntry[],
-    uiContextGraphId?: string,
+    { attachmentRefs, contextEntries, uiContextGraphId, agentAddress }: Omit<InboundChatOptions, 'persistUserMessage'>,
   ): Promise<ChannelOutboundReplyWithMarkerAliases> {
     const log = this.api!.logger;
     const runtime = this.runtime;
@@ -1479,15 +1465,9 @@ export class DkgChannelPlugin {
         cfg,
         channel: CHANNEL_NAME,
         accountId: 'default',
-        peer: { kind: 'direct', id: identity || 'owner' },
+        peer: { kind: 'direct', id: conversationPeer(identity, agentAddress) },
       });
-      // Clone to avoid mutating the runtime's cached route object
-      route = { ...resolved };
-      // Give non-owner identities (e.g. background workers) their own session
-      // so they don't pollute the user's chat context.
-      if (identity && identity !== 'owner') {
-        route.sessionKey = `agent:${route.agentId}:${sanitizeIdentity(identity)}`;
-      }
+      route = conversationRoute(resolved, identity, agentAddress);
       log.info?.(`[dkg-channel] Route resolved: agent=${route.agentId}, session=${route.sessionKey}`);
     } catch (err: any) {
       log.warn?.(`[dkg-channel] resolveAgentRoute failed: ${err.message}`);
@@ -1532,7 +1512,7 @@ export class DkgChannelPlugin {
       Surface: CHANNEL_NAME,
       ChatType: 'direct',
       CommandAuthorized: true,  // DKG UI user is the agent owner
-      SenderId: identity || 'owner',
+      SenderId: conversationPeer(identity, agentAddress),
       SenderName: identity || 'Owner',
       Timestamp: Date.now(),
       ConversationLabel: `DKG UI (${identity || 'Owner'})`,
@@ -1558,7 +1538,7 @@ export class DkgChannelPlugin {
     // sessionKey each get their own isolated store; one cannot clobber
     // another. Codex Bug B6.
     const dispatchContext: DkgDispatchContext = {
-      uiContextGraphId,
+      uiContextGraphId, agentAddress,
       sessionKey: route?.sessionKey,
       correlationId,
     };
@@ -1733,7 +1713,7 @@ export class DkgChannelPlugin {
       throw new Error('Invalid context entries');
     }
     if (!runtime?.channel || !cfg) {
-      const reply = await this.processInbound(text, correlationId, identity, { attachmentRefs, contextEntries, uiContextGraphId, persistUserMessage });
+      const reply = await this.processInbound(text, correlationId, identity, { attachmentRefs, contextEntries, uiContextGraphId, persistUserMessage, agentAddress: opts?.agentAddress });
       yield { type: 'final', text: reply.text, correlationId: reply.correlationId ?? correlationId };
       return;
     }
@@ -1743,19 +1723,13 @@ export class DkgChannelPlugin {
     // Resolve route + build context (same as processInbound)
     const resolved = runtime.channel.routing.resolveAgentRoute({
       cfg, channel: CHANNEL_NAME, accountId: 'default',
-      peer: { kind: 'direct', id: identity || 'owner' },
+      peer: { kind: 'direct', id: conversationPeer(identity, opts?.agentAddress) },
     });
-    // Clone to avoid mutating the runtime's cached route object
-    const route = { ...resolved };
-    // Give non-owner identities (e.g. background workers) their own session
-    // so they don't pollute the user's chat context.
-    if (identity && identity !== 'owner') {
-      route.sessionKey = `agent:${route.agentId}:${sanitizeIdentity(identity)}`;
-    }
+    const route = conversationRoute(resolved, identity, opts?.agentAddress);
     // ALS-scoped dispatch context for this streaming turn — see the
     // matching comment in dispatchViaPluginSdk. Codex Bug B6.
     const dispatchContext: DkgDispatchContext = {
-      uiContextGraphId,
+      uiContextGraphId, agentAddress: opts?.agentAddress,
       sessionKey: route?.sessionKey,
       correlationId,
     };
@@ -1781,7 +1755,7 @@ export class DkgChannelPlugin {
       From: identity || 'Owner', To: route.agentId,
       SessionKey: route.sessionKey, AccountId: 'default',
       Provider: CHANNEL_NAME, Surface: CHANNEL_NAME, ChatType: 'direct',
-      CommandAuthorized: true, SenderId: identity || 'owner',
+      CommandAuthorized: true, SenderId: conversationPeer(identity, opts?.agentAddress),
       SenderName: identity || 'Owner', Timestamp: Date.now(),
       ConversationLabel: `DKG UI (${identity || 'Owner'})`,
       ...(contextAttachmentRefs?.length ? {
@@ -1890,7 +1864,7 @@ export class DkgChannelPlugin {
           sessionKey: route.sessionKey,
           markerUser: agentBody,
           markerUserAliases: buildMarkerUserAliases(formattedBody, agentBody, commandBody, text),
-          ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
+          agentAddress: opts?.agentAddress, ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
         }, true);
       } else if (resolvedTerminalState === 'failed') {
         this.queueTurnPersistence(
@@ -1905,7 +1879,7 @@ export class DkgChannelPlugin {
             sessionKey: route.sessionKey,
             markerUser: agentBody,
             markerUserAliases: buildMarkerUserAliases(formattedBody, agentBody, commandBody, text),
-            ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
+            agentAddress: opts?.agentAddress, ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
           },
           true,
         );
@@ -1922,7 +1896,7 @@ export class DkgChannelPlugin {
             sessionKey: route.sessionKey,
             markerUser: agentBody,
             markerUserAliases: buildMarkerUserAliases(formattedBody, agentBody, commandBody, text),
-            ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
+            agentAddress: opts?.agentAddress, ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
           },
           true,
         );
@@ -1963,7 +1937,7 @@ export class DkgChannelPlugin {
       aborted = true; // Stop dangling deliver() callbacks from queuing
 
       if (terminalState === 'cancelled' && dispatchTerminal == null) {
-        this.reservePendingTurnPersistence(correlationId, true);
+        this.reservePendingTurnPersistence(turnKey(identity, correlationId, opts?.agentAddress), true);
         void dispatchCompletion.finally(() => {
           persistResolvedTerminalState();
         });
@@ -2113,11 +2087,8 @@ export class DkgChannelPlugin {
     opts?: PersistTurnOptions,
     allowDuringShutdown = false,
   ): Promise<void> {
-    // Non-owner identities (e.g. background workers) get their own session
-    // so they don't pollute the user's DKG UI chat history.
-    const sessionId = identity && identity !== 'owner'
-      ? `openclaw:${CHANNEL_NAME}:${sanitizeIdentity(identity)}`
-      : `openclaw:${CHANNEL_NAME}`;
+    const sessionId = turnSession(identity);
+    const queueKey = turnKey(identity, correlationId, opts?.agentAddress);
     const persistedUserMessage = opts?.persistUserMessage ?? userMessage;
     await this.client.storeChatTurn(
       sessionId,
@@ -2125,18 +2096,20 @@ export class DkgChannelPlugin {
       assistantReply,
       {
         turnId: correlationId,
+        ...(opts?.agentAddress ? { agentAddress: opts.agentAddress } : {}),
         ...(opts?.attachmentRefs?.length ? { attachmentRefs: opts.attachmentRefs.map((ref) => ({ ...ref })) } : {}),
         ...(opts?.persistenceState ? { persistenceState: opts.persistenceState } : {}),
         ...(opts?.failureReason != null ? { failureReason: opts.failureReason } : {}),
       },
     );
-    if (this.stopping && !this.pendingTurnPersistence.has(correlationId)) {
+    if (this.stopping && !this.pendingTurnPersistence.has(queueKey)) {
       this.api?.logger.warn?.(
         `[dkg-channel] Turn persistence for ${correlationId} completed after shutdown marker drain; skipping late ChatTurnWriter marker job.`,
       );
       return;
     }
     await this.markExternalTurnPersistedAfterStore({
+      queueKey, agentAddress: opts?.agentAddress,
       sessionKey: opts?.sessionKey,
       turnId: opts?.turnId ?? correlationId,
       user: opts?.markerUser ?? persistedUserMessage,
@@ -2154,7 +2127,7 @@ export class DkgChannelPlugin {
     if (!this.chatTurnWriter) return;
     if (!opts.sessionKey) return;
     const markerWrite = this.writeExternalTurnMarker(opts);
-    this.pendingMarkerPersistence.set(opts.correlationId, {
+    this.pendingMarkerPersistence.set(opts.queueKey, {
       attempt: 1,
       timer: null,
       allowDuringShutdown,
@@ -2163,7 +2136,7 @@ export class DkgChannelPlugin {
     });
     try {
       await markerWrite;
-      this.deletePendingMarkerPersistence(opts.correlationId);
+      this.deletePendingMarkerPersistence(opts.queueKey);
     } catch (err: any) {
       this.scheduleExternalTurnMarkerRetry(opts, 1, allowDuringShutdown, err);
     }
@@ -2171,6 +2144,7 @@ export class DkgChannelPlugin {
 
   private async writeExternalTurnMarker(opts: ExternalTurnMarkerPersistOptions): Promise<void> {
     await this.chatTurnWriter?.markExternalTurnPersistedDurable({
+      ...(opts.agentAddress ? { agentAddress: opts.agentAddress } : {}),
       sessionKey: opts.sessionKey,
       turnId: opts.turnId,
       user: opts.user,
@@ -2186,12 +2160,12 @@ export class DkgChannelPlugin {
     err: any,
   ): void {
     if (!this.chatTurnWriter || !this.canContinuePersistenceAttempt(allowDuringShutdown)) {
-      this.deletePendingMarkerPersistence(opts.correlationId);
+      this.deletePendingMarkerPersistence(opts.queueKey);
       return;
     }
     const retryDelayMs = TURN_PERSIST_RETRY_DELAYS_MS[attempt - 1];
     if (retryDelayMs == null) {
-      this.deletePendingMarkerPersistence(opts.correlationId);
+      this.deletePendingMarkerPersistence(opts.queueKey);
       this.api?.logger.warn?.(
         `[dkg-channel] ChatTurnWriter marker failed permanently after ${attempt} retry attempt(s) for ${opts.correlationId}: ${err?.message ?? err}`,
       );
@@ -2200,15 +2174,15 @@ export class DkgChannelPlugin {
     this.api?.logger.warn?.(
       `[dkg-channel] Turn persisted but ChatTurnWriter marker failed for ${opts.correlationId}; retrying marker in ${retryDelayMs}ms: ${err?.message ?? err}`,
     );
-    const existing = this.pendingMarkerPersistence.get(opts.correlationId);
+    const existing = this.pendingMarkerPersistence.get(opts.queueKey);
     if (existing?.timer) clearTimeout(existing.timer);
     const timer = setTimeout(() => {
       if (!this.chatTurnWriter || !this.canContinuePersistenceAttempt(allowDuringShutdown)) {
-        this.deletePendingMarkerPersistence(opts.correlationId);
+        this.deletePendingMarkerPersistence(opts.queueKey);
         return;
       }
       const markerWrite = this.writeExternalTurnMarker(opts);
-      this.pendingMarkerPersistence.set(opts.correlationId, {
+      this.pendingMarkerPersistence.set(opts.queueKey, {
         attempt: attempt + 1,
         timer: null,
         allowDuringShutdown,
@@ -2217,13 +2191,13 @@ export class DkgChannelPlugin {
       });
       void markerWrite
         .then(() => {
-          this.deletePendingMarkerPersistence(opts.correlationId);
+          this.deletePendingMarkerPersistence(opts.queueKey);
         })
         .catch((nextErr: any) => {
           this.scheduleExternalTurnMarkerRetry(opts, attempt + 1, allowDuringShutdown, nextErr);
         });
     }, retryDelayMs);
-    this.pendingMarkerPersistence.set(opts.correlationId, {
+    this.pendingMarkerPersistence.set(opts.queueKey, {
       attempt,
       timer,
       allowDuringShutdown,
@@ -2241,7 +2215,8 @@ export class DkgChannelPlugin {
     opts?: PersistTurnOptions,
     allowDuringShutdown = false,
   ): void {
-    const existing = this.pendingTurnPersistence.get(correlationId);
+    const queueKey = turnKey(identity, correlationId, opts?.agentAddress);
+    const existing = this.pendingTurnPersistence.get(queueKey);
     if (
       !this.canContinuePersistenceAttempt(allowDuringShutdown)
       || (existing && existing.attempt > 0)
@@ -2250,7 +2225,7 @@ export class DkgChannelPlugin {
     const attemptPersist = (attempt: number): void => {
       if (!this.canContinuePersistenceAttempt(allowDuringShutdown)) return;
       const persistWrite = this.persistTurn(userMessage, assistantReply, correlationId, identity, opts, allowDuringShutdown);
-      this.pendingTurnPersistence.set(correlationId, {
+      this.pendingTurnPersistence.set(queueKey, {
         attempt,
         timer: null,
         allowDuringShutdown,
@@ -2258,21 +2233,21 @@ export class DkgChannelPlugin {
       });
       void persistWrite
         .then(() => {
-          this.deletePendingTurnPersistence(correlationId);
+          this.deletePendingTurnPersistence(queueKey);
         })
         .catch((err: any) => {
-          const currentJob = this.pendingTurnPersistence.get(correlationId);
+          const currentJob = this.pendingTurnPersistence.get(queueKey);
           if (!currentJob) {
             return;
           }
           if (!this.canContinuePersistenceAttempt(allowDuringShutdown)) {
-            this.deletePendingTurnPersistence(correlationId);
+            this.deletePendingTurnPersistence(queueKey);
             return;
           }
 
           const retryDelayMs = TURN_PERSIST_RETRY_DELAYS_MS[attempt - 1];
           if (retryDelayMs == null) {
-            this.deletePendingTurnPersistence(correlationId);
+            this.deletePendingTurnPersistence(queueKey);
             this.api?.logger.warn?.(
               `[dkg-channel] Turn persistence failed permanently after ${attempt} attempt(s): ${err.message}`,
             );
@@ -2284,14 +2259,14 @@ export class DkgChannelPlugin {
           );
           const timer = setTimeout(() => {
             if (!this.canContinuePersistenceAttempt(allowDuringShutdown)) {
-              this.deletePendingTurnPersistence(correlationId);
+              this.deletePendingTurnPersistence(queueKey);
               return;
             }
-            const job = this.pendingTurnPersistence.get(correlationId);
+            const job = this.pendingTurnPersistence.get(queueKey);
             if (!job) return;
             attemptPersist(attempt + 1);
           }, retryDelayMs);
-          this.pendingTurnPersistence.set(correlationId, {
+          this.pendingTurnPersistence.set(queueKey, {
             attempt,
             timer,
             allowDuringShutdown,
@@ -2343,6 +2318,16 @@ export class DkgChannelPlugin {
     res.end(JSON.stringify({ error: 'Not found' }));
   }
 
+  /** Reject unsupported owners before sending either a reply or SSE headers. */
+  private bridgeAgent(value: unknown, res: ServerResponse): string | undefined | null {
+    if (value === undefined) return undefined;
+    const valid = typeof value === 'string' && /^0x[0-9a-f]{40}$/i.test(value);
+    if (valid && this.runtime?.channel && this.cfg) return value;
+    res.writeHead(valid ? 409 : 400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(valid ? scopedRuntimeError : { error: 'Invalid agent address' }));
+    return null;
+  }
+
   private async handleInboundHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (!this.authorizeBridgeRequest(req, res)) return;
     if (this.inFlight >= this.maxInFlight) {
@@ -2354,7 +2339,7 @@ export class DkgChannelPlugin {
     const start = Date.now();
     this.inFlight++;
     try {
-      let parsed: { text?: unknown; correlationId?: string; identity?: string; persistUserMessage?: unknown; attachmentRefs?: unknown; contextEntries?: unknown; uiContextGraphId?: unknown };
+      let parsed: { text?: unknown; correlationId?: string; identity?: string; persistUserMessage?: unknown; attachmentRefs?: unknown; contextEntries?: unknown; uiContextGraphId?: unknown; agentAddress?: unknown };
       try {
         const body = await readBody(req);
         parsed = JSON.parse(body);
@@ -2398,8 +2383,10 @@ export class DkgChannelPlugin {
           res.end(JSON.stringify({ error: 'Missing "text" or "correlationId"' }));
           return;
         }
+        const agentAddress = this.bridgeAgent(parsed.agentAddress, res);
+        if (agentAddress === null) return;
         this.api?.logger.info?.(formatInboundTurnDiagnostic(correlationId, uiContextGraphId, contextEntries));
-        const reply = await this.processInbound(text, correlationId, identity ?? 'owner', { attachmentRefs, contextEntries, uiContextGraphId, persistUserMessage });
+        const reply = await this.processInbound(text, correlationId, identity ?? 'owner', { attachmentRefs, contextEntries, uiContextGraphId, persistUserMessage, agentAddress });
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(reply));
@@ -2429,7 +2416,7 @@ export class DkgChannelPlugin {
     const start = Date.now();
     this.inFlight++;
     try {
-      let parsed: { text?: unknown; correlationId?: string; identity?: string; persistUserMessage?: unknown; attachmentRefs?: unknown; contextEntries?: unknown; uiContextGraphId?: unknown };
+      let parsed: { text?: unknown; correlationId?: string; identity?: string; persistUserMessage?: unknown; attachmentRefs?: unknown; contextEntries?: unknown; uiContextGraphId?: unknown; agentAddress?: unknown };
       try {
         const body = await readBody(req);
         parsed = JSON.parse(body);
@@ -2472,6 +2459,8 @@ export class DkgChannelPlugin {
         res.end(JSON.stringify({ error: 'Missing "text" or "correlationId"' }));
         return;
       }
+      const agentAddress = this.bridgeAgent(parsed.agentAddress, res);
+      if (agentAddress === null) return;
       this.api?.logger.info?.(formatInboundTurnDiagnostic(correlationId, uiContextGraphId, contextEntries));
 
       // Write SSE headers
@@ -2486,7 +2475,7 @@ export class DkgChannelPlugin {
       res.on('error', () => { clientDisconnected = true; });
 
       try {
-        for await (const event of this.processInboundStream(text, correlationId, identity ?? 'owner', { attachmentRefs, contextEntries, uiContextGraphId, persistUserMessage })) {
+        for await (const event of this.processInboundStream(text, correlationId, identity ?? 'owner', { attachmentRefs, contextEntries, uiContextGraphId, persistUserMessage, agentAddress })) {
           if (clientDisconnected) break;
           const ok = res.write(`data: ${JSON.stringify(event)}\n\n`);
           if (!ok) await new Promise<void>((r) => res.once('drain', r));
@@ -2509,6 +2498,11 @@ export class DkgChannelPlugin {
   private async handleGatewayRoute(req: any, res: any): Promise<void> {
     try {
       const body = typeof req.body === 'object' ? req.body : JSON.parse(await readBody(req));
+      if (body.agentAddress !== undefined) {
+        res.writeHead?.(409, { 'Content-Type': 'application/json' });
+        res.end?.(JSON.stringify({ error: 'Agent-scoped chat requires the authenticated local bridge' }));
+        return;
+      }
       const attachmentRefs = normalizeAttachmentRefs(body.attachmentRefs);
       const contextEntries = normalizeChatContextEntries(body.contextEntries);
       if (body.attachmentRefs != null && attachmentRefs === undefined) {

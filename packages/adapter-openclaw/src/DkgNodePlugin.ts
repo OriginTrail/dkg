@@ -374,9 +374,7 @@ export class DkgNodePlugin {
       }
       return {
         projectContextGraphId,
-        // Mirror the daemon's writer-side priority:
-        // default agent address when known, otherwise the node peerId.
-        agentAddress: this.resolveDefaultAgentAddress(),
+        agentAddress: this.channelPlugin?.getSessionAgentAddress?.(sessionKey) ?? this.resolveDefaultAgentAddress(),
       };
     },
     getDefaultAgentAddress: () => {
@@ -473,11 +471,18 @@ export class DkgNodePlugin {
     };
   }
 
-  private refreshDaemonClientForConfigUpdate(previousConfig: DkgOpenClawConfig): void {
+  /** Reload a rotated daemon token and invalidate identities bound to the previous client. */
+  async refreshAgentIdentity(): Promise<void> {
+    if (!this.initialized) return;
+    this.refreshDaemonClientForConfigUpdate(this.config, true);
+    if (this.memoryResolverApi) await this.refreshMemoryResolverState(this.memoryResolverApi);
+  }
+
+  private refreshDaemonClientForConfigUpdate(previousConfig: DkgOpenClawConfig, force = false): void {
     if (!this.initialized) return;
     const previous = this.resolveDaemonClientOptions(previousConfig);
     const next = this.resolveDaemonClientOptions(this.config);
-    if (previous.daemonUrl === next.daemonUrl && previous.dkgHome === next.dkgHome && homeSetWithAddress(previousConfig) === homeSetWithAddress(this.config)) return;
+    if (!force && previous.daemonUrl === next.daemonUrl && previous.dkgHome === next.dkgHome && homeSetWithAddress(previousConfig) === homeSetWithAddress(this.config)) return;
 
     this.daemonClientGeneration += 1;
     this.resetDaemonScopedCachesForClientChange();
@@ -2174,6 +2179,7 @@ export class DkgNodePlugin {
         // the same tick) will await the same peer-ID promise instead
         // of firing a duplicate /api/status call. Codex Bug B9.
         await this.ensureNodePeerId();
+        if (generation !== this.daemonClientGeneration) return;
         // Resolve the daemon's default agent identity through
         // `/api/agent/identity` using the node-level Bearer token already
         // loaded by DkgDaemonClient. Same debouncing pattern as
@@ -2659,18 +2665,18 @@ export class DkgNodePlugin {
     // still hanging on the daemon, the next turn must NOT be
     // suppressed under the old key — it would lose project-scoped
     // recall for the new project.
-    const projectCgForKey =
-      this.memorySessionResolver.getSession(ctx?.sessionKey)?.projectContextGraphId ?? '';
-    const recallSessionKey = JSON.stringify([
-      ctx?.channelId ?? 'unknown',
-      ctx?.accountId ?? '',
-      ctx?.conversationId ?? '',
-      ctx?.sessionKey ?? '__default__',
-      projectCgForKey,
-    ]);
-    if (this.autoRecallInFlight.has(recallSessionKey)) return undefined;
-
     try {
+      const projectCgForKey =
+        this.memorySessionResolver.getSession(ctx?.sessionKey)?.projectContextGraphId ?? '';
+      const recallSessionKey = JSON.stringify([
+        ctx?.channelId ?? 'unknown',
+        ctx?.accountId ?? '',
+        ctx?.conversationId ?? '',
+        ctx?.sessionKey ?? '__default__',
+        projectCgForKey,
+      ]);
+      if (this.autoRecallInFlight.has(recallSessionKey)) return undefined;
+
       const manager = new DkgMemorySearchManager({
         client: this.client,
         resolver: this.memorySessionResolver,

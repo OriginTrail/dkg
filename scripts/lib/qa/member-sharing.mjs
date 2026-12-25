@@ -225,13 +225,9 @@ export const describe = record => `"${record.value}" by ${record.author.label} i
  * One pair's result (a write, and a node that must hold it), as an ordinary
  * check with its evidence: held when both reads found the write within the
  * bound; missing otherwise, with what each read last saw; or refused, with
- * whether its author is a member, the refusal's structured code, whether the
- * author held the graph's definition right after it, and `definitionSeen`:
- * whether anything ever showed the author holding it, a snapshot of its
- * history taken when the write is judged (observation.mjs keeps it), so that
- * a definition obtained and lost after the subscription counts.
+ * whether its author is a member and the refusal's structured code.
  */
-export function pairResult(pair, { boundMs, definitionSeen }) {
+export function pairResult(pair, { boundMs }) {
   const secs = ms => Math.round(ms / 1000);
   const what = `${describe(pair.record)} at ${pair.node.label}`;
   const { record } = pair;
@@ -240,7 +236,7 @@ export function pairResult(pair, { boundMs, definitionSeen }) {
       check: 'write-refused', outcome: 'fail', text: `${what}: not written, ${record.error}`,
       evidence: {
         registered: record.graph.registered, private: record.graph.private, member: record.author.member === true,
-        definitionHeld: record.definitionHeld, definitionSeen, errorCode: record.errorCode,
+        errorCode: record.errorCode,
       },
     };
   }

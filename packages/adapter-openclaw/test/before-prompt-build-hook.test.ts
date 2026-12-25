@@ -98,6 +98,18 @@ describe('handleBeforePromptBuild (W3 auto-recall)', () => {
     expect(result).toBeUndefined();
   });
 
+  it('recalls nothing, and does not throw, when the session of the turn cannot be resolved', async () => {
+    const { plugin } = mkPlugin();
+    stubSearchNarrow(plugin, [{ snippet: 'favorite color is teal', layer: 'agent-context-wm', score: 0.8 }]);
+    (plugin as any).memorySessionResolver.getSession = () => { throw new Error('Session mismatch'); };
+    const result = await (plugin as any).handleBeforePromptBuild(
+      { messages: [{ role: 'user', content: 'hello world' }] },
+      { sessionKey: 'sk' },
+    );
+    expect(result).toBeUndefined();
+    expect(DkgMemorySearchManager.prototype.searchNarrow).not.toHaveBeenCalled();
+  });
+
   it('returns undefined when searchNarrow returns empty array', async () => {
     const { plugin } = mkPlugin();
     stubSearchNarrow(plugin, []);

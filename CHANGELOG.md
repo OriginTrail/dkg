@@ -1047,6 +1047,13 @@ without a pnpm workspace, and the standalone MCP server starts when
 
 ## [10.2.2] - 2026-12-18
 
+> **Corrections since the release.** Read the [marketplace contract checks](docs/release-notes/v10-2-2.md)
+> before changing contracts. The guides now also say
+> [how much a crash of the embedded store can lose](docs/use-dkg/storage-sparql-http.md#embedded-snapshot-timing) (#3960),
+> [which `stream` values a chat call takes](docs/use-dkg/marketplace-buying.md#streaming-chat-clients),
+> [what `syncGraphHolds` lists](docs/references/api.md#peer-diagnostics) and
+> [what a sampled read-graph check covers](docs/use-dkg/read-graphs.md#2-wait-for-ready-then-run-the-full-check).
+
 10.2.2 opens the marketplace to every node UI user and makes read graphs
 on Blazegraph faster and steadier. Sellers can list a new service from
 the running epoch and serve OpenAI models through the Responses API, chat
