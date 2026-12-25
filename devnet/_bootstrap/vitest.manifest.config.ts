@@ -31,5 +31,8 @@ export default defineConfig({
   test: {
     include: [suiteManifestTest, harnessJsonTest, harnessQueryTest, selectResponseTest, queryNodeTest, ...nodeLifecycleTests, resolve(import.meta.dirname, 'host-store-stats-evidence.test.ts'), oxigraphCacheTest, ...suiteHelperTests],
     globals: false,
+    // Some of these tests start and stop real processes, which takes longer than Vitest's
+    // five seconds on a busy machine.
+    testTimeout: 30_000,
   },
 });
