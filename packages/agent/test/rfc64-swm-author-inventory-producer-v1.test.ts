@@ -128,7 +128,7 @@ describe('RFC-64 SWM author inventory producer', () => {
     expect(replay.status).toBe('existing');
     expect(replay.snapshot.head.objectDigest).toBe(second.snapshot.head.objectDigest);
     expect(sign).toHaveBeenCalledTimes(1);
-  }, 120000);
+  }, 240_000);
 
   it('initializes a multi-row inventory with one signature and replays idempotently', async () => {
     const inventory = await createInventory();

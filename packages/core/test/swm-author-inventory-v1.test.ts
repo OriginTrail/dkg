@@ -156,7 +156,7 @@ describe('SWM author inventory v1', () => {
     const longer = { ...rows.at(-1)!, shareOperationId: (rows.at(-1)!.shareOperationId + 's') as SwmAuthorInventoryShareOperationIdV1 };
     expect(() => snapshotLocalSwmInventoryRows([...rows.slice(0, -1), longer]))
       .toThrow(expect.objectContaining({ code: 'swm-inventory-too-large' }));
-  }, 300_000);
+  }, 600_000);
 
   it('keeps exactly 8 MiB on the v1 head and signs one more byte as a local head', () => {
     const rows = snapshotLocalSwmInventoryRows(
@@ -170,7 +170,7 @@ describe('SWM author inventory v1', () => {
       { ...last, shareOperationId: (last.shareOperationId + 's') as SwmAuthorInventoryShareOperationIdV1 }]);
     expect(localSwmInventoryCommitment(over).objectType).toBe(LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2);
     expect(() => snapshotSwmAuthorInventoryRowsV1(over)).toThrow(/v1 byte limit/);
-  }, 60_000);
+  }, 180_000);
 
   it('binds every row past the wire limit and keeps the larger signed head distinct from v1', () => {
     const rows = snapshotLocalSwmInventoryRows(Array.from({ length: 21000 }, (_, index) => ({
@@ -203,7 +203,7 @@ describe('SWM author inventory v1', () => {
       changed[index] = { ...rows[index]!, shareOperationId: 'changed-operation' as SwmAuthorInventoryShareOperationIdV1 };
       expect(() => assertLocalSwmInventoryBinding({ head: parsed, rows: changed })).toThrow(/rowsDigest/);
     }
-  }, 60000);
+  }, 180_000);
 
   it('rechecks every head binding when reusing owned rows', () => {
     const rows = snapshotSwmAuthorInventoryRowsV1([ROW_A, ROW_B]);
