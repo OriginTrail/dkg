@@ -10,6 +10,8 @@ export interface ContextGraphReadAuthorityAttribution {
   readonly detailCode?: string;
   /** The query named no context graph. It picks the sentence of the answer and is not logged. */
   readonly unscoped?: boolean;
+  /** What came of looking for the graph owner's node. It picks the sentence of the answer and is not logged. */
+  readonly ownerSearch?: string;
 }
 
 /**
@@ -31,13 +33,31 @@ export function decodeReadAuthorityAttribution(err: unknown): ContextGraphReadAu
     return typeof value === 'string' ? value : 'unknown';
   };
   const detailCode = read('detailCode');
+  const ownerSearch = read('ownerSearch');
   return {
     source: field('source'),
     reason: field('reason'),
     dependency: field('dependency'),
     ...(typeof detailCode === 'string' ? { detailCode } : {}),
     ...(read('unscoped') === true ? { unscoped: true } : {}),
+    ...(typeof ownerSearch === 'string' ? { ownerSearch } : {}),
   };
+}
+
+/**
+ * The answer to a subscribe that got the settings signed by the graph's owner
+ * neither from a connected node nor from the owner's own. It never says
+ * whether the graph exists: a private one gets the same words as a name
+ * nobody uses.
+ */
+const OWNER_SEARCH_MESSAGES: ReadonlyMap<string, string> = new Map([
+  ['owner-node-unknown', "Context Graph read authority is temporarily unavailable: no connected node has the settings signed by the graph's owner, and this node doesn't know the owner's node yet. Check the graph id, make sure the owner's node is online, and try again in a minute."],
+  ['owner-node-unreachable', "Context Graph read authority is temporarily unavailable: no connected node has the settings signed by the graph's owner, and the owner's node could not be reached. Make sure the owner's node is online, and try again in a minute."],
+  ['owner-node-without-settings', "Context Graph read authority is temporarily unavailable: the node of the graph's owner was asked and gave no signed settings for this graph. Check the graph id, and ask the owner whether the graph is public."],
+]);
+
+export function ownerSearchMessage(attribution: ContextGraphReadAuthorityAttribution): string | undefined {
+  return attribution.ownerSearch === undefined ? undefined : OWNER_SEARCH_MESSAGES.get(attribution.ownerSearch);
 }
 
 export interface ReadAuthorityDiagnosticsOptions {
