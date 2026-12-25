@@ -125,6 +125,29 @@ async function devnetSh(...args) {
   if (status !== 0) throw new Error(`devnet.sh ${args.join(' ')}: ${output.slice(-300)}`);
 }
 
+/**
+ * A member the graph names already asks to join it, and follows it once its own
+ * node knows the members. Without that request the node gets what is published,
+ * but never the definition of the graph, and so nothing from its shared memory.
+ */
+async function joinGraph(member, curator, id, theirs, own) {
+  await devnet.connect(member, curator);
+  const route = `/api/context-graph/${encodeURIComponent(id)}`;
+  const { delegation } = await devnet.ask(member, 'POST', `${route}/sign-join`, {});
+  await until(async () => {
+    const answer = await devnet.api(member, 'POST', `${route}/request-join`, { delegation, curatorPeerId: own.peerId });
+    return { ok: answer.status === 200 && answer.json?.alreadyMember === true, why: `the request to join got HTTP ${answer.status} ${answer.text.slice(0, 200)}` };
+  }, 120, 10_000);
+  await until(async () => {
+    const answer = await devnet.api(member, 'GET', `${route}/participants`);
+    return { ok: answer.json?.allowedAgents?.some(agent => same(agent, theirs.agentAddress)) === true, why: `the members on node ${member}: HTTP ${answer.status} ${answer.text.slice(0, 200)}` };
+  }, 120);
+  await until(async () => {
+    const answer = await devnet.api(member, 'POST', '/api/context-graph/subscribe', { contextGraphId: id, includeSharedMemory: true });
+    return { ok: answer.status === 200, why: `HTTP ${answer.status} ${answer.text.slice(0, 200)}` };
+  }, 120, 5000);
+}
+
 async function privateGraph(curator, member) {
   const [own, theirs] = await Promise.all([curator, member].map(node => devnet.ask(node, 'GET', '/api/agent/identity')));
   const next = walletsOf(member)[0];
@@ -134,11 +157,7 @@ async function privateGraph(curator, member) {
     const made = await devnet.ask(curator, 'POST', '/api/context-graph/create', { id, name: `ownership ${stamp}`,
       accessPolicy: 1, publishPolicy: 0, allowedAgents: [own.agentAddress, theirs.agentAddress], register: true });
     if (made.created !== id || !made.onChainId) throw new Error(`the graph was not created and registered: ${JSON.stringify(made).slice(0, 300)}`);
-    await devnet.connect(member, curator);
-    await until(async () => {
-      const answer = await devnet.api(member, 'POST', '/api/context-graph/subscribe', { contextGraphId: id, includeSharedMemory: true });
-      return { ok: answer.status === 200, why: `HTTP ${answer.status} ${answer.text.slice(0, 200)}` };
-    }, 120, 5000);
+    await joinGraph(member, curator, id, theirs, own);
     asset = await publish(curator, 'private-owner', id);
     former = await ownerOf(asset.kaId);
     await holds(member, asset, 'first');
