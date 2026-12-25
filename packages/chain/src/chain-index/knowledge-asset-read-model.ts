@@ -13,8 +13,10 @@
  * - A POSITIVE `kaToContextGraph` is write-once on chain (`ContextGraphStorage`
  *   :359, guarded :355-358, never cleared) so once a SETTLED row says kaId is
  *   bound to cg, that is permanently true and needs no coverage at all.
- * - An ORDINAL (`KaCount`/`KaAt`) is only correct if nothing before it was
- *   skipped, so it needs coverage down to the graph's creation block.
+ * - An ORDINAL (`KaAt`) is only correct if nothing before it was skipped, so it
+ *   needs coverage down to the graph's creation block. Coverage says what was
+ *   asked, not that the endpoint left nothing out: a caller that must be sure
+ *   compares the list's end with the chain and passes it on as `listed`.
  * - Negative bindings and an unpinned count are not served: a tick can observe
  *   block N right after a read at N-1, so neither equals the `eth_call`. A caller
  *   that can work with the count AT a stated block takes the list's length.
@@ -58,6 +60,8 @@ import {
 } from './chain-event-log.js';
 import { chainEventLogTombstoneGeneration } from './chain-event-log-tombstones.js';
 import type { ChainEventDecoderRegistry } from './chain-event-decoders.js';
+import type { IndexedContextGraphCount } from '../indexed-context-graph-count.js';
+import { UINT256_LIMIT, contextGraphIdTopic, kaIdTopic } from './knowledge-asset-topics.js';
 import {
   reduceContextGraphKaRegistrations,
   type ContextGraphKaList,
@@ -91,6 +95,8 @@ export interface KnowledgeAssetOwnWrite {
 export interface KnowledgeAssetReadOptions {
   readonly view?: KnowledgeAssetReadView;
   readonly ownWrite?: KnowledgeAssetOwnWrite;
+  /** `readContextGraphKaAt` only: answer below this end, and only while the list still has it. */
+  readonly listed?: Pick<IndexedContextGraphCount, 'count' | 'lastKaId'>;
 }
 
 /** A `kaToContextGraph` answer the log is willing to stand behind. */
@@ -148,14 +154,15 @@ export interface KnowledgeAssetReadModel {
     contextGraphId: bigint,
     options?: KnowledgeAssetReadOptions,
   ): Promise<ContextGraphKaList | undefined>;
+  /** The length and the last id of that list, without copying it. */
+  readContextGraphKaListEnd(
+    contextGraphId: bigint,
+    options?: KnowledgeAssetReadOptions,
+  ): Promise<IndexedContextGraphCount | undefined>;
   /**
-   * `getContextGraphKaAt(contextGraphId, index)`; `undefined` means "ask the
-   * chain", including for an index past the list the log holds (the chain
-   * reverts on one, and callers read that revert).
-   *
-   * Exactly `readContextGraphKaList(contextGraphId, options)?.kaIds[index]`,
-   * with the same gates, answered from the per-graph ordinal cache instead of a
-   * fold per call. The scalar shape is PR #2784's.
+   * `getContextGraphKaAt(contextGraphId, index)`: that list's entry, with the same
+   * gates and no copy. `undefined` means "ask the chain", also for an index past
+   * the list the log holds (the chain reverts on one, and callers read that revert).
    */
   readContextGraphKaAt(
     contextGraphId: bigint,
@@ -169,32 +176,6 @@ interface ResolvedWindow {
   readonly throughBlockNumber: number;
   /** Coverage reaches the chain horizon this view claims to answer at. */
   readonly caughtUp: boolean;
-}
-
-/**
- * The graph id as it sits in `topic1`.
- *
- * The SAME encoding the tick stores (lowercase, zero-padded to 32 bytes) and
- * the same one `eth_getLogs` uses, because the store filters topics with a
- * plain `IN (…)` and nothing folds case on either side.
- */
-function contextGraphIdTopic(contextGraphId: bigint): string {
-  return `0x${contextGraphId.toString(16).padStart(64, '0')}`;
-}
-
-const UINT256_LIMIT = 1n << 256n;
-
-/**
- * The KA id as it sits in `topic2` of `KnowledgeAssetRegisteredToContextGraph`
- * (`uint256 indexed contextGraphId, uint256 indexed kaId`), in the same
- * lowercase, zero-padded encoding as {@link contextGraphIdTopic}.
- *
- * `undefined` for an id no uint256 topic can carry: no registration can name
- * it, so the unfiltered fold could never have bound it either.
- */
-function kaIdTopic(kaId: bigint): string | undefined {
-  if (kaId < 0n || kaId >= UINT256_LIMIT) return undefined;
-  return `0x${kaId.toString(16).padStart(64, '0')}`;
 }
 
 /** The block a graph was created at, from the log's own `ContextGraphCreated`. */
@@ -788,14 +769,22 @@ export function createKnowledgeAssetReadModel(
       ));
     },
 
+    readContextGraphKaListEnd(contextGraphId: bigint, readOptions: KnowledgeAssetReadOptions = {}) {
+      return withGraphOrdinals(contextGraphId, readOptions, (kaIds, blockNumber) => (
+        Object.freeze({ count: BigInt(kaIds.length), lastKaId: kaIds.at(-1), blockNumber })
+      ));
+    },
+
     async readContextGraphKaAt(
       contextGraphId: bigint,
       index: bigint,
       readOptions: KnowledgeAssetReadOptions = {},
     ): Promise<ContextGraphKaAtAnswer | undefined> {
       if (index < 0n) return undefined;
+      const { listed } = readOptions;
       return withGraphOrdinals(contextGraphId, readOptions, (kaIds, throughBlockNumber) => (
-        index < BigInt(kaIds.length)
+        index < (listed?.count ?? BigInt(kaIds.length))
+          && (listed === undefined || kaIds[Number(listed.count) - 1] === listed.lastKaId)
           ? Object.freeze({ kaId: kaIds[Number(index)]!, asOfBlockNumber: throughBlockNumber })
           : undefined
       ));
