@@ -14,15 +14,17 @@
 //   2. chain.approvalPolicy: what each wallet allows the contract to take, and
 //      what is left after each publish, for `replenishing`, for the default
 //      `per-publish` and, after a restart of the plain node, for `unlimited`.
-//   3. chain.finalityConfirmations: a publish is answered only when its block
-//      has that many confirmations.
+//   3. chain.finalityConfirmations: a publish is answered when its block has
+//      that many confirmations: not with one fewer, and without waiting for one
+//      more. For this the blocks are made one by one for some seconds.
 //   4. chain.maxFeePerGasWei: no transaction offers more. While the base fee is
 //      above it, a publish is refused with nothing sent and a queued one waits,
 //      and the plain node publishes; when the fee falls, the queued one goes
 //      out by itself, once. The queue has its shipped values, so its first
-//      retry comes after about 5 seconds.
-//   5. With all of that set: a new graph, a share, a publish, an update, and
-//      both versions read on node 6.
+//      retry is due after about 5 seconds, and each further one after twice
+//      the time.
+//   5. With all of that set: a new graph, a share, a publish, an update that
+//      waits for its confirmations as well, and both versions read on node 6.
 //   6. queueRetention: jobs that are too young stay. The node then lives 25
 //      hours ahead (only its own clock): in `report` mode finished jobs are
 //      counted and stay, in `delete` mode they are gone, and an unfinished one
@@ -36,12 +38,13 @@
 // node asks the chain and how often.
 //
 // The extra nodes are removed at the end, also after a failure and on SIGINT or
-// SIGTERM, and the base fee is put back; their logs stay in
-// $DEVNET_DIR/probe-logs/chain-settings. One graph stays, which node 6 follows.
+// SIGTERM, the base fee is put back, and blocks come by themselves again; their
+// logs stay in $DEVNET_DIR/probe-logs/chain-settings. One graph stays, which
+// node 6 follows.
 //
 // Exit code: 0 when every check passed, else 1.
 // Env: DEVNET_DIR, API_PORT_BASE, LIBP2P_PORT_BASE, HARDHAT_PORT,
-// DEVNET_OXIGRAPH_BASE, and ASSET_WAIT_SEC (180), the longest wait for an asset
+// DEVNET_OXIGRAPH_BASE, HARDHAT_BLOCK_INTERVAL_MS, and ASSET_WAIT_SEC (180), the longest wait for an asset
 // on another node.
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -66,6 +69,10 @@ const CONFIRMATIONS = 8;
 const MIN_GAS = ethers.parseEther('10'), MIN_TRAC = ethers.parseEther('1000');
 const PLENTY_OF_GAS = ethers.parseEther('100'), PLENTY_OF_TRAC = ethers.parseEther('100000');
 const REPLENISHING = { mode: 'replenishing', multiple: 3n, refillBelowPercent: 10n };
+/** What a job is due after when it has failed: 5 seconds, twice as long each time, at most a minute, and a fifth more or less. */
+const RETRY_MS = 5_000, LONGEST_RETRY_MS = 60_000;
+/** The longest wait for a complete pass over the finished jobs. One comes a minute (rescanIntervalMs), so a missed one costs no more than that. */
+const PASS_WAIT = 180;
 const DAY_MS = 86_400_000, AHEAD_MS = DAY_MS + 3_600_000;
 const retention = mode => ({
   share: { mode, intervalMs: 1000, succeededMaxAgeMs: DAY_MS, benignFailedMaxAgeMs: DAY_MS, rescanIntervalMs: 60_000 },
@@ -114,6 +121,27 @@ async function lowerBaseFee() {
   if (held) { held.on = false; holding = null; }
   try { await held?.done; } finally { await nextBaseFee(usualBaseFee); }
   await until(async () => { const fee = await baseFee(); return { ok: fee <= FEE_CAP, why: `the base fee is ${gwei(fee)}` }; }, 60, 250);
+}
+
+// ───────────────────────── making blocks ─────────────────────────
+
+/** How this chain makes its blocks: at each transaction, and on a clock (devnet.sh's setting and its default). */
+const USUAL_MINING = [
+  ['evm_setAutomine', [await provider.send('hardhat_getAutomine', [])]],
+  ['evm_setIntervalMining', [Number(process.env.HARDHAT_BLOCK_INTERVAL_MS || 1000)]],
+];
+let miningStopped = false;
+/** From here on only `evm_mine` makes a block, with everything that waits for one, whoever sent it. */
+async function stopMining() {
+  miningStopped = true;
+  await provider.send('evm_setIntervalMining', [0]);
+  await provider.send('evm_setAutomine', [false]);
+}
+async function startMining() {
+  if (!miningStopped) return;
+  for (const [method, params] of USUAL_MINING) await provider.send(method, params);
+  await provider.send('evm_mine', []);
+  miningStopped = false;
 }
 
 // ───────────────────────── the extra nodes ─────────────────────────
@@ -191,6 +219,7 @@ function removeNode({ num }) {
 }
 
 const cleanUp = () => everyStep([
+  startMining,
   lowerBaseFee,
   // First without blocking, so that the relays answer a node that is stopping.
   ...extra.map(({ num }) => async () => { if (isOurs(num)) await devnetSh(['stop-node', num]); }),
@@ -205,8 +234,9 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
     halt.abort();
     // Synchronous, so that nothing goes on meanwhile. Nothing holds the base fee up any more after this.
     if (holding) holding.on = false;
-    spawnSync('curl', ['-s', '-m', '10', '-H', 'content-type: application/json', '-d',
-      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'hardhat_setNextBlockBaseFeePerGas', params: [ethers.toQuantity(usualBaseFee)] }), rpcUrl]);
+    for (const [method, params] of [['hardhat_setNextBlockBaseFeePerGas', [ethers.toQuantity(usualBaseFee)]], ...(miningStopped ? USUAL_MINING : [])]) {
+      spawnSync('curl', ['-s', '-m', '10', '-H', 'content-type: application/json', '-d', JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), rpcUrl]);
+    }
     for (const node of extra) {
       try { removeNode(node); console.log(`  node ${node.num} is removed`); } catch (error) { console.log(`  not done: ${error.message}`); }
     }
@@ -261,11 +291,52 @@ async function publish(node, contextGraphId = GRAPH) {
   return { name, contextGraphId, kaId: String(kaId), wallet: tx.from.toLowerCase(), cost: lifecycle.interface.parseTransaction(tx).args[0].tokenAmount,
     approvals, left: await token.allowance(tx.from, lifecycle.target), depth: head - receipt.blockNumber, transactions };
 }
+/**
+ * Has a node send one transaction to the contract and answer, and throws unless
+ * the answer comes exactly with the confirmations of the setting: with one block
+ * too few it has to stay out, and with that block it has to come. Blocks are
+ * made by hand meanwhile, so neither the speed of the node nor of this script
+ * changes the result. Gives what `send` gives.
+ */
+async function answeredExactly(node, send) {
+  const since = sentBy(node);
+  let answer;
+  const answered = send().then(value => { answer = { value }; }, error => { answer = { error }; });
+  const early = () => (answer.error ? `it ended with: ${answer.error.message}` : 'the answer was there');
+  try {
+    const { receipt } = await until(async () => {
+      if (answer) throw new Error(`before its transaction was seen in a block, ${early()}`);
+      const sent = await Promise.all(node.relay.stats().sent.slice(since).map(hash => provider.getTransactionReceipt(hash)));
+      const mined = sent.find(found => found && same(found.to, lifecycle.target));
+      return { ok: mined !== undefined, receipt: mined, why: `node ${node.num} has no transaction to the contract in a block` };
+    }, 180, 100);
+    await stopMining();
+    // The block of the transaction is the first confirmation.
+    const enough = receipt.blockNumber + CONFIRMATIONS - 1;
+    let head = await provider.getBlockNumber();
+    if (head >= enough) throw new Error(`NOT RUN: ${head - receipt.blockNumber} blocks were on top already when the mining stopped`);
+    for (; head < enough - 1; head = await provider.getBlockNumber()) await provider.send('evm_mine', []);
+    await sleep(8_000); // The node looks every 2 seconds.
+    if (answer) throw new Error(`with ${CONFIRMATIONS - 1} confirmations, ${early()}`);
+    if (await provider.getBlockNumber() !== enough - 1) throw new Error('NOT RUN: blocks were still made although the mining was stopped');
+    await provider.send('evm_mine', []);
+    await until(() => ({ ok: answer !== undefined, why: `no answer with ${CONFIRMATIONS} confirmations` }), 30, 250);
+  } finally {
+    await startMining();
+    await answered;
+  }
+  if (answer.error) throw answer.error;
+  return answer.value;
+}
 const publishNoted = async node => { const done = await publish(node); node.publishes.push(done); return done; };
 
 async function allowancesOf(node) {
   return Object.fromEntries(await Promise.all(walletsOf(node.num).map(async address => [address.toLowerCase(), await token.allowance(address, lifecycle.target)])));
 }
+/** One publish that nothing is measured on: a Core that has just started may still decline, and then it is tried again with a new asset. */
+const firstPublish = node => until(async () => {
+  try { await publish(node); return { ok: true }; } catch (error) { return { ok: false, why: error.message }; }
+}, ASSET_WAIT, 5000);
 /** Publishes until every wallet of the node has paid once: they take turns, so nine publishes are plenty for three. */
 async function untilAllPay(node) {
   const waiting = new Set(walletsOf(node.num).map(address => address.toLowerCase()));
@@ -297,9 +368,10 @@ async function wallets(set, plain) {
     for (const address of [rich, littleGas]) await setTrac(address, PLENTY_OF_TRAC);
     await setGas(littleGas, MIN_GAS / 2n);
     await setTrac(littleTrac, MIN_TRAC / 10n);
-    node.allowed = await allowancesOf(node);
   }
-  await sleep(16_000); // A node remembers the balances of its wallets for 15 seconds.
+  // A node remembers the balances of its wallets for 15 seconds.
+  await Promise.all([needed('each extra node has published once', () => Promise.all([set, plain].map(firstPublish)).then(() => {})), sleep(16_000)]);
+  for (const node of [set, plain]) node.allowed = await allowancesOf(node);
 
   await Promise.all([
     check('with the minimums set, only the wallet above both of them pays', async () => {
@@ -330,13 +402,13 @@ async function wallets(set, plain) {
     return `${approved} approvals`;
   });
 
-  await check(`a publish is answered with ${CONFIRMATIONS} confirmations of its block, and without the setting earlier`, () => {
-    const [deep, usual] = [set, plain].map(({ publishes }) => publishes.map(({ depth }) => depth));
-    if (deep.length === 0 || usual.length === 0) throw new Error('one of the nodes published nothing');
+  await check(`a publish is answered with exactly ${CONFIRMATIONS} confirmations of its block, and without the setting earlier`, async () => {
+    const usual = plain.publishes.map(({ depth }) => depth);
+    if (usual.length === 0) throw new Error('the plain node published nothing');
     // The block itself is the first confirmation.
-    if (Math.min(...deep) < CONFIRMATIONS - 1) throw new Error(`blocks on top of the publish when the answer came: ${deep}`);
     if (Math.min(...usual) >= CONFIRMATIONS - 1) throw new Error(`the plain node was as late, so this shows nothing: ${usual}`);
-    return `blocks on top: at least ${Math.min(...deep)}, plain ${Math.min(...usual)}`;
+    await answeredExactly(set, () => publish(set));
+    return `the plain node with ${Math.min(...usual) + 1}`;
   });
   await check(`no transaction offers more than the cap of ${gwei(FEE_CAP)}, and without it each publish does`, () => {
     const [capped, usual] = [set, plain].map(({ publishes }) => publishes.flatMap(({ transactions }) => transactions));
@@ -371,17 +443,17 @@ async function enqueue(node, asset) {
   if (answer.status !== 202 || !answer.json?.jobId) throw new Error(`the publish was not queued: ${brief(answer)}`);
   return answer.json.jobId;
 }
-/** Waits until a queued publish has failed for the first time because of the fee, and gives that state of the job. */
+/** Waits until a queued publish has failed because of the fee and is to be tried again, and gives that state of the job. */
 const waitsForFee = async (node, id) => (await until(async () => {
   const seen = await job(node, id);
-  return { ...seen, ok: seen.job?.failure?.code === 'fee_cap_below_base_fee' };
+  return { ...seen, ok: seen.job?.status === 'failed' && seen.job.failure?.code === 'fee_cap_below_base_fee' && Number.isFinite(seen.job.timestamps?.nextRetryAt) };
 }, 90, 250)).job;
 
 /** Part 4. Gives the finished job, for the removal later on. */
 async function feeAboveCap(set, plain) {
   const direct = await shareNew(set), queued = await shareNew(set);
   const attempts = () => set.relay.stats().sends;
-  let id, since;
+  let id, since, sends;
   try {
     await needed(`the base fee goes up to ${gwei(HIGH_BASE_FEE)}`, raiseBaseFee);
     await check('a publish is refused, says why, and sends nothing', async () => {
@@ -391,16 +463,18 @@ async function feeAboveCap(set, plain) {
       if (attempts() !== before) throw new Error(`the node sent ${attempts() - before} transaction(s)`);
       return `HTTP ${answer.status}`;
     });
-    await needed('a queued publish waits, sends nothing, and is due again after about 5 seconds', async () => {
-      const before = attempts();
+    await needed('a queued publish waits, sends nothing, and is due again after the time of its retry', async () => {
+      sends = attempts();
       since = sentBy(set);
       id = await enqueue(set, queued);
       const { timestamps, retries } = await waitsForFee(set, id);
-      if (attempts() !== before) throw new Error(`the node sent ${attempts() - before} transaction(s)`);
-      if (retries.retryCount > 0) return 'seen only at a later retry, so the first wait is not measured';
-      const wait = timestamps.nextRetryAt - timestamps.failedAt;
-      if (!(wait >= 3_900 && wait <= 6_100)) throw new Error(`it is due again after ${wait} ms, not after 5000 with a fifth more or less`);
-      return `${wait} ms`;
+      if (attempts() !== sends) throw new Error(`the node sent ${attempts() - sends} transaction(s)`);
+      const wait = timestamps.nextRetryAt - timestamps.failedAt, due = Math.min(LONGEST_RETRY_MS, RETRY_MS * 2 ** retries.retryCount);
+      // The two times are taken one after the other, hence the 100 ms.
+      if (!(wait >= due * 0.8 - 100 && wait <= Math.min(LONGEST_RETRY_MS, due * 1.2) + 100)) {
+        throw new Error(`after ${retries.retryCount} retries it is due again after ${wait} ms, not after ${due} with a fifth more or less`);
+      }
+      return `${wait} ms, after ${retries.retryCount} retries`;
     });
     await check('the plain node publishes at that fee', async () => {
       const { transactions } = await publish(plain);
@@ -410,7 +484,7 @@ async function feeAboveCap(set, plain) {
       return `base fee ${gwei(baseFeePerGas)}`;
     });
     await check('the queued publish still waits', async () => {
-      if (sentBy(set) !== since) throw new Error(`the node sent ${sentBy(set) - since} transaction(s)`);
+      if (attempts() !== sends) throw new Error(`the node sent ${attempts() - sends} transaction(s)`);
       const { status, job: now, why } = await job(set, id);
       if (status !== 200 || now.status === 'finalized') throw new Error(why);
     });
@@ -447,16 +521,15 @@ async function allAtOnce(set) {
     await holds(READER, asset, 'first');
     return `attempt ${attempts}`;
   });
-  await check(`its update is confirmed as deep, within the cap, and read on node ${READER}`, async () => {
+  await check(`its update is answered with exactly ${CONFIRMATIONS} confirmations, stays within the cap, and is read on node ${READER}`, async () => {
     const since = sentBy(set), quads = content(asset.name, 'second');
-    const answer = await devnet.api(set.num, 'POST', '/api/update', { kaId: asset.kaId, contextGraphId: id, quads,
-      precomputedUpdateAttestation: await sealOf(asset, quads) }, { timeoutMs: 180_000 });
-    const head = await provider.getBlockNumber();
+    const precomputedUpdateAttestation = await sealOf(asset, quads);
+    const answer = await answeredExactly(set, () => devnet.api(set.num, 'POST', '/api/update',
+      { kaId: asset.kaId, contextGraphId: id, quads, precomputedUpdateAttestation }, { timeoutMs: 180_000 }));
     if (answer.status !== 200 || answer.json?.status !== 'confirmed') throw new Error(brief(answer));
     const transactions = await transactionsOf(set, since), { receipt } = transactions.find(({ tx }) => tx.hash === answer.json.txHash) ?? {};
     if (receipt?.status !== 1) throw new Error(`the chain has no successful transaction ${answer.json.txHash} of this node`);
     if (transactions.some(transaction => offered(transaction) > FEE_CAP)) throw new Error('it offered more than the cap');
-    if (head - receipt.blockNumber < CONFIRMATIONS - 1) throw new Error(`only ${head - receipt.blockNumber} blocks were on top of it when the answer came`);
     await holds(READER, asset, 'second');
   });
 }
@@ -507,21 +580,21 @@ async function finishedShareJob(node) {
 }
 
 /** Waits for a complete pass of both removals in this mode since `offset` in the log, and gives what each counted. */
-async function passes(node, mode, offset, seconds, enough = () => true) {
+async function passes(node, mode, offset) {
   const { counted } = await until(() => {
     const text = devnet.logSince(node.num, offset);
     const found = ['async_lift_retention_pass', 'async_promote_retention_pass'].map(line =>
       [...text.matchAll(new RegExp(`${line} mode=${mode} scanned=(\\d+) wouldDelete=(\\{[^}]*\\}) deleted=(\\{[^}]*\\})`, 'g'))]
-        .map(([, , would, deleted]) => ({ would: JSON.parse(would), deleted: JSON.parse(deleted) })).find(enough));
+        .map(([, , would, deleted]) => ({ would: JSON.parse(would), deleted: JSON.parse(deleted) }))[0]);
     return { ok: found.every(Boolean), counted: found, why: `complete passes in ${mode} mode in the log: publish queue ${found[0] ? 'yes' : 'no'}, share queue ${found[1] ? 'yes' : 'no'}` };
-  }, seconds, 1000);
+  }, PASS_WAIT, 1000);
   return counted;
 }
 
 /** Part 6. */
 async function removal(set, published) {
   const sharedId = await finishedShareJob(set);
-  /** The three jobs: `there` have to answer with HTTP 200, `gone` with 404. */
+  /** The jobs, by name. One that is there answers with HTTP 200, one that is gone with 404. */
   const jobs = { published: () => job(set, published.id), shared: () => shareJob(set, sharedId) };
   const answers = (names, status) => Promise.all(names.map(name => until(async () => {
     const seen = await jobs[name]();
@@ -530,7 +603,7 @@ async function removal(set, published) {
 
   await check('finished jobs that are too young stay in delete mode', async () => {
     // A pass over all jobs comes once a minute, so the next one has seen them.
-    await passes(set, 'delete', devnet.logSize(set.num), 90);
+    await passes(set, 'delete', devnet.logSize(set.num));
     await answers(['published', 'shared'], 200);
   });
 
@@ -567,15 +640,15 @@ async function removal(set, published) {
 
   await needed('25 hours later, report mode counts the finished jobs and removes none', async () => {
     const offset = await ahead('report');
-    const [publishes, shares] = await passes(set, 'report', offset, 60);
+    const [publishes, shares] = await passes(set, 'report', offset);
     if (!(publishes.would.finalized >= 1) || !(shares.would.succeeded >= 1)) throw new Error(`it would remove ${JSON.stringify([publishes.would, shares.would])}`);
     await answers(['published', 'shared', 'unfinished'], 200);
     return `${publishes.would.finalized} publish and ${shares.would.succeeded} share job(s)`;
   });
   await check('delete mode removes them, and leaves the unfinished job and the published asset', async () => {
     const offset = await ahead('delete');
+    const [publishes, shares] = await passes(set, 'delete', offset);
     await answers(['published', 'shared'], 404);
-    const [publishes, shares] = await passes(set, 'delete', offset, 60);
     if (!(publishes.deleted.finalized >= 1) || !(shares.deleted.succeeded >= 1)) throw new Error(`by its log it removed ${JSON.stringify([publishes.deleted, shares.deleted])}`);
     await answers(['unfinished'], 200);
     const { job: left, why } = await jobs.unfinished();
