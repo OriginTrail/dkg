@@ -1,0 +1,3 @@
+# The script of the older fixes, after its correction.
+devnet 6 DEVNET_ENABLE_PUBLISHER=1
+run verify-fixes 1200 node devnet/public-cg-sync-proof/verify-fixes.mjs

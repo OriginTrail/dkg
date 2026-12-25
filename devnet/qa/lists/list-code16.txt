@@ -1,0 +1,8 @@
+# The product branch with the three newest pull requests of 10.2.6 and the corrected look-up of a new member: checksums, types, and the tests of what was joined by hand.
+run fingerprints 120 git diff -- packages/cli/src/semantic-runtime-n8n-implementation.generated.ts
+run publisher-types 600 pnpm --filter @origintrail-official/dkg-publisher exec tsc --noEmit -p tsconfig.json
+run agent-types 600 pnpm --filter @origintrail-official/dkg-agent exec tsc --noEmit -p tsconfig.json
+run cli-types 600 pnpm --filter @origintrail-official/dkg exec tsc --noEmit -p tsconfig.json
+run openclaw 900 pnpm --filter @origintrail-official/dkg-adapter-openclaw exec vitest run
+run hermes 600 bash -c "python3 -m pip install -q --user --break-system-packages -r packages/adapter-hermes/pytests/requirements.txt && cd packages/adapter-hermes && DKG_REQUIRE_PYTEST=1 node pytests/run-pytest.mjs"
+run members 1500 pnpm --filter @origintrail-official/dkg-agent exec vitest run test/private-recipient-admission.test.ts test/registered-context-graph-participant-mutation.test.ts test/participant-join-approval-proof.test.ts test/listed-member-join.test.ts test/listed-member-join.integration.test.ts test/curator-node-proof.test.ts test/join-admission-members.test.ts test/join-admission-store-busy.test.ts test/context-graph-join-policy.test.ts test/e2e-join-approved-metadata-pending.test.ts test/e2e-join.test.ts test/pending-join-approvals.test.ts test/approved-join-owner-pull.test.ts test/private-graph-member-proof.test.ts
