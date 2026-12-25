@@ -259,6 +259,34 @@ describe('the owner peers of a graph', () => {
     expect(resolve).toHaveBeenCalledTimes(3);
   });
 
+  it('are looked up at once by a caller that asks for it, and the answer is reused', async () => {
+    let now = 0;
+    const answers: string[][] = [[], [OWNER_1]];
+    const resolve = vi.fn(async () => answers.shift()!);
+    const owners = new GraphOwnerPeers(resolve, () => now);
+    expect(owners.lookedUpLately(GRAPH)).toBe(false);
+    await owners.of(GRAPH);
+    expect(owners.lookedUpLately(GRAPH)).toBe(true);
+    await expect(owners.lookUp(GRAPH)).resolves.toEqual([OWNER_1]);
+    await expect(owners.of(GRAPH)).resolves.toEqual([OWNER_1]);
+    expect(resolve).toHaveBeenCalledTimes(2);
+
+    now += GRAPH_OWNER_RETRY_AFTER_MS - 1;
+    expect(owners.lookedUpLately(GRAPH)).toBe(true);
+    now += 1;
+    expect(owners.lookedUpLately(GRAPH)).toBe(false);
+  });
+
+  it('are looked up without the pause once they are forgotten', async () => {
+    const resolve = vi.fn(async (): Promise<string[]> => []);
+    const owners = new GraphOwnerPeers(resolve, () => 0);
+    await owners.of(GRAPH);
+    owners.forget(GRAPH);
+    expect(owners.lookedUpLately(GRAPH)).toBe(false);
+    await owners.of(GRAPH);
+    expect(resolve).toHaveBeenCalledTimes(2);
+  });
+
   it('let a peer a connection failed to be tried again after the pause', () => {
     let now = 0;
     const owners = new GraphOwnerPeers(async () => [OWNER_1], () => now);

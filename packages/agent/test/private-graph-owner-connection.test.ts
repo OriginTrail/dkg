@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * A member who was on a private graph's list from the start sent no join
- * request, so nothing told its node which peer the graph's owner is, and an
- * Edge keeps no `agents` phonebook. The node asks the phonebook for the owner's
- * peer and connects to it. Only the network edges are replaced here.
+ * A member who was on a private graph's list from the start may have no
+ * approval of a join request, so nothing told its node which peer the graph's
+ * owner is, and an Edge keeps no `agents` phonebook. The node asks the phonebook
+ * for the owner's peer and connects to it. Only the network edges are replaced
+ * here.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
@@ -86,7 +87,19 @@ describe('connecting to the owner of a private graph', () => {
     const plan = async (peerId: string) => (await agent.planSharedMemorySyncContextGraphs(
       peerId, [GRAPH], createOperationContext('sync'),
     )).targets.map(({ contextGraphId }) => contextGraphId);
-    return { agent, internals, connected, dials, phonebookReads, plan };
+    /** Waits for the look-ups the passes started and did not wait for. */
+    const background: Promise<void>[] = [];
+    const pullOnceFound = internals.pullFromPrivateGraphOwnerOnceFound.bind(agent);
+    internals.pullFromPrivateGraphOwnerOnceFound = (graphId: string) => {
+      const run = pullOnceFound(graphId);
+      background.push(run);
+      return run;
+    };
+    const settled = () => Promise.all(background);
+    const listOwner = () => agent.store.insert(buildAgentProfile({
+      peerId: OWNER_PEER, name: 'owner', skills: [], nodeRole: 'edge', agentAddress: OWNER, lastSeen: new Date().toISOString(),
+    }).quads);
+    return { agent, internals, connected, dials, phonebookReads, plan, settled, listOwner };
   }
 
   it('asks the phonebook for the owner\'s peer, connects to it and then pulls from it alone', async () => {
@@ -109,6 +122,58 @@ describe('connecting to the owner of a private graph', () => {
     await vi.waitFor(() => expect(h.dials).toEqual([OWNER_PEER]));
     expect(await h.plan(OWNER_PEER)).toEqual([GRAPH]);
     expect(h.phonebookReads).toEqual([CORE_PEER]);
+  });
+
+  it('looks for an owner once per pause, however many passes and peers there are', async () => {
+    const h = await createMember({ listed: false });
+    const lookUp = vi.spyOn(h.internals, 'lookUpGraphOwnerPeers');
+    /** One pass, with the look-up it may have started. */
+    const pass = async (peerId: string) => {
+      await h.plan(peerId);
+      await h.settled();
+    };
+    await pass(CORE_PEER);
+    expect(lookUp).toHaveBeenCalledTimes(1);
+    await pass(CORE_PEER);
+    await pass(OWNER_PEER);
+    expect(lookUp).toHaveBeenCalledTimes(1);
+
+    // A new subscription, as after an approved join, does not wait for the pause.
+    h.agent.requestOnDemandAgentsPhonebook(GRAPH, 'reconcile');
+    await pass(CORE_PEER);
+    expect(lookUp).toHaveBeenCalledTimes(1);
+    h.agent.requestOnDemandAgentsPhonebook(GRAPH, 'subscribe');
+    await pass(CORE_PEER);
+    expect(lookUp).toHaveBeenCalledTimes(2);
+
+    // Neither does a caller that waits for the owner.
+    await h.agent.connectPrivateGraphOwner(GRAPH);
+    expect(lookUp).toHaveBeenCalledTimes(3);
+
+    // A profile that arrives in the meantime is used at once.
+    await h.listOwner();
+    expect(await h.plan(OWNER_PEER)).toEqual([GRAPH]);
+    expect(lookUp).toHaveBeenCalledTimes(3);
+  });
+
+  it('pulls from an owner that was connected before the phonebook named it', async () => {
+    const h = await createMember();
+    h.connected.add(OWNER_PEER);
+    const pull = vi.spyOn(h.internals, 'syncSharedMemoryFromPeerDetailed').mockResolvedValue({ insertedTriples: 1 });
+    // The sync of the connection itself: the owner is not known yet.
+    expect(await h.plan(OWNER_PEER)).toEqual([]);
+    await vi.waitFor(() => expect(pull).toHaveBeenCalledTimes(1));
+    expect(pull).toHaveBeenCalledWith(OWNER_PEER, [GRAPH], { source: 'reconcile' });
+    expect(h.dials).toEqual([]);
+  });
+
+  it('leaves the pull from an owner it connected to itself to that connection', async () => {
+    const h = await createMember();
+    const pull = vi.spyOn(h.internals, 'syncSharedMemoryFromPeerDetailed').mockResolvedValue({ insertedTriples: 1 });
+    await h.plan(CORE_PEER);
+    await h.settled();
+    expect(h.dials).toEqual([OWNER_PEER]);
+    expect(pull).not.toHaveBeenCalled();
   });
 
   it('shares one lookup between calls for the same graph', async () => {
@@ -154,9 +219,7 @@ describe('connecting to the owner of a private graph', () => {
     expect(unknownOwner).toMatchObject({ insertedTriples: 0, failedPeers: 0 });
     expect(unknownOwner.notAsked).toMatch(/does not know the peer of the private graph's owner/);
 
-    await h.agent.store.insert(buildAgentProfile({
-      peerId: OWNER_PEER, name: 'owner', skills: [], nodeRole: 'edge', agentAddress: OWNER, lastSeen: new Date().toISOString(),
-    }).quads);
+    await h.listOwner();
     const otherPeer = await h.agent.syncSharedMemoryFromPeerDetailed(CORE_PEER, [GRAPH]);
     expect(otherPeer.notAsked).toMatch(/is not the private graph's owner/);
   });

@@ -74,9 +74,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   now also pulls from the peer that approved its join request, for as long as
   that approval and its membership hold and the phonebook names no peer of the
   owner. Without such a peer, for example for a member who was on the list from
-  the start and never sent a join request, the node asks the phonebook for the
-  owner's peer and connects to it. A catch-up that somebody asked for waits for
-  that, up to a minute. When no peer could be asked for a private graph's shared
+  the start and has no approved join request, the node asks the phonebook for the
+  owner's peer and connects to it, or pulls at once when it is connected already.
+  In the background it asks at most once a minute per graph. A catch-up that
+  somebody asked for looks at once and waits for that, up to a minute. When no peer could be asked for a private graph's shared
   memory, the answer of `POST /api/shared-memory/catchup` now gives the reason,
   in `swmError` of the peers or in `hint`.
 - A share into a private context graph that isn't registered on the chain also
