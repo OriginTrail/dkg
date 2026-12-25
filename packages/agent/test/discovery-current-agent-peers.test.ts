@@ -110,6 +110,21 @@ describe('the peers to try for a wallet', () => {
       .resolves.toEqual(['peer-b-dated', 'peer-a-ahead']);
   });
 
+  it('keeps fresh legacy evidence when another subject dates the same peer as stale', async () => {
+    const canonical = buildAgentProfile({
+      peerId: 'peer-a', name: 'first', skills: [], agentAddress: WALLET, lastSeen: ago(30_000),
+    }).quads;
+    const { discovery } = await fixture([
+      ...canonical,
+      { subject: canonical[0]!.subject, predicate: AGENT_DATED_PEER_PREDICATE,
+        object: `"peer-a ${ago(5 * HOUR)}"`, graph: AGENT_REGISTRY_GRAPH },
+      ...peerProfile('peer-a', ago(HOUR)),
+      ...peerProfile('peer-b', ago(60_000)),
+    ]);
+    await expect(discovery.findCurrentAgentPeerIds(WALLET, { limit: 8, nowMs: NOW, staleAfterMs: 2 * HOUR }))
+      .resolves.toEqual(['peer-b', 'peer-a']);
+  });
+
   it('take a peer listed under two subjects at its newest date', async () => {
     const { discovery } = await fixture([
       ...peerProfile('peer-b', ago(2 * HOUR)),
