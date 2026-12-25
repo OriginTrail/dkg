@@ -13,7 +13,11 @@
 //   4. Edge 5 moves too. The Cores know its new address, Edge 6 finds it, and
 //      what Edge 6 shares reaches it. As Edge 5 starts with a list that still
 //      names the old address of Core 4, it has to find that one as well.
-//   5. Both nodes go back to their usual ports, also when a step has failed.
+//   5. Both nodes go back to their usual ports, also when a step has failed, and
+//      on SIGINT or SIGTERM.
+//
+// A part ends at its first failed connection check: the ones after it would only
+// use up their waits as well, and the time to go back would be missing.
 //
 // How the others find a node here: over the relay (node 1) on which every
 // node of a devnet holds a place. The one that looks still knows the relay
@@ -68,36 +72,49 @@ async function view(node, other) {
   return { connected, ports, why: `node ${node} is ${connected ? '' : 'not '}connected to node ${other} and knows it under the ports [${ports}]` };
 }
 
-/** Waits until a node is connected to another one and knows its present port, and no longer the port `gone`. */
-const knowsPresentPort = (node, other, gone) => until(async () => {
+/** The ports each moved node got, in their order. */
+const given = new Map();
+/** The ports a node has had in this run and no longer has. */
+const formerPorts = node => [usualPort(node), ...given.get(node) ?? []].filter(port => port !== portOf(node));
+
+/** Waits until a node is connected to another one and knows its present port, and no longer any port of `gone`. */
+const knowsPresentPort = (node, other, gone = []) => until(async () => {
   const { connected, ports, why } = await view(node, other);
-  return { ok: connected === true && ports.includes(portOf(other)) && !ports.includes(gone), why: `${why}; it listens on ${portOf(other)}` };
+  return { ok: connected === true && ports.includes(portOf(other)) && !ports.some(port => gone.includes(port)), why: `${why}; it listens on ${portOf(other)}` };
 }, MOVE_WAIT);
 
 /** Has a node connect to another one of which it gets nothing but the peer ID. */
-const connectByPeerId = (node, other) => until(async () => {
+const connectByPeerId = (node, other, everyMs) => until(async () => {
   const answer = await devnet.api(node, 'POST', '/api/connect', { peerId: ids[other].peerId });
   return { ok: answer.status === 200 && answer.json?.connected === true, why: `node ${node} to node ${other}: ${brief(answer)}` };
-}, MOVE_WAIT);
+}, MOVE_WAIT, everyMs);
+
+/** The nodes this run has stopped and not yet started again on their usual port. */
+const away = new Set();
+/** Ends a running devnet.sh when a signal stops this script. */
+const halt = new AbortController();
+const devnetSh = (...args) => devnet.devnetSh(args.map(String), {}, 300_000, { signal: halt.signal });
 
 async function stop(node) {
   const ports = [devnet.nodePorts(node)[0], portOf(node)];
-  const { status, output } = await devnet.devnetSh(['stop-node', String(node)]);
+  away.add(node);
+  const { status, output } = await devnetSh('stop-node', node);
   const open = ports.filter(port => devnet.listening(port));
   if (status !== 0 || open.length > 0) throw new Error(`node ${node} did not stop (exit ${status}, open ports: [${open}]): ${output.slice(-300)}`);
 }
 
-/** Throws unless a node announces the port of its config.json, and not the port `other`. */
-async function announces(node, other) {
+/** Throws unless a node announces the port of its config.json, and none it had before. */
+async function announces(node) {
   const { multiaddrs } = await devnet.ask(node, 'GET', '/api/status');
   const ports = directPorts(multiaddrs);
-  if (!ports.includes(portOf(node)) || ports.includes(other)) throw new Error(`node ${node} announces the ports [${ports}], and its config.json has ${portOf(node)}`);
+  if (!ports.includes(portOf(node)) || ports.some(port => formerPorts(node).includes(port))) throw new Error(`node ${node} announces the ports [${ports}], and its config.json has ${portOf(node)}`);
 }
 
 /** Starts a node with the port in its config.json, which devnet.sh leaves as it is. */
 async function start(node) {
-  const { status, output } = await devnet.devnetSh(['restart-node', String(node)]);
+  const { status, output } = await devnetSh('restart-node', node);
   if (status !== 0) throw new Error(`node ${node} did not start: ${output.slice(-300)}`);
+  if (portOf(node) === usualPort(node)) away.delete(node);
 }
 
 function setPort(node, port) {
@@ -106,11 +123,38 @@ function setPort(node, port) {
   writeFileSync(join(devnet.nodeDir(node), 'config.json'), JSON.stringify({ ...config, listenPort: port }, null, 2));
 }
 
-/** Each moved node and the port it got. */
-const moved = new Map();
+/**
+ * After a signal: every node that is away gets its usual port and starts.
+ * Synchronous, so that nothing else goes on meanwhile. All ports come first, so
+ * that they are right even when a start is cut short. The runner allows 300 s.
+ */
+function putBack() {
+  const nodes = [...away];
+  const step = (what, work) => {
+    try { work(); console.log(`  ${what}`); } catch (error) { console.log(`  not done: ${what}: ${error?.message ?? error}`); }
+  };
+  for (const node of nodes) step(`node ${node} is set to its usual port`, () => setPort(node, usualPort(node)));
+  for (const node of nodes) {
+    step(`node ${node} is started`, () => {
+      const { status, output } = devnet.devnetShSync(['restart-node', String(node)], 90_000);
+      if (status !== 0) throw new Error(`exit ${status}: ${output.slice(-300)}`);
+    });
+  }
+}
+// `on` and not `once`: a second signal must not end the script while it puts the nodes back.
+for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+  process.on(signal, () => {
+    console.log(`stopped by ${signal}`);
+    halt.abort();
+    putBack();
+    process.exit(code);
+  });
+}
+
 function sparePort() {
+  const taken = [...given.values()].flat();
   for (let port = usualPort(1) + 200; port < usualPort(1) + 220; port++) {
-    if (![...moved.values()].includes(port) && !devnet.listening(port)) return port;
+    if (!taken.includes(port) && !devnet.listening(port)) return port;
   }
   throw new Error('no free port for a node to move to');
 }
@@ -119,13 +163,16 @@ function sparePort() {
  * Stops a node and starts it on another port, while node 6 already looks for
  * it. Node 6 begins before the node is back, because a node that has started
  * also looks for the others itself. Answers with the outcome of that search,
- * which never rejects: { error }, or { logged }, where the log was before it.
+ * which never rejects: { error }, or the { transport, direction } of the first
+ * connection between the two, as the log of node 6 has it.
  */
-async function move(node) {
+async function moveOnce(node) {
   const others = without(NODES, node);
-  await devnet.connect(SEEKER, node);
+  // The saved address of a node is always the one with its usual port.
+  if (given.has(node)) await connectByPeerId(SEEKER, node);
+  else await devnet.connect(SEEKER, node);
   const port = sparePort();
-  moved.set(node, port);
+  given.set(node, [...given.get(node) ?? [], port]);
   await stop(node);
   await until(async () => {
     const views = await Promise.all(others.map(other => view(other, node)));
@@ -133,19 +180,33 @@ async function move(node) {
   }, MOVE_WAIT);
   setPort(node, port);
   const logged = devnet.logSize(SEEKER);
-  const search = connectByPeerId(SEEKER, node).then(() => ({ logged }), error => ({ error }));
+  const opened = new RegExp(`Connection opened: ${ids[node].peerId.slice(-8)} transport=(\\w+) dir=(\\w+)`);
+  const search = connectByPeerId(SEEKER, node, 1000).then(() => until(() => {
+    const [line, transport, direction] = opened.exec(devnet.logSince(SEEKER, logged)) ?? [];
+    return { ok: line !== undefined, transport, direction, why: `the log of node ${SEEKER} names no connection to node ${node}` };
+  }, 10, 500)).catch(error => ({ error }));
   await start(node);
-  await announces(node, usualPort(node));
+  await announces(node);
   return search;
 }
 
+/**
+ * Moves a node, and once more to a further port if it reached node 6 before
+ * node 6 reached it: that is no fault, but then node 6 had nothing to find.
+ */
+async function move(node) {
+  const first = await moveOnce(node);
+  if (first.direction !== 'inbound') return first;
+  console.log(`  node ${node} connected to node ${SEEKER} first, so it moves once more`);
+  return moveOnce(node);
+}
+
 /** Node 6 itself opened the connection to the moved node, and has learned its new port. */
-async function found(node, { logged, error }) {
+async function found(node, { error, transport, direction }) {
   if (error) throw error;
-  const opened = new RegExp(`Connection opened: ${ids[node].peerId.slice(-8)} transport=(\\w+) dir=(\\w+)`).exec(devnet.logSince(SEEKER, logged));
-  if (opened?.[2] !== 'outbound') throw new Error(`node ${SEEKER} did not open the first connection itself: ${opened?.[0] ?? 'its log names none'}`);
+  if (direction !== 'outbound') throw new Error(`in two moves node ${SEEKER} never opened the first connection itself; the last one was ${transport} and ${direction}`);
   await knowsPresentPort(SEEKER, node);
-  return `the first connection was ${opened[1]}`;
+  return `the first connection was ${transport}`;
 }
 
 /** A message from one node is in the list of the other, once. */
@@ -184,20 +245,24 @@ async function publishNeedingEveryCore() {
   return { name: done.name, seen: `identities ${confirmed.join(', ')}, attempt ${attempts}` };
 }
 
+/** A check without which the rest of its part makes no sense: when it fails, the part ends. */
+async function needed(name, work) {
+  if (!await check(name, work)) throw new Error(`it ended at the failed check "${name}"`);
+}
+
 async function coreMoves() {
   let search;
-  const started = await check(`node ${CORE} stops, is gone for every other node, and starts on another port`, async () => {
+  await needed(`node ${CORE} stops, is gone for every other node, and starts on another port`, async () => {
     search = await move(CORE);
     return `port ${portOf(CORE)} instead of ${usualPort(CORE)}`;
   });
-  if (!started) throw new Error('without a moved Core there is nothing more to check');
+  await needed(`node ${SEEKER} finds the moved Core by its peer ID and learns the new address`, () => found(CORE, search));
   for (const node of without(CORES, CORE)) {
-    await check(`node ${node} is connected to the moved Core and knows its new address only`, async () => {
-      await knowsPresentPort(node, CORE, usualPort(CORE));
+    await needed(`node ${node} is connected to the moved Core and knows its new address only`, async () => {
+      await knowsPresentPort(node, CORE, formerPorts(CORE));
     });
   }
-  await check(`node ${SEEKER} finds the moved Core by its peer ID and learns the new address`, () => found(CORE, search));
-  await check(`a message from node ${SEEKER} reaches the moved Core`, () => messageArrives(SEEKER, CORE));
+  await needed(`a message from node ${SEEKER} reaches the moved Core`, () => messageArrives(SEEKER, CORE));
 
   let published;
   try {
@@ -217,44 +282,49 @@ async function coreMoves() {
 
 async function edgeMoves() {
   let search;
-  const started = await check(`node ${EDGE} stops, is gone for every other node, and starts on another port`, async () => {
+  await needed(`node ${EDGE} stops, is gone for every other node, and starts on another port`, async () => {
     search = await move(EDGE);
     return `port ${portOf(EDGE)} instead of ${usualPort(EDGE)}`;
   });
-  if (!started) throw new Error('without a moved Edge there is nothing more to check');
-  await check(`node ${EDGE}, whose list names the old address of node ${CORE}, is connected to it and knows the new one`, async () => {
-    const listed = directPorts((devnet.nodeConfig(EDGE).bootstrapPeers ?? []).filter(address => address.endsWith(ids[CORE].peerId)));
-    if (listed.length !== 1 || listed[0] === portOf(CORE)) throw new Error(`its list names the ports [${listed}] for node ${CORE}, which listens on ${portOf(CORE)}: no old address to test with`);
-    await connectByPeerId(EDGE, CORE);
-    await knowsPresentPort(EDGE, CORE);
-  });
-  for (const node of CORES) {
-    await check(`node ${node} is connected to the moved Edge and knows its new address only`, async () => {
-      await knowsPresentPort(node, EDGE, usualPort(EDGE));
+  await needed(`node ${SEEKER} finds the moved Edge by its peer ID and learns the new address`, () => found(EDGE, search));
+  for (const node of without(CORES, CORE)) {
+    await needed(`node ${node} is connected to the moved Edge and knows its new address only`, async () => {
+      await knowsPresentPort(node, EDGE, formerPorts(EDGE));
     });
   }
-  await check(`node ${SEEKER} finds the moved Edge by its peer ID and learns the new address`, () => found(EDGE, search));
-  await check(`a message from node ${SEEKER} reaches the moved Edge`, () => messageArrives(SEEKER, EDGE));
+  await needed(`a message from node ${SEEKER} reaches the moved Edge`, () => messageArrives(SEEKER, EDGE));
   await check(`what node ${SEEKER} shares reaches the moved Edge`, async () => {
     const next = asset(`share-${stamp}`);
     await shareOne({ client: await devnet.client(SEEKER), ...next });
     await holds(EDGE, next.name, 'shared-working-memory');
   });
+  // The two moved nodes come last: neither has seen the other at its new address.
+  await needed(`node ${EDGE}, whose list names the old address of node ${CORE}, is connected to it and knows the new one`, async () => {
+    const listed = directPorts((devnet.nodeConfig(EDGE).bootstrapPeers ?? []).filter(address => address.endsWith(ids[CORE].peerId)));
+    if (listed.length !== 1 || listed[0] === portOf(CORE)) throw new Error(`its list names the ports [${listed}] for node ${CORE}, which listens on ${portOf(CORE)}: no old address to test with`);
+    await connectByPeerId(EDGE, CORE);
+    await knowsPresentPort(EDGE, CORE);
+  });
+  await needed(`node ${CORE} is connected to the moved Edge and knows its new address only`, async () => {
+    await knowsPresentPort(CORE, EDGE, formerPorts(EDGE));
+  });
 }
 
 /** Every moved node back on its usual port, whatever happened before, and known there by all others. */
 async function moveBack() {
-  const nodes = [...moved.keys()];
+  const nodes = [...given.keys()];
   if (nodes.length === 0) throw new Error('no node had moved');
   await everyStep(nodes.map(node => async () => {
     setPort(node, usualPort(node));
     await start(node);
   }));
-  await everyStep(NODES.map(node => () => announces(node, moved.get(node))));
-  await everyStep(nodes.flatMap(node => without(NODES, node).map(other => async () => {
-    await connectByPeerId(other, node);
-    await knowsPresentPort(other, node, CORES.includes(other) ? moved.get(node) : undefined);
-  })));
+  await everyStep(NODES.map(node => () => announces(node)));
+  for (const node of nodes) {
+    for (const other of without(NODES, node)) {
+      await connectByPeerId(other, node);
+      await knowsPresentPort(other, node, CORES.includes(other) ? formerPorts(node) : []);
+    }
+  }
 }
 
 console.log('=== A Core moves to another address ===');
