@@ -19,7 +19,7 @@ export const M0_ACCEPTANCE_ROWS = Object.freeze([
   commandRow('public-swm-policy-parity', 'Public SWM policy parity', [
     'test:m1:rfc64-public-swm-parity',
   ]),
-  commandRow('finalized-public-vm', 'Finalized public VM', [
+  commandRow('finalized-public-vm', 'Finalized public catalog', [
     '--filter',
     '@devnet/rfc64-gate2-multi-asset-completeness',
     'live:public-vm',
