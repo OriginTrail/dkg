@@ -40,6 +40,12 @@
  * kept out then. The wallet that claimed the job goes on claiming, so nothing would hold the job
  * back: its next retry waits as long as the refused wallet does. Several jobs can wait for the same
  * registration, so a refusal during that wait joins it, and only one after it doubles the wait.
+ * When only the TRAC for the registration deposit is missing, the job waits in the same way but no
+ * wallet is kept out: the named wallet may still pay for other jobs.
+ *
+ * What other wallets pay for says nothing about the named wallet. So a job refused for that wallet's
+ * gas spends a retry only once that wallet itself has paid for a publication since, and a job that
+ * waits for the deposit spends none: both keep waiting until the wallet is topped up.
  *
  * State is in memory. After a restart a wallet that is still short is refused once more before
  * it is kept out again; the refused job itself keeps its retry schedule in the store.
@@ -93,6 +99,14 @@ interface WalletFundingRecord {
   cameBack?: { readonly cooldownMs: number; readonly at: number };
   reading?: WalletReading;
   pendingRead?: Promise<void>;
+  /** When the last publication of this wallet known to have reached the chain was sent. */
+  paidAt?: number;
+}
+
+/** What a job was refused for: the wallet the refusal named, if any, and whether only its TRAC for a deposit was missing. */
+interface JobRefusal {
+  readonly named?: string;
+  readonly forDeposit: boolean;
 }
 
 export class AsyncLiftWalletFunding {
@@ -100,6 +114,8 @@ export class AsyncLiftWalletFunding {
   private readonly wallets = new Map<string, WalletFundingRecord>();
   /** When the last publication known to have reached the chain was sent, by any wallet. */
   private lastPaidAt = 0;
+  /** The last refusal of each job that waits for its next try. */
+  private readonly refusedJobs = new Map<string, JobRefusal>();
 
   constructor(private readonly options: {
     readonly readBalances?: AsyncLiftWalletBalanceReader;
@@ -135,8 +151,13 @@ export class AsyncLiftWalletFunding {
    * wallet the refusal names is kept out, by default the claiming one. Returns the time before which
    * the job must not run again: `0` when the claiming wallet's own wait paces it.
    */
-  recordRefusal(claimedBy: string, error: unknown): number {
-    const named = walletNamedByRefusal(error);
+  recordRefusal(claimedBy: string, error: unknown, jobId?: string): number {
+    const { wallet: named, forDeposit } = walletNamedByRefusal(error);
+    if (jobId !== undefined) this.refusedJobs.set(jobId, { named, forDeposit });
+    if (named !== undefined && forDeposit) {
+      const deposit = `deposit of ${named}`;
+      return this.joinRunningWait(deposit, error) ?? this.startWait(deposit, error).until;
+    }
     const claimantRefused = named === undefined || named.toLowerCase() === claimedBy.toLowerCase();
     if (claimantRefused) {
       this.keepOut(claimedBy, error);
@@ -158,8 +179,21 @@ export class AsyncLiftWalletFunding {
     return running.until;
   }
 
-  /** Keep this wallet out of claims for its next wait. Returns when that wait ends. */
+  /** Keep this wallet out of claims for its next wait, and read what it holds. Returns when that wait ends. */
   private keepOut(walletId: string, error: unknown): number {
+    const exclusion = this.startWait(walletId, error);
+    const carried = exclusion.balancesAtRefusal;
+    this.read(walletId, (balances) => {
+      exclusion.balancesAtRefusal = {
+        native: carried?.native ?? balances.native,
+        trac: carried?.trac ?? balances.trac,
+        pca: balances.pca ?? null,
+      };
+    });
+    return exclusion.until;
+  }
+
+  private startWait(walletId: string, error: unknown): WalletExclusion {
     const now = this.options.now();
     const wallet = this.walletRecord(walletId);
     // A wallet outside the queue never claims, so nothing else ends its exclusion.
@@ -179,30 +213,31 @@ export class AsyncLiftWalletFunding {
     wallet.excluded = exclusion;
     wallet.cameBack = undefined;
     wallet.reading = undefined;
-    this.read(walletId, (balances) => {
-      exclusion.balancesAtRefusal = {
-        native: carried?.native ?? balances.native,
-        trac: carried?.trac ?? balances.trac,
-        pca: balances.pca ?? null,
-      };
-    });
-    return exclusion.until;
+    return exclusion;
   }
 
-  /** A publication reached the chain, so some wallet could pay for it when it was sent. */
-  recordPayment(sentAt: number | undefined): void {
+  /** A publication reached the chain, so the wallet that signed it could pay for it when it was sent. */
+  recordPayment(sentAt: number | undefined, paidBy?: string): void {
     this.lastPaidAt = Math.max(this.lastPaidAt, sentAt ?? 0);
+    if (paidBy === undefined) return;
+    const wallet = this.walletRecord(paidBy);
+    wallet.paidAt = Math.max(wallet.paidAt ?? 0, sentAt ?? 0);
   }
 
   /**
    * #3639 — does running this failed job again spend one of its retries? Only a refusal for funds can
    * be free, and only until another publication is paid for after the retry that followed the job's
-   * previous refusal. A restart forgets the payment, which leaves the next refusal free.
+   * previous refusal. For a refusal that names a wallet, that wallet has to be the one that paid, and
+   * a missing deposit is free throughout. A restart forgets the refusal and the payments, which leaves
+   * the next retry free.
    */
-  spendsRetry({ failure, retries, timestamps }: PersistedFailedJob): boolean {
+  spendsRetry({ jobId, failure, retries, timestamps }: PersistedFailedJob): boolean {
+    const refusal = this.refusedJobs.get(jobId);
+    this.refusedJobs.delete(jobId);
     if (failure.code !== 'insufficient_funds') return true;
-    return retries.lastRetryReason === 'insufficient_funds'
-      && this.lastPaidAt >= (timestamps.lastRetriedAt ?? Infinity);
+    if (!refusal || refusal.forDeposit) return false;
+    const paidAt = refusal.named === undefined ? this.lastPaidAt : this.walletRecord(refusal.named).paidAt ?? 0;
+    return retries.lastRetryReason === 'insufficient_funds' && paidAt >= (timestamps.lastRetriedAt ?? Infinity);
   }
 
   /** Start one reading for this wallet unless one is pending; the claim waits for it (`false`). */
@@ -329,17 +364,22 @@ function balancesCarriedByRefusal(error: unknown, walletId: string): AsyncLiftWa
   return undefined;
 }
 
-/** The wallet a refusal names as the one that could not pay; the chain adapter names it for a registration. */
-function walletNamedByRefusal(error: unknown): string | undefined {
+/**
+ * The wallet a refusal names as the one that could not pay, and whether only its TRAC for the deposit
+ * was missing; the chain adapter says both for a registration.
+ */
+function walletNamedByRefusal(error: unknown): { wallet?: string; forDeposit: boolean } {
   for (const current of errorChain(error)) {
     try {
-      const named = (current as { refusedWalletAddress?: unknown }).refusedWalletAddress;
-      if (typeof named === 'string' && named !== '') return named;
+      const { refusedWalletAddress, refusedForDeposit } = current as { refusedWalletAddress?: unknown; refusedForDeposit?: unknown };
+      if (typeof refusedWalletAddress === 'string' && refusedWalletAddress !== '') {
+        return { wallet: refusedWalletAddress, forDeposit: refusedForDeposit === true };
+      }
     } catch {
       // An unreadable refusal names no wallet.
     }
   }
-  return undefined;
+  return { forDeposit: false };
 }
 
 function* errorChain(error: unknown): Generator<unknown> {

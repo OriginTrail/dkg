@@ -538,4 +538,21 @@ describe('a refusal that names the wallet it was for', () => {
     now += EVIDENCE_TTL;
     expect(g.funding.recordRefusal('w1', naming('0xpayer')) - now).toBe(BASE);
   });
+
+  it('paces the job and keeps no wallet out when only the TRAC for a deposit is missing', async () => {
+    const g = gate();
+    const missing = Object.assign(naming('0xPAYER'), { refusedForDeposit: true });
+    // Also for the wallet that claimed the job: it may still pay for others.
+    expect(g.funding.recordRefusal('0xpayer', missing)).toBe(1_000_000 + BASE);
+    expect(g.funding.recordRefusal('w1', missing)).toBe(1_000_000 + BASE);
+    g.advance(BASE);
+    expect(g.funding.recordRefusal('w1', missing)).toBe(1_000_000 + 3 * BASE);
+    await g.settle();
+    expect(g.funding.mayClaim('0xpayer')).toBe(true);
+    expect(g.funding.mayClaim('w1')).toBe(true);
+    expect(g.reads).toEqual([]);
+    // Missing gas is another shortage with a wait of its own, and that one does keep the wallet out.
+    expect(g.funding.recordRefusal('w1', naming('0xpayer'))).toBe(1_000_000 + 2 * BASE);
+    expect(g.funding.mayClaim('0xpayer')).toBe(false);
+  });
 });

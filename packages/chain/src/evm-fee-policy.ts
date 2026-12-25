@@ -21,6 +21,7 @@
 import { Transaction, type ethers } from 'ethers';
 import { applyTransactionFeeCap } from './evm-fee-cap.js';
 import type { EvmSigner } from './evm-signer.js';
+import { explainGasEstimateFailure } from './gas-estimate-funds.js';
 
 const GWEI = 1_000_000_000n;
 
@@ -226,9 +227,11 @@ export async function prepareTransactionWithFees(
   // operator cap already (validated against the base fee read): ethers estimates gas with
   // these fees, and the RPC checks them against the balance and the base fee.
   const priced = await priceTransactionRequest(signer.provider, populated, floor);
-  const filled = await signer.populateTransaction(maxFeePerGasWei === undefined
+  const request = maxFeePerGasWei === undefined
     ? priced.transaction
-    : applyTransactionFeeCap(priced.transaction, maxFeePerGasWei, priced.baseFeePerGas));
+    : applyTransactionFeeCap(priced.transaction, maxFeePerGasWei, priced.baseFeePerGas);
+  const filled = await signer.populateTransaction(request)
+    .catch(async (error: unknown) => { throw await explainGasEstimateFailure(error, signer, request); });
   if (maxFeePerGasWei === undefined) return filled;
   let baseFeePerGas = priced.baseFeePerGas;
   if (baseFeePerGas === undefined && filled.maxFeePerGas !== null && filled.maxFeePerGas !== undefined) {
