@@ -9,18 +9,19 @@ const isNotReady = (error: unknown): boolean => error instanceof DkgHttpError &&
 /**
  * Read an entity from each scope. A shared memory that is not ready yet, shortly
  * after a start, is left out where working memory is read beside it, with a note
- * to add to the answer. On its own, its error stands.
+ * to add to the answer, and is asked `once`. On its own, its error stands.
  */
 export async function readEntityScopes<Scopes extends readonly object[], Result>(
   scopes: Scopes,
-  read: (scope: Scopes[number]) => Promise<Result>,
+  read: (scope: Scopes[number], once: boolean) => Promise<Result>,
 ): Promise<{ results: Result[]; note: string }> {
   let note = '';
   const results = await Promise.all((scopes as readonly Scopes[number][]).map(async (scope) => {
+    const canBeLeftOut = scopes.length > 1 && 'graphSuffix' in scope;
     try {
-      return [await read(scope)];
+      return [await read(scope, canBeLeftOut)];
     } catch (error) {
-      if (scopes.length === 1 || !('graphSuffix' in scope) || !isNotReady(error)) throw error;
+      if (!canBeLeftOut || !isNotReady(error)) throw error;
       note = SHARED_MEMORY_LEFT_OUT;
       return [];
     }

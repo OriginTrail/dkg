@@ -23,4 +23,6 @@ export interface DkgQueryOptions {
    * See `packages/query/src/query-engine.ts QueryOptions.minTrust`.
    */
   minTrust?: 'SelfAttested' | 'Endorsed' | 0 | 1;
+  /** Kept in the client: ask once, even if the node answers "try again shortly". */
+  once?: boolean;
 }
