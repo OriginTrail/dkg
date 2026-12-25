@@ -9,7 +9,7 @@ import { resolve } from 'node:path';
  *
  * Standalone config (out of the root vitest projects): it needs a running
  * devnet, stops the chain's mining for up to a minute at a time, pauses the
- * devnet's Blazegraph container and adds a seventh node for a while, so it
+ * devnet's Blazegraph container and adds a seventh node until its end, so it
  * runs alone. Everything is put back at the end.
  *
  * Preconditions:
