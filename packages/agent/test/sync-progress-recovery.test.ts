@@ -26,7 +26,7 @@ const ran = (result: Partial<DurableRecoverySlice['result']>, decision: DurableR
   { result: { ...createIncompleteDurableSyncResult(), ...result }, decision, admission: 'work-started' });
 
 /** One node's recovery runner. Its sync slots are free unless `slots.free` says otherwise. */
-function node(options: { peers?: string[]; backedOff?: string[] } = {}) {
+function node(options: { peers?: string[]; backedOff?: string[]; exactFails?: () => void } = {}) {
   const store = new MemorySyncCheckpointStore();
   const runner = new DurableRecoveryRunner();
   const slots = { free: true };
@@ -76,6 +76,10 @@ function node(options: { peers?: string[]; backedOff?: string[] } = {}) {
       isSyncCapable: async () => true,
       executeSlice: async (peerId) => slice(graph, peerId),
       executeExactSlice: async () => {
+        if (options.exactFails) {
+          options.exactFails();
+          return exactRecoveryActionOutcome(createFailedPeerDurableSyncResult(), true, 'work-started');
+        }
         syncProgressUsage.recordAssetStored(graph);
         return exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), complete: true }, true, 'work-started');
       },
@@ -194,6 +198,38 @@ describe('graphs recovering', () => {
     // Finding it complete ends that, and is no progress of its own.
     await recover('g', 'done');
     expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 0 });
+  });
+
+  it.each(['short', 'denied', 'rejected', 'fails'] as const)('counts a graph when the first peer ends like this and the next one finds no slot: %s', async (step) => {
+    const { recover, slots } = node({ peers: ['peer-aaaaaaaa', 'peer-bbbbbbbb'] });
+    const lines = await twoLines(async () => {
+      slots.free = true;
+      expect((await recover('g', () => { slots.free = false; }, step)).outcome).toBe('deferred');
+    });
+    expect(stuck(...lines)).toBe(true);
+    slots.free = true;
+    await recover('g', 'done');
+    await vi.advanceTimersByTimeAsync(LINE_MS);
+    await recover('g', 'done');
+    expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 0 });
+  });
+
+  it('counts a graph whose request for missing assets failed before it found no slot', async () => {
+    const { recover, slots } = node({ exactFails: () => { slots.free = false; } });
+    expect((await recover('g', 'missing')).outcome).toBe('deferred');
+    expect(recovering()).toBe(1);
+  });
+
+  it('does not count a graph that waits for a slot after a peer answered for it, or was not asked', async () => {
+    const { recover, slots } = node({ peers: ['peer-aaaaaaaa', 'peer-bbbbbbbb'] });
+    const close = () => { slots.free = false; };
+    for (const [graph, ...steps] of [
+      ['answered', close, 'reads'], ['failed first', 'fails', close, 'reads'], ['not asked', close, 'excluded'],
+    ] as Array<[string, ...Array<Step | (() => void)>]>) {
+      slots.free = true;
+      expect((await recover(graph, ...steps)).outcome).toBe('deferred');
+    }
+    expect(recovering()).toBe(0);
   });
 
   it('does not count a complete graph while a check of it reads held content or changes peers', async () => {

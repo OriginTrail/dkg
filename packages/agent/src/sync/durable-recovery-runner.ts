@@ -248,6 +248,8 @@ export class DurableRecoveryRunner {
     let slices = 0;
     /** A slice worked with a peer or failed at it: an end short of the boundary says something about the graph. */
     let peerAsked = false;
+    /** A peer failed or refused, and none has moved the graph on since. */
+    let peerFailed = false;
     let lastPeerId: string | undefined;
     let lastDiagnostics = recoveryActionDiagnostics(createIncompleteDurableSyncResult());
     let safeOffset = 0;
@@ -268,7 +270,8 @@ export class DurableRecoveryRunner {
       outcome: DurableRecoveryExecutionOutcome,
     ): DurableRecoveryExecution => {
       owner.settle();
-      if (peerAsked && (outcome === 'no-progress' || outcome === 'incompatible')) {
+      // A wait for a sync slot says nothing about the graph; a peer that failed before it does.
+      if (outcome === 'deferred' ? peerFailed : peerAsked && (outcome === 'no-progress' || outcome === 'incompatible')) {
         syncProgressUsage.recordRecoveryShort(contextGraphId, true, deps.inRecoveryScope);
       }
       for (const continuation of metaContinuations.values()) {
@@ -403,6 +406,7 @@ export class DurableRecoveryRunner {
       if (exact.admission === 'local-admission-deferred') return deferredAction(exact.diagnostics);
       const selectionComplete = exact.selection === 'complete';
       fetchPolicy.recordExact(selectionComplete);
+      peerFailed = !selectionComplete;
       if (selectionComplete) {
         attemptedWithoutProgress.clear();
       } else {
@@ -442,7 +446,8 @@ export class DurableRecoveryRunner {
       }
       const result = round.result;
       if (round.admission === 'local-admission-deferred') return deferredAction(recoveryActionDiagnostics(result));
-      peerAsked ||= round.admission === 'work-started' || (result.failedPeers ?? 0) > 0;
+      const asked = round.admission === 'work-started' || (result.failedPeers ?? 0) > 0;
+      peerAsked ||= asked;
       const after = deps.checkpointStore.get(checkpointKey);
       resume.recordSlice({ peerId: action.peerId, checkpointKey, after,
         rejection: round.decision.resumeRejection, candidate: seed?.kind === 'candidate' ? seed.boundary : undefined });
@@ -503,6 +508,7 @@ export class DurableRecoveryRunner {
         case 'partial-progress':
           fetchPolicy.recordRound(round.decision, checkpointAdvanced || manifestRebound);
           attemptedWithoutProgress.clear();
+          peerFailed = false;
           incompatiblePeers.delete(action.peerId);
           deps.logInfo(
             `Durable recovery partial-progress for "${contextGraphId}" via ${action.peerId.slice(-8)}: safeOffset=${safeOffset}; scheduling one continuation after releasing admission`,
@@ -514,6 +520,7 @@ export class DurableRecoveryRunner {
             return { diagnostics: recoveryActionDiagnostics(result), next: 'continue', accounting: 'unchanged' };
           }
           attemptedWithoutProgress.add(action.peerId);
+          peerFailed ||= asked;
           if (step.kind === 'incompatible') incompatiblePeers.add(action.peerId);
           return { diagnostics: recoveryActionDiagnostics(result), next: 'next-peer', accounting: 'failure' };
       }

@@ -126,7 +126,7 @@ This node is catching up: it stored thousands of Knowledge Assets in both interv
 
 - **One long transfer.** It can run for up to 11 minutes and stores nothing until its data has arrived. With few sync slots, all other graphs wait for it. Look at the third line.
 - **No free sync slot.** With `durable_deferrals` above zero, the graphs may only be waiting. Look at `sync-global` pressure for the work that holds the slots.
-- **Peers that refuse or fail.** A graph that every peer refuses to serve to this node stays in `graphs_recovering` for as long as the node is subscribed to it. So does a complete graph whose last check failed at every peer, until a check succeeds, and a graph with stored assets when only peers without that graph are left. The rest of the node can be fine.
+- **Peers that refuse or fail.** A graph that every peer refuses to serve to this node stays in `graphs_recovering` for as long as the node is subscribed to it. So does a complete graph whose last check failed at every peer it asked, until a check succeeds, and a graph with stored assets when only peers without that graph are left. The rest of the node can be fine.
 - **Data in the older format,** which is not kept as one graph per Knowledge Asset. It is not counted in `assets_stored`, so a graph with such data can load without showing progress.
 
 The warning `Sync for context graph "…" from … failed: …` names the graph, the peer and the reason.
@@ -135,7 +135,7 @@ One graph can also be stuck while the node stores assets for others. If `graphs_
 
 | Field | Meaning |
 | --- | --- |
-| `graphs_recovering` | Graphs that the node could not confirm as complete, read when the line is written: the last attempt asked at least one peer and ended early, or a running attempt has stored assets and is not done. A graph is complete when the node holds everything that the answering peer lists for it. |
+| `graphs_recovering` | Graphs that the node could not confirm as complete, read when the line is written: the last attempt asked at least one peer and ended early, or a running attempt has stored assets and is not done. An attempt that ended because no sync slot was free counts only when a peer failed or refused before that. A graph is complete when the node holds everything that the answering peer lists for it. |
 | `graphs_reached` | Graphs confirmed as complete after durable sync had stored something for them. |
 | `assets_stored`, `stored_graphs` | Knowledge Assets that durable sync stored and the node did not hold in that version, and their graphs. Reading again what the node already holds does not count. |
 | `durable_deferrals`, `deferred_graphs` | Times a sync of Verifiable Memory was put off because no sync slot was free, and the graphs. A waiting graph asks again at least every 75 seconds, and each time counts. Checks of complete graphs wait here too. |
