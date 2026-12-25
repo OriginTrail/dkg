@@ -155,6 +155,19 @@ describe('Blazegraph confirmed bulk publication', () => {
     } finally { await store.close(); }
   });
 
+  it('reports a group that the server refused as not stored', async () => {
+    // Two spellings of one value: the group goes out as a single update, whose answer is the only sign of success.
+    const graphQuads = ['1', '01'].map(value => ({ ...members[0]!.graphQuads[0]!,
+      object: `"${value}"^^<http://www.w3.org/2001/XMLSchema#integer>` }));
+    const fetcher = vi.fn(async () => new Response('refused', { status: 500 }));
+    vi.stubGlobal('fetch', fetcher);
+    const store = new BlazegraphStore('http://fixture.invalid/sparql');
+    try {
+      await expect(store.replaceAssetGroup([{ ...members[0]!, graphQuads }])).rejects.toThrow('(500)');
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally { await store.close(); }
+  });
+
   it.each(['http-error', 'deadline'] as const)('preserves success when cleanup fails: %s', async failure => {
     const request = vi.fn().mockResolvedValueOnce(new Response(''))
       .mockResolvedValueOnce(new Response(''))

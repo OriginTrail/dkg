@@ -96,6 +96,19 @@ describe('verifiable-memory read-both deduplicates mirrored triples (#1270)', ()
 
     expect(result.bindings).toEqual([{ name: '"Finalization Chain Draft"' }]);
   });
+
+  it('keeps a published and a shared row that hold one value in different columns', async () => {
+    const store = new OxigraphStore();
+    await store.insert([q(ENTITY, NAME, '"same"', ROOT), q(ENTITY, TYPE, '"same"', `${ROOT}/_shared_memory`)]);
+
+    const { bindings } = await new DKGQueryEngine(store).query(
+      `SELECT ?name ?type WHERE { { ?s <${NAME}> ?name } UNION { ?s <${TYPE}> ?type } }`,
+      { contextGraphId: CG, includeSharedMemory: true },
+    );
+
+    expect(bindings).toHaveLength(2);
+    expect(bindings).toEqual(expect.arrayContaining([{ name: '"same"' }, { type: '"same"' }]));
+  });
 });
 
 describe('CONSTRUCT and DESCRIBE answer with every statement once', () => {
