@@ -20,7 +20,12 @@ import { DKGAgent, agentFromPrivateKey } from '../src/index.js';
 import { buildAgentProfile } from '../src/profile.js';
 import { signAgentDelegation } from '../src/auth/agent-delegation.js';
 import { joinDelegationScope } from '../src/dkg-agent-helpers.js';
-import { SIGNED_DELEGATION_PREDICATE, SIGNED_PEER_WALLET_TTL_MS } from '../src/private-graph-member-proof.js';
+import {
+  MAX_SIGNED_DELEGATIONS_PER_MEMBER, SIGNED_DELEGATION_PREDICATE, SIGNED_PEER_WALLET_TTL_MS, encodeSignedDelegation, provenDelegatees,
+  signedPeerWalletsOf,
+} from '../src/private-graph-member-proof.js';
+import type { ContextGraphMetaRecord } from '../src/internal/context-graph-meta-record.js';
+import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from '../src/private-roster-version.js';
 import { Rfc64CatalogAccessPolicyRegistryV1 } from '../src/rfc64/catalog-access-policy-v1.js';
 import { signedDelegationQuads } from './_helpers/signed-delegation.js';
 
@@ -53,6 +58,7 @@ interface Internals {
   getCgMeta(id: string): Promise<{ allowedAgents: string[]; revokedAgents: string[]; creators: string[]; curators: string[] }>;
   localApprovedAgentByCG: Map<string, string>;
   readRequesterJoinRequestState: unknown;
+  readRfc64PrivateRosterVersionV1(id: string): Promise<string>;
   contextGraphMetaProjection: { markDirty(id: string): void };
   buildSyncRequest(id: string, offset: number, limit: number, swm: boolean, peerId: string): Promise<Uint8Array>;
 }
@@ -120,6 +126,10 @@ async function authorized(
 
 const rootRow = (id: string, predicate: string, value: string): Quad => ({
   subject: contextGraphDataGraphUri(id), predicate, object: `"${value}"`, graph: contextGraphMetaGraphUri(id),
+});
+
+const listVersion = (id: string, value: string): Quad => ({
+  ...rootRow(id, RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1, ''), object: `"${value}"^^<http://www.w3.org/2001/XMLSchema#integer>`,
 });
 
 /** The rows older versions store for a delegation, which carry no signature. */
@@ -344,6 +354,36 @@ describe('a delegation its agent signed', () => {
   }, 60_000);
 });
 
+describe('the signed delegations read for one member', () => {
+  it('are the newest ones, whatever the case of their subject', async () => {
+    const id = 'many-delegations';
+    const [member, other] = [ethers.Wallet.createRandom(), ethers.Wallet.createRandom()];
+    const scope = joinDelegationScope('mock:31337', id);
+    const issuedAtMs = Date.now() - 60_000;
+    const signed = async (wallet: ethers.HDNodeWallet, age: number) => encodeSignedDelegation(await signAgentDelegation({
+      agentAddress: wallet.address, agentPrivateKey: wallet.privateKey, issuedAtMs: issuedAtMs - age, scope, delegateePeerId: `peer-${age}`,
+    }));
+    const oldestFirst = await Promise.all(Array.from(
+      { length: MAX_SIGNED_DELEGATIONS_PER_MEMBER + 4 }, (_, index) => signed(member, MAX_SIGNED_DELEGATIONS_PER_MEMBER + 3 - index),
+    ));
+    const prefix = `did:dkg:agent-delegation:${id}:`;
+    const meta = {
+      id, allowedAgents: [member.address, other.address], participantAgents: [], revokedAgents: [],
+      delegations: [
+        { uri: `${prefix}${member.address}`, signed: oldestFirst.slice(0, 10) },
+        { uri: `${prefix}${member.address.toLowerCase()}`, signed: oldestFirst.slice(10) },
+        { uri: `${prefix}${other.address.toLowerCase()}`, signed: [await signed(other, 0)] },
+      ],
+    } as unknown as ContextGraphMetaRecord;
+
+    const proven = provenDelegatees(meta, 'mock:31337', 'delegateePeerId');
+
+    expect(proven.get(member.address.toLowerCase())).toEqual(
+      Array.from({ length: MAX_SIGNED_DELEGATIONS_PER_MEMBER }, (_, age) => `peer-${age}`));
+    expect(proven.get(other.address.toLowerCase())).toEqual(['peer-0']);
+  });
+});
+
 describe('a sync request the wallet of a member signed', () => {
   it('names the wallet of its peer for that graph, for a limited time', async () => {
     const id = 'signed-request-binding';
@@ -516,6 +556,40 @@ describe('the member list of a private graph on a replica', () => {
       [rootRow(id, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, ethers.Wallet.createRandom().address)], { fromPeerId: REMOTE_PEER });
     expect(await node.isPrivateContextGraph(id)).toBe(true);
     expect(await authorized(node, ethers.Wallet.createRandom(), id)).toBe(false);
+  }, 60_000);
+
+  it('has the version its curator gave it; a newer one in another page asks the curator', async () => {
+    const id = 'replica-list-version';
+    const curator = ethers.Wallet.createRandom();
+    const { node, askCurator } = await replica(id, curator.address);
+    const page = async (value: string) => {
+      await node.insertSyncedQuadsAndInvalidateListCache([listVersion(id, value)], { fromPeerId: REMOTE_PEER });
+      return { held: await node.readRfc64PrivateRosterVersionV1(id), asked: askCurator.mock.calls.length };
+    };
+    expect(await page('1000')).toEqual({ held: '0', asked: 1 });
+
+    expect(await authorized(node, curator, id)).toBe(true);
+    expect(await page('1000')).toEqual({ held: '1000', asked: 1 });
+
+    signedPeerWalletsOf(node).note(id, REMOTE_PEER, ethers.Wallet.createRandom().address);
+    expect(await page('1000')).toEqual({ held: '1000', asked: 1 });
+    expect(await page('999')).toEqual({ held: '1000', asked: 1 });
+    expect(await page('none')).toEqual({ held: '1000', asked: 1 });
+    expect(await page('1001')).toEqual({ held: '1000', asked: 2 });
+  }, 60_000);
+
+  it('gets its next version from the curator\'s own node, whatever other pages say', async () => {
+    const id = 'curator-list-version';
+    const { agent, node } = await privateGraph(id, false);
+    await agent.inviteAgentToContextGraph(id, ethers.Wallet.createRandom().address);
+    const first = BigInt(await node.readRfc64PrivateRosterVersionV1(id));
+    expect(first).toBeGreaterThan(0n);
+
+    await node.insertSyncedQuadsAndInvalidateListCache([listVersion(id, '9999999999999')], { fromPeerId: REMOTE_PEER });
+    expect(await node.readRfc64PrivateRosterVersionV1(id)).toBe(String(first));
+
+    await agent.inviteAgentToContextGraph(id, ethers.Wallet.createRandom().address);
+    expect(BigInt(await node.readRfc64PrivateRosterVersionV1(id))).toBeGreaterThan(first);
   }, 60_000);
 
   it('leaves the list of a public graph as it was', async () => {
