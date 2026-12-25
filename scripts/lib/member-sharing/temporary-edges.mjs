@@ -104,12 +104,20 @@ export class TemporaryEdges {
     }
   }
 
-  /** Why a node number cannot be used: its folder exists, or its API or libp2p port is in use. */
+  /**
+   * Why a node number cannot be used: its folder exists, or its libp2p port is
+   * in use. A number whose API port alone is in use gets another one, and is
+   * taken only when there is none.
+   */
   slotTaken(number) {
-    if (existsSync(this.devnet.nodeDir(number))) return 'its folder exists';
-    for (const port of this.devnet.nodePorts(number)) {
-      if (this.devnet.listening(port)) return `port ${port} is in use`;
-    }
+    const { devnet } = this;
+    if (existsSync(devnet.nodeDir(number))) return 'its folder exists';
+    const [apiPort, libp2pPort] = devnet.nodePorts(number);
+    if (devnet.listening(libp2pPort)) return `port ${libp2pPort} is in use`;
+    if (!devnet.listening(apiPort)) return null;
+    const spare = devnet.giveSpareApiPort(number);
+    if (spare === null) return `port ${apiPort} is in use, and no other API port is free`;
+    this.log.note(`node${number} gets API port ${spare}: ${apiPort} is in use`);
     return null;
   }
 

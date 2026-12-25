@@ -682,12 +682,26 @@ devnet_chain_config_block() {
 EOCHAIN
 }
 
+# The API port of a node: the apiPort of its config.json (addnode can give a
+# node another one, DEVNET_ADDNODE_API_PORT), else API_PORT_BASE + num - 1.
+node_api_port() {
+  local config="$DEVNET_DIR/node$1/config.json" port=""
+  if [ -f "$config" ]; then
+    port=$(NODE_CONFIG="$config" node -e '
+      const { apiPort } = JSON.parse(require("fs").readFileSync(process.env.NODE_CONFIG, "utf8"));
+      if (Number.isInteger(apiPort)) process.stdout.write(String(apiPort));
+    ' 2>/dev/null || true)
+  fi
+  echo "${port:-$((API_PORT_BASE + $1 - 1))}"
+}
+
+# Usage: create_node_config <num> [api port, instead of API_PORT_BASE + num - 1]
 create_node_config() {
   local node_num="$1"
   local node_dir="$DEVNET_DIR/node${node_num}"
   mkdir -p "$node_dir"
 
-  local api_port=$((API_PORT_BASE + node_num - 1))
+  local api_port="${2:-$((API_PORT_BASE + node_num - 1))}"
   local libp2p_port=$((LIBP2P_PORT_BASE + node_num - 1))
   local key_idx=$((node_num - 1))
   local node_role="edge"
@@ -1256,7 +1270,8 @@ start_node() {
 
   # Wait for API to be ready — relay node (1) gets extra time since first boot
   # compiles Solidity contracts which is CPU-intensive.
-  local api_port=$((API_PORT_BASE + node_num - 1))
+  local api_port
+  api_port=$(node_api_port "$node_num")
   local auth_token=""
   local -a auth_args=()
   if [ -f "$DEVNET_DIR/node1/auth.token" ]; then
@@ -2152,7 +2167,7 @@ sweep_ports_for_devnet() {
   local -a ports=("$HARDHAT_PORT")
   local i
   for i in $(seq 1 "$NUM_NODES"); do
-    ports+=("$((API_PORT_BASE + i - 1))")
+    ports+=("$(node_api_port "$i")")
     ports+=("$((LIBP2P_PORT_BASE + i - 1))")
   done
 
@@ -2241,7 +2256,8 @@ cmd_status() {
     [ -d "$node_dir" ] || continue
     local node_num
     node_num=$(basename "$node_dir" | sed 's/node//')
-    local api_port=$((API_PORT_BASE + node_num - 1))
+    local api_port
+    api_port=$(node_api_port "$node_num")
     local pidfile="$node_dir/devnet.pid"
     local pid=""
 
@@ -2304,6 +2320,9 @@ cmd_clean() {
 # Usage: devnet.sh addnode <num> [core|edge]
 #   DEVNET_ADDNODE_CONFIG_OVERRIDES='{"key": value, ...}'  config.json members
 #                                   to set before the node's first start
+#   DEVNET_ADDNODE_API_PORT=<port>  the node's API port, instead of
+#                                   API_PORT_BASE + num - 1; every later
+#                                   command reads it from the node's config.json
 cmd_addnode() {
   local node_num="${2:-}"
   local role="${3:-core}"
@@ -2323,6 +2342,13 @@ cmd_addnode() {
     core|edge) ;;
     *) echo "[devnet] role must be 'core' or 'edge'"; exit 1 ;;
   esac
+  local api_port="${DEVNET_ADDNODE_API_PORT:-}"
+  if [ -n "$api_port" ]; then
+    if ! [[ "$api_port" =~ ^[1-9][0-9]{3,4}$ ]] || [ "$api_port" -lt 1024 ] || [ "$api_port" -gt 65535 ]; then
+      echo "[devnet] DEVNET_ADDNODE_API_PORT must be a whole number from 1024 to 65535; node${node_num} was not started"
+      exit 1
+    fi
+  fi
   local hardhat_pid
   hardhat_pid=$(refresh_hardhat_pidfile || true)
   if [ -z "$hardhat_pid" ]; then
@@ -2350,7 +2376,7 @@ cmd_addnode() {
     esac
     printf '%s\n' "${DEVNET_ADDNODE_MARK_TEXT:-}" > "$DEVNET_DIR/node${node_num}/$DEVNET_ADDNODE_MARK_NAME"
   fi
-  DEVNET_NODE_ROLE_OVERRIDE="$role" create_node_config "$node_num"
+  DEVNET_NODE_ROLE_OVERRIDE="$role" create_node_config "$node_num" "$api_port"
 
   # A test that needs the new node to differ from the first second it runs
   # (the addresses it announces, for one: what a peer has once learnt about a
