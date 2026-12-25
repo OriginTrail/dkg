@@ -40,7 +40,7 @@ function setup(t, { missing = [], fail = {}, first = 'exit 0' } = {}) {
 function launch(dir, overrides = {}) {
   const env = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, RESULTS_DIR: join(dir, 'results'), NUM_NODES: '1', NODE_HEALTH_WAIT_SEC: '0', FIXTURE_DOWN: join(dir, 'down-nodes') };
   for (const key of ['SOAK_ONLY', 'SKIP_SOAK', 'SKIP_UI', 'SKIP_PROBES', 'SKIP_RFC38_EXTRAS', 'SKIP_RFC49', 'SKIP_REGRESSIONS', 'SKIP_UPGRADE', 'FAIL_FAST', 'DEVNET_DIR', 'API_PORT_BASE', 'ONLY_SUITES',
-    'SOAK_RS_SECONDS', 'SOAK_SWM_CYCLES', 'SOAK_SWM_SETTLE_S', 'SOAK_LIBP2P_CYCLES', 'SOAK_SKIP_RESTART']) delete env[key];
+    'SOAK_RS_SECONDS', 'SOAK_SWM_CYCLES', 'SOAK_SWM_SETTLE_S', 'SOAK_LIBP2P_CYCLES', 'SOAK_SKIP_RESTART', 'SUITE_LIMIT_SECONDS', 'DEVNET_CANCEL_GRACE_SECONDS']) delete env[key];
   const child = spawn('bash', [join(dir, 'scripts/devnet-comprehensive.sh')], { env: { ...env, ...overrides } });
   let stdout = '', stderr = '';
   child.stdout.on('data', c => stdout += c); child.stderr.on('data', c => stderr += c);
@@ -243,9 +243,12 @@ echo "[part] WARN: 5 ciphertexts missing" > "$dir/part.log"; echo "WARNINGS=3" >
   assert.equal((await launch(dir, { SKIP_SOAK: '1' }).done).status, 0);
   const [suite, ...others] = matchingReports(dir).suites;
   assert.deepEqual([...suite.warnings].sort(), expected);
+  // A pass with a part that did not run says so, in both reports and at the end of the run.
+  assert.equal(suite.result, 'PASS'); assert.equal(suite.notRun, 1); assert.equal(report(dir).partsNotRun, 1);
   assert.ok(others.every(s => s.warnings.length === 0));
   const markdown = readFileSync(join(dir, 'results/REPORT.md'), 'utf8');
   assert.match(markdown, /### v10-rc-validation: 3\n\n```\n/);
+  assert.match(markdown, /\*\*Suites with parts not run\*\*: v10-rc-validation \(1\)/);
   assert.match(markdown, /\[WARN\] slow node/);
 
   // A plain local run, where nobody sets RESULTS_DIR.
@@ -408,6 +411,48 @@ test('cancellation bounds an unresponsive suite and preserves signal exit', asyn
   assert.equal(alive(suitePid), false, 'unresponsive suite is reaped before runner exits');
   assert.match(result.stdout, /Cleanup grace expired/);
   assert.equal(matchingReports(dir).outcome, 'INCONCLUSIVE');
+});
+
+// A suite that hangs with a child of its own, and one after it.
+const TWO_SUITES = { ONLY_SUITES: 'v10-rc-validation node-ui-smoke', SUITE_LIMIT_SECONDS: '2', DEVNET_CANCEL_GRACE_SECONDS: '1' };
+const hangs = (onTerm) => `trap '${onTerm}' TERM
+bash -c 'trap "" TERM; echo $$ > "$CHILD_PID_FILE"; while :; do sleep 0.2; done' &
+while :; do sleep 0.2; done`;
+function childOf(t, dir) {
+  const file = join(dir, 'child.pid');
+  const pid = () => Number(readFileSync(file, 'utf8').trim());
+  t.after(() => { try { if (alive(pid())) process.kill(pid(), 'SIGKILL'); } catch {} });
+  return { file, pid };
+}
+
+test('a suite that hangs is stopped at its limit with all it started, and the next one runs', async t => {
+  const dir = setup(t, { first: hangs('echo cleaned up; exit 0') });
+  const child = childOf(t, dir);
+  const result = await launch(dir, { ...TWO_SUITES, CHILD_PID_FILE: child.file }).done;
+  assert.equal(result.status, 1, result.stderr);
+  const receipt = matchingReports(dir);
+  assert.deepEqual(receipt.suites.map(s => s.result), ['CANCELLED', 'PASS']);
+  assert.match(receipt.suites[0].note, /^stopped at its time limit of 1 min$/);
+  assert.equal(receipt.interrupted, false); assert.equal(receipt.selectionOutcome, 'INCONCLUSIVE');
+  assert.match(readFileSync(join(dir, 'results/v10-rc-validation.log'), 'utf8'), /cleaned up/, 'it can put the devnet back first');
+  assert.equal(alive(child.pid()), false, 'its child is gone, although that one ignores SIGTERM');
+});
+
+test('a suite that is stopped at its limit and leaves a node down ends the run', async t => {
+  const dir = setup(t, { first: hangs('echo 1 > "$FIXTURE_DOWN"; exit 0') });
+  const child = childOf(t, dir);
+  const result = await launch(dir, { ...TWO_SUITES, CHILD_PID_FILE: child.file }).done;
+  assert.equal(result.status, 1, result.stderr);
+  const { suites } = matchingReports(dir);
+  assert.deepEqual(suites.map(s => s.result), ['CANCELLED', 'NOT_RUN']);
+  assert.match(suites[0].note, /^stopped at its time limit of 1 min; left down: node1$/);
+  assert.match(result.stdout, /The network doesn't answer completely/);
+});
+
+test('a suite that ends before its limit keeps its own exit code', async t => {
+  const dir = setup(t, { first: 'sleep 1; exit 7' });
+  assert.equal((await launch(dir, { ...TWO_SUITES, SUITE_LIMIT_SECONDS: '60' }).done).status, 1);
+  assert.deepEqual(matchingReports(dir).suites.map(s => s.result), ['FAIL:7', 'PASS']);
 });
 
 test('preflight failure preserves exit 2 and incomplete matching reports', async t => {

@@ -200,6 +200,11 @@
       "about": "Old shares leave every node on every kind of store, published assets stay. Adds a node 7 with the embedded store, and removes the old shares of all nodes" },
     { "id": "absent-member", "minutes": 12,
       "about": "Members of a private graph who were away get the shares, approvals and updates they missed, and a removed member gets nothing new. Adds a node 7" },
+    { "id": "public-cg-sync-proof", "script": "devnet/public-cg-sync-proof/proof.mjs",
+      "env": { "DEVNET_DIR": "${DEVNET_DIR}", "API_PORT_BASE": "${API_PORT_BASE}", "LIBP2P_PORT_BASE": "10001", "NUM_NODES": "6", "RESILIENCE": "1" }, "minutes": 10,
+      "about": "Who subscribes a public graph gets its shares and published assets, before and after they were made, with the author offline, and after a time away. Stops and restarts nodes 1 and 6" },
+    { "id": "public-cg-sync-fixes", "script": "devnet/public-cg-sync-proof/verify-fixes.mjs", "env": { "DEVNET_DIR": "${DEVNET_DIR}", "API_PORT_BASE": "${API_PORT_BASE}" }, "minutes": 2,
+      "about": "A shared Markdown document arrives with its content, and a curator publishes what a member shared" },
     { "id": "conviction-emission-bell", "minutes": 1,
       "about": "How the emission of a conviction account is spread over its lock" },
     { "id": "subscription-persist-restart", "minutes": 2,
@@ -260,6 +265,7 @@
       "about": "A seller, two buyers and their settlement. Moves the chain's clock over two epochs, so it is the last one" }
   ],
   "elsewhere": {
+    "devnet/query-catalog-kamstrup/run.mjs": "Needs the query catalog and the helper scripts of another repository next to this one (KAMSTRUP_ROOT), which the workflow doesn't have. Start it by hand with pnpm test:devnet:kamstrup-query-catalog.",
     "test:gate0:rfc64-persistence-lifecycle": "Runs on Windows, where it matters most, in rfc64-inventory-windows.yml. Its own tests also run on Linux in ci.yml.",
     "test:gate1:rfc64-public-open-harness": "Runs in ci.yml with the agent's tests, so for every pull request that touches the agent."
   }

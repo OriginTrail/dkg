@@ -122,6 +122,7 @@
     "test:devnet:managed-oxigraph-caller-abort": "vitest run --config devnet/storage-ack-store-outage/vitest.config.ts -t 'a caller abort does not restart a healthy server'",
     "test:devnet:rfc64-evidence": "vitest run --config devnet/_bootstrap/vitest.evidence.config.ts",
     "typecheck:devnet:rfc64-evidence": "tsc --project devnet/_bootstrap/tsconfig.evidence.json",
+    "typecheck:devnet:harnesses": "node scripts/typecheck-devnet-harnesses.mjs",
     "typecheck:devnet:suites": "tsc --project devnet/tsconfig.json",
     "test:devnet:v10-rs-prune": "vitest run --config devnet/v10-rs-prune/vitest.config.ts",
     "test:devnet:v10-rs-wallet-rotation": "vitest run --config devnet/v10-rs-wallet-rotation/vitest.config.ts",

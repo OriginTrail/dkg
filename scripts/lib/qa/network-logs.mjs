@@ -7,7 +7,10 @@ import { createInterface } from 'node:readline';
 
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
 const LOG_FILE = /\.(?:log(?:\.\d+)?|jsonl|md|txt)$|^(?:REPORT|PLAN)\.json$/;
+// Files of a node with such a name hold keys. A log keeps its place whatever it is called: suites have names like
+// v10-rs-wallet-rotation, and every line that is copied is masked.
 const KEY_FILE = /token|wallet|keystore|delegators|secret/i;
+const PLAIN_LOG = /\.log(?:\.\d+)?$/;
 // Stores, snapshots and binaries: large, and no logs.
 const NOT_LOGS = new Set(['oxigraph', 'swm-public-snapshots', 'node_modules', 'releases']);
 const SECRET_NAME = /private|secret|mnemonic|token|password|seed/i;
@@ -89,12 +92,15 @@ async function copyMasked(source, target, mask) {
   await once(out, 'finish');
 }
 
-/** Copies every log under `roots` ({ name: directory }) to `target`/<name>. Returns how many. */
+/**
+ * Copies every log under `roots` ({ devnet: the nodes' own folder, run: what the job wrote }) to `target`/<name>. Returns how many.
+ */
 export async function saveLogs(roots, target, mask) {
   let count = 0;
   for (const [name, root] of Object.entries(roots)) {
     for (const file of files(root)) {
-      if (!LOG_FILE.test(basename(file)) || KEY_FILE.test(basename(file))) continue;
+      const base = basename(file);
+      if (!LOG_FILE.test(base) || (name === 'devnet' && KEY_FILE.test(base) && !PLAIN_LOG.test(base))) continue;
       // Characters that an artifact's file names may not hold.
       await copyMasked(file, join(target, name, file.slice(root.length + 1).replace(/[":<>|*?\r\n]/g, '_')), mask);
       count++;

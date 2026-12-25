@@ -284,9 +284,9 @@ a skip flag.
 
 The workflow **Network tests** (`.github/workflows/network-tests.yml`) builds once
 and then runs every suite on a fresh six-node devnet of its own, up to 15 at the
-same time. All 83 suites take about an hour and three quarters (estimated, not
-measured yet); the 35 of a release run take about an hour side by side and about
-three and a half hours in a row. The nightly calls it on
+same time. All suites took about 40 minutes on 25 December 2026, plus 8 for the build.
+How many suites and networks there are, and how long they take in a row by the times in
+the list, comes from `scripts/lib/qa/devnet-suites.mjs jobs` (see below). The nightly calls it on
 `testnet-canary` with the word `night` (see
 [the nightly profile](../../../docs/ci-nightly-profile.md#devnet-suites)). Start it
 by hand for a branch or tag:
@@ -299,10 +299,18 @@ gh workflow run network-tests.yml --ref main -f suites=none -f in_a_row=true
 gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
 ```
 
+What such a run would start, with its networks and minutes (`SUITES` takes the same
+words as `suites` above):
+
+```bash
+SUITES=all TIMES=1 IN_A_ROW=true node scripts/lib/qa/devnet-suites.mjs jobs \
+  | jq -r 'length as $n | "\($n) networks", (.[] | "\(.minutes) min  \(.name): \(.suites | length)")'
+```
+
 - **One suite several times** (`times`, up to 10) tells a flake from a defect: the
-  table says how often it passed. One run starts at most 80 networks: all suites once
-  need 70 and the run in a row one more; the suites of a release run need 22, so they
-  can run three times.
+  table says how often it passed. One run starts at most as many networks as `MAX_JOBS`
+  in `scripts/lib/qa/devnet-suites.mjs` says: enough for all suites once and the run in
+  a row, or for the suites of a release run three times.
 - **In a row** (`in_a_row`) runs all suites on one network: first
   `devnet-comprehensive.sh` with everything but the upgrade suite, then the extras
   marked `inARow`, and the upgrade suite last: it replaces the network, and the extras
@@ -324,10 +332,12 @@ gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
   recorded is kept with the logs, masked. A job fails when a container is missing; `devnet.sh` alone would go on with
   another store.
 - **The result** is one table on the page of the run: suite, result, minutes,
-  version and commit, and the store of each node. A suite without a result counts
-  as failed, and so does a run in which any job did not end well, whatever its rows
+  version and commit, and the store of each node. The result of a suite also says
+  how many lines of its logs say NOT RUN: a pass with such lines is no full one. A suite
+  without a result counts as failed, and so does a run in which any job did not end well, whatever its rows
   say; in the nightly, that leaves out the suites that only warn. A failure of a suite
-  with a known, not yet corrected fault (`known` in the list) says so. When such a
+  with a known, not yet corrected fault (`known` in the list) says that it may be that
+  one; the log shows which check failed. When such a
   suite passes, the table says that the note can go. "Re-run failed jobs" keeps the
   results of the jobs that passed. The table is kept for 14 days and the logs for 7.
 - **Masked in the logs:** the values in the network's own key and token files; what

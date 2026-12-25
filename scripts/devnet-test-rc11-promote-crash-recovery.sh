@@ -200,7 +200,7 @@ finish_phase() {
 case "${1:-all}" in
   start)
     start_phase
-    log "START PHASE DONE. Whether the job finishes and its triples arrive is NOT RUN yet: run '$0 finish'."
+    log "START PHASE DONE. Whether the job finishes and its triples arrive is for the second half: run '$0 finish'."
     ;;
   finish)
     finish_phase
