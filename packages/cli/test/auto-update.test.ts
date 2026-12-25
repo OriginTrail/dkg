@@ -2030,6 +2030,21 @@ describe('performNpmUpdate', () => {
     expect(swapSlotCalls.length).toBe(0);
   });
 
+  it('an update that stopped before the switch to its slot is installed again and switched to', async () => {
+    mockActiveSlot = 'a';
+    const version = '9.0.0-beta.5';
+    const readOther = readFileImpl;
+    readFileImpl = async (path: any) => (String(path).endsWith('.update-pending.json')
+      ? JSON.stringify({ target: 'b', commit: '', version, ref: `npm:${version}`, createdAt: '2026-01-01T00:00:00.000Z' })
+      : readOther(path));
+
+    expect(await performNpmUpdate(version, () => {})).toBe('updated');
+
+    const installs = getExecCalls().filter((c) => c.cmd.startsWith('npm install'));
+    expect(installs.map((c) => c.cwd)).toEqual(['/tmp/dkg-test/releases/b']);
+    expect(swapSlotCalls).toEqual(['b']);
+  });
+
   it('returns failed when slot swap throws', async () => {
     swapSlotImpl = async () => { throw new Error('EPERM'); };
     const logCalls: string[] = [];
