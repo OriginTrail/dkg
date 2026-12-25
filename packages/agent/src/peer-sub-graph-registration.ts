@@ -59,7 +59,7 @@ import { rememberBounded } from './bounded-map.js';
 import { isBoundedOperationTimeoutError, runBoundedOperation, throwIfOperationAborted } from './bounded-operation.js';
 import { stripLiteral } from './dkg-agent-utils.js';
 import { shouldTriggerDhtWalk } from './p2p/messenger.js';
-import { ownerNodesByWallet, resolutionPeers, type SubGraphLookupPeersAgent } from './sub-graph-lookup-peers.js';
+import { ownerNodesByWallet, resolutionPeers, type SubGraphLookupOwnership, type SubGraphLookupPeersAgent } from './sub-graph-lookup-peers.js';
 import { connectToGraphOwner, type GraphOwnerConnectionPorts } from './swm/relay-only-share-routes.js';
 import { runSyncSingleFlight, syncSingleFlightKey } from './sync-single-flight.js';
 import { isKnownRetryableSyncTransportInterruption } from './sync/error-tags.js';
@@ -321,6 +321,7 @@ interface RememberedMiss {
   readonly at: number;
   readonly forMs: number;
   readonly detail: string;
+  readonly retryable: boolean;
 }
 
 interface PeerSubGraphResolutionState {
@@ -367,7 +368,8 @@ function resolutionStateOf(agent: object): PeerSubGraphResolutionState {
  * Never throws for a peer that cannot be asked, or for running out of its
  * `timeoutMs` (default {@link SUB_GRAPH_RESOLUTION_TIMEOUT_MS}, less in a write
  * request that has less time left), which bounds the whole resolution, also for
- * a write that shares a longer one; the outcome says what was found. A sub-graph that no
+ * a write that shares a longer one; the outcome says what was found, and
+ * `retryable` that the graph's owner has not answered yet. A sub-graph that no
  * peer asked held is not asked for again for
  * {@link SUB_GRAPH_RESOLUTION_MISS_COOLDOWN_MS}, nor for
  * {@link SUB_GRAPH_RESOLUTION_FAILURE_COOLDOWN_MS} after no peer could be asked.
@@ -394,7 +396,7 @@ export function resolveUnregisteredSubGraphFromPeers(
   if (missed !== undefined) {
     const sinceMs = Date.now() - missed.at;
     if (sinceMs < missed.forMs) {
-      return Promise.resolve({ registered: false, detail: `asked ${Math.round(sinceMs / 1000)} s ago: ${missed.detail}` });
+      return Promise.resolve(notRegistered(`asked ${Math.round(sinceMs / 1000)} s ago: ${missed.detail}`, missed.retryable));
     }
   }
   const timeoutMs = options.timeoutMs ?? Math.min(
@@ -411,8 +413,13 @@ export function resolveUnregisteredSubGraphFromPeers(
   return runBoundedOperation(() => resolution, { timeoutMs: timeoutMs + SHARED_RESOLUTION_GRACE_MS, label: 'Sub-graph lookup' })
     .catch((error: unknown) => {
       if (!isBoundedOperationTimeoutError(error)) throw error;
-      return { registered: false, detail: `no peer of the context graph could be asked: ${OUT_OF_TIME}` };
+      return notRegistered(`no peer of the context graph could be asked: ${OUT_OF_TIME}`, true);
     });
+}
+
+/** `retryable`: the graph's owner has not answered yet, so the sub-graph may well exist. */
+function notRegistered(detail: string, retryable: boolean): UnregisteredSubGraphResolution {
+  return { registered: false, detail, ...(retryable ? { retryable } : {}) };
 }
 
 /** One resolution, and what it learned so far: its end keeps that when the time runs out. */
@@ -425,6 +432,7 @@ interface PeerLookup {
   readonly deadline: number;
   /** The nodes of the graph's owner this node knows. */
   owners: readonly string[];
+  ownership: SubGraphLookupOwnership;
   /** The agent phonebook, which may list the owner, is still being fetched. */
   phonebookFetch?: Promise<boolean>;
   readonly asked: Set<string>;
@@ -452,7 +460,7 @@ async function resolveWithinBudget(
   const ctx = createOperationContext('sync');
   const lookup: PeerLookup = {
     agent, state, ctx, contextGraphId, subGraphName, deadline: Date.now() + timeoutMs,
-    owners: [], asked: new Set(), answered: [], lastFailure: '',
+    owners: [], ownership: 'unknown', asked: new Set(), answered: [], lastFailure: '',
   };
   const stopWaiting = waitFor(state, contextGraphId, subGraphName);
   let registered = false;
@@ -478,7 +486,8 @@ async function resolveWithinBudget(
     const detail = `none of the ${answered.length} peer(s) of the context graph asked holds it${ownerNote(lookup)}`;
     // An owner that was not tried is worth a new try soon.
     const forMs = lookup.ownerNotTried ? SUB_GRAPH_RESOLUTION_FAILURE_COOLDOWN_MS : SUB_GRAPH_RESOLUTION_MISS_COOLDOWN_MS;
-    const miss = { at: Date.now(), forMs, detail };
+    const retryable = !ownerAnswered(lookup);
+    const miss = { at: Date.now(), forMs, detail, retryable };
     rememberMiss(state, key, miss);
     // Once the owner is listed there is somebody new to ask: the next try does so at once.
     void phonebookFetch?.then((listed) => {
@@ -489,25 +498,35 @@ async function resolveWithinBudget(
       `Sub-graph "${subGraphName}" of context graph "${contextGraphId}" not found: ${detail} `
       + `(answered: ${answered.map((peerId) => peerId.slice(-8)).join(', ')})`,
     );
-    return { registered: false, detail };
+    return notRegistered(detail, retryable);
   }
+  // Nobody answered, so neither did the owner, unless that is this node.
+  const retryable = lookup.ownership !== 'this-node';
   if (lookup.lastFailure === '' && owners.length === 0) {
-    return { registered: false, detail: 'no peer of the context graph was there to ask' };
+    return notRegistered('no peer of the context graph was there to ask', retryable);
   }
   const lastFailure = lookup.lastFailure || OUT_OF_TIME;
   const detail = `no peer of the context graph could be asked: ${lastFailure}`;
-  rememberMiss(state, key, { at: Date.now(), forMs: SUB_GRAPH_RESOLUTION_FAILURE_COOLDOWN_MS, detail });
+  rememberMiss(state, key, { at: Date.now(), forMs: SUB_GRAPH_RESOLUTION_FAILURE_COOLDOWN_MS, detail, retryable });
   agent.log.warn(ctx, `Could not look up sub-graph "${subGraphName}" of context graph "${contextGraphId}": ${lastFailure}`);
-  return { registered: false, detail };
+  return notRegistered(detail, retryable);
+}
+
+/**
+ * Whether the owner's word is in once peers answered: the owner is among them,
+ * or there is no other owner to wait for (this node owns the graph, or nothing
+ * here says who does).
+ */
+function ownerAnswered({ ownership, owners, answered }: PeerLookup): boolean {
+  return ownership !== 'other' || owners.some((peerId) => answered.includes(peerId));
 }
 
 /** What a refusal says of the owner, when it is not among the peers that answered. */
-function ownerNote({ owners, answered, phonebookFetch, ownerNotTried }: PeerLookup): string {
-  if (phonebookFetch !== undefined) {
-    return '; this node is still looking for the node of the graph\'s owner, so a new try in half a minute can succeed';
-  }
-  if (owners.length === 0 || owners.some((peerId) => answered.includes(peerId))) return '';
-  return `; ${ownerNotTried ? OWNER_NOT_TRIED : OWNER_NOT_REACHED}`;
+function ownerNote(lookup: PeerLookup): string {
+  if (ownerAnswered(lookup)) return '';
+  if (lookup.phonebookFetch !== undefined) return '; this node is still looking for the node of the graph\'s owner';
+  if (lookup.owners.length === 0) return '; this node knows no node of the graph\'s owner';
+  return `; ${lookup.ownerNotTried ? OWNER_NOT_TRIED : OWNER_NOT_REACHED}`;
 }
 
 /**
@@ -531,6 +550,7 @@ async function lookUp(lookup: PeerLookup, signal: AbortSignal): Promise<boolean>
     const selected = await resolutionPeers(agent, contextGraphId, signal);
     lookup.owners = selected.owners;
     unknownOwner = selected.unknownOwner;
+    lookup.ownership = selected.ownership;
     const ownerLeft = unknownOwner !== undefined || selected.owners.some((peerId) => !selected.connected.includes(peerId));
     // A connected peer that does not answer leaves time for the owner.
     const left = deadline - Date.now();
