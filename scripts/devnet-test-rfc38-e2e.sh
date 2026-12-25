@@ -65,6 +65,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=devnet-publish-helpers.sh
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
+# shellcheck source=devnet-privacy-helpers.sh
+source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 HARDHAT_PORT="${HARDHAT_PORT:-8545}"
 API_PORT_BASE=9201
@@ -290,15 +292,7 @@ EOF
 CURATOR_LOG_BASE2=$(wc -l < "$(node_log "$CURATOR_NODE")" 2>/dev/null | tr -d ' ' || echo 0)
 
 log "Outsider calls catchup from curator (expect denial)..."
-OUTSIDER_CATCHUP=$(api_call "$OUTSIDER_NODE" POST /api/shared-memory/catchup "$(cat <<EOF
-{ "contextGraphId": "$CG_ID", "peerId": "$CURATOR_PEER" }
-EOF
-)")
-log "outsider catchup response: $OUTSIDER_CATCHUP"
-
-OUT_TOTAL=$(parse_json "$OUTSIDER_CATCHUP" '.totalInsertedTriples')
-[ -z "$OUT_TOTAL" ] || [ "$OUT_TOTAL" = "0" ] || fail "outsider got $OUT_TOTAL triples — expected 0"
-log "✓ outsider received 0 triples"
+rfc38_outsider_catchup "$OUTSIDER_NODE" "$CG_ID" "$CURATOR_PEER" outsider
 
 log "Polling curator log for denial line..."
 DENIAL_FOUND=0
@@ -464,7 +458,7 @@ log "  Curated CG:        $CG_ID  (onChainId=$ON_CHAIN_ID)"
 log "  Publish:           kaId=$PUBLISH_KC tx=$PUBLISH_TX block=$PUBLISH_BLOCK"
 log "  merkleRoot:        $MERKLE_ROOT"
 log "  Member catchup:    SWM=$MEM_SWM triples / durable=$MEM_DURABLE triples"
-log "  Outsider catchup:  ${OUT_TOTAL:-0} triples (correctly denied)"
+log "  Outsider catchup:  0 triples (correctly denied)"
 log "  Verify-batch:      all published roots actualRoot==expected"
 log "  Tampered verify:   reason=$VB_REASON (correctly rejected)"
 log "  Rejection record:  digest=$RR_DIGEST"
