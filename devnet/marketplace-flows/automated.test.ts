@@ -41,29 +41,31 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ethers } from 'ethers';
 import {
-  createFreshPca,
   detectDevnet,
   readNodeConfig,
   waitFor,
   type DevnetNode,
   type DevnetState,
 } from '../_bootstrap/harness';
+import { roundOfGraphsMs } from '../_bootstrap/published-values';
 import { answerText, COMPLETION_TOKENS, PROMPT_TOKENS, startBackendStub, type BackendStub } from './backend-stub';
 import {
   MARKETPLACE as M,
+  QUICK_SELLER,
   TRAC,
+  accountThatGrants,
   api,
   chat,
   configText,
+  createMarketplaceGraph,
   editMarketplaceBlock,
   marketplaceBlock,
   marketplaceContracts,
   marketplaceFile,
   ok,
+  putConfigsBack,
   receiptsLanded,
   restartNode,
-  restoreConfig,
-  sendPrepared,
   waitForMarketplace,
   warpToEpoch,
   type MarketplaceContracts,
@@ -210,32 +212,7 @@ beforeAll(async () => {
 
   stub = await startBackendStub(['echo-a', 'echo-b'], { 'echo-b': BACKEND_KEY_B });
 
-  const owner = readNodeConfig(GRAPH_OWNER);
-  const created = ok(await api(owner, 'POST', '/api/context-graph/create', {
-    id: MCG,
-    name: `Devnet marketplace ${STAMP}`,
-    description: 'devnet marketplace-flows suite: the Marketplace Context Graph',
-    accessPolicy: 0,
-    publishPolicy: 1,
-    register: true,
-  }), `create ${MCG}`);
-  expect(created.registered, `register ${MCG}: ${JSON.stringify(created)}`).toBe(true);
-  // The other Core Nodes hold the graph too, to sign for the seller's offers. The seller and the buyers subscribe
-  // themselves, as their marketplace starts, once the graph admits them.
-  for (const num of CORES.filter((n) => n !== GRAPH_OWNER && n !== SELLER)) {
-    const node = readNodeConfig(num);
-    // Asked again while the node cannot read the new graph's authority on chain yet (a retryable 503).
-    const subscribed = await waitFor(`node${num} subscribes to ${MCG}`, 120_000, 3_000, async () => {
-      const answer = await api(node, 'POST', '/api/context-graph/subscribe', { contextGraphId: MCG });
-      return answer.status === 503 && answer.json?.retryable === true ? null : answer;
-    });
-    ok(subscribed, `node${num} subscribes to ${MCG}`);
-    await waitFor(`node${num} holds ${MCG} with its on-chain id`, 120_000, 2_000, async () => {
-      const listed = await api(node, 'GET', '/api/context-graph/list');
-      const graph = (listed.json?.contextGraphs ?? []).find((g: any) => g.id === MCG);
-      return graph?.onChainId ? graph : null;
-    });
-  }
+  await createMarketplaceGraph(readNodeConfig(GRAPH_OWNER), MCG, CORES.filter((n) => n !== GRAPH_OWNER && n !== SELLER).map(readNodeConfig));
 }, 300_000);
 
 afterAll(async () => {
@@ -243,16 +220,9 @@ afterAll(async () => {
   if (planSaved) await api(buyer, 'PUT', `${M}/plan`, { renew: false, source: { kind: 'wallet' }, services: [budgetOf(SERVICE_A)] }).catch(() => undefined);
   if (accessKey) await api(buyer, 'POST', `${M}/keys/${accessKey.keyId}/revoke`).catch(() => undefined);
   if (accountKey) await api(accountBuyer, 'POST', `${M}/keys/${accountKey.keyId}/revoke`).catch(() => undefined);
-  for (const [num, text] of savedConfigs) {
-    try {
-      if (configText(num) === text) continue;
-      restoreConfig(num, text);
-      await restartNode(num);
-    } catch (err) {
-      console.warn(`cleanup: could not put node${num} back: ${(err as Error).message}`);
-    }
-  }
   await stub?.close();
+  // Last: it fails when a node could not be put back.
+  await putConfigsBack(savedConfigs);
 }, 900_000);
 
 describe.sequential('the marketplace on devnet nodes', () => {
@@ -260,11 +230,7 @@ describe.sequential('the marketplace on devnet nodes', () => {
     editMarketplaceBlock(SELLER, (block) => ({
       ...block,
       contextGraphId: MCG,
-      seller: {
-        ...block.seller,
-        tickSeconds: 5,
-        landing: { ...block.seller?.landing, baseFeeCeilingGwei: 1_000, lastStretchBaseFeeCeilingGwei: 1_000, completedMarginSeconds: 0 },
-      },
+      seller: { ...block.seller, ...QUICK_SELLER, landing: { ...block.seller?.landing, ...QUICK_SELLER.landing } },
     }));
 
     const tested = ok(await api(seller, 'POST', `${M}/seller/offerings/test`, { setup: setupOf(MODEL_A, 'echo-a') }), 'test call A');
@@ -312,7 +278,8 @@ describe.sequential('the marketplace on devnet nodes', () => {
       expect(saved.restartNeeded).toBe(true);
       await restartNode(node.num);
       await waitForMarketplace(node, { buying: true });
-      const catalog = await waitFor(`node${node.num} lists the service with no epoch`, LISTING_TIMEOUT_MS, 3_000, async () => {
+      // It follows the marketplace's graph only since this start, and may look at all its other graphs before.
+      const catalog = await waitFor(`node${node.num} lists the service with no epoch`, LISTING_TIMEOUT_MS + await roundOfGraphsMs(node), 3_000, async () => {
         const c = await api(node, 'GET', `${M}/catalog`);
         return (c.json?.services ?? []).some((s: any) => s.serviceId === SERVICE_NOW) ? c.json : null;
       });
@@ -330,7 +297,7 @@ describe.sequential('the marketplace on devnet nodes', () => {
       await waitFor(`node${node.num} no longer lists the service with no epoch`, LISTING_TIMEOUT_MS, 3_000, async () =>
         (await catalogOf(node)).services.some((s: any) => s.serviceId === SERVICE_NOW) ? null : true);
     }
-  }, 4 * LISTING_TIMEOUT_MS + 480_000);
+  }, 4 * LISTING_TIMEOUT_MS + 2 * 900_000 + 480_000);
 
   step('1c. in the next epoch the seller lists both services, and both buyers see the offers; a service from the epoch that ended is refused', async () => {
     await warpToEpoch(state, chain.chronos, E + 1);
@@ -400,20 +367,7 @@ describe.sequential('the marketplace on devnet nodes', () => {
   }, 60_000);
 
   step('2c. an account owner grants the account buyer from its own wallet, and the buyer pays from the account', async () => {
-    const pca = await createFreshPca(state, { committedTrac: 50_000n * TRAC });
-    accountId = pca.accountId;
-    const owner = pca.admin;
-    const before = ok(await api(accountBuyer, 'GET', `${M}/accounts/of/${owner.address}`), 'accounts of the owner').accounts;
-    expect(before).toEqual([expect.objectContaining({ accountId: String(accountId), serviceSpending: false, grant: null })]);
-
-    const { endsAt } = ok(await api(accountBuyer, 'GET', `${M}/status`), 'status');
-    const prepared = ok(await api(accountBuyer, 'POST', `${M}/accounts/${accountId}/wallet-grant`, {
-      owner: owner.address, maxCostPerEpoch: String(100n * TRAC), expiresAt: endsAt + 30 * 86_400,
-    }), 'prepare the grant');
-    expect(prepared.transactions.map((t: any) => t.purpose)).toEqual(['service-spending', 'add-buyer']);
-    for (const tx of prepared.transactions) await sendPrepared(owner, state.provider, tx);
-    const granted = ok(await api(accountBuyer, 'GET', `${M}/accounts/of/${owner.address}`), 'accounts of the owner').accounts[0];
-    expect(granted).toMatchObject({ serviceSpending: true, grant: { live: true } });
+    accountId = await accountThatGrants(state, accountBuyer, chain.chronos, E + 1);
     expect(await chain.sss.isGrantActive(accountId, accountBuyerWallet)).toBe(true);
 
     const allowance = await chain.ss.currentWindowAllowance(accountId);

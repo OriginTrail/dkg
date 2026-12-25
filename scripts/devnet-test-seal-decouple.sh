@@ -114,12 +114,23 @@ draft_count() {
   local R; R=$(api "$NODE" GET "/api/knowledge-assets/$1/wm/quads?contextGraphId=$CG")
   [ "$(code_of "$R")" = "200" ] && field "$(body_of "$R")" count
 }
-# swm_has <subject> -> "true"/"false" from shared memory ("" when the read fails).
+# swm_has <subject> -> "true"/"false" from shared memory ("" when it can't be read).
+# On a busy node the graph's own creator may not read its shared memory for some
+# seconds after the graph was registered. /api/query answers that with no rows,
+# as if nothing was there; /api/query/bounded says so, and is asked again for
+# two minutes.
 swm_has() {
-  local R; R=$(api "$NODE" POST /api/query \
-    "{\"contextGraphId\":\"$CG\",\"graphSuffix\":\"_shared_memory\",\"sparql\":\"SELECT ?o WHERE { <$1> ?p ?o } LIMIT 1\"}")
-  [ "$(code_of "$R")" = "200" ] || return 0
-  node -e 'const j=JSON.parse(process.argv[1]);const b=j?.result?.bindings??j?.bindings;if(Array.isArray(b))process.stdout.write(String(b.length>0))' "$(body_of "$R")"
+  local R until=$((SECONDS + 120))
+  while :; do
+    R=$(api "$NODE" POST /api/query/bounded "{\"version\":1,\"contextGraphId\":\"$CG\",\"view\":\"shared-working-memory\",\"maxRows\":10,\"timeoutMs\":2000,\"sparql\":\"SELECT ?o WHERE { <$1> ?p ?o }\"}")
+    case "$(code_of "$R")" in
+      200) break ;;
+      403|503) [ "$SECONDS" -lt "$until" ] && sleep 2 && continue ;;
+    esac
+    log "shared memory of $CG can't be read (HTTP $(code_of "$R")): $(body_of "$R")" >&2
+    return 0
+  done
+  node -e 'const b=JSON.parse(process.argv[1])?.result?.bindings;if(Array.isArray(b))process.stdout.write(String(b.length>0))' "$(body_of "$R")"
 }
 
 # ============================================================================

@@ -16,6 +16,7 @@ set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEVNET_DIR="$SCRIPT_DIR/../.devnet"
 source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
+source "$SCRIPT_DIR/devnet-sharing-helpers.sh"
 
 # Devnet daemon log paths — used by `assert_curator_log` to validate
 # server-side observability of the invite flow. Without these checks
@@ -121,38 +122,17 @@ for a in d.get('agents',[]):
   done
 }
 
-# assert_log_recent <log-path> <since-iso> <expected-pattern> <human-label>
-# Greps for `expected-pattern` in `log-path`, restricted to lines that
-# look like they were written after `since-iso`. Uses awk because the
-# devnet logs interleave bracketed ISO timestamps with un-prefixed
-# multi-line stack traces; we want a "this matched while we were
-# watching" semantic, not "this was ever in the log".
-assert_log_recent() {
-  local log_path="$1" since_iso="$2" pattern="$3" label="$4"
-  if [ ! -f "$log_path" ]; then
-    fail "log file missing: $log_path (label=$label)"
-    return 1
-  fi
-  # Ignore lines older than `since_iso`. The grep is on the FILTERED
-  # window so a stale match from a previous test run can't satisfy us.
+# assert_logged <log-path> <mark> <expected-pattern> <human-label>
+# A line that the node wrote after the mark (see sharing_log_mark).
+assert_logged() {
   local hit
-  hit=$(awk -v since="$since_iso" '
-    # Match either bracketed ISO ([2026-01-…]) or whitespace-prefixed
-    # ISO (2026-01-… …) — both shapes show up in the devnet log mix.
-    match($0, /(\[)?20[0-9]{2}-[0-9]{2}-[0-9]{2}T?[ ][0-9:]{8}/) {
-      ts = substr($0, RSTART, RLENGTH); gsub(/[\[T]/, " ", ts); sub(/^ /, "", ts)
-      if (ts >= since) print
-    }
-  ' "$log_path" | grep -E "$pattern" | head -1)
-  if [ -n "$hit" ]; then
-    ok "log assertion ($label): matched"
-    note "  → $hit"
-    return 0
+  if ! hit=$(sharing_log_wait "$1" "$2" "$3"); then
+    note "last lines of $1:"
+    tail -n 8 "$1" | sed 's/^/    /'
+    fail "log assertion ($4) failed: no new line matches '$3'"
   fi
-  fail "log assertion ($label) failed: pattern '$pattern' not in $log_path since $since_iso"
-  note "  hint: tail of log:"
-  tail -n 8 "$log_path" | sed 's/^/    /'
-  return 1
+  ok "log assertion ($4): matched"
+  note "  → $hit"
 }
 
 list_has_cg() {
@@ -442,10 +422,8 @@ print(json.dumps({
   'curatorPeerId': '$N1_PEER_ID',
 }))
 ")
-# Mark the moment of request submission so subsequent log assertions
-# only consider lines written from this point onward (avoids matching
-# stale entries from prior test runs that re-used the same fixture).
-JOIN_REQUEST_TS=$(date -u +'%Y-%m-%d %H:%M:%S')
+# Only lines that the curator writes from here on count for this request.
+N1_MARK=$(sharing_log_mark "$N1_LOG")
 submit_resp=$(api "$N2" POST "/api/context-graph/$ENC_CG/request-join" "$submit_body")
 note "request-join response: $submit_resp"
 delivered=$(echo "$submit_resp" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('delivered',''))")
@@ -464,30 +442,31 @@ fi
 # the inbound PROTOCOL_JOIN_REQUEST handler in `dkg-agent.ts` (added
 # in PR #448 round-6 along with the wallet-prefix curator fallback).
 hr "Step 4b — assert curator (N1) logged the inbound join request"
-sleep 1   # give the inbound handler a moment to flush
-assert_log_recent "$N1_LOG" "$JOIN_REQUEST_TS" \
+assert_logged "$N1_LOG" "$N1_MARK" \
   "PROTOCOL_JOIN_REQUEST from .* for \"$CG_ID\": accepted" \
-  "curator accepted inbound request" \
-  || fail "curator did not log accepting the join request — silent-NACK regression?"
-assert_log_recent "$N1_LOG" "$JOIN_REQUEST_TS" \
+  "curator accepted inbound request"
+assert_logged "$N1_LOG" "$N1_MARK" \
   "Stored pending join request from .* for \"$CG_ID\"" \
-  "curator persisted the request" \
-  || fail "curator accepted but did not persist — broken store path"
+  "curator persisted the request"
 
 hr "Step 5 — N1 lists pending join requests (expect: 1 for N2)"
-sleep 1  # allow P2P forward + store
-req_resp=$(api "$N1" GET "/api/context-graph/$(python3 -c "import urllib.parse; print(urllib.parse.quote('$CG_ID',safe=''))")/join-requests")
-note "join-requests response: $req_resp"
-found_n2=$(echo "$req_resp" | python3 -c "
+found_n2=no
+for attempt in $(seq 1 20); do
+  req_resp=$(api "$N1" GET "/api/context-graph/$ENC_CG/join-requests")
+  found_n2=$(echo "$req_resp" | python3 -c "
 import sys,json
 d=json.load(sys.stdin)
 reqs=d.get('requests',[])
-print('yes' if any(r.get('agentAddress','').lower()=='$N2_ADDR'.lower() for r in reqs) else 'no')
+print('yes' if any(r.get('agentAddress','').lower()=='$N2_ADDR'.lower() and r.get('status')=='pending' for r in reqs) else 'no')
 ")
+  [ "$found_n2" != yes ] || break
+  sleep 1
+done
+note "join-requests response: $req_resp"
 if [ "$found_n2" = "yes" ]; then
   ok "N1 sees N2's pending request"
 else
-  fail "N1 does not see N2's pending request"
+  fail "N1 does not list N2's pending request after 20 looks: $req_resp"
 fi
 
 hr "Step 6 — N1 approves N2"
