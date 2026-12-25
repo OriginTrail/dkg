@@ -84,7 +84,7 @@ export interface UnregisteredSubGraphResolution {
   readonly registered: boolean;
   /** Why it is not, when it is not; it ends up in the refusal's message. */
   readonly detail?: string;
-  /** Not registered, but the graph's owner has not answered for it yet: a new try can find it. */
+  /** Not registered, but the graph's owner has not answered for it yet and still may: a new try can find it. */
   readonly retryable?: boolean;
 }
 
