@@ -115,6 +115,7 @@ export interface Rfc64CatalogAuthorSignerV1 {
 export type Rfc64OpenCatalogAuthorSignerV1 = Rfc64CatalogAuthorSignerV1;
 
 import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1, RFC64_PRIVATE_ROSTER_VERSION_RADIX_V1, readPrivateRosterGeneration } from './private-roster-version.js';
+import { signedPeerWalletsOf } from './private-graph-member-proof.js';
 
 export interface AcceptOpenContextGraphPolicyInputV1 {
   readonly networkId: NetworkIdV1;
@@ -1719,10 +1720,9 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
 
   /**
    * Resolve a catalog peer from authenticated, Context-Graph-scoped state.
-   * A peer may advertise a generic agent profile after a private transfer has
-   * already begun. That profile need not be the agent approved for this graph.
-   * Prefer the verified delegatee or curator binding, so late profile gossip
-   * cannot change the identity used for catalog authorization mid-transfer.
+   * An agent profile is the peer's own statement and never counts here. The
+   * agent's signed delegation, the approving curator's binding, or the wallet
+   * that signed this peer's sync requests for the graph names the agent.
    */
   async resolveRfc64CatalogRemoteAgentAddressV1(
     this: DKGAgent,
@@ -1768,12 +1768,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       }
     }
 
-    const discovered = (await this.findAgentByPeerId(remotePeerId))
-      ?.agentAddress
-      ?.toLowerCase();
-    return discovered !== undefined && /^0x[0-9a-f]{40}$/u.test(discovered)
-      ? discovered as EvmAddressV1
-      : null;
+    return (signedPeerWalletsOf(this).walletOf(contextGraphId, remotePeerId) ?? null) as EvmAddressV1 | null;
   }
 
   /** Read the newest curator-authored roster generation held in authenticated metadata. */
@@ -4010,9 +4005,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           return token;
         },
         onReconciliationAttemptSuccess: (announcement, token) => {
-          // A retained failed/not-found verified target may later converge
-          // through the ambient lane. Exact retirement must not depend on the
-          // optional attempt-observer bookkeeping still being present.
+          // A retained failed/not-found verified target may later converge through the ambient lane.
+          // Exact retirement must not depend on the optional attempt-observer bookkeeping still being present.
           retireRfc64CatalogTargetAnnouncementV1(this, announcement);
           this.eventBus.emit(DKGEvent.CATALOG_READINESS_CHECK_REQUESTED, {
             contextGraphId: announcement.contextGraphId,
@@ -4071,6 +4065,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           );
         },
         onHeadApplied: (announcement, remotePeerId) => {
+          this.log.info(ctx, `RFC-64 catalog head applied cg=${announcement.contextGraphId} version=${announcement.catalogVersion} from=${remotePeerId.slice(-8)}`);
           const authorAddress = announcement.authorAddress.toLowerCase();
           if (!this.listLocalAgents().some(
             ({ agentAddress }) => agentAddress.toLowerCase() === authorAddress,

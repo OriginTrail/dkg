@@ -74,6 +74,8 @@ const triple = (subject: string, value: string): Quad => (
 const PUBLISHED_CONTENT = [triple('urn:asset:one', 'one'), triple('urn:asset:two', 'two')];
 const PRIVATE_CONTENT = [triple('urn:asset:secret', 'hidden')];
 const DRAFT_CONTENT = [triple('urn:draft:one', 'draft'), triple('urn:draft:two', 'draft-two')];
+/** The same content with its letters `o` escaped. A store gives them back unescaped, the recorded fingerprint does not follow. */
+const respelled = (content: Quad[]) => content.map((quad) => ({ ...quad, object: quad.object.replaceAll('o', String.raw`\u006F`) }));
 /** About 12 MB, above the limits of an exact graph read. */
 const largeContent = (triples: number, literalLength: number) => (
   Array.from({ length: triples }, (_, index) => triple(`urn:large:${index}`, 'x'.repeat(literalLength)))
@@ -322,6 +324,90 @@ describe('confirmed VM below a workspace head of another version', () => {
       await expect(reconcile(chainAtVersionOne(published.message), published.message))
         .resolves.toBe('already-confirmed');
       expect(await storeRows()).toEqual(before);
+    });
+
+    // The head names the copy's own version, but was recorded for rows that this node does not hold. It says
+    // nothing about the copy, and a fetch cannot change that: peers serve the content that is already here.
+    describe.each<[string, (published: Published) => Promise<unknown>]>([
+      ['another spelling of the same content', (published) => stageVersion(published, '1', respelled(PUBLISHED_CONTENT))],
+      ['another draft', (published) => stageVersion(published, '1', DRAFT_CONTENT)],
+      ['a draft with other counts and another private root', (published) => {
+        const secrets = [triple('urn:draft:secret', 'hidden'), triple('urn:draft:secret-two', 'hidden-two')];
+        return stageVersion(published, '1', [...DRAFT_CONTENT, triple('urn:draft:three', 'draft-three')], {
+          privateMerkleRoot: computePrivateRootV10(secrets), privateTripleCount: secrets.length,
+        });
+      }],
+      ['another spelling, with nothing staged any more', async (published) => {
+        await stageVersion(published, '1', respelled(PUBLISHED_CONTENT));
+        await store.dropGraph(published.swmGraph);
+      }],
+    ])('under a head of its own version that was recorded for %s', (_name, stage) => {
+      const headVersion = async () => (await resolveKnowledgeAssetWorkspaceHead({
+        store, graphManager, contextGraphId: CG, kaUal: UAL,
+      }))?.assertionVersion;
+
+      it('at the chain version, and writes nothing', async () => {
+        const published = await publish();
+        const { message } = published;
+        await stage(published);
+        await expect(headVersion()).resolves.toBe('1');
+        const before = await storeRows();
+
+        await expect(reconcile(chainAtVersionOne(message), message)).resolves.toBe('already-confirmed');
+        expect(await storeRows()).toEqual(before);
+        await expectGraphScopedMetadata(`<${DKG}transactionHash> "${message.txHash}"`);
+      });
+
+      it('as sync left it, beside a trusted record of another root', async () => {
+        const published = await publish({ trusted: null });
+        const { message } = published;
+        await replayThroughSync(published);
+        await replaceLocallyTrustedKnowledgeAssetControlEnvelope(
+          store, UAL, { assertionVersion: '1', merkleRoot: ethers.getBytes(OTHER_ROOT) },
+          { accessPolicy: 'ownerOnly', allowedPeers: [], publisherPeerId: '12D3KooWPublisher' },
+        );
+        await stage(published);
+        const before = await storeRows();
+
+        await expect(reconcile(chainAtVersionOne(message), message)).resolves.toBe('already-confirmed');
+        expect(await storeRows()).toEqual(before);
+      });
+
+      it.each<[string, (published: Published) => Promise<unknown>, Partial<VersionView>]>([
+        ['the copy lost a triple', ({ vmGraph }) => store.deleteByPattern({ graph: vmGraph, subject: 'urn:asset:one' }), {}],
+        ['the copy lost its content', ({ vmGraph }) => store.dropGraph(vmGraph), {}],
+        ['the copy is only tentative', () => setMetadata('status', '"tentative"'), {}],
+        ['the copy is served with a wider policy than this node trusts', () => setMetadata('accessPolicy', '"public"'), {}],
+        ['the chain has a newer version of the same root', async () => {}, { rootCount: 2n }],
+        ['the chain view is too old', async () => {}, { blockNumber: HEAD - 1 }],
+      ])('but not when %s', async (_reason, spoil, view) => {
+        const published = await publish();
+        const { message } = published;
+        await stage(published);
+        await spoil(published);
+        const before = await storeRows();
+
+        await expect(reconcile(chainAtVersionOne(message, view), message)).resolves.toBe('no-swm');
+        expect(await storeRows()).toEqual(before);
+      });
+    });
+
+    it('at the version of a head whose content is too large to compare, which stays an error without a healthy copy', async () => {
+      const published = await stageGraph();
+      const { message } = published;
+      const content = largeContent(600, 20_000);
+      const merkleRoot = await replayThroughSync(published, '1', content);
+      await stageVersion(published, '1', content);
+      const settle = () => reconcile(
+        chainAtVersionOne(message, { latestRoot: ethers.hexlify(merkleRoot) }), message, { merkleRoot },
+      );
+      const before = await storeRows();
+
+      await expect(settle()).resolves.toBe('already-confirmed');
+      expect(await storeRows()).toEqual(before);
+
+      await store.deleteByPattern({ graph: published.vmGraph, subject: 'urn:large:0' });
+      await expect(settle()).rejects.toMatchObject({ code: 'NQUADS_BYTE_LIMIT_EXCEEDED' });
     });
 
     it.each<[string, Quad[], string]>([

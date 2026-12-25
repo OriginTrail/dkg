@@ -132,7 +132,7 @@ import {
 } from './context-graph-discovery-options.js';
 export type { DiscoverContextGraphsFromChainOptions } from './context-graph-discovery-options.js';
 import {
-  awaitRfc64LegacySwmPromoteAdmissionV1, endRfc64LegacySwmBoundaryAdmissionWaitsV1, prepareRfc64LateLegacySwmBoundaryV1,
+  awaitRfc64LegacySwmPromoteAdmissionV1, awaitRfc64LegacySwmPublishAdmissionV1, endRfc64LegacySwmBoundaryAdmissionWaitsV1, prepareRfc64LateLegacySwmBoundaryV1,
 } from './rfc64/legacy-swm-boundary-v1.js';
 import { enrichEvmError, buildKnowledgeAssetUal, isContextGraphChainScanPartialError, withRpcRequestContext, type ChainAdapter, type ChainEventLogBinding, type ContextGraphOnChain, type CreateContextGraphParams, type CreateOnChainContextGraphParams, type CreateOnChainContextGraphResult, type TxResult, type V10PublishingConvictionAccountInfo } from '@origintrail-official/dkg-chain';
 import {
@@ -167,7 +167,7 @@ import {
   type WorkspaceAgentRecipient,
   type WorkspaceAgentRecipientResolution,
   type WorkspaceAgentRecipientResolverInput,
-  type WorkspaceSenderKeyEncryptInput, type DurableRootPromotionIdentity,
+  type WorkspaceSenderKeyEncryptInput, type DurableRootMaterializationIdentity, type DurableRootPromotionIdentity,
   type SharedMemoryPublicSnapshotStorageConfig, type WorkspacePublicSnapshotStore,
   DEFAULT_REQUIRED_ACKS, assertionLifecycleAuthorCandidates,
 } from '@origintrail-official/dkg-publisher';
@@ -182,6 +182,7 @@ import {
 import { DKGAgentWallet, type AgentWallet } from './agent-wallet.js';
 import { constructConfiguredChainAdapter } from './configured-chain-adapter.js';
 import { signsThroughExternalSigner } from './external-author-signing.js';
+import { releaseExpiredShare, withExpiredShareReleased, type NamedShare } from './expired-share-release.js';
 import { translateLegacySwmRetirementFence } from './internal/promote/assertion-promote-precommit.js';
 import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
 
@@ -476,6 +477,7 @@ import type { StoreContentFence } from './internal/store-content-fence.js';
 import { createAgentStoreComposition } from './internal/agent-store-composition.js';
 import type { PublishedNamedKaVmLifecycleWriter } from './named-ka-vm-lifecycle.js';
 import { createProjectionMutationObserver } from './internal/projection-mutation-observer.js';
+import { withStoredAssets } from './vm-recovery-missing-assets.js';
 import { catalogPlacementTimingV1 } from './internal/catalog-placement-timing.js';
 import { mapWithConcurrency } from './map-with-concurrency.js';
 import { VmReconcileShutdownTimeoutError } from './vm-reconcile-service.js';
@@ -1515,9 +1517,8 @@ export class DKGAgent extends DKGAgentBase {
     );
     const writePreflightGeneration = new WritePreflightGeneration({ unresolvedWindowMs: config.writePreflightUnresolvedWriteWindowMs });
     const { store: agentStore, publishedLifecycleWriter, ledgerTimestampWriter, heldContent, storageAckCopyCleanupWriter } = createAgentStoreComposition(
-      store, () => agentRef?.invalidateListContextGraphsCache(),
-      withWritePreflightGeneration(createProjectionMutationObserver(() => agentRef?.contextGraphMetaProjection), writePreflightGeneration),
-    );
+      store, () => agentRef?.invalidateListContextGraphsCache(), withStoredAssets(withWritePreflightGeneration(
+        createProjectionMutationObserver(() => agentRef?.contextGraphMetaProjection), writePreflightGeneration), (mutation) => agentRef?.vmReconcileRotationPolicy.noteStored(mutation)));
 
     const publicSnapshotStore = config.publicSnapshotStore ?? (config.publicSnapshotStoreFactory
       ? config.publicSnapshotStoreFactory(agentStore)
@@ -1582,7 +1583,7 @@ export class DKGAgent extends DKGAgentBase {
           await awaitRfc64LegacySwmPromoteAdmissionV1(agentRef, input.contextGraphId, input.kaUal);
         },
       }),
-      resolveDurableRootMaterializationAtomicCompanion: (input) => {
+      resolveDurableRootMaterializationAtomicCompanion: Object.assign((input: Readonly<DurableRootMaterializationIdentity>) => {
         if (resolvedConfig.dataDir === undefined) return;
         if (agentRef === undefined) {
           throw new Error('RFC-64 legacy SWM write-ahead owner is unavailable');
@@ -1594,7 +1595,13 @@ export class DKGAgent extends DKGAgentBase {
           input.shareOperationId,
           input.assertionVersion,
         );
-      },
+      }, {
+        // The staging of a publish waits too, for as long as a request or a queue slot can.
+        awaitAdmission: async (input: Readonly<{ contextGraphId: string; kaUal: string; limitMs?: number }>) => {
+          if (resolvedConfig.dataDir === undefined || agentRef === undefined) return;
+          await awaitRfc64LegacySwmPublishAdmissionV1(agentRef, input.contextGraphId, input.kaUal, input.limitMs);
+        },
+      }),
     });
 
     try {
@@ -3684,6 +3691,9 @@ export class DKGAgent extends DKGAgentBase {
         : undefined;
       return { author, allocateKaNumber };
     };
+    const namedShare = (contextGraphId: string, name: string, author: string, subGraphName?: string): NamedShare => ({
+      publisher: agent.publisher, store: agent.store, config: agent.config, contextGraphId, name, agentAddress: author, subGraphName,
+    });
     function finalize(contextGraphId: string, name: string, opts: PublicFinalizeOptions & WithFinalizeGuard):
       Promise<PublicFinalizeResult & WithFinalizeOutcome>;
     function finalize(contextGraphId: string, name: string, opts?: PublicFinalizeOptions): Promise<PublicFinalizeResult>;
@@ -3716,10 +3726,21 @@ export class DKGAgent extends DKGAgentBase {
           opts?.agentAddress,
           opts?.reservedKaId,
         );
-        return agent.publisher.assertionCreate(contextGraphId, name, author, opts?.subGraphName, {
-          allocateKaNumber, expectedKaNumber,
-          onDisposition: opts?.onDisposition,
-        });
+        return withExpiredShareReleased(namedShare(contextGraphId, name, author, opts?.subGraphName),
+          () => agent.publisher.assertionCreate(contextGraphId, name, author, opts?.subGraphName, {
+            allocateKaNumber, expectedKaNumber,
+            onDisposition: opts?.onDisposition,
+          }));
+      },
+
+      /**
+       * Free the name of a share that is no longer in shared memory because its
+       * time was up. `create`, `pullFrom` and `discard` do this themselves; a
+       * caller that decides by the state of `history` calls it for a name that
+       * is `promoted`. Returns whether the name was freed.
+       */
+      async releaseExpiredShare(contextGraphId: string, name: string, opts?: { subGraphName?: string; agentAddress?: string }): Promise<boolean> {
+        return releaseExpiredShare(namedShare(contextGraphId, name, opts?.agentAddress ?? agentAddress, opts?.subGraphName));
       },
 
       async migrateLegacyRootScopedWorkingMemory(
@@ -3798,18 +3819,29 @@ export class DKGAgent extends DKGAgentBase {
         sourceLayer: 'swm' | 'vm',
         opts?: AssertionPullFromOptions & { agentAddress?: string },
       ): Promise<AssertionPullFromResult> {
-        return agent.publisher.assertionPullFrom(contextGraphId, name, opts?.agentAddress ?? agentAddress, sourceLayer, {
+        const pullAgentAddress = opts?.agentAddress ?? agentAddress;
+        const pull = () => agent.publisher.assertionPullFrom(contextGraphId, name, pullAgentAddress, sourceLayer, {
           ...(opts?.subGraphName !== undefined ? { subGraphName: opts.subGraphName } : {}),
           ...(opts?.recoverExact !== undefined ? { recoverExact: opts.recoverExact } : {}),
           ...(opts?.onConflict !== undefined ? { onConflict: opts.onConflict } : {}),
         });
+        return withExpiredShareReleased({ ...namedShare(contextGraphId, name, pullAgentAddress, opts?.subGraphName), keepPrivateOnly: sourceLayer === 'swm' },
+          pull, sourceLayer === 'vm' ? pull : async () => {
+            throw Object.assign(
+              new Error(`The share of "${name}" in context graph "${contextGraphId}" has expired and is no longer in shared memory. Its name can be used again.`),
+              { code: 'PULL_FROM_EMPTY_SOURCE' },
+            );
+          });
       },
       /** Reopen a published KA as an empty draft, to replace its whole content. The published copy is not read. */
       reopenEmpty: (contextGraphId: string, name: string): Promise<ReopenEmptyResult> => agent.publisher.assertionReopenEmpty(contextGraphId, name, agentAddress),
       ...durableAssertionShareMethods(agent, agentAddress,
         message => agent.log.warn(createOperationContext('share'), message)),
       async discard(contextGraphId: string, name: string, opts?: { subGraphName?: string; agentAddress?: string }): Promise<void> {
-        return agent.publisher.assertionDiscard(contextGraphId, name, opts?.agentAddress ?? agentAddress, opts?.subGraphName);
+        const discardAgentAddress = opts?.agentAddress ?? agentAddress;
+        // Freeing the name of an expired share is all that is left of discarding it.
+        return withExpiredShareReleased(namedShare(contextGraphId, name, discardAgentAddress, opts?.subGraphName),
+          () => agent.publisher.assertionDiscard(contextGraphId, name, discardAgentAddress, opts?.subGraphName), async () => {});
       },
 
       /**

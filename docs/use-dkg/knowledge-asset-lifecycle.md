@@ -84,6 +84,8 @@ A pre-signed attestation remains valid for sealing. In a graph that requires cat
 
 A synchronous publish into a private Context Graph (`dkg ka publish`, `POST /api/knowledge-assets/<name>/vm/publish`) reads the same member list before it encrypts the payload, and repeats that read within the same short bound as a share. If the graph's authority still cannot be read, or keeps changing, the publish answers `503` with `code: CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE`, `retryable: true` and `Retry-After: 1`. Nothing was signed or sent, so send the same publish again. The daemon log event `knowledge_asset_publish_authority_unavailable` carries the `causeReason` and, for the member-list check, a `causeSite`. A `vm/publish-async` job retries this failure by itself.
 
+Publishing a new version of an asset stages it in Shared Working Memory first, and that step meets the same retirements as a share. The publish waits for them, up to 30 seconds. If one is still in progress then, the synchronous publish answers `503` with `code: RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS`, `retryable: true` and `Retry-After: 5`. Nothing was sent to the chain for this publish, so send the same publish again. A publish that waited also gives way to a share of the same asset that arrived meanwhile. `vm/publish` then gives the same `503`, and a repeat publishes the newer content once that share has completed. `POST /api/update` carries its content in the request, so a repeat would replace the newer share: it answers `409` with `code: PUBLISH_INTENT_STALE` and `retryable: false`. The daemon log event `knowledge_asset_publish_staging_fenced` names what was in progress. A `vm/publish-async` job waits the same way and then retries by itself.
+
 ## Async share recovery
 
 Use `dkg ka share-job <job-id>` to observe an accepted async share. A `failed_retrying` job follows the queue's existing backoff and attempt limit; do not submit another share to restart it. The queue makes five attempts in all, waiting about 1, 2, 4 and 8 minutes between them (each wait varies by up to 20 %, so jobs that failed together do not come back together). A job that spends them ends `failed` with `retryable: true`; `dkg ka recover-share-job <job-id>` starts it again. What each async share response means, and how to reconcile a share whose replies were all lost, is in [Async Share and Publish Jobs](../build/async-jobs.md).
@@ -136,6 +138,12 @@ Durable synchronous sharing requires an available share worker and a store suppo
 | `share-tail-mismatch` | The share operation record and the current head do not match the sealed version, and the node could not tell more. |
 
 The field is absent when the node has no reason to report. Do not edit or clear lifecycle metadata to get past the refusal.
+
+A share that has expired does not lock the name of its asset. When the node has removed the share because its time limit was up, the next create, write, discard or `wm/pull-from` of the name frees it: the name can be used for a new draft, or goes back to the published version if there is one. `wm/pull-from` with `"layer": "swm"` still fails, now with `409 PULL_FROM_EMPTY_SOURCE`, because the shared content is gone. An asset with private content only keeps its name there, because sharing it again still works. The refusal stays when anything of the share is left, or when a share job or a publish job of the asset is unfinished, which includes a publish job that waits for its next attempt.
+
+Before the first publish, a new draft under a freed name is version 1 again. A member that still holds the expired share refuses it, until its own time limit has removed the old one.
+
+When the same agent runs on two nodes, each node keeps the record it made first of an asset. It does not learn from a sync that the asset was shared again or published on the other node.
 
 ## Command Reference
 

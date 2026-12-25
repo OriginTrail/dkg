@@ -9,11 +9,13 @@ import { forgetUnconfirmedPublishes, publishKeepingTransactions, settleBeforeRep
 import { storeAdmissionRetrier } from './store-admission-retry.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
-import { validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, assertionLifecycleWriteLockKey, withKeyedLocks, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, assertionLifecycleWriteLockKey, whileVmPublishRuns, withKeyedLocks, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import { finishConfirmedPublish } from './finish-confirmed-publish.js';
 import { keepCatalogShareAuthorSeal } from './catalog-share-author-seal.js';
+
+type FinalizedVmPublishResult = PublishResult & { assertionUri: string; seal: AssertionSeal; sharedMemoryClearError?: string };
 
 export class FinalizedVmPublishMethods extends DKGAgentBase {
   /** Mark an asset of the default agent as published when the chain confirmed it and only that step is missing. */
@@ -39,11 +41,22 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     contextGraphId: string,
     name: string,
     opts?: FinalizedAssertionVmPublishOptions,
-  ): Promise<PublishResult & { assertionUri: string; seal: AssertionSeal; sharedMemoryClearError?: string }> {
+  ): Promise<FinalizedVmPublishResult> {
     const catalogObligationRequired = this.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
     // A catalog share leaves its author's seal in the graph's catalog metadata: from here on it is in `_meta`.
     const agentAddress = await keepCatalogShareAuthorSeal(this.catalogShareSealHost(), { contextGraphId, name, subGraphName: opts?.subGraphName },
       await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts));
+    return whileVmPublishRuns(this.publisher, assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, opts?.subGraphName),
+      () => FinalizedVmPublishMethods.prototype.publishFinalizedAssertionAs.call(this, agentAddress, catalogObligationRequired, contextGraphId, name, opts));
+  }
+
+  protected async publishFinalizedAssertionAs(this: DKGAgent,
+    agentAddress: string,
+    catalogObligationRequired: boolean,
+    contextGraphId: string,
+    name: string,
+    opts?: FinalizedAssertionVmPublishOptions,
+  ): Promise<FinalizedVmPublishResult> {
     const publisher = opts?.publisherOverride ?? this.publisher;
     const assertionUri = contextGraphAssertionUri(
       contextGraphId,

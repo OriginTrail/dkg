@@ -11,7 +11,7 @@ import { createCursorState } from '../src/reconcile-cursor.js';
 import { buildReconciledKnowledgeAssetUal } from '../src/ka-identity.js';
 import {
   VM_MISSING_ASSET_FRESH_MS as HOUR, VM_MISSING_ASSET_MAX_PAUSE_MS as MAX_PAUSE,
-  VmRecoveryMissingAssets, connectedPeerIds,
+  VmRecoveryMissingAssets, connectedPeerIds, withStoredAssets,
 } from '../src/vm-recovery-missing-assets.js';
 import { createVmRecoveryHostHarness, type VmRecoveryFetchAnswer } from './_helpers/vm-recovery-host.js';
 
@@ -177,6 +177,31 @@ describe('an asset that no peer has', () => {
     expect(net.asked).toHaveLength(asked + 1);
   });
 
+  it('is looked at once an hour at most when sync stores the same share again and again, and at once after a quiet hour', async () => {
+    const net = await network();
+    const share = { quads: [{ graph: 'g', subject: 'urn:head', predicate: 'http://dkg.io/ontology/kaUal',
+      object: buildReconciledKnowledgeAssetUal('mock:31337', ASSETS, 1n) }] };
+    const looksIn = async (untilMs: number, beforeSweep?: () => void) => {
+      const before = net.looks();
+      await net.runUntil(untilMs, beforeSweep);
+      return net.looks() - before;
+    };
+    // Up to a round, so that the pause of six hours that follows it covers the rest.
+    await net.runUntil(20 * HOUR);
+    for (const asked = net.asked.length; net.asked.length === asked;) await net.runUntil(Date.now() - 1_800_000_000_000 + MINUTE);
+    const start = Date.now() - 1_800_000_000_000;
+    let sweep = 0, writes = 0;
+    expect(await looksIn(start + HOUR, () => {
+      if (sweep++ % 6 === 0) { writes += 1; net.h.internals.vmReconcileRotationPolicy.noteStored(share); }
+    })).toBe(1);
+    expect(writes).toBe(10);
+    // The last of those writes is looked at when the hour is over, and then it is quiet.
+    expect(await looksIn(start + 2.5 * HOUR)).toBe(1);
+    net.h.internals.vmReconcileRotationPolicy.noteStored(share);
+    expect(await looksIn(start + 2.5 * HOUR + MINUTE)).toBe(1);
+    expect(await looksIn(start + 4 * HOUR)).toBe(0);
+  }, 60_000);
+
   it('is left out of the passes the node starts itself, and not of one that an operator starts', async () => {
     const { h } = await network();
     h.agent.canReadContextGraph = async () => true;
@@ -328,6 +353,56 @@ describe('the memory of missing assets', () => {
     fill(); assets.clear(); expect(resting()).toEqual([false, false, false]);
     fill(); missing(assets, 4 * HOUR, target(9)); expect(resting()).toEqual([false, true, true]);
     expect(assets.noteMissing(target(77), 'a')).toBe(false);
+  });
+
+  it('ends the pause of an asset that a write stored, and of no other', () => {
+    const assets = memory();
+    const row = (predicate: string, object: string) => ({ graph: 'g', subject: 'head', predicate, object });
+    const kaUal = 'http://dkg.io/ontology/kaUal';
+    const resting = () => [0, 1].map((ordinal) => assets.rests(target(ordinal), []));
+    const fill = () => { for (const ordinal of [0, 1]) missing(assets, 4 * HOUR, target(ordinal)); };
+    fill(); expect(resting()).toEqual([true, true]);
+    assets.noteStored({ removals: [{ graph: 'g', subject: 'ual-0' }] });
+    assets.noteStored({ quads: [row('urn:other', 'ual-0')], removals: [{ graph: 'g' }] });
+    assets.noteStored({ everything: true });
+    expect(resting()).toEqual([true, true]);
+    assets.noteStored({ quads: [row(kaUal, 'ual-0')] }); expect(resting()).toEqual([false, true]);
+    // Some writers put the UAL in angle brackets.
+    fill(); assets.noteStored({ quads: [row(kaUal, '<UAL-1>')] }); expect(resting()).toEqual([true, false]);
+    fill(); assets.noteStored({ quads: [row(kaUal, 'ual-0')] });
+    // The next round goes on from what is known, and the pause that follows is a full one.
+    expect(assets.nextRound(target(0), ['a', 'new'])).toEqual(['new', 'a']);
+    fill(); assets.noteStored({ quads: [row('p', 'o')], removals: [{ graph: 'g', subject: 'ual-1' }] });
+    expect(resting()).toEqual([true, false]);
+  });
+
+  it('starts no pause for what was stored while the peer answered', () => {
+    const assets = memory();
+    missing(assets, 4 * HOUR);
+    assets.noteAsked(target(0), 'b');
+    assets.noteStored({ quads: [{ graph: 'g', subject: 'head', predicate: 'http://dkg.io/ontology/kaUal', object: 'ual-0' }] });
+    expect(assets.noteMissing(target(0), 'b')).toBe(false);
+    expect(assets.rests(target(0), [])).toBe(false);
+    assets.noteAsked(target(0), 'b');
+    expect(assets.noteMissing(target(0), 'b')).toBe(true);
+  });
+
+  it('keeps its room for missing assets when many others are fetched', () => {
+    const assets = memory([], 3);
+    missing(assets, 4 * HOUR);
+    for (let ordinal = 1; ordinal <= 20; ordinal += 1) {
+      assets.noteAsked(target(ordinal), 'a');
+      assets.forget(target(ordinal));
+    }
+    expect(assets.rests(target(0), [])).toBe(true);
+  });
+
+  it('hears of each store write that may have changed something', () => {
+    const settled: string[] = [], stored: unknown[] = [];
+    const observer = withStoredAssets({ begin: () => (outcome) => { settled.push(outcome); } }, (mutation) => stored.push(mutation));
+    for (const outcome of ['changed', 'unchanged', 'indeterminate'] as const) observer.begin({ everything: true })(outcome);
+    expect(settled).toEqual(['changed', 'unchanged', 'indeterminate']);
+    expect(stored).toHaveLength(2);
   });
 
   it('reads the connected peers of a node, and none before it has started', () => {

@@ -27,7 +27,9 @@ import {
   type CursorState,
   recordCompletion,
   absorbConfirmed,
+  absorbReread,
   ordinalsToReconcile,
+  ordinalsToReread,
 } from './reconcile-cursor.js';
 export {
   VmReconcileDispatcher,
@@ -46,8 +48,8 @@ export {
  *     leave for the next sweep.
  */
 export type OrdinalOutcome =
-  | { status: 'reconciled'; blockNumber: number }
-  | { status: 'already'; blockNumber: number }
+  | { status: 'reconciled'; blockNumber: number; kaId: bigint }
+  | { status: 'already'; blockNumber: number; kaId: bigint }
   | { status: 'pending'; recovery?: OrdinalRecoveryTarget }
   | { status: 'skip' };
 
@@ -146,6 +148,14 @@ export interface ChainReconcilerDeps {
     headBlock: number | undefined,
     context?: { readonly headOrdinal: number },
   ) => Promise<OrdinalOutcome>;
+  /**
+   * The assets at these ordinals now, `undefined` for one that could not be
+   * read. Asked once per completed ordinal, after its wait and before the
+   * watermark passes it, for up to {@link REREAD_BATCH} together. It has to be
+   * the chain's answer: an index that has not seen a reorg yet would confirm the
+   * asset that the reorg replaced. Without it only the wait counts.
+   */
+  readKaIds?: (onChainCgId: bigint, ordinals: readonly number[]) => Promise<readonly (bigint | undefined)[]>;
   /** Maximum ordinals attempted before yielding the global VM worker. */
   maxOrdinalsPerPass?: number;
   /** Maximum ordinal reconciliations allowed to run concurrently in one pass. */
@@ -195,6 +205,9 @@ export interface ChainReconcilerDeps {
    */
   observePassTimings?: (timings: ReconcilePassTimings) => void;
 }
+
+/** Ordinals read again together: what one grouped chain request carries. */
+const REREAD_BATCH = 64;
 
 /** Observation-only wall clock of one reconcile slice's serial stages. */
 export interface ReconcilePassTimings {
@@ -350,7 +363,7 @@ function holdCompletedOrdinals(
     const outcome = outcomes.get(ordinal);
     if (outcome?.status !== 'reconciled' && outcome?.status !== 'already') continue;
     if (ordinal < state.watermark || state.ahead.has(ordinal)) continue;
-    state.ahead.set(ordinal, { blockNumber: outcome.blockNumber, observedAtMs });
+    state.ahead.set(ordinal, { blockNumber: outcome.blockNumber, kaId: outcome.kaId, observedAtMs });
   }
 }
 
@@ -404,8 +417,8 @@ export async function reconcileContextGraph(
   let headBlock: number | undefined;
   let headUnavailable = false;
   const blockStartedAt = performance.now();
-  const headObservedAtMs = deps.now?.() ?? blockStartedAt;
-  const age = { nowMs: headObservedAtMs, minimumMs: deps.confirmationAgeMs ?? 0 };
+  const now = deps.now ?? (() => performance.now());
+  const age = { nowMs: now(), minimumMs: deps.confirmationAgeMs ?? 0 };
   try {
     headBlock = await deps.getHeadBlock();
   } catch (err) {
@@ -419,11 +432,26 @@ export async function reconcileContextGraph(
   // Re-absorb any depth-held ordinals as the head advances — a long-running
   // node makes progress on confirmation-depth-blocked ordinals even with no
   // new completions this pass. Skipped when the head is unobservable.
-  if (headBlock !== undefined) absorbConfirmed(state, headBlock, deps.confirmationDepth, age);
+  let staleTarget = false;
+  const readKaIds = headBlock !== undefined && deps.confirmationDepth > 0 ? deps.readKaIds : undefined;
+  if (headBlock !== undefined && !readKaIds) absorbConfirmed(state, headBlock, deps.confirmationDepth, age);
+  while (headBlock !== undefined && readKaIds) {
+    const due = ordinalsToReread(state, head, headBlock, deps.confirmationDepth, age, REREAD_BATCH);
+    if (due.length === 0) break;
+    const kaIds = await readKaIds(onChainCgId, due);
+    if (deps.isTargetCurrent && !(await deps.isTargetCurrent(localCgId, onChainCgId))) {
+      staleTarget = true;
+      break;
+    }
+    const dropped = absorbReread(state, due, kaIds);
+    if (dropped.length > 0) {
+      deps.log(`reconcile ${localCgId}: the chain has another asset now at ${dropped.join(', ')}, looking there again`);
+    }
+    if (state.watermark <= due[due.length - 1]!) break;
+  }
 
   let reconciled = 0;
   let processed = 0;
-  let staleTarget = false;
   let recovery: PendingOrdinalRecoveryDisposition = { kind: 'not-attempted' };
   const rests = deps.restingOrdinals?.(localCgId, onChainCgId);
   const outstandingBefore = ordinalsToReconcile(state, head).filter((ordinal) => !rests?.(ordinal));
@@ -470,7 +498,7 @@ export async function reconcileContextGraph(
     // and the scan resumes past what it dispatched, so the ordinals that threw
     // or stayed pending are retried with the next cycle like any other gap.
     const keepRejectedPassProgress = (): void => {
-      holdCompletedOrdinals(state, ordinals, outcomes, headObservedAtMs);
+      holdCompletedOrdinals(state, ordinals, outcomes, now());
       if (highestDispatched === undefined) return;
       state.scanOrdinal = Math.max(
         state.watermark,
@@ -575,20 +603,25 @@ export async function reconcileContextGraph(
     // reads, store verification, and independent per-KA materializations ran in
     // parallel. This preserves the contiguous-watermark contract and makes the
     // observable result deterministic.
+    // The wait starts here, not at the head read: a fetch from peers can take
+    // minutes, and its ordinals are read again after it.
+    const completedAtMs = now();
+    if (!staleTarget && readKaIds) holdCompletedOrdinals(state, ordinals, outcomes, completedAtMs);
     if (!staleTarget) for (const ordinal of ordinals) {
       const outcome = outcomes.get(ordinal);
       if (!outcome) continue;
       if (outcome.status === 'reconciled' || outcome.status === 'already') {
         reconciled += 1;
+        if (readKaIds) continue;
         // With a known head, apply the reorg-depth gate; otherwise (no chain
         // head) absorb as soon as contiguous (depth 0) using the registration
         // block as a self-consistent head.
         recordCompletion(
           state,
-          { ordinal, blockNumber: outcome.blockNumber, observedAtMs: headObservedAtMs },
+          { ordinal, blockNumber: outcome.blockNumber, observedAtMs: completedAtMs },
           headBlock ?? outcome.blockNumber,
           headBlock !== undefined ? deps.confirmationDepth : 0,
-          age,
+          { ...age, nowMs: completedAtMs },
         );
       }
     }

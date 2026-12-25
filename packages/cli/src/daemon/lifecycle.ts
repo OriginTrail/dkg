@@ -492,6 +492,7 @@ import { handleRequest } from './handle-request.js';
 import { configureApiQueryPriority } from './api-query-priority.js';
 import { configureWritePreflightCoalescing } from './write-preflight-coalescing.js';
 import { startRetention, type RetentionHandle } from './retention-sweeps.js';
+import { removeConfigLeftovers } from '../config-saves.js';
 import { resolveRetentionConfig } from '../retention-config.js';
 import { readGraphStoreSettings, resolveQueryConfig } from '../read-graphs-config.js';
 import { assertQueryConfigFitsNode } from '../update/read-graph-rollback-target.js';
@@ -914,6 +915,7 @@ export async function runDaemon(foreground: boolean): Promise<void> {
     // Claim PID + shutdown policy together so lifecycle commands never have
     // to coordinate independent ownership files.
     await daemonRuntimeState.claim(process.pid, shutdownPolicy);
+    await removeConfigLeftovers(dkgDir());
     await runDaemonInner(foreground, config, startedAt, shutdownPolicy, startupStop);
   } catch (err) {
     // A stop makes the start fail too, and that would end the process with 1 before the stop is done.

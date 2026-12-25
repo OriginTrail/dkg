@@ -48,6 +48,7 @@ import {
   runRfc64LegacySwmRetirementV1,
   waitForRfc64LegacySwmPreparationAdmissionV1,
   waitForRfc64LegacySwmPromoteAdmissionV1,
+  RFC64_LEGACY_SWM_FENCE_WAIT_LIMIT_MS,
   type Rfc64LegacySwmFenceCoordinatorV1,
   type Rfc64LegacySwmFenceOptionsV1,
 } from './legacy-swm-boundary-fence-v1.js';
@@ -567,6 +568,37 @@ export async function awaitRfc64LegacySwmPromoteAdmissionV1(
     maxWaiters: RFC64_LEGACY_SWM_PROMOTE_ADMISSION_WAITERS,
     overflowWaitLimitMs: RFC64_LEGACY_SWM_PREPARATION_ADMISSION_WAIT_MS,
   });
+}
+
+/**
+ * How long the staging of a publish waits at most. A fence whose holder never
+ * gets its turn drops after the same time ({@link RFC64_LEGACY_SWM_FENCE_WAIT_LIMIT_MS}),
+ * and it is half of the promote's wait: a direct publish is a request somebody
+ * is waiting for with the chain still ahead of it, and a queued one holds a
+ * publisher wallet and is retried within seconds.
+ */
+export const RFC64_LEGACY_SWM_PUBLISH_ADMISSION_WAIT_MS = RFC64_LEGACY_SWM_FENCE_WAIT_LIMIT_MS;
+
+/**
+ * The admission wait of a publish's staging: the promote's wait with a shorter
+ * bound, counted among the same waiters. `limitMs` is what is left of the
+ * caller's own bound when it waits a second time.
+ */
+export async function awaitRfc64LegacySwmPublishAdmissionV1(
+  owner: object,
+  contextGraphId: string,
+  kaUalInput: string,
+  limitMs: number = RFC64_LEGACY_SWM_PUBLISH_ADMISSION_WAIT_MS,
+): Promise<void> {
+  const admission = resolveRfc64LegacySwmAdmissionV1(owner, kaUalInput);
+  if (admission === undefined) return;
+  const waitLimitMs = Math.min(limitMs, RFC64_LEGACY_SWM_PUBLISH_ADMISSION_WAIT_MS);
+  await waitForRfc64LegacySwmPromoteAdmissionV1(admission.fence, contextGraphId, admission.kaUal, {
+    waitLimitMs,
+    maxFenceAgeMs: RFC64_LEGACY_SWM_PROMOTE_ADMISSION_WAIT_MS,
+    maxWaiters: RFC64_LEGACY_SWM_PROMOTE_ADMISSION_WAITERS,
+    overflowWaitLimitMs: Math.min(waitLimitMs, RFC64_LEGACY_SWM_PREPARATION_ADMISSION_WAIT_MS),
+  }, 'publish');
 }
 
 /**

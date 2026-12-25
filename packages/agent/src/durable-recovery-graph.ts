@@ -79,7 +79,7 @@ function prepareDurableGraph(request: DurableGraphIdentity & {
     stopOnBackoffWorthyFailure,
     admitVerifiedPage: page => authority.admitVerifiedPage(page),
     processDurableBatchInWorker: host.verification.processBatch,
-    storeInsert: request => host.storeInsert(request),
+    storeInsert: request => host.storeInsert({ ...request, fromPeerId: remotePeerId }),
     logInfo: (opCtx, message) => host.log.info(opCtx, message),
     logWarn: (opCtx, message) => host.log.warn(opCtx, message),
     logDebug: (opCtx, message) => host.log.debug(opCtx, message),
@@ -138,7 +138,7 @@ export async function runAdmittedDurableGraph(request: DurableGraphRequest): Pro
       contextGraphId, remotePeerId,
       selection: exactAssetSelection, transportMode: exactRecoveryTransportMode,
       streamEnabled: resolveExactBatchStreamEnabled(),
-      fetchDeadline: contextGraphBudget.fetchDeadline, signal, isCurrent,
+      fetchDeadline: contextGraphBudget.fetchDeadline, signal, isCurrent, maxBusyRetries: options.maxBusyRetries,
     }, {
       ...host.transport.stream(ctx, remotePeerId, contextGraphId),
       isRegisteredPublic: async () => authority.isRegisteredPublic(contextGraphId, signal),

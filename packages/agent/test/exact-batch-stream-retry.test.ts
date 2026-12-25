@@ -19,7 +19,8 @@ import { ContextGraphResolveMethods } from '../src/dkg-agent-cg-resolve.js';
 import { exactBatchStreamUnsupported } from '../src/sync/exact-batch-stream-capability.js';
 import { EXACT_BATCH_STREAM_PROTOCOL, EXACT_BATCH_FRAME_KIND as K, type ExactBatchFrame } from '../src/sync/exact-batch-stream-contract.js';
 import { runChallengeExactAssetFetch, runDurableSyncDetailed } from '../src/sync/requester/durable-sync.js';
-import { EXACT_BATCH_STREAM_BUSY_RETRY, EXACT_BATCH_STREAM_RETRY } from '../src/sync/requester/exact-batch-stream-driver.js';
+import { EXACT_BATCH_STREAM_RETRY } from '../src/sync/requester/exact-batch-stream-driver.js';
+import { EXACT_BATCH_STREAM_BUSY_RETRY } from '../src/sync/requester/exact-recovery-transport.js';
 
 import { CG, busyRefusal, createExactBatchHostFixture, emptyResult, resourceLimitRefusal, storedRows } from './_helpers/exact-batch-host.js';
 const cleanups: Array<() => Promise<void>> = [];
@@ -433,6 +434,23 @@ describe('experimental exact batch same-peer stream retry', () => {
         `Exact batch requester retry reason=responder-busy committedAssets=0 outstandingAssets=2 backoffMs=${backoffMs}`));
       expect([firstBackoffMs < secondBackoffMs, secondBackoffMs < thirdBackoffMs]).toEqual([true, true]);
       expect(runDurableSyncDetailed).not.toHaveBeenCalled();
+    });
+
+    it.each([0, 2])('is asked again %i times when the caller has another peer to ask meanwhile', async (maxBusyRetries) => {
+      const f = fixture(2);
+      scriptExchanges(f, [
+        ...EXACT_BATCH_STREAM_BUSY_RETRY.backoffMs.map(() => ({ items: [], ending: 'busy' as const })),
+        { items: [0, 1], ending: 'complete' },
+      ]);
+      await withDriverClock(async () => {
+        const outcome = f.run(f.selection, 'stream-required', { maxBusyRetries });
+        for (const [index, backoffMs] of [firstBackoffMs, secondBackoffMs].slice(0, maxBusyRetries).entries()) {
+          await untilBusyAnswers(f, index + 1);
+          await vi.advanceTimersByTimeAsync(backoffMs);
+        }
+        expect(await outcome).toMatchObject({ exactFetchDisposition: 'incomplete', exactStreamOutcome: 'responder-busy' });
+      });
+      expect(exchangeExperimentalExactBatch).toHaveBeenCalledTimes(maxBusyRetries + 1);
     });
 
     it('is not waited for when the pause would leave less fetch time than another exchange needs', async () => {

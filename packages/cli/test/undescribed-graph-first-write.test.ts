@@ -12,10 +12,10 @@
 // is only reported as running.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerResponse } from 'node:http';
-import { DKGAgent } from '@origintrail-official/dkg-agent';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { contextGraphDataGraphUri, contextGraphMetaGraphUri, DKG_ONTOLOGY } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
+import { DKGAgent } from '../../agent/src/index.js';
 import { ContextGraphCatchupCoordinator } from '../src/daemon/context-graph-catchup-coordinator.js';
 import { startContextGraphCatchupProgress } from '../src/daemon/context-graph-catchup-progress-sources.js';
 import { followContextGraphCatchupJob } from '../src/daemon/context-graph-readiness-repeat.js';
@@ -23,8 +23,13 @@ import { writeReadinessWait } from '../src/daemon/context-graph-write-readiness.
 import { resolveRequiredWriteContextGraphId } from '../src/daemon/http-utils.js';
 import { daemonState } from '../src/daemon/state.js';
 
+// Use one agent module graph when CLI helpers import its public entry point.
+vi.mock('@origintrail-official/dkg-agent', () => import('../../agent/src/index.js'));
+
 const PLAIN = 'city-bike-stations';
 const OWNED = `0x1111111111111111111111111111111111111111/${PLAIN}`;
+/** A name with a "/" in it names no owner either. */
+const SCOPED_NAME = 'team/bikes';
 const ON_CHAIN_ID = '41';
 const AGENT = '0x2222222222222222222222222222222222222222';
 /** How the write routes ask: with the node's token, and with an agent's own token. */
@@ -171,6 +176,70 @@ describe('a write into a subscribed public graph without a definition', () => {
     await describeAndProve();
 
     expect(await writing).toEqual({ accepted: id, answer: {} });
+  });
+
+  it.each(EVERY_CASE)('is refused for good when the node unsubscribes while the write waits: $id, the token of the $caller', async ({ id, caller }) => {
+    writeReadinessWait.timeoutMs = 5_000;
+    const { node, catchingUp, write } = await subscriber(id, { accepted: 'public' });
+    catchingUp('public');
+
+    const writing = write(caller);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    node.unsubscribeFromContextGraph(id);
+
+    const { accepted, answer } = await writing;
+    expect({ accepted, status: answer.status }).toEqual({ accepted: null, status: 400 });
+    expect(answer.body.retryable).toBeUndefined();
+    // A plain name is looked up in the listing, which still knows the graph: subscribe first.
+    expect(answer.body.code).toBe(id === PLAIN ? 'CONTEXT_GRAPH_NOT_WRITABLE' : 'CONTEXT_GRAPH_NOT_FOUND');
+  });
+
+  describe('that a local agent asked to join', () => {
+    const localAgent = (node: Record<string, any>): string => [...node.localAgents.keys()][0];
+    /** What the join route calls first. */
+    const signed = (node: Record<string, any>, id: string) => node.signJoinRequest(id, localAgent(node));
+    /** The request is open, and the node restarted since: only the store knows of it. */
+    const openAfterRestart = async (node: Record<string, any>, id: string) => {
+      await node.setRequesterJoinRequestPending(id, localAgent(node), `0x${'5c'.repeat(32)}`, '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M');
+      node.localApprovedAgentByCG.clear();
+      node.requesterJoinStateCache().clear();
+    };
+    const approved = async (node: Record<string, any>, id: string) => {
+      node.localApprovedAgentByCG.set(id, localAgent(node).toLowerCase());
+    };
+
+    it.each([
+      ['a signed request', signed], ['a request still open after a restart', openAfterRestart], ['an approval', approved],
+    ] as const)('stays an unknown graph when its id names no owner, as its curator sends the definition: %s', async (_label, join) => {
+      for (const id of [PLAIN, SCOPED_NAME]) {
+        const { node, write } = await subscriber(id, { synced: true, accepted: 'public' });
+        await node.registerAgent('member');
+        expect((await write()).answer).toMatchObject({ status: 503 });
+        await join(node, id);
+        for (const caller of ['node', 'agent'] as const) {
+          expect({ id, ...(await write(caller)).answer }).toMatchObject({ id, ...UNKNOWN_GRAPH });
+        }
+        await node.stop().catch(() => undefined);
+      }
+    });
+
+    it('still waits for the catch-up under a plain name while it is unsynced: the listing knows the graph', async () => {
+      const { node, catchingUp, write } = await subscriber(PLAIN, { accepted: 'public' });
+      await node.registerAgent('member');
+      await signed(node, PLAIN);
+      catchingUp('public');
+
+      const { answer } = await write();
+      expect(answer).toMatchObject({ status: 503, body: { code: 'CONTEXT_GRAPH_NOT_WRITABLE', retryable: true } });
+      expect(answer.body.error).toContain('still catching it up');
+    });
+
+    it('is still answered "ask again" when its id names the owner: the node fetches that definition itself', async () => {
+      const { node, write } = await subscriber(OWNED, { synced: true, accepted: 'public' });
+      await node.registerAgent('member');
+      await signed(node, OWNED);
+      expect((await write()).answer).toMatchObject({ status: 503, body: { code: 'CONTEXT_GRAPH_NOT_WRITABLE' } });
+    });
   });
 
   it.each(EVERY_CASE)('stays an unknown graph where the node cannot say it is public: $id, the token of the $caller', async ({ id, caller }) => {

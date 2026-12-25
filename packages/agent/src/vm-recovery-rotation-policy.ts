@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { rememberBounded } from './bounded-map.js';
 import type { OrdinalRecoveryTarget } from './chain-reconciler.js';
 import { VmRecoveryMissingAssets } from './vm-recovery-missing-assets.js';
+import type { StoreMutation } from './internal/store-mutation.js';
 
 export interface VmRecoveryRotationTarget extends OrdinalRecoveryTarget {
   readonly localCgId: string;
@@ -269,10 +270,20 @@ export class VmRecoveryRotationPolicy {
     return (ordinal) => this.missing?.rests({ ...slot, ordinal }, connectedPeerIds) === true;
   }
 
-  /** The asked peer does not have the asset. One that rests now gives its record to another. */
-  noteMissing(target: VmRecoveryRotationTarget, peerId: string): void {
-    if (this.missing?.noteMissing(target, peerId)) this.forget(target);
+  /** What a peer that was asked for the asset had. An asset that rests now gives its record to another. */
+  noteAnswer(target: VmRecoveryRotationTarget, peerId: string, disposition: 'found' | 'clean-absent' | 'incomplete'): void {
+    if (disposition === 'found') this.missing?.forget(target);
+    else if (disposition === 'clean-absent' && this.missing?.noteMissing(target, peerId)) this.forget(target);
   }
+
+  /** This node holds the asset at the position. */
+  held(slot: Pick<VmRecoveryRotationTarget, 'localCgId' | 'onChainCgId' | 'ordinal'>): void {
+    this.missing?.forget(slot);
+    this.forget(slot);
+  }
+
+  /** A store write settled that may hold a share or a copy of a resting asset. */
+  noteStored(mutation: StoreMutation): void { this.missing?.noteStored(mutation); }
 
   /** The chain has another version of the asset. */
   wake(ual: string): void { this.missing?.wake(ual); }

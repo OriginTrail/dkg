@@ -233,6 +233,117 @@ describe('reconcileContextGraph — sweep', () => {
     });
   });
 
+  describe('a reorg while a completed asset waits', () => {
+    /** Blocks of five seconds with the assets each registered, and passes of a node over them. */
+    function chainThatReorganises() {
+      const blocks: bigint[][] = [[], [], [], [], []];
+      const list = () => blocks.flat();
+      const settled = new Set<bigint>();
+      const reads: number[][] = [];
+      const persisted: number[] = [];
+      let failing: number | undefined;
+      const { deps } = makeDeps({
+        now: () => blocks.length * 5_000,
+        getHeadBlock: async () => blocks.length - 1,
+        getKCCount: async () => list().length,
+        confirmationDepth: 5,
+        confirmationAgeMs: CONFIRMATION_AGE_MS,
+        reconcileOrdinal: async (_cg, _onchain, ordinal, headBlock) => {
+          const kaId = list()[ordinal]!;
+          settled.add(kaId);
+          return { status: 'already', blockNumber: headBlock!, kaId };
+        },
+        readKaIds: async (_onchain, ordinals) => {
+          reads.push([...ordinals]);
+          return ordinals.map((ordinal) => (ordinal === failing ? undefined : list()[ordinal]));
+        },
+        persistWatermark: (_cg, watermark) => { persisted.push(watermark); },
+      });
+      const state = createCursorState(0);
+      return {
+        blocks, reads, persisted, state, settled,
+        mine: (...added: bigint[][]) => { blocks.push(...added); },
+        /** Replace the newest blocks, as many as `added` has before its last one. */
+        reorg: (depth: number, ...added: bigint[][]) => { blocks.splice(blocks.length - depth, depth, ...added); },
+        failReadOf: (ordinal: number | undefined) => { failing = ordinal; },
+        pass: async () => (await reconcileContextGraph(deps, state, 'cg', 1n)).watermark,
+        /** The assets below the watermark that the node never looked at. */
+        skipped: () => list().slice(0, state.watermark).filter((kaId) => !settled.has(kaId)),
+      };
+    }
+
+    for (const depth of [1, 2, 3]) {
+      it(`looks again where a reorg of ${depth} block(s) put another asset`, async () => {
+        const chain = chainThatReorganises();
+        chain.mine([1n], [2n], [], [], [3n]);
+        expect(await chain.pass()).toBe(0);
+        chain.reorg(depth, ...Array.from({ length: depth }, () => []), [4n]); // 3 is gone, 4 is in its place
+        chain.mine([], [], [], []);
+
+        expect(await chain.pass()).toBe(2); // 1 and 2 are where they were
+        expect(chain.settled.has(4n)).toBe(true);
+        expect(chain.persisted).toEqual([2]);
+        chain.mine([], [], [], [], []);
+        expect(await chain.pass()).toBe(3);
+        expect(chain.skipped()).toEqual([]);
+        expect(chain.reads).toEqual([[0, 1, 2], [2]]); // all due ones together
+      });
+    }
+
+    it('looks again at both places when an asset moved to another one', async () => {
+      const chain = chainThatReorganises();
+      chain.mine([1n], [2n]);
+      expect(await chain.pass()).toBe(0);
+      chain.reorg(2, [3n, 2n], [1n], []);
+      chain.mine([], [], [], []);
+      expect(await chain.pass()).toBe(0);
+      expect(chain.settled.has(3n)).toBe(true);
+      chain.mine([], [], [], [], []);
+      expect(await chain.pass()).toBe(3);
+      expect(chain.skipped()).toEqual([]);
+    });
+
+    it('neither passes nor drops an asset whose second read fails', async () => {
+      const chain = chainThatReorganises();
+      chain.mine([1n], [2n], [3n]);
+      expect(await chain.pass()).toBe(0);
+      chain.mine([], [], [], [], []);
+      chain.failReadOf(1);
+      expect(await chain.pass()).toBe(1);
+      expect([...chain.state.ahead.keys()]).toEqual([1, 2]);
+      chain.failReadOf(undefined);
+      expect(await chain.pass()).toBe(3);
+      expect(chain.reads).toEqual([[0, 1, 2], [1, 2]]);
+    });
+
+    it('reads a long run in groups of 64 and moves the watermark over all of it', async () => {
+      const chain = chainThatReorganises();
+      chain.mine(Array.from({ length: 150 }, (_, i) => BigInt(i + 1)));
+      await chain.pass();
+      chain.mine([], [], [], [], []);
+      expect(await chain.pass()).toBe(150);
+      expect(chain.reads.map((group) => group.length)).toEqual([64, 64, 22]);
+    });
+
+    it('leaves the watermark alone when the binding changes during the second read', async () => {
+      let current = true;
+      let head = 100;
+      const { deps, persisted } = makeDeps({
+        getKCCount: async () => 1,
+        getHeadBlock: async () => head,
+        confirmationDepth: 5,
+        reconcileOrdinal: async () => ({ status: 'already', blockNumber: head, kaId: 1n }),
+        readKaIds: async () => { current = false; return [1n]; },
+        isTargetCurrent: () => current,
+      });
+      const state = createCursorState(0);
+      await reconcileContextGraph(deps, state, 'cg', 1n);
+      head = 105;
+      expect(await reconcileContextGraph(deps, state, 'cg', 1n)).toMatchObject({ staleTarget: true, watermark: 0 });
+      expect(persisted).toEqual([]);
+    });
+  });
+
   it('skips promotion during transient head fetch failure and retries when the head recovers', async () => {
     let headThrows = true;
     const attempted: number[] = [];

@@ -1,5 +1,7 @@
 import {
+  RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE,
   createGraphKnowledgeAssetScope,
+  isRfc64LegacySwmBoundaryRetirementInProgressError,
   isSwmMerkleExcludedQuad,
 } from '@origintrail-official/dkg-core';
 import {
@@ -18,11 +20,13 @@ import {
 } from './durable-root-atomic-companion.js';
 import { swmKaWriteLockKey, withKeyedLocks } from './keyed-lock.js';
 import { toHex } from './metadata.js';
+import { sharesInProgress } from './store-write-locks.js';
 import {
   resolveKnowledgeAssetOperationPublicQuads,
   resolveKnowledgeAssetWorkspaceHead,
   storeKnowledgeAssetOperationPublicQuads,
   storeKnowledgeAssetWorkspaceHead,
+  tryResolveKnowledgeAssetWorkspaceHead,
 } from './workspace-resolution.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
@@ -67,22 +71,114 @@ interface StageKnowledgeAssetSharedWorkingMemoryStorageInputV1
   readonly resolveDurableRootAtomicCompanion?: DurableRootAtomicCompanionResolver;
 }
 
+/** How long one staging waits in all while the node retires legacy SWM markers in front of it. */
+export const KNOWLEDGE_ASSET_STAGING_ADMISSION_WAIT_MS = 30_000;
+
+/** How often it waits at most: the markers' fence can go up again before the staging gets to write. */
+const STAGING_ADMISSION_WAITS = 3;
+
+type UnderWriteLock = <T>(work: () => Promise<T>) => Promise<T>;
+
+/**
+ * A staging that waited for a fence gave way to a share of the same asset.
+ * It carries the fence's code: nothing was written, and the publish can be sent
+ * again (a queued one is retried, and its check then compares it with the share).
+ */
+export class KnowledgeAssetSharedDuringStagingError extends Error {
+  readonly code = RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE;
+  readonly sharedDuringWait = true;
+
+  constructor(kaUal: string) {
+    super(`${kaUal} was shared again while its publish waited for a legacy SWM retirement; the publish gave way`);
+    this.name = 'KnowledgeAssetSharedDuringStagingError';
+  }
+}
+
+/**
+ * Stage one complete graph-scoped SWM snapshot, waiting for a fence that
+ * refuses it. The refusal comes before the staging writes anything, so the
+ * whole stage can be repeated. The wait is outside the asset's write lock:
+ * a receiver lease holds the fence while it takes that same lock to retire a
+ * finalized copy, so a staging that waited inside would hold up what it waits
+ * for. When the wait is over and the fence is still up, the refusal is thrown
+ * as before.
+ *
+ * The caller read its content before the wait, and a share of the asset waits
+ * for the same fence. So a staging that waited gives way to a share: to one
+ * that landed meanwhile, and to one that is still on its way. A share writes
+ * under the asset's write lock too, so nothing changes between this check and
+ * the staging's own writes.
+ */
+export async function stageKnowledgeAssetSharedWorkingMemoryStorageV1(
+  input: StageKnowledgeAssetSharedWorkingMemoryStorageInputV1,
+): Promise<StagedKnowledgeAssetSharedWorkingMemoryV1> {
+  const awaitAdmission = input.resolveDurableRootAtomicCompanion?.awaitAdmission;
+  const { ual } = createGraphKnowledgeAssetScope(input.kaUal, input.assertionVersion);
+  const lockKey = swmKaWriteLockKey(input.contextGraphId, input.subGraphName, ual);
+  /** What the asset's head named when the fence first refused this staging. */
+  let contentBefore: string | undefined;
+  const underWriteLock: UnderWriteLock = (work) => withKeyedLocks(input.writeLocks, [lockKey], async () => {
+    if (contentBefore !== undefined && (
+      sharesInProgress(input.writeLocks).has(lockKey)
+      || await readHeadContent(input, ual) !== contentBefore
+    )) throw new KnowledgeAssetSharedDuringStagingError(ual);
+    try {
+      return await work();
+    } catch (error) {
+      if (awaitAdmission !== undefined && isRfc64LegacySwmBoundaryRetirementInProgressError(error)) {
+        contentBefore ??= await readHeadContent(input, ual);
+      }
+      throw error;
+    }
+  });
+  let leftMs = KNOWLEDGE_ASSET_STAGING_ADMISSION_WAIT_MS;
+  for (let waits = 0; ; waits += 1) {
+    try {
+      return await stageUnderWriteLock(input, underWriteLock);
+    } catch (refusal) {
+      if (
+        awaitAdmission === undefined
+        || refusal instanceof KnowledgeAssetSharedDuringStagingError
+        || !isRfc64LegacySwmBoundaryRetirementInProgressError(refusal)
+        || waits === STAGING_ADMISSION_WAITS
+        || leftMs <= 0
+      ) throw refusal;
+      const startedAt = performance.now();
+      await awaitAdmission({ contextGraphId: input.contextGraphId, kaUal: ual, limitMs: leftMs });
+      leftMs -= performance.now() - startedAt;
+    }
+  }
+}
+
+/** Which content the asset's SWM head names now; comparable, not parseable. */
+async function readHeadContent(
+  input: StageKnowledgeAssetSharedWorkingMemoryStorageInputV1,
+  kaUal: string,
+): Promise<string> {
+  const resolution = await tryResolveKnowledgeAssetWorkspaceHead({
+    store: input.store,
+    graphManager: input.graphManager,
+    contextGraphId: input.contextGraphId,
+    kaUal,
+    subGraphName: input.subGraphName,
+  });
+  if (resolution.status !== 'resolved') return resolution.status;
+  const { assertionVersion, publicQuadsDigest, privateMerkleRoot } = resolution.head;
+  return JSON.stringify([assertionVersion, publicQuadsDigest, privateMerkleRoot?.toLowerCase()]);
+}
+
 /**
  * Stage one complete graph-scoped SWM snapshot under the publisher-owned
  * canonical per-store lock domain. The returned reference names immutable
  * operation bytes, so chain and network work never runs while holding the
  * local storage lock.
  */
-export async function stageKnowledgeAssetSharedWorkingMemoryStorageV1(
+async function stageUnderWriteLock(
   input: StageKnowledgeAssetSharedWorkingMemoryStorageInputV1,
+  underWriteLock: UnderWriteLock,
 ): Promise<StagedKnowledgeAssetSharedWorkingMemoryV1> {
   const scope = createGraphKnowledgeAssetScope(input.kaUal, input.assertionVersion);
-  const lockKey = swmKaWriteLockKey(
-    input.contextGraphId,
-    input.subGraphName,
-    scope.ual,
-  );
-  return withKeyedLocks(input.writeLocks, [lockKey], async () => {
+  return underWriteLock(async () => {
     const publicQuads = input.quads.filter((quad) => !isSwmMerkleExcludedQuad(quad));
     const graphManager = input.graphManager;
     const swmBucket = graphManager.sharedMemoryUri(input.contextGraphId, input.subGraphName);

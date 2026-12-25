@@ -272,7 +272,15 @@ A separate `includeSharedMemory: boolean` axis (on `dkg_query` and `dkg_subscrib
 
 ## Capture hook
 
-The package ships a tool-agnostic hook script at `hooks/capture-chat.mjs` that turns every conversation turn into `chat:Turn` triples on the project's `chat` sub-graph and auto-promotes them to SWM so teammates see them immediately. A turn is shared once the session's `chat:privacy` setting is known: if the node cannot answer that question (for example while it is still starting), the turn stays in working memory and is shared after a later turn of the same session, unless the session is private. The same script works for Cursor and Claude Code — only the event wiring differs.
+The package ships a tool-agnostic hook script at `hooks/capture-chat.mjs` that turns every conversation turn into `chat:Turn` triples on the project's `chat` sub-graph and auto-promotes them to SWM so teammates see them immediately. The same script works for Cursor and Claude Code — only the event wiring differs.
+
+**When a turn is shared.** A turn is shared only once the hook knows that the session is not private. Before each share it asks the node for the turn and for the session's `chat:privacy` flags, in your own drafts, shared memory and published data.
+
+- **Private:** `capture.privacy: private` (or `capture.defaultPrivacy`) in `.dkg/config.yaml`, or a `chat:privacy "private"` flag on the session. It counts for every turn not shared yet, and once the hook has seen either, the session stays private to its end, also when the setting or the flag changes back. Turns shared earlier stay shared. A flag counts in the `chat` sub-graph (`capture.subGraph`) and, as a draft, when the hook's own agent wrote it; one written without a sub-graph, or in another agent's drafts, is not seen, so the turn can still be shared. A private flag that another member puts into shared memory also stops your sharing for the whole session.
+- **Not known yet:** the node is still starting, has not confirmed your access, or the settings file cannot be read. The turn stays in working memory and is tried again after a later turn of the same session. After the last turn of a session nothing tries again, so a turn still waiting then stays in working memory; you can share it yourself. When no project is known either, for example because the settings file cannot be read, the turn is not stored at all; the log says so.
+- **`autoShare: false`** (at the top level or under `capture`; off in either place is off): no turn is shared.
+
+A share that the node turns down because of access, a conflict or load is tried again after a later turn; the log says so, and also when a turn is refused for good.
 
 ### Cursor — `.cursor/hooks.json`
 
@@ -307,7 +315,7 @@ Merge the following `hooks` block into your existing `~/.claude/settings.json`. 
 
 `DKG_CAPTURE_TOOL=claude-code` ensures turns carry `chat:speakerTool "claude-code"` in the graph so the UI chips them correctly. `DKG_AGENT_URI` lets you attribute Claude Code sessions to a distinct agent entity from your Cursor sessions — recommended (the "one human, two tools" shape in spec §4 of `22_AGENT_ONBOARDING`).
 
-Per-turn state is kept in `~/.cache/dkg-mcp/sessions/*.json`; safe to delete at any time (turns still waiting to be shared then stay in working memory).
+Per-turn state is kept in `~/.cache/dkg-mcp/sessions/*.json`; safe to delete at any time, with two effects: turns still waiting to be shared stay in working memory, and the hook forgets that a session was private (private flags in your drafts still count). A file that cannot be parsed is kept beside the new one as `*.broken-<time>`, and the log names it.
 
 ## Troubleshooting
 
