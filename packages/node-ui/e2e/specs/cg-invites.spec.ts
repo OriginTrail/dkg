@@ -96,9 +96,10 @@ test.describe('Context Graph invites — a member joins and leaves', () => {
     expect(await pendingRequestNames(graph.id)).not.toContain(agent.name);
     await expect.poll(() => answerToJoiningNode(graph.id), { message: 'what node 2 was told', timeout: 60_000 }).toBe('join_approved');
 
-    // Opened again, so the list is read from the node.
+    // Opened again, so the list is read from the node. The dialog opens on the tab it was left on.
     await shareProjectModal.close();
     await projectLayer.clickShare();
+    await dialog.getByRole('tab', { name: 'Allowlist' }).click();
     await expect(member).toHaveCount(1);
     await member.getByRole('button', { name: 'Remove agent' }).click();
     await expect(member).toHaveCount(0, { timeout: 30_000 });

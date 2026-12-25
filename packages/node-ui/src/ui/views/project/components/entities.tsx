@@ -13,7 +13,7 @@ import { LayerGlyph, StatusGlyph } from '../../../components/ds/Badge.js';
 import { LAYER_CONFIG, VM_TRIPLE_STAT, SOURCE_CONTENT_TYPE, MARKDOWN_FORM, SOURCE_FILE, DKG_SIZE, entityAuthorUri, entityMeta, layerNoun, useLayerTriples, entityTimestamp, formatRelativeTime, type LayerContentTab } from '../helpers.js';
 import { EmptyState, StatStrip, toneForLayer } from '../../../components/ContextGraphPrimitives.js';
 import { LayerGraphPanel } from './graph.js';
-import { LayerReadState, LayerWidgetStrip, type LayerUnread } from './layer-widgets.js';
+import { LayerReadState, LayerWidgetStrip, unreadState, type ReadMemory } from './layer-widgets.js';
 import { AssertionsList } from './assertions.js';
 import { Badge, LayerBadge } from '../../../components/ds/Badge.js';
 import { kindColorForType } from '../../../entity-kind-colors.js';
@@ -50,6 +50,22 @@ type EntityListScope =
   | { layerKey: 'wm' | 'swm' | 'vm'; emptyIcon?: never }
   | { layerKey?: undefined; emptyIcon: ReactNode };
 
+/** The notice for a tab with nothing to show, when one of `levels` was not read. */
+export function unreadNotice(memory: ReadMemory, levels: ReadonlySet<TrustLevel>): React.ReactElement | undefined {
+  for (const state of ['loading', 'unavailable'] as const) {
+    const layer = (['wm', 'swm', 'vm'] as const)
+      .find(key => levels.has(LAYER_CONFIG[key].trustLevel) && unreadState(memory, key) === state);
+    if (layer) {
+      return (
+        <div className="v10-docs-placeholder v10-layer-empty-shell v10-layer-empty-fill">
+          <LayerReadState layer={layer} state={state} memory={memory} />
+        </div>
+      );
+    }
+  }
+  return undefined;
+}
+
 export function EntityList({
   entities,
   layerKey,
@@ -60,6 +76,7 @@ export function EntityList({
   sortLabel,
   headerExtra,
   timestampPredicate,
+  unread,
 }: EntityListScope & {
   entities: MemoryEntity[];
   onSelectEntity: (uri: string) => void;
@@ -76,6 +93,8 @@ export function EntityList({
    *  as a relative timestamp on each entity card. Pass `binding.timelinePredicate`
    *  for sub-graphs that have one. */
   timestampPredicate?: string;
+  /** Shown instead of the empty state when the entities were not read. */
+  unread?: React.ReactElement;
 }) {
   const profile = useProjectProfileContext();
   const agents = useAgentsContext();
@@ -94,7 +113,7 @@ export function EntityList({
   }, [entities, externallySorted]);
 
   if (entities.length === 0) {
-    return (
+    return unread ?? (
       <div className="v10-entity-list empty">
         <EmptyState
           compact
@@ -216,11 +235,9 @@ export function LayerContent({
     () => entities.filter(entity => !isQueryCatalogConfigurationEntity(entity)).length,
     [entities],
   );
-  const layerStatus = memory.layerStatus?.[layer] ?? (memory.loading ? 'loading' : memory.error ? 'error' : 'ok');
   // A layer that shows nothing while it is read, or after a read that failed, is not known to be empty.
-  const unread: LayerUnread | undefined = entities.length > 0 || layerStatus === 'ok' ? undefined
-    : layerStatus === 'loading' ? 'loading' : 'unavailable';
-  const isEmptyVerifiableMemory = layer === 'vm' && layerStatus === 'ok' && entities.length === 0;
+  const unread = entities.length > 0 ? undefined : unreadState(memory, layer);
+  const isEmptyVerifiableMemory = layer === 'vm' && !unread && entities.length === 0;
   const entityCount = memory.counts[layer];
 
   const handleTab = (tab: LayerContentTab) => (e: React.MouseEvent) => {
@@ -228,11 +245,7 @@ export function LayerContent({
     onTabChange(tab);
   };
 
-  const unreadBody = unread && (
-    <div className="v10-docs-placeholder v10-layer-empty-shell v10-layer-empty-fill">
-      <LayerReadState layer={layer} state={unread} onRetry={memory.refresh} />
-    </div>
-  );
+  const notice = unread && unreadNotice(memory, new Set([LAYER_CONFIG[layer].trustLevel]));
 
   return (
     <>
@@ -289,7 +302,7 @@ export function LayerContent({
                 contextGraphId={contextGraphId}
                 onComplete={memory.refresh}
                 readState={unread}
-                onRetry={memory.refresh}
+                memory={memory}
               />
               {!unread && (
                 <EntityList
@@ -318,28 +331,26 @@ export function LayerContent({
 
       {activeTab === 'graph' && (
         <div className="v10-layer-expand-body full-width" data-cg-scroll-key={`layer:${layer}:graph`}>
-          {unread && layerTriples.length === 0 ? unreadBody : (
-            <LayerGraphPanel
-              layer={layer}
-              triples={layerTriples}
-              onNodeClick={onNodeClick}
-              contextGraphId={contextGraphId}
-              swmAttribution={layer === 'swm' ? swmAttribution : undefined}
-              layerEntities={entities}
-            />
-          )}
+          <LayerGraphPanel
+            layer={layer}
+            unread={notice}
+            triples={layerTriples}
+            onNodeClick={onNodeClick}
+            contextGraphId={contextGraphId}
+            swmAttribution={layer === 'swm' ? swmAttribution : undefined}
+            layerEntities={entities}
+          />
         </div>
       )}
 
       {activeTab === 'docs' && (
         <div className="v10-layer-expand-body full-width">
-          {unreadBody || (
-            <DocumentsList
-              entities={entities}
-              contextGraphId={contextGraphId}
-              scrollKey={`layer:${layer}:docs`}
-            />
-          )}
+          <DocumentsList
+            unread={notice}
+            entities={entities}
+            contextGraphId={contextGraphId}
+            scrollKey={`layer:${layer}:docs`}
+          />
         </div>
       )}
     </>
@@ -503,10 +514,13 @@ export function DocumentsList({
   entities,
   contextGraphId,
   scrollKey,
+  unread,
 }: {
   entities: MemoryEntity[];
   contextGraphId?: string;
   scrollKey?: string;
+  /** Shown instead of the empty state when the documents were not read. */
+  unread?: React.ReactElement;
 }) {
 
   const docs = useMemo(() => {
@@ -540,7 +554,7 @@ export function DocumentsList({
   };
 
   if (docs.length === 0) {
-    return (
+    return unread ?? (
       <div className="v10-docs-placeholder v10-layer-empty-shell v10-layer-empty-fill" data-cg-scroll-key={scrollKey}>
         <EmptyState
           compact
