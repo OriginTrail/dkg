@@ -18,6 +18,7 @@ const outcomes = JSON.parse(readFileSync(
 
 const CREATE = '/api/knowledge-assets';
 const PUBLISH = '/api/knowledge-assets/notes/vm/publish';
+const REGISTER = '/api/context-graph/register';
 const scope = { context_graph_id: 'team', name: 'notes' };
 const oneShot = { ...scope, quads: [{ subject: 'urn:s', predicate: 'urn:p', object: 'v' }], also_share_swm: true };
 
@@ -81,5 +82,30 @@ describe('a publish whose catalog entry is pending', () => {
     const { error, ...published } = answer;
     expect(error).toBeTruthy();
     expect(await call('dkg_knowledge_asset_publish', scope)).toEqual({ ...published, partial: true, warning });
+  });
+});
+
+describe('a registration refused because the name is taken', () => {
+  const refused = 'was not registered and nothing was sent: its name is on chain as 7, and its id or metadata names '
+    + '0x2222222222222222222222222222222222222222 as its curator, not 0x1111111111111111111111111111111111111111. '
+    + 'Create the graph under another id.';
+
+  it.each([
+    ['as the node words it', `Context graph "team" ${refused}`],
+    ['whatever its text says', `Context graph "already registered" ${refused}`],
+  ])('stops the publish and gives the reason, %s', async (_case, error) => {
+    answers[REGISTER] = { status: 403, body: { error, code: 'CONTEXT_GRAPH_NAME_TAKEN' } };
+    answers[PUBLISH] = { status: 200, body: { status: 'confirmed' } };
+    const result = await call('dkg_knowledge_asset_publish', { ...scope, register_if_needed: true });
+    expect(result.error).toContain('its name is on chain as 7');
+    expect(paths).toEqual([REGISTER]);
+  });
+
+  it('goes on to publish when the graph itself is registered already', async () => {
+    answers[REGISTER] = { status: 409, body: { error: 'Context graph "team" is already registered on-chain (7)' } };
+    answers[PUBLISH] = { status: 200, body: { status: 'confirmed', ual: 'did:dkg:evm:31337/0x1/7' } };
+    const result = await call('dkg_knowledge_asset_publish', { ...scope, register_if_needed: true });
+    expect(result).toEqual({ status: 'confirmed', ual: 'did:dkg:evm:31337/0x1/7' });
+    expect(paths).toEqual([REGISTER, PUBLISH]);
   });
 });
