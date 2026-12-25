@@ -1521,6 +1521,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     callerAgentAddress?: string,
     delegation?: SignedAgentDelegation,
   ): Promise<void> {
+    await this.lookUpRecipientKeyBeforeAdmission(contextGraphId, agentAddress, callerAgentAddress);
     return this.withContextGraphJoinAdmissionLock(contextGraphId, (admissionLockToken) =>
       this.commitInviteAgentToContextGraph(
         admissionLockToken,
@@ -1668,11 +1669,8 @@ export class ContextGraphMethods extends DKGAgentBase {
 
     // Every admission path (direct invite, approval and delegation refresh) must
     // validate recipient readiness before changing the authoritative roster.
-    // A look-up can take half a minute, in which all that was read above may
-    // have changed: prepare again. The key is there now, so nobody looks twice.
-    if ((registeredParticipantMutation.kind === 'registered-private' || membershipMeta.accessPolicy === 'private')
-      && await this.ensureRecipientKeyForAdmission(contextGraphId, normalizedAgentAddress)) {
-      return this.prepareInviteAgentToContextGraph(admissionLockToken, contextGraphId, agentAddress, callerAgentAddress, delegation);
+    if (registeredParticipantMutation.kind === 'registered-private' || membershipMeta.accessPolicy === 'private') {
+      await this.assertRecipientKeyForAdmission(contextGraphId, normalizedAgentAddress);
     }
 
     return this.contextGraphMembershipMutations.prepare(

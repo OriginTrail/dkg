@@ -45,6 +45,7 @@ import { rememberBounded } from './bounded-map.js';
 import { hasActiveApprovedMemberDelegation } from './context-graph-member-proof.js';
 import { DELEGATION_SUBJECT_PREDICATES, memberDelegationPrefix } from './curator-meta-member-list.js';
 import { stripLiteral } from './dkg-agent-utils.js';
+import { forgetLogMessages, isNewLogMessage } from './internal/repeated-log-messages.js';
 import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from './private-roster-version.js';
 
 /** Set by the caller of a refresh before a share. */
@@ -197,10 +198,15 @@ export async function isAnswerTakenBeforeShare(
   const held = await readHeldRows(agent.store, contextGraphId);
   // Every refresh keeps the removals this node holds, also those the answer doesn't name.
   const after = [...answer, ...rootRows(held, DKG_ONTOLOGY.DKG_REVOKED_AGENT)];
-  if (isSameSet(new Set(after.map(rowKey)), new Set(held.map(rowKey)))) return false;
+  const subject = `list before a share ${contextGraphId}`;
+  if (isSameSet(new Set(after.map(rowKey)), new Set(held.map(rowKey)))) {
+    forgetLogMessages(agent, subject);
+    return false;
+  }
 
   const leave = (reason: string): false => {
-    agent.log.info(ctx, `The list of "${contextGraphId}" stays as it is before a share: in the owner's answer, ${reason}`);
+    const message = `The list of "${contextGraphId}" stays as it is before a share: in the owner's answer, ${reason}`;
+    if (isNewLogMessage(agent, subject, message)) agent.log.info(ctx, message);
     return false;
   };
   if (!isSameSet(definitionIn(held), definitionIn(answer)) || rootRows(answer, ...REGISTRATION_CLAIMS).length > 0) {
@@ -248,5 +254,6 @@ export async function isAnswerTakenBeforeShare(
     if (!heldMembers.has(member) && !(await hasUsableKey(agent.store, member, peers))) waiting.push(member);
   }
   if (waiting.length > 0) askForKeys(agent, contextGraphId, waiting, ctx);
+  else forgetLogMessages(agent, subject);
   return waiting.length === 0;
 }

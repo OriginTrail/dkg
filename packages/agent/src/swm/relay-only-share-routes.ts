@@ -176,11 +176,27 @@ export class GraphOwnerPeers {
     const cached = this.#byGraph.get(contextGraphId);
     const reuseFor = cached?.peerIds.every((peerId) => this.failedRecently(peerId)) ? GRAPH_OWNER_RETRY_AFTER_MS : GRAPH_OWNER_PEERS_TTL_MS;
     if (cached !== undefined && this.#now() - cached.at < reuseFor) return cached.peerIds;
+    return this.lookUp(contextGraphId, signal);
+  }
+
+  /** The owner's peers, looked up now whatever is remembered; the answer is what {@link of} reuses. */
+  async lookUp(contextGraphId: string, signal?: AbortSignal): Promise<readonly string[]> {
     const peerIds = await this.#resolve(contextGraphId, signal).catch((): readonly string[] => []);
     this.#byGraph.delete(contextGraphId);
     if (this.#byGraph.size >= MAX_CACHED_GRAPHS) this.#byGraph.delete(this.#byGraph.keys().next().value as string);
     this.#byGraph.set(contextGraphId, { at: this.#now(), peerIds });
     return peerIds;
+  }
+
+  /** The owner was looked up less than {@link GRAPH_OWNER_RETRY_AFTER_MS} ago, whether or not it was found. */
+  lookedUpLately(contextGraphId: string): boolean {
+    const cached = this.#byGraph.get(contextGraphId);
+    return cached !== undefined && this.#now() - cached.at < GRAPH_OWNER_RETRY_AFTER_MS;
+  }
+
+  /** Something changed that can make the owner known: the next look-up does not wait for the pause. */
+  forget(contextGraphId: string): void {
+    this.#byGraph.delete(contextGraphId);
   }
 
   mayConnect(peerId: string): boolean {

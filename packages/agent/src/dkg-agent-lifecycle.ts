@@ -4427,8 +4427,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               && this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true
             ) {
               if (await this.approvedJoinAsOwner(contextGraphId, structuralAgent, remotePeerId)) return [remotePeerId];
-              // Not waited for: the connection to the owner starts a sync of its own.
-              void this.connectPrivateGraphOwner(contextGraphId);
+              // Not waited for: the pull from the owner is one of its own.
+              void this.pullFromPrivateGraphOwnerOnceFound(contextGraphId);
             }
             return curatorPeers;
           },

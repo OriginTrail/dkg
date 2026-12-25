@@ -66,17 +66,22 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - A curator can add an agent to a private graph by wallet address when its node
   has never met that agent. An Edge has no list of all agents, so it refused
   such an address with `PRIVATE_RECIPIENT_NOT_READY`. Now it first looks the
-  agent's profile up in a Core's list, which can take half a minute. The OpenClaw
-  and Hermes adapters wait long enough for that.
+  agent's profile up in a Core's list, which can take half a minute. It does the
+  same before it approves a join request that came without the agent's key. The
+  join requests of other agents don't wait for the look-up, and the OpenClaw and
+  Hermes adapters wait long enough for it.
 - An Edge that joins a private graph now reads what the graph's owner shared
   before it joined. Such a share comes only with a pull from the owner, and an
   Edge skipped that pull until something filled its `agents` phonebook. A node
   now also pulls from the peer that approved its join request, for as long as
   that approval and its membership hold and the phonebook names no peer of the
   owner. Without such a peer, for example for a member who was on the list from
-  the start and never sent a join request, the node asks the phonebook for the
-  owner's peer and connects to it. A catch-up that somebody asked for waits for
-  that, up to a minute. When no peer could be asked for a private graph's shared
+  the start and has no approved join request, the node asks the phonebook for the
+  owner's peer and connects to it, or pulls at once when it is connected already.
+  In the background it asks at most once a minute per graph. A catch-up that
+  somebody asked for looks at once and waits for that, up to a minute. It asks a
+  peer that the caller names without this when the node already knows the owner's
+  peers. When no peer could be asked for a private graph's shared
   memory, the answer of `POST /api/shared-memory/catchup` now gives the reason,
   in `swmError` of the peers or in `hint`.
 - A share into a private context graph that isn't registered on the chain also

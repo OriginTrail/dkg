@@ -340,6 +340,35 @@ describe('the member list before a share', () => {
     expect(requests()).toBe(2);
   });
 
+  it('logs an owner that cannot be asked, or whose answer is not taken, once an hour and at each change', async () => {
+    const { host, owner, share } = await memberNode();
+    const lines = (level: 'warn' | 'info', text: string) => host.log[level].mock.calls
+      .filter(([, message]: [unknown, string]) => message.includes(text)).length;
+    const shares = async (count: number) => {
+      for (let turn = 0; turn < count; turn += 1) {
+        await share();
+        vi.advanceTimersByTime(SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
+      }
+    };
+    const refresh = host.refreshMetaFromCurator;
+    const failing = vi.fn(async () => { throw new Error('no route'); });
+    host.refreshMetaFromCurator = failing;
+    await shares(3);
+    expect(failing).toHaveBeenCalledTimes(3);
+    expect(lines('warn', 'Could not ask the owner')).toBe(1);
+
+    host.refreshMetaFromCurator = refresh;
+    owner.rows = ownerRows([OWNER]);
+    await shares(3);
+    expect(lines('info', 'stays as it is before a share')).toBe(1);
+    owner.rows = ownerRows([OWNER], [FIRST]);
+    await shares(2);
+    expect(lines('info', 'stays as it is before a share')).toBe(2);
+    vi.advanceTimersByTime(60 * 60_000);
+    await shares(2);
+    expect(lines('info', 'stays as it is before a share')).toBe(3);
+  });
+
   it('no longer sends to a removed member', async () => {
     const { owner, share } = await memberNode();
     owner.rows = ownerRows([OWNER, FIRST, LATE]);
