@@ -128,6 +128,17 @@ describe('RFC-64 durable SWM inventory catalog asset resolver', () => {
     await expect(resolve('public')).rejects.toThrow('durable RFC-64 workspace head differs');
   });
 
+  // Before 10.2.7 a direct update took the head over with the default settings, and only a new share gives it others.
+  it('leaves a copy without settings of its own out of the private lane until the asset is shared again', async () => {
+    await shareUnder(row.shareOperationId, { accessPolicy: 'ownerOnly' });
+    await shareUnder('refused-update', { accessPolicy: undefined });
+    // The private lane looks for the published asset instead, and there is none.
+    await expect(resolve('private')).rejects.toThrow('durable finalized VM projection differs');
+
+    await shareUnder('shared-again', { accessPolicy: 'ownerOnly' });
+    await expect(resolve('private')).resolves.toMatchObject({ projectionBytes: PROJECTION_BYTES });
+  });
+
   it('uses an exact finalized VM projection for a retained private row without an SWM head', async () => {
     await seedVmProjection(store, seal, PROJECTION_QUADS);
 

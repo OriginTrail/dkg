@@ -183,6 +183,10 @@ async function readHead(
   };
 }
 
+const normalizePeers = (peers: readonly string[] = []): string => JSON.stringify(
+  [...new Set(peers.map((peer) => peer.trim()).filter(Boolean))].sort(),
+);
+
 /**
  * Whether the head names a share by the same peer of exactly the staged content. A direct update of
  * a version that was shared before leaves such a head alone, as a queued one does: the author's
@@ -207,7 +211,8 @@ async function headNamesOwnShare(
     && head.privateMerkleRoot?.toLowerCase()
       === (privateMerkleRoot === undefined ? undefined : `0x${toHex(privateMerkleRoot)}`)
     && head.publisherPeerId === input.publisherPeerId?.trim()
-    && (input.accessPolicy === undefined || head.access.accessPolicy === input.accessPolicy);
+    && (input.accessPolicy === undefined || (head.access.accessPolicy === input.accessPolicy
+      && normalizePeers(head.access.allowedPeers) === normalizePeers(input.allowedPeers)));
 }
 
 /**
@@ -246,9 +251,6 @@ async function stageUnderWriteLock(
         kaUal: scope.ual,
         subGraphName: input.subGraphName,
       });
-      const normalizePeers = (peers: readonly string[] = []): string => JSON.stringify(
-        [...new Set(peers.map((peer) => peer.trim()).filter(Boolean))].sort(),
-      );
       const privateMerkleRoot = input.privateMerkleRoot === undefined
         ? undefined
         : `0x${toHex(input.privateMerkleRoot)}`;

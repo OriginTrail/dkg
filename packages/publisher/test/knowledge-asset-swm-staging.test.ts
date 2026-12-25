@@ -31,6 +31,8 @@ const B: readonly Quad[] = Object.freeze([
   Object.freeze({ subject: 'urn:asset', predicate: 'urn:value', object: '"b"', graph: '' }),
 ]);
 
+const ALLOW_LIST = { accessPolicy: 'allowList' as const, allowedPeers: ['peer-a', 'peer-b'] };
+
 describe('knowledge-asset SWM staging', () => {
   it('atomically accompanies a root stage while leaving named staging unchanged', async () => {
     const store = new OxigraphStore();
@@ -322,9 +324,10 @@ describe('knowledge-asset SWM staging', () => {
     { field: 'another private count', changed: { privateTripleCount: 2 } },
     { field: 'another peer', changed: { publisherPeerId: 'other-publisher' } },
     { field: 'another access policy', changed: { accessPolicy: 'public' } },
-  ] satisfies { field: string; changed: Partial<StageKnowledgeAssetSharedWorkingMemoryInputV1> }[])(
-    'points the head at a direct update with $field', async ({ changed }) => {
-      const fixture = await createReusableOperation();
+    { field: 'another list of peers', shared: ALLOW_LIST, changed: { ...ALLOW_LIST, allowedPeers: ['peer-a'] } },
+  ] satisfies { field: string; shared?: Change; changed: Change }[])(
+    'points the head at a direct update with $field', async ({ shared, changed }: { shared?: Change; changed: Change }) => {
+      const fixture = await createReusableOperation(shared);
       await fixture.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
         ...fixture.input, shareOperationId: 'direct-update', accessPolicy: undefined, ...changed,
       });
@@ -727,6 +730,8 @@ describe('knowledge-asset SWM staging', () => {
     })).resolves.toMatchObject({ shareOperationId });
   });
 });
+
+type Change = Partial<StageKnowledgeAssetSharedWorkingMemoryInputV1>;
 
 async function createReusableOperation(
   overrides: Partial<StageKnowledgeAssetSharedWorkingMemoryInputV1> = {},

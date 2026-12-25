@@ -11,8 +11,8 @@ import {
   MemoryLayer, WORKSPACE_OWNER_PREDICATE, contextGraphSharedMemoryMetaUri, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import {
-  STORAGE_ACK_LEDGER_GRAPH, generateKnowledgeAssetShareMetadata, storageAckLedgerEntryQuads, storeKnowledgeAssetWorkspaceHead,
-  xsdDateTimeLiteral,
+  STORAGE_ACK_LEDGER_GRAPH, generateKnowledgeAssetShareMetadata, isShareGone, resolveKnowledgeAssetWorkspaceHead, storageAckLedgerEntryQuads,
+  storeKnowledgeAssetOperationPublicQuads, storeKnowledgeAssetWorkspaceHead, xsdDateTimeLiteral,
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, OxigraphStore, UnsupportedTripleStoreCapabilityError, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../src/index.js';
@@ -55,12 +55,12 @@ async function share(store: TripleStore, n: number, ageMs: number, subjects = [`
 }
 
 /** The agent's own method over a bare store: no node, no chain. */
-function host(store: TripleStore, nodeRole: 'edge' | 'core' = 'edge') {
+function host(store: TripleStore, nodeRole: 'edge' | 'core' = 'edge', sharedMemoryTtlMs = 60_000) {
   const lines: string[] = [];
   const log = (_ctx: unknown, message: string) => { lines.push(message); };
   const owned = new Map<string, Map<string, string>>();
   const agent = {
-    store, config: { nodeRole, sharedMemoryTtlMs: 60_000 }, log: { info: log, warn: log }, swmCleanupInFlight: null,
+    store, config: { nodeRole, sharedMemoryTtlMs }, log: { info: log, warn: log }, swmCleanupInFlight: null,
     writeLocks: new Map<string, Promise<void>>(), workspaceOwnedEntities: owned,
     ensureStorageAckLedgerReady: async () => true, listStorageAckLedgerNamespaces: async () => [CG],
   };
@@ -468,6 +468,82 @@ describe('shared-memory expiry', () => {
     expect(await size(store, META, copy.op)).toBe(0);
     expect(await size(store, copy.graph)).toBe(stays ? 1 : 0);
     expect(await size(store, META, copy.head) > 0).toBe(stays);
+  });
+
+  describe('a share beside which another operation of its version was stored', () => {
+    const KA_UAL = `did:dkg:otp:20430/${AUTHOR}/9`;
+    const content = (text: string): Quad[] => [quad('', 'urn:asset:9', 'http://schema.org/name', `"${text}"`)];
+
+    /** Stored through the production writers, as a share, an update or a confirmation is; only a share takes the head. */
+    async function store9(
+      store: TripleStore, shareOperationId: string, ageMs: number,
+      { version = 1, quads = content('one'), privateRoot, takesHead = false }: { version?: number; quads?: Quad[]; privateRoot?: Uint8Array; takesHead?: boolean } = {},
+    ): Promise<string> {
+      const operation = {
+        store, graphManager: new GraphManager(store), contextGraphId: CG, kaUal: KA_UAL, assertionVersion: String(version), shareOperationId, quads,
+        publisherPeerId: 'peer', timestamp: new Date(Date.now() - ageMs),
+        ...(privateRoot ? { privateMerkleRoot: privateRoot, privateTripleCount: 1 } : { privateTripleCount: 0 }),
+      };
+      await storeKnowledgeAssetOperationPublicQuads(operation);
+      if (takesHead) {
+        await storeKnowledgeAssetWorkspaceHead(operation);
+        await store.insert(quads.map((entry) => ({ ...entry, graph: graph9 })));
+      }
+      return `urn:dkg:share:${CG}:${shareOperationId}`;
+    }
+    const graph9 = knowledgeAssetLayerGraphUri(CG, MemoryLayer.SharedWorkingMemory, createGraphKnowledgeAssetScope(KA_UAL, 1));
+    const headOf = (store: TripleStore) =>
+      resolveKnowledgeAssetWorkspaceHead({ store, graphManager: new GraphManager(store), contextGraphId: CG, kaUal: KA_UAL });
+    const gone = (store: TripleStore) =>
+      isShareGone(store, { contextGraphId: CG, name: 'nine', agentAddress: AUTHOR, kaUal: KA_UAL, sharedMemoryGraph: graph9 });
+
+    it('leaves the copy to a newer one with the same content, and goes for good when that has expired too', async () => {
+      const store = open();
+      const old = await store9(store, 'share', 3 * HOUR, { takesHead: true });
+      await store9(store, 'older-update', HOUR);
+      const update = await store9(store, 'update', HOUR / 2);
+
+      await expect(host(store, 'edge', 2 * HOUR).run()).resolves.toBe(1);
+
+      expect([await size(store, META, old), await size(store, graph9)]).toEqual([0, 1]);
+      expect((await headOf(store))?.shareOperationIds).toEqual(['update']);
+      expect(await gone(store)).toBe(false);
+
+      await expect(host(store).run()).resolves.toBe(2);
+
+      expect([await size(store, META, update), await size(store, graph9), await headOf(store)]).toEqual([0, 0, undefined]);
+      expect(await gone(store)).toBe(true);
+    });
+
+    it('leaves the copy to one that this Core signed for and still owes, however old', async () => {
+      const store = open();
+      await store9(store, 'share', 2 * HOUR, { takesHead: true });
+      const signed = await store9(store, 'signed', HOUR);
+      await store.insert(storageAckLedgerEntryQuads({
+        operationSubject: signed, namespace: CG, metaGraph: META, contextGraphId: '55', kaUal: KA_UAL,
+        assertionVersion: 1, operation: 'publish', signedAt: new Date(Date.now() - HOUR),
+      }));
+
+      await expect(host(store, 'core').run()).resolves.toBe(1);
+
+      expect(await size(store, graph9)).toBe(1);
+      expect((await headOf(store))?.shareOperationIds).toEqual(['signed']);
+    });
+
+    it.each([
+      ['other content', { quads: content('two') }],
+      ['another version', { version: 2 }],
+      ['another private part', { privateRoot: new Uint8Array(32).fill(7) }],
+    ])('does not leave it to one with %s', async (_what, change) => {
+      const store = open();
+      await store9(store, 'share', HOUR, { takesHead: true });
+      const other = await store9(store, 'other', 0, change);
+
+      await expect(host(store).run()).resolves.toBe(1);
+
+      expect([await size(store, graph9), await size(store, META, `${KA_UAL}#dkg-swm-head`)]).toEqual([0, 0]);
+      expect(await size(store, META, other)).toBeGreaterThan(1);
+    });
   });
 
   it('keeps a head when only one of the two times of its other operation keeps that', async () => {
