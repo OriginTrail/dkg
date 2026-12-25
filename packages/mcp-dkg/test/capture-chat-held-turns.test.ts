@@ -150,6 +150,33 @@ describe('capture-chat: a turn is shared once the privacy setting is known', () 
     expect(shared).toEqual([name(1), name(2)]);
   });
 
+  it('keeps a session private when any of its flags says so', async () => {
+    questions = [flags('team', 'private')];
+    await turn(1);
+    expect(shared).toEqual([]);
+    expect(hookLog()).toContain('auto-share skipped: session s1 is private');
+  });
+
+  it('shares nothing of a session that is private by the workspace default', async () => {
+    // The session's own flag is still in working memory, so the node answers with none.
+    workspace({ privacy: 'private' });
+    questions = [flags()];
+    await turn(1);
+    expect(shared).toEqual([]);
+    expect(state().unshared).toBeUndefined();
+
+    // A flag the node does hold speaks for the session.
+    questions = [flags('team')];
+    await turn(2);
+    expect(shared).toEqual([name(2)]);
+  });
+
+  it('shares a session that is not marked anywhere under the team default', async () => {
+    questions = [flags()];
+    await turn(1);
+    expect(shared).toEqual([name(1)]);
+  });
+
   it('asks nothing and holds nothing with autoShare off', async () => {
     questions = [stillLoading];
     await turn(1);

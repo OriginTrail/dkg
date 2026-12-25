@@ -446,8 +446,11 @@ function perTurnAssertionName(cfg, sessionKey, turnIdx) {
  *   'private' — the session has an explicit `chat:privacy "private"` flag;
  *               the operator opted out for this thread (via direct daemon
  *               writes or the node UI; the V9 MCP tool that used to flip
- *               this in-band is retired).
- *   'share'   — the node answered, and the session is not marked private.
+ *               this in-band is retired). Also when the node holds no flag
+ *               and `capture.privacy` is private: a session's own flag is in
+ *               working memory until it is shared, where the question below
+ *               does not look.
+ *   'share'   — otherwise, once the node has answered.
  *   'unknown' — the question failed (a node that is still starting answers
  *               503, and a question can run into a time limit). Nothing is
  *               shared then: the turn waits for a later answer.
@@ -461,7 +464,7 @@ async function readSharingSetting(cfg, state) {
     const q = `
       SELECT ?p WHERE {
         <${state.sessionUri}> <${P.privacy}> ?p .
-      } LIMIT 1`;
+      }`;
     const body = await postJson(cfg.api, '/api/query', cfg.token, {
       contextGraphId: cfg.project,
       subGraphName: cfg.subGraph,
@@ -470,9 +473,12 @@ async function readSharingSetting(cfg, state) {
     });
     const rows = body?.result?.bindings;
     if (!Array.isArray(rows)) throw new Error('/api/query → no bindings in the answer');
-    const raw = rows[0] ? String(rows[0].p ?? '') : '';
-    const privacy = raw.replace(/^"|"$/g, '').replace(/"\^\^<.*>$/, '').replace(/"@.+$/, '') || 'team';
-    return { setting: privacy === 'private' ? 'private' : 'share' };
+    // A session can carry more than one flag (the default it was written with and
+    // a later "private"), in no particular order: any "private" one counts.
+    const flags = rows.map((row) => String(row.p ?? '')
+      .replace(/^"|"$/g, '').replace(/"\^\^<.*>$/, '').replace(/"@.+$/, ''));
+    if (!flags.length) flags.push(cfg.privacy);
+    return { setting: flags.includes('private') ? 'private' : 'share' };
   } catch (err) {
     return { setting: 'unknown', reason: err?.message ?? String(err) };
   }
@@ -511,7 +517,7 @@ async function shareWaitingTurns(cfg, state) {
     log(`auto-share skipped: session ${sessionKey} is private`);
     return;
   }
-  for (const name of [...waiting]) {
+  for (const name of waiting) {
     let again = false;
     try {
       // Each assertion contains the complete turn and session payload, so share
