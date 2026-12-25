@@ -3,8 +3,7 @@
 /**
  * GH#3134 — rows of an author's SWM inventory that have no shared-memory copy left, so that each
  * one fails every projection of the author's catalog. There are two kinds: the asset is finalized
- * and the node retired its copy (until the retirement removed such rows, a node kept them; an
- * update of a published asset in a private graph leaves the row of the version before), or the
+ * and the node retired its copy (until the retirement removed such rows, a node kept them), or the
  * asset was never published and the time of its share is up. The clean-up of shared memory does
  * not touch the inventory, so the second kind always ends here. A projection failure of that kind
  * sweeps them out, once per inventory head: one pass over the rows, one exact removal, and so one
@@ -78,11 +77,7 @@ export async function healFinalizedSwmInventoryRowsV1(
       head: Readonly<{ objectDigest: string }>;
       rows: readonly Readonly<SwmAuthorInventoryRowV1>[];
     }>;
-    /**
-     * A finalized private lane places finalized assets from their verified copy, so their rows stay.
-     * That copy is of the newest version only: the row of a version before it goes in this lane too.
-     * An update of a published asset leaves such a row. The catalog keeps the entry it already has.
-     */
+    /** A finalized private lane places finalized assets from their verified copy, so their rows stay. */
     keepsFinalizedRows?: boolean;
     /** Which shares have expired; none do when it is absent. */
     expired?: ExpiredInventoryRowsV1;
@@ -110,12 +105,12 @@ export async function healFinalizedSwmInventoryRowsV1(
     const eligible = async (row: Readonly<SwmAuthorInventoryRowV1>) => {
       input.signal?.throwIfAborted();
       const due = input.expired?.isDue(row) === true;
-      const finalized = await finalizedVersionV1(input.store, input.contextGraphId, row);
+      if (input.keepsFinalizedRows === true && !due) return false;
+      const finalized = await finalizedAtOrAboveV1(input.store, input.contextGraphId, row);
       input.signal?.throwIfAborted();
-      const version = BigInt(row.assertionVersion);
-      if (finalized === undefined || finalized < version) return due && await input.expired!.isGone(row);
-      if (input.keepsFinalizedRows === true && finalized === version) return false;
-      return sharedCopyRetiredV1(input.store, graphManager, input.contextGraphId, row, input.signal);
+      if (!finalized) return due && await input.expired!.isGone(row);
+      return input.keepsFinalizedRows !== true
+        && await sharedCopyRetiredV1(input.store, graphManager, input.contextGraphId, row, input.signal);
     };
     // Each candidate moves between normal metadata and background workspace reads. Do not
     // oversubscribe either lane; a small queue must not make every retry overflow itself.
@@ -151,19 +146,18 @@ export async function healFinalizedSwmInventoryRowsV1(
   return removed;
 }
 
-/** The version of the row's asset that this node holds as finalized. */
-async function finalizedVersionV1(
+async function finalizedAtOrAboveV1(
   store: TripleStore,
   contextGraphId: ContextGraphIdV1,
   row: Readonly<SwmAuthorInventoryRowV1>,
-): Promise<bigint | undefined> {
+): Promise<boolean> {
   const stored = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, {
     contextGraphId,
     ual: row.kaUal,
   });
-  return stored.state === 'confirmed' && stored.envelope.subGraphName === undefined
-    ? BigInt(stored.envelope.assertionVersion)
-    : undefined;
+  return stored.state === 'confirmed'
+    && stored.envelope.subGraphName === undefined
+    && BigInt(stored.envelope.assertionVersion) >= BigInt(row.assertionVersion);
 }
 
 async function sharedCopyRetiredV1(
@@ -185,8 +179,7 @@ async function sharedCopyRetiredV1(
         ...(signal === undefined ? {} : { signal }),
       },
     });
-    // An asset has one shared copy: a head of a newer version has taken the place of the row's.
-    return head === undefined || BigInt(head.assertionVersion) > BigInt(row.assertionVersion);
+    return head === undefined;
   } catch (error) {
     // A torn head is not a retired copy; the finalized twin's own step removes such heads.
     if (error instanceof KnowledgeAssetWorkspaceHeadCorruptError) return false;
