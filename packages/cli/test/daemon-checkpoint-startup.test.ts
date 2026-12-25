@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, utimes, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DkgConfig } from '../src/config.js';
@@ -85,6 +85,18 @@ function track(booting: Promise<void>) {
   bootSettled = boot.catch(error => { bootError = error; });
   return boot;
 }
+
+it('removes at its start what a save of the config left behind when its process was killed', async () => {
+  const leftover = join(process.env.DKG_HOME!, 'config.json.tmp.4242.mb3k2a1z');
+  await writeFile(leftover, '{');
+  const hoursAgo = new Date(Date.now() - 2 * 60 * 60_000);
+  await utimes(leftover, hoursAgo, hoursAgo);
+  await startWorker(checkpointConfig());
+  await expect.poll(() => { if (bootError) throw bootError; return session.complete.mock.calls.length; }).toBe(1);
+  expect(existsSync(leftover)).toBe(false);
+  expect(existsSync(join(process.env.DKG_HOME!, 'config.json'))).toBe(true);
+  completion.resolve(coverage); await boot;
+});
 
 it('keeps the real daemon at HTTP 503 until coverage, then hands the same port to its API', async () => {
   start();
