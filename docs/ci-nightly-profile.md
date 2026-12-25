@@ -82,6 +82,9 @@ seed 640905, and their existing lane selection and browser coverage.
 
 The scheduled dispatcher and manual `nightly-equivalent` dispatch select the immutable controller's
 full plan, four-node managed-local Playwright suite, and 1,000 property trials.
+Managed-local means that the seven Playwright shards also run the folder
+`packages/node-ui/e2e/specs/devnet-local`. The verdict fails when no shard ran one of
+its files, or when a test in it was skipped.
 Their setup, assertions, deadlines and aggregate requirements are identical.
 An ordinary run cannot cancel this campaign. Another campaign on the same ref
 supersedes it; cancellation remains enabled for ordinary PRs.
