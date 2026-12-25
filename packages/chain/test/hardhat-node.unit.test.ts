@@ -5,7 +5,7 @@ import { expect, it } from 'vitest';
 import type { TestProject } from 'vitest/node';
 import { hardhatTestEnvironment } from '../../../scripts/lib/hardhat-test-env.mjs';
 import setup from './hardhat-global-setup.js';
-import { EVM_MODULE_DIR, waitForNode } from './hardhat-harness.js';
+import { EVM_MODULE_DIR, compileContracts, waitForNode } from './hardhat-harness.js';
 
 it('real concurrent setups use distinct RPCs, isolated deployment manifests and owned teardown', async () => {
   const contender = createServer();
@@ -15,6 +15,7 @@ it('real concurrent setups use distinct RPCs, isolated deployment manifests and 
   const environments = [hardhatTestEnvironment(), hardhatTestEnvironment()];
   const stops: Array<() => Promise<void>> = [];
   try {
+    await compileContracts();
     // Runs real deployContracts, hardhat.node.config and Helpers in both children.
     // deployContracts rejects a missing/mismatched manifest in its unique dir.
     const results = await Promise.allSettled(environments.map(async (env) => {
