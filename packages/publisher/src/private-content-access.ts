@@ -23,6 +23,11 @@ export interface PrivateContentVersion {
   readonly subGraphName?: string;
 }
 
+/** A Knowledge Asset, whichever version. */
+export interface PrivateContentAsset extends Omit<PrivateContentVersion, 'scope'> {
+  readonly ual: string;
+}
+
 /** What a caller names. Everything left out is worked out. */
 export interface NamedAccess {
   readonly accessPolicy?: AccessPolicy;
@@ -57,7 +62,8 @@ export class PrivateContentAccessRecords {
    * The policy that a share takes over from its context graph is not a named one. It says how the draft travels.
    */
   async recordShare(version: PrivateContentVersion, metaGraph: string, named: NamedAccess): Promise<void> {
-    const access = await this.resolve(version, metaGraph, true, named);
+    const { contextGraphId, scope: { ual }, subGraphName } = version;
+    const access = await this.resolve({ contextGraphId, ual, subGraphName }, metaGraph, true, named);
     await this.record(version, access.accessPolicy === 'allowList' && access.allowedPeers.length === 0
       ? { ...access, accessPolicy: 'ownerOnly' }
       : access);
@@ -111,12 +117,12 @@ export class PrivateContentAccessRecords {
    * write) fail closed to 'ownerOnly'. An owner that is neither named nor stored without doubt is 'unknown'.
    */
   async resolve(
-    version: PrivateContentVersion,
+    asset: PrivateContentAsset,
     metaGraph: string,
     hasPrivateContent: boolean,
     named: NamedAccess,
   ): Promise<PrivateContentAccess> {
-    const { ual } = version.scope;
+    const { ual, contextGraphId, subGraphName } = asset;
     const safeUal = assertSafeIri(ual);
     const existing = await this.store.query(
       `SELECT ?policy ?privateCount ?peer ?allowed ?version WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
@@ -135,7 +141,7 @@ export class PrivateContentAccessRecords {
     )];
     const [previous, otherPrevious] = stored('version');
     const own = previous && !otherPrevious && /^[1-9]\d*$/.test(previous)
-      ? await this.read({ ...version, scope: createGraphKnowledgeAssetScope(ual, previous) }, metaGraph)
+      ? await this.read({ contextGraphId, scope: createGraphKnowledgeAssetScope(ual, previous), subGraphName }, metaGraph)
       : undefined;
 
     const policies = stored('policy');

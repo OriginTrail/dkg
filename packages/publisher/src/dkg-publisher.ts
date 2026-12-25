@@ -4459,6 +4459,24 @@ export class DKGPublisher implements Publisher {
     } as InternalUpdateOptions);
   }
 
+  /**
+   * The access of a graph-scoped update: what its caller names, else what the version before it has.
+   *
+   * An update replaces the asset's whole row set in `_meta`. Access fields that the caller leaves out are therefore
+   * worked out here: the metadata generator would make a missing policy 'public'.
+   */
+  private async resolveGraphScopedUpdateAccessMeta(
+    metaGraph: string,
+    kaUal: string,
+    options: UpdateOptions,
+    hasPrivateContent: boolean,
+  ): Promise<PrivateContentAccess> {
+    const { contextGraphId, subGraphName } = options;
+    return assertUpdateAccess(
+      await this.privateAccess.resolve({ contextGraphId, ual: kaUal, subGraphName }, metaGraph, hasPrivateContent, options),
+    );
+  }
+
   async update(kaId: bigint, options: UpdateOptions): Promise<PublishResult> {
     // Runtime defense for JavaScript callers and stale compiled clients. The
     // public UpdateOptions type excludes pricingPolicy, but an initial-only
@@ -4636,14 +4654,15 @@ export class DKGPublisher implements Publisher {
         }
       }
       updatePrivateRoots = privateRoot ? [privateRoot] : [];
-      const target: PrivateContentVersion = { contextGraphId, scope: graphUpdate.scope, subGraphName: options.subGraphName };
       const metaGraph = options.targetMetaGraphUri ?? this.graphManager.metaGraphUri(contextGraphId);
-      // The converge below replaces the asset's whole row set. Access fields that the caller leaves out are
-      // therefore worked out here: the metadata generator would make a missing policy 'public'.
-      graphUpdateAccess = assertUpdateAccess(
-        await this.privateAccess.resolve(target, metaGraph, canonicalPrivateQuads.length > 0, options),
+      graphUpdateAccess = await this.resolveGraphScopedUpdateAccessMeta(
+        metaGraph,
+        graphUpdate.scope.ual,
+        options,
+        canonicalPrivateQuads.length > 0,
       );
       if (canonicalPrivateQuads.length > 0) {
+        const target: PrivateContentVersion = { contextGraphId, scope: graphUpdate.scope, subGraphName: options.subGraphName };
         // Before the transaction, so that a version whose local write is completed later, from the chain, has it.
         await (options.keepPrivateAccess
           ? this.privateAccess.keepShare(target, metaGraph, options)
