@@ -1,0 +1,4 @@
+# An asset's name after an update through the API, and shares made before a graph is registered; each twice on one network.
+devnet 6
+run ownership 3600 bash devnet/qa/repeat.sh 2 node scripts/devnet-test-ownership-and-fees.mjs
+run early 3600 bash devnet/qa/repeat.sh 2 node scripts/devnet-test-early-shares.mjs

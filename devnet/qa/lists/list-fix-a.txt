@@ -1,0 +1,3 @@
+# Shares of node 1 after publishes that the chain refused, and the suites that were red after it.
+devnet 6
+run fix-a 4000 bash devnet/qa/one.sh start probe-hub-rotation probe-multi-rpc-failover subgraphs-and-messages issue-1585-named-ka-swm
