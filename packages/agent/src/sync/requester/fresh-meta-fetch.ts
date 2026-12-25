@@ -128,7 +128,7 @@ export function fetchFreshContextGraphMeta(
   });
   // W1 §5.5 — TRIGGER attribution with a base case.
   //
-  // Every fresh `_meta` fetch funnels here, so one guard covers all four
+  // Every fresh `_meta` fetch funnels here, so one guard covers all five
   // enumerated callers:
   //   1. `runImmediatePostApprovalSync` (dkg-agent-lifecycle.ts) — requester,
   //      no enclosing operation (gossipsub handler)
@@ -137,14 +137,17 @@ export function fetchFreshContextGraphMeta(
   //      an admitted operation
   //   3. `authorizeSyncRequest` (sync/auth/request-authorize.ts) — RESPONDER,
   //      authorizing an inbound request; no requester operation exists
-  //   (1 to 3 reach it through the curator metadata refresh)
+  //   (1 to 3 reach it through the curator metadata refresh, as does 5)
   //   4. the sub-graph lookup of a write (`peer-sub-graph-registration.ts`) —
   //      requester, from the publisher's check before it refuses a write into
   //      a sub-graph the node has not registered; no enclosing operation
+  //   5. the member-list lookup before a share
+  //      (`internal/share-member-list-refresh.ts`) — requester; no enclosing
+  //      operation
   //
   // `control-plane` therefore covers BOTH requester-side and responder-side
   // control traffic. Anyone later reading it as "requester meta refresh" is
-  // wrong. A FIFTH caller must be checked against this list rather than
+  // wrong. A SIXTH caller must be checked against this list rather than
   // assumed to fit — the guard will silently give it a plausible label.
   //
   // Guarded on scope PRESENCE, never on `=== 'unspecified'`: an admitted

@@ -708,6 +708,8 @@ function rfc64CatalogAuthorityGenerationChangedV1(
     && (
       previous.policyDigest !== accepted.policyDigest
       || previous.roster?.version !== accepted.roster?.version
+      // The members can also change at the same version; the registry keeps them in canonical order.
+      || JSON.stringify(previous.roster?.members) !== JSON.stringify(accepted.roster?.members)
     );
 }
 
@@ -5091,6 +5093,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           inventory: persistence.inventory,
           kaBundles: persistence.kaBundles,
           store: this.store,
+          writeLocks: this.writeLocks,
           verifyIssuerSignature: clients.verifyIssuerSignature,
           beforeAppliedHeadCommit,
           acquireLegacySwmBoundaryLease: (scope, request) =>

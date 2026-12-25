@@ -29,6 +29,9 @@ import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
 import { computeTripleHashV10 as computeTripleHash, computeFlatKCRootV10 as computeFlatKCRoot } from './merkle.js';
 import { hasValidGraphScopedContent } from './graph-publish-envelope.js';
 import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
+import { dropPublishedShare } from './newer-catalog-share.js';
+import { isReceivedUpdateByNewOwner } from './update-by-new-owner.js';
+import { inheritedAccessPolicy, storedPrivateContent } from './inherited-access-policy.js';
 import {
   promoteUpdatedKaToPerCgId,
   resolveUalByBatchId,
@@ -154,6 +157,7 @@ export class UpdateHandler {
    * `kc-not-synced` for them, exactly as before this fix).
    */
   private readonly resolveOnChainCgId?: ResolveOnChainCgId;
+  private readonly writeLocks: Map<string, Promise<void>>;
 
   constructor(
     store: TripleStore,
@@ -162,6 +166,8 @@ export class UpdateHandler {
     options?: {
       knownBatchContextGraphs?: Map<string, string>;
       resolveOnChainCgId?: ResolveOnChainCgId;
+      /** The node's shared-memory write locks. */
+      writeLocks?: Map<string, Promise<void>>;
     },
   ) {
     this.store = store;
@@ -170,6 +176,7 @@ export class UpdateHandler {
     this.eventBus = eventBus;
     this.knownBatchContextGraphs = options?.knownBatchContextGraphs ?? new Map();
     this.resolveOnChainCgId = options?.resolveOnChainCgId;
+    this.writeLocks = options?.writeLocks ?? new Map();
   }
 
   async handle(data: Uint8Array, fromPeerId: string): Promise<void> {
@@ -213,6 +220,7 @@ export class UpdateHandler {
       let verifiedBlockNumber: number | undefined;
       let verifiedTxIndex: number | undefined;
       let verifiedMerkleRootCount: bigint | undefined;
+      let verifiedAuthorAddress: string | undefined;
 
       if (!this.chain.verifyKAUpdate) {
         if (this.chain.chainId !== 'none') {
@@ -229,6 +237,7 @@ export class UpdateHandler {
         verifiedBlockNumber = verification.blockNumber;
         verifiedTxIndex = verification.txIndex ?? 0;
         verifiedMerkleRootCount = verification.merkleRootCount;
+        verifiedAuthorAddress = verification.authorAddress;
       }
 
       // Ordering: use canonical (blockNumber, txIndex) for deterministic state across nodes.
@@ -259,6 +268,7 @@ export class UpdateHandler {
           verifiedBlockNumber,
           verifiedTxIndex,
           verifiedMerkleRootCount,
+          verifiedAuthorAddress,
           ctx,
         });
         return;
@@ -492,6 +502,7 @@ export class UpdateHandler {
     verifiedBlockNumber?: number;
     verifiedTxIndex?: number;
     verifiedMerkleRootCount?: bigint;
+    verifiedAuthorAddress?: string;
     ctx: OperationContext;
   }): Promise<void> {
     const {
@@ -503,6 +514,7 @@ export class UpdateHandler {
       verifiedBlockNumber,
       verifiedTxIndex,
       verifiedMerkleRootCount,
+      verifiedAuthorAddress,
       ctx,
     } = input;
     const kaId = BigInt(request.batchId);
@@ -602,12 +614,6 @@ export class UpdateHandler {
       graphUpdate.scope,
       graphUpdate.subGraphName,
     );
-    const swmGraph = knowledgeAssetLayerGraphUri(
-      request.contextGraphId,
-      MemoryLayer.SharedWorkingMemory,
-      graphUpdate.scope,
-      graphUpdate.subGraphName,
-    );
     const metaGraph = contextGraphMetaUri(request.contextGraphId);
     const validation = validateCanonicalGraphScopedKnowledgeAssetPayload(
       parsed,
@@ -621,15 +627,11 @@ export class UpdateHandler {
       );
       return;
     }
-    const prior = await this.readGraphScopedMetadata(
-      metaGraph,
-      graphUpdate.scope.ual,
-    );
-    // An update replaces content but must inherit access control, publisher,
-    // author, and sub-graph identity from the already-synced KA. Applying it
-    // without the V2 label row would invent those security attributes from
-    // gossip. Defer instead; normal durable sync supplies the authoritative
-    // metadata and current graph together.
+    const prior = await this.readGraphScopedMetadata(metaGraph, graphUpdate.scope.ual);
+    // An update replaces content but must inherit access control, publisher and
+    // sub-graph identity from the already-synced KA (sub-graph only, when it is by
+    // a new owner). Without the V2 label row nothing is known to inherit. Defer
+    // instead; durable sync supplies the authoritative metadata and graph together.
     if (
       prior.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION
       || prior.assertionVersion === undefined
@@ -640,9 +642,7 @@ export class UpdateHandler {
       );
       return;
     }
-    if (
-      prior.subGraphName !== graphUpdate.subGraphName
-    ) {
+    if (prior.subGraphName !== graphUpdate.subGraphName) {
       this.log.warn(
         ctx,
         `KA update rejected: subGraphName ${graphUpdate.subGraphName ?? '(root)'} conflicts with ` +
@@ -675,21 +675,25 @@ export class UpdateHandler {
       batchId: kaId,
       chainId: this.chain.chainId,
     };
-    const accessPolicy = prior.accessPolicy
-      ?? (graphUpdate.privateTripleCount > 0 ? 'ownerOnly' : 'public');
+    const recorded = { ...graphUpdate.scope, kaId, metaGraph, authors: prior.authorAddress ? [prior.authorAddress] : [] };
+    const byNewOwner = verifiedAuthorAddress !== undefined && await isReceivedUpdateByNewOwner(
+      this.chain, this.store, recorded, verifiedAuthorAddress, (message) => this.log.warn(ctx, message));
+    const kept: Partial<typeof prior> = byNewOwner ? {} : prior;
+    const accessPolicy = inheritedAccessPolicy(
+      { accessPolicy: kept.accessPolicy, hasPrivateContent: kept.hasPrivateContent ?? false }, graphUpdate.privateTripleCount > 0);
     const metadata = generateGraphKnowledgeAssetMetadata(
       {
         ual: graphUpdate.scope.ual,
         contextGraphId: request.contextGraphId,
         merkleRoot: computedRoot,
-        publisherPeerId: prior.publisherPeerId ?? request.publisherPeerId ?? fromPeerId,
+        publisherPeerId: kept.publisherPeerId ?? request.publisherPeerId ?? fromPeerId,
         accessPolicy,
-        ...(accessPolicy === 'allowList' && prior.allowedPeers.length > 0
-          ? { allowedPeers: prior.allowedPeers }
+        ...(accessPolicy === 'allowList' && kept.allowedPeers?.length
+          ? { allowedPeers: kept.allowedPeers }
           : {}),
         timestamp: new Date(),
         subGraphName: graphUpdate.subGraphName,
-        authorAddress: prior.authorAddress ?? graphUpdate.scope.agentAddress,
+        authorAddress: verifiedAuthorAddress ?? prior.authorAddress ?? graphUpdate.scope.agentAddress,
         assertionVersion: graphUpdate.scope.assertionVersion,
         publicTripleCount: graphUpdate.publicTripleCount,
         privateTripleCount: graphUpdate.privateTripleCount,
@@ -729,7 +733,6 @@ export class UpdateHandler {
             { code: 'KA_MATERIALIZATION_ATOMIC_UPDATE_UNSUPPORTED' },
           );
         }
-        await this.store.dropGraph(swmGraph);
         return 'applied' as const;
       },
     );
@@ -740,6 +743,8 @@ export class UpdateHandler {
       );
       return;
     }
+    const newer = await dropPublishedShare(this.store, this.writeLocks, { contextGraphId: request.contextGraphId, ...graphUpdate });
+    if (newer !== undefined) this.log.info(ctx, `Kept the shared version ${newer} of ${graphUpdate.scope.ual}`);
 
     if (verifiedBlockNumber !== undefined) {
       this.appliedUpdates.set(`${request.contextGraphId}:${request.batchId}`, {
@@ -813,6 +818,7 @@ export class UpdateHandler {
     ual: string,
   ): Promise<{
     accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
+    hasPrivateContent: boolean;
     allowedPeers: string[];
     publisherPeerId?: string;
     authorAddress?: string;
@@ -821,9 +827,10 @@ export class UpdateHandler {
     contentScopeVersion?: number;
   }> {
     const result = await this.store.query(
-      `SELECT ?policy ?allowedPeer ?publisherPeerId ?attributedTo ?subGraphName ?version ?scopeVersion WHERE {
+      `SELECT ?policy ?privateCount ?allowedPeer ?publisherPeerId ?attributedTo ?subGraphName ?version ?scopeVersion WHERE {
          GRAPH <${metaGraph}> {
            OPTIONAL { <${ual}> <${DKG_NS}accessPolicy> ?policy }
+           OPTIONAL { <${ual}> <${DKG_NS}privateTripleCount> ?privateCount }
            OPTIONAL { <${ual}> <${DKG_NS}allowedPeer> ?allowedPeer }
            OPTIONAL { <${ual}> <${DKG_NS}publisherPeerId> ?publisherPeerId }
            OPTIONAL { <${ual}> <${PROV_NS}wasAttributedTo> ?attributedTo }
@@ -833,7 +840,7 @@ export class UpdateHandler {
          }
        }`,
     );
-    if (result.type !== 'bindings') return { allowedPeers: [] };
+    if (result.type !== 'bindings') return { hasPrivateContent: false, allowedPeers: [] };
     const allowedPeers = new Set<string>();
     let accessPolicy: 'public' | 'ownerOnly' | 'allowList' | undefined;
     let publisherPeerId: string | undefined;
@@ -865,12 +872,9 @@ export class UpdateHandler {
     }
     return {
       accessPolicy,
+      hasPrivateContent: storedPrivateContent(result.bindings.map((row) => stripRdfLiteral(row['privateCount']))),
       allowedPeers: [...allowedPeers],
-      publisherPeerId,
-      authorAddress,
-      subGraphName,
-      assertionVersion,
-      contentScopeVersion,
+      publisherPeerId, authorAddress, subGraphName, assertionVersion, contentScopeVersion,
     };
   }
 

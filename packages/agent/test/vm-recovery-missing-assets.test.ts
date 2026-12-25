@@ -230,6 +230,54 @@ describe('an asset that no peer has', () => {
   });
 });
 
+describe('assets of a graph whose curator is not known, with one other holder', () => {
+  const HOLDER = '12D3KooWOnlyHolder';
+
+  /** The passes of a sweep every minute; which minutes ask for each asset. */
+  async function askedInMinutes(count: number, minutes: number, has: (ordinal: number, minute: number) => boolean) {
+    const h = await createVmRecoveryHostHarness({
+      name: 'VmEarlyAndMissing', localCgId: CG, peers: [HOLDER], targetCount: count, sizingUnavailable: true,
+      targetForOrdinal: (ordinal) => ({ localCgId: CG, onChainCgId: '1', ordinal, kaId: String(ordinal),
+        merkleRoot: 'root', reason: 'no-swm' as const, ual: `did:dkg:mock:31337/${ASSETS}/${ordinal}` }),
+      onFetch: (_peerId, targets, recovered) => {
+        for (const { ordinal } of targets) asked[ordinal]!.push(minute);
+        if (!targets.every(({ ordinal }) => has(ordinal, minute))) return 'clean-absent';
+        for (const { ordinal } of targets) recovered.add(ordinal);
+        return 'found';
+      },
+    });
+    agents.push(h.agent);
+    const asked = h.targets.map((): number[] => []);
+    let minute = 0;
+    h.internals.resolveCuratorPeerIdsForCg = async () => (
+      { peerIds: [], curatorIsLocal: false, legacyTripleResolved: false, lookupFailed: true });
+    h.internals.vmReconcileRotationNow = () => minute * MINUTE;
+    for (; minute < minutes; minute += 1) {
+      const rests = h.internals.vmReconcileRotationPolicy.resting(CG, 1n, [HOLDER]);
+      for (const target of h.targets) {
+        if (h.recovered.has(target.ordinal) || rests(target.ordinal)) continue;
+        h.internals.clearVmReconcileActiveFetchCooldown(CG);
+        await h.internals.recoverVmReconcileBatch(CG, 1n, [target], 100, () => true);
+      }
+    }
+    return asked;
+  }
+
+  it('gets the one that was asked for too early within two minutes, and lets the other rest', async () => {
+    const [early, never] = await askedInMinutes(2, 24 * 60, (ordinal, minute) => ordinal === 0 && minute >= 1);
+    expect(early).toHaveLength(2);
+    expect(early![1]).toBeLessThanOrEqual(2);
+    // Six rounds in the first hour are what one question every ten minutes made; then it rests.
+    expect(never!.filter((minute) => minute < 60).length).toBeLessThanOrEqual(6);
+    expect(never!.filter((minute) => minute >= 120).length).toBeLessThanOrEqual(8);
+  }, 60_000);
+
+  it('asks for a hundred that no peer has no more often than one question every ten minutes did', async () => {
+    const asked = await askedInMinutes(100, 60, () => false);
+    expect(Math.max(...asked.map((minutes) => minutes.length))).toBeLessThanOrEqual(6);
+  }, 60_000);
+});
+
 describe('the memory of missing assets', () => {
   const clock = { now: 0 };
   const memory = (curators: string[] = [], maxEntries?: number) => new VmRecoveryMissingAssets({
@@ -260,7 +308,9 @@ describe('the memory of missing assets', () => {
   it('asks a peer that never answered first, then the oldest answer, and a silent one last', () => {
     const assets = memory();
     expect(assets.nextRound(target(0), ['a'])).toBeUndefined();
+    expect(assets.hasRested(target(0))).toBe(false);
     missing(assets, HOUR, target(0), 'late');
+    expect(assets.hasRested(target(0))).toBe(true);
     expect(assets.nextRound(target(0), ['late', 'new'])).toEqual(['new', 'late']);
     clock.now = HOUR + 1; assets.noteAsked(target(0), 'later'); assets.noteMissing(target(0), 'later');
     for (let tries = 0; tries < 3; tries += 1) assets.noteAsked(target(0), 'silent');

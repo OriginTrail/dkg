@@ -114,6 +114,11 @@ export class VmRecoveryMissingAssets {
     });
   }
 
+  /** Whether the asset has left the ordinary pace: its rounds follow `nextRound`. */
+  hasRested(target: MissingAssetTarget): boolean {
+    return (this.current(target)?.pauseUntil ?? 0) > 0;
+  }
+
   /** The peers for the next round of an asset that has rested, best first; undefined at the ordinary pace. */
   nextRound(target: MissingAssetTarget, candidatePeerIds: readonly string[]): string[] | undefined {
     const asset = this.current(target);

@@ -45,6 +45,7 @@ import {
   isConnected,
   subGraphNames,
 } from './_helpers/core-hosted-definition-e2e.js';
+import { expectSharedAt, writeAndShare } from './_helpers/public-graph-member.js';
 import {
   HARDHAT_KEYS,
   createProvider,
@@ -190,13 +191,11 @@ describe('E2E: a Core serves the owner\'s definition of a hosted registered publ
     expect(isConnected(member, owner), 'the member never reached the owner').toBe(false);
 
     // POST /api/knowledge-assets naming the sub-graph, then .../swm/share.
-    const scope = { subGraphName: REPORTS };
-    const assertionName = `report-${RUN}`;
-    const subject = `urn:e2e:hosted-definition:${RUN}`;
-    await member.assertion.create(contextGraphId, assertionName, scope);
-    await member.assertion.write(contextGraphId, assertionName, [{ subject, predicate: NAME, object: '"a report"' }], scope);
-    const promoted = await member.assertion.promote(contextGraphId, assertionName, scope);
-    expect(promoted.promotedCount).toBeGreaterThan(0);
+    const report = { subject: `urn:e2e:hosted-definition:${RUN}`, predicate: NAME, object: '"a report"' };
+    await writeAndShare(member, contextGraphId, `report-${RUN}`, [report], REPORTS);
+    // The member may dial the owner by itself now that it shares: how the share
+    // travels is left open here, only that it arrives counts.
+    await expectSharedAt(owner, 'the owner', contextGraphId, report, REPORTS);
 
     // A sub-graph the owner registers later reaches the member through the
     // Core, which refreshes its copy from the owner before it serves it, once

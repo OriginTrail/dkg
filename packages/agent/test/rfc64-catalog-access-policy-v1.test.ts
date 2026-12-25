@@ -1034,6 +1034,23 @@ describe('RFC-64 D26 catalog access authorization', () => {
     expect(subject.lookup(NETWORK, CG)?.policyDigest).toBe(finalizedDigest);
   });
 
+  it('takes a roster that changes at the version it holds', async () => {
+    const privatePolicy = policy(1, 0);
+    const policyDigest = digestFor(privatePolicy);
+    const held: MemberRosterV1 = { ...roster(policyDigest), version: '2' };
+    const withoutRemote = held.members.filter(({ agentAddress }) => agentAddress !== REMOTE);
+    const subject = registry();
+    const accept = (next: MemberRosterV1) => subject.acceptAuthoritativeCurrent({ policy: privatePolicy, policyDigest, roster: next });
+
+    accept(held);
+    await expect(subject.authorize(authInput('fetch-inbound', policyDigest))).resolves.not.toBeNull();
+    expect(accept({ ...held, members: withoutRemote }).roster?.members).toEqual(withoutRemote);
+    await expect(subject.authorize(authInput('fetch-inbound', policyDigest))).resolves.toBeNull();
+    expect(accept(held).roster).toEqual(held);
+    expect(() => accept({ ...held, version: '1', members: withoutRemote })).toThrow(/does not advance its high-water/u);
+    expect(subject.lookup(NETWORK, CG)?.roster).toEqual(held);
+  });
+
   it('rejects a stale unregistered roster after a newer curator generation', () => {
     const privatePolicy = policy(1, 0);
     const policyDigest = digestFor(privatePolicy);
