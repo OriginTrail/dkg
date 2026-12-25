@@ -219,6 +219,60 @@ describe('a public graph that its subscribe job left unproven is caught up again
     }
   });
 
+  it.each([
+    { name: 'proved the graph', status: 'done', round: cleanEmptyRound },
+    { name: 'left it unproven and is repeated', status: 'unreachable', round: lossyEmptyRound },
+    { name: 'was put off', status: 'deferred', round: () => ({ ...lossyEmptyRound(), deferredBackpressure: 1 }) },
+    { name: 'failed', status: 'failed', round: (): CatchupJobResult => { throw new Error('no peer answered'); } },
+    { name: 'ran in the worker', status: 'done', round: undefined },
+  ])('asks once for the published assets, after the job of a subscribe call that $name', async ({ status, round }) => {
+    const member = memberEdge();
+    if (round) stubRunner([round, cleanEmptyRound]);
+    else {
+      const runner = createCatchupRunner(member.agent);
+      runners.push(runner);
+      daemonState.catchupRunner = runner;
+    }
+    const api = await startRoutes(member);
+    const asked: Array<{ contextGraphId: string; jobStatus: string | undefined }> = [];
+    (member.agent as any).requestVmReconcilePassAfterSubscribe = (contextGraphId: string) => {
+      asked.push({ contextGraphId, jobStatus: api.job(api.latestJobId()!)?.status });
+      return true;
+    };
+
+    const firstJobId = await api.subscribe();
+    await api.finished(firstJobId);
+    await waitUntil(() => (asked.length > 0 ? true : undefined), 'the pass to be asked for');
+
+    // The job was over by then. A repeat of it asks for nothing more.
+    expect(asked).toEqual([{ contextGraphId: CG, jobStatus: status }]);
+    if (armed().length > 0) {
+      fire(armed()[0]);
+      const repeatJobId = await waitUntil(() => {
+        const latest = api.latestJobId();
+        return latest !== firstJobId ? latest : undefined;
+      }, 'the repeated job');
+      await api.finished(repeatJobId);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(asked).toHaveLength(1);
+  });
+
+  it('asks for the published assets under the name the graph got while its job ran', async () => {
+    const member = memberEdge();
+    const named = '0x1111111111111111111111111111111111111111/named-meanwhile';
+    stubRunner([() => { member.adopt(CG, named); return cleanEmptyRound(); }, cleanEmptyRound]);
+    const asked: string[] = [];
+    (member.agent as any).requestVmReconcilePassAfterSubscribe = (contextGraphId: string) => {
+      asked.push(contextGraphId);
+      return true;
+    };
+    const api = await startRoutes(member);
+    await api.finished(await api.subscribe());
+    await waitUntil(() => (asked.length > 0 ? true : undefined), 'the pass to be asked for');
+    expect(asked).toEqual([named]);
+  });
+
   it('stops when the graph is unsubscribed, the daemon stops taking jobs or ends every repeat, or its runner was replaced', async () => {
     const stops: Array<{
       name: string;

@@ -2232,6 +2232,11 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     // Same synchronous run: this call's repeat sequence replaces any older one.
     followContextGraphCatchupJob({ ...subscribeJob, requestAgentAddress }, started);
     const { jobId } = started.job;
+    // The catch-up leaves a registered graph's published assets to the VM
+    // reconciler. Ask it for this graph once the job is over, however it ended.
+    void started.settled.then(() => agent.requestVmReconcilePassAfterSubscribe?.(
+      started.job.resolvedContextGraphId ?? contextGraphId,
+    ));
 
     try {
       await settlePrivateEmptyVmAtSubscribe(agent, dashDb, contextGraphId, readAuthority, callerAddr);
