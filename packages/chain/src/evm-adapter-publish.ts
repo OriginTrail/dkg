@@ -11,10 +11,11 @@ import { decodeV9UpdateReceiptLog, decodeV10UpdateReceiptLog, type UpdateReceipt
  */
 
 import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
-import { EVMChainAdapterBase, decodeConvictionCostCovered, type EvmSigner } from './evm-adapter-base.js';
+import { EVMChainAdapterBase, decodeConvictionCostCovered, isHistoricalStateUnavailable, type EvmSigner } from './evm-adapter-base.js';
 import { ethers, Contract } from 'ethers';
-import { canonicalBlock, sealedCreateStorage, storageAtReceipt, sealedUpdateHistory, storageAtSpentNonce } from './sealed-recovery-storage.js';
+import { canonicalBlock, emittedBy, emptyView, sealedCreateStorages, storageAtReceipt, sealedUpdateHistory } from './sealed-recovery-storage.js';
 
+import { attributionEvidence, publishAttribution, type PublishAttribution } from './publish-attribution.js';
 import type {
   BatchMintParams,
   BatchMintResult,
@@ -93,6 +94,8 @@ function isNonexistentTokenRevert(err: unknown): boolean {
  */
 interface ReceiptBinding {
   sealedLifecycleAddress?: string;
+  /** The storage registered now emitted the receipt's event: no older state is needed to name it. */
+  registered?: boolean;
   v9?: Contract;
   v10?: Contract;
   current(): boolean;
@@ -411,7 +414,7 @@ export class PublishMethods extends EVMChainAdapterBase {
     receipt: ethers.TransactionReceipt,
     facts: UpdateReceiptFacts,
     publisherAddress: string,
-    options: ChainReadOptions, { v10: storage, v9, current, sealedLifecycleAddress }: ReceiptBinding,
+    options: ChainReadOptions, { v10: storage, v9, current, sealedLifecycleAddress, registered = false }: ReceiptBinding,
   ): Promise<KAUpdateVerification> {
     const batchId = facts.kaId;
     const onChainMerkleRoot = facts.merkleRoot;
@@ -422,7 +425,7 @@ export class PublishMethods extends EVMChainAdapterBase {
       try {
         const history = sealedLifecycleAddress === undefined ? undefined : await this.readProviderRetryingNull(
           'sealed update history', provider => sealedUpdateHistory(provider, this.hubAddress,
-            receipt, sealedLifecycleAddress, String(storage.target), batchId), { signal: options.signal });
+            receipt, sealedLifecycleAddress, String(storage.target), batchId, registered), { signal: options.signal });
         if (history === null) return { verified: false };
         const roots = (history?.roots ?? await this.readContractWithOptions(
           storage, 'kas.getMerkleRootsAtUpdateBlock', 'getMerkleRoots',
@@ -620,7 +623,7 @@ export class PublishMethods extends EVMChainAdapterBase {
    * one flaky read on an otherwise healthy endpoint block a provable release.
    */
   async readFinalizedChainProofSnapshot(
-    params: { address: string; kaId: bigint; lifecycleAddress?: string; signedNonce?: number },
+    params: { address: string; kaId: bigint; lifecycleAddress?: string },
     options: ChainReadOptions = {},
   ): Promise<FinalizedChainProofSnapshot | null> {
     const sealed = params.lifecycleAddress !== undefined;
@@ -649,13 +652,13 @@ export class PublishMethods extends EVMChainAdapterBase {
           const accountNonce = await provider.getTransactionCount(params.address, block.number);
           if (sealed && !await canonicalBlock(provider, block.number, block.hash)) return null;
           let kaMinted: boolean | null = null;
-          const storage = sealed
-            ? await sealedCreateStorage(provider, block.number, params.lifecycleAddress, () => this.sealedStorageAt(provider, block.number))
-            : this.contracts.knowledgeAssetStorage;
-          if (sealed && !storage) return null;
-          if (storage) {
+          const registered = this.contracts.knowledgeAssetStorage;
+          const storages = params.lifecycleAddress === undefined ? registered ? [registered] : []
+            : await sealedCreateStorages(provider, block.number, params.lifecycleAddress, () => this.sealedStorageAt(provider, block.number));
+          if (storages === null) return null;
+          for (const storage of storages) {
             try {
-              const owner: string = await this.rebindContract(storage as Contract, provider)
+              const owner: string = await this.rebindContract(storage, provider)
                 .ownerOf(params.kaId, { blockTag: block.number });
               // r21 (🔴 3816664734) — a SUCCESSFUL zero-address owner is not proof of absence.
               // A compliant ERC721 reverts for a nonexistent token; a zero owner means the
@@ -664,15 +667,18 @@ export class PublishMethods extends EVMChainAdapterBase {
               const ownerAddress = ethers.getAddress(owner);
               kaMinted = ownerAddress === ethers.ZeroAddress ? null : true;
             } catch (err) {
-              // A chain answer classifies locally. Transport failures restart the whole snapshot.
+              // A chain answer classifies locally. Transport failures restart the whole snapshot,
+              // and so does an endpoint which does not hold the state of this block.
+              if (isHistoricalStateUnavailable(err)) return null;
               const code = (err as { code?: unknown })?.code;
               if (code !== 'CALL_EXCEPTION' && code !== 'BAD_DATA') throw err;
               kaMinted = isNonexistentTokenRevert(err) ? false : null;
             }
+            // Absence counts only when every storage reports it.
+            if (kaMinted !== false) break;
           }
-          if (sealed && kaMinted === false && !await storageAtSpentNonce(provider, this.hubAddress, params,
-            block.number, accountNonce, String(storage!.target))) return null;
-          if (sealed && !await canonicalBlock(provider, block.number, block.hash)) return null;
+          // An answer about the token that says neither: another endpoint may know.
+          if (sealed && (kaMinted === null || !await canonicalBlock(provider, block.number, block.hash))) return null;
           return { blockNumber: block.number, blockHash: block.hash, accountNonce, kaMinted };
         },
         { signal: options.signal, snapshotIdentity: { chainId: this.chainId, sealed } },
@@ -720,13 +726,18 @@ export class PublishMethods extends EVMChainAdapterBase {
     const lifecycle = options.sealedLifecycleAddress;
     if (lifecycle !== undefined) return {
       available: true,
-      resolve: async receipt => ({
-        sealedLifecycleAddress: lifecycle,
-        v10: await this.readProvider('Hub.getAssetStorageAddress(DKGKnowledgeAssets)',
-          provider => storageAtReceipt(provider, this.hubAddress, receipt, lifecycle),
-          { signal: options.signal, isEmptyResult: value => value == null }),
-        current: () => true,
-      }),
+      resolve: async receipt => {
+        const label = 'Hub.getAssetStorageAddress(DKGKnowledgeAssets)';
+        const known = this.contracts.knowledgeAssetStorage;
+        const registered = emittedBy(receipt, lifecycle, known) ? known : await this.readProviderRetryingNull(label,
+          provider => this.sealedStorageAt(provider, 'latest').catch(emptyView), { signal: options.signal });
+        if (emittedBy(receipt, lifecycle, registered)) {
+          return { sealedLifecycleAddress: lifecycle, registered: true, v10: registered, current: () => true };
+        }
+        const v10 = await this.readProviderRetryingNull(label,
+          provider => storageAtReceipt(provider, this.hubAddress, receipt, lifecycle), { signal: options.signal });
+        return { sealedLifecycleAddress: lifecycle, v10: v10 ?? undefined, current: () => true };
+      },
     };
     await this.init();
     const { knowledgeAssetsStorage: v9, knowledgeAssetStorage: v10 } = this.contracts;
@@ -824,6 +835,16 @@ export class PublishMethods extends EVMChainAdapterBase {
     return canonicalReceipt
       ? { status: 'confirmed', receipt: canonicalReceipt }
       : { status: 'rejected' };
+  }
+
+  /** Optional facts about a mined publish: reads which fail leave them unknown, never the publish. */
+  async readPublishAttribution(result: OnChainPublishResult): Promise<PublishAttribution | undefined> {
+    const { convictionCostCovered: cost, attributionInput: input, blockNumber } = result;
+    if (!cost || !input) return undefined;
+    const evidence = await this.readTipProvider('publish.attribution', provider =>
+      attributionEvidence(provider, this.hubAddress, { blockNumber, blockHash: input.blockHash }, input.signerWallet, cost.accountId),
+    { deadlineMs: Date.now() + 2_000 }).catch(() => null);
+    return publishAttribution(input.signerWallet, input.publisherNodeIdentityId, cost, evidence);
   }
 
   /** Apply header-read policy once, outside either event-format decoder. */

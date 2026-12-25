@@ -21,7 +21,7 @@ function completeResult(): AsyncKnowledgeAssetVmPublishCertifiedResult {
   };
 }
 
-async function scenario() {
+async function scenario(config: Partial<AsyncLiftPublisherConfig> = {}) {
   const store = new OxigraphStore();
   let finish!: (result: AsyncKnowledgeAssetVmPublishExecutionResult) => void;
   let reject!: (error: Error) => void;
@@ -41,6 +41,7 @@ async function scenario() {
         return execution;
       }, finalizeRecovered: repair,
     },
+    ...config,
   });
   await stageKnowledgeAssetShareSnapshot({ store });
   const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
@@ -79,6 +80,45 @@ describe('detached local completion', () => {
     })).resolves.toBeUndefined();
     expect((await s.publisher.getStatus(nextId))?.status).toBe('validated');
     expect(s.repair).not.toHaveBeenCalled();
+  });
+
+  it('releases the wallet without the checks of the queued seal, which only a recovery needs', async () => {
+    const proof = vi.fn(async () => recoveredResolution());
+    const evidence = vi.fn(async () => kaVmRecoveryEvidence());
+    const s = await scenario({ chainProofResolver: proof, knowledgeAssetVmPublishRecoveryResolver: evidence });
+    s.confirm();
+    await s.publisher.reconcileTransactions();
+    expect((await s.publisher.getStatus(s.jobId))?.status).toBe('included');
+    const unbound = { sealChainId: undefined, sealKav10Address: undefined, txHash: KA_VM_EXECUTOR_TX_HASH, operationKind: 'create' };
+    expect(proof.mock.calls.map(([lookup]: any) => lookup)).toEqual([expect.objectContaining(unbound)]);
+    expect(evidence.mock.calls.map(([, lookup, , options]: any) => [lookup, options.sameProcess])).toEqual([[expect.objectContaining(unbound), true]]);
+    s.reject(new Error('local work failed'));
+    await s.publisher.drainDetachedExecutions();
+
+    // The same job without the process that sent it: bound to the seal again.
+    const other = await scenario({ chainProofResolver: proof, knowledgeAssetVmPublishRecoveryResolver: evidence });
+    other.reject(new Error('local work failed'));
+    await other.publisher.drainDetachedExecutions();
+    await other.publisher.reconcileTransactions();
+    expect((proof.mock.calls as any).at(-1)[0]).toMatchObject({ sealChainId: expect.any(String), sealKav10Address: expect.any(String) });
+  });
+
+  it('keeps why a job in flight could not be settled until recovery learns more', async () => {
+    const answers = [{ status: 'unrecognized' }, { status: 'inconclusive', reason: 'absence-unproven' }, { status: 'pending-mempool' }] as const;
+    let turn = 0;
+    const s = await scenario({ chainProofResolver: async () => answers[turn++] ?? recoveredResolution() });
+    const check = async () => s.publisher.lastChainProofCheck((await s.publisher.getStatus(s.jobId))!)?.outcome;
+    s.reject(new Error('local work failed'));
+    await s.publisher.drainDetachedExecutions();
+    expect(await check()).toBeUndefined();
+    for (const expected of ['unrecognized', 'absence-unproven', undefined]) {
+      expect(await s.publisher.reconcileTransactions()).toBe(0);
+      expect(await check()).toBe(expected);
+      expect((await s.publisher.getStatus(s.jobId))?.status).toBe('broadcast');
+    }
+    expect(await s.publisher.reconcileTransactions()).toBe(1);
+    expect((await s.publisher.getStatus(s.jobId))?.status).toBe('finalized');
+    expect(await check()).toBeUndefined();
   });
 
   it.each(['unmarked', 'tentative', 'failed', 'local', 'confirmed-no-chain', 'wrong-hash', 'malformed'])(

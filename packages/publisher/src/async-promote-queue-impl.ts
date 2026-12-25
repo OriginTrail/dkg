@@ -13,6 +13,7 @@ import { PromoteAdmissionCoordinator, PromoteAdmissionError, type PromoteAdmissi
 import { recordUnstartedPromoteAttempt, isRetiredBoundRejection } from './promote-no-effect-rejection.js';
 import { FIND_ACTIVE_CONFLICT_SOURCE, createPromoteOwnershipReader, hasUnfinishedBoundObligation, readPromoteOwnershipCandidates, promoteOwnershipLookup, storedPromoteLaneScope, type PromoteConflictLookup } from './async-promote-ownership.js';
 import { PromoteRecordInspections } from './promote-record-inspection.js';
+import { damagedRecordJob, type DamagedRecord } from './promote-records.js';
 import { withPromoteControlLock } from './promote-control-lock.js';
 import { countPromoteJobsByState, listAllPromoteJobs, listPromoteJobsForSelector, listPromoteJobsPage, promoteListingTuning } from './promote-job-listing.js';
 import type { PromoteListingHost } from './promote-job-page.js';
@@ -247,6 +248,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   private readonly recovery: RecoveryWork = {
     observe: job => this.admissions.observe(job),
     recover: (job, now) => this.recoverExpiredJob(job, now),
+    endDamaged: (record, now) => this.endDamagedRecord(record, now),
   };
 
   async retireFailedJob(jobId: string, approval?: PromoteRetirementApproval) {
@@ -449,6 +451,19 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       await this.ensureGraph();
       return this.leases.reconcile(this.now(), this.recovery, scan).startup();
     }), onInspection);
+  }
+
+  /** Every write replaces the whole record, so what is left is one that can be read, recovered and cleared. */
+  private async endDamagedRecord(record: DamagedRecord, now: number): Promise<'reclaimed' | 'abandoned' | 'pending'> {
+    const ended = damagedRecordJob(record);
+    if (!ended) return 'pending';
+    const { job, renamed } = ended;
+    if (!renamed && !isTerminalPromoteJobState(job.state)) return this.recoverExpiredJob(job, now);
+    if (renamed) {
+      await this.abandonForManualInspection(job, now, 'damaged share record: it names another job; needs operator inspection',
+        'The stored share record names another job; recovery ended it without running it again');
+    } else await this.writeJob(job);
+    return 'abandoned';
   }
 
   private async recoverExpiredJob(job: PromoteJob, now: number): Promise<'reclaimed' | 'abandoned' | 'pending'> {

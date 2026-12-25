@@ -4812,26 +4812,30 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
     const evidence = pcaReader((a as any).hubAddress, 123, 7n);
     // Stub only the RPCs. Keep the production tip-read policy and its deadline.
     Object.assign((a as any).provider, { getBlock, call: evidence.call });
-    const publish = () => a.createKnowledgeAssets({
+    const result = await a.createKnowledgeAssets({
       ...makeV10PublishParams(walletB.address), publisherNodeIdentityId: 33n,
     });
-    let result: Awaited<ReturnType<typeof publish>> | undefined;
+    // The publish returns, and is recorded, before anyone asks for these facts.
+    expect(getBlock.calls).toEqual([]);
+    expect(evidence.lookups).toEqual([]);
+    const read = () => a.readPublishAttribution(result);
+    let attribution: Awaited<ReturnType<typeof read>>;
     if (history === 'stalled') {
       vi.useFakeTimers();
       try {
-        const done = publish().then(value => { result = value; });
+        const done = read().then(value => { attribution = value; });
         await vi.advanceTimersByTimeAsync(0);
         expect(getBlock.calls).toEqual([[123]]);
         await vi.advanceTimersByTimeAsync(1_999);
-        expect(result).toBeUndefined();
+        expect(attribution).toBeUndefined();
         await vi.advanceTimersByTimeAsync(1);
-        expect(result).toBeDefined();
+        expect(attribution).toBeDefined();
         await done;
       } finally {
         vi.useRealTimers();
       }
     } else {
-      result = await publish();
+      attribution = await read();
     }
     expect(evidence.lookups).toEqual([walletB.address]);
     expect(getBlock.calls).toEqual([[123]]);
@@ -4841,17 +4845,18 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
       convictionCostCovered: {
         accountId: 7n, epoch: 42, baseCost: 1000n, discountedCost: 700n, drawnFromEpoch: 500n, drawnFromTopUp: 200n,
       },
-      publishAttribution: {
-        signerWallet: walletB.address, publisherNodeIdentityId: '33', pcaAccountId: '7',
-        ...(history === 'available' ? {
-          signerNodeIdentityId: '11', pcaPrimaryNode: '22', allocationNode: '22',
-          allocationStatus: 'designated', publisherDiffersFromPrimary: true,
-        } : {
-          signerNodeIdentityId: null, allocationStatus: 'unknown', allocationNode: null,
-          pcaPrimaryNode: null, publisherDiffersFromPrimary: null,
-        }),
-      },
     });
+    expect(attribution).toMatchObject({
+      signerWallet: walletB.address, publisherNodeIdentityId: '33', pcaAccountId: '7',
+      ...(history === 'available' ? {
+        signerNodeIdentityId: '11', pcaPrimaryNode: '22', allocationNode: '22',
+        allocationStatus: 'designated', publisherDiffersFromPrimary: true,
+      } : {
+        signerNodeIdentityId: null, allocationStatus: 'unknown', allocationNode: null,
+        pcaPrimaryNode: null, publisherDiffersFromPrimary: null,
+      }),
+    });
+    expect(await a.readPublishAttribution({ ...result, convictionCostCovered: undefined })).toBeUndefined();
   });
 
   it('names the publish receipt block timestamp read by the receipt block hash', async () => {

@@ -13,6 +13,13 @@ export interface PublishAttribution {
   publisherDiffersFromPrimary: boolean | null;
 }
 
+/** Known when the transaction was sent, not part of its receipt's events. */
+export interface AttributionInput {
+  signerWallet: string;
+  publisherNodeIdentityId: bigint;
+  blockHash: string;
+}
+
 type Evidence = {
   signerIdentity: bigint | null;
   account: { primary: bigint; createdEpoch: number; changedEpoch: number } | null;

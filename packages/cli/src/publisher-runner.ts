@@ -888,7 +888,7 @@ export function createKnowledgeAssetVmPublishRecoveryResolver(
 ): AsyncKnowledgeAssetVmPublishRecoveryResolver {
   const source = recoverySource(adapters, observations);
   return async (job, recorded, verdictRecovery, options) => {
-    const target = await readRecoveryTarget(source, recorded, options?.signal, job);
+    const target = await readRecoveryTarget(source, recorded, options?.signal, options?.sameProcess ? undefined : job);
     if (target.status !== 'ready') return null;
     const { chain, lookup } = target;
     return target.run(async () => {

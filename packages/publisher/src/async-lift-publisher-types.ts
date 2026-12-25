@@ -798,8 +798,8 @@ export type AsyncKnowledgeAssetVmPublishRecoveryResolver = (
    * resolver, which stops `recover()` hanging but leaves the resolver's own chain reads running
    * after the pass gave up. Handed through so a cooperating resolver cancels its reads instead of
    * leaking them once per timed-out pass. Aborting establishes nothing, so the job stays held.
-   */
-  options?: { readonly signal?: AbortSignal },
+   * `sameProcess`: the executor that sent it still runs, so the seal's network is not checked again. */
+  options?: { readonly signal?: AbortSignal; readonly sameProcess?: boolean },
 ) => Promise<AsyncKnowledgeAssetVmPublishRecoveryEvidence | null>;
 
 export interface AsyncLiftPublisherConfig {

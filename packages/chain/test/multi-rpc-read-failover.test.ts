@@ -171,24 +171,137 @@ describe('multi-RPC read failover (real loopback providers)', () => {
     expect(backup.hits('eth_call')).toBe(3);
   });
 
-  it('holds a sealed create when only the replacement storage reports absence', async () => {
+  const REPLACEMENT = '0x0000000000000000000000000000000000000003';
+  const unminted = { code: 3, message: 'execution reverted',
+    data: new Interface(['error Error(string)']).encodeErrorResult('Error', ['ERC721: invalid token ID']) };
+
+  /** The lifecycle writes to KAS while the Hub names a replacement; `minted` lists who holds the token. */
+  function replacedStorages(minted: string[], calls: string[], registered = REPLACEMENT) {
+    const to = (params: unknown[]) => (params[0] as { to: string }).to;
+    return {
+      results: { eth_getBlockByNumber: block, eth_getTransactionCount: '0x9' },
+      errorFor: ({ method, params }: { method: string; params: unknown[] }) => {
+        if (method === 'eth_call') calls.push(to(params));
+        return method === 'eth_call' && [KAS, REPLACEMENT].includes(to(params)) && !minted.includes(to(params)) ? unminted : undefined;
+      },
+      respond: ({ method, params }: { method: string; params: unknown[] }) => method !== 'eth_call' ? undefined
+        : word(to(params) === AUTHOR ? KAS : to(params) === HUB ? registered : AUTHOR),
+    };
+  }
+
+  it.each([
+    [[], REPLACEMENT, false, [AUTHOR, HUB, KAS, REPLACEMENT]],
+    [[KAS], REPLACEMENT, true, [AUTHOR, HUB, KAS]],
+    [[REPLACEMENT], REPLACEMENT, true, [AUTHOR, HUB, KAS, REPLACEMENT]],
+    [[], KAS, false, [AUTHOR, HUB, KAS]],
+  ] as const)('releases a dropped create only when every storage reports absence (minted in %j, registered %s)', async (minted, registered, kaMinted, expected) => {
     const calls: string[] = [];
-    const rpc = trackServer(await startLoopbackRpc({ results: {
-      eth_getBlockByNumber: block, eth_getTransactionCount: '0x9',
-    }, respond: ({ method, params }) => {
-      if (method !== 'eth_call') return;
-      const { to } = params[0] as { to: string };
-      calls.push(to);
-      if (to === AUTHOR) return '0x' + '0'.repeat(63) + '2';
-      if (to === HUB) return '0x' + '0'.repeat(63) + '3';
-      throw new Error('must not ask replacement for owner');
-    } }));
+    const rpc = trackServer(await startLoopbackRpc(replacedStorages([...minted], calls, registered)));
     const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: rpc.url })));
     await withRpcRequestContext({ expectedChainId: 31337n }, async () => {
-      expect(await a.readFinalizedChainProofSnapshot({ address: AUTHOR, kaId: 1n, lifecycleAddress: AUTHOR })).toBeNull();
+      expect(await a.readFinalizedChainProofSnapshot({ address: AUTHOR, kaId: 1n, lifecycleAddress: AUTHOR }))
+        .toMatchObject({ accountNonce: 9, kaMinted });
       expect(await a.readFinalizedChainProofSnapshot({ address: AUTHOR, kaId: 1n, lifecycleAddress: '0x' + '0'.repeat(40) })).toBeNull();
     });
-    expect(calls).toEqual([AUTHOR, HUB]);
+    expect(calls).toEqual(expected);
+    // One nonce for each snapshot, however long ago the transaction was sent.
+    expect(rpc.hits('eth_getTransactionCount')).toBe(2);
+    expect(rpc.hits('eth_getLogs')).toBe(0);
+  });
+
+  it.each([
+    [true, AUTHOR, 'No state available for block 0x10', 1], [false, AUTHOR, 'No state available for block 0x10', 1],
+    [true, KAS, 'an answer nobody expected', 3], [false, KAS, 'an answer nobody expected', 3],
+  ] as const)('asks the next endpoint when one does not hold the state of the proof block (first=%s, asked %s: %s)', async (first, unanswered, message, asked) => {
+    const calls: string[] = [];
+    const without = trackServer(await startLoopbackRpc({ ...replacedStorages([], []),
+      errorFor: ({ method, params }) => method === 'eth_call' && (params[0] as { to: string }).to === unanswered
+        ? { code: -32000, message } : undefined }));
+    const healthy = trackServer(await startLoopbackRpc(replacedStorages([], calls)));
+    const [one, two] = first ? [without, healthy] : [healthy, without];
+    const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: one.url, rpcUrls: [two.url] })));
+    await withRpcRequestContext({ expectedChainId: 31337n }, async () => {
+      expect(await a.readFinalizedChainProofSnapshot({ address: AUTHOR, kaId: 1n, lifecycleAddress: AUTHOR })).toMatchObject({ kaMinted: false });
+    });
+    expect(without.hits('eth_call')).toBe(first ? asked : 0);
+  });
+
+  it('does not take a proof from a block that changed, nor from an endpoint of another network', async () => {
+    const reorged = replacedStorages([], []);
+    let asked = 0;
+    const rpc = trackServer(await startLoopbackRpc({ ...reorged, respond: request => {
+      if (request.method === 'eth_call') asked += 1;
+      return request.method === 'eth_getBlockByNumber' && asked > 0 ? { ...block, hash: TX_HASH } : reorged.respond(request);
+    } }));
+    const other = trackServer(await startLoopbackRpc({ ...replacedStorages([], []), results: { eth_chainId: '0x7a6a' } }));
+    const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: other.url, rpcUrls: [rpc.url], staticNetwork: false })));
+    await withRpcRequestContext({ expectedChainId: 31337n }, async () => {
+      expect(await a.readFinalizedChainProofSnapshot({ address: AUTHOR, kaId: 1n, lifecycleAddress: AUTHOR })).toBeNull();
+    });
+    expect(asked).toBeGreaterThan(0);
+    expect(other.hits('eth_call')).toBe(0);
+  });
+
+  const HISTORY_ERRORS = ['No state available for block 0xf', 'Unknown state. First available state is 1',
+    'missing trie node', 'an answer nobody expected'];
+
+  /** A mined create of the sealed lifecycle, emitted by KAS. `older` answers a state read at an earlier block. */
+  function minedCreate(registered: string, older?: string) {
+    const abi = new Interface(KAS_ABI);
+    const created = abi.encodeEventLog(abi.getEvent('KnowledgeAssetCreated')!,
+      [1n, AUTHOR, 'publish-op', `0x${'11'.repeat(32)}`, 1n, 1n, 2n, 1n, false]);
+    const log = { ...created, address: KAS, blockHash: BLOCK_HASH, blockNumber: '0x10',
+      logIndex: '0x0', transactionHash: TX_HASH, transactionIndex: '0x0', removed: false };
+    return {
+      results: { eth_getTransactionReceipt: { ...reverted, status: '0x1', to: AUTHOR, logs: [log] }, eth_getLogs: [] },
+      errorFor: ({ method, params }: { method: string; params: unknown[] }) => older && method === 'eth_call' && params[1] !== 'latest'
+        ? { code: -32000, message: older } : undefined,
+      respond: ({ method, params }: { method: string; params: unknown[] }) => {
+        if (method === 'eth_getBlockByNumber') return receiptBlock(params[0]);
+        if (method !== 'eth_call') return undefined;
+        if (isHubGetter(params[0])) return hubWord;
+        return word((params[0] as { to: string }).to === HUB ? registered : KAS);
+      },
+    };
+  }
+
+  it.each(HISTORY_ERRORS)('confirms a mined create after a restart on one endpoint without older state (%s)', async older => {
+    const rpc = trackServer(await startLoopbackRpc(minedCreate(KAS, older)));
+    // A new adapter: nothing is known from the run that sent the transaction.
+    const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: rpc.url })));
+    await withRpcRequestContext({ expectedChainId: 31337n }, async () => {
+      const result = await a.resolvePublishTransaction(TX_HASH, { sealedLifecycleAddress: AUTHOR });
+      expect(result).toMatchObject({ status: 'confirmed', publish: { knowledgeAssetsContract: KAS, kaId: 1n } });
+      expect(await a.resolveCanonicalFinalizationReceipt(TX_HASH, { sealedLifecycleAddress: AUTHOR })).toMatchObject({ status: 'confirmed' });
+    });
+    expect(rpc.hits('eth_call')).toBe(2);
+    expect(rpc.hits('eth_getLogs')).toBe(0);
+  });
+
+  it('needs no state read at all while the storage that emitted the event is the known one', async () => {
+    const rpc = trackServer(await startLoopbackRpc(minedCreate(KAS, 'missing trie node')));
+    const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: rpc.url })));
+    (a as unknown as { contracts: Record<string, Contract> }).contracts.knowledgeAssetStorage = new Contract(KAS, KAS_ABI);
+    await withRpcRequestContext({ expectedChainId: 31337n }, async () => {
+      expect((await a.resolvePublishTransaction(TX_HASH, { sealedLifecycleAddress: AUTHOR })).status).toBe('confirmed');
+    });
+    expect(rpc.hits('eth_call')).toBe(0);
+  });
+
+  it.each(HISTORY_ERRORS.flatMap(older => [true, false].map(first => ({ older, first }))))(
+    'asks every endpoint for the storage of a create when it was replaced since ($older, first=$first)', async ({ older, first }) => {
+    const without = trackServer(await startLoopbackRpc(minedCreate(REPLACEMENT, older)));
+    const healthy = trackServer(await startLoopbackRpc(minedCreate(REPLACEMENT)));
+    const [one, two] = first ? [without, healthy] : [healthy, without];
+    const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: one.url, rpcUrls: [two.url] })));
+    await withRpcRequestContext({ expectedChainId: 31337n }, async () => {
+      expect(await a.resolvePublishTransaction(TX_HASH, { sealedLifecycleAddress: AUTHOR }))
+        .toMatchObject({ status: 'confirmed', publish: { knowledgeAssetsContract: KAS } });
+    });
+    const alone = track(new EVMChainAdapter(minimalConfig({ rpcUrl: without.url })));
+    await withRpcRequestContext({ expectedChainId: 31337n }, async () => {
+      expect(await alone.resolvePublishTransaction(TX_HASH, { sealedLifecycleAddress: AUTHOR })).toEqual({ status: 'unrecognized' });
+    });
   });
 
   const receiptBlock = (height: unknown) => height === '0xf' ? { ...block, hash: TX_HASH, number: '0xf' } : block;
@@ -206,81 +319,19 @@ describe('multi-RPC read failover (real loopback providers)', () => {
       transactionHash: TX_HASH, transactionIndex: index, logIndex: index, removed: false }];
   }
 
-  it.each(['steady', 'reinitialized', 'rotation', 'fork', 'spent-fork', 'anchor-fork', 'other-hub', 'nonce-moved', 'wrong-primary'])('checks the spent nonce deployment before releasing a sealed CREATE (%s)', async mode => {
-    const replacement = '0x0000000000000000000000000000000000000003';
-    const revert = new Interface(['error Error(string)']).encodeErrorResult('Error', ['ERC721: invalid token ID']);
-    const slots: unknown[] = [];
-    let reads = 0;
-    let transitionReads = 0;
-    let rotationsChecked = false;
-    let lateHashChanged = false;
-    const rpc = trackServer(await startLoopbackRpc({
-      results: { eth_getTransactionByHash: null, eth_getTransactionReceipt: null },
-      errorFor: ({ method, params }) => method === 'eth_call' && (params[0] as { to: string }).to === replacement
-        ? { code: 3, message: 'execution reverted', data: revert } : undefined,
-      respond: ({ method, params }) => {
-        if (method === 'eth_getLogs') {
-          rotationsChecked = true;
-          if (mode === 'other-hub' && (params[0] as { address: string }).address === KAS) {
-            return [KAS, replacement].flatMap((target, i) =>
-              rotationLogs({ ...(params[0] as object), address: HUB }, 13, target, '0x' + i).map(log => ({ ...log, address: KAS })));
-          }
-          return mode === 'rotation' ? rotationLogs(params[0], 13, KAS, '0x1') : [];
-        }
-        const height = params[0] === 'latest' ? 16 : Number(params[0]);
-        if (method === 'eth_getBlockByNumber' && rotationsChecked
-          && ((height === 13 && mode === 'spent-fork') || (height === 16 && mode === 'anchor-fork'))) lateHashChanged = true;
-        if (method === 'eth_getBlockByNumber') return {
-          ...block, number: '0x' + height.toString(16),
-          hash: lateHashChanged || (mode === 'fork' && reads > 0 && height === 16 && params[0] !== 'latest') ? TX_HASH : BLOCK_HASH,
-        };
-        if (method === 'eth_getTransactionCount') {
-          ++reads;
-          if (mode === 'nonce-moved' && Number(params[1]) === 13 && ++transitionReads > 1) return '0x8';
-          return Number(params[1]) >= 13 ? '0x9' : '0x8';
-        }
-        if (method !== 'eth_call') return;
-        const { to } = params[0] as { to: string };
-        if (to === KAS) return word(AUTHOR);
-        if (isHubGetter(params[0])) return mode === 'other-hub' ? word(KAS) : hubWord;
-        if (to === AUTHOR) slots.push(params[1]);
-        return word(mode === 'reinitialized' && Number(params[1]) < 15 ? KAS : replacement);
-      },
-    }));
-    const params = { address: AUTHOR, lifecycleAddress: AUTHOR, kaId: 1n };
-    if (mode === 'wrong-primary') {
-      const wrong = trackServer(await startLoopbackRpc({ results: { eth_chainId: '0x7a6a' } }));
-      const adapter = track(new EVMChainAdapter(minimalConfig({ rpcUrl: wrong.url, rpcUrls: [rpc.url], staticNetwork: false })));
-      expect(await adapter.readFinalizedChainProofSnapshot({ ...params, signedNonce: 8 }))
-        .toMatchObject({ accountNonce: 9, kaMinted: false });
-      expect(wrong.hits('eth_getBlockByNumber')).toBe(0);
-      expect(wrong.hits('eth_getTransactionCount')).toBe(0);
-      expect(wrong.hits('eth_call')).toBe(0);
-      return;
-    }
-    const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: rpc.url })));
-    await withRpcRequestContext({ expectedChainId: 31337n }, async () => {
-      expect(await a.resolvePublishTransaction(TX_HASH, { sealedLifecycleAddress: AUTHOR })).toEqual({ status: 'not-found' });
-      expect(await a.readFinalizedChainProofSnapshot(params)).toBeNull();
-      const snapshot = await a.readFinalizedChainProofSnapshot({ ...params, signedNonce: 8 });
-      if (mode === 'spent-fork' || mode === 'anchor-fork') expect(lateHashChanged).toBe(true);
-      if (mode === 'other-hub') expect(rotationsChecked).toBe(false);
-      if (mode !== 'fork' && mode !== 'nonce-moved' && mode !== 'other-hub') expect(slots).toEqual(expect.arrayContaining(['0xc', '0xd', '0x10']));
-      if (mode !== 'steady') expect(snapshot).toBeNull();
-      else expect(snapshot).toMatchObject({ accountNonce: 9, kaMinted: false });
-    });
-  });
-
   it.each(['none', 'before', 'same', 'after', 'reinitialized', 'unavailable', 'pruned', 'all-pruned', 'round-trip', 'late-reorg'].flatMap(when => [true, false].map(matches => ({ when, matches }))))(
     'decodes receipts only at the effective lifecycle storage ($when, matches $matches)', async ({ matches, when }) => {
     const rotates = !['none', 'unavailable', 'pruned', 'all-pruned'].includes(when);
-    const confirmed = matches && !['round-trip', 'late-reorg'].includes(when) && when !== 'all-pruned' && when !== 'unavailable' && when !== 'same' && when !== 'reinitialized';
+    // Emitted by the storage which is still registered: nothing about an earlier block is asked.
+    const registered = matches && !rotates;
+    const confirmed = matches && !['round-trip', 'late-reorg', 'same', 'reinitialized'].includes(when);
+    const foreign = '0x0000000000000000000000000000000000000004';
     const stale = '0x0000000000000000000000000000000000000003';
     const abi = new Interface(KAS_ABI);
     const created = abi.encodeEventLog(abi.getEvent('KnowledgeAssetCreated')!,
       [1n, AUTHOR, 'publish-op', `0x${'11'.repeat(32)}`, 1n, 1n, 2n, 1n, false]);
     const receipt = { ...reverted, status: '0x1', to: AUTHOR, transactionIndex: '0x2', logs: [{
-      ...created, address: matches ? KAS : stale, blockHash: BLOCK_HASH, blockNumber: '0x10',
+      ...created, address: matches ? KAS : foreign, blockHash: BLOCK_HASH, blockNumber: '0x10',
       logIndex: '0x2', transactionHash: TX_HASH, transactionIndex: '0x2', removed: false,
     }] };
     const pruned = { code: -32000, message: 'missing trie node' };
@@ -325,7 +376,7 @@ describe('multi-RPC read failover (real loopback providers)', () => {
       if (lifecycle && when === 'unavailable') return '0x';
       if (isHubGetter(params[0])) return hubWord;
       const replacement = lifecycle ? when === 'reinitialized' : rotates;
-      return '0x' + '0'.repeat(63) + (replacement && params[1] === '0x10' ? '3' : '2');
+      return '0x' + '0'.repeat(63) + (replacement && ['0x10', 'latest'].includes(String(params[1])) ? '3' : '2');
     } }));
     const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: primary.url, rpcUrls: [backup.url], staticNetwork: false })));
     const state = a as unknown as { contracts: Record<string, Contract> };
@@ -346,8 +397,8 @@ describe('multi-RPC read failover (real loopback providers)', () => {
       expect(canonical.status).toBe(confirmed ? 'confirmed' : 'rejected');
     });
     if (when === 'late-reorg' || when === 'round-trip') expect(afterLogs).toBe(true);
-    if (when !== 'all-pruned') expect(tags).toEqual(expect.arrayContaining(['0xf', '0x10']));
-    expect(tags).not.toContain('latest');
+    if (registered) expect(tags).not.toContain('0xf');
+    else if (when !== 'all-pruned') expect(tags).toEqual(expect.arrayContaining(['0xf', '0x10']));
     expect(await a.getDKGKnowledgeAssetsAddress()).toBe(stale);
     // Unavailable lifecycle history refuses before consulting a Hub's logs.
     if (missingHistory) expect(primary.hits('eth_call')).toBeGreaterThan(0);
@@ -372,7 +423,7 @@ describe('multi-RPC read failover (real loopback providers)', () => {
     expect(primary.hits('eth_call')).toBe(0);
   });
 
-  it.each([false, true])('uses the historical sealed storage for update history (pruned=%s)', async pruned => {
+  it.each([[false, false], [true, false], [true, true]])('uses the sealed storage for update history (pruned=%s, registered=%s)', async (pruned, registered) => {
     const abi = new Interface(loadAbi('DKGKnowledgeAssets'));
     const root = '0x' + '12'.repeat(32);
     const legacy = new Contract(HUB, ['event KnowledgeBatchUpdated(uint256 batchId,bytes32 newMerkleRoot)']);
@@ -394,6 +445,7 @@ describe('multi-RPC read failover (real loopback providers)', () => {
       return (params[0] as { to: string }).to === AUTHOR ? word(KAS) : '0x';
     } }));
     const reads: unknown[] = [];
+    let lifecycleReads = 0;
     const backup = trackServer(await startLoopbackRpc({ results: {
       eth_getTransactionReceipt: receipt, eth_getLogs: [],
     }, respond: ({ method, params }) => {
@@ -401,8 +453,8 @@ describe('multi-RPC read failover (real loopback providers)', () => {
       if (method !== 'eth_call') return;
       const tx = params[0] as { to: string; data: string };
       if (isHubGetter(tx)) return hubWord;
-      if (tx.to === AUTHOR) return '0x' + '0'.repeat(63) + '2';
-      if (tx.to === HUB) return '0x' + '0'.repeat(63) + '3';
+      if (tx.to === AUTHOR) { lifecycleReads += 1; return '0x' + '0'.repeat(63) + '2'; }
+      if (tx.to === HUB) return '0x' + '0'.repeat(63) + (registered ? '2' : '3');
       if (tx.to !== KAS) return '0x';
       const fn = abi.parseTransaction(tx)!.name;
       if (fn === 'getMerkleRoots') {
@@ -424,6 +476,7 @@ describe('multi-RPC read failover (real loopback providers)', () => {
       expect(await a.resolveCanonicalFinalizationReceipt(TX_HASH, { includeKnowledgeAssetUpdates: true, sealedLifecycleAddress: AUTHOR }))
         .toMatchObject({ status: 'confirmed' });
       expect(reads).toEqual(['0x10', '0xf', '0x10', '0xf']);
+      expect(lifecycleReads > 0).toBe(!registered);
       if (pruned) return;
       const proof = { receiptStorageAddress: KAS };
       const view = await a.readKnowledgeAssetVersionSnapshot(1n, proof);

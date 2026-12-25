@@ -62,7 +62,7 @@ import {
 } from "../http-utils.js";
 import { validateWritableQuads } from "../knowledge-asset-quad-validation.js";
 import { validatePreSignedAuthorAttestation } from "./memory.js";
-import { recordActivityAndNotify, recordPcaDiscount } from "./knowledge-asset-notifications.js";
+import { readPublishAttribution, recordActivityAndNotify, recordPcaDiscount } from "./knowledge-asset-notifications.js";
 import {
   handleKaImportArtifactResolve,
   handleKaImportArtifactRead,
@@ -977,7 +977,8 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           }
           if (pub?.onChainResult?.convictionCostCovered) {
             result.convictionCostCovered = pub.onChainResult.convictionCostCovered;
-            if (pub.onChainResult.publishAttribution) result.publishAttribution = pub.onChainResult.publishAttribution;
+            const publishAttribution = await readPublishAttribution(ctx, pub.onChainResult);
+            if (publishAttribution) result.publishAttribution = publishAttribution;
           }
           if (typeof pub?.sharedMemoryClearError === "string") result.sharedMemoryClearError = sanitizeRpcMessage(pub.sharedMemoryClearError);
           // PR #972: only a fully-confirmed publish is "vm-confirmed"; a partial
@@ -1482,6 +1483,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         }
         recordPcaDiscount(ctx, contextGraphId, pub?.onChainResult);
         const storageAckPeerIds = storageAckPeerIdsFromPublishResult(pub);
+        const publishAttribution = await readPublishAttribution(ctx, pub?.onChainResult);
         // Full publish payload (PR #971) so clients can reconcile sealed↔minted.
         return jsonResponse(res, httpStatus, {
           kaId: pub?.kaId,
@@ -1495,7 +1497,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             : {}),
           ...(Array.isArray(pub?.kas) ? { kas: pub.kas } : {}),
           ...(pub?.onChainResult?.blockNumber !== undefined ? { blockNumber: pub.onChainResult.blockNumber } : {}),
-          ...(pub?.onChainResult?.publishAttribution ? { publishAttribution: pub.onChainResult.publishAttribution } : {}),
+          ...(publishAttribution ? { publishAttribution } : {}),
           ...(pub?.onChainResult?.convictionCostCovered ? { convictionCostCovered: pub.onChainResult.convictionCostCovered } : {}),
           ...(typeof pub?.contextGraphError === "string" ? { contextGraphError: pub.contextGraphError } : {}),
           ...(typeof pub?.sharedMemoryClearError === "string" ? { sharedMemoryClearError: sanitizeRpcMessage(pub.sharedMemoryClearError) } : {}),

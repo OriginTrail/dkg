@@ -200,9 +200,9 @@ describe('claimNext store sequence', () => {
     expect(calls.indexOf('publisher.asyncPromote.claimNext.candidates')).toBeGreaterThan(1);
   });
 
-  it('reports and preserves a terminal sibling of an expired running job and reserves its lane', async () => {
-    const { queue, inner } = await seeded([
-      { id: 'conflict', state: 'running', leaseExpiresAt: NOW - 1, name: 'shared' },
+  it('keeps a running job with a terminal sibling state until its lease ends, then frees its lane', async () => {
+    const { queue, inner, setNow } = await seeded([
+      { id: 'conflict', state: 'running', leaseExpiresAt: NOW + 5_000, name: 'shared' },
       { id: 'blocked', state: 'queued', name: 'shared' },
     ]);
     await inner.insert([{ graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject: jobSubject('conflict'),
@@ -213,6 +213,14 @@ describe('claimNext store sequence', () => {
       inspection: [{ subject: jobSubject('conflict'), reason: 'conflicting-states' }] });
     expect(await queue.claimNext('worker')).toBeNull();
     expect(await retained(inner, 'conflict')).toEqual(before);
+    setNow(NOW + 5_000);
+    const seen: unknown[] = [];
+    expect((await queue.claimNext('worker', (record, source) => { seen.push([source, record]); }))?.jobId).toBe('blocked');
+    expect(seen).toEqual([['claimNext', { subject: jobSubject('conflict'), reason: 'conflicting-states' }]]);
+    // A later share of the asset is waiting, so the damaged one ends and can be cleared.
+    expect(await queue.getStatus('conflict')).toMatchObject({ state: 'failed', reason: expect.stringContaining('blocked already owns') });
+    expect(await retained(inner, 'conflict')).toHaveLength(1);
+    expect(await queue.clearTerminalJob('conflict')).toMatchObject({ outcome: 'cleared' });
   });
 
   it.each([[false, false], [false, true], [true, true]])(
@@ -389,22 +397,46 @@ describe('claimNext store sequence', () => {
     return expectBindings(rows);
   }
 
-  it('leaves conflicting state triples and the payload intact and reserves the disputed lane', async () => {
+  it('ends a record that is indexed as running but holds no lease', async () => {
     const { queue, inner } = await seeded([
       { id: 'ambiguous', state: 'queued', name: 'shared' },
       { id: 'blocked', state: 'queued', name: 'shared' }, { id: 'other', state: 'queued' },
     ]);
     await inner.insert([{ graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject: jobSubject('ambiguous'),
       predicate: PROMOTE_STATE, object: '"running"' }]);
-    const before = await retained(inner, 'ambiguous');
-    expect(before).toHaveLength(2);
-    expect((await queue.claimNext('worker'))?.jobId).toBe('other');
-    expect(await queue.claimNext('worker')).toBeNull();
-    expect(await retained(inner, 'ambiguous')).toEqual(before);
+    expect(await retained(inner, 'ambiguous')).toHaveLength(2);
+    expect(await drain(queue)).toEqual(['blocked', 'other']);
+    expect(await retained(inner, 'ambiguous')).toHaveLength(1);
+    expect(await queue.getStatus('ambiguous')).toMatchObject({ state: 'failed', reason: expect.stringContaining('blocked already owns') });
   });
 
-  it.each(['conflicting-payloads', 'unreadable-payload', 'subject-mismatch', 'state-mismatch'])(
-    'surfaces %s on a running index without replacing the record', async reason => {
+  it('ends two payloads of one record as the share that got furthest', async () => {
+    const { queue, inner } = await seeded([{ id: 'left-next', state: 'queued', name: 'left' }, { id: 'right-next', state: 'queued', name: 'right' }]);
+    const started = row({ id: 'twice', name: 'left', state: 'running', leaseExpiresAt: NOW - 1 });
+    started.commitMarker = { ...started.commitMarker!, promoteStarted: true };
+    const fresh = { ...row({ id: 'twice', name: 'right', state: 'running', leaseExpiresAt: NOW - 2 }), updatedAt: NOW + 1 };
+    for (const job of [started, fresh]) await inner.insert(serializeJobRecord(job, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+    expect(await queue.recoverOnStartup()).toMatchObject({ reclaimed: 0, abandoned: 1 });
+    expect(await queue.getStatus('twice')).toMatchObject({ state: 'failed', request: { assertionName: 'left' } });
+    expect(await drain(queue)).toEqual(['left-next', 'right-next']);
+  });
+
+  it('keeps a finished payload as it is and never writes over another job', async () => {
+    const { queue, inner } = await seeded([{ id: 'healthy', state: 'queued' }]);
+    const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
+    const running = (id: string, job: PromoteJob) => inner.insert(serializeJobRecord(job, graph).jobQuads.map(q => ({
+      ...q, subject: jobSubject(id), ...(q.predicate === PROMOTE_STATE ? { object: '"running"' } : {}) })));
+    await running('done', row({ id: 'done', state: 'succeeded' }));
+    await running('stray', row({ id: 'healthy', state: 'running', leaseExpiresAt: NOW - 1 }));
+    expect(await queue.recoverOnStartup()).toMatchObject({ reclaimed: 0, abandoned: 2 });
+    expect(await queue.getStatus('done')).toMatchObject({ jobId: 'done', state: 'succeeded' });
+    expect(await queue.getStatus('stray')).toMatchObject({ jobId: 'stray', state: 'failed' });
+    expect((await queue.claimNext('worker'))?.jobId).toBe('healthy');
+    expect(await queue.recoverOnStartup()).toEqual({ reclaimed: 0, abandoned: 0 });
+  });
+
+  it.each([['conflicting-payloads', 'queued'], ['unreadable-payload', null], ['subject-mismatch', 'failed'], ['state-mismatch', 'failed']])(
+    'surfaces %s on a running index and ends it with its lease as %s', async (reason, state) => {
       const { queue, inner } = await seeded([]);
       const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
       const subject = jobSubject('check');
@@ -416,11 +448,13 @@ describe('claimNext store sequence', () => {
         ...values.map(object => ({ graph, subject, predicate: PROMOTE_PAYLOAD, object }))]);
       const before = await retained(inner, 'check');
       expect((await queue.recoverOnStartup()).inspection).toEqual([{ subject, reason }]);
-      expect(await retained(inner, 'check')).toEqual(before);
+      if (state === null) expect(await retained(inner, 'check')).toEqual(before);
+      expect((await queue.getStatus('check'))?.state ?? null).toBe(state);
+      expect((await queue.recoverOnStartup()).inspection).toEqual(state === null ? [{ subject, reason }] : undefined);
     },
   );
 
-  it('leaves a mismatched state index untouched while recovering a consistent expired row', async () => {
+  it('recovers an expired row whose state index names another state', async () => {
     const { queue, inner } = await seeded([]);
     expect(await queue.claimNext('worker')).toBeNull();
     for (const id of ['stale-index', 'consistent']) {
@@ -428,12 +462,8 @@ describe('claimNext store sequence', () => {
       await inner.insert(record.jobQuads.map(q => id === 'stale-index' && q.predicate === PROMOTE_STATE
         ? { ...q, object: '"queued"' } : q));
     }
-    const before = await retained(inner, 'stale-index');
-    expect(before).toHaveLength(1);
-    expect(before[0]!.state).toContain('queued');
-    expect((await queue.claimNext('worker'))?.jobId).toBe('consistent');
-    expect(await retained(inner, 'stale-index')).toEqual(before);
-    expect(await queue.getStatus('stale-index')).toMatchObject({ state: 'running', lease: { workerId: 'other' } });
+    expect(await drain(queue)).toEqual(['consistent', 'stale-index']);
+    expect(await queue.getStatus('stale-index')).toMatchObject({ state: 'running', lease: { workerId: 'worker' } });
   });
 
   it('starts the new lease after slow recovery and candidate reads', async () => {

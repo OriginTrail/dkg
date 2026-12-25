@@ -2,6 +2,7 @@ import { asGraphWriteRevisionSource, type TripleStore } from '@origintrail-offic
 import type { PromoteJob, PromoteRecoverySummary } from './async-promote-queue-types.js';
 import { countLeaseRecovery } from './async-promote-recovery-policy.js';
 import { readWorkerSnapshot } from './promote-worker-snapshot.js';
+import { damagedLeaseExpiry, type DamagedRecord } from './promote-records.js';
 import type { InspectionScan } from './promote-record-inspection.js';
 
 // A queue's hint belongs to its store and graph. Alternate wrappers rely on
@@ -80,6 +81,14 @@ export class PromoteLeaseSchedule {
         if (result === 'pending') { next = 0; continue; }
         countLeaseRecovery(summary, result);
       }
+      // A damaged record can be neither cancelled nor cleared, so its lease ends it as well.
+      for (const record of snapshot.damaged) {
+        const expiresAt = damagedLeaseExpiry(record);
+        if (expiresAt > now) { next = Math.min(next, expiresAt); continue; }
+        const result = await work.endDamaged(record, now);
+        if (result === 'pending') { next = 0; continue; }
+        countLeaseRecovery(summary, result);
+      }
       const changed = summary.reclaimed + summary.abandoned > 0;
       finish(next, changed);
       return { summary, changed, snapshot };
@@ -109,4 +118,5 @@ export class PromoteLeaseSchedule {
 export interface RecoveryWork {
   observe(job: PromoteJob): void;
   recover(job: PromoteJob, now: number): Promise<'reclaimed' | 'abandoned' | 'pending'>;
+  endDamaged(record: DamagedRecord, now: number): Promise<'reclaimed' | 'abandoned' | 'pending'>;
 }

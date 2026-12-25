@@ -72,6 +72,7 @@ import {
   isSafeJobId,
   isSkolemizedUri,
   SAFE_JOB_ID_ERROR,
+  inFlightRetryBlocker,
 } from '@origintrail-official/dkg-publisher';
 import type {
   AsyncLiftLastChainCheck,
@@ -455,6 +456,7 @@ function runtimeRetryState(ctx: JobDetailContext, job: PersistedLiftJob): LiftJo
     ctx.publisherControl.describeConfiguredRetryState(job), ctx.publisherState.availability,
   );
   return withLastChainCheck(
+    job,
     state,
     // GH#2945 — only the RUNTIME publisher runs the chain-proof dispatcher, so only it can say what the
     // latest re-check found; the control instance this route reads the record through has no schedule.
@@ -466,11 +468,18 @@ function runtimeRetryState(ctx: JobDetailContext, job: PersistedLiftJob): LiftJo
  * GH#2945 — a held job's `chain_recheck_pending` blocker carries what the running publisher's latest
  * re-check found, when it has an observation for this exact incarnation. Nothing else is touched: no
  * runtime, no observation or any other blocker leaves the projection exactly as derived.
+ *
+ * A job still in flight has no blocker of its own. It gets the same one when recovery could not settle
+ * it; while its transaction only waits to be mined or confirmed there is no observation.
  */
 function withLastChainCheck(
+  job: PersistedLiftJob,
   projection: LiftJobRetryProjection,
   lastCheck: AsyncLiftLastChainCheck | undefined,
 ): LiftJobRetryProjection {
+  if (lastCheck !== undefined && (job.status === 'broadcast' || job.status === 'included')) {
+    return { ...projection, blocker: inFlightRetryBlocker(lastCheck) };
+  }
   if (lastCheck === undefined || projection.blocker?.code !== 'chain_recheck_pending') return projection;
   return { ...projection, blocker: { ...projection.blocker, lastCheck } };
 }

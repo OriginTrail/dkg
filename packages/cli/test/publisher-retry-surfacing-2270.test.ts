@@ -720,6 +720,23 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
 
       expect(body.retryState).toEqual(configured);
     });
+
+    it('says why a job in flight does not move, and only when recovery could not settle it', async () => {
+      const store = new OxigraphStore();
+      stores.push(store);
+      const control = createPublisherControlFromStore(store);
+      const jobId = await claimedAndValidated(control, 'rpc');
+      await control.update(jobId, 'broadcast', {
+        broadcast: { txHash: TX_HASH, walletId: 'wallet-rpc', operationKind: 'create', nonce: 7 },
+      });
+      const read = async (check: (() => unknown) | undefined) => (await request(
+        control, 'GET', `/api/publisher/job?id=${jobId}`, '', { available: true }, runtimeWith(check))).body.retryState;
+      expect(await read(undefined)).toEqual({ autoRetryEligible: false });
+      expect(await read(() => undefined)).toEqual({ autoRetryEligible: false });
+      const lastCheck = { outcome: 'unrecognized', at: 1_234_567 };
+      expect(await read(() => lastCheck)).toEqual({ autoRetryEligible: false,
+        blocker: { code: 'chain_recheck_pending', summary: expect.any(String), lastCheck } });
+    });
   });
 
   it('serves retryState on the job-payload and both legacy job routes too', async () => {

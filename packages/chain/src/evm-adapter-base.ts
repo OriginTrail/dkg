@@ -15,7 +15,6 @@ import { readTip } from './rpc-tip-read.js';
 
 
 import { BATCHABLE_CONTRACT_VIEWS, type ContractViewDescriptor } from './evm-contract-view.js';
-import { attributionEvidence, publishAttribution } from './publish-attribution.js';
 import { decodeConvictionCostCovered } from './conviction-cost-covered.js';
 export { decodeConvictionCostCovered } from './conviction-cost-covered.js';
 import { JsonRpcProvider, Wallet, Contract, ethers } from 'ethers';
@@ -534,11 +533,9 @@ export function isHistoricalStateUnavailable(err: unknown): boolean {
   // fault as a degrade (a "header not found" caused by pruning is accompanied by a
   // pruned/older-than/archive phrase below, which still degrades).
   return (
-    msg.includes('missing trie node') ||
-    msg.includes('state not available') ||
-    msg.includes('state is not available') ||
-    msg.includes('historical state') ||
-    msg.includes('pruned') ||
+    /missing trie node|historical state|state histories|pruned|unknown state\b|first available state/.test(msg) ||
+    // "state (is) not available" and "no state available for block N" are one condition.
+    /\bno state available|\bstate (is )?(not available|unavailable)|\bmaximum proof window/.test(msg) ||
     // "block is older than the latest N blocks" — the pruned-window shape, not a
     // bare "older than" (which appears in unrelated messages).
     /older than\b[^.]*\bblocks?\b/.test(msg) ||
@@ -4337,14 +4334,6 @@ export class EVMChainAdapterBase {
     // daemon can return a CONFIRMED post-publish discount (vs the P0 predictive
     // estimate). Absent for a non-PCA publish → the UI badge degrades hidden.
     const convictionCostCovered = decodeConvictionCostCovered(receipt.logs);
-    // Only confirmed PCA spending pays for the optional diagnostic reads.
-    // A missing archive state must never turn a mined transaction into a retry.
-    const attribution = convictionCostCovered ? publishAttribution(
-      txSigner.address, params.publisherNodeIdentityId, convictionCostCovered,
-      await this.readTipProvider('publish.attribution', provider =>
-        attributionEvidence(provider, this.hubAddress, receipt, txSigner.address, convictionCostCovered.accountId),
-      { deadlineMs: Date.now() + 2_000 }).catch(() => null),
-    ) : undefined;
 
     // waitForReceipt already checked this exact canonical hash and memoized
     // its header; naming the hash makes timestamp reuse explicit and reorg-safe.
@@ -4369,7 +4358,10 @@ export class EVMChainAdapterBase {
       effectiveGasPrice: receipt.gasPrice ? BigInt(receipt.gasPrice) : undefined,
       gasCostWei: receipt.gasUsed && receipt.gasPrice ? BigInt(receipt.gasUsed) * BigInt(receipt.gasPrice) : undefined,
       tokenAmount: params.tokenAmount,
-      ...(convictionCostCovered ? { convictionCostCovered, publishAttribution: attribution } : {}),
+      ...(convictionCostCovered ? {
+        convictionCostCovered,
+        attributionInput: { signerWallet: txSigner.address, publisherNodeIdentityId: params.publisherNodeIdentityId, blockHash: receipt.blockHash },
+      } : {}),
     };
   }
 
