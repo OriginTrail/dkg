@@ -24,7 +24,7 @@ import {
   logTooFewAnswers,
   normalizeContextGraphNameHash,
   readContextGraphNameHashesTogether,
-  requireRegistryCounterMajority, settledSoonAfterMajority,
+  requireAllCreationEvents, requireRegistryCounterMajority, settledSoonAfterMajority,
   warnNamesNotReadTogether,
 } from './evm-context-graph-name-hash-batch.js';
 import {
@@ -754,6 +754,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     };
 
     const idsByHash = new Map(normalizedNameHashes.map((name) => [name, new Set<bigint>()]));
+    const created = new Set<bigint>();
     let preferred: JsonRpcProvider | undefined;
     // Bulk reads one complete creation inventory. The page count is determined
     // by registry history, not by the number of hypothetical KA-path owners.
@@ -771,11 +772,13 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
             `resolveContextGraphIdByNameHash: invalid Context Graph id or name binding ${id.toString()} for ${nameHash}`,
           );
         }
+        created.add(id);
         idsByHash.get(nameHash)?.add(id);
       }
     }
 
     await assertScanCurrent();
+    if (nameHashFilter === null) requireAllCreationEvents(created.size, scannedRegistryHighWater);
     const bindings = new Map<string, bigint | null>();
     for (const [nameHash, ids] of idsByHash) {
       if (ids.size > 1) {

@@ -12,6 +12,7 @@ import {
   historicalFixture,
   NAME_HASH,
   OTHER_HASH,
+  unnamedCreations,
 } from './context-graph-name-hash-reverse-resolution.fixtures.js';
 
 const hash = (n: number) => ethers.zeroPadValue(ethers.toBeHex(n), 32);
@@ -22,7 +23,7 @@ const overtaken = (message: RegExp) => ({ code: 'CONTEXT_GRAPH_NAME_HASH_OVERTAK
 function batchHistory(pages: readonly (readonly bigint[])[] = [[42n], [43n]]) {
   const scenario = historicalFixture(pages);
   const names = new Map([[42n, NAME_HASH], [43n, OTHER_HASH]]);
-  scenario.adapter.contracts.contextGraphStorage.interface.parseLog.mockImplementation(({ data }: { data: string }) => ({
+  scenario.parseLog.mockImplementation(({ data }: { data: string }) => ({
     name: 'ContextGraphCreated',
     args: { contextGraphId: BigInt(data), nameHash: names.get(BigInt(data)) ?? NAME_HASH },
   }));
@@ -114,7 +115,8 @@ describe('bounded Context Graph name-hash batch resolution', () => {
       scanProviders: [{ provider: scenario.provider, backendHead: 103 }],
     });
     scenario.queryEventLogsPage.mockImplementation(async (...args: unknown[]) => ({
-      logs: Number(args[2]) === 102 ? [{ topics: [], data: '66' }] : [],
+      logs: Number(args[2]) === 102 ? [{ topics: [], data: '66' }]
+        : (scenario.filterFactory.mock.lastCall as unknown[])[2] === null ? unnamedCreations(66n, [66n]) : [],
       provider: scenario.provider,
     }));
     const batch = await scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH]);
@@ -364,11 +366,11 @@ describe('bounded Context Graph name-hash batch resolution', () => {
   });
 
   it.each([[[NAME_HASH, OTHER_HASH]], [[OTHER_HASH, NAME_HASH]]])('rejects two names that historical events give to one graph (%#)', async (names) => {
-    const scenario = historicalFixture([[1n, 2n]]);
+    const scenario = historicalFixture([[101n, 102n]]);
     // Both events are about graph 42; its slot holds the second name.
-    scenario.adapter.contracts.contextGraphStorage.interface.parseLog.mockImplementation(({ data }: { data: string }) => ({
+    scenario.parseLog.mockImplementation(({ data }: { data: string }) => ({
       name: 'ContextGraphCreated',
-      args: { contextGraphId: 42n, nameHash: data === '1' ? NAME_HASH : OTHER_HASH },
+      args: { contextGraphId: 42n, nameHash: data === '101' ? NAME_HASH : OTHER_HASH },
     }));
     scenario.getNameHash.mockResolvedValue(OTHER_HASH);
 
