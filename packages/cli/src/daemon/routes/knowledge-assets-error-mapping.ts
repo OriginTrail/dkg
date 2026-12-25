@@ -210,6 +210,8 @@ const ASSERTION_CODE_STATUS: ReadonlyMap<string, number> = new Map([
   ['KA_RESERVED_ID_MISMATCH', 409],
   ['ASSERTION_EMPTY', 409],
   ['KA_WM_LIFECYCLE_REQUIRED', 409],
+  // A discard of a name that has no record and no contents.
+  ['KA_NOT_FOUND', 404],
   ['KA_WM_LIFECYCLE_CORRUPT', 500],
   // A write into a sub-graph that neither this node nor the graph's peers it asked hold (#3293).
   [SUB_GRAPH_NOT_FOUND_CODE, 400],
@@ -230,6 +232,9 @@ export function respondAssertionCodeError(res: RequestContext["res"], e: any): b
  * VM publishing keeps its own mapping so chain failures remain server errors.
  */
 export function classifyAssertionError(e: any, context?: PromoteRecoveryContext): AssertionFailureResponse {
+  if (context?.phase === 'wm-discard' && e?.code === 'LEGACY_KA_READ_ONLY') {
+    return { status: 409, body: { error: e.message, code: e.code } };
+  }
   const recovery = classifyPromoteRecoveryError(e, context);
   if (recovery) return recovery;
   const failure = classifyAssertionErrorBody(e);
