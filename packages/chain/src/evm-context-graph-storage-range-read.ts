@@ -27,7 +27,7 @@ import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
 import type { ReadOpts } from './rpc-failover-client.js';
 import { hostOnlyRpcText } from './rpc-failover-log.js';
 import { isRpcRequestGovernorQueueFullError } from './rpc-request-governor.js';
-import { activeRpcRequestAbortSignal, withRpcRequestContext } from './rpc-request-transport.js';
+import { activeRpcRequestAbortSignal, activeRpcRequestContext, withRpcRequestContext } from './rpc-request-transport.js';
 
 /** What the adapter lends a range read: its bound contract and its read paths. */
 export interface EvmContextGraphStorageRangeReads {
@@ -61,7 +61,11 @@ export async function readEvmContextGraphStorageRange(
     // Background bulk reads, like the authority snapshot: the wide-scan
     // attempt cap lets a pass queued behind the RPC governor's background
     // startup jitter finish instead of timing out on the 4 s point-read cap.
-    policy: 'wideLogScan' as const,
+    // One graph that somebody waits for is no bulk read: its caller has 20 s,
+    // so an endpoint that never answers has to yield to the next one sooner.
+    policy: options.maxIds === 1 && activeRpcRequestContext().requestClass === 'foreground'
+      ? 'pointRead' as const
+      : 'wideLogScan' as const,
   };
   const viewReadOptions = {
     ...readOptions,

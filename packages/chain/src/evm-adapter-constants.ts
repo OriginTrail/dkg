@@ -89,6 +89,15 @@ export const RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS = 1_000;
 export const CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS = 45_000;
 
 /**
+ * How long the Context Graph name lookup still waits for the registry counter
+ * of the other endpoints once more than half of them have answered. It reads
+ * the counter several times: one endpoint that takes requests and never answers
+ * would otherwise use up the whole time of the lookup, and nothing could be
+ * registered until that endpoint is back.
+ */
+export const CONTEXT_GRAPH_NAME_HASH_LATE_COUNTER_WAIT_MS = 4_000;
+
+/**
  * Preserve the legacy Context Graph registry scan span while using smaller,
  * RPC-safe pages. Kept outside the adapter base so the dedicated reverse-name
  * resolver can consume the budget without introducing a base/resolver module
