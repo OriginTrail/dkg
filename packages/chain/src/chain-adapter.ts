@@ -1,5 +1,7 @@
 import type { PublisherPublishPlan } from './publisher-plan.js';
 export type { PublisherPublishPlan } from './publisher-plan.js';
+import type { EventScanHorizonLease } from './event-scan-capabilities.js';
+export type { EventScanHorizonLease } from './event-scan-capabilities.js';
 import type { CanonicalFinalizationReceiptReadOptions } from './canonical-finalization-receipt-options.js';
 export type { CanonicalFinalizationReceiptReadOptions } from './canonical-finalization-receipt-options.js';
 import type { PreBroadcastSignal, ReplacementBroadcastSignal } from './transaction-broadcast-types.js';
@@ -498,18 +500,6 @@ export interface KAUpdateVerification {
   /** Chain-truth Merkle-root array length after this update. */
   merkleRootCount?: bigint;
   authorAddress?: string; // who signed this version, from the update event; after a transfer not the UAL's author
-}
-
-/**
- * A process-local lease over one conservative background event-scan boundary, with no chain-head,
- * finality or authorization meaning (`blocksBehindHead` is for log lines only). Consumers must re-check
- * `holds()` after every awaited dispatch and immediately before advancing or persisting their cursor.
- */
-export interface EventScanHorizonLease {
-  readonly throughBlockNumber: number;
-  readonly coveredFromBlock?: number; // the first block the log holds; below it a scan reads from an endpoint
-  readonly blocksBehindHead?: number;
-  holds(): Promise<boolean>;
 }
 
 /**
@@ -1702,6 +1692,9 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
     eventTypes: readonly string[],
   ): Promise<EventScanHorizonLease | undefined>;
 
+  /** Opaque live-event source epoch. Undefined disables poll-local scan reuse.
+   * Must change when contract bindings reset; indexed reads need their own lease. */
+  getEventScanSourceId?(): string | undefined;
   // Events
   listenForEvents(filter: EventFilter): AsyncIterable<ChainEvent>;
 
