@@ -223,7 +223,12 @@ vi.mock('../src/ui/components/Modals/ImportFilesModal.js', () => ({
 }));
 
 vi.mock('../src/ui/components/Modals/ShareProjectModal.js', () => ({
-  ShareProjectModal: () => null,
+  ShareProjectModal: ({ contextGraphId, accessPolicy }: { contextGraphId: string; accessPolicy?: string }) =>
+    React.createElement('div', {
+      'data-testid': 'share-dialog',
+      'data-policy': accessPolicy ?? 'not known',
+      'data-opened-for': React.useState(contextGraphId)[0],
+    }),
 }));
 
 vi.mock('../src/ui/components/ActivityFeed.js', () => ({
@@ -406,7 +411,8 @@ vi.mock('../src/ui/views/project/components.js', () => ({
     },
       'Overview',
       React.createElement('button', { 'data-testid': 'open-primer', onClick: onOpenPrimer }, 'What is a context graph?')),
-  PendingJoinRequestsSection: () => null,
+  PendingJoinRequestsSection: ({ contextGraphId }: { contextGraphId: string }) =>
+    React.createElement('div', { 'data-testid': 'join-requests', 'data-opened-for': React.useState(contextGraphId)[0] }),
   OverviewPrimerEntry: ({ onOpenPrimer }: { onOpenPrimer: () => void }) =>
     React.createElement('div', { 'data-testid': 'primer-footer' },
       React.createElement('button', { 'data-testid': 'open-primer-footer', onClick: onOpenPrimer }, 'What is a context graph?')),
@@ -888,6 +894,27 @@ describe('ProjectView entity detail navigation', () => {
 
     expect(query('overview-card').dataset.participants).toBe('');
     expect(query('overview-card').dataset.participantsStatus).toBe('loading');
+  });
+
+  it('gives the Share dialog the access policy, and each context graph its own dialog and join requests', async () => {
+    await act(async () => { root.unmount(); });
+    document.body.innerHTML = '<div id="root"></div>';
+    root = createRoot(document.getElementById('root')!);
+    apiWrapperMock.fetchContextGraphs.mockResolvedValue({
+      contextGraphs: [
+        { id: 'cg-public', name: 'Public graph', accessPolicy: 'public' },
+        { id: 'cg-other', name: 'Other graph' },
+      ],
+    });
+
+    // A late answer for one context graph must not show up in the next one.
+    for (const [contextGraphId, policy] of [['cg-public', 'public'], ['cg-other', 'not known']] as const) {
+      await act(async () => { root.render(React.createElement(ProjectView, { contextGraphId })); });
+      await flush();
+      expect(query('share-dialog').dataset.policy).toBe(policy);
+      expect(query('share-dialog').dataset.openedFor).toBe(contextGraphId);
+      expect(query('join-requests').dataset.openedFor).toBe(contextGraphId);
+    }
   });
 
   it('keeps the originating subgraph stable while following cross-subgraph entity links', async () => {
