@@ -438,6 +438,8 @@ jobs:
         run: pnpm run test:scripts
       - name: Test devnet evidence parsers and suite manifest
         run: pnpm test:devnet:manifest
+      - name: Type-check the devnet suites
+        run: pnpm typecheck:devnet:suites
       - name: Test share recovery evidence reducers
         run: |
           node --test scripts/testnet-share-recovery/*.test.mjs
