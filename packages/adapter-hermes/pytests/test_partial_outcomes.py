@@ -17,6 +17,7 @@ OUTCOMES = json.loads(
 
 CREATE = "/api/knowledge-assets"
 PUBLISH = "/api/knowledge-assets/notes/vm/publish"
+REGISTER = "/api/context-graph/register"
 SCOPE = {"context_graph_id": "team", "name": "notes"}
 ONE_SHOT = {**SCOPE, "quads": [{"subject": "urn:s", "predicate": "urn:p", "object": "v"}], "also_share_swm": True}
 
@@ -98,3 +99,23 @@ def test_publish_with_a_pending_catalog_entry_is_published(call, daemon):
     published = {key: value for key, value in pending["answer"].items() if key != "error"}
     assert len(published) == len(pending["answer"]) - 1
     assert call("dkg_knowledge_asset_publish", SCOPE) == {**published, "partial": True, "warning": pending["warning"]}
+
+
+@pytest.mark.parametrize("graph", ["team", "already registered", "already exists"])
+def test_a_name_that_is_taken_stops_the_publish(call, daemon, graph):
+    # The code decides, whatever the text says.
+    reason = (f'Context graph "{graph}" was not registered and nothing was sent: its name is on chain as 7, and its id '
+              "or metadata names another curator. Create the graph under another id.")
+    daemon.answers[REGISTER] = (403, {"error": reason, "code": "CONTEXT_GRAPH_NAME_TAKEN"})
+    daemon.answers[PUBLISH] = (200, {"status": "confirmed"})
+    result = call("dkg_knowledge_asset_publish", {**SCOPE, "register_if_needed": True})
+    assert result["success"] is False and result["error"] == reason
+    assert daemon.posts == [REGISTER]
+
+
+def test_a_graph_that_is_registered_already_is_published_to(call, daemon):
+    daemon.answers[REGISTER] = (409, {"error": 'Context graph "team" is already registered on-chain (7)'})
+    daemon.answers[PUBLISH] = (200, {"status": "confirmed"})
+    result = call("dkg_knowledge_asset_publish", {**SCOPE, "register_if_needed": True})
+    assert result == {"status": "confirmed", "registration": {"alreadyRegistered": True}}
+    assert daemon.posts == [REGISTER, PUBLISH]
