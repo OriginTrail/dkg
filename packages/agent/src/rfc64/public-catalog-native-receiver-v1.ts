@@ -79,6 +79,7 @@ import { workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher'
 import { ethers } from 'ethers';
 
 import { parseNQuads } from '../dkg-agent-utils.js';
+import { keepLaterShareThanListedV1, laterShareOutlivesRowV1 } from '../internal/later-share-than-listed.js';
 import type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from
   './public-catalog-native-committed-head-token-v1.js';
 export type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from
@@ -1227,9 +1228,8 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         );
       }
       const targetKaIds = new Set(preparedRows.map(({ row }) => row.kaId));
-      const plannedRemovals = predecessorRows
-        .filter((row) => !targetKaIds.has(row.kaId))
-        .map((row) => planOwnedRowRemoval(trustedCatalogScope, row));
+      const endedRows = predecessorRows.filter((row) => !targetKaIds.has(row.kaId));
+      const plannedRemovals = endedRows.map((row) => planOwnedRowRemoval(trustedCatalogScope, row));
 
       try {
         // Every exact bundle crossed its immutable durability barrier directly
@@ -1261,6 +1261,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           )),
         ],
       );
+      const kept = new Set<(typeof transitionJournal)[number]>();
       const removedRows: Rfc64PublicCatalogNativeRemovedRowEvidenceV1[] = [];
       const activatedRows: Rfc64PublicCatalogNativeActivatedRowEvidenceV1[] = [];
       const activatedPrecommitRows: Rfc64PublicCatalogNativePrecommitRowPlanV1[] = [];
@@ -1273,7 +1274,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
       ): Promise<void> => {
         if (!semanticMutationAttempted) return;
         try {
-          await restoreSemanticTransitionV1(this.options.store, transitionJournal);
+          await restoreSemanticTransitionV1(this.options.store, transitionJournal.filter((place) => !kept.has(place)));
         } catch (rollbackCause) {
           fail(
             'catalog-native-receiver-activation',
@@ -1283,16 +1284,22 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         }
       };
       try {
-        for (const removal of plannedRemovals) {
+        for (const [index, removal] of plannedRemovals.entries()) {
           throwIfAborted(signal);
+          if (await laterShareOutlivesRowV1(this.options.store, trustedCatalogScope, transitionJournal[index]!, endedRows[index]!)) {
+            kept.add(transitionJournal[index]!);
+            continue;
+          }
           semanticMutationAttempted = true;
           const outcome = await deactivateExactOwnedPublicProjection(this.options.store, removal);
           if (outcome === 'removed') removedRows.push(removal);
         }
-        for (const prepared of preparedRows) {
+        for (const [index, prepared] of preparedRows.entries()) {
           throwIfAborted(signal);
           semanticMutationAttempted = true;
-          const activation = await activateExactPublicProjection(
+          const activation = await keepLaterShareThanListedV1(
+            this.options.store, trustedCatalogScope, transitionJournal[plannedRemovals.length + index]!, kept, prepared,
+          ) ?? await activateExactPublicProjection(
             this.options.store,
             head,
             prepared.row,
