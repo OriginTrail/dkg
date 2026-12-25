@@ -1,0 +1,6 @@
+# the scripts of the old big ones after the second look
+devnet 6 DEVNET_ENABLE_PUBLISHER=1
+run epcis 1800 ./scripts/devnet-test-epcis.mjs
+run subgraphs-and-messages 1200 ./scripts/devnet-test-subgraphs-and-messages.mjs
+run private-cg-membership-recovery 1500 ./scripts/devnet-test-private-cg-membership-recovery.mjs
+run mcp 300 ./scripts/devnet-test-mcp.mjs
