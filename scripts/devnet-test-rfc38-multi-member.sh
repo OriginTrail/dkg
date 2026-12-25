@@ -54,6 +54,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
 # shellcheck source=devnet-privacy-helpers.sh
 source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
+# shellcheck source=devnet-curated-join-helpers.sh
+source "$SCRIPT_DIR/devnet-curated-join-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 HARDHAT_PORT="${HARDHAT_PORT:-8545}"
 API_PORT_BASE=9201
@@ -107,6 +109,8 @@ log "Curator:      $CURATOR_AGENT       (node $CURATOR_NODE,       peer=$CURATOR
 log "Edge member:  $EDGE_MEMBER_AGENT   (node $EDGE_MEMBER_NODE)"
 log "Bridge core:  $BRIDGE_CORE_AGENT   (node $BRIDGE_CORE_NODE)"
 log "CG:           $CG_ID"
+
+rfc38_connect_member "$EDGE_MEMBER_NODE" "$CURATOR_NODE"
 
 # ===========================================================================
 act "1. All three parties pre-create CG locally with the same allowlist"

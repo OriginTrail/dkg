@@ -8,10 +8,10 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEVNET_DIR, REPO_ROOT, readNodeConfig, sleep, type DevnetNode } from '../_bootstrap/harness.js';
 import * as lifecycle from '../_bootstrap/node-lifecycle.js';
-import { lexical, selectBindings, unwrapIri, type SparqlBindingCell } from '../_bootstrap/select-response.js';
+import { selectBindings } from '../_bootstrap/select-response.js';
 import { openDevnet } from '../../scripts/lib/member-sharing/devnet.mjs';
 import { NODE_CANDIDATES, TemporaryEdges } from '../../scripts/lib/member-sharing/temporary-edges.mjs';
-import { difference, type Row } from './questions.js';
+import { difference, plainValue, type Row } from './questions.js';
 
 // ───────────────────────── stores ─────────────────────────
 
@@ -99,8 +99,8 @@ export async function ask(node: DevnetNode, { contextGraphId, sparql, options, r
   try {
     const rows = selectBindings(answer.json, {
       strict: true, reject: (at, expected) => { throw new Error(`${at} is not ${expected}: ${brief(answer)}`); },
-    }) as Array<Record<string, SparqlBindingCell>>;
-    const plain = rows.map((row) => Object.fromEntries(Object.entries(row).map(([name, cell]) => [name, unwrapIri(lexical(cell))])));
+    });
+    const plain = rows.map((row) => Object.fromEntries(Object.entries(row).map(([name, cell]) => [name, plainValue(cell)])));
     return { answer, problem: difference(plain, right, ordered) };
   } catch (error) {
     return { answer, problem: (error as Error).message };
@@ -125,7 +125,16 @@ class EmbeddedNode extends TemporaryEdges {
   get markName(): string { return '.answers-on-every-store'; }
 }
 
-export interface TemporaryNode { node: DevnetNode; remove: () => string | null }
+/** The switches of a node's own older catch-up, which copies shares from a peer together with the peer's record of them. */
+const WITHOUT_OLDER_CATCH_UP = { DKG_SYNC_ON_CONNECT_ENABLED: '0', DKG_SYNC_RECONCILER_ENABLED: '0' };
+
+export interface TemporaryNode {
+  node: DevnetNode;
+  stop: () => Promise<void>;
+  /** Starts it again without its older catch-up; the function it gives says what that catch-up wrote for a graph since then. */
+  startWithoutOlderCatchUp: () => Promise<(contextGraphId: string) => string[]>;
+  remove: () => string | null;
+}
 
 export async function addEmbeddedNode(): Promise<TemporaryNode> {
   const first = readNodeConfig(1);
@@ -153,7 +162,17 @@ export async function addEmbeddedNode(): Promise<TemporaryNode> {
     const left = remove();
     throw left ? new Error(`${(error as Error).message}; ${left}`) : error;
   }
-  return { node: readNodeConfig(number), remove };
+  return {
+    node: readNodeConfig(number),
+    remove,
+    stop: () => edges.stop(record),
+    startWithoutOlderCatchUp: async () => {
+      const from = devnet.logSize(number);
+      await edges.restart({ ...record, env: { ...ports, ...WITHOUT_OLDER_CATCH_UP } });
+      return (contextGraphId) => devnet.logSince(number, from).split('\n')
+        .filter((line: string) => line.includes(`SWM sync for "${contextGraphId}": materialized`));
+    },
+  };
 }
 
 // ───────────────────────── going down and coming back ─────────────────────────

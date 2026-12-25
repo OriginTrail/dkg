@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 /** The questions and their right rows, without a devnet: a question that a wrong answer could pass is of no use. */
 import { describe, expect, it } from 'vitest';
-import { EVERY_TITLE, QUESTIONS, ROUTES, difference, makeData, rightRows, statementsOf } from './questions.js';
+import { EVERY_TITLE, QUESTIONS, ROUTES, difference, makeData, plainValue, rightRows, statementsOf } from './questions.js';
 
 const data = makeData('check');
 
@@ -29,6 +29,20 @@ describe('the questions', () => {
       }
     },
   );
+
+  it('compares the datatype of a value: a number that comes back as text, or as another kind of number, is wrong', () => {
+    const type = 'http://www.w3.org/2001/XMLSchema#';
+    const want = QUESTIONS.find(({ name }) => name === 'COUNT')!.want(data.shared);
+    for (const cell of [`"3"^^<${type}integer>`, { type: 'literal', value: '3', datatype: `${type}integer` }]) {
+      expect(difference([{ n: plainValue(cell) }], want)).toBeNull();
+    }
+    for (const cell of ['"3"', '3', `"3"^^<${type}decimal>`, { type: 'literal', value: '3' }]) {
+      expect(difference([{ n: plainValue(cell) }], want), JSON.stringify(cell)).not.toBeNull();
+    }
+    const texts = ['"Task 1"', `"Task 1"^^<${type}string>`, { type: 'literal', value: 'Task 1' }];
+    expect(texts.map(plainValue)).toEqual(['Task 1', 'Task 1', 'Task 1']);
+    expect([plainValue('"Task 1"@en'), plainValue('<urn:a>'), plainValue({ type: 'uri', value: 'urn:a' })]).toEqual(['Task 1@en', 'urn:a', 'urn:a']);
+  });
 
   it('sorts the sizes as numbers: sorted as text they come in another order', () => {
     for (const tasks of [data.published, data.shared]) {

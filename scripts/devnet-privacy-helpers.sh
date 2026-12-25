@@ -33,31 +33,51 @@ rfc38_log_mark() { wc -l < "$(node_log "$1")" 2>/dev/null | tr -d ' ' || echo 0;
 # Wait until a node's log has a line newer than a mark that matches a pattern
 # (node, mark, extended regular expression). The line goes to RFC38_LINE.
 rfc38_log_wait() {
-  local node="$1" mark="$2" pattern="$3" new i
-  for ((i = 0; i < RFC38_WAIT_S / 2; i++)); do
-    [ "$i" -eq 0 ] || sleep 1
+  local node="$1" mark="$2" pattern="$3" new end=$((SECONDS + RFC38_WAIT_S))
+  while :; do
     new=$(tail -n "+$((mark + 1))" "$(node_log "$node")")
     RFC38_LINE=$(grep -iE "$pattern" <<<"$new" | sed -n 1p) || true
     [ -z "$RFC38_LINE" ] || return 0
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep 1
   done
-  return 1
+}
+
+# Connect a member's node to the curator's before anything is created: node of the
+# member, node of the curator. Two light nodes that were only just started have no
+# connection to each other and make none by themselves. The curator's sender key and
+# the member's catch-up then fail, and each failure puts off the next try.
+rfc38_connect_member() {
+  devnet_connect_member_to_curator "$1" "$2" \
+    || fail "the member (node $1) could not connect to the curator (node $2), so nothing that follows can be judged: $DEVNET_CONNECT_ANSWER"
+  log "✓ the member (node $1) is connected to the curator (node $2)"
 }
 
 # A member asks the curator for a catch-up until the curator's log shows that it let
 # the member in: member's node, its agent, context graph, curator's node and peer id,
-# more fields of the request. The member's node may still be reading the registration,
-# or have no connection to the curator yet; its answer names no error then. The last
-# answer is in RFC38_ANSWER.
+# more fields of the request. The member's node may still be reading the registration;
+# its answer names no error then. The last answer is in RFC38_ANSWER. The failure says
+# so when the member's last request did not reach the curator at all.
 rfc38_catchup_served() {
-  local member="$1" agent="$2" cg="$3" curator="$4" peer="$5" more="${6:-}" body mark attempt
+  local member="$1" agent="$2" cg="$3" curator="$4" peer="$5" more="${6:-}" body mark member_mark attempt last why=""
   body="{\"contextGraphId\":\"$cg\",\"peerId\":\"$peer\"${more:+,$more}}"
-  mark=$(rfc38_log_mark "$curator")
+  mark=$(rfc38_log_mark "$curator"); member_mark=$(rfc38_log_mark "$member")
   for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
     RFC38_ANSWER=$(api_call "$member" POST /api/shared-memory/catchup "$body")
     log "member catchup response (attempt $attempt): $RFC38_ANSWER"
-    if RFC38_WAIT_S=20 rfc38_log_wait "$curator" "$mark" "sync auth for \"$cg\": .*signer=$agent .*allowed=true"; then return 0; fi
+    if RFC38_WAIT_S="${RFC38_ATTEMPT_WAIT_S:-20}" rfc38_log_wait "$curator" "$mark" "sync auth for \"$cg\": .*signer=$agent .*allowed=true"; then return 0; fi
   done
-  return 1
+  last=$(tail -n "+$((member_mark + 1))" "$(node_log "$member")" | grep -E "host-catchup (undelivered to|denied by)=$peer cg=$cg:" | tail -n 1) || true
+  case "$last" in *"undelivered to="*) why="; the member's node could not reach the curator: ${last#*"cg=$cg: "}" ;; esac
+  fail "the curator's log has no 'sync auth ... allowed=true' for the member's catch-up of $cg$why (last answer: $RFC38_ANSWER)"
+}
+
+# Wait until a node knows a registered graph from the chain: node, on-chain id. Only
+# then does it judge that graph by the members on chain; before, it goes by its own
+# allowlist, or skips the graph because it cannot tell yet.
+rfc38_wait_registration() {
+  rfc38_log_wait "$1" 0 "Discovered on-chain context graph $2[^0-9]" \
+    || fail "node $1 has not seen the registration of context graph $2 after ${RFC38_WAIT_S} s, so it cannot judge who is a member"
 }
 
 # A catch-up from one peer that must bring nothing: node, context graph, peer,
@@ -98,9 +118,11 @@ rfc38_outsider_catchup() {
 #            and refuses by itself: it asks no peer, and its own log says why.
 #            This says nothing about what the curator would have answered.
 # Arguments: who refuses, asking node, its agent, context graph, curator node,
-# curator peer, who asks. The asking node first creates the graph for itself.
+# curator peer, who asks, and for `itself` the graph's on-chain id. The asking node
+# first creates the graph for itself.
 rfc38_outsider_gets_nothing() {
   local refuser="$1" node="$2" agent="$3" context="$4" curator="$5" peer="$6" who="$7" own_mark curator_mark
+  [ "$refuser" != itself ] || rfc38_wait_registration "$node" "$8"
   own_mark=$(rfc38_log_mark "$node")
   api_call "$node" POST /api/context-graph/create "{\"id\":\"$context\",\"name\":\"$who local\",\"accessPolicy\":1,\"publishPolicy\":0,\"allowedAgents\":[\"$agent\"]}" >/dev/null || true
   curator_mark=$(rfc38_log_mark "$curator")

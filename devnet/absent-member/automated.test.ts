@@ -21,9 +21,9 @@
  *      #3123 (an asset missed while a node was down still lacked minutes after
  *      its start) and #4425 (the old value next to the new one) on a receiver.
  *   4. A removed member gets nothing that the curator writes afterwards,
- *      shared or published, while the other member goes on. The key must
- *      change for that, and the curator must refuse the removed member's
- *      catch-up.
+ *      shared or published, not even when its own node asks for what it
+ *      missed, while the other member goes on. The curator's shares go out
+ *      under a new key from then on.
  *
  * Every graph is the suite's own, one per test, so a test that fails leaves
  * the others to run. Preconditions and the run command: see vitest.config.ts.
@@ -62,8 +62,15 @@ const bothOn = async (): Promise<void> => { for (const node of [curator, member]
 beforeEach(bothOn);
 afterAll(bothOn);
 
+/** The keys of the direct shares that the node has sent into the graph since `from` in its log; waits for the first one. */
+const keysOf = (node: Person, graph: Graph, from: number): Promise<string[]> =>
+  until(`node${node.num} logs a direct share`, MINUTE, async () => {
+    const keys = directShares(node, 'sent', graph, from).map((sent) => sent.epoch);
+    return keys.length > 0 ? keys : undefined;
+  });
+
 describe('a member who was off', () => {
-  it('gets the next share within a minute and more than 64 missed ones within five, also after a restart of both', async () => {
+  it('gets the next share within a minute and more than 64 missed ones within five, and the next one after a restart of both within two', async () => {
     const graph = await createPrivateGraph(curator, 'gap', [member]);
     await joinGraph(member, graph);
     const first = await share(curator, graph, 'before');
@@ -172,6 +179,7 @@ describe('a member who joins late and one who is removed', () => {
     for (const person of [member, other]) await untilReads(person, [before], [SHARED], 2 * MINUTE);
     // The same look that must find nothing later finds what was shared so far.
     expect(await namesInStore(other, [before]), 'what lies in the store before the removal').toEqual([before.name]);
+    const keysBefore = await keysOf(curator, graph, 0);
 
     const answer = await decide(graph, 'remove-participant', other);
     expect(answer.json.ok, `remove the member: ${says(answer)}`).toBe(true);
@@ -179,7 +187,9 @@ describe('a member who joins late and one who is removed', () => {
     expect(members, 'the member who stays').toContain(member.address.toLowerCase());
     expect(members, 'the removed member').not.toContain(other.address.toLowerCase());
 
+    const removedAt = logSize(curator);
     const shared = await share(curator, graph, 'shared-after');
+    expect((await keysOf(curator, graph, removedAt)).filter((key) => keysBefore.includes(key)), 'keys from before the removal that the curator still shares under').toEqual([]);
     const published = await publish(curator, await share(curator, graph, 'published-after'));
     await untilReads(member, [before, shared], [SHARED], 2 * MINUTE);
     await untilReads(member, [published], [PUBLISHED], 3 * MINUTE);

@@ -5,6 +5,8 @@
  * no node, so `questions.test.ts` can check it without a devnet.
  */
 
+import { normTerm, unwrapIri, type SparqlBindingCell } from '../_bootstrap/select-response.js';
+
 export interface Statement { subject: string; predicate: string; object: string }
 export type Row = Record<string, string>;
 
@@ -92,9 +94,23 @@ export interface Question {
   eachPart?: boolean;
 }
 
+const XSD = 'http://www.w3.org/2001/XMLSchema#';
+/**
+ * A cell as the rows below spell it: an IRI and a plain text bare, anything
+ * else with its datatype or language, so the number 3 is not the text "3".
+ */
+export function plainValue(cell: SparqlBindingCell): string {
+  const term = unwrapIri(normTerm(cell));
+  const literal = /^"((?:[^"\\]|\\.)*)"(?:\^\^<(.*)>|(@.+))?$/s.exec(term);
+  if (!literal) return term;
+  const [, value, datatype, language = ''] = literal;
+  return `${value}${datatype === undefined || datatype === `${XSD}string` ? language : ` (${datatype.replace(XSD, '')})`}`;
+}
+const integer = (n: number): string => `${n} (integer)`;
+
 const bySize = (tasks: readonly Task[]): Task[] => [...tasks].sort((a, b) => a.size - b.size);
-const sizeRow = (task: Task): Row => ({ s: task.id, n: String(task.size) });
-const count = (n: number): Row[] => [{ n: String(n) }];
+const sizeRow = (task: Task): Row => ({ s: task.id, n: integer(task.size) });
+const count = (n: number): Row[] => [{ n: integer(n) }];
 function kinds(tasks: readonly Task[]): Array<{ k: string; n: number }> {
   const found = new Map<string, number>();
   for (const { kind } of tasks) found.set(kind, (found.get(kind) ?? 0) + 1);
@@ -147,12 +163,12 @@ export const QUESTIONS: readonly Question[] = [
   {
     name: 'GROUP BY with COUNT',
     sparql: `SELECT ?k (COUNT(?s) AS ?n) WHERE { ?s ${KIND} ?k } GROUP BY ?k`,
-    want: (tasks) => kinds(tasks).map(({ k, n }) => ({ k, n: String(n) })),
+    want: (tasks) => kinds(tasks).map(({ k, n }) => ({ k, n: integer(n) })),
   },
   {
     name: 'GROUP BY with COUNT, the two largest groups',
     sparql: `SELECT ?k (COUNT(?s) AS ?n) WHERE { ?s ${KIND} ?k } GROUP BY ?k ORDER BY DESC(?n) ?k LIMIT 2`,
-    want: (tasks) => kinds(tasks).sort((a, b) => b.n - a.n || (a.k < b.k ? -1 : 1)).slice(0, 2).map(({ k, n }) => ({ k, n: String(n) })),
+    want: (tasks) => kinds(tasks).sort((a, b) => b.n - a.n || (a.k < b.k ? -1 : 1)).slice(0, 2).map(({ k, n }) => ({ k, n: integer(n) })),
     ordered: true,
   },
   {

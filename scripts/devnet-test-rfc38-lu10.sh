@@ -162,7 +162,7 @@ OUTSIDER_LOG_BASE=$(rfc38_log_mark "$OUTSIDER_NODE")
 CURATOR_LOG_BASE=$(rfc38_log_mark "$CURATOR_NODE")
 
 # Classifies a catch-up response and prints "<kind>|<diagnostic>". The kind is
-# completed (the curator's leg ran and succeeded), skipped (the route asked no
+# completed (the curator's leg ran and brought triples), skipped (the route asked no
 # peer) or failed. The retry loop below decides on the kind alone, so the
 # diagnostic wording can change without changing the retry policy.
 catchup_outcome() {
@@ -177,6 +177,7 @@ catchup_outcome() {
     if (!leg) done("failed", "no result for the curator peer");
     const legError = leg.swmError ?? (Array.isArray(leg.errors) ? leg.errors.join("; ") : undefined);
     if (legError) done("failed", "curator leg failed: " + legError);
+    if (!(Number(j.totalInsertedTriples) > 0)) done("failed", "the curator leg brought no triples");
     done("completed", "");
   '
 }
@@ -218,8 +219,8 @@ fi
 
 CATCH_TOTAL=$(parse_json "$CATCHUP" '.totalInsertedTriples')
 log "outsider catchup: curator leg completed after $attempt attempt(s), inserted=$CATCH_TOTAL"
-# The inserted count alone is not required: a sync that the subscription started
-# may have been first. Either way the triples moved to a node that is no member.
+# The count includes the metadata of each asset, which is written again even when
+# the outsider has the triples already, so a leg that was served is never at 0.
 rfc38_wait_quads "$OUTSIDER_NODE" "$CG_ID" "$QUADS_PAYLOAD" outsider
 rfc38_store_rows "$OUTSIDER_NODE" "$DOC_A"
 [ "$RFC38_STORE_ROWS" -ge 1 ] || fail "control: the outsider reads doc-a but its store shows none of it, so the 0 before the catch-up proved nothing"

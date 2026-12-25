@@ -440,6 +440,8 @@ jobs:
         run: pnpm test:devnet:manifest
       - name: Type-check the devnet suites
         run: pnpm typecheck:devnet:suites
+      - name: Type-check the recovery harnesses
+        run: pnpm typecheck:devnet:harnesses
       - name: Test share recovery evidence reducers
         run: |
           node --test scripts/testnet-share-recovery/*.test.mjs
