@@ -534,6 +534,7 @@ export default defineConfig({
       "test/vm-refresh-version-cause.test.ts",
       "test/ka-graph-finalization-handler.test.ts",
       "test/confirmed-vm-below-workspace-head.test.ts",
+      "test/exact-chain-reconcile-namespace.test.ts",
       "test/confirmed-vm-settlement-writers.test.ts",
       "test/ka-lifecycle-asset-ual-timeout.test.ts",
       "test/storage-ack-lifecycle-identity.test.ts",
