@@ -2225,7 +2225,7 @@ async function runDaemonInnerWithStartupOwnership(
     // deliberately resolver-less wiring. `publisherLifecycle.state` is late-bound (the runtime starts after
     // this instance is built), which is why this is a closure and not a value — the same pattern
     // the RPC-usage drain above already uses.
-    chainProofCapableForWallet: createAdmissionRecoveryCapabilityProbe(() => publisherLifecycle.state),
+    recoveryProbe: createAdmissionRecoveryCapabilityProbe(() => publisherLifecycle.state),
   });
   // #1828 — one-time idempotent backfill of the durable-admission intent index
   // for VM-publish jobs admitted before it existed. Additive-only (RDF set

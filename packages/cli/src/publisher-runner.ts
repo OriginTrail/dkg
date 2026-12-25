@@ -1,6 +1,6 @@
 import { createVmUpdateAuthorCheck } from './knowledge-asset-vm-admission.js';
 import { createPublisherLiveControl } from './publisher-live-control.js';
-import type { PublisherRuntime, PublisherRuntimeWallet } from './publisher-runtime-types.js';
+import type { PublisherRuntime, PublisherRuntimeWallet, RunningPublisherRuntime } from './publisher-runtime-types.js';
 export type { PublisherRuntime, PublisherRuntimeWallet } from './publisher-runtime-types.js';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
@@ -73,18 +73,17 @@ import { PublisherStartupAdmission } from './publisher-startup-admission.js';
 import {
   asLiftJobBigInt,
   asLiftJobHex,
-  chainAdaptersForWallets,
+  recoveryWallets, recoverySource, recoveryStorageAddress, receiptOptions, readRecoveryTarget, runRecoveryRepair, RecoveryChains, type RecoveryWalletSource,
   createChainProofResolver,
-  hasChainPublishLookup,
-  hasChainRecoveryCapabilityFor,
+  hasChainPublishLookup, walletRecoveryProbe,
   mapOnChainPublishResultToLiftRecovery,
   verifyCanonicalUpdateFacts,
-  type PublisherChainAdapters,
 } from './publisher-chain-proof.js';
 import { createPublisherWalletBalanceReader } from './publisher-wallet-balances.js';
 
 export type { ACKTransportFactory } from '@origintrail-official/dkg-publisher';
 
+import { configuredWallets, walletResources, type WalletResources } from './publisher-wallet-index.js';
 import { acquirePublisherWalletResources, type PublisherWalletResources } from './publisher-wallet-resources.js';
 export { createPublisherWalletChain } from './publisher-wallet-resources.js';
 
@@ -221,12 +220,12 @@ export async function startPublisherRuntimeIfEnabled(args: {
   startupSignal?: AbortSignal;
   /** The bus of the node the queue publishes for: what is heard there also hears of queued publishes. */
   eventBus?: EventBus;
-}): Promise<PublisherRuntime | null> {
+}): Promise<RunningPublisherRuntime | null> {
   if (!isPublisherRuntimeEnabled(args.config.publisher)) {
     return null;
   }
 
-  let runtime: PublisherRuntime | undefined;
+  let runtime: RunningPublisherRuntime | undefined;
   const stopStartingRunner = () => {
     // Cancellation only fences claims here. The startup owner awaits recovery
     // before the runtime's one memoized stop drains and releases resources.
@@ -289,9 +288,9 @@ export async function startPublisherRuntimeIfEnabled(args: {
   }
 }
 
-export type PublisherStartupOutcome =
+export type PublisherStartupOutcome<R extends PublisherRuntime = RunningPublisherRuntime> =
   | {
-      runtime: PublisherRuntime;
+      runtime: R;
       availability: Extract<AsyncPublisherAvailability, { available: true }>;
     }
   | {
@@ -308,8 +307,8 @@ export type PublisherStartupOutcome =
       error: unknown;
     };
 
-export type PublisherState =
-  | PublisherStartupOutcome
+export type PublisherState<R extends PublisherRuntime = RunningPublisherRuntime> =
+  | PublisherStartupOutcome<R>
   | {
       runtime: null;
       availability: PublisherStartingAvailability;
@@ -401,7 +400,7 @@ export async function createPublisherRuntime(args: {
   recoveryIntervalMs?: number;
   activeRecoveryIntervalMs?: number;
   maxRetries?: number;
-}): Promise<PublisherRuntime> {
+}): Promise<RunningPublisherRuntime> {
   const publisherWallets = await loadPublisherWallets(args.dataDir);
   if (publisherWallets.wallets.length === 0) {
     throw new Error('No publisher wallets configured. Use `dkg publisher wallet add <privateKey>` first.');
@@ -465,39 +464,18 @@ export function createPublisherInspectorFromStore(
   };
 }
 
-/**
- * GH#2270 follow-up (🔴 3822987482, 🟡 3823952750) — the admission-to-runtime capability
- * bridge, as a named function so the seam itself is testable.
- *
- * The daemon builds its admission publisher BEFORE the runtime exists, and admission is what
- * answers "does this held job have an automatic exit". Reading that from the admission instance's
- * own wiring always said no, because that instance deliberately holds no resolver. This closes
- * over the late-bound state instead, so it answers `false` until the runtime is up and delegates
- * to it thereafter — forwarding both the wallet and the operation kind, since the runtime's answer
- * is per wallet AND per operation.
- */
-/**
- * GH#2270 follow-up (🔴 3824531105) — the RUNTIME half of the capability bridge, as a named
- * factory so the production answer is reachable by a test rather than only by booting a daemon.
- *
- * This is the one function both sides use: the runtime's own publisher takes it as
- * `chainProofCapableForWallet`, and the runtime handle exposes it as `canSettleHeldJob` for the
- * daemon's admission instance to ask. Sharing it by identity is what keeps those two answers from
- * drifting; exporting it is what lets a test prove the answer is right rather than merely present.
- */
-export function createRuntimeRecoveryCapability(
-  chainAdapters: PublisherChainAdapters,
-): (walletId: string, operationKind: 'create' | 'update' | undefined) => boolean {
-  return (walletId, operationKind) => {
-    const chain = chainAdapters.get(walletId);
-    return chain !== undefined && hasChainRecoveryCapabilityFor(chain, operationKind);
-  };
-}
+type RecoveryProbe = import('@origintrail-official/dkg-publisher').RecoveryProbe;
+type WalletChain = import('@origintrail-official/dkg-chain').ChainAdapter;
 
 export function createAdmissionRecoveryCapabilityProbe(
-  readState: () => { runtime?: { canSettleHeldJob: (w: string, k: 'create' | 'update' | undefined) => boolean } | null },
-): (walletId: string, operationKind: 'create' | 'update' | undefined) => boolean {
-  return (walletId, operationKind) => readState().runtime?.canSettleHeldJob(walletId, operationKind) ?? false;
+  readState: () => { availability?: AsyncPublisherAvailability; runtime?: Pick<RunningPublisherRuntime, 'assessHeldJob'> | null },
+): RecoveryProbe {
+  return (wallet, kind, binding) => {
+    const { availability, runtime } = readState();
+    if (runtime) return runtime.assessHeldJob(wallet, kind, binding);
+    return availability?.available === false && availability.reason === 'no_publisher_wallets'
+      ? { available: false, lookupUnavailable: 'wallet-adapter-missing' } : { available: false };
+  };
 }
 
 export function createPublisherControlFromStore(
@@ -518,17 +496,14 @@ export function createPublisherControlFromStore(
      * must ask the lane that would actually do the work rather than infer from its own wiring.
      * Late-bound on purpose: the runtime starts after this instance is built.
      */
-    chainProofCapableForWallet?: (
-      walletId: string,
-      operationKind: 'create' | 'update' | undefined,
-    ) => boolean;
+    recoveryProbe?: RecoveryProbe;
   } = {},
 ): VmPublisherControl {
   // The daemon admission instance also serves the #1828 recovery lookup (route)
   // and the boot index backfill — segregated capabilities the base
   // AsyncLiftPublisher runtime contract intentionally does NOT carry.
   return new TripleStoreAsyncLiftPublisher(store, {
-    chainProofCapableForWallet: options.chainProofCapableForWallet,
+    recoveryProbe: options.recoveryProbe,
     publicSnapshotStore: options.publicSnapshotStore,
     maxRetries: options.maxRetries,
     ...options.retryTuning,
@@ -560,7 +535,7 @@ export async function createPublisherRuntimeFromAgent(args: {
   startPaused?: boolean;
   startupSignal?: AbortSignal;
   eventBus?: EventBus;
-}): Promise<PublisherRuntime> {
+}): Promise<RunningPublisherRuntime> {
   return createPublisherRuntimeFromBase({
     dataDir: args.dataDir,
     keypair: args.keypair,
@@ -587,33 +562,32 @@ export async function createPublisherRuntimeFromAgent(args: {
   });
 }
 
-/**
- * Bind every named-KA queue lifecycle callback to the wallet that owns the
- * claimed job. Keeping this as one handler prevents execution, preflight, and
- * recovery from accidentally selecting different publisher instances.
- */
+function claimedPublisher(publishers: WalletResources<DKGPublisher>, walletId: string) {
+  // The live claim lock uses the configured spelling. Only recovery may follow an alias.
+  const publisher = publishers.get(walletId);
+  if (!publisher) throw new Error(`No publisher configured for wallet ${walletId}`);
+  return publisher;
+}
+
+/** Bind live calls to their claim and completed transactions to their recorded signer. */
 export function scopeKnowledgeAssetVmPublishHandler(
-  publishers: Map<string, DKGPublisher>,
+  configured: ReadonlyMap<string, DKGPublisher> | WalletResources<DKGPublisher>,
   handler: AsyncLiftPublisherConfig['knowledgeAssetVmPublishHandler'],
 ): AsyncLiftPublisherConfig['knowledgeAssetVmPublishHandler'] {
   if (!handler) return undefined;
-  const publisherFor = (walletId: string): DKGPublisher => {
-    const publisher = publishers.get(walletId);
-    if (!publisher) throw new Error(`No publisher configured for wallet ${walletId}`);
-    return publisher;
-  };
+  const publishers = walletResources(configured);
   return {
-    execute: (input) => handler.execute({ ...input, publisher: publisherFor(input.walletId) }),
+    execute: (input) => handler.execute({ ...input, publisher: claimedPublisher(publishers, input.walletId) }),
     preflight: handler.preflight
-      ? (input) => handler.preflight!({ ...input, publisher: publisherFor(input.walletId) })
+      ? (input) => handler.preflight!({ ...input, publisher: claimedPublisher(publishers, input.walletId) })
       : undefined,
     finalizeRecovered: handler.finalizeRecovered
-      ? (input) => handler.finalizeRecovered!({ ...input, publisher: publisherFor(input.walletId) })
+      ? async input => runRecoveryRepair(publishers, input, publisher => handler.finalizeRecovered!({ ...input, publisher }))
       : undefined,
   };
 }
 
-async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): Promise<PublisherRuntime> {
+async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): Promise<RunningPublisherRuntime> {
   const startup = new PublisherStartupAdmission(args.startupSignal);
   let resources: PublisherWalletResources<DKGPublisher> | undefined;
   try {
@@ -642,29 +616,27 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
     });
     const { wallets, dispose } = resources;
 
-    const publishers = new Map<string, DKGPublisher>(wallets.map((wallet) => [wallet.address, wallet.publisher]));
-    // Recovery factories use the adapters owned by these wallet runtimes.
-    const chainAdapters = chainAdaptersForWallets(wallets);
-    const hasChainRecovery = [...chainAdapters.values()].some(hasChainPublishLookup);
-    // Runtime and daemon admission share one recovery-capability closure.
-    const canSettleHeldJob = createRuntimeRecoveryCapability(chainAdapters);
-
-    const scopedKnowledgeAssetVmPublishHandler = scopeKnowledgeAssetVmPublishHandler(
-      publishers,
-      args.knowledgeAssetVmPublishHandler,
-    );
+    const { publishers, chainAdapters, ids: validWalletIds } = configuredWallets(wallets);
+    const hasChainRecovery = validWalletIds.some(id => hasChainPublishLookup(chainAdapters.get(id)!));
+    const observations = new RecoveryChains();
+    await observations.prime(wallets, args.startupSignal);
+    startup.assertActive();
+    const recovery = recoveryWallets(chainAdapters, observations);
+    const assessHeldJob = walletRecoveryProbe(recovery);
+    const scopedKnowledgeAssetVmPublishHandler =
+      scopeKnowledgeAssetVmPublishHandler(publishers, args.knowledgeAssetVmPublishHandler);
     // Recovered verdicts carry canonical evidence so the finalizer never repeats verification.
     const asyncPublisher = new TripleStoreAsyncLiftPublisher(args.store, {
-      chainProofResolver: hasChainRecovery ? createChainProofResolver(chainAdapters) : undefined,
+      chainProofResolver: hasChainRecovery ? createChainProofResolver(recovery) : undefined,
       // Detach only with independent chain proof; library processNext() remains blocking by default.
       detachReceiptReconciliation: hasChainRecovery,
       // r20 (🔴 3815617109) — `hasChainRecovery` is `.some(...)`, so on a node mixing a capable
       // adapter with a legacy one the resolvers are installed for the whole node. The honesty
       // contract is per JOB, so admission must ask about the wallet that actually signs it rather
       // than inherit the node-wide answer.
-      chainProofCapableForWallet: canSettleHeldJob,
+      recoveryProbe: assessHeldJob,
       knowledgeAssetVmPublishRecoveryResolver: hasChainRecovery
-        ? createKnowledgeAssetVmPublishRecoveryResolver(chainAdapters)
+        ? createKnowledgeAssetVmPublishRecoveryResolver(recovery)
         : undefined,
       maxRetries: args.maxRetries,
       // GH#2270 — spread rather than four copied fields, so a knob added to
@@ -675,10 +647,7 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       walletBalanceReader: createPublisherWalletBalanceReader(chainAdapters),
       knowledgeAssetVmPublishHandler: scopedKnowledgeAssetVmPublishHandler,
       publishExecutor: async ({ walletId, publishOptions }: AsyncLiftPublishExecutionInput) => {
-        const publisher = publishers.get(walletId);
-        if (!publisher) {
-          throw new Error(`No publisher configured for wallet ${walletId}`);
-        }
+        const publisher = claimedPublisher(publishers, walletId);
         const encryption = await args.publishEncryptionFactory?.(publishOptions);
         // GH #1121 — the agent-resolved, chainKey-bound AEAD closure MUST win over
         // any callback already on publishOptions. The async-lift mapper now
@@ -714,8 +683,6 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       },
     });
 
-    const validWalletIds = [...publishers.keys()];
-
     const runner = new AsyncLiftRunner({
       publisher: asyncPublisher,
       walletIds: validWalletIds,
@@ -733,13 +700,13 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       publisher: asyncPublisher,
       walletIds: validWalletIds,
       wallets: wallets.map(({ address, identityId }) => ({ address, identityId })),
-      checkVmUpdateAuthor: createVmUpdateAuthorCheck(publishers),
+      checkVmUpdateAuthor: createVmUpdateAuthorCheck(wallets.map(wallet => wallet.publisher)),
       drainRpcUsage: () => mergeRpcUsageWindows(
         ...wallets.map((w) => w.chain.drainRpcUsage?.()),
       ),
-      // The SAME question the runtime's own publisher answers, from the same adapter map, so the
-      // daemon's admission instance and the lane that would do the work cannot disagree.
-      canSettleHeldJob,
+      // Admission and diagnostic reads use the same live adapter map.
+      assessHeldJob,
+      canSettleHeldJob: (wallet, kind) => assessHeldJob(wallet, kind).available,
       stop: () => stopping ??= (async () => {
         // Stop every owner even if an earlier cleanup fails. Normal shutdown
         // reports failures; startup rollback below preserves its original error.
@@ -917,56 +884,63 @@ function createV10ACKProviderForPublisher(
 
 
 export function createKnowledgeAssetVmPublishRecoveryResolver(
-  adapters: PublisherChainAdapters,
+  adapters: RecoveryWalletSource, observations?: RecoveryChains,
 ): AsyncKnowledgeAssetVmPublishRecoveryResolver {
-  return async (job, lookup, verdictRecovery, options) => {
-    // GH#2270 PR-3 r4 — an UPDATE transaction has no publish receipt to resolve canonically; its
-    // proof is the update-verification machinery, against the exact root the queued seal
-    // intended. PR #2300 r2 — when the dispatcher's verdict already CARRIES the canonical
-    // evidence, it is consumed directly (one verification per recovery, no shared state); the
-    // LIVE interrupted lane arrives with no verdict and verifies once here, behind the same
-    // finality gate.
-    if (lookup.operationKind === 'update') {
-      return resolveCanonicalUpdateRecoveryEvidence(job, lookup, adapters, verdictRecovery, options);
-    }
-    // The generic CREATE verdict already read this exact receipt and gated its block for
-    // canonical finality. Carrying those immutable facts into this same-operation finalizer
-    // removes a second receipt+header round trip. A verdict-less LIVE interrupted lane (or an
-    // adapter that cannot project the strict receipt) keeps the established live read below.
-    const carried = verdictRecovery?.canonicalCreate;
-    const recovered = carried
-      ? recoverCanonicalCreateFromVerdict(job, lookup, verdictRecovery, carried)
-      : await resolveCanonicalOnChainPublish(lookup, adapters, options);
-    if (!recovered) return null;
-    const evidence = mapCanonicalFinalizationReceiptToKnowledgeAssetVmRecovery(
-      recovered.receipt,
-      recovered.chainId,
-      recovered.knowledgeAssetsContract,
-    );
-    if (!evidence) return null;
+  const source = recoverySource(adapters, observations);
+  return async (job, recorded, verdictRecovery, options) => {
+    const target = await readRecoveryTarget(source, recorded, options?.signal, job);
+    if (target.status !== 'ready') return null;
+    const { chain, lookup } = target;
+    return target.run(async () => {
+      if (verdictRecovery?.canonicalCreate && verdictRecovery.canonicalCreate.chainId !== chain.chainId) return null;
+      // GH#2270 PR-3 r4 — an UPDATE transaction has no publish receipt to resolve canonically; its
+      // proof is the update-verification machinery, against the exact root the queued seal
+      // intended. PR #2300 r2 — when the dispatcher's verdict already CARRIES the canonical
+      // evidence, it is consumed directly (one verification per recovery, no shared state); the
+      // LIVE interrupted lane arrives with no verdict and verifies once here, behind the same
+      // finality gate.
+      if (lookup.operationKind === 'update') {
+        return resolveCanonicalUpdateRecoveryEvidence(job, lookup, chain, verdictRecovery, options);
+      }
+      // The generic CREATE verdict already read this exact receipt and gated its block for
+      // canonical finality. Carrying those immutable facts into this same-operation finalizer
+      // removes a second receipt+header round trip. A verdict-less LIVE interrupted lane (or an
+      // adapter that cannot project the strict receipt) keeps the established live read below.
+      const carried = verdictRecovery?.canonicalCreate;
+      const recovered = carried
+        ? recoverCanonicalCreateFromVerdict(job, lookup, verdictRecovery, carried)
+        : await resolveCanonicalOnChainPublish(lookup, chain, options);
+      if (!recovered) return null;
+      const evidence = mapCanonicalFinalizationReceiptToKnowledgeAssetVmRecovery(
+        recovered.receipt,
+        recovered.chainId,
+        recovered.storage,
+      );
+      if (!evidence) return null;
 
-    // The chain receipt identifies the minted token by its packed id, so the
-    // generic recovery mapper correctly reconstructs the public
-    // contract/token UAL. A graph-scoped named-KA job, however, persisted its
-    // exact WM/SWM/VM graphs under the immutable author/KA-number UAL. Preserve
-    // that queued identity for local materialization; the agent independently
-    // binds it to the receipt's packed batch/start/end id and signed author.
-    const request = job.request?.jobType === 'knowledge-asset-vm-publish'
-      ? job.request.knowledgeAssetVmPublish
-      : undefined;
-    if (
-      request?.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION
-      || request.kaUal === undefined
-    ) {
-      return evidence;
-    }
-    return {
-      ...evidence,
-      finalization: {
-        ...evidence.finalization,
-        ual: request.kaUal,
-      },
-    };
+      // The chain receipt identifies the minted token by its packed id, so the
+      // generic recovery mapper correctly reconstructs the public
+      // contract/token UAL. A graph-scoped named-KA job, however, persisted its
+      // exact WM/SWM/VM graphs under the immutable author/KA-number UAL. Preserve
+      // that queued identity for local materialization; the agent independently
+      // binds it to the receipt's packed batch/start/end id and signed author.
+      const request = job.request?.jobType === 'knowledge-asset-vm-publish'
+        ? job.request.knowledgeAssetVmPublish
+        : undefined;
+      if (
+        request?.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION
+        || request.kaUal === undefined
+      ) {
+        return evidence;
+      }
+      return {
+        ...evidence,
+        finalization: {
+          ...evidence.finalization,
+          ual: request.kaUal,
+        },
+      };
+    });
   };
 }
 
@@ -976,6 +950,8 @@ export function createKnowledgeAssetVmPublishRecoveryResolver(
  * it means the verdict and finalizer disagree about which operation they are settling. Only true
  * absence of the optional carrier selects the compatibility fallback above.
  */
+type RecoveryStorage = NonNullable<Awaited<ReturnType<typeof recoveryStorageAddress>>>;
+
 function recoverCanonicalCreateFromVerdict(
   job: PersistedLiftJob,
   lookup: AsyncLiftChainProofLookup,
@@ -984,7 +960,7 @@ function recoverCanonicalCreateFromVerdict(
 ): {
   receipt: CanonicalFinalizationReceipt;
   chainId: string;
-  knowledgeAssetsContract: string;
+  storage: RecoveryStorage;
 } | null {
   const request = job.request?.jobType === 'knowledge-asset-vm-publish'
     ? job.request.knowledgeAssetVmPublish
@@ -1038,6 +1014,7 @@ function recoverCanonicalCreateFromVerdict(
     || !ethers.isAddress(evidence.publisherAddress)
     || !ethers.isAddress(evidence.authorAddress)
     || !ethers.isAddress(evidence.knowledgeAssetsContract)
+    || (evidence.receiptEmitter !== undefined && !sameHex(evidence.receiptEmitter, evidence.knowledgeAssetsContract))
     || !Number.isSafeInteger(evidence.blockNumber)
     || evidence.blockNumber < 0
     || !Number.isSafeInteger(evidence.txIndex)
@@ -1056,10 +1033,9 @@ function recoverCanonicalCreateFromVerdict(
       kaId,
       startKAId,
       endKAId,
-      knowledgeAssetsContract: evidence.knowledgeAssetsContract,
     },
     chainId: evidence.chainId,
-    knowledgeAssetsContract: evidence.knowledgeAssetsContract,
+    storage: { address: evidence.knowledgeAssetsContract, source: evidence.receiptEmitter ? 'receipt' : 'fallback' },
   };
 }
 
@@ -1077,7 +1053,7 @@ function recoverCanonicalCreateFromVerdict(
 async function resolveCanonicalUpdateRecoveryEvidence(
   job: PersistedLiftJob,
   lookup: AsyncLiftUpdateChainProofLookup,
-  adapters: PublisherChainAdapters,
+  chain: WalletChain | undefined,
   verdictRecovery: AsyncLiftPublisherRecoveryResult | undefined,
   options?: { readonly signal?: AbortSignal },
 ): Promise<AsyncKnowledgeAssetVmPublishRecoveryEvidence | null> {
@@ -1104,6 +1080,7 @@ async function resolveCanonicalUpdateRecoveryEvidence(
   const facts = verdictRecovery?.canonicalUpdate
     ? {
         kaId,
+        knowledgeAssetsContract: verdictRecovery.canonicalUpdate.knowledgeAssetsContract,
         onChainRoot: verdictRecovery.canonicalUpdate.onChainRoot,
         blockNumber: verdictRecovery.inclusion.blockNumber,
         ...(verdictRecovery.canonicalUpdate.merkleRootCount !== undefined
@@ -1112,7 +1089,7 @@ async function resolveCanonicalUpdateRecoveryEvidence(
         blockHash: verdictRecovery.canonicalUpdate.blockHash,
         txIndex: verdictRecovery.canonicalUpdate.txIndex,
       }
-    : await verifyCanonicalUpdateFacts(lookup, adapters, options);
+    : await verifyCanonicalUpdateFacts(lookup, chain, options);
   if (!facts) return null;
   if (facts.txIndex === undefined) return null;
   const blockHash = facts.blockHash ? asLiftJobHex(facts.blockHash) : null;
@@ -1137,6 +1114,7 @@ async function resolveCanonicalUpdateRecoveryEvidence(
       publisherAddress,
     },
     publishProof: {
+      ...(facts.knowledgeAssetsContract ? { knowledgeAssetsContract: facts.knowledgeAssetsContract } : {}),
       merkleRoot: facts.onChainRoot,
       authorAddress,
       txIndex: facts.txIndex,
@@ -1148,19 +1126,18 @@ async function resolveCanonicalUpdateRecoveryEvidence(
 
 async function resolveCanonicalOnChainPublish(
   lookup: AsyncLiftChainProofLookup,
-  adapters: PublisherChainAdapters,
+  chain: WalletChain | undefined,
   options?: { readonly signal?: AbortSignal },
 ): Promise<{
   receipt: CanonicalFinalizationReceipt;
   chainId: string;
-  knowledgeAssetsContract: string;
+  storage: RecoveryStorage;
 } | null> {
-  const chain = adapters.get(lookup.walletId);
   if (!chain?.resolveCanonicalFinalizationReceipt) return null;
 
   let resolution;
   try {
-    resolution = await chain.resolveCanonicalFinalizationReceipt(lookup.txHash, options);
+    resolution = await chain.resolveCanonicalFinalizationReceipt(lookup.txHash, receiptOptions(lookup, options));
   } catch {
     return null;
   }
@@ -1184,16 +1161,9 @@ async function resolveCanonicalOnChainPublish(
     return null;
   }
 
-  let knowledgeAssetsContract = resolution.receipt.knowledgeAssetsContract;
-  if (!knowledgeAssetsContract && chain.getDKGKnowledgeAssetsAddress) {
-    try {
-      knowledgeAssetsContract = await chain.getDKGKnowledgeAssetsAddress();
-    } catch {
-      return null;
-    }
-  }
-  return knowledgeAssetsContract
-    ? { receipt: resolution.receipt, chainId: chain.chainId, knowledgeAssetsContract }
+  const storage = await recoveryStorageAddress(chain, resolution.receipt);
+  return storage
+    ? { receipt: resolution.receipt, chainId: chain.chainId, storage }
     : null;
 }
 
@@ -1201,7 +1171,7 @@ async function resolveCanonicalOnChainPublish(
 function mapCanonicalFinalizationReceiptToKnowledgeAssetVmRecovery(
   receipt: CanonicalFinalizationReceipt,
   chainId: string,
-  knowledgeAssetsContract: string,
+  storage: RecoveryStorage,
 ): AsyncKnowledgeAssetVmPublishRecoveryEvidence | null {
   const txHash = asLiftJobHex(receipt.txHash);
   const blockHash = asLiftJobHex(receipt.blockHash);
@@ -1234,13 +1204,14 @@ function mapCanonicalFinalizationReceiptToKnowledgeAssetVmRecovery(
     finalization: {
       mode: 'published',
       txHash,
-      ual: buildKnowledgeAssetUal(chainId, knowledgeAssetsContract, receipt.kaId),
+      ual: buildKnowledgeAssetUal(chainId, storage.address, receipt.kaId),
       batchId: receipt.batchId.toString() as `${bigint}`,
       startKAId: receipt.startKAId.toString() as `${bigint}`,
       endKAId: receipt.endKAId.toString() as `${bigint}`,
       publisherAddress,
     },
-    publishProof: { merkleRoot, authorAddress, txIndex: receipt.txIndex, operationKind: 'create' },
+    publishProof: { merkleRoot, authorAddress, txIndex: receipt.txIndex, operationKind: 'create',
+      ...(storage.source === 'receipt' ? { knowledgeAssetsContract: storage.address } : {}) },
   };
 }
 

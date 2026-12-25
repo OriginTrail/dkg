@@ -42,17 +42,14 @@ type ProviderScript = {
   ownerAt?: (kaId: bigint, overrides: { blockTag?: unknown }) => Promise<string>;
 };
 
-/**
- * An adapter whose failover loop is a plain ordered walk over scripted providers — enough to
- * observe which provider served the snapshot and which blockTag each read carried, which is what
- * every row here is about.
- */
+/** Script only the provider responses so snapshot identity and failover run in production code. */
 function adapterOver(
   scripts: ProviderScript[],
   opts: { storageDeployed?: boolean; finalityConfirmations?: number } = {},
 ) {
   const finalityConfirmations = opts.finalityConfirmations ?? 1;
   const calls: Array<{ provider: number; read: string; blockTag: unknown }> = [];
+  const headers: number[] = [];
   const providers = scripts.map((script, index) => ({
     async getNetwork() {
       return { chainId: script.wrongChain ? 999n : 31337n };
@@ -62,6 +59,7 @@ function adapterOver(
       return (script.finalized?.number ?? 90) + finalityConfirmations - 1;
     },
     async getBlock(tag: number | string) {
+      headers.push(index);
       if (script.finalized instanceof Error) throw script.finalized;
       // The head is read as `getBlock('latest')`, and at the default depth that
       // block IS the anchor — so it must answer at the HEAD height, and the
@@ -101,32 +99,15 @@ function adapterOver(
       },
     },
   };
-  // The real failover walks endpoints on transport failure AND on an EMPTY result when the caller
-  // asks for that policy (`ReadOpts.isEmptyResult`, which `readProviderRetryingNull` sets). This
-  // stand-in models both, and records the policy it was handed so a row can prove production asked
-  // for empty-result failover rather than merely benefiting from this stub's generosity.
+  a.providers = providers;
+  a.rpcUrls = providers.map((_, index) => 'https://endpoint-' + index + '.example');
   const readOpts: Array<{ isEmptyResult?: (v: unknown) => boolean }> = [];
-  a.readProvider = async (
-    _label: string,
-    fn: (p: unknown) => Promise<unknown>,
-    opts?: { isEmptyResult?: (v: unknown) => boolean },
-  ) => {
+  const read = a.readProvider.bind(a);
+  a.readProvider = (label: string, fn: unknown, opts?: typeof readOpts[number]) => {
     readOpts.push(opts ?? {});
-    let lastError: unknown;
-    let sawEmpty = false;
-    for (const provider of providers) {
-      try {
-        const value = await fn(provider);
-        if (opts?.isEmptyResult?.(value)) { sawEmpty = true; continue; }
-        return value;
-      } catch (err) {
-        lastError = err;
-      }
-    }
-    if (sawEmpty) return null;
-    throw lastError;
+    return read(label, fn, opts);
   };
-  return { adapter: a, calls, readOpts };
+  return { adapter: a, calls, headers, readOpts };
 }
 
 /**
@@ -355,7 +336,7 @@ describe('EVMChainAdapter.readFinalizedChainProofSnapshot [GH#2270 r4]', () => {
     // unminted id — the absence conjunction — but for chain 999. Its view must not be used.
     // (The config is `staticNetwork: false`, the supported mode, in which the shared static-mode
     // validator returns early and compares nothing; the reader does the comparison itself.)
-    const { adapter, calls } = adapterOver([
+    const { adapter, calls, headers } = adapterOver([
       {
         wrongChain: true,
         finalized: { number: 5_000, hash: BLOCK_HASH },
@@ -373,11 +354,21 @@ describe('EVMChainAdapter.readFinalizedChainProofSnapshot [GH#2270 r4]', () => {
 
     // The correct-chain endpoint served it, at ITS block and with ITS nonce — not the wrong
     // chain's more-advanced-looking one.
+    expect(headers).not.toContain(0);
     expect(snapshot?.blockNumber).toBe(900);
     expect(snapshot?.accountNonce).toBe(5);
     // And the wrong-chain endpoint was never read at all: the identity check precedes every fact,
     // so its nonce and minted state are never even fetched, let alone believed.
     expect(calls.some((call) => call.provider === 0)).toBe(false);
+  });
+
+  it('holds the job without reading headers or state when every endpoint is on the wrong chain', async () => {
+    const wrong = { wrongChain: true, finalized: { number: 5_000, hash: BLOCK_HASH },
+      nonceAt: async () => 6, ownerAt: async () => { throw nonexistentTokenRevert(); } };
+    const { adapter, calls, headers } = adapterOver([wrong, wrong]);
+    await expect(adapter.readFinalizedChainProofSnapshot({ address: ADDRESS, kaId: KA_ID })).resolves.toBeNull();
+    expect(headers).toEqual([]);
+    expect(calls).toEqual([]);
   });
 
   it('a lagging fallback endpoint produces ITS OWN consistent pair — never a splice', async () => {
