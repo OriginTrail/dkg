@@ -30,9 +30,9 @@
  *   - `npx -y verdaccio --version` works on the host (the script
  *     uses `npx -y verdaccio@latest` to boot the registry).
  *
- * Runtime: ~3-5 minutes — the publish stage iterates ~15 public
- * workspace packages and the install stage does two `npm install -g`
- * round-trips with the MarkItDown postinstall.
+ * Runtime: 10 to 15 minutes — the publish stage iterates ~15 public
+ * workspace packages, and eight `npm install -g` runs follow, four of
+ * them started by a running node that finds newer versions by itself.
  *
  * Run via `pnpm test:devnet:edge-update-flow` from the repo root.
  */
@@ -99,6 +99,14 @@ describe('RFC-41 Bundle B — Edge npm-only update + rollback round-trip', () =>
     expect(stdout).toMatch(/\[edge-update\] previous-version=.* \(matches v1\)/);
     expect(stdout).toMatch(/\[edge-update\] binary now reports /);
     expect(stdout).toMatch(/\[edge-update\] binary back to .* after rollback — round-trip complete/);
+    expect(stdout.match(/\[edge-update\] PASS: .*/g)).toEqual([
+      expect.stringContaining('autoUpdate: false keeps the node on its version'),
+      expect.stringContaining('autoUpdate.enabled: false keeps the node on its version'),
+      expect.stringContaining('autoUpdate on: the node updates itself and stays the same node'),
+      expect.stringContaining('a newer version whose CLI does not answer is taken back'),
+      expect.stringContaining('a newer version whose daemon does not start'),
+      expect.stringContaining('the node stops at the end'),
+    ]);
     expect(stdout).toMatch(/\[edge-update\] PASS — Edge npm-only update \+ rollback round-trip/);
   });
 });
