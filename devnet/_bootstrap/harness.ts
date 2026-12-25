@@ -404,6 +404,7 @@ async function loadContractAddresses(
   const addrs: Record<string, string> = {
     Hub: hubAddress,
     DKGKnowledgeAssets: await getAsset('DKGKnowledgeAssets'),
+    ContextGraphStorage: await getAsset('ContextGraphStorage'),
     DKGPublishingConvictionNFT: await get('DKGPublishingConvictionNFT'),
     Token: await get('Token'),
     EpochStorageV8: await get('EpochStorageV8'),
@@ -417,7 +418,6 @@ async function loadContractAddresses(
   // Optional contracts (present only after the relevant PR's deploy script ran).
   for (const opt of [
     'ContextGraphs',
-    'ContextGraphStorage',
     'ContextGraphWaiverStorage',
     'PublishingConviction', // upgradeable logic (registerAgents/clearAgents live here, not the NFT wrapper)
     'PublishingConvictionStorage',
