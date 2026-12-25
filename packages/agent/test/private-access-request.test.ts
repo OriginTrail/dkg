@@ -31,25 +31,30 @@ describe('manual private access over real local peers', () => {
   let publisher: DKGAgent;
   let allowed: DKGAgent;
   let denied: DKGAgent;
+
+  async function publishAsset(ual: string, access: { accessPolicy: 'public' | 'allowList'; allowedPeers?: string[] }) {
+    const manager = new GraphManager(publisher.store);
+    await manager.ensureContextGraph(CG);
+    const scope = createGraphKnowledgeAssetScope(ual, '1');
+    await new PrivateContentStore(publisher.store, manager)
+      .replaceKnowledgeAssetPrivateTriples(CG, scope, payload);
+    const metadata = generateGraphKnowledgeAssetMetadata({
+      ual, contextGraphId: CG, merkleRoot: new Uint8Array(32).fill(7),
+      publisherPeerId: publisher.peerId, ...access,
+      timestamp: new Date(0), assertionVersion: '1', publicTripleCount: 0, privateTripleCount: 1,
+      privateMerkleRoot: computePrivateRootV10(payload)!,
+      assertionGraph: knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, scope),
+    }, { status: 'tentative' });
+    await replaceLocallyTrustedKnowledgeAssetControls(publisher.store, ual, metadata);
+    await publisher.store.insert(metadata);
+  }
+
   beforeAll(async () => {
     await bootstrap.start();
     publisher = await create('manual-access-publisher');
     allowed = await create('manual-access-allowed');
     denied = await create('manual-access-denied');
-    const manager = new GraphManager(publisher.store);
-    await manager.ensureContextGraph(CG);
-    const scope = createGraphKnowledgeAssetScope(UAL, '1');
-    await new PrivateContentStore(publisher.store, manager)
-      .replaceKnowledgeAssetPrivateTriples(CG, scope, payload);
-    const metadata = generateGraphKnowledgeAssetMetadata({
-      ual: UAL, contextGraphId: CG, merkleRoot: new Uint8Array(32).fill(7),
-      publisherPeerId: publisher.peerId, accessPolicy: 'allowList', allowedPeers: [allowed.peerId],
-      timestamp: new Date(0), assertionVersion: '1', publicTripleCount: 0, privateTripleCount: 1,
-      privateMerkleRoot: computePrivateRootV10(payload)!,
-      assertionGraph: knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, scope),
-    }, { status: 'tentative' });
-    await replaceLocallyTrustedKnowledgeAssetControls(publisher.store, UAL, metadata);
-    await publisher.store.insert(metadata);
+    await publishAsset(UAL, { accessPolicy: 'allowList', allowedPeers: [allowed.peerId] });
     await publisher.store.insert([{ subject: `did:dkg:context-graph:${CG}`,
       predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
       object: 'https://dkg.network/ontology#ContextGraph', graph: `did:dkg:context-graph:${CG}/_meta`,
@@ -73,6 +78,20 @@ describe('manual private access over real local peers', () => {
     }`);
     expect(rows).toMatchObject({ type: 'bindings', bindings: [] });
     expect(allowed.getMessengerOutboxStats()).toMatchObject({ queuedEntries: 0 });
+  });
+
+  it('lists for the publisher the assets whose private part every peer can fetch', async () => {
+    const page = { pageSize: 10 };
+    expect(await publisher.listPrivateContentOpenToAll(page)).toEqual({ assets: [], unchecked: [] });
+
+    const open = UAL.replace(/0$/, '1');
+    await publishAsset(open, { accessPolicy: 'public' });
+
+    expect(await denied.requestPrivateAccess({ publisherPeerId: publisher.peerId, kaUal: open })).toMatchObject({ granted: true });
+    expect(await publisher.listPrivateContentOpenToAll(page)).toEqual({ unchecked: [], assets: [
+      { ual: open, contextGraphId: CG, state: 'published', assertionVersion: '1', privateTripleCount: 1 },
+    ] });
+    expect(await denied.listPrivateContentOpenToAll(page)).toEqual({ assets: [], unchecked: [] });
   });
 
   it('preserves the physical-peer allow-list gate', async () => {
