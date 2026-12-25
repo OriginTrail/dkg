@@ -83,6 +83,11 @@ const SKILL = 'https://dkg.origintrail.io/skill#';
 export const AGENT_REGISTRY_CONTEXT_GRAPH = SYSTEM_CONTEXT_GRAPHS.AGENTS;
 export const AGENT_REGISTRY_GRAPH = `did:dkg:context-graph:${AGENT_REGISTRY_CONTEXT_GRAPH}`;
 
+/** The activity that registered `agent` (its DID), as its profile names it. */
+export function agentRegistrationUri(agent: string): string {
+  return `${agent}/.well-known/genid/registration`;
+}
+
 export interface SkillOfferingConfig {
   skillType: string;
   pricePerCall?: number;
@@ -133,6 +138,12 @@ export interface AgentProfileConfig {
    * when omitted.
    */
   lastSeen?: string;
+  /**
+   * ISO-8601 timestamp of when this agent was registered, the same in every
+   * profile of it. How fresh a profile is, is for `lastSeen` to say. Defaults
+   * to `new Date().toISOString()` when omitted.
+   */
+  registeredAt?: string;
   /**
    * Every workspace encryption key registered to this agent, including retired
    * ones (so the registry can publish their wallet-signed revocations and
@@ -276,10 +287,10 @@ export function buildAgentProfile(config: AgentProfileConfig): {
   }
 
   // PROV provenance
-  const activityUri = `${entity}/.well-known/genid/registration`;
+  const activityUri = agentRegistrationUri(entity);
   q(entity, `${PROV}wasGeneratedBy`, activityUri);
   q(activityUri, RDF_TYPE, `${PROV}Activity`);
-  q(activityUri, `${PROV}atTime`, `"${new Date().toISOString()}"`);
+  q(activityUri, `${PROV}atTime`, `"${config.registeredAt ?? new Date().toISOString()}"`);
 
   const served = config.contextGraphsServed;
   if (served?.length) {

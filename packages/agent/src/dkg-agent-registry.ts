@@ -194,6 +194,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
       agentAddress: this.defaultAgentAddress,
       multiaddrs: collectPublishableMultiaddrs(this.node.multiaddrs),
       lastSeen: new Date().toISOString(),
+      registeredAt: defaultAgent?.createdAt,
       encryptionKeys: defaultAgent?.workspaceEncryptionKeys.map((k) => ({
         encryptionKeyAlgorithm: k.encryptionKeyAlgorithm,
         publicEncryptionKey: k.publicEncryptionKey,
