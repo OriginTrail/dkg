@@ -17,6 +17,7 @@ import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import { PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE, formatPublishAuthorNotCustodialMessage } from '@origintrail-official/dkg-core';
 import {
   RpcPreconditionError,
+  SubGraphLookupUnavailableError,
   getLiftJobFailurePolicy,
   type ActiveLiftJobClaim,
   type ExecutionFailureEvidence,
@@ -161,6 +162,9 @@ const MAPPING_ROWS: readonly MappingRow[] = [
     () => withCode('RFC-64 legacy SWM boundary retirement is in progress; retry promotion',
       { code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS' }),
     to('validated', 'workspace_unavailable')),
+  row('structured: the owner has not answered yet for a sub-graph', 'validated', 'validated',
+    () => new SubGraphLookupUnavailableError('graph', 'reports', 'the node of the graph\'s owner could not be reached'),
+    to('validated', 'workspace_unavailable')),
   row('structured: fee cap below base fee', 'validated', 'validated',
     () => withCode('fee cap too low', { code: 'FEE_CAP_BELOW_BASE_FEE' }), to('validated', 'fee_cap_below_base_fee')),
   row('structured: a fee-cap failure from claimed is an invalid (code, origin) pair - rejects, nothing recorded', 'claimed', 'claimed',
@@ -175,7 +179,9 @@ const MAPPING_ROWS: readonly MappingRow[] = [
       message: 'its name is on chain as 7 This job has ended. When the reason is gone, queue the publish again.',
     })),
   row('structured: the name of the context graph has several numbers on chain', 'validated', 'validated',
-    () => withCode('ambiguous name', { code: 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS' }), to('validated', 'authority_forbidden')),
+    () => withCode('ambiguous name', { code: 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS' }), to('validated', 'authority_forbidden', {
+      message: 'ambiguous name This job has ended. When the reason is gone, queue the publish again.',
+    })),
   row('structured: author is not custodial', 'validated', 'validated',
     () => withCode('no custodial key', { code: PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE }), to('validated', 'authority_forbidden')),
   row('structured: authority gate, transient reason', 'validated', 'validated',

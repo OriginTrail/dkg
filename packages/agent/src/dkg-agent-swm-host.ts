@@ -5039,8 +5039,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
     return {
       getKCCount: passHead.getKCCount,
       getHeadBlock: passHead.getHeadBlock,
-      restingOrdinals: execution?.everyAsset ? undefined
-        : (lcg, ocg) => this.vmReconcileRotationPolicy.resting(lcg, ocg, connectedPeerIds(this.node)),
+      restingOrdinals: (lcg, ocg) => execution?.everyAsset ? this.vmReconcileRotationPolicy.endPauses(lcg)
+        : this.vmReconcileRotationPolicy.resting(lcg, ocg, connectedPeerIds(this.node)),
       reconcileOrdinal: async (lcg, ocg, ordinal, headBlock, context) => {
         return this.reconcileChainOrdinal(lcg, ocg, ordinal, passHead.forOrdinals(headBlock), {
           recordRead: reason => refusedReads?.ordinalFailed(reason, ordinal),
@@ -5707,7 +5707,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     record: VmReconcileRotationRecord | undefined,
     fallbackCandidatePeerIds: readonly string[],
     policy: VmRecoveryProviderPolicy,
-    binding?: { localCgId: string; onChainCgId: string; experimentalStreamPeerIds?: ReadonlySet<string> },
+    binding?: { localCgId: string; onChainCgId: string; experimentalStreamPeerIds?: ReadonlySet<string>; privateGraph?: boolean },
   ): string | undefined {
     const uncreditedCandidateOrder = record
       ? this.vmReconcileRotationPolicy.uncreditedOrder(record)
@@ -5724,6 +5724,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const { order, heldOffPeerIds } = orderVmRecoveryCandidates({
       candidatePeerIds: uncreditedCandidateOrder,
       preferredPeerId,
+      holderPeerIds: binding?.privateGraph ? this.vmReconcileRotationPolicy.privateHolders(
+        binding.localCgId, this.vmReconcileCuratorPeersByCg.get(binding.localCgId)) : undefined,
       streamPeerIds: binding?.experimentalStreamPeerIds,
       lastAttemptedPeerId: record?.lastAttemptedPeerId,
       hasSetback: (peerId) => binding !== undefined
@@ -6183,7 +6185,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
             signal, isCurrent: isRecoveryCurrent, onWorkStarted, exactRecoveryTransportMode,
             ...(legacyAttemptTimeoutMs === undefined ? {} : { totalTimeoutMs: legacyAttemptTimeoutMs }),
             ...(registeredPublicEvidence ? { registeredPublicEvidence } : {}),
-            ...(busyTurn ? { maxBusyRetries: busyTurn.maxBusyRetries } : {}),
+            ...(this.vmReconcileRotationPolicy.asksOnce(attempts[0]!.entry.target) ? { maxBusyRetries: 0 } : busyTurn ? { maxBusyRetries: busyTurn.maxBusyRetries } : {}),
           },
         );
         const { result } = detailed;
@@ -6300,8 +6302,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
           && this.vmReconcileRecoveryTargetMatches(batchTarget, outcome.recovery)) {
           this.vmReconcileRotationPolicy.settle(
             batchTarget,
-            peerId,
-            perTargetDisposition,
+            peerId, // Over the stream, one peer without the asset is no proof for the ordinary backoff.
+            streamPeerIds?.has(peerId) && perTargetDisposition === 'clean-absent' ? 'incomplete' : perTargetDisposition,
             attempt.candidatePeerIds,
             batchRecord,
             unavailablePeerIdSet,
@@ -6631,6 +6633,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
     }
     prepareThisPassTargets();
+    const passStartedAt = this.vmReconcileRotationNow();
+    const readAsPrivate = !passAuthority.isPublic && await this.isPrivateContextGraph(localCgId).catch(() => false);
+    const privateGraph = (): boolean => readAsPrivate && !passAuthority.isPublic; // A later read in this pass counts.
+    if (!isRecoveryCurrent()) return staleRecovery();
 
     // Curator preparation may have grown or shrunk the connected candidate
     // set. Re-evaluate every target against that observed change. Any roster
@@ -6643,7 +6649,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // not the whole CG. It is nevertheless the best bounded candidate for one
     // byte/leaf-aware microbatch of untouched targets in this same slice. One
     // clean absence or incomplete response removes the hint immediately.
-    const providerPolicy = new VmRecoveryProviderPolicy();
+    const providerPolicy = new VmRecoveryProviderPolicy(privateGraph);
     const handledBatchOrdinals = new Set<number>();
     let recoveryWorkRan = false;
     let localAdmissionDeferred = false;
@@ -6685,7 +6691,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         installedRecord,
         orderedPeerIds,
         providerPolicy,
-        { localCgId, onChainCgId: expectedOnChainCgId, experimentalStreamPeerIds },
+        { localCgId, onChainCgId: expectedOnChainCgId, experimentalStreamPeerIds, privateGraph: privateGraph() },
       );
       // One policy capture owns every later transition and token fence.
       const preferenceAttempt = this.vmReconcilePublicCoreTransportPreferencePolicy.capture(
@@ -6941,6 +6947,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       const completelyVerified = execution.providerDisposition === 'found'
         && execution.perUalDispositions.length === batchAttempts.length
         && execution.perUalDispositions.every(([, disposition]) => disposition === 'found');
+      if (completelyVerified) this.vmReconcileRotationPolicy.noteDelivered(localCgId, peerId, passStartedAt);
       const preferenceSettlement = this.vmReconcilePublicCoreTransportPreferencePolicy.settle(preferenceAttempt, {
         peerId, connectionKey: admittedConnectionKey, completelyVerified,
         publicAccessVerified: publicRecoveryAccessVerified,

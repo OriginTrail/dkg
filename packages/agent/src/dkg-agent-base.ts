@@ -1590,13 +1590,11 @@ export class DKGAgentBase {
     return this.oversizeTombstoneLogInstance;
   }
 
-  /**
-   * Sync-ingest store insert (durable sync + registry meta pulls). Guarded by the oversize filter (OT-RFC-56): quads with
-   * a literal over the protocol size limit are dropped + tombstoned BEFORE the insert, so the sync cursor can pass them.
-   */
+  /** Sync-ingest store insert (durable sync + registry meta pulls). Guarded by the oversize filter (OT-RFC-56): quads with
+   * a literal over the protocol size limit are dropped + tombstoned BEFORE the insert, so the sync cursor can pass them. */
   protected async insertSyncedQuadsAndInvalidateListCache(quads: Quad[], { fromPeerId, ...options }: QueryOptions & { fromPeerId?: string } = {}): Promise<void> {
     const admitted = await admitPeerMetadata(this as unknown as PeerMetadataHost, quads, fromPeerId);
-    const kept = await withoutOwnAssetRecords(this.store, admitted.quads, () => [...this.localAgents.keys(), this.defaultAgentAddress, this.node.peerId], options);
+    const { quads: kept, publishedElsewhere } = await withoutOwnAssetRecords(this.store, admitted.quads, () => [...this.localAgents.keys(), this.defaultAgentAddress, this.node.peerId], options);
     const inserted = await storeAgentProfileQuads(this.store, kept, (writes) => insertWithOversizeGuard(
       (kept) => this.store.insert(kept, options),
       writes, { recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam) }, 'durable-sync',
@@ -1605,6 +1603,7 @@ export class DKGAgentBase {
       try { await compactSyncedPrivateRosterGenerations(this.store, inserted, options); }
       finally { this.invalidateListContextGraphsCache(); }
     }
+    for (const asset of publishedElsewhere) await (this as unknown as DKGAgent).finishConfirmedPublish(asset.contextGraphId, asset.name, asset);
     askCuratorsForMembers(this as unknown as PeerMetadataHost, admitted.askCurator);
   }
   protected get gossipRegistered() { return this.gossipSession.gossipRegistered; }
@@ -1892,8 +1891,8 @@ export class DKGAgentBase {
    */
   protected readonly joinRequestOriginPeers = new Map<string, string>();
   /**
-   * Requester-side hint: which local agent did WE pick when signing the
-   * join-delegation for a given context graph?
+   * Requester-side hint: which local agent did WE ask to join a given
+   * context graph as?
    *
    * Used by `findLocalAgentForContextGraph` to bind sync envelopes to
    * the actually-approved agent in the brief window between
@@ -1905,9 +1904,9 @@ export class DKGAgentBase {
    * next `_meta` round-trip propagated the allowlist.
    *
    * Populated in two places:
-   *  1. `signJoinRequest` — the moment we sign for a CG, we know our
-   *     intent. Single-agent nodes are a no-op here (the default IS the
-   *     agent), but it's free to maintain.
+   *  1. `forwardJoinRequest` — when the request goes to the curator, and
+   *     taken back if it is refused or can't be sent. A no-op on a
+   *     single-agent node (the default IS the agent), but free to keep.
    *  2. The `join-approved` handler — definitive: the curator just
    *     told us this exact agent was promoted. Survives sign-then-restart
    *     because the curator's notification re-establishes the hint.

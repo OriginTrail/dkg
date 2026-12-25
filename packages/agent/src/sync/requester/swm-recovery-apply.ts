@@ -25,6 +25,7 @@ import { sharedMemoryOwnershipKeyFromGraph } from '../shared-memory-graphs.js';
 import type { RecoveryExecutionAdmission } from './recovery-execution-guard.js';
 import { canonicalQuadKey } from './quad-key.js';
 import type { SharedMemorySnapshotMaterializer } from './swm-snapshot-materializer.js';
+import { laterShareOfSameVersionIsHeld } from './swm-stored-head-proof.js';
 
 /**
  * WS-0.0: per-root REPLACE apply for SWM recovery.
@@ -408,6 +409,14 @@ export async function applyVerifiedSwmRecoveryGraphAsset(params: Readonly<{
             };
           }
         }
+      }
+
+      if (await laterShareOfSameVersionIsHeld(storedHead, descriptor,
+        () => ports.snapshotMaterializer.isNewerStoredHeadMaterialized(params.contextGraphId, descriptor))) {
+        return {
+          insertedGraphQuads: 0,
+          withholdRows: descriptor.metadataQuads.filter((quad) => quad.subject === descriptor.headSubject),
+        };
       }
 
       if (asset.kind === 'replace') {

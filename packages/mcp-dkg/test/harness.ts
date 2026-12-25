@@ -326,7 +326,7 @@ export class FakeClient {
     if (!cell || cell.discarded) cell = this.openDraft(key);
     if (cell.finalized) {
       const error = `Knowledge Asset "${args.name}" is already finalized. Resume sharing or publishing the existing assertion; `
-        + 'to change its content, reopen it with wm/pull-from or discard an unpublished draft before recreating it.';
+        + 'to change its content, discard it if it was never shared, or reopen its shared or published version with wm/pull-from.';
       const body = { error, code: 'KA_ASSERTION_ALREADY_FINALIZED' };
       const route = `/api/knowledge-assets/${args.name}/wm/write`;
       throw new DkgHttpError(409, body, `POST ${route} → 409: ${error}`);

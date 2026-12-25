@@ -17,6 +17,7 @@ import {
   type LiftJobState,
 } from './lift-job.js';
 import { isStoreOperationProvenNotStarted } from './promote-replay-safety.js';
+import { SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE } from './sub-graph-registration.js';
 import { isKnowledgeAssetWorkspaceHeadCorruptError } from './workspace-resolution.js';
 
 /**
@@ -133,8 +134,8 @@ function classifyKnowledgeAssetVmPublishPreconditionCode(error: unknown): LiftJo
   // The registration before the publish was refused, and nothing was sent: the name is on chain
   // and can't be used from this node. The answer stays the same until the user changes something,
   // for example the members of the graph or a wrong number on the node. So the job ends, and its
-  // message says to queue the publish again after that. A publish that looks the graph's number up
-  // by itself meets a name with several numbers before any registration.
+  // message says to queue the publish again after that. A handler that doesn't register before the
+  // publish can meet a name with several numbers itself.
   if (structuredCode === 'CONTEXT_GRAPH_NAME_TAKEN' || structuredCode === 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS') {
     return 'authority_forbidden';
   }
@@ -148,6 +149,9 @@ function classifyKnowledgeAssetVmPublishPreconditionCode(error: unknown): LiftJo
   // before the write-ahead, so nothing was signed, and the fence ends on its own:
   // the auto-retry lane, like a transient workspace read.
   if (structuredCode === RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE) return 'workspace_unavailable';
+  // The graph's owner has not answered yet for a sub-graph this node does not
+  // know. Raised before anything is signed; the next attempt asks again.
+  if (structuredCode === SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE) return 'workspace_unavailable';
   // GH#2273 — multi-valued SWM head: transient local corruption the sync
   // repair heals, NOT a stale intent; the queued request may still be
   // byte-identical to what the head certified at admission.
@@ -268,7 +272,8 @@ export function decideExecutionFailure(input: ExecutionFailureInput): LiftJobFai
     const code = classified.requiresProof && !dependencyRetrySafe ? 'validation_unknown' : classified.code;
     const { cause } = classified;
     // Never serialize the cause: store responses and content guards can embed private payloads.
-    const nameTaken = readPublishErrorFacts(error).code === 'CONTEXT_GRAPH_NAME_TAKEN';
+    const errorCode = readPublishErrorFacts(error).code;
+    const nameTaken = errorCode === 'CONTEXT_GRAPH_NAME_TAKEN' || errorCode === 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS';
     const diagnosticMessage = code === 'validation_unknown' ? 'Publication validation failed for an unknown reason'
       : cause === 'store_read_transport' ? 'Publication validation dependency read was interrupted'
       : cause === 'content' ? 'Publication payload failed deterministic validation'

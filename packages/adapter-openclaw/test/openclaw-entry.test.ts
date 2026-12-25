@@ -2156,6 +2156,7 @@ describe('openclaw-entry: which token goes to which node', () => {
   const savedEnv = { home: process.env.DKG_HOME, url: process.env.DKG_DAEMON_URL };
   let root: string;
   let services: CapturedService[];
+  let warnings: string[];
 
   const homeWithToken = (name: string) => {
     const home = join(root, name);
@@ -2167,6 +2168,7 @@ describe('openclaw-entry: which token goes to which node', () => {
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'openclaw-entry-token-'));
     services = [];
+    warnings = [];
     process.env.DKG_HOME = homeWithToken('found');
     delete process.env.DKG_DAEMON_URL;
     vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200 })));
@@ -2206,13 +2208,53 @@ describe('openclaw-entry: which token goes to which node', () => {
     registerTool: () => {},
     registerHook: () => {},
     on: () => {},
-    logger: { info: () => {}, warn: () => {}, debug: () => {} },
+    logger: { info: () => {}, warn: (message: string) => { warnings.push(message); }, debug: () => {} },
+  });
+
+  it('says once for each address that it sends no token, and in every 401 what to set', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"error":"Unauthorized"}', { status: 401 })));
+    const { entry, plugin, token } = await loadRealEntry();
+    const notes = () => warnings.filter((warning) => warning.includes('No token was sent'));
+    entry(gatewayApi({ entry: { daemonUrl: REMOTE } }));
+    entry(gatewayApi({ entry: { daemonUrl: REMOTE } }));
+    expect(token()).toBeUndefined();
+    expect(notes()).toEqual([expect.stringMatching(/No token was sent to http:\/\/node\.example:9200.*dkgHome.*not set the address in DKG_DAEMON_URL/)]);
+    const status = await plugin().getClient().getStatus();
+    expect(status.error).toMatch(/^DKG daemon \/api\/status responded 401: \{"error":"Unauthorized"\} \(No token was sent to /);
+    entry(gatewayApi({ entry: { daemonUrl: 'http://elsewhere.example:9200' } }));
+    expect(notes()).toHaveLength(2);
+    expect(`${warnings.join()}${status.error}`).not.toContain('stub-token');
+  });
+
+  it('says nothing about a token that was sent, or that is not there', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('Unauthorized', { status: 401 })));
+    const { entry, plugin } = await loadRealEntry();
+    const refusal = async () => (await plugin().getClient().getStatus()).error;
+    entry(gatewayApi({ entry: { daemonUrl: LOCAL } }));
+    expect(await refusal()).toBe('DKG daemon /api/status responded 401: Unauthorized');
+    entry(gatewayApi({ entry: { daemonUrl: REMOTE, dkgHome: homeWithToken('named') } }));
+    expect(await refusal()).toBe('DKG daemon /api/status responded 401: Unauthorized');
+    rmSync(join(root, 'found', 'auth.token'));
+    entry(gatewayApi({ entry: { daemonUrl: 'http://elsewhere.example:9200' } }));
+    expect(await refusal()).toBe('DKG daemon /api/status responded 401: Unauthorized');
+    expect(warnings.filter((warning) => warning.includes('No token was sent'))).toEqual([]);
   });
 
   it('sends the token of a dkgHome set together with the daemonUrl', async () => {
     const { entry, token } = await loadRealEntry();
     entry(gatewayApi({ entry: { daemonUrl: REMOTE, dkgHome: homeWithToken('named') } }));
     expect(token()).toBe('stub-token-of-named');
+  });
+
+  it.each(['config.json', 'config.yaml'])('leaves the token of a node home with a %s behind when only the daemonUrl is changed', async (file) => {
+    const { entry, token } = await loadRealEntry();
+    const dkgHome = homeWithToken('named');
+    writeFileSync(join(dkgHome, file), '{}');
+    entry(gatewayApi({ entry: { daemonUrl: LOCAL, dkgHome } }));
+    expect(token()).toBe('stub-token-of-named');
+    entry(gatewayApi({ entry: { daemonUrl: REMOTE, dkgHome } }));
+    expect(token()).toBeUndefined();
+    expect(warnings).toContainEqual(expect.stringContaining(`No token was sent to ${REMOTE}`));
   });
 
   it('checks the address when an overlay replaces only the dkgHome at registration', async () => {

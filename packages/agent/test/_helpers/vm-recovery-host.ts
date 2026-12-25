@@ -166,6 +166,7 @@ export interface VmRecoveryExactFetch {
 export type VmRecoveryFetchAnswer =
   | VmRecoveryUalDisposition
   | { readonly disposition: VmRecoveryUalDisposition; readonly interruption?: ExactExchangeInterruption;
+      readonly streamOutcome?: ExactBatchStreamOutcome;
       readonly committedExactAssetUals?: readonly string[] };
 
 export interface VmRecoveryHostHarness<TTarget extends OrdinalRecoveryTarget> {

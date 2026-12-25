@@ -260,6 +260,19 @@ export function contextGraphRegistryAdvancedError(from: bigint, to: bigint): Err
   );
 }
 
+/**
+ * The registry gives its numbers without a gap, with one creation event each. An
+ * endpoint can leave events out without an error, for example while a server
+ * behind it lags. A name could then seem free, or to have only retired
+ * registrations, and registering it again costs the deposit.
+ */
+export function requireAllCreationEvents(found: number, highWater: bigint): void {
+  if (BigInt(found) === highWater) return;
+  throw new Error(
+    `resolveContextGraphIdsByNameHashes: the registry has ${highWater} Context Graphs, but the creation events of only ${found} came back`,
+  );
+}
+
 export function warnNamesNotReadTogether(error: Error, next: string): void {
   const cause = error.cause === undefined ? '' : ` (${errorMessage(error.cause)})`;
   console.warn(

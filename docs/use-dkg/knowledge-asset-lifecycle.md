@@ -141,9 +141,9 @@ The field is absent when the node has no reason to report. Do not edit or clear 
 
 A share that has expired does not lock the name of its asset. When the node has removed the share because its time limit was up, the next create, write, discard or `wm/pull-from` of the name frees it: the name can be used for a new draft, or goes back to the published version if there is one. `wm/pull-from` with `"layer": "swm"` still fails, now with `409 PULL_FROM_EMPTY_SOURCE`, because the shared content is gone. An asset with private content only keeps its name there, because sharing it again still works. The refusal stays when anything of the share is left, or when a share job or a publish job of the asset is unfinished, which includes a publish job that waits for its next attempt.
 
-Before the first publish, a new draft under a freed name is version 1 again. A member that still holds the expired share refuses it, until its own time limit has removed the old one.
+Before the first publish, a new draft under a freed name is version 1 again. A member that still holds the expired share refuses the new one when it arrives, and takes it over with a later sync. A sync from such a member does not bring the expired share back: of two shares with the same version number, a node keeps the later one.
 
-When the same agent runs on two nodes, each node keeps the record it made first of an asset. It does not learn from a sync that the asset was shared again or published on the other node.
+When the same agent runs on two nodes, each node keeps the record it made first of an asset. It does not learn from a sync that the asset was shared again on the other node. It does learn that the version it shared was published, on the other node or by a curator, once it holds that published version.
 
 ## Command Reference
 

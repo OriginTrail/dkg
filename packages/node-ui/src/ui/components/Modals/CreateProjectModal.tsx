@@ -5,6 +5,7 @@ import { useProjectsStore } from '../../stores/projects.js';
 import { chooseTab as openTab } from '../../lib/shellNavigation.js';
 import { useJourneyStore } from '../../stores/journey.js';
 import { installOntology, listStarters } from '../../lib/ontologyInstall.js';
+import { describeShareStillRunning } from '../../share-still-running.js';
 import { publishProjectManifest } from '../../lib/projectManifest.js';
 import { WireWorkspacePanel } from '../Workspace/WireWorkspacePanel.js';
 import { useModalDismiss } from './useModalDismiss.js';
@@ -48,6 +49,7 @@ export function CreateProjectModal({ open, onClose }: CreateProjectModalProps) {
   const [progress, setProgress] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [registrationWarning, setRegistrationWarning] = useState<string | null>(null);
+  const [ontologyNote, setOntologyNote] = useState<{ running: boolean; text: string } | null>(null);
   const [agentAddress, setAgentAddress] = useState<string | null>(null);
   // Phase 8: after CG + ontology + manifest publish, transition into a
   // wire-workspace step so the curator can populate their own workspace
@@ -86,6 +88,7 @@ export function CreateProjectModal({ open, onClose }: CreateProjectModalProps) {
   useEffect(() => {
     if (open) {
       setRegistrationWarning(null);
+      setOntologyNote(null);
       loadAgentIdentity();
     }
   }, [open]);
@@ -123,6 +126,7 @@ export function CreateProjectModal({ open, onClose }: CreateProjectModalProps) {
     setCreating(true);
     setError(null);
     setRegistrationWarning(null);
+    setOntologyNote(null);
     // UI label honesty: when the operator left the "Register on chain now"
     // checkbox off (the local-first default), the create call sends
     // `register: false` and the daemon performs zero on-chain work — see
@@ -214,10 +218,13 @@ export function CreateProjectModal({ open, onClose }: CreateProjectModalProps) {
           setProgress(`Installing '${starterSlug}' ontology…`);
           await installOntology(result.created, starterSlug);
         } catch (ontoErr: any) {
-          // Don't roll back the CG — log the warning, surface a hint, and
-          // let the operator re-run installation later if they want.
-          console.warn('[CreateProjectModal] ontology install failed:', ontoErr);
-          setProgress(`Context graph created, but ontology install failed: ${ontoErr?.message ?? ontoErr}`);
+          // Don't roll back the CG: say what happened in the next step, where
+          // it stays on screen. `progress` moves on at once to the manifest.
+          const running = describeShareStillRunning('The project ontology', ontoErr);
+          if (!running) console.warn('[CreateProjectModal] ontology install failed:', ontoErr);
+          setOntologyNote(running
+            ? { running: true, text: running.message }
+            : { running: false, text: `Context graph created, but ontology install failed: ${ontoErr?.message ?? ontoErr}` });
         }
       }
 
@@ -332,6 +339,11 @@ export function CreateProjectModal({ open, onClose }: CreateProjectModalProps) {
             {registrationWarning && (
               <div className="v10-modal-warning ds-card-nested">
                 {registrationWarning}
+              </div>
+            )}
+            {ontologyNote && (
+              <div className={`${ontologyNote.running ? 'v10-modal-tip' : 'v10-modal-warning'} ds-card-nested`}>
+                {ontologyNote.text}
               </div>
             )}
             <WireWorkspacePanel

@@ -390,13 +390,14 @@ export function isInsufficientFundsError(err: unknown): boolean {
 }
 
 /**
- * The gas an endpoint says an estimate had to fit into, from `gas required exceeds allowance (N)`.
- * ethers reports that answer as a revert without data and keeps the endpoint's text inside.
+ * The gas an endpoint says an estimate had to fit into: `gas required exceeds allowance (N)`, by some
+ * endpoints without the parentheses, or `out of gas: gas required exceeds: N`. ethers reports that
+ * answer as a revert without data and keeps the endpoint's text inside.
  * `undefined` when no error in the chain says it.
  */
 export function statedGasAllowance(err: unknown): bigint | undefined {
   for (const { message } of wrappedRpcErrorRecords(err)) {
-    const stated = typeof message === 'string' ? /gas required exceeds allowance \((\d+)\)/i.exec(message) : null;
+    const stated = typeof message === 'string' ? /gas required exceeds(?: allowance)?:? \(?(\d+)/i.exec(message) : null;
     if (stated) return BigInt(stated[1]!);
   }
   return undefined;

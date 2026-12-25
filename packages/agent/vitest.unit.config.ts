@@ -25,6 +25,7 @@ export default defineConfig({
       "test/agent-registration-recovery.test.ts",
       "test/registration-for-publish.test.ts",
       "test/publish-during-registration.test.ts",
+      "test/publish-name-with-several-numbers.test.ts",
       "test/private-recipient-admission.test.ts",
       "test/join-encryption-key-cache.test.ts",
       "test/agent-rotate-encryption-key.test.ts",
@@ -167,6 +168,7 @@ export default defineConfig({
       "test/publish-finalized-agent-lane.test.ts",
       "test/vm-publish-workflow.test.ts",
       "test/late-publish-record.test.ts",
+      "test/late-update-record.test.ts",
       "test/publish-foreign-author-resolution.test.ts",
       "test/async-vm-publish-seal-control.test.ts",
       "test/finalize-version-after-abandoned-update.test.ts",
@@ -383,6 +385,7 @@ export default defineConfig({
       "test/sync-byte-budget-pages.test.ts",
       "test/sync-exact-serving-recovery.test.ts",
       "test/sync-exact-plan-session.test.ts",
+      "test/sync-exact-restart-after-write.test.ts",
       "test/sync-plan-generation.test.ts",
       "test/sync-append-in-place.test.ts",
       "test/sync-memory-metrics.test.ts",
@@ -649,6 +652,7 @@ export default defineConfig({
       "test/approved-private-replica-proof-runs.test.ts",
       "test/swm-snapshot-materializer.test.ts",
       // #3296 — a newer stored head proves an asset held only with its content.
+      "test/swm-same-version-share.test.ts",
       "test/swm-stored-head-proof.test.ts",
       "test/swm-head-identity-preservation.test.ts",
       // One publishedAt per share operation, and a defective head set aside
