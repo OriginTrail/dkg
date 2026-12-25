@@ -656,7 +656,8 @@ export default defineConfig({
       "test/recipient-key-collect.test.ts",
       "test/context-graph-cache-invalidating-store-callback.test.ts",
     ],
-    testTimeout: 60_000,
+    // On a fresh Windows runner the first test that starts PowerShell for the file checks took 80 s.
+    testTimeout: process.platform === "win32" ? 240_000 : 60_000,
     maxWorkers: 1,
     pool: "forks",
     execArgv: SQLITE_EXEC_ARGV,
