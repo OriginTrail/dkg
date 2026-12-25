@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DkgClient } from '../src/client.js';
-import { makeConfig } from './harness.js';
+import { registerMemorySearchTool } from '../src/tools/memory-search.js';
+import { FakeServer, makeConfig } from './harness.js';
 
 const ANSWER = { peerId: 'peer-1', result: { type: 'bindings', bindings: [] } };
 const refusal = (retryAfter: string | null, body: Record<string, unknown> = {}) => () => Response.json(
@@ -51,6 +52,19 @@ describe('a node that asks to try again shortly', () => {
       message: 'GET /api/status → 503: the store is busy (The node asks to try again after 0 s.)',
     });
     expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+
+  it('gives its reason and its wait when every layer of a memory search is refused', async () => {
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    // The first answer is the node's status, which names the agent.
+    const { client } = clientOf([answer, refusal('0')]);
+    const server = new FakeServer();
+    registerMemorySearchTool(server.asMcpServer(), client, makeConfig());
+    const result = await server.call('dkg_memory_search', { query: 'winter plans', projectId: 'team' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toMatch(
+      /^All memory query layers failed.* agent-context-wm: .*the store is busy \(The node asks to try again after 0 s\.\)$/,
+    );
   });
 
   it.each([['3', 3_000], [null, 1_000]])('waits as long as Retry-After %s says', async (retryAfter, waitMs) => {
