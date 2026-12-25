@@ -290,12 +290,15 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
     if (!ownerIsKnown) pulls.markDue(contextGraphId);
     if (!pulls.isDue(contextGraphId)) return;
     if (privateGraphOwnerLookups.get(this)?.has(contextGraphId) || this.graphOwnerPeers().lookedUpLately(contextGraphId)) return;
-    await pulls.request(contextGraphId, async (graphId) => {
-      // Its turn may have come late.
-      if (this.subscribedContextGraphs.get(graphId)?.subscribed !== true) return 'complete';
-      const { connectedBefore, unreached } = await this.connectPrivateGraphOwner(graphId);
-      if (unreached) return 'unreached';
-      return await pullPrivateGraphFrom(this, connectedBefore, graphId) ? 'complete' : 'in-vain';
+    await pulls.request(contextGraphId, {
+      search: async (graphId) => {
+        // Its turn may have come late: after this node stopped, or left the graph.
+        if (this.node.stopSignal?.aborted) return undefined;
+        if (this.subscribedContextGraphs.get(graphId)?.subscribed !== true) return [];
+        const { connectedBefore, unreached } = await this.connectPrivateGraphOwner(graphId);
+        return unreached ? undefined : connectedBefore;
+      },
+      pull: (peerIds, graphId) => pullPrivateGraphFrom(this, peerIds, graphId),
     });
   }
 

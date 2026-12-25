@@ -224,6 +224,19 @@ describe('connecting to the owner of a private graph', () => {
     expect(pullInVain).toHaveBeenCalledTimes(3);
   });
 
+  it.each([
+    ['stopped', (h: Awaited<ReturnType<typeof createMember>>) => { h.internals.node.stopSignal = AbortSignal.abort(); }],
+    ['left the graph', (h: Awaited<ReturnType<typeof createMember>>) => { h.internals.subscribedContextGraphs.delete(GRAPH); }],
+  ])('looks for no owner and pulls nothing once the node has %s', async (_what, change) => {
+    const h = await createMember();
+    h.connected.add(OWNER_PEER);
+    const pull = vi.spyOn(h.internals, 'syncSharedMemoryFromPeerDetailed').mockResolvedValue(PULLED);
+    change(h);
+    await h.internals.pullFromPrivateGraphOwnerIfDue(GRAPH, false);
+    expect(h.phonebookReads).toEqual([]);
+    expect(pull).not.toHaveBeenCalled();
+  });
+
   it('leaves the pull from an owner it connected to itself to that connection', async () => {
     const h = await createMember();
     const pull = vi.spyOn(h.internals, 'syncSharedMemoryFromPeerDetailed').mockResolvedValue(PULLED);

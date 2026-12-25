@@ -1,79 +1,104 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   OWNER_PULL_ATTEMPTS,
-  OWNER_PULLS_AT_ONCE,
+  OWNER_SEARCHES_AT_ONCE,
   PrivateGraphOwnerPulls,
-  type OwnerPullOutcome,
 } from '../src/sync/private-graph-owner-pulls.js';
 
-/** Attempts that end when the test says so. */
-function attempts() {
-  const started: string[] = [];
-  const open = new Map<string, (outcome: OwnerPullOutcome) => void>();
+const OWNER = 'owner-peer';
+
+/** Searches and pulls that end when the test says so. */
+function ports() {
+  const searched: string[] = [];
+  const pulled: string[] = [];
+  const open = new Map<string, (answer: never) => void>();
+  const end = async (key: string, answer: unknown) => {
+    open.get(key)!(answer as never);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
   return {
-    started,
-    attempt: (graph: string) => new Promise<OwnerPullOutcome>((resolve) => { started.push(graph); open.set(graph, resolve); }),
-    end: async (graph: string, outcome: OwnerPullOutcome = 'complete') => {
-      open.get(graph)!(outcome);
-      await new Promise((resolve) => setImmediate(resolve));
-    },
+    searched,
+    pulled,
+    search: (graph: string) => new Promise<readonly string[] | undefined>((resolve) => { searched.push(graph); open.set(`search ${graph}`, resolve); }),
+    pull: (_peerIds: readonly string[], graph: string) => new Promise<boolean>((resolve) => { pulled.push(graph); open.set(`pull ${graph}`, resolve); }),
+    found: (graph: string) => end(`search ${graph}`, [OWNER]),
+    notFound: (graph: string) => end(`search ${graph}`, undefined),
+    pullEnds: (graph: string, complete = true) => end(`pull ${graph}`, complete),
   };
 }
 
-function due(...graphs: string[]): PrivateGraphOwnerPulls {
+const graphs = (count: number) => Array.from({ length: count }, (_, index) => `g${index}`);
+function due(...ids: string[]): PrivateGraphOwnerPulls {
   const pulls = new PrivateGraphOwnerPulls();
-  for (const graph of graphs) pulls.markDue(graph);
+  for (const id of ids) pulls.markDue(id);
   return pulls;
 }
 
 describe('pulls of private graphs from their owner', () => {
-  it('are made for a few graphs at a time, in the order they were asked for', async () => {
-    const graphs = Array.from({ length: OWNER_PULLS_AT_ONCE + 3 }, (_, index) => `g${index}`);
-    const pulls = due(...graphs);
-    const { started, attempt, end } = attempts();
-    const requests = graphs.map((graph) => pulls.request(graph, attempt));
-    expect(started).toEqual(graphs.slice(0, OWNER_PULLS_AT_ONCE));
+  it('search for a few owners at a time, in the order the graphs were asked for', async () => {
+    const all = graphs(OWNER_SEARCHES_AT_ONCE + 3);
+    const pulls = due(...all, 'late');
+    const p = ports();
+    const requests = all.map((graph) => pulls.request(graph, p));
+    expect(p.searched).toEqual(all.slice(0, OWNER_SEARCHES_AT_ONCE));
 
-    await end(graphs[2]!);
-    expect(started).toEqual(graphs.slice(0, OWNER_PULLS_AT_ONCE + 1));
-    // Asked for while all slots are taken: it comes after those that wait already.
-    pulls.markDue('late');
-    void pulls.request('late', attempt);
-    for (const graph of [...graphs, 'late']) if (graph !== graphs[2]) await end(graph);
+    await p.notFound(all[2]!);
+    expect(p.searched).toEqual(all.slice(0, OWNER_SEARCHES_AT_ONCE + 1));
+    // Asked for while all places are taken: it comes after those that wait already.
+    requests.push(pulls.request('late', p));
+    for (const graph of [...all, 'late']) if (graph !== all[2]) await p.notFound(graph);
     await Promise.all(requests);
-    expect(started).toEqual([...graphs, 'late']);
+    expect(p.searched).toEqual([...all, 'late']);
+
+    // All places are free again.
+    for (const graph of all) void pulls.request(graph, p);
+    expect(p.searched).toHaveLength(all.length + 1 + OWNER_SEARCHES_AT_ONCE);
+  });
+
+  it('go on with the search for other owners while they run', async () => {
+    const all = graphs(OWNER_SEARCHES_AT_ONCE * 3);
+    const pulls = due(...all);
+    const p = ports();
+    for (const graph of all) void pulls.request(graph, p);
+    for (const graph of all) await p.found(graph);
+    expect(p.pulled).toEqual(all);
   });
 
   it('are made for one graph once at a time, and not for a graph that is not due', async () => {
     const pulls = due('a');
-    const { started, attempt, end } = attempts();
-    const first = pulls.request('a', attempt);
-    await pulls.request('a', attempt);
-    await pulls.request('other', attempt);
-    expect(started).toEqual(['a']);
-    await end('a');
+    const p = ports();
+    const first = pulls.request('a', p);
+    await pulls.request('a', p);
+    await pulls.request('other', p);
+    await p.found('a');
+    await pulls.request('a', p);
+    expect([p.searched, p.pulled]).toEqual([['a'], ['a']]);
+    await p.pullEnds('a');
     await first;
     expect(pulls.isDue('a')).toBe(false);
-    await pulls.request('a', attempt);
-    expect(started).toEqual(['a']);
+    await pulls.request('a', p);
+    expect(p.searched).toEqual(['a']);
   });
 
   it('stay due while the owner is not reached, and end after some pulls in vain', async () => {
     const pulls = due('a');
-    for (let pass = 0; pass < 10; pass += 1) await pulls.request('a', async () => 'unreached');
+    const pull = vi.fn(async () => false);
+    for (let pass = 0; pass < 10; pass += 1) await pulls.request('a', { search: async () => undefined, pull });
+    expect(pull).not.toHaveBeenCalled();
     expect(pulls.isDue('a')).toBe(true);
-    const inVain = vi.fn(async (): Promise<OwnerPullOutcome> => 'in-vain');
-    for (let pass = 0; pass < 10; pass += 1) await pulls.request('a', inVain);
-    expect(inVain).toHaveBeenCalledTimes(OWNER_PULL_ATTEMPTS);
+    for (let pass = 0; pass < 10; pass += 1) await pulls.request('a', { search: async () => [OWNER], pull });
+    expect(pull).toHaveBeenCalledTimes(OWNER_PULL_ATTEMPTS);
     expect(pulls.isDue('a')).toBe(false);
   });
 
-  it('go on with the next graph when one of them throws', async () => {
-    const graphs = Array.from({ length: OWNER_PULLS_AT_ONCE + 1 }, (_, index) => `g${index}`);
-    const pulls = due(...graphs);
-    const attempt = vi.fn(async (): Promise<OwnerPullOutcome> => { throw new Error('store closed'); });
-    await Promise.all(graphs.map((graph) => pulls.request(graph, attempt)));
-    expect(attempt).toHaveBeenCalledTimes(graphs.length);
-    expect(graphs.every((graph) => pulls.isDue(graph))).toBe(true);
+  it('go on with the next graph when a search or a pull throws', async () => {
+    const all = graphs(OWNER_SEARCHES_AT_ONCE + 1);
+    const pulls = due(...all);
+    const throws = vi.fn(async (): Promise<never> => { throw new Error('store closed'); });
+    await Promise.all(all.map((graph) => pulls.request(graph, { search: throws, pull: throws })));
+    expect(throws).toHaveBeenCalledTimes(all.length);
+    await Promise.all(all.map((graph) => pulls.request(graph, { search: async () => [OWNER], pull: throws })));
+    expect(throws).toHaveBeenCalledTimes(all.length * 2);
+    expect(all.every((graph) => pulls.isDue(graph))).toBe(true);
   });
 });
