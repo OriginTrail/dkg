@@ -87,6 +87,20 @@ describe('ListedMemberJoiner', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('leaves a request its time also when the graph is subscribed again', async () => {
+    const { deps, joiner } = setup();
+    joiner.request(GRAPH);
+    await firstAttempt();
+    for (let index = 0; index < 5; index += 1) {
+      await advance(LISTED_MEMBER_JOIN_DECISION_WAIT_MS / 6);
+      joiner.request(GRAPH);
+    }
+    await advance(LISTED_MEMBER_JOIN_DECISION_WAIT_MS / 6 - 1);
+    expect(deps.join).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(deps.join).toHaveBeenCalledTimes(2);
+  });
+
   it('goes on with the listed agent the user asked for, and says so when no curator answers', async () => {
     const { deps, joiner } = setup({
       resolveListing: async () => ({ kind: 'listed', agents: [AGENT, OTHER_AGENT] }),

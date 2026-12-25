@@ -71,7 +71,7 @@ An agent that the curator added by wallet address only has to subscribe, once th
 dkg subscribe --save "$CG"
 ```
 
-Without `--save` the subscription, and with it the graph, ends when the node stops. The node then looks for the curator's node, checks a signature by the wallet that the graph ID names, and sends the join request by itself. The curator's node approves it at once, because the agent is on the list. An agent that is added after it subscribed joins within an hour, or at once when it subscribes again.
+Its node then looks for the curator's node, checks a signature by the wallet that the graph ID names, and sends the join request by itself. The curator's node approves it at once, because the agent is on the list. An agent that is added after it subscribed joins within an hour, or at once when it subscribes again. Without `--save`, the node does not restore the subscription after a restart; subscribe again to continue.
 
 The node sends nothing by itself when the graph has changed owner, when its ID names no wallet, when the curator rejected the agent's request, or when you already sent a request for an agent that is not on the list. It cannot find a curator's node that runs an earlier version, that is offline, or that does not hold the key of the wallet in the graph ID. The node log says what is missing, and the node tries again for as long as the subscription exists. Use `request-join` with the curator's peer ID in those cases.
 

@@ -41,8 +41,9 @@ export const LISTED_MEMBER_JOIN_RETRY_DELAYS_MS: readonly number[] = Object.free
  */
 export const LISTED_MEMBER_JOIN_SLOW_DELAY_MS = 3_600_000;
 /**
- * The least time a request gets before the next one. A new request replaces
- * it, and an approval still on its way for the old one no longer counts.
+ * The least time a request gets before the next one, also when the graph is
+ * subscribed again. A new request replaces it, and an approval still on its
+ * way for the old one no longer counts. The curator is notified of each.
  */
 export const LISTED_MEMBER_JOIN_DECISION_WAIT_MS = 60_000;
 /** Graphs worked on at the same time: a restart restores all subscriptions at once. */
@@ -86,6 +87,8 @@ interface Entry {
   readonly attempt: number;
   /** Whether the user was told that this listed member is not joined yet. */
   readonly told: boolean;
+  /** When a request last went to the curator's node. */
+  readonly sentAt?: number;
   readonly timer: ReturnType<typeof setTimeout>;
   /** Waiting for a slot, or being worked on. */
   busy: boolean;
@@ -139,17 +142,28 @@ export class ListedMemberJoiner {
     const previous = this.#entries.get(contextGraphId);
     if (previous?.busy === true || previous?.attempt === 0) return;
     clearTimeout(previous?.timer);
-    this.#schedule(contextGraphId, 0, previous?.told ?? false, LISTED_MEMBER_JOIN_START_DELAY_MS);
+    this.#schedule(
+      contextGraphId, { attempt: 0, told: previous?.told ?? false, sentAt: previous?.sentAt },
+      this.#afterDecisionWait(LISTED_MEMBER_JOIN_START_DELAY_MS, previous?.sentAt),
+    );
   }
 
-  #schedule(contextGraphId: string, attempt: number, told: boolean, delayMs: number): void {
+  /** At least `delayMs`, and until the last request had its time. */
+  #afterDecisionWait(delayMs: number, sentAt: number | undefined): number {
+    if (sentAt === undefined) return delayMs;
+    // A clock that is set back must not make this longer.
+    const elapsed = Math.max(0, Date.now() - sentAt);
+    return Math.max(delayMs, LISTED_MEMBER_JOIN_DECISION_WAIT_MS - elapsed);
+  }
+
+  #schedule(contextGraphId: string, next: Pick<Entry, 'attempt' | 'told' | 'sentAt'>, delayMs: number): void {
     const timer = setTimeout(() => {
       entry.busy = true;
       this.#queue.push(contextGraphId);
       this.#pump();
     }, delayMs);
     timer.unref?.();
-    const entry: Entry = { attempt, told, timer, busy: false };
+    const entry: Entry = { ...next, timer, busy: false };
     this.#entries.set(contextGraphId, entry);
   }
 
@@ -177,16 +191,17 @@ export class ListedMemberJoiner {
       return;
     }
     const delays = LISTED_MEMBER_JOIN_RETRY_DELAYS_MS;
-    const delayMs = Math.max(
+    const sentAt = outcome.sent === true ? Date.now() : entry.sentAt;
+    const delayMs = this.#afterDecisionWait(
       delays[entry.attempt] ?? (outcome.slow === true ? LISTED_MEMBER_JOIN_SLOW_DELAY_MS : delays[delays.length - 1]!),
-      outcome.sent === true ? LISTED_MEMBER_JOIN_DECISION_WAIT_MS : 0,
+      sentAt,
     );
     const message = `Context graph "${contextGraphId}": its listed member has not joined yet, ${outcome.reason}. `
       + `Next attempt in ${Math.round(delayMs / 1000)} s`;
     // Once is enough: the attempts go on for as long as the subscription does.
     if (outcome.tell && !entry.told) this.#deps.log.info(message);
     else this.#deps.log.debug(message);
-    this.#schedule(contextGraphId, entry.attempt + 1, entry.told || outcome.tell, delayMs);
+    this.#schedule(contextGraphId, { attempt: entry.attempt + 1, told: entry.told || outcome.tell, sentAt }, delayMs);
   }
 
   async #attempt(contextGraphId: string, attempt: number): Promise<Outcome> {

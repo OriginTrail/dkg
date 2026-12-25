@@ -372,7 +372,7 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
     agentAddress: string,
     curatorPeerId: string,
   ): Promise<{ accepted: true } | { accepted: false; reason: string }> {
-    let previousIntent: string | undefined;
+    let previousIntent = this.localApprovedAgentByCG.get(contextGraphId);
     let reason: string;
     try {
       // As the request-join route does: no request before this node's profile is out.

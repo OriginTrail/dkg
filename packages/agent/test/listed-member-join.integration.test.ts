@@ -19,6 +19,7 @@ import {
   PROTOCOL_CURATOR_NODE_PROOF,
 } from '../src/curator-node-proof.js';
 import { DKGAgent, type ContextGraphSubscriptionRecord } from '../src/index.js';
+import { LISTED_MEMBER_JOIN_DECISION_WAIT_MS } from '../src/listed-member-join.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
 
 const NAME = 'http://schema.org/name';
@@ -136,6 +137,12 @@ async function received(member: DKGAgent, contextGraphId: string, name: string, 
 /** The curator holds the member's encryption key already, as it does once it has the member's profile. */
 async function shareKeyWith(curator: DKGAgent, member: DKGAgent, address: string): Promise<void> {
   await curator.cacheVerifiedJoinEncryptionKeys(await member.signJoinRequest('elsewhere', address), member.peerId);
+}
+
+/** A request gets a minute before the next one goes out. */
+function aMinuteLater(): void {
+  const now = Date.now.bind(Date);
+  vi.spyOn(Date, 'now').mockImplementation(() => now() + LISTED_MEMBER_JOIN_DECISION_WAIT_MS);
 }
 
 /** Until a spied call has ended; `settledResults` also holds those that have not. */
@@ -358,7 +365,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     expect(await joinState(member.agent, contextGraphId, member.address)).toMatchObject({ status: 'pending', automatic: true });
     expect(await curator.agent.listPendingJoinRequests(contextGraphId)).toHaveLength(1);
     authority.mockRestore();
-    // Asks at once; without this, the next attempt comes after a minute.
+    aMinuteLater();
     member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
     expect(await eventually(() => joinState(member.agent, contextGraphId, member.address), isApproved))
       .toMatchObject({ status: 'approved' });
@@ -449,6 +456,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     expect(await joinState(member.agent, contextGraphId, member.address)).toMatchObject({ status: 'pending' });
 
     left.mockRestore();
+    aMinuteLater();
     member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
     expect(await eventually(() => joinState(member.agent, contextGraphId, member.address), isApproved))
       .toMatchObject({ status: 'approved' });
@@ -509,9 +517,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const { contextGraphId, onChainId } = await privateGraph(
       curator.agent, curator.address, { allowedAgents: [member.address] },
     );
-    // An Edge has no directory of its own: the curator is in it only after the fetch.
-    vi.spyOn(member.agent.discovery, 'findCurrentAgentPeerIds')
-      .mockResolvedValueOnce([]).mockResolvedValue([curator.agent.peerId]);
+    vi.spyOn(member.agent.discovery, 'findCurrentAgentPeerIds').mockResolvedValue([curator.agent.peerId]);
     const resolver = Reflect.get(member.agent, 'peerResolver') as { connect(...args: unknown[]): Promise<unknown> };
     const dial = vi.spyOn(resolver, 'connect').mockImplementationOnce(async (_peerId, options) => {
       // Finding the address alone takes longer than a proof question may.
@@ -542,8 +548,9 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const named = ids.slice(0, 8);
     const [other, old] = ids.slice(8);
     const names = new Map([...named.map((id, index) => [id, index] as const), [other, 'other'], [old, 'old']]);
-    vi.spyOn(member.agent.discovery, 'findCurrentAgentPeerIds').mockImplementation(async () => [...named, member.agent.peerId]);
-    vi.spyOn(member.agent, 'ensureAgentsInOnDemandPhonebook').mockImplementation(async () => new Set());
+    let directory = [...named, member.agent.peerId];
+    vi.spyOn(member.agent.discovery, 'findCurrentAgentPeerIds').mockImplementation(async () => directory);
+    const fetched = vi.spyOn(member.agent, 'ensureAgentsInOnDemandPhonebook').mockImplementation(async () => new Set());
     vi.spyOn(member.agent.node.libp2p, 'getPeers').mockReturnValue([named[7], other].map(peerIdFromString));
     vi.spyOn(member.agent, 'contextGraphNameResolutionPeers').mockReturnValue([named[7], other, old]);
     vi.spyOn(member.agent, 'peerAdvertisesProtocol').mockImplementation(async (peerId) => (
@@ -562,6 +569,11 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await candidates(1)).toEqual([7, 'other', 3, 4, 5]);
     expect(await candidates(2)).toEqual([7, 'other', 6, 0]);
     expect(dialed.mock.calls.map(([peerId]) => peerId)).not.toContain(named[7]);
+    // An Edge keeps no directory of its own, so it has these peers only after the fetch.
+    const found = directory;
+    directory = [];
+    fetched.mockImplementation(async () => { directory = found; return new Set(); });
+    expect(await candidates(0)).toEqual(['other', 7, 0, 2]);
   }, 60_000);
 
   it('puts the agent its user picked first, then the default one, and leaves out agents without a key', async () => {
@@ -620,9 +632,11 @@ describe('the agent\'s side of a listed member\'s join', () => {
     forward.mockRejectedValueOnce(new Error('store busy'));
     expect(await send()).toEqual({ accepted: false, reason: 'store busy' });
     expect(intents.get(contextGraphId)).toBe('0x1');
-    // Without a profile nothing is signed, and the user is told why.
+    // Without a profile nothing is signed, the choice stays, and the user is told why.
+    intents.set(contextGraphId, member.address.toLowerCase());
     vi.spyOn(member.agent, 'ensureProfilePublished').mockRejectedValueOnce(new Error('profile not out'));
     expect(await send()).toEqual({ accepted: false, reason: 'profile not out' });
+    expect(intents.get(contextGraphId)).toBe(member.address.toLowerCase());
     forward.mockResolvedValue({ delivered: 0, queued: true, errors: [] });
     expect(await send()).toEqual({ accepted: true });
   }, 60_000);

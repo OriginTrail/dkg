@@ -3197,7 +3197,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     const key = requesterJoinStateKey(contextGraphId, delegation.agentAddress);
     return withRequesterJoinForwardLock(this, key, async () => (options.reRequest === true ? undefined
       : await answerJoinFromHeldApproval(this, contextGraphId, delegation.agentAddress, curatorPeerId))
-      ?? this.forwardJoinRequestOnce(contextGraphId, delegation, agentName, curatorPeerId, options));
+      ?? this.forwardJoinRequestOnce(contextGraphId, delegation, agentName, curatorPeerId, { automatic: options.automatic }));
   }
 
   async forwardJoinRequestOnce(this: DKGAgent,
