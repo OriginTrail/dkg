@@ -23,7 +23,7 @@ describe('withoutOwnAssetRecords', () => {
     if (rows.length > 0) await store.insert(rows);
     return store;
   };
-  const kept = (store: OxigraphStore, page: Quad[], own: Array<string | undefined> = [OWN]) => withoutOwnAssetRecords(store, page, () => own);
+  const kept = async (store: OxigraphStore, page: Quad[], own: Array<string | undefined> = [OWN]) => (await withoutOwnAssetRecords(store, page, () => own)).quads;
   /** What a member serves of one asset: the record, an event of it, and its seal. */
   const served = (author: string, subGraphName?: string, name = 'report') => {
     const record = assertionLifecycleUri(CG, author, name, subGraphName);
@@ -50,9 +50,9 @@ describe('withoutOwnAssetRecords', () => {
     const node = await nodeWith(...draft(OWN), ...draft(OTHER));
     expect(await kept(node, all(served(OTHER)))).toEqual(all(served(OTHER)));
     const lost = all(served(OWN, undefined, 'lost'));
-    expect(await kept(node, [...all(served(OWN)), ...lost])).toEqual(lost);
+    expect(new Set(await kept(node, [...all(served(OWN)), ...lost]))).toEqual(new Set(lost));
     // The same name in a sub-graph is another asset.
-    expect(await kept(node, all(served(OWN, 'reports')))).toEqual(all(served(OWN, 'reports')));
+    expect(new Set(await kept(node, all(served(OWN, 'reports'))))).toEqual(new Set(all(served(OWN, 'reports'))));
   });
 
   it('takes the rest of an asset that it is getting back when a page ended inside it', async () => {
@@ -80,12 +80,37 @@ describe('withoutOwnAssetRecords', () => {
     expect(await kept(node, [...rest, ...all(served(OWN))])).toEqual(rest);
   });
 
+  it('takes a record that it is getting back again as long as its state is missing, and puts the state last', async () => {
+    const { record, event, seal } = served(OWN);
+    const page = [...record, ...event, ...seal];
+    const node = await nodeWith();
+    const taken = await kept(node, page);
+    expect(taken).toEqual([...page.filter(row => row !== record[0]), record[0]]);
+    await node.insert(taken.slice(0, -1));
+    expect(await kept(node, page)).toEqual(taken);
+    await node.insert(taken.slice(-1));
+    expect(await kept(node, page)).toEqual([]);
+    // A discarded asset is in no layer. It is held all the same.
+    expect(await kept(await nodeWith(q(record[0]!.subject, 'state', '"discarded"')), page)).toEqual([]);
+  });
+
+  it.each([undefined, 'reports'])('names the shared assets that the member has as published (sub-graph: %s)', async (subGraphName) => {
+    const name = 'report:part-2';
+    const { record } = served(OWN, subGraphName, name);
+    const published = [...record, q(record[0]!.subject, 'vmCurrentAssertion', '"ab"')];
+    const elsewhere = async (rows: Quad[], page: Quad[]) => (await withoutOwnAssetRecords(await nodeWith(...rows), page, () => [OWN])).publishedElsewhere;
+    expect(await elsewhere(record, published)).toEqual([{ contextGraphId: CG, agentAddress: OWN, name, subGraphName }]);
+    expect(await elsewhere(record, record)).toEqual([]);
+    expect(await elsewhere(draft(OWN, subGraphName, name), published)).toEqual([]);
+    expect(await elsewhere([], published)).toEqual([]);
+  });
+
   it('reads the records of a large page in groups', async () => {
     const names = Array.from({ length: 300 }, (_, index) => `report-${index}`);
     const node = await nodeWith(...names.slice(0, 299).flatMap(name => draft(OWN, undefined, name)));
     const query = vi.spyOn(node, 'query');
     const page = names.flatMap(name => served(OWN, undefined, name).record);
-    expect(await kept(node, page)).toEqual(served(OWN, undefined, 'report-299').record);
+    expect(new Set(await kept(node, page))).toEqual(new Set(served(OWN, undefined, 'report-299').record));
     expect(query).toHaveBeenCalledTimes(3);
   });
 });
