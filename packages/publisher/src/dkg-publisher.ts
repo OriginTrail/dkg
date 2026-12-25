@@ -313,7 +313,18 @@ export async function assertValidPrecomputedUpdateAttestation(
       'V10 update authorization requires getKnowledgeAssetOwner() on the chain adapter.',
     );
   }
-  const currentOwner = ethers.getAddress(await chain.getKnowledgeAssetOwner(kaId));
+  let owner: string;
+  try {
+    owner = await chain.getKnowledgeAssetOwner(kaId);
+  } catch (error) {
+    // Only when the chain itself says so: an owner that couldn't be read stays an error of its own.
+    const name = extractV10UpdateRejectionName(error);
+    if (!name || !PRE_STAGING_NO_UPDATABLE_KA_ERRORS.includes(name)) throw error;
+    throw Object.assign(new Error(`Knowledge Asset ${kaId} does not exist on the chain`, { cause: error }), {
+      code: 'KA_UPDATE_ASSET_NOT_FOUND', revert: { name },
+    });
+  }
+  const currentOwner = ethers.getAddress(owner);
   const claimedAuthor = ethers.getAddress(updateSeal.authorAddress);
   if (currentOwner !== claimedAuthor) {
     throw Object.assign(

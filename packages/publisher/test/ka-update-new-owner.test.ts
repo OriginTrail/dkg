@@ -9,7 +9,7 @@ import {
   generateEd25519Keypair, knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
-import { DKGPublisher, computePrivateRootV10 } from '../src/index.js';
+import { DKGPublisher, assertValidPrecomputedUpdateAttestation, computePrivateRootV10 } from '../src/index.js';
 import { buildUpdateSeal, mockSealCtx } from './_helpers/seal.js';
 import { allRows } from './_helpers/published-asset.js';
 
@@ -151,6 +151,27 @@ describe('the settings of an asset after an update', () => {
     await asset.store.deleteByPattern({ graph: contextGraphMetaUri(CG), subject: UAL, predicate: 'http://www.w3.org/ns/prov#wasAttributedTo' });
     await expect(asset.update(NEXT)).resolves.toMatchObject({ status: 'confirmed' });
     expect(await asset.settings()).toEqual({ policy: ['"allowList"'], peer: ['"peer"'], allowed: ['"reader"'] });
+  });
+});
+
+describe('an update of an asset that does not exist', () => {
+  const missing = () => { throw Object.assign(new Error('execution reverted'), { revert: { name: 'ERC721NonexistentToken' } }); };
+
+  it('is told apart from an owner that could not be read', async () => {
+    const chain = new OwnedAssetChain(missing);
+    const seal = await buildUpdateSeal({ kaId: KA_ID, quads: content('two'), author: NEXT, ctx: mockSealCtx() });
+    const check = () => assertValidPrecomputedUpdateAttestation(chain, KA_ID, seal.expectedNewMerkleRoot, seal);
+    await expect(check()).rejects.toMatchObject({ code: 'KA_UPDATE_ASSET_NOT_FOUND' });
+    chain.getKnowledgeAssetOwner = async () => { throw new Error('the endpoint does not answer'); };
+    await expect(check()).rejects.not.toHaveProperty('code');
+  });
+
+  it('still ends as a failed update at the publisher, with nothing sent or stored', async () => {
+    const asset = await published(missing);
+    const before = await allRows(asset.store);
+    await expect(asset.update(NEXT)).resolves.toMatchObject({ status: 'failed' });
+    expect(asset.chain.submitted).toEqual([]);
+    expect(await allRows(asset.store)).toEqual(before);
   });
 });
 

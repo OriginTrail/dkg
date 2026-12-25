@@ -23,16 +23,14 @@
 //     neither, so the response-shape contract (`String(result.kaId)` must be a
 //     positive integer string, bigint forwarded to the agent) is exercised in
 //     the devnet suite, not here.
-//   - the "a genuine non-attestation fault is NOT masked as 422" guard. On a
-//     single edge daemon EVERY error reachable from /api/update carries the
-//     `precomputedUpdateAttestation` substring (missing/wrong-root → 422,
-//     malformed → 400), so a non-attestation runtime fault can only be
-//     provoked PAST a valid seal — i.e. at the ACK/mint stage, which is
-//     devnet-tier. The route's catch (lines 1044-1050) only remaps messages
-//     containing that substring; that branch logic is covered by the 422 +
-//     400 cases proving the route reaches and classifies the agent's errors.
+//   - faults past a valid seal, at the ACK/mint stage. The one that needs no
+//     peers, an asset that does not exist on the chain, is a 404 (below).
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { ethers } from 'ethers';
+import { buildUpdateAuthorAttestationTypedData } from '@origintrail-official/dkg-core';
+import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
+import { createProvider, getSharedContext } from '../../chain/test/evm-test-context.js';
 import {
   startLiveDaemon,
   stopLiveDaemon,
@@ -219,6 +217,31 @@ describe('POST /api/update — kaId + attestation contract (KC→KA), real daemo
     // valid fully-private replacement merely because `quads` is empty.
     expect(res.status).toBe(422);
     expect(res.body.error).toMatch(/precomputedUpdateAttestation/);
+  });
+
+  it('answers 404 with a code for an asset that does not exist on the chain', async () => {
+    const author = ethers.Wallet.createRandom();
+    const kaId = (BigInt(author.address) << 96n) | 1n;
+    const provider = createProvider();
+    const hub = new ethers.Contract(getSharedContext().hubAddress, ['function getContractAddress(string) view returns (address)'], provider);
+    const newMerkleRoot = computeFlatKCRootV10(QUADS.map(quad => ({ ...quad, graph: '' })), []);
+    const typed = buildUpdateAuthorAttestationTypedData({
+      chainId: (await provider.getNetwork()).chainId,
+      kav10Address: await hub.getFunction('getContractAddress')('KnowledgeAssetsLifecycle'),
+      kaId, newMerkleRoot, authorAddress: author.address,
+    });
+    const signature = ethers.Signature.from(await author.signTypedData(typed.domain, typed.types, typed.message));
+
+    const res = await postJson(daemon, '/api/update', {
+      kaId: kaId.toString(), contextGraphId: CG, quads: QUADS,
+      precomputedUpdateAttestation: {
+        authorAddress: author.address, expectedNewMerkleRoot: ethers.hexlify(newMerkleRoot),
+        signature: { r: signature.r, vs: signature.yParityAndS },
+      },
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(404);
+    expect(res.body.code).toBe('KA_UPDATE_ASSET_NOT_FOUND');
   });
 
   it('maps an expectedNewMerkleRoot mismatch in the seal to 422 (real recompute guard)', async () => {
