@@ -203,7 +203,8 @@ describe('UpdateHandler graph-scoped updates', () => {
     ['starts with the settings of a new owner, for a version with a private part', NEW_OWNER, secret, { policy: ['"ownerOnly"'], peer: ['"replay-peer"'], allowed: [] }],
     ['starts with the settings of a new owner, for a version without one', NEW_OWNER, [], { policy: ['"public"'], peer: ['"replay-peer"'], allowed: [] }],
     ['keeps the settings of the same owner', AUTHOR, secret, former],
-    ['keeps the settings when the record names no author', NEW_OWNER, secret, former],
+    ['goes by the UAL when the record names no author, for a new owner', NEW_OWNER, secret, { policy: ['"ownerOnly"'], peer: ['"replay-peer"'], allowed: [] }],
+    ['goes by the UAL when the record names no author, for the author in it', AUTHOR, secret, former],
   ])('%s', async (what, author, privateQuads, expected) => {
     await seedPriorMetadata();
     if (what.includes('no author')) await store.deleteByPattern({ graph: META, subject: UAL, predicate: `${PROV}wasAttributedTo` });
