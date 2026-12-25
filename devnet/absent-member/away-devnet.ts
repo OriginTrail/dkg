@@ -393,14 +393,17 @@ export async function addTemporaryEdge(): Promise<Person> {
 
 /** Stops and removes every node that this run added, also one whose start failed; its log stays in .devnet/absent-member/. */
 export async function removeTemporaryEdges(): Promise<void> {
+  const failed: string[] = [];
   for (const num of [7, 8, 9, 10]) {
     const home = join(DEVNET_DIR, `node${num}`);
     const mark = join(home, MARK);
     if (!existsSync(mark) || readFileSync(mark, 'utf8').trim() !== RUN) continue;
-    await devnetSh(['stop-node', String(num)]);
+    // A node that does not stop keeps its folder, and the next one is removed all the same.
+    try { await devnetSh(['stop-node', String(num)]); } catch (error) { failed.push(`node${num}: ${String(error)}`); continue; }
     const kept = join(DEVNET_DIR, 'absent-member');
     mkdirSync(kept, { recursive: true });
     if (existsSync(join(home, 'daemon.log'))) copyFileSync(join(home, 'daemon.log'), join(kept, `node${num}-${RUN}.log`));
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
   }
+  if (failed.length > 0) throw new Error(`temporary nodes are left: ${failed.join('; ')}`);
 }

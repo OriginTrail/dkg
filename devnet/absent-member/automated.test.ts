@@ -58,7 +58,11 @@ beforeAll(async () => {
 });
 
 // Whatever a test left behind, the next one and the next suite have both nodes.
-const bothOn = async (): Promise<void> => { for (const node of [curator, member]) if (node) await start(node); };
+const bothOn = async (): Promise<void> => {
+  const turns: PromiseSettledResult<number>[] = [];
+  for (const node of [curator, member]) if (node) turns.push(...await Promise.allSettled([start(node)]));
+  expect(turns.flatMap((turn) => (turn.status === 'rejected' ? [String(turn.reason)] : [])), 'nodes that did not come back').toEqual([]);
+};
 beforeEach(bothOn);
 afterAll(bothOn);
 
