@@ -166,3 +166,21 @@ sharing_subscribe_refused() {
   sharing_storage_absence "$label stores none of the graph's data" "$owner" "$port" \
     "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?s), \"$subjects\")) }" s
 }
+
+# How many lines a node's log has now. Taken before a step, it separates the
+# lines of that step from all earlier ones without comparing clock times.
+sharing_log_mark() { wc -l < "$1" | tr -d ' '; }
+
+# Print the first line after <mark> that matches: log file, mark, pattern.
+# Waits SHARING_LOG_WAIT seconds (default 20); status 1 when none came. A log
+# with fewer lines than the mark was started anew and is read from its top.
+sharing_log_wait() {
+  local file="$1" mark="$2" pattern="$3" hit i
+  for i in $(seq 1 "${SHARING_LOG_WAIT:-20}"); do
+    [ "$(sharing_log_mark "$file")" -ge "$mark" ] || mark=0
+    hit=$(tail -n "+$((mark + 1))" "$file" | grep -E "$pattern" | sed -n 1p) || true
+    if [ -n "$hit" ]; then printf '%s\n' "$hit"; return 0; fi
+    sleep 1
+  done
+  return 1
+}
