@@ -26,6 +26,9 @@
  *      the Context Graph was registered proves nothing: the registration mines
  *      a block of its own. The decision is `chain-log-follows.ts`, unit-tested
  *      without a devnet in `chain-log-follows.test.ts` (same vitest config).
+ *   4. The published asset is readable, with its exact text, on every node that
+ *      carries the graph: all six subscribe to it, and each must answer with that
+ *      text alone, in the verifiable-memory view and in the default query.
  *
  * Isolation: the database is only ever opened READ-ONLY (a live node owns it;
  * `DashboardDB`'s constructor migrates and prunes, so it must never be
@@ -49,12 +52,14 @@ import {
   ensureAllIdentities,
   runDkgCli,
   runKaPublishLifecycle,
+  subscribeToGraph,
   waitFor,
   type CliResult,
   type DevnetNode,
   type DevnetState,
   type PublishResult,
 } from '../_bootstrap/harness.js';
+import { expectPublishedValues } from '../_bootstrap/published-values.js';
 import { SCHEMA_VERSION } from '../../packages/node-ui/src/db.js';
 import {
   chainLogScope,
@@ -320,7 +325,7 @@ describe('the moved stores are live on every node that indexes the chain', () =>
 });
 
 describe('KA numbering is durable protocol state', () => {
-  it('a publish allocates through the KA number store and every node\'s chain log indexes the publish transaction', async () => {
+  it('a publish allocates through the KA number store, every node\'s chain log indexes the publish transaction and every node reads its exact text', async () => {
     const handle = openReadOnly(publisher);
     const kaTotal = () => count(handle, `SELECT COALESCE(SUM(next_number), 0) AS c FROM ka_numbers`);
     const kaBefore = kaTotal();
@@ -338,17 +343,26 @@ describe('KA numbering is durable protocol state', () => {
     expect(contextGraphId, `could not parse context graph ID from:\n${created.stdout}`).toBeTruthy();
     expectCliOk(await runDkgCli(publisher, ['context-graph', 'register', contextGraphId!], 240_000), 'context-graph register');
 
+    // Every node carries the graph from before the publish on (the publisher does since it made it).
+    for (const node of Object.values(state.nodes).filter((other) => other !== publisher)) {
+      const answer = await subscribeToGraph(node, contextGraphId!);
+      expect(answer.status, `node${node.num} subscribe: ${JSON.stringify(answer.json)}`).toBeLessThan(300);
+    }
+
+    // Quotes, a line break and letters beyond ASCII: what a store or the transfer could change.
+    const subject = `urn:test:node-store-persistence:${slug}`;
+    const text = 'durable "ka" number\nnačrt 漢 😀';
     const dir = join(import.meta.dirname, 'turns');
     mkdirSync(dir, { recursive: true });
     const inputFile = join(dir, `${slug}.nt`);
-    writeFileSync(inputFile, `<urn:test:node-store-persistence:${slug}> <https://schema.org/name> "durable ka number" .\n`, 'utf8');
+    writeFileSync(inputFile, `<${subject}> <https://schema.org/name> ${JSON.stringify(text)} .\n`, 'utf8');
 
     const result = await runKaPublishLifecycle((args) => runDkgCli(publisher, args, 240_000), {
       kaName: unique('nsp-ka'),
       contextGraphId: contextGraphId!,
       inputFile,
     });
-    expect(['confirmed', 'finalized', 'tentative'], `publish status ${result.status}\n${result.raw}`).toContain(result.status);
+    expect(['confirmed', 'finalized'], `publish status ${result.status}\n${result.raw}`).toContain(result.status);
     expect(result.kaId, `publish surfaced no KA id\n${result.raw}`).toBeGreaterThan(0n);
 
     // The counter moved forward and is stored in the dashboard file (same file).
@@ -361,5 +375,11 @@ describe('KA numbering is durable protocol state', () => {
     // of the node's own scope at that block and the transaction's event kept.
     const event = await publishRegistrationEvent(result);
     await expectChainLogsFollow(Object.values(state.nodes), event);
+
+    await expectPublishedValues(
+      Object.values(state.nodes),
+      { contextGraphId: contextGraphId!, subject, predicate: 'https://schema.org/name' },
+      [text],
+    );
   }, 900_000);
 });
