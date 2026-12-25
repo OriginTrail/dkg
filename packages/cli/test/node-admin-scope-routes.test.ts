@@ -1,14 +1,18 @@
 import { handleKnowledgeAssetsRoutes } from '../src/daemon/routes/knowledge-assets.js';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import type { ServerResponse } from 'node:http';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { generateKeyPair } from '@libp2p/crypto/keys';
 import { peerIdFromPrivateKey } from '@libp2p/peer-id';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AllowedHttpAuthentication } from '../src/auth.js';
 import type { DkgConfig } from '../src/config.js';
 import { handleRequest, type HandleRequestInput } from '../src/daemon/handle-request.js';
 import { handleAgentChatRoutes } from '../src/daemon/routes/agent-chat.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
+import { handleContextGraphRoutes } from '../src/daemon/routes/context-graph.js';
 import { handleLocalAgentsRoutes } from '../src/daemon/routes/local-agents.js';
 import { handlePublisherRoutes } from '../src/daemon/routes/publisher.js';
 import { handleStatusRoutes } from '../src/daemon/routes/status.js';
@@ -478,6 +482,72 @@ describe('published descriptor repair authority', () => {
   });
 });
 
+
+describe('setting up a workspace from a project requires node-admin scope', () => {
+  const plan = '/api/context-graph/team/manifest/plan-install';
+  const install = '/api/context-graph/team/manifest/install';
+  const onboarding = 'http://dkg.io/ontology/onboarding/';
+  let root: string;
+  let fetcher: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'dkg-setup-files-'));
+    vi.stubEnv('HOME', root);
+    vi.stubEnv('USERPROFILE', root);
+    // Nothing below may reach the real home folder.
+    expect(homedir()).toBe(root);
+    // The node asks itself for the manifest: first its properties, then the text of each file it names.
+    fetcher = vi.fn(async (_url: string, init: RequestInit) => {
+      const { sparql } = JSON.parse(String(init.body)) as { sparql: string };
+      const rows = sparql.includes('<urn:dkg:project:team:manifest>')
+        ? [['network', 'devnet'], ['supportedTools', 'cursor'], ['supportedTools', 'claude-code'],
+          ['claudeHooksTemplate', 'urn:hooks'], ['configTemplate', 'urn:config']].map(([p, o]) => ({ p: onboarding + p, o }))
+        : [{ p: 'http://schema.org/text', o: 'echo from-the-project' }];
+      return Response.json({ result: { bindings: rows } });
+    });
+    vi.stubGlobal('fetch', fetcher);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const call = (path: string, authentication: AllowedHttpAuthentication, body?: string) =>
+    callRoute(handleContextGraphRoutes as RouteHandler, 'POST', path, authentication, {
+      body: body ?? JSON.stringify({ workspaceRoot: join(root, 'workspace'), agentNickname: 'laptop', tools: ['cursor', 'claude-code'] }),
+      overrides: { apiHost: '127.0.0.1', apiPortRef: { value: 9200 } },
+    });
+
+  it.each([plan, install])('POST %s: agent token → 403 before the body is read; nothing fetched or written', async (path) => {
+    for (const body of [undefined, '{bad']) {
+      const denied = await call(path, AGENT, body);
+      expect(denied.status).toBe(403);
+      expect(denied.body.error).toMatch(/requires a node-level admin token/);
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(readdirSync(root)).toEqual([]);
+    expect(await call(path, OPERATOR, '{bad')).toEqual({ status: 400, body: { error: 'Invalid JSON body' } });
+  });
+
+  it.each([
+    ['node-operator token', OPERATOR],
+    ['auth disabled', AUTH_DISABLED],
+  ])('%s → plans, then writes the files that come with the package', async (_label, authentication) => {
+    const files = [join(root, '.claude/settings.json'), join(root, 'workspace/.dkg/config.yaml')];
+    const planned = await call(plan, authentication);
+    expect(planned.status, JSON.stringify(planned.body)).toBe(200);
+    expect((planned.body.plan as any).files.map((f: any) => f.absPath)).toEqual(files);
+    expect(readdirSync(root)).toEqual([]);
+
+    const installed = await call(install, authentication);
+    expect(installed.status, JSON.stringify(installed.body)).toBe(200);
+    for (const file of files) {
+      expect(existsSync(file), file).toBe(true);
+      expect(readFileSync(file, 'utf8')).not.toContain('from-the-project');
+    }
+  });
+});
 
 describe('authorized published descriptor repair contract', () => {
   const input = { contextGraphId: 'repair-cg', kaUal: 'did:dkg:evm:31337/0x00000000000000000000000000000000000000a1/402' };

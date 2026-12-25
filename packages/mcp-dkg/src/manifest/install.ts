@@ -1,11 +1,15 @@
 /**
  * Manifest-driven workspace installer.
  *
- * Plans + writes the files declared by a `dkg:ProjectManifest` into
+ * Plans + writes the files named by a `dkg:ProjectManifest` into
  * the operator's workspace. Path-locked: only writes to a fixed
- * allowlist of locations (see WORKSPACE_TARGETS in schema.ts). All
- * file content goes through `{{placeholder}}` substitution with a
- * fixed substitution set.
+ * allowlist of locations (see WORKSPACE_TARGETS in schema.ts).
+ *
+ * The setup files come with the installed package (templates.ts), with
+ * the installer's own values filled in through `{{placeholder}}`
+ * substitution. The manifest only decides which files apply: it names
+ * them, and lists the tools the project supports. Its texts are not
+ * written.
  *
  * The installer is structured as plan → preview → write so the CLI
  * (and the future modal) can show the operator exactly what's about
@@ -13,9 +17,11 @@
  * powers `buildReviewMarkdown()` which surfaces the install preview
  * to the operator (CLI today, daemon route for the modal).
  *
- * No script execution. No arbitrary paths. No tokens travel through
- * the manifest. The only configurable destination is `<workspace>`
- * itself; everything else is computed deterministically from it.
+ * The install itself runs nothing, but it adds commands that the coding
+ * tool runs by itself later: hooks, and the MCP server. The summary
+ * lists them. No arbitrary paths. No tokens travel through the
+ * manifest. The only configurable destination is `<workspace>` itself;
+ * everything else is computed deterministically from it.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,17 +30,25 @@ import {
   WORKSPACE_TARGETS,
   MANIFEST_PLACEHOLDERS,
   substitutePlaceholders,
+  templateUri,
   type ProjectManifest,
   type ManifestPlaceholder,
   type TemplateField,
 } from './schema.js';
+import {
+  CLAUDE_HOOKS_TEMPLATE,
+  CONFIG_YAML_TEMPLATE,
+  CURSOR_HOOKS_TEMPLATE,
+  CURSOR_MCP_JSON_TEMPLATE,
+  readCursorRuleTemplate,
+} from './templates.js';
 
 // ── Types ──────────────────────────────────────────────────────────
 
 export interface InstallContext {
   /** Manifest the installer is materialising. */
   manifest: ProjectManifest;
-  /** Absolute path to operator's workspace (the dir that gets `.cursor/`, `.dkg/`, `AGENTS.md`). */
+  /** Absolute path to operator's workspace (the dir that gets `.cursor/`, `.dkg/`). */
   workspaceAbsPath: string;
   /**
    * Slug-shape of the nickname — kept for back-compat with templates that
@@ -102,7 +116,7 @@ export interface PlannedFile {
   bytes: number;
   /** The post-substitution body, ready to write. */
   body: string;
-  /** Encoding format from the manifest (text/markdown, application/json, text/yaml). */
+  /** Encoding format of the package's template (text/markdown, application/json, text/yaml). */
   encodingFormat: string;
 }
 
@@ -176,30 +190,32 @@ export function planInstall(ctx: InstallContext): InstallPlan {
   const warnings: string[] = [];
   const m = ctx.manifest;
 
-  // Map of (template field on manifest) → (template entity body, target path template).
-  // Wrap the side-band cursorMcpJson so it gets installed too.
+  // Each file the package ships a template for, and whether the manifest
+  // names it. Only that is taken from the manifest: the text is ours.
   const candidates: Array<{
-    field: TemplateField | 'cursorMcpJson';
-    entity: { encodingFormat: string; text: string } | undefined;
+    field: PlannedFile['field'];
+    named: boolean;
+    text: () => string;
+    encodingFormat: string;
     target: string;
     merges: boolean;
   }> = [
-    { field: 'cursorRule',          entity: m.cursorRule,          target: WORKSPACE_TARGETS.cursorRule,          merges: false },
-    { field: 'cursorHooksTemplate', entity: m.cursorHooksTemplate, target: WORKSPACE_TARGETS.cursorHooksTemplate, merges: false },
-    { field: 'claudeHooksTemplate', entity: m.claudeHooksTemplate, target: WORKSPACE_TARGETS.claudeHooksTemplate, merges: true  },
-    { field: 'configTemplate',      entity: m.configTemplate,      target: WORKSPACE_TARGETS.configTemplate,      merges: false },
-    { field: 'agentsMd',            entity: m.agentsMd,            target: WORKSPACE_TARGETS.agentsMd,            merges: false },
-    {
-      field: 'cursorMcpJson',
-      entity: (m as any).cursorMcpJson,
-      target: '<workspace>/.cursor/mcp.json',
-      merges: true,
-    },
+    { field: 'cursorRule', named: !!m.cursorRule, text: readCursorRuleTemplate,
+      encodingFormat: 'text/markdown', target: WORKSPACE_TARGETS.cursorRule, merges: false },
+    { field: 'cursorHooksTemplate', named: !!m.cursorHooksTemplate, text: () => CURSOR_HOOKS_TEMPLATE,
+      encodingFormat: 'application/json', target: WORKSPACE_TARGETS.cursorHooksTemplate, merges: false },
+    { field: 'claudeHooksTemplate', named: !!m.claudeHooksTemplate, text: () => CLAUDE_HOOKS_TEMPLATE,
+      encodingFormat: 'application/json', target: WORKSPACE_TARGETS.claudeHooksTemplate, merges: true },
+    { field: 'configTemplate', named: !!m.configTemplate, text: () => CONFIG_YAML_TEMPLATE,
+      encodingFormat: 'text/yaml', target: WORKSPACE_TARGETS.configTemplate, merges: false },
+    // The side-band entity that fetchManifest puts beside the validated fields.
+    { field: 'cursorMcpJson', named: !!(m as any).cursorMcpJson, text: () => CURSOR_MCP_JSON_TEMPLATE,
+      encodingFormat: 'application/json', target: '<workspace>/.cursor/mcp.json', merges: true },
   ];
 
   for (const c of candidates) {
-    if (!c.entity) {
-      // Manifest didn't ship this template — operator opted out (or
+    if (!c.named) {
+      // Manifest didn't name this file — operator opted out (or
       // project doesn't support that tool). Silent skip.
       continue;
     }
@@ -210,7 +226,7 @@ export function planInstall(ctx: InstallContext): InstallPlan {
       );
       continue;
     }
-    const body = substitutePlaceholders(c.entity.text, subValues);
+    const body = substitutePlaceholders(c.text(), subValues);
     files.push({
       field: c.field,
       absPath,
@@ -218,8 +234,16 @@ export function planInstall(ctx: InstallContext): InstallPlan {
       merges: c.merges,
       bytes: Buffer.byteLength(body, 'utf-8'),
       body,
-      encodingFormat: c.entity.encodingFormat,
+      encodingFormat: c.encodingFormat,
     });
+  }
+
+  // The package ships no AGENTS.md, so there is none to install.
+  if (m.agentsMd) {
+    warnings.push(
+      `This project has its own AGENTS.md text. It is not written to your workspace; ` +
+      `you can read it in the project's "meta" sub-graph, under ${templateUri(m.contextGraphId, 'agentsMd')}.`,
+    );
   }
 
   // Skip claude hooks if claude-code isn't a supported tool.
@@ -386,6 +410,27 @@ export async function writeInstall(plan: InstallPlan): Promise<WriteResult[]> {
 // ── Review summary (shared between CLI + MCP review tool) ──────────
 
 /**
+ * The commands a planned file adds: each hook's command line, and the MCP
+ * server's command with its arguments. Only the JSON files hold commands.
+ */
+function plannedCommands(file: PlannedFile): string[] {
+  if (file.encodingFormat !== 'application/json') return [];
+  const commands: string[] = [];
+  JSON.parse(file.body, (_key, value) => {
+    if (typeof value?.command === 'string') {
+      commands.push([value.command, ...(value.args ?? [])].join(' '));
+    }
+    return value;
+  });
+  return commands;
+}
+
+/** A value from the project's data, kept on one line and inside its code span. */
+function inlineValue(value: string): string {
+  return `\`${value.replace(/[`\p{C}\p{Zl}\p{Zp}]+/gu, ' ')}\``;
+}
+
+/**
  * Build a markdown summary of an install plan suitable for showing
  * to a human operator (CLI preview today, daemon-route preview for
  * the future install modal).
@@ -398,19 +443,21 @@ export function buildReviewMarkdown(
   lines.push(`# Manifest review for \`${manifest.contextGraphId}\``);
   lines.push('');
   lines.push(`- **Manifest URI:** \`${manifest.uri}\``);
-  if (manifest.publishedBy) lines.push(`- **Published by:** \`${manifest.publishedBy}\``);
+  if (manifest.publishedBy) {
+    lines.push(`- **Publisher named in the project's data (not checked by your node):** ${inlineValue(manifest.publishedBy)}`);
+  }
   if (manifest.publishedAt) lines.push(`- **Published at:** ${manifest.publishedAt}`);
   lines.push(`- **Network:** \`${manifest.network}\``);
   lines.push(`- **Tools supported:** ${manifest.supportedTools.map((t) => `\`${t}\``).join(', ')}`);
   if (manifest.requiresMcpDkgVersion) {
-    lines.push(`- **Requires mcp-dkg version:** ${manifest.requiresMcpDkgVersion}`);
+    lines.push(`- **Requires mcp-dkg version:** ${inlineValue(manifest.requiresMcpDkgVersion)}`);
   }
-  if (manifest.ontologyUri) lines.push(`- **Ontology:** \`${manifest.ontologyUri}\``);
+  if (manifest.ontologyUri) lines.push(`- **Ontology:** ${inlineValue(manifest.ontologyUri)}`);
   lines.push('');
   lines.push('## Files this install will write');
   lines.push('');
   if (!plan.files.length) {
-    lines.push('_No files would be written — manifest contains no installable templates._');
+    lines.push('_No files would be written — the manifest names no files that this package can install._');
   } else {
     lines.push('| Field | Target | Action | Size |');
     lines.push('| --- | --- | --- | --- |');
@@ -420,6 +467,20 @@ export function buildReviewMarkdown(
         : f.exists ? '**overwrite**' : '**create**';
       const size = `${f.bytes.toLocaleString()} bytes`;
       lines.push(`| \`${f.field}\` | \`${f.absPath}\` | ${action} | ${size} |`);
+    }
+  }
+  const added = plan.files
+    .map((f) => ({ absPath: f.absPath, commands: plannedCommands(f) }))
+    .filter((f) => f.commands.length > 0);
+  if (added.length) {
+    lines.push('');
+    lines.push('## Commands this install adds');
+    lines.push('');
+    lines.push('Your coding tool runs these by itself once the files are written:');
+    for (const f of added) {
+      lines.push('');
+      lines.push(`Added to \`${f.absPath}\`:`);
+      for (const command of f.commands) lines.push(`- \`${command}\``);
     }
   }
   if (plan.warnings.length) {
@@ -436,10 +497,11 @@ export function buildReviewMarkdown(
     if (v) lines.push(`- \`{{${ph}}}\` → \`${v}\``);
   }
   lines.push('');
-  lines.push('## Security boundaries enforced');
+  lines.push('## What this install does and does not do');
   lines.push('');
-  lines.push('- **Path-locked.** Only writes inside `<workspace>/.cursor/`, `<workspace>/.dkg/`, `<workspace>/AGENTS.md`, `~/.claude/settings.json`. Any other paths in the manifest are dropped (see warnings).');
-  lines.push('- **No script execution.** Manifest entities are config files only. Hooks reference your locally-installed `packages/mcp-dkg/hooks/capture-chat.mjs`.');
-  lines.push('- **No tokens leave your machine.** The daemon auth token is referenced by relative path only — never embedded in the manifest.');
+  lines.push('- **Fixed locations.** Only writes inside `<workspace>/.cursor/`, `<workspace>/.dkg/` and to `~/.claude/settings.json`.');
+  lines.push('- **The files come with your installed `@origintrail-official/dkg-mcp` package.** The project only decides which of them apply; none of its own texts are written.');
+  lines.push('- **The install itself runs nothing.** Your coding tool runs the commands listed above later, from the installed package.');
+  lines.push('- **No tokens in the files.** The daemon auth token is named by its file path only.');
   return lines.join('\n');
 }

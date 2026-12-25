@@ -71,8 +71,9 @@ USAGE
 
 COMMANDS
   join     Subscribe to a project on the DKG and install its workspace
-           files (Cursor MCP wiring, hooks, rule, AGENTS.md, .dkg/config.yaml,
-           Claude Code settings) per the project's published manifest.
+           files (Cursor MCP wiring, hooks, rule, .dkg/config.yaml, Claude
+           Code settings). The files come with this package; the project's
+           published manifest decides which of them apply.
 
   status   Show the current install state of this workspace + which DKG
            projects this node is subscribed to.
@@ -364,7 +365,7 @@ async function cmdJoin(args: string[]): Promise<number> {
     return 1;
   }
   console.log(`[join] manifest fetched: ${manifest.uri}`);
-  console.log(`[join]   network: ${manifest.network} | tools: ${manifest.supportedTools.join(', ')}${manifest.publishedBy ? ` | published by: ${manifest.publishedBy}` : ''}`);
+  console.log(`[join]   network: ${manifest.network} | tools: ${manifest.supportedTools.join(', ')}`);
 
   // ── 4. Resolve agent slug ──
   let agentSlug = opts.agentSlug;
@@ -566,7 +567,6 @@ async function cmdStatus(args: string[]): Promise<number> {
     ['.cursor/hooks.json',                   path.join(cwd, '.cursor', 'hooks.json')],
     ['.cursor/rules/dkg-annotate.mdc',       path.join(cwd, '.cursor', 'rules', 'dkg-annotate.mdc')],
     ['.dkg/config.yaml',                     path.join(cwd, '.dkg', 'config.yaml')],
-    ['AGENTS.md',                            path.join(cwd, 'AGENTS.md')],
   ];
   for (const [label, p] of checks) {
     const exists = fs.existsSync(p);

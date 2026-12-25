@@ -13,9 +13,9 @@
  *     installer reads `network/<name>.json` for chain RPC, Hub
  *     address, and relay multiaddrs — already shipped for testnet
  *     on Base Sepolia)
- *   - The Cursor rule, hook templates, AGENTS.md, .dkg/config.yaml
- *     template that the installer materialises into the operator's
- *     workspace
+ *   - Which setup files apply: the Cursor rule, hooks and
+ *     .dkg/config.yaml. The installer writes the texts that come with
+ *     the installed package, not the ones in the manifest
  *   - A reference to the project's Phase 7 ontology so the agent
  *     can pull guide + .ttl on session-start
  *

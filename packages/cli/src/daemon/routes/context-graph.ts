@@ -139,6 +139,7 @@ import {
 } from '../../context-graph-readiness.js';
 import { settlePrivateEmptyVmAtSubscribe } from '../../context-graph-empty-vm-readiness.js';
 import { canAdministerNode, loadTokens, httpAuthGuard } from '../../auth.js';
+import { requireNodeAdmin } from '../node-admin-guard.js';
 import { ExtractionPipelineRegistry } from '@origintrail-official/dkg-core';
 import { MarkItDownConverter, isMarkItDownAvailable, extractFromMarkdown, extractWithLlm } from '../../extraction/index.js';
 import {
@@ -1587,16 +1588,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
   //
   // These three routes power the CreateProjectModal (curator side,
   // /publish) and JoinProjectModal (joiner side, /plan-install +
-  // /install) wire-workspace flow. They reuse the same publish /
-  // fetch / plan / write helpers that scripts/import-manifest.mjs
-  // and `dkg-mcp join` use, by constructing a self-pointing DkgClient
-  // that talks back to this same daemon over HTTP.
-  //
-  // Why a self-client and not direct internal calls? Two reasons:
-  // (1) keeps the manifest helpers framework-agnostic (one wire
-  // format whether they're called from CLI, browser-via-daemon, or
-  // anywhere else), (2) honours the same auth/rate-limit/audit path
-  // any other client would go through.
+  // /install) wire-workspace flow. They reuse the helpers behind
+  // scripts/import-manifest.mjs and `dkg-mcp join` through a DkgClient
+  // that talks back to this same daemon over HTTP: one wire format for
+  // every caller, and the auth and rate limits any other client gets.
 
   const manifestPublishMatch = path.match(/^\/api\/context-graph\/([^/]+)\/manifest\/publish$/);
   if (req.method === 'POST' && manifestPublishMatch) {
@@ -1704,6 +1699,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     }
   }
 
+  // Both install routes work in the operator's own folders.
+  if (req.method === 'POST' && /^\/api\/context-graph\/[^/]+\/manifest\/(plan-)?install$/.test(path)
+    && !requireNodeAdmin(authentication, res, `POST ${path}`, 'set up files on this computer')) return;
+
   const manifestPlanInstallMatch = path.match(/^\/api\/context-graph\/([^/]+)\/manifest\/plan-install$/);
   if (req.method === 'POST' && manifestPlanInstallMatch) {
     const contextGraphId = decodeURIComponent(manifestPlanInstallMatch[1]);
@@ -1723,7 +1722,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       // Fail fast when the intersection of requested tools and the
       // manifest's supportedTools is empty (Codex tier-4k N28). Without
       // this, `plan-install` happily returns a "successful" plan that
-      // writes AGENTS.md / config.yaml but no usable Cursor/Claude
+      // writes config.yaml but no usable Cursor/Claude
       // wiring, because the planner gates each wiring block on
       // `supportedTools.includes(…)`. Operators then hit a confusing
       // "install succeeded but nothing works" state. Return 400 with
