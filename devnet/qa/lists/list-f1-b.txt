@@ -1,0 +1,6 @@
+devnet 6 DEVNET_NODE_READY_TIMEOUT=90 NUM_CORE_NODES=4
+run promote-crash-start 300 ./scripts/devnet-test-rc11-promote-crash-recovery.sh start
+run rfc49-catalog 1800 ./scripts/devnet-test-rfc49-catalog-sampling.sh
+run shutdown-mid 1200 ./scripts/devnet-test-rc11-shutdown-mid-publish.sh
+run random-sampling 1200 ./scripts/devnet-test-random-sampling.sh
+run promote-crash-finish 1500 ./scripts/devnet-test-rc11-promote-crash-recovery.sh finish

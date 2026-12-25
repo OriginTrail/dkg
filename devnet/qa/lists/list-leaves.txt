@@ -1,0 +1,3 @@
+# A publisher that leaves right after publishing, several times on one network.
+devnet 6
+run leaves 4000 bash devnet/qa/repeat.sh 3 node scripts/devnet-test-publisher-leaves.mjs

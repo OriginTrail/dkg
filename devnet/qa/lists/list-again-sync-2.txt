@@ -1,0 +1,2 @@
+# The breaks of the area sync that no test noticed, or whose first try was still open, once more with the new tests, part 2 of 2.
+run again-sync-2 14000 python3 devnet/qa/mutants.py run devnet/qa/sync2.patches 2 2
