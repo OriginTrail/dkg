@@ -1,5 +1,6 @@
 // What the devnet scripts written in Node share: the checks they count and the
 // node they talk to.
+import { spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { brief, openDevnet, waitFor } from './member-sharing/devnet.mjs';
@@ -57,6 +58,18 @@ export function devnetFromEnv(env = process.env) {
       const read = parseObservation({ transportExit: answer.status === 0 ? 1 : 0, httpStatus: answer.status, body: answer.text,
         format: 'api', mode: 'bindings', binding: null });
       return read.outcome === 'PASS' ? { rows: read.rows } : { error: `${read.reason}, ${brief(answer)}` };
+    },
+    /**
+     * How often a graph pattern matches in the store of a node, past the access
+     * rules of its API, which leaves out private graphs. A store that can't be
+     * read, or that is empty, throws.
+     */
+    stored(node, pattern) {
+      const read = spawnSync('bash', ['-c', 'source "$0" && devnet_storage_query "$@"', join(REPO_ROOT, 'scripts/devnet-observation-helpers.sh'),
+        devnet.dir, String(devnet.nodePorts(node)[0]), `SELECT ?g WHERE { GRAPH ?g { ${pattern} } }`, 'g', 'rows'], { encoding: 'utf8', timeout: 120_000 });
+      const count = read.stdout?.trim();
+      if (read.status !== 0 || !/^\d+$/.test(count)) throw new Error(`the store of node ${node} could not be read: ${String(read.stderr || read.error).trim().slice(-300)}`);
+      return Number(count);
     },
     /** The CLI's own client of a node. */
     async client(node) {

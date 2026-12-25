@@ -4,24 +4,25 @@
 // curator is node 5, the new member node 6.
 //
 //   1. The curator creates a private graph with itself as the only member, and
-//      shares one asset in the graph and one in a sub-graph of it. Then it is
-//      stopped.
+//      shares one asset in the graph and one in a sub-graph of it. It also
+//      publishes another asset of the sub-graph. Then it is stopped.
 //   2. Node 6 isn't a member: its subscription is refused (403), it doesn't
-//      follow the graph and holds nothing of it.
+//      follow the graph and has nothing of it in its store.
 //   3. The curator starts again. Node 6 asks to join, the request reaches the
 //      curator, and the curator approves it.
-//   4. Node 6 follows the graph and holds both assets, each in its place.
+//   4. Node 6 follows the graph and holds both assets, each in its place, and
+//      the published one in the verifiable memory of the sub-graph.
 //   5. The curator is stopped again and node 6 restarted: it still follows the
 //      graph and holds both assets, now without anyone to ask.
 //
-// "Holds nothing" in step 2 counts because the same read finds both assets on
-// the curator before it and on node 6 after it.
+// "Nothing" in step 2 counts because the same look finds all three assets in
+// the store of the curator before it.
 // Exit code: 0 when every check passed, else 1.
-// Env: DEVNET_DIR, API_PORT_BASE, LIBP2P_PORT_BASE, and JOIN_WAIT_SEC (240),
+// Env: DEVNET_DIR, API_PORT_BASE, LIBP2P_PORT_BASE, HARDHAT_PORT, and JOIN_WAIT_SEC (240),
 // the longest wait. A request that wasn't delivered is sent again after 5, 15,
 // 30 and 60 s.
 import { bare, checkRun, devnetFromEnv, until } from './lib/devnet-check-run.mjs';
-import { shareOne } from './lib/devnet-publish-one.mjs';
+import { minedTransaction, publishShared, shareOne } from './lib/devnet-publish-one.mjs';
 import { subscriptionState } from './lib/qa/context-graph-listing.mjs';
 import { inScope, sharedMemoryScope } from './lib/qa/member-sharing.mjs';
 
@@ -33,6 +34,8 @@ const devnet = devnetFromEnv();
 const { check, finish } = checkRun();
 const assets = [{ name: `root-${stamp}` }, { name: `tools-${stamp}`, subGraphName: `tools-${stamp}` }]
   .map(asset => ({ ...asset, subject: `urn:private-join:${asset.name}` }));
+const published = { ...assets[1], name: `published-${stamp}`, subject: `urn:private-join:published-${stamp}` };
+const rpcUrl = `http://127.0.0.1:${process.env.HARDHAT_PORT || 8545}`;
 let graph, curatorStopped = false;
 const route = action => `/api/context-graph/${encodeURIComponent(graph)}/${action}`;
 
@@ -55,6 +58,8 @@ async function holdsBoth(node, seconds) {
     if (wrong.length > 0) throw new Error(`${asset.name} lies in ${wrong.join(', ')}`);
   });
 }
+/** How many of this run's statements a node has in its store, whatever graph they are in. */
+const inStore = node => devnet.stored(node, `?s <${predicate}> ?v`);
 async function follows(node) {
   const answer = await devnet.api(node, 'GET', '/api/context-graph/list');
   const { state, reason } = subscriptionState(answer.status, answer.text, graph);
@@ -81,7 +86,7 @@ async function startCurator() {
 
 async function join() {
   const [curator, member] = await Promise.all([CURATOR, MEMBER].map(node => devnet.ask(node, 'GET', '/api/agent/identity')));
-  const prepared = await check(`node ${CURATOR} creates a private graph and shares an asset in it and one in its sub-graph`, async () => {
+  const prepared = await check(`node ${CURATOR} creates a private graph and shares an asset in it and two in its sub-graph, one of them published`, async () => {
     const id = `${curator.agentAddress}/private-join-${stamp}`;
     const made = await devnet.ask(CURATOR, 'POST', '/api/context-graph/create', { id, name: `private join ${stamp}`,
       accessPolicy: 1, publishPolicy: 0, allowedAgents: [curator.agentAddress], register: true });
@@ -89,15 +94,22 @@ async function join() {
     graph = id;
     await devnet.ask(CURATOR, 'POST', '/api/sub-graph/create', { contextGraphId: graph, subGraphName: assets[1].subGraphName });
     const client = await devnet.client(CURATOR);
-    for (const asset of assets) {
+    for (const asset of [...assets, published]) {
       await shareOne({ client, contextGraphId: graph, ...asset, quads: [{ subject: asset.subject, predicate, object: JSON.stringify(asset.name), graph: '' }] });
     }
+    await publishShared({ client, contextGraphId: graph, ...published, receipt: hash => minedTransaction(rpcUrl, hash) });
     await holdsBoth(CURATOR, 30);
+    const own = await inStore(CURATOR);
+    if (own < 3) throw new Error(`its store has ${own} statements about the three assets, so the look shows nothing`);
+    for (const [id, exists] of [[graph, true], [`${graph}-none`, false]]) {
+      const answer = await devnet.ask(CURATOR, 'GET', `/api/context-graph/exists?${new URLSearchParams({ id })}`);
+      if (answer.exists !== exists) throw new Error(`the node says ${JSON.stringify(answer)}`);
+    }
   });
   if (!prepared) throw new Error('without the graph there is nothing to join');
 
   await stopCurator();
-  await check(`node ${MEMBER}, not a member, is refused and holds nothing of the graph`, async () => {
+  await check(`node ${MEMBER}, not a member, is refused and has nothing of the graph in its store`, async () => {
     const subscribe = { contextGraphId: graph, includeSharedMemory: true };
     const { answer } = await until(async () => {
       const now = await devnet.api(MEMBER, 'POST', '/api/context-graph/subscribe', subscribe);
@@ -106,9 +118,8 @@ async function join() {
     }, 120);
     if (answer.status !== 403) throw new Error(`the subscription was not refused: HTTP ${answer.status} ${answer.text.slice(0, 300)}`);
     if (await follows(MEMBER)) throw new Error('it follows the graph after the refusal');
-    const { held, error } = await holdings(MEMBER);
-    if (error && !error.includes('HTTP 403')) throw new Error(`its answer says nothing about what it holds: ${error}`);
-    if (held?.flat().length > 0) throw new Error(`it holds ${held.flat().join(', ')}`);
+    const held = await inStore(MEMBER);
+    if (held > 0) throw new Error(`its store has ${held} statements about the assets`);
   });
   await startCurator();
 
@@ -135,6 +146,11 @@ async function join() {
     if (!await follows(MEMBER)) throw new Error('it holds them, but does not follow the graph');
   });
   if (!joined) throw new Error('nothing that could outlast a restart');
+  await check(`node ${MEMBER} gets what was published in the sub-graph before it joined`, () => until(async () => {
+    const { rows, error } = await devnet.rows(MEMBER, { contextGraphId: graph, subGraphName: published.subGraphName, view: 'verifiable-memory',
+      sparql: `SELECT DISTINCT ?s WHERE { ?s <${predicate}> ?v }` });
+    return { ok: rows?.some(row => bare(row.s) === published.subject) ?? false, why: error ?? `[${rows.map(row => bare(row.s))}]` };
+  }, WAIT).then(() => {}));
   await stopCurator();
   await check(`${both} after its restart, while the curator is off`, async () => {
     await devnetSh('restart-node', String(MEMBER));
