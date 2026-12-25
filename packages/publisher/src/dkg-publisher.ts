@@ -699,7 +699,7 @@ interface GraphScopedPublishDescriptor {
 
 type GraphScopedPublicationOperation =
   | { kind: 'initial'; options: InitialPublishOptions }
-  | { kind: 'update'; options: UpdateOptions };
+  | { kind: 'update'; options: UpdateOptions; withoutChain?: boolean };
 
 /**
  * Return the numeric EIP-155 suffix carried by a DKG chain label.
@@ -809,13 +809,12 @@ function resolveGraphScopedPublishDescriptor(
       );
     }
   }
+  // The UAL names the author of the first version. Who may sign an update is the asset's current owner, whom only the
+  // chain knows: assertValidPrecomputedUpdateAttestation asks it. Without a chain the UAL's author is all there is.
   const attestationAuthor = operation.kind === 'initial'
     ? operation.options.precomputedAttestation?.authorAddress
-    : operation.options.precomputedUpdateAttestation?.authorAddress;
-  if (
-    attestationAuthor !== undefined
-    && attestationAuthor.toLowerCase() !== scope.agentAddress
-  ) {
+    : operation.withoutChain ? operation.options.precomputedUpdateAttestation?.authorAddress : undefined;
+  if (attestationAuthor !== undefined && attestationAuthor.toLowerCase() !== scope.agentAddress) {
     throw new Error(
       `Graph-scoped publish attestation author ${attestationAuthor} does not match ` +
         `the UAL author ${scope.agentAddress}`,
@@ -4545,7 +4544,7 @@ export class DKGPublisher implements Publisher {
     const onBroadcastAccepted = options.onBroadcastAccepted;
     const onPublishConfirmed = options.onPublishConfirmed;
     const { contextGraphId, quads, privateQuads = [], operationCtx, onPhase } = options;
-    const graphUpdate = resolveGraphScopedPublishDescriptor({ kind: 'update', options });
+    const graphUpdate = resolveGraphScopedPublishDescriptor({ kind: 'update', options, withoutChain: this.chain.chainId === 'none' });
     if (graphUpdate) {
       if (graphUpdate.expectedPackedKaId !== kaId) {
         throw new Error(
@@ -4853,7 +4852,7 @@ export class DKGPublisher implements Publisher {
                 : undefined,
               timestamp: new Date(),
               subGraphName: inherited.subGraphName,
-              authorAddress: inherited.authorAddress,
+              authorAddress: localOnlyUpdate ? inherited.authorAddress : options.precomputedUpdateAttestation!.authorAddress,
               assertionVersion: graphUpdate.scope.assertionVersion,
               publicTripleCount: graphUpdate.publicTripleCount,
               privateTripleCount: graphUpdate.privateTripleCount,
@@ -5075,6 +5074,57 @@ export class DKGPublisher implements Publisher {
     // no-op: zero catalog, full-quads stagingQuads, newByteSize=updateByteSize.
     const useEncryptedInlineUpdate = typeof options.encryptInlinePayload === 'function';
     const useCuratedUpdate = useEncryptedInlineUpdate && updateCatalogCommitment !== undefined;
+    if (!options.precomputedUpdateAttestation) {
+      throw new Error(
+        'Update rejected: on-chain update requires precomputedUpdateAttestation. ' +
+        'Sign UpdateAuthorAttestation(kaId, newMerkleRoot, authorAddress) off-band and pass the seal in this call.',
+      );
+    }
+    const updateSeal = options.precomputedUpdateAttestation;
+    const effectiveAuthorAddress = updateSeal.authorAddress;
+    const effectiveSchemeVersion = updateSeal.schemeVersion;
+    // Single source of truth for the "update rejected on chain" result shape,
+    // shared by the pre-staging owner check and the chain-submit path below so
+    // a definitive rejection returns one canonical failed PublishResult.
+    const buildFailedUpdateResult = async (): Promise<PublishResult> => ({
+      kaId,
+      ual: graphUpdate?.scope.ual ?? await this.resolveKaUal(kaId),
+      merkleRoot: kcMerkleRoot,
+      kaManifest: manifestEntries,
+      status: 'failed',
+      publicQuads: allSkolemizedQuads,
+    });
+    try {
+      await assertValidPrecomputedUpdateAttestation(
+        this.chain,
+        kaId,
+        kcMerkleRoot,
+        updateSeal,
+      );
+    } catch (attestErr) {
+      // Fail-closed contract: update() returns {status:'failed'} and mutates
+      // nothing when the chain has no updatable KA. This pre-staging owner
+      // check reads chain-truth (getKnowledgeAssetOwner -> ownerOf) BEFORE the
+      // chain-submit try/catch below, so an update against a non-existent KA
+      // reverts HERE and — before the rootless cutover moved this check ahead
+      // of staging — would escape update() as a throw instead of a failed
+      // result. Convert only the definitive "no updatable KA" class to a failed
+      // result; every authorization failure (wrong owner of an EXISTING KA ->
+      // KA_UPDATE_AUTHOR_NOT_OWNER, signer mismatch, or a missing-adapter-method
+      // config error) still throws, preserving reject-unauthorized-before-staging.
+      const errorName = extractV10UpdateRejectionName(attestErr);
+      if (!errorName || !PRE_STAGING_NO_UPDATABLE_KA_ERRORS.includes(errorName)) {
+        throw attestErr;
+      }
+      this.log.warn(
+        ctx,
+        `V10 update rejected pre-staging (${errorName}) for kaId=${kaId}: no updatable KA on chain`,
+      );
+      onPhase?.('chain:submit', 'end');
+      onPhase?.('chain', 'end');
+      return buildFailedUpdateResult();
+    }
+
     // Select the inline staging payload + the byteSize that gets priced/signed.
     // Curated update → the PUBLIC catalog N-quads + the catalog footprint
     // (THE BYTESIZE TRAP, §3: the core's parity check is vs `newByteSize`, which
@@ -5144,57 +5194,6 @@ export class DKGPublisher implements Publisher {
     const persistUpdateCatalogEntry = async (): Promise<void> => {
       if (useCuratedUpdate) await this.replaceCatalogEntry(contextGraphId, updateCatalogQuads);
     };
-
-    if (!options.precomputedUpdateAttestation) {
-      throw new Error(
-        'Update rejected: on-chain update requires precomputedUpdateAttestation. ' +
-        'Sign UpdateAuthorAttestation(kaId, newMerkleRoot, authorAddress) off-band and pass the seal in this call.',
-      );
-    }
-    const updateSeal = options.precomputedUpdateAttestation;
-    const effectiveAuthorAddress = updateSeal.authorAddress;
-    const effectiveSchemeVersion = updateSeal.schemeVersion;
-    // Single source of truth for the "update rejected on chain" result shape,
-    // shared by the pre-staging owner check and the chain-submit path below so
-    // a definitive rejection returns one canonical failed PublishResult.
-    const buildFailedUpdateResult = async (): Promise<PublishResult> => ({
-      kaId,
-      ual: graphUpdate?.scope.ual ?? await this.resolveKaUal(kaId),
-      merkleRoot: kcMerkleRoot,
-      kaManifest: manifestEntries,
-      status: 'failed',
-      publicQuads: allSkolemizedQuads,
-    });
-    try {
-      await assertValidPrecomputedUpdateAttestation(
-        this.chain,
-        kaId,
-        kcMerkleRoot,
-        updateSeal,
-      );
-    } catch (attestErr) {
-      // Fail-closed contract: update() returns {status:'failed'} and mutates
-      // nothing when the chain has no updatable KA. This pre-staging owner
-      // check reads chain-truth (getKnowledgeAssetOwner -> ownerOf) BEFORE the
-      // chain-submit try/catch below, so an update against a non-existent KA
-      // reverts HERE and — before the rootless cutover moved this check ahead
-      // of staging — would escape update() as a throw instead of a failed
-      // result. Convert only the definitive "no updatable KA" class to a failed
-      // result; every authorization failure (wrong owner of an EXISTING KA ->
-      // KA_UPDATE_AUTHOR_NOT_OWNER, signer mismatch, or a missing-adapter-method
-      // config error) still throws, preserving reject-unauthorized-before-staging.
-      const errorName = extractV10UpdateRejectionName(attestErr);
-      if (!errorName || !PRE_STAGING_NO_UPDATABLE_KA_ERRORS.includes(errorName)) {
-        throw attestErr;
-      }
-      this.log.warn(
-        ctx,
-        `V10 update rejected pre-staging (${errorName}) for kaId=${kaId}: no updatable KA on chain`,
-      );
-      onPhase?.('chain:submit', 'end');
-      onPhase?.('chain', 'end');
-      return buildFailedUpdateResult();
-    }
 
     // P-1 review (iter-2): `chain:writeahead:start` fires from inside
     // the V10 adapter via `onBroadcast` — i.e. AFTER allowance +
