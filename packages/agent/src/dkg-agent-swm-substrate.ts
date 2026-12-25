@@ -464,6 +464,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     // holders: ask for one bounded fetch. Startup rehydration subscribes
     // through here too. The request is O(1) and does its checks detached.
     this.requestOnDemandAgentsPhonebook(contextGraphId, 'subscribe');
+    this.requestListedMemberJoin(contextGraphId); // A member added by wallet address joins by itself (#2862).
     return subscription;
   }
 

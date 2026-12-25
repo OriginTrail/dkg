@@ -505,7 +505,7 @@ export const PATH_TRIGGERS = Object.freeze([
     // packages/chain/test/context-graph-authority-rpc-site-census.unit.test.ts
     // reads these sources and asserts their authority RPC call sites.
     patterns: [
-      /^packages\/agent\/src\/dkg-agent-(?:cg-registry|context-graph|join|lifecycle|query)\.ts$/,
+      /^packages\/agent\/src\/dkg-agent-(?:cg-registry|context-graph|join|lifecycle|listed-member-join|query)\.ts$/,
       /^packages\/agent\/src\/remote-query-handler\.ts$/,
       /^packages\/publisher\/src\/workspace-handler\.ts$/,
       /^packages\/cli\/src\/daemon\/routes\/(?:memory|query-catalog)\.ts$/,

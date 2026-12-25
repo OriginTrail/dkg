@@ -65,6 +65,14 @@ If the graph is unknown or empty, inspect read authority, peer reachability, sub
 
 An open subscription is not an invitation to a private graph. The graph's curator manages agent membership and publication authority. Use the installed CLI's `context-graph request-join`, `join-requests`, and `approve-join` flow with the exact graph and curator peer ID, or have the authorized curator add the required agent address. Inspect each command's `--help` before supplying its required identity/signature options.
 
+An agent that the curator added by wallet address only has to subscribe, once the change is on chain:
+
+```bash
+dkg subscribe "$CG"
+```
+
+Its node then looks for the curator's node, checks a signature by the wallet that the graph ID names, and sends the join request by itself. The curator's node approves it at once, because the agent is on the list. The node sends nothing by itself when the graph has changed owner, when its ID names no wallet, or when a join request for it already exists. It also cannot find a curator's node that runs an earlier version or is offline. The node log then says what is missing, and tries again for as long as the subscription exists. Use `request-join` with the curator's peer ID in those cases.
+
 Prove that the invited agent can read the intended graph and an uninvited agent cannot. Agent addresses, peer IDs, node profiles, and payer wallets are different identifiers. Hosting knowledge does not by itself grant an agent permission to read it.
 
 ## Completion

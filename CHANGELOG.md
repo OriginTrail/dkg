@@ -155,6 +155,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
   answer. Before, all of them had to. With fewer answers it is a 503 with the
   code `RPC_ENDPOINT_MAJORITY_UNAVAILABLE`, and a publish job tries again
   later. (#4414)
+- A member that a curator added to a private context graph by wallet address
+  now receives the graph after subscribing, without a join request by hand.
+  Its node finds the curator's node, which proves itself with a signature by
+  the wallet in the graph's id, and joins by itself. Before, the subscription
+  succeeded and nothing arrived. Both nodes need this version. For a graph
+  that changed owner, or whose id names no wallet, use `request-join` as
+  before. (#2862)
 
 ### Documentation
 
