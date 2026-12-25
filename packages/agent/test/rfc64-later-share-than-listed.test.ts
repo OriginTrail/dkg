@@ -1,0 +1,239 @@
+/**
+ * An author's list that is older than what a node holds. After an unpublished
+ * share has expired, the next share of its name has the same asset and version,
+ * and until the author has signed a new list, other nodes hand the old one back.
+ *
+ * Real: author signatures, inventory, catalog producer, the receiver with its
+ * applied head, and the stores. Transport reads are in the process.
+ */
+import {
+  assertSignedAuthorCatalogHeadEnvelopeV1, computeSwmAuthorInventoryScopeDigestV1, contextGraphAssertionUri, contextGraphMetaUri,
+  contextGraphSharedMemoryMetaUri, deriveCanonicalGraphScopedAuthorSealPlacementV1, parseAssertionSealQuads,
+  type AssertionCoordinateV1, type AuthorCatalogScopeV1, type CanonicalGraphScopedAuthorSealV1, type SwmAuthorInventoryScopeV1, type TimestampMsV1,
+} from '@origintrail-official/dkg-core';
+import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
+import type { Quad } from '@origintrail-official/dkg-storage';
+import { describe, expect, it, vi } from 'vitest';
+
+import type { DKGAgent } from '../src/index.js';
+import type { Rfc64PersistenceV1 } from '../src/rfc64/persistence-v1.js';
+import {
+  Rfc64PublicCatalogNativeReceiverV1, type Rfc64PublicCatalogNativeReceiverOptionsV1,
+} from '../src/rfc64/public-catalog-native-receiver-v1.js';
+import {
+  AUTHOR, AUTHOR_WALLET, CONTEXT_GRAPH_ID, NATIVE_DEPLOYMENT, NETWORK_ID, PROJECTION_QUADS,
+  authorSealV1, bootstrapConfigV1, seedDurableWorkspaceAssetV1, startRepairAgentV1,
+} from './support/rfc64-local-catalog-repair-fixture.js';
+
+const SCOPE = Object.freeze({ networkId: NETWORK_ID, contextGraphId: CONTEXT_GRAPH_ID,
+  governanceChainId: null, governanceContractAddress: null, ownershipTransitionDigest: null,
+  subGraphName: null, authorAddress: AUTHOR, era: '0', bucketCount: '1',
+}) as AuthorCatalogScopeV1;
+const INVENTORY_SCOPE = { networkId: NETWORK_ID, contextGraphId: CONTEXT_GRAPH_ID, governanceChainId: null,
+  governanceContractAddress: null, ownershipTransitionDigest: null, subGraphName: null, authorAddress: AUTHOR, era: '0',
+} as SwmAuthorInventoryScopeV1;
+const INVENTORY = computeSwmAuthorInventoryScopeDigestV1(INVENTORY_SCOPE);
+const GRAPH = `did:dkg:context-graph:${CONTEXT_GRAPH_ID}/_shared_memory/${AUTHOR}/1`;
+const OTHER_GRAPH = `${GRAPH.slice(0, -1)}2`;
+const META = contextGraphMetaUri(CONTEXT_GRAPH_ID);
+const NAME = contextGraphAssertionUri(CONTEXT_GRAPH_ID, AUTHOR, 'repair-name');
+/** The list has the author's seal at a place of its own. */
+const LISTED = deriveCanonicalGraphScopedAuthorSealPlacementV1({
+  contextGraphId: CONTEXT_GRAPH_ID, subGraphName: null, authorAddress: AUTHOR, assertionCoordinate: 'repair-name' as AssertionCoordinateV1,
+});
+const EXPIRES = '1893456000000' as TimestampMsV1;
+const persistenceOf = (agent: DKGAgent) => (agent as unknown as { rfc64PersistenceV1: Rfc64PersistenceV1 }).rfc64PersistenceV1;
+
+type Share = Readonly<{ text: string; hour: number; version?: string }>;
+type Announcement = Parameters<Rfc64PublicCatalogNativeReceiverV1['synchronizeBoundedPublicRootCatalog']>[1];
+/** The name's first share, and the one made under the same name after it had expired. */
+const OLD: Share = { text: 'old', hour: 1 };
+const NEW: Share = { text: 'new', hour: 3 };
+/** The hours are a day after the times that the shared test data uses, so that they come after those. */
+const at = (hour: number, minute = 0) => `2026-07-20T0${hour}:${minute}0:00.000Z`;
+const textRow = (text: string): Quad => ({ subject: 'https://example.org/alice', predicate: 'https://schema.org/description', object: `"${text}"`, graph: '' });
+
+/** What a node has of the name after `share`: the content, the head and the author's seal. */
+async function hold(agent: DKGAgent, share: Share) {
+  const quads = [...PROJECTION_QUADS, textRow(share.text)];
+  const seal = { ...await authorSealV1(1n, share.version ?? '1', quads), assertionFinalizedAt: at(share.hour) } as CanonicalGraphScopedAuthorSealV1;
+  await expire(agent);
+  await agent.store.insert(quads.map(quad => ({ ...quad, graph: GRAPH })));
+  return seedDurableWorkspaceAssetV1(agent, 'name', 1n, 'public', {
+    quads, seal, shareOperationId: `share-${share.text}-${share.hour}`, sharedAt: new Date(at(share.hour, 1)),
+  });
+}
+
+/** The end of a share: its content, its records in shared memory and its seal. */
+async function expire(agent: DKGAgent) {
+  await agent.store.dropGraph(GRAPH);
+  await agent.store.deleteByPattern({ graph: META, subject: NAME });
+  await agent.store.dropGraph(contextGraphSharedMemoryMetaUri(CONTEXT_GRAPH_ID));
+}
+
+/** The text a node has under the name, and the hour of the seal that came with the list. */
+async function holding(agent: DKGAgent) {
+  const text = await agent.store.query(`SELECT ?t WHERE { GRAPH <${GRAPH}> { ?s <https://schema.org/description> ?t } }`);
+  const rows = await agent.store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${LISTED.metaGraph}> { ?s ?p ?o . FILTER(?s = <${LISTED.subject}>) } }`);
+  const seal = rows.type === 'quads' && rows.quads.length > 0 ? parseAssertionSealQuads(rows.quads, LISTED.subject) : undefined;
+  return {
+    text: text.type === 'bindings' ? text.bindings.map(({ t }) => t) : [],
+    listed: seal === undefined ? undefined : new Date(seal.finalizedAtIso).toISOString(),
+  };
+}
+const has = (share: Share, listed?: Share) => ({ text: [`"${share.text}"`], listed: listed && at(listed.hour) });
+
+/** The author, and the list as it was after each step. */
+async function lists() {
+  const agent = await startRepairAgentV1({
+    name: 'older-list-author', bootstrap: bootstrapConfigV1(undefined, false),
+    autoPublish: { peers: [], catalogIssuerDelegationExpiresAt: EXPIRES },
+    beforeStart: (starting) => { vi.spyOn(starting, 'getCustodialAgentPrivateKey').mockReturnValue(AUTHOR_WALLET.privateKey); },
+  });
+  const delivered = vi.spyOn(agent, 'deliverRfc64CatalogHeadV1');
+  const list = async (): Promise<Announcement> => {
+    await agent.reconcileRfc64PublicCatalogFromSwmInventoryV1({ contextGraphId: CONTEXT_GRAPH_ID, authorAddress: AUTHOR });
+    return delivered.mock.calls.at(-1)![0].announcement;
+  };
+  const record = async (asset: Awaited<ReturnType<typeof seedDurableWorkspaceAssetV1>>) => {
+    expect(await agent.recordRfc64SwmAuthorInventoryShadowV1({
+      contextGraphId: CONTEXT_GRAPH_ID, assertionCoordinate: asset.assertionCoordinate,
+      lifecycleAgentAddress: AUTHOR, shareOperationId: asset.shareOperationId,
+    })).toMatchObject({ status: 'applied' });
+    return list();
+  };
+  return {
+    agent,
+    share: async (share: Share) => record(await hold(agent, share)),
+    /** Another asset of the author joins the list. */
+    shareOther: async () => record(await seedDurableWorkspaceAssetV1(agent, 'other', 2n)),
+    withoutName: async () => {
+      const { rows } = persistenceOf(agent).swmAuthorInventory.readSwmAuthorInventorySnapshotV1(INVENTORY, AUTHOR)!;
+      const expectedRow = rows.find(({ kaUal }) => kaUal.endsWith('/1'))!;
+      expect(await agent.removeRfc64SwmAuthorInventoryRowV1({ contextGraphId: CONTEXT_GRAPH_ID, scope: INVENTORY_SCOPE, expectedRow }))
+        .toMatchObject({ status: 'applied' });
+      return list();
+    },
+  };
+}
+
+type Barrier = Rfc64PublicCatalogNativeReceiverOptionsV1['beforeAppliedHeadCommit'];
+async function receiving(author: DKGAgent, name: string) {
+  const agent = await startRepairAgentV1({ name });
+  const source = persistenceOf(author);
+  const target = persistenceOf(agent);
+  const readObject = (objectDigest: Parameters<typeof source.controlObjects.getVerifiedObjectByDigest>[0]['objectDigest']) =>
+    source.controlObjects.getVerifiedObjectByDigest({ objectDigest, verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1 });
+  const receive = (announcement: Announcement, beforeAppliedHeadCommit?: Barrier) => new Rfc64PublicCatalogNativeReceiverV1({
+    headTransport: { fetchCatalogHead: async (_peer, { catalogHeadObjectDigest }) => {
+      const found = await readObject(catalogHeadObjectDigest);
+      if (found === null) return null;
+      assertSignedAuthorCatalogHeadEnvelopeV1(found.envelope);
+      return { envelope: found.envelope, issuerSignature: found.issuerSignature };
+    } },
+    contentTransport: {
+      fetchCatalogObject: async (_peer, request) => readObject(request.targetObjectDigest),
+      fetchKaBundle: async (_peer, request) => source.kaBundles.readKaBundleByDigest(request.blobDigest),
+    },
+    controlObjects: target.controlObjects, inventory: target.inventory, kaBundles: target.kaBundles,
+    store: agent.store, beforeAppliedHeadCommit,
+  }).synchronizeBoundedPublicRootCatalog('in-process-author', announcement, SCOPE, NATIVE_DEPLOYMENT);
+  return { agent, receive };
+}
+
+describe('a list from before the share that a node holds', () => {
+  it('leaves the later share alone when the same list comes again, and the next list takes over', async () => {
+    const author = await lists();
+    const oldList = await author.share(OLD);
+    const node = await receiving(author.agent, 'same-list-again');
+    await node.receive(oldList);
+    expect(await holding(node.agent)).toEqual(has(OLD, OLD));
+
+    await hold(node.agent, NEW);
+    await expect(node.receive(oldList)).resolves.toMatchObject({ appliedHeadStatus: 'existing', inventoryRowCount: 1 });
+    expect(await holding(node.agent)).toEqual(has(NEW, OLD));
+
+    const newList = await author.share(NEW);
+    await node.receive(newList);
+    expect(await holding(node.agent)).toEqual(has(NEW, NEW));
+    // The same list again still repairs what the node has lost.
+    await node.agent.store.dropGraph(GRAPH);
+    await node.receive(newList);
+    expect(await holding(node.agent)).toEqual(has(NEW, NEW));
+  }, 60_000);
+
+  it('applies the rest of an older list that the node has not seen yet', async () => {
+    const author = await lists();
+    const first = await author.share(OLD);
+    const second = await author.shareOther();
+    const node = await receiving(author.agent, 'older-list');
+    await hold(node.agent, NEW);
+    for (const [list, inventoryRowCount] of [[first, 1], [second, 2]] as const) {
+      await expect(node.receive(list)).resolves.toMatchObject({ appliedHeadStatus: 'applied', inventoryRowCount });
+      expect(await holding(node.agent)).toEqual(has(NEW));
+    }
+    expect(await node.agent.store.countQuads(OTHER_GRAPH)).toBe(PROJECTION_QUADS.length);
+  }, 60_000);
+
+  it('leaves a newer version alone', async () => {
+    const author = await lists();
+    const oldList = await author.share(NEW);
+    const node = await receiving(author.agent, 'newer-version');
+    const second = { text: 'second', hour: 1, version: '2' };
+    await hold(node.agent, second);
+    await node.receive(oldList);
+    expect(await holding(node.agent)).toEqual(has(second));
+  }, 60_000);
+
+  it('brings a node from the old share to the listed one, whether a member or a second one with the same wallet', async () => {
+    const author = await lists();
+    const newList = await author.share(NEW);
+    const node = await receiving(author.agent, 'only-the-old-share');
+    await hold(node.agent, OLD);
+    await node.receive(newList);
+    expect(await holding(node.agent)).toEqual(has(NEW, NEW));
+  }, 60_000);
+
+  it('writes the listed content where the head names a later share without its content', async () => {
+    const author = await lists();
+    const oldList = await author.share(OLD);
+    const node = await receiving(author.agent, 'head-without-content');
+    await hold(node.agent, NEW);
+    await node.agent.store.insert([{ ...textRow('something else'), graph: GRAPH }]);
+    await node.receive(oldList);
+    expect(await holding(node.agent)).toEqual(has(OLD, OLD));
+  }, 60_000);
+
+  it('does not end the later share when the row leaves the list, but ends the listed one', async () => {
+    const author = await lists();
+    const oldList = await author.share(OLD);
+    const [later, same] = [await receiving(author.agent, 'later-share'), await receiving(author.agent, 'listed-share')];
+    await later.receive(oldList);
+    await same.receive(oldList);
+    await hold(later.agent, NEW);
+    const emptyList = await author.withoutName();
+
+    await expect(later.receive(emptyList)).resolves.toMatchObject({ appliedHeadStatus: 'applied', inventoryRowCount: 0, removedRowCount: 0 });
+    expect(await holding(later.agent)).toEqual(has(NEW, OLD));
+    await expect(same.receive(emptyList)).resolves.toMatchObject({ appliedHeadStatus: 'applied', inventoryRowCount: 0, removedRowCount: 1 });
+    expect(await holding(same.agent)).toEqual({ text: [], listed: undefined });
+  }, 60_000);
+
+  it('leaves the later share out when a list that could not be applied is taken back', async () => {
+    const author = await lists();
+    await author.share(OLD);
+    const list = await author.shareOther();
+    const node = await receiving(author.agent, 'taken-back');
+    await hold(node.agent, NEW);
+    const latest = { text: 'latest', hour: 5 };
+    let inBetween: unknown;
+    await expect(node.receive(list, async () => {
+      inBetween = [await holding(node.agent), await node.agent.store.hasGraph(OTHER_GRAPH)];
+      await hold(node.agent, latest);
+      throw new Error('not now');
+    })).rejects.toThrow();
+    expect(inBetween).toEqual([has(NEW), true]);
+    expect(await holding(node.agent)).toEqual(has(latest));
+    expect(await node.agent.store.hasGraph(OTHER_GRAPH)).toBe(false);
+  }, 60_000);
+});

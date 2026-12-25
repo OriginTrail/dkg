@@ -4,6 +4,7 @@ import {
   assertSafeIri,
   contextGraphLayerUri,
   contextGraphMetaUri,
+  encodeCanonicalCgSharedPublicRootProjectionV1,
   parseDeterministicKnowledgeAssetUal,
   readVerifiedCatalogSealBindingV1,
   type DecimalU64V1,
@@ -25,6 +26,7 @@ import {
 import { ethers } from 'ethers';
 
 import { resolveConfirmedGraphScopedVm } from '../confirmed-graph-scoped-vm-resolver.js';
+import { listedContentOfKeptRowV1 } from '../internal/later-share-than-listed.js';
 import {
   materializeVerifiedGraphScopedAsset,
   type VerifiedGraphScopedAsset,
@@ -35,6 +37,7 @@ import type {
   FinalizedVmMaterializerV1,
   FinalizedVmTransactionalMaterializerV1,
 } from './finalized-vm-runtime-v1.js';
+import { readBackHoldsProjectionV1 } from './projection-store-read-back-v1.js';
 
 const POST_READ_DIGEST_DOMAIN_V1 = ethers.toUtf8Bytes(
   'OT-RFC-64:finalized-vm-post-read:v1\0',
@@ -151,7 +154,7 @@ export function createFinalizedVmStoreMaterializerV1(
       identity.kaNumber,
       subGraphName,
     );
-    const graphlessProjection = await readExactGraphPaged(store, swmGraph, {
+    const graphlessProjection = listedContentOfKeptRowV1(request.placement.sealBinding) ?? await readExactGraphPaged(store, swmGraph, {
       expectedQuadCount: publicTripleCount,
       maxQuadCount: publicTripleCount,
       maxNQuadsBytes:
@@ -283,7 +286,7 @@ export function createFinalizedVmStoreMaterializerV1(
         queryOptions: { source: 'rfc64-finalized-vm-post-read' },
       });
       assertProjectionRoot(postRead, privateMerkleRoot, request.candidate.assertionRoot);
-      if (quadsToNQuads(postRead) !== quadsToNQuads(graphlessProjection)) {
+      if (!sameTriples(postRead, graphlessProjection)) {
         throw new Error('finalized VM post-read differs from the verified catalog projection');
       }
       if (
@@ -442,6 +445,11 @@ function storeStateIdentityV1(
   return ethers.keccak256(ethers.toUtf8Bytes(lines.join('\n'))).toLowerCase();
 }
 
+/** The store may return triples in another order, and a term in its own spelling, than a list has them. */
+function sameTriples(stored: readonly Quad[], expected: readonly Quad[]): boolean {
+  return readBackHoldsProjectionV1(encodeCanonicalCgSharedPublicRootProjectionV1(expected), stored);
+}
+
 async function hasExactFinalizedMaterialization(
   store: TripleStore,
   asset: VerifiedGraphScopedAsset,
@@ -460,7 +468,7 @@ async function hasExactFinalizedMaterialization(
   } catch {
     return false;
   }
-  if (quadsToNQuads(currentProjection) !== quadsToNQuads(graphlessProjection)) {
+  if (!sameTriples(currentProjection, graphlessProjection)) {
     return false;
   }
   const result = await store.query(`
