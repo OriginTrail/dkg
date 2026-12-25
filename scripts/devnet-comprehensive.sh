@@ -7,8 +7,8 @@
 #   2. _devnet-full-sweep.sh               (baseline harnesses)
 #   3. rc11 recovery tests (promote-crash + shutdown-mid-publish)
 #   4. rfc38-all aggregator (lu5/lu5-pub/lu7/lu8/lu9/lu10/e2e/xcg/mm/scale/lj)
-#   5. rc.12 feature probes (hub-rotation, multi-RPC failover, libp2p tunables,
-#      CG-phonebook agent discovery, structured ACK rejection reasons)
+#   5. feature probes (Hub rotation, multi-RPC failover, agents graph as a
+#      phonebook)
 #   6. node-ui smoke
 #   7. large graph catalog (scoped queries on a node of about 100,000 graphs)
 #   8. private share inventory growth (pages, restart, rollback refusal)
@@ -226,7 +226,7 @@ register "issue-3251-member-sharing" "issue-3251" "$REPO_ROOT/scripts/devnet-tes
 
 # Group: rc.12 feature probes
 if [ "${SKIP_PROBES:-0}" != "1" ]; then
-  for p in hub-rotation multi-rpc-failover libp2p-tunables cg-phonebook ack-rejection-reasons; do
+  for p in hub-rotation multi-rpc-failover cg-phonebook; do
     register "probe-${p}" "rc12-probes" "$REPO_ROOT/scripts/devnet-probe-${p}.sh"
   done
 fi

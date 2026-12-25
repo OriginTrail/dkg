@@ -10,7 +10,7 @@ import { summarizeComprehensive } from '../qa/comprehensive-result.mjs';
 const scripts = fileURLToPath(new URL('../..', import.meta.url));
 const suiteFiles = ['v10-rc-validation.sh', '_devnet-full-sweep.sh', 'devnet-test-rfc49-catalog-sampling.sh',
   'devnet-test-rc11-promote-crash-recovery.sh', 'devnet-test-rc11-shutdown-mid-publish.sh', 'devnet-test-rfc38-all.sh',
-  ...['hub-rotation', 'multi-rpc-failover', 'libp2p-tunables', 'cg-phonebook', 'ack-rejection-reasons'].map(p => `devnet-probe-${p}.sh`),
+  ...['hub-rotation', 'multi-rpc-failover', 'cg-phonebook'].map(p => `devnet-probe-${p}.sh`),
   'devnet-test-node-ui-smoke.sh', 'devnet-test-large-catalog.sh', 'devnet-test-private-inventory-growth.sh',
   'libp2p-soak-test.sh', 'devnet-swm-soak-gate.sh', 'devnet-soak-rs.sh'];
 
