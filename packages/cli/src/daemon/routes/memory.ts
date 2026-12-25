@@ -76,6 +76,7 @@ import {
   recordSwmCatchupPeerOutcome,
   swmCatchupPeerSelector,
   swmCatchupResultFromInserted,
+  swmNobodyAskedHint,
   uniquePeerIds,
   type SwmCatchupDetailedResult,
 } from './shared-memory-catchup-peers.js';
@@ -712,7 +713,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
       durableInsertedTriples: number;
     };
     const perCgLegs: PerCgLeg[] = [];
-    let hint: string | undefined;
+    const hints: string[] = [];
     for (const cgId of cgIds) {
       const canUseSharedMemory = includeSharedMemory
         && await canUseSharedMemoryForContextGraph(cgId);
@@ -727,10 +728,11 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
         });
         continue;
       }
-      // Only the owner's peer serves a private graph's shared memory: find it before the peers are chosen.
-      if (canUseSharedMemory) {
+      // Only the owner's peer serves a private graph's shared memory: find it before the peers are chosen,
+      // unless the caller has chosen one.
+      if (canUseSharedMemory && !peerIdParam) {
         await withTimeout(Promise.resolve(agent.connectPrivateGraphOwner?.(cgId)), PER_PEER_SWM_BUDGET_MS, `Owner lookup for ${cgId}`)
-          .catch(() => undefined);
+          .catch((err: any) => console.warn(`[shared-memory] catch-up goes on without the owner's peer: ${err?.message ?? String(err)}`));
       }
       const baseCandidatePeers = await candidatePeersForContextGraph(cgId);
       // An explicit peerId is an operator-directed bounded probe. libp2p's identify-backed peerStore can lag a live
@@ -749,8 +751,13 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
             ownerPeerIds: await swmCatchupOwnerPeerIds(agent, cgId),
           }).selectedPeers
         : [];
-      if (canUseSharedMemory && swmSelectedPeers.length === 0 && privateCuratorPeerIds?.length) {
-        hint = `Nobody could be asked for the shared memory of "${cgId}": no peer of the private graph's owner is connected.`;
+      // An empty list stands for the owner's own node, which asks nobody.
+      if (canUseSharedMemory && swmSelectedPeers.length === 0 && (privateCuratorPeerIds
+        ? privateCuratorPeerIds.length > 0
+        : await agent.isPrivateContextGraph(cgId).catch(() => false))) {
+        hints.push(swmNobodyAskedHint({
+          contextGraphId: cgId, namedPeerId: peerIdParam, ownerPeerIds: privateCuratorPeerIds, connectedPeerIds: connectedPeerIds(),
+        }));
       }
       const durableSelectedPeers = includeDurable
         ? uniquePeerIds(baseCandidatePeers).filter((peerId) => !unsupportedPeers.has(peerId))
@@ -1090,7 +1097,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
       ...(durableOutcome.errorBody ?? {}),
       contextGraphIds: cgIds,
       peersAttempted: perPeerAggregate.size,
-      ...(hint ? { hint } : {}),
+      ...(hints.length > 0 ? { hint: hints.join(' ') } : {}),
       includeSharedMemory,
       includeDurable,
       ...(durableOutcome.complete !== undefined ? { durableComplete: durableOutcome.complete } : {}),

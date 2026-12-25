@@ -1209,8 +1209,8 @@ describe('POST /api/shared-memory/catchup durable leg', () => {
       };
     }
 
-    async function catchup(cgId: string, agent: Record<string, any>) {
-      const { ctx, res } = buildCatchupCtx({ contextGraphId: cgId, hostCatchupFallback: false }, agent);
+    async function catchup(cgId: string | string[], agent: Record<string, any>, options: Record<string, unknown> = {}) {
+      const { ctx, res } = buildCatchupCtx({ contextGraphId: cgId, hostCatchupFallback: false, ...options }, agent);
       await handleMemoryRoutes(ctx);
       expect(res.statusCode).toBe(200);
       return JSON.parse(res.body);
@@ -1259,6 +1259,62 @@ describe('POST /api/shared-memory/catchup durable leg', () => {
       expect(agent.syncSharedMemoryFromPeerDetailed).not.toHaveBeenCalled();
       expect(body).toMatchObject({ ok: true, peersAttempted: 0, totalInsertedTriples: 0, results: [] });
       expect(body.hint).toMatch(/no peer of the private graph's owner is connected/);
+    });
+
+    it('names every graph for which nobody could be asked', async () => {
+      const agent = memberAgent({ connected: ['private-core'], owner: ['private-owner'], pull: () => ({ insertedTriples: 0 }) });
+      const body = await catchup([graph('away-1'), graph('away-2')], agent);
+      expect(body.hint).toContain(graph('away-1'));
+      expect(body.hint).toContain(graph('away-2'));
+    });
+
+    it('says why nobody was asked when the owner\'s peer is not known, or does not support the sync', async () => {
+      const unknown = memberAgent({ connected: ['private-core'], pull: () => ({ insertedTriples: 0 }) });
+      const silent = memberAgent({ connected: ['private-owner'], owner: ['private-owner'], pull: () => ({ insertedTriples: 0 }) });
+      for (const agent of [unknown, silent]) agent.getPeerProtocols.mockResolvedValue(['/another/protocol']);
+      expect((await catchup(graph('unknown-owner'), unknown)).hint)
+        .toMatch(/peer of the private graph's owner is not known, and no connected peer supports the sync/);
+      expect((await catchup(graph('silent-owner'), silent)).hint)
+        .toMatch(/connected peer of the private graph's owner does not support the sync/);
+    });
+
+    it('gives no hint for a public graph, or on the owner\'s own node', async () => {
+      const open = memberAgent({ connected: ['private-core'], pull: () => ({ insertedTriples: 0 }) });
+      open.isPrivateContextGraph.mockResolvedValue(false);
+      open.getPeerProtocols.mockResolvedValue(['/another/protocol']);
+      expect(await catchup(graph('open'), open)).not.toHaveProperty('hint');
+      const own = memberAgent({ connected: ['private-core'], pull: () => ({ insertedTriples: 0 }) });
+      own.resolveCuratorPeerIdsForCg.mockResolvedValue({ curatorIsLocal: true, peerIds: [] });
+      expect(await catchup(graph('own'), own)).not.toHaveProperty('hint');
+    });
+
+    it('asks a peer the caller names without looking for the owner, and says when it is not the owner\'s', async () => {
+      const agent = memberAgent({
+        connected: ['private-core', 'private-owner'], owner: ['private-owner'], pull: () => ({ insertedTriples: 3 }),
+      });
+      const body = await catchup(graph('named'), agent, { peerId: 'private-owner' });
+      expect(body).toMatchObject({ ok: true, totalInsertedTriples: 3 });
+      expect(body).not.toHaveProperty('hint');
+      const other = await catchup(graph('named'), agent, { peerId: 'private-core' });
+      expect(other.hint).toMatch(/the peer private-core does not belong to the private graph's owner/);
+      expect(other.hint).not.toMatch(/connected/);
+      expect(agent.connectPrivateGraphOwner).not.toHaveBeenCalled();
+    });
+
+    it('goes on, with a line in the log, when the owner is not found in time', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const agent = memberAgent({
+          connected: ['private-core'],
+          connectPrivateGraphOwner: () => new Promise(() => undefined),
+          pull: () => ({ insertedTriples: 0, notAsked: NOT_ASKED }),
+        });
+        const body = await catchup(graph('slow'), agent, { perPeerBudgetMs: 1_000 });
+        expect(body.results).toMatchObject([{ peerId: 'private-core', swmError: NOT_ASKED }]);
+        expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/without the owner's peer: Owner lookup for .*private-slow timed out/));
+      } finally {
+        warn.mockRestore();
+      }
     });
   });
 
