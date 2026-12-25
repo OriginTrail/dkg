@@ -8,8 +8,8 @@
  * it then replaces (`replaceConfigFile`), so a full disk or a process that ends halfway does not leave it cut off; only
  * a file that cannot be replaced is still written in place.
  */
-import { access, chmod, chown, constants, open, readlink, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { access, chmod, chown, constants, open, readdir, readlink, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 
 /** The last save to start: the next one runs once it is done. */
 let last: Promise<unknown> = Promise.resolve();
@@ -22,6 +22,24 @@ export function inConfigSaveTurn<T>(save: () => Promise<T>): Promise<T> {
   const turn = last.then(save, save);
   last = turn.catch(() => undefined);
   return turn;
+}
+
+/** The name of the file a save writes beside config.json: `replaceConfigFile`'s, and the one setup's save makes. */
+const CONFIG_PART_NAME = /^config\.json\.tmp\.\d+\.[0-9a-z]+$/;
+
+/**
+ * Remove from the node's folder the files that saves of config.json left there when their process was killed: regular
+ * files of the name a save gives them that are over an hour old, so that none a save is still writing is taken. The
+ * config itself and every other file stay. Never fails: what cannot be listed or removed is left.
+ */
+export async function removeConfigLeftovers(home: string): Promise<void> {
+  const entries = await readdir(home, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isFile() || !CONFIG_PART_NAME.test(entry.name)) continue;
+    const file = join(home, entry.name);
+    const writtenAt = await stat(file).then((held) => held.mtimeMs, () => undefined);
+    if (writtenAt !== undefined && Date.now() - writtenAt > 60 * 60_000) await unlink(file).catch(() => undefined);
+  }
 }
 
 /** A file's owner, group and permissions. */
