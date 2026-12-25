@@ -4455,12 +4455,15 @@ export class DKGPublisher implements Publisher {
    * `publish()` applies. Conflicting or invalid stored policy rows (e.g. an
    * interrupted converge) fail closed to 'ownerOnly' — mirroring the access
    * handler, which denies on invalid explicit policy rather than serving.
+   *
+   * An update by a new owner starts with that owner's settings.
    */
   private async resolveGraphScopedUpdateAccessMeta(
     metaGraph: string,
     kaUal: string,
     options: UpdateOptions,
     hasPrivateContent: boolean,
+    signer: string | undefined,
   ): Promise<{
     accessPolicy: 'public' | 'ownerOnly' | 'allowList';
     publisherPeerId: string;
@@ -4469,16 +4472,20 @@ export class DKGPublisher implements Publisher {
     const DKG_ONT = 'http://dkg.io/ontology/';
     const safeUal = assertSafeIri(kaUal);
     const existing = await this.store.query(
-      `SELECT ?policy ?peer ?allowed WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
+      `SELECT ?policy ?peer ?allowed ?author WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
         { <${safeUal}> <${DKG_ONT}accessPolicy> ?policy }
         UNION { <${safeUal}> <${DKG_ONT}publisherPeerId> ?peer }
         UNION { <${safeUal}> <${DKG_ONT}allowedPeer> ?allowed }
+        UNION { <${safeUal}> <http://www.w3.org/ns/prov#wasAttributedTo> ?author }
       } }`,
     );
     const storedPolicies = new Set<string>();
     const storedPeerIds = new Set<string>();
     const storedAllowedPeers = new Set<string>();
-    if (existing.type === 'bindings') {
+    const authors = (existing.type === 'bindings' ? existing.bindings : [])
+      .flatMap(row => /^did:dkg:agent:(0x[0-9a-f]{40})$/i.exec(row['author'] ?? '')?.[1]?.toLowerCase() ?? []);
+    const byNewOwner = signer !== undefined && authors.length > 0 && !authors.includes(signer.toLowerCase());
+    if (existing.type === 'bindings' && !byNewOwner) {
       for (const row of existing.bindings) {
         const policy = stripSparqlLiteral(row['policy']);
         if (policy) storedPolicies.add(policy);
@@ -4712,6 +4719,7 @@ export class DKGPublisher implements Publisher {
         graphUpdate.scope.ual,
         options,
         graphUpdate.privateTripleCount > 0,
+        localOnlyUpdate ? undefined : options.precomputedUpdateAttestation?.authorAddress,
       );
     } else {
       kaMap = skolemizeByEntity(quads);

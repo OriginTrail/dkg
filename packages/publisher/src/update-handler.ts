@@ -628,10 +628,9 @@ export class UpdateHandler {
     }
     const prior = await this.readGraphScopedMetadata(metaGraph, graphUpdate.scope.ual);
     // An update replaces content but must inherit access control, publisher and
-    // sub-graph identity from the already-synced KA. Its author is whoever owned
-    // the KA then, as the chain's event says. Applying it without the V2 label
-    // row would invent those security attributes from gossip. Defer instead;
-    // normal durable sync supplies the authoritative metadata and graph together.
+    // sub-graph identity from the already-synced KA (sub-graph only, when it is by
+    // a new owner). Without the V2 label row nothing is known to inherit. Defer
+    // instead; durable sync supplies the authoritative metadata and graph together.
     if (
       prior.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION
       || prior.assertionVersion === undefined
@@ -675,17 +674,21 @@ export class UpdateHandler {
       batchId: kaId,
       chainId: this.chain.chainId,
     };
-    const accessPolicy = prior.accessPolicy
+    // An update by a new owner starts with that owner's settings.
+    const byNewOwner = verifiedAuthorAddress !== undefined && prior.authorAddress !== undefined
+      && verifiedAuthorAddress.toLowerCase() !== prior.authorAddress.toLowerCase();
+    const kept: Partial<typeof prior> = byNewOwner ? {} : prior;
+    const accessPolicy = kept.accessPolicy
       ?? (graphUpdate.privateTripleCount > 0 ? 'ownerOnly' : 'public');
     const metadata = generateGraphKnowledgeAssetMetadata(
       {
         ual: graphUpdate.scope.ual,
         contextGraphId: request.contextGraphId,
         merkleRoot: computedRoot,
-        publisherPeerId: prior.publisherPeerId ?? request.publisherPeerId ?? fromPeerId,
+        publisherPeerId: kept.publisherPeerId ?? request.publisherPeerId ?? fromPeerId,
         accessPolicy,
-        ...(accessPolicy === 'allowList' && prior.allowedPeers.length > 0
-          ? { allowedPeers: prior.allowedPeers }
+        ...(accessPolicy === 'allowList' && kept.allowedPeers?.length
+          ? { allowedPeers: kept.allowedPeers }
           : {}),
         timestamp: new Date(),
         subGraphName: graphUpdate.subGraphName,
