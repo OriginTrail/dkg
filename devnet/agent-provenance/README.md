@@ -181,7 +181,7 @@ curl -s http://127.0.0.1:9202/api/knowledge-assets \
           "subject": "urn:test:mode-b:1",
           "predicate": "https://schema.org/name",
           "object": "\"mode-b\"",
-          "graph": "did:dkg:context-graph:<cgId>"
+          "graph": ""
         }],
         "finalize": true,
         "alsoShareSwm": true
@@ -227,8 +227,10 @@ node5 publish <cgId> \
 attribution"):
 
 - Edge wallet TRAC balance decremented by full fee (no discount).
-- Core 3's publishing-factor counter incremented (read via the
-  RandomSampling / scoring storage).
+- The transaction names core 3 (`publisherNodeIdentityId` in the calldata
+  of `publish`). No core's publishing allocation moves: since RFC-51 only
+  the TRAC committed to a PCA counts there, never a publish
+  (`EpochStorageV8.getNodeEpochPublishingAllocation(coreId, epoch)`).
 - On-chain `author = edge.agent`, `publisherNodeIdentityId =
   core3.id`.
 - `PublishingConvictionAccount.epochAllowance` for core 3
@@ -262,12 +264,11 @@ option — explicit `0n` proceeds on-chain.
 **Assertions for mode (d):**
 
 - Edge wallet TRAC balance decremented by full fee.
-- No core's publishing-factor counter incremented:
-  `EpochStorage.getNodeEpochProducedKnowledgeValue(coreId, epoch)` is
+- No core's publishing allocation moves:
+  `EpochStorageV8.getNodeEpochPublishingAllocation(coreId, epoch)` is
   unchanged across all known core identityIds.
-- `KnowledgeAssetCreated` event has `author = edge.agent`,
-  emitted with `publisherNodeIdentityId = 0` (verifiable via the
-  `merkleRoots` accessor: the on-chain attribution field is `0`).
+- `KnowledgeAssetCreated` event has `author = edge.agent`, and
+  `publisherNodeIdentityId` in the calldata of `publish` is `0`.
 - `dkg ka publish` returns `Status: confirmed` (not `tentative`).
 
 ### Negative case: unauthorized PCA fall-through
@@ -296,8 +297,8 @@ node5 publish <cgId> \
 
 - `PublishingConvictionAccount.epochAllowance` for core 1 unchanged.
 - Edge wallet TRAC balance decremented by full fee (no discount).
-- Core 1's publishing-factor counter still incremented (attribution
-  preserved).
+- The transaction still names core 1 (attribution preserved), and no
+  core's publishing allocation moves.
 
 ## Quick smoke check (run this first)
 
@@ -320,8 +321,7 @@ node1 pca info 1 --probe-key "$TARGET"
 #    threads through (this exercises the override-and-restore plumbing)
 echo '<urn:test:1> <https://schema.org/name> "smoke" .' > /tmp/smoke.nq
 node1 publish smoke-test --file /tmp/smoke.nq --publisher-node-identity-id 0
-# → expect: Status: tentative (NOT confirmed; daemon log shows "Identity
-#   not set (0) — skipping on-chain publish")
+# → expect: Status: confirmed (on chain, naming no node; see mode (d))
 node1 publish smoke-test --file /tmp/smoke.nq
 # → expect: Status: confirmed, valid kaId, valid txHash
 #   (the publisher's identity was restored after the override)

@@ -19,15 +19,15 @@
  *       plain xsd:string) PUBLISHES + finalizes (confirmed, kaId > 0).
  *
  *   (2) Each object ROUND-TRIPS through the live deployed store and the
- *       daemon /api/query path to EXACTLY the protocol canonical form — i.e. the
- *       queried binding term equals `canonicalizeObjectTermForHash(input)` for
- *       every predicate. This is the strongest claim of #1386 validated through
- *       the daemon (not a unit oracle): the deployed store stores precisely the
- *       backend-independent canon the leaf computation uses, so the publisher's
- *       sealed leaf == what a peer recomputes from the store. (The oracle unit
- *       test packages/publisher/test/term-canon-oracle.test.ts asserts the same
- *       equality against an in-process oxigraph 0.5.5; here we assert it against
- *       the RUNNING devnet's store via the public query API.)
+ *       daemon /api/query path to the same CANONICAL form: for every predicate,
+ *       `canonicalizeObjectTermForHash(term read back)` equals
+ *       `canonicalizeObjectTermForHash(input)`. The term read back may be written
+ *       differently (Oxigraph keeps `+02:00`, Blazegraph answers with `Z`); what
+ *       counts is that a prover which reads the store and canonicalizes gets the
+ *       leaf the publisher sealed. (The oracle unit test
+ *       packages/publisher/test/term-canon-oracle.test.ts does this against an
+ *       in-process Oxigraph; here it is the RUNNING devnet's store, asked through
+ *       the public query API.)
  *
  *   (3) The SAME literals published on an Oxigraph node and on a Blazegraph node
  *       read back to one canonical leaf, including a character above U+FFFF. Both
