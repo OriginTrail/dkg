@@ -7815,7 +7815,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       next: write.action === 'ordinary' ? write.next : write.hosted,
       hostingBlockedBy: write.action === 'ordinary' ? undefined : id => this.contextGraphSubscriptionActivations.isInstalling(id),
       localWireId: this.contextGraphNameCommitment(contextGraphId),
-      normalizeWireId: hash => this.contextGraphWireId(hash), awaitsMember: id => this.contextGraphSubscriptionActivations.awaitsMember(id),
+      normalizeWireId: hash => this.contextGraphWireId(hash), isDormantMember: id => this.contextGraphSubscriptionActivations.isDormantMember(id),
       syncScoped: (this.config.syncContextGraphs ?? []).includes(contextGraphId), options });
     const { subscription: canonicalNext, custody, previousWireId, nextWireId } = plan;
     if (custody.kind === 'defer') return undefined;

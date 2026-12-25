@@ -112,6 +112,8 @@ export class ContextGraphSubscriptionActivations {
   constructor(private readonly ports: SubscriptionActivationPorts) {}
   private readonly pending = new Map<string, ActivationAttempt>();
   private readonly recoveryReservations = new Set<string>();
+  /** Rows the store holds as a member's; a dormant row in memory no longer says so. */
+  private readonly savedMembers = new Set<string>();
   // Startup uses the same incremental transitions as retries, but only publishes
   // the completed report once the startup lifecycle finishes its authority pass.
   private startupAccounting: ContextGraphSubscriptionRehydrationInternalStatus | null = null;
@@ -119,6 +121,8 @@ export class ContextGraphSubscriptionActivations {
     rehydrationEnabled: boolean; systemExcluded: number; activationCap: number;
   }): void {
     this.ports.contextGraphSubscriptionRehydrationAccountedIds.clear();
+    this.savedMembers.clear();
+    for (const row of rows) if (row.subscribed) this.savedMembers.add(row.id);
     this.startupAccounting = { ...options, persistedTotal: 0, activated: 0,
       hostedActivated: 0, hostedActivatedIds: [], capDisabled: options.activationCap === 0,
       completedAt: 0, updatedAt: Date.now() };
@@ -149,6 +153,7 @@ export class ContextGraphSubscriptionActivations {
   }
   /** Persistence acknowledges durability; only intent replacement or commit retires an activation. */
   recordPersistence(id: string, persisted?: Pick<ContextGraphSubscriptionRecord, 'subscribed' | 'coreHosted'>): void {
+    if (persisted?.subscribed) this.savedMembers.add(id); else this.savedMembers.delete(id);
     const live = this.ports.subscribedContextGraphs.get(id);
     const isPersisted = persisted?.subscribed === true || persisted?.coreHosted === true;
     const active = !this.pending.has(id) && (live?.subscribed === true || live?.coreHosted === true);
@@ -327,9 +332,10 @@ export class ContextGraphSubscriptionActivations {
   isInstalling(id: string): boolean {
     return this.pending.get(id)?.phase.kind === 'installing';
   }
-  /** A saved member subscription that still waits to start; its row in memory is not subscribed yet. */
-  awaitsMember(id: string): boolean {
-    return this.pending.get(id)?.intent.subscribed === true;
+  /** A saved member subscription that has not started; its row in memory is not subscribed. */
+  isDormantMember(id: string): boolean {
+    const reason = this.ports.contextGraphSubscriptionDormancyById.get(id);
+    return reason !== undefined && reason !== 'deactivated' && this.savedMembers.has(id);
   }
 
   private installedRow(attempt: ActivationAttempt): ContextGraphSub | undefined {

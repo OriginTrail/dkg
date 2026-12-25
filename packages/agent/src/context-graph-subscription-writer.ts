@@ -31,8 +31,8 @@ interface SubscriptionWrite {
   next: ContextGraphSubInput;
   replacement?: import('./context-graph-binding-state.js').AuthoritativeBindingTransition;
   hostingBlockedBy?: (id: string) => boolean;
-  /** Whether the row under this id is a saved member subscription that has not started yet. */
-  awaitsMember(id: string): boolean;
+  /** Whether the row under this id is a saved member subscription that has not started. */
+  isDormantMember(id: string): boolean;
   wireOnlySubscription: { localId: string; subscription: ContextGraphSub } | null;
   localWireId: string;
   routeOwner(wireId: string): ContextGraphSub | undefined;
@@ -124,7 +124,7 @@ function projectWireCustody(input: SubscriptionWrite, next: ContextGraphSub, pre
   wireId: string, retainsInactive: boolean, refreshesHost: boolean) {
   if (predecessor) {
     if (input.hostingBlockedBy?.(predecessor.id)) return { kind: 'defer' } as const;
-    const member = { subscribed: predecessor.subscribed || input.awaitsMember(predecessor.id) };
+    const member = { subscribed: predecessor.subscribed || input.isDormantMember(predecessor.id) };
     if (coexistingMember(next, member)) return { kind: 'keep', route: 'preserve' } as const;
     return { kind: 'retire', predecessor, route: 'claim' } as const;
   }
