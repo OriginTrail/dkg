@@ -109,7 +109,9 @@ describe('bound ownership extends the publisher lifecycle mutation fence', () =>
     expect(await store.countQuads(seal.sharedGraphUri)).toBe(0);
     const job = await queue.enqueueAndClaim(request, 'owner');
     await publisher.assertionPromote(CG, NAME, AUTHOR, { recoveryBinding: request.recoveryBinding });
-    expect(await publisher.prepareAssertionPromoteRecovery(CG, NAME, AUTHOR, undefined, true, preflight)).toEqual(request.recoveryBinding);
+    // A stored operation does not say who named its access policy. The access of its private part was recorded with it.
+    expect(await publisher.prepareAssertionPromoteRecovery(CG, NAME, AUTHOR, undefined, true, preflight))
+      .toEqual({ ...request.recoveryBinding, accessPolicyNamed: undefined });
     expect(preflight).toHaveBeenCalledTimes(1);
     expect((await queue.getStatus(job.jobId))?.request.recoveryBinding).toEqual(request.recoveryBinding);
   });
