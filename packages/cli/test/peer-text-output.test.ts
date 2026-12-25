@@ -253,19 +253,23 @@ describe('other texts from peers', () => {
     expect(shown(out).at(-1)).toBe(`Error:         boom${MARK}Job Status:    done${MARK}[2J`);
   });
 
+  const savedQuery = (over: Record<string, unknown>) => ({
+    queryIri: 'urn:q', catalogIri: 'urn:c', slug: 'trace', name: 'Trace', sparql: 'SELECT * WHERE { ?s ?p ?o }', rank: 1,
+    catalogSlug: 'main', catalogName: 'Main', catalogRank: 1, subGraph: 'production',
+    scopeGraph: 'did:dkg:context-graph:team/production', parameters: [], ...over,
+  });
+  const catalog = (...items: Array<ReturnType<typeof savedQuery>>) => ({
+    readQueryCatalog: async () => ({
+      schemaVersion: QUERY_CATALOG_SCHEMA_VERSION, capabilities: QUERY_CATALOG_READ_CAPABILITIES, contextGraphId: 'team',
+      graph: 'did:dkg:context-graph:team/meta', items, result: { type: 'bindings', bindings: [] },
+    }),
+  });
+
   it('keeps a saved query to its own entry, and its name whole for `query-catalog run`', async () => {
     const name = `Trace ${'n'.repeat(100)}`;
-    const item = {
-      queryIri: 'urn:q', catalogIri: 'urn:c', slug: 'trace', name: `${name}\nother`, sparql: 'SELECT * WHERE { ?s ?p ?o }', rank: 1,
-      catalogSlug: 'main', catalogName: `Main\n  Name:        x`, catalogRank: 1, subGraph: 'production',
-      scopeGraph: 'did:dkg:context-graph:team/production', parameters: [], description: `What it does\n${ESC}[2J`,
-    };
-    await dkg(registerQueryCatalogCommand, {
-      readQueryCatalog: async () => ({
-        schemaVersion: QUERY_CATALOG_SCHEMA_VERSION, capabilities: QUERY_CATALOG_READ_CAPABILITIES, contextGraphId: 'team',
-        graph: 'did:dkg:context-graph:team/meta', items: [item], result: { type: 'bindings', bindings: [] },
-      }),
-    }, 'query-catalog', 'list', 'team');
+    await dkg(registerQueryCatalogCommand, catalog(savedQuery({
+      name: `${name}\nother`, catalogName: `Main\n  Name:        x`, description: `What it does\n${ESC}[2J`,
+    })), 'query-catalog', 'list', 'team');
     expect(shown(out).slice(2)).toEqual([
       'trace',
       `  Name:        ${name}${MARK}other`,
@@ -274,6 +278,23 @@ describe('other texts from peers', () => {
       '  Selector:    production/main/trace',
       `  Description: What it does${MARK}${MARK}[2J`,
       '',
+    ]);
+  });
+
+  it.each([['list', 'team'], ['run', 'team', 'trace']])('marks the further lines of an error in `query-catalog %s`', async (...args) => {
+    await expect(dkg(registerQueryCatalogCommand, {
+      readQueryCatalog: async () => { throw new Error(`Read failed\nother${ESC}[2J`); },
+    }, 'query-catalog', ...args)).rejects.toThrow('process.exit(1)');
+    expect(shown(err)).toEqual(['Read failed', `│ other${MARK}[2J`]);
+  });
+
+  it('keeps the selectors in the error for an ambiguous saved query on their lines', async () => {
+    const items = [savedQuery({}), savedQuery({ queryIri: 'urn:q2', catalogSlug: `a\nRunning saved query: x${ESC}[2J` })];
+    await expect(dkg(registerQueryCatalogCommand, catalog(...items), 'query-catalog', 'run', 'team', 'trace'))
+      .rejects.toThrow('process.exit(1)');
+    expect(shown(err)).toEqual([
+      'Saved query selector is ambiguous: trace. Use one of: production/main/trace, production/a',
+      `│ Running saved query: x${MARK}[2J/trace`,
     ]);
   });
 

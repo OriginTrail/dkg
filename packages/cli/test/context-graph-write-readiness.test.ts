@@ -4,6 +4,7 @@
 // the write is answered. The restarted owner's first write, end to end, is in
 // `context-graph-owner-write-after-restart.test.ts`.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { EventEmitter } from 'node:events';
 import type { ServerResponse } from 'node:http';
 import type { CatchupRunner } from '../src/catchup-runner.js';
 import { beginWalkCatchupJob, catchupJobInFlightFor, releaseCatchupJob } from '../src/daemon/catchup-telemetry.js';
@@ -20,6 +21,7 @@ import {
   readinessRepeatTimers,
 } from '../src/daemon/context-graph-readiness-repeat.js';
 import {
+  MAX_WAITING_WRITES,
   awaitContextGraphWriteReadiness,
   knownNotWritableAnswer,
   resolveAwaitingWriteReadiness,
@@ -278,6 +280,31 @@ describe('a write waits for the catch-up of its graph', () => {
 
       expect(await awaitContextGraphWriteReadiness(agent, CG)).toBe('timed-out');
       expect(Date.now() - startedAt).toBeGreaterThanOrEqual(60);
+    });
+
+    it('ends at once when too many writes wait already, whatever graph they wait for', async () => {
+      const { agent, subscriptions } = agentWith({
+        [CG]: { subscribed: true, synced: false }, [OTHER_CG]: { subscribed: true, synced: false },
+      });
+      stops.push(registerContextGraphCatchupProgress({ catchingUp: () => true }));
+      const requests = Array.from({ length: MAX_WAITING_WRITES }, () => Object.assign(new EventEmitter(), { destroyed: false }));
+      const waits = requests.map((request) => awaitContextGraphWriteReadiness(agent, CG, request));
+      const soon = (wait: Promise<string>) => Promise.race([
+        wait, new Promise<string>((resolve) => { setTimeout(resolve, 100, 'still waiting'); }),
+      ]);
+
+      expect(await soon(awaitContextGraphWriteReadiness(agent, CG))).toBe('timed-out');
+      expect(await soon(awaitContextGraphWriteReadiness(agent, OTHER_CG))).toBe('timed-out');
+      // The writes that wait keep waiting, and one that leaves makes room.
+      expect(await soon(waits[0]!)).toBe('still waiting');
+      requests[0]!.destroyed = true;
+      requests[0]!.emit('close');
+      expect(await waits[0]).toBe('abandoned');
+      const next = awaitContextGraphWriteReadiness(agent, OTHER_CG);
+      expect(await soon(next)).toBe('still waiting');
+
+      for (const id of [CG, OTHER_CG]) subscriptions.set(id, { subscribed: true, synced: true });
+      expect(await Promise.all([...waits.slice(1), next])).toEqual(Array(MAX_WAITING_WRITES).fill('ready'));
     });
   });
 

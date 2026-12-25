@@ -15,11 +15,13 @@ import { replaceContextGraphMetadataFact } from './context-graph-metadata-fact.j
 import { addExternalAuthorCuratorAsParticipant, isExternalAuthorCurator, isNodeHeldCurator } from './external-author-curator.js';
 import { heldAuthorSigner } from './author-signer.js';
 import { rfc64AuthorDigestSignerV1 } from './rfc64/control-envelope-signer-v1.js';
-import { addRegistrationParticipantAgent, type RegistrationRoster } from './context-graph-registration-roster.js';
+import { resolveContextGraphRegistrationOwner, storeContextGraphRegistrationOwner } from './context-graph-registration-owner.js';
+import { addRegistrationParticipantAgent, heldBackRegistrationRoster } from './context-graph-registration-roster.js';
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
 import { ContextGraphNameTakenError, findOwnContextGraphRegistration, looksUpContextGraphNames, readOwnContextGraphRegistration, tookOverRegistration, type ContextGraphNameClaim } from './context-graph-registered-name.js';
 import { RFC64_UNREGISTERED_REPLICA_AUTHORITY_PREDICATE_V1, mintRfc64UnregisteredReplicaAuthoritySeedV1, type Rfc64MintedUnregisteredReplicaAuthoritySeedV1 } from './rfc64/unregistered-replica-authority-v1.js';
 import { type SignedAgentDelegation } from './auth/agent-delegation.js';
+import { encodeSignedDelegation, SIGNED_DELEGATION_PREDICATE } from './private-graph-member-proof.js';
 import { BEACON_ACCESS_POLICY_CURATED } from './swm/cg-discovery-beacon.js';
 import { toLibp2pPeerId } from './p2p/peer-id.js';
 import { LOCAL_ACCESS_OPEN, LOCAL_ACCESS_CURATED, EVM_PUBLISH_CURATED, EVM_PUBLISH_OPEN, MAX_CONTEXT_GRAPH_PARTICIPANT_AGENTS } from './dkg-agent-constants.js';
@@ -696,87 +698,10 @@ export class ContextGraphMethods extends DKGAgentBase {
       throw new Error('On-chain registration requires a configured chain adapter');
     }
 
-    // Only the address-scoped curator can register a CG on-chain.
-    // Peer IDs are transport contact handles for sync/meta refresh, not EVM
-    // authority identifiers. For legacy local CGs that only have a creator
-    // peer DID, the local creator node may lazily stamp its address curator
-    // before registering; foreign peer-only CGs must first sync a curator.
-    //
-    // If no owner triple exists yet (bootstrap CGs created via
-    // `ensureContextGraphLocal` deliberately do not stamp ownership), the
-    // calling node lazily becomes both creator/contact and curator here.
-    // This keeps the stamp single-writer (no race over `LIMIT 1`).
-    const selfPeerDid = `did:dkg:agent:${this.peerId}`;
-    const stampAddressCurator = async (): Promise<string> => {
-      const curatorAddress = opts?.callerAgentAddress ?? this.defaultAgentAddress;
-      if (!curatorAddress || !ethers.isAddress(curatorAddress)) {
-        throw new Error(
-          `Context graph "${id}" cannot be registered on-chain without an address-scoped curator. ` +
-          'Use an authenticated agent wallet or configure a default agent address.',
-        );
-      }
-
-      const cgMetaGraph = contextGraphMetaUri(id);
-      const ontologyGraph = contextGraphDataUri(SYSTEM_CONTEXT_GRAPHS.ONTOLOGY);
-      const contextGraphUri = `did:dkg:context-graph:${id}`;
-      const accessPolicyResult = await this.store.query(
-        `SELECT ?ap WHERE {
-          { GRAPH <${ontologyGraph}> { <${contextGraphUri}> <${DKG_ONTOLOGY.DKG_ACCESS_POLICY}> ?ap } }
-          UNION
-          { GRAPH <${cgMetaGraph}> { <${contextGraphUri}> <${DKG_ONTOLOGY.DKG_ACCESS_POLICY}> ?ap } }
-        } LIMIT 1`,
-        { source: 'agent.contextGraph.register.accessPolicy' },
-      );
-      const apValue = accessPolicyResult.type === 'bindings'
-        ? accessPolicyResult.bindings[0]?.['ap']?.replace(/^"|"$/g, '')
-        : undefined;
-      const isCurated = apValue === 'private';
-      const defGraph = contextGraphMetadataHomeGraph(id, { curated: isCurated });
-      const creatorPeerDid = `did:dkg:agent:${this.peerId}`;
-      const curatorDid = `did:dkg:agent:${curatorAddress}`;
-      // Defensive: replace any stray creator/curator triples (e.g. from
-      // a previous build that backfilled per node) so this register call
-      // becomes the single source of truth.
-      await deleteByPatternWithoutCount(this.store, { graph: defGraph, subject: contextGraphUri, predicate: DKG_ONTOLOGY.DKG_CREATOR });
-      await deleteByPatternWithoutCount(this.store, { graph: cgMetaGraph, subject: contextGraphUri, predicate: DKG_ONTOLOGY.DKG_CREATOR });
-      await deleteByPatternWithoutCount(this.store, { graph: cgMetaGraph, subject: contextGraphUri, predicate: DKG_ONTOLOGY.DKG_CURATOR });
-      const authorityQuads: Quad[] = [
-        { subject: contextGraphUri, predicate: DKG_ONTOLOGY.DKG_CREATOR, object: creatorPeerDid, graph: defGraph },
-        { subject: contextGraphUri, predicate: DKG_ONTOLOGY.DKG_CURATOR, object: curatorDid, graph: cgMetaGraph },
-      ];
-      if (!isCurated) {
-        authorityQuads.push(...buildAuthoritativePublicMetaQuads(id));
-      }
-      await this.store.insert(authorityQuads);
-      this.invalidateListContextGraphsCache();
-      this.contextGraphMetaProjection.markDirty(id);
-      this.log.info(ctx, `Stamped local node as creator contact and address curator for "${id}" (registration-time lazy stamp)`);
-      return curatorDid;
-    };
-
-    let owner = await this.getContextGraphCurator(id);
-    if (!owner) {
-      const existingCreator = await this.getContextGraphCreator(id);
-      if (existingCreator && !this.isCallerOrNodeOwner(existingCreator, opts?.callerAgentAddress)) {
-        throw new Error(
-          `Context graph "${id}" has no address-scoped curator and was created by ${existingCreator}. ` +
-          'Sync curator metadata or ask the curator to register it on-chain.',
-        );
-      }
-      owner = await stampAddressCurator();
-    } else {
-      const ownerTail = owner.replace(/^did:dkg:agent:/, '');
-      if (!ethers.isAddress(ownerTail)) {
-        if (owner === selfPeerDid) {
-          owner = await stampAddressCurator();
-        } else {
-          throw new Error(
-            `Context graph "${id}" has a peer-scoped curator (${owner}) and cannot be registered on-chain by this node. ` +
-            'Sync address-scoped curator metadata or ask the curator to register it on-chain.',
-          );
-        }
-      }
-    }
+    // A graph without a curator here gets this node's, but only once its registration goes ahead.
+    const registrationCaller = { callerAgentAddress: opts?.callerAgentAddress, defaultAgentAddress: this.defaultAgentAddress };
+    const registrationOwner = await resolveContextGraphRegistrationOwner(this, id, registrationCaller);
+    const owner = registrationOwner.curatorDid;
     if (!this.isCallerOrNodeAddressOwner(owner, opts?.callerAgentAddress)) {
       throw new Error(
         `Only the context graph curator can register it on-chain. ` +
@@ -799,11 +724,31 @@ export class ContextGraphMethods extends DKGAgentBase {
     const persistRegistrationStatus = async (
       status: 'unregistered' | 'pending' | 'registered',
     ): Promise<void> => admitStoreStep(() => registrationStatuses.set(id, status));
+    // Adds a curator that is not the registration's chain signer as a participant agent, when the registration goes ahead.
+    const roster = heldBackRegistrationRoster({
+      insert: (quads) => this.store.insert(quads),
+      markDirty: (contextGraphId) => this.contextGraphMetaProjection.markDirty(contextGraphId),
+      participantAgents: (contextGraphId) => this.getContextGraphParticipantAgentAddresses(contextGraphId),
+    }, async (contextGraphId) => (await this.getCgMeta(contextGraphId)).revokedAgents);
+    // What the registration says about the owner. A refused one never gets here, and one that sends has it stored before.
+    const storeOwner = (curated: boolean): Promise<void> => admitStoreStep(async () => {
+      await storeContextGraphRegistrationOwner(this, id, registrationOwner, registrationCaller, {
+        curated,
+        changed: (stored) => {
+          this.invalidateListContextGraphsCache();
+          this.contextGraphMetaProjection.markDirty(id);
+          this.log.info(ctx, stored === 'owner'
+            ? `Stored local node as creator contact and address curator for "${id}", which had no curator before its registration`
+            : `Stored "${id}" as private in its own metadata, which had no access policy before its registration`);
+        },
+      });
+      await roster.store(id);
+    });
     // What a registration found on chain has to match before this node uses it for the graph.
     const nameClaimFor = async (accessPolicy: number): Promise<ContextGraphNameClaim> => ({
       contextGraphId: id, nameHash: this.contextGraphNameCommitment(id).toLowerCase(), curator: ownerAddress, wallet: await this.getRegistrationTxSignerAddress(),
       namedCurators: async () => (await this.getCgMeta(id)).curators, accessPolicy,
-      localMembers: () => this.getContextGraphParticipantAgentAddresses(id), timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs,
+      localMembers: () => roster.participantAgents(id), timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs,
     });
     const registrationStatus = await admitStoreStep(() => this.readLocalContextGraphRegistrationStatus(id));
     if (registrationStatus === 'registered') {
@@ -826,6 +771,7 @@ export class ContextGraphMethods extends DKGAgentBase {
         const { nameHash } = claim;
         const resolvedOnChainId = (await findOwnContextGraphRegistration(this.chain, claim))?.contextGraphId;
         if (resolvedOnChainId !== undefined) {
+          await storeOwner(reconciledIsCurated);
           // Same placement rule as a clean registration: a curated graph's
           // binding lives only in its `_meta`.
           await admitStoreStep(() => replaceContextGraphMetadataFact(this.store, id, {
@@ -1056,6 +1002,7 @@ export class ContextGraphMethods extends DKGAgentBase {
       // The id may come from a chain event that matched nothing but the name. `null`: retired meanwhile.
       if (onChainLive && await readOwnContextGraphRegistration(this.chain, nameClaim, BigInt(existingOnChainId)) !== null) {
         this.log.info(ctx, `Context graph "${id}" already has on-chain ID ${existingOnChainId} — skipping chain call`);
+        await storeOwner(isCuratedRegistration);
         await persistRegistrationStatus('registered');
         return { onChainId: existingOnChainId, txHash: undefined, alreadyOnChain: true };
       }
@@ -1082,12 +1029,6 @@ export class ContextGraphMethods extends DKGAgentBase {
         `${MAX_CONTEXT_GRAPH_PARTICIPANT_AGENTS} addresses after merging local allowedAgents.`,
       );
     }
-    // Adds a curator that is not the registration's chain signer as a participant agent.
-    const roster: RegistrationRoster = {
-      insert: (quads) => this.store.insert(quads),
-      markDirty: (contextGraphId) => this.contextGraphMetaProjection.markDirty(contextGraphId),
-      participantAgents: (contextGraphId) => this.getContextGraphParticipantAgentAddresses(contextGraphId),
-    };
     let publishAuthority: string | undefined;
     if (publishPolicy === EVM_PUBLISH_CURATED) {
       if (isPcaCurated) {
@@ -1258,7 +1199,7 @@ export class ContextGraphMethods extends DKGAgentBase {
           `Local DKG_CURATOR stays ${ownerAddress}; on-chain NFT mints to ${publishAuthority}. ` +
           `Pass { strictEoaCuratorMatch: true } to suppress this relaxation.`,
         );
-        // Persist the calling agent as a local participant agent so SWM
+        // Record the calling agent as a local participant agent so SWM
         // writes pass the agent gate, and list it in the on-chain
         // registration too (matches what the local agent gate now enforces).
         participantAgents = await addRegistrationParticipantAgent(roster, id, ownerAddress, 'auto-adding the calling agent');
@@ -1318,6 +1259,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     try {
       // This owner's registration from another node takes the place of the transaction. Every later step is the same.
       own = await findOwnContextGraphRegistration(this.chain, nameClaim);
+      await storeOwner(isCuratedRegistration);
       // Make the local-first bypass impossible before the transaction can
       // commit. If the process exits, or any post-transaction store write
       // fails, `pending` forces authority consumers to reconcile with chain
@@ -1683,10 +1625,8 @@ export class ContextGraphMethods extends DKGAgentBase {
 
     let delegationUri: string | undefined;
     if (delegation) {
-      const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
-      const DKG = 'https://dkg.network/ontology#';
       delegationUri = `did:dkg:agent-delegation:${contextGraphId}:${normalizedAgentAddress.toLowerCase()}`;
-      quadsToInsert.push({ subject: delegationUri, predicate: RDF_TYPE, object: `${DKG}AgentDelegation`, graph: cgMetaGraph });
+      quadsToInsert.push({ subject: delegationUri, predicate: DKG_ONTOLOGY.RDF_TYPE, object: 'https://dkg.network/ontology#AgentDelegation', graph: cgMetaGraph });
       quadsToInsert.push({ subject: delegationUri, predicate: DKG_ONTOLOGY.DKG_DELEGATION_AGENT, object: `"${normalizedAgentAddress.toLowerCase()}"`, graph: cgMetaGraph });
       quadsToInsert.push({ subject: delegationUri, predicate: DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT, object: `"${delegation.issuedAtMs}"`, graph: cgMetaGraph });
       if (delegation.expiresAtMs && delegation.expiresAtMs > 0) {
@@ -1698,6 +1638,7 @@ export class ContextGraphMethods extends DKGAgentBase {
       if (delegation.delegateeOpKey) {
         quadsToInsert.push({ subject: delegationUri, predicate: DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY, object: `"${delegation.delegateeOpKey.toLowerCase()}"`, graph: cgMetaGraph });
       }
+      quadsToInsert.push({ subject: delegationUri, predicate: SIGNED_DELEGATION_PREDICATE, object: `"${encodeSignedDelegation(delegation)}"`, graph: cgMetaGraph });
     }
 
     // A registered graph's chain roster is the authoritative read roster.

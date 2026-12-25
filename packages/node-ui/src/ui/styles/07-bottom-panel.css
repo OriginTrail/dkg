@@ -139,6 +139,7 @@
 /* ── Bottom panel ── */
 .v10-log-line.v10-log-line-muted { color: var(--text-tertiary); }
 .v10-bottom-empty { padding: var(--space-20) var(--space-16); color: var(--text-tertiary); font-size: var(--fs-control); }
+.v10-bottom-error { padding: var(--space-8) var(--space-16); }
 .v10-log-output.v10-log-output-scroll { overflow-y: auto; flex: 1; }
 .v10-bottom-table { width: 100%; border-collapse: collapse; font-size: var(--fs-label); }
 .v10-bottom-head-row { border-bottom: 1px solid var(--border-subtle); text-align: left; }

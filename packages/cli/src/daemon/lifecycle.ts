@@ -456,6 +456,7 @@ import {
 import { resumeOpenClawConnect } from './openclaw-resume-connect.js';
 import { buildChatAcl } from './chat-acl.js';
 import { recordAssertionActivity, localNodeInvolvedInContextGraph } from './activity-notification.js';
+import { trackPublishedOperation } from './published-operation.js';
 import {
   type LocalAgentIntegrationDefinition,
   type LocalAgentIntegrationRecord,
@@ -491,6 +492,7 @@ import { handleRequest } from './handle-request.js';
 import { configureApiQueryPriority } from './api-query-priority.js';
 import { configureWritePreflightCoalescing } from './write-preflight-coalescing.js';
 import { startRetention, type RetentionHandle } from './retention-sweeps.js';
+import { removeConfigLeftovers } from '../config-saves.js';
 import { resolveRetentionConfig } from '../retention-config.js';
 import { readGraphStoreSettings, resolveQueryConfig } from '../read-graphs-config.js';
 import { assertQueryConfigFitsNode } from '../update/read-graph-rollback-target.js';
@@ -913,6 +915,7 @@ export async function runDaemon(foreground: boolean): Promise<void> {
     // Claim PID + shutdown policy together so lifecycle commands never have
     // to coordinate independent ownership files.
     await daemonRuntimeState.claim(process.pid, shutdownPolicy);
+    await removeConfigLeftovers(dkgDir());
     await runDaemonInner(foreground, config, startedAt, shutdownPolicy, startupStop);
   } catch (err) {
     // A stop makes the start fail too, and that would end the process with 1 before the stop is done.
@@ -3047,13 +3050,7 @@ async function runDaemonInnerWithStartupOwnership(
 
   // Track publishes via KC_PUBLISHED event (covers GossipSub-received publishes)
   agent.eventBus.on(DKGEvent.KC_PUBLISHED, (data: any) => {
-    const ctx = createOperationContext("publish");
-    const kaId = data.kaId != null ? String(data.kaId) : undefined;
-    tracker.start(ctx, {
-      contextGraphId: data.contextGraphId,
-      details: { kaId, source: "gossipsub" },
-    });
-    tracker.complete(ctx, { tripleCount: data.tripleCount });
+    trackPublishedOperation(tracker, data);
     try {
       // ADR-001: the raw `kc_published` bell notification is removed — it
       // fired for ANY CG overheard on gossip (not just the user's), the

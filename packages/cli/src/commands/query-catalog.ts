@@ -39,7 +39,7 @@ import { parsePositiveIntegerOption, parsePositiveMsOption } from '../cli-option
 import { promptStoreBackend, applyStoreFlagsToConfig } from '../store-wizard.js';
 import { runConfiguredSourceWorker } from '../source-worker-runner.js';
 import { batchEntityQuads } from '../batching.js';
-import { peerTextLine } from '../peer-text.js';
+import { peerTextLine, peerTextLines } from '../peer-text.js';
 import {
   runDaemon,
   checkForNpmVersionUpdate,
@@ -174,7 +174,7 @@ queryCatalogCmd
         console.log('');
       }
     } catch (err) {
-      console.error(toErrorMessage(err));
+      console.error(peerTextLines(toErrorMessage(err), 0));
       process.exit(1);
     }
   });
@@ -209,7 +209,7 @@ queryCatalogCmd
       console.log(`Slug: ${peerTextLine(match.slug)}\n`);
       console.log(JSON.stringify(result.result, null, 2));
     } catch (err) {
-      console.error(toErrorMessage(err));
+      console.error(peerTextLines(toErrorMessage(err), 0));
       process.exit(1);
     }
   });

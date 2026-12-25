@@ -204,7 +204,8 @@ Restore is invoked by `dkg hermes disconnect --restore-provider`,
 (unconditional). It tries surgical line-rewrite of `memory.provider` first
 (preserving unrelated `config.yaml` edits), then falls back to writing the
 captured backup into `config.yaml`, which keeps its owner, group and mode; the
-backup is removed after that. If `config.yaml` is gone or can't be written, the
+backup is removed after that. If the backup is private and `config.yaml` has
+become readable for its group or for everyone since, that access is removed. If `config.yaml` is gone or can't be written, the
 backup is renamed to it. Restore failure does not roll back disconnect —
 the integration stays disconnected and the restore error surfaces as a
 warning on the Node UI row.
@@ -438,4 +439,4 @@ Apache-2.0
 
 `dkg_query` supports a sub-graph together with any memory view. Use `sub_graph_name` in Hermes/OpenClaw or `subGraphName` in MCP. Exact assertion selectors require the working-memory view; exact verified-graph selectors target verifiable-memory; the legacy no-view selector remains supported. Omitting the WM owner keeps the daemon identity default, and explicit owners remain subject to daemon authorization.
 
-Memory search accepts the same sub-graph option only with a project distinct from `agent-context`. It scopes the three project layers while leaving the three agent-context layers unchanged. Names must be non-empty, non-reserved flat names. A failed scoped search never falls back to an unscoped cache. When a layer can't be read, the answer lists it in `not_searched` and says in `note` that hits may be missing.
+Memory search accepts the same sub-graph option only with a project distinct from `agent-context`. It scopes the three project layers while leaving the three agent-context layers unchanged. Names must be non-empty, non-reserved flat names. A failed scoped search never falls back to an unscoped cache. When a layer can't be read, the answer lists it in `not_searched` and says in `note` that hits may be missing. If no layer can be read, the hits come from the local cache (layer `local-cache`); `offline: true` then means that the node could not be reached.

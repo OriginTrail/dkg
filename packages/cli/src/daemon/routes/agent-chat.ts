@@ -30,6 +30,7 @@ import { canAdministerNode } from '../../auth.js';
 import { resolveNameToPeerId, jsonResponse, oversizedRdfLiteralResponseBody, SMALL_BODY_BYTES, readBody } from '../http-utils.js';
 import { requireNodeAdmin } from '../node-admin-guard.js';
 import { authorizeAgentScopedAuthorClaim } from './shared-assertion-helpers.js';
+import { respondPublishStagingFence } from './knowledge-assets-error-mapping.js';
 import { classifyAgentConnectError } from './agent-connect-error.js';
 import type { RequestContext } from './context.js';
 import { actorFromRequestContext } from './context.js';
@@ -607,6 +608,8 @@ export async function handleAgentChatRoutes(ctx: RequestContext): Promise<void> 
     let peer: string | undefined;
     if (peerFilter) {
       peer = (await resolveNameToPeerId(agent, peerFilter)) ?? undefined;
+      // An unknown name matches no message.
+      if (!peer) return jsonResponse(res, 200, { messages: [] });
     }
     const rows = dashDb.getChatMessages({
       peer,
@@ -767,6 +770,7 @@ export async function handleAgentChatRoutes(ctx: RequestContext): Promise<void> 
       if (errorCode === "OVERSIZED_RDF_LITERAL") {
         return jsonResponse(res, 400, oversizedRdfLiteralResponseBody(err));
       }
+      if (respondPublishStagingFence(res, err, { contextGraphId, kaId: String(kaId) }, { carriesContent: true })) return;
       if (errorCode === "KA_NAMED_GRAPH_SHARE_UNSUPPORTED") {
         return jsonResponse(res, 400, { error: message });
       }

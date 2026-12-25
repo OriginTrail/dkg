@@ -622,6 +622,7 @@ export {
 export type { LiftRetentionAccess, LiftRetentionTransaction, VmPublishRetentionAccess } from './async-lift-retention-access.js';
 
 export { assertionLifecycleWriteLockKey } from './store-write-locks.js';
+export { whileVmPublishRuns } from './vm-publish-running.js';
 
 export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates, readAssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 export { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';

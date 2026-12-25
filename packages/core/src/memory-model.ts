@@ -60,7 +60,8 @@ export interface MemoryTransition {
 /**
  * Assertion lifecycle states. Forward-only progression mirrors the memory
  * layer chain: created (WM) → promoted (SWM) → published (VM) → finalized.
- * `discarded` is a terminal state reachable only from `created`.
+ * `discarded` ends a draft (`created`) or a share that expired (`promoted`);
+ * the name can then be used again.
  */
 export type AssertionState = 'created' | 'promoted' | 'published' | 'finalized' | 'discarded';
 
@@ -70,7 +71,7 @@ export const ASSERTION_STATES: readonly AssertionState[] = [
 
 export const VALID_ASSERTION_TRANSITIONS: ReadonlyMap<AssertionState, readonly AssertionState[]> = new Map([
   ['created', ['promoted', 'discarded'] as const],
-  ['promoted', ['published'] as const],
+  ['promoted', ['published', 'discarded'] as const],
   ['published', ['finalized'] as const],
 ]);
 

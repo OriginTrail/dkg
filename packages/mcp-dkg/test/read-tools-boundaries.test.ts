@@ -388,12 +388,12 @@ describe('an entity read while shared memory is not ready', () => {
     expect(h.fetcher.mock.calls.filter(([, init]) => String(init?.body).includes('"_shared_memory"'))).toHaveLength(2);
   });
 
-  it('says so beside an empty working memory', async () => {
+  it('says that nothing was found in working memory and that shared memory could not be read', async () => {
     const h = reading([], { status: 503, body: notReady });
     const result = text(await h.server.call('dkg_get_entity',
       { uri: 'urn:entity', view: 'working-memory', includeSharedMemory: true }));
-    expect(result).toContain('No triples found');
-    expect(result).toContain(note);
+    expect(result).toBe("No triples found for <urn:entity> in 'team' in working memory, the part that could be read. "
+      + 'Shared memory is not ready yet, so it could not be read. Try again in a moment.');
   });
 
   it.each([
@@ -439,13 +439,21 @@ describe('published and shared data in one query while shared memory is not read
       .toEqual([...Array(queries).fill(false), ...Array(queries).fill(true)]);
   });
 
-  it.each([
-    ['dkg_get_entity', { uri: 'urn:entity' }, 'No triples found'],
-    ['dkg_list_activity', {}, '(no activity)'],
-    ['dkg_get_agent', { nameOrHandle: 'ana' }, 'Could not resolve an agent'],
-  ])('%s says so when published data has nothing', async (name, input, empty) => {
-    const result = text(await refusing(notReady, []).server.call(name, input));
-    expect(result).toContain(empty);
+  it('dkg_get_entity says that nothing was found in published data, and does not name the whole view', async () => {
+    const result = text(await refusing(notReady, []).server.call('dkg_get_entity', { uri: 'urn:entity' }));
+    expect(result).toBe("No triples found for <urn:entity> in 'team' in published data, the part that could be read. "
+      + 'Shared memory is not ready yet, so it could not be read. Try again in a moment.');
+  });
+
+  it('dkg_list_activity says that nothing was found, not that published data is shown', async () => {
+    const result = text(await refusing(notReady, []).server.call('dkg_list_activity', {}));
+    expect(result).toBe('No activity found in published data, the part that could be read. '
+      + 'Shared memory is not ready yet, so it could not be read. Try again in a moment.');
+  });
+
+  it('dkg_get_agent says so when published data has nothing', async () => {
+    const result = text(await refusing(notReady, []).server.call('dkg_get_agent', { nameOrHandle: 'ana' }));
+    expect(result).toContain('Could not resolve an agent');
     expect(result).toContain(note);
   });
 
