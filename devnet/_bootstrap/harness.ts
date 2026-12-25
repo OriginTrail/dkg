@@ -32,6 +32,7 @@ import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { ethers } from 'ethers';
 import { AUTHORITY_CODE, askWithAuthorityRetry } from '../../scripts/lib/qa/authority-retry.mjs';
+import { devnetProvider } from './gas-margin-provider.js';
 import { selectBindings, type SparqlBindingCell } from './select-response.js';
 
 export const REPO_ROOT = resolve(import.meta.dirname, '../..');
@@ -473,7 +474,7 @@ export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
   const hubAddress: string = contractsJson.contracts?.Hub?.evmAddress ?? contractsJson.Hub;
   if (!hubAddress) return null;
 
-  const provider = new ethers.JsonRpcProvider(RPC, { chainId: 31337, name: 'localhost' });
+  const provider = devnetProvider(RPC);
   const { hub, addrs } = await loadContractAddresses(provider, hubAddress);
 
   const rssAbi = JSON.parse(
@@ -568,7 +569,7 @@ export async function createFreshPca(
   opts: { committedTrac?: bigint; primaryNode?: bigint } = {},
 ): Promise<FreshPca> {
   const committed = opts.committedTrac ?? ethers.parseEther('500000');
-  const admin = ethers.Wallet.createRandom().connect(state.provider);
+  const admin = new ethers.Wallet(ethers.Wallet.createRandom().privateKey, state.provider);
   await setEth(state, admin.address, '100');
   await fundTrac(state, admin.address, committed + ethers.parseEther('100000'));
 
@@ -751,7 +752,8 @@ export async function queryNode(
     },
   );
   if (status !== 200) {
-    throw new Error(`query on node${node.num} failed (${status}): ${JSON.stringify(json)}`);
+    const error = new Error(`query on node${node.num} failed (${status}): ${JSON.stringify(json)}`);
+    throw Object.assign(error, { retryable: status === 503 && json?.retryable === true });
   }
   // The envelopes and the rows are read by the shared module (see select-response.ts), in its
   // lenient reading: rows exactly as the daemon sent them, rejected only when no envelope
@@ -766,6 +768,13 @@ export async function queryNode(
   });
 }
 
+/** "Not yet": a 503 that the node marks `retryable`, or the same error of an agent in this process. */
+export const isNotYet = (err: unknown): boolean => (err as { retryable?: boolean } | null)?.retryable === true;
+
+/**
+ * Probe until it gives a value. A query that ends in "not yet" is asked again until the
+ * limit, and the failure then names that answer; every other error ends the wait at once.
+ */
 export async function waitFor<T>(
   label: string,
   timeoutMs: number,
@@ -773,10 +782,17 @@ export async function waitFor<T>(
   probe: () => Promise<T | null>,
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs;
+  let last = '';
   while (Date.now() < deadline) {
-    const v = await probe();
-    if (v) return v;
+    try {
+      const v = await probe();
+      if (v) return v;
+      last = '';
+    } catch (err) {
+      if (!isNotYet(err)) throw err;
+      last = `; last answer: ${(err as Error).message}`;
+    }
     await sleep(intervalMs);
   }
-  throw new Error(`timed out after ${timeoutMs}ms waiting for: ${label}`);
+  throw new Error(`timed out after ${timeoutMs}ms waiting for: ${label}${last}`);
 }
