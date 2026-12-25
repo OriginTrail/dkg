@@ -287,7 +287,7 @@ a skip flag.
 
 The workflow **Network tests** (`.github/workflows/network-tests.yml`) builds once
 and then runs every suite on a fresh six-node devnet of its own, up to 15 at the
-same time. All 77 suites take about an hour and three quarters (estimated, not
+same time. All 79 suites take about an hour and three quarters (estimated, not
 measured yet); the 32 of a release run take about an hour side by side and about
 three and a half hours in a row. The nightly calls it on
 `testnet-canary` with the word `night` (see
