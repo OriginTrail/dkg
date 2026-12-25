@@ -28,6 +28,9 @@ function observation(reply, settling = false) {
 // network a question can run out of time although nothing is wrong with the graph's authority.
 const ranOutOfTime = reply => reply.status === 503 && reply.body?.code === 'QUERY_DEADLINE_EXCEEDED' && reply.body.retryable === true;
 
+/** An answer that asks for another try: only these two, and only while they say so themselves. */
+const asksAgain = reply => ranOutOfTime(reply) || observation(reply, true).outcome === 'SETTLING';
+
 /** What a node answered, for the message of a failed check. */
 const answered = reply => `HTTP ${reply.status}${typeof reply.body?.code === 'string' ? ` ${reply.body.code}` : ''}`;
 
@@ -45,8 +48,17 @@ async function mapNodes(nodes, check) {
   return results;
 }
 
+// After a failed authority read the node pauses further reads and answers 503 until the
+// pause ends: 60 s, plus or minus 20%, so up to 72 s (rpcCircuitBaseBackoffMs and
+// rpcCircuitJitterRatio in packages/agent/src/rfc64/catalog-authority-config-v1.ts).
+// The probe waits that long and a margin.
+const SETTLE_MS = 90_000;
+
 /** Pin the same registered, readable graphs before rotation; later disappearance is not success. */
-export async function captureAuthorityTargets(request, nodes = [1, 2, 3, 4]) {
+export async function captureAuthorityTargets(request, nodes = [1, 2, 3, 4], {
+  now = () => performance.now(), sleep = wait, settleMs = SETTLE_MS, intervalMs = 5_000,
+} = {}) {
+  const start = now();
   return (await mapNodes(nodes, async node => {
     const targets = [];
     const reply = await request(node, '/api/context-graph/list');
@@ -55,7 +67,12 @@ export async function captureAuthorityTargets(request, nodes = [1, 2, 3, 4]) {
     const ids = [...new Set(listing.graphs.filter(graph => /^[1-9][0-9]*$/.test(String(graph.onChainId ?? ''))
       && graph.nameKnown !== false).map(graph => graph.id))];
     for (const id of ids) {
-      const read = await request(node, '/api/query/bounded', probe(id));
+      let read = await request(node, '/api/query/bounded', probe(id));
+      // A network that other suites used just before can still be in such a pause.
+      while (asksAgain(read) && now() - start < settleMs) {
+        await sleep(intervalMs);
+        read = await request(node, '/api/query/bounded', probe(id));
+      }
       if (read.status === 403 && read.body?.code === 'QUERY_ACCESS_DENIED') continue;
       if (observation(read).outcome !== 'PASS') throw new Error(`node ${node}: registered graph ${id} has no readable authority before rotation (${answered(read)})`);
       targets.push({ node, id });
@@ -65,13 +82,10 @@ export async function captureAuthorityTargets(request, nodes = [1, 2, 3, 4]) {
   })).flat();
 }
 
-// After a failed authority read the node pauses further reads and answers 503 until the
-// pause ends: 60 s, plus or minus 20%, so up to 72 s (rpcCircuitBaseBackoffMs and
-// rpcCircuitJitterRatio in packages/agent/src/rfc64/catalog-authority-config-v1.ts).
-// The probe waits that long and a margin.
-const SETTLE_MS = 90_000;
-
-/** Check through the delayed-failure window. Only a typed "ask again", early on, may settle. */
+/**
+ * Check through the delayed-failure window. Only a typed "ask again", early on, may settle.
+ * Returns how long after the first question the last such answer came, in milliseconds (0: none did).
+ */
 export async function observeAuthorityTargets(targets, request, {
   now = () => performance.now(), sleep = wait, durationMs = 180_000, settleMs = SETTLE_MS, intervalMs = 5_000,
 } = {}) {
@@ -85,12 +99,14 @@ export async function observeAuthorityTargets(targets, request, {
     group.push(target); byNode.set(target.node, group);
   }
   const start = now();
+  let lastAskedAgainAt = 0;
   for (;;) {
     const outcomes = (await mapNodes([...byNode.values()], async group => {
       const results = [];
       for (const { node, id } of group) {
         const reply = await request(node, '/api/query/bounded', probe(id));
-        const result = ranOutOfTime(reply) ? { outcome: 'SETTLING' } : observation(reply, true);
+        const result = asksAgain(reply) ? { outcome: 'SETTLING' } : observation(reply, true);
+        if (result.outcome === 'SETTLING') lastAskedAgainAt = Math.max(lastAskedAgainAt, now() - start, 1);
         if (result.outcome !== 'PASS' && (result.outcome !== 'SETTLING' || now() - start >= settleMs)) {
           throw new Error(`node ${node}: registered graph ${id} lost readable authority after rotation (${answered(reply)}, ${Math.round((now() - start) / 1000)} s after the first question)`);
         }
@@ -101,7 +117,7 @@ export async function observeAuthorityTargets(targets, request, {
     const healthy = outcomes.every(result => result.outcome === 'PASS');
     if (now() - start >= durationMs) {
       if (!healthy) throw new Error('Authority never settled before the observation deadline');
-      return;
+      return lastAskedAgainAt;
     }
     await sleep(Math.min(intervalMs, durationMs - (now() - start)));
   }
@@ -128,8 +144,9 @@ async function main() {
     console.log(`Captured ${targets.length} readable registered graph/node pairs before rotation`);
   } else {
     const targets = JSON.parse(await readFile(statePath, 'utf8'));
-    await observeAuthorityTargets(targets, request);
-    console.log(`Registered authority remained readable for ${targets.length} graph/node pairs through 180 seconds`);
+    const lastAskedAgainAt = await observeAuthorityTargets(targets, request);
+    console.log(`Registered authority remained readable for ${targets.length} graph/node pairs through 180 seconds`
+      + (lastAskedAgainAt === 0 ? '' : ` (a node last asked for another try ${Math.round(lastAskedAgainAt / 1000)} s after the first question)`));
   }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
