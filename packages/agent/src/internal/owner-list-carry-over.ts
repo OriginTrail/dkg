@@ -103,7 +103,7 @@ export async function endReturnedOwnerListRows(
 /** For the log: which share holds the others back, and what helps. */
 export function unclearOwnerListRowsMessage(unclear: readonly Readonly<SwmAuthorInventoryRowV1>[]): string {
   return `${unclear.length} share(s) are not on this node as the list names them, first "${unclear[0]!.assertionCoordinate}". `
-    + 'Share it again under the same name to put it right. If that is refused, the others go over once it has expired';
+    + 'Share it again under the same name, which can put it right. If that is refused, the others may go over once it has expired';
 }
 
 const FIRST_PAUSE_MS = 60_000;

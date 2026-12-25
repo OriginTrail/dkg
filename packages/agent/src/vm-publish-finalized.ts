@@ -148,8 +148,8 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       throw Object.assign(
         new Error(
           `Cannot publish "${name}" in context graph "${contextGraphId}": it is not a complete full share ` +
-            `resident in Shared Memory (a subset/partial share, an explicitly-unsealed share, or an ` +
-            `already-consumed/published share). Seal and share the full asset (entities:"all") before publishing.`,
+            `resident in Shared Memory. It may be a partial or an unsealed share, or one that has been published ` +
+            `already or has expired. Seal and share the full asset (entities:"all") before publishing.`,
         ),
         { code: PUBLISH_NOT_FULL_SHARE_CODE },
       );
