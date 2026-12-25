@@ -5,6 +5,7 @@ import {
   type PendingJoinRequest,
 } from '../../api.js';
 import { useModalDismiss } from './useModalDismiss.js';
+import { announceJoinDecision } from '../../hooks/useNodeEvents.js';
 import { Count } from '../ds/Badge.js';
 import { Button } from '../ds/Button.js';
 import { X } from 'lucide-react';
@@ -198,6 +199,7 @@ export function ShareProjectModal({ open, onClose, contextGraphId, contextGraphN
     setProcessingRequest(agentAddress);
     try {
       await approveJoinRequest(contextGraphId, agentAddress);
+      announceJoinDecision('join_approved', contextGraphId, 'share-dialog');
       setPendingRequests((prev) => prev.filter((r) => r.agentAddress !== agentAddress));
       setAllowedAgents((prev) => [...new Set([...prev, agentAddress])]);
     } catch (err: any) {
@@ -211,6 +213,7 @@ export function ShareProjectModal({ open, onClose, contextGraphId, contextGraphN
     setProcessingRequest(agentAddress);
     try {
       await rejectJoinRequest(contextGraphId, agentAddress);
+      announceJoinDecision('join_rejected', contextGraphId, 'share-dialog');
       setPendingRequests((prev) => prev.filter((r) => r.agentAddress !== agentAddress));
     } catch (err: any) {
       setAgentError(err?.message || 'Failed to reject');

@@ -3,7 +3,7 @@ import { refreshContextGraphInventory, useContextGraphInventory } from '../hooks
 import { ProgramEditorDialog } from '../components/Programs/ProgramEditorDialog.js';
 import { useMemoryEntityDetails } from '../hooks/useMemoryEntityDetails.js';
 import { api } from '../api-wrapper.js';
-import { useMemoryGraphEvents } from '../hooks/useNodeEvents.js';
+import { useMemoryGraphEvents, useNodeEvents } from '../hooks/useNodeEvents.js';
 import { VmReceiptsProvider, useVmReceiptsResource } from '../hooks/useVmReceipts.js';
 import { isUserFacingSubGraph } from '../lib/subGraphs.js';
 import { ImportFilesModal } from '../components/Modals/ImportFilesModal.js';
@@ -438,6 +438,10 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
   }, [cg?.id]);
 
   useEffect(() => { refreshParticipants(); }, [refreshParticipants]);
+  // An approval on this page reads the list again through onParticipantsChanged.
+  useNodeEvents(({ type, from, data }) => {
+    if (type === 'join_approved' && from !== 'overview' && data.contextGraphId === cg?.id) refreshParticipants();
+  });
 
   const refreshSubGraphCount = useCallback(() => {
     const requestId = ++subGraphRequestRef.current;

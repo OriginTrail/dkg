@@ -5,7 +5,7 @@ import { useProjectProfile } from '../../../hooks/useProjectProfile.js';
 import { canonicalAgentDid, normalizeAccessPolicy } from '../../../lib/contextGraphSidebar.js';
 import { layerNoun, useCanonicalTriples, type LayerView } from '../helpers.js';
 import { StatStrip } from '../../../components/ContextGraphPrimitives.js';
-import { useNodeEvents } from '../../../hooks/useNodeEvents.js';
+import { announceJoinDecision, useNodeEvents } from '../../../hooks/useNodeEvents.js';
 import { AgentDot } from '../../../components/AgentDot.js';
 import { overviewRoleState, type OverviewAgentIdentity, type OverviewAgentStatus, type OverviewParticipantsStatus } from './overview-role.js';
 import { useContextGraphColor, ContextGraphMark } from '../../../context-graph-colors.js';
@@ -631,6 +631,8 @@ export function PendingJoinRequestsSection({
       && event.type !== 'join_rejected'
     ) return;
     if (event.data?.contextGraphId !== contextGraphId) return;
+    // Its own answer has already taken the row off the list.
+    if (event.from === 'overview') return;
     refresh();
   }, [contextGraphId, refresh]));
 
@@ -656,6 +658,7 @@ export function PendingJoinRequestsSection({
     setProcessing(addr);
     try {
       await approveJoinRequest(contextGraphId, addr);
+      announceJoinDecision('join_approved', contextGraphId, 'overview');
       setRequests(prev => prev.filter(r => r.agentAddress !== addr));
       onParticipantsChanged?.();
     } catch { /* noop */ } finally { setProcessing(null); }
@@ -665,6 +668,7 @@ export function PendingJoinRequestsSection({
     setProcessing(addr);
     try {
       await rejectJoinRequest(contextGraphId, addr);
+      announceJoinDecision('join_rejected', contextGraphId, 'overview');
       setRequests(prev => prev.filter(r => r.agentAddress !== addr));
       onParticipantsChanged?.();
     } catch { /* noop */ } finally { setProcessing(null); }

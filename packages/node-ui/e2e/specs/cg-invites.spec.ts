@@ -64,7 +64,7 @@ test.describe('Context Graph invites — overview panel', () => {
 });
 
 test.describe('Context Graph invites — a member joins and leaves', () => {
-  test('a request from another node is approved in the share dialog, and the member removed again', async ({ shell, leftPanel, projectLayer, shareProjectModal }) => {
+  test('a request from another node is approved in the share dialog, and the member removed again', async ({ shell, leftPanel, projectLayer, shareProjectModal, page }) => {
     // More than the waits below add up to, so a slow run fails at the step it stopped at.
     test.setTimeout(360_000);
     const stamp = Date.now();
@@ -80,6 +80,9 @@ test.describe('Context Graph invites — a member joins and leaves', () => {
 
     await shell.goto();
     await leftPanel.expandProject(graph.name);
+    // The request also waits on the project page, behind the dialog.
+    const onProjectPage = page.locator('[data-section="join-requests"] .v10-po-join-item').filter({ hasText: agent.name });
+    await expect(onProjectPage).toHaveCount(1);
     await projectLayer.clickShare();
     // The invite code is what the other node needs: the graph and the node to ask.
     await expect(dialog.locator('.v10-share-code-text')).toHaveText(new RegExp(`^\\s*${graph.id}\\s+12D3Koo\\w+\\s*$`));
@@ -92,6 +95,7 @@ test.describe('Context Graph invites — a member joins and leaves', () => {
     await request.getByRole('button', { name: 'Approve' }).click();
     await expect(request).toHaveCount(0, { timeout: 30_000 });
     await expect(dialog).toContainText('No pending join requests.');
+    await expect(onProjectPage, 'it leaves the project page without a reload').toHaveCount(0, { timeout: 15_000 });
     await expect.poll(() => isAllowed(graph.id, agent.address), { message: 'node 1 lists the new member', timeout: 15_000 }).toBe(true);
     expect(await pendingRequestNames(graph.id)).not.toContain(agent.name);
     await expect.poll(() => answerToJoiningNode(graph.id), { message: 'what node 2 was told', timeout: 60_000 }).toBe('join_approved');

@@ -27,9 +27,14 @@ export type NodeEventType =
   | 'notification'
   | 'connected';
 
+/** A place in this UI where the owner answers a join request. */
+export type JoinDecider = 'overview' | 'share-dialog' | 'bell';
+
 export interface NodeEvent {
   type: NodeEventType;
   data: Record<string, unknown>;
+  /** Set on an event this tab announced itself; the node's own events have none. */
+  from?: JoinDecider;
 }
 
 type Listener = (event: NodeEvent) => void;
@@ -114,6 +119,22 @@ export function subscribeNodeEvents(fn: Listener): () => void {
     listeners.delete(fn);
     if (listeners.size === 0) disconnect();
   };
+}
+
+/**
+ * Tells this tab's listeners that a join request was just approved or rejected here: the node
+ * sends that event to the joining side only. `from` lets the one who answered skip its own.
+ */
+export function announceJoinDecision(
+  type: 'join_approved' | 'join_rejected',
+  contextGraphId: string,
+  from: JoinDecider,
+): void {
+  for (const eventType of [type, 'notification'] as const) {
+    for (const fn of listeners) {
+      try { fn({ type: eventType, data: { contextGraphId }, from }); } catch { /* never crash listeners */ }
+    }
+  }
 }
 
 /**
