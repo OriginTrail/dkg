@@ -226,7 +226,8 @@ the exact finalized version, in whichever sub-graph. An asset that was
 transferred and then updated by its new owner can no longer be supplied by the
 former owner's catalog, even if that catalog still has a row for it. The new
 version must be held in the sub-graph that the catalog covers, and the former
-owner's row is not shown in shared memory. If the node does not hold the
+owner's row is not shown in shared memory. The row stays if it is newer than
+that version and its author owns the asset again. If the node does not hold the
 version, status reports `known-incomplete` with reason
 `no-authorized-provider`, and the head is tried again. The receiver does not use
 a public or curator fallback.

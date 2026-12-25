@@ -227,17 +227,24 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - The new owner of an asset can update it with `POST /api/update`. Before, the
   node refused every signature but the first author's, also after the asset had
   changed hands. The UAL stays the same, and only the address that owns the
-  asset on the chain can update it. An update by a new owner starts with that
-  owner's settings. Updating such an asset by its name or through the publish
-  queue is still refused. A signature that doesn't fit is now a 422 with the
-  code `KA_UPDATE_ATTESTATION_INVALID`, and an asset that doesn't exist on the
-  chain a 404 with `KA_UPDATE_ASSET_NOT_FOUND`.
-- The catalog of an author in a private context graph advances again when the
-  author also has published assets in a sub-graph, or when an asset in it has
-  been updated by a new owner. Before, members refused every later version of
-  that catalog. A member now needs to hold the published version of those
-  assets, which it gets through sync. Catalogs of the sub-graphs themselves are
-  still not supported in a private graph.
+  asset on the chain can update it. The first update by a new owner doesn't take
+  over the former owner's access settings. The route has no field for them, so
+  the defaults apply: `ownerOnly` when the new version has a private part, else
+  `public`, with the node's own peer as the publisher. Updating such an asset by
+  its name or through the publish queue is still refused. The answers:
+  - 403 `KA_UPDATE_AUTHOR_NOT_OWNER`, as before, when the signer doesn't own the
+    asset;
+  - 404 `KA_UPDATE_ASSET_NOT_FOUND`, new, when the asset isn't on the chain;
+  - 422, as before, when the signature is missing or doesn't fit, now with the
+    code `KA_UPDATE_ATTESTATION_INVALID`;
+  - 200 with `status: "failed"` when the chain refuses the update, for example
+    because the asset is transferred while the update is on its way.
+- On nodes that are configured to apply the catalogs of a private context graph,
+  an author's catalog advances when the author also has published assets in a
+  sub-graph, or when an asset in it has been updated by a new owner. Before,
+  these nodes refused every later version of that catalog. They now need to hold
+  the published version of those assets, which they get through sync. Catalogs
+  of the sub-graphs themselves are still not supported in a private graph.
 - A Core that was off when an asset was published into a private context
   graph, or that joined the network later, can now prove that asset. Cores
   prove such a graph by its public catalog, which reached them only with the

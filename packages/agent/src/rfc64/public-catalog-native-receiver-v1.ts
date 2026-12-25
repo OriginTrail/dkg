@@ -1365,8 +1365,8 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           cause,
           'catalog applied-head precommit',
         ),
-        (kaIds) => releaseSupersededRows(this.options.store, trustedCatalogScope.contextGraphId,
-          [...predecessorRows, ...preparedRows.map(({ row }) => row)], transitionJournal, kaIds),
+        (kaIds) => releaseSupersededRows(this.options.store, this.options.writeLocks ?? new Map(),
+          trustedCatalogScope.contextGraphId, predecessorRows, preparedRows, transitionJournal, kaIds),
       );
 
       let appliedHeadStatus: 'applied' | 'existing';

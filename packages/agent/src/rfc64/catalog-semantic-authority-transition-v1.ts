@@ -16,6 +16,7 @@ import {
   type Digest32V1,
   type KaIdV1,
 } from '@origintrail-official/dkg-core';
+import { swmKaWriteLockKey, withKeyedLocks } from '@origintrail-official/dkg-publisher';
 import {
   invalidateSwmMaterializationWitness,
   quadsToNQuads,
@@ -56,6 +57,12 @@ export interface Rfc64SemanticTransitionPreimageV1
   extends Rfc64SemanticTransitionLocationV1 {
   readonly graphQuads: readonly Readonly<Quad>[];
   readonly sealQuads: readonly Readonly<Quad>[];
+}
+
+/** A row of the new head whose content this transition wrote. */
+export interface Rfc64ActivatedCatalogRowV1 {
+  readonly row: Readonly<AuthorCatalogRowV1>;
+  readonly projectionMetadata: { readonly kaUal: string };
 }
 
 export function planRfc64CatalogOwnedRowRemovalV1(
@@ -169,30 +176,40 @@ export async function restoreRfc64SemanticTransitionV1(
  * it any more. Whoever reads shared memory must not get the row's content
  * beside, or in place of, what the new owner shared or published. The location
  * gets back what it held before this transition, unless that was already a
- * version from this lane (`laneRows`: the applied rows and those of the new
- * head); then nothing stays there.
+ * version from this lane (the applied rows and those of the new head); then
+ * nothing stays there. Each row is released under the asset's write lock, and
+ * only while the location still holds it: what arrived since then stays.
  */
 export async function releaseRfc64SupersededCatalogRowsV1(
   store: TripleStore,
+  writeLocks: Map<string, Promise<void>>,
   contextGraphId: ContextGraphIdV1,
-  laneRows: readonly Readonly<AuthorCatalogRowV1>[],
+  appliedRows: readonly Readonly<AuthorCatalogRowV1>[],
+  activated: readonly Rfc64ActivatedCatalogRowV1[],
   journal: readonly Readonly<Rfc64SemanticTransitionPreimageV1>[],
   supersededKaIds: readonly KaIdV1[],
 ): Promise<void> {
+  const laneRows = [...appliedRows, ...activated.map(({ row }) => row)];
   for (const kaId of supersededKaIds) {
+    const target = activated.find(({ row }) => row.kaId === kaId);
     const swmGraph = deriveRfc64PublicSwmGraphV1(contextGraphId, kaId);
     const preimage = journal.find((entry) => entry.swmGraph === swmGraph);
-    if (preimage === undefined) {
+    if (target === undefined || preimage === undefined) {
       throw new Error(`superseded KA ${kaId} is not part of this semantic transition`);
     }
     const heldLaneVersion = laneRows.some((row) => row.kaId === kaId
       && graphHoldsCatalogProjectionV1(preimage.graphQuads, row.projectionDigest));
-    await restoreRfc64SemanticTransitionV1(store, [
-      heldLaneVersion ? { ...preimage, graphQuads: [], sealQuads: [] } : preimage,
-    ]);
-    await invalidateSwmMaterializationWitness(store, swmGraph, {
-      source: 'rfc64-public-catalog-superseded-row.witnessInvalidate',
-    }).catch(() => {});
+    const lock = swmKaWriteLockKey(contextGraphId, undefined, target.projectionMetadata.kaUal);
+    await withKeyedLocks(writeLocks, [lock], async () => {
+      const [current] = await snapshotRfc64SemanticTransitionV1(store, [preimage]);
+      if (!graphHoldsCatalogProjectionV1(current?.graphQuads ?? [], target.row.projectionDigest)) return;
+      await restoreRfc64SemanticTransitionV1(store, [
+        heldLaneVersion ? { ...preimage, graphQuads: [], sealQuads: [] } : preimage,
+      ]);
+      await invalidateSwmMaterializationWitness(store, swmGraph, {
+        source: 'rfc64-public-catalog-superseded-row.witnessInvalidate',
+      }).catch(() => {});
+    });
   }
 }
 

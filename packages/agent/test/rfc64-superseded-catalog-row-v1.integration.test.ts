@@ -9,11 +9,11 @@ import {
   CONTEXT_GRAPH_SHARED_PROJECTION_ID_V1, MemoryLayer, computeAuthorCatalogScopeDigestV1, contextGraphLayerUri,
   type AuthorCatalogScopeV1, type ContextGraphPolicyV1, type Digest32V1, type EvmAddressV1, type MemberRosterV1,
 } from '@origintrail-official/dkg-core';
-import { computeFlatKCRootV10, generateGraphKnowledgeAssetMetadata } from '@origintrail-official/dkg-publisher';
+import { computeFlatKCRootV10, generateGraphKnowledgeAssetMetadata, swmKaWriteLockKey } from '@origintrail-official/dkg-publisher';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { parseNQuads } from '../src/dkg-agent-utils.js';
 import { createRfc64CatalogAppliedHeadCoordinatorV1 } from '../src/rfc64/catalog-applied-head-coordinator-v1.js';
@@ -101,9 +101,17 @@ async function memberNode() {
     writeLocks: new Map(),
     retire: async () => { throw new Error('nothing was published from this catalog'); },
   });
+  const checks = coordinator as unknown as Rfc64PublicCatalogNativeBeforeAppliedHeadCommitHandlerV1;
+  let afterChecks = async (): Promise<void> => {};
+  const writeLocks = new Map<string, Promise<void>>();
   const receiver = fixture.createReceiver(
     fixture.receiverPersistence.inventory, undefined, undefined, store,
-    coordinator as unknown as Rfc64PublicCatalogNativeBeforeAppliedHeadCommitHandlerV1,
+    Object.assign(async (...args: Parameters<typeof checks>) => {
+      const lifecycle = await checks(...args);
+      await afterChecks();
+      return lifecycle;
+    }, checks.admit === undefined ? {} : { admit: checks.admit }),
+    undefined, undefined, undefined, undefined, writeLocks,
   );
 
   await store.insert(named('Published by the new owner').map((quad) => ({ ...quad, graph: VERIFIED })));
@@ -125,6 +133,13 @@ async function memberNode() {
     `SELECT ?name WHERE { ?asset <${NAME}> ?name }`, { contextGraphId: CONTEXT_GRAPH_ID, ...scope },
   )).bindings.map(({ name }) => name).sort();
   return {
+    writeLocks,
+    /** Runs when the head's rows are in shared memory and checked, right before those of other owners are taken out. */
+    whenChecked: (run: () => Promise<void>) => { afterChecks = run; },
+    replaceShared: async (quads: readonly Quad[]) => {
+      await store.dropGraph(SHARED);
+      await store.insert(quads.map((quad) => ({ ...quad, graph: SHARED })));
+    },
     share: (quads: readonly Quad[]) => store.insert(quads.map((quad) => ({ ...quad, graph: SHARED }))),
     applyHead: () => fixture.synchronizeGoverned(receiver),
     appliedHead: () => fixture.receiverPersistence.inventory.readAppliedCatalogHeadV1(
@@ -186,5 +201,40 @@ describe('a reader of a private graph, after the head of an asset\'s former owne
     expect(node.appliedHead()).toBe(node.nextHead);
     expect(await node.readShared()).toEqual([]);
     expect(await node.readCombined()).toEqual(['"Published by the new owner"']);
+  }, 30_000);
+
+  it('keeps what the new owner shares while the head is applied', async () => {
+    const node = await memberNode();
+    node.whenChecked(() => node.replaceShared(named('Shared by the new owner')));
+
+    await node.applyHead();
+
+    expect(node.appliedHead()).toBe(node.nextHead);
+    expect(await node.readShared()).toEqual(['"Shared by the new owner"']);
+  }, 30_000);
+
+  it('waits for the asset\'s write lock before the former owner\'s version is taken out', async () => {
+    const node = await memberNode();
+    const key = swmKaWriteLockKey(CONTEXT_GRAPH_ID, undefined, UAL);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    node.whenChecked(async () => { node.writeLocks.set(key, held); });
+
+    const applied = node.applyHead();
+    try {
+      await vi.waitFor(() => {
+        expect(node.writeLocks.get(key)).toBeDefined();
+        expect(node.writeLocks.get(key)).not.toBe(held);
+      }, { timeout: 20_000 });
+      // Whoever has the lock finishes a share in the meantime.
+      expect(await node.readShared()).toEqual([FORMER]);
+      await node.replaceShared(named('Shared by the new owner'));
+    } finally {
+      release();
+      await applied;
+    }
+
+    expect(await node.readShared()).toEqual(['"Shared by the new owner"']);
+    expect(node.writeLocks.has(key)).toBe(false);
   }, 30_000);
 });

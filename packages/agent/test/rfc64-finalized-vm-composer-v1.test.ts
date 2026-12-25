@@ -270,7 +270,9 @@ describe('RFC-64 finalized VM placement composition', () => {
       const composed = composeFinalizedVmSetV1({ ...base, inventory });
 
       expect(composed.materializations).toEqual([]);
-      expect(composed.existingMaterializationChecks).toEqual([{ candidate: inventory.rows[1], reason: 'other-signer' }]);
+      expect(composed.existingMaterializationChecks).toEqual([{
+        candidate: inventory.rows[1], reason: 'other-signer', ...(version === '3' ? { newerRow: true } : {}),
+      }]);
     }
   });
 
