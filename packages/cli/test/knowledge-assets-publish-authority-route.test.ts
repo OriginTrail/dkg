@@ -259,6 +259,17 @@ describe('POST /api/knowledge-assets/:name/vm/publish — a briefly unavailable 
     });
   });
 
+  it('asks for another try while the node publishes other content of the asset', async () => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const error = 'This node is publishing did:dkg:x right now. No second transaction was sent.';
+    await startWithPublish(vi.fn(async () => {
+      throw Object.assign(new Error(error), { code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' });
+    }));
+    expect(await postPublish()).toEqual({ status: 503, retryAfter: '5', body: {
+      code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS', error, retryable: true,
+    } });
+  });
+
   it('says that a repeat publishes the newer content when the publish gave way to a share', async () => {
     vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     await startWithPublish(vi.fn(async () => {
