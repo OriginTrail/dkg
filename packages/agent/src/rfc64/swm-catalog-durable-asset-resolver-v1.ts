@@ -211,7 +211,8 @@ async function resolveDurableCatalogAssetV1(
     // lane may fall back, and the confirmed metadata envelope plus the strict
     // author seal still have to prove the exact VM projection.
     if (laneKind !== 'private') {
-      throw new CatalogRepairIntegrityErrorV1(`durable RFC-64 workspace head differs for ${identity.kaUal}`);
+      const row = resolution.kind === 'inventory-row' ? resolution.row : undefined;
+      throw new CatalogRepairIntegrityErrorV1(`durable RFC-64 workspace head differs for ${identity.kaUal} ROW v${identity.assertionVersion} op=${row?.shareOperationId} pub=${row?.publicTripleCount} priv=${row?.privateTripleCount} HEAD ${head === undefined ? 'none' : `v${head.assertionVersion} ops=${head.shareOperationIds.join(',')} pub=${head.publicTripleCount} priv=${head.privateTripleCount} access=${head.access.kind}/${head.access.accessPolicy} at=${head.publishedAt}`} SEAL pub=${seal.publicTripleCount} priv=${seal.privateTripleCount}`);
     }
     projectionQuads = await resolveVerifiedVmProjection();
   }
