@@ -1,0 +1,165 @@
+### publisher/unfound-update-sent-again
+# An update whose transaction the chain does not show at the moment goes back into the queue; if it lands late, the user pays for the same update twice.
+--- a/packages/publisher/src/async-lift-publisher-impl.ts
++++ b/packages/publisher/src/async-lift-publisher-impl.ts
+@@ -1816,7 +1816,7 @@
+         );
+         return true;
+       }
+-      if (resolution.status === 'not-found' && queuedLiftOperationKind(recoverable) === 'create') {
++      if (resolution.status === 'not-found') {
+         // Reset BEFORE release — see the evidence-free reset above for why the order matters.
+         await scope.commitRecoveryReset(
+           buildLiftJobAcceptedReset(recoverable, {
+
+### publisher/last-check-before-sending-ignored
+# The answer "already published" of the last check before sending is ignored; an asset published in the meantime is sent and paid again.
+--- a/packages/publisher/src/async-lift-publisher-impl.ts
++++ b/packages/publisher/src/async-lift-publisher-impl.ts
+@@ -1151,9 +1151,6 @@
+     if (finalPreflight.kind === 'failed') {
+       return await this.failKnowledgeAssetVmPublishExecution(session, finalPreflight.error, { neverDispatched: true });
+     }
+-    if (finalPreflight.value?.action === 'noop') {
+-      return await this.finalizeKnowledgeAssetVmPublishNoop(session, snapshot, snapshotMetadata);
+-    }
+ 
+     const executionAttempt = await executeKnowledgeAssetVmPublishWithWriteAhead({
+       recordBeforeSend: record => this.recordBroadcastProgressBeforeSend(session, {
+
+### publisher/quote-in-text-ends-it
+# An escaped quote inside a text value ends the value; assets with quotation marks in a text are read wrongly and refused by the receiving node.
+--- a/packages/publisher/src/publish-handler.ts
++++ b/packages/publisher/src/publish-handler.ts
+@@ -937,7 +937,7 @@
+       let j = i + 1;
+       while (j < line.length) {
+         if (line[j] === '\\') {
+-          j += 2;
++          j += 1;
+           continue;
+         }
+         if (line[j] === '"') {
+
+### publisher/position-saved-too-far
+# The saved position in the chain passes the last event that is fully handled; after a restart the node never sees the updates in between.
+--- a/packages/publisher/src/chain-event-lane-runner.ts
++++ b/packages/publisher/src/chain-event-lane-runner.ts
+@@ -416,7 +416,7 @@
+     const ceiling = lane.spec.persistCeiling?.();
+     return ceiling === undefined || !Number.isSafeInteger(ceiling)
+       ? scannedBlock
+-      : Math.max(0, Math.min(scannedBlock, ceiling));
++      : Math.max(scannedBlock, ceiling);
+   }
+ 
+   private async scanLane(
+
+### publisher/signed-price-not-sent
+# The amount the Cores signed is not passed on with an update; the price is worked out again and, once it has moved, the contract refuses the update.
+--- a/packages/publisher/src/dkg-publisher.ts
++++ b/packages/publisher/src/dkg-publisher.ts
+@@ -5346,7 +5346,6 @@
+             // collected ACK signatures fail the on-chain verify. Undefined
+             // when no provider ran (minSig=1 self-sign path) — the adapter
+             // then derives newTokenAmount itself as before.
+-            boundNewTokenAmount: boundUpdateTokenAmount,
+             publisherAddress,
+             publisherNodeIdentityId: attributionIdentityId,
+             v10Origin: true,
+
+### chain/small-growth-costs-nothing
+# An update that makes an asset only a little larger is quoted without an extra payment; the contract refuses it and the update can never be made.
+--- a/packages/chain/src/evm-adapter-publish.ts
++++ b/packages/chain/src/evm-adapter-publish.ts
+@@ -1081,7 +1081,6 @@
+           // strict-positive delta (contract rejects deltaTokenAmount==0).
+           growthCost = 1n;
+         }
+-        if (growthCost === 0n) growthCost = 1n;
+       } catch (err) {
+         throw new Error(
+           `Failed to read askStorage for byte-size growth costing: ${(err as Error).message}`,
+
+### chain/too-low-amount-kept
+# An amount the user gives that is below the least the contract takes is sent as it is; the update is refused on chain.
+--- a/packages/chain/src/evm-adapter-publish.ts
++++ b/packages/chain/src/evm-adapter-publish.ts
+@@ -1091,7 +1091,7 @@
+ 
+     const minimumTokenAmount = params.currentTokenAmount + growthCost;
+     const baseTokenAmount = params.userProvidedNewTokenAmount ?? minimumTokenAmount;
+-    const raw = baseTokenAmount > minimumTokenAmount ? baseTokenAmount : minimumTokenAmount;
++    const raw = baseTokenAmount;
+     // Metadata-only updates carry the existing total, including a legacy zero.
+     // Keep the uint256 boundary that the publish-floor helper also enforced.
+     if (raw < 0n || raw > ethers.MaxUint256) {
+
+### chain/failed-price-remembered
+# A price request that failed once stays remembered while a publish is planned; every later question for the same lifetime fails, though the endpoint answers again.
+--- a/packages/chain/src/evm-adapter-publish.ts
++++ b/packages/chain/src/evm-adapter-publish.ts
+@@ -198,7 +198,6 @@
+         .catch((error) => {
+           // A transient PCA-lock quote failure must not poison the fallback
+           // direct-spend quote for the same numeric lifetime.
+-          quoteCache.delete(cacheKey);
+           throw error;
+         });
+       quoteCache.set(cacheKey, pending);
+
+### chain/replacement-without-fee-cap
+# The fee limit the operator set is not passed on for replacement transactions; a stuck publish is raised beyond the limit.
+--- a/packages/chain/src/evm-adapter-base.ts
++++ b/packages/chain/src/evm-adapter-base.ts
+@@ -1906,7 +1906,6 @@
+   protected createStuckTransactionRecovery(target: StuckTransactionTarget): StuckTransactionRecovery | undefined {
+     return stuckTransactionRecoveryFor(target, {
+       receiptTimeoutMs: this.receiptTimeoutMs,
+-      maxFeePerGasCap: this.maxFeePerGasWei,
+       feeFloor: this.feeFloor,
+       readHead: (label, read, deadlineMs) => this.readTipProvider(label, read, { deadlineMs }),
+       read: (label, read, deadlineMs) => this.readProvider(label, read, { deadlineMs }),
+
+### chain/empty-wallet-seen-as-funded
+# After a refused publish the remembered balance is looked at, not the current one; a wallet that has just run empty is not named and the user sees a contract error.
+--- a/packages/chain/src/evm-adapter-base.ts
++++ b/packages/chain/src/evm-adapter-base.ts
+@@ -2939,7 +2939,7 @@
+         // revert is never re-read as a funds problem. Reuse the SINGLE
+         // isWalletPublishFundable predicate so selection and enrichment can't
+         // drift on the funding rules.
+-        const f = await this.getWalletFunding(signer.address, { forceRefresh: true });
++        const f = await this.getWalletFunding(signer.address);
+         selectedShort = !(await this.isWalletPublishFundable(signer.address, f, requiredTracWei));
+       }
+       // Only emit NO_FUNDED_PUBLISHER_WALLET — which asserts the WHOLE pool is
+
+### chain/own-pending-counts-as-mined
+# The count of transactions includes those still waiting; the stuck transaction itself looks mined, is never replaced and blocks the wallet.
+--- a/packages/chain/src/stuck-transaction-recovery.ts
++++ b/packages/chain/src/stuck-transaction-recovery.ts
+@@ -363,7 +363,7 @@
+       // One endpoint answers both, so the nonce and base fee describe one head.
+       readChainHead: () => chain.readHead('stuck transaction check', async (provider) => {
+         const [latestNonce, block] = await Promise.all([
+-          provider.getTransactionCount(signer.address, 'latest'),
++          provider.getTransactionCount(signer.address, 'pending'),
+           provider.getBlock('latest'),
+         ]);
+         return { latestNonce, baseFeePerGas: block?.baseFeePerGas ?? null };
+
+### chain/log-place-as-transaction-place
+# A created asset is reported with the place of its log instead of that of its transaction; an update in the same block then looks older and is skipped.
+--- a/packages/chain/src/evm-adapter-events.ts
++++ b/packages/chain/src/evm-adapter-events.ts
+@@ -405,7 +405,7 @@
+                   // verified receipt, NOT a gossip-supplied `msg.txIndex`,
+                   // because the latter is trust-based and can be inflated
+                   // to lock out a legitimate same-block update.
+-                  txIndex: log.transactionIndex,
++                  txIndex: log.index,
+                   // Greenfield: no batch mint → publisher is the KA owner
+                   // (Transfer recipient), falling back to the attested author.
+                   publisherAddress: mint?.publisherAddress ?? ownerByTokenId.get(idStr) ?? author,
+

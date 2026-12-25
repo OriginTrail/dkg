@@ -1,0 +1,3 @@
+# What a network with a history does to the suites that come after the half-hour soak.
+devnet 6
+run busy 7200 bash devnet/qa/busy.sh

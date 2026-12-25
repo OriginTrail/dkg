@@ -1,0 +1,2 @@
+# All unit and component tests of the dashboard, no network.
+run node-ui 1500 pnpm --filter @origintrail-official/dkg-node-ui exec vitest run
