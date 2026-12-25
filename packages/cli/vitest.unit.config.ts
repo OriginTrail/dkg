@@ -191,6 +191,9 @@ export default defineConfig({
           // A node whose home lies on a small file system that fills up: one live
           // daemon on the mock chain. Linux only, mounts a tmpfs with sudo.
           'test/full-disk-live.test.ts',
+          // The HTTP API's limit settings (corsOrigins, rateLimit, maxInFlightRequests,
+          // maxConnections) on live daemons on the mock chain. Waits out one rate window.
+          'test/api-limits-live.test.ts',
           // Node-admin read-graph commands: routes on a real read-graph layer, command and client.
           'test/read-graphs-route.test.ts',
           'test/daemon-read-graph-rollback-wiring.test.ts',
