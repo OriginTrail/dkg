@@ -8,7 +8,7 @@ import type { ChainEvent } from './knowledge-asset-update-identity.js';
 export type { ChainEvent } from './knowledge-asset-update-identity.js';
 import type { ContextGraphAuthorityIndexRevisionReader } from './context-graph-authority-index-reader.js';
 export type { ContextGraphAuthorityIndexRevisionReader } from './context-graph-authority-index-reader.js';
-import type { IndexedContextGraphCountReader } from './indexed-context-graph-count.js';
+import type { IndexedContextGraphCount, IndexedContextGraphCountReader } from './indexed-context-graph-count.js';
 export type { IndexedContextGraphCount, IndexedContextGraphCountReader } from './indexed-context-graph-count.js';
 import type { RandomSamplingAvailability } from './random-sampling-availability.js';
 import type { RandomSamplingReadContextReader } from './random-sampling-read-context.js';
@@ -2515,10 +2515,10 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
    * The `kaId` registered at ordinal `index` within `contextGraphId`, sourced
    * from `ContextGraphStorage.getContextGraphKCAt(uint256,uint256)`. `index`
    * is 0-based and MUST be `< getContextGraphKCCount(contextGraphId)` (the
-   * Solidity read reverts on out-of-range). Pairs with the count read to walk
-   * a CG's registration sequence ordinal-by-ordinal during a reconcile sweep.
+   * Solidity read reverts on out-of-range). Pairs with the count read to walk a CG's sequence.
+   * `listed`, an index's list whose end the caller found on chain, may save the request.
    */
-  getContextGraphKCAt?(contextGraphId: bigint, index: bigint): Promise<bigint>;
+  getContextGraphKCAt?(contextGraphId: bigint, index: bigint, listed?: IndexedContextGraphCount): Promise<bigint>;
 
   /**
    * On-chain access policy for `contextGraphId`. Read from
