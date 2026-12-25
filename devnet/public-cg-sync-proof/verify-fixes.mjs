@@ -22,7 +22,8 @@
  *          => Assert a member shares, and a DIFFERENT agent (the curator) can
  *             VM-publish that member's asset successfully.
  *
- * Usage: node devnet/public-cg-sync-proof/verify-fixes.mjs
+ * Usage: ./scripts/devnet.sh start 6 && node devnet/public-cg-sync-proof/verify-fixes.mjs
+ * For a devnet elsewhere set DEVNET_DIR and API_PORT_BASE as for devnet.sh.
  */
 
 import { readFileSync, existsSync } from 'node:fs';
@@ -31,8 +32,8 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, '..', '..');
-const DEVNET_DIR = process.env.DEVNET_DIR || join(REPO, '.devnet-1009');
-const PORT_BASE = Number(process.env.API_PORT_BASE || 9400);
+const DEVNET_DIR = process.env.DEVNET_DIR || join(REPO, '.devnet');
+const PORT_BASE = Number(process.env.API_PORT_BASE || 9201);
 const nodeUrl = (n) => `http://127.0.0.1:${PORT_BASE + n - 1}`;
 
 function adminToken() {
@@ -72,37 +73,42 @@ async function importFile(node, name, bearer, contextGraphId, fileName, content)
   return { ok: res.ok, status: res.status, json };
 }
 
+/** What a node answers for a moment after it learned of a graph, until it has synced it. */
+const NOT_READY = ['CONTEXT_GRAPH_NOT_WRITABLE', 'CONTEXT_GRAPH_NOT_FOUND', 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE'];
+
 /**
- * A CG is "known" as soon as it is registered, but writes are refused until it
- * is locally synced (CONTEXT_GRAPH_NOT_WRITABLE). Subscribing only *queues* the
- * catch-up, so a write issued immediately after subscribe races it.
+ * Send a request about a graph until the node is ready for it. Subscribing only
+ * queues the catch-up, and `subscribed` flips true at once, so the request itself is
+ * the only honest sign that the graph has arrived. Gives back the last answer.
  */
-/**
- * Retry the actual write until the CG becomes writable. Probing a status field
- * is unreliable here: `subscribed` flips true the instant subscribe returns,
- * while writes stay refused (CONTEXT_GRAPH_NOT_WRITABLE) until catch-up has
- * actually synced the graph. The write itself is the only honest readiness
- * signal, so retry it rather than guess from metadata.
- */
-async function writeWhenWritable(node, path, bearer, body, budgetMs = 120_000) {
+async function postWhenReady(node, path, bearer, body, budgetMs = 120_000) {
   const start = Date.now();
-  let last;
-  while (Date.now() - start < budgetMs) {
+  for (;;) {
     const r = await api(node, path, { method: 'POST', bearer, body });
-    if (r.ok) return { ...r, waitedMs: Date.now() - start };
-    last = r;
-    if (r.json?.code !== 'CONTEXT_GRAPH_NOT_WRITABLE') return { ...r, waitedMs: Date.now() - start };
+    const waitedMs = Date.now() - start;
+    if (r.ok || !NOT_READY.includes(r.json?.code) || waitedMs > budgetMs) return { ...r, waitedMs };
     await new Promise((res) => setTimeout(res, 3000));
   }
-  return { ...(last ?? { ok: false, status: 0, json: {} }), waitedMs: Date.now() - start };
 }
 
-async function sparql(node, bearer, query) {
-  const r = await api(node, '/api/query', { method: 'POST', bearer, body: { sparql: query }, timeoutMs: 60_000 });
+async function subscribe(check, node, bearer, contextGraphId) {
+  const r = await postWhenReady(node, '/api/context-graph/subscribe', bearer, { contextGraphId });
+  record(check, r.ok, r.ok ? `after ${r.waitedMs}ms` : `${r.status} ${JSON.stringify(r.json).slice(0, 200)}`);
+}
+
+// Every read names its context graph: a query without one is refused while the
+// node holds a graph the caller cannot read. `includeContextGraphPartitions`
+// lets `GRAPH ?g` reach the graph's own shared and verifiable memory graphs.
+async function sparql(node, bearer, contextGraphId, query, scope = { includeContextGraphPartitions: true }) {
+  const r = await api(node, '/api/query', {
+    method: 'POST', bearer, timeoutMs: 60_000,
+    body: { sparql: query, contextGraphId, ...scope },
+  });
   if (!r.ok) throw new Error(`sparql node${node}: ${r.status} ${JSON.stringify(r.json).slice(0, 200)}`);
   return r.json?.result?.bindings ?? [];
 }
 
+/** Ask until `done`; when it gives up, `note` says what was seen last, or the last error. */
 async function waitFor(fn, budgetMs = 90_000) {
   const start = Date.now();
   let last;
@@ -148,9 +154,7 @@ async function main() {
     record('#1779: CG registered', Boolean(create.ok && create.json.registered),
       create.json?.onChainId ? `onChainId=${create.json.onChainId}` : JSON.stringify(create.json).slice(0, 160));
 
-    await api(2, '/api/context-graph/subscribe', {
-      method: 'POST', bearer: peer.token, body: { contextGraphId: cgId },
-    });
+    await subscribe('#1779: peer subscribed', 2, peer.token, cgId);
 
     // A Markdown document with headings — the exact shape that produced
     // blank-node section entities and triggered the skolem-ID rejection.
@@ -178,49 +182,32 @@ async function main() {
       record('#1779: author shared markdown KA to SWM', share.ok,
         share.ok ? `status=${share.json?.status ?? 'ok'}` : JSON.stringify(share.json).slice(0, 200));
 
-      // The bug's signature: peer has metadata but ZERO content triples.
-      // So count CONTENT triples specifically — those carrying the heading text.
-      // Markdown import skolemizes subjects (urn:dkg:ka-skolem:cN), so they cannot
-      // be bound with VALUES the way the scale/hold-out counts are.
-      // Must match ONLY imported markdown body text. The previous filter also
-      // matched anything carrying the run stamp — including the context graph's
-      // own name literal ("FX md <stamp>") — so it could report
-      // "PEER sees markdown CONTENT triples" while the peer had received
-      // metadata and zero imported content: exactly the #1779 signature this
-      // check exists to detect. Bind distinctive body strings that appear only
-      // in the document, and exclude the CG/operation metadata graphs.
-      // sparql-scan-allow: R2 -- devnet-only harness, never run by node runtime; one
-      // purpose-built devnet store holding only this run's fixtures
-      const contentQuery = `SELECT (COUNT(*) AS ?n) WHERE {
-        GRAPH ?g { ?s ?p ?o }
-        FILTER(CONTAINS(STR(?g), "fx-md-${stamp}"))
-        FILTER(!CONTAINS(STR(?g), "_meta"))
-        FILTER(isLiteral(?o) && (
-          CONTAINS(STR(?o), "Intro paragraph for the release note")
-          || CONTAINS(STR(?o), "Public context graphs converge on both SWM and VM")
-          || CONTAINS(STR(?o), "Second section body text")
-        ))
-      }`;
-      const onPeer = await waitFor(async () => {
-        const b = await sparql(2, peer.token, contentQuery);
-        const n = Number(String(b[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
-        return { done: n > 0, observed: n };
-      });
-      record('#1779: PEER sees markdown CONTENT triples (not just metadata)',
-        onPeer.done === true,
-        onPeer.done
-          ? `${onPeer.observed} content triples on peer in ${onPeer.waitedMs}ms`
-          : `EMPTY on peer after ${onPeer.waitedMs}ms — this is the #1779 signature`);
+      // The bug's signature: the peer has metadata but no content. So compare what the
+      // shared graph itself holds on both nodes. The view leaves out metadata graphs and
+      // the author's own working copy, and the text shows that it is the document.
+      const texts = ['Intro paragraph for the release note', 'Public context graphs converge on both SWM and VM', 'Second section body text'];
+      const readShared = async (node, bearer) => {
+        // sparql-scan-allow: R2 -- devnet-only harness, never run by node runtime; the view
+        // holds only the one asset that this run shared
+        const rows = await sparql(node, bearer, cgId, 'SELECT DISTINCT ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } }',
+          { view: 'shared-working-memory' });
+        const triples = rows.map((row) => JSON.stringify([row.s, row.p, row.o]));
+        const found = texts.filter((text) => triples.some((triple) => triple.includes(text))).length;
+        return { triples, done: found === texts.length, note: `${triples.length} triples, ${found} of ${texts.length} texts` };
+      };
+      const onAuthor = await waitFor(() => readShared(1, author.token));
+      record('#1779: the shared graph holds the document on the author\'s node', onAuthor.done, onAuthor.note);
 
-      // Cross-check total graph population, author vs peer.
-      // sparql-scan-allow: R2 -- same devnet-only harness scope as above; this is the
-      // author-vs-peer population cross-check for one freshly created CG.
-      const totalQ = `SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s ?p ?o } FILTER(CONTAINS(STR(?g), "fx-md-${stamp}")) }`;
-      const aN = Number(String((await sparql(1, author.token, totalQ))[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
-      const pN = Number(String((await sparql(2, peer.token, totalQ))[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
-      record('#1779: peer graph population is comparable to author',
-        pN > 0 && pN >= Math.floor(aN * 0.5),
-        `author=${aN} quads, peer=${pN} quads`);
+      const onPeer = await waitFor(async () => {
+        const peerSide = await readShared(2, peer.token);
+        const missing = (onAuthor.triples ?? []).filter((triple) => !peerSide.triples.includes(triple)).length;
+        return {
+          done: onAuthor.done && peerSide.done && missing === 0 && peerSide.triples.length === onAuthor.triples.length,
+          note: `${peerSide.note}, ${missing} of the author's ${onAuthor.triples?.length ?? 0} triples missing`,
+        };
+      });
+      record('#1779: PEER has the same shared content (not just metadata)', onPeer.done,
+        `${onPeer.done ? '' : 'gave up '}after ${onPeer.waitedMs}ms: ${onPeer.note}`);
     }
   }
 
@@ -251,15 +238,13 @@ async function main() {
     record('#1780: member added to the CG agent gate', addP.ok,
       addP.ok ? `participant ${member.address.slice(0, 10)}…` : `${addP.status} ${JSON.stringify(addP.json).slice(0, 200)}`);
 
-    await api(2, '/api/context-graph/subscribe', {
-      method: 'POST', bearer: member.token, body: { contextGraphId: cgId },
-    });
+    await subscribe('#1780: member subscribed', 2, member.token, cgId);
 
     // MEMBER authors and shares into SWM (now inside the agent gate).
     const kaName = `fx-member-ka-${stamp}`;
     const subject = `urn:fx:${stamp}:member`;
-    const graph = `did:dkg:context-graph:${cgId}`;
-    const shared = await writeWhenWritable(2, '/api/knowledge-assets', member.token, {
+    const graph = '';
+    const shared = await postWhenReady(2, '/api/knowledge-assets', member.token, {
       name: kaName, contextGraphId: cgId, alsoShareSwm: true,
       quads: [
         { subject, predicate: 'https://schema.org/name', object: `"MemberAsset-${stamp}"`, graph },
@@ -273,13 +258,13 @@ async function main() {
 
     // Wait for the curator's node to actually hold the member's shared asset.
     const seen = await waitFor(async () => {
-      const b = await sparql(1, curator.token,
+      const b = await sparql(1, curator.token, cgId,
         `SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { <${subject}> ?p ?o } }`);
       const n = Number(String(b[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
-      return { done: n > 0, observed: n };
+      return { done: n > 0, note: `${n} quads` };
     });
     record('#1780: curator node received the member-shared asset', seen.done === true,
-      seen.done ? `${seen.observed} quads` : `not visible after ${seen.waitedMs}ms`);
+      `${seen.done ? '' : 'gave up '}after ${seen.waitedMs}ms: ${seen.note}`);
 
     // THE FIX: the curator VM-publishes the MEMBER's asset. Pre-#1780 this
     // failed 409 "is not finalized" because the seal URI was built from the
