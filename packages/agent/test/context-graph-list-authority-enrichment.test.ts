@@ -82,6 +82,7 @@ function listingAgent(input: {
     getContextGraphCurator: async () => undefined,
     isPrivateContextGraph: async () => false,
     curatorDidMatchesChecksumAgent: () => false,
+    localApprovedAgentByCG: new Map<string, string>(),
     callerIsAllowlistedAgentParticipant: async () => false,
   };
   return {
@@ -303,6 +304,7 @@ describe('context graph list authority enrichment', () => {
       getContextGraphCurator: async () => undefined,
       isPrivateContextGraph: async () => false,
       curatorDidMatchesChecksumAgent: () => false,
+      localApprovedAgentByCG: new Map<string, string>(),
       callerIsAllowlistedAgentParticipant: async () => false,
     };
 
