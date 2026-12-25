@@ -27,25 +27,33 @@ let root: string;
 let server: http.Server;
 let api: string;
 let drafts: Map<string, Triple[]>;
+/** Drafts that the project's records do not name. */
+let unlisted: Set<string>;
 let sharedMemory: Triple[];
 let writeReplies: Reply[];
 let questions: Reply[];
+/** The same for the question that reads only the drafts (`view: 'working-memory'`). */
+let draftQuestions: Reply[];
 let shareReplies: Reply[];
 let asked: number;
 let shared: string[];
 /** Called while a question is open, before it is answered. */
-let onQuestion: (() => void) | undefined;
+let onQuestion: (() => void | Promise<void>) | undefined;
 let project: string | undefined;
 
 /**
- * Answers a question from what was written and shared: drafts only for a GRAPH
- * variable with `includeContextGraphPartitions`, as the query engine does.
+ * Answers a question from what was written and shared: drafts only for the
+ * working-memory view, or for a GRAPH variable with `includeContextGraphPartitions`
+ * when the project's records name them, as the query engine does.
  */
 function answer(body: Record<string, unknown>): Reply {
   if (body.contextGraphId !== 'team-cg' || body.subGraphName !== 'chat') return notConfirmed;
   const sparql = String(body.sparql);
   const seen = body.includeSharedMemory === true ? [...sharedMemory] : [];
-  if (body.includeContextGraphPartitions === true && /GRAPH \?\w+/.test(sparql)) seen.push(...[...drafts.values()].flat());
+  const inView = body.view === 'working-memory';
+  if (inView || (body.includeContextGraphPartitions === true && /GRAPH \?\w+/.test(sparql))) {
+    seen.push(...[...drafts].filter(([asset]) => inView || !unlisted.has(asset)).flatMap(([, triples]) => triples));
+  }
   // Every pattern has the form `<subject> <predicate> ?name`.
   const bindings = [...sparql.matchAll(/<([^>]+)> <([^>]+)> \?(\w+)/g)].flatMap(([, subject, predicate, name]) => seen
     .filter((triple) => triple.subject === subject && triple.predicate === predicate)
@@ -57,9 +65,11 @@ beforeEach(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-capture-held-'));
   fs.mkdirSync(path.join(root, '.dkg'));
   drafts = new Map();
+  unlisted = new Set();
   sharedMemory = [];
   writeReplies = [];
   questions = [];
+  draftQuestions = [];
   shareReplies = [];
   onQuestion = undefined;
   project = 'team-cg';
@@ -68,13 +78,15 @@ beforeEach(async () => {
   server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
-    req.on('end', () => {
+    req.on('end', async () => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
       const asset = decodeURIComponent(req.url?.split('/').at(-3) ?? '');
       let reply: Reply = { status: 200, body: {} };
-      if (req.url === '/api/query') {
+      if (req.url === '/api/query' && body.view === 'working-memory') {
+        reply = draftQuestions.shift() ?? answer(body);
+      } else if (req.url === '/api/query') {
         asked += 1;
-        onQuestion?.();
+        await onQuestion?.();
         reply = questions.shift() ?? answer(body);
       } else if (req.url?.endsWith('/wm/write')) {
         reply = writeReplies.shift() ?? reply;
@@ -194,6 +206,17 @@ describe('capture-chat: a turn is shared once the hook knows that the session is
     expect(hookLog()).toContain('3 turn(s) stay in working memory');
   });
 
+  it.each([['fails', stillLoading, 'still loading'], ['has no rows', notConfirmed, 'did not return the turn']])(
+    'holds a turn when the read of working memory %s', async (_case, reply, reason) => {
+      draftQuestions = [reply];
+      await turn(1);
+      expect(shared).toEqual([]);
+      expect(state().unshared).toEqual([name(1)]);
+      expect(hookLog()).toContain(reason);
+      await turn(2);
+      expect(shared).toEqual([name(2), name(1)]);
+    });
+
   it('holds a turn when the answer has a flag but not the turn, so the drafts were not read', async () => {
     questions = [{ status: 200, body: { result: { bindings: [{ flag: '"team"' }] } } }];
     await turn(1);
@@ -261,6 +284,26 @@ describe('capture-chat: a private session', () => {
       expect(state().unshared).toBeUndefined();
       expect(hookLog()).toContain('auto-share skipped: session s1 is private');
     });
+
+  it('counts a flag that only the working-memory view returns', async () => {
+    unlisted.add('my-flag');
+    flagInDraft('private');
+    await turn(1);
+    expect(shared).toEqual([]);
+    expect(state()).toMatchObject({ private: true });
+  });
+
+  it('counts a private flag from one answer when the other question fails', async () => {
+    flagInDraft('private');
+    questions = [stillLoading];
+    await turn(1);
+    expect(state()).toMatchObject({ private: true });
+    editState((current) => { delete current.private; });
+    draftQuestions = [stillLoading];
+    await turn(2);
+    expect(state()).toMatchObject({ private: true });
+    expect(shared).toEqual([]);
+  });
 
   it('holds a turn when the flag has a value the hook does not know', async () => {
     flagInDraft('friends');
@@ -423,6 +466,22 @@ describe('capture-chat: two hooks of one session at once', () => {
     await finished(startHook('afterAgentResponse', { text: 'answer 2' }));
     expect(shared).toEqual([name(1), name(2)]);
     expect(state()).toMatchObject({ unshared: [name(9)], pendingPrompt: 'question 10', pendingTurnIndex: 10 });
+  });
+
+  it('shares a turn that is held while an earlier hook is still sharing', async () => {
+    questions = [stillLoading, stillLoading, stillLoading];
+    for (const number of [1, 2, 3]) await turn(number);
+    // The hook of turn 4 is about to share the held turns when turn 5 is captured and held.
+    onQuestion = async () => {
+      onQuestion = undefined;
+      questions = [stillLoading];
+      await turn(5);
+    };
+    await turn(4);
+    expect(state().unshared).toEqual([name(5)]);
+    await turn(6);
+    expect([...shared].sort()).toEqual([1, 2, 3, 4, 5, 6].map(name));
+    expect(state().unshared).toBeUndefined();
   });
 
   it('keeps a prompt that arrives while the turn before it is stored', async () => {
