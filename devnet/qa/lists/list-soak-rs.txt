@@ -1,0 +1,2 @@
+devnet 6
+run devnet-soak-rs 2700 ./scripts/devnet-soak-rs.sh 1 1200
