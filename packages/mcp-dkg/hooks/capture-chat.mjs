@@ -116,7 +116,8 @@ function log(msg) {
   try {
     fs.appendFileSync(
       LOG_FILE,
-      `${new Date().toISOString()} [${EVENT}] ${msg}\n`,
+      // A user name and password in an address (the node's, or one in an error) are left out.
+      `${new Date().toISOString()} [${EVENT}] ${msg.replace(/(https?:\/\/)\S*@/gi, '$1')}\n`,
     );
   } catch {
     // Cannot log → give up silently; the hook must stay non-blocking.
@@ -155,8 +156,7 @@ export function loadConfig() {
       // Expand a leading `~/` (or bare `~`) before deciding absolute-vs-relative.
       // Without this the very common `~/.dkg/auth.token` config silently
       // resolves to `<workspace>/.dkg/~/.dkg/auth.token` (gibberish), token
-      // stays empty, every write 401s. Mirrors the same fix in
-      // packages/mcp-dkg/src/config.ts.
+      // stays empty, every write 401s. Same in packages/mcp-dkg/src/config.ts.
       const tokenFileExpanded = fromFile.node.tokenFile === '~'
         ? os.homedir()
         : (fromFile.node.tokenFile.startsWith('~/')
@@ -170,7 +170,7 @@ export function loadConfig() {
       token = (line ?? '').trim();
       tokenSource = abs;
     } catch (err) {
-      log(`tokenFile read failed: ${err?.message ?? err}`);
+      log(`the file named by node.tokenFile could not be read (${err?.code ?? 'not a path'})`);
     }
   }
   if (tokenSource && token && !mayReceiveFileToken(api, fromFile.node?.api)) {
@@ -769,7 +769,7 @@ const isMainModule = (() => {
 if (isMainModule) (async () => {
   const payload = await readStdinJson();
   const cfg = EVENT === 'beforeSubmitPrompt' || EVENT === 'UserPromptSubmit' ? null : loadConfig();
-  if (cfg) log(`cfg: api=${cfg.api} project=${cfg.project} agent=${cfg.agent} token=${cfg.token ? '[set]' : '[empty]'} autoShare=${cfg.autoShare}`);
+  if (cfg) log(`cfg: api=${cfg.api} project=${cfg.project} agent=${cfg.agent} token=${cfg.token ? '[set]' : '[empty]'} autoShare=${cfg.autoShare}${cfg.problem ? `; ${cfg.problem}` : ''}`);
   try {
     switch (EVENT) {
       // Cursor native events + Claude Code equivalents:

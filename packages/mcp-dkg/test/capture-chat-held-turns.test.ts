@@ -372,6 +372,32 @@ describe('capture-chat: the workspace settings', () => {
     expect(hookLog()).not.toContain('my-secret');
   });
 
+  it('names the settings problem when the turn cannot be stored either', async () => {
+    fs.writeFileSync(configFile(), '- private\n');
+    writeReplies = [{ status: 401, body: { error: 'Unauthorized' } }];
+    await turn(1);
+    expect(hookLog()).toContain('turn write failed');
+    expect(hookLog()).toMatch(/could not read .*config\.yaml: not a list of settings/);
+  });
+
+  it.each(['my-secret-token', '/no/such/my-secret-token', '[my-secret-token]'])(
+    'names the setting, not its value, when the token file cannot be read (%s)', async (value) => {
+      configure('node:', `  tokenFile: ${value}`);
+      await turn(1);
+      expect(hookLog()).toContain('the file named by node.tokenFile could not be read');
+      expect(hookLog()).not.toContain('my-secret');
+    });
+
+  it('leaves a user name and password in the API address out of the log', async () => {
+    const { host } = new URL(api);
+    api = `http://me:my-s@cret@${host}`;
+    await turn(1);
+    expect(hookLog()).toContain(`api=http://${host} `);
+    // The error of the failed call names the address, too.
+    expect(hookLog()).toMatch(/turn write failed.*http/);
+    expect(hookLog()).not.toMatch(/me:|my-s|cret/);
+  });
+
   it('asks nothing and holds nothing with autoShare off', async () => {
     questions = [stillLoading];
     await turn(1);
