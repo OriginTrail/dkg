@@ -25,6 +25,13 @@ export class VmRecoveryProviderPolicy {
   readonly #peers = new Map<string, VmRecoveryPeerState>();
   readonly #consideredPeerIds = new Set<string>();
 
+  /**
+   * A holder is reused once, so that a public graph's work spreads over the
+   * peers that have it. Of a private graph only its members have the assets:
+   * there a holder stays one for as long as it delivers (`keepsHolder`).
+   */
+  constructor(private readonly keepsHolder: () => boolean = () => false) {}
+
   #state(peerId: string): VmRecoveryPeerState {
     let state = this.#peers.get(peerId);
     if (!state) {
@@ -115,7 +122,7 @@ export class VmRecoveryProviderPolicy {
     perUalDispositions: ReadonlyMap<string, VmRecoveryUalDisposition>,
   ): void {
     const state = this.#activeState(attempt);
-    const earnedReuse = state.phase.kind === 'attempting-probe'
+    const earnedReuse = (state.phase.kind === 'attempting-probe' || this.keepsHolder())
       && aggregateDisposition === 'found'
       && perUalDispositions.size > 0
       && [...perUalDispositions.values()].every((disposition) => disposition === 'found');
