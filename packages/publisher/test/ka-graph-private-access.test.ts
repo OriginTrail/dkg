@@ -272,6 +272,7 @@ describe('graph-scoped KA private access & metadata convergence', () => {
     for (const name of [...GRAPH_KNOWLEDGE_ASSET_LOCAL_CONTROL_PREDICATES, 'http://www.w3.org/ns/prov#wasAttributedTo']) {
       await store.deleteByPattern({ graph: META_GRAPH, subject: UAL, predicate: name });
     }
+    await store.deleteByPattern({ graph: LOCAL_TRUSTED_KA_CONTROLS_GRAPH });
 
     await publishVersion(publisher, 2, [quad('urn:public:one', 'urn:predicate:value', '"v2"')], privateQuads, kaId);
 
