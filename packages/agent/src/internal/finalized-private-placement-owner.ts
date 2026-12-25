@@ -7,6 +7,7 @@ import { CatalogRepairConditionErrorV1, CatalogRepairLaneInactiveErrorV1, catalo
 import type { Rfc64FinalizedPrivatePlacementRepairV1, Rfc64PrivatePlacementFailureWriteV1 } from '../rfc64/finalized-private-placement-repair-store-v1.js';
 import { resetPrivatePlacementFailureStateV1, summarizePrivatePlacementFailuresV1, type PrivatePlacementFailureStateV1 } from '../rfc64/private-placement-failure-state-v1.js';
 import { isFinalizedPlacementWarmingV1, finalizedPlacementAuthorityObservationV1, readFinalizedPlacementAuthorityV1, resolveFinalizedPlacementAdmissionDecisionV1, type FinalizedPlacementAdmissionDecisionV1, type FinalizedPlacementAuthorityV1 } from './finalized-placement-decision.js';
+import { SwmCatalogAuthorityNotReady } from './swm-inventory-write.js';
 import { FinalizedPrivateRepairRetryV1 } from './finalized-private-repair-retry.js';
 import { finalizedPrivateRepairKeyV1 } from './finalized-private-placement-key.js';
 import type { CatalogPlacementTimingV1, CatalogPlacementAttemptV1, CatalogPlacementWaiterObserverV1, FinalizedPrivatePlacementQueueStatusV1 } from './catalog-placement-timing.js';
@@ -549,6 +550,12 @@ class PrivatePlacementRun {
         const afterAttempt = this.#reconcileLane(entry, repair, pass, key);
         if (afterAttempt.kind === 'blocked') continue;
         if (afterAttempt.resetCommitted) this.#runner.request();
+        if (error instanceof SwmCatalogAuthorityNotReady) {
+          // A policy refresh began while the placement waited its turn. Nothing failed: the marker
+          // stays due and its history stays as it is. Acceptance wakes it, or it already came.
+          if (!isFinalizedPlacementWarmingV1(afterAttempt.decision)) this.#runner.request();
+          continue;
+        }
         if (attemptGeneration !== entry.retry.generation) continue;
         const historyRead = this.#restoreFailureHistory(entry);
         const capacityOwned = this.#options.fullCatalogs.placementRefused(key, repair, error, afterAttempt.decision.capacityScope);

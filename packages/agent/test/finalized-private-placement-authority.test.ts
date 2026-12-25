@@ -380,6 +380,42 @@ describe('private repair policy and selection', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it.each([
+    { restored: false, acceptedFirst: false }, { restored: false, acceptedFirst: true },
+    { restored: true, acceptedFirst: false }, { restored: true, acceptedFirst: true },
+  ])('keeps a queued marker due when a refresh begins before its turn (restored=$restored, accepted first=$acceptedFirst)', async ({ restored, acceptedFirst }) => {
+    const n = node(backlogV1(1), { full: [] });
+    const key = n.state.markers[0]!.kaUal;
+    const saved = { kind: 'unknown' as const, consecutiveFailures: 1, sameKindFailures: 1,
+      firstFailedAtMs: 1_000, lastFailedAtMs: 2_000, nextAttemptAtMs: 7_000, parked: false };
+    if (restored) n.failures.set(key, saved);
+    const admitted = Promise.withResolvers<void>();
+    const turn = Promise.withResolvers<void>();
+    // The placement holds a place in its asset's queue and reads the authority again at its turn.
+    n.calls.place.mockImplementationOnce(async () => {
+      admitted.resolve();
+      await turn.promise;
+      throw new SwmCatalogAuthorityNotReady('authority-refresh');
+    });
+    const accept = () => { n.state.unavailable = undefined; n.owner.policyReady(BACKLOG_GRAPH); };
+    n.owner.start(ctx);
+    await admitted.promise;
+    n.state.unavailable = new SwmCatalogAuthorityNotReady('authority-refresh');
+    if (acceptedFirst) accept();
+    turn.resolve();
+    if (!acceptedFirst) {
+      await n.owner.whenIdle();
+      expect(n.calls.place).toHaveBeenCalledOnce();
+      expect(n.state.markers).toHaveLength(1);
+      expect(n.failures.get(key)).toEqual(restored ? saved : undefined);
+      accept();
+    }
+    await n.owner.whenIdle();
+    expect(n.calls.failureWrites).not.toHaveBeenCalled();
+    expect(n.calls.place).toHaveBeenCalledTimes(2);
+    expect(n.state.markers).toHaveLength(0);
+  });
+
   it('wakes a marker first requested during authority refresh after the startup scan', async () => {
     const n = node([], { full: [] });
     await n.pass();
