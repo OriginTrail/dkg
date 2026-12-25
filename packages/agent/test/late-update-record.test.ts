@@ -1,6 +1,6 @@
 import { MockChainAdapter, createRpcTimeoutError, type CanonicalFinalizationReceipt, type CanonicalFinalizationReceiptReadOptions, type CanonicalFinalizationReceiptResolution, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
 import { MemoryLayer, TypedEventBus, buildAuthorAttestationTypedData, buildUpdateAuthorAttestationTypedData, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
-import { generateGraphKnowledgeAssetMetadata, readConfirmedGraphKnowledgeAssetMetadataEnvelope } from '@origintrail-official/dkg-publisher';
+import { generateGraphKnowledgeAssetMetadata, readConfirmedGraphKnowledgeAssetMetadataEnvelope, type UpdateOptions } from '@origintrail-official/dkg-publisher';
 import { GraphManager, OxigraphStore, PrivateContentStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -145,13 +145,13 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
     return sealAndShare(node);
   }
   /** `/api/update` with the public content `label` and the private content `secret`, signed by the asset's owner. */
-  async function directUpdate({ agent }: { agent: DKGAgent }, kaId: bigint, label: string, secret?: string) {
+  async function directUpdate({ agent }: { agent: DKGAgent }, kaId: bigint, label: string, secret?: string, access: Pick<UpdateOptions, 'accessPolicy' | 'allowedPeers'> = {}) {
     const quad = (predicate: string, object: string): Quad => ({ subject: 'urn:asset', predicate, object: `"${object}"`, graph: '' });
     const send = async (root: Uint8Array) => {
       const typed = buildUpdateAuthorAttestationTypedData({ chainId: 31337n, kav10Address: `0x${'11'.repeat(20)}`, kaId,
         newMerkleRoot: root, authorAddress: wallet.address, schemeVersion: 1 });
       const signature = ethers.Signature.from(await wallet.signTypedData(typed.domain, typed.types, typed.message));
-      return agent.update(kaId, contextGraphId, [quad('urn:label', label)], secret === undefined ? [] : [quad('urn:secret', secret)], { precomputedUpdateAttestation: {
+      return agent.update(kaId, contextGraphId, [quad('urn:label', label)], secret === undefined ? [] : [quad('urn:secret', secret)], { ...access, precomputedUpdateAttestation: {
         expectedNewMerkleRoot: root, authorAddress: wallet.address, schemeVersion: 1,
         signature: { r: ethers.getBytes(signature.r), vs: ethers.getBytes(signature.yParityAndS) } } });
     };
@@ -468,9 +468,9 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
 
   describe('that was sent with the direct call', () => {
     const secretOf = (label: string) => withPrivatePart ? `secret ${label}` : undefined;
-    async function timedOutDirectUpdate() {
+    async function timedOutDirectUpdate(access: Parameters<typeof directUpdate>[4] = {}) {
       const node = await firstPublished();
-      const second = await directUpdate(node, node.first.reservedKaId!, 'direct', secretOf('direct'));
+      const second = await directUpdate(node, node.first.reservedKaId!, 'direct', secretOf('direct'), access);
       await expect(second.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(1) });
       return { ...node, second };
     }
@@ -527,6 +527,52 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
       await expect(third.send()).resolves.toMatchObject({ status: 'confirmed', onChainResult: { txHash: hashOf(2) } });
       expect(await published(node)).toEqual(holds('3', 'third'));
       expect(await records()).toEqual([]);
+    });
+
+    const withAccess = (node: Awaited<ReturnType<typeof timedOutDirectUpdate>>, access: Parameters<typeof directUpdate>[4]) =>
+      updateDirectly(node, node.second.reservedKaId, 'direct', secretOf('direct'), access);
+    const first = { status: 'confirmed', onChainResult: { txHash: hashOf(1) } };
+    const next = { status: 'confirmed', onChainResult: { txHash: hashOf(2) } };
+    const allowedPeers = async ({ first: { kaUal } }: { first: AssertionFinalizeResult }) => {
+      const rows = await store.query(`SELECT ?peer WHERE { GRAPH <${META}> { <${kaUal}> <http://dkg.io/ontology/allowedPeer> ?peer } } ORDER BY ?peer`);
+      return rows.type === 'bindings' ? rows.bindings.map(row => row['peer']) : [];
+    };
+
+    it('is repeated by a call that names the same peers in another order, and not by one that names others', async () => {
+      const node = await timedOutDirectUpdate({ accessPolicy: 'allowList', allowedPeers: ['peer-b', 'peer-a'] });
+      chain.mine(node.second);
+      await settleUnconfirmedPublishes(node.agent);
+      expect(await allowedPeers(node)).toEqual(['"peer-a"', '"peer-b"']);
+      await expect(withAccess(node, { accessPolicy: 'allowList', allowedPeers: ['peer-a', ' peer-b', 'peer-a'] })).resolves.toMatchObject(first);
+      expect(chain.sent).toHaveLength(1);
+
+      chain.inTime = true;
+      await expect(withAccess(node, { accessPolicy: 'allowList', allowedPeers: ['peer-a'] })).resolves.toMatchObject(next);
+      expect(await published(node)).toEqual(holds('3', 'direct'));
+      expect(await allowedPeers(node)).toEqual(['"peer-a"']);
+    });
+
+    it('is repeated by a call that names no access settings either, and not by one that names some', async () => {
+      const node = await timedOutDirectUpdate();
+      chain.mine(node.second);
+      await settleUnconfirmedPublishes(node.agent);
+      await expect(withAccess(node, { accessPolicy: undefined, allowedPeers: [] })).resolves.toMatchObject(first);
+      expect(chain.sent).toHaveLength(1);
+      chain.inTime = true;
+      await expect(withAccess(node, { accessPolicy: 'ownerOnly' })).resolves.toMatchObject(next);
+    });
+
+    it('holds the same content with other access settings back while it is open, which is the next version afterwards', async () => {
+      const node = await timedOutDirectUpdate({ accessPolicy: 'allowList', allowedPeers: ['peer-a', 'peer-b'] });
+      const narrower = () => withAccess(node, { accessPolicy: 'allowList', allowedPeers: ['peer-a'] });
+      await expect(narrower()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(1) });
+      chain.mine(node.second);
+      await expect(narrower()).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE', message: expect.stringContaining('Send this update again') });
+      expect(await allowedPeers(node)).toEqual(['"peer-a"', '"peer-b"']);
+      expect(chain.sent).toHaveLength(1);
+      chain.inTime = true;
+      await expect(narrower()).resolves.toMatchObject(next);
+      expect(await allowedPeers(node)).toEqual(['"peer-a"']);
     });
 
     it('can be sent again when its transaction failed', async () => {

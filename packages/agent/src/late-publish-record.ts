@@ -283,14 +283,16 @@ async function readUpdateRequest(
  * yet, and returns undefined when a publish may be sent.
  */
 export async function settleEarlierPublish(
-  agent: DKGAgent, kaUal: string, assertionVersion: string | number | bigint, merkleRoot: Uint8Array, isDirectUpdate = false,
+  agent: DKGAgent, kaUal: string, assertionVersion: string | number | bigint, merkleRoot: Uint8Array, direct?: DirectUpdateRequest,
 ): Promise<OnChainPublishResult | undefined> {
   const root = bareRoot(ethers.hexlify(merkleRoot));
   let waiting: { txHash: string; retryAtMs: number } | undefined;
   for (const record of await readRecords(agent, kaUal)) {
-    const isEdited = bareRoot(record.request.sealMerkleRoot) !== root;
+    // A repeat names the same access settings. A publish by name names none for an update.
+    const isEdited = bareRoot(record.request.sealMerkleRoot) !== root
+      || (direct !== undefined && direct.namedAccess !== (record.request.name === undefined ? record.request.namedAccess : ''));
     // A direct update names no version, and the node may have taken the one that it repeats over from the chain already.
-    const isTakenOver = isDirectUpdate && !isEdited && BigInt(record.request.assertionVersion!) + 1n === BigInt(assertionVersion);
+    const isTakenOver = direct !== undefined && !isEdited && BigInt(record.request.assertionVersion!) + 1n === BigInt(assertionVersion);
     if (BigInt(record.request.assertionVersion!) !== BigInt(assertionVersion) && !isTakenOver) continue;
     const settlement = await settle(agent, record).catch((error: unknown) => {
       // The asset is recorded, with a catalog update that the timer goes on with: no answer to a publish of other content.
@@ -299,7 +301,7 @@ export async function settleEarlierPublish(
     });
     if (settlement.state === 'recorded') {
       if (!isEdited) return settlement.publish;
-      if (isDirectUpdate) {
+      if (direct) {
         throw staleError(`Version ${record.request.assertionVersion} of ${kaUal} is published with transaction ${record.txHash} by now. `
           + 'Nothing was sent. Send this update again to publish it as the next version.');
       }
@@ -310,9 +312,9 @@ export async function settleEarlierPublish(
     if (settlement.state === 'overtaken') throw settlement.error;
     if (settlement.state === 'confirmed-only') {
       if (!isEdited) throw settlement.error;
-      if (isDirectUpdate) {
-        throw staleError(`${settlement.error.message}. Nothing was sent. If this answer stays, send an update with the content of `
-          + 'that transaction: that records it without a new transaction. Then send this one again.');
+      if (direct) {
+        throw staleError(`${settlement.error.message}. Nothing was sent. If this answer stays, send an update with the content and `
+          + 'the access settings of that transaction: that records it without a new transaction. Then send this one again.');
       }
       throw staleError(`${settlement.error.message}. The asset was edited after that transaction was signed, so this node `
         + 'may no longer hold the published content. If this answer stays, you need your own copy of that content: save '
@@ -333,22 +335,23 @@ export async function settleEarlierPublish(
 }
 
 /**
- * Before a direct update stages its content: `done` is its result if exactly this update is on the chain already.
- * `recordStaged` is there if its transaction is confirmed and only the content is missing here. The call brings that
- * along, so it is recorded once it is staged, and nothing is sent. Throws as {@link settleEarlierPublish} does.
+ * Before a direct update stages its content: `done` is its result if exactly this update, with the same
+ * access settings, is on the chain already. `recordStaged` is there if its transaction is confirmed and only the content
+ * is missing here. The call brings that along, so it is recorded once it is staged, and nothing is sent. Throws as
+ * {@link settleEarlierPublish} does.
  */
 export async function settleBeforeDirectUpdate(
   agent: DKGAgent, request: DirectUpdateRequest, arrivedAtMs: number,
 ): Promise<{ readonly done?: OnChainPublishResult; readonly recordStaged?: () => Promise<OnChainPublishResult> }> {
   const settleEarlier = () =>
-    settleEarlierPublish(agent, request.kaUal, request.assertionVersion, ethers.getBytes(request.sealMerkleRoot), true);
+    settleEarlierPublish(agent, request.kaUal, request.assertionVersion, ethers.getBytes(request.sealMerkleRoot), request);
   try {
     const done = await settleEarlier();
     const last = runtimeOf(agent).lastDirect.get(request.kaUal);
     // The node holds the version of the last update by now, so its repeat looks like the next version. It is one if it
     // came while that update still ran, or if that one was recorded late.
     const isRepeat = last && BigInt(last.request.assertionVersion) + 1n === BigInt(request.assertionVersion)
-      && bareRoot(last.request.sealMerkleRoot) === bareRoot(request.sealMerkleRoot)
+      && bareRoot(last.request.sealMerkleRoot) === bareRoot(request.sealMerkleRoot) && last.request.namedAccess === request.namedAccess
       && (last.late ? Date.now() - last.atMs < ANSWER_REPEAT_MS : arrivedAtMs < last.atMs);
     return { done: done ?? (isRepeat ? last.publish : undefined) };
   } catch (error) {

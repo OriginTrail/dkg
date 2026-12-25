@@ -17,7 +17,7 @@ import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } fro
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
 import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertion-promote-precommit.js';
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
-import { ualOfKnowledgeAssetId, type DirectUpdateRequest } from './late-direct-update.js';
+import { namedAccessOf, ualOfKnowledgeAssetId, type DirectUpdateRequest } from './late-direct-update.js';
 import { closeDirectUpdate, publishKeepingTransactions, runQueuedPublish, settleBeforeDirectUpdate } from './late-publish-record.js';
 
 /**
@@ -2149,7 +2149,7 @@ export class PublishMethods extends DKGAgentBase {
       publicTripleCount: canonicalParts.publicQuads.length,
       ...(canonicalPrivateMerkleRoot ? { privateMerkleRoot: ethers.hexlify(canonicalPrivateMerkleRoot) as `0x${string}` } : {}),
       privateTripleCount: canonicalParts.privateQuads.length,
-      accessPolicy: opts.accessPolicy, allowedPeers: opts.allowedPeers,
+      accessPolicy: opts.accessPolicy, allowedPeers: opts.allowedPeers, namedAccess: namedAccessOf(opts),
     };
     const confirmedEarlier = (onChainResult: PublishResult['onChainResult']): PublishResult => ({
       kaId, ual: updateScope.ual, merkleRoot: canonicalMerkleRoot, kaManifest: [], status: 'confirmed', onChainResult });

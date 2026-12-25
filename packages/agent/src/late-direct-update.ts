@@ -30,7 +30,15 @@ export type DirectUpdateRequest = Pick<KnowledgeAssetVmPublishRequest,
     readonly name?: undefined;
     readonly agentAddress?: undefined;
     readonly vmCurrentAssertion?: undefined;
+    /** The access settings as the call named them, see {@link namedAccessOf}; the two fields above become what they resolve to. */
+    readonly namedAccess: string;
   };
+
+/** The access settings that a call names, for comparison: read as the publisher does, in any order, and empty for none. */
+export const namedAccessOf = ({ accessPolicy, allowedPeers }: Pick<KnowledgeAssetVmPublishRequest, 'accessPolicy' | 'allowedPeers'>): string => {
+  const peers = [...new Set((allowedPeers ?? []).map((peer) => peer.trim()).filter(Boolean))].sort();
+  return accessPolicy === undefined && peers.length === 0 ? '' : JSON.stringify([accessPolicy ?? null, ...peers]);
+};
 
 /** The UAL under which this node holds an asset, or undefined for an id that is none. */
 export function ualOfKnowledgeAssetId(chainId: string, kaId: bigint): string | undefined {
