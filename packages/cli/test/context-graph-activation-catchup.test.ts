@@ -1,6 +1,7 @@
 import * as progress from '../src/daemon/context-graph-catchup-progress.js';
 import { ContextGraphCatchupCoordinator } from '../src/daemon/context-graph-catchup-coordinator.js';
 import { startBackgroundContextGraphCatchups } from '../src/daemon/context-graph-background-catchups.js';
+import { armPrivateEmptyVmRepeat, privateEmptyVmRepeatTimers } from '../src/context-graph-empty-vm-repeat.js';
 import type { ContextGraphReadinessStore } from '../src/context-graph-readiness.js';
 // A persisted subscription that the agent restores unsynced gets a catch-up
 // job (issue #3251: a member's subscription to an older public graph came back
@@ -113,6 +114,27 @@ describe('a subscription restored unsynced is caught up', () => {
     stops.push(stop);
     return { catchupTracker, logs, stop };
   }
+
+  it('reports the repeated proof of this agent\'s empty private graphs until it stops', async () => {
+    const member = memberEdge();
+    const timers = { ...privateEmptyVmRepeatTimers };
+    Object.assign(privateEmptyVmRepeatTimers, { set: () => ({}), clear: () => {} });
+    try {
+      const { stop } = start(member);
+      const graph = '0x1111111111111111111111111111111111111111/empty-private';
+      expect(progress.contextGraphCatchupInProgress(graph)).toBe(false);
+      armPrivateEmptyVmRepeat({
+        agent: member.agent, contextGraphId: graph, callerAgentAddress: '0x2222222222222222222222222222222222222222',
+        attempt: async () => ({ proven: false, retry: 'later' }),
+      });
+      expect(progress.contextGraphCatchupInProgress(graph)).toBe(true);
+
+      stop();
+      expect(progress.contextGraphCatchupInProgress(graph)).toBe(false);
+    } finally {
+      Object.assign(privateEmptyVmRepeatTimers, timers);
+    }
+  });
 
   it.each(['activation', 'progress'])('rolls back a failed %s installation before returning a stop function', async stage => {
     const member = memberEdge();
