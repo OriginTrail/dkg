@@ -15,9 +15,17 @@ export const SUB_GRAPH_RESOLUTION_MAX_PEERS = 3;
  */
 export const SUB_GRAPH_RESOLUTION_MAX_OWNER_NODES = 2;
 
+/**
+ * Whose the graph is: this node's (its peer id, or one of its wallets), somebody
+ * else's (a peer the graph names, or the wallet in its id), or nothing here says.
+ */
+export type SubGraphLookupOwnership = 'this-node' | 'other' | 'unknown';
+
 /** What finding them needs of the agent. */
 export interface SubGraphLookupPeersAgent {
   readonly peerId: string;
+  /** Whether `agentAddress` is one of this node's own wallets. */
+  hasLocalAgent(agentAddress: string): boolean;
   readonly store: TripleStore;
   readonly node: { libp2p: { getConnections(): Array<{ remotePeer: { toString(): string } }> } };
   readonly discovery: {
@@ -50,9 +58,16 @@ export async function resolutionPeers(
   agent: SubGraphLookupPeersAgent,
   contextGraphId: string,
   signal: AbortSignal,
-): Promise<{ readonly connected: readonly string[]; readonly owners: readonly string[]; readonly unknownOwner?: string }> {
+): Promise<{
+  readonly connected: readonly string[];
+  readonly owners: readonly string[];
+  readonly unknownOwner?: string;
+  readonly ownership: SubGraphLookupOwnership;
+}> {
   // An owner this node cannot name still leaves the connected peers to ask.
   const owner = await agent.resolveCuratorPeerId(contextGraphId, { signal }).catch(() => undefined);
+  const ownerInId = rfc64UnregisteredAuthorityOwnerV1(contextGraphId);
+  const own = owner === agent.peerId || (ownerInId !== null && agent.hasLocalAgent(ownerInId));
   const ownerNamed = owner !== undefined && owner !== agent.peerId;
   const wallet = ownerNamed ? undefined : await publicGraphOwnerWallet(agent, contextGraphId);
   const owners = ownerNamed ? [owner] : wallet === undefined ? [] : await ownerNodesByWallet(agent, wallet, signal);
@@ -64,7 +79,8 @@ export async function resolutionPeers(
   return {
     connected: [...owners.filter((peerId) => connections.has(peerId)), ...peers],
     owners,
-    ...(wallet === undefined || owners.length > 0 ? {} : { unknownOwner: wallet }),
+    ...(wallet === undefined || owners.length > 0 || own ? {} : { unknownOwner: wallet }),
+    ownership: own ? 'this-node' : ownerNamed || ownerInId !== null ? 'other' : 'unknown',
   };
 }
 
