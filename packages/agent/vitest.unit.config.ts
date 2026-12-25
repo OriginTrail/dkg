@@ -488,6 +488,8 @@ export default defineConfig({
       // The sweep's unbound lane spaces graphs whose name the chain holds no id for.
       "test/vm-reconcile-absent-target-backoff.test.ts",
       "test/vm-reconcile-lifecycle-timer.test.ts",
+      "test/vm-reconcile-pass-head.test.ts",
+      "test/vm-reconcile-pass-head-host.test.ts",
       // #2858 — refresh of confirmed VM copies after an on-chain KA update.
       "test/vm-refresh-after-update.test.ts",
       "test/vm-promotion-gate.test.ts",
