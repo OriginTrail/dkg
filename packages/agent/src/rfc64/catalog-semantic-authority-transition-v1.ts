@@ -30,7 +30,7 @@ import {
 import { unpackKnowledgeAssetId } from '../ka-identity.js';
 import { failRfc64PublicCatalogNativeV1 as fail } from
   './public-catalog-native-errors-v1.js';
-import { readOwedSignedCopyDigestsV1, signedCopyDigestV1 } from './signed-copy-retention-v1.js';
+import { readOwedSignedCopyDigestsV1, signedCopyDigestV1 } from '../internal/signed-copy-retention.js';
 
 const MAX_TRANSITION_JOURNAL_ENTRIES_V1 = MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 * 2;
 const MAX_TRANSITION_GRAPH_QUADS_V1 =
