@@ -75,7 +75,7 @@ describe('installOntology', () => {
           }), { status: 409, headers: { 'Content-Type': 'application/json' } });
         }
         if (failAtomicShare) {
-          return new Response(JSON.stringify({ error: 'peer delivery failed' }), {
+          return new Response(JSON.stringify({ error: 'peer delivery failed', recoveryState: 'pending' }), {
             status: 503,
             headers: { 'Content-Type': 'application/json' },
           });
@@ -160,7 +160,9 @@ describe('installOntology', () => {
 
   it('propagates atomic share failure instead of reporting a local-only install as successful', async () => {
     failAtomicShare = true;
-    await expect(installOntology('team-cg', 'pkm')).rejects.toThrow('peer delivery failed');
+    await expect(installOntology('team-cg', 'pkm')).rejects.toMatchObject({
+      message: 'peer delivery failed', status: 503, body: { error: 'peer delivery failed', recoveryState: 'pending' },
+    });
     expect(calls.some((call) => call.path.endsWith('/swm/share'))).toBe(true);
   });
 });
