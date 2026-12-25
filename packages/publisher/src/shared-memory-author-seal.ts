@@ -257,10 +257,29 @@ function integerLiteralValue(term: string): bigint | undefined {
  * is not bound again, so its VM pointer and its seal stay one asset. A
  * replacement clears both address spellings, so one coordinate never holds
  * two seals; other rows on these subjects, such as this node's own publish
- * receipt and VM pointer, are left alone. Callers serialize calls per
- * coordinate.
+ * receipt and VM pointer, are left alone.
+ *
+ * Calls for one coordinate of a store run one after another, whoever makes
+ * them: the share handler, which holds the asset's shared-memory lock, or a
+ * publish, which holds the asset's lifecycle lock. This lock is separate from
+ * those, and nothing waits for another lock while holding it, so it adds no
+ * order that could block the two on each other.
  */
-export async function keepSharedMemoryAuthorSeal(
+export function keepSharedMemoryAuthorSeal(
+  store: TripleStore,
+  kept: VerifiedSharedMemoryAuthorSeal,
+): Promise<SharedMemoryAuthorSealKeepOutcome> {
+  let locks = COORDINATE_LOCKS.get(store);
+  if (locks === undefined) COORDINATE_LOCKS.set(store, locks = new Map());
+  const coordinate = JSON.stringify([
+    kept.contextGraphId, kept.subGraphName ?? '', kept.seal.authorAddress.toLowerCase(), kept.assertionName,
+  ]);
+  return withKeyedLocks(locks, [coordinate], () => replaceKeptSeal(store, kept));
+}
+
+const COORDINATE_LOCKS = new WeakMap<TripleStore, Map<string, Promise<void>>>();
+
+async function replaceKeptSeal(
   store: TripleStore,
   kept: VerifiedSharedMemoryAuthorSeal,
 ): Promise<SharedMemoryAuthorSealKeepOutcome> {
@@ -385,8 +404,6 @@ export interface StoredSharedMemoryShare {
  * either way.
  */
 export class SharedMemoryAuthorSealKeeper {
-  private readonly coordinateLocks = new Map<string, Promise<void>>();
-
   constructor(
     private readonly store: TripleStore,
     private readonly log: Logger,
@@ -434,17 +451,7 @@ export class SharedMemoryAuthorSealKeeper {
       return;
     }
     const { verified } = verdict;
-    const coordinate = [
-      verified.contextGraphId,
-      verified.subGraphName ?? '',
-      verified.seal.authorAddress.toLowerCase(),
-      verified.assertionName,
-    ].join('\u0000');
-    const outcome = await withKeyedLocks(
-      this.coordinateLocks,
-      [coordinate],
-      () => keepSharedMemoryAuthorSeal(this.store, verified),
-    );
+    const outcome = await keepSharedMemoryAuthorSeal(this.store, verified);
     if (outcome.kind === 'refused') {
       this.log.warn(ctx, `SWM author seal for ${scope.ual} not kept: ${outcome.reason}`);
       return;
