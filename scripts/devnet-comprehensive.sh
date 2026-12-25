@@ -57,6 +57,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TS=$(date -u +'%Y%m%dT%H%M%SZ')
 RESULTS="${RESULTS_DIR:-$REPO_ROOT/.devnet/comprehensive-results/$TS}"
 mkdir -p "$RESULTS"
+RESULTS="$(cd "$RESULTS" && pwd)" # absolute, for the suites that write into it
 # `latest` symlink for convenience. Use the absolute path as the target so
 # it resolves correctly even when RESULTS_DIR is overridden to a directory
 # outside the default `<parent>/<ts>` layout. -sfn makes re-runs atomically
@@ -270,14 +271,13 @@ check_nodes() {
 }
 
 # collect_warnings <id>: every warning and NOT RUN line of the suite's log and
-# of the logs that its parts wrote beside it. Counts such as "WARN: 0" are not
-# warnings.
+# of the logs that its parts wrote into parts/<id>. Counts such as "WARN: 0" are
+# not warnings.
 collect_warnings() {
   mkdir -p "$RESULTS/warnings"
-  ( cd "$RESULTS" && find . -maxdepth 1 -name '*.log' ! -name orchestrator.log \
-      \( -name "$1.log" -o -newer .suite-start \) \
+  ( cd "$RESULTS" && find "$1.log" "parts/$1" -name '*.log' \
       -exec grep -HE '(^|[^[:alnum:]_])(WARN(ING)?|NOT RUN)([^[:alnum:]_]|$)|⚠' {} + 2>/dev/null \
-      | grep -vE 'WARN(ING)?S? *[:=] *[0-9]+ *($|[^[:alnum:] ]|[A-Z]+ *[:=])' | sed 's#^\./##' ) > "$RESULTS/warnings/$1.txt"
+      | grep -vE 'WARN(ING)?S? *[:=] *[0-9]+ *($|[^[:alnum:] ]|[A-Z]+ *[:=])' ) > "$RESULTS/warnings/$1.txt"
 }
 
 # The suites and their order are in devnet/suites.json, which the workflow
@@ -350,9 +350,9 @@ while [ "$i" -lt "${#SUITE_IDS[@]}" ]; do
   SUITE_RESULTS[$i]="RUNNING"
   write_report "$RESULTS/REPORT.json" running || true
   # Bash monitor mode assigns this job a separate process group (Bash 3.2).
-  touch "$RESULTS/.suite-start"
+  # A suite that runs others writes their logs into RESULTS_DIR.
   set -m
-  ( cd "$REPO_ROOT" && bash -c "$cmd" ) > "$logfile" 2>&1 &
+  ( cd "$REPO_ROOT" && RESULTS_DIR="$RESULTS/parts/$id" bash -c "$cmd" ) > "$logfile" 2>&1 &
   ACTIVE_PID=$!
   set +m
   wait "$ACTIVE_PID"
