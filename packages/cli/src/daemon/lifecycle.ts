@@ -2883,7 +2883,7 @@ async function runDaemonInnerWithStartupOwnership(
         error: `Telemetry streaming is not available for ${networkKey} (no syslog endpoint configured)`,
       };
     }
-    const autoUpdateEnabled = config.autoUpdate?.enabled ?? false;
+    const autoUpdateEnabled = daemonState.autoUpdateEnabled;
     const result = daemonLogController.startExporter(mode, () => {
       const worker = new LogPushWorker({
         host: syslogEndpoint.host,
