@@ -29,7 +29,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { minedTransaction, publishOne, shareOne } from './lib/devnet-publish-one.mjs';
-import { bare, checkRun, devnetFromEnv, REPO_ROOT, until } from './lib/devnet-check-run.mjs';
+import { bare, checkRun, devnetFromEnv, everyStep, REPO_ROOT, until } from './lib/devnet-check-run.mjs';
 
 const { ethers } = createRequire(join(REPO_ROOT, 'packages/evm-module/package.json'))('ethers');
 const GRAPH = 'devnet-test', EDGES = [5, 6], THIRD_NODE = 3, FEE_BPS = 500n;
@@ -197,8 +197,7 @@ async function treasuryFee(payer) {
       return `${trac(fee)} of ${trac(total)}`;
     });
   } finally {
-    await sent(settings.setProtocolTreasury(before[0]));
-    await sent(settings.setProtocolTreasuryFee(before[1]));
+    await everyStep([() => sent(settings.setProtocolTreasury(before[0])), () => sent(settings.setProtocolTreasuryFee(before[1]))]);
   }
 }
 
@@ -234,7 +233,7 @@ async function discount(payer) {
       return `${trac(due)} instead of ${trac(cost.baseCost)}`;
     });
   } finally {
-    for (const address of joined) await sent(own.deregisterAgent(accountId, address));
+    await everyStep(joined.map(address => () => sent(own.deregisterAgent(accountId, address))));
   }
 }
 
