@@ -10,9 +10,9 @@
 //   3. The moved Core works: while Core 3 is off, a publish through Core 2 needs
 //      the confirmation of Core 4 for its three. The transaction names Core 4,
 //      and Core 4 then holds what was published.
-//   4. Edge 5 moves too. The Cores know its new address, Edge 6 finds it, and
-//      what Edge 6 shares reaches it. As Edge 5 starts with a list that still
-//      names the old address of Core 4, it has to find that one as well.
+//   4. Edge 5 moves too, while its own list still names the old address of
+//      Core 4. The other Cores know its new address, Edge 6 finds it, and what
+//      one of the two Edges shares reaches the other.
 //   5. Both nodes go back to their usual ports, also when a step has failed, and
 //      on SIGINT or SIGTERM.
 //
@@ -25,6 +25,11 @@
 // `agents` graph, gets through to the node over it, and learns the new address
 // there (libp2p's identify). A lookup in the DHT is not covered: that leaves out
 // private addresses, and so do the profiles, and a devnet has no others.
+//
+// Not covered for the same reason: a node that knows only the old address of a
+// moved one, as Edge 5 does of Core 4. It would need the DHT, or its own relays
+// as a detour, and a node takes that detour only over relays with a public
+// address. So nothing here asks whether those two are connected.
 //
 // Exit code: 0 when every check passed, else 1.
 // Env: DEVNET_DIR, API_PORT_BASE, LIBP2P_PORT_BASE, HARDHAT_PORT, and
@@ -293,21 +298,13 @@ async function edgeMoves() {
     });
   }
   await needed(`a message from node ${SEEKER} reaches the moved Edge`, () => messageArrives(SEEKER, EDGE));
-  await check(`what node ${SEEKER} shares reaches the moved Edge`, async () => {
-    const next = asset(`share-${stamp}`);
-    await shareOne({ client: await devnet.client(SEEKER), ...next });
-    await holds(EDGE, next.name, 'shared-working-memory');
-  });
-  // The two moved nodes come last: neither has seen the other at its new address.
-  await needed(`node ${EDGE}, whose list names the old address of node ${CORE}, is connected to it and knows the new one`, async () => {
-    const listed = directPorts((devnet.nodeConfig(EDGE).bootstrapPeers ?? []).filter(address => address.endsWith(ids[CORE].peerId)));
-    if (listed.length !== 1 || listed[0] === portOf(CORE)) throw new Error(`its list names the ports [${listed}] for node ${CORE}, which listens on ${portOf(CORE)}: no old address to test with`);
-    await connectByPeerId(EDGE, CORE);
-    await knowsPresentPort(EDGE, CORE);
-  });
-  await needed(`node ${CORE} is connected to the moved Edge and knows its new address only`, async () => {
-    await knowsPresentPort(CORE, EDGE, formerPorts(EDGE));
-  });
+  for (const [from, to] of [[SEEKER, EDGE], [EDGE, SEEKER]]) {
+    await check(`what node ${from} shares reaches node ${to}`, async () => {
+      const next = asset(`share-${from}-${stamp}`);
+      await shareOne({ client: await devnet.client(from), ...next });
+      await holds(to, next.name, 'shared-working-memory');
+    });
+  }
 }
 
 /** Every moved node back on its usual port, whatever happened before, and known there by all others. */
