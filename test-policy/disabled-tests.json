@@ -245,13 +245,6 @@
     "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
   },
   {
-    "key": "packages/cli/test/oxigraph-server.test.ts:D1:b539d159a0765a7d598299fb841bb2150097b448",
-    "path": "packages/cli/test/oxigraph-server.test.ts",
-    "api": "describe.skipIf",
-    "count": 1,
-    "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
-  },
-  {
     "key": "packages/evm-module/test/gas/RandomSampling-bit-gas.test.ts:D1:39b4f2d67059fef688fa447025a80a0a8f9504bb",
     "path": "packages/evm-module/test/gas/RandomSampling-bit-gas.test.ts",
     "api": "describe.skip",
@@ -304,27 +297,6 @@
     "key": "packages/network-sim/test/sim-engine.e2e.test.ts:D1:a35d9ba16c956730f6b7c727a42c966ea5030d42",
     "path": "packages/network-sim/test/sim-engine.e2e.test.ts",
     "api": "it.skipIf",
-    "count": 1,
-    "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
-  },
-  {
-    "key": "packages/node-ui/e2e/helpers/devnet.ts:D1:6eefed8775d72a25b76210d07d9cc9ace516fec3",
-    "path": "packages/node-ui/e2e/helpers/devnet.ts",
-    "api": "test.skip",
-    "count": 3,
-    "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
-  },
-  {
-    "key": "packages/node-ui/e2e/specs/devnet-local/wm-swm-vm-lifecycle.devnet.spec.ts:D1:5da43496b3fff4b52186412ead637fd28730133d",
-    "path": "packages/node-ui/e2e/specs/devnet-local/wm-swm-vm-lifecycle.devnet.spec.ts",
-    "api": "test.skip",
-    "count": 1,
-    "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
-  },
-  {
-    "key": "packages/node-ui/e2e/specs/devnet-local/wm-swm-vm-lifecycle.devnet.spec.ts:D1:e2e0e1a711caccb5381820ad29d19ef5d752ce75",
-    "path": "packages/node-ui/e2e/specs/devnet-local/wm-swm-vm-lifecycle.devnet.spec.ts",
-    "api": "test.skip",
     "count": 1,
     "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
   },
@@ -395,13 +367,6 @@
     "key": "packages/publisher/vitest.config.ts:D2:0fc6ac9eab7bbf78207ea34ab0b72f59e211e4cb",
     "path": "packages/publisher/vitest.config.ts",
     "api": "vitest.exclude",
-    "count": 1,
-    "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
-  },
-  {
-    "key": "packages/random-sampling/test/proof-worker.test.ts:D1:d8f1dadd8a12b2b253f32ce5e112b0241b50f060",
-    "path": "packages/random-sampling/test/proof-worker.test.ts",
-    "api": "describe.skipIf",
     "count": 1,
     "reason": "Existing debt at 580a3607; requires triage before removal. Live-service guards remain intentional."
   },
