@@ -164,6 +164,77 @@ describe('an asset of the author that has no row in the root lane of a private g
   });
 });
 
+describe('a held version that was read and proved once', () => {
+  const chain = [
+    { number: 1n, value: 'root lane', version: '1' },
+    { number: 2n, value: 'elsewhere', version: '2' }, { number: 3n, value: 'elsewhere too', version: '1' },
+  ];
+  const graphOf = (number: bigint) => contextGraphLayerUri(GRAPH, MemoryLayer.VerifiableMemory, AUTHOR, Number(number), 'research');
+  const member = async () => {
+    const node = await memberNode(chain, [await row(1n, 'root lane', '1')]);
+    await node.store.insert(content('root lane').map(quad => ({
+      ...quad, graph: contextGraphLayerUri(GRAPH, MemoryLayer.SharedWorkingMemory, AUTHOR, 1),
+    })));
+    const query = node.store.query.bind(node.store);
+    const read: string[] = [];
+    node.store.query = async (sparql, options) => {
+      read.push(...[2n, 3n].filter(number => /SELECT \?s \?p \?o/u.test(sparql) && sparql.includes(`<${graphOf(number)}>`)).map(String));
+      return query(sparql, options);
+    };
+    /** Whose content the check has read since the last call. */
+    return { ...node, contentRead: () => read.splice(0) };
+  };
+
+  it('is not read again for the next head, nor after an attempt that another asset stopped', async () => {
+    const node = await member();
+    await node.hold(2n, 'elsewhere', '2', 'research');
+    await expectIncomplete(node.apply());
+    expect(node.contentRead()).toEqual(['2']);
+
+    await node.hold(3n, 'elsewhere too', '1', 'research');
+    await node.apply();
+    expect(node.contentRead()).toEqual(['3']);
+
+    await node.apply();
+    expect(node.contentRead()).toEqual([]);
+  });
+
+  it.each([
+    ['its content is gone', (node: Awaited<ReturnType<typeof member>>) => node.store.dropGraph(graphOf(2n))],
+    ['its record is gone', (node: Awaited<ReturnType<typeof member>>) =>
+      node.store.deleteByPattern({ graph: contextGraphMetaUri(GRAPH), subject: rfc64VmUal(2n) })],
+  ])('counts no longer when %s, and is proved anew once it is back', async (_what, remove) => {
+    const node = await member();
+    await node.hold(2n, 'elsewhere', '2', 'research');
+    await node.hold(3n, 'elsewhere too', '1', 'research');
+    await node.apply();
+    node.contentRead();
+
+    await remove(node);
+    await expectIncomplete(node.apply());
+
+    await node.store.dropGraph(graphOf(2n));
+    await node.store.deleteByPattern({ graph: contextGraphMetaUri(GRAPH), subject: rfc64VmUal(2n) });
+    await node.hold(2n, 'elsewhere', '2', 'research');
+    node.contentRead();
+    await node.apply();
+    expect(node.contentRead()).toEqual(['2']);
+  });
+
+  it('counts no longer when another version took its place', async () => {
+    const node = await member();
+    await node.hold(2n, 'elsewhere', '2', 'research');
+    await node.hold(3n, 'elsewhere too', '1', 'research');
+    await node.apply();
+
+    await node.store.dropGraph(graphOf(2n));
+    await node.store.deleteByPattern({ graph: contextGraphMetaUri(GRAPH), subject: rfc64VmUal(2n) });
+    await node.hold(2n, 'a later version', '3', 'research');
+
+    await expectIncomplete(node.apply());
+  });
+});
+
 describe('an asset that was transferred and updated by its new owner', () => {
   const chain = [{ number: 1n, value: 'new owner', version: '2', author: NEW_OWNER }];
   const member = async () => memberNode(chain, [await row(1n, 'former owner', '1')]);

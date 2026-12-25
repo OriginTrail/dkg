@@ -24,6 +24,7 @@ import type {
   FinalizedVmMaterializationReceiptV1,
   FinalizedVmTransactionalMaterializerV1,
 } from './finalized-vm-runtime-v1.js';
+import { FinalizedVmHeldCopyMemoryV1 } from './finalized-vm-held-copy-memory-v1.js';
 import { FinalizedVmCompositionErrorV1 } from './finalized-vm-composer-v1.js';
 import {
   createFinalizedVmStoreExistingMaterializationVerifierV1,
@@ -82,6 +83,7 @@ export interface Rfc64FinalizedVmAgentPrecommitHandlerV1 {
 export function createRfc64FinalizedVmAgentPrecommitV1(
   options: Rfc64FinalizedVmAgentPrecommitOptionsV1,
 ): Rfc64FinalizedVmAgentPrecommitHandlerV1 {
+  const heldCopies = new FinalizedVmHeldCopyMemoryV1();
   return Object.freeze(Object.assign(async (
     plan: Parameters<Rfc64PublicCatalogNativePrimaryPrecommitHandlerV1>[0],
     signal: AbortSignal,
@@ -140,6 +142,7 @@ export function createRfc64FinalizedVmAgentPrecommitV1(
         createFinalizedVmStoreExistingMaterializationVerifierV1({
           store: options.store,
           isCurrent: currentAuthority,
+          heldCopies,
         }),
     });
     // Runtime materialization owns rollback for failures in its own execution.
