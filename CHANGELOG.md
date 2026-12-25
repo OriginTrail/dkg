@@ -86,7 +86,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   as it did not know the graph's curator.
 - A peer that refuses the pull of one private graph is no longer paused for its
   other graphs. A refusal counted like a broken connection, which holds back
-  every sync with that peer for 5 to 60 minutes.
+  every sync with that peer for 5 to 60 minutes. For clients that read the
+  state of a catch-up job: when a peer refuses only the shared-memory pull of
+  a private graph and no peer delivered anything usable, the job now ends as
+  `denied`. Before, it ended as `failed`, `unreachable` or `deferred`.
 - Removing shares that are past the shared-memory time limit, 30 days by
   default, no longer keeps the store busy. A node now asks the store where the
   data of an expired share is and deletes only there. Before, it tried every
