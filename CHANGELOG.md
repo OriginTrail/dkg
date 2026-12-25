@@ -4,6 +4,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+## [10.2.6] - 2026-12-26
+
+Fixes and smaller improvements after 10.2.5. Nothing changes on chain or in
+the stored formats, so a node updates from 10.2.5 by restarting. If you use
+the Hermes plugin, run `dkg hermes setup` once after the update.
+
 ### Added
 
 - `localAgentIntegrations.hermes.responseTimeoutMs` sets how long the node
@@ -22,6 +28,14 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Changed
 
+- Chat with the operator's own OpenClaw, Hermes and Prime Agent through the
+  node now needs the node token, as chat with the built-in local model already
+  does. An agent's own token gets a `403` that says so.
+- Joining a project now sets up your workspace with the files that come with
+  the installed package, and only the node's operator can start this setup
+  through the node. The summary lists every command that is added and the
+  Cursor hooks that are removed. It also works in folders with an apostrophe
+  or a backslash in their name, and running it again keeps your own settings.
 - Nodes look for new context graphs in their own index of the chain instead of
   asking the RPC endpoint for the chain head and the new events every 12
   seconds. A new graph now shows up after 10 to 12 seconds on average, at most
