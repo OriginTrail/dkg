@@ -56,7 +56,7 @@ const ROUTES: readonly Route[] = [
   { name: 'the working-memory view', nestedCounts: [4], options: { contextGraphId: id, view: 'working-memory', agentAddress: AGENT },
     graphs: [[contextGraphLayerUri(id, MemoryLayer.WorkingMemory, AGENT, 1), 'urn:listed:wm1'], [contextGraphLayerUri(id, MemoryLayer.WorkingMemory, AGENT, 2), 'urn:listed:wm2']] },
   { name: 'the shared-memory route', nestedCounts: [2, 2], options: { contextGraphId: id, graphSuffix: '_shared_memory' }, graphs: SHARED_GRAPHS, branches: true },
-  { name: 'data and shared memory together', nestedCounts: [2, 4], options: { contextGraphId: id, includeSharedMemory: true },
+  { name: 'data and shared memory together', nestedCounts: [8], options: { contextGraphId: id, includeSharedMemory: true },
     graphs: [...MAIN_GRAPHS, ...SHARED_GRAPHS], branches: true },
 ];
 const MAIN_ROUTES = ROUTES.slice(0, 2);
@@ -277,7 +277,7 @@ describe(`reads scoped to a graph list on ${endpoint ? 'Blazegraph' : 'Oxigraph'
       const found = await select(`SELECT ?c WHERE { { SELECT (COUNT(*) AS ?c) WHERE { ?s <${L}> ?o } } }`, route.options);
       const counts = found.map(row => Number(/^"(\d+)"/.exec(row.c!)?.[1]));
       // Constant branches retain their per-graph counts. The combined route
-      // merges the data aggregate with deduplicated shared-memory bindings.
+      // counts data and shared memory in one read.
       expect(counts.sort((a, b) => a - b)).toEqual(route.nestedCounts);
     });
 
