@@ -143,7 +143,7 @@ export class ListedMemberJoiner {
     if (previous?.busy === true || previous?.attempt === 0) return;
     clearTimeout(previous?.timer);
     this.#schedule(
-      contextGraphId, { attempt: 0, told: previous?.told ?? false, sentAt: previous?.sentAt },
+      contextGraphId, { attempt: 0, told: previous?.told ?? false },
       this.#afterDecisionWait(LISTED_MEMBER_JOIN_START_DELAY_MS, previous?.sentAt),
     );
   }
@@ -191,7 +191,7 @@ export class ListedMemberJoiner {
       return;
     }
     const delays = LISTED_MEMBER_JOIN_RETRY_DELAYS_MS;
-    const sentAt = outcome.sent === true ? Date.now() : entry.sentAt;
+    const sentAt = outcome.sent === true ? Date.now() : undefined;
     const delayMs = this.#afterDecisionWait(
       delays[entry.attempt] ?? (outcome.slow === true ? LISTED_MEMBER_JOIN_SLOW_DELAY_MS : delays[delays.length - 1]!),
       sentAt,
