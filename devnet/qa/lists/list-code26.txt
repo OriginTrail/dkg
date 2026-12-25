@@ -1,0 +1,3 @@
+# Files with a chain of their own that discard drafts or free names.
+run publisher 3000 pnpm --dir packages/publisher exec vitest run test/draft-lifecycle.test.ts test/legacy-wm-migration.test.ts
+run agent 3000 pnpm --dir packages/agent exec vitest run test/e2e-assertion-lifecycle.test.ts test/e2e-memory-layers-publish-cleanup.test.ts test/e2e-memory-layers-queued-updates.test.ts test/e2e-memory-layers-share-gates.test.ts test/e2e-self-ack-queued-retry.test.ts test/e2e-update-seen-by-readers.test.ts test/swm-ttl-v2-cleanup.test.ts test/wm-multi-agent-isolation-extra.test.ts test/workspace-ttl.test.ts
