@@ -336,6 +336,21 @@ describe('a share into a public graph that no recipient holds for others', () =>
     expect(await target.share('drafts')).toEqual(cores);
   });
 
+  it('counts a Core\'s accept from the last share it took, not from the first', async () => {
+    let now = 5_000_000;
+    let answer: ShareAnswer = DELIVERED;
+    const target = await withCores({ cores: ['core-1'], answer: () => answer });
+    shareHolderRefusalsOf(target.agent, () => now);
+    expect(await target.share('reports')).toEqual(['core-1']);
+    now += SHARE_HOLDER_ACCEPT_TTL_MS - 1;
+    expect(await target.share('reports')).toEqual(['core-1']);
+    now += 1;
+    answer = REFUSED;
+    expect(await target.share('reports')).toEqual(['core-1']);
+    answer = DELIVERED;
+    expect(await target.share('reports'), 'only the first accept is ten minutes old').toEqual(['core-1']);
+  });
+
   it('notes no accept of a follower that takes the share on a later send', async () => {
     let answer: ShareAnswer = RETRY_LATER;
     const target = await withCores({ cores: ['core-1'], followers: [PEER_B], answer: () => answer });
