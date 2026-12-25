@@ -238,8 +238,8 @@ export interface AsyncLiftPublisher {
    */
   reconcileTransactions?(): Promise<number>;
   /**
-   * The latest re-check of this HELD job that did not settle it, when this process holds one for this
-   * exact incarnation (GH#2945). In memory only: absent before the first re-check and after a restart,
+   * The latest re-check of this HELD job (or one in flight, 15 minutes after sending) that did not settle
+   * it, when this process holds one for this exact incarnation (GH#2945). In memory only: absent before the first re-check and after a restart,
    * and only the publisher that runs the chain-proof dispatcher has it. Older implementations can omit it.
    */
   lastChainProofCheck?(job: PersistedLiftJob): AsyncLiftLastChainCheck | undefined;
