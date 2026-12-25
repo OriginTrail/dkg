@@ -42,13 +42,13 @@ test('every suite of the list can run: its file exists, its command is complete,
   assert.throws(() => suiteCommand(suites.find(({ id }) => id === 'devnet-soak-rs'), { REPO_ROOT: '/r' }), /needs SOAK_RS_SECONDS/);
 });
 
-test('a local run without switches takes the 17 comprehensive suites and none of the extras', () => {
+test('a local run without switches takes the 19 comprehensive suites and none of the extras', () => {
   const ids = selectSuites(suites, {}).map(({ id }) => id);
-  assert.equal(ids.length, 17);
+  assert.equal(ids.length, 19);
   assert.deepEqual(suites.filter(({ id }) => !ids.includes(id)).map(({ id }) => id), ['ka-lifecycle-cli', 'core-peers-features', 'marketplace-flows']);
   // SKIP_RFC49 has always worked with any value, the other switches with 1 only.
-  assert.equal(selectSuites(suites, { SKIP_RFC49: '0', SKIP_PROBES: '0' }).length, 16);
-  assert.equal(selectSuites(suites, { SKIP_PROBES: '1' }).length, 14);
+  assert.equal(selectSuites(suites, { SKIP_RFC49: '0', SKIP_PROBES: '0' }).length, 18);
+  assert.equal(selectSuites(suites, { SKIP_PROBES: '1' }).length, 16);
   assert.deepEqual(selectSuites(suites, { SOAK_ONLY: '1' }).map(({ group }) => group), ['soak', 'soak', 'soak']);
 });
 

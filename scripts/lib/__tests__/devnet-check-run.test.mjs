@@ -1,0 +1,42 @@
+// What the devnet scripts written in Node share (scripts/lib/devnet-check-run.mjs).
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import test from 'node:test';
+import { checkRun, devnetFromEnv, until } from '../devnet-check-run.mjs';
+
+test('a run passes only when something was checked and nothing failed', async () => {
+  const lines = [];
+  const start = () => checkRun(line => lines.push(line));
+  assert.equal(start().finish(), 1);
+  const good = start();
+  assert.equal(await good.check('one', async () => '3 s'), true);
+  assert.equal(good.finish(), 0);
+  const mixed = start();
+  await mixed.check('one', () => {});
+  assert.equal(await mixed.check('two', async () => { throw new Error('not there'); }), false);
+  assert.equal(mixed.finish(), 1);
+  assert.deepEqual(lines, ['0 passed, 0 failed', '  PASS: one (3 s)', '1 passed, 0 failed', '  PASS: one', '  FAIL: two: not there', '1 passed, 1 failed']);
+});
+
+test('a wait that ends without success says what was seen last', async () => {
+  let looks = 0;
+  assert.equal((await until(async () => ({ ok: ++looks === 2, why: 'early' }), 1, 1)).ok, true);
+  await assert.rejects(until(async () => ({ ok: false, why: 'node 3 holds []' }), 0.01, 1), /not within 0\.01s, last seen: node 3 holds \[\]/);
+});
+
+test('an answer that is no result is an error, never an empty list of rows', async (t) => {
+  let status = 200, body = { result: { bindings: [{ s: '<urn:x>' }] } };
+  const server = createServer((req, res) => { req.resume(); req.on('end', () => { res.statusCode = status; res.end(JSON.stringify(body)); }); }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const devnet = devnetFromEnv({ DEVNET_DIR: '/nonexistent', API_PORT_BASE: String(server.address().port) });
+  assert.deepEqual(await devnet.rows(1, {}), { rows: [{ s: '<urn:x>' }] });
+  body = { result: { bindings: [] } };
+  assert.deepEqual(await devnet.rows(1, {}), { rows: [] });
+  body = { result: {} };
+  assert.match((await devnet.rows(1, {})).error, /INVALID_BINDINGS/);
+  [status, body] = [503, { error: 'busy' }];
+  assert.match((await devnet.rows(1, {})).error, /HTTP_ERROR, HTTP 503/);
+  await assert.rejects(devnet.ask(1, 'GET', '/api/status'), /node 1 GET \/api\/status: HTTP 503 .*busy/);
+});

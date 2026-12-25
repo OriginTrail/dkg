@@ -54,8 +54,8 @@ function matchingReports(dir) {
   return receipt;
 }
 
-// A Node script with a shebang; the orchestrator runs it by its path, so a bash stub stands in for it.
-suiteFiles.push('devnet-test-issue-3251-member-sharing.mjs');
+// Node scripts with a shebang; the orchestrator runs them by their path, so bash stubs stand in for them.
+suiteFiles.push('devnet-test-issue-3251-member-sharing.mjs', 'devnet-test-subgraphs-and-messages.mjs', 'devnet-test-ownership-and-fees.mjs');
 // The promote-crash suite is registered twice, once for each of its phases.
 const SUITE_COUNT = suiteFiles.length + 1;
 

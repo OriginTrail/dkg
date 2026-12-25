@@ -109,7 +109,11 @@
       "about": "Shared memory between two nodes on two fresh unregistered graphs, a public and a private one. The registered path belongs to the RFC-49 and RFC-64 suites"
     },
     { "id": "devnet-soak-rs", "group": "soak", "script": "scripts/devnet-soak-rs.sh", "args": ["1", "${SOAK_RS_SECONDS}"], "skip": "SKIP_SOAK", "minutes": 31,
-      "about": "Half an hour of publishing with random sampling: every Core proves, and the one that is stopped half-way proves again after its restart" }
+      "about": "Half an hour of publishing with random sampling: every Core proves, and the one that is stopped half-way proves again after its restart" },
+    { "id": "subgraphs-and-messages", "group": "assets", "script": "scripts/devnet-test-subgraphs-and-messages.mjs", "minutes": 3,
+      "about": "What is written into a sub-graph is in that sub-graph only on other nodes too, and a message to a node that is off arrives once it is back" },
+    { "id": "ownership-and-fees", "group": "assets", "script": "scripts/devnet-test-ownership-and-fees.mjs", "minutes": 3,
+      "about": "Only the new owner of an asset can update it, the treasury gets its share of a publish, and a conviction account pays less" }
   ],
   "networkExtras": [
     { "id": "ka-lifecycle-cli", "minutes": 2,
