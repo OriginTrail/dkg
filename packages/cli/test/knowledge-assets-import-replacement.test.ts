@@ -70,6 +70,16 @@ describe('real KA import handler scoped replacement', () => {
     expect(f.ctx.assertionImportLocks.size).toBe(0);
   });
 
+  it('removes the old contents when the new file is stored without extraction', async () => {
+    const f = await fixture({ filename: 'photo.png', contentType: 'image/png', content: Buffer.from('not read') });
+    for (const quad of prior) expect(await f.has(quad)).toBe(true);
+    await f.run();
+    expect(f.response.status, f.response.body).toBe(200);
+    expect(JSON.parse(f.response.body).extraction.status).toBe('skipped');
+    for (const quad of prior) expect(await f.has(quad), `${quad.graph} ${quad.subject} is still there`).toBe(false);
+    expect(await f.has(unrelated)).toBe(true);
+  });
+
   it('restores all successful drops and metadata when the final insert fails', async () => {
     const f = await fixture();
     const failure = new Error('fresh insert failed');
