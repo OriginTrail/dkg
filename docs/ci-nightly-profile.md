@@ -56,6 +56,11 @@ or a recovery harness that nothing starts. To give it a place in `devnet/suites.
 - A script that can't test anything in its environment ends with exit code 3 and has
   `"exit3": "SKIPPED"` in its entry. The table then says SKIPPED, and doesn't count
   it as passed.
+- A suite that is red because of a product fault that isn't corrected yet can say so:
+  `"known": { "what": "<one sentence>", "issue": 1234 }`, with `null` while there is no
+  issue. The table then tells it apart from a new failure, and says when the note can
+  go. The suite still counts as failed. Use it only when the fault is most of what the
+  suite tests: in a suite that covers much more, the note would hide new failures.
 - What the workflow can't or shouldn't start goes into `elsewhere`, with the reason.
 
 Scheduled polling changes activate when `nightly-ci.yml` reaches `main`.

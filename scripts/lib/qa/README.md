@@ -322,8 +322,10 @@ gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
 - **The result** is one table on the page of the run: suite, result, minutes,
   version and commit, and the store of each node. A suite without a result counts
   as failed, and so does a run in which any job did not end well, whatever its rows
-  say. "Re-run failed jobs" keeps the results of the jobs that passed. The table is
-  kept for 14 days and the logs for 7.
+  say; in the nightly, that leaves out the suites that only warn. A failure of a suite
+  with a known, not yet corrected fault (`known` in the list) says so. When such a
+  suite passes, the table says that the note can go. "Re-run failed jobs" keeps the
+  results of the jobs that passed. The table is kept for 14 days and the logs for 7.
 - **Masked in the logs:** the values in the network's own key and token files; what
   follows `Bearer`, or a name like private key, admin key, API key, secret, password or
   token; agent tokens; wallet addresses that start with `0x`; IPv4 addresses, and IPv6

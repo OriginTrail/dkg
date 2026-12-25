@@ -37,6 +37,11 @@ test('every suite of the list can run: its file exists, its command is complete,
       assert.ok(scripts[rootScript(suite)], suite.id);
       if (needsNetwork(suite)) assert.ok(scripts[rootScript(suite)].includes(`devnet/${suite.id}/`), suite.id);
     } else if (!suite.script.endsWith('.mjs') || !suite.extra) assert.ok(fs.statSync(path.join(root, suite.script)).mode & 0o100, `${suite.script} is executable`);
+    if (suite.known) {
+      assert.deepEqual(Object.keys(suite.known), ['what', 'issue'], suite.id);
+      assert.match(suite.known.what, /^\S.{19,}[^.\s]$/, `${suite.id}: one sentence, without a full stop`);
+      assert.ok(suite.known.issue === null || (Number.isInteger(suite.known.issue) && suite.known.issue > 0), `${suite.id}: the number of the issue, or null`);
+    }
     if (suite.needs) assert.equal(suite.needs, suite.after, `${suite.id} runs on the network of ${suite.needs}`);
     if (suite.after) assert.ok(suites.findIndex(({ id }) => id === suite.after) < suites.indexOf(suite), `${suite.id} runs after ${suite.after}`);
     // Settings of a network that only the first of its suites could have asked for would be lost.
@@ -231,6 +236,37 @@ test('an advisory suite that fails is marked and warns, a required one fails the
   assert.equal(lost.passed, false);
   assert.match(annotations(lost)[0], /^::error title=a::no result from the job/);
   assert.equal(summarizeRun([jobs[1]], [passing('b', ['b'])], COMMIT, 'success').passed, false, 'nothing that decides ran');
+});
+
+test('a failure with a known fault is told apart from a new one, and a note that is no longer true shows', () => {
+  const jobs = ['a', 'b', 'c'].map((name) => ({ name, suites: [name], advisory: name !== 'c' }));
+  const list = [{ id: 'a', known: { what: 'old shares come back', issue: 12 } }, { id: 'b' }, { id: 'c' }];
+  const failed = (id, result = 'FAIL:1') => passing(id, [], { suites: [{ id, result, seconds: 3 }] });
+  const verdict = (a, b, known = list) => summarizeRun(jobs, [...a, ...b, passing('c', ['c'])], COMMIT, 'success', known);
+
+  const both = verdict([failed('a')], [failed('b')]);
+  assert.match(runTable(both), /2 of 3 did not pass, none of them required, 1 with a known fault/);
+  assert.match(runTable(both), /\| a \| a \| \*\*FAIL \(exit 1\)\*\*; only a warning; known fault, #12: old shares come back \|/);
+  assert.match(runTable(both), /\| b \| b \| \*\*FAIL \(exit 1\)\*\*; only a warning \|/);
+  assert.doesNotMatch(runTable(both), /can go/);
+  assert.deepEqual(annotations(both), ['::warning title=a::FAIL (exit 1); known fault, #12: old shares come back', '::warning title=b::FAIL (exit 1)']);
+  assert.match(runTable(verdict([failed('a')], [], [{ id: 'a', known: { what: 'old shares come back', issue: null } }])), /known fault, no issue yet: old shares/);
+
+  // Whatever kept the suite from running or stopped it is something else.
+  for (const a of [[], [failed('a', 'CANCELLED')], [failed('a', 'NOT_RUN')], [failed('a', 'FAIL:NODE_DOWN')], [{ ...failed('a'), problem: 'no Blazegraph on node4' }]]) {
+    assert.doesNotMatch(runTable(verdict(a, [])), /known fault/);
+  }
+  // It explains and does not excuse: a required suite still fails the run.
+  assert.equal(summarizeRun([{ name: 'a', suites: ['a'], advisory: false }], [failed('a')], COMMIT, 'success', list).passed, false);
+
+  const corrected = runTable(verdict([passing('a', ['a'])], [passing('b', ['b'])]));
+  assert.match(corrected, /all passed/);
+  assert.match(corrected, /\| a \| a \| PASS \|/);
+  assert.match(corrected, /The note `known` in `devnet\/suites\.json` can go:\*\*\n\n- a: known fault, #12: old shares come back\n/);
+  // One pass of two is a flake, and the note stays.
+  const twice = summarizeRun([{ name: 'a-1', suites: ['a'] }, { name: 'a-2', suites: ['a'] }],
+    [passing('a-1', ['a']), { ...failed('a'), name: 'a-2' }], COMMIT, 'success', list);
+  assert.doesNotMatch(runTable(twice), /can go/);
 });
 
 test('a result file of an earlier attempt does not pass a run whose jobs did not end well', () => {

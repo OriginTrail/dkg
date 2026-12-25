@@ -53,8 +53,9 @@ export function storesInWords(stores) {
  * (`networkResult`). A file alone is not enough: a job that runs again and is cancelled leaves the file of its earlier attempt.
  * Jobs that the plan calls advisory are in the table but do not decide, and GitHub counts them as ended well whatever
  * happened (`continue-on-error`): their rows are the only place that says so. A run with nothing else in it does not pass.
+ * `suites`: the list, for the faults that are already known. Such a note explains a failure and never excuses it.
  */
-export function summarizeRun(jobs, results, commit, networkResult) {
+export function summarizeRun(jobs, results, commit, networkResult, suites = []) {
   const rows = jobs.flatMap((job) => {
     const got = results.find(({ name }) => name === job.name);
     const problem = !got ? 'no result from the job' : got.commit !== commit ? `tested another commit, ${got.commit}` : got.problem;
@@ -62,6 +63,7 @@ export function summarizeRun(jobs, results, commit, networkResult) {
       const suite = got?.suites.find((candidate) => candidate.id === id);
       const result = suite?.result ?? 'NO_RESULT';
       return { job: job.name, id, advisory: Boolean(job.advisory), result, seconds: suite?.seconds ?? 0, passed: result === 'PASS' && !problem, problem,
+        known: suites.find((candidate) => candidate.id === id)?.known ?? null,
         version: got?.version ?? null, commit: got?.commit ?? null, stores: got?.stores ?? null, attempt: got?.attempt ?? null };
     });
   });
@@ -69,19 +71,31 @@ export function summarizeRun(jobs, results, commit, networkResult) {
   return { commit, networkResult, passed: networkResult === 'success' && deciding.length > 0 && deciding.every((row) => row.passed), rows };
 }
 
+// Only a suite that ran and failed can have met its known fault. One that left no result, or had the wrong network, did not.
+const metKnown = (row) => Boolean(row.known) && !row.problem && row.result.startsWith('FAIL:') && row.result !== 'FAIL:NODE_DOWN';
+const knownInWords = ({ known: { what, issue } }) => `known fault, ${issue ? `#${issue}` : 'no issue yet'}: ${what}`;
+
 const cell = (text) => String(text).replaceAll('|', '\\|').replaceAll('\n', ' ');
 
 export function runTable({ commit, networkResult, passed, rows }, { title = 'Network tests' } = {}) {
   const failed = rows.filter((row) => !row.passed);
-  const outcome = failed.length ? `${failed.length} of ${rows.length} did not pass${passed ? ', none of them required' : ''}` : passed ? 'all passed' : 'not passed';
+  const known = failed.filter(metKnown).length;
+  const details = [passed ? 'none of them required' : null, known ? `${known} with a known fault` : null].filter(Boolean).map((text) => `, ${text}`).join('');
+  const outcome = failed.length ? `${failed.length} of ${rows.length} did not pass${details}` : passed ? 'all passed' : 'not passed';
   const lines = [`## ${title}: ${outcome}`, '', `Commit \`${commit}\``, '',
     ...(networkResult === 'success' ? [] : [`**The jobs of this run ended as "${networkResult}".** A row can show an earlier attempt of a job that did not finish this time.`, '']),
     '| Suite | Network | Result | Minutes | Version | Store of each node |', '|---|---|---|---:|---|---|'];
   for (const row of rows) {
     const result = [row.passed ? 'PASS' : `**${inWords(row.result)}**`, row.problem, row.attempt > 1 ? `attempt ${row.attempt}` : null,
-      row.advisory && !row.passed ? 'only a warning' : null].filter(Boolean).join('; ');
+      row.advisory && !row.passed ? 'only a warning' : null, metKnown(row) ? knownInWords(row) : null].filter(Boolean).join('; ');
     const version = row.commit ? `${row.version} (${row.commit.slice(0, 10)})` : 'unknown';
     lines.push(`| ${[row.id, row.job, result, (row.seconds / 60).toFixed(1), version, storesInWords(row.stores)].map(cell).join(' | ')} |`);
+  }
+  // Passed every time: the fault is corrected, or the suite no longer meets it.
+  const over = [...Map.groupBy(rows.filter((row) => row.known), ({ id }) => id)].filter(([, runs]) => runs.every((run) => run.passed));
+  if (over.length) {
+    lines.push('', '**These passed although a known fault is noted for them. The note `known` in `devnet/suites.json` can go:**', '',
+      ...over.map(([id, [row]]) => `- ${id}: ${knownInWords(row)}`));
   }
   // A suite that ran more than once: how often it passed tells a flake from a defect.
   const repeated = [...Map.groupBy(rows, ({ id }) => id)].filter(([, runs]) => runs.length > 1);
@@ -94,4 +108,4 @@ export function runTable({ commit, networkResult, passed, rows }, { title = 'Net
 
 /** One line for the page of the run about every suite that did not pass. */
 export const annotations = ({ rows }) => rows.filter((row) => !row.passed)
-  .map((row) => `::${row.advisory ? 'warning' : 'error'} title=${row.id}::${[inWords(row.result), row.problem].filter(Boolean).join('; ').replaceAll('%', '%25').replaceAll('\n', ' ')}`);
+  .map((row) => `::${row.advisory ? 'warning' : 'error'} title=${row.id}::${[inWords(row.result), row.problem, metKnown(row) ? knownInWords(row) : null].filter(Boolean).join('; ').replaceAll('%', '%25').replaceAll('\n', ' ')}`);

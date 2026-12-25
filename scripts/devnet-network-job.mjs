@@ -10,6 +10,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, write
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { readSuites } from './lib/qa/devnet-suites.mjs';
 import { collectSecrets, createMasker, saveLogs } from './lib/qa/network-logs.mjs';
 import { annotations, jobResult, nodeStores, runTable, storeProblem, storesInWords, summarizeRun } from './lib/qa/network-report.mjs';
 
@@ -43,7 +44,7 @@ if (command === 'stores') {
   console.log(`${count} logs saved`);
 } else if (command === 'summary') {
   const results = existsSync(argument) ? readdirSync(argument).filter((name) => name.endsWith('.json')).map((name) => JSON.parse(readFileSync(join(argument, name), 'utf8'))) : [];
-  const run = summarizeRun(JSON.parse(needed('JOBS')), results, needed('COMMIT'), needed('NETWORK_RESULT'));
+  const run = summarizeRun(JSON.parse(needed('JOBS')), results, needed('COMMIT'), needed('NETWORK_RESULT'), readSuites());
   const table = runTable(run);
   writeFileSync('network-tests.json', `${JSON.stringify(run, null, 2)}\n`);
   writeFileSync('network-tests.md', table);
