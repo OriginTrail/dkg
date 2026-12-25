@@ -2,9 +2,9 @@
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { withWorker } from './catchup-worker.js';
 const { createCatchupRunner } = await import('../../src/catchup-runner.js');
-const { DKGAgent: RealDKGAgent } = await import('@origintrail-official/dkg-agent');
+const { DKGAgent: RealDKGAgent, skippedDurableSync } = await import('@origintrail-official/dkg-agent');
 
-export function bridgeAgent(overrides: Record<string, unknown> = {}) {
+export function bridgeAgent(overrides: Record<string, unknown> = {}, canDispatch?: (id: string) => boolean | Promise<boolean>) {
   const calls: Record<string, unknown[][]> = { durable: [], shared: [], selectedShared: [] };
   let resolutionCalls = 0;
   const agent = {
@@ -33,6 +33,17 @@ export function bridgeAgent(overrides: Record<string, unknown> = {}) {
     },
     ...overrides,
   };
+  // Simulate the bundled agent's check at the dispatch boundary.
+  if (canDispatch) {
+    const peer = agent.syncFromPeerDetailed;
+    const graph = overrides.syncDurableRecoveryContextGraph as (id: string, options: unknown) => Promise<unknown>;
+    Object.assign(agent, {
+      syncFromPeerDetailed: async (id: string, graphs: string[], ...args: unknown[]) =>
+        await canDispatch(graphs[0]!) ? peer(id, graphs, ...args) : skippedDurableSync('catalog-authoritative'),
+      syncDurableRecoveryContextGraph: async (id: string, options: unknown) =>
+        await canDispatch(id) ? graph(id, options) : { result: skippedDurableSync('catalog-authoritative') },
+    });
+  }
   return {
     agent: agent as unknown as DKGAgent,
     calls,
