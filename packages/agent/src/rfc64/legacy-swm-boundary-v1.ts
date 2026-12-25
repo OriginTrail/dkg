@@ -19,6 +19,7 @@ import  {
 } from '@origintrail-official/dkg-core';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 
+import type { StartStoreRead } from '../start-store-read.js';
 import { createRfc64DurableFileStoreV1 } from './durable-file-store-v1.js';
 import {
   decodeRfc64BindingValueV1,
@@ -47,6 +48,7 @@ import {
   runRfc64LegacySwmRetirementV1,
   waitForRfc64LegacySwmPreparationAdmissionV1,
   waitForRfc64LegacySwmPromoteAdmissionV1,
+  RFC64_LEGACY_SWM_FENCE_WAIT_LIMIT_MS,
   type Rfc64LegacySwmFenceCoordinatorV1,
   type Rfc64LegacySwmFenceOptionsV1,
 } from './legacy-swm-boundary-fence-v1.js';
@@ -108,12 +110,17 @@ const rfc64LegacySwmBoundaryStatesV1 =
  * Existing graph-scoped SWM heads remain readable through the legacy store but
  * are never inferred into a signed catalog. Only a later normal share/update
  * may durably retire a captured entry.
+ *
+ * `readStore` runs the two store reads and may repeat them: each is one SELECT
+ * and the check of its rows. The capture is written, and the state of the
+ * boundary set, only after a read has succeeded.
  */
 export async function initializeRfc64LegacySwmBoundaryV1(
   owner: object,
   persistenceRoot: string,
   store: TripleStore,
   fenceOptions?: Rfc64LegacySwmFenceOptionsV1,
+  readStore: StartStoreRead = (_what, read) => read(),
 ): Promise<void> {
   const durableFiles = createRfc64DurableFileStoreV1<'capture' | 'republished'>(
     persistenceRoot,
@@ -124,7 +131,7 @@ export async function initializeRfc64LegacySwmBoundaryV1(
     label: 'RFC-64 legacy SWM boundary capture',
   });
   const capture = existing === null
-    ? await captureRfc64LegacySwmBoundaryV1(store)
+    ? await readStore('the legacy shared-memory heads', (signal) => captureRfc64LegacySwmBoundaryV1(store, signal))
     : parseRfc64LegacySwmBoundaryCaptureV1(existing);
   if (
     existing !== null
@@ -168,7 +175,10 @@ export async function initializeRfc64LegacySwmBoundaryV1(
     });
     entryCount += 1;
   }
-  const lateEntries = await readRfc64LateLegacySwmBoundaryEntriesV1(store);
+  const lateEntries = await readStore(
+    'the legacy shared-memory markers',
+    (signal) => readRfc64LateLegacySwmBoundaryEntriesV1(store, signal),
+  );
   if (entryCount + lateEntries.length > RFC64_LEGACY_SWM_HEAD_LIMIT_V1) {
     throw new Error(
       `RFC-64 legacy SWM boundary exceeds head limit ` +
@@ -561,6 +571,37 @@ export async function awaitRfc64LegacySwmPromoteAdmissionV1(
 }
 
 /**
+ * How long the staging of a publish waits at most. A fence whose holder never
+ * gets its turn drops after the same time ({@link RFC64_LEGACY_SWM_FENCE_WAIT_LIMIT_MS}),
+ * and it is half of the promote's wait: a direct publish is a request somebody
+ * is waiting for with the chain still ahead of it, and a queued one holds a
+ * publisher wallet and is retried within seconds.
+ */
+export const RFC64_LEGACY_SWM_PUBLISH_ADMISSION_WAIT_MS = RFC64_LEGACY_SWM_FENCE_WAIT_LIMIT_MS;
+
+/**
+ * The admission wait of a publish's staging: the promote's wait with a shorter
+ * bound, counted among the same waiters. `limitMs` is what is left of the
+ * caller's own bound when it waits a second time.
+ */
+export async function awaitRfc64LegacySwmPublishAdmissionV1(
+  owner: object,
+  contextGraphId: string,
+  kaUalInput: string,
+  limitMs: number = RFC64_LEGACY_SWM_PUBLISH_ADMISSION_WAIT_MS,
+): Promise<void> {
+  const admission = resolveRfc64LegacySwmAdmissionV1(owner, kaUalInput);
+  if (admission === undefined) return;
+  const waitLimitMs = Math.min(limitMs, RFC64_LEGACY_SWM_PUBLISH_ADMISSION_WAIT_MS);
+  await waitForRfc64LegacySwmPromoteAdmissionV1(admission.fence, contextGraphId, admission.kaUal, {
+    waitLimitMs,
+    maxFenceAgeMs: RFC64_LEGACY_SWM_PROMOTE_ADMISSION_WAIT_MS,
+    maxWaiters: RFC64_LEGACY_SWM_PROMOTE_ADMISSION_WAITERS,
+    overflowWaitLimitMs: Math.min(waitLimitMs, RFC64_LEGACY_SWM_PREPARATION_ADMISSION_WAIT_MS),
+  }, 'publish');
+}
+
+/**
  * The node begins to stop: end every admission wait of this boundary now and
  * for the rest of the run, so a root write held back by a fence is refused at
  * once (and retried after the restart) instead of being cut off by the
@@ -819,6 +860,7 @@ async function retireCanonicalRfc64LegacySwmAssetsV1(
 
 async function readRfc64LateLegacySwmBoundaryEntriesV1(
   store: TripleStore,
+  signal?: AbortSignal,
 ): Promise<readonly Rfc64LateLegacySwmBoundaryEntryV1[]> {
   const result = await store.query(
     `SELECT ?marker ?entry WHERE { ` +
@@ -828,6 +870,7 @@ async function readRfc64LateLegacySwmBoundaryEntriesV1(
     {
       source: 'agent.rfc64.legacySwmBoundary.readLate',
       priority: 'background',
+      ...(signal === undefined ? {} : { signal }),
     },
   );
   if (result.type !== 'bindings') {
@@ -863,6 +906,7 @@ async function readRfc64LateLegacySwmBoundaryEntriesV1(
 
 async function captureRfc64LegacySwmBoundaryV1(
   store: TripleStore,
+  signal?: AbortSignal,
 ): Promise<Readonly<Rfc64LegacySwmBoundaryCaptureV1>> {
   // Derive the head-side UAL from the selective operation binding before
   // reading suffix-bearing heads. BIND is an explicit SPARQL algebra boundary,
@@ -891,6 +935,7 @@ async function captureRfc64LegacySwmBoundaryV1(
     {
       source: 'agent.rfc64.legacySwmBoundary.readHeads',
       priority: 'background',
+      ...(signal === undefined ? {} : { signal }),
     },
   );
   if (result.type !== 'bindings') {

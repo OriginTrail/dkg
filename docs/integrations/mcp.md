@@ -129,7 +129,7 @@ To use a node on another computer, set `DKG_API` to its URL and `DKG_TOKEN` to t
 
 A token kept in a file (a node home's `auth.token`, or `node.token` / `node.tokenFile` in a `config.yaml`) is sent only:
 
-- to an address on this computer (`localhost`, `127.x.x.x` or `[::1]`), on any port;
+- to this computer, on any port: `localhost`, `127.x.x.x`, `[::1]`, `0.0.0.0`, `[::]`, or an IP address that this computer has (host names are not looked up, and IPv6 link-local addresses don't count);
 - or to the address named with it: `node.api` for a `config.yaml`, or a specific `apiHost` with its `apiPort` for a node home's `config.json`. Scheme, host and port must all match.
 
 For any other address, only a token you chose for it is sent: `--token`, `--token-file`, `DKG_TOKEN`, `DEVNET_TOKEN` or `DKG_AUTH`. Without one, the request carries no token, and the server's startup line, the `mcpAuth` field of `dkg_status` and the hint after a 401 name the file that was not used. The capture and inbox hooks follow the same rule and write it to their logs.

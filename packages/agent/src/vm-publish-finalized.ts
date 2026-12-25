@@ -5,21 +5,57 @@ import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
+import { forgetUnconfirmedPublishes, onePublishAtATime, publishKeepingTransactions, settleBeforeReplacing, settleEarlierPublish } from './late-publish-record.js';
 import { storeAdmissionRetrier } from './store-admission-retry.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
-import { validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, assertionLifecycleWriteLockKey, withKeyedLocks, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { refuseBesideQueuedTransaction, validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, assertionLifecycleWriteLockKey, whileVmPublishRuns, withKeyedLocks, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
+import { finishConfirmedPublish } from './finish-confirmed-publish.js';
+
+type FinalizedVmPublishResult = PublishResult & { assertionUri: string; seal: AssertionSeal; sharedMemoryClearError?: string };
 
 export class FinalizedVmPublishMethods extends DKGAgentBase {
+  /** Mark an asset, by default one of the default agent, as published when the chain confirmed it and only that step is missing. */
+  async finishConfirmedPublish(this: DKGAgent, contextGraphId: string, name: string, owner?: { agentAddress: string; subGraphName?: string }): Promise<boolean> {
+    return finishConfirmedPublish(
+      {
+        store: this.store, writeLocks: this.writeLocks, stampPublishedLifecycle: this.publishedNamedKaVmLifecycleWriter,
+        forgetTransactions: (kaUal, merkleRoot) => forgetUnconfirmedPublishes(this, kaUal, merkleRoot),
+      },
+      { contextGraphId, name, agentAddress: owner?.agentAddress ?? this.defaultAgentAddress ?? this.peerId, subGraphName: owner?.subGraphName },
+    );
+  }
+
+  /**
+   * Call this before replacing the content of an asset: a publish whose wait ended can still be mined. Returns whether
+   * such a publish is recorded now, and throws while that is open.
+   */
+  async settleOpenPublish(this: DKGAgent, kaUal: string): Promise<boolean> {
+    return settleBeforeReplacing(this, kaUal);
+  }
+
   async publishFromFinalizedAssertion(this: DKGAgent,
     contextGraphId: string,
     name: string,
     opts?: FinalizedAssertionVmPublishOptions,
-  ): Promise<PublishResult & { assertionUri: string; seal: AssertionSeal; sharedMemoryClearError?: string }> {
+  ): Promise<FinalizedVmPublishResult> {
     const catalogObligationRequired = this.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
     const agentAddress = await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts);
+    return whileVmPublishRuns(this.publisher, assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, opts?.subGraphName),
+      () => onePublishAtATime<FinalizedVmPublishResult>(this, opts, (claim) =>
+        FinalizedVmPublishMethods.prototype.publishFinalizedAssertionAs.call(this, claim, agentAddress, catalogObligationRequired, contextGraphId, name, opts)));
+  }
+
+  protected async publishFinalizedAssertionAs(this: DKGAgent,
+    claim: (seal: AssertionSeal) => Promise<FinalizedVmPublishResult> | undefined,
+    agentAddress: string,
+    catalogObligationRequired: boolean,
+    contextGraphId: string,
+    name: string,
+    opts?: FinalizedAssertionVmPublishOptions,
+  ): Promise<FinalizedVmPublishResult> {
     const publisher = opts?.publisherOverride ?? this.publisher;
     const assertionUri = contextGraphAssertionUri(
       contextGraphId,
@@ -28,6 +64,18 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       opts?.subGraphName,
     );
     const metaGraph = contextGraphMetaUri(contextGraphId);
+    const clearRemainingShares = async (): Promise<{ sharedMemoryClearError?: string }> => {
+      const ctx = opts?.operationCtx ?? createOperationContext('publishFromSWM');
+      try {
+        await publisher.clearRemainingSharedMemory(contextGraphId, opts?.subGraphName, ctx);
+        return {};
+      } catch (err) {
+        const sharedMemoryClearError = err instanceof Error ? err.message : String(err);
+        const lifecycle = assertionLifecycleUri(contextGraphId, agentAddress, name, opts?.subGraphName);
+        this.log.warn(ctx, `Failed to clear remaining SWM after confirmed publish of <${lifecycle}>: ${sharedMemoryClearError}`);
+        return { sharedMemoryClearError };
+      }
+    };
 
     // 1. Read the seal from _meta.
     const metaResult = await this.store.query(
@@ -57,6 +105,28 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       seal.kaUal,
       seal.assertionVersion,
     );
+
+    const running = await claim(seal);
+    if (running) {
+      return {
+        ...running,
+        ...(running.status === 'confirmed' && opts?.clearSharedMemoryAfter === true ? await clearRemainingShares() : {}),
+      };
+    }
+
+    // #2976 — an earlier transaction for this version may have been mined after its publish stopped
+    // waiting. Before the marker gate, because recording that publish uses up the share.
+    const earlier = await settleEarlierPublish(this, seal.kaUal, seal.assertionVersion, seal.merkleRoot);
+    if (earlier) {
+      return {
+        kaId: earlier.batchId, ual: graphScope.ual, merkleRoot: seal.merkleRoot, kaManifest: [],
+        status: 'confirmed', onChainResult: earlier, assertionUri, seal,
+        ...(opts?.clearSharedMemoryAfter === true ? await clearRemainingShares() : {}),
+      };
+    }
+
+    await refuseBesideQueuedTransaction(this.store,
+      { contextGraphId, name, agentAddress, subGraphName: opts?.subGraphName }, seal.assertionVersion);
 
     // #1116 (round 9, reviewer 🔴 #1/#2) — MARKER GATE. A valid seal is no longer
     // SUFFICIENT to publish: it must be backed by a LIVE complete full share
@@ -212,12 +282,13 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
     let result: PublishResult;
     if (operationPlan.kind === 'update') {
-    result = await executeSealedKnowledgeAssetVmUpdate({
-      host: this, publisher, seal, packedKaId, contextGraphId,
-      publicQuads: canonicalSwmQuads, privateQuads: canonicalPrivateQuads,
-      privateRoot: privateMerkleRoot, scope: graphScope,
-      updateOptions: { operationCtx: opts?.operationCtx, onPhase: opts?.onPhase, subGraphName: opts?.subGraphName },
-    });
+    result = await publishKeepingTransactions(this, { contextGraphId, name, kaUal: seal.kaUal, merkleRoot: seal.merkleRoot, isUpdate: true, opts },
+      (onPhase) => executeSealedKnowledgeAssetVmUpdate({
+        host: this, publisher, seal, packedKaId, contextGraphId,
+        publicQuads: canonicalSwmQuads, privateQuads: canonicalPrivateQuads,
+        privateRoot: privateMerkleRoot, scope: graphScope,
+        updateOptions: { operationCtx: opts?.operationCtx, onPhase, subGraphName: opts?.subGraphName },
+      }));
 
       // #1099: the update primitive (`publisher.update`) has no SWM-drain of
       // its own — only the mint path's `publishFromSharedMemory` cleans SWM
@@ -251,12 +322,13 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       }
 
     } else {
-        result = await this.publishFromSharedMemory(
+        result = await publishKeepingTransactions(this, { contextGraphId, name, kaUal: seal.kaUal, merkleRoot: seal.merkleRoot, isUpdate: false, opts },
+        (onPhase) => this.publishFromSharedMemory(
         contextGraphId,
         'all',
         {
           operationCtx: opts?.operationCtx,
-          onPhase: opts?.onPhase,
+          onPhase,
           subGraphName: opts?.subGraphName,
           publisherNodeIdentityIdOverride: opts?.publisherNodeIdentityIdOverride,
           publishEpochs: opts?.publishEpochs,
@@ -285,7 +357,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
           },
           publisherOverride: publisher,
         },
-      );
+      ));
 
       // On confirmed mint, stamp VM pointer + publish receipt on _meta.
       if (result.status === 'confirmed' && result.onChainResult) {
@@ -324,6 +396,8 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
           // Tentative results do not yet own a durable VM graph.
           packedKaId: result.status === 'confirmed' && result.onChainResult ? packedKaId : undefined,
         })));
+        // A failed stamp keeps the transaction, so the next timer turn records the asset.
+        if (result.status === 'confirmed') await forgetUnconfirmedPublishes(this, seal.kaUal, newMerkleHexBare);
       } catch (err) {
         this.log.warn(
           opts?.operationCtx ?? createOperationContext('publishFromSWM'),
@@ -370,17 +444,8 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     // clear every remaining share is a separate family-wide destructive action
     // that runs only after a confirmed publish/update. If it fails, the publish
     // stays confirmed and the result tells the caller.
-    let clearFailure: { sharedMemoryClearError?: string } = {};
-    if (result.status === 'confirmed' && opts?.clearSharedMemoryAfter === true) {
-      const ctx = opts.operationCtx ?? createOperationContext('publishFromSWM');
-      try {
-        await publisher.clearRemainingSharedMemory(contextGraphId, opts.subGraphName, ctx);
-      } catch (err) {
-        const sharedMemoryClearError = err instanceof Error ? err.message : String(err);
-        clearFailure = { sharedMemoryClearError };
-        this.log.warn(ctx, `Failed to clear remaining SWM after confirmed publish of <${lifecycleUri}>: ${sharedMemoryClearError}`);
-      }
-    }
+    const clearFailure = result.status === 'confirmed' && opts?.clearSharedMemoryAfter === true
+      ? await clearRemainingShares() : {};
 
     return { ...result, assertionUri, seal, ...clearFailure };
   }

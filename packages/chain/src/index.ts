@@ -3,6 +3,10 @@ export * from './public-graph-snapshot.js';
 export type { CoreChainCacheRegistry } from './core-chain-cache-registry.js';
 export { createEvmCoreChainCacheRegistry, CORE_CHAIN_CACHE_MAX_RPC_ENDPOINTS } from './evm-core-chain-cache.js';
 export * from './chain-adapter.js';
+export {
+  ContextGraphNameHashAmbiguousError, contextGraphNameHashOvertakenError, isContextGraphNameHashAmbiguous, isContextGraphNameHashOvertaken,
+} from './context-graph-name-hash-resolver.js';
+export { RpcEndpointBehindError } from './created-challenge-read.js';
 export { RpcUsageScope } from './rpc-usage-scope.js';
 export {
   CONTEXT_GRAPH_AUTHORITY_INDEX_SNAPSHOT_MAX_BYTES,
@@ -286,6 +290,7 @@ export {
   isHubBindingNotFoundError,
 } from './hub-contract-not-found-error.js';
 export * from './marketplace.js';
+export type { EventScanFile } from './incremental-event-scan.js';
 export {
   OperationalKeyUnavailableError,
   isExternalEvmSigner,

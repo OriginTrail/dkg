@@ -3,7 +3,7 @@ import { refreshContextGraphInventory, useContextGraphInventory } from '../hooks
 import { ProgramEditorDialog } from '../components/Programs/ProgramEditorDialog.js';
 import { useMemoryEntityDetails } from '../hooks/useMemoryEntityDetails.js';
 import { api } from '../api-wrapper.js';
-import { useMemoryGraphEvents } from '../hooks/useNodeEvents.js';
+import { useMemoryGraphEvents, useNodeEvents } from '../hooks/useNodeEvents.js';
 import { VmReceiptsProvider, useVmReceiptsResource } from '../hooks/useVmReceipts.js';
 import { isUserFacingSubGraph } from '../lib/subGraphs.js';
 import { ImportFilesModal } from '../components/Modals/ImportFilesModal.js';
@@ -438,6 +438,10 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
   }, [cg?.id]);
 
   useEffect(() => { refreshParticipants(); }, [refreshParticipants]);
+  // An approval on this page reads the list again through onParticipantsChanged.
+  useNodeEvents(({ type, from, data }) => {
+    if (type === 'join_approved' && from !== 'overview' && data.contextGraphId === cg?.id) refreshParticipants();
+  });
 
   const refreshSubGraphCount = useCallback(() => {
     const requestId = ++subGraphRequestRef.current;
@@ -891,6 +895,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
             onOpenPrimer={handleOpenPrimer}
           />
           <PendingJoinRequestsSection
+            key={contextGraphId}
             contextGraphId={contextGraphId}
             curatorStatus={curatorStatusForOverview({
               cg,
@@ -986,10 +991,12 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
       <ProgramEditorDialog open={showProgramEditor} contextGraphId={contextGraphId} onClose={() => setShowProgramEditor(false)}
         onSaved={rawMemory.refresh} onExecution={(iri, layer) => { setShowProgramEditor(false); handleNavigate(iri, undefined, layer); }} />
       <ShareProjectModal
+        key={cg.id}
         open={showShare}
         onClose={() => setShowShare(false)}
         contextGraphId={cg.id}
         contextGraphName={cg.name}
+        accessPolicy={cg.accessPolicy}
       />
     </div>
     </AgentsContext.Provider>

@@ -1,4 +1,4 @@
-import type { SwmSenderKeySkippedRun } from './internal/swm-sender-key-skipped-runs.js';
+import type { SwmSenderKeySkippedRun } from './internal/swm-sender-key-skipped-runs.js'; import type { SwmSenderKeyAppliedShares } from './internal/swm-sender-key-applied-shares.js';
 import type { SwmCatchupDiagnostics } from './sync/swm-catchup-rounds.js';
 import type { LocalFirstWriteProvenance } from './context-graph-write-provenance.js';
 import type { CoreChainCacheNetwork } from './core-chain-cache-config.js';
@@ -71,6 +71,7 @@ import type {
   ContextGraphAuthorityHistoryStore,
   ContextGraphAuthorityIndexStore,
   ContextGraphRegistryScanCursorStore,
+  EVMAdapterConfig,
   ExternalAuthorSigners,
   RpcRequestAdmission,
 } from '@origintrail-official/dkg-chain';
@@ -161,8 +162,8 @@ export type LocalSwmSenderKeyReceiveState = {
   senderSigningPublicKey: Uint8Array;
   createdAtMs: number;
   skippedChainKeys: Map<number, Uint8Array>;
-  /** Unopened messages of long gaps, oldest first. In memory only: a restart drops them. */
-  skippedRuns?: readonly SwmSenderKeySkippedRun[];
+  /** Unopened messages of long gaps, oldest first, and the shares applied. In memory only: a restart drops them. */
+  skippedRuns?: readonly SwmSenderKeySkippedRun[]; appliedShares?: SwmSenderKeyAppliedShares;
 };
 
 /**
@@ -1325,7 +1326,7 @@ export interface Rfc64CatalogBootstrapConfigV1 {
 
 export type { FinalizationRecoveryStoreFactory } from './finalization-recovery-store.js';
 
-export interface DKGAgentConfig extends NodeHeldAuthorConfig {
+export interface DKGAgentConfig extends NodeHeldAuthorConfig, Pick<EVMAdapterConfig, 'buyerGrantsFile'> {
   /** Lower RPC usage by using the DKG Core chain cache. */
   DKG_Core_chain_cache?: boolean;
   /** Trusted local deployment configuration; never taken from a peer response. */

@@ -12,9 +12,12 @@
 #      The seal is produced off-chain BEFORE any on-chain registration; publish
 #      confirming on a CG that was never `register`-ed is the auto-register proof
 #      (without #1241 this returns 400 "not registered on-chain").
-#   B. skipSeal:true share -> unsealed SWM share ({sealed:false, publishReady:false}).
-#   C. seal-in-SWM: finalize layer:"swm" seals the stuck (skipSeal) asset in place
-#      ({sealed:true}) WITHOUT delete-and-recreate, and it then publishes.
+#   B. skipSeal:true share is refused (400 UNSEALED_SHARE_UNSUPPORTED): an asset
+#      is sealed before it is shared. The refusal moves nothing: the draft keeps
+#      its triple and shared memory has none of it.
+#   C. finalize layer:"swm" (sealing in shared memory) is refused (409
+#      LEGACY_KA_READ_ONLY), and the draft refused in B then seals, shares and
+#      publishes the supported way, WITHOUT delete-and-recreate.
 #
 # Requires a running devnet (./scripts/devnet.sh start 6). Creates its OWN fresh
 # CG each run; does NOT mutate global chain params, so it is safe alongside the
@@ -46,13 +49,16 @@ DKG_API_MAXTIME=180
 . "$REPO_ROOT/scripts/devnet-lib.sh" || { echo "[seal-decouple] FATAL: cannot source devnet-lib.sh" >&2; exit 2; }
 # req_ok <label> <node> <METHOD> <path> [body] — api + assert HTTP 200, else bad()
 # with the failing operation's label/body (so a broken setup step surfaces HERE,
-# not later as a misleading share/finalize failure).
-req_ok() {
-  local label="$1"; shift
+# not later as a misleading share/finalize failure). req_created is the same for
+# a create, which answers 201.
+req_status() {
+  local want="$1" label="$2"; shift 2
   local R; R=$(api "$@")
-  if [ "$(code_of "$R")" != "200" ]; then bad "$label failed (HTTP $(code_of "$R")): $(body_of "$R")"; return 1; fi
+  if [ "$(code_of "$R")" != "$want" ]; then bad "$label failed (HTTP $(code_of "$R")): $(body_of "$R")"; return 1; fi
   return 0
 }
+req_ok()      { req_status 200 "$@"; }
+req_created() { req_status 201 "$@"; }
 
 # preflight
 curl -sf --max-time 5 -H "Authorization: Bearer $(node_token "$NODE")" \
@@ -103,45 +109,74 @@ else
   bad "vm/publish failed (HTTP $PCODE status=$PSTATUS): $(body_of "$R")"
 fi
 
+# draft_count <name> -> triples in the KA's WM draft ("" when the read fails).
+draft_count() {
+  local R; R=$(api "$NODE" GET "/api/knowledge-assets/$1/wm/quads?contextGraphId=$CG")
+  [ "$(code_of "$R")" = "200" ] && field "$(body_of "$R")" count
+}
+# swm_has <subject> -> "true"/"false" from shared memory ("" when the read fails).
+swm_has() {
+  local R; R=$(api "$NODE" POST /api/query \
+    "{\"contextGraphId\":\"$CG\",\"graphSuffix\":\"_shared_memory\",\"sparql\":\"SELECT ?o WHERE { <$1> ?p ?o } LIMIT 1\"}")
+  [ "$(code_of "$R")" = "200" ] || return 0
+  node -e 'const j=JSON.parse(process.argv[1]);const b=j?.result?.bindings??j?.bindings;if(Array.isArray(b))process.stdout.write(String(b.length>0))' "$(body_of "$R")"
+}
+
 # ============================================================================
-act "B. skipSeal:true -> UNSEALED SWM share (sealed=false, publishReady=false)"
+act "B. skipSeal:true share is REFUSED and moves nothing"
 # ============================================================================
 NAME_B="seal-dc-b-$STAMP"
 SUBJ_B="urn:seal-dc-b:$STAMP"
-req_ok "B-setup create" "$NODE" POST /api/knowledge-assets "{\"contextGraphId\":\"$CG\",\"name\":\"$NAME_B\"}"
+req_created "B-setup create" "$NODE" POST /api/knowledge-assets "{\"contextGraphId\":\"$CG\",\"name\":\"$NAME_B\"}"
 req_ok "B-setup write" "$NODE" POST "/api/knowledge-assets/$NAME_B/wm/write" \
   "{\"contextGraphId\":\"$CG\",\"quads\":[{\"subject\":\"$SUBJ_B\",\"predicate\":\"http://schema.org/name\",\"object\":\"\\\"unsealed $STAMP\\\"\",\"graph\":\"\"}]}"
 R=$(api "$NODE" POST "/api/knowledge-assets/$NAME_B/swm/share" "{\"contextGraphId\":\"$CG\",\"skipSeal\":true}")
-SEALED_B=$(field "$(body_of "$R")" sealed); READY_B=$(field "$(body_of "$R")" publishReady)
-# The documented contract is {sealed:false, publishReady:false}: assert BOTH, so
-# a regression that leaves an unsealed share publish-ready is caught here.
-if [ "$SEALED_B" = "false" ] && [ "$READY_B" = "false" ]; then
-  ok "skipSeal share is unsealed AND not publish-ready (sealed=false, publishReady=false)"
+ECODE_B=$(field "$(body_of "$R")" code)
+if [ "$(code_of "$R")" = "400" ] && [ "$ECODE_B" = "UNSEALED_SHARE_UNSUPPORTED" ]; then
+  ok "skipSeal:true share refused (400 $ECODE_B)"
 else
-  bad "skipSeal contract violated (sealed=$SEALED_B publishReady=$READY_B; want false/false; HTTP $(code_of "$R")): $(body_of "$R")"
+  bad "skipSeal:true share not refused (HTTP $(code_of "$R"); want 400 UNSEALED_SHARE_UNSUPPORTED): $(body_of "$R")"
 fi
 # strict-boolean guard: a string "true" must 400
 R=$(api "$NODE" POST "/api/knowledge-assets/$NAME_B/swm/share" "{\"contextGraphId\":\"$CG\",\"skipSeal\":\"true\"}")
 [ "$(code_of "$R")" = "400" ] && ok "non-boolean skipSeal rejected with 400" \
   || bad "non-boolean skipSeal not rejected (HTTP $(code_of "$R")): $(body_of "$R")"
+# Neither refusal may have touched the asset.
+DRAFT_B=$(draft_count "$NAME_B")
+[ "$DRAFT_B" = "1" ] && ok "the refused asset keeps its draft (1 triple)" \
+  || bad "the refused asset's draft changed (triples='$DRAFT_B', want 1)"
+SHARED_B=$(swm_has "$SUBJ_B")
+[ "$SHARED_B" = "false" ] && ok "nothing of the refused asset is in shared memory" \
+  || bad "shared memory check after the refusal (found='$SHARED_B', want false)"
 
 # ============================================================================
-act "C. seal-in-SWM: finalize layer=swm seals the stuck unsealed asset in place"
+act "C. finalize layer=swm is REFUSED; the same draft seals, shares and publishes"
 # ============================================================================
 R=$(api "$NODE" POST "/api/knowledge-assets/$NAME_B/wm/finalize" "{\"contextGraphId\":\"$CG\",\"layer\":\"swm\"}")
-if [ "$(code_of "$R")" = "200" ]; then
-  ok "finalize layer=swm sealed the in-SWM asset without recreate"
-  R2=$(api "$NODE" POST "/api/knowledge-assets/$NAME_B/vm/publish" "{\"contextGraphId\":\"$CG\"}")
-  PS2=$(field "$(body_of "$R2")" status)
-  { [ "$PS2" = "confirmed" ] || [ "$PS2" = "finalized" ]; } && ok "seal-in-SWM asset then published (status=$PS2)" \
-    || bad "seal-in-SWM asset failed to publish (status=$PS2): $(body_of "$R2")"
+ECODE_C=$(field "$(body_of "$R")" code)
+if [ "$(code_of "$R")" = "409" ] && [ "$ECODE_C" = "LEGACY_KA_READ_ONLY" ]; then
+  ok "finalize layer=swm refused (409 $ECODE_C)"
 else
-  bad "finalize layer=swm failed (HTTP $(code_of "$R")): $(body_of "$R")"
+  bad "finalize layer=swm not refused (HTTP $(code_of "$R"); want 409 LEGACY_KA_READ_ONLY): $(body_of "$R")"
 fi
 # invalid layer must 400
 R=$(api "$NODE" POST "/api/knowledge-assets/$NAME_B/wm/finalize" "{\"contextGraphId\":\"$CG\",\"layer\":\"bogus\"}")
 [ "$(code_of "$R")" = "400" ] && ok "invalid finalize layer rejected with 400" \
   || bad "invalid finalize layer not rejected (HTTP $(code_of "$R"))"
+req_ok "C finalize" "$NODE" POST "/api/knowledge-assets/$NAME_B/wm/finalize" "{\"contextGraphId\":\"$CG\"}" \
+  && ok "the refused draft SEALED in working memory"
+# An explicit skipSeal:false (older clients send it) is still accepted.
+R=$(api "$NODE" POST "/api/knowledge-assets/$NAME_B/swm/share" "{\"contextGraphId\":\"$CG\",\"skipSeal\":false}")
+SEALED_C=$(field "$(body_of "$R")" sealed); READY_C=$(field "$(body_of "$R")" publishReady)
+[ "$SEALED_C" = "true" ] && [ "$READY_C" = "true" ] && ok "sealed share with skipSeal:false (sealed=true, publishReady=true)" \
+  || bad "sealed share failed (sealed=$SEALED_C publishReady=$READY_C HTTP $(code_of "$R")): $(body_of "$R")"
+SHARED_C=$(swm_has "$SUBJ_B")
+[ "$SHARED_C" = "true" ] && ok "the shared asset is now in shared memory" \
+  || bad "shared memory check after the share (found='$SHARED_C', want true)"
+R=$(api "$NODE" POST "/api/knowledge-assets/$NAME_B/vm/publish" "{\"contextGraphId\":\"$CG\"}")
+PS2=$(field "$(body_of "$R")" status)
+{ [ "$PS2" = "confirmed" ] || [ "$PS2" = "finalized" ]; } && ok "the once-refused asset then published (status=$PS2)" \
+  || bad "the once-refused asset failed to publish (HTTP $(code_of "$R") status=$PS2): $(body_of "$R")"
 
 # ============================================================================
 echo

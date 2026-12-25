@@ -302,6 +302,18 @@ describe('ProvenanceTrail', () => {
     expect(await trail(entityIn('verified'))).toEqual([published, promoted, created]);
   });
 
+  it('does not date a newer version by another asset that has the older root', async () => {
+    const twin = { name: 'twin', number: 2n };
+    for (const [ka, entity] of [[{}, ENTITY], [twin, 'urn:note:twin']] as const) {
+      await create(ka, CREATED, entity);
+      await promote(ka, PROMOTED, entity);
+      await publish(ka, entity);
+    }
+    await storeConfirmed({}, 2, 'urn:note:added');
+    expect(await trail(entityIn('verified', { uri: 'urn:note:added' }))).toEqual([PUBLISHED_STEP, bare(PROMOTED_STEP.title), bare(CREATED_STEP.title)]);
+    expect(await trail(entityIn('verified', { uri: 'urn:note:twin' }))).toEqual([PUBLISHED_STEP, PROMOTED_STEP, CREATED_STEP]);
+  });
+
   it.each([
     ['shared', 'shareOperationId', [PROMOTED_STEP, CREATED_STEP]],
     ['verified', 'vmCurrentAssertion', [PUBLISHED_STEP, PROMOTED_STEP, CREATED_STEP]],
@@ -357,6 +369,15 @@ describe('ProvenanceTrail', () => {
     }
     expect(await trail(entityIn('working'), cg)).toEqual([CREATED_STEP]);
     expect(await trail(entityIn('working', { uri: 'urn:note:unnamed' }), cg)).toEqual([CREATED_STEP]);
+  });
+
+  it('claims nothing for an entity in so many graphs that another asset may hold it too', async () => {
+    await create({}, CREATED, 'urn:note:unnamed');
+    const named = (i: number) => content(assertionScopedGraphUri(layerGraph({}, MemoryLayer.WorkingMemory), `urn:graph:${i}`));
+    await store.insert(Array.from({ length: 19 }, (_, i) => named(i)).flat());
+    expect(await trail(entityIn('working'))).toEqual([CREATED_STEP]);
+    await store.insert(named(19));
+    expect(await trail(entityIn('working'))).toEqual([bare(CREATED_STEP.title)]);
   });
 
   it('reads a context graph whose id contains a slash, and a mixed-case author', async () => {
@@ -417,6 +438,23 @@ describe('ProvenanceTrail', () => {
     answer();
     await settle();
     expect(steps()).toEqual([{ ...CREATED_STEP, at: REOPENED }]);
+  });
+
+  it('shows no times of the draft while those of the published version are loading', async () => {
+    await create();
+    await promote();
+    await publish();
+    await reopen();
+    expect(await trail(entityIn('working'))).toEqual([{ ...CREATED_STEP, at: REOPENED }]);
+    let answer!: () => void;
+    const held = new Promise<void>(resolve => { answer = resolve; });
+    const respond = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (...args) => { await held; return respond(...args); });
+    expect(await trail(entityIn('verified'))).toEqual([PUBLISHED_STEP, bare(PROMOTED_STEP.title), bare(CREATED_STEP.title)]);
+    answer();
+    await settle();
+    // The draft's events replaced those of the published version, so it stays without times.
+    expect(steps()).toEqual([PUBLISHED_STEP, bare(PROMOTED_STEP.title), bare(CREATED_STEP.title)]);
   });
 
   it('reads again when the entity was reloaded after a promotion', async () => {

@@ -368,7 +368,7 @@ describe('an entity read while shared memory is not ready', () => {
       if (!init?.body) return Response.json({ agentAddress: '0xabc' });
       const body = JSON.parse(String(init.body)) as { graphSuffix?: string; sparql?: string };
       if (body.graphSuffix === '_shared_memory') {
-        return Response.json(sharedAnswer.body, { status: sharedAnswer.status });
+        return Response.json(sharedAnswer.body, { status: sharedAnswer.status, headers: { 'Retry-After': '0' } });
       }
       return Response.json(bindings(body.sparql?.includes('?p ?o') ? rows : []));
     });
@@ -384,14 +384,16 @@ describe('an entity read while shared memory is not ready', () => {
     expect(result.isError).toBeFalsy();
     expect(text(result)).toContain('Ana');
     expect(text(result)).toContain(note);
+    // Its two queries are not repeated: working memory is shown at once.
+    expect(h.fetcher.mock.calls.filter(([, init]) => String(init?.body).includes('"_shared_memory"'))).toHaveLength(2);
   });
 
-  it('says so beside an empty working memory', async () => {
+  it('says that nothing was found in working memory and that shared memory could not be read', async () => {
     const h = reading([], { status: 503, body: notReady });
     const result = text(await h.server.call('dkg_get_entity',
       { uri: 'urn:entity', view: 'working-memory', includeSharedMemory: true }));
-    expect(result).toContain('No triples found');
-    expect(result).toContain(note);
+    expect(result).toBe("No triples found for <urn:entity> in 'team' in working memory, the part that could be read. "
+      + 'Shared memory is not ready yet, so it could not be read. Try again in a moment.');
   });
 
   it.each([
@@ -400,6 +402,76 @@ describe('an entity read while shared memory is not ready', () => {
   ])('keeps the error for %s', async (_case, input, sharedAnswer) => {
     const h = reading([{ p: 'http://schema.org/name', o: '"Ana"' }], sharedAnswer);
     const result = await h.server.call('dkg_get_entity', { uri: 'urn:entity', ...input });
+    expect(result.isError).toBe(true);
+    expect(text(result)).not.toContain(note);
+  });
+});
+
+describe('published and shared data in one query while shared memory is not ready', () => {
+  const notReady = { error: 'Context Graph read authority is unavailable', retryable: true,
+    code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE' };
+  const note = 'Shared memory is not ready yet, so only published data is shown. Try again in a moment.';
+  const row = { p: 'http://schema.org/name', o: '"Ana"', s: 'urn:item', a: 'urn:agent', t: 'urn:Task', n: '2' };
+  function refusing(refusal: Record<string, unknown>, rows: Record<string, unknown>[] = [row]) {
+    const h = harness();
+    h.fetcher.mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { includeSharedMemory?: boolean; graphSuffix?: string };
+      return body.includeSharedMemory === true || body.graphSuffix
+        ? Response.json(refusal, { status: 503, headers: { 'Retry-After': '0' } })
+        : Response.json(bindings(rows));
+    });
+    return h;
+  }
+  const tools: Array<[string, Record<string, unknown>, string, number]> = [
+    ['dkg_get_entity', { uri: 'urn:entity' }, 'Ana', 2],
+    ['dkg_list_activity', {}, 'urn:item', 1],
+    ['dkg_get_agent', { nameOrHandle: 'ana' }, 'Ana', 3],
+  ];
+
+  it.each(tools)('%s %o shows published data and says what is missing', async (name, input, shown, queries) => {
+    const h = refusing(notReady);
+    const result = await h.server.call(name, input);
+    expect(result.isError).toBeFalsy();
+    expect(text(result)).toContain(shown);
+    expect(text(result).split(note)).toHaveLength(2);
+    // Each query is sent with shared memory, and at once again without it.
+    expect(h.bodies().map((body) => body.includeSharedMemory).sort())
+      .toEqual([...Array(queries).fill(false), ...Array(queries).fill(true)]);
+  });
+
+  it('dkg_get_entity says that nothing was found in published data, and does not name the whole view', async () => {
+    const result = text(await refusing(notReady, []).server.call('dkg_get_entity', { uri: 'urn:entity' }));
+    expect(result).toBe("No triples found for <urn:entity> in 'team' in published data, the part that could be read. "
+      + 'Shared memory is not ready yet, so it could not be read. Try again in a moment.');
+  });
+
+  it('dkg_list_activity says that nothing was found, not that published data is shown', async () => {
+    const result = text(await refusing(notReady, []).server.call('dkg_list_activity', {}));
+    expect(result).toBe('No activity found in published data, the part that could be read. '
+      + 'Shared memory is not ready yet, so it could not be read. Try again in a moment.');
+  });
+
+  it('dkg_get_agent says so when published data has nothing', async () => {
+    const result = text(await refusing(notReady, []).server.call('dkg_get_agent', { nameOrHandle: 'ana' }));
+    expect(result).toContain('Could not resolve an agent');
+    expect(result).toContain(note);
+  });
+
+  it.each(tools)('%s %o keeps any other error, after asking again', async (name, input, _shown, queries) => {
+    const h = refusing({ error: 'store busy', retryable: true });
+    const result = await h.server.call(name, input);
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('store busy');
+    // The entity tool sends two queries side by side; the others stop at their first one.
+    expect(h.bodies().filter((body) => body.includeSharedMemory === true).length).toBeGreaterThan(queries === 2 ? 2 : 1);
+    expect(h.bodies().filter((body) => body.includeSharedMemory === false)).toHaveLength(0);
+  });
+
+  it.each([
+    ['dkg_get_entity', { uri: 'urn:entity' }],
+    ['dkg_list_activity', {}],
+  ])('%s keeps the error when only shared memory was asked for', async (name, input) => {
+    const result = await refusing(notReady).server.call(name, { ...input, view: 'shared-working-memory' });
     expect(result.isError).toBe(true);
     expect(text(result)).not.toContain(note);
   });

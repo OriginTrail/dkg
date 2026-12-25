@@ -1,3 +1,4 @@
+import { isSavedContextGraphStillLoading } from '../context-graph-subscription-dormancy.js';
 import { withScopedPublicSnapshotTrust } from '../public-snapshot-evidence.js';
 import { assertSharedMemoryQueryReadiness, sharedMemoryAdmissionError, sharedMemoryAdmissionFailsClosed, type SwmReadAdmission } from '../swm-read-admission.js';
 import { resolveCallerDraftAccess } from '../working-memory-identity.js';
@@ -28,6 +29,8 @@ export class ContextGraphPartitionQueryMethods extends DKGAgentBase {
     assertSharedMemoryQueryReadiness(contextGraphId, admission, authority, callerAgentAddress, {
       hasLocalCreate: () => this.localContextGraphProvenance.hasLocalCreate(contextGraphId),
       isLocalAgent: address => this.localAgents.has(this.resolveLocalAgentAddress(address)),
+      isSavedGraphStillLoading: () => isSavedContextGraphStillLoading(
+        this.contextGraphSubscriptionDormancyById.get(contextGraphId)),
     });
   }
 

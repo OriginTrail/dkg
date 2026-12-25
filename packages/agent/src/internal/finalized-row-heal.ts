@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * GH#3134 — rows of an author's SWM inventory whose asset is finalized and whose shared-memory
- * copy the node already retired. Until the retirement removed such rows, a node kept them, and on
- * a public lane each one fails every projection of the author's catalog. A projection failure of
- * that kind sweeps them out, once per inventory head: one pass over the rows, one exact removal,
- * and so one inventory successor, per row.
+ * GH#3134 — rows of an author's SWM inventory that have no shared-memory copy left, so that each
+ * one fails every projection of the author's catalog. There are two kinds: the asset is finalized
+ * and the node retired its copy (until the retirement removed such rows, a node kept them), or the
+ * asset was never published and the time of its share is up. The clean-up of shared memory does
+ * not touch the inventory, so the second kind always ends here. A projection failure of that kind
+ * sweeps them out, once per inventory head: one pass over the rows, one exact removal, and so one
+ * inventory successor, per row.
  */
 import type {
   ContextGraphIdV1,
   EvmAddressV1,
   SwmAuthorInventoryRowV1,
-  LocalSwmInventorySnapshot,
 } from '@origintrail-official/dkg-core';
 import {
   KnowledgeAssetWorkspaceHeadCorruptError,
@@ -21,6 +22,7 @@ import {
 import { GraphManager, storeLaneInflightLimit, type TripleStore } from '@origintrail-official/dkg-storage';
 
 import { mapWithConcurrencyDrained } from '../map-with-concurrency.js';
+import type { ExpiredInventoryRowsV1 } from './expired-inventory-row.js';
 
 /** A failed removal remains retryable; cancellation rejects the callback and drains the sweep. */
 export type FinalizedRowRemovalOutcomeV1 = 'removed' | 'missing' | 'failed';
@@ -59,7 +61,8 @@ export function finalizedRowHealCountsV1(owner: object): FinalizedRowHealCountsV
 /**
  * One pass over one inventory snapshot, unless its head was swept less than
  * `FINALIZED_ROW_RESWEEP_INTERVAL_MS_V1` ago: remove each row whose asset is finalized at or above
- * the row's version and has no shared-memory head left. The head counts as swept once every row
+ * the row's version and has no shared-memory head left, and each row of an unpublished share that
+ * has expired. The head counts as swept once every row
  * was examined and every eligible one removed, so a failed removal is tried again by the next
  * sweep. Rows that other work commits meanwhile belong to a newer head, which the caller's next
  * attempt sweeps. Answers how many rows went.
@@ -70,7 +73,14 @@ export async function healFinalizedSwmInventoryRowsV1(
     store: TripleStore;
     contextGraphId: ContextGraphIdV1;
     authorAddress: EvmAddressV1;
-    snapshot: LocalSwmInventorySnapshot;
+    snapshot: Readonly<{
+      head: Readonly<{ objectDigest: string }>;
+      rows: readonly Readonly<SwmAuthorInventoryRowV1>[];
+    }>;
+    /** A finalized private lane places finalized assets from their verified copy, so their rows stay. */
+    keepsFinalizedRows?: boolean;
+    /** Which shares have expired; none do when it is absent. */
+    expired?: ExpiredInventoryRowsV1;
     signal?: AbortSignal;
     /** One exact removal: the row, if it is still the inventory's, goes in its own successor. */
     removeRow: (row: Readonly<SwmAuthorInventoryRowV1>) => Promise<FinalizedRowRemovalOutcomeV1>;
@@ -94,9 +104,13 @@ export async function healFinalizedSwmInventoryRowsV1(
   try {
     const eligible = async (row: Readonly<SwmAuthorInventoryRowV1>) => {
       input.signal?.throwIfAborted();
+      const due = input.expired?.isDue(row) === true;
+      if (input.keepsFinalizedRows === true && !due) return false;
       const finalized = await finalizedAtOrAboveV1(input.store, input.contextGraphId, row);
       input.signal?.throwIfAborted();
-      return finalized && await sharedCopyRetiredV1(input.store, graphManager, input.contextGraphId, row, input.signal);
+      if (!finalized) return due && await input.expired!.isGone(row);
+      return input.keepsFinalizedRows !== true
+        && await sharedCopyRetiredV1(input.store, graphManager, input.contextGraphId, row, input.signal);
     };
     // Each candidate moves between normal metadata and background workspace reads. Do not
     // oversubscribe either lane; a small queue must not make every retry overflow itself.

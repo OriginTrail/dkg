@@ -60,7 +60,7 @@ import path from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { readDkgApiPortSync, resolveDkgHome } from '@origintrail-official/dkg-core';
 import { MISSING_TOKEN_HELP, heldBackTokenHelp } from './auth-diagnostics.js';
-import { mayReceiveFileToken } from './token-address.js';
+import { isThisComputer, mayReceiveFileToken } from './token-address.js';
 
 export interface DkgConfig {
   /** Base URL of the local DKG daemon. */
@@ -96,9 +96,8 @@ function matchesDiscoveredHomeEndpoint(api: string | null, homeApi: string): boo
   try {
     const target = new URL(api);
     const home = new URL(homeApi);
-    const loopback = new Set(['localhost', '127.0.0.1', '[::1]']);
     return target.protocol === home.protocol && target.port === home.port
-      && loopback.has(target.hostname) && loopback.has(home.hostname)
+      && isThisComputer(api) && isThisComputer(homeApi)
       && !target.username && !target.password && target.pathname === '/';
   } catch { return false; }
 }
@@ -389,7 +388,7 @@ function loadConfiguredCredential(cwd: string, overrideApi: string | null): Reso
     defaultProject: project,
     agentUri: asString(agent.uri) ?? envAgent ?? null,
     capture: {
-      autoShare: asBool(fromFile.autoShare ?? capture.autoShare, true),
+      autoShare: asBool(fromFile.autoShare, true) && asBool(capture.autoShare, true),
       defaultPrivacy: asPrivacy(capture.privacy ?? capture.defaultPrivacy),
       subGraph: asString(capture.subGraph) ?? 'chat',
       assertion: asString(capture.assertion) ?? 'chat-log',

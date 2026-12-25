@@ -372,6 +372,24 @@ export function parseCatchupStatusResponse(value: unknown): CatchupStatusReply {
   };
 }
 
+/** When a catch-up job was queued and, once it has settled, finished. */
+export interface CatchupJobTimes {
+  readonly queuedAt: number;
+  readonly finishedAt?: number;
+}
+
+/** GET /api/sync/catchup-status: the job's times. Checks `queuedAt` and `finishedAt`. */
+export function parseCatchupJobTimes(value: unknown): CatchupJobTimes {
+  const endpoint = ENDPOINT.catchupStatus;
+  const reply = object(endpoint, 'reply', value);
+  const { queuedAt, finishedAt } = reply;
+  if (typeof queuedAt !== 'number') throw new WireShapeError(endpoint, 'reply.queuedAt', 'a number', queuedAt);
+  if (finishedAt !== undefined && typeof finishedAt !== 'number') {
+    throw new WireShapeError(endpoint, 'reply.finishedAt', 'a number when present', finishedAt);
+  }
+  return { queuedAt, ...present('finishedAt', finishedAt as number | undefined) };
+}
+
 /**
  * POST /api/query: the bindings of a SELECT, wherever the daemon puts them. The envelope
  * selection, the rows and the cells are read by the harness's shared module

@@ -470,6 +470,20 @@ describe('RFC-64 SWM author inventory producer', () => {
     expect(staleConfirmation.snapshot?.rows).toEqual([ROW_A_V2]);
   });
 
+  it('keeps the row of the same content shared again when the row of the earlier share is to go', async () => {
+    const inventory = await createInventory();
+    const again = { ...ROW_A, shareOperationId: 'shared-again' } as typeof ROW_A;
+    await maintainRfc64SwmAuthorInventoryV1(inventory, input(again));
+    const remove = (shareOperationId: typeof ROW_A.shareOperationId) => removeRfc64SwmAuthorInventoryRowV1(inventory, {
+      scope: SCOPE,
+      expectedRow: { ...exactRemovalIdentity(ROW_A), shareOperationId },
+      issuedAt: '1700000000300' as TimestampMsV1,
+      signer: input(ROW_A).signer,
+    });
+    expect(await remove(ROW_A.shareOperationId)).toMatchObject({ status: 'absent', snapshot: { rows: [again] } });
+    expect(await remove(again.shareOperationId)).toMatchObject({ status: 'applied', snapshot: { rows: [] } });
+  });
+
   it('re-reads a real winning writer before rebuilding a removal retry', async () => {
     const inventory = await createInventory();
     await maintainRfc64SwmAuthorInventoryV1(inventory, input(ROW_A));

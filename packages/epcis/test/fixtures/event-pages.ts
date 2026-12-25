@@ -92,6 +92,9 @@ export const PAGE_ROWS = {
 
 export type PageRow = keyof typeof PAGE_ROWS;
 export const ALL_ROWS = Object.keys(PAGE_ROWS) as PageRow[];
+/** The events of a query answer: each with the identifier of its event. */
+export const answeredEvents = (rows: readonly PageRow[]) =>
+  rows.map((row) => ({ eventID: `urn:page:${row.split(' ')[0]}`, ...PAGE_ROWS[row] }));
 
 /** The rows that the same single query returned for each filter. */
 export const FILTERED_ROWS: ReadonlyArray<readonly [EpcisQueryParams, readonly PageRow[]]> = [

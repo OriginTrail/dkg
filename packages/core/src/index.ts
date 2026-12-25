@@ -14,6 +14,7 @@ export * from './protocol-limits.js';
 export * from './context-graph-join-policy.js';
 export * from './catalog.js';
 export { parseDotenvValue } from './dotenv.js';
+export { restoreBackupSync, writeCopyLikeSync } from './file-copy-access.js';
 export * from './memory-model.js';
 export * from './read-graph-names.js';
 export * from './memory-view-selection.js';
@@ -104,6 +105,7 @@ export {
 export * from './typed-rdf-store-row-v1.js';
 export * from './event-bus.js';
 export * from './backpressure-observability.js';
+export { GENERAL_PRESSURE_POOL } from './backpressure-pools.js';
 export {
   Logger,
   createOperationContext,
@@ -493,6 +495,7 @@ export {
   loadAuthToken,
   toEip55Checksum,
 } from './dkg-home.js';
+export { isThisComputer } from './this-computer.js';
 export * from './node-key-store.js';
 export {
   type Quad as ExtractionQuad,
@@ -570,6 +573,7 @@ export { ProtocolReadLimitError } from './bounded-stream-read.js';
 
 export * from './async-admission-usage.js';
 export * from './async-admission-diagnostic-context.js';
+export * from './write-answer-deadline.js';
 
 // Exact store readback form; unlike the hash canonicalizer, rejects precision loss.
 export { canonicalizeAuthorSealStoreXsdDateTimeValue as canonicalizeExactStoreDateTime } from './xsd-date-time.js';

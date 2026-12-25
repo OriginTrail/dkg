@@ -28,6 +28,7 @@ export async function readContextGraphSubscriptionAdmission(
   agent: DKGAgent,
   contextGraphId: string,
   requestAgentAddress: string | undefined,
+  signal?: AbortSignal,
 ): Promise<{
   callerAgentAddress: string | undefined;
   authority: Awaited<ReturnType<DKGAgent['resolveContextGraphSubscriptionBootstrapAuthority']>>;
@@ -36,6 +37,7 @@ export async function readContextGraphSubscriptionAdmission(
   const authority = await agent.resolveContextGraphSubscriptionBootstrapAuthority(contextGraphId, {
     callerAgentAddress,
     allowSubscriptionFallback: false,
+    ...(signal === undefined ? {} : { signal }),
     // This explicit admission boundary may spend a bounded cold lookup to
     // populate the chain adapter's reverse name-hash index. Ordinary
     // queries and restart rehydration retain the short fail-closed timeout.
@@ -54,10 +56,12 @@ export type ContextGraphSubscriptionAdmission = Awaited<ReturnType<typeof readCo
  * of it), then each other local agent; the first admitted is the caller.
  * `'unavailable'` when a read could not be answered before one was admitted,
  * so asking again later may admit one; `'denied'` when every one was refused.
+ * An aborted `signal` ends the reads as unavailable.
  */
 export async function readLocalAgentSubscriptionAdmission(
   agent: DKGAgent,
   contextGraphId: string,
+  signal?: AbortSignal,
 ): Promise<(Omit<ContextGraphSubscriptionAdmission, 'authority'> & { authority: AllowedContextGraphSubscriptionAuthority }) | 'unavailable' | 'denied'> {
   const named = await agent.findLocalAgentForContextGraph(contextGraphId).catch(() => undefined);
   const localAgents = new Map<string, string>();
@@ -69,7 +73,7 @@ export async function readLocalAgentSubscriptionAdmission(
   // A node without local agents reads as its default agent.
   const callers = localAgents.size > 0 ? [...localAgents.values()] : [undefined];
   for (const caller of callers) {
-    const admission = await readContextGraphSubscriptionAdmission(agent, contextGraphId, caller)
+    const admission = await readContextGraphSubscriptionAdmission(agent, contextGraphId, caller, signal)
       .catch(() => undefined);
     if (admission === undefined || admission.authority.outcome === 'unavailable') return 'unavailable';
     if (admission.authority.outcome === 'allowed') return { ...admission, authority: admission.authority };

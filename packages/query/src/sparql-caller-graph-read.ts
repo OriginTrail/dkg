@@ -6,7 +6,8 @@ import { createBlankNodeRenamer, createVariableAllocator } from './sparql-rewrit
 import { readBindAssignment, readFilterExpressionEnd, readSparqlAssignment } from './sparql-expression-readers.js';
 import { graphBlockNeedsList } from './sparql-graph-block.js';
 
-const MAX_CALLER_GRAPH_BRANCHES = 128;
+/** The most constant graph branches a read gets in place of a graph variable. */
+export const MAX_CALLER_GRAPH_BRANCHES = 128;
 
 /** Bound UNION nesting instead of giving the parser a linear chain of branches. */
 function balancedUnion(branches: readonly string[], start = 0, end = branches.length): string {

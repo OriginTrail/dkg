@@ -41,7 +41,7 @@ dkg ka history atlas -c "$CG"
 dkg ka publish atlas -c "$CG"
 ```
 
-The supported per-KA publish path can register the Context Graph on first publication; that registration also needs gas and a [100 TRAC deposit](funding.md#context-graph-registration-deposit). Explicit registration remains available with `dkg context-graph register`. It is not required for the private draft tutorial.
+The supported per-KA publish path can register the Context Graph on first publication; that registration also needs gas and a [100 TRAC deposit](funding.md#context-graph-registration-deposit). Explicit registration remains available with `dkg context-graph register`. It is not required for the private draft tutorial. Both ways look the name up on chain first. If the same owner registered the graph from another node, that registration is used and no second deposit is paid.
 
 Inspect the returned UAL, transaction result, and lifecycle state. A partial result or a transaction awaiting local reconciliation is not a completed workflow. Retrieve the published content from the VM view and check it against the intended version before reporting success.
 
@@ -61,6 +61,27 @@ Agents should follow the Node Skill lifecycle (create → write → finalize →
 * `dkg_knowledge_asset_publish`
 
 Do not publish to Verifiable Memory just because data exists. Publishing spends gas/TRAC and should be an explicit finality choice.
+
+## How long shared memory is kept
+
+By default, a share can be removed from a node's shared memory 30 days after it was shared. A clean-up runs every 15 minutes and takes at most 1,000 shares at a time, so when many are due together, the last of them stay for some runs longer. This does not touch Verifiable Memory: published assets stay there.
+
+Each node applies its own limit to its own copy. Set it with `sharedMemoryTtlMs` (milliseconds) in `config.json`, or on a running node with the node token:
+
+```bash
+TOKEN=$(dkg auth show)
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"ttlDays": 90}' http://127.0.0.1:9200/api/settings/shared-memory-ttl
+```
+
+`0`, in either place, switches the clean-up off. A change through the API is saved, and the clean-up follows it without a restart. What the node sends to nodes that catch up from it follows the new limit after its next restart.
+
+Some shares stay longer than the limit:
+
+* A Core Node keeps the copies it signed for publication and still needs. See [Retention of StorageACK copies](run-node.md#retention-of-storageack-copies).
+* The clean-up leaves in place what a share made with DKG 10.0.6 or earlier put into the shared-memory graph of one asset. Nothing on the node tells whether that asset was published, so it may be the only copy.
+
+Members receive shares through a signed list that the author keeps for each context graph. After the author's node has removed an expired share, it takes the share off this list with the author's next share, and the new share reaches the members. With the new list, members also drop their copy of the expired share. In a registered private graph they keep it until their own limit removes it. A share stays on the list while a publish of it is unfinished; if the author's node no longer has its content, new shares reach the members once that publish has ended.
 
 ## Query Knowledge
 
@@ -100,4 +121,4 @@ Name the Context Graph whenever you can: `dkg query <context graph id> -q "SELEC
 
 ### Reads immediately after restart
 
-This applies from 10.1.4. Check your version with `dkg --version` before relying on it. While a locally created graph restores its shared-memory catalog authority, an authorized local agent's read can return `503 CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE` with `Retry-After: 3`. Retry the same read after that delay. The response does not mean the graph is empty, and does not require sharing or publishing the data again. Working-memory and verifiable-memory queries keep their existing behavior. From 10.2.5, every caller who may read gets this answer for a graph that is public on-chain, on any node, while the node loads it, shortly after a start or a new subscription, or cannot yet prove its metadata from the chain. The list of saved queries then shows those in the other memory layers, and the counts of a sub-graph leave shared memory out. For other graphs, access denials for other callers remain unchanged.
+This applies from 10.1.4. Check your version with `dkg --version` before relying on it. While a locally created graph restores its shared-memory catalog authority, an authorized local agent's read can return `503 CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE` with `Retry-After: 3`. Retry the same read after that delay. The response does not mean the graph is empty, and does not require sharing or publishing the data again. Working-memory and verifiable-memory queries keep their existing behavior. From 10.2.5, every caller who may read gets this answer for a graph that is public on-chain, on any node, while the node loads it, shortly after a start or a new subscription, or cannot yet prove its metadata from the chain. After a new subscription, the answer ends before the shared data has arrived from other nodes, so the first `200` can come without rows: `dkg sync catchup-status <context graph id>` shows when the catch-up is done. From 10.2.6 this covers a saved graph that the start has not picked up yet, because it waits behind the activation limit or for its access to be read. The list of saved queries then shows those in the other memory layers, and the counts of a sub-graph leave shared memory out. For other graphs, access denials for other callers remain unchanged.

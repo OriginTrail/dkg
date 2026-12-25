@@ -9,14 +9,16 @@ knowledge-asset mutation that times out after reaching the daemon returns an
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import mimetypes
 import os
 import re
+import socket
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlencode
 
 logger = logging.getLogger(__name__)
@@ -164,6 +166,58 @@ def _is_bearer_token_char(char: str) -> bool:
     return char.isascii() and (char.isalnum() or char in "._~+/=-")
 
 
+def _redact(value: Any, token: Optional[str]) -> Any:
+    """``redact_text`` for every string in a JSON value."""
+    if isinstance(value, str):
+        return redact_text(value, token)
+    if isinstance(value, list):
+        return [_redact(item, token) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact(item, token) for key, item in value.items()}
+    return value
+
+
+def _request_failure(exc: Exception, token: Optional[str], post: bool = False) -> Dict[str, Any]:
+    """The result of a request that raised: the node's refusal, or why no answer came.
+
+    A refusal keeps the node's JSON body (its ``code``, ``retryable``, ``hint``, …)
+    with ``success: False``, its reason as ``error`` and the ``Retry-After`` header as
+    ``retryAfterSeconds``. A refusal without a reason gets the HTTP status line. The
+    query of the request's URL stays out of the text ``requests`` writes.
+
+    ``status`` is the HTTP status, so it is there only when something answered. The
+    result of ``_post`` (``post``) has none, and keeps a body that isn't a JSON object
+    as its ``error``; elsewhere such a body, a proxy's page say, is left out.
+    """
+    response = getattr(exc, "response", None)
+    if response is None:
+        text = re.sub(r"(/[^\s?'\"]*)\?[^\s'\"]*", r"\1", str(exc))
+        return {"success": False, "error": redact_text(text, token)}
+    try:
+        body = response.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict):
+        body = {"error": getattr(response, "text", "")} if post else {}
+    failure = _redact(body, token)
+    failure["success"] = False
+    if not post:
+        failure["status"] = getattr(response, "status_code", None)
+    status_line = str(exc).split(" for url: ")[0]
+    failure["error"] = redact_text(str(failure.get("error") or failure.get("message") or status_line), token)
+    retry_after = str(getattr(response, "headers", {}).get("Retry-After", ""))
+    if retry_after.isdecimal():
+        failure.setdefault("retryAfterSeconds", int(retry_after))
+    return failure
+
+
+# What a refused read keeps. Its callers look for data in the result (peerId,
+# multiaddrs, quads, contextGraphs) without asking first whether the read succeeded.
+_READ_REFUSAL_FIELDS = (
+    "success", "status", "error", "message", "code", "reason", "hint", "outcome", "retryable", "retryAfterSeconds",
+)
+
+
 def _looks_already_exists(message: Any) -> bool:
     lower = str(message or "").lower()
     return "already exists" in lower or "already exist" in lower or "already registered" in lower
@@ -274,12 +328,82 @@ def _resolve_dkg_home(dkg_home: Optional[str] = None) -> Path:
     return Path.home() / ".dkg"
 
 
-def _load_auth_token(dkg_home: Optional[str] = None) -> Optional[str]:
-    """Try to load auth token from explicit DKG home, $DKG_HOME, or ~/.dkg."""
+def _http_address(url: str) -> Tuple[str, str, int]:
+    """Scheme, host (IPv6 without brackets) and port of an http(s) URL, read by the parser
+    that ``requests`` uses: the rules below and the request then mean the same host.
+    Raises ``ValueError`` for any other URL."""
+    from urllib3.util import parse_url
+    parsed = parse_url(url)
+    if parsed.scheme not in ("http", "https") or not parsed.host:
+        raise ValueError(f"not an http(s) URL: {url}")
+    return parsed.scheme, parsed.host.strip("[]"), parsed.port or (443 if parsed.scheme == "https" else 80)
+
+
+def _can_bind(address: str) -> bool:
+    """A socket can be bound only to an address of this computer. Nothing is sent."""
+    try:
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        with socket.socket(family, socket.SOCK_DGRAM) as probe:
+            probe.bind((address, 0))
+        return True
+    except OSError:
+        return False
+
+
+def _is_this_computer(url: str) -> bool:
+    """The rule of dkg-core's ``isThisComputer``: ``localhost``, a loopback or
+    unspecified address, or an IP address that this computer has, on any port.
+
+    Host names are not looked up, because a name server could point them elsewhere.
+    IPv6 link-local addresses don't count: they are unique on one link only.
+    """
+    try:
+        host = _http_address(url)[1]
+        if host == "localhost":
+            return True
+        ip = ipaddress.ip_address(host)
+    except (ImportError, ValueError):
+        return False
+    if "%" in host or ip.is_multicast or (ip.version == 6 and (ip.is_link_local or ip.ipv4_mapped)):
+        return False
+    if ip.is_loopback or ip.is_unspecified:
+        return True
+    # Some systems let a socket bind to any address (Linux: ip_nonlocal_bind). Then an address
+    # that is reserved for documentation works too, and binding says nothing.
+    return _can_bind(str(ip)) and not _can_bind("2001:db8::1" if ip.version == 6 else "192.0.2.1")
+
+
+def _may_use_home_token(url: str, home: Path) -> bool:
+    """A home's ``auth.token`` is for a daemon on this computer, or at the
+    ``apiHost`` and port that the home's ``config.json`` names."""
+    if _is_this_computer(url):
+        return True
+    try:
+        config = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        named = str(config.get("apiHost") or "").lower()
+        if not named:
+            return False
+        return _http_address(url) == ("http", named, int(config.get("apiPort", 9200)))
+    except Exception:
+        return False
+
+
+def _load_auth_token(dkg_home: Optional[str] = None, url: str = _DEFAULT_URL) -> Optional[str]:
+    """The token for the daemon at ``url``: from the environment, else from a node home.
+
+    The token of a node's own home (it has a config file) goes only where
+    ``_may_use_home_token`` allows, also when it is the configured ``dkg_home``: setup
+    writes that beside a local ``daemon_url``, and a user may change the address alone.
+    A configured folder with nothing but a token was made for the address beside it.
+    """
     env_token = (os.environ.get("DKG_API_TOKEN") or os.environ.get("DKG_AUTH_TOKEN") or "").strip()
     if env_token:
         return env_token
-    token_path = _resolve_dkg_home(dkg_home) / "auth.token"
+    home = _resolve_dkg_home(dkg_home)
+    own_home = not dkg_home or any((home / name).exists() for name in ("config.json", "config.yaml"))
+    if own_home and not _may_use_home_token(url, home):
+        return None
+    token_path = home / "auth.token"
     if not token_path.exists():
         return None
     try:
@@ -302,7 +426,13 @@ class DKGClient:
         # A generous read timeout never shortens the long routes.
         self.long_mutation_timeout = max(long_mutation_timeout, timeout)
         self._dkg_home = dkg_home
-        self._token = _load_auth_token(dkg_home)
+        self._token = _load_auth_token(dkg_home, self.base_url)
+        # Added to the node's refusal when we had no token to send to another computer.
+        self._token_hint = "" if self._token or _is_this_computer(self.base_url) else (
+            f" (No token was sent to {self.base_url}. Set DKG_AUTH_TOKEN to that node's token, "
+            "or save it as auth.token in a folder of its own and set dkg_home to that folder, "
+            "next to daemon_url in $HERMES_HOME/dkg.json.)"
+        )
         self._session = None  # lazy
         self._agent_address: Optional[str] = None
         self._peer_id: Optional[str] = None
@@ -325,13 +455,20 @@ class DKGClient:
             self._session.headers["Content-Type"] = "application/json"
         return self._session
 
+    def _failure(self, exc: Exception, post: bool = False) -> Dict[str, Any]:
+        failure = _request_failure(exc, self._token, post=post)
+        if getattr(getattr(exc, "response", None), "status_code", None) == 401 and self._token_hint:
+            failure["error"] = f"{failure['error']}{self._token_hint}"
+        return failure
+
     def _get(self, path: str) -> Dict[str, Any]:
         try:
             r = self._get_session().get(f"{self.base_url}{path}", timeout=self.timeout)
             r.raise_for_status()
             return r.json()
         except Exception as e:
-            return {"success": False, "error": redact_text(str(e), self._token)}
+            failure = self._failure(e)
+            return {key: failure[key] for key in _READ_REFUSAL_FIELDS if key in failure}
 
     def _timeout_for(self, long_mutation: bool) -> Any:
         # (connect, read): connecting keeps the short deadline, because a daemon
@@ -353,24 +490,7 @@ class DKGClient:
         except Exception as e:
             if long_mutation and _is_read_timeout(e):
                 return _outcome_unknown(path, self.long_mutation_timeout)
-            response = getattr(e, "response", None)
-            if response is not None:
-                try:
-                    body = response.json()
-                    if isinstance(body, dict):
-                        body = dict(body)
-                        body.setdefault("success", False)
-                        if body.get("error") is not None:
-                            body["error"] = redact_text(str(body.get("error")), self._token)
-                        elif body.get("message") is not None:
-                            body["error"] = redact_text(str(body.get("message")), self._token)
-                        return body
-                except Exception:
-                    pass
-                response_text = getattr(response, "text", "")
-                if response_text:
-                    return {"success": False, "error": redact_text(str(response_text), self._token)}
-            return {"success": False, "error": redact_text(str(e), self._token)}
+            return self._failure(e, post=True)
 
     # -- Health ----------------------------------------------------------------
 
@@ -766,7 +886,12 @@ class DKGClient:
         except Exception as e:
             if _is_read_timeout(e):
                 return _outcome_unknown(route, self.long_mutation_timeout)
-            return {"success": False, "error": redact_text(str(e), self._token)}
+            failure = self._failure(e)
+            extraction = failure.get("extraction")
+            if isinstance(extraction, dict):
+                # The node took the file but could not extract it: the reason is in there.
+                failure.update({key: extraction[key] for key in ("error", "code") if extraction.get(key)})
+            return failure
 
     def _import_path_allowed(self, path: Path) -> bool:
         if not self._import_roots:
@@ -926,6 +1051,8 @@ class DKGClient:
         refusal = dict(body) if isinstance(body, dict) else {"error": str(body)}
         refusal["success"] = False
         refusal["status"] = r.status_code
+        if r.status_code == 401 and self._token_hint:
+            refusal["error"] = f"{refusal.get('error') or 'HTTP 401'}{self._token_hint}"
         return refusal
 
     # -- Hermes-specific routes (served by adapter-hermes on daemon) -----------

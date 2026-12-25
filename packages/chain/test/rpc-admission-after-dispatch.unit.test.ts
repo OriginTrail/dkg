@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { INVALID_SPAN_CONTEXT, trace } from '@opentelemetry/api';
 import { Network, Transaction, Wallet, ZeroHash, type JsonRpcProvider } from 'ethers';
 import { RpcRequestGovernor } from '../src/rpc-request-governor.js';
-import { withRpcRequestContext, withRpcRequestTimeout, createRpcRequestProvider } from '../src/rpc-request-transport.js';
+import {
+  withRpcRequestContext, withRpcRequestTimeout, createRpcRequestProvider, type RpcRequestWindow,
+} from '../src/rpc-request-transport.js';
 import { startLoopbackRpc, type LoopbackRpc } from './loopback-rpc-harness.js';
 import { RpcFailoverClient } from '../src/rpc-failover-client.js';
 import {
@@ -90,11 +92,16 @@ describe('RPC admission after earlier dispatches in the same operation', () => {
   it('keeps the enclosing deadline authoritative over a longer nested deadline', async () => {
     const { rpc, governor, send } = await setup();
     const started = performance.now();
+    const ended: Record<string, RpcRequestWindow> = {};
     await expect(withRpcRequestTimeout(250, 'outer', async () => {
       await send(1);
-      return withRpcRequestTimeout(10_000, 'inner', () => send(2));
-    })).rejects.toMatchObject({ code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
+      return withRpcRequestTimeout(10_000, 'inner', () => send(2), (window) => { ended.inner = window; });
+    }, (window) => { ended.outer = window; })).rejects.toMatchObject({ code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
     expect(performance.now() - started).toBeLessThan(2_000);
+    // Both saw the wait, but only the deadline that passed is reported as expired.
+    await expect.poll(() => ended).toMatchObject({ inner: { expired: false }, outer: { expired: true } });
+    expect(ended.inner!.localWaitMs).toBeGreaterThan(50);
+    expect(ended.outer!.localWaitMs).toBeGreaterThan(50);
     expect(rpc.totalHits()).toBe(1);
     expect(governor.snapshot().foregroundQueued).toBe(0);
   });
@@ -104,15 +111,17 @@ describe('RPC admission after earlier dispatches in the same operation', () => {
     const caller = new AbortController();
     // Even a caller-owned timeout is a caller cancellation, not our attempt deadline.
     const reason = createRpcTimeoutError('caller cancelled publication');
+    const ended: RpcRequestWindow[] = [];
     const pending = withRpcRequestContext({ signal: caller.signal }, () =>
       withRpcRequestTimeout(10_000, 'operation', async () => {
         await send(1);
         return send(2);
-      }),
+      }, (window) => ended.push(window)),
     ).then(() => undefined, (error: unknown) => error);
     await expect.poll(() => governor.snapshot().foregroundQueued).toBe(1);
     caller.abort(reason);
     expect(await pending).toBe(reason);
+    expect(ended).toMatchObject([{ expired: false }]);
     expect(rpc.totalHits()).toBe(1);
     expect(governor.snapshot().foregroundQueued).toBe(0);
     expect(snapshotRpcRequestTiming().foreground).toMatchObject({

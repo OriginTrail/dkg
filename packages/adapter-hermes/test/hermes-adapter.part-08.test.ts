@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -37,6 +37,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 import { createTrackingApi, trackingRes, type TrackingApi } from './hermes-adapter.shared';
+
+// Modes mean nothing on Windows.
+const expectMode = (path: string, mode: number) => {
+  if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(mode);
+};
 
 describe('Hermes profile setup helpers', () => {
 
@@ -214,6 +219,30 @@ describe('Hermes profile setup helpers', () => {
     // Whole-file restore: post-restore config matches the original bytes.
     const post = readFileSync(configPath, 'utf-8');
     expect(post).toBe(original);
+  });
+
+  // The backup becomes the live file, so its mode does too. Backups written
+  // by earlier versions are 0644 whatever config.yaml was.
+  it.each([
+    ['a new backup of a 0600 file', 0o600, undefined, 0o600],
+    ['an older 0644 backup over a 0600 file', 0o600, 0o644, 0o600],
+    ['a backup of a 0644 file', 0o644, undefined, 0o644],
+  ])('restores config.yaml from %s without widening its mode', async (_case, mode, backupMode, expected) => {
+    const { setupHermesProfile, restoreHermesProfile } = await import('../src/setup.js');
+    const hermesHome = mkdtempSync(join(tmpdir(), 'hermes-restore-mode-'));
+    const configPath = join(hermesHome, 'config.yaml');
+    const original = 'memory:\n  provider: openai-memory\n  api_key: sk-fake\n';
+    writeFileSync(configPath, original);
+    chmodSync(configPath, mode);
+    setupHermesProfile({ hermesHome });
+    const [backup] = readdirSync(hermesHome).filter((e) => /\.bak\./.test(e));
+    if (backupMode !== undefined) chmodSync(join(hermesHome, backup), backupMode);
+    writeFileSync(configPath, '# the memory block is gone\n');
+
+    expect(restoreHermesProfile({ hermesHome })).toMatchObject({ ok: true, path: 'backup-file' });
+
+    expect(readFileSync(configPath, 'utf-8')).toBe(original);
+    expectMode(configPath, expected);
   });
 
   // H-AC-36: restore reports `path: 'failed'` when both surgical AND

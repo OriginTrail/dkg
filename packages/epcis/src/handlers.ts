@@ -2,7 +2,7 @@ import { compactEpcisEventType } from './epcis-vocabulary.js';
 import { createValidator } from './validation.js';
 import { prepareCaptureContentRdf } from './capture-rdf.js';
 import { EpcisQueryInputError } from './query-builder.js';
-import { readEpcisEventPage } from './event-page.js';
+import { canNameEvent, readEpcisEventPage } from './event-page.js';
 import { parseQueryParams, hasValidDateRange, encodePageToken } from './utils.js';
 import type { AsyncPublisher, CaptureAcceptedResult, CaptureOptions, PublisherCaptureOpts, QueryEngine, EPCISQueryDocumentResponse } from './types.js';
 
@@ -229,7 +229,12 @@ export async function handleEventsQuery(
 
   const hasMore = rows.length > perPage;
   const bindings = hasMore ? rows.slice(0, perPage) : rows;
-  const eventList = bindings.map(toEpcisEvent);
+  // Each event carries the identifier that the `eventID` filter takes. An event
+  // that no query can name, like a blank node, is listed without one.
+  const eventList = bindings.map((binding) => {
+    const event = toEpcisEvent(binding);
+    return canNameEvent(binding['event']) ? { eventID: binding['event'], ...event } : event;
+  });
 
   const body: EPCISQueryDocumentResponse = {
     '@context': [GS1_EPCIS_CONTEXT, DKG_CONTEXT],
