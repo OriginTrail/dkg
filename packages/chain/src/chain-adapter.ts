@@ -492,14 +492,14 @@ export interface KAUpdateVerification {
   verified: boolean;
   /** The merkle root stored on-chain for this batch (from KnowledgeBatchUpdated event). */
   onChainMerkleRoot?: Uint8Array;
-  /** The block number of the on-chain update transaction. */
+  /** The block number and the canonical block hash of the on-chain update transaction. */
   blockNumber?: number;
-  /** The canonical block hash of the on-chain update transaction. */
   blockHash?: string;
   /** The transaction index within the block (for deterministic same-block ordering). */
   txIndex?: number;
   /** Chain-truth Merkle-root array length after this update. */
   merkleRootCount?: bigint;
+  authorAddress?: string; // who signed this version, from the update event; after a transfer not the UAL's author
 }
 
 /**
@@ -2480,6 +2480,9 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
    * "no attestation on file" rather than as a valid author claim.
    */
   getLatestMerkleRootAuthor?(kaId: bigint, options?: ChainReadOptions): Promise<string>;
+
+  /** The same for one version of `kaId`, counted from 1. Rejects when the chain has no such version. */
+  getKnowledgeAssetVersionAuthor?(kaId: bigint, version: bigint): Promise<string>;
 
   /**
    * Context graph id that hosts `kaId`, sourced from

@@ -52,6 +52,7 @@ import { join } from 'node:path';
 import { buildAuthoritativePublicMetaQuads } from './context-graph-public-meta-proof.js';
 
 import { resolveFinalizedAssertionAuthor } from './finalized-assertion-author.js';
+import { catalogShareAuthors, type CatalogShareSealHost } from './catalog-share-author-seal.js';
 
 
 /**
@@ -125,11 +126,10 @@ import {
   throwIfRecoveryDeadlineReached,
 } from './named-ka-publish-recovery.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
+// the approvals that still wait there, for listPendingJoinApprovalRetries(),
+// and exports the type of its entries. This local copy of that type is
+// not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
@@ -4050,10 +4050,21 @@ export class PublishMethods extends DKGAgentBase {
     });
   }
 
+  /** What it takes of this agent to look up and keep the author's seal of a catalog share. */
+  catalogShareSealHost(this: DKGAgent): CatalogShareSealHost {
+    return {
+      store: this.store, writeLocks: this.writeLocks, log: this.log,
+      isCuratorOf: (contextGraphId) => this.isCuratorOf(contextGraphId),
+      localAuthors: () => [...(this.defaultAgentAddress ? [this.defaultAgentAddress] : []), ...this.localAgents.keys()],
+      loadSharedQuads: ({ contextGraphId, subGraphName }, scope) =>
+        this._loadSelectedSWMQuads(contextGraphId, 'all', subGraphName, scope),
+    };
+  }
+
   /**
    * GH#1778 — resolve the AUTHOR of a named assertion for VM publish, when the
    * caller may not be the author (a curator publishing a member-shared rootless
-   * KA whose seal was delivered under the member's coordinate by durable sync).
+   * KA whose seal came with the share, by gossip or by the signed catalog).
    * Thin delegate to {@link resolveFinalizedAssertionAuthor}, which owns the
    * store/URI/EVM lookup so it lives beside the coordinate helpers rather than
    * in this publish mixin. See that function for the full resolution rule.
@@ -4095,6 +4106,7 @@ export class PublishMethods extends DKGAgentBase {
       ...(opts.selectedAuthorAgentAddress !== undefined
         ? { selectedAuthorAgentAddress: opts.selectedAuthorAgentAddress }
         : {}),
+      otherAuthors: () => catalogShareAuthors(this.catalogShareSealHost(), { contextGraphId, name, subGraphName: opts.subGraphName }),
     });
   }
 

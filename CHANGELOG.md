@@ -63,6 +63,41 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Fixed
 
+- An Edge that joins a private graph now reads what the graph's owner shared
+  before it joined. Such a share comes only with a pull from the owner, and an
+  Edge skipped that pull until something filled its `agents` phonebook. A node
+  now also pulls from the peer that approved its join request, for as long as
+  that approval and its membership hold and the phonebook names no peer of the
+  owner. Without such a peer, for example for a member who was on the list from
+  the start and never sent a join request, the node asks the phonebook for the
+  owner's peer and connects to it. A catch-up that somebody asked for waits for
+  that, up to a minute. When no peer could be asked for a private graph's shared
+  memory, the answer of `POST /api/shared-memory/catchup` now gives the reason,
+  in `swmError` of the peers or in `hint`.
+- A share into a private context graph that isn't registered on the chain also
+  reaches members who were approved after the sharing node had joined. The node
+  now asks the graph's owner for the member list before it shares, with a pause
+  of at least three seconds between two requests, and a share waits at most 1.5
+  seconds for the answer. It takes the answer as a whole, or not at all when a
+  share could fail because of it. So a new member whose encryption key the node
+  doesn't have yet is added once the key is there, and with it everything else
+  in that answer. The pause grows to a minute while no answer is taken, to five
+  minutes where the owner answers slowly and to half an hour where its answers
+  take longer than five seconds, and a newly approved member can miss the shares
+  of that time until its next sync. Before, such a member got these shares
+  minutes later, with its next sync.
+- A member who is approved again in such a graph gets the other members' shares
+  again, once their nodes have the owner's newer list.
+- A node that asked for a new asset before the only peer it knows had it asks
+  again after about a minute. The next pauses are three times as long each, up
+  to twenty minutes. Before, it waited ten minutes after every question as long
+  as it did not know the graph's curator.
+- A peer that refuses the pull of one private graph is no longer paused for its
+  other graphs. A refusal counted like a broken connection, which holds back
+  every sync with that peer for 5 to 60 minutes. For clients that read the
+  state of a catch-up job: when a peer refuses only the shared-memory pull of
+  a private graph and no peer delivered anything usable, the job now ends as
+  `denied`. Before, it ended as `failed`, `unreachable` or `deferred`.
 - Removing shares that are past the shared-memory time limit, 30 days by
   default, no longer keeps the store busy. A node now asks the store where the
   data of an expired share is and deletes only there. Before, it tried every
@@ -183,6 +218,62 @@ All notable changes to the DKG V10 node are documented here. The format is based
   answer. Before, all of them had to. With fewer answers it is a 503 with the
   code `RPC_ENDPOINT_MAJORITY_UNAVAILABLE`, and a publish job tries again
   later. (#4414)
+- The curator of a registered public context graph can publish an asset that a
+  member shared into the root of the graph. The curator's node now also uses
+  the author's seal that arrived with the signed catalog, after it has checked
+  the signature and the content. Before, the publish answered
+  `409 ASSERTION_AUTHOR_NOT_RESIDENT`. A newer version that the member shares
+  while the publish waits for the chain stays in shared memory. (#1780)
+- The new owner of an asset can update it with `POST /api/update`. Before, the
+  node refused every signature but the first author's, also after the asset had
+  changed hands. The UAL stays the same, and only the address that owns the
+  asset on the chain can update it. The first update by a new owner doesn't take
+  over the former owner's access settings. The route has no field for them, so
+  the defaults apply: `ownerOnly` when the new version has a private part, else
+  `public`, with the node's own peer as the publisher. Updating such an asset by
+  its name or through the publish queue is still refused. The answers:
+  - 403 `KA_UPDATE_AUTHOR_NOT_OWNER`, as before, when the signer doesn't own the
+    asset;
+  - 404 `KA_UPDATE_ASSET_NOT_FOUND`, new, when the asset isn't on the chain;
+  - 422, as before, when the signature is missing or doesn't fit, now with the
+    code `KA_UPDATE_ATTESTATION_INVALID`;
+  - 200 with `status: "failed"` when the chain refuses the update, for example
+    because the asset is transferred while the update is on its way.
+- On nodes that are configured to apply the catalogs of a private context graph,
+  an author's catalog advances when the author also has published assets in a
+  sub-graph, or when an asset in it has been updated by a new owner. Before,
+  these nodes refused every later version of that catalog. They now need to hold
+  the published version of those assets, which they get through sync. Catalogs
+  of the sub-graphs themselves are still not supported in a private graph.
+- A Core that was off when an asset was published into a private context
+  graph, or that joined the network later, can now prove that asset. Cores
+  prove such a graph by its public catalog, which reached them only with the
+  request to confirm the publish. A Core whose last proof lacked the catalog,
+  or had one that does not match the chain, now asks other Cores for it,
+  usually within a minute. It keeps an answer only if the root computed from
+  it is the one on the chain. When nobody can answer, it waits longer before
+  each new try, up to an hour. A Core also proves the assets of a private
+  graph that was published under both its name and its number: it holds a
+  catalog for each and now uses the one that matches. (#4505)
+- A share that fails because the node lacks room on its disk now says so. The
+  text beside `SHARE_ADMISSION_UNCERTAIN`, `PROMOTE_ADMISSION_UNAVAILABLE`,
+  `PROMOTE_POST_COMMIT_FAILURE`, `PROMOTE_RETRYABLE_FAILURE` and
+  `KA_PROMOTE_RECOVERY_REQUIRED` ends with the reason: the disk is full, or it
+  has less free space than the node keeps in reserve. With the last three codes
+  the answer also carries a `causeCode`, `DISK_FULL` or
+  `SNAPSHOT_STORAGE_CAPACITY`, and so do `lastError` of the share job and the
+  node's log. Before, only the fixed text of the code was there. Codes and
+  statuses stay the same.
+- A new asset gets a number of its own also when the disk is full. Before, the
+  node could give out a number it had not been able to save, and gave it out
+  again later. The next create then answered `409 KA_SLOT_ALREADY_CLAIMED`, or,
+  in another context graph, made a second asset with the same UAL. Now the
+  create fails with `database or disk is full` and can be repeated once there is
+  room.
+- When the node can't save a new time limit for shared memory
+  (`PUT /api/settings/shared-memory-ttl`), it now goes on with the old one.
+  Before, it answered with an error but used the new limit until the next
+  start.
 
 ### Documentation
 

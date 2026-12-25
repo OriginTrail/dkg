@@ -32,6 +32,14 @@ it('real concurrent setups use distinct RPCs, isolated deployment manifests and 
     expect(a.context.hubAddress).toMatch(/^0x[0-9a-fA-F]{40}$/);
     expect(b.context.hubAddress).toMatch(/^0x[0-9a-fA-F]{40}$/);
     expect(existsSync(manifest) ? readFileSync(manifest) : undefined).toEqual(before);
+    // The node keeps idle connections: with a limit, a deploy that is busy for longer fails on a closed one.
+    const answer = await fetch(a.context.rpcUrl, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }),
+    });
+    expect(await answer.json()).toMatchObject({ result: '0x7a69' });
+    expect(answer.headers.get('connection')).toBe('keep-alive');
+    expect(answer.headers.get('keep-alive'), 'idle limit the node announces').toBeNull();
     await a.stop();
     expect(await waitForNode(a.context.rpcUrl, 500)).toBe(false);
     expect(existsSync(a.env.DKG_HARDHAT_CONTEXT_FILE)).toBe(false);
@@ -42,4 +50,5 @@ it('real concurrent setups use distinct RPCs, isolated deployment manifests and 
     for (const stop of stops) await stop();
     await new Promise<void>((resolve) => contender.close(() => resolve()));
   }
-}, 120_000);
+  // Longer than the harness's own 120 s for a node to start, so that its message, which has the node's output, is seen.
+}, 240_000);

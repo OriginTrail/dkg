@@ -33,6 +33,12 @@
 // once, retryable, and from then on no write waits. A write whose client
 // disconnects stops waiting too. Neither is resolved again.
 //
+// A public graph this node is subscribed to but holds no definition of yet
+// waits the same way (`write-context-graph-preflight.ts`, `awaitsDefinition`),
+// and is refused as not writable yet however the wait ended: the graph is
+// known, and only its definition is missing here. That a write never repeats
+// by itself is why the answer says what to do.
+//
 // Nothing else changes. A graph that nothing is catching up is refused at once,
 // as before. So is every write this node may not make: the preflight refuses
 // those before it reaches this wait.
@@ -105,6 +111,8 @@ export interface KnownNotWritable {
   readonly notWritable: string;
   /** The id as the request named it. */
   readonly raw: string;
+  /** The graph is public and subscribed, and this node holds no definition of it yet. */
+  readonly undescribed?: boolean;
 }
 
 /** The answer to a write into a known graph that is not writable on this node. */
@@ -170,7 +178,7 @@ export async function awaitContextGraphWriteReadiness(
 export async function resolveAwaitingWriteReadiness(
   agent: ContextGraphSubscriptionReader,
   resolveOnce: (afterWait: boolean) => Promise<string | KnownNotWritable | null>,
-  refuse: (raw: string, outcome: WriteReadinessOutcome) => null,
+  refuse: (raw: string, outcome: WriteReadinessOutcome, undescribed?: boolean) => null,
   request?: WriteReadinessRequest,
 ): Promise<string | null> {
   const first = await resolveOnce(false);
@@ -179,16 +187,17 @@ export async function resolveAwaitingWriteReadiness(
   const resolveAgain = outcome === 'ready' || outcome === 'stopped' || outcome === 'timed-out';
   const again = resolveAgain ? await resolveOnce(true) : first;
   if (again === null || typeof again === 'string') return again;
-  return refuse(again.raw, outcome);
+  return refuse(again.raw, outcome, again.undescribed);
 }
 
 /**
  * The refusal of a write into a known graph that is not writable on this node:
  * not writable yet, retryable, when the wait ended before the graph's catch-up
- * did (the bound passed, shutdown began, or the request closed); else not
- * locally synced, as it always was.
+ * did (the bound passed, shutdown began, or the request closed), and when only
+ * the graph's definition is missing here; else not locally synced, as it
+ * always was.
  */
-export function knownNotWritableAnswer(raw: string, outcome: WriteReadinessOutcome): KnownNotWritableAnswer {
+export function knownNotWritableAnswer(raw: string, outcome: WriteReadinessOutcome, undescribed = false): KnownNotWritableAnswer {
   if (outcome === 'timed-out' || outcome === 'shutting-down' || outcome === 'abandoned') {
     return {
       status: 503,
@@ -198,6 +207,19 @@ export function knownNotWritableAnswer(raw: string, outcome: WriteReadinessOutco
         error: outcome === 'shutting-down'
           ? `Context graph "${raw}" is not writable yet: this node is shutting down. Retry the write once it is back up.`
           : `Context graph "${raw}" is not writable yet: this node is still catching it up. Retry the write shortly.`,
+      },
+      headers: { 'Retry-After': '5' },
+    };
+  }
+  if (undescribed) {
+    return {
+      status: 503,
+      body: {
+        code: 'CONTEXT_GRAPH_NOT_WRITABLE',
+        retryable: true,
+        error: `Context graph "${raw}" is not writable yet: this node is subscribed to it but has not received its definition. `
+          + 'Retry the write shortly. If it is still refused after a minute, subscribe to the graph again with '
+          + '"forceCatchup": true (command line: dkg subscribe <context-graph> --repair), then retry the write.',
       },
       headers: { 'Retry-After': '5' },
     };

@@ -509,6 +509,27 @@ describe('RandomSamplingProver — curated catalog (OT-RFC-49 WS-C)', () => {
     expect(submitProof).not.toHaveBeenCalled();
     await prover.close();
   });
+
+  it('tick: proves by the catalog with the committed root when the graph was published under two names', async () => {
+    const floor = (subject: string) => ['a', 'b', 'c'].map((value) => ({ subject, predicate: 'urn:p:floor', object: `"${value}"` }));
+    const names = [floor('did:dkg:context-graph:11'), floor('did:dkg:context-graph:0xowner/graph')];
+    const commitments = [];
+    for (const triples of names) commitments.push(await seedCatalog(store, 11n, triples));
+    for (const { root, leafCount } of commitments) {
+      const submitProof = vi.fn(async () => ({ hash: '0xcat', blockNumber: 1001, success: true }));
+      const challenge = makeChallenge({ isCurated: true, challengeRoot: root, challengeLeafCount: BigInt(leafCount) });
+      const chain = makeChain({
+        status: { activeProofPeriodStartBlock: 1000n, isValid: true },
+        challengeForNode: null,
+        createChallenge: async () => ({ challenge, contextGraphId: 11n, hash: '0xc', blockNumber: 1000, success: true }),
+        expectedRoot: root, expectedLeafCount: leafCount, cgIdForKc: 11n, submitProof,
+      });
+      const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID });
+      expect(await prover.tick()).toMatchObject({ kind: 'submitted', cgId: 11n });
+      expect(submitProof).toHaveBeenCalledOnce();
+      await prover.close();
+    }
+  });
 });
 
 describe('RandomSamplingProver — short-circuits', () => {
