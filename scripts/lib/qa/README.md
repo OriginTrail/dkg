@@ -247,7 +247,7 @@ a skip flag.
 
 The workflow **Network tests** (`.github/workflows/network-tests.yml`) builds once
 and then runs every suite on a fresh six-node devnet of its own, up to 15 at the
-same time. All suites took about 40 minutes on 25 December 2026, plus 8 for the build.
+same time. All suites took 55 minutes on 25 December 2026, with 5 for the build.
 How many suites and networks there are, and how long they take in a row by the times in
 the list, comes from `scripts/lib/qa/devnet-suites.mjs jobs` (see below). The nightly calls it on
 `testnet-canary` with the word `night` (see
