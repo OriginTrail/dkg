@@ -22,7 +22,8 @@
  *          => Assert a member shares, and a DIFFERENT agent (the curator) can
  *             VM-publish that member's asset successfully.
  *
- * Usage: node devnet/public-cg-sync-proof/verify-fixes.mjs
+ * Usage: ./scripts/devnet.sh start 6 && node devnet/public-cg-sync-proof/verify-fixes.mjs
+ * For a devnet elsewhere set DEVNET_DIR and API_PORT_BASE as for devnet.sh.
  */
 
 import { readFileSync, existsSync } from 'node:fs';
@@ -31,8 +32,8 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, '..', '..');
-const DEVNET_DIR = process.env.DEVNET_DIR || join(REPO, '.devnet-1009');
-const PORT_BASE = Number(process.env.API_PORT_BASE || 9400);
+const DEVNET_DIR = process.env.DEVNET_DIR || join(REPO, '.devnet');
+const PORT_BASE = Number(process.env.API_PORT_BASE || 9201);
 const nodeUrl = (n) => `http://127.0.0.1:${PORT_BASE + n - 1}`;
 
 function adminToken() {
@@ -97,8 +98,14 @@ async function writeWhenWritable(node, path, bearer, body, budgetMs = 120_000) {
   return { ...(last ?? { ok: false, status: 0, json: {} }), waitedMs: Date.now() - start };
 }
 
-async function sparql(node, bearer, query) {
-  const r = await api(node, '/api/query', { method: 'POST', bearer, body: { sparql: query }, timeoutMs: 60_000 });
+// Every read names its context graph: a query without one is refused while the
+// node holds a graph the caller cannot read. `includeContextGraphPartitions`
+// lets `GRAPH ?g` reach the graph's own shared and verifiable memory graphs.
+async function sparql(node, bearer, contextGraphId, query) {
+  const r = await api(node, '/api/query', {
+    method: 'POST', bearer, timeoutMs: 60_000,
+    body: { sparql: query, contextGraphId, includeContextGraphPartitions: true },
+  });
   if (!r.ok) throw new Error(`sparql node${node}: ${r.status} ${JSON.stringify(r.json).slice(0, 200)}`);
   return r.json?.result?.bindings ?? [];
 }
@@ -202,7 +209,7 @@ async function main() {
         ))
       }`;
       const onPeer = await waitFor(async () => {
-        const b = await sparql(2, peer.token, contentQuery);
+        const b = await sparql(2, peer.token, cgId, contentQuery);
         const n = Number(String(b[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
         return { done: n > 0, observed: n };
       });
@@ -216,8 +223,8 @@ async function main() {
       // sparql-scan-allow: R2 -- same devnet-only harness scope as above; this is the
       // author-vs-peer population cross-check for one freshly created CG.
       const totalQ = `SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s ?p ?o } FILTER(CONTAINS(STR(?g), "fx-md-${stamp}")) }`;
-      const aN = Number(String((await sparql(1, author.token, totalQ))[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
-      const pN = Number(String((await sparql(2, peer.token, totalQ))[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
+      const aN = Number(String((await sparql(1, author.token, cgId, totalQ))[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
+      const pN = Number(String((await sparql(2, peer.token, cgId, totalQ))[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
       record('#1779: peer graph population is comparable to author',
         pN > 0 && pN >= Math.floor(aN * 0.5),
         `author=${aN} quads, peer=${pN} quads`);
@@ -273,7 +280,7 @@ async function main() {
 
     // Wait for the curator's node to actually hold the member's shared asset.
     const seen = await waitFor(async () => {
-      const b = await sparql(1, curator.token,
+      const b = await sparql(1, curator.token, cgId,
         `SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { <${subject}> ?p ?o } }`);
       const n = Number(String(b[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
       return { done: n > 0, observed: n };
