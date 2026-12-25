@@ -5028,8 +5028,8 @@ export class PublishMethods extends DKGAgentBase {
       // (`<cgName>/context/<cgId>/_meta`) that the RS prover reads from.
       // Without this the prover 404'd with `KCNotFoundError` on every
       // freshly-published KC even though the SWM payload had been
-      // replicated — see scripts/devnet-test-rfc39-comprehensive.sh
-      // Scenario A. We pass the *publisher-resolved* `onChainId` (which
+      // replicated — see scripts/devnet-test-random-sampling.sh, which
+      // proves a published asset. We pass the *publisher-resolved* `onChainId` (which
       // includes both explicit REMAP targets and the auto-lookup fallback)
       // rather than the REMAP-only `ctxGraphIdStr`.
       const broadcastCgId = onChainId != null ? String(onChainId) : undefined;

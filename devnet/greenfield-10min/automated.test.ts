@@ -16,8 +16,9 @@
  *
  * **Phase order** (≈10 min total budget)
  *
- *   1. Publish one KA from core1 (`devnet-test` CG) — 2 min
- *   2. Update via daemon API + owner seal — 2 min
+ *   1. Publish one KA from node 1 and one from node 3 (`devnet-test` CG) — 2 min
+ *   2. Update each via daemon API + owner seal; the new value replaces the old
+ *      one on the publishing node and on another node — 2 min
  *   3. V10 conviction staking create → withdraw — 4 min
  *   4. Random sampling proof + on-chain solved — 2.5 min
  */
@@ -34,6 +35,8 @@ import { ethers, Wallet } from 'ethers';
 import { buildKnowledgeAssetUal } from '@origintrail-official/dkg-chain';
 import { buildUpdateSeal } from '../../packages/publisher/test/_helpers/seal.js';
 import { runKaPublishLifecycle } from '../_bootstrap/harness.js';
+import { devnetProvider } from '../_bootstrap/gas-margin-provider.js';
+import { expectPublishedValues, runsOnBlazegraph } from '../_bootstrap/published-values.js';
 
 const REPO_ROOT = resolve(__dirname, '../..');
 const RPC = 'http://127.0.0.1:8545';
@@ -43,8 +46,13 @@ const DEVNET_DIR = join(REPO_ROOT, '.devnet');
 const CONTEXT_GRAPH = process.env.DEVNET_CONTEXT_GRAPH ?? 'devnet-test';
 const RS_TIMEOUT_S = Number(process.env.RS_TIMEOUT ?? 150);
 const MINE_BLOCKS = Number(process.env.MINE_BLOCKS ?? 80);
-/** Set in phase 1 so re-runs do not collide with prior devnet state. */
-let entityUri = `urn:devnet:greenfield-10min:ka:${Date.now()}`;
+const NAME = 'https://schema.org/name';
+/**
+ * The publishing nodes, each with the node that its update must reach. Nodes 1 and 3 run
+ * on different stores (Oxigraph, and Blazegraph where Docker answers), so each store is
+ * covered once as the one that publishes and once as the one that receives.
+ */
+const PUBLISHERS = [{ from: 1, peer: 3 }, { from: 3, peer: 1 }];
 
 interface DevnetNode {
   num: number;
@@ -57,7 +65,7 @@ interface DevnetNode {
 }
 
 interface DevnetState {
-  provider: ethers.JsonRpcProvider;
+  provider: ReturnType<typeof devnetProvider>;
   kas: ethers.Contract;
   token: ethers.Contract;
   rss: ethers.Contract;
@@ -72,12 +80,8 @@ interface DevnetState {
 }
 
 const state: { v: DevnetState | null } = { v: null };
-const run: {
-  kaId?: bigint;
-  ual?: string;
-  publishMerkle?: string;
-  updateMerkle?: string;
-} = {};
+/** What phase 1 published from each node. */
+const published = new Map<number, { kaId: bigint; ual: string; merkle: string; subject: string }>();
 
 function readNodeConfig(num: number): DevnetNode {
   const home = join(DEVNET_DIR, `node${num}`);
@@ -208,7 +212,7 @@ async function publishViaCli(
   // rename that drifts past this regex after the KC→KA transition) — fails
   // loudly here instead of slipping through every caller as a green publish.
   // (helper returns `status` already lowercased)
-  const publishOk = ['confirmed', 'finalized', 'tentative'];
+  const publishOk = ['confirmed', 'finalized'];
   expect(
     publishOk,
     `ka publish status="${result.status}", expected one of ${publishOk.join('/')}\n${result.raw}`,
@@ -273,10 +277,7 @@ async function detectDevnet(): Promise<DevnetState | null> {
     contractsJson.contracts?.Hub?.evmAddress ?? contractsJson.Hub;
   if (!hubAddress) return null;
 
-  const provider = new ethers.JsonRpcProvider(RPC, {
-    chainId: 31337,
-    name: 'localhost',
-  });
+  const provider = devnetProvider(RPC);
   const hub = new ethers.Contract(
     hubAddress,
     [
@@ -423,121 +424,83 @@ describe('Devnet greenfield 10min — publish, update, stake, random sampling', 
     }
   }, 180_000);
 
-  it('phase 1: publish one KA from core1 (greenfield)', async () => {
+  it.each(PUBLISHERS)('phase 1: publish one KA from node $from, readable there and on node $peer', async ({ from, peer }) => {
     const s = state.v!;
-    const core1 = s.nodes[1]!;
-    entityUri = `urn:devnet:greenfield-10min:ka:${Date.now()}`;
-    const file = makeNquadsFile('gf10-publish', entityUri, 'v1-publish');
-    const result = await publishViaCli(core1, file);
+    const node = s.nodes[from]!;
+    const subject = `urn:devnet:greenfield-10min:ka:node${from}:${Date.now()}`;
+    const result = await publishViaCli(node, makeNquadsFile(`gf10-publish-${from}`, subject, 'v1-publish'));
     expect(result.status.toLowerCase()).toBe('confirmed');
-    expect(result.kaId).toBeDefined();
     expect(result.txHash).toMatch(/^0x[0-9a-fA-F]+$/);
+    const kaId = result.kaId!;
+    const ual = buildKnowledgeAssetUal(s.chainIdLabel, s.dkgKaAddress, kaId);
+    const merkle: string = await s.kas.getLatestMerkleRoot(kaId);
+    expect(merkle).toMatch(/^0x[0-9a-fA-F]{64}$/);
 
-    run.kaId = result.kaId;
-    run.ual = buildKnowledgeAssetUal(
-      s.chainIdLabel,
-      s.dkgKaAddress,
-      result.kaId!,
-    );
-    run.publishMerkle = await s.kas.getLatestMerkleRoot(result.kaId!);
-    expect(run.publishMerkle).toMatch(/^0x[0-9a-fA-F]{64}$/);
-    console.log(
-      `phase 1 PASS: kaId=${run.kaId} ual=${run.ual} merkle=${run.publishMerkle}`,
-    );
-  }, 120_000);
+    // The value that phase 2 replaces is there to be replaced, on both nodes and in both readings.
+    await expectPublishedValues([node, s.nodes[peer]!], { contextGraphId: CONTEXT_GRAPH, subject, predicate: NAME }, ['v1-publish']);
+    published.set(from, { kaId, ual, merkle, subject });
+    console.log(`phase 1 PASS: node${from} kaId=${kaId} ual=${ual} merkle=${merkle}`);
+  }, 600_000);
 
-  it('phase 2: update via /api/update + precomputedUpdateAttestation', async () => {
+  it.each(PUBLISHERS)('phase 2: an update from node $from via /api/update + precomputedUpdateAttestation replaces the value there and on node $peer', async ({ from, peer }) => {
     const s = state.v!;
-    const core1 = s.nodes[1]!;
-    expect(run.kaId).toBeDefined();
+    const node = s.nodes[from]!;
+    const before = published.get(from);
+    if (!before) throw new Error(`phase 1 published nothing from node${from}, so there is nothing to update`);
+    if (from === 3) runsOnBlazegraph(node, 'an update from its publishing node');
 
-    const onChainAuthor: string = await s.kas.getLatestMerkleRootAuthor(run.kaId!);
-    const authorWallet = core1.opWallets.find(
+    const onChainAuthor: string = await s.kas.getLatestMerkleRootAuthor(before.kaId);
+    const authorWallet = node.opWallets.find(
       (w) => w.address.toLowerCase() === onChainAuthor.toLowerCase(),
     );
     if (!authorWallet) {
       throw new Error(
-        `KA author ${onChainAuthor} is not a core1 op wallet — cannot sign update attestation`,
+        `KA author ${onChainAuthor} is not a node${from} op wallet — cannot sign update attestation`,
       );
     }
-    const author = new Wallet(authorWallet.privateKey, s.provider);
     // The update takes its placement from contextGraphId. Sign and submit
     // the same default-graph RDF payload, as required for graph-scoped KAs.
     const updateQuads = [
-      {
-        subject: entityUri,
-        predicate: 'https://schema.org/name',
-        object: '"v2-updated"',
-        graph: '',
-      },
-      {
-        subject: entityUri,
-        predicate: 'https://schema.org/version',
-        object: '"2"',
-        graph: '',
-      },
+      { subject: before.subject, predicate: NAME, object: '"v2-updated"', graph: '' },
+      { subject: before.subject, predicate: 'https://schema.org/version', object: '"2"', graph: '' },
     ];
-
     const seal = await buildUpdateSeal({
-      kaId: run.kaId!,
+      kaId: before.kaId,
       quads: updateQuads,
-      author,
+      author: new Wallet(authorWallet.privateKey, s.provider),
       ctx: { provider: s.provider, kav10Address: s.kav10Address },
     });
 
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    if (core1.authToken) {
-      headers.Authorization = `Bearer ${core1.authToken}`;
-    }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 90_000);
-    let res: Response;
-    try {
-      res = await fetch(
-        `http://127.0.0.1:${core1.apiPort}/api/update`,
-        {
-          method: 'POST',
-          headers,
-          signal: controller.signal,
-          body: JSON.stringify({
-            kaId: String(run.kaId),
-            contextGraphId: CONTEXT_GRAPH,
-            quads: updateQuads,
-            precomputedUpdateAttestation: sealToApiJson(seal),
-          }),
-        },
-      );
-    } finally {
-      clearTimeout(timer);
-    }
-    const body = (await res.json()) as {
-      status?: string;
-      txHash?: string;
-      error?: string;
-    };
+    const res = await fetch(`http://127.0.0.1:${node.apiPort}/api/update`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(node.authToken ? { Authorization: `Bearer ${node.authToken}` } : {}),
+      },
+      signal: AbortSignal.timeout(90_000),
+      body: JSON.stringify({
+        kaId: String(before.kaId),
+        contextGraphId: CONTEXT_GRAPH,
+        quads: updateQuads,
+        precomputedUpdateAttestation: sealToApiJson(seal),
+      }),
+    });
+    const body = (await res.json()) as { status?: string; txHash?: string };
     if (!res.ok) {
-      throw new Error(
-        `POST /api/update failed ${res.status}: ${JSON.stringify(body)}`,
-      );
+      throw new Error(`POST /api/update failed ${res.status}: ${JSON.stringify(body)}`);
     }
     expect(body.status?.toLowerCase()).toBe('confirmed');
     expect(body.txHash).toMatch(/^0x[0-9a-fA-F]+$/);
-    expect(run.ual).toBeDefined();
 
-    run.updateMerkle = await s.kas.getLatestMerkleRoot(run.kaId!);
-    const expectedHex =
-      '0x' + Buffer.from(seal.expectedNewMerkleRoot).toString('hex');
-    expect(run.updateMerkle.toLowerCase()).toBe(expectedHex.toLowerCase());
-    expect(run.updateMerkle.toLowerCase()).not.toBe(
-      run.publishMerkle!.toLowerCase(),
-    );
-    console.log(
-      `phase 2 PASS: tx=${body.txHash} merkle=${run.updateMerkle} ual unchanged=${run.ual}`,
-    );
-  }, 180_000);
+    const merkle: string = await s.kas.getLatestMerkleRoot(before.kaId);
+    const expectedHex = '0x' + Buffer.from(seal.expectedNewMerkleRoot).toString('hex');
+    expect(merkle.toLowerCase()).toBe(expectedHex.toLowerCase());
+    expect(merkle.toLowerCase()).not.toBe(before.merkle.toLowerCase());
+
+    // An update replaces: the new value alone, on the node that made it and on one that carries the graph.
+    await expectPublishedValues([node, s.nodes[peer]!], { contextGraphId: CONTEXT_GRAPH, subject: before.subject, predicate: NAME }, ['v2-updated']);
+    console.log(`phase 2 PASS: node${from} tx=${body.txHash} merkle=${merkle} ual unchanged=${before.ual}`);
+  }, 600_000);
 
   it('phase 3: V10 conviction staking createConviction → withdraw', async () => {
     const s = state.v!;
@@ -629,12 +592,12 @@ describe('Devnet greenfield 10min — publish, update, stake, random sampling', 
     'phase 4: random sampling — core prover submits proof; on-chain solved=true',
     async () => {
       const s = state.v!;
-      expect(run.kaId).toBeDefined();
-
       const headers = (node: DevnetNode) => ({
         Authorization: `Bearer ${node.authToken}`,
       });
 
+      // Only a proof submitted after this point counts: the provers have been running since the nodes started.
+      const submittedBefore: Record<number, number> = {};
       for (let n = 1; n <= 4; n++) {
         const node = s.nodes[n]!;
         const res = await fetch(
@@ -644,10 +607,11 @@ describe('Devnet greenfield 10min — publish, update, stake, random sampling', 
         if (!res.ok) {
           throw new Error(`node${n} RS status failed: ${res.status}`);
         }
-        const status = (await res.json()) as { enabled?: boolean };
+        const status = (await res.json()) as { enabled?: boolean; loop?: { submittedCount?: number } };
         if (!status.enabled) {
           throw new Error(`node${n} RS prover disabled`);
         }
+        submittedBefore[n] = status.loop?.submittedCount ?? 0;
       }
 
       if (MINE_BLOCKS > 0) {
@@ -698,16 +662,17 @@ describe('Devnet greenfield 10min — publish, update, stake, random sampling', 
             };
             const submitted = status.loop?.submittedCount ?? 0;
             lastOutcomeKinds[n] = status.loop?.lastOutcome?.kind ?? '?';
-            if (submitted <= 0) continue;
+            if (submitted <= submittedBefore[n]!) continue;
 
+            // Read the challenge at the block of the proof: by now the node may hold the
+            // next period's challenge, which is not solved yet.
             const identityId = BigInt(status.identityId ?? '0');
-            const ch = await s.rss.getNodeChallenge(identityId);
+            const txHash = status.loop?.lastSubmittedTxHash ?? '';
+            const receipt = await s.provider.getTransactionReceipt(txHash);
+            if (receipt?.status !== 1) continue;
+            const ch = await s.rss.getNodeChallenge(identityId, { blockTag: receipt.blockNumber });
             if (ch[6] === true) {
-              success = {
-                node: n,
-                identityId,
-                txHash: status.loop?.lastSubmittedTxHash ?? '',
-              };
+              success = { node: n, identityId, txHash };
               break;
             }
           } catch {
