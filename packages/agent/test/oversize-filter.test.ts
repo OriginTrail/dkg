@@ -236,6 +236,12 @@ describe('error-tags: retry classification', () => {
     expect(isSyncPermanentRejection(error)).toBe(false);
   });
 
+  it('never takes a refusal for a broken connection, whatever the graph is called', () => {
+    const message = 'Sync denied by peer-a for "closed-beta" (meta)';
+    expect(isSyncBackoffWorthyError(Object.assign(new Error(message), { syncDenied: true }))).toBe(false);
+    expect(isSyncBackoffWorthyError(new Error('stream closed'))).toBe(true);
+  });
+
   it('does not infer chain transport failure from message text alone', () => {
     const error = new Error('read failed on all configured RPC endpoints');
     expect(isSyncBackoffWorthyError(error)).toBe(false);

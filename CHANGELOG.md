@@ -68,9 +68,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
   Edge skipped that pull until something filled its `agents` phonebook. A node
   now also pulls from the peer that approved its join request, for as long as
   that approval and its membership hold and the phonebook names no peer of the
-  owner. A member who was listed without a join request waits for the phonebook
-  as before, and so does one whose graph has changed owner on the chain or is
-  still being registered, or whose approval doesn't name the owner's wallet.
+  owner. Without such a peer, for example for a member who was on the list from
+  the start and never sent a join request, the node asks the phonebook for the
+  owner's peer and connects to it. A catch-up that somebody asked for waits for
+  that, up to a minute. When no peer could be asked for a private graph's shared
+  memory, the answer of `POST /api/shared-memory/catchup` now gives the reason,
+  in `swmError` of the peers or in `hint`.
 - A share into a private context graph that isn't registered on the chain also
   reaches members who were approved after the sharing node had joined. The node
   now asks the graph's owner for the member list before it shares, with a pause
@@ -84,7 +87,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   as it did not know the graph's curator.
 - A peer that refuses the pull of one private graph is no longer paused for its
   other graphs. A refusal counted like a broken connection, which holds back
-  every sync with that peer for 5 to 60 minutes.
+  every sync with that peer for 5 to 60 minutes. For clients that read the
+  state of a catch-up job: when a peer refuses only the shared-memory pull of
+  a private graph and no peer delivered anything usable, the job now ends as
+  `denied`. Before, it ended as `failed`, `unreachable` or `deferred`.
 - Removing shares that are past the shared-memory time limit, 30 days by
   default, no longer keeps the store busy. A node now asks the store where the
   data of an expired share is and deletes only there. Before, it tried every
