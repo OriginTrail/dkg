@@ -1620,7 +1620,7 @@ async function runDaemonInnerWithStartupOwnership(
     managedOxigraph, runtimeStore, runtimeStoreConfig,
     dataDir: dkgDir(), chainResetMarker: network?.chainResetMarker,
     randomSamplingWalPath: config.randomSampling?.walPath,
-    nodeName: config.name, log,
+    nodeName: config.name, log, signal: startupStop.signal,
   });
 
   // Operational keys from ~/.dkg/wallets.json, or an external signer (chain.signer).
@@ -2339,7 +2339,7 @@ async function runDaemonInnerWithStartupOwnership(
   await startupStop.settled(); // Nothing waits for a start that begins after the stop.
   agentStarting = true;
   try {
-    await agent.start();
+    await agent.start({ signal: startupStop.signal });
   } finally {
     agentStarting = false;
   }
