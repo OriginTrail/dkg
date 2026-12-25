@@ -27,8 +27,6 @@ import {
   type OperationContext,
 } from '@origintrail-official/dkg-core';
 import type { ContextGraphSub, DKGAgentConfig, SharedMemorySyncResult } from './dkg-agent-types.js';
-import { resolveBoundedCuratorSyncPeer } from './dkg-agent-cg-resolve.js';
-import type { DKGAgent } from './dkg-agent.js';
 import { durableSyncEnabled, syncOnConnectEnabled } from './internal/lifecycle-sync-policy.js';
 import { listsLocalAllowedAgent } from './internal/local-private-member.js';
 import { connectToGraphOwner, type GraphOwnerConnectionPorts } from './swm/relay-only-share-routes.js';
@@ -51,14 +49,12 @@ export const RECENT_SHARED_MEMORY_MEMBERSHIP_CONCURRENCY = 4;
 const SYSTEM_CONTEXT_GRAPH_IDS: ReadonlySet<string> = new Set(Object.values(SYSTEM_CONTEXT_GRAPHS));
 
 /** What the safety-net pull uses of the agent. */
-interface RecentSharedMemoryPullAgent {
-  readonly config: DKGAgentConfig;
-  readonly peerId: string;
+export interface RecentSharedMemoryPullAgent {
   readonly node: {
     readonly libp2p: { getPeers(): ReadonlyArray<{ toString(): string }> };
   };
   readonly subscribedContextGraphs: ReadonlyMap<string, ContextGraphSub>;
-  readonly preferredSyncPeers: Map<string, string>;
+  resolveOwnerPeer(contextGraphId: string, signal?: AbortSignal): Promise<string | undefined>;
   readonly networkAdmissionCoordinator: { isAcceptedPeer(peerId: string): boolean };
   readonly eventBus: {
     on(event: string, handler: (data: unknown) => void): void;
@@ -122,24 +118,20 @@ function errorMessage(error: unknown): string {
  * Returns null when it does not run.
  */
 export function startRecentSharedMemoryPullsIfEnabled(
-  agentObject: DKGAgent | object,
+  config: DKGAgentConfig, agent: RecentSharedMemoryPullAgent, signal?: AbortSignal,
 ): RecentSharedMemoryPullRuntime | null {
-  const agent = agentObject as RecentSharedMemoryPullAgent & {
-    readonly node: { readonly stopSignal?: AbortSignal | null };
-  };
-  if (!recentSharedMemoryPullsEnabled(agent.config)) return null;
-  return startRecentSharedMemoryPulls(agentObject, { signal: agent.node.stopSignal ?? undefined });
+  if (!recentSharedMemoryPullsEnabled(config)) return null;
+  return startRecentSharedMemoryPulls(agent, { signal });
 }
 
 export function startRecentSharedMemoryPulls(
-  agentObject: DKGAgent | object,
+  agent: RecentSharedMemoryPullAgent,
   options: RecentSharedMemoryPullOptions & {
     readonly tickMs?: number;
     readonly ownerTtlMs?: number;
     readonly signal?: AbortSignal;
   } = {},
 ): RecentSharedMemoryPullRuntime {
-  const agent = agentObject as RecentSharedMemoryPullAgent;
   const ctx = createOperationContext('sync');
   const now = options.now ?? Date.now;
   const ownerTtlMs = options.ownerTtlMs ?? RECENT_SHARED_MEMORY_OWNER_TTL_MS;
@@ -150,14 +142,9 @@ export function startRecentSharedMemoryPulls(
   const ownerPeerOf = async (contextGraphId: string): Promise<string | undefined> => {
     const cached = owners.get(contextGraphId);
     if (cached !== undefined && now() - cached.at < ownerTtlMs) return cached.peerId;
-    const resolution = await resolveBoundedCuratorSyncPeer(
-      agentObject as DKGAgent,
-      agent.preferredSyncPeers,
-      contextGraphId,
-      { signal: options.signal },
-    );
-    owners.set(contextGraphId, { peerId: resolution.peerId, at: now() });
-    return resolution.peerId;
+    const peerId = await agent.resolveOwnerPeer(contextGraphId, options.signal);
+    owners.set(contextGraphId, { peerId, at: now() });
+    return peerId;
   };
 
   const subscribedAlwaysOn = (contextGraphId: string): boolean => {
