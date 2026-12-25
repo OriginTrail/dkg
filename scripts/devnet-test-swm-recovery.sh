@@ -10,13 +10,16 @@
 # never neither, and within a limit ["v2"], which then stays.
 #
 # Part 2, a private graph, for POST /api/context-graph/recover-shared-memory.
-# Four things bring a returning member of a private graph up to date by
-# themselves, and all four are out of the way here:
+# Five things bring a returning member of a private graph up to date by
+# themselves, and all five are out of the way here:
 #   - the graph's signed catalog, which the member asks the owner for a few seconds
 #     after its start: the member runs with the catalog's emergency switch on
 #     (rfc64Catalog.rollout.killSwitch), as an operator would set it;
 #   - its own catch-up from the owner: switched off for this start of the member
 #     (DKG_SYNC_ON_CONNECT_ENABLED, DKG_SYNC_RECONCILER_ENABLED);
+#   - the catch-up of a graph whose first one is not recorded yet, which a node
+#     makes at its start whatever its settings are: the member goes off only after
+#     its first catch-up is recorded;
 #   - the owner's repeats of the share, kept in memory: the owner restarts;
 #   - the owner's queue of undelivered messages, which survives the restart: a
 #     node gives such a message up after 24 hours. The test makes the messages
@@ -187,6 +190,20 @@ catalog_off() {
     config.rfc64Catalog = { ...config.rfc64Catalog, rollout: { ...config.rfc64Catalog?.rollout, killSwitch: true } };
     fs.writeFileSync(process.env.CONFIG, JSON.stringify(config, null, 2));'
 }
+# wait_synced <node> <graph>: the node has recorded its first catch-up of the graph.
+wait_synced() {
+  local _ state=''
+  for _ in $(seq 1 90); do
+    state="$(body_of "$(api "$1" GET /api/context-graph/subscriptions)")"
+    printf '%s' "$state" | CG="$2" node -e '
+      let d = ""; process.stdin.on("data", (c) => { d += c; }).on("end", () => {
+        const row = JSON.parse(d).subscriptions.find((entry) => entry.contextGraphId === process.env.CG);
+        process.exit(row?.synced === true ? 0 : 1);
+      });' 2>/dev/null && return 0
+    sleep 2
+  done
+  fail "node $1 did not record its catch-up of $2 within 180 s: $state"
+}
 peer_of()  { field "$(body_of "$(api "$1" GET /api/agent/identity)")" peerId; }
 agent_of() { field "$(body_of "$(api "$1" GET /api/agent/identity)")" agentAddress; }
 
@@ -231,6 +248,7 @@ share_statement "$PRIVATE_OWNER_NODE" "$PRIVATE_GRAPH" "$KA" "$ROOT" v1 || fail 
 arrives "$PRIVATE_MEMBER_NODE" "$PRIVATE_GRAPH" '[]' "$V1" "first private share"
 
 act "private graph: the member is off while v2 replaces v1, for more than a day"
+wait_synced "$PRIVATE_MEMBER_NODE" "$PRIVATE_GRAPH"
 stop_node "$PRIVATE_MEMBER_NODE"
 replace_value "$PRIVATE_OWNER_NODE" "$PRIVATE_GRAPH" v2
 stop_node "$PRIVATE_OWNER_NODE"
