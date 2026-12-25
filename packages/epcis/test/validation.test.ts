@@ -53,6 +53,18 @@ describe('EPCIS validation', () => {
     expect(result.errors).toContain('eventList must contain at least one event');
   });
 
+  it.each([
+    ['eventTime', '2024-03-01T08:00:00+02:00', ['yesterday', '2024-03-01', '2024-02-30T08:00:00Z', '2024-03-01T25:00:00Z']],
+    ['bizStep', 'https://ref.gs1.org/cbv/BizStep-shipping', ['not a link: %']],
+  ])('takes an event\'s %s only in the form the standard names', (field, good, bad) => {
+    const withValue = (value: string) => validator.validate({
+      ...VALID_OBJECT_EVENT_DOC,
+      epcisBody: { eventList: [{ ...VALID_OBJECT_EVENT_DOC.epcisBody!.eventList[0], [field]: value }] },
+    });
+    expect(withValue(good)).toMatchObject({ valid: true });
+    for (const value of bad) expect(withValue(value), value).toMatchObject({ valid: false });
+  });
+
   it('accepts a valid TransformationEvent document', () => {
     const result = validator.validate(VALID_TRANSFORMATION_EVENT_DOC);
     expect(result.valid).toBe(true);
