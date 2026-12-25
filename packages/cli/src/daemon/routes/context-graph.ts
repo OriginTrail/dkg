@@ -2116,7 +2116,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           syncMode: effectiveSyncMode,
           catchup: {
             status: existingJob.status,
-            includeWorkspace: existingJob.includeWorkspace,
+            includeWorkspace: existingJob.includeWorkspace, includeSharedMemory: existingJob.includeWorkspace,
             jobId: existingJob.jobId,
           },
         }));
@@ -2173,7 +2173,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           syncMode: effectiveSyncMode,
           catchup: {
             status: "done",
-            includeWorkspace: shouldSyncSharedMemory,
+            includeWorkspace: shouldSyncSharedMemory, includeSharedMemory: shouldSyncSharedMemory,
             jobId,
           },
         }));
@@ -2247,7 +2247,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       syncMode: effectiveSyncMode,
       catchup: {
         status: "queued",
-        includeWorkspace: shouldSyncSharedMemory,
+        includeWorkspace: shouldSyncSharedMemory, includeSharedMemory: shouldSyncSharedMemory,
         jobId,
       },
     }));

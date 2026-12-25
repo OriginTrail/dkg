@@ -106,7 +106,7 @@ describe('knowledge-assets mutation error mapping', () => {
     } as unknown as RequestContext);
     expect(promote).toHaveBeenCalledOnce();
     expect(record.status, record.body).toBe(207);
-    expect(JSON.parse(record.body)).toMatchObject({ status: 'wm-sealed',
+    expect(JSON.parse(record.body)).toMatchObject({ status: 'wm-sealed', sealed: true, publishReady: false,
       recoveryState: 'inspection-required', retryable: false,
       errors: [{ phase: 'swm-share', error: '[promote:assertionScopedQuads] Scoped assertion read failed at [rpc]' }],
     });

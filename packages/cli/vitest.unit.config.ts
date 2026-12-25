@@ -83,12 +83,15 @@ export default defineConfig({
           'test/vm-publish-intent-backfill.test.ts',
           'test/agent-connect-routes.test.ts',
           'test/agent-chat-update-term-validation.test.ts',
+          'test/messages-peer-filter-route.test.ts',
           'test/preferred-relays.test.ts',
           'test/lan-addresses.test.ts',
           'test/reconcile-503-mapping.test.ts',
           'test/sealed-create-retry-route.test.ts',
           // Mock-chain live daemon running scripts/lib/manifest.mjs; no Hardhat.
           'test/import-manifest-live.test.ts',
+          // Mock-chain live daemon with the MCP, OpenClaw and Hermes clients; no Hardhat.
+          'test/client-contract-live.test.ts',
           'test/config.test.ts',
           'test/config-written-whole.test.ts',
           'test/semantic-runtime.test.ts',
