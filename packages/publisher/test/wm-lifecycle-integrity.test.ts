@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { TypedEventBus, assertionLifecycleUri, contextGraphMetaUri, generateEd25519Keypair } from '@origintrail-official/dkg-core';
+import { TypedEventBus, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, generateEd25519Keypair } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher } from '../src/dkg-publisher.js';
 
@@ -9,13 +9,13 @@ const NAME = 'draft';
 const AGENT = `0x${'11'.repeat(20)}`;
 const DKG = 'http://dkg.io/ontology/';
 
-async function fixture() {
+async function fixture(allocateKaNumber?: () => Promise<{ number: bigint; reservedUal: string }>) {
   const store = new OxigraphStore();
   const publisher = new DKGPublisher({
     store, chain: new MockChainAdapter(), eventBus: new TypedEventBus(),
     keypair: await generateEd25519Keypair(),
   });
-  await publisher.assertionCreate(CG, NAME, AGENT);
+  await publisher.assertionCreate(CG, NAME, AGENT, undefined, { allocateKaNumber });
   return { store, publisher };
 }
 
@@ -62,6 +62,45 @@ describe('Working Memory lifecycle integrity', () => {
     });
     await expect(publisher.assertionDiscard(CG, NAME, AGENT)).rejects.toMatchObject({
       code: 'KA_WM_LIFECYCLE_REQUIRED',
+    });
+  });
+
+  // The file import records its source under the asset's name in `_meta`, whichever graph holds the draft.
+  describe.each([
+    ['named after the asset', undefined],
+  ])('discarding an imported draft whose graph is %s', (_layout, allocateKaNumber) => {
+    const importRow = (name: string) => ({
+      subject: contextGraphAssertionUri(CG, AGENT, name), predicate: `${DKG}sourceFileHash`,
+      object: `"keccak256:${name}"`, graph: contextGraphMetaUri(CG),
+    });
+    async function importedDraft() {
+      const { store, publisher } = await fixture(allocateKaNumber);
+      await publisher.assertionWrite(CG, NAME, AGENT, [{
+        subject: 'urn:test:entity', predicate: 'http://schema.org/name', object: '"Imported"',
+      }]);
+      await store.insert([importRow(NAME), importRow('other')]);
+      const has = async (name: string) => {
+        const { subject, predicate, object, graph } = importRow(name);
+        const result = await store.query(`ASK { GRAPH <${graph}> { <${subject}> <${predicate}> ${object} } }`);
+        return result.type === 'boolean' && result.value;
+      };
+      expect([await has(NAME), await has('other')]).toEqual([true, true]);
+      return { store, publisher, has };
+    }
+
+    it('removes its contents and its import record, and nothing of another asset', async () => {
+      const { publisher, has } = await importedDraft();
+      await publisher.assertionDiscard(CG, NAME, AGENT);
+      expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual([]);
+      expect([await has(NAME), await has('other')]).toEqual([false, true]);
+    });
+
+    it('keeps the contents when the metadata clean-up fails', async () => {
+      const { store, publisher } = await importedDraft();
+      vi.spyOn(store, 'deleteByPattern').mockRejectedValue(new Error('metadata clean-up failed'));
+      vi.spyOn(store, 'deleteByPatternWithoutCount').mockRejectedValue(new Error('metadata clean-up failed'));
+      await expect(publisher.assertionDiscard(CG, NAME, AGENT)).rejects.toThrow('metadata clean-up failed');
+      expect(await publisher.assertionQuery(CG, NAME, AGENT)).toHaveLength(1);
     });
   });
 });
