@@ -12,6 +12,7 @@ import {
   createContextGraphAuthorityError,
   createRecipientAuthorityChangedError,
 } from '../../agent/src/internal/context-graph-authority/context-graph-authority.js';
+import { LiftJobPendingChainProofError } from '@origintrail-official/dkg-publisher';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 import { ApiClient } from '../src/api-client.js';
 
@@ -267,6 +268,16 @@ describe('POST /api/knowledge-assets/:name/vm/publish — a briefly unavailable 
     }));
     expect(await postPublish()).toEqual({ status: 503, retryAfter: '5', body: {
       code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS', error, retryable: true,
+    } });
+  });
+
+  it.each([true, false])('names the queued job whose transaction is open (retryable: %s)', async (retryable) => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    await startWithPublish(vi.fn(async () => {
+      throw new LiftJobPendingChainProofError('The queued publish job-1 has sent a transaction.', 'job-1', retryable);
+    }));
+    expect(await postPublish()).toEqual({ status: 503, retryAfter: retryable ? '5' : null, body: {
+      code: 'LIFT_JOB_PENDING_CHAIN_PROOF', error: 'The queued publish job-1 has sent a transaction.', retryable, existingJobId: 'job-1',
     } });
   });
 
