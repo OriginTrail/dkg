@@ -590,7 +590,8 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await listing()).toMatchObject({ kind: 'listed', agents: [member.address, expect.any(String), expect.any(String)] });
     Reflect.set(member.agent, 'defaultAgentAddress', second.agentAddress);
     expect(await listing()).toMatchObject({ kind: 'listed', agents: [second.agentAddress, member.address, third.agentAddress] });
-    await member.agent.signJoinRequest(contextGraphId, third.agentAddress);
+    // What forwarding the user's own join request with the third agent leaves behind.
+    await member.agent.rememberJoinIntent(contextGraphId, third.agentAddress);
     expect(await listing()).toMatchObject({
       kind: 'listed', agents: [third.agentAddress, second.agentAddress, member.address],
     });
