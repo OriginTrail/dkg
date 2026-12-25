@@ -8,6 +8,7 @@ export { GRAPH_KNOWLEDGE_ASSET_ENVELOPE_PREDICATES, parseConfirmedGraphKnowledge
 import { readStoredAssertionVersions } from './materialization-assertion-version.js';
 import { formatUncheckedWorkspaceOperationSubject } from './workspace-metadata-subjects.js';
 import { nextEventId } from './assertion-lifecycle-events.js';
+import { replaceSubjectAtomicallyOrFallback } from './subject-atomic-write.js';
 export { generateAssertionWrittenMetadata, type AssertionWrittenMeta } from './assertion-lifecycle-events.js';
 import { ENTITY_SHARE_METADATA_PREDICATES as ENTITY_SHARE } from './entity-share-metadata.js';
 import type { Quad, QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
@@ -437,6 +438,13 @@ function canonicalMetadataObject(predicate: string, value: string): string {
   return `literal:${literal}`;
 }
 
+function localControlEntrySubject(ual: string, version: bigint, root: string): string {
+  assertSafeGraphIriForSparql(ual);
+  const entry = `${ual}/_local_controls/${version}/${root}`;
+  assertSafeGraphIriForSparql(entry);
+  return entry;
+}
+
 /**
  * Persist one validated local-control entry. Both the rolling-compatible
  * metadata-quad API and the typed envelope API terminate here; neither needs
@@ -449,9 +457,7 @@ async function writeLocallyTrustedKnowledgeAssetControlEntry(
   root: string,
   sidecarQuads: readonly Quad[],
 ): Promise<void> {
-  assertSafeGraphIriForSparql(ual);
-  const entry = `${ual}/_local_controls/${version}/${root}`;
-  assertSafeGraphIriForSparql(entry);
+  const entry = localControlEntrySubject(ual, version, root);
   const controls = sidecarQuads.map((quad) => ({
     ...quad,
     subject: entry,
@@ -523,11 +529,7 @@ export async function replaceLocallyTrustedKnowledgeAssetControlEnvelope(
   await writeLocallyTrustedKnowledgeAssetControlEntry(store, scope.ual, version, root, [
     mq(scope.ual, `${DKG}assertionVersion`, intLit(BigInt(scope.assertionVersion)), graph),
     mq(scope.ual, `${DKG}merkleRoot`, lit(root), graph),
-    mq(scope.ual, `${DKG}accessPolicy`, lit(controls.accessPolicy), graph),
-    mq(scope.ual, `${DKG}publisherPeerId`, lit(controls.publisherPeerId), graph),
-    ...[...new Set(controls.allowedPeers)].sort().map((peerId) => (
-      mq(scope.ual, `${DKG}allowedPeer`, lit(peerId), graph)
-    )),
+    ...localControlRows(scope.ual, controls),
   ]);
 }
 
@@ -649,8 +651,76 @@ export async function readLocallyTrustedKnowledgeAssetControlEnvelope(
     incomingMetadataQuads,
     options,
   );
-  if (rows.length === 0) return undefined;
+  return rows.length === 0 ? undefined : decodeLocallyTrustedControlRows(rows);
+}
 
+/** Read the control entry of exactly one version and root. An older version's entry never stands in for it. */
+export async function readLocalControlEntry(
+  store: TripleStore,
+  ual: string,
+  assertionVersion: string,
+  merkleRoot: string,
+  options: QueryOptions = {},
+): Promise<LocallyTrustedKnowledgeAssetControlEnvelope | undefined> {
+  return readLocalControls(
+    store,
+    localControlEntrySubject(ual, parseControlVersion(assertionVersion), normalizeControlRoot(merkleRoot)),
+    options,
+  );
+}
+
+/** Read the controls that this node keeps under one subject of its own settings graph. Unclear ones count as none. */
+export async function readLocalControls(
+  store: TripleStore,
+  subject: string,
+  options: QueryOptions = {},
+): Promise<LocallyTrustedKnowledgeAssetControlEnvelope | undefined> {
+  assertSafeGraphIriForSparql(subject);
+  const result = await store.query(`
+    SELECT ?predicate ?object WHERE {
+      GRAPH <${LOCAL_TRUSTED_KA_CONTROLS_GRAPH}> { <${subject}> ?predicate ?object }
+    }
+  `, options);
+  const rows = result.type !== 'bindings' ? [] : result.bindings.flatMap((row) => {
+    const predicate = row.predicate?.replace(/^<|>$/g, '');
+    return predicate && row.object !== undefined && LOCAL_TRUSTED_KA_CONTROL_PREDICATES.has(predicate)
+      ? [mq(subject, predicate, row.object, LOCAL_TRUSTED_KA_CONTROLS_GRAPH)]
+      : [];
+  });
+  if (rows.length === 0) return undefined;
+  try {
+    validateLocallyTrustedControlRows(rows);
+  } catch {
+    return undefined;
+  }
+  return decodeLocallyTrustedControlRows(rows);
+}
+
+/** Replace the controls that this node keeps under one subject of its own settings graph. */
+export async function replaceLocalControls(
+  store: TripleStore,
+  subject: string,
+  controls: LocallyTrustedKnowledgeAssetControlEnvelope,
+  options: QueryOptions & { source: string },
+): Promise<void> {
+  assertSafeGraphIriForSparql(subject);
+  const rows = localControlRows(subject, controls);
+  validateLocallyTrustedControlRows(rows);
+  await replaceSubjectAtomicallyOrFallback(store, LOCAL_TRUSTED_KA_CONTROLS_GRAPH, subject, rows, options);
+}
+
+function localControlRows(subject: string, controls: LocallyTrustedKnowledgeAssetControlEnvelope): Quad[] {
+  const graph = LOCAL_TRUSTED_KA_CONTROLS_GRAPH;
+  return [
+    mq(subject, `${DKG}accessPolicy`, lit(controls.accessPolicy), graph),
+    mq(subject, `${DKG}publisherPeerId`, lit(controls.publisherPeerId), graph),
+    ...[...new Set(controls.allowedPeers)].sort().map((peerId) => (
+      mq(subject, `${DKG}allowedPeer`, lit(peerId), graph)
+    )),
+  ];
+}
+
+function decodeLocallyTrustedControlRows(rows: readonly Quad[]): LocallyTrustedKnowledgeAssetControlEnvelope {
   const lexicalValues = (predicate: string): string[] => [...new Set(
     rows
       .filter((quad) => quad.predicate === predicate)
