@@ -527,6 +527,8 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
         diagnostic: catalogRepairDiagnosticV1(error),
         updatedAtMs: Date.now(),
       });
+      { const why: string[] = []; let at: unknown = error; for (let i = 0; i < 6 && at instanceof Error; i += 1) { why.push(at.message.slice(0, 300)); at = at.cause; }
+        this.#dependencies.warn(createOperationContext('system'), `QA-WHY ${repair.contextGraphId} ${repair.authorAddress.slice(0, 8)} attempt ${repair.attempts}: ${why.join(' <- ')}`); }
       if (!this.#fullCatalogs.projectionRefused(repair, error)) this.#warnFailure('catalog_repair_failed', error, repair.attempts, repair.retry);
     }
   }
