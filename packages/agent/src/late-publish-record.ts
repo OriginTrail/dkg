@@ -255,7 +255,8 @@ async function readUpdateRequest(
   const { accessPolicy, allowedPeers }: Pick<KnowledgeAssetVmPublishRequest, 'accessPolicy' | 'allowedPeers'> =
     await agent.publisher['resolveGraphScopedUpdateAccessMeta'](
       contextGraphMetaUri(contextGraphId), kaUal,
-      { contextGraphId, quads: [], publisherPeerId: agent['node'].peerId.toString() }, (request.privateTripleCount ?? 0) > 0);
+      { contextGraphId, subGraphName: request.subGraphName, quads: [], publisherPeerId: agent['node'].peerId.toString() },
+      (request.privateTripleCount ?? 0) > 0);
   return { ...request, accessPolicy, allowedPeers };
 }
 
