@@ -26,7 +26,7 @@ curl -s -H "Authorization: Bearer $DKG_AUTH_TOKEN" \
 
 Poll until `state` is `succeeded`; the node retries a `failed_retrying` job by itself. A `failed` job needs attention: read its `lastError` before you recover it. The CLI equivalents are `dkg ka share-async <name> -c <context-graph-id>` and `dkg ka share-job <job-id>`. When `share-async` or `publish-async` fails, it prints what the answer says about a job (`code`, `admissionOutcome`, `jobId`, `statusPath`, `jobCreated`, `existingJobId`) and the command that reads a job it names. Follow [Retry safely](#retry-safely) before you run it again.
 
-Publishing works the same way, once the node has [Async Publisher Wallets](../use-dkg/async-publisher-wallets.md). `POST /api/knowledge-assets/{name}/vm/publish-async` answers `202` with a `jobId`. Poll `GET /api/publisher/job?id=<job-id>` until `job.status` is `finalized`.
+Publishing works the same way, once the node has [Async Publisher Wallets](../use-dkg/async-publisher-wallets.md). `POST /api/knowledge-assets/{name}/vm/publish-async` answers `202` with a `jobId`. Poll `GET /api/publisher/job?id=<job-id>` until `job.status` is `finalized`. The publisher retries a `failed` job by itself while `retryState.autoRetryEligible` is `true`; any other `failed` job needs attention. A job that stays `accepted` with `insufficient_funds` in `job.retries.lastRetryReason` waits for a wallet that can pay: see [Funding](../use-dkg/async-publisher-wallets.md#funding).
 
 ### Read a failure
 
