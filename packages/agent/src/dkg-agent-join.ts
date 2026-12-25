@@ -3310,7 +3310,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       requestGeneration,
       curatorPeerId,
     );
-    const forgetIntent = await this.rememberJoinIntent(contextGraphId, delegation.agentAddress);
+    const forgetIntent = await this.rememberJoinIntent(contextGraphId, delegation.agentAddress, previousRequesterState);
     let acceptedForDelivery = false;
     try {
     const payload = JSON.stringify({ contextGraphId, delegation, agentName, requestGeneration });
