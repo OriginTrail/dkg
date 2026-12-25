@@ -82,6 +82,8 @@ export interface RegistrationForPublish {
   readonly callerAgentAddress: string | undefined;
   /** Is a registration running that was not started here, such as the register route's? */
   readonly isRegisteringElsewhere: () => boolean;
+  /** Has a registration been sent, or may have been, whose result this node does not know yet? */
+  readonly isOutcomeOpen: () => Promise<boolean>;
   /** Look for the graph's id, and register the graph when it has none. */
   readonly register: () => Promise<void>;
 }
@@ -120,7 +122,7 @@ export async function registerOnceForPublish(owner: object, request: Registratio
 }
 
 /** Register once no registration started elsewhere is running, and start over when one overtook this one. */
-async function registerAfterOthers({ isRegisteringElsewhere, register }: RegistrationForPublish): Promise<void> {
+async function registerAfterOthers({ isRegisteringElsewhere, isOutcomeOpen, register }: RegistrationForPublish): Promise<void> {
   for (;;) {
     while (isRegisteringElsewhere()) await sleep(ELSEWHERE_POLL_MS, undefined, { ref: false });
     try {
@@ -128,9 +130,22 @@ async function registerAfterOthers({ isRegisteringElsewhere, register }: Registr
     } catch (error) {
       // This call is over, so one that is running now was started elsewhere. Starting over cannot pay
       // twice: `registerContextGraph` sends nothing while the outcome of an earlier transaction is open.
-      if (!isRegisteringElsewhere() && !isRefusedAsInFlight(error)) throw error;
+      if (!isRegisteringElsewhere() && !isRefusedAsInFlight(error)) {
+        if (await isOutcomeOpen().catch(() => false)) markOutcomeOpen(error);
+        throw error;
+      }
       await sleep(ELSEWHERE_POLL_MS, undefined, { ref: false });
     }
+  }
+}
+
+/**
+ * A queued publish reads this mark: it waits for the chain's answer instead of ending. The error itself stays as it
+ * is, because its code and transaction are what a direct publish answers with.
+ */
+function markOutcomeOpen(error: unknown): void {
+  if (error instanceof Error && Object.isExtensible(error)) {
+    Object.defineProperty(error, 'registrationOutcomeOpen', { configurable: true, enumerable: false, value: true });
   }
 }
 

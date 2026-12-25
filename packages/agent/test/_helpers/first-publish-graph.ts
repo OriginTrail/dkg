@@ -57,9 +57,11 @@ export async function firstPublishGraph(
   const next = { later: 'success' as RegistrationEnd };
   const first = Promise.withResolvers<RegistrationEnd>();
   const register = chain.createOnChainContextGraph.bind(chain);
+  let mine: () => Promise<unknown> = async () => {};
   chain.createOnChainContextGraph = async (params) => {
     const index = registrations.push(next.later) - 1;
     if (index === 0) registrations[0] = await first.promise;
+    mine = () => register(params);
     endWith(registrations[index]!);
     return register(params);
   };
@@ -84,6 +86,8 @@ export async function firstPublishGraph(
       lookups.mock.settledResults.filter(({ type }) => type === 'rejected').length,
     ).toBeGreaterThanOrEqual(count)),
     end: (how: RegistrationEnd) => first.resolve(how),
+    /** The last registration, whose end was unknown, is mined after all. */
+    mine: () => mine(),
   };
 }
 
