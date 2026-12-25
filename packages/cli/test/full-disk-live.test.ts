@@ -165,6 +165,31 @@ async function tryUpdateLock(): Promise<string> {
 }
 const updateLock = () => join(home, 'releases', '.update.lock');
 
+/**
+ * The same while the disk is full. The node still runs and may give back a page at any moment, enough for a lock, so
+ * we take that room again as long as the other process runs, and try again when it got the lock all the same.
+ */
+async function tryUpdateLockOnFullDisk(): Promise<string> {
+  let output = '';
+  for (let attempt = 0; attempt < 5; attempt++) {
+    disk!.fill();
+    const refill = setInterval(() => disk!.leave(0), 10);
+    try {
+      output = await tryUpdateLock();
+    } finally {
+      clearInterval(refill);
+    }
+    if (output.includes('taken=false')) break;
+  }
+  return output;
+}
+
+/** The answer to a share an earlier case made, for the cases that look closer at it. */
+function answerOf(answer: Answer | undefined): Answer {
+  if (!answer) throw new Error('The case that makes this share got no answer, so there is nothing to check here');
+  return answer;
+}
+
 // test-disable-allow: D1 #2269 -- owner=cli lane=bura-cli expires=2027-01-24 Mounts a small tmpfs, which only Linux has; the required Linux CLI shards run it, and fail when they cannot mount one.
 describe.runIf(process.platform === 'linux')('a node whose disk fills up', () => {
   beforeAll(async () => {
@@ -215,7 +240,7 @@ describe.runIf(process.platform === 'linux')('a node whose disk fills up', () =>
   });
 
   describe('with less room than the node keeps free', () => {
-    let refused: Answer;
+    let refused: Answer | undefined;
 
     it('refuses a share, stays up and still takes a draft', async () => {
       disk!.leave(RESERVE_BYTES - 5 * MIB);
@@ -230,13 +255,14 @@ describe.runIf(process.platform === 'linux')('a node whose disk fills up', () =>
     }, 45_000);
 
     it('says in the refusal that the storage lacks room', () => {
-      expect(refused.text).toMatch(NAMES_RESERVE);
+      expect(answerOf(refused).text).toMatch(NAMES_RESERVE);
     });
 
     it('finishes the refused share by itself once there is room', async () => {
       await disk!.clear();
-      const job = refused.body.recoveryStatusUrl;
-      expect(job, refused.text).toMatch(/^\/api\/knowledge-assets\/swm\/share-jobs\/./);
+      const { body, text } = answerOf(refused);
+      const job = body.recoveryStatusUrl;
+      expect(job, text).toMatch(/^\/api\/knowledge-assets\/swm\/share-jobs\/./);
       await until('the refused share succeeds', 45_000, async () => (await call('GET', job)).body,
         (body) => body.state === 'succeeded');
       shared.add('waiting-reserve');
@@ -245,7 +271,7 @@ describe.runIf(process.platform === 'linux')('a node whose disk fills up', () =>
   });
 
   describe('with no room at all', () => {
-    let refused: Answer;
+    let refused: Answer | undefined;
 
     it('refuses a share instead of reporting success', async () => {
       await disk!.clear();
@@ -256,7 +282,7 @@ describe.runIf(process.platform === 'linux')('a node whose disk fills up', () =>
     }, 30_000);
 
     it('says in the refusal that the disk is full', () => {
-      expect(refused.text).toMatch(NAMES_EITHER);
+      expect(answerOf(refused).text).toMatch(NAMES_EITHER);
     });
 
     it('confirms a new draft only if it keeps it, else says that the disk is full', async () => {
@@ -285,13 +311,12 @@ describe.runIf(process.platform === 'linux')('a node whose disk fills up', () =>
     }, 30_000);
 
     it('leaves no lock behind that would stop the next start or update', async () => {
-      disk!.fill();
-      const output = await tryUpdateLock();
+      const output = await tryUpdateLockOnFullDisk();
       expect(output).toContain('taken=false');
       expect(output).toMatch(NAMES_FULL_DISK);
       expect(existsSync(updateLock())).toBe(false);
       await expectNoNewEmptyLock();
-    }, 30_000);
+    }, 45_000);
 
     it('goes on answering', async () => {
       for (let round = 0; round < 6; round++) {

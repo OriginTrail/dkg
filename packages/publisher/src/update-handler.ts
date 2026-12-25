@@ -674,9 +674,9 @@ export class UpdateHandler {
       batchId: kaId,
       chainId: this.chain.chainId,
     };
-    // An update by a new owner starts with that owner's settings.
-    const byNewOwner = verifiedAuthorAddress !== undefined && prior.authorAddress !== undefined
-      && verifiedAuthorAddress.toLowerCase() !== prior.authorAddress.toLowerCase();
+    // An update by a new owner starts with that owner's settings. The UAL names the author when the record doesn't.
+    const byNewOwner = verifiedAuthorAddress !== undefined
+      && verifiedAuthorAddress.toLowerCase() !== (prior.authorAddress ?? graphUpdate.scope.agentAddress).toLowerCase();
     const kept: Partial<typeof prior> = byNewOwner ? {} : prior;
     const accessPolicy = kept.accessPolicy
       ?? (graphUpdate.privateTripleCount > 0 ? 'ownerOnly' : 'public');

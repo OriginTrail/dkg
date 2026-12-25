@@ -31,6 +31,7 @@ import {
 import { OversizeTombstoneLog } from '../src/sync/oversize-tombstones.js';
 import { runOversizeSweep } from '../src/sync/oversize-sweep.js';
 import { isSyncPermanentRejection, isSyncBackoffWorthyError } from '../src/sync/error-tags.js';
+import { SyncPeerGraphHeldError, SyncPeerGraphHolds } from '../src/sync/requester/peer-graph-holds.js';
 import {
   runDurableSync,
   type DurableSyncFetchRequest,
@@ -234,6 +235,19 @@ describe('error-tags: retry classification', () => {
     ), { code: 'RPC_ENDPOINTS_EXHAUSTED' });
     expect(isSyncBackoffWorthyError(error)).toBe(true);
     expect(isSyncPermanentRejection(error)).toBe(false);
+  });
+
+  it('never takes a refusal for a broken connection, whatever the graph is called', () => {
+    const message = 'Sync denied by peer-a for "closed-beta" (meta)';
+    expect(isSyncBackoffWorthyError(Object.assign(new Error(message), { syncDenied: true }))).toBe(false);
+    expect(isSyncBackoffWorthyError(new Error('stream closed'))).toBe(true);
+  });
+
+  it('never takes a fetch we held back for a broken connection, whatever the graph is called', () => {
+    const hold = new SyncPeerGraphHolds().refused('peer-a', 'closed-beta', 'meta', { reason: 'store-deadline' })!;
+    const error = new SyncPeerGraphHeldError(hold);
+    expect(error.message).toContain('closed-beta');
+    expect(isSyncBackoffWorthyError(error)).toBe(false);
   });
 
   it('does not infer chain transport failure from message text alone', () => {

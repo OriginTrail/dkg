@@ -68,9 +68,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
   Edge skipped that pull until something filled its `agents` phonebook. A node
   now also pulls from the peer that approved its join request, for as long as
   that approval and its membership hold and the phonebook names no peer of the
-  owner. A member who was listed without a join request waits for the phonebook
-  as before, and so does one whose graph has changed owner on the chain or is
-  still being registered, or whose approval doesn't name the owner's wallet.
+  owner. Without such a peer, for example for a member who was on the list from
+  the start and never sent a join request, the node asks the phonebook for the
+  owner's peer and connects to it. A catch-up that somebody asked for waits for
+  that, up to a minute. When no peer could be asked for a private graph's shared
+  memory, the answer of `POST /api/shared-memory/catchup` now gives the reason,
+  in `swmError` of the peers or in `hint`.
 - A share into a private context graph that isn't registered on the chain also
   reaches members who were approved after the sharing node had joined. The node
   now asks the graph's owner for the member list before it shares, with a pause
@@ -87,7 +90,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   as it did not know the graph's curator.
 - A peer that refuses the pull of one private graph is no longer paused for its
   other graphs. A refusal counted like a broken connection, which holds back
-  every sync with that peer for 5 to 60 minutes.
+  every sync with that peer for 5 to 60 minutes. For clients that read the
+  state of a catch-up job: when a peer refuses only the shared-memory pull of
+  a private graph and no peer delivered anything usable, the job now ends as
+  `denied`. Before, it ended as `failed`, `unreachable` or `deferred`.
 - Removing shares that are past the shared-memory time limit, 30 days by
   default, no longer keeps the store busy. A node now asks the store where the
   data of an expired share is and deletes only there. Before, it tried every
@@ -235,14 +241,24 @@ All notable changes to the DKG V10 node are documented here. The format is based
   or had one that does not match the chain, now asks other Cores for it,
   usually within a minute. It keeps an answer only if the root computed from
   it is the one on the chain. When nobody can answer, it waits longer before
-  each new try, up to an hour. (#4505)
+  each new try, up to an hour. A Core also proves the assets of a private
+  graph that was published under both its name and its number: it holds a
+  catalog for each and now uses the one that matches. (#4505)
 - A share that fails because the node lacks room on its disk now says so. The
-  text beside `SHARE_ADMISSION_UNCERTAIN` and `PROMOTE_POST_COMMIT_FAILURE` ends
-  with the reason: the disk is full, or it has less free space than the node
-  keeps in reserve. For the second code the answer, `lastError` of the share job
-  and the node's log also carry a `causeCode`, `DISK_FULL` or
-  `SNAPSHOT_STORAGE_CAPACITY`. Before, only the fixed text of the code was
-  there. Codes and statuses stay the same.
+  text beside `SHARE_ADMISSION_UNCERTAIN`, `PROMOTE_ADMISSION_UNAVAILABLE`,
+  `PROMOTE_POST_COMMIT_FAILURE`, `PROMOTE_RETRYABLE_FAILURE` and
+  `KA_PROMOTE_RECOVERY_REQUIRED` ends with the reason: the disk is full, or it
+  has less free space than the node keeps in reserve. With the last three codes
+  the answer also carries a `causeCode`, `DISK_FULL` or
+  `SNAPSHOT_STORAGE_CAPACITY`, and so do `lastError` of the share job and the
+  node's log. Before, only the fixed text of the code was there. Codes and
+  statuses stay the same.
+- A new asset gets a number of its own also when the disk is full. Before, the
+  node could give out a number it had not been able to save, and gave it out
+  again later. The next create then answered `409 KA_SLOT_ALREADY_CLAIMED`, or,
+  in another context graph, made a second asset with the same UAL. Now the
+  create fails with `database or disk is full` and can be repeated once there is
+  room.
 - When the node can't save a new time limit for shared memory
   (`PUT /api/settings/shared-memory-ttl`), it now goes on with the old one.
   Before, it answered with an error but used the new limit until the next
