@@ -33,7 +33,10 @@
  * So this suite spends no TRAC, mints no PCA, and never touches a real node's
  * wallet/identity. Each `it` creates its OWN ephemeral, public, off-chain
  * Context Graph (`pr1388-okf-<ts>-<rand>`) via `--create-context-graph`, so the
- * shared `devnet-test` CG and every sibling suite are untouched.
+ * shared `devnet-test` CG and every sibling suite are untouched. The one that a
+ * second node joins is called `0x<address of node1's agent>/<slug>`: a graph that
+ * is not on chain can only be joined under such a name, because its owner signs
+ * for it.
  *
  * Fixture: ./bundle/ is the minimal `synthetic_links` bundle copied from
  * packages/okf/test/fixtures — 4 concepts (hub, beta, tables/alpha, tables/gamma)
@@ -47,6 +50,7 @@ import { join } from 'node:path';
 import {
   detectDevnet,
   ensureAllIdentities,
+  getJson,
   runDkgCli,
   normTerm,
   queryNode,
@@ -79,7 +83,7 @@ const freshCgId = (): string =>
 // give every run its OWN manifest path so a previous import never makes a later
 // fresh-CG import skip-as-"done". (--manifest is a real flag, okf.ts line ~196.)
 const manifestFor = (cgId: string): string =>
-  join(import.meta.dirname, `.okf-manifest-${cgId}.json`);
+  join(import.meta.dirname, `.okf-manifest-${cgId.replace('/', '-')}.json`);
 
 // SPARQL binding normalizers (unwrapIri, valueOf) now live in the shared harness —
 // single typed SparqlBindingCell boundary (otReviewAgent #1397). harness.unwrapIri
@@ -151,7 +155,9 @@ describe('PR #1388 — OKF bundle → DKG memory integration', () => {
     // (b) --share → SHARED working memory, the agentAddress-free layer that the
     //     shipped okf export/verify code reads. Query it and assert the concept
     //     triples + reconstructed cross-concept link graph are team-visible.
-    const cgId = freshCgId();
+    const { status, json: identity } = await getJson(node, '/api/agent/identity');
+    expect(identity?.agentAddress, `node1 /api/agent/identity ${status}`).toMatch(/^0x[0-9a-fA-F]{40}$/);
+    const cgId = `${identity.agentAddress}/${freshCgId()}`;
     const res = await runDkgCli(
       node,
       [

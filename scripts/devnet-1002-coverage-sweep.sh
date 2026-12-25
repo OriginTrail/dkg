@@ -86,7 +86,8 @@ tally() { # $1=name $2=pass|fail|skip
 run_suite() { # $1=suiteDir $2=logTag
   local dir="$1" tag="$2" rc logf="$RESULTS/${2}.log"
   [ -f "devnet/$dir/vitest.config.ts" ] || { echo skip; return; }
-  pnpm vitest run --config "devnet/$dir/vitest.config.ts" > "$logf" 2>&1; rc=$?
+  # Without colours, which would stand between the words that we look for below.
+  NO_COLOR=1 pnpm vitest run --config "devnet/$dir/vitest.config.ts" > "$logf" 2>&1; rc=$?
   # vitest exits 0 when it skipped everything, so a pass needs a test that ran.
   # When a beforeAll fails it also reports the tests as skipped, with a non-zero exit.
   if [ $rc -ne 0 ]; then echo fail; return; fi
