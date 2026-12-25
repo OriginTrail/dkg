@@ -2473,7 +2473,7 @@ export class DkgNodePlugin {
       return await this.client.registerContextGraph(contextGraphId, { accessPolicy });
     } catch (err: any) {
       const message = err?.message ?? String(err);
-      if (message.includes('already registered')) {
+      if (message.includes('already registered') && err?.body?.code !== 'CONTEXT_GRAPH_NAME_TAKEN') {
         return undefined;
       }
       throw err;
