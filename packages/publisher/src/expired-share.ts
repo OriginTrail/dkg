@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertSafeIri, assertionLifecycleUri, contextGraphLayerUri,
-  contextGraphMetaUri, contextGraphSharedMemoryMetaUri, sparqlString,
+  ASSERTION_SEAL_PREDICATES, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertSafeIri, assertionLifecycleUri,
+  contextGraphAssertionUri, contextGraphLayerUri, contextGraphMetaUri, contextGraphSharedMemoryMetaUri, sparqlString,
 } from '@origintrail-official/dkg-core';
-import type { Quad, QueryResult, TripleStore } from '@origintrail-official/dkg-storage';
+import { tryReplaceSubjectAtomically, type Quad, type QueryResult, type TripleStore } from '@origintrail-official/dkg-storage';
 import { readAssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { DEFAULT_CONTROL_GRAPH_URI, knowledgeAssetVmPublishLifecycleKey } from './async-lift-control-plane.js';
 import { isHeldForChainProof } from './async-lift-retry-disposition.js';
 import { LiftJobStoreSelectors } from './lift-job-store-selectors.js';
 import { VM_CURRENT_ASSERTION_PRED, assertionLayerQuad, assertionStateQuad } from './metadata.js';
+import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import { stripOptionalLiteral, stripRdfLiteral } from './sparql-binding-literal.js';
 
 const DKG = 'http://dkg.io/ontology/';
@@ -16,7 +17,7 @@ const PROV = 'http://www.w3.org/ns/prov#';
 /** What a lifecycle record says about an asset that is in shared memory. */
 const SHARED_ROWS = [
   'memoryLayer', 'assertionGraph', 'shareOperationId', 'promoteOperationIntent', 'swmCurrentAssertion', 'wmCurrentAssertion',
-].map(name => `${DKG}${name}`);
+].map(name => `${DKG}${name}`).concat(SWM_SHARE_COMPLETE_PRED);
 /** A release that was cut short can have added its own state already. */
 const isPromoted = (state: string) => stripOptionalLiteral(state) === 'promoted';
 
@@ -33,20 +34,19 @@ export interface ExpiredShareInput {
 }
 
 export interface ExpiredShare {
-  /** The rows of the lifecycle record that still place the asset in shared memory. */
-  readonly rows: Quad[];
-  /** The rows that place it in verifiable memory again, if a version of it is published. */
-  readonly publishedRows: Quad[];
   readonly sharedMemoryGraph: string;
+  /** The rows that place the asset in verifiable memory again; empty if no version of it is published. */
+  readonly publishedRows: readonly Quad[];
 }
 
 /**
  * Whether the only thing left of a share is its lifecycle record. The clean-up
  * of shared memory removes an expired share with everything that describes it,
  * and leaves the record, which then refuses every change of the name. An
- * interrupted share can look the same, so each sign has to agree: the share is
- * older than the time limit, nothing in shared memory belongs to the asset, no
- * draft is left, and no publish of it is under way or unaccounted for.
+ * interrupted share can look the same, so each sign has to agree: the share was
+ * completed and is older than the time limit, nothing in shared memory belongs
+ * to the asset, no draft is left, and no publish of it is under way or
+ * unaccounted for.
  *
  * Read under the lifecycle write lock. Undefined means: leave the name as it is.
  */
@@ -71,7 +71,9 @@ export async function readExpiredShare(input: ExpiredShareInput): Promise<Expire
   const graphOf = (layer: MemoryLayer) => contextGraphLayerUri(contextGraphId, layer, agentAddress, number, subGraphName);
   const sharedMemoryGraph = graphOf(MemoryLayer.SharedWorkingMemory);
   const ual = assertSafeIri(reservedUal);
-  const inUse = await Promise.all([
+  const [published, completed, ...inUse] = await Promise.all([
+    readPublishedVersion(store, metaGraph, ual, values(VM_CURRENT_ASSERTION_PRED)),
+    only('swmShareComplete', 'true') || hasPublicContent(store, metaGraph, input),
     // The head and the operations of the asset. The clean-up keeps both for a copy that this node still owes.
     askOrAssume(store, `ASK { GRAPH <${assertSafeIri(contextGraphSharedMemoryMetaUri(contextGraphId, subGraphName))}> {
       { <${ual}#dkg-swm-head> ?p ?o } UNION { VALUES ?ual { <${ual}> ${sparqlString(ual)} } ?operation <${DKG}kaUal> ?ual }
@@ -79,30 +81,71 @@ export async function readExpiredShare(input: ExpiredShareInput): Promise<Expire
     input.graphHasQuads(sharedMemoryGraph),
     input.graphHasQuads(graphOf(MemoryLayer.WorkingMemory)),
     input.hasPrivateDraft(),
-    publishedOtherwise(store, metaGraph, ual, values(VM_CURRENT_ASSERTION_PRED)),
     publishUnfinished(store, input),
   ]);
-  if (inUse.some(Boolean)) return undefined;
+  if (published === 'unclear' || !completed || inUse.some(Boolean)) return undefined;
 
   const row = (predicate: string, object: string): Quad => ({ subject: lifecycle, predicate, object, graph: metaGraph });
   return {
-    rows: bindings
-      .filter(({ p, o }) => SHARED_ROWS.includes(p) || (p === `${DKG}state` && isPromoted(o)))
-      .map(({ p, o }) => row(p, o)),
-    publishedRows: [
+    sharedMemoryGraph,
+    publishedRows: published === 'none' ? [] : [
       assertionStateQuad(lifecycle, 'published', metaGraph),
       assertionLayerQuad(lifecycle, MemoryLayer.VerifiableMemory, metaGraph),
       row(`${DKG}assertionGraph`, graphOf(MemoryLayer.VerifiableMemory)),
       row(`${DKG}publishedUal`, sparqlString(ual)),
+      row(`${DKG}assertionVersion`, published.version),
     ],
-    sharedMemoryGraph,
   };
+}
+
+/**
+ * The last step of a release: the record no longer places the asset in shared
+ * memory, and describes the published version if there is one. Until the shared
+ * rows are gone, a release that was cut short starts again.
+ */
+export async function clearExpiredShareRecord(store: TripleStore, input: ExpiredShareInput, expired: ExpiredShare): Promise<void> {
+  const { contextGraphId, name, agentAddress, subGraphName } = input;
+  const options = { source: 'publisher.expiredShare.clearRecord' };
+  const graph = contextGraphMetaUri(contextGraphId);
+  const subject = assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName);
+  const { bindings } = await readAssertionLifecycleRecord(store, contextGraphId, agentAddress, name, subGraphName);
+  const replaced = new Set([...SHARED_ROWS, ...expired.publishedRows.map(row => row.predicate)]);
+  const rows = bindings.map(({ p, o }): Quad => ({ subject, predicate: p, object: o, graph }));
+  const kept = rows.filter(row => !replaced.has(row.predicate) && !(row.predicate === `${DKG}state` && isPromoted(row.object)));
+  if (await tryReplaceSubjectAtomically(store, graph, subject, [...kept, ...expired.publishedRows], options)) return;
+
+  // Never remove the rows that are kept: they hold the number of the asset. The
+  // version goes first, because sealing the next draft needs one, and a release
+  // that is cut short here still starts again.
+  const isVersion = (row: Quad) => row.predicate === `${DKG}assertionVersion`;
+  const old = rows.filter(row => !kept.includes(row));
+  for (const part of [isVersion, (row: Quad) => !isVersion(row)]) {
+    const [before, after] = [old.filter(part), expired.publishedRows.filter(part)];
+    if (before.length > 0) await store.delete(before, options);
+    if (after.length > 0) await store.insert(after, options);
+  }
 }
 
 /** Anything but a clear "no" counts as "yes". */
 async function askOrAssume(store: TripleStore, query: string): Promise<boolean> {
   const result: QueryResult = await store.query(query, { source: 'publisher.expiredShare.inSharedMemory' });
   return result.type !== 'boolean' || result.value;
+}
+
+/**
+ * Whether the asset was sealed with public content. An interrupted share of
+ * public content still has it in the draft, so there the checks above are
+ * enough. Without any, only the completion marker tells an interrupted share
+ * from an expired one. A share that is tried again after it has expired removes
+ * the marker, so it cannot be asked of every asset.
+ */
+async function hasPublicContent(store: TripleStore, metaGraph: string, input: ExpiredShareInput): Promise<boolean> {
+  const seal = contextGraphAssertionUri(input.contextGraphId, input.agentAddress, input.name, input.subGraphName);
+  const result = await store.query(
+    `ASK { GRAPH <${assertSafeIri(metaGraph)}> { <${assertSafeIri(seal)}> <${ASSERTION_SEAL_PREDICATES.PUBLIC_TRIPLE_COUNT}> ?count FILTER(?count > 0) } }`,
+    { source: 'publisher.expiredShare.publicContent' },
+  );
+  return result.type === 'boolean' && result.value;
 }
 
 /** When the asset was last shared, by its share intent and its promoted events; undefined when they do not tell. */
@@ -134,23 +177,27 @@ function intentTime(term: string): number {
 }
 
 /**
- * The record of an asset can be behind its publish: a publish also empties
- * shared memory. Its confirmed version has to be the one the record names.
+ * The published version that the record goes back to. The record of an asset
+ * can be behind its publish, and a publish also empties shared memory, so the
+ * confirmed version has to be the one the record names.
  */
-async function publishedOtherwise(
+async function readPublishedVersion(
   store: TripleStore, metaGraph: string, ual: string, pointers: readonly string[],
-): Promise<boolean> {
+): Promise<{ readonly version: string } | 'none' | 'unclear'> {
   const result = await store.query(
-    `SELECT ?root WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
-      <${ual}> <${DKG}status> "confirmed" . OPTIONAL { <${ual}> <${DKG}merkleRoot> ?root }
+    `SELECT ?root ?version WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
+      <${ual}> <${DKG}status> "confirmed" .
+      OPTIONAL { <${ual}> <${DKG}merkleRoot> ?root } OPTIONAL { <${ual}> <${DKG}assertionVersion> ?version }
     } }`,
     { source: 'publisher.expiredShare.confirmedVersion' },
   );
-  if (result.type !== 'bindings') return true;
+  if (result.type !== 'bindings') return 'unclear';
+  const [confirmed, ...more] = result.bindings;
+  if (!confirmed && pointers.length === 0) return 'none';
   const root = (term: string | undefined) => stripRdfLiteral(term ?? '').replace(/^0x/i, '').toLowerCase();
-  const confirmed = result.bindings.map(row => root(row['root']));
-  if (pointers.length === 0) return confirmed.length > 0;
-  return pointers.length !== 1 || confirmed.length !== 1 || confirmed[0] !== root(pointers[0]);
+  return confirmed?.['version'] && more.length === 0
+    && pointers.length > 0 && pointers.every(pointer => root(pointer) === root(confirmed['root']))
+    ? { version: confirmed['version'] } : 'unclear';
 }
 
 /** A publish job that is under way, or whose transaction is unaccounted for. */

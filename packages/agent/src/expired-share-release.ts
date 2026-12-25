@@ -4,8 +4,8 @@ import { DEFAULT_SWM_TTL_MS } from './dkg-agent-constants.js';
 
 export interface NamedShare {
   readonly publisher: Pick<DKGPublisher, 'releaseExpiredShare'>;
-  /** The node's time limit for shared memory; 0 means that nothing expires. */
-  readonly sharedMemoryTtlMs: number | undefined;
+  /** Has the node's time limit for shared memory; 0 means that nothing expires. */
+  readonly config: { readonly sharedMemoryTtlMs?: number };
   readonly contextGraphId: string;
   readonly name: string;
   readonly agentAddress: string;
@@ -19,7 +19,7 @@ export interface NamedShare {
  * used. Returns whether the name was freed.
  */
 export async function releaseExpiredShare(share: NamedShare): Promise<boolean> {
-  const ttl = share.sharedMemoryTtlMs ?? DEFAULT_SWM_TTL_MS;
+  const ttl = share.config.sharedMemoryTtlMs ?? DEFAULT_SWM_TTL_MS;
   if (!(ttl > 0)) return false;
   return share.publisher.releaseExpiredShare(
     share.contextGraphId, share.name, share.agentAddress, new Date(Date.now() - ttl), share.subGraphName,

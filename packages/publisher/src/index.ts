@@ -618,6 +618,7 @@ export {
 export type { LiftRetentionAccess, LiftRetentionTransaction, VmPublishRetentionAccess } from './async-lift-retention-access.js';
 
 export { assertionLifecycleWriteLockKey } from './store-write-locks.js';
+export { whileVmPublishRuns } from './vm-publish-running.js';
 
 export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates } from './assertion-lifecycle-record.js';
 

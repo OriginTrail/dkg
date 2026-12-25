@@ -135,7 +135,9 @@ Durable synchronous sharing requires an available share worker and a store suppo
 
 The field is absent when the node has no reason to report. Do not edit or clear lifecycle metadata to get past the refusal.
 
-A share that has expired does not lock the name of its asset. When the node has removed the share because its time limit was up, the next create, write, discard or `wm/pull-from` of the name frees it: the name can be used for a new draft, or goes back to the published version if there is one. `wm/pull-from` with `from: "swm"` answers `PULL_FROM_EMPTY_SOURCE` once, because the shared content is gone. The refusal stays when anything of the share is left, or when a share job or a publish job of the asset is unfinished.
+A share that has expired does not lock the name of its asset. When the node has removed the share because its time limit was up, the next create, write, discard or `wm/pull-from` of the name frees it: the name can be used for a new draft, or goes back to the published version if there is one. `wm/pull-from` with `"layer": "swm"` still fails, now with `409 PULL_FROM_EMPTY_SOURCE`, because the shared content is gone. The refusal stays when anything of the share is left, or when a share job or a publish job of the asset is unfinished.
+
+Before the first publish, a new draft under a freed name is version 1 again. A member that still holds the expired share refuses it, until its own time limit has removed the old one.
 
 ## Command Reference
 

@@ -19,6 +19,7 @@ import type {
   QueryResult as StoreQueryResult,
   StoreWorkPriority,
 } from '@origintrail-official/dkg-storage';
+import { historyForWrite } from './history-for-write.js';
 
 const PROFILE_NS = 'http://dkg.io/ontology/profile/';
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
@@ -575,15 +576,12 @@ export async function writeContextGraphQueryCatalog(
       await agent.createSubGraph(contextGraphId, QUERY_CATALOG_META_SUBGRAPH);
     }
 
-    let existing = await agent.assertion.history(
+    const existing = await historyForWrite(
+      agent,
       contextGraphId,
       assertionName,
       assertionOptions,
     );
-    // A share that has expired no longer holds its name.
-    if (existing?.state === 'promoted' && await agent.assertion.releaseExpiredShare(contextGraphId, assertionName, assertionOptions)) {
-      existing = await agent.assertion.history(contextGraphId, assertionName, assertionOptions);
-    }
     let assertionUri: string;
     let existingQuads: Quad[] = [];
     if (existing && existing.state !== 'discarded') {
