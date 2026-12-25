@@ -19,15 +19,19 @@
 #   4. refuse such a publish while two of three are down, as an error that says
 #      "try again", without sending a transaction; and confirm the same publish
 #      once they are back.
-# The endpoints count what they were asked. A run in which they never refused
-# old logs, or in which the node never looked up the names of all graphs in one
-# request, fails: it would not have tested anything.
+# A lookup that reads the logs again would be refused, and 1 and 3 would fail.
+# Today's lookup asks for no logs, so the refusals that this script counts come
+# from elsewhere: the node's chain index, which reads the history now and then.
+# They show that the endpoints do refuse this node old logs. The script also
+# fails when there are none, and when the publish of 1 did not look the names of
+# the graphs up together, in one request per endpoint.
 #
 # Multicall3, which that one request goes through, is on the chain here as it is
 # on the networks with public endpoints of this kind.
 #
 # For a network that nothing else uses afterwards: the graphs, Multicall3 and a
-# chain clock about an hour ahead stay. Node 7 and the endpoints are removed.
+# chain clock about an hour ahead stay. By hand, on a network that other tests
+# use too, it has to be the last one. Node 7 and the endpoints are removed.
 # scripts/devnet-probe-multi-rpc-failover.sh covers dead endpoints by themselves.
 
 set -uo pipefail
@@ -169,10 +173,15 @@ ok "node $NEW_NODE started"
 
 # A node that has just started may still be connecting to the Cores, so this
 # publish may take several attempts. The next one may not.
+before="$(field "$(endpoints stats)" nameLookups)"
 new_graph first
 publish_new "$NEW_NODE" "$GRAPH" old-logs-first --within 120 || fail "node $NEW_NODE cannot publish into a new graph behind these endpoints"
 through_endpoints "$TX"
 ok "node $NEW_NODE published into a graph that was not on the chain"
+stats="$(endpoints stats)"
+after="$(field "$stats" nameLookups)"
+[ -n "$before" ] && [ "${after:-0}" -gt "$before" ] || fail "that publish did not look up the names of the graphs together (${before:-?} such requests before, ${after:-?} after): $stats"
+ok "for that it looked up the names of the graphs together ($((after - before)) request(s))"
 
 echo ""
 echo "--- 2. assets of another node in a graph older than the logs ---"
@@ -180,19 +189,19 @@ wait_for_asset "$OLD_ASSET" "the old asset"
 publish_new 1 "$OLD_GRAPH" old-logs-now --within 60 || fail "node 1 cannot publish into $OLD_GRAPH"
 wait_for_asset "$NAME" "the new asset"
 
-# Nothing above proves anything if nobody asked for old logs.
+# None of the above asks for old logs as long as the names are looked up
+# together. The chain index does, but only in some of its passes, and those are
+# further apart while the chain is quiet: hence the long wait.
 refused=0
-for _ in $(seq 1 60); do
+deadline=$(( $(date +%s) + 300 ))
+while :; do
   stats="$(endpoints stats)"
   refused="$(field "$stats" logsRefused)"
-  [ "${refused:-0}" -eq 0 ] || break
+  [ "${refused:-0}" -eq 0 ] && [ "$(date +%s)" -lt "$deadline" ] || break
   sleep 2
 done
-[ "${refused:-0}" -gt 0 ] || fail "node $NEW_NODE never asked for logs older than $WINDOW blocks, so this run proves nothing: $stats"
-ok "the endpoints refused old logs $refused time(s) and served newer ones $(field "$stats" logsServed) time(s)"
-lookups="$(field "$stats" nameLookups)"
-[ "${lookups:-0}" -gt 0 ] || fail "node $NEW_NODE did not look up the names of the graphs in one request: $stats"
-ok "the names of the graphs were looked up together ($lookups request(s))"
+[ "${refused:-0}" -gt 0 ] || fail "node $NEW_NODE asked for no logs older than $WINDOW blocks in 300s, so nothing shows that these endpoints refuse them: $stats"
+ok "the endpoints refused node $NEW_NODE old logs $refused time(s) and served newer ones $(field "$stats" logsServed) time(s)"
 
 echo ""
 echo "--- 3. one endpoint is down ---"
@@ -227,8 +236,9 @@ case "$(field "$body" error)" in
 esac
 [ -n "$before" ] && [ "$after" = "$before" ] || fail "node $NEW_NODE sent a transaction although it refused the publish (${before:-?} before, ${after:-?} after)"
 ok "the publish was refused and nothing was sent: $body"
-grep -q 'No answer from \[' "$DEVNET_DIR/node$NEW_NODE/daemon.log" || fail "the log of node $NEW_NODE does not name the endpoints that gave no answer"
-ok "the node's log names the endpoints that gave no answer"
+silent="$(grep -o 'No answer from \[[^]]*\]' "$DEVNET_DIR/node$NEW_NODE/daemon.log" | grep ":${PORTS[0]}[],]" | grep ":${PORTS[1]}[],]" | tail -1)"
+[ -n "$silent" ] || fail "no line in the log of node $NEW_NODE names both stopped endpoints (ports ${PORTS[0]} and ${PORTS[1]}): $(grep 'No answer from \[' "$DEVNET_DIR/node$NEW_NODE/daemon.log" | tail -1 | cut -c1-400)"
+ok "the node's log names the stopped endpoints: $silent"
 
 endpoints 'up?0,1' >/dev/null || fail "the endpoints could not be started again"
 deadline=$(( $(date +%s) + 120 ))
