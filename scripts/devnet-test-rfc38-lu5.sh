@@ -99,7 +99,7 @@ log "Creating curated CG '$CG_LOCAL_ID' on node $EDGE_CURATOR_NODE with $MEMBER_
 
 # Snapshot daemon log line counts BEFORE the publish so we only grep new lines.
 # Using flat env vars instead of `declare -A` for macOS bash 3.x compat.
-LOG_BASELINE_DIR=$(mktemp -d -t lu5-log-baseline)
+LOG_BASELINE_DIR=$(mktemp -d -t lu5-log-baseline.XXXXXX)
 for n in "${CORE_NODES[@]}" "$EDGE_CURATOR_NODE"; do
   f=$(node_log "$n")
   wc -l < "$f" 2>/dev/null | tr -d ' ' > "$LOG_BASELINE_DIR/$n" || echo 0 > "$LOG_BASELINE_DIR/$n"
