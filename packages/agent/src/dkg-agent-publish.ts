@@ -33,6 +33,7 @@ import { isAdmittedContextGraphSubscription } from './context-graph-subscription
 import { type PublishAuthorSelection, isGraphScopedKnowledgeAssetVmPublishRequest, assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from './internal/knowledge-asset-vm-publish-request.js';
 export { type KnowledgeAssetVmPublishRequestWithoutIntentKey, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
 import { randomUUID } from 'node:crypto';
+import { beforeFirstPublish, registerOnceForPublish } from './internal/registration-for-publish.js';
 import { assertConfirmedCatalogPublicationAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
 import { preflightKnowledgeAssetVmPublishSnapshot } from './vm-publish-snapshot-preflight.js';
 import { PROTOCOL_SWM_UPDATE, contextGraphPublishTopic, contextGraphWorkspaceTopic, contextGraphUpdateTopic, contextGraphFinalizationTopic, contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphSharedMemoryUri, contextGraphDataUri, contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, contextGraphCatalogUri, deriveCuratorDidFromCgId, MemoryLayer, encodeKAUpdateRequest, encodeFinalizationMessage, type FinalizationMessageMsg, SYSTEM_CONTEXT_GRAPHS, DKG_ONTOLOGY, createOperationContext, escapeSparqlLiteral, assertSafeIri, isTrustLevelQuad, buildAuthorAttestationTypedData, buildUpdateAuthorAttestationTypedData, AUTHOR_SCHEME_VERSION_V1, buildAssertionSealQuads, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, ASSERTION_SEAL_PREDICATES, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, computeSwmSenderKeyMembershipHash, type OperationContext, type EvmAddressV1, withSpan, getMetrics, assertQuadLiteralsMutf8Safe, PUBLISH_AUTHOR_SELECTION_CONFLICT_CODE } from '@origintrail-official/dkg-core';
@@ -4003,42 +4004,50 @@ export class PublishMethods extends DKGAgentBase {
     contextGraphId: string,
     opts?: { callerAgentAddress?: string },
   ): Promise<void> {
-    const existingOnChainId = await this.getContextGraphOnChainId(contextGraphId);
-    if (existingOnChainId) return;
-    // #1085 — the publish path has no request-body policy, so it reads the
-    // stored create-time policy + PCA directly from the canonical store reader
-    // and forwards BOTH. Deliberately NOT wrapped in a catch: a stored-read
-    // failure must propagate (fail-loud) rather than silently register the CG
-    // under the default policy — dropping the create-time policy on-chain is
-    // exactly the #1085 regression, and hard to reverse. (The /register route
-    // owns the best-effort fall-back for its own interactive call site, and
-    // applies its own body-wins override.)
-    const { publishPolicy, publishAuthorityAccountId } = await this.getStoredContextGraphRegistrationOptions(contextGraphId);
-    try {
-      await this.registerContextGraph(contextGraphId, {
-        ...(opts?.callerAgentAddress != null ? { callerAgentAddress: opts.callerAgentAddress } : {}),
-        ...(publishPolicy !== undefined ? { publishPolicy } : {}),
-        ...(publishAuthorityAccountId !== undefined
-          ? { publishAuthorityAccountId }
-          : {}),
-      });
-    } catch (err: any) {
-      // #1116 (round 5) — check-then-act race. Two first-publishers of the same
-      // CG can both pass the `existingOnChainId` check, then one's
-      // registerContextGraph lands first; the loser throws "already registered
-      // on-chain". That's success, not failure — the CG IS registered. Confirm
-      // an on-chain id now exists (the winner's) and return; rethrow anything
-      // else (a genuine registration failure: insufficient TRAC / no signer).
-      // No double-mint: registerContextGraph itself short-circuits on a present
-      // id; this only swallows the benign concurrent-winner rejection.
-      if (
-        /already registered on-chain/i.test(err?.message ?? String(err)) &&
-        (await this.getContextGraphOnChainId(contextGraphId))
-      ) {
-        return;
-      }
-      throw err;
-    }
+    // First publishes that arrive together share one registration.
+    await registerOnceForPublish(this, {
+      contextGraphId,
+      callerAgentAddress: opts?.callerAgentAddress,
+      isRegisteringElsewhere: () => this.contextGraphRegistrationsInFlight?.has(contextGraphId) ?? false,
+      register: async () => {
+        const existingOnChainId = await this.getContextGraphOnChainId(contextGraphId);
+        if (existingOnChainId) return;
+        // #1085 — the publish path has no request-body policy, so it reads the
+        // stored create-time policy + PCA directly from the canonical store reader
+        // and forwards BOTH. Deliberately NOT wrapped in a catch: a stored-read
+        // failure must propagate (fail-loud) rather than silently register the CG
+        // under the default policy — dropping the create-time policy on-chain is
+        // exactly the #1085 regression, and hard to reverse. (The /register route
+        // owns the best-effort fall-back for its own interactive call site, and
+        // applies its own body-wins override.)
+        const { publishPolicy, publishAuthorityAccountId } = await this.getStoredContextGraphRegistrationOptions(contextGraphId);
+        try {
+          await this.registerContextGraph(contextGraphId, {
+            ...(opts?.callerAgentAddress != null ? { callerAgentAddress: opts.callerAgentAddress } : {}),
+            ...(publishPolicy !== undefined ? { publishPolicy } : {}),
+            ...(publishAuthorityAccountId !== undefined
+              ? { publishAuthorityAccountId }
+              : {}),
+          });
+        } catch (err: any) {
+          // #1116 (round 5) — check-then-act race. Two first-publishers of the same
+          // CG can both pass the `existingOnChainId` check, then one's
+          // registerContextGraph lands first; the loser throws "already registered
+          // on-chain". That's success, not failure — the CG IS registered. Confirm
+          // an on-chain id now exists (the winner's) and return; rethrow anything
+          // else (a genuine registration failure: insufficient TRAC / no signer).
+          // No double-mint: registerContextGraph itself short-circuits on a present
+          // id; this only swallows the benign concurrent-winner rejection.
+          if (
+            /already registered on-chain/i.test(err?.message ?? String(err)) &&
+            (await this.getContextGraphOnChainId(contextGraphId))
+          ) {
+            return;
+          }
+          throw err;
+        }
+      },
+    });
   }
 
   /**
@@ -4870,7 +4879,8 @@ export class PublishMethods extends DKGAgentBase {
     // publishes so we don't accidentally trigger the delete.
     const ctxGraphIdStr = effectiveSubCG != null ? String(effectiveSubCG) : undefined;
 
-    const onChainId = ctxGraphIdStr ?? (await this.getContextGraphOnChainId(contextGraphId)) ?? undefined;
+    const onChainId = ctxGraphIdStr
+      ?? (await beforeFirstPublish(contextGraphId, () => this.getContextGraphOnChainId(contextGraphId))) ?? undefined;
 
     const v10ACKProvider = this.createV10ACKProvider(contextGraphId);
 
@@ -4925,10 +4935,11 @@ export class PublishMethods extends DKGAgentBase {
     // (`onChainId`) so consumers using the canonical chain id can
     // decrypt — without this, remap publishes (source SWM cg != target
     // chain cg) produced undecryptable payloads.
-    const { encryptInlinePayload, encryptInlineChunked } = await this._resolveInlineEncryption(
+    // A registration that began since the lookup above makes this step fail too.
+    const { encryptInlinePayload, encryptInlineChunked } = await beforeFirstPublish(contextGraphId, () => this._resolveInlineEncryption(
       contextGraphId, options?.subGraphName, options?.authorAgentAddress, ctxGraphIdStr,
       onChainId ? { aeadBindingContextGraphId: onChainId } : undefined,
-    );
+    ), () => ctxGraphIdStr === undefined && this.contextGraphRegistrationsInFlight?.has(contextGraphId) === true);
     if (encryptInlinePayload) {
       this.log.info(ctx, `LU-5: curated CG ${contextGraphId} — wrapping inline ACK payload with chain-key AEAD`);
     }

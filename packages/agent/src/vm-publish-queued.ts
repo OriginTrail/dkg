@@ -1,5 +1,5 @@
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
-import { CG_NOT_REGISTERED_CODE } from '@origintrail-official/dkg-core';
+import { beforeFirstPublish, contextGraphNotRegisteredError } from './internal/registration-for-publish.js';
 import type { QueuedKnowledgeAssetVmPublishExecutionOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
@@ -177,7 +177,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
       if (onChainCapable) {
         try {
           queuedOnChainContextGraphId = normalizeOptionalContextGraphId(
-            await this.getContextGraphOnChainId(request.contextGraphId),
+            await beforeFirstPublish(request.contextGraphId, () => this.getContextGraphOnChainId(request.contextGraphId)),
           ) ?? queuedSnapshotOnChainContextGraphId;
         } catch (err) {
           if (!queuedSnapshotOnChainContextGraphId) throw err;
@@ -192,19 +192,17 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
         }
       }
       if (onChainCapable && !queuedOnChainContextGraphId) {
-        throw Object.assign(
-          new Error(`Context graph "${request.contextGraphId}" is not registered on-chain.`),
-          { code: CG_NOT_REGISTERED_CODE },
-        );
+        throw contextGraphNotRegisteredError(request.contextGraphId);
       }
       const publisherPublishOptions = { ...publishOptions };
       delete publisherPublishOptions.publishContextGraphId;
       const publishBindingOptions = queuedOnChainContextGraphId
         ? { aeadBindingContextGraphId: queuedOnChainContextGraphId }
         : undefined;
-      const { encryptInlinePayload: resolvedEncryptInlinePayload, encryptInlineChunked: resolvedEncryptInlineChunked } = await this._resolveInlineEncryption(
+      // A registration that began since the lookup above makes this step fail too.
+      const { encryptInlinePayload: resolvedEncryptInlinePayload, encryptInlineChunked: resolvedEncryptInlineChunked } = await beforeFirstPublish(request.contextGraphId, () => this._resolveInlineEncryption(
         request.contextGraphId, request.subGraphName, undefined, undefined, publishBindingOptions,
-      );
+      ), () => !queuedSnapshotOnChainContextGraphId && this.contextGraphRegistrationsInFlight?.has(request.contextGraphId) === true);
       // #1670 — finalized V2 private assertions seal only the exact submitted
       // RDF. Queued execution must still supply the deterministic catalog
       // capability so the publisher can build independent catalog commitment
