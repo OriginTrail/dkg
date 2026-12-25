@@ -13,6 +13,7 @@ import { VmRecoveryRotationPolicy } from '../src/vm-recovery-rotation-policy.js'
 import { buildReconciledKnowledgeAssetUal } from '../src/ka-identity.js';
 import {
   VM_MISSING_ASSET_FRESH_MS as HOUR, VM_MISSING_ASSET_MAX_PAUSE_MS as MAX_PAUSE, VM_MISSING_ASSET_UNDECIDED_PAUSE_MS as UNDECIDED_PAUSE,
+  VM_MISSING_ASSET_FOUND_QUESTIONS as FOUND_QUESTIONS, VM_MISSING_ASSET_TURN_MS as TURN,
   VmRecoveryMissingAssets, connectedPeerIds, withStoredAssets,
 } from '../src/vm-recovery-missing-assets.js';
 import { EXACT_BATCH_STREAM_PROTOCOL } from '../src/sync/exact-batch-stream-contract.js';
@@ -82,9 +83,10 @@ async function network(
     identityCursor: createCursorState(0), persistWatermark: () => {}, everyAsset: true,
   });
   const cursor = createCursorState(0);
+  let count = assets;
   const pass = (byOperator = false) => reconcileContextGraph({
     restingOrdinals: byOperator ? operatorDeps.restingOrdinals : restingOrdinals, maxOrdinalsPerPass,
-    getKCCount: async () => assets, getHeadBlock: async () => 100,
+    getKCCount: async () => count, getHeadBlock: async () => 100,
     reconcileOrdinal: (cg, onChainCgId, ordinal, head) => { looks += 1; return h.internals.reconcileChainOrdinal(cg, onChainCgId, ordinal, head); },
     recoverPendingOrdinals: (cg, onChainCgId, targets, head) => h.internals.recoverVmReconcileBatch(cg, onChainCgId, targets, head, () => true),
     persistWatermark: () => {}, confirmationDepth: 0, log: () => {},
@@ -96,12 +98,14 @@ async function network(
       vi.setSystemTime(Date.now() + MINUTE);
     }
   };
-  return { h, asked, connected, unready, recovered: h.recovered, looks: () => looks, runUntil, pass };
+  return { h, asked, connected, unready, recovered: h.recovered, looks: () => looks, runUntil, pass, setCount: (next: number) => { count = next; } };
 }
 
 /** The same node without the memory of missing assets. */
 function atTheOrdinaryPace() {
-  vi.spyOn(VmRecoveryMissingAssets.prototype, 'noteRoundOver').mockReturnValue(false);
+  vi.spyOn(VmRecoveryMissingAssets.prototype, 'asksInTurns').mockReturnValue(false);
+  vi.spyOn(VmRecoveryMissingAssets.prototype, 'plannedPeers').mockReturnValue(undefined);
+  vi.spyOn(VmRecoveryMissingAssets.prototype, 'rests').mockReturnValue(false);
 }
 
 describe('an asset that no peer has', () => {
@@ -200,25 +204,48 @@ describe('an asset that no peer has', () => {
     expect(net.recovered.has(0)).toBe(true);
   }, 60_000);
 
-  it('has its rounds and pauses in time among many others, while one Core is busy and another peer is slow to give no answer', async () => {
-    const assets = 150, peers = PEERS.slice(0, 6), [busy, silent, free] = peers, late = 15 * HOUR;
-    const net = await network((peerId, elapsed) => peerId === busy ? BUSY : peerId === silent ? 'incomplete'
-      : peerId === peers.at(-1) && elapsed >= late ? 'found' : 'clean-absent',
-    { peers, streams: peers.filter((peerId) => peerId !== silent), assets, answerMs: (peerId) => peerId === silent ? 40_000 : 3_000 });
-    await net.runUntil(late);
-    const rounds = Array.from({ length: assets }, (_, ordinal) =>
-      net.asked.filter((ask) => ask.peerId === free && ask.ordinal === ordinal && ask.at >= 3 * HOUR).map(({ at }) => at));
-    // A round is not begun again before the pause, and no pause follows another.
-    expect(Math.max(...rounds.map((at) => at.length))).toBeLessThanOrEqual(5);
-    const longest = Math.max(...rounds.flatMap((at) => at.slice(1).map((next, index) => next - at[index]! - Math.min(MAX_PAUSE, at[index]! / 2))));
-    // Beside the pause, a round over all these assets takes its time.
-    expect(longest).toBeLessThan(2 * HOUR);
-    // One that turns up is found when its pause is over.
-    await net.runUntil(late + MAX_PAUSE + HOUR);
-    expect(net.recovered.size).toBe(assets);
+  it('is asked for in turns among many others, and a peer that gets them all delivers them at the ordinary pace', async () => {
+    const assets = 300, late = 6 * HOUR, holder = PEERS[7]!;
+    const net = await network((peerId, elapsed, ordinal) => ordinal >= assets ? 'found'
+      : peerId === holder && elapsed >= late ? 'found' : peerId === PEERS[1] ? BUSY : 'clean-absent',
+    { streams: PEERS, assets: assets + 2, answerMs: () => 2_500 });
+    net.setCount(assets);
+    await net.runUntil(5 * HOUR);
+    const asked = net.asked.length, looks = net.looks();
+    await net.runUntil(late - 15 * MINUTE);
+    // Four questions a minute, and hardly more looks.
+    expect(net.asked.length - asked).toBeLessThanOrEqual(4 * 45 + 20);
+    expect(net.looks() - looks).toBeLessThanOrEqual(6 * 45 + 30);
+    // Every peer that answers had its turn in that time, with a different asset each time.
+    const turns = net.asked.slice(asked).filter(({ peerId }) => peerId !== PEERS[1]).map(({ peerId, ordinal }) => `${peerId} ${ordinal}`);
+    expect(new Set(turns).size).toBe(turns.length);
+    expect(new Set(turns.map((turn) => turn.split(' ')[0])).size).toBe(7);
+    // What was saved up in five minutes goes out in one sweep.
+    vi.setSystemTime(Date.now() + 5 * MINUTE);
+    const before = net.asked.length;
+    while ((await net.pass()).shouldContinueImmediately);
+    expect(net.asked.length - before).toBeGreaterThanOrEqual(20);
+    // A fresh asset does not wait for them, nor for the time between two sweeps.
+    net.setCount(assets + 1);
+    await net.pass();
+    expect([...net.recovered]).toEqual([assets]);
+    vi.setSystemTime(Date.now() + 2 * MINUTE);
+    net.setCount(assets + 2);
+    await net.pass();
+    expect([...net.recovered]).toEqual([assets, assets + 1]);
+    await net.runUntil(late + 45 * MINUTE);
+    expect(net.recovered.size).toBe(assets + 2);
   }, 60_000);
 
-  it('begins a round after each pause, also when a peer that was asked alone answers after the pause', async () => {
+  it.each([[0, 1], [1, 0]])('is fetched when the holder breaks off for another asset each time (asset %i)', async (broken, wanted) => {
+    const holder = PEERS[2]!;
+    const net = await network((peerId, elapsed, ordinal) => peerId !== holder ? 'clean-absent'
+      : ordinal === broken || elapsed < 12 * HOUR ? 'incomplete' : 'found', { peers: PEERS.slice(0, 3), assets: 2 });
+    await net.runUntil(13 * HOUR);
+    expect([...net.recovered]).toEqual([wanted]);
+  }, 60_000);
+
+  it('is asked for again after each pause, also while another peer takes long to give no answer', async () => {
     const [silent, free] = PEERS;
     const net = await network((peerId) => peerId === silent ? 'incomplete' : 'clean-absent',
       { peers: PEERS.slice(0, 3), answerMs: (peerId) => peerId === silent ? 10 * MINUTE : 0 });
@@ -367,84 +394,121 @@ describe('an asset that no peer has', () => {
 
 describe('the memory of missing assets', () => {
   const clock = { now: 0 };
-  const memory = (curators: string[] = [], maxEntries?: number) => new VmRecoveryMissingAssets({
-    now: () => clock.now, curatorPeerIds: () => curators, maxEntries,
-  });
+  const memory = (maxEntries?: number) => new VmRecoveryMissingAssets({ now: () => clock.now, maxEntries });
   const target = (ordinal: number, localCgId = 'graph') => ({ localCgId, onChainCgId: '1', ordinal, ual: `ual-${ordinal}`, merkleRoot: 'root' });
+  type Target = ReturnType<typeof target>;
   /** Asks a peer, which says that it does not have the asset. */
   const ask = (assets: VmRecoveryMissingAssets, asset = target(0), peerId = 'a') => { assets.noteAsked(asset, peerId); assets.noteMissing(asset, peerId); };
-  /** Missing since 0, and a round that ends at `at`. */
-  const missing = (assets: VmRecoveryMissingAssets, at: number, asset = target(0), peerId = 'a') => {
-    clock.now = 0; ask(assets, asset, peerId);
-    clock.now = at; ask(assets, asset, peerId);
-    return assets.noteRoundOver(asset);
+  /** What a pass that starts now asks each peer for, as `ordinal peer`. */
+  const planned = (assets: VmRecoveryMissingAssets, peers: string[], all: Target[] = [target(0)], connected = peers) => {
+    assets.plan(all[0]!.localCgId, connected, peers);
+    return all.flatMap((asset) => {
+      const asks = assets.plannedPeers(asset, peers) ?? ['ordinary'];
+      expect(assets.rests(asset)).toBe(asks.length === 0);
+      return asks.map((peerId) => `${asset.ordinal} ${peerId}`);
+    });
+  };
+  /** Missing since 0, and asked for at `at`. */
+  const missing = (assets: VmRecoveryMissingAssets, at: number, asset = target(0), peerIds = ['a']) => {
+    clock.now = 0; for (const peerId of peerIds) ask(assets, asset, peerId);
+    clock.now = at; for (const peerId of peerIds) ask(assets, asset, peerId);
   };
   beforeEach(() => { clock.now = 0; });
 
-  it('pauses for half the time the asset has been missing, up to six hours', () => {
+  it('asks a peer again after half the time the asset has been missing, at most six hours', () => {
     const assets = memory();
-    expect(missing(assets, HOUR - 1)).toBe(false);
-    expect(assets.rests(target(0), ['a'])).toBe(false);
-    expect(assets.hasRested(target(0))).toBe(false);
+    missing(assets, HOUR - 1);
+    expect(planned(assets, ['a'])).toEqual(['0 ordinary']);
+    expect(assets.asksInTurns(target(0))).toBe(false);
     for (const [age, pause] of [[HOUR, HOUR / 2], [4 * HOUR, 2 * HOUR], [100 * HOUR, MAX_PAUSE]] as const) {
-      expect(missing(assets, age)).toBe(true);
-      clock.now = age + pause - 1;
-      expect(assets.rests(target(0), ['a'])).toBe(true);
-      // A peer that was asked alone meanwhile does not make the pause longer.
-      expect(assets.noteRoundOver(target(0))).toBe(true);
-      expect(assets.duringPause(target(0), ['a'])).toEqual([]);
-      clock.now = age + pause;
-      expect(assets.rests(target(0), ['a'])).toBe(false);
-      expect(assets.duringPause(target(0), ['a'])).toBeUndefined();
-      expect(assets.hasRested(target(0))).toBe(true);
+      missing(assets, age);
+      expect(assets.asksInTurns(target(0))).toBe(true);
+      clock.now = age + pause - 1; expect(planned(assets, ['a'])).toEqual([]);
+      // One that was never asked has its turn meanwhile.
+      expect(planned(assets, ['a', `new-${age}`])).toEqual([`0 new-${age}`]);
+      clock.now = age + pause; expect(planned(assets, ['a'])).toEqual(['0 a']);
     }
   });
 
-  it('starts no pause when no peer said that it does not have the asset', () => {
+  it('keeps the ordinary pace when no peer said that it does not have the asset', () => {
     const assets = memory();
     assets.noteAsked(target(0), 'a');
     clock.now = 9 * HOUR; assets.noteAsked(target(0), 'a');
-    expect(assets.noteRoundOver(target(0))).toBe(false);
-    expect(assets.noteRoundOver(target(77))).toBe(false);
+    expect(planned(assets, ['a'], [target(0), target(77)])).toEqual(['0 ordinary', '77 ordinary']);
   });
 
-  it('asks a peer without an answer again after a quarter of an hour, alone, for all assets with one request', () => {
-    const assets = memory();
-    const both = [target(0), target(1)], peers = ['a', 'b', 'busy'];
-    const resting = () => both.map((asset) => assets.rests(asset, peers));
-    for (const asset of both) missing(assets, 4 * HOUR, asset);
-    for (const asset of both) assets.noteAsked(asset, 'busy');
-    clock.now += UNDECIDED_PAUSE - 1; expect(resting()).toEqual([true, true]);
-    clock.now += 1; expect(resting()).toEqual([false, false]);
-    expect(assets.rests(target(0), ['a'])).toBe(true);
-    expect(assets.duringPause(target(0), peers)).toEqual(['busy']);
-    // What another peer says decides nothing for it.
-    ask(assets, target(0), 'b'); expect(resting()).toEqual([false, false]);
-    assets.noteAsked(target(0), 'busy'); expect(resting()).toEqual([true, true]);
+  it('gives the turn to the peer that waited longest, for the asset that it was asked for the longest time ago', () => {
+    const assets = memory(), all = [0, 1, 2].map((ordinal) => target(ordinal));
+    for (const asset of all) missing(assets, 0, asset, ['a', 'b']);
+    clock.now = 10 * HOUR; ask(assets, target(0), 'a');
+    clock.now += TURN; ask(assets, target(1), 'b');
+    clock.now += TURN; expect(planned(assets, ['a', 'b'], all)).toEqual(['0 b', '1 a', '2 a', '2 b']);
+    ask(assets, target(1), 'a'); ask(assets, target(0), 'b');
+    clock.now += TURN; expect(planned(assets, ['b', 'a', 'c'], all)).toEqual(['0 c', '1 c', '2 b', '2 a']);
+  });
+
+  it('has a turn every 15 seconds for all graphs together, and saves up twenty for each', () => {
+    const assets = memory(), graphs = ['graph', 'other'], all = graphs.map((graph) => Array.from({ length: 200 }, (_, ordinal) => target(ordinal, graph)));
+    for (const targets of all) for (const asset of targets) ask(assets, asset);
+    const askAll = (graph: number) => {
+      for (let count = 0; ; count += 1) {
+        const next = planned(assets, ['a'], all[graph]!);
+        // At most four in one pass, of which only those that are asked use their turn.
+        expect(next.length).toBeLessThanOrEqual(4);
+        if (next.length === 0) return count;
+        ask(assets, target(Number(next[0]!.split(' ')[0]), graphs[graph]));
+      }
+    };
+    clock.now = 10 * HOUR; expect([askAll(0), askAll(1)]).toEqual([20, 20]);
+    clock.now += 2 * TURN - 1; expect([askAll(0), askAll(1)]).toEqual([0, 0]);
+    clock.now += 1; expect([askAll(0), askAll(1)]).toEqual([1, 1]);
+    clock.now += 8 * TURN; expect(askAll(0)).toBe(4);
+    clock.now += 12 * TURN; expect([askAll(0), askAll(1)]).toEqual([6, 10]);
+    clock.now += HOUR; expect(askAll(0)).toBe(20);
+  });
+
+  it('asks a peer that had an asset for twenty others at once, and for twenty more with each further one', () => {
+    const assets = memory(), all = Array.from({ length: 60 }, (_, ordinal) => target(ordinal));
+    for (const asset of all) missing(assets, 4 * HOUR, asset, ['a', 'b']);
+    clock.now += MINUTE; expect(planned(assets, ['a', 'b'], all)).toEqual([]);
+    // One at the ordinary pace says nothing about these.
+    assets.noteFound(target(99), 'b', false); expect(planned(assets, ['a', 'b'], all)).toEqual([]);
+    assets.noteFound(target(0), 'b', true); clock.now += 1;
+    const others = all.slice(1);
+    const next = planned(assets, ['a', 'b'], others);
+    expect(next).toEqual(others.slice(0, FOUND_QUESTIONS).map(({ ordinal }) => `${ordinal} b`));
+    for (const asset of others.slice(0, 19)) ask(assets, asset, 'b');
+    expect(planned(assets, ['a', 'b'], others)).toEqual(['20 b']);
+    assets.noteAsked(target(20), 'b'); assets.noteFound(target(20), 'b', true); clock.now += 1;
+    expect(planned(assets, ['a', 'b'], others.slice(20))).toHaveLength(FOUND_QUESTIONS);
+    // Nothing is left that it was not asked for since then.
+    const rest = others.filter(({ ordinal }) => ordinal !== 20);
+    for (const asset of rest) ask(assets, asset, 'b');
+    expect(planned(assets, ['a', 'b'], rest)).toEqual([]);
+  });
+
+  it('asks a peer without an answer again after a quarter of an hour, for one asset after the other', () => {
+    const assets = memory(), both = [target(0), target(1)], peers = ['a', 'b', 'busy'];
+    const next = (connected = peers) => planned(assets, peers, both, connected);
+    for (const asset of both) missing(assets, 4 * HOUR, asset, ['a', 'b']);
+    next(); assets.noteAsked(target(0), 'busy'); clock.now += 1; assets.noteAsked(target(1), 'busy');
+    clock.now += UNDECIDED_PAUSE - 1; expect(next()).toEqual([]);
+    clock.now += 1; expect(next()).toEqual(['0 busy']);
+    assets.noteAsked(target(0), 'busy'); expect(next()).toEqual([]);
+    // Another peer's answer changes nothing for it.
+    ask(assets, target(0), 'b'); expect(next()).toEqual([]);
+    clock.now += UNDECIDED_PAUSE; expect(next()).toEqual(['1 busy']);
     // It answers for one asset: the other one need not wait.
-    assets.noteMissing(target(0), 'busy'); expect(resting()).toEqual([true, false]);
-    assets.noteAsked(target(1), 'busy'); expect(resting()).toEqual([true, true]);
-    assets.noteConnected('graph', peers); assets.noteAsked(target(1), 'busy');
-    assets.noteConnected('graph', peers); expect(resting()).toEqual([true, true]);
-    assets.noteConnected('graph', ['a']); assets.noteConnected('graph', peers); expect(resting()).toEqual([true, false]);
-    assets.endPauses('other'); expect(resting()).toEqual([true, false]);
-    assets.endPauses('graph'); expect(resting()).toEqual([false, false]);
-    expect(assets.duringPause(target(0), peers)).toBeUndefined();
-  });
-
-  it('waits for a curator that was never asked only while it is connected', () => {
-    const assets = memory(['curator']);
-    missing(assets, 4 * HOUR);
-    expect(assets.rests(target(0), ['a'])).toBe(true);
-    expect(assets.rests(target(0), ['a', 'curator'])).toBe(false);
-    ask(assets, target(0), 'curator');
-    expect(assets.rests(target(0), ['a', 'curator'])).toBe(true);
+    ask(assets, target(1), 'busy'); expect(next()).toEqual(['0 busy']);
+    assets.noteAsked(target(0), 'busy'); expect(next()).toEqual([]);
+    // A pass sees that it is connected again.
+    expect(next(['a'])).toEqual([]); expect(next()).toEqual(['0 busy']);
   });
 
   it('forgets an updated asset, a graph, everything, and the oldest beyond its bound', () => {
-    const assets = memory([], 3);
+    const assets = memory(3);
     const all = [target(0), target(1), target(0, 'other')];
-    const resting = () => all.map((asset) => assets.rests(asset, []));
+    const resting = () => all.map((asset) => assets.rests(asset));
     const fill = () => { for (const asset of all) missing(assets, 4 * HOUR, asset); };
     fill(); expect(resting()).toEqual([true, true, true]);
     assets.wake('ual-1'); expect(resting()).toEqual([true, false, true]);
@@ -457,7 +521,7 @@ describe('the memory of missing assets', () => {
     const assets = memory();
     const row = (predicate: string, object: string) => ({ graph: 'g', subject: 'head', predicate, object });
     const kaUal = 'http://dkg.io/ontology/kaUal';
-    const resting = () => [0, 1].map((ordinal) => assets.rests(target(ordinal), []));
+    const resting = () => [0, 1].map((ordinal) => assets.rests(target(ordinal)));
     const fill = () => { for (const ordinal of [0, 1]) missing(assets, 4 * HOUR, target(ordinal)); };
     fill(); expect(resting()).toEqual([true, true]);
     assets.noteStored({ removals: [{ graph: 'g', subject: 'ual-0' }] });
@@ -468,10 +532,10 @@ describe('the memory of missing assets', () => {
     // Some writers put the UAL in angle brackets.
     fill(); assets.noteStored({ quads: [row(kaUal, '<UAL-1>')] }); expect(resting()).toEqual([true, false]);
     fill(); assets.noteStored({ quads: [row(kaUal, 'ual-0')] });
-    // An hour after the last look for that reason. Nobody is asked, and the pause goes on.
+    // An hour after the last look for that reason. Nobody is asked.
     expect(resting()).toEqual([true, true]);
     clock.now += HOUR; expect(resting()).toEqual([false, true]);
-    expect(assets.duringPause(target(0), ['a', 'new'])).toEqual([]);
+    expect(assets.plannedPeers(target(0), ['a', 'new'])).toEqual([]);
     expect(resting()).toEqual([true, true]);
     fill(); assets.noteStored({ quads: [row('p', 'o')], removals: [{ graph: 'g', subject: 'ual-1' }] });
     clock.now += HOUR;
@@ -484,20 +548,19 @@ describe('the memory of missing assets', () => {
     assets.noteAsked(target(0), 'b');
     assets.noteStored({ quads: [{ graph: 'g', subject: 'head', predicate: 'http://dkg.io/ontology/kaUal', object: 'ual-0' }] });
     assets.noteMissing(target(0), 'b');
-    expect(assets.noteRoundOver(target(0))).toBe(true);
-    expect(assets.rests(target(0), [])).toBe(false);
+    expect(assets.rests(target(0))).toBe(false);
     ask(assets, target(0), 'b');
-    expect(assets.rests(target(0), [])).toBe(true);
+    expect(assets.rests(target(0))).toBe(true);
   });
 
   it('keeps its room for missing assets when many others are fetched', () => {
-    const assets = memory([], 3);
+    const assets = memory(3);
     missing(assets, 4 * HOUR);
     for (let ordinal = 1; ordinal <= 20; ordinal += 1) {
       assets.noteAsked(target(ordinal), 'a');
-      assets.forget(target(ordinal));
+      assets.noteFound(target(ordinal), 'a', false);
     }
-    expect(assets.rests(target(0), [])).toBe(true);
+    expect(assets.rests(target(0))).toBe(true);
   });
 
   it('hears of each store write that may have changed something', () => {
