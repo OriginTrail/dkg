@@ -3,6 +3,7 @@ import { Logger, createOperationContext } from '@origintrail-official/dkg-core';
 import type { ContextGraphWritePreflightProbe } from '@origintrail-official/dkg-agent';
 import { classifyWritePreflightFailure } from '@origintrail-official/dkg-agent/write-preflight-attribution';
 import { sanitizeWritePreflightFailures, type WritePreflightDiagnosticFailure } from './write-preflight-attribution.js';
+import { contextGraphCatchupAdmittedPublic } from './context-graph-catchup-progress.js';
 import { canProbeWritePreflight, probeWritePreflight, type CoalescingProbeAgent } from './write-preflight-coalescing.js';
 
 function hasActiveSyncedSubscription(probe: ContextGraphWritePreflightProbe): boolean {
@@ -90,6 +91,53 @@ function exactProbeIsStaleSubscription(probe: ContextGraphWritePreflightProbe): 
     !probe.exists &&
     !probe.hasLocalContent
   );
+}
+
+/** Whether the id starts with its owner's wallet address (`0x…/name`). */
+export function isWalletScopedContextGraphId(id: string): boolean {
+  return /^0x[0-9a-fA-F]{40}\//.test(id);
+}
+
+/** What the agent knows in memory of a graph whose definition its store may lack. */
+export interface SubscribedGraphKnowledge {
+  /** The access policy this node accepted from the graph's owner or from the chain, or null while it accepted none. */
+  readAcceptedRfc64CatalogAccessPolicyV1?(contextGraphId: string): 'public' | 'private' | null;
+  /** What to tell about an id that is not the graph's own name (its on-chain name hash); null for a name. */
+  describeContextGraphIdentity?(contextGraphId: string): object | null;
+  /** Whether the graph's curator sends the definition, because a local agent asked to join; `unknown` when that could not be read. */
+  awaitsCuratorDefinitionV1?(contextGraphId: string): Promise<boolean | 'unknown'>;
+}
+
+/**
+ * Whether this node is subscribed to a public graph and only lacks its
+ * definition: "not writable yet", where a subscription that is really stale,
+ * or an id nobody has heard of, stays an unknown graph. Three facts, none of
+ * which reads the store or the chain once more:
+ *  - the store answered, and holds no definition of the graph;
+ *  - the subscription is live now. A row that is only persisted is dormant:
+ *    nothing brings its definition;
+ *  - the graph is proven public: this node accepted a public policy for it,
+ *    or its catch-up was admitted to it as a public graph. That proof is also
+ *    what allows any caller to be told that the graph is known here. A graph
+ *    that is private, or whose policy is unknown, is answered as before.
+ * A graph known only by its name hash is left out: no definition is ever
+ * stored under the hash, so asking again would not help. So is a graph without
+ * a wallet address in front whose definition comes from its curator: this node
+ * never fetches that one itself. That is asked last: it may read the store.
+ */
+async function awaitsDefinition(
+  agent: SubscribedGraphKnowledge,
+  contextGraphId: string,
+  probe: ContextGraphWritePreflightProbe,
+): Promise<boolean> {
+  return probe.storeAvailable
+    && probe.exists === false
+    && probe.accessPolicy !== 'private'
+    && probe.inMemorySubscription?.subscribed === true
+    && (agent.readAcceptedRfc64CatalogAccessPolicyV1?.(contextGraphId)
+      ?? (contextGraphCatchupAdmittedPublic(contextGraphId) ? 'public' : null)) === 'public'
+    && (agent.describeContextGraphIdentity?.(contextGraphId) ?? null) === null
+    && !(!isWalletScopedContextGraphId(contextGraphId) && await agent.awaitsCuratorDefinitionV1?.(contextGraphId) === true);
 }
 
 const writePreflightRescueLog = new Logger('daemon-http');
@@ -182,7 +230,7 @@ export async function rescueWriteTargetWithoutStore(
 type ExactPreflightDecision =
   | { kind: "accept" }
   | { kind: "rejectUnknown" }
-  | { kind: "rejectNonWritable" }
+  | { kind: "rejectNonWritable"; undescribed?: boolean }
   | { kind: "validationUnavailable"; errorMessage: string; attribution: WritePreflightDiagnosticFailure[] }
   | { kind: "unavailableWithRescue"; errorMessage: string; attribution: WritePreflightDiagnosticFailure[] }
   | { kind: "listFallback" }
@@ -197,7 +245,7 @@ type ExactPreflightDecision =
  * Deliberately takes no `ServerResponse` — HTTP responses stay with the caller.
  */
 export async function evaluateExactWritePreflight(
-  agent: Partial<CoalescingProbeAgent>,
+  agent: Partial<CoalescingProbeAgent> & SubscribedGraphKnowledge,
   candidateId: string,
   opts: {
     callerAgentAddress: string | null;
@@ -215,6 +263,8 @@ export async function evaluateExactWritePreflight(
     isBareCandidateId,
     allowLocalExactFallback,
   } = opts;
+  // The guard below narrows `agent` to its probe.
+  const knowledge: SubscribedGraphKnowledge = agent;
   if (!canProbeWritePreflight(agent)) {
     // Compatibility for narrow providers that do not expose the exact point
     // capability. Production agents do expose it; their canonical path below
@@ -251,6 +301,13 @@ export async function evaluateExactWritePreflight(
       return isBareCandidateId
         ? { kind: "listUnavailable", errorMessage, attribution }
         : { kind: "unavailableWithRescue", errorMessage, attribution };
+    }
+    // Subscribed, public, and only the definition is missing: known, and not
+    // writable yet. Under a bare id, content alone still makes it writable
+    // (the list leg below).
+    if (!(isBareCandidateId && probe.hasLocalContent === true)
+      && await awaitsDefinition(knowledge, candidateId, probe)) {
+      return { kind: "rejectNonWritable", undescribed: true };
     }
     // Store answered definitively — a deny-ish verdict is authoritative. Bare
     // ids defer (the list leg may resolve the name); qualified ids reject now.
