@@ -1,0 +1,2 @@
+run fingerprints 300 bash devnet/qa/fingerprints.sh
+run hermes 600 bash devnet/qa/hermes.sh
