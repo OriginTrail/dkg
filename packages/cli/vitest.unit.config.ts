@@ -212,6 +212,7 @@ export default defineConfig({
           // (#3251). Agent double and stub runner; no hardhat.
           'test/context-graph-activation-catchup.test.ts',
           'test/context-graph-activation-committed.test.ts',
+          'test/synced-graph-missing-definition.test.ts',
       'test/context-graph-activation-provisional.test.ts',
           // A write into a graph this node is still catching up waits for the
           // catch-up, bounded; a restarted owner's first write into its own
