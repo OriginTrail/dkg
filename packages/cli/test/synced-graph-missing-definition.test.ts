@@ -244,6 +244,26 @@ describe('the definition of a graph that counts as synced', () => {
     expect(logs).toEqual(said);
   });
 
+  it('is looked for again when the store could not say whether it is there', async () => {
+    const member = node();
+    const readStore = vi.spyOn(member.agent as any, 'getExplicitAccessPolicy')
+      .mockRejectedValueOnce(new Error('store query timed out'));
+    member.restore({ ...SYNCED });
+
+    start(member.agent);
+    await waitUntil(() => (armed.length === 1 ? true : undefined), 'the next look');
+
+    expect(member.pulls).toEqual([]);
+    expect(armed[0]!.delayMs).toBe(ACTIVATION_ADMISSION_RETRY_DELAYS_MS[0]);
+    expect(logs.some((line) => line.includes(CG) && line.includes('store query timed out'))).toBe(true);
+
+    armed.shift()!.callback();
+    await waitUntil(() => (member.pulls.length === 1 ? true : undefined), 'the definition');
+    await settled();
+    expect(readStore).toHaveBeenCalledTimes(2);
+    expect(armed).toEqual([]);
+  });
+
   it('is given up after the last repeat, and the log says what brings it', async () => {
     const member = node();
     member.state.outcome = 'not-found';
