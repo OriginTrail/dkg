@@ -316,8 +316,10 @@ describe('Context Graph names read in one request', () => {
     const c = chain(graphs);
     for (const endpoint of c.endpoints.slice(0, 2)) endpoint.togetherHighWater = BigInt(graphs - 1);
 
-    await expect(c.adapter.resolveContextGraphIdByNameHash(NAME_HASH))
-      .rejects.toThrow(new RegExp(`the registry went back below current slot ${graphs}, or an RPC backend is behind`));
+    await expect(c.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toMatchObject({
+      code: 'CONTEXT_GRAPH_NAME_HASH_OVERTAKEN',
+      message: expect.stringMatching(new RegExp(`the registry went back below current slot ${graphs}, or an RPC backend is behind`)),
+    });
     expect(c.requests.single).toEqual([]);
     expect(c.scan).not.toHaveBeenCalled();
     expect(c.fence.currentSlotRevision).toBe(0);
