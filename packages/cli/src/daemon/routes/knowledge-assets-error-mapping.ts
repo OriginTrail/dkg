@@ -310,6 +310,19 @@ function classifyAssertionErrorBody(e: any): AssertionFailureResponse {
   return { status: invalid ? 400 : 500, body: { error: msg } };
 }
 
+/**
+ * For a route with an answer of its own, such as EPCIS capture: whether the
+ * knowledge-asset write routes answer `e` as a retryable 503, and the
+ * `Retry-After` they send with it.
+ */
+export function classifyRetryableUnavailable(e: unknown): { headers?: Record<string, string> } | undefined {
+  if (isRetryableContextGraphAuthorityUnavailableError(e)) {
+    return { headers: { 'Retry-After': PUBLISH_AUTHORITY_RETRY_AFTER_SECONDS } };
+  }
+  const { status, body, headers } = classifyAssertionError(e);
+  return status === 503 && body.retryable === true ? { headers } : undefined;
+}
+
 export function respondAssertionError(res: RequestContext["res"], e: any, context?: PromoteRecoveryContext): void {
   const failure = classifyAssertionError(e, context);
   jsonResponse(res, failure.status, failure.body, undefined, failure.headers);

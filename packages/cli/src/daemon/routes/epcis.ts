@@ -320,6 +320,7 @@ import {
 } from '../local-agents.js';
 
 import { actorFromRequestContext, type RequestContext } from './context.js';
+import { classifyRetryableUnavailable } from './knowledge-assets-error-mapping.js';
 
 type ResolveOk<T> = { ok: true; value: T };
 type ResolveErr = { ok: false; status: number; body: object };
@@ -587,10 +588,12 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
       if (code === "OVERSIZED_RDF_LITERAL") {
         return jsonResponse(res, 400, oversizedRdfLiteralResponseBody(err));
       }
+      const retry = classifyRetryableUnavailable(err);
       return jsonResponse(res, 503, {
         error: "EnqueueFailed",
         message: err instanceof Error ? err.message : String(err),
-      });
+        ...(retry ? { retryable: true } : {}),
+      }, undefined, retry?.headers);
     }
   }
 }

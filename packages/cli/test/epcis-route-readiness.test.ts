@@ -4,7 +4,8 @@ import type { ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { contextGraphDataUri, contextGraphPrivateUri, contextGraphSharedMemoryUri, contextGraphSubGraphPrivateUri, contextGraphSubGraphUri, contextGraphVerifiableMemoryUri } from '@origintrail-official/dkg-core';
 import { DKGQueryEngine, type QueryOptions } from '@origintrail-official/dkg-query';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, StoreOperationTimeoutError, StoreSchedulerBusyError, type Quad } from '@origintrail-official/dkg-storage';
+import { createPromoteRetryableFailure, SubGraphLookupUnavailableError } from '@origintrail-official/dkg-publisher';
 import { handleEpcisRoutes } from '../src/daemon/routes/epcis.js';
 import { createRequestActor, type RequestContext, type RequestContextInputFields } from '../src/daemon/routes/context.js';
 import { resolveRfc64PublicCatalogActivation, resolveRfc64PublicCatalogActivationChainIdentityV1 } from '../src/config.js';
@@ -237,6 +238,39 @@ describe('EPCIS async capture publisher readiness', () => {
     expect(responseBody(ctx)).toMatchObject({
       error: 'PublisherDisabled',
     });
+  });
+
+  async function captureFailingWith(failure: unknown) {
+    const ctx = createContext({
+      req: createRequest({ epcisDocument: VALID_OBJECT_EVENT_DOC }),
+      agent: { publishAsync: async () => { throw failure; } } as unknown as RequestContext['agent'],
+      publisherState: readyPublisherState(),
+    });
+    await handleEpcisRoutes(ctx);
+    const { headers } = ctx.res as unknown as { headers?: Record<string, string> };
+    return { status: ctx.res.statusCode, retryAfter: headers?.['Retry-After'], body: responseBody(ctx) };
+  }
+
+  it.each([
+    ['a busy store', new StoreSchedulerBusyError('queue_full', 'normal', 'insert'), '1'],
+    ['a store operation past its deadline', new StoreOperationTimeoutError({ backend: 'blazegraph', operation: 'insert', outcome: 'indeterminate', storeOperation: 'insert' }), '1'],
+    ['a sub-graph still being looked up', new SubGraphLookupUnavailableError('epcis-test', 'events'), '30'],
+    ['a share prerequisite that could not be read', createPromoteRetryableFailure(new Error('recipient authority unavailable')), '1'],
+    ['a graph authority that could not be read', Object.assign(new Error('authority circuit is open'), { code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', reason: 'authority-circuit-open' }), '1'],
+  ])('says that a capture refused by %s can be sent again', async (_case, failure, retryAfter) => {
+    const answer = await captureFailingWith(failure);
+
+    expect(answer.status).toBe(503);
+    expect(answer.body).toEqual({ error: 'EnqueueFailed', message: failure.message, retryable: true });
+    expect(answer.retryAfter).toBe(retryAfter);
+  });
+
+  it('promises no retry for a capture that failed for an unknown reason', async () => {
+    const answer = await captureFailingWith(new Error('something broke'));
+
+    expect(answer.status).toBe(503);
+    expect(answer.body).toEqual({ error: 'EnqueueFailed', message: 'something broke' });
+    expect(answer.retryAfter).toBeUndefined();
   });
 
   it('stamps the AUTHENTICATED submitter as the admission owner, and the client cannot forge it', async () => {
