@@ -215,6 +215,42 @@ describe("ChatTurnWriter", () => {
 
 
     for (const hookName of ["onBeforeReset", "onBeforeCompaction"] as const) {
+      it(`${hookName} clears every owner's ordered ticket and preserves both exact turns across restart`, async () => {
+        const ctx = { channelId: "telegram", sessionKey: "shared" };
+        const owners = ["0x" + "aa".repeat(20), "0x" + "bb".repeat(20)];
+        const tickets = () => {
+          const disk = JSON.parse(fs.readFileSync(path.join(stateDir, "dkg-adapter", "chat-turn-watermarks.json"), "utf-8"));
+          return owners.map(owner => disk[`agent:${owner}:openclaw:transcript:shared`].m.__external_ordered_turns__);
+        };
+        for (const [i, agentAddress] of owners.entries()) {
+          await writer.markExternalTurnPersistedDurable({
+            sessionKey: ctx.sessionKey, agentAddress, turnId: `turn-${i}`, user: `private-${i}`, assistant: "reply",
+          });
+        }
+        expect(tickets()).toEqual([1, 1]);
+        await writer[hookName](ctx);
+        expect(tickets()).toEqual([undefined, undefined]);
+        const restarted = new ChatTurnWriter({ client: mockClient, logger: mockLogger, stateDir });
+        const pair = (content: string, id?: string) => [
+          { role: "user" as const, content, ...(id ? { context: { Provider: "dkg-ui", DkgTurnId: id } } : {}) },
+          { role: "assistant" as const, content: "reply" },
+        ];
+        // Seed past the cold-start clamp, then replay the shared transcript.
+        const run = async (messages: ReturnType<typeof pair>) => {
+          await restarted.onAgentEnd({ sessionId: "test", messages }, ctx);
+          await restarted.flush();
+        };
+        await run(pair("seed"));
+        mockClient.storeChatTurn.mockClear();
+        await run([
+          ...pair("seed"), ...pair("unrelated"), ...pair("private-0", "turn-0"),
+          ...pair("private-1", "turn-1"), ...pair("live"),
+        ]);
+        expect(mockClient.storeChatTurn.mock.calls.map(call => call[1])).toEqual(["unrelated", "live"]);
+        restarted.flushSync();
+        expect(tickets()).toEqual([undefined, undefined]);
+      });
+
       it(`T99 - ${hookName} preserves durable external markers for replay dedupe`, async () => {
         const turnId = `node-ui-corr-${hookName}`;
         await writer.markExternalTurnPersistedDurable({
@@ -343,8 +379,19 @@ describe("ChatTurnWriter", () => {
     });
 
 
-    it("T84 — external markers are correlation-bound, not content-only", async () => {
+    it.each([
+      { scope: "legacy" },
+      { scope: "one agent", agentAddress: "0x" + "bc".repeat(20) },
+      { scope: "two agents", agentAddress: "0x" + "bc".repeat(20), earlierOwner: "0x" + "aa".repeat(20) },
+    ])("T84 — a later exact marker preserves the earlier identical pair ($scope)", async ({ agentAddress, earlierOwner }) => {
+      if (earlierOwner) {
+        await writer.markExternalTurnPersistedDurable({
+          agentAddress: earlierOwner, sessionKey: "agent:main:main",
+          turnId: "unrelated", user: "same question", assistant: "same answer",
+        });
+      }
       await writer.markExternalTurnPersistedDurable({
+        agentAddress,
         sessionKey: "agent:main:main",
         turnId: "node-ui-corr-2",
         user: "same question",
@@ -357,17 +404,17 @@ describe("ChatTurnWriter", () => {
       // for both same-content pairs (cold-start clamp would otherwise
       // discard the first pair entirely, defeating this test's
       // verification that markers are correlation-bound, not content-only).
-      restarted.onAgentEnd({
+      await restarted.onAgentEnd({
         sessionId: "seed",
         messages: [
           { role: "user", content: "__seed__" },
           { role: "assistant", content: "__seed__reply__" },
         ],
       }, { channelId: "telegram", sessionKey: "agent:main:main" });
-      await flushMicrotasks();
+      await restarted.flush();
       mockClient.storeChatTurn.mockClear();
 
-      restarted.onAgentEnd({
+      await restarted.onAgentEnd({
         sessionId: "test",
         messages: [
           { role: "user", content: "__seed__" },              // saved
@@ -378,7 +425,7 @@ describe("ChatTurnWriter", () => {
           { role: "assistant", content: "same answer" },
         ],
       }, { channelId: "telegram", sessionKey: "agent:main:main" });
-      await flushMicrotasks();
+      await restarted.flush();
 
       expect(mockClient.storeChatTurn).toHaveBeenCalledTimes(1);
       expect(mockClient.storeChatTurn.mock.calls[0][1]).toBe("same question");
@@ -397,6 +444,11 @@ describe("ChatTurnWriter", () => {
       expect(mockClient.storeChatTurn.mock.calls[0][3]).toEqual({ turnId: expectedFirstPairTurnId });
       expect(mockClient.storeChatTurn.mock.calls[0][3]).not.toEqual({ turnId: skippedSecondPairTurnId });
       restarted.flushSync();
+      if (earlierOwner) {
+        const disk = JSON.parse(fs.readFileSync(path.join(stateDir, "dkg-adapter", "chat-turn-watermarks.json"), "utf-8"));
+        const key = `agent:${earlierOwner}:openclaw:transcript:agent%3Amain%3Amain`;
+        expect(disk[key].m.__external_ordered_turns__).toBe(1);
+      }
     });
 
 
