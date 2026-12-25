@@ -983,6 +983,23 @@ describe('blue-green checkForUpdate', () => {
     expect(swapIdx).toBeGreaterThan(writeIdx);
   });
 
+  it('an update that was switched to but not recorded is recorded, not installed again', async () => {
+    mockActiveSlot = 'b';
+    mockGitUpdateReadFile('aaa111');
+    const readOther = readFileImpl;
+    readFileImpl = async (path: any) => (String(path).endsWith('.update-pending.json')
+      ? JSON.stringify({ target: 'b', commit: 'bbb222', version: '9.0.1', ref: 'main', createdAt: '2026-01-01T00:00:00.000Z' })
+      : readOther(path));
+    makeFetchOk('bbb222');
+
+    expect(await performUpdate(AU, () => {})).toBe(false);
+
+    const recorded = writeFileCalls.filter((c) => String(c[0]).includes('.current-')).map((c) => c[1]);
+    expect(recorded).toEqual(['bbb222', '9.0.1']);
+    expect(getExecFileCalls()).toEqual([]);
+    expect(swapSlotCalls).toEqual([]);
+  });
+
   it('clears pending file if swap fails', async () => {
     const oldCommit = 'old-sha-111';
     const newCommit = 'new-sha-222';
