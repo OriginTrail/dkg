@@ -591,13 +591,15 @@ describe('the Marketplace Context Graph at boot', () => {
     let state: string | undefined;
     let status = 'confirmed';
     let confirmedBefore = false;
+    let vmCurrentAssertion: string | undefined;
     const step = (name: string) => vi.fn(async (...args: unknown[]) => { steps.push(`${name}${args[2] === 'swm' || args[2] === 'vm' ? `:${args[2]}` : ''}`); });
     const node = {
       assertion: {
-        history: vi.fn(async () => (state === undefined ? null : { state })),
+        history: vi.fn(async () => (state === undefined ? null : { state, reservedUal: 'did:dkg:test/offer-a', vmCurrentAssertion })),
         pullFrom: step('pullFrom'), reopenEmpty: step('reopenEmpty'), discard: step('discard'), create: step('create'), write: step('write'), promote: step('promote'),
       },
       finishConfirmedPublish: vi.fn(async () => confirmedBefore),
+      settleOpenPublish: vi.fn(async () => false),
       publishFromFinalizedAssertion: vi.fn(async () => ({ status, kaId: 42n })),
       recoverRfc64ConfirmedCatalogObligationV1: vi.fn(async () => undefined),
     };
@@ -627,6 +629,19 @@ describe('the Marketplace Context Graph at boot', () => {
     expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
     expect(steps).toEqual(['reopenEmpty', 'discard', 'create', 'write', 'promote']);
     expect(node.finishConfirmedPublish).toHaveBeenLastCalledWith('graph', 'offer-a');
+    // Shared, and its open transaction is recorded now: the asset is read again, and reopened like a published one.
+    [confirmedBefore, steps.length] = [false, 0];
+    node.settleOpenPublish.mockImplementationOnce(async () => { state = 'published'; return true; });
+    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
+    expect(steps).toEqual(['reopenEmpty', 'discard', 'create', 'write', 'promote']);
+    expect(node.settleOpenPublish).toHaveBeenLastCalledWith('did:dkg:test/offer-a');
+    // Still open: the offer keeps its content. A published version has nothing open to wait for.
+    [state, steps.length] = ['promoted', 0];
+    node.settleOpenPublish.mockRejectedValue(Object.assign(new Error('not confirmed yet'), { code: 'RPC_TIMEOUT' }));
+    await expect(assets.publish('offer-a', quads)).rejects.toMatchObject({ code: 'RPC_TIMEOUT' });
+    expect(steps).toEqual([]);
+    vmCurrentAssertion = 'ab'.repeat(32);
+    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
     expect(node.assertion.write).toHaveBeenLastCalledWith('graph', 'offer-a', quads);
     status = 'tentative';
     await expect(assets.publish('offer-a', quads)).rejects.toThrow(/not confirmed on chain \(tentative\)/);
