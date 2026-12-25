@@ -507,6 +507,7 @@ export {
   type PromoteFailureDisposition,
   type PromoteReplaySafeErrorDiagnostic,
 } from './promote-replay-safety.js';
+export { getPromoteSwmCommit } from './promote-swm-commit-evidence.js';
 export { type LegacyWmMigrationResult } from './legacy-wm-migration.js';
 export {
   AsyncLiftRunner,
