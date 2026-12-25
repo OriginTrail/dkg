@@ -224,6 +224,7 @@ export default defineConfig({
       "test/vm-recovery-local-admission.test.ts",
       "test/vm-reconcile-read-authority-wait.test.ts",
       "test/vm-reconcile-local-rpc-refusal.test.ts",
+      "test/vm-reconcile-binding-refusal.test.ts",
       "test/vm-reconcile-overtaken-pass.test.ts",
       "test/unanswered-authority-read.test.ts",
       "test/unanswered-authority-recheck.test.ts",
@@ -479,6 +480,9 @@ export default defineConfig({
       // The sweep's unbound lane spaces graphs whose name the chain holds no id for.
       "test/vm-reconcile-absent-target-backoff.test.ts",
       "test/vm-reconcile-lifecycle-timer.test.ts",
+      "test/vm-reconcile-pass-head.test.ts",
+      "test/vm-reconcile-missed-asset.test.ts",
+      "test/vm-reconcile-pass-head-host.test.ts",
       // #2858 — refresh of confirmed VM copies after an on-chain KA update.
       "test/vm-refresh-after-update.test.ts",
       "test/vm-promotion-gate.test.ts",

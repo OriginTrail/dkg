@@ -23,7 +23,7 @@
  * index reader is stubbed.
  */
 import { describe, expect, it, vi } from 'vitest';
-import type { ContextGraphAuthoritySnapshot } from '@origintrail-official/dkg-chain';
+import { ChainRpcTransportError, type ContextGraphAuthoritySnapshot } from '@origintrail-official/dkg-chain';
 import {
   ContextGraphOnChainIdUnresolvedError,
   VmReconcileQueueClosedError,
@@ -53,6 +53,7 @@ interface VmReconcileTargetHost {
     lifecycleGeneration: number,
     signal?: AbortSignal,
   ): Promise<boolean>;
+  checkVmReconcileBinding(localCgId: string, target: unknown, generation: number, signal?: AbortSignal): Promise<boolean>;
 }
 
 function host(fixture: Fixture): VmReconcileTargetHost {
@@ -242,6 +243,53 @@ describe('resolveSelectedVmReconcileTarget failure-closed binding proof', () => 
 });
 
 describe('revalidateVmReconcileTarget subscription binding proof', () => {
+  it.each(['abort', 'rotation'])('ignores a failed read after %s', async end => {
+    const fixture = selectedFixture();
+    const target = reverseBoundTarget(fixture);
+    const controller = new AbortController();
+    installFinalizedIndex(fixture, async () => {
+      if (end === 'abort') controller.abort();
+      else fixture.agent.contextGraphBindingState.invalidate(LOCAL_ID);
+      throw new ChainRpcTransportError('RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'local refusal');
+    });
+    expect(await host(fixture).checkVmReconcileBinding(LOCAL_ID, target, 0, controller.signal)).toBe(false);
+  });
+
+  it.each(['RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'RPC_TIMEOUT'] as const)(
+    'rejects an unverified target and only parks a locally refused read (%s)', async (code) => {
+      const fixture = selectedFixture();
+      const target = reverseBoundTarget(fixture);
+      const failure = new ChainRpcTransportError(code, 'authority request failed');
+      installFinalizedIndex(fixture, async () => { throw failure; });
+      await expect(host(fixture).checkVmReconcileBinding(LOCAL_ID, target, 0)).rejects.toBe(failure);
+      await expect(host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0)).resolves.toBe(false);
+    },
+  );
+
+  it.each([true, false])('classifies selected-only legacy binding failure (local=%s)', async local => {
+    const fixture = selectedOnlyFixture();
+    const failure = local
+      ? new ChainRpcTransportError('RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'getBinding')
+      : new Error('endpoint failed');
+    fixture.resolveContextGraphIdByNameHash.mockResolvedValueOnce(ON_CHAIN_ID).mockRejectedValueOnce(failure);
+    const target = await host(fixture).resolveSelectedVmReconcileTarget(LOCAL_ID, () => true);
+    await expect(host(fixture).checkVmReconcileBinding(LOCAL_ID, target, 0)).rejects.toBe(failure);
+    expect(fixture.resolveContextGraphIdByNameHash).toHaveBeenCalledTimes(2);
+  });
+
+  it('rechecks the reverse binding on the legacy reader and reports its local refusal', async () => {
+    const fixture = selectedFixture();
+    const target = reverseBoundTarget(fixture);
+    const refused = new ChainRpcTransportError('RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'getBinding');
+    const read = vi.fn().mockRejectedValueOnce(refused).mockResolvedValue({
+      provenance: 'reverse-name-hash', onChainId: target.onChainId, nameHash: target.nameHash,
+    });
+    Object.assign(fixture.agent, { resolveCurrentNameHashContextGraphBinding: read });
+    await expect(host(fixture).checkVmReconcileBinding(LOCAL_ID, target, 0)).rejects.toBe(refused);
+    await expect(host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0)).resolves.toBe(true);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
   it('re-proves an authoritative binding locally, without reading the finalized index', async () => {
     const fixture = selectedFixture();
     const cursor = createCursorState(0);
