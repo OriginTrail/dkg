@@ -81,6 +81,9 @@ UI_LOGFILE="$DEVNET_DIR/node-ui.log"
 # stay on the same config -- a split would compile with one solc but execute on
 # another hardfork -- so the path is defined ONCE here and reused by both.
 HARDHAT_CONFIG="hardhat.devnet.config.ts"
+# The PID of the Hardhat node this run of the script has started. It stays empty
+# when the chain was already running: other processes may be using that one.
+HARDHAT_STARTED_PID=""
 NUM_OP_WALLETS=3
 # Hardhat block interval (ms). Without interval mining, Hardhat only mines
 # when a tx arrives → block.number / block.timestamp freeze the moment the
@@ -286,6 +289,7 @@ start_hardhat() {
       process.stdout.write(String(child.pid) + "\n");
     ')
   echo "$hh_pid" > "$pidfile"
+  HARDHAT_STARTED_PID="$hh_pid"
   log "Hardhat node started (PID $hh_pid)"
 
   # Wait for it to be ready
@@ -329,6 +333,57 @@ enable_hardhat_interval_mining() {
   fi
 }
 
+# The deploy command and nothing else, so that a caller can test how it ended
+# without switching `set -e` off for any other step.
+run_hardhat_deploy() {
+  RPC_LOCALHOST="http://127.0.0.1:$HARDHAT_PORT" \
+    npx hardhat deploy --network localhost --config "$HARDHAT_CONFIG" \
+    > "$DEVNET_DIR/hardhat/deploy.log" 2>&1
+}
+
+show_failed_deploy() {
+  log "ERROR: Contract deployment failed. Last lines of $DEVNET_DIR/hardhat/deploy.log:"
+  tail -30 "$DEVNET_DIR/hardhat/deploy.log" >&2
+}
+
+# Stops the node of HARDHAT_STARTED_PID and waits until the process has ended
+# and nothing accepts a connection on the port (curl's exit code 7).
+stop_started_hardhat() {
+  local i answer
+  kill "$HARDHAT_STARTED_PID" 2>/dev/null || true
+  for i in $(seq 1 30); do
+    answer=0
+    curl -s -m 1 -o /dev/null "http://127.0.0.1:$HARDHAT_PORT" || answer=$?
+    if [ "$answer" -eq 7 ] && ! kill -0 "$HARDHAT_STARTED_PID" 2>/dev/null; then
+      rm -f "$DEVNET_DIR/hardhat.pid"
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+# A failed deployment leaves some contracts on the chain, and another one there
+# would put them all at other addresses. So it is tried once more only when this
+# run has started the chain, and on a new chain.
+deploy_again_on_new_chain() {
+  show_failed_deploy
+  [ -n "$HARDHAT_STARTED_PID" ] || exit 1
+  log "Stopping the Hardhat node started just now (PID $HARDHAT_STARTED_PID) to deploy once more on a new one..."
+  if ! stop_started_hardhat; then
+    log "ERROR: Hardhat port $HARDHAT_PORT is still in use. Not deploying again."
+    exit 1
+  fi
+  mv "$DEVNET_DIR/hardhat/deploy.log" "$DEVNET_DIR/hardhat/deploy-1.log"
+  mv "$DEVNET_DIR/hardhat/node.log" "$DEVNET_DIR/hardhat/node-1.log"
+  log "Starting the chain again. The logs of the first attempt are deploy-1.log and node-1.log in $DEVNET_DIR/hardhat"
+  start_hardhat
+  if ! run_hardhat_deploy; then
+    show_failed_deploy
+    exit 1
+  fi
+}
+
 deploy_contracts() {
   local marker="$DEVNET_DIR/hardhat/deployed"
 
@@ -339,9 +394,9 @@ deploy_contracts() {
 
   log "Deploying contracts to local Hardhat node..."
   cd "$REPO_ROOT/packages/evm-module"
-  RPC_LOCALHOST="http://127.0.0.1:$HARDHAT_PORT" \
-    npx hardhat deploy --network localhost --config "$HARDHAT_CONFIG" \
-    > "$DEVNET_DIR/hardhat/deploy.log" 2>&1
+  if ! run_hardhat_deploy; then
+    deploy_again_on_new_chain
+  fi
 
   # Extract Hub address from deployment log
   local hub_addr
