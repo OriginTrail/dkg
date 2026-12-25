@@ -25,6 +25,7 @@ import {
 } from './helpers/native-gate1-fixture-values.js';
 import { createNativeGate1FixtureOwner } from './helpers/native-gate1-fixture.js';
 import {
+  ASSERTION_SEAL_PREDICATES,
   CONTEXT_GRAPH_SHARED_PROJECTION_ID_V1,
   assertAuthorCatalogRowV1,
   computeAuthorCatalogRowDigestV1,
@@ -43,9 +44,10 @@ import {
 } from '@origintrail-official/dkg-core';
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
-import { workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
+import { swmKaWriteLockKey, workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { assertNoOmittedAuthorSealsV1 } from '../src/internal/first-list-seals.js';
 import { produceSparseAuthorCatalogSuccessorV1 } from '../src/rfc64/author-catalog-producer.js';
 import {
   Rfc64PublicCatalogNativeReceiverV1,
@@ -215,6 +217,158 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
     if (sealRead.type !== 'bindings') throw new Error('stale seal query was not bindings');
     expect(sealRead.bindings).toHaveLength(1);
   }, 30_000);
+
+  it('takes the first list after registration when a share from before it was published in the meantime', async () => {
+    const fixture = await setupLiveReceiver();
+    const store = fixture.receiverStore;
+    const secondGraph = `${contextGraphWorkspaceGraphUri(CONTEXT_GRAPH_ID)}/${AUTHOR}/${SECOND_KA_NUMBER}`;
+    const { metaGraph, subject } = deriveCanonicalGraphScopedAuthorSealPlacementV1({
+      contextGraphId: CONTEXT_GRAPH_ID,
+      subGraphName: null,
+      authorAddress: AUTHOR,
+      assertionCoordinate: fixture.secondRowBundle.row.assertionCoordinate,
+    });
+    const secondSeal = () => store.query(`ASK { GRAPH <${metaGraph}> { <${subject}> ?p ?o } }`);
+    const governedHead = () => fixture.receiverPersistence.inventory.readAppliedCatalogHeadV1(
+      computeAuthorCatalogScopeDigestV1(fixture.governedScope),
+      AUTHOR,
+    );
+    await expect(fixture.synchronizeAny(fixture.multiAssetAnnouncement))
+      .resolves.toMatchObject({ inventoryRowCount: 2 });
+
+    // Its content is still here, so the author may not have carried it over yet: nothing is taken away.
+    await expect(fixture.synchronizeGoverned()).rejects.toMatchObject({
+      message: expect.stringContaining('omitted by the fetched exact head'),
+    });
+    expect(governedHead()).toBeNull();
+    await expect(store.hasGraph(secondGraph)).resolves.toBe(true);
+    await expect(secondSeal()).resolves.toMatchObject({ value: true });
+
+    // Publishing it retires the shared content and leaves the seal.
+    await store.dropGraph(secondGraph);
+    await expect(fixture.synchronizeGoverned())
+      .resolves.toMatchObject({ inventoryRowCount: 1, appliedHeadStatus: 'applied' });
+    expect(governedHead()).toMatchObject({ inventoryRowCount: '1' });
+    await expect(secondSeal()).resolves.toMatchObject({ value: false });
+    await expect(store.hasGraph(`${contextGraphWorkspaceGraphUri(CONTEXT_GRAPH_ID)}/${AUTHOR}/${KA_NUMBER}`))
+      .resolves.toBe(true);
+  }, 30_000);
+
+  it.each([
+    ['is applied', false],
+    ['is taken back', true],
+  ])('keeps content that arrives for an ended share while the first list after registration %s', async (_case, refused) => {
+    const fixture = await setupLiveReceiver();
+    const store = fixture.receiverStore;
+    const secondGraph = `${contextGraphWorkspaceGraphUri(CONTEXT_GRAPH_ID)}/${AUTHOR}/${SECOND_KA_NUMBER}`;
+    const { metaGraph, subject } = deriveCanonicalGraphScopedAuthorSealPlacementV1({
+      contextGraphId: CONTEXT_GRAPH_ID,
+      subGraphName: null,
+      authorAddress: AUTHOR,
+      assertionCoordinate: fixture.secondRowBundle.row.assertionCoordinate,
+    });
+    const secondSeal = () => store.query(`ASK { GRAPH <${metaGraph}> { <${subject}> ?p ?o } }`);
+    await fixture.synchronizeAny(fixture.multiAssetAnnouncement);
+    const content = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${secondGraph}> { ?s ?p ?o } }`);
+    if (content.type !== 'quads') throw new Error('shared content query was not quads');
+    expect(content.quads.length).toBeGreaterThan(0);
+    await store.dropGraph(secondGraph);
+
+    const arrive = () => store.insert(content.quads.map((quad) => ({ ...quad, graph: secondGraph })));
+    if (refused) {
+      const receiver = fixture.createReceiver(fixture.receiverPersistence.inventory,
+        undefined, undefined, undefined, async () => {
+          await expect(secondSeal()).resolves.toMatchObject({ value: false });
+          await arrive();
+          throw new Error('the new list is refused');
+        });
+      await expect(fixture.synchronizeGoverned(receiver)).rejects.toMatchObject({
+        message: expect.stringContaining('rejected the exact activated inventory'),
+      });
+    } else {
+      // A copy to sign for writes its content first: here right after the receiver has seen none.
+      const hasGraph = store.hasGraph.bind(store);
+      let arrived = false;
+      vi.spyOn(store, 'hasGraph').mockImplementation(async (graph, options) => {
+        const present = await hasGraph(graph, options);
+        if (graph === secondGraph && !arrived) {
+          arrived = true;
+          await arrive();
+        }
+        return present;
+      });
+      await expect(fixture.synchronizeGoverned())
+        .resolves.toMatchObject({ inventoryRowCount: 1, appliedHeadStatus: 'applied' });
+      expect(arrived).toBe(true);
+    }
+    await expect(store.countQuads(secondGraph)).resolves.toBe(content.quads.length);
+    await expect(secondSeal()).resolves.toMatchObject({ value: true });
+  }, 30_000);
+
+  it.each([
+    ['is applied', false],
+    ['is taken back', true],
+  ])('leaves the seal of another share alone that arrives while the first list after registration %s', async (_case, refused) => {
+    const fixture = await setupLiveReceiver();
+    const store = fixture.receiverStore;
+    const secondGraph = `${contextGraphWorkspaceGraphUri(CONTEXT_GRAPH_ID)}/${AUTHOR}/${SECOND_KA_NUMBER}`;
+    const { metaGraph, subject } = deriveCanonicalGraphScopedAuthorSealPlacementV1({
+      contextGraphId: CONTEXT_GRAPH_ID,
+      subGraphName: null,
+      authorAddress: AUTHOR,
+      assertionCoordinate: fixture.secondRowBundle.row.assertionCoordinate,
+    });
+    const seal = async () => {
+      const found = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${metaGraph}> { ?s ?p ?o FILTER(?s = <${subject}>) } }`);
+      if (found.type !== 'quads') throw new Error('seal query was not quads');
+      return found.quads.map(({ predicate, object }) => `${predicate} ${object}`).sort();
+    };
+    await fixture.synchronizeAny(fixture.multiAssetAnnouncement);
+    await store.dropGraph(secondGraph);
+    const time = ASSERTION_SEAL_PREDICATES.ASSERTION_FINALIZED_AT;
+    const other = (await seal()).map((row) => (row.startsWith(time)
+      ? `${time} "2026-12-25T18:00:00.123Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>` : row)).sort();
+    expect(other).not.toEqual(await seal());
+    const arrive = async () => {
+      await store.deleteByPattern({ graph: metaGraph, subject });
+      await store.insert(other.map((row) => {
+        const [predicate] = row.split(' ', 1);
+        return { subject, predicate: predicate!, object: row.slice(predicate!.length + 1), graph: metaGraph };
+      }));
+    };
+    if (!refused) {
+      // Right after the receiver has seen that the ended share has no content here.
+      const hasGraph = store.hasGraph.bind(store);
+      vi.spyOn(store, 'hasGraph').mockImplementation(async (graph, options) => {
+        if (graph === secondGraph) await arrive();
+        return hasGraph(graph, options);
+      });
+    }
+    const synchronized = fixture.synchronizeGoverned(fixture.createReceiver(fixture.receiverPersistence.inventory,
+      undefined, undefined, undefined, refused ? async () => {
+        await arrive();
+        throw new Error('the new list is refused');
+      } : undefined));
+    if (refused) await expect(synchronized).rejects.toThrow();
+    else await expect(synchronized).resolves.toMatchObject({ inventoryRowCount: 1, appliedHeadStatus: 'applied' });
+    await expect(seal()).resolves.toEqual(other);
+  }, 30_000);
+
+  it('checks as many seals as a first list and the ended rows before it have together', async () => {
+    const store = new OxigraphStore();
+    const scope = { contextGraphId: CONTEXT_GRAPH_ID, subGraphName: null, authorAddress: AUTHOR } as never;
+    const { metaGraph } = deriveCanonicalGraphScopedAuthorSealPlacementV1({
+      contextGraphId: CONTEXT_GRAPH_ID, subGraphName: null, authorAddress: AUTHOR, assertionCoordinate: 'any' as never,
+    });
+    const seals = Array.from({ length: 1_100 }, (_, n) => `urn:seal:${n}`);
+    await store.insert(seals.map((subject) => ({
+      subject, predicate: ASSERTION_SEAL_PREDICATES.AUTHOR_ADDRESS, object: `"${AUTHOR}"`, graph: metaGraph,
+    })));
+    await expect(assertNoOmittedAuthorSealsV1(store, scope, new Set(seals))).resolves.toBeUndefined();
+    await expect(assertNoOmittedAuthorSealsV1(store, scope, new Set(seals.slice(1)))).rejects.toMatchObject({
+      message: expect.stringContaining('omitted by the fetched exact head'),
+    });
+  });
 
   it('preserves a durably marked omitted legacy root graph during cold bootstrap', async () => {
     const fixture = await setupLiveReceiver();
@@ -2616,6 +2770,28 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
     );
     expect(applied.appliedHeadStatus).toBe('applied');
     await expect(fixture.receiverStore.hasGraph(swmGraphOfFirstRow)).resolves.toBe(true);
+  }, 30_000);
+
+  it('puts a row into shared memory only when it has the asset\'s write lock', async () => {
+    const fixture = await setupLiveReceiver();
+    await fixture.bootstrap();
+    const key = swmKaWriteLockKey(CONTEXT_GRAPH_ID, undefined, UAL);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const writeLocks = new Map([[key, held]]);
+    const receiver = fixture.createReceiver(fixture.receiverPersistence.inventory,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, writeLocks);
+    const synchronized = fixture.synchronize(fixture.announcement, receiver);
+    try {
+      // The receiver queues behind the holder, and the row isn't in the store yet.
+      await vi.waitFor(() => expect(writeLocks.get(key)).not.toBe(held), { timeout: 20_000 });
+      await expect(fixture.receiverStore.hasGraph(swmGraphOfFirstRow)).resolves.toBe(false);
+    } finally {
+      release();
+      await synchronized;
+    }
+    await expect(fixture.receiverStore.hasGraph(swmGraphOfFirstRow)).resolves.toBe(true);
+    expect(writeLocks.has(key)).toBe(false);
   }, 30_000);
 
   it('passes a cancellation through admission without wrapping it', async () => {

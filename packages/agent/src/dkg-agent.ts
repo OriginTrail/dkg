@@ -569,6 +569,7 @@ import { WritePreflightGeneration, WritePreflightIdentityMethods, attachWritePre
 import { NodeHeldAuthorMethods, assertNodeHeldAuthorConfig } from './dkg-agent-node-held-author.js';
 import { ContextGraphMethods } from './dkg-agent-context-graph.js';
 import { ContextGraphNameResolutionMethods } from './dkg-agent-cg-name-resolution.js';
+import { ListedMemberJoinMethods } from './dkg-agent-listed-member-join.js';
 import { ContextGraphOnChainIdMethods } from './dkg-agent-cg-on-chain-id.js';
 import { ImportedArtifactMethods } from './imported-artifact.js';
 // Public surface re-exported so external consumers that import directly
@@ -3693,6 +3694,7 @@ export class DKGAgent extends DKGAgentBase {
     };
     const namedShare = (contextGraphId: string, name: string, author: string, subGraphName?: string): NamedShare => ({
       publisher: agent.publisher, store: agent.store, config: agent.config, contextGraphId, name, agentAddress: author, subGraphName,
+      finishConfirmedPublish: () => agent.finishConfirmedPublish(contextGraphId, name, { agentAddress: author, subGraphName }),
     });
     function finalize(contextGraphId: string, name: string, opts: PublicFinalizeOptions & WithFinalizeGuard):
       Promise<PublicFinalizeResult & WithFinalizeOutcome>;
@@ -3735,10 +3737,12 @@ export class DKGAgent extends DKGAgentBase {
 
       /**
        * Free the name of a share that is no longer in shared memory because its
-       * time was up. `create`, `discard` and `pullFrom` the published version do this themselves; a
-       * caller that decides by the state of `history` calls it for a name that
-       * is `promoted`. Returns whether the name was freed, or with `onlyTell`
-       * whether it could be.
+       * time was up, or because its version was published without the name.
+       * `create`, `discard` and `pullFrom` the published version do this
+       * themselves; a caller that decides by the state of `history` calls it for
+       * a name that is `promoted`. Returns whether the record has changed: the
+       * name is free, or the share turned out to be published. With `onlyTell`:
+       * whether the name could be freed.
        */
       async releaseExpiredShare(contextGraphId: string, name: string, opts?: { subGraphName?: string; agentAddress?: string; onlyTell?: boolean }): Promise<boolean> {
         return releaseExpiredShare({ ...namedShare(contextGraphId, name, opts?.agentAddress ?? agentAddress, opts?.subGraphName), onlyTell: opts?.onlyTell });
@@ -3831,7 +3835,7 @@ export class DKGAgent extends DKGAgentBase {
         return withExpiredShareReleased({ ...share, keepPrivateOnly: true, onlyTell: true },
           sourceLayer === 'swm' ? pull : () => withExpiredShareReleased({ ...share, onlyIfPublished: true }, pull), async () => {
             throw Object.assign(
-              new Error(`The share of "${name}" in context graph "${contextGraphId}" has expired and is no longer in shared memory. Its name can be used again.`),
+              new Error(`The share of "${name}" in context graph "${contextGraphId}" is no longer in shared memory: it has expired, or the asset was published since. Its name can be used again.`),
               { code: 'PULL_FROM_EMPTY_SOURCE' },
             );
           });
@@ -4247,5 +4251,5 @@ export class DKGAgent extends DKGAgentBase {
   }
 }
 
-export interface DKGAgent extends PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods, ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, VmPublishIntentMethods, FinalizedVmPublishMethods, QueuedVmPublishMethods, LifecycleSyncMethods, SubscriptionRecoveryMethods, WorkspaceCryptoMethods, SwmSenderKeyReceiveMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, MarketplaceAgentMethods {}
-applyMixins(DKGAgent, [PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods,ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, VmPublishIntentMethods, FinalizedVmPublishMethods, QueuedVmPublishMethods, LifecycleSyncMethods, SubscriptionRecoveryMethods, WorkspaceCryptoMethods, SwmSenderKeyReceiveMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, MarketplaceAgentMethods]);
+export interface DKGAgent extends PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods, ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ListedMemberJoinMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, VmPublishIntentMethods, FinalizedVmPublishMethods, QueuedVmPublishMethods, LifecycleSyncMethods, SubscriptionRecoveryMethods, WorkspaceCryptoMethods, SwmSenderKeyReceiveMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, MarketplaceAgentMethods {}
+applyMixins(DKGAgent, [PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods,ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ListedMemberJoinMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, VmPublishIntentMethods, FinalizedVmPublishMethods, QueuedVmPublishMethods, LifecycleSyncMethods, SubscriptionRecoveryMethods, WorkspaceCryptoMethods, SwmSenderKeyReceiveMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, MarketplaceAgentMethods]);

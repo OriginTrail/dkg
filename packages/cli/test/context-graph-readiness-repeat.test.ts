@@ -659,6 +659,26 @@ describe('a public graph that its subscribe job left unproven is caught up again
     },
   );
 
+  it('keeps the newest job of a graph when the full job list drops an older one of the same graph', async () => {
+    stubRunner([cleanEmptyRound]);
+    const api = await startRoutes(memberEdge());
+    // The list holds 100 jobs; the oldest of them is an earlier job of this graph.
+    for (let n = 0; n < 100; n += 1) {
+      const contextGraphId = n === 0 ? CG : `other-${n}`;
+      api.catchupTracker.jobs.set(`job-${n}`, {
+        jobId: `job-${n}`, contextGraphId, includeWorkspace: true, status: 'failed', queuedAt: n + 1, finishedAt: n + 1,
+      });
+      api.catchupTracker.latestByContextGraph.set(contextGraphId, `job-${n}`);
+    }
+
+    const newest = await api.subscribe();
+    await api.finished(newest);
+
+    expect(api.job('job-0')).toBeUndefined();
+    expect(api.catchupTracker.jobs.size).toBe(100);
+    expect(api.latestJobId()).toBe(newest);
+  });
+
   it('repeats a job that local backpressure deferred, also when the metadata pull failed', async () => {
     const member = memberEdge();
     (member.agent as any).bootstrapRfc64CatalogContextGraphMetadataFromPeersV1 = async () => {

@@ -9,6 +9,7 @@
 import {
   assertSignedAuthorCatalogHeadEnvelopeV1, computeSwmAuthorInventoryScopeDigestV1, contextGraphAssertionUri, contextGraphMetaUri,
   contextGraphSharedMemoryMetaUri, deriveCanonicalGraphScopedAuthorSealPlacementV1, parseAssertionSealQuads,
+  projectCanonicalGraphScopedAuthorSealRowsV1,
   type AssertionCoordinateV1, type AuthorCatalogScopeV1, type CanonicalGraphScopedAuthorSealV1, type SwmAuthorInventoryScopeV1, type TimestampMsV1,
 } from '@origintrail-official/dkg-core';
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
@@ -267,5 +268,21 @@ describe('a list from before the share that a node holds', () => {
     })).rejects.toThrow();
     expect(inBetween).toEqual(has(NEW));
     expect(await holding(node.agent)).toEqual(has(NEW, OLD));
+  }, 60_000);
+
+  it('leaves the seal alone that a new share brings while the list without the row is taken back', async () => {
+    const author = await lists();
+    const oldList = await author.share(OLD);
+    const node = await receiving(author.agent, 'row-is-back-with-another-seal');
+    await node.receive(oldList);
+    await hold(node.agent, NEW);
+    const seal = { ...await authorSealV1(1n, '1', [...PROJECTION_QUADS, textRow(NEW.text)]), assertionFinalizedAt: at(NEW.hour) };
+    await expect(node.receive(await author.withoutName(), async () => {
+      await node.agent.store.insert(projectCanonicalGraphScopedAuthorSealRowsV1(seal as CanonicalGraphScopedAuthorSealV1, {
+        contextGraphId: CONTEXT_GRAPH_ID, subGraphName: null, authorAddress: AUTHOR, assertionCoordinate: 'repair-name' as AssertionCoordinateV1,
+      }).map(row => ({ ...row })));
+      throw new Error('not now');
+    })).rejects.toThrow();
+    expect(await holding(node.agent)).toEqual(has(NEW, NEW));
   }, 60_000);
 });

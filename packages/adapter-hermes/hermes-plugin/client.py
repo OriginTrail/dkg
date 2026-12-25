@@ -61,6 +61,7 @@ _DEFAULT_URL = "http://127.0.0.1:9200"
 _READ_TIMEOUT = 30
 _LONG_MUTATION_TIMEOUT = 240
 _LONG_MUTATION_VERBS = ("/vm/publish", "/swm/share", "/wm/import-file")
+_MEMBER_ADDING_VERBS = ("/add-participant", "/approve-join")
 _MAX_IMPORT_FILE_BYTES = 25 * 1024 * 1024
 _CONTEXT_GRAPH_URI_PREFIX = "did:dkg:context-graph:"
 _CG_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
@@ -238,12 +239,16 @@ def _client_result_failed(result: Any) -> bool:
 
 
 def _is_long_mutation(path: str, data: Any) -> bool:
-    """Whether a POST is one of the long synchronous knowledge-asset mutations.
+    """Whether a POST is one of the long synchronous mutations.
 
     A create one-shot with ``alsoShareSwm`` runs the share inside
-    ``POST /api/knowledge-assets``, so it takes the same class.
+    ``POST /api/knowledge-assets``, so it takes the same class. Adding a
+    participant, or approving its request, can look its profile up first and
+    waits for a transaction.
     """
     if path.startswith("/api/knowledge-assets/") and path.endswith(_LONG_MUTATION_VERBS):
+        return True
+    if path.startswith("/api/context-graph/") and path.endswith(_MEMBER_ADDING_VERBS):
         return True
     return path == "/api/knowledge-assets" and isinstance(data, dict) and data.get("alsoShareSwm") is True
 
@@ -268,12 +273,14 @@ def _outcome_unknown(path: str, timeout: float) -> Dict[str, Any]:
     treat it as a failure: the operation may still complete daemon-side, and a
     blind retry can 409 against it.
     """
+    added = path.endswith(_MEMBER_ADDING_VERBS)
+    check = "dkg_participant_list" if added else "dkg_knowledge_asset_history for this knowledge asset"
     return {
         "outcomeUnknown": True,
         "warning": (
             f"Outcome unknown: the DKG daemon did not answer POST {path} within {timeout:g}s. "
             "It keeps working after the client disconnects, so the operation may still "
-            "complete. Check dkg_knowledge_asset_history for this knowledge asset before retrying."
+            f"complete. Check {check} before retrying."
         ),
     }
 

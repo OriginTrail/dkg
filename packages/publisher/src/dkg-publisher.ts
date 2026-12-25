@@ -21,6 +21,8 @@ import { assertExpectedKaSlotMatchesLifecycle, assertExpectedKaSlotMatchesAlloca
 import { assertKaSlotOwnershipAvailable, assertionAllocationLockKey } from './assertion-ka-slot-ownership.js';
 import { assertWorkingMemoryLifecycleMutable, explainDiscardRefusal } from './working-memory-lifecycle.js';
 import { PublishedSnapshotRetirement } from './published-snapshot-retirement.js';
+import { isLaterShareOfVersion, newerCatalogShareVersion, type ConfirmedShareContentV1 } from './newer-catalog-share.js';
+import { isReceivedUpdateByNewOwner, isUpdateByNewOwner } from './update-by-new-owner.js';
 import type { Quad, SharedMemoryGraphScope, TripleStore } from '@origintrail-official/dkg-storage';
 import type { AuthorSigner, ChainAdapter, OnChainPublishResult, AddBatchToContextGraphParams } from '@origintrail-official/dkg-chain';
 import { createWriteAheadHook } from './publisher-write-ahead.js';
@@ -130,12 +132,12 @@ import {
   type StagedKnowledgeAssetSharedWorkingMemoryV1,
 } from './knowledge-asset-swm-staging.js';
 import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
-import { assertUpdateAccess, PrivateContentAccessRecords, type PrivateContentAccess, type PrivateContentVersion } from './private-content-access.js';
+import { assertUpdateAccess, PrivateContentAccessRecords, type PrivateContentAccess, type PrivateContentVersion, type StartsAnew } from './private-content-access.js';
 import { verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
 import { reopenPublishedAssertionEmpty, type ReopenEmptyResult } from './assertion-reopen-empty.js';
-import { clearExpiredShareRecord, readExpiredShare, type ExpiredShareInput } from './expired-share.js';
+import { clearExpiredShareRecord, readExpiredShare, type ExpiredShare, type ExpiredShareInput } from './expired-share.js';
 import { isVmPublishRunning } from './vm-publish-running.js';
 import { promoteTailRecoveryReason, unfinishedPromoteError, type PromoteRecoveryReason } from './promote-recovery-reason.js';
 import type { DurableRootAtomicCompanionResolver, DurableRootCompanionAdmissionWait } from
@@ -316,7 +318,18 @@ export async function assertValidPrecomputedUpdateAttestation(
       'V10 update authorization requires getKnowledgeAssetOwner() on the chain adapter.',
     );
   }
-  const currentOwner = ethers.getAddress(await chain.getKnowledgeAssetOwner(kaId));
+  let owner: string;
+  try {
+    owner = await chain.getKnowledgeAssetOwner(kaId);
+  } catch (error) {
+    // Only when the chain itself says so: an owner that couldn't be read stays an error of its own.
+    const name = extractV10UpdateRejectionName(error);
+    if (!name || !PRE_STAGING_NO_UPDATABLE_KA_ERRORS.includes(name)) throw error;
+    throw Object.assign(new Error(`Knowledge Asset ${kaId} does not exist on the chain`, { cause: error }), {
+      code: 'KA_UPDATE_ASSET_NOT_FOUND', revert: { name },
+    });
+  }
+  const currentOwner = ethers.getAddress(owner);
   const claimedAuthor = ethers.getAddress(updateSeal.authorAddress);
   if (currentOwner !== claimedAuthor) {
     throw Object.assign(
@@ -702,7 +715,7 @@ interface GraphScopedPublishDescriptor {
 
 type GraphScopedPublicationOperation =
   | { kind: 'initial'; options: InitialPublishOptions }
-  | { kind: 'update'; options: UpdateOptions };
+  | { kind: 'update'; options: UpdateOptions; withoutChain?: boolean };
 
 /**
  * Return the numeric EIP-155 suffix carried by a DKG chain label.
@@ -812,13 +825,12 @@ function resolveGraphScopedPublishDescriptor(
       );
     }
   }
+  // The UAL names the author of the first version. Who may sign an update is the asset's current owner, whom only the
+  // chain knows: assertValidPrecomputedUpdateAttestation asks it. Without a chain the UAL's author is all there is.
   const attestationAuthor = operation.kind === 'initial'
     ? operation.options.precomputedAttestation?.authorAddress
-    : operation.options.precomputedUpdateAttestation?.authorAddress;
-  if (
-    attestationAuthor !== undefined
-    && attestationAuthor.toLowerCase() !== scope.agentAddress
-  ) {
+    : operation.withoutChain ? operation.options.precomputedUpdateAttestation?.authorAddress : undefined;
+  if (attestationAuthor !== undefined && attestationAuthor.toLowerCase() !== scope.agentAddress) {
     throw new Error(
       `Graph-scoped publish attestation author ${attestationAuthor} does not match ` +
         `the UAL author ${scope.agentAddress}`,
@@ -2432,6 +2444,7 @@ export class DKGPublisher implements Publisher {
             ctx,
             graphPublish.scope.ual,
             graphPublish.scope.assertionVersion,
+            { publicQuads: quads, privateMerkleRoot: options?.privateMerkleRoot },
           );
         } else {
           const kaMap = skolemizeByEntity(quads);
@@ -4471,14 +4484,29 @@ export class DKGPublisher implements Publisher {
    */
   private async resolveGraphScopedUpdateAccessMeta(
     metaGraph: string,
-    kaUal: string,
+    scope: GraphKnowledgeAssetScope,
     options: UpdateOptions,
     hasPrivateContent: boolean,
+    signer: string | undefined,
   ): Promise<PrivateContentAccess> {
     const { contextGraphId, subGraphName } = options;
-    return assertUpdateAccess(
-      await this.privateAccess.resolve({ contextGraphId, ual: kaUal, subGraphName }, metaGraph, hasPrivateContent, options),
-    );
+    return assertUpdateAccess(await this.privateAccess.resolve(
+      { contextGraphId, ual: scope.ual, subGraphName }, metaGraph, hasPrivateContent, options, this.startsAnew(scope, metaGraph, signer),
+    ));
+  }
+
+  /** A version by a new owner starts with that owner's settings. A share doesn't wait for a chain that gives no answer. */
+  private startsAnew(
+    { ual, agentAddress, kaNumber }: GraphKnowledgeAssetScope, metaGraph: string, signer: string | undefined, forShare = false,
+  ): StartsAnew {
+    const kaId = (BigInt(agentAddress) << 96n) | BigInt(kaNumber);
+    return async (authors) => {
+      if (signer === undefined) return false;
+      const asset = { ual, agentAddress, kaId, metaGraph, authors };
+      return forShare
+        ? isReceivedUpdateByNewOwner(this.chain, this.store, asset, signer, (message) => this.log.warn(createOperationContext('share'), message))
+        : isUpdateByNewOwner(this.chain, this.store, asset, signer);
+    };
   }
 
   async update(kaId: bigint, options: UpdateOptions): Promise<PublishResult> {
@@ -4497,7 +4525,7 @@ export class DKGPublisher implements Publisher {
     const onBroadcastAccepted = options.onBroadcastAccepted;
     const onPublishConfirmed = options.onPublishConfirmed;
     const { contextGraphId, quads, privateQuads = [], operationCtx, onPhase } = options;
-    const graphUpdate = resolveGraphScopedPublishDescriptor({ kind: 'update', options });
+    const graphUpdate = resolveGraphScopedPublishDescriptor({ kind: 'update', options, withoutChain: this.chain.chainId === 'none' });
     if (graphUpdate) {
       if (graphUpdate.expectedPackedKaId !== kaId) {
         throw new Error(
@@ -4659,17 +4687,19 @@ export class DKGPublisher implements Publisher {
       }
       updatePrivateRoots = privateRoot ? [privateRoot] : [];
       const metaGraph = options.targetMetaGraphUri ?? this.graphManager.metaGraphUri(contextGraphId);
+      const signer = localOnlyUpdate ? undefined : options.precomputedUpdateAttestation?.authorAddress;
       graphUpdateAccess = await this.resolveGraphScopedUpdateAccessMeta(
         metaGraph,
-        graphUpdate.scope.ual,
+        graphUpdate.scope,
         options,
         canonicalPrivateQuads.length > 0,
+        signer,
       );
       if (canonicalPrivateQuads.length > 0) {
         const target: PrivateContentVersion = { contextGraphId, scope: graphUpdate.scope, subGraphName: options.subGraphName };
         // Before the transaction, so that a version whose local write is completed later, from the chain, has it.
         await (options.keepPrivateAccess
-          ? this.privateAccess.keepShare(target, metaGraph, options)
+          ? this.privateAccess.keepShare(target, metaGraph, options, this.startsAnew(graphUpdate.scope, metaGraph, signer))
           : this.privateAccess.record(target, graphUpdateAccess));
       }
     } else {
@@ -4802,8 +4832,11 @@ export class DKGPublisher implements Publisher {
                 : undefined,
               timestamp: new Date(),
               subGraphName: inherited.subGraphName,
-              // A copy taken over from a peer has no author row either; the UAL names the author too.
-              authorAddress: inherited.authorAddress ?? graphUpdate.scope.agentAddress,
+              // The author of the new version. Without a chain it stays the recorded one; a copy taken over from a peer
+              // has no such row, but its UAL names the author too.
+              authorAddress: localOnlyUpdate
+                ? inherited.authorAddress ?? graphUpdate.scope.agentAddress
+                : options.precomputedUpdateAttestation!.authorAddress,
               assertionVersion: graphUpdate.scope.assertionVersion,
               publicTripleCount: graphUpdate.publicTripleCount,
               privateTripleCount: graphUpdate.privateTripleCount,
@@ -5035,6 +5068,57 @@ export class DKGPublisher implements Publisher {
     // no-op: zero catalog, full-quads stagingQuads, newByteSize=updateByteSize.
     const useEncryptedInlineUpdate = typeof options.encryptInlinePayload === 'function';
     const useCuratedUpdate = useEncryptedInlineUpdate && updateCatalogCommitment !== undefined;
+    if (!options.precomputedUpdateAttestation) {
+      throw new Error(
+        'Update rejected: on-chain update requires precomputedUpdateAttestation. ' +
+        'Sign UpdateAuthorAttestation(kaId, newMerkleRoot, authorAddress) off-band and pass the seal in this call.',
+      );
+    }
+    const updateSeal = options.precomputedUpdateAttestation;
+    const effectiveAuthorAddress = updateSeal.authorAddress;
+    const effectiveSchemeVersion = updateSeal.schemeVersion;
+    // Single source of truth for the "update rejected on chain" result shape,
+    // shared by the pre-staging owner check and the chain-submit path below so
+    // a definitive rejection returns one canonical failed PublishResult.
+    const buildFailedUpdateResult = async (): Promise<PublishResult> => ({
+      kaId,
+      ual: graphUpdate?.scope.ual ?? await this.resolveKaUal(kaId),
+      merkleRoot: kcMerkleRoot,
+      kaManifest: manifestEntries,
+      status: 'failed',
+      publicQuads: allSkolemizedQuads,
+    });
+    try {
+      await assertValidPrecomputedUpdateAttestation(
+        this.chain,
+        kaId,
+        kcMerkleRoot,
+        updateSeal,
+      );
+    } catch (attestErr) {
+      // Fail-closed contract: update() returns {status:'failed'} and mutates
+      // nothing when the chain has no updatable KA. This pre-staging owner
+      // check reads chain-truth (getKnowledgeAssetOwner -> ownerOf) BEFORE the
+      // chain-submit try/catch below, so an update against a non-existent KA
+      // reverts HERE and — before the rootless cutover moved this check ahead
+      // of staging — would escape update() as a throw instead of a failed
+      // result. Convert only the definitive "no updatable KA" class to a failed
+      // result; every authorization failure (wrong owner of an EXISTING KA ->
+      // KA_UPDATE_AUTHOR_NOT_OWNER, signer mismatch, or a missing-adapter-method
+      // config error) still throws, preserving reject-unauthorized-before-staging.
+      const errorName = extractV10UpdateRejectionName(attestErr);
+      if (!errorName || !PRE_STAGING_NO_UPDATABLE_KA_ERRORS.includes(errorName)) {
+        throw attestErr;
+      }
+      this.log.warn(
+        ctx,
+        `V10 update rejected pre-staging (${errorName}) for kaId=${kaId}: no updatable KA on chain`,
+      );
+      onPhase?.('chain:submit', 'end');
+      onPhase?.('chain', 'end');
+      return buildFailedUpdateResult();
+    }
+
     // Select the inline staging payload + the byteSize that gets priced/signed.
     // Curated update → the PUBLIC catalog N-quads + the catalog footprint
     // (THE BYTESIZE TRAP, §3: the core's parity check is vs `newByteSize`, which
@@ -5104,57 +5188,6 @@ export class DKGPublisher implements Publisher {
     const persistUpdateCatalogEntry = async (): Promise<void> => {
       if (useCuratedUpdate) await this.replaceCatalogEntry(contextGraphId, updateCatalogQuads);
     };
-
-    if (!options.precomputedUpdateAttestation) {
-      throw new Error(
-        'Update rejected: on-chain update requires precomputedUpdateAttestation. ' +
-        'Sign UpdateAuthorAttestation(kaId, newMerkleRoot, authorAddress) off-band and pass the seal in this call.',
-      );
-    }
-    const updateSeal = options.precomputedUpdateAttestation;
-    const effectiveAuthorAddress = updateSeal.authorAddress;
-    const effectiveSchemeVersion = updateSeal.schemeVersion;
-    // Single source of truth for the "update rejected on chain" result shape,
-    // shared by the pre-staging owner check and the chain-submit path below so
-    // a definitive rejection returns one canonical failed PublishResult.
-    const buildFailedUpdateResult = async (): Promise<PublishResult> => ({
-      kaId,
-      ual: graphUpdate?.scope.ual ?? await this.resolveKaUal(kaId),
-      merkleRoot: kcMerkleRoot,
-      kaManifest: manifestEntries,
-      status: 'failed',
-      publicQuads: allSkolemizedQuads,
-    });
-    try {
-      await assertValidPrecomputedUpdateAttestation(
-        this.chain,
-        kaId,
-        kcMerkleRoot,
-        updateSeal,
-      );
-    } catch (attestErr) {
-      // Fail-closed contract: update() returns {status:'failed'} and mutates
-      // nothing when the chain has no updatable KA. This pre-staging owner
-      // check reads chain-truth (getKnowledgeAssetOwner -> ownerOf) BEFORE the
-      // chain-submit try/catch below, so an update against a non-existent KA
-      // reverts HERE and — before the rootless cutover moved this check ahead
-      // of staging — would escape update() as a throw instead of a failed
-      // result. Convert only the definitive "no updatable KA" class to a failed
-      // result; every authorization failure (wrong owner of an EXISTING KA ->
-      // KA_UPDATE_AUTHOR_NOT_OWNER, signer mismatch, or a missing-adapter-method
-      // config error) still throws, preserving reject-unauthorized-before-staging.
-      const errorName = extractV10UpdateRejectionName(attestErr);
-      if (!errorName || !PRE_STAGING_NO_UPDATABLE_KA_ERRORS.includes(errorName)) {
-        throw attestErr;
-      }
-      this.log.warn(
-        ctx,
-        `V10 update rejected pre-staging (${errorName}) for kaId=${kaId}: no updatable KA on chain`,
-      );
-      onPhase?.('chain:submit', 'end');
-      onPhase?.('chain', 'end');
-      return buildFailedUpdateResult();
-    }
 
     // P-1 review (iter-2): `chain:writeahead:start` fires from inside
     // the V10 adapter via `onBroadcast` — i.e. AFTER allowance +
@@ -7169,8 +7202,10 @@ export class DKGPublisher implements Publisher {
    * holds the per-KA SWM write lock and runs only while the head it finds is
    * at or below that version: a newer head keeps its graph, operation rows,
    * snapshot and StorageACK copies, and so does a head that cannot be
-   * resolved (returning false). Without a version the caller must hold that lock and
-   * have ruled out a newer head itself.
+   * resolved (returning false). A newer share that the signed catalog brought
+   * has no head; its seal and content keep it. A caller that also passes the content it confirmed
+   * keeps a complete share of the same version with other content, made while it waited for the
+   * chain. Without a version the caller must hold that lock and have ruled out a newer head itself.
    */
   async clearPublishedKnowledgeAssetSwm(
     contextGraphId: string,
@@ -7179,6 +7214,7 @@ export class DKGPublisher implements Publisher {
     ctx: OperationContext,
     kaUal: string,
     finalizedAssertionVersion?: string | number | bigint,
+    confirmed?: ConfirmedShareContentV1,
   ): Promise<boolean> {
     if (scope.kind !== 'named-lifecycle') {
       throw new Error('Graph-scoped KA SWM cleanup requires an exact named-lifecycle scope');
@@ -7225,6 +7261,19 @@ export class DKGPublisher implements Publisher {
             `Kept graph-scoped KA SWM ${kaScope.ual} after finalized version ${finalizedVersion}: ` +
               `its head is at version ${headResolution.head.assertionVersion}`,
           );
+          return true;
+        }
+        if (headResolution.status === 'resolved' && confirmed !== undefined
+          && BigInt(headResolution.head.assertionVersion) === finalizedVersion
+          && await isLaterShareOfVersion(this.store, { contextGraphId, subGraphName, scope: kaScope }, headResolution.head, confirmed)) {
+          this.log.info(ctx, `Kept graph-scoped KA SWM ${kaScope.ual} after finalized version ${finalizedVersion}: other content was shared ` +
+            `with this version number meanwhile. Open it again with wm/pull-from (layer "swm") and share it to give it the next number`);
+          return true;
+        }
+        const newerShare = await newerCatalogShareVersion(this.store, { contextGraphId, subGraphName, scope: kaScope }, finalizedVersion);
+        if (newerShare !== undefined) {
+          this.log.info(ctx, `Kept graph-scoped KA SWM ${kaScope.ual} after finalized version ${finalizedVersion}: ` +
+            `the catalog has shared version ${newerShare}`);
           return true;
         }
         return this.clearPublishedKnowledgeAssetSwmUnlocked(contextGraphId, scope, subGraphName, ctx, kaScope).then(() => true);
@@ -8000,7 +8049,8 @@ export class DKGPublisher implements Publisher {
     // A publish that waited for the same fence as this share gives way to it.
     const kaWriteLockKey = swmKaWriteLockKey(contextGraphId, opts?.subGraphName, contentScope.ual);
     beginShare(kaWriteLockKey);
-    const immutablePrivateQuads = await tagPromoteStep(
+    // As in assertion-pull-source.ts: what another version with this number left is not part of the share.
+    const immutablePrivateQuads = seal.privateTripleCount === 0 ? [] : await tagPromoteStep(
       'knowledgeAssetPrivateQuads',
       () => this.privateStore.getKnowledgeAssetPrivateTriples(
         contextGraphId,
@@ -8418,13 +8468,14 @@ export class DKGPublisher implements Publisher {
     };
     if (normalizedPrivateQuads.length > 0) {
       const target: PrivateContentVersion = { contextGraphId, scope: contentScope, subGraphName: opts?.subGraphName };
+      const startsAnew = this.startsAnew(contentScope, promoteMetaGraph, contentScope.agentAddress, true);
       // An operation that was claimed before has its record. A job of an earlier release does not say what was named.
       const policyNamed = durablePromoteIntent ? undefined
         : opts?.recoveryBinding ? opts.recoveryBinding.accessPolicyNamed : namesAccessPolicy(opts);
       await (policyNamed === undefined
-        ? this.privateAccess.keepShare(target, promoteMetaGraph, operationIntent)
+        ? this.privateAccess.keepShare(target, promoteMetaGraph, operationIntent, startsAnew)
         : this.privateAccess.recordShare(target, promoteMetaGraph,
-            policyNamed ? operationIntent : { publisherPeerId: operationIntent.publisherPeerId }));
+            policyNamed ? operationIntent : { publisherPeerId: operationIntent.publisherPeerId }, startsAnew));
     }
     if (!durableShareOperationId) {
       await this.store.insert([operationIdQuad, operationIntentQuad]);
@@ -8689,10 +8740,10 @@ export class DKGPublisher implements Publisher {
       if (!await this.hasSwmShareComplete(contextGraphId, name, agentAddress, subGraphName)) {
         await this.markSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName);
       }
-      await this.discardAssertionRecordUnlocked(contextGraphId, name, agentAddress, subGraphName, true);
+      await this.discardAssertionRecordUnlocked(contextGraphId, name, agentAddress, subGraphName, expired);
       await this.deleteStoreByPatternWithoutCount({ graph: contextGraphMetaUri(contextGraphId), subject: expired.sharedMemoryGraph });
       await clearExpiredShareRecord(this.store, share, expired);
-      this.log.info(createOperationContext('share'), `The share of "${name}" in "${contextGraphId}" has expired; its name is free again`);
+      this.log.info(createOperationContext('share'), `The share of "${name}" in "${contextGraphId}" is no longer in shared memory; its name is free again`);
       return true;
     });
   }
@@ -8703,7 +8754,7 @@ export class DKGPublisher implements Publisher {
     name: string,
     agentAddress: string,
     subGraphName?: string,
-    shareExpired = false,
+    expiredShare?: ExpiredShare,
   ): Promise<void> {
     const graphUri = await this.wmGraphUri(contextGraphId, agentAddress, name, subGraphName);
     // Drop the assertion data graph AND clean up any `_meta` rows keyed
@@ -8733,7 +8784,7 @@ export class DKGPublisher implements Publisher {
       assertionName: name,
       subGraphName,
       timestamp: new Date(),
-      ...(shareExpired ? { fromLayer: MemoryLayer.SharedWorkingMemory } : {}),
+      ...(expiredShare ? { fromLayer: MemoryLayer.SharedWorkingMemory } : {}),
     }, { provenanceEvents: this.provenanceEvents });
     // #1095: discarding an open WM DRAFT of a KA that already has a
     // confirmed VM version must not mark the KA itself "discarded" — the
@@ -8750,8 +8801,10 @@ export class DKGPublisher implements Publisher {
         <${lifecycleSubject}> <${VM_CURRENT_ASSERTION_PRED}> ?vm
       } } LIMIT 1`,
     );
+    // The published version that an expired share goes back to: the record may not name it yet.
+    const releasedTo = expiredShare?.publishedRows.find((row) => row.predicate === VM_CURRENT_ASSERTION_PRED)?.object;
     const confirmedVmMerkleHex = stripSparqlLiteral(
-      vmPointerRes.type === 'bindings' ? vmPointerRes.bindings[0]?.['vm'] : undefined,
+      releasedTo ?? (vmPointerRes.type === 'bindings' ? vmPointerRes.bindings[0]?.['vm'] : undefined),
     )?.replace(/^0x/i, '').toLowerCase();
     const hasVmVersion = confirmedVmMerkleHex !== undefined;
     let preserveSwmRecoverySeal = false;
@@ -8851,7 +8904,7 @@ export class DKGPublisher implements Publisher {
     // "publishable full share", and a published KA is correctly NOT re-publishable
     // as a fresh full share (its seal is the published one, used only for VM ops).
     // The release of an expired share needs the marker to start again, and drops it last.
-    if (!shareExpired) {
+    if (!expiredShare) {
       await this.deleteStoreByPatternWithoutCount({
         graph: metaGraph,
         subject: lifecycleSubject,

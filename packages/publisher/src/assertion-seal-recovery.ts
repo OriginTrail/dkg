@@ -72,7 +72,8 @@ export async function verifyPullRecoverySeal(input: PullRecoveryProof): Promise<
   const sourcePublic = (await readPublicQuads(head.assertionGraph))
     .filter((quad) => !isSwmMerkleExcludedQuad(quad));
   if (workspacePublicQuadsDigest(sourcePublic) !== head.publicQuadsDigest) return undefined;
-  const sourcePrivate = await readPrivateQuads(scope);
+  // What another version with this number left is not part of a share without private content.
+  const sourcePrivate = seal.privateTripleCount === 0 ? [] : await readPrivateQuads(scope);
   if (sourcePublic.length === 0 && sourcePrivate.length === 0) return undefined;
   const validated = await validateGraphScopedPayloadAgainstSeal(seal, sourcePublic, sourcePrivate, 'swm-recovery');
   const privateRoot = validated.privateMerkleRoot ? ethers.hexlify(validated.privateMerkleRoot) : undefined;

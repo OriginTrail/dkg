@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, TypedEventBus, createGraphKnowledgeAssetScope, createOperationContext,
   generateEd25519Keypair, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
-import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, OxigraphStore, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher } from '../src/dkg-publisher.js';
 import { FileWorkspacePublicSnapshotStore, workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from '../src/workspace-snapshot-store.js';
 import { snapshotReferenceCheck } from '../src/workspace-snapshot-lifecycle.js';
@@ -13,6 +13,8 @@ import { PublishedSnapshotRetirement } from '../src/published-snapshot-retiremen
 import { generateKnowledgeAssetShareMetadata } from '../src/metadata.js';
 import { storageAckOperationId } from '../src/storage-ack-ledger.js';
 import { swmKaWriteLockKey, withKeyedLocks } from '../src/keyed-lock.js';
+import type { ConfirmedShareContentV1 } from '../src/newer-catalog-share.js';
+import { computePrivateRootV10 } from '../src/merkle.js';
 import { storeKnowledgeAssetWorkspaceHead } from '../src/workspace-resolution.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 import { makeQuads, snapshotPath } from './_helpers/workspace-snapshot-store.js';
@@ -673,9 +675,9 @@ describe('published snapshot cleanup: bounded by the version a publication confi
       path: snapshotPath(f.directory, sharedDigest) };
   };
   /** The cleanup a publication runs once `finalizedVersion` is confirmed; without one, the call a lock-holding caller makes. */
-  const confirm = (f: Fixture, finalizedVersion?: number) => f.publisher.clearPublishedKnowledgeAssetSwm(CG,
+  const confirm = (f: Fixture, finalizedVersion?: number, content?: ConfirmedShareContentV1) => f.publisher.clearPublishedKnowledgeAssetSwm(CG,
     { kind: 'named-lifecycle', identity: { agentAddress: scope.agentAddress, kaNumber: BigInt(scope.kaNumber) } },
-    undefined, createOperationContext('publish'), UAL, finalizedVersion);
+    undefined, createOperationContext('publish'), UAL, finalizedVersion, content);
   /** Every row of the SWM meta graph, by subject. */
   const metaRows = async (f: Fixture) => {
     const result = await f.store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${META}> { ?s ?p ?o } }`);
@@ -705,6 +707,52 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     expect(await f.snapshots.collectGarbage()).toMatchObject({ finalizedSnapshots: 0, referencedSnapshots: 0, deletedSnapshots: 0 });
     await expect(stat(v3.path)).resolves.toBeDefined();
     expect(await f.store.countQuads(VM)).toBe(v2.quads.length);
+  });
+
+  // Until a publication is confirmed, a new share gets its version number too, so the caller says what it published.
+  it.each([
+    ['keeps other public content', { publicQuads: makeQuads(1, 'version-2-before') }, true],
+    ['keeps the same public content with another private part', { publicQuads: makeQuads(2, 'version-2'), privateMerkleRoot: new Uint8Array(32).fill(7) }, true],
+    ['clears exactly the confirmed content', { publicQuads: makeQuads(2, 'version-2').reverse() }, false],
+  ])('%s that was shared as the confirmed version', async (_what, confirmed, kept) => {
+    const f = await fixture();
+    const now = await share(f, 2);
+    const before = await metaRows(f);
+    const info = vi.spyOn(Logger.prototype, 'info');
+    expect(await confirm(f, 2, confirmed)).toBe(true);
+    expect(await f.store.countQuads(SWM)).toBe(kept ? now.quads.length : 0);
+    expect((await metaRows(f)).get(HEAD)).toEqual(kept ? before.get(HEAD) : undefined);
+    expect(info.mock.calls.some(([, line]) => line.includes('other content was shared with this version number meanwhile'))).toBe(kept);
+    info.mockRestore();
+  });
+
+  it('clears the confirmed content also when it was written in another form than the store keeps', async () => {
+    const f = await fixture();
+    const quad = (object: string) => ({ subject: 'urn:place', predicate: 'urn:name', object, graph: '' });
+    await f.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      contextGraphId: CG, kaUal: UAL, assertionVersion: 2, shareOperationId: 'stored-form', quads: [quad('"café"')], privateTripleCount: 0,
+    });
+    expect(await confirm(f, 2, { publicQuads: [quad('"caf\\u00e9"')] })).toBe(true);
+    expect(await f.store.countQuads(SWM)).toBe(0);
+    expect((await metaRows(f)).has(HEAD)).toBe(false);
+  });
+
+  // The store has one private part for each version, and the publication writes its own there.
+  it.each([
+    ['keeps a later share while its private part is here', 'later', 1],
+    ['clears a later share whose private part the publication has replaced', 'published', 0],
+  ])('%s', async (_what, inStore, left) => {
+    const f = await fixture();
+    const secret = (value: string) => [{ subject: 'urn:asset', predicate: 'urn:secret', object: `"${value}"`, graph: '' }];
+    await f.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      contextGraphId: CG, kaUal: UAL, assertionVersion: 2, shareOperationId: 'later', quads: makeQuads(1, 'version-2'),
+      privateMerkleRoot: computePrivateRootV10(secret('later'))!, privateTripleCount: 1,
+    });
+    await new PrivateContentStore(f.store, new GraphManager(f.store))
+      .replaceKnowledgeAssetPrivateTriples(CG, createGraphKnowledgeAssetScope(UAL, 2), secret(inStore));
+    await confirm(f, 2, { publicQuads: makeQuads(1, 'version-2'), privateMerkleRoot: computePrivateRootV10(secret('published'))! });
+    expect(await f.store.countQuads(SWM)).toBe(left);
+    expect((await metaRows(f)).has(HEAD)).toBe(left === 1);
   });
 
   it('waits for a share that holds the per-KA write lock, then finds its newer head and leaves it', async () => {
@@ -738,6 +786,27 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     f.advance();
     expect(await f.snapshots.collectGarbage()).toMatchObject({ finalizedSnapshots: 0, referencedSnapshots: 0, deletedSnapshots: 0 });
     await expect(stat(v3.path)).resolves.toBeDefined();
+  });
+
+  it('passes the content a publication from shared memory confirmed to its cleanup', async () => {
+    const f = await fixture();
+    const v2 = await share(f, 2);
+    // Before the publication returns, other content is shared, which gets the same version number.
+    const later = makeQuads(3, 'later');
+    vi.spyOn(f.publisher, 'publish').mockImplementationOnce(async () => {
+      await f.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+        contextGraphId: CG, kaUal: UAL, assertionVersion: 2, shareOperationId: 'share-later',
+        quads: later, privateTripleCount: 0, publisherPeerId: 'peer-publisher',
+      });
+      return { kaId: 1n, ual: UAL, merkleRoot: new Uint8Array(32), kaManifest: [], status: 'confirmed', publicQuads: v2.quads };
+    });
+    await f.publisher.publishFromSharedMemory(CG, 'all', {
+      sharedMemoryScope: { kind: 'named-lifecycle', identity: { agentAddress: scope.agentAddress, kaNumber: BigInt(scope.kaNumber) } },
+      contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, kaUal: UAL, assertionVersion: 2,
+      publicTripleCount: v2.quads.length, privateTripleCount: 0,
+    });
+    expect((await metaRows(f)).get(HEAD)).toEqual(expect.arrayContaining([`${DKG}shareOperationId "share-later"`]));
+    expect(await f.store.countQuads(SWM)).toBe(later.length);
   });
 
   it('passes the version a publication from shared memory confirmed to its cleanup', async () => {

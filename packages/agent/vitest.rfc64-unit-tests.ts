@@ -72,6 +72,8 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-finalized-vm-runtime-v1.test.ts",
   "test/rfc64-finalized-policy-agent-precommit-v1.test.ts",
   "test/rfc64-finalized-vm-agent-precommit-v1.test.ts",
+  "test/rfc64-finalized-vm-held-copy-v1.test.ts",
+  "test/rfc64-superseded-catalog-row-v1.integration.test.ts",
   "test/rfc64-finalized-vm-precommit-shipped-pool.test.ts",
   "test/rfc64-catalog-applied-head-coordinator-v1.test.ts",
   "test/rfc64-catalog-synchronization-evidence-v1.test.ts",
@@ -149,6 +151,8 @@ export const RFC64_UNIT_TESTS = [
   "test/recipient-authority-stability.test.ts",
   "test/rfc64-private-sender-key-roster.test.ts",
   "test/rfc64-rollout-authority.integration.test.ts",
+  // What becomes of the shares from before a registration when they cannot simply go on the new list.
+  "test/owner-list-carry-over.test.ts",
   "test/rfc64-unregistered-replica-authority.integration.test.ts",
   "test/rfc64-replay-worklist.integration.test.ts",
   "test/rfc64-catalog-replay-connection-runtime-v1.test.ts",

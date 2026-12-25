@@ -6297,6 +6297,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           this.vmReconcileRotationPolicy.prepare(
             { ...outcome.recovery, localCgId, onChainCgId: onChainCgId.toString() },
             candidateMembershipAfter,
+            batchRecord.curatorRosterConfirmed,
           );
         } else if (turn === 'settle'
           && this.vmReconcileRecoveryTargetMatches(batchTarget, outcome.recovery)) {
@@ -6970,6 +6971,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
     }
 
+    const pause = this.vmReconcileRotationPolicy.takeUnconfirmedPause(localCgId);
+    if (pause) {
+      this.log.info(ctx, `VM exact fetch for "${localCgId}" waits: every known peer was asked without success and the graph's `
+        + `curator ${curatorRosterOverflow ? 'roster is too large to check in full' : 'could not be resolved'} (assets=${pause.assets} peers=${pause.peers} rounds=${pause.rounds} `
+        + `retryInMs=${pause.retryInMs} retryAt=${new Date(Date.now() + pause.retryInMs).toISOString()})`);
+    }
     const eligibleOrdinals = new Set(eligible.map(({ target }) => target.ordinal));
     const unattemptedContinuationOrdinal = currentTargets.find((target) =>
       eligibleOrdinals.has(target.ordinal) && !attemptedOrdinals.has(target.ordinal))?.ordinal;

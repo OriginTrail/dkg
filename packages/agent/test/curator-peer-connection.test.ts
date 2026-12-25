@@ -90,6 +90,38 @@ describe('curator connection recovery request', () => {
     expect(agent.log.debug).toHaveBeenCalledWith(CONTEXT, 'Connection candidate /ip4/10.0.0.4/tcp/4001 failed: timed out');
     expect(agent.log.warn).toHaveBeenCalledWith(CONTEXT, expect.stringContaining('NO_RESERVATION'));
   });
+
+  it('warns about a curator that stays offline once, then only of a change, after an hour, or after a connection', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const agent = makeAgent();
+      let failure = 'no route';
+      agent.peerResolver.connect.mockImplementation(async () => {
+        if (failure) throw new Error(failure);
+        return { status: 'connected', resolvedAddresses: [] };
+      });
+      const attempt = () => ensureCuratorConnected(agent, CURATOR_PEER_ID, undefined, CONTEXT, () => undefined);
+      const warnings = async () => {
+        await attempt();
+        return agent.log.warn.mock.calls.length;
+      };
+      expect(await warnings()).toBe(1);
+      expect(await warnings()).toBe(1);
+      expect(agent.log.debug, 'the rest stay in the debug log').toHaveBeenCalledWith(CONTEXT, expect.stringContaining('no route'));
+      failure = 'timed out';
+      expect(await warnings()).toBe(2);
+      failure = 'no route';
+      expect(await warnings(), 'two reasons that take turns').toBe(2);
+      vi.advanceTimersByTime(60 * 60_000);
+      expect(await warnings()).toBe(3);
+      failure = '';
+      await expect(attempt()).resolves.toBe(true);
+      failure = 'no route';
+      expect(await warnings()).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 it('cancels the active reconnect on stop without starting the next curator', async () => {
