@@ -228,6 +228,8 @@ export interface ReconcileResult {
   reconciled: number;
   pending: number;
   processed: number;
+  /** Missing positions that this pass left out because their assets rest. */
+  resting?: number;
   /**
    * True when the bounded inventory has more work under the historical result
    * contract. Retained for package-subpath compatibility; new scheduler code
@@ -454,7 +456,9 @@ export async function reconcileContextGraph(
   let processed = 0;
   let recovery: PendingOrdinalRecoveryDisposition = { kind: 'not-attempted' };
   const rests = deps.restingOrdinals?.(localCgId, onChainCgId);
-  const outstandingBefore = ordinalsToReconcile(state, head).filter((ordinal) => !rests?.(ordinal));
+  const missingBefore = ordinalsToReconcile(state, head);
+  const outstandingBefore = rests ? missingBefore.filter((ordinal) => !rests(ordinal)) : missingBefore;
+  const resting = missingBefore.length - outstandingBefore.length;
   const configuredLimit = deps.maxOrdinalsPerPass;
   const passLimit = configuredLimit === undefined
     ? Number.POSITIVE_INFINITY
@@ -680,6 +684,7 @@ export async function reconcileContextGraph(
     reconciled,
     pending,
     processed,
+    ...(resting > 0 ? { resting } : {}),
     hasMore,
     shouldContinueImmediately,
     staleTarget,
