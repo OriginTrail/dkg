@@ -18,8 +18,11 @@ End-to-end devnet gate for the chain-driven VM reconciliation effort
 The last one reads a share's arrival from the line that only the handler of a share
 sent straight to the node writes, so the author's catalog, a sync, the reconciler or a
 publish can't stand in for it. When the scene did not come about, for example because
-the share took another way, it fails with `NOT RUN`. The times are explained above the
-test. A share that no core confirmed is kept and offered again; that is tested in
+the share took another way, it fails with `NOT RUN`. Every five minutes from its start a
+Core may ask its peers for the catalog of its graphs, which changes the way of a share.
+The test reads from the logs when that is due and waits up to about three minutes for a
+time between. The times are explained above the test. A share that no core confirmed is
+kept and offered again; that is tested in
 `packages/agent/test/swm-share-holder-cores.test.ts`.
 
 ## Run
@@ -30,7 +33,7 @@ pnpm run build
 pnpm test:devnet:core-peers-features
 ```
 
-Runtime ~3-6 min. The fill-the-gap test stops and restarts one of the
+Runtime ~4-8 min. The fill-the-gap test stops and restarts one of the
 cores 2 to 4 via `./scripts/devnet.sh restart-node`, so expect that node to blip during
 the run. The test of the shares pauses node 3's worker once (SIGSTOP, SIGCONT). Before
 that it connects both Edges to the restarted core again, as a node dials its cores only

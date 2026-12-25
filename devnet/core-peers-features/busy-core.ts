@@ -185,18 +185,47 @@ export async function createHostedGraph(owner: Author, cores: readonly DevnetNod
 }
 
 /**
- * Waits until each Core has asked the graph's owner for its catalog since the mark, and none did in the last 10 s.
- * A Core asks when it starts to host the graph, and again when the owner names a newer catalog.
+ * Every five minutes from its start a Core syncs again with peers it has no fresh sync with, and refreshes what it
+ * knows of its graphs. Either can end with a request for the catalog of every graph at every connected peer. Both
+ * timers begin with one of these lines, so the log tells when they are due.
  */
-export async function untilCatalogAsked(owner: DevnetNode, cores: readonly DevnetNode[], marks: Map<number, number>): Promise<void> {
+const TIMER_LINES = ['RFC-64 public author-catalog transport started', 'Chain event poller started'];
+const TIMER_MS = 5 * 60_000;
+const QUIET_MS = 10_000;
+
+function timerStarts(core: number): number[] {
+  const lines = linesSince(core, new Map());
+  return TIMER_LINES.map((text) => {
+    const line = lines.filter((candidate) => candidate.includes(text)).at(-1);
+    if (line === undefined) throw notRun(`the log of node${core} doesn't say when its timers started: no "${text}"`);
+    return timeOf(line);
+  });
+}
+
+/**
+ * Waits until no Core will ask for the graph's catalog during the next `quietMs`: each has asked the graph's owner
+ * since the mark, none did in the last 10 s, and none is due by its timers. A Core asks when it starts to host the
+ * graph, when the owner names a newer catalog, and by its timers.
+ */
+export async function untilNoCoreAsks(owner: DevnetNode, cores: readonly DevnetNode[], marks: Map<number, number>, quietMs: number): Promise<void> {
   const tails = await Promise.all(cores.map(async (core) => (await identify(core)).peerId.slice(-8)));
+  const starts = cores.flatMap(({ num }) => timerStarts(num));
+  const nextTimer = (at: number): number => Math.min(...starts.map((start) => TIMER_MS - ((at - start) % TIMER_MS)));
+  const fits = (at: number): boolean =>
+    nextTimer(at) >= quietMs && starts.every((start) => (at - start) % TIMER_MS >= QUIET_MS);
+  const began = Date.now();
+  if (!Array.from({ length: TIMER_MS / 1_000 }, (_, second) => began + second * 1_000).some(fits)) {
+    throw notRun(`the Cores started at such times that their timers leave no ${quietMs / 1_000} s free: ${starts.map((start) => new Date(start).toISOString()).join(', ')}`);
+  }
   let last = '';
-  await waitFor('every Core has asked for the catalog, and none asks any more', 120_000, 1_000, async () => {
+  await waitFor('every Core has asked for the catalog, and none will soon', TIMER_MS + 60_000, 1_000, async () => {
     const asked = linesSince(owner.num, marks)
       .filter((line) => line.includes('RFC-64 catalog head(s) to ') && tails.some((tail) => line.includes(tail)));
-    last = asked.at(-1) ?? 'nobody asked';
-    return tails.every((tail) => asked.some((line) => line.includes(tail))) && Date.now() - timeOf(last) > 10_000 ? true : null;
+    last = `${asked.at(-1) ?? 'nobody asked'}; next timer in ${Math.round(nextTimer(Date.now()) / 1_000)} s`;
+    return tails.every((tail) => asked.some((line) => line.includes(tail)))
+      && Date.now() - timeOf(asked.at(-1)!) > QUIET_MS && fits(Date.now()) ? true : null;
   }).catch((err: Error) => { throw notRun(`${err.message}; last seen: ${last}`); });
+  say(`waited ${((Date.now() - began) / 1_000).toFixed(0)} s; the next timer of a Core is due in ${Math.round(nextTimer(Date.now()) / 1_000)} s`);
 }
 
 // ───────────────────────────── logs ─────────────────────────────

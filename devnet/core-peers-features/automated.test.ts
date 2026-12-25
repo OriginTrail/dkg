@@ -523,6 +523,8 @@ describe('Shares — a Core that is stopped for a moment', () => {
   /** Below the earliest repeat, 20 s after a share: what arrives by then came with the first send. */
   const DIRECT_MS = 15_000;
   const RETRY_MS = 90_000;
+  /** From node 6 joining the graph to the last share: about 45 s, and a Core must not ask for the catalog meanwhile. */
+  const SCENE_MS = 75_000;
   const cores = (): DevnetNode[] => CORE_NODES.map((n) => nodes[n]!);
 
   // The gap test above restarted one of the Cores 2 to 4, which the Edges are not connected to since.
@@ -534,9 +536,12 @@ describe('Shares — a Core that is stopped for a moment', () => {
     const owner = await busy.identify(nodes[5]!);
     const author = await busy.identify(nodes[6]!);
     const { graph, root, beforePublish } = await busy.createHostedGraph(owner, cores(), 'retried');
-    // A Core that starts to host a graph asks its connected peers once for the graph's catalog, and follows the
-    // graph from then on at each peer that has it. Node 6 joins after that, so no Core follows the graph there.
-    await busy.untilCatalogAsked(owner, cores(), beforePublish);
+    // A Core that asks a peer for the graph's catalog follows the graph there from then on, and a share of that peer
+    // then takes another way. So node 6 joins when every Core has asked, and none will again until the scene is over.
+    await busy.untilNoCoreAsks(owner, cores(), beforePublish, SCENE_MS);
+    const joined = Date.now();
+    const otherWay = (went: busy.FanOut): Error => busy.notRun(
+      `a Core follows the graph at node6 by now or subscribes to it, so the share took another way, ${Math.round((Date.now() - joined) / 1_000)} s after node6 joined: ${went.line}`);
     const subscribed = await subscribeToGraph(author, graph);
     expect(subscribed.status, `node6 subscribes: ${JSON.stringify(subscribed.json)}`).toBe(200);
     await expectPublishedValues([author], { contextGraphId: graph, subject: root.subject, predicate: busy.VALUE }, [root.value]);
@@ -549,6 +554,7 @@ describe('Shares — a Core that is stopped for a moment', () => {
       const made = await busy.share(author, asset);
       return { sent: made, first: await busy.fanOutOf(author, made) };
     });
+    if (first.cores === 0) throw otherWay(first);
     if (first.cores !== 4 || first.unanswered !== 1 || first.rejected !== 0) {
       throw busy.notRun(`three Cores should have taken the share and one not answered: ${first.line}`);
     }
@@ -570,13 +576,14 @@ describe('Shares — a Core that is stopped for a moment', () => {
     // (publishWorkspaceGossip in packages/agent/src/dkg-agent-publish.ts). Without it node 3 is left out below.
     const conflicting = await busy.share(author, await busy.redraft(author, asset, 'another value'));
     const refused = await busy.fanOutOf(author, conflicting);
+    if (refused.cores === 0) throw otherWay(refused);
     if (refused.cores !== 4 || refused.rejected !== refused.attempted) throw busy.notRun(`all four Cores should have refused another value of the same version: ${refused.line}`);
 
     // The next two. The three Cores that never stood still are the measure, for the same share at the same moment.
     for (const label of ['next', 'second-next']) {
       const next = await busy.share(author, await busy.draft(author, place, label));
       const went = await busy.fanOutOf(author, next);
-      if (went.cores === 0) throw busy.notRun(`a Core subscribes to the graph or follows it by now, so the share took another way: ${went.line}`);
+      if (went.cores === 0) throw otherWay(went);
       const seenAt = await busy.arrivals(CORE_NODES, author, next, DIRECT_MS);
       const arrived = `${label} share: ${busy.describeArrivals(seenAt)}; ${went.line}`;
       busy.say(arrived);
@@ -586,5 +593,5 @@ describe('Shares — a Core that is stopped for a moment', () => {
       expect(seenAt.get(STOPPED)! - others, `node${STOPPED} should get it about as fast as the others. ${arrived}`).toBeLessThan(10_000);
     }
     expect(await busy.sharedValues(nodes[STOPPED]!, asset), `what node${STOPPED} holds of the share made during its stop`).toEqual([asset.value]);
-  }, 600_000);
+  }, 900_000);
 });
