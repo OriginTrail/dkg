@@ -88,8 +88,11 @@ export async function readExpiredShare(input: ExpiredShareInput): Promise<Expire
   if (!isNamed) {
     const share = await readSealedVersion(store, metaGraph, input);
     // The share itself is published when the roots agree, and only the last step of its publish is missing.
-    if (published === 'none' || !share || share.root === published.root) return undefined;
-    ended ||= published.number >= share.number;
+    if (published === 'none' || share === 'unclear' || (share !== 'none' && share.root === published.root)) return undefined;
+    // A release that was cut short has removed the seal, or a part of it. The record keeps the number of the share until its last step.
+    const numbers = share === 'none' ? values(`${DKG}assertionVersion`).map(stripRdfLiteral) : [String(share.number)];
+    if (numbers.length > 1 || !numbers.every(number => /^\d+$/.test(number))) return undefined;
+    ended ||= numbers.every(number => published.number >= BigInt(number));
   }
   if (!ended) return undefined;
 
@@ -258,19 +261,23 @@ async function readPublishedVersion(
   return published && more.length === 0 ? { ...published, version: confirmed['version']! } : 'unclear';
 }
 
-/** The version that the seal of the share commits to; undefined unless there is exactly one. */
+/** The version that the seal of the share commits to. `none`: it isn't whole. `unclear`: there is more than one, or it can't be read. */
 async function readSealedVersion(
   store: TripleStore, metaGraph: string, { contextGraphId, agentAddress, name, subGraphName }: ExpiredShareInput,
-): Promise<AssetVersion | undefined> {
+): Promise<AssetVersion | 'none' | 'unclear'> {
   const seal = assertSafeIri(contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName));
   const result = await store.query(
     `SELECT ?root ?version WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
-      <${seal}> <${ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT}> ?root ; <${ASSERTION_SEAL_PREDICATES.ASSERTION_VERSION}> ?version
+      { <${seal}> <${ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT}> ?root }
+      UNION { <${seal}> <${ASSERTION_SEAL_PREDICATES.ASSERTION_VERSION}> ?version }
     } }`,
     { source: 'publisher.expiredShare.sealedVersion' },
   );
-  const [sealed, ...more] = result.type === 'bindings' ? result.bindings : [];
-  return more.length === 0 ? versionOf(sealed?.['root'], sealed?.['version']) : undefined;
+  if (result.type !== 'bindings') return 'unclear';
+  const [[root, otherRoot], [version, otherVersion]] = (['root', 'version'] as const)
+    .map(name => result.bindings.flatMap(row => row[name] ?? [])) as [string[], string[]];
+  if (otherRoot !== undefined || otherVersion !== undefined) return 'unclear';
+  return root === undefined || version === undefined ? 'none' : versionOf(root, version) ?? 'unclear';
 }
 
 /**

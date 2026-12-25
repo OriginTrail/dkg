@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /** When the name of an expired share is freed, what its record says afterwards, and when the name stays taken. */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ASSERTION_SEAL_PREDICATES, assertionLifecycleUri, contextGraphAssertionUri, contextGraphSharedMemoryMetaUri } from '@origintrail-official/dkg-core';
 import { TripleStoreAsyncLiftPublisher, remainsOfShare, whileVmPublishRuns, type DKGPublisher } from '../src/index.js';
 import { assertionLifecycleWriteLockKey } from '../src/store-write-locks.js';
@@ -45,6 +45,21 @@ const release = ({ publisher, subGraphName }: Asset, conditions?: Parameters<DKG
 const publishOf = ({ shared: { kaUal, assertionVersion } }: Asset) => ({
   ...kaVmPublishRequest({ contextGraphId: CG, name: NAME, kaUal, reservedUal: kaUal, assertionVersion }), agentAddress: AGENT,
 });
+const STOPPED = 'the store has stopped';
+/** The nth change of the store fails, and the ones after it work again. Answers how many there were. */
+function failAtChange(store: Asset['store'], nth: number): () => number {
+  let changes = 0, inside = false;
+  for (const name of ['insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'dropGraph', 'replaceSubject'] as const) {
+    const change = (store[name] as (...args: unknown[]) => Promise<unknown>).bind(store);
+    vi.spyOn(store, name).mockImplementation(async (...args: unknown[]) => {
+      if (inside) return await change(...args) as never;
+      if (++changes === nth) throw new Error(STOPPED);
+      inside = true;
+      try { return await change(...args) as never; } finally { inside = false; }
+    });
+  }
+  return () => changes;
+}
 const recordOf = async ({ store, lifecycle }: Asset) => (await allRows(store))
   .filter(row => row.graph === META && row.subject === lifecycle).map(row => `${row.predicate.replace(DKG, '')} ${row.object}`);
 
@@ -120,6 +135,31 @@ describe('releasing the name of an expired share', () => {
     expect(record.filter(row => /^(vmCurrentAssertion|state|memoryLayer) /.test(row))).toHaveLength(3);
     if (arrange === newerThanPublished) {
       expect(await asset.publisher.assertionReopenEmpty(CG, NAME, AGENT)).toEqual({ kaUal: asset.shared.kaUal, assertionVersion: String(version) });
+    }
+  });
+
+  it.each([
+    ['published under its name before', newerThanPublished, 0],
+    ['published without the name since', newerThanPublished, 2],
+    ['a first share, published without the name', sharedOnce, 1],
+  ] as const)('starts again after it was cut short at any change of the store (%s)', async (_what, arrange, version) => {
+    const conditions = version > 0 ? YOUNG : [] as const;
+    const cutShortAt = async (nth: number) => {
+      const asset = await arrange();
+      if (version > 0) await publishedWithoutTheName(asset, version);
+      await expire(asset);
+      const changes = failAtChange(asset.store, nth);
+      return { asset, result: await release(asset, ...conditions).catch((error: Error) => error.message), changes: changes() };
+    };
+    const { result, changes } = await cutShortAt(Infinity);
+    expect(result).toBe(true);
+    expect(changes).toBeGreaterThan(3);
+
+    for (let nth = 1; nth <= changes; nth += 1) {
+      const { asset, result } = await cutShortAt(nth);
+      expect(result, `change ${nth} of ${changes}`).toBe(STOPPED);
+      expect(await release(asset, ...conditions), `after change ${nth} of ${changes}`).toBe(true);
+      expect(await recordOf(asset)).toEqual(expect.arrayContaining(['state "published"', 'memoryLayer "VM"']));
     }
   });
 
