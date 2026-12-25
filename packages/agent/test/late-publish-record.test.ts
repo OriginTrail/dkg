@@ -86,6 +86,13 @@ describe('a first publish whose transaction is mined after the wait for it ended
     return found.type === 'bindings' ? found.bindings : [];
   };
 
+  const META = contextGraphMetaUri(contextGraphId);
+  /** The access settings that this node keeps as its own for the published version. */
+  async function ownSettings(ual: string) {
+    const rows = await store.query(`CONSTRUCT { <${ual}> ?p ?o } WHERE { GRAPH <${META}> { <${ual}> ?p ?o } }`);
+    return readLocallyTrustedKnowledgeAssetControlEnvelope(store, META, ual, rows.type === 'quads' ? rows.quads : []);
+  }
+
   const seal = ({ agent }: { agent: DKGAgent }): Promise<AssertionFinalizeResult> =>
     agent.assertion.finalize(contextGraphId, name, {
       authorAgentAddress: wallet.address,
@@ -174,11 +181,26 @@ describe('a first publish whose transaction is mined after the wait for it ended
     await settleUnconfirmedPublishes(restarted.agent);
     await expectRecorded(restarted, sealed);
     // Its access settings are among the node's own, as after a publish in time.
-    const { kaUal } = sealed;
-    const rows = await store.query(`CONSTRUCT { <${kaUal}> ?p ?o } WHERE { GRAPH <${contextGraphMetaUri(contextGraphId)}> { <${kaUal}> ?p ?o } }`);
-    expect(await readLocallyTrustedKnowledgeAssetControlEnvelope(store, contextGraphMetaUri(contextGraphId), kaUal, rows.type === 'quads' ? rows.quads : []))
-      .toMatchObject({ accessPolicy: expect.any(String), publisherPeerId: 'peer' });
+    expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'ownerOnly', publisherPeerId: 'peer', allowedPeers: [] });
     expect(restarted.send).not.toHaveBeenCalled();
+  });
+
+  it.each(['beside', 'instead of'] as const)('takes its access settings from the kept transaction, with others %s them in the metadata', async (place) => {
+    const { sealed, ...node } = await timedOutPublish();
+    const row = (predicate: string, value: string) => ({ graph: META, subject: sealed.kaUal, predicate: `http://dkg.io/ontology/${predicate}`, object: `"${value}"` });
+    const handler = node.agent.getOrCreateFinalizationHandler();
+    const write = handler.handleChainReconciledKC.bind(handler);
+    const written = vi.spyOn(handler, 'handleChainReconciledKC').mockImplementation(async (...input) => {
+      const outcome = await write(...input);
+      if (place === 'instead of') await store.deleteByPattern({ graph: META, subject: sealed.kaUal, predicate: 'http://dkg.io/ontology/accessPolicy' });
+      await store.insert([row('accessPolicy', 'allowList'), row('allowedPeer', 'peer-x')]);
+      return outcome;
+    });
+    chain.confirm(sealed);
+    await settleUnconfirmedPublishes(node.agent);
+    expect(written).toHaveBeenCalledOnce();
+    await expectRecorded(node, sealed);
+    expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'ownerOnly', publisherPeerId: 'peer', allowedPeers: [] });
   });
 
   it('is recorded and returned when the user publishes again', async () => {
@@ -202,6 +224,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
 
     await expect(node.publish()).resolves.toMatchObject({ status: 'confirmed', onChainResult: { txHash } });
     await expectRecorded(node, sealed);
+    expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'public', publisherPeerId: 'peer', allowedPeers: [] });
   });
 
   it('is not recorded when the transaction carries other content', async () => {

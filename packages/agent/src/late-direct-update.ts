@@ -88,12 +88,13 @@ export async function materializeDirectUpdate(
     throw error;
   });
   signal?.throwIfAborted();
-  const access = { accessPolicy: request.accessPolicy ?? 'ownerOnly' as const, allowedPeers: [...(request.allowedPeers ?? [])] };
+  const access = {
+    accessPolicy: request.accessPolicy ?? 'ownerOnly' as const, allowedPeers: [...(request.allowedPeers ?? [])], publisherPeerId: agent.peerId };
   if ((request.privateTripleCount ?? 0) > 0) {
     // Each version has its own private part, with its own access settings. Another update may have been staged since,
     // under the same number.
     const scope = createGraphKnowledgeAssetScope(ual, assertionVersion);
-    await agent.publisher['privateAccess'].record({ contextGraphId, scope, subGraphName }, { ...access, publisherPeerId: agent.peerId });
+    await agent.publisher['privateAccess'].record({ contextGraphId, scope, subGraphName }, access);
     if (stagedVersion !== assertionVersion) {
       const secrets = new PrivateContentStore(agent.store, new GraphManager(agent.store));
       const staged = createGraphKnowledgeAssetScope(ual, stagedVersion);
@@ -112,7 +113,6 @@ export async function materializeDirectUpdate(
       publicTripleCount: request.publicTripleCount!,
       ...(request.privateMerkleRoot && { privateMerkleRoot: request.privateMerkleRoot }),
       privateTripleCount: request.privateTripleCount ?? 0,
-      publisherPeerId: share?.publisherPeerId ?? agent.peerId,
       publisherAddress, transactionHash: txHash, blockNumber, blockHash, txIndex, authorAddress,
       ...access,
       ...(subGraphName && { subGraphName }),

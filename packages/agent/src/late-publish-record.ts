@@ -20,7 +20,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import {
   VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, computePrivateRootV10, isDefinitivePreAcceptanceSendFailure,
-  readConfirmedGraphKnowledgeAssetMetadataEnvelope, replaceLocallyTrustedKnowledgeAssetControls, withKeyedLocks,
+  readConfirmedGraphKnowledgeAssetMetadataEnvelope, replaceLocallyTrustedKnowledgeAssetControlEnvelope, withKeyedLocks,
   type AsyncKnowledgeAssetVmPublishRecoveryInput, type DKGPublisher, type KnowledgeAssetVmPublishRequest, type PhaseCallback,
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, PrivateContentStore, deleteByPatternWithoutCount } from '@origintrail-official/dkg-storage';
@@ -579,15 +579,21 @@ async function holdsVersion(
     && bareRoot(ethers.hexlify(local.envelope.merkleRoot)) === bareRoot(version.latestRoot);
 }
 
-/** Keep the access settings of the recorded version among the node's own, as a publish or an update in time does. */
+/**
+ * Keep the access settings of the recorded version among the node's own, as a publish or an update in time does. They
+ * come from the request that was kept with the transaction.
+ */
 async function keepAccessSettings(agent: DKGAgent, request: UnconfirmedPublish['request']): Promise<void> {
-  const { contextGraphId, kaUal, assertionVersion, sealMerkleRoot } = request;
-  if (!await holdsVersion(agent, request, { rootCount: BigInt(assertionVersion!), latestRoot: sealMerkleRoot })) return;
-  const stored = await agent.store.query(
-    `CONSTRUCT { <${kaUal}> ?p ?o } WHERE { GRAPH <${contextGraphMetaUri(contextGraphId)}> { <${kaUal}> ?p ?o } }`,
-    { source: 'agent.latePublish.accessSettings' },
-  );
-  if (stored.type === 'quads') await replaceLocallyTrustedKnowledgeAssetControls(agent.store, kaUal!, stored.quads);
+  const { kaUal, assertionVersion, sealMerkleRoot, accessPolicy, allowedPeers = [] } = request;
+  const isList = accessPolicy === 'allowList' && allowedPeers.length > 0;
+  // A share names the policy of its context graph when nobody chose one. A first publish with a private part does not
+  // take a "public" over from it, also in time.
+  const isFirst = request.name !== undefined && request.vmCurrentAssertion === undefined;
+  const isPublic = accessPolicy === 'public' && !(isFirst && (request.privateTripleCount ?? 0) > 0);
+  await replaceLocallyTrustedKnowledgeAssetControlEnvelope(
+    agent.store, kaUal!, { assertionVersion: assertionVersion!, merkleRoot: ethers.getBytes(sealMerkleRoot) },
+    { accessPolicy: isList || isPublic ? accessPolicy : 'ownerOnly',
+      allowedPeers: isList ? [...allowedPeers] : [], publisherPeerId: agent.peerId });
 }
 
 /**

@@ -208,6 +208,49 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
     }
   }
 
+  const DKG = 'http://dkg.io/ontology/';
+  /** What the asset's metadata names, whoever wrote it. */
+  async function stored(graph: string, subject: string, predicate: string) {
+    const rows = await store.query(`SELECT ?o WHERE { GRAPH <${graph}> { <${subject}> <${DKG}${predicate}> ?o } }`);
+    return rows.type === 'bindings' ? rows.bindings.map(row => row['o']!) : [];
+  }
+  /** Settle while the metadata gets other access settings, before and after the version is written, and the share another sender. */
+  async function settleBesideOtherSettings({ agent }: { agent: DKGAgent }, ual: string, place: 'beside' | 'instead of') {
+    const change = async () => {
+      if (place === 'instead of') await store.deleteByPattern({ graph: META, subject: ual, predicate: `${DKG}accessPolicy` });
+      await store.insert([['accessPolicy', 'allowList'], ['allowedPeer', 'peer-x']].map(([predicate, value]) =>
+        ({ graph: META, subject: ual, predicate: `${DKG}${predicate}`, object: `"${value}"` })));
+    };
+    const shares = await store.query(`SELECT ?g ?s ?o WHERE { GRAPH ?g { ?s <${DKG}publisherPeerId> ?o } FILTER(CONTAINS(STR(?g), "_shared_memory_meta")) }`);
+    const rows = shares.type === 'bindings' ? shares.bindings : [];
+    expect(rows).not.toEqual([]);
+    for (const { g, s, o } of rows) {
+      const row = { graph: g!, subject: s!, predicate: `${DKG}publisherPeerId`, object: o! };
+      await store.delete([row]);
+      await store.insert([{ ...row, object: '"other"' }]);
+    }
+    const handler = agent.getOrCreateFinalizationHandler();
+    const write = handler.handleChainReconciledKC.bind(handler);
+    const written = vi.spyOn(handler, 'handleChainReconciledKC').mockImplementation(async (...input) => {
+      const outcome = await write(...input);
+      await change();
+      return outcome;
+    });
+    await change();
+    await settleUnconfirmedPublishes(agent);
+    expect(written).toHaveBeenCalledOnce();
+    expect(await stored(META, ual, 'allowedPeer')).toContain('"peer-x"');
+    expect(await records()).toEqual([]);
+  }
+
+  it.each(['beside', 'instead of'] as const)('takes its access settings from the kept transaction, with others %s them in the metadata', async (place) => {
+    const { second, ...node } = await timedOutUpdate();
+    chain.mine(second);
+    await settleBesideOtherSettings(node, second.kaUal, place);
+    expect(await node.history()).toMatchObject({ vmCurrentAssertion: bare(second) });
+    expect(await ownSettings(second.kaUal)).toEqual({ accessPolicy: withPrivatePart ? 'ownerOnly' : 'public', publisherPeerId: 'peer', allowedPeers: [] });
+  });
+
   it('is sent once when two requests for it arrive together, and both get its result', async () => {
     const node = await publishedOnce();
     const results = await Promise.allSettled([node.publish(), node.publish()]);
@@ -738,6 +781,36 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
       expect(await ownSettings(late.first.kaUal)).toEqual(own);
     });
 
+    /** Change the kept update as the node reads it. */
+    async function changeKept(change: (request: Record<string, unknown>) => void) {
+      const found = await store.query(`SELECT ?tx ?r WHERE { GRAPH <${RECORDS}> { ?tx <${RECORDS}:direct-record> ?r } }`);
+      const [row] = found.type === 'bindings' ? found.bindings : [];
+      const kept = { graph: RECORDS, subject: row!['tx']!, predicate: `${RECORDS}:direct-record`, object: row!['r']! };
+      const record = JSON.parse(Buffer.from(kept.object.split('"')[1]!, 'base64url').toString('utf8'));
+      change(record.request);
+      await store.delete([kept]);
+      await store.insert([{ ...kept, object: `"${Buffer.from(JSON.stringify(record), 'utf8').toString('base64url')}"` }]);
+    }
+
+    it.each(['beside', 'instead of'] as const)('takes its access settings from the kept transaction, with others %s them in the metadata', async (place) => {
+      const node = await timedOutDirectUpdate(readers('peer-a'));
+      const ual = node.first.kaUal;
+      chain.mine(node.second);
+      await settleBesideOtherSettings(node, ual, place);
+      expect(await ownSettings(ual)).toEqual({ ...readers('peer-a'), publisherPeerId: 'peer' });
+      expect(await stored(META, ual, 'publisherPeerId')).toEqual(['"peer"']);
+      if (withPrivatePart) expect([await fetchedBy(node, 'peer-a'), await fetchedBy(node, 'peer-x')]).toEqual(['secret direct', 'refused']);
+    });
+
+    it('is for its owner only when the kept transaction names no access settings', async () => {
+      const node = await timedOutDirectUpdate(readers('peer-a'));
+      await changeKept((request) => { delete request.accessPolicy; delete request.allowedPeers; });
+      chain.mine(node.second);
+      await settleUnconfirmedPublishes(node.agent);
+      expect(await published(node)).toEqual(holds('2', 'direct'));
+      expect(await ownSettings(node.first.kaUal)).toEqual({ accessPolicy: 'ownerOnly', publisherPeerId: 'peer', allowedPeers: [] });
+    });
+
     it('keeps its own access settings when the same content was sent with others after it, and only it was mined', async () => {
       const node = await timedOutDirectUpdate(readers('peer-a'));
       chain.answers.set(hashOf(1), { status: 'pending-mempool' });
@@ -751,16 +824,6 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
 
     describe('and was signed by an address that is not the one in the UAL', () => {
       const signer = new ethers.Wallet(`0x${'43'.repeat(32)}`).address;
-      /** Change the kept update as the node reads it. */
-      async function changeKept(change: (request: Record<string, unknown>) => void) {
-        const found = await store.query(`SELECT ?tx ?r WHERE { GRAPH <${RECORDS}> { ?tx <${RECORDS}:direct-record> ?r } }`);
-        const [row] = found.type === 'bindings' ? found.bindings : [];
-        const kept = { graph: RECORDS, subject: row!['tx']!, predicate: `${RECORDS}:direct-record`, object: row!['r']! };
-        const record = JSON.parse(Buffer.from(kept.object.split('"')[1]!, 'base64url').toString('utf8'));
-        change(record.request);
-        await store.delete([kept]);
-        await store.insert([{ ...kept, object: `"${Buffer.from(JSON.stringify(record), 'utf8').toString('base64url')}"` }]);
-      }
       const authors = async (ual: string) => {
         const rows = await store.query(`SELECT ?who WHERE { GRAPH <${META}> { <${ual}> <http://www.w3.org/ns/prov#wasAttributedTo> ?who } }`);
         return rows.type === 'bindings' ? rows.bindings.map(row => row['who']) : [];
