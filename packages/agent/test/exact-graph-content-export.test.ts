@@ -298,7 +298,7 @@ describe('ordinary native cold recovery call profile', () => {
       const result = await f.runBatch(initial.recovery);
       expect(result.kind).toBe('completed');
       expect(result.outcomes).toEqual([{
-        ordinal: 0, committed: false, refusal: undefined, outcome: { status: 'already', blockNumber: 100 },
+        ordinal: 0, committed: false, refusal: undefined, outcome: { status: 'already', blockNumber: 100, kaId: f.kaId },
       }]);
       expect(ordinal).toHaveBeenCalledTimes(2);
       expect(latestRoot).toHaveBeenCalledTimes(1);

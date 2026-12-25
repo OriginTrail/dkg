@@ -305,7 +305,7 @@ import {
   askVmReconcileAgainAfterOvertakenPass,
   VmReconcileOvertakenError,
 } from './internal/vm-reconcile-overtaken-pass.js';
-import { createCursorState, type CursorState } from './reconcile-cursor.js';
+import { CONFIRMATION_AGE_MS, createCursorState, type CursorState } from './reconcile-cursor.js';
 import { resolveVmRecoveryExperimentPolicy } from './vm-recovery-experiment-policy.js';
 import { VmRecoveryTimingObserver } from './vm-recovery-timing-observer.js';
 import {
@@ -5085,13 +5085,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
       persistWatermark: (lcg, watermark) => {
         if (!isTargetCurrent()) return;
         if (execution) execution.persistWatermark(lcg, watermark);
-        else void this.persistVmReconcileWatermark(
-          lcg,
-          watermark,
-          target,
-        );
+        else void this.persistVmReconcileWatermark(lcg, watermark, target);
       },
-      confirmationDepth: DKGAgentBase.VM_RECONCILE_CONFIRMATION_DEPTH,
+      confirmationDepth: DKGAgentBase.VM_RECONCILE_CONFIRMATION_DEPTH, confirmationAgeMs: CONFIRMATION_AGE_MS,
+      // The chain's answer, not one from the index's list; in one request.
+      readKaIds: (ocg, ordinals) => Promise.all(ordinals.map(async (ordinal) =>
+        this.chain.getContextGraphKCAt!(ocg, BigInt(ordinal)).catch(() => undefined))),
       log: (msg) => this.log.info(createOperationContext('system'), msg),
       ...(execution?.observePassTimings ? { observePassTimings: execution.observePassTimings } : {}),
     };
@@ -7145,7 +7144,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         contextGraphId: localCgId, onChainCgId: onChainCgId.toString(),
         action: 'already', ordinal, kaId: kaId.toString(), ual, detail: 'local-vm',
       });
-      return { status: 'already', blockNumber: countedAt };
+      return { status: 'already', blockNumber: countedAt, kaId };
     }
     if (localCandidate.kind === 'none') {
       // Nothing local can match any root, so the chain-backed path could only
@@ -7219,7 +7218,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           }
           if (current) {
             this.clearVmReconcileRotationStateForSlot(localCgId, onChainCgId, ordinal);
-            return { status: 'already', blockNumber: completionBlock };
+            return { status: 'already', blockNumber: completionBlock, kaId };
           }
           this.vmReconcileFinalizedSlotEvidence.delete(finalizedSlotKey);
         }
@@ -7331,7 +7330,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           contextGraphId: localCgId, onChainCgId: onChainCgId.toString(),
           action: 'promote', ordinal, kaId: kaId.toString(), ual,
         });
-        return { status: 'reconciled', blockNumber: completionBlock };
+        return { status: 'reconciled', blockNumber: completionBlock, kaId };
       case 'already-confirmed':
         this.clearVmReconcileRotationStateForSlot(localCgId, onChainCgId, ordinal);
         this.pruneVmReconcileCacheKeySiblings(cacheKey);
@@ -7349,7 +7348,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           contextGraphId: localCgId, onChainCgId: onChainCgId.toString(),
           action: 'already', ordinal, kaId: kaId.toString(), ual,
         });
-        return { status: 'already', blockNumber: completionBlock };
+        return { status: 'already', blockNumber: completionBlock, kaId };
       case 'stale-target':
         this.clearVmReconcileRotationStateForSlot(localCgId, onChainCgId, ordinal);
         // A newer root won; do not prune its cache/recent state.
@@ -7367,7 +7366,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           contextGraphId: localCgId, onChainCgId: onChainCgId.toString(),
           action: 'already', ordinal, kaId: kaId.toString(), ual,
         });
-        return { status: 'already', blockNumber: completionBlock };
+        return { status: 'already', blockNumber: completionBlock, kaId };
       case 'receipt-revalidation-pending':
       case 'unverified':
       default:
