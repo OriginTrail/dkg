@@ -46,3 +46,4 @@ packages:
   - "devnet/node-store-persistence"
   - "devnet/swm-host-store-durability"
   - "devnet/marketplace-flows"
+  - "devnet/absent-member"
