@@ -12,9 +12,9 @@
 # slice: M1 writes and shares a named KA while the curator is online,
 # then the curator goes offline. We then assert:
 #
-#   (a) Other members + cores can still serve catchup for the batch
-#       to a late-joining peer (they each have it locally either as
-#       decrypted triples or as opaque ciphertext).
+#   (a) The members still hold the batch, and a node that is not a member
+#       gets nothing of it, even when it keeps a member list of its own
+#       that names it: the graph's members are those on the chain.
 #   (b) For an OPEN publishPolicy CG, a non-curator member can call
 #       /api/knowledge-assets/<name>/vm/publish to finish the path to VM without
 #       the curator coming back online.
@@ -28,7 +28,8 @@
 #   2. M1 writes 4 triples through the named KA lifecycle. Both members
 #      + the core network catch up so the ciphertext is on their disks.
 #   3. Curator's daemon is stopped (simulating offline).
-#   4. M1 + M2 confirm they still have the 4 triples (no regression).
+#   4. M1 + M2 confirm they still have the 4 triples (no regression);
+#      N1, not a member, asks for the batch and gets none of it.
 #   5. M1 (non-curator) calls /api/knowledge-assets/<name>/vm/publish. Must
 #      succeed: status=confirmed + a txHash.
 #   6. Outsider (N1) fetches the on-chain KC and verifies the
@@ -51,6 +52,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=devnet-publish-helpers.sh
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
+# shellcheck source=devnet-observation-helpers.sh
+source "$SCRIPT_DIR/devnet-observation-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 API_PORT_BASE=9201
 CURATOR_NODE=5
@@ -326,49 +329,34 @@ log "While curator offline: M1=$M1_OFFLINE  M2=$M2_OFFLINE"
 [ "$M2_OFFLINE" -ge 4 ] || fail "REGRESSION: M2 lost triples after curator went offline (count=$M2_OFFLINE)"
 
 # ===========================================================================
-act "4b. Late joiner (outsider re-using N1) catches up the batch via M1/M2/cores while curator is offline"
+act "4b. A node that is not a member gets nothing of the batch"
 # ===========================================================================
-# Codex PR #622 R2: the prior version only re-read M1/M2 (already online
-# during the write), never exercising the late-joiner/catchup path the
-# header claims to cover. Now: N1 (otherwise an outsider) pre-creates
-# the CG with the same allowlist + agent address, then triggers catchup.
-# We assert it picks up ≥4 triples WITHOUT the curator coming back.
-#
-# This validates the host-catchup path that the broader LU-6 stack is
-# meant to enable.
-LATE_NODE="$OUTSIDER_NODE"
-LATE_AGENT=$(api_call "$LATE_NODE" GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
-ALLOWED_LATE='["'"$CURATOR_AGENT"'", "'"$M1_AGENT"'", "'"$M2_AGENT"'", "'"$LATE_AGENT"'"]'
-log "Late joiner: $LATE_AGENT (node $LATE_NODE)"
-
-# We can't add a participant on chain without the curator, but we CAN
-# pre-create locally + trust the SWM gossip / host-catchup path. The
-# point of this phase is to prove the data is still discoverable while
-# the curator is offline — not to test on-chain participant management.
-api_call "$LATE_NODE" POST /api/context-graph/create "$(cat <<EOF
-{ "id": "$CG_ID", "name": "curator-offline ${STAMP} (late joiner)",
-  "accessPolicy": 1, "publishPolicy": 1, "allowedAgents": $ALLOWED_LATE }
+OUTSIDER_AGENT=$(api_call "$OUTSIDER_NODE" GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
+ALLOWED_LOCAL='["'"$CURATOR_AGENT"'", "'"$M1_AGENT"'", "'"$M2_AGENT"'", "'"$OUTSIDER_AGENT"'"]'
+log "Not a member: $OUTSIDER_AGENT (node $OUTSIDER_NODE)"
+# Its own node may accept or refuse this local record; neither makes it a member.
+api_call "$OUTSIDER_NODE" POST /api/context-graph/create "$(cat <<EOF
+{ "id": "$CG_ID", "name": "curator-offline ${STAMP} (not a member)",
+  "accessPolicy": 1, "publishPolicy": 1, "allowedAgents": $ALLOWED_LOCAL }
 EOF
 )" >/dev/null || true
-sleep 2
-
-LATE_RESULT=$(count_triples "$LATE_NODE")
-log "Late joiner caught: ${LATE_RESULT:-<read-failed>} triples (curator still offline)"
-if [ -z "$LATE_RESULT" ] || [ "$LATE_RESULT" -lt 4 ] 2>/dev/null; then
-  # On a strictly-curated CG the late joiner can be denied (they weren't
-  # in the original chain-anchored allowlist). That's expected — log
-  # the outcome but don't fail the script: this phase is best-effort
-  # observability, the headline assertion is phase 5.
-  warn "Late joiner did NOT reach 4 triples (got ${LATE_RESULT:-<empty>}). " \
-       "Acceptable if the chain-anchored allowlist denies them; surfacing for awareness."
-else
-  log "✓ late joiner pulled the full batch with curator offline — host-catchup path works"
-fi
+stored_batch_rows() {
+  devnet_storage_query "$DEVNET_DIR" "$(node_port "$1")" \
+    "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?s), \"urn:com:${STAMP}/\")) }" s rows \
+    || fail "node $1's store gave no valid answer"
+}
+for _ in 1 2 3 4 5; do count_triples "$OUTSIDER_NODE" >/dev/null; done
+MEMBER_ROWS=$(stored_batch_rows "$M1_NODE")
+[ "$MEMBER_ROWS" -ge 4 ] || fail "M1's store shows $MEMBER_ROWS rows of the batch, expected 4: this look can't prove an absence"
+OUTSIDER_ROWS=$(stored_batch_rows "$OUTSIDER_NODE")
+[ "$OUTSIDER_ROWS" -eq 0 ] || fail "node $OUTSIDER_NODE is not a member and stores $OUTSIDER_ROWS rows of the batch"
+log "✓ M1 stores $MEMBER_ROWS rows of the batch, node $OUTSIDER_NODE none after five requests"
 
 # ===========================================================================
 act "5. M1 (non-curator) publishes to VM with the curator still offline"
 # ===========================================================================
-PUB_RESP=$(devnet_publish_swm_all_roots "$M1_NODE" "$CG_ID" false)
+# One publish per triple; the helper fails unless each of the four is confirmed.
+PUB_RESP=$(devnet_publish_swm_all_roots "$M1_NODE" "$CG_ID" false) || fail "one of the publishes did not confirm"
 log "M1 publish response: $PUB_RESP"
 STATUS=$(parse_json "$PUB_RESP" '.status')
 TX=$(parse_json    "$PUB_RESP" '.txHash')
@@ -376,7 +364,9 @@ KC=$(parse_json    "$PUB_RESP" '.kaId')
 if [ "$STATUS" != "confirmed" ] || [ -z "$TX" ]; then
   fail "non-curator publish did NOT confirm on-chain (status=$STATUS, tx=$TX) — open-publishPolicy resilience contract BROKEN"
 fi
-log "✓ M1 published to VM without curator: kaId=$KC tx=$TX"
+PUBLISHED=$(devnet_publish_root_count)
+[ "$PUBLISHED" = 4 ] || fail "M1 published $PUBLISHED assets, expected 4"
+log "✓ M1 published all 4 assets to VM without curator, the last: kaId=$KC tx=$TX"
 
 # ===========================================================================
 act "6. Outsider verifies the published KC's merkleRoot exists on chain"
