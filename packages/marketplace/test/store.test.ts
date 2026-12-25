@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { NODE_KEY_PASSPHRASE_ENV, NODE_KEY_SECRET_FILE } from '@origintrail-official/dkg-core';
-import { BuyerStore, parsePlan } from '../src/index.js';
+import { BuyerStore, buyerGrantsFile, parsePlan } from '../src/index.js';
 
 let dir: string;
 const SUBSCRIPTION = `0x${'cd'.repeat(32)}`;
@@ -74,5 +74,15 @@ describe('the buyer store', () => {
     await expect(new BuyerStore(dir).sessionKeyFor(SUBSCRIPTION)).rejects.toThrow();
     process.env[NODE_KEY_PASSPHRASE_ENV] = PASSPHRASE;
     expect((await new BuyerStore(dir).sessionKeyFor(SUBSCRIPTION)).privateKey).toBe(key.privateKey);
+  });
+
+  it('gives the chain adapter one file in its directory, which it makes with the first write', async () => {
+    const file = buyerGrantsFile(join(dir, 'marketplace'));
+    await expect(file.read()).rejects.toThrow('ENOENT');
+    await file.write('{"a":1}');
+    await file.write('{"a":2}');
+    expect(await file.read()).toBe('{"a":2}');
+    expect(await readdir(join(dir, 'marketplace'))).toEqual(['buyer-grants.json']);
+    expect((await stat(join(dir, 'marketplace', 'buyer-grants.json'))).mode & 0o777).toBe(0o600);
   });
 });
