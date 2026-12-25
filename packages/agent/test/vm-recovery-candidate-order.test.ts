@@ -26,6 +26,21 @@ describe('VM recovery candidate transport tiers', () => {
       .toEqual(['stream', 'stream-two', 'other', 'stream-setback', 'other-setback']);
     expect(order(undefined, 'outsider').order).toEqual(order().order);
   });
+  it('sends nodes that leave a busy stream peer to different ones, and changes nothing before that', () => {
+    const cores = ['busy', 'a', 'b', 'c'];
+    const first = (localPeerId: string, busy: boolean) => orderVmRecoveryCandidates({ candidatePeerIds: [...cores, 'other'],
+      streamPeerIds: new Set(cores), hasSetback: () => false, isHeldOff: (peerId) => busy && peerId === 'busy', localPeerId,
+    }).order.filter((peerId) => !busy || peerId !== 'busy');
+    const nodes = Array.from({ length: 300 }, (_, index) => `node-${index}`);
+    expect(new Set(nodes.map((id) => first(id, false).join()))).toEqual(new Set(['busy,a,b,c,other']));
+    const next = nodes.map((id) => first(id, true));
+    expect(next.every((order) => order.at(-1) === 'other')).toBe(true);
+    for (const core of ['a', 'b', 'c']) {
+      const share = next.filter(([peerId]) => peerId === core).length;
+      expect(share).toBeGreaterThan(70); expect(share).toBeLessThan(130);
+    }
+    expect(first('node-1', true)).toEqual(first('node-1', true));
+  });
   it('classifies each candidate once without changing the input rotation', () => {
     const reads = new Map<string, number>();
     orderVmRecoveryCandidates({ candidatePeerIds,
