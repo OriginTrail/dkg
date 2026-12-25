@@ -27,8 +27,8 @@
 // armed repeat, and not within `PRIVATE_EMPTY_VM_HURRY_GAP_MS` of the graph's
 // last attempt, whoever made that. The extra attempt takes no place in the
 // schedule: when it proves nothing, the repeat is armed again for the time it
-// had left, or that gap if it is longer. So writes can at most double the
-// attempts of a sequence, and never use up a repeat.
+// had left, or that gap if it is longer; so too when it fails. Writes can at most
+// double the attempts of a sequence. A final answer ends it, as in any attempt.
 
 import { BoundedRepeatLifecycle, createUnrefRepeatTimers } from './bounded-repeat-lifecycle.js';
 import { settlementsFor } from './context-graph-settlement-coordinator.js';
@@ -154,7 +154,7 @@ class PrivateEmptyVmRepeatSequence {
     void this.#repeat(true);
   }
 
-  /** The extra attempt proved nothing: the repeat it was made beside is armed again. */
+  /** The extra attempt proved nothing, or failed: the repeat it was made beside is armed again. */
   #resumeAfterExtra(): void {
     this.#extraRuns = false;
     this.#schedule.rearm(this.#onDue, PRIVATE_EMPTY_VM_HURRY_GAP_MS);
@@ -201,7 +201,9 @@ class PrivateEmptyVmRepeatSequence {
       console.warn(
         `[private-empty-vm] repeat for "${this.contextGraphId}" failed: ${err instanceof Error ? err.message : String(err)}`,
       );
-      this.#end();
+      // A write asked for the extra attempt: its failure must not cost the graph its repeats.
+      if (extra && !this.#schedule.ended) this.#resumeAfterExtra();
+      else this.#end();
     }
   }
 

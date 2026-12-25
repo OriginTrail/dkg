@@ -562,6 +562,31 @@ describe('the repeat of the empty-VM proof', () => {
       expect(armed).toEqual([]);
     });
 
+    it('keeps the repeats when the extra attempt fails, and makes no second one for the same repeat', async () => {
+      const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const node = memberNode((attempt) => {
+        if (attempt === 2) throw new Error('commit failed');
+        return TRY_LATER;
+      });
+      const progress = privateEmptyVmRepeatProgress(node.agent);
+      await node.settleAfterJoin();
+      now += PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+      progress.hurry!(GRAPH);
+      await settled();
+
+      expect(warned.mock.calls.at(-1)?.[0]).toMatch(/repeat for "approved-private-graph" failed: commit failed/);
+      expect(delays()).toEqual([15_000 - PRIVATE_EMPTY_VM_HURRY_GAP_MS]);
+      expect(progress.catchingUp(GRAPH)).toBe(true);
+      now += PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+      progress.hurry!(GRAPH);
+      await settled();
+      expect(node.attempts()).toBe(2);
+
+      await fireRepeat();
+      expect(node.attempts()).toBe(3);
+      expect(delays()).toEqual([30_000]);
+    });
+
     it('ends for good when the extra attempt gets a final answer', async () => {
       const node = memberNode((attempt) => (attempt === 1 ? TRY_LATER : { proven: false, retry: 'never', stage: 'authority-denied' }));
       const progress = privateEmptyVmRepeatProgress(node.agent);

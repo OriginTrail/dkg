@@ -227,7 +227,7 @@ describe('first write of an approved member into an empty registered private gra
         const realNow = Date.now.bind(Date);
         vi.spyOn(Date, 'now').mockImplementation(() => realNow() + ahead);
       });
-      const UNPROVEN = { proven: false as const, retry: 'later' as const, stage: 'post-proof-metadata-changed' };
+      const UNPROVEN = { proven: false as const, retry: 'later' as const, stage: 'finalized-zero-proof-false' };
 
       /** The curator's metadata is here, the attempt it started ended unproven, and the repeat is armed. */
       async function pausedMemberNode() {
@@ -266,6 +266,29 @@ describe('first write of an approved member into an empty registered private gra
         // The repeat keeps the rest of its time, and the write had its one attempt.
         expect(armed[0]!.delayMs).toBeLessThanOrEqual(15_000 - PRIVATE_EMPTY_VM_HURRY_GAP_MS);
         expect(proofLeaf.attempt).toHaveBeenCalledTimes(2);
+      });
+
+      it('waits along while the first attempt still tries again by itself, and starts none of its own', async () => {
+        const node = await approvedMemberNode();
+        const proven = proofLeaf.attempt.getMockImplementation()!;
+        // What the agent answers when the metadata changed during the proof: ask again in moments.
+        proofLeaf.attempt.mockImplementation(async () => ({
+          proven: false as const, retry: 'soon' as const, stage: 'post-proof-metadata-changed',
+        }));
+        await node.receiveCuratorMetadata();
+        await vi.waitFor(() => expect(proofLeaf.attempt).toHaveBeenCalled(), { timeout: 5_000 });
+
+        // The bound passes before that has led anywhere: no repeat is armed yet that the write could bring forward.
+        writeReadinessWait.timeoutMs = 50;
+        expect(await node.answerTo()).toMatchObject(STILL_CATCHING_UP);
+        expect(armed).toEqual([]);
+
+        // A write within whose bound it does lead somewhere goes through.
+        writeReadinessWait.timeoutMs = originalWait.timeoutMs;
+        proofLeaf.attempt.mockImplementation(proven);
+        expect(await node.answerTo()).toBe('accepted');
+        expect(node.subscription()).toMatchObject({ synced: true });
+        expect(armed).toEqual([]);
       });
 
       it('starts one attempt for as many writes as may wait, and the rest are refused at once', async () => {
