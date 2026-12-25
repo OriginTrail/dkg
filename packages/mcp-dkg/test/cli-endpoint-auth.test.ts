@@ -149,6 +149,48 @@ describe('join credential source', () => {
     expect(vi.mocked(console.log).mock.calls.flat().join('\n')).toContain("set DKG_TOKEN to that node's own token");
   });
 
+  it('records only a token file that the installed config.yaml can use for a node on another computer', async () => {
+    const api = 'http://remote.example:9200'; const requests = daemon();
+    const elsewhere = path.join(root, 'selected.token'); write(elsewhere, 'selected-secret');
+    const said = () => vi.mocked(console.log).mock.calls.flat().join('\n');
+    // join itself uses the file that was chosen for it; the workspace gets a file of its own.
+    expect(await join(`--daemon=${api}`, `--token-file=${elsewhere}`)).toBe(0);
+    expect(requests.map(([, authorization]) => authorization)).toEqual(['Bearer selected-secret', 'Bearer selected-secret']);
+    expect(installed().node).toEqual({ api, tokenFile: 'remote-node.token' });
+    expect(said()).toContain(`(or save it in ${path.join(workspace, '.dkg/remote-node.token')}`);
+    expect(said()).toContain(`does not name ${elsewhere}`);
+    write(path.join(workspace, '.dkg/remote-node.token'), 'selected-secret'); requests.length = 0;
+    expect(await runCli(['status'])).toBe(0);
+    expect(requests).toEqual([['/api/context-graph/list', 'Bearer selected-secret']]);
+
+    // A file in the workspace's .dkg folder stays, also one that is only named so far.
+    vi.mocked(console.log).mockClear();
+    const own = path.join(workspace, '.dkg/own.token'); write(own, 'selected-secret');
+    for (const [tokenFile, ...token] of [[own], ['later.token', '--token=selected-secret']]) {
+      expect(await join(`--daemon=${api}`, `--token-file=${tokenFile}`, ...token)).toBe(0);
+      expect(installed().node).toEqual({ api, tokenFile });
+    }
+    expect(said()).not.toContain('is on another computer');
+
+    // One that is named elsewhere and not there yet counts only for a node on this computer.
+    const missing = path.join(root, 'missing.token');
+    for (const [daemonUrl, tokenFile] of [[api, 'remote-node.token'], ['http://localhost:9200', missing]]) {
+      expect(await join(`--daemon=${daemonUrl}`, `--token-file=${missing}`, '--token=selected-secret')).toBe(0);
+      expect(installed().node).toEqual({ api: daemonUrl, tokenFile });
+    }
+  });
+
+  it('records the token file of a node home for the address that its config.json names', async () => {
+    const api = 'http://192.0.2.10:9400'; const requests = daemon(); const home = path.join(root, 'chosen');
+    write(path.join(home, 'config.json'), '{"apiPort":9400,"apiHost":"192.0.2.10"}'); write(path.join(home, 'auth.token'), 'local-secret');
+    vi.stubEnv('DKG_HOME', home);
+    expect(await join(`--daemon=${api}`)).toBe(0);
+    expect(installed().node).toEqual({ api, tokenFile: path.join(home, 'auth.token') });
+    vi.stubEnv('DKG_HOME', undefined); requests.length = 0;
+    expect(await runCli(['status'])).toBe(0);
+    expect(requests).toEqual([['/api/context-graph/list', 'Bearer local-secret']]);
+  });
+
   it('says which file it left out when join or status contacts another computer', async () => {
     home(9200); daemon();
     vi.stubEnv('DKG_HOME', path.join(root, '.dkg'));

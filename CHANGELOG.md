@@ -60,6 +60,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
   `ContextGraphNameRegistry`, asks the endpoint as before. On a node's first
   start, the scans for new and changed assets no longer skip blocks when the
   index moves on meanwhile. (#4475)
+- For a node on another computer, a workspace's `.dkg/config.yaml` uses only a
+  token of its own: `node.token`, or a token file in the same `.dkg` folder. A
+  link to a file elsewhere doesn't count. The MCP server and its hooks leave
+  any other token file out, name it and say what to do: set `DKG_TOKEN` to that
+  node's own token, or save the token in the folder and name that file in
+  `node.tokenFile`. `dkg-mcp join` records only a file that the workspace can
+  use. A node on this computer works as before. (#4521)
 
 ### Fixed
 

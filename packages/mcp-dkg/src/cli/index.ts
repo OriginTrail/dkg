@@ -28,9 +28,10 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 
-import { resolveCredential } from '../config.js';
+import { resolveCredential, tokenFilePath } from '../config.js';
 import { heldBackTokenHelp } from '../auth-diagnostics.js';
-import { isThisComputer } from '../token-address.js';
+import { isThisComputer, mayReceiveFileToken } from '../token-address.js';
+import { addressForTokenFile } from '../workspace-token.js';
 import { DkgClient, DkgHttpError } from '../client.js';
 import { fetchManifest } from '../manifest/fetch.js';
 import { planInstall, writeInstall, buildReviewMarkdown } from '../manifest/install.js';
@@ -164,6 +165,17 @@ function parseJoinArgs(args: string[]): JoinOptions {
     noSubscribe: values['no-subscribe'],
     skipClaude: values['skip-claude'],
   };
+}
+
+/** Whether the config.yaml that join writes can use `tokenFile` for its daemon. */
+function workspaceCanUse(tokenFile: string, { workspace, daemonUrl }: JoinOptions): boolean {
+  if (isThisComputer(daemonUrl)) return true;
+  const configPath = path.join(workspace, '.dkg', 'config.yaml');
+  const file = tokenFilePath(tokenFile, configPath);
+  // A file that is still to be saved only needs its place in the .dkg folder.
+  return fs.existsSync(file)
+    ? mayReceiveFileToken(daemonUrl, addressForTokenFile(file, configPath, daemonUrl))
+    : file.startsWith(path.dirname(configPath) + path.sep);
 }
 
 export interface ParsedInvite {
@@ -419,15 +431,18 @@ async function cmdJoin(args: string[]): Promise<number> {
   }
 
   // ── 5. Plan + show preview ──
-  // The generated config.yaml names the daemon beside its token file, which
-  // lets that token go there. So a daemon on another computer is not paired
-  // with this computer's default token file.
-  const daemonTokenFile = credential.tokenFile
-    ?? (opts.tokenFileExplicit || isThisComputer(opts.daemonUrl) ? opts.tokenFile : 'remote-node.token');
+  // The generated config.yaml names the daemon beside its token file. For a
+  // daemon on another computer it names a file that it can use there (see
+  // workspace-token.ts), never this computer's default token file.
+  const chosenTokenFile = credential.tokenFile
+    ?? (opts.tokenFileExplicit || isThisComputer(opts.daemonUrl) ? opts.tokenFile : null);
+  const daemonTokenFile = chosenTokenFile && workspaceCanUse(chosenTokenFile, opts) ? chosenTokenFile : 'remote-node.token';
   if (daemonTokenFile === 'remote-node.token') {
     console.log(
       `[join] ${opts.daemonUrl} is on another computer: set DKG_TOKEN to that node's own token ` +
-      `(or save it in ${path.join(opts.workspace, '.dkg', daemonTokenFile)}, kept out of version control).`,
+      `(or save it in ${path.join(opts.workspace, '.dkg', daemonTokenFile)}, kept out of version control).` +
+      (chosenTokenFile && chosenTokenFile !== daemonTokenFile
+        ? ` The installed config.yaml does not name ${chosenTokenFile}: for such a node it can use only a token file in its own folder.` : ''),
     );
   }
   const ctx = {

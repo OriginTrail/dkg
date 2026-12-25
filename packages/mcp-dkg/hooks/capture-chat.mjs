@@ -59,6 +59,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { addressForTokenFile, notSentNote } from './workspace-token.mjs';
 import { mayReceiveFileToken } from './token-address.mjs';
 
 // ── Constants ─────────────────────────────────────────────────
@@ -190,7 +191,9 @@ export function loadConfig() {
     }
   }
 
-  const api = fromFile.node?.api ?? envApi ?? DEFAULT_API;
+  const nodeApi = fromFile.node?.api;
+  const api = nodeApi ?? envApi ?? DEFAULT_API;
+  let namedApi = nodeApi;
   let token = envToken ?? fromFile.node?.token ?? '';
   let tokenSource = envToken === undefined && token ? cfgPath : null;
   if (!token && fromFile.node?.tokenFile && cfgPath) {
@@ -212,12 +215,13 @@ export function loadConfig() {
       const line = raw.split('\n').find((l) => l.trim() && !l.startsWith('#'));
       token = (line ?? '').trim();
       tokenSource = abs;
+      namedApi = addressForTokenFile(abs, cfgPath, nodeApi);
     } catch (err) {
       log(`tokenFile read failed: ${err?.message ?? err}`);
     }
   }
-  if (tokenSource && token && !mayReceiveFileToken(api, fromFile.node?.api)) {
-    log(`the token in ${tokenSource} is not sent to ${api}; set DKG_TOKEN to that node's own token`);
+  if (tokenSource && token && !mayReceiveFileToken(api, namedApi)) {
+    log(notSentNote(tokenSource, api, nodeApi && path.dirname(cfgPath)));
     token = process.env.DKG_AUTH ?? '';
   }
 
