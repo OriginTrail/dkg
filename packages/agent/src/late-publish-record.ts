@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * #2976 — a first publish whose transaction is mined after this node stopped
- * waiting for it (receipt timeout, restart).
+ * #2976 — a publish, the first one or an update, whose transaction is mined
+ * after this node stopped waiting for it (receipt timeout, restart).
  *
  * The named publish waits for its transaction in the request. When that wait
  * ends early, the transaction can still be mined and paid for. So the node
@@ -15,7 +15,7 @@
  */
 
 import { createRpcTimeoutError, type CanonicalFinalizationReceipt, type OnChainPublishResult } from '@origintrail-official/dkg-chain';
-import { assertionLifecycleUri, contextGraphMetaUri, createOperationContext } from '@origintrail-official/dkg-core';
+import { assertionLifecycleUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext } from '@origintrail-official/dkg-core';
 import {
   VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, computePrivateRootV10, isDefinitivePreAcceptanceSendFailure,
   readConfirmedGraphKnowledgeAssetMetadataEnvelope, withKeyedLocks,
@@ -58,6 +58,8 @@ type Settlement =
   | { readonly state: 'recorded'; readonly publish: OnChainPublishResult }
   | { readonly state: 'pending'; readonly retryAtMs: number }
   | { readonly state: 'confirmed-only'; readonly error: Error }
+  /** Confirmed, but the chain has a newer version, which this node does not hold yet: this one is never recorded. */
+  | { readonly state: 'overtaken'; readonly error: Error }
   /** Nothing to wait for: never mined, or a newer version has replaced this one. */
   | { readonly state: 'gone' };
 
@@ -96,21 +98,24 @@ const errorText = (error: unknown): string => error instanceof Error ? error.mes
 const bareRoot = (root?: string | null): string | undefined => root?.toLowerCase().replace(/^0x/, '') || undefined;
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
 
-/** Run a first publish, keeping every transaction it signs until {@link forgetUnconfirmedPublishes}. */
+/** Run a publish, keeping every transaction it signs until {@link forgetUnconfirmedPublishes}. */
 export async function publishKeepingTransactions<T>(
   agent: DKGAgent,
-  input: { contextGraphId: string; name: string; kaUal: string; opts?: FinalizedAssertionVmPublishOptions },
+  input: { contextGraphId: string; name: string; kaUal: string; merkleRoot: Uint8Array; isUpdate: boolean; opts?: FinalizedAssertionVmPublishOptions },
   publish: (onPhase: PhaseCallback) => Promise<T>,
 ): Promise<T> {
-  const { contextGraphId, name, kaUal, opts } = input;
+  const { contextGraphId, name, kaUal, merkleRoot, isUpdate, opts } = input;
   const { publishing } = runtimeOf(agent);
-  // Read beside the publish, so that it adds no wait before the send.
-  const intent = agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name, opts)
-    .then((request) => ({ request }), (error: unknown) => ({ error }));
+  // Read beside the publish, so that it adds no wait before the send. An update stages its content anew before it
+  // signs, so there the read comes first.
+  const readIntent = () => isUpdate ? readUpdateRequest(agent, input) : agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name, opts);
+  const intent = readIntent().catch(() => undefined);
+  if (isUpdate) await intent;
   const write = async (txHash: string, signedAtMs: number): Promise<void> => {
-    const read = await intent;
-    if ('error' in read) throw read.error;
-    await keepTransaction(agent, { txHash, signedAtMs, request: read.request });
+    // A read that failed says nothing about the next one.
+    const request = await intent ?? await readIntent();
+    if (bareRoot(request.sealMerkleRoot) !== bareRoot(ethers.hexlify(merkleRoot))) throw new Error('the asset has other content now');
+    await keepTransaction(agent, { txHash, signedAtMs, request });
   };
   const signed: { readonly txHash: string; written: Promise<void> }[] = [];
   const keep = async (txHash: string): Promise<void> => {
@@ -162,6 +167,18 @@ export async function publishKeepingTransactions<T>(
   }
 }
 
+/** What an update of the asset carries. It keeps the access of the published version, whatever the new share names. */
+async function readUpdateRequest(
+  agent: DKGAgent, { contextGraphId, name, kaUal, opts }: { contextGraphId: string; name: string; kaUal: string; opts?: FinalizedAssertionVmPublishOptions },
+): Promise<KnowledgeAssetVmPublishRequest> {
+  const request = await agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name, { ...opts, directUpdate: true });
+  const { accessPolicy, allowedPeers }: Pick<KnowledgeAssetVmPublishRequest, 'accessPolicy' | 'allowedPeers'> =
+    await agent.publisher['resolveGraphScopedUpdateAccessMeta'](
+      contextGraphMetaUri(contextGraphId), kaUal,
+      { contextGraphId, quads: [], publisherPeerId: agent['node'].peerId.toString() }, (request.privateTripleCount ?? 0) > 0);
+  return { ...request, accessPolicy, allowedPeers };
+}
+
 /**
  * Before a publish is sent: what became of an earlier transaction for the same
  * version of this asset. Returns its on-chain result once exactly this content
@@ -175,14 +192,19 @@ export async function settleEarlierPublish(
   let waiting: { txHash: string; retryAtMs: number } | undefined;
   for (const record of await readRecords(agent, kaUal)) {
     if (BigInt(record.request.assertionVersion!) !== BigInt(assertionVersion)) continue;
-    const settlement = await settle(agent, record);
     const isEdited = bareRoot(record.request.sealMerkleRoot) !== root;
+    const settlement = await settle(agent, record).catch((error: unknown) => {
+      // The asset is recorded, with a catalog update that the timer goes on with: no answer to a publish of other content.
+      if (isEdited && error instanceof ConfirmedCatalogObligationErrorV1) return { state: 'recorded' as const, publish: undefined };
+      throw error;
+    });
     if (settlement.state === 'recorded') {
       if (!isEdited) return settlement.publish;
       throw staleError(`An earlier version of ${kaUal} is published with transaction ${record.txHash}, so this newer `
         + 'content is an update of it. Re-open the shared copy with wm/pull-from (layer "swm"), then finalize, share '
         + 'and publish it.');
     }
+    if (settlement.state === 'overtaken') throw settlement.error;
     if (settlement.state === 'confirmed-only') {
       if (!isEdited) throw settlement.error;
       throw staleError(`${settlement.error.message}. The asset was edited after that transaction was signed, so this node `
@@ -197,37 +219,38 @@ export async function settleEarlierPublish(
   if (!waiting) return undefined;
   throw createRpcTimeoutError(
     `The publish transaction ${waiting.txHash} that this node already signed for ${kaUal} is not confirmed yet. `
-      + 'No second transaction was sent. The node records the asset as published once the chain confirms it. '
+      + 'No second transaction was sent. The node records that version as published once the chain confirms it. '
       + `If that does not happen, publish again after ${new Date(waiting.retryAtMs).toISOString()}.`,
     { txHash: waiting.txHash },
   );
 }
 
 /**
- * Before the content of an asset is replaced that is not recorded as published: what became of its earlier
- * transactions. Only the content that a mined transaction carries can record it, so that must still be here then.
- * Returns whether the asset is recorded as published now, and throws while that is open.
+ * Before the content of an asset is replaced: what became of its open transactions. Only the content that a mined
+ * transaction carries can record it, so that must still be here then. Returns whether an open transaction is recorded
+ * as published now, and throws while that is open.
  */
 export async function settleBeforeReplacing(agent: DKGAgent, kaUal: string): Promise<boolean> {
   const { storeIsEmpty, settling } = runtimeOf(agent);
   // During a timer turn the flag says nothing: the turn sets it before it reads.
   if (storeIsEmpty && !settling) return false;
-  let openTxHash: string | undefined;
+  let open: UnconfirmedPublish | undefined;
   for (const record of await readRecords(agent, kaUal)) {
     const settlement = await settle(agent, record).catch((error: unknown) => {
       // The asset is recorded; its catalog update stays open, and the timer goes on with it.
       if (error instanceof ConfirmedCatalogObligationErrorV1) return { state: 'recorded' as const };
       throw error;
     });
-    if (settlement.state === 'recorded') return true;
+    // Newest first: an open update still needs the content when only the version before it is recorded.
+    if (settlement.state === 'recorded' && BigInt(open?.request.assertionVersion ?? 0) <= BigInt(record.request.assertionVersion!)) return true;
     if (settlement.state === 'confirmed-only') throw settlement.error;
-    if (settlement.state === 'pending') openTxHash ??= record.txHash;
+    if (settlement.state === 'pending') open ??= record;
   }
-  if (openTxHash === undefined) return false;
+  if (!open) return false;
   throw createRpcTimeoutError(
-    `The publish transaction ${openTxHash} that this node already signed for ${kaUal} is not confirmed yet, so the asset `
+    `The publish transaction ${open.txHash} that this node already signed for ${kaUal} is not confirmed yet, so the asset `
       + 'keeps its content for now. Try again later.',
-    { txHash: openTxHash },
+    { txHash: open.txHash },
   );
 }
 
@@ -285,7 +308,10 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
   const resolution = await agent['chain'].resolvePublishTransaction?.(txHash, { signal }) ?? { status: 'not-found' as const };
   const pending = { state: 'pending', retryAtMs: signedAtMs + HOLD_BACK_PENDING_MS } as const;
   if (resolution.status === 'pending-mempool' || resolution.status === 'pending-awaiting-confirmation') return pending;
-  if (resolution.status !== 'confirmed') {
+  // The adapter knows a final transaction that created no asset as "unrecognized": for an update, that is its answer.
+  const isUpdate = request.vmCurrentAssertion !== undefined;
+  const minedUpdate = isUpdate && resolution.status === 'unrecognized';
+  if (resolution.status !== 'confirmed' && !minedUpdate) {
     if (resolution.status === 'not-found' && Date.now() - signedAtMs < HOLD_BACK_NOT_FOUND_MS) {
       return { state: 'pending', retryAtMs: signedAtMs + HOLD_BACK_NOT_FOUND_MS };
     }
@@ -294,9 +320,15 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
     }
     return { state: 'gone' };
   }
-  let receipt = resolution.canonicalReceipt;
+  let receipt = resolution.status === 'confirmed' ? resolution.canonicalReceipt : undefined;
   if (!receipt) {
-    const canonical = await agent['chain'].resolveCanonicalFinalizationReceipt?.(txHash, { signal });
+    const canonical = await agent['chain'].resolveCanonicalFinalizationReceipt?.(txHash, { signal, includeKnowledgeAssetUpdates: isUpdate });
+    if (minedUpdate && canonical?.status === 'rejected' && Date.now() >= pending.retryAtMs) {
+      // The endpoint that answered has no state of that block, so it cannot prove which version the update wrote. Such
+      // an answer does not move on to the next endpoint: hold nothing back for that.
+      if (Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS) await forgetTransaction(agent, txHash);
+      return { state: 'gone' };
+    }
     if (canonical?.status !== 'confirmed') return pending;
     receipt = canonical.receipt;
   }
@@ -308,6 +340,7 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
         `Publish transaction ${txHash} is no longer kept: a newer version of ${request.kaUal} is published`);
       return { state: 'gone' };
     }
+    await assertPrivatePartIsHere(agent, request);
     try {
       await agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(recoveryInput(record, receipt, signal));
     } catch (error) {
@@ -317,15 +350,25 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
     }
     await recordAsPublished(agent, request, receipt.kaId);
   } catch (error) {
+    const newest = await agent['chain'].readKnowledgeAssetVersionSnapshot?.(receipt.kaId, { signal }).catch(() => null);
+    if (newest && newest.rootCount > BigInt(request.assertionVersion!)) {
+      const isHere = await holdsVersion(agent, request, newest);
+      if (isHere || Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS) await forgetTransaction(agent, txHash);
+      return isHere ? { state: 'gone' } : { state: 'overtaken', error: staleError(
+        `Version ${request.assertionVersion} of ${request.kaUal} is confirmed with transaction ${txHash}, but the chain already `
+          + `has version ${newest.rootCount}, which this node does not hold yet. Nothing was sent. Once the node has that version, `
+          + 'finalize, share and publish your content as the next one.') };
+    }
     return { state: 'confirmed-only', error: createRpcTimeoutError(
-      `Publish transaction ${txHash} for ${request.kaUal} is confirmed, but the asset is not recorded as published `
+      `Publish transaction ${txHash} for ${request.kaUal} is confirmed, but its content is not recorded as published `
         + `yet; the node tries again: ${errorText(error)}`,
       { txHash, cause: error },
     ) };
   }
   if (openObligation) throw openObligation;
   await forgetUnconfirmedPublishes(agent, request.kaUal!, request.sealMerkleRoot);
-  return { state: 'recorded', publish: resolution.publish };
+  // The receipt of an update names no block time, and nobody reads it from this result.
+  return { state: 'recorded', publish: resolution.status === 'confirmed' ? resolution.publish : { ...receipt, blockTimestamp: 0 } };
 }
 
 /** Is a newer version than the request's recorded as published here, and does the chain have it too? */
@@ -338,10 +381,37 @@ async function isReplacedByNewerVersion(
   if (published === undefined || published === bareRoot(request.sealMerkleRoot)) return false;
   const local = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(agent.store, { contextGraphId, ual: request.kaUal! });
   if (local.state !== 'confirmed' || bareRoot(ethers.hexlify(local.envelope.merkleRoot)) !== published) return false;
-  const version = BigInt(local.envelope.assertionVersion);
-  if (version <= BigInt(request.assertionVersion!)) return false;
+  if (BigInt(local.envelope.assertionVersion) <= BigInt(request.assertionVersion!)) return false;
   const onChain = await agent['chain'].readKnowledgeAssetVersionSnapshot?.(kaId, { signal });
-  return !!onChain && onChain.rootCount === version && bareRoot(onChain.latestRoot) === published;
+  return !!onChain && await holdsVersion(agent, request, onChain);
+}
+
+/** Is the version that the chain names the one this node holds as published? */
+async function holdsVersion(
+  agent: DKGAgent, { contextGraphId, kaUal }: KnowledgeAssetVmPublishRequest, version: { rootCount: bigint; latestRoot: string },
+): Promise<boolean> {
+  const local = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(agent.store, { contextGraphId, ual: kaUal! });
+  return local.state === 'confirmed' && BigInt(local.envelope.assertionVersion) === version.rootCount
+    && bareRoot(ethers.hexlify(local.envelope.merkleRoot)) === bareRoot(version.latestRoot);
+}
+
+/**
+ * The published copy is public only. An edited draft that was finalized since, or another update that was staged, has
+ * replaced the private part of this version; the asset must not be recorded with that one.
+ */
+async function assertPrivatePartIsHere(agent: DKGAgent, request: KnowledgeAssetVmPublishRequest): Promise<void> {
+  const { contextGraphId, name, subGraphName, agentAddress } = request;
+  const root = bareRoot(request.sealMerkleRoot);
+  // Recorded already: a draft of the next version may have replaced it since.
+  const history = await agent.assertion.history(contextGraphId, name, { agentAddress, subGraphName });
+  if (bareRoot(history?.vmCurrentAssertion) === root && bareRoot(request.vmCurrentAssertion) !== root) return;
+  const privateQuads = await new PrivateContentStore(agent.store, new GraphManager(agent.store))
+    .getKnowledgeAssetPrivateTriples(contextGraphId, createGraphKnowledgeAssetScope(request.kaUal!, request.assertionVersion!), subGraphName);
+  const privateRoot = computePrivateRootV10(privateQuads);
+  if (privateQuads.length !== (request.privateTripleCount ?? 0)
+    || bareRoot(privateRoot && ethers.hexlify(privateRoot)) !== bareRoot(request.privateMerkleRoot)) {
+    throw new Error('this node no longer holds the private part of the published version');
+  }
 }
 
 /**
@@ -349,40 +419,40 @@ async function isReplacedByNewerVersion(
  * recovery leaves the lifecycle alone when the asset was re-opened or shared
  * again since; then only the published pointer is set beside the newer draft,
  * which is how an edited published asset looks, so its next publish is an update.
+ * An update takes the place of the version it was made for, and names it as its origin.
  */
 async function recordAsPublished(agent: DKGAgent, request: KnowledgeAssetVmPublishRequest, kaId: bigint): Promise<void> {
   const { contextGraphId, name, subGraphName, sealMerkleRoot } = request;
   const owner = request.agentAddress!;
   const root = bareRoot(sealMerkleRoot)!;
+  const prior = bareRoot(request.vmCurrentAssertion);
   const lockKey = assertionLifecycleWriteLockKey(contextGraphId, name, owner, subGraphName);
   const shareIsUsedUp = await withKeyedLocks(agent['writeLocks'], [lockKey], async () => {
     const history = await agent.assertion.history(contextGraphId, name, { agentAddress: owner, subGraphName });
     if (!history) throw new Error('this node has no lifecycle record of the asset');
     const [draft, shared, published] = [history.wmCurrentAssertion, history.swmCurrentAssertion, history.vmCurrentAssertion]
       .map(bareRoot);
-    if (published === undefined) {
+    const identity = { contextGraphId, name, subGraphName, agentAddress: history.agentAddress };
+    const stamp = () => agent['publishedNamedKaVmLifecycleWriter']({
+      ...identity, publishedUal: request.kaUal, merkleRoot: root, packedKaId: kaId, priorAssertion: prior });
+    if (published === prior) {
       const copy = await resolveConfirmedGraphScopedVm(agent.store, {
         contextGraphId, ual: request.kaUal!, assertionVersion: BigInt(request.assertionVersion!),
         merkleRoot: ethers.getBytes(sealMerkleRoot), kaId, batchId: kaId, subGraphName,
       });
       if (copy.status !== 'verified') throw new Error('this node does not hold a verified copy of the published version');
-      // That copy is public only. An edited draft that was finalized since replaced the private part of this version.
-      const privateQuads = await new PrivateContentStore(agent.store, new GraphManager(agent.store))
-        .getKnowledgeAssetPrivateTriples(contextGraphId, copy.scope, subGraphName);
-      const privateRoot = computePrivateRootV10(privateQuads);
-      if (privateQuads.length !== (request.privateTripleCount ?? 0)
-        || bareRoot(privateRoot && ethers.hexlify(privateRoot)) !== bareRoot(request.privateMerkleRoot)) {
-        throw new Error('this node no longer holds the private part of the published version');
-      }
-      const identity = { contextGraphId, name, subGraphName, agentAddress: history.agentAddress };
+      await assertPrivatePartIsHere(agent, request);
       if (history.state === 'promoted' && shared === root && (draft ?? root) === root) {
-        await agent['publishedNamedKaVmLifecycleWriter']({ ...identity, publishedUal: request.kaUal, merkleRoot: root, packedKaId: kaId });
+        await stamp();
       } else {
         await agent._stampPointer(assertionLifecycleUri(contextGraphId, history.agentAddress, name, subGraphName),
           VM_CURRENT_ASSERTION_PRED, root, contextGraphMetaUri(contextGraphId));
       }
     } else if (published !== root) {
       throw new Error('the asset is recorded with another published version');
+    } else if (prior !== undefined && history.state === 'published' && (draft ?? root) === root) {
+      // The recovery names the new version only.
+      await stamp();
     }
     return (shared ?? root) === root;
   });
@@ -394,11 +464,12 @@ function recoveryInput(
   { txHash, request }: UnconfirmedPublish, receipt: CanonicalFinalizationReceipt, signal?: AbortSignal,
 ): AsyncKnowledgeAssetVmPublishRecoveryInput {
   // The recovery refuses every value here that does not match the request's seal and reserved asset id.
+  const operationKind = request.vmCurrentAssertion === undefined ? 'create' : 'update';
   const evidence = {
     walletId: 'named-publish',
     request,
     job: { jobId: `named-publish-${txHash}`, status: 'broadcast' },
-    lookup: { operationKind: 'create', txHash },
+    lookup: { operationKind, txHash },
     recovery: {
       inclusion: { txHash: receipt.txHash, blockNumber: receipt.blockNumber, blockHash: receipt.blockHash },
       finalization: {
@@ -407,7 +478,8 @@ function recoveryInput(
       },
       publishProof: {
         merkleRoot: ethers.hexlify(receipt.merkleRoot), authorAddress: receipt.authorAddress ?? '',
-        txIndex: receipt.txIndex, operationKind: 'create',
+        txIndex: receipt.txIndex, operationKind,
+        ...(receipt.assertionVersion === undefined ? {} : { merkleRootCount: `${receipt.assertionVersion}` }),
       },
     },
     signal,

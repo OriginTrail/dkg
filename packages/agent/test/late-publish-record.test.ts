@@ -4,7 +4,7 @@ import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js';
-import type { DKGAgent } from '../src/dkg-agent.js';
+import { DKGAgent } from '../src/dkg-agent.js';
 import { ConfirmedCatalogObligationErrorV1 } from '../src/confirmed-catalog-obligation-error.js';
 import { settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
@@ -53,7 +53,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
   let chain: PublishChain;
   const allocator = makeTestKaNumberAllocator();
   beforeEach(() => { store = new OxigraphStore(); chain = new PublishChain(); });
-  afterEach(() => { vi.useRealTimers(); return store.close(); });
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); return store.close(); });
   const later = (ms: number) => vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + ms });
 
   /** A node process over the same store. Its publish signs `txHash`, then the wait for the receipt ends. */
@@ -148,6 +148,16 @@ describe('a first publish whose transaction is mined after the wait for it ended
       vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
     expect(await publisher.hasSwmShareComplete(contextGraphId, name, wallet.address)).toBe(false);
     expect(await records()).toEqual([]);
+  }
+
+  /** The next recovery records the asset, and only its catalog update fails. */
+  function failCatalogUpdateOnce({ agent }: { agent: DKGAgent }) {
+    const record = vi.spyOn(agent, 'finalizeRecoveredQueuedKnowledgeAssetVmPublish');
+    const finalize = Object.getPrototypeOf(agent).finalizeRecoveredQueuedKnowledgeAssetVmPublish;
+    record.mockImplementationOnce(async (input) => {
+      await finalize.call(agent, input);
+      throw new ConfirmedCatalogObligationErrorV1({} as never, undefined, new Error('catalog is busy'));
+    });
   }
 
   it('is recorded by the timer after a restart, without a second transaction', async () => {
@@ -284,18 +294,21 @@ describe('a first publish whose transaction is mined after the wait for it ended
     await expectNextPublishIsUpdate(node, sealed);
   });
 
-  it('is recorded beside edited content that was shared meanwhile, whose publish is then an update', async () => {
+  it.each([false, true])('is recorded beside edited content that was shared meanwhile, whose publish is then an update (catalog update fails: %s)', async (catalogFails) => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     await reopen(node);
     await edit(node);
     chain.confirm(sealed);
     await reconcile(node, sealed);
     await sealAndShare(node);
+    if (catalogFails) failCatalogUpdateOnce(node);
 
     await expect(node.publish()).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE',
       message: expect.stringContaining('is an update of it') });
     expect(await node.history()).toMatchObject({ vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
     expect(await node.publisher.hasSwmShareComplete(contextGraphId, name, wallet.address)).toBe(true);
+    expect(await records()).toHaveLength(catalogFails ? 1 : 0);
+    await settleUnconfirmedPublishes(node.agent);
     expect(await records()).toEqual([]);
     await reopen(node);
     await expectNextPublishIsUpdate(node, sealed);
@@ -344,6 +357,15 @@ describe('a first publish whose transaction is mined after the wait for it ended
     expect(node.send).toHaveBeenCalledOnce();
   });
 
+  it('is not recorded with a private part that is not its own, though its draft and share are unchanged', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    await store.update!(`DELETE { GRAPH ?g { ?s <urn:secret> ?o } } INSERT { GRAPH ?g { ?s <urn:secret> "other" } } WHERE { GRAPH ?g { ?s <urn:secret> ?o } }`);
+    chain.confirm(sealed);
+    await expect(node.publish()).rejects.toThrow('no longer holds the private part of the published version');
+    expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+    expect(await records()).toHaveLength(1);
+  });
+
   it('gives every old transaction a turn when there are more than one turn asks about', async () => {
     const { agent } = await timedOutPublish();
     const found = await store.query(`SELECT ?r WHERE { GRAPH <${RECORDS}> { ?tx <${RECORDS}:record> ?r } }`);
@@ -375,6 +397,26 @@ describe('a first publish whose transaction is mined after the wait for it ended
     await timedOutPublish();
     expect(recordsAtSend).toEqual([0]);
     await vi.waitFor(async () => expect(await records()).toHaveLength(1), { timeout: 4_000 });
+  });
+
+  it.each([[1, 'before the send'], [2, 'beside the send']])('is kept when the first reads of what it publishes fail (%i), %s', async (failures) => {
+    const read = vi.spyOn(DKGAgent.prototype, 'resolveFinalizedAssertionVmPublishIntent');
+    for (let i = 0; i < failures; i++) read.mockRejectedValueOnce(new Error('store is busy'));
+    const { sealed, ...node } = await timedOutPublish();
+    expect(recordsAtSend).toEqual([failures === 1 ? 1 : 0]);
+    await vi.waitFor(async () => expect(await records()).toHaveLength(1), { timeout: 4_000 });
+    chain.confirm(sealed);
+    await settleUnconfirmedPublishes(node.agent);
+    await expectRecorded(node, sealed);
+  });
+
+  it('is not kept with content that is not the one it carries', async () => {
+    const read = vi.spyOn(DKGAgent.prototype, 'resolveFinalizedAssertionVmPublishIntent');
+    const other = { sealMerkleRoot: `0x${'99'.repeat(32)}` } as Awaited<ReturnType<DKGAgent['resolveFinalizedAssertionVmPublishIntent']>>;
+    read.mockRejectedValueOnce(new Error('store is busy')).mockResolvedValue(other);
+    await timedOutPublish();
+    await new Promise(resolve => setTimeout(resolve, 1_500));
+    expect(await records()).toEqual([]);
   });
 
   it('is sent after five seconds when the write of its record hangs', async () => {
@@ -496,12 +538,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     it('may be replaced when only the catalog update is open, which stays with the timer', async () => {
       const { sealed, ...node } = await timedOutPublish();
       chain.confirm(sealed);
-      const record = vi.spyOn(node.agent, 'finalizeRecoveredQueuedKnowledgeAssetVmPublish');
-      const finalize = record.getMockImplementation() ?? Object.getPrototypeOf(node.agent).finalizeRecoveredQueuedKnowledgeAssetVmPublish;
-      record.mockImplementationOnce(async (input) => {
-        await finalize.call(node.agent, input);
-        throw new ConfirmedCatalogObligationErrorV1({} as never, undefined, new Error('catalog is busy'));
-      });
+      failCatalogUpdateOnce(node);
       await expect(node.agent.settleOpenPublish(sealed.kaUal)).resolves.toBe(true);
       expect(await node.history()).toMatchObject({ state: 'published' });
       expect(await records()).toHaveLength(1);
