@@ -427,7 +427,19 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
     expect(before).toMatchObject(failures);
   });
 
-  it('reads the new contract when the one that keeps the context graphs is replaced under a scan', async () => {
+  it('refreshes once more when a contract change resets the index under the regular refresh', async () => {
+    const harness = makeIndexedAuthorityAdapter();
+    bindProductionRpcTipReader(harness);
+    const gate = harness.holdIndexPageRead();
+    const pending = harness.adapter.contextGraphAuthorityIndexSnapshots!.refresh();
+    await gate.entered;
+    (harness.adapter as any).finalizeKnownHubRotation();
+    await expect(pending).resolves.toBeUndefined();
+    expect(harness.evidence.readOptions).toHaveLength(2);
+  });
+
+  // With three reads of one graph, one scans and the others wait for it.
+  it.each([1, 3])('reads the new contract when the one that keeps the context graphs is replaced under a scan (%i reads)', async (reads) => {
     const harness = makeIndexedAuthorityAdapter();
     bindProductionRpcTipReader(harness);
     const { contextGraphStorage } = (harness.adapter as any).contracts;
@@ -439,14 +451,14 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
       return getLogs({ ...filter, address: GOVERNANCE }); // The stand-in chain knows one address.
     };
     const gate = harness.holdIndexPageRead();
-    const pending = harness.adapter.getContextGraphAuthoritySnapshot(9n);
+    const pending = Promise.all(Array.from({ length: reads }, () => harness.adapter.getContextGraphAuthoritySnapshot(9n)));
     await gate.entered;
     (harness.adapter as any).contracts.contextGraphStorage = {
       connect: () => ({ ...contextGraphStorage.connect(), getAddress: async () => movedTo }),
       getAddress: async () => movedTo,
     };
     (harness.adapter as any).finalizeKnownHubRotation();
-    await expect(pending).resolves.toMatchObject({ contextGraphId: '9' });
+    await expect(pending).resolves.toMatchObject(Array.from({ length: reads }, () => ({ contextGraphId: '9' })));
     expect(new Set(addresses)).toEqual(new Set([GOVERNANCE, movedTo]));
   });
 

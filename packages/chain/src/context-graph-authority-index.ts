@@ -214,6 +214,7 @@ export class ContextGraphAuthorityIndex {
    */
   readonly #outOfReachSince = new Map<string, Readonly<{ token: number; sinceMs: number }>>();
   #closed = false;
+  #resets = 0;
   #lifecycleAbort = new AbortController();
 
   constructor(
@@ -396,7 +397,13 @@ export class ContextGraphAuthorityIndex {
     return this.whenIdle();
   }
 
+  /** How often the index was reset. */
+  get resets(): number {
+    return this.#resets;
+  }
+
   clear(): void {
+    this.#resets += 1;
     this.#lifecycleAbort.abort(new ContextGraphAuthorityIndexClearedError());
     this.#lifecycleAbort = new AbortController();
     this.#repository.clear();

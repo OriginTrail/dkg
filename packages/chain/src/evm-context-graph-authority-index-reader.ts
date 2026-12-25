@@ -430,14 +430,17 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
   /**
    * Runs a read again when the index was reset under it, for example because the
    * Hub names another contract. No endpoint failed then, and the next round asks
-   * for the contracts anew. Every round needs a reset of its own.
+   * for the contracts anew. Every round needs a reset of its own. A read that
+   * only waited for another one's scan fails on the contract that changed.
    */
   const startOverAfterReset = async <T>(read: () => Promise<T>): Promise<T> => {
     for (;;) {
+      const { resets } = dependencies.index;
       try {
         return await read();
       } catch (error) {
-        if (closed || !(error instanceof ContextGraphAuthorityIndexClearedError)) throw error;
+        if (closed || !(error instanceof ContextGraphAuthorityIndexClearedError
+          || (resets !== dependencies.index.resets && isContextGraphAuthorityIndexRetryableError(error)))) throw error;
       }
     }
   };
