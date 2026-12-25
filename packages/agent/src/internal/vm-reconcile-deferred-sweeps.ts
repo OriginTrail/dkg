@@ -36,7 +36,8 @@ export class DeferredVmSweeps {
     const signature = [pass.onChainId, pass.headOrdinal, pass.watermarkBefore].join('/');
     const repeats = previous?.signature === signature ? Math.min(previous.repeats + 1, 3) : 0;
     // First miss costs no delay. Repeated misses wait 2, 4 and at most 5
-    // minutes, keeping a safety net even when a node misses a chain event.
+    // minutes, keeping a safety net even when a node misses a chain event. One
+    // that its chain index missed too shows with the hourly live asset count.
     const delay = [0, 120_000, 240_000, 300_000][repeats]!;
     if (this.stalls.size >= 1_024) this.clear(this.stalls.keys().next().value!);
     this.stalls.set(key, { signature, repeats, retryAt: this.now() + delay });
