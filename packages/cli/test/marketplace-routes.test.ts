@@ -592,6 +592,7 @@ describe('the Marketplace Context Graph at boot', () => {
     const quads = [{ subject: 'urn:test:offer', predicate: 'urn:test:p', object: '"1"', graph: '' }];
     const steps: string[] = [];
     let state: string | undefined;
+    let expired = false;
     let status = 'confirmed';
     let confirmedBefore = false;
     let vmCurrentAssertion: string | undefined;
@@ -599,6 +600,7 @@ describe('the Marketplace Context Graph at boot', () => {
     const node = {
       assertion: {
         history: vi.fn(async () => (state === undefined ? null : { state, reservedUal: 'did:dkg:test/offer-a', vmCurrentAssertion })),
+        releaseExpiredShare: vi.fn(async () => { if (expired) state = 'discarded'; return expired; }),
         pullFrom: step('pullFrom'), reopenEmpty: step('reopenEmpty'), discard: step('discard'), create: step('create'), write: step('write'), promote: step('promote'),
       },
       finishConfirmedPublish: vi.fn(async () => confirmedBefore),
@@ -646,6 +648,11 @@ describe('the Marketplace Context Graph at boot', () => {
     vmCurrentAssertion = 'ab'.repeat(32);
     expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
     expect(node.assertion.write).toHaveBeenLastCalledWith('graph', 'offer-a', quads);
+    // An offer whose share has expired is written like one that was never shared.
+    [state, expired] = ['promoted', true];
+    steps.length = 0;
+    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
+    expect(steps).toEqual(['create', 'write', 'promote']);
     status = 'tentative';
     await expect(assets.publish('offer-a', quads)).rejects.toThrow(/not confirmed on chain \(tentative\)/);
     await assets.recover({ version: 1 });
@@ -666,7 +673,7 @@ describe('the Marketplace Context Graph at boot', () => {
     });
     const node = {
       assertion: {
-        history: vi.fn(async () => ({ state })),
+        history: vi.fn(async () => ({ state })), releaseExpiredShare: vi.fn(async () => false),
         pullFrom: mutation('pullFrom'), discard: mutation('discard'), create: mutation('create'), write: mutation('write'),
         promote: vi.fn(async () => {
           steps.push(unfinished ? 'promote, finishing the one left' : 'promote');
