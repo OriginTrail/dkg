@@ -7,6 +7,7 @@ import {
   createOperationContext,
 } from '@origintrail-official/dkg-core';
 import { TripleStoreAsyncLiftPublisher, remainsOfShare, whileVmPublishRuns, type DKGPublisher } from '../src/index.js';
+import { dropPublishedShare } from '../src/newer-catalog-share.js';
 import { assertionLifecycleWriteLockKey } from '../src/store-write-locks.js';
 import { KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
 import { AGENT, CG, DKG, ENTITY_3, NAME, SCHEMA, makePublisher, q, registerSubGraph, seedShared } from './_helpers/assertion-pull.js';
@@ -204,12 +205,32 @@ describe('releasing the name of an expired share', () => {
     expect(await publisher.assertionReopenEmpty(CG, NAME, AGENT)).toEqual({ kaUal, assertionVersion: '2' });
   });
 
-  it.each([['the published version', '2', true], ['a later version', '3', false], ['a version that is not known', undefined, false]] as const)(
-    'with an operation of %s left in shared memory', async (_what, version, freed) => {
+  it.each([
+    ['a first share', sharedOnce, 1], ['a later share', newerThanPublished, 2],
+  ] as const)('frees it when another node publishes the version that the share waits for (%s)', async (_what, arrange, version) => {
+    const asset = await arrange(), { publisher, store, shared } = asset;
+    await publishedWithoutTheName(asset, version);
+    // What a node does once it has stored a version that it did not publish itself: only the shared graph goes.
+    await dropPublishedShare(store, new Map(), { contextGraphId: CG, scope: createGraphKnowledgeAssetScope(shared.kaUal, version) });
+    const heads = (await allRows(store)).filter(row => row.subject === `${shared.kaUal}#dkg-swm-head` && row.predicate === `${DKG}assertionVersion`);
+    expect(heads.map(row => row.object)).toEqual([expect.stringContaining(`"${shared.assertionVersion}"`)]);
+
+    expect(await release(asset, ...YOUNG)).toBe(true);
+    expect(await recordOf(asset)).toContain('state "published"');
+    if (arrange === newerThanPublished) {
+      expect(await publisher.assertionReopenEmpty(CG, NAME, AGENT)).toEqual({ kaUal: shared.kaUal, assertionVersion: String(version) });
+      await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"Dave"')]);
+    }
+  });
+
+  it.each(['the head', 'an operation'].flatMap(what => ([
+    ['the published version', '2', true], ['a later version', '3', false], ['a version that is not known', undefined, false],
+  ] as const).map(([of, version, freed]) => [what, of, version, freed] as const)))('with %s of %s left in shared memory', async (what, _of, version, freed) => {
     const asset = await newerThanPublished();
     await publishedWithoutTheName(asset, 2);
     await expire(asset);
-    const row = (predicate: string, object: string) => q('urn:dkg:share:left', `${DKG}${predicate}`, object, contextGraphSharedMemoryMetaUri(CG));
+    const subject = what === 'the head' ? `${asset.shared.kaUal}#dkg-swm-head` : 'urn:dkg:share:left';
+    const row = (predicate: string, object: string) => q(subject, `${DKG}${predicate}`, object, contextGraphSharedMemoryMetaUri(CG));
     await asset.store.insert([
       row('kaUal', asset.shared.kaUal),
       ...(version ? [row('assertionVersion', `"${version}"^^<http://www.w3.org/2001/XMLSchema#integer>`)] : []),
