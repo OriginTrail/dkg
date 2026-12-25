@@ -68,6 +68,18 @@ test('the content shapes suite is complete in a run of all suites, whatever shor
   assert.equal(command, 'env CONTENT_SHAPES_STORES_ONLY=0 CONTENT_SHAPES_ONLY=both CONTENT_SHAPES_ALLOW_NO_BLAZEGRAPH=0 /r/scripts/devnet-test-issue-3198-content-shapes.sh');
 });
 
+test('a restart of the same build ends the upgrade suite as skipped in the complete run, and as passed by hand', () => {
+  const suite = suites.find(({ id }) => id === 'upgrade-from-previous-release');
+  assert.equal(suite.exit3, 'SKIPPED');
+  assert.match(suiteCommand(suite, { REPO_ROOT: '/r', RESULTS: '/res' }), /DEVNET_UPGRADE_CONTROL_SKIPS=1 /);
+  const script = read('scripts/devnet-test-upgrade.sh');
+  const end = script.slice(script.lastIndexOf('if [ "$FAIL" -eq 0 ]; then'));
+  const run = (vars) => spawnSync('bash', ['-c', `say() { echo "$*"; }\nFAIL=0; FROM_REF=v1\n${end}`], { env: { PATH: process.env.PATH, ...vars }, encoding: 'utf8' });
+  assert.equal(run({ CONTROL: '1', DEVNET_UPGRADE_CONTROL_SKIPS: '1' }).status, 3);
+  assert.equal(run({ CONTROL: '1' }).status, 0);
+  assert.equal(run({ CONTROL: '0', DEVNET_UPGRADE_CONTROL_SKIPS: '1' }).status, 0);
+});
+
 test('all suites: one network each, but a suite with `after` shares the one of the suite it names', () => {
   const jobs = planJobs(suites);
   assert.deepEqual(jobs.flatMap((job) => job.suites).sort(), suites.map(({ id }) => id).sort());
