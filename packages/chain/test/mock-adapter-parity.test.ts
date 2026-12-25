@@ -131,6 +131,9 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // which never keeps a wallet out.
   'readPublisherWalletBalances',
   'getRequiredPublishTokenAmount', // TODO: missing on mock, cross-check below
+  // Optional: the asset count out of the persisted one-log, with the block it is true for. The
+  // mock keeps no such log; without the method its callers read `getContextGraphKCCount`.
+  'getIndexedContextGraphKCCount',
   // Snapshot reuse requires a finalized block hash plus the exact physical
   // DKGKnowledgeAssets address and binding generation. Mock snapshots
   // intentionally carry none of that EVM evidence, so absence preserves the
