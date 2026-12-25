@@ -20,7 +20,9 @@
  *          "is not finalized". Defect B: durable sync's integrity filter dropped
  *          dkg:assertionVersion, delivering 13 of 14 seal quads.
  *          => Assert a member shares, and a DIFFERENT agent (the curator) can
- *             VM-publish that member's asset successfully.
+ *             VM-publish that member's asset successfully. The member's node learns
+ *             of that from the chain, and the member can then share the next
+ *             version under the same name.
  *
  * Usage: ./scripts/devnet.sh start 6 && node devnet/public-cg-sync-proof/verify-fixes.mjs
  * For a devnet elsewhere set DEVNET_DIR and API_PORT_BASE as for devnet.sh.
@@ -281,6 +283,32 @@ async function main() {
       confirmed
         ? `confirmed, block=${pub.json.blockNumber}, ual=${String(pub.json.ual).slice(0, 60)}`
         : `http=${pub.status} after ${pub.waitedMs}ms: ${JSON.stringify(pub.json).slice(0, 260)}`);
+
+    // The member's node did not publish it, so it learns of the publish from the chain.
+    const learned = await waitFor(async () => {
+      const b = await sparql(2, member.token, cgId,
+        `SELECT ?o WHERE { <${subject}> <https://schema.org/name> ?o }`, { view: 'verifiable-memory' });
+      return { done: b.length > 0, note: `${b.length} values` };
+    }, 420_000);
+    record('#1780: member node has the published version', learned.done,
+      `${learned.done ? '' : 'gave up '}after ${learned.waitedMs}ms: ${learned.note}`);
+
+    const goesOn = '"the member goes on"';
+    const next = await postWhenReady(2, '/api/knowledge-assets', member.token, {
+      name: kaName, contextGraphId: cgId, alsoShareSwm: true,
+      quads: [{ subject, predicate: 'https://schema.org/description', object: goesOn, graph }],
+    }, 60_000, [...NOT_READY, 'KA_PROMOTE_RECOVERY_REQUIRED']);
+    const isNext = next.ok && next.json?.swmShared === true && String(next.json.assertionVersion) === '2';
+    record('#1780: MEMBER shared the next version under the same name', isNext,
+      isNext ? `after ${next.waitedMs}ms` : `http=${next.status} after ${next.waitedMs}ms: ${JSON.stringify(next.json).slice(0, 260)}`);
+
+    const seenNext = await waitFor(async () => {
+      const b = await sparql(1, curator.token, cgId,
+        `SELECT ?g WHERE { GRAPH ?g { <${subject}> <https://schema.org/description> ${goesOn} } }`);
+      return { done: b.length > 0, note: `${b.length} graphs` };
+    }, 180_000);
+    record('#1780: curator node received the next version', seenNext.done,
+      `${seenNext.done ? '' : 'gave up '}after ${seenNext.waitedMs}ms: ${seenNext.note}`);
   }
 
   const passed = results.filter((r) => r.pass === true).length;
