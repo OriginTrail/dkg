@@ -675,6 +675,118 @@ describe('FileWorkspacePublicSnapshotStore GC v1', () => {
     }
   });
 
+  describe('page index rows of snapshots evicted under pressure', () => {
+    /** A store on a disk with room, until `fillDisk`: from then on every aged snapshot is evicted. */
+    async function withPressure(
+      pageIndexes: SnapshotPageIndexStore,
+      run: (fixture: {
+        directory: string;
+        store: FileWorkspacePublicSnapshotStore;
+        logs: string[];
+        age: (path: string, ageMs: number) => Promise<void>;
+        fillDisk: () => void;
+      }) => Promise<void>,
+    ): Promise<void> {
+      const directory = await mkdtemp(join(tmpdir(), 'dkg-snapshot-gc-index-'));
+      const now = Date.now();
+      const logs: string[] = [];
+      let availableBytes = 1024 ** 3;
+      const store = new FileWorkspacePublicSnapshotStore(directory, pageIndexes, {
+        gc: {
+          enabled: true,
+          triggerFreeBytes: 1024 ** 2,
+          targetFreeBytes: 1024 ** 3,
+          hardReserveBytes: 0,
+          minAgeMs: 10_000,
+        },
+        getAvailableBytes: async () => availableBytes,
+        now: () => now,
+        log: (message) => { logs.push(message); },
+      });
+      store.stopGarbageCollection();
+      try {
+        await run({
+          directory,
+          store,
+          logs,
+          age: (path, ageMs) => utimes(path, new Date(now - ageMs), new Date(now - ageMs)),
+          fillDisk: () => { availableBytes = 1024 ** 2 - 1; },
+        });
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+
+    const evicted = digestFor(301);
+    const kept = digestFor(302);
+
+    it('removes the row with the file and keeps the row of a snapshot that stays', async () => {
+      const pageIndexes = new MemoryPageIndexStore();
+      await withPressure(pageIndexes, async ({ directory, store, logs, age, fillDisk }) => {
+        await store.putSnapshot({ digest: evicted, quads: makeQuads(300, 'evicted') });
+        await store.putSnapshot({ digest: kept, quads: makeQuads(300, 'kept') });
+        expect([...pageIndexes.records.keys()].sort()).toEqual([evicted, kept]);
+        await age(snapshotPath(directory, evicted), 30_000);
+        fillDisk();
+
+        expect(await store.collectGarbage()).toMatchObject({ deletedSnapshots: 1, failedDeletions: 0 });
+
+        await expect(stat(snapshotPath(directory, evicted))).rejects.toMatchObject({ code: 'ENOENT' });
+        expect([...pageIndexes.records.keys()]).toEqual([kept]);
+        expect(await store.getSnapshotPage(evicted, 0, 10)).toBeNull();
+        expect(await store.getSnapshotPage(kept, 256, 1)).toEqual(makeQuads(300, 'kept').slice(256, 257));
+        expect(logs).toEqual([]);
+      });
+    });
+
+    it.each([
+      ['rejects', async () => { throw new Error('database or disk is full'); }],
+      // The code a vanished file has: the snapshot was deleted here, it was not already missing.
+      ['rejects with ENOENT', async () => { throw Object.assign(new Error('database or disk is full'), { code: 'ENOENT' }); }],
+      ['throws at once', () => { throw new Error('database or disk is full'); }],
+    ])('still evicts every candidate, and asks only once, when the index store %s', async (_name, failingDelete) => {
+      const pageIndexes = new MemoryPageIndexStore();
+      const deleteRow = vi.spyOn(pageIndexes, 'delete').mockImplementation(failingDelete);
+      await withPressure(pageIndexes, async ({ directory, store, logs, age, fillDisk }) => {
+        await store.putSnapshot({ digest: evicted, quads: makeQuads(3, 'evicted') });
+        await store.putSnapshot({ digest: kept, quads: makeQuads(3, 'kept') });
+        await age(snapshotPath(directory, evicted), 30_000);
+        await age(snapshotPath(directory, kept), 20_000);
+        fillDisk();
+
+        expect(await store.collectGarbage()).toMatchObject({ deletedSnapshots: 2, failedDeletions: 0 });
+
+        for (const digest of [evicted, kept]) {
+          await expect(stat(snapshotPath(directory, digest))).rejects.toMatchObject({ code: 'ENOENT' });
+        }
+        expect(deleteRow.mock.calls).toEqual([[evicted]]);
+        expect(logs).toEqual([expect.stringContaining('database or disk is full')]);
+        // The leftover row is harmless: absent stays absent, and a new copy gets a new index.
+        expect(await store.getSnapshotPage(evicted, 0, 10)).toBeNull();
+        expect(await store.getSnapshot(evicted)).toBeNull();
+        await store.putSnapshot({ digest: evicted, quads: makeQuads(300, 'again') });
+        expect(await store.getSnapshotPage(evicted, 256, 1)).toEqual(makeQuads(300, 'again').slice(256, 257));
+      });
+    });
+
+    it('keeps the row of a current file when only its legacy JSON copy is evicted', async () => {
+      const pageIndexes = new MemoryPageIndexStore();
+      await withPressure(pageIndexes, async ({ directory, store, age, fillDisk }) => {
+        await store.putSnapshot({ digest: evicted, quads: makeQuads(300, 'both-formats') });
+        const legacyPath = snapshotPath(directory, evicted).replace(/\.nq$/, '.json');
+        await writeFile(legacyPath, '[]');
+        await age(legacyPath, 30_000);
+        fillDisk();
+
+        expect(await store.collectGarbage()).toMatchObject({ deletedSnapshots: 1, failedDeletions: 0 });
+
+        await expect(stat(legacyPath)).rejects.toMatchObject({ code: 'ENOENT' });
+        await expect(stat(snapshotPath(directory, evicted))).resolves.toBeTruthy();
+        expect([...pageIndexes.records.keys()]).toEqual([evicted]);
+      });
+    });
+  });
+
   it('removes stale temp files even when free space is above the pressure trigger', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dkg-snapshot-gc-'));
     const hash = DIGEST.slice('sha256:'.length);
