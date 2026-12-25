@@ -608,6 +608,8 @@ export async function handleAgentChatRoutes(ctx: RequestContext): Promise<void> 
     let peer: string | undefined;
     if (peerFilter) {
       peer = (await resolveNameToPeerId(agent, peerFilter)) ?? undefined;
+      // An unknown name matches no message.
+      if (!peer) return jsonResponse(res, 200, { messages: [] });
     }
     const rows = dashDb.getChatMessages({
       peer,
