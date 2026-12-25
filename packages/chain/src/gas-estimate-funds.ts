@@ -18,8 +18,9 @@ const LEAST_TRANSACTION_GAS = 21_000n;
 /**
  * `signer.populateTransaction(request)`, which estimates the gas, with a wallet that cannot pay
  * reported as `INSUFFICIENT_FUNDS`. Only an estimate that carries a fee and fails without revert data
- * costs more: one estimate without the fee and, if that passes, one balance read. When one of these
- * two reads fails in transport, that failure is thrown: nothing is decided, so the next endpoint is asked.
+ * costs more: one estimate without the fee, if that passes one balance read, and if the balance is
+ * enough one more try. When one of the reads fails in transport, that failure is thrown: nothing is
+ * decided, so the next endpoint is asked.
  * An estimate precedes the signature, so a transaction refused here was never sent.
  */
 export async function populateWithinFunds(
@@ -30,19 +31,21 @@ export async function populateWithinFunds(
     return await signer.populateTransaction(request);
   } catch (error) {
     const feePerGas = BigInt(request.maxFeePerGas ?? request.gasPrice ?? 0);
+    const value = BigInt(request.value ?? 0);
     if (feePerGas <= 0n || !isUnexplainedEstimateFailure(error)) throw error;
     const allowance = statedGasAllowance(error);
-    // Before any read: a top-up since the estimate would make the balance look sufficient.
+    // Before any read: a top-up since the estimate would make the balance look sufficient. Both sums
+    // follow from the allowance and the least any transaction costs.
     if (allowance !== undefined && allowance < LEAST_TRANSACTION_GAS) {
-      throw refusedForFunds(`the wallet's balance pays for at most ${allowance} gas at the current fee, and the transaction needs more`, error);
+      throw refusedForFunds(allowance * feePerGas + value, LEAST_TRANSACTION_GAS * feePerGas + value, error);
     }
-    const gasLimit = await estimateWithoutFees(signer, request, error);
+    const gas = await estimateWithoutFees(signer, request, error);
     const balance = await signer.provider!.getBalance(signer.address);
-    const cost = gasLimit * feePerGas + BigInt(request.value ?? 0);
-    // The publish queue reads the cost from this wording, and waits until the balance covers it.
-    if (balance < cost) throw refusedForFunds(`balance ${balance}, tx cost ${cost}`, error);
-    // The wallet can pay by now: a top-up since, or an endpoint that was a block behind.
-    return signer.populateTransaction({ ...request, gasLimit });
+    const cost = gas * feePerGas + value;
+    if (balance < cost) throw refusedForFunds(balance, cost, error);
+    // The wallet can pay by now: a top-up since, or an endpoint that was a block behind. The estimate
+    // with the fee has to pass all the same: it also fails when the base fee has risen above our fee.
+    return signer.populateTransaction(request);
   }
 }
 
@@ -67,6 +70,7 @@ function isUnexplainedEstimateFailure(error: unknown): boolean {
   return action === 'estimateGas' && (data ?? '0x') === '0x' && enrichEvmError(error) === null;
 }
 
-function refusedForFunds(detail: string, cause: unknown): Error {
-  return Object.assign(new Error(`insufficient funds for gas: ${detail}`, { cause }), { code: 'INSUFFICIENT_FUNDS' as const });
+/** The publish queue reads the cost from this wording, and waits until the balance covers it. */
+function refusedForFunds(balance: bigint, cost: bigint, cause: unknown): Error {
+  return Object.assign(new Error(`insufficient funds for gas: balance ${balance}, tx cost ${cost}`, { cause }), { code: 'INSUFFICIENT_FUNDS' as const });
 }
