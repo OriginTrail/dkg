@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { TypedEventBus } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import {
   swmKaWriteLockKey,
@@ -19,7 +20,7 @@ describe('agent finalization admission composition', () => {
       store,
       writeLocks,
       chain: { chainId: 'none' },
-      eventBus: undefined,
+      eventBus: new TypedEventBus(),
       getContextGraphOnChainId: vi.fn(async () => undefined),
       contextGraphMetaProjection: { markDirtyFromQuads: vi.fn() },
       publisher: { clearPublishedKnowledgeAssetSwm: vi.fn() },

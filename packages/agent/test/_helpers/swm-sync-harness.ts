@@ -34,6 +34,8 @@ interface SwmSyncHarnessBaseOptions {
   readonly store: TripleStore;
   readonly cachedSnapshots?: ReadonlyMap<string, readonly Quad[]>;
   readonly remotePeerId?: string;
+  /** The peer id under which this node made its own shares. */
+  readonly ownPeerId?: string;
   readonly fetchPage?: (
     input: SwmSyncHarnessFetchInput,
     fallback: SyncPageResult,
@@ -69,6 +71,7 @@ export function makeSwmSyncHarness(options: SwmSyncHarnessOptions) {
       store: options.store,
       writeLocks: new Map<string, Promise<void>>(),
       invalidateListContextGraphsCache: () => {},
+      ...(options.ownPeerId === undefined ? {} : { ownPeerId: () => options.ownPeerId! }),
     });
   const onReplaceGraph = options.onReplaceGraph;
   if (materializer && onReplaceGraph) {

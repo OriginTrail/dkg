@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/index.js';
+import { MemoryWorkspaceSnapshotStore } from './_helpers/memory-workspace-snapshot-store.js';
+import { swmFixtures } from './swm-descriptor-fixtures.js';
 
 import {
   SwmTargetExecutorV1,
@@ -46,6 +48,36 @@ describe('SWM target executor session factory', () => {
       await store.close();
       vi.restoreAllMocks();
       vi.unstubAllEnvs();
+    }
+  });
+
+  it('keeps a later share that the agent made under its own peer id', async () => {
+    const contextGraphId = 'agent-own-shares';
+    const fx = swmFixtures(contextGraphId);
+    const share = (operationId: string, day: number) => fx.share({ version: 1, ual: 'did:dkg:hardhat:31337/0xdddddddddddddddddddddddddddddddddddddddd/4',
+      operationId, marker: operationId, publisherPeerId: 'peer-own', timestamp: new Date(Date.UTC(2026, 0, day)) });
+    const [earlier, later] = [share('op-earlier', 1), share('op-later', 2)];
+    for (const [peerId, kept] of [['peer-own', 'op-later'], ['peer-other', 'op-earlier']] as const) {
+      const store = new OxigraphStore();
+      const publicSnapshotStore = new MemoryWorkspaceSnapshotStore();
+      await publicSnapshotStore.putSnapshot({ digest: earlier.digest, quads: earlier.payload });
+      const agent = await DKGAgent.create({
+        name: 'OwnShares', listenHost: '127.0.0.1', listenPort: 0, chainAdapter: new MockChainAdapter(), store, publicSnapshotStore,
+      });
+      vi.spyOn(agent.node, 'peerId', 'get').mockReturnValue(peerId as never);
+      vi.spyOn(agent as any, 'fetchSyncPages').mockImplementation(async (...args: unknown[]) => {
+        const quads = args[4] === 'meta' ? earlier.meta : [];
+        return { quads, bytesReceived: 0, resumedFromOffset: 0, nextOffset: quads.length, checkpointKey: `own:${args[4]}`, completed: true, timedOut: false };
+      });
+      try {
+        await store.insert([...later.meta, ...later.payload.map(quad => ({ ...quad, graph: later.assertionGraph }))]);
+        await (agent as any).createSwmTargetExecutorSessionV1().recoverPrivateTarget({ remotePeerId: 'peer-curator', contextGraphId });
+        const content = await store.query(`SELECT DISTINCT ?o WHERE { GRAPH <${later.assertionGraph}> { ?s ?p ?o } }`);
+        expect(content).toMatchObject({ bindings: [{ o: `"${kept}"` }] });
+      } finally {
+        await store.close();
+        vi.restoreAllMocks();
+      }
     }
   });
 

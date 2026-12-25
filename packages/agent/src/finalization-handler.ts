@@ -2168,7 +2168,7 @@ export class FinalizationHandler {
     this.eventBus?.emit(DKGEvent.MEMORY_GRAPH_CHANGED, {
       contextGraphId,
       layers: ['vm'],
-      subGraphName,
+      subGraphName, ual: scope.ual,
       operation: 'verifiable_memory_finalized',
       source,
       counts: { roots: 0, triples: publicTripleCount },

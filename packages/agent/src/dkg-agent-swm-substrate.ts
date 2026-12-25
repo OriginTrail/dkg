@@ -242,6 +242,7 @@ import {
 } from './agent-keystore.js';
 import { GossipPublishHandler } from './gossip-publish-handler.js';
 import { FinalizationHandler } from './finalization-handler.js';
+import { settlingOwnPublishes } from './own-publish-settlement.js';
 import {
   createRetireConfirmedGraphScopedSwmTwinIfOrphaned,
   reconcileFinalizedSwmTwinFromProjection,
@@ -2096,7 +2097,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         this.store,
         this.chain.chainId === 'none' ? undefined : this.chain,
         {
-          eventBus: this.eventBus,
+          eventBus: settlingOwnPublishes(this.eventBus, DKGAgentBase.ownAssetHost(this)),
           // Defensive: resolve a missing pre-cd68fa689 wire CG id locally.
           resolveContextGraphOnChainId: (cgName: string) =>
             this.getContextGraphOnChainId(cgName),

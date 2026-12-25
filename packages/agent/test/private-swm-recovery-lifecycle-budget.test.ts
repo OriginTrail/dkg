@@ -256,6 +256,7 @@ describe('private recovery job ownership and lifecycle outcome', () => {
           _kaUal: string,
           fn: () => Promise<unknown>,
         ) => fn(),
+        isOwnLaterShareMaterialized: async () => false,
         readStoredHead: async () => ({
           version: null,
           shareOperationId: null,

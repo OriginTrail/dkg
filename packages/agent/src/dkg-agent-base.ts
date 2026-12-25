@@ -331,9 +331,9 @@ import { waitForPeerProtocol } from './p2p/protocol-readiness.js';
 import { orderCatchupPeers } from './p2p/peer-selection.js';
 import { reconcileWarmCoreConnections, type WarmCoreAgent } from './p2p/warm-core-connections.js';
 import { fetchSyncPages, type SyncPageResult } from './sync/requester/page-fetch.js';
-import { insertWithOversizeGuard } from './sync/oversize-filter.js';
-import { storeAgentProfileQuads } from './agent-profile-updates.js';
-import { withoutOwnAssetRecords } from './sync/own-asset-records.js';
+import { storeSyncedPage } from './sync/synced-page.js';
+import { settleConfirmedAsset } from './own-publish-settlement.js';
+import type { OwnAssetHost } from './own-lifecycle-record.js';
 import { compactSyncedPrivateRosterGenerations } from './private-roster-version.js';
 import { OversizeTombstoneLog } from './sync/oversize-tombstones.js';
 import { getSyncCheckpointKey, MemorySyncCheckpointStore, MemoryChangelogCursorStore } from './sync/checkpoint/state.js';
@@ -575,7 +575,8 @@ export class DKGAgentBase {
       retireFinalizedSwmTwinCandidate: (candidate, ctx) => agent.retireFinalizedSwmTwinCandidate(candidate, ctx),
       retireLegacySwmAfterVerifiedVmTwin: params => agent.retireLegacySwmAfterVerifiedVmTwin(params),
     };
-    const reconcile: DurableRecoveryHost['reconcile'] = (asset, ctx) => reconcileAfterMaterialization(cleanup, asset, ctx);
+    const reconcile: DurableRecoveryHost['reconcile'] = (asset, ctx) => reconcileAfterMaterialization(cleanup, asset, ctx)
+      .then(() => settleConfirmedAsset(DKGAgentBase.ownAssetHost(agent), asset));
     const heldStore = createDurableHeldStore(agent.store, agent.heldStoreContentFence, (commitment, ctx) => reconcileAfterHeldAsset(cleanup, commitment, ctx), () => agent.chain.chainId === 'none' ? 'integrity-only' : 'confirmed');
     const materialization = new RecoveryMaterializationOwner({
       chain: () => agent.chain, store: () => agent.store,
@@ -1592,18 +1593,17 @@ export class DKGAgentBase {
     return this.oversizeTombstoneLogInstance;
   }
 
-  /**
-   * Sync-ingest store insert (durable sync + registry meta pulls). Guarded by the oversize filter (OT-RFC-56): quads with
-   * a literal over the protocol size limit are dropped + tombstoned BEFORE the insert, so the sync cursor can pass them.
-   */
+  /** What the parts of the agent need that write this node's own lifecycle records beside the author's own calls. */
+  protected static ownAssetHost(agent: DKGAgentBase): OwnAssetHost {
+    return {
+      store: agent.store, writeLocks: agent.writeLocks, publisher: agent.publisher, stampPublished: input => agent.publishedNamedKaVmLifecycleWriter(input),
+      ownAuthors: () => [...agent.localAgents.keys(), agent.defaultAgentAddress, agent.node.peerId], warn: message => agent.log.warn(createOperationContext('sync'), message),
+    };
+  }
+
+  /** Sync-ingest store insert (durable sync + registry meta pulls), see `storeSyncedPage`. */
   protected async insertSyncedQuadsAndInvalidateListCache(quads: Quad[], options?: QueryOptions): Promise<void> {
-    const kept = await withoutOwnAssetRecords(this.store, quads, () => [...this.localAgents.keys(), this.defaultAgentAddress, this.node.peerId], options);
-    const inserted = await storeAgentProfileQuads(this.store, kept, (writes) => insertWithOversizeGuard(
-      (kept) => this.store.insert(kept, options),
-      writes,
-      { recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam) },
-      'durable-sync',
-    ), { ...options, syncPage: true });
+    const inserted = await storeSyncedPage(DKGAgentBase.ownAssetHost(this), quads, (drops, seam) => this.oversizeTombstoneLog.record(drops, seam), options);
     if (inserted.length > 0) {
       try { await compactSyncedPrivateRosterGenerations(this.store, inserted, options); }
       finally { this.invalidateListContextGraphsCache(); }

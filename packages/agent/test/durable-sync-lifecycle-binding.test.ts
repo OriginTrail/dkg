@@ -238,6 +238,8 @@ async function captureGraphScopedStore(
     log: { info: () => {}, warn, debug: () => {} },
     publisher: { clearPublishedKnowledgeAssetSwm: async () => {} },
     writeLocks: new Map(),
+    localAgents: new Map(),
+    node: {},
   };
   agentLike.localCgMatchesOnChainSlot = (DKGAgent.prototype as any).localCgMatchesOnChainSlot;
   agentLike.requireLocalCgMatchesOnChainSlot = (

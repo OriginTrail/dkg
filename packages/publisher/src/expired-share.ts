@@ -184,20 +184,34 @@ function intentTime(term: string): number {
 async function readPublishedVersion(
   store: TripleStore, metaGraph: string, ual: string, pointers: readonly string[],
 ): Promise<{ readonly version: string } | 'none' | 'unclear'> {
+  const confirmed = await readConfirmedVersion(store, metaGraph, ual);
+  if (confirmed === 'unclear') return confirmed;
+  if (confirmed === 'none') return pointers.length === 0 ? 'none' : 'unclear';
+  return pointers.length > 0 && pointers.every(pointer => bareRoot(pointer) === confirmed.root) ? confirmed : 'unclear';
+}
+
+const bareRoot = (term: string) => stripRdfLiteral(term).replace(/^0x/i, '').toLowerCase();
+
+/**
+ * The version of an asset that this node has as confirmed: its root, without
+ * `0x`, and its version as the store has it. "unclear" unless there is exactly one.
+ */
+export async function readConfirmedVersion(
+  store: TripleStore, metaGraph: string, ual: string,
+): Promise<{ readonly root: string; readonly version: string } | 'none' | 'unclear'> {
+  const asset = assertSafeIri(ual);
   const result = await store.query(
     `SELECT ?root ?version WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
-      <${ual}> <${DKG}status> "confirmed" .
-      OPTIONAL { <${ual}> <${DKG}merkleRoot> ?root } OPTIONAL { <${ual}> <${DKG}assertionVersion> ?version }
+      <${asset}> <${DKG}status> "confirmed" .
+      OPTIONAL { <${asset}> <${DKG}merkleRoot> ?root } OPTIONAL { <${asset}> <${DKG}assertionVersion> ?version }
     } }`,
-    { source: 'publisher.expiredShare.confirmedVersion' },
+    { source: 'publisher.confirmedVersion' },
   );
   if (result.type !== 'bindings') return 'unclear';
   const [confirmed, ...more] = result.bindings;
-  if (!confirmed && pointers.length === 0) return 'none';
-  const root = (term: string | undefined) => stripRdfLiteral(term ?? '').replace(/^0x/i, '').toLowerCase();
-  return confirmed?.['version'] && more.length === 0
-    && pointers.length > 0 && pointers.every(pointer => root(pointer) === root(confirmed['root']))
-    ? { version: confirmed['version'] } : 'unclear';
+  if (!confirmed) return 'none';
+  const root = bareRoot(confirmed['root'] ?? '');
+  return confirmed['version'] && more.length === 0 && /^[0-9a-f]{64}$/.test(root) ? { root, version: confirmed['version'] } : 'unclear';
 }
 
 /** A publish job that is under way, or whose transaction is unaccounted for. */

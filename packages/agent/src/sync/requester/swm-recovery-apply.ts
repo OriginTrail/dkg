@@ -295,6 +295,8 @@ export interface VerifiedSwmRecoveryApplyPorts {
 }
 
 export interface VerifiedSwmRecoveryGraphAssetApplyResult {
+  /** The store keeps a later share of this node's own: nothing of the descriptor may be written. */
+  readonly keptOwnLaterShare?: true;
   readonly insertedGraphQuads: number;
   readonly withholdRows: readonly Quad[];
 }
@@ -408,6 +410,10 @@ export async function applyVerifiedSwmRecoveryGraphAsset(params: Readonly<{
             };
           }
         }
+      }
+
+      if (await ports.snapshotMaterializer.isOwnLaterShareMaterialized(params.contextGraphId, descriptor, storedHead)) {
+        return { keptOwnLaterShare: true, insertedGraphQuads: 0, withholdRows: descriptor.metadataQuads };
       }
 
       if (asset.kind === 'replace') {

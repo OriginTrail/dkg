@@ -11,7 +11,7 @@ import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publi
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { repairPublishedDescriptor, type PublishedDescriptorRepairInput } from './published-descriptor-repair.js';
 import { incompleteNamedKaLifecycleOwner } from './incomplete-named-ka-lifecycle.js';
-import { tryWithKeyedLocks, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
+import { tryWithKeyedLocks, assertionLifecycleWriteLockKey, whileVmPublishRuns, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
 
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
@@ -4305,8 +4305,12 @@ export class PublishMethods extends DKGAgentBase {
   ): Promise<void> {
     // The queue job is the operation this recovery serves: every line it logs carries [from:<jobId>].
     const ctx = createOperationContext('publishFromSWM', input.job.jobId);
+    const { contextGraphId, name, agentAddress, subGraphName } = input.request;
     try {
-      await this._finalizeRecoveredQueuedKnowledgeAssetVmPublish(input, ctx);
+      // It announces the version that it stores, then tries once for the lifecycle lock: whoever hears of the version waits.
+      await whileVmPublishRuns(this.publisher,
+        assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress ?? this.defaultAgentAddress ?? this.peerId, subGraphName),
+        () => this._finalizeRecoveredQueuedKnowledgeAssetVmPublish(input, ctx));
     } catch (error) {
       // One line when the reason appears or changes, then summaries: see the module.
       this.namedKaRecoveryPendingLog.deferred(input.request, error, (line) => this.log.warn(ctx, line));

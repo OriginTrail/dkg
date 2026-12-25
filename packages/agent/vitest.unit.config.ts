@@ -112,6 +112,8 @@ export default defineConfig({
       "test/swm-expiry.test.ts",
       "test/expired-share-name.test.ts",
       "test/own-asset-records.test.ts",
+      "test/own-later-share.test.ts",
+      "test/own-publish-settlement.test.ts",
       "test/swm-target-executor.test.ts",
       "test/swm-target-executor-read-graph-pass.test.ts",
       "test/finalized-swm-twin-memo.test.ts",

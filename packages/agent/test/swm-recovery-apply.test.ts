@@ -298,6 +298,7 @@ describe('applySwmRecovery (per-root replace, not union)', () => {
         },
         snapshotMaterializer: {
           withKaWriteLock: async (_cg: string, _sg: string | undefined, _ual: string, fn: () => Promise<unknown>) => fn(),
+          isOwnLaterShareMaterialized: async () => false,
           readStoredHead: async () => ({
             version: null,
             shareOperationId: null,
@@ -358,6 +359,7 @@ describe('applySwmRecovery (per-root replace, not union)', () => {
       replaceMetaForGraphAssets: async () => undefined,
       snapshotMaterializer: {
         withKaWriteLock: async (_cg: string, _sg: string | undefined, _ual: string, fn: () => Promise<unknown>) => fn(),
+        isOwnLaterShareMaterialized: async () => false,
         readStoredHead: async () => ({
           version: null,
           shareOperationId: null,
@@ -459,6 +461,7 @@ describe('applySwmRecovery (per-root replace, not union)', () => {
               _ual: string,
               fn: () => Promise<unknown>,
             ) => fn(),
+            isOwnLaterShareMaterialized: async () => false,
             readStoredHead: async () => kind === 'replace'
               ? {
                   version: null,
@@ -555,6 +558,7 @@ describe('applySwmRecovery (per-root replace, not union)', () => {
             await releaseLock.promise;
             return fn();
           },
+          isOwnLaterShareMaterialized: async () => false,
           readStoredHead: async () => ({
             version: storedVersion,
             shareOperationId: 'live-v5',
@@ -628,6 +632,7 @@ describe('applySwmRecovery (per-root replace, not union)', () => {
           _ual: string,
           fn: () => Promise<unknown>,
         ) => fn(),
+        isOwnLaterShareMaterialized: async () => false,
         readStoredHead: async () => ({
           version: 'not-a-version',
           shareOperationId: descriptor.shareOperationId,
