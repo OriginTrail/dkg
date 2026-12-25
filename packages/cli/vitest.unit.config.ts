@@ -125,6 +125,7 @@ export default defineConfig({
           'test/daemon-log-rotation.test.ts',
           'test/daemon-log-rotation-io.test.ts',
           'test/status-route-rpc.test.ts',
+          'test/status-small-routes.test.ts',
           // Pure: in-process status route and a chain adapter over scripted endpoints.
           'test/status-chain-rpc.test.ts',
           // Pure: in-process balances route over a scripted endpoint and a refused port.
