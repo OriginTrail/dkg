@@ -1,40 +1,55 @@
 #!/usr/bin/env node
 //
 // Settings of an operator that decide how a node shares, confirms, relays and
-// answers. On a running six-node devnet, with a seventh node of its own:
+// answers. On a running six-node devnet, with one more node of its own, which
+// gets the first free number from 7 on and is called Edge 7 here:
 //
 //   1. largeLiteralStorage: Edge 7 keeps a long text of its shared memory in a
 //      file, and in its store only a reference to it. A short text stays in the
 //      store. The long one comes back exactly, on another node as well and after
 //      a restart.
 //   2. enableRelayServer, relayServerCapacity and preferredRelays: Edge 7 relays
-//      and Core 4 doesn't. Both are the only relays of Edges 5 and 6, so a
-//      message between the two can take the way over node 7 and no other.
+//      and reports its number of places, and Core 4 doesn't relay. Edges 5 and 6
+//      have Core 4 as `relay` and only prefer Edge 7, so without the preference
+//      they would have no place there. A message between the two takes the way
+//      over node 7 and no other.
 //   3. corsOrigins and queryAccess: which web pages Core 4 lets read its answers
 //      and change something, and which nodes may ask it about a graph. The other
-//      nodes, without these settings, do the opposite.
+//      nodes, without these settings, do the opposite. About a graph that is
+//      neither in the list of Core 4 nor public on chain it tells nobody anything.
 //   4. vmReconcilerEnabled: false: Core 4 confirms no public publish. With Core 3
 //      off too few are left, and the answer names the reason of Core 4. Once Core
 //      3 is back the publish is confirmed without Core 4.
 //   5. swmAwaitCuratorAck: while Core 3, the curator of a private graph, is off,
-//      member 6 with the setting is told that its share did not go through, and
-//      keeps nothing of it. Member 5 without the setting shares all the same.
+//      member 6 with the setting is told that the curator has not confirmed its
+//      share, and until then neither its shared memory nor that of member 5 has
+//      anything of it. The share is not taken back: node 6 keeps the draft and
+//      tries again by itself, and its first message may arrive late. Once Core 3
+//      is back, all three have it. Member 5 without the setting has its own share
+//      at once, and Core 3 gets it later.
 //   6. messengerOutboxDrain: a message to a node that is off waits. When the node
 //      is back, Edge 5 leaves out the one that is larger than its limit, and
 //      sends it once the limit is gone. Edge 6, without a limit, sends its own.
-//   7. With all of this set, and on Core 4 also the graph catalog and the
-//      changelog of the store on and its reserved slots off: create, share,
-//      publish, update, and read on other nodes.
+//   7. With all of this set, and on Core 4 also the changelog of the store on and
+//      its reserved slots off: create, share, publish, update, and read on other
+//      nodes, and share and read on Core 4. Core 4 has store.graphSetIndex on as
+//      well, but nothing outside the node shows whether it works with it.
 //   8. Every setting goes back and node 7 is removed, also when a step has failed
 //      and on SIGINT or SIGTERM. All nodes are connected again, Core 4 gets what
 //      it missed, and the large message arrives.
 //
+// What stays: the assets and messages, the private graph on nodes 3, 5 and 6 and
+// a small public one on node 4 (followed only by the nodes that made them), and
+// the entries of Core 4's changelog. After a failure also the log of node 7 in
+// $DEVNET_DIR/sharing-settings, and perhaps large messages that still wait in
+// the outboxes of nodes 5 and 6.
+//
 // Exit code: 0 when every check passed, else 1.
 // Env: DEVNET_DIR, API_PORT_BASE, LIBP2P_PORT_BASE, HARDHAT_PORT, and
 // ASSET_WAIT_SEC (180) and CONNECT_WAIT_SEC (120), the longest waits for an
-// asset or a message, and for a connection or an answer.
+// asset or a message (an update gets 7/3 of it), and for a connection or an answer.
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { join } from 'node:path';
 import { minedTransaction, publishShared, shareOne } from './lib/devnet-publish-one.mjs';
@@ -44,8 +59,10 @@ import { brief } from './lib/member-sharing/devnet.mjs';
 import { DEAD_DIRECT_ADDRESS } from './lib/one-graph/profile.mjs';
 
 const GRAPH = 'devnet-test', NODES = [1, 2, 3, 4, 5, 6], CORES = [1, 2, 3, 4];
-const USUAL = 1, PUBLISHER = 2, CURATOR = 3, CORE = 4, SENDER = 5, STRICT = 6, OWN = 7;
+const USUAL = 1, PUBLISHER = 2, CURATOR = 3, CORE = 4, SENDER = 5, STRICT = 6;
 const ASSET_WAIT = Number(process.env.ASSET_WAIT_SEC || 180);
+// A node that missed the message about an update asks for it in rounds, and one round can find no node that has it yet.
+const UPDATE_WAIT = Math.ceil(ASSET_WAIT * 7 / 3);
 const WAIT = Number(process.env.CONNECT_WAIT_SEC || 120);
 const LITERAL_LIMIT = 4096, RELAY_PLACES = 64, MESSAGE_LIMIT = 20_000;
 const HOP = '/libp2p/circuit/relay/0.2.0/hop';
@@ -55,6 +72,9 @@ const rpcUrl = `http://127.0.0.1:${process.env.HARDHAT_PORT || 8545}`;
 const stamp = Date.now().toString(36);
 const devnet = devnetFromEnv();
 const { check, finish } = checkRun();
+/** The number of the node this run adds. */
+const OWN = [7, 8, 9, 10].find(node => !existsSync(devnet.nodeDir(node)) && !devnet.nodePorts(node).some(port => devnet.listening(port)));
+if (!OWN) throw new Error('no free number for an extra node: a folder or a port of each of 7 to 10 is taken');
 
 const status = node => devnet.ask(node, 'GET', '/api/status');
 const ids = Object.fromEntries(await Promise.all(NODES.map(async node => [node, (await status(node)).peerId])));
@@ -82,6 +102,8 @@ const changed = new Map();
 /** The nodes this run has stopped and not started again. */
 const away = new Set();
 let ownNode = false;
+/** Where the log of the added node is kept until the run has passed. */
+const kept = join(devnet.dir, 'sharing-settings'), keptLog = join(kept, `node${OWN}-${stamp}.log`);
 /** Ends a running devnet.sh when a signal stops this script. */
 const halt = new AbortController();
 const devnetSh = (args, env = {}) => devnet.devnetSh(args.map(String), env, 300_000, { signal: halt.signal });
@@ -113,7 +135,6 @@ async function startWith(node, settings) {
 }
 
 async function addOwnNode() {
-  if (existsSync(devnet.nodeDir(OWN)) || devnet.nodePorts(OWN).some(port => devnet.listening(port))) throw new Error(`the folder or a port of node ${OWN} is taken`);
   ownNode = true;
   // No `store`: the setting for long texts works on the embedded store, which is the default without one.
   const { status: exit, output } = await devnetSh(['addnode', OWN, 'edge'], {
@@ -158,9 +179,8 @@ function putBack(startMs) {
       devnet.devnetShSync(['stop-node', String(OWN)], 60_000);
       const open = devnet.nodePorts(OWN).filter(port => devnet.listening(port));
       if (open.length > 0) throw new Error(`it still listens on ${open}`);
-      const kept = join(devnet.dir, 'sharing-settings');
       mkdirSync(kept, { recursive: true });
-      if (existsSync(fileOf(OWN, 'daemon.log'))) copyFileSync(fileOf(OWN, 'daemon.log'), join(kept, `node${OWN}-${stamp}.log`));
+      if (existsSync(fileOf(OWN, 'daemon.log'))) copyFileSync(fileOf(OWN, 'daemon.log'), keptLog);
       rmSync(devnet.nodeDir(OWN), { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
       ownNode = false;
       away.delete(OWN);
@@ -208,12 +228,18 @@ async function valuesOn(node, { subject, contextGraphId }, view) {
     [key, rows.filter(row => bare(row.p) === predicate).map(row => textOf(row.v))]));
 }
 /** Waits until a view of a node shows exactly the values of an asset, each once. */
-const shows = (node, wanted, view) => comesTrue(async () => {
+const shows = (node, wanted, view, seconds = ASSET_WAIT) => comesTrue(async () => {
   const { error, ...seen } = await valuesOn(node, wanted, view);
   const right = !error && Object.entries(wanted.values).every(([key, value]) => seen[key].length === 1 && seen[key][0] === value);
   return { ok: right, why: `node ${node}: ${error ?? Object.entries(seen).map(([key, all]) => `${key} [${all.map(inShort)}]`).join(', ')}` };
-}, ASSET_WAIT);
+}, seconds);
 const SHARED = 'shared-working-memory', PUBLISHED = 'verifiable-memory';
+
+/** Throws when a view of a node shows any value of an asset. That this way of looking finds something has to be shown beside it. */
+async function showsNothingOf(node, unwanted, view) {
+  const { error, ...seen } = await valuesOn(node, unwanted, view);
+  if (error || Object.values(seen).some(all => all.length > 0)) throw new Error(`node ${node}: ${error ?? JSON.stringify(seen).slice(0, 300)}`);
+}
 
 const publish = (node, { name, contextGraphId }) => devnet.api(node, 'POST', assetPath(name, 'vm/publish'), { contextGraphId }, { timeoutMs: 240_000 });
 
@@ -299,22 +325,33 @@ const named = relay => Object.keys(ids).find(node => ids[node] === relay) ?? rel
 async function relays() {
   await check(`as seen by others, Edge ${OWN} relays and Core ${CORE} doesn't; the other Cores do and the other Edges don't`,
     () => relaysAre([...NODES, OWN], [1, 2, 3, OWN]));
-  await needed(`Edges ${SENDER} and ${STRICT} have a place on node ${OWN}, and Core ${CORE} gives none`, async () => {
-    const { relay } = await until(async () => {
-      const { relay: now } = await status(OWN);
-      return { ok: now.reservationsHeld >= 2, relay: now, why: `node ${OWN} has given ${now.reservationsHeld} places` };
+  await needed(`Edges ${SENDER} and ${STRICT}, which prefer node ${OWN} as a relay, have their places there, and Core ${CORE} gives none`, async () => {
+    const { places } = await until(async () => {
+      const answer = await devnet.api(OWN, 'GET', '/api/relay/stats');
+      const holders = answer.json?.reservations?.map(({ peerId }) => peerId) ?? [];
+      return { ok: [SENDER, STRICT].every(node => holders.includes(ids[node])), places: holders,
+        why: answer.status === 200 ? `node ${OWN} has given places to the nodes [${holders.map(named)}]` : brief(answer) };
     }, WAIT);
-    if (relay.reservationCapacity !== RELAY_PLACES) throw new Error(`node ${OWN} has ${relay.reservationCapacity} places, and relayServerCapacity is ${RELAY_PLACES}`);
-    const [without, usual] = (await Promise.all([status(CORE), status(USUAL)])).map(answer => answer.relay);
+    const [own, without, usual] = (await Promise.all([OWN, CORE, USUAL].map(status))).map(answer => answer.relay);
+    if (own.reservationCapacity !== RELAY_PLACES) throw new Error(`node ${OWN} reports ${own.reservationCapacity} places, and relayServerCapacity is ${RELAY_PLACES}`);
     if (without.reservationCapacity !== null || without.reservationsHeld !== 0) throw new Error(`Core ${CORE} has ${without.reservationsHeld} of ${without.reservationCapacity} places given`);
-    if (!(usual.reservationCapacity > 0)) throw new Error(`Core ${USUAL}, without the setting, has ${usual.reservationCapacity} places`);
-    return `${relay.reservationsHeld} of ${relay.reservationCapacity}`;
+    if (!(usual.reservationCapacity > 0) || usual.reservationCapacity === RELAY_PLACES) throw new Error(`Core ${USUAL}, without the setting, reports ${usual.reservationCapacity} places`);
+    return `places of nodes ${places.map(named)}; it reports ${own.reservationCapacity} in all, and Core ${USUAL} ${usual.reservationCapacity}`;
   });
-  await check(`node ${SENDER} doesn't get through to node ${STRICT} over Core ${CORE}`, async () => {
-    const answer = await devnet.api(SENDER, 'POST', '/api/connect', { multiaddr: over(CORE, STRICT) });
-    const seen = await ways(SENDER, STRICT);
-    if (seen.includes(ids[CORE]) || (answer.json?.connected === true && seen.length === 0)) throw new Error(`${brief(answer)}, connected over [${seen.map(named)}]`);
-    return brief(answer).slice(0, 120);
+  await check(`node ${SENDER} doesn't get through to node ${STRICT} over Core ${CORE}, which refuses to relay`, async () => {
+    // A direct connection would be the answer without a new attempt. One over a relay is limited in time and
+    // bytes, and the node tries anew beside it: so the two may have found each other over node 7 already.
+    const wrongWay = async when => {
+      const others = (await ways(SENDER, STRICT)).filter(way => way !== ids[OWN]);
+      if (others.length > 0) throw new Error(`${when} connected over [${others.map(named)}]`);
+    };
+    await wrongWay('before it');
+    const { seen } = await until(async () => {
+      const answer = await devnet.api(SENDER, 'POST', '/api/connect', { multiaddr: over(CORE, STRICT) });
+      await wrongWay('after it');
+      return { ok: answer.status === 400 && answer.text.includes(`could not negotiate ${HOP}`), seen: brief(answer), why: brief(answer) };
+    }, WAIT, 5000);
+    return seen.slice(0, 130);
   });
   await check(`a message from node ${SENDER} reaches node ${STRICT} over node ${OWN} and nothing else`, async () => {
     const onlyOverOwn = async () => {
@@ -371,7 +408,7 @@ async function pages() {
 const early = asset('early', { name: `published before the settings ${stamp}` });
 
 async function remoteQuestions() {
-  const ask = (from, to) => devnet.api(from, 'POST', '/api/query-remote', { peerId: ids[to], lookupType: 'ENTITY_TRIPLES', contextGraphId: GRAPH, entityUri: early.subject });
+  const ask = (from, to, { contextGraphId, subject } = early) => devnet.api(from, 'POST', '/api/query-remote', { peerId: ids[to], lookupType: 'ENTITY_TRIPLES', contextGraphId, entityUri: subject });
   const answered = (from, to) => comesTrue(async () => {
     const answer = await ask(from, to);
     return { ok: answer.json?.status === 'OK' && String(answer.json.ntriples).includes(early.values.name), why: `node ${from} asks node ${to}: ${brief(answer)}` };
@@ -383,11 +420,25 @@ async function remoteQuestions() {
     if (answer.json?.status !== 'ACCESS_DENIED' || answer.json.ntriples || !answer.json.error) throw new Error(brief(answer));
     return answer.json.error;
   });
+  // Without an entry of its own, a graph that is public on chain is answered also under `deny`. So this one isn't registered.
+  await check(`about a graph that is neither in its list nor on chain, Core ${CORE} with defaultPolicy deny tells node ${USUAL} nothing`, async () => {
+    const id = `sharing-settings-unlisted-${stamp}`;
+    const made = await devnet.ask(CORE, 'POST', '/api/context-graph/create', { id, name: `unlisted ${stamp}`, accessPolicy: 0, publishPolicy: 1, register: false });
+    if (made.created !== id || made.onChainId) throw new Error(`the graph: ${JSON.stringify(made).slice(0, 300)}`);
+    const unlisted = asset('unlisted', { name: `in a graph without an entry ${stamp}` }, id);
+    await share(CORE, unlisted);
+    await shows(CORE, unlisted, SHARED);
+    const answer = await ask(USUAL, CORE, unlisted);
+    if (answer.json?.status !== 'ACCESS_DENIED' || answer.json.ntriples || !/is not queryable/.test(answer.json.error)) throw new Error(brief(answer));
+    return answer.json.error;
+  });
 }
 
 // ───────────── 4. to 6. while Core 3 is off ─────────────
 
 let privateGraph;
+/** Who follows the private graph since this run: { node, id }. */
+const follows = [];
 const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 
 /** A member the graph names asks to join it, and follows it once its own node knows the members. */
@@ -402,10 +453,13 @@ async function joinPrivateGraph(member, id, theirs) {
   await asked('POST', `${route}/request-join`, { delegation, curatorPeerId: ids[CURATOR] }, json => json?.alreadyMember === true);
   await asked('GET', `${route}/participants`, undefined, json => json?.allowedAgents?.some(agent => same(agent, theirs.agentAddress)) === true);
   await asked('POST', '/api/context-graph/subscribe', { contextGraphId: id, includeSharedMemory: true }, () => true);
+  follows.push({ node: member, id });
 }
 
+const firstOf = (member, id) => asset(`first-of-${member}`, { name: `first of node ${member}` }, id);
+
 async function makePrivateGraph() {
-  await needed(`nodes ${SENDER} and ${STRICT} are members of a private graph of node ${CURATOR}, and what each shares reaches it`, async () => {
+  await needed(`nodes ${SENDER} and ${STRICT} are members of a private graph of node ${CURATOR}, and what each shares reaches all three`, async () => {
     const [own, ...members] = await Promise.all([CURATOR, SENDER, STRICT].map(node => devnet.ask(node, 'GET', '/api/agent/identity')));
     const id = `${own.agentAddress}/sharing-settings-${stamp}`;
     const made = await devnet.ask(CURATOR, 'POST', '/api/context-graph/create', { id, name: `sharing settings ${stamp}`,
@@ -413,10 +467,9 @@ async function makePrivateGraph() {
     if (made.created !== id || !made.onChainId) throw new Error(`the graph was not created and registered: ${JSON.stringify(made).slice(0, 300)}`);
     await Promise.all([SENDER, STRICT].map((member, i) => joinPrivateGraph(member, id, members[i])));
     for (const member of [SENDER, STRICT]) {
-      const first = asset(`first-of-${member}`, { name: `first of node ${member}` }, id);
+      const first = firstOf(member, id);
       await share(member, first);
-      await shows(CURATOR, first, SHARED);
-      await shows(member, first, SHARED);
+      for (const node of [CURATOR, SENDER, STRICT]) await shows(node, first, SHARED);
     }
     privateGraph = id;
   });
@@ -424,57 +477,83 @@ async function makePrivateGraph() {
 
 const [small, large, largeToo] = ['small', 'large', 'large too'].map((what, i) => (i === 0 ? `${what} ${stamp}` : longText(what)));
 
+/**
+ * Throws when the shared memory of a member has anything of an asset, by what
+ * the node answers and by what lies in its store. Both ways of looking have to
+ * find what node 6 shared there before.
+ */
+async function hasNothingOf(node, unwanted) {
+  const there = firstOf(STRICT, privateGraph);
+  await shows(node, there, SHARED);
+  await showsNothingOf(node, unwanted, SHARED);
+  if (devnet.nodeConfig(node).store?.backend === 'oxigraph') {
+    console.log(`  NOT RUN: a look into the embedded store of node ${node}, which can't be read from outside (no Docker here)`);
+    return;
+  }
+  // The draft of node 6 lies in the same store, in a graph of its working memory. The filter stands outside of GRAPH, where ?g has its value.
+  const copies = ({ subject }) => devnet.stored(node, `<${subject}> ?p ?v } FILTER(REGEX(STR(?g), "/_shared_memory(/|$)")) {`);
+  const [found, wrong] = [there, unwanted].map(copies);
+  if (found === 0 || wrong !== 0) throw new Error(`the store of node ${node} has ${found} values of what was shared before and ${wrong} of this one in shared memory`);
+}
+
 async function curatorOff() {
   if (!privateGraph) throw new Error('there is no private graph with both members');
   const [held, kept] = [STRICT, SENDER].map(node => asset(`while-off-${node}`, { name: `of node ${node} while node ${CURATOR} was off` }, privateGraph));
   const shareHeld = () => devnet.api(STRICT, 'POST', assetPath(held.name, 'swm/share'), { contextGraphId: privateGraph });
-  await check(`node ${STRICT} with swmAwaitCuratorAck says that its share did not go through, and has nothing of it in shared memory`, async () => {
+  const nobodyHasIt = async () => { for (const node of [STRICT, SENDER]) await hasNothingOf(node, held); };
+  await check(`node ${STRICT} with swmAwaitCuratorAck says that the curator has not confirmed its share, and that it will try again`, async () => {
     const draft = await devnet.api(STRICT, 'POST', '/api/knowledge-assets', { contextGraphId: privateGraph, name: held.name, quads: held.quads });
     if (draft.status !== 200 && draft.status !== 201) throw new Error(`the draft: ${brief(draft)}`);
     const answer = await shareHeld();
-    if (answer.status !== 503 || answer.json?.curatorDelivery !== 'unconfirmed') throw new Error(`the share: ${brief(answer)}`);
-    // The same look finds what this node shared before, so an empty list is one.
-    await shows(STRICT, asset(`first-of-${STRICT}`, { name: `first of node ${STRICT}` }, privateGraph), SHARED);
-    const { error, name } = await valuesOn(STRICT, held, SHARED);
-    if (error || name.length > 0) throw new Error(error ?? `its shared memory has [${name}]`);
+    if (answer.status !== 503 || answer.json?.curatorDelivery !== 'unconfirmed' || answer.json.recoveryState !== 'pending') throw new Error(`the share: ${brief(answer)}`);
     return answer.json.error?.slice(0, 160);
   });
-  await check(`node ${SENDER} without the setting shares there all the same`, async () => {
+  await check(`neither node ${STRICT} nor node ${SENDER} has anything of it in shared memory`, nobodyHasIt);
+  await check(`node ${SENDER} without the setting shares there all the same, and node ${STRICT} gets it`, async () => {
     await share(SENDER, kept);
-    await shows(SENDER, kept, SHARED);
+    for (const node of [SENDER, STRICT]) await shows(node, kept, SHARED);
   });
-  return async () => {
-    await check(`the share of node ${STRICT} goes through once the curator is back, and reaches it`, async () => {
-      await until(async () => {
-        const answer = await shareHeld();
-        return { ok: answer.status === 200, why: brief(answer) };
-      }, WAIT, 5000);
-      await shows(CURATOR, held, SHARED);
-    });
+  return {
+    stillOff: () => check(`just before node ${CURATOR} starts, nodes ${STRICT} and ${SENDER} still have nothing of the unconfirmed share`, nobodyHasIt),
+    async back() {
+      // Whether the first message arrives late or a new attempt comes first is open. In the end everybody has it, once.
+      await check(`once the curator is back, the share of node ${STRICT} is confirmed, and nodes ${CURATOR}, ${STRICT} and ${SENDER} have it`, async () => {
+        await until(async () => {
+          const answer = await shareHeld();
+          return { ok: answer.status === 200, why: brief(answer) };
+        }, ASSET_WAIT, 5000);
+        for (const node of [CURATOR, STRICT, SENDER]) await shows(node, held, SHARED);
+      });
+      await check(`the curator also gets what node ${SENDER} shared without it`, () => shows(CURATOR, kept, SHARED));
+    },
   };
 }
 
 async function messagesWait() {
+  const outboxOf = async node => (await devnet.ask(node, 'GET', '/api/slo')).outbox;
+  // The counters are about the whole outbox, which may still have something of an earlier run.
+  const before = await outboxOf(SENDER);
   await needed(`messages of nodes ${SENDER} and ${STRICT} to node ${CURATOR}, which is off, wait`, async () => {
     for (const [from, text] of [[SENDER, large], [SENDER, small], [STRICT, largeToo]]) {
       const answer = await send(from, CURATOR, text);
       if (answer.delivered !== false || answer.queued !== true) throw new Error(`node ${from} answers to ${inShort(text)}: ${JSON.stringify(answer).slice(0, 300)}`);
     }
   });
-  return async () => {
+  return { async back() {
     await check(`node ${STRICT} without a limit sends its large message`, () => arrives(STRICT, CURATOR, largeToo));
     await check(`node ${SENDER} sends the small one`, () => arrives(SENDER, CURATOR, small));
     await check(`node ${SENDER} keeps the one above its limit of ${MESSAGE_LIMIT} bytes and says so`, async () => {
       const { outbox } = await until(async () => {
-        const { outbox: now } = await devnet.ask(SENDER, 'GET', '/api/slo');
-        return { ok: now?.oversizedDueEntries >= 1 && now.skippedOversizedEntriesTotal >= 1, outbox: now, why: JSON.stringify(now) };
+        const now = await outboxOf(SENDER);
+        return { ok: now.oversizedDueEntries > before.oversizedDueEntries && now.skippedOversizedEntriesTotal > before.skippedOversizedEntriesTotal,
+          outbox: now, why: `${JSON.stringify(now)}, before the messages ${JSON.stringify(before)}` };
       }, WAIT);
       if (outbox.maxPayloadBytes !== MESSAGE_LIMIT) throw new Error(`its limit is ${outbox.maxPayloadBytes}`);
       const times = await timesArrived(SENDER, CURATOR, large);
       if (times !== 0) throw new Error(`the large message arrived ${times} times`);
-      return `left out ${outbox.skippedOversizedEntriesTotal} times`;
+      return `left out ${outbox.skippedOversizedEntriesTotal - before.skippedOversizedEntriesTotal} times`;
     });
-  };
+  } };
 }
 
 const needsCores = asset('needs-cores', { name: `needs three Cores ${stamp}` });
@@ -497,7 +576,7 @@ async function publishWithoutEnough() {
     if (usual.storageAckGate !== 'ready') throw new Error(`Core ${USUAL}, without the setting: ${JSON.stringify(usual).slice(0, 400)}`);
     return `${JSON.stringify(off.storageAckDeclinesLastHour)}, ${off.unavailableReason}`;
   });
-  return async () => {
+  return { async back() {
     await check(`with Core ${CURATOR} back, the same asset is confirmed by the others, without Core ${CORE}`, async () => {
       const { by } = await until(async () => {
         const answer = await publish(PUBLISHER, needsCores);
@@ -506,21 +585,23 @@ async function publishWithoutEnough() {
       if (by.length === 0 || by.includes(ids[CORE])) throw new Error(`confirmed by the nodes [${by.map(named)}]`);
       return `nodes ${by.map(named)}`;
     });
-  };
+  } };
 }
 
 async function whileOneIsOff() {
   await needed(`node ${CURATOR} is off`, () => stop(CURATOR));
-  const afterwards = [];
+  /** What each part looks at just before node 3 starts (stillOff) and once it is back (back). */
+  const later = [];
   // The messages come last: the longer they wait, the longer it takes until they are tried again.
   for (const [title, work] of [['shares without the curator', curatorOff], ['a publish without enough Cores', publishWithoutEnough], ['messages that wait', messagesWait]]) {
-    await check(`the part with ${title} ran to its end`, async () => { afterwards.push(await work()); });
+    await check(`the part with ${title} ran to its end`, async () => { later.push(await work()); });
   }
+  for (const { stillOff } of later) await stillOff?.();
   await needed(`node ${CURATOR} is back`, async () => {
     await start(CURATOR);
     for (const node of [1, 2, 4, SENDER, STRICT]) await devnet.connect(node, CURATOR);
   });
-  for (const work of afterwards) await work();
+  for (const { back } of later) await back();
 }
 
 // ───────────── 7. everything at once ─────────────
@@ -547,24 +628,40 @@ async function everythingAtOnce() {
     }
     await share(SENDER, second);
     await publishFrom(second);
-    for (const node of [SENDER, ...readers]) await shows(node, second, PUBLISHED);
+    for (const node of [SENDER, ...readers]) await shows(node, second, PUBLISHED, UPDATE_WAIT);
+  });
+  await check(`Core ${CORE}, with all of its settings, shares an asset and shows it, and node ${USUAL} gets it`, async () => {
+    const own = asset('of-the-core', { name: `shared by node ${CORE}`, text: longText('of the Core') });
+    await share(CORE, own);
+    for (const node of [CORE, USUAL]) await shows(node, own, SHARED);
   });
 }
 
-/** What the store settings of Core 4 leave behind, so that the part above did run with them. */
-async function storeSettingsWork(logged) {
-  await check(`Core ${CORE} runs with store.controlReservedSlots 0`, () => {
+/** Looked up while the settings still hold, so that what Core 4 has at the end did come afterwards. */
+const missedByCore = () => check(`Core ${CORE} doesn't have yet what was published while it confirmed nothing`, async () => {
+  await shows(USUAL, needsCores, PUBLISHED);
+  await shows(CORE, early, PUBLISHED);
+  await showsNothingOf(CORE, needsCores, PUBLISHED);
+});
+
+/** The entries of the changelog in the stores of Cores 4 and 3; none can be counted in an embedded store. */
+const changelogs = () => (devnet.nodeConfig(CORE).store?.backend === 'oxigraph' ? undefined
+  : [CORE, CURATOR].map(node => devnet.stored(node, '?entry <urn:dkg:changelog#seq> ?number')));
+
+/** What the store settings of Core 4 leave behind, so that the parts above did run with them. */
+async function storeSettingsWork({ logged, entries }) {
+  await check(`Core ${CORE} runs with the reserved slots off, because of its setting`, () => {
     const line = devnet.logSince(CORE, logged).split('\n').find(text => text.includes('Store control path:'));
-    if (!line?.includes('Store control path: off')) throw new Error(`its log says: ${line ?? 'nothing about it'}`);
+    if (!line?.includes('Store control path: off') || !line.includes('config store.controlReservedSlots=0')) throw new Error(`its log says: ${line ?? 'nothing about it'}`);
   });
-  if (devnet.nodeConfig(CORE).store?.backend === 'oxigraph') {
+  if (!entries) {
     console.log(`  NOT RUN: the changelog of Core ${CORE}, whose embedded store can't be read from outside (no Docker here)`);
     return;
   }
-  await check(`Core ${CORE} keeps a changelog in its store, and Core ${CURATOR} without the setting none`, () => {
-    const [own, other] = [CORE, CURATOR].map(node => devnet.stored(node, '?entry <urn:dkg:changelog#seq> ?number'));
-    if (own === 0 || other !== 0) throw new Error(`${own} entries on node ${CORE}, ${other} on node ${CURATOR}`);
-    return `${own} entries`;
+  await check(`the changelog in the store of Core ${CORE} has grown, and that of Core ${CURATOR} without the setting has not`, () => {
+    const now = changelogs(), [own, other] = now.map((count, i) => count - entries[i]);
+    if (!(own > 0) || other !== 0) throw new Error(`before [${entries}] and now [${now}] entries on nodes ${CORE} and ${CURATOR}`);
+    return `${own} new entries`;
   });
 }
 
@@ -580,7 +677,8 @@ async function applySettings() {
     queryAccess: { defaultPolicy: 'deny', contextGraphs: { [GRAPH]: { policy: 'allowList', allowedPeers: [ids[USUAL]] } } },
     store: { ...store, graphSetIndex: true, changelog: true, controlReservedSlots: 0 } });
   // The two Edges announce no address of their own that works, so nobody gets to them but over a relay of theirs.
-  const relayed = { relay: devnet.multiaddrOf(OWN), preferredRelays: [devnet.multiaddrOf(CORE)],
+  // Only their preference names the node that relays.
+  const relayed = { relay: devnet.multiaddrOf(CORE), preferredRelays: [devnet.multiaddrOf(OWN)],
     announceAddresses: [DEAD_DIRECT_ADDRESS, `${devnet.multiaddrOf(OWN)}/p2p-circuit`] };
   await startWith(SENDER, { ...relayed, messengerOutboxDrain: { maxPayloadBytes: MESSAGE_LIMIT } });
   await startWith(STRICT, { ...relayed, swmAwaitCuratorAck: true });
@@ -588,18 +686,24 @@ async function applySettings() {
   await devnet.connect(OWN, CORE);
 }
 
-async function everythingBack(failed) {
-  if (failed.length > 0) throw new Error(failed.join('; '));
-  await connectAll();
-  for (const [node, { before, members }] of changed) {
+/** Connects the nodes whatever could not be put back, because the next suite needs that too, and reports all that is wrong. */
+const everythingBack = failed => everyStep([
+  connectAll,
+  () => { if (failed.length > 0) throw new Error(failed.join('; ')); },
+  ...[...changed].map(([node, { before, members }]) => () => {
     const now = devnet.nodeConfig(node);
     const wrong = members.filter(member => JSON.stringify(now[member]) !== JSON.stringify(before[member]));
     if (wrong.length > 0) throw new Error(`node ${node} still has another ${wrong.join(', ')}`);
-  }
-  if (existsSync(devnet.nodeDir(OWN))) throw new Error(`the folder of node ${OWN} is still there`);
-}
+  }),
+  () => { if (existsSync(devnet.nodeDir(OWN))) throw new Error(`the folder of node ${OWN} is still there`); },
+]);
 
-let ready = false, logged = 0;
+const followNoMore = () => everyStep(follows.map(({ node, id }) => async () => {
+  const { subscribed } = await devnet.ask(node, 'POST', '/api/context-graph/unsubscribe', { contextGraphId: id });
+  if (subscribed !== false) throw new Error(`node ${node} still follows ${id}`);
+}));
+
+let ready = false, earlier;
 try {
   await part('As it is usually', async () => {
     await needed('every Core relays, and no Edge does', () => relaysAre(NODES, CORES));
@@ -611,7 +715,7 @@ try {
   });
   await part('Long texts', longTexts);
   await part('Settings', async () => {
-    logged = devnet.logSize(CORE);
+    earlier = { logged: devnet.logSize(CORE), entries: changelogs() };
     await needed(`Core ${CORE} and Edges ${SENDER} and ${STRICT} start with other settings`, applySettings);
     ready = true;
   });
@@ -622,7 +726,8 @@ try {
     await part('A private graph', makePrivateGraph);
     await part(`Core ${CURATOR} is off`, whileOneIsOff);
     await part('Everything at once', everythingAtOnce);
-    await part('Settings of the store', () => storeSettingsWork(logged));
+    await part('Settings of the store', () => storeSettingsWork(earlier));
+    await missedByCore();
   }
 } finally {
   console.log('=== Back to the usual settings ===');
@@ -640,4 +745,10 @@ if (ready) {
   });
   await check(`the large message of node ${SENDER} arrives without the limit`, () => arrives(SENDER, CURATOR, large));
 }
+if (follows.length > 0) await check(`nodes ${follows.map(({ node }) => node).join(' and ')} no longer follow the private graph`, followNoMore);
 process.exitCode = finish();
+if (process.exitCode === 0) {
+  rmSync(keptLog, { force: true });
+  // Only when it is empty: the log of a failed run stays.
+  try { rmdirSync(kept); } catch { /* it has another log */ }
+}
