@@ -167,8 +167,8 @@ export interface AutoUpdateConfig {
    *
    * Implementation: read once at boot via `resolveStandaloneInstall(source)`
    * in `daemon/state.ts`, which writes the result into the shared
-   * `daemonState.standaloneCache` memo so every later caller (status
-   * route, `dkg update` CLI subcommand, …) sees the same answer.
+   * `daemonState.standaloneCache` memo so every later caller in the same
+   * process sees the same answer.
    */
   source?: 'auto' | 'npm' | 'git' | 'monorepo';
 }
