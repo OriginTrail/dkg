@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DkgDaemonClient, DkgDaemonHttpError, DkgDaemonOutcomeUnknownError } from '../src/dkg-client.js';
 
 describe('DkgDaemonClient', () => {
@@ -38,6 +41,27 @@ describe('DkgDaemonClient', () => {
   it('should strip trailing slashes from base URL', () => {
     const c = new DkgDaemonClient({ baseUrl: 'http://localhost:9200///' });
     expect(c.baseUrl).toBe('http://localhost:9200');
+  });
+
+  it('uses the token of a node home only for that node', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dkg-client-home-'));
+    const token = (baseUrl: string) => new DkgDaemonClient({ baseUrl, dkgHome: home }).getAuthToken();
+    try {
+      writeFileSync(join(home, 'auth.token'), 'home-token\n');
+      expect(token('http://localhost:9300')).toBe('home-token');
+      expect(token('http://127.0.0.1:9200')).toBe('home-token');
+      expect(token('http://[::1]:9200')).toBe('home-token');
+      expect(token('http://node.example:9200')).toBeUndefined();
+
+      writeFileSync(join(home, 'config.json'), JSON.stringify({ apiHost: '192.0.2.7', apiPort: 9300 }));
+      expect(token('http://192.0.2.7:9300')).toBe('home-token');
+      expect(token('http://192.0.2.7:9200')).toBeUndefined();
+      expect(token('http://192.0.2.8:9300')).toBeUndefined();
+      expect(new DkgDaemonClient({ baseUrl: 'http://node.example:9200', dkgHome: home, apiToken: 'chosen' })
+        .getAuthToken()).toBe('chosen');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it('uses an explicit API token in authorization headers', async () => {

@@ -7,6 +7,7 @@
  */
 
 import { loadAuthTokenSync } from '@origintrail-official/dkg-core';
+import { mayUseHomeToken } from './token-address.js';
 import {
   serializeAgentListOptions,
   serializeRawAgentListArgs,
@@ -113,10 +114,9 @@ export interface DkgClientOptions {
    * not supplied. Caller (typically `DkgNodePlugin.register`) passes the
    * runtime-resolved home (`resolveDkgHome({daemonUrl})`) so the constructor
    * fallback reads from the right place when the active daemon is in
-   * `~/.dkg-dev` (monorepo) vs `~/.dkg` (npm). Without this, an absent
-   * `auth.token` in the resolved home would silently fall through to the
-   * default `~/.dkg/auth.token`, picking up a stale npm-side token while
-   * the live daemon is at `~/.dkg-dev` (the very bug T70 set out to fix).
+   * `~/.dkg-dev` (monorepo) vs `~/.dkg` (npm); without it the default home's
+   * token would be picked up. The file is read only for an address that
+   * `mayUseHomeToken` allows.
    */
   dkgHome?: string;
   /** Request timeout in ms for reads and quick mutations (default: 30 000). */
@@ -455,11 +455,11 @@ export class DkgDaemonClient {
       opts?.longMutationTimeoutMs ?? DAEMON_LONG_MUTATION_TIMEOUT_MS,
       this.timeoutMs,
     );
-    this.apiToken = opts?.apiToken ?? DkgDaemonClient.loadTokenFromFile(opts?.dkgHome);
+    this.apiToken = opts?.apiToken ?? DkgDaemonClient.loadTokenFromFile(this.baseUrl, opts?.dkgHome);
   }
 
-  private static loadTokenFromFile(dkgHome?: string): string | undefined {
-    return loadAuthTokenSync(dkgHome);
+  private static loadTokenFromFile(baseUrl: string, dkgHome?: string): string | undefined {
+    return mayUseHomeToken(baseUrl, dkgHome) ? loadAuthTokenSync(dkgHome) : undefined;
   }
 
   private authHeaders(): Record<string, string> {
