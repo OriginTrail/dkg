@@ -43,6 +43,23 @@ rfc38_log_wait() {
   return 1
 }
 
+# A member asks the curator for a catch-up until the curator's log shows that it let
+# the member in: member's node, its agent, context graph, curator's node and peer id,
+# more fields of the request. The member's node may still be reading the registration,
+# or have no connection to the curator yet; its answer names no error then. The last
+# answer is in RFC38_ANSWER.
+rfc38_catchup_served() {
+  local member="$1" agent="$2" cg="$3" curator="$4" peer="$5" more="${6:-}" body mark attempt
+  body="{\"contextGraphId\":\"$cg\",\"peerId\":\"$peer\"${more:+,$more}}"
+  mark=$(rfc38_log_mark "$curator")
+  for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    RFC38_ANSWER=$(api_call "$member" POST /api/shared-memory/catchup "$body")
+    log "member catchup response (attempt $attempt): $RFC38_ANSWER"
+    if RFC38_WAIT_S=20 rfc38_log_wait "$curator" "$mark" "sync auth for \"$cg\": .*signer=$agent .*allowed=true"; then return 0; fi
+  done
+  return 1
+}
+
 # A catch-up from one peer that must bring nothing: node, context graph, peer,
 # who asks. The answer has no field for a refusal: the route answers HTTP 200
 # and counts what was stored and whom it asked. The count is 0 too when the
