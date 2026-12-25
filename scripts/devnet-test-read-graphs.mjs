@@ -384,17 +384,20 @@ async function switchOn() {
 }
 /**
  * The read graphs are ready and right, and none was built since. The same look
- * found that line when they were built. One build is right: when the store of a
- * node ends before the node does, the node no longer trusts its read graphs and
- * marks them dirty. Its log has to say so for the stop in question.
+ * found that line when they were built. One build is right, on node 2 only: its
+ * store is a process of its own that ends with it. When the store is gone first,
+ * the node no longer trusts its read graphs and marks them dirty, and its log
+ * has to say so for the stop in question. That mark doesn't always lead to a
+ * build, so the output says what happened.
  */
 async function stayedReady(node, from) {
   const list = await ready(node, open);
   await stillRight(node, open);
-  for (const { readGraph } of list) {
-    if (!built(node, from, readGraph)) continue;
-    if (!markedWhileStopping(devnet.logSince(node, from), readGraph)) throw new Error(`${readGraph} was built again`);
-    console.log(`  node ${node} built ${readGraph} again: its store had ended before it`);
+  const log = devnet.logSince(node, from);
+  for (const { name, readGraph } of list) {
+    const again = built(node, from, readGraph), marked = node === WRITER && markedWhileStopping(log, readGraph);
+    if (again && !marked) throw new Error(`${readGraph} was built again`);
+    if (node === WRITER) console.log(`  node ${node}, ${name}: ${again ? 'rebuilt it, after the mark that its store had ended first' : `kept its read graph${marked ? ', although it was marked because its store had ended first' : ''}`}`);
   }
 }
 
