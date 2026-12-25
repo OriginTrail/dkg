@@ -193,6 +193,13 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
     }
   }
 
+  it('is sent once when two requests for it arrive together, and both get its result', async () => {
+    const node = await publishedOnce();
+    const results = await Promise.allSettled([node.publish(), node.publish()]);
+    expect(results).toEqual([0, 1].map(() => ({ status: 'rejected', reason: expect.objectContaining({ code: 'RPC_TIMEOUT', txHash: hashOf(1) }) })));
+    expect(chain.sent).toEqual([hashOf(1)]);
+  });
+
   it('is recorded by the timer after a restart, without a second transaction', async () => {
     const { first, second } = await timedOutUpdate();
     const restarted = await startNode();

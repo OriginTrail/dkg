@@ -72,11 +72,14 @@ const PUBLISH_STAGING_RETRY_AFTER_SECONDS = '5';
  * before the chain, so the same publish may be sent again (the async lane
  * retries it as `workspace_unavailable`). The refusal's own message is written
  * for the log; the client gets one that says what to do. A publish that gave
- * way to a share which arrived while it waited says that instead.
+ * way to a share which arrived while it waited says that instead. A publish that
+ * met another one of the same asset is answered the same way.
  */
 export function classifyPublishStagingFence(
   e: unknown,
 ): { code: string; error: string; retryable: true } | undefined {
+  const { code, message } = (e ?? {}) as { code?: unknown; message?: string };
+  if (code === 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS') return { code, error: String(message), retryable: true };
   if (!isRfc64LegacySwmBoundaryRetirementInProgressError(e)) return undefined;
   if (gaveWayToShare(e)) {
     return {

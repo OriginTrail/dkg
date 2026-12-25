@@ -462,23 +462,74 @@ describe('a first publish whose transaction is mined after the wait for it ended
     expect(ask).toHaveBeenCalledOnce();
   });
 
-  it('is left alone until the last of two publishes of the asset ended', async () => {
+  it('is left alone until the publish of the asset ended', async () => {
     const node = await timedOutPublish();
     chain.answers.set(txHash, { status: 'pending-mempool' });
     later(16 * MINUTE);
     let end = () => {};
     const open = new Promise<void>(resolve => { end = resolve; });
-    node.send.mockImplementationOnce(async () => { await open; throw new Error('second ended'); })
-      .mockImplementationOnce(async () => { throw new Error('first ended'); });
-    const [one, two] = [node.publish(), node.publish()].map(publish => publish.catch((error: Error) => error.message));
-    expect(await Promise.race([one, two])).toBe('first ended');
+    node.send.mockImplementationOnce(async () => { await open; throw new Error('ended'); });
+    const publish = node.publish().catch((error: Error) => error.message);
+    await vi.waitFor(() => expect(node.send).toHaveBeenCalledTimes(2));
     const ask = vi.spyOn(chain, 'resolvePublishTransaction');
     await settleUnconfirmedPublishes(node.agent);
     expect(ask).not.toHaveBeenCalled();
     end();
-    await Promise.all([one, two]);
+    expect(await publish).toBe('ended');
     await settleUnconfirmedPublishes(node.agent);
     expect(ask).toHaveBeenCalledOnce();
+  });
+
+  describe('when a second request for the asset arrives while the first one still publishes', () => {
+    /** The first request has begun to send; `end` lets it go on with `outcome`. */
+    async function publishing(outcome: () => Promise<never>) {
+      const node = await startNode();
+      await node.agent.assertion.create(contextGraphId, name);
+      await writeFirst(node, false);
+      const sealed = await sealAndShare(node);
+      let end = () => {};
+      const open = new Promise<void>(resolve => { end = resolve; });
+      node.send.mockImplementation(async () => { await open; return outcome(); });
+      const first = node.publish();
+      await vi.waitFor(() => expect(node.send).toHaveBeenCalledOnce());
+      return { ...node, sealed, first, end };
+    }
+
+    it('gives the second one the result of the first, and sends one transaction', async () => {
+      const onChainResult = { txHash, blockNumber: 7, batchId: 1n };
+      const node = await publishing(async () => ({ status: 'confirmed', kaId: 1n, ual: 'did:dkg:x', kaManifest: [], onChainResult }) as never);
+      const clear = vi.spyOn(node.publisher, 'clearRemainingSharedMemory').mockResolvedValue(undefined as never);
+      const second = node.agent.publishFromFinalizedAssertion(contextGraphId, name, { clearSharedMemoryAfter: true });
+      node.end();
+      const results = await Promise.all([node.first, second]);
+      for (const result of results) expect(result).toMatchObject({ status: 'confirmed', onChainResult: { txHash } });
+      expect(node.send).toHaveBeenCalledOnce();
+      // Asked for by the second request only.
+      expect(clear).toHaveBeenCalledOnce();
+    });
+
+    it('gives the second one the error of the first, after which a new request sends again', async () => {
+      const node = await publishing(async () => { throw new Error('refused'); });
+      const second = node.publish();
+      node.end();
+      await expect(node.first).rejects.toThrow('refused');
+      await expect(second).rejects.toThrow('refused');
+      expect(node.send).toHaveBeenCalledOnce();
+      await expect(node.publish()).rejects.toThrow('refused');
+      expect(node.send).toHaveBeenCalledTimes(2);
+    });
+
+    it('asks the second one to try again when the content is another by then', async () => {
+      const node = await publishing(async () => { throw new Error('refused'); });
+      await reopen(node);
+      await edit(node);
+      await sealAndShare(node);
+      await expect(node.publish()).rejects.toMatchObject({ code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS',
+        message: expect.stringContaining('No second transaction was sent') });
+      expect(node.send).toHaveBeenCalledOnce();
+      node.end();
+      await expect(node.first).rejects.toThrow('refused');
+    });
   });
 
   it('leaves an asset alone while its own publish still waits', async () => {

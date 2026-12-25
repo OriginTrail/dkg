@@ -5,7 +5,7 @@ import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
-import { forgetUnconfirmedPublishes, publishKeepingTransactions, settleBeforeReplacing, settleEarlierPublish } from './late-publish-record.js';
+import { forgetUnconfirmedPublishes, onePublishAtATime, publishKeepingTransactions, settleBeforeReplacing, settleEarlierPublish } from './late-publish-record.js';
 import { storeAdmissionRetrier } from './store-admission-retry.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
@@ -44,10 +44,12 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     const catalogObligationRequired = this.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
     const agentAddress = await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts);
     return whileVmPublishRuns(this.publisher, assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, opts?.subGraphName),
-      () => FinalizedVmPublishMethods.prototype.publishFinalizedAssertionAs.call(this, agentAddress, catalogObligationRequired, contextGraphId, name, opts));
+      () => onePublishAtATime<FinalizedVmPublishResult>(this, (claim) =>
+        FinalizedVmPublishMethods.prototype.publishFinalizedAssertionAs.call(this, claim, agentAddress, catalogObligationRequired, contextGraphId, name, opts)));
   }
 
   protected async publishFinalizedAssertionAs(this: DKGAgent,
+    claim: (seal: AssertionSeal) => Promise<FinalizedVmPublishResult> | undefined,
     agentAddress: string,
     catalogObligationRequired: boolean,
     contextGraphId: string,
@@ -103,6 +105,14 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       seal.kaUal,
       seal.assertionVersion,
     );
+
+    const running = await claim(seal);
+    if (running) {
+      return {
+        ...running,
+        ...(running.status === 'confirmed' && opts?.clearSharedMemoryAfter === true ? await clearRemainingShares() : {}),
+      };
+    }
 
     // #2976 — an earlier transaction for this version may have been mined after its publish stopped
     // waiting. Before the marker gate, because recording that publish uses up the share.

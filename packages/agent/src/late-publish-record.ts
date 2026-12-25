@@ -15,7 +15,9 @@
  */
 
 import { createRpcTimeoutError, type CanonicalFinalizationReceipt, type OnChainPublishResult } from '@origintrail-official/dkg-chain';
-import { assertionLifecycleUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext } from '@origintrail-official/dkg-core';
+import {
+  assertionLifecycleUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, type AssertionSeal,
+} from '@origintrail-official/dkg-core';
 import {
   VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, computePrivateRootV10, isDefinitivePreAcceptanceSendFailure,
   readConfirmedGraphKnowledgeAssetMetadataEnvelope, withKeyedLocks,
@@ -54,6 +56,8 @@ interface UnconfirmedPublish {
   readonly request: KnowledgeAssetVmPublishRequest;
 }
 
+type SealedContent = Pick<AssertionSeal, 'kaUal' | 'assertionVersion' | 'merkleRoot'>;
+
 type Settlement =
   | { readonly state: 'recorded'; readonly publish: OnChainPublishResult }
   | { readonly state: 'pending'; readonly retryAtMs: number }
@@ -66,6 +70,8 @@ type Settlement =
 interface Runtime {
   /** How many of this node's own requests publish the asset right now. */
   readonly publishing: Map<string, number>;
+  /** By asset: the publish that runs now, see {@link onePublishAtATime}. */
+  readonly running: Map<string, { readonly content: string; readonly result: Promise<unknown> }>;
   storeIsEmpty: boolean;
   settling: boolean;
   turns: number;
@@ -77,7 +83,7 @@ const runtimeByAgent = new WeakMap<DKGAgent, Runtime>();
 function runtimeOf(agent: DKGAgent): Runtime {
   let runtime = runtimeByAgent.get(agent);
   if (!runtime) {
-    runtime = { publishing: new Map(), storeIsEmpty: false, settling: false, turns: 0, oldSeenUpToMs: 0 };
+    runtime = { publishing: new Map(), running: new Map(), storeIsEmpty: false, settling: false, turns: 0, oldSeenUpToMs: 0 };
     runtimeByAgent.set(agent, runtime);
   }
   return runtime;
@@ -97,6 +103,41 @@ async function succeedsInTime(work: Promise<void>): Promise<boolean> {
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const bareRoot = (root?: string | null): string | undefined => root?.toLowerCase().replace(/^0x/, '') || undefined;
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
+
+const versionOf = (seal: SealedContent): string => `${BigInt(seal.assertionVersion!)} ${bareRoot(ethers.hexlify(seal.merkleRoot))}`;
+
+/**
+ * Publish an asset unless this node is publishing it already: two requests can wait for the same registration, or
+ * arrive together, and each would sign a transaction. `publish` calls `claim` once it knows the content, before its
+ * first step. A result there is that of the running publish of the same content, to be returned as it is, also when
+ * it fails; other content is refused for now.
+ */
+export async function onePublishAtATime<T>(
+  agent: DKGAgent, publish: (claim: (seal: SealedContent) => Promise<T> | undefined) => Promise<T>,
+): Promise<T> {
+  const { running } = runtimeOf(agent);
+  let claimed: string | undefined;
+  const result: Promise<T> = publish((seal) => {
+    const other = running.get(seal.kaUal!);
+    if (!other) {
+      claimed = seal.kaUal!;
+      running.set(claimed, { content: versionOf(seal), result });
+      return undefined;
+    }
+    if (other.content !== versionOf(seal)) throw publishInProgress(seal.kaUal!);
+    return other.result as Promise<T>;
+  });
+  try {
+    return await result;
+  } finally {
+    if (claimed) running.delete(claimed);
+  }
+}
+
+/** Nothing was sent for the request that gets this, and it may be made again. */
+const publishInProgress = (kaUal: string): Error => Object.assign(
+  new Error(`This node is publishing ${kaUal} right now. No second transaction was sent. Try again once that publish has ended.`),
+  { code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' as const });
 
 /** Run a publish, keeping every transaction it signs until {@link forgetUnconfirmedPublishes}. */
 export async function publishKeepingTransactions<T>(
