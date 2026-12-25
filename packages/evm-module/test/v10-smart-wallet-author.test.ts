@@ -2,9 +2,11 @@
 // KnowledgeAssetsLifecycle asks it (EIP-1271) because the author has code. The
 // signature travels as (r, vs) and the wallet takes (r, s, v), so the cases sign
 // with both values of the parity bit (v = 27 and v = 28).
+// The test wallet checks the signature over the digest as it is, whereas a Safe
+// wraps the digest first, so this does not show that a Safe works.
 
 import { SignerWithAddress } from '@nomicfoundation/hardhat-ethers/signers';
-import { loadFixture } from '@nomicfoundation/hardhat-network-helpers';
+import { loadFixture, setCode } from '@nomicfoundation/hardhat-network-helpers';
 import { expect } from 'chai';
 import { ethers } from 'ethers';
 import hre from 'hardhat';
@@ -29,18 +31,64 @@ import {
 const MIN_STAKE = ethers.parseEther('50000');
 const TOKEN_AMOUNT = ethers.parseEther('1000');
 const PARITIES = [{ v: 27, yParity: 0n }, { v: 28, yParity: 1n }];
-
-type PublishArgs = Parameters<typeof buildPublishParams>[0];
+const WALLET_REASON = 'the wallet reverts';
 
 async function deployFixture() {
   const stack = await deployAccountStack();
+  const KAL = await hre.ethers.getContract<KnowledgeAssetsLifecycle>('KnowledgeAssetsLifecycle');
+  const Assets = await hre.ethers.getContract<DKGKnowledgeAssets>('DKGKnowledgeAssets');
+  const ContextGraphsFacade = await hre.ethers.getContract<ContextGraphs>('ContextGraphs');
+  const ContextGraphsStore = await hre.ethers.getContract<ContextGraphStorage>('ContextGraphStorage');
+
+  const publisher = getDefaultKACreator(stack.accounts);
+  const [walletSigner, outsider, newSigner] = stack.accounts.slice(11, 14);
+  const Wallet = await hre.ethers.getContractFactory('MockERC1271Wallet');
+  const wallet = (await Wallet.deploy(walletSigner.address)) as unknown as MockERC1271Wallet;
+  const walletAddress = await wallet.getAddress();
+
+  const stake = async (staker: SignerWithAddress, identityId: number) => {
+    await stack.Token.mint(staker.address, MIN_STAKE);
+    await stack.Token.connect(staker).approve(await stack.StakingV10.getAddress(), MIN_STAKE);
+    await stack.StakingNFT.connect(staker).createConviction(identityId, MIN_STAKE, 1);
+  };
+  const publishingNode = getDefaultPublishingNode(stack.accounts);
+  const receivingNodes = getDefaultReceivingNodes(stack.accounts);
+  const { identityId: publisherIdentityId } = await createProfile(stack.Profile, publishingNode);
+  const receivers = await createProfiles(stack.Profile, receivingNodes);
+  await stake(publishingNode.operational, publisherIdentityId);
+  for (let i = 0; i < receivingNodes.length; i++) {
+    await stake(receivingNodes[i].operational, receivers[i].identityId);
+  }
+  const nodes = { receivingNodes, publisherIdentityId, receiverIdentityIds: receivers.map((r) => r.identityId) };
+
+  // Open publish policy: the publisher is a plain account that pays.
+  await ContextGraphsFacade.connect(publisher).createContextGraph([], 0, 0, 1, ethers.ZeroAddress, 0, ethers.ZeroHash);
+  const cgId = await ContextGraphsStore.getLatestContextGraphId();
+  await stack.Token.mint(publisher.address, TOKEN_AMOUNT);
+  await stack.Token.connect(publisher).approve(await KAL.getAddress(), TOKEN_AMOUNT);
+
   return {
     ...stack,
-    KAL: await hre.ethers.getContract<KnowledgeAssetsLifecycle>('KnowledgeAssetsLifecycle'),
-    Assets: await hre.ethers.getContract<DKGKnowledgeAssets>('DKGKnowledgeAssets'),
-    ContextGraphs: await hre.ethers.getContract<ContextGraphs>('ContextGraphs'),
-    ContextGraphStorage: await hre.ethers.getContract<ContextGraphStorage>('ContextGraphStorage'),
+    KAL,
+    Assets,
+    publisher,
+    walletSigner,
+    outsider,
+    newSigner,
+    wallet,
+    walletAddress,
+    kalAddress: await KAL.getAddress(),
+    kaId: packReservedKaId(walletAddress, 1),
+    cgId,
+    nodes,
   };
+}
+
+/** Code that reverts every call with `Error(reason)`: 12 bytes copy the error data out and revert with it. */
+function revertingCode(reason: string): string {
+  const data = new ethers.Interface(['function Error(string)']).encodeFunctionData('Error', [reason]);
+  const size = ethers.toBeHex(ethers.dataLength(data), 1);
+  return ethers.concat(['0x60', size, '0x600c60003960', size, '0x6000fd', data]);
 }
 
 /**
@@ -63,7 +111,8 @@ async function rootSignedWithParity(
 describe('@integration smart contract wallet as Knowledge Asset author (EIP-1271)', function () {
   this.timeout(600000);
 
-  let f: Awaited<ReturnType<typeof deployFixture>>;
+  type Fixture = Awaited<ReturnType<typeof deployFixture>>;
+  let f: Fixture;
   let publisher: SignerWithAddress;
   let walletSigner: SignerWithAddress;
   let outsider: SignerWithAddress;
@@ -73,40 +122,12 @@ describe('@integration smart contract wallet as Knowledge Asset author (EIP-1271
   let kalAddress: string;
   let cgId: bigint;
   let kaId: bigint;
-  let nodes: Pick<PublishArgs, 'receivingNodes' | 'publisherIdentityId' | 'receiverIdentityIds'>;
-
-  const stake = async (staker: SignerWithAddress, identityId: number) => {
-    await f.Token.mint(staker.address, MIN_STAKE);
-    await f.Token.connect(staker).approve(await f.StakingV10.getAddress(), MIN_STAKE);
-    await f.StakingNFT.connect(staker).createConviction(identityId, MIN_STAKE, 1);
-  };
+  let nodes: Fixture['nodes'];
 
   beforeEach(async () => {
     hre.helpers.resetDeploymentsJson();
     f = await loadFixture(deployFixture);
-    publisher = getDefaultKACreator(f.accounts);
-    [walletSigner, outsider, newSigner] = f.accounts.slice(11, 14);
-    const Wallet = await hre.ethers.getContractFactory('MockERC1271Wallet');
-    wallet = (await Wallet.deploy(walletSigner.address)) as unknown as MockERC1271Wallet;
-    walletAddress = await wallet.getAddress();
-    kalAddress = await f.KAL.getAddress();
-    kaId = packReservedKaId(walletAddress, 1);
-
-    const publishingNode = getDefaultPublishingNode(f.accounts);
-    const receivingNodes = getDefaultReceivingNodes(f.accounts);
-    const { identityId: publisherIdentityId } = await createProfile(f.Profile, publishingNode);
-    const receivers = await createProfiles(f.Profile, receivingNodes);
-    await stake(publishingNode.operational, publisherIdentityId);
-    for (let i = 0; i < receivingNodes.length; i++) {
-      await stake(receivingNodes[i].operational, receivers[i].identityId);
-    }
-    nodes = { receivingNodes, publisherIdentityId, receiverIdentityIds: receivers.map((r) => r.identityId) };
-
-    // Open publish policy: the publisher is a plain account that pays.
-    await f.ContextGraphs.connect(publisher).createContextGraph([], 0, 0, 1, ethers.ZeroAddress, 0, ethers.ZeroHash);
-    cgId = await f.ContextGraphStorage.getLatestContextGraphId();
-    await f.Token.mint(publisher.address, TOKEN_AMOUNT);
-    await f.Token.connect(publisher).approve(kalAddress, TOKEN_AMOUNT);
+    ({ publisher, walletSigner, outsider, newSigner, wallet, walletAddress, kalAddress, cgId, kaId, nodes } = f);
   });
 
   /** A publish with the wallet as author, its attestation signed by `signer`. */
@@ -190,6 +211,7 @@ describe('@integration smart contract wallet as Knowledge Asset author (EIP-1271
 
   const expectRefused = (call: Promise<unknown>) =>
     expect(call).to.be.revertedWithCustomError(f.KAL, 'InvalidAuthorSignature1271');
+
   const expectNothingMinted = async () => {
     expect(await f.Assets.balanceOf(walletAddress)).to.equal(0n);
     await expect(f.Assets.ownerOf(kaId)).to.be.revertedWithCustomError(f.Assets, 'ERC721NonexistentToken');
@@ -254,4 +276,52 @@ describe('@integration smart contract wallet as Knowledge Asset author (EIP-1271
     await (await f.KAL.connect(publisher).update(byNew.params)).wait();
     await expectAsset(byNew.root);
   });
+
+  // Calls that fail instead of answering. Each code takes the wallet's place at
+  // its address, so the same signed call goes through once the wallet is back.
+  const FAILING_WALLETS = [
+    {
+      title: 'passes on the reason of a wallet that reverts',
+      code: async () => revertingCode(WALLET_REASON),
+      expectFailure: (call: Promise<unknown>) => expect(call).to.be.revertedWith(WALLET_REASON),
+    },
+    {
+      title: 'reverts without a reason for an author contract that has no isValidSignature',
+      code: async () => hre.ethers.provider.getCode(await f.Token.getAddress()),
+      expectFailure: (call: Promise<unknown>) => expect(call).to.be.revertedWithoutReason(),
+    },
+  ];
+
+  /** Runs `body` with `code` at the wallet's address, then puts the wallet's own code back. */
+  const withCodeAtWallet = async (code: string, body: () => Promise<void>) => {
+    const own = await hre.ethers.provider.getCode(walletAddress);
+    await setCode(walletAddress, code);
+    await body();
+    await setCode(walletAddress, own);
+  };
+
+  for (const { title, code, expectFailure } of FAILING_WALLETS) {
+    it(`${title} on publish, and mints nothing`, async () => {
+      const { root, params } = await publishSignedBy(walletSigner);
+      await withCodeAtWallet(await code(), async () => {
+        await expectFailure(f.KAL.connect(publisher).publish(params));
+        await expectNothingMinted();
+      });
+
+      await (await f.KAL.connect(publisher).publish(params)).wait();
+      await expectAsset(root);
+    });
+
+    it(`${title} on update, and keeps the root`, async () => {
+      const first = await publish();
+      const { root, params } = await updateSignedBy(walletSigner);
+      await withCodeAtWallet(await code(), async () => {
+        await expectFailure(f.KAL.connect(publisher).update(params));
+        await expectAsset(first);
+      });
+
+      await (await f.KAL.connect(publisher).update(params)).wait();
+      await expectAsset(root);
+    });
+  }
 });
