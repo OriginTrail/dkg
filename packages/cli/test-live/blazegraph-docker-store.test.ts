@@ -1,44 +1,13 @@
 /**
- * Real-Blazegraph end-to-end integration test (RFC 120, plan PR 3
- * §"Real-Blazegraph integration test (opt-in)").
+ * The store that `dkg` provisions, on real Docker with the image pinned in
+ * blazegraph-image.json: write and read back, the two wipes after a chain
+ * reset, the identity tag, and the second provisioning of the same container.
+ * The unit tests of these parts check what we send to a stand-in; this file
+ * checks what Blazegraph and Docker make of it.
  *
- * What this proves that the mocked tests can't
- * ------------------------------------------------
- * The unit tests for `BlazegraphStore`, `provisionBlazegraphDocker`,
- * `chainResetWipe`, and `checkOrSetStoreIdentity` all use a fake fetch
- * to verify *what we send*. They can't catch:
- *
- *   - Blazegraph protocol divergences (response shapes, status codes,
- *     content negotiation quirks, namespace creation race conditions).
- *   - SPARQL semantics for `DROP ALL` vs scoped DELETE (does Blazegraph
- *     actually leave non-V10 named graphs alone? does `DROP ALL`
- *     clean up the namespace metadata or just the data?).
- *   - Docker run/inspect contract drift (the pinned Blazegraph image can
- *     change behaviour across Docker versions —
- *     log-driver defaults, port-binding shape — can still bite).
- *   - The identity tag round-trip against real SPARQL UPDATE parsing.
- *
- * This test wires the full Docker → BlazegraphStore → chainResetWipe →
- * identity-tag pipeline against a real container.
- *
- * Why it's opt-in
- * ----------------
- * Spinning up a Blazegraph container takes 30-60 s on a cold machine
- * (image pull + JVM warmup) which is too slow for CI per-PR. Gate via
- * `BLAZEGRAPH_INTEGRATION_TEST=1`. Run locally with:
- *
- *   BLAZEGRAPH_INTEGRATION_TEST=1 npx vitest run \
- *     --config vitest.unit.config.ts test/blazegraph-integration.test.ts
- *
- * The test self-cleans the container on teardown even when individual
- * cases fail, so re-running the suite is idempotent.
- *
- * Architecture support
- * --------------------
- * The provisioner uses the same multi-architecture image deployed on
- * mainnet, so amd64 and arm64 hosts both run Blazegraph natively. The
- * integration timeout remains 120 seconds to cover a cold image pull
- * and JVM warmup on either architecture.
+ * Needs Docker and the built CLI dependencies; CI runs it in the Blazegraph
+ * lane (test-policy/test-routes.json). Locally, from packages/cli:
+ *   pnpm exec vitest run --config vitest.blazegraph-docker.config.ts test-live/blazegraph-docker-store.test.ts
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -48,15 +17,12 @@ import { spawn } from 'node:child_process';
 import { BlazegraphStore } from '@origintrail-official/dkg-storage';
 import {
   provisionBlazegraphDocker,
-  isDockerAvailable,
   type ProvisionBlazegraphDockerResult,
 } from '../src/daemon/blazegraph-docker.js';
 import { chainResetWipe } from '../src/daemon/chain-reset-wipe.js';
 import {
   checkOrSetStoreIdentity,
 } from '../src/daemon/store-health-check.js';
-
-const ENABLED = process.env.BLAZEGRAPH_INTEGRATION_TEST === '1';
 
 const V10_GRAPH = 'did:dkg:context-graph:integration-test';
 const OTHER_GRAPH = 'urn:other-app:integration-cotenant';
@@ -70,32 +36,21 @@ function execDocker(args: readonly string[], timeoutMs = 30_000): Promise<void> 
   });
 }
 
-describe.skipIf(!ENABLED)('Blazegraph end-to-end integration', () => {
+describe('a provisioned Blazegraph store', () => {
   let provisioned: ProvisionBlazegraphDockerResult | null = null;
   let store: BlazegraphStore | null = null;
   let dataDir: string;
-  // Each test suite run uses a fresh namespace so a re-run doesn't see
-  // stale identity tags or stale quads from the previous run. The
-  // container is reused (idempotent provisioner), only the namespace
-  // is new.
+  // A namespace, and so a container, of this run's own: no container that was here before is used.
   const namespace = `integ-${process.pid}-${Date.now().toString(36)}`;
 
   beforeAll(async () => {
-    if (!(await isDockerAvailable())) {
-      throw new Error(
-        'BLAZEGRAPH_INTEGRATION_TEST=1 but `docker --version` failed. ' +
-        'Install Docker or unset the env var to skip the test.',
-      );
-    }
-
     dataDir = await mkdtemp(join(tmpdir(), 'dkg-blaze-integ-'));
 
     provisioned = await provisionBlazegraphDocker({
       namespace,
-      // Use a low port-range cap so multiple parallel runs on the same
-      // host don't collide indefinitely; integration runs sequentially
-      // in practice.
-      portRange: 12,
+      // Clear of the lane's own Blazegraph service on 9999.
+      port: 19_970,
+      portRange: 10,
       // 120 s instead of the 30 s provisioner default — a cold image pull
       // plus JVM warmup can take 60 s+ on smaller hosts. This remains "as fast
       // as the container becomes ready", since we poll every second.
@@ -103,16 +58,16 @@ describe.skipIf(!ENABLED)('Blazegraph end-to-end integration', () => {
       log: () => {},
     });
 
+    expect(provisioned.reused).toBe(false);
     store = new BlazegraphStore(provisioned.url);
   }, /* timeoutMs */ 180_000);
 
   afterAll(async () => {
     try { await store?.close(); } catch { /* ignore */ }
-    // Best-effort container cleanup. We only destroy the container if
-    // it was freshly created; reusing a pre-existing container is a
-    // hint the operator wants to keep it around.
+    // Only what this run created: its container and its journal volume.
     if (provisioned && !provisioned.reused) {
       await execDocker(['rm', '-f', provisioned.containerName]);
+      await execDocker(['volume', 'rm', '-f', `${provisioned.containerName}-data`]);
     }
     if (dataDir) {
       await rm(dataDir, { recursive: true, force: true }).catch(() => undefined);
@@ -245,8 +200,7 @@ describe.skipIf(!ENABLED)('Blazegraph end-to-end integration', () => {
       },
       nodeName: 'alice-integ',
     });
-    expect(first.ok).toBe(true);
-    if (first.ok) expect(first.action).toBe('tagged');
+    expect(first).toMatchObject({ ok: true, action: 'tagged' });
 
     const second = await checkOrSetStoreIdentity({
       storeConfig: {
@@ -255,8 +209,7 @@ describe.skipIf(!ENABLED)('Blazegraph end-to-end integration', () => {
       },
       nodeName: 'alice-integ',
     });
-    expect(second.ok).toBe(true);
-    if (second.ok) expect(second.action).toBe('matched');
+    expect(second).toMatchObject({ ok: true, action: 'matched' });
 
     const third = await checkOrSetStoreIdentity({
       storeConfig: {
@@ -265,11 +218,7 @@ describe.skipIf(!ENABLED)('Blazegraph end-to-end integration', () => {
       },
       nodeName: 'bob-integ',
     });
-    expect(third.ok).toBe(false);
-    if (!third.ok && third.action === 'mismatch') {
-      expect(third.existingNodeName).toBe('alice-integ');
-      expect(third.expectedNodeName).toBe('bob-integ');
-    }
+    expect(third).toMatchObject({ ok: false, action: 'mismatch', existingNodeName: 'alice-integ', expectedNodeName: 'bob-integ' });
   });
 
   // -----------------------------------------------------------------
@@ -289,13 +238,3 @@ describe.skipIf(!ENABLED)('Blazegraph end-to-end integration', () => {
     expect(again.namespaceCreated).toBe(false);
   });
 });
-
-// When BLAZEGRAPH_INTEGRATION_TEST is unset, vitest still runs this
-// file but `describe.skipIf(!ENABLED)` makes every case a no-op. Print
-// a one-liner so contributors discover the env-var.
-if (!ENABLED) {
-  // eslint-disable-next-line no-console
-  console.log(
-    '[blazegraph-integration] SKIPPED — set BLAZEGRAPH_INTEGRATION_TEST=1 to enable.',
-  );
-}
