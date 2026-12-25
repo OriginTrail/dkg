@@ -30,7 +30,7 @@ import { computeTripleHashV10 as computeTripleHash, computeFlatKCRootV10 as comp
 import { hasValidGraphScopedContent } from './graph-publish-envelope.js';
 import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
 import { dropPublishedShare } from './newer-catalog-share.js';
-import { isUpdateByNewOwner } from './update-by-new-owner.js';
+import { isReceivedUpdateByNewOwner } from './update-by-new-owner.js';
 import {
   promoteUpdatedKaToPerCgId,
   resolveUalByBatchId,
@@ -674,9 +674,9 @@ export class UpdateHandler {
       batchId: kaId,
       chainId: this.chain.chainId,
     };
-    // An update by a new owner starts with that owner's settings.
-    const byNewOwner = verifiedAuthorAddress !== undefined && await isUpdateByNewOwner(this.chain, { ...graphUpdate.scope, kaId },
-      verifiedAuthorAddress, { authors: prior.authorAddress ? [prior.authorAddress] : [], version: prior.assertionVersion });
+    const recorded = { ...graphUpdate.scope, kaId, metaGraph, authors: prior.authorAddress ? [prior.authorAddress] : [] };
+    const byNewOwner = verifiedAuthorAddress !== undefined && await isReceivedUpdateByNewOwner(
+      this.chain, this.store, recorded, verifiedAuthorAddress, (message) => this.log.warn(ctx, message));
     const kept: Partial<typeof prior> = byNewOwner ? {} : prior;
     const accessPolicy = kept.accessPolicy
       ?? (graphUpdate.privateTripleCount > 0 ? 'ownerOnly' : 'public');

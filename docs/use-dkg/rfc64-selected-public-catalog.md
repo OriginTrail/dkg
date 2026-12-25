@@ -584,7 +584,9 @@ node reports it as described below.
   `rfc64Catalog` configuration with `accessPolicyAuthority` (see the operator
   shape above). Before such a node applies an author's catalog head, it checks
   the head against the graph's whole on-chain inventory, read at one finalized
-  block within a fixed read budget. That budget covers 818 assets. Above it the
+  block within a fixed read budget. That budget covers 818 assets. A graph with
+  catalog rows newer than a version that another owner signed reaches it a few
+  assets earlier, because the node also reads who owns those assets. Above it the
   node refuses the head, does not materialize it, and reports the graph's
   catalog targets in `rfc64Catalog.privateRecovery` as `known-incomplete` with
   the completion reason `chain-inventory-limit` (counted per outcome in

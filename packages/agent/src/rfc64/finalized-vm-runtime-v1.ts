@@ -25,7 +25,7 @@ import {
   type SubGraphNameV1,
 } from '@origintrail-official/dkg-core';
 import {
-  readFinalizedKnowledgeAssetOwnerInSnapshotV1,
+  readFinalizedKnowledgeAssetOwnersInSnapshotV1,
   scanFinalizedVmChainInventoryInSnapshotV1,
   type FinalizedContextGraphReadV1,
   type FinalizedVmChainCandidateV1,
@@ -230,9 +230,7 @@ export function createFinalizedVmRuntimeV1(
           finalizedContextGraph,
           inventory,
           placements: request.placements,
-        }), (kaId) => readFinalizedKnowledgeAssetOwnerInSnapshotV1(
-          session, config.knowledgeAssetStorageAddress, kaId,
-        ));
+        }), (kaIds) => readFinalizedKnowledgeAssetOwnersInSnapshotV1(session, inventory, kaIds));
         return Object.freeze({
           finalizedContextGraph,
           inventory,
@@ -257,7 +255,10 @@ export function createFinalizedVmRuntimeV1(
           }));
         } catch (cause) {
           if (request.signal.aborted) request.signal.throwIfAborted();
-          if (prepared.reason !== 'newer-row' && cause instanceof FinalizedVmNotHeldErrorV1) {
+          // A version of another owner than the lane's author can't come from this lane either.
+          const fromElsewhere = prepared.reason !== 'newer-row'
+            || prepared.candidate.attestedAuthorAddress !== prepared.candidate.authorAddress;
+          if (fromElsewhere && cause instanceof FinalizedVmNotHeldErrorV1) {
             // Not wrapped: the receiver reports exactly this class as known-incomplete.
             throw new FinalizedVmCompositionErrorV1(
               'finalized-vm-composition-incomplete',
@@ -330,15 +331,18 @@ export function createFinalizedVmRuntimeV1(
  */
 async function keepNewerRowsOfPresentOwners(
   composed: Readonly<ComposedFinalizedVmSetV1>,
-  readOwner: (kaId: string) => Promise<EvmAddressV1 | null>,
+  readOwners: (kaIds: readonly string[]) => Promise<readonly (EvmAddressV1 | null)[]>,
 ): Promise<Readonly<ComposedFinalizedVmSetV1>> {
-  const checks = [...composed.existingMaterializationChecks];
-  for (const [index, { candidate, newerRow }] of checks.entries()) {
-    if (newerRow && await readOwner(candidate.kaId) === candidate.authorAddress) {
-      checks[index] = Object.freeze({ candidate, reason: 'newer-row' });
-    }
-  }
-  return Object.freeze({ ...composed, existingMaterializationChecks: Object.freeze(checks) });
+  const newer = composed.existingMaterializationChecks.filter(({ newerRow }) => newerRow);
+  if (newer.length === 0) return composed;
+  const owners = await readOwners(newer.map(({ candidate }) => candidate.kaId));
+  const kept = new Set(newer.filter(({ candidate }, index) => owners[index] === candidate.authorAddress));
+  return Object.freeze({
+    ...composed,
+    existingMaterializationChecks: Object.freeze(composed.existingMaterializationChecks.map((check) => (
+      kept.has(check) ? Object.freeze({ candidate: check.candidate, reason: 'newer-row' as const }) : check
+    ))),
+  });
 }
 
 function isTransactionalMaterializerV1(

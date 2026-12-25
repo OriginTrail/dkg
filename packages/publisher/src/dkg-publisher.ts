@@ -4485,26 +4485,21 @@ export class DKGPublisher implements Publisher {
     const DKG_ONT = 'http://dkg.io/ontology/';
     const safeUal = assertSafeIri(kaUal);
     const existing = await this.store.query(
-      `SELECT ?policy ?peer ?allowed ?author ?version WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
+      `SELECT ?policy ?peer ?allowed ?author WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
         { <${safeUal}> <${DKG_ONT}accessPolicy> ?policy }
         UNION { <${safeUal}> <${DKG_ONT}publisherPeerId> ?peer }
         UNION { <${safeUal}> <${DKG_ONT}allowedPeer> ?allowed }
         UNION { <${safeUal}> <http://www.w3.org/ns/prov#wasAttributedTo> ?author }
-        UNION { <${safeUal}> <${DKG_ONT}assertionVersion> ?version }
       } }`,
     );
     const storedPolicies = new Set<string>();
     const storedPeerIds = new Set<string>();
     const storedAllowedPeers = new Set<string>();
     const rows = existing.type === 'bindings' ? existing.bindings : [];
-    const versions = new Set(rows.map(row => stripSparqlLiteral(row['version'])).filter(value => /^\d+$/.test(value ?? '')));
-    const [version] = versions.size === 1 ? versions : [];
-    const byNewOwner = signer !== undefined && await isUpdateByNewOwner(
-      this.chain, { agentAddress, kaId: (BigInt(agentAddress) << 96n) | BigInt(kaNumber) }, signer, {
-        authors: rows.flatMap(row => /^did:dkg:agent:(0x[0-9a-f]{40})$/i.exec(row['author'] ?? '')?.[1] ?? []),
-        ...(version === undefined ? {} : { version: BigInt(version) }),
-      },
-    );
+    const byNewOwner = signer !== undefined && await isUpdateByNewOwner(this.chain, this.store, {
+      ual: kaUal, agentAddress, kaId: (BigInt(agentAddress) << 96n) | BigInt(kaNumber), metaGraph,
+      authors: rows.flatMap(row => /^did:dkg:agent:(0x[0-9a-f]{40})$/i.exec(row['author'] ?? '')?.[1] ?? []),
+    }, signer);
     if (existing.type === 'bindings' && !byNewOwner) {
       for (const row of existing.bindings) {
         const policy = stripSparqlLiteral(row['policy']);

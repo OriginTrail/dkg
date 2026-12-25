@@ -1,27 +1,63 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /** Whether an update is the first one by a new owner of the asset, who doesn't take over the settings recorded for it. */
-import type { ChainAdapter } from '@origintrail-official/dkg-chain';
+import { ChainRpcTransportError, isChainRpcTransportError, type ChainAdapter } from '@origintrail-official/dkg-chain';
 import type { GraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { readKnowledgeAssetControlsVersion } from './metadata.js';
+
+interface RecordedAsset extends Pick<GraphKnowledgeAssetScope, 'agentAddress' | 'ual'> {
+  readonly kaId: bigint;
+  readonly metaGraph: string;
+  /** Who signed the recorded version, as far as the record names them. */
+  readonly authors: readonly string[];
+}
+type VersionAuthors = Pick<ChainAdapter, 'getKnowledgeAssetVersionAuthor'>;
 
 /**
- * The settings in a record are those of the author of the recorded version. The
- * record usually names that author, but it loses the name when the version comes
- * once more through sync, while the settings stay. The chain knows the author
- * then. Only the author of the first version is certain without it: the UAL names
- * them. If the chain can't say, that address decides for a later version too.
+ * A record usually names the author of its version, and the settings are theirs.
+ * It loses the name when the version comes once more through sync. The settings
+ * are then those of a local entry, which may belong to an older version, so the
+ * author of that version counts. The UAL names the author of the first version;
+ * for a later one the chain is asked. If it can't say, this throws an error that
+ * tells the caller to try again. A chain adapter that has no such question goes
+ * by the UAL.
  */
 export async function isUpdateByNewOwner(
-  chain: Pick<ChainAdapter, 'getKnowledgeAssetVersionAuthor'>,
-  asset: Pick<GraphKnowledgeAssetScope, 'agentAddress'> & { readonly kaId: bigint },
-  signer: string,
-  recorded: { readonly authors: readonly string[]; readonly version?: bigint },
+  chain: VersionAuthors, store: TripleStore, asset: RecordedAsset, signer: string,
 ): Promise<boolean> {
-  let authors = recorded.authors;
-  if (authors.length === 0 && recorded.version !== undefined && recorded.version > 1n) {
-    const author = await chain.getKnowledgeAssetVersionAuthor?.(asset.kaId, recorded.version).catch(() => undefined);
-    if (author && BigInt(author) !== 0n) authors = [author];
+  let authors = asset.authors;
+  if (authors.length === 0) {
+    const version = chain.getKnowledgeAssetVersionAuthor === undefined
+      ? undefined : await readKnowledgeAssetControlsVersion(store, asset.metaGraph, asset.ual);
+    authors = [version === undefined || version <= 1n ? asset.agentAddress : await readVersionAuthor(chain, asset, version)];
   }
-  if (authors.length === 0) authors = [asset.agentAddress];
   return !authors.some((author) => author.toLowerCase() === signer.toLowerCase());
+}
+
+/** The same for an update that the chain has accepted already. If the chain can't say, no settings are taken over. */
+export async function isReceivedUpdateByNewOwner(
+  chain: VersionAuthors, store: TripleStore, asset: RecordedAsset, signer: string, warn: (message: string) => void,
+): Promise<boolean> {
+  try {
+    return await isUpdateByNewOwner(chain, store, asset, signer);
+  } catch (error) {
+    if (!isChainRpcTransportError(error)) throw error;
+    warn(`KA update of ${asset.ual} starts with the default access settings: the chain did not say whose the recorded ones are (${error.code})`);
+    return true;
+  }
+}
+
+async function readVersionAuthor(chain: VersionAuthors, { kaId, ual }: RecordedAsset, version: bigint): Promise<string> {
+  let cause: unknown;
+  try {
+    const author = await chain.getKnowledgeAssetVersionAuthor!(kaId, version);
+    if (BigInt(author) !== 0n) return author;
+  } catch (error) {
+    if (isChainRpcTransportError(error)) throw error;
+    cause = error;
+  }
+  throw new ChainRpcTransportError(
+    'RPC_ENDPOINTS_EXHAUSTED', `the chain did not say who signed version ${version} of ${ual}`, { cause },
+  );
 }
