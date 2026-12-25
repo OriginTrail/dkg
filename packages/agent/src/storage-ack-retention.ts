@@ -52,14 +52,10 @@ interface RetentionConditionInput {
   readonly suffix: string;
 }
 
-/**
- * SPARQL group-body conditions that hold when `?<opVar>` is a copy this core
- * signed and still owes to its namespace's VM.
- */
 // The version comparison sits at the NOT EXISTS group level, not inside its
 // GRAPH block: Blazegraph does not substitute the outer `?version` into a
 // FILTER nested one group deeper, and would then never treat a copy as promoted.
-export function storageAckOwed(input: RetentionConditionInput): string {
+function ledgeredAndOwed(input: RetentionConditionInput): string {
   const { rootMetaGraph, opVar, suffix } = input;
   const ka = `?storageAckKa${suffix}`;
   const version = `?storageAckVersion${suffix}`;
@@ -86,7 +82,7 @@ export function storageAckOwed(input: RetentionConditionInput): string {
  * substitutes) the variable. Plain row patterns only: no aggregates.
  */
 export function storageAckRetainedAsRegistered(input: RetentionConditionInput): string {
-  return `${storageAckOwed(input)}
+  return `${ledgeredAndOwed(input)}
     GRAPH <${STORAGE_ACK_LEDGER_GRAPH}> {
       ${input.opVar} <${LEDGER.registeredAt}> ?storageAckRegisteredAt${input.suffix}
     }`;
@@ -100,7 +96,7 @@ export function storageAckRetainedByAge(input: RetentionConditionInput & Readonl
   tsVar: string;
   retentionCutoffIso: string;
 }>): string {
-  return `${storageAckOwed(input)}
+  return `${ledgeredAndOwed(input)}
     FILTER(${input.tsVar} >= "${input.retentionCutoffIso}"^^<${XSD_DATE_TIME}>)`;
 }
 
