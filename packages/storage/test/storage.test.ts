@@ -65,7 +65,7 @@ function tripleStoreConformanceSuite(name: string, factory: () => Promise<Triple
         graph: 'http://ex.org/g',
       };
       await store.insert([q]);
-      expect(await store.countQuads()).toBeGreaterThanOrEqual(1);
+      expect(await store.countQuads()).toBe(1);
       await store.delete([q]);
       expect(await store.countQuads('http://ex.org/g')).toBe(0);
     });
