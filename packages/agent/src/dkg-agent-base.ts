@@ -2,6 +2,7 @@ import type { StoreContentFence } from './internal/store-content-fence.js';
 import { ContextGraphSubscriptionActivations } from './context-graph-subscription-activation-state.js';
 import { mergeRpcUsageWindows } from '@origintrail-official/dkg-chain';
 import { reconcileAfterMaterialization, reconcileAfterHeldAsset } from './sync/requester/post-materialization.js';
+import { hasRfc64LegacySwmBoundaryMarkerV1 } from './rfc64/legacy-swm-boundary-v1.js';
 import type { DurableRecoveryHost, RecoveryAdmissionRequest } from './durable-recovery-host.js';
 import { createRecoveryAuthority } from './durable-recovery-authority.js';
 import { RecoveryMaterializationOwner } from './durable-recovery-materialization.js';
@@ -574,6 +575,7 @@ export class DKGAgentBase {
       invalidateListContextGraphsCache: () => agent.invalidateListContextGraphsCache(),
       retireFinalizedSwmTwinCandidate: (candidate, ctx) => agent.retireFinalizedSwmTwinCandidate(candidate, ctx),
       retireLegacySwmAfterVerifiedVmTwin: params => agent.retireLegacySwmAfterVerifiedVmTwin(params),
+      hasLegacySwmMarker: (contextGraphId, kaUal) => hasRfc64LegacySwmBoundaryMarkerV1(agent, contextGraphId, kaUal),
     };
     const reconcile: DurableRecoveryHost['reconcile'] = (asset, ctx) => reconcileAfterMaterialization(cleanup, asset, ctx);
     const heldStore = createDurableHeldStore(agent.store, agent.heldStoreContentFence, (commitment, ctx) => reconcileAfterHeldAsset(cleanup, commitment, ctx), () => agent.chain.chainId === 'none' ? 'integrity-only' : 'confirmed');

@@ -130,7 +130,7 @@ describe('shared named KA VM publication', () => {
       }));
       expect(clear).toHaveBeenCalledExactlyOnceWith(contextGraphId, {
         kind: 'named-lifecycle', identity: { agentAddress: author, kaNumber: 7n },
-      }, undefined, expect.any(Object), ual, '2');
+      }, undefined, expect.any(Object), ual, '2', { publicQuads: quads, privateMerkleRoot: undefined });
       const expectedVm = contextGraphLayerUri(contextGraphId, MemoryLayer.VerifiableMemory, author, 7n);
       expect(await store.query(`ASK { GRAPH <${meta}> {
         <${lifecycle}> <${VM_CURRENT_ASSERTION_PRED}> "${ethers.hexlify(root).slice(2)}" ;

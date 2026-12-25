@@ -531,6 +531,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - An update through `POST /api/update` no longer leaves its content in shared
   memory. The copy stayed there beside the published asset until it expired, on
   the updating node and on every node that copied it from there. (#NNNN)
+- New content that is shared while a publish or an update of the same asset still
+  waits for the chain now stays in shared memory. Both carry the same version
+  number, so the confirmation took the new share away with the published one.
+  (#NNNN)
+- A member takes an author's list again when an asset's shared copy expired
+  before the member held the published version. (#NNNN)
 - A share that expires no longer takes the shared copy away from an update of
   the same version, or from a Core that has confirmed it for a publish that is
   still under way. (#NNNN)

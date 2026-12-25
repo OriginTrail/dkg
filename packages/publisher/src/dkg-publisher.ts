@@ -127,7 +127,9 @@ import {
   tryResolveKnowledgeAssetWorkspaceHead,
 } from './workspace-resolution.js';
 import {
+  headHoldsConfirmedContentV1,
   stageKnowledgeAssetSharedWorkingMemoryStorageV1,
+  type ConfirmedShareContentV1,
   type StageKnowledgeAssetSharedWorkingMemoryInputV1,
   type StagedKnowledgeAssetSharedWorkingMemoryV1,
 } from './knowledge-asset-swm-staging.js';
@@ -2444,6 +2446,7 @@ export class DKGPublisher implements Publisher {
             ctx,
             graphPublish.scope.ual,
             graphPublish.scope.assertionVersion,
+            { publicQuads: quads, privateMerkleRoot: options?.privateMerkleRoot },
           );
         } else {
           const kaMap = skolemizeByEntity(quads);
@@ -7202,8 +7205,9 @@ export class DKGPublisher implements Publisher {
    * at or below that version: a newer head keeps its graph, operation rows,
    * snapshot and StorageACK copies, and so does a head that cannot be
    * resolved (returning false). A newer share that the signed catalog brought
-   * has no head; its seal and content keep it. Without a version the caller must hold that lock and
-   * have ruled out a newer head itself.
+   * has no head; its seal and content keep it. A caller that also passes the content it confirmed
+   * keeps a head of the same version with other content: a share made while it waited for the
+   * chain. Without a version the caller must hold that lock and have ruled out a newer head itself.
    */
   async clearPublishedKnowledgeAssetSwm(
     contextGraphId: string,
@@ -7212,6 +7216,7 @@ export class DKGPublisher implements Publisher {
     ctx: OperationContext,
     kaUal: string,
     finalizedAssertionVersion?: string | number | bigint,
+    confirmed?: ConfirmedShareContentV1,
   ): Promise<boolean> {
     if (scope.kind !== 'named-lifecycle') {
       throw new Error('Graph-scoped KA SWM cleanup requires an exact named-lifecycle scope');
@@ -7258,6 +7263,13 @@ export class DKGPublisher implements Publisher {
             `Kept graph-scoped KA SWM ${kaScope.ual} after finalized version ${finalizedVersion}: ` +
               `its head is at version ${headResolution.head.assertionVersion}`,
           );
+          return true;
+        }
+        if (headResolution.status === 'resolved' && confirmed !== undefined
+          && BigInt(headResolution.head.assertionVersion) === finalizedVersion
+          && !headHoldsConfirmedContentV1(headResolution.head, confirmed)) {
+          this.log.info(ctx, `Kept graph-scoped KA SWM ${kaScope.ual} after finalized version ${finalizedVersion}: ` +
+            `other content was shared with this version number meanwhile`);
           return true;
         }
         const newerShare = await newerCatalogShareVersion(this.store, { contextGraphId, subGraphName, scope: kaScope }, finalizedVersion);

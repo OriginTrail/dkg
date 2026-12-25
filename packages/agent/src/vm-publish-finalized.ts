@@ -298,6 +298,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
         await clearSharedCopyAfterConfirmedUpdate(this, publisher, this.log, ctx, {
           contextGraphId, subGraphName: opts?.subGraphName, sharedMemoryScope,
           kaUal: graphScope.ual, assertionVersion: graphScope.assertionVersion, label: lifecycleUri,
+          confirmed: { publicQuads: canonicalSwmQuads, privateMerkleRoot },
         });
       }
 

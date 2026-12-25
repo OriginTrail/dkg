@@ -104,6 +104,7 @@ export {
   type WorkspaceOperationAccessEnvelope,
 } from './workspace-operation-equivalence.js';
 export {
+  type ConfirmedShareContentV1,
   type StageKnowledgeAssetSharedWorkingMemoryInputV1,
   type StagedKnowledgeAssetSharedWorkingMemoryV1,
 } from './knowledge-asset-swm-staging.js';

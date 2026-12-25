@@ -349,14 +349,15 @@ describe('DKGAgent rootless update boundary', () => {
       expect(run.warnings).toEqual([]);
     });
 
-    it('keeps a newer share that arrived meanwhile', async () => {
+    // Until the update is confirmed, a new share gets the update's own version number.
+    it.each(['2', '3'])('keeps a newer share, as version %s, that arrived meanwhile', async (assertionVersion) => {
       const run = await confirmedUpdate((agent) => agent.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
-        contextGraphId: CG, shareOperationId: 'version-3', kaUal: UAL, assertionVersion: '3',
-        quads: [q('urn:update:asset', 'urn:value', '"three"')], privateTripleCount: 0,
+        contextGraphId: CG, shareOperationId: 'newer-share', kaUal: UAL, assertionVersion,
+        quads: [q('urn:update:asset', 'urn:value', '"newer"')], privateTripleCount: 0,
       }));
       await run.update();
-      expect(await run.shared()).toEqual(['"three"']);
-      expect(await run.headVersion()).toBe('3');
+      expect(await run.shared()).toEqual(['"newer"']);
+      expect(await run.headVersion()).toBe(assertionVersion);
     });
 
     it('keeps the copy of an update that is not confirmed', async () => {

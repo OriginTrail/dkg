@@ -217,6 +217,26 @@ async function headOfOwnShare(
     : undefined;
 }
 
+/** What a publication or an update has confirmed, as it was taken from shared memory. */
+export interface ConfirmedShareContentV1 {
+  readonly publicQuads: readonly Quad[];
+  readonly privateMerkleRoot?: Uint8Array;
+}
+
+/**
+ * Whether a head holds exactly the confirmed content. Its version alone doesn't say: only a confirmed version counts up,
+ * so a share that is made while a publication waits for the chain gets the same number.
+ */
+export function headHoldsConfirmedContentV1(
+  head: Pick<KnowledgeAssetWorkspaceHead, 'publicQuadsDigest' | 'privateMerkleRoot'>,
+  { publicQuads, privateMerkleRoot }: ConfirmedShareContentV1,
+): boolean {
+  return head.privateMerkleRoot?.toLowerCase()
+      === (privateMerkleRoot === undefined ? undefined : `0x${toHex(privateMerkleRoot)}`)
+    && head.publicQuadsDigest
+      === workspacePublicQuadsDigest(publicQuads.filter((quad) => !isSwmMerkleExcludedQuad(quad)));
+}
+
 /**
  * Stage one complete graph-scoped SWM snapshot under the publisher-owned
  * canonical per-store lock domain. The returned reference names immutable

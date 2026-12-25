@@ -291,7 +291,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
 
     const finalized = await finalizeQueuedKnowledgeAssetVmPublish({
       request, seal, result, operationPlan, effectiveAuthor: agentAddress,
-      snapshotPrivateRoot, queuedOnChainContextGraphId, onChainCapable, ctx,
+      snapshotPublicQuads: snapshotQuads, snapshotPrivateRoot, queuedOnChainContextGraphId, onChainCapable, ctx,
     }, {
       agent: this, publisher, log: this.log,
       observeConfirmedCatalog: input => afterConfirmedGraphScopedVmPublishV1(this, input),

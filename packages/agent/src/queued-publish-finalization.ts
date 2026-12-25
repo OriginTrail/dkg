@@ -6,7 +6,7 @@ import {
   createGraphKnowledgeAssetScope, contextGraphAssertionUri, assertionLifecycleUri,
 } from '@origintrail-official/dkg-core';
 import {
-  type AsyncKnowledgeAssetVmPublishExecutionResult, type DKGPublisher,
+  type AsyncKnowledgeAssetVmPublishExecutionResult, type ConfirmedShareContentV1, type DKGPublisher,
   type LiftJobTailStep, type LiftJobTailStepObserver, type PublishResult,
 } from '@origintrail-official/dkg-publisher';
 import type { SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
@@ -47,8 +47,8 @@ export async function retireLegacySwmAfterConfirmedLocalPublish(
 /**
  * Take the shared copy of a confirmed update away, as a confirmed publish does: the publisher's update has no clean-up
  * of its own (#1099). Without this the copy stays in shared memory beside the published asset, on this node and on
- * every member that copies it from here. A newer share stays. The update is on the chain by now, so a clean-up that
- * fails is only logged.
+ * every member that copies it from here. A newer share stays, also one that got the same version number while the
+ * update waited for the chain. The update is on the chain by now, so a clean-up that fails is only logged.
  */
 export async function clearSharedCopyAfterConfirmedUpdate(
   agent: Pick<FinalizationAgentCapabilities, 'retireLegacySwmAfterVerifiedVmTwin'>,
@@ -61,13 +61,16 @@ export async function clearSharedCopyAfterConfirmedUpdate(
     sharedMemoryScope: SharedMemoryGraphScope;
     kaUal: string;
     assertionVersion: string;
+    confirmed: ConfirmedShareContentV1;
     /** How the log names the asset. */
     label: string;
   }>,
 ): Promise<void> {
-  const { contextGraphId, subGraphName, sharedMemoryScope, kaUal, assertionVersion } = update;
+  const { contextGraphId, subGraphName, sharedMemoryScope, kaUal, assertionVersion, confirmed } = update;
   try {
-    await publisher.clearPublishedKnowledgeAssetSwm(contextGraphId, sharedMemoryScope, subGraphName, ctx, kaUal, assertionVersion);
+    await publisher.clearPublishedKnowledgeAssetSwm(
+      contextGraphId, sharedMemoryScope, subGraphName, ctx, kaUal, assertionVersion, confirmed,
+    );
     await retireLegacySwmAfterConfirmedLocalPublish(agent, log, contextGraphId, kaUal, assertionVersion, subGraphName, ctx);
   } catch (err) {
     log.warn(ctx, `Failed to clear SWM after confirmed update of <${update.label}>: ${err instanceof Error ? err.message : String(err)}`);
@@ -81,6 +84,8 @@ interface QueuedPublishFinalizationContext {
   readonly operationPlan: ReturnType<typeof planKnowledgeAssetVmPublication>;
   /** Captured before execution; lifecycle ownership can differ from the UAL author. */
   readonly effectiveAuthor: string;
+  /** The public content of the share that the job published. */
+  readonly snapshotPublicQuads: ConfirmedShareContentV1['publicQuads'];
   readonly snapshotPrivateRoot?: Uint8Array;
   readonly queuedOnChainContextGraphId?: string;
   readonly onChainCapable: boolean;
@@ -119,7 +124,7 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
 ): Promise<AsyncKnowledgeAssetVmPublishExecutionResult> {
   const {
     request: originalRequest, seal, result, operationPlan, effectiveAuthor: agentAddress,
-    snapshotPrivateRoot, queuedOnChainContextGraphId, onChainCapable, ctx,
+    snapshotPublicQuads, snapshotPrivateRoot, queuedOnChainContextGraphId, onChainCapable, ctx,
   } = context;
   // Leaf writers must retain the captured author rather than re-read a mutable default.
   const request = { ...originalRequest, agentAddress };
@@ -172,6 +177,7 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
       const cleared = await publisher.clearPublishedKnowledgeAssetSwm(
         request.contextGraphId, sharedMemoryScope, request.subGraphName, ctx,
         graphScope.ual, graphScope.assertionVersion,
+        { publicQuads: snapshotPublicQuads, privateMerkleRoot: snapshotPrivateRoot },
       );
       return cleared === true;
     }, `Failed to clear published SWM graph after confirmed queued ${operationLabel} of <${lifecycleUri}>`,

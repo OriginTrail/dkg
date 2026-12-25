@@ -2341,6 +2341,7 @@ export class PublishMethods extends DKGAgentBase {
           identity: { agentAddress: updateScope.agentAddress, kaNumber: BigInt(updateScope.kaNumber) },
         },
         kaUal: updateScope.ual, assertionVersion: updateScope.assertionVersion, label: updateScope.ual,
+        confirmed: { publicQuads: canonicalParts.publicQuads, privateMerkleRoot: canonicalPrivateMerkleRoot },
       });
     }
 
