@@ -3,6 +3,8 @@ import type { ContextGraphReconcileResult } from '../vm-reconcile-service.js';
 
 export type SweepSlice = {
   processed: number;
+  /** Positions left out because their assets rest: there is nothing to do for them yet. */
+  resting?: number;
   localAdmissionDeferred?: boolean;
   shouldContinueImmediately: boolean;
   staleTarget: boolean;
@@ -30,7 +32,7 @@ export class DeferredVmSweeps {
     this.clear(key);
     if (pass.source !== 'periodic' || pass.status !== 'pending' || !pass.attempted ||
         pass.watermarkAfter !== pass.watermarkBefore || pass.reconciledOrdinals !== 0 ||
-        pass.unresolvedOrdinals === 0 || slice.processed < pass.headOrdinal - pass.watermarkBefore ||
+        pass.unresolvedOrdinals === 0 || slice.processed + (slice.resting ?? 0) < pass.headOrdinal - pass.watermarkBefore ||
         slice.localAdmissionDeferred || slice.shouldContinueImmediately || slice.staleTarget || refused) return;
     // A changed binding, head or watermark gets the ordinary cadence again.
     const signature = [pass.onChainId, pass.headOrdinal, pass.watermarkBefore].join('/');
