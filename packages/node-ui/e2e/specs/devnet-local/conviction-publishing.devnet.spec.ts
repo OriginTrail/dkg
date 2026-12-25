@@ -5,7 +5,16 @@
 import type { PcaContracts } from '../../../src/ui/api.js';
 import { numericChainId } from '../../../src/ui/web3/chainId.js';
 import { test, expect } from '../../fixtures/base.js';
-import { devnetApiFetch, waitForDevnetStatus, requireDevnetPrecondition, requireDevnetNode } from '../../helpers/devnet.js';
+import { devnetApiFetch, waitForDevnetStatus, requireDevnetNode } from '../../helpers/devnet.js';
+import { createVisibleDevnetContextGraph } from '../../helpers/devnet-context-graph.js';
+import {
+  buildTestQuads,
+  createWmAssertion,
+  promoteAssertion,
+  publishToVm,
+  runWmSwmVmPipeline,
+} from '../../helpers/devnet-publish.js';
+import { PRIMARY_CG } from '../../helpers/real-node.js';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -54,20 +63,28 @@ function expectRpcError(response: PcaRpcResponse<unknown>, code: number): PcaRpc
   return response.error as PcaRpcError;
 }
 
+/** A tentative publish answers 200 as well; only these three together say it is on the chain. */
+function expectConfirmed(published: { status?: string; kaId?: string; txHash?: string }) {
+  expect(published.status).toBe('confirmed');
+  expect(published.txHash).toMatch(/^0x[a-fA-F0-9]{64}$/);
+  expect(BigInt(published.kaId ?? 0)).toBeGreaterThan(0n);
+}
+
 test.beforeAll(async () => {
   await requireDevnetNode(test, 1);
   await waitForDevnetStatus(1);
 });
 
 test.describe('Conviction NFT (PCA) API', () => {
-  test('GET /api/pca/1 returns account info or structured 404/503', async () => {
+  test('GET /api/pca/1 returns the account, or 404 before the first one exists', async () => {
+    // The devnet has the PCA contracts, so "not available" (503) is a fault here.
     const res = await devnetApiFetch('/api/pca/1');
-    expect([200, 404, 503]).toContain(res.status);
+    expect([200, 404]).toContain(res.status);
     const json = (await res.json()) as { error?: string; accountId?: string };
     if (res.status === 200) {
-      expect(json.accountId).toBeTruthy();
+      expect(json.accountId).toBe('1');
     } else {
-      expect(json.error).toBeTruthy();
+      expect(json.error).toBe('UnknownAccount');
     }
   });
 
@@ -109,41 +126,27 @@ test.describe('Conviction NFT (PCA) API', () => {
     expect(writeError.message).toContain('PCA RPC method not allowed');
   });
 
-  test('publish without PCA registration uses the KA lifecycle path', async () => {
-    const { runWmSwmVmPipeline, listContextGraphs } = await import('../../helpers/devnet-publish.js');
-    const cgs = await listContextGraphs(1);
-    requireDevnetPrecondition(test, cgs.length === 0, 'No CGs');
-    const result = await runWmSwmVmPipeline({ contextGraphId: cgs[0]!.id });
-    expect(result.assertionName).toBeTruthy();
+  test('publish without PCA registration is confirmed on chain', async () => {
+    const result = await runWmSwmVmPipeline({ contextGraphId: PRIMARY_CG });
+    expectConfirmed(result);
   });
 });
 
 test.describe('Non-conviction publishing (baseline)', () => {
-  test('named KA VM publish responds for devnet CG', async () => {
-    const cgsRes = await devnetApiFetch('/api/context-graphs');
-    const { contextGraphs } = (await cgsRes.json()) as { contextGraphs: Array<{ id: string }> };
-    requireDevnetPrecondition(test, contextGraphs.length === 0, 'No CGs');
-    const { createWmAssertion, promoteAssertion, publishToVm, buildTestQuads } = await import('../../helpers/devnet-publish.js');
-    const { withSwmLock } = await import('../../helpers/swm-lock.js');
-    const cgId = contextGraphs[0]!.id;
+  test('named KA VM publish that clears the shared memory is confirmed on chain', async () => {
+    // `clearAfter: true` empties the shared memory of the whole graph, so this publish gets a
+    // graph of its own: in the seeded one it would take away what other specs look at.
     const stamp = Date.now();
+    const { id: cgId } = await createVisibleDevnetContextGraph(`non-conviction-${stamp}`, `Non-conviction ${stamp}`);
     const name = `e2e-non-conviction-${stamp}`;
-    // This is the ONE spec that publishes with `clearAfter: true` — a CG-wide
-    // shared-memory wipe. Hold the SWM mutation lock across the whole
-    // create→promote→publish(clear) so the wipe can never land between another
-    // parallel pipeline's promote and publish (which would 500 that pipeline
-    // with "No quads in shared memory ... matching selection"). See swm-lock.ts.
-    await withSwmLock(async () => {
-      const wm = await createWmAssertion({
-        contextGraphId: cgId,
-        name,
-        quads: buildTestQuads(cgId, stamp, `Non-conviction ${stamp}`),
-      });
-      expect(wm.ok).toBe(true);
-      const promote = await promoteAssertion({ contextGraphId: cgId, assertionName: name });
-      expect(promote.ok).toBe(true);
-      const published = await publishToVm({ contextGraphId: cgId, assertionName: name, clearAfter: true });
-      expect(published.status).toBeTruthy();
+    const wm = await createWmAssertion({
+      contextGraphId: cgId,
+      name,
+      quads: buildTestQuads(cgId, stamp, `Non-conviction ${stamp}`),
     });
+    expect(wm.ok, `WM create failed: ${wm.status} ${wm.body}`).toBe(true);
+    const promote = await promoteAssertion({ contextGraphId: cgId, assertionName: name });
+    expect(promote.ok, `share failed: ${promote.status}`).toBe(true);
+    expectConfirmed(await publishToVm({ contextGraphId: cgId, assertionName: name, clearAfter: true }));
   });
 });
