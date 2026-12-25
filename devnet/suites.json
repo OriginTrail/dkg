@@ -132,6 +132,8 @@
       "about": "A Core whose store stands still declines with a reason, and confirms again afterwards" },
     { "id": "managed-oxigraph-caller-abort", "group": "regression", "script": "scripts/devnet-test-managed-oxigraph-caller-abort.sh", "skip": "SKIP_REGRESSIONS", "exit3": "SKIPPED", "after": "store-outage", "minutes": 2,
       "about": "A caller that gives up does not get a healthy store restarted, a runaway query does" },
+    { "id": "oxigraph-wal-pause", "group": "regression", "script": "scripts/devnet-test-oxigraph-wal-pause.sh", "skip": "SKIP_REGRESSIONS", "exit3": "SKIPPED", "after": "store-outage", "minutes": 8,
+      "about": "While a node reopens its store at the log size its operator chose, a write is refused as not started and can be sent again; then the node and another one serve it. Restarts that node twice and gives it its settings back" },
     { "id": "issue-1561-rpc-throttle-retry", "group": "regression", "script": "scripts/devnet-test-issue-1561-rpc-throttle-retry.sh", "skip": "SKIP_REGRESSIONS", "minutes": 2,
       "about": "A publish confirms although both RPC endpoints refuse its block with 429 once. Adds a node 7 for the time it runs" },
     { "id": "issue-1562-receipt-timeout", "group": "regression", "script": "scripts/devnet-test-issue-1562-receipt-timeout.sh", "skip": "SKIP_REGRESSIONS", "after": "issue-1561-rpc-throttle-retry", "minutes": 1,
