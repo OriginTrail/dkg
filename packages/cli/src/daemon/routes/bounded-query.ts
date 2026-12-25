@@ -1,5 +1,5 @@
 import { isQueryResultTooLargeError } from '@origintrail-official/dkg-agent';
-import { startRequestAbortLifecycle, resolveWithinAbort, isQueryAccessDeniedError, QUERY_ACCESS_DENIED_CODE, QUERY_ACCESS_DENIED_MESSAGE } from '@origintrail-official/dkg-core';
+import { startRequestAbortLifecycle, resolveWithinAbort, isQueryAccessDeniedError, QUERY_ACCESS_DENIED_CODE, QUERY_ACCESS_DENIED_MESSAGE, Logger, createOperationContext } from '@origintrail-official/dkg-core';
 import { randomUUID } from 'node:crypto';
 import { authenticatedAgentAddress } from '../../auth.js';
 import {
@@ -12,8 +12,21 @@ import {
   boundedQueryPolicy, finalizeBoundedQuery, BOUNDED_QUERY_VERSION, BOUNDED_QUERY_MAX_ROWS,
   BOUNDED_QUERY_MAX_BYTES, BOUNDED_QUERY_MAX_TIMEOUT_MS,
 } from '../bounded-query.js';
+import { createWarningGate } from '../warning-gate.js';
 import { respondToQueryFailure } from './query-error.js';
 import type { RequestContext } from './context.js';
+
+const logger = new Logger('bounded-query');
+const warningDue = createWarningGate(() => performance.now(), 60_000, 128);
+
+/** One warning for a request that got no result; repeats for its graph and code within a minute are only counted. */
+function logNoResult(code: string, contextGraphId: unknown, startedAt: number): void {
+  const decision = warningDue(`${code} ${contextGraphId}`);
+  if (!decision.warn) return;
+  logger.warn(createOperationContext('query'), `Bounded query answered ${code} cg=${contextGraphId}`
+    + ` after ${Math.round(performance.now() - startedAt)}ms`
+    + (decision.heldBack > 0 ? ` (${decision.heldBack} more since the last warning)` : ''));
+}
 
 /** Bounded local reads for latency-sensitive consumers, using the normal CG authorization and store lane. */
 export async function handleBoundedQueryRoutes(ctx: RequestContext): Promise<void> {
@@ -39,7 +52,8 @@ export async function handleBoundedQueryRoutes(ctx: RequestContext): Promise<voi
     return;
   }
   const lifecycle = createStoreQueryRequestLifecycle(req, res, 'api.query.bounded');
-  const deadlineAt = performance.now() + query.timeoutMs;
+  const startedAt = performance.now();
+  const deadlineAt = startedAt + query.timeoutMs;
   const abortLifecycle = startRequestAbortLifecycle(query.timeoutMs, [lifecycle.signal]);
   const { signal, deadline } = abortLifecycle;
   const callerAgentAddress = authenticatedAgentAddress(authentication);
@@ -57,6 +71,7 @@ export async function handleBoundedQueryRoutes(ctx: RequestContext): Promise<voi
     if (result === null) throw signal.reason;
     const bounded = finalizeBoundedQuery(query, result.bindings);
     if (!bounded.ok) {
+      logNoResult(bounded.code, parsed.contextGraphId, startedAt);
       jsonResponse(res, 422, { code: bounded.code, error: 'Query result exceeds the requested bound; narrow the selection' });
       return;
     }
@@ -72,10 +87,12 @@ export async function handleBoundedQueryRoutes(ctx: RequestContext): Promise<voi
   } catch (error) {
     if (isApiQueryCallerDisconnected(error) || lifecycle.signal.aborted) return;
     if (deadline.aborted || performance.now() >= deadlineAt) {
+      logNoResult('QUERY_DEADLINE_EXCEEDED', parsed.contextGraphId, startedAt);
       jsonResponse(res, 503, { code: 'QUERY_DEADLINE_EXCEEDED', error: 'Local query deadline exceeded', retryable: true });
       return;
     }
     if (isQueryResultTooLargeError(error) || (error as { code?: string })?.code === 'STORE_RESPONSE_TOO_LARGE') {
+      logNoResult('QUERY_RESULT_TOO_LARGE', parsed.contextGraphId, startedAt);
       jsonResponse(res, 422, { code: 'QUERY_RESULT_TOO_LARGE', error: 'Store response exceeds the byte bound' });
       return;
     }
@@ -86,6 +103,7 @@ export async function handleBoundedQueryRoutes(ctx: RequestContext): Promise<voi
     if (respondIfStoreUnavailable(res, error) !== null) return;
     if (respondIfContextGraphReadAuthorityUnavailable(res, error)) return;
     if (respondToQueryFailure(res, error)) return;
+    logNoResult('QUERY_UNAVAILABLE', parsed.contextGraphId, startedAt);
     jsonResponse(res, 503, { code: 'QUERY_UNAVAILABLE', error: 'Local query unavailable', retryable: true });
   } finally { abortLifecycle.release(); lifecycle.dispose(); }
 }
