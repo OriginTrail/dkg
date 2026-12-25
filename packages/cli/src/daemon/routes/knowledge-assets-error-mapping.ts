@@ -72,11 +72,18 @@ const PUBLISH_STAGING_RETRY_AFTER_SECONDS = '5';
  * before the chain, so the same publish may be sent again (the async lane
  * retries it as `workspace_unavailable`). The refusal's own message is written
  * for the log; the client gets one that says what to do. A publish that gave
- * way to a share which arrived while it waited says that instead.
+ * way to a share which arrived while it waited says that instead. A publish that
+ * met another one of the same asset, also a queued one whose transaction is open,
+ * is answered the same way.
  */
 export function classifyPublishStagingFence(
   e: unknown,
-): { code: string; error: string; retryable: true } | undefined {
+): { code: string; error: string; retryable: boolean; existingJobId?: string } | undefined {
+  if (e instanceof LiftJobPendingChainProofError) {
+    return { code: e.code, error: e.message, retryable: e.retryable, existingJobId: e.existingJobId };
+  }
+  const { code, message } = (e ?? {}) as { code?: unknown; message?: string };
+  if (code === 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS') return { code, error: String(message), retryable: true };
   if (!isRfc64LegacySwmBoundaryRetirementInProgressError(e)) return undefined;
   if (gaveWayToShare(e)) {
     return {
@@ -130,7 +137,7 @@ export function respondPublishStagingFence(
     });
     return true;
   }
-  jsonResponse(res, 503, body, undefined, { 'Retry-After': PUBLISH_STAGING_RETRY_AFTER_SECONDS });
+  jsonResponse(res, 503, body, undefined, body.retryable ? { 'Retry-After': PUBLISH_STAGING_RETRY_AFTER_SECONDS } : {});
   return true;
 }
 

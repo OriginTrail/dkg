@@ -708,6 +708,8 @@ function rfc64CatalogAuthorityGenerationChangedV1(
     && (
       previous.policyDigest !== accepted.policyDigest
       || previous.roster?.version !== accepted.roster?.version
+      // The members can also change at the same version; the registry keeps them in canonical order.
+      || JSON.stringify(previous.roster?.members) !== JSON.stringify(accepted.roster?.members)
     );
 }
 

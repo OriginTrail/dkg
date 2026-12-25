@@ -245,20 +245,43 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
   /**
    * Remember which local agent asks to join, so that the first sync after the
    * approval is made as that agent. The last request wins. The returned call
-   * puts back what was there before, for a request that did not go out: a
-   * graph nobody asked to join must not wait for a curator.
+   * takes that back for a request that did not go out: a graph nobody asked to
+   * join must not wait for a curator. The agent that was there before comes
+   * back only while its own request is open or approved. With `unlessApproved`
+   * an approval that arrived meanwhile keeps the entry. `previous` is the
+   * agent's own join state from before this request was recorded.
    */
-  rememberJoinIntent(this: DKGAgent, contextGraphId: string, agentAddress: string): () => void {
+  async rememberJoinIntent(
+    this: DKGAgent,
+    contextGraphId: string,
+    agentAddress: string,
+    previous: { readonly status: string } | null = null,
+  ): Promise<(unlessApproved?: boolean) => Promise<void>> {
+    const intents = this.localApprovedAgentByCG;
     const joining = agentAddress.toLowerCase();
     const signsHere = [...this.localAgents.values()]
       .some((agent) => agent.privateKey && agent.agentAddress.toLowerCase() === joining);
-    if (!signsHere) return () => {};
-    const before = this.localApprovedAgentByCG.get(contextGraphId);
-    this.localApprovedAgentByCG.set(contextGraphId, joining);
-    return () => {
-      if (this.localApprovedAgentByCG.get(contextGraphId) !== joining) return;
-      if (before === undefined) this.localApprovedAgentByCG.delete(contextGraphId);
-      else this.localApprovedAgentByCG.set(contextGraphId, before);
+    if (!signsHere) return async () => {};
+    const statusOf = async (agent: string) => {
+      try {
+        return (await this.readRequesterJoinRequestState(contextGraphId, agent))?.status;
+      } catch {
+        return 'unread' as const;
+      }
+    };
+    const current = intents.get(contextGraphId);
+    // An approval kept by an older version has no request on record.
+    const recorded = current === undefined || (current === joining ? previous : await statusOf(current));
+    const approvedUnrecorded = recorded ? undefined : current;
+    const before = intents.get(contextGraphId);
+    intents.set(contextGraphId, joining);
+    return async (unlessApproved = false) => {
+      if (unlessApproved && await statusOf(joining) === 'approved') return;
+      const status = before === undefined ? undefined : await statusOf(before);
+      if (intents.get(contextGraphId) !== joining) return;
+      const holds = status === undefined ? before === approvedUnrecorded : status !== 'rejected';
+      if (before !== undefined && holds) intents.set(contextGraphId, before);
+      else intents.delete(contextGraphId);
     };
   }
 

@@ -340,6 +340,8 @@ interface PeerSubGraphResolutionState {
    * behind it usually find their sub-graph without asking again.
    */
   readonly wanted: Map<string, Set<string>>;
+  /** The resolution of each `<graph>\0<name>` that runs now. */
+  readonly running: Map<string, PeerLookup>;
   /** The last resolution of each `<graph>\0<name>` that did not find it. */
   readonly misses: Map<string, RememberedMiss>;
 }
@@ -349,7 +351,7 @@ const resolutionStates = new WeakMap<object, PeerSubGraphResolutionState>();
 function resolutionStateOf(agent: object): PeerSubGraphResolutionState {
   let state = resolutionStates.get(agent);
   if (state === undefined) {
-    state = { lookupLocks: new Map(), wanted: new Map(), misses: new Map() };
+    state = { lookupLocks: new Map(), wanted: new Map(), running: new Map(), misses: new Map() };
     resolutionStates.set(agent, state);
   }
   return state;
@@ -369,8 +371,8 @@ function resolutionStateOf(agent: object): PeerSubGraphResolutionState {
  * `timeoutMs` (default {@link SUB_GRAPH_RESOLUTION_TIMEOUT_MS}, less in a write
  * request that has less time left), which bounds the whole resolution, also for
  * a write that shares a longer one; the outcome says what was found, and
- * `retryable` that the graph's owner has not answered yet. A sub-graph that no
- * peer asked held is not asked for again for
+ * `retryable` that the graph's owner, another node, has not answered yet. A sub-graph
+ * that no peer asked held is not asked for again for
  * {@link SUB_GRAPH_RESOLUTION_MISS_COOLDOWN_MS}, nor for
  * {@link SUB_GRAPH_RESOLUTION_FAILURE_COOLDOWN_MS} after no peer could be asked.
  */
@@ -413,7 +415,7 @@ export function resolveUnregisteredSubGraphFromPeers(
   return runBoundedOperation(() => resolution, { timeoutMs: timeoutMs + SHARED_RESOLUTION_GRACE_MS, label: 'Sub-graph lookup' })
     .catch((error: unknown) => {
       if (!isBoundedOperationTimeoutError(error)) throw error;
-      return notRegistered(`no peer of the context graph could be asked: ${OUT_OF_TIME}`, true);
+      return notRegistered(`no peer of the context graph could be asked: ${OUT_OF_TIME}`, ownerMayAnswer(state.running.get(key)?.ownership));
     });
 }
 
@@ -432,7 +434,8 @@ interface PeerLookup {
   readonly deadline: number;
   /** The nodes of the graph's owner this node knows. */
   owners: readonly string[];
-  ownership: SubGraphLookupOwnership;
+  /** Whose the graph is, once the lookup found that out. */
+  ownership?: SubGraphLookupOwnership;
   /** The agent phonebook, which may list the owner, is still being fetched. */
   phonebookFetch?: Promise<boolean>;
   readonly asked: Set<string>;
@@ -460,9 +463,10 @@ async function resolveWithinBudget(
   const ctx = createOperationContext('sync');
   const lookup: PeerLookup = {
     agent, state, ctx, contextGraphId, subGraphName, deadline: Date.now() + timeoutMs,
-    owners: [], ownership: 'unknown', asked: new Set(), answered: [], lastFailure: '',
+    owners: [], asked: new Set(), answered: [], lastFailure: '',
   };
   const stopWaiting = waitFor(state, contextGraphId, subGraphName);
+  state.running.set(key, lookup);
   let registered = false;
   try {
     // One budget for the whole resolution: the wait for an earlier lookup of
@@ -476,6 +480,7 @@ async function resolveWithinBudget(
     lookup.lastFailure = OUT_OF_TIME;
   } finally {
     stopWaiting();
+    state.running.delete(key);
   }
   if (registered) {
     state.misses.delete(key);
@@ -500,8 +505,8 @@ async function resolveWithinBudget(
     );
     return notRegistered(detail, retryable);
   }
-  // Nobody answered, so neither did the owner, unless that is this node.
-  const retryable = lookup.ownership !== 'this-node';
+  // Nobody answered, so neither did the owner, if there is another one.
+  const retryable = ownerMayAnswer(lookup.ownership);
   if (lookup.lastFailure === '' && owners.length === 0) {
     return notRegistered('no peer of the context graph was there to ask', retryable);
   }
@@ -510,6 +515,14 @@ async function resolveWithinBudget(
   rememberMiss(state, key, { at: Date.now(), forMs: SUB_GRAPH_RESOLUTION_FAILURE_COOLDOWN_MS, detail, retryable });
   agent.log.warn(ctx, `Could not look up sub-graph "${subGraphName}" of context graph "${contextGraphId}": ${lastFailure}`);
   return notRegistered(detail, retryable);
+}
+
+/**
+ * Whether a new try can bring the owner's word: there is an owner, and it is
+ * not this node. A lookup that ended before it could tell may still find one.
+ */
+function ownerMayAnswer(ownership: SubGraphLookupOwnership | undefined): boolean {
+  return ownership === undefined || ownership === 'other';
 }
 
 /**

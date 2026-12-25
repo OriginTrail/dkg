@@ -1,6 +1,8 @@
 import { PUBLISH_NOT_FULL_SHARE_CODE, PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE } from '@origintrail-official/dkg-core';
 import type { FinalizedAssertionVmPublishIntentOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
+import { DEFAULT_SWM_TTL_MS } from './dkg-agent-constants.js';
+import { settleBesideQueue } from './late-publish-record.js';
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
 import { planKnowledgeAssetVmPublication, type KnowledgeAssetVmPublishRequestWithoutIntentKey, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
@@ -290,6 +292,8 @@ export class VmPublishIntentMethods extends DKGAgentBase {
 
     const agentAddress = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
     const publisher = opts?.publisherOverride ?? this.publisher;
+    // Before the record is read, because a transaction that is mined by now changes it.
+    await settleBesideQueue(this, request);
     const history = await this.assertion.history(request.contextGraphId, request.name, {
       agentAddress,
       ...(request.subGraphName ? { subGraphName: request.subGraphName } : {}),
@@ -372,6 +376,10 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       kaUal: request.kaUal,
       subGraphName: request.subGraphName,
     });
+    const ttl = this.config.sharedMemoryTtlMs ?? DEFAULT_SWM_TTL_MS;
+    if (!liveHead && ttl > 0 && Date.now() - Date.parse(request.sealFinalizedAtIso) > ttl) {
+      throw Object.assign(new Error(`The share of "${request.name}" has expired`), { code: 'PUBLISH_SHARE_EXPIRED' as const });
+    }
     const queuedAllowedPeers = [...new Set(
       (request.allowedPeers ?? []).map((peerId) => peerId.trim()).filter(Boolean),
     )].sort();

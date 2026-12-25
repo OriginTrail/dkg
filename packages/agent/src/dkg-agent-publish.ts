@@ -2265,6 +2265,8 @@ export class PublishMethods extends DKGAgentBase {
         privateTripleCount: canonicalParts.privateQuads.length,
         accessPolicy: opts?.accessPolicy,
         allowedPeers: opts?.allowedPeers,
+        // The version comes from a share, which has recorded who may read its private part.
+        keepPrivateAccess: opts?.[INTERNAL_ROOTLESS_UPDATE_ORIGIN] === true,
         trustedNonManifestCatalogTriples:
           trustedUpdateCatalogTriples,
         v10UpdateACKProvider,
@@ -4007,6 +4009,7 @@ export class PublishMethods extends DKGAgentBase {
       contextGraphId,
       callerAgentAddress: opts?.callerAgentAddress,
       isRegisteringElsewhere: () => this.contextGraphRegistrationsInFlight?.has(contextGraphId) ?? false,
+      isOutcomeOpen: async () => await this.readLocalContextGraphRegistrationStatus(contextGraphId) === 'pending',
       register: async () => {
         const existingOnChainId = await onChainIdBeforeRegistration(() => this.getContextGraphOnChainId(contextGraphId));
         if (existingOnChainId) return;
@@ -4023,9 +4026,7 @@ export class PublishMethods extends DKGAgentBase {
           await this.registerContextGraph(contextGraphId, {
             ...(opts?.callerAgentAddress != null ? { callerAgentAddress: opts.callerAgentAddress } : {}),
             ...(publishPolicy !== undefined ? { publishPolicy } : {}),
-            ...(publishAuthorityAccountId !== undefined
-              ? { publishAuthorityAccountId }
-              : {}),
+            ...(publishAuthorityAccountId !== undefined ? { publishAuthorityAccountId } : {}),
           });
         } catch (err: any) {
           // #1116 (round 5) — check-then-act race. Two first-publishers of the same

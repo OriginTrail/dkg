@@ -169,6 +169,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - The Programs page shows Programs as off until they are switched on. Before,
   a node where nobody had switched them on listed every tool and refused only
   at the approval. (#4385)
+- A member's node takes the version of a private graph's member list together
+  with the list, from the curator. A change of the list no longer turns the
+  graph's catalog off on nodes that hear of it from another member first. Of
+  each member the newest 16 signed delegations are read, and one that comes
+  from another node is stored only with its member's signature. (#4513)
 - The provenance trail of an entity shows when it was created and promoted,
   and by which agent, from the node's own records. Before, these steps had no
   time and could name the wrong agent. (#4389)
@@ -195,6 +200,16 @@ All notable changes to the DKG V10 node are documented here. The format is based
   answer. Before, all of them had to. With fewer answers it is a 503 with the
   code `RPC_ENDPOINT_MAJORITY_UNAVAILABLE`, and a publish job tries again
   later. (#4414)
+- A node keeps its own record of who may read the private part of an asset
+  version, and answers requests for private content by it. It writes the record
+  when it shares, publishes or updates the version: the policy that the caller
+  names, else the one of the version before, else the default for the content.
+  The policy that a share takes over from its context graph only says how the
+  public part travels. Assets published with an earlier release keep the access
+  they were published with. A draft shared with an earlier release answers
+  requests for its private part once it is shared or published again. Code that
+  calls `DKGPublisher.update` itself names the owner (`publisherPeerId`) of an
+  update that adds the first private content, as for a first publish. (#4512)
 
 ### Documentation
 

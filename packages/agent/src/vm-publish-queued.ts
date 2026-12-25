@@ -1,4 +1,5 @@
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
+import { runQueuedPublish } from './late-publish-record.js';
 import { beforeFirstPublish, contextGraphNotRegisteredError, isNameWithSeveralNumbers } from './internal/registration-for-publish.js';
 import type { QueuedKnowledgeAssetVmPublishExecutionOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -16,6 +17,16 @@ import { DKGAgentBase } from './dkg-agent-base.js';
 
 export class QueuedVmPublishMethods extends DKGAgentBase {
   async publishQueuedKnowledgeAssetVmPublish(
+    this: DKGAgent,
+    request: KnowledgeAssetVmPublishRequest,
+    publishOptions: PublishOptions,
+    opts?: QueuedKnowledgeAssetVmPublishExecutionOptions,
+  ): Promise<AsyncKnowledgeAssetVmPublishExecutionResult & { assertionUri: string; seal: AssertionSeal }> {
+    return runQueuedPublish(this, request.kaUal, () =>
+      QueuedVmPublishMethods.prototype.executeQueuedKnowledgeAssetVmPublish.call(this, request, publishOptions, opts));
+  }
+
+  protected async executeQueuedKnowledgeAssetVmPublish(
     this: DKGAgent,
     inputRequest: KnowledgeAssetVmPublishRequest,
     publishOptions: PublishOptions,
@@ -231,6 +242,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
         quads: queuedPublishPreparation.quads,
         privateQuads: snapshotPrivateQuads.length > 0 ? snapshotPrivateQuads : undefined,
         publisherPeerId: publishOptions.publisherPeerId ?? this.peerId,
+        keepPrivateAccess: true,
         subGraphName: request.subGraphName,
         contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
         kaUal: graphScope.ual,
