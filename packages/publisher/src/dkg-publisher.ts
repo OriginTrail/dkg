@@ -134,6 +134,8 @@ import { verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type Res
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
 import { reopenPublishedAssertionEmpty, type ReopenEmptyResult } from './assertion-reopen-empty.js';
+import { clearExpiredShareRecord, readExpiredShare, type ExpiredShareInput } from './expired-share.js';
+import { isVmPublishRunning } from './vm-publish-running.js';
 import { promoteTailRecoveryReason, unfinishedPromoteError, type PromoteRecoveryReason } from './promote-recovery-reason.js';
 import type { DurableRootAtomicCompanionResolver, DurableRootCompanionAdmissionWait } from
   './durable-root-atomic-companion.js';
@@ -8675,6 +8677,56 @@ export class DKGPublisher implements Publisher {
       agentAddress,
       subGraphName,
     );
+    await this.discardAssertionRecordUnlocked(contextGraphId, name, agentAddress, subGraphName);
+  }
+
+  /**
+   * Free the name of a share that has expired: shared memory no longer has the
+   * asset, and its lifecycle record alone would refuse every change of it. The
+   * name keeps its asset number. If a version is published, the record goes
+   * back to that version. Returns false, with nothing changed, unless
+   * `readExpiredShare` finds every sign of an expired share.
+   */
+  async releaseExpiredShare(
+    contextGraphId: string,
+    name: string,
+    agentAddress: string,
+    sharedBefore: Date,
+    subGraphName?: string,
+    conditions: Pick<ExpiredShareInput, 'hasOpenTransaction' | 'keepPrivateOnly'> = {},
+  ): Promise<boolean> {
+    DKGPublisher.validateOptionalSubGraph(subGraphName);
+    const share: ExpiredShareInput = {
+      store: this.store, contextGraphId, name, agentAddress, subGraphName, sharedBefore, ...conditions,
+      graphHasQuads: graph => this.assertionScopedHasQuads(graph),
+      hasPrivateDraft: async () =>
+        (await this.privateStore.getKnowledgeAssetPrivateDraftTriples(contextGraphId, agentAddress, name, subGraphName)).length > 0,
+    };
+    return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName, async () => {
+      if (isVmPublishRunning(this, assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, subGraphName))
+        || await this.promoteOwnershipReader({ contextGraphId, assertionName: name, agentAddress, subGraphName })) return false;
+      const expired = await readExpiredShare(share);
+      if (!expired) return false;
+      // The marker can be missing here, and the discard removes the seal that stood in for it.
+      if (!await this.hasSwmShareComplete(contextGraphId, name, agentAddress, subGraphName)) {
+        await this.markSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName);
+      }
+      await this.discardAssertionRecordUnlocked(contextGraphId, name, agentAddress, subGraphName, true);
+      await this.deleteStoreByPatternWithoutCount({ graph: contextGraphMetaUri(contextGraphId), subject: expired.sharedMemoryGraph });
+      await clearExpiredShareRecord(this.store, share, expired);
+      this.log.info(createOperationContext('share'), `The share of "${name}" in "${contextGraphId}" has expired; its name is free again`);
+      return true;
+    });
+  }
+
+  /** Remove a draft, or what is left of an expired share, and record it. */
+  private async discardAssertionRecordUnlocked(
+    contextGraphId: string,
+    name: string,
+    agentAddress: string,
+    subGraphName?: string,
+    shareExpired = false,
+  ): Promise<void> {
     const graphUri = await this.wmGraphUri(contextGraphId, agentAddress, name, subGraphName);
     // Drop the assertion data graph AND clean up any `_meta` rows keyed
     // by this assertion's UAL in the CG root `_meta` graph. Without this
@@ -8709,6 +8761,7 @@ export class DKGPublisher implements Publisher {
       assertionName: name,
       subGraphName,
       timestamp: new Date(),
+      ...(shareExpired ? { fromLayer: MemoryLayer.SharedWorkingMemory } : {}),
     }, { provenanceEvents: this.provenanceEvents });
     // #1095: discarding an open WM DRAFT of a KA that already has a
     // confirmed VM version must not mark the KA itself "discarded" — the
@@ -8819,11 +8872,14 @@ export class DKGPublisher implements Publisher {
     // marker's absence misleads a consumer about a surviving seal: the marker gates
     // "publishable full share", and a published KA is correctly NOT re-publishable
     // as a fresh full share (its seal is the published one, used only for VM ops).
-    await this.deleteStoreByPatternWithoutCount({
-      graph: metaGraph,
-      subject: lifecycleSubject,
-      predicate: SWM_SHARE_COMPLETE_PRED,
-    });
+    // The release of an expired share needs the marker to start again, and drops it last.
+    if (!shareExpired) {
+      await this.deleteStoreByPatternWithoutCount({
+        graph: metaGraph,
+        subject: lifecycleSubject,
+        predicate: SWM_SHARE_COMPLETE_PRED,
+      });
+    }
     // #1116 (round 7) — CLEAR the lifecycle-URN member rows (dkg:rootEntity /
     // dkg:entity) too. They are the seal-less SWM-reconstruction source and they
     // SURVIVE a discard+recreate via A2_PRESERVE; without clearing them, a
