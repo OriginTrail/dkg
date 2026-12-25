@@ -93,6 +93,8 @@ export type SharedMemorySyncDiagnostics = Mutable<SharedMemorySyncDiagnosticsSha
 export type SharedMemorySyncResult = SharedMemorySyncDiagnostics & {
   insertedTriples: number;
   deniedPhases: number;
+  /** Why the peer was not asked at all, for a private graph that only its owner serves. */
+  notAsked?: string;
 };
 
 /** Aggregate contract retaining its existing required counters for compatibility. */

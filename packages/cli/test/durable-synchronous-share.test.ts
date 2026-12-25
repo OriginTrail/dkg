@@ -245,6 +245,22 @@ describe('durable synchronous share: admission', () => {
     await store.close();
   });
 
+  it('answers that the disk is full when the job could not be saved, without the path', async () => {
+    const { store, agent, finalized } = await setup();
+    daemonState.promoteWorkerAvailable = true;
+    vi.spyOn(store, 'replaceSubject').mockRejectedValue(Object.assign(
+      new Error("ENOSPC: no space left on device, open '/srv/node-home/store.nq.tmp'"), { code: 'ENOSPC' }));
+    const error = await durableSynchronousShare(agent, CG, NAME, { agentAddress: AUTHOR }).catch(e => e);
+    const answer = classifySynchronousShareFailure(error, { contextGraphId: CG, name: NAME, phase: 'swm-share' });
+    expect(answer).toMatchObject({ status: 503, headers: { 'Retry-After': '1' }, body: {
+      code: 'SHARE_ADMISSION_UNCERTAIN', retryable: true, recoveryState: 'admission-unconfirmed',
+      error: "Durable share admission could not be confirmed: the node's disk is full",
+    } });
+    expect(JSON.stringify(answer)).not.toMatch(/node-home|ENOSPC/);
+    expect(await store.countQuads(finalized.sharedGraphUri)).toBe(0);
+    await store.close();
+  });
+
   it('recovers an admission whose atomic write committed but its acknowledgement was lost', async () => {
     const { store, agent, finalized } = await setup();
     let now = Date.now();

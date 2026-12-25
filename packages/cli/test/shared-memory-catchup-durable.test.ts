@@ -1181,6 +1181,87 @@ describe('POST /api/shared-memory/catchup durable leg', () => {
     expect(agent.resolveCuratorPeerIdsForCg).toHaveBeenCalledWith(cgId, { maxPeerIds: 16 });
   });
 
+  describe('for a private graph', () => {
+    const graph = (name: string) => `0x3333333333333333333333333333333333333333/private-${name}`;
+    const NOT_ASKED = 'not asked: the owner is unknown';
+
+    /** A member's node: `owner` holds the peers its phonebook names for the graph's owner. */
+    function memberAgent(options: {
+      connected: string[];
+      owner?: string[];
+      connectPrivateGraphOwner?: () => Promise<void>;
+      pull: (peerId: string) => Record<string, unknown>;
+    }) {
+      return {
+        peerId: 'self-peer',
+        node: {
+          libp2p: {
+            getConnections: () => options.connected.map((peerId) => ({ remotePeer: { toString: () => peerId } })),
+          },
+        },
+        canUseSharedMemoryForContextGraph: vi.fn(async () => true),
+        getPeerProtocols: vi.fn(async () => [PROTOCOL_SYNC]),
+        isPrivateContextGraph: vi.fn(async () => true),
+        resolveCuratorPeerIdsForCg: vi.fn(async () => ({ curatorIsLocal: false, peerIds: options.owner ?? [] })),
+        connectPrivateGraphOwner: vi.fn(options.connectPrivateGraphOwner ?? (async () => undefined)),
+        syncSharedMemoryFromPeerDetailed: vi.fn(async (peerId: string) => options.pull(peerId)),
+        syncFromPeer: vi.fn(),
+      };
+    }
+
+    async function catchup(cgId: string, agent: Record<string, any>) {
+      const { ctx, res } = buildCatchupCtx({ contextGraphId: cgId, hostCatchupFallback: false }, agent);
+      await handleMemoryRoutes(ctx);
+      expect(res.statusCode).toBe(200);
+      return JSON.parse(res.body);
+    }
+
+    it('looks for the owner first and then asks it', async () => {
+      const connected = ['private-core'];
+      const owner: string[] = [];
+      const agent = memberAgent({
+        connected,
+        owner,
+        connectPrivateGraphOwner: async () => {
+          owner.push('private-owner');
+          connected.push('private-owner');
+        },
+        pull: () => ({ insertedTriples: 7 }),
+      });
+      const body = await catchup(graph('found'), agent);
+      expect(agent.connectPrivateGraphOwner).toHaveBeenCalledWith(graph('found'));
+      expect(body).toMatchObject({ ok: true, totalInsertedTriples: 7 });
+      expect(body.results).toEqual([{ peerId: 'private-owner', insertedTriples: 7, durableInsertedTriples: 0 }]);
+    });
+
+    it('gives the reason when nobody was asked', async () => {
+      const body = await catchup(graph('nobody'), memberAgent({
+        connected: ['private-core'],
+        pull: () => ({ insertedTriples: 0, notAsked: NOT_ASKED }),
+      }));
+      const leg = { peerId: 'private-core', insertedTriples: 0, durableInsertedTriples: 0, swmError: NOT_ASKED };
+      expect(body.results).toEqual([leg]);
+      expect(body.perContextGraph[0].perPeer).toEqual([leg]);
+    });
+
+    it('gives no reason while one of the peers was asked', async () => {
+      const body = await catchup(graph('approver'), memberAgent({
+        connected: ['private-core', 'private-approver'],
+        pull: (peerId) => (peerId === 'private-approver' ? { insertedTriples: 0 } : { insertedTriples: 0, notAsked: NOT_ASKED }),
+      }));
+      expect(body.results).toHaveLength(2);
+      expect(JSON.stringify(body)).not.toMatch(/not.?asked/i);
+    });
+
+    it('says that no peer of a known owner is connected', async () => {
+      const agent = memberAgent({ connected: ['private-core'], owner: ['private-owner'], pull: () => ({ insertedTriples: 0 }) });
+      const body = await catchup(graph('away'), agent);
+      expect(agent.syncSharedMemoryFromPeerDetailed).not.toHaveBeenCalled();
+      expect(body).toMatchObject({ ok: true, peersAttempted: 0, totalInsertedTriples: 0, results: [] });
+      expect(body.hint).toMatch(/no peer of the private graph's owner is connected/);
+    });
+  });
+
   it('uses selected recovery for an accepted public catalog graph and unwraps its result', async () => {
     const cgId = '0x1111111111111111111111111111111111111111/release-native-public';
     const peerId = 'peer-release-native-publisher';

@@ -1,55 +1,37 @@
 /**
- * Integration tests for the POST /api/assertion/:name/import-file orchestration.
+ * Fixtures for the tests of `POST /api/knowledge-assets/:name/wm/import-file`.
  *
- * These tests exercise the full Phase 1 → Phase 2 → assertion.write pipeline
- * without spinning up a full DKGAgent (which needs libp2p + chain). Instead
- * we drive the exact sequence of operations the route handler does:
+ * `runImportFileOrchestration` (`import-file-orchestration.shared.ts`) sends a
+ * multipart body through the real route handler, `handleKaImportFile`. The
+ * file store, the extraction registry, the multipart parser and the Markdown
+ * extractor are the real ones too.
  *
- *   1. parseMultipart(body, boundary)
- *   2. fileStore.put(filePart.content, detectedContentType)
- *   3. branch on detectedContentType:
- *        - text/markdown → raw bytes as mdIntermediate
- *        - registered converter → converter.extract(...)
- *        - neither → graceful degrade, status="skipped"
- *   4. extractFromMarkdown({ markdown, agentDid, ontologyRef, documentIri })
- *      using the assertion URI as the pinned import subject; if frontmatter
- *      resolves a different `rootEntity`, the public import-file path rejects
- *      that divergent override with a 400 until the broader promote/update
- *      identity plumbing lands
- *   5. mockAgent.assertion.write(contextGraphId, name, triples)
- *   6. record in extractionStatus Map
- *
- * The mock agent captures the assertion.write call arguments for verification.
- * The real FileStore (on a temp dir), real extractionRegistry, real
- * extractFromMarkdown, real parseMultipart are all used.
- *
- * This covers the same behaviors the daemon route handler implements, minus the
- * HTTP parsing/validation shell (which is tested indirectly via the multipart
- * unit tests plus the bits the daemon compiles against).
+ * The agent is a stand-in: it records what the route writes and can be told to
+ * fail at one step of the import. `knowledge-assets-import-replacement.test.ts`
+ * runs the same handler on a real store.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
 import {
   ExtractionPipelineRegistry,
   type ExtractionPipeline,
   type ExtractionInput,
   type ConverterOutput,
+  MemoryLayer,
   contextGraphAssertionUri,
+  contextGraphLayerUri,
   contextGraphMetaUri,
   assertionLifecycleUri,
 } from '@origintrail-official/dkg-core';
-import { autoPartition, findReservedSubjectPrefix, isSkolemizedUri, listAssertionScopedGraphUris, assertionScopedGraphUri } from '@origintrail-official/dkg-publisher';
+import { autoPartition, findReservedSubjectPrefix, assertionScopedGraphUri } from '@origintrail-official/dkg-publisher';
 import { FileStore } from '../src/file-store.js';
 import type { ExtractionStatusRecord } from '../src/extraction-status.js';
-import { parseBoundary, parseMultipart } from '../src/http/multipart.js';
+import { parseBoundary } from '../src/http/multipart.js';
 import { extractFromMarkdown } from '../src/extraction/markdown-extractor.js';
-
-// ── Test fixture types (mirroring the ExtractionStatusRecord in daemon.ts) ──
 
 interface CapturedQuad {
   subject: string;
@@ -60,33 +42,31 @@ interface CapturedQuad {
 
 interface MockAgent {
   peerId: string;
-  listSubGraphs: (contextGraphId: string) => Promise<Array<{ name: string }>>;
+  resolveSubGraphRegistration: (
+    contextGraphId: string,
+    subGraphName: string,
+  ) => Promise<{ registered: true } | { registered: false; detail: string }>;
+  /** The write check every import passes first: here the graph exists and is writable. */
+  probeContextGraphWritePreflight: () => Promise<Record<string, unknown>>;
   assertion: {
     create: (
       contextGraphId: string,
       name: string,
-      opts?: { subGraphName?: string },
+      opts?: { subGraphName?: string; agentAddress?: string },
     ) => Promise<string>;
-    /**
-     * Discards an assertion: deletes any `_meta` rows keyed by the
-     * assertion UAL first (Bug 12), then drops the assertion data graph.
-     * Mirrors the real publisher.assertionDiscard after the Bug 12 fix
-     * (_meta first, drop second). Bug 12 regression tests exercise
-     * partial-failure modes: a `deleteByPattern` failure leaves data
-     * intact; a `dropGraph` failure after `_meta` succeeds leaves data
-     * orphaned but not misleading.
-     */
-    discard: (
-      contextGraphId: string,
-      name: string,
-      opts?: { subGraphName?: string },
-    ) => Promise<void>;
   };
   publisher: {
     assertionCreate: (
       contextGraphId: string,
       name: string,
       agentAddress: string,
+      subGraphName?: string,
+    ) => Promise<string>;
+    /** The graph that holds the asset's draft: see `workingMemoryGraph`. */
+    wmGraphUri: (
+      contextGraphId: string,
+      agentAddress: string,
+      name: string,
       subGraphName?: string,
     ) => Promise<string>;
   };
@@ -103,15 +83,14 @@ interface MockAgent {
     deleteByPattern: (pattern: Partial<CapturedQuad>) => Promise<number>;
     /**
      * Drops every quad in `insertedQuads` whose `graph` matches the URI,
-     * matching the real `TripleStore.dropGraph` contract. Used by the
-     * assertion.discard mock to purge the data graph in one call.
+     * matching the real `TripleStore.dropGraph` contract.
      */
     dropGraph: (graphUri: string) => Promise<void>;
     listGraphsByPrefix: (prefix: string) => Promise<string[]>;
     /**
      * Minimal SPARQL query mock that supports exactly one shape: the
      * `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <g> { ?s ?p ?o } }` pattern
-     * used by `daemon.ts` to snapshot the assertion graph for Bug 11
+     * used by the route to snapshot the assertion graph for Bug 11
      * rollback. Parses the target graph URI out of the query string,
      * filters `insertedQuads`, and returns them in the adapter's
      * `ConstructResult` shape.
@@ -128,9 +107,7 @@ interface MockAgent {
   insertedQuads: CapturedQuad[];
   createdAssertions: Array<{ contextGraphId: string; name: string; agentAddress: string; subGraphName?: string }>;
   /**
-   * Graph URIs that have been dropped via `store.dropGraph`. Used by
-   * discard regression tests to verify the data graph was actually
-   * dropped (not just the `_meta` rows cleaned up).
+   * Graph URIs that have been dropped via `store.dropGraph`.
    */
   droppedGraphs: string[];
   /**
@@ -162,14 +139,11 @@ interface MockAgentOptions {
   insertPartialBeforeErrorPredicate?: (quads: CapturedQuad[], callNumber: number) => CapturedQuad[] | null;
   /**
    * When set, `agent.store.deleteByPattern` throws this error.
-   * Bug 12 regression test uses this to simulate a `_meta` cleanup
-   * failure during discard.
+   * Simulates a failing `_meta` cleanup.
    */
   deleteByPatternError?: Error;
   /**
-   * When set, `agent.store.dropGraph` throws this error. Bug 12
-   * regression test uses this to simulate a data-graph drop failure
-   * during discard.
+   * When set, `agent.store.dropGraph` throws this error.
    */
   dropGraphError?: Error;
   /**
@@ -187,6 +161,25 @@ interface MockAgentOptions {
    */
   queryErrorPredicate?: (sparql: string) => Error | null;
   registeredSubGraphs?: string[];
+  /**
+   * An asset without a reserved number keeps its draft in the graph named after
+   * it, where `skipped` imports look for earlier contents. Default: numbered.
+   */
+  draftsByName?: boolean;
+}
+
+const knowledgeAssetNumbers = new Map<string, number>();
+
+/** The graph of a numbered draft, as the publisher names it. One number per asset, for all agents of a test file. */
+function workingMemoryGraph(
+  agent: { peerId: string },
+  contextGraphId: string,
+  name: string,
+  subGraphName?: string,
+): string {
+  const asset = contextGraphAssertionUri(contextGraphId, agent.peerId, name, subGraphName);
+  if (!knowledgeAssetNumbers.has(asset)) knowledgeAssetNumbers.set(asset, knowledgeAssetNumbers.size + 1);
+  return contextGraphLayerUri(contextGraphId, MemoryLayer.WorkingMemory, agent.peerId, knowledgeAssetNumbers.get(asset)!, subGraphName);
 }
 
 function makeMockAgent(peerId = '0xMockAgentPeerId', options: MockAgentOptions = {}): MockAgent {
@@ -201,24 +194,20 @@ function makeMockAgent(peerId = '0xMockAgentPeerId', options: MockAgentOptions =
     insertedQuads,
     droppedGraphs,
     get insertCallCount() { return insertCallCount; },
-    async listSubGraphs(): Promise<Array<{ name: string }>> {
-      return (options.registeredSubGraphs ?? []).map(name => ({ name }));
+    async resolveSubGraphRegistration(_contextGraphId: string, subGraphName: string) {
+      return options.registeredSubGraphs?.includes(subGraphName)
+        ? { registered: true as const }
+        : { registered: false as const, detail: 'no connected peer holds it' };
+    },
+    async probeContextGraphWritePreflight() {
+      return {
+        storeAvailable: true, exists: true, hasLocalContent: true,
+        declarationFound: true, accessPolicy: 'public', callerAuthorized: true,
+      };
     },
     assertion: {
-      async create(contextGraphId: string, name: string, opts?: { subGraphName?: string }): Promise<string> {
-        return agent.publisher.assertionCreate(contextGraphId, name, peerId, opts?.subGraphName);
-      },
-      async discard(contextGraphId: string, name: string, opts?: { subGraphName?: string }): Promise<void> {
-        // Mirror the post-Bug-12 publisher.assertionDiscard ordering:
-        // `_meta` cleanup first, then drop the data graph. A
-        // `deleteByPattern` failure leaves the data intact (retry-safe);
-        // a `dropGraph` failure after `_meta` succeeded leaves an
-        // orphaned data graph with no `_meta` trail (debuggable but
-        // not actively misleading).
-        const graphUri = contextGraphAssertionUri(contextGraphId, peerId, name, opts?.subGraphName);
-        const metaGraph = contextGraphMetaUri(contextGraphId);
-        await agent.store.deleteByPattern({ subject: graphUri, graph: metaGraph });
-        await agent.store.dropGraph(graphUri);
+      async create(contextGraphId, name, opts): Promise<string> {
+        return agent.publisher.assertionCreate(contextGraphId, name, opts?.agentAddress ?? peerId, opts?.subGraphName);
       },
     },
     publisher: {
@@ -230,7 +219,12 @@ function makeMockAgent(peerId = '0xMockAgentPeerId', options: MockAgentOptions =
       ): Promise<string> {
         if (options.createError) throw options.createError;
         createdAssertions.push({ contextGraphId, name, agentAddress, subGraphName });
-        return contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
+        return agent.publisher.wmGraphUri(contextGraphId, agentAddress, name, subGraphName);
+      },
+      async wmGraphUri(contextGraphId, agentAddress, name, subGraphName): Promise<string> {
+        return options.draftsByName
+          ? contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName)
+          : workingMemoryGraph({ peerId: agentAddress }, contextGraphId, name, subGraphName);
       },
     },
     store: {
@@ -291,7 +285,7 @@ function makeMockAgent(peerId = '0xMockAgentPeerId', options: MockAgentOptions =
           if (err) throw err;
         }
         // Minimal SPARQL parser supporting the two CONSTRUCT shapes
-        // `daemon.ts` uses for Bugs 11 + 15 snapshots:
+        // the route uses for Bugs 11 + 15 snapshots:
         //
         //   (a) full data graph:
         //       `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <g> { ?s ?p ?o } }`
@@ -359,9 +353,7 @@ function makeMockAgent(peerId = '0xMockAgentPeerId', options: MockAgentOptions =
 
 /**
  * Return just the data-graph quads from a mock agent's captured inserts,
- * i.e. quads whose `graph` matches the assertion graph URI for the given
- * import. Tests that used to read `agent.capturedWrites[0].triples` now
- * use this helper to pull the same triples by graph-URI filter.
+ * i.e. quads in the asset's working-memory graph.
  */
 function getDataGraphQuads(
   agent: MockAgent,
@@ -369,13 +361,13 @@ function getDataGraphQuads(
   assertionName: string,
   subGraphName?: string,
 ): Array<{ subject: string; predicate: string; object: string }> {
-  const assertionGraph = contextGraphAssertionUri(contextGraphId, agent.peerId, assertionName, subGraphName);
+  const draftGraph = workingMemoryGraph(agent, contextGraphId, assertionName, subGraphName);
   return agent.insertedQuads
-    .filter(q => q.graph === assertionGraph)
+    .filter(q => q.graph === draftGraph)
     .map(({ subject, predicate, object }) => ({ subject, predicate, object }));
 }
 
-// ── The orchestration under test (matches daemon.ts import-file handler) ──
+// ── What the route answers ──
 
 interface ImportFileResult {
   assertionUri: string;
@@ -388,48 +380,19 @@ interface ImportFileResult {
     pipelineUsed: string | null;
     mdIntermediateHash?: string;
     error?: string;
+    skipReason?: string;
   };
 }
 
+/** Any answer but 200, with its body: a failed extraction, or a refusal `{ error, code? }`. */
 class ImportFileRouteError extends Error {
-  readonly statusCode: number;
-  readonly body: ImportFileResult;
-
-  constructor(statusCode: number, body: ImportFileResult) {
-    super(body.extraction.error ?? `Import-file request failed with status ${statusCode}`);
-    this.statusCode = statusCode;
-    this.body = body;
+  constructor(
+    readonly statusCode: number,
+    readonly body: ImportFileResult & { error?: string; code?: string },
+  ) {
+    super(body.extraction?.error ?? body.error ?? `Import-file request failed with status ${statusCode}`);
   }
 }
-
-function buildImportFileResponse(args: {
-  assertionUri: string;
-  fileHash: string;
-  rootEntity?: string;
-  detectedContentType: string;
-  extraction: ImportFileResult['extraction'];
-}): ImportFileResult {
-  return {
-    assertionUri: args.assertionUri,
-    fileHash: args.fileHash,
-    ...(args.rootEntity ? { rootEntity: args.rootEntity } : {}),
-    detectedContentType: args.detectedContentType,
-    extraction: {
-      status: args.extraction.status,
-      tripleCount: args.extraction.tripleCount,
-      pipelineUsed: args.extraction.pipelineUsed,
-      ...(args.extraction.mdIntermediateHash ? { mdIntermediateHash: args.extraction.mdIntermediateHash } : {}),
-      ...(args.extraction.error ? { error: args.extraction.error } : {}),
-    },
-  };
-}
-
-function normalizeDetectedContentType(contentType: string | undefined): string {
-  const normalized = contentType?.split(';', 1)[0]?.trim().toLowerCase();
-  return normalized && normalized.length > 0 ? normalized : 'application/octet-stream';
-}
-
-
 
 // ── Multipart body builder for tests ──
 
@@ -458,7 +421,7 @@ function buildMultipart(parts: Array<
   return Buffer.concat(segments);
 }
 
-export { describe, it, expect, beforeEach, afterEach, mkdtemp, rm, readFile, tmpdir, join, existsSync, randomUUID };
-export { ExtractionPipelineRegistry, contextGraphAssertionUri, contextGraphMetaUri, assertionLifecycleUri, autoPartition, findReservedSubjectPrefix, isSkolemizedUri, listAssertionScopedGraphUris, assertionScopedGraphUri, FileStore, parseBoundary, parseMultipart, extractFromMarkdown };
-export { makeMockAgent, getDataGraphQuads, ImportFileRouteError, buildImportFileResponse, normalizeDetectedContentType, BOUNDARY, CRLF, buildMultipart };
+export { vi, describe, it, expect, beforeEach, afterEach, mkdtemp, rm, readFile, tmpdir, join, existsSync };
+export { ExtractionPipelineRegistry, contextGraphAssertionUri, contextGraphMetaUri, assertionLifecycleUri, autoPartition, findReservedSubjectPrefix, assertionScopedGraphUri, FileStore, parseBoundary, extractFromMarkdown };
+export { makeMockAgent, workingMemoryGraph, getDataGraphQuads, ImportFileRouteError, BOUNDARY, CRLF, buildMultipart };
 export type { ExtractionPipeline, ExtractionInput, ConverterOutput, ExtractionStatusRecord, CapturedQuad, MockAgent, MockAgentOptions, ImportFileResult };

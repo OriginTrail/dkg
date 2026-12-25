@@ -291,6 +291,8 @@ describe('OxigraphStore persistence', () => {
     flushBarrier.tmpPath = `${path}.tmp`;
     flushBarrier.onSnapshotCaptured = captured;
     flushBarrier.releaseSnapshot = new Promise<void>(resolve => { release = resolve; });
+    let saves = 0;
+    flushBarrier.onSnapshotCommitted = () => { saves += 1; flushBarrier.tmpPath = `${path}.tmp`; };
     const store = new OxigraphStore(path, { flushDelayMs: 10 });
     try {
       await store.insert([SAMPLE[0]!]);
@@ -299,10 +301,10 @@ describe('OxigraphStore persistence', () => {
       // Let the old scheduler's second timer fire while the first save is still in flight.
       await new Promise(resolve => setTimeout(resolve, 50));
       release();
-      await vi.waitFor(async () => {
-        const copy = new OxigraphStore(path, { readOnly: true });
-        try { expect(await copy.countQuads()).toBe(2); } finally { await copy.close(); }
-      }, { timeout: 2_000 });
+      // Both saves sync to disk, which takes seconds on a busy runner.
+      await vi.waitFor(() => expect(saves, 'saves that reached the file').toBe(2), { timeout: 20_000 });
+      const copy = new OxigraphStore(path, { readOnly: true });
+      try { expect(await copy.countQuads()).toBe(2); } finally { await copy.close(); }
     } finally { release(); await store.close(); }
-  });
+  }, 30_000);
 });

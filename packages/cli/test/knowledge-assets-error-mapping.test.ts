@@ -260,6 +260,26 @@ describe('knowledge-assets mutation error mapping', () => {
 
   });
 
+  it.each([
+    ['SNAPSHOT_STORAGE_CAPACITY', 'the node has less free disk space than it keeps in reserve', 'Insufficient capacity: 12 bytes available'],
+    ['DISK_FULL', "the node's disk is full", "ENOSPC: no space left on device, open '/srv/node-home/snapshot.nq.tmp'"],
+  ])('names the lack of room behind a committed share beside the code: %s', (causeCode, words, message) => {
+    const { record, res } = fakeResponse();
+    const cause = Object.assign(new Error(message), { code: causeCode === 'DISK_FULL' ? 'ENOSPC' : causeCode });
+    respondAssertionError(res, {
+      code: 'PROMOTE_POST_COMMIT_FAILURE',
+      message: 'A promote post-commit step failed after Shared Memory was committed',
+      cause: Object.assign(new Error('inner step'), { cause }),
+    }, { contextGraphId: 'cg', name: 'same-asset', phase: 'share' });
+    expect(record.status).toBe(503);
+    expect(JSON.parse(record.body)).toEqual({
+      code: 'PROMOTE_POST_COMMIT_FAILURE', causeCode, retryable: true,
+      error: `A promote post-commit step failed after Shared Memory was committed: ${words}`,
+      retryAction: 'resume_existing_knowledge_asset', retryPhase: 'swm-share',
+      contextGraphId: 'cg', retryKnowledgeAssetName: 'same-asset',
+    });
+  });
+
   describe('a share whose prerequisite is temporarily unavailable', () => {
     it('answers a retryable 503 that names the asset to share again', () => {
       const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
