@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncPromoteQueue } from '../src/async-promote-queue.js';
 import { PromoteAdmissionUncertainError } from '../src/async-promote-queue-types.js';
-import { storageShortageCode, withStorageShortage } from '../src/storage-shortage.js';
+import { isStorageShortageCode, storageShortageCode, withStorageShortage } from '../src/storage-shortage.js';
+import { SnapshotStorageCapacityError } from '../src/workspace-snapshot-store.js';
 
 const HOME = '/srv/node-home/store.nq.tmp';
 const enospc = () => Object.assign(new Error(`ENOSPC: no space left on device, open '${HOME}'`), { code: 'ENOSPC', path: HOME });
@@ -17,6 +18,18 @@ describe('storageShortageCode', () => {
     ['a cause two levels down', new Error('outer', { cause: new Error('middle', { cause: enospc() }) })],
   ])('recognizes a full disk in %s', (_what, error) => {
     expect(storageShortageCode(error)).toBe('DISK_FULL');
+  });
+
+  it("names the snapshot store's own refusal by its code, also below a wrapper", () => {
+    const refusal = new SnapshotStorageCapacityError(12, 34, 56);
+    for (const error of [refusal, new Error('step failed', { cause: refusal })]) {
+      expect(storageShortageCode(error)).toBe('SNAPSHOT_STORAGE_CAPACITY');
+    }
+  });
+
+  it('knows its own codes only', () => {
+    expect(['DISK_FULL', 'SNAPSHOT_STORAGE_CAPACITY', 'ENOSPC', 'toString', undefined].filter(isStorageShortageCode))
+      .toEqual(['DISK_FULL', 'SNAPSHOT_STORAGE_CAPACITY']);
   });
 
   it('names nothing for other failures, for no error at all, and for one that cannot be read', () => {

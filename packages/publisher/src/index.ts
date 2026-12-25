@@ -498,6 +498,9 @@ export {
   type PromoteTerminalJobClearer, type PromoteShareReconciler,
 } from './async-promote-queue.js';
 export {
+  isStorageShortageCode, storageShortageCode, withStorageShortage, type StorageShortageCode,
+} from './storage-shortage.js';
+export {
   createPromotePostCommitFailure,
   createPromoteRetryableFailure,
   getPromoteReplaySafeErrorDiagnostic,

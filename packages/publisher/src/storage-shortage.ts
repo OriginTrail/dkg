@@ -10,10 +10,17 @@ const DISK_FULL_TEXT = /\bENOSPC\b|\bno space left on device\b|\bdatabase or dis
 
 const SHORTAGE_TEXT = Object.freeze({
   DISK_FULL: "the node's disk is full",
+  // The snapshot store's own refusal, while there is still some room (docs/use-dkg/swm-public-snapshot-gc.md).
+  SNAPSHOT_STORAGE_CAPACITY: 'the node has less free disk space than it keeps in reserve',
 } as const);
 
 /** Why the node could not store something: a closed set, safe to log and to answer. */
 export type StorageShortageCode = keyof typeof SHORTAGE_TEXT;
+
+/** For a code read back from a stored job: only a known one is shown. */
+export function isStorageShortageCode(value: unknown): value is StorageShortageCode {
+  return typeof value === 'string' && Object.hasOwn(SHORTAGE_TEXT, value);
+}
 
 function saysDiskFull(error: object): boolean {
   const code: unknown = Reflect.get(error, 'code');
@@ -30,6 +37,7 @@ export function storageShortageCode(error: unknown): StorageShortageCode | undef
     let current = error;
     for (let depth = 0; depth < MAX_CAUSES; depth++) {
       if (typeof current !== 'object' || current === null) return undefined;
+      if (Reflect.get(current, 'code') === 'SNAPSHOT_STORAGE_CAPACITY') return 'SNAPSHOT_STORAGE_CAPACITY';
       if (saysDiskFull(current)) return 'DISK_FULL';
       current = Reflect.get(current, 'cause');
     }

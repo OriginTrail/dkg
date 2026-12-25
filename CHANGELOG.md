@@ -232,6 +232,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
   usually within a minute. It keeps an answer only if the root computed from
   it is the one on the chain. When nobody can answer, it waits longer before
   each new try, up to an hour. (#4505)
+- A share that fails because the node lacks room on its disk now says so. The
+  text beside `SHARE_ADMISSION_UNCERTAIN` and `PROMOTE_POST_COMMIT_FAILURE` ends
+  with the reason: the disk is full, or it has less free space than the node
+  keeps in reserve. For the second code the answer, `lastError` of the share job
+  and the node's log also carry a `causeCode`, `DISK_FULL` or
+  `SNAPSHOT_STORAGE_CAPACITY`. Before, only the fixed text of the code was
+  there. Codes and statuses stay the same.
 
 ### Documentation
 
