@@ -17,13 +17,15 @@
 
 import type { Contract, Interface } from 'ethers';
 
-import { ChainRpcTransportError } from './chain-rpc-transport-error.js';
+import { ChainRpcTransportError, createRpcTimeoutError } from './chain-rpc-transport-error.js';
+import { contextGraphNameHashOvertakenError } from './context-graph-name-hash-resolver.js';
+import { CONTEXT_GRAPH_NAME_HASH_LATE_COUNTER_WAIT_MS } from './evm-adapter-constants.js';
 import { errorMessage, errorStatus } from './evm-adapter-errors.js';
 import { classifyRpcRetryDisposition, isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
 import { decodeContractResult, staticAggregate3 } from './evm-multicall-wire.js';
 import { isContractViewRetryable } from './rpc-failover-client.js';
 import { hostOnlyRpcText, noteTooFewRpcAnswers } from './rpc-failover-log.js';
-import { activeRpcRequestAbortSignal, withRpcRequestTimeout } from './rpc-request-transport.js';
+import { activeRpcRequestAbortSignal, withRpcRequestContext, withRpcRequestTimeout } from './rpc-request-transport.js';
 
 /** Ids one request carries: about 230 KB out and 160 KB back as JSON. */
 export const CONTEXT_GRAPH_NAME_HASH_IDS_PER_REQUEST = 500;
@@ -42,6 +44,34 @@ export async function answeredSoon<T>(check: Promise<T>): Promise<T | undefined>
   });
   try {
     return await Promise.race([check, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * One read per endpoint. Once more than half have answered, the others get a few
+ * seconds more. After that they count as endpoints without an answer, and their
+ * requests are cancelled. Fewer answers than that are waited for in full.
+ */
+export async function settledSoonAfterMajority<T>(
+  endpoints: number,
+  read: (index: number) => Promise<T>,
+): Promise<PromiseSettledResult<T>[]> {
+  const late = new AbortController();
+  let answered = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.allSettled(Array.from({ length: endpoints }, async (_, index) => {
+      const value = await withRpcRequestContext({ signal: late.signal }, () => read(index));
+      answered += 1;
+      if (answered > endpoints / 2 && answered < endpoints) {
+        timer ??= setTimeout(() => late.abort(createRpcTimeoutError(
+          `no answer ${CONTEXT_GRAPH_NAME_HASH_LATE_COUNTER_WAIT_MS}ms after more than half of the endpoints had answered`,
+        )), CONTEXT_GRAPH_NAME_HASH_LATE_COUNTER_WAIT_MS);
+      }
+      return value;
+    }));
   } finally {
     clearTimeout(timer);
   }
@@ -224,7 +254,7 @@ export async function readContextGraphNameHashesTogether(
 
 /** A graph was registered while the lookup ran, maybe under the same name. */
 export function contextGraphRegistryAdvancedError(from: bigint, to: bigint): Error {
-  return new Error(
+  return contextGraphNameHashOvertakenError(
     `resolveContextGraphIdByNameHash: Context Graph registry advanced from ` +
     `${from.toString()} to ${to.toString()} during current-slot resolution`,
   );
@@ -316,7 +346,7 @@ async function readContextGraphNameHashBatch(
     } catch (error) {
       if (!(error instanceof ContextGraphNameHashQuorumError)) throw error;
       if (behind) {
-        wentBack ??= new Error(
+        wentBack ??= contextGraphNameHashOvertakenError(
           `resolveContextGraphIdByNameHash: the registry went back below current slot ${id.toString()}, `
           + 'or an RPC backend is behind, and too few of the others answered',
           { cause: error },

@@ -165,6 +165,18 @@ describe('setup validates before writing and preserves idempotency', () => {
       expect(text(result)).not.toContain('undefined');
     },
   );
+  it.each([
+    [{ txHash: '0xreg' }, "Registered context graph 'team' on-chain.\nOn-chain ID: 7\nTransaction: 0xreg"],
+    [{ alreadyOnChain: true }, "Context graph 'team' was on chain already. This node now uses its owner's earlier registration, with the settings it has on chain. No transaction was sent.\nOn-chain ID: 7"],
+  ])('says whether it registered or used an earlier registration: %j', async (answer, message) => {
+    const h = harness();
+    h.fetcher.mockResolvedValueOnce(Response.json({ registered: 'team', onChainId: '7', ...answer }));
+
+    const result = await h.server.call('dkg_context_graph_register', { contextGraphId: 'team' });
+
+    expect(result.isError).toBeFalsy();
+    expect(text(result)).toBe(message);
+  });
   it('surfaces an existing graph and trims description before create', async () => {
     const h = harness();
     h.fetcher.mockResolvedValueOnce(Response.json({ error: 'already exists' }, { status: 409 }));
