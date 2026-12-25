@@ -346,7 +346,7 @@ async function readContextGraphNameHashBatch(
     } catch (error) {
       if (!(error instanceof ContextGraphNameHashQuorumError)) throw error;
       if (behind) {
-        wentBack ??= new Error(
+        wentBack ??= contextGraphNameHashOvertakenError(
           `resolveContextGraphIdByNameHash: the registry went back below current slot ${id.toString()}, `
           + 'or an RPC backend is behind, and too few of the others answered',
           { cause: error },

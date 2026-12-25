@@ -50,8 +50,8 @@ const CONTEXT_GRAPH_NAME_HASH_OVERTAKEN = 'CONTEXT_GRAPH_NAME_HASH_OVERTAKEN';
  * The chain moved while a lookup ran, for example because another graph was
  * registered, so its reads don't belong together. A new lookup can answer at once.
  */
-export function contextGraphNameHashOvertakenError(message: string): Error {
-  return Object.assign(new Error(message), { code: CONTEXT_GRAPH_NAME_HASH_OVERTAKEN });
+export function contextGraphNameHashOvertakenError(message: string, options?: ErrorOptions): Error {
+  return Object.assign(new Error(message, options), { code: CONTEXT_GRAPH_NAME_HASH_OVERTAKEN });
 }
 
 /** By code, for the same reason. */

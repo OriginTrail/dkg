@@ -327,12 +327,12 @@ describe('registering a graph whose name is on chain', () => {
     const id = `${owner}/overtaken`;
     const here = await nodeWithGraph(chain, id, 0);
     const registrations = vi.spyOn(chain, 'createOnChainContextGraph');
-    const overtaken = async () => { throw contextGraphNameHashOvertakenError('registry advanced from 2 to 3'); };
-    const lookups = vi.spyOn(chain, 'resolveContextGraphIdsByNameHashes').mockImplementationOnce(overtaken).mockImplementationOnce(overtaken);
+    const lookups = vi.spyOn(chain, 'resolveContextGraphIdsByNameHashes')
+      .mockImplementationOnce(async () => { throw contextGraphNameHashOvertakenError('registry advanced from 2 to 3'); });
 
     await here.registerContextGraph(id, { callerAgentAddress: owner });
 
-    expect(lookups).toHaveBeenCalledTimes(3);
+    expect(lookups).toHaveBeenCalledTimes(2);
     expect(registrations).toHaveBeenCalledTimes(1);
     expect(await status(here, id)).toBe('registered');
   });
@@ -368,7 +368,7 @@ describe('registering a graph whose name is on chain', () => {
         contextGraphId: 'busy', nameHash: ethers.id('busy'), curator: CURATOR, wallet: undefined, accessPolicy: 0,
         namedCurators: async () => [], localMembers: async () => [], timeoutMs: 20,
       }).catch((error: unknown) => error);
-      await vi.advanceTimersByTimeAsync(12_000);
+      await vi.advanceTimersByTimeAsync(14_000);
 
       expect(await outcome).toMatchObject({
         code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', message: expect.stringMatching(/nothing was sent.*registry advanced from 8 to 9/),

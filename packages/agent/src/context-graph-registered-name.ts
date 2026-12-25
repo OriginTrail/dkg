@@ -26,8 +26,9 @@ import {
 /** With more registrations of one name than this, none of them is read. */
 const MAX_REGISTRATIONS_OF_ONE_NAME = 8;
 
-/** Lookups of one name in a row, about ten seconds with the pauses, while other registrations keep overtaking them. */
+/** Lookups of one name in a row while other registrations keep overtaking them, and the pause in which endpoints that are a block behind catch up. */
 const MAX_OVERTAKEN_LOOKUPS = 8;
+const OVERTAKEN_LOOKUP_PAUSE_MS = 2_000;
 
 type NameLookupChain = Pick<ChainAdapter,
   'resolveContextGraphIdByNameHash' | 'resolveContextGraphIdsByNameHashes' | 'readContextGraphStorageRange'
@@ -127,7 +128,8 @@ export async function findOwnContextGraphRegistration(
   try {
     onChainId = await runBoundedOperation(
       (signal) => withRetry(() => lookUpContextGraphName(chain, claim.nameHash, signal), {
-        maxAttempts: MAX_OVERTAKEN_LOOKUPS, baseDelayMs: 200, maxDelayMs: 2_000, isRetryable: isContextGraphNameHashOvertaken, signal,
+        maxAttempts: MAX_OVERTAKEN_LOOKUPS, baseDelayMs: OVERTAKEN_LOOKUP_PAUSE_MS, maxDelayMs: OVERTAKEN_LOOKUP_PAUSE_MS,
+        isRetryable: isContextGraphNameHashOvertaken, signal,
       }),
       { label: 'the name lookup', timeoutMs: lookupTimeoutMs },
     );
