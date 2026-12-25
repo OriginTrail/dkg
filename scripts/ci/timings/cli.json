@@ -528,6 +528,7 @@
     "test/write-preflight-store-busy-route.test.ts": 117
   },
   "estimatedBodyWeightsMs": {
+    "test/api-limits-live.test.ts": 90000,
     "test/catchup-resetting-peer-continuation.test.ts": 30,
     "test/full-disk-live.test.ts": 60000,
     "test/knowledge-asset-cli-smoke-lifecycle.test.ts": 49861,
