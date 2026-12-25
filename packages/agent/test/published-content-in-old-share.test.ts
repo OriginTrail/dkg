@@ -12,7 +12,9 @@ import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
 import { extractV10KCFromStore } from '@origintrail-official/dkg-random-sampling';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
+import { reconcileContextGraph } from '../src/chain-reconciler.js';
 import { FinalizationHandler } from '../src/finalization-handler.js';
+import { createCursorState } from '../src/reconcile-cursor.js';
 import { createRetireConfirmedGraphScopedSwmTwinIfOrphaned } from '../src/sync/requester/finalized-swm-twin-reconciliation.js';
 
 /**
@@ -98,7 +100,7 @@ describe('a published asset held only as an old share', () => {
   it.each([
     ['in checksum spelling', CHECKSUM_SHARE],
     ['in lower case', LOWER_CASE_SHARE],
-  ])('gets its published copy from a share graph %s, and the write leaves the share', async (_name, graph) => {
+  ])('gets its published copy from a share graph %s, and the write itself leaves the share', async (_name, graph) => {
     await seedOldShare(ROWS, graph);
     const retire = vi.fn(async () => {});
     const target = handler({ reconcileConfirmedGraphScopedSwmTwin: retire });
@@ -112,22 +114,81 @@ describe('a published asset held only as an old share', () => {
     await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'graph-scoped' });
   });
 
-  it('gives up its share in the next visit, once the published copy is checked against the chain', async () => {
+  /** As in the agent: what lies in the share graphs of the asset goes, unless it has a record of its own. */
+  const givesUpShares = (retire = async () => { await store.dropGraph(CHECKSUM_SHARE); await store.dropGraph(LOWER_CASE_SHARE); }) => handler({
+    retireConfirmedGraphScopedSwmTwinIfOrphaned: createRetireConfirmedGraphScopedSwmTwinIfOrphaned({ store, writeLocks: new Map(), retire }),
+  });
+  /** Passes of the reconciler over a Context Graph with this one asset. */
+  const passes = (target: FinalizationHandler) => {
+    const visits: string[] = [];
+    const cursor = createCursorState();
+    return { visits, pass: () => reconcileContextGraph({
+      getKCCount: async () => 1, getHeadBlock: async () => 200, confirmationDepth: 5, persistWatermark: () => undefined, log: () => undefined,
+      reconcileOrdinal: async () => {
+        const outcome = await reconcile(target);
+        visits.push(outcome);
+        return outcome === 'promoted' || outcome === 'already-confirmed' ? { status: 'reconciled', blockNumber: 123 } : { status: 'pending' };
+      },
+    }, cursor, CG, ON_CHAIN_CG) };
+  };
+
+  it('gives up its share in the visit that stores the published copy, as the pass does not come back', async () => {
     await seedOldShare(ROWS);
-    const target = handler({
-      retireConfirmedGraphScopedSwmTwinIfOrphaned: createRetireConfirmedGraphScopedSwmTwinIfOrphaned({
-        store, writeLocks: new Map(), retire: async () => { await store.dropGraph(CHECKSUM_SHARE); },
-      }),
-    });
-    await expect(reconcile(target)).resolves.toBe('promoted');
-    await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(ROWS.length);
+    const target = givesUpShares();
+    const { visits, pass } = passes(target);
+    await pass();
+    await pass();
 
-    await expect(classify(target)).resolves.toEqual({ kind: 'present' });
-    await expect(reconcile(target)).resolves.toBe('already-confirmed');
-
+    expect(visits).toEqual(['promoted']);
     await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(0);
     await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
     await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'graph-scoped' });
+  });
+
+  it('keeps its share while the stored copy cannot be read back whole, and is visited again', async () => {
+    await seedOldShare(ROWS);
+    const query = store.query.bind(store);
+    // A row of the published copy is lost before it is read back, once.
+    let lost = false;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (!lost && await store.countQuads(PUBLISHED) === ROWS.length) {
+        lost = true;
+        await store.delete([{ ...ROWS[0]!, graph: PUBLISHED }]);
+      }
+      return query(sparql, options);
+    });
+    const { visits, pass } = passes(givesUpShares());
+    await pass();
+
+    expect(lost).toBe(true);
+    expect(visits).toEqual(['unverified']);
+    await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(ROWS.length);
+    await pass();
+    expect(visits).toHaveLength(2);
+    await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(ROWS.length);
+  });
+
+  it('is visited again when its share cannot be removed', async () => {
+    await seedOldShare(ROWS);
+    const drop = vi.fn(async () => { await store.dropGraph(CHECKSUM_SHARE); }).mockRejectedValueOnce(new Error('store is busy'));
+    const { visits, pass } = passes(givesUpShares(drop));
+    for (let count = 0; count < 3; count += 1) await pass();
+
+    expect(visits).toEqual(['unverified', 'already-confirmed']);
+    await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(0);
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
+  });
+
+  it('keeps its shares when one of them says more than the published copy', async () => {
+    await seedOldShare(ROWS);
+    await seedOldShare([EXTRA], LOWER_CASE_SHARE);
+    const { visits, pass } = passes(givesUpShares());
+    await pass();
+
+    expect(visits).toEqual(['promoted']);
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
+    await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(ROWS.length);
+    await expect(store.countQuads(LOWER_CASE_SHARE)).resolves.toBe(1);
   });
 
   it('can be proved from the stored copy, at the version the chain has', async () => {
