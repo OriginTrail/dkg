@@ -8,6 +8,7 @@ const NAMES = {
   stakingStorage: 'StakingStorage',
   convictionStakingStorage: 'ConvictionStakingStorage',
   chronos: 'Chronos',
+  knowledgeAssetsLifecycle: 'KnowledgeAssetsLifecycle',
 } as const;
 
 /** Lazy writes obey the same reset, shutdown and caller fences as initialization. */
