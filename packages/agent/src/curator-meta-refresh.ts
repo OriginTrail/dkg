@@ -49,6 +49,7 @@ import {
   memberListOf,
   hasLocalMemberList,
   prepareCuratorMetaReplacement,
+  readRemovalsToKeep,
   snapshotNamesCurator,
   withoutMemberList,
 } from './curator-meta-member-list.js';
@@ -226,6 +227,8 @@ interface AuthoritativeMetaSnapshot {
    * an empty member list, and one this node holds stays as it is.
    */
   relayedMemberList?: Quad[];
+  /** Whether the graph's owner itself answered, so that it can also take a removal back. */
+  isOwnersAnswer: boolean;
 }
 
 const CURATOR_AGENT_DID_PREFIX = 'did:dkg:agent:';
@@ -508,6 +511,7 @@ async function fetchAuthoritativeMetaSnapshot(
     : controlMetaQuads;
   return {
     checkpointKey: result.checkpointKey,
+    isOwnersAnswer: !relayed,
     ...(memberListFromCurator
       ? { quads: unbound }
       : { quads: withoutMemberList(contextGraphId, unbound), relayedMemberList: memberListOf(contextGraphId, unbound) }),
@@ -560,7 +564,10 @@ async function atomicallyReplaceCuratorMetaSnapshot(
     agent.oversizeTombstoneLog.record(filtered.dropped, 'curator-meta-refresh');
     throw new Error('Refusing partial curator metadata replacement: snapshot contains oversized literals');
   }
-  const projection = prepareCuratorMetaReplacement(contextGraphId, metaGraph, snapshot, keepsLocalMemberList);
+  const keptRemovals = authoritative.isOwnersAnswer
+    ? await readRemovalsToKeep(agent, contextGraphId, metaGraph, snapshot)
+    : undefined;
+  const projection = prepareCuratorMetaReplacement(contextGraphId, metaGraph, snapshot, keepsLocalMemberList, keptRemovals);
   // Preparation performs no writes. Revalidate immediately before activation.
   if (!(await activationHolds())) return false;
   invalidateTargetProjections();

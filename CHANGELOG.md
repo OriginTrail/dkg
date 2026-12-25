@@ -86,6 +86,8 @@ All notable changes to the DKG V10 node are documented here. The format is based
   take longer than five seconds, and a newly approved member can miss the shares
   of that time until its next sync. Before, such a member got these shares
   minutes later, with its next sync.
+- A member who is approved again in such a graph gets the other members' shares
+  again, once their nodes have the owner's newer list.
 - A node that asked for a new asset before the only peer it knows had it asks
   again after about a minute. The next pauses are three times as long each, up
   to twenty minutes. Before, it waited ten minutes after every question as long

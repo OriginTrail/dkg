@@ -20,6 +20,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { ChangelogStore, OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
+import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from '../src/private-roster-version.js';
 import { hasActiveApprovedMemberDelegation } from '../src/context-graph-member-proof.js';
 import { resolveApprovedMemberAcceptanceDecision } from '../src/internal/context-graph-authority/approved-member-acceptance.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -374,6 +375,23 @@ describe.each(['subject replacement', 'staged update'] as const)('a node\'s memb
     )).resolves.toBe(true);
 
     expect(await projectionOf(store)).toEqual(keysOf([...servedDefinition(), ...HELD_MEMBER_LIST]));
+  });
+
+  it.each([
+    ['is taken back by the curator refresh', { force: true }, false],
+    ['stays when a peer relays the list', RELAYED, true],
+    ['stays when a node tied to the curator relays the list', { ...RELAYED, acceptMemberList: true }, true],
+  ] as const)('a removal %s, once the served list with a newer version has the member again', async (_what, options, stays) => {
+    const version = (value: number) => rootRow(RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1, literal(String(value)));
+    const other = rootRow(DKG_ONTOLOGY.DKG_REVOKED_AGENT, literal(SERVED_MEMBER.replace('0x', '0x0').slice(0, 42)));
+    const store = await holding([...HELD_DEFINITION, ...HELD_MEMBER_LIST, other, version(10)]);
+    const again = [...served(OWNER), rootRow(DKG_ONTOLOGY.DKG_ALLOWED_AGENT, literal(REVOKED)), version(11)];
+    await expect(runCuratorMetaRefreshFromPeer(
+      refreshAgent(asSeenThrough(store, path), again), contextGraphId, SERVING_PEER_ID, options,
+    )).resolves.toBe(true);
+    const rows = await projectionOf(store);
+    expect(rows.includes(key(LOCAL_REVOCATION))).toBe(stays);
+    expect(rows, 'a removal of anybody else stays').toContain(key(other));
   });
 
   it('is replaced by the curator refresh, as before', async () => {

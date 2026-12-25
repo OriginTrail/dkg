@@ -336,17 +336,18 @@ describe('the member list before a share', () => {
     expect(requests()).toBe(2);
   });
 
-  it('no longer sends to a removed member', async () => {
+  it('no longer sends to a removed member, and sends to it again once it is approved again', async () => {
     const { owner, share } = await memberNode();
-    owner.rows = ownerRows([OWNER, FIRST, LATE]);
+    owner.rows = versioned(ownerRows([OWNER, FIRST, LATE]), 10);
     expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
 
-    // The owner writes the revocation first and takes the member off the list after it.
-    for (const rows of [ownerRows([OWNER, FIRST, LATE], [LATE]), ownerRows([OWNER, FIRST], [LATE])]) {
-      owner.rows = rows;
-      vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
-      expect(await share()).toEqual(addressesOf(OWNER, FIRST));
-    }
+    owner.rows = versioned(ownerRows([OWNER, FIRST], [LATE]), 11);
+    vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST));
+
+    owner.rows = versioned(ownerRows([OWNER, FIRST, LATE]), 12);
+    vi.advanceTimersByTime(SHARE_MEMBER_LIST_MIN_PAUSE_MS);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
   });
 
   /** The refreshes that other callers start, past their own pause. */
@@ -557,6 +558,7 @@ describe('the member list before a share', () => {
       // An older answer.
       [versioned(ownerRows([OWNER, FIRST, LATE]), 10), [OWNER, FIRST, LATE]],
       [versioned(ownerRows([OWNER, FIRST], [LATE]), 12), [OWNER, FIRST]],
+      [versioned(ownerRows([OWNER, FIRST, LATE]), 13), [OWNER, FIRST, LATE]],
     ] as const) {
       owner.rows = rows;
       vi.advanceTimersByTime(SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
@@ -576,6 +578,45 @@ describe('the member list before a share', () => {
     await store.insert([rootRow(DKG_ONTOLOGY.DKG_ALLOWED_AGENT, `"${LATE.address}"`)]);
     expect(await share()).toEqual(addressesOf(OWNER, FIRST));
     expect(requests(), 'without asking the owner again').toBe(2);
+  });
+
+  it.each(['a share', 'another refresh'])('sends again to a member approved again when %s asks, once its key is here', async (who) => {
+    const { host, owner, share, store } = await memberNode([OWNER, FIRST]);
+    owner.rows = versioned(ownerRows([OWNER, FIRST], [LATE]), 10);
+    expect(await ordinaryRefresh(host)).toBe(true);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST));
+
+    owner.rows = versioned(ownerRows([OWNER, FIRST, LATE]), 11);
+    vi.advanceTimersByTime(SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
+    expect(await share(), 'it needs a key like a new member').toEqual(addressesOf(OWNER, FIRST));
+    await store.insert(keyOf(LATE));
+    if (who === 'another refresh') expect(await ordinaryRefresh(host)).toBe(true);
+    else vi.advanceTimersByTime(SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+  });
+
+  it.each([
+    ['an equal version', 11, 11], ['a lower version', 11, 10], ['no version', undefined, undefined],
+    ['a version where this node has none', undefined, 11],
+  ])('keeps a removal when the answer that lists the member has %s', async (_what, heldVersion, version) => {
+    const { host, owner, share } = await memberNode();
+    const withVersion = (rows: Quad[], value: number | undefined) => (value === undefined ? rows : versioned(rows, value));
+    owner.rows = withVersion(ownerRows([OWNER, FIRST], [LATE]), heldVersion);
+    expect(await ordinaryRefresh(host)).toBe(true);
+    owner.rows = withVersion(ownerRows([OWNER, FIRST, LATE]), version);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST));
+    expect(await ordinaryRefresh(host)).toBe(true);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST));
+  });
+
+  it('keeps every removal on a node of the owner, whichever version another one answers with', async () => {
+    const { host, owner, storedRows } = await memberNode();
+    host.localAgents.set(OWNER.address, {});
+    owner.rows = versioned(ownerRows([OWNER, FIRST], [LATE]), 10);
+    expect(await ordinaryRefresh(host)).toBe(true);
+    owner.rows = versioned(ownerRows([OWNER, FIRST, LATE]), 11);
+    expect(await ordinaryRefresh(host)).toBe(true);
+    expect((await storedRows()).filter(({ predicate }) => predicate === DKG_ONTOLOGY.DKG_REVOKED_AGENT)).toHaveLength(1);
   });
 
   it('keeps a removal that the answer does not name, as long as the agent is not listed', async () => {
@@ -754,6 +795,11 @@ describe('the member list before a share', () => {
       { transportKind: 'private-roster' },
       { transportKind: 'plaintext' },
       { isPrivateContextGraph: async () => false },
+      // Registered here, while the reading of the chain doesn't say so.
+      ...['legacy-unregistered', 'approved-private-replica'].map((kind) => ({
+        subscribedContextGraphs: new Map([[GRAPH, { onChainId: '7' }]]),
+        resolveSwmTransportAuthority: async () => ({ kind, allowedPeers: [] }),
+      })),
     ]) {
       const node = await memberNode();
       Object.assign(node.host, change);
