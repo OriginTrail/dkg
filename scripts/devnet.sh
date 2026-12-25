@@ -1224,7 +1224,7 @@ start_node() {
   local i
   for i in $(seq 1 "$max_wait"); do
     [ -n "$node_pid" ] || node_pid=$(refresh_node_pidfile "$node_num" || true)
-    if curl -sf "${auth_args[@]}" "http://127.0.0.1:$api_port/api/status" > /dev/null 2>&1; then
+    if curl -sf ${auth_args[@]+"${auth_args[@]}"} "http://127.0.0.1:$api_port/api/status" > /dev/null 2>&1; then
       [ -n "$node_pid" ] || node_pid=$(refresh_node_pidfile "$node_num" || true)
       log "Node $node_num ready (PID ${node_pid:-unknown}, API http://127.0.0.1:$api_port)"
       ready=true
@@ -1248,7 +1248,7 @@ start_node() {
   local peer_id=""
   for attempt in $(seq 1 10); do
     local peer_info
-    peer_info=$(curl -sf "${auth_args[@]}" "http://127.0.0.1:$api_port/api/status" 2>/dev/null || echo "{}")
+    peer_info=$(curl -sf ${auth_args[@]+"${auth_args[@]}"} "http://127.0.0.1:$api_port/api/status" 2>/dev/null || echo "{}")
     peer_id=$(echo "$peer_info" | node -e "
       let d=''; process.stdin.on('data',c=>d+=c);
       process.stdin.on('end',()=>{
