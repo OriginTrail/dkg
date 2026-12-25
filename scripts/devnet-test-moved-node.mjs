@@ -307,14 +307,17 @@ async function edgeMoves() {
   }
 }
 
-/** Every moved node back on its usual port, whatever happened before, and known there by all others. */
+/**
+ * Every moved node back on its usual port, whatever happened before, and known
+ * there by all others. A node that is still away for another reason starts too.
+ */
 async function moveBack() {
   const nodes = [...given.keys()];
-  if (nodes.length === 0) throw new Error('no node had moved');
-  await everyStep(nodes.map(node => async () => {
+  await everyStep([...new Set([...nodes, ...away])].map(node => async () => {
     setPort(node, usualPort(node));
     await start(node);
   }));
+  if (nodes.length === 0) throw new Error('no node had moved');
   await everyStep(NODES.map(node => () => announces(node)));
   for (const node of nodes) {
     for (const other of without(NODES, node)) {
