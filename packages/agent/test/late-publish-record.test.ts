@@ -1,6 +1,6 @@
 import { MockChainAdapter, RpcEndpointsExhaustedError, createRpcTimeoutError, type CanonicalFinalizationReceipt, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, buildAuthorAttestationTypedData, createOperationContext } from '@origintrail-official/dkg-core';
-import { TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
+import { TripleStoreAsyncLiftPublisher, type DKGPublisher } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -518,6 +518,21 @@ describe('a first publish whose transaction is mined after the wait for it ended
       expect(node.send).toHaveBeenCalledOnce();
       await expect(node.publish()).rejects.toThrow('refused');
       expect(node.send).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ['epochs', () => ({ publishEpochs: 12 })],
+      ['pricing', () => ({ pricingPolicy: 'full-content' as const })],
+      ['publisher identity', () => ({ publisherNodeIdentityIdOverride: 5n })],
+      ['wallet', (node: { publisher: DKGPublisher }) => ({ publisherOverride: Object.create(node.publisher) as DKGPublisher })],
+    ])('asks the second one to try again when it names another %s', async (_, options) => {
+      const node = await publishing(async () => { throw new Error('refused'); });
+      await expect(node.agent.publishFromFinalizedAssertion(contextGraphId, name, options(node)))
+        .rejects.toMatchObject({ code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' });
+      const same = node.agent.publishFromFinalizedAssertion(contextGraphId, name);
+      node.end();
+      for (const request of [node.first, same]) await expect(request).rejects.toThrow('refused');
+      expect(node.send).toHaveBeenCalledOnce();
     });
 
     it('asks the second one to try again when the content is another by then', async () => {
