@@ -193,6 +193,15 @@ export { snapshotRfc64CatalogAccessPolicyAuthorityV1, snapshotRfc64CatalogDeploy
 import { CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcUsageSite } from '@origintrail-official/dkg-chain';
 import { AuthorityAcceptedCatchupBatch } from './sync/on-connect/graph-scope.js';
 
+function traceRoundV1(label: string, graph: string): void {
+  if (!graph.includes('quiet-members')) return;
+  const limit = Error.stackTraceLimit; Error.stackTraceLimit = 40;
+  const lines = (new Error().stack ?? '').split('\n').slice(3); Error.stackTraceLimit = limit;
+  const short = lines.map((line) => line.trim().replace(/^at /, '').replace(/\(?(?:file:\/\/)?\/[^ )]*\/([^/ )]+):(\d+):\d+\)?/, '$1:$2')).filter((line) => !line.includes('node:internal')).slice(0, 14);
+  console.log(`[trace] ${new Date().toISOString()} ${label} | ${short.join(' < ')}`);
+}
+
+
 export interface PublishOpenAuthorCatalogSuccessorParamsV1 {
   /** Exact durable predecessor returned by genesis or a prior successor. */
   readonly previousHead: Rfc64StagedAuthorCatalogHeadRefV1;
@@ -2796,6 +2805,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     signal?: AbortSignal,
     authorityRequest: Rfc64CatalogAuthorityRefreshRequestV1 = Object.freeze({ kind: 'auto' }),
   ): Promise<Rfc64ReleaseNativeAuthoritySnapshotV1 | null> {
+    traceRoundV1('refresh', contextGraphId);
     for (let retry = 0; ; retry += 1) {
       const outcome = await this.composeRfc64CatalogAccessAuthorityV1(
         contextGraphId,
@@ -3419,8 +3429,10 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       ? RFC64_JOIN_DERIVED_CATALOG_RECOVERY_RETRY_DELAYS_MS_V1
       : RFC64_AUTHORITY_CATALOG_RECOVERY_RETRY_DELAYS_MS_V1;
     const workKey = `authority-catalog-recovery\0${contextGraphId}\0${policyDigest}`;
+    traceRoundV1('recovery scheduled', contextGraphId);
     this.rfc64BackgroundWorkDispatcherV1.scheduleKeyed(workKey, async (signal) => {
       for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+        traceRoundV1(`recovery attempt ${attempt} join=${awaitsProviderAuthorization}`, contextGraphId);
         try {
           await this.promoteRfc64OwnerSignedSwmInventoriesV1(contextGraphId, signal);
           signal.throwIfAborted();
@@ -4605,6 +4617,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     signal?: AbortSignal,
   ): Promise<Readonly<{ requested: number; failed: number }>> {
     signal?.throwIfAborted();
+    traceRoundV1(`replay ${request.kind}`, contextGraphId);
     const service = this.rfc64PublicCatalogServiceV1;
     const networkId = (
       this.config.rfc64CatalogDeploymentProfile?.networkId

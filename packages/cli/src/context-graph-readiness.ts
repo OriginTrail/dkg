@@ -24,6 +24,15 @@ import {
   type ContextGraphIndependentPlaneEvidence,
   type ContextGraphReadinessPatch,
 } from './context-graph-readiness-policy.js';
+
+function traceRoundV1(label: string, graph: string): void {
+  if (!graph.includes('quiet-members')) return;
+  const limit = Error.stackTraceLimit; Error.stackTraceLimit = 40;
+  const lines = (new Error().stack ?? '').split('\n').slice(3); Error.stackTraceLimit = limit;
+  const short = lines.map((line) => line.trim().replace(/^at /, '').replace(/\(?(?:file:\/\/)?\/[^ )]*\/([^/ )]+):(\d+):\d+\)?/, '$1:$2')).filter((line) => !line.includes('node:internal')).slice(0, 14);
+  console.log(`[trace] ${new Date().toISOString()} ${label} | ${short.join(' < ')}`);
+}
+
 export { parseProjectSyncedReadinessPayload, type ProjectSyncedReadinessPayload } from './context-graph-project-synced-payload.js';
 export { catchupPlaneCompletedWithoutFailure } from './catchup-proof.js';
 export { CONTEXT_GRAPH_READINESS_VERSION, type ContextGraphReadinessPatch } from './context-graph-readiness-policy.js';
@@ -714,10 +723,12 @@ export async function persistCatalogReadiness(input: {
   contextGraphId: string;
 }): Promise<boolean> {
   const contextGraphId = input.contextGraphId.trim();
+  traceRoundV1('readiness asked', contextGraphId);
   if (!contextGraphId || typeof input.store.setContextGraphReadinessProvenance !== 'function'
     || typeof input.agent.withVerifiedPrivateCatalogSubscriptionReadinessV1 !== 'function') return false;
   return withContextGraphReadinessMutationLock(input.agent, contextGraphId, () =>
     input.agent.withVerifiedPrivateCatalogSubscriptionReadinessV1(contextGraphId, () => {
+      traceRoundV1('readiness committed', contextGraphId);
       const previous = readContextGraphReadiness(input.store, contextGraphId);
       writeContextGraphReadiness(input.store, contextGraphId, {
         durableVerified: previous.version >= CONTEXT_GRAPH_READINESS_VERSION && previous.durableVerified,
