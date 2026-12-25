@@ -132,6 +132,7 @@ import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js
 import { verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
+import { reopenPublishedAssertionEmpty, type ReopenEmptyResult } from './assertion-reopen-empty.js';
 import { promoteTailRecoveryReason, unfinishedPromoteError, type PromoteRecoveryReason } from './promote-recovery-reason.js';
 import type { DurableRootAtomicCompanionResolver, DurableRootCompanionAdmissionWait } from
   './durable-root-atomic-companion.js';
@@ -7919,25 +7920,14 @@ export class DKGPublisher implements Publisher {
     // draft seal. Finalization must see no active seal so a sanctioned edit can
     // create the next assertion version, while pull/discard recovery can still
     // verify the last durable SWM/VM copy after a crash.
-    await this.archiveAssertionSeal(
-      contextGraphId,
-      name,
-      agentAddress,
-      selectedSeal,
-      subGraphName,
-    );
+    await this.archiveAssertionSeal(contextGraphId, name, agentAddress, selectedSeal, subGraphName);
     await this.clearActiveAssertionSeal(contextGraphId, name, agentAddress, subGraphName);
 
     // The complete source has been validated. Only now is replace allowed to
     // remove a dirty public or private draft.
     if (hasDraft) {
       await this.dropAssertionScopedGraphs(wmGraph);
-      await this.privateStore.deleteKnowledgeAssetPrivateDraft(
-        contextGraphId,
-        agentAddress,
-        name,
-        subGraphName,
-      );
+      await this.privateStore.deleteKnowledgeAssetPrivateDraft(contextGraphId, agentAddress, name, subGraphName);
     }
     await this.assertionCreateUnlocked(contextGraphId, name, agentAddress, subGraphName);
     // The source was already canonicalized and seal-verified. Re-materialize it
@@ -7949,13 +7939,7 @@ export class DKGPublisher implements Publisher {
       'Knowledge Asset pull-from',
     );
     if (validated.normalizedPrivateQuads.length > 0) {
-      await this.privateStore.storeKnowledgeAssetPrivateDraftTriples(
-        contextGraphId,
-        agentAddress,
-        name,
-        validated.normalizedPrivateQuads,
-        subGraphName,
-      );
+      await this.privateStore.storeKnowledgeAssetPrivateDraftTriples(contextGraphId, agentAddress, name, validated.normalizedPrivateQuads, subGraphName);
     }
     return {
       seeded: validated.normalizedPublicQuads.length + validated.normalizedPrivateQuads.length,
@@ -7966,6 +7950,22 @@ export class DKGPublisher implements Publisher {
       kaUal: scope.ual,
       assertionVersion: scope.assertionVersion, merkleRoot: ethers.hexlify(selectedSeal.seal.merkleRoot),
     };
+  }
+
+  /** Reopen a published asset as an empty draft, for a caller that replaces its whole content. */
+  async assertionReopenEmpty(contextGraphId: string, name: string, agentAddress: string, subGraphName?: string): Promise<ReopenEmptyResult> {
+    return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName, () => reopenPublishedAssertionEmpty({
+      store: this.store,
+      inspectPromoteState: () => this.inspectAssertionPromoteState(contextGraphId, name, agentAddress, subGraphName),
+      loadSeals: () => this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName),
+      archiveSeal: seal => this.archiveAssertionSeal(contextGraphId, name, agentAddress, seal, subGraphName),
+      clearActiveSeal: () => this.clearActiveAssertionSeal(contextGraphId, name, agentAddress, subGraphName),
+      dropDraft: async wmGraph => {
+        await this.dropAssertionScopedGraphs(wmGraph);
+        await this.privateStore.deleteKnowledgeAssetPrivateDraft(contextGraphId, agentAddress, name, subGraphName);
+      },
+      createDraft: () => this.assertionCreateUnlocked(contextGraphId, name, agentAddress, subGraphName),
+    }, { contextGraphId, name, agentAddress, subGraphName }));
   }
 
   async prepareAssertionShareSeal<T>(contextGraphId: string, name: string, agentAddress: string,
