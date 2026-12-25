@@ -165,6 +165,11 @@ const MAPPING_ROWS: readonly MappingRow[] = [
     () => withCode('fee cap too low', { code: 'FEE_CAP_BELOW_BASE_FEE' }), to('validated', 'fee_cap_below_base_fee')),
   row('structured: a fee-cap failure from claimed is an invalid (code, origin) pair - rejects, nothing recorded', 'claimed', 'claimed',
     () => withCode('fee cap too low', { code: 'FEE_CAP_BELOW_BASE_FEE' }), { rejects: /Invalid LiftJob failure state/ }),
+  ...(['claimed', 'validated'] as const).map(state => row(`structured: another publish of the asset is open, from ${state}`, state, state,
+    () => withCode('tx 0x12 timed out', { code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' }), to(state, 'workspace_unavailable', {
+      message: 'Another publish of this asset is running, or its transaction is not settled yet. Nothing was sent for this job. '
+        + 'The node tries it again by itself.',
+    }))),
   row('structured: corrupt workspace head', 'claimed', 'claimed', corruptHeadError, to('claimed', 'workspace_unavailable')),
   row('structured: not a full share', 'validated', 'validated',
     () => withCode('not a complete full share', { code: 'PUBLISH_NOT_FULL_SHARE' }), to('validated', 'canonicalization_failed')),

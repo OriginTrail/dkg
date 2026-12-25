@@ -9,7 +9,7 @@ import { forgetUnconfirmedPublishes, onePublishAtATime, publishKeepingTransactio
 import { storeAdmissionRetrier } from './store-admission-retry.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
-import { validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, assertionLifecycleWriteLockKey, whileVmPublishRuns, withKeyedLocks, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { refuseBesideQueuedTransaction, validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, assertionLifecycleWriteLockKey, whileVmPublishRuns, withKeyedLocks, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import { finishConfirmedPublish } from './finish-confirmed-publish.js';
@@ -124,6 +124,9 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
         ...(opts?.clearSharedMemoryAfter === true ? await clearRemainingShares() : {}),
       };
     }
+
+    await refuseBesideQueuedTransaction(this.store,
+      { contextGraphId, name, agentAddress, subGraphName: opts?.subGraphName }, seal.assertionVersion);
 
     // #1116 (round 9, reviewer 🔴 #1/#2) — MARKER GATE. A valid seal is no longer
     // SUFFICIENT to publish: it must be backed by a LIVE complete full share

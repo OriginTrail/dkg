@@ -71,7 +71,7 @@ interface Runtime {
   /** How many of this node's own requests publish the asset right now. */
   readonly publishing: Map<string, number>;
   /** By asset: the publish that runs now, see {@link onePublishAtATime}. */
-  readonly running: Map<string, { readonly content: string; readonly result: Promise<unknown> }>;
+  readonly running: Map<string, { readonly content: string; readonly result: Promise<unknown> } | 'queued'>;
   storeIsEmpty: boolean;
   settling: boolean;
   turns: number;
@@ -124,7 +124,7 @@ export async function onePublishAtATime<T>(
       running.set(claimed, { content: versionOf(seal), result });
       return undefined;
     }
-    if (other.content !== versionOf(seal)) throw publishInProgress(seal.kaUal!);
+    if (other === 'queued' || other.content !== versionOf(seal)) throw publishInProgress(seal.kaUal!);
     return other.result as Promise<T>;
   });
   try {
@@ -134,9 +134,42 @@ export async function onePublishAtATime<T>(
   }
 }
 
+/** Run a queued publish of an asset, unless this node publishes that asset already. */
+export async function runQueuedPublish<T>(agent: DKGAgent, kaUal: string | undefined, publish: () => Promise<T>): Promise<T> {
+  if (kaUal === undefined) return publish();
+  const { running } = runtimeOf(agent);
+  if (running.has(kaUal)) throw publishInProgress(kaUal);
+  running.set(kaUal, 'queued');
+  try {
+    return await publish();
+  } finally {
+    running.delete(kaUal);
+  }
+}
+
+/**
+ * Before a queued publish is prepared: a publish without a job may be running, or may have left its transaction open.
+ * Once that is mined it is recorded here, and the job then finds the asset published. Throws while it is open.
+ */
+export async function settleBesideQueue(agent: DKGAgent, request: KnowledgeAssetVmPublishRequest): Promise<void> {
+  const kaUal = request.kaUal!;
+  if (runtimeOf(agent).running.has(kaUal)) throw publishInProgress(kaUal);
+  if (!await hasUnconfirmedPublish(agent.store, kaUal)) return;
+  try {
+    await settleEarlierPublish(agent, kaUal, request.assertionVersion!, ethers.getBytes(request.sealMerkleRoot));
+  } catch (error) {
+    // The asset is recorded; its catalog update stays with the timer.
+    if (error instanceof ConfirmedCatalogObligationErrorV1) return;
+    if ((error as { code?: unknown }).code === 'PUBLISH_INTENT_STALE') throw error;
+    // Also when the chain gave no answer: there is a transaction, so nothing else says that it is settled.
+    throw publishInProgress(kaUal, errorText(error));
+  }
+}
+
 /** Nothing was sent for the request that gets this, and it may be made again. */
-const publishInProgress = (kaUal: string): Error => Object.assign(
-  new Error(`This node is publishing ${kaUal} right now. No second transaction was sent. Try again once that publish has ended.`),
+const publishInProgress = (kaUal: string, openTransaction?: string): Error => Object.assign(
+  new Error(openTransaction
+    ?? `This node is publishing ${kaUal} right now. No second transaction was sent. Try again once that publish has ended.`),
   { code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' as const });
 
 /** Run a publish, keeping every transaction it signs until {@link forgetUnconfirmedPublishes}. */
