@@ -57,9 +57,15 @@ export async function captureAuthorityTargets(request, nodes = [1, 2, 3, 4]) {
   })).flat();
 }
 
-/** Check through the delayed-failure window. Only a brief, typed authority wait may settle. */
+// After a failed authority read the node pauses further reads and answers 503 until the
+// pause ends: 60 s, plus or minus 20%, so up to 72 s (rpcCircuitBaseBackoffMs and
+// rpcCircuitJitterRatio in packages/agent/src/rfc64/catalog-authority-config-v1.ts).
+// The probe waits that long and a margin.
+const SETTLE_MS = 90_000;
+
+/** Check through the delayed-failure window. Only a typed authority wait, early on, may settle. */
 export async function observeAuthorityTargets(targets, request, {
-  now = () => performance.now(), sleep = wait, durationMs = 180_000, settleMs = 30_000, intervalMs = 5_000,
+  now = () => performance.now(), sleep = wait, durationMs = 180_000, settleMs = SETTLE_MS, intervalMs = 5_000,
 } = {}) {
   if (!Array.isArray(targets) || targets.length === 0
     || targets.some(target => !Number.isInteger(target.node) || target.node < 1 || typeof target.id !== 'string')) {
