@@ -193,6 +193,7 @@ import {
   oversizedRdfLiteralResponseBody,
   safeDecodeURIComponent,
   safeParseJson,
+  sanitizeRpcMessage,
   validateOptionalSubGraphName,
   validateRequiredContextGraphId,
   validateEntities,
@@ -600,7 +601,7 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
       // The job is written last and a capture sent again is a new asset: a resend is only safe
       // where the job cannot have been stored.
       const mayBeStored = retry?.writeOutcomeUnknown === true;
-      const message = err instanceof Error ? err.message : String(err);
+      const message = sanitizeRpcMessage(err instanceof Error ? err.message : String(err));
       return jsonResponse(res, 503, {
         error: "EnqueueFailed",
         message: mayBeStored ? `${message.replace(/\.$/, '')}. ${lookBeforeResending(cg.value)}` : message,

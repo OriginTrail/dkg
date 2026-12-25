@@ -281,6 +281,12 @@ describe('EPCIS async capture publisher readiness', () => {
     expect(message).toMatch(/GET \/api\/publisher\/jobs\?contextGraphId=\S+ \(or `dkg publisher jobs --context-graph \S+`\)/);
   });
 
+  it('takes whole web addresses out of the message of a refused capture', async () => {
+    const answer = await captureFailingWith(new Error('no answer from https://rpc.example/v2/SECRET-API-KEY, giving up'));
+
+    expect(answer.body['message']).toBe('no answer from [rpc], giving up');
+  });
+
   it('promises no retry for a capture that failed for an unknown reason', async () => {
     const answer = await captureFailingWith(new Error('something broke'));
 
