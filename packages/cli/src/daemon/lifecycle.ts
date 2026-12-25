@@ -201,6 +201,7 @@ export {
   createChainDiscoveryScanRunner,
 } from './chain-discovery-scan.js';
 import { createDaemonLocalLlmService } from './local-llm-service.js';
+import { buyerGrantsFile } from '@origintrail-official/dkg-marketplace';
 import { startMarketplace } from './marketplace-buyer.js';
 import { appendBoundedDaemonLogDiagnostic } from './daemon-log-diagnostics.js';
 import {
@@ -1953,6 +1954,7 @@ async function runDaemonInnerWithStartupOwnership(
     localContextGraphAuthorityHistoryStore: protocolStores.localContextGraphAuthorityHistoryStore,
     localContextGraphAuthorityIndexStore: protocolStores.localContextGraphAuthorityIndexStore,
     chainEventLogStore: protocolStores.chainEventLogStore,
+    buyerGrantsFile: buyerGrantsFile(join(dkgDir(), 'marketplace')),
     contextGraphSubscriptionStore: {
       loadAll: async () => dashDb.listContextGraphSubscriptions().map((row) => ({
         id: row.context_graph_id,
