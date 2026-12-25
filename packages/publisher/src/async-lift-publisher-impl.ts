@@ -120,7 +120,7 @@ import {
   mapPublishResultToLiftJobSuccess,
   type AsyncLiftPublishFailureInput,
 } from './async-lift-publish-result.js';
-import { isKnowledgeAssetPublishPreconditionFailure, decideExecutionFailure } from './async-lift-execution-failure.js';
+import { isKnowledgeAssetPublishPreconditionFailure, decideExecutionFailure, uncountedWaitMs } from './async-lift-execution-failure.js';
 import { AsyncLiftWalletFunding } from './async-lift-wallet-funding.js';
 import { isInheritedTxHashAccounted } from './lift-job-tx-hash-accounting.js';
 import { prepareAsyncPublishPayload, type AsyncPreparedPublishPayload, type LiftResolvedPublishSlice } from './async-lift-publish-options.js';
@@ -743,7 +743,10 @@ export class TripleStoreAsyncLiftPublisher
         }
         return existing.job.jobId;
       }
-      if (existing?.job) {
+      // A job that has spent its tries runs again only for the very same request. For a newer share it is history.
+      const isSpent = existing !== null && isFailedJob(existing.job) && !isHeldForChainProof(existing.job)
+        && existing.job.retries.retryCount >= existing.job.retries.maxRetries;
+      if (existing && !isSpent) {
         throw new AsyncLiftJobConflictError(
           `Knowledge asset VM publish is already queued for "${request.name}" in context graph "${request.contextGraphId}" with a different share intent`,
           existing.job.jobId,
@@ -3307,7 +3310,8 @@ export class TripleStoreAsyncLiftPublisher
       ...job,
       timestamps: {
         ...job.timestamps,
-        nextRetryAt: Math.max(now + delay, notBefore),
+        // The usual pause grows with the tries that count; one that is not counted waits as long as the job has so far.
+        nextRetryAt: Math.max(now + delay, now + Math.min(this.retryBackoffMaxMs, uncountedWaitMs(job, now)), notBefore),
         updatedAt: now,
       },
     };
@@ -3360,10 +3364,10 @@ export class TripleStoreAsyncLiftPublisher
       ...reset,
       retries: {
         ...reset.retries,
-        // #3639 — a refusal for funds can spend no retry (`spendsRetry`). The count stays as it is
-        // then, so what other failures spent stays spent.
+        // #3639 — a refusal for funds can spend no retry (`spendsRetry`), nor does a wait for another
+        // publish of the asset (`uncountedWaitMs`). The count stays as it is then, so what other failures spent stays spent.
         retryCount: intent.kind === 'freshClientMandate' ? 0
-          : current.retries.retryCount + (this.walletFunding.spendsRetry(current) ? 1 : 0),
+          : current.retries.retryCount + (this.walletFunding.spendsRetry(current) && !uncountedWaitMs(current, retriedAt) ? 1 : 0),
         lastRetryReason: current.failure.code,
       },
       timestamps: {

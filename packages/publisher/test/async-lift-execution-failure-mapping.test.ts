@@ -172,13 +172,13 @@ const MAPPING_ROWS: readonly MappingRow[] = [
   ...(['claimed', 'validated'] as const).map(state => row(`structured: another publish of the asset is open, from ${state}`, state, state,
     () => withCode('tx 0x12 timed out', { code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' }), to(state, 'workspace_unavailable', {
       message: 'Another publish of this asset is running, or its transaction is not settled yet. Nothing was sent for this job. '
-        + 'The node tries it again by itself.',
+        + 'The node tries it again by itself until its tries are spent.',
     }))),
   row('structured: the result of the registration is open', 'validated', 'validated',
     () => Object.assign(withCode('tx 0x12 timed out waiting for a receipt', { code: 'RPC_TIMEOUT', txHash: '0x12' }), { registrationOutcomeOpen: true }),
     to('validated', 'workspace_unavailable', {
       message: 'The context graph is being registered on chain, and the result is not known yet. Nothing was published for this job. '
-        + 'The node tries it again by itself.',
+        + 'The node tries it again by itself until its tries are spent.',
     })),
   row('structured: the registration is refused for the name while an earlier one is open', 'validated', 'validated',
     () => Object.assign(withCode('taken.', { code: 'CONTEXT_GRAPH_NAME_TAKEN' }), { registrationOutcomeOpen: true }),
