@@ -25,6 +25,7 @@ import {
   computePrivateRootV10,
   generateGraphKnowledgeAssetMetadata,
   generateKCMetadata,
+  generateSubGraphRegistration,
   keepsRootScopedMetadata,
   listPrivateContentOpenToAll,
   replaceLocallyTrustedKnowledgeAssetControls,
@@ -50,9 +51,16 @@ const OTHER = 'other-peer';
 
 type Asset = Awaited<ReturnType<typeof finalizeRootlessAssertionForTest>>;
 type Policy = 'public' | 'ownerOnly' | 'allowList';
+type Place = { contextGraphId: string; subGraphName?: string };
 /** What a share is given when nobody named a policy for it and its context graph is public. */
 const FROM_PUBLIC_GRAPH = { accessPolicy: 'public', accessPolicyNamed: false } as const;
 const FOR_READER = { accessPolicy: 'allowList', allowedPeers: [READER] } as const;
+/** Where an asset can be other than in a context graph with a plain id. */
+const OTHER_PLACES: Array<[string, Place]> = [
+  ['in a context graph whose id has a slash', { contextGraphId: `${AUTHOR}/project` }],
+  ['in a sub-graph', { contextGraphId: CG, subGraphName: 'part' }],
+  ['in a sub-graph of a context graph whose id has a slash', { contextGraphId: `${AUTHOR}/project`, subGraphName: 'part' }],
+];
 
 const triple = (subject: string, value: string): Quad => ({ subject, predicate: 'urn:value', object: `"${value}"`, graph: '' });
 
@@ -71,11 +79,15 @@ describe('who may read the private part of a Knowledge Asset', () => {
     privateStore = new PrivateContentStore(store, new GraphManager(store));
     records = new PrivateContentAccessRecords(store, privateStore);
     publisher = new DKGPublisher({ store, chain: new NoChainAdapter(), eventBus: new TypedEventBus(), keypair });
-    await store.insert([{
-      subject: CG_URI, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
-      object: 'https://dkg.network/ontology#ContextGraph', graph: META,
-    }]);
+    await register({ contextGraphId: CG });
   });
+
+  async function register({ contextGraphId, subGraphName }: Place): Promise<void> {
+    await store.insert([{
+      subject: `did:dkg:context-graph:${contextGraphId}`, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
+      object: 'https://dkg.network/ontology#ContextGraph', graph: contextGraphMetaUri(contextGraphId),
+    }, ...(subGraphName ? generateSubGraphRegistration({ contextGraphId, subGraphName, createdBy: AUTHOR, timestamp: new Date(0) }) : [])]);
+  }
 
   const version = (asset: Pick<Asset, 'kaUal' | 'assertionVersion'>) => ({
     contextGraphId: CG, scope: createGraphKnowledgeAssetScope(asset.kaUal, asset.assertionVersion),
@@ -93,22 +105,28 @@ describe('who may read the private part of a Knowledge Asset', () => {
   }
 
   /** Write and seal a version with one public and one private triple. */
-  async function seal(assertionVersion = 1, { name = NAME, privatePart = true } = {}): Promise<Asset> {
-    if (sealedOnly.has(name)) await publisher.assertionDiscard(CG, name, AUTHOR);
+  async function seal(
+    assertionVersion = 1, { name = NAME, privatePart = true, contextGraphId = CG, subGraphName }: Partial<Place> & { name?: string; privatePart?: boolean } = {},
+  ): Promise<Asset> {
+    if (sealedOnly.has(name)) await publisher.assertionDiscard(contextGraphId, name, AUTHOR, subGraphName);
     sealedOnly.add(name);
-    await publisher.assertionCreate(CG, name, AUTHOR);
-    await publisher.assertionWrite(CG, name, AUTHOR, [triple('urn:public', `public ${assertionVersion}`)]);
+    await publisher.assertionCreate(contextGraphId, name, AUTHOR, subGraphName);
+    await publisher.assertionWrite(contextGraphId, name, AUTHOR, [triple('urn:public', `public ${assertionVersion}`)], subGraphName);
     if (privatePart) {
-      await publisher.assertionWritePrivate(CG, name, AUTHOR, [triple('urn:private', `private ${assertionVersion}`)]);
+      await publisher.assertionWritePrivate(contextGraphId, name, AUTHOR, [triple('urn:private', `private ${assertionVersion}`)], subGraphName);
     }
     return finalizeRootlessAssertionForTest({
-      publisher, store, contextGraphId: CG, name, agentAddress: AUTHOR, assertionVersion,
+      publisher, store, contextGraphId, name, agentAddress: AUTHOR, assertionVersion, subGraphName,
     });
   }
 
-  async function share(options: PublisherAssertionPromoteOptions, assertionVersion?: number, name = NAME): Promise<Asset> {
-    const asset = await seal(assertionVersion, { name });
-    await publisher.assertionPromote(CG, name, AUTHOR, { publisherPeerId: OWNER, localOnly: true, ...options });
+  async function share(
+    options: PublisherAssertionPromoteOptions, assertionVersion?: number, name = NAME, place: Place = { contextGraphId: CG },
+  ): Promise<Asset> {
+    const asset = await seal(assertionVersion, { name, ...place });
+    await publisher.assertionPromote(place.contextGraphId, name, AUTHOR, {
+      publisherPeerId: OWNER, localOnly: true, ...options, ...(place.subGraphName ? { subGraphName: place.subGraphName } : {}),
+    });
     sealedOnly.delete(name);
     return asset;
   }
@@ -220,6 +238,26 @@ describe('who may read the private part of a Knowledge Asset', () => {
       const asset = await share({ accessPolicy: 'public' });
 
       expect(await ask(asset.kaUal, OTHER)).toEqual(['"private 1"']);
+    });
+
+    it.each(OTHER_PLACES)('is whom the caller named for one %s', async (_case, place) => {
+      await register(place);
+      const { kaUal } = await share(FOR_READER, 1, NAME, place);
+
+      expect(await ask(kaUal, READER)).toEqual(['"private 1"']);
+      expect(await ask(kaUal, OTHER)).toBe('refused');
+    });
+
+    it.each(OTHER_PLACES)('is nobody while the share operation of one %s is incomplete', async (_case, place) => {
+      await register(place);
+      const { kaUal } = await share({ accessPolicy: 'public' }, 1, NAME, place);
+      expect(await ask(kaUal, OTHER)).toEqual(['"private 1"']);
+
+      await store.deleteByPattern({
+        graph: `did:dkg:context-graph:${[place.contextGraphId, place.subGraphName].filter(Boolean).join('/')}/_shared_memory_meta`,
+        predicate: 'http://dkg.io/ontology/publicQuadsCount',
+      });
+      expect(await ask(kaUal, OTHER)).toBe('refused');
     });
 
     it.each([
@@ -765,6 +803,16 @@ describe('who may read the private part of a Knowledge Asset', () => {
 
       await publisher.publish({ ...envelope(shared).options, accessPolicy: 'public', keepPrivateAccess: true });
       expect((await list()).assets).toEqual([expect.objectContaining({ ual: shared.kaUal, name: 'shared', state: 'published' })]);
+    });
+
+    it.each(OTHER_PLACES)('has a shared draft %s', async (_case, place) => {
+      await register(place);
+      const { kaUal } = await share({ accessPolicy: 'public' }, 1, 'shared', place);
+
+      expect(await list()).toEqual({
+        assets: [{ ual: kaUal, ...place, name: 'shared', state: 'shared', assertionVersion: '1', privateTripleCount: 1 }],
+        unchecked: [],
+      });
     });
 
     it('has a root-scoped asset whose metadata makes its private part public', async () => {

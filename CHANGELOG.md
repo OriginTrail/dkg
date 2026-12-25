@@ -4,6 +4,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Fixed
+
+- The private part of a shared draft can be requested before the draft is
+  published, also when the id of its context graph has a slash, as in
+  `0x…/name`. Before, the node refused every such request, even from a peer on
+  the allow list. (#NNNN)
+
 ## [10.2.7] - 2026-12-28
 
 Fixes and improvements after 10.2.6. Nothing changes on chain, so a node updates

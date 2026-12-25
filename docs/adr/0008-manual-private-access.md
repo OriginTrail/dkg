@@ -35,8 +35,11 @@ own publishes and takes none from other nodes.
 A node operator can list the assets whose private part the node gives to every
 peer, to review them: `dkg ka list-open-private`,
 `GET /api/access/open-private`, or `agent.listPrivateContentOpenToAll` in the
-SDK. For each asset the list makes the same lookups as a request, so the two
-agree. It gives out no private content and changes nothing.
+SDK. For each asset the list makes the lookups that a request makes before it
+reads the content, so it has the assets that the policy opens to every peer. A
+request can still refuse one of them, for example while a newer draft has
+replaced the private part of a shared one. The list gives out no private content
+and changes nothing.
 
 The HTTP request contains exactly `publisherPeerId` and `kaUal`. The peer ID must
 be valid, and the UAL must use the current deterministic V10 KA format. Payment
