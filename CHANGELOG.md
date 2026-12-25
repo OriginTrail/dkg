@@ -232,7 +232,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
   or had one that does not match the chain, now asks other Cores for it,
   usually within a minute. It keeps an answer only if the root computed from
   it is the one on the chain. When nobody can answer, it waits longer before
-  each new try, up to an hour. (#4505)
+  each new try, up to an hour. A Core also proves the assets of a private
+  graph that was published under both its name and its number: it holds a
+  catalog for each and now uses the one that matches. (#4505)
 - A share that fails because the node lacks room on its disk now says so. The
   text beside `SHARE_ADMISSION_UNCERTAIN` and `PROMOTE_POST_COMMIT_FAILURE` ends
   with the reason: the disk is full, or it has less free space than the node
