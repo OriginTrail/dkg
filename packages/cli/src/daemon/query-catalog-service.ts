@@ -66,7 +66,11 @@ export class QueryCatalogWriteConflictError extends Error {
 }
 
 export interface QueryCatalogReadOptions {
-  /** Exact catalog identity within the already-authorized Context Graph. */
+  /**
+   * One catalog of the already-authorized Context Graph, by its slug as a read returns it or as it was written. A slug
+   * that reads as a returned one is taken for that, so `my%20catalog` is the catalog written as `my catalog`; the one
+   * written as `my%20catalog` is returned, and selected, as `my%2520catalog`.
+   */
   catalogSlug?: string;
   signal?: AbortSignal;
   priority?: StoreWorkPriority;
@@ -106,6 +110,19 @@ export function contextGraphQueryCatalogMetaUri(contextGraphId: string): string 
 
 export function legacyContextGraphQueryCatalogGraphUri(contextGraphId: string): string {
   return `did:dkg:context-graph:${contextGraphId}/meta/query-catalog`;
+}
+
+/**
+ * A catalog's slug as written, from the form its IRI escapes it in, which is the form a read returns: unescaped once,
+ * and only when escaping it again gives that form back, so a slug given as written stays as it is.
+ */
+export function queryCatalogSlugAsWritten(slug: string): string {
+  try {
+    const written = decodeURIComponent(slug);
+    return encodeURIComponent(written) === slug ? written : slug;
+  } catch {
+    return slug;
+  }
 }
 
 export function buildContextGraphQueryCatalogSelect(graph: string = '?g', catalogIri?: string): string {
@@ -162,7 +179,8 @@ export async function readContextGraphQueryCatalogBindings(
   contextGraphId: string,
   options: QueryCatalogReadOptions = {},
 ): Promise<Array<Record<string, unknown>>> {
-  const catalogIri = options.catalogSlug === undefined ? undefined : queryCatalogProfileUri(contextGraphId, 'catalog', options.catalogSlug);
+  const catalogIri = options.catalogSlug === undefined ? undefined
+    : queryCatalogProfileUri(contextGraphId, 'catalog', queryCatalogSlugAsWritten(options.catalogSlug));
   const query = buildContextGraphQueryCatalogSelect('?g', catalogIri);
   const baseOptions = {
     contextGraphId,
