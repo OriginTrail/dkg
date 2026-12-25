@@ -16,17 +16,18 @@
 //   3. corsOrigins and queryAccess: which web pages Core 4 lets read its answers
 //      and change something, and which nodes may ask it about a graph. The other
 //      nodes, without these settings, do the opposite. About a graph that is
-//      neither in the list of Core 4 nor public on chain it tells nobody anything.
+//      neither in a node's list nor public on chain, Core 4 with defaultPolicy
+//      deny refuses to answer, and Edge 7 with defaultPolicy public answers.
 //   4. vmReconcilerEnabled: false: Core 4 confirms no public publish. With Core 3
 //      off too few are left, and the answer names the reason of Core 4. Once Core
 //      3 is back the publish is confirmed without Core 4.
 //   5. swmAwaitCuratorAck: while Core 3, the curator of a private graph, is off,
 //      member 6 with the setting is told that the curator has not confirmed its
-//      share, and until then neither its shared memory nor that of member 5 has
-//      anything of it. The share is not taken back: node 6 keeps the draft and
-//      tries again by itself, and its first message may arrive late. Once Core 3
-//      is back, all three have it. Member 5 without the setting has its own share
-//      at once, and Core 3 gets it later.
+//      share. Until then node 6 has nothing of it but the draft, and member 5
+//      nothing at all. The share is not taken back: node 6 tries again by itself,
+//      and its first message may arrive late. Once Core 3 is back, all three have
+//      it. Member 5 without the setting has its own share at once, and Core 3
+//      gets it later.
 //   6. messengerOutboxDrain: a message to a node that is off waits. When the node
 //      is back, Edge 5 leaves out the one that is larger than its limit, and
 //      sends it once the limit is gone. Edge 6, without a limit, sends its own.
@@ -140,7 +141,7 @@ async function addOwnNode() {
   const { status: exit, output } = await devnetSh(['addnode', OWN, 'edge'], {
     DEVNET_ADDNODE_MARK_NAME: MARK, DEVNET_ADDNODE_MARK_TEXT: stamp,
     DEVNET_ADDNODE_CONFIG_OVERRIDES: JSON.stringify({ largeLiteralStorage: { enabled: true, thresholdBytes: LITERAL_LIMIT },
-      enableRelayServer: true, relayServerCapacity: RELAY_PLACES }),
+      enableRelayServer: true, relayServerCapacity: RELAY_PLACES, queryAccess: { defaultPolicy: 'public' } }),
   });
   if (exit !== 0) throw new Error(`node ${OWN} did not start: ${output.slice(-300)}`);
   const { peerId, nodeRole, storeBackend } = await status(OWN);
@@ -420,17 +421,30 @@ async function remoteQuestions() {
     if (answer.json?.status !== 'ACCESS_DENIED' || answer.json.ntriples || !answer.json.error) throw new Error(brief(answer));
     return answer.json.error;
   });
-  // Without an entry of its own, a graph that is public on chain is answered also under `deny`. So this one isn't registered.
-  await check(`about a graph that is neither in its list nor on chain, Core ${CORE} with defaultPolicy deny tells node ${USUAL} nothing`, async () => {
-    const id = `sharing-settings-unlisted-${stamp}`;
-    const made = await devnet.ask(CORE, 'POST', '/api/context-graph/create', { id, name: `unlisted ${stamp}`, accessPolicy: 0, publishPolicy: 1, register: false });
+  /** An asset in a public graph that only this node has. A graph that is public on chain is answered about under every policy, so this one isn't registered. */
+  const unlistedOn = async node => {
+    const id = `sharing-settings-unlisted-${node}-${stamp}`;
+    const made = await devnet.ask(node, 'POST', '/api/context-graph/create', { id, name: `unlisted ${node} ${stamp}`, accessPolicy: 0, publishPolicy: 1, register: false });
     if (made.created !== id || made.onChainId) throw new Error(`the graph: ${JSON.stringify(made).slice(0, 300)}`);
-    const unlisted = asset('unlisted', { name: `in a graph without an entry ${stamp}` }, id);
-    await share(CORE, unlisted);
-    await shows(CORE, unlisted, SHARED);
-    const answer = await ask(USUAL, CORE, unlisted);
+    const unlisted = asset(`unlisted-${node}`, { name: `in a graph without an entry ${stamp}` }, id);
+    await share(node, unlisted);
+    await shows(node, unlisted, SHARED);
+    return unlisted;
+  };
+  await check(`Core ${CORE} with defaultPolicy deny refuses to answer node ${USUAL} about a graph that is neither in its list nor on chain`, async () => {
+    const answer = await ask(USUAL, CORE, await unlistedOn(CORE));
     if (answer.json?.status !== 'ACCESS_DENIED' || answer.json.ntriples || !/is not queryable/.test(answer.json.error)) throw new Error(brief(answer));
     return answer.json.error;
+  });
+  await check(`node ${OWN} with defaultPolicy public answers node ${USUAL} about such a graph of its own`, async () => {
+    const unlisted = await unlistedOn(OWN);
+    const { seen } = await until(async () => {
+      const answer = await ask(USUAL, OWN, unlisted);
+      return { ok: answer.json?.status === 'OK', seen: answer.json?.resultCount, why: brief(answer) };
+    }, WAIT, 3000);
+    // Nodes ask each other only about what is published, and nothing can be in a graph that isn't on chain.
+    if (seen !== 0) throw new Error(`it has ${seen} results`);
+    return 'it has nothing published there';
   });
 }
 
@@ -478,22 +492,25 @@ async function makePrivateGraph() {
 const [small, large, largeToo] = ['small', 'large', 'large too'].map((what, i) => (i === 0 ? `${what} ${stamp}` : longText(what)));
 
 /**
- * Throws when the shared memory of a member has anything of an asset, by what
- * the node answers and by what lies in its store. Both ways of looking have to
- * find what node 6 shared there before.
+ * Throws when a member has anything of the share of node 6 that isn't confirmed,
+ * by what its shared memory shows and by what lies in its store. Both ways of
+ * looking have to find what node 6 shared there before.
  */
-async function hasNothingOf(node, unwanted) {
+async function hasNothingOf(node, unconfirmed) {
   const there = firstOf(STRICT, privateGraph);
   await shows(node, there, SHARED);
-  await showsNothingOf(node, unwanted, SHARED);
+  await showsNothingOf(node, unconfirmed, SHARED);
   if (devnet.nodeConfig(node).store?.backend === 'oxigraph') {
     console.log(`  NOT RUN: a look into the embedded store of node ${node}, which can't be read from outside (no Docker here)`);
     return;
   }
-  // The draft of node 6 lies in the same store, in a graph of its working memory. The filter stands outside of GRAPH, where ?g has its value.
-  const copies = ({ subject }) => devnet.stored(node, `<${subject}> ?p ?v } FILTER(REGEX(STR(?g), "/_shared_memory(/|$)")) {`);
-  const [found, wrong] = [there, unwanted].map(copies);
-  if (found === 0 || wrong !== 0) throw new Error(`the store of node ${node} has ${found} values of what was shared before and ${wrong} of this one in shared memory`);
+  const found = devnet.stored(node, `<${there.subject}> ?p ?v`), all = devnet.stored(node, `<${unconfirmed.subject}> ?p ?v`);
+  // Every graph counts, as a share is also copied beside the shared memory. Only node 6 has a draft, which lies in one
+  // of two places. The filter stands outside of GRAPH, where ?g has its value.
+  const drafts = node === STRICT ? devnet.stored(node, `<${unconfirmed.subject}> ?p ?v } FILTER(REGEX(STR(?g), "/(_working_memory|assertion)/")) {`) : 0;
+  if (found === 0) throw new Error(`the store of node ${node} shows nothing of what was shared before`);
+  if (node === STRICT && drafts === 0) throw new Error(`the store of node ${node} has no draft of it any more`);
+  if (all !== drafts) throw new Error(`the store of node ${node} has ${all} values of it, ${drafts} of them in the draft`);
 }
 
 async function curatorOff() {
@@ -508,13 +525,13 @@ async function curatorOff() {
     if (answer.status !== 503 || answer.json?.curatorDelivery !== 'unconfirmed' || answer.json.recoveryState !== 'pending') throw new Error(`the share: ${brief(answer)}`);
     return answer.json.error?.slice(0, 160);
   });
-  await check(`neither node ${STRICT} nor node ${SENDER} has anything of it in shared memory`, nobodyHasIt);
+  await check(`node ${STRICT} has nothing of it but the draft, and node ${SENDER} nothing at all`, nobodyHasIt);
   await check(`node ${SENDER} without the setting shares there all the same, and node ${STRICT} gets it`, async () => {
     await share(SENDER, kept);
     for (const node of [SENDER, STRICT]) await shows(node, kept, SHARED);
   });
   return {
-    stillOff: () => check(`just before node ${CURATOR} starts, nodes ${STRICT} and ${SENDER} still have nothing of the unconfirmed share`, nobodyHasIt),
+    stillOff: () => check(`just before node ${CURATOR} starts, node ${STRICT} still has nothing of the unconfirmed share but the draft, and node ${SENDER} nothing at all`, nobodyHasIt),
     async back() {
       // Whether the first message arrives late or a new attempt comes first is open. In the end everybody has it, once.
       await check(`once the curator is back, the share of node ${STRICT} is confirmed, and nodes ${CURATOR}, ${STRICT} and ${SENDER} have it`, async () => {
