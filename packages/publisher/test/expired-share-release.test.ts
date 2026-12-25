@@ -138,6 +138,34 @@ describe('releasing the name of an expired share', () => {
     expect(await release(asset)).toBe(freed);
   });
 
+  it('stays taken while nobody knows what became of the transaction of a failed publish', async () => {
+    const asset = await sharedOnce();
+    await expire(asset);
+    const queue = new TripleStoreAsyncLiftPublisher(asset.store);
+    const id = await queue.enqueueKnowledgeAssetVmPublish(publishOf(asset));
+    const sent = { txHash: `0x${'ab'.repeat(32)}` as const, walletId: 'wallet-1' };
+    await queue.claimNext(sent.walletId);
+    await queue.update(id, 'validated', { validation: KA_VM_VALIDATION });
+    await queue.update(id, 'broadcast', { broadcast: { ...sent, operationKind: 'create' } });
+    await queue.update(id, 'included', { broadcast: sent, inclusion: { txHash: sent.txHash, blockNumber: 42 } });
+    const failed = await queue.recordPublishFailure(id, { error: new Error('on-chain confirmation mismatch'), failedFromState: 'included', errorPayloadRef: 'urn:error' });
+    expect(failed).toMatchObject({ status: 'failed', failure: { retryable: false } });
+    expect(await release(asset)).toBe(false);
+  });
+
+  it('counts the age from the last share when a name was shared several times', async () => {
+    const asset = await sharedOnce();
+    const longAgo = new Date(Date.now() - 48 * HOUR).toISOString();
+    await asset.store.insert([
+      q('urn:event:first-share', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', `${DKG}AssertionPromoted`, META),
+      q('urn:event:first-share', 'http://www.w3.org/ns/prov#used', asset.lifecycle, META),
+      q('urn:event:first-share', 'http://www.w3.org/ns/prov#startedAtTime', `"${longAgo}"^^<http://www.w3.org/2001/XMLSchema#dateTime>`, META),
+    ]);
+    await expire(asset);
+    expect(await release(asset, undefined, Date.now() - HOUR)).toBe(false);
+    expect(await release(asset)).toBe(true);
+  });
+
   it('stays taken when the share is younger than the limit, or never happened', async () => {
     const asset = await sharedOnce();
     await expire(asset);

@@ -228,6 +228,32 @@ describe('SharedMemoryHandler graph-scoped KA receiver', () => {
     expect((await handler.handle(next, PEER_ID)).applied).toBe(true);
   });
 
+  it('takes a newer share once a later version than the signed copy is published', async () => {
+    const store = new OxigraphStore();
+    const handler = new SharedMemoryHandler(store, new TypedEventBus());
+    expect((await handler.handle(v2Request(), PEER_ID)).applied).toBe(true);
+    await store.insert([
+      ...storageAckLedgerEntryQuads({
+        operationSubject: workspaceOperationSubject(CONTEXT_GRAPH, 'rootless-op-1'),
+        namespace: CONTEXT_GRAPH,
+        metaGraph: new GraphManager(store).sharedMemoryMetaUri(CONTEXT_GRAPH),
+        contextGraphId: '42',
+        kaUal: UAL,
+        assertionVersion: 1,
+        operation: 'publish',
+        signedAt: new Date(),
+      }),
+      { subject: UAL, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph: `${DATA_GRAPH}/_meta` },
+      { subject: UAL, predicate: 'http://dkg.io/ontology/assertionVersion', object: '"2"^^<http://www.w3.org/2001/XMLSchema#integer>', graph: `${DATA_GRAPH}/_meta` },
+    ]);
+
+    expect(await handler.handle(v2Request({
+      nquads: new TextEncoder().encode(nquad('urn:entity:3', 'three')),
+      shareOperationId: 'rootless-op-3',
+      assertionVersion: '3',
+    }), PEER_ID)).toMatchObject({ applied: true });
+  });
+
   it('replaces the whole KA graph without leaving prior subjects behind', async () => {
     const store = new OxigraphStore();
     const handler = new SharedMemoryHandler(store, new TypedEventBus());

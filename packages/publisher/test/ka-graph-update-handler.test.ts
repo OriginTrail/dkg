@@ -364,6 +364,18 @@ describe('UpdateHandler graph-scoped updates', () => {
     expect(await valuesIn(swmGraph)).toEqual([]);
   });
 
+  it('drops the share of the published version when the catalog lists a newer one whose content is not here', async () => {
+    await seedPriorMetadata();
+    await receiveShare('3', 'third', 'catalog');
+    await store.dropGraph(swmGraph);
+    await store.insert([{ ...second, graph: swmGraph }]);
+
+    await handler.handle(message([second]), 'forwarding-peer');
+
+    expect(await valuesIn(vmGraph)).toEqual(['"second"']);
+    expect(await valuesIn(swmGraph)).toEqual([]);
+  });
+
   it('drops the share when the update comes again after the node stopped between storing it and dropping the share', async () => {
     await seedPriorMetadata();
     await receiveShare('2', 'second', 'head');
