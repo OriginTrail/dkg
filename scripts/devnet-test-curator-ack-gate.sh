@@ -20,6 +20,8 @@ STAMP="$(node -e 'process.stdout.write(String(Date.now()))')"
 
 log()  { echo "[ackgate] $*"; }
 fail() { echo "[ackgate] FAIL: $*" >&2; exit 1; }
+# shellcheck source=devnet-privacy-helpers.sh
+source "$REPO_ROOT/scripts/devnet-privacy-helpers.sh"
 act()  { echo ""; echo "[ackgate] === $1 ==="; }
 
 node_dir()   { echo "$DEVNET_DIR/node$1"; }
@@ -50,10 +52,10 @@ post_capture() { # node path body → "<httpcode> <curatorDelivery|none>"
   echo "$code ${cd:-none}"
 }
 
-swm_values() { # node subj → JSON array of distinct values
-  local node="$1" subj="$2" q
-  q=$(CG="$CG_ID" R="$subj" P="$PRED" node -e 'console.log(JSON.stringify({contextGraphId:process.env.CG,graphSuffix:"_shared_memory",sparql:`SELECT DISTINCT ?v WHERE { GRAPH ?g { <${process.env.R}> <${process.env.P}> ?v } }`}))')
-  api_call "$node" POST /api/query "$q" | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{const j=JSON.parse(d);const b=j?.result?.bindings??j?.bindings??[];const vals=b.map(r=>String((r.v&&r.v.value)??r.v??"").replace(/^"|"$/g,"")).filter(Boolean).sort();console.log(JSON.stringify(vals))})'
+swm_values() { # node subj → JSON array of distinct values. Fails on anything but a readable result, with the answer.
+  local RFC38_ROWS RFC38_ROW_COUNT
+  RFC38_SHOW_ANSWER=1 rfc38_swm_read "$1" "$CG_ID" "SELECT DISTINCT ?v WHERE { GRAPH ?g { <$2> <$PRED> ?v } }" v
+  ROWS="$RFC38_ROWS" node -e 'console.log(JSON.stringify(JSON.parse(process.env.ROWS).map(r=>String(r.v.value??r.v).replace(/^"|"$/g,"")).filter(Boolean).sort()))'
 }
 
 wait_up()   { local p; p=$(node_port "$1"); for _ in $(seq 1 240); do curl -sf --max-time 1 -o /dev/null "http://127.0.0.1:$p/api/status" 2>/dev/null && return 0; sleep 0.5; done; fail "node $1 never came up"; }
@@ -69,7 +71,7 @@ restore_curator() {
   ( . "$REPO_ROOT/scripts/devnet-lib.sh"; rejoin_node "$CURATOR_NODE" ) || fail "node$CURATOR_NODE is not back in the network"
 }
 trap restore_curator EXIT
-await_values() { local node="$1" subj="$2" want="$3" n="${4:-60}" got; for _ in $(seq 1 "$n"); do got="$(swm_values "$node" "$subj")"; [ "$got" = "$want" ] && { echo "$got"; return 0; }; sleep 1; done; echo "$got"; return 1; }
+await_values() { local node="$1" subj="$2" want="$3" n="${4:-60}" got; for _ in $(seq 1 "$n"); do got="$(swm_values "$node" "$subj")" || return 1; [ "$got" = "$want" ] && { echo "$got"; return 0; }; sleep 1; done; echo "$got"; return 1; }
 
 [ -n "$(node_token "$CURATOR_NODE")" ] || fail "curator node token missing — start the devnet first"
 CURATOR_AGENT="$(identity_field "$CURATOR_NODE" agentAddress)"
@@ -103,8 +105,18 @@ curator_stopped=1; stop_node "$CURATOR_NODE"; log "curator stopped"
 api_call "$MEMBER_NODE" POST /api/knowledge-assets "{\"contextGraphId\":\"$CG_ID\",\"name\":\"$KA2\",\"quads\":[{\"subject\":\"$KAROOT2\",\"predicate\":\"$PRED\",\"object\":\"\\\"pv2\\\"\",\"graph\":\"\"}]}" >/dev/null || fail "WM create (KA2) failed"
 RES="$(post_capture "$MEMBER_NODE" "/api/knowledge-assets/$KA2/swm/share" "{\"contextGraphId\":\"$CG_ID\",\"awaitCuratorAck\":true}")"
 log "promote (curator down) -> HTTP+delivery: $RES"
+if [ "${RES%% *}" = "200" ]; then
+  # It fails below either way. This tells a share that was still taken from one that is lost without a word.
+  restore_curator
+  if GOTC="$(await_values "$CURATOR_NODE" "$KAROOT2" '["pv2"]' 30)"; then log "after its start the curator has pv2: it still took the share"
+  else log "after its start the curator does not show pv2 (read last: ${GOTC:-no readable answer})"; fi
+fi
 [ "${RES%% *}" = "503" ] || fail "expected 503 promote with curator down, got: $RES (promote path NOT gated)"
-[ "$(swm_values "$MEMBER_NODE" "$KAROOT2")" = '[]' ] || fail "NO-PERSIST violated: promoted KA2 leaked into SWM (got $(swm_values "$MEMBER_NODE" "$KAROOT2"))"
+# A node that refuses a scoped read answers with no rows, so the same look must find what the member did share.
+GOT="$(swm_values "$MEMBER_NODE" "$KAROOT1")" || exit 1
+[ "$GOT" = '["pv1"]' ] || fail "the member does not read its own shared KA1 (got $GOT), so nothing shows that KA2 is not in SWM"
+GOT="$(swm_values "$MEMBER_NODE" "$KAROOT2")" || exit 1
+[ "$GOT" = '[]' ] || fail "NO-PERSIST violated: promoted KA2 leaked into SWM (got $GOT)"
 log "promote aborted, KA2 NOT in SWM (WM intact) ✓"
 restore_curator
 

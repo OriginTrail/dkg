@@ -161,7 +161,8 @@ _rfc38_retryable_503() {
 # that 503 after the last retry, while it admits a new graph or its store is
 # under load. This fails too, unless the fifth argument is `warn`: then the read
 # counts as no rows. Use `warn` only where no rows is a warning, never to prove
-# absence.
+# absence. With RFC38_SHOW_ANSWER set, the failure carries the answer's body:
+# only for a suite whose data may be printed.
 rfc38_swm_read() {
   local node="$1" context="$2" sparql="$3" binding="$4" unavailable="${5:-fail}" frame http headers delay status retryable retries=0
   local layer="${RFC38_LAYER:-shared-memory}" scope='"graphSuffix":"_shared_memory"'
@@ -186,7 +187,7 @@ rfc38_swm_read() {
     RFC38_ROWS='[]'; RFC38_ROW_COUNT=0
     return 0
   fi
-  [ "$status" -eq 0 ] || fail "node $node gave no valid answer to a $layer read of $context (HTTP ${http:-none})"
+  [ "$status" -eq 0 ] || fail "node $node gave no valid answer to a $layer read of $context (HTTP ${http:-none})${RFC38_SHOW_ANSWER:+: $(printf '%s\n' "$frame" | tail -n +3)}"
   RFC38_ROW_COUNT=$(printf '%s' "$frame" | devnet_observe rows "$binding" api) || fail "no row count for a read of $context"
 }
 
@@ -196,7 +197,7 @@ rfc38_swm_read() {
 # the payload it does with data this node really has. RFC38_LAYER as above.
 # A published asset comes over the chain and may take three times as long.
 rfc38_wait_quads() {
-  local node="$1" context="$2" payload="$3" who="$4" layer="${RFC38_LAYER:-shared-memory}" total prefix held=0 i wait_s=$RFC38_WAIT_S
+  local node="$1" context="$2" payload="$3" who="$4" layer="${RFC38_LAYER:-shared-memory}" total prefix held=0 i wait_s=$RFC38_WAIT_S began=$SECONDS
   [ "$layer" = shared-memory ] || wait_s=$((RFC38_WAIT_S * 3))
   read -r total prefix <<<"$(PAYLOAD="$payload" node -e '
     const subjects = JSON.parse(process.env.PAYLOAD).quads.map(quad => quad.subject);
@@ -215,7 +216,7 @@ rfc38_wait_quads() {
       console.log(JSON.parse(process.env.PAYLOAD).quads.filter(quad => rows.has(key(quad.subject, quad.predicate, quad.object))).length);
     ')
     if [ "$held" = "$total" ]; then
-      log "✓ $who (node $node) holds all $total written triples in its own ${layer/-/ }"
+      log "✓ $who (node $node) holds all $total written triples in its own ${layer/-/ } after $((SECONDS - began)) s"
       return 0
     fi
   done
