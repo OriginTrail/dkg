@@ -46,6 +46,20 @@ describe('a queued publish while another publish of the asset is open', () => {
     expect(await queue.processNext('wallet')).toMatchObject({ jobId, status: 'finalized' });
   });
 
+  it('is not sent when the last look before sending finds the asset published, and ends without a transaction', async () => {
+    let looks = 0;
+    let executions = 0;
+    const { queue, jobId } = await queueWith({
+      preflight: async () => (++looks === 1 ? { action: 'execute' } : { action: 'noop', reason: 'already-published' }),
+      execute: async () => { executions += 1; throw new Error('nothing may be sent'); },
+    });
+    const job = await queue.processNext('wallet');
+    expect(job).toMatchObject({ jobId, status: 'finalized', finalization: { mode: 'noop' } });
+    expect(job!.broadcast).toBeUndefined();
+    expect([looks, executions]).toEqual([2, 0]);
+    expect(await queue.processNext('wallet')).toBeNull();
+  });
+
   it('is not counted for half an hour, stays failed after ten more tries, and runs again once it is submitted again', async () => {
     const { queue, jobId, other } = await besideOpenPublish();
     const start = now;
