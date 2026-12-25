@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { parse } from 'yaml';
+import { certifiedPackages } from '../package-certification/certified-run.mjs';
 
 const workflow = parse(fs.readFileSync(new URL('../../../.github/workflows/package-certification.yml', import.meta.url), 'utf8'));
 const job = workflow.jobs.certify;
@@ -74,4 +75,15 @@ test('both event paths use the selected identity for checkout, certification, ne
     assert.equal(expand(artifact.with.name, context), `installed-packages-${expected}-42-2`);
   }
   for (const step of job.steps) assert.equal(step.env?.CANDIDATE, undefined, 'steps must not override the shared candidate');
+});
+
+test('the staging workflow finds the artifact under the name it is uploaded with, and in it the folders it reads', () => {
+  const artifact = job.steps.find((step) => step.uses?.startsWith('actions/upload-artifact@')).with;
+  for (const event of Object.keys(workflow.on)) {
+    const run = { id: 42, run_attempt: 2, event, head_sha: MANUAL_SHA, head_repository: { full_name: 'OriginTrail/dkg' }, status: 'completed', conclusion: 'success' };
+    const uploaded = { name: expand(artifact.name, { env: { CANDIDATE: MANUAL_SHA }, github: { run_id: '42', run_attempt: '2' } }), expired: false };
+    const github = (endpoint, { name }) => (endpoint.endsWith('/artifacts') ? { artifacts: [uploaded].filter((item) => item.name === name) } : { workflow_runs: [run] });
+    assert.equal(certifiedPackages({ commit: MANUAL_SHA, github }).name, uploaded.name);
+  }
+  for (const files of ['package-set/', 'package-attempt/*.json']) assert.ok(artifact.path.split('\n').includes(`\${{ runner.temp }}/${files}`), files);
 });

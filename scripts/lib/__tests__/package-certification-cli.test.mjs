@@ -6,11 +6,13 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { expectedPolicy } from '../package-certification/source.mjs';
+import { parse } from 'yaml';
+import { expectedPolicy, pinnedPolicy } from '../package-certification/source.mjs';
 import { BUILD_INPUTS, CLI, PROFILE } from '../package-certification/bundle.mjs';
 import { fixture } from './package-certification-fixture.mjs';
 import { fixture as evidenceFixture } from './release-evidence-fixture.mjs';
 import { installGithubFixture } from './github-evidence-fixture.mjs';
+import { npmShim } from './npm-stage-fixture.mjs';
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
@@ -32,7 +34,8 @@ async function cliFixture(t, mode) {
     'scripts/ci/resolve-ci-profile.mjs', 'scripts/lib/playwright-executions.mjs',
     'scripts/lib/libp2p-pins.mjs', 'scripts/lib/package-certification/source.mjs',
     'scripts/lib/package-certification/bundle.mjs', 'scripts/lib/package-certification/publish.mjs',
-    'scripts/lib/package-certification/stage.mjs',
+    'scripts/lib/package-certification/stage.mjs', 'scripts/lib/package-certification/stage-trusted.mjs',
+    'scripts/lib/package-certification/certified-run.mjs',
     'packages/cli/blazegraph-image-metadata.cjs', 'packages/storage/blazegraph-namespace-contract.cjs',
     'blazegraph-image.json',
   ]) write(name, fs.readFileSync(path.join(repository, name)));
@@ -61,6 +64,7 @@ async function cliFixture(t, mode) {
     [`merge-base --is-ancestor ${tag}^{commit} origin/main`]: '',
     [`ls-remote origin refs/tags/${tag}`]: `${object}\trefs/tags/${tag}`,
     [`rev-parse ${tag}^{commit}`]: commit,
+    [`fetch --force --no-tags origin refs/tags/${tag}:refs/tags/${tag}`]: '',
   };
   const shim = (name, code) => {
     const script = path.join(bin, `${name}.cjs`);
@@ -93,7 +97,7 @@ if (args[0] !== 'view') process.exit(91);
 if (${JSON.stringify(mode)} !== 'promote') {
   process.stdout.write(JSON.stringify({ error: { code: 'E404' } })); process.exitCode = 1;
 } else process.stdout.write(JSON.stringify({ integrity: ${JSON.stringify(integrity)}[args[1]] }));`);
-  return { ...f, source, env, calls, tag, bin };
+  return { ...f, source, env, calls, tag, bin, shim };
 }
 
 for (const mode of ['publish-prepared', 'promote']) for (const mismatch of [false, true]) {
@@ -167,4 +171,115 @@ for (const withNightly of [true, false]) test(`promotion dry-run verifies defaul
   const githubCalls = fs.readFileSync(gh.calls, 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(githubCalls.some(args => args[0] === 'run' && args[1] === 'download'), withNightly);
   assert.equal(result.stdout.includes('Release evidence names no nightly run'), !withNightly, result.stdout);
+});
+
+// The `run` steps of the staging workflow, as GitHub runs them, with git, gh,
+// npm and pnpm stubbed. `values` are the expressions their environment uses.
+const STAGING = parse(fs.readFileSync(path.join(repository, '.github/workflows/stage-npm-packages.yml'), 'utf8'));
+function runJob(f, job, { env, values }) {
+  for (const step of STAGING.jobs[job].steps.filter(({ run, if: condition }) => run && !condition)) {
+    const stepEnv = Object.fromEntries(Object.entries(step.env ?? {}).map(([name, value]) => {
+      assert.ok(value in values, `unexpected expression in "${step.name}": ${value}`);
+      return [name, values[value]];
+    }));
+    const { status, stdout, stderr } = spawnSync('bash', ['-e', '-c', step.run], { cwd: f.source, env: { ...f.env, TAG: f.tag, ...env, ...stepEnv }, encoding: 'utf8', timeout: 60_000 });
+    if (status !== 0) return { failed: step.name, stdout, stderr };
+  }
+  return {};
+}
+// A candidate whose packages run 7 certified, and folders like the runner's.
+async function stagingFixture(t, { verification = { verified: true, reason: 'valid' } } = {}) {
+  const f = await cliFixture(t, 'staged'), npm = npmShim(f), { commit } = f.expected;
+  const artifact = path.join(f.root, 'artifact'), name = `installed-packages-${commit}-7-1`, ghCalls = path.join(f.root, 'gh-calls.jsonl');
+  fs.cpSync(f.bundle, path.join(artifact, 'package-set'), { recursive: true });
+  fs.cpSync(f.attempt, path.join(artifact, 'package-attempt'), { recursive: true });
+  const run = { id: 7, run_attempt: 1, event: 'workflow_dispatch', head_sha: commit, head_repository: { full_name: 'OriginTrail/dkg' }, status: 'completed', conclusion: 'success', html_url: 'https://github.com/OriginTrail/dkg/actions/runs/7' };
+  const answers = {
+    [`repos/OriginTrail/dkg/git/tags/${'c'.repeat(40)}`]: { tag: f.tag, verification },
+    [`repos/OriginTrail/dkg/actions/workflows/package-certification.yml/runs -f head_sha=${commit} -f per_page=100`]: { workflow_runs: [run] },
+    [`repos/OriginTrail/dkg/actions/runs/7/artifacts -f name=${name}`]: { artifacts: [{ name, expired: false }] },
+  };
+  f.shim('gh', `const fs = require('node:fs'), args = process.argv.slice(2), answers = ${JSON.stringify(answers)};
+fs.appendFileSync(${JSON.stringify(ghCalls)}, JSON.stringify([args, process.env.GH_TOKEN]) + '\\n');
+const key = args.slice(3).join(' ');
+if (args.slice(0, 3).join(' ') === 'api -X GET' && key in answers) process.stdout.write(JSON.stringify(answers[key]));
+else if (args.slice(0, 8).join(' ') === ${JSON.stringify(`run download 7 --repo OriginTrail/dkg --name ${name} --dir`)}) fs.cpSync(${JSON.stringify(artifact)}, args[8], { recursive: true });
+else throw new Error('unexpected gh call: ' + args.join(' '));`);
+  f.shim('pnpm', `require('node:fs').appendFileSync(${JSON.stringify(path.join(f.root, 'pnpm-calls'))}, process.argv.slice(2).join(' ') + '\\n');`);
+  f.shim('jq', `const [flags, filter, file] = process.argv.slice(2);
+const value = JSON.parse(require('node:fs').readFileSync(file, 'utf8'))[filter.slice(1)];
+if (flags !== '-er' || value === undefined) process.exit(1);
+console.log(value);`);
+  f.env.PATH = `${npm.bin}${path.delimiter}${f.env.PATH}`;
+  const folder = job => {
+    const temp = path.join(f.root, job), at = file => path.join(temp, file);
+    fs.mkdirSync(temp);
+    for (const file of ['output', 'summary']) fs.writeFileSync(at(file), '');
+    return { temp, env: { RUNNER_TEMP: temp, GITHUB_OUTPUT: at('output'), GITHUB_STEP_SUMMARY: at('summary') }, read: file => fs.readFileSync(at(file), 'utf8') };
+  };
+  return { ...f, npm, folder, ghCalls: () => fs.readFileSync(ghCalls, 'utf8').trim().split('\n').map(JSON.parse), pnpmCalls: () => fs.readFileSync(path.join(f.root, 'pnpm-calls'), 'utf8').trim().split('\n') };
+}
+const values = { '${{ github.token }}': 'github-token', '${{ inputs.certification-run }}': '' };
+
+test('the staging workflow checks and stages the certified packages, and verify-staged compares what npm holds', async t => {
+  const f = await stagingFixture(t), [cli, core] = f.manifest.packages, digest = f.manifest.packageSetDigest;
+  // verify: everything but the staging.
+  const verify = f.folder('verify');
+  assert.deepEqual(runJob(f, 'verify', { env: verify.env, values }), {});
+  assert.deepEqual([verify.read('output'), verify.read('summary')], [`package-set=${digest}\n`, '']);
+  assert.deepEqual(f.pnpmCalls(), ['install --frozen-lockfile --ignore-scripts --filter dkg-v10']);
+  assert.ok(f.ghCalls().every(([, token]) => token === 'github-token'));
+  assert.deepEqual(f.npm.recorded().filter(({ args }) => args[0] === 'stage'), [], 'verify asks npm for nothing but reads');
+  // stage: another machine, with nothing installed, which gets the digest from verify.
+  const stage = f.folder('stage');
+  fs.unlinkSync(path.join(f.source, 'node_modules'));
+  const oidc = ['https://token.example/request', 'request-token'];
+  assert.deepEqual(runJob(f, 'stage', { env: { ...stage.env, ACTIONS_ID_TOKEN_REQUEST_URL: oidc[0], ACTIONS_ID_TOKEN_REQUEST_TOKEN: oidc[1] }, values: { ...values, '${{ needs.verify.outputs.package-set }}': digest } }), {});
+  assert.deepEqual(f.npm.recorded().filter(({ args }) => args[1] === 'publish' && !args.includes('--dry-run')).map(({ args, oidc: given }) => [args, given]),
+    [core, cli].map(pkg => [['stage', 'publish', path.join(stage.temp, 'certified/package-set', pkg.tarball), '--access', 'public', '--tag', 'canary', '--json'], oidc]));
+  // The summary page lists what to approve, as preformatted text.
+  const summary = stage.read('summary').trimEnd().split('\n');
+  assert.ok(summary.every(line => line.startsWith('    ')), summary.join('\n'));
+  assert.ok(summary.some(line => line.includes(`2 of 2 packages of package set ${digest} are staged with the canary tag`)), summary.join('\n'));
+  // The maintainer's check, with the packages of the release decision.
+  fs.symlinkSync(path.join(repository, 'node_modules'), path.join(f.source, 'node_modules'), 'dir');
+  const verifyStaged = () => spawnSync(process.execPath, [path.join(f.source, 'scripts/release-packages.mjs'), 'verify-staged', '--bundle', f.bundle, '--certificate', f.receiptFile,
+    '--commit', f.expected.commit, '--version', f.expected.version, '--profile', PROFILE, '--tag', f.tag], { cwd: f.source, env: f.env, encoding: 'utf8', timeout: 60_000 });
+  const checked = verifyStaged();
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.match(checked.stdout, /^2 staged versions with the canary tag await approval; npm holds the certified tarball of each:$/m);
+  const [copy] = fs.readdirSync(f.npm.state).filter(name => name.endsWith('.tgz'));
+  const bytes = fs.readFileSync(path.join(f.npm.state, copy));
+  fs.appendFileSync(path.join(f.npm.state, copy), 'changed in the registry');
+  const changed = verifyStaged();
+  assert.equal(changed.status, 1);
+  assert.match(changed.stderr, /is not the certified tarball\. Do not approve it/);
+  fs.writeFileSync(path.join(f.npm.state, copy), bytes);
+  f.npm.configure({ approved: true });
+  assert.match(verifyStaged().stdout, new RegExp(`^Every package is published at ${f.expected.version} with the certified bytes$`, 'm'));
+});
+
+test('the staging workflow stops at a tag GitHub does not verify, a run that certified nothing, or another package set', async t => {
+  const unsigned = await stagingFixture(t, { verification: { verified: false, reason: 'unknown_key' } });
+  const refused = runJob(unsigned, 'verify', { env: unsigned.folder('verify').env, values });
+  assert.equal(refused.failed, 'Check the signed tag');
+  assert.match(refused.stderr, /GitHub does not verify the signature of v10\.0\.25 \(unknown_key\)/);
+  assert.equal(unsigned.ghCalls().length, 1, 'nothing is looked up or downloaded');
+  const f = await stagingFixture(t);
+  const other = runJob(f, 'verify', { env: f.folder('verify').env, values: { ...values, '${{ inputs.certification-run }}': '8' } });
+  assert.equal(other.failed, 'Fetch the packages certified for the tagged commit');
+  assert.match(other.stderr, /Run 8 is no certification run/);
+  for (const [job, digest] of [['other-set', '0'.repeat(64)], ['no-set', '']]) {
+    const result = runJob(f, 'stage', { env: { ...f.folder(job).env, ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.example', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'token' }, values: { ...values, '${{ needs.verify.outputs.package-set }}': digest } });
+    assert.equal(result.failed, 'Stage them with the dist-tag canary');
+    assert.match(result.stderr, digest ? /not the package set that was checked/ : /Missing required --package-set/);
+  }
+  assert.throws(() => f.npm.recorded(), { code: 'ENOENT' }, 'npm is never called');
+});
+
+test('the policy taken from a checked package set is the one its source gives', async t => {
+  const f = await cliFixture(t, 'staged'), { commit, version } = f.expected, { packageSetDigest } = f.manifest;
+  assert.deepEqual(pinnedPolicy(f.bundle, { commit, version, packageSetDigest }), { ...f.expected, packageSetDigest });
+  for (const digest of [undefined, '', '0'.repeat(63)]) assert.throws(() => pinnedPolicy(f.bundle, { commit, version, packageSetDigest: digest }), /digest of the checked package set is required/);
+  assert.throws(() => pinnedPolicy(f.bundle, { commit, version, packageSetDigest: '0'.repeat(64) }), /not the package set that was checked/);
 });

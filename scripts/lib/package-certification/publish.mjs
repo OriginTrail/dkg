@@ -9,6 +9,7 @@ import { fileIdentity, verifyCertificate } from './bundle.mjs';
 import { run } from '../release-process.mjs';
 import { prepareReleaseEvidence } from '../release-evidence.mjs';
 import { NODE_CHANNELS, npmStage, stagePrepared } from './stage.mjs';
+import { TRUSTED_CHANNEL, npmTrustedStage, stageTrusted } from './stage-trusted.mjs';
 
 function validateRegistry(registry) {
   if (!registry) return;
@@ -65,20 +66,28 @@ function mutate(command, args) {
   const result = spawnSync(command, args, { stdio: 'inherit' });
   if (result.error || result.status !== 0) throw new Error('npm mutation failed; inspect npm output and obtain a fresh OTP if needed');
 }
+
+// Node's permission model also blocks the network from version 25 on, unless it
+// gets this option, which earlier versions refuse.
+const ALLOW_NET = process.allowedNodeEnvironmentFlags.has('--allow-net') ? ' --allow-net' : '';
+
 // npm without a terminal: stdin is closed, so npm cannot fall back to its
 // interactive or web authentication prompt. The one-time code reaches npm in
 // its environment, never its arguments, and a failure carries npm's error code
 // only, never its output or arguments. With `confine`, npm may write only
 // inside that folder: Node's permission model refuses any other write. These
 // NODE_OPTIONS replace the caller's, so nothing in them can widen the folder.
-function quietNpm(args, { otp, timeout = 60_000, mutation = false, cwd, confine } = {}) {
+// `env` adds variables for this one command. npm's dry run only warns when it
+// has no credentials: with `needsLogin` that is the ENEEDAUTH of a real run.
+function quietNpm(args, { otp, timeout = 60_000, mutation = false, cwd, confine, env: extra = {}, needsLogin = false } = {}) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     key.toLowerCase() !== 'npm_config_otp' && (!mutation || key.toLowerCase() !== 'npm_config_fetch_retries')));
   // A 429 must reach the scheduler immediately, before another write starts.
   // npm's default retry delays would outlast this wrapper's timeout.
   if (mutation) env.npm_config_fetch_retries = '0';
   if (otp) env.npm_config_otp = otp;
-  if (confine) env.NODE_OPTIONS = `--permission --allow-fs-read=* --allow-fs-write=${JSON.stringify(confine)}`;
+  if (confine) env.NODE_OPTIONS = `--permission --allow-fs-read=* --allow-fs-write=${JSON.stringify(confine)}${ALLOW_NET}`;
+  Object.assign(env, extra);
   return new Promise((resolve, reject) => {
     const child = spawn('npm', args, { stdio: ['ignore', 'pipe', 'pipe'], env, cwd });
     let stdout = '', stderr = '', timedOut = false;
@@ -88,8 +97,9 @@ function quietNpm(args, { otp, timeout = 60_000, mutation = false, cwd, confine 
     child.on('error', error => { clearTimeout(timer); reject(Object.assign(new Error('npm did not start'), { code: error.code })); });
     child.on('close', (status, signal) => {
       clearTimeout(timer);
-      if (status === 0) return resolve(stdout);
-      const code = timedOut ? 'ETIMEDOUT' : signal ?? /npm (?:error|ERR!) code (\S+)/.exec(stderr)?.[1];
+      const loggedOut = needsLogin && status === 0 && /requires you to be logged in/.test(stderr);
+      if (status === 0 && !loggedOut) return resolve(stdout);
+      const code = timedOut ? 'ETIMEDOUT' : loggedOut ? 'ENEEDAUTH' : signal ?? /npm (?:error|ERR!) code (\S+)/.exec(stderr)?.[1];
       reject(Object.assign(new Error(`npm failed${code ? ` (${code})` : ''}`), { code }));
     });
   });
@@ -221,7 +231,9 @@ export async function preparedRelease({
   askOtp = process.stdin.isTTY ? promptOtp : null, parallel = 8, settle = 4_000,
   gitRunner = (cmd, args) => run(cmd, args, { cwd: rootDir }),
   log = console.log, prepareEvidence = prepareReleaseEvidence,
-  staged = false, stager = npmStage(registry, quietNpm),
+  // `trusted`: staged from CI, without a login (stage-trusted.mjs). `complete`:
+  // a staged dry run that fails when a package is neither staged nor published.
+  staged = false, trusted = false, complete = false, stager = (trusted ? npmTrustedStage : npmStage)(registry, quietNpm),
 }) {
   assert.ok(['publish', 'promote'].includes(mode));
   validateRegistry(registry);
@@ -231,6 +243,7 @@ export async function preparedRelease({
     assert.equal(mode, 'publish', '--staged applies to publish-prepared only');
     assert.ok(!NODE_CHANNELS.includes(tags[0]), `A staged release cannot carry the ${tags[0]} tag: nodes update from it, and npm approves each staged version on its own, so a partial approval could expose a package before its dependencies. Stage with canary, then move ${tags[0]} with release:promote once every version is published`);
   }
+  if (trusted) assert.ok(staged && tags[0] === TRUSTED_CHANNEL, `CI stages with the ${TRUSTED_CHANNEL} tag only`);
   if (mode === 'promote' || tags.some(channel => ['latest', 'mainnet'].includes(channel))) {
     assert.ok(typeof evidenceFile === 'string' && evidenceFile, 'release decision file is required for promotion');
   }
@@ -253,8 +266,8 @@ export async function preparedRelease({
     evidence?.recheckLocalIntegrity();
   };
   // Staging takes no one-time code: `otp` is never passed on.
-  if (staged) return stagePrepared({ state, order: publicationOrder(manifest), edges: internalEdges(manifest), channel: tags[0],
-    bundle, version: expected.version, dryRun, npm: stager, readTags, recheck, log });
+  if (staged) return (trusted ? stageTrusted : stagePrepared)({ state, order: publicationOrder(manifest), edges: internalEdges(manifest), channel: tags[0],
+    bundle, version: expected.version, packageSetDigest: manifest.packageSetDigest, dryRun, complete, npm: stager, readTags, recheck, log });
   const existing = new Set(state.filter(s => s.exists).map(s => s.pkg.name));
   const operations = publicationOrder(manifest).filter(pkg => !existing.has(pkg.name)).flatMap(pkg => tags.map(channel => ({
     pkg, channel, tarball: path.join(bundle, pkg.tarball),

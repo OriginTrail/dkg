@@ -78,20 +78,61 @@ Keep the generated devnet report with the release notes. If this gate fails, fix
 
 ## 5) Canary tagging workflow
 
-Create and push the canary/prerelease tag from the devnet-validated `main` commit. Tags **must be signed** (`git tag -s`): the `release:verify-tag` publish preflight in §6a rejects any tag without a PGP/SSH signature block, so an unsigned `git tag -a` tag cannot be published — it fails the release run at the first step.
+Create and push the canary/prerelease tag from the devnet-validated `main` commit. Certify that commit first (§6a). Tags **must be signed** (`git tag -s`), with a key your GitHub account has as a signing key: the staging workflow (§6b) asks GitHub to verify the signature and stages nothing for a tag that is unsigned or that GitHub can't verify.
 
 ```bash
 git tag -s v10.0.0-canary.1 -m "DKG v10.0.0 canary 1"
 git push origin v10.0.0-canary.1
 ```
 
-## 6) Publishing to npm (fully manual)
+Pushing a `vX.Y.Z` tag starts the staging workflow. For a prerelease tag like this one, start it by hand (§6b).
 
-npm publishing is **fully manual**. There is **no automated npm-publish or tag-triggered release workflow**: npm's mandatory 2FA/OTP makes token-based CI publishing unworkable, and the old GitHub Release workflow was removed so the repository does not carry two competing release paths. Everything below is done by a maintainer from a clean checkout of the signed tag.
+## 6) Publishing to npm
+
+CI certifies the packages of a release and stages them on npm. A staged version is not public until a maintainer approves it on npmjs.com, and a maintainer moves every dist-tag that nodes update from. In order:
+
+1. **Certify** the candidate in CI and fetch the certified packages (§6a). The release decision (§6a.1) and every later step use exactly those bytes.
+2. **Stage** them by pushing the signed tag: the *Stage npm packages* workflow stages the packages certified for the tagged commit, with the dist-tag `canary` (§6b).
+3. **Approve** them on npmjs.com, after comparing what npm holds with the certified packages (§6b).
+4. **Promote** the release: move `testnet`, and later `latest` and `mainnet` (§6b.2).
+
+CI holds no npm token. npm lets the workflow stage and nothing else (§6b.1): publishing, approving and moving a dist-tag all need a maintainer's second factor. A maintainer runs the `pnpm release:*` commands below from a clean checkout of the release commit.
 
 ### 6a) Prepare and certify immutable package bytes
 
-Use Node 22 and the repository-pinned pnpm. Docker must be available. Day-to-day
+A release uses the packages CI certified for the commit its tag will name. Once
+that commit is final and pushed, run `package-certification.yml` for it. When the
+run has passed, after about 15 minutes, fetch its packages into a new directory
+outside the checkout, and keep that directory with the release evidence:
+
+```bash
+COMMIT=<full commit SHA>
+VERSION=X.Y.Z
+gh workflow run package-certification.yml --repo OriginTrail/dkg \
+  --ref <branch at that commit> -f candidate="$COMMIT"
+# When the run has passed:
+CERTIFIED=<new directory>
+pnpm release:fetch-certified --commit "$COMMIT" --out "$CERTIFIED"
+BUNDLE="$CERTIFIED/package-set"
+ATTEMPT="$CERTIFIED/package-attempt"
+pnpm release:verify-package-certificate --bundle "$BUNDLE" --certificate "$ATTEMPT/receipt.json" \
+  --commit "$COMMIT" --version "$VERSION" --profile installed-local-rdf-v1
+```
+
+`--ref` has to be a branch or tag at that very commit: only a run that took the
+workflow itself from the release commit counts. A push to `main` starts one for
+the pushed commit. After a merge that is the merge commit, so if the tag names the
+release branch's last commit, start a run for that one as shown.
+
+Every build records its time, so two runs for one commit give different bytes.
+Certify a candidate once, then test, tag and promote what that run produced. If
+several runs certified the commit, `--run RUN_ID` picks one, here and when
+staging (§6b). GitHub keeps the packages for 14 days, so push the tag within
+that time.
+
+The rest of this section describes what certification does, and how to rehearse
+it locally. A release never uses a rehearsal's packages. Use Node 22 and the
+repository-pinned pnpm. Docker must be available. Day-to-day
 implementation PRs target `testnet-canary` per `.github/CONTRIBUTING.md`; real
 release authorization still requires the signed tag on `main` described above.
 A local rehearsal uses the candidate's **existing version**, without a tag,
@@ -213,8 +254,8 @@ uploaded for 14 days, including evidence from failed attempts, with no npm
 credentials or publication. A failed run marks that commit's certification check
 as failed; it does not undo the merge or automatically promote a release.
 
-Maintainers can also dispatch a manual rehearsal for a full candidate SHA once
-the workflow reaches the default branch. The workflow does not run on unrelated
+Maintainers dispatch it for the full SHA of a release candidate, as shown at the
+start of this section. The workflow does not run on unrelated
 PRs. Both automatic and manual runs use the selected SHA consistently for checkout,
 certification, verification and artifact naming. This post-merge check does not
 change the immutable planner, required checks or branch protections.
@@ -308,28 +349,153 @@ proven detectors and explicitly unresolved incident gaps before the human releas
 decision. Archive the decision, package bundle/certificate and raw campaign
 records with the release; credentials and OTPs must not enter those artifacts.
 
-### 6b) Publish the same bytes, verify the registry, then promote manually
+### 6b) Stage from CI, compare, then approve on npmjs.com
 
-After the existing devnet gate and signed-tag policy are satisfied, use the same
-bundle/receipt. A real publication requires `v$VERSION` to resolve to exactly
-`$COMMIT`, be signature-bearing and unchanged on origin, and be reachable from
-`origin/main`. Local preparation/certification does not require registry existence.
-Post-publication integrity checks are separate, so the gate is not circular.
+After the devnet gate, with the release on `main` and its commit certified, push
+the signed tag (§5). That starts the *Stage npm packages* workflow
+(`stage-npm-packages.yml`). Once it has passed, compare what npm holds, approve
+it, and verify the publication, all with the packages fetched in §6a:
 
 ```bash
-# Dry run still verifies bytes, certificate, authorization and registry metadata.
-pnpm release:publish-prepared --bundle "$BUNDLE" --certificate "$ATTEMPT/receipt.json" \
-  --commit "$COMMIT" --version "$VERSION" --profile installed-local-rdf-v1 \
-  --tag "v$VERSION" --dist-tag canary --dry-run
-# Repeat without --dry-run when authorized. npm can prompt for OTP; alternatively
-# provide NPM_CONFIG_OTP in the maintainer's environment. Logs never echo it.
-pnpm release:publish-prepared --bundle "$BUNDLE" --certificate "$ATTEMPT/receipt.json" \
-  --commit "$COMMIT" --version "$VERSION" --profile installed-local-rdf-v1 \
-  --tag "v$VERSION" --dist-tag canary
+# The run the tag started. Its summary page lists every version it staged.
+gh run list --repo OriginTrail/dkg --workflow stage-npm-packages.yml --limit 3
+gh run watch RUN_ID --repo OriginTrail/dkg --exit-status
+
+npm --version   # 11.15.0 or newer; otherwise npm install --global npm@11
+npm whoami      # the maintainer account that approves the packages
+# Downloads every staged copy and compares it with the certified tarball. Reads only.
+pnpm release:verify-staged --bundle "$BUNDLE" --certificate "$ATTEMPT/receipt.json" \
+  --commit "$COMMIT" --version "$VERSION" --profile installed-local-rdf-v1 --tag "v$VERSION"
+
+# Approve exactly the versions it lists on npmjs.com. Then run it again until it
+# reports "Every package is published", and verify what the registry serves:
 pnpm release:verify-published --bundle "$BUNDLE" --commit "$COMMIT" --version "$VERSION" \
   --profile installed-local-rdf-v1 --tags canary
-# Promotion reads every package's dist-tags first, then asks for one npm
-# one-time code (typing is hidden) and moves every remaining tag with it.
+```
+
+**Approve** only after `release:verify-staged` has passed. Open **Staged
+Packages** in the npmjs.com account settings, choose **Add to batch** on each
+version the command listed (npmjs.com shows the same name, version, `canary` tag
+and shasum), check that the **Batched** list holds exactly those, choose
+**Approve (N)**, then **Approve packages**, and answer the one 2FA challenge.
+Approve stays off while a selected version is still validating. If npmjs.com
+takes fewer versions in one batch, approve them in several, in the order listed,
+which puts dependencies first.
+
+npm approves each version of a batch on its own and does not roll back the ones
+that succeeded, so a batch can end partly published; `release:verify-staged` then
+names every published package whose internal dependency is not published yet. For
+that reason nothing is staged with a tag nodes update from (`latest`, `dev`,
+`beta`, `next`, `mainnet` and `testnet`): packages are staged with `canary`, and
+`release:promote` moves the others once all are published.
+
+**What the workflow does.** Its two jobs keep npm rights away from everything
+that installs packages:
+
+- `verify` has no OIDC permission. It requires `v$VERSION` to be signed with a
+  signature GitHub verifies, unmoved on origin and reachable from `origin/main`.
+  It downloads the packages that `package-certification.yml` certified for
+  exactly the tagged commit, checks them against their receipt and against the
+  policy it derives from the tagged source, and checks the integrity of every
+  version npm already has. It hands on nothing but the digest of the package set.
+- `stage` runs in the `npm-staging` environment and is the only job that can
+  request an OIDC token, which npm exchanges for a short-lived one that can only
+  stage. It builds and installs nothing. It checks the tag again, downloads the
+  certified packages itself, requires the digest `verify` checked and verifies
+  receipt and tarballs again. It then has npm rehearse every package
+  (`npm stage publish --dry-run`), so a missing trusted publisher shows before
+  anything is staged, and stages the exact tarballs with `canary`, dependencies
+  first.
+
+npm's short-lived token can't read what npm holds staged. CI therefore compares
+the integrity of the bytes npm read from disk, and `release:verify-staged`, which
+uses a maintainer's npm login, downloads each staged copy (`npm stage download`)
+and compares its size, SHA-256, integrity and tag. It also stops when a package
+is neither staged nor published. A copy that differs names the stage id to
+reject. npm names the file it downloads after the archive's own name and version,
+so that download runs under Node's permission model, with npm allowed to write
+only inside a fresh scratch folder: an archive whose name or version leads
+elsewhere fails there with `ERR_ACCESS_DENIED` and writes nothing. Failures carry
+npm's error code at most, never its output.
+
+**When a run stops,** nothing it staged is public. Run the failed job again
+(`gh run rerun RUN_ID --failed`), for example once a certification run that was
+still going has passed: it passes over what is published, what npm already holds
+and what npm is still processing after an approval, and stages the rest. A
+same-version integrity mismatch in the registry stops every run. To start a new
+run for a tag, also for a prerelease tag, or to name the certification run:
+
+```bash
+gh workflow run stage-npm-packages.yml --repo OriginTrail/dkg --ref "v$VERSION" -f certification-run=RUN_ID
+```
+
+`-f certification-run` is only needed when several runs certified the tagged
+commit. If the workflow can't stage a release at all, for example because GitHub
+no longer keeps the packages or because a package is new to npm and can't have a
+trusted publisher yet, stage the same `$BUNDLE` from a terminal with an npm
+login. The command makes the same checks, compares each copy right after staging
+it, and stages only what is missing; then continue as above:
+
+```bash
+pnpm release:publish-prepared --bundle "$BUNDLE" --certificate "$ATTEMPT/receipt.json" \
+  --commit "$COMMIT" --version "$VERSION" --profile installed-local-rdf-v1 \
+  --tag "v$VERSION" --dist-tag canary --staged   # add --dry-run to see the plan
+```
+
+A staged version keeps the tag it was staged with; to change it, reject the
+version and stage it again. Staging a package name npm has never seen also
+publishes a public `0.0.0-stage` placeholder version of it.
+
+Source cleanliness includes comparing every tracked file with its Git blob in the
+claimed commit, independently of index flags and content filters. Preparation also
+checks that tracked contents remain unchanged through building and packing. Ignored
+generated outputs remain permitted.
+
+### 6b.1) One-time settings for staging from CI
+
+These are made once by a maintainer, not by the workflow.
+
+On npm, every public package needs a trusted publisher
+(`node scripts/release-packages.mjs list` prints the names). On npmjs.com it is
+in the package's settings: GitHub Actions, organization `OriginTrail`, repository
+`dkg`, workflow `stage-npm-packages.yml`, environment `npm-staging`, with `npm
+publish` and dist-tag changes left off, since staging is always allowed. npm does
+not check these values when they are saved. The same from a terminal, with npm
+11.15.0 or newer (choose to skip further 2FA prompts for five minutes when npm
+asks):
+
+```bash
+for package in $(node scripts/release-packages.mjs list); do
+  npm trust github "$package" --repo OriginTrail/dkg --file stage-npm-packages.yml \
+    --env npm-staging --allow-stage-publish --yes
+  sleep 2
+done
+```
+
+A new trusted publisher expires unless its first publish succeeds within two
+days. npm does not say whether staging alone counts, so create them shortly
+before the first release that uses the workflow, and approve that release within
+those two days. An expired one can't be used or edited: delete it and create it
+again (`npm trust list PACKAGE` shows its ID, `npm trust revoke PACKAGE --id ID`
+deletes it). A package has to exist on npm first: stage the first release of a new
+one from a terminal, then add its trusted publisher.
+
+On GitHub:
+
+- Create the environment `npm-staging` before the first tag, limited to tags
+  that match `v*`. It needs no secret. Without it GitHub creates one with no
+  protection on the first run. Required approvers are optional: npm's approval
+  comes later in any case.
+- Add a tag ruleset for `v*` that lets only release maintainers create, move or
+  delete those tags. A tagged commit brings its own copy of the workflow, so
+  whoever can push such a tag can stage packages. They still could not publish
+  any: that takes the approval on npmjs.com.
+
+### 6b.2) Promote
+
+```bash
+# Reads every package's dist-tags first, then asks for one npm one-time code
+# (typing is hidden) and moves every remaining tag with it.
 # --otp or NPM_CONFIG_OTP skips the question; --dry-run shows the plan only.
 pnpm release:promote --bundle "$BUNDLE" --certificate "$ATTEMPT/receipt.json" \
   --commit "$COMMIT" --version "$VERSION" --profile installed-local-rdf-v1 \
@@ -344,18 +510,6 @@ comprehensive devnet, testnet or mainnet acceptance. This profile does not certi
 crash durability, previous-version upgrades, multi-peer sharing, every platform,
 or distributed/network readiness.
 
-Source cleanliness includes comparing every tracked file with its Git blob in the
-claimed commit, independently of index flags and content filters. Preparation also
-checks that tracked contents remain unchanged through building and packing. Ignored
-generated outputs remain permitted.
-
-Publication passes the exact manifest-bound tarball paths to npm, never workspace
-directories. Before its first mutation it verifies every existing registry
-version's `dist.integrity`; a matching version can be reused after partial
-publication, but a same-version integrity mismatch aborts the entire operation.
-Publication orders internal runtime dependencies before their consumers, so an
-exposed CLI tag never depends on candidate packages still awaiting publication.
-Cycles fail before mutation. Dry-run and execution use the same ordered plan.
 Promotion requires all versions to exist with matching integrity before its first
 tag update. It then reads every package's dist-tags and plans only the tags not on
 the version yet, reporting how many already are. Only after those reads does it
@@ -369,81 +523,17 @@ fail with E409 Conflict). On a stale code (EOTP) or a rate limit (E429) no new w
 starts, and the command reports what moved and what to do: take a fresh code, or
 wait about ten minutes. It then reads the registry again and lists every tag still
 not on the version, because npm has accepted tag writes before that never showed.
-Both paths recheck package/evidence bytes immediately before mutation.
-Cross-package changes are **not atomic**: failures report exact completed/reused
-packages and tags, and re-running promotion after the complete integrity preflight
-moves only the tags still missing. Dry-run performs reads only, asks for no code
-and never prints OTPs or registry credentials. The supported wrapper cannot prevent
-a credential holder bypassing it with direct npm commands.
 
-### 6b.1) Staged publication: one npm approval for every package
-
-A direct `publish-prepared` run needs npm's second factor once per package. With
-`--staged` the same command uses npm staged publishing instead: `npm stage publish`
-puts each certified tarball in the registry as a staged version, which is not
-public until a maintainer approves it and needs no one-time code, and npmjs.com
-approves up to 100 staged versions, one per package, with one 2FA challenge.
-Staging needs npm 11.15.0 or newer on Node 22.14.0 or newer; the command checks
-both versions before anything else. It takes no `--otp`, so leave
-`NPM_CONFIG_OTP` unset.
-
-```bash
-npm --version   # 11.15.0 or newer; otherwise npm install --global npm@11
-npm whoami      # the maintainer account that approves the batch
-# Dry run: the same preflight as a direct publish, plus what npm already holds staged.
-pnpm release:publish-prepared --bundle "$BUNDLE" --certificate "$ATTEMPT/receipt.json" \
-  --commit "$COMMIT" --version "$VERSION" --profile installed-local-rdf-v1 \
-  --tag "v$VERSION" --dist-tag canary --staged --dry-run
-# Stage every unpublished package; the run ends with the versions to approve.
-pnpm release:publish-prepared --bundle "$BUNDLE" --certificate "$ATTEMPT/receipt.json" \
-  --commit "$COMMIT" --version "$VERSION" --profile installed-local-rdf-v1 \
-  --tag "v$VERSION" --dist-tag canary --staged
-# After approving them on npmjs.com, run the staged command again until it reports
-# "Every package is published", then verify as after a direct publish.
-pnpm release:verify-published --bundle "$BUNDLE" --commit "$COMMIT" --version "$VERSION" \
-  --profile installed-local-rdf-v1 --tags canary
-```
-
-To approve, open **Staged Packages** in the npmjs.com account settings, choose
-**Add to batch** on each version the command listed (npmjs.com shows the same
-name, version, `canary` tag and shasum), check that the **Batched** list holds
-exactly those, choose **Approve (N)**, then **Approve packages**, and answer the
-one 2FA challenge. Approve stays off while a selected version is still
-validating. npm is rolling batch approval out gradually; if the account does not
-offer it yet, approve the versions one at a time in the order listed, which puts
-dependencies first, or reject them and publish directly as above.
-
-A staged run keeps every check of a direct publish: the certificate, signed-tag
-and ancestry preflight, the integrity check of every existing registry version,
-the recheck of package and evidence bytes just before the first write,
-dependency order, and the identity of each tarball before and after its
-`npm stage publish`. It also downloads each staged copy (`npm stage download`)
-and compares its size, SHA-256 and integrity with the certified tarball, and its
-tag with the requested one, both for copies staged by an earlier run and right
-after staging. npm names the file it downloads after the archive's own name and
-version, so that download runs under Node's permission model, with npm allowed to
-write only inside a fresh scratch folder: an archive whose name or version leads
-elsewhere fails there with `ERR_ACCESS_DENIED` and writes nothing. A copy that
-differs, or fails that way, stops the run before anything more is staged and
-names the stage id to reject. Each run reuses what is published, checks again
-what is staged, leaves alone a version whose approval is still processing (the
-tag is on it, but npm does not show the version yet), and stages only the rest,
-so after a failure or a partial approval the same command runs again. Failures
-carry npm's error code at most, never its output.
-
-npm approves each version of a batch on its own and does not roll back the ones
-that succeeded, so a batch can end partly published; the next run names every
-published package whose internal dependency is not published yet. For that
-reason `--staged` refuses the tags nodes update from (`latest`, `dev`, `beta`,
-`next`, `mainnet` and `testnet`): stage with `canary`, and move the others with
-`release:promote` once `verify-published --tags canary` passes. A staged version
-keeps the tag it was staged with; to change it, reject the version and run the
-command again. Staging a package name npm has never seen also publishes a public
-`0.0.0-stage` placeholder version of it.
+Staging and promotion both recheck package and evidence bytes immediately before
+their first write. Cross-package changes are **not atomic**: failures report exact
+completed/reused packages and tags, and re-running promotion after the complete
+integrity preflight moves only the tags still missing. Dry-run performs reads only,
+asks for no code and never prints OTPs or registry credentials. The supported
+wrapper cannot prevent a credential holder bypassing it with direct npm commands.
 
 ### 6c) Create the GitHub Release (manual)
 
-Because there is no tag-triggered release workflow, make the Release by hand from the signed tag. **This section owns GitHub Release note generation.** The notes are the matching `CHANGELOG.md` section copied *verbatim* — including its `### Upgrading from <PRIOR>` matrix, if §10 put one there — with only fixed metadata added around it. Do not reword, reorder, or drop bullets while assembling; if the notes need to say something the CHANGELOG does not, fix the CHANGELOG first so the two cannot drift.
+The staging workflow does not create the GitHub Release, so make it by hand from the signed tag. **This section owns GitHub Release note generation.** The notes are the matching `CHANGELOG.md` section copied *verbatim* — including its `### Upgrading from <PRIOR>` matrix, if §10 put one there — with only fixed metadata added around it. Do not reword, reorder, or drop bullets while assembling; if the notes need to say something the CHANGELOG does not, fix the CHANGELOG first so the two cannot drift.
 
 Assemble `notes.md` as:
 

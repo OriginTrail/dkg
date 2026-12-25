@@ -15,7 +15,7 @@ export const STAGE_NPM = '11.15.0';
 // which confines each download (see `download` below).
 export const STAGE_NODE = '22.14.0';
 const BATCH_LIMIT = 100;
-const STAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const STAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // npm approves each version of a batch on its own, so a failure can leave a
 // consumer published before its dependency. A stage therefore never carries a
 // tag nodes update from: `latest`, `dev`, `beta` and `next` by default
@@ -23,7 +23,7 @@ const STAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
 // network/*.json. release:promote moves those once every version is published.
 export const NODE_CHANNELS = Object.freeze(['latest', 'dev', 'beta', 'next', 'mainnet', 'testnet']);
 
-const identity = pkg => ({ size: pkg.size, sha256: pkg.sha256, integrity: pkg.integrity });
+export const identity = pkg => ({ size: pkg.size, sha256: pkg.sha256, integrity: pkg.integrity });
 function atLeast(version, floor) {
   const parse = text => /^(\d+)\.(\d+)\.(\d+)/.exec(text)?.slice(1).map(Number);
   const [have, need] = [parse(version), parse(floor)];
@@ -59,7 +59,7 @@ export function npmStage(registry, run) {
 }
 
 // Only npm's error code, never npm's output.
-async function npmStep(failure, step) {
+export async function npmStep(failure, step) {
   try { return await step(); }
   catch (error) {
     const code = typeof error?.code === 'string' ? error.code : undefined;
@@ -70,7 +70,7 @@ async function npmStep(failure, step) {
 // npm answers E404 for the dist-tags of a name the registry does not have yet:
 // a package new in this release has no tags and is staged like the rest. Any
 // other failure stops the run before anything is staged.
-async function tagsOf(readTags, pkg) {
+export async function tagsOf(readTags, pkg) {
   try { return await readTags(pkg); }
   catch (error) { if (error?.code === 'E404') return {}; throw error; }
 }
@@ -103,13 +103,14 @@ async function checkStaged(npm, pkg, item, channel) {
       return saved.length === 1 && isDeepStrictEqual(fileIdentity(path.join(directory, saved[0])), identity(pkg));
     } finally { fs.rmSync(directory, { recursive: true, force: true }); }
   }).catch(error => {
+    if (error.code === 'E404') throw new Error(`${error.message}: npm can take a few minutes to offer a new copy, so try again then`);
     if (error.code !== 'ERR_ACCESS_DENIED') throw error;
     throw new Error(`${error.message}: npm tried to write outside the download folder, as an archive whose name or version leads elsewhere makes it do. Do not approve it: ${reject}`);
   });
   assert.ok(certified, `The staged ${at} (${item.id}) is not the certified tarball. Do not approve it: ${reject}`);
 }
 
-function report({ status, awaitingApproval, processing, stranded }, { channel, version, log }) {
+function report({ status, dryRun, awaitingApproval, processing, stranded }, { channel, version, log }) {
   for (const { package: name, dependency } of stranded) log(`${name}@${version} is published, but its dependency ${dependency}@${version} is not: installs of ${name}@${version} fail until it is`);
   for (const name of processing) log(`${name}@${version} has the ${channel} tag, but npm does not show the version yet: an approval is still processing. Run the same command again in a few minutes`);
   if (status === 'published') log(`Every package is published at ${version} with the certified bytes`);
@@ -117,7 +118,21 @@ function report({ status, awaitingApproval, processing, stranded }, { channel, v
   const count = awaitingApproval.length === 1 ? '1 staged version' : `${awaitingApproval.length} staged versions`;
   log(`${count} with the ${channel} tag ${awaitingApproval.length === 1 ? 'awaits' : 'await'} approval; npm holds the certified tarball of each:`);
   for (const item of awaitingApproval) log(`  ${item.package}@${item.version}  stage ${item.stageId}  shasum ${item.shasum}${item.status ? `  (${item.status})` : ''}`);
-  log(`Approve them as one batch on npmjs.com: open Staged Packages in your account settings, choose Add to batch on each version above (Approve stays off while one is validating), check that the Batched list shows exactly these, choose Approve (${awaitingApproval.length}), then Approve packages, and answer the one 2FA challenge. Then run the same command again: it confirms what is published and stages only what is left.`);
+  log(`Approve them as one batch on npmjs.com: open Staged Packages in your account settings, choose Add to batch on each version above (Approve stays off while one is validating), check that the Batched list shows exactly these, choose Approve (${awaitingApproval.length}), then Approve packages, and answer the one 2FA challenge. Then run the same command again: it confirms what is published${dryRun ? '' : ' and stages only what is left'}.`);
+}
+
+export async function requireStagingTools(npm) {
+  assert.ok(atLeast(npm.node, STAGE_NODE), `Staged publishing needs Node.js ${STAGE_NODE} or newer, and this is ${npm.node}. Use a newer Node.js 22, then run the same command again`);
+  const npmVersion = await npmStep('npm did not report its version', () => npm.version());
+  assert.ok(atLeast(npmVersion, STAGE_NPM), `Staged publishing needs npm ${STAGE_NPM} or newer, and this npm is ${npmVersion}. Install a newer one (for example npm install --global npm@11), then run the same command again`);
+}
+
+// What is published already, and what is left to stage, dependencies first.
+export function splitPublished(state, order) {
+  const published = new Set(state.filter(s => s.exists).map(s => s.pkg.name));
+  const pending = order.filter(pkg => !published.has(pkg.name));
+  assert.ok(pending.length <= BATCH_LIMIT, `npm approves at most ${BATCH_LIMIT} staged versions in one batch, and ${pending.length} are unpublished`);
+  return { published, pending };
 }
 
 // Every read comes first: the npm version, then each unpublished package's
@@ -125,13 +140,11 @@ function report({ status, awaitingApproval, processing, stranded }, { channel, v
 // still processing. `recheck` then verifies the certificate and evidence again,
 // and the remaining packages are staged in dependency order, each checked like
 // a staged copy right after. Nothing is published until it is approved.
-export async function stagePrepared({ state, order, edges, channel, bundle, version, dryRun, npm, readTags, recheck, log }) {
-  assert.ok(atLeast(npm.node, STAGE_NODE), `Staged publishing needs Node.js ${STAGE_NODE} or newer, and this is ${npm.node}. Use a newer Node.js 22, then run the same command again`);
-  const npmVersion = await npmStep('npm did not report its version', () => npm.version());
-  assert.ok(atLeast(npmVersion, STAGE_NPM), `Staged publishing needs npm ${STAGE_NPM} or newer, and this npm is ${npmVersion}. Install a newer one (for example npm install --global npm@11), then run the same command again`);
-  const published = new Set(state.filter(s => s.exists).map(s => s.pkg.name));
-  const pending = order.filter(pkg => !published.has(pkg.name));
-  assert.ok(pending.length <= BATCH_LIMIT, `npm approves at most ${BATCH_LIMIT} staged versions in one batch, and ${pending.length} are unpublished`);
+// `complete` (verify-staged) stops instead when a package is left to stage, so
+// nobody is told to approve part of a release.
+export async function stagePrepared({ state, order, edges, channel, bundle, version, dryRun, complete, npm, readTags, recheck, log }) {
+  await requireStagingTools(npm);
+  const { published, pending } = splitPublished(state, order);
   const awaiting = [], processing = [], toStage = [];
   for (const pkg of pending) {
     const item = await stagedCopy(npm, pkg, log);
@@ -141,6 +154,7 @@ export async function stagePrepared({ state, order, edges, channel, bundle, vers
     } else if ((await tagsOf(readTags, pkg))?.[channel] === pkg.version) processing.push(pkg);
     else toStage.push(pkg);
   }
+  assert.ok(!complete || toStage.length === 0, `Approve nothing yet: npm holds no copy, staged or published, of ${toStage.map(pkg => `${pkg.name}@${pkg.version}`).join(', ')}. Stage them first (run the staging workflow again for the release tag), then run the same command again`);
   await recheck();
   const describe = pkg => ({ package: pkg.name, tag: channel });
   const progress = { mode: 'publish', staged: true, dryRun, reused: state.filter(s => s.exists).map(s => s.pkg.name), completed: [], planned: toStage.map(describe) };
