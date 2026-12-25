@@ -276,8 +276,8 @@
       "about": "RFC-64 recovery harness: shares and published assets of a private graph" },
     { "id": "rfc64-cp3-private-provider-failover", "pnpm": "test:m3:rfc64-private-provider-failover", "network": "none", "minutes": 6,
       "about": "RFC-64 recovery harness: a second provider takes over from one that stops" },
-    { "id": "marketplace-flows", "inARow": true, "minutes": 18,
-      "about": "A seller, its buyers and their settlement, plan changes, added funds, a new price and a pause. Moves the chain's clock over three epochs, so it is the last one" }
+    { "id": "marketplace-flows", "inARow": true, "minutes": 22,
+      "about": "A seller, its buyers and their settlement, streamed calls and calls with tools, a contract replaced in the middle of an epoch, plan changes, added funds, a new price and a pause. Moves the chain's clock over three epochs, so it is the last one" }
   ],
   "elsewhere": {
     "devnet/query-catalog-kamstrup/run.mjs": "Needs the query catalog and the helper scripts of another repository next to this one (KAMSTRUP_ROOT), which the workflow doesn't have. Start it by hand with pnpm test:devnet:kamstrup-query-catalog.",
