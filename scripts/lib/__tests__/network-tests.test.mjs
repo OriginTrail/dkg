@@ -298,7 +298,7 @@ test('the summary command fails the run when a job left no result or did not end
   assert.match(fs.readFileSync(path.join(dir, 'summary.md'), 'utf8'), /1 of 2 did not pass/);
 });
 
-test('the job in a row runs the comprehensive suites as a local run does, then the extras, and keeps a result of every suite', (t) => {
+test('the job in a row runs the comprehensive suites, the extras on the same network, then the upgrade that replaces it, and keeps a result of every suite', (t) => {
   const dir = temporary(t), work = path.join(dir, 'work'), out = path.join(dir, 'out');
   for (const file of ['package.json', 'devnet/suites.json', 'scripts/devnet-network-job.sh', 'scripts/devnet-network-job.mjs',
     ...['devnet-suites', 'network-logs', 'network-report'].map((name) => `scripts/lib/qa/${name}.mjs`)]) {
@@ -322,7 +322,9 @@ env REPO_ROOT=/r DEVNET_DIR=/d API_PORT_BASE=1 RESULTS=/x SOAK_RECIPIENT_API=u S
   delete env.DEVNET_DIR;
   const run = spawnSync('bash', [path.join(dir, 'scripts/devnet-network-job.sh'), 'run'], { env, encoding: 'utf8' });
   assert.equal(run.status, 1, 'a failed extra fails the job');
-  assert.deepEqual(run.stdout.match(/selection=\[.*\]/g), ['selection=[]', 'selection=[ka-lifecycle-cli core-peers-features marketplace-flows]']);
+  assert.deepEqual(run.stdout.match(/selection=\[.*\]/g), ['selection=[]', 'selection=[ka-lifecycle-cli core-peers-features marketplace-flows]', 'selection=[upgrade-from-previous-release]']);
+  const ranFirst = JSON.parse(fs.readFileSync(path.join(work, 'results/comprehensive/REPORT.json'), 'utf8')).suites.map(({ id }) => id);
+  assert.deepEqual(ranFirst, suites.filter(({ extra, group }) => !extra && group !== 'upgrade').map(({ id }) => id));
   const saved = spawnSync(process.execPath, [path.join(dir, 'scripts/devnet-network-job.mjs'), 'save'], { env, encoding: 'utf8' });
   assert.equal(saved.status, 0, saved.stderr);
   const result = JSON.parse(fs.readFileSync(path.join(out, 'result/all-in-a-row.json'), 'utf8'));
