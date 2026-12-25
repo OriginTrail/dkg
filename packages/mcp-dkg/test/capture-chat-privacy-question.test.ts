@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { OxigraphStore } from '../../storage/dist/index.js';
 import { DKGQueryEngine } from '../../query/src/dkg-query-engine.js';
-import { privacyQuestion, sharingSetting } from '../hooks/capture-chat.mjs';
+import { privacyQuestions, sharingSetting } from '../hooks/capture-chat.mjs';
 
-/** The question the chat capture hook asks before it shares a turn, on the query engine itself. */
+/** The questions the chat capture hook asks before it shares a turn, on the query engine itself. */
 const ID = 'chat-privacy', ROOT = `did:dkg:context-graph:${ID}`;
 const ME = '0x1111111111111111111111111111111111111111', OTHER = '0x2222222222222222222222222222222222222222';
 const CHAT = 'http://dkg.io/ontology/chat/';
@@ -23,10 +23,11 @@ const turnIn = (graph: string) => put(graph, TURN, `${CHAT}inSession`, SESSION);
 const flagIn = (graph: string, value: string) => put(graph, SESSION, `${CHAT}privacy`, `"${value}"`);
 
 async function ask(options: Record<string, unknown> = {}) {
-  const { sparql, ...question } = privacyQuestion(SESSION, TURN);
-  const { bindings } = await new DKGQueryEngine(store).query(sparql, {
-    contextGraphId: ID, subGraphName: 'chat', draftAccess: { kind: 'owners', owners: [ME] }, ...question, ...options });
-  return sharingSetting(bindings).setting;
+  const engine = new DKGQueryEngine(store);
+  // As the node does for its caller: the caller's drafts only, also in the working-memory view.
+  const answers = await Promise.all(privacyQuestions(SESSION, TURN).map(({ sparql, ...question }) => engine.query(sparql, {
+    contextGraphId: ID, subGraphName: 'chat', draftAccess: { kind: 'owners', owners: [ME] }, agentAddress: ME, ...question, ...options })));
+  return sharingSetting(answers.map(({ bindings }) => bindings)).setting;
 }
 
 it('finds the flag of the session in the caller\'s drafts', async () => {
@@ -35,6 +36,20 @@ it('finds the flag of the session in the caller\'s drafts', async () => {
   expect(await ask()).toBe('share');
   await flagIn(draft(ME, 3), 'private');
   expect(await ask()).toBe('private');
+});
+
+it('finds a flag in a draft that the records of the project do not name', async () => {
+  await turnIn(draft(ME, 2));
+  await flagIn(draft(ME, 2), 'team');
+  await store.insert([{ graph: draft(ME, 3), subject: SESSION, predicate: `${CHAT}privacy`, object: '"private"' }]);
+  expect(await ask()).toBe('private');
+});
+
+it('leaves the drafts of other agents alone', async () => {
+  await turnIn(draft(ME, 2));
+  await flagIn(draft(ME, 2), 'team');
+  await flagIn(draft(OTHER, 1), 'private');
+  expect(await ask()).toBe('share');
 });
 
 it('finds a flag in shared memory and in published data', async () => {
