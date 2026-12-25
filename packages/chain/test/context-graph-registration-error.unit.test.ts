@@ -26,6 +26,8 @@ describe('Context Graph registration failure classification', () => {
 
   it.each([
     new Error('unknown submission outcome'),
+    // The nonce may be used by the registration itself: a second one would pay the deposit again.
+    Object.assign(new Error('nonce has already been used'), { code: 'NONCE_EXPIRED' }),
     new ChainRpcTransportError('RPC_RECEIPT_LOOKUP_FAILED', 'receipt unavailable', {
       txHash: `0x${'cd'.repeat(32)}`,
     }),
