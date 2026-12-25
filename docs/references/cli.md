@@ -177,7 +177,8 @@ A public graph that isn't registered on chain needs the settings its owner
 signed. The node asks the nodes it is connected to. From 10.2.7, if none of them
 has the settings, it finds the owner's node by the wallet address at the start of
 the graph id, connects to it and asks it. If that fails too, the command says
-whether the owner's node is unknown, can't be reached or has no such settings.
+whether the owner's node is unknown, can't be reached or gave no settings, and what
+to do. Such an answer can take about a minute.
 
 Core nodes temporarily retain automatic subscription for newly discovered
 graphs because they are responsible for Storage ACK custody and the independent

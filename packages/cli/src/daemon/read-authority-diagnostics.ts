@@ -46,14 +46,15 @@ export function decodeReadAuthorityAttribution(err: unknown): ContextGraphReadAu
 
 /**
  * The answer to a subscribe that got the settings signed by the graph's owner
- * neither from a connected node nor from the owner's own. It never says
- * whether the graph exists: a private one gets the same words as a name
- * nobody uses.
+ * neither from a connected node nor from the owner's own. It leaves out the
+ * graph's name and the nodes that were asked. `mcp-dkg join` shows about 159
+ * characters of it, so the advice has to come before that.
  */
 const OWNER_SEARCH_MESSAGES: ReadonlyMap<string, string> = new Map([
-  ['owner-node-unknown', "Context Graph read authority is temporarily unavailable: no connected node has the settings signed by the graph's owner, and this node doesn't know the owner's node yet. Check the graph id, make sure the owner's node is online, and try again in a minute."],
-  ['owner-node-unreachable', "Context Graph read authority is temporarily unavailable: no connected node has the settings signed by the graph's owner, and the owner's node could not be reached. Make sure the owner's node is online, and try again in a minute."],
-  ['owner-node-without-settings', "Context Graph read authority is temporarily unavailable: the node of the graph's owner was asked and gave no signed settings for this graph. Check the graph id, and ask the owner whether the graph is public."],
+  ['owner-is-this-node', 'The graph id starts with a wallet of this node, which has no public graph with that name. Check the id.'],
+  ['owner-node-unknown', "No connected node has this graph's settings; its owner's node isn't known yet. Check the id and that the node is online. Try again soon; it may take hours."],
+  ['owner-node-unreachable', "No connected node has this graph's settings; its owner's node could not be reached. Make sure it is online and try again in a minute."],
+  ['owner-node-without-settings', "The owner's node gave no settings for this graph. Try again in a minute. If that doesn't help, check the id and ask the owner whether the graph is public."],
 ]);
 
 export function ownerSearchMessage(attribution: ContextGraphReadAuthorityAttribution): string | undefined {

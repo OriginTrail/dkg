@@ -9,25 +9,31 @@
  *
  * Only for a call that a local user waits for: the id is free text, and this
  * may dial. The bounds:
- *  - at most two nodes of the wallet a call ({@link ownerNodesByWallet}), and
- *    only nodes that the registry lists, so a made-up wallet causes no dial;
+ *  - at most two nodes of the wallet a call, and only nodes that the registry
+ *    lists ({@link listedNodesOfWallet}), so a made-up wallet causes no dial;
  *  - {@link OWNER_SEARCH_CONNECT_TIMEOUT_MS} for the connections of one call;
  *  - a node that could not be reached is not dialled again for a minute, for
- *    any graph and by any path (`GRAPH_OWNER_RETRY_AFTER_MS`), a node that was
- *    reached stays connected, and calls at the same time share one dial.
+ *    any graph and by any path (`GRAPH_OWNER_RETRY_AFTER_MS`), one that was
+ *    reached is not dialled while it is connected (through a relay that is
+ *    about half an hour), and calls at the same time share one dial.
  * A registry entry is the listed node's own word. It only decides who is
  * asked: the settings carry the owner's signature, whoever hands them over.
  */
 
 import { isBoundedOperationTimeoutError, runBoundedOperation, throwIfOperationAborted } from './bounded-operation.js';
 import type { DKGAgent } from './dkg-agent.js';
-import { ownerNodesByWallet } from './sub-graph-lookup-peers.js';
+import { listedNodesOfWallet, SUB_GRAPH_RESOLUTION_MAX_OWNER_NODES } from './sub-graph-lookup-peers.js';
 import { connectToGraphOwner } from './swm/relay-only-share-routes.js';
 
 /** How long one search may take to connect to the owner's nodes, all of them together. */
 export const OWNER_SEARCH_CONNECT_TIMEOUT_MS = 10_000;
-/** With less than this left no connection is started: a failed one keeps the node from being dialled for a while. */
-export const OWNER_SEARCH_CONNECT_MIN_MS = 3_000;
+/**
+ * With less than this left no connection is started. One without a known
+ * address looks for it for up to 5 seconds before it tries a relay, so a
+ * shorter one fails for a node that can be reached, and a failed one keeps the
+ * node from being dialled for a while. The next call then starts with it.
+ */
+export const OWNER_SEARCH_CONNECT_MIN_MS = 8_000;
 /**
  * How long a search waits for the agent phonebook when this node knows no node
  * of the owner (an Edge keeps none and fetches it on demand). The fetch has
@@ -36,11 +42,12 @@ export const OWNER_SEARCH_CONNECT_MIN_MS = 3_000;
 export const OWNER_SEARCH_PHONEBOOK_WAIT_MS = 5_000;
 
 /**
- * Why the owner's node did not give the settings: the agent registry lists no
- * current node for the owner's wallet; no listed node could be reached, now or
- * less than a minute ago; or one was asked and gave none for the graph.
+ * Why the owner's node did not give the settings: the owner's wallet is one of
+ * this node's, and no other node is listed for it; the agent registry lists no
+ * current node for the wallet; no listed node could be reached, now or less
+ * than a minute ago; or one was asked and gave none, whatever its reason.
  */
-const OWNER_SEARCH_MISSES = ['owner-node-unknown', 'owner-node-unreachable', 'owner-node-without-settings'] as const;
+const OWNER_SEARCH_MISSES = ['owner-is-this-node', 'owner-node-unknown', 'owner-node-unreachable', 'owner-node-without-settings'] as const;
 export type OwnerSearchMiss = (typeof OWNER_SEARCH_MISSES)[number];
 
 export function isOwnerSearchMiss(outcome: string): outcome is OwnerSearchMiss {
@@ -60,22 +67,28 @@ export interface OwnerSearchInput {
 /** Throws only when the caller's signal ends the search, or when `ask` does. */
 export async function askOwnerNodesForSeed(agent: DKGAgent, input: OwnerSearchInput): Promise<'fetched' | OwnerSearchMiss> {
   const signal = input.signal ?? new AbortController().signal;
-  let nodes = await ownerNodesByWallet(agent, input.ownerAddress, signal);
-  if (nodes.length === 0) {
+  let listed = await listedNodesOfWallet(agent, input.ownerAddress, signal);
+  if (listed.length === 0) {
+    // Fetching the registry for a wallet of this node would only use up the pause between fetches.
+    if (agent.hasLocalAgent(input.ownerAddress)) return 'owner-is-this-node';
     await waitForPhonebook(agent, input.ownerAddress, signal);
-    nodes = await ownerNodesByWallet(agent, input.ownerAddress, signal);
+    listed = await listedNodesOfWallet(agent, input.ownerAddress, signal);
   }
-  if (nodes.length === 0) return 'owner-node-unknown';
+  if (listed.length === 0) return 'owner-node-unknown';
 
+  // Neither a node that was asked already nor one that just failed takes the place of another.
+  const nodes = agent.graphOwnerConnectionPortsV1()
+    .inConnectOrder(listed.filter((peerId) => !input.asked.has(peerId)))
+    .slice(0, SUB_GRAPH_RESOLUTION_MAX_OWNER_NODES);
   const until = Date.now() + OWNER_SEARCH_CONNECT_TIMEOUT_MS;
-  let reachedOne = false;
-  for (const peerId of agent.graphOwnerConnectionPortsV1().inConnectOrder(nodes)) {
+  let askedOne = listed.some((peerId) => input.asked.has(peerId));
+  for (const peerId of nodes) {
     throwIfOperationAborted(signal);
     if (!await reach(agent, input.contextGraphId, peerId, until - Date.now())) continue;
-    reachedOne = true;
-    if (!input.asked.has(peerId) && await input.ask(peerId)) return 'fetched';
+    askedOne = true;
+    if (await input.ask(peerId)) return 'fetched';
   }
-  return reachedOne ? 'owner-node-without-settings' : 'owner-node-unreachable';
+  return askedOne ? 'owner-node-without-settings' : 'owner-node-unreachable';
 }
 
 async function waitForPhonebook(agent: DKGAgent, ownerAddress: string, signal: AbortSignal): Promise<void> {

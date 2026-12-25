@@ -47,7 +47,7 @@ dkg context-graph info "$CG"
 dkg sync catchup-status "$CG"
 ```
 
-Proceed only after subscription succeeds. For a public graph that isn't registered on chain, B's node needs the settings A signed; from 10.2.7 it finds and connects to A's node by itself, so A's node must be online unless another connected node already has them. If subscribing reports that read authority is temporarily unavailable, follow what the message says about the owner's node; if it doesn't mention the owner, inspect the consumer's chain/metadata health and node logs; do not bypass admission or treat this as an empty graph. Restore the required dependency, then retry subscription. In an isolated 10.0.23 testnet check, subscription was blocked while logs reported unavailable public RPC history; peer replication was not established by that test.
+Proceed only after subscription succeeds. For a public graph that isn't registered on chain, B's node needs the settings A signed; from 10.2.7 it finds and connects to A's node by itself, so A's node must be online unless another connected node already has them. If subscribing is refused with a 503, follow what the message says about the owner's node; if it says that read authority is temporarily unavailable and doesn't mention the owner, inspect the consumer's chain/metadata health and node logs; do not bypass admission or treat this as an empty graph. Restore the required dependency, then retry subscription. In an isolated 10.0.23 testnet check, subscription was blocked while logs reported unavailable public RPC history; peer replication was not established by that test.
 
 Wait for supported catch-up to settle before querying. A missing catch-up job does not prove completion.
 

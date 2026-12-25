@@ -413,7 +413,7 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
         signal,
       });
       if (outcome !== 'fetched') {
-        this.log.info(
+        this.log.debug(
           createOperationContext('system'),
           `RFC-64 unregistered authority seed for ${contextGraphId}: none of ${asked.size} connected peer(s) `
           + `served it, nor did a node of the graph's owner (${outcome})`,

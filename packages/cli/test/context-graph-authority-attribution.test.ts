@@ -85,9 +85,10 @@ describe('subscription authority refusal attribution (#2843)', () => {
   });
 
   it.each([
-    ['owner-node-unknown', /doesn't know the owner's node yet\. Check the graph id, make sure the owner's node is online, and try again/],
-    ['owner-node-unreachable', /the owner's node could not be reached\. Make sure the owner's node is online, and try again/],
-    ['owner-node-without-settings', /gave no signed settings for this graph\. Check the graph id, and ask the owner whether the graph is public/],
+    ['owner-is-this-node', /^The graph id starts with a wallet of this node, which has no public graph with that name\. Check the id\.$/],
+    ['owner-node-unknown', /its owner's node isn't known yet\. Check the id and that the node is online\. Try again soon; it may take hours\.$/],
+    ['owner-node-unreachable', /its owner's node could not be reached\. Make sure it is online and try again in a minute\.$/],
+    ['owner-node-without-settings', /^The owner's node gave no settings .*Try again in a minute\..*check the id and ask the owner whether the graph is public\.$/],
     ['anything-else', /; retry once chain and metadata access recover\.$/],
   ])('says what came of looking for the owner\'s node: %s', async (ownerSearch, sentence) => {
     const { res, headers, agent } = await invoke('subscribe', { ...decision, reason: 'finalized-name-absence-unaccepted', ownerSearch });
@@ -95,8 +96,11 @@ describe('subscription authority refusal attribution (#2843)', () => {
     expect(headers['retry-after']).toBe('3');
     const { error, ...rest } = JSON.parse(res.body);
     expect(rest).toEqual({ code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', retryable: true });
-    expect(error).toMatch(/^Context Graph read authority is temporarily unavailable/);
     expect(error).toMatch(sentence);
+    // `mcp-dkg join` cuts the line at 200 characters, and the advice stands last.
+    if (ownerSearch.startsWith('owner-')) {
+      expect(`POST /api/context-graph/subscribe → 503: ${error}`.length).toBeLessThanOrEqual(200);
+    }
     expect(res.body).not.toContain(GRAPH);
     expect(agent.subscribeToContextGraph).not.toHaveBeenCalled();
   });

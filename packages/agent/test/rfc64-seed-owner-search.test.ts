@@ -46,6 +46,7 @@ const SELF = '12D3KooWSelf';
 const CORES = ['12D3KooWCore1', '12D3KooWCore2'];
 const OWNER_NODE = '12D3KooWOwner';
 const SECOND_OWNER_NODE = '12D3KooWOwnerTwo';
+const THIRD_OWNER_NODE = '12D3KooWOwnerThree';
 
 const mintSeed = () => mintRfc64UnregisteredReplicaAuthoritySeedV1({
   networkId: NETWORK_ID, contextGraphId: GRAPH, ownerAddress: OWNER,
@@ -74,6 +75,10 @@ interface NodeOptions {
   readonly holders?: readonly string[];
   /** Peers a dial to never ends. */
   readonly offline?: readonly string[];
+  /** How long a dial to a peer takes, and whether it then fails. */
+  readonly dials?: Readonly<Record<string, { readonly ms: number; readonly fails?: boolean }>>;
+  /** Wallets of this node. */
+  readonly ownWallets?: readonly string[];
   /** What the fetch of the agent phonebook does. */
   readonly phonebook?: (list: (entry: Quad[]) => Promise<void>) => Promise<unknown>;
 }
@@ -114,9 +119,13 @@ async function subscribingNode(options: NodeOptions = {}) {
     subscribedContextGraphs: new Map(),
     graphOwnerConnectionPortsV1: PublishMethods.prototype.graphOwnerConnectionPortsV1,
     ensureAgentsInOnDemandPhonebook: phonebookFetch,
+    hasLocalAgent: (wallet: string) => options.ownWallets?.includes(wallet) === true,
     ensurePeerConnected: async (peerId: string) => {
       dialled.push(peerId);
       if (options.offline?.includes(peerId) === true) await new Promise(() => undefined);
+      const dial = options.dials?.[peerId];
+      if (dial !== undefined) await new Promise((resolve) => { setTimeout(resolve, dial.ms); });
+      if (dial?.fails === true) throw new Error('no address answers');
       connections.push({ toString: () => peerId });
     },
     readRfc64UnregisteredAuthoritySeedV1: async ({ contextGraphId }: { contextGraphId: string }) => stored.get(contextGraphId) ?? null,
@@ -149,12 +158,22 @@ async function subscribingNode(options: NodeOptions = {}) {
     )
   );
   return {
-    dialled, asked, stored, phonebookFetch, seed,
+    dialled, asked, stored, phonebookFetch, seed, log: agent.log,
     /** The admission of POST /api/context-graph/subscribe. */
     subscribe: (contextGraphId: string = GRAPH) => admission(contextGraphId, true),
     /** The same admission read by a caller nobody waits for. */
     backgroundRead: () => admission(GRAPH),
   };
+}
+
+/** Fake time that also ends a connection's own limit: an `AbortSignal.timeout`, which fake time does not reach. */
+function useFakeTime(): void {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+    const limit = new AbortController();
+    setTimeout(() => limit.abort(new DOMException('timed out', 'TimeoutError')), ms);
+    return limit.signal;
+  });
 }
 
 describe('subscribing to a public graph that is not registered on chain', () => {
@@ -188,7 +207,7 @@ describe('subscribing to a public graph that is not registered on chain', () => 
 
   it('asks the second node of the owner when the first one does not have the settings', async () => {
     const node = await subscribingNode({
-      registry: [ownerEntry(OWNER_NODE, 1), ownerEntry(SECOND_OWNER_NODE, 60), ownerEntry('12D3KooWOwnerThree', 120)],
+      registry: [ownerEntry(OWNER_NODE, 1), ownerEntry(SECOND_OWNER_NODE, 60), ownerEntry(THIRD_OWNER_NODE, 120)],
       holders: [SECOND_OWNER_NODE],
     });
 
@@ -196,17 +215,96 @@ describe('subscribing to a public graph that is not registered on chain', () => 
     expect(node.dialled).toEqual([OWNER_NODE, SECOND_OWNER_NODE]);
   });
 
-  it('dials two nodes at most in a call, and none again for more names under the same wallet', async () => {
+  it('goes on to a third node of the owner when the two connected ones were asked already', async () => {
     const node = await subscribingNode({
-      registry: [ownerEntry(OWNER_NODE, 1), ownerEntry(SECOND_OWNER_NODE, 60), ownerEntry('12D3KooWOwnerThree', 120)],
+      connected: [OWNER_NODE, SECOND_OWNER_NODE],
+      registry: [ownerEntry(OWNER_NODE, 1), ownerEntry(SECOND_OWNER_NODE, 60), ownerEntry(THIRD_OWNER_NODE, 120)],
+      holders: [THIRD_OWNER_NODE],
     });
 
+    await expect(node.subscribe()).resolves.toMatchObject({ outcome: 'allowed', source: 'rfc64-public' });
+    expect(node.dialled).toEqual([THIRD_OWNER_NODE]);
+    expect([...node.asked].sort()).toEqual([OWNER_NODE, SECOND_OWNER_NODE, THIRD_OWNER_NODE].sort());
+  });
+
+  it('says that the owner\'s node gave no settings when every listed one was asked already', async () => {
+    const node = await subscribingNode({ connected: [OWNER_NODE], registry: [ownerEntry(OWNER_NODE)] });
+
+    await expect(node.subscribe()).resolves.toMatchObject({ outcome: 'unavailable', ownerSearch: 'owner-node-without-settings' });
+    expect(node.asked).toEqual([OWNER_NODE]);
+    expect(node.dialled).toEqual([]);
+    expect(node.phonebookFetch).not.toHaveBeenCalled();
+  });
+
+  it('starts the next call with the node that a slow first one left no time for', async () => {
+    useFakeTime();
+    const node = await subscribingNode({
+      registry: [ownerEntry(OWNER_NODE, 1), ownerEntry(SECOND_OWNER_NODE, 60)],
+      holders: [SECOND_OWNER_NODE],
+      dials: { [OWNER_NODE]: { ms: 6_500, fails: true }, [SECOND_OWNER_NODE]: { ms: 6_000 } },
+    });
+
+    const first = node.subscribe();
+    await vi.waitFor(() => expect(node.dialled).toEqual([OWNER_NODE]), { timeout: 5_000 });
+    await vi.advanceTimersByTimeAsync(OWNER_SEARCH_CONNECT_TIMEOUT_MS);
+    await expect(first).resolves.toMatchObject({ outcome: 'unavailable', ownerSearch: 'owner-node-unreachable' });
+    // 3.5 of the 10 seconds were left: the second node was not tried, so it does not count as failed.
+    expect(node.dialled).toEqual([OWNER_NODE]);
+
+    const second = node.subscribe();
+    await vi.waitFor(() => expect(node.dialled).toEqual([OWNER_NODE, SECOND_OWNER_NODE]), { timeout: 5_000 });
+    await vi.advanceTimersByTimeAsync(6_000);
+    await expect(second).resolves.toMatchObject({ outcome: 'allowed', source: 'rfc64-public' });
+  });
+
+  it('goes on to a third node of the owner when two could not be reached', async () => {
+    const node = await subscribingNode({
+      registry: [ownerEntry(OWNER_NODE, 1), ownerEntry(SECOND_OWNER_NODE, 60), ownerEntry(THIRD_OWNER_NODE, 120)],
+      holders: [THIRD_OWNER_NODE],
+      dials: { [OWNER_NODE]: { ms: 1, fails: true }, [SECOND_OWNER_NODE]: { ms: 1, fails: true } },
+    });
+
+    await expect(node.subscribe()).resolves.toMatchObject({ outcome: 'unavailable', ownerSearch: 'owner-node-unreachable' });
+    await expect(node.subscribe()).resolves.toMatchObject({ outcome: 'allowed' });
+    expect(node.dialled).toEqual([OWNER_NODE, SECOND_OWNER_NODE, THIRD_OWNER_NODE]);
+  });
+
+  it('fetches no registry for a wallet of this node, and still asks another node of that wallet', async () => {
+    const alone = await subscribingNode({ ownWallets: [OWNER], registry: [ownerEntry(SELF)] });
+    await expect(alone.subscribe()).resolves.toMatchObject({ outcome: 'unavailable', ownerSearch: 'owner-is-this-node' });
+    expect(alone.phonebookFetch).not.toHaveBeenCalled();
+    expect(alone.dialled).toEqual([]);
+
+    const two = await subscribingNode({
+      ownWallets: [OWNER], registry: [ownerEntry(SELF), ownerEntry(OWNER_NODE)], holders: [OWNER_NODE],
+    });
+    await expect(two.subscribe()).resolves.toMatchObject({ outcome: 'allowed' });
+    expect(two.dialled).toEqual([OWNER_NODE]);
+  });
+
+  it('keeps the name of a graph it found no settings for out of the log', async () => {
+    const node = await subscribingNode({ registry: [ownerEntry(OWNER_NODE)] });
+
+    await node.subscribe();
+    const lines = (level: 'info' | 'warn' | 'debug') => node.log[level].mock.calls.map((call: unknown[]) => String(call[1]));
+    expect([...lines('info'), ...lines('warn')].filter((line) => line.includes(GRAPH))).toEqual([]);
+    expect(lines('debug')).toContainEqual(expect.stringContaining('(owner-node-without-settings)'));
+  });
+
+  it('dials two nodes at most in a call, and none again for more names under the same wallet', async () => {
+    const node = await subscribingNode({
+      registry: [ownerEntry(OWNER_NODE, 1), ownerEntry(SECOND_OWNER_NODE, 60), ownerEntry(THIRD_OWNER_NODE, 120)],
+    });
+
+    const dialled: number[] = [];
     for (const name of ['made-up-1', 'made-up-2', 'made-up-3']) {
       await expect(node.subscribe(`${OWNER}/${name}`)).resolves.toMatchObject({
         outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted', ownerSearch: 'owner-node-without-settings',
       });
+      dialled.push(node.dialled.length);
     }
-    expect(node.dialled).toEqual([OWNER_NODE, SECOND_OWNER_NODE]);
+    expect(dialled).toEqual([2, 3, 3]);
+    expect(node.dialled).toEqual([OWNER_NODE, SECOND_OWNER_NODE, THIRD_OWNER_NODE]);
   });
 
   it('dials nobody for a made-up wallet and says that the owner\'s node is not known', async () => {
@@ -226,13 +324,7 @@ describe('subscribing to a public graph that is not registered on chain', () => 
   });
 
   it('shares one dial between calls at the same time and does not repeat it for a minute', async () => {
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-    // The connection's own limit is an `AbortSignal.timeout`, which fake time does not reach.
-    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
-      const limit = new AbortController();
-      setTimeout(() => limit.abort(new DOMException('timed out', 'TimeoutError')), ms);
-      return limit.signal;
-    });
+    useFakeTime();
     const node = await subscribingNode({ registry: [ownerEntry(OWNER_NODE)], offline: [OWNER_NODE] });
     const startedAt = Date.now();
 
