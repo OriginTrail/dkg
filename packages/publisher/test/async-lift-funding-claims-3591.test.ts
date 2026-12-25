@@ -647,6 +647,35 @@ describe('a registration refused for funds before the publication', () => {
     expect(f.signed).toEqual(['funded', 'funded']);
   });
 
+  it('gives ten jobs that wait for the same registration one wait, which doubles only once it is over', async () => {
+    const f = fixture();
+    f.fund('funded', 10_000n);
+    const publisher = f.publisher();
+    await stageKnowledgeAssetShareSnapshot({ store: f.store });
+    const names = Array.from({ length: 10 }, (_, i) => `waiting-${i}`);
+    const jobs: string[] = [];
+    for (const name of names) jobs.push(await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ name })));
+    f.beforeSigning.push(...Array.from({ length: 20 }, () => refusedRegistration('0xNode')));
+    const refuseAll = async () => {
+      const due: Array<number | undefined> = [];
+      for (const _ of jobs) {
+        const refused = await publisher.processNext('funded');
+        expect(refused).toMatchObject({ status: 'failed', failure: { code: 'insufficient_funds' } });
+        due.push(refused?.timestamps.nextRetryAt);
+        f.clock.now += 1;
+      }
+      return due;
+    };
+
+    const first = f.clock.now + WALLET_FUNDING_COOLDOWN_BASE_MS;
+    expect(await refuseAll()).toEqual(jobs.map(() => first));
+    f.clock.now = first;
+    expect(await refuseAll()).toEqual(jobs.map(() => first + 2 * WALLET_FUNDING_COOLDOWN_BASE_MS));
+
+    f.clock.now = first + 2 * WALLET_FUNDING_COOLDOWN_BASE_MS;
+    for (const _ of jobs) expect((await publisher.processNext('funded'))?.status).toBe('finalized');
+  });
+
   it('keeps the job for a shortage of any length, with few attempts, and spends no retry', async () => {
     const f = fixture();
     f.fund('funded', 10_000n);

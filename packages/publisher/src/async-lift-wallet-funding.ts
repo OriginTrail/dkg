@@ -38,7 +38,8 @@
  * The refused transaction need not be the publication: the Context Graph's registration before it is
  * paid by the node's primary wallet, and such a refusal names that wallet. Only the named wallet is
  * kept out then. The wallet that claimed the job goes on claiming, so nothing would hold the job
- * back: its next retry waits as long as the refused wallet does.
+ * back: its next retry waits as long as the refused wallet does. Several jobs can wait for the same
+ * registration, so a refusal during that wait joins it, and only one after it doubles the wait.
  *
  * State is in memory. After a restart a wallet that is still short is refused once more before
  * it is kept out again; the refused job itself keeps its retry schedule in the store.
@@ -75,7 +76,7 @@ interface WalletExclusion {
   /** No claim and no new reading before this. */
   until: number;
   /** The cost the node stated for the refused transaction. */
-  readonly requiredNativeWei?: bigint;
+  requiredNativeWei?: bigint;
   /** Carried by the refusal or read right after it: a later reading above it shows a top-up. */
   balancesAtRefusal?: AsyncLiftWalletBalances;
 }
@@ -137,8 +138,24 @@ export class AsyncLiftWalletFunding {
   recordRefusal(claimedBy: string, error: unknown): number {
     const named = walletNamedByRefusal(error);
     const claimantRefused = named === undefined || named.toLowerCase() === claimedBy.toLowerCase();
-    const until = this.keepOut(claimantRefused ? claimedBy : named, error);
-    return claimantRefused ? 0 : until;
+    if (claimantRefused) {
+      this.keepOut(claimedBy, error);
+      return 0;
+    }
+    return this.joinRunningWait(named, error) ?? this.keepOut(named, error);
+  }
+
+  /**
+   * Another job was refused for a wallet that is waiting already: the same shortage, seen again. The
+   * wait stays as it is, and so do the balances of the first refusal; the highest stated cost counts.
+   * Returns when the wait ends, or `undefined` when none is running.
+   */
+  private joinRunningWait(walletId: string, error: unknown): number | undefined {
+    const running = this.wallets.get(walletId.toLowerCase())?.excluded;
+    if (!running || this.options.now() >= running.until) return undefined;
+    const cost = refusedTransactionCostWei(error);
+    if (cost !== undefined && cost > (running.requiredNativeWei ?? 0n)) running.requiredNativeWei = cost;
+    return running.until;
   }
 
   /** Keep this wallet out of claims for its next wait. Returns when that wait ends. */
