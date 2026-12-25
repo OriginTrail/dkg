@@ -134,6 +134,32 @@ describe('OxigraphStore persistence', () => {
     await slow.close();
   });
 
+  it.each([
+    ['a replaced record', (store: OxigraphStore, graph: string, subject: string, quads: Quad[]) =>
+      store.replaceSubject(graph, subject, quads)],
+    ['a group of assets', (store: OxigraphStore, graph: string, subject: string, quads: Quad[]) =>
+      store.replaceAssetGroup([{ graphUri: 'http://ex.org/data', graphQuads: [], metaGraphUri: graph, metadataSubject: subject, metadataQuads: quads }])],
+  ] as const)('saves %s with neither flush() nor close()', async (_name, replace) => {
+    const path = join(dir, 'store.nq');
+    const [alice] = SAMPLE;
+    const namesOnDisk = async () => {
+      const copy = new OxigraphStore(path, { readOnly: true });
+      try {
+        const result = await copy.query(`SELECT ?name WHERE { GRAPH <${alice.graph}> { <${alice.subject}> ?p ?name } }`);
+        return result.type === 'bindings' ? result.bindings.map((row) => row.name) : [];
+      } finally { await copy.close(); }
+    };
+    const store = new OxigraphStore(path);
+    try {
+      await store.insert(SAMPLE);
+      await store.flush();
+      expect(await namesOnDisk()).toEqual(['"Alice"']);
+
+      await replace(store, alice.graph, alice.subject, [{ ...alice, object: '"Alice B."' }]);
+      await vi.waitFor(async () => expect(await namesOnDisk()).toEqual(['"Alice B."']), { timeout: 2_000 });
+    } finally { await store.close(); }
+  });
+
   it('a corrupt persist file is quarantined and constructor throws loudly', () => {
     const path = join(dir, 'store.nq');
     // Write deliberately invalid N-Quads — Oxigraph's parser will reject.
