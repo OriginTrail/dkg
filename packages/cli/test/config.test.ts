@@ -775,13 +775,13 @@ describe('saveConfig file access', () => {
       await chmod(files.configYamlPath, mode);
       await files.saveConfig({ ...await files.loadConfig(), name: 'first' });
       expect((await stat(files.configPath)).mode & 0o777).toBe(made);
-      // The next save writes config.json in place.
+      // The next save replaces config.json.
       await files.saveConfig({ ...await files.loadConfig(), name: 'second' });
       expect((await files.loadConfig()).name).toBe('second');
     }
   });
 
-  it('writes a config.json that is there in place, with the permissions it has', async () => {
+  it('keeps the permissions of a config.json that is there', async () => {
     const files = new DkgHomeFiles();
     await writeFile(files.configYamlPath, 'nodeRole: core\n');
     await chmod(files.configYamlPath, 0o600);
