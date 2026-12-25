@@ -68,7 +68,7 @@
     { "id": "issue-3251-member-sharing", "group": "issue-3251", "script": "scripts/devnet-test-issue-3251-member-sharing.mjs", "minutes": 15,
       "about": "Every member holds every write in a graph whose members reach only its owner. Adds up to four temporary nodes (7 to 10), so it runs before the probe that adds a node 7 of its own, and before the soak" },
     { "id": "probe-hub-rotation", "group": "rc12-probes", "script": "scripts/devnet-probe-hub-rotation.sh", "skip": "SKIP_PROBES", "minutes": 5,
-      "about": "A contract gets a new address in the Hub and its old one back: nodes publish through whichever is current, and registered graphs stay readable" },
+      "about": "A contract gets a new address in the Hub and its old one back: nodes publish through whichever is current, their later shares still reach every node, and registered graphs stay readable" },
     { "id": "probe-multi-rpc-failover", "group": "rc12-probes", "script": "scripts/devnet-probe-multi-rpc-failover.sh", "skip": "SKIP_PROBES", "minutes": 2,
       "about": "A node whose first RPC endpoint is dead publishes, and still does after the endpoint in use dies while it runs. Adds a node 7 and removes it" },
     { "id": "probe-cg-phonebook", "group": "rc12-probes", "script": "scripts/devnet-probe-cg-phonebook.sh", "skip": "SKIP_PROBES", "minutes": 1,

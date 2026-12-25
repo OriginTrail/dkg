@@ -12,6 +12,9 @@
 #   4. The registered graphs the nodes could read before the first change stay
 #      readable for 180 s after the second (hub-rotation-authority.mjs).
 #   5. A node publishes through the original address again.
+#   6. What those nodes share now still reaches the others. The chain refused
+#      every publish that went to an address the Hub had just given up, and an
+#      asset whose publish was refused must not hold up its author's list.
 #
 # Whatever happens in between, the original address is put back at the end.
 
@@ -79,6 +82,11 @@ else
     fi
     publish_to 1 "$ORIGINAL"
     publish_to 2 "$ORIGINAL"
+    if node "$REPO_ROOT/scripts/lib/qa/share-arrives.mjs" 1 2; then
+      ok "what nodes 1 and 2 share after the refused publishes reaches the other nodes"
+    else
+      fail "a share of node 1 or 2 did not reach every other node"
+    fi
   else
     fail "the Hub is not as it was before the rotation"
   fi
