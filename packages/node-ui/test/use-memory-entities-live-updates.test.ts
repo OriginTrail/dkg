@@ -142,6 +142,28 @@ describe('useMemoryEntities live updates', () => {
     expect(container.querySelector('#probe')?.getAttribute('data-wm')).toBe('2');
   });
 
+  it('calls a layer loading only until it was read once, also when it is empty', async () => {
+    const answer = vi.mocked(fetch).getMockImplementation()!;
+    let release!: () => void;
+    let held = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(fetch).mockImplementation(async (url, init) => { await held; return answer(url, init); });
+    await act(async () => root.render(React.createElement(Probe, { contextGraphId: 'project-a' })));
+    expect(memory.layerStatus.swm).toBe('loading');
+    await act(async () => release()); await flush();
+    expect(memory.layerStatus.swm).toBe('ok');
+
+    held = new Promise<void>(resolve => { release = resolve; });
+    await act(async () => {
+      MockEventSource.instances[0].emit('memory_graph_changed', {
+        contextGraphId: 'project-a', layers: ['wm'], operation: 'assertion_written',
+      });
+      vi.advanceTimersByTime(350);
+    });
+    expect(memory.loading, 'the second read is under way').toBe(true);
+    expect(memory.layerStatus).toEqual({ wm: 'ok', swm: 'ok', vm: 'ok' });
+    await act(async () => release()); await flush();
+  });
+
   it('ignores memory_graph_changed events for other Context Graphs', async () => {
     await act(async () => {
       root.render(React.createElement(Probe, { contextGraphId: 'project-a' }));
