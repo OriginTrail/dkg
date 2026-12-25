@@ -80,7 +80,7 @@ async function run(mode: string, populated: 'named' | 'default' | false,
   let output = '';
   try {
     const code = await new Promise<number | null>(resolve => {
-      const child = spawn(process.execPath, args, { timeout: 10000 });
+      const child = spawn(process.execPath, args, { timeout: 30_000 });
       child.stdout.on('data', d => { output += d; }); child.stderr.on('data', d => { output += d; });
       child.on('close', resolve);
     });

@@ -12,7 +12,7 @@ function measureGrowthInIsolatedProcess() {
     ['--jitless', runner],
     {
       encoding: 'utf8',
-      timeout: 20_000,
+      timeout: 60_000, // it takes 5 s, and several times that on a busy machine
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   )) as { smallMs: number; largeMs: number };
@@ -32,5 +32,5 @@ describe('classifySparqlOperation ReDoS regression', () => {
       `isolated scaling samples: small=${smallMs.toFixed(6)}ms ` +
       `large=${largeMs.toFixed(6)}ms`,
     ).toBeLessThan(10);
-  }, 25_000);
+  }, 70_000);
 });

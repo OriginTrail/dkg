@@ -25,6 +25,7 @@ export async function createPromotionAgentForTest(
   agent.node = { peerId: { toString: () => peerId } };
   agent.store = store;
   agent.publisher = publisher;
+  agent.writeLocks = publisher.writeLocks;
   if (chain) agent.chain = chain;
   agent.log = { warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() };
   agent.prepareAtomicAssertionShare = async () => undefined;

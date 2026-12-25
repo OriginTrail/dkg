@@ -316,6 +316,41 @@ describe('KA async VM publish broadcast progress', () => {
     expect(await publisher.claimNext('wallet-1')).toMatchObject({ jobId });
   });
 
+  it('keeps an update with its transaction while the chain does not show it, and never sends a second one', async () => {
+    const txHash = KA_VM_EXECUTOR_TX_HASH;
+    const sentBy: string[] = [];
+    const lookedUp: string[] = [];
+    const publisher = createPublisher({
+      chainProofResolver: async (lookup) => {
+        lookedUp.push(lookup.txHash);
+        return { status: 'not-found' };
+      },
+      knowledgeAssetVmPublishRecoveryResolver: async () => null,
+      knowledgeAssetVmPublishHandler: {
+        execute: async (input) => {
+          await input.publishOptions.onBeforeBroadcast?.({ txHash, nonce: 23, operationKind: 'update' });
+          sentBy.push(input.walletId);
+          throw new Error('receipt polling timed out after accepted broadcast');
+        },
+      },
+    });
+    await stageShareSnapshot();
+    const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+    await publisher.processNext('wallet-1');
+
+    for (const round of [1, 2]) {
+      expect(await publisher.reconcileTransactions()).toBe(0);
+      expect(await publisher.processNext('wallet-1')).toBeNull();
+      expect(await publisher.processNext('wallet-2')).toBeNull();
+      expect(await publisher.getStatus(jobId)).toMatchObject({
+        status: 'broadcast',
+        broadcast: { txHash, walletId: 'wallet-1', nonce: 23, operationKind: 'update' },
+      });
+      expect(lookedUp).toEqual(Array(round).fill(txHash));
+    }
+    expect(sentBy).toEqual(['wallet-1']);
+  });
+
   it('finalizes confirmed KA broadcast and included jobs only after lifecycle-aware recovery succeeds', async () => {
     const txHash = `0x${'aa'.repeat(32)}` as `0x${string}`;
     const request = kaVmPublishRequest();

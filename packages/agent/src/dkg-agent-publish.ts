@@ -16,7 +16,7 @@ import { tryWithKeyedLocks, assertionLifecycleWriteLockKey, type PromoteExecutio
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
 import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertion-promote-precommit.js';
-import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
+import { clearSharedCopyAfterConfirmedUpdate, retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 
 /**
  * Publish / share write-pipeline extracted from dkg-agent.ts as a mixin
@@ -52,6 +52,7 @@ import { join } from 'node:path';
 import { buildAuthoritativePublicMetaQuads } from './context-graph-public-meta-proof.js';
 
 import { resolveFinalizedAssertionAuthor } from './finalized-assertion-author.js';
+import { catalogShareAuthors, type CatalogShareSealHost } from './catalog-share-author-seal.js';
 
 
 /**
@@ -1535,7 +1536,8 @@ export class PublishMethods extends DKGAgentBase {
     // the UAL, and materializes the exact WM graph; promote moves that graph to
     // SWM and persists the immutable operation snapshot consumed by the queue.
     await withExpiredShareReleased(
-      { publisher: this.publisher, store: this.store, config: this.config, contextGraphId, name: assertionName, agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName },
+      { publisher: this.publisher, store: this.store, config: this.config, contextGraphId, name: assertionName, agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName,
+        finishConfirmedPublish: () => this.finishConfirmedPublish(contextGraphId, assertionName, { agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName }) },
       () => this.publisher.assertionCreate(contextGraphId, assertionName, lifecycleAgentAddress, opts?.subGraphName),
     );
     if (publicQuads.length > 0) {
@@ -2330,6 +2332,19 @@ export class PublishMethods extends DKGAgentBase {
       }
     }
     onPhase?.('broadcast', 'end');
+
+    // The update of a named asset, direct or queued, is cleaned up by its own caller.
+    if (result.status === 'confirmed' && opts?.[INTERNAL_ROOTLESS_UPDATE_ORIGIN] !== true) {
+      await clearSharedCopyAfterConfirmedUpdate(this, publisher, this.log, ctx, {
+        contextGraphId, subGraphName: opts?.subGraphName,
+        sharedMemoryScope: {
+          kind: 'named-lifecycle',
+          identity: { agentAddress: updateScope.agentAddress, kaNumber: BigInt(updateScope.kaNumber) },
+        },
+        kaUal: updateScope.ual, assertionVersion: updateScope.assertionVersion, label: updateScope.ual,
+        confirmed: { publicQuads: canonicalParts.publicQuads, privateMerkleRoot: canonicalPrivateMerkleRoot },
+      });
+    }
 
     return result;
     });
@@ -4049,10 +4064,21 @@ export class PublishMethods extends DKGAgentBase {
     });
   }
 
+  /** What it takes of this agent to look up and keep the author's seal of a catalog share. */
+  catalogShareSealHost(this: DKGAgent): CatalogShareSealHost {
+    return {
+      store: this.store, writeLocks: this.writeLocks, log: this.log,
+      isCuratorOf: (contextGraphId) => this.isCuratorOf(contextGraphId),
+      localAuthors: () => [...(this.defaultAgentAddress ? [this.defaultAgentAddress] : []), ...this.localAgents.keys()],
+      loadSharedQuads: ({ contextGraphId, subGraphName }, scope) =>
+        this._loadSelectedSWMQuads(contextGraphId, 'all', subGraphName, scope),
+    };
+  }
+
   /**
    * GH#1778 — resolve the AUTHOR of a named assertion for VM publish, when the
    * caller may not be the author (a curator publishing a member-shared rootless
-   * KA whose seal was delivered under the member's coordinate by durable sync).
+   * KA whose seal came with the share, by gossip or by the signed catalog).
    * Thin delegate to {@link resolveFinalizedAssertionAuthor}, which owns the
    * store/URI/EVM lookup so it lives beside the coordinate helpers rather than
    * in this publish mixin. See that function for the full resolution rule.
@@ -4094,6 +4120,7 @@ export class PublishMethods extends DKGAgentBase {
       ...(opts.selectedAuthorAgentAddress !== undefined
         ? { selectedAuthorAgentAddress: opts.selectedAuthorAgentAddress }
         : {}),
+      otherAuthors: (only) => catalogShareAuthors(this.catalogShareSealHost(), { contextGraphId, name, subGraphName: opts.subGraphName }, only),
     });
   }
 

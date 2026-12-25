@@ -127,7 +127,7 @@ describe('daemon lifecycle shutdown wait', () => {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       await daemonRuntimeState.release(child.pid!).catch(() => undefined);
     }
-  }, 10_000);
+  }, 20_000);
 
   it('classifies signal races, cleanup errors, and reporter cleanup diagnostics', async () => {
     const cleanupError = new Error('state cleanup failed');

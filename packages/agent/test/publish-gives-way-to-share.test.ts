@@ -4,6 +4,8 @@
  * A publish of a new version and a new share of the same asset can wait for the
  * same fence, and are then released at the same moment. The share is the newer
  * content, so the publish gives way: it stages nothing and can be sent again.
+ * A share that comes later, while the publish waits for the chain, stays when
+ * the publish is confirmed.
  *
  * A real agent, publisher, store, fence and lease, the real promote, and the
  * publish through `update()`. Only the chain's few reads are answered here, and
@@ -31,6 +33,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { finalizeRootlessAssertionForTest } from '../../publisher/test/_helpers/rootless-lifecycle.js';
 import { DKGAgent } from '../src/index.js';
+import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { INTERNAL_QUEUED_UPDATE_OPERATION, INTERNAL_ROOTLESS_UPDATE_ORIGIN } from '../src/internal/vm-update-markers.js';
 import {
   acquireRfc64LegacySwmBoundaryReceiverLeaseV1,
@@ -147,7 +150,7 @@ async function nodeWithSharedVersion() {
     await write(value);
     return share();
   };
-  const publish = async (content: Quad[], queued?: string) => {
+  const publish = async (content: Quad[], queued?: string, byName = true) => {
     const newMerkleRoot = computeFlatKCRootV10(content, []);
     const typed = buildUpdateAuthorAttestationTypedData({
       chainId: 20430n, kav10Address: LIFECYCLE_CONTRACT, kaId: KA_ID, newMerkleRoot, authorAddress: wallet.address, schemeVersion: 1,
@@ -161,7 +164,7 @@ async function nodeWithSharedVersion() {
         schemeVersion: 1,
       },
       accessPolicy: 'public',
-      [INTERNAL_ROOTLESS_UPDATE_ORIGIN]: true,
+      ...(byName ? { [INTERNAL_ROOTLESS_UPDATE_ORIGIN]: true } : {}),
       ...(queued === undefined ? {} : {
         [INTERNAL_QUEUED_UPDATE_OPERATION]: { shareOperationId: queued, publisherPeerId: 'publisher-peer' },
       }),
@@ -186,7 +189,19 @@ async function nodeWithSharedVersion() {
   const old = await write('old');
   const { shareOperationId } = await share();
   waits.share = 0;
-  return { agent, old, oldOperation: shareOperationId!, publish, shareAgain, waiting, shared, chainHalf };
+  /** What a publish by name writes after the chain confirmed it. */
+  const recordAsPublished = async (content: Quad[]) => {
+    await applyPublishedNamedKaVmLifecycle(store, {
+      contextGraphId: CG, agentAddress: AUTHOR, name: NAME, publishedUal: UAL,
+      merkleRoot: ethers.hexlify(computeFlatKCRootV10(content, [])).slice(2), packedKaId: KA_ID,
+    });
+    await publisher.clearSwmShareComplete(CG, NAME, AUTHOR);
+  };
+  const reopen = async () => {
+    await publisher.assertionPullFrom(CG, NAME, AUTHOR, 'swm', { onConflict: 'replace' });
+    return (await publisher.assertionQuery(CG, NAME, AUTHOR)).map(({ object }) => object);
+  };
+  return { agent, old, oldOperation: shareOperationId!, publish, shareAgain, waiting, shared, chainHalf, recordAsPublished, reopen };
 }
 
 describe('a publish and a new share of its asset behind one fence', () => {
@@ -224,4 +239,35 @@ describe('a publish and a new share of its asset behind one fence', () => {
       });
     }
   }
+});
+
+describe('a share that is made while an update waits for the chain', () => {
+  // Both have version 2: until the update is confirmed, nothing counts the number up.
+  it.each([
+    ['keeps other content', 'new', ['"new"']],
+    ['takes away the content that was just confirmed', 'old', []],
+  ])('%s', async (_what, content, left) => {
+    const { publish, shareAgain, shared, chainHalf } = await nodeWithSharedVersion();
+    let duringTheWait: unknown;
+    chainHalf.mockImplementationOnce(async () => {
+      await shareAgain(content);
+      duringTheWait = (await shared()).content;
+      return { status: 'confirmed', kaId: KA_ID, ual: UAL, kaManifest: [] } as never;
+    });
+
+    await expect(publish(quads('old'), undefined, false)).resolves.toMatchObject({ status: 'confirmed' });
+    expect(duringTheWait).toEqual([`"${content}"`]);
+    expect((await shared()).content).toEqual(left);
+  });
+
+  it('can still be opened as a draft once the update is recorded as published', async () => {
+    const { publish, shareAgain, chainHalf, recordAsPublished, reopen } = await nodeWithSharedVersion();
+    chainHalf.mockImplementationOnce(async () => {
+      await shareAgain('new');
+      return { status: 'confirmed', kaId: KA_ID, ual: UAL, kaManifest: [] } as never;
+    });
+    await publish(quads('old'), undefined, false);
+    await recordAsPublished(quads('old'));
+    expect(await reopen()).toEqual(['"new"']);
+  });
 });

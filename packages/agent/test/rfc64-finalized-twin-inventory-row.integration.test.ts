@@ -479,6 +479,32 @@ describe('a member asset that a curator publishes (GH#3134)', () => {
   }, 120_000);
 });
 
+describe('a publish that the chain refuses', () => {
+  it('holds up no later share of its author after its copy took the place of the share', async () => {
+    const receiver = await startAgent('refused-publish-receiver');
+    const author = await startAgent('refused-publish-author', [receiver.peerId]);
+    await connectBothWays(author, receiver);
+    const a = await share(author, 1n, 'asset-a');
+    await whenDelivered(author, receiver);
+
+    // The node confirmed its own publish of A: the head names the copy it confirmed. Nothing else
+    // followed, so the author's row goes on naming the share.
+    await storeSharedCopy(author, a, 'copy-confirmed-for-the-publish');
+
+    const b = await share(author, 2n, 'asset-b');
+    expect(inventoryRows(author)).toEqual([a.kaUal, b.kaUal].sort());
+    expect(projectionRepair(author)).toMatchObject({ outcome: 'reconciled', consecutiveFailures: 0 });
+    // Nothing was wrong with A's row, so no sweep looked at it.
+    expect(healCounts(author)).toBeUndefined();
+    await whenDelivered(author, receiver);
+    expect(memberCatalog(receiver)).toMatchObject({
+      currentCatalogHeadDigest: memberCatalog(author)!.currentCatalogHeadDigest,
+      inventoryRowCount: '2',
+    });
+    expect(await sharedCopy(receiver, b)).toBe(true);
+  }, 120_000);
+});
+
 async function startAgent(name: string, announcementPeers: readonly string[] = []): Promise<DKGAgent> {
   const dataDir = await mkdtemp(join(tmpdir(), `dkg-rfc64-${name}-`));
   tempDirs.push(dataDir);
@@ -609,6 +635,28 @@ async function share(
   });
   if (settle) await agent.awaitInFlightRfc64SwmInventoryObserversV1();
   return Object.freeze({ kaUal: seal.kaUal, assertionVersion: seal.assertionVersion, seal, quads });
+}
+
+/** The asset's shared copy once more, under another operation, which the head names from now on. */
+async function storeSharedCopy(agent: DKGAgent, asset: SharedAssetV1, shareOperationId: string): Promise<void> {
+  const copy = {
+    store: agent.store,
+    graphManager: new GraphManager(agent.store),
+    contextGraphId: CONTEXT_GRAPH_ID,
+    shareOperationId,
+    kaUal: asset.kaUal,
+    assertionVersion: asset.assertionVersion,
+  };
+  await storeKnowledgeAssetOperationPublicQuads({
+    ...copy,
+    quads: asset.quads,
+    privateTripleCount: 0,
+    publisherPeerId: agent.peerId,
+    accessPolicy: 'public',
+    agentAddress: MEMBER,
+    timestamp: new Date(),
+  });
+  await storeKnowledgeAssetWorkspaceHead(copy);
 }
 
 /** The curator's confirmed publication of the member's asset, as the member's node stores it. */

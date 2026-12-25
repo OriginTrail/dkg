@@ -130,6 +130,7 @@ export default defineConfig({
       "test/core-hosted-definition.test.ts",
       // #3421 — a graph's member list is taken only from its curator.
       "test/curator-meta-member-list.test.ts",
+      "test/share-member-list-refresh.test.ts",
       "test/core-hosted-owner-peer-tie.test.ts",
       "test/owner-tie-offer.test.ts",
       "test/fresh-meta-fetch.test.ts",
@@ -170,6 +171,7 @@ export default defineConfig({
       "test/late-publish-record.test.ts",
       "test/late-update-record.test.ts",
       "test/publish-foreign-author-resolution.test.ts",
+      "test/catalog-share-author-seal.test.ts",
       "test/async-vm-publish-seal-control.test.ts",
       "test/finalize-version-after-abandoned-update.test.ts",
       "test/named-ka-vm-lifecycle.test.ts",
@@ -267,6 +269,7 @@ export default defineConfig({
       "test/rs-heal-older-assets-only.test.ts",
       "test/random-sampling-context-graph-resolver.test.ts",
       "test/random-sampling-proof-repair.test.ts",
+      "test/sampled-catalog-repair.test.ts",
       "test/sync-protocol-peer-id.test.ts",
       "test/random-sampling-membership.test.ts",
       "test/random-sampling-handle-compatibility.test.ts",
@@ -280,6 +283,7 @@ export default defineConfig({
       "test/context-graph-registration-refused.test.ts",
       "test/sync-verify-collapsed.test.ts",
       "test/sync-verify-rootless.test.ts",
+      "test/nquads-text-forms.test.ts",
       "test/sync-control-metadata-admission.test.ts",
       "test/sync-responder-per-cgid-meta.test.ts",
       "test/changelog-delta-page.test.ts",
@@ -491,6 +495,9 @@ export default defineConfig({
       "test/sync-requester-bailout.test.ts",
       "test/swm-catchup-peer-selection.test.ts",
       "test/swm-curator-recovery-plan.test.ts",
+      "test/approved-join-owner-pull.test.ts",
+      "test/private-graph-owner-connection.test.ts",
+      "test/private-graph-owner-pulls.test.ts",
       "test/swm-fanout-peer-selection.test.ts",
       "test/publish-literal-size.test.ts",
       "test/verify-batch.test.ts",
@@ -601,6 +608,8 @@ export default defineConfig({
       "test/pending-join-approvals.test.ts",
       // #3366 — a busy store is no verdict on a joining agent's key.
       "test/join-admission-store-busy.test.ts",
+      // An unread member list is no verdict on an invited agent.
+      "test/join-admission-list-unread.test.ts",
       "test/bounded-operation.test.ts",
       "test/store-admission-retry.test.ts",
       "test/private-read-chain-authority.test.ts",
@@ -675,7 +684,10 @@ export default defineConfig({
       "test/recipient-key-collect.test.ts",
       "test/context-graph-cache-invalidating-store-callback.test.ts",
     ],
-    testTimeout: 60_000,
+    // On a fresh Windows runner the first test that starts PowerShell for the file checks took 80 s.
+    testTimeout: process.platform === "win32" ? 240_000 : 120_000,
+    // The usual 10 s are short for a hook that starts a node, on a busy CI machine.
+    hookTimeout: 60_000,
     maxWorkers: 1,
     pool: "forks",
     execArgv: SQLITE_EXEC_ARGV,

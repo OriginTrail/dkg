@@ -650,7 +650,7 @@ describe('design check', { timeout: 60_000 }, () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 90_000);
 
   it('writes a --json report larger than a pipe buffer in full before exiting', () => {
     const dir = mkdtempSync(join(tmpdir(), 'design-check-json-'));

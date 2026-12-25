@@ -6,7 +6,12 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  MemoryLayer,
+  contextGraphMetaUri,
+  createGraphKnowledgeAssetScope,
+  createOperationContext,
   isRfc64LegacySwmBoundaryRetirementInProgressError,
+  knowledgeAssetLayerGraphUri,
   type AuthorCatalogScopeV1,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
@@ -14,12 +19,14 @@ import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import {
   acquireRfc64LegacySwmBoundaryReceiverLeaseV1,
   awaitRfc64LateLegacySwmBoundaryAdmissionV1,
+  hasRfc64LegacySwmBoundaryMarkerV1,
   initializeRfc64LegacySwmBoundaryV1,
   markRfc64LegacySwmRepublishedV1,
   readRfc64LegacySwmBoundaryCountV1,
   retireRfc64LegacySwmAfterFinalizedVmV1,
   rfc64LateLegacySwmCompanionResolverV1,
 } from '../src/rfc64/legacy-swm-boundary-v1.js';
+import { reconcileAfterHeldAsset } from '../src/sync/requester/post-materialization.js';
 
 import {
   assertRfc64LegacySwmPreparationAdmittedV1,
@@ -611,13 +618,13 @@ describe('RFC-64 legacy SWM boundary behind the fence coordinator', () => {
     await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
   });
 
-  async function boundary(waitLimitMs?: number) {
+  async function boundary(waitLimitMs?: number, store = new OxigraphStore()) {
     const root = await mkdtemp(join(tmpdir(), 'dkg-rfc64-legacy-fence-'));
     await chmod(root, 0o700);
     roots.push(root);
     const owner = {};
     const events: Rfc64LegacySwmFenceEventV1[] = [];
-    await initializeRfc64LegacySwmBoundaryV1(owner, root, new OxigraphStore(), {
+    await initializeRfc64LegacySwmBoundaryV1(owner, root, store, {
       ...(waitLimitMs === undefined ? {} : { waitLimitMs }),
       onFenceEvent: (event) => events.push(event),
     });
@@ -698,6 +705,54 @@ describe('RFC-64 legacy SWM boundary behind the fence coordinator', () => {
     // Asked again, there is nothing left of the asset to retire.
     await expect(retireRfc64LegacySwmAfterFinalizedVmV1(owner, BOUNDARY_CG, BOUNDARY_UAL, '1'))
       .resolves.toBe('kept');
+  });
+
+  it('lets the marker of a held asset go once its shared copy is gone, and keeps the marker of a copy that is there', async () => {
+    const store = new OxigraphStore();
+    const { owner, resolver } = await boundary(undefined, store);
+    const graph = (layer: MemoryLayer.SharedWorkingMemory | MemoryLayer.VerifiableMemory) => (
+      knowledgeAssetLayerGraphUri(BOUNDARY_CG, layer, createGraphKnowledgeAssetScope(BOUNDARY_UAL, 2)));
+    const retired: unknown[] = [];
+    const warnings: string[] = [];
+    const held = () => reconcileAfterHeldAsset({
+      store,
+      writeLocks: new Map(),
+      retireFinalizedSwmTwinCandidate: async () => { throw new Error('there is no copy to take away'); },
+      retireLegacySwmAfterVerifiedVmTwin: async (input) => {
+        retired.push(input);
+        await retireRfc64LegacySwmAfterFinalizedVmV1(
+          owner, input.contextGraphId, input.kaUal, String(input.assertionVersion), input.subGraphName,
+        );
+      },
+      hasLegacySwmMarker: (contextGraphId, kaUal) => hasRfc64LegacySwmBoundaryMarkerV1(owner, contextGraphId, kaUal),
+      invalidateListContextGraphsCache: () => undefined,
+      log: { info: () => undefined, warn: (_ctx, line) => { warnings.push(line); } },
+    }, {
+      contextGraphId: BOUNDARY_CG, ual: BOUNDARY_UAL, assertionVersion: 2n,
+      assertionGraph: graph(MemoryLayer.VerifiableMemory), metaGraph: contextGraphMetaUri(BOUNDARY_CG),
+      publicQuadsDigest: `sha256:${'00'.repeat(32)}`,
+      publicTripleCount: 1, privateTripleCount: 0, merkleRootHex: `0x${'00'.repeat(32)}`,
+    }, createOperationContext('sync'));
+    const markers = () => readRfc64LegacySwmBoundaryCountV1(owner, BOUNDARY_CG);
+
+    // Nothing to do for an asset without a marker: that is most of what a node holds.
+    await held();
+    expect(retired).toEqual([]);
+
+    resolver({ contextGraphId: BOUNDARY_CG, kaUal: BOUNDARY_UAL, shareOperationId: 'share', assertionVersion: '2' }).settle(true);
+    const copy = [{
+      subject: 'urn:asset', predicate: 'urn:value', object: '"shared"',
+      graph: graph(MemoryLayer.SharedWorkingMemory),
+    }];
+    await store.insert(copy);
+    await held();
+    expect(markers(), 'the copy is still there').toBe(1);
+
+    await store.delete(copy);
+    await held();
+    expect(warnings).toEqual([]);
+    expect(retired).toHaveLength(2);
+    expect(markers()).toBe(0);
   });
 
   it('retires the marker of an asset while a lease holds another graph', async () => {

@@ -31,6 +31,8 @@ const B: readonly Quad[] = Object.freeze([
   Object.freeze({ subject: 'urn:asset', predicate: 'urn:value', object: '"b"', graph: '' }),
 ]);
 
+const ALLOW_LIST = { accessPolicy: 'allowList' as const, allowedPeers: ['peer-a', 'peer-b'] };
+
 describe('knowledge-asset SWM staging', () => {
   it('atomically accompanies a root stage while leaving named staging unchanged', async () => {
     const store = new OxigraphStore();
@@ -297,6 +299,47 @@ describe('knowledge-asset SWM staging', () => {
     expect(fixture.snapshotStore.putSnapshot).not.toHaveBeenCalled();
     if (externalSnapshots) expect(fixture.snapshotStore.getSnapshot).toHaveBeenCalledOnce();
   });
+
+  it.each([{ accessPolicy: 'public' as const }, { accessPolicy: 'ownerOnly' as const }, ALLOW_LIST])('leaves the head of its own share in place when a direct update carries the same content ($accessPolicy)', async (settings) => {
+    const fixture = await createReusableOperation(settings);
+    const before = await resolveKnowledgeAssetWorkspaceHead(fixture.headInput);
+
+    // A direct update names no access policy.
+    const staged = await fixture.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      ...fixture.input, shareOperationId: 'direct-update', accessPolicy: undefined, allowedPeers: undefined, timestamp: new Date(),
+    });
+
+    expect(await resolveKnowledgeAssetWorkspaceHead(fixture.headInput)).toEqual(before);
+    // The update still has rows of its own, and its reference names them.
+    expect(staged).toEqual({ ...fixture.staged, shareOperationId: 'direct-update' });
+    await expect(resolveKnowledgeAssetOperationPublicQuads({
+      ...fixture.headInput, assertionVersion: VERSION, shareOperationId: 'direct-update',
+    })).resolves.toMatchObject({ publicQuadsDigest: staged.publicQuadsDigest });
+    // With the settings of the share: the head goes over to the update when the share expires.
+    await storeKnowledgeAssetWorkspaceHead({ ...fixture.headInput, assertionVersion: VERSION, shareOperationId: 'direct-update' });
+    expect(await resolveKnowledgeAssetWorkspaceHead(fixture.headInput)).toMatchObject({
+      shareOperationIds: ['direct-update'], access: before!.access,
+    });
+  });
+
+  it.each([
+    { field: 'a newer version', changed: { assertionVersion: '3' } },
+    { field: 'other public content', changed: { quads: B } },
+    { field: 'other private content', changed: { privateMerkleRoot: new Uint8Array(32).fill(9) } },
+    { field: 'another private count', changed: { privateTripleCount: 2 } },
+    { field: 'another peer', changed: { publisherPeerId: 'other-publisher' } },
+    { field: 'another access policy', changed: { accessPolicy: 'public' } },
+    { field: 'another list of peers', shared: ALLOW_LIST, changed: { ...ALLOW_LIST, allowedPeers: ['peer-a'] } },
+  ] satisfies { field: string; shared?: Change; changed: Change }[])(
+    'points the head at a direct update with $field', async ({ shared, changed }: { shared?: Change; changed: Change }) => {
+      const fixture = await createReusableOperation(shared);
+      await fixture.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+        ...fixture.input, shareOperationId: 'direct-update', accessPolicy: undefined, ...changed,
+      });
+      expect(await resolveKnowledgeAssetWorkspaceHead(fixture.headInput))
+        .toMatchObject({ shareOperationIds: ['direct-update'] });
+    },
+  );
 
   it('atomically backfills a root boundary when reusing an unmarked queued intent', async () => {
     const fixture = await createReusableOperation();
@@ -692,6 +735,8 @@ describe('knowledge-asset SWM staging', () => {
     })).resolves.toMatchObject({ shareOperationId });
   });
 });
+
+type Change = Partial<StageKnowledgeAssetSharedWorkingMemoryInputV1>;
 
 async function createReusableOperation(
   overrides: Partial<StageKnowledgeAssetSharedWorkingMemoryInputV1> = {},

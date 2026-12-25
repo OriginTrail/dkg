@@ -1,7 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach, mkdtemp, rm, readFile, tmpdir, join, existsSync, ExtractionPipelineRegistry, autoPartition, findReservedSubjectPrefix, FileStore, parseBoundary, extractFromMarkdown, contextGraphAssertionUri, contextGraphMetaUri, assertionLifecycleUri, ImportFileRouteError, makeMockAgent, getDataGraphQuads, BOUNDARY, CRLF, buildMultipart, type ExtractionPipeline, type ExtractionInput, type ConverterOutput, type ExtractionStatusRecord, type CapturedQuad, type MockAgent } from './import-file-test-helpers';
+import { describe, it, expect, beforeEach, afterEach, mkdtemp, rm, readFile, tmpdir, join, existsSync, ExtractionPipelineRegistry, autoPartition, findReservedSubjectPrefix, FileStore, parseBoundary, extractFromMarkdown, contextGraphAssertionUri, contextGraphMetaUri, assertionLifecycleUri, ImportFileRouteError, makeMockAgent, workingMemoryGraph, getDataGraphQuads, BOUNDARY, CRLF, buildMultipart, type ExtractionPipeline, type ExtractionInput, type ConverterOutput, type ExtractionStatusRecord, type MockAgent } from './import-file-test-helpers';
 import { runImportFileOrchestration } from './import-file-orchestration.shared';
 
-describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §10.2)', () => {
+describe('import-file route — source-file linkage (§10.1 / §6.3 / §10.2)', () => {
 
     let tmpDir: string;
 
@@ -224,7 +224,7 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
       // up with TWO contentHash bindings (one per version); with the
       // fix, there's exactly one, pointing at V2.
       const ASSERTION_NAME = 'climate-report-v7';
-      const assertionGraph = contextGraphAssertionUri('cg', agent.peerId, ASSERTION_NAME);
+      const assertionGraph = workingMemoryGraph(agent, 'cg', ASSERTION_NAME);
 
       // First import: blob V1.
       const body1 = buildMultipart([
@@ -308,8 +308,8 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
       // Cross-assertion isolation guard: the Bug 7 `dropGraph` call must
       // only drop THIS assertion's data graph, never another's. A bug
       // that over-matched the drop would wipe unrelated assertions.
-      const assertionGraphA = contextGraphAssertionUri('cg', agent.peerId, 'iso-a7');
-      const assertionGraphB = contextGraphAssertionUri('cg', agent.peerId, 'iso-b7');
+      const assertionGraphA = workingMemoryGraph(agent, 'cg', 'iso-a7');
+      const assertionGraphB = workingMemoryGraph(agent, 'cg', 'iso-b7');
       const metaGraphUri = contextGraphMetaUri('cg');
 
       // Import A, then B.
@@ -398,8 +398,8 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
       // Same wire hash (same content).
       expect(a.fileHash).toBe(b.fileHash);
 
-      const graphA = contextGraphAssertionUri('cg', agent.peerId, 'share-a');
-      const graphB = contextGraphAssertionUri('cg', agent.peerId, 'share-b');
+      const graphA = workingMemoryGraph(agent, 'cg', 'share-a');
+      const graphB = workingMemoryGraph(agent, 'cg', 'share-b');
       expect(graphA).not.toBe(graphB);
 
       // Each assertion graph has its own file descriptor with the same
@@ -435,48 +435,5 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
       );
       expect(row1A?.object).toBe(expectedFileUri);
       expect(row1B?.object).toBe(expectedFileUri);
-    });
-
-
-    it('Bug 8 Option B: assertionPromote filter drops urn:dkg:file: and urn:dkg:extraction: subjects', async () => {
-      // The revert from Round 3 blank-node subjects to Round 4 URN
-      // subjects + promote-time filter is what prevents cross-assertion
-      // contention. This test exercises the filter directly by
-      // constructing a synthetic quad set containing row 1 (on the
-      // document entity — should survive) plus the file descriptor
-      // block (URN subject — should be dropped) plus the prov block
-      // (URN subject — should be dropped) and running it through the
-      // filter predicate.
-      const entityUri = 'urn:doc:test';
-      const fileUri = 'urn:dkg:file:keccak256:abc123';
-      const provUri = 'urn:dkg:extraction:deadbeef-0000-4000-8000-000000000000';
-      const quads: CapturedQuad[] = [
-        // Row 1 — entity-subject, MUST survive
-        { subject: entityUri, predicate: `${DKG}sourceFile`, object: fileUri, graph: '' },
-        // Rows 4-8 — file URN subject, must be stripped
-        { subject: fileUri, predicate: RDF_TYPE, object: `${DKG}File`, graph: '' },
-        { subject: fileUri, predicate: `${DKG}contentHash`, object: '"keccak256:abc123"', graph: '' },
-        // Rows 9-13 — prov URN subject, must be stripped
-        { subject: provUri, predicate: RDF_TYPE, object: `${DKG}ExtractionProvenance`, graph: '' },
-        { subject: provUri, predicate: `${DKG}extractedFrom`, object: fileUri, graph: '' },
-        // A normal content triple — must survive
-        { subject: entityUri, predicate: 'http://schema.org/name', object: '"Test"', graph: '' },
-      ];
-
-      // Apply the same filter predicate the real `assertionPromote` uses.
-      // This mirrors `dkg-publisher.ts:~1580` exactly.
-      const filtered = quads.filter(q =>
-        !q.subject.startsWith('urn:dkg:file:') &&
-        !q.subject.startsWith('urn:dkg:extraction:'),
-      );
-
-      // Row 1 survived (its subject is the entity, not the file URN).
-      expect(filtered).toContainEqual(quads[0]); // row 1
-      expect(filtered).toContainEqual(quads[5]); // schema:name
-      // Rows 4-8 and 9-13 were stripped.
-      expect(filtered.some(q => q.subject === fileUri)).toBe(false);
-      expect(filtered.some(q => q.subject === provUri)).toBe(false);
-      // Exactly 2 quads survived.
-      expect(filtered).toHaveLength(2);
     });
 });

@@ -151,6 +151,35 @@ describe('EVMChainAdapter KA scalar update context', () => {
     ]);
   });
 
+  // KnowledgeAssetsLifecycle._validateTokenAmount: the growth costs
+  // floor(ask * bytes * epochs / 1024), and an extra payment of zero is refused.
+  // Here a byte costs a quarter of the smallest unit (ask 128, two epochs left).
+  it.each([
+    { grownBy: 1n, extra: 1n },
+    { grownBy: 3n, extra: 1n },
+    { grownBy: 4n, extra: 1n },
+    { grownBy: 7n, extra: 1n },
+    { grownBy: 8n, extra: 2n },
+  ])('quotes the least extra payment the contract takes for growth by $grownBy bytes', async ({ grownBy, extra }) => {
+    const { adapter } = adapterWithUpdateContext(undefined);
+    const mutable = adapter as unknown as {
+      contracts: { chronos: object; askStorage: object };
+      readContractView: (view: ContractViewDescriptor) => Promise<unknown>;
+    };
+    mutable.contracts.chronos = {};
+    mutable.contracts.askStorage = {};
+    mutable.readContractView = async ({ label }) => {
+      if (label === 'kas.getKnowledgeAssetUpdateContext') return [3n, 1n, 100n, 7n, 99n, false, 77n];
+      if (label === 'chronos.getCurrentEpoch') return 5n;
+      if (label === 'askStorage.getStakeWeightedAverageAsk') return 128n;
+      throw new Error(`Unexpected contract read: ${label}`);
+    };
+
+    await expect(adapter.computeUpdateNewTokenAmount({
+      kaId: 42n, newByteSize: 100n + grownBy, currentTokenAmount: 99n,
+    })).resolves.toBe(99n + extra);
+  });
+
   it.each([0n, 99n])('carries token amount %s without a Chronos read for metadata-only updates', async (currentTokenAmount) => {
     const response = [3n, 41n, 100n, 10n, currentTokenAmount, false, 77n];
     const { adapter, storage } = adapterWithUpdateContext(response);

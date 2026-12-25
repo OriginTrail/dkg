@@ -185,10 +185,10 @@ describe('buildEpcisQuery', () => {
     expect(sparql).toContain('OFFSET 200');
   });
 
-  it('caps limit at 1000', () => {
+  it('caps the limit at one row more than the largest page', () => {
     const sparql = buildEpcisQuery({ epc: 'urn:test', limit: 5000 }, CONTEXT_GRAPH_ID);
 
-    expect(sparql).toContain('LIMIT 1000');
+    expect(sparql).toMatch(/^LIMIT 1001$/m);
   });
 
   it('clamps limit minimum to 1', () => {
@@ -400,6 +400,6 @@ it('accepts the maximum bounded offset', () => {
 });
 it('looks for the events of a page up to its end, beyond the row limit of one page', () => {
   const sparql = buildEpcisPageQuery({ limit: 5_000, offset: 10_000 }, 'pagination-bound');
-  expect(sparql).toMatch(/LIMIT 11000$/);
+  expect(sparql).toMatch(/LIMIT 11001$/);
   expect(sparql).not.toContain('OFFSET');
 });

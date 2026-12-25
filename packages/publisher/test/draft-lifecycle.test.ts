@@ -689,17 +689,14 @@ describe('Working Memory Assertion Lifecycle', () => {
     // descriptor + provenance rows straight into the mutable WM assertion
     // graph. Rootless finalization filters them before sealing and relocates
     // only the exact user RDF set into the canonical UAL-derived WM graph.
-    await store.insert([{
-      subject: 'urn:dkg:file:report-descriptor',
-      predicate: 'http://schema.org/name',
-      object: '"report.pdf"',
-      graph: sourceWmGraph,
-    }]);
+    await store.insert(['urn:dkg:file:report-descriptor', 'urn:dkg:extraction:report-run'].map((subject) => ({
+      subject, predicate: 'http://schema.org/name', object: '"report.pdf"', graph: sourceWmGraph,
+    })));
+    expect(await store.countQuads(sourceWmGraph)).toBe(3);
 
     const finalized = await finalizeAssertion(name);
     const wmGraph = finalized.graphUri;
-    expect(finalized.publicQuads.map((quad) => quad.subject))
-      .not.toContain('urn:dkg:file:report-descriptor');
+    expect(finalized.publicQuads.map((quad) => quad.subject)).toEqual(['urn:test:root']);
     expect(await store.hasGraph(sourceWmGraph)).toBe(false);
 
     const dropped: string[] = [];

@@ -202,6 +202,7 @@ export {
 } from './chain-discovery-scan.js';
 import { createDaemonLocalLlmService } from './local-llm-service.js';
 import { buyerGrantsFile } from '@origintrail-official/dkg-marketplace';
+import { registerJoinNotifications } from './join-notifications.js';
 import { startMarketplace } from './marketplace-buyer.js';
 import { appendBoundedDaemonLogDiagnostic } from './daemon-log-diagnostics.js';
 import {
@@ -2279,59 +2280,61 @@ async function runDaemonInnerWithStartupOwnership(
     });
   }
 
-  let chatDb: DashboardDB | null = null;
+  // A message can arrive as soon as the messenger is live, and its sender then counts it as delivered.
   agent.onChat((text, senderPeerId, _convId, senderContextGraphId, verifiedContextGraphId, messageId) => {
-    if (chatDb) {
-      // `messageId` is forwarded from the encrypted payload (V11+
-      // senders). `insertChatMessage` uses it as the dedup key
-      // against the `idx_chat_msgid` partial unique index — same
-      // logical message arriving twice on parallel transport paths
-      // (the seq=13 class from the May 2026 soak postmortem) gets
-      // silently dropped on the second insert. The outcome now governs
-      // LOGGING only (ADR-001 removed the bell `chat_message` notification
-      // this block used to fire — chat owns its own unread surface):
-      //   - `'stored'`  — fresh row written, log normally.
-      //   - `'deduped'` — `INSERT OR IGNORE` dropped a duplicate row; log a
-      //                   `(deduped)` line and return (operator already saw
-      //                   the first one).
-      //   - `'failed'`  — `insertChatMessage` threw. We log the failure and
-      //                   fall through to the normal CHAT IN log so the
-      //                   inbound message is still visible to the operator
-      //                   even when persistence failed (the spirit of the
-      //                   Codex PR #534 fix, minus the now-removed notify).
-      let writeOutcome: 'stored' | 'deduped' | 'failed' = 'failed';
-      try {
-        const inserted = chatDb.insertChatMessage({
-          ts: Date.now(),
-          direction: "in",
-          peer: senderPeerId,
-          text,
-          messageId,
-        });
-        writeOutcome = inserted ? 'stored' : 'deduped';
-      } catch (err) {
-        log(
-          `CHAT IN  [${shortId(senderPeerId)}] chat_messages persistence failed (message still logged below): ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      }
-      if (writeOutcome === 'deduped') {
-        const cgTag = verifiedContextGraphId ? ` cg=${shortId(verifiedContextGraphId)}` : '';
-        log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag} (deduped): ${peerTextLine(text)}`);
-        return;
-      }
-      // ADR-001: inbound peer chat no longer produces a bell notification —
-      // peer-to-peer chat is a separate surface that owns its own unread
-      // state, and these rows aren't CG-scoped. The message itself is still
-      // persisted via `insertChatMessage` above; we only drop the
-      // bell-pane `chat_message` notification.
+    // `messageId` is forwarded from the encrypted payload (V11+
+    // senders). `insertChatMessage` uses it as the dedup key
+    // against the `idx_chat_msgid` partial unique index — same
+    // logical message arriving twice on parallel transport paths
+    // (the seq=13 class from the May 2026 soak postmortem) gets
+    // silently dropped on the second insert. The outcome now governs
+    // LOGGING only (ADR-001 removed the bell `chat_message` notification
+    // this block used to fire — chat owns its own unread surface):
+    //   - `'stored'`  — fresh row written, log normally.
+    //   - `'deduped'` — `INSERT OR IGNORE` dropped a duplicate row; log a
+    //                   `(deduped)` line and return (operator already saw
+    //                   the first one).
+    //   - `'failed'`  — `insertChatMessage` threw. We log the failure and
+    //                   fall through to the normal CHAT IN log so the
+    //                   inbound message is still visible to the operator
+    //                   even when persistence failed (the spirit of the
+    //                   fix in PR #534, minus the now-removed notify).
+    let writeOutcome: 'stored' | 'deduped' | 'failed' = 'failed';
+    try {
+      const inserted = dashDb.insertChatMessage({
+        ts: Date.now(),
+        direction: "in",
+        peer: senderPeerId,
+        text,
+        messageId,
+      });
+      writeOutcome = inserted ? 'stored' : 'deduped';
+    } catch (err) {
+      log(
+        `CHAT IN  [${shortId(senderPeerId)}] chat_messages persistence failed (message still logged below): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
     }
+    if (writeOutcome === 'deduped') {
+      const cgTag = verifiedContextGraphId ? ` cg=${shortId(verifiedContextGraphId)}` : '';
+      log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag} (deduped): ${peerTextLine(text)}`);
+      return;
+    }
+    // ADR-001: inbound peer chat no longer produces a bell notification —
+    // peer-to-peer chat is a separate surface that owns its own unread
+    // state, and these rows aren't CG-scoped. The message itself is still
+    // persisted via `insertChatMessage` above; we only drop the
+    // bell-pane `chat_message` notification.
     const cgTag = verifiedContextGraphId ? ` cg=${shortId(verifiedContextGraphId)}` : '';
     log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag}: ${peerTextLine(text)}`);
   });
 
+  // Connected node-UI SSE dashboard clients, which the /api/events handler further down adds.
+  const sseClients = createDaemonSseRegistry();
+
   // Register before network startup: approvals can arrive as soon as the messenger is live.
+  registerJoinNotifications({ eventBus: agent.eventBus, dashboard: dashDb, broadcast: sseBroadcast, emitNotification });
   registerProjectSyncedReadinessPersistence({
     agent,
     store: dashDb,
@@ -2678,7 +2681,6 @@ async function runDaemonInnerWithStartupOwnership(
 
   // --- Dashboard DB + Metrics ---
 
-  chatDb = dashDb;
   log("Dashboard DB initialized at " + join(dkgDir(), "node-ui.db"));
 
   // Redactor for the copy of each record that LEAVES the node. The local path
@@ -2810,10 +2812,6 @@ async function runDaemonInnerWithStartupOwnership(
     },
   };
 
-  // Connected node-UI SSE dashboard clients. Declared here (before the metrics
-  // collector) so the presence gate below can consult it; the /api/events
-  // handler further down populates it.
-  const sseClients = createDaemonSseRegistry();
   const detachedHttpResponses = createDaemonDetachedResponseRegistry();
 
   // Metrics presence gate (#1066 Item 1): the metric COUNT getters are
@@ -3116,8 +3114,6 @@ async function runDaemonInnerWithStartupOwnership(
   });
 
   // SSE (Server-Sent Events) broadcast: real-time push to connected UI clients.
-  // `sseClients` is declared earlier (by the metrics collector) so the metrics
-  // presence gate can consult it.
   function sseBroadcast(event: string, payload: Record<string, unknown>) {
     const data = JSON.stringify(payload);
     const msg = `event: ${event}\ndata: ${data}\n\n`;
@@ -3142,86 +3138,6 @@ async function runDaemonInnerWithStartupOwnership(
       type: event.type,
     });
   }
-
-  agent.eventBus.on(DKGEvent.JOIN_REQUEST_RECEIVED, (data: any) => {
-    try {
-      dashDb.insertNotification({
-        ts: Date.now(),
-        type: "join_request",
-        title: "Join request received",
-        message: `${data.agentName ?? shortId(data.agentAddress)} wants to join project ${shortId(data.contextGraphId)}`,
-        source: "access-control",
-        // R2-1: the scoping key MUST be on the top-level `context_graph_id`
-        // column (not only in `meta`) — the scoped read filters on the column
-        // (getNotificationsForContextGraphs), so without this the row is NULL-
-        // scoped and dropped from the bell entirely.
-        contextGraphId: data.contextGraphId,
-        meta: JSON.stringify({
-          contextGraphId: data.contextGraphId,
-          agentAddress: data.agentAddress,
-          agentName: data.agentName,
-        }),
-      });
-      sseBroadcast("join_request", {
-        contextGraphId: data.contextGraphId,
-        agentAddress: data.agentAddress,
-        agentName: data.agentName,
-      });
-      emitNotification({ contextGraphId: data.contextGraphId, type: "join_request" });
-    } catch {
-      /* never crash */
-    }
-  });
-
-  agent.eventBus.on(DKGEvent.JOIN_APPROVED, (data: any) => {
-    try {
-      dashDb.insertNotification({
-        ts: Date.now(),
-        type: "join_approved",
-        title: "Join approved",
-        message: `You have been approved to join project ${shortId(data.contextGraphId)}`,
-        source: "access-control",
-        // R2-1: top-level scoping column so the scoped read returns it.
-        contextGraphId: data.contextGraphId,
-        meta: JSON.stringify({
-          contextGraphId: data.contextGraphId,
-          agentAddress: data.agentAddress,
-        }),
-      });
-      sseBroadcast("join_approved", {
-        contextGraphId: data.contextGraphId,
-        agentAddress: data.agentAddress,
-      });
-      emitNotification({ contextGraphId: data.contextGraphId, type: "join_approved" });
-    } catch {
-      /* never crash */
-    }
-  });
-
-  agent.eventBus.on(DKGEvent.JOIN_REJECTED, (data: any) => {
-    try {
-      dashDb.insertNotification({
-        ts: Date.now(),
-        type: "join_rejected",
-        title: "Join request rejected",
-        message: `Your request to join project ${shortId(data.contextGraphId)} was declined by the curator.`,
-        source: "access-control",
-        // R2-1: top-level scoping column so the scoped read returns it.
-        contextGraphId: data.contextGraphId,
-        meta: JSON.stringify({
-          contextGraphId: data.contextGraphId,
-          agentAddress: data.agentAddress,
-        }),
-      });
-      sseBroadcast("join_rejected", {
-        contextGraphId: data.contextGraphId,
-        agentAddress: data.agentAddress,
-      });
-      emitNotification({ contextGraphId: data.contextGraphId, type: "join_rejected" });
-    } catch {
-      /* never crash */
-    }
-  });
 
   agent.eventBus.on(DKGEvent.PROJECT_SYNCED, (data: any) => {
     try {

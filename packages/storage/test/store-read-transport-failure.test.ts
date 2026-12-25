@@ -16,12 +16,12 @@ describe.each(['blazegraph', 'sparql-http'])('%s read transport classification',
     try { await expect(store.query(query)).rejects.toMatchObject({ code: 'STORE_READ_TRANSPORT_FAILURE', cause }); }
     finally { await store.close(); }
   });
-  it.each([503, 429, 403, 400])('uses structured read HTTP status %s without retrying refusal', async status => {
+  it.each([502, 503, 504, 429, 403, 400])('uses structured read HTTP status %s without retrying refusal', async status => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('backend response', { status })));
     const store = create();
     try {
       const failure = await store.query('SELECT ?s WHERE { ?s ?p ?o }').catch(e => e);
-      expect(isStoreReadTransportFailure(failure)).toBe(status === 503 || status === 429);
+      expect(isStoreReadTransportFailure(failure)).toBe(status > 500 || status === 429);
     } finally { await store.close(); }
   });
   it('keeps malformed read evidence outside automatic transport recovery', async () => {

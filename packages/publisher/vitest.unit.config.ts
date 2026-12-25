@@ -6,6 +6,7 @@ export default defineConfig({
       'test/catalog-commitment.test.ts',
       'test/publish-confirmation-bound.test.ts',
       'test/publish-confirmation-reorg.test.ts',
+      'test/publish-handler-confirm.test.ts',
       'test/pending-publish-expiry.test.ts',
       'test/expired-share-release.test.ts',
       'test/workspace-operation-timestamp.test.ts',
@@ -157,6 +158,7 @@ export default defineConfig({
       'test/assertion-scoped-storage.test.ts',
       'test/pca-fallthrough-warn.test.ts',
       'test/promote-replay-safety.test.ts',
+      'test/storage-shortage.test.ts',
       'test/promote-post-commit-recovery.test.ts',
       'test/completed-vm-supersession.test.ts',
       'test/promote-scoped-encryptor.test.ts',
@@ -173,6 +175,7 @@ export default defineConfig({
       'test/assertion-reopen-empty.test.ts',
       'test/assertion-lifecycle-reset.test.ts',
       'test/ka-update-single-record-write.test.ts',
+      'test/ka-update-new-owner.test.ts',
       'test/assertion-draft-recovery.test.ts',
       'test/ka-graph-update-ack.test.ts',
       'test/ka-graph-update-handler.test.ts',
@@ -209,6 +212,8 @@ export default defineConfig({
       'test/durable-root-atomic-companion.test.ts',
     ],
     testTimeout: 60_000,
+    // The usual 10 s are short for a hook that starts a node, on a busy CI machine.
+    hookTimeout: 60_000,
     maxWorkers: 1,
   },
 });

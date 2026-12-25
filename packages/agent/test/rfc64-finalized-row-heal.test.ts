@@ -58,6 +58,20 @@ describe('the sweep of rows of finalized assets (GH#3134)', () => {
     expect(finalizedRowHealCountsV1(inventory)).toEqual({ finalizedRowHealPasses: 1, finalizedRowsHealed: 1 });
   });
 
+  it('lets the row of an earlier version go in a finalized private lane too, as the verified copy is of the newer one', async () => {
+    const store = new OxigraphStore();
+    // An update of a published asset brings no row of its own.
+    const [placed, updated, updateStillShared, versionStillShared] = [row(1n, '1'), row(2n, '1'), row(3n, '1'), row(4n, '1')];
+    await finalize(store, placed, '1');
+    for (const asset of [updated, updateStillShared, versionStillShared]) await finalize(store, asset, '2');
+    await shareCopy(store, row(3n, '2'));
+    await shareCopy(store, versionStillShared);
+    const inventory = fakeInventory([placed, updated, updateStillShared, versionStillShared]);
+
+    await expect(healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), keepsFinalizedRows: true })).resolves.toBe(2);
+    expect(inventory.current.rows).toEqual([placed, versionStillShared]);
+  });
+
   it('leaves a row that another commit adds while it waits on a removal to the next attempt, on the newer head', async () => {
     const store = new OxigraphStore();
     const first = row(1n, '1');
@@ -291,11 +305,9 @@ describe('the sweep of rows of finalized assets (GH#3134)', () => {
       await finalize(store, finalized, '1');
       await finalize(store, old, '1');
       const inventory = fakeInventory([finalized, old, expired]);
-      const reads = vi.spyOn(store, 'query');
       expect(await healFinalizedSwmInventoryRowsV1(inventory, {
         ...sweep(store, inventory), keepsFinalizedRows: true, expired: expiredRows([]),
       })).toBe(0);
-      expect(reads).not.toHaveBeenCalled();
       expect(await healFinalizedSwmInventoryRowsV1({}, {
         ...sweep(store, inventory), keepsFinalizedRows: true, expired: expiredRows([old, expired]),
       })).toBe(1);

@@ -1,7 +1,8 @@
 
 import { verifiedDelegationKeyIds, verifyJoinEncryptionKeyBundle } from './internal/join-encryption-key-bundle.js';
 import { answerJoinFromHeldApproval } from './internal/context-graph-authority/approved-member-metadata-pending.js';
-import { joinAdmissionActiveMembers } from './internal/context-graph-authority/join-admission-members.js';
+import { joinAdmissionActiveMembers, joinPolicyMemberCount } from './internal/context-graph-authority/join-admission-members.js';
+import { applyJoinIngressLimit, decideJoinRequest } from './internal/deferred-join-requests.js';
 import type { PeerSyncConnection } from './p2p/peer-connection.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -247,6 +248,13 @@ import {
   requesterHasDirectLoopbackConnection,
   selectCuratorJoinDialAddress,
 } from './curator-dial-address.js';
+import {
+  requesterJoinStateKey, requesterJoinStateRows, requesterJoinStateSubject,
+  REQUESTER_JOIN_STATE_AUTOMATIC, REQUESTER_JOIN_STATE_CURATOR, REQUESTER_JOIN_STATE_CURATOR_AGENT,
+  REQUESTER_JOIN_STATE_CURATOR_ERA, REQUESTER_JOIN_STATE_GENERATION, REQUESTER_JOIN_STATE_GRAPH,
+  REQUESTER_JOIN_STATE_STATUS, type RequesterJoinRequestState, type RequesterJoinRequestStatus,
+} from './requester-join-state-record.js';
+export type { RequesterJoinRequestState, RequesterJoinRequestStatus } from './requester-join-state-record.js';
 import { recoverCuratorConnectionBeforeQueueing } from './curator-peer-connection.js';
 import { buildCclPolicyQuads, buildPolicyApprovalQuads, buildPolicyRevocationQuads, hashCclPolicy, type CclPolicyRecord, type PolicyApprovalBinding } from './ccl-policy.js';
 import { CclEvaluator, parseCclPolicy, validateCclPolicy, type CclEvaluationResult, type CclFactTuple } from './ccl-evaluator.js';
@@ -402,10 +410,17 @@ export interface ContextGraphJoinPolicyStatus {
   ownerAgentAddress: string;
   maxMembers?: number;
   maxApprovalsPerHour?: number;
-  memberCount: number;
+  /** Absent while the member list cannot be read. */
+  memberCount?: number;
   approvalsLastHour?: number;
   nodeApprovalsLastHour?: number;
   updatedAt?: number;
+}
+
+interface JoinPolicyTarget {
+  ownerDid: string;
+  ownerAgentAddress: string;
+  memberCount?: number;
 }
 
 export type { IncomingJoinRequestDecision } from './context-graph-join-admission.js';
@@ -417,31 +432,6 @@ function joinAdmissionRepairKey(
   return `${contextGraphId}::${contextGraphJoinRequestDigest(delegation)}`;
 }
 
-export type RequesterJoinRequestStatus = 'pending' | 'approved' | 'rejected';
-
-export interface RequesterJoinRequestState {
-  requestGeneration: string;
-  status: RequesterJoinRequestStatus;
-  /** Invite-supplied curator authorised to decide this exact generation. */
-  curatorPeerId?: string;
-  /** Curator address authenticated by the approval sender for this generation. */
-  curatorAgentAddress?: string;
-  /** Ownership generation paired with curatorAgentAddress. */
-  curatorAuthorityEra?: string;
-}
-
-// Requester-side decisions must never live in a context graph's `_meta`
-// graph: durable-meta sync deliberately serves curator-owned join-request
-// subjects. This graph uses a non-CG namespace and is therefore local runtime
-// state, outside every durable/SWM/catalog sync plan.
-const REQUESTER_JOIN_STATE_GRAPH = 'urn:dkg:local:requester-join-state';
-const REQUESTER_JOIN_STATE_STATUS = 'urn:dkg:local:requester-join-state:status';
-const REQUESTER_JOIN_STATE_GENERATION = 'urn:dkg:local:requester-join-state:generation';
-const REQUESTER_JOIN_STATE_CURATOR = 'urn:dkg:local:requester-join-state:curator-peer-id';
-const REQUESTER_JOIN_STATE_CURATOR_AGENT =
-  'urn:dkg:local:requester-join-state:curator-agent-address';
-const REQUESTER_JOIN_STATE_CURATOR_ERA =
-  'urn:dkg:local:requester-join-state:curator-authority-era';
 const JOIN_REQUEST_GENERATION_PREDICATE = 'https://dkg.network/ontology#requestGeneration';
 const JOIN_REQUEST_GENERATION_RE = /^0x[0-9a-f]{64}$/i;
 const JOIN_ENCRYPTION_KEY_CACHE_GRAPH = 'urn:dkg:local:join-encryption-key-cache';
@@ -468,17 +458,6 @@ function sameStringSet(left: ReadonlySet<string>, right: ReadonlySet<string>): b
     if (!right.has(value)) return false;
   }
   return true;
-}
-
-function requesterJoinStateKey(contextGraphId: string, agentAddress: string): string {
-  return `${contextGraphId}\u0000${agentAddress.toLowerCase()}`;
-}
-
-function requesterJoinStateSubject(contextGraphId: string, agentAddress: string): string {
-  const digest = createHash('sha256')
-    .update(requesterJoinStateKey(contextGraphId, agentAddress))
-    .digest('hex');
-  return `urn:dkg:local:requester-join-state:${digest}`;
 }
 
 function isJoinRequestGeneration(value: unknown): value is string {
@@ -722,6 +701,16 @@ export class JoinRequestMethods extends DKGAgentBase {
     contextGraphId: string,
     carrierPeerId: string,
   ): () => void {
+    return applyJoinIngressLimit(this, carrierPeerId, () => (
+      this.reserveContextGraphJoinIngressSlot(contextGraphId, carrierPeerId)
+    ));
+  }
+
+  private reserveContextGraphJoinIngressSlot(
+    this: DKGAgent,
+    contextGraphId: string,
+    carrierPeerId: string,
+  ): () => void {
     const depth = this.contextGraphJoinIngressDepth.get(contextGraphId) ?? 0;
     if (depth >= JOIN_REQUEST_INGRESS_MAX_QUEUE_DEPTH) {
       throw new Error(`Join-request queue for "${contextGraphId}" is busy; retry later.`);
@@ -750,7 +739,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     contextGraphId: string,
     agentAddress: string,
   ): void {
-    this.chargeContextGraphJoinIngressBuckets([
+    applyJoinIngressLimit(this, agentAddress, () => this.chargeContextGraphJoinIngressBuckets([
       {
         kind: 'cg',
         value: contextGraphId,
@@ -763,7 +752,7 @@ export class JoinRequestMethods extends DKGAgentBase {
         limit: JOIN_REQUEST_INGRESS_PER_AGENT,
         label: 'agent',
       },
-    ]);
+    ]));
   }
 
   /** Serialize policy changes and admission decisions for one CG. */
@@ -783,11 +772,14 @@ export class JoinRequestMethods extends DKGAgentBase {
   }
 
   async assertJoinPolicyTarget(
-    this: DKGAgent,
-    contextGraphId: string,
-    callerAgentAddress: string | undefined,
-    requirePrivate: boolean,
-  ): Promise<{ ownerDid: string; ownerAgentAddress: string; memberCount: number }> {
+    this: DKGAgent, contextGraphId: string, callerAgentAddress: string | undefined, requirePrivate: true,
+  ): Promise<JoinPolicyTarget & { memberCount: number }>;
+  async assertJoinPolicyTarget(
+    this: DKGAgent, contextGraphId: string, callerAgentAddress: string | undefined, requirePrivate: boolean,
+  ): Promise<JoinPolicyTarget>;
+  async assertJoinPolicyTarget(
+    this: DKGAgent, contextGraphId: string, callerAgentAddress: string | undefined, requirePrivate: boolean,
+  ): Promise<JoinPolicyTarget> {
     if ((Object.values(SYSTEM_CONTEXT_GRAPHS) as string[]).includes(contextGraphId)) {
       throw new Error('Open enrollment cannot be configured for a system context graph.');
     }
@@ -814,15 +806,12 @@ export class JoinRequestMethods extends DKGAgentBase {
     // participant agents receive ciphertext keys and private read authority too.
     // Preserve the finalized chain roster for registered private graphs;
     // unregistered graphs use the effective store-backed metadata union.
-    const activeMembers = await withRpcUsageSite(
+    // Open enrollment needs the count: an unread list is refused, not counted as 0.
+    const memberCount = await withRpcUsageSite(
       CG_AUTH_RPC_SITES.joinPolicyRoster,
-      () => this.getMemberRecoveryRosterSource(contextGraphId),
-    ) ?? [];
-    return {
-      ownerDid,
-      ownerAgentAddress,
-      memberCount: new Set(activeMembers.map((address) => address.toLowerCase())).size,
-    };
+      () => joinPolicyMemberCount(this, contextGraphId, requirePrivate),
+    );
+    return { ownerDid, ownerAgentAddress, ...(memberCount === undefined ? {} : { memberCount }) };
   }
 
   async getContextGraphJoinPolicy(
@@ -917,7 +906,7 @@ export class JoinRequestMethods extends DKGAgentBase {
             `maxApprovalsPerHour must be an integer between 1 and ${OPEN_ENROLLMENT_MAX_APPROVALS_PER_HOUR}.`,
           );
         }
-        if (input.maxMembers! < target.memberCount) {
+        if (target.memberCount !== undefined && input.maxMembers! < target.memberCount) {
           throw new Error(
             `maxMembers cannot be lower than the current active private-member count (${target.memberCount}).`,
           );
@@ -1071,14 +1060,17 @@ export class JoinRequestMethods extends DKGAgentBase {
     carrierPeerId: string,
     options: { ingressReserved?: boolean } = {},
   ): Promise<IncomingJoinRequestDecision> {
-    return this.createContextGraphJoinAdmission().process({
+    const requestGeneration = this.getJoinRequestGeneration(delegation);
+    const request = { contextGraphId, agentAddress: delegation.agentAddress, carrierPeerId, requestGeneration };
+    return decideJoinRequest(this, request, () => this.createContextGraphJoinAdmission().process({
       contextGraphId,
       delegation,
-      requestGeneration: this.getJoinRequestGeneration(delegation),
+      requestGeneration,
       agentName,
       carrierPeerId,
       ingressReserved: options.ingressReserved === true,
-    });
+      carrierIsThisNode: carrierPeerId === this.peerId,
+    }));
   }
 
   /** Bind agent capabilities to the admission service's explicit host boundary. */
@@ -1139,6 +1131,9 @@ export class JoinRequestMethods extends DKGAgentBase {
         ),
       getJoinRequestStatus: (contextGraphId, agentAddress) =>
         this.getJoinRequestStatus(contextGraphId, agentAddress),
+      isRejectedJoinRequest: async (contextGraphId, delegation) =>
+        (await this.getStoredJoinRequestGeneration(contextGraphId, delegation.agentAddress, 'rejected'))
+          ?.toLowerCase() === this.getJoinRequestGeneration(delegation),
       hasJoinRequestRecord: (contextGraphId, agentAddress) =>
         this.hasJoinRequestRecord(contextGraphId, agentAddress),
       markJoinRequestApproved: (contextGraphId, agentAddress) =>
@@ -1221,7 +1216,7 @@ export class JoinRequestMethods extends DKGAgentBase {
 
     const subject = requesterJoinStateSubject(contextGraphId, agentAddress);
     const result = await this.store.query(
-      `SELECT ?status ?generation ?curatorPeerId ?curatorAgentAddress ?curatorAuthorityEra WHERE {
+      `SELECT ?status ?generation ?curatorPeerId ?curatorAgentAddress ?curatorAuthorityEra ?automatic WHERE {
         GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> {
           <${subject}> <${REQUESTER_JOIN_STATE_STATUS}> ?status ;
                       <${REQUESTER_JOIN_STATE_GENERATION}> ?generation .
@@ -1233,6 +1228,9 @@ export class JoinRequestMethods extends DKGAgentBase {
           }
           OPTIONAL {
             <${subject}> <${REQUESTER_JOIN_STATE_CURATOR_ERA}> ?curatorAuthorityEra .
+          }
+          OPTIONAL {
+            <${subject}> <${REQUESTER_JOIN_STATE_AUTOMATIC}> ?automatic .
           }
         }
       } LIMIT 1`, options,
@@ -1260,6 +1258,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       requestGeneration,
       ...(curatorPeerId ? { curatorPeerId } : {}),
       ...(hasValidCuratorBinding ? { curatorAgentAddress, curatorAuthorityEra } : {}),
+      ...(stripLiteral(result.bindings[0]['automatic'] ?? '') === 'true' ? { automatic: true } : {}),
     };
     this.requesterJoinStateCache().set(key, state);
     return state;
@@ -1288,39 +1287,9 @@ export class JoinRequestMethods extends DKGAgentBase {
     ) {
       throw new Error('Invalid requester join-state curator authority binding');
     }
-    const quads: Quad[] = [{
-      graph: REQUESTER_JOIN_STATE_GRAPH,
-      subject,
-      predicate: REQUESTER_JOIN_STATE_STATUS,
-      object: `"${state.status}"`,
-    }, {
-      graph: REQUESTER_JOIN_STATE_GRAPH,
-      subject,
-      predicate: REQUESTER_JOIN_STATE_GENERATION,
-      object: `"${state.requestGeneration}"`,
-    }, ...(curatorPeerId ? [{
-      graph: REQUESTER_JOIN_STATE_GRAPH,
-      subject,
-      predicate: REQUESTER_JOIN_STATE_CURATOR,
-      object: `"${escapeSparqlLiteral(curatorPeerId)}"`,
-    }] : []), ...(curatorAgentAddress && curatorAuthorityEra ? [{
-      graph: REQUESTER_JOIN_STATE_GRAPH,
-      subject,
-      predicate: REQUESTER_JOIN_STATE_CURATOR_AGENT,
-      object: `"${curatorAgentAddress}"`,
-    }, {
-      graph: REQUESTER_JOIN_STATE_GRAPH,
-      subject,
-      predicate: REQUESTER_JOIN_STATE_CURATOR_ERA,
-      object: `"${curatorAuthorityEra}"`,
-    }] : [])];
-    const curatorInsert = curatorPeerId
-      ? ` ;\n                        <${REQUESTER_JOIN_STATE_CURATOR}> "${escapeSparqlLiteral(curatorPeerId)}"`
-      : '';
-    const curatorAuthorityInsert = curatorAgentAddress && curatorAuthorityEra
-      ? ` ;\n                        <${REQUESTER_JOIN_STATE_CURATOR_AGENT}> "${curatorAgentAddress}"`
-        + ` ;\n                        <${REQUESTER_JOIN_STATE_CURATOR_ERA}> "${curatorAuthorityEra}"`
-      : '';
+    const rowsOf = (stored: RequesterJoinRequestState): Quad[] => requesterJoinStateRows(stored)
+      .map(([predicate, object]) => ({ graph: REQUESTER_JOIN_STATE_GRAPH, subject, predicate, object }));
+    const quads = rowsOf({ ...state, curatorPeerId, curatorAgentAddress, curatorAuthorityEra });
     try {
       const updatedAtomically = await tryUpdateWithTouchedGraphs(
         this.store,
@@ -1329,8 +1298,7 @@ export class JoinRequestMethods extends DKGAgentBase {
         }
         INSERT {
           GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> {
-            <${subject}> <${REQUESTER_JOIN_STATE_STATUS}> "${state.status}" ;
-                        <${REQUESTER_JOIN_STATE_GENERATION}> "${state.requestGeneration}"${curatorInsert}${curatorAuthorityInsert} .
+            ${quads.map(({ predicate, object }) => `<${subject}> <${predicate}> ${object} .`).join('\n            ')}
           }
         }
         WHERE {
@@ -1347,32 +1315,7 @@ export class JoinRequestMethods extends DKGAgentBase {
         } catch (error) {
           if (previous) {
             try {
-              await this.store.insert([{
-                graph: REQUESTER_JOIN_STATE_GRAPH,
-                subject,
-                predicate: REQUESTER_JOIN_STATE_STATUS,
-                object: `"${previous.status}"`,
-              }, {
-                graph: REQUESTER_JOIN_STATE_GRAPH,
-                subject,
-                predicate: REQUESTER_JOIN_STATE_GENERATION,
-                object: `"${previous.requestGeneration}"`,
-              }, ...(previous.curatorPeerId ? [{
-                graph: REQUESTER_JOIN_STATE_GRAPH,
-                subject,
-                predicate: REQUESTER_JOIN_STATE_CURATOR,
-                object: `"${escapeSparqlLiteral(previous.curatorPeerId)}"`,
-              }] : []), ...(previous.curatorAgentAddress && previous.curatorAuthorityEra ? [{
-                graph: REQUESTER_JOIN_STATE_GRAPH,
-                subject,
-                predicate: REQUESTER_JOIN_STATE_CURATOR_AGENT,
-                object: `"${previous.curatorAgentAddress}"`,
-              }, {
-                graph: REQUESTER_JOIN_STATE_GRAPH,
-                subject,
-                predicate: REQUESTER_JOIN_STATE_CURATOR_ERA,
-                object: `"${previous.curatorAuthorityEra}"`,
-              }] : [])]);
+              await this.store.insert(rowsOf(previous));
             } catch {
               // Preserve the original mutation failure; the cache is evicted
               // below so a later read observes the backend's actual state.
@@ -1432,6 +1375,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     agentAddress: string,
     requestGeneration: string,
     curatorPeerId: string,
+    options: { automatic?: boolean } = {},
   ): Promise<void> {
     if (!isJoinRequestGeneration(requestGeneration)) {
       throw new Error('Invalid join request generation');
@@ -1448,6 +1392,7 @@ export class JoinRequestMethods extends DKGAgentBase {
         requestGeneration,
         status: 'pending',
         curatorPeerId: trustedCuratorPeerId,
+        ...(options.automatic === true ? { automatic: true } : {}),
       },
     ));
   }
@@ -2316,6 +2261,8 @@ export class JoinRequestMethods extends DKGAgentBase {
    */
   async approveJoinRequest(this: DKGAgent, contextGraphId: string, agentAddress: string, callerAgentAddress?: string): Promise<void> {
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
+    // A request can come without its agent's key: from an older node, or for an agent whose keys the sender does not hold.
+    await this.lookUpRecipientKeyBeforeAdmission(contextGraphId, agentAddress, callerAgentAddress, { ofRequest: true });
     return this.withContextGraphJoinAdmissionLock(contextGraphId, (admissionLockToken) =>
       withCuratorJoinRequestStoreLock(this, key, () =>
         this.commitJoinRequestApproval(
@@ -3255,18 +3202,21 @@ export class JoinRequestMethods extends DKGAgentBase {
    *
    * Returns the number of peers that accepted the request. `refusal` is the reason
    * the peer asked gave for not accepting it; it is absent when that peer was not reached.
+   *
+   * `automatic`: the node sends the request by itself, for a subscription. One that
+   * replaces a request of the user's stays the user's.
    */
   async forwardJoinRequest(this: DKGAgent,
     contextGraphId: string,
     delegation: SignedAgentDelegation,
     agentName: string | undefined,
     curatorPeerId: string,
-    options: { reRequest?: boolean } = {},
+    options: { reRequest?: boolean; automatic?: boolean } = {},
   ): Promise<{ delivered: number; queued?: boolean; errors: string[]; refusal?: string; alreadyMember?: boolean; autoApproved?: boolean; approvedMetadataPending?: boolean }> {
     const key = requesterJoinStateKey(contextGraphId, delegation.agentAddress);
     return withRequesterJoinForwardLock(this, key, async () => (options.reRequest === true ? undefined
       : await answerJoinFromHeldApproval(this, contextGraphId, delegation.agentAddress, curatorPeerId))
-      ?? this.forwardJoinRequestOnce(contextGraphId, delegation, agentName, curatorPeerId));
+      ?? this.forwardJoinRequestOnce(contextGraphId, delegation, agentName, curatorPeerId, { automatic: options.automatic }));
   }
 
   async forwardJoinRequestOnce(this: DKGAgent,
@@ -3274,6 +3224,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     delegation: SignedAgentDelegation,
     agentName: string | undefined,
     curatorPeerId: string,
+    options: { automatic?: boolean } = {},
   ): Promise<{ delivered: number; queued?: boolean; errors: string[]; refusal?: string; alreadyMember?: boolean; autoApproved?: boolean }> {
     if (!curatorPeerId) {
       // Required: V10 invites carry the curator's libp2p peer-id
@@ -3309,6 +3260,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       delegation.agentAddress,
       requestGeneration,
       curatorPeerId,
+      { automatic: options.automatic === true && (previousRequesterState === null || previousRequesterState.automatic === true) },
     );
     const forgetIntent = await this.rememberJoinIntent(contextGraphId, delegation.agentAddress, previousRequesterState);
     let acceptedForDelivery = false;

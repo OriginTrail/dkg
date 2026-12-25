@@ -12,7 +12,7 @@ import {
   StoreSchedulerBusyError,
 } from '@origintrail-official/dkg-storage';
 import {
-  PromoteJobLeaseError, PromoteAdmissionUncertainError, jobFailureText,
+  PromoteJobLeaseError, PromoteAdmissionUncertainError, jobFailureText, storageShortageCode,
   type AsyncPromoteQueue,
   type PromoteAttemptError,
   type PromoteJob,
@@ -342,6 +342,7 @@ export async function runPromoteJob<T extends { promotedCount: number; shareEvid
     throwIfShutdownInterrupted();
     const classified = classifyPromoteError(err, { boundRecovery: job.request.recoveryBinding !== undefined });
     const message = formatPromoteMessage(err);
+    const causeCode = storageShortageCode(err);
     logPromoteAttemptFailure({ job, err, message, classified, promoteStarted, log });
     // Persist the producer-owned diagnostic code (closed set) so the
     // post-commit recovery sweep can key on it without parsing prose.
@@ -354,6 +355,7 @@ export async function runPromoteJob<T extends { promotedCount: number; shareEvid
       ...('noEffectProof' in classified ? {noEffectProof: classified.noEffectProof} : {}),
       // Which authority prerequisite a retryable attempt waited for, shown by the job view.
       ...promoteAttemptAuthorityReason(err, classified),
+      ...(causeCode === undefined ? {} : { causeCode }),
     };
     try {
       const bookkeepingDeadlineAt = now() + Math.max(0, bookkeepingRetryBudgetMs);

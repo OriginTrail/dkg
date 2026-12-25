@@ -15,7 +15,7 @@
  */
 
 import {
-  GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, WORKSPACE_OWNER_PREDICATE, createOperationContext, isSafeIri, sparqlIri,
+  GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, WORKSPACE_OWNER_PREDICATE, createOperationContext, isSafeIri, sparqlIri, sparqlString,
 } from '@origintrail-official/dkg-core';
 import { deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type TripleStore } from '@origintrail-official/dkg-storage';
 import {
@@ -216,9 +216,10 @@ async function markKept({ store, metaGraph }: SwmExpiryScope, subjects: readonly
 /**
  * Discard what a graph-scoped (V2) operation keeps outside its own metadata:
  * its public snapshot graph always, the per-asset data graph and the head
- * subject only while the head still points at THIS operation. When a newer
- * operation owns the head they carry live data, and a head whose operation is
- * gone reads as CORRUPT in resolveKnowledgeAssetWorkspaceHead.
+ * subject only while the head still points at THIS operation and no other
+ * operation needs them. When a newer operation owns the head they carry live
+ * data, and a head whose operation is gone reads as CORRUPT in
+ * resolveKnowledgeAssetWorkspaceHead.
  */
 async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOperation): Promise<void> {
   const { store, metaGraph, cutoff } = scope;
@@ -230,10 +231,9 @@ async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOp
     await withKeyedLocks(scope.writeLocks, [swmKaWriteLockKey(scope.contextGraphId, scope.subGraphName, kaUal)], async () => {
       // Both dkg:shareOperationId literals are written by the same serializer.
       // The timestamp is checked again: the same operation can be stored anew
-      // while this run is on its way. A head shared with a retained StorageACK
-      // copy stays.
+      // while this run is on its way.
       const owned = await store.query(
-        `SELECT ?assertionGraph WHERE {
+        `SELECT ?opId ?assertionGraph WHERE {
           GRAPH <${metaGraph}> {
             <${subject}> <${DKG}shareOperationId> ?opId ; <${DKG}publishedAt> ?opTs .
             <${headSubject}> <${DKG}shareOperationId> ?opId .
@@ -244,8 +244,9 @@ async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOp
         { source: 'agent.swmCleanup.currentHeadOwner' },
       );
       if (owned.type !== 'bindings' || owned.bindings.length === 0) return;
-      if (await headIsRetainedByAnother(scope, headSubject, subject)) return;
-      const assertionGraph = owned.bindings[0]?.['assertionGraph'];
+      const { opId, assertionGraph } = owned.bindings[0]!;
+      const heir = await operationThatNeedsTheCopy(scope, { subject, kaUal, headSubject });
+      if (heir !== undefined) return passHeadOn(scope, headSubject, opId!, heir);
       if (assertionGraph && isSafeIri(assertionGraph)) await store.dropGraph(assertionGraph);
       await deleteByPatternWithoutCount(store, { graph: metaGraph, subject: headSubject });
     });
@@ -253,32 +254,82 @@ async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOp
   if (snapshotGraph && isSafeIri(snapshotGraph)) await store.dropGraph(snapshotGraph);
 }
 
+/** An operation that a copy stays for, by its share operation id; `onHead` when the copy's head names it already. */
+interface HeadHeir { readonly id: string; readonly onHead: boolean }
+
 /**
- * Whether the head also names another operation that is a StorageACK copy this
- * core still owes. The operations are asked for by themselves first, and there
- * are none as a rule: Oxigraph goes through the operations of the whole graph
- * when it has to join them inside a `NOT EXISTS`.
+ * The operation beside `subject` that needs the same copy, by its share
+ * operation id: one that has not expired, or a StorageACK copy this core still
+ * owes. The head names it as well, or it has the version and the content of
+ * `subject`: an update of a shared version, and this node's own confirmation of
+ * its share, are stored beside a head that goes on naming the share. One that
+ * the head names comes first, then the newest.
+ *
+ * The operations are asked for by themselves first, and there are none as a
+ * rule: Oxigraph goes through the operations of the whole graph when it has to
+ * join them inside a `NOT EXISTS`.
  */
-async function headIsRetainedByAnother(scope: SwmExpiryScope, headSubject: string, subject: string): Promise<boolean> {
-  // With their times: an operation can have two, and one of them may keep it.
-  const others = async (source: string, condition = ''): Promise<string[]> => {
+async function operationThatNeedsTheCopy(
+  scope: SwmExpiryScope, { subject, kaUal, headSubject }: { subject: string; kaUal: string; headSubject: string },
+): Promise<HeadHeir | undefined> {
+  const others = async (source: string, condition = '') => {
     const found = await scope.store.query(
-      `SELECT DISTINCT ?aliasOp ?aliasTs WHERE {
+      `SELECT DISTINCT ?aliasOp ?aliasOpId ?aliasTs ?onHead WHERE {
         GRAPH <${scope.metaGraph}> {
-          <${headSubject}> <${DKG}shareOperationId> ?aliasOpId .
-          ?aliasOp <${DKG}shareOperationId> ?aliasOpId ; <${DKG}publishedAt> ?aliasTs .
+          {
+            <${headSubject}> <${DKG}shareOperationId> ?aliasOpId .
+            ?aliasOp <${DKG}shareOperationId> ?aliasOpId ; <${DKG}publishedAt> ?aliasTs .
+            BIND(true AS ?onHead)
+          } UNION {
+            <${subject}> <${DKG}assertionVersion> ?version ; <${DKG}publicQuadsDigest> ?digest .
+            ?aliasOp <${DKG}kaUal> <${kaUal}> ; <${DKG}assertionVersion> ?version ; <${DKG}publicQuadsDigest> ?digest ;
+              <${DKG}shareOperationId> ?aliasOpId ; <${DKG}publishedAt> ?aliasTs .
+            OPTIONAL { <${subject}> <${DKG}privateMerkleRoot> ?privateRoot }
+            OPTIONAL { ?aliasOp <${DKG}privateMerkleRoot> ?aliasPrivateRoot }
+            FILTER(COALESCE(STR(?privateRoot), "") = COALESCE(STR(?aliasPrivateRoot), ""))
+          }
           FILTER(?aliasOp != <${subject}>)
         }
         ${condition}
       }`,
       { source },
     );
-    return found.type === 'bindings' ? found.bindings.map(({ aliasOp, aliasTs }) => JSON.stringify([aliasOp, aliasTs])) : [];
+    return (found.type === 'bindings' ? found.bindings : []).map(({ aliasOp, aliasOpId, aliasTs, onHead }) => ({
+      operation: aliasOp!, id: aliasOpId!, time: Date.parse(stripLiteral(aliasTs!)), onHead: Boolean(onHead),
+    }));
   };
   const all = await others('agent.swmCleanup.headOperations');
-  if (all.length === 0) return false;
-  const free = new Set(await others('agent.swmCleanup.freeHeadOperations', scope.storageAckNotRetained('', '?aliasOp', '?aliasTs', 'Alias')));
-  return all.some((operation) => !free.has(operation));
+  const isOver = ({ time }: { time: number }) => time < Date.parse(scope.cutoff);
+  // An operation can have two times. This run removes it when one of them is over and nothing keeps it.
+  const free = all.some(isOver)
+    ? (await others('agent.swmCleanup.freeHeadOperations', scope.storageAckNotRetained('', '?aliasOp', '?aliasTs', 'Alias'))).filter(isOver)
+    : [];
+  return all
+    .filter(({ operation }) => !free.some((gone) => gone.operation === operation))
+    .sort((a, b) => Number(b.onHead) - Number(a.onHead) || b.time - a.time)[0];
+}
+
+/**
+ * Take the operation `expired` off the head. A head that names `heir` keeps its other names, as a queued publish
+ * or a confirmation can count on each of them. Any other head names `heir` alone from then on. That is written in
+ * one request, as a head that names two operations with different settings cannot be read. A store without updates
+ * gets the new name first, so that a run that is cut short leaves a head that the next one completes.
+ */
+async function passHeadOn({ store, metaGraph }: SwmExpiryScope, headSubject: string, expired: string, heir: HeadHeir): Promise<void> {
+  const predicate = `${DKG}shareOperationId`;
+  const name = (object: string) => [{ graph: metaGraph, subject: headSubject, predicate, object }];
+  const source = 'agent.swmCleanup.passHeadOn';
+  if (!heir.onHead) {
+    const row = (id: string) => `GRAPH <${metaGraph}> { <${headSubject}> <${predicate}> ${id} }`;
+    if (await tryUpdateWithTouchedGraphs(
+      store,
+      `DELETE { ${row('?old')} } INSERT { ${row(sparqlString(stripLiteral(heir.id)))} } WHERE { ${row('?old')} }`,
+      [metaGraph],
+      { source, writtenGraphs: [metaGraph] },
+    )) return;
+    await store.insert(name(heir.id), { source });
+  }
+  await store.delete(name(expired), { source });
 }
 
 /** The operations' own rows, then this core's signed-ACK records of them. */
