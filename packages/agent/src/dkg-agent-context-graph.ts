@@ -24,7 +24,7 @@ import { BEACON_ACCESS_POLICY_CURATED } from './swm/cg-discovery-beacon.js';
 import { toLibp2pPeerId } from './p2p/peer-id.js';
 import { LOCAL_ACCESS_OPEN, LOCAL_ACCESS_CURATED, EVM_PUBLISH_CURATED, EVM_PUBLISH_OPEN, MAX_CONTEXT_GRAPH_PARTICIPANT_AGENTS } from './dkg-agent-constants.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
-import { LocalContextGraphRegistrationStatusStore } from './local-context-graph-registration-status.js';
+import { beginContextGraphRegistration, LocalContextGraphRegistrationStatusStore } from './local-context-graph-registration-status.js';
 import { storeAdmissionRetrier } from './store-admission-retry.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { createLocalContextGraphOriginMembershipRecord } from './local-context-graph-provenance.js';
@@ -1300,7 +1300,10 @@ export class ContextGraphMethods extends DKGAgentBase {
     if (this.contextGraphRegistrationsInFlight.has(id)) {
       throw new Error(`Context graph "${id}" registration is already in flight`);
     }
-    this.contextGraphRegistrationsInFlight.add(id);
+    // One that ran and ended since the status was read may have sent a transaction: begin again with what it left.
+    if (!await beginContextGraphRegistration(this.contextGraphRegistrationsInFlight, id, () => admitStoreStep(() => this.readLocalContextGraphRegistrationStatus(id)))) {
+      return this.registerContextGraph(id, opts);
+    }
     let onChainId: string;
     let own: ContextGraphStorageEntry | null = null;
     try {

@@ -160,6 +160,64 @@ describe('Context Graph registration durability transition', () => {
     agent.contextGraphRegistrationsInFlight.delete(id);
   });
 
+  // One registration reads that the graph is unregistered and is held there, while another one runs from start to end.
+  it.each([
+    { outcome: 'an unknown outcome', left: 'pending', second: 'has a pending registration outcome' },
+    { outcome: 'success', left: 'registered', second: 'is already registered on-chain' },
+  ])('sends nothing after another registration ran and ended with $outcome meanwhile', async ({ left, second }) => {
+    const id = `registration-overtaken-${left}`;
+    const { agent, ownerAddress } = await fixture(id);
+    const sent = vi.fn(async () => {
+      if (left === 'pending') throw new Error('timeout waiting for the receipt');
+      return successfulRegistration();
+    });
+    agent.registerContextGraphOnChain = sent;
+    const originalQuery = agent.store.query.bind(agent.store);
+    let letGo!: () => void;
+    const held = new Promise<void>((resolve) => { letGo = resolve; });
+    let reachedHold!: () => void;
+    const holding = new Promise<void>((resolve) => { reachedHold = resolve; });
+    let holds = 0;
+    agent.store.query = async (sparql, options) => {
+      if (options?.source === 'agent.contextGraph.register.description' && (holds += 1) === 1) {
+        reachedHold();
+        await held;
+      }
+      return originalQuery(sparql, options);
+    };
+
+    const first = agent.registerContextGraph(id, { callerAgentAddress: ownerAddress });
+    await holding;
+    const other = agent.registerContextGraph(id, { callerAgentAddress: ownerAddress });
+    if (left === 'pending') await expect(other).rejects.toThrow('timeout waiting for the receipt');
+    else await expect(other).resolves.toMatchObject({ onChainId: '42' });
+    expect(await registrationStatus(agent, id)).toBe(left);
+    letGo();
+
+    await expect(first).rejects.toThrow(second);
+    expect(sent).toHaveBeenCalledTimes(1);
+    expect(await registrationStatus(agent, id)).toBe(left);
+    expect(agent.contextGraphRegistrationsInFlight.has(id)).toBe(false);
+  });
+
+  it('is free for the next try when the status cannot be read again', async () => {
+    const id = 'registration-status-unreadable';
+    const { agent, ownerAddress } = await fixture(id);
+    agent.registerContextGraphOnChain = vi.fn(async () => successfulRegistration());
+    const readStatus = agent.readLocalContextGraphRegistrationStatus.bind(agent);
+    let reads = 0;
+    agent.readLocalContextGraphRegistrationStatus = async (contextGraphId) => {
+      if (contextGraphId === id && (reads += 1) === 2) throw new Error('status read failed');
+      return readStatus(contextGraphId);
+    };
+
+    await expect(agent.registerContextGraph(id, { callerAgentAddress: ownerAddress })).rejects.toThrow('status read failed');
+    expect(agent.registerContextGraphOnChain).not.toHaveBeenCalled();
+    expect(agent.contextGraphRegistrationsInFlight.has(id)).toBe(false);
+
+    await expect(agent.registerContextGraph(id, { callerAgentAddress: ownerAddress })).resolves.toMatchObject({ onChainId: '42' });
+  });
+
   it('restores pending when the final registered marker cannot be committed', async () => {
     const id = 'registration-final-marker-failure';
     const { agent, ownerAddress } = await fixture(id);

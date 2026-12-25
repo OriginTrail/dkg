@@ -15,6 +15,27 @@ export type LocalContextGraphRegistrationStatus =
   | 'pending'
   | 'registered';
 
+/**
+ * Mark a graph's registration as running, then read its status once more. False when another
+ * registration ran and ended since the caller read the status: it may have sent a transaction, so
+ * the caller begins again with the status that it left. The mark is gone then, as after a failed read.
+ */
+export async function beginContextGraphRegistration(
+  running: Set<string>,
+  contextGraphId: string,
+  readStatus: () => Promise<LocalContextGraphRegistrationStatus | null>,
+): Promise<boolean> {
+  running.add(contextGraphId);
+  let begun = false;
+  try {
+    const status = await readStatus();
+    begun = status !== 'pending' && status !== 'registered';
+  } finally {
+    if (!begun) running.delete(contextGraphId);
+  }
+  return begun;
+}
+
 export interface LocalContextGraphRegistrationStatusStoreOptions {
   readonly store: TripleStore;
   readonly markProjectionDirty: (contextGraphId: string) => void;
