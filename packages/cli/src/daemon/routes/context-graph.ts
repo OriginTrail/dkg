@@ -2052,7 +2052,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     if (readAuthority.outcome === 'denied') {
       recordCatchupRequest('forbidden', shouldSyncSharedMemory);
       return jsonResponse(res, 403, {
-        error: callerAddr
+        code: 'CONTEXT_GRAPH_READ_DENIED', error: callerAddr
           ? `Your agent (${callerAddr}) is not authorized to read this project. Ask the curator to invite you first.`
           : 'This node has no agent authorized to read this project. Ask the curator to invite an agent first.',
       });
