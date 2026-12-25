@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The network suites of devnet/suites.json, for scripts/devnet-comprehensive.sh (`list`) and for
+// The network suites of devnet/suites.json, for scripts/devnet-comprehensive.sh (`list`, `exit3`) and for
 // .github/workflows/network-tests.yml (`jobs`). Imports nothing outside Node, so both can run it before an install.
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -99,7 +99,9 @@ function main([command]) {
     }
   } else if (command === 'jobs') {
     console.log(JSON.stringify(planJobs(suites, { selection: env.SUITES, times: env.TIMES, inARow: env.IN_A_ROW === 'true' })));
-  } else throw new Error('usage: devnet-suites.mjs list|jobs');
+  } else if (command === 'exit3') {
+    console.log(suites.filter(({ exit3 }) => exit3 === 'SKIPPED').map(({ id }) => id).join(' '));
+  } else throw new Error('usage: devnet-suites.mjs list|jobs|exit3');
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {

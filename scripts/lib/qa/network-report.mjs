@@ -30,9 +30,9 @@ export function jobResult({ name, suites, reportDirs, stores, commit, version, a
 
 const WORDS = {
   CANCELLED: 'stopped (time limit)', RUNNING: 'stopped (time limit)', PENDING: 'not run', NOT_RUN: 'not run',
-  MISSING: 'suite file missing', NO_RESULT: 'no result from the job',
+  SKIPPED: 'SKIPPED (could not test anything)', MISSING: 'suite file missing', NO_RESULT: 'no result from the job',
 };
-const inWords = (result) => WORDS[result] ?? result.replace(/^FAIL:3$/, 'FAIL (skipped itself, exit 3)').replace(/^FAIL:(\d+)$/, 'FAIL (exit $1)');
+const inWords = (result) => WORDS[result] ?? result.replace(/^FAIL:(\d+)$/, 'FAIL (exit $1)');
 
 /** "1-2 oxigraph-server, 3-4 blazegraph, 5-6 sparql-http" */
 export function storesInWords(stores) {

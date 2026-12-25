@@ -12,7 +12,11 @@ const suiteFiles = ['v10-rc-validation.sh', '_devnet-full-sweep.sh', 'devnet-tes
   'devnet-test-rc11-promote-crash-recovery.sh', 'devnet-test-rc11-shutdown-mid-publish.sh', 'devnet-test-rfc38-all.sh',
   ...['hub-rotation', 'multi-rpc-failover', 'libp2p-tunables', 'cg-phonebook', 'ack-rejection-reasons'].map(p => `devnet-probe-${p}.sh`),
   'devnet-test-node-ui-smoke.sh', 'devnet-test-large-catalog.sh', 'devnet-test-private-inventory-growth.sh',
-  'libp2p-soak-test.sh', 'devnet-swm-soak-gate.sh', 'devnet-soak-rs.sh'];
+  'libp2p-soak-test.sh', 'devnet-swm-soak-gate.sh', 'devnet-soak-rs.sh',
+  ...['store-outage', 'managed-oxigraph-caller-abort', 'issue-1561-rpc-throttle-retry', 'issue-1562-receipt-timeout',
+    'issue-1567-global-cli-rollback', 'issue-1573-publish-fundability', 'issue-1576-publisher-readiness', 'issue-1585-named-ka-swm',
+    'swm-recovery', 'issue-1580-bounded-outbox-drain', 'issue-1577-ack-outbox-ownership', 'curator-ack-gate',
+    'issue-1579-outbox-backoff', 'cg-registration-deposit', 'upgrade'].map(name => `devnet-test-${name}.sh`)];
 
 function setup(t, { missing = [], fail = {}, first = 'exit 0' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'dkg-comprehensive-'));
@@ -34,7 +38,7 @@ function setup(t, { missing = [], fail = {}, first = 'exit 0' } = {}) {
 }
 function launch(dir, overrides = {}) {
   const env = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, RESULTS_DIR: join(dir, 'results'), NUM_NODES: '1' };
-  for (const key of ['SOAK_ONLY', 'SKIP_SOAK', 'SKIP_UI', 'SKIP_PROBES', 'SKIP_RFC38_EXTRAS', 'SKIP_RFC49', 'FAIL_FAST', 'DEVNET_DIR', 'ONLY_SUITES']) delete env[key];
+  for (const key of ['SOAK_ONLY', 'SKIP_SOAK', 'SKIP_UI', 'SKIP_PROBES', 'SKIP_RFC38_EXTRAS', 'SKIP_RFC49', 'SKIP_REGRESSIONS', 'SKIP_UPGRADE', 'FAIL_FAST', 'DEVNET_DIR', 'ONLY_SUITES']) delete env[key];
   const child = spawn('bash', [join(dir, 'scripts/devnet-comprehensive.sh')], { env: { ...env, ...overrides } });
   let stdout = '', stderr = '';
   child.stdout.on('data', c => stdout += c); child.stderr.on('data', c => stderr += c);
@@ -91,10 +95,10 @@ test('the large-catalog suite has one entry, after the node-ui smoke and before 
   const partial = setup(t, { first: 'exit 1' });
   await launch(partial, { FAIL_FAST: '1', SKIP_UI: '1', SKIP_PROBES: '1', SKIP_RFC38_EXTRAS: '1', SKIP_RFC49: '1', SKIP_SOAK: '1' }).done;
   assert.deepEqual(matchingReports(partial).suites.filter(s => s.group === 'large-catalog').map(s => s.id), ['large-catalog']);
-  // Its result is its exit status: a SKIP (exit 3) is not a pass.
+  // A SKIP (exit 3) is not a pass.
   const skipped = setup(t, { fail: { 'devnet-test-large-catalog.sh': 3 } });
   assert.equal((await launch(skipped, { SKIP_SOAK: '1' }).done).status, 1);
-  assert.equal(matchingReports(skipped).suites.find(s => s.group === 'large-catalog').result, 'FAIL:3');
+  assert.equal(matchingReports(skipped).suites.find(s => s.group === 'large-catalog').result, 'SKIPPED');
 });
 
 test('the private-inventory suite has one entry, after the large catalog and before the soak', async t => {
@@ -112,10 +116,41 @@ test('the private-inventory suite has one entry, after the large catalog and bef
   await launch(partial, { FAIL_FAST: '1', SKIP_UI: '1', SKIP_PROBES: '1', SKIP_RFC38_EXTRAS: '1', SKIP_RFC49: '1', SKIP_SOAK: '1' }).done;
   assert.deepEqual(matchingReports(partial).suites.filter(s => s.group === 'private-inventory').map(s => s.id),
     ['private-inventory-growth']);
-  // Its result is its exit status: a SKIP (exit 3), such as an unbuilt agent package, is not a pass.
+  // A SKIP (exit 3), such as an unbuilt agent package, is not a pass.
   const skipped = setup(t, { fail: { 'devnet-test-private-inventory-growth.sh': 3 } });
   assert.equal((await launch(skipped, { SKIP_SOAK: '1' }).done).status, 1);
-  assert.equal(matchingReports(skipped).suites.find(s => s.group === 'private-inventory').result, 'FAIL:3');
+  assert.equal(matchingReports(skipped).suites.find(s => s.group === 'private-inventory').result, 'SKIPPED');
+});
+
+test('exit 3 is SKIPPED only for a suite that says so: no pass, no stop, and the report has its reason', async t => {
+  const dir = setup(t, { fail: { 'devnet-test-store-outage.sh': 3, 'devnet-test-upgrade.sh': 3 } });
+  const why = '[store-outage] SKIP: no store to stop';
+  writeFileSync(join(dir, 'scripts/devnet-test-store-outage.sh'), `#!/bin/bash\necho '${why}'\nexit 3\n`, { mode: 0o755 });
+  const result = await launch(dir, { FAIL_FAST: '1' }).done;
+  assert.equal(result.status, 1);
+  const receipt = matchingReports(dir);
+  assert.deepEqual(receipt.suites.filter(s => s.result !== 'PASS').map(s => [s.id, s.result]),
+    [['store-outage', 'SKIPPED'], ['upgrade-from-previous-release', 'SKIPPED']]);
+  assert.equal(receipt.outcome, 'INCONCLUSIVE'); assert.equal(receipt.totals.skipped, 2); assert.equal(receipt.totals.fail, 0);
+  assert.ok(result.stdout.includes(why)); assert.ok(readFileSync(join(dir, 'results/REPORT.md'), 'utf8').includes(why));
+
+  // Everywhere else 3 is a failure like any other: the sweep ends with the number of its failed scripts.
+  const failing = setup(t, { fail: { '_devnet-full-sweep.sh': 3 } });
+  assert.equal((await launch(failing).done).status, 1);
+  assert.equal(matchingReports(failing).outcome, 'FAIL'); assert.equal(report(failing).suites[1].result, 'FAIL:3');
+});
+
+test('the regression scripts and the upgrade come last, and each has its switch', async t => {
+  const dir = setup(t, { first: 'exit 1' });
+  await launch(dir, { FAIL_FAST: '1' }).done;
+  const groups = report(dir).suites.map(s => s.group);
+  assert.equal(groups.at(-1), 'upgrade', 'it replaces the network');
+  assert.equal(report(dir).suites.at(-2).id, 'cg-registration-deposit', 'it changes a setting of the whole chain');
+  assert.equal(groups.indexOf('regression'), groups.lastIndexOf('soak') + 1);
+  const without = setup(t, { first: 'exit 1' });
+  await launch(without, { FAIL_FAST: '1', SKIP_REGRESSIONS: '1', SKIP_UPGRADE: '1' }).done;
+  assert.equal(report(without).suites.at(-1).group, 'soak');
+  assert.deepEqual(report(without).filters, ['SKIP_REGRESSIONS=1', 'SKIP_UPGRADE=1']);
 });
 
 test('complete valid run succeeds and snapshots every registered suite before execution', async t => {
@@ -303,7 +338,8 @@ test('preflight failure preserves exit 2 and incomplete matching reports', async
 });
 
 test('pure reducer never passes empty, unknown or unfinished states', () => {
-  for (const suites of [[], [{ result: 'PENDING' }], [{ result: 'RUNNING' }], [{ result: 'MISSING' }], [{ result: 'BOGUS' }]]) {
+  for (const suites of [[], [{ result: 'PENDING' }], [{ result: 'RUNNING' }], [{ result: 'MISSING' }], [{ result: 'BOGUS' }],
+    [{ result: 'SKIPPED' }], [{ result: 'PASS' }, { result: 'SKIPPED' }]]) {
     assert.equal(summarizeComprehensive(suites).outcome, 'INCONCLUSIVE');
   }
 });

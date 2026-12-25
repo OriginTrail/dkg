@@ -13,6 +13,8 @@
 #   7. large graph catalog (scoped queries on a node of about 100,000 graphs)
 #   8. private share inventory growth (pages, restart, rollback refusal)
 #   9. soak suite (libp2p / SWM / RS)
+#  10. regression scripts, one entry each
+#  11. upgrade from the previous release (replaces the devnet, so it is the last)
 #
 # Bash 3.2 compatible (uses parallel indexed arrays instead of
 # `declare -A`).
@@ -33,6 +35,8 @@
 #   SKIP_PROBES=1       skip the rc.12-specific probes
 #   SKIP_RFC38_EXTRAS=1 skip the rfc38-all suite
 #   SKIP_UI=1           skip the node-ui smoke
+#   SKIP_REGRESSIONS=1  skip the regression scripts
+#   SKIP_UPGRADE=1      skip the upgrade from the previous release
 #   FAIL_FAST=1         stop on first FAIL
 #   DEVNET_CANCEL_GRACE_SECONDS  cleanup grace before SIGKILL (default 300)
 #   SOAK_RS_SECONDS     length of the devnet-soak-rs run (default 1800)
@@ -68,7 +72,7 @@ FILTERS=""
 INTERRUPTED=0
 ACTIVE_PID=""
 FINAL_EXIT=0
-for flag in SKIP_RFC49 SKIP_RFC38_EXTRAS SKIP_PROBES SKIP_UI SKIP_SOAK SOAK_ONLY; do
+for flag in SKIP_RFC49 SKIP_RFC38_EXTRAS SKIP_PROBES SKIP_UI SKIP_SOAK SKIP_REGRESSIONS SKIP_UPGRADE SOAK_ONLY; do
   value=$(printenv "$flag" 2>/dev/null || true)
   if { [ "$flag" = SKIP_RFC49 ] && [ -n "$value" ]; } || [ "$value" = 1 ]; then
     PARTIAL=1
@@ -225,6 +229,9 @@ done <<EOF
 $SUITE_LIST
 EOF
 
+# Suites whose exit 3 means "could not test anything": SKIPPED, neither a pass nor a failure.
+EXIT3_SKIPS=" $(node "$REPO_ROOT/scripts/lib/qa/devnet-suites.mjs" exit3) "
+
 write_report "$RESULTS/PLAN.json" plan || exit 2
 log "Registered ${#SUITE_IDS[@]} suite(s):"
 i=0
@@ -274,6 +281,9 @@ while [ "$i" -lt "${#SUITE_IDS[@]}" ]; do
   if [ "$ec" -eq 0 ]; then
     SUITE_RESULTS[$i]="PASS"
     log "PASS $id  (${elapsed}s)"
+  elif [ "$ec" -eq 3 ] && [ "${EXIT3_SKIPS#* "$id" }" != "$EXIT3_SKIPS" ]; then
+    SUITE_RESULTS[$i]="SKIPPED"
+    log "SKIPPED $id  (${elapsed}s): $(grep -a 'SKIP' "$logfile" 2>/dev/null | tail -1)"
   else
     SUITE_RESULTS[$i]="FAIL:$ec"
     log "FAIL $id  (exit=$ec, ${elapsed}s)"

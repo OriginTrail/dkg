@@ -237,8 +237,15 @@ only valid suite exit zeros remains PASS.
 The EXIT finalizer first turns RUNNING into CANCELLED and PENDING into NOT_RUN.
 `comprehensive-report.mjs` derives JSON, Markdown, console totals and the selection
 exit from that one finalized snapshot and `summarizeComprehensive`; the shell no
-longer maintains a second set of totals. Both reports include all six totals,
+longer maintains a second set of totals. Both reports include all totals,
 individual suite states, overall/selection outcomes, interruption and filters.
+
+A suite with `"exit3": "SKIPPED"` in `devnet/suites.json` ends with 3 when it could
+not test anything. That is recorded as SKIPPED, with the end of its log in the
+report: neither a pass nor a failure of the product. FAIL_FAST does not stop at it,
+and a run that has one is INCONCLUSIVE and exits non-zero. The table of the
+workflow shows it as not passed, too. Exit 3 of any other suite stays FAIL:3 (for
+the two aggregators it means three failed scripts).
 
 Suites run in separate Bash process groups. Cancellation sends SIGTERM to the
 active group, allows recovery/EXIT cleanup and its descendants to finish, then
@@ -274,8 +281,8 @@ a skip flag.
 
 The workflow **Network tests** (`.github/workflows/network-tests.yml`) builds once
 and then runs every suite on a fresh six-node devnet of its own, up to 15 at the
-same time. It takes about 50 minutes; the same suites in a row take about two and
-a half hours. Start it by hand for a branch or tag:
+same time. It takes about 50 minutes; the same suites in a row take about three
+and a half hours. Start it by hand for a branch or tag:
 
 ```bash
 gh workflow run network-tests.yml --ref main                              # every suite once
@@ -290,6 +297,11 @@ gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
   `devnet-comprehensive.sh` without any selection, with its complete report, then
   the extras. Some defects only show on a network that has been used for a while,
   so the side-by-side run does not replace it.
+- **The regression scripts share two networks**, one for the two that stop a store.
+  Most take less time than the start of a network. Asked for alone, a script brings
+  the first of its network along.
+- **The upgrade suite replaces its network** with one on the previous release. It
+  fetches that tag and builds it (about seven minutes) under `.devnet-versions/`.
 - **Two suites share the network of `devnet-full-sweep`**, because they read what
   an earlier suite left behind. `probe-ack-rejection-reasons` publishes nothing and
   reads the nodes' logs; on a fresh network it would pass without having seen a
