@@ -13,7 +13,8 @@ import { type ContentPartition } from './content-partition-policy.js';
 import { classifyScopedContentGraph, isKnownChildContextGraphPartition, queryOptionNamingReadGraphPartition } from './scoped-content-partition.js';
 import { stripSparqlLiteralValue } from './query-binding.js';
 import { readScopedContentGraphCatalog, readRegisteredViewSubGraphs, readChildContextGraphAuthority } from './scoped-content-graph-catalog.js';
-import { resolveLegacyRouteScope } from './legacy-route-scope.js';
+import { resolveCombinedRouteScope, resolveLegacyRouteScope } from './legacy-route-scope.js';
+import { hasAggregation, hasCrossGraphUnsafeModifier } from './sparql-solution-set-modifiers.js';
 import { resolveQueryReadPlan, type QueryReadPlan } from './query-read-plan.js';
 import { classifyMeteredQuery, meterQueryScope, reportRoutedGraphs, reportGraphScopeRewrite, startRoutedRead } from './query-scope-meters.js';
 import { storeOptions } from './query-store-options.js';
@@ -289,13 +290,18 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     // classified same-CG content selected for this caller and sub-graph.
     const routedScope = 'kind' in datasetGraphs ? initialGraphScope : prepareCallerGraphAssignments(this.sparqlEngine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(initialGraphScope,
       datasetGraphs, { boundByDataset: boundByGraphDataset(this.sparqlEngine, initialGraphScope, datasetGraphs) })));
+    const routeOptions = { discover: (prefix: string) => this.discoverGraphsByPrefix(prefix, reads), engine: this.sparqlEngine,
+      selectHeld: this.sparqlEngine === 'oxigraph' && requiresHeldGraphDataset(initialGraphScope)
+        ? (held: readonly GraphCandidate[]) => heldGraphSelection(held, catalogReads, options?.signal) : undefined };
     const resolve = (target: { root: string; family: 'data' | 'shared-memory' }) => resolveLegacyRouteScope(
-      routedScope, { ...target, discover: prefix => this.discoverGraphsByPrefix(prefix, reads),
-        fallbackPolicy: plan.fallbackPolicy, engine: this.sparqlEngine, authorizedDataset: datasetGraphs,
-        selectHeld: this.sparqlEngine === 'oxigraph' && requiresHeldGraphDataset(initialGraphScope)
-          ? candidates => heldGraphSelection(candidates, catalogReads, options?.signal) : undefined });
+      routedScope, { ...target, ...routeOptions, fallbackPolicy: plan.fallbackPolicy, authorizedDataset: datasetGraphs });
     const route = plan.policy.execution;
     if (route.kind === 'combined') {
+      // A count or a group covers both parts, so it cannot be put together from two answers. ORDER BY, LIMIT
+      // and OFFSET alone still apply to each part: callers rely on getting rows of both.
+      if (!routedScope.hasGraphClause && hasAggregation(routedScope)) {
+        return this.execAndNormalize(await resolveCombinedRouteScope(routedScope, [route.data, route.sharedMemory], routeOptions), reads);
+      }
       const dataScope = await resolve(route.data);
       const sharedScope = await resolve(route.sharedMemory);
       const dataResult = await this.execCallerQuery(dataScope, reads);
@@ -1216,43 +1222,6 @@ function dedupeQuads(quads: Quad[]): Quad[] {
     out.push(q);
   }
   return out;
-}
-
-/**
- * True when a SELECT carries a solution-set modifier whose semantics
- * cannot be reconstructed from per-graph result slices: DISTINCT,
- * ORDER BY, LIMIT, OFFSET, GROUP BY, HAVING, or an aggregate function
- * in the projection. Used by the per-graph multi-graph fallback (the
- * inner-UNION case in `queryMultipleGraphs`) to reject shapes that
- * would otherwise return duplicate / mis-ordered / over-limit rows.
- *
- * Consume the canonical prepared token stream so active UCHAR spellings are
- * decoded exactly as they will be for execution while strings, comments, and
- * IRI bodies remain opaque. The aggregate check is intentionally broad — any
- * standard aggregate invalidates naive concatenation because per-graph
- * partial aggregates cannot be combined post-hoc.
- */
-function hasCrossGraphUnsafeModifier(scope: PreparedGraphScope): boolean {
-  const tokens = scope.prepared.tokens;
-  const singleWordModifiers = new Set(['DISTINCT', 'HAVING', 'LIMIT', 'OFFSET']);
-  const aggregates = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'SAMPLE', 'GROUP_CONCAT']);
-  for (let index = 0; index < tokens.length; index++) {
-    const token = tokens[index];
-    if (token?.kind !== 'word') continue;
-    if (singleWordModifiers.has(token.upper)) return true;
-    const next = tokens[index + 1];
-    if (
-      (token.upper === 'ORDER' || token.upper === 'GROUP')
-      && next?.kind === 'word'
-      && next.upper === 'BY'
-    ) return true;
-    if (
-      aggregates.has(token.upper)
-      && next?.kind === 'symbol'
-      && next.logicalValue === '('
-    ) return true;
-  }
-  return false;
 }
 
 /** Route visibility is derived from inventory, independently of content authority. */
