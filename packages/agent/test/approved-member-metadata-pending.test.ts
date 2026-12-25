@@ -15,7 +15,7 @@ import {
   readApprovedMemberMetadataPending,
   refuseUnlistedWorkspaceSigner,
   watchCuratorSnapshotForApprovedMember,
-  withCallerJoinState,
+  withCallerJoinStates,
 } from '../src/internal/context-graph-authority/approved-member-metadata-pending.js';
 import {
   isContextGraphAuthorityUnavailableMarker,
@@ -322,13 +322,16 @@ describe('a join approval whose member list is pending (#3421)', () => {
   });
 
   describe('the listing row of the caller', () => {
+    const joinStates = (member: DKGAgent, row: { id: string; callerInvolved: boolean }, caller: string) =>
+      withCallerJoinStates(member, [row], caller, { timeoutMs: 5_000, concurrency: 1 });
+
     it('shows the pending approval on a row that does not involve the caller yet', async () => {
       const { member, address } = await approvedMember();
       const row = { id: CONTEXT_GRAPH, callerInvolved: false };
 
-      await expect(withCallerJoinState(member, row, address))
-        .resolves.toEqual({ ...row, joinState: 'approved-metadata-pending' });
-      await expect(withCallerJoinState(member, row, CURATOR_AGENT)).resolves.toBe(row);
+      await expect(joinStates(member, row, address))
+        .resolves.toEqual({ rows: [{ ...row, joinState: 'approved-metadata-pending' }], complete: true });
+      await expect(joinStates(member, row, CURATOR_AGENT)).resolves.toEqual({ rows: [row], complete: true });
     });
 
     it('is what the context-graph listing shows the caller', async () => {
@@ -354,13 +357,42 @@ describe('a join approval whose member list is pending (#3421)', () => {
       const { member, address } = await approvedMember();
       const ownFacts = vi.spyOn(member, 'getOwnCgMetaFacts');
       const involved = { id: CONTEXT_GRAPH, callerInvolved: true };
-      await expect(withCallerJoinState(member, involved, address)).resolves.toBe(involved);
+      await expect(joinStates(member, involved, address)).resolves.toEqual({ rows: [involved], complete: true });
       expect(ownFacts).not.toHaveBeenCalled();
 
       ownFacts.mockRejectedValue(new Error('store fault'));
       const row = { id: CONTEXT_GRAPH, callerInvolved: false };
-      await expect(withCallerJoinState(member, row, address)).resolves.toBe(row);
+      await expect(joinStates(member, row, address)).resolves.toEqual({ rows: [row], complete: false });
     });
+
+    it('is read again by the next listing when the store did not answer in time', async () => {
+      const { member, address } = await approvedMember();
+      const host = member as unknown as {
+        requesterJoinStateCache(): Map<string, unknown>;
+        store: import('@origintrail-official/dkg-storage').TripleStore;
+      };
+      await host.store.insert(snapshot('public', [CURATOR_AGENT]));
+      host.requesterJoinStateCache().clear();
+      const query = host.store.query.bind(host.store);
+      let requests = 0;
+      vi.spyOn(host.store, 'query').mockImplementation(async (text, options) => {
+        // The first read of the approval gets no answer, only the end of its listing's time.
+        if (text.includes('SELECT ?status ?generation') && ++requests === 1) {
+          return new Promise((_resolve, reject) => {
+            options?.signal?.addEventListener('abort', () => reject(options.signal?.reason), { once: true });
+          });
+        }
+        return query(text, options);
+      });
+      const list = async () => (await member.listContextGraphs({ callerAgentAddress: address }))
+        .find((row) => row.id === CONTEXT_GRAPH);
+
+      const first = await list();
+      expect(first).toMatchObject({ callerInvolved: false });
+      expect(first).not.toHaveProperty('joinState');
+      expect(await list()).toMatchObject({ callerInvolved: false, joinState: 'approved-metadata-pending' });
+      expect(requests).toBe(2);
+    }, 10_000);
   });
 
   describe('a complete snapshot from the curator', () => {
