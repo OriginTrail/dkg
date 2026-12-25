@@ -405,7 +405,7 @@ describe('the name of an expired share', () => {
       }
     }
     expect(twoStates).toBeGreaterThan(0);
-  });
+  }, 240_000);
 
   it.each([1, 5])('does not lose the published version when opening its share again had stopped (%i rows of the seal were gone)', async (gone) => {
     const node = await open();

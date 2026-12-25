@@ -116,7 +116,8 @@ describe("a Program's own failures", () => {
       export async function run() { await invoke_tool('urn:tool:read', {}); return invoke_tool('urn:tool:read', {}); }`, '[]', { ...grant, maxCalls: 1 }))
       .toContain('BUDGET');
     expect(await own('export function run() { return new Promise(() => {}); }')).toContain('STALLED');
-    expect(await own('export function run() { while (true) {} }', '[]', { ...grant, timeoutMs: 200 })).toContain('TIMEOUT');
+    // Its worker has to start it first, which counts: with too little time the failure is the host's.
+    expect(await own('export function run() { while (true) {} }', '[]', { ...grant, timeoutMs: 2_000 })).toContain('TIMEOUT');
   }, 120000);
 
   it('are its own when its time runs out while it runs, not before its worker starts it or while it waits on the host', async () => {

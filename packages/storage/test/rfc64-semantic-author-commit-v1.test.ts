@@ -523,6 +523,7 @@ describe('RFC-64 typed semantic author commit v1', () => {
         : [competingHead, NEXT_SUBGRAPH_MUTATION, NEXT_CG_MUTATION, competingAppliedSet];
       await store.close();
       store = new OxigraphWorkerStore(path);
+      await store.query('ASK { ?s ?p ?o }'); // The first answer waits for the worker's start, which the limit below isn't for.
       const gateway = new SyncSemanticStoreV1(store);
       for (const expected of expectedRecords) {
         const result = await gateway.read({ coordinate: coordinateOf(expected) }, {

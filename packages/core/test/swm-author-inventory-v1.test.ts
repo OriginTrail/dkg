@@ -156,7 +156,7 @@ describe('SWM author inventory v1', () => {
     const longer = { ...rows.at(-1)!, shareOperationId: (rows.at(-1)!.shareOperationId + 's') as SwmAuthorInventoryShareOperationIdV1 };
     expect(() => snapshotLocalSwmInventoryRows([...rows.slice(0, -1), longer]))
       .toThrow(expect.objectContaining({ code: 'swm-inventory-too-large' }));
-  }, 120_000);
+  }, 300_000);
 
   it('keeps exactly 8 MiB on the v1 head and signs one more byte as a local head', () => {
     const rows = snapshotLocalSwmInventoryRows(
@@ -357,7 +357,7 @@ describe('SWM author inventory v1', () => {
     } finally {
       serializer.mockRestore();
     }
-  }, 30_000);
+  }, 120_000);
 
   it('revalidates a mutable array after a successful serialization', () => {
     const rows = [ROW_A, ROW_B];

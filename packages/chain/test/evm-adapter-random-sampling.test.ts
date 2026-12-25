@@ -33,7 +33,7 @@ describe('EVMChainAdapter random sampling integration', () => {
   beforeAll(async () => {
     // Use a unique port to avoid collision with the other Hardhat-backed tests.
     ctx = await spawnHardhatEnv();
-  }, 90_000);
+  }, 240_000); // longer than the harness's own 120 s for the node's start, so that its message is seen
 
   afterAll(async () => {
     await killHardhat(ctx);

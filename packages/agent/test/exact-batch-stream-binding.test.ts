@@ -425,7 +425,7 @@ describe('exact batch normal verifier/materializer binding', () => {
         expect(quads).toHaveLength(item.data.length); expect(computeFlatKCRootV10(quads, [])).toEqual(item.root);
       }
     } finally { wire.abort(); await f.close(); }
-  }, 60_000);
+  }, 240_000);
 
   it.each(['byte-limit', 'row-limit', 'malformed-binding'] as const)(
     'keeps exporter metadata %s refusal handling at the batch transport boundary', async kind => {

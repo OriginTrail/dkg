@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout } from 'node:timers/promises';
 import { DashboardDB, SqliteProtocolOutboxStore } from '@origintrail-official/dkg-node-ui';
 import { OutboxDrainer } from '@origintrail-official/dkg-agent/dist/p2p/outbox-drainer.js';
 
@@ -65,6 +65,11 @@ try {
     sample();
     assert.equal(drainer.getStats().claimedBytes, 0);
     collect();
+    // V8 frees array buffers on a thread of its own, which lags behind on a busy machine. What isn't freed stays in the peak.
+    for (let i = 0; i < 200 && process.memoryUsage().arrayBuffers > before.arrayBuffers + 64 * 1024; i++) {
+      await setTimeout(5);
+      collect();
+    }
   }
   const metadata = store.listMetadata();
   assert.equal(metadata.filter(entry => entry.attempts === 2).length, rows);
