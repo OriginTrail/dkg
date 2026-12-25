@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-import { RPC_READ_STALL_TIMEOUT_MS, RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS, RPC_LOG_SCAN_TIMEOUT_MS } from './evm-adapter-constants.js';
+import {
+  RPC_LOG_SCAN_TIMEOUT_MS,
+  RPC_READ_STALL_TIMEOUT_MS,
+  RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS,
+  RPC_SHARED_READ_SINGLE_RPC_TIMEOUT_MS,
+} from './evm-adapter-constants.js';
 
 /**
  * Named per-attempt timeout policy for a failover read: callers pick an intent,
@@ -13,6 +18,8 @@ import { RPC_READ_STALL_TIMEOUT_MS, RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS, RPC_LO
  *     one-RPC node.
  *   - `watchdogWideLogScan` — a background log scan that must not wedge a
  *     one-RPC node.
+ *   - `sharedPointRead`     — a foreground point read several callers share, so
+ *     none of them cancels it.
  *   - `failOpenFundingRead` — a fail-open funding/allowance read that must never
  *     stall selection (capped on EVERY attempt, including single-RPC).
  *   - `securityGatePointRead` — a live authorization read whose multi-RPC
@@ -24,6 +31,7 @@ export type ReadPolicy =
   | 'durablePagedLogScan'
   | 'watchdogPointRead'
   | 'watchdogWideLogScan'
+  | 'sharedPointRead'
   | 'failOpenFundingRead'
   | 'securityGatePointRead';
 
@@ -37,6 +45,7 @@ export type ReadPolicy =
  *   | durablePagedLogScan | uncapped                 | uncapped                |
  *   | watchdogPointRead   | RPC_READ_STALL (4s)      | RPC_READ_STALL (4s)    |
  *   | watchdogWideLogScan | RPC_LOG_SCAN (30s)       | RPC_LOG_SCAN (30s)     |
+ *   | sharedPointRead     | RPC_READ_STALL (4s)      | SHARED_READ (30s)      |
  *   | failOpenFundingRead | RPC_READ_STALL (4s)      | RPC_READ_STALL (4s)    |
  *   | securityGatePointRead | SECURITY_GATE (1s)     | uncapped                |
  *
@@ -51,7 +60,7 @@ export function resolveCapMs(policy: ReadPolicy, providerCount: number): number 
     return RPC_READ_STALL_TIMEOUT_MS;
   }
   if (policy === 'watchdogWideLogScan') return RPC_LOG_SCAN_TIMEOUT_MS;
-  if (providerCount <= 1) return undefined;
+  if (providerCount <= 1) return policy === 'sharedPointRead' ? RPC_SHARED_READ_SINGLE_RPC_TIMEOUT_MS : undefined;
   if (policy === 'securityGatePointRead') return RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS;
   return policy === 'wideLogScan' ? RPC_LOG_SCAN_TIMEOUT_MS : RPC_READ_STALL_TIMEOUT_MS;
 }
