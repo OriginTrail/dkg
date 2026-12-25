@@ -467,6 +467,42 @@ describe('the memory of missing assets', () => {
     clock.now += HOUR; expect(askAll(0)).toBe(20);
   });
 
+  it('shares the turns by the square root of the number of missing assets, with 240 an hour for all graphs', () => {
+    const assets = memory(), sizes = [1344, 340, 73, 34, 28, 20, 16, 7, 2];
+    const peers = Array.from({ length: 28 }, (_, index) => `p${index}`);
+    const graphs = sizes.map((size, graph) => Array.from({ length: size }, (_, ordinal) => target(ordinal, `graph-${graph}`)));
+    for (const asset of graphs.flat()) ask(assets, asset, 'gone');
+    const counts = sizes.map(() => 0);
+    // Each graph has a pass every five minutes, and as many after it as it has turns for.
+    const run = (hours: number, first = 0) => {
+      counts.fill(0);
+      for (const end = clock.now + hours * HOUR; clock.now < end;) {
+        clock.now += 5 * MINUTE;
+        for (let graph = first; graph < graphs.length; graph += 1) {
+          for (;;) {
+            assets.plan(`graph-${graph}`, peers, peers);
+            const next = graphs[graph]!.find((asset) => !assets.rests(asset));
+            if (!next) break;
+            counts[graph]! += 1;
+            ask(assets, next, assets.plannedPeers(next, peers)![0]);
+          }
+        }
+      }
+      return counts.map((count) => count / hours);
+    };
+    const share = (first: number) => sizes.map((size, graph) => graph < first ? 0
+      : 240 * Math.sqrt(size) / sizes.slice(first).reduce((sum, other) => sum + Math.sqrt(other), 0));
+    clock.now = 10 * HOUR; run(1);
+    const perHour = run(6);
+    perHour.forEach((count, graph) => expect(Math.abs(count - share(0)[graph]!)).toBeLessThan(0.5));
+    expect(perHour.map(Math.round)).toEqual([101, 51, 24, 16, 15, 12, 11, 7, 4]);
+    expect(Math.abs(perHour.reduce((sum, count) => sum + count) - 240)).toBeLessThan(1);
+    // The largest one gets its assets: the others share its turns from their next pass on.
+    for (const asset of graphs[0]!) assets.forget(asset);
+    run(1, 1);
+    run(6, 1).forEach((count, graph) => expect(Math.abs(count - share(1)[graph]!)).toBeLessThan(0.5));
+  });
+
   it('asks a peer that had an asset for twenty others at once, and for twenty more with each further one', () => {
     const assets = memory(), all = Array.from({ length: 60 }, (_, ordinal) => target(ordinal));
     for (const asset of all) missing(assets, 4 * HOUR, asset, ['a', 'b']);
