@@ -6,7 +6,10 @@
  * hash. The table leads with what a user needs to choose a graph (on-chain id,
  * access, publish policy, creation date, owner, on-chain state) and keeps the
  * full id last, because that id is the handle `dkg subscribe <id>` takes.
+ *
+ * Other nodes wrote the texts of a row, so each is printed through `peer-text.ts`.
  */
+import { peerName, peerTextLine, peerTextLines } from './peer-text.js';
 
 /** Chain-public facts the daemon attaches to a list row (`row.onChain`). */
 export interface ContextGraphListOnChainView {
@@ -39,6 +42,8 @@ export interface ContextGraphListRowView {
 }
 
 const NONE = '—';
+/** As long as an id may be: `info` shows in full a name that the list has to shorten. */
+const INFO_NAME_MAX_LENGTH = 256;
 
 /** The cleartext name, or null when the node knows the graph only by hash. */
 export function contextGraphDisplayName(row: ContextGraphListRowView): string | null {
@@ -114,9 +119,9 @@ export function formatContextGraphListTable(rows: readonly ContextGraphListRowVi
       shortAddress(row.onChain?.owner ?? row.creator),
       onChainState(row),
       localState(row),
-      contextGraphDisplayName(row) ?? NONE,
+      peerName(contextGraphDisplayName(row) ?? NONE),
       row.id,
-    ];
+    ].map((cell) => peerTextLine(cell));
   });
   const header = ['#', 'Access', 'Publish', 'Created', 'Owner', 'State', 'Local', 'Name', 'ID'];
   // The ID column is last and unpadded: it holds the full subscribe handle.
@@ -157,10 +162,10 @@ export function formatContextGraphInfo(row: ContextGraphListRowView): string[] {
   const name = contextGraphDisplayName(row);
   const chain = row.onChain;
   const lines = [
-    `  ID:             ${row.id}`,
-    ...(row.uri ? [`  URI:            ${row.uri}`] : []),
-    `  Name:           ${name ?? `${NONE} (known only by its on-chain name hash)`}`,
-    `  Description:    ${row.description ?? NONE}`,
+    `  ID:             ${peerTextLine(row.id)}`,
+    ...(row.uri ? [`  URI:            ${peerTextLine(row.uri)}`] : []),
+    `  Name:           ${name === null ? `${NONE} (known only by its on-chain name hash)` : peerName(name, INFO_NAME_MAX_LENGTH)}`,
+    `  Description:    ${peerTextLines(row.description ?? NONE, 18)}`,
     `  Type:           ${row.isSystem ? 'system' : 'user'}`,
     `  Access:         ${contextGraphAccess(row)}`,
     `  Local:          ${localState(row)}`,
@@ -180,8 +185,8 @@ export function formatContextGraphInfo(row: ContextGraphListRowView): string[] {
     );
   } else {
     lines.push(
-      `  Creator:        ${row.creator ?? NONE}`,
-      `  Created:        ${row.createdAt ?? NONE}`,
+      `  Creator:        ${peerTextLine(row.creator ?? NONE)}`,
+      `  Created:        ${peerTextLine(row.createdAt ?? NONE)}`,
     );
   }
   return lines;
