@@ -95,12 +95,27 @@ describe('a job and a direct publish that arrive while the graph\'s registration
           expect(d.registrations.filter((sent) => sent === 'success')).toHaveLength(1);
         } else {
           // The transaction may still be mined, so nobody sends another one.
-          expect(job).toMatchObject({ status: 'failed' });
+          const waiting = { status: 'failed', failure: {
+            code: 'workspace_unavailable', failedFromState: 'validated', retryable: true,
+            message: expect.stringContaining('The context graph is being registered on chain, and the result is not known yet.'),
+          } };
+          expect(job).toMatchObject(waiting);
           expect(direct.status).toBe(400);
-          d.clock.now += 3_600_000;
-          await d.take();
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            d.clock.now += 60_000;
+            await d.take();
+            if (starter === 'job') await d.take();
+          }
+          expect(await d.queue.getStatus(jobId)).toMatchObject({ ...waiting, retries: { retryCount: 3 } });
           expect(d.registrations).toEqual(['unknown']);
           expect(d.published).toEqual([]);
+
+          await d.mine();
+          d.clock.now += 60_000;
+          await d.take();
+          if (starter === 'job') await d.take();
+          expect(await d.queue.getStatus(jobId)).toMatchObject({ status: 'finalized' });
+          expect(d.registrations).toEqual(['unknown']);
         }
       } finally {
         await d.close();
