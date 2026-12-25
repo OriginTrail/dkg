@@ -51,7 +51,7 @@
 // as before. So is every write this node may not make: the preflight refuses
 // those before it reaches this wait.
 
-import { startWriteAnswerDeadline } from '@origintrail-official/dkg-core';
+import { startWriteAnswerDeadline, writeAnswerTimeLeftMs } from '@origintrail-official/dkg-core';
 import { contextGraphCatchupInProgress, hurryContextGraphCatchup } from './context-graph-catchup-progress.js';
 
 /** How long a write waits for its graph's catch-up, and how often it looks. Test seam. */
@@ -144,7 +144,8 @@ export interface KnownNotWritableAnswer {
 
 /**
  * Wait while this daemon catches up a subscribed graph that is not proven
- * synced yet, at most `writeReadinessWait.timeoutMs`. Returns at once when
+ * synced yet, at most `writeReadinessWait.timeoutMs`, counted from the start
+ * of the request's waits when it is part of one. Returns at once when
  * there is nothing to wait for, when shutdown has begun, or when `request`
  * has closed; shutdown and a closing request also end a wait in progress.
  * Returns `timed-out` at once while `MAX_WAITING_WRITES` others wait.
@@ -154,7 +155,9 @@ export async function awaitContextGraphWriteReadiness(
   contextGraphId: string,
   request?: WriteReadinessRequest,
 ): Promise<WriteReadinessOutcome> {
-  const deadline = Date.now() + writeReadinessWait.timeoutMs;
+  // The check before this wait may have taken long: the wait ends in time for the lookup of a sub-graph after it.
+  const { timeoutMs, answerWithinMs } = writeReadinessWait;
+  const deadline = Date.now() + Math.min(timeoutMs, (writeAnswerTimeLeftMs() ?? Infinity) - (answerWithinMs - timeoutMs));
   let waited = false;
   let wake: (() => void) | undefined;
   const interrupt = (): void => wake?.();

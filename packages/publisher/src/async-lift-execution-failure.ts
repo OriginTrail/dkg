@@ -51,6 +51,14 @@ function isTransientRpcFailure(error: unknown): boolean {
   }
 }
 
+function isRegistrationOutcomeOpen(error: unknown): boolean {
+  try {
+    return (error as { registrationOutcomeOpen?: unknown } | null | undefined)?.registrationOutcomeOpen === true;
+  } catch {
+    return false;
+  }
+}
+
 /** A typed funding-read outage is a cause, never proof that no publication was sent. */
 function isPcaFundingReadUnavailable(error: unknown): boolean {
   try {
@@ -139,7 +147,11 @@ function classifyKnowledgeAssetVmPublishPreconditionCode(error: unknown): LiftJo
   if (structuredCode === 'CONTEXT_GRAPH_NAME_TAKEN' || structuredCode === 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS') {
     return 'authority_forbidden';
   }
-  if (structuredCode === 'PUBLISH_INTENT_STALE') return 'publish_intent_stale';
+  // The agent marks what the registration before the publish failed with while its result is open.
+  if (isRegistrationOutcomeOpen(error)) return 'workspace_unavailable';
+  if (structuredCode === 'PUBLISH_INTENT_STALE' || structuredCode === 'PUBLISH_SHARE_EXPIRED') return 'publish_intent_stale';
+  // The agent asks about other publishes of the asset before it signs one for the job.
+  if (structuredCode === 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS') return 'workspace_unavailable';
   // The EVM adapter rejects this before signing or broadcasting. Keep it in
   // the validated retry lane, where an operator can raise the cap or wait for
   // the base fee to fall. It must never create durable transaction evidence.
@@ -277,6 +289,12 @@ export function decideExecutionFailure(input: ExecutionFailureInput): LiftJobFai
     const diagnosticMessage = code === 'validation_unknown' ? 'Publication validation failed for an unknown reason'
       : cause === 'store_read_transport' ? 'Publication validation dependency read was interrupted'
       : cause === 'content' ? 'Publication payload failed deterministic validation'
+      : errorCode === 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' ? 'Another publish of this asset is running, or its transaction is not settled yet. '
+        + 'Nothing was sent for this job. The node tries it again by itself.'
+      : code === 'workspace_unavailable' && isRegistrationOutcomeOpen(error) ? 'The context graph is being registered on chain, and the result is not known yet. '
+        + 'Nothing was published for this job. The node tries it again by itself.'
+      : errorCode === 'PUBLISH_SHARE_EXPIRED' ? 'The share of this asset has expired while the job waited, so nothing was published. '
+        + 'Share the asset again, then queue the publish again.'
       : staged ? `Publication validation failed (${code})`
       : nameTaken ? `${message} This job has ended. When the reason is gone, queue the publish again.` : message;
     return prepareLiftJobFailure({

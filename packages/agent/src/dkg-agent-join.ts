@@ -3236,7 +3236,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       curatorPeerId,
       { automatic: options.automatic === true && (previousRequesterState === null || previousRequesterState.automatic === true) },
     );
-    const forgetIntent = this.rememberJoinIntent(contextGraphId, delegation.agentAddress);
+    const forgetIntent = await this.rememberJoinIntent(contextGraphId, delegation.agentAddress, previousRequesterState);
     let acceptedForDelivery = false;
     try {
     const payload = JSON.stringify({ contextGraphId, delegation, agentName, requestGeneration });
@@ -3352,9 +3352,16 @@ export class JoinRequestMethods extends DKGAgentBase {
       errors: ['Curator peer id resolves to this node; submit the join request locally.'],
     };
     } finally {
-      if (!acceptedForDelivery && await this.restoreRequesterJoinStateAfterFailedForward(
-        contextGraphId, delegation.agentAddress, requestGeneration, previousRequesterState,
-      )) forgetIntent();
+      if (!acceptedForDelivery) {
+        try {
+          if (await this.restoreRequesterJoinStateAfterFailedForward(
+            contextGraphId, delegation.agentAddress, requestGeneration, previousRequesterState,
+          )) await forgetIntent();
+        } catch (error) {
+          await forgetIntent(true);
+          throw error;
+        }
+      }
     }
   }
 

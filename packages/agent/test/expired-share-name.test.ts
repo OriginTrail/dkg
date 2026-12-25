@@ -164,6 +164,37 @@ describe('the name of an expired share', () => {
     expect(await node.record()).toEqual(shared);
   });
 
+  it('is freed by the queued publish that waited until the share expired, which says what to do', async () => {
+    const node = await open();
+    await node.create();
+    await node.share('first');
+    const queue = new TripleStoreAsyncLiftPublisher(node.store, { knowledgeAssetVmPublishHandler: {
+      preflight: ({ request }) => node.agent.preflightQueuedKnowledgeAssetVmPublishExecution(request),
+      execute: async () => { throw new Error('nothing may be sent'); },
+    } });
+    const jobId = await queue.enqueueKnowledgeAssetVmPublish(await node.agent.resolveFinalizedAssertionVmPublishIntent(CG, NAME));
+    later(31);
+    await node.expire();
+    await expect(node.create()).rejects.toThrow();
+
+    expect(await queue.processNext('wallet')).toMatchObject({ jobId, status: 'failed', failure: { code: 'publish_intent_stale', retryable: false,
+      message: 'The share of this asset has expired while the job waited, so nothing was published. Share the asset again, then queue the publish again.' } });
+    await node.create();
+    await node.share('first');
+    await expect(queue.enqueueKnowledgeAssetVmPublish(await node.agent.resolveFinalizedAssertionVmPublishIntent(CG, NAME))).resolves.not.toBe(jobId);
+  });
+
+  it.each([[29, undefined], [31, 0]])('is not called expired by a queued publish after %i days with a limit of %s', async (days, limit) => {
+    const node = await open();
+    await node.create();
+    await node.share('first');
+    const request = await node.agent.resolveFinalizedAssertionVmPublishIntent(CG, NAME);
+    node.agent.config.sharedMemoryTtlMs = limit;
+    later(days);
+    await node.store.deleteByPattern({ graph: contextGraphSharedMemoryMetaUri(CG) });
+    await expect(node.agent.preflightQueuedKnowledgeAssetVmPublishExecution(request)).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+  });
+
   it('is freed by a discard, which has nothing else left to do', async () => {
     const node = await open();
     await node.create();

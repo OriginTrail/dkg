@@ -15,7 +15,9 @@
  */
 
 import { createRpcTimeoutError, type CanonicalFinalizationReceipt, type OnChainPublishResult } from '@origintrail-official/dkg-chain';
-import { assertionLifecycleUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext } from '@origintrail-official/dkg-core';
+import {
+  assertionLifecycleUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, type AssertionSeal,
+} from '@origintrail-official/dkg-core';
 import {
   VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, computePrivateRootV10, isDefinitivePreAcceptanceSendFailure,
   readConfirmedGraphKnowledgeAssetMetadataEnvelope, withKeyedLocks,
@@ -54,6 +56,8 @@ interface UnconfirmedPublish {
   readonly request: KnowledgeAssetVmPublishRequest;
 }
 
+type SealedContent = Pick<AssertionSeal, 'kaUal' | 'assertionVersion' | 'merkleRoot'>;
+
 type Settlement =
   | { readonly state: 'recorded'; readonly publish: OnChainPublishResult }
   | { readonly state: 'pending'; readonly retryAtMs: number }
@@ -66,6 +70,8 @@ type Settlement =
 interface Runtime {
   /** How many of this node's own requests publish the asset right now. */
   readonly publishing: Map<string, number>;
+  /** By asset: the publish that runs now, see {@link onePublishAtATime}. */
+  readonly running: Map<string, { readonly content: string; readonly result: Promise<unknown> } | 'queued'>;
   storeIsEmpty: boolean;
   settling: boolean;
   turns: number;
@@ -77,7 +83,7 @@ const runtimeByAgent = new WeakMap<DKGAgent, Runtime>();
 function runtimeOf(agent: DKGAgent): Runtime {
   let runtime = runtimeByAgent.get(agent);
   if (!runtime) {
-    runtime = { publishing: new Map(), storeIsEmpty: false, settling: false, turns: 0, oldSeenUpToMs: 0 };
+    runtime = { publishing: new Map(), running: new Map(), storeIsEmpty: false, settling: false, turns: 0, oldSeenUpToMs: 0 };
     runtimeByAgent.set(agent, runtime);
   }
   return runtime;
@@ -97,6 +103,74 @@ async function succeedsInTime(work: Promise<void>): Promise<boolean> {
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const bareRoot = (root?: string | null): string | undefined => root?.toLowerCase().replace(/^0x/, '') || undefined;
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
+
+const versionOf = (seal: SealedContent): string => `${BigInt(seal.assertionVersion!)} ${bareRoot(ethers.hexlify(seal.merkleRoot))}`;
+
+/**
+ * Publish an asset unless this node is publishing it already: two requests can wait for the same registration, or
+ * arrive together, and each would sign a transaction. `publish` calls `claim` once it knows the content, before its
+ * first step. A result there is that of the running publish of the same content, to be returned as it is, also when
+ * it fails; other content is refused for now.
+ */
+export async function onePublishAtATime<T>(
+  agent: DKGAgent, publish: (claim: (seal: SealedContent) => Promise<T> | undefined) => Promise<T>,
+): Promise<T> {
+  const { running } = runtimeOf(agent);
+  let claimed: string | undefined;
+  const result: Promise<T> = publish((seal) => {
+    const other = running.get(seal.kaUal!);
+    if (!other) {
+      claimed = seal.kaUal!;
+      running.set(claimed, { content: versionOf(seal), result });
+      return undefined;
+    }
+    if (other === 'queued' || other.content !== versionOf(seal)) throw publishInProgress(seal.kaUal!);
+    return other.result as Promise<T>;
+  });
+  try {
+    return await result;
+  } finally {
+    if (claimed) running.delete(claimed);
+  }
+}
+
+/** Run a queued publish of an asset, unless this node publishes that asset already. */
+export async function runQueuedPublish<T>(agent: DKGAgent, kaUal: string | undefined, publish: () => Promise<T>): Promise<T> {
+  if (kaUal === undefined) return publish();
+  const { running } = runtimeOf(agent);
+  if (running.has(kaUal)) throw publishInProgress(kaUal);
+  running.set(kaUal, 'queued');
+  try {
+    return await publish();
+  } finally {
+    running.delete(kaUal);
+  }
+}
+
+/**
+ * Before a queued publish is prepared: a publish without a job may be running, or may have left its transaction open.
+ * Once that is mined it is recorded here, and the job then finds the asset published. Throws while it is open.
+ */
+export async function settleBesideQueue(agent: DKGAgent, request: KnowledgeAssetVmPublishRequest): Promise<void> {
+  const kaUal = request.kaUal!;
+  if (runtimeOf(agent).running.has(kaUal)) throw publishInProgress(kaUal);
+  if (!await hasUnconfirmedPublish(agent.store, kaUal)) return;
+  try {
+    await settleEarlierPublish(agent, kaUal, request.assertionVersion!, ethers.getBytes(request.sealMerkleRoot));
+  } catch (error) {
+    // The asset is recorded; its catalog update stays with the timer.
+    if (error instanceof ConfirmedCatalogObligationErrorV1) return;
+    if ((error as { code?: unknown }).code === 'PUBLISH_INTENT_STALE') throw error;
+    // Also when the chain gave no answer: there is a transaction, so nothing else says that it is settled.
+    throw publishInProgress(kaUal, errorText(error));
+  }
+}
+
+/** Nothing was sent for the request that gets this, and it may be made again. */
+const publishInProgress = (kaUal: string, openTransaction?: string): Error => Object.assign(
+  new Error(openTransaction
+    ?? `This node is publishing ${kaUal} right now. No second transaction was sent. Try again once that publish has ended.`),
+  { code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' as const });
 
 /** Run a publish, keeping every transaction it signs until {@link forgetUnconfirmedPublishes}. */
 export async function publishKeepingTransactions<T>(

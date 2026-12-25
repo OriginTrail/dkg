@@ -450,6 +450,7 @@ describe('the way on from a seal for another chain or deployment', () => {
 describe('queued publication rejects stale work before transaction execution', () => {
   function host(history: unknown, shared = true): DKGAgent {
     return Object.setPrototypeOf({ config: confirmedPublicationCatalogConfigV1(false), chain: {},
+      store: { query: async () => ({ type: 'bindings', bindings: [] }) },
       assertion: { history: vi.fn(async () => history) },
       publisher: { hasSwmShareComplete: vi.fn(async () => shared), publish: vi.fn() },
     }, PublishMethods.prototype) as DKGAgent;

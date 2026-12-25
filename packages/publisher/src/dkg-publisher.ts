@@ -4842,7 +4842,11 @@ export class DKGPublisher implements Publisher {
               : { status: 'tentative' },
           );
           // Before the content, as in a first publish: a record that arrives after a stop in between finds them.
-          await replaceLocallyTrustedKnowledgeAssetControls(this.store, graphUpdate.scope.ual, metadata);
+          await replaceLocallyTrustedKnowledgeAssetControls(
+            this.store,
+            graphUpdate.scope.ual,
+            metadata,
+          );
           // Also without a `version`: an update confirmed on chain has none when its publisher could not be read back.
           await removeCopyOfReplacedVersion(this.store, { ...graphUpdate.scope, assertionGraph: dataGraph, metaGraph: labelMeta });
           await this.replaceExactKnowledgeAssetGraph(dataGraph, allSkolemizedQuads, 'Graph-scoped KA update');
@@ -7005,7 +7009,7 @@ export class DKGPublisher implements Publisher {
 
   /**
    * Load the immutable author and sub-graph of an existing graph KA. This runs once the chain has the update, so it asks
-   * for nothing else: a copy that came from a peer has no access rows (`resolveGraphScopedUpdateAccessMeta` settles them).
+   * for nothing else: a copy that came from a peer has no access rows (the access record settles them).
    */
   private async readGraphKnowledgeAssetIdentity(
     metaGraph: string,

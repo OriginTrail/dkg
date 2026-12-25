@@ -110,7 +110,7 @@ describe('VerifyOnDkgButton — entity-level SWM→VM publish CTA (#1087 named-K
     [{ kind: 'not-persisted', message: 'no content' }, '.v10-ka-verify-err', true],
   ])('shows a refused share as a note while the node completes it, else as an error (%j)', async (typed, selector, again) => {
     profileRef.current = {
-      forType: () => ({ promoteLabel: 'Submit for review' }),
+      forType: () => ({ promoteLabel: 'Share it' }),
       forSubGraph: () => ({ sourceAssertion: 'character-sheet' }),
     };
     apiMocks.promoteAssertion.mockRejectedValue(new Error('refused'));
