@@ -312,14 +312,11 @@ export function ensureDkgNodeConfig(opts: EnsureDkgNodeConfigOptions): void {
 
   // Persist only the `enabled` flag mirrored from the network default.
   // `repo`/`branch`/`checkIntervalMinutes`/etc. are intentionally omitted
-  // (see big comment above on the resolver contract), but the `enabled`
-  // flag has to stay because several consumers — `/api/status`,
-  // `/api/info`, the telemetry log pusher in `lifecycle.ts`, and
-  // `resolveAutoUpdateEnabled` itself — read `config.autoUpdate?.enabled`
-  // directly without falling back to `network.autoUpdate.enabled`.
-  // Dropping the whole block would make those report auto-update as
-  // disabled on fresh testnet installs even though the updater is in fact
-  // running.
+  // (see big comment above on the resolver contract). The daemon would do
+  // without the flag: its updater falls back to `network.autoUpdate.enabled`,
+  // and `/api/status`, `/api/info` and the telemetry report what the updater
+  // decided at start. `dkg doctor` still reads the flag from this file alone,
+  // and takes a missing one as enabled.
   if (!existing.autoUpdate && network.autoUpdate?.enabled !== undefined) {
     config.autoUpdate = { enabled: network.autoUpdate.enabled };
   }
