@@ -293,6 +293,25 @@ async function execute(): Promise<void> {
     );
     exact(numericId.output, ON_CHAIN_CONTEXT_GRAPH_ID, 'event-derived numeric context graph id');
 
+    // A public catalog carries shared memory only: the chain stays the inventory
+    // of verifiable memory, and the chain-driven reconciler (off here) fills it.
+    const swmGraph = contextGraphLayerUri(
+      CONTEXT_GRAPH_ID,
+      MemoryLayer.SharedWorkingMemory,
+      AUTHOR_ADDRESS,
+      Number(KA_NUMBER),
+    );
+    const swm = outputRecord(await receiver.request(
+      'semanticGraphReadback',
+      'm2-public-swm-readback-v1',
+      'operation-completed',
+      { swmGraph },
+    ), 'SWM readback');
+    exact(swm.activatedQuadCount, 2, 'SWM triple count');
+    exact(swm.projectionNQuads, PROJECTION_NQUADS, 'exact SWM projection');
+
+    // The chain lists this asset as final, and still the catalog must neither
+    // write its VM graph nor record it as confirmed.
     const vmGraph = contextGraphLayerUri(
       CONTEXT_GRAPH_ID,
       MemoryLayer.VerifiableMemory,
@@ -306,21 +325,8 @@ async function execute(): Promise<void> {
       'operation-completed',
       { vmGraph, metaGraph, ual: KA_UAL },
     ), 'VM readback');
-    exact(vm.tripleCount, 2, 'VM triple count');
-    exact(vm.projectionNQuads, PROJECTION_NQUADS, 'exact VM projection');
-    const metadata = array(vm.metadataBindings, 'VM metadata').map((row, index) =>
-      record(row, `VM metadata row ${index}`));
-    metadataObject(metadata, 'status', '"confirmed"');
-    metadataObject(
-      metadata,
-      'batchId',
-      `"${KA_ID}"^^<http://www.w3.org/2001/XMLSchema#integer>`,
-    );
-    metadataObject(metadata, 'materializedVersion', '"123:0"');
-    requireCondition(
-      metadata.every((row) => !string(row.p, 'metadata predicate').endsWith('transactionHash')),
-      'finalized VM metadata contains no synthetic transaction hash',
-    );
+    exact(vm.tripleCount, 0, 'VM triple count');
+    exactJson(vm.metadataBindings, [], 'VM metadata');
 
     exact(terminalFailure.output, null, 'receiver terminal failure');
 
@@ -339,7 +345,7 @@ async function execute(): Promise<void> {
     );
 
     const artifact = Object.freeze({
-      gate: 'OT-RFC-64 M2 public finalized VM separate-process proof',
+      gate: 'OT-RFC-64 M2 public finalized catalog separate-process proof',
       status: 'PASS',
       repository: { testedHeadCommit: headAfter, cleanBeforeAndAfter: true },
       processes: {
@@ -360,12 +366,12 @@ async function execute(): Promise<void> {
         appliedInventoryDigest: applied.appliedInventoryDigest,
         inventoryRowCount: applied.inventoryRowCount,
       },
-      verifiableMemory: {
-        graph: vmGraph,
-        tripleCount: vm.tripleCount,
-        exactProjection: vm.projectionNQuads,
-        metadataBindings: metadata,
+      sharedMemory: {
+        graph: swmGraph,
+        tripleCount: swm.activatedQuadCount,
+        exactProjection: swm.projectionNQuads,
       },
+      verifiableMemory: { graph: vmGraph, tripleCount: vm.tripleCount },
       runtimeBuildManifestDigest: launchReceipt.manifest.manifestDigest,
     });
     const artifactPath = process.env.DKG_RFC64_M2_PUBLIC_VM_ARTIFACT ?? DEFAULT_ARTIFACT;
@@ -500,17 +506,6 @@ function stagedHead(output: Record<string, unknown>, label: string): Record<stri
   };
 }
 
-function metadataObject(
-  rows: readonly Record<string, unknown>[],
-  predicateSuffix: string,
-  expectedObject: string,
-): void {
-  const matching = rows.filter((row) =>
-    string(row.p, `metadata ${predicateSuffix} predicate`).endsWith(predicateSuffix));
-  exact(matching.length, 1, `metadata ${predicateSuffix} row count`);
-  exact(matching[0]!.o, expectedObject, `metadata ${predicateSuffix} object`);
-}
-
 function executedManifest(event: Gate2AgentEvent, label: string): Gate2ExecutedRuntimeManifestV1 {
   return record(
     event.executedRuntimeManifest,
@@ -527,13 +522,6 @@ function record(value: unknown, label: string): Record<string, unknown> {
     throw new Error(`${label} is not an object`);
   }
   return value as Record<string, unknown>;
-}
-
-function array(value: unknown, label: string): unknown[] {
-  if (!Array.isArray(value) || value.length > 1_024) {
-    throw new Error(`${label} is not a bounded array`);
-  }
-  return value;
 }
 
 function string(value: unknown, label: string): string {
