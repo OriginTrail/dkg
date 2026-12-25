@@ -304,6 +304,11 @@ describe('a row newer than the version that another owner signed', () => {
     expect(transaction.materializationReceipts).toEqual([]);
   });
 
+  it('keeps the lane incomplete while the other owner\'s version is not held', async () => {
+    const node = await memberNode(transferred(AUTHOR), [await row(1n, 'former owner', '3')]);
+    await expectIncomplete(node.apply());
+  });
+
   it('is given up while somebody else owns the asset', async () => {
     const node = await member(NEW_OWNER, '3');
     expect((await node.apply()).supersededKaIds).toEqual([rfc64VmPackKaId(1n)]);

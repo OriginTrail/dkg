@@ -255,7 +255,10 @@ export function createFinalizedVmRuntimeV1(
           }));
         } catch (cause) {
           if (request.signal.aborted) request.signal.throwIfAborted();
-          if (prepared.reason !== 'newer-row' && cause instanceof FinalizedVmNotHeldErrorV1) {
+          // A version of another owner than the lane's author can't come from this lane either.
+          const fromElsewhere = prepared.reason !== 'newer-row'
+            || prepared.candidate.attestedAuthorAddress !== prepared.candidate.authorAddress;
+          if (fromElsewhere && cause instanceof FinalizedVmNotHeldErrorV1) {
             // Not wrapped: the receiver reports exactly this class as known-incomplete.
             throw new FinalizedVmCompositionErrorV1(
               'finalized-vm-composition-incomplete',
