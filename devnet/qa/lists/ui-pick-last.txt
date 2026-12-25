@@ -1,0 +1,2 @@
+# The specs that read the corrected texts, and the new flows.
+create-project cg-invites conviction-funds memory-read-failure settings-retention join-request-notification document-preview

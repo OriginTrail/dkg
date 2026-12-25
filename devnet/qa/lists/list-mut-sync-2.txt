@@ -1,0 +1,2 @@
+# Deliberate breaks, area sync, part 2 of 6.
+run mutants-sync-2 14000 python3 devnet/qa/mutants.py run devnet/qa/sync.patches 2 6
