@@ -515,13 +515,15 @@ describe('RFC-64 metadata bootstrap of a plain-named graph this node asked to jo
     expect(node.localApprovedAgentByCG.has(NAME)).toBe(false);
   });
 
-  it('goes back to an approval that has no request on record', async () => {
+  it.each([
+    ['another agent', false], ['the same agent', true],
+  ])('goes back to an approval that has no request on record when a request of %s fails', async (_label, same) => {
     const subject = await subscriber();
     const { node } = subject;
     const first = localAgentAddress(node).toLowerCase();
     // As a start restores it from the membership an older version saved.
     node.localApprovedAgentByCG.set(NAME, first);
-    const second = (await node.registerAgent('second-member')).agentAddress;
+    const second = same ? localAgentAddress(node) : (await node.registerAgent('second-member')).agentAddress;
     node.messenger = { sendReliable: refused };
     node.peerResolver = { connect: async () => { throw new Error('no route'); } };
 
