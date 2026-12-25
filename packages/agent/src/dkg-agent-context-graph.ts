@@ -7,7 +7,7 @@
 
 import { contextGraphPublishTopic, contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphDataUri, contextGraphMetaUri, encodePublishRequest, SYSTEM_CONTEXT_GRAPHS, DKG_ONTOLOGY, createOperationContext, escapeSparqlLiteral, CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, contextGraphMetadataGraphs, contextGraphMetadataHomeGraph, type ContextGraphIdV1, type EvmAddressV1, type NetworkIdV1, assertRdfLiteralMutf8Safe } from '@origintrail-official/dkg-core';
 import { GraphManager, deleteByPatternWithoutCount, type Quad } from '@origintrail-official/dkg-storage';
-import { classifyContextGraphRegistrationFailure, CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcUsageSite, type ContextGraphStorageEntry, type CreateOnChainContextGraphResult } from '@origintrail-official/dkg-chain';
+import { classifyContextGraphRegistrationFailure, CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcUsageSite, type BeforeRegistrationBroadcast, type ContextGraphStorageEntry, type CreateOnChainContextGraphResult } from '@origintrail-official/dkg-chain';
 import { resolveWorkspaceAgentRecipientKeys } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { buildAuthoritativePublicMetaQuads } from './context-graph-public-meta-proof.js';
@@ -18,7 +18,7 @@ import { rfc64AuthorDigestSignerV1 } from './rfc64/control-envelope-signer-v1.js
 import { resolveContextGraphRegistrationOwner, storeContextGraphRegistrationOwner } from './context-graph-registration-owner.js';
 import { addRegistrationParticipantAgent, heldBackRegistrationRoster } from './context-graph-registration-roster.js';
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
-import { lookUpOpenContextGraphRegistration, openContextGraphRegistrationError, type OpenContextGraphRegistration } from './context-graph-open-registration.js';
+import { lookUpOpenContextGraphRegistration, openContextGraphRegistrationError, sendOpenContextGraphRegistrationAgain, type OpenContextGraphRegistration } from './context-graph-open-registration.js';
 import { ContextGraphNameTakenError, findOwnContextGraphRegistration, looksUpContextGraphNames, readOwnContextGraphRegistration, tookOverRegistration, type ContextGraphNameClaim } from './context-graph-registered-name.js';
 import { RFC64_UNREGISTERED_REPLICA_AUTHORITY_PREDICATE_V1, mintRfc64UnregisteredReplicaAuthoritySeedV1, type Rfc64MintedUnregisteredReplicaAuthoritySeedV1 } from './rfc64/unregistered-replica-authority-v1.js';
 import { type SignedAgentDelegation } from './auth/agent-delegation.js';
@@ -27,7 +27,7 @@ import { BEACON_ACCESS_POLICY_CURATED } from './swm/cg-discovery-beacon.js';
 import { toLibp2pPeerId } from './p2p/peer-id.js';
 import { LOCAL_ACCESS_OPEN, LOCAL_ACCESS_CURATED, EVM_PUBLISH_CURATED, EVM_PUBLISH_OPEN, MAX_CONTEXT_GRAPH_PARTICIPANT_AGENTS } from './dkg-agent-constants.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
-import { beginContextGraphRegistration, endPendingContextGraphRegistration, LocalContextGraphRegistrationStatusStore, requireNoRunningRegistration } from './local-context-graph-registration-status.js';
+import { beginContextGraphRegistration, endPendingContextGraphRegistration, LocalContextGraphRegistrationStatusStore, requireNoRunningRegistration, whileRegistering } from './local-context-graph-registration-status.js';
 import { storeAdmissionRetrier } from './store-admission-retry.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { createLocalContextGraphOriginMembershipRecord } from './local-context-graph-provenance.js';
@@ -765,11 +765,12 @@ export class ContextGraphMethods extends DKGAgentBase {
         this.log.warn(ctx, `Context graph "${id}" registration attempt ended, but its RFC-64 responsibility refresh could not be scheduled: ${reconciliationError instanceof Error ? reconciliationError.message : String(reconciliationError)}`);
       }
     };
+    const keepSent: BeforeRegistrationBroadcast = (signed) => admitStoreStep(() => registrationStatuses.keepSent(id, { ...signed, chainId: this.chain.chainId }));
     if (registrationStatus === 'pending') {
-      // The previous process may have exited after the transaction was mined but before the local
-      // binding and final status were committed. Reconcile from the immutable name commitment, with the
-      // same checks as for a registration that another node made. Anything else keeps the pending fence
-      // in place until the earlier transaction can't be mined any more.
+      // The previous process may have exited after the transaction was mined but before the final status was committed.
+      // Reconcile from the immutable name commitment, with the same checks as for a registration that another node made.
+      // Anything else keeps the pending fence, and at most sends the same transaction again.
+      const asRegistration = <T>(step: () => Promise<T>): Promise<T> => whileRegistering(this.contextGraphRegistrationsInFlight, id, endRegistration, step);
       let reconciledOnChainId: string | null = null, reconciledNameHash: string | null = null;
       const sent = await admitStoreStep(() => registrationStatuses.readSent(id));
       let open: OpenContextGraphRegistration | undefined;
@@ -778,6 +779,7 @@ export class ContextGraphMethods extends DKGAgentBase {
         const claim = await nameClaimFor(reconciledIsCurated ? LOCAL_ACCESS_CURATED : LOCAL_ACCESS_OPEN);
         const { nameHash } = claim;
         open = await lookUpOpenContextGraphRegistration(this.chain, claim, sent);
+        open = await sendOpenContextGraphRegistrationAgain(this.chain, claim, sent, open, keepSent, asRegistration);
         const resolvedOnChainId = open.own?.contextGraphId;
         if (resolvedOnChainId !== undefined) {
           await storeOwner(reconciledIsCurated);
@@ -801,15 +803,12 @@ export class ContextGraphMethods extends DKGAgentBase {
         }
       } catch (error) {
         if (error instanceof ContextGraphNameTakenError) throw error.whilePending();
-        this.log.warn(
-          ctx,
-          `Context graph "${id}" pending registration could not be reconciled: ${error instanceof Error ? error.message : String(error)}`,
-        );
+        this.log.warn(ctx, `Context graph "${id}" pending registration could not be reconciled: ${error instanceof Error ? error.message : String(error)}`);
       }
       if (reconciledOnChainId === null || reconciledNameHash === null) {
         requireNoRunningRegistration(this.contextGraphRegistrationsInFlight, id);
-        if (!open?.neverMined || sent === undefined) throw openContextGraphRegistrationError(id, sent, open === undefined || open.own !== null);
-        await endPendingContextGraphRegistration(this.contextGraphRegistrationsInFlight, id, sent, registrationStatuses, admitStoreStep, endRegistration);
+        if (!open?.neverMined || sent === undefined) throw openContextGraphRegistrationError(id, sent, open);
+        await asRegistration(() => endPendingContextGraphRegistration(id, sent, registrationStatuses, admitStoreStep));
         this.log.info(ctx, `Context graph "${id}": its earlier registration ${sent.txHash} is not on chain and can't be mined any more, because nonce ${sent.nonce} of ${sent.from} is used`);
         return this.registerContextGraph(id, opts);
       }
@@ -1274,7 +1273,7 @@ export class ContextGraphMethods extends DKGAgentBase {
           ...(isPcaCurated ? { publishAuthorityAccountId } : {}),
           participantAgents,
           nameHash,
-          beforeBroadcast: (signed) => admitStoreStep(() => registrationStatuses.keepSent(id, { ...signed, chainId: this.chain.chainId })),
+          beforeBroadcast: keepSent,
         });
       } catch (error) {
         if (classifyContextGraphRegistrationFailure(error) === 'definitive-failure') {

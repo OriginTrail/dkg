@@ -50,7 +50,7 @@ import type {
 } from './chain-adapter.js';
 import { HubResolutionCache } from './hub-resolution-cache.js';
 import { SignerTxSerializer } from './signer-tx-serializer.js';
-import { SentNonces } from './sent-nonces.js'; import { runBeforeBroadcast } from './context-graph-registration-transaction.js';
+import { SentNonces } from './sent-nonces.js'; import { beforeReplacement, runBeforeBroadcast, type BeforeRegistrationBroadcast } from './context-graph-registration-transaction.js';
 import { floorPublishTokenAmount, withSpan, getMetrics } from '@origintrail-official/dkg-core';
 import { loadAbi } from './evm-adapter-abi.js';
 import { errorCode, errorMessage, errorStatus, enrichEvmError, isCausedByRemoteSigner, isHubStaleError, isInsufficientFundsError, InsufficientPublisherFundsError, PcaFundingUnknownError, formatNoFundedPublisherWalletMessage, type PublisherWalletBalance } from './evm-adapter-errors.js';
@@ -670,7 +670,7 @@ export class EVMChainAdapterBase {
    */
   protected readonly signerTxSerializer: SignerTxSerializer;
 
-  private readonly sentNonces = new SentNonces();
+  protected readonly sentNonces = new SentNonces();
   /** Protected: a graph registration checks it, too (evm-adapter-context-graph.ts). */
   protected readonly unminedSpends = new UnminedSpends();
 
@@ -1997,8 +1997,8 @@ export class EVMChainAdapterBase {
      * Lets the receipt wait speed the transaction up while it is stuck: the
      * wallet that signed it, the nonce read at signing, and the lane-progress
      * callback a replacement refreshes. Without it the wait never replaces.
-     */
-    speedUp?: { signer: EvmSigner; nonce: number | undefined; markProgress?: () => void },
+     * A registration also has the hook that keeps each replacement. */
+    speedUp?: { signer: EvmSigner; nonce: number | undefined; markProgress?: () => void; beforeBroadcast?: BeforeRegistrationBroadcast },
   ): Promise<ethers.TransactionReceipt> {
     // Bounded set-retry, BROADCAST phase ONLY: after a full per-endpoint
     // broadcast pass exhausts with a retryable error (a brief all-endpoints-429),
@@ -2011,13 +2011,12 @@ export class EVMChainAdapterBase {
     // stays bounded. A stuck transaction's same-nonce replacement is the
     // receipt wait's own, bounded step (stuck-transaction-recovery.ts).
     await this.broadcastSignedTransactionWithRetries(signedTx, txHash, label);
-    if (speedUp) this.sentNonces.accepted(speedUp.signer.address, speedUp.nonce);
+    if (speedUp) this.sentNonces[speedUp.beforeBroadcast ? 'acceptedRegistration' : 'accepted'](speedUp.signer.address, speedUp.nonce);
     const recovery = speedUp && this.createStuckTransactionRecovery({
       signer: speedUp.signer,
       signedTx,
       txHash,
-      nonce: speedUp.nonce,
-      label,
+      nonce: speedUp.nonce, label, beforeBroadcast: beforeReplacement(speedUp.beforeBroadcast, speedUp.signer.address),
       ...(speedUp.markProgress ? { onReplaced: speedUp.markProgress } : {}),
     });
     const receipt = this.waitForReceiptWithFailover(txHash, label, recovery);
@@ -2252,11 +2251,10 @@ export class EVMChainAdapterBase {
         const prepared = await this.prepareAcrossProviders(contract, method, args, signer, label, opts);
         const { signedTx, txHash, nonce } = await this.signPreparedTransaction(prepared);
         span.setAttribute('dkg.tx_hash', txHash);
-        await runBeforeBroadcast(opts?.beforeBroadcast, { txHash, from: signer.address, nonce });
+        await runBeforeBroadcast(opts?.beforeBroadcast, { txHash, from: signer.address, nonce, signedTx });
         // No caller relies on the hash alone, so any same-nonce replacement may be the one mined.
         return this.sendSignedTransactionAndWait(signedTx, txHash, label, {
-          signer,
-          nonce,
+          signer, nonce, beforeBroadcast: opts?.beforeBroadcast,
           ...(markProgress ? { markProgress } : {}),
         });
       },

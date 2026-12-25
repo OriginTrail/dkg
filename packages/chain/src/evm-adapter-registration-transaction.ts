@@ -1,12 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
+import { ethers, type Contract } from 'ethers';
 import type { ChainReadOptions } from './chain-adapter.js';
 import { numericChainIdOf } from './configured-chain-id.js';
-import type { SentContextGraphRegistration } from './context-graph-registration-transaction.js';
+import { runBeforeBroadcast, type BeforeRegistrationBroadcast, type SentContextGraphRegistration } from './context-graph-registration-transaction.js';
 import { EVMChainAdapterBase } from './evm-adapter-base.js';
+import { applyTransactionFeeCap } from './evm-fee-cap.js';
+import { priceEip1559Fees, readSuggestedPriorityFee, replacementFees, replacementTransactionRequest, signedEip1559Fees } from './evm-fee-policy.js';
 import { settledSoonAfterMajority } from './evm-context-graph-name-hash-batch.js';
 import { withRpcRequestContext } from './rpc-request-transport.js';
 
 const READ_TIMEOUT_MS = 60_000;
+
+/** The id in the receipt of a registration. */
+export function createdContextGraphId(storage: Contract | undefined, receipt: ethers.TransactionReceipt): bigint | undefined {
+  for (const log of receipt.logs) {
+    try {
+      const parsed = storage!.interface.parseLog({ topics: [...log.topics], data: log.data });
+      if (parsed?.name === 'ContextGraphCreated') return BigInt(parsed.args.contextGraphId);
+    } catch { /* not this contract */ }
+  }
+  return undefined;
+}
 
 export class RegistrationTransactionMethods extends EVMChainAdapterBase {
   /**
@@ -39,5 +53,46 @@ export class RegistrationTransactionMethods extends EVMChainAdapterBase {
     const newest = reads.flatMap((read) => read.status === 'fulfilled' && read.value !== null ? [read.value] : []);
     if (newest.length <= providers.length / 2) return null;
     return { newestContextGraphId: newest.reduce((highest, id) => (id > highest ? id : highest)) };
+  }
+  /**
+   * See ContextGraphRegistrationTransactionReader. Nothing is prepared, estimated or approved here:
+   * the signed bytes fix the nonce, also at an endpoint that still counts the first transaction, and
+   * the deposit was approved before them. The receipt wait raises the fees at the same nonce.
+   */
+  async resendContextGraphRegistration(
+    sent: SentContextGraphRegistration,
+    beforeBroadcast: BeforeRegistrationBroadcast = async () => undefined,
+  ): Promise<bigint | undefined> {
+    await this.init();
+    const { signer } = this;
+    const tx = ethers.Transaction.from(sent.signedTx);
+    if (tx.from !== ethers.getAddress(signer.address)) throw new Error(`this node registers with the wallet ${signer.address} now`);
+    // The registry behind an earlier contract is not the one that is looked up afterwards.
+    if (tx.to !== ethers.getAddress(await this.contracts.contextGraphs!.getAddress())) throw new Error('registrations go to another contract now');
+    const { nonce } = tx;
+    const receipt = await this.withSerializedSignerWrite(signer, async ({ markProgress }) => {
+      if (this.sentNonces.usedByAnother(signer.address, nonce)) throw new Error(`another transaction of this node has nonce ${nonce}`);
+      const next = await this.pricedForNow(sent.signedTx, beforeBroadcast);
+      this.unminedSpends.record(signer.address, { to: tx.to, nonce }, ethers.MaxUint256);
+      return this.sendSignedTransactionAndWait(next.signedTx, next.txHash, 'create on-chain context graph', { signer, nonce, markProgress, beforeBroadcast });
+    }, 'send a context graph registration again').finally(() => this.contextGraphAuthorityIndex?.dropProjections());
+    return createdContextGraphId(this.contracts.contextGraphStorage, receipt);
+  }
+
+  /** The transaction as it is, or with higher fees when the base fee has left it behind and endpoints may refuse it. */
+  private async pricedForNow(signedTx: string, beforeBroadcast: BeforeRegistrationBroadcast): Promise<{ signedTx: string; txHash: string }> {
+    const fees = signedEip1559Fees(signedTx);
+    const { baseFeePerGas, tip } = await this.readTipProvider('registration fee', async (provider) => ({
+      baseFeePerGas: (await provider.getBlock('latest'))?.baseFeePerGas ?? 0n, tip: await readSuggestedPriorityFee(provider),
+    }));
+    if (fees === undefined || fees.maxFeePerGas >= baseFeePerGas) return { signedTx, txHash: ethers.keccak256(signedTx) };
+    const higher = replacementFees(fees, priceEip1559Fees({ baseFeePerGas, suggestedPriorityFeePerGas: tip, floor: this.feeFloor }));
+    const request = replacementTransactionRequest(signedTx, higher);
+    const signed = await this.signPreparedTransaction({
+      signer: this.signer,
+      transaction: this.maxFeePerGasWei === undefined ? request : applyTransactionFeeCap(request, this.maxFeePerGasWei, baseFeePerGas),
+    });
+    await runBeforeBroadcast(beforeBroadcast, { ...signed, from: this.signer.address });
+    return signed;
   }
 }

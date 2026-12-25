@@ -36,7 +36,8 @@ describe('the transaction of a registration, before it is sent', () => {
     expect((await settled(adapter.createOnChainContextGraph({ ...PARAMS, beforeBroadcast }))).error).toBeUndefined();
 
     expect(sent()).toEqual(['12 approve', '13 createContextGraph']);
-    expect(signed).toEqual([{ txHash: chain.sent[1]!.hash, from: adapter.signer.address, nonce: 13 }]);
+    expect(signed).toEqual([{ txHash: chain.sent[1]!.hash, from: adapter.signer.address, nonce: 13, signedTx: expect.any(String) }]);
+    expect(ethers.Transaction.from(signed[0]!.signedTx)).toMatchObject({ hash: signed[0]!.txHash, nonce: 13 });
   });
 
   it('is not sent when it could not be kept, and counts as not sent', async () => {
@@ -55,8 +56,136 @@ describe('the transaction of a registration, before it is sent', () => {
 
   it('is not given when its nonce is not known', async () => {
     const hook = vi.fn(async () => undefined);
-    await runBeforeBroadcast(hook, { txHash: '0x1', from: WALLET });
+    await runBeforeBroadcast(hook, { txHash: '0x1', from: WALLET, signedTx: '0x' });
     expect(hook).not.toHaveBeenCalled();
+  });
+});
+
+describe('a registration that is sent again', () => {
+  /** The create got an accepted answer and was then lost. `held`: the endpoint still counts it. */
+  async function lost({ held = false } = {}) {
+    fakeClock();
+    const sim = simulatedWalletChain();
+    const { adapter, chain } = sim;
+    const provider = adapter.providers[0];
+    const { broadcastTransaction, getTransactionCount, getBlock } = provider;
+    const state = { swallow: true, baseFeePerGas: 100n };
+    const swallowed: ethers.Transaction[] = [];
+    provider.broadcastTransaction = async (signedTx: string) => {
+      const tx = ethers.Transaction.from(signedTx);
+      if (!state.swallow || tx.to !== ethers.getAddress(`0x${'cc'.repeat(20)}`)) return broadcastTransaction(signedTx);
+      swallowed.push(tx);
+      return tx;
+    };
+    provider.getTransactionCount = async (address: string, tag: string) => {
+      const count = await getTransactionCount(address, tag);
+      return held && tag === 'pending' && swallowed.length > 0 ? Math.max(count, swallowed[0]!.nonce + 1) : count;
+    };
+    provider.getBlock = async (tag: string) => ({ ...await getBlock(tag), baseFeePerGas: state.baseFeePerGas });
+    provider.getTransaction = async (hash: string) => (chain.receipts.has(hash) ? { hash } : null);
+
+    const kept: SentContextGraphRegistration[] = [];
+    const keep = async (registration: SentContextGraphRegistration) => { kept.push(registration); };
+    const { error } = await settled(adapter.createOnChainContextGraph({ accessPolicy: 1, publishPolicy: 0, beforeBroadcast: keep }));
+    expect(error.message).toContain('timed out');
+    expect(sim.sent()).toEqual(['12 approve']);
+    state.swallow = false;
+    return {
+      ...sim, state, swallowed, kept, keep, mine: broadcastTransaction as (signedTx: string) => Promise<unknown>,
+      again: (sent = kept.at(-1)!, hook = keep) => settled<bigint>(adapter.resendContextGraphRegistration(sent, hook)),
+    };
+  }
+
+  it('keeps every version with higher fees before it is sent', async () => {
+    const { kept, swallowed } = await lost();
+    expect(swallowed.length).toBeGreaterThan(1);
+    expect(kept.map(({ txHash }) => txHash)).toEqual(swallowed.map(({ hash }) => hash));
+    expect(new Set(kept.map(({ nonce }) => nonce))).toEqual(new Set([13]));
+  });
+
+  it.each([true, false])('uses its own nonce, whether or not the endpoint still counts the first one: %s', async (held) => {
+    const { again, sent, adapter } = await lost({ held });
+    expect(await adapter.providers[0].getTransactionCount(adapter.signer.address, 'pending')).toBe(held ? 14 : 13);
+    expect(await again()).toMatchObject({ value: 7n });
+    // No other nonce, and no second approval.
+    expect(sent()).toEqual(['12 approve', '13 createContextGraph']);
+  });
+
+  it('is sent with higher fees when the base fee has left it behind, and is kept before that', async () => {
+    const { again, kept, state, chain } = await lost();
+    const before = kept.at(-1)!;
+    state.baseFeePerGas = 50_000_000_000n;
+    const { error } = await again(before, async () => { throw new Error('the store is down'); });
+    expect(error.message).toBe('the store is down');
+    expect(chain.sent).toHaveLength(1);
+
+    expect(await again(before)).toMatchObject({ value: 7n });
+    const after = kept.at(-1)!;
+    const [first, second] = [before, after].map(({ signedTx }) => ethers.Transaction.from(signedTx));
+    expect(second!.maxFeePerGas).toBeGreaterThanOrEqual(state.baseFeePerGas);
+    expect(second!.maxPriorityFeePerGas! * 10n).toBeGreaterThanOrEqual(first!.maxPriorityFeePerGas! * 11n);
+    expect(second).toMatchObject({ nonce: first!.nonce, data: first!.data, to: first!.to });
+    expect(chain.sent.at(-1)).toEqual({ nonce: 13, method: 'createContextGraph', hash: after.txHash });
+  });
+
+  it('stays under the fee limit of the node', async () => {
+    const { again, state, adapter, kept } = await lost();
+    state.baseFeePerGas = 50_000_000_000n;
+    adapter.maxFeePerGasWei = 60_000_000_000n;
+    expect(await again()).toMatchObject({ value: 7n });
+    expect(ethers.Transaction.from(kept.at(-1)!.signedTx).maxFeePerGas).toBe(60_000_000_000n);
+  });
+
+  it('is the first one when that was mined meanwhile', async () => {
+    const { again, mine, kept, sent } = await lost();
+    await mine(kept.at(-1)!.signedTx);
+    expect(await again()).toMatchObject({ value: 7n });
+    expect(sent()).toEqual(['12 approve', '13 createContextGraph']);
+  });
+
+  it('is refused when a transaction from elsewhere has used the nonce', async () => {
+    const { again, mine, sent, adapter, kept } = await lost();
+    const { type, chainId, gasLimit, maxFeePerGas, maxPriorityFeePerGas } = ethers.Transaction.from(kept[0]!.signedTx);
+    const data = new ethers.Interface(['function other(uint256)']).encodeFunctionData('other', [1n]);
+    await mine(await adapter.signer.signTransaction({ type, chainId, gasLimit, maxFeePerGas, maxPriorityFeePerGas, nonce: 13, to: WALLET, data }));
+    expect((await again()).error.message).toMatch(/nonce too low/);
+    expect(sent()).toEqual(['12 approve', '13 other']);
+  });
+
+  it('does not push out a write of this node that has got the nonce', async () => {
+    const { again, write, sent, endpoints: [endpoint] } = await lost();
+    // It waits for the first registration to be counted, and then takes the free nonce.
+    expect((await settled(write())).error).toBeUndefined();
+    const sends = endpoint!.asked.sends;
+    expect((await again()).error.message).toBe('another transaction of this node has nonce 13');
+    expect(endpoint!.asked.sends).toBe(sends);
+    expect(sent()).toEqual(['12 approve', '13 other']);
+  });
+
+  it('comes before a write that is asked for right after it, and leaves the next nonces as they are', async () => {
+    const { adapter, chain, kept, keep, write, sent } = await lost();
+    chain.blockMs = 3_000;
+    const first = adapter.resendContextGraphRegistration(kept.at(-1)!, keep);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sent().at(-1)).toBe('13 createContextGraph');
+    expect((await settled(Promise.all([first, write()]))).error).toBeUndefined();
+    expect((await settled(write())).error).toBeUndefined();
+    expect(sent()).toEqual(['12 approve', '13 createContextGraph', '14 other', '15 other']);
+
+    adapter.sentNonces.acceptedRegistration(adapter.signer.address, 13);
+    expect((await settled(write())).error).toBeUndefined();
+    expect(sent().at(-1)).toBe('16 other');
+  });
+
+  it('is not sent by another wallet or to another contract', async () => {
+    const { again, adapter, sent } = await lost();
+    const { signer, contracts } = adapter;
+    adapter.signer = ethers.Wallet.createRandom();
+    expect((await again()).error.message).toMatch(/registers with the wallet 0x\w{40} now/);
+    adapter.signer = signer;
+    contracts.contextGraphs = new ethers.Contract(WALLET, []);
+    expect((await again()).error.message).toMatch(/go to another contract now/);
+    expect(sent()).toEqual(['12 approve']);
   });
 });
 

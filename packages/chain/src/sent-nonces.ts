@@ -26,6 +26,8 @@ import { withRpcRequestTimeout } from './rpc-request-transport.js';
 /** How long a write waits for an endpoint to catch up. */
 export const NONCE_WAIT_MS = 10_000;
 
+const OTHER_NONCES_KEPT = 100;
+
 /** The pause before each new round over the endpoints; the last one repeats. */
 const ROUND_PAUSES_MS = [0, 250, 500, 1_000];
 
@@ -70,13 +72,27 @@ export class NonceWait {
 
 export class SentNonces {
   private readonly next = new Map<string, number>();
+  /** The latest nonces that went to anything but a registration. */
+  private readonly others = new Map<string, number[]>();
 
   /**
    * An endpoint accepted this wallet's transaction. Called in the wallet's lane, so the latest call
    * is right even when it is lower than the one before: the chain has then gone back.
    */
   accepted(address: string, nonce: number | undefined): void {
-    if (nonce !== undefined) this.next.set(address, nonce + 1);
+    if (nonce === undefined) return;
+    this.next.set(address, nonce + 1);
+    this.others.set(address, [...this.others.get(address) ?? [], nonce].slice(-OTHER_NONCES_KEPT));
+  }
+
+  /** The same for a registration, which can be sent again when the wallet has sent more after it. */
+  acceptedRegistration(address: string, nonce: number | undefined): void {
+    if (nonce !== undefined) this.next.set(address, Math.max(this.next.get(address) ?? 0, nonce + 1));
+  }
+
+  /** Has this node given the nonce to something else? A registration sent again could push that out. */
+  usedByAnother(address: string, nonce: number): boolean {
+    return this.others.get(address)?.includes(nonce) ?? false;
   }
 
   /**

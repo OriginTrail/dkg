@@ -137,7 +137,7 @@ export interface StuckTransactionPort {
    * Durable checkpoint awaited before a replacement is broadcast; a throw
    * means the replacement is not sent. Absent when nothing needs recording.
    */
-  beforeBroadcast?: (signal: ReplacementBroadcastSignal) => Promise<void> | void;
+  beforeBroadcast?: (signal: ReplacementBroadcastSignal, signedTx: string) => Promise<void> | void;
   broadcast(signedTx: string, txHash: string): Promise<void>;
   /** Called after a replacement was accepted by an endpoint. */
   onReplaced?: () => void;
@@ -289,7 +289,7 @@ export class StuckTransactionRecovery {
         txHash: signed.txHash,
         nonce,
         replacesTxHashes: this.txHashes(),
-      });
+      }, signed.signedTx);
     } catch (err) {
       this.log(`[chain] ${label} tx ${previous.txHash} at nonce ${nonce} is stuck (${why}); replacement failed: ${describeError(err)}`);
       return false;
@@ -324,7 +324,7 @@ export interface StuckTransactionTarget {
   /** The nonce read at signing. Without it nothing can be proven about the slot. */
   readonly nonce: number | undefined;
   readonly label: string;
-  readonly beforeBroadcast?: (signal: ReplacementBroadcastSignal) => Promise<void> | void;
+  readonly beforeBroadcast?: (signal: ReplacementBroadcastSignal, signedTx: string) => Promise<void> | void;
   readonly onReplaced?: () => void;
 }
 

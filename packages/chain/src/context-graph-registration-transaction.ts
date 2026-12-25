@@ -8,9 +8,13 @@
  * nonce does. Once a finalized block has a higher count for the wallet, that nonce is used for good,
  * and the transaction, sped up or not, is in the chain up to that block or never will be. If it is,
  * the registry of that block has the graph's name.
+ *
+ * Until then the same signed transaction can be sent again, whatever became of it: the chain takes
+ * one transaction per nonce, so that registration is paid at most once. A newly prepared one would
+ * get its nonce from an endpoint, which counts a transaction that it still holds.
  */
 
-import type { ChainReadOptions } from './chain-adapter.js';
+import type { ChainReadOptions, ReplacementBroadcastSignal } from './chain-adapter.js';
 import { markTransactionNotSubmitted } from './transaction-submission.js';
 
 /** A signed registration, before it is sent. */
@@ -19,6 +23,8 @@ export interface SentContextGraphRegistration {
   /** The wallet that signed it, and the nonce it used. */
   readonly from: string;
   readonly nonce: number;
+  /** The transaction itself, to send it again. */
+  readonly signedTx: string;
 }
 
 /** Awaited between the signature and the send. If it fails, nothing is sent. */
@@ -39,18 +45,33 @@ export interface ContextGraphRegistrationTransactionReader {
     sent: Pick<SentContextGraphRegistration, 'from' | 'nonce'>,
     options?: ChainReadOptions,
   ): Promise<{ readonly newestContextGraphId: bigint } | null>;
+  /**
+   * Send this registration again and wait until it is mined; the graph's id, if the receipt has it.
+   * Only ever sends with the nonce of `sent`. A failure says nothing about the first send: the
+   * registration can still be mined, whatever the error is. `beforeBroadcast` gets each version
+   * with higher fees before it is sent.
+   */
+  resendContextGraphRegistration?(
+    sent: SentContextGraphRegistration,
+    beforeBroadcast?: BeforeRegistrationBroadcast,
+  ): Promise<bigint | undefined>;
 }
 
 /** Run the hook of a signed transaction. Its failure is marked: the transaction was not sent. */
 export async function runBeforeBroadcast(
   hook: BeforeRegistrationBroadcast | undefined,
-  signed: { readonly txHash: string; readonly from: string; readonly nonce?: number },
+  signed: Omit<SentContextGraphRegistration, 'nonce'> & { readonly nonce?: number },
 ): Promise<void> {
-  const { txHash, from, nonce } = signed;
+  const { nonce } = signed;
   if (hook === undefined || nonce === undefined) return;
   try {
-    await hook({ txHash, from, nonce });
+    await hook({ ...signed, nonce });
   } catch (error) {
     throw markTransactionNotSubmitted(error);
   }
+}
+
+/** The same hook for the versions with higher fees that a stuck registration is replaced with. */
+export function beforeReplacement(hook: BeforeRegistrationBroadcast | undefined, from: string) {
+  return hook && (({ txHash, nonce }: ReplacementBroadcastSignal, signedTx: string) => runBeforeBroadcast(hook, { txHash, from, nonce, signedTx }));
 }

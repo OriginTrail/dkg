@@ -58,6 +58,7 @@ import type {
 import { buildPublicContextGraphRegistryScanPlan, buildCursorContextGraphRegistryScanPlan, CONTEXT_GRAPH_REGISTRY_LIVE_SCAN_POLICY, type ContextGraphRegistryLiveScanPlan, type ContextGraphRegistryRepairScanPlan } from './context-graph-registry-scan-policy.js';
 import type { IndexedContextGraphCount } from './indexed-context-graph-count.js';
 import { readEvmContextGraphStorageRange } from './evm-context-graph-storage-range-read.js';
+import { createdContextGraphId } from './evm-adapter-registration-transaction.js';
 
 type ContextGraphAuthorityMutation = 'addParticipantAgent' | 'removeParticipantAgent';
 
@@ -711,20 +712,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       () => this.contextGraphAuthorityIndex?.dropProjections(),
     ).catch((error: unknown) => { throw nameRefusedRegistrationWallet(error, this.signer.address); });
 
-    let contextGraphId: bigint | undefined;
-    for (const log of receipt.logs) {
-      try {
-        const parsed = this.contracts.contextGraphStorage!.interface.parseLog({
-          topics: [...log.topics],
-          data: log.data,
-        });
-        if (parsed?.name === 'ContextGraphCreated') {
-          contextGraphId = BigInt(parsed.args.contextGraphId);
-          break;
-        }
-      } catch { /* not this contract */ }
-    }
-
+    const contextGraphId = createdContextGraphId(this.contracts.contextGraphStorage, receipt);
     if (contextGraphId === undefined) {
       return {
         hash: receipt.hash,

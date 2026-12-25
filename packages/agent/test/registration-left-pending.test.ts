@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * A registration whose transaction is never mined: refused because its nonce was used, or dropped.
- * The owner can register the graph again once that is certain, and never pays twice before.
+ * Registering again sends the same transaction once more, which can't cost twice. A new one goes out
+ * only once it is certain that the first can't be mined any more.
  *
  * The chain is scripted: one wallet, what is mined and what is final, and what each endpoint knows
  * of it. The proof that a transaction can't be mined any more is the EVM adapter's own code.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { EVMChainAdapter, MockChainAdapter, type CreateOnChainContextGraphParams } from '@origintrail-official/dkg-chain';
+import { EVMChainAdapter, MockChainAdapter, type BeforeRegistrationBroadcast, type CreateOnChainContextGraphParams, type SentContextGraphRegistration } from '@origintrail-official/dkg-chain';
 import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../src/index.js';
+import { LocalContextGraphRegistrationStatusStore, type SentRegistrationRecord } from '../src/local-context-graph-registration-status.js';
 
 type End = 'mined' | 'refused for its nonce' | 'no answer';
 
@@ -32,13 +34,16 @@ function scriptedChain(endpointCount = 1) {
     /** What the endpoints behind the name lookup know; undefined: everything. */
     lookupKnows: undefined as number | undefined,
     keepsRecord: true,
+    /** What comes of a registration that is sent again while its nonce is free, and each of these. */
+    again: 'no answer' as 'mined' | 'no answer' | Error,
+    sentAgain: [] as SentContextGraphRegistration[],
   };
   const now = (): View => ({ count: state.count, graphs: state.graphs });
 
   chain.createOnChainContextGraph = async (params) => {
     const nonce = state.count;
     const txHash = `0x${(state.sent.length + 1).toString(16).padStart(64, '0')}`;
-    if (state.keepsRecord) await params.beforeBroadcast?.({ txHash, from: wallet, nonce });
+    if (state.keepsRecord) await params.beforeBroadcast?.({ txHash, from: wallet, nonce, signedTx: `signed ${txHash}` });
     state.sent.push({ nonce, params });
     if (state.end === 'mined') {
       state.count += 1;
@@ -49,6 +54,22 @@ function scriptedChain(endpointCount = 1) {
     state.count += 1;
     throw Object.assign(new Error('nonce too low'), { code: 'NONCE_EXPIRED' });
   };
+
+  const resend = async (sent: SentContextGraphRegistration, beforeBroadcast?: BeforeRegistrationBroadcast) => {
+    if (sent.nonce < state.count) throw new Error('nonce too low');
+    state.sentAgain.push(sent);
+    if (state.again === 'mined') {
+      state.count += 1;
+      state.graphs += 1;
+      await mine(state.sent.find(({ nonce }) => nonce === sent.nonce)!.params);
+      return BigInt(state.graphs);
+    }
+    if (state.again !== 'no answer') throw state.again;
+    // The wait for the receipt sends it with higher fees, and that is lost, too.
+    await beforeBroadcast?.({ ...sent, txHash: `${sent.txHash}+`, signedTx: `${sent.signedTx}+` });
+    throw new Error('timed out waiting for a receipt');
+  };
+  Object.assign(chain, { resendContextGraphRegistration: resend });
 
   const lookUp = chain.resolveContextGraphIdsByNameHashes.bind(chain);
   chain.resolveContextGraphIdsByNameHashes = async (names, options: { newestContextGraphId?: bigint } = {}) => {
@@ -123,7 +144,7 @@ async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord
     ...script, register, status, agent: () => agent,
     restart: async () => { agent = await node(chain, store); },
     /** Registering again leaves the graph pending and sends nothing. */
-    staysPending: async (reason: RegExp = /can't|may still be|check of it/) => {
+    staysPending: async (reason: RegExp = /may still be|check of it/) => {
       const before = state.sent.length;
       const error: Error = await register().catch((cause: Error) => cause);
       expect(error.message).toContain('has a pending registration outcome');
@@ -143,7 +164,7 @@ describe('a registration that is left pending', () => {
     const { otherTransaction, settle, staysPending, register, restart, status, state } = await leftOpen(end);
     if (needsOther) {
       // Nobody has used the nonce, so the transaction may still be in the pool of some endpoint.
-      expect(await staysPending()).toMatch(/with nonce 5 on gnosis:100 is not known to be mined.*no second one is sent/);
+      expect(await staysPending()).toMatch(/with nonce 5 on gnosis:100 is not known to be mined.*sends the same transaction again, which can't cost twice/);
       settle();
       await staysPending();
       otherTransaction();
@@ -158,7 +179,62 @@ describe('a registration that is left pending', () => {
     expect(await status()).toBe('registered');
   });
 
-  it('is sent again by the first publish, too', async () => {
+  it('goes through with its own nonce when nobody else uses it', async () => {
+    const { restart, register, state, status } = await leftOpen('no answer');
+    const again = await register().catch((error: Error) => error);
+    expect(again.message).toMatch(/Sending it again did not get it mined now: timed out waiting for a receipt\. Registering again/);
+    expect(await status()).toBe('pending');
+    await restart();
+    state.again = 'mined';
+    await expect(register()).resolves.toMatchObject({ onChainId: '1' });
+
+    expect(state.sent).toHaveLength(1);
+    expect(state.graphs).toBe(1);
+    expect(state.sentAgain.map(({ nonce }) => nonce)).toEqual([5, 5]);
+    // The second time it is the version with higher fees that was sent last.
+    expect(state.sentAgain[1]!.signedTx).toBe(`${state.sentAgain[0]!.signedTx}+`);
+    expect(await status()).toBe('registered');
+  });
+
+  it('goes through with the first publish, too', async () => {
+    const { agent, wallet, state, status } = await leftOpen('no answer');
+    state.again = 'mined';
+    const publish = () => agent().ensureRegisteredForPublish(ID, { callerAgentAddress: wallet });
+    await Promise.all([publish(), publish()]);
+    expect([state.sent.length, state.sentAgain.length, state.graphs]).toEqual([1, 1, 1]);
+    expect(await status()).toBe('registered');
+  });
+
+  it.each([
+    ['for funds', Object.assign(new Error('insufficient funds for gas * price + value'), { code: 'INSUFFICIENT_FUNDS' })],
+    ['by the contract', Object.assign(new Error('execution reverted'), { code: 'CALL_EXCEPTION', receipt: { status: 0 } })],
+    ['before it was sent', Object.assign(new Error('the store is down'), { transactionSubmitted: false })],
+  ])('stays pending when sending it again is refused %s, because the first one may still be mined', async (_case, refusal) => {
+    const { staysPending, register, mineFirst, state } = await leftOpen('no answer');
+    state.again = refusal;
+    expect(await staysPending()).toContain(`did not get it mined now: ${refusal.message}`);
+    await mineFirst();
+    await expect(register()).resolves.toMatchObject({ onChainId: '1' });
+    expect([state.sent.length, state.graphs]).toEqual([1, 1]);
+  });
+
+  it('is sent again by one of several calls', async () => {
+    const { register, state, status } = await leftOpen('no answer');
+    state.again = 'mined';
+    const outcomes = await Promise.allSettled([register(), register(), register()]);
+    expect(outcomes.filter(({ status: end }) => end === 'fulfilled').length).toBeGreaterThan(0);
+    expect([state.sent.length, state.sentAgain.length, state.graphs]).toEqual([1, 1, 1]);
+    expect(await status()).toBe('registered');
+  });
+
+  it('stays pending with an adapter that cannot send it again', async () => {
+    const { chain, staysPending, state } = await leftOpen('no answer');
+    Object.assign(chain, { resendContextGraphRegistration: undefined });
+    expect(await staysPending()).not.toContain('Sending it again');
+    expect(state.sentAgain).toHaveLength(0);
+  });
+
+  it('is sent anew by the first publish, too', async () => {
     const { settle, agent, wallet, state, status } = await leftOpen('refused for its nonce');
     const publish = () => agent().ensureRegisteredForPublish(ID, { callerAgentAddress: wallet });
     await expect(publish()).rejects.toMatchObject({ registrationOutcomeOpen: true });
@@ -292,5 +368,50 @@ describe('a registration that is left pending', () => {
     expect(await agent.readLocalContextGraphRegistrationStatus(ID)).toBe('unregistered');
     agent.store.insert = insert;
     await expect(agent.registerContextGraph(ID, { callerAgentAddress: wallet })).resolves.toMatchObject({ onChainId: '1' });
+  });
+});
+
+describe('the record of a sent registration', () => {
+  const record: SentRegistrationRecord = { txHash: '0x1', from: '0xAa', nonce: 5, signedTx: '0x02', chainId: 'gnosis:100' };
+  const GRAPH = 'urn:dkg:local:sent-registrations';
+  const quad = (object: string) => ({ subject: `did:dkg:context-graph:${ID}`, predicate: `${GRAPH}:transaction`, object, graph: GRAPH });
+  const encoded = (value: unknown) => quad(`"${Buffer.from(JSON.stringify(value)).toString('base64url')}"`);
+  const open = () => {
+    const store = new OxigraphStore();
+    return { store, statuses: new LocalContextGraphRegistrationStatusStore({ store, markProjectionDirty: () => undefined }) };
+  };
+
+  it('keeps the higher nonce of a wallet, and the newer one of two wallets or chains', async () => {
+    const { statuses } = open();
+    for (const [next, kept] of [
+      [record, record],
+      [{ ...record, nonce: 4 }, record],
+      [{ ...record, from: '0xaA', txHash: '0x2' }, { ...record, from: '0xaA', txHash: '0x2' }],
+      [{ ...record, from: '0xBb', nonce: 1 }, { ...record, from: '0xBb', nonce: 1 }],
+      [{ ...record, from: '0xBb', nonce: 0, chainId: 'base:8453' }, { ...record, from: '0xBb', nonce: 0, chainId: 'base:8453' }],
+    ] as const) {
+      await statuses.keepSent(ID, next);
+      expect(await statuses.readSent(ID)).toEqual(kept);
+    }
+  });
+
+  it.each([
+    ['damaged text', [quad('"no record"')]],
+    ['a missing field', [encoded({ ...record, signedTx: undefined })]],
+    ['a nonce that is no number', [encoded({ ...record, nonce: '5' })]],
+    ['a damaged one beside a good one', [encoded(record), quad('"no record"')]],
+    ['two wallets', [encoded(record), encoded({ ...record, from: '0xBb' })]],
+  ])('counts as none with %s, and can be written anew', async (_case, quads) => {
+    const { store, statuses } = open();
+    await store.insert(quads);
+    expect(await statuses.readSent(ID)).toBeUndefined();
+    await statuses.keepSent(ID, record);
+    expect(await statuses.readSent(ID)).toEqual(record);
+  });
+
+  it('is the one with the higher nonce when a stop between two writes left two', async () => {
+    const { store, statuses } = open();
+    await store.insert([encoded({ ...record, nonce: 7 }), encoded(record)]);
+    expect(await statuses.readSent(ID)).toMatchObject({ nonce: 7 });
   });
 });

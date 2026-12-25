@@ -368,6 +368,7 @@ export {
 } from './context-graph-registration-error.js';
 export type {
   ContextGraphNameLookupOptions,
+  BeforeRegistrationBroadcast,
   SentContextGraphRegistration,
 } from './context-graph-registration-transaction.js';
 export {

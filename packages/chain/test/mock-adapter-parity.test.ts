@@ -146,6 +146,9 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // at a finalized block. The mock mines at once and signs nothing. Without the method a pending
   // registration stays pending, so the mock never says that a second one may be sent.
   'readFinalizedRegistryPastNonce',
+  // Optional, too, for the same reason: the mock never loses a registration that it could send again.
+  'resendContextGraphRegistration',
+  'pricedForNow',
   // TypeScript `private` is erased at runtime; these are adapter-internal
   // helpers that survived into the prototype and are not part of the
   // ChainAdapter contract. They must remain EVM-only.
