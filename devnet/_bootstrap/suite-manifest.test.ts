@@ -5,13 +5,14 @@
 import { describe, it, expect } from 'vitest';
 import { readdirSync, readFileSync, existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { isDevnetScript, isHarness, placementProblems, startablePrograms, uncheckedTsconfigs, type SuitePlaces } from '../../scripts/lib/qa/suite-places.mjs';
 
 const DEVNET = resolve(import.meta.dirname, '..');
 const ROOT = resolve(DEVNET, '..');
 const manifest = JSON.parse(readFileSync(resolve(DEVNET, 'suites.json'), 'utf8')) as {
   prCoverage: string[];
   all: string[];
-};
+} & SuitePlaces;
 
 // Suite dirs actually present on disk: devnet/<x>/ with a vitest.config.ts, minus
 // the underscore-prefixed infra dirs (_bootstrap).
@@ -72,5 +73,48 @@ describe('devnet suite manifest (suites.json) — drift guard', () => {
       const p = resolve(DEVNET, s);
       expect(existsSync(p) && statSync(p).isDirectory(), `${s} is not a directory`).toBe(true);
     }
+  });
+
+  // A suite that nothing starts goes out of date without anybody noticing.
+  it('every suite, devnet script, recovery harness and program under devnet/ has a place where it runs, or a reason why not', () => {
+    const scriptsDir = resolve(ROOT, 'scripts');
+    const scripts = readdirSync(scriptsDir).filter(isDevnetScript);
+    const pkg = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
+    const harnesses = Object.keys(pkg.scripts).filter(isHarness);
+    const folders = readdirSync(DEVNET, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+    const programs = startablePrograms({
+      files: folders.flatMap((folder) => readdirSync(resolve(DEVNET, folder)).map((file) => `devnet/${folder}/${file}`)),
+      read: (file) => readFileSync(resolve(ROOT, file), 'utf8'),
+      guidesOf: (folder) => readdirSync(resolve(DEVNET, folder)).filter((file) => file.endsWith('.md'))
+        .map((file) => readFileSync(resolve(DEVNET, folder, file), 'utf8')).join('\n'),
+      rootScripts: pkg.scripts,
+    });
+    // Nothing found would mean that nobody looked.
+    expect(scripts.length).toBeGreaterThan(30);
+    expect(harnesses.length).toBeGreaterThan(5);
+    expect(programs.length).toBeGreaterThan(2);
+    const read = (file: string) => {
+      const path = resolve(scriptsDir, file);
+      return existsSync(path) ? readFileSync(path, 'utf8') : undefined;
+    };
+    const readSuite = (id: string) => readdirSync(resolve(DEVNET, id)).filter((file) => file.endsWith('.ts'))
+      .map((file) => readFileSync(resolve(DEVNET, id, file), 'utf8')).join('\n');
+    expect(placementProblems({ list: manifest, suites: onDisk, scripts, harnesses, programs, rootScripts: pkg.scripts, read, readSuite })).toEqual([]);
+  });
+
+  // Harnesses that nobody type-checks go out of date in the same way.
+  it('every tsconfig under devnet/ is checked by typecheck:devnet:suites or typecheck:devnet:harnesses', () => {
+    const scriptsOf = (file: string) => (JSON.parse(readFileSync(file, 'utf8')) as { scripts?: Record<string, string> }).scripts ?? {};
+    const tsconfigs = (folder: string): string[] => readdirSync(resolve(ROOT, folder), { withFileTypes: true }).flatMap((entry) => {
+      const path = `${folder}/${entry.name}`;
+      if (entry.isDirectory()) return entry.name === 'node_modules' ? [] : tsconfigs(path);
+      return /^tsconfig.*\.json$/.test(entry.name) ? [path] : [];
+    });
+    const files = tsconfigs('devnet');
+    expect(files.length).toBeGreaterThan(5);
+    const unchecked = uncheckedTsconfigs({
+      files, rootScripts: scriptsOf(resolve(ROOT, 'package.json')), packageScripts: (folder) => scriptsOf(resolve(DEVNET, folder, 'package.json')),
+    });
+    expect(unchecked, `no type check runs for ${unchecked.join(', ')}: add a root script "typecheck:…" with "tsc --project <file>"`).toEqual([]);
   });
 });
