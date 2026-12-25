@@ -45,6 +45,15 @@ export const MAX_PROBE_AGE_MS = 30_000;
 export const RPC_READ_STALL_TIMEOUT_MS = 4_000;
 
 /**
+ * Cap for a foreground request several callers share, on a node with one
+ * endpoint. None of them can cancel it, so leaving it uncapped like their own
+ * reads (#894) would bound it only by ethers' 300s FetchRequest expiry. The cap
+ * includes the wait for local governor admission, which with a full queue is
+ * 256 / 10 = 25.6s, so a busy node still gets its answer.
+ */
+export const RPC_SHARED_READ_SINGLE_RPC_TIMEOUT_MS = 30_000;
+
+/**
  * Per-endpoint cap for a live Context Graph authority read performed under the
  * agent's 2.5s fail-closed security deadline. The ordinary 4s point-read cap
  * cannot fail over before that caller deadline aborts the whole read, so a
