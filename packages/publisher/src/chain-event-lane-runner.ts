@@ -236,6 +236,12 @@ export class ChainEventLaneRunner {
           && Number.isSafeInteger(lease.throughBlockNumber)
           && lease.throughBlockNumber >= 0
         ) {
+          // A scan from below the log's first block is read from an endpoint. It can outlast the
+          // lease, which then also takes back the position a new lane has just been given.
+          if (this.firstBlockToScan(lane) < (lease.coveredFromBlock ?? 0)) {
+            const liveHead = await readLiveHead();
+            if (liveHead !== undefined) return { head: liveHead };
+          }
           if (lane.state.cursor.lastBlock <= lease.throughBlockNumber) {
             return { head: lease.throughBlockNumber, lease };
           }
@@ -253,6 +259,11 @@ export class ChainEventLaneRunner {
     }
     const liveHead = await readLiveHead();
     return { head: liveHead };
+  }
+
+  /** The block after a lane's cursor, minus its look-back. */
+  private firstBlockToScan({ spec, state }: ChainEventPollerLaneRuntime): number {
+    return Math.max(1, state.cursor.lastBlock + 1 - (spec.replayLookbackBlocks ?? 0));
   }
 
   private activeLaneSpecs(): ChainEventPollerLaneRuntime[] {
@@ -454,7 +465,7 @@ export class ChainEventLaneRunner {
     // Wait for its horizon instead of persisting that old cursor under it.
     const fromBlock = justSeeded || (head !== undefined && head < state.cursor.lastBlock)
       ? state.cursor.lastBlock + 1
-      : Math.max(1, state.cursor.lastBlock + 1 - lookback);
+      : this.firstBlockToScan(lane);
     const pageBlocks = lease === undefined ? this.maxRange : Math.min(this.maxRange, LEASED_PAGE_BLOCKS);
     const upperBound = head != null
       ? Math.min(fromBlock + pageBlocks - 1, head)
