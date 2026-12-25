@@ -42,7 +42,7 @@ function lane(
   name: ChainEventPollerLane,
   cursorPolicy: ChainEventCursorPolicy,
   eventTypes: readonly string[] = ['ContextGraphCreated'],
-): ChainEventPollerLaneSpec {
+): Extract<ChainEventPollerLaneSpec, { dispatch: unknown }> {
   return {
     name,
     enabled: () => true,
