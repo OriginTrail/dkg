@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { DKG_ONTOLOGY } from '@origintrail-official/dkg-core';
+import { contextGraphDataGraphUri, contextGraphMetaGraphUri, DKG_ONTOLOGY } from '@origintrail-official/dkg-core';
 import { DKGAgent, agentFromPrivateKey, revokeCustodialWorkspaceEncryptionKey } from '../src/index.js';
 
 const agents: DKGAgent[] = [];
@@ -36,12 +36,12 @@ describe('private participant readiness at common admission boundary', () => {
     expect(await (agent as any).getPrivateContextGraphParticipants(graph)).toContain(member.agentAddress);
     expect(lookUp.mock.calls.map(([wallets, signal]) => [wallets, signal instanceof AbortSignal])).toEqual([[[member.agentAddress], true]]);
   });
-  it('reads the member list on the chain again after a look-up, which can take half a minute', async () => {
+  it('reads everything again after a look-up, which can take half a minute: another node of the owner adds the member', async () => {
     const { agent, owner, graph } = await boot();
     const chain = (agent as any).chain as MockChainAdapter;
     const onChainId = BigInt((await agent.registerContextGraph(graph, { callerAgentAddress: owner.agentAddress })).onChainId);
     const member = agentFromPrivateKey(ethers.Wallet.createRandom().privateKey, 'member');
-    // Meanwhile another node of the owner adds the same member. The chain refuses to add it twice.
+    // The chain refuses to add an agent twice, so the first member list would not do.
     vi.spyOn(agent, 'ensureAgentsInOnDemandPhonebook').mockImplementation(async (wallets) => {
       await chain.addContextGraphParticipantAgent(onChainId, member.agentAddress);
       await (agent as any).persistAgentToStore(member);
@@ -49,6 +49,21 @@ describe('private participant readiness at common admission boundary', () => {
     });
     await agent.inviteAgentToContextGraph(graph, member.agentAddress, owner.agentAddress);
     expect(await chain.getContextGraphParticipantAgents(onChainId)).toContain(member.agentAddress);
+    expect(await (agent as any).getPrivateContextGraphParticipants(graph)).toContain(member.agentAddress);
+  });
+  it('reads everything again after a look-up: a removal that arrived meanwhile is lifted', async () => {
+    const { agent, owner, graph } = await boot();
+    const member = agentFromPrivateKey(ethers.Wallet.createRandom().privateKey, 'member');
+    vi.spyOn(agent, 'ensureAgentsInOnDemandPhonebook').mockImplementation(async (wallets) => {
+      await (agent as any).persistAgentToStore(member);
+      await agent.store.insert([{
+        subject: contextGraphDataGraphUri(graph), predicate: DKG_ONTOLOGY.DKG_REVOKED_AGENT,
+        object: `"${member.agentAddress}"`, graph: contextGraphMetaGraphUri(graph),
+      }]);
+      return new Set(wallets);
+    });
+    await agent.inviteAgentToContextGraph(graph, member.agentAddress, owner.agentAddress);
+    expect((await (agent as any).getCgMeta(graph)).revokedAgents).toEqual([]);
     expect(await (agent as any).getPrivateContextGraphParticipants(graph)).toContain(member.agentAddress);
   });
   it('looks nobody up when its store cannot say whether the key is known', async () => {

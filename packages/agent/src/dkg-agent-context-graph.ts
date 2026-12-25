@@ -1650,7 +1650,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     const candidateChainAgents = [curatorAgentAddress, normalizedAgentAddress]
       .filter((address): address is string => address !== undefined)
       .map((address) => ethers.getAddress(address));
-    const prepareRosterMutation = () => prepareRegisteredParticipantMutation({
+    const registeredParticipantMutation = await prepareRegisteredParticipantMutation({
       operation: 'add',
       contextGraphId,
       agentAddresses: candidateChainAgents,
@@ -1666,15 +1666,13 @@ export class ContextGraphMethods extends DKGAgentBase {
       ),
     });
 
-    let registeredParticipantMutation = await prepareRosterMutation();
-
     // Every admission path (direct invite, approval and delegation refresh) must
     // validate recipient readiness before changing the authoritative roster.
-    // The roster is read again after a look-up, because it may have changed
-    // meanwhile and decides whether a transaction is sent.
+    // A look-up can take half a minute, in which all that was read above may
+    // have changed: prepare again. The key is there now, so nobody looks twice.
     if ((registeredParticipantMutation.kind === 'registered-private' || membershipMeta.accessPolicy === 'private')
       && await this.ensureRecipientKeyForAdmission(contextGraphId, normalizedAgentAddress)) {
-      registeredParticipantMutation = await prepareRosterMutation();
+      return this.prepareInviteAgentToContextGraph(admissionLockToken, contextGraphId, agentAddress, callerAgentAddress, delegation);
     }
 
     return this.contextGraphMembershipMutations.prepare(

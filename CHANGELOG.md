@@ -195,7 +195,8 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - A curator can add an agent to a private graph by wallet address when its node
   has never met that agent. An Edge has no list of all agents, so it refused
   such an address with `PRIVATE_RECIPIENT_NOT_READY`. Now it first looks the
-  agent's profile up in a Core's list, which can take half a minute.
+  agent's profile up in a Core's list, which can take half a minute. The OpenClaw
+  and Hermes adapters wait long enough for that.
 
 ### Documentation
 
