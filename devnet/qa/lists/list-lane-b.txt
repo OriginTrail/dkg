@@ -1,0 +1,3 @@
+# After which suite of the release run do shares in the common graph stop arriving? Second half.
+devnet 6
+run lane-b 9000 bash devnet/qa/one.sh start probe-hub-rotation probe-multi-rpc-failover probe-cg-phonebook node-ui-smoke large-catalog private-inventory-growth libp2p-soak-short swm-soak-short devnet-soak-rs subgraphs-and-messages
