@@ -71,6 +71,18 @@ export function devnetFromEnv(env = process.env) {
       if (read.status !== 0 || !/^\d+$/.test(count)) throw new Error(`the store of node ${node} could not be read: ${String(read.stderr || read.error).trim().slice(-300)}`);
       return Number(count);
     },
+    /**
+     * Connects a node to another one by its address, as nothing else does it for
+     * two Edges: a peer ID alone can't be looked up in a local network.
+     */
+    async connect(node, other, seconds = 60) {
+      const multiaddr = devnet.multiaddrOf(other);
+      if (!multiaddr) throw new Error(`node ${other} has no saved address`);
+      await until(async () => {
+        const answer = await devnet.api(node, 'POST', '/api/connect', { multiaddr });
+        return { ok: answer.json?.connected === true, why: `node ${node} to node ${other}: ${brief(answer)}` };
+      }, seconds, 5000);
+    },
     /** The CLI's own client of a node. */
     async client(node) {
       const { ApiClient } = await import(pathToFileURL(join(REPO_ROOT, 'packages/cli/dist/api-client.js')).href);

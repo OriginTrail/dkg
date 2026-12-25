@@ -2,6 +2,9 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { checkRun, devnetFromEnv, until } from '../devnet-check-run.mjs';
 
@@ -40,4 +43,26 @@ test('an answer that is no result is an error, never an empty list of rows', asy
   assert.match((await devnet.rows(1, {})).error, /HTTP_ERROR, HTTP 503/);
   assert.throws(() => devnet.stored(1, '?s ?p ?o'), /the store of node 1 could not be read/);
   await assert.rejects(devnet.ask(1, 'GET', '/api/status'), /node 1 GET \/api\/status: HTTP 503 .*busy/);
+});
+
+test('a node connects to another one by its saved address, and a refusal is an error', async (t) => {
+  let answer = { connected: true };
+  const asked = [];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    asked.push([req.url, JSON.parse(body)]);
+    res.end(JSON.stringify(answer));
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const dir = mkdtempSync(join(tmpdir(), 'devnet-connect-'));
+  t.after(() => { server.closeAllConnections(); server.close(); rmSync(dir, { recursive: true }); });
+  mkdirSync(join(dir, 'node2'));
+  writeFileSync(join(dir, 'node2/multiaddr'), '/ip4/127.0.0.1/tcp/1/p2p/two\n');
+  const devnet = devnetFromEnv({ DEVNET_DIR: dir, API_PORT_BASE: String(server.address().port) });
+  await devnet.connect(1, 2);
+  assert.deepEqual(asked, [['/api/connect', { multiaddr: '/ip4/127.0.0.1/tcp/1/p2p/two' }]]);
+  answer = { error: 'dial failed' };
+  await assert.rejects(devnet.connect(1, 2, 0.01), /node 1 to node 2: HTTP 200 .*dial failed/);
+  await assert.rejects(devnet.connect(1, 3), /node 3 has no saved address/);
 });
