@@ -277,6 +277,37 @@ describe('DKGAgent rootless update boundary', () => {
     expect(await store.countQuads(currentVm)).toBe(1);
   });
 
+  it('leaves the head naming the share when the chain refuses the update of a shared version', async () => {
+    const store = new OxigraphStore();
+    await seedConfirmedRootlessHead(store);
+    const publicQuads = [q('urn:update:asset', 'urn:value', '"two"')];
+    const privateQuads = [q('urn:update:secret', 'urn:secret', '"classified"')];
+    const { canonical, privateRoot, attestation } = await updateAttestation(publicQuads, privateQuads);
+    const agent = await makeAgentLike(store, async () => { throw new Error('refused by the chain'); });
+    await agent.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      contextGraphId: CG,
+      shareOperationId: 'share-of-version-2',
+      kaUal: UAL,
+      assertionVersion: '2',
+      quads: canonical.publicQuads,
+      privateMerkleRoot: privateRoot,
+      privateTripleCount: canonical.privateQuads.length,
+      publisherPeerId: agent.node.peerId.toString(),
+      accessPolicy: 'ownerOnly',
+    });
+    const head = () => resolveKnowledgeAssetWorkspaceHead({
+      store, graphManager: new GraphManager(store), contextGraphId: CG, kaUal: UAL,
+    });
+    const shared = await head();
+
+    await expect((PublishMethods.prototype as any).update.call(
+      agent, KA_ID, CG, publicQuads, privateQuads, { precomputedUpdateAttestation: attestation },
+    )).rejects.toThrow('refused by the chain');
+
+    expect(shared?.shareOperationIds).toEqual(['share-of-version-2']);
+    expect(await head()).toEqual(shared);
+  });
+
   it('rejects an attestation-root mismatch before touching SWM or private storage', async () => {
     const store = new OxigraphStore();
     await seedConfirmedRootlessHead(store);

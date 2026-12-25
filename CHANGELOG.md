@@ -516,6 +516,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
   unless the owner has rejected the request. Until then, open enrollment admits
   nobody and can't be turned on, and the join policy is shown without a member
   count. (#NNNN)
+- A publish or an update that the chain refuses no longer holds up the author's
+  later shares into the same context graph. The shared copy went on naming the
+  refused publish instead of the share, the author's signed list could not be
+  written any more, and no other node got what the author shared afterwards. A
+  node that is stuck like this writes the list again once it runs this version.
+  (#NNNN)
 
 ### Documentation
 

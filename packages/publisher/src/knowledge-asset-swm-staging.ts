@@ -27,6 +27,7 @@ import {
   storeKnowledgeAssetOperationPublicQuads,
   storeKnowledgeAssetWorkspaceHead,
   tryResolveKnowledgeAssetWorkspaceHead,
+  type KnowledgeAssetWorkspaceHead,
 } from './workspace-resolution.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
@@ -183,6 +184,33 @@ async function readHead(
 }
 
 /**
+ * Whether the head names a share by the same peer of exactly the staged content. A direct update of
+ * a version that was shared before leaves such a head alone, as a queued one does: the author's
+ * inventory row names that share, and it is what stays when the chain refuses the update. The
+ * staged operation has rows of its own either way.
+ */
+async function headNamesOwnShare(
+  input: StageKnowledgeAssetSharedWorkingMemoryStorageInputV1,
+  kaUal: string,
+  staged: Pick<KnowledgeAssetWorkspaceHead, 'assertionVersion' | 'publicQuadsDigest' | 'publicTripleCount'>,
+): Promise<boolean> {
+  const { store, graphManager, contextGraphId, subGraphName, privateMerkleRoot } = input;
+  const resolution = await tryResolveKnowledgeAssetWorkspaceHead({
+    store, graphManager, contextGraphId, kaUal, subGraphName,
+  });
+  if (resolution.status !== 'resolved') return false;
+  const { head } = resolution;
+  return head.assertionVersion === staged.assertionVersion
+    && head.publicQuadsDigest === staged.publicQuadsDigest
+    && head.publicTripleCount === staged.publicTripleCount
+    && head.privateTripleCount === (input.privateTripleCount ?? 0)
+    && head.privateMerkleRoot?.toLowerCase()
+      === (privateMerkleRoot === undefined ? undefined : `0x${toHex(privateMerkleRoot)}`)
+    && head.publisherPeerId === input.publisherPeerId?.trim()
+    && (input.accessPolicy === undefined || head.access.accessPolicy === input.accessPolicy);
+}
+
+/**
  * Stage one complete graph-scoped SWM snapshot under the publisher-owned
  * canonical per-store lock domain. The returned reference names immutable
  * operation bytes, so chain and network work never runs while holding the
@@ -304,6 +332,11 @@ async function stageUnderWriteLock(
         publicQuadsDigest,
       });
     }
+    const keepsHead = await headNamesOwnShare(input, scope.ual, {
+      assertionVersion: scope.assertionVersion,
+      publicQuadsDigest,
+      publicTripleCount: publicQuads.length,
+    });
     const priorSwmGraphs = await resolveSharedMemoryScopeGraphs(
       input.store,
       swmBucket,
@@ -361,7 +394,7 @@ async function stageUnderWriteLock(
         ? {}
         : { publicSnapshotStore: input.publicSnapshotStore }),
     });
-    await storeKnowledgeAssetWorkspaceHead({
+    if (!keepsHead) await storeKnowledgeAssetWorkspaceHead({
       store: input.store,
       graphManager,
       contextGraphId: input.contextGraphId,
