@@ -803,7 +803,7 @@ describe('EVMChainAdapter random sampling identity lookup', () => {
     a.init = async () => undefined;
     a.getIdentityId = recorder(async () => cachedIdentityId);
     a.getRandomSampling = async () => ({ rs, rss });
-    a.readContract = readContract;
+    a.readContractWithOptions = readContract;
     a.sendContractTransaction = sendContractTransaction;
     // Keep selection deterministic (this test is about the identity read-back,
     // not wallet rotation) so it doesn't hit a live balance RPC.
@@ -816,7 +816,7 @@ describe('EVMChainAdapter random sampling identity lookup', () => {
     expect(readContract.calls).toHaveLength(1);
     expect(readContract.calls[0][0]).toBe(rss);
     expect(readContract.calls[0][1]).toBe('rss.getNodeChallenge');
-    expect(readContract.calls[0][3]).toBe(challengeIdentityId);
+    expect(readContract.calls[0][3]).toEqual([challengeIdentityId]);
     expect(result.contextGraphId).toBe(contextGraphId);
     expect(result.challenge.knowledgeAssetId).toBe(11n);
   });
@@ -837,7 +837,7 @@ describe('EVMChainAdapter random sampling identity lookup', () => {
     };
     a.init = async () => undefined;
     a.getRandomSampling = async () => ({ rs: { interface: rsInterface }, rss: {} });
-    a.readContract = recorder(async () => challengeRaw);
+    a.readContractWithOptions = recorder(async () => challengeRaw);
     const sendSpy = recorder(async () => receipt);
     a.sendContractTransaction = sendSpy;
     // Force selection to the SECOND operational wallet: if createChallenge were
@@ -891,7 +891,7 @@ describe('EVMChainAdapter random sampling identity lookup', () => {
     };
     a.init = async () => undefined;
     a.getRandomSampling = async () => ({ rs, rss: {} });
-    a.readContract = recorder(async () => challengeRaw);
+    a.readContractWithOptions = recorder(async () => challengeRaw);
     a.nextRandomSamplingSigner = async () => signer;
     a.providers = [provider];
     const { prepare: prepareSpy } = stubPrepareAndSign(a, () => ({ signedTx: '0xdead', txHash: receipt.hash }));
