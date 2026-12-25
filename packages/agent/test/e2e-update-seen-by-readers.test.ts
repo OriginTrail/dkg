@@ -20,12 +20,13 @@
  * Every step builds on the one before; a step whose basis is missing fails as
  * "not evaluated".
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
 import type { DKGAgent } from '../src/index.js';
+import { DKGAgentBase } from '../src/dkg-agent-base.js';
 import { RealChainAgents, connectWithIdentify, dialableAddress, pollUntil } from './_helpers/real-chain-agent.js';
 import { subscribeToPublicGraph, writeAndShare } from './_helpers/public-graph-member.js';
 import {
@@ -37,6 +38,17 @@ import {
 } from '../../chain/test/evm-test-context.js';
 import { mintTokens } from '../../chain/test/hardhat-harness.js';
 
+// The nodes read the chain at different moments, so an Edge can ask the Core for a new asset before the Core
+// has it. An Edge that knows no other holder (the late one cannot resolve the owner's node) then asks again
+// only when its collection window ends: ten minutes by default, far past the waits here. So this file's nodes
+// sweep every 5 s with a 20 s window. Set before the agent package loads, which reads them once.
+const reconcileTimers = vi.hoisted(() => {
+  const timers = { DKG_VM_RECONCILE_INTERVAL_MS: '5000', DKG_VM_RECONCILE_BACKOFF_MAX_MS: '20000' };
+  const before = Object.fromEntries(Object.keys(timers).map((name) => [name, process.env[name]]));
+  Object.assign(process.env, timers);
+  return before;
+});
+
 const NAME = 'http://schema.org/name';
 const NOTE = 'http://schema.org/description';
 /** A run of this file never collides with another run's graphs. */
@@ -44,7 +56,11 @@ const RUN = Date.now().toString(36);
 const OWNER_KEY = HARDHAT_KEYS.EXTRA2;
 const SECOND_AUTHOR_KEY = HARDHAT_KEYS.EXTRA1;
 const REPORTS = 'reports';
-/** Nodes learn of a version from the chain, which they read every 12 s, or from the sweep each minute. */
+/**
+ * The longest regular way is an update's: its events are read once a minute on a 12 s timer, a node that has
+ * the new version staged waits 30 s more, and a failed fetch is repeated after at most 20 s. The rest is for
+ * a slow runner.
+ */
 const ARRIVAL_MS = 180_000;
 
 interface Asset {
@@ -144,6 +160,8 @@ async function expectEveryNodeShows(asset: Asset, label: string): Promise<void> 
 }
 
 beforeAll(async () => {
+  expect([DKGAgentBase.VM_RECONCILE_SWEEP_INTERVAL_MS, DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS],
+    'this file\'s reconcile timers').toEqual([5_000, 20_000]);
   fileSnapshot = await takeSnapshot();
   const { hubAddress } = getSharedContext();
   for (const key of [OWNER_KEY, SECOND_AUTHOR_KEY]) {
@@ -155,6 +173,10 @@ afterAll(async () => {
   await pool.stopAll();
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   await revertSnapshot(fileSnapshot);
+  for (const [name, value] of Object.entries(reconcileTimers)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
 }, 120_000);
 
 describe('E2E: every node shows exactly the current version of an updated asset', () => {
