@@ -284,8 +284,10 @@ describe('peer sync session lifecycle', () => {
     try {
       vi.spyOn(f.agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
       vi.spyOn(f.agent, 'isPeerConnectedForSyncBackoff').mockReturnValue(true);
-      vi.spyOn(f.agent, 'getSyncReconcilerProbe').mockResolvedValue(PROBE);
       const order: string[] = [];
+      // The peer reconnects between the two runners.
+      vi.spyOn(f.agent, 'getSyncReconcilerProbe').mockImplementation(async () => (
+        { ...PROBE, connectionKey: order.length < 3 ? 'first' : 'second' }));
       const errors = vi.fn();
       const queue = (id: string) => f.agent.queueSyncFromPeerOnConnect(f.peerId, errors, 0,
         { authorityCatchup: { contextGraphIds: new Set([id]) } });
@@ -315,7 +317,39 @@ describe('peer sync session lifecycle', () => {
       expect(order).toEqual(['1', '2', '3', 'exact', nextGraph === 'late' ? 'late,5' : nextGraph]);
       const retry = f.state.session.snapshot(f.peerId).backoff;
       if (nextGraph === '1') expect(retry).toBeUndefined();
-      else expect(retry).toMatchObject({ failures: nextGraph === 'second-failure' ? 2 : 1 });
+      else expect(retry).toMatchObject(nextGraph === 'second-failure'
+        ? { failures: 2, connectionKey: 'second' } : { failures: 1, connectionKey: 'first' });
+    } finally { await f.close(); }
+  });
+
+  it('holds new connection and exact work back once a rollover has committed backoff', async () => {
+    const f = await createPeerEventFixture();
+    try {
+      vi.spyOn(f.agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
+      vi.spyOn(f.agent, 'isPeerConnectedForSyncBackoff').mockReturnValue(true);
+      vi.spyOn(f.agent, 'getSyncReconcilerProbe').mockResolvedValue(PROBE);
+      const errors = vi.fn();
+      const queue = (options: Parameters<DKGAgent['queueSyncFromPeerOnConnect']>[3]) =>
+        f.agent.queueSyncFromPeerOnConnect(f.peerId, errors, 0, options);
+      const authority = (id: string) => queue({ authorityCatchup: { contextGraphIds: new Set([id]) } });
+      const plan = { kind: 'rfc64-authorized-swm-recovery-v1', providerPeerId: f.peerId,
+        targets: [{ contextGraphId: 'exact', lane: 'selected-public' }] } as const;
+      const seen: unknown[] = [];
+      let during: { connect: boolean; exact: boolean; authority: boolean } | undefined;
+      vi.spyOn(f.agent, 'trySyncFromPeer').mockImplementation(async (_id, account, _source, ids) => {
+        seen.push(ids && [...ids].join(','));
+        if (seen.length <= 3) authority(String(seen.length + 1));
+        else if (!during) during = {
+          connect: queue({}), exact: queue({ rfc64RecoveryPlan: plan }), authority: authority('5'),
+        };
+        account?.({ reconcilerDisposition: seen.length === 1 ? 'retry' : 'clear', fresh: false, progress: false });
+        return 'synced';
+      });
+      expect(authority('1')).toBe(true);
+      await vi.waitFor(() => expect(f.agent.getSyncOnConnectPeerScheduler().size).toBe(0));
+      expect(during).toEqual({ connect: false, exact: false, authority: true });
+      expect(seen).toEqual(['1', '2', '3', '4', '5']);
+      expect(f.state.session.snapshot(f.peerId).backoff).toMatchObject({ failures: 1 });
     } finally { await f.close(); }
   });
 

@@ -27,6 +27,7 @@ function createRunner(input: Readonly<{
   runSelected?: () => Promise<SyncOnConnectAttemptResult> | PreparedSelectedAttempt;
   runAutomaticSelected?: () => Promise<SyncOnConnectAttemptResult>;
   runOrdinary: (contextGraphIds: SyncOnConnectGraphScope) => Promise<SyncOnConnectAttemptResult>;
+  selectedRetryStillRequired?: () => boolean;
 }>) {
   const commitAccounting = vi.fn();
   const resetBackoffBeforeRetry = vi.fn();
@@ -40,7 +41,7 @@ function createRunner(input: Readonly<{
       ? {}
       : { runAutomaticSelected: input.runAutomaticSelected }),
     runOrdinary: input.runOrdinary,
-    selectedRetryStillRequired: () => false,
+    selectedRetryStillRequired: input.selectedRetryStillRequired ?? (() => false),
     resetBackoffBeforeRetry,
     commitAccounting,
     logBackpressure: () => undefined,
@@ -136,6 +137,47 @@ describe('sync-on-connect peer-job phase accounting', () => {
     runner.finish();
     expect(commitAccounting).toHaveBeenCalledWith({
       reconcilerDisposition: 'defer', fresh: false, progress: true,
+    }, PROBE);
+  });
+
+  it.each([false, true])('keeps a graph whose catch-up met a busy peer, rollover=%s', async split => {
+    const retries = new PeerQueueRetries();
+    let busy = true;
+    const make = () => createRunner({ retries, runOrdinary: async scope => scope && busy
+      ? { outcome: 'already-syncing', accounting: null }
+      : completed({ reconcilerDisposition: 'clear', fresh: true, progress: true }) });
+    const first = make();
+    await first.runner.runAutomaticSelectedThenOrdinary();
+    if (split) first.runner.finish(true);
+    const last = split ? make() : first;
+    await last.runner.runAutomaticSelectedThenOrdinary(new Set(['A']));
+    last.runner.finish();
+    for (const [outcome] of last.commitAccounting.mock.calls) expect(outcome).toEqual({
+      reconcilerDisposition: 'defer', fresh: false, progress: true,
+    });
+    busy = false;
+    const later = make();
+    await later.runner.runAutomaticSelectedThenOrdinary(new Set(['A']));
+    later.runner.finish();
+    expect(later.commitAccounting).toHaveBeenCalledWith({
+      reconcilerDisposition: 'clear', fresh: true, progress: true,
+    }, PROBE);
+  });
+
+  it.each([true, false])('checks selected work of an earlier turn before it calls the peer fresh (open=%s)', async open => {
+    const retries = new PeerQueueRetries();
+    const make = () => createRunner({ retries, selectedRetryStillRequired: () => open,
+      runSelected: async () => ({ outcome: 'deferred-backpressure', accounting: null }),
+      runOrdinary: async () => completed({ reconcilerDisposition: 'clear', fresh: true, progress: true }) });
+    const first = make();
+    await first.runner.runSelected();
+    await first.runner.runAutomaticSelectedThenOrdinary();
+    first.runner.finish(true);
+    const last = make();
+    await last.runner.runAutomaticSelectedThenOrdinary(new Set(['A']));
+    last.runner.finish();
+    expect(last.commitAccounting).toHaveBeenCalledWith({
+      reconcilerDisposition: open ? 'defer' : 'clear', fresh: !open, progress: true,
     }, PROBE);
   });
 

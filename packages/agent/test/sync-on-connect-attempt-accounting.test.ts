@@ -48,6 +48,11 @@ describe('sync-on-connect structured attempt accounting', () => {
     expect(account([entry('ordinary', 'retry', new Set(['a', 'b']))])).toBe('retry');
     expect(account([entry('ordinary', 'clear', new Set(['a']))])).toBe('defer');
     expect(account([entry('ordinary', 'clear', new Set(['b']))])).toBe('clear');
+    // Two graphs that failed in turns of their own stay two.
+    expect(account([entry('ordinary', 'retry', new Set(['a']))])).toBe('retry');
+    expect(account([entry('ordinary', 'retry', new Set(['b']))])).toBe('retry');
+    expect(account([entry('ordinary', 'clear', new Set(['a']))])).toBe('defer');
+    expect(account([entry('ordinary', 'clear', new Set(['b']))])).toBe('clear');
   });
 
   it('turns callback-free success into one explicit retry result', async () => {

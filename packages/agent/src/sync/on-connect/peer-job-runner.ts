@@ -37,8 +37,8 @@ export interface ReconciledSyncOnConnectPeerJobDependencies<SelectedPlan, Probe>
  */
 export class ReconciledSyncOnConnectPeerJobRunner<SelectedPlan, Probe>
 implements SyncOnConnectPeerJobRunner<SelectedPlan> {
+  private readonly retries: PeerQueueRetries;
   private readonly accountingEntries: SyncOnConnectPeerAccountingEntry<Probe>[] = [];
-  private selectedPhaseExecuted = false;
   private automaticSelectedPhase: SyncAttempt | null;
   private pendingInitialProbe: Readonly<{ value: Probe }> | null;
   private ordinaryFailedWithoutAccounting = false;
@@ -58,6 +58,7 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
     // A job is one explicit phase plan: optional automatic selected work,
     // followed by invariant ordinary work. An explicitly queued selected lane
     // consumes/replaces the automatic item before ordinary execution.
+    this.retries = options.retries ?? new PeerQueueRetries();
     this.automaticSelectedPhase = this.dependencies.runAutomaticSelected ?? null;
     this.pendingInitialProbe = options.initialProbe === undefined
       ? null
@@ -123,9 +124,9 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
     this.options.signal.removeEventListener('abort', this.cancelForLifetime);
     if (this.terminalState !== 'active') return;
     this.terminalState = 'finished';
-    const combined = (this.options.retries ?? new PeerQueueRetries()).settle(this.accountingEntries, {
+    const combined = this.retries.settle(this.accountingEntries, {
       continuing, localFailure: this.ordinaryFailedWithoutAccounting,
-      selectedPending: this.selectedPhaseExecuted && this.dependencies.selectedRetryStillRequired(),
+      selectedPending: this.retries.selectedAttempted && this.dependencies.selectedRetryStillRequired(),
     });
     this.accountingEntries.length = 0;
     if (!combined) return;
@@ -149,7 +150,7 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
   }
 
   private async runSelectedPhase(attempt: SyncAttempt): Promise<SyncReconcilerAttemptOutcome> {
-    this.selectedPhaseExecuted = true;
+    this.retries.selectedAttempted = true;
     return this.attemptPhase('selected', attempt);
   }
 
@@ -161,8 +162,15 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
     const probe = await this.acquirePhaseProbe();
     if (probe === null || this.terminalState !== 'active') return 'not-started';
     const entriesBeforeAttempt = this.accountingEntries.length;
+    // The scope was never reached: an earlier pass cannot vouch for it, and the
+    // peer is not to blame for it either.
+    const recordRefused = () => {
+      if (lane === 'ordinary' && this.terminalState === 'active' && this.accountingEntries.length === entriesBeforeAttempt) {
+        this.accountingEntries.push({ lane, scope, refused: true });
+      }
+    };
     try {
-      return await executeSyncOnConnectAttempt(attempt, {
+      const outcome = await executeSyncOnConnectAttempt(attempt, {
         recordAccounting: (outcome, targets) => {
           if (this.terminalState !== 'active') return;
           this.accountingEntries.push(lane === 'selected'
@@ -170,12 +178,12 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
             : { lane, outcome, probe, scope });
         },
         onBackpressure: (detail) => {
-          if (lane === 'ordinary' && this.terminalState === 'active' && this.accountingEntries.length === entriesBeforeAttempt) {
-            this.accountingEntries.push({ lane, scope, refused: true });
-          }
+          recordRefused();
           if (this.terminalState === 'active') this.dependencies.logBackpressure(detail);
         },
       });
+      if (outcome === 'already-syncing') recordRefused();
+      return outcome;
     } catch (error: unknown) {
       if (
         lane === 'ordinary'

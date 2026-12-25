@@ -185,6 +185,8 @@ function compact(claims: Obligation[]): Obligation[] {
 /** One ledger lives until the last runner releases this peer. Pending work
  * never retains the probes that were used to report an earlier turn. */
 export class PeerQueueRetries {
+  /** Any runner of this queue tried selected work, so a later one checks what is still open. */
+  selectedAttempted = false;
   private pending: Obligation[] = [];
   private resetDue = false;
   private fresh = false;

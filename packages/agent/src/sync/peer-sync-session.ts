@@ -109,7 +109,10 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
       && now - lastSuccessfulSync < stalenessThresholdMs) return false;
     const cooling = work.kind !== 'exact' && lastQueued > disconnectBoundary
       && now - lastQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS;
-    if (stage === 'new' && !authority && (cooling || (backoff && now < backoff.nextRetryAt))) return false;
+    // A runner that hands over to the next one can commit backoff while the
+    // queue goes on: work accepted before keeps its place, new work waits.
+    const backingOff = stage !== 'initial' && backoff !== undefined && now < backoff.nextRetryAt;
+    if (!authority && ((stage === 'new' && cooling) || backingOff)) return false;
 
     const resetBackoff = authority && stage !== 'continuation';
     const recordQueue = stage === 'new' && (work.kind !== 'ordinary' || work.contextGraphIds === null);
