@@ -89,12 +89,14 @@ describe('EVMChainAdapter integration', () => {
 
     // A real tuple off a real node, and the same facts the three point reads give.
     const authority = await adapter.getContextGraphLiveAuthority(created.contextGraphId);
+    const owner = adapter.getSignerAddress().toLowerCase();
     expect(authority).toEqual({
+      owner,
       active: await adapter.isContextGraphActiveOnChain(created.contextGraphId),
       accessPolicy: await adapter.getContextGraphAccessPolicy(created.contextGraphId),
       participantAgents: await adapter.getContextGraphParticipantAgents(created.contextGraphId),
     });
-    expect(authority).toEqual({ active: true, accessPolicy: 1, participantAgents: [member] });
+    expect(authority).toEqual({ owner, active: true, accessPolicy: 1, participantAgents: [member] });
 
     // The nonexistent-id proof against the error ethers REALLY raises for
     // `ERC721NonexistentToken`, not a hand-built object: `null`, not a rejection.

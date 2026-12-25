@@ -1466,6 +1466,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             // is retryable (503/504), NOT a permanent client error (400) — a
             // 400 would tell retry-aware clients to give up on a flaky RPC.
             if (respondIfChainRpcTransportError(res, regErr)) return;
+            if (respondRetryablePublishAuthorityError(res, regErr, { contextGraphId, name, subGraphName })) return;
             return jsonResponse(res, 400, buildAutoRegisterFailureBody(contextGraphId, regErr));
           }
           pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, { subGraphName, ...opts, ...publishStorageLane });

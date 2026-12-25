@@ -2,6 +2,7 @@
 
 import { ethers } from 'ethers';
 import { describe, expect, it, vi } from 'vitest';
+import { isContextGraphNameHashOvertaken } from '../src/context-graph-name-hash-resolver.js';
 import { MockChainAdapter } from '../src/mock-adapter.js';
 import { withRpcRequestContext } from '../src/rpc-request-transport.js';
 import {
@@ -14,6 +15,9 @@ import {
 } from './context-graph-name-hash-reverse-resolution.fixtures.js';
 
 const hash = (n: number) => ethers.zeroPadValue(ethers.toBeHex(n), 32);
+
+/** The chain moved while the lookup ran, so the caller may look again at once. */
+const overtaken = (message: RegExp) => ({ code: 'CONTEXT_GRAPH_NAME_HASH_OVERTAKEN', message: expect.stringMatching(message) });
 
 function batchHistory(pages: readonly (readonly bigint[])[] = [[42n], [43n]]) {
   const scenario = historicalFixture(pages);
@@ -141,7 +145,7 @@ describe('bounded Context Graph name-hash batch resolution', () => {
         }
         return result;
       });
-      await expect(resolve(scenario)).rejects.toThrow(/registry advanced/i);
+      await expect(resolve(scenario)).rejects.toMatchObject(overtaken(/registry advanced/i));
       expect(scenario.fence.currentSlotRevision).toBe(0);
     });
 
@@ -160,7 +164,7 @@ describe('bounded Context Graph name-hash batch resolution', () => {
         }
         return result;
       });
-      await expect(resolve(scenario)).rejects.toThrow(/registry advanced|canonical chain anchor changed/i);
+      await expect(resolve(scenario)).rejects.toMatchObject(overtaken(/registry advanced|canonical chain anchor changed/i));
       expect(scenario.fence.currentSlotRevision).toBe(0);
     });
   });
@@ -193,7 +197,7 @@ describe('bounded Context Graph name-hash batch resolution', () => {
       return original(...args);
     });
     await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH, OTHER_HASH]))
-      .rejects.toThrow(/registry advanced/i);
+      .rejects.toMatchObject(overtaken(/registry advanced/i));
   });
 
   it('rechecks the registry after verifying a single-name bulk result', async () => {
@@ -205,7 +209,7 @@ describe('bounded Context Graph name-hash batch resolution', () => {
       return original(...args);
     });
     await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH]))
-      .rejects.toThrow(/registry advanced/i);
+      .rejects.toMatchObject(overtaken(/registry advanced/i));
   });
 
   it('rechecks the current head after all positive batch bindings are verified', async () => {
@@ -217,7 +221,7 @@ describe('bounded Context Graph name-hash batch resolution', () => {
       return result;
     });
     await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH, OTHER_HASH]))
-      .rejects.toThrow(/canonical chain anchor changed/i);
+      .rejects.toMatchObject(overtaken(/canonical chain anchor changed/i));
   });
 
   it('keeps positive batch verification concurrency at four', async () => {
@@ -390,7 +394,38 @@ describe('bounded Context Graph name-hash batch resolution', () => {
       return result;
     });
     await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH, OTHER_HASH]))
-      .rejects.toThrow(/canonical chain anchor changed/i);
+      .rejects.toMatchObject(overtaken(/canonical chain anchor changed/i));
+  });
+
+  it('rejects the whole batch when a graph is registered after its history was read', async () => {
+    const scenario = batchHistory();
+    const original = scenario.fence.loadProviderHighWaters.bind(scenario.fence);
+    let calls = 0;
+    vi.spyOn(scenario.fence, 'loadProviderHighWaters').mockImplementation(async () => {
+      const snapshot = await original();
+      return ++calls === 2 ? { ...snapshot, latestId: snapshot.latestId + 1n } : snapshot;
+    });
+    await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH, OTHER_HASH]))
+      .rejects.toMatchObject(overtaken(/high-water changed during historical batch/));
+  });
+
+  it('rejects a batch whose storage contract changes while it is read', async () => {
+    const scenario = fixture([NAME_HASH]);
+    const original = scenario.readContractWithOptions.getMockImplementation()!;
+    scenario.readContractWithOptions.mockImplementation(async (...args: Parameters<typeof original>) => {
+      if (args[2] === 'getNameHash') scenario.fence.invalidate();
+      return original(...args);
+    });
+    await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH, OTHER_HASH]))
+      .rejects.toMatchObject(overtaken(/binding changed during current-slot refresh/));
+  });
+
+  it('does not take other failures for a chain that moved', async () => {
+    const scenario = fixture([NAME_HASH, NAME_HASH]);
+    const failure = await scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH]).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ message: expect.stringMatching(/ambiguous/) });
+    expect(isContextGraphNameHashOvertaken(failure)).toBe(false);
+    expect(isContextGraphNameHashOvertaken(undefined)).toBe(false);
   });
 
   it('rejects historical provider high-water uncertainty for the whole batch', async () => {
