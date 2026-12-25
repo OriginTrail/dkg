@@ -199,7 +199,7 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'convictionStakingStorage.isOperatorFeeClaimedForEpoch', 'convictionStakingStorage.getNetNodeEpochRewards',
   'epochStorage.getEpochPool', 'randomSamplingStorage.getAllNodesEpochScore',
 
-  // Background views coalesced into one request, and the bytecode check before it.
+  // Views coalesced into one request, and the bytecode check before it.
   'multicall3.aggregate3',
   'multicall3.getCode',
 ] as const;
