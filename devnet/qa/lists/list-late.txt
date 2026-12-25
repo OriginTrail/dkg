@@ -1,0 +1,4 @@
+# Two suites late, on a network with many graphs: a node then takes minutes until it first looks at a graph it has just begun to follow.
+devnet 6
+run many 9000 bash devnet/qa/one.sh start v10-rc-validation devnet-full-sweep rfc49-catalog rfc38-all
+run late 7200 bash devnet/qa/one.sh core-peers-features marketplace-flows

@@ -1,0 +1,9 @@
+# Whole flows with a chain that the last corrections touch, the types, and the generated checksums.
+run fp 600 bash devnet/qa/fingerprints.sh
+run types-publisher 900 pnpm --filter @origintrail-official/dkg-publisher exec tsc --noEmit -p tsconfig.json
+run types-agent 1200 pnpm --filter @origintrail-official/dkg-agent exec tsc --noEmit -p tsconfig.json
+run types-cli 1200 pnpm --filter @origintrail-official/dkg exec tsc --noEmit -p tsconfig.json
+run agent-layers 3600 pnpm --dir packages/agent exec vitest run test/e2e-memory-layers-async-publish.test.ts test/e2e-memory-layers-confirmed-recovery.test.ts test/e2e-memory-layers-publish-cleanup.test.ts test/e2e-memory-layers-queue-preflight.test.ts test/e2e-memory-layers-queued-updates.test.ts test/e2e-memory-layers-seal-retention.test.ts test/e2e-memory-layers-share-gates.test.ts test/e2e-memory-layers-promotion.test.ts test/e2e-memory-layers-views.test.ts
+run agent-more 3000 pnpm --dir packages/agent exec vitest run test/e2e-update-seen-by-readers.test.ts test/e2e-self-ack-queued-retry.test.ts test/wm-multi-agent-isolation-extra.test.ts test/publication-pricing.e2e.test.ts test/swm-gossip-signing.test.ts test/exact-asset-fetch.test.ts test/published-descriptor-repair.test.ts test/core-fills-gap.test.ts test/approved-private-replica.test.ts
+run cli 2400 pnpm --dir packages/cli exec vitest run test/sealed-create-retry-route.test.ts test/confirmed-catalog-obligation-http.test.ts test/agent-chat-update-route.test.ts test/durable-synchronous-share.test.ts test/import-file-over-finished-asset.test.ts test/expired-share-write-route.test.ts
+run publisher 3000 pnpm --dir packages/publisher exec vitest run test/shared-memory-author-seal.test.ts test/draft-lifecycle.test.ts test/workspace.test.ts test/security-regressions.test.ts test/assertion-pull-from.test.ts test/expired-share-release.test.ts

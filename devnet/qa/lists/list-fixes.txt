@@ -1,0 +1,3 @@
+# A member's share that the curator publishes, and the member's next version under the same name; twice on one network.
+devnet 6
+run fixes 3000 bash devnet/qa/repeat.sh 2 node devnet/public-cg-sync-proof/verify-fixes.mjs
