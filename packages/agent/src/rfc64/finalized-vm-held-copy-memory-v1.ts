@@ -15,15 +15,23 @@
  * only while the record is still the same and the graph has as many triples; a
  * copy that was removed, or replaced by another version, is proved anew. Other
  * content of the same size beside an untouched record would not be noticed.
- * Both reads stay small, however large the asset is. The memory belongs to one
- * process, so a restart proves everything once more.
+ * Both reads stay small, however large the asset is, and one request asks for
+ * many assets: an author may have hundreds of them, and all are asked for
+ * while the graph's shares wait. The memory belongs to one process, so a
+ * restart proves everything once more.
  */
-import { BoundedLruCache } from '@origintrail-official/dkg-core';
-import type { ConfirmedGraphKnowledgeAssetMetadataEnvelope } from '@origintrail-official/dkg-publisher';
+import { BoundedLruCache, assertSafeIri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
+import {
+  GRAPH_KNOWLEDGE_ASSET_ENVELOPE_PREDICATES,
+  parseConfirmedGraphKnowledgeAssetMetadataEnvelope,
+  type ConfirmedGraphKnowledgeAssetMetadataEnvelope,
+} from '@origintrail-official/dkg-publisher';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
 /** Enough for ten lanes of 1,024 such assets; the one not asked for longest goes first. */
 export const FINALIZED_VM_HELD_COPY_MEMORY_MAX_ENTRIES_V1 = 10_240;
+/** Assets in one request. */
+const ASSETS_PER_REQUEST_V1 = 100;
 
 export interface FinalizedVmHeldCopyV1 {
   readonly contextGraphId: string;
@@ -33,6 +41,8 @@ export interface FinalizedVmHeldCopyV1 {
   readonly assertionRoot: string;
   /** The sub-graph in which the copy must be; undefined is the graph itself. */
   readonly subGraphName: string | undefined;
+  /** The copy may be in any sub-graph: its own confirmed record says in which. */
+  readonly anySubGraph: boolean;
 }
 
 export class FinalizedVmHeldCopyMemoryV1 {
@@ -50,25 +60,85 @@ export class FinalizedVmHeldCopyMemoryV1 {
     this.#proved.set(assetKey(copy), proofOf(copy, envelope));
   }
 
-  /** Whether exactly this version was proved, and its copy was not touched since. */
-  async stillHeld(
+  /**
+   * Those of these copies, all in one context graph, whose exact version was
+   * proved before and which were not touched since.
+   */
+  async stillHeld<Copy extends Readonly<FinalizedVmHeldCopyV1>>(
     store: TripleStore,
-    copy: Readonly<FinalizedVmHeldCopyV1>,
-    envelope: Readonly<ConfirmedGraphKnowledgeAssetMetadataEnvelope> | undefined,
-  ): Promise<boolean> {
-    const key = assetKey(copy);
-    const proof = this.#proved.get(key);
-    if (proof === undefined) return false;
-    if (
-      envelope !== undefined
-      && proof === proofOf(copy, envelope)
-      && await store.countQuads(envelope.assertionGraph, {
-        source: 'rfc64-finalized-vm-held-copy-count',
-      }) === envelope.publicTripleCount
-    ) return true;
-    this.#proved.delete(key);
-    return false;
+    copies: readonly Copy[],
+    signal?: AbortSignal,
+  ): Promise<ReadonlySet<Copy>> {
+    const held = new Set<Copy>();
+    const proved = copies.filter((copy) => this.#proved.get(assetKey(copy)) !== undefined);
+    for (let start = 0; start < proved.length; start += ASSETS_PER_REQUEST_V1) {
+      const part = proved.slice(start, start + ASSETS_PER_REQUEST_V1);
+      const records = await readConfirmedRecords(store, part, signal);
+      const unchanged = part.flatMap((copy) => {
+        const envelope = records.get(copy.ual);
+        return envelope !== undefined && this.#proved.get(assetKey(copy)) === proofOf(copy, envelope)
+          ? [{ copy, envelope }]
+          : [];
+      });
+      const counts = await countGraphs(store, unchanged.map(({ envelope }) => envelope.assertionGraph), signal);
+      unchanged.forEach(({ copy, envelope }, index) => {
+        if (counts[index] === envelope.publicTripleCount) held.add(copy);
+      });
+      for (const copy of part) if (!held.has(copy)) this.#proved.delete(assetKey(copy));
+    }
+    return held;
   }
+}
+
+/** The confirmed records of these assets of one graph; one that is absent or invalid is left out. */
+async function readConfirmedRecords(
+  store: TripleStore,
+  copies: readonly Readonly<FinalizedVmHeldCopyV1>[],
+  signal: AbortSignal | undefined,
+): Promise<Map<string, ConfirmedGraphKnowledgeAssetMetadataEnvelope>> {
+  const { contextGraphId } = copies[0]!;
+  const subjects = copies.map(({ ual }) => `<${assertSafeIri(ual)}>`).join(' ');
+  const predicates = GRAPH_KNOWLEDGE_ASSET_ENVELOPE_PREDICATES.map((predicate) => `<${predicate}>`).join(' ');
+  // sparql-scan-allow: R4 -- exact meta graph; subjects and predicates are bound by finite VALUES lists
+  const result = await store.query(
+    `SELECT ?ual ?predicate ?object WHERE { GRAPH <${assertSafeIri(contextGraphMetaUri(contextGraphId))}> { VALUES ?ual { ${subjects} } VALUES ?predicate { ${predicates} } ?ual ?predicate ?object } }`,
+    { source: 'rfc64-finalized-vm-held-copy-records', signal },
+  );
+  if (result.type !== 'bindings') throw new Error('held copy record SELECT expected a bindings result');
+  const rows = new Map<string, { predicate: string; object: string }[]>();
+  for (const { ual, predicate, object } of result.bindings) {
+    if (ual === undefined || predicate === undefined || object === undefined) {
+      throw new Error('held copy record SELECT returned an incomplete binding');
+    }
+    const ofAsset = rows.get(ual) ?? [];
+    ofAsset.push({ predicate, object });
+    rows.set(ual, ofAsset);
+  }
+  const records = new Map<string, ConfirmedGraphKnowledgeAssetMetadataEnvelope>();
+  for (const { ual } of copies) {
+    const stored = parseConfirmedGraphKnowledgeAssetMetadataEnvelope(rows.get(ual) ?? [], { contextGraphId, ual });
+    if (stored.state === 'confirmed') records.set(ual, stored.envelope);
+  }
+  return records;
+}
+
+/** The number of triples in each of these graphs, each counted by itself as `countQuads` does. */
+async function countGraphs(
+  store: TripleStore,
+  graphs: readonly string[],
+  signal: AbortSignal | undefined,
+): Promise<readonly (number | undefined)[]> {
+  if (graphs.length === 0) return [];
+  const counts = graphs.map((graph, index) =>
+    `{ SELECT (COUNT(*) AS ?c${index}) WHERE { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } } }`);
+  const result = await store.query(`SELECT * WHERE { ${counts.join(' UNION ')} }`, {
+    source: 'rfc64-finalized-vm-held-copy-count', signal,
+  });
+  if (result.type !== 'bindings') throw new Error('held copy count SELECT expected a bindings result');
+  return graphs.map((_graph, index) => {
+    const digits = result.bindings.map((row) => row[`c${index}`]).find((cell) => cell)?.match(/\d+/)?.[0];
+    return digits === undefined ? undefined : Number(digits);
+  });
 }
 
 function assetKey(copy: Readonly<FinalizedVmHeldCopyV1>): string {
@@ -84,7 +154,7 @@ function proofOf(
     copy.kaId,
     copy.assertionVersion,
     copy.assertionRoot,
-    copy.subGraphName ?? null,
+    (copy.anySubGraph ? envelope.subGraphName : copy.subGraphName) ?? null,
     envelope.batchId.toString(),
     envelope.assertionVersion,
     hex(envelope.merkleRoot),

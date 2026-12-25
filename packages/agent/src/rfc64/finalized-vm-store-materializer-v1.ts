@@ -20,7 +20,6 @@ import {
 import {
   computeFlatKCRootV10,
   generateGraphKnowledgeAssetMetadata,
-  readConfirmedGraphKnowledgeAssetMetadataEnvelope,
   withMaterializationLock,
 } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
@@ -30,9 +29,10 @@ import {
   materializeVerifiedGraphScopedAsset,
   type VerifiedGraphScopedAsset,
 } from '../sync/requester/graph-scoped-materialization.js';
-import type { FinalizedVmHeldCopyMemoryV1 } from './finalized-vm-held-copy-memory-v1.js';
+import type { FinalizedVmHeldCopyMemoryV1, FinalizedVmHeldCopyV1 } from './finalized-vm-held-copy-memory-v1.js';
 import {
   FinalizedVmNotHeldErrorV1,
+  type FinalizedVmExistingMaterializationVerificationRequestV1,
   type FinalizedVmExistingMaterializationVerifierV1,
   type FinalizedVmMaterializationReceiptV1,
   type FinalizedVmMaterializerV1,
@@ -63,28 +63,16 @@ export function createFinalizedVmStoreExistingMaterializationVerifierV1(
   },
 ): FinalizedVmExistingMaterializationVerifierV1 {
   const { store, isCurrent, heldCopies } = options;
-  return Object.freeze(async (request): Promise<void> => {
-    const assertCurrent = (): void => {
-      request.signal.throwIfAborted();
-      if (isCurrent?.() === false) {
-        throw new Error('finalized VM accepted policy or roster is no longer current');
-      }
-    };
-    assertCurrent();
-    const { contextGraphId } = request.catalogLane;
-    const { ual, kaId, assertionVersion, assertionRoot } = request.candidate;
-    const stored = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual });
-    const envelope = stored.state === 'confirmed' ? stored.envelope : undefined;
-    // An asset without a row here may be in any sub-graph: its own confirmed
-    // record says in which. Version, root and content are proved all the same.
-    const subGraphName = request.reason === 'no-row'
-      ? envelope?.subGraphName
-      : request.catalogLane.subGraphName ?? undefined;
-    const copy = { contextGraphId, ual, kaId, assertionVersion, assertionRoot, subGraphName };
-    if (await heldCopies?.stillHeld(store, copy, envelope)) {
-      assertCurrent();
-      return;
+  const assertCurrent = (signal: AbortSignal): void => {
+    signal.throwIfAborted();
+    if (isCurrent?.() === false) {
+      throw new Error('finalized VM accepted policy or roster is no longer current');
     }
+  };
+  const verify = async (request: FinalizedVmExistingMaterializationVerificationRequestV1): Promise<void> => {
+    assertCurrent(request.signal);
+    const copy = requestedCopy(request);
+    const { contextGraphId, ual, kaId, assertionVersion, assertionRoot, subGraphName, anySubGraph } = copy;
     const resolution = await resolveConfirmedGraphScopedVm(store, {
       contextGraphId,
       ual,
@@ -92,6 +80,7 @@ export function createFinalizedVmStoreExistingMaterializationVerifierV1(
       merkleRoot: ethers.getBytes(assertionRoot),
       kaId: BigInt(kaId),
       batchId: BigInt(kaId),
+      anySubGraph,
       ...(subGraphName === undefined ? {} : { subGraphName }),
       // Whatever a catalog row may bring can also be held already.
       readLimits: {
@@ -101,13 +90,44 @@ export function createFinalizedVmStoreExistingMaterializationVerifierV1(
     });
     // Kept even when this attempt ends here: the next one need not read it again.
     if (resolution.status === 'verified') heldCopies?.remember(copy, resolution.envelope);
-    assertCurrent();
+    assertCurrent(request.signal);
     if (resolution.status !== 'verified') {
       throw new FinalizedVmNotHeldErrorV1(
         `exact finalized VM ${ual} version ${assertionVersion} is ${resolution.status}`,
       );
     }
-  });
+  };
+  if (heldCopies === undefined) return Object.freeze(verify);
+  return Object.freeze(Object.assign(verify, {
+    provedBefore: async (
+      requests: readonly FinalizedVmExistingMaterializationVerificationRequestV1[],
+      signal: AbortSignal,
+    ) => {
+      assertCurrent(signal);
+      const copies = requests.map((request) => ({ ...requestedCopy(request), request }));
+      const held = await heldCopies.stillHeld(store, copies, signal);
+      assertCurrent(signal);
+      return new Set([...held].map(({ request }) => request));
+    },
+  }));
+}
+
+/**
+ * An asset without a row in the lane may be in any sub-graph: its own confirmed
+ * record says in which. Version, root and content are proved all the same.
+ */
+function requestedCopy(
+  { catalogLane, candidate, reason }: FinalizedVmExistingMaterializationVerificationRequestV1,
+): FinalizedVmHeldCopyV1 {
+  return {
+    contextGraphId: catalogLane.contextGraphId,
+    ual: candidate.ual,
+    kaId: candidate.kaId,
+    assertionVersion: candidate.assertionVersion,
+    assertionRoot: candidate.assertionRoot,
+    subGraphName: catalogLane.subGraphName ?? undefined,
+    anySubGraph: reason === 'no-row',
+  };
 }
 
 interface FinalizedVmStoreStateV1 {
