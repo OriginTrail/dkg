@@ -190,6 +190,7 @@ describe('POST /api/update — kaId + attestation contract (KC→KA), real daemo
 
     expect(res.status).toBe(422);
     expect(res.body.error).toMatch(/expectedNewMerkleRoot mismatch/);
+    expect(res.body.code).toBe('KA_UPDATE_ATTESTATION_INVALID');
   });
 
   it('maps a missing precomputedUpdateAttestation precondition to 422, not 500', async () => {
@@ -240,5 +241,6 @@ describe('POST /api/update — kaId + attestation contract (KC→KA), real daemo
     });
     expect(res.status).toBe(422);
     expect(res.body.error).toMatch(/expectedNewMerkleRoot mismatch/);
+    expect(res.body.code).toBe('KA_UPDATE_ATTESTATION_INVALID');
   });
 });

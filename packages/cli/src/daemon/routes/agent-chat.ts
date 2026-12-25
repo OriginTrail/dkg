@@ -783,7 +783,7 @@ export async function handleAgentChatRoutes(ctx: RequestContext): Promise<void> 
         });
       }
       if (message.includes('precomputedUpdateAttestation')) {
-        return jsonResponse(res, 422, { error: message });
+        return jsonResponse(res, 422, { error: message, code: "KA_UPDATE_ATTESTATION_INVALID" });
       }
       throw err;
     }
