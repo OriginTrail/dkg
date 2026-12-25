@@ -6553,7 +6553,7 @@ export class DKGPublisher implements Publisher {
   }
 
   /**
-   * Throws `SubGraphNotFoundError` if `subGraphName` is provided, not registered
+   * Throws a `subGraphRefusal` if `subGraphName` is provided, not registered
    * in the CG's `_meta` graph, and not found by the configured resolver.
    * Mirrors the registration check in `publish()` for mutation paths that would
    * otherwise create new orphaned sub-graph state.
