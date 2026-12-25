@@ -40,6 +40,7 @@ import { readAdaptiveEvmLogRange } from './evm-log-range.js';
 import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
 import { isRetryableRpcError, isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
 import { isContextGraphAuthorityIndexRetryableError } from './context-graph-authority-index.js';
+import type { ContractWriteSender } from './unmined-spends.js';
 import { markContextGraphRegistrationNotSubmitted } from
   './context-graph-registration-error.js';
 import {
@@ -627,6 +628,47 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       // chain-event-driven host-mode auto-subscribe path.
       params.nameHash ?? ethers.ZeroHash,
     ];
+    // #1340: read the deposit through the RPC-failover facade (`readContract`),
+    // NOT a bare call on the signer's primary-bound `parametersStorage` handle.
+    // A broken primary otherwise throws here → is swallowed to 0n → the TRAC
+    // approve + retry below never run, defeating failover for a new CG's first
+    // publish. `readContract` fails over on transport errors (429/5xx/timeout)
+    // and rethrows a decoded revert unchanged; the catch → 0n now fires only
+    // when ALL endpoints fail or the deposit is genuinely dormant.
+    const readDeposit = async (): Promise<bigint> => {
+      const ps = this.contracts.parametersStorage as Contract | undefined;
+      try {
+        return ps
+          ? await this.readContract<bigint>(
+              ps,
+              'parametersStorage.contextGraphRegistrationDeposit',
+              'contextGraphRegistrationDeposit',
+            )
+          : 0n;
+      } catch {
+        return 0n;
+      }
+    };
+    const approveDeposit = async (deposit: bigint, force: boolean, send?: ContractWriteSender): Promise<void> => {
+      try {
+        await this.ensureV10ApproveTrac(
+          this.signer, await contextGraphs.getAddress(), deposit, 'cg registration deposit', force, send,
+        );
+      } catch (approvalError) {
+        // The create has definitively reverted with TooLowAllowance, or was not
+        // submitted yet. Even if the approval receipt itself is ambiguous, it
+        // cannot have created the Context Graph. Preserve that distinction for
+        // the agent's durable registration state machine.
+        throw markContextGraphRegistrationNotSubmitted(approvalError);
+      }
+    };
+    // An earlier registration that is sent but not mined will still take its deposit, which the
+    // estimate can't see. How much it takes isn't known here, so any such one counts as all.
+    const approveIfOneIsUnmined = async (send: ContractWriteSender): Promise<void> => {
+      if (this.unminedSpends.total(this.signer.address, await contextGraphs.getAddress()) === 0n) return;
+      const deposit = await readDeposit();
+      if (deposit > 0n) await approveDeposit(deposit, false, send);
+    };
     const submitCreate = () =>
       this.sendContractTransaction(
         contextGraphs,
@@ -634,6 +676,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
         createArgs,
         this.signer,
         'create on-chain context graph',
+        { spendsTrac: ethers.MaxUint256, approveFirst: approveIfOneIsUnmined },
       );
 
     // OT-RFC-53: when the registration deposit is active, createContextGraph
@@ -656,43 +699,9 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
           if (!isTooLowAllowanceError(err)) {
             throw err;
           }
-          // #1340: read the deposit through the RPC-failover facade (`readContract`),
-          // NOT a bare call on the signer's primary-bound `parametersStorage` handle.
-          // A broken primary otherwise throws here → is swallowed to 0n → the TRAC
-          // approve + retry below never run, defeating failover for a new CG's first
-          // publish. `readContract` fails over on transport errors (429/5xx/timeout)
-          // and rethrows a decoded revert unchanged; the catch → 0n now fires only
-          // when ALL endpoints fail or the deposit is genuinely dormant.
-          const ps = this.contracts.parametersStorage as Contract | undefined;
-          let deposit = 0n;
-          try {
-            deposit = ps
-              ? await this.readContract<bigint>(
-                  ps,
-                  'parametersStorage.contextGraphRegistrationDeposit',
-                  'contextGraphRegistrationDeposit',
-                )
-              : 0n;
-          } catch {
-            deposit = 0n;
-          }
+          const deposit = await readDeposit();
           if (deposit === 0n) throw err;
-          try {
-            await this.ensureV10ApproveTrac(
-              this.signer,
-              await contextGraphs.getAddress(),
-              deposit,
-              'cg registration deposit',
-              true,
-            );
-          } catch (approvalError) {
-            // The initial create attempt has definitively reverted with
-            // TooLowAllowance and the retry has not been submitted yet. Even if
-            // the approval receipt itself is ambiguous, it cannot have created
-            // the Context Graph. Preserve that distinction for the agent's
-            // durable registration state machine.
-            throw markContextGraphRegistrationNotSubmitted(approvalError);
-          }
+          await approveDeposit(deposit, true);
           return submitCreate();
         }
       },

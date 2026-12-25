@@ -6155,7 +6155,7 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
     expect(maxInFlight).toBe(2);
     for (const call of prepareAcross.calls) {
       expect(call[4]).toBe('V10 publish');
-      expect(call[5]).toEqual({ gasLimitBufferBps: 2_500 });
+      expect(call[5]).toEqual({ gasLimitBufferBps: 2_500, spendsTrac: 1n });
     }
   });
 
@@ -6170,7 +6170,7 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
 
     expect(prepareAcross.calls).toHaveLength(1);
     expect(prepareAcross.calls[0][4]).toBe('V10 update');
-    expect(prepareAcross.calls[0][5]).toEqual({ gasLimitBufferBps: 2_500 });
+    expect(prepareAcross.calls[0][5]).toEqual({ gasLimitBufferBps: 2_500, spendsTrac: 1n });
   });
 
   // The 🔴 fix: BOTH write paths recover from a pre-broadcast

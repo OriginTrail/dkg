@@ -84,7 +84,7 @@ import  {
   type ReadOpts,
   type ReceiptLookupOptions,
 } from './rpc-failover-client.js';
-import type { GasLimitBufferOptions } from './gas-limit-buffer.js';
+import { UnminedSpends, type ContractWriteOptions, type ContractWriteSender } from './unmined-spends.js';
 import { markTransactionNotSubmitted } from './transaction-submission.js';
 import {
   RpcUsageTracker,
@@ -171,15 +171,6 @@ import { classifyBrowserWalletRead } from './browser-wallet-rpc-policy.js';
 import { EvmReceiptFinalityReader } from './evm-adapter-receipt-finality.js';
 
 export { CG_REGISTRY_MAX_SCAN_PAGES } from './evm-adapter-constants.js';
-
-type ContractWriteSender = (
-  contract: Contract,
-  method: string,
-  args: readonly unknown[],
-  signer: EvmSigner,
-  label: string,
-  opts?: GasLimitBufferOptions,
-) => Promise<ethers.TransactionReceipt>;
 
 type SerializedSignerWriteContext = {
   sendContractTransaction: ContractWriteSender;
@@ -677,6 +668,8 @@ export class EVMChainAdapterBase {
   protected readonly signerTxSerializer: SignerTxSerializer;
 
   private readonly sentNonces = new SentNonces();
+  /** Protected: a graph registration checks it, too (evm-adapter-context-graph.ts). */
+  protected readonly unminedSpends = new UnminedSpends();
 
   /**
    * Lowercased addresses of operational wallets CONFIRMED registered on-chain
@@ -1979,7 +1972,7 @@ export class EVMChainAdapterBase {
         [methodParams],
         signer,
         `V10 ${method}`,
-        { gasLimitBufferBps: V10_WRITE_GAS_LIMIT_BUFFER_BPS },
+        { gasLimitBufferBps: V10_WRITE_GAS_LIMIT_BUFFER_BPS, spendsTrac: effectivePublishAllowance(tokenAmount) },
       ),
       forceReapprove: () => this.ensureV10ApproveTrac(signer, kav10Address, tokenAmount, reapproveLabel, true, approvalSender),
     });
@@ -2016,7 +2009,9 @@ export class EVMChainAdapterBase {
       label,
       ...(speedUp.markProgress ? { onReplaced: speedUp.markProgress } : {}),
     });
-    return this.waitForReceiptWithFailover(txHash, label, recovery).catch(explainOutOfGasRevert(signedTx));
+    const receipt = this.waitForReceiptWithFailover(txHash, label, recovery);
+    return (speedUp ? this.unminedSpends.settledBy(speedUp.signer.address, speedUp.nonce, receipt) : receipt)
+      .catch(explainOutOfGasRevert(signedTx));
   }
 
   /** Broadcast one immutable signed transaction with bounded endpoint-set retries. */
@@ -2122,11 +2117,8 @@ export class EVMChainAdapterBase {
       label: `V10 ${label}`,
       beforeBroadcast: onBeforeReplacementBroadcast,
     });
-    const receipt = await this.waitForReceiptWithFailover(
-      prepared.preBroadcastTxHash,
-      `V10 ${label}`,
-      recovery,
-    );
+    const receipt = await this.unminedSpends.settledBy(signer.address, prepared.nonce,
+      this.waitForReceiptWithFailover(prepared.preBroadcastTxHash, `V10 ${label}`, recovery));
     if (!receipt) onNullReceipt(prepared.preBroadcastTxHash);
     return receipt;
   }
@@ -2142,10 +2134,12 @@ export class EVMChainAdapterBase {
     args: readonly unknown[],
     signer: EvmSigner,
     label: string,
-    opts?: GasLimitBufferOptions,
+    opts?: ContractWriteOptions,
   ): Promise<PreparedTransaction> {
-    return this.sentNonces.prepare(signer.address, label, (nonceWait) =>
+    const prepared = await this.sentNonces.prepare(signer.address, label, (nonceWait) =>
       this.rpcFailover.prepareTransaction(contract, method, args, signer, label, opts, nonceWait));
+    this.unminedSpends.record(signer.address, prepared.transaction, opts?.spendsTrac);
+    return prepared;
   }
 
   /**
@@ -2160,11 +2154,14 @@ export class EVMChainAdapterBase {
     args: readonly unknown[],
     signer: EvmSigner,
     label: string,
-    opts?: GasLimitBufferOptions,
+    opts?: ContractWriteOptions,
   ): Promise<ethers.TransactionReceipt> {
     return this.withSerializedSignerWrite(
       signer,
-      (ctx) => ctx.sendContractTransaction(contract, method, args, signer, label, opts),
+      async (ctx) => {
+        await opts?.approveFirst?.(ctx.sendContractTransaction);
+        return ctx.sendContractTransaction(contract, method, args, signer, label, opts);
+      },
       label,
     );
   }
@@ -2226,7 +2223,7 @@ export class EVMChainAdapterBase {
     // (weighted CG draw that settles every graph it misses) and `submitProof`
     // (stake settle at `block.timestamp`) are such cases. When set, we estimate
     // once and add the headroom `bufferedGasLimit` computes from these options.
-    opts?: GasLimitBufferOptions,
+    opts?: ContractWriteOptions,
     // The holding lane's progress callback: a stuck-transaction replacement
     // during the receipt wait is write-stage progress.
     markProgress?: () => void,
@@ -2299,12 +2296,13 @@ export class EVMChainAdapterBase {
     // behaviour: with no alternate endpoint to fail over to, a slow healthy
     // allowance read may finish after the multi-RPC stall timeout. Serializer
     // health is observational and must not create a transaction deadline.
+    // Less what this wallet's own unmined transactions will take of it (unmined-spends.ts).
     const currentAllowance = (await this.readContractWith(
       tokenWithSigner,
       'token.allowance',
       (c) => c.allowance(signer.address, kav10Address),
       { policy: 'pointRead' },
-    )) as bigint;
+    )) as bigint - this.unminedSpends.total(signer.address, kav10Address);
     const { needsApprove, targetAllowance } = computeApprovalAction(
       this.approvalPolicy,
       tokenAmount,

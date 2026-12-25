@@ -15,8 +15,8 @@
  *
  * The remembered number itself is never signed, which is why an accepted broadcast is enough to
  * remember. Should that transaction be dropped, its block be removed or a local chain start over,
- * no endpoint catches up; after `NONCE_WAIT_MS` the write is prepared from the endpoint's own count
- * and leaves no gap below it.
+ * no endpoint catches up; after `NONCE_WAIT_MS` the number is forgotten, and the write is prepared
+ * from the endpoint's own count and leaves no gap below it.
  */
 
 import type { EvmSigner } from './evm-signer.js';
@@ -101,6 +101,8 @@ export class SentNonces {
       await sleep(pause);
     }
     console.warn(`[chain] ${label}: no RPC endpoint has caught up; going on with what they give`);
+    // One wait is enough: if this write fails, the next one doesn't wait for the same transaction.
+    this.next.delete(address);
     wait.giveUp();
     return prepare(wait);
   }
