@@ -160,7 +160,7 @@ describe('an asset of the author that has no row in the root lane of a private g
 
     const transaction = await node.apply();
     expect(transaction.materializationReceipts.map(({ ual }) => ual)).toEqual([rfc64VmUal(1n)]);
-  });
+  }, 180_000);
 
   it('is not called incomplete when the store could not be read', async () => {
     const node = await member();

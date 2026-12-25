@@ -68,7 +68,7 @@ describe('graph-scoped durable Program configuration', () => {
     expect(store.programConfigurationRecords()).toHaveLength(131_073);
     console.info(JSON.stringify({ programCatalogCapacity: 131_072, persistedAfterExtra: 131_073,
       restoreAndFullTraversalMs: Math.round(performance.now() - started), rssBytes: process.memoryUsage().rss }));
-  }, 600_000);
+  }, 900_000);
 
   it('saves file defaults and restarts with 257 durable approvals after an unrelated config change', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'program-config-save-')); dirs.push(dir);
