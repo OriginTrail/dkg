@@ -861,11 +861,11 @@ describe('chat history routes over a turn that completes by transition, against 
  * A by-name read of the working-memory view also spans the assertion's scoped
  * child graphs (`<assertion>/_named_graph/...`), and a node whose agent address
  * has more than one candidate layer graph reads several graphs as well. The
- * query engine refuses a query that combines a UNION with a solution-set modifier
- * (DISTINCT, ORDER BY, LIMIT, ...) across graphs. The session list and the graph
- * delta's related-subjects read were such queries: the list came back empty (the
+ * query engine used to refuse a query that combined a UNION with a solution-set
+ * modifier (DISTINCT, ORDER BY, LIMIT, ...) across graphs. The session list and the
+ * graph delta's related-subjects read were such queries: the list came back empty (the
  * failure was caught) and the delta answered 500, while a single graph, which
- * every test above runs on, reads fine. This describe gives the chat-turns
+ * every test above runs on, read fine. This describe gives the chat-turns
  * assertion a scoped child graph, so every by-name read spans two, and repeats
  * the history reads and the graph delta there.
  */
@@ -884,13 +884,16 @@ describe('the chat-history reads when the working-memory view spans more than on
     }]);
   });
 
-  it('reads more than one graph now: a UNION with a modifier is refused', async () => {
-    await expect(agent.query('SELECT ?s WHERE { { ?s ?p ?o } UNION { ?o ?p ?s } } LIMIT 1', {
+  it('reads more than one graph now, and a UNION with modifiers covers them all', async () => {
+    const found = await agent.query(`SELECT DISTINCT ?kind WHERE {
+      { ?s <urn:e2e:note> ?o BIND("child" AS ?kind) } UNION { ?s <http://dkg.io/ontology/turnId> ?o BIND("root" AS ?kind) }
+    } ORDER BY ?kind`, {
       contextGraphId: AGENT_CONTEXT_GRAPH,
       view: 'working-memory',
       agentAddress,
       assertionName: CHAT_TURNS_ASSERTION,
-    })).rejects.toThrow(/Multi-graph query combines an inner UNION/);
+    });
+    expect(found.bindings).toEqual([{ kind: '"child"' }, { kind: '"root"' }]);
   });
 
   it('lists and returns the final reply after pending -> stored, and reads the turn state', async () => {
