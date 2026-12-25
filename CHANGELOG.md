@@ -183,6 +183,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
   answer. Before, all of them had to. With fewer answers it is a 503 with the
   code `RPC_ENDPOINT_MAJORITY_UNAVAILABLE`, and a publish job tries again
   later. (#4414)
+- The curator of a registered public context graph can publish an asset that a
+  member shared into the root of the graph. The curator's node now also uses
+  the author's seal that arrived with the signed catalog, after it has checked
+  the signature and the content. Before, the publish answered
+  `409 ASSERTION_AUTHOR_NOT_RESIDENT`. (#1780)
 
 ### Documentation
 
