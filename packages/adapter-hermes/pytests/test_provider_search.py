@@ -81,12 +81,13 @@ def test_memory_search_queries_all_layers_and_ranks_before_limiting(provider_fac
     assert all(hit["predicate"] == "urn:p" for hit in result["hits"])
 
 
-def test_search_no_identity_skips_working_memory_and_does_not_duplicate_default_graph(provider_factory):
+def test_search_no_identity_names_working_memory_as_left_out_and_does_not_duplicate_default_graph(provider_factory):
     provider = provider_factory()
     provider_factory.get.return_value = {}
     provider_factory.post.reset_mock()
     provider_factory.post.return_value = {"bindings": []}
-    assert tool(provider, "memory_search", {"query": "tea", "limit": 999}) == {"query": "tea", "count": 0, "scope": None, "hits": []}
+    left_out = {"not_searched": ["agent-context-wm"], "note": "Some memory layers could not be read, so hits may be missing."}
+    assert tool(provider, "memory_search", {"query": "tea", "limit": 999}) == {"query": "tea", "count": 0, "scope": None, "hits": [], **left_out}
     assert provider_factory.post.call_count == 2
     assert {c.args[1]["view"] for c in provider_factory.post.call_args_list} == {"shared-working-memory", "verifiable-memory"}
     assert all(c.args[1]["sparql"].endswith("LIMIT 100") for c in provider_factory.post.call_args_list)
@@ -95,7 +96,7 @@ def test_search_no_identity_skips_working_memory_and_does_not_duplicate_default_
 def test_search_distinguishes_failed_queries_from_successful_empty_results(provider_factory):
     provider = provider_factory({"context_graph": "team"})
     provider._cache = {"memory": [None, {"content": "tea"}, {"content": "other"}], "user": [{"content": "tea leaves"}]}
-    provider_factory.get.return_value = {}
+    provider_factory.get.return_value = {"agentAddress": "0x" + "1" * 40}
     provider_factory.post.return_value = {"success": False}
     fallback = tool(provider, "memory_search", {"query": "tea leaves", "limit": "invalid"})
     assert fallback["offline"] is True and fallback["scope"] == "team"
@@ -103,6 +104,33 @@ def test_search_distinguishes_failed_queries_from_successful_empty_results(provi
     assert [hit["score"] for hit in fallback["hits"]] == [1.0, 0.5]
     provider_factory.post.return_value = {"bindings": []}
     assert tool(provider, "memory_search", {"query": "tea"}) == {"query": "tea", "count": 0, "scope": "team", "hits": []}
+
+
+NOT_READY = {"success": False, "error": "ask again", "code": "CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE"}
+
+
+@pytest.mark.parametrize("text", ["Tea", None])
+@pytest.mark.parametrize("identity,refusal,again", [
+    ({"agentAddress": "0x" + "1" * 40}, NOT_READY, True),
+    ({"agentAddress": "0x" + "1" * 40}, {"success": False, "error": "store is down"}, False),
+    ({"success": False, "error": "starting"}, NOT_READY, False),
+])
+def test_search_names_the_layers_it_could_not_read(provider_factory, text, identity, refusal, again):
+    provider = provider_factory({"context_graph": "team"})
+    provider_factory.get.return_value = identity
+    def query(path, payload):
+        if payload["view"] == "shared-working-memory":
+            return refusal
+        if payload["contextGraphId"] == "team":
+            return NOT_READY
+        return {"bindings": [{"s": "urn:tea", "o": text}] if text and payload["view"] == "verifiable-memory" else []}
+    provider_factory.post.side_effect = query
+    result = tool(provider, "memory_search", {"query": "tea"})
+    assert result["count"] == (1 if text else 0)
+    drafts = [] if "agentAddress" in identity else ["agent-context-wm"]
+    assert result["not_searched"] == [*drafts, "agent-context-swm", "project-wm", "project-swm", "project-vm"]
+    assert "hits may be missing" in result["note"]
+    assert ("search again in a moment" in result["note"]) is again
 
 
 @pytest.mark.parametrize("limit,sources,scores", [
