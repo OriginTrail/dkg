@@ -9,6 +9,7 @@ import { contextGraphDataUri, contextGraphMetaUri, DKG_ONTOLOGY } from '@origint
 import { OxigraphStore, StoreSchedulerBusyError, type TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { describe, expect, it, vi } from 'vitest';
+import { hasAuthoritativePrivateMetaDefinition } from '../src/context-graph-private-meta-proof.js';
 import { DKGAgent } from '../src/index.js';
 
 const STRANGER = '0x2222222222222222222222222222222222222222';
@@ -109,19 +110,70 @@ describe('a registration of a graph without a curator here', () => {
     expect(stored.includes(`${contextGraphMetaUri(id)} ${DKG_ONTOLOGY.DKG_ACCESS_POLICY} "public"`)).toBe(accessPolicy === 0);
   });
 
-  it('is registered as private when only its list of agents says so', async () => {
-    const id = 'list-without-policy';
-    const { agent, owner, sent } = await nodeWithOwnerlessGraph(id);
-    await agent.store.deleteByPattern({ subject: contextGraphDataUri(id), predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY });
-    await agent.store.insert([{
-      subject: contextGraphDataUri(id), predicate: DKG_ONTOLOGY.DKG_ALLOWED_AGENT, object: `"${MEMBER}"`, graph: contextGraphMetaUri(id),
-    }]);
-    agent.contextGraphMetaProjection.markDirty(id);
-    expect(await agent.isPrivateContextGraph(id)).toBe(true);
+  // Without a policy of its own, a graph is private here only as long as somebody is on its list.
+  describe.each([
+    ['without a curator', false],
+    ['with a curator', true],
+  ])('that only its list makes private, %s', (_kind, hasCurator) => {
+    async function nodeWithListedGraph(id: string, predicate: string, listed: string) {
+      const scenario = await nodeWithOwnerlessGraph(id);
+      const { agent, owner } = scenario;
+      const row = { subject: contextGraphDataUri(id), graph: contextGraphMetaUri(id) };
+      await agent.store.deleteByPattern({ subject: row.subject, predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY });
+      await agent.store.insert([
+        { ...row, predicate, object: `"${listed}"` },
+        ...(hasCurator ? [
+          { ...row, predicate: DKG_ONTOLOGY.DKG_CREATOR, object: did(agent.peerId) },
+          { ...row, predicate: DKG_ONTOLOGY.DKG_CURATOR, object: did(owner) },
+        ] : []),
+      ]);
+      agent.contextGraphMetaProjection.markDirty(id);
+      expect(await agent.getExplicitAccessPolicy(id)).toBeNull();
+      expect(await agent.isPrivateContextGraph(id)).toBe(true);
+      return scenario;
+    }
 
-    await agent.registerContextGraph(id, { callerAgentAddress: owner });
-    expect(sent.mock.calls[0]![0]).toMatchObject({ accessPolicy: 1, participantAgents: [MEMBER] });
-    expect(await agent.isPrivateContextGraph(id)).toBe(true);
+    it('is registered as private and stays private when the only listed agent is removed', async () => {
+      const id = `listed-agent-${hasCurator}`;
+      const { agent, owner, sent } = await nodeWithListedGraph(id, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, MEMBER);
+
+      await agent.registerContextGraph(id, { callerAgentAddress: owner });
+      expect(sent.mock.calls[0]![0]).toMatchObject({ accessPolicy: 1, participantAgents: [MEMBER] });
+
+      await agent.removeAgentFromContextGraph(id, MEMBER, owner);
+      expect((await agent.getCgMeta(id)).allowedAgents).toEqual([]);
+      expect(await agent.isPrivateContextGraph(id)).toBe(true);
+    });
+
+    it.each([
+      ['agents', DKG_ONTOLOGY.DKG_ALLOWED_AGENT, MEMBER],
+      ['peers', DKG_ONTOLOGY.DKG_ALLOWED_PEER, '12D3KooWListedPeer'],
+      ['participants', DKG_ONTOLOGY.DKG_PARTICIPANT_AGENT, MEMBER],
+    ])('has metadata that a member accepts (list of %s)', async (list, predicate, listed) => {
+      const id = `listed-${list}-${hasCurator}`;
+      const { agent, owner, sent } = await nodeWithListedGraph(id, predicate, listed);
+      const metadata = async () => (await agent.store.query(
+        `SELECT ?p ?o WHERE { GRAPH <${contextGraphMetaUri(id)}> { <${contextGraphDataUri(id)}> ?p ?o } }`,
+      )).bindings.map(({ p, o }: Record<string, string>) => ({
+        subject: contextGraphDataUri(id), predicate: p, object: o, graph: contextGraphMetaUri(id),
+      }));
+      expect(hasAuthoritativePrivateMetaDefinition(id, await metadata())).toBe(false);
+
+      await agent.registerContextGraph(id, { callerAgentAddress: owner });
+      expect(sent.mock.calls[0]![0]).toMatchObject({ accessPolicy: 1 });
+      expect(hasAuthoritativePrivateMetaDefinition(id, await metadata())).toBe(true);
+    });
+
+    it('leaves the graph as it was when somebody else has the name', async () => {
+      const id = `listed-taken-${hasCurator}`;
+      const { agent, chain, owner } = await nodeWithListedGraph(id, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, MEMBER);
+      await registerAs(chain, STRANGER, id, 1, [MEMBER]);
+      const before = await rows(agent, id);
+
+      await expect(agent.registerContextGraph(id, { callerAgentAddress: owner }))
+        .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN' });
+      expect(await rows(agent, id)).toEqual(before);
+    });
   });
 
   it('gets its curator with the earlier registration of the same owner', async () => {

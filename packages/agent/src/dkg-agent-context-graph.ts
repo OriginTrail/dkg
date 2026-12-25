@@ -733,10 +733,12 @@ export class ContextGraphMethods extends DKGAgentBase {
     const storeOwner = (curated: boolean): Promise<void> => admitStoreStep(async () => {
       await storeContextGraphRegistrationOwner(this, id, registrationOwner, registrationCaller, {
         curated,
-        changed: () => {
+        changed: (stored) => {
           this.invalidateListContextGraphsCache();
           this.contextGraphMetaProjection.markDirty(id);
-          this.log.info(ctx, `Stored local node as creator contact and address curator for "${id}", which had no curator before its registration`);
+          this.log.info(ctx, stored === 'owner'
+            ? `Stored local node as creator contact and address curator for "${id}", which had no curator before its registration`
+            : `Stored "${id}" as private, which only its list of agents or peers said before its registration`);
         },
       });
       await roster.store(id);

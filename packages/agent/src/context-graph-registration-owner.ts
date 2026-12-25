@@ -68,45 +68,59 @@ export async function resolveContextGraphRegistrationOwner(
 }
 
 /**
- * Write this node as creator/contact and `owner` as curator, unless the graph
- * has that curator already. The lookup before it can take minutes, so the owner
- * is read again: a curator that was synced meanwhile is never replaced. Can be
- * repeated. The caller flushes the store with its next status.
+ * Write what the registration says about the graph and this node lacks:
  *
- * `curated` is the access policy of the registration. It decides where the
- * creator is written, like the rest of the definition. `changed` runs after the
- * write, so that the graph's metadata is read anew.
+ * - This node as creator/contact and `owner` as curator, unless the graph has
+ *   that curator already. The lookup before it can take minutes, so the owner
+ *   is read again: a curator that was synced meanwhile is never replaced.
+ * - That the graph is private, if only its list of agents or peers says so
+ *   here. On chain it is private for good, so it has to stay private when the
+ *   list becomes empty, and a member accepts the metadata only if it says so.
+ *
+ * Can be repeated. The caller flushes the store with its next status.
+ *
+ * `curated` is the access policy of the registration. It also decides where
+ * the creator is written, like the rest of the definition. `changed` runs after
+ * a write, so that the graph's metadata is read anew.
  */
 export async function storeContextGraphRegistrationOwner(
   agent: DKGAgent,
   id: string,
   owner: ContextGraphRegistrationOwner,
   caller: ContextGraphRegistrationCaller,
-  options: { readonly curated: boolean; readonly changed: () => void },
+  options: { readonly curated: boolean; readonly changed: (stored: 'owner' | 'access policy') => void },
 ): Promise<void> {
-  if (owner.stored) return;
-  const now = await resolveContextGraphRegistrationOwner(agent, id, caller);
+  const now = owner.stored ? owner : await resolveContextGraphRegistrationOwner(agent, id, caller);
   if (now.curatorDid.toLowerCase() !== owner.curatorDid.toLowerCase()) {
     throw new Error(
       `Context graph "${id}" got the curator ${now.curatorDid} while its registration was being checked, so nothing was sent. ` +
       'Only the context graph curator can register it on-chain.',
     );
   }
-  if (now.stored) return;
 
   const metaGraph = contextGraphMetaUri(id);
-  const definitionGraph = contextGraphMetadataHomeGraph(id, { curated: options.curated });
   const subject = contextGraphDataUri(id);
-  // Replace any stray creator/curator (e.g. from a previous build that
-  // backfilled per node), so that this registration is the single source of truth.
-  await deleteByPatternWithoutCount(agent.store, { graph: definitionGraph, subject, predicate: DKG_ONTOLOGY.DKG_CREATOR });
-  await deleteByPatternWithoutCount(agent.store, { graph: metaGraph, subject, predicate: DKG_ONTOLOGY.DKG_CREATOR });
-  await deleteByPatternWithoutCount(agent.store, { graph: metaGraph, subject, predicate: DKG_ONTOLOGY.DKG_CURATOR });
-  const quads: Quad[] = [
-    { subject, predicate: DKG_ONTOLOGY.DKG_CREATOR, object: `did:dkg:agent:${agent.peerId}`, graph: definitionGraph },
-    { subject, predicate: DKG_ONTOLOGY.DKG_CURATOR, object: owner.curatorDid, graph: metaGraph },
-  ];
-  if (!options.curated) quads.push(...buildAuthoritativePublicMetaQuads(id));
+  const quads: Quad[] = [];
+  if (options.curated && await agent.getExplicitAccessPolicy(id) === null) {
+    quads.push(
+      { subject, predicate: DKG_ONTOLOGY.RDF_TYPE, object: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH, graph: metaGraph },
+      { subject, predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY, object: '"private"', graph: metaGraph },
+    );
+  }
+  if (!now.stored) {
+    const definitionGraph = contextGraphMetadataHomeGraph(id, { curated: options.curated });
+    // Replace any stray creator/curator (e.g. from a previous build that
+    // backfilled per node), so that this registration is the single source of truth.
+    await deleteByPatternWithoutCount(agent.store, { graph: definitionGraph, subject, predicate: DKG_ONTOLOGY.DKG_CREATOR });
+    await deleteByPatternWithoutCount(agent.store, { graph: metaGraph, subject, predicate: DKG_ONTOLOGY.DKG_CREATOR });
+    await deleteByPatternWithoutCount(agent.store, { graph: metaGraph, subject, predicate: DKG_ONTOLOGY.DKG_CURATOR });
+    quads.push(
+      { subject, predicate: DKG_ONTOLOGY.DKG_CREATOR, object: `did:dkg:agent:${agent.peerId}`, graph: definitionGraph },
+      { subject, predicate: DKG_ONTOLOGY.DKG_CURATOR, object: owner.curatorDid, graph: metaGraph },
+    );
+    if (!options.curated) quads.push(...buildAuthoritativePublicMetaQuads(id));
+  }
+  if (quads.length === 0) return;
   await agent.store.insert(quads);
-  options.changed();
+  options.changed(now.stored ? 'access policy' : 'owner');
 }
