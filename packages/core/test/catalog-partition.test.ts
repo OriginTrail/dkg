@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { catalogPartitionProblem, partitionCatalogQuads, type CatalogQuadLike } from '../src/catalog.js';
+import {
+  CATALOG_CLASSES,
+  CATALOG_PREDICATES,
+  catalogPartitionProblem,
+  partitionCatalogQuads,
+  type CatalogQuadLike,
+} from '../src/catalog.js';
 import { contextGraphDataUri } from '../src/constants.js';
 import { DKG_ONTOLOGY } from '../src/genesis.js';
 
@@ -30,6 +36,29 @@ describe('a context graph\'s catalog entry among other quads', () => {
   it('is nothing for another graph, or with no subject given', () => {
     expect(partitionCatalogQuads(ENTRY, contextGraphDataUri(`${NAME}-2`))).toEqual({ catalogQuads: [], otherQuads: ENTRY });
     expect(partitionCatalogQuads(ENTRY, '')).toEqual({ catalogQuads: [], otherQuads: ENTRY });
+    const nameless = [quad(DKG_ONTOLOGY.DCT_IDENTIFIER, '"report-1"', '')];
+    expect(partitionCatalogQuads(nameless, '')).toEqual({ catalogQuads: [], otherQuads: nameless });
+  });
+
+  // Every node may read a catalog entry, also a private graph's: a term added to either list becomes public there.
+  it('has these terms and no others', () => {
+    expect([...CATALOG_PREDICATES].sort()).toEqual([
+      DKG_ONTOLOGY.RDF_TYPE,
+      DKG_ONTOLOGY.DCT_IDENTIFIER,
+      DKG_ONTOLOGY.DCT_ACCESS_RIGHTS,
+      DKG_ONTOLOGY.DCT_PUBLISHER,
+      DKG_ONTOLOGY.DCT_CONFORMS_TO,
+      DKG_ONTOLOGY.DCAT_ACCESS_SERVICE,
+      DKG_ONTOLOGY.DKG_BLINDED_ANCHOR,
+      DKG_ONTOLOGY.DKG_COMMITTED_ROOT,
+    ].sort());
+    expect([...CATALOG_CLASSES].sort()).toEqual([
+      DKG_ONTOLOGY.DCAT_DATASET,
+      DKG_ONTOLOGY.DCAT_DISTRIBUTION,
+      DKG_ONTOLOGY.DCAT_DATA_SERVICE,
+      DKG_ONTOLOGY.DCAT_CATALOG,
+      DKG_ONTOLOGY.DKG_PRIVATE_CONTEXT_GRAPH,
+    ].sort());
   });
 });
 

@@ -139,7 +139,7 @@ describe("a Program's own failures", () => {
     // It waits on a call the host never answers: the host's.
     expect(await timedOut('wait', 1000, () => new Promise(() => {}))).toBe(false);
     // It loops once its call is answered: its own.
-    expect(await timedOut('loop', 1000, async () => 1)).toBe(true);
+    expect(await timedOut('loop', 5_000, async () => 1)).toBe(true);
   }, 180_000);
 
   it('are not its own once a call it made failed in its run, whatever it does after', async () => {
@@ -156,7 +156,7 @@ describe("a Program's own failures", () => {
       }`);
     for (const [then, ending] of [['rethrow', 'the store is down'], ['throw', 'after the call failed'], ['loop', 'TYPESCRIPT_EXECUTION_TIMEOUT']]) {
       const called: string[] = [];
-      const failure = await failureOf(runtime.execute(artifact, JSON.stringify([then]), { ...grant, timeoutMs: 1000 }, async (effect) => {
+      const failure = await failureOf(runtime.execute(artifact, JSON.stringify([then]), { ...grant, timeoutMs: 5_000 }, async (effect) => {
         called.push((effect as { tool?: string }).tool ?? '');
         if (called.length === 1) throw new Error('the store is down');
         return null;

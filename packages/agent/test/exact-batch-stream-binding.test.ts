@@ -49,6 +49,8 @@ async function fixture(assetCount = 10, rows = 2000) {
       res.end(JSON.stringify({ head: { vars: Object.keys(result.bindings[0] ?? {}) }, results: { bindings: result.bindings.map(row => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, cell(value)]))) } }));
     } catch { res.statusCode = 500; res.end('fixture-query-failure'); }
   });
+  // Server and client share this loop: when it is busy for five seconds, the server closes a connection the client is about to use.
+  server.keepAliveTimeout = 0;
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address(); if (!address || typeof address === 'string') throw new Error('Fixture server absent');
   const store = new BlazegraphStore(`http://127.0.0.1:${address.port}/sparql`);

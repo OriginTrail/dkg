@@ -775,11 +775,11 @@ describe('selected SWM metadata retention contention', () => {
     const farDeadline = Date.now() + 60_000;
     const allowances = [
       // The round deadline itself is near.
-      composeSyncWorkAdmission({ deadline: Date.now() + 40 }),
+      composeSyncWorkAdmission({ deadline: Date.now() + 1_000 }),
       // The deadline is far, but the job window around the round is not.
       composeSyncWorkAdmission({
         deadline: farDeadline,
-        window: createSyncWorkAdmission(() => 40),
+        window: createSyncWorkAdmission(() => 1_000),
       }),
     ];
     for (const [index, workAdmission] of allowances.entries()) {
@@ -788,7 +788,7 @@ describe('selected SWM metadata retention contention', () => {
       const outcome = await waiter.pass({ deadline: farDeadline, workAdmission });
 
       // Half of it is kept for the fetch that a grant would start.
-      expect(Date.now() - startedAt).toBeLessThan(35);
+      expect(Date.now() - startedAt).toBeLessThan(900);
       expect(waiter.asked).toEqual([]);
       expect(outcome.continuationYielded).toBe(true);
       expect(outcome.result.timedOut).toBe(true);

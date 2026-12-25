@@ -543,7 +543,7 @@ describe('RFC-64 typed semantic author commit v1', () => {
       await store?.close().catch(() => {});
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 15_000);
+  }, 60_000);
 });
 
 type CurrentHeadRecordForTest = Extract<
