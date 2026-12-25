@@ -17,6 +17,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Changed
 
+- When a sync checks the assets a node already holds against the chain, eight
+  assets now share one request. Before, each asset took two or three. For 64
+  assets that was 128 to 192 requests in a local test and is now 8. What is
+  checked, and when, stays the same. In the RPC usage log these requests now
+  count as `multicall3.aggregate3`. A chain without Multicall3 is read as
+  before, and `DKG_DISABLE_RPC_READ_BATCHING=1` turns all request sharing
+  off. (#4472)
 - `GET /api/epcis/events` reads the fields of only the events on the
   requested page. Before, every matching event in the context graph was read,
   sorted and then cut. A page of 100 from 20,000 events took 4.5 seconds in a

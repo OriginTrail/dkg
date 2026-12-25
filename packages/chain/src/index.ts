@@ -230,6 +230,7 @@ export {
   boundedRetryFetchRequest,
   createBatchedRpcRequestProvider,
   createRpcRequestProvider,
+  withGroupedContractReads,
   withOwnedRpcRequestContext,
   withRpcRequestContext,
   withRpcRequestTimeout,
