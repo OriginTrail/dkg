@@ -29,6 +29,9 @@
  *    id to a live public slot. A member that reaches the graph only through
  *    Cores, which host a registered graph by its chain policy and hold no
  *    declaration, would otherwise never learn it (#3264);
+ *  - a graph whose id names no owner (a plain name, without a wallet address
+ *    in front) takes its definition from the chain alone: there is no curator
+ *    to check a served declaration against, so no peer is asked;
  *  - it installs only an unambiguous public root definition
  *    (`requirePublicDefinition`), so a peer cannot flip the graph private;
  *  - the serving peer is an unauthenticated relay, so the snapshot's chain
@@ -70,7 +73,7 @@ export type Rfc64CatalogMetadataBootstrapOutcomeV1 =
   | 'already-confirmed'
   | 'no-connected-peers'
   | 'fetched'
-  /** No connected peer served it; the chain registration attested the canonical definition. */
+  /** No declaration came from a peer; the chain registration attested the canonical definition. */
   | 'chain-attested'
   | 'not-found';
 
@@ -169,7 +172,13 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     const expectedCuratorAddress = accepted?.policy.source.kind === 'owner-signed-unregistered'
       ? accepted.policy.source.ownerAddress
       : rfc64UnregisteredAuthorityOwnerV1(contextGraphId) ?? undefined;
-    if (expectedCuratorAddress === undefined) return 'no-accepted-public-policy';
+    // A plain name has no such owner. Only chain evidence can define it then,
+    // and only under its name: a graph known by its name hash alone gets its
+    // definition once the name itself is known.
+    if (
+      expectedCuratorAddress === undefined
+      && (!chainAttestable || this.isWireIdKeyedSubscription(contextGraphId))
+    ) return 'no-accepted-public-policy';
     // "Confirmed" here means the declaration is HELD locally. The readiness
     // confirmation (`hasConfirmedMetaState`) is the wrong predicate for that:
     // an active public chain proof confirms a registered public graph on its
@@ -187,7 +196,8 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     }
     signal?.throwIfAborted();
     const ctx = createOperationContext('sync');
-    const fromPeers = durabilityPending
+    // Without an owner no peer is asked: nothing could check its declaration.
+    const fromPeers = durabilityPending || expectedCuratorAddress === undefined
       ? 'not-found'
       : await this.pullRfc64PublicDeclarationFromConnectedPeersV1(
         contextGraphId, expectedCuratorAddress, ctx, signal,
@@ -286,7 +296,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     this.log.info(
       ctx,
       `RFC-64 metadata bootstrap for "${contextGraphId}" installed the public `
-      + 'definition attested by its chain registration (no connected peer served a declaration)',
+      + 'definition attested by its chain registration (no declaration came from a peer)',
     );
     return 'chain-attested';
   }
