@@ -6,6 +6,20 @@ export const isDevnetScript = (file) => DEVNET_SCRIPT.test(file);
 /** The root scripts of the recovery harnesses, without the ones that run a part of a harness (…:unit, …:verify). */
 export const isHarness = (name) => /^test:(?:m|gate)\d+:[\w-]+$/.test(name);
 
+const PROGRAM = /^devnet\/(?!_)[\w-]+\/[\w.-]+(?<!\.test)\.(?:sh|[cm]?js)$/;
+/**
+ * The programs in the folders of devnet/ that somebody is meant to start: a root script or a guide (.md) in the folder
+ * names them, or they begin with #!. `files`: their paths; `read(file)`: a file's text; `guidesOf(folder)`: the folder's guides.
+ */
+export function startablePrograms({ files, read, guidesOf, rootScripts }) {
+  const commands = Object.values(rootScripts);
+  return files.filter((file) => {
+    if (!PROGRAM.test(file)) return false;
+    const [, folder, name] = file.split('/');
+    return read(file).startsWith('#!') || commands.some((command) => command.includes(file)) || guidesOf(folder).includes(name);
+  });
+}
+
 const withoutComments = (file, source) => source.split('\n')
   .filter((line) => !(file.endsWith('.sh') ? /^\s*#/ : /^\s*(?:\/\/|\/?\*)/).test(line)).join('\n');
 
@@ -49,14 +63,22 @@ const HOW_TO_PLACE = 'Give it a place in devnet/suites.json: an entry in "networ
 
 /**
  * What has no place, and places that say something untrue. `suites`: the folders with a suite; `scripts`: the devnet
- * scripts; `harnesses`: the root scripts of the recovery harnesses; `readSuite(id)`: the text of a suite folder's files.
+ * scripts; `harnesses`: the root scripts of the recovery harnesses; `programs`: what startablePrograms found; `rootScripts`:
+ * the scripts of package.json; `readSuite(id)`: the text of a suite folder's files.
  */
-export function placementProblems({ list, suites, scripts, harnesses, read, readSuite }) {
+export function placementProblems({ list, suites, scripts, harnesses, programs = [], rootScripts = {}, read, readSuite }) {
   const problems = [];
   const entries = [...list.comprehensive, ...list.networkExtras];
   const started = startedScripts(entries.flatMap(({ script, starts }) => [script?.replace(/^scripts\//, ''), ...(starts ?? [])]).filter(Boolean), read);
   const placed = new Set([...started, ...entries.flatMap(({ id, script, pnpm }) => script ? [] : [id, pnpm].filter(Boolean))]);
-  const known = [...suites, ...scripts, ...harnesses];
+  // A program runs when it is the script of an entry, or when an entry's root script starts something in its folder.
+  const commands = entries.filter(({ script }) => !script).map(({ id, pnpm }) => rootScripts[pnpm ?? `test:devnet:${id}`] ?? '');
+  for (const file of programs) {
+    const folder = file.split('/')[1];
+    if (entries.some(({ script }) => script === file)
+      || commands.some((command) => command.includes(`devnet/${folder}/`) || command.split(/\s/).includes(`@devnet/${folder}`))) placed.add(file);
+  }
+  const known = [...suites, ...scripts, ...harnesses, ...programs];
   for (const name of known) {
     if (!placed.has(name) && !Object.hasOwn(list.elsewhere, name)) problems.push(`${name} runs nowhere. ${HOW_TO_PLACE}`);
   }

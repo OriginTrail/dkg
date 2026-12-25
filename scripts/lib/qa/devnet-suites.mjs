@@ -6,12 +6,15 @@ import { fileURLToPath } from 'node:url';
 
 export const IN_A_ROW = 'all-in-a-row';
 export const MAX_TIMES = 10;
-// What one run may start: every suite once (70 networks) and the run in a row, with a little room.
-export const MAX_JOBS = 80;
+// What one run may start: every suite once and the run in a row, with a little room.
+export const MAX_JOBS = 90;
 // GitHub stops a job after six hours, whatever its own limit says.
 const LONGEST_JOB_MINUTES = 355;
-// Install, download the build, start the network and save the logs.
+// Install, download the build, start the network and save the logs: usually 5 to 10 minutes.
 const AROUND_THE_SUITES_MINUTES = 40;
+// The same with every step at its limit in the workflow. A job has to end by the limit of a step, which is a failure:
+// one that reaches its own limit is cancelled, and that turns a run red although the suite only warns.
+const STEP_LIMITS_MINUTES = 115;
 
 /** Every suite in its order: the comprehensive ones, then the extras. */
 export function readSuites(file = new URL('../../../devnet/suites.json', import.meta.url)) {
@@ -74,6 +77,16 @@ export function suiteCommand(suite, values) {
   return [...(env.length ? ['env', ...env] : []), ...command, ...(suite.args ?? []).map(fill)].join(' ');
 }
 
+// What `minutes` stands for in the soaks; the settings can make them longer.
+const SOAK_DEFAULTS = { SOAK_LIBP2P_CYCLES: 5, SOAK_SWM_CYCLES: 10, SOAK_RS_SECONDS: 1800 };
+
+/** After how many seconds devnet-comprehensive.sh stops a suite: three times its usual time, and never under ten minutes. */
+export function suiteLimit(suite, env = {}) {
+  const settings = JSON.stringify([suite.args ?? [], suite.env ?? {}]);
+  const longer = Object.entries(SOAK_DEFAULTS).filter(([name]) => settings.includes(`\${${name}}`)).map(([name, usual]) => Number(env[name]) / usual || 1);
+  return Math.ceil(Math.max(10, 3 * suite.minutes * Math.max(1, ...longer)) * 60);
+}
+
 /** What can run one after the other on the same network: the comprehensive suites, then the extras marked for it. */
 export const suitesInARow = (suites) => suites.filter(({ extra, inARow }) => !extra || inARow);
 
@@ -93,7 +106,9 @@ function job(name, suites, copy, selection) {
   const minutes = minutesOf(suites);
   const limit = Math.min(15 + 2 * minutes, LONGEST_JOB_MINUTES - AROUND_THE_SUITES_MINUTES);
   return {
-    name: copy ? `${name}-${copy}` : name, suites: suites.map(({ id }) => id), minutes, limit, timeout: limit + AROUND_THE_SUITES_MINUTES,
+    name: copy ? `${name}-${copy}` : name, suites: suites.map(({ id }) => id), minutes, limit,
+    // For the step that runs the suites: their runner stops them at the limit and may need three minutes for it.
+    step: limit + 5, timeout: Math.min(limit + STEP_LIMITS_MINUTES, LONGEST_JOB_MINUTES),
     // What the network starts with on top of the workflow's settings; the suites that share it take the first one's.
     network: suites[0].network ?? {},
     advisory: selection === 'night' && !suites.some(({ required }) => required),
@@ -101,7 +116,8 @@ function job(name, suites, copy, selection) {
 }
 
 /**
- * The jobs of one workflow run, longest first, so that a long one never starts last. Every suite gets a network of
+ * The jobs of one workflow run: the ones with a `required` suite first, because the nightly waits for their verdict, then
+ * the longest, so that a long one never starts last. Every suite gets a network of
  * its own; a suite with `after` shares the network of the suite it names and brings that one along when asked for alone.
  */
 export function planJobs(suites, { selection = 'all', times = 1, inARow = false } = {}) {
@@ -123,7 +139,9 @@ export function planJobs(suites, { selection = 'all', times = 1, inARow = false 
   if (inARow) jobs.push(job(IN_A_ROW, suitesInARow(suites), 0, all));
   if (!jobs.length) throw new Error('no suite selected');
   if (jobs.length > MAX_JOBS) throw new Error(`this would start ${jobs.length} networks, at most ${MAX_JOBS} are allowed: name fewer suites or repeat them less often`);
-  return jobs.sort((a, b) => b.minutes - a.minutes);
+  const required = new Set(suites.filter((suite) => suite.required).map(({ id }) => id));
+  const rank = (one) => one.name !== IN_A_ROW && one.suites.some((id) => required.has(id)) ? 0 : 1;
+  return jobs.sort((a, b) => rank(a) - rank(b) || b.minutes - a.minutes);
 }
 
 function main([command]) {
@@ -131,7 +149,7 @@ function main([command]) {
   const suites = readSuites();
   if (command === 'list') {
     for (const suite of selectSuites(suites, env)) {
-      console.log([suite.id, suite.group, suiteFile(suite), suiteCommand(suite, env), suite.needs ?? ''].join('\t'));
+      console.log([suite.id, suite.group, suiteFile(suite), suiteCommand(suite, env), suiteLimit(suite, env), suite.needs ?? ''].join('\t'));
     }
   } else if (command === 'jobs') {
     console.log(JSON.stringify(planJobs(suites, { selection: env.SUITES, times: env.TIMES, inARow: env.IN_A_ROW === 'true' })));

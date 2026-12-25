@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isDevnetScript, isHarness, placementProblems, startedScripts } from '../qa/suite-places.mjs';
+import { isDevnetScript, isHarness, placementProblems, startablePrograms, startedScripts } from '../qa/suite-places.mjs';
 
 test('scripts are followed through lists, loops and scripts that start others', () => {
   const files = {
@@ -44,4 +44,21 @@ test('every suite, script and harness needs one place, and every place has to be
   assert.match(problems({}, { elsewhere: { ...list.elsewhere, 'devnet-test-m.sh': ' ' } }), /no reason for devnet-test-m\.sh/);
   assert.match(problems({}, { elsewhere: { ...list.elsewhere, a: 'Somebody starts this by hand.' } }), /a is in "elsewhere" although the workflow starts it/);
   assert.match(problems({}, { elsewhere: { ...list.elsewhere, gone: 'Somebody starts this by hand.' } }), /"elsewhere" names gone, which doesn't exist/);
+});
+
+test('a program in a folder of devnet/ needs a place when somebody is meant to start it', () => {
+  const texts = { 'devnet/a/proof.mjs': '#!/usr/bin/env node', 'devnet/b/run.mjs': '', 'devnet/c/named.sh': '', 'devnet/c/helper.mjs': '',
+    'devnet/c/x.test.mjs': '#!/usr/bin/env node', 'devnet/_bootstrap/tool.cjs': '#!/usr/bin/env node', 'devnet/a/readme.ts': '#!/usr/bin/env node' };
+  const rootScripts = { 'test:devnet:b-by-hand': 'node devnet/b/run.mjs', 'test:devnet:c': 'pnpm --filter @devnet/c test' };
+  const programs = startablePrograms({ files: Object.keys(texts), read: (file) => texts[file], rootScripts,
+    guidesOf: (folder) => folder === 'c' ? 'Start it with `./named.sh`.' : '' });
+  assert.deepEqual(programs, ['devnet/a/proof.mjs', 'devnet/b/run.mjs', 'devnet/c/named.sh']);
+
+  const problems = (networkExtras, elsewhere = {}) => placementProblems({ list: { comprehensive: [], networkExtras, elsewhere },
+    suites: [], scripts: [], harnesses: [], programs, rootScripts, read: () => undefined, readSuite: () => '' });
+  assert.equal(problems([]).length, 3);
+  assert.match(problems([])[0], /devnet\/a\/proof\.mjs runs nowhere/);
+  // As the script of an entry, through the root script of one, or with the reason why not.
+  assert.deepEqual(problems([{ id: 'proof', script: 'devnet/a/proof.mjs' }, { id: 'c' }], { 'devnet/b/run.mjs': 'Needs data that only one machine has.' }), []);
+  assert.deepEqual(problems([{ id: 'proof', script: 'devnet/a/proof.mjs' }, { id: 'c' }, { id: 'by-hand', pnpm: 'test:devnet:b-by-hand' }]), []);
 });

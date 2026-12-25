@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import { IN_A_ROW, MAX_JOBS, needsNetwork, planJobs, previousRelease, readSuites, rootScript, selectSuites, suiteCommand, suiteFile, suitesInARow } from '../qa/devnet-suites.mjs';
+import { IN_A_ROW, MAX_JOBS, needsNetwork, planJobs, previousRelease, readSuites, rootScript, selectSuites, suiteCommand, suiteFile, suiteLimit, suitesInARow } from '../qa/devnet-suites.mjs';
 import { collectSecrets, createMasker, saveLogs } from '../qa/network-logs.mjs';
 import { annotations, jobResult, nodeStores, runTable, storeProblem, storesInWords, summarizeRun } from '../qa/network-report.mjs';
 
@@ -72,11 +72,25 @@ test('all suites: one network each, but a suite with `after` shares the one of t
   const regressions = suites.filter(({ group }) => group === 'regression').map(({ id }) => id);
   assert.deepEqual(shared.filter(([first]) => regressions.includes(first)).sort((a, b) => a.length - b.length), [regressions.slice(0, 2), regressions.slice(2)]);
   assert.ok(jobs.some((job) => job.suites.join() === 'upgrade-from-previous-release'), 'the upgrade has a network of its own');
-  assert.deepEqual(jobs.map(({ minutes }) => minutes), jobs.map(({ minutes }) => minutes).sort((a, b) => b - a), 'the longest first');
+  // The nightly waits for the verdict of the required ones, so they start first; the longest of the others next.
+  const isRequired = (job) => suites.some(({ id, required }) => required && job.suites.includes(id));
+  const required = jobs.filter(isRequired), others = jobs.slice(required.length);
+  assert.ok(required.length > 0 && jobs.slice(0, required.length).every(isRequired), 'the required ones first');
+  for (const part of [required, others]) assert.deepEqual(part.map(({ minutes }) => minutes), part.map(({ minutes }) => minutes).sort((a, b) => b - a), 'the longest first');
   assert.ok(jobs.every((job) => !job.advisory), 'started by hand, every suite has to pass');
   for (const job of planJobs(suites, { inARow: true })) {
     assert.ok(job.limit > job.minutes && job.timeout > job.limit && job.timeout < 360, `${job.name}: GitHub stops a job after six hours`);
   }
+});
+
+test('a suite is stopped after three times its usual time, never under ten minutes, and a longer soak gets longer', () => {
+  assert.equal(suiteLimit({ minutes: 1 }), 600);
+  assert.equal(suiteLimit({ minutes: 20 }), 3600);
+  const soak = suites.find(({ id }) => id === 'devnet-soak-rs');
+  assert.equal(suiteLimit(soak, { SOAK_RS_SECONDS: '1800' }), 3 * 60 * soak.minutes);
+  assert.equal(suiteLimit(soak, { SOAK_RS_SECONDS: '7200' }), 4 * 3 * 60 * soak.minutes);
+  assert.equal(suiteLimit(soak, { SOAK_RS_SECONDS: '60' }), 3 * 60 * soak.minutes, 'a shorter one keeps the usual limit');
+  assert.equal(suiteLimit(suites[0], { SOAK_RS_SECONDS: '7200' }), suiteLimit(suites[0]), 'only the soak that uses the setting');
 });
 
 test('one suite, one suite several times, and all in a row', () => {
@@ -92,8 +106,8 @@ test('one suite, one suite several times, and all in a row', () => {
   const once = planJobs(suites, { inARow: true }).length;
   assert.ok(once <= MAX_JOBS - 5, `${once} networks leave no room below the limit of ${MAX_JOBS}: raise it`);
   assert.equal(planJobs(suites, { selection: 'comprehensive', times: '3', inARow: true }).length, 3 * planJobs(suites, { selection: 'comprehensive' }).length + 1);
-  assert.throws(() => planJobs(suites, { times: '2' }), /would start \d+ networks, at most 80/);
-  assert.throws(() => planJobs(suites, { selection: suites.map(({ id }) => id).join(' '), times: '10' }), /at most 80/, 'naming them all is no way around it');
+  assert.throws(() => planJobs(suites, { times: '2' }), /would start \d+ networks, at most 90/);
+  assert.throws(() => planJobs(suites, { selection: suites.map(({ id }) => id).join(' '), times: '10' }), /at most 90/, 'naming them all is no way around it');
   for (const times of ['0', '11', '1.5', 'x']) assert.throws(() => planJobs(suites, { times }), /whole number from 1 to 10/, times);
 });
 
@@ -154,6 +168,20 @@ test('keys, tokens and addresses do not get into the saved logs; hashes and loop
   ]);
 });
 
+test('a log is kept whatever its suite is called, and a file of a node with such a name is not', async (t) => {
+  const dir = temporary(t), devnet = path.join(dir, '.devnet'), run = path.join(dir, 'work');
+  for (const file of ['v10-rs-wallet-rotation.log', 'pr1370-admin-op-wallet.log', 'other.log', 'warnings/v10-rs-wallet-rotation.txt', 'parts/token-suite/token.log.1']) {
+    write(path.join(run, 'results', file), `password=${'z'.repeat(20)}\n`);
+  }
+  for (const file of ['wallets.txt', 'auth.token', 'wallet-events.jsonl']) write(path.join(devnet, 'node1', file), 'made up\n');
+  write(path.join(devnet, 'node1/daemon.log'), 'started\n');
+  const out = path.join(dir, 'out');
+  assert.equal(await saveLogs({ devnet, run }, out, createMasker()), 6);
+  assert.equal(fs.readFileSync(path.join(out, 'run/results/v10-rs-wallet-rotation.log'), 'utf8'), 'password=<hidden>\n');
+  assert.ok(fs.existsSync(path.join(out, 'run/results/warnings/v10-rs-wallet-rotation.txt')));
+  assert.deepEqual(fs.readdirSync(path.join(out, 'devnet/node1')), ['daemon.log']);
+});
+
 test('a key after its name is masked with a colon, an equals sign or a space between them; sentences and addresses stay readable', () => {
   const mask = createMasker(), key = 'd5'.repeat(32), address = `0x${'1f'.repeat(20)}`;
   for (const before of ['--private-key ', 'PRIVATE_KEY ', 'PRIVATE_KEY=', 'adminKey=', 'x-api-key: ', 'signing key: ', 'token ']) {
@@ -180,7 +208,7 @@ test('a network without Blazegraph on nodes 3 and 4 is a problem, also when ever
 
   const job = { name: 'one', suites: ['one', 'two'] };
   const result = jobResult({ ...job, reportDirs: [path.join(dir, 'results/suites')], stores, commit: COMMIT, version: '1.2.3', attempt: 1, problem: null });
-  assert.deepEqual(result.suites, [{ id: 'one', result: 'PASS', seconds: 90 }, { id: 'two', result: 'NOT_RUN', seconds: 0 }]);
+  assert.deepEqual(result.suites, [{ id: 'one', result: 'PASS', seconds: 90, note: '', notRun: 0 }, { id: 'two', result: 'NOT_RUN', seconds: 0, note: '', notRun: 0 }]);
   const run = summarizeRun([{ name: 'one', suites: ['one'] }], [result], COMMIT, 'success');
   assert.equal(run.passed, false);
   assert.match(runTable(run), /\| one \| one \| \*\*PASS\*\*; no Blazegraph on node4/);
@@ -222,19 +250,26 @@ test('an advisory suite that fails is marked and warns, a required one fails the
   assert.equal(warned.passed, true);
   assert.match(runTable(warned), /1 of 2 did not pass, none of them required/);
   assert.match(runTable(warned), /\| b \| b \| \*\*FAIL \(exit 1\)\*\*; only a warning \|/);
-  assert.deepEqual(annotations(warned), ['::warning title=b::FAIL (exit 1)']);
-  // GitHub calls a job with continue-on-error a success, so a job that decides must have failed or been cancelled.
-  for (const networkResult of ['failure', 'cancelled']) {
-    const ended = summarizeRun(jobs, [passing('a', ['a']), passing('b', [], failed)], COMMIT, networkResult);
-    assert.equal(ended.passed, false, networkResult);
-    assert.doesNotMatch(runTable(ended), /none of them required/);
-    assert.ok(runTable(ended).includes(`**The jobs of this run ended as "${networkResult}".**`));
-  }
+  assert.deepEqual(annotations(warned), ['::warning title=1 of 2 did not pass::b. The table says why.']);
+  // GitHub calls a failed job with continue-on-error a success, so another one failed here: one that decides.
+  const files = [passing('a', ['a']), passing('b', [], failed)];
+  const ended = summarizeRun(jobs, files, COMMIT, 'failure');
+  assert.equal(ended.passed, false);
+  assert.doesNotMatch(runTable(ended), /none of them required/);
+  assert.ok(runTable(ended).includes('**The jobs of this run ended as "failure".**'));
+  // One that only warns and reached its own time limit makes it "cancelled". The suites that decide still do, if each left
+  // its result in this attempt and nothing else explains the word.
+  assert.equal(summarizeRun(jobs, files, COMMIT, 'cancelled').passed, true);
+  assert.equal(summarizeRun(jobs, [files[0]], COMMIT, 'cancelled').passed, true, 'without a result of the cancelled one');
+  assert.equal(summarizeRun(jobs, files, COMMIT, 'cancelled', [], 2).passed, false, 'the result of a is from an earlier attempt');
+  assert.equal(summarizeRun(jobs, [files[1]], COMMIT, 'cancelled').passed, false, 'a left no result');
+  assert.equal(summarizeRun(jobs, [files[0], passing('b', ['b'])], COMMIT, 'cancelled').passed, false, 'b passed, so what was cancelled?');
   // The other way round: a required suite that failed fails the run, even if GitHub said otherwise.
   assert.equal(summarizeRun([{ ...jobs[1], advisory: false }], [passing('b', [], failed)], COMMIT, 'success').passed, false);
   const lost = summarizeRun(jobs, [passing('b', ['b'])], COMMIT, 'success');
   assert.equal(lost.passed, false);
-  assert.match(annotations(lost)[0], /^::error title=a::no result from the job/);
+  assert.match(annotations(lost)[0], /^::error title=1 of 2 did not pass::a\./);
+  assert.match(runTable(lost), /\| a \| a \| \*\*no result from the job\*\*/);
   assert.equal(summarizeRun([jobs[1]], [passing('b', ['b'])], COMMIT, 'success').passed, false, 'nothing that decides ran');
 });
 
@@ -245,11 +280,10 @@ test('a failure with a known fault is told apart from a new one, and a note that
   const verdict = (a, b, known = list) => summarizeRun(jobs, [...a, ...b, passing('c', ['c'])], COMMIT, 'success', known);
 
   const both = verdict([failed('a')], [failed('b')]);
-  assert.match(runTable(both), /2 of 3 did not pass, none of them required, 1 with a known fault/);
-  assert.match(runTable(both), /\| a \| a \| \*\*FAIL \(exit 1\)\*\*; only a warning; known fault, #12: old shares come back \|/);
+  assert.match(runTable(both), /2 of 3 did not pass, none of them required, 1 of them maybe for a known fault/);
+  assert.match(runTable(both), /\| a \| a \| \*\*FAIL \(exit 1\)\*\*; only a warning; may be the known fault, #12: old shares come back \|/);
   assert.match(runTable(both), /\| b \| b \| \*\*FAIL \(exit 1\)\*\*; only a warning \|/);
   assert.doesNotMatch(runTable(both), /can go/);
-  assert.deepEqual(annotations(both), ['::warning title=a::FAIL (exit 1); known fault, #12: old shares come back', '::warning title=b::FAIL (exit 1)']);
   assert.match(runTable(verdict([failed('a')], [], [{ id: 'a', known: { what: 'old shares come back', issue: null } }])), /known fault, no issue yet: old shares/);
 
   // Whatever kept the suite from running or stopped it is something else.
@@ -267,6 +301,26 @@ test('a failure with a known fault is told apart from a new one, and a note that
   const twice = summarizeRun([{ name: 'a-1', suites: ['a'] }, { name: 'a-2', suites: ['a'] }],
     [passing('a-1', ['a']), { ...failed('a'), name: 'a-2' }], COMMIT, 'success', list);
   assert.doesNotMatch(runTable(twice), /can go/);
+});
+
+test('a pass with parts that could not run, and what the runner noted about a suite, are in the table', (t) => {
+  const dir = temporary(t);
+  write(path.join(dir, 'REPORT.json'), JSON.stringify({ suites: [{ id: 'a', result: 'PASS', elapsedSeconds: 60, note: '', notRun: 2, warnings: ['a.log:NOT RUN: x', 'a.log:NOT RUN: y'] },
+    { id: 'b', result: 'CANCELLED', elapsedSeconds: 600, note: 'stopped at its time limit of 10 min', notRun: 0, warnings: [] }] }));
+  const job = { name: 'a', suites: ['a', 'b'] };
+  const table = runTable(summarizeRun([job], [jobResult({ ...job, reportDirs: [dir], stores: STORES, commit: COMMIT, version: '1.2.3', attempt: 1 })], COMMIT, 'success'));
+  assert.match(table, /\| a \| a \| PASS; \*\*2 lines say NOT RUN\*\* \|/);
+  assert.match(table, /\| b \| a \| \*\*stopped \(time limit\)\*\*; stopped at its time limit of 10 min \|/);
+});
+
+test('one annotation names all suites that decide, and one all that only warn', () => {
+  // GitHub shows ten of a kind and drops the others.
+  const names = Array.from({ length: 16 }, (_, n) => `s${n}`);
+  const jobs = names.map((name, n) => ({ name, suites: [name], advisory: n > 1 }));
+  const lines = annotations(summarizeRun(jobs, [passing('s15', ['s15'])], COMMIT, 'success'));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0], '::error title=2 of 16 did not pass::s0, s1. The table says why.');
+  assert.ok(lines[1].startsWith('::warning title=13 of 16 did not pass::s2, s3,') && lines[1].includes(' s14.'));
 });
 
 test('a result file of an earlier attempt does not pass a run whose jobs did not end well', () => {
@@ -330,7 +384,7 @@ env REPO_ROOT=/r DEVNET_DIR=/d API_PORT_BASE=1 RESULTS=/x SOAK_RECIPIENT_API=u S
   const result = JSON.parse(fs.readFileSync(path.join(out, 'result/all-in-a-row.json'), 'utf8'));
   assert.deepEqual([result.commit, result.problem, result.stores], [COMMIT, null, STORES]);
   assert.deepEqual(result.suites.map(({ id }) => id), suitesInARow(suites).map(({ id }) => id));
-  assert.deepEqual(result.suites.filter((suite) => suite.result !== 'PASS'), [{ id: 'marketplace-flows', result: 'FAIL:1', seconds: 60 }]);
+  assert.deepEqual(result.suites.filter((suite) => suite.result !== 'PASS'), [{ id: 'marketplace-flows', result: 'FAIL:1', seconds: 60, note: '', notRun: 0 }]);
   assert.ok(fs.existsSync(path.join(out, 'logs/run/results/comprehensive/REPORT.json')), 'the complete report is kept');
 
   // One suite: only that one is asked for, and the reason why a network was unusable gets into its result.
@@ -413,6 +467,15 @@ test('the workflow starts by hand or in the nightly, reads only, needs no secret
     }
   }
   assert.ok(workflow.on.workflow_dispatch.inputs.times.description.includes(`at most ${MAX_JOBS} networks`));
+  // Every step has a limit, and the job's own is longer than all of them: a job that GitHub cancels turns the run red
+  // even with continue-on-error, a step that reaches its limit does not.
+  const limits = workflow.jobs.network.steps.map((step) => step['timeout-minutes']);
+  assert.equal(limits.filter((limit) => limit === '${{ matrix.job.step }}').length, 1);
+  const fixed = limits.filter((limit) => limit !== '${{ matrix.job.step }}');
+  assert.ok(fixed.every(Number.isInteger), 'every step has a limit');
+  for (const job of planJobs(suites, { selection: 'night' })) {
+    assert.ok(job.step > job.limit && fixed.reduce((sum, limit) => sum + limit, job.step) < job.timeout, `${job.name}: its steps end first`);
+  }
   const table = workflow.jobs.summary.steps.find(({ name }) => name === 'Write the table');
   assert.equal(table.env.NETWORK_RESULT, '${{ needs.network.result }}');
   // The commit that was checked out: GITHUB_SHA can be the id of an annotated tag.

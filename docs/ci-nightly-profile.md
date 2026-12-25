@@ -38,17 +38,22 @@ A suite marked `"required": true` turns the nightly red when it fails or leaves 
 result. All others are advisory: they show as failed and print a warning, but the
 run stays green. The job **Table of all suites** lists every suite with its result,
 its time and the stores of its network. The `CI gate` doesn't include these suites,
-so look at that table as well. How to read it, and how to start the workflow by
+so look at that table as well. The required suites start first. A step that reaches its
+time limit fails its job, which only warns for an advisory suite; the job's own limit is
+longer than all of its steps, because GitHub cancels a job there and the run with it. How to read it, and how to start the workflow by
 hand, is in [`scripts/lib/qa/README.md`](../scripts/lib/qa/README.md#side-by-side-on-githubs-machines).
 PRs, protected pushes, merge groups and standard dispatches skip the suites.
 
 ### Giving a suite a place
 
 `pnpm test:devnet:manifest` runs in every PR. It fails for a suite, a devnet script
-or a recovery harness that nothing starts. To give it a place in `devnet/suites.json`:
+or a recovery harness that nothing starts, and for a program in a folder of `devnet/`
+(`.mjs`, `.js`, `.cjs` or `.sh`) that a root script or a guide in its folder names, or
+that begins with `#!`. To give it a place in `devnet/suites.json`:
 
 - Add an entry to `networkExtras`, with its usual time in `minutes`. The time limit
-  follows from it: twice that, plus 15 minutes.
+  follows from it: twice that, plus 15 minutes, for the job, and three times that, at
+  least ten minutes, for the suite in `devnet-comprehensive.sh`.
 - Settings that the network has to start with go into `network`, those of the suite
   itself into `env`. Use `after` only for a suite that reads what another one left, or
   that is too short for a network of its own.

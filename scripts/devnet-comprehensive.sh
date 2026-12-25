@@ -40,6 +40,9 @@
 #   SKIP_UPGRADE=1      skip the upgrade from the previous release
 #   FAIL_FAST=1         stop on first FAIL
 #   DEVNET_CANCEL_GRACE_SECONDS  cleanup grace before SIGKILL (default 300)
+#   SUITE_LIMIT_SECONDS the same time limit for every suite, 0 for none
+#                       (default: three times its `minutes` in
+#                       devnet/suites.json, and at least ten minutes)
 #   SOAK_RS_SECONDS     length of the devnet-soak-rs run (default 1800)
 #   SOAK_LIBP2P_CYCLES  libp2p-soak cycle count (default 5; each cycle ~60s)
 #   SOAK_SWM_CYCLES     swm-soak cycle count (default 10)
@@ -49,7 +52,9 @@
 # A run with a SKIP_ flag, SOAK_ONLY, or a soak shorter than its default is a
 # partial one: useful, but never a complete success (REPORT.json's outcome).
 # REPORT.md lists the warnings and the NOT RUN lines of every suite. A suite
-# that passes but leaves a node down gets the result FAIL:NODE_DOWN.
+# that passes but leaves a node down gets the result FAIL:NODE_DOWN. One that
+# reaches its time limit is stopped with everything it started and gets
+# CANCELLED; the run goes on if the chain and the nodes still answer.
 
 set -u
 
@@ -76,7 +81,9 @@ SUITE_LOGS=()
 SUITE_ELAPSEDS=()
 SUITE_NOTES=()
 SUITE_NEEDS=()
+SUITE_LIMITS=()
 DOWN_NODES=""
+LEFT_DOWN=""
 
 START=$(date +%s)
 PARTIAL=0
@@ -148,30 +155,35 @@ active_group_running() {
   ps -eo pgid=,stat= | awk -v group="$ACTIVE_PID" '$1 == group && $2 !~ /^Z/ { active=1 } END { exit !active }'
 }
 
+# stop_active: end the active suite and everything it started. SIGTERM first, so
+# that it can put the devnet back; SIGKILL after the grace.
+stop_active() {
+  local deadline grace="${DEVNET_CANCEL_GRACE_SECONDS:-300}"
+  case "$grace" in ''|*[!0-9]*) grace=300 ;; esac
+  { [ "$grace" -gt 0 ] && [ "$grace" -le 3600 ]; } 2>/dev/null || grace=300
+  log "Cancelling active suite; allowing up to ${grace}s for recovery cleanup"
+  kill -TERM -- "-$ACTIVE_PID" 2>/dev/null || true
+  deadline=$(( $(date +%s) + 10#$grace ))
+  while active_group_running && [ "$(date +%s)" -lt "$deadline" ]; do sleep 0.1; done
+  if active_group_running; then
+    log "Cleanup grace expired; killing remaining suite processes"
+    kill -KILL -- "-$ACTIVE_PID" 2>/dev/null || true
+    deadline=$(( $(date +%s) + 2 ))
+    while active_group_running && [ "$(date +%s)" -lt "$deadline" ]; do sleep 0.1; done
+    if active_group_running; then log "Suite processes remain active after SIGKILL; recovery is incomplete"; fi
+  fi
+  # Reap the suite once stopped; an uninterruptible process must not turn
+  # the bounded cancellation path into an infinite wait.
+  if ! active_group_running; then wait "$ACTIVE_PID" 2>/dev/null || true; fi
+  ACTIVE_PID=""
+}
+
 cancel() {
-  local signal_exit="$1" deadline grace="${DEVNET_CANCEL_GRACE_SECONDS:-300}"
+  local signal_exit="$1"
   INTERRUPTED=1
   # A second signal must not interrupt the bounded cleanup wait.
   trap '' INT TERM
-  if [ -n "$ACTIVE_PID" ]; then
-    case "$grace" in ''|*[!0-9]*) grace=300 ;; esac
-    { [ "$grace" -gt 0 ] && [ "$grace" -le 3600 ]; } 2>/dev/null || grace=300
-    log "Cancelling active suite; allowing up to ${grace}s for recovery cleanup"
-    kill -TERM -- "-$ACTIVE_PID" 2>/dev/null || true
-    deadline=$(( $(date +%s) + 10#$grace ))
-    while active_group_running && [ "$(date +%s)" -lt "$deadline" ]; do sleep 0.1; done
-    if active_group_running; then
-      log "Cleanup grace expired; killing remaining suite processes"
-      kill -KILL -- "-$ACTIVE_PID" 2>/dev/null || true
-      deadline=$(( $(date +%s) + 2 ))
-      while active_group_running && [ "$(date +%s)" -lt "$deadline" ]; do sleep 0.1; done
-      if active_group_running; then log "Suite processes remain active after SIGKILL; recovery is incomplete"; fi
-    fi
-    # Reap the suite once stopped; an uninterruptible process must not turn
-    # the bounded cancellation path into an infinite wait.
-    if ! active_group_running; then wait "$ACTIVE_PID" 2>/dev/null || true; fi
-    ACTIVE_PID=""
-  fi
+  if [ -n "$ACTIVE_PID" ]; then stop_active; fi
   exit "$signal_exit"
 }
 
@@ -185,8 +197,11 @@ HARDHAT_PORT="${HARDHAT_PORT:-8545}"
 API_PORT_BASE="${API_PORT_BASE:-9201}"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 
-if ! curl -sf "http://127.0.0.1:$HARDHAT_PORT" -X POST -H "Content-Type: application/json" \
-   -d '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' > /dev/null 2>&1; then
+chain_answers() {
+  curl -sf --max-time 10 "http://127.0.0.1:$HARDHAT_PORT" -X POST -H "Content-Type: application/json" \
+    -d '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' > /dev/null 2>&1
+}
+if ! chain_answers; then
   log "FATAL: Hardhat not responding on :$HARDHAT_PORT — start the devnet first ($REPO_ROOT/scripts/devnet.sh start)"
   exit 2
 fi
@@ -223,7 +238,7 @@ export DKG_AUTH="$AUTH"
 log "Devnet is up — all $NUM_NODES nodes healthy. Results dir: $RESULTS"
 
 
-# register <id> <group> <file> <command> [<id of the suite it needs>]
+# register <id> <group> <file> <command> <limit in seconds> [<id of the suite it needs>]
 register() {
   SUITE_IDS+=("$1")
   SUITE_GROUPS+=("$2")
@@ -233,7 +248,8 @@ register() {
   SUITE_LOGS+=("")
   SUITE_ELAPSEDS+=("0")
   SUITE_NOTES+=("")
-  SUITE_NEEDS+=("${5:-}")
+  case "${SUITE_LIMIT_SECONDS:-}" in ''|*[!0-9]*) SUITE_LIMITS+=("$5") ;; *) SUITE_LIMITS+=("$SUITE_LIMIT_SECONDS") ;; esac
+  SUITE_NEEDS+=("${6:-}")
 }
 
 # The result of a suite by its id; empty when it is not registered.
@@ -249,7 +265,7 @@ result_of() {
 # answered before the suite and still doesn't after NODE_HEALTH_WAIT_SEC is
 # this suite's; one that was down already is only noted.
 check_nodes() {
-  local idx="$1" before="$DOWN_NODES" deadline node fresh
+  local idx="$1" before="$DOWN_NODES" deadline node fresh note="${SUITE_NOTES[$1]}"
   deadline=$(( $(date +%s) + ${NODE_HEALTH_WAIT_SEC:-60} ))
   while :; do
     DOWN_NODES=$(nodes_down)
@@ -260,12 +276,13 @@ check_nodes() {
     [ -n "$fresh" ] && [ "$(date +%s)" -lt "$deadline" ] || break
     sleep 2
   done
+  LEFT_DOWN="$fresh"
   [ -n "$DOWN_NODES" ] || return 0
   if [ -n "$fresh" ]; then
-    SUITE_NOTES[$idx]="left down:$fresh"
+    SUITE_NOTES[$idx]="${note:+$note; }left down:$fresh"
     [ "${SUITE_RESULTS[$idx]}" != PASS ] || SUITE_RESULTS[$idx]="FAIL:NODE_DOWN"
   else
-    SUITE_NOTES[$idx]="ran while down:$DOWN_NODES"
+    SUITE_NOTES[$idx]="${note:+$note; }ran while down:$DOWN_NODES"
   fi
   log "NODES ${SUITE_IDS[$idx]} ${SUITE_NOTES[$idx]}"
 }
@@ -296,8 +313,8 @@ if ! SUITE_LIST=$(env REPO_ROOT="$REPO_ROOT" DEVNET_DIR="$DEVNET_DIR" API_PORT_B
   log "FATAL: cannot read the suites from devnet/suites.json"
   exit 2
 fi
-while IFS=$'\t' read -r id group file cmd needs; do
-  [ -z "$id" ] || register "$id" "$group" "$file" "$cmd" "$needs"
+while IFS=$'\t' read -r id group file cmd limit needs; do
+  [ -z "$id" ] || register "$id" "$group" "$file" "$cmd" "$limit" "$needs"
 done <<EOF
 $SUITE_LIST
 EOF
@@ -355,17 +372,47 @@ while [ "$i" -lt "${#SUITE_IDS[@]}" ]; do
   ( cd "$REPO_ROOT" && RESULTS_DIR="$RESULTS/parts/$id" bash -c "$cmd" ) > "$logfile" 2>&1 &
   ACTIVE_PID=$!
   set +m
-  wait "$ACTIVE_PID"
-  ec=$?
-  ACTIVE_PID=""
+  # macOS has no `timeout`, so look every second whether the suite still runs.
+  # Bash reaps it as soon as it ends; the wait below still gives its exit code.
+  limit="${SUITE_LIMITS[$i]}"
+  timed_out=0
+  while kill -0 "$ACTIVE_PID" 2>/dev/null; do
+    if [ "$limit" -gt 0 ] && [ $(( $(date +%s) - suite_start )) -ge "$limit" ]; then timed_out=1; break; fi
+    if [ $(( $(date +%s) - suite_start )) -lt 3 ]; then sleep 0.1; else sleep 1; fi
+  done
+  if [ "$timed_out" -eq 1 ]; then
+    log "TIME LIMIT $id: still running after ${limit}s"
+    stop_active
+    ec=124
+  else
+    wait "$ACTIVE_PID"
+    ec=$?
+    ACTIVE_PID=""
+  fi
   suite_end=$(date +%s)
   elapsed=$((suite_end - suite_start))
   SUITE_ELAPSEDS[$i]="$elapsed"
 
-  if [ "$ec" -eq 0 ]; then SUITE_RESULTS[$i]="PASS"; else SUITE_RESULTS[$i]="FAIL:$ec"; fi
+  if [ "$timed_out" -eq 1 ]; then
+    SUITE_RESULTS[$i]="CANCELLED"
+    SUITE_NOTES[$i]="stopped at its time limit of $(( (limit + 59) / 60 )) min"
+  elif [ "$ec" -eq 0 ]; then SUITE_RESULTS[$i]="PASS"; else SUITE_RESULTS[$i]="FAIL:$ec"; fi
   check_nodes "$i"
   collect_warnings "$id"
-  if [ "${SUITE_RESULTS[$i]}" = PASS ]; then
+  if [ "$timed_out" -eq 1 ]; then
+    log "CANCELLED $id  (${elapsed}s) — ${SUITE_NOTES[$i]}"
+    log "  last 12 lines of $logfile:"
+    tail -n 12 "$logfile" 2>/dev/null | sed 's/^/      /' | tee -a "$RESULTS/orchestrator.log"
+    # Whatever it was in the middle of: the other suites need a whole network.
+    if [ -n "$LEFT_DOWN" ] || ! chain_answers; then
+      log "The network doesn't answer completely after $id was stopped — aborting"
+      break
+    fi
+    if [ "${FAIL_FAST:-0}" = "1" ]; then
+      log "FAIL_FAST=1 — aborting"
+      break
+    fi
+  elif [ "${SUITE_RESULTS[$i]}" = PASS ]; then
     log "PASS $id  (${elapsed}s)"
   elif [ "$ec" -eq 3 ] && [ "${EXIT3_SKIPS#* "$id" }" != "$EXIT3_SKIPS" ]; then
     SUITE_RESULTS[$i]="SKIPPED"
