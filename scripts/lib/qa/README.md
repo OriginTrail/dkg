@@ -234,7 +234,7 @@ only valid suite exit zeros remains PASS.
 The EXIT finalizer first turns RUNNING into CANCELLED and PENDING into NOT_RUN.
 `comprehensive-report.mjs` derives JSON, Markdown, console totals and the selection
 exit from that one finalized snapshot and `summarizeComprehensive`; the shell no
-longer maintains a second set of totals. Both reports include all six totals,
+longer maintains a second set of totals. Both reports include all totals,
 individual suite states, overall/selection outcomes, interruption and filters.
 
 After every suite the runner asks each node for its status. One that stopped
@@ -245,6 +245,13 @@ quotes each suite's WARN and NOT RUN lines, those of its parts' logs included
 (all of them are in warnings/<suite>.txt). A soak shorter than its default makes
 the run a partial one. A suite that needs another one's result is NOT_RUN, with
 the reason, when that one did not pass.
+
+A suite with `"exit3": "SKIPPED"` in `devnet/suites.json` ends with 3 when it could
+not test anything. That is recorded as SKIPPED, with the end of its log in the
+report: neither a pass nor a failure of the product. FAIL_FAST does not stop at it,
+and a run that has one is INCONCLUSIVE and exits non-zero. The table of the
+workflow shows it as not passed, too. Exit 3 of any other suite stays FAIL:3 (for
+the two aggregators it means three failed scripts).
 
 Suites run in separate Bash process groups. Cancellation sends SIGTERM to the
 active group, allows recovery/EXIT cleanup and its descendants to finish, then
@@ -304,6 +311,11 @@ gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
   `rc11-promote-finish` waits for the job that `rc11-promote-crash` interrupted. In
   the list the second one carries `after`. Asked for alone, it brings the first one
   along. With `needs` as well, it is reported as not run when the first one failed.
+- **The regression scripts share two networks**, one for the two that stop a store.
+  Most take less time than the start of a network. Asked for alone, a script brings
+  the first of its network along.
+- **The upgrade suite replaces its network** with one on the previous release. It
+  fetches that tag and builds it (about seven minutes) under `.devnet-versions/`.
 - **The network** has the settings of a release run: publisher on, the shipped RPC
   budget, managed Oxigraph on nodes 1-2, Blazegraph on 3-4, external Oxigraph on
   5-6. A suite can add settings of its own (`network`), which the table doesn't

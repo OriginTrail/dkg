@@ -48,21 +48,25 @@ test('every suite of the list can run: its file exists, its command is complete,
   assert.throws(() => suiteCommand(suites.find(({ id }) => id === 'devnet-soak-rs'), { REPO_ROOT: '/r' }), /needs SOAK_RS_SECONDS/);
 });
 
-test('a local run without switches takes the 17 comprehensive suites and none of the extras', () => {
+test('a local run without switches takes the 32 comprehensive suites and none of the extras', () => {
   const ids = selectSuites(suites, {}).map(({ id }) => id);
-  assert.equal(ids.length, 17);
+  assert.equal(ids.length, 32);
   assert.ok(suites.filter(({ id }) => ids.includes(id)).every(({ extra }) => !extra));
   // SKIP_RFC49 has always worked with any value, the other switches with 1 only.
-  assert.equal(selectSuites(suites, { SKIP_RFC49: '0', SKIP_PROBES: '0' }).length, 16);
-  assert.equal(selectSuites(suites, { SKIP_PROBES: '1' }).length, 14);
+  assert.equal(selectSuites(suites, { SKIP_RFC49: '0', SKIP_PROBES: '0' }).length, 31);
+  assert.equal(selectSuites(suites, { SKIP_PROBES: '1' }).length, 29);
   assert.deepEqual(selectSuites(suites, { SOAK_ONLY: '1' }).map(({ group }) => group), ['soak', 'soak', 'soak']);
 });
 
-test('all suites: one network each, but a suite that reads the traces of another one shares its network', () => {
+test('all suites: one network each, but a suite with `after` shares the one of the suite it names', () => {
   const jobs = planJobs(suites);
   assert.deepEqual(jobs.flatMap((job) => job.suites).sort(), suites.map(({ id }) => id).sort());
-  assert.deepEqual(jobs.filter((job) => job.suites.length > 1).map((job) => job.suites),
-    [['rc11-promote-crash', 'rc11-promote-finish']]);
+  const shared = jobs.filter((job) => job.suites.length > 1).map((job) => job.suites);
+  assert.ok(shared.some((ids) => ids.join(' ') === 'rc11-promote-crash rc11-promote-finish'));
+  // The regression scripts share two networks, in the order of the list.
+  const regressions = suites.filter(({ group }) => group === 'regression').map(({ id }) => id);
+  assert.deepEqual(shared.filter(([first]) => regressions.includes(first)).sort((a, b) => a.length - b.length), [regressions.slice(0, 2), regressions.slice(2)]);
+  assert.ok(jobs.some((job) => job.suites.join() === 'upgrade-from-previous-release'), 'the upgrade has a network of its own');
   assert.deepEqual(jobs.map(({ minutes }) => minutes), jobs.map(({ minutes }) => minutes).sort((a, b) => b - a), 'the longest first');
   assert.ok(jobs.every((job) => !job.advisory), 'started by hand, every suite has to pass');
   for (const job of planJobs(suites, { inARow: true })) {
@@ -181,8 +185,10 @@ test('the table has a row for every planned suite, and only a full set of passes
   assert.match(table, /\*\*FAIL \(exit 1\)\*\*; attempt 2/);
   assert.match(table, /\| c \| b \| \*\*no result from the job\*\*/);
   assert.ok(table.includes('| a | 1 of 2 |'), 'a flake shows');
+  const skipping = summarizeRun([jobs[0]], [passing('a-1', [], { suites: [{ id: 'a', result: 'SKIPPED', seconds: 1 }] })], COMMIT);
+  assert.match(runTable(skipping), /\*\*SKIPPED \(could not test anything\)\*\*/);
 
-  for (const result of ['FAIL:3', 'CANCELLED', 'NOT_RUN', 'MISSING', 'RUNNING']) {
+  for (const result of ['FAIL:3', 'SKIPPED', 'CANCELLED', 'NOT_RUN', 'MISSING', 'RUNNING']) {
     assert.equal(summarizeRun([jobs[0]], [passing('a-1', [], { suites: [{ id: 'a', result, seconds: 1 }] })], COMMIT).passed, false, result);
   }
   assert.equal(summarizeRun([jobs[0]], [passing('a-1', ['a'], { commit: 'b'.repeat(40) })], COMMIT).passed, false, 'another commit');

@@ -76,6 +76,10 @@ DEVNET_ENABLE_PUBLISHER=1 ./scripts/devnet.sh start 6
 
 Keep the generated devnet report with the release notes. If this gate fails, fix `main` through PR review and rerun the gate before tagging.
 
+The run ends with the regression scripts and the upgrade suite (`scripts/devnet-test-upgrade.sh`). The upgrade suite replaces the devnet with one on the previous release (`DEVNET_UPGRADE_FROM`, by default the newest release tag that is not above the workspace version), writes through it on every store, restarts every node on this checkout's build with the same data, and requires that the network still serves what it held and can publish and receive again. It needs Docker, and the first run on a tag builds that tag once under `.devnet-versions/`.
+
+A suite that could not test anything is reported as `SKIPPED` and the run as `INCONCLUSIVE`. That is not a pass: remove the cause (for example a devnet started without `DEVNET_ENABLE_PUBLISHER=1`) and run the gate again.
+
 The workflow "Network tests" runs the same suites side by side on GitHub's machines, for an earlier answer or to repeat a single suite (see [`scripts/lib/qa/README.md`](./scripts/lib/qa/README.md#side-by-side-on-githubs-machines)). It does not replace this gate.
 
 ## 5) Canary tagging workflow
