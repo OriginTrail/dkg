@@ -10,6 +10,7 @@ import {
 import { emptyImplicitGroupSolution } from '../src/sparql-empty-aggregate.js';
 
 const CG = 'empty-aggregate-parity';
+const BOUNDED_UNBOUND_COUNT = 'SELECT (COUNT(?unbound) AS ?n) WHERE { ?s <urn:example:status> ?o } LIMIT 2';
 const ZERO = '"0"^^<http://www.w3.org/2001/XMLSchema#integer>';
 
 /**
@@ -19,6 +20,7 @@ const ZERO = '"0"^^<http://www.w3.org/2001/XMLSchema#integer>';
  * "no rows", and the ones next to them that must keep it.
  */
 const AGGREGATE_ONLY = [
+  BOUNDED_UNBOUND_COUNT,
   'SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }',
   'SELECT (COUNT(*) AS ?cnt) { ?s ?p ?o }',
   'select (count(distinct ?s) as ?subjects) where { ?s ?p ?o }',
@@ -248,6 +250,8 @@ describe('the empty answer of a SELECT that only aggregates', () => {
     const executed = vi.spyOn(store, 'query');
     const beforeAnyGraph = await engine.query(count, workingMemory);
     expect(beforeAnyGraph).toEqual({ bindings: [{ cnt: ZERO }] });
+    // The bounded Hub probe also needs one typed row with no candidate graphs.
+    expect(await engine.query(BOUNDED_UNBOUND_COUNT, workingMemory)).toEqual({ bindings: [{ n: ZERO }] });
     expect(countsExecuted()).toBe(0);
 
     // The same view over one draft runs the query, and counts in the same shape.
