@@ -237,6 +237,15 @@ exit from that one finalized snapshot and `summarizeComprehensive`; the shell no
 longer maintains a second set of totals. Both reports include all six totals,
 individual suite states, overall/selection outcomes, interruption and filters.
 
+After every suite the runner asks each node for its status. One that stopped
+answering during the suite, and still doesn't after NODE_HEALTH_WAIT_SEC (60),
+is named with that suite, whose result becomes FAIL:NODE_DOWN if it had passed;
+later suites only get the note that they ran without it. REPORT.md counts and
+quotes each suite's WARN and NOT RUN lines, those of its parts' logs included
+(all of them are in warnings/<suite>.txt). A soak shorter than its default makes
+the run a partial one. A suite that needs another one's result is NOT_RUN, with
+the reason, when that one did not pass.
+
 Suites run in separate Bash process groups. Cancellation sends SIGTERM to the
 active group, allows recovery/EXIT cleanup and its descendants to finish, then
 reaps the suite before finalizing the reports. The grace defaults to 300 seconds to allow RFC49’s sequential restart/health

@@ -23,14 +23,16 @@ function setup(t, { missing = [], fail = {}, first = 'exit 0' } = {}) {
   mkdirSync(join(dir, '.devnet/node1'), { recursive: true });
   writeFileSync(join(dir, '.devnet/node1/auth.token'), 'fixture-only');
   mkdirSync(join(dir, 'bin'));
-  writeFileSync(join(dir, 'bin/curl'), '#!/bin/bash\ncase "$*" in *http_code*) printf 200;; *) printf \'{"peerId":"fixture"}\';; esac\n', { mode: 0o755 });
+  // A node whose number is in down-nodes doesn't answer.
+  writeFileSync(join(dir, 'bin/curl'), '#!/bin/bash\ncase "$*" in *http_code*) all="$*"; port="${all##*127.0.0.1:}"; if grep -qx "$((${port%%/*} - 9200))" "$FIXTURE_DOWN" 2>/dev/null; then printf 000; exit 7; fi; printf 200;; *) printf \'{"peerId":"fixture"}\';; esac\n', { mode: 0o755 });
   for (const file of suiteFiles) if (!missing.includes(file)) writeFileSync(join(dir, 'scripts', file),
     `#!/bin/bash\n${file === suiteFiles[0] ? first : `exit ${fail[file] ?? 0}`}\n`, { mode: 0o755 });
   return dir;
 }
 function launch(dir, overrides = {}) {
-  const env = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, RESULTS_DIR: join(dir, 'results'), NUM_NODES: '1' };
-  for (const key of ['SOAK_ONLY', 'SKIP_SOAK', 'SKIP_UI', 'SKIP_PROBES', 'SKIP_RFC38_EXTRAS', 'SKIP_RFC49', 'FAIL_FAST', 'DEVNET_DIR']) delete env[key];
+  const env = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, RESULTS_DIR: join(dir, 'results'), NUM_NODES: '1', NODE_HEALTH_WAIT_SEC: '0', FIXTURE_DOWN: join(dir, 'down-nodes') };
+  for (const key of ['SOAK_ONLY', 'SKIP_SOAK', 'SKIP_UI', 'SKIP_PROBES', 'SKIP_RFC38_EXTRAS', 'SKIP_RFC49', 'FAIL_FAST', 'DEVNET_DIR', 'API_PORT_BASE',
+    'SOAK_RS_SECONDS', 'SOAK_SWM_CYCLES', 'SOAK_SWM_SETTLE_S', 'SOAK_LIBP2P_CYCLES', 'SOAK_SKIP_RESTART']) delete env[key];
   const child = spawn('bash', [join(dir, 'scripts/devnet-comprehensive.sh')], { env: { ...env, ...overrides } });
   let stdout = '', stderr = '';
   child.stdout.on('data', c => stdout += c); child.stderr.on('data', c => stderr += c);
@@ -50,6 +52,8 @@ function matchingReports(dir) {
 
 // A Node script with a shebang; the orchestrator runs it by its path, so a bash stub stands in for it.
 suiteFiles.push('devnet-test-issue-3251-member-sharing.mjs');
+// The promote-crash suite is registered twice, once for each of its phases.
+const SUITE_COUNT = suiteFiles.length + 1;
 
 test('the issue-3251 suite has one entry, after the rfc38 extras and before the rc.12 probes', async t => {
   // A run that stops at its first suite lists every later suite as NOT_RUN, with its command.
@@ -61,7 +65,7 @@ test('the issue-3251 suite has one entry, after the rfc38 extras and before the 
     [['issue-3251-member-sharing', join(dir, 'scripts', 'devnet-test-issue-3251-member-sharing.mjs')]]);
   const at = suites.indexOf(entries[0]);
   // Before the probes: one of them adds a node 7 of its own.
-  assert.equal(suites[at - 1].group, 'rfc38-extras');
+  assert.equal(suites[at - 1].id, 'rc11-promote-finish');
   assert.equal(suites[at + 1].group, 'rc12-probes');
   // Not optional: no SKIP_* switch removes it from a run that reaches it.
   const partial = setup(t, { first: 'exit 1' });
@@ -120,9 +124,9 @@ test('complete valid run succeeds and snapshots every registered suite before ex
   assert.equal(result.status, 0, result.stderr);
   const receipt = matchingReports(dir);
   assert.equal(receipt.outcome, 'PASS'); assert.equal(receipt.completeSuccess, true);
-  assert.equal(receipt.totals.pass, suiteFiles.length);
+  assert.equal(receipt.totals.pass, SUITE_COUNT);
   const plan = JSON.parse(readFileSync(join(dir, 'results/PLAN.json'), 'utf8'));
-  assert.equal(plan.suites.length, suiteFiles.length);
+  assert.equal(plan.suites.length, SUITE_COUNT);
   assert.ok(plan.suites.every(s => s.result === 'PENDING'));
 });
 
@@ -130,10 +134,70 @@ test('missing-only run is incomplete and nonzero', async t => {
   const dir = setup(t, { missing: suiteFiles });
   const result = await launch(dir).done;
   const receipt = matchingReports(dir);
-  assert.equal(receipt.totals.missing, suiteFiles.length);
+  // The second phase of the promote-crash suite is not run, because its first one is missing.
+  assert.equal(receipt.totals.missing, SUITE_COUNT - 1); assert.equal(receipt.totals.unfinished, 1);
   assert.equal(result.status, 1, `MISSING=${receipt.totals.missing}, PASS=${receipt.totals.pass}, FAIL=${receipt.totals.fail}: missing-only run must block success`);
   assert.equal(receipt.outcome, 'INCONCLUSIVE'); assert.equal(receipt.totals.executed, 0);
-  assert.equal(receipt.totals.missing, suiteFiles.length);
+});
+
+test('the promote-crash suite finishes after the rfc38 extras, and not without its start', async t => {
+  const file = 'devnet-test-rc11-promote-crash-recovery.sh';
+  const dir = setup(t);
+  // It fails for any argument but its own two, and records them.
+  writeFileSync(join(dir, 'scripts', file), `#!/bin/bash\necho "$*" >> "${join(dir, 'phases')}"\ncase "$*" in start|finish) exit 0;; esac\nexit 9\n`, { mode: 0o755 });
+  assert.equal((await launch(dir, { SKIP_SOAK: '1' }).done).status, 0);
+  assert.equal(readFileSync(join(dir, 'phases'), 'utf8'), 'start\nfinish\n');
+  const suites = matchingReports(dir).suites;
+  assert.deepEqual(suites.filter(s => s.id.startsWith('rc11-promote')).map(s => [s.id, s.result]), [['rc11-promote-crash', 'PASS'], ['rc11-promote-finish', 'PASS']]);
+  assert.equal(suites[suites.findIndex(s => s.id === 'rc11-promote-finish') - 1].id, 'rfc38-all');
+
+  for (const [options, ended] of [[{ fail: { [file]: 1 } }, 'FAIL:1'], [{ missing: [file] }, 'MISSING']]) {
+    const broken = setup(t, options);
+    const result = await launch(broken, { SKIP_SOAK: '1', SKIP_RFC38_EXTRAS: '1' }).done;
+    assert.equal(result.status, 1);
+    const finish = matchingReports(broken).suites.find(s => s.id === 'rc11-promote-finish');
+    assert.deepEqual([finish.result, finish.note], ['NOT_RUN', `not run: needs rc11-promote-crash, which ended ${ended}`]);
+    assert.match(result.stdout, /NOT RUN {2}rc11-promote-finish: needs rc11-promote-crash/);
+  }
+});
+
+test('a soak shorter than its default makes the run a partial one', async t => {
+  for (const [setting, value] of [['SOAK_RS_SECONDS', '60'], ['SOAK_SWM_SETTLE_S', '10'], ['SOAK_SKIP_RESTART', '1']]) {
+    const dir = setup(t);
+    const result = await launch(dir, { [setting]: value }).done;
+    assert.equal(result.status, 0, result.stderr);
+    const receipt = matchingReports(dir);
+    assert.deepEqual([receipt.outcome, receipt.selectionOutcome, receipt.filters], ['INCONCLUSIVE', 'PASS', [`${setting}=${value}`]]);
+  }
+  const longer = setup(t);
+  await launch(longer, { SOAK_RS_SECONDS: '3600', SOAK_SKIP_RESTART: '0' }).done;
+  assert.equal(matchingReports(longer).outcome, 'PASS');
+});
+
+test('a node that is down after a suite is named with that suite, and only with that one', async t => {
+  const dir = setup(t);
+  writeFileSync(join(dir, 'scripts', suiteFiles[1]), `#!/bin/bash\necho 3 > "$FIXTURE_DOWN"\n`, { mode: 0o755 });
+  const result = await launch(dir, { SKIP_SOAK: '1', NUM_NODES: '4' }).done;
+  assert.equal(result.status, 1);
+  const [before, culprit, after] = matchingReports(dir).suites;
+  assert.deepEqual([before.result, before.note], ['PASS', '']);
+  assert.deepEqual([culprit.result, culprit.note], ['FAIL:NODE_DOWN', 'left down: node3']);
+  assert.deepEqual([after.result, after.note], ['PASS', 'ran while down: node3']);
+  assert.equal(matchingReports(dir).totals.fail, 1);
+  assert.match(result.stdout, /NODES devnet-full-sweep left down: node3/);
+  assert.match(readFileSync(join(dir, 'results/REPORT.md'), 'utf8'), /`devnet-full-sweep` .* left down: node3 /);
+});
+
+test('the report lists the warnings of every suite, its parts\' logs included, and no counts', async t => {
+  const dir = setup(t, { first: `echo "WARN: 0"; echo "  [WARN] slow node"; echo "NOT RUN: a restart"; echo "a warning in words"
+echo "[part] WARN: 5 ciphertexts missing" > "$RESULTS_DIR/part.log"; echo "WARNINGS=3" >> "$RESULTS_DIR/part.log"` });
+  assert.equal((await launch(dir, { SKIP_SOAK: '1' }).done).status, 0);
+  const [first, ...others] = matchingReports(dir).suites;
+  assert.deepEqual([...first.warnings].sort(), ['part.log:[part] WARN: 5 ciphertexts missing', 'v10-rc-validation.log:  [WARN] slow node', 'v10-rc-validation.log:NOT RUN: a restart']);
+  assert.ok(others.every(s => s.warnings.length === 0));
+  const markdown = readFileSync(join(dir, 'results/REPORT.md'), 'utf8');
+  assert.match(markdown, /### v10-rc-validation: 3\n\n```\n/);
+  assert.match(markdown, /\[WARN\] slow node/);
 });
 
 test('empty filtered run never succeeds', async t => {

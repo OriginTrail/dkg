@@ -310,5 +310,6 @@ md.push("");
 fs.writeFileSync(out.FINDINGS, md.join("\n"));
 console.log(JSON.stringify({ok: ok.length, warn: warn.length, fail: fail.length, notRun: notRun.length}));
 for (const x of fail) console.log("FAIL " + x);
+for (const x of warn) console.log("WARN " + x);
 for (const x of notRun) console.log("NOT RUN " + x);
 process.exit(fail.length > 0 ? 1 : 0);

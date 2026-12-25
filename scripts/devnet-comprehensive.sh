@@ -36,6 +36,13 @@
 #   SOAK_RS_SECONDS     length of the devnet-soak-rs run (default 1800)
 #   SOAK_LIBP2P_CYCLES  libp2p-soak cycle count (default 5; each cycle ~60s)
 #   SOAK_SWM_CYCLES     swm-soak cycle count (default 10)
+#   NODE_HEALTH_WAIT_SEC  how long a node may take to answer after a suite
+#                       (default 60) before that suite is said to have left it down
+#
+# A run with a SKIP_ flag, SOAK_ONLY, or a soak shorter than its default is a
+# partial one: useful, but never a complete success (REPORT.json's outcome).
+# REPORT.md lists the warnings and the NOT RUN lines of every suite. A suite
+# that passes but leaves a node down gets the result FAIL:NODE_DOWN.
 
 set -u
 
@@ -58,6 +65,9 @@ SUITE_GROUPS=()
 SUITE_RESULTS=()
 SUITE_LOGS=()
 SUITE_ELAPSEDS=()
+SUITE_NOTES=()
+SUITE_NEEDS=()
+DOWN_NODES=""
 
 START=$(date +%s)
 PARTIAL=0
@@ -72,13 +82,27 @@ for flag in SKIP_RFC49 SKIP_RFC38_EXTRAS SKIP_PROBES SKIP_UI SKIP_SOAK SOAK_ONLY
     FILTERS="${FILTERS}${FILTERS:+,}$flag=$value"
   fi
 done
+# A soak shortened below its default checks less than a release run promises.
+SOAK_LIBP2P_CYCLES="${SOAK_LIBP2P_CYCLES:-5}"
+SOAK_SWM_CYCLES="${SOAK_SWM_CYCLES:-10}"
+SOAK_RS_SECONDS="${SOAK_RS_SECONDS:-1800}"
+for setting in "SOAK_LIBP2P_CYCLES $SOAK_LIBP2P_CYCLES 5" "SOAK_SWM_CYCLES $SOAK_SWM_CYCLES 10" \
+    "SOAK_SWM_SETTLE_S ${SOAK_SWM_SETTLE_S:-300} 300" "SOAK_RS_SECONDS $SOAK_RS_SECONDS 1800" \
+    "SOAK_SKIP_RESTART $((1 - ${SOAK_SKIP_RESTART:-0})) 1"; do
+  read -r name value default <<< "$setting"
+  if ! [ "$value" -ge "$default" ] 2>/dev/null; then
+    PARTIAL=1
+    [ "$name" != SOAK_SKIP_RESTART ] || value=1
+    FILTERS="${FILTERS}${FILTERS:+,}$name=$value"
+  fi
+done
 
 write_report() {
   local destination="$1" phase="$2" idx=0
   {
     while [ "$idx" -lt "${#SUITE_IDS[@]}" ]; do
-      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${SUITE_IDS[$idx]}" "${SUITE_GROUPS[$idx]}" \
-        "${SUITE_RESULTS[$idx]}" "${SUITE_ELAPSEDS[$idx]}" "${SUITE_LOGS[$idx]}" "${SUITE_CMDS[$idx]}"
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${SUITE_IDS[$idx]}" "${SUITE_GROUPS[$idx]}" \
+        "${SUITE_RESULTS[$idx]}" "${SUITE_ELAPSEDS[$idx]}" "${SUITE_LOGS[$idx]}" "${SUITE_CMDS[$idx]}" "${SUITE_NOTES[$idx]}"
       idx=$((idx + 1))
     done
   } | node "$REPO_ROOT/scripts/lib/qa/comprehensive-report.mjs" "$destination" \
@@ -167,15 +191,16 @@ fi
 # overnight. Check every node we'll actually exercise so triage time isn't
 # wasted on "test broke" when the truth is "devnet broke".
 NUM_NODES="${NUM_NODES:-6}"
-DOWN_NODES=""
-for n in $(seq 1 "$NUM_NODES"); do
-  port=$((API_PORT_BASE + n - 1))
-  code=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $AUTH" \
-    "http://127.0.0.1:$port/api/status" 2>/dev/null || echo "000")
-  if [ "$code" != "200" ]; then
-    DOWN_NODES="${DOWN_NODES} node${n}(port=$port,http=$code)"
-  fi
-done
+# The nodes that don't answer, as " node3 node5".
+nodes_down() {
+  local n code
+  for n in $(seq 1 "$NUM_NODES"); do
+    code=$(curl -s -o /dev/null --max-time 10 -w "%{http_code}" -H "Authorization: Bearer $AUTH" \
+      "http://127.0.0.1:$((API_PORT_BASE + n - 1))/api/status" 2>/dev/null)
+    [ "$code" = "200" ] || printf ' node%s' "$n"
+  done
+}
+DOWN_NODES=$(nodes_down)
 if [ -n "$DOWN_NODES" ]; then
   log "FATAL: not all $NUM_NODES nodes are reachable. Down:${DOWN_NODES}"
   log "Hint: ./scripts/devnet.sh stop && ./scripts/devnet.sh start"
@@ -185,13 +210,63 @@ export DKG_AUTH="$AUTH"
 log "Devnet is up — all $NUM_NODES nodes healthy. Results dir: $RESULTS"
 
 
+# register <id> <group> <command> [<id of the suite it needs>]. The command may
+# have arguments. A suite whose needed one did not pass is not run.
 register() {
+  if [ "${SOAK_ONLY:-0}" = 1 ] && [ "$2" != soak ]; then return 0; fi
   SUITE_IDS+=("$1")
   SUITE_GROUPS+=("$2")
   SUITE_CMDS+=("$3")
   SUITE_RESULTS+=("PENDING")
   SUITE_LOGS+=("")
   SUITE_ELAPSEDS+=("0")
+  SUITE_NOTES+=("")
+  SUITE_NEEDS+=("${4:-}")
+}
+
+# The result of a suite by its id; empty when it is not registered.
+result_of() {
+  local idx=0
+  while [ "$idx" -lt "${#SUITE_IDS[@]}" ]; do
+    if [ "${SUITE_IDS[$idx]}" = "$1" ]; then echo "${SUITE_RESULTS[$idx]}"; return 0; fi
+    idx=$((idx + 1))
+  done
+}
+
+# check_nodes <index>: after a suite, which nodes don't answer? A node that
+# answered before the suite and still doesn't after NODE_HEALTH_WAIT_SEC is
+# this suite's; one that was down already is only noted.
+check_nodes() {
+  local idx="$1" before="$DOWN_NODES" deadline node fresh
+  deadline=$(( $(date +%s) + ${NODE_HEALTH_WAIT_SEC:-60} ))
+  while :; do
+    DOWN_NODES=$(nodes_down)
+    fresh=""
+    for node in $DOWN_NODES; do
+      case "$before " in *" $node "*) ;; *) fresh="$fresh $node" ;; esac
+    done
+    [ -n "$fresh" ] && [ "$(date +%s)" -lt "$deadline" ] || break
+    sleep 2
+  done
+  [ -n "$DOWN_NODES" ] || return 0
+  if [ -n "$fresh" ]; then
+    SUITE_NOTES[$idx]="left down:$fresh"
+    [ "${SUITE_RESULTS[$idx]}" != PASS ] || SUITE_RESULTS[$idx]="FAIL:NODE_DOWN"
+  else
+    SUITE_NOTES[$idx]="ran while down:$DOWN_NODES"
+  fi
+  log "NODES ${SUITE_IDS[$idx]} ${SUITE_NOTES[$idx]}"
+}
+
+# collect_warnings <id>: every warning and NOT RUN line of the suite's log and
+# of the logs that its parts wrote beside it. Counts such as "WARN: 0" are not
+# warnings.
+collect_warnings() {
+  mkdir -p "$RESULTS/warnings"
+  ( cd "$RESULTS" && find . -maxdepth 1 -name '*.log' ! -name orchestrator.log \
+      \( -name "$1.log" -o -newer .suite-start \) \
+      -exec grep -HE '(^|[^[:alnum:]_])(WARN(ING)?|NOT RUN)([^[:alnum:]_]|$)|⚠' {} + 2>/dev/null \
+      | grep -vE 'WARN(ING)?S? *[:=] *[0-9]+ *($|[^[:alnum:] ]|[A-Z]+ *[:=])' | sed 's#^\./##' ) > "$RESULTS/warnings/$1.txt"
 }
 
 # Group: smoke
@@ -206,14 +281,17 @@ register "devnet-full-sweep"   "sweep" "$REPO_ROOT/scripts/_devnet-full-sweep.sh
 # is exercised by the comprehensive run. Gate off with SKIP_RFC49=1.
 [ -n "${SKIP_RFC49:-}" ] || register "rfc49-catalog" "cutover" "$REPO_ROOT/scripts/devnet-test-rfc49-catalog-sampling.sh"
 
-# Group: rc11 recovery
-register "rc11-promote-crash"  "rc11-recovery" "$REPO_ROOT/scripts/devnet-test-rc11-promote-crash-recovery.sh"
+# Group: rc11 recovery. An interrupted share is taken over once its 15-minute
+# lease has ended, so the crash suite has a second phase further down: the
+# suites in between use up the wait.
+register "rc11-promote-crash"  "rc11-recovery" "$REPO_ROOT/scripts/devnet-test-rc11-promote-crash-recovery.sh start"
 register "rc11-shutdown-mid"   "rc11-recovery" "$REPO_ROOT/scripts/devnet-test-rc11-shutdown-mid-publish.sh"
 
 # Group: rfc38 extras (the all-aggregator runs lu5/lu5-pub/lu7/lu8/lu9/lu10/e2e/xcg/mm/scale/lj)
 if [ "${SKIP_RFC38_EXTRAS:-0}" != "1" ]; then
   register "rfc38-all" "rfc38-extras" "$REPO_ROOT/scripts/devnet-test-rfc38-all.sh"
 fi
+register "rc11-promote-finish" "rc11-recovery" "$REPO_ROOT/scripts/devnet-test-rc11-promote-crash-recovery.sh finish" rc11-promote-crash
 
 # Group: issue-3251 — in a context graph whose members reach only its owner
 # (through a relay; no link between the members, no Core carrying the graph),
@@ -255,9 +333,6 @@ if [ "${SKIP_SOAK:-0}" != "1" ]; then
   SOAK_RECIPIENT_PEER=$(curl -sf -H "Authorization: Bearer $AUTH" \
     "http://127.0.0.1:$((API_PORT_BASE + 1))/api/status" 2>/dev/null \
     | python3 -c "import sys,json;print(json.load(sys.stdin).get('peerId',''))" 2>/dev/null || echo "")
-  SOAK_LIBP2P_CYCLES="${SOAK_LIBP2P_CYCLES:-5}"
-  SOAK_SWM_CYCLES="${SOAK_SWM_CYCLES:-10}"
-  SOAK_RS_SECONDS="${SOAK_RS_SECONDS:-1800}"
 
   register "libp2p-soak-short" "soak" \
     "env DKG_HOME=$DEVNET_DIR/node1 API=http://127.0.0.1:$API_PORT_BASE RECIPIENT_API=http://127.0.0.1:$((API_PORT_BASE + 1)) RECIPIENT_AUTH_FILE=$DEVNET_DIR/node2/auth.token RECIPIENT_PEER_ID=$SOAK_RECIPIENT_PEER RECIPIENT=devnet-node-2 SENDER_TAG=rc12 TOTAL_CYCLES=$SOAK_LIBP2P_CYCLES INTERVAL_S=60 $REPO_ROOT/scripts/libp2p-soak-test.sh"
@@ -270,40 +345,6 @@ if [ "${SKIP_SOAK:-0}" != "1" ]; then
 
   register "devnet-soak-rs" "soak" \
     "$REPO_ROOT/scripts/devnet-soak-rs.sh 1 $SOAK_RS_SECONDS"
-fi
-
-# Apply SOAK_ONLY filter
-if [ "${SOAK_ONLY:-0}" = "1" ]; then
-  NEW_IDS=()
-  NEW_CMDS=()
-  NEW_GROUPS=()
-  NEW_RESULTS=()
-  NEW_LOGS=()
-  NEW_ELAPSEDS=()
-  i=0
-  while [ "$i" -lt "${#SUITE_IDS[@]}" ]; do
-    if [ "${SUITE_GROUPS[$i]}" = "soak" ]; then
-      NEW_IDS+=("${SUITE_IDS[$i]}")
-      NEW_CMDS+=("${SUITE_CMDS[$i]}")
-      NEW_GROUPS+=("${SUITE_GROUPS[$i]}")
-      NEW_RESULTS+=("PENDING")
-      NEW_LOGS+=("")
-      NEW_ELAPSEDS+=("0")
-    fi
-    i=$((i + 1))
-  done
-  # Bash 3.2 with nounset rejects expanding an empty array.
-  if [ "${#NEW_IDS[@]}" -eq 0 ]; then
-    SUITE_IDS=(); SUITE_CMDS=(); SUITE_GROUPS=()
-    SUITE_RESULTS=(); SUITE_LOGS=(); SUITE_ELAPSEDS=()
-  else
-    SUITE_IDS=("${NEW_IDS[@]}")
-    SUITE_CMDS=("${NEW_CMDS[@]}")
-    SUITE_GROUPS=("${NEW_GROUPS[@]}")
-    SUITE_RESULTS=("${NEW_RESULTS[@]}")
-    SUITE_LOGS=("${NEW_LOGS[@]}")
-    SUITE_ELAPSEDS=("${NEW_ELAPSEDS[@]}")
-  fi
 fi
 
 write_report "$RESULTS/PLAN.json" plan || exit 2
@@ -323,11 +364,21 @@ while [ "$i" -lt "${#SUITE_IDS[@]}" ]; do
   logfile="$RESULTS/${id}.log"
   SUITE_LOGS[$i]="$logfile"
 
-  # Extract the script path (last token in the command, possibly after env vars)
+  needed="${SUITE_NEEDS[$i]}"
+  if [ -n "$needed" ] && [ "$(result_of "$needed")" != PASS ]; then
+    needed_result=$(result_of "$needed")
+    SUITE_RESULTS[$i]="NOT_RUN"
+    SUITE_NOTES[$i]="not run: needs $needed, which ended ${needed_result:-unregistered}"
+    log "NOT RUN  $id: needs $needed, which ended ${needed_result:-unregistered}"
+    i=$((i + 1))
+    continue
+  fi
+
+  # Extract the script path (possibly after env vars, before arguments)
   bare_path=""
   for tok in $cmd; do
     case "$tok" in
-      *.sh) bare_path="$tok" ;;
+      *.sh|*.mjs) bare_path="$tok" ;;
     esac
   done
   [ -z "$bare_path" ] && bare_path=$(echo "$cmd" | awk '{print $NF}')
@@ -350,6 +401,7 @@ while [ "$i" -lt "${#SUITE_IDS[@]}" ]; do
   SUITE_RESULTS[$i]="RUNNING"
   write_report "$RESULTS/REPORT.json" running || true
   # Bash monitor mode assigns this job a separate process group (Bash 3.2).
+  touch "$RESULTS/.suite-start"
   set -m
   ( cd "$REPO_ROOT" && bash -c "$cmd" ) > "$logfile" 2>&1 &
   ACTIVE_PID=$!
@@ -361,12 +413,13 @@ while [ "$i" -lt "${#SUITE_IDS[@]}" ]; do
   elapsed=$((suite_end - suite_start))
   SUITE_ELAPSEDS[$i]="$elapsed"
 
-  if [ "$ec" -eq 0 ]; then
-    SUITE_RESULTS[$i]="PASS"
+  if [ "$ec" -eq 0 ]; then SUITE_RESULTS[$i]="PASS"; else SUITE_RESULTS[$i]="FAIL:$ec"; fi
+  check_nodes "$i"
+  collect_warnings "$id"
+  if [ "${SUITE_RESULTS[$i]}" = PASS ]; then
     log "PASS $id  (${elapsed}s)"
   else
-    SUITE_RESULTS[$i]="FAIL:$ec"
-    log "FAIL $id  (exit=$ec, ${elapsed}s)"
+    log "FAIL $id  (exit=$ec, ${elapsed}s)${SUITE_NOTES[$i]:+ — ${SUITE_NOTES[$i]}}"
     log "  last 12 lines of $logfile:"
     tail -n 12 "$logfile" 2>/dev/null | sed 's/^/      /' | tee -a "$RESULTS/orchestrator.log"
     if [ "${FAIL_FAST:-0}" = "1" ]; then

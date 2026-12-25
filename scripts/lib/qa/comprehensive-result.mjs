@@ -4,7 +4,7 @@ export function summarizeComprehensive(suites, { partial = false, interrupted = 
   const totals = { pass: 0, fail: 0, missing: 0, unfinished: 0, executed: 0, registered: suites.length };
   for (const suite of suites) {
     if (suite.result === 'PASS') { totals.pass++; totals.executed++; }
-    else if (/^FAIL:[0-9]+$/.test(suite.result)) { totals.fail++; totals.executed++; }
+    else if (/^FAIL:(?:[0-9]+|NODE_DOWN)$/.test(suite.result)) { totals.fail++; totals.executed++; }
     else if (suite.result === 'MISSING') totals.missing++;
     else totals.unfinished++;
   }
