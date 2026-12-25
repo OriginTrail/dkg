@@ -892,12 +892,12 @@ export function SubGraphTimeline({
   items,
   color,
   onSelectEntity,
-  scrollKey,
+  scrollKey, unread,
 }: {
   items: Array<{ entity: MemoryEntity; date: Date }>;
   color: string;
   onSelectEntity: (uri: string) => void;
-  scrollKey?: string;
+  scrollKey?: string; unread?: React.ReactElement;
 }) {
   const profile = useProjectProfileContext();
   const agents = useAgentsContext();
@@ -913,7 +913,7 @@ export function SubGraphTimeline({
   }, [items]);
 
   if (items.length === 0) {
-    return (
+    return unread ?? (
       <div className="v10-subgraph-timeline-empty" data-cg-scroll-key={scrollKey}>
         <EmptyState
           compact
@@ -1770,7 +1770,7 @@ export function SubGraphDetailView({
         {selectedTab === 'timeline' && timelinePredicate && (
           <div className="v10-layer-expand-body full-width">
             <SubGraphTimeline
-              items={timelineItems}
+              items={timelineItems} unread={unread}
               color={color}
               onSelectEntity={onSelectEntity}
               scrollKey={`subgraph:${slug}:timeline`}
