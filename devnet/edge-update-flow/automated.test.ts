@@ -105,7 +105,7 @@ describe('RFC-41 Bundle B — Edge npm-only update + rollback round-trip', () =>
       expect.stringContaining('autoUpdate on: the node updates itself and stays the same node'),
       expect.stringContaining('a newer version whose CLI does not answer is taken back'),
       expect.stringContaining('a newer version whose daemon does not start'),
-      expect.stringContaining('the node stops at the end'),
+      expect.stringContaining('the node stops at the end, its supervisor too'),
     ]);
     expect(stdout).toMatch(/\[edge-update\] PASS — Edge npm-only update \+ rollback round-trip/);
   });
