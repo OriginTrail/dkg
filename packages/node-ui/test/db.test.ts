@@ -280,6 +280,28 @@ describe('DashboardDB — operations', () => {
     expect(operation!.error_message).toBe('connection refused');
   });
 
+  const endings = {
+    completed: (operation_id: string) => db.completeOperation({ operation_id, duration_ms: 10, triple_count: 1 }),
+    failed: (operation_id: string) => db.failOperation({ operation_id, duration_ms: 20, error_message: 'refused' }),
+    cancelled: (operation_id: string) => db.cancelOperation({ operation_id, duration_ms: 30, error_message: 'left' }),
+  };
+  it.each([
+    ['completed', 'failed'],
+    ['completed', 'cancelled'],
+    ['failed', 'completed'],
+    ['failed', 'cancelled'],
+    ['cancelled', 'completed'],
+    ['cancelled', 'failed'],
+  ] as const)('an operation recorded as %s stays so when "%s" comes late', (first, late) => {
+    db.insertOperation({ operation_id: 'op-late', operation_name: 'publish', started_at: 1000 });
+    endings[first]('op-late');
+    const { operation: recorded } = db.getOperation('op-late');
+    expect(recorded!.status).toBe({ completed: 'success', failed: 'error', cancelled: 'cancelled' }[first]);
+
+    endings[late]('op-late');
+    expect(db.getOperation('op-late').operation).toEqual(recorded);
+  });
+
   it('filters operations by name and status', () => {
     db.insertOperation({ operation_id: 'a', operation_name: 'publish', started_at: 1000 });
     db.insertOperation({ operation_id: 'b', operation_name: 'query', started_at: 2000 });
