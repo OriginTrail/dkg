@@ -11,9 +11,12 @@
 //      version, and also what the former owner shares afterwards while the
 //      member is off: that comes with the former owner's catalog, in which the
 //      asset they gave away can't be renewed any more.
-//   3. With a treasury and a fee of 5% set, a publish that a wallet pays itself
+//   3. An update signed by the owner takes the version number of a share that
+//      waits under the asset's name. The name can then be used for the next
+//      version, and that one reaches a third node.
+//   4. With a treasury and a fee of 5% set, a publish that a wallet pays itself
 //      sends exactly that share of its cost to the treasury.
-//   4. A publish by a wallet of a conviction account costs that account the
+//   5. A publish by a wallet of a conviction account costs that account the
 //      price less its discount, and the wallet nothing.
 //
 // Publishing goes through an Edge none of whose wallets belongs to a conviction
@@ -56,12 +59,12 @@ const sent = async transaction => (await transaction).wait();
 const eventsOf = (receipt, from, name) => receipt.logs.filter(log => same(log.address, from.target))
   .map(log => from.interface.parseLog(log)).filter(event => event?.name === name).map(event => event.args);
 
-/** One new asset with one value, published through a node: its subject, its id and the receipt. */
+/** One new asset with one value, published through a node: its name, its subject, its id and the receipt. */
 async function publish(node, what, contextGraphId = GRAPH) {
   const name = `${what}-${stamp}`, subject = `urn:ownership:${name}`;
   const done = await publishOne({ client: await devnet.client(node), name, contextGraphId,
     quads: content(subject, 'first'), receipt: hash => minedTransaction(rpcUrl, hash) });
-  return { subject, contextGraphId, kaId: String(done.kaId), receipt: await provider.getTransactionReceipt(done.txHash) };
+  return { name, subject, contextGraphId, kaId: String(done.kaId), receipt: await provider.getTransactionReceipt(done.txHash) };
 }
 const content = (subject, value) => [{ subject, predicate: 'http://schema.org/name', object: JSON.stringify(value), graph: '' }];
 
@@ -190,6 +193,29 @@ async function privateGraph(curator, member) {
   });
 }
 
+/** The update goes to the API with the asset's number, while a share of the next version waits under the asset's name. */
+async function updateBesideShare(node) {
+  const asset = await publish(node, 'named'), { name, subject, contextGraphId } = asset;
+  const client = await devnet.client(node), next = value => ({ client, name, contextGraphId, quads: content(subject, value) });
+  const updated = await check('an update takes the version number of a share that waits under the name of the asset', async () => {
+    // pull-from opens the published asset; discard drops the copied triples, so the new draft holds the new one only.
+    for (const [verb, options] of [['pull-from', { layer: 'vm', onConflict: 'replace' }], ['discard', {}]]) {
+      const answer = await devnet.settled(node, 'POST', `/api/knowledge-assets/${name}/wm/${verb}`, { contextGraphId, ...options });
+      if (answer.status !== 200) throw new Error(`${verb}: HTTP ${answer.status} ${answer.text.slice(0, 300)}`);
+    }
+    await shareOne(next('waiting'));
+    await holds(node, asset, 'waiting', 'shared-working-memory');
+    await updateAsOwner(node, asset, await ownerOf(asset.kaId));
+    await holds(THIRD_NODE, asset, 'second');
+  });
+  if (!updated) return;
+  await check('the name can be used for the next version, which another node gets', async () => {
+    await publishOne({ ...next('third'), receipt: hash => minedTransaction(rpcUrl, hash) });
+    await holds(node, asset, 'third');
+    await holds(THIRD_NODE, asset, 'third');
+  });
+}
+
 /** The devnet wallet that owns the asset on the chain. */
 async function ownerOf(kaId) {
   const owner = await assetsOnChain.ownerOf(kaId);
@@ -271,6 +297,8 @@ if (payer !== undefined) {
   await check('the part ran to its end', () => ownership(payer, other));
   console.log('=== A new owner in a private graph ===');
   await check('the part ran to its end', () => privateGraph(payer, other));
+  console.log('=== An update beside a share ===');
+  await check('the part ran to its end', () => updateBesideShare(payer));
   console.log('=== The fee of the treasury ===');
   await check('the part ran to its end', () => treasuryFee(payer));
   console.log('=== The discount of a conviction account ===');
