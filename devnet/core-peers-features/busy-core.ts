@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * What the scenes with a Core that is stopped for a moment need: a public graph
+ * of an Edge, drafts and their shares, what the author's log says about who a
+ * share went to, when a Core applied it, and the stop itself.
+ *
+ * "Applied" is read from the receiver's `swm_update_applied` line. Only the
+ * handler of a share sent straight to the node writes it, with the peer that
+ * sent it and the share's operation id. So the graph's catalog, a sync on
+ * connect, the reconciler and a publish can't be taken for a share's arrival.
+ */
+import { execFileSync, spawn } from 'node:child_process';
+import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  DEVNET_DIR, REPO_ROOT, getJson, postJson, queryNode, sleep, waitFor, type DevnetNode,
+} from '../_bootstrap/harness';
+import * as lifecycle from '../_bootstrap/node-lifecycle';
+import { literalText } from '../_bootstrap/published-values';
+
+const PATHS: lifecycle.DevnetPaths = { repoRoot: REPO_ROOT, devnetDir: DEVNET_DIR };
+const RUN = Date.now().toString(36);
+export const SUB_GRAPH = 'reports';
+export const VALUE = 'https://schema.org/name';
+const ALL_NODES = [1, 2, 3, 4, 5, 6];
+
+/** A scene that did not come about shows nothing about the nodes, so it must not pass. */
+export const notRun = (why: string): Error => new Error(`NOT RUN: ${why}`);
+export const say = (text: string): void => console.log(`[busy-core] ${text}`);
+
+// ───────────────────────────── API ─────────────────────────────
+
+/** A node whose user makes shares. */
+export interface Author extends DevnetNode { address: string; peerId: string }
+interface Answer { status: number; json: any }
+const says = (answer: Answer): string => `HTTP ${answer.status} ${JSON.stringify(answer.json)?.slice(0, 400)}`;
+
+/** One POST that has to succeed; "503, retryable" is asked again for a minute. */
+async function post(node: DevnetNode, route: string, body: unknown, what: string): Promise<any> {
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    const answer = await postJson(node, route, body);
+    if (answer.status >= 200 && answer.status < 300 && answer.status !== 207) return answer.json;
+    if (answer.status !== 503 || answer.json?.retryable !== true || Date.now() > deadline) {
+      throw new Error(`node${node.num} ${what}: ${says(answer)}`);
+    }
+    await sleep(1_000);
+  }
+}
+
+export async function identify(node: DevnetNode): Promise<Author> {
+  const answer = await getJson(node, '/api/agent/identity');
+  if (answer.status !== 200 || !answer.json?.agentAddress || !answer.json?.peerId) throw new Error(`node${node.num} does not say who it is: ${says(answer)}`);
+  return { ...node, address: answer.json.agentAddress, peerId: answer.json.peerId };
+}
+
+/** A public graph on the chain, with one sub-graph, into which anybody may publish. */
+export async function createPublicGraph(owner: Author, label: string): Promise<string> {
+  const created = await post(owner, '/api/context-graph/create', {
+    id: `${owner.address}/busy-core-${label}-${RUN}`, name: `busy core ${label}`, accessPolicy: 0, publishPolicy: 1, register: true,
+  }, `creates the graph ${label}`);
+  const graph = String(created.created ?? '');
+  if (!graph) throw new Error(`node${owner.num} creates the graph ${label}: ${JSON.stringify(created)}`);
+  if (created.registered !== true) {
+    let answer: Answer | undefined;
+    await waitFor(`the graph ${graph} is registered`, 60_000, 2_000, async () => {
+      answer = await postJson(owner, '/api/context-graph/register', { id: graph });
+      return answer.status === 200 || /already registered/i.test(JSON.stringify(answer.json)) ? true : null;
+    }).catch((err: Error) => { throw new Error(`${err.message}; last answer: ${answer && says(answer)}`); });
+  }
+  await createSubGraph(owner, graph);
+  return graph;
+}
+
+export const createSubGraph = (node: DevnetNode, graph: string): Promise<unknown> =>
+  post(node, '/api/sub-graph/create', { contextGraphId: graph, subGraphName: SUB_GRAPH }, `creates the sub-graph of ${graph}`);
+
+// ───────────────────────────── assets ─────────────────────────────
+
+/** An asset with one statement; `subGraphName` is left out for the root of the graph. */
+export interface Asset { contextGraphId: string; subGraphName?: string; name: string; subject: string; value: string }
+export interface Share { asset: Asset; op: string; at: number; marks: Map<number, number> }
+
+const assetRoute = (asset: Asset, verb: string): string => `/api/knowledge-assets/${asset.name}/${verb}`;
+const placeOf = ({ contextGraphId, subGraphName }: Asset) => ({ contextGraphId, ...(subGraphName ? { subGraphName } : {}) });
+
+/** Writes and seals the asset on its author's node only. */
+async function write(author: Author, asset: Asset): Promise<Asset> {
+  await post(author, '/api/knowledge-assets', {
+    ...placeOf(asset), name: asset.name, quads: [{ subject: asset.subject, predicate: VALUE, object: JSON.stringify(asset.value) }],
+  }, `drafts ${asset.name}`);
+  return asset;
+}
+
+export const draft = (author: Author, place: Pick<Asset, 'contextGraphId' | 'subGraphName'>, label: string): Promise<Asset> =>
+  write(author, { ...place, name: `busy-core-${label}-${RUN}`, subject: `urn:test:busy-core:${RUN}:${label}`, value: `${label} ${RUN}` });
+
+/** The same asset, still unpublished and so under the same version, with another value: a node that holds the first one refuses it. */
+export async function redraft(author: Author, asset: Asset, value: string): Promise<Asset> {
+  await post(author, assetRoute(asset, 'wm/pull-from'), { ...placeOf(asset), layer: 'swm', onConflict: 'replace' }, `opens ${asset.name} again`);
+  // Drops the copied statement, so the new draft holds the new one only.
+  await post(author, assetRoute(asset, 'wm/discard'), placeOf(asset), `empties ${asset.name}`);
+  return write(author, { ...asset, value });
+}
+
+export async function share(author: Author, asset: Asset): Promise<Share> {
+  const marks = markLogs();
+  const at = Date.now();
+  const answer = await post(author, assetRoute(asset, 'swm/share'), placeOf(asset), `shares ${asset.name}`);
+  if (typeof answer.shareOperationId !== 'string') throw new Error(`the share of ${asset.name} names no operation: ${JSON.stringify(answer)}`);
+  return { asset, op: answer.shareOperationId, at, marks };
+}
+
+/** Publishes a shared asset; resolves with the peers whose confirmations the publish used. */
+export async function publish(author: Author, asset: Asset): Promise<string[]> {
+  const answer = await post(author, assetRoute(asset, 'vm/publish'), placeOf(asset), `publishes ${asset.name}`);
+  if (answer.status !== 'confirmed') throw new Error(`node${author.num} publishes ${asset.name}: ${JSON.stringify(answer)}`);
+  return answer.storageAckPeerIds ?? [];
+}
+
+/** The asset's values in the node's shared memory. */
+export async function sharedValues(node: DevnetNode, asset: Asset): Promise<string[]> {
+  const rows = await queryNode(node, `SELECT DISTINCT ?o WHERE { <${asset.subject}> <${VALUE}> ?o }`, {
+    contextGraphId: asset.contextGraphId, subGraphName: asset.subGraphName, view: 'shared-working-memory',
+  });
+  return rows.map((row) => literalText(row.o)).sort();
+}
+
+/** Waits until each of these Cores hosts the graph: a Core does once it has signed the confirmation of a publish. */
+export async function untilHosted(cores: readonly DevnetNode[], graph: string): Promise<void> {
+  let missing: number[] = [];
+  await waitFor(`the Cores host ${graph}`, 90_000, 1_000, async () => {
+    const hosting = await Promise.all(cores.map(async (core) => {
+      const { status, json } = await getJson(core, '/api/replication/cursors');
+      return status === 200 && (json.cursors as any[]).some((row) => row.context_graph_id === graph && row.core_hosted === 1);
+    }));
+    missing = cores.filter((_, index) => !hosting[index]).map((core) => core.num);
+    return missing.length === 0 ? true : null;
+  }).catch((err: Error) => { throw notRun(`${err.message}; not yet: node ${missing.join(', ')}`); });
+}
+
+// ───────────────────────────── logs ─────────────────────────────
+
+const logOf = (num: number): string => join(DEVNET_DIR, `node${num}`, 'daemon.log');
+export const markLogs = (): Map<number, number> =>
+  new Map(ALL_NODES.map((num) => [num, existsSync(logOf(num)) ? statSync(logOf(num)).size : 0]));
+
+/** The node's whole log lines since the mark. A log shorter than its mark was rotated: then all of it is newer. */
+export function linesSince(num: number, marks: Map<number, number>): string[] {
+  if (!existsSync(logOf(num))) return [];
+  const file = openSync(logOf(num), 'r');
+  try {
+    const { size } = statSync(logOf(num));
+    const mark = marks.get(num) ?? 0;
+    const from = size >= mark ? mark : 0;
+    const bytes = Buffer.alloc(size - from);
+    const read = readSync(file, bytes, 0, bytes.length, from);
+    // The last piece is empty, or a line that is still being written.
+    return bytes.subarray(0, read).toString('utf8').split('\n').slice(0, -1);
+  } finally {
+    closeSync(file);
+  }
+}
+
+/** When `core` applied the share that `author` sent to it, in ms of the epoch; to the second, as the log has it. */
+export function appliedAt(core: number, author: Author, sent: Share): number | null {
+  const line = linesSince(core, sent.marks).find((text) => text.includes(' event=swm_update_applied ')
+    && text.includes(` peer=${author.peerId} `) && text.includes(` shareOperationId=${sent.op} `));
+  if (line === undefined) return null;
+  const at = Date.parse(line.slice(0, 19).replace(' ', 'T'));
+  if (Number.isNaN(at)) throw new Error(`node${core} log line without a time: ${line}`);
+  return at;
+}
+
+/** How long after the share each of these Cores applied it, looked at until all did or the limit is over. */
+export async function arrivals(cores: readonly number[], author: Author, sent: Share, limitMs: number): Promise<Map<number, number>> {
+  const seen = new Map<number, number>();
+  for (;;) {
+    for (const core of cores) if (!seen.has(core) && appliedAt(core, author, sent) !== null) seen.set(core, Date.now() - sent.at);
+    if (seen.size === cores.length || Date.now() - sent.at >= limitMs) return seen;
+    await sleep(200);
+  }
+}
+export const describeArrivals = (seen: Map<number, number>): string =>
+  [...seen].map(([core, ms]) => `node${core} after ${(ms / 1_000).toFixed(1)} s`).join(', ') || 'no Core';
+
+/** How often `core` refused a share of the author's into the graph. */
+export const refusals = (core: number, author: Author, sent: Share): number => linesSince(core, sent.marks)
+  .filter((text) => text.includes(`dropping share from ${author.peerId} (permanent rejection)`) && text.includes(`"${sent.asset.contextGraphId}"`)).length;
+
+/** Who the share went to and what they answered: the author's own line, written once every send has ended. */
+export interface FanOut { line: string; enumerated: number; delivered: number; rejected: number; unanswered: number; cores: number; followers: number }
+
+/** Only one share into a graph is on its way at a time in these scenes, so the first line after it is its own. */
+export async function fanOutOf(author: Author, sent: Share, limitMs = 25_000): Promise<FanOut> {
+  const line = await waitFor(`node${author.num} says who got ${sent.asset.name}`, limitMs, 100, async () =>
+    linesSince(author.num, sent.marks).find((text) => text.includes(`SWM substrate fan-out cgId=${sent.asset.contextGraphId} `)) ?? null,
+  ).catch((err: Error) => { throw notRun(err.message); });
+  const counts = new Map([...line.slice(line.indexOf(' source=')).matchAll(/ (\w+)=(\d+)/g)].map(([, key, count]) => [key, Number(count)]));
+  const count = (key: string): number => counts.get(key) ?? 0;
+  return {
+    line, enumerated: count('enumerated'), delivered: count('delivered'), rejected: count('rejected'),
+    unanswered: count('queued') + count('inFlight') + count('failed'), cores: count('cores'), followers: count('followers'),
+  };
+}
+
+/**
+ * The author's repeats that are still open: messages in its queue, and shares it watches for an acknowledgement. A
+ * watched share ends acknowledged, or given up: when everybody refused it, or after five minutes.
+ */
+export async function openRepeats(author: Author): Promise<{ queued: number; watched: number; acknowledged: number; givenUp: number }> {
+  const { status, json } = await getJson(author, '/api/slo');
+  const { outbox, swm } = json ?? {};
+  if (status !== 200 || outbox === undefined || swm?.shareAckQuorum === undefined) throw notRun(`node${author.num} does not say what it still sends: ${says({ status, json })}`);
+  const { pending, completed, deadlineExpired } = swm.shareAckQuorum;
+  return { queued: outbox.queuedEntries, watched: pending, acknowledged: completed, givenUp: deadlineExpired };
+}
+
+// ───────────────────────────── the stop ─────────────────────────────
+
+const stateOf = (pid: number): string => {
+  try { return execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).trim(); } catch { return 'gone'; }
+};
+
+/**
+ * Stops the node's worker for as long as `run` takes and lets it go on, whatever
+ * happens. The worker is the node's only process that answers the network; its
+ * store and the supervisor go on (the supervisor would end a worker that is
+ * silent for about two and a half minutes). A helper of its own lets the worker
+ * go on after a minute, in case this test is ended meanwhile.
+ */
+export async function whileStopped<T>(node: DevnetNode, run: () => Promise<T>): Promise<T> {
+  const pid = lifecycle.readNodePidEntries(PATHS, node.num).find((entry) => entry.file === 'daemon.pid')?.pid;
+  const worker = lifecycle.verifiedNodeProcesses(PATHS, node.num).find((owned) => owned.pid === pid);
+  if (worker === undefined || !worker.command.trim().endsWith('worker')) throw notRun(`node${node.num} has no running worker in its daemon.pid`);
+  const guard = spawn('sh', ['-c', `sleep 60; kill -CONT ${worker.pid}`], { detached: true, stdio: 'ignore' });
+  guard.unref();
+  const began = Date.now();
+  try {
+    process.kill(worker.pid, 'SIGSTOP');
+    await waitFor(`node${node.num} stands still`, 5_000, 50, async () => (stateOf(worker.pid).startsWith('T') ? true : null));
+    return await run();
+  } finally {
+    process.kill(worker.pid, 'SIGCONT');
+    say(`node${node.num} was stopped for ${((Date.now() - began) / 1_000).toFixed(1)} s`);
+    try { if (guard.pid !== undefined) process.kill(-guard.pid, 'SIGKILL'); } catch { /* it has ended */ }
+  }
+}
