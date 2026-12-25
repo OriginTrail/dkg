@@ -156,6 +156,7 @@ export default defineConfig({
       'test/assertion-scoped-storage.test.ts',
       'test/pca-fallthrough-warn.test.ts',
       'test/promote-replay-safety.test.ts',
+      'test/storage-shortage.test.ts',
       'test/promote-post-commit-recovery.test.ts',
       'test/completed-vm-supersession.test.ts',
       'test/promote-scoped-encryptor.test.ts',

@@ -4,6 +4,7 @@ import type { ShareReconciliationInput, ShareReconciliationResult } from './shar
 import type { ShareCompletionEvidence } from './share-completion-evidence.js';
 import type { PromoteNoEffectProof } from './promote-no-effect-rejection.js';
 import type { PromoteRecoveryBinding } from './promote-recovery-binding.js';
+import { storageShortageCode, withStorageShortage } from './storage-shortage.js';
 /**
  * Async Promote Queue — public types.
  *
@@ -443,6 +444,6 @@ export class PromoteJobLeaseError extends Error {
 export class PromoteAdmissionUncertainError extends Error {
   override readonly name = 'PromoteAdmissionUncertainError';
   constructor(readonly jobId: string, cause: unknown) {
-    super('Durable share admission could not be confirmed', { cause });
+    super(withStorageShortage('Durable share admission could not be confirmed', storageShortageCode(cause)), { cause });
   }
 }
