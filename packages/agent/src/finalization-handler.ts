@@ -150,8 +150,7 @@ type VerifiedPublicFinalizedLayer =
       verification: VerifiedGraphScopedLayer;
     };
 
-type PublicFinalizedMaterializationOutcome =
-  Exclude<ChainReconciledKCOutcome, 'no-swm' | 'receipt-revalidation-pending'>;
+type PublicFinalizedMaterializationOutcome = Exclude<GraphScopedReconcileOutcome, 'no-swm'>;
 
 type GraphScopedMaterializationEnvelope = Pick<
   KnowledgeAssetWorkspaceHead,
@@ -1550,7 +1549,7 @@ export class FinalizationHandler {
             ctx,
           });
         }
-        return this.applyPublicFinalizedMaterialization({
+        return this.applyPublicFinalizedMaterialization<never>({
           contextGraphId,
           onChainCgId,
           scope,
@@ -1631,7 +1630,7 @@ export class FinalizationHandler {
     // `finalized-materialization` and deliberately omits transactionHash.
     // Private/unknown CGs still require assertion-specific receipt evidence.
     if (!trustedAssertionEvidence) {
-      return this.applyPublicFinalizedMaterialization({
+      return this.applyPublicFinalizedMaterialization<never>({
         contextGraphId,
         onChainCgId,
         scope,
@@ -1696,7 +1695,7 @@ export class FinalizationHandler {
    * Receiptless VM repair and SWM promotion intentionally share this policy so
    * their authority fence and finalized metadata shape cannot drift apart.
    */
-  private async applyPublicFinalizedMaterialization(input: {
+  private async applyPublicFinalizedMaterialization<Retry extends 'unverified' = never>(input: {
     contextGraphId: string;
     onChainCgId?: string;
     scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
@@ -1714,8 +1713,10 @@ export class FinalizationHandler {
     unavailableReason?: string;
     /** The content came from an old share, which this write leaves as it is. */
     keepShare?: boolean;
+    /** The answer when the chain gives no authority, except for a private graph, which is final. */
+    retryAs?: Retry;
     ctx: OperationContext;
-  }): Promise<PublicFinalizedMaterializationOutcome> {
+  }): Promise<PublicFinalizedMaterializationOutcome | Retry> {
     const {
       contextGraphId,
       onChainCgId,
@@ -1764,9 +1765,8 @@ export class FinalizationHandler {
             + 'transaction provenance nor public chain authority is available; deferring VM promotion',
         );
       }
-      // For an old share only a private graph is a final answer; any other is asked for again.
-      const askAgain = input.keepShare && publicAuthorityResult.reason !== 'non-public-context-graph';
-      return askAgain ? 'unverified' : 'verified-vm-metadata-pending';
+      const final = publicAuthorityResult.reason === 'non-public-context-graph';
+      return !final && input.retryAs ? input.retryAs : 'verified-vm-metadata-pending';
     }
     if (publicAuthorityResult.authorUnavailableReason) {
       this.log.info(
@@ -2628,7 +2628,7 @@ export class FinalizationHandler {
       return 'unverified';
     }
     if (share.status === 'found') {
-      const stored = await this.applyPublicFinalizedMaterialization({ ...exact.input, ...share.materialization, keepShare: true, ctx });
+      const stored = await this.applyPublicFinalizedMaterialization({ ...exact.input, ...share.materialization, keepShare: true, retryAs: 'unverified', ctx });
       if (stored !== 'verified-vm-metadata-pending') return stored;
     }
     if (inOlderLayout) {
