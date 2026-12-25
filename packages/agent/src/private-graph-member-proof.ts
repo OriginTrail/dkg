@@ -20,9 +20,11 @@ import {
 import type { Quad, QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
 import { verifyAgentDelegation, type SignedAgentDelegation } from './auth/agent-delegation.js';
 import { ACCESS_ROW_ROOT_PREDICATES, memberDelegationPrefix } from './curator-meta-member-list.js';
+import { MAX_CONTEXT_GRAPH_PARTICIPANT_AGENTS } from './dkg-agent-constants.js';
 import { joinDelegationScope } from './dkg-agent-helpers.js';
 import { strip, stripLiteral } from './dkg-agent-utils.js';
 import type { ContextGraphDelegationMeta, ContextGraphMetaRecord } from './internal/context-graph-meta-record.js';
+import { createMainThreadTimeSlice } from './main-thread-time-slice.js';
 import { parsePrivateRosterGeneration, RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from './private-roster-version.js';
 
 /**
@@ -35,8 +37,10 @@ const joinRequestPrefix = (contextGraphId: string): string => `did:dkg:join-requ
 const AGENT_DID_PREFIX = 'did:dkg:agent:';
 const ZERO_ADDRESS = `0x${'0'.repeat(40)}`;
 const MAX_VERIFIED_DELEGATIONS = 4_096;
-/** A member needs one per node; a renewal leaves the older one behind until the curator's next answer. */
+/** The curator keeps one per member. Other nodes keep an older one beside it until the curator's next answer. */
 export const MAX_SIGNED_DELEGATIONS_PER_MEMBER = 16;
+/** Four for each member a registered graph can have. The curator's next answer brings what is left over. */
+export const MAX_NEW_DELEGATIONS_PER_INSERT = 4 * MAX_CONTEXT_GRAPH_PARTICIPANT_AGENTS;
 const MAX_SIGNED_PEER_WALLETS = 4_096;
 /** Members sign a sync request on every connect and reconcile, so a live member renews this many times over. */
 export const SIGNED_PEER_WALLET_TTL_MS = 24 * 60 * 60 * 1_000;
@@ -114,16 +118,20 @@ export async function loadApprovedRequestSignatures(
 /** Signature results by scope, agent and terms; recovering a signer costs too much for every sync page. */
 const verifiedDelegations = new Map<string, boolean>();
 
+function hasSignatureOf(agentAddress: string, scope: string, terms: DelegationTerms): boolean {
+  try {
+    verifyAgentDelegation({ ...terms, agentAddress, scope }, { expectedScope: scope, nowMs: terms.issuedAtMs });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function isSignedBy(agentAddress: string, scope: string, encoded: string, terms: DelegationTerms): boolean {
   const key = `${scope}\n${agentAddress}\n${encoded}`;
   let signed = verifiedDelegations.get(key);
   if (signed === undefined) {
-    try {
-      verifyAgentDelegation({ ...terms, agentAddress, scope }, { expectedScope: scope, nowMs: terms.issuedAtMs });
-      signed = true;
-    } catch {
-      signed = false;
-    }
+    signed = hasSignatureOf(agentAddress, scope, terms);
     if (verifiedDelegations.size >= MAX_VERIFIED_DELEGATIONS) verifiedDelegations.delete(verifiedDelegations.keys().next().value!);
     verifiedDelegations.set(key, signed);
   }
@@ -144,12 +152,13 @@ export function provenDelegatees(
   const proven = new Map<string, string[]>();
   if (meta.delegations.length === 0 || !deploymentId) return proven;
   const scope = joinDelegationScope(deploymentId, meta.id);
+  const prefix = memberDelegationPrefix(meta.id);
   const members = new Set([...meta.allowedAgents, ...meta.participantAgents].map((agent) => agent.toLowerCase()));
   for (const agent of meta.revokedAgents) members.delete(agent.toLowerCase());
   const now = Date.now();
   const current = new Map<string, { readonly encoded: string; readonly terms: DelegationTerms; readonly value: string }[]>();
   for (const { uri, signed } of meta.delegations) {
-    const agent = uri.slice(memberDelegationPrefix(meta.id).length).toLowerCase();
+    const agent = uri.startsWith(prefix) ? uri.slice(prefix.length).toLowerCase() : '';
     if (!members.has(agent)) continue;
     for (const encoded of signed) {
       const terms = decodeSignedDelegation(encoded);
@@ -237,6 +246,7 @@ export async function approvingCuratorPeerId(host: object, contextGraphId: strin
 
 export interface PeerMetadataHost extends CuratorPeerHost {
   readonly localAgents: ReadonlyMap<string, unknown>;
+  readonly chain?: { readonly deploymentId?: string };
   getCgMeta(contextGraphId: string): Promise<ContextGraphMetaRecord>;
   getOwnCgMetaFacts(contextGraphId: string): Promise<ContextGraphMetaRecord>;
   readRfc64PrivateRosterVersionV1(contextGraphId: string): Promise<string>;
@@ -274,6 +284,29 @@ async function statesNewerList(host: PeerMetadataHost, contextGraphId: string, s
   return held === undefined || versions.some((version) => version > held);
 }
 
+/** The signed delegations of a page this node does not store: not signed by the wallet they are for, or too many at once. */
+async function unprovenDelegations(
+  host: PeerMetadataHost, contextGraphId: string, known: ContextGraphMetaRecord, rows: readonly Quad[],
+): Promise<Quad[]> {
+  const deploymentId = host.chain?.deploymentId;
+  if (!deploymentId) return []; // Such a node counts none.
+  const scope = joinDelegationScope(deploymentId, contextGraphId);
+  const prefix = memberDelegationPrefix(contextGraphId);
+  const held = new Map(known.delegations.map(({ uri, signed }) => [uri, new Set(signed)]));
+  const nextSlice = createMainThreadTimeSlice();
+  const unproven: Quad[] = [];
+  let checks = 0;
+  for (const row of rows) {
+    const encoded = stripLiteral(row.object);
+    if (held.get(row.subject)?.has(encoded)) continue;
+    checks += 1;
+    const agent = row.subject.slice(prefix.length).toLowerCase();
+    if (checks > MAX_NEW_DELEGATIONS_PER_INSERT || !hasSignatureOf(agent, scope, decodeSignedDelegation(encoded))) unproven.push(row);
+    await nextSlice();
+  }
+  return unproven;
+}
+
 /**
  * The part of a peer's metadata page this node stores, and the graphs whose
  * member list it should ask the curator for.
@@ -282,7 +315,8 @@ async function statesNewerList(host: PeerMetadataHost, contextGraphId: string, s
  * refresh, or in a page from a peer proven to be the curator's. Any other page
  * adds only this node's own agents and the curator, which admits nobody else.
  * The list's version comes from the curator with it; a newer one in another
- * page says that the list changed, so the curator is asked.
+ * page says that the list changed, so the curator is asked. A signed delegation
+ * can come from any peer, but only with the signature of the wallet it is for.
  */
 export async function admitPeerMetadata(
   host: PeerMetadataHost,
@@ -296,8 +330,9 @@ export async function admitPeerMetadata(
     const isRootRow = quad.subject === contextGraphDataGraphUri(contextGraphId)
       && (MEMBER_ROWS.has(quad.predicate) || OWNER_ROWS.has(quad.predicate)
         || quad.predicate === RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1);
+    const isDelegation = quad.predicate === SIGNED_DELEGATION_PREDICATE && quad.subject.startsWith(memberDelegationPrefix(contextGraphId));
     // Join requests are the curator's own records; no node serves them.
-    if (!isRootRow && !quad.subject.startsWith(joinRequestPrefix(contextGraphId))) continue;
+    if (!isRootRow && !isDelegation && !quad.subject.startsWith(joinRequestPrefix(contextGraphId))) continue;
     const rows = governed.get(contextGraphId);
     if (rows === undefined) governed.set(contextGraphId, [quad]);
     else rows.push(quad);
@@ -340,7 +375,10 @@ export async function admitPeerMetadata(
     let droppedMemberRow = false;
     const listVersions = rows.filter((quad) => quad.predicate === RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1);
     if (!askCurator.includes(contextGraphId) && await statesNewerList(host, contextGraphId, listVersions)) askCurator.push(contextGraphId);
+    const delegations = rows.filter((quad) => quad.predicate === SIGNED_DELEGATION_PREDICATE);
+    for (const quad of await unprovenDelegations(host, contextGraphId, known, delegations)) dropped.add(quad);
     for (const quad of rows) {
+      if (quad.predicate === SIGNED_DELEGATION_PREDICATE) continue;
       const value = stripLiteral(quad.object);
       if (OWNER_ROWS.has(quad.predicate) && quad.subject === contextGraphDataGraphUri(contextGraphId)) {
         const held = heldOwner.get(quad.predicate);

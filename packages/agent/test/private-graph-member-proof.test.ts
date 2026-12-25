@@ -21,7 +21,7 @@ import { buildAgentProfile } from '../src/profile.js';
 import { signAgentDelegation } from '../src/auth/agent-delegation.js';
 import { joinDelegationScope } from '../src/dkg-agent-helpers.js';
 import {
-  MAX_SIGNED_DELEGATIONS_PER_MEMBER, SIGNED_DELEGATION_PREDICATE, SIGNED_PEER_WALLET_TTL_MS, encodeSignedDelegation, provenDelegatees,
+  MAX_NEW_DELEGATIONS_PER_INSERT, MAX_SIGNED_DELEGATIONS_PER_MEMBER, SIGNED_DELEGATION_PREDICATE, SIGNED_PEER_WALLET_TTL_MS, encodeSignedDelegation, provenDelegatees,
   signedPeerWalletsOf,
 } from '../src/private-graph-member-proof.js';
 import type { ContextGraphMetaRecord } from '../src/internal/context-graph-meta-record.js';
@@ -382,6 +382,48 @@ describe('the signed delegations read for one member', () => {
       Array.from({ length: MAX_SIGNED_DELEGATIONS_PER_MEMBER }, (_, age) => `peer-${age}`));
     expect(proven.get(other.address.toLowerCase())).toEqual(['peer-0']);
   });
+});
+
+describe('a signed delegation in a page from another peer', () => {
+  /** A graph with one member, and rows that state a delegation of that member. */
+  async function graphWithMember(id: string) {
+    const member = ethers.Wallet.createRandom();
+    const { node, store } = await privateGraph(id, false, [member.address]);
+    const stated = (signer: ethers.HDNodeWallet, peerId: string, issuedAtMs?: number) => signedDelegationQuads(
+      id, signer, { peerId, issuedAtMs, deploymentId: node.chain.deploymentId, storedFor: member.address });
+    return {
+      member, store, stated,
+      page: (rows: Quad[]) => node.insertSyncedQuadsAndInvalidateListCache(rows, { fromPeerId: OTHER_PEER }),
+      peers: async () => (await node.getContextGraphAllowedDelegateePeers(id)).get(member.address.toLowerCase()),
+      stored: async () => {
+        const result = await store.query(`SELECT ?o WHERE { GRAPH <${contextGraphMetaGraphUri(id)}> { ?s <${SIGNED_DELEGATION_PREDICATE}> ?o } }`);
+        return (result as { bindings: unknown[] }).bindings.length;
+      },
+    };
+  }
+
+  it('is stored only if its member signed it, and never displaces one that is', async () => {
+    const { member, store, stated, page, peers, stored } = await graphWithMember('delegations-in-a-page');
+    await store.insert(await stated(member, REMOTE_PEER, Date.now() - 60_000));
+    const other = ethers.Wallet.createRandom();
+    const notSigned = await Promise.all(Array.from({ length: MAX_SIGNED_DELEGATIONS_PER_MEMBER }, (_, index) => stated(other, `peer-${index}`)));
+
+    await page([...notSigned.flat(), ...await stated(member, OTHER_PEER)]);
+
+    expect(await peers()).toEqual([OTHER_PEER, REMOTE_PEER]);
+    expect(await stored()).toBe(2);
+  }, 60_000);
+
+  it('is one of a limited number at once, where those already stored do not count', async () => {
+    const { member, stated, page, stored } = await graphWithMember('delegations-at-once');
+    const rows = (await Promise.all(Array.from({ length: MAX_NEW_DELEGATIONS_PER_INSERT + 1 }, (_, index) => stated(member, `peer-${index}`)))).flat();
+
+    await page(rows);
+    expect(await stored()).toBe(MAX_NEW_DELEGATIONS_PER_INSERT);
+
+    await page(rows);
+    expect(await stored()).toBe(MAX_NEW_DELEGATIONS_PER_INSERT + 1);
+  }, 60_000);
 });
 
 describe('a sync request the wallet of a member signed', () => {
