@@ -20,7 +20,7 @@ const GRAPH = `${OWNER}/listed-from-the-start`;
 const OWNER_PEER = '12D3KooWHgiPDA9sub2NCvWnCM1hAgK6YcXZYBzi7hALYMHGtgxm';
 const CORE_PEER = '12D3KooWCoreAAAAAAAA';
 const MEMBER_PEER = '12D3KooWListedMember';
-const PULLED = { insertedTriples: 1, failedPeers: 0, failedPhases: 0, timedOutPhases: 0 };
+const PULLED = { insertedTriples: 1, failedPeers: 0, failedPhases: 0, timedOutPhases: 0, deniedPhases: 0 };
 
 describe('connecting to the owner of a private graph', () => {
   const agents: DKGAgent[] = [];
@@ -203,6 +203,7 @@ describe('connecting to the owner of a private graph', () => {
   it.each([
     ['broke off', { ...PULLED, insertedTriples: 0, failedPhases: 1 }],
     ['ran out of time', { ...PULLED, timedOutPhases: 1 }],
+    ['was refused', { ...PULLED, insertedTriples: 0, deniedPhases: 1 }],
     ['found no free slot', { ...PULLED, insertedTriples: 0, deferredBackpressure: 1 }],
   ])('pulls again from a connected owner when the pull %s, three times at most', async (_how, inVain) => {
     vi.useFakeTimers({ toFake: ['Date'] });

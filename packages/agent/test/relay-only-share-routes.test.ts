@@ -303,6 +303,23 @@ describe('the owner peers of a graph', () => {
     expect(owners.lookedUpLately(GRAPH)).toBe(true);
   });
 
+  it('are remembered from the first look-up that ends, also while another one runs', async () => {
+    const answers: Array<(peerIds: string[]) => void> = [];
+    const resolve = vi.fn(() => new Promise<string[]>((done) => { answers.push(done); }));
+    const owners = new GraphOwnerPeers(resolve, () => 0);
+    const first = owners.of(GRAPH);
+    const second = owners.of(GRAPH);
+    answers[0]!([OWNER_1]);
+    await expect(first).resolves.toEqual([OWNER_1]);
+    await expect(owners.of(GRAPH)).resolves.toEqual([OWNER_1]);
+    expect(resolve).toHaveBeenCalledTimes(2);
+
+    owners.forget(GRAPH);
+    answers[1]!([]);
+    await expect(second).resolves.toEqual([]);
+    expect(owners.lookedUpLately(GRAPH)).toBe(false);
+  });
+
   it('let a peer a connection failed to be tried again after the pause', () => {
     let now = 0;
     const owners = new GraphOwnerPeers(async () => [OWNER_1], () => now);

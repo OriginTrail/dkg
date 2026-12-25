@@ -496,6 +496,7 @@ export default defineConfig({
       "test/swm-curator-recovery-plan.test.ts",
       "test/approved-join-owner-pull.test.ts",
       "test/private-graph-owner-connection.test.ts",
+      "test/private-graph-owner-pulls.test.ts",
       "test/swm-fanout-peer-selection.test.ts",
       "test/publish-literal-size.test.ts",
       "test/verify-batch.test.ts",
