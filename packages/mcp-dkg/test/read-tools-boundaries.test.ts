@@ -445,12 +445,15 @@ describe('published and shared data in one query while shared memory is not read
       + 'Shared memory is not ready yet, so it could not be read. Try again in a moment.');
   });
 
-  it.each([
-    ['dkg_list_activity', {}, '(no activity)'],
-    ['dkg_get_agent', { nameOrHandle: 'ana' }, 'Could not resolve an agent'],
-  ])('%s says so when published data has nothing', async (name, input, empty) => {
-    const result = text(await refusing(notReady, []).server.call(name, input));
-    expect(result).toContain(empty);
+  it('dkg_list_activity says that nothing was found, not that published data is shown', async () => {
+    const result = text(await refusing(notReady, []).server.call('dkg_list_activity', {}));
+    expect(result).toBe('No activity found in published data, the part that could be read. '
+      + 'Shared memory is not ready yet, so it could not be read. Try again in a moment.');
+  });
+
+  it('dkg_get_agent says so when published data has nothing', async () => {
+    const result = text(await refusing(notReady, []).server.call('dkg_get_agent', { nameOrHandle: 'ana' }));
+    expect(result).toContain('Could not resolve an agent');
     expect(result).toContain(note);
   });
 
