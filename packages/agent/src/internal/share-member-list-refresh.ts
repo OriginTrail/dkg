@@ -14,8 +14,10 @@
  *  - an owner that doesn't answer stops no share: it goes out with the list
  *    this node has;
  *  - a new member whose encryption key this node doesn't have stays off the
- *    list until the key is here (`curator-meta-before-share.ts`), because a
- *    share needs a key for every member on it. Removed members leave at once;
+ *    list until the key is here, because a share needs a key for every member
+ *    on it. Removed members leave at once;
+ *  - what else the answer says is left out where it could stop a share, and
+ *    comes with the other refreshes (`curator-meta-before-share.ts`);
  *  - an answer that arrives after the wait can change the list while a share
  *    reads it. That share reads it once more.
  *
