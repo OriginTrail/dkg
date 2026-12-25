@@ -289,9 +289,9 @@ describe('a Core without the fitting catalog of a private graph', () => {
   });
 
   it.each([
-    ['a public asset', () => Promise.resolve(new Uint8Array(32)), [60]],
+    ['a public asset', () => Promise.resolve(new Uint8Array(32)), [1, 2, 4, 8, 10, 10]],
     ['an asset whose root is paused', () => Promise.resolve(root), [1, 2, 4]],
-    ['an asset whose root can\'t be read', () => Promise.reject(new Error('no endpoint answers')), [1, 2, 4]],
+    ['an asset whose root can\'t be read', () => Promise.reject(new Error('no endpoint answers')), [1, 2, 4, 8, 10, 10]],
   ])('reads the root of %s again only after a pause', async (_name, answer, pauses) => {
     const { internals, sees, turn, readRoot, ask } = await startCore({ core: () => ({ quads: [], completed: true }) });
     const warned = vi.spyOn((internals as unknown as { log: { warn(ctx: unknown, message: string): void } }).log, 'warn');
@@ -317,6 +317,27 @@ describe('a Core without the fitting catalog of a private graph', () => {
     // The graph may be a public one, so the log doesn't call it private.
     for (const [, message] of warned.mock.calls) expect(message).not.toContain('private');
     expect(ask.mock.calls.length > 0).toBe(_name === 'an asset whose root is paused');
+  });
+
+  it('notices within ten minutes that the root changed while the former one is paused', async () => {
+    const { agent, sees, turn, readRoot, ask } = await startCore({ core: () => ({ quads: catalog, completed: true }) });
+    readRoot.mockResolvedValue(computeCatalogRoot(olderCatalog).root);
+    sees(missed);
+    let now = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'], now });
+    await turn();
+    for (const pause of [1, 2, 4, 8, 16]) {
+      now += pause * MINUTE;
+      vi.setSystemTime(now);
+      await turn();
+    }
+    expect(ask).toHaveBeenCalledTimes(6);
+    // The former root now waits for 32 minutes.
+    readRoot.mockResolvedValue(root);
+    vi.setSystemTime(now + 10 * MINUTE);
+    await turn();
+    expect(ask).toHaveBeenCalledTimes(7);
+    expect(await held(agent.store)).toEqual(lines(catalog));
   });
 
   it('asks one question at a time, however often the timer fires', async () => {

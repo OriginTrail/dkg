@@ -32,6 +32,8 @@ import type { TripleStore } from '@origintrail-official/dkg-storage';
 export const FINALIZED_VM_HELD_COPY_MEMORY_MAX_ENTRIES_V1 = 10_240;
 /** Assets in one request. */
 const ASSETS_PER_REQUEST_V1 = 100;
+/** Triples counted in one request: a store may read each of them, and a request has a time limit. A larger asset is counted alone. */
+const TRIPLES_PER_COUNT_V1 = 2_000_000;
 
 export interface FinalizedVmHeldCopyV1 {
   readonly contextGraphId: string;
@@ -80,10 +82,12 @@ export class FinalizedVmHeldCopyMemoryV1 {
           ? [{ copy, envelope }]
           : [];
       });
-      const counts = await countGraphs(store, unchanged.map(({ envelope }) => envelope.assertionGraph), signal);
-      unchanged.forEach(({ copy, envelope }, index) => {
-        if (counts[index] === envelope.publicTripleCount) held.add(copy);
-      });
+      for (const group of withinCountLimit(unchanged)) {
+        const counts = await countGraphs(store, group.map(({ envelope }) => envelope.assertionGraph), signal);
+        group.forEach(({ copy, envelope }, index) => {
+          if (counts[index] === envelope.publicTripleCount) held.add(copy);
+        });
+      }
       for (const copy of part) if (!held.has(copy)) this.#proved.delete(assetKey(copy));
     }
     return held;
@@ -122,13 +126,30 @@ async function readConfirmedRecords(
   return records;
 }
 
+/** In groups that one request can count, by the size that each record names. */
+function* withinCountLimit<Item extends { readonly envelope: Readonly<ConfirmedGraphKnowledgeAssetMetadataEnvelope> }>(
+  items: readonly Item[],
+): Generator<readonly Item[]> {
+  let group: Item[] = [];
+  let triples = 0;
+  for (const item of items) {
+    if (group.length > 0 && triples + item.envelope.publicTripleCount > TRIPLES_PER_COUNT_V1) {
+      yield group;
+      group = [];
+      triples = 0;
+    }
+    group.push(item);
+    triples += item.envelope.publicTripleCount;
+  }
+  if (group.length > 0) yield group;
+}
+
 /** The number of triples in each of these graphs, each counted by itself as `countQuads` does. */
 async function countGraphs(
   store: TripleStore,
   graphs: readonly string[],
   signal: AbortSignal | undefined,
 ): Promise<readonly (number | undefined)[]> {
-  if (graphs.length === 0) return [];
   const counts = graphs.map((graph, index) =>
     `{ SELECT (COUNT(*) AS ?c${index}) WHERE { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } } }`);
   const result = await store.query(`SELECT * WHERE { ${counts.join(' UNION ')} }`, {

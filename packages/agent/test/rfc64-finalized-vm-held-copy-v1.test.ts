@@ -7,13 +7,16 @@
 import {
   MemoryLayer, contextGraphLayerUri, contextGraphMetaUri, type Digest32V1, type EvmAddressV1, type MemberRosterV1,
 } from '@origintrail-official/dkg-core';
-import { computeFlatKCRootV10, generateGraphKnowledgeAssetMetadata } from '@origintrail-official/dkg-publisher';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import {
+  computeFlatKCRootV10, generateGraphKnowledgeAssetMetadata, readConfirmedGraphKnowledgeAssetMetadataEnvelope,
+} from '@origintrail-official/dkg-publisher';
+import { OxigraphStore, type Quad, type QueryResult } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { createRfc64FinalizedVmAgentPrecommitV1 } from '../src/rfc64/finalized-vm-agent-precommit-v1.js';
 import type { FinalizedVmPlacementEvidenceV1 } from '../src/rfc64/finalized-vm-composer-v1.js';
+import { FinalizedVmHeldCopyMemoryV1, type FinalizedVmHeldCopyV1 } from '../src/rfc64/finalized-vm-held-copy-memory-v1.js';
 import { Rfc64PublicCatalogNativeReceiverErrorV1 } from '../src/rfc64/public-catalog-native-receiver-v1.js';
 import { classifyRfc64CatalogReconciliationTerminalReasonV1 } from '../src/rfc64/public-catalog-reconciliation-failure-v1.js';
 import {
@@ -223,6 +226,37 @@ describe('a held version that was read and proved once', () => {
     expect(node.contentRead()).toEqual(['2']);
   });
 
+  it('is remembered when the question about it fails, which stops the head like any store that does not answer', async () => {
+    const node = await member();
+    await node.hold(2n, 'elsewhere', '2', 'research');
+    await expectIncomplete(node.apply());
+    const { query } = node.store;
+    node.store.query = async (sparql, options) => {
+      if (options?.source?.startsWith('rfc64-finalized-vm-held-copy')) throw new Error('the store does not answer');
+      return query(sparql, options);
+    };
+    await expect(node.apply()).rejects.toMatchObject({ code: 'finalized-vm-runtime-materialization' });
+    node.store.query = query;
+    await node.hold(3n, 'elsewhere too', '1', 'research');
+    node.contentRead();
+    await node.apply();
+    expect(node.contentRead()).toEqual(['3']);
+  });
+
+  it('leaves the first missing asset as the reason, also when a later one is known to be missing sooner', async () => {
+    const node = await member();
+    const { query } = node.store;
+    let laterIsKnown!: () => void;
+    const later = new Promise<void>((resolve) => { laterIsKnown = resolve; });
+    node.store.query = async (sparql, options) => {
+      const result = await query(sparql, options);
+      if (sparql.includes(rfc64VmUal(2n))) await later;
+      if (sparql.includes(rfc64VmUal(3n))) setTimeout(laterIsKnown, 20);
+      return result;
+    };
+    await expect(node.apply()).rejects.toMatchObject({ message: expect.stringContaining(`finalized KA ${rfc64VmPackKaId(2n)}`) });
+  });
+
   it('counts no longer when another version took its place', async () => {
     const node = await member();
     await node.hold(2n, 'elsewhere', '2', 'research');
@@ -234,6 +268,68 @@ describe('a held version that was read and proved once', () => {
     await node.hold(2n, 'a later version', '3', 'research');
 
     await expectIncomplete(node.apply());
+  });
+});
+
+describe('the question which proved copies are still the same', () => {
+  /** Records of assets that hold one triple each; a record may name another number. */
+  const proved = async (sizes: readonly number[]) => {
+    const store = new OxigraphStore();
+    const memory = new FinalizedVmHeldCopyMemoryV1();
+    const copies: FinalizedVmHeldCopyV1[] = [];
+    for (const [index, publicTripleCount] of sizes.entries()) {
+      const number = BigInt(index + 1);
+      const ual = rfc64VmUal(number);
+      const graph = contextGraphLayerUri(GRAPH, MemoryLayer.VerifiableMemory, AUTHOR, index + 1);
+      await store.insert([...content('one').map(quad => ({ ...quad, graph })), ...generateGraphKnowledgeAssetMetadata({
+        contextGraphId: GRAPH, ual, merkleRoot: ethers.getBytes(rootOf('one')), publisherPeerId: 'peer', accessPolicy: 'ownerOnly',
+        allowedPeers: [], timestamp: new Date('2026-07-22T08:00:00.000Z'), assertionVersion: '1', authorAddress: AUTHOR,
+        publicTripleCount, privateTripleCount: 0, assertionGraph: graph,
+      }, {
+        status: 'confirmed',
+        confirmation: {
+          kind: 'finalized-materialization',
+          provenance: { batchId: BigInt(rfc64VmPackKaId(number)), materializedVersion: { blockNumber: 123, txIndex: 0 } },
+        },
+      })]);
+      const stored = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId: GRAPH, ual });
+      if (stored.state !== 'confirmed') throw new Error(`no confirmed record of ${ual}`);
+      copies.push({
+        contextGraphId: GRAPH, ual, kaId: rfc64VmPackKaId(number), assertionVersion: '1', assertionRoot: rootOf('one'),
+        subGraphName: undefined, anySubGraph: false,
+      });
+      memory.remember(copies[index]!, stored.envelope);
+    }
+    const query = store.query.bind(store);
+    /** How many graphs each count request named. */
+    const counted: number[] = [];
+    let answer = (result: QueryResult) => result;
+    store.query = async (sparql, options) => {
+      const result = await query(sparql, options);
+      if (options?.source !== 'rfc64-finalized-vm-held-copy-count') return result;
+      counted.push(sparql.match(/COUNT\(/gu)!.length);
+      return answer(result);
+    };
+    return {
+      counted,
+      answersWith: (change: typeof answer) => { answer = change; },
+      stillHeld: async () => {
+        const held = await memory.stillHeld(store, copies);
+        return copies.flatMap((copy, index) => (held.has(copy) ? [index + 1] : []));
+      },
+    };
+  };
+
+  it('counts two million triples at most in one request, or one larger asset', async () => {
+    const node = await proved([900_000, 900_000, 900_000, 3_000_000, 1, 1]);
+    expect(await node.stillHeld()).toEqual([5, 6]);
+    expect(node.counted).toEqual([2, 1, 1, 2]);
+  });
+
+  it('takes a copy without a count in the answer for one that is not held', async () => {
+    const node = await proved([1, 1, 1]);
+    node.answersWith(result => (result.type === 'bindings' ? { ...result, bindings: result.bindings.filter(row => !row['c1']) } : result));
+    expect(await node.stillHeld()).toEqual([1, 3]);
   });
 });
 

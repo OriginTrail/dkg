@@ -33,6 +33,8 @@ const CORE_TIMEOUT_MS = 15_000;
 /** After a turn without a fitting catalog its root waits this long, then twice as long each time. */
 const FIRST_PAUSE_MS = 60_000;
 const LONGEST_PAUSE_MS = 60 * 60_000;
+/** The root itself is read again sooner: it can change, and an endpoint that lags behind answers as for a public asset. */
+const LONGEST_LOOK_PAUSE_MS = 10 * 60_000;
 const MAX_PAUSES = 1_000;
 /** A catalog is about four short statements per name of the graph; a longer answer is refused. */
 const MAX_CATALOG_QUADS = 500;
@@ -81,20 +83,16 @@ async function repair(
   const { pauses } = state;
   const before = state.looked?.kaId === kaId ? state.looked : undefined;
   if (before && Date.now() < before.until) return;
+  const look = pauseAfter(before, LONGEST_LOOK_PAUSE_MS);
+  const lookAgain = (pause: Pause = look) => { state.looked = { ...look, kaId, until: Math.min(look.until, pause.until) }; };
   // Stands when the read fails, and when the fitting catalog is there and only the next proof is awaited.
-  state.looked = { kaId, ...pauseAfter(before) };
+  lookAgain();
   const root = await agent['chain'].getCatalogRoot?.(kaId);
   // No catalog root: a public asset, which VM reconcile fetches itself.
-  if (!root || root.every((byte) => byte === 0)) {
-    state.looked = { kaId, until: Date.now() + LONGEST_PAUSE_MS, lengthMs: LONGEST_PAUSE_MS };
-    return;
-  }
+  if (!root || root.every((byte) => byte === 0)) return;
   const key = `${cgId}:${Buffer.from(root).toString('hex')}`;
   const pause = pauses.get(key);
-  if (pause && Date.now() < pause.until) {
-    state.looked = { kaId, ...pause };
-    return;
-  }
+  if (pause && Date.now() < pause.until) return lookAgain(pause);
   const held = await heldCatalog(agent, cgId);
   pauses.delete(key);
   if (fittingCatalogLeaves(catalogCommittedLeaves(held), root)) return;
@@ -122,14 +120,14 @@ async function repair(
       warn(agent, cgId, err);
     }
   }
-  const next = pauseAfter(pause);
+  const next = pauseAfter(pause, LONGEST_PAUSE_MS);
   pauses.set(key, next);
-  state.looked = { kaId, ...next };
+  lookAgain(next);
   if (pauses.size > MAX_PAUSES) pauses.delete(pauses.keys().next().value!);
 }
 
-function pauseAfter(last: Pause | undefined): Pause {
-  const lengthMs = last ? Math.min(last.lengthMs * 2, LONGEST_PAUSE_MS) : FIRST_PAUSE_MS;
+function pauseAfter(last: Pause | undefined, longestMs: number): Pause {
+  const lengthMs = last ? Math.min(last.lengthMs * 2, longestMs) : FIRST_PAUSE_MS;
   return { until: Date.now() + lengthMs, lengthMs };
 }
 
