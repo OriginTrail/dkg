@@ -743,7 +743,10 @@ export class TripleStoreAsyncLiftPublisher
         }
         return existing.job.jobId;
       }
-      if (existing?.job) {
+      // A job that has spent its tries runs again only for the very same request. For a newer share it is history.
+      const isSpent = existing !== null && isFailedJob(existing.job) && !isHeldForChainProof(existing.job)
+        && existing.job.retries.retryCount >= existing.job.retries.maxRetries;
+      if (existing && !isSpent) {
         throw new AsyncLiftJobConflictError(
           `Knowledge asset VM publish is already queued for "${request.name}" in context graph "${request.contextGraphId}" with a different share intent`,
           existing.job.jobId,
