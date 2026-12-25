@@ -2,6 +2,7 @@ export { journalEntriesContextGraphId } from './async-lift-control-plane.js';
 export { validateSealedKnowledgeAssetPayload } from './assertion-seal-recovery.js';
 export { parseExactPullSource } from './assertion-draft-recovery.js';
 export type { ExactPullSource, AssertionPullFromOptions, AssertionPullFromResult, AssertionDraftEvidence } from './assertion-draft-recovery.js';
+export type { ReopenEmptyResult } from './assertion-reopen-empty.js';
 export {
   decodeEntityShareMetadata,
   ENTITY_SHARE_METADATA_PREDICATES,

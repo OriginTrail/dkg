@@ -4,7 +4,7 @@ import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
 import type { PublicFinalizeOptions, PublicFinalizeResult, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
 import { queryAssertionHistory } from './assertion-history-query.js';
 import { PublicSnapshotSessionMethods } from './public-snapshot-session.js';
-import type { AssertionPullFromOptions, AssertionPullFromResult, StorageAckCopyCleanupWriter } from '@origintrail-official/dkg-publisher';
+import type { AssertionPullFromOptions, AssertionPullFromResult, ReopenEmptyResult, StorageAckCopyCleanupWriter } from '@origintrail-official/dkg-publisher';
 import { StorageACKAdmission } from './storage-ack-admission.js';
 import { runStorageACKOperation } from './storage-ack-diagnostics.js';
 import { requireStorageACKContextGraphId } from './internal/storage-ack-context-graph.js';
@@ -3806,7 +3806,7 @@ export class DKGAgent extends DKGAgentBase {
         });
       },
       /** Reopen a published KA as an empty draft, to replace its whole content. The published copy is not read. */
-      reopenEmpty: (contextGraphId: string, name: string) => agent.publisher.assertionReopenEmpty(contextGraphId, name, agentAddress),
+      reopenEmpty: (contextGraphId: string, name: string): Promise<ReopenEmptyResult> => agent.publisher.assertionReopenEmpty(contextGraphId, name, agentAddress),
       ...durableAssertionShareMethods(agent, agentAddress,
         message => agent.log.warn(createOperationContext('share'), message)),
       async discard(contextGraphId: string, name: string, opts?: { subGraphName?: string; agentAddress?: string }): Promise<void> {

@@ -5,7 +5,9 @@
  * An update goes all the way: seal, share, version check, published copy and confirmed record.
  */
 import { ethers } from 'ethers';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+vi.mock('@origintrail-official/dkg-agent', () => import('../../agent/src/index.js'));
+vi.mock('@origintrail-official/dkg-publisher', () => import('../../publisher/src/index.js'));
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import {
   MemoryLayer, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext,
