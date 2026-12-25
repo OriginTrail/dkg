@@ -8683,16 +8683,12 @@ export class DKGPublisher implements Publisher {
     // would still resolve after a discard, pointing at a source blob
     // for an assertion graph that no longer exists. See spec §10.2.
     //
-    // Pairs with the import-file route's stale-`_meta` cleanup: a
-    // discarded assertion MUST leave zero rows in `_meta` keyed by its
-    // UAL, so a subsequent re-create/re-import starts from a clean slate.
+    // Pairs with the import-file route's stale-`_meta` cleanup: a discarded assertion that was never shared or
+    // published MUST leave zero rows in `_meta` keyed by its UAL, so a re-create/re-import starts from a clean slate.
     //
-    // Ordering (Codex Bug 12 fix): `_meta` cleanup FIRST, then data
-    // graph drop. Previously the order was reversed, which meant a
-    // transient failure on `deleteByPattern` would leave the assertion
-    // body gone but `_meta` pointing at a hash for a vanished graph —
-    // actively misleading to consumers ("why does `_meta` reference
-    // this hash but `GET /assertion/name` 404s?"). With `_meta` first:
+    // Ordering: `_meta` cleanup FIRST, then data graph drop. The reverse
+    // order would, on a transient `deleteByPattern` failure, leave
+    // `_meta` pointing at a hash for a vanished graph. With `_meta` first:
     //   - If `deleteByPattern` fails, the data graph is still intact
     //     and retry converges. No visible corruption.
     //   - If `dropGraph` fails after `_meta` succeeded, the data graph
@@ -8700,9 +8696,7 @@ export class DKGPublisher implements Publisher {
     //     graph exist with no `_meta`?") but not actively misleading.
     //
     // The non-atomicity is bounded by retries; neither partial state is
-    // catastrophic. An atomic combined DELETE+DROP via a single SPARQL
-    // UPDATE is tracked as a follow-up on the storage layer (needs a
-    // new method on the `TripleStore` public interface).
+    // catastrophic. One atomic DELETE+DROP needs a new `TripleStore` method.
     // Update assertion lifecycle record: created → discarded (before destructive ops)
     const discarded = generateAssertionDiscardedMetadata({
       contextGraphId,
@@ -8803,7 +8797,13 @@ export class DKGPublisher implements Publisher {
     await this.store.insert(discarded.insert);
 
     const metaGraph = contextGraphMetaUri(contextGraphId);
-    await this.deleteStoreByPatternWithoutCount({ subject: graphUri, graph: metaGraph });
+    // The file import keeps its record under the asset's name, which is not the graph's URI when the draft has a
+    // number. A shared or published version that stays keeps that record; the seal under the name is handled below.
+    const draftSubjects = new Set([graphUri]);
+    if (!hasVmVersion && !preserveSwmRecoverySeal) {
+      draftSubjects.add(contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName));
+    }
+    for (const subject of draftSubjects) await this.deleteStoreByPatternWithoutCount({ subject, graph: metaGraph });
     // #1116 (review A1, round 5) — drop the SWM-share-complete marker too. A
     // marker survives discard via A2_PRESERVE on recreate, so a full-share →
     // discard → recreate → subset-share cycle would otherwise leave a stale
