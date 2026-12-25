@@ -1,4 +1,5 @@
 import { captureCatalogSelection } from './internal/catalog-selection-transition.js';
+import { catchupPeerVerdict, classifyCatchupPlane } from './sync/catchup-proof.js';
 import { SwmCatchupRounds } from './sync/swm-catchup-rounds.js';
 import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
@@ -57,7 +58,7 @@ import {
 } from './bounded-curator-roster-traversal.js';
 
 import { setTimeout as waitForPeerEventTurn } from 'node:timers/promises';
-import { PeerSyncSession } from './sync/peer-sync-session.js';
+import { PeerSyncSession, type PeerSyncWork } from './sync/peer-sync-session.js';
 import { captureExactBatchStreamRefusalScope } from './sync/exact-batch-stream-capability.js';
 import { createStorageACKRegistrationPlan } from './p2p/storage-ack-registrar.js';
 import { isRedundantLimitedConnection, syncOpenedPeerConnection, syncClosedPeerConnection, type PeerConnectionSyncPorts } from './sync/peer-connection.js';
@@ -250,7 +251,7 @@ import {
   SyncOnConnectPeerScheduler,
 } from './sync/on-connect/peer-scheduler.js';
 import {
-  captureSyncOnConnectAttempt,
+  captureSyncOnConnectAttempt, prepareSelectedAttempt, type PeerQueueRetries, type SelectedWork,
   type SyncReconcilerAttemptOutcome,
 } from './sync/on-connect/attempt-accounting.js';
 import { ReconciledSyncOnConnectPeerJobRunner } from
@@ -297,10 +298,9 @@ import {
   applySelectedSwmFreshnessResolution,
 } from './sync/shared-memory-freshness.js';
 import {
-  classifyDurableProgress,
   createDurableSyncAccumulator,
   createFailedPeerDurableSyncResult,
-  createIncompleteDurableSyncResult,
+  createIncompleteDurableSyncResult, skippedDurableSync,
   durableSyncAccumulatorHasTerminalBoundary,
   durableSyncAccumulatorFromResult,
   finalizeDurableSyncCompletion,
@@ -452,7 +452,6 @@ import {
   SYNC_DENIED_RESPONSE,
   GOSSIP_DIAL_COOLDOWN_MS,
   GOSSIP_DIAL_TIMEOUT_MS,
-  CATCHUP_ON_CONNECT_COOLDOWN_MS,
   SYNC_RECONNECT_FLAP_GRACE_MS,
   MESSAGE_OUTBOX_TICK_MS,
   AGENT_PROFILE_HEARTBEAT_MS,
@@ -995,8 +994,10 @@ function nextSelectedSwmMetaRequesterScope(): SelectedSwmMetaRetentionScope {
 
 function waitForSyncPageFetch(
   entry: InFlightSyncPageFetch,
-  signal: AbortSignal | undefined,
+  { signal, lifetime }: Pick<SyncPageFetchOptions, 'signal' | 'lifetime'>,
 ): Promise<SyncPageResult> {
+  // Publish the physical lifetime before this waiter can detach.
+  lifetime?.trackPhysicalFetch(entry.promise);
   if (signal?.aborted) return Promise.reject(asSyncFetchAbortError(signal.reason));
   entry.waiters += 1;
 
@@ -1580,7 +1581,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // can enqueue recovery. Connection listeners below retain this same session.
     this.peerSyncSession.close();
     const peerEvents = new PeerSyncSession({
-      createJob: (remotePeer, session) => this.createSyncOnConnectPeerJobRunner(remotePeer, {}, session),
+      createJob: (remotePeer, session, admission, retries) => this.createSyncOnConnectPeerJobRunner(remotePeer, { admission, retries }, session),
       onInternalError: (remotePeer, error, stage, session) => {
         if (!session.checkpoint()) return;
         const detail = error instanceof Error ? error.message : String(error);
@@ -3812,7 +3813,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     this: DKGAgent,
     remotePeer: string,
     options: Readonly<{
-      initialProbe?: SyncReconcilerProbe;
+      initialProbe?: SyncReconcilerProbe; retries?: PeerQueueRetries;
+      admission?: 'retained';
       source?: SyncAdmissionSource;
     }> = {},
     session: PeerSyncSession = this.peerSyncSession,
@@ -3821,42 +3823,27 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     SyncReconcilerProbe
   > {
     const source = options.source ?? 'on-connect';
-    const jobAdmittedByInitialProbe = options.initialProbe !== undefined;
-    const automaticSelectedContextGraphIds = syncOnConnectEnabled(this.config)
+    const alreadyAdmitted = options.initialProbe !== undefined || options.admission === 'retained';
+    const cooling = () => Date.now() < (session.backoffFor(remotePeer)?.nextRetryAt ?? 0);
+    const automaticSelectedContextGraphIds = !(options.admission === 'retained' && cooling()) && syncOnConnectEnabled(this.config)
       && (this.config.syncSharedMemoryOnConnect ?? true)
       ? this.selectedSwmBootstrapContextGraphIdsForPeer(remotePeer)
       : [];
     return new ReconciledSyncOnConnectPeerJobRunner({
       acquireProbe: async () => {
-        // A supplied probe means the reconciler already admitted this whole
-        // peer-job transaction. Refresh later phase probes, but do not let the
-        // backoff that was explicitly bypassed suppress its invariant ordinary
-        // phase after optional selected work consumes the initial probe.
-        if (!jobAdmittedByInitialProbe) {
-          const backoff = session.backoffFor(remotePeer);
-          if (backoff && Date.now() < backoff.nextRetryAt) return null;
-        }
+        // Refresh the probe, but keep admission for phases and pending work
+        // accepted before the preceding runner committed peer backoff.
+        if (!alreadyAdmitted && cooling()) return null;
         return this.getSyncReconcilerProbe(remotePeer);
       },
-      runSelected: (recoveryPlan) => captureSyncOnConnectAttempt(
-        (onSyncAccounting) => this.trySelectedSwmRetryFromPeer(
-          remotePeer,
-          onSyncAccounting,
-          source,
-          recoveryPlan,
-        ),
+      runSelected: plan => prepareSelectedAttempt(
+        account => this.prepareSelectedSwmRetry(remotePeer, account, source, plan),
       ),
-      ...(automaticSelectedContextGraphIds.length === 0
-        ? {}
-        : {
-          runAutomaticSelected: () => captureSyncOnConnectAttempt(
-            (onSyncAccounting) => this.trySelectedSwmRetryFromPeer(
-              remotePeer,
-              onSyncAccounting,
-              source,
-            ),
-          ),
-        }),
+      ...(automaticSelectedContextGraphIds.length === 0 ? {} : {
+        runAutomaticSelected: () => prepareSelectedAttempt(
+          account => this.prepareSelectedSwmRetry(remotePeer, account, source),
+        ),
+      }),
       runOrdinary: (contextGraphIds) => captureSyncOnConnectAttempt(
         (onSyncAccounting) => this.trySyncFromPeer(
           remotePeer,
@@ -3898,83 +3885,20 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   ): boolean {
     if (!this.peerSyncSession.checkpoint()) return false;
     const syncTiming = this.config.syncReconcilerTiming;
-    const selectedSwmRetryRequired = options.rfc64RecoveryPlan !== undefined
-      || (
-        options.selectedSwmRetry === true
-        && this.selectedSwmBootstrapAdmission.isRetryRequired(remotePeer)
-      );
-    if (!syncOnConnectEnabled(this.config) && !selectedSwmRetryRequired) return false;
-    if (!this.networkAdmissionCoordinator.isAcceptedPeer(remotePeer)) {
-      return false;
-    }
-    const authorityScopeChanged = options.authorityCatchup !== undefined;
-    const ordinaryScope: SyncOnConnectGraphScope = options.authorityCatchup?.contextGraphIds ?? null;
-    if (authorityScopeChanged) this.peerSyncSession.clearBackoff(remotePeer);
+    const reason = options.authorityCatchup ? 'authority' : 'connect';
+    const work: PeerSyncWork = options.rfc64RecoveryPlan !== undefined
+      ? { reason, kind: 'exact', plan: options.rfc64RecoveryPlan }
+      : options.selectedSwmRetry && this.selectedSwmBootstrapAdmission.isRetryRequired(remotePeer)
+        ? { reason, kind: 'selected' }
+        : { reason, kind: 'ordinary', contextGraphIds: options.authorityCatchup?.contextGraphIds ?? null };
+    if (!syncOnConnectEnabled(this.config) && work.kind === 'ordinary') return false;
+    if (!this.networkAdmissionCoordinator.isAcceptedPeer(remotePeer)) return false;
     const now = Date.now();
-    const disconnectBoundary = this.syncOnConnectDisconnectBoundary(remotePeer, now);
-    const exactRecoveryPlan = options.rfc64RecoveryPlan;
-    const admissionState = this.peerSyncSession.admissionState(remotePeer);
-    const { lastExactQueued } = admissionState;
-    if (
-      exactRecoveryPlan !== undefined
-      && lastExactQueued > disconnectBoundary
-      && now - lastExactQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS
-    ) {
-      return false;
-    }
-    const { lastSuccessfulSync } = admissionState;
-    if (
-      !selectedSwmRetryRequired &&
-      !authorityScopeChanged &&
-      lastSuccessfulSync != null &&
-      lastSuccessfulSync > disconnectBoundary &&
-      now - lastSuccessfulSync < syncTiming.stalenessThresholdMs
-    ) {
-      return false;
-    }
-
-    const scheduler = this.getSyncOnConnectPeerScheduler();
-    if (scheduler.has(remotePeer)) {
-      if (exactRecoveryPlan !== undefined) {
-        const enqueued = scheduler.enqueueSelected(
-          remotePeer,
-          handleSyncError,
-          delayMs,
-          exactRecoveryPlan,
-        );
-        if (enqueued) this.peerSyncSession.recordExactQueued(remotePeer, now);
-        return enqueued;
-      }
-      return selectedSwmRetryRequired
-        ? false
-        : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, ordinaryScope);
-    }
-
-    const { lastQueued, backoff } = admissionState;
-    if (lastQueued > disconnectBoundary && now - lastQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS) {
-      // One exact post-catalog recovery may arrive just after an ordinary
-      // timer completed. Its dedicated timestamp above permits that upgrade
-      // once while keeping subsequent periodic exact plans bounded.
-      if (exactRecoveryPlan === undefined && !authorityScopeChanged) return false;
-    }
-
-    if (!authorityScopeChanged && backoff && now < backoff.nextRetryAt) {
-      return false;
-    }
-
-    // A graph-scoped pass leaves the peer's other graphs unsynced, so it must
-    // not hold off the next whole-scope on-connect pass.
-    if (ordinaryScope === null || selectedSwmRetryRequired) {
-      this.peerSyncSession.recordQueued(remotePeer, now, exactRecoveryPlan !== undefined);
-    }
-    return selectedSwmRetryRequired
-      ? scheduler.enqueueSelected(
-        remotePeer,
-        handleSyncError,
-        delayMs,
-        exactRecoveryPlan,
-      )
-      : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, ordinaryScope);
+    return this.peerSyncSession.enqueue({
+      remotePeer, work, handleSyncError, delayMs, now,
+      disconnectBoundary: this.syncOnConnectDisconnectBoundary(remotePeer, now),
+      stalenessThresholdMs: syncTiming.stalenessThresholdMs,
+    });
   }
 
   async attemptSyncFromPeerWithReconcilerAccounting(
@@ -4223,12 +4147,23 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     source: SyncAdmissionSource = 'on-connect',
     recoveryPlan?: Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>,
   ): Promise<SyncOnConnectOutcome | 'not-started'> {
+    const work = this.prepareSelectedSwmRetry(remotePeer, onSyncAccounting, source, recoveryPlan);
+    if (!work) return 'not-started';
+    return work.execute();
+  }
+
+  protected prepareSelectedSwmRetry(
+    this: DKGAgent, remotePeer: string,
+    onSyncAccounting: ((outcome: SyncOnConnectPeerOutcome) => void) | undefined,
+    source: SyncAdmissionSource,
+    recoveryPlan?: Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>,
+  ): SelectedWork | undefined {
     const session = this.peerSyncSession;
     const { signal } = session;
-    if (!session.checkpoint()) return 'not-started';
-    if (!this.started) return 'not-started';
+    if (!session.checkpoint()) return;
+    if (!this.started) return;
     if (!this.networkAdmissionCoordinator.isAcceptedPeer(remotePeer)) {
-      return 'not-started';
+      return;
     }
     const validatedRecoveryPlan = recoveryPlan === undefined
       ? null
@@ -4254,7 +4189,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const requestedContextGraphIds = requestedTargets.map(({ contextGraphId }) => contextGraphId);
     if (requestedContextGraphIds.length === 0) {
       this.selectedSwmBootstrapAdmission.request(remotePeer, requestedContextGraphIds);
-      return 'not-started';
+      return;
     }
     if (
       requestedScope.kind === 'selected-public'
@@ -4262,8 +4197,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         remotePeer,
         requestedContextGraphIds,
       )
-    ) return 'not-started';
-    return runSelectedSharedMemoryRetry({
+    ) return;
+    const execute = () => runSelectedSharedMemoryRetry({
       remotePeer,
       syncingPeers: session,
       signal,
@@ -4299,6 +4234,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         }
       },
     });
+    return { targets: requestedTargets, execute };
   }
 
   async planSharedMemorySyncContextGraphs(
@@ -5008,6 +4944,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       && await this.rfc64PrivateRootSwmOnLegacyLaneV1(contextGraphId) === true;
   }
 
+  async durableSyncRefusalV1(this: DKGAgent, contextGraphId: string): Promise<DurableSyncResult['notAttempted']> {
+    if (!durableSyncEnabled(this.config)) return 'durable-disabled';
+    const canUse = this.canUseLegacyDurableSyncForContextGraphV1
+      ?? LifecycleSyncMethods.prototype.canUseLegacyDurableSyncForContextGraphV1;
+    return await canUse.call(this, contextGraphId) ? undefined : 'catalog-authoritative';
+  }
+
   async syncFromPeerDetailed(this: DKGAgent,
     remotePeerId: string,
     contextGraphIds: string[],
@@ -5021,21 +4964,16 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const ctx = createOperationContext('sync');
     if (!durableSyncEnabled(this.config)) {
       this.log.warn(ctx, `Skipping durable sync from ${remotePeerId.slice(-8)} (DKG_DURABLE_SYNC_ENABLED=0)`);
-      return createIncompleteDurableSyncResult();
+      return skippedDurableSync('durable-disabled');
     }
     const requestedContextGraphCount = contextGraphIds.length;
-    const legacyDurableAllowed = await Promise.all(contextGraphIds.map((contextGraphId) =>
-      LifecycleSyncMethods.prototype.canUseLegacyDurableSyncForContextGraphV1.call(
-        this, contextGraphId,
-      )));
-    contextGraphIds = contextGraphIds.filter((_, index) => legacyDurableAllowed[index]);
+    const refusals = await Promise.all(contextGraphIds.map(id =>
+      LifecycleSyncMethods.prototype.durableSyncRefusalV1.call(this, id)));
+    contextGraphIds = contextGraphIds.filter((_, index) => !refusals[index]);
     if (contextGraphIds.length !== requestedContextGraphCount) {
-      this.log.debug(
-        ctx,
-        `Skipped ${requestedContextGraphCount - contextGraphIds.length} catalog-authoritative CG(s) from legacy durable sync`,
-      );
+      this.log.debug(ctx, `Skipped ${requestedContextGraphCount - contextGraphIds.length} CG(s) from legacy durable sync`);
     }
-    if (contextGraphIds.length === 0) return createIncompleteDurableSyncResult();
+    if (!contextGraphIds.length) return skippedDurableSync(refusals[0] ?? true);
     // OT-RFC-59 — peel off the public CGs this peer serves via the O(delta) changelog
     // lane; the rest fall through to the legacy full-scan lane below. STRICTLY ADDITIVE:
     // gated on this node's `store.changelog` flag, and ANY failure returns every CG to
@@ -5717,7 +5655,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           ownerSource: existing.ownerSource,
           joinerSource: pageFetchSource,
         });
-        return waitForSyncPageFetch(existing, signal);
+        return waitForSyncPageFetch(existing, options);
       }
       if (coalescingKey && existingLane) {
         existingLane.delete(coalescingKey);
@@ -5851,7 +5789,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       }
       coalescingLane.set(coalescingKey, entry);
     }
-    return waitForSyncPageFetch(entry, signal);
+    return waitForSyncPageFetch(entry, options);
   }
 
   /**
@@ -6086,7 +6024,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       : { kind: 'ordinary-shared-memory', shared };
     if (!durableSyncEnabled(this.config)) {
       this.log.warn(ctx, `Skipping shared-memory sync from ${remotePeerId.slice(-8)} (DKG_DURABLE_SYNC_ENABLED=0)`);
-      return execution(emptySharedMemorySyncResult());
+      return execution({ ...emptySharedMemorySyncResult(), notAttempted: 'durable-disabled' });
     }
     const recoveryExecutor = this.createSwmTargetExecutorSessionV1();
     const recoverPrivateContextGraph = async (
@@ -6590,6 +6528,12 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       candidatesAreSyncCapable?: boolean;
     } = {},
   ): Promise<DurableRecoveryExecution> {
+    if (!durableSyncEnabled(this.config)) {
+      return {
+        outcome: 'no-progress', result: skippedDurableSync('durable-disabled'),
+        peerResults: [], slices: 0, safeOffset: 0,
+      };
+    }
     const ctx = createOperationContext('sync');
     return durableRecoveryRunnerFor(this).run({
       contextGraphId,
@@ -6621,10 +6565,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         isSyncCapable: (peerId) => this.waitForSyncProtocol({
           toString: () => peerId,
         }),
+        graphRoundRefusal: () => LifecycleSyncMethods.prototype.durableSyncRefusalV1.call(this, contextGraphId),
         executeSlice: async (peerId, recovery) => {
-          if (!durableSyncEnabled(this.config) || !await this.canUseLegacyDurableSyncForContextGraphV1(contextGraphId)) {
-            return { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' }, admission: 'not-started' };
-          }
           return this.runGraphOwnedDurableRecoveryRound({ ctx, remotePeerId: peerId, contextGraphId,
             recovery,
             options: { stopOnBackoffWorthyFailure: true, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS,
@@ -6947,7 +6889,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // and the result array is unchanged (input order, one entry per peer) — the
     // load is just staggered into waves.
     let results: Array<{
-      durable: DurableSyncResult;
+      durable: DurableSyncResult | undefined;
       shared: SharedMemorySyncResult | null;
     }>;
     if (coordinatedRecovery && syncCapable.length > 0) {
@@ -6973,7 +6915,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         catchupPeers,
         CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
         async (remotePeerId) => ({
-          durable: durableByPeer.get(remotePeerId) ?? createIncompleteDurableSyncResult(),
+          durable: durableByPeer.get(remotePeerId),
           shared: includeSharedMemory
             ? await runCatchupPlaneWithPolicy(
                 stats?.mode ?? 'background',
@@ -7028,40 +6970,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // or cleanly completed empty. Empty responses still count as a
       // legitimate host response, but a no-progress timeout must not make the
       // subscribe/VM catch-up path report a successful peer.
-      const durableProgress = classifyDurableProgress(r.durable, {
-        complete: r.durable.complete,
-      });
-      const sharedProgress = r.shared ? classifyDurableProgress(r.shared) : null;
+      const durable = r.durable;
+      const durablePlane = classifyCatchupPlane(durable, durable?.complete);
+      const verdict = catchupPeerVerdict(durablePlane, classifyCatchupPlane(r.shared));
       if (r.shared) sharedRounds.fold(remotePeerId, r.shared);
-      const durableFailed = durableProgress.transportFailed;
-      const sharedFailed = Boolean(sharedProgress?.transportFailed);
-      const durablePhaseFailed = durableProgress.phaseFailed;
-      const sharedPhaseFailed = Boolean(sharedProgress?.phaseFailed);
-      const durableDeferred = durableProgress.deferredByBackpressure;
-      const sharedDeferred = Boolean(sharedProgress?.deferredByBackpressure);
-      const peerDeferred = durableDeferred || sharedDeferred;
-      const peerDeniedRound = durableProgress.denied || Boolean(sharedProgress?.denied);
-      const peerMadeProgress = durableProgress.madeReadinessProgress
-        || Boolean(sharedProgress?.madeReadinessProgress);
-      const peerMetadataOnly = !peerMadeProgress
-        && (durableProgress.hasMetadataEvidence || Boolean(sharedProgress?.hasMetadataEvidence));
-      const peerTimedOut = durableProgress.timedOut || Boolean(sharedProgress?.timedOut);
-      // A deferred plane only counts as a response when the peer actually
-      // delivered something before local admission pressure stopped the batch.
-      const durableResponded = !durableFailed && (!durableDeferred || (
-        r.durable.bytesReceived > 0
-        || r.durable.completedPhases > 0
-        || r.durable.emptyResponses > 0
-        || r.durable.insertedMetaTriples > 0
-        || r.durable.insertedDataTriples > 0
-      ));
-      const sharedResponded = Boolean(r.shared && !sharedFailed && (!sharedDeferred || (
-        r.shared.bytesReceived > 0
-        || r.shared.completedPhases > 0
-        || r.shared.emptyResponses > 0
-        || r.shared.insertedMetaTriples > 0
-        || r.shared.insertedDataTriples > 0
-      )));
       // Readiness is a per-plane, per-peer proof. Keep aggregate failures in
       // diagnostics, but do not let a stale/denied peer erase the completed
       // snapshot delivered by another peer. Requiring the inserts and clean
@@ -7069,89 +6981,52 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // against promoting a partially inserted, subsequently timed-out round.
       // A plane deferred by local admission pressure did not complete, so it
       // cannot stand as readiness evidence either.
-      const durableCompletedCleanly = durableProgress.completedReadinessCleanly;
-      if (durableCompletedCleanly) {
-        cleanDurableDataSynced += r.durable.insertedDataTriples;
+      deferredBackpressure += r.shared?.deferredBackpressure ?? 0;
+      if (verdict.denied) accessDeniedPeers.add(remotePeerId);
+      if (verdict.responded) peersResponded.add(remotePeerId);
+      if (verdict.succeeded) peersSucceeded.add(remotePeerId);
+      if (!durablePlane || !durable) continue;
+      if (durablePlane.progress.completedReadinessCleanly) {
+        cleanDurableDataSynced += durable.insertedDataTriples;
         cleanDurablePrivateOnlyCompletions +=
-          durableProgress.hasVerifiedPrivateOnlyResponse ? 1 : 0;
-        cleanDurableHeldAssets += r.durable.verifiedHeldAssets ?? 0;
+          durablePlane.progress.hasVerifiedPrivateOnlyResponse ? 1 : 0;
+        cleanDurableHeldAssets += durable.verifiedHeldAssets ?? 0;
       }
-      if (durableResponded || sharedResponded) {
-        peersResponded.add(remotePeerId);
-      }
-      if (
-        !durableFailed &&
-        !sharedFailed &&
-        !durablePhaseFailed &&
-        !sharedPhaseFailed &&
-        !peerDeniedRound &&
-        // Mirrors `catchupPeerSucceeded` in the CLI runner exactly, so the
-        // inline and worker-backed catch-up paths classify a peer identically.
-        !peerDeferred &&
-        !peerTimedOut &&
-        !durableProgress.integrityRejected &&
-        (peerMadeProgress || !peerMetadataOnly)
-      ) {
-        peersSucceeded.add(remotePeerId);
-      }
-      dataSynced += r.durable.insertedDataTriples;
-      diagnostics.durable.fetchedMetaTriples += r.durable.fetchedMetaTriples;
-      diagnostics.durable.fetchedDataTriples += r.durable.fetchedDataTriples;
-      diagnostics.durable.insertedMetaTriples += r.durable.insertedMetaTriples;
-      diagnostics.durable.insertedDataTriples += r.durable.insertedDataTriples;
-      diagnostics.durable.bytesReceived += r.durable.bytesReceived;
-      diagnostics.durable.resumedPhases += r.durable.resumedPhases;
-      diagnostics.durable.timedOutPhases += r.durable.timedOutPhases;
-      diagnostics.durable.completedPhases += r.durable.completedPhases;
-      diagnostics.durable.checkpointAdvances += r.durable.checkpointAdvances;
-      diagnostics.durable.emptyResponses += r.durable.emptyResponses;
-      diagnostics.durable.metaOnlyResponses += r.durable.metaOnlyResponses;
+      dataSynced += durable.insertedDataTriples;
+      diagnostics.durable.fetchedMetaTriples += durable.fetchedMetaTriples;
+      diagnostics.durable.fetchedDataTriples += durable.fetchedDataTriples;
+      diagnostics.durable.insertedMetaTriples += durable.insertedMetaTriples;
+      diagnostics.durable.insertedDataTriples += durable.insertedDataTriples;
+      diagnostics.durable.bytesReceived += durable.bytesReceived;
+      diagnostics.durable.resumedPhases += durable.resumedPhases;
+      diagnostics.durable.timedOutPhases += durable.timedOutPhases;
+      diagnostics.durable.completedPhases += durable.completedPhases;
+      diagnostics.durable.checkpointAdvances += durable.checkpointAdvances;
+      diagnostics.durable.emptyResponses += durable.emptyResponses;
+      diagnostics.durable.metaOnlyResponses += durable.metaOnlyResponses;
       diagnostics.durable.verifiedPrivateOnlyResponses +=
-        r.durable.verifiedPrivateOnlyResponses;
-      diagnostics.durable.dataRejectedMissingMeta += r.durable.dataRejectedMissingMeta;
-      diagnostics.durable.rejectedKcs += r.durable.rejectedKcs;
-      diagnostics.durable.failedPeers += r.durable.failedPeers;
-      diagnostics.durable.failedPhases += r.durable.failedPhases ?? 0;
+        durable.verifiedPrivateOnlyResponses;
+      diagnostics.durable.dataRejectedMissingMeta += durable.dataRejectedMissingMeta;
+      diagnostics.durable.rejectedKcs += durable.rejectedKcs;
+      diagnostics.durable.failedPeers += durable.failedPeers;
+      diagnostics.durable.failedPhases += durable.failedPhases ?? 0;
       diagnostics.durable.deferredBackpressure = (diagnostics.durable.deferredBackpressure ?? 0)
-        + (r.durable.deferredBackpressure ?? 0);
-      deferredBackpressure += r.durable.deferredBackpressure ?? 0;
-      let peerDenied = durableProgress.denied;
-      if (r.shared) {
-        deferredBackpressure += r.shared.deferredBackpressure ?? 0;
-        peerDenied = peerDenied || Boolean(sharedProgress?.denied);
-      }
-      if (peerDenied) accessDeniedPeers.add(remotePeerId);
+        + (durable.deferredBackpressure ?? 0);
+      deferredBackpressure += durable.deferredBackpressure ?? 0;
+
     }
 
     const accumulateContinuationShared = (
       remotePeerId: string,
       shared: SharedMemorySyncResult,
     ): void => {
-      const progress = classifyDurableProgress(shared);
       sharedRounds.fold(remotePeerId, shared);
       deferredBackpressure += shared.deferredBackpressure ?? 0;
 
-      const responded = !progress.transportFailed
-        && (!progress.deferredByBackpressure || (
-          shared.bytesReceived > 0
-          || shared.completedPhases > 0
-          || shared.emptyResponses > 0
-          || shared.insertedMetaTriples > 0
-          || shared.insertedDataTriples > 0
-        ));
-      if (responded) peersResponded.add(remotePeerId);
-      if (
-        !progress.transportFailed
-        && !progress.phaseFailed
-        && !progress.denied
-        && !progress.deferredByBackpressure
-        && !progress.timedOut
-        && !progress.integrityRejected
-        && (progress.madeReadinessProgress || !progress.hasMetadataEvidence)
-      ) {
-        peersSucceeded.add(remotePeerId);
-      }
-      if (progress.denied) accessDeniedPeers.add(remotePeerId);
+      const verdict = catchupPeerVerdict(undefined, classifyCatchupPlane(shared));
+      if (verdict.responded) peersResponded.add(remotePeerId);
+      if (verdict.succeeded) peersSucceeded.add(remotePeerId);
+      if (verdict.denied) accessDeniedPeers.add(remotePeerId);
 
     };
 

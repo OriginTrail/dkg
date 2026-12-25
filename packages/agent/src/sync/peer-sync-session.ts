@@ -1,8 +1,9 @@
+import { CATCHUP_ON_CONNECT_COOLDOWN_MS } from '../dkg-agent-constants.js';
 import { PeerEventLifetime } from '../p2p/peer-event-lifetime.js';
 import type { SyncReconcilerBackoff } from '../dkg-agent-types.js';
 import type { Rfc64AuthorizedSwmRecoveryPlanV1 } from '../rfc64/swm-recovery-plan-v1.js';
 import {
-  SyncOnConnectPeerScheduler,
+  SyncOnConnectPeerScheduler, type PeerQueueRequest, type PeerSyncWork as Work,
   type SyncOnConnectPeerJobRunner,
   type SyncOnConnectSchedulerInternalStage,
 } from './on-connect/peer-scheduler.js';
@@ -15,11 +16,14 @@ import {
 
 type RecoveryPlan = Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>;
 
+import type { PeerQueueRetries } from './on-connect/attempt-accounting.js';
+export type PeerSyncWork = Work<RecoveryPlan>;
+
 export interface PeerSyncSessionCallbacks {
   /** The constructed session is supplied explicitly when the lazy job is created. */
   readonly createJob: (
     remotePeer: string,
-    session: PeerSyncSession,
+    session: PeerSyncSession, admission: 'retained' | undefined, retries: PeerQueueRetries,
   ) => SyncOnConnectPeerJobRunner<RecoveryPlan>;
   readonly onInternalError: (
     remotePeer: string,
@@ -56,7 +60,8 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
   getScheduler(): SyncOnConnectPeerScheduler<RecoveryPlan> {
     if (this.scheduler === null) {
       this.scheduler = new SyncOnConnectPeerScheduler({
-        createJob: (remotePeer) => this.schedulerCallbacks.createJob(remotePeer, this),
+        createJob: (remotePeer, continuing, retries) =>
+          this.schedulerCallbacks.createJob(remotePeer, this, continuing ? 'retained' : undefined, retries),
         onInternalError: (remotePeer, error, stage) => (
           this.schedulerCallbacks.onInternalError(remotePeer, error, stage, this)
         ),
@@ -85,6 +90,38 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
     if (!this.skippedNoSyncPeers.has(peerId)) return false;
     this.skippedNoSyncPeers.delete(peerId);
     return true;
+  }
+
+  /** Queue admission and its timestamps belong to the same session as the scheduler. */
+  enqueue(input: PeerQueueRequest<RecoveryPlan> & {
+    now: number; disconnectBoundary: number; stalenessThresholdMs: number;
+  }): boolean {
+    if (!this.checkpoint()) return false;
+    const { remotePeer, work, now, disconnectBoundary, stalenessThresholdMs } = input;
+    const { lastExactQueued, lastSuccessfulSync, lastQueued, backoff } = this.admissionState(remotePeer);
+    const scheduler = this.getScheduler();
+    const stage = scheduler.stage(remotePeer);
+    if (stage === 'closed' || (stage !== 'new' && work.kind === 'selected')) return false;
+    const authority = work.reason === 'authority';
+    if (work.kind === 'exact' && lastExactQueued > disconnectBoundary
+      && now - lastExactQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS) return false;
+    if (work.kind === 'ordinary' && !authority && lastSuccessfulSync != null && lastSuccessfulSync > disconnectBoundary
+      && now - lastSuccessfulSync < stalenessThresholdMs) return false;
+    const cooling = work.kind !== 'exact' && lastQueued > disconnectBoundary
+      && now - lastQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS;
+    // A runner that hands over to the next one can commit backoff while the
+    // queue goes on: work accepted before keeps its place, new work waits.
+    const backingOff = stage !== 'initial' && backoff !== undefined && now < backoff.nextRetryAt;
+    if (!authority && ((stage === 'new' && cooling) || backingOff)) return false;
+
+    const resetBackoff = authority && stage !== 'continuation';
+    const recordQueue = stage === 'new' && (work.kind !== 'ordinary' || work.contextGraphIds === null);
+    const changed = scheduler.place(input);
+    // Authority can unblock a delayed pass even if its pending scope already covers the request.
+    if (resetBackoff) this.clearBackoff(remotePeer);
+    if (changed && recordQueue) this.recordQueued(remotePeer, now, work.kind === 'exact');
+    else if (changed && work.kind === 'exact') this.recordExactQueued(remotePeer, now);
+    return changed;
   }
 
   admissionState(peerId: string): Readonly<{

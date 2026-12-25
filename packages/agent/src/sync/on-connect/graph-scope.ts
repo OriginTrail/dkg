@@ -42,14 +42,27 @@ export function graphScopedSyncOnConnectPeerOutcome(
   return { ...outcome, fresh: false, progress: false };
 }
 
+/** The longest an accepted graph waits while others keep being accepted. */
+const LONGEST_BATCH_MS = 60_000;
+/** After this long without a new graph the next one waits the shortest time again. */
+const BATCH_RESET_MS = 60_000;
+
 /**
  * Coalesce the graphs whose accepted authority changed within one quiet
- * window into a single catch-up. Each new graph restarts the window, as the
- * peer-wide catch-up did before it was scoped.
+ * window into a single catch-up. Distinct graphs restart the quiet window, but
+ * the oldest accepted graph waits at most two windows. While graphs keep being
+ * accepted, as after a restart of a node with many of them, that limit doubles
+ * from batch to batch up to a minute, because every batch is a pass with every
+ * connected peer. It starts over after a minute without a new graph.
  */
 export class AuthorityAcceptedCatchupBatch {
-  private timer: ReturnType<typeof setTimeout> | null = null;
-  private contextGraphIds = new Set<string>();
+  private latestMs = 0;
+  private acceptedAt = Number.NEGATIVE_INFINITY;
+  private active: {
+    graphs: Set<string>;
+    quiet: ReturnType<typeof setTimeout>;
+    deadline: ReturnType<typeof setTimeout>;
+  } | null = null;
 
   constructor(
     private readonly delayMs: number,
@@ -57,16 +70,29 @@ export class AuthorityAcceptedCatchupBatch {
   ) {}
 
   add(contextGraphId: string): void {
-    this.contextGraphIds.add(contextGraphId);
-    if (this.timer !== null) clearTimeout(this.timer);
-    const timer = setTimeout(() => {
-      if (this.timer !== timer) return;
-      this.timer = null;
-      const contextGraphIds = this.contextGraphIds;
-      this.contextGraphIds = new Set();
-      this.run(contextGraphIds);
-    }, this.delayMs);
-    (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
-    this.timer = timer;
+    if (this.active?.graphs.has(contextGraphId)) return;
+    const now = Date.now();
+    const isFirst = now - this.acceptedAt >= BATCH_RESET_MS;
+    this.acceptedAt = now;
+    if (this.active) {
+      this.active.graphs.add(contextGraphId);
+      this.active.quiet.refresh();
+      return;
+    }
+    const quiet = setTimeout(this.flush, this.delayMs);
+    this.latestMs = isFirst ? 2 * this.delayMs : Math.min(2 * this.latestMs, LONGEST_BATCH_MS);
+    const deadline = setTimeout(this.flush, this.latestMs);
+    quiet.unref?.();
+    deadline.unref?.();
+    this.active = { graphs: new Set([contextGraphId]), quiet, deadline };
   }
+
+  private readonly flush = (): void => {
+    const batch = this.active;
+    if (!batch) return;
+    this.active = null;
+    clearTimeout(batch.quiet);
+    clearTimeout(batch.deadline);
+    this.run(batch.graphs);
+  };
 }
