@@ -14,6 +14,7 @@ import {
   computeSwmAuthorInventoryScopeDigestV1,
   contextGraphAssertionUri,
   contextGraphDataGraphUri,
+  contextGraphSharedMemoryMetaUri,
   contextGraphMetaUri,
   createOperationContext,
   DKG_ONTOLOGY,
@@ -1642,7 +1643,12 @@ describe('RFC-64 rollout authority integration', () => {
     })).not.toThrow();
   }, 30_000);
 
-  it('promotes an owner-signed SWM inventory after late finalized authority and converges without reconnect', async () => {
+  it.each([
+    ['after shares were only added', false],
+    ['after a share was taken off the list again', true],
+  ])('promotes an owner-signed SWM inventory after late finalized authority and converges without reconnect, %s', async (
+    _case, tookOneOff,
+  ) => {
     // Live-testnet ordering: the author has already produced a valid
     // owner-signed inventory/catalog generation while the finalized authority
     // index still reports absence. Registration becomes visible only to the
@@ -1799,6 +1805,45 @@ describe('RFC-64 rollout authority integration', () => {
       inventoryRowCount: '1',
     });
 
+    if (tookOneOff) {
+      const settle = async () => {
+        await publisher.awaitInFlightRfc64SwmInventoryObserversV1();
+        await publisher.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+        await publisher.whenRfc64CatalogHeadDeliveryIdleV1();
+        await receiver.whenRfc64PublicCatalogReceiverIdleV1();
+      };
+      const receiverRows = () => receiver.readRfc64AppliedCatalogHeadV1({
+        catalogScopeDigest: catalogScopeDigest(),
+        authorAddress: AUTHOR,
+      })?.inventoryRowCount;
+      await seedRfc64SwmWorkspaceV1(publisher, LATE_AUTHORITY_SECOND_SHARE);
+      await publisher.afterDurableSwmPromotionV1({
+        contextGraphId: CONTEXT_GRAPH_ID,
+        assertionCoordinate: LATE_AUTHORITY_SECOND_SHARE.assertionCoordinate,
+        lifecycleAgentAddress: AUTHOR,
+        shareOperationId: LATE_AUTHORITY_SECOND_SHARE.shareOperationId,
+        ctx: createOperationContext('share'),
+      });
+      await settle();
+      expect(receiverRows()).toBe('2');
+      const { scope, row } = await (publisher as any).prepareRfc64SwmAuthorInventoryRowV1({
+        contextGraphId: CONTEXT_GRAPH_ID,
+        assertionCoordinate: LATE_AUTHORITY_SECOND_SHARE.assertionCoordinate,
+        lifecycleAgentAddress: AUTHOR,
+        shareOperationId: LATE_AUTHORITY_SECOND_SHARE.shareOperationId,
+      });
+      await publisher.removeRfc64SwmAuthorInventoryConfirmedRowV1({
+        scope,
+        expectedRow: { kaUal: row.kaUal, assertionVersion: row.assertionVersion, sealDigest: row.sealDigest },
+      });
+      publisher.requestRfc64SwmCatalogProjectionV1({
+        contextGraphId: CONTEXT_GRAPH_ID as ContextGraphIdV1,
+        authorAddress: AUTHOR,
+      });
+      await settle();
+      expect(receiverRows()).toBe('1');
+    }
+
     vi.useFakeTimers();
     try {
       // Bind both existing subscriptions while the finalized projection still
@@ -1892,22 +1937,15 @@ describe('RFC-64 rollout authority integration', () => {
     })).toBeNull();
   }, 60_000);
 
-  it('fails a stale owner-generation inventory closed without mutating either generation', async () => {
+  it('leaves a share that has gone since behind when the graph is registered', async () => {
     const fixture = await prepareLateAuthorityPromotionFixtureV1({
-      name: 'late-authority-stale-source-fail-closed',
-      assertionCoordinate: 'late-authority-stale-source',
-      shareOperationId: 'late-authority-stale-source-operation',
+      name: 'late-authority-gone-share',
+      assertionCoordinate: 'late-authority-gone-share',
+      shareOperationId: 'late-authority-gone-share-operation',
       kaNumber: 93n,
     });
-    const sourceBefore = fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
-      inventoryScopeDigest: fixture.ownerScopeDigest,
-      authorAddress: AUTHOR,
-    });
-    expect(sourceBefore).toMatchObject({ head: { payload: { totalRows: '1' } } });
-    expect(fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
-      inventoryScopeDigest: fixture.targetScopeDigest,
-      authorAddress: AUTHOR,
-    })).toBeNull();
+    await seedRfc64SwmWorkspaceV1(fixture.agent, LATE_AUTHORITY_SECOND_SHARE);
+    await addToOwnerSignedListV1(fixture, LATE_AUTHORITY_SECOND_SHARE);
 
     await (fixture.agent as any).publisher.clearPublishedKnowledgeAssetSwm(
       CONTEXT_GRAPH_ID,
@@ -1920,23 +1958,37 @@ describe('RFC-64 rollout authority integration', () => {
       fixture.kaUal,
     );
 
-    // The thrown failure is consumed by the authority recovery dispatcher's
-    // owned retry policy in production; it must never look like a successful,
-    // selectively-truncated migration.
     await expect(fixture.agent.promoteRfc64OwnerSignedSwmInventoriesV1(
       CONTEXT_GRAPH_ID,
-    )).rejects.toThrow(/stale source row.*workspace-mismatch/u);
-    expect(fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
-      inventoryScopeDigest: fixture.ownerScopeDigest,
-      authorAddress: AUTHOR,
-    })?.head.objectDigest).toBe(sourceBefore?.head.objectDigest);
+    )).resolves.toMatchObject({ authors: 1, rows: 1 });
+    expectCarriedOverV1(fixture, [LATE_AUTHORITY_SECOND_SHARE.assertionCoordinate]);
+  });
+
+  it('stops without a change while a listed share is only half here', async () => {
+    const fixture = await prepareLateAuthorityPromotionFixtureV1({
+      name: 'late-authority-half-share',
+      assertionCoordinate: 'late-authority-half-share',
+      shareOperationId: 'late-authority-half-share-operation',
+      kaNumber: 93n,
+    });
+    const sourceBefore = readOwnerSignedListV1(fixture);
+    // The head has gone, the operation that made the share is still recorded.
+    await fixture.agent.store.deleteByPattern({
+      graph: contextGraphSharedMemoryMetaUri(CONTEXT_GRAPH_ID),
+      subject: `${fixture.kaUal}#dkg-swm-head`,
+    });
+
+    await expect(fixture.agent.promoteRfc64OwnerSignedSwmInventoriesV1(
+      CONTEXT_GRAPH_ID,
+    )).rejects.toThrow(/neither here in full nor gone, first late-authority-half-share \(uncommitted\)/u);
+    expect(readOwnerSignedListV1(fixture)?.head.objectDigest).toBe(sourceBefore?.head.objectDigest);
     expect(fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
       inventoryScopeDigest: fixture.targetScopeDigest,
       authorAddress: AUTHOR,
     })).toBeNull();
   });
 
-  it('fails closed while the owner applied catalog lags an additions-only source inventory', async () => {
+  it('carries over what the owner-signed catalog had no time to name', async () => {
     const fixture = await prepareLateAuthorityPromotionFixtureV1({
       name: 'late-authority-owner-catalog-lag',
       assertionCoordinate: 'late-authority-owner-catalog-lag',
@@ -1945,24 +1997,8 @@ describe('RFC-64 rollout authority integration', () => {
       projectOwnerCatalog: true,
       deferFinalizedAuthority: true,
     });
-    await seedRfc64SwmWorkspaceV1(fixture.agent, {
-      assertionCoordinate: 'late-authority-owner-catalog-lag-second',
-      shareOperationId: 'late-authority-owner-catalog-lag-second-operation',
-      kaNumber: 98n,
-    });
-    await expect(fixture.agent.recordRfc64SwmAuthorInventoryShadowV1({
-      contextGraphId: CONTEXT_GRAPH_ID,
-      assertionCoordinate: 'late-authority-owner-catalog-lag-second',
-      lifecycleAgentAddress: AUTHOR,
-      shareOperationId: 'late-authority-owner-catalog-lag-second-operation',
-    })).resolves.toMatchObject({ status: 'applied' });
-    const sourceAhead = fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
-      inventoryScopeDigest: fixture.ownerScopeDigest,
-      authorAddress: AUTHOR,
-    });
-    expect(sourceAhead).toMatchObject({
-      head: { payload: { version: '1', totalRows: '2' } },
-    });
+    await seedRfc64SwmWorkspaceV1(fixture.agent, LATE_AUTHORITY_SECOND_SHARE);
+    await addToOwnerSignedListV1(fixture, LATE_AUTHORITY_SECOND_SHARE);
     expect(fixture.agent.readRfc64AppliedCatalogHeadV1({
       catalogScopeDigest: catalogScopeDigest(),
       authorAddress: AUTHOR,
@@ -1971,18 +2007,13 @@ describe('RFC-64 rollout authority integration', () => {
     fixture.acceptFinalizedAuthority();
     await expect(fixture.agent.promoteRfc64OwnerSignedSwmInventoriesV1(
       CONTEXT_GRAPH_ID,
-    )).rejects.toThrow(/inventory differs from its exact applied catalog row set/u);
-    expect(fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
-      inventoryScopeDigest: fixture.ownerScopeDigest,
-      authorAddress: AUTHOR,
-    })?.head.objectDigest).toBe(sourceAhead?.head.objectDigest);
-    expect(fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
-      inventoryScopeDigest: fixture.targetScopeDigest,
-      authorAddress: AUTHOR,
-    })).toBeNull();
+    )).resolves.toMatchObject({ authors: 1, rows: 2 });
+    expectCarriedOverV1(fixture, [
+      fixture.assertionCoordinate, LATE_AUTHORITY_SECOND_SHARE.assertionCoordinate,
+    ]);
   });
 
-  it('fails closed for a removal-bearing owner lineage even at exact current parity', async () => {
+  it('carries the other shares over after one was taken off the owner-signed list', async () => {
     const fixture = await prepareLateAuthorityPromotionFixtureV1({
       name: 'late-authority-owner-removal-lineage',
       assertionCoordinate: 'late-authority-owner-removal-lineage',
@@ -1991,10 +2022,10 @@ describe('RFC-64 rollout authority integration', () => {
       projectOwnerCatalog: true,
       deferFinalizedAuthority: true,
     });
-    const sourceRow = fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
-      inventoryScopeDigest: fixture.ownerScopeDigest,
-      authorAddress: AUTHOR,
-    })!.rows[0]!;
+    await seedRfc64SwmWorkspaceV1(fixture.agent, LATE_AUTHORITY_SECOND_SHARE);
+    await addToOwnerSignedListV1(fixture, LATE_AUTHORITY_SECOND_SHARE);
+    const sourceRow = readOwnerSignedListV1(fixture)!.rows
+      .find(({ kaUal }) => kaUal === fixture.kaUal)!;
     await fixture.agent.removeRfc64SwmAuthorInventoryConfirmedRowV1({
       scope: fixture.ownerScope,
       expectedRow: {
@@ -2007,99 +2038,47 @@ describe('RFC-64 rollout authority integration', () => {
       contextGraphId: CONTEXT_GRAPH_ID as ContextGraphIdV1,
       authorAddress: AUTHOR,
     });
-    const sourceAfterRemoval = fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
-      inventoryScopeDigest: fixture.ownerScopeDigest,
-      authorAddress: AUTHOR,
+    expect(readOwnerSignedListV1(fixture)).toMatchObject({
+      head: { payload: { version: '2', totalRows: '1' } },
     });
-    expect(sourceAfterRemoval?.rows).toEqual([]);
-    expect(fixture.agent.readRfc64AppliedCatalogHeadV1({
-      catalogScopeDigest: catalogScopeDigest(),
-      authorAddress: AUTHOR,
-    })).toMatchObject({ catalogVersion: '2', inventoryRowCount: '0' });
 
     fixture.acceptFinalizedAuthority();
     await expect(fixture.agent.promoteRfc64OwnerSignedSwmInventoriesV1(
       CONTEXT_GRAPH_ID,
-    )).rejects.toThrow(/requires an additions-only source lineage/u);
-    expect(fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
-      inventoryScopeDigest: fixture.ownerScopeDigest,
-      authorAddress: AUTHOR,
-    })?.head.objectDigest).toBe(sourceAfterRemoval?.head.objectDigest);
-    expect(fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
-      inventoryScopeDigest: fixture.targetScopeDigest,
-      authorAddress: AUTHOR,
-    })).toBeNull();
+    )).resolves.toMatchObject({ authors: 1, rows: 1 });
+    expectCarriedOverV1(fixture, [LATE_AUTHORITY_SECOND_SHARE.assertionCoordinate]);
   });
 
-  it('rejects a reset source when the owner catalog has a prior removal lineage', async () => {
+  it('carries a share over that was replaced before the registration, in its latest version', async () => {
     const fixture = await prepareLateAuthorityPromotionFixtureV1({
-      name: 'late-authority-owner-reset-lineage',
-      assertionCoordinate: 'late-authority-owner-reset-lineage',
-      shareOperationId: 'late-authority-owner-reset-lineage-operation',
+      name: 'late-authority-replaced-share',
+      assertionCoordinate: 'late-authority-replaced-share',
+      shareOperationId: 'late-authority-replaced-share-first',
       kaNumber: 99n,
       projectOwnerCatalog: true,
       deferFinalizedAuthority: true,
     });
-    const sourceRow = fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
-      inventoryScopeDigest: fixture.ownerScopeDigest,
-      authorAddress: AUTHOR,
-    })!.rows[0]!;
-    await fixture.agent.removeRfc64SwmAuthorInventoryConfirmedRowV1({
-      scope: fixture.ownerScope,
-      expectedRow: {
-        kaUal: sourceRow.kaUal,
-        assertionVersion: sourceRow.assertionVersion,
-        sealDigest: sourceRow.sealDigest,
-      },
-    });
-    await fixture.agent.reconcileRfc64PublicCatalogFromSwmInventoryV1({
-      contextGraphId: CONTEXT_GRAPH_ID as ContextGraphIdV1,
-      authorAddress: AUTHOR,
-    });
-    const removedSource = fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
-      inventoryScopeDigest: fixture.ownerScopeDigest,
-      authorAddress: AUTHOR,
-    })!;
-    (fixture.agent as any).rfc64PersistenceV1.swmAuthorInventory
-      .deleteSwmAuthorInventoryV1({
-        inventoryScopeDigest: fixture.ownerScopeDigest,
-        authorAddress: AUTHOR,
-        expectedCurrentHeadDigest: removedSource.head.objectDigest,
-      });
-    await expect(fixture.agent.recordRfc64SwmAuthorInventoryShadowV1({
-      contextGraphId: CONTEXT_GRAPH_ID,
+    const again = {
       assertionCoordinate: fixture.assertionCoordinate,
-      lifecycleAgentAddress: AUTHOR,
-      shareOperationId: fixture.shareOperationId,
-    })).resolves.toMatchObject({ status: 'applied' });
-    await fixture.agent.reconcileRfc64PublicCatalogFromSwmInventoryV1({
-      contextGraphId: CONTEXT_GRAPH_ID as ContextGraphIdV1,
-      authorAddress: AUTHOR,
+      shareOperationId: 'late-authority-replaced-share-second',
+      kaNumber: fixture.kaNumber,
+    };
+    await seedRfc64SwmWorkspaceV1(fixture.agent, again, '2');
+    await addToOwnerSignedListV1(fixture, again);
+    expect(readOwnerSignedListV1(fixture)).toMatchObject({
+      head: { payload: { version: '1', totalRows: '1' } },
+      rows: [{ assertionVersion: '2' }],
     });
-    const resetSource = fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
-      inventoryScopeDigest: fixture.ownerScopeDigest,
-      authorAddress: AUTHOR,
-    });
-    expect(resetSource).toMatchObject({
-      head: { payload: { version: '0', totalRows: '1' } },
-    });
-    expect(fixture.agent.readRfc64AppliedCatalogHeadV1({
-      catalogScopeDigest: catalogScopeDigest(),
-      authorAddress: AUTHOR,
-    })).toMatchObject({ catalogVersion: '3', inventoryRowCount: '1' });
 
     fixture.acceptFinalizedAuthority();
     await expect(fixture.agent.promoteRfc64OwnerSignedSwmInventoriesV1(
       CONTEXT_GRAPH_ID,
-    )).rejects.toThrow(/requires an additions-only applied catalog lineage/u);
-    expect(fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
-      inventoryScopeDigest: fixture.ownerScopeDigest,
-      authorAddress: AUTHOR,
-    })?.head.objectDigest).toBe(resetSource?.head.objectDigest);
+    )).resolves.toMatchObject({ authors: 1, rows: 1 });
+    expectCarriedOverV1(fixture, [fixture.assertionCoordinate]);
     expect(fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
       inventoryScopeDigest: fixture.targetScopeDigest,
       authorAddress: AUTHOR,
-    })).toBeNull();
+    })?.rows).toMatchObject([{ assertionVersion: '2', shareOperationId: again.shareOperationId }]);
   });
 
   it('keeps a newer finalized-generation row for a duplicate source UAL', async () => {
@@ -2159,10 +2138,6 @@ describe('RFC-64 rollout authority integration', () => {
       lifecycleAgentAddress: AUTHOR,
       shareOperationId: fixture.shareOperationId,
     })).resolves.toMatchObject({ status: 'applied' });
-    const sourceBefore = fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
-      inventoryScopeDigest: fixture.ownerScopeDigest,
-      authorAddress: AUTHOR,
-    });
     const canonicalSeal = await authorSeal(fixture.kaNumber);
     await fixture.agent.observeRfc64ConfirmedVmV1({
       contextGraphId: CONTEXT_GRAPH_ID,
@@ -2185,7 +2160,7 @@ describe('RFC-64 rollout authority integration', () => {
 
     await expect(fixture.agent.promoteRfc64OwnerSignedSwmInventoriesV1(
       CONTEXT_GRAPH_ID,
-    )).rejects.toThrow(/stale source row.*vm-confirmed/u);
+    )).resolves.toMatchObject({ authors: 1, rows: 0 });
     expect(fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
       inventoryScopeDigest: fixture.targetScopeDigest,
       authorAddress: AUTHOR,
@@ -2193,7 +2168,7 @@ describe('RFC-64 rollout authority integration', () => {
     expect(fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
       inventoryScopeDigest: fixture.ownerScopeDigest,
       authorAddress: AUTHOR,
-    })?.head.objectDigest).toBe(sourceBefore?.head.objectDigest);
+    })).toBeNull();
   });
 
   it('fails replay when an applied inventory row points at a missing durable head', async () => {
@@ -8299,6 +8274,57 @@ async function prepareLateAuthorityPromotionFixtureV1(params: Readonly<{
   });
 }
 
+type LateAuthorityFixtureV1 = Awaited<ReturnType<typeof prepareLateAuthorityPromotionFixtureV1>>;
+
+const LATE_AUTHORITY_SECOND_SHARE = Object.freeze({
+  assertionCoordinate: 'late-authority-second-share',
+  shareOperationId: 'late-authority-second-share-operation',
+  kaNumber: 98n,
+});
+
+function readOwnerSignedListV1(fixture: LateAuthorityFixtureV1) {
+  return fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
+    inventoryScopeDigest: fixture.ownerScopeDigest,
+    authorAddress: AUTHOR,
+  });
+}
+
+/** Name a share on the owner-signed list, also when the graph's finalized policy is accepted already. */
+async function addToOwnerSignedListV1(
+  fixture: LateAuthorityFixtureV1,
+  share: Readonly<{ assertionCoordinate: string; shareOperationId: string }>,
+): Promise<void> {
+  const prepared = await (fixture.agent as any).prepareRfc64SwmAuthorInventoryRowV1({
+    contextGraphId: CONTEXT_GRAPH_ID,
+    assertionCoordinate: share.assertionCoordinate,
+    lifecycleAgentAddress: AUTHOR,
+    shareOperationId: share.shareOperationId,
+  });
+  expect(prepared).toMatchObject({ status: 'live' });
+  await maintainRfc64SwmAuthorInventoryV1((fixture.agent as any).rfc64PersistenceV1.swmAuthorInventory, {
+    scope: fixture.ownerScope as never,
+    row: prepared.row,
+    issuedAt: prepared.issuedAt,
+    signer: Object.freeze({
+      issuer: AUTHOR,
+      signDigest: (digest: Uint8Array) => AUTHOR_WALLET.signMessage(digest),
+    }),
+  });
+}
+
+/** The new inventory and the catalog that peers get name exactly these shares; the former list is done. */
+function expectCarriedOverV1(fixture: LateAuthorityFixtureV1, assertionCoordinates: readonly string[]): void {
+  expect(fixture.agent.readRfc64SwmAuthorInventorySnapshotV1({
+    inventoryScopeDigest: fixture.targetScopeDigest,
+    authorAddress: AUTHOR,
+  })?.rows.map(({ assertionCoordinate }) => assertionCoordinate).sort()).toEqual([...assertionCoordinates].sort());
+  expect(fixture.agent.readRfc64AppliedCatalogHeadV1({
+    catalogScopeDigest: computeAuthorCatalogScopeDigestV1({ ...fixture.targetScope, bucketCount: '1' } as never),
+    authorAddress: AUTHOR,
+  })).toMatchObject({ inventoryRowCount: String(assertionCoordinates.length) });
+  expect(readOwnerSignedListV1(fixture)).toBeNull();
+}
+
 async function installRfc64UnregisteredAuthorityEvidenceV1(
   agent: DKGAgent,
 ): Promise<void> {
@@ -8335,8 +8361,9 @@ async function seedRfc64SwmWorkspaceV1(
     shareOperationId: string;
     kaNumber: bigint;
   }>,
+  assertionVersion = '1',
 ): Promise<void> {
-  const canonicalSeal = await authorSeal(params.kaNumber);
+  const canonicalSeal = await authorSeal(params.kaNumber, assertionVersion);
   const seal = assertionSealFromCanonical(canonicalSeal);
   const assertionUri = contextGraphAssertionUri(
     CONTEXT_GRAPH_ID,
@@ -8344,6 +8371,8 @@ async function seedRfc64SwmWorkspaceV1(
     params.assertionCoordinate as never,
   );
   const metaGraph = contextGraphMetaUri(CONTEXT_GRAPH_ID);
+  // A later version takes the place of the seal before it.
+  await agent.store.deleteByPattern({ graph: metaGraph, subject: assertionUri });
   await agent.store.insert(buildAssertionSealQuads({
     assertionUri,
     metaGraph,
@@ -8401,7 +8430,7 @@ function catalogScopeDigest() {
   });
 }
 
-async function authorSeal(kaNumber: bigint): Promise<CanonicalGraphScopedAuthorSealV1> {
+async function authorSeal(kaNumber: bigint, assertionVersion = '1'): Promise<CanonicalGraphScopedAuthorSealV1> {
   const kaId = ((BigInt(AUTHOR) << 96n) | kaNumber).toString();
   const assertionMerkleRoot = ethers.hexlify(
     computeFlatKCRootV10([...PROJECTION_QUADS], []),
@@ -8430,7 +8459,7 @@ async function authorSeal(kaNumber: bigint): Promise<CanonicalGraphScopedAuthorS
     assertionFinalizedAt: '2026-07-19T12:34:56.789Z',
     contentScopeVersion: '2',
     kaUal: `did:dkg:${NETWORK_ID}/${AUTHOR}/${kaNumber}`,
-    assertionVersion: '1',
+    assertionVersion,
     publicTripleCount: String(PROJECTION_QUADS.length),
     privateTripleCount: '0',
     privateMerkleRoot: null,
