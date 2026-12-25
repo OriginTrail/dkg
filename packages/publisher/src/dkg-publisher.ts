@@ -28,7 +28,7 @@ import { fallbackAuthorResolver, type FallbackAuthor } from './fallback-author.j
 import type { EventBus, GraphKnowledgeAssetScope, OperationContext } from '@origintrail-official/dkg-core';
 import type { AssertionSeal } from '@origintrail-official/dkg-core';
 import { DKGEvent, Logger, createOperationContext, sha256, encodeWorkspacePublishRequest, encodeEncryptedWorkspacePayload, encryptWorkspacePayload, contextGraphDataUri, contextGraphDataGraphUri, contextGraphMetaUri, contextGraphPrivateUri, contextGraphAssertionUri, contextGraphLayerUri, MemoryLayer, assertionLifecycleUri, contextGraphSubGraphUri, contextGraphSubGraphMetaUri, contextGraphSubGraphPrivateUri, SYSTEM_CONTEXT_GRAPHS, validateSubGraphName, isSafeIri, assertSafeIri, assertSafeRdfTerm, assertQuadLiteralsMutf8Safe, DKG_GOSSIP_MAX_MESSAGE_BYTES, SwmGossipPayloadTooLargeError, STORAGE_ACK_MAX_STAGING_BYTES, type Ed25519Keypair, buildAuthorAttestationTypedData, buildUpdateAuthorAttestationTypedData, AUTHOR_SCHEME_VERSION_V1, TrustLevel, TRUST_LEVEL_PREDICATE, buildTrustLevelQuads, isTrustLevelQuad, isSwmMerkleExcludedQuad, DKG_ENTITY, DKG_ROOT_ENTITY_LEGACY, ENTITY_PRED_ALT, parseAssertionSealQuads, ASSERTION_SEAL_PREDICATES, DKG_ONTOLOGY, GRAPH_KA_CONTENT_SCOPE_VERSION, isAllocatableKaAuthorV1, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
-import { GraphManager, deleteByPatternWithoutCount, PrivateContentStore, loadSharedMemoryQuadsForScope, loadSelectedSharedMemoryQuads, resolveSharedMemoryScopeGraphs, tryReplaceGraphAndSubjectAtomically, tryReplaceGraphAtomically } from '@origintrail-official/dkg-storage';
+import { GraphManager, deleteByPatternWithoutCount, PrivateContentStore, loadSharedMemoryQuadsForScope, loadSelectedSharedMemoryQuads, resolveSharedMemoryScopeGraphs, tryReplaceGraphAndSubjectAtomically, tryReplaceGraphAtomically, tryReplaceSubjectAtomically } from '@origintrail-official/dkg-storage';
 import { bestEffortNotify } from './best-effort-notify.js';
 import { pickPublishLifecycleHooks } from './publish-lifecycle-hooks.js';
 import { DEFAULT_PUBLISH_EPOCHS, MAX_PUBLISH_EPOCHS, type Publisher, type BasePublicationOptions, type InitialPublishOptions, type PublishOptions, type UpdateOptions, type PublishLifecycleHooks, type PublishResult, type KAManifestEntry, type V10CoreNodeACK, type V10ACKProviderParams, type V10ACKProviderObject, type LegacyV10ACKProvider } from './publisher.js';
@@ -4035,15 +4035,13 @@ export class DKGPublisher implements Publisher {
           }
           this.log.info(ctx, `Storing ${vmQuads.length} triples in ${vmGraph} (post-confirmation)`);
           if (graphPublish) {
-            await this.replaceExactKnowledgeAssetGraph(
-              vmGraph,
-              vmQuads,
-              'Graph-scoped confirmed publish',
-            );
+            await this.replaceExactKnowledgeAssetGraph(vmGraph, vmQuads, 'Graph-scoped confirmed publish');
+            // The periodic look at the chain may have recorded this asset first: replace that record, never add to it.
+            await this.convergeKnowledgeAssetMetadataRows(confirmedQuads[0]!.graph, graphPublish.scope.ual, confirmedQuads);
           } else {
             await this.store.insert(vmQuads);
+            await this.store.insert(confirmedQuads);
           }
-          await this.store.insert(confirmedQuads);
           // GH #1078 — supersede/persist private slices only now that the chain
           // has confirmed (before returning 'confirmed', so no read sees the KA
           // confirmed without its private data).
@@ -6959,17 +6957,18 @@ export class DKGPublisher implements Publisher {
   }
 
   /**
-   * Retry-safe replacement of one KA's rows inside a shared metadata graph.
-   * Insert the complete new row set first, then prune rows from the previous
-   * snapshot that are no longer present. An interruption can temporarily leave
-   * duplicate values, but never removes the only discoverable metadata copy;
-   * retry converges to the exact requested set.
+   * Retry-safe replacement of one KA's rows inside a shared metadata graph,
+   * in one update where the store supports it. Otherwise insert the complete new
+   * row set first, then prune rows from the previous snapshot that are no longer
+   * present. An interruption can then leave duplicate values, but never removes
+   * the only discoverable metadata copy; retry converges to the requested set.
    */
   private async convergeKnowledgeAssetMetadataRows(
     metaGraph: string,
     subject: string,
     quads: readonly Quad[],
   ): Promise<void> {
+    if (await tryReplaceSubjectAtomically(this.store, metaGraph, subject, quads.map((quad) => ({ ...quad, graph: metaGraph })))) return;
     const previous = await this.store.query(
       `CONSTRUCT { <${assertSafeIri(subject)}> ?p ?o } WHERE { ` +
         `GRAPH <${assertSafeIri(metaGraph)}> { <${assertSafeIri(subject)}> ?p ?o } }`,

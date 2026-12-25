@@ -163,6 +163,7 @@ export default defineConfig({
       'test/ka-graph-workspace-receiver.test.ts',
       'test/ka-graph-finalization-storage.test.ts',
       'test/ka-graph-publish-storage.test.ts',
+      'test/ka-publish-single-record.test.ts',
       'test/ka-graph-publish-ack.test.ts',
       'test/ka-graph-publish-handler.test.ts',
       'test/assertion-pull-from.test.ts',
