@@ -107,7 +107,7 @@ export class AccessHandler {
   /**
    * The asset if this node gives its private part to every peer that asks for it, else undefined.
    *
-   * Decided by the same lookups as a request. The private part itself is not read.
+   * Decided by the same lookups as a request. Gives out no private content and changes nothing.
    */
   async privateContentOpenToAll(kaUal: string): Promise<PrivateContentOpenToAll | undefined> {
     const meta = await this.lookupKAMeta(kaUal);

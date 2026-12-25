@@ -6,7 +6,8 @@ import { rdfLiteralLexicalValue } from './graph-metadata-envelope.js';
 import { RESERVED_UAL_PRED } from './metadata.js';
 
 const DKG = 'http://dkg.io/ontology/';
-const CHECKED_AT_ONCE = 4;
+/** Leaves some of the store's ordinary slots to other work. */
+const CHECKED_AT_ONCE = 2;
 
 /** A Knowledge Asset whose private part this node gives to every peer that asks for it. */
 export interface PrivateContentOpenToAll {
@@ -52,12 +53,14 @@ export async function listPrivateContentOpenToAll(request: PrivateContentOpenToA
   const found = await store.query(candidatesQuery(request), options);
   const candidates = found.type === 'bindings' ? found.bindings.map((row) => row['ual']!) : [];
   const page = candidates.slice(0, pageSize);
+  // A store can return an asset twice that two branches of the query found.
+  const toCheck = [...new Set(page)];
 
   const assets: PrivateContentOpenToAll[] = [];
   const unchecked: Array<{ ual: string; reason: string }> = [];
-  for (let start = 0; start < page.length; start += CHECKED_AT_ONCE) {
+  for (let start = 0; start < toCheck.length; start += CHECKED_AT_ONCE) {
     signal?.throwIfAborted();
-    await Promise.all(page.slice(start, start + CHECKED_AT_ONCE).map(async (ual) => {
+    await Promise.all(toCheck.slice(start, start + CHECKED_AT_ONCE).map(async (ual) => {
       try {
         const asset = await handler.privateContentOpenToAll(ual);
         if (asset) assets.push({ ...asset, ...await nameOf(store, asset, options) });
@@ -79,9 +82,14 @@ export async function listPrivateContentOpenToAll(request: PrivateContentOpenToA
  * The assets with a private part and a "public" policy in the place where the access handler reads it: in this node's
  * settings, under the asset (saved by releases before 10.2.6) or under the graph of the private part, and for a
  * root-scoped asset in its metadata.
+ *
+ * A root-scoped asset need not have a `privateMerkleRoot` row: the handler looks for the private triples of its members
+ * and works the root out itself. So the triples count as well. EXISTS asks for them member by member. As a joined
+ * UNION, Oxigraph reads the whole store for them.
  */
 function candidatesQuery({ chainId, pageSize, cursor }: PrivateContentOpenToAllRequest): string {
   const settings = `GRAPH <${LOCAL_TRUSTED_KA_CONTROLS_GRAPH}>`;
+  // sparql-scan-allow: R2 -- an EXISTS probe with ?member bound by the row, so the store looks up only that subject
   return `SELECT DISTINCT ?ual WHERE {
     {
       ${settings} { ?entry <${DKG}accessPolicy> "public" ; <${DKG}kaUal> ?ual }
@@ -93,9 +101,11 @@ function candidatesQuery({ chainId, pageSize, cursor }: PrivateContentOpenToAllR
         STRBEFORE(STRAFTER(STR(?record), "/_private/"), "/assertions/"))) AS ?ual)
     } UNION {
       GRAPH ?metaGraph {
-        ?ual <${DKG}privateMerkleRoot> ?privateRoot ; <${DKG}rootEntity> ?member .
         { ?ual <${DKG}accessPolicy> "public" } UNION { ?ual <${DKG}partOf> ?whole . ?whole <${DKG}accessPolicy> "public" }
+        ?ual <${DKG}rootEntity> ?member .
       }
+      FILTER(EXISTS { GRAPH ?metaGraph { ?ual <${DKG}privateMerkleRoot> ?privateRoot } }
+        || EXISTS { GRAPH ?privateGraph { ?member ?predicate ?value } FILTER(STRENDS(STR(?privateGraph), "/_private")) })
     }
     FILTER(isIRI(?ual)${cursor === undefined ? '' : ` && STR(?ual) > "${assertSafeIri(cursor)}"`})
   } ORDER BY ?ual LIMIT ${pageSize + 1}`;
