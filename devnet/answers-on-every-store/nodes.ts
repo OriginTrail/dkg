@@ -8,10 +8,10 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEVNET_DIR, REPO_ROOT, readNodeConfig, sleep, type DevnetNode } from '../_bootstrap/harness.js';
 import * as lifecycle from '../_bootstrap/node-lifecycle.js';
-import { lexical, selectBindings, unwrapIri, type SparqlBindingCell } from '../_bootstrap/select-response.js';
+import { selectBindings } from '../_bootstrap/select-response.js';
 import { openDevnet } from '../../scripts/lib/member-sharing/devnet.mjs';
 import { NODE_CANDIDATES, TemporaryEdges } from '../../scripts/lib/member-sharing/temporary-edges.mjs';
-import { difference, type Row } from './questions.js';
+import { difference, plainValue, type Row } from './questions.js';
 
 // ───────────────────────── stores ─────────────────────────
 
@@ -99,8 +99,8 @@ export async function ask(node: DevnetNode, { contextGraphId, sparql, options, r
   try {
     const rows = selectBindings(answer.json, {
       strict: true, reject: (at, expected) => { throw new Error(`${at} is not ${expected}: ${brief(answer)}`); },
-    }) as Array<Record<string, SparqlBindingCell>>;
-    const plain = rows.map((row) => Object.fromEntries(Object.entries(row).map(([name, cell]) => [name, unwrapIri(lexical(cell))])));
+    });
+    const plain = rows.map((row) => Object.fromEntries(Object.entries(row).map(([name, cell]) => [name, plainValue(cell)])));
     return { answer, problem: difference(plain, right, ordered) };
   } catch (error) {
     return { answer, problem: (error as Error).message };
