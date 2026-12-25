@@ -87,6 +87,7 @@ import {
   pickShareableMultiaddr,
   slugify,
 } from './dkg-node-plugin-helpers.js';
+import { failedOneShotShare, unfinishedOneShotShare, withPartialPublishWarning } from './partial-outcomes.js';
 import {
   AUTO_RECALL_QUERY_MAX_CHARS,
   AVAILABLE_CONTEXT_GRAPH_CACHE_TTL_MS,
@@ -2472,7 +2473,7 @@ export class DkgNodePlugin {
       return await this.client.registerContextGraph(contextGraphId, { accessPolicy });
     } catch (err: any) {
       const message = err?.message ?? String(err);
-      if (message.includes('already registered')) {
+      if (message.includes('already registered') && err?.body?.code !== 'CONTEXT_GRAPH_NAME_TAKEN') {
         return undefined;
       }
       throw err;
@@ -3532,28 +3533,18 @@ export class DkgNodePlugin {
         const quads = normalizeDkgPublisherQuads(
           strippedQuads as Parameters<typeof normalizeDkgPublisherQuads>[0],
         );
-        const result = await this.client.createKnowledgeAsset(contextGraphId, name, {
-          subGraphName,
-          quads,
-          alsoShareSwm,
-        });
-        // The daemon returns 207 + errors:[{phase:'swm-share'}] when create+seal lands
-        // but the opt-in SWM share fails; the client treats 207 as success. Judge from
-        // the OUTCOME, not the requested flag, so agents don't publish an asset that
-        // never reached SWM (parity with the MCP adapter's 207 handling).
-        const r = result as Record<string, unknown>;
-        const resultErrors = Array.isArray(r.errors)
-          ? (r.errors as Array<{ phase?: string; error?: string }>)
-          : [];
-        const shareError = resultErrors.find((e) => e?.phase === 'swm-share');
-        if (alsoShareSwm && (shareError || r.publishReady === false)) {
-          return this.error(
-            `Created and sealed knowledge asset "${name}" in "${contextGraphId}", but the opt-in ` +
-            `Shared Working Memory share FAILED${shareError?.error ? `: ${shareError.error}` : ''}. ` +
-            `The asset did NOT reach Shared Working Memory and is NOT publish-ready — do not publish yet; ` +
-            `retry the share with dkg_knowledge_asset_share, then publish.`,
-          );
+        let result: unknown;
+        try {
+          result = await this.client.createKnowledgeAsset(contextGraphId, name, { subGraphName, quads, alsoShareSwm });
+        } catch (err: any) {
+          const unfinished = unfinishedOneShotShare(name, contextGraphId, err?.body);
+          if (!unfinished) throw err;
+          return unfinished.details ? this.json(unfinished.details) : this.error(unfinished.text);
         }
+        // Judge from the OUTCOME, not the requested flag, so agents don't publish an
+        // asset that never reached SWM (parity with the MCP and Hermes adapters).
+        const shareFailure = alsoShareSwm ? failedOneShotShare(name, contextGraphId, result as Record<string, unknown>) : undefined;
+        if (shareFailure) return this.error(shareFailure);
         return this.json(result);
       }
 
@@ -3750,33 +3741,7 @@ export class DkgNodePlugin {
         publishEpochs,
         publisherNodeIdentityIdOverride,
       });
-      const merged = registration ? { ...result, registration } : result;
-
-      // CONTRACT §1 Stage5 / §7: vm/publish returns HTTP 207 (treated as success by
-      // the HTTP client) when the KA minted on-chain but the context-graph binding
-      // FAILED — `contextGraphError` is present in the body. The UAL/kaId are valid
-      // and the asset IS published on-chain, so this is NOT a hard failure and must
-      // NOT be reported as full success — but the agent must NOT re-publish: a
-      // confirmed publish clears SWM, so a re-publish 409s VM_PUBLISH_PRECONDITION
-      // (and never re-binds the CG). The CG-binding retry is an operator/daemon
-      // concern; surface the partial for a human to follow up.
-      const contextGraphError =
-        merged && typeof merged === 'object'
-          ? (merged as Record<string, unknown>).contextGraphError
-          : undefined;
-      if (typeof contextGraphError === 'string' && contextGraphError.length > 0) {
-        return this.json({
-          ...(merged as Record<string, unknown>),
-          partial: true,
-          warning:
-            'Partial publish: the knowledge asset IS published on-chain (the UAL/kaId are valid and final) ' +
-            `— only the context-graph binding failed (${contextGraphError}). Do NOT re-publish: the asset is ` +
-            'already minted, the publish cleared Shared Working Memory, and a retry will fail the VM ' +
-            'precondition without re-binding the context graph. Surface this to the operator to re-attempt the ' +
-            'context-graph binding.',
-        });
-      }
-      return this.json(merged);
+      return this.json(withPartialPublishWarning({ ...result, ...(registration ? { registration } : {}) }));
     } catch (err: any) {
       return this.daemonError(err);
     }

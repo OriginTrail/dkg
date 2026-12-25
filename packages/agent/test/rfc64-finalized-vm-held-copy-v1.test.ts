@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * A private catalog lane against the author's finalized assets of the whole graph: what the lane can't
+ * supply must be held at the exact finalized version before the lane's head advances.
+ */
+import {
+  MemoryLayer, contextGraphLayerUri, contextGraphMetaUri, type Digest32V1, type EvmAddressV1, type MemberRosterV1,
+} from '@origintrail-official/dkg-core';
+import { computeFlatKCRootV10, generateGraphKnowledgeAssetMetadata } from '@origintrail-official/dkg-publisher';
+import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { ethers } from 'ethers';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { createRfc64FinalizedVmAgentPrecommitV1 } from '../src/rfc64/finalized-vm-agent-precommit-v1.js';
+import type { FinalizedVmPlacementEvidenceV1 } from '../src/rfc64/finalized-vm-composer-v1.js';
+import { Rfc64PublicCatalogNativeReceiverErrorV1 } from '../src/rfc64/public-catalog-native-receiver-v1.js';
+import { classifyRfc64CatalogReconciliationTerminalReasonV1 } from '../src/rfc64/public-catalog-reconciliation-failure-v1.js';
+import {
+  RFC64_VM_AUTHOR as AUTHOR, RFC64_VM_BLOCK_HASH, RFC64_VM_CG_STORAGE, RFC64_VM_CHAIN_ID,
+  RFC64_VM_CONTEXT_GRAPH_NAME as GRAPH, RFC64_VM_KAV10, RFC64_VM_KA_STORAGE, RFC64_VM_NETWORK_ID,
+  RFC64_VM_ON_CHAIN_CONTEXT_GRAPH_ID, RFC64_VM_PUBLISHER, createRfc64FinalizedVmPlacementFixture,
+  rfc64VmPackKaId, rfc64VmUal,
+} from './support/rfc64-finalized-vm-placement-fixture.js';
+import {
+  acceptedRfc64VmPolicySnapshot, rfc64FinalizedVmPrecommitOptions, rfc64FinalizedVmPrecommitPlan,
+} from './support/rfc64-finalized-vm-precommit-fixture.js';
+import { createFinalizedVmLoopbackRpcV1 } from './support/rfc64-finalized-vm-loopback-fixture.js';
+import { createLoopbackJsonRpcTestHarness, sendJsonRpcError, sendJsonRpcResult } from '../../chain/test/loopback-rpc-harness.js';
+
+const rpcHarness = createLoopbackJsonRpcTestHarness();
+afterEach(async () => { await rpcHarness.stopAll(); });
+
+const NEW_OWNER = `0x${'77'.repeat(20)}` as EvmAddressV1;
+const content = (value: string): Quad[] => [{ subject: 'urn:test:asset', predicate: 'urn:test:value', object: `"${value}"`, graph: '' }];
+const rootOf = (value: string) => ethers.hexlify(computeFlatKCRootV10(content(value), [])).toLowerCase() as Digest32V1;
+
+interface OnChain { readonly number: bigint; readonly value: string; readonly version: string; readonly author?: EvmAddressV1 }
+
+/** A member's node, before the head of the author's root lane with these rows is applied. */
+async function memberNode(chain: readonly OnChain[], rows: readonly FinalizedVmPlacementEvidenceV1[]) {
+  const rpc = createFinalizedVmLoopbackRpcV1({
+    accessPolicy: 1, active: true, assertedAtChainId: RFC64_VM_CHAIN_ID, assertedAtKav10Address: RFC64_VM_KAV10,
+    knowledgeAssetStorageAddress: RFC64_VM_KA_STORAGE,
+    assets: chain.map(({ number, value, version, author }) => ({
+      assertionRoot: rootOf(value), assertionVersion: version, authorAddress: author ?? AUTHOR,
+      kaId: rfc64VmPackKaId(number), publisherAddress: RFC64_VM_PUBLISHER,
+    })),
+    blockHash: RFC64_VM_BLOCK_HASH, blockNumberQuantity: '0x7c', contextGraphStorageAddress: RFC64_VM_CG_STORAGE,
+    nameHash: ethers.keccak256(ethers.toUtf8Bytes(GRAPH)) as never, networkId: RFC64_VM_NETWORK_ID,
+    onChainContextGraphId: RFC64_VM_ON_CHAIN_CONTEXT_GRAPH_ID, ownerAddress: AUTHOR, publishPolicy: 1,
+  });
+  const server = await rpcHarness.start((call, response) => {
+    try {
+      sendJsonRpcResult(response, call, rpc.respond(call.method, call.params));
+    } catch (cause) {
+      sendJsonRpcError(response, call, -32602, cause instanceof Error ? cause.message : String(cause));
+    }
+  });
+  const accepted = acceptedRfc64VmPolicySnapshot();
+  const policy = { ...accepted.policy, accessPolicy: 1 as const };
+  const roster = {
+    networkId: policy.networkId, contextGraphId: policy.contextGraphId,
+    ownershipTransitionDigest: policy.ownershipTransitionDigest, era: policy.era, version: '0',
+    previousRosterDigest: null, policyDigest: accepted.policyDigest,
+    administrativeDelegationDigest: policy.administrativeDelegationDigest,
+    members: [{ agentAddress: AUTHOR, roles: ['provider'] }], issuedAt: '1700000000000',
+  } satisfies MemberRosterV1;
+  const snapshot = Object.freeze({ ...accepted, policy, roster });
+  const store = new OxigraphStore();
+  const handler = createRfc64FinalizedVmAgentPrecommitV1(rfc64FinalizedVmPrecommitOptions({
+    store, rpcEndpoints: [server.url], acceptedPolicySnapshotForCatalogScope: () => snapshot,
+  }));
+  return {
+    store,
+    /** The node got this version over the chain. `stored` is what its graph holds, when that is something else. */
+    hold: async (number: bigint, value: string, version: string, subGraphName?: string, stored = value) => {
+      const graph = contextGraphLayerUri(GRAPH, MemoryLayer.VerifiableMemory, AUTHOR, Number(number), subGraphName);
+      await store.insert(content(stored).map(quad => ({ ...quad, graph })));
+      await store.insert([...generateGraphKnowledgeAssetMetadata({
+        contextGraphId: GRAPH, ual: rfc64VmUal(number), merkleRoot: ethers.getBytes(rootOf(value)), publisherPeerId: 'peer',
+        accessPolicy: 'ownerOnly', allowedPeers: [], timestamp: new Date('2026-07-22T08:00:00.000Z'), assertionVersion: version,
+        authorAddress: AUTHOR, publicTripleCount: 1, privateTripleCount: 0, assertionGraph: graph, ...(subGraphName ? { subGraphName } : {}),
+      }, {
+        status: 'confirmed',
+        confirmation: {
+          kind: 'finalized-materialization',
+          provenance: { batchId: BigInt(rfc64VmPackKaId(number)), materializedVersion: { blockNumber: 123, txIndex: 0 } },
+        },
+      })]);
+      expect(await store.countQuads(contextGraphMetaUri(GRAPH))).toBeGreaterThan(0);
+    },
+    apply: () => handler({ ...rfc64FinalizedVmPrecommitPlan(), rows }, new AbortController().signal),
+    verified: (number: bigint) => store.countQuads(contextGraphLayerUri(GRAPH, MemoryLayer.VerifiableMemory, AUTHOR, Number(number))),
+  };
+}
+
+const row = (number: bigint, value: string, version: string) => createRfc64FinalizedVmPlacementFixture({
+  kaNumber: number, assertionRoot: rootOf(value), assertionVersion: version, publicTripleCount: 1,
+});
+
+/** Refused for now, in the way the receiver reports as known-incomplete and tries again. */
+async function expectIncomplete(applied: Promise<unknown>) {
+  const cause = await applied.then(() => undefined, (error: unknown) => error);
+  expect(cause).toMatchObject({ code: 'finalized-vm-composition-incomplete' });
+  expect(classifyRfc64CatalogReconciliationTerminalReasonV1(
+    new Rfc64PublicCatalogNativeReceiverErrorV1('catalog-native-receiver-activation', 'refused', { cause }),
+  )).toBe('no-authorized-provider');
+}
+
+describe('an asset of the author that has no row in the root lane of a private graph', () => {
+  const chain = [{ number: 1n, value: 'root lane', version: '1' }, { number: 2n, value: 'elsewhere', version: '2' }];
+  const member = async () => {
+    const node = await memberNode(chain, [await row(1n, 'root lane', '1')]);
+    await node.store.insert(content('root lane').map(quad => ({
+      ...quad, graph: contextGraphLayerUri(GRAPH, MemoryLayer.SharedWorkingMemory, AUTHOR, 1),
+    })));
+    return node;
+  };
+
+  it.each([['a sub-graph', 'research'], ['the graph itself', undefined]])('lets the head advance once its finalized version is held in %s', async (_where, subGraphName) => {
+    const node = await member();
+    await expectIncomplete(node.apply());
+    expect(await node.verified(1n)).toBe(0);
+
+    await node.hold(2n, 'elsewhere', '2', subGraphName);
+
+    const transaction = await node.apply();
+    expect(transaction.materializationReceipts.map(({ ual }) => ual)).toEqual([rfc64VmUal(1n)]);
+    expect(await node.verified(1n)).toBe(1);
+  });
+
+  it.each([
+    ['an older version', 'elsewhere', '1', 'elsewhere'],
+    ['another root', 'something else', '2', 'something else'],
+    ['content that differs from its root', 'elsewhere', '2', 'something else'],
+  ])('keeps the lane incomplete while the node holds %s', async (_what, value, version, stored) => {
+    const node = await member();
+    await node.hold(2n, value, version, 'research', stored);
+    await expectIncomplete(node.apply());
+    expect(await node.verified(1n)).toBe(0);
+  });
+
+  it('is not called incomplete when the store could not be read', async () => {
+    const node = await member();
+    node.store.query = async () => { throw new Error('the store does not answer'); };
+    await expect(node.apply()).rejects.toMatchObject({ code: 'finalized-vm-runtime-materialization' });
+  });
+});
+
+describe('an asset that was transferred and updated by its new owner', () => {
+  const chain = [{ number: 1n, value: 'new owner', version: '2', author: NEW_OWNER }];
+  const member = async () => memberNode(chain, [await row(1n, 'former owner', '1')]);
+
+  it('lets the head of the former owner advance once the new version is held, and leaves that version as it is', async () => {
+    const node = await member();
+    await expectIncomplete(node.apply());
+
+    await node.hold(1n, 'new owner', '2');
+    const before = await node.store.query('SELECT * WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+
+    const transaction = await node.apply();
+    expect(transaction.materializationReceipts).toEqual([]);
+    transaction.commit();
+    expect(await node.store.query('SELECT * WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o')).toEqual(before);
+  });
+
+  it('lets a head with a new asset of the former owner advance beside it', async () => {
+    const node = await memberNode(
+      [...chain, { number: 2n, value: 'next asset', version: '1' }],
+      [await row(1n, 'former owner', '1'), await row(2n, 'next asset', '1')],
+    );
+    await node.store.insert(content('next asset').map(quad => ({
+      ...quad, graph: contextGraphLayerUri(GRAPH, MemoryLayer.SharedWorkingMemory, AUTHOR, 2),
+    })));
+    await expectIncomplete(node.apply());
+    expect(await node.verified(2n)).toBe(0);
+
+    await node.hold(1n, 'new owner', '2');
+
+    const transaction = await node.apply();
+    expect(transaction.materializationReceipts.map(({ ual }) => ual)).toEqual([rfc64VmUal(2n)]);
+    expect(await node.verified(2n)).toBe(1);
+    const held = await node.store.query(
+      `SELECT ?o WHERE { GRAPH <${contextGraphLayerUri(GRAPH, MemoryLayer.VerifiableMemory, AUTHOR, 1)}> { ?s ?p ?o } }`,
+    );
+    expect(held).toMatchObject({ bindings: [{ o: '"new owner"' }] });
+  });
+
+  it.each([
+    ['the former owner\'s version', 'former owner', '1', undefined],
+    ['another root', 'something else', '2', undefined],
+    ['a copy in another sub-graph than the row', 'new owner', '2', 'research'],
+  ])('keeps the lane incomplete while the node holds %s', async (_what, value, version, subGraphName) => {
+    const node = await member();
+    await node.hold(1n, value, version, subGraphName);
+    await expectIncomplete(node.apply());
+  });
+});

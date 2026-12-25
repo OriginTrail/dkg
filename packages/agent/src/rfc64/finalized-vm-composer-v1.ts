@@ -53,7 +53,7 @@ export interface FinalizedVmPlacementEvidenceV1 {
 export interface ComposeFinalizedVmSetRequestV1 {
   /** Trusted lifecycle/KAV10 deployment address against which catalog seals were authored. */
   readonly assertedAtKav10Address: EvmAddressV1;
-  /** Exact author lane whose finalized chain rows must all be present. */
+  /** Author of the lane. In a private graph each of their finalized assets needs a row here or a copy the node holds. */
   readonly catalogAuthorAddress: EvmAddressV1;
   readonly catalogLane: FinalizedVmCatalogLaneV1;
   readonly finalizedContextGraph: FinalizedContextGraphReadV1;
@@ -79,13 +79,24 @@ export interface FinalizedVmMaterializationPlanRowV1 {
   readonly row: Readonly<FinalizedVmSetRowV1>;
 }
 
+/**
+ * Why this lane can't supply a finalized version:
+ * - `newer-row`: its row for the asset is a newer, not yet finalized version;
+ * - `no-row`: it has no row for the asset. The chain does not say in which
+ *   sub-graph an asset is, so the asset may belong to another lane of the author;
+ * - `other-signer`: the version was signed by somebody else, to whom the asset
+ *   was transferred. The lane's author can't write a row for it any more.
+ */
+export type FinalizedVmExistingMaterializationReasonV1 = 'newer-row' | 'no-row' | 'other-signer';
+
 export interface FinalizedVmExistingMaterializationCheckV1 {
   /**
-   * Exact chain-finalized assertion which a newer catalog row cannot
+   * Exact chain-finalized assertion which this catalog lane cannot
    * materialize. The precommit must prove this version is already durable
    * before the catalog head can advance.
    */
   readonly candidate: Readonly<FinalizedVmChainCandidateV1>;
+  readonly reason: FinalizedVmExistingMaterializationReasonV1;
 }
 
 export interface ComposedFinalizedVmSetV1 {
@@ -94,7 +105,7 @@ export interface ComposedFinalizedVmSetV1 {
   readonly rows: readonly Readonly<FinalizedVmSetRowV1>[];
   /** Exact placement/inventory join in authoritative finalized ordinal order. */
   readonly materializations: readonly Readonly<FinalizedVmMaterializationPlanRowV1>[];
-  /** Older finalized VM versions which require a positive durable-store proof. */
+  /** Finalized VM versions this lane can't supply; each requires a positive durable-store proof. */
   readonly existingMaterializationChecks:
     readonly Readonly<FinalizedVmExistingMaterializationCheckV1>[];
 }
@@ -252,14 +263,14 @@ export function composeFinalizedVmSetV1(
     if (placement === undefined) {
       // Completeness is a property of the finalized policy, never a caller
       // option that could weaken a private author lane's closure requirement.
+      // The inventory covers every sub-graph, this lane only one of them. The
+      // head may advance once the node holds this exact version, wherever it
+      // is; until then the lane stays incomplete.
       if (
         finalizedContextGraph.accessPolicy === 1
         && candidate.authorAddress === catalogAuthorAddress
       ) {
-        fail(
-          'finalized-vm-composition-incomplete',
-          `known-incomplete: no-authorized-provider for finalized KA ${candidate.kaId}`,
-        );
+        existingMaterializationChecks.push(Object.freeze({ candidate, reason: 'no-row' }));
       }
       continue;
     }
@@ -270,6 +281,10 @@ export function composeFinalizedVmSetV1(
       placement.authorship,
       placement.sealBinding,
     );
+    if (match === 'other-signer') {
+      existingMaterializationChecks.push(Object.freeze({ candidate, reason: 'other-signer' }));
+      continue;
+    }
     if (match === 'newer-swm-only') {
       // One catalog bucket has one row per KA, while the chain can still
       // finalize an older assertion version. A newer author-sealed catalog
@@ -278,7 +293,7 @@ export function composeFinalizedVmSetV1(
       // bytes, so the precommit must positively prove the exact chain version
       // is already durable. A cold store therefore fails closed rather than
       // applying a head which would hide a missing finalized VM.
-      existingMaterializationChecks.push(Object.freeze({ candidate }));
+      existingMaterializationChecks.push(Object.freeze({ candidate, reason: 'newer-row' }));
       continue;
     }
     placementsByKaId.delete(candidate.kaId);
@@ -306,8 +321,8 @@ export function composeFinalizedVmSetV1(
   }
   // Remaining placements are valid, author-authorized SWM-only rows. They do
   // not participate in VM materialization until the same KA is present in a
-  // future finalized chain snapshot. Private completeness still fails above
-  // when any finalized asset authored in this lane is absent from the catalog.
+  // future finalized chain snapshot. Private completeness is decided by the
+  // checks above: any finalized asset of this author without a row must be held.
 
   const frozenMaterializations = Object.freeze(materializations);
   const frozenExistingMaterializationChecks = Object.freeze(existingMaterializationChecks);
@@ -327,7 +342,7 @@ function classifyCandidatePlacement(
   assertedAtKav10Address: EvmAddressV1,
   authorship: ReturnType<typeof readVerifiedAuthorCatalogRowAuthorshipV1>,
   sealBinding: ReturnType<typeof readVerifiedCatalogSealBindingV1>,
-): 'exact-finalized-placement' | 'newer-swm-only' {
+): 'exact-finalized-placement' | 'newer-swm-only' | 'other-signer' {
   const seal = sealBinding.seal;
   if (
     candidate.chainId !== seal.assertedAtChainId
@@ -336,7 +351,6 @@ function classifyCandidatePlacement(
     || candidate.ual !== seal.kaUal
     || candidate.authorAddress !== sealBinding.authorAddress
     || candidate.attestedAuthorAddress === null
-    || candidate.attestedAuthorAddress !== seal.authorAddress
     || candidate.publisherAddress === null
     || authorship.networkId !== inventory.networkId
   ) {
@@ -345,6 +359,9 @@ function classifyCandidatePlacement(
       `catalog placement for KA ${candidate.kaId} differs from finalized chain truth`,
     );
   }
+  // The chain accepts a version only from the asset's owner at that time, so
+  // another signer than the lane's author means the asset was transferred.
+  if (candidate.attestedAuthorAddress !== seal.authorAddress) return 'other-signer';
   const candidateVersion = BigInt(candidate.assertionVersion);
   const placementVersion = BigInt(seal.assertionVersion);
   if (placementVersion > candidateVersion) return 'newer-swm-only';

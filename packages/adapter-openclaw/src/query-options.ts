@@ -25,4 +25,9 @@ export interface DkgQueryOptions {
   minTrust?: 'SelfAttested' | 'Endorsed' | 0 | 1;
   /** Kept in the client: ask once, even if the node answers "try again shortly". */
   once?: boolean;
+  /**
+   * Kept in the client: when shared memory is not ready yet, report that at once
+   * instead of asking again. For a caller that has an answer without it.
+   */
+  notReadyIsFinal?: boolean;
 }

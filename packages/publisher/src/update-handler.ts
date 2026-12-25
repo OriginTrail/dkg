@@ -213,6 +213,7 @@ export class UpdateHandler {
       let verifiedBlockNumber: number | undefined;
       let verifiedTxIndex: number | undefined;
       let verifiedMerkleRootCount: bigint | undefined;
+      let verifiedAuthorAddress: string | undefined;
 
       if (!this.chain.verifyKAUpdate) {
         if (this.chain.chainId !== 'none') {
@@ -229,6 +230,7 @@ export class UpdateHandler {
         verifiedBlockNumber = verification.blockNumber;
         verifiedTxIndex = verification.txIndex ?? 0;
         verifiedMerkleRootCount = verification.merkleRootCount;
+        verifiedAuthorAddress = verification.authorAddress;
       }
 
       // Ordering: use canonical (blockNumber, txIndex) for deterministic state across nodes.
@@ -259,6 +261,7 @@ export class UpdateHandler {
           verifiedBlockNumber,
           verifiedTxIndex,
           verifiedMerkleRootCount,
+          verifiedAuthorAddress,
           ctx,
         });
         return;
@@ -492,6 +495,7 @@ export class UpdateHandler {
     verifiedBlockNumber?: number;
     verifiedTxIndex?: number;
     verifiedMerkleRootCount?: bigint;
+    verifiedAuthorAddress?: string;
     ctx: OperationContext;
   }): Promise<void> {
     const {
@@ -503,6 +507,7 @@ export class UpdateHandler {
       verifiedBlockNumber,
       verifiedTxIndex,
       verifiedMerkleRootCount,
+      verifiedAuthorAddress,
       ctx,
     } = input;
     const kaId = BigInt(request.batchId);
@@ -621,15 +626,11 @@ export class UpdateHandler {
       );
       return;
     }
-    const prior = await this.readGraphScopedMetadata(
-      metaGraph,
-      graphUpdate.scope.ual,
-    );
-    // An update replaces content but must inherit access control, publisher,
-    // author, and sub-graph identity from the already-synced KA. Applying it
-    // without the V2 label row would invent those security attributes from
-    // gossip. Defer instead; normal durable sync supplies the authoritative
-    // metadata and current graph together.
+    const prior = await this.readGraphScopedMetadata(metaGraph, graphUpdate.scope.ual);
+    // An update replaces content but must inherit access control, publisher and
+    // sub-graph identity from the already-synced KA (sub-graph only, when it is by
+    // a new owner). Without the V2 label row nothing is known to inherit. Defer
+    // instead; durable sync supplies the authoritative metadata and graph together.
     if (
       prior.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION
       || prior.assertionVersion === undefined
@@ -640,9 +641,7 @@ export class UpdateHandler {
       );
       return;
     }
-    if (
-      prior.subGraphName !== graphUpdate.subGraphName
-    ) {
+    if (prior.subGraphName !== graphUpdate.subGraphName) {
       this.log.warn(
         ctx,
         `KA update rejected: subGraphName ${graphUpdate.subGraphName ?? '(root)'} conflicts with ` +
@@ -675,21 +674,25 @@ export class UpdateHandler {
       batchId: kaId,
       chainId: this.chain.chainId,
     };
-    const accessPolicy = prior.accessPolicy
+    // An update by a new owner starts with that owner's settings.
+    const byNewOwner = verifiedAuthorAddress !== undefined && prior.authorAddress !== undefined
+      && verifiedAuthorAddress.toLowerCase() !== prior.authorAddress.toLowerCase();
+    const kept: Partial<typeof prior> = byNewOwner ? {} : prior;
+    const accessPolicy = kept.accessPolicy
       ?? (graphUpdate.privateTripleCount > 0 ? 'ownerOnly' : 'public');
     const metadata = generateGraphKnowledgeAssetMetadata(
       {
         ual: graphUpdate.scope.ual,
         contextGraphId: request.contextGraphId,
         merkleRoot: computedRoot,
-        publisherPeerId: prior.publisherPeerId ?? request.publisherPeerId ?? fromPeerId,
+        publisherPeerId: kept.publisherPeerId ?? request.publisherPeerId ?? fromPeerId,
         accessPolicy,
-        ...(accessPolicy === 'allowList' && prior.allowedPeers.length > 0
-          ? { allowedPeers: prior.allowedPeers }
+        ...(accessPolicy === 'allowList' && kept.allowedPeers?.length
+          ? { allowedPeers: kept.allowedPeers }
           : {}),
         timestamp: new Date(),
         subGraphName: graphUpdate.subGraphName,
-        authorAddress: prior.authorAddress ?? graphUpdate.scope.agentAddress,
+        authorAddress: verifiedAuthorAddress ?? prior.authorAddress ?? graphUpdate.scope.agentAddress,
         assertionVersion: graphUpdate.scope.assertionVersion,
         publicTripleCount: graphUpdate.publicTripleCount,
         privateTripleCount: graphUpdate.privateTripleCount,

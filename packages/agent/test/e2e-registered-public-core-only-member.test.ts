@@ -197,7 +197,10 @@ async function expectCoreHoldsDefinitionSoonAfter(core: DKGAgent, contextGraphId
 }
 
 describe('E2E: a member that reaches a registered public graph only through a Core (#3264)', () => {
-  it('obtains the graph\'s definition with no connection to the owner, and its write into the graph is accepted', async () => {
+  it.each([
+    { form: "the owner's address and a name", idOf: (ownerAddress: string) => `${ownerAddress}/core-only-member-${RUN}` },
+    { form: 'a plain name', idOf: () => `core-only-member-${RUN}` },
+  ])('obtains the graph\'s definition with no connection to the owner, and its write into the graph is accepted (the id is $form)', async ({ idOf }) => {
     const core = await pool.create({
       name: 'CoreOnlyCore',
       operationalKey: HARDHAT_KEYS.CORE_OP,
@@ -211,7 +214,7 @@ describe('E2E: a member that reaches a registered public graph only through a Co
     const memberAddress = member.getDefaultAgentAddress()!.toLowerCase();
 
     // POST /api/context-graph/create with accessPolicy 0, publishPolicy 0 and register: true.
-    const contextGraphId = `${ownerAddress}/core-only-member-${RUN}`;
+    const contextGraphId = idOf(ownerAddress);
     await owner.createContextGraph({
       id: contextGraphId,
       name: 'Core-only member E2E',

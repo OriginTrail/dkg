@@ -26,6 +26,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { AcceptedRfc64CatalogAccessSnapshotV1 } from '../src/rfc64/catalog-access-policy-v1.js';
 import {
+  FinalizedVmNotHeldErrorV1,
   FinalizedVmRuntimeErrorV1,
   createFinalizedVmRuntimeV1,
   type FinalizedVmMaterializationReceiptV1,
@@ -197,11 +198,17 @@ describe('RFC-64 finalized VM runtime', () => {
     expect(materialize).not.toHaveBeenCalled();
   });
 
-  it('reports known-incomplete when chain truth contains private author bytes not in the catalog', async () => {
+  it('reports known-incomplete when private author bytes are neither in the catalog nor held', async () => {
     const placement = await createRfc64FinalizedVmPlacementFixture({ kaNumber: 1n });
     const transport = snapshotTransport({ accessPolicy: 1, kaNumbers: [1n, 2n] });
     const materialize = vi.fn<FinalizedVmMaterializerV1>(async () => receipt());
-    const runtime = createFinalizedVmRuntimeV1(runtimeConfig(transport.snapshot, materialize));
+    const runtime = createFinalizedVmRuntimeV1({
+      ...runtimeConfig(transport.snapshot, materialize),
+      verifyExistingMaterialization: async ({ candidate, reason }) => {
+        expect({ kaId: candidate.kaId, reason }).toEqual({ kaId: rfc64VmPackKaId(2n), reason: 'no-row' });
+        throw new FinalizedVmNotHeldErrorV1('absent');
+      },
+    });
 
     await expect(runtime(privateRequest(placement))).rejects.toThrow(
       /known-incomplete: no-authorized-provider/u,

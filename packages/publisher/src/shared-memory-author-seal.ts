@@ -20,6 +20,12 @@
  * author's coordinate in the graph's `_meta`, which is where VM publish looks
  * for them. A coordinate keeps the asset it was first bound to: its seal is
  * replaced only by a seal of the same asset at the same or a newer version.
+ *
+ * The root scope of a catalog-owned graph takes no gossiped shares. There the
+ * author signs the catalog row that binds the asset to the graph and the name,
+ * and the receiver writes the seal next to the content. The agent of the
+ * graph's curator checks and keeps that seal here, with the same two functions,
+ * when it publishes the asset.
  */
 
 import {

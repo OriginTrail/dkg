@@ -607,6 +607,8 @@ export async function handleAgentChatRoutes(ctx: RequestContext): Promise<void> 
     let peer: string | undefined;
     if (peerFilter) {
       peer = (await resolveNameToPeerId(agent, peerFilter)) ?? undefined;
+      // An unknown name matches no message.
+      if (!peer) return jsonResponse(res, 200, { messages: [] });
     }
     const rows = dashDb.getChatMessages({
       peer,
@@ -773,6 +775,9 @@ export async function handleAgentChatRoutes(ctx: RequestContext): Promise<void> 
       if (errorCode === "KA_UPDATE_AUTHOR_NOT_OWNER") {
         return jsonResponse(res, 403, { error: message, code: "KA_UPDATE_AUTHOR_NOT_OWNER" });
       }
+      if (errorCode === "KA_UPDATE_ASSET_NOT_FOUND") {
+        return jsonResponse(res, 404, { error: message, code: "KA_UPDATE_ASSET_NOT_FOUND" });
+      }
       if (errorCode === "LEGACY_KA_READ_ONLY") {
         return jsonResponse(res, 409, { error: message, code: "LEGACY_KA_READ_ONLY" });
       }
@@ -783,7 +788,7 @@ export async function handleAgentChatRoutes(ctx: RequestContext): Promise<void> 
         });
       }
       if (message.includes('precomputedUpdateAttestation')) {
-        return jsonResponse(res, 422, { error: message });
+        return jsonResponse(res, 422, { error: message, code: "KA_UPDATE_ATTESTATION_INVALID" });
       }
       throw err;
     }
