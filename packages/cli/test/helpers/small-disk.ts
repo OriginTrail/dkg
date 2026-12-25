@@ -14,8 +14,9 @@ const run = promisify(execFile);
 const MIB = 1024 * 1024;
 
 async function asRoot(command: string, args: string[]): Promise<void> {
-  const [file, ...rest] = process.getuid?.() === 0 ? [command, ...args] : ['sudo', '-n', command, ...args];
-  await run(file, rest, { timeout: 15_000 });
+  const options = { timeout: 15_000 };
+  if (process.getuid?.() === 0) await run('env', [command, ...args], options);
+  else await run('sudo', ['-n', command, ...args], options);
 }
 
 export class SmallDisk {
