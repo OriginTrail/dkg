@@ -26,6 +26,7 @@ const ALL_NODES = [1, 2, 3, 4, 5, 6];
 
 /** A scene that did not come about shows nothing about the nodes, so it must not pass. */
 export const notRun = (why: string): Error => new Error(`NOT RUN: ${why}`);
+export const isNotRun = (error: unknown): error is Error => error instanceof Error && error.message.startsWith('NOT RUN: ');
 export const say = (text: string): void => console.log(`[busy-core] ${text}`);
 
 // ───────────────────────────── API ─────────────────────────────

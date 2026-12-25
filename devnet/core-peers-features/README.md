@@ -18,7 +18,8 @@ End-to-end devnet gate for the chain-driven VM reconciliation effort
 The last one reads a share's arrival from the line that only the handler of a share
 sent straight to the node writes, so the author's catalog, a sync, the reconciler or a
 publish can't stand in for it. When the scene did not come about, for example because
-the share took another way, it fails with `NOT RUN`. Every five minutes from its start a
+the share took another way, it is set up again with a new graph, and after the third time
+the test fails with `NOT RUN`. Every five minutes from its start a
 Core may ask its peers for the catalog of its graphs, which changes the way of a share.
 The test reads from the logs when that is due and waits up to about three minutes for a
 time between. The times are explained above the test. A share that no core confirmed is

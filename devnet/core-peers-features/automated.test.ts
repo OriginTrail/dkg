@@ -502,7 +502,9 @@ describe('Phase C — sinceBatchId is additive; normal sync is unaffected', () =
  * travels in the author's catalog) and no Core subscribes to the graph or follows
  * it at the author's node: then it goes straight to the connected Cores, `cores=4`
  * in the author's log. A share by a Core never does. The test checks that it is
- * on this way, and says NOT RUN when it is not.
+ * on this way. On a busy network a Core can begin to follow the graph at any
+ * moment; then the scene is set up again with a new graph, and after the third
+ * time the test says NOT RUN.
  *
  * The times, from the code:
  *  - one direct send ends after 15 s (SWM_SUBSTRATE_FANOUT_TIMEOUT_MS). The stop
@@ -525,6 +527,9 @@ describe('Shares — a Core that is stopped for a moment', () => {
   const RETRY_MS = 90_000;
   /** From node 6 joining the graph to the last share: about 45 s, and a Core must not ask for the catalog meanwhile. */
   const SCENE_MS = 75_000;
+  const SCENES = 3;
+  /** A scene takes up to six minutes, and the test has fifteen. */
+  const LAST_START_MS = 8 * 60_000;
   const cores = (): DevnetNode[] => CORE_NODES.map((n) => nodes[n]!);
 
   // The gap test above restarted one of the Cores 2 to 4, which the Edges are not connected to since.
@@ -532,10 +537,9 @@ describe('Shares — a Core that is stopped for a moment', () => {
     for (const edge of [5, 6]) await busy.connectToCores(nodes[edge]!, cores());
   }, 480_000);
 
-  it('a Core that takes a share on a retry gets the next ones directly, also after it refused one', async () => {
-    const owner = await busy.identify(nodes[5]!);
-    const author = await busy.identify(nodes[6]!);
-    const { graph, root, beforePublish } = await busy.createHostedGraph(owner, cores(), 'retried');
+  /** The whole of it with a graph of its own; `scene` is part of every name. */
+  async function play(owner: busy.Author, author: busy.Author, scene: string): Promise<void> {
+    const { graph, root, beforePublish } = await busy.createHostedGraph(owner, cores(), scene);
     // A Core that asks a peer for the graph's catalog follows the graph there from then on, and a share of that peer
     // then takes another way. So node 6 joins when every Core has asked, and none will again until the scene is over.
     await busy.untilNoCoreAsks(owner, cores(), beforePublish, SCENE_MS);
@@ -548,7 +552,7 @@ describe('Shares — a Core that is stopped for a moment', () => {
     await busy.createSubGraph(author, graph);
 
     const place = { contextGraphId: graph, subGraphName: busy.SUB_GRAPH };
-    const asset = await busy.draft(author, place, 'retried');
+    const asset = await busy.draft(author, place, scene);
     const before = await busy.openRepeats(author);
     const { sent, first } = await busy.whileStopped(nodes[STOPPED]!, async () => {
       const made = await busy.share(author, asset);
@@ -581,7 +585,7 @@ describe('Shares — a Core that is stopped for a moment', () => {
 
     // The next two. The three Cores that never stood still are the measure, for the same share at the same moment.
     for (const label of ['next', 'second-next']) {
-      const next = await busy.share(author, await busy.draft(author, place, label));
+      const next = await busy.share(author, await busy.draft(author, place, `${scene}-${label}`));
       const went = await busy.fanOutOf(author, next);
       if (went.cores === 0) throw otherWay(went);
       const seenAt = await busy.arrivals(CORE_NODES, author, next, DIRECT_MS);
@@ -593,5 +597,19 @@ describe('Shares — a Core that is stopped for a moment', () => {
       expect(seenAt.get(STOPPED)! - others, `node${STOPPED} should get it about as fast as the others. ${arrived}`).toBeLessThan(10_000);
     }
     expect(await busy.sharedValues(nodes[STOPPED]!, asset), `what node${STOPPED} holds of the share made during its stop`).toEqual([asset.value]);
+  }
+
+  it('a Core that takes a share on a retry gets the next ones directly, also after it refused one', async () => {
+    const owner = await busy.identify(nodes[5]!);
+    const author = await busy.identify(nodes[6]!);
+    const began = Date.now();
+    for (let scene = 1; ; scene += 1) {
+      try {
+        return await play(owner, author, `retried-${scene}`);
+      } catch (error) {
+        if (!busy.isNotRun(error) || scene === SCENES || Date.now() - began > LAST_START_MS) throw error;
+        busy.say(`${error.message}; the scene is set up again with a new graph`);
+      }
+    }
   }, 900_000);
 });
