@@ -4038,15 +4038,13 @@ export class DKGPublisher implements Publisher {
           }
           this.log.info(ctx, `Storing ${vmQuads.length} triples in ${vmGraph} (post-confirmation)`);
           if (graphPublish) {
-            await this.replaceExactKnowledgeAssetGraph(
-              vmGraph,
-              vmQuads,
-              'Graph-scoped confirmed publish',
-            );
+            await this.replaceExactKnowledgeAssetGraph(vmGraph, vmQuads, 'Graph-scoped confirmed publish');
+            // The periodic look at the chain may have recorded this asset first: replace that record, never add to it.
+            await this.convergeKnowledgeAssetMetadataRows(confirmedQuads[0]!.graph, graphPublish.scope.ual, confirmedQuads);
           } else {
             await this.store.insert(vmQuads);
+            await this.store.insert(confirmedQuads);
           }
-          await this.store.insert(confirmedQuads);
           // GH #1078 — supersede/persist private slices only now that the chain
           // has confirmed (before returning 'confirmed', so no read sees the KA
           // confirmed without its private data).
