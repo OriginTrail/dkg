@@ -463,7 +463,7 @@ describe('assets of a graph whose curator is not known, with one other holder', 
       { peerIds: [], curatorIsLocal: false, legacyTripleResolved: false, lookupFailed: true });
     h.internals.vmReconcileRotationNow = () => minute * MINUTE;
     for (; minute < minutes; minute += 1) {
-      const rests = h.internals.vmReconcileRotationPolicy.resting(CG, 1n, [HOLDER]);
+      const rests = h.internals.vmReconcileRotationPolicy.resting(CG, 1n, [HOLDER], [HOLDER]);
       for (const target of h.targets) {
         if (h.recovered.has(target.ordinal) || rests(target.ordinal)) continue;
         h.internals.clearVmReconcileActiveFetchCooldown(CG);
@@ -473,11 +473,11 @@ describe('assets of a graph whose curator is not known, with one other holder', 
     return asked;
   }
 
-  it('gets the one that was asked for too early within two minutes, and lets the other rest', async () => {
+  it('gets the one that was asked for too early within two minutes, and asks ever more rarely for the other', async () => {
     const [early, never] = await askedInMinutes(2, 24 * 60, (ordinal, minute) => ordinal === 0 && minute >= 1);
     expect(early).toHaveLength(2);
     expect(early![1]).toBeLessThanOrEqual(2);
-    // Six rounds in the first hour are what one question every ten minutes made; then it rests.
+    // Six rounds in the first hour are what one question every ten minutes made; then it is asked for in turns.
     expect(never!.filter((minute) => minute < 60).length).toBeLessThanOrEqual(6);
     expect(never!.filter((minute) => minute >= 120).length).toBeLessThanOrEqual(8);
   }, 60_000);
