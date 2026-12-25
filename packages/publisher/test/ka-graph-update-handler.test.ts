@@ -36,6 +36,7 @@ describe('UpdateHandler graph-scoped updates', () => {
   let events: TypedEventBus;
   let chainRoot: Uint8Array;
   let chainRootCount: bigint;
+  let chainAuthor: string | undefined;
   let chainVerificationCount: number;
   let handler: UpdateHandler;
   const scope = createGraphKnowledgeAssetScope(UAL, '2');
@@ -47,6 +48,7 @@ describe('UpdateHandler graph-scoped updates', () => {
     events = new TypedEventBus();
     chainRoot = new Uint8Array(32);
     chainRootCount = 2n;
+    chainAuthor = undefined;
     chainVerificationCount = 0;
     const chain = {
       chainId: 'otp:20430',
@@ -58,6 +60,7 @@ describe('UpdateHandler graph-scoped updates', () => {
           blockNumber: 20,
           txIndex: 3,
           merkleRootCount: chainRootCount,
+          authorAddress: chainAuthor,
         };
       },
       getKAContextGraphId: async () => 42n,
@@ -190,6 +193,21 @@ describe('UpdateHandler graph-scoped updates', () => {
       `ASK { GRAPH <${META}> { <${UAL}> <${DKG}rootEntity> ?root } }`,
     );
     expect(legacyRoots).toMatchObject({ type: 'boolean', value: false });
+  });
+
+  it('names the author from the chain when the asset has a new owner, and keeps the access of the asset', async () => {
+    await seedPriorMetadata();
+    chainAuthor = '0x3333333333333333333333333333333333333333';
+
+    await handler.handle(message([{ subject: 'urn:new:a', predicate: 'urn:p:value', object: '"a"', graph: '' }]), 'forwarding-peer');
+
+    const record = await store.query(`SELECT ?p ?o WHERE { GRAPH <${META}> { <${UAL}> ?p ?o } }`);
+    const objects = (predicate: string) => record.type === 'bindings'
+      ? record.bindings.filter(row => row['p'] === predicate).map(row => row['o']) : [];
+    expect(await store.countQuads(vmGraph)).toBe(1);
+    expect(objects(`${PROV}wasAttributedTo`)).toEqual([`did:dkg:agent:${chainAuthor}`]);
+    expect(objects(`${DKG}publisherPeerId`)).toEqual(['"original-peer"']);
+    expect(objects(`${DKG}allowedPeer`)).toEqual(['"peer-a"']);
   });
 
   it('declares exactly the graphs its materialization update writes', async () => {

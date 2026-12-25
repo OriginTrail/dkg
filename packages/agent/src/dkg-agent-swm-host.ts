@@ -421,11 +421,10 @@ function advanceRsHealCursor(
 }
 
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
+// the approvals that still wait there, for listPendingJoinApprovalRetries(),
+// and exports the type of its entries. This local copy of that type is
+// not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
@@ -6964,6 +6963,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
     }
 
+    const pause = this.vmReconcileRotationPolicy.takeUnconfirmedPause(eligible.map(({ target }) => target));
+    if (pause) {
+      this.log.info(ctx, `VM exact fetch for "${localCgId}" waits: every known peer was asked without success `
+        + `and the graph's curator could not be resolved (assets=${pause.assets} peers=${pause.peers} rounds=${pause.rounds} `
+        + `retryInMs=${pause.retryInMs} retryAt=${new Date(Date.now() + pause.retryInMs).toISOString()})`);
+    }
     const eligibleOrdinals = new Set(eligible.map(({ target }) => target.ordinal));
     const unattemptedContinuationOrdinal = currentTargets.find((target) =>
       eligibleOrdinals.has(target.ordinal) && !attemptedOrdinals.has(target.ordinal))?.ordinal;

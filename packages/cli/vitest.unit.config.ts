@@ -83,12 +83,15 @@ export default defineConfig({
           'test/vm-publish-intent-backfill.test.ts',
           'test/agent-connect-routes.test.ts',
           'test/agent-chat-update-term-validation.test.ts',
+          'test/messages-peer-filter-route.test.ts',
           'test/preferred-relays.test.ts',
           'test/lan-addresses.test.ts',
           'test/reconcile-503-mapping.test.ts',
           'test/sealed-create-retry-route.test.ts',
           // Mock-chain live daemon running scripts/lib/manifest.mjs; no Hardhat.
           'test/import-manifest-live.test.ts',
+          // Mock-chain live daemon with the MCP, OpenClaw and Hermes clients; no Hardhat.
+          'test/client-contract-live.test.ts',
           'test/config.test.ts',
           'test/config-written-whole.test.ts',
           'test/semantic-runtime.test.ts',
@@ -481,10 +484,6 @@ export default defineConfig({
           // a node starts its managed store: page cost of a large metadata
           // graph under the store's own client deadline.
           'test/sync-large-graph-store-deadline-native.test.ts',
-          // Opt-in via BLAZEGRAPH_INTEGRATION_TEST=1. Skips silently
-          // (no fetch / no docker spawn) when the env-var is unset, so
-          // keeping it in the fast unit lane costs nothing.
-          'test/blazegraph-integration.test.ts',
           // #761 — context graph write-target validation (from main).
           'test/context-graph-write-path-validation.test.ts',
           // Track B — write-preflight resilience when the local store is
@@ -520,12 +519,14 @@ export default defineConfig({
           'test/okf-subcommands.test.ts',
           'test/okf-private-lifecycle.test.ts',
           'test/okf-subgraph-roundtrip.test.ts',
+          'test/ontology-install-route.test.ts',
           'test/okf-scoped-verify.test.ts',
           'test/epcis-route-readiness.test.ts',
           'test/epcis-event-graphs.test.ts',
           // Notifications-pane redesign (A3) — assertion_activity emitter
           // helper. Pure logic + a tmp SQLite DashboardDB, no hardhat.
           'test/activity-notification.test.ts',
+          'test/published-operation.test.ts',
           // Notifications-pane redesign (A4) — scoped GET/POST route. Real
           // DashboardDB + mocked agent; no hardhat.
           'test/notifications-route.test.ts',
@@ -554,6 +555,7 @@ export default defineConfig({
           'test/context-graph-list-cli.test.ts',
           'test/peer-text-output.test.ts',
           'test/daemon-chat-log-wiring.test.ts',
+          'test/daemon-published-operation-wiring.test.ts',
           'test/context-graph-list-filter-route.test.ts',
           'test/historical-context-graph-discovery.test.ts',
           'test/context-graph-subscriptions-route.test.ts',

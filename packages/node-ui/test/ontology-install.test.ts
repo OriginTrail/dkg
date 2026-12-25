@@ -30,15 +30,21 @@ describe('installOntology', () => {
   let originalFetch: typeof globalThis.fetch | undefined;
   let calls: FetchCall[];
   let failAtomicShare: boolean;
+  let discardAnswer: { status: number; body: Record<string, string> } | undefined;
 
   beforeEach(() => {
     originalFetch = globalThis.fetch;
     calls = [];
     failAtomicShare = false;
+    discardAnswer = undefined;
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = String(input);
       const body = init?.body ? JSON.parse(String(init.body)) : {};
       calls.push({ path, body });
+
+      if (path.endsWith('/wm/discard') && discardAnswer) {
+        return new Response(JSON.stringify(discardAnswer.body), { status: discardAnswer.status });
+      }
 
       if (path.endsWith('/wm/write')) {
         const badIndex = (body.quads as PostedQuad[]).findIndex((quad) =>
@@ -113,6 +119,15 @@ describe('installOntology', () => {
     const shareCall = calls.find((call) => call.path.endsWith('/swm/share'));
     expect(shareCall?.body).toEqual({ contextGraphId, subGraphName: 'meta' });
     expect(shareCall?.body).not.toHaveProperty('entities');
+  });
+
+  it('goes on when there is nothing to discard, and writes nothing when the discard is refused', async () => {
+    discardAnswer = { status: 404, body: { code: 'KA_NOT_FOUND', error: 'Knowledge Asset "project-ontology" was not found' } };
+    await expect(installOntology('team-cg', 'pkm')).resolves.toMatchObject({ tripleCount: 21 });
+    calls.length = 0;
+    discardAnswer = { status: 409, body: { code: 'LEGACY_KA_READ_ONLY', error: 'Legacy root-scoped Knowledge Assets are read-only' } };
+    await expect(installOntology('team-cg', 'pkm')).rejects.toThrow('read-only');
+    expect(calls.map((call) => call.path)).toEqual(['/api/sub-graph/create', '/api/knowledge-assets/project-ontology/wm/discard']);
   });
 
   it('propagates atomic share failure instead of reporting a local-only install as successful', async () => {

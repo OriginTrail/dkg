@@ -545,9 +545,9 @@ export class DkgDaemonClient {
 
   /**
    * Create a per-agent Working Memory assertion graph inside a context graph.
-   * Idempotent on the client side: 400 `"already exists"` errors from the
-   * daemon are swallowed and returned as `{ assertionUri: null, alreadyExists: true }`.
-   * Any other error surfaces normally.
+   * Idempotent: for a name that is taken the daemon answers with that asset's
+   * `assertionUri` and `alreadyExists: true`. Older daemons refuse with "already
+   * exists", which becomes `{ assertionUri: null, alreadyExists: true }`.
    */
   async createAssertion(
     contextGraphId: string,
@@ -556,11 +556,11 @@ export class DkgDaemonClient {
   ): Promise<{ assertionUri: string | null; alreadyExists: boolean }> {
     const cgId = normalizeContextGraphId(contextGraphId);
     try {
-      const response = await this.post<{ assertionUri: string }>(
+      const response = await this.post<{ assertionUri: string; alreadyExists?: boolean }>(
         '/api/knowledge-assets',
         { contextGraphId: cgId, name, subGraphName: opts?.subGraphName },
       );
-      return { assertionUri: response.assertionUri, alreadyExists: false };
+      return { assertionUri: response.assertionUri, alreadyExists: response.alreadyExists === true };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('already exists')) {
@@ -614,7 +614,7 @@ export class DkgDaemonClient {
   /**
    * Discard a Working Memory assertion without promoting it. Returns
    * `{ discarded: true }` on success; the daemon surfaces 400 for invalid
-   * names or missing assertions.
+   * names and 404 for missing assertions.
    */
   async discardAssertion(
     contextGraphId: string,
