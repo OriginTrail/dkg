@@ -33,7 +33,7 @@ import { isAdmittedContextGraphSubscription } from './context-graph-subscription
 import { type PublishAuthorSelection, isGraphScopedKnowledgeAssetVmPublishRequest, assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from './internal/knowledge-asset-vm-publish-request.js';
 export { type KnowledgeAssetVmPublishRequestWithoutIntentKey, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
 import { randomUUID } from 'node:crypto';
-import { beforeFirstPublish, onChainIdBeforeRegistration, registerOnceForPublish } from './internal/registration-for-publish.js';
+import { beforeFirstPublish, hasOnChainIdNow, onChainIdBeforeRegistration, registerOnceForPublish } from './internal/registration-for-publish.js';
 import { assertConfirmedCatalogPublicationAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
 import { preflightKnowledgeAssetVmPublishSnapshot } from './vm-publish-snapshot-preflight.js';
 import { PROTOCOL_SWM_UPDATE, contextGraphPublishTopic, contextGraphWorkspaceTopic, contextGraphUpdateTopic, contextGraphFinalizationTopic, contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphSharedMemoryUri, contextGraphDataUri, contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, contextGraphCatalogUri, deriveCuratorDidFromCgId, MemoryLayer, encodeKAUpdateRequest, encodeFinalizationMessage, type FinalizationMessageMsg, SYSTEM_CONTEXT_GRAPHS, DKG_ONTOLOGY, createOperationContext, escapeSparqlLiteral, assertSafeIri, isTrustLevelQuad, buildAuthorAttestationTypedData, buildUpdateAuthorAttestationTypedData, AUTHOR_SCHEME_VERSION_V1, buildAssertionSealQuads, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, ASSERTION_SEAL_PREDICATES, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, computeSwmSenderKeyMembershipHash, type OperationContext, type EvmAddressV1, withSpan, getMetrics, assertQuadLiteralsMutf8Safe, PUBLISH_AUTHOR_SELECTION_CONFLICT_CODE } from '@origintrail-official/dkg-core';
@@ -4040,7 +4040,7 @@ export class PublishMethods extends DKGAgentBase {
           // id; this only swallows the benign concurrent-winner rejection.
           if (
             /already registered on-chain/i.test(err?.message ?? String(err)) &&
-            (await onChainIdBeforeRegistration(() => this.getContextGraphOnChainId(contextGraphId)))
+            (await hasOnChainIdNow(contextGraphId, () => this.getContextGraphOnChainId(contextGraphId)))
           ) {
             return;
           }

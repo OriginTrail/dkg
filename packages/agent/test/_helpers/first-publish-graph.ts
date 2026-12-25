@@ -25,7 +25,10 @@ function endWith(end: RegistrationEnd): void {
  * are replaced: the first registration transaction stays out until `end` is called, and a publish
  * transaction is only written down.
  */
-export async function firstPublishGraph(Agent: Pick<typeof DKGAgent, 'create'>, label: string, assets: readonly string[]) {
+export async function firstPublishGraph(
+  Agent: Pick<typeof DKGAgent, 'create'>, label: string, assets: readonly string[],
+  access: { accessPolicy: 0 | 1; allowedAgents?: string[] } = { accessPolicy: 0 },
+) {
   const wallet = ethers.Wallet.createRandom();
   const chain = new MockChainAdapter('mock:31337', wallet.address);
   const owner = chain.signerAddress;
@@ -35,7 +38,7 @@ export async function firstPublishGraph(Agent: Pick<typeof DKGAgent, 'create'>, 
   node.defaultAgentAddress = owner;
 
   const id = `${owner}/${label}`;
-  await node.createContextGraph({ id, name: id, callerAgentAddress: owner, accessPolicy: 0 });
+  await node.createContextGraph({ id, name: id, callerAgentAddress: owner, ...access });
   for (const name of assets) {
     await node.assertion.create(id, name);
     await node.assertion.write(id, name, [tripleOf(name)]);
