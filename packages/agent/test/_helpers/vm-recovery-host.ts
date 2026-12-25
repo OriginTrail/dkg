@@ -44,6 +44,7 @@ interface ExactFetchResult {
   streamOutcome?: ExactBatchStreamOutcome;
   /** How a paged exchange stopped early once the peer had begun to answer it. */
   interruption?: ExactExchangeInterruption;
+  committedExactAssetUals?: readonly string[];
 }
 
 /**
@@ -164,7 +165,8 @@ export interface VmRecoveryExactFetch {
 /** What a fixture peer answers: a disposition, or an exchange interrupted after it began to answer. */
 export type VmRecoveryFetchAnswer =
   | VmRecoveryUalDisposition
-  | { readonly disposition: 'incomplete'; readonly interruption: ExactExchangeInterruption };
+  | { readonly disposition: VmRecoveryUalDisposition; readonly interruption?: ExactExchangeInterruption;
+      readonly committedExactAssetUals?: readonly string[] };
 
 export interface VmRecoveryHostHarness<TTarget extends OrdinalRecoveryTarget> {
   readonly agent: DKGAgent;
@@ -302,7 +304,7 @@ export async function createVmRecoveryHostHarness<
           deferredBackpressure: 0,
         },
         disposition,
-        ...(typeof answer === 'string' ? {} : { interruption: answer.interruption }),
+        ...(typeof answer === 'string' ? {} : answer),
       };
     } finally {
       activeFetches -= 1;

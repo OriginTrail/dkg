@@ -297,7 +297,9 @@ describe('ordinary native cold recovery call profile', () => {
       f.installVerifiedFetch();
       const result = await f.runBatch(initial.recovery);
       expect(result.kind).toBe('completed');
-      expect(result.outcomes).toEqual([[0, { status: 'already', blockNumber: 100 }]]);
+      expect(result.outcomes).toEqual([{
+        ordinal: 0, committed: false, refusal: undefined, outcome: { status: 'already', blockNumber: 100 },
+      }]);
       expect(ordinal).toHaveBeenCalledTimes(2);
       expect(latestRoot).toHaveBeenCalledTimes(1);
       expect(count).toHaveBeenCalledTimes(1);
@@ -331,11 +333,12 @@ describe('ordinary native cold recovery call profile', () => {
 
       expect(result.kind).toBe('completed');
       // Ordinal 0 is still owed: the outcome names B (not materialized), never the fetched A.
-      expect(result.outcomes).toEqual([[0, expect.objectContaining({
-        status: 'pending',
-        recovery: expect.objectContaining({ kaId: kaIdB.toString(), reason: 'no-swm' }),
-      })]]);
-      expect(result.outcomes[0]![1].recovery.ual).not.toBe(initial.recovery.ual);
+      expect(result.outcomes).toMatchObject([{
+        ordinal: 0, committed: false, refusal: undefined, outcome: {
+          status: 'pending', recovery: { kaId: kaIdB.toString(), reason: 'no-swm' },
+        },
+      }]);
+      expect(result.outcomes[0]!.outcome.recovery.ual).not.toBe(initial.recovery.ual);
       expect(ordinal).toHaveBeenCalledTimes(2);
     } finally {
       await f.agent.stop();
