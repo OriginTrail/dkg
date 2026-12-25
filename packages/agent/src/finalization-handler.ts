@@ -33,7 +33,7 @@ import {
   generateGraphKnowledgeAssetMetadata,
   compareMaterializedVersion, readMaterializedVersion,
   writeMaterializedVersion, materializedVersionQuad,
-  withMaterializationLock,
+  withMaterializationLock, removeCopyOfReplacedVersion,
   workspacePublicQuadsDigest,
   KnowledgeAssetWorkspaceHeadCorruptError,
   isKnowledgeAssetWorkspaceHeadCorruptError,
@@ -2146,13 +2146,9 @@ export class FinalizationHandler {
         ? [...metadata, materializedVersionQuad(metaGraph, scope.ual, effectiveVersion)]
         : metadata;
       const vmQuads = verifiedQuads.map((quad) => ({ ...quad, graph: vmGraph }));
+      await removeCopyOfReplacedVersion(this.store, { ...scope, assertionGraph: vmGraph, metaGraph });
       const replaced = await tryReplaceGraphAndSubjectAtomically(
-        this.store,
-        vmGraph,
-        vmQuads,
-        metaGraph,
-        scope.ual,
-        committedMetadata,
+        this.store, vmGraph, vmQuads, metaGraph, scope.ual, committedMetadata,
         { source: 'agent.finalization.graphScopedAtomicCommit' },
       );
       if (!replaced) {

@@ -28,6 +28,7 @@ import { assertWritableQuadTerms, validateCanonicalGraphScopedKnowledgeAssetPayl
 import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
 import { computeTripleHashV10 as computeTripleHash, computeFlatKCRootV10 as computeFlatKCRoot } from './merkle.js';
 import { hasValidGraphScopedContent } from './graph-publish-envelope.js';
+import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
 import {
   promoteUpdatedKaToPerCgId,
   resolveUalByBatchId,
@@ -716,13 +717,9 @@ export class UpdateHandler {
         ))) {
           return 'stale' as const;
         }
+        await removeCopyOfReplacedVersion(this.store, { ...graphUpdate.scope, assertionGraph: vmGraph, metaGraph });
         const replaced = await this.replaceGraphScopedMaterializationAtomically({
-          vmGraph,
-          metaGraph,
-          ual: graphUpdate.scope.ual,
-          publicQuads,
-          metadata,
-          version: updateVersion,
+          vmGraph, metaGraph, ual: graphUpdate.scope.ual, publicQuads, metadata, version: updateVersion,
         });
         if (!replaced) {
           throw Object.assign(
