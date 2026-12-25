@@ -293,14 +293,26 @@ async function main() {
     record('#1780: member node has the published version', learned.done,
       `${learned.done ? '' : 'gave up '}after ${learned.waitedMs}ms: ${learned.note}`);
 
+    // The member opens the published version, adds to it, seals it and shares it.
     const goesOn = '"the member goes on"';
-    const next = await postWhenReady(2, '/api/knowledge-assets', member.token, {
-      name: kaName, contextGraphId: cgId, alsoShareSwm: true,
-      quads: [{ subject, predicate: 'https://schema.org/description', object: goesOn, graph }],
-    }, 60_000, [...NOT_READY, 'KA_PROMOTE_RECOVERY_REQUIRED']);
-    const isNext = next.ok && next.json?.swmShared === true && String(next.json.assertionVersion) === '2';
-    record('#1780: MEMBER shared the next version under the same name', isNext,
-      isNext ? `after ${next.waitedMs}ms` : `http=${next.status} after ${next.waitedMs}ms: ${JSON.stringify(next.json).slice(0, 260)}`);
+    let version;
+    let refused;
+    for (const [step, body] of [
+      ['wm/pull-from', { layer: 'vm' }],
+      ['wm/write', { quads: [{ subject, predicate: 'https://schema.org/description', object: goesOn, graph }] }],
+      ['wm/finalize', {}],
+      ['swm/share', {}],
+    ]) {
+      const answer = await postWhenReady(2, `/api/knowledge-assets/${encodeURIComponent(kaName)}/${step}`, member.token,
+        { contextGraphId: cgId, ...body }, 60_000, [...NOT_READY, 'KA_PROMOTE_RECOVERY_REQUIRED']);
+      version = answer.json?.assertionVersion ?? version;
+      if (!answer.ok) {
+        refused = `${step}: http=${answer.status} after ${answer.waitedMs}ms: ${JSON.stringify(answer.json).slice(0, 260)}`;
+        break;
+      }
+    }
+    record('#1780: MEMBER shared the next version under the same name', !refused && String(version) === '2',
+      refused ?? `version ${version}`);
 
     const seenNext = await waitFor(async () => {
       const b = await sparql(1, curator.token, cgId,
