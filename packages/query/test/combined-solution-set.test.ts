@@ -134,21 +134,22 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     ['a collection', `?s <${LIST}> (?o) OPTIONAL { ?s <${NOTE}> ?n }`, 3],
     ['a UNION in one more pair of braces', `{ { ?s <${NAME}> ?o } UNION { ?s <${KIND}> ?o } }`, 2],
     ['a UNION beside a triple', `?s <${NAME}> ?name { { ?s <${NAME}> ?o } UNION { ?s <${KIND}> ?o } }`, 2],
-    ['VALUES that repeat a row', `VALUES ?v { 1 1 } ?s <${NAME}> ?name`, null],
-    ['VALUES that repeat an IRI', `VALUES ?p { <${NAME}> p:name } ?s ?p ?o`, null],
-    ['VALUES that leave a row open', `VALUES ?p { UNDEF <${NAME}> } ?s ?p "same"`, null],
+    ['VALUES that repeat a row', `VALUES ?v { 1 1 } ?s <${NAME}> ?name`, 2],
+    ['VALUES that repeat an IRI', `VALUES ?p { <${NAME}> p:name } ?s ?p ?o`, 2],
+    ['VALUES that leave a row open', `VALUES ?p { UNDEF <${NAME}> } ?s ?p "same"`, 3],
     ['BIND of a random number', `?s <${HAS}> ?o BIND(RAND() AS ?r)`, 3],
     ['BIND of a new blank node', `?s <${HAS}> ?o BIND(BNODE() AS ?r)`, 3],
     ['EXISTS with a path', `?s <${HAS}> ?o FILTER EXISTS { ?s <${VIA}>/<${TO}> ?end }`, 3],
   ] as const)('counts every match of %s in one graph', async (_name, pattern, expected) => {
     const prefix = 'PREFIX p: <urn:p:>';
-    const alone = await store.query(`${prefix} SELECT (COUNT(*) AS ?n) WHERE { GRAPH <${uri(HIDDEN)}> { ${pattern} } }`);
-    const n = alone.type === 'bindings' ? value(alone.bindings[0]?.n) : undefined;
-    // The stores differ on whether equal matches of an alternative path, and of rows that VALUES repeat, count once or twice.
-    if (expected !== null) expect(n).toBe(String(expected));
-    expect(await rows(`${prefix} SELECT (COUNT(*) AS ?n) WHERE { ${pattern} }`, { contextGraphId: HIDDEN })).toEqual([{ n }]);
-    expect(await rows(`${prefix} SELECT ?s (COUNT(*) AS ?n) WHERE { ${pattern} } GROUP BY ?s`, { contextGraphId: HIDDEN }))
-      .toEqual([{ s: 'urn:h', n }]);
+    // The stores differ on whether equal matches of an alternative path count once or twice, so there the store's own count is the measure.
+    const alone = expected === null
+      ? await store.query(`${prefix} SELECT (COUNT(*) AS ?n) WHERE { GRAPH <${uri(HIDDEN)}> { ${pattern} } }`)
+      : undefined;
+    const n = alone?.type === 'bindings' ? value(alone.bindings[0]?.n) : String(expected);
+    const all = await rows(`${prefix} SELECT (COUNT(*) AS ?n) WHERE { ${pattern} }`, { contextGraphId: HIDDEN });
+    const grouped = await rows(`${prefix} SELECT ?s (COUNT(*) AS ?n) WHERE { ${pattern} } GROUP BY ?s`, { contextGraphId: HIDDEN });
+    expect({ all, grouped }).toEqual({ all: [{ n }], grouped: [{ s: 'urn:h', n }] });
   });
 
   it('counts a match that both parts hold twice where equal rows can be different matches', async () => {
