@@ -182,16 +182,20 @@ describe('setup tools — context graph + sub-graph + subscribe', () => {
     const localClient = new FakeClient({
       subscribe: async (args) => {
         received = args.includeSharedMemory;
-        return { subscribed: args.contextGraphId };
+        return {
+          subscribed: args.contextGraphId,
+          catchup: { jobId: 'job-1', status: 'queued', includeSharedMemory: args.includeSharedMemory ?? true },
+        };
       },
     });
     const localServer = new FakeServer();
     registerSetupTools(localServer.asMcpServer(), localClient.asDkgClient(), makeConfig());
-    await localServer.call('dkg_subscribe', {
+    const result = await localServer.call('dkg_subscribe', {
       contextGraphId: 'remote',
       includeSharedMemory: false,
     });
     expect(received).toBe(false);
+    expect(result.content[0].text).toContain('Catchup job: job-1 (status: queued, includeSharedMemory: false)');
   });
 });
 
