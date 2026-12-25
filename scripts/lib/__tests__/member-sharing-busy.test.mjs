@@ -25,12 +25,14 @@ import { SettledSubscribeRefusal } from '../member-sharing/graphs.mjs';
  * gives each attempt's transfer and any subscribe or cleanup failures, with
  * the last plan repeated as needed. Without plans, the transfer settings
  * apply to every attempt. `attempts` is how many case 6 may make; `connect` stands for the
- * dials before each attempt. Returns the lines case 6 reported, the large
- * graphs it asked for and unsubscribed from, and how often it dialed.
+ * dials before each attempt; `sizing` and `largeGraph` are case 6's. Returns
+ * the lines case 6 reported, the large graphs it asked for and unsubscribed
+ * from, how often it dialed, what case 6 returned (`heldInAll`), and the file
+ * of member 2's trace.
  */
 async function runCase6(t, {
   runsMs, afterwards = 'nothing', readmitRunsMs = 60_000, receivedAt, slot = 'general', lostRelease = false,
-  policy = { limit: 1, queueLimit: 0, partitioned: false }, writesTrace = true, attempts, attemptPlans, connect = async () => {},
+  policy = { limit: 1, queueLimit: 0, partitioned: false }, writesTrace = true, attempts, attemptPlans, connect = async () => {}, sizing, largeGraph: writesLargeGraph,
 }) {
   const dir = mkdtempSync(join(tmpdir(), 'dkg-case6-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -131,13 +133,17 @@ async function runCase6(t, {
     note: text => { lines.push(['NOTE', text]); },
     reportPair: pair => { lines.push(['PAIR', pair.caseId, pair.record.value, pair.progress.view === null ? 'missing' : 'held']); },
   };
-  const largeGraph = async (number, size) => { asked.push([number, size]); return largeGraphOf(number, size); };
+  const largeGraph = async (number, size) => {
+    asked.push([number, size]);
+    if (writesLargeGraph) await writesLargeGraph(number, size);
+    return largeGraphOf(number, size);
+  };
   let dialed = 0;
-  await busyMember({
+  const heldInAll = await busyMember({
     devnet, edges: { owner, member1, member2 }, graphs, io, report, precondition: async () => true, boundMs: 60_000, sub: 's', admitMs: 2_000,
-    attempts, largeGraph, connect: async () => { dialed += 1; await connect(dialed); },
+    attempts, largeGraph, connect: async () => { dialed += 1; await connect(dialed); }, sizing,
   }, pub, first);
-  return Object.assign(lines, { asked, unsubscribed, dialed, followReads });
+  return Object.assign(lines, { asked, unsubscribed, dialed, followReads, heldInAll, trace: member2.trace });
 }
 
 const notExercised = (lines, reason) => {
@@ -280,6 +286,56 @@ test('case 6: the members dial again before each attempt; an attempt whose dial 
   assert.deepEqual(lines.filter(entry => entry[0] !== 'NOTE'),
     [['FAIL', 6, 'node9 (member2) could not dial the feeder through the relay: HTTP 0, attempt 2 of 3']]);
   assert.equal(lines.asked.length, 1);
+});
+
+test('case 6: the next graph is sized to hold the slot for as long as a write can take to arrive, not only as long as the last writes took', async t => {
+  // The writes arrive at once, just after the transfer gave up the slot: about 2 s from its admission. Without the
+  // cap, the next graph must hold the slot for the whole 60 s bound at the rate measured.
+  const lines = await runCase6(t, { attempts: 2, attemptPlans: [{ ...tooShort, afterwards: 'pull' }, holds], sizing: { maxTriples: 100_000_000 } });
+  assert.deepEqual(lines.filter(entry => entry[0] !== 'NOTE'), held);
+  const [[, size]] = lines.asked;
+  assert.ok(size.expectedHoldMs >= 60_000, JSON.stringify(size));
+  // With the default cap it is as large as one node holds well, whatever the last writes needed.
+  const capped = await runCase6(t, { attempts: 2, attemptPlans: [{ ...tooShort, afterwards: 'pull' }, holds] });
+  assert.deepEqual(capped.asked.map(([, { assets, triples }]) => [assets, triples]), [[26, 9847]]);
+});
+
+test('case 6: a refusal to leave a graph member 2 joined stops the case', async t => {
+  // Its periodic pulls of that graph would hold a reserved slot through the next attempt.
+  const joined = await runCase6(t, { attempts: 2, attemptPlans: [{ ...tooShort, afterwards: 'pull', cleanup: 'still-following' }, holds] });
+  assert.equal(joined.asked.length, 0);
+  const fails = joined.filter(entry => entry[0] === 'FAIL').map(entry => entry[2]);
+  assert.match(fails.at(-1), /^the large graph of attempt 2 could not be set up: unsubscribe reply lost$/);
+});
+
+test('case 6: once its transfer is over, the attempt judged says how long it held the slot and how far past the last receipt check', async t => {
+  // It holds the slot about 5 s in all: 1.2 s before the writes, and about 3 s past their receipts.
+  const lines = await runCase6(t, { runsMs: 4_000, receivedAt: () => Date.now() + 300 });
+  assert.deepEqual(lines.filter(entry => entry[0] !== 'NOTE'), held);
+  assert.match(lines.heldInAll(), /^case 6: member2's transfer of the large graph held its general sync slot \d+ s in all so far, \d+ s past the last receipt check$/);
+  const deadline = Date.now() + 15_000;
+  while (lines.heldInAll().includes('so far') && Date.now() < deadline) await new Promise(resolve => { setTimeout(resolve, 200); });
+  const [, inAll, past] = lines.heldInAll().match(/^case 6: member2's transfer of the large graph held its general sync slot (\d+) s in all, (\d+) s past the last receipt check$/) ?? [];
+  assert.ok(Number(inAll) >= 5 && Number(past) >= 1, lines.heldInAll());
+  // A trace that no longer shows it says so.
+  rmSync(lines.trace);
+  assert.equal(lines.heldInAll(), "case 6: the trace no longer shows member2's transfer of the large graph");
+  // Only the attempt judged has one to tell, and an attempt that never got as far as its writes has none.
+  const again = await runCase6(t, { attempts: 2, attemptPlans: [{ ...tooShort, afterwards: 'pull' }, holds] });
+  assert.match(again.heldInAll(), /^case 6, attempt 2 of 2: member2's transfer/);
+  const none = await runCase6(t, { ...holds, writesTrace: false });
+  assert.equal(none.heldInAll, undefined);
+});
+
+test('case 6: a later large graph that cannot be set up fails the case, with the attempt before judged', async t => {
+  const lines = await runCase6(t, {
+    attempts: 2, attemptPlans: [{ ...tooShort, afterwards: 'pull' }, holds],
+    largeGraph: async () => { throw new Error('the owner refused the asset'); },
+  });
+  const fails = lines.filter(entry => entry[0] === 'FAIL').map(entry => entry[2]);
+  assert.equal(fails.length, 4, JSON.stringify(lines));
+  assert.ok(fails.slice(0, 3).every(text => text.endsWith(': not exercised')), JSON.stringify(fails));
+  assert.equal(fails[3], 'the large graph of attempt 2 could not be set up: the owner refused the asset');
 });
 
 test('case 6: an attempt count below one makes one attempt', async t => {

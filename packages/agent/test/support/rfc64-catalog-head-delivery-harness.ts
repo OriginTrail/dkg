@@ -1,19 +1,17 @@
-/**
- * GH#3081 — a catalog head delivery over a simulated head transport, shared by the delivery
- * suites.
- */
+// SPDX-License-Identifier: Apache-2.0
+/** Head delivery through the production transport with a scripted peer. */
 import type { SendOptions } from '@origintrail-official/dkg-core';
-import { vi } from 'vitest';
+import { onTestFinished, vi } from 'vitest';
 
 import { noteRfc64CatalogPolicyUndecidedV1 } from '../../src/rfc64/catalog-policy-decision-probe-v1.js';
-import { withCurrentRfc64CatalogPolicyV1 } from '../../src/rfc64/catalog-transport-authorization-v1.js';
+import { outboundTransport, scriptedRouter } from './rfc64-outbound-catalog-transport.js';
 import {
   Rfc64CatalogHeadDeliveryV1,
   type Rfc64CatalogHeadDeliveryOptionsV1,
   type Rfc64CatalogHeadDeliveryOutcomeV1,
 } from '../../src/rfc64/public-catalog-head-delivery-v1.js';
 import {
-  Rfc64PublicCatalogTransportErrorV1,
+  parseRfc64PublicCatalogHeadAnnouncementV1,
   type Rfc64PublicCatalogHeadAnnouncementV1,
 } from '../../src/rfc64/public-catalog-transport-v1.js';
 
@@ -63,31 +61,23 @@ export interface RecordedSend {
   readonly at: number;
 }
 
-function policyDenied(message: string): Rfc64PublicCatalogTransportErrorV1 {
-  return new Rfc64PublicCatalogTransportErrorV1('catalog-transport-policy-denied', message);
-}
-
 /**
- * A delivery over a simulated transport. `send` behaves as the head transport does: it runs the
- * send inside the real policy wrapper, which asks this node's policy immediately before and
- * after it, and it reads the peer's own denial from the reply afterwards.
- *
- * The policy is the two sets: a peer in `refused` gets a plain no, and for a peer in
- * `undecidable` the decision cannot be made, as when an identity lookup fails. For a peer in
- * `hungChecks` the transport's own check before the send never answers.
+ * send.mock.calls records every attempt. sends records only wire dispatches.
+ * refused and undecidable distinguish a negative policy decision from an unavailable one.
  */
 export function harness(
-  overrides: Partial<Rfc64CatalogHeadDeliveryOptionsV1> & { readonly ackDelayMs?: number } = {},
+  overrides: Partial<Omit<Rfc64CatalogHeadDeliveryOptionsV1, 'send'>> & {
+    readonly onWire?: Rfc64CatalogHeadDeliveryOptionsV1['send'];
+    readonly ackDelayMs?: number;
+    readonly policyCheck?: (peer: string) => Promise<void> | undefined;
+  } = {},
 ) {
-  const { ackDelayMs = 0, ...options } = overrides;
+  const { ackDelayMs = 0, policyCheck, onWire, ...options } = overrides;
   const sends: RecordedSend[] = [];
-  /** Every peer the transport was asked to send to, including those its own check then refused. */
-  const transportCalls: string[] = [];
   const outcomes: Rfc64CatalogHeadDeliveryOutcomeV1[] = [];
   const behaviour = new Map<string, PeerBehaviour>();
   const refused = new Set<string>();
   const undecidable = new Set<string>();
-  const hungChecks = new Set<string>();
   /** Every peer the policy was asked about without a send, in order. */
   const decisions: string[] = [];
   const inFlightByAuthor = new Map<string, number>();
@@ -105,6 +95,8 @@ export function harness(
     announcement: Rfc64PublicCatalogHeadAnnouncementV1,
     sendOptions: SendOptions,
   ): Promise<'ack' | 'denied'> => {
+    // The wire adapter rejects an already-aborted request before dispatch.
+    sendOptions.signal?.throwIfAborted();
     sends.push({
       peerId,
       version: announcement.catalogVersion,
@@ -117,6 +109,7 @@ export function harness(
     inFlightByAuthor.set(key, inFlight);
     mostInFlightByAuthor.set(key, Math.max(mostInFlightByAuthor.get(key) ?? 0, inFlight));
     try {
+      if (onWire) await onWire(peerId, announcement, sendOptions);
       switch (behaviour.get(peerId) ?? 'ack') {
         case 'remote-denial':
           return 'denied';
@@ -140,17 +133,18 @@ export function harness(
       inFlightByAuthor.set(key, (inFlightByAuthor.get(key) ?? 1) - 1);
     }
   };
-  const send: Rfc64CatalogHeadDeliveryOptionsV1['send'] = async (peerId, announcement, sendOptions) => {
-    transportCalls.push(peerId);
-    const reply = await withCurrentRfc64CatalogPolicyV1(
-      async () => {
-        if (hungChecks.has(peerId)) await new Promise(() => undefined);
-        if (!authorizes(peerId)) throw policyDenied('catalog operation is not access-policy authorized');
-      },
-      () => exchange(peerId, announcement, sendOptions),
-    );
-    if (reply === 'denied') throw policyDenied('remote peer denied the catalog-head announcement');
-  };
+  const router = scriptedRouter(async (peer, _protocol, message, sendOptions) => {
+    if (!sendOptions || typeof sendOptions === 'number') throw new Error('expected catalog send options');
+    const reply = await exchange(peer, parseRfc64PublicCatalogHeadAnnouncementV1(message), sendOptions);
+    return Uint8Array.of(reply === 'ack' ? 1 : 0);
+  });
+  const transport = outboundTransport([], router, async ({ remotePeerId, policyDigest }) => {
+    const check = policyCheck?.(remotePeerId);
+    if (check) await check;
+    return authorizes(remotePeerId) ? { accessPolicy: 0, policyDigest } : null;
+  });
+  onTestFinished(() => transport.stop());
+  const send = vi.fn(transport.announceCatalogHead.bind(transport));
   const delivery = new Rfc64CatalogHeadDeliveryV1({
     send,
     isPeerAuthorized,
@@ -163,12 +157,11 @@ export function harness(
   return {
     delivery,
     sends,
-    transportCalls,
     outcomes,
     behaviour,
     refused,
     undecidable,
-    hungChecks,
+    send,
     decisions,
     mostInFlightByAuthor,
   };

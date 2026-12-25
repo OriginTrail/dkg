@@ -492,6 +492,7 @@ import { dispatchDaemonRequest } from './dispatch-daemon-request.js';
 import { configureApiQueryPriority } from './api-query-priority.js';
 import { configureWritePreflightCoalescing } from './write-preflight-coalescing.js';
 import { startRetention, type RetentionHandle } from './retention-sweeps.js';
+import { networkRelaysForAuthoritySeed } from './authority-seed-relays.js';
 import { removeConfigLeftovers } from '../config-saves.js';
 import { resolveRetentionConfig } from '../retention-config.js';
 import { readGraphStoreSettings, resolveQueryConfig } from '../read-graphs-config.js';
@@ -1867,8 +1868,8 @@ async function runDaemonInnerWithStartupOwnership(
     relayPeers,
     // Only the network file's relays seed an edge without `authorityIndex`:
     // `relayPeers` may carry operator transport relays, which never become
-    // snapshot trust, and `relay: "none"` means no relay is contacted at all.
-    networkRelays: config.relay === "none" ? [] : network?.relays ?? [],
+    // snapshot trust, and with `relay: "none"` no relay is contacted at all.
+    networkRelays: networkRelaysForAuthoritySeed({ relay: config.relay, network, chain: chainBase }, log),
     otherNetworkRelays: otherNetworkRelays.relays,
     networkPeerIsolation: networkPeerIsolationEnabled,
     preferredACKPeerIds: preferredACKPeerIds.length > 0 ? preferredACKPeerIds : undefined,

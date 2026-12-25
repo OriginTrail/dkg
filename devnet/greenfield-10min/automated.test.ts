@@ -37,9 +37,10 @@ import { buildUpdateSeal } from '../../packages/publisher/test/_helpers/seal.js'
 import { runKaPublishLifecycle } from '../_bootstrap/harness.js';
 import { devnetProvider } from '../_bootstrap/gas-margin-provider.js';
 import { expectPublishedValues, runsOnBlazegraph } from '../_bootstrap/published-values.js';
+import { devnetRpc } from '../_bootstrap/devnet-rpc.js';
 
 const REPO_ROOT = resolve(__dirname, '../..');
-const RPC = 'http://127.0.0.1:8545';
+const RPC = devnetRpc();
 const DEVNET_DIR = join(REPO_ROOT, '.devnet');
 /** Registered by devnet.sh; use isolation CG when devnet-test publish ACL is tight. */
 /** devnet-test is registered open (publishPolicy=1) by devnet.sh; isolation may be curated. */

@@ -37,10 +37,11 @@ import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
 import { runKaPublishLifecycle } from '../_bootstrap/harness.js';
+import { devnetRpc } from '../_bootstrap/devnet-rpc.js';
 
 // ───────────────────────────── constants ─────────────────────────────────
 const REPO_ROOT = resolve(__dirname, '../..');
-const RPC = 'http://127.0.0.1:8545';
+const RPC = devnetRpc();
 const DEVNET_DIR = join(REPO_ROOT, '.devnet');
 // Well-known hardhat account #0 — funded; the keeper is permissionless so any
 // funded wallet can call it (that is the point of the test).

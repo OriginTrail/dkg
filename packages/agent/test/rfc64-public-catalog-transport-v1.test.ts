@@ -34,8 +34,8 @@ import {
   type Rfc64PublicCatalogHeadAnnouncementV1,
   type Rfc64PublicCatalogHeadReplayRequestV1,
   type Rfc64PublicCatalogReplayOverloadRetryV1,
-  type Rfc64PublicCatalogTransportOptionsV1,
 } from '../src/rfc64/public-catalog-transport-v1.js';
+import { outboundTransport, scriptedRouter, type OutboundPolicy } from './support/rfc64-outbound-catalog-transport.js';
 import { createRfc64CatalogAccessPolicyRegistryFixture } from './support/rfc64-catalog-access-policy-fixture.js';
 import { Rfc64CatalogReplaySnapshotChangedErrorV1 } from '../src/rfc64/catalog-replay-provider-contract-v1.js';
 
@@ -177,27 +177,72 @@ function replayRequest(): Rfc64PublicCatalogHeadReplayRequestV1 {
 function requesterTransportForReplay(
   send: ProtocolRouter['send'],
   replayOverloadRetry: Rfc64PublicCatalogReplayOverloadRetryV1,
-  authorizeCatalogOperation: NonNullable<
-    Rfc64PublicCatalogTransportOptionsV1['authorizeCatalogOperation']
-  > = OPEN_POLICY,
+  authorizeCatalogOperation: OutboundPolicy = OPEN_POLICY,
 ): Rfc64PublicCatalogTransportV1 {
-  const transport = new Rfc64PublicCatalogTransportV1({
-    register: () => {},
-    unregister: () => {},
-    send,
-  } as unknown as ProtocolRouter, {
-    controlObjects: { getVerifiedObject: async () => null },
-    authorizeCatalogOperation,
-    verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1,
-    onCatalogHeadAvailable: async () => {},
-    replayOverloadRetry,
-  });
-  transports.push(transport);
-  transport.start();
-  return transport;
+  return outboundTransport(transports, scriptedRouter(send), authorizeCatalogOperation, replayOverloadRetry);
 }
 
 describe('RFC-64 author catalog transport v1', () => {
+  it('awaits a second outbound policy decision after a valid announcement acknowledgement', async () => {
+    const announcement = await stageOpenCatalogHead(await openPersistence('author'));
+    const response = Promise.withResolvers<Uint8Array>();
+    const decision = Promise.withResolvers<null>();
+    const acknowledge = vi.fn(() => response.promise);
+    const authorize = vi.fn<OutboundPolicy>().mockImplementationOnce(OPEN_POLICY).mockImplementation(() => decision.promise);
+    const transport = outboundTransport(transports, scriptedRouter(acknowledge), authorize);
+    // The registry authorizer receives the projected access request, unlike the legacy hook.
+    const expected: Parameters<OutboundPolicy>[0] = {
+      operation: 'announce-outbound', remotePeerId: 'member', networkId: announcement.networkId,
+      contextGraphId: announcement.contextGraphId, policyDigest: announcement.policyDigest,
+    };
+    const pending = transport.announceCatalogHead('member', announcement);
+    const settled = vi.fn();
+    void pending.then(settled, settled);
+    try {
+      await vi.waitFor(() => expect(acknowledge).toHaveBeenCalledOnce());
+      expect(authorize.mock.calls).toEqual([[expected]]);
+      expect(settled).not.toHaveBeenCalled();
+      response.resolve(Uint8Array.of(1));
+      await vi.waitFor(() => expect(authorize).toHaveBeenCalledTimes(2));
+      expect(authorize.mock.calls).toEqual([[expected], [expected]]);
+      expect(settled).not.toHaveBeenCalled();
+    } finally {
+      response.resolve(Uint8Array.of(1));
+      decision.resolve(null);
+    }
+    await expect(pending).rejects.toMatchObject({ code: 'catalog-transport-policy-denied' });
+    expect(acknowledge).toHaveBeenCalledOnce();
+  });
+
+  it('stops a canceled announcement before outbound admission when a policy check settles late', async () => {
+    const node = await startNode();
+    const announcement = await stageOpenCatalogHead(await openPersistence('author'));
+    const admitted = vi.fn(async () => false);
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const router = new ProtocolRouter(node, { isPeerAccepted: admitted });
+    const transport = outboundTransport(transports, router, async () => {
+      checking.resolve();
+      await release.promise;
+      return OPEN_POLICY();
+    });
+    const controller = new AbortController();
+    const send = transport.announceCatalogHead(node.peerId, announcement, { signal: controller.signal });
+    const settled = vi.fn();
+    void send.then(settled, settled);
+    try {
+      await checking.promise;
+      controller.abort();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(settled).not.toHaveBeenCalled();
+      expect(admitted).not.toHaveBeenCalled();
+    } finally { release.resolve(); }
+    await expect(send).rejects.toMatchObject({ name: 'AbortError' });
+    expect(admitted).not.toHaveBeenCalled();
+    await expect(transport.announceCatalogHead(node.peerId, announcement)).rejects.toThrow('not admitted');
+    expect(admitted).toHaveBeenCalledOnce();
+  });
+
   it.each([
     { accessPolicy: 0 as const, publishPolicy: 0 as const },
     { accessPolicy: 0 as const, publishPolicy: 1 as const },

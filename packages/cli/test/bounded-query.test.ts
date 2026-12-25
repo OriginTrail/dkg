@@ -1,4 +1,4 @@
-import { captureAuthorityTargets, observeAuthorityTargets } from '../../../scripts/lib/qa/hub-rotation-authority.mjs';
+import { captureAuthorityTargets, HUB_PROBE_PREDICATE, observeAuthorityTargets } from '../../../scripts/lib/qa/hub-rotation-authority.mjs';
 import { jsonResponse } from '../src/daemon/http-utils.js';
 import { describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
@@ -731,20 +731,53 @@ it('answers a node-side limit with a retryable 503, not the bounded 422 result-s
 });
 
 
-it('accepts the Hub-rotation authority probe through the real bounded-query route', async () => {
-  const query = vi.fn(async () => ({ bindings: [{ n: '"0"^^<http://www.w3.org/2001/XMLSchema#integer>' }] }));
-  const request = async (_node: number, route: string, body?: Record<string, unknown>) => {
-    if (route === '/api/context-graph/list') return { status: 200, body: { contextGraphs: [{ id: 'test', onChainId: '1' }] } };
-    const read = context({ query }, body);
-    await handleBoundedQueryRoutes(read.ctx);
-    expect(read.res.statusCode).toBe(200);
-    return { status: read.res.statusCode, body: JSON.parse(read.res.body) };
-  };
-  const targets = await captureAuthorityTargets(request, [1]);
-  expect(targets).toEqual([{ node: 1, id: 'test' }]);
-  await observeAuthorityTargets(targets, request, { durationMs: 0 });
-  expect(query).toHaveBeenCalledTimes(2);
-  expect(query).toHaveBeenCalledWith(expect.stringContaining('<urn:dkg:hub-rotation-probe:absent>'), expect.objectContaining({ accessDenied: 'error' }));
+it.each([
+  { held: 'an empty view', predicate: undefined },
+  { held: 'an unrelated triple', predicate: 'urn:example:status' },
+  { held: 'a triple matching the probe pattern', predicate: HUB_PROBE_PREDICATE },
+])('keeps the Hub-rotation count at zero through the route with $held', async ({ predicate }) => {
+  const store = new OxigraphStore();
+  try {
+    if (predicate) await store.insert([{ subject: 'urn:asset', predicate, object: '"value"',
+      graph: 'did:dkg:context-graph:test/_verifiable_memory/a' }]);
+    const agent = composedAgent({ queryEngine: new DKGQueryEngine(store), store,
+      resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'public', source: 'registered-chain', reason: 'fixture', metadataBootstrap: 'eligible' }) });
+    const readCount = async (body: Record<string, unknown>, expected: number) => {
+      const read = context(agent, body);
+      await handleBoundedQueryRoutes(read.ctx);
+      expect(read.res.statusCode).toBe(200);
+      const result = JSON.parse(read.res.body);
+      expect(result).toMatchObject({
+        resultComplete: true, result: { type: 'bindings', bindings: [
+          { n: `"${expected}"^^<http://www.w3.org/2001/XMLSchema#integer>` },
+        ] },
+      });
+      return { status: read.res.statusCode, body: result };
+    };
+    const probes: Record<string, unknown>[] = [];
+    const request = async (_node: number, path: string, body?: Record<string, unknown>) => {
+      if (path === '/api/context-graph/list') {
+        return { status: 200, body: { contextGraphs: [{ id: 'test', onChainId: '1' }] } };
+      }
+      expect(path).toBe('/api/query/bounded');
+      if (!body) throw new Error('Missing probe request');
+      probes.push(body);
+      return readCount(body, 0);
+    };
+    const targets = await captureAuthorityTargets(request, [1]);
+    expect(targets).toEqual([{ node: 1, id: 'test' }]);
+    const captured = probes[0]!;
+    // The control is the probe with another aggregate, so it counts the very same matches.
+    const control = String(captured.sparql).replace('COUNT(?unbound)', 'COUNT(*)');
+    expect(control).not.toBe(captured.sparql);
+    await readCount({ ...captured, sparql: control },
+      predicate === HUB_PROBE_PREDICATE ? 1 : 0);
+    if (predicate && predicate !== HUB_PROBE_PREDICATE) {
+      await readCount({ ...captured, sparql: `SELECT (COUNT(*) AS ?n) WHERE { ?s <${predicate}> ?o }` }, 1);
+    }
+    await observeAuthorityTargets(targets, request, { durationMs: 0 });
+    expect(probes).toEqual([captured, captured]);
+  } finally { await store.close(); }
 });
 
 it('returns a retryable 503 while a locally created graph restores its SWM authority', async () => {
