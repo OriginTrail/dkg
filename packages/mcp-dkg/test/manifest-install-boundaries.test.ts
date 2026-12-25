@@ -211,6 +211,23 @@ describe('setup files come with the installed package', () => {
     expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual(merged);
   });
 
+  it('names what goes away with its own earlier MCP entry, without the values', () => {
+    const ctx = context({ cursorMcpJson: own('cursorMcpJson') });
+    const mcp = join(ctx.workspaceAbsPath, '.cursor/mcp.json');
+    const entry = (command: string, args: string[]) => write(mcp, JSON.stringify({ mcpServers: { dkg: {
+      command, args, env: { DKG_API: 'http://localhost:1', DKG_TOKEN: 'made-up-value' } } } }));
+
+    entry('node', ['/earlier/index.js']);
+    const plan = planInstall(ctx);
+    expect(plan.files[0]).toMatchObject({ keptCommands: [], removedCommands: ['node /earlier/index.js'], removedEnv: ['DKG_TOKEN'] });
+    const review = buildReviewMarkdown(ctx.manifest, plan);
+    expect(review).toContain(`Removed from \`${mcp}\`:\n- \`node /earlier/index.js\`\n- \`env DKG_TOKEN\``);
+    expect(review).not.toContain('made-up-value');
+
+    entry('node', [ctx.mcpDkgDistAbsPath]);
+    expect(planInstall(ctx).files[0]).toMatchObject({ removedCommands: [], removedEnv: ['DKG_TOKEN'] });
+  });
+
   it('lists the commands that go away with an overwritten hooks file', async () => {
     const ctx = context({ cursorHooksTemplate: own('cursorHooksTemplate') });
     const hooks = join(ctx.workspaceAbsPath, '.cursor/hooks.json');
@@ -218,7 +235,8 @@ describe('setup files come with the installed package', () => {
     const plan = planInstall(ctx);
     expect(plan.files[0]).toMatchObject({ keptCommands: [], removedCommands: ['echo my-own-hook'] });
     expect(buildReviewMarkdown(ctx.manifest, plan)).toContain(['## Commands that go away', '',
-      'This install overwrites the file, and the new one does not have these. Copy the ones you still need first:', '',
+      'This install replaces these, and the new ones do not have them. Copy what you still need first '
+        + '(`env` names a setting of the earlier `dkg` MCP entry):', '',
       `Removed from \`${hooks}\`:`, '- `echo my-own-hook`'].join('\n'));
 
     // Its own hooks are in the new file again, so a second run removes nothing; neither does a file that isn't JSON.
@@ -295,6 +313,17 @@ describe('manifest writes on real temporary files', () => {
       expect((await writeInstall(plan))[0].action).toBe('merged');
       expect(JSON.parse(readFileSync(plan.files[0].absPath, 'utf8'))).toEqual({ mcpServers: { dkg: { command: 'node' } } });
     }
+  });
+
+  it.each(['[]', 'null', '"text"', '{broken'])('writes nothing at all when a file to merge into holds %s', async existing => {
+    const ctx = context({ configTemplate: template('config'), cursorMcpJson: template('{}') });
+    const mcp = join(ctx.workspaceAbsPath, '.cursor/mcp.json');
+    write(mcp, existing);
+    const plan = planInstall(ctx);
+    expect(plan.files.map(f => f.field)).toEqual(['configTemplate', 'cursorMcpJson']);
+    await expect(writeInstall(plan)).rejects.toThrow('existing file is not valid JSON; refusing to overwrite');
+    expect(readFileSync(mcp, 'utf8')).toBe(existing);
+    expect(readdirSync(ctx.workspaceAbsPath)).toEqual(['.cursor']);
   });
 
   it('refuses malformed additions and preserves the existing configuration', async () => {

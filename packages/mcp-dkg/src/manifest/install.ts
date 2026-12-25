@@ -119,8 +119,10 @@ export interface PlannedFile {
   body: string;
   /** Commands the file holds already and keeps after the merge. */
   keptCommands: string[];
-  /** Commands the file holds now and loses, because it is overwritten. */
+  /** Commands the file holds now and loses: all others of an overwritten file, or our own earlier MCP entry's. */
   removedCommands: string[];
+  /** Names of the `env` settings that go away with our own earlier MCP entry. */
+  removedEnv: string[];
   /** Encoding format of the package's template (text/markdown, application/json, text/yaml). */
   encodingFormat: string;
 }
@@ -234,7 +236,7 @@ export function planInstall(ctx: InstallContext): InstallPlan {
       continue;
     }
     const body = (c.fill ?? substitutePlaceholders)(c.text(), subValues);
-    const present = c.encodingFormat === 'application/json' ? otherCommands(absPath, body) : [];
+    const present = c.encodingFormat === 'application/json' ? compareCommands(absPath, body) : { others: [], ownBefore: [], ownEnv: [] };
     files.push({
       field: c.field,
       absPath,
@@ -242,8 +244,9 @@ export function planInstall(ctx: InstallContext): InstallPlan {
       merges: c.merges,
       bytes: Buffer.byteLength(body, 'utf-8'),
       body,
-      keptCommands: c.merges ? present : [],
-      removedCommands: c.merges ? [] : present,
+      keptCommands: c.merges ? present.others : [],
+      removedCommands: c.merges ? present.ownBefore : present.others,
+      removedEnv: present.ownEnv,
       encodingFormat: c.encodingFormat,
     });
   }
@@ -320,14 +323,10 @@ export function planInstall(ctx: InstallContext): InstallPlan {
  * `mcpServers.dkg` is our own entry: it is replaced as a whole.
  */
 function jsonMerge(existingBody: string, addition: object): string {
-  let existing: Record<string, any> = {};
-  if (existingBody.trim()) {
-    try {
-      existing = JSON.parse(existingBody);
-    } catch {
-      // Existing file is not valid JSON; refuse to clobber it.
-      throw new Error('existing file is not valid JSON; refusing to overwrite. Move it aside and re-run install.');
-    }
+  const existing = existingBody.trim() ? parseJson(() => existingBody) : {};
+  if (!isPlainObject(existing)) {
+    // Not valid JSON, or not an object to merge into; refuse to clobber it.
+    throw new Error('existing file is not valid JSON; refusing to overwrite. Move it aside and re-run install.');
   }
   dropOwnMcpEntry(existing, addition);
   for (const [key, value] of Object.entries(addition)) {
@@ -351,19 +350,34 @@ export function commandsIn(value: unknown): string[] {
   return [...own, ...Object.values(value).flatMap(commandsIn)];
 }
 
-/** The commands in the file at `absPath` that `body` doesn't hold: a merge keeps them, an overwrite drops them. */
-function otherCommands(absPath: string, body: string): string[] {
-  const addition = JSON.parse(body);
-  let existing: unknown;
+/** The JSON value `read` gives, or undefined when it can't be read or is not JSON. */
+function parseJson(read: () => string): any {
   try {
-    existing = JSON.parse(fs.readFileSync(absPath, 'utf-8'));
+    return JSON.parse(read());
   } catch {
-    // No such file, or not JSON: it holds no commands that a tool runs.
-    return [];
+    return undefined;
   }
-  dropOwnMcpEntry(existing, addition);
+}
+
+/**
+ * What the file at `absPath` holds and `body` doesn't: the commands outside our
+ * own MCP entry (a merge keeps them, an overwrite drops them), and the command
+ * and `env` names of our own earlier entry, which is replaced.
+ */
+function compareCommands(absPath: string, body: string): { others: string[]; ownBefore: string[]; ownEnv: string[] } {
+  const addition = JSON.parse(body);
+  // No such file, or not JSON: it holds no commands that a tool runs.
+  const existing = parseJson(() => fs.readFileSync(absPath, 'utf-8'));
   const added = new Set(commandsIn(addition));
-  return commandsIn(existing).filter((command) => !added.has(command));
+  const missing = (value: unknown) => commandsIn(value).filter((command) => !added.has(command));
+  const own = addition.mcpServers?.dkg;
+  const before = own && existing?.mcpServers?.dkg;
+  dropOwnMcpEntry(existing, addition);
+  return {
+    others: missing(existing),
+    ownBefore: missing(before),
+    ownEnv: isPlainObject(before?.env) ? Object.keys(before.env).filter((name) => !(name in own.env)) : [],
+  };
 }
 
 function isPlainObject(v: unknown): v is Record<string, any> {
@@ -407,14 +421,13 @@ export interface WriteResult {
 }
 
 /**
- * Apply an install plan to disk. Atomic per-file. Creates parent
- * directories as needed. JSON merges respect existing keys outside
- * the manifest's contribution.
+ * Apply an install plan to disk. Creates parent directories as needed.
+ * JSON merges respect existing keys outside the manifest's contribution.
+ * Every merge is worked out before the first file is written, so a file
+ * that can't be merged leaves all of them as they are.
  */
 export async function writeInstall(plan: InstallPlan): Promise<WriteResult[]> {
-  const results: WriteResult[] = [];
-  for (const f of plan.files) {
-    fs.mkdirSync(path.dirname(f.absPath), { recursive: true });
+  const writes = plan.files.map((f) => {
     // Re-check existence at write time. `f.exists` was captured during
     // the plan phase — if the target was created between preview and
     // install (e.g. another tool wrote `~/.claude/settings.json` in
@@ -438,15 +451,13 @@ export async function writeInstall(plan: InstallPlan): Promise<WriteResult[]> {
     } else {
       action = existsNow ? 'overwrote' : 'created';
     }
-    fs.writeFileSync(f.absPath, toWrite, 'utf-8');
-    results.push({
-      field: f.field,
-      absPath: f.absPath,
-      bytesWritten: Buffer.byteLength(toWrite, 'utf-8'),
-      action,
-    });
-  }
-  return results;
+    return { field: f.field, absPath: f.absPath, toWrite, action };
+  });
+  return writes.map(({ field, absPath, toWrite, action }) => {
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    fs.writeFileSync(absPath, toWrite, 'utf-8');
+    return { field, absPath, bytesWritten: Buffer.byteLength(toWrite, 'utf-8'), action };
+  });
 }
 
 // ── Review summary (shared between CLI + MCP review tool) ──────────
@@ -524,10 +535,14 @@ export function buildReviewMarkdown(
     lines.push('', '## Commands that are there already and stay', '',
       'This install does not change these. Your coding tool keeps running them beside the new ones:', ...kept);
   }
-  const removed = commandLists('Removed from', plan.files.map((f) => ({ absPath: f.absPath, commands: f.removedCommands })));
+  const removed = commandLists('Removed from', plan.files.map((f) => ({
+    absPath: f.absPath,
+    commands: [...f.removedCommands, ...f.removedEnv.map((name) => `env ${name}`)],
+  })));
   if (removed.length) {
     lines.push('', '## Commands that go away', '',
-      'This install overwrites the file, and the new one does not have these. Copy the ones you still need first:', ...removed);
+      'This install replaces these, and the new ones do not have them. Copy what you still need first ' +
+      '(`env` names a setting of the earlier `dkg` MCP entry):', ...removed);
   }
   if (plan.warnings.length) {
     lines.push('');
