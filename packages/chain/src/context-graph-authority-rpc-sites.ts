@@ -79,7 +79,7 @@ export const CONTEXT_GRAPH_AUTHORITY_RPC_SITES = Object.freeze({
   hostCatchUp: 'cgAuth.hostCatchup',
   /** SWM catch-up signer resolution. */
   catchUpSigner: 'cgAuth.catchupSigner',
-  /** `resolveVmReconcileTarget` — every VM reconcile dispatch. */
+  /** `resolveVmReconcileTarget` — a VM reconcile dispatch the chain index does not allow by itself. */
   vmReconcile: 'cgAuth.vmReconcile',
   /** Exact-asset VM recovery fetch. */
   exactAssetFetch: 'cgAuth.exactAsset',

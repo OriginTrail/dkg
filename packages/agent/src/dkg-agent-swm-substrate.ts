@@ -250,11 +250,10 @@ import {
 import { reconcileContextGraph, RecentUalSet, type ChainReconcilerDeps, type OrdinalOutcome } from './chain-reconciler.js';
 import { createCursorState, type CursorState } from './reconcile-cursor.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
+// the approvals that still wait there, for listPendingJoinApprovalRetries(),
+// and exports the type of its entries. This local copy of that type is
+// not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
@@ -1473,8 +1472,8 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       // up by the fan-out at once; every later `sendReliable` then
       // fails as recoverable and is queued again, each retry eating
       // the next circuit (`swm-update: d=0 q=2031` in the 2026-05-18
-      // soak, both peers behind NAT). A relayed connection with enough
-      // allowance left, as Core nodes grant, does carry the fan-out:
+      // soak, both peers behind NAT). A relayed connection that was granted
+      // enough, as Core nodes grant, does carry the fan-out:
       // see `swm/relayed-connection-allowance.ts`.
       const conns = this.node.libp2p.getConnections(pid);
       if (conns.length > 0) {
@@ -1750,8 +1749,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     //     another chance, bounded by `deadlineHardMs`. Open
     //     follow-up: full outbox→quorum wiring (markDelivered
     //     observer surfacing response sentinels back to the
-    //     publisher) would tighten this further; out of scope
-    //     for this PR — see PR #582 comments / follow-up issue.
+    //     publisher) would tighten this further; out of scope for this PR — see PR #582 comments / follow-up issue.
     let rearmCount = 0;
     await Promise.allSettled(topUpPeers.map(async (peerId: string) => {
       try {
@@ -1769,6 +1767,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
             break;
           case 'rejected':
           case 'failed':
+            if (classified.outcome === 'rejected') this.swmAckQuorum?.noteRefused(shareOperationId, peerId);
             this.swmAckQuorum?.dropPeer(shareOperationId, peerId);
             break;
           case 'retryable':
@@ -2039,23 +2038,23 @@ export class SwmSubstrateMethods extends DKGAgentBase {
   }
 
   /**
-   * Snapshot of the SwmAckQuorum counters for /api/slo (rc.9
-   * PR-D). Returns pristine zeroes when the quorum tracker hasn't
-   * been lazy-constructed yet (no shares have been published, or
-   * none of them met the tracking preconditions in
-   * `publishWorkspaceGossip`). Safe to call from a fresh daemon.
+   * Snapshot of the SwmAckQuorum counters for /api/slo (rc.9 PR-D).
+   * Returns pristine zeroes when the quorum tracker hasn't been
+   * lazy-constructed yet (no shares have been published, or none of them
+   * met the tracking preconditions in `publishWorkspaceGossip`).
    *
    * Counter semantics (cumulative since process start, except
    * `pending` which is an instantaneous gauge):
-   *   - tracked          — every successful `track()` call
+   *   - tracked          — every successful `track()` call. It can be
+   *                        larger than completed + deadlineExpired +
+   *                        pending: a share that all its expected peers
+   *                        refused, as carried by the catalog, ends as none of these
    *   - completed        — records that reached quorumThreshold
-   *   - watchdogFired    — records where the watchdog fired
-   *                        substrate top-up (at most once per
-   *                        record)
+   *   - watchdogFired    — records where the watchdog fired substrate
+   *                        top-up (at most once per record)
    *   - deadlineExpired  — records reaped at deadlineHardMs
    *                        without reaching quorum
-   *   - pending          — currently tracked (not yet completed
-   *                        or expired)
+   *   - pending          — currently tracked, not yet completed or expired
    *
    * A healthy soak surfaces: `completed >> watchdogFired >>
    * deadlineExpired`. A spike in `deadlineExpired` is the

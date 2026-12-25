@@ -371,6 +371,7 @@ modes auto-renewal can't recover from:
 | `dkg ka discard <name> -c <cg>` | Discard a WM draft |
 | `dkg ka query <name> -c <cg>` | Read KA WM quads |
 | `dkg ka history <name> -c <cg>` | Show KA lifecycle state/history |
+| `dkg ka list-open-private [--json]` | List the KAs on this node whose private part every node may read |
 | `dkg assertion ...` | Compatibility aliases for older assertion-oriented workflows |
 | `dkg verify <batchId>` | Propose M-of-N verification for a published batch |
 | `dkg endorse <ual>` | Endorse a published Knowledge Asset |

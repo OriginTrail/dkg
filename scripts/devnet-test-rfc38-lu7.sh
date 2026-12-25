@@ -16,8 +16,9 @@
 #      SWM messages. Node 6 (member) calls
 #      POST /api/shared-memory/catchup → server must serve. Triples
 #      land. Then an outsider node (use node 1 = a core, no membership)
-#      calls catchup against node 5 and gets denied (zero triples + a
-#      `Denied sync request` line in node 5's log).
+#      calls catchup against node 5 and gets denied: the answer must
+#      count zero triples. A `Denied sync request` line in node 5's log
+#      is looked for too, but its absence is only a warning.
 #
 # Talks ONLY to the daemon HTTP API. Same observability the user has
 # from the UI.
@@ -28,6 +29,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=devnet-publish-helpers.sh
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
+# shellcheck source=devnet-privacy-helpers.sh
+source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 API_PORT_BASE=9201
 CURATOR_NODE=5
@@ -131,15 +134,10 @@ TOTAL_PUB=$(parse_json "$CATCHUP_PUB" '.totalInsertedTriples')
 
 # Verify the data is visible via SPARQL query
 log "Member queries the data via SPARQL..."
-QUERY_RESP=$(api_call "$MEMBER_NODE" POST /api/query "$(cat <<EOF
-{ "contextGraphId": "$PUB_CG",
-  "graphSuffix": "_shared_memory",
-  "sparql": "SELECT ?s ?o WHERE { ?s <http://schema.org/name> ?o . FILTER(STRSTARTS(STR(?s), \"urn:lu7pub:${STAMP}/\")) }" }
-EOF
-)")
-QUERY_COUNT=$(printf '%s' "$QUERY_RESP" | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{try{const j=JSON.parse(d);const bindings=j?.result?.bindings||j?.bindings||j?.results?.bindings||[];console.log(bindings.length)}catch{console.log(0)}})')
-log "member-side query returned $QUERY_COUNT bindings"
-[ "$QUERY_COUNT" -ge 1 ] || warn "expected ≥1 query bindings on member side; raw response was: $QUERY_RESP"
+rfc38_swm_read "$MEMBER_NODE" "$PUB_CG" \
+  "SELECT ?s ?o WHERE { ?s <http://schema.org/name> ?o . FILTER(STRSTARTS(STR(?s), \"urn:lu7pub:${STAMP}/\")) }" s warn
+log "member-side query returned $RFC38_ROW_COUNT bindings"
+[ "$RFC38_ROW_COUNT" -ge 1 ] || warn "expected ≥1 query bindings on member side"
 
 log "✓ Scenario 1 (public CG, anonymous catchup): PASS"
 
@@ -261,19 +259,7 @@ EOF
 
 log "Outsider (node $OUTSIDER_NODE) calls catchup from curator (expect denial)..."
 CURATOR_LOG_BASE2=$(wc -l < "$(node_log "$CURATOR_NODE")" 2>/dev/null | tr -d ' ' || echo 0)
-CATCHUP_OUT=$(api_call "$OUTSIDER_NODE" POST /api/shared-memory/catchup "$(cat <<EOF
-{ "contextGraphId": "$CUR_CG", "peerId": "$CURATOR_PEER" }
-EOF
-)")
-log "outsider catchup response: $CATCHUP_OUT"
-
-TOTAL_OUT=$(parse_json "$CATCHUP_OUT" '.totalInsertedTriples')
-if [ -z "$TOTAL_OUT" ] || [ "$TOTAL_OUT" = "0" ]; then
-  TOTAL_OUT_DISP="$TOTAL_OUT"
-else
-  warn "outsider got $TOTAL_OUT triples — expected 0 (curator should have denied)"
-  TOTAL_OUT_DISP="$TOTAL_OUT"
-fi
+rfc38_outsider_catchup "$OUTSIDER_NODE" "$CUR_CG" "$CURATOR_PEER" outsider
 
 # Confirm the denial / "unauthorized" log line is present on the curator's responder.
 # The wording in dkg-agent.ts for an outsider request on a curated CG is:
@@ -309,5 +295,5 @@ log "  Public CG:    did:dkg:context-graph:$PUB_CG (onChainId=$PUB_ON_CHAIN)"
 log "  Curated CG:   did:dkg:context-graph:$CUR_CG (onChainId=$CUR_ON_CHAIN)"
 log "  Public catchup inserted:    $TOTAL_PUB triple(s)"
 log "  Curated catchup inserted:   $TOTAL_CUR triple(s)"
-log "  Outsider catchup denied:    ${TOTAL_OUT_DISP:-unknown} triple(s) (expected 0)"
+log "  Outsider catchup inserted:  0 triple(s)"
 log "================================================================"

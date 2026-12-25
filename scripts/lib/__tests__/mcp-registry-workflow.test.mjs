@@ -113,7 +113,7 @@ for (const [change, mutate] of [
   ['publish installs from npm', ({ jobs }) => { jobs.publish.steps.splice(-1, 0, findStep(jobs.smoke.steps, INSTALL)); }],
   ['the receive action skips its check', ({ receive }) => { findStep(receive.runs.steps, RECEIVE_CHECK).if = 'false'; }],
   ['the receive action ignores the digest', ({ receive }) => { findStep(receive.runs.steps, RECEIVE_CHECK).env.EXPECTED_SHA256 = ''; }],
-  ['the receive action ignores a failed check', ({ receive }) => { const step = findStep(receive.runs.steps, RECEIVE_CHECK); step.run = step.run.replace('\n', ' || true\n'); }],
+  ['the receive action ignores a failed check', ({ receive }) => { const step = findStep(receive.runs.steps, RECEIVE_CHECK); const [firstLine, ...otherLines] = step.run.split('\n'); step.run = [`${firstLine} || true`, ...otherLines].join('\n'); }],
   ['publish reads the listing from the checkout', ({ jobs }) => { findStep(jobs.publish.steps, PUBLISH).env.LISTING = 'server.json'; }],
   ['publish skips the digest from validate', ({ jobs }) => { delete findStep(jobs.publish.steps, RECEIVE_ACTION).with.sha256; }],
   ['a run from another ref is no longer refused', ({ jobs }) => { jobs.validate.steps.shift(); }],

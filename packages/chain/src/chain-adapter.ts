@@ -1,3 +1,5 @@
+import type { PublisherPublishPlan } from './publisher-plan.js';
+export type { PublisherPublishPlan } from './publisher-plan.js';
 import type { CanonicalFinalizationReceiptReadOptions } from './canonical-finalization-receipt-options.js';
 export type { CanonicalFinalizationReceiptReadOptions } from './canonical-finalization-receipt-options.js';
 import type { PreBroadcastSignal, ReplacementBroadcastSignal } from './transaction-broadcast-types.js';
@@ -6,9 +8,9 @@ import type { ChainEvent } from './knowledge-asset-update-identity.js';
 export type { ChainEvent } from './knowledge-asset-update-identity.js';
 import type { ContextGraphAuthorityIndexRevisionReader } from './context-graph-authority-index-reader.js';
 export type { ContextGraphAuthorityIndexRevisionReader } from './context-graph-authority-index-reader.js';
-import type {
-  RandomSamplingAvailability,
-} from './random-sampling-availability.js';
+import type { IndexedContextGraphCount, IndexedContextGraphCountReader } from './indexed-context-graph-count.js';
+export type { IndexedContextGraphCount, IndexedContextGraphCountReader } from './indexed-context-graph-count.js';
+import type { RandomSamplingAvailability } from './random-sampling-availability.js';
 import type { RandomSamplingReadContextReader } from './random-sampling-read-context.js';
 import type { KnowledgeAssetVersionSnapshotReadOptions } from './ka-version-snapshot-report.js';
 import type { ethers } from 'ethers';
@@ -75,13 +77,6 @@ export function publisherPublishPlanByteSize(
     );
   }
   return request.billableByteSize ?? request.effectiveByteSize;
-}
-
-/** Final signer-dependent values that must be fixed before publish side effects. */
-export interface PublisherPublishPlan {
-  publisherAddress: string;
-  publishEpochs: number;
-  tokenAmount: bigint;
 }
 
 /** A PCA the node relates to (GAP-1): `owned` (a node wallet holds the NFT),
@@ -514,6 +509,7 @@ export interface KAUpdateVerification {
  */
 export interface EventScanHorizonLease {
   readonly throughBlockNumber: number;
+  readonly coveredFromBlock?: number; // the first block the log holds; below it a scan reads from an endpoint
   readonly blocksBehindHead?: number;
   holds(): Promise<boolean>;
 }
@@ -586,12 +582,12 @@ export interface ContextGraphOnChain {
 
 /** Deterministic finalized authority generation used by RFC-64 policy composition. */
 /**
- * Live (latest-block) authority for one context graph, from ONE
- * `ContextGraphStorage.getContextGraph(uint256)` read: liveness, access policy
- * and participant roster at a single block. Three separate reads at `latest`
- * can straddle a deactivation or a membership change; one storage read cannot.
+ * Live (latest-block) authority for one context graph, from ONE storage read:
+ * separate reads can straddle a deactivation or a membership change. `owner`
+ * (lowercase) is absent from a reader that does not carry it.
  */
 export interface ContextGraphLiveAuthority {
+  readonly owner?: string;
   readonly active: boolean;
   readonly accessPolicy: number;
   readonly participantAgents: readonly string[];
@@ -1410,13 +1406,12 @@ export interface KnowledgeAssetVersionSnapshot {
 /** Options honored only by the shared live-authority read. */
 export interface ContextGraphLiveAuthorityReadOptions extends ChainReadOptions {
   /**
-   * Explicit transport priority for this read. Only
-   * `getContextGraphLiveAuthority` consults it today, to partition its shared
-   * flights so a foreground gate read never waits behind a throttled
-   * background one. Omitted means the caller's ambient class, which is what an
-   * unshared read would have used anyway.
+   * Transport priority of this read. It partitions the shared flights, so a foreground gate read
+   * never waits behind a throttled background one. Omitted: the caller's ambient class.
    */
   requestClass?: RpcRequestClass;
+  /** Time per endpoint: the one second of a security gate when omitted, or that of any other point read. */
+  policy?: 'pointRead';
   /**
    * How fresh this caller's answer has to be. Defaults to `'live'`.
    *
@@ -1525,7 +1520,7 @@ export function operationalSigningOf(
  * V9 introduces publisher-namespaced UALs: did:dkg:{chainId}/{publisherAddress}/{localKAId}
  * Publishers reserve ID ranges via their signer address, then batch-mint KAs from those ranges.
  */
-export interface ChainAdapter extends MarketplaceCapability {
+export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraphCountReader {
   /** Complete coherent public chain evidence for explicit snapshot recovery. */
   readPublicGraphSnapshot?(contextGraphId: string, onChainId: string, options?: ChainReadOptions): Promise<import('./public-graph-snapshot.js').PublicGraphSnapshot>;
 
@@ -1700,9 +1695,8 @@ export interface ChainAdapter extends MarketplaceCapability {
   getBlockNumber?(): Promise<number>;
 
   /**
-   * Conservative, possibly lagging one-log horizon for background event
-   * polling. This is not a canonical head, finality fact, or authorization
-   * input; absence makes the poller use `getBlockNumber()` exactly as before.
+   * Conservative, possibly lagging one-log horizon for background event polling. This is not a canonical
+   * head, finality fact, or authorization input; absence makes the poller use `getBlockNumber()` as before.
    */
   acquireEventScanHorizonLease?(
     eventTypes: readonly string[],
@@ -2521,10 +2515,10 @@ export interface ChainAdapter extends MarketplaceCapability {
    * The `kaId` registered at ordinal `index` within `contextGraphId`, sourced
    * from `ContextGraphStorage.getContextGraphKCAt(uint256,uint256)`. `index`
    * is 0-based and MUST be `< getContextGraphKCCount(contextGraphId)` (the
-   * Solidity read reverts on out-of-range). Pairs with the count read to walk
-   * a CG's registration sequence ordinal-by-ordinal during a reconcile sweep.
+   * Solidity read reverts on out-of-range). Pairs with the count read to walk a CG's sequence.
+   * `listed`, an index's list whose end the caller found on chain, may save the request.
    */
-  getContextGraphKCAt?(contextGraphId: bigint, index: bigint): Promise<bigint>;
+  getContextGraphKCAt?(contextGraphId: bigint, index: bigint, listed?: IndexedContextGraphCount): Promise<bigint>;
 
   /**
    * On-chain access policy for `contextGraphId`. Read from
@@ -2675,9 +2669,9 @@ export interface ChainAdapter extends MarketplaceCapability {
    * that selected a CG after its creation event fell outside the live poller's
    * lookback still needs an authoritative hash -> numeric-id binding before it
    * can evaluate policy or authorize SWM. Implementations MUST fail closed on
-   * ambiguous matches. Implementations may impose a fixed fast-enumeration
-   * budget and MUST switch before per-slot reads when the current high-water id
-   * exceeds it.
+   * ambiguous matches, with a `ContextGraphNameHashAmbiguousError`.
+   * Implementations may impose a fixed fast-enumeration budget and MUST switch
+   * before per-slot reads when the current high-water id exceeds it.
    */
   resolveContextGraphIdByNameHash?(
     nameHash: string,

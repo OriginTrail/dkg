@@ -5,6 +5,7 @@ import type { DKGAgent } from '../src/index.js';
 import type { OrdinalRecoveryTarget } from '../src/chain-reconciler.js';
 import { FinalizationRuntime } from '../src/finalization-runtime.js';
 import { existingVmRecoveryPreparation, vmRecoveryPreparationFor } from '../src/vm-recovery-preparation.js';
+import { forgetVmRecoverySize } from '../src/vm-recovery-size-memory.js';
 import { createVmRecoveryHostHarness } from './_helpers/vm-recovery-host.js';
 
 interface RecoveryTarget extends OrdinalRecoveryTarget {
@@ -72,8 +73,9 @@ async function scenario(name: string, options: { unsizedReads?: Record<number, n
   return { harness, readsByKa, events };
 }
 
-async function twoPasses(h: Awaited<ReturnType<typeof scenario>>['harness']) {
+async function twoPasses(h: Awaited<ReturnType<typeof scenario>>['harness'], between: () => void = () => undefined) {
   const first = await h.run();
+  between();
   const second = await h.internals.recoverVmReconcileBatch(
     CG, h.contextGraphId, h.targets.filter((item) => !h.recovered.has(item.ordinal)), 100, () => true,
   );
@@ -92,15 +94,18 @@ describe('VM recovery next-batch sizing preparation', () => {
     agents.push(harness.agent);
     await twoPasses(harness);
     expect(existingVmRecoveryPreparation(harness.agent)).toBeUndefined();
-    // Candidates beyond the planned prefix are sized again by the next pass.
-    for (const ka of [6, 7, 8, 9]) expect(readsByKa.get(ka)).toBe(2);
+    // Candidates beyond the planned prefix keep the size the first pass read.
+    for (const ka of [6, 7, 8, 9]) expect(readsByKa.get(ka)).toBe(1);
   });
 
   it('carries resolved hints for the unplanned remainder into the next pass instead of re-reading them', async () => {
     vi.stubEnv('DKG_VM_RECOVERY_PREFETCH_ENABLED', '1');
     const { harness, readsByKa } = await scenario('PreparedOn', { unsizedReads: { 5: 2 } });
     agents.push(harness.agent);
-    const { first, second } = await twoPasses(harness);
+    const { first, second } = await twoPasses(harness, () => {
+      // Without its remembered size, only a carried hint saves an asset the second read.
+      for (const ka of [6, 7, 8, 9]) forgetVmRecoverySize(harness.agent, BigInt(ka));
+    });
 
     // First pass: probe of 0 and a batch cut at the unsized 5; second pass picks up 5..9.
     expect(harness.fetched.slice(0, 2).map(({ uals }) => uals.length)).toEqual([1, 4]);
@@ -136,6 +141,8 @@ describe('VM recovery next-batch sizing preparation', () => {
     // The graph is unsubscribed / rebound between passes.
     harness.internals.clearVmReconcileRotationStateForContextGraph(CG);
     expect(preparation.stats().retainedBytes).toBe(0);
+    // Sizes outlive a rebind, so drop them: only a carried hint could now save a read.
+    for (const ka of [6, 7, 8, 9]) forgetVmRecoverySize(harness.agent, BigInt(ka));
 
     await harness.internals.recoverVmReconcileBatch(
       CG, harness.contextGraphId, harness.targets.filter((item) => !harness.recovered.has(item.ordinal)), 100, () => true,

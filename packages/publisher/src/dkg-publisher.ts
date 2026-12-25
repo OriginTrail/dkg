@@ -1,10 +1,11 @@
 import {
   deleteMetaForRoot, deletePublishedRootData, deletePublishedRootMetadata, validateCleanupTargets,
 } from './published-root-cleanup.js';
+import { warnPcaFallthrough } from './pca-fallthrough.js';
 import { assertPromoteSeal } from './assertion-promote-seal.js';
 import { certifyPromoteNoEffectRejection } from './promote-no-effect-rejection.js';
 import { createPromoteOwnershipReader, type PromoteOwnershipReader } from './async-promote-ownership.js';
-import { assertionLifecycleWriteLockKey, writeLocksForStore } from './store-write-locks.js';
+import { assertionLifecycleWriteLockKey, sharesInProgress, writeLocksForStore } from './store-write-locks.js';
 import { assertNoUnfinishedBoundShare, unfinishedBoundShareError } from './bound-share-mutation-guard.js';
 import type { BoundPromoteRequest } from './async-promote-queue-types.js';
 import { readAssertionPromoteEvidence, promoteClaimRefusal } from './assertion-promote-evidence.js';
@@ -12,13 +13,13 @@ import { verifyCompletedLegacyPromote } from './completed-legacy-promote.js';
 import { snapshotPublisherPromoteOptions, type PublisherAssertionPromoteOptions, type AssertionPromoteResult } from './assertion-promote-types.js';
 export type { PublisherAssertionPromoteOptions } from './assertion-promote-types.js';
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
-import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
+import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, namesAccessPolicy, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
 import { readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
-import { readAssertionLifecycleSubjects } from './assertion-lifecycle-subjects.js';
+import { resetAssertionLifecycle } from './assertion-lifecycle-reset.js';
 import { assertExpectedKaSlotMatchesLifecycle, assertExpectedKaSlotMatchesAllocation } from './assertion-reserved-slot.js';
 import { assertKaSlotOwnershipAvailable, assertionAllocationLockKey } from './assertion-ka-slot-ownership.js';
-import { assertWorkingMemoryLifecycleMutable } from './working-memory-lifecycle.js';
+import { assertWorkingMemoryLifecycleMutable, explainDiscardRefusal } from './working-memory-lifecycle.js';
 import { PublishedSnapshotRetirement } from './published-snapshot-retirement.js';
 import type { Quad, SharedMemoryGraphScope, TripleStore } from '@origintrail-official/dkg-storage';
 import type { AuthorSigner, ChainAdapter, OnChainPublishResult, AddBatchToContextGraphParams } from '@origintrail-official/dkg-chain';
@@ -28,7 +29,7 @@ import { fallbackAuthorResolver, type FallbackAuthor } from './fallback-author.j
 import type { EventBus, GraphKnowledgeAssetScope, OperationContext } from '@origintrail-official/dkg-core';
 import type { AssertionSeal } from '@origintrail-official/dkg-core';
 import { DKGEvent, Logger, createOperationContext, sha256, encodeWorkspacePublishRequest, encodeEncryptedWorkspacePayload, encryptWorkspacePayload, contextGraphDataUri, contextGraphDataGraphUri, contextGraphMetaUri, contextGraphPrivateUri, contextGraphAssertionUri, contextGraphLayerUri, MemoryLayer, assertionLifecycleUri, contextGraphSubGraphUri, contextGraphSubGraphMetaUri, contextGraphSubGraphPrivateUri, SYSTEM_CONTEXT_GRAPHS, validateSubGraphName, isSafeIri, assertSafeIri, assertSafeRdfTerm, assertQuadLiteralsMutf8Safe, DKG_GOSSIP_MAX_MESSAGE_BYTES, SwmGossipPayloadTooLargeError, STORAGE_ACK_MAX_STAGING_BYTES, type Ed25519Keypair, buildAuthorAttestationTypedData, buildUpdateAuthorAttestationTypedData, AUTHOR_SCHEME_VERSION_V1, TrustLevel, TRUST_LEVEL_PREDICATE, buildTrustLevelQuads, isTrustLevelQuad, isSwmMerkleExcludedQuad, DKG_ENTITY, DKG_ROOT_ENTITY_LEGACY, ENTITY_PRED_ALT, parseAssertionSealQuads, ASSERTION_SEAL_PREDICATES, DKG_ONTOLOGY, GRAPH_KA_CONTENT_SCOPE_VERSION, isAllocatableKaAuthorV1, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
-import { GraphManager, deleteByPatternWithoutCount, PrivateContentStore, loadSharedMemoryQuadsForScope, loadSelectedSharedMemoryQuads, resolveSharedMemoryScopeGraphs, tryReplaceGraphAndSubjectAtomically, tryReplaceGraphAtomically } from '@origintrail-official/dkg-storage';
+import { GraphManager, deleteByPatternWithoutCount, PrivateContentStore, loadSharedMemoryQuadsForScope, loadSelectedSharedMemoryQuads, resolveSharedMemoryScopeGraphs, tryReplaceGraphAndSubjectAtomically, tryReplaceGraphAtomically, tryReplaceSubjectAtomically } from '@origintrail-official/dkg-storage';
 import { bestEffortNotify } from './best-effort-notify.js';
 import { pickPublishLifecycleHooks } from './publish-lifecycle-hooks.js';
 import { DEFAULT_PUBLISH_EPOCHS, MAX_PUBLISH_EPOCHS, type Publisher, type BasePublicationOptions, type InitialPublishOptions, type PublishOptions, type UpdateOptions, type PublishLifecycleHooks, type PublishResult, type KAManifestEntry, type V10CoreNodeACK, type V10ACKProviderParams, type V10ACKProviderObject, type LegacyV10ACKProvider } from './publisher.js';
@@ -115,6 +116,7 @@ import {
   type KAMetadata,
   type OnChainProvenance,
 } from './metadata.js';
+import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
 import { hasSubGraphRegistration, requireSubGraphRegistration, type UnregisteredSubGraphResolver } from './sub-graph-registration.js';
 import {
   resolveKnowledgeAssetOperationPublicQuads,
@@ -128,9 +130,13 @@ import {
   type StagedKnowledgeAssetSharedWorkingMemoryV1,
 } from './knowledge-asset-swm-staging.js';
 import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
+import { assertUpdateAccess, PrivateContentAccessRecords, type PrivateContentAccess, type PrivateContentVersion } from './private-content-access.js';
 import { verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
+import { reopenPublishedAssertionEmpty, type ReopenEmptyResult } from './assertion-reopen-empty.js';
+import { clearExpiredShareRecord, readExpiredShare, type ExpiredShareInput } from './expired-share.js';
+import { isVmPublishRunning } from './vm-publish-running.js';
 import { promoteTailRecoveryReason, unfinishedPromoteError, type PromoteRecoveryReason } from './promote-recovery-reason.js';
 import type { DurableRootAtomicCompanionResolver, DurableRootCompanionAdmissionWait } from
   './durable-root-atomic-companion.js';
@@ -956,6 +962,7 @@ export class DKGPublisher implements Publisher {
   private readonly keypair: Ed25519Keypair;
   private readonly graphManager: GraphManager;
   private readonly privateStore: PrivateContentStore;
+  private readonly privateAccess: PrivateContentAccessRecords;
   private readonly ownedEntities = new Map<string, Set<string>>();
   private readonly sharedMemoryOwnedEntities: Map<string, Map<string, string>>;
   readonly knownBatchContextGraphs: Map<string, string>;
@@ -1045,6 +1052,7 @@ export class DKGPublisher implements Publisher {
 
     this.graphManager = new GraphManager(config.store);
     this.privateStore = new PrivateContentStore(config.store, this.graphManager);
+    this.privateAccess = new PrivateContentAccessRecords(config.store, this.privateStore);
     this.sharedMemoryOwnedEntities = config.sharedMemoryOwnedEntities ?? new Map();
     this.knownBatchContextGraphs = config.knownBatchContextGraphs ?? new Map();
     this.writeLocks = writeLocksForStore(this.store, config.writeLocks);
@@ -2216,6 +2224,7 @@ export class DKGPublisher implements Publisher {
       trustedNonManifestCatalogTriples: options?.trustedNonManifestCatalogTriples,
       publishContextGraphId: chainCgId ?? undefined,
       fromSharedMemory: true,
+      keepPrivateAccess: true,
       subGraphName: options?.subGraphName,
       publisherNodeIdentityIdOverride: options?.publisherNodeIdentityIdOverride,
       precomputedAttestation: options?.precomputedAttestation,
@@ -2878,6 +2887,19 @@ export class DKGPublisher implements Publisher {
         }
       }
     };
+    // Who may read the private part. First of the local writes, so that the content is never there without it.
+    const recordPrivateAccess = async (): Promise<void> => {
+      if (!graphPublish || canonicalPrivateQuads.length === 0) return;
+      const target: PrivateContentVersion = { contextGraphId, scope: graphPublish.scope, subGraphName: options.subGraphName };
+      const access: PrivateContentAccess = {
+        accessPolicy: effectiveAccessPolicy,
+        publisherPeerId: normalizedPublisherPeerId || 'unknown',
+        allowedPeers: normalizedAllowedPeers,
+      };
+      await (options.keepPrivateAccess
+        ? this.privateAccess.keepShare(target, options.targetMetaGraphUri ?? this.graphManager.metaGraphUri(contextGraphId), access)
+        : this.privateAccess.record(target, access));
+    };
 
     onPhase?.('store', 'end');
 
@@ -3476,6 +3498,7 @@ export class DKGPublisher implements Publisher {
         graphPublish.scope.ual, write)
       : write();
     const finalizeIntentionalLocalPublish = (reasonLog: string) => withPublishMaterializationLock(async () => {
+      await recordPrivateAccess();
       for (const km of kaMetadata) {
         km.kcUal = ual;
       }
@@ -4026,6 +4049,7 @@ export class DKGPublisher implements Publisher {
           : contextGraphLayerUri(contextGraphId, MemoryLayer.VerifiableMemory, vmAuthor, vmNumber, options.subGraphName);
         const vmQuads = normalizedQuads.map((q) => ({ ...q, graph: vmGraph }));
         const persistConfirmedVm = async () => {
+          await recordPrivateAccess();
           if (graphPublish) {
             await replaceLocallyTrustedKnowledgeAssetControls(
               this.store,
@@ -4035,15 +4059,13 @@ export class DKGPublisher implements Publisher {
           }
           this.log.info(ctx, `Storing ${vmQuads.length} triples in ${vmGraph} (post-confirmation)`);
           if (graphPublish) {
-            await this.replaceExactKnowledgeAssetGraph(
-              vmGraph,
-              vmQuads,
-              'Graph-scoped confirmed publish',
-            );
+            await this.replaceExactKnowledgeAssetGraph(vmGraph, vmQuads, 'Graph-scoped confirmed publish');
+            // The periodic look at the chain may have recorded this asset first: replace that record, never add to it.
+            await this.convergeKnowledgeAssetMetadataRows(confirmedQuads[0]!.graph, graphPublish.scope.ual, confirmedQuads);
           } else {
             await this.store.insert(vmQuads);
+            await this.store.insert(confirmedQuads);
           }
-          await this.store.insert(confirmedQuads);
           // GH #1078 — supersede/persist private slices only now that the chain
           // has confirmed (before returning 'confirmed', so no read sees the KA
           // confirmed without its private data).
@@ -4127,6 +4149,7 @@ export class DKGPublisher implements Publisher {
 
     // Track owned entities and batch→context graph binding on confirmed publishes
     if (status === 'confirmed' && onChainResult) {
+      await warnPcaFallthrough(this.chain, finalizedPublisherPlan, explicitPublishEpochs, onChainResult, message => this.log.warn(ctx, message));
       const confirmOwnershipKey = options.subGraphName ? `${contextGraphId}\0${options.subGraphName}` : contextGraphId;
       if (!this.ownedEntities.has(confirmOwnershipKey)) {
         this.ownedEntities.set(confirmOwnershipKey, new Set());
@@ -4141,9 +4164,9 @@ export class DKGPublisher implements Publisher {
       // label graphs, so every prover tick reports `kc-not-synced` and no proof
       // ever lands. Best-effort — the KC is already on-chain, so a promote error
       // must NOT fail the publish (the layer-3 heal backstop is the fallback).
-      // Skipped for sub-graph publishes (RS samples root CGs; sub-graph KCs use a
-      // different layout); remap is not applicable on this one-shot path.
-      if (!options.subGraphName) {
+      // Skipped for sub-graph publishes (different layout) and for graph-scoped KAs:
+      // proofs and queries read those in their own graph, a copy only stores them twice.
+      if (!graphPublish && !options.subGraphName) {
         try {
           await this.promoteConfirmedKCToScopedGraph(
             contextGraphId,
@@ -4441,88 +4464,21 @@ export class DKGPublisher implements Publisher {
   }
 
   /**
-   * Effective access-control metadata for a graph-scoped update. Graph-scoped
-   * updates converge the KA's `_meta` row set to exactly what the metadata
-   * generator emits, so any field regenerated from raw update options loses
-   * its stored value. For the access fields that is a privacy hole: the
-   * generator defaults a missing `accessPolicy` to 'public', so an update
-   * that omitted policy options flipped a private KA public (PR #1712 review,
-   * otReviewAgent 3586192289). Resolution order per field: explicit update
-   * option → existing stored `_meta` row → the same private-content default
-   * `publish()` applies. Conflicting or invalid stored policy rows (e.g. an
-   * interrupted converge) fail closed to 'ownerOnly' — mirroring the access
-   * handler, which denies on invalid explicit policy rather than serving.
+   * The access of a graph-scoped update: what its caller names, else what the version before it has.
+   *
+   * An update replaces the asset's whole row set in `_meta`. Access fields that the caller leaves out are therefore
+   * worked out here: the metadata generator would make a missing policy 'public'.
    */
   private async resolveGraphScopedUpdateAccessMeta(
     metaGraph: string,
     kaUal: string,
     options: UpdateOptions,
     hasPrivateContent: boolean,
-  ): Promise<{
-    accessPolicy: 'public' | 'ownerOnly' | 'allowList';
-    publisherPeerId: string;
-    allowedPeers: string[];
-  }> {
-    const DKG_ONT = 'http://dkg.io/ontology/';
-    const safeUal = assertSafeIri(kaUal);
-    const existing = await this.store.query(
-      `SELECT ?policy ?peer ?allowed WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
-        { <${safeUal}> <${DKG_ONT}accessPolicy> ?policy }
-        UNION { <${safeUal}> <${DKG_ONT}publisherPeerId> ?peer }
-        UNION { <${safeUal}> <${DKG_ONT}allowedPeer> ?allowed }
-      } }`,
+  ): Promise<PrivateContentAccess> {
+    const { contextGraphId, subGraphName } = options;
+    return assertUpdateAccess(
+      await this.privateAccess.resolve({ contextGraphId, ual: kaUal, subGraphName }, metaGraph, hasPrivateContent, options),
     );
-    const storedPolicies = new Set<string>();
-    const storedPeerIds = new Set<string>();
-    const storedAllowedPeers = new Set<string>();
-    if (existing.type === 'bindings') {
-      for (const row of existing.bindings) {
-        const policy = stripSparqlLiteral(row['policy']);
-        if (policy) storedPolicies.add(policy);
-        const peer = stripSparqlLiteral(row['peer']);
-        if (peer && peer !== 'unknown') storedPeerIds.add(peer);
-        const allowed = stripSparqlLiteral(row['allowed']);
-        if (allowed) storedAllowedPeers.add(allowed);
-      }
-    }
-    const isPolicy = (v: string): v is 'public' | 'ownerOnly' | 'allowList' =>
-      v === 'public' || v === 'ownerOnly' || v === 'allowList';
-    let storedPolicy: 'public' | 'ownerOnly' | 'allowList' | undefined;
-    const [firstPolicy] = storedPolicies;
-    if (storedPolicies.size === 1 && firstPolicy !== undefined && isPolicy(firstPolicy)) {
-      storedPolicy = firstPolicy;
-    } else if (storedPolicies.size > 0) {
-      storedPolicy = 'ownerOnly';
-    }
-    // Distinct real stored owner ids are ambiguous — treat as absent so a
-    // non-public update must name the owner explicitly instead of guessing.
-    const [storedPeerId] = storedPeerIds.size === 1 ? storedPeerIds : [];
-
-    const explicitPeerId = options.publisherPeerId?.trim() || undefined;
-    const explicitAllowedPeers = options.allowedPeers === undefined
-      ? undefined
-      : [...new Set(options.allowedPeers.map((p) => p.trim()).filter(Boolean))];
-
-    const accessPolicy = options.accessPolicy
-      ?? storedPolicy
-      ?? (hasPrivateContent ? 'ownerOnly' : 'public');
-    const publisherPeerId = explicitPeerId ?? storedPeerId ?? '';
-    const allowedPeers = explicitAllowedPeers
-      ?? (accessPolicy === 'allowList' ? [...storedAllowedPeers] : []);
-
-    if (accessPolicy !== 'public' && publisherPeerId.length === 0) {
-      throw new Error(
-        `Update rejected: accessPolicy "${accessPolicy}" requires a non-empty "publisherPeerId" ` +
-          '(none supplied and no unambiguous stored owner to preserve)',
-      );
-    }
-    if (accessPolicy === 'allowList' && allowedPeers.length === 0) {
-      throw new Error('Update rejected: accessPolicy "allowList" requires non-empty "allowedPeers"');
-    }
-    if (accessPolicy !== 'allowList' && (explicitAllowedPeers?.length ?? 0) > 0) {
-      throw new Error('Update rejected: "allowedPeers" is only valid when accessPolicy is "allowList"');
-    }
-    return { accessPolicy, publisherPeerId: publisherPeerId || 'unknown', allowedPeers };
   }
 
   async update(kaId: bigint, options: UpdateOptions): Promise<PublishResult> {
@@ -4669,9 +4625,7 @@ export class DKGPublisher implements Publisher {
     let canonicalPrivateQuads: Quad[] = [];
     let allSkolemizedQuads: Quad[];
     let updatePrivateRoots: Uint8Array[];
-    let graphUpdateAccess:
-      | { accessPolicy: 'public' | 'ownerOnly' | 'allowList'; publisherPeerId: string; allowedPeers: string[] }
-      | undefined;
+    let graphUpdateAccess: PrivateContentAccess | undefined;
     if (graphUpdate) {
       assertNoKnowledgeAssetPayloadNamedGraphs(quads, privateQuads);
       const canonicalParts = await skolemizeKnowledgeAssetParts(quads, privateQuads, {
@@ -4704,12 +4658,20 @@ export class DKGPublisher implements Publisher {
         }
       }
       updatePrivateRoots = privateRoot ? [privateRoot] : [];
+      const metaGraph = options.targetMetaGraphUri ?? this.graphManager.metaGraphUri(contextGraphId);
       graphUpdateAccess = await this.resolveGraphScopedUpdateAccessMeta(
-        options.targetMetaGraphUri ?? this.graphManager.metaGraphUri(contextGraphId),
+        metaGraph,
         graphUpdate.scope.ual,
         options,
-        graphUpdate.privateTripleCount > 0,
+        canonicalPrivateQuads.length > 0,
       );
+      if (canonicalPrivateQuads.length > 0) {
+        const target: PrivateContentVersion = { contextGraphId, scope: graphUpdate.scope, subGraphName: options.subGraphName };
+        // Before the transaction, so that a version whose local write is completed later, from the chain, has it.
+        await (options.keepPrivateAccess
+          ? this.privateAccess.keepShare(target, metaGraph, options)
+          : this.privateAccess.record(target, graphUpdateAccess));
+      }
     } else {
       kaMap = skolemizeByEntity(quads);
       const split = splitTrustedGeneratedCatalogRootMap(
@@ -4821,17 +4783,6 @@ export class DKGPublisher implements Publisher {
                 `${inherited.subGraphName ?? '(root)'} to ${options.subGraphName ?? '(root)'}`,
             );
           }
-          await this.replaceExactKnowledgeAssetGraph(
-            dataGraph,
-            allSkolemizedQuads,
-            'Graph-scoped KA update',
-          );
-          await this.privateStore.replaceKnowledgeAssetPrivateTriples(
-            contextGraphId,
-            graphUpdate.scope,
-            canonicalPrivateQuads,
-            options.subGraphName,
-          );
           // 🔴 PR #1712 review (3586192289): the converge below replaces the
           // KA's entire access row set, so passing raw update options here let
           // an update that omitted `accessPolicy` rewrite a private KA to the
@@ -4851,7 +4802,8 @@ export class DKGPublisher implements Publisher {
                 : undefined,
               timestamp: new Date(),
               subGraphName: inherited.subGraphName,
-              authorAddress: inherited.authorAddress,
+              // A copy taken over from a peer has no author row either; the UAL names the author too.
+              authorAddress: inherited.authorAddress ?? graphUpdate.scope.agentAddress,
               assertionVersion: graphUpdate.scope.assertionVersion,
               publicTripleCount: graphUpdate.publicTripleCount,
               privateTripleCount: graphUpdate.privateTripleCount,
@@ -4867,10 +4819,20 @@ export class DKGPublisher implements Publisher {
                 }
               : { status: 'tentative' },
           );
+          // Before the content, as in a first publish: a record that arrives after a stop in between finds them.
           await replaceLocallyTrustedKnowledgeAssetControls(
             this.store,
             graphUpdate.scope.ual,
             metadata,
+          );
+          // Also without a `version`: an update confirmed on chain has none when its publisher could not be read back.
+          await removeCopyOfReplacedVersion(this.store, { ...graphUpdate.scope, assertionGraph: dataGraph, metaGraph: labelMeta });
+          await this.replaceExactKnowledgeAssetGraph(dataGraph, allSkolemizedQuads, 'Graph-scoped KA update');
+          await this.privateStore.replaceKnowledgeAssetPrivateTriples(
+            contextGraphId,
+            graphUpdate.scope,
+            canonicalPrivateQuads,
+            options.subGraphName,
           );
           await this.convergeKnowledgeAssetMetadataRows(
             labelMeta,
@@ -6591,7 +6553,7 @@ export class DKGPublisher implements Publisher {
   }
 
   /**
-   * Throws `SubGraphNotFoundError` if `subGraphName` is provided, not registered
+   * Throws a `subGraphRefusal` if `subGraphName` is provided, not registered
    * in the CG's `_meta` graph, and not found by the configured resolver.
    * Mirrors the registration check in `publish()` for mutation paths that would
    * otherwise create new orphaned sub-graph state.
@@ -6704,9 +6666,41 @@ export class DKGPublisher implements Publisher {
     if (await this.hasActiveAssertionSeal(contextGraphId, name, agentAddress, subGraphName)) {
       throw Object.assign(new Error(
         `Knowledge Asset "${name}" is already finalized. Resume sharing or publishing the existing assertion; ` +
-        'to change its content, reopen it with wm/pull-from or discard an unpublished draft before recreating it.',
+        'to change its content, discard it if it was never shared, or reopen its shared or published version with wm/pull-from.',
       ), { code: 'KA_ASSERTION_ALREADY_FINALIZED' });
     }
+  }
+
+  /** What every write into a draft asks for: today's kind of asset, no share under way, an open draft, no seal. */
+  private async assertDraftWritable(contextGraphId: string, name: string, agentAddress: string, subGraphName?: string): Promise<void> {
+    await this.assertGraphScopedLifecycleWritable(contextGraphId, agentAddress, name, subGraphName);
+    await this.assertNoUnfinishedAssertionPromote(contextGraphId, name, agentAddress, subGraphName);
+    await this.assertWorkingMemoryLifecycleMutable(contextGraphId, name, agentAddress, subGraphName);
+    await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress, subGraphName);
+  }
+
+  /**
+   * For a caller that replaces a whole draft: refuse what a write refuses, before anything is stored. A new name and a
+   * discarded asset pass, because the create that follows starts their draft. Until the caller calls the returned
+   * function, other changes of the asset wait, so call no other operation of this asset before that.
+   */
+  async holdReplaceableDraft(contextGraphId: string, name: string, agentAddress: string, subGraphName?: string): Promise<() => void> {
+    DKGPublisher.validateOptionalSubGraph(subGraphName);
+    const check = async () => {
+      const { bindings } = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName);
+      if (!await this.hasActiveAssertionSeal(contextGraphId, name, agentAddress, subGraphName)) {
+        if (bindings.length === 0) return;
+        await this.assertGraphScopedLifecycleWritable(contextGraphId, agentAddress, name, subGraphName);
+        if (bindings.some(row => row.p === 'http://dkg.io/ontology/state' && stripSparqlLiteral(row.o) === 'discarded')) return;
+      }
+      await this.assertDraftWritable(contextGraphId, name, agentAddress, subGraphName);
+    };
+    return new Promise((held, refused) => {
+      this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName, async () => {
+        await check();
+        await new Promise<void>(release => held(release));
+      }).catch(refused);
+    });
   }
 
   private async assertWorkingMemoryLifecycleMutable(
@@ -6959,17 +6953,18 @@ export class DKGPublisher implements Publisher {
   }
 
   /**
-   * Retry-safe replacement of one KA's rows inside a shared metadata graph.
-   * Insert the complete new row set first, then prune rows from the previous
-   * snapshot that are no longer present. An interruption can temporarily leave
-   * duplicate values, but never removes the only discoverable metadata copy;
-   * retry converges to the exact requested set.
+   * Retry-safe replacement of one KA's rows inside a shared metadata graph,
+   * in one update where the store supports it. Otherwise insert the complete new
+   * row set first, then prune rows from the previous snapshot that are no longer
+   * present. An interruption can then leave duplicate values, but never removes
+   * the only discoverable metadata copy; retry converges to the requested set.
    */
   private async convergeKnowledgeAssetMetadataRows(
     metaGraph: string,
     subject: string,
     quads: readonly Quad[],
   ): Promise<void> {
+    if (await tryReplaceSubjectAtomically(this.store, metaGraph, subject, quads.map((quad) => ({ ...quad, graph: metaGraph })))) return;
     const previous = await this.store.query(
       `CONSTRUCT { <${assertSafeIri(subject)}> ?p ?o } WHERE { ` +
         `GRAPH <${assertSafeIri(metaGraph)}> { <${assertSafeIri(subject)}> ?p ?o } }`,
@@ -6990,25 +6985,19 @@ export class DKGPublisher implements Publisher {
     }
   }
 
-  /** Load the immutable access/sub-graph identity of an existing graph KA. */
+  /**
+   * Load the immutable author and sub-graph of an existing graph KA. This runs once the chain has the update, so it asks
+   * for nothing else: a copy that came from a peer has no access rows (the access record settles them).
+   */
   private async readGraphKnowledgeAssetIdentity(
     metaGraph: string,
     ual: string,
-  ): Promise<{
-    accessPolicy: 'public' | 'ownerOnly' | 'allowList';
-    allowedPeers: string[];
-    publisherPeerId: string;
-    authorAddress?: string;
-    subGraphName?: string;
-  }> {
+  ): Promise<{ authorAddress?: string; subGraphName?: string }> {
     const dkg = 'http://dkg.io/ontology/';
     const result = await this.store.query(
-      `SELECT ?scopeVersion ?policy ?allowedPeer ?publisherPeerId ?attributedTo ?subGraphName WHERE {
+      `SELECT ?scopeVersion ?attributedTo ?subGraphName WHERE {
          GRAPH <${assertSafeIri(metaGraph)}> {
            OPTIONAL { <${assertSafeIri(ual)}> <${dkg}contentScopeVersion> ?scopeVersion }
-           OPTIONAL { <${assertSafeIri(ual)}> <${dkg}accessPolicy> ?policy }
-           OPTIONAL { <${assertSafeIri(ual)}> <${dkg}allowedPeer> ?allowedPeer }
-           OPTIONAL { <${assertSafeIri(ual)}> <${dkg}publisherPeerId> ?publisherPeerId }
            OPTIONAL { <${assertSafeIri(ual)}> <http://www.w3.org/ns/prov#wasAttributedTo> ?attributedTo }
            OPTIONAL { <${assertSafeIri(ual)}> <${dkg}subGraphName> ?subGraphName }
          }
@@ -7017,13 +7006,12 @@ export class DKGPublisher implements Publisher {
     if (result.type !== 'bindings' || result.bindings.length === 0) {
       throw new Error(`Graph-scoped KA update requires existing metadata for ${ual}`);
     }
-    const values = (name: string): Set<string> => new Set(
-      result.bindings
-        .map((row) => rdfLexicalValue(row[name]))
-        .filter((value): value is string => value !== undefined && value.length > 0),
-    );
     const single = (name: string, required: boolean): string | undefined => {
-      const found = values(name);
+      const found = new Set(
+        result.bindings
+          .map((row) => rdfLexicalValue(row[name]))
+          .filter((value): value is string => value !== undefined && value.length > 0),
+      );
       if (found.size > 1 || (required && found.size !== 1)) {
         throw new Error(
           `Graph-scoped KA update found ambiguous or missing ${name} metadata for ${ual}`,
@@ -7034,26 +7022,12 @@ export class DKGPublisher implements Publisher {
     if (single('scopeVersion', true) !== String(GRAPH_KA_CONTENT_SCOPE_VERSION)) {
       throw new Error(`Graph-scoped KA update requires V2 metadata for ${ual}`);
     }
-    const policy = single('policy', true);
-    if (policy !== 'public' && policy !== 'ownerOnly' && policy !== 'allowList') {
-      throw new Error(`Graph-scoped KA update has invalid access policy for ${ual}`);
-    }
-    const allowedPeers = [...values('allowedPeer')];
-    if (
-      (policy === 'allowList' && allowedPeers.length === 0)
-      || (policy !== 'allowList' && allowedPeers.length > 0)
-    ) {
-      throw new Error(`Graph-scoped KA update has inconsistent allow-list metadata for ${ual}`);
-    }
     const attributedTo = single('attributedTo', false);
     const subGraphName = single('subGraphName', false);
     const authorMatch = attributedTo
       ? /^did:dkg:agent:(0x[0-9a-f]{40})$/i.exec(attributedTo)
       : null;
     return {
-      accessPolicy: policy,
-      allowedPeers,
-      publisherPeerId: single('publisherPeerId', true)!,
       ...(authorMatch ? { authorAddress: authorMatch[1] } : {}),
       ...(subGraphName ? { subGraphName } : {}),
     };
@@ -7535,7 +7509,7 @@ export class DKGPublisher implements Publisher {
   ): Promise<string> {
     await this.ensureSubGraphRegistered(contextGraphId, subGraphName);
 
-    // Clear supported lifecycle data from a previous create/discard cycle
+    // Replace supported lifecycle data from a previous create/discard cycle,
     // so re-using the same assertion name clears its previous event history.
     // This removes the assertion entity AND provenance-linked event
     // sub-entities within its URI prefix; unknown unlinked rows are preserved.
@@ -7613,17 +7587,6 @@ export class DKGPublisher implements Publisher {
       await assertKaSlotOwnershipAvailable(this.store, contextGraphId, agentAddress, name, kaNumber, subGraphName);
     }
 
-    const staleEvents = await readAssertionLifecycleSubjects(this.store, metaGraph, lifecycleSubject);
-    if (staleEvents.type === 'bindings') {
-      for (const row of staleEvents.bindings) {
-        const subj = row['s'];
-        if (subj) await this.deleteStoreByPatternWithoutCount({ graph: metaGraph, subject: subj });
-      }
-    }
-    if (preserved.length > 0) {
-      await this.store.insert(preserved);
-    }
-
     // Uniform layout: WM data lives in the per-KA graph keyed by {number} once the KA
     // has an identity (D1). Now that the number is known, build + create that graph.
     const graphUri = kaNumber !== undefined
@@ -7648,14 +7611,10 @@ export class DKGPublisher implements Publisher {
         graph: metaGraph,
       });
     }
-    await this.store.insert(lifecycleQuads);
-
-    await this.store.insert([{
-      subject: graphUri,
-      predicate: 'http://dkg.io/ontology/memoryLayer',
-      object: '"WM"',
-      graph: metaGraph,
-    }]);
+    lifecycleQuads.push({ subject: graphUri, predicate: `${A2_DKG}memoryLayer`, object: '"WM"', graph: metaGraph });
+    await resetAssertionLifecycle(this.store, {
+      graph: metaGraph, subject: lifecycleSubject, previous: lifecycle.bindings, kept: preserved, created: lifecycleQuads,
+    });
 
     return graphUri;
   }
@@ -7699,25 +7658,7 @@ export class DKGPublisher implements Publisher {
     subGraphName?: string,
   ): Promise<void> {
     await this.ensureSubGraphRegistered(contextGraphId, subGraphName);
-    await this.assertGraphScopedLifecycleWritable(
-      contextGraphId,
-      agentAddress,
-      name,
-      subGraphName,
-    );
-    await this.assertNoUnfinishedAssertionPromote(
-      contextGraphId,
-      name,
-      agentAddress,
-      subGraphName,
-    );
-    await this.assertWorkingMemoryLifecycleMutable(
-      contextGraphId,
-      name,
-      agentAddress,
-      subGraphName,
-    );
-    await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress, subGraphName);
+    await this.assertDraftWritable(contextGraphId, name, agentAddress, subGraphName);
     const graphUri = await this.wmGraphUri(contextGraphId, agentAddress, name, subGraphName);
     const scopedGraphs = new Set<string>([graphUri]);
     const quads = input.map((t) => {
@@ -7791,25 +7732,7 @@ export class DKGPublisher implements Publisher {
     subGraphName?: string,
   ): Promise<void> {
     await this.ensureSubGraphRegistered(contextGraphId, subGraphName);
-    await this.assertGraphScopedLifecycleWritable(
-      contextGraphId,
-      agentAddress,
-      name,
-      subGraphName,
-    );
-    await this.assertNoUnfinishedAssertionPromote(
-      contextGraphId,
-      name,
-      agentAddress,
-      subGraphName,
-    );
-    await this.assertWorkingMemoryLifecycleMutable(
-      contextGraphId,
-      name,
-      agentAddress,
-      subGraphName,
-    );
-    await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress, subGraphName);
+    await this.assertDraftWritable(contextGraphId, name, agentAddress, subGraphName);
     rejectOversizedRdfLiterals(input, 'assertionWritePrivate.quads');
     await this.privateStore.storeKnowledgeAssetPrivateDraftTriples(
       contextGraphId,
@@ -7920,25 +7843,14 @@ export class DKGPublisher implements Publisher {
     // draft seal. Finalization must see no active seal so a sanctioned edit can
     // create the next assertion version, while pull/discard recovery can still
     // verify the last durable SWM/VM copy after a crash.
-    await this.archiveAssertionSeal(
-      contextGraphId,
-      name,
-      agentAddress,
-      selectedSeal,
-      subGraphName,
-    );
+    await this.archiveAssertionSeal(contextGraphId, name, agentAddress, selectedSeal, subGraphName);
     await this.clearActiveAssertionSeal(contextGraphId, name, agentAddress, subGraphName);
 
     // The complete source has been validated. Only now is replace allowed to
     // remove a dirty public or private draft.
     if (hasDraft) {
       await this.dropAssertionScopedGraphs(wmGraph);
-      await this.privateStore.deleteKnowledgeAssetPrivateDraft(
-        contextGraphId,
-        agentAddress,
-        name,
-        subGraphName,
-      );
+      await this.privateStore.deleteKnowledgeAssetPrivateDraft(contextGraphId, agentAddress, name, subGraphName);
     }
     await this.assertionCreateUnlocked(contextGraphId, name, agentAddress, subGraphName);
     // The source was already canonicalized and seal-verified. Re-materialize it
@@ -7950,13 +7862,7 @@ export class DKGPublisher implements Publisher {
       'Knowledge Asset pull-from',
     );
     if (validated.normalizedPrivateQuads.length > 0) {
-      await this.privateStore.storeKnowledgeAssetPrivateDraftTriples(
-        contextGraphId,
-        agentAddress,
-        name,
-        validated.normalizedPrivateQuads,
-        subGraphName,
-      );
+      await this.privateStore.storeKnowledgeAssetPrivateDraftTriples(contextGraphId, agentAddress, name, validated.normalizedPrivateQuads, subGraphName);
     }
     return {
       seeded: validated.normalizedPublicQuads.length + validated.normalizedPrivateQuads.length,
@@ -7967,6 +7873,22 @@ export class DKGPublisher implements Publisher {
       kaUal: scope.ual,
       assertionVersion: scope.assertionVersion, merkleRoot: ethers.hexlify(selectedSeal.seal.merkleRoot),
     };
+  }
+
+  /** Reopen a published asset as an empty draft, for a caller that replaces its whole content. */
+  async assertionReopenEmpty(contextGraphId: string, name: string, agentAddress: string, subGraphName?: string): Promise<ReopenEmptyResult> {
+    return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName, () => reopenPublishedAssertionEmpty({
+      store: this.store,
+      inspectPromoteState: () => this.inspectAssertionPromoteState(contextGraphId, name, agentAddress, subGraphName),
+      loadSeals: () => this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName),
+      archiveSeal: seal => this.archiveAssertionSeal(contextGraphId, name, agentAddress, seal, subGraphName),
+      clearActiveSeal: () => this.clearActiveAssertionSeal(contextGraphId, name, agentAddress, subGraphName),
+      dropDraft: async wmGraph => {
+        await this.dropAssertionScopedGraphs(wmGraph);
+        await this.privateStore.deleteKnowledgeAssetPrivateDraft(contextGraphId, agentAddress, name, subGraphName);
+      },
+      createDraft: () => this.assertionCreateUnlocked(contextGraphId, name, agentAddress, subGraphName),
+    }, { contextGraphId, name, agentAddress, subGraphName }));
   }
 
   async prepareAssertionShareSeal<T>(contextGraphId: string, name: string, agentAddress: string,
@@ -8031,13 +7953,15 @@ export class DKGPublisher implements Publisher {
     const promote = () => this.withAssertionLifecycleWriteLock(
       contextGraphId, name, agentAddress, stableOpts?.subGraphName, async () => {
         await stableOpts?.executionAuthority?.assertCurrent();
-        return this.assertionPromoteUnlocked(contextGraphId, name, agentAddress, stableOpts);
+        return sharesInProgress(this.writeLocks).track((begin) =>
+          this.assertionPromoteUnlocked(contextGraphId, name, agentAddress, stableOpts, begin));
       });
     return stableOpts?.executionAuthority ? stableOpts.executionAuthority.run(promote) : promote();
   }
 
   private async assertionPromoteUnlocked(contextGraphId: string, name: string, agentAddress: string,
-    opts?: PublisherAssertionPromoteOptions): Promise<AssertionPromoteResult> {
+    opts: PublisherAssertionPromoteOptions | undefined, beginShare: (kaWriteLockKey: string) => void,
+  ): Promise<AssertionPromoteResult> {
     if (!opts?.recoveryBinding) await tagPromoteStep('assertNoUnfinishedBoundShare', () => assertNoUnfinishedBoundShare(this.promoteOwnershipReader, contextGraphId, name, agentAddress, opts?.subGraphName));
     const boundEvidence = opts?.recoveryBinding
       ? await assertPromoteRecoveryBinding(this.store, contextGraphId, name, agentAddress, opts,
@@ -8073,6 +7997,9 @@ export class DKGPublisher implements Publisher {
     const seal = evidence.seal;
     assertPromoteSeal(seal, sealSubject, opts?.authorAgentAddress);
     const contentScope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
+    // A publish that waited for the same fence as this share gives way to it.
+    const kaWriteLockKey = swmKaWriteLockKey(contextGraphId, opts?.subGraphName, contentScope.ual);
+    beginShare(kaWriteLockKey);
     const immutablePrivateQuads = await tagPromoteStep(
       'knowledgeAssetPrivateQuads',
       () => this.privateStore.getKnowledgeAssetPrivateTriples(
@@ -8489,6 +8416,16 @@ export class DKGPublisher implements Publisher {
       object: JSON.stringify(serializedOperationIntent),
       graph: promoteMetaGraph,
     };
+    if (normalizedPrivateQuads.length > 0) {
+      const target: PrivateContentVersion = { contextGraphId, scope: contentScope, subGraphName: opts?.subGraphName };
+      // An operation that was claimed before has its record. A job of an earlier release does not say what was named.
+      const policyNamed = durablePromoteIntent ? undefined
+        : opts?.recoveryBinding ? opts.recoveryBinding.accessPolicyNamed : namesAccessPolicy(opts);
+      await (policyNamed === undefined
+        ? this.privateAccess.keepShare(target, promoteMetaGraph, operationIntent)
+        : this.privateAccess.recordShare(target, promoteMetaGraph,
+            policyNamed ? operationIntent : { publisherPeerId: operationIntent.publisherPeerId }));
+    }
     if (!durableShareOperationId) {
       await this.store.insert([operationIdQuad, operationIntentQuad]);
 
@@ -8548,8 +8485,9 @@ export class DKGPublisher implements Publisher {
     const swmQuads = normalizedQuads.map((q) => ({ ...q, graph: swmGraphUri }));
     let companionCommitted: boolean | undefined = false;
     let promotionFailure: { error: unknown } | undefined;
+    let rootCompanion: Readonly<{ graphUri: string; subject: string; quads: readonly Readonly<Quad>[] }> | undefined;
     try {
-      const rootCompanion = resolvedRootCompanion === undefined
+      rootCompanion = resolvedRootCompanion === undefined
         ? undefined
         : Object.freeze({
             graphUri: resolvedRootCompanion.graphUri,
@@ -8583,11 +8521,16 @@ export class DKGPublisher implements Publisher {
           throw new CuratorUnconfirmedError(contextGraphId);
         }
       }
-
+    } catch (error) {
+      promotionFailure = { error };
+    }
+    const commit = async (): Promise<void> => {
       // The UAL-derived graph is the ownership boundary. Replace the complete
       // graph; never inspect, claim, skip, or delete individual RDF subjects.
       try {
-        if (rootCompanion === undefined) {
+        if (promotionFailure !== undefined) {
+          // Nothing was dispatched; only the companion is left to settle.
+        } else if (rootCompanion === undefined) {
           await this.replaceExactKnowledgeAssetGraph(
             swmGraphUri,
             swmQuads,
@@ -8619,45 +8562,46 @@ export class DKGPublisher implements Publisher {
           companionCommitted = true;
         }
       } catch (error) {
-        throw classifyExactSwmGraphReplaceFailure(error);
+        promotionFailure = { error: classifyExactSwmGraphReplaceFailure(error) };
       }
-    } catch (error) {
-      promotionFailure = { error };
-    }
-    // Settle on both success and failure, before propagating either outcome.
-    // The wrapper above preserves even a rejection with an undefined value.
-    try {
-      resolvedRootCompanion?.settle?.(companionCommitted);
-    } catch (error) {
-      // A proven non-commit propagates the settlement failure as-is. After
-      // dispatch, only a storage-certified never-started settlement with an
-      // unknown compound outcome earns a bounded queue retry; a known commit
-      // or an indeterminate settlement failure stays post-commit fatal.
-      throw classifyPromoteCompanionSettlementFailure(error, companionCommitted);
-    }
-    if (promotionFailure !== undefined) throw promotionFailure.error;
-    await finalizeCommittedAssertionPromote({
-      store: this.store,
-      graphManager: this.graphManager,
-      provenanceEvents: this.provenanceEvents,
-      publicSnapshotStore: this.publicSnapshotStore,
-      dropWorkingMemory: () => this.dropAssertionScopedGraphs(graphUri),
-      markComplete: () => this.markSwmShareCompleteUnlocked(
-        contextGraphId, name, agentAddress, opts?.subGraphName,
-      ),
-    }, {
-      contextGraphId,
-      name,
-      agentAddress,
-      subGraphName: opts?.subGraphName,
-      contentScope,
-      graphUri,
-      swmGraphUri,
-      swmQuads,
-      promotedPrivateRoot,
-      privateTripleCount: normalizedPrivateQuads.length,
-      operationIntent,
-    });
+      // Settle on both success and failure, before propagating either outcome.
+      // The wrapper above preserves even a rejection with an undefined value.
+      try {
+        resolvedRootCompanion?.settle?.(companionCommitted);
+      } catch (error) {
+        // A proven non-commit propagates the settlement failure as-is. After
+        // dispatch, only a storage-certified never-started settlement with an
+        // unknown compound outcome earns a bounded queue retry; a known commit
+        // or an indeterminate settlement failure stays post-commit fatal.
+        throw classifyPromoteCompanionSettlementFailure(error, companionCommitted);
+      }
+      if (promotionFailure !== undefined) throw promotionFailure.error;
+      await finalizeCommittedAssertionPromote({
+        store: this.store,
+        graphManager: this.graphManager,
+        provenanceEvents: this.provenanceEvents,
+        publicSnapshotStore: this.publicSnapshotStore,
+        dropWorkingMemory: () => this.dropAssertionScopedGraphs(graphUri),
+        markComplete: () => this.markSwmShareCompleteUnlocked(
+          contextGraphId, name, agentAddress, opts?.subGraphName,
+        ),
+      }, {
+        contextGraphId,
+        name,
+        agentAddress,
+        subGraphName: opts?.subGraphName,
+        contentScope,
+        graphUri,
+        swmGraphUri,
+        swmQuads,
+        promotedPrivateRoot,
+        privateTripleCount: normalizedPrivateQuads.length,
+        operationIntent,
+      });
+    };
+    // The graph, its snapshot and its head are several writes. Under the asset's write lock no
+    // publish that stages the same asset can land between them and leave a mix of both.
+    await (promotionFailure === undefined ? this.withWriteLocks([kaWriteLockKey], commit) : commit());
     return {
       promotedCount: resumingCommittedSwm ? 0 : swmQuads.length + normalizedPrivateQuads.length,
       gossipPayload,
@@ -8692,12 +8636,10 @@ export class DKGPublisher implements Publisher {
     subGraphName?: string,
   ): Promise<void> {
     DKGPublisher.validateOptionalSubGraph(subGraphName);
-    await this.assertGraphScopedLifecycleWritable(
-      contextGraphId,
-      agentAddress,
-      name,
-      subGraphName,
-    );
+    await this.assertGraphScopedLifecycleWritable(contextGraphId, agentAddress, name, subGraphName).catch(error => explainDiscardRefusal(error, {
+      store: this.store, contextGraphId, name, agentAddress, subGraphName,
+      readPrivateDraft: () => this.privateStore.getKnowledgeAssetPrivateDraftTriples(contextGraphId, agentAddress, name, subGraphName),
+    }));
     await this.assertNoUnfinishedAssertionPromote(
       contextGraphId,
       name,
@@ -8710,6 +8652,59 @@ export class DKGPublisher implements Publisher {
       agentAddress,
       subGraphName,
     );
+    await this.discardAssertionRecordUnlocked(contextGraphId, name, agentAddress, subGraphName);
+  }
+
+  /**
+   * Free the name of a share that has expired: shared memory no longer has the
+   * asset, and its lifecycle record alone would refuse every change of it. The
+   * name keeps its asset number. If a version is published, the record goes
+   * back to that version. Returns false, with nothing changed, unless
+   * `readExpiredShare` finds every sign of an expired share. With `onlyTell`
+   * nothing changes in either case, and with `onlyIfPublished` nothing changes
+   * for an asset without a published version.
+   */
+  async releaseExpiredShare(
+    contextGraphId: string,
+    name: string,
+    agentAddress: string,
+    sharedBefore: Date,
+    subGraphName?: string,
+    conditions: Pick<ExpiredShareInput, 'hasOpenTransaction' | 'keepPrivateOnly'> & { readonly onlyTell?: boolean; readonly onlyIfPublished?: boolean } = {},
+  ): Promise<boolean> {
+    DKGPublisher.validateOptionalSubGraph(subGraphName);
+    const share: ExpiredShareInput = {
+      store: this.store, contextGraphId, name, agentAddress, subGraphName, sharedBefore, ...conditions,
+      graphHasQuads: graph => this.assertionScopedHasQuads(graph),
+      hasPrivateDraft: async () =>
+        (await this.privateStore.getKnowledgeAssetPrivateDraftTriples(contextGraphId, agentAddress, name, subGraphName)).length > 0,
+    };
+    return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName, async () => {
+      if (isVmPublishRunning(this, assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, subGraphName))
+        || await this.promoteOwnershipReader({ contextGraphId, assertionName: name, agentAddress, subGraphName })) return false;
+      const expired = await readExpiredShare(share);
+      if (!expired || (conditions.onlyIfPublished && expired.publishedRows.length === 0)) return false;
+      if (conditions.onlyTell) return true;
+      // The marker can be missing here, and the discard removes the seal that stood in for it.
+      if (!await this.hasSwmShareComplete(contextGraphId, name, agentAddress, subGraphName)) {
+        await this.markSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName);
+      }
+      await this.discardAssertionRecordUnlocked(contextGraphId, name, agentAddress, subGraphName, true);
+      await this.deleteStoreByPatternWithoutCount({ graph: contextGraphMetaUri(contextGraphId), subject: expired.sharedMemoryGraph });
+      await clearExpiredShareRecord(this.store, share, expired);
+      this.log.info(createOperationContext('share'), `The share of "${name}" in "${contextGraphId}" has expired; its name is free again`);
+      return true;
+    });
+  }
+
+  /** Remove a draft, or what is left of an expired share, and record it. */
+  private async discardAssertionRecordUnlocked(
+    contextGraphId: string,
+    name: string,
+    agentAddress: string,
+    subGraphName?: string,
+    shareExpired = false,
+  ): Promise<void> {
     const graphUri = await this.wmGraphUri(contextGraphId, agentAddress, name, subGraphName);
     // Drop the assertion data graph AND clean up any `_meta` rows keyed
     // by this assertion's UAL in the CG root `_meta` graph. Without this
@@ -8717,16 +8712,12 @@ export class DKGPublisher implements Publisher {
     // would still resolve after a discard, pointing at a source blob
     // for an assertion graph that no longer exists. See spec §10.2.
     //
-    // Pairs with the import-file route's stale-`_meta` cleanup: a
-    // discarded assertion MUST leave zero rows in `_meta` keyed by its
-    // UAL, so a subsequent re-create/re-import starts from a clean slate.
+    // Pairs with the import-file route's stale-`_meta` cleanup: a discarded assertion that was never shared or
+    // published MUST leave zero rows in `_meta` keyed by its UAL, so a re-create/re-import starts from a clean slate.
     //
-    // Ordering (Codex Bug 12 fix): `_meta` cleanup FIRST, then data
-    // graph drop. Previously the order was reversed, which meant a
-    // transient failure on `deleteByPattern` would leave the assertion
-    // body gone but `_meta` pointing at a hash for a vanished graph —
-    // actively misleading to consumers ("why does `_meta` reference
-    // this hash but `GET /assertion/name` 404s?"). With `_meta` first:
+    // Ordering: `_meta` cleanup FIRST, then data graph drop. The reverse
+    // order would, on a transient `deleteByPattern` failure, leave
+    // `_meta` pointing at a hash for a vanished graph. With `_meta` first:
     //   - If `deleteByPattern` fails, the data graph is still intact
     //     and retry converges. No visible corruption.
     //   - If `dropGraph` fails after `_meta` succeeded, the data graph
@@ -8734,9 +8725,7 @@ export class DKGPublisher implements Publisher {
     //     graph exist with no `_meta`?") but not actively misleading.
     //
     // The non-atomicity is bounded by retries; neither partial state is
-    // catastrophic. An atomic combined DELETE+DROP via a single SPARQL
-    // UPDATE is tracked as a follow-up on the storage layer (needs a
-    // new method on the `TripleStore` public interface).
+    // catastrophic. One atomic DELETE+DROP needs a new `TripleStore` method.
     // Update assertion lifecycle record: created → discarded (before destructive ops)
     const discarded = generateAssertionDiscardedMetadata({
       contextGraphId,
@@ -8744,6 +8733,7 @@ export class DKGPublisher implements Publisher {
       assertionName: name,
       subGraphName,
       timestamp: new Date(),
+      ...(shareExpired ? { fromLayer: MemoryLayer.SharedWorkingMemory } : {}),
     }, { provenanceEvents: this.provenanceEvents });
     // #1095: discarding an open WM DRAFT of a KA that already has a
     // confirmed VM version must not mark the KA itself "discarded" — the
@@ -8837,7 +8827,13 @@ export class DKGPublisher implements Publisher {
     await this.store.insert(discarded.insert);
 
     const metaGraph = contextGraphMetaUri(contextGraphId);
-    await this.deleteStoreByPatternWithoutCount({ subject: graphUri, graph: metaGraph });
+    // The file import keeps its record under the asset's name, which is not the graph's URI when the draft has a
+    // number. A shared or published version that stays keeps that record; the seal under the name is handled below.
+    const draftSubjects = new Set([graphUri]);
+    if (!hasVmVersion && !preserveSwmRecoverySeal) {
+      draftSubjects.add(contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName));
+    }
+    for (const subject of draftSubjects) await this.deleteStoreByPatternWithoutCount({ subject, graph: metaGraph });
     // #1116 (review A1, round 5) — drop the SWM-share-complete marker too. A
     // marker survives discard via A2_PRESERVE on recreate, so a full-share →
     // discard → recreate → subset-share cycle would otherwise leave a stale
@@ -8854,11 +8850,14 @@ export class DKGPublisher implements Publisher {
     // marker's absence misleads a consumer about a surviving seal: the marker gates
     // "publishable full share", and a published KA is correctly NOT re-publishable
     // as a fresh full share (its seal is the published one, used only for VM ops).
-    await this.deleteStoreByPatternWithoutCount({
-      graph: metaGraph,
-      subject: lifecycleSubject,
-      predicate: SWM_SHARE_COMPLETE_PRED,
-    });
+    // The release of an expired share needs the marker to start again, and drops it last.
+    if (!shareExpired) {
+      await this.deleteStoreByPatternWithoutCount({
+        graph: metaGraph,
+        subject: lifecycleSubject,
+        predicate: SWM_SHARE_COMPLETE_PRED,
+      });
+    }
     // #1116 (round 7) — CLEAR the lifecycle-URN member rows (dkg:rootEntity /
     // dkg:entity) too. They are the seal-less SWM-reconstruction source and they
     // SURVIVE a discard+recreate via A2_PRESERVE; without clearing them, a

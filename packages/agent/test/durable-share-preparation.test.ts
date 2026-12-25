@@ -59,7 +59,8 @@ describe('agent durable share preparation and replay', () => {
     agent.publishWorkspaceGossip.mockRejectedValueOnce(new Error('notification unavailable'));
     const first = await agent.assertion.promote(CG, NAME, prepared);
     const next = await agent.assertion.prepareDurableShare(CG, NAME);
-    expect(next.recoveryBinding).toEqual(prepared.recoveryBinding);
+    // A stored operation does not say who named its access policy.
+    expect(next.recoveryBinding).toEqual({ ...prepared.recoveryBinding, accessPolicyNamed: undefined });
     const repeat = await agent.assertion.promote(CG, NAME, next);
     expect(first.promotedCount).toBe(1);
     expect(repeat).toMatchObject({ promotedCount: 0, shareOperationId: prepared.recoveryBinding.intent.operationId });

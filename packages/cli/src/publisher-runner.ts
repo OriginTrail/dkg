@@ -17,6 +17,7 @@ import {
   GRAPH_KA_CONTENT_SCOPE_VERSION,
   TypedEventBus,
   type Ed25519Keypair,
+  type EventBus,
 } from '@origintrail-official/dkg-core';
 import {
   ACKCollector,
@@ -218,6 +219,8 @@ export async function startPublisherRuntimeIfEnabled(args: {
   publicSnapshotStore?: WorkspacePublicSnapshotStore;
   storageAckCopyCleanup?: StorageAckCopyCleanupWriter;
   startupSignal?: AbortSignal;
+  /** The bus of the node the queue publishes for: what is heard there also hears of queued publishes. */
+  eventBus?: EventBus;
 }): Promise<PublisherRuntime | null> {
   if (!isPublisherRuntimeEnabled(args.config.publisher)) {
     return null;
@@ -263,6 +266,7 @@ export async function startPublisherRuntimeIfEnabled(args: {
       storageAckCopyCleanup: args.storageAckCopyCleanup,
       startPaused: resolvePublisherStartPaused(process.env.DKG_PUBLISHER_START_PAUSED),
       startupSignal: args.startupSignal,
+      eventBus: args.eventBus,
     });
     args.startupSignal?.throwIfAborted();
     args.startupSignal?.addEventListener('abort', stopStartingRunner, { once: true });
@@ -385,6 +389,8 @@ interface PublisherRuntimeBaseArgs {
   /** Explicit startup mode resolved by the CLI or daemon boundary. */
   startPaused?: boolean;
   startupSignal?: AbortSignal;
+  /** Where the wallet publishers send their events. Standalone `dkg publisher run` has a bus of its own. */
+  eventBus?: EventBus;
 }
 
 export async function createPublisherRuntime(args: {
@@ -553,6 +559,7 @@ export async function createPublisherRuntimeFromAgent(args: {
   storageAckCopyCleanup?: StorageAckCopyCleanupWriter;
   startPaused?: boolean;
   startupSignal?: AbortSignal;
+  eventBus?: EventBus;
 }): Promise<PublisherRuntime> {
   return createPublisherRuntimeFromBase({
     dataDir: args.dataDir,
@@ -576,6 +583,7 @@ export async function createPublisherRuntimeFromAgent(args: {
     journalWrites: true,
     startPaused: args.startPaused,
     startupSignal: args.startupSignal,
+    eventBus: args.eventBus,
   });
 }
 
@@ -615,7 +623,7 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       throw new Error('No publisher wallets configured. Use `dkg publisher wallet add <privateKey>` first.');
     }
 
-    const eventBus = new TypedEventBus();
+    const eventBus = args.eventBus ?? new TypedEventBus();
     resources = await acquirePublisherWalletResources({
       wallets: publisherWallets.wallets,
       startup,

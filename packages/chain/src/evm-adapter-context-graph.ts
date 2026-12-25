@@ -40,7 +40,8 @@ import { readAdaptiveEvmLogRange } from './evm-log-range.js';
 import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
 import { isRetryableRpcError, isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
 import { isContextGraphAuthorityIndexRetryableError } from './context-graph-authority-index.js';
-import { markContextGraphRegistrationNotSubmitted } from
+import type { ContractWriteSender } from './unmined-spends.js';
+import { markContextGraphRegistrationNotSubmitted, nameRefusedRegistrationWallet } from
   './context-graph-registration-error.js';
 import {
   contextGraphAuthorityAnchorUnavailableV1,
@@ -55,6 +56,7 @@ import type {
   ContextGraphStorageRangeOptions,
 } from './chain-adapter.js';
 import { buildPublicContextGraphRegistryScanPlan, buildCursorContextGraphRegistryScanPlan, CONTEXT_GRAPH_REGISTRY_LIVE_SCAN_POLICY, type ContextGraphRegistryLiveScanPlan, type ContextGraphRegistryRepairScanPlan } from './context-graph-registry-scan-policy.js';
+import type { IndexedContextGraphCount } from './indexed-context-graph-count.js';
 import { readEvmContextGraphStorageRange } from './evm-context-graph-storage-range-read.js';
 
 type ContextGraphAuthorityMutation = 'addParticipantAgent' | 'removeParticipantAgent';
@@ -564,6 +566,8 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       this.deploymentId,
       (await cgs.getAddress()).toLowerCase(),
       contextGraphId.toString(10),
+      // A read with more time per endpoint is not shared with a gate that has no such time.
+      options.policy ?? '',
     ].join(':');
     return this.contextGraphLiveAuthorityCoalescer.run(
       flightKey,
@@ -582,7 +586,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
               // would pre-empt transport failover. This named policy lets a
               // stalled endpoint yield to a configured fallback while keeping
               // the outer security deadline unchanged.
-              policy: 'securityGatePointRead',
+              policy: options.policy ?? 'securityGatePointRead',
             },
           );
         } catch (err) {
@@ -627,6 +631,47 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       // chain-event-driven host-mode auto-subscribe path.
       params.nameHash ?? ethers.ZeroHash,
     ];
+    // #1340: read the deposit through the RPC-failover facade (`readContract`),
+    // NOT a bare call on the signer's primary-bound `parametersStorage` handle.
+    // A broken primary otherwise throws here → is swallowed to 0n → the TRAC
+    // approve + retry below never run, defeating failover for a new CG's first
+    // publish. `readContract` fails over on transport errors (429/5xx/timeout)
+    // and rethrows a decoded revert unchanged; the catch → 0n now fires only
+    // when ALL endpoints fail or the deposit is genuinely dormant.
+    const readDeposit = async (): Promise<bigint> => {
+      const ps = this.contracts.parametersStorage as Contract | undefined;
+      try {
+        return ps
+          ? await this.readContract<bigint>(
+              ps,
+              'parametersStorage.contextGraphRegistrationDeposit',
+              'contextGraphRegistrationDeposit',
+            )
+          : 0n;
+      } catch {
+        return 0n;
+      }
+    };
+    const approveDeposit = async (deposit: bigint, force: boolean, send?: ContractWriteSender): Promise<void> => {
+      try {
+        await this.ensureV10ApproveTrac(
+          this.signer, await contextGraphs.getAddress(), deposit, 'cg registration deposit', force, send,
+        );
+      } catch (approvalError) {
+        // The create has definitively reverted with TooLowAllowance, or was not
+        // submitted yet. Even if the approval receipt itself is ambiguous, it
+        // cannot have created the Context Graph. Preserve that distinction for
+        // the agent's durable registration state machine.
+        throw markContextGraphRegistrationNotSubmitted(approvalError);
+      }
+    };
+    // An earlier registration that is sent but not mined will still take its deposit, which the
+    // estimate can't see. How much it takes isn't known here, so any such one counts as all.
+    const approveIfOneIsUnmined = async (send: ContractWriteSender): Promise<void> => {
+      if (this.unminedSpends.total(this.signer.address, await contextGraphs.getAddress()) === 0n) return;
+      const deposit = await readDeposit();
+      if (deposit > 0n) await approveDeposit(deposit, false, send);
+    };
     const submitCreate = () =>
       this.sendContractTransaction(
         contextGraphs,
@@ -634,6 +679,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
         createArgs,
         this.signer,
         'create on-chain context graph',
+        { spendsTrac: ethers.MaxUint256, approveFirst: approveIfOneIsUnmined },
       );
 
     // OT-RFC-53: when the registration deposit is active, createContextGraph
@@ -653,51 +699,17 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
           // unrelated first-attempt revert (invalid access/publish policy, PCA
           // coherence failure, paused contract, insufficient balance, RPC error)
           // must NOT trigger a state-changing TRAC approval before re-failing.
-          if (!isTooLowAllowanceError(err)) {
+          if (rpcErrorCode(err) !== 'CALL_EXCEPTION' || !isTooLowAllowanceError(err)) { // a refused send may follow an accepted one
             throw err;
           }
-          // #1340: read the deposit through the RPC-failover facade (`readContract`),
-          // NOT a bare call on the signer's primary-bound `parametersStorage` handle.
-          // A broken primary otherwise throws here → is swallowed to 0n → the TRAC
-          // approve + retry below never run, defeating failover for a new CG's first
-          // publish. `readContract` fails over on transport errors (429/5xx/timeout)
-          // and rethrows a decoded revert unchanged; the catch → 0n now fires only
-          // when ALL endpoints fail or the deposit is genuinely dormant.
-          const ps = this.contracts.parametersStorage as Contract | undefined;
-          let deposit = 0n;
-          try {
-            deposit = ps
-              ? await this.readContract<bigint>(
-                  ps,
-                  'parametersStorage.contextGraphRegistrationDeposit',
-                  'contextGraphRegistrationDeposit',
-                )
-              : 0n;
-          } catch {
-            deposit = 0n;
-          }
+          const deposit = await readDeposit();
           if (deposit === 0n) throw err;
-          try {
-            await this.ensureV10ApproveTrac(
-              this.signer,
-              await contextGraphs.getAddress(),
-              deposit,
-              'cg registration deposit',
-              true,
-            );
-          } catch (approvalError) {
-            // The initial create attempt has definitively reverted with
-            // TooLowAllowance and the retry has not been submitted yet. Even if
-            // the approval receipt itself is ambiguous, it cannot have created
-            // the Context Graph. Preserve that distinction for the agent's
-            // durable registration state machine.
-            throw markContextGraphRegistrationNotSubmitted(approvalError);
-          }
+          await approveDeposit(deposit, true);
           return submitCreate();
         }
       },
       () => this.contextGraphAuthorityIndex?.dropProjections(),
-    );
+    ).catch((error: unknown) => { throw nameRefusedRegistrationWallet(error, this.signer.address); });
 
     let contextGraphId: bigint | undefined;
     for (const log of receipt.logs) {
@@ -965,9 +977,10 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
    * node's own tick followed — and `verifyContextGraphBinding` still
    * cross-checks the local id on the admission path this reaches.
    *
-   * Negative bindings and counts never use the log: unlike a durable positive
-   * binding or already-known ordinal, they may change in the block immediately
-   * after the tick's head observation. Every other refusal — a cold log, a
+   * Negative bindings and the unpinned count never use the log: unlike a durable
+   * positive binding or already-known ordinal, they may change in the block right
+   * after the tick's head observation (`getIndexedContextGraphKCCount` answers
+   * with that block instead). Every other refusal — a cold log, a
    * stalled tick, a held fork suspicion, a backfill that has not reached the
    * graph's creation block, an ordinal past what the log holds — runs the
    * `eth_call` exactly as it did before the log existed.
@@ -1024,20 +1037,32 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     return BigInt(count);
   }
 
-  async getContextGraphKCAt(contextGraphId: bigint, index: bigint): Promise<bigint> {
+  /** The list's end as of the index's last pass, with that pass's block. Never a chain request. */
+  async getIndexedContextGraphKCCount(
+    contextGraphId: bigint,
+  ): Promise<IndexedContextGraphCount | undefined> {
+    await this.init();
+    const fromLog = await this.knowledgeAssetsFromLogFor(this.requireContextGraphStorage());
+    const end = await fromLog?.readModel.readContextGraphKaListEnd(contextGraphId, { view: 'latest' });
+    return fromLog !== undefined && this.chainEventLogBindingIsCurrent(fromLog.binding) ? end : undefined;
+  }
+
+  async getContextGraphKCAt(
+    contextGraphId: bigint, index: bigint, listed?: IndexedContextGraphCount,
+  ): Promise<bigint> {
     await this.init();
     const cgs = this.requireContextGraphStorage();
-    const knowledgeAssetsFromLog = await this.knowledgeAssetsFromLogFor(cgs);
-    // One ordinal, not the list: the read model answers it from its per-graph
-    // ordinal cache, so a walk over a graph's ordinals costs one fold per log
-    // revision instead of one per ordinal (scalar read from PR #2784).
+    // A log that misses one registration has every later asset a position too
+    // early. So it answers only for a caller that found the end of its list on
+    // chain, and only while that end is still where it was.
+    const knowledgeAssetsFromLog = listed && await this.knowledgeAssetsFromLogFor(cgs);
+    // One ordinal, not the list: a walk costs one fold per log revision.
     const logged = await knowledgeAssetsFromLog?.readModel.readContextGraphKaAt(
       contextGraphId,
       index,
-      { view: 'latest' },
+      { view: 'latest', listed },
     );
-    // Position IS the ordinal — the on-chain list only ever appends. An index
-    // the log does not hold is NOT an out-of-range answer to invent: the chain
+    // An index past that end is NOT an out-of-range answer to invent: the chain
     // reverts on one, and callers read that revert, so the call below must be
     // the thing that produces it. The read model returns `undefined` for it.
     if (logged !== undefined
@@ -1484,7 +1509,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
  * ethers may hand back without names. One map, so the two decoders that fall
  * back to positions cannot drift apart.
  */
-const CONTEXT_GRAPH_TUPLE_INDEX = { participantAgents: 1, active: 3, accessPolicy: 5 } as const;
+const CONTEXT_GRAPH_TUPLE_INDEX = { owner: 0, participantAgents: 1, active: 3, accessPolicy: 5 } as const;
 
 const ERC721_NONEXISTENT_TOKEN_INTERFACE = new ethers.Interface([
   'error ERC721NonexistentToken(uint256 tokenId)',
@@ -1551,8 +1576,9 @@ function decodeContextGraphLiveAuthority(
   raw: unknown,
   contextGraphId: bigint,
 ): ContextGraphLiveAuthority {
-  const named = (raw ?? {}) as { active?: unknown; accessPolicy?: unknown; participantAgents?: unknown };
+  const named = (raw ?? {}) as { owner_?: unknown; active?: unknown; accessPolicy?: unknown; participantAgents?: unknown };
   const positional = Array.isArray(raw) ? (raw as unknown[]) : [];
+  const owner = named.owner_ ?? positional[CONTEXT_GRAPH_TUPLE_INDEX.owner];
   const active = named.active ?? positional[CONTEXT_GRAPH_TUPLE_INDEX.active];
   const accessPolicy = named.accessPolicy ?? positional[CONTEXT_GRAPH_TUPLE_INDEX.accessPolicy];
   const agents = named.participantAgents ?? positional[CONTEXT_GRAPH_TUPLE_INDEX.participantAgents];
@@ -1576,6 +1602,7 @@ function decodeContextGraphLiveAuthority(
   // validation and normalization, so a malformed entry keeps its terminal
   // `chain-participant-authority-invalid` disposition on this path too.
   return Object.freeze({
+    ...(owner === undefined ? {} : { owner: String(owner).toLowerCase() }),
     active,
     accessPolicy: policy,
     participantAgents: Object.freeze(agents.map((value) => String(value))),

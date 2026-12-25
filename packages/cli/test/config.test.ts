@@ -45,7 +45,8 @@ import {
   resolveRfc64PublicCatalogActivationChainIdentityV1,
   resolveStorageAckTiming,
 } from '../src/config.js';
-import { daemonState, resolveAutoUpdateEnabled } from '../src/daemon/state.js';
+import { daemonState } from '../src/daemon/state.js';
+import { resolveDaemonUpdateMode } from '../src/daemon/auto-update-polling.js';
 import { rfc64PublicCatalogPolicy as policy } from './helpers/rfc64-public-catalog.js';
 import { anotherGroup } from './_helpers/file-groups.js';
 
@@ -775,13 +776,13 @@ describe('saveConfig file access', () => {
       await chmod(files.configYamlPath, mode);
       await files.saveConfig({ ...await files.loadConfig(), name: 'first' });
       expect((await stat(files.configPath)).mode & 0o777).toBe(made);
-      // The next save writes config.json in place.
+      // The next save replaces config.json.
       await files.saveConfig({ ...await files.loadConfig(), name: 'second' });
       expect((await files.loadConfig()).name).toBe('second');
     }
   });
 
-  it('writes a config.json that is there in place, with the permissions it has', async () => {
+  it('keeps the permissions of a config.json that is there', async () => {
     const files = new DkgHomeFiles();
     await writeFile(files.configYamlPath, 'nodeRole: core\n');
     await chmod(files.configYamlPath, 0o600);
@@ -2497,9 +2498,9 @@ describe('"autoUpdate": true/false in config.json', () => {
     const config = await loadWith(false);
     expect(config.autoUpdate).toEqual({ enabled: false });
     expect(resolveAutoUpdateConfig(config, network)).toBeNull();
-    // An npm install treats auto-update as on unless the config says enabled: false.
+    // The network turns auto-update on for an npm install, so only the node's own config keeps it off.
     daemonState.standaloneCache = true;
-    expect(resolveAutoUpdateEnabled(config)).toBe(false);
+    expect(resolveDaemonUpdateMode(config, network as any)).toMatchObject({ mode: 'npm-check-only' });
   });
 
   it('loads "autoUpdate": true as { enabled: true }', async () => {
@@ -2512,6 +2513,6 @@ describe('"autoUpdate": true/false in config.json', () => {
     const config = await loadWith({ enabled: false, channel: 'testnet' });
     expect(config.autoUpdate).toEqual({ enabled: false, channel: 'testnet' });
     daemonState.standaloneCache = true;
-    expect(resolveAutoUpdateEnabled(config)).toBe(false);
+    expect(resolveDaemonUpdateMode(config, network as any)).toMatchObject({ mode: 'npm-check-only' });
   });
 });

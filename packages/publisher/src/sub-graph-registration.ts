@@ -16,7 +16,11 @@
  * {@link SubGraphNotFoundError}, after the publisher's resolver, when it has
  * one, could not register it either: the agent's resolver asks the graph's
  * peers, so a member can write into a sub-graph the owner registered before
- * any of its content has reached the member (#3293).
+ * any of its content has reached the member (#3293). When the resolver could
+ * not get the owner's answer yet, the refusal is a
+ * {@link SubGraphLookupUnavailableError} instead: the sub-graph may well exist,
+ * so the writer is told to try again, and to create it only when the owner
+ * can't be reached and the writer knows that it does not exist.
  */
 
 import { assertSafeIri, contextGraphSubGraphUri } from '@origintrail-official/dkg-core';
@@ -50,12 +54,48 @@ export class SubGraphNotFoundError extends Error {
   }
 }
 
+/** Code of {@link SubGraphLookupUnavailableError}; the daemon answers it with HTTP 503, retryable. */
+export const SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE = 'SUB_GRAPH_LOOKUP_UNAVAILABLE';
+
+/** A write names a sub-graph that this node has not registered, and the graph's owner has not answered for it yet. */
+export class SubGraphLookupUnavailableError extends Error {
+  readonly code = SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE;
+  readonly retryable = true;
+
+  constructor(
+    readonly contextGraphId: string,
+    readonly subGraphName: string,
+    /** What the resolver found out, for the message. */
+    readonly detail?: string,
+  ) {
+    super(
+      `This node does not know yet whether context graph "${contextGraphId}" has a sub-graph "${subGraphName}"`
+      + (detail ? ` (${detail})` : '')
+      + '. Send the same write again in half a minute. If the owner can\'t be reached and you know that the '
+      + 'sub-graph doesn\'t exist, create it on this node: POST /api/sub-graph/create.',
+    );
+    this.name = 'SubGraphLookupUnavailableError';
+  }
+}
+
 /** What a resolver found for a sub-graph this node had not registered. */
 export interface UnregisteredSubGraphResolution {
   /** True when the sub-graph is registered on this node now. */
   readonly registered: boolean;
   /** Why it is not, when it is not; it ends up in the refusal's message. */
   readonly detail?: string;
+  /** Not registered, but the graph's owner has not answered for it yet and still may: a new try can find it. */
+  readonly retryable?: boolean;
+}
+
+/** The refusal of a write into a sub-graph that `resolution` did not register. */
+export function subGraphRefusal(
+  contextGraphId: string,
+  subGraphName: string,
+  resolution?: UnregisteredSubGraphResolution,
+): SubGraphNotFoundError | SubGraphLookupUnavailableError {
+  const Refusal = resolution?.retryable === true ? SubGraphLookupUnavailableError : SubGraphNotFoundError;
+  return new Refusal(contextGraphId, subGraphName, resolution?.detail);
 }
 
 /** Looks up a sub-graph a write names that this node has not registered, and registers it when found. */
@@ -110,8 +150,8 @@ export async function ensureSubGraphRegistration(
 
 /**
  * Admit a write into `subGraphName`: return when the sub-graph is registered
- * on this node, or when `resolve` registers it; otherwise throw
- * {@link SubGraphNotFoundError}.
+ * on this node, or when `resolve` registers it; otherwise throw its
+ * {@link subGraphRefusal}.
  */
 export async function requireSubGraphRegistration(
   store: TripleStore,
@@ -122,5 +162,5 @@ export async function requireSubGraphRegistration(
   if (await hasSubGraphRegistration(store, contextGraphId, subGraphName)) return;
   const resolution = resolve === undefined ? undefined : await resolve(contextGraphId, subGraphName);
   if (resolution?.registered === true && await hasSubGraphRegistration(store, contextGraphId, subGraphName)) return;
-  throw new SubGraphNotFoundError(contextGraphId, subGraphName, resolution?.detail);
+  throw subGraphRefusal(contextGraphId, subGraphName, resolution);
 }

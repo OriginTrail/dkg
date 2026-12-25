@@ -225,7 +225,7 @@ export class LiftJobStoreSelectors {
     return this.projectInventory(result).filter((job) => isKnowledgeAssetVmPublishJobRequest(job.request));
   }
 
-  /** Select the oldest accepted payload, skipping malformed rows without starving later work. */
+  /** Select the next accepted payload ({@link selectAccepted}), skipping malformed rows without starving later work. */
   async nextAccepted(): Promise<LiftJobAccepted | undefined> {
     const result = await this.store.query(
       `SELECT ?payload WHERE { GRAPH <${this.graphUri}> { ?job <${CONTROL_STATUS}> ${literal('accepted')} ; <${CONTROL_ACCEPTED_AT}> ?acceptedAt ; <${CONTROL_PAYLOAD}> ?payload } }`,
@@ -291,9 +291,21 @@ function refuseTwoRecordsOfOneJob(rows: ReadonlyArray<Record<string, string>>): 
   }
 }
 
+/**
+ * The job the next claim takes: the one waiting longest. #3639 — a job refused for funds goes to the
+ * back of the line at each retry. A short wallet makes one attempt an hour, and without this the oldest
+ * job would take every one, ahead of a cheaper job the wallet could pay for. It keeps that place, so a
+ * steady flow of new work cannot hold it back after a top-up. This is the claim order only:
+ * `compareAcceptedJobs` stays the order of a lifecycle and of retention.
+ */
 function selectAccepted(rows: Array<Record<string, string>>): LiftJobAccepted | undefined {
   return rows.map((row) => parseInventoryPayload(row['payload']))
     .filter((job): job is LiftJobAccepted => job?.status === 'accepted')
-    .sort(compareAcceptedJobs)
+    .sort((a, b) => inLineSince(a) - inLineSince(b) || compareAcceptedJobs(a, b))
     .at(0);
+}
+
+function inLineSince(job: LiftJobAccepted): number {
+  const refusedForFunds = job.retries.lastRetryReason === 'insufficient_funds';
+  return (refusedForFunds ? job.timestamps.lastRetriedAt : undefined) ?? job.timestamps.acceptedAt;
 }

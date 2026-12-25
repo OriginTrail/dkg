@@ -71,6 +71,7 @@ export function providerQuorumFixture(options: {
   const adapter: any = new EVMChainAdapter(minimalConfig());
   adapter.initialized = true;
   adapter.init = vi.fn(async () => {});
+  for (const provider of options.providers) Object.assign(provider, { getBlockNumber: async () => 100 });
   adapter.providers = [...options.providers];
   adapter.rpcUrls = options.providers.map(
     (_provider, index) => `http://provider-${index}.invalid`,
@@ -91,9 +92,12 @@ export function providerQuorumFixture(options: {
     }
     return options.readNameHash(provider, contextGraphId);
   });
+  // Reads with a block belong to the check of an empty name and are not counted.
   adapter.rebindContract = vi.fn((_contract: unknown, provider: object) => ({
-    getLatestContextGraphId: () => getLatestContextGraphId(provider),
-    getNameHash: (contextGraphId: bigint) => getNameHash(provider, contextGraphId),
+    getLatestContextGraphId: async (at?: { blockTag: number }) =>
+      at === undefined ? getLatestContextGraphId(provider) : options.readHighWater?.(provider) ?? ethers.MaxUint256,
+    getNameHash: async (contextGraphId: bigint, at?: { blockTag: number }) =>
+      at === undefined ? getNameHash(provider, contextGraphId) : options.readNameHash!(provider, contextGraphId),
   }));
   const { fence } = resolverInternals(adapter);
   const anchorHash = `0x${'11'.repeat(32)}`;
@@ -127,6 +131,7 @@ export function fixture(
       number: typeof blockNumber === 'number' ? blockNumber : 100,
       hash: `0x${'11'.repeat(32)}`,
     })),
+    getBlockNumber: vi.fn(async () => 100),
   };
   adapter.providers = [currentProvider];
   adapter.rpcUrls = ['http://127.0.0.1:59998'];
@@ -152,21 +157,24 @@ export function fixture(
     throw new Error(`Unexpected contract read ${method}`);
   });
   adapter.readContractWithOptions = readContractWithOptions;
+  // Reads with a block belong to the check of an empty name and are not counted.
   adapter.rebindContract = vi.fn(() => ({
-    getLatestContextGraphId: () => readContractWithOptions(
+    getLatestContextGraphId: async (at?: { blockTag: number }) => at !== undefined ? latestId : readContractWithOptions(
       contextGraphStorage,
       'cgStorage.getLatestContextGraphId',
       'getLatestContextGraphId',
       [],
       {},
     ),
-    getNameHash: (contextGraphId: bigint) => readContractWithOptions(
-      contextGraphStorage,
-      'cgStorage.getNameHash',
-      'getNameHash',
-      [contextGraphId],
-      {},
-    ),
+    getNameHash: async (contextGraphId: bigint, at?: { blockTag: number }) => at !== undefined
+      ? hashes.get(contextGraphId) ?? ethers.ZeroHash
+      : readContractWithOptions(
+        contextGraphStorage,
+        'cgStorage.getNameHash',
+        'getNameHash',
+        [contextGraphId],
+        {},
+      ),
   }));
   const resolveContractDeployBlock = vi.fn(async () => {
     throw new Error('historical deploy lookup must not run on the fast path');
@@ -198,9 +206,20 @@ export function fixture(
   };
 }
 
-export function historicalFixture(pages: ReadonlyArray<ReadonlyArray<bigint>> = [[42n]]) {
+const UNNAMED = 'a graph without a name';
+
+/** The creation events of graphs 1 to `highWater` without a name, except those in `named`. */
+export function unnamedCreations(highWater: bigint, named: readonly bigint[]) {
+  return Array.from({ length: Number(highWater) }, (_, index) => BigInt(index + 1))
+    .filter((id) => !named.includes(id))
+    .map((id) => ({ topics: [UNNAMED], data: id.toString() }));
+}
+
+export function historicalFixture(
+  pages: ReadonlyArray<ReadonlyArray<bigint>> = [[42n]],
+  scannedRegistryHighWater = CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS + 1n,
+) {
   const base = fixture([]);
-  const scannedRegistryHighWater = CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS + 1n;
   base.setLatestId(scannedRegistryHighWater);
   let headHash = `0x${'33'.repeat(32)}`;
   const provider = {
@@ -215,7 +234,9 @@ export function historicalFixture(pages: ReadonlyArray<ReadonlyArray<bigint>> = 
   const storage = {
     getAddress: vi.fn(async () => '0x00000000000000000000000000000000000000c6'),
     filters: { ContextGraphCreated: filterFactory },
-    interface: { parseLog },
+    interface: { parseLog: (log: { topics: readonly string[]; data: string }) => log.topics[0] === UNNAMED
+      ? { name: 'ContextGraphCreated', args: { contextGraphId: BigInt(log.data), nameHash: ethers.ZeroHash } }
+      : parseLog(log) },
   };
   base.adapter.contracts = { contextGraphStorage: storage };
   const getNameHash = vi.fn(async () => NAME_HASH);
@@ -243,11 +264,13 @@ export function historicalFixture(pages: ReadonlyArray<ReadonlyArray<bigint>> = 
   base.queryEventLogsPage.mockImplementation(async (...args: unknown[]) => {
     const lo = Number(args[2]);
     const pageIndex = Math.floor((lo - 100) / 2);
+    // Without a name in the filter, the first page also has every other graph.
+    const all = pageIndex === 0 && (filterFactory.mock.lastCall as unknown[] | undefined)?.[2] === null;
     return {
-      logs: (pages[pageIndex] ?? []).map((id) => ({
-        topics: [],
-        data: id.toString(),
-      })),
+      logs: [
+        ...(pages[pageIndex] ?? []).map((id) => ({ topics: [] as string[], data: id.toString() })),
+        ...(all ? unnamedCreations(scannedRegistryHighWater, pages.flat()) : []),
+      ],
       provider,
     };
   });
@@ -256,6 +279,7 @@ export function historicalFixture(pages: ReadonlyArray<ReadonlyArray<bigint>> = 
     filter,
     filterFactory,
     provider,
+    parseLog,
     getNameHash,
     setHeadHash(value: string) { headHash = value; },
   };

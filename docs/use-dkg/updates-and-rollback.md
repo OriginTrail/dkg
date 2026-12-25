@@ -41,7 +41,33 @@ dkg status
 
 `dkg update` installs the new version and stops the node; `dkg start` starts it again. Check the version, network and store in `dkg status`, then repeat a query you know the answer to.
 
-If `dkg update` says that a manual git-based update is not supported, install the new version with `npm install -g @origintrail-official/dkg@latest` and restart the node. In a source checkout, use `git pull && pnpm install && pnpm build` instead.
+### When `dkg update` can't update the node
+
+A node that was set up from source, for example by the old install script, can't use `dkg update`. It says so and prints the commands to run. Earlier releases answer that a manual git-based update is not supported. The commands for an Edge Node are:
+
+```sh
+npm install -g @origintrail-official/dkg@<version>
+dkg stop
+dkg start
+```
+
+A Core Node starts from its release slot, so it needs the new version there too:
+
+```sh
+npm install -g @origintrail-official/dkg@<version>
+dkg update <version>
+dkg start
+```
+
+The old install script also put a `dkg` launcher in `~/.local/bin`. If your shell finds that one first, set it aside before you install, and run `hash -r` after:
+
+```sh
+mv ~/.local/bin/dkg ~/.local/bin/dkg.old
+```
+
+If a service such as systemd or pm2 starts your node with that file, put the path that `which dkg` prints after the install into its start command. Otherwise the node doesn't come back after a reboot.
+
+In a source checkout, use `git pull && pnpm install && pnpm build` instead, then `dkg stop` and `dkg start`.
 
 If the node or an integration doesn't start, run `dkg doctor` and check [Troubleshooting](troubleshooting.md) before you roll back. If an MCP client lost its connection, `dkg mcp setup --force` writes the entries of all detected clients again. Add `--dry-run` to see the changes first.
 

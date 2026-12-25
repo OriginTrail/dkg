@@ -241,20 +241,7 @@ import { GossipPublishHandler } from './gossip-publish-handler.js';
 import { FinalizationHandler } from './finalization-handler.js';
 import { reconcileContextGraph, RecentUalSet, type ChainReconcilerDeps, type OrdinalOutcome } from './chain-reconciler.js';
 import { createCursorState, type CursorState } from './reconcile-cursor.js';
-// rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
-type JoinApprovalRetryEntry = {
-  contextGraphId: string;
-  agentAddress: string;
-  attempts: number;
-  firstFailureAt: number;
-  nextAttemptAt: number;
-  lastError: string;
-};
+import { listQueuedJoinApprovals, noteJoinMessageDelivered, type JoinApprovalRetryEntry } from './pending-join-approvals.js';
 import { multiaddr } from '@multiformats/multiaddr';
 import {
   requesterHasDirectLoopbackConnection,
@@ -1197,7 +1184,7 @@ export class JoinRequestMethods extends DKGAgentBase {
   async readRequesterJoinRequestState(
     this: DKGAgent,
     contextGraphId: string,
-    agentAddress: string,
+    agentAddress: string, options: { signal?: AbortSignal } = {},
   ): Promise<RequesterJoinRequestState | null> {
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
     const cached = this.requesterJoinStateCache().get(key);
@@ -1222,7 +1209,7 @@ export class JoinRequestMethods extends DKGAgentBase {
             <${subject}> <${REQUESTER_JOIN_STATE_AUTOMATIC}> ?automatic .
           }
         }
-      } LIMIT 1`,
+      } LIMIT 1`, options,
     );
     if (result.type !== 'bindings' || result.bindings.length === 0) return null;
     const status = stripLiteral(result.bindings[0]['status'] ?? '');
@@ -1505,7 +1492,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       this.localApprovedAgentByCG.delete(input.contextGraphId);
     }
 
-    const reason = input.reason?.trim();
+    const reason = jobFailureReason(input.reason); // Another node's text.
     const ctx = createOperationContext('system');
     if (input.source === 'join-request-outbox-response') {
       this.log.warn(
@@ -1564,9 +1551,9 @@ export class JoinRequestMethods extends DKGAgentBase {
     agentAddress: string,
     failedGeneration: string,
     previous: RequesterJoinRequestState | null,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
-    await withRequesterJoinStateLock(this, key, async () => {
+    return withRequesterJoinStateLock(this, key, async () => {
       const current = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
       // A decision may have raced the transport result. Never roll back a
       // terminal decision, nor a newer request that started after this one.
@@ -1575,13 +1562,14 @@ export class JoinRequestMethods extends DKGAgentBase {
         current.requestGeneration !== failedGeneration ||
         current.status !== 'pending'
       ) {
-        return;
+        return false;
       }
       if (previous) {
         await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, previous);
       } else {
         await this.clearRequesterJoinRequestState(contextGraphId, agentAddress);
       }
+      return true;
     });
   }
 
@@ -1600,6 +1588,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       response: Uint8Array;
     },
   ): Promise<void> {
+    noteJoinMessageDelivered(this.messenger, input.requestPayload);
     let responseBody: { ok?: unknown; error?: unknown };
     try {
       responseBody = JSON.parse(new TextDecoder().decode(input.response));
@@ -1693,11 +1682,6 @@ export class JoinRequestMethods extends DKGAgentBase {
       delegateeOpKey,
       agentPrivateKey: agent.privateKey,
     });
-    // Remember our intent so multi-agent post-approval sync binds to
-    // the right agent before `_meta` catches up. Last-write-wins is
-    // intentional: a node that re-signs with a different agent has
-    // changed its intent for this CG.
-    this.localApprovedAgentByCG.set(contextGraphId, addr.toLowerCase());
     const delegation: SignedAgentDelegation = {
       ...signed,
       ...(workspaceEncryptionKeys.length > 0 ? { workspaceEncryptionKeys } : {}),
@@ -2771,18 +2755,25 @@ export class JoinRequestMethods extends DKGAgentBase {
   }
 
   /**
-   * Snapshot of pending approval retries. Surfaced via the daemon for
-   * operator-facing diagnostics ("how many approvals are stuck on
-   * transport, and how long since the first failure?").
-   *
-   * rc.9 PR-10: stubbed to return [] until PR-12 rebuilds the
-   * operator diagnostic surface on top of the substrate outbox.
-   * The substrate is now driving retries durably and transparently;
-   * operators who need raw state can inspect the
-   * `protocol_outbox` SQLite table directly in the interim.
+   * Join approvals that wait in the messenger's outbox, of the graphs whose
+   * join requests the caller may list ({@link listPendingJoinRequests}).
    */
-  listPendingJoinApprovalRetries(this: DKGAgent): JoinApprovalRetryEntry[] {
-    return [];
+  async listPendingJoinApprovalRetries(
+    this: DKGAgent,
+    callerAgentAddress?: string,
+  ): Promise<JoinApprovalRetryEntry[]> {
+    const own = new Map<string, boolean>();
+    const entries: JoinApprovalRetryEntry[] = [];
+    for (const entry of this.messenger ? listQueuedJoinApprovals(this.messenger) : []) {
+      let isOwn = own.get(entry.contextGraphId);
+      if (isOwn === undefined) {
+        const owner = await this.getContextGraphOwner(entry.contextGraphId);
+        isOwn = owner !== null && this.isCallerOrNodeOwner(owner, callerAgentAddress);
+        own.set(entry.contextGraphId, isOwn);
+      }
+      if (isOwn) entries.push(entry);
+    }
+    return entries;
   }
 
   /**
@@ -3137,6 +3128,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       // replaces the deleted in-memory JoinApprovalRetryQueue. Note
       // queued counts as "not delivered now" so the caller can log
       // the failure; the substrate keeps trying behind the scenes.
+      const sentAt = Date.now();
       const sendResult = await this.messenger.sendReliable(
         targetPeerId,
         PROTOCOL_JOIN_REQUEST,
@@ -3156,6 +3148,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       // The join request is finalised now — forget the origin peer so
       // the map doesn't grow unbounded over the curator's lifetime.
       this.joinRequestOriginPeers.delete(originKey);
+      noteJoinMessageDelivered(this.messenger, payloadBytes, sentAt);
       return { delivered: true, peerId: targetPeerId, error: null };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -3243,6 +3236,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       curatorPeerId,
       { automatic: options.automatic === true && (previousRequesterState === null || previousRequesterState.automatic === true) },
     );
+    const forgetIntent = await this.rememberJoinIntent(contextGraphId, delegation.agentAddress, previousRequesterState);
     let acceptedForDelivery = false;
     try {
     const payload = JSON.stringify({ contextGraphId, delegation, agentName, requestGeneration });
@@ -3360,11 +3354,11 @@ export class JoinRequestMethods extends DKGAgentBase {
     } finally {
       if (!acceptedForDelivery) {
         await this.restoreRequesterJoinStateAfterFailedForward(
-          contextGraphId,
-          delegation.agentAddress,
-          requestGeneration,
-          previousRequesterState,
-        );
+          contextGraphId, delegation.agentAddress, requestGeneration, previousRequesterState,
+        ).then((restored) => (restored ? forgetIntent() : undefined)).catch(async (error: unknown) => {
+          await forgetIntent(true);
+          throw error;
+        });
       }
     }
   }
