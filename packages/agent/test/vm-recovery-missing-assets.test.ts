@@ -269,8 +269,8 @@ describe('an asset that no peer has', () => {
     net.connected.add(home); net.unready.delete(home);
     await net.runUntil(5 * HOUR + 10 * MINUTE);
     expect([...net.recovered]).toEqual([own]);
-    // Once an hour for each peer at most.
-    expect(read.mock.calls.length).toBeLessThanOrEqual(PEERS.length * 5);
+    // Every five minutes for each peer without a profile at most.
+    expect(read.mock.calls.length).toBeLessThanOrEqual(PEERS.length * 5 * 12);
   }, 60_000);
 
   it.each([[0, 1], [1, 0]])('is fetched when the holder breaks off for another asset each time (asset %i)', async (broken, wanted) => {
@@ -597,6 +597,20 @@ describe('the memory of missing assets', () => {
     expect(toHolder()).toHaveLength(1);
   });
 
+  it('lets the turns of authors go round among their peers, also when one is listed as author of nearly all assets', () => {
+    const agents = new Map([['many', new Set(['0xcc'])], ['home', new Set(['0xaa'])]]), peers = ['a', 'many', 'home'];
+    const assets = new VmRecoveryMissingAssets({ now: () => clock.now, agentsOnPeer: (peerId) => agents.get(peerId) ?? new Set() });
+    const all = Array.from({ length: 200 }, (_, ordinal) => ({ ...target(ordinal), ual: `did:dkg:base:8453/${ordinal >= 198 ? '0xaa' : '0xcc'}/${ordinal}` }));
+    for (const asset of all) missing(assets, 4 * HOUR, asset, ['a']);
+    clock.now = 4 * HOUR + 1;
+    // Two of the four turns are for authors: one for each of the two peers.
+    const first = planned(assets, peers, all); expect(first).toHaveLength(4);
+    expect(first).toContain('198 home'); expect(first).toContain('0 many');
+    for (const question of first) { const [ordinal, peerId] = question.split(' '); ask(assets, all[Number(ordinal)], peerId); }
+    clock.now += MINUTE;
+    expect(planned(assets, peers, all)).toContain('199 home');
+  });
+
   it('asks a peer that has every second asset for each of them once in a delivery, and again only without an answer', () => {
     const assets = memory(), peers = ['a', 'b'], left = new Set(Array.from({ length: 80 }, (_, ordinal) => ordinal)), count = new Map<number, number>();
     for (const ordinal of left) missing(assets, 4 * HOUR, target(ordinal), peers);
@@ -757,16 +771,25 @@ describe('the agents on a peer', () => {
     return { agents, clock, state, asked };
   }
 
-  it('are all of them, read once an hour in the background, also when there is none', async () => {
-    const { agents, clock, asked } = lookup(async (peerId) => peerId === 'two' ? ['0xAA', '0xbb'] : []);
-    expect([...agents.of('two'), ...agents.of('none')]).toEqual([]);
+  it('are all of them, read once an hour in the background', async () => {
+    const { agents, clock, asked } = lookup(async (peerId) => peerId === 'two' ? ['0xAA', '0xbb'] : ['0xcc']);
+    expect([...agents.of('two'), ...agents.of('one')]).toEqual([]);
     await settled();
     expect([...agents.of('two')]).toEqual(['0xaa', '0xbb']);
-    clock.now = PEER_AGENTS_READ_AGAIN_MS - 1; agents.of('two'); agents.of('none'); await settled();
-    expect(asked).toEqual(['two', 'none']);
+    clock.now = PEER_AGENTS_READ_AGAIN_MS - 1; agents.of('two'); agents.of('one'); await settled();
+    expect(asked).toEqual(['two', 'one']);
     // What was known stays while it is read again.
-    clock.now += 1; expect(agents.of('two').size).toBe(2); agents.of('none'); await settled();
-    expect(asked).toEqual(['two', 'none', 'two', 'none']);
+    clock.now += 1; expect(agents.of('two').size).toBe(2); agents.of('one'); await settled();
+    expect(asked).toEqual(['two', 'one', 'two', 'one']);
+  });
+
+  it('are read again some minutes after there was none, because a profile can come after the connection', async () => {
+    let profile: string[] = [];
+    const { agents, clock, asked } = lookup(async () => profile);
+    agents.of('a'); await settled(); expect(agents.of('a').size).toBe(0);
+    profile = ['0xaa']; clock.now = PEER_AGENTS_RETRY_MS - 1; agents.of('a'); await settled(); expect(asked).toHaveLength(1);
+    clock.now += 1; agents.of('a'); await settled(); expect([...agents.of('a')]).toEqual(['0xaa']);
+    clock.now += PEER_AGENTS_READ_AGAIN_MS - 1; agents.of('a'); await settled(); expect(asked).toHaveLength(2);
   });
 
   it('are read again some minutes after a failed read, and not after the node has closed', async () => {

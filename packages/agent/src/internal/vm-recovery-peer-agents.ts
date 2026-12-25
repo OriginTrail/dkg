@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import { withDefaultStoreWorkPriority } from '@origintrail-official/dkg-storage';
 
-/** A peer's agents are read again after this time, also when it had none. */
+/** A peer's agents are read again after this time. */
 export const PEER_AGENTS_READ_AGAIN_MS = 60 * 60_000;
-/** And after this time when the read failed. */
+/** And after this time when the read failed or found none: a profile can arrive some minutes after the connection. */
 export const PEER_AGENTS_RETRY_MS = 5 * 60_000;
 /** Peers remembered. There is no read for one beyond that until another one is due to be read again. */
 export const PEER_AGENTS_MAX_PEERS = 256;
@@ -39,6 +39,7 @@ export class VmRecoveryPeerAgents {
       if (closed()) return;
       const agents = await withDefaultStoreWorkPriority('background', () => read(peerId, AbortSignal.timeout(READ_TIMEOUT_MS)));
       entry.agents = new Set(agents.map((address) => address.toLowerCase()));
+      if (agents.length === 0) entry.readAgainAt = now() + PEER_AGENTS_RETRY_MS;
     }).catch(() => { entry.readAgainAt = now() + PEER_AGENTS_RETRY_MS; });
     return entry.agents;
   }
