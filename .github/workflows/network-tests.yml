@@ -108,6 +108,9 @@ jobs:
         run: pnpm run build:packages
         env:
           DKG_SKIP_EVM_BUILD: "1"
+      # build:packages leaves it out; the suite node-ui-smoke asks a node for it.
+      - name: Build the dashboard that a node serves
+        run: pnpm --filter @origintrail-official/dkg-node-ui run build:ui
       - name: Compile the contracts for the devnet
         run: pnpm --filter @origintrail-official/dkg-evm-module exec hardhat compile --config hardhat.devnet.config.ts
       - name: Package the build
