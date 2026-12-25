@@ -23,6 +23,14 @@ function observation(reply, settling = false) {
   return result;
 }
 
+// The route answers within two seconds or says that it ran out of time. Finding out who may read a graph can
+// need chain requests, and those wait in the node's own request limit, which other work shares. So on a busy
+// network a question can run out of time although nothing is wrong with the graph's authority.
+const ranOutOfTime = reply => reply.status === 503 && reply.body?.code === 'QUERY_DEADLINE_EXCEEDED' && reply.body.retryable === true;
+
+/** What a node answered, for the message of a failed check. */
+const answered = reply => `HTTP ${reply.status}${typeof reply.body?.code === 'string' ? ` ${reply.body.code}` : ''}`;
+
 /** A node owns its serial requests; up to four independent nodes progress together. */
 async function mapNodes(nodes, check) {
   const results = [];
@@ -49,7 +57,7 @@ export async function captureAuthorityTargets(request, nodes = [1, 2, 3, 4]) {
     for (const id of ids) {
       const read = await request(node, '/api/query/bounded', probe(id));
       if (read.status === 403 && read.body?.code === 'QUERY_ACCESS_DENIED') continue;
-      if (observation(read).outcome !== 'PASS') throw new Error(`node ${node}: registered graph ${id} has no readable authority before rotation (HTTP ${read.status})`);
+      if (observation(read).outcome !== 'PASS') throw new Error(`node ${node}: registered graph ${id} has no readable authority before rotation (${answered(read)})`);
       targets.push({ node, id });
     }
     if (targets.length === 0) throw new Error(`node ${node}: no readable registered graph to verify`);
@@ -57,9 +65,15 @@ export async function captureAuthorityTargets(request, nodes = [1, 2, 3, 4]) {
   })).flat();
 }
 
-/** Check through the delayed-failure window. Only a brief, typed authority wait may settle. */
+// After a failed authority read the node pauses further reads and answers 503 until the
+// pause ends: 60 s, plus or minus 20%, so up to 72 s (rpcCircuitBaseBackoffMs and
+// rpcCircuitJitterRatio in packages/agent/src/rfc64/catalog-authority-config-v1.ts).
+// The probe waits that long and a margin.
+const SETTLE_MS = 90_000;
+
+/** Check through the delayed-failure window. Only a typed "ask again", early on, may settle. */
 export async function observeAuthorityTargets(targets, request, {
-  now = () => performance.now(), sleep = wait, durationMs = 180_000, settleMs = 30_000, intervalMs = 5_000,
+  now = () => performance.now(), sleep = wait, durationMs = 180_000, settleMs = SETTLE_MS, intervalMs = 5_000,
 } = {}) {
   if (!Array.isArray(targets) || targets.length === 0
     || targets.some(target => !Number.isInteger(target.node) || target.node < 1 || typeof target.id !== 'string')) {
@@ -76,9 +90,9 @@ export async function observeAuthorityTargets(targets, request, {
       const results = [];
       for (const { node, id } of group) {
         const reply = await request(node, '/api/query/bounded', probe(id));
-        const result = observation(reply, true);
+        const result = ranOutOfTime(reply) ? { outcome: 'SETTLING' } : observation(reply, true);
         if (result.outcome !== 'PASS' && (result.outcome !== 'SETTLING' || now() - start >= settleMs)) {
-          throw new Error(`node ${node}: registered graph ${id} lost readable authority after rotation (HTTP ${reply.status})`);
+          throw new Error(`node ${node}: registered graph ${id} lost readable authority after rotation (${answered(reply)}, ${Math.round((now() - start) / 1000)} s after the first question)`);
         }
         results.push(result);
       }
