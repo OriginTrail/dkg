@@ -1,0 +1,21 @@
+{
+  // Type check of the devnet suites and what they share: pnpm typecheck:devnet:suites, after a build, because the
+  // suites import the packages' dist. The rfc64-* and issue-2052 folders have a tsconfig.json of their own:
+  // pnpm typecheck:devnet:harnesses.
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": false,
+    "rootDir": "..",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
+    "types": ["node"],
+    // The suites read the nodes' databases with this package; its types are installed in packages/node-store.
+    "paths": { "better-sqlite3": ["../packages/node-store/node_modules/@types/better-sqlite3"] }
+  },
+  "include": ["*/*.ts"],
+  "exclude": ["rfc64-*", "issue-2052-system-records"]
+}

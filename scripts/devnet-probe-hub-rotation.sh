@@ -1,154 +1,99 @@
 #!/usr/bin/env bash
 #
-# rc.12 probe — hub-rotation auto-recovery (PR #689, commit dd8a404a +
-# follow-ups in evm-adapter.ts close hub rotation listener gaps).
+# Probe: a contract gets a new address in the Hub, and back.
 #
-# Observability-grade probe: verifies that
-#   1. `hubRotationListenerStarted = true` log appears at chain-adapter
-#      boot (proves the listener was wired);
-#   2. all nodes survive a Hub `setContractAddress` event without dropping
-#      the chain connection (`hub-rotation: reloaded`-style log lines);
-#   3. /api/status keeps returning the same chainId after the rotation
-#      (proves the adapter swapped contracts in-place rather than dying);
-#   4. the same readable registered graphs retain authority through a 180s window.
+#   1. KnowledgeAssetsLifecycle, the contract every publish is sent to and every
+#      storage ACK is signed for, gets a second copy at a new address, as a
+#      redeploy does (scripts/lib/qa/hub-rotation-contract.mjs).
+#   2. Without a restart, a node publishes through the new address. That takes
+#      the publisher and a quorum of Cores that have all noticed the change.
+#      What it shared for the new address before that is published as well: a
+#      share is sealed for one address, and once the Hub has given that up, the
+#      share holds up its author's list until it expires or is shared again.
+#   3. The Hub gets the original address back, and lists every contract as it
+#      did before.
+#   4. The registered graphs the nodes could read before the first change stay
+#      readable for 180 s after the second (hub-rotation-authority.mjs).
+#   5. A node publishes through the original address again.
+#   6. What those nodes share now still reaches the others. The chain refused
+#      every publish that went to an address the Hub had just given up, and an
+#      asset whose publish was refused must not hold up its author's list.
 #
-# This does NOT exhaustively test the rotation behavior (that's the
-# evm-adapter-hub-rotation.e2e.test.ts unit suite). It's a runtime
-# smoke that ensures the code paths land cleanly on a real devnet.
+# Whatever happens in between, the original address is put back at the end.
 
-set -u
+set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
-HARDHAT_PORT="${HARDHAT_PORT:-8545}"
+export DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
+export HARDHAT_PORT="${HARDHAT_PORT:-8545}"
 API_PORT_BASE="${API_PORT_BASE:-9201}"
-AUTH_TOKEN=$(grep -v '^#' "$DEVNET_DIR/node1/auth.token" 2>/dev/null | head -1 || echo "")
-AUTH_HEADER="Authorization: Bearer $AUTH_TOKEN"
-AUTHORITY_STATE=$(mktemp "${TMPDIR:-/tmp}/dkg-hub-authority.XXXXXX") || exit 1
-trap 'rm -f "$AUTHORITY_STATE"' EXIT
 AUTHORITY_PROBE="$REPO_ROOT/scripts/lib/qa/hub-rotation-authority.mjs"
+CONTRACT_PROBE="$REPO_ROOT/scripts/lib/qa/hub-rotation-contract.mjs"
+# A node asks the Hub every 30 s and confirms a change with a second read 31 s
+# later. Three times that covers a publish that began in between.
+NOTICE_SEC=180
+STATE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/dkg-hub-rotation.XXXXXX") || exit 1
+ROTATION_STATE="$STATE_DIR/contracts.json"
+AUTHORITY_STATE="$STATE_DIR/authority.json"
 
 PASS=0
 FAIL=0
-declare -a FAILURES
+FAILURES=()
 
 ok()   { PASS=$((PASS+1)); echo "  PASS: $*"; }
 fail() { FAIL=$((FAIL+1)); FAILURES+=("$*"); echo "  FAIL: $*"; }
-
-echo "=== Probe: hub-rotation auto-recovery (PR #689) ==="
-
-# --- 1. Chain adapter connected (proves listener was wired during connect) ---
-# The EVMChainAdapter wires the hub-rotation listener inside connect()
-# but logs sparingly under healthy conditions. We use indirect proxies:
-#   (a) on-chain identity exists on the node (proves connect() ran);
-#   (b) /api/identity reports hasIdentity=true OR /api/status shows
-#       chain.chainId for core nodes.
-echo ""
-echo "--- 1. Chain adapter alive on each core node (hub rotation listener wired during connect) ---"
-for n in 1 2 3 4; do
-  api_port=$((API_PORT_BASE + n - 1))
-  ident=$(curl -sf -H "$AUTH_HEADER" "http://127.0.0.1:$api_port/api/identity" 2>/dev/null || echo '{}')
-  hasid=$(echo "$ident" | python3 -c "import sys,json;d=json.load(sys.stdin);print(1 if d.get('hasIdentity') else 0)" 2>/dev/null || echo 0)
-  if [ "$hasid" = "1" ]; then
-    ok "node $n: hasIdentity=true (chain adapter connected, hub listener wired)"
-  else
-    fail "node $n: no on-chain identity — chain adapter may not have connected"
+restore() { node "$CONTRACT_PROBE" restore "$DEVNET_DIR" "$ROTATION_STATE"; }
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  if [ -f "$ROTATION_STATE" ] && ! restore > /dev/null; then
+    echo "  FAIL: the Hub could not be put back as it was"
+    rc=1
   fi
-done
+  rm -rf "$STATE_DIR"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# --- 2. Trigger a benign Hub setContractAddress and confirm nodes survive ---
-echo ""
-echo "--- 2. Surviving a Hub.setContractAddress event ---"
-HUB_ADDR=$(cat "$DEVNET_DIR/hardhat/hub_address" 2>/dev/null || echo "")
-if [ -z "$HUB_ADDR" ]; then
-  fail "Could not read Hub address from $DEVNET_DIR/hardhat/hub_address"
+# publish_to <node> <address>: the node publishes a new asset through that contract, and what it shared for it before.
+publish_to() {
+  if node "$REPO_ROOT/scripts/lib/devnet-publish-one.mjs" "$1" hub-rotation --within "$NOTICE_SEC" --to "$2" --settle 2>&1 | sed 's/^/  /'; then
+    ok "node $1 published through $2"
+  else
+    fail "node $1 did not publish through $2 within ${NOTICE_SEC}s"
+  fi
+}
+
+echo "=== Probe: a contract gets a new address in the Hub ==="
+
+if ! node "$AUTHORITY_PROBE" capture "$DEVNET_DIR" "$API_PORT_BASE" "$AUTHORITY_STATE"; then
+  fail "could not establish which registered graphs are readable before the rotation"
+elif ! COPY=$(node "$CONTRACT_PROBE" rotate "$DEVNET_DIR" "$ROTATION_STATE"); then
+  fail "KnowledgeAssetsLifecycle did not get a new address"
 else
-  ok "Hub address: $HUB_ADDR"
-
-  # Pull pre-rotation chainId from each node so we can confirm post-rotation parity.
-  declare -a PRE_CHAIN
-  for n in 1 2 3 4; do
-    cid=$(curl -sf -H "$AUTH_HEADER" "http://127.0.0.1:$((API_PORT_BASE + n - 1))/api/status" 2>/dev/null \
-      | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('chain',{}).get('chainId') or d.get('chainId') or '?')" 2>/dev/null || echo "?")
-    PRE_CHAIN[n]="$cid"
-  done
-
-  AUTHORITY_CAPTURED=false
-  if node "$AUTHORITY_PROBE" capture "$DEVNET_DIR" "$API_PORT_BASE" "$AUTHORITY_STATE"; then
-    AUTHORITY_CAPTURED=true
-    ok "registered graph authority captured before rotation"
-  else
-    fail "could not establish pre-rotation registered authority"
-  fi
-
-  # Read current Hub admin (Hardhat deployer = account 0) and call
-  # setContractAddress with the EXISTING address — a no-op that still
-  # emits ContractAddressSet, exercising the listener without breaking
-  # state. Devnet-safe.
-  cd "$REPO_ROOT/packages/evm-module" && node -e "
-    const { ethers } = require('ethers');
-    const fs = require('fs');
-    (async () => {
-      const p = new ethers.JsonRpcProvider('http://127.0.0.1:$HARDHAT_PORT');
-      const signer = await p.getSigner(0);
-      const hubAbi = [
-        'function getContractAddress(string) view returns (address)',
-        'function setContractAddress(string,address)',
-      ];
-      const hub = new ethers.Contract('$HUB_ADDR', hubAbi, signer);
-      const targetName = 'Token';
-      const addr = await hub.getContractAddress(targetName);
-      console.log('current ' + targetName + ' = ' + addr);
-      const tx = await hub.setContractAddress(targetName, addr);
-      const rcpt = await tx.wait();
-      console.log('setContractAddress noop tx mined block=' + rcpt.blockNumber);
-    })().catch(e => { console.error('hub-rotation probe tx failed: ' + e.message); process.exit(1); });
-  " 2>&1 | sed 's/^/  /'
-  rc=${PIPESTATUS[0]}
-  if [ "$rc" -ne 0 ]; then
-    fail "hub setContractAddress(Token, <self>) reverted (exit=$rc)"
-  else
-    ok "hub setContractAddress(Token, <self>) succeeded"
-  fi
-
-  # Give the listener up to 10s to observe the event.
-  sleep 10
-
-  # Post-rotation chainId parity check + node liveness.
-  for n in 1 2 3 4; do
-    cid=$(curl -sf -H "$AUTH_HEADER" "http://127.0.0.1:$((API_PORT_BASE + n - 1))/api/status" 2>/dev/null \
-      | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('chain',{}).get('chainId') or d.get('chainId') or '?')" 2>/dev/null || echo "DOWN")
-    if [ "$cid" = "DOWN" ]; then
-      fail "node $n: /api/status unreachable after hub rotation event"
-    elif [ "$cid" = "${PRE_CHAIN[n]}" ]; then
-      ok "node $n: chain still alive, chainId=$cid (pre=${PRE_CHAIN[n]})"
-    else
-      fail "node $n: chainId drift after rotation (pre=${PRE_CHAIN[n]}, post=$cid)"
-    fi
-  done
-  if [ "$AUTHORITY_CAPTURED" = true ]; then
+  ok "KnowledgeAssetsLifecycle has a new address in the Hub: $COPY"
+  publish_to 1 "$COPY"
+  publish_to 2 "$COPY"
+  if ORIGINAL=$(restore); then
+    ok "the Hub lists every contract as it did before, KnowledgeAssetsLifecycle at $ORIGINAL"
     if node "$AUTHORITY_PROBE" observe "$DEVNET_DIR" "$API_PORT_BASE" "$AUTHORITY_STATE"; then
-      ok "registered graph authority survived the delayed rotation window"
+      ok "registered graphs stayed readable after the rotation"
     else
-      fail "registered graph authority was lost after Hub rotation"
+      fail "a registered graph was not readable after the rotation"
     fi
+    publish_to 1 "$ORIGINAL"
+    publish_to 2 "$ORIGINAL"
+    if node "$REPO_ROOT/scripts/lib/qa/share-arrives.mjs" 1 2; then
+      ok "what nodes 1 and 2 share after the refused publishes reaches the other nodes"
+    else
+      fail "a share of node 1 or 2 did not reach every other node"
+    fi
+  else
+    fail "the Hub is not as it was before the rotation"
   fi
 fi
-
-# --- 3. Rotation log signal (best-effort, never fails) ---
-echo ""
-echo "--- 3. Rotation event observed in node logs (best-effort) ---"
-for n in 1 2 3 4; do
-  if tail -200 "$DEVNET_DIR/node${n}/daemon.log" 2>/dev/null \
-    | grep -qiE "ContractAddressSet|hub.{0,5}rotat|contracts.{0,5}reload|rebuilding.{0,5}hub"; then
-    ok "node $n: rotation event observed in last 200 log lines"
-  else
-    # Listener may suppress no-op rotations (same-address). #2 already
-    # proved the cluster survived the event, which is the real assertion.
-    echo "  INFO: node $n: no explicit rotation log (no-op rotation likely deduped)"
-    PASS=$((PASS+1))
-  fi
-done
 
 echo ""
 echo "=== Probe summary: PASS=$PASS FAIL=$FAIL ==="
@@ -156,4 +101,3 @@ if [ "$FAIL" -gt 0 ]; then
   for f in "${FAILURES[@]}"; do echo "  - $f"; done
   exit 1
 fi
-exit 0

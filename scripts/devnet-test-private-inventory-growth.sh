@@ -43,8 +43,10 @@
 # root, and every shared asset must have its row, under the share operation its
 # share answered.
 #
-# It prints the time of every share, so a run can be compared with an earlier
-# one. It always restarts the node with its normal settings at the end. The
+# The median share after the restart may take at most five times the median
+# before it (or PRIVATE_INVENTORY_SHARE_FLOOR_MS, default 5000, when that is
+# more: small times vary too much for a ratio). The larger inventory and the
+# restart together have at most doubled it so far. It always restarts the node with its normal settings at the end. The
 # context graph stays, like any other test context graph.
 #
 # Exit codes (a run that exercised nothing never looks like a pass):
@@ -52,7 +54,8 @@
 #
 # Env knobs: DEVNET_DIR, API_PORT_BASE, PRIVATE_INVENTORY_NODE,
 #   PRIVATE_INVENTORY_FROM_BYTES, PRIVATE_INVENTORY_SHARES,
-#   PRIVATE_INVENTORY_AFTER_RESTART, PRIVATE_INVENTORY_HANDOFF_TIMEOUT.
+#   PRIVATE_INVENTORY_AFTER_RESTART, PRIVATE_INVENTORY_HANDOFF_TIMEOUT,
+#   PRIVATE_INVENTORY_SHARE_FLOOR_MS.
 #
 # Run standalone, against a running devnet: scripts/devnet-test-private-inventory-growth.sh
 set -euo pipefail
@@ -232,6 +235,9 @@ summary() {
     { t[NR] = $1 } END { if (NR) printf "[private-inventory] %s: %d shares, p50 %d ms, max %d ms\n", label, NR, t[int((NR + 1) / 2)], t[NR] }'
 }
 
+# median <first index> <count>: the median of that many share times, in ms.
+median() { printf '%s\n' "${SHARE_TIMES[@]:$1:$2}" | sort -n | awk '{ t[NR] = $1 } END { print t[int((NR + 1) / 2)] }'; }
+
 # inventory_check: read-only, by scripts/devnet-private-inventory-check.mjs. The
 # context graph's paged inventory belongs to the node's agent, its stored head
 # passes the node's own head check and counts exactly the assets shared so far,
@@ -276,6 +282,11 @@ say "step 2: restarting node${TARGET} and sharing ${AFTER_RESTART} more"
 restart_node "$FROM_BYTES" || fail "node${TARGET} did not come back after the restart"
 for n in $(seq $((SHARES + 1)) $((SHARES + AFTER_RESTART))); do share "$n"; done
 summary "after the restart" "$SHARES"
+median_before="$(median 0 "$SHARES")"; median_after="$(median "$SHARES" "$AFTER_RESTART")"
+limit=$((median_before * 5)); floor="${PRIVATE_INVENTORY_SHARE_FLOOR_MS:-5000}"
+[ "$limit" -ge "$floor" ] || limit="$floor"
+[ "$median_after" -le "$limit" ] \
+  || fail "a share after the restart takes ${median_after} ms (median), ${median_before} ms before it; at most ${limit} ms were expected"
 wait_owed "step 2"
 [ "$(paged_inventories)" = "$after" ] || fail "the paged inventories changed across the restart"
 inventory_check

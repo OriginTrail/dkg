@@ -51,16 +51,17 @@ async function mapNodes(nodes, check) {
 // After a failed authority read the node pauses further reads and answers 503 until the
 // pause ends: 60 s, plus or minus 20%, so up to 72 s (rpcCircuitBaseBackoffMs and
 // rpcCircuitJitterRatio in packages/agent/src/rfc64/catalog-authority-config-v1.ts).
-// The probe waits that long and a margin.
+// The probe waits that long and a margin, for each node from its first answer that asks for
+// another try: a pause can begin at any moment, not only with the probe's first question.
 const SETTLE_MS = 90_000;
 
 /** Pin the same registered, readable graphs before rotation; later disappearance is not success. */
 export async function captureAuthorityTargets(request, nodes = [1, 2, 3, 4], {
   now = () => performance.now(), sleep = wait, settleMs = SETTLE_MS, intervalMs = 5_000,
 } = {}) {
-  const start = now();
   return (await mapNodes(nodes, async node => {
     const targets = [];
+    let askedAgainSince;
     const reply = await request(node, '/api/context-graph/list');
     const listing = readListing(reply.status, JSON.stringify(reply.body));
     if (!listing.ok) throw new Error(`node ${node}: cannot establish registered graphs (${listing.reason})`);
@@ -69,7 +70,9 @@ export async function captureAuthorityTargets(request, nodes = [1, 2, 3, 4], {
     for (const id of ids) {
       let read = await request(node, '/api/query/bounded', probe(id));
       // A network that other suites used just before can still be in such a pause.
-      while (asksAgain(read) && now() - start < settleMs) {
+      while (asksAgain(read)) {
+        askedAgainSince ??= now();
+        if (now() - askedAgainSince >= settleMs) break;
         await sleep(intervalMs);
         read = await request(node, '/api/query/bounded', probe(id));
       }
@@ -83,7 +86,8 @@ export async function captureAuthorityTargets(request, nodes = [1, 2, 3, 4], {
 }
 
 /**
- * Check through the delayed-failure window. Only a typed "ask again", early on, may settle.
+ * Check through the delayed-failure window. Only a typed "ask again" may settle, and once for each
+ * node: it has to begin early on, and be over `settleMs` later.
  * Returns how long after the first question the last such answer came, in milliseconds (0: none did).
  */
 export async function observeAuthorityTargets(targets, request, {
@@ -99,6 +103,7 @@ export async function observeAuthorityTargets(targets, request, {
     group.push(target); byNode.set(target.node, group);
   }
   const start = now();
+  const askedAgainSince = new Map();
   let lastAskedAgainAt = 0;
   for (;;) {
     const outcomes = (await mapNodes([...byNode.values()], async group => {
@@ -106,8 +111,12 @@ export async function observeAuthorityTargets(targets, request, {
       for (const { node, id } of group) {
         const reply = await request(node, '/api/query/bounded', probe(id));
         const result = asksAgain(reply) ? { outcome: 'SETTLING' } : observation(reply, true);
-        if (result.outcome === 'SETTLING') lastAskedAgainAt = Math.max(lastAskedAgainAt, now() - start, 1);
-        if (result.outcome !== 'PASS' && (result.outcome !== 'SETTLING' || now() - start >= settleMs)) {
+        if (result.outcome === 'SETTLING') {
+          lastAskedAgainAt = Math.max(lastAskedAgainAt, now() - start, 1);
+          if (!askedAgainSince.has(node) && now() - start < settleMs) askedAgainSince.set(node, now());
+        }
+        const settling = result.outcome === 'SETTLING' && askedAgainSince.has(node) && now() - askedAgainSince.get(node) < settleMs;
+        if (result.outcome !== 'PASS' && !settling) {
           throw new Error(`node ${node}: registered graph ${id} lost readable authority after rotation (${answered(reply)}, ${Math.round((now() - start) / 1000)} s after the first question)`);
         }
         results.push(result);
