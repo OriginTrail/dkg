@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync, unlinkSync, symlinkSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, rmSync, statSync, writeFileSync, readFileSync, readdirSync, existsSync, unlinkSync, symlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -200,6 +200,74 @@ describe('mergeOpenClawConfig', () => {
     const files = readdirSync(testDir);
     const backups = files.filter((f: string) => f.startsWith('openclaw.json.bak.'));
     expect(backups.length).toBeGreaterThanOrEqual(1);
+  });
+
+  // openclaw.json can hold a gateway token.
+  describe('file permissions', () => {
+    // Modes mean nothing on Windows.
+    const expectMode = (path: string, mode: number) => {
+      if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(mode);
+    };
+    const backupsIn = (dir: string) => readdirSync(dir)
+      .filter((f: string) => f.startsWith('openclaw.json.bak.')).map((f: string) => join(dir, f));
+
+    it.each([['0600', 0o600], ['0640', 0o640], ['0644', 0o644]])('connect and disconnect keep mode %s on the config and on both backups', (_octal, mode) => {
+      const configPath = join(testDir, 'openclaw.json');
+      writeFileSync(configPath, JSON.stringify({ gateway: { auth: { token: 'fixture' } }, plugins: {} }));
+      chmodSync(configPath, mode);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+
+      try {
+        mergeOpenClawConfig(configPath, '/path/to/adapter', defaultEntryConfig, defaultInstalledWorkspace);
+        expectMode(configPath, mode);
+        clock.mockReturnValue(1_700_000_000_001);
+        unmergeOpenClawConfig(configPath);
+      } finally {
+        clock.mockRestore();
+      }
+
+      expectMode(configPath, mode);
+      const backups = backupsIn(testDir);
+      expect(backups).toHaveLength(2);
+      for (const backup of backups) expectMode(backup, mode);
+    });
+
+    it('keeps a symlinked config a link and gives the backup the mode of the file behind it', () => {
+      const target = join(testDir, 'dotfiles.json');
+      const configPath = join(testDir, 'openclaw.json');
+      const original = JSON.stringify({ gateway: { auth: { token: 'fixture' } }, plugins: {} });
+      writeFileSync(target, original);
+      chmodSync(target, 0o600);
+      symlinkSync(target, configPath);
+
+      mergeOpenClawConfig(configPath, '/path/to/adapter', defaultEntryConfig, defaultInstalledWorkspace);
+
+      expect(lstatSync(configPath).isSymbolicLink()).toBe(true);
+      expectMode(target, 0o600);
+      const [backup] = backupsIn(testDir);
+      expect(readFileSync(backup, 'utf-8')).toBe(original);
+      expectMode(backup, 0o600);
+    });
+
+    it('does not reuse the wider mode of a file that is already at the backup path', () => {
+      const configPath = join(testDir, 'openclaw.json');
+      writeFileSync(configPath, JSON.stringify({ plugins: {} }));
+      chmodSync(configPath, 0o600);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+      writeFileSync(`${configPath}.bak.1700000000000`, 'older');
+      chmodSync(`${configPath}.bak.1700000000000`, 0o644);
+
+      try {
+        mergeOpenClawConfig(configPath, '/path/to/adapter', defaultEntryConfig, defaultInstalledWorkspace);
+      } finally {
+        clock.mockRestore();
+      }
+
+      const backups = backupsIn(testDir);
+      expect(backups).toHaveLength(1);
+      expect(readFileSync(backups[0], 'utf-8')).toBe(JSON.stringify({ plugins: {} }));
+      expectMode(backups[0], 0o600);
+    });
   });
 
   it('normalizes Windows backslashes in adapter path', () => {
