@@ -17,10 +17,13 @@ import { readLocalAgentSubscriptionAdmission } from './context-graph-subscriptio
  * it). Writes add to a draft, so a sealed version is first reopened and its
  * draft discarded, then the whole offer written anew. A published version is
  * reopened empty: the new offer replaces all of it, so a published copy that
- * no longer matches its seal never keeps an offer from being renewed.
+ * no longer matches its seal never keeps an offer from being renewed. An offer
+ * whose publish was confirmed while the node stopped is marked as published
+ * first.
  */
 async function stageOfferAsset(agent: DKGAgent, contextGraphId: string, name: string, quads: OfferQuad[]): Promise<void> {
-  const state = (await agent.assertion.history(contextGraphId, name))?.state;
+  let state = (await agent.assertion.history(contextGraphId, name))?.state;
+  if (state === 'promoted' && await agent.finishConfirmedPublish(contextGraphId, name)) state = 'published';
   if (state === 'promoted') await agent.assertion.pullFrom(contextGraphId, name, 'swm', { onConflict: 'replace' });
   if (state === 'published' || state === 'finalized') await agent.assertion.reopenEmpty(contextGraphId, name);
   if (state !== undefined && state !== 'discarded') await agent.assertion.discard(contextGraphId, name);

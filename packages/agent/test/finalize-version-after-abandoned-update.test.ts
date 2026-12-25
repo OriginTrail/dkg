@@ -310,6 +310,34 @@ describe('GH#2958 finalize numbers a draft of a published KA from the confirmed 
     });
   });
 
+  describe('when a stopped node left the draft without its version counter', () => {
+    async function draftWithoutCounter(record: { status?: string } = {}) {
+      const { agent, store } = await publishedKa(record);
+      await agent.assertion.pullFrom(CG, NAME, 'vm', { onConflict: 'replace' });
+      await draft(agent, 'B');
+      await store.deleteByPattern({
+        graph: contextGraphMetaUri(CG), subject: assertionLifecycleUri(CG, AUTHOR, NAME), predicate: `${DKG}assertionVersion`,
+      });
+      expect(await lifecycleVersions(store)).toEqual([]);
+      return { agent, store };
+    }
+
+    it('numbers it confirmed + 1 and writes the counter again', async () => {
+      const { agent, store } = await draftWithoutCounter();
+      expect((await finalize(agent)).assertionVersion).toBe('2');
+      expect(await lifecycleVersions(store)).toEqual(['2']);
+    });
+
+    it('refuses it when the confirmed record cannot answer either, and keeps the draft unsealed', async () => {
+      const { agent, store } = await draftWithoutCounter({ status: 'tentative' });
+      const before = await agent.publisher.assertionQuery(CG, NAME, AUTHOR);
+      await expect(finalize(agent)).rejects.toThrow('is missing its assertion version');
+      expect(await lifecycleVersions(store)).toEqual([]);
+      expect(await agent.publisher.assertionQuery(CG, NAME, AUTHOR)).toEqual(before);
+      await draft(agent, 'C'); // not sealed: it still takes content
+    });
+  });
+
   it('a store failure while reading the confirmed record fails the finalize and writes nothing', async () => {
     const { store, agent, sealA } = await publishedKa();
     const sealB = await editAndFinalize(agent, 'B');
