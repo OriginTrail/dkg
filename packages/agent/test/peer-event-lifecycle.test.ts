@@ -225,7 +225,7 @@ describe('DKGAgent peer lifecycle integration', () => {
       f.agent.beginShutdown();
       f.state.session.markSkipped(f.peerId);
       f.dispatchUpdate();
-      f.dispatchOpen();
+      f.openConnection();
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(f.agent.node.isStarted).toBe(true);
       expect(sync).not.toHaveBeenCalled();
