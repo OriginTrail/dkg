@@ -455,35 +455,36 @@ function perTurnAssertionName(cfg, sessionKey, turnIdx) {
 const turnNumber = (assertionName) => Number(/-turn-(\d+)$/.exec(assertionName)?.[1]);
 
 /**
- * The question asked before a turn is shared: which privacy flags does the
+ * The two questions asked before a turn is shared: which privacy flags does the
  * session carry, in the caller's own drafts, shared memory or published data?
- * It also asks for the turn itself, which is only in the drafts at that point:
- * an answer that has it has read the drafts, where a private flag stays.
+ * The second one reads the drafts by their place in the store: the first leaves
+ * out a draft that the project's records do not name. Both also ask for the turn
+ * itself, which is in the drafts then: an answer that has it has read them.
  */
-export function privacyQuestion(session, turn) {
-  return {
-    sparql: `SELECT DISTINCT ?turnSession ?flag WHERE {
+export function privacyQuestions(session, turn) {
+  const sparql = `SELECT DISTINCT ?turnSession ?flag WHERE {
       GRAPH ?g {
         { <${turn}> <${P.inSession}> ?turnSession } UNION { <${session}> <${P.privacy}> ?flag }
       }
-    }`,
-    includeSharedMemory: true,
-    includeContextGraphPartitions: true,
-  };
+    }`;
+  return [
+    { sparql, includeSharedMemory: true, includeContextGraphPartitions: true },
+    { sparql, view: 'working-memory' },
+  ];
 }
 
 /**
- * What an answer to that question says about sharing the turn. No rows never
+ * What the answers (the rows of each) say about sharing the turn. No rows never
  * mean "not private": a node answers that way both when there are none and when
- * it has not confirmed the caller's access yet.
+ * it has not confirmed the caller's access to shared memory yet.
  */
-export function sharingSetting(rows) {
-  if (!Array.isArray(rows)) return { setting: 'unknown', reason: 'no bindings in the answer' };
-  const flags = rows.filter((row) => row.flag).map((row) => String(row.flag)
-    .replace(/^"([^"]*)".*$/, '$1').trim().toLowerCase());
+export function sharingSetting(answers) {
+  const flags = answers.flatMap((rows) => rows ?? []).filter((row) => row.flag)
+    .map((row) => String(row.flag).replace(/^"([^"]*)".*$/, '$1').trim().toLowerCase());
   // A session can carry several flags, in no particular order: one "private" is enough.
   if (flags.includes('private')) return { setting: 'private' };
-  if (!rows.some((row) => row.turnSession)) return { setting: 'unknown', reason: 'the node did not return the turn' };
+  if (!answers.every(Array.isArray)) return { setting: 'unknown', reason: 'no bindings in the answer' };
+  if (!answers.every((rows) => rows.some((row) => row.turnSession))) return { setting: 'unknown', reason: 'the node did not return the turn' };
   if (!flags.length) return { setting: 'unknown', reason: 'the node returned no privacy flag' };
   if (!flags.every((flag) => PRIVACY.includes(flag))) return { setting: 'unknown', reason: 'the flag has an unknown value' };
   return { setting: 'share' };
@@ -492,27 +493,21 @@ export function sharingSetting(rows) {
 /**
  * Read whether one turn may be shared now.
  *
- *   'private' — a flag of the session says so. It can come from this hook or
+ *   'private' — a flag in either answer says so. It can come from this hook or
  *               from the operator (a direct write or the node UI).
- *   'share'   — the node returned the turn and the session's flags, and every
- *               flag is `team` or `public`.
+ *   'share'   — both answers have the turn, and every flag is `team` or `public`.
  *   'unknown' — anything else, a failed question included. The turn waits.
  *
  * Asked for every turn, never cached, so a flag set in mid-session counts.
  */
 async function readSharingSetting(cfg, state, assertionName) {
   if (!cfg.privacy) return { setting: 'unknown', reason: cfg.problem };
-  try {
-    const turn = turnUri(state.sessionKey, turnNumber(assertionName));
-    const body = await postJson(cfg.api, '/api/query', cfg.token, {
-      contextGraphId: cfg.project,
-      subGraphName: cfg.subGraph,
-      ...privacyQuestion(state.sessionUri, turn),
-    });
-    return sharingSetting(body?.result?.bindings);
-  } catch (err) {
-    return { setting: 'unknown', reason: err?.message ?? String(err) };
-  }
+  const questions = privacyQuestions(state.sessionUri, turnUri(state.sessionKey, turnNumber(assertionName)));
+  const answers = await Promise.allSettled(questions.map((question) =>
+    postJson(cfg.api, '/api/query', cfg.token, { contextGraphId: cfg.project, subGraphName: cfg.subGraph, ...question })));
+  const result = sharingSetting(answers.map(({ value }) => value?.result?.bindings));
+  const failed = answers.find(({ status }) => status === 'rejected');
+  return failed && result.setting === 'unknown' ? { ...result, reason: failed.reason?.message ?? String(failed.reason) } : result;
 }
 
 /** The turn itself cannot be shared. Every other refusal (access, a conflict, a busy node) may pass. */
