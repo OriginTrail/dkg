@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Live-devnet config/deadline regression for #1562. A temporary node uses a 3s
 # receipt deadline; Hardhat automine is paused and the publish must return the
-# configured RPC_TIMEOUT near that deadline (not after the transport's 5s attempt
+# configured RPC_TIMEOUT on that deadline (not after the transport's 5s attempt
 # plus poll sleep, and not the old hard-coded timeout).
+#
+# A transaction that is still unmined at the deadline is sent again with a higher
+# fee and waited for again, at most twice (stuck-transaction-recovery.ts), so the
+# whole wait is three deadlines: 9s here, plus what the publish does before it
+# sends.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -67,5 +72,6 @@ elapsed_ms=$(( $(node -e 'process.stdout.write(String(Date.now()))') - started_m
 body="$(body_of "$response")"
 [[ "$(code_of "$response")" == 504 ]] || fail "expected 504 RPC timeout, got $(code_of "$response"): $body"
 [[ "$body" == *3000ms* ]] || fail "response did not report configured 3000ms deadline: $body"
-[[ "$elapsed_ms" -ge 2500 && "$elapsed_ms" -lt 6000 ]] || fail "overall deadline took ${elapsed_ms}ms"
-echo "[#1562] PASS: live receipt wait honored the configured overall deadline (${elapsed_ms}ms)"
+[[ "$body" == *"deadline renewed 2x"* ]] || fail "response did not report the two further waits: $body"
+[[ "$elapsed_ms" -ge 9000 && "$elapsed_ms" -lt 15000 ]] || fail "overall deadline took ${elapsed_ms}ms"
+echo "[#1562] PASS: live receipt wait honored the configured deadline, three times over (${elapsed_ms}ms)"

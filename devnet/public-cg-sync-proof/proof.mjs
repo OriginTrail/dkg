@@ -83,18 +83,24 @@ async function api(node, path, { method = 'GET', bearer, body, timeoutMs = 180_0
   }
 }
 
-async function sparql(node, bearer, query) {
-  const r = await api(node, '/api/query', { method: 'POST', bearer, body: { sparql: query }, timeoutMs: 60_000 });
+// Every read names its context graph: a query without one is refused while the
+// node holds a graph the caller cannot read. `includeContextGraphPartitions`
+// lets `GRAPH ?g` reach the graph's own shared and verifiable memory graphs.
+async function sparql(node, bearer, contextGraphId, query) {
+  const r = await api(node, '/api/query', {
+    method: 'POST', bearer, timeoutMs: 60_000,
+    body: { sparql: query, contextGraphId, includeContextGraphPartitions: true },
+  });
   if (!r.ok) throw new Error(`sparql on node${node}: ${r.status} ${JSON.stringify(r.json).slice(0, 300)}`);
   return r.json?.result?.bindings ?? [];
 }
 
 /** Exact quad set for one subject, across whichever graph family holds it. */
-async function readSubject(node, bearer, subject, graphFilter) {
+async function readSubject(node, bearer, contextGraphId, subject, graphFilter) {
   const q = `SELECT ?g ?p ?o WHERE { GRAPH ?g { <${subject}> ?p ?o } `
     + (graphFilter ? `FILTER(CONTAINS(STR(?g), "${graphFilter}")) ` : '')
     + `}`;
-  const b = await sparql(node, bearer, q);
+  const b = await sparql(node, bearer, contextGraphId, q);
   return b.map((x) => ({ g: x.g, p: x.p, o: x.o }));
 }
 
@@ -322,13 +328,13 @@ async function main() {
       evidence.cells[cell.key] = { ...cellEv, aborted: 'swm-share-failed' };
       continue;
     }
-    const authorSwm = digestQuads(await readSubject(1, author.token, subject));
+    const authorSwm = digestQuads(await readSubject(1, author.token, cgId, subject));
     cellEv.steps.swmShare = { status: share.json.status, sealed: share.json.sealed, authorContent: authorSwm };
     record({ check: `${cell.key}: author shared KA to SWM`, pass: true, detail: `status=${share.json.status} quads=${authorSwm.count}` });
 
     // ---- ASSERTION 1: LIVE receiver converges on SWM ---------------------
     const liveSwm = await waitFor(`${cell.key} live SWM`, async () => {
-      const q = await readSubject(2, live.token, subject);
+      const q = await readSubject(2, live.token, cgId, subject);
       const d = digestQuads(q);
       return { done: d.count > 0 && d.digest === authorSwm.digest, observed: d };
     });
@@ -350,7 +356,7 @@ async function main() {
       evidence.cells[cell.key] = { ...cellEv, aborted: 'vm-publish-failed' };
       continue;
     }
-    const authorVm = digestQuads(await readSubject(1, author.token, subject, '_verifiable_memory'));
+    const authorVm = digestQuads(await readSubject(1, author.token, cgId, subject, '_verifiable_memory'));
     // CONFOUND CONTROL. Note: storage ACK does NOT itself deliver VM — the ACK
     // path persists into SWM only (publisher/src/storage-ack-handler.ts:1182-1188);
     // a VM graph URI is built only on the UPDATE path (:1837-1843). We still
@@ -391,7 +397,7 @@ async function main() {
       const rec = await api(2, '/api/context-graph/reconcile', {
         method: 'POST', bearer: TOK, body: { contextGraphId: cgId }, timeoutMs: 60_000,
       });
-      const q = await readSubject(2, live.token, subject, '_verifiable_memory');
+      const q = await readSubject(2, live.token, cgId, subject, '_verifiable_memory');
       const d = digestQuads(q);
       return {
         done: d.count > 0 && d.digest === authorVm.digest,
@@ -471,7 +477,7 @@ async function main() {
 
     // ---- ASSERTION 3: LATE receiver backfills SWM ------------------------
     const lateSwm = await waitFor(`${cell.key} late SWM`, async () => {
-      const d = digestQuads(await readSubject(late.node, late.token, subject));
+      const d = digestQuads(await readSubject(late.node, late.token, cgId, subject));
       return { done: d.count > 0, observed: d };
     });
     cellEv.steps.lateSwmBackfill = lateSwm;
@@ -492,7 +498,7 @@ async function main() {
     // This is the experiment that decides whether subscriber VM sync works.
     const lateWasHost = ackPeers.includes(peerIds[late.node] ?? '__none__');
     const lateVm = await waitFor(`${cell.key} late VM`, async () => {
-      const d = digestQuads(await readSubject(late.node, late.token, subject, '_verifiable_memory'));
+      const d = digestQuads(await readSubject(late.node, late.token, cgId, subject, '_verifiable_memory'));
       return { done: d.count > 0 && d.digest === authorVm.digest, observed: d };
     });
     cellEv.steps.lateVmBackfill = { ...lateVm, lateReceiverWasStorageHost: lateWasHost };
@@ -658,7 +664,7 @@ async function main() {
     // Baseline BEFORE subscribing: on a small devnet a node may already hold
     // the corpus via gossip, in which case "convergence" measures nothing.
     // sparql-scan-allow: R2 -- bounded by the VALUES ?s list above (exact subjects this run published); the lint cannot see through the template interpolation
-    const preB = await sparql(scaleReceiver, sr.token, `SELECT (COUNT(*) AS ?n) WHERE {
+    const preB = await sparql(scaleReceiver, sr.token, cgId, `SELECT (COUNT(*) AS ?n) WHERE {
       VALUES ?s { ${scaleSubjects.map((x) => `<${x}>`).join(' ')} }
       GRAPH ?g { ?s ?p ?o }
       FILTER(CONTAINS(STR(?g), "proof-resilience-${stamp}"))
@@ -691,7 +697,7 @@ async function main() {
       FILTER(CONTAINS(STR(?g), "proof-resilience-${stamp}"))
     }`;
     const corpus = await waitFor('scale corpus', async () => {
-      const b = await sparql(scaleReceiver, sr.token, contentCountQuery);
+      const b = await sparql(scaleReceiver, sr.token, cgId, contentCountQuery);
       const n = Number(String(b[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
       // EXACT, not >=. A superset means something is wrong, not something is fine.
       return { done: n === expectTotal, observed: n };
@@ -712,7 +718,7 @@ async function main() {
         method: 'POST', bearer: TOK, body: { contextGraphId: cgId }, timeoutMs: 60_000,
       }).catch(() => {});
     }
-    const afterB = await sparql(scaleReceiver, sr.token, contentCountQuery);
+    const afterB = await sparql(scaleReceiver, sr.token, cgId, contentCountQuery);
     const afterN = Number(String(afterB[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
     rEv.idempotence = { beforeN, afterN };
     record({
@@ -741,10 +747,10 @@ async function main() {
         // Same tightening, and record the PRE-subscribe baseline: if the node
         // already held the corpus, convergence proves nothing about serving
         // from remaining holders.
-        const baselineB = await sparql(outageReceiver, or.token, contentCountQuery);
+        const baselineB = await sparql(outageReceiver, or.token, cgId, contentCountQuery);
         const baseline = Number(String(baselineB[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
         const survived = await waitFor('outage convergence', async () => {
-          const b = await sparql(outageReceiver, or.token, contentCountQuery);
+          const b = await sparql(outageReceiver, or.token, cgId, contentCountQuery);
           const n = Number(String(b[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
           return { done: n === expectTotal, observed: n, baseline };
         }, Math.max(CONVERGE_MS, 180_000));
@@ -842,7 +848,7 @@ async function main() {
             GRAPH ?g { ?s ?p ?o }
             FILTER(CONTAINS(STR(?g), "proof-holdout-${stamp}"))
           }`;
-          const preB = await sparql(holdoutNode, hoAgent.token, hoCountQuery);
+          const preB = await sparql(holdoutNode, hoAgent.token, hoCg, hoCountQuery);
           const preN = Number(String(preB[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
           // INFO, not a gate. The hold-out is proven by ORDERING, not by this
           // number: the CG is created AFTER the node is stopped, so any content
@@ -863,7 +869,7 @@ async function main() {
             method: 'POST', bearer: hoAgent.token, body: { contextGraphId: hoCg },
           });
           const hoConv = await waitFor('holdout convergence', async () => {
-            const b = await sparql(holdoutNode, hoAgent.token, hoCountQuery);
+            const b = await sparql(holdoutNode, hoAgent.token, hoCg, hoCountQuery);
             const n = Number(String(b[0]?.n ?? '0').replace(/"/g, '').split('^')[0]) || 0;
             return { done: n === hoExpect, observed: n };
           }, Math.max(CONVERGE_MS, 180_000));
