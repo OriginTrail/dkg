@@ -12,9 +12,9 @@ let now: number;
 beforeEach(async () => { store = new OxigraphStore(); now = 1_000_000; await stageKnowledgeAssetShareSnapshot({ store }); });
 afterEach(() => store.close());
 
-async function queueWith(handler: Partial<Handler>) {
+async function queueWith(handler: Partial<Handler>, config: Partial<AsyncLiftPublisherConfig> = {}) {
   const queue = new TripleStoreAsyncLiftPublisher(store, {
-    now: () => now, rand: () => 0.5,
+    now: () => now, rand: () => 0.5, ...config,
     knowledgeAssetVmPublishHandler: { execute: async () => { throw new Error('nothing may be sent'); }, ...handler } as Handler,
   } as AsyncLiftPublisherConfig);
   const jobId = await queue.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ agentAddress: KA_VM_AUTHOR_ADDRESS } as never));
@@ -46,23 +46,65 @@ describe('a queued publish while another publish of the asset is open', () => {
     expect(await queue.processNext('wallet')).toMatchObject({ jobId, status: 'finalized' });
   });
 
-  it('stays failed after its last try, about seven minutes later, and runs again once it is submitted again', async () => {
+  it('is not counted for half an hour, stays failed after ten more tries, and runs again once it is submitted again', async () => {
     const { queue, jobId, other } = await besideOpenPublish();
     const start = now;
-    let tries = 0;
+    const pauses: number[] = [];
+    const counts: number[] = [];
     for (let job = await queue.processNext('wallet'); job; job = await queue.processNext('wallet')) {
-      tries += 1;
       expect(job).toMatchObject({ jobId, ...waiting });
-      now = job.timestamps.nextRetryAt ?? now;
+      counts.push(job.retries.retryCount);
+      const next = job.timestamps.nextRetryAt;
+      if (next === undefined) break;
+      pauses.push((next - now) / 1_000);
+      now = next;
     }
-    expect(tries).toBe(11);
-    expect((now - start) / 60_000).toBeCloseTo(7, 0);
+    expect(pauses.slice(0, 8)).toEqual([5, 5, 10, 20, 40, 60, 60, 60]);
+    expect(counts.filter(count => count === 0).length).toBe(counts.length - 10);
+    expect(counts.at(-1)).toBe(10);
+    expect((now - start) / 60_000).toBeGreaterThan(35);
+    expect((now - start) / 60_000).toBeLessThan(40);
     now += 3_600_000;
     expect(await queue.processNext('wallet')).toBeNull();
 
     other.isOpen = false;
     await expect(queue.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ agentAddress: KA_VM_AUTHOR_ADDRESS } as never))).resolves.toBe(jobId);
     expect(await queue.processNext('wallet')).toMatchObject({ jobId, status: 'finalized' });
+  });
+});
+
+describe('a newer share of an asset whose job waits', () => {
+  it.each([
+    ['another publish', { code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' }], ['the registration of the graph', { registrationOutcomeOpen: true }],
+  ])('is queued once the job has spent its tries, not before (waiting for %s)', async (_, reason) => {
+    const { queue, jobId } = await queueWith({ preflight: async ({ request }) => {
+      if (request.shareOperationId !== 'newer') throw Object.assign(new Error('open'), reason);
+      return { action: 'noop', reason: 'already-published' };
+    } });
+    const request = kaVmPublishRequest({ agentAddress: KA_VM_AUTHOR_ADDRESS } as never);
+    const newer = { ...request, shareOperationId: 'newer', intentKey: `${request.intentKey}x` };
+    let job = await queue.processNext('wallet');
+    await expect(queue.enqueueKnowledgeAssetVmPublish(newer)).rejects.toMatchObject({ code: 'ASYNC_LIFT_JOB_CONFLICT', existingJobId: jobId });
+    for (; job; job = await queue.processNext('wallet')) now = job.timestamps.nextRetryAt ?? now;
+
+    now += 1;
+    const next = await queue.enqueueKnowledgeAssetVmPublish(newer);
+    expect(next).not.toBe(jobId);
+    await expect(queue.enqueueKnowledgeAssetVmPublish(newer)).resolves.toBe(next);
+    expect(await queue.processNext('wallet')).toMatchObject({ jobId: next, status: 'finalized' });
+    expect(await queue.getStatus(jobId)).toMatchObject({ status: 'failed' });
+  });
+
+  it('is refused while the transaction of a job without tries left is open', async () => {
+    const { queue, jobId } = await queueWith({ execute: async ({ publishOptions }) => {
+      await publishOptions.onBeforeBroadcast!({ txHash, nonce: 1, operationKind: 'create' } as never);
+      throw new Error('timed out');
+    } }, { maxRetries: 0 });
+    await queue.processNext('wallet');
+    await queue.recordPublishFailure(jobId, { error: new Error('no answer'), failedFromState: 'broadcast', errorPayloadRef: 'urn:error' });
+    const request = kaVmPublishRequest({ agentAddress: KA_VM_AUTHOR_ADDRESS } as never);
+    await expect(queue.enqueueKnowledgeAssetVmPublish({ ...request, shareOperationId: 'newer', intentKey: `${request.intentKey}x` }))
+      .rejects.toMatchObject({ code: 'ASYNC_LIFT_JOB_CONFLICT', existingJobId: jobId });
   });
 });
 

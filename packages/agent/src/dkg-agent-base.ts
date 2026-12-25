@@ -1603,7 +1603,8 @@ export class DKGAgentBase {
       try { await compactSyncedPrivateRosterGenerations(this.store, inserted, options); }
       finally { this.invalidateListContextGraphsCache(); }
     }
-    for (const asset of publishedElsewhere) await (this as unknown as DKGAgent).finishConfirmedPublish(asset.contextGraphId, asset.name, asset);
+    for (const asset of publishedElsewhere) await (this as unknown as DKGAgent).finishConfirmedPublish(asset.contextGraphId, asset.name, asset)
+      .catch((error: unknown) => this.log.warn(createOperationContext('sync'), `"${asset.name}" is not marked as published yet: ${error instanceof Error ? error.message : String(error)}`));
     askCuratorsForMembers(this as unknown as PeerMetadataHost, admitted.askCurator);
   }
   protected get gossipRegistered() { return this.gossipSession.gossipRegistered; }

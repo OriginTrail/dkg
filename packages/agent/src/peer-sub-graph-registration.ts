@@ -371,7 +371,10 @@ function resolutionStateOf(agent: object): PeerSubGraphResolutionState {
  * `timeoutMs` (default {@link SUB_GRAPH_RESOLUTION_TIMEOUT_MS}, less in a write
  * request that has less time left), which bounds the whole resolution, also for
  * a write that shares a longer one; the outcome says what was found, and
- * `retryable` that the graph's owner, another node, has not answered yet. A sub-graph
+ * `retryable` that the graph's owner, another node, has not answered yet. It is
+ * not set once peers answered and the agent phonebook lists no node for the
+ * owner's wallet: a node lists only its default agent, so one of the peers that
+ * answered may be the owner's without this node being able to tell. A sub-graph
  * that no peer asked held is not asked for again for
  * {@link SUB_GRAPH_RESOLUTION_MISS_COOLDOWN_MS}, nor for
  * {@link SUB_GRAPH_RESOLUTION_FAILURE_COOLDOWN_MS} after no peer could be asked.
@@ -444,12 +447,15 @@ interface PeerLookup {
   lastFailure: string;
   /** Too little time was left to connect to a node of the owner. */
   ownerNotTried?: true;
+  /** The agent phonebook was asked and lists no node for the owner's wallet: a new try has nobody else to wait for. */
+  ownerUnlisted?: true;
 }
 
 /** Room for a resolution started by the same write to end by itself first. */
 const SHARED_RESOLUTION_GRACE_MS = 250;
 const OUT_OF_TIME = 'out of time';
 const OWNER_NOT_REACHED = 'the node of the graph\'s owner could not be reached';
+const OWNER_UNLISTED = 'this node knows no node of the graph\'s owner, so check with the owner that it doesn\'t exist before you create it';
 const OWNER_NOT_TRIED = 'there was no time left to connect to the node of the graph\'s owner';
 
 async function resolveWithinBudget(
@@ -491,7 +497,7 @@ async function resolveWithinBudget(
     const detail = `none of the ${answered.length} peer(s) of the context graph asked holds it${ownerNote(lookup)}`;
     // An owner that was not tried is worth a new try soon.
     const forMs = lookup.ownerNotTried ? SUB_GRAPH_RESOLUTION_FAILURE_COOLDOWN_MS : SUB_GRAPH_RESOLUTION_MISS_COOLDOWN_MS;
-    const retryable = !ownerAnswered(lookup);
+    const retryable = !ownerAnswered(lookup) && lookup.ownerUnlisted !== true;
     const miss = { at: Date.now(), forMs, detail, retryable };
     rememberMiss(state, key, miss);
     // Once the owner is listed there is somebody new to ask: the next try does so at once.
@@ -538,6 +544,7 @@ function ownerAnswered({ ownership, owners, answered }: PeerLookup): boolean {
 function ownerNote(lookup: PeerLookup): string {
   if (ownerAnswered(lookup)) return '';
   if (lookup.phonebookFetch !== undefined) return '; this node is still looking for the node of the graph\'s owner';
+  if (lookup.ownerUnlisted) return `; ${OWNER_UNLISTED}`;
   if (lookup.owners.length === 0) return '; this node knows no node of the graph\'s owner';
   return `; ${lookup.ownerNotTried ? OWNER_NOT_TRIED : OWNER_NOT_REACHED}`;
 }
@@ -729,7 +736,9 @@ async function ownerNodesFromPhonebook(lookup: PeerLookup, wallet: string, signa
     return [];
   }
   lookup.phonebookFetch = undefined;
-  return ownerNodesByWallet(agent, wallet, signal);
+  const nodes = await ownerNodesByWallet(agent, wallet, signal);
+  if (nodes.length === 0) lookup.ownerUnlisted = true;
+  return nodes;
 }
 
 /**

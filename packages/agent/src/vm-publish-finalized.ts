@@ -47,7 +47,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     const agentAddress = await keepCatalogShareAuthorSeal(this.catalogShareSealHost(), { contextGraphId, name, subGraphName: opts?.subGraphName },
       await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts));
     return whileVmPublishRuns(this.publisher, assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, opts?.subGraphName),
-      () => onePublishAtATime<FinalizedVmPublishResult>(this, (claim) =>
+      () => onePublishAtATime<FinalizedVmPublishResult>(this, opts, (claim) =>
         FinalizedVmPublishMethods.prototype.publishFinalizedAssertionAs.call(this, claim, agentAddress, catalogObligationRequired, contextGraphId, name, opts)));
   }
 

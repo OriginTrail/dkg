@@ -3353,14 +3353,12 @@ export class JoinRequestMethods extends DKGAgentBase {
     };
     } finally {
       if (!acceptedForDelivery) {
-        try {
-          if (await this.restoreRequesterJoinStateAfterFailedForward(
-            contextGraphId, delegation.agentAddress, requestGeneration, previousRequesterState,
-          )) await forgetIntent();
-        } catch (error) {
+        await this.restoreRequesterJoinStateAfterFailedForward(
+          contextGraphId, delegation.agentAddress, requestGeneration, previousRequesterState,
+        ).then((restored) => (restored ? forgetIntent() : undefined)).catch(async (error: unknown) => {
           await forgetIntent(true);
           throw error;
-        }
+        });
       }
     }
   }

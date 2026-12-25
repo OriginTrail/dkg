@@ -1,6 +1,6 @@
 import { MockChainAdapter, RpcEndpointsExhaustedError, createRpcTimeoutError, type CanonicalFinalizationReceipt, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, buildAuthorAttestationTypedData, createOperationContext } from '@origintrail-official/dkg-core';
-import { TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
+import { TripleStoreAsyncLiftPublisher, type DKGPublisher } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -520,6 +520,21 @@ describe('a first publish whose transaction is mined after the wait for it ended
       expect(node.send).toHaveBeenCalledTimes(2);
     });
 
+    it.each([
+      ['epochs', () => ({ publishEpochs: 12 })],
+      ['pricing', () => ({ pricingPolicy: 'full-content' as const })],
+      ['publisher identity', () => ({ publisherNodeIdentityIdOverride: 5n })],
+      ['wallet', (node: { publisher: DKGPublisher }) => ({ publisherOverride: Object.create(node.publisher) as DKGPublisher })],
+    ])('asks the second one to try again when it names another %s', async (_, options) => {
+      const node = await publishing(async () => { throw new Error('refused'); });
+      await expect(node.agent.publishFromFinalizedAssertion(contextGraphId, name, options(node)))
+        .rejects.toMatchObject({ code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' });
+      const same = node.agent.publishFromFinalizedAssertion(contextGraphId, name);
+      node.end();
+      for (const request of [node.first, same]) await expect(request).rejects.toThrow('refused');
+      expect(node.send).toHaveBeenCalledOnce();
+    });
+
     it('asks the second one to try again when the content is another by then', async () => {
       const node = await publishing(async () => { throw new Error('refused'); });
       await reopen(node);
@@ -553,6 +568,26 @@ describe('a first publish whose transaction is mined after the wait for it ended
     const preflight = async (node: { agent: DKGAgent }, request?: Awaited<ReturnType<typeof queued>>) =>
       node.agent.preflightQueuedKnowledgeAssetVmPublishExecution(request ?? await queued(node));
     const waits = { code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' };
+
+    it('is finished by its job when the transaction is mined after ten minutes', async () => {
+      const { sealed, ...node } = await timedOutPublish();
+      chain.answers.set(txHash, { status: 'pending-mempool' });
+      const start = 1_000_000;
+      let now = start;
+      const queue = new TripleStoreAsyncLiftPublisher(store, { now: () => now, rand: () => 0.5, knowledgeAssetVmPublishHandler: {
+        preflight: async ({ request }) => node.agent.preflightQueuedKnowledgeAssetVmPublishExecution(request),
+        execute: async () => { throw new Error('nothing may be sent'); },
+      } });
+      const jobId = await queue.enqueueKnowledgeAssetVmPublish(await queued(node));
+      while (now < start + 600_000) {
+        const job = await queue.processNext('wallet');
+        expect(job).toMatchObject({ jobId, status: 'failed', failure: { code: 'workspace_unavailable' }, retries: { retryCount: 0 } });
+        now = job!.timestamps.nextRetryAt!;
+      }
+      chain.confirm(sealed);
+      expect(await queue.processNext('wallet')).toMatchObject({ jobId, status: 'finalized' });
+      await expectRecorded(node, sealed);
+    });
 
     it('waits while the transaction is open, and finds the asset published once it is mined', async () => {
       const { sealed, ...node } = await timedOutPublish();
