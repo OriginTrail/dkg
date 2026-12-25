@@ -30,7 +30,7 @@ export class VmRecoveryProviderPolicy {
    * peers that have it. Of a private graph only its members have the assets:
    * there a holder stays one for as long as it delivers (`keepsHolder`).
    */
-  constructor(private readonly keepsHolder = false) {}
+  constructor(private readonly keepsHolder: () => boolean = () => false) {}
 
   #state(peerId: string): VmRecoveryPeerState {
     let state = this.#peers.get(peerId);
@@ -121,7 +121,7 @@ export class VmRecoveryProviderPolicy {
     perUalDispositions: ReadonlyMap<string, VmRecoveryUalDisposition>,
   ): void {
     const state = this.#activeState(attempt);
-    const earnedReuse = (state.phase.kind === 'attempting-probe' || this.keepsHolder)
+    const earnedReuse = (state.phase.kind === 'attempting-probe' || this.keepsHolder())
       && aggregateDisposition === 'found'
       && perUalDispositions.size > 0
       && [...perUalDispositions.values()].every((disposition) => disposition === 'found');

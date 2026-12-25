@@ -68,12 +68,15 @@ interface RotationOptions {
   baseBackoffMs: number;
 }
 
+/** How long the peer that delivered last is asked before a private graph's curators. */
+const DELIVERER_FIRST_MS = 120_000;
+
 /** Bounded process-local rotation evidence. Network and chain work remain with the host. */
 export class VmRecoveryRotationPolicy {
   private readonly records = new Map<string, MutableRotationRecord>();
   private readonly admissionCursors = new Map<string, number>();
-  /** The peer that last delivered an asset of a graph. */
-  private readonly deliveredBy = new Map<string, string>();
+  /** The peer that last delivered an asset of a graph, and since when it is the one. */
+  private readonly deliveredBy = new Map<string, Readonly<{ peerId: string; since: number }>>();
   readonly inspection: Pick<ReadonlyMap<string, VmReconcileRotationRecord>, 'size' | 'get' | 'has' | 'values' | 'entries'>;
 
   constructor(private readonly options: RotationOptions) {
@@ -234,13 +237,22 @@ export class VmRecoveryRotationPolicy {
 
   forgetSlot(key: string): void { this.records.delete(key); }
   noteDelivered(localCgId: string, peerId: string): void {
-    rememberBounded(this.deliveredBy, localCgId, peerId, this.options.maxAdmissionCursors);
+    const now = this.options.now();
+    const last = this.deliveredBy.get(localCgId);
+    const since = last?.peerId === peerId && now - last.since < DELIVERER_FIRST_MS ? last.since : now;
+    rememberBounded(this.deliveredBy, localCgId, { peerId, since }, this.options.maxAdmissionCursors);
   }
 
-  /** The peers that have a private graph's assets: the one that delivered last, then its curators. */
+  /**
+   * The peers that have a private graph's assets: the one that delivered last, then its curators.
+   * After {@link DELIVERER_FIRST_MS} the curators are asked first again, so that one busy moment
+   * of a curator does not leave its work with another member.
+   */
   privateHolders(localCgId: string, curatorPeerIds: readonly string[] = []): string[] {
     const last = this.deliveredBy.get(localCgId);
-    return [...new Set(last === undefined ? curatorPeerIds : [last, ...curatorPeerIds])];
+    if (last === undefined) return [...curatorPeerIds];
+    const first = this.options.now() - last.since < DELIVERER_FIRST_MS;
+    return [...new Set(first ? [last.peerId, ...curatorPeerIds] : [...curatorPeerIds, last.peerId])];
   }
 
   forgetGraph(localCgId: string): void {

@@ -6666,7 +6666,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
     }
     prepareThisPassTargets();
-    const privateGraph = !passAuthority.isPublic && await this.isPrivateContextGraph(localCgId).catch(() => false);
+    const readAsPrivate = !passAuthority.isPublic && await this.isPrivateContextGraph(localCgId).catch(() => false);
+    const privateGraph = (): boolean => readAsPrivate && !passAuthority.isPublic; // A later read in this pass counts.
     if (!isRecoveryCurrent()) return staleRecovery();
 
     // Curator preparation may have grown or shrunk the connected candidate
@@ -6722,7 +6723,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         installedRecord,
         orderedPeerIds,
         providerPolicy,
-        { localCgId, onChainCgId: expectedOnChainCgId, experimentalStreamPeerIds, privateGraph },
+        { localCgId, onChainCgId: expectedOnChainCgId, experimentalStreamPeerIds, privateGraph: privateGraph() },
       );
       // One policy capture owns every later transition and token fence.
       const preferenceAttempt = this.vmReconcilePublicCoreTransportPreferencePolicy.capture(

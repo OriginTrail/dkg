@@ -185,6 +185,34 @@ describe('the order in which a private graph asks for its missing assets', () =>
     expect(fromFirstDelivery).toEqual(Array(6).fill(member));
   });
 
+  it('gives the curator the first place back after one busy moment', async () => {
+    const member = '12D3KooWMMMemberNode';
+    // The curator misses once; the member, next in line, delivers from then on.
+    const h = await harness({ targetCount: 20, peers: [curator, member], curatorAnswers: ['clean-absent'] });
+    let ahead = 0;
+    h.internals.vmReconcileRotationNow = () => performance.now() + ahead;
+    const answered = h.internals.syncExactKnowledgeAssetsFromPeerDetailed;
+    h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async (peerId, graph, selection, options) => {
+      const uals = selection as readonly string[];
+      const result = await answered(peerId, graph, selection, options);
+      if (peerId !== member) return result;
+      for (const target of h.targets) if (uals.includes(target.ual)) h.recovered.add(target.ordinal);
+      return { ...result, disposition: 'found' };
+    };
+    // The chain scan hands a pass at most ten assets.
+    const passOf = (from: number, to: number) => h.internals.recoverVmReconcileBatch(
+      cg, 1n, h.targets.slice(from, to), 100, () => true);
+    await passOf(0, 10);
+    expect(askedPeers(h)).toEqual([curator, ...Array(9).fill(member)]);
+    h.fetched.length = 0;
+    await passOf(10, 15);
+    expect(askedPeers(h)).toEqual(Array(5).fill(member));
+    h.fetched.length = 0;
+    ahead = 120_000;
+    await passOf(15, 20);
+    expect(askedPeers(h)).toEqual(Array(5).fill(curator));
+  });
+
   it('reuses the holder of a public graph once in a pass, as before', async () => {
     const h = await harness({ targetCount: 4, privateGraph: false });
     await h.run();

@@ -47,6 +47,19 @@ describe('VM recovery rotation policy', () => {
     expect(policy.privateHolders('graph-c')).toEqual([]);
   });
 
+  it('gives the first place back to the curators two minutes after another member began to deliver', () => {
+    const clock = { now: 0 };
+    const policy = fixture(clock);
+    policy.noteDelivered('graph', 'member');
+    clock.now = 119_999;
+    policy.noteDelivered('graph', 'member'); // Delivering on does not prolong it.
+    expect(policy.privateHolders('graph', ['curator'])).toEqual(['member', 'curator']);
+    clock.now = 120_000;
+    expect(policy.privateHolders('graph', ['curator'])).toEqual(['curator', 'member']);
+    policy.noteDelivered('graph', 'member'); // The curator was asked and did not deliver: two more minutes.
+    expect(policy.privateHolders('graph', ['curator'])).toEqual(['member', 'curator']);
+  });
+
   it('hands only the target and original installed record to execution', () => {
     const policy = fixture({ now: 0 }, 1, 2);
     const target = vmRecoveryTarget('graph-a', 0);
