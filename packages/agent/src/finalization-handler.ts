@@ -1307,7 +1307,7 @@ export class FinalizationHandler {
       ...input, headAssertionVersion: outcome === 'no-swm' ? undefined : source.workspaceHead.assertionVersion,
     });
     this.log.info(ctx, below.status === 'settled'
-      ? `Chain-reconcile: confirmed VM version ${below.assertionVersion} of ${ual} is current; its workspace head (version ${source.workspaceHead.assertionVersion}) does not describe it`
+      ? `Chain-reconcile: confirmed VM version ${below.assertionVersion} of ${ual} is current; its workspace head names version ${source.workspaceHead.assertionVersion}`
       : `Chain-reconcile: confirmed VM does not settle ${ual} in place of its workspace head (${below.reason})`);
     if (below.status === 'settled') return 'already-confirmed';
     if (tooLarge) throw tooLarge;

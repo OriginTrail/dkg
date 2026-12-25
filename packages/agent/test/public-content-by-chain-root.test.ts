@@ -292,6 +292,15 @@ describe('public content with the root of the chain, under a head with another f
       expect(await rowsOf()).toEqual(before);
     });
 
+    it('when it is too large to compare with its head, which stays an error and is not read again', async () => {
+      const { message } = await share(Array.from({ length: 600 }, (_, index) => (
+        fact(`urn:event:${index}`, `"${'x'.repeat(20_000)}"`)
+      )).concat(DATED));
+      const query = vi.spyOn(store, 'query');
+      await expect(reconcile(chainAtVersionOne(message), message)).rejects.toMatchObject({ code: 'NQUADS_BYTE_LIMIT_EXCEEDED' });
+      expect(query.mock.calls.map(([, options]) => options?.source)).not.toContain('agent.finalization.publicContentByChainRoot');
+    });
+
     it('when the head was recorded for no rows at all', async () => {
       const head = { assertionVersion: '1', publicTripleCount: 0, privateTripleCount: 0, access: { accessPolicy: 'public' } };
       await expect(findPublicContentByChainRoot(store, {
