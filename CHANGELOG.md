@@ -70,6 +70,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
   that approval and its membership hold and the phonebook names no peer of the
   owner. A member who was listed without a join request waits for the phonebook
   as before.
+- A peer that refuses the pull of one private graph is no longer paused for its
+  other graphs. A refusal counted like a broken connection, which holds back
+  every sync with that peer for 5 to 60 minutes.
 - Removing shares that are past the shared-memory time limit, 30 days by
   default, no longer keeps the store busy. A node now asks the store where the
   data of an expired share is and deletes only there. Before, it tried every

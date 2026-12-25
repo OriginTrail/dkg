@@ -217,6 +217,7 @@ import  {
   mergeSamePeerSharedMemoryDiagnostics,
   recordSharedMemoryPhaseFailure,
 } from './sync/shared-memory-diagnostics.js';
+import { recordSharedMemorySyncError } from './sync/requester/shared-memory-error-accounting.js';
 import {
   createSelectedSwmMetaFetcher,
   type SelectedSwmMetaFetcher,
@@ -6314,11 +6315,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             } catch (error) {
               if (getSyncBackpressureBusyError(error)) throw error;
               this.log.warn(ctx, `Curator-recovery for private CG "${contextGraphId}" from ${remotePeerId} failed: ${error instanceof Error ? error.message : String(error)}`);
-              return {
-                ...emptySharedMemorySyncResult(),
-                failedPeers: 1,
-                backoffWorthyFailures: 1,
-              };
+              // A refusal concerns this graph alone: the peer is not paused for it.
+              const result = emptySharedMemorySyncResult();
+              recordSharedMemorySyncError(result, error);
+              return result;
             }
           },
         });
@@ -6383,10 +6383,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         }),
         // Mirrors the durable fanout: a failed CG round is already recorded in
         // the merged counters and must not cost the remaining CGs their turn.
-        // `failedPeers` is the peer-never-responded signal on the public lane;
-        // the private curator-recovery lane also reports it for its whole-round
-        // failures, which the consecutive-failure guard bounds instead of
-        // aborting on the first one.
+        // `failedPeers` is the peer-never-responded signal on both lanes, which
+        // the consecutive-failure guard bounds instead of aborting on the first
+        // one. A refused private recovery is an answer and doesn't count here.
         isPeerTransportFailure: (part) => Boolean(
           stopOnBackoffWorthyFailure && part.failedPeers > 0,
         ),

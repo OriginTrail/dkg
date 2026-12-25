@@ -23,11 +23,13 @@ import {
   type ContextGraphSubscriptionRecord,
 } from '../src/index.js';
 import { buildAgentProfile } from '../src/profile.js';
+import { toSyncTransportFailureError } from '../src/sync/error-tags.js';
 import { createRfc64RolloutAgentHarness, RFC64_ROLLOUT_DEPLOYMENT } from './_helpers/rfc64-rollout-agent-harness.js';
 import {
   allowAllNetworkAdmission,
   asSyncOnConnectTestAgent,
   emptyDetailedSync,
+  peerSyncSessionDriver,
   resetPeerSyncSessionForTest,
 } from './_helpers/sync-on-connect-test-fixture.js';
 
@@ -173,6 +175,63 @@ describe('pulling a private graph from the peer that approved the join', () => {
     expect(asked).toEqual([[OWNER_PEER, [GRAPH]]]);
     await agent.trySyncFromPeer(OWNER_PEER, undefined, 'reconcile');
     expect(asked).toEqual([[OWNER_PEER, [GRAPH]], [OWNER_PEER, [GRAPH]]]);
+  });
+
+  it.each([
+    {
+      name: 'goes on with the other graphs of a peer that refuses some, and does not pause it',
+      failure: () => Object.assign(new Error('Sync denied'), { syncDenied: true }),
+      asksTheReadableGraph: true,
+      pauses: undefined,
+    },
+    {
+      name: 'pauses a peer whose connection breaks',
+      failure: () => toSyncTransportFailureError(new Error('stream reset')),
+      asksTheReadableGraph: false,
+      pauses: 1,
+    },
+  ])('$name', async ({ failure, asksTheReadableGraph, pauses }) => {
+    // Three rounds in a row that never reached the peer end the batch.
+    const failing = ['left-1', 'left-2', 'left-3'].map((name) => `${OWNER}/${name}`);
+    const readable = `${OWNER}/still-member`;
+    const graphIds = [...failing, readable];
+    const h = await createMember();
+    for (const graphId of graphIds) {
+      await h.follow(graphId);
+      await h.approve(graphId);
+    }
+    const agent = asSyncOnConnectTestAgent(h.agent);
+    resetPeerSyncSessionForTest(agent);
+    allowAllNetworkAdmission(agent);
+    agent.started = true;
+    agent.getPeerProtocols = async () => [PROTOCOL_SYNC];
+    agent.refreshMetaSyncedFlags = async () => undefined;
+    agent.discoverContextGraphsFromStore = async () => 0;
+    h.agent.config.syncContextGraphs = graphIds;
+    h.internals.node.libp2p.getPeers = () => [{ toString: () => OWNER_PEER }];
+    h.internals.syncDurableRecoveryContextGraph = async () => (
+      { result: { ...emptyDetailedSync({ completedPhases: 1 }), complete: true } }
+    );
+    h.internals.syncFromPeerDetailed = async () => ({ ...emptyDetailedSync({ completedPhases: 1 }), complete: true });
+    const asked: string[] = [];
+    h.internals.createSwmTargetExecutorSessionV1 = () => ({
+      recoverPrivateTarget: async ({ contextGraphId }: { contextGraphId: string }) => {
+        asked.push(contextGraphId);
+        if (contextGraphId !== readable) throw failure();
+        return { completed: true, insertedDataQuads: 1, insertedMetaQuads: 1, droppedDataTriples: 0 };
+      },
+    });
+
+    await agent.attemptSyncFromPeerWithReconcilerAccounting(OWNER_PEER, {
+      protocolsKey: PROTOCOL_SYNC,
+      connectionKey: null,
+    });
+
+    expect(asked).toEqual(asksTheReadableGraph ? graphIds : failing);
+    const state = peerSyncSessionDriver(agent).snapshot(OWNER_PEER);
+    expect(state.backoff?.failures).toBe(pauses);
+    // Neither round makes the peer count as fully synced.
+    expect(state.lastSuccessfulSync).toBeUndefined();
   });
 
   it('ends when the member is removed', async () => {
