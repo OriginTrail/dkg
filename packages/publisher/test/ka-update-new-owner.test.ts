@@ -9,7 +9,10 @@ import {
   generateEd25519Keypair, knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
-import { DKGPublisher, assertValidPrecomputedUpdateAttestation, computePrivateRootV10 } from '../src/index.js';
+import {
+  DKGPublisher, assertValidPrecomputedUpdateAttestation, computeFlatKCRootV10, computePrivateRootV10,
+  overlayLocallyTrustedKnowledgeAssetControls,
+} from '../src/index.js';
 import { buildUpdateSeal, mockSealCtx } from './_helpers/seal.js';
 import { allRows } from './_helpers/published-asset.js';
 
@@ -178,8 +181,6 @@ describe('the settings of an asset after an update', () => {
     ['stay with the later owner who signed it', NEXT, () => NEXT.address, kept],
     ['start anew for the first owner, who got the asset back', FORMER, () => NEXT.address, anew],
     ['start anew for a third owner', STRANGER, () => NEXT.address, anew],
-    ['start anew for a later owner when the chain does not answer', NEXT, () => { throw new Error('no answer'); }, anew],
-    ['start anew for a later owner when the chain names nobody', NEXT, () => ethers.ZeroAddress, anew],
   ])('of a second version whose record lost its author: %s', async (_what, signer, versionAuthor, expected) => {
     let owner = NEXT;
     const asset = await published(() => owner.address, first);
@@ -194,6 +195,61 @@ describe('the settings of an asset after an update', () => {
     expect(asked.mock.calls).toEqual([[2n]]);
     expect(await asset.settings()).toEqual(expected);
     expect(await asset.author()).toEqual([did(signer)]);
+  });
+
+  /** NEXT's second version comes once more through sync: the record names no author, and its settings are the node's own. */
+  const replaySecondVersion = async ({ store }: Awaited<ReturnType<typeof published>>) => {
+    const meta = contextGraphMetaUri(CG);
+    const own = (await allRows(store)).filter(row => row.graph === meta && row.subject === UAL);
+    const dropped = ['wasAttributedTo', 'assertionVersion', 'merkleRoot', 'accessPolicy', 'allowedPeer', 'publisherPeerId'];
+    const root = ethers.hexlify(computeFlatKCRootV10(content('two'), [])).slice(2);
+    const incoming = [
+      ...own.filter(row => !dropped.some(name => row.predicate.endsWith(name))),
+      { subject: UAL, predicate: 'http://dkg.io/ontology/assertionVersion', object: '"2"^^<http://www.w3.org/2001/XMLSchema#integer>', graph: meta },
+      { subject: UAL, predicate: 'http://dkg.io/ontology/merkleRoot', object: `"${root}"`, graph: meta },
+    ];
+    const record = await overlayLocallyTrustedKnowledgeAssetControls(store, meta, UAL, incoming);
+    await store.deleteByPattern({ graph: meta, subject: UAL });
+    await store.insert(record);
+  };
+
+  it('start anew for a later owner when the replayed record has the settings of the first version', async () => {
+    const asset = await published(() => NEXT.address, first);
+    await replaySecondVersion(asset);
+    expect(await asset.settings()).toEqual({ policy: ['"allowList"'], peer: ['"peer"'], allowed: ['"reader"'] });
+    expect(await asset.author()).toEqual([]);
+    asset.chain.versionAuthor = () => NEXT.address;
+
+    await expect(asset.update(NEXT, { assertionVersion: 3, publisherPeerId: 'third peer' })).resolves.toMatchObject({ status: 'confirmed' });
+
+    expect(await asset.settings()).toEqual(anew);
+  });
+
+  const unavailable = Object.assign(new Error('no endpoint answers'), { code: 'RPC_ENDPOINT_MAJORITY_UNAVAILABLE' });
+  it.each([
+    ['fails without a reason', () => { throw new Error('no answer'); }, 'RPC_ENDPOINTS_EXHAUSTED'],
+    ['names nobody', () => ethers.ZeroAddress, 'RPC_ENDPOINTS_EXHAUSTED'],
+    ['can\'t be reached', () => { throw unavailable; }, 'RPC_ENDPOINT_MAJORITY_UNAVAILABLE'],
+  ])('are not guessed when the chain %s: the update is refused for now, with nothing sent or stored', async (_what, versionAuthor, code) => {
+    const asset = await published(() => NEXT.address, first);
+    await asset.update(NEXT, { publisherPeerId: 'next peer' });
+    await asset.store.deleteByPattern({ graph: contextGraphMetaUri(CG), subject: UAL, predicate: 'http://www.w3.org/ns/prov#wasAttributedTo' });
+    asset.chain.versionAuthor = versionAuthor;
+    const before = await allRows(asset.store);
+
+    await expect(asset.update(NEXT, { assertionVersion: 3 })).rejects.toMatchObject({ code });
+
+    expect(asset.chain.submitted).toHaveLength(1);
+    expect(await allRows(asset.store)).toEqual(before);
+  });
+
+  it('go by the UAL for a second version too when the chain adapter has no way to ask', async () => {
+    const asset = await published(() => NEXT.address, first);
+    await asset.update(NEXT, { publisherPeerId: 'next peer', accessPolicy: 'allowList', allowedPeers: ['other reader'] });
+    await asset.store.deleteByPattern({ graph: contextGraphMetaUri(CG), subject: UAL, predicate: 'http://www.w3.org/ns/prov#wasAttributedTo' });
+    Object.assign(asset.chain, { getKnowledgeAssetVersionAuthor: undefined });
+    await expect(asset.update(NEXT, { assertionVersion: 3, publisherPeerId: 'third peer' })).resolves.toMatchObject({ status: 'confirmed' });
+    expect(await asset.settings()).toEqual(anew);
   });
 });
 

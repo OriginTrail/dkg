@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION,
+  Logger,
   MemoryLayer,
   TypedEventBus,
   buildAssertionSealQuads,
@@ -15,6 +16,8 @@ import {
   UpdateHandler,
   computeFlatKCRootV10,
   computePrivateRootV10,
+  overlayLocallyTrustedKnowledgeAssetControls,
+  replaceLocallyTrustedKnowledgeAssetControls,
   storeKnowledgeAssetWorkspaceHead,
   swmKaWriteLockKey,
 } from '../src/index.js';
@@ -261,11 +264,27 @@ describe('UpdateHandler graph-scoped updates', () => {
     }).toEqual(expected);
   });
 
+  const anew = { policy: ['"public"'], peer: ['"replay-peer"'], allowed: [] };
+  const ZERO = `0x${'00'.repeat(20)}`;
+  const recordOf = async () => {
+    const record = await store.query(`SELECT ?p ?o WHERE { GRAPH <${META}> { <${UAL}> ?p ?o } }`);
+    const objects = (predicate: string) => record.type === 'bindings'
+      ? record.bindings.filter(row => row['p'] === predicate).map(row => row['o']) : [];
+    return {
+      author: objects(`${PROV}wasAttributedTo`),
+      settings: { policy: objects(`${DKG}accessPolicy`), peer: objects(`${DKG}publisherPeerId`), allowed: objects(`${DKG}allowedPeer`) },
+    };
+  };
+  const third = [{ subject: 'urn:new:a', predicate: 'urn:p:value', object: '"a"', graph: '' }];
+  afterEach(() => { Logger.setSink(null); });
+
   it.each([
-    ['keeps the settings of a later owner', NEW_OWNER, NEW_OWNER, former],
-    ['starts anew for the first owner, who got the asset back', NEW_OWNER, AUTHOR, { policy: ['"public"'], peer: ['"replay-peer"'], allowed: [] }],
-    ['starts anew for a later owner when the chain does not answer', undefined, NEW_OWNER, { policy: ['"public"'], peer: ['"replay-peer"'], allowed: [] }],
-  ])('%s, when the record of a second version lost its author', async (_what, secondAuthor, thirdAuthor, expected) => {
+    ['keeps the settings of a later owner', NEW_OWNER, NEW_OWNER, former, 0],
+    ['starts anew for the first owner, who got the asset back', NEW_OWNER, AUTHOR, anew, 0],
+    ['starts anew for a later owner when the chain does not answer', undefined, NEW_OWNER, anew, 1],
+    ['starts anew for the first owner too when the chain does not answer', undefined, AUTHOR, anew, 1],
+    ['starts anew when the chain names nobody', ZERO, AUTHOR, anew, 1],
+  ])('%s, when the record of a second version lost its author', async (_what, secondAuthor, thirdAuthor, expected, warned) => {
     await seedPriorMetadata();
     await store.deleteByPattern({ graph: META, subject: UAL, predicate: `${PROV}wasAttributedTo` });
     await store.deleteByPattern({ graph: META, subject: UAL, predicate: `${DKG}assertionVersion` });
@@ -278,18 +297,41 @@ describe('UpdateHandler graph-scoped updates', () => {
       if (secondAuthor === undefined) throw new Error('no answer');
       return secondAuthor;
     };
-    const quad = { subject: 'urn:new:a', predicate: 'urn:p:value', object: '"a"', graph: '' };
+    const warnings: string[] = [];
+    Logger.setSink(({ level, message: line }) => { if (level === 'warn' && line.includes('default access settings')) warnings.push(line); });
 
-    await handler.handle(message([quad], [], { assertionVersion: '3' }), 'forwarding-peer');
+    await handler.handle(message(third, [], { assertionVersion: '3' }), 'forwarding-peer');
 
-    const record = await store.query(`SELECT ?p ?o WHERE { GRAPH <${META}> { <${UAL}> ?p ?o } }`);
-    const objects = (predicate: string) => record.type === 'bindings'
-      ? record.bindings.filter(row => row['p'] === predicate).map(row => row['o']) : [];
     expect(asked).toEqual([2n]);
-    expect(objects(`${PROV}wasAttributedTo`)).toEqual([`did:dkg:agent:${thirdAuthor}`]);
-    expect({
-      policy: objects(`${DKG}accessPolicy`), peer: objects(`${DKG}publisherPeerId`), allowed: objects(`${DKG}allowedPeer`),
-    }).toEqual(expected);
+    expect(await recordOf()).toEqual({ author: [`did:dkg:agent:${thirdAuthor}`], settings: expected });
+    expect(warnings).toHaveLength(warned);
+    expect(warnings.every(line => line.includes(UAL))).toBe(true);
+  });
+
+  it('starts anew for a later owner when the replayed record has the settings of the first version', async () => {
+    const root = (value: string) => `"${Buffer.from(computeFlatKCRootV10([{ ...third[0]!, object: value }], [])).toString('hex')}"`;
+    const anchor = (version: string, merkleRoot: string): Quad[] => [
+      { subject: UAL, predicate: `${DKG}assertionVersion`, object: `"${version}"^^<${XSD}integer>`, graph: META },
+      { subject: UAL, predicate: `${DKG}merkleRoot`, object: merkleRoot, graph: META },
+    ];
+    await replaceLocallyTrustedKnowledgeAssetControls(store, UAL, [
+      ...anchor('1', root('"first"')),
+      { subject: UAL, predicate: `${DKG}accessPolicy`, object: '"allowList"', graph: META },
+      { subject: UAL, predicate: `${DKG}allowedPeer`, object: '"peer-a"', graph: META },
+      { subject: UAL, predicate: `${DKG}publisherPeerId`, object: '"original-peer"', graph: META },
+    ]);
+    await store.insert(await overlayLocallyTrustedKnowledgeAssetControls(store, META, UAL, [
+      ...anchor('2', root('"second"')),
+      { subject: UAL, predicate: `${DKG}contentScopeVersion`, object: `"${GRAPH_KA_CONTENT_SCOPE_VERSION}"^^<${XSD}integer>`, graph: META },
+    ]));
+    expect(await recordOf()).toEqual({ author: [], settings: former });
+    chainRootCount = 3n;
+    chainAuthor = NEW_OWNER;
+    versionAuthor = async () => NEW_OWNER;
+
+    await handler.handle(message(third, [], { assertionVersion: '3' }), 'forwarding-peer');
+
+    expect(await recordOf()).toEqual({ author: [`did:dkg:agent:${NEW_OWNER}`], settings: anew });
   });
 
   it.each(['head', 'catalog'] as const)('keeps a newer share, named by its %s, that arrives while the update is checked', async (place) => {
