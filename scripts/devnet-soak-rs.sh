@@ -8,7 +8,8 @@
 #   - Random Sampling prover: each core node ticks every 5s, picks an
 #     eligible challenge, builds + submits proofs across many proof
 #     periods. Each core must have made a proof inside the soak, counted
-#     from the chain's own events.
+#     from the chain's own events, and no prover
+#     tick of a core may have ended with corrupted data.
 #   - Publishing: a steady workload of creates with a share (the request
 #     `dkg ka create --share` sends) + `dkg ka publish` spreads KCs across
 #     two registered context graphs, distributing publishes round-robin
@@ -693,6 +694,8 @@ log "Running assertions and writing findings to $FINDINGS"
 EXIT_RC=0
 cd "$REPO_ROOT/packages/evm-module"
 OUT_DIR="$OUT_DIR" \
+DEVNET_DIR="$DEVNET_DIR" \
+START_TS="$START_TS" \
 TIMESERIES="$TIMESERIES" \
 PUBLISH_LOG="$PUBLISH_LOG" \
 EVENTS_LOG="$EVENTS_LOG" \

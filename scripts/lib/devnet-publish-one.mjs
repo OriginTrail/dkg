@@ -29,26 +29,37 @@ export async function minedTransaction(rpcUrl, hash) {
   return { to: result?.to ?? null, ok: result?.status === '0x1' };
 }
 
-/** One new asset from draft to confirmed; throws with the node's last words when it isn't. */
-export async function publishOne({ client, name, contextGraphId, receipt, to, sleep = delay }) {
+/** A new asset, drafted and shared the way a client does it; throws with the node's last words when it isn't. */
+export async function shareOne({ client, name, contextGraphId, subGraphName, sleep = delay,
+  quads = [{ subject: `urn:devnet:${name}`, predicate: 'http://schema.org/name', object: JSON.stringify(name), graph: '' }] }) {
   const lines = [];
   const log = line => { lines.push(line); };
-  const quads = [{ subject: `urn:devnet:${name}`, predicate: 'http://schema.org/name', object: JSON.stringify(name), graph: '' }];
+  const place = subGraphName ? { subGraphName } : {};
   const shared = await shareWithClientRule({ contextGraphId, name, quads, log, sleep,
-    create: (...args) => clientAnswer(() => client.createKnowledgeAsset(...args)),
-    share: (...args) => clientAnswer(() => client.knowledgeAssetShare(...args)),
+    create: (graph, asset, options) => clientAnswer(() => client.createKnowledgeAsset(graph, asset, { ...options, ...place })),
+    share: (graph, asset) => clientAnswer(() => client.knowledgeAssetShare(graph, asset, place)),
     follow: job => followShareJob(job, { budgetMs: 180_000, log,
       readJob: (reference, options) => client.knowledgeAssetShareJob(reference, options) }) });
   if (!shared) throw new Error(`the share did not finish: ${lines.at(-1)}`);
-  const answer = await clientAnswer(() => client.knowledgeAssetPublish(contextGraphId, name));
-  const { status, txHash } = answer.body ?? {};
+}
+
+/** Publishes a shared asset; throws unless the node says confirmed and the chain knows the transaction. */
+export async function publishShared({ client, name, contextGraphId, subGraphName, receipt, to }) {
+  const answer = await clientAnswer(() => client.knowledgeAssetPublish(contextGraphId, name, subGraphName ? { subGraphName } : {}));
+  const { status, txHash, kaId } = answer.body ?? {};
   if (status !== 'confirmed' || !txHash) {
     throw new Error(`the publish was not confirmed: ${answer.error ?? `HTTP ${answer.status} ${JSON.stringify(answer.body)}`}`.slice(0, 600));
   }
   const mined = await receipt(txHash);
   if (!mined.ok) throw new Error(`the chain has no successful transaction ${txHash}`);
   if (to && mined.to?.toLowerCase() !== to.toLowerCase()) throw new Error(`transaction ${txHash} went to ${mined.to}, not to ${to}`);
-  return { txHash, to: mined.to };
+  return { txHash, to: mined.to, kaId };
+}
+
+/** One new asset from draft to confirmed. */
+export async function publishOne(asset) {
+  await shareOne(asset);
+  return publishShared(asset);
 }
 
 async function main(args) {

@@ -153,14 +153,13 @@ Small direct fixes with parent-shell tests:
   API error into empty bindings. Its separate physical store checks remain.
 
 The inspected release-selected inventory is the union of comprehensive,
-full-sweep, and rfc38-all, plus the RC12 release validator:
+full-sweep, and rfc38-all:
 
 ```
 _devnet-full-sweep.sh
 devnet-probe-cg-phonebook.sh
 devnet-probe-hub-rotation.sh
 devnet-probe-multi-rpc-failover.sh
-devnet-rc12-release-validation.sh
 devnet-soak-rs.sh
 devnet-swm-soak-gate.sh
 devnet-test-cli-invite.sh
@@ -203,10 +202,6 @@ contracts mechanically:
 - Invite-flow has other metadata/ownership readers with missing-binding
   defaults, and a raw store COUNT helper that reads only its first row. This PR
   fixes the direct outsider API false pass, not the complete invite suite.
-- RC12 release validation has default-binding readers for VM presence and
-  peer replication; their positive thresholds currently fail on zero, but
-  transport versus invalid response is not distinguished. This release tooling
-  belongs to its owner.
 - SWM ownership/restart uses strict positive assertions but does not fully
   distinguish HTTP/API observation failure. Publish, reject, CLI invite and
   random-sampling mix endpoint-specific result/error checks; they need their
@@ -287,8 +282,8 @@ a skip flag.
 
 The workflow **Network tests** (`.github/workflows/network-tests.yml`) builds once
 and then runs every suite on a fresh six-node devnet of its own, up to 15 at the
-same time. All 79 suites take about an hour and three quarters (estimated, not
-measured yet); the 32 of a release run take about an hour side by side and about
+same time. All 82 suites take about an hour and three quarters (estimated, not
+measured yet); the 35 of a release run take about an hour side by side and about
 three and a half hours in a row. The nightly calls it on
 `testnet-canary` with the word `night` (see
 [the nightly profile](../../../docs/ci-nightly-profile.md#devnet-suites)). Start it

@@ -113,6 +113,12 @@
     },
     { "id": "devnet-soak-rs", "group": "soak", "script": "scripts/devnet-soak-rs.sh", "args": ["1", "${SOAK_RS_SECONDS}"], "skip": "SKIP_SOAK", "minutes": 31,
       "about": "Half an hour of publishing with random sampling: every Core proves, and the one that is stopped half-way proves again after its restart" },
+    { "id": "subgraphs-and-messages", "group": "assets", "script": "scripts/devnet-test-subgraphs-and-messages.mjs", "minutes": 3,
+      "about": "What is written into a sub-graph is in that sub-graph only on other nodes too, and a message to a node that is off arrives once it is back" },
+    { "id": "ownership-and-fees", "group": "assets", "script": "scripts/devnet-test-ownership-and-fees.mjs", "minutes": 3,
+      "about": "Only the new owner of an asset can update it, the treasury gets its share of a publish, and a conviction account pays less" },
+    { "id": "epcis", "group": "assets", "script": "scripts/devnet-test-epcis.mjs", "minutes": 5,
+      "about": "An EPCIS capture on either store until its publication: listed once at every stage, its private part only for the node on its list" },
     { "id": "store-outage", "group": "regression", "script": "scripts/devnet-test-store-outage.sh", "skip": "SKIP_REGRESSIONS", "exit3": "SKIPPED", "minutes": 1,
       "about": "A Core whose store stands still declines with a reason, and confirms again afterwards" },
     { "id": "managed-oxigraph-caller-abort", "group": "regression", "script": "scripts/devnet-test-managed-oxigraph-caller-abort.sh", "skip": "SKIP_REGRESSIONS", "exit3": "SKIPPED", "after": "store-outage", "minutes": 4,
@@ -222,8 +228,8 @@
       "about": "Details of the shares in a graph can be read" },
     { "id": "swm-late-joiner-subgraph", "script": "scripts/devnet-test-swm-late-joiner-subgraph.sh", "minutes": 2,
       "about": "Who joins late gets the shares of a sub-graph" },
-    { "id": "private-cg-membership-recovery", "script": "scripts/devnet-test-private-cg-membership-recovery.sh", "env": { "HARNESS_EXPECT": "fixed", "ADMISSION_MODE": "manual" }, "minutes": 6,
-      "about": "Joining a private graph while its curator is away" },
+    { "id": "private-cg-membership-recovery", "script": "scripts/devnet-test-private-cg-membership-recovery.mjs", "minutes": 6,
+      "about": "Joining a private graph around restarts: refused before the approval, and both of its assets kept afterwards while the curator is away" },
     { "id": "one-graph-promotion", "script": "scripts/devnet-test-one-graph-promotion.mjs", "minutes": 13,
       "about": "Four Edges write into one graph and publish from it" },
     { "id": "rfc64-m0-public-baseline", "pnpm": "test:m0:rfc64-public-baseline", "network": "none", "minutes": 15,
@@ -242,8 +248,6 @@
       "about": "A seller, two buyers and their settlement. Moves the chain's clock over two epochs, so it is the last one" }
   ],
   "elsewhere": {
-    "devnet-soak.sh": "Counts errors but never fails for one. The release run's devnet-soak-rs.sh and devnet-swm-soak-gate.sh check the same traffic.",
-    "devnet-test.sh": "Out of date since July 2026: many of its share calls send an incomplete body. Its sections move into smaller suites.",
     "test:gate0:rfc64-persistence-lifecycle": "Runs on Windows, where it matters most, in rfc64-inventory-windows.yml. Its own tests also run on Linux in ci.yml.",
     "test:gate1:rfc64-public-open-harness": "Runs in ci.yml with the agent's tests, so for every pull request that touches the agent."
   }

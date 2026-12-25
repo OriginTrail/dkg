@@ -1,13 +1,15 @@
 // The RS soak's assertions and report. scripts/devnet-soak-rs.sh runs it
 // from packages/evm-module once the soak window has elapsed. The environment
 // names its inputs and output (OUT_DIR, TIMESERIES, PUBLISH_LOG, EVENTS_LOG,
-// RESTART_WINDOW_FILE, STAKE_BEFORE, STAKE_AFTER, DELEGATORS_FILE, FINDINGS)
-// and the run (ROUND, DURATION_SEC, NUM_CORES, NUM_EDGE). PROOFS_NOT_RUN and
+// RESTART_WINDOW_FILE, STAKE_BEFORE, STAKE_AFTER, DELEGATORS_FILE, FINDINGS,
+// DEVNET_DIR with the nodes' logs) and the run (ROUND, START_TS, DURATION_SEC,
+// NUM_CORES, NUM_EDGE). PROOFS_NOT_RUN and
 // RESTART_NOT_RUN hold the reason why the soak could not check the proofs of
 // every Core or the restart of one; empty, those checks are required. It
 // writes the report to the FINDINGS file, prints the number of ok, warn, fail
 // and not-run lines, and exits 1 when any assertion failed.
 import fs from "node:fs";
+import { corruptedProofTickLines } from "./lib/qa/corrupted-proof-ticks.mjs";
 
 const out = process.env;
 const fail = [];
@@ -167,6 +169,11 @@ if (out.RESTART_NOT_RUN) {
   if (after.length > 0) ok.push(line + ", the first after " + Math.round(Math.min(...after) - restartWindow.startTs) + "s");
   else fail.push(line + "; " + seen);
 }
+
+//    No Core may have held an asset whose proof it could not build.
+const proofData = corruptedProofTickLines({ devnetDir: out.DEVNET_DIR, cores: Number(out.NUM_CORES), sinceSec: Number(out.START_TS) });
+ok.push(...proofData.ok);
+fail.push(...proofData.fail);
 
 // 4. Stake immutability for cores: getNodeStakeV10 must not have shrunk
 for (let i = 0; i < stakeBefore.perCore.length; i++) {

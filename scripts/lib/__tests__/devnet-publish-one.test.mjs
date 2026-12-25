@@ -8,28 +8,35 @@ import { minedTransaction, publishOne } from '../devnet-publish-one.mjs';
 const HASH = `0x${'1'.repeat(64)}`;
 const CONTRACT = '0xAbCdef0000000000000000000000000000000001';
 const shared = { swmShared: true, publishReady: true };
-const confirmed = { status: 'confirmed', txHash: HASH };
+const confirmed = { status: 'confirmed', txHash: HASH, kaId: '7' };
 
-function run({ create = shared, publish = confirmed, mined = { ok: true, to: CONTRACT.toLowerCase() }, to } = {}) {
+function run({ asset = {}, create = shared, publish = confirmed, mined = { ok: true, to: CONTRACT.toLowerCase() }, to } = {}) {
   const calls = [];
   const client = {
-    createKnowledgeAsset: async (graph, name, body) => { calls.push(['create', graph, name, body.quads.length]); return create; },
+    createKnowledgeAsset: async (graph, name, body) => { calls.push(['create', graph, name, body.quads.length, ...(body.subGraphName ? [body.subGraphName] : [])]); return create; },
     knowledgeAssetShare: async () => { throw Object.assign(new Error('refused'), { httpStatus: 409, responseBody: { error: 'refused' } }); },
-    knowledgeAssetPublish: async (graph, name) => {
-      calls.push(['publish', graph, name]);
+    knowledgeAssetPublish: async (graph, name, options) => {
+      calls.push(['publish', graph, name, ...(options.subGraphName ? [options.subGraphName] : [])]);
       if (publish instanceof Error) throw publish;
       return publish;
     },
   };
-  return { calls, result: publishOne({ client, name: 'probe-1', contextGraphId: 'graph', to, receipt: async () => mined, sleep: async () => {} }) };
+  return { calls, result: publishOne({ client, name: 'probe-1', contextGraphId: 'graph', to, receipt: async () => mined, sleep: async () => {}, ...asset }) };
 }
 
 test('a confirmed publish counts when its transaction is on the chain, and went to the wanted contract', async () => {
   const good = run({ to: CONTRACT });
-  assert.deepEqual(await good.result, { txHash: HASH, to: CONTRACT.toLowerCase() });
+  assert.deepEqual(await good.result, { txHash: HASH, to: CONTRACT.toLowerCase(), kaId: '7' });
   assert.deepEqual(good.calls, [['create', 'graph', 'probe-1', 1], ['publish', 'graph', 'probe-1']]);
   await assert.rejects(run({ to: '0x0000000000000000000000000000000000000002' }).result, /went to 0xabcdef.* not to 0x0+2/);
   await assert.rejects(run({ mined: { ok: false, to: null } }).result, /no successful transaction/);
+});
+
+test('an asset of a sub-graph is created and published in it, with the content it is given', async () => {
+  const quad = { subject: 'urn:x', predicate: 'urn:p', object: '"v"', graph: '' };
+  const placed = run({ asset: { subGraphName: 'notes', quads: [quad, quad] } });
+  await placed.result;
+  assert.deepEqual(placed.calls, [['create', 'graph', 'probe-1', 2, 'notes'], ['publish', 'graph', 'probe-1', 'notes']]);
 });
 
 test('a share that is refused, and a publish that is not confirmed or fails, are not a publish', async () => {

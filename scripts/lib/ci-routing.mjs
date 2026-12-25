@@ -560,7 +560,6 @@ export const BUILD_ONLY_SCRIPTS = Object.freeze([
     files: [
       '_devnet-full-sweep.sh',
       'dkg-claude.sh',
-      'epcis-smoke-test.sh',
       'libp2p-soak-test.sh',
       'seed-demo.sh',
       'swm-soak-orchestrate.sh',

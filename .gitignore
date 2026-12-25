@@ -37,9 +37,6 @@ packages/evm-module/cache-devnet/
 # (DEVNET_VERSION_LAYOUT in scripts/devnet.sh): one checkout per ref, built
 # once. Left untracked it marks the build under test as dirty.
 .devnet-versions/
-# Failure artifacts of the devnet membership harness
-# (scripts/devnet-test-private-cg-membership-recovery.sh). Same reason.
-.harness-artifacts/
 # devnet suite `turns/` dirs hold n-quads files generated at test runtime.
 devnet/**/turns/
 # .dkg-testnet-node/ is a default DKG_HOME a daemon writes into when
