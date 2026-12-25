@@ -1,0 +1,2 @@
+# The breaks of the area stores that no test noticed, once more with the new tests, part 1 of 2.
+run again-stores-1 14000 python3 devnet/qa/mutants.py run devnet/qa/stores2.patches 1 2
