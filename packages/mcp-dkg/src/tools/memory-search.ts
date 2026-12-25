@@ -288,6 +288,8 @@ LIMIT ${cap}`;
               ...(plan.subGraphName !== undefined ? { subGraphName: plan.subGraphName } : {}),
               view: plan.view,
               agentAddress,
+              // The other layers answer without it, and the answer names it as left out.
+              notReadyIsFinal: plan.view === 'shared-working-memory',
             })
             .then((r) => ({ plan, bindings: r.bindings ?? [], succeeded: true, notReady: false }))
             .catch((err) => {
