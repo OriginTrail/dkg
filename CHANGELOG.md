@@ -71,6 +71,16 @@ All notable changes to the DKG V10 node are documented here. The format is based
   owner. A member who was listed without a join request waits for the phonebook
   as before, and so does one whose graph has changed owner on the chain or is
   still being registered, or whose approval doesn't name the owner's wallet.
+- A share into a private context graph that isn't registered on the chain also
+  reaches members who were approved after the sharing node had joined. The node
+  now asks the graph's owner for the member list before it shares, with a pause
+  of at least three seconds between two requests, and a share waits at most 1.5
+  seconds for the answer. Before, such a member got these shares minutes later,
+  with its next sync.
+- A node that asked for a new asset before the only peer it knows had it asks
+  again after about a minute. The next pauses are three times as long each, up
+  to twenty minutes. Before, it waited ten minutes after every question as long
+  as it did not know the graph's curator.
 - A peer that refuses the pull of one private graph is no longer paused for its
   other graphs. A refusal counted like a broken connection, which holds back
   every sync with that peer for 5 to 60 minutes.
