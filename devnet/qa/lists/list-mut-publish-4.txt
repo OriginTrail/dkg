@@ -1,0 +1,2 @@
+# Deliberate breaks, area publish, part 4 of 4.
+run mutants-publish-4 14000 python3 devnet/qa/mutants.py run devnet/qa/publish.patches 4 4

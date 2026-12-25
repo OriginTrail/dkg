@@ -1,0 +1,208 @@
+### agent/settled-retry-count-kept
+# Receipt lookups that found nothing keep counting after the receipt was confirmed again; a few short outages far apart add up and a published asset is withdrawn.
+--- a/packages/agent/src/finalization-recovery.ts
++++ b/packages/agent/src/finalization-recovery.ts
+@@ -1280,7 +1280,6 @@
+             'trusted publisher access semantics arrived after settlement',
+           );
+         }
+-        await this.clearSettledRetry(entry);
+       } else {
+         this.log.info(
+           `Finalization recovery settled receipt is ${canonical.status} for ${entry.ual}; `
+
+### agent/moved-receipts-never-expire
+# Inbox entries whose receipt moved to another block are never cleaned up; they fill the limits and later finalizations have to wait.
+--- a/packages/agent/src/finalization-recovery-sqlite-policy.ts
++++ b/packages/agent/src/finalization-recovery-sqlite-policy.ts
+@@ -146,7 +146,7 @@
+ ): void {
+   database.prepare(
+     `DELETE FROM finalization_inbox_v1
+-     WHERE state IN ('RECEIVED','REORGED') AND updated_at < ?`,
++     WHERE state IN ('RECEIVED') AND updated_at < ?`,
+   ).run(now - policy.rawTtlMs);
+   database.prepare(
+     `DELETE FROM finalization_pending_v2 WHERE updated_at < ?`,
+
+### agent/recovery-deletes-shared-operation
+# Recovery of one entity deletes the whole record of a share that names further entities, so those lose their owner and time.
+--- a/packages/agent/src/sync/requester/swm-recovery-apply.ts
++++ b/packages/agent/src/sync/requester/swm-recovery-apply.ts
+@@ -197,7 +197,7 @@
+             const count = raw
+               ? Number.parseInt(String(raw).match(/\d+/u)?.[0] ?? '0', 10)
+               : 0;
+-            if (count === 0) {
++            if (count >= 0) {
+               await deleteByPatternWithoutCount(
+                 params.store,
+                 { graph: metaGraph, subject: operation },
+
+### agent/replaced-graph-keeps-old-mark
+# After a share is replaced, the mark for the earlier content stays; a graph with as many statements is then taken as that content without a check and is never repaired.
+--- a/packages/agent/src/sync/requester/swm-snapshot-materializer.ts
++++ b/packages/agent/src/sync/requester/swm-snapshot-materializer.ts
+@@ -786,7 +786,7 @@
+       // next successful verify otherwise. Ordering is after the replace because
+       // invalidating first would drop a still-valid memo on a replace that then
+       // throws; neither order removes the window.
+-      await invalidateSwmMaterializationWitness(deps.store, graphUri, {
++      if (quads.length === 0) await invalidateSwmMaterializationWitness(deps.store, graphUri, {
+         priority: 'background',
+         source: 'agent.sharedMemorySync.materializeSnapshot.witnessInvalidate',
+       }).catch(() => {});
+
+### agent/exact-fetch-shares-resume-point
+# Fetches of different single assets share one resume point per peer; the second one starts where the first stopped and misses its rows.
+--- a/packages/agent/src/sync/checkpoint/state.ts
++++ b/packages/agent/src/sync/checkpoint/state.ts
+@@ -266,5 +266,5 @@
+   const durableDataVersionSuffix = !includeSharedMemory && phase === 'data'
+     ? '|checkpoint:v2'
+     : '';
+-  return `${remotePeerId}|${contextGraphId}|${includeSharedMemory ? 'swm' : 'durable'}|${phase}${durableDataVersionSuffix}${refSuffix}${sinceSuffix}${recoverySuffix}${assetsSuffix}${requesterScopeSuffix}`;
+-}
++  return `${remotePeerId}|${contextGraphId}|${includeSharedMemory ? 'swm' : 'durable'}|${phase}${durableDataVersionSuffix}${refSuffix}${sinceSuffix}${recoverySuffix}${requesterScopeSuffix}`;
++}
+
+### agent/nudge-skips-other-hosted-names
+# A new asset wakes only one local name of a graph; the same graph hosted under another name waits for the slow periodic pass.
+--- a/packages/agent/src/dkg-agent-swm-host.ts
++++ b/packages/agent/src/dkg-agent-swm-host.ts
+@@ -3350,7 +3350,7 @@
+       // Core-hosted rows are keyed by the SWM namespace of their ACK copies,
+       // so one on-chain graph can have several; each promotes its own copies.
+       for (const [otherCgId, other] of this.subscribedContextGraphs) {
+-        if (otherCgId === localCgId || other.coreHosted !== true) continue;
++        if (otherCgId === localCgId || other.coreHosted !== true) break;
+         if (other.onChainId !== targetOnChain?.toString()) continue;
+         void this.vmReconcileScheduling.triggerLive(otherCgId);
+       }
+
+### agent/failed-pass-skips-old-gaps
+# After a pass that failed while it also looked at the newest assets, the next one goes on behind those and leaves out the older missing assets.
+--- a/packages/agent/src/chain-reconciler.ts
++++ b/packages/agent/src/chain-reconciler.ts
+@@ -506,7 +506,7 @@
+       if (highestDispatched === undefined) return;
+       state.scanOrdinal = Math.max(
+         state.watermark,
+-        Math.min(highestDispatched + 1, passPlan.historicalContinuationOrdinal),
++        highestDispatched + 1,
+       );
+     };
+ 
+
+### agent/forgotten-delivery-counts-as-none
+# When the memory of deliveries is full, a forgotten one counts as "delivered nothing"; a catch-up can call a peer empty that has just sent content.
+--- a/packages/agent/src/sync/shared-memory-peer-deliveries.ts
++++ b/packages/agent/src/sync/shared-memory-peer-deliveries.ts
+@@ -137,7 +137,6 @@
+     this.#prune(this.#now());
+     const lastRowsAtMs = this.#lastRowsAtMs.get(deliveryKey(peerId, contextGraphId));
+     return (lastRowsAtMs !== undefined && lastRowsAtMs >= sinceMs)
+-      || this.#forgottenThroughMs >= sinceMs
+       || [...this.#retainers].some((retains) => retains(peerId, contextGraphId));
+   }
+ 
+
+### agent/refresh-age-kept-over-updates
+# A newer update of an asset inherits the age of the one before; an asset that is updated often is given up although its latest update has just come in.
+--- a/packages/agent/src/vm-refresh.ts
++++ b/packages/agent/src/vm-refresh.ts
+@@ -226,7 +226,7 @@
+         ...(proofBlockNumber !== undefined && proofBlockNumber !== target.blockNumber
+           ? { proofBlockNumber } : {}),
+       }),
+-      firstOfferedAt: now,
++      firstOfferedAt: held?.firstOfferedAt ?? now,
+       seenUpdateKeys,
+       failures: 0,
+       nextAttemptAt,
+
+### publisher/signed-copy-of-passed-version-blocks
+# A Core that signed a copy refuses newer shares for good once the chain is past the version of that copy.
+--- a/packages/publisher/src/workspace-handler.ts
++++ b/packages/publisher/src/workspace-handler.ts
+@@ -850,7 +850,7 @@
+       `ASK { GRAPH <${contextGraphMetaUri(contextGraphId)}> {
+         <${kaUal}> <http://dkg.io/ontology/status> "confirmed" ;
+           <http://dkg.io/ontology/assertionVersion> ?version .
+-        FILTER(?version >= ${atLeast})
++        FILTER(?version = ${atLeast})
+       } }`,
+       { source },
+     );
+### publisher/larger-write-gets-smaller-cleanup
+# A large write that arrives during a clean-up for a small one gets its result; the write is refused although space could have been freed.
+--- a/packages/publisher/src/workspace-snapshot-store.ts
++++ b/packages/publisher/src/workspace-snapshot-store.ts
+@@ -436,9 +436,7 @@
+     if (this.garbageCollectionRun) {
+       const runningRequiredWriteBytes = this.garbageCollectionRequiredWriteBytes;
+       const result = await this.garbageCollectionRun;
+-      return requiredWriteBytes > runningRequiredWriteBytes
+-        ? this.collectGarbage({ requiredWriteBytes })
+-        : result;
++      return result;
+     }
+ 
+     const run = this.collectGarbageOnce(requiredWriteBytes);
+
+### publisher/name-freed-with-unproven-transaction
+# The name of an expired share is freed while a failed publish still waits for proof of its transaction; the asset can be published and paid for twice.
+--- a/packages/publisher/src/expired-share.ts
++++ b/packages/publisher/src/expired-share.ts
+@@ -246,7 +246,7 @@
+   if (!isFailedJob(job)) return job.status !== 'finalized';
+   // Whether this node retries jobs at all is not known here: a retry that is due counts.
+   const { waitingReason } = describeRetryProjection(job, { autoRetryEnabled: true });
+-  return waitingReason === 'backoff' || waitingReason === 'recovery' || waitingReason === 'pending_chain_proof';
++  return waitingReason === 'backoff' || waitingReason === 'recovery';
+ }
+ 
+ /** A publish job that is under way, waits for its next attempt, or whose transaction is unaccounted for. */
+
+### publisher/share-age-from-first-share
+# A name that was shared again counts from its first share, so a fresh share is treated as expired.
+--- a/packages/publisher/src/expired-share.ts
++++ b/packages/publisher/src/expired-share.ts
+@@ -200,7 +200,7 @@
+     ...intents.map(intentTime),
+     ...events.bindings.map(row => Date.parse(stripRdfLiteral(row['at'] ?? ''))),
+   ];
+-  return times.length > 0 && times.every(Number.isFinite) ? Math.max(...times) : undefined;
++  return times.length > 0 && times.every(Number.isFinite) ? Math.min(...times) : undefined;
+ }
+ 
+ function intentTime(term: string): number {
+
+### publisher/listed-version-counts-as-held
+# A newer version that is only listed counts as held although its content is not here; the published share is then never removed.
+--- a/packages/publisher/src/newer-catalog-share.ts
++++ b/packages/publisher/src/newer-catalog-share.ts
+@@ -81,7 +81,7 @@
+   const { publicQuads } = await skolemizeKnowledgeAssetParts(held, [], { allowCanonicalSkolemTerms: true });
+   const current = newer.find((seal) => ethers.hexlify(seal.merkleRoot) === ethers.hexlify(
+     computeFlatKCRootV10(publicQuads, seal.privateMerkleRoot ? [seal.privateMerkleRoot] : [])));
+-  return current === undefined ? undefined : BigInt(current.assertionVersion!);
++  return BigInt((current ?? newer[0]!).assertionVersion!);
+ }
+ 
+ /**
+
+### publisher/publish-ignores-share-in-progress
+# A publish that waited goes on although a new share of the asset has just begun; it stores its older content over it instead of giving way.
+--- a/packages/publisher/src/knowledge-asset-swm-staging.ts
++++ b/packages/publisher/src/knowledge-asset-swm-staging.ts
+@@ -120,8 +120,7 @@
+   let headBefore: HeadRead | undefined;
+   const underWriteLock: UnderWriteLock = (work) => withKeyedLocks(input.writeLocks, [lockKey], async () => {
+     if (headBefore !== undefined && (
+-      sharesInProgress(input.writeLocks).has(lockKey)
+-      || sharedSince(headBefore, await readHead(input, ual), BigInt(assertionVersion))
++      sharedSince(headBefore, await readHead(input, ual), BigInt(assertionVersion))
+     )) throw new KnowledgeAssetSharedDuringStagingError(ual);
+     try {
+       return await work();

@@ -1,0 +1,3 @@
+# Which row blocks the list of node 5's author after a crash in the middle of a share?
+devnet 6
+run why-b 3000 bash devnet/qa/why.sh start rc11-promote-crash rc11-shutdown-mid rc11-promote-finish
