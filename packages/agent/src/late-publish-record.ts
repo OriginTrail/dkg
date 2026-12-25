@@ -15,7 +15,7 @@
  */
 
 import { createRpcTimeoutError, type CanonicalFinalizationReceipt, type OnChainPublishResult } from '@origintrail-official/dkg-chain';
-import { assertionLifecycleUri, contextGraphMetaUri, createOperationContext } from '@origintrail-official/dkg-core';
+import { assertionLifecycleUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext } from '@origintrail-official/dkg-core';
 import {
   VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, computePrivateRootV10, isDefinitivePreAcceptanceSendFailure,
   readConfirmedGraphKnowledgeAssetMetadataEnvelope, withKeyedLocks,
@@ -326,6 +326,7 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
         `Publish transaction ${txHash} is no longer kept: a newer version of ${request.kaUal} is published`);
       return { state: 'gone' };
     }
+    await assertPrivatePartIsHere(agent, request);
     try {
       await agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(recoveryInput(record, receipt, signal));
     } catch (error) {
@@ -364,6 +365,25 @@ async function isReplacedByNewerVersion(
 }
 
 /**
+ * The published copy is public only. An edited draft that was finalized since, or another update that was staged, has
+ * replaced the private part of this version; the asset must not be recorded with that one.
+ */
+async function assertPrivatePartIsHere(agent: DKGAgent, request: KnowledgeAssetVmPublishRequest): Promise<void> {
+  const { contextGraphId, name, subGraphName, agentAddress } = request;
+  const root = bareRoot(request.sealMerkleRoot);
+  // Recorded already: a draft of the next version may have replaced it since.
+  const history = await agent.assertion.history(contextGraphId, name, { agentAddress, subGraphName });
+  if (bareRoot(history?.vmCurrentAssertion) === root && bareRoot(request.vmCurrentAssertion) !== root) return;
+  const privateQuads = await new PrivateContentStore(agent.store, new GraphManager(agent.store))
+    .getKnowledgeAssetPrivateTriples(contextGraphId, createGraphKnowledgeAssetScope(request.kaUal!, request.assertionVersion!), subGraphName);
+  const privateRoot = computePrivateRootV10(privateQuads);
+  if (privateQuads.length !== (request.privateTripleCount ?? 0)
+    || bareRoot(privateRoot && ethers.hexlify(privateRoot)) !== bareRoot(request.privateMerkleRoot)) {
+    throw new Error('this node no longer holds the private part of the published version');
+  }
+}
+
+/**
  * Make sure the asset's lifecycle names the confirmed root as published. The
  * recovery leaves the lifecycle alone when the asset was re-opened or shared
  * again since; then only the published pointer is set beside the newer draft,
@@ -390,14 +410,7 @@ async function recordAsPublished(agent: DKGAgent, request: KnowledgeAssetVmPubli
         merkleRoot: ethers.getBytes(sealMerkleRoot), kaId, batchId: kaId, subGraphName,
       });
       if (copy.status !== 'verified') throw new Error('this node does not hold a verified copy of the published version');
-      // That copy is public only. An edited draft that was finalized since replaced the private part of this version.
-      const privateQuads = await new PrivateContentStore(agent.store, new GraphManager(agent.store))
-        .getKnowledgeAssetPrivateTriples(contextGraphId, copy.scope, subGraphName);
-      const privateRoot = computePrivateRootV10(privateQuads);
-      if (privateQuads.length !== (request.privateTripleCount ?? 0)
-        || bareRoot(privateRoot && ethers.hexlify(privateRoot)) !== bareRoot(request.privateMerkleRoot)) {
-        throw new Error('this node no longer holds the private part of the published version');
-      }
+      await assertPrivatePartIsHere(agent, request);
       if (history.state === 'promoted' && shared === root && (draft ?? root) === root) {
         await stamp();
       } else {

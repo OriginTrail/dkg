@@ -344,6 +344,15 @@ describe('a first publish whose transaction is mined after the wait for it ended
     expect(node.send).toHaveBeenCalledOnce();
   });
 
+  it('is not recorded with a private part that is not its own, though its draft and share are unchanged', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    await store.update!(`DELETE { GRAPH ?g { ?s <urn:secret> ?o } } INSERT { GRAPH ?g { ?s <urn:secret> "other" } } WHERE { GRAPH ?g { ?s <urn:secret> ?o } }`);
+    chain.confirm(sealed);
+    await expect(node.publish()).rejects.toThrow('no longer holds the private part of the published version');
+    expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+    expect(await records()).toHaveLength(1);
+  });
+
   it('gives every old transaction a turn when there are more than one turn asks about', async () => {
     const { agent } = await timedOutPublish();
     const found = await store.query(`SELECT ?r WHERE { GRAPH <${RECORDS}> { ?tx <${RECORDS}:record> ?r } }`);

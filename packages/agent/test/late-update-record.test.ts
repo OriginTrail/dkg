@@ -1,5 +1,5 @@
 import { MockChainAdapter, createRpcTimeoutError, type CanonicalFinalizationReceipt, type CanonicalFinalizationReceiptReadOptions, type CanonicalFinalizationReceiptResolution, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
-import { MemoryLayer, TypedEventBus, buildAuthorAttestationTypedData, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
+import { MemoryLayer, TypedEventBus, buildAuthorAttestationTypedData, buildUpdateAuthorAttestationTypedData, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { generateGraphKnowledgeAssetMetadata, readConfirmedGraphKnowledgeAssetMetadataEnvelope } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
@@ -141,6 +141,21 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
     await write(node, label);
     return sealAndShare(node);
   }
+  /** `/api/update` of version 2 with the public content `label` and the private content `secret`. */
+  async function updateDirectly({ agent }: { agent: DKGAgent }, kaId: bigint, label: string, secret?: string) {
+    const quad = (predicate: string, object: string): Quad => ({ subject: 'urn:asset', predicate, object: `"${object}"`, graph: '' });
+    const send = async (root: Uint8Array) => {
+      const typed = buildUpdateAuthorAttestationTypedData({ chainId: 31337n, kav10Address: `0x${'11'.repeat(20)}`, kaId,
+        newMerkleRoot: root, authorAddress: wallet.address, schemeVersion: 1 });
+      const signature = ethers.Signature.from(await wallet.signTypedData(typed.domain, typed.types, typed.message));
+      return agent.update(kaId, contextGraphId, [quad('urn:label', label)], secret === undefined ? [] : [quad('urn:secret', secret)], { precomputedUpdateAttestation: {
+        expectedNewMerkleRoot: root, authorAddress: wallet.address, schemeVersion: 1,
+        signature: { r: ethers.getBytes(signature.r), vs: ethers.getBytes(signature.yParityAndS) } } });
+    };
+    // The refusal of a wrong root names the right one.
+    const refusal: Error = await send(new Uint8Array(32)).then(() => { throw new Error('not refused'); }, (error: Error) => error);
+    return send(ethers.getBytes(/yielded (0x[0-9a-f]{64})/.exec(refusal.message)![1]!));
+  }
   async function publishedOnce() {
     const node = await startNode();
     await node.agent.assertion.create(contextGraphId, name);
@@ -277,6 +292,25 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
     expect(await node.history()).toMatchObject({ vmCurrentAssertion: bare(first) });
 
     expect((await shareVersion(node, 'second', 'swm')).merkleRoot).toEqual(second.merkleRoot);
+    await expect(node.publish()).resolves.toMatchObject({ status: 'confirmed', onChainResult: { txHash: hashOf(1) } });
+    await expectRecorded(node, first, second);
+    expect(chain.sent).toHaveLength(1);
+  });
+
+  it('is not recorded with the private part of another update, which was staged and then refused', async () => {
+    const { first, second, ...node } = await timedOutUpdate();
+    chain.refuseBeforeSigning = new Error('not enough signatures');
+    await expect(updateDirectly(node, second.reservedKaId!, 'second', 'of another update')).rejects.toThrow('not enough signatures');
+    chain.mine(second);
+    await settleUnconfirmedPublishes(node.agent);
+    await expect(node.publish()).rejects.toThrow('no longer holds the private part of the published version');
+    expect(await node.history()).toMatchObject({ vmCurrentAssertion: bare(first) });
+    expect(await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual: second.kaUal }))
+      .toMatchObject({ envelope: { assertionVersion: '1' } });
+    expect(await records()).toHaveLength(1);
+
+    // The same way puts the right one back: the contract has this version already, so that update is refused too.
+    await expect(updateDirectly(node, second.reservedKaId!, 'second', withPrivatePart ? 'secret second' : undefined)).rejects.toThrow('not enough');
     await expect(node.publish()).resolves.toMatchObject({ status: 'confirmed', onChainResult: { txHash: hashOf(1) } });
     await expectRecorded(node, first, second);
     expect(chain.sent).toHaveLength(1);
