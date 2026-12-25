@@ -6666,7 +6666,7 @@ export class DKGPublisher implements Publisher {
     if (await this.hasActiveAssertionSeal(contextGraphId, name, agentAddress, subGraphName)) {
       throw Object.assign(new Error(
         `Knowledge Asset "${name}" is already finalized. Resume sharing or publishing the existing assertion; ` +
-        'to change its content, reopen it with wm/pull-from or discard an unpublished draft before recreating it.',
+        'to change its content, discard it if it was never shared, or reopen its shared or published version with wm/pull-from.',
       ), { code: 'KA_ASSERTION_ALREADY_FINALIZED' });
     }
   }
@@ -6681,11 +6681,12 @@ export class DKGPublisher implements Publisher {
 
   /**
    * For a caller that replaces a whole draft: refuse what a write refuses, before anything is stored. A new name and a
-   * discarded asset pass, because the create that follows starts their draft.
+   * discarded asset pass, because the create that follows starts their draft. Until the caller calls the returned
+   * function, other changes of the asset wait, so call no other operation of this asset before that.
    */
-  async assertDraftReplaceable(contextGraphId: string, name: string, agentAddress: string, subGraphName?: string): Promise<void> {
+  async holdReplaceableDraft(contextGraphId: string, name: string, agentAddress: string, subGraphName?: string): Promise<() => void> {
     DKGPublisher.validateOptionalSubGraph(subGraphName);
-    return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName, async () => {
+    const check = async () => {
       const { bindings } = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName);
       if (!await this.hasActiveAssertionSeal(contextGraphId, name, agentAddress, subGraphName)) {
         if (bindings.length === 0) return;
@@ -6693,6 +6694,12 @@ export class DKGPublisher implements Publisher {
         if (bindings.some(row => row.p === 'http://dkg.io/ontology/state' && stripSparqlLiteral(row.o) === 'discarded')) return;
       }
       await this.assertDraftWritable(contextGraphId, name, agentAddress, subGraphName);
+    };
+    return new Promise((held, refused) => {
+      this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName, async () => {
+        await check();
+        await new Promise<void>(release => held(release));
+      }).catch(refused);
     });
   }
 
