@@ -19,7 +19,13 @@ export class GasMarginProvider extends ethers.JsonRpcProvider {
   }
 }
 
-/** A provider for the local devnet chain at `rpc`. */
+/**
+ * A provider for the local devnet chain at `rpc`.
+ *
+ * ethers answers a repeated question from its memory for a quarter of a second. The devnet
+ * can mine two transactions of a wallet within that time, and the wallet then sent its next
+ * one with the count from before ("nonce has already been used"). So nothing is remembered.
+ */
 export function devnetProvider(rpc: string): GasMarginProvider {
-  return new GasMarginProvider(rpc, { chainId: 31337, name: 'localhost' });
+  return new GasMarginProvider(rpc, { chainId: 31337, name: 'localhost' }, { cacheTimeout: -1 });
 }
