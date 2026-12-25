@@ -111,18 +111,16 @@ export async function hasLocalMemberList(
 /**
  * A definition-only refresh keeps the local member list. For an authoritative
  * snapshot, also replace delegations with any protocol anchor (including
- * timestamp-only remnants), retaining the node-local root revocation rows,
- * or the rows of the predicates the caller names.
+ * timestamp-only remnants), retaining the node-local root revocation rows.
  */
 export function prepareCuratorMetaReplacement(
   contextGraphId: string, graph: string, snapshot: readonly Quad[], keepLocalMembers: boolean,
-  keptRootPredicates: readonly string[] = [DKG_ONTOLOGY.DKG_REVOKED_AGENT],
 ) {
   const root = contextGraphDataGraphUri(contextGraphId);
   return new PreparedSubjectProjection(keepLocalMembers
     ? { graph, root, keepPredicates: MEMBER_LIST_ROOT_PREDICATES }
     : {
-      graph, root, keepPredicates: keptRootPredicates,
+      graph, root, keepPredicates: [DKG_ONTOLOGY.DKG_REVOKED_AGENT],
       related: { subjectPrefix: memberDelegationPrefix(contextGraphId), anchors: DELEGATION_SUBJECT_PREDICATES },
     }, snapshot);
 }
