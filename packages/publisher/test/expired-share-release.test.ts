@@ -3,7 +3,7 @@
 /** When the name of an expired share is freed, what its record says afterwards, and when the name stays taken. */
 import { describe, expect, it } from 'vitest';
 import { assertionLifecycleUri, contextGraphSharedMemoryMetaUri } from '@origintrail-official/dkg-core';
-import { TripleStoreAsyncLiftPublisher, whileVmPublishRuns, type DKGPublisher } from '../src/index.js';
+import { TripleStoreAsyncLiftPublisher, isShareGone, whileVmPublishRuns, type DKGPublisher } from '../src/index.js';
 import { assertionLifecycleWriteLockKey } from '../src/store-write-locks.js';
 import { KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
 import { AGENT, CG, DKG, ENTITY_3, NAME, SCHEMA, makePublisher, q, registerSubGraph, seedShared } from './_helpers/assertion-pull.js';
@@ -166,5 +166,49 @@ describe('releasing the name of an expired share', () => {
       expect(await release(asset)).toBe(false);
     });
     expect(await release(asset)).toBe(true);
+  });
+});
+
+describe('whether a share is gone from shared memory', () => {
+  const gone = ({ store, shared, subGraphName }: Asset) => isShareGone(store, {
+    contextGraphId: CG, name: NAME, agentAddress: AGENT, subGraphName, kaUal: shared.kaUal, sharedMemoryGraph: shared.sharedGraphUri,
+  });
+
+  it.each([undefined, 'notes'])('is seen after the clean-up, whatever the record of the name says (sub-graph %s)', async (subGraphName) => {
+    const asset = await sharedOnce({ subGraphName });
+    expect(await gone(asset)).toBe(false);
+    await expire(asset);
+    expect(await gone(asset)).toBe(true);
+    expect(await release(asset)).toBe(true);
+    expect(await gone(asset)).toBe(true);
+  });
+
+  it('is not said while a part of it is left, or while a publish of it is queued', async () => {
+    const asset = await sharedOnce();
+    const meta = contextGraphSharedMemoryMetaUri(CG);
+    // The order of the clean-up: the content, the head, and the operations at the end.
+    await asset.store.dropGraph(asset.shared.sharedGraphUri);
+    expect(await gone(asset)).toBe(false);
+    await asset.store.deleteByPattern({ graph: meta, subject: `${asset.shared.kaUal}#dkg-swm-head` });
+    expect(await gone(asset)).toBe(false);
+    await asset.store.dropGraph(meta);
+    expect(await gone(asset)).toBe(true);
+
+    const content = q(ENTITY_3, SCHEMA, '"Carol"', asset.shared.sharedGraphUri);
+    await asset.store.insert([content]);
+    expect(await gone(asset)).toBe(false);
+    await asset.store.delete([content]);
+
+    await new TripleStoreAsyncLiftPublisher(asset.store).enqueueKnowledgeAssetVmPublish(publishOf(asset));
+    expect(await gone(asset)).toBe(false);
+  });
+
+  it('costs one read while it is still there', async () => {
+    const asset = await sharedOnce();
+    const query = asset.store.query.bind(asset.store);
+    let reads = 0;
+    Object.assign(asset.store, { query: (...args: Parameters<typeof query>) => { reads += 1; return query(...args); } });
+    expect(await gone(asset)).toBe(false);
+    expect(reads).toBe(1);
   });
 });
