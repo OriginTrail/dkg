@@ -222,11 +222,14 @@ members. Content requests use the private V2 scoped protocols; the public V1
 protocols do not serve private data. The chain lists an author's assets for the
 whole graph, while a catalog covers one of its sub-graphs. An author asset
 without a row in the catalog is therefore accepted when the node already holds
-the exact finalized version, in whichever sub-graph. The same holds for an asset
-that was transferred and then updated by its new owner: the former owner's
-catalog can no longer supply it. If the node does not hold the version, status
-reports `known-incomplete` with reason `no-authorized-provider`, and the head is
-tried again. The receiver does not use a public or curator fallback.
+the exact finalized version, in whichever sub-graph. An asset that was
+transferred and then updated by its new owner can no longer be supplied by the
+former owner's catalog, even if that catalog still has a row for it. The new
+version must be held in the sub-graph that the catalog covers, and the former
+owner's row is not shown in shared memory. If the node does not hold the
+version, status reports `known-incomplete` with reason
+`no-authorized-provider`, and the head is tried again. The receiver does not use
+a public or curator fallback.
 
 Release 2 private VM recovery supports only the root catalog
 (`subGraphName: null`). A private named-subgraph catalog is rejected before any

@@ -32,7 +32,9 @@ const rpcHarness = createLoopbackJsonRpcTestHarness();
 afterEach(async () => { await rpcHarness.stopAll(); });
 
 const NEW_OWNER = `0x${'77'.repeat(20)}` as EvmAddressV1;
-const content = (value: string): Quad[] => [{ subject: 'urn:test:asset', predicate: 'urn:test:value', object: `"${value}"`, graph: '' }];
+/** One triple for each line of `value`. */
+const content = (value: string): Quad[] => value.split('\n')
+  .map(line => ({ subject: 'urn:test:asset', predicate: 'urn:test:value', object: `"${line}"`, graph: '' }));
 const rootOf = (value: string) => ethers.hexlify(computeFlatKCRootV10(content(value), [])).toLowerCase() as Digest32V1;
 
 interface OnChain { readonly number: bigint; readonly value: string; readonly version: string; readonly author?: EvmAddressV1 }
@@ -80,7 +82,7 @@ async function memberNode(chain: readonly OnChain[], rows: readonly FinalizedVmP
       await store.insert([...generateGraphKnowledgeAssetMetadata({
         contextGraphId: GRAPH, ual: rfc64VmUal(number), merkleRoot: ethers.getBytes(rootOf(value)), publisherPeerId: 'peer',
         accessPolicy: 'ownerOnly', allowedPeers: [], timestamp: new Date('2026-07-22T08:00:00.000Z'), assertionVersion: version,
-        authorAddress: AUTHOR, publicTripleCount: 1, privateTripleCount: 0, assertionGraph: graph, ...(subGraphName ? { subGraphName } : {}),
+        authorAddress: AUTHOR, publicTripleCount: content(value).length, privateTripleCount: 0, assertionGraph: graph, ...(subGraphName ? { subGraphName } : {}),
       }, {
         status: 'confirmed',
         confirmation: {
@@ -141,10 +143,95 @@ describe('an asset of the author that has no row in the root lane of a private g
     expect(await node.verified(1n)).toBe(0);
   });
 
+  it('lets the head advance beside a held version of 12 MB, a size that a catalog row may have too', async () => {
+    const large = Array.from({ length: 600 }, (_, line) => `${line} ${'x'.repeat(20_000)}`).join('\n');
+    const node = await memberNode(
+      [chain[0]!, { number: 2n, value: large, version: '2' }], [await row(1n, 'root lane', '1')],
+    );
+    await node.store.insert(content('root lane').map(quad => ({
+      ...quad, graph: contextGraphLayerUri(GRAPH, MemoryLayer.SharedWorkingMemory, AUTHOR, 1),
+    })));
+    await node.hold(2n, large, '2');
+
+    const transaction = await node.apply();
+    expect(transaction.materializationReceipts.map(({ ual }) => ual)).toEqual([rfc64VmUal(1n)]);
+  });
+
   it('is not called incomplete when the store could not be read', async () => {
     const node = await member();
     node.store.query = async () => { throw new Error('the store does not answer'); };
     await expect(node.apply()).rejects.toMatchObject({ code: 'finalized-vm-runtime-materialization' });
+  });
+});
+
+describe('a held version that was read and proved once', () => {
+  const chain = [
+    { number: 1n, value: 'root lane', version: '1' },
+    { number: 2n, value: 'elsewhere', version: '2' }, { number: 3n, value: 'elsewhere too', version: '1' },
+  ];
+  const graphOf = (number: bigint) => contextGraphLayerUri(GRAPH, MemoryLayer.VerifiableMemory, AUTHOR, Number(number), 'research');
+  const member = async () => {
+    const node = await memberNode(chain, [await row(1n, 'root lane', '1')]);
+    await node.store.insert(content('root lane').map(quad => ({
+      ...quad, graph: contextGraphLayerUri(GRAPH, MemoryLayer.SharedWorkingMemory, AUTHOR, 1),
+    })));
+    const query = node.store.query.bind(node.store);
+    const read: string[] = [];
+    node.store.query = async (sparql, options) => {
+      read.push(...[2n, 3n].filter(number => /SELECT \?s \?p \?o/u.test(sparql) && sparql.includes(`<${graphOf(number)}>`)).map(String));
+      return query(sparql, options);
+    };
+    /** Whose content the check has read since the last call. */
+    return { ...node, contentRead: () => read.splice(0) };
+  };
+
+  it('is not read again for the next head, nor after an attempt that another asset stopped', async () => {
+    const node = await member();
+    await node.hold(2n, 'elsewhere', '2', 'research');
+    await expectIncomplete(node.apply());
+    expect(node.contentRead()).toEqual(['2']);
+
+    await node.hold(3n, 'elsewhere too', '1', 'research');
+    await node.apply();
+    expect(node.contentRead()).toEqual(['3']);
+
+    await node.apply();
+    expect(node.contentRead()).toEqual([]);
+  });
+
+  it.each([
+    ['its content is gone', (node: Awaited<ReturnType<typeof member>>) => node.store.dropGraph(graphOf(2n))],
+    ['its record is gone', (node: Awaited<ReturnType<typeof member>>) =>
+      node.store.deleteByPattern({ graph: contextGraphMetaUri(GRAPH), subject: rfc64VmUal(2n) })],
+  ])('counts no longer when %s, and is proved anew once it is back', async (_what, remove) => {
+    const node = await member();
+    await node.hold(2n, 'elsewhere', '2', 'research');
+    await node.hold(3n, 'elsewhere too', '1', 'research');
+    await node.apply();
+    node.contentRead();
+
+    await remove(node);
+    await expectIncomplete(node.apply());
+
+    await node.store.dropGraph(graphOf(2n));
+    await node.store.deleteByPattern({ graph: contextGraphMetaUri(GRAPH), subject: rfc64VmUal(2n) });
+    await node.hold(2n, 'elsewhere', '2', 'research');
+    node.contentRead();
+    await node.apply();
+    expect(node.contentRead()).toEqual(['2']);
+  });
+
+  it('counts no longer when another version took its place', async () => {
+    const node = await member();
+    await node.hold(2n, 'elsewhere', '2', 'research');
+    await node.hold(3n, 'elsewhere too', '1', 'research');
+    await node.apply();
+
+    await node.store.dropGraph(graphOf(2n));
+    await node.store.deleteByPattern({ graph: contextGraphMetaUri(GRAPH), subject: rfc64VmUal(2n) });
+    await node.hold(2n, 'a later version', '3', 'research');
+
+    await expectIncomplete(node.apply());
   });
 });
 
