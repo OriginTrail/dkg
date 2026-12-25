@@ -491,7 +491,8 @@ export class VmRecoveryRotationPolicy {
       record.collectionDeadlineAt = now
         + this.options.maxBackoffMs;
       record.nextRetryAt = 0;
-    } else if (now >= record.collectionDeadlineAt) {
+    } else if (now >= record.collectionDeadlineAt && !this.missing?.pastFirstHour(target)) {
+      // A round before a pause goes on instead: among many assets one waits longer than that for its next turn.
       // Expired partial evidence fails open and releases its cache slot. Return
       // evidence-free for this pass so a repeatedly ineligible roster cannot
       // refresh all collecting entries just before capacity admission runs.
@@ -628,7 +629,8 @@ export class VmRecoveryRotationPolicy {
         || unavailablePeerIds.has(candidatePeerId));
     const cleanAbsentFromEveryPeer = [...record.candidatePeerIds]
       .every((candidatePeerId) => record.cleanAbsentPeerIds.has(candidatePeerId));
-    if (scheduledEveryPeer && this.missing?.noteRoundOver(target)) {
+    // A peer that was asked alone may answer after the pause: then the next round is due, not another pause.
+    if (scheduledEveryPeer && (record.duringPause || this.missing?.noteRoundOver(target))) {
       // An asset that rests gives its record to another.
       this.records.delete(slotKey);
       return;
