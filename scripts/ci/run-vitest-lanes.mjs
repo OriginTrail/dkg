@@ -67,6 +67,12 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
   try {
     const [jobFlag, job, option, value, ...extra] = process.argv.slice(2);
     if (jobFlag !== '--job' || !job || extra.length || (option !== undefined && !['--row', '--concurrency'].includes(option)) || (option && value === undefined)) throw new Error('usage: run-vitest-lanes.mjs --job JOB [--row N | --concurrency N]');
+    // Trial only: two busy processes per core, so that every test gets about a third of a normal machine.
+    const { availableParallelism } = await import('node:os');
+    const busy = Array.from({ length: availableParallelism() * 2 }, () => spawn(process.execPath, ['-e', 'for (;;);'], { stdio: 'ignore' }));
+    process.once('exit', () => { for (const child of busy) child.kill('SIGKILL'); });
+    console.log(`busy processes: ${busy.length}`);
     process.exitCode = option === '--concurrency' ? await runVitestLanes(job, Number(value)) : await runVitestRow(job, option ? Number(value) : 0);
   } catch (error) { console.error(error.message); process.exitCode = 1; }
+  process.exit();
 }

@@ -68,7 +68,7 @@ jobs:
   changes:
     name: Plan CI delta
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 180
     outputs:
       profile: ${{ steps.profile.outputs.profile }}
       profile_json: ${{ steps.profile.outputs.profile_json }}
@@ -225,7 +225,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run_node == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -404,7 +404,7 @@ jobs:
     needs: [changes, build]
     if: needs.changes.outputs.run_node == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -493,7 +493,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run_node == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -545,7 +545,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.node_test_artifacts == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -574,7 +574,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.kosava_node_ui_e2e == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -611,7 +611,7 @@ jobs:
     needs: [changes, build, evm-node-test-artifacts]
     if: needs.changes.outputs.tornado_core == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.build.outputs.test_matrices)['tornado-core'] }}
@@ -687,7 +687,7 @@ jobs:
     needs: [changes, build]
     if: needs.changes.outputs.tornado_blazegraph == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 180
     # Two runners, each with its own Blazegraph service. `stores` runs the
     # storage and query suites; `services` runs the EPCIS, publisher and agent
     # live suites, the native bootstrap and rollout fixtures, and the steps on
@@ -808,7 +808,7 @@ jobs:
       # the reproduction required (BLAZEGRAPH_REQUIRE_U001F_COLLAPSE=1): the real-engine check cannot turn vacuous when the image changes.
       - name: "Share promote lookup live differential on the provisioned Blazegraph image (U+001F positive control required)"
         if: matrix.group == 'services'
-        timeout-minutes: 5
+        timeout-minutes: 180
         run: |
           set -euo pipefail
           # Fields come from the canonical reader (it validates the whole contract), requested by name like the image contract check does.
@@ -840,7 +840,7 @@ jobs:
       # options must reach the JVM, and an out-of-memory error must end the container so that its restart policy brings it back with its journal.
       - name: "Provisioned Blazegraph container: its store, and a restart after running out of heap (real Docker)"
         if: matrix.group == 'services'
-        timeout-minutes: 9
+        timeout-minutes: 180
         run: pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.blazegraph-docker.config.ts
 
       - name: Upload store conformance packet
@@ -864,7 +864,7 @@ jobs:
     needs: [changes, build]
     if: needs.changes.outputs.tornado_blazegraph == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 180
     services:
       blazegraph:
         image: lyrasis/blazegraph:2.1.5@sha256:56be5edb612e981607edcd4fe1e6d4e66ba3303efc4bb3a7c5c8e6662e598125
@@ -904,7 +904,7 @@ jobs:
 
       # The fixture creates and removes its own Blazegraph namespace.
       - name: "Large graph catalog fixture on Blazegraph"
-        timeout-minutes: 6
+        timeout-minutes: 180
         env:
           BLAZEGRAPH_TEST_URL: http://127.0.0.1:9999/bigdata/namespace/kb/sparql
         run: DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-query exec vitest run --config vitest.large-catalog.config.ts
@@ -912,7 +912,7 @@ jobs:
       # A run that fails every read re-enumerates the catalog each time, which on embedded Oxigraph takes minutes.
       - name: "Large graph catalog fixture on Oxigraph"
         if: ${{ !cancelled() }}
-        timeout-minutes: 10
+        timeout-minutes: 180
         run: DKG_LARGE_CATALOG_ENGINE=oxigraph pnpm --filter @origintrail-official/dkg-query exec vitest run --config vitest.large-catalog.config.ts
 
   # ------------------------------------------------------------------
@@ -937,7 +937,7 @@ jobs:
     needs: [changes, build, evm-node-test-artifacts]
     if: needs.changes.outputs.tornado_publisher == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.build.outputs.test_matrices)['tornado-publisher'] }}
@@ -1000,7 +1000,7 @@ jobs:
     if: needs.changes.outputs.tornado_agent == 'true'
     runs-on: ubuntu-24.04
     # Inventory policy grants native runs headroom for coverage/report cleanup.
-    timeout-minutes: ${{ matrix.timeoutMinutes }}
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.build.outputs.test_matrices)['tornado-agent'] }}
@@ -1048,7 +1048,7 @@ jobs:
       # SQLite/Oxigraph files and replays with fresh loopback peers. No devnet.
       - name: "RFC-64 catalog durable-head process-death recovery"
         if: matrix.sidecars
-        timeout-minutes: 4
+        timeout-minutes: 180
         run: node --experimental-sqlite --import tsx scripts/repro/rfc64-catalog-durable-head.mts
       - name: Upload Vitest JUnit report
         if: always()
@@ -1075,7 +1075,7 @@ jobs:
     needs: [changes, build, evm-node-test-artifacts]
     if: needs.changes.outputs.bura_cli == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.build.outputs.test_matrices)['bura-cli'] }}
@@ -1111,13 +1111,13 @@ jobs:
       # No published converter fits a branch, and without one a node imports only text. Build it as a release does, and convert real files.
       - name: "Document conversion (PDF, Word, HTML, CSV)"
         if: matrix.shard == 1
-        timeout-minutes: 8
+        timeout-minutes: 180
         run: |
           pnpm --filter @origintrail-official/dkg markitdown:build
           pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.markitdown.config.ts
       - name: "Publisher pause/resume process-death durability (Oxigraph)"
         if: matrix.shard == 1
-        timeout-minutes: 3
+        timeout-minutes: 180
         run: node --experimental-sqlite --import tsx scripts/repro/publisher-live-control-restart.test.mts
       - name: Upload Vitest JUnit report
         if: always()
@@ -1130,7 +1130,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.bura_blazegraph_arm64 == 'true'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -1147,7 +1147,7 @@ jobs:
     needs: [changes, build]
     if: needs.changes.outputs.bura_query == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.build.outputs.test_matrices)['bura-supporting'] }}
@@ -1198,7 +1198,7 @@ jobs:
     needs: [changes, build]
     if: needs.changes.outputs.kosava_node_ui == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.build.outputs.test_matrices)['kosava-node-ui'] }}
@@ -1272,7 +1272,7 @@ jobs:
     # Cold 4-node bring-up + on-chain staking/CG registration + one seventh of
     # the real-node suite at one worker, with retries. Generous so a slow
     # runner or a publish retry never flakes the whole lane on a timeout.
-    timeout-minutes: 40
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -1384,7 +1384,7 @@ jobs:
     needs: [changes, build]
     if: needs.changes.outputs.kosava_supporting == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.build.outputs.test_matrices)['kosava-supporting'] }}
@@ -1476,7 +1476,7 @@ jobs:
     needs: [changes, build, evm-node-test-artifacts]
     if: needs.changes.outputs.kosava_hardhat_plugins == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.build.outputs.test_matrices)['kosava-hardhat-plugins'] }}
@@ -1530,7 +1530,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.abi_freshness == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -1610,7 +1610,7 @@ jobs:
     name: "Tornado: Solidity [${{ matrix.shard }}/4]"
     needs: changes
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 180
     # Sharded 4 ways for candidates and protected pushes. Manual runs, the
     # nightly included, use the separate coverage+ratchet job below; the
     # trusted controller accepts either on a push (scripts/lib/ci-results.mjs).
@@ -1751,7 +1751,7 @@ jobs:
     name: "Tornado: Solidity coverage (nightly and manual runs)"
     needs: changes
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 180
     if: github.event_name != 'pull_request' && github.event_name != 'merge_group' && github.event_name != 'push'
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -1822,7 +1822,7 @@ jobs:
     name: "Tornado: static analysis (informational)"
     needs: changes
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 180
     # Always run on push (refreshes Code Scanning baseline). On PR,
     # only run when contracts changed (paths-filter, see `changes`).
     if: github.event_name != 'pull_request' || needs.changes.outputs.contracts == 'true'
@@ -1974,7 +1974,7 @@ jobs:
     if: always()
     needs: [changes, tornado-core, tornado-publisher, tornado-agent, bura-cli, bura-supporting, kosava-node-ui, kosava-supporting, kosava-hardhat-plugins]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -2026,7 +2026,7 @@ jobs:
     if: always()
     needs: [changes, tornado-publisher, kosava-node-ui-e2e]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -2091,7 +2091,7 @@ jobs:
       - profile-results
       - inventory-windows
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 180
     steps:
       - name: Verify semantic runtime lane completed
         env:
