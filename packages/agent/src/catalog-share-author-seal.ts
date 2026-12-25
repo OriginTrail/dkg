@@ -204,23 +204,28 @@ async function keepVerifiedSeal(
  * Before a publish of `author`'s asset reads the seal from `_meta`: keep the
  * seal a catalog share brought when `_meta` holds none, or an older one (the
  * member shared the asset again). Returns the author as
- * `_meta` spells it. Without a usable seal in either place the publish is
+ * `_meta` spells it, whichever way the caller did. Without a usable seal in either place the publish is
  * refused before anything is sent.
  */
 export async function keepCatalogShareAuthorSeal(
   host: CatalogShareSealHost, asset: SharedAssetNameV1, author: string,
 ): Promise<string> {
-  if (isLocalAuthor(host, author)) return author;
-  const decoded = await readCatalogShareAuthorSeal(host.store, asset, author);
-  if (decoded === undefined || !await host.isCuratorOf(asset.contextGraphId)) return author;
-  const held = (await resolveDurableGraphScopedAuthorSealCandidateV1({
-    store: host.store, contextGraphId: asset.contextGraphId as ContextGraphIdV1, agentAddress: author,
+  if (!EVM_ADDRESS.test(author) || isLocalAuthor(host, author)) return author;
+  const shared = await readCatalogShareAuthorSeal(host.store, asset, author);
+  const decoded = shared !== undefined && await host.isCuratorOf(asset.contextGraphId) ? shared : undefined;
+  if (decoded === undefined && author === ethers.getAddress(author.toLowerCase())) return author;
+  const held = await resolveDurableGraphScopedAuthorSealCandidateV1({
+    store: host.store, contextGraphId: asset.contextGraphId as ContextGraphIdV1, agentAddress: author.toLowerCase(),
     assertionCoordinate: asset.name, subGraphName: asset.subGraphName, source: 'agent.vmPublish.heldSeal',
-  }))?.seal;
+  });
+  // The caller may spell the address differently from `_meta`. The rest of the publish reads by the
+  // exact spelling, so a first attempt and a later one both go on with the one `_meta` holds.
+  const heldAs = held?.coordinate.agentAddress ?? author;
+  if (decoded === undefined) return heldAs;
   if (held !== undefined && (
-    BigInt(held.assertionVersion ?? 0) > BigInt(decoded.payload.assertionVersion)
-    || computeCanonicalGraphScopedAuthorSealDigestV1(canonicalGraphScopedAuthorSealFromAssertionSealV1(held)) === decoded.sealDigest
-  )) return author;
+    BigInt(held.seal.assertionVersion ?? 0) > BigInt(decoded.payload.assertionVersion)
+    || computeCanonicalGraphScopedAuthorSealDigestV1(canonicalGraphScopedAuthorSealFromAssertionSealV1(held.seal)) === decoded.sealDigest
+  )) return heldAs;
 
   const ctx = createOperationContext('publishFromSWM');
   const label = `the author seal of "${asset.name}" (${decoded.payload.kaUal} version ${decoded.payload.assertionVersion})`;
@@ -231,7 +236,7 @@ export async function keepCatalogShareAuthorSeal(
   }
   if (held !== undefined) {
     host.log.warn(ctx, `Did not replace ${label} with the one of its catalog share: ${kept.refused}`);
-    return author;
+    return heldAs;
   }
   throw Object.assign(
     new Error(

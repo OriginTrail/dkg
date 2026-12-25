@@ -10,6 +10,7 @@ import {
   assertionLifecycleUri, buildAssertionSealQuads, buildAuthorAttestationTypedData,
   canonicalGraphScopedAuthorSealFromAssertionSealV1, contextGraphAssertionUri, contextGraphMetaUri,
   createGraphKnowledgeAssetScope, generateEd25519Keypair, knowledgeAssetLayerGraphUri,
+  createOperationContext,
   projectCanonicalGraphScopedAuthorSealRowsV1, type AssertionSeal,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
@@ -20,6 +21,7 @@ import {
 import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
+import { createRetireConfirmedGraphScopedSwmTwinIfOrphaned } from '../src/sync/requester/finalized-swm-twin-reconciliation.js';
 import { createPromotionAgentForTest } from './_helpers/promotion-agent.js';
 
 const CURATOR = new ethers.Wallet(`0x${'41'.repeat(32)}`);
@@ -90,10 +92,14 @@ describe('the seal of a catalog share, when the curator publishes the asset', ()
     await store.dropGraph(sharedGraph(author, subGraphName));
     await store.deleteByPattern({ graph: rows[0]!.graph, subject: rows[0]!.subject });
     await store.insert([{ ...quad, graph: sharedGraph(author, subGraphName) }, ...rows as Quad[]]);
-    return { seal, scope };
+    return { seal, scope, sealGraph: rows[0]!.graph };
   }
   const publish = (options: object = { selectedAuthorAgentAddress: MEMBER.address }) =>
     agent.publishFromFinalizedAssertion(CG, NAME, { callerAgentAddress: CURATOR.address, ...options });
+  const sharedTitles = async () => {
+    const found = await store.query(`SELECT ?o WHERE { GRAPH <${sharedGraph(MEMBER)}> { ?s ?p ?o } }`);
+    return found.type === 'bindings' ? found.bindings.map((row) => row['o']) : [];
+  };
   const metaRows = async (subject: string) => {
     const found = await store.query(`SELECT ?p ?o WHERE { GRAPH <${contextGraphMetaUri(CG)}> { <${subject}> ?p ?o } }`);
     return new Map(found.type === 'bindings' ? found.bindings.map((row) => [row['p']!, row['o']!]) : []);
@@ -182,6 +188,72 @@ describe('the seal of a catalog share, when the curator publishes the asset', ()
     const result = await publish();
     expect(result.seal).toMatchObject({ authorAddress: MEMBER.address });
     expect(ethers.hexlify(result.seal.merkleRoot)).toBe(ethers.hexlify(seal.merkleRoot));
+  });
+
+  it('leaves the newer version the member shares while the first one waits for the chain', async () => {
+    const first = await receive();
+    let second!: Awaited<ReturnType<typeof receive>>;
+    mint.mockImplementationOnce((async (params: Parameters<MockChainAdapter['createKnowledgeAssets']>[0]) => {
+      second = await receive({ title: 'Second', version: 2 });
+      return MockChainAdapter.prototype.createKnowledgeAssets.call(chain, params);
+    }) as never);
+
+    const published = await publish();
+    expect(published.status).toBe('confirmed');
+    expect(ethers.hexlify(published.seal.merkleRoot)).toBe(ethers.hexlify(first.seal.merkleRoot));
+    expect(await store.countQuads(knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, first.scope))).toBe(1);
+    expect(await sharedTitles()).toEqual(['"Second"']);
+
+    // An update carries the author's signature, so this node has the member's key here.
+    agent.getCustodialAgentPrivateKey = (address: string) =>
+      address.toLowerCase() === MEMBER.address.toLowerCase() ? MEMBER.privateKey : undefined;
+    const { reservedKaId, merkleRoot } = second.seal;
+    agent.update = vi.fn(async () => ({
+      kaId: reservedKaId, ual: second.scope.ual, merkleRoot, kaManifest: [], status: 'confirmed',
+      onChainResult: { txHash: '0xupdate', blockNumber: 10, blockTimestamp: 0, batchId: reservedKaId,
+        startKAId: reservedKaId, endKAId: reservedKaId, publisherAddress: CURATOR.address },
+    }));
+    const updated = await publish();
+    expect(updated.status).toBe('confirmed');
+    expect(ethers.hexlify(updated.seal.merkleRoot)).toBe(ethers.hexlify(merkleRoot));
+    expect(agent.update).toHaveBeenCalledExactlyOnceWith(reservedKaId, CG, [content('Second')], [],
+      expect.objectContaining({ kaUal: second.scope.ual, assertionVersion: '2' }));
+    expect(mint).toHaveBeenCalledOnce();
+    // Now the second version is the published one, and its shared copy goes.
+    expect(await sharedTitles()).toEqual([]);
+  });
+
+  it.each([
+    ['keeps a newer share', 2, 'Second', 1n, 0],
+    ['removes the published version', 2, 'Second', 2n, 1],
+    ['removes the published version that was fetched over a newer share', 2, 'First', 1n, 1],
+  ])('the clean-up of a copy without a shared-memory head %s', async (_, version, held, confirmed, retired) => {
+    const { scope } = await receive({ title: 'Second', version });
+    await store.dropGraph(sharedGraph(MEMBER));
+    await store.insert([{ ...content(held), graph: sharedGraph(MEMBER) }]);
+    const retire = vi.fn(async () => {});
+    await createRetireConfirmedGraphScopedSwmTwinIfOrphaned({ store, writeLocks: new Map(), retire })({
+      contextGraphId: CG, ual: scope.ual, agentAddress: scope.agentAddress, kaNumber: 7n, assertionVersion: confirmed,
+    }, createOperationContext('system'));
+    expect(retire).toHaveBeenCalledTimes(retired);
+  });
+
+  it.each([
+    ['is still there', false],
+    ['is gone', true],
+  ])('publishes on a retry with the author in lower case when the catalog\'s seal %s', async (_, dropped) => {
+    const { sealGraph } = await receive();
+    const lowerCase = () => agent.publishFromFinalizedAssertion(CG, NAME, { agentAddress: MEMBER.address.toLowerCase() });
+    mint.mockRejectedValueOnce(new Error('chain unavailable') as never);
+    await lowerCase().catch(() => undefined);
+    // The first attempt got as far as the chain and left the seal behind.
+    expect(mint).toHaveBeenCalledOnce();
+    expect((await memberSeal()).size).toBeGreaterThan(0);
+    if (dropped) await store.dropGraph(sealGraph);
+
+    expect(await lowerCase()).toMatchObject({
+      status: 'confirmed', assertionUri: contextGraphAssertionUri(CG, MEMBER.address, NAME) });
+    expect(mint).toHaveBeenCalledTimes(2);
   });
 
   it('says that an update needs the author\'s signature, as for any other share', async () => {
