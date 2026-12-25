@@ -11,11 +11,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   MemoryLayer, TypedEventBus, assertionLifecycleUri, contextGraphMetaUri, contextGraphSharedMemoryMetaUri,
   contextGraphSubGraphUri, createGraphKnowledgeAssetScope, generateEd25519Keypair, knowledgeAssetLayerGraphUri,
+  type ContextGraphIdV1, type EvmAddressV1, type SwmAuthorInventoryRowV1,
 } from '@origintrail-official/dkg-core';
-import { DKGPublisher, TripleStoreAsyncLiftPublisher, generateGraphKnowledgeAssetMetadata } from '@origintrail-official/dkg-publisher';
+import { DKGPublisher, TripleStoreAsyncLiftPublisher, assertionLifecycleWriteLockKey, generateGraphKnowledgeAssetMetadata, whileVmPublishRuns } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { KA_VM_BROADCAST_TX, KA_VM_INCLUSION, KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
+import { expiredInventoryRowsV1 } from '../src/internal/expired-inventory-row.js';
 import { applyPublishedNamedKaVmLifecycle, type PublishedNamedKaVmLifecycleInput } from '../src/named-ka-vm-lifecycle.js';
 import { selectVerifiedDurableSyncQuads } from '../src/sync/durable-integrity.js';
 import { readDurableMetaPage } from '../src/sync/responder/graph-plan.js';
@@ -643,6 +645,98 @@ describe('the name of an expired share', () => {
       await node.agent.insertSyncedQuadsAndInvalidateListCache(page!.filter(quad => !first.has(quad.subject)));
       expect((await node.history()).events, `cut after ${cut} subjects`).toEqual((await before.history()).events);
     }
+  });
+
+  describe('and its row in the list of the author', () => {
+    const author = AUTHOR.toLowerCase() as EvmAddressV1;
+    const rowOf = (seal: Seal, sharedAt = Date.now()) => ({
+      assertionCoordinate: NAME, assertionVersion: seal.assertionVersion, kaUal: seal.kaUal, sharedAt: `${sharedAt}`,
+    }) as SwmAuthorInventoryRowV1;
+    /** Whether the row can leave the list now. */
+    const canGo = async ({ store, publisher }: Node, row: SwmAuthorInventoryRowV1, sharedMemoryTtlMs?: number) => {
+      const rows = expiredInventoryRowsV1({ store, publisher, sharedMemoryTtlMs }, CG as ContextGraphIdV1, author);
+      return rows !== undefined && rows.isDue(row) && await rows.isGone(row);
+    };
+    const expired = async () => {
+      const node = await open();
+      await node.create();
+      const seal = await node.share('first');
+      const row = rowOf(seal);
+      later(31);
+      await expect(node.expire()).resolves.toBe(1);
+      return { node, seal, row };
+    };
+
+    it('goes once the clean-up has removed the share, also after the name was used for something else', async () => {
+      const node = await open();
+      await node.create();
+      const row = rowOf(await node.share('first'));
+      expect(await canGo(node, row)).toBe(false);
+      later(31);
+      // The time is up, and the clean-up has not come by yet.
+      expect(await canGo(node, row)).toBe(false);
+      await expect(node.expire()).resolves.toBe(1);
+      expect(await canGo(node, row)).toBe(true);
+
+      await node.create();
+      await node.write('a new draft');
+      expect(await canGo(node, row)).toBe(true);
+    });
+
+    it('stays on a node where nothing expires, or where the limit is longer', async () => {
+      const { node, row } = await expired();
+      expect(await canGo(node, row, 0)).toBe(false);
+      expect(await canGo(node, row, 40 * DAY)).toBe(false);
+      expect(await canGo(node, row, 30 * DAY)).toBe(true);
+    });
+
+    it('stays when the asset was shared again', async () => {
+      const { node, row } = await expired();
+      await node.create();
+      const again = await node.share('first');
+      expect(again).toMatchObject({ kaUal: row.kaUal, assertionVersion: row.assertionVersion });
+      expect(await canGo(node, row)).toBe(false);
+    });
+
+    it('stays while the store cannot answer', async () => {
+      const { node, row } = await expired();
+      vi.spyOn(node.store, 'query').mockRejectedValueOnce(new Error('the store is busy'));
+      await expect(canGo(node, row)).rejects.toThrow('the store is busy');
+      expect(await canGo(node, row)).toBe(true);
+    });
+
+    it('stays while a publish of the asset is queued', async () => {
+      const { node, seal, row } = await expired();
+      const queue = new TripleStoreAsyncLiftPublisher(node.store);
+      await queue.enqueueKnowledgeAssetVmPublish({
+        ...kaVmPublishRequest({ contextGraphId: CG, name: NAME, kaUal: seal.kaUal, reservedUal: seal.kaUal, assertionVersion: seal.assertionVersion }),
+        agentAddress: AUTHOR,
+      });
+      expect(await canGo(node, row)).toBe(false);
+    });
+
+    it('stays while a publish of the asset runs, and while its transaction is open', async () => {
+      const { node, seal, row } = await expired();
+      await whileVmPublishRuns(node.publisher, assertionLifecycleWriteLockKey(CG, NAME, AUTHOR), async () => {
+        expect(await canGo(node, row)).toBe(false);
+      });
+      expect(await canGo(node, row)).toBe(true);
+
+      const records = 'urn:dkg:local:unconfirmed-publishes';
+      const record = Buffer.from(JSON.stringify({ txHash: '0x01', signedAtMs: START, request: { kaUal: seal.kaUal } })).toString('base64url');
+      await node.store.insert([
+        q(`${records}:0x01`, `${records}:ual`, `"${seal.kaUal}"`, records), q(`${records}:0x01`, `${records}:record`, `"${record}"`, records),
+      ]);
+      expect(await canGo(node, row)).toBe(false);
+      await node.store.dropGraph(records);
+      expect(await canGo(node, row)).toBe(true);
+    });
+
+    it('stays for a share in the form of an older version, which never expires', async () => {
+      const { node, seal, row } = await expired();
+      await node.store.insert([q('urn:report', 'urn:text', '"first"', node.layerGraph(seal, MemoryLayer.SharedWorkingMemory))]);
+      expect(await canGo(node, row)).toBe(false);
+    });
   });
 });
 

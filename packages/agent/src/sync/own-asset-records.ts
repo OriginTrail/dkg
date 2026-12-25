@@ -77,15 +77,21 @@ export async function withoutOwnAssetRecords(
     }
   }
   // A record names its last share, and so does the event of that share. A page can also have other events only.
+  // A member can hold two shares of one name, when the same wallet made the other one on a second node: its event
+  // stays out, or the next publish here would look for that share.
   const servedShares = new Map<string, string[]>();
-  for (const [{ predicate, object }, { lifecycle }] of own) {
-    if (predicate === SHARE_OPERATION_ID) servedShares.set(lifecycle, [...servedShares.get(lifecycle) ?? [], object]);
+  const shareOfEvent = new Map<string, string>();
+  for (const [{ subject, predicate, object }, { lifecycle, event }] of own) {
+    if (predicate !== SHARE_OPERATION_ID) continue;
+    servedShares.set(lifecycle, [...servedShares.get(lifecycle) ?? [], object]);
+    if (event) shareOfEvent.set(subject, object);
   }
   const events = await missingRows(store, records.filter(quad => {
     const rows = own.get(quad);
     const record = rows?.event && held.get(rows.lifecycle);
-    return record && record.states.size > 0 && record.shares.size > 0
-      && (servedShares.get(rows!.lifecycle)?.some(share => record.shares.has(share)) ?? true);
+    const share = shareOfEvent.get(quad.subject);
+    return record && record.states.size > 0 && record.shares.size > 0 && (share === undefined || record.shares.has(share))
+      && (servedShares.get(rows!.lifecycle)?.some(served => record.shares.has(served)) ?? true);
   }), options);
   const kept: Quad[] = [];
   const states: Quad[] = [];

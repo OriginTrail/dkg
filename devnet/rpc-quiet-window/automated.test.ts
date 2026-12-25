@@ -15,7 +15,9 @@ const OBSERVATION_MS = Number(process.env.RPC_QUIET_WINDOW_MS ?? 185_000);
 const MIN_EVALUATED_WINDOWS = Number(process.env.RPC_QUIET_MIN_WINDOWS ?? 1);
 const MAX_ETH_GETLOGS = Number(process.env.RPC_QUIET_MAX_ETH_GETLOGS ?? 20);
 const MAX_ETH_CHAINID = Number(process.env.RPC_QUIET_MAX_ETH_CHAINID ?? 5);
-const MAX_TOTAL = Number(process.env.RPC_QUIET_MAX_TOTAL ?? 120);
+// About 120 on six fresh nodes. A Core prepares a proof every five seconds here, and without any asset to prove each one is
+// refused; for a wallet that has sent a transaction, each reads the wallet's transaction count first.
+const MAX_TOTAL = Number(process.env.RPC_QUIET_MAX_TOTAL ?? 130);
 const EXPECTED_DEVNET_NODES = Number(process.env.RPC_QUIET_EXPECTED_NODES ?? 6);
 const EXPECTED_RPC_USAGE_WINDOW_SECONDS = Number(process.env.RPC_QUIET_EXPECTED_WINDOW_SECONDS ?? 60);
 
