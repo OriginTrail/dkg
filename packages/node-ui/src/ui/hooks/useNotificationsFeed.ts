@@ -40,6 +40,8 @@ import {
 import { api } from '../api-wrapper.js';
 import { useNodeEvents } from './useNodeEvents.js';
 import { useVisibilityPolling } from './useVisibilityPolling.js';
+import { CURATOR_ONLY, couldNot } from '../lib/error-copy.js';
+import { truncateAddress } from '../lib/format.js';
 
 /** The daemon's benign "this request was already approved/denied (here or in
  *  another tab/curator)" signal. The pane treats it as success → "Already
@@ -247,8 +249,19 @@ export function classifyActionError(err: unknown): ActionResult {
   }
   // The daemon's owner assertion throws "Only the context graph creator can
   // manage invitations" (and the parallel "…join requests" for reject, G1).
-  const roleError = /context graph creator|manage (invitations|join requests)|curator/i.test(msg);
+  const roleError = CURATOR_ONLY.test(msg);
   return { ok: false, error: msg, roleError };
+}
+
+/** What the Share dialog and the Overview say when an approve or reject didn't go through.
+ *  `handled`: it was decided elsewhere, so the list on screen is out of date. */
+export interface JoinRequestFailure { handled: boolean; text: string }
+
+export function joinRequestFailure(action: 'approve' | 'reject', agentAddress: string, err: unknown): JoinRequestFailure {
+  const who = truncateAddress(agentAddress);
+  return classifyActionError(err).ok
+    ? { handled: true, text: `The request from ${who} was already handled.` }
+    : { handled: false, text: couldNot(`${action} ${who}`, err, `${action} join requests`) };
 }
 
 export function useNotificationsFeed(): UseNotificationsFeed {
