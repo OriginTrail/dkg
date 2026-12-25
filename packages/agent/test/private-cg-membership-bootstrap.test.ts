@@ -990,6 +990,38 @@ describe('private CG membership bootstrap recovery', () => {
     }));
   });
 
+  it('cleans and bounds the reason of a queued refusal before it is logged (#1685)', async () => {
+    ({ agent } = await createAgent('PrivateBootstrapNoisyQueuedNack'));
+    const contextGraphId = 'private-bootstrap-noisy-queued-nack';
+    const agentAddress = agent.getDefaultAgentAddress()!;
+    const curatorPeerId = '12D3KooWPrivateBootstrapNoisyCurator';
+    const delegation = await agent.signJoinRequest(contextGraphId, agentAddress);
+    const requestGeneration = agent.getJoinRequestGeneration(delegation);
+    await agent.setRequesterJoinRequestPending(contextGraphId, agentAddress, requestGeneration, curatorPeerId);
+    const rejected: Array<{ reason?: string }> = [];
+    (agent as any).eventBus.on(DKGEvent.JOIN_REJECTED, (event: { reason?: string }) => rejected.push(event));
+    const warn = vi.spyOn((agent as any).log, 'warn');
+
+    await agent.handleJoinRequestOutboxResponse({
+      peerId: curatorPeerId,
+      requestPayload: encoder.encode(JSON.stringify({ contextGraphId, delegation, requestGeneration })),
+      response: encoder.encode(JSON.stringify({
+        ok: false,
+        error: `peer\nrate \u001b[31mlimit\u009b ${'x'.repeat(5_000)}`,
+      })),
+    });
+
+    // The same text as for a refusal that comes back at once.
+    expect(rejected).toHaveLength(1);
+    const reason = rejected[0].reason!;
+    expect(reason).toMatch(/^peer rate \[31mlimit x+…$/);
+    expect(reason.length).toBe(512);
+    expect(warn.mock.calls.map(([, message]) => message)).toContain(
+      `Queued join request for "${contextGraphId}" was rejected by curator ${curatorPeerId.slice(-8)}: ${reason}`,
+    );
+    warn.mockRestore();
+  });
+
   it('ignores queued NACKs from unrelated peers and stale generations', async () => {
     ({ agent } = await createAgent('PrivateBootstrapGuardQueuedNack'));
     const contextGraphId = 'private-bootstrap-guard-queued-nack';
