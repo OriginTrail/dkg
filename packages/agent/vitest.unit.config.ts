@@ -126,6 +126,7 @@ export default defineConfig({
       "test/core-hosted-definition.test.ts",
       // #3421 — a graph's member list is taken only from its curator.
       "test/curator-meta-member-list.test.ts",
+      "test/share-member-list-refresh.test.ts",
       "test/core-hosted-owner-peer-tie.test.ts",
       "test/owner-tie-offer.test.ts",
       "test/fresh-meta-fetch.test.ts",
