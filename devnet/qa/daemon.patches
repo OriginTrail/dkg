@@ -1,0 +1,362 @@
+### cli/npm-update-slot-unchecked
+# An npm update that stopped before the switch to the new slot is recorded as done: the node keeps the old version and says that it runs the new one.
+--- a/packages/cli/src/daemon/auto-update.ts
++++ b/packages/cli/src/daemon/auto-update.ts
+@@ -370,7 +370,7 @@
+   const pending = await readPendingUpdateState();
+   if (pending) {
+     const active = await activeSlot();
+-    if (active === pending.target && pending.version === targetVersion) {
++    if (pending.version === targetVersion) {
+       await writeFileAtomic(versionFile, pending.version);
+       await clearPendingUpdateState();
+       log(
+
+### cli/git-update-commit-forgotten
+# After a git update whose switch succeeded but was not recorded, the node goes on with the old commit and installs the same update again.
+--- a/packages/cli/src/daemon/auto-update.ts
++++ b/packages/cli/src/daemon/auto-update.ts
+@@ -865,7 +865,6 @@
+       if (pending.commit) await writeFileAtomic(commitFile, pending.commit);
+       if (pending.version) await writeFileAtomic(versionFile, pending.version);
+       await clearPendingUpdateState();
+-      currentCommit = pending.commit || currentCommit;
+       log(
+         `Auto-update: recovered pending update state for slot ${pending.target}.`,
+       );
+
+### cli/rate-limit-window-not-renewed
+# The minute of a request limit is not renewed when it ends: a caller over the limit stays refused with 429 until the next sweep.
+--- a/packages/cli/src/daemon/http-utils.ts
++++ b/packages/cli/src/daemon/http-utils.ts
+@@ -1490,7 +1490,7 @@
+     if (this._exempt.has(pathname)) return true;
+     const now = Date.now();
+     let bucket = this._hits.get(ip);
+-    if (!bucket || now >= bucket.resetAt) {
++    if (!bucket) {
+       bucket = { count: 0, resetAt: now + 60_000 };
+       this._hits.set(ip, bucket);
+     }
+
+### cli/unknown-name-taken-as-peer
+# An agent name that nobody has is used as a peer id: the sender gets a dial error instead of the answer that the agent was not found.
+--- a/packages/cli/src/daemon/http-utils.ts
++++ b/packages/cli/src/daemon/http-utils.ts
+@@ -344,7 +344,7 @@
+     (a) =>
+       a.name.toLowerCase() === lower || a.name.toLowerCase().startsWith(lower),
+   );
+-  return match?.peerId ?? null;
++  return match?.peerId ?? nameOrId;
+ }
+ 
+ export function validateWritableQuadLiteralSizes(
+
+### cli/dial-timeout-as-bad-request
+# A connection that timed out is answered with 400 instead of 504: the client takes its request for wrong and does not try again.
+--- a/packages/cli/src/daemon/http-utils.ts
++++ b/packages/cli/src/daemon/http-utils.ts
+@@ -1830,7 +1830,7 @@
+       msg,
+     )
+   ) {
+-    return { status: 504, sanitized };
++    return { status: 400, sanitized };
+   }
+   if (
+     /\b(invalid (peer|peerId|multihash|base|batchId|verifiableMemoryId|contextGraphId|policyUri|contextGraphId)|could not parse|parse (peer|peerId)|peer (id|ID) (is not valid|invalid)|malformed|bad request|incorrect length)\b/i.test(
+
+### cli/catchup-newest-job-forgotten
+# When an old catch-up job is dropped from the full list, the newer job of the same graph is forgotten too: its status is answered as not found.
+--- a/packages/cli/src/daemon/context-graph-catchup-job.ts
++++ b/packages/cli/src/daemon/context-graph-catchup-job.ts
+@@ -87,8 +87,7 @@
+     const removed = catchupTracker.jobs.get(oldestId);
+     catchupTracker.jobs.delete(oldestId);
+     if (
+-      removed &&
+-      catchupTracker.latestByContextGraph.get(removed.contextGraphId) === oldestId
++      removed
+     ) {
+       catchupTracker.latestByContextGraph.delete(removed.contextGraphId);
+     }
+
+### cli/catchup-metadata-not-asked-again
+# A catch-up that started with no peer connected does not ask for the graph's declaration again at its end: the graph is reported synced, and writes to it are refused as an unknown graph.
+--- a/packages/cli/src/daemon/context-graph-catchup-job.ts
++++ b/packages/cli/src/daemon/context-graph-catchup-job.ts
+@@ -139,7 +139,7 @@
+     // local write to it is refused as an unknown graph. A job that local
+     // backpressure deferred runs again, and pulls at its start then.
+     if (
+-      (metadataPull === 'not-found' || metadataPull === 'no-connected-peers')
++      metadataPull === 'not-found'
+       && !(result.deferredBackpressure > 0)
+     ) {
+       await pullMetadata(targetContextGraphId);
+
+### cli/catchup-answered-as-unreachable
+# A catch-up whose peers answered without finishing is reported as unreachable instead of failed: the user is told that nobody holds the data.
+--- a/packages/cli/src/context-graph-readiness.ts
++++ b/packages/cli/src/context-graph-readiness.ts
+@@ -487,7 +487,7 @@
+     return { jobStatus, error };
+   }
+ 
+-  if (result.peersTried > 0 && (result.peersResponded ?? result.peersSucceeded) === 0) {
++  if (result.peersTried > 0 && result.peersSucceeded === 0) {
+     return {
+       jobStatus: 'unreachable',
+       error: "No peer could deliver this project's data — the curator may be offline, or no node currently holds the data. You can still send a signed join request; they will receive it next time they come online.",
+
+### cli/trac-floor-from-network-first
+# The network's TRAC floor for publishing wallets wins over the one in the operator's own configuration, which then has no effect.
+--- a/packages/cli/src/config.ts
++++ b/packages/cli/src/config.ts
+@@ -1935,7 +1935,7 @@
+   );
+   if (minPublisherNativeWei !== undefined) merged.minPublisherNativeWei = minPublisherNativeWei;
+   const minPublisherTracWei = parseWeiFloor(
+-    cfg?.minPublisherTracWei ?? net?.minPublisherTracWei,
++    net?.minPublisherTracWei ?? cfg?.minPublisherTracWei,
+     'chain.minPublisherTracWei',
+   );
+   if (minPublisherTracWei !== undefined) merged.minPublisherTracWei = minPublisherTracWei;
+
+### cli/host-recovery-counts-envelopes
+# Shared memory recovered from the hosting nodes is counted in messages instead of triples: the answer names too small a number of restored triples.
+--- a/packages/cli/src/daemon/routes/memory.ts
++++ b/packages/cli/src/daemon/routes/memory.ts
+@@ -1006,7 +1006,7 @@
+           // `catchupSwmFromHost` / `SharedMemoryApplyOutcome`) for
+           // the triples total surfaced as `appliedTotal` and rolled
+           // into the top-level `totalInsertedTriples`.
+-          const appliedTotal = peerResults.reduce((sum: number, r: any) => sum + (r.appliedTriples ?? 0), 0);
++          const appliedTotal = peerResults.reduce((sum: number, r: any) => sum + (r.applied ?? 0), 0);
+           const appliedEnvelopes = peerResults.reduce((sum: number, r: any) => sum + (r.applied ?? 0), 0);
+           hostCatchup.push({ contextGraphId: cg.contextGraphId, peers: peerResults, appliedEnvelopes, appliedTotal });
+         } catch (err: any) {
+
+### cli/running-import-forgotten
+# With more than 1,000 import records, a running import can be dropped from the list: asking for its status finds nothing.
+--- a/packages/cli/src/extraction-status.ts
++++ b/packages/cli/src/extraction-status.ts
+@@ -44,9 +44,7 @@
+ 
+   for (const [assertionUri, record] of oldestFirst) {
+     if (extractionStatus.size <= MAX_EXTRACTION_STATUS_RECORDS) break;
+-    if (record.status !== 'in_progress') {
+-      extractionStatus.delete(assertionUri);
+-    }
++    extractionStatus.delete(assertionUri);
+   }
+ }
+ 
+
+### cli/agent-page-repeats-last-row
+# The next page of the agent list starts with the last row of the page before: with a limit of 1 a client that follows the cursor never gets further.
+--- a/packages/cli/src/daemon/routes/agents-list.ts
++++ b/packages/cli/src/daemon/routes/agents-list.ts
+@@ -231,7 +231,7 @@
+       || (
+         cursorPosition.rowDigest !== undefined
+         && entry.identityDigest === cursorPosition.identityDigest
+-        && entry.rowDigest > cursorPosition.rowDigest
++        && entry.rowDigest >= cursorPosition.rowDigest
+       )
+     ));
+   if (query.limit === undefined || after.length <= query.limit) {
+
+### cli/pid-file-of-next-daemon-removed
+# A daemon that ends late removes the pid file of the one started after it: "dkg stop" and "dkg status" then find no running node.
+--- a/packages/cli/src/daemon/shutdown-wait.ts
++++ b/packages/cli/src/daemon/shutdown-wait.ts
+@@ -102,7 +102,7 @@
+   async release(expectedPid: number): Promise<void> {
+     const recordedPid = await readPid();
+     await Promise.all([
+-      recordedPid === expectedPid ? removePid() : Promise.resolve(),
++      recordedPid !== null ? removePid() : Promise.resolve(),
+       removeShutdownPolicyState(expectedPid),
+     ]);
+   },
+
+### epcis/any-epc-filter-dropped
+# The filter "anyEPC" without its MATCH_ prefix is ignored: the caller gets every event of the graph instead of those of one item.
+--- a/packages/epcis/src/utils.ts
++++ b/packages/epcis/src/utils.ts
+@@ -69,7 +69,7 @@
+   // serializes as `?anyEPC=<urn>`) was silently dropped — the server
+   // returned an unfiltered eventList and the user never saw the filter
+   // failed to apply.
+-  const anyEpcStandard = sp.get('MATCH_anyEPC') ?? sp.get('anyEPC');
++  const anyEpcStandard = sp.get('MATCH_anyEPC');
+   if (anyEpcStandard != null && anyEpcStandard !== '') {
+     params.anyEPC = anyEpcStandard;
+     delete params.epc;
+
+### epcis/nesting-limit-not-applied
+# Nested objects do not count towards the nesting limit: a document of any depth goes on to the schema check.
+--- a/packages/epcis/src/validation.ts
++++ b/packages/epcis/src/validation.ts
+@@ -52,7 +52,7 @@
+       for (const item of value) stack.push({ value: item, depth: depth + 1 });
+     } else {
+       for (const key of Object.keys(value as object)) {
+-        stack.push({ value: (value as Record<string, unknown>)[key], depth: depth + 1 });
++        stack.push({ value: (value as Record<string, unknown>)[key], depth });
+       }
+     }
+   }
+
+### epcis/date-format-not-checked
+# An event whose time is not a date is accepted: it is stored, and no query by time finds it.
+--- a/packages/epcis/src/validation.ts
++++ b/packages/epcis/src/validation.ts
+@@ -65,7 +65,7 @@
+   const ajv = new (Ajv as unknown as typeof Ajv.default)({
+     allErrors: false,
+     strict: false,
+-    validateFormats: true,
++    validateFormats: false,
+   });
+   (addFormats as unknown as typeof addFormats.default)(ajv);
+   const validateSchema = ajv.compile(schema);
+
+### epcis/next-page-skips-an-event
+# The link to the next page starts one event too late: a client that follows the links misses one event per page.
+--- a/packages/epcis/src/handlers.ts
++++ b/packages/epcis/src/handlers.ts
+@@ -255,7 +255,7 @@
+   }
+ 
+   // Build Link header with nextPageToken
+-  const nextOffset = offset + perPage;
++  const nextOffset = offset + perPage + 1;
+   const nextToken = encodePageToken(nextOffset);
+   const url = new URL(config.basePath, 'http://localhost');
+   // Preserve original query params
+
+### mcp-dkg/share-loses-sub-graph
+# The share tool leaves out the sub-graph: the asset of the same name in the main graph is shared instead, or none is found.
+--- a/packages/mcp-dkg/src/tools/assertions.ts
++++ b/packages/mcp-dkg/src/tools/assertions.ts
+@@ -529,7 +529,6 @@
+         const result = await client.knowledgeAssetShare({
+           contextGraphId: pid,
+           name,
+-          subGraphName,
+         });
+         const warning = classifyShareWarning({
+           sealed: result.sealed,
+
+### mcp-dkg/publish-loses-sub-graph
+# The publish tool leaves out the sub-graph: the asset of the same name in the main graph is published and paid for, or none is found.
+--- a/packages/mcp-dkg/src/tools/assertions.ts
++++ b/packages/mcp-dkg/src/tools/assertions.ts
+@@ -670,7 +670,6 @@
+         const result = await client.knowledgeAssetPublish({
+           contextGraphId: pid,
+           name,
+-          subGraphName,
+           publishEpochs,
+           publisherNodeIdentityIdOverride,
+         });
+
+### mcp-dkg/any-read-error-as-not-ready
+# Every failed read of shared memory is told as "not ready yet": the reader gets a part of the data and is told to wait for a fault that stays.
+--- a/packages/mcp-dkg/src/tools/entity-scope-reads.ts
++++ b/packages/mcp-dkg/src/tools/entity-scope-reads.ts
+@@ -38,7 +38,7 @@
+     try {
+       return [await read(scope, canBeLeftOut)];
+     } catch (error) {
+-      if (!canBeLeftOut || !isNotReady(error)) throw error;
++      if (!canBeLeftOut) throw error;
+       onlyRead = besidePublished ? 'published data' : 'working memory';
+       return besidePublished ? [await read({ ...scope, includeSharedMemory: false }, false)] : [];
+     }
+
+### adapter-openclaw/status-needs-wallets
+# The status tool fails as a whole when only the list of wallets cannot be read: the agent takes a running node for broken.
+--- a/packages/adapter-openclaw/src/DkgNodePlugin.ts
++++ b/packages/adapter-openclaw/src/DkgNodePlugin.ts
+@@ -2557,7 +2557,7 @@
+     try {
+       const [status, wallets] = await Promise.all([
+         this.client.getFullStatus(),
+-        this.client.getWallets().catch(() => ({ wallets: [] })),
++        this.client.getWallets(),
+       ]);
+       return this.json({ ...status, walletAddresses: wallets.wallets });
+     } catch (err: any) {
+
+### adapter-openclaw/memory-hits-of-two-graphs-merged
+# The same item found in the agent's own graph and in the project's graph is taken as one hit: the other graph's text is missing from the answer.
+--- a/packages/adapter-openclaw/src/DkgMemoryPlugin.ts
++++ b/packages/adapter-openclaw/src/DkgMemoryPlugin.ts
+@@ -363,7 +363,7 @@
+         const rawScore = computeKeywordOverlap(text, keywords);
+         if (rawScore < minScore) continue;
+         const weighted = rawScore * plan.trustWeight;
+-        const key = `${plan.contextGraphId}::${uri || hashString(text)}`;
++        const key = uri || hashString(text);
+         const candidate: MemorySearchResult & { _rank: number } = {
+           path: `dkg://${plan.contextGraphId}/${plan.layer}/${hashString(uri || text)}`,
+           startLine: 1,
+
+### adapter-openclaw/failed-layer-as-not-ready
+# One layer that is not ready yet makes the answer say so for all unread layers: the agent keeps asking again for a layer that failed for another reason.
+--- a/packages/adapter-openclaw/src/unread-layers.ts
++++ b/packages/adapter-openclaw/src/unread-layers.ts
+@@ -16,6 +16,6 @@
+   return {
+     not_searched: unread.map(({ layer }) => layer),
+     note: 'The layers in not_searched could not be read, so hits may be missing.'
+-      + (unread.every(({ error }) => isNotReady(error)) ? ' They are not ready yet: ask again in a moment.' : ''),
++      + (unread.some(({ error }) => isNotReady(error)) ? ' They are not ready yet: ask again in a moment.' : ''),
+   };
+ }
+
+### node-ui/spending-same-for-every-period
+# The spending figures for 7 days, 30 days and all time show the last 24 hours only.
+--- a/packages/node-ui/src/db.ts
++++ b/packages/node-ui/src/db.ts
+@@ -2782,7 +2782,7 @@
+     const results: SpendingSummary = { periods: [] };
+ 
+     for (const p of periods) {
+-      const cutoff = now - p.ms;
++      const cutoff = now - periods[0].ms;
+       // "Publishes to VM": only publishes that actually spent TRAC
+       // on-chain (Verifiable Memory commits) are counted, so the publish
+       // count and the TRAC total are consistent. Free SWM/local/testnet
+
+### node-ui/late-completion-hides-error
+# A late "completed" for an operation that already failed or was cancelled turns its record into a success.
+--- a/packages/node-ui/src/db.ts
++++ b/packages/node-ui/src/db.ts
+@@ -2362,7 +2362,7 @@
+     this.stmt('completeOp', `
+       UPDATE operations SET status = 'success', duration_ms = @duration_ms,
+         triple_count = @triple_count, details = COALESCE(@details, details)
+-      WHERE operation_id = @operation_id AND status = 'in_progress'
++      WHERE operation_id = @operation_id
+     `).run({
+       operation_id: op.operation_id,
+       duration_ms: op.duration_ms,
+
+### node-ui/metric-history-overwritten
+# At every start the triple count of now is written into all earlier metric records, not only into those without one: the history of the store's size is lost.
+--- a/packages/node-ui/src/metrics-collector.ts
++++ b/packages/node-ui/src/metrics-collector.ts
+@@ -135,7 +135,7 @@
+     try {
+       if (snap.total_triples != null) {
+         this.db.db.prepare(
+-          'UPDATE metric_snapshots SET total_triples = ? WHERE total_triples IS NULL',
++          'UPDATE metric_snapshots SET total_triples = ?',
+         ).run(snap.total_triples);
+       }
+     } catch { /* best-effort */ }

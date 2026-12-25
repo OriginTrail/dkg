@@ -1,0 +1,3 @@
+# The baseline scripts after the first suite of the release run, as in list-lane-a and list-why-c, where they were red; this time with their logs.
+devnet 6
+run sweep 5400 bash devnet/qa/why.sh start v10-rc-validation devnet-full-sweep
