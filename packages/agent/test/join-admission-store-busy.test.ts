@@ -370,6 +370,29 @@ describe('join admission when the member list cannot be read', () => {
     expect(run.host.notifyJoinApproval).not.toHaveBeenCalled();
   });
 
+  it('finishes a recorded approval with the repeat, when the list could not be read at first', async () => {
+    let answers = false;
+    const storePendingJoinRequest = vi.fn(async () => true);
+    const run = harness([ok], {
+      getActiveMembers: async () => (answers ? [OWNER_ADDRESS, AGENT] : unread()), storePendingJoinRequest,
+    });
+    run.policyStore.getAutomaticApprovalRepair.mockResolvedValue(
+      { policyEpoch: POLICY.updatedAt, actor: OWNER_DID, agentAddress: AGENT } as never,
+    );
+
+    await expect(run.process()).rejects.toBeInstanceOf(JoinAdmissionMembersUnreadError);
+    expect(run.policyStore.commitAutomaticApproval).not.toHaveBeenCalled();
+    expect(run.host.notifyJoinApproval).not.toHaveBeenCalled();
+    expect(run.pendingAudit()).toEqual([]);
+
+    answers = true;
+    await expect(run.process()).resolves.toEqual({ status: 'approved', autoApproved: true, alreadyMember: true });
+    expect(run.policyStore.commitAutomaticApproval).toHaveBeenCalledTimes(1);
+    expect(run.host.notifyJoinApproval).toHaveBeenCalledTimes(1);
+    // The approval was given before, so the request never waits for the owner again.
+    expect(storePendingJoinRequest).not.toHaveBeenCalled();
+  });
+
   it('does not compare the member limit with a count that could not be read', async () => {
     const { host, policyStore, process, pendingAudit } = harness([ok], {
       assertJoinPolicyTarget: async () => unread(),
