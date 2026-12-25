@@ -322,6 +322,17 @@ describe('an extension whose answer was lost', () => {
     expect(sent).toHaveLength(1);
   });
 
+  it('holds back no new price set while it waits for its next try', async () => {
+    const s = await extended();
+    Object.assign(chain, { rebroadcastReceiptBatch: async () => { throw new Error('insufficient funds for gas'); } });
+    await nextRun(s);
+    const { retryAt } = await listing(s);
+    expect(retryAt).toBeGreaterThan((await chain.getEpochTimes()).now);
+    await s.setNextPrice(A, 11n);
+    await s.offers!.run();
+    expect(s.offers!.publishedOf(A)!.offer.nextPricePerUnit).toBe(11n);
+  });
+
   it("is the listing's problem, too, when it is not mined by the next epoch", async () => {
     const s = await extended();
     await nextRun(s);
