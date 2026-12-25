@@ -608,6 +608,8 @@ export default defineConfig({
       "test/pending-join-approvals.test.ts",
       // #3366 — a busy store is no verdict on a joining agent's key.
       "test/join-admission-store-busy.test.ts",
+      // An unread member list is no verdict on an invited agent.
+      "test/join-admission-list-unread.test.ts",
       "test/bounded-operation.test.ts",
       "test/store-admission-retry.test.ts",
       "test/private-read-chain-authority.test.ts",

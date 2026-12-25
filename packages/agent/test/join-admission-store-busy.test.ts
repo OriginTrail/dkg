@@ -17,6 +17,7 @@ import {
   isStoreUnavailableForKeyRead,
   type JoinAdmissionKeyReadTiming,
 } from '../src/context-graph-join-admission-key-read.js';
+import { JoinAdmissionMembersUnreadError } from '../src/internal/context-graph-authority/join-admission-members.js';
 import type { ContextGraphJoinAdmissionLockToken } from '../src/context-graph-join-admission-lock.js';
 import type { PreparedContextGraphAgentInviteMutation } from '../src/dkg-agent-context-graph.js';
 import type {
@@ -347,6 +348,72 @@ describe('automatic join admission when the store is busy (#3366)', () => {
 
     await expect(process()).resolves.toMatchObject({ status: 'pending', reason: 'manual-policy' });
     expect(log.warn).not.toHaveBeenCalled();
+    expect(pendingAudit()).toEqual([]);
+  });
+});
+
+describe('join admission when the member list cannot be read', () => {
+  const unread = () => { throw new JoinAdmissionMembersUnreadError(CONTEXT_GRAPH, 'chain-access-policy-timeout'); };
+  const LISTS = { member: [OWNER_ADDRESS, AGENT], stranger: [OWNER_ADDRESS] };
+
+  it('stores nothing for an invited agent, and admits it when it asks again', async () => {
+    let list: () => string[] = unread;
+    const storePendingJoinRequest = vi.fn(async () => true);
+    const { host, process, pendingAudit } = harness([ok], {
+      getActiveMembers: async () => list(), storePendingJoinRequest,
+    });
+
+    await expect(process()).rejects.toMatchObject({ name: 'RetryableJoinAdmissionError' });
+    expect(storePendingJoinRequest).not.toHaveBeenCalled();
+    expect(host.emitPendingJoinRequest).not.toHaveBeenCalled();
+    expect(host.markRetryableAdmission).not.toHaveBeenCalled();
+    expect(pendingAudit()).toEqual([]);
+
+    list = () => LISTS.member;
+    await expect(process()).resolves.toMatchObject({ status: 'approved', alreadyMember: true });
+    expect(storePendingJoinRequest).not.toHaveBeenCalled();
+    expect(host.notifyJoinApproval).toHaveBeenCalledTimes(1);
+  });
+
+  it('defers the repair of a recorded approval as well', async () => {
+    const run = harness([ok], { getActiveMembers: async () => unread() });
+    run.policyStore.getAutomaticApprovalRepair.mockResolvedValue(
+      { policyEpoch: POLICY.updatedAt, actor: OWNER_DID, agentAddress: AGENT } as never,
+    );
+
+    await expect(run.process()).rejects.toBeInstanceOf(JoinAdmissionMembersUnreadError);
+    expect(run.policyStore.commitAutomaticApproval).not.toHaveBeenCalled();
+  });
+
+  it('does not compare the member limit with a count that could not be read', async () => {
+    const { host, policyStore, process, pendingAudit } = harness([ok], {
+      assertJoinPolicyTarget: async () => unread(),
+    });
+
+    await expect(process()).rejects.toBeInstanceOf(JoinAdmissionMembersUnreadError);
+    expect(policyStore.reserveAutomaticApproval).not.toHaveBeenCalled();
+    expect(host.commitPreparedJoinRequestApproval).not.toHaveBeenCalled();
+    expect(pendingAudit()).toEqual([]);
+  });
+
+  it.each(['count', 'list'] as const)('admits nobody when the %s before the commit cannot be read', async (last) => {
+    let reserved = false;
+    const target = { ownerDid: OWNER_DID, ownerAgentAddress: OWNER_ADDRESS, memberCount: 1 };
+    const { host, policyStore, process, pendingAudit } = harness([ok], {
+      assertJoinPolicyTarget: async () => (reserved && last === 'count' ? unread() : target),
+      getActiveMembers: async () => (reserved && last === 'list' ? unread() : LISTS.stranger),
+    });
+    policyStore.reserveAutomaticApproval.mockImplementation(async () => {
+      reserved = true;
+      return { allowed: true, contextGraphApprovalsLastHour: 1, nodeApprovalsLastHour: 1 };
+    });
+
+    await expect(process()).rejects.toBeInstanceOf(JoinAdmissionMembersUnreadError);
+    expect(reserved).toBe(true);
+    expect(host.commitPreparedJoinRequestApproval).not.toHaveBeenCalled();
+    expect(policyStore.releaseAutomaticApproval).toHaveBeenCalledTimes(1);
+    expect(policyStore.releaseAutomaticApproval)
+      .toHaveBeenCalledWith(expect.objectContaining({ reason: 'member-list-unread-before-commit' }));
     expect(pendingAudit()).toEqual([]);
   });
 });

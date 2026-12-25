@@ -1,7 +1,8 @@
 
 import { verifiedDelegationKeyIds, verifyJoinEncryptionKeyBundle } from './internal/join-encryption-key-bundle.js';
 import { answerJoinFromHeldApproval } from './internal/context-graph-authority/approved-member-metadata-pending.js';
-import { joinAdmissionActiveMembers } from './internal/context-graph-authority/join-admission-members.js';
+import { joinAdmissionActiveMembers, joinPolicyMemberCount } from './internal/context-graph-authority/join-admission-members.js';
+import { applyJoinIngressLimit, decideJoinRequest } from './internal/deferred-join-requests.js';
 import type { PeerSyncConnection } from './p2p/peer-connection.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -409,10 +410,17 @@ export interface ContextGraphJoinPolicyStatus {
   ownerAgentAddress: string;
   maxMembers?: number;
   maxApprovalsPerHour?: number;
-  memberCount: number;
+  /** Absent while the member list cannot be read. */
+  memberCount?: number;
   approvalsLastHour?: number;
   nodeApprovalsLastHour?: number;
   updatedAt?: number;
+}
+
+interface JoinPolicyTarget {
+  ownerDid: string;
+  ownerAgentAddress: string;
+  memberCount?: number;
 }
 
 export type { IncomingJoinRequestDecision } from './context-graph-join-admission.js';
@@ -693,6 +701,16 @@ export class JoinRequestMethods extends DKGAgentBase {
     contextGraphId: string,
     carrierPeerId: string,
   ): () => void {
+    return applyJoinIngressLimit(this, contextGraphId, carrierPeerId, () => (
+      this.reserveContextGraphJoinIngressSlot(contextGraphId, carrierPeerId)
+    ));
+  }
+
+  private reserveContextGraphJoinIngressSlot(
+    this: DKGAgent,
+    contextGraphId: string,
+    carrierPeerId: string,
+  ): () => void {
     const depth = this.contextGraphJoinIngressDepth.get(contextGraphId) ?? 0;
     if (depth >= JOIN_REQUEST_INGRESS_MAX_QUEUE_DEPTH) {
       throw new Error(`Join-request queue for "${contextGraphId}" is busy; retry later.`);
@@ -721,7 +739,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     contextGraphId: string,
     agentAddress: string,
   ): void {
-    this.chargeContextGraphJoinIngressBuckets([
+    applyJoinIngressLimit(this, contextGraphId, agentAddress, () => this.chargeContextGraphJoinIngressBuckets([
       {
         kind: 'cg',
         value: contextGraphId,
@@ -734,7 +752,7 @@ export class JoinRequestMethods extends DKGAgentBase {
         limit: JOIN_REQUEST_INGRESS_PER_AGENT,
         label: 'agent',
       },
-    ]);
+    ]));
   }
 
   /** Serialize policy changes and admission decisions for one CG. */
@@ -754,11 +772,14 @@ export class JoinRequestMethods extends DKGAgentBase {
   }
 
   async assertJoinPolicyTarget(
-    this: DKGAgent,
-    contextGraphId: string,
-    callerAgentAddress: string | undefined,
-    requirePrivate: boolean,
-  ): Promise<{ ownerDid: string; ownerAgentAddress: string; memberCount: number }> {
+    this: DKGAgent, contextGraphId: string, callerAgentAddress: string | undefined, requirePrivate: true,
+  ): Promise<JoinPolicyTarget & { memberCount: number }>;
+  async assertJoinPolicyTarget(
+    this: DKGAgent, contextGraphId: string, callerAgentAddress: string | undefined, requirePrivate: boolean,
+  ): Promise<JoinPolicyTarget>;
+  async assertJoinPolicyTarget(
+    this: DKGAgent, contextGraphId: string, callerAgentAddress: string | undefined, requirePrivate: boolean,
+  ): Promise<JoinPolicyTarget> {
     if ((Object.values(SYSTEM_CONTEXT_GRAPHS) as string[]).includes(contextGraphId)) {
       throw new Error('Open enrollment cannot be configured for a system context graph.');
     }
@@ -785,15 +806,12 @@ export class JoinRequestMethods extends DKGAgentBase {
     // participant agents receive ciphertext keys and private read authority too.
     // Preserve the finalized chain roster for registered private graphs;
     // unregistered graphs use the effective store-backed metadata union.
-    const activeMembers = await withRpcUsageSite(
+    // Open enrollment needs the count: an unread list is refused, not counted as 0.
+    const memberCount = await withRpcUsageSite(
       CG_AUTH_RPC_SITES.joinPolicyRoster,
-      () => this.getMemberRecoveryRosterSource(contextGraphId),
-    ) ?? [];
-    return {
-      ownerDid,
-      ownerAgentAddress,
-      memberCount: new Set(activeMembers.map((address) => address.toLowerCase())).size,
-    };
+      () => joinPolicyMemberCount(this, contextGraphId, requirePrivate),
+    );
+    return { ownerDid, ownerAgentAddress, ...(memberCount === undefined ? {} : { memberCount }) };
   }
 
   async getContextGraphJoinPolicy(
@@ -888,7 +906,7 @@ export class JoinRequestMethods extends DKGAgentBase {
             `maxApprovalsPerHour must be an integer between 1 and ${OPEN_ENROLLMENT_MAX_APPROVALS_PER_HOUR}.`,
           );
         }
-        if (input.maxMembers! < target.memberCount) {
+        if (target.memberCount !== undefined && input.maxMembers! < target.memberCount) {
           throw new Error(
             `maxMembers cannot be lower than the current active private-member count (${target.memberCount}).`,
           );
@@ -1042,14 +1060,15 @@ export class JoinRequestMethods extends DKGAgentBase {
     carrierPeerId: string,
     options: { ingressReserved?: boolean } = {},
   ): Promise<IncomingJoinRequestDecision> {
-    return this.createContextGraphJoinAdmission().process({
+    const sender = { contextGraphId, agentAddress: delegation.agentAddress, carrierPeerId };
+    return decideJoinRequest(this, sender, () => this.createContextGraphJoinAdmission().process({
       contextGraphId,
       delegation,
       requestGeneration: this.getJoinRequestGeneration(delegation),
       agentName,
       carrierPeerId,
       ingressReserved: options.ingressReserved === true,
-    });
+    }));
   }
 
   /** Bind agent capabilities to the admission service's explicit host boundary. */

@@ -9,7 +9,8 @@ import {
 } from '@origintrail-official/dkg-core';
 import type { SignedAgentDelegation } from './auth/agent-delegation.js';
 import {
-  JOIN_ADMISSION_LOG, JoinAdmissionDeferredError, checkJoinAdmissionEncryptionKey, releaseUnusedApprovalReservation,
+  JOIN_ADMISSION_LOG, JoinAdmissionDeferredError, RETRYABLE_JOIN_ADMISSION_ERROR_NAME,
+  checkJoinAdmissionEncryptionKey, releaseUnusedApprovalReservation,
   type ContextGraphJoinAdmissionOptions, type JoinAdmissionKeyCheck,
 } from './context-graph-join-admission-key-read.js';
 import type { ContextGraphJoinAdmissionLockToken } from './context-graph-join-admission-lock.js';
@@ -21,11 +22,11 @@ import type {
   ContextGraphJoinPolicyRecord,
   ContextGraphJoinPolicyStore,
 } from './dkg-agent-types.js';
+import { JoinAdmissionMembersUnreadError } from './internal/context-graph-authority/join-admission-members.js';
 
 const OPEN_ENROLLMENT_REQUEST_MAX_AGE_MS = 10 * 60 * 1000;
 const OPEN_ENROLLMENT_NODE_APPROVALS_PER_HOUR = 100;
 const MAX_PENDING_JOIN_REQUESTS_PER_CONTEXT_GRAPH = 1_000;
-const RETRYABLE_JOIN_ADMISSION_ERROR_NAME = 'RetryableJoinAdmissionError';
 
 type JoinAdmissionPendingEventType =
   | 'join_auto_decision'
@@ -99,6 +100,7 @@ export interface ContextGraphJoinAdmissionHost {
   ): Promise<T>;
   isPolicyDisableRequested(contextGraphId: string): boolean;
   getContextGraphMeta(contextGraphId: string): Promise<{ revokedAgents: string[] }>;
+  /** `null` without a member list. Throws `JoinAdmissionMembersUnreadError` when the list could not be read. */
   getActiveMembers(contextGraphId: string): Promise<string[] | null>;
   getContextGraphOwner(contextGraphId: string): Promise<string | null>;
   resolveLocalOwnerAddress(ownerDid: string): string | null;
@@ -143,7 +145,7 @@ export interface ContextGraphJoinAdmissionHost {
   assertJoinPolicyTarget(
     contextGraphId: string,
     ownerAgentAddress: string,
-    requireLocalOwner: boolean,
+    requireLocalOwner: true,
   ): Promise<OpenEnrollmentAdmissionTarget>;
   assertActiveEncryptionKey(agentAddress: string): Promise<void>;
   prepareJoinRequestApproval(input: {
@@ -577,6 +579,7 @@ export class ContextGraphJoinAdmission {
         true,
       );
     } catch (error) {
+      if (error instanceof JoinAdmissionMembersUnreadError) throw error;
       return leavePending(
         `policy-target-invalid:${error instanceof Error ? error.message : String(error)}`,
       );
@@ -662,7 +665,11 @@ export class ContextGraphJoinAdmission {
       await releaseUnusedApprovalReservation(policyStore, {
         contextGraphId, requestDigest, policyEpoch: policy.updatedAt, reason: preparation.reason,
       }, this.options.log ?? JOIN_ADMISSION_LOG);
-      if (preparation.kind === 'deferred') throw this.deferForUnreadableKey(request, preparation.error);
+      if (preparation.kind === 'deferred') {
+        throw preparation.error instanceof JoinAdmissionMembersUnreadError
+          ? preparation.error
+          : this.deferForUnreadableKey(request, preparation.error);
+      }
       return leavePendingUnreserved(preparation.reason, preparation.eventType);
     }
     // Repair intent is durable. Every failure from this boundary must retain it.
