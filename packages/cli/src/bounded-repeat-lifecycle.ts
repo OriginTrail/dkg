@@ -15,6 +15,7 @@ export function createUnrefRepeatTimers(): RepeatTimers {
 export class BoundedRepeatLifecycle {
   readonly #startedAt = Date.now();
   #timer: unknown;
+  #dueAt = 0;
   #ended = false;
   #attempts = 0;
   constructor(private readonly delays: readonly number[], private readonly timers: RepeatTimers,
@@ -31,11 +32,22 @@ export class BoundedRepeatLifecycle {
     const delay = this.delays[this.#attempts];
     if (this.#ended || delay === undefined || Date.now() - this.#startedAt + delay > this.windowMs) return false;
     this.takeArmed();
+    this.#set(callback, immediate ? 0 : delay);
+    return true;
+  }
+  /** Arm again what `takeArmed` took, for the time it had left, and at least `minDelayMs`. */
+  rearm(callback: () => void, minDelayMs: number): boolean {
+    if (this.#ended) return false;
+    this.takeArmed();
+    this.#set(callback, Math.max(minDelayMs, this.#dueAt - Date.now()));
+    return true;
+  }
+  #set(callback: () => void, delayMs: number): void {
+    this.#dueAt = Date.now() + delayMs;
     this.#timer = this.timers.set(() => {
       this.#timer = undefined;
       if (!this.#ended) callback();
-    }, immediate ? 0 : delay);
-    return true;
+    }, delayMs);
   }
   takeArmed(): boolean {
     if (this.#ended || this.#timer === undefined) return false;

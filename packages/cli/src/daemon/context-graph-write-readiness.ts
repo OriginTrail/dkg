@@ -20,10 +20,13 @@
 // the catch-up stops, at most `writeReadinessWait.timeoutMs`, and is then
 // resolved once more, with every check. Catching up means
 // (`context-graph-catchup-progress.ts`): a catch-up job for the graph is
-// queued or running, its readiness repeat follows one or is armed, or an
-// activation catch-up has the graph in hand or will read its admission again.
+// queued or running, its readiness repeat follows one or is armed, an
+// activation catch-up has the graph in hand or will read its admission again,
+// or the proof of a private graph that holds nothing yet runs or will be
+// repeated (`context-graph-empty-vm-repeat.ts`).
 // While it waits, the write starts the graph's armed repeat at once when that
-// repeat waited only for the graph's authority and the authority is in place.
+// repeat waited only for the graph's authority and the authority is in place;
+// an empty private graph's proof gets one extra attempt per armed repeat.
 // When the bound passes and the graph is still not writable, the write is
 // refused as not writable yet, retryable.
 //
