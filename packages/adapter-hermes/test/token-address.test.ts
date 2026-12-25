@@ -9,6 +9,11 @@ vi.mock('@origintrail-official/dkg-core', async (importOriginal) => ({
   startDaemon: vi.fn(async () => {}), fundWalletsBestEffort: vi.fn(async () => {}), ensureDkgNodeConfig: vi.fn(),
 }));
 
+vi.mock('node:os', async (importOriginal) => ({
+  ...await importOriginal<typeof import('node:os')>(),
+  networkInterfaces: () => ({ en0: [{ family: 'IPv4', address: '192.0.2.44' }] }),
+}));
+
 const remote = 'http://192.0.2.10:9200';
 let root: string;
 let home: string;
@@ -39,6 +44,16 @@ describe("a local node's token is only used for that node", () => {
     writeFileSync(join(node, 'config.json'), JSON.stringify({ apiHost: '192.0.2.10' }));
     setupHermesProfile({ hermesHome: home, daemonUrl: remote });
     expect(dkgJson().dkg_home).toBe(node);
+  });
+
+  it('records the node home next to an address of this computer, whatever the home names', () => {
+    writeFileSync(join(node, 'config.json'), JSON.stringify({ apiHost: '0.0.0.0' }));
+    for (const daemonUrl of ['http://192.0.2.44:9200', 'http://0.0.0.0:9200']) {
+      setupHermesProfile({ hermesHome: home, daemonUrl });
+      expect(dkgJson()).toMatchObject({ daemon_url: daemonUrl, dkg_home: node });
+    }
+    setupHermesProfile({ hermesHome: home, daemonUrl: remote });
+    expect(dkgJson()).not.toHaveProperty('dkg_home');
   });
 
   it('registers and disconnects at another computer without the home token, and says what to set', async () => {

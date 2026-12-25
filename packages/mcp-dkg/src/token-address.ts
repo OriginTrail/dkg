@@ -4,18 +4,16 @@
  * address that the same source names. Any other address needs a token chosen
  * for it. The hooks apply the same rule in `hooks/token-address.mjs`.
  */
+import { isThisComputer } from '@origintrail-official/dkg-core';
+
+export { isThisComputer };
+
 function httpUrl(address: string | null): URL | null {
   if (!address) return null;
   try {
     const url = new URL(address);
     return url.protocol === 'http:' || url.protocol === 'https:' ? url : null;
   } catch { return null; }
-}
-
-/** `localhost`, `127.0.0.0/8` or `[::1]`, on any port. */
-export function isThisComputer(address: string): boolean {
-  const host = httpUrl(address)?.hostname ?? '';
-  return host === 'localhost' || host === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(host);
 }
 
 /** `namedApi` is the address the token's own source names, if it names one. */
