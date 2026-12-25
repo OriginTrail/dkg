@@ -4472,7 +4472,7 @@ export class DKGPublisher implements Publisher {
    */
   private async resolveGraphScopedUpdateAccessMeta(
     metaGraph: string,
-    kaUal: string,
+    { ual: kaUal, agentAddress: firstAuthor }: GraphKnowledgeAssetScope,
     options: UpdateOptions,
     hasPrivateContent: boolean,
     signer: string | undefined,
@@ -4494,9 +4494,11 @@ export class DKGPublisher implements Publisher {
     const storedPolicies = new Set<string>();
     const storedPeerIds = new Set<string>();
     const storedAllowedPeers = new Set<string>();
-    const authors = (existing.type === 'bindings' ? existing.bindings : [])
+    const recorded = (existing.type === 'bindings' ? existing.bindings : [])
       .flatMap(row => /^did:dkg:agent:(0x[0-9a-f]{40})$/i.exec(row['author'] ?? '')?.[1]?.toLowerCase() ?? []);
-    const byNewOwner = signer !== undefined && authors.length > 0 && !authors.includes(signer.toLowerCase());
+    // A record without an address is of the first version, whose author the UAL names.
+    const authors = recorded.length > 0 ? recorded : [firstAuthor.toLowerCase()];
+    const byNewOwner = signer !== undefined && !authors.includes(signer.toLowerCase());
     if (existing.type === 'bindings' && !byNewOwner) {
       for (const row of existing.bindings) {
         const policy = stripSparqlLiteral(row['policy']);
@@ -4728,7 +4730,7 @@ export class DKGPublisher implements Publisher {
       updatePrivateRoots = privateRoot ? [privateRoot] : [];
       graphUpdateAccess = await this.resolveGraphScopedUpdateAccessMeta(
         options.targetMetaGraphUri ?? this.graphManager.metaGraphUri(contextGraphId),
-        graphUpdate.scope.ual,
+        graphUpdate.scope,
         options,
         graphUpdate.privateTripleCount > 0,
         localOnlyUpdate ? undefined : options.precomputedUpdateAttestation?.authorAddress,

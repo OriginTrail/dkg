@@ -146,11 +146,27 @@ describe('the settings of an asset after an update', () => {
     expect(await asset.settings()).toEqual({ policy: ['"allowList"'], peer: ['"peer"'], allowed: ['"reader"'] });
   });
 
-  it('stay as they are when the record names no author', async () => {
-    const asset = await published(() => NEXT.address, first);
+  it('stay with the new owner at their next update, and end when the asset goes on to somebody else', async () => {
+    let owner = NEXT;
+    const asset = await published(() => owner.address, first);
+    await asset.update(NEXT, { publisherPeerId: 'next peer', accessPolicy: 'allowList', allowedPeers: ['other reader'] });
+    expect(await asset.author()).toEqual([did(NEXT)]);
+
+    await expect(asset.update(NEXT, { assertionVersion: 3 })).resolves.toMatchObject({ status: 'confirmed' });
+    expect(await asset.settings()).toEqual({ policy: ['"allowList"'], peer: ['"next peer"'], allowed: ['"other reader"'] });
+
+    owner = STRANGER;
+    await expect(asset.update(STRANGER, { assertionVersion: 4, publisherPeerId: 'third peer' })).resolves.toMatchObject({ status: 'confirmed' });
+    expect(await asset.settings()).toEqual({ policy: ['"public"'], peer: ['"third peer"'], allowed: [] });
+  });
+
+  it.each([['a new owner', NEXT, { policy: ['"public"'], peer: ['"next peer"'], allowed: [] }],
+    ['the author in the UAL', FORMER, { policy: ['"allowList"'], peer: ['"next peer"'], allowed: ['"reader"'] }],
+  ])('go by the UAL when the record names no author, for %s', async (_who, signer, expected) => {
+    const asset = await published(() => signer.address, first);
     await asset.store.deleteByPattern({ graph: contextGraphMetaUri(CG), subject: UAL, predicate: 'http://www.w3.org/ns/prov#wasAttributedTo' });
-    await expect(asset.update(NEXT)).resolves.toMatchObject({ status: 'confirmed' });
-    expect(await asset.settings()).toEqual({ policy: ['"allowList"'], peer: ['"peer"'], allowed: ['"reader"'] });
+    await expect(asset.update(signer, { publisherPeerId: 'next peer' })).resolves.toMatchObject({ status: 'confirmed' });
+    expect(await asset.settings()).toEqual(expected);
   });
 });
 
