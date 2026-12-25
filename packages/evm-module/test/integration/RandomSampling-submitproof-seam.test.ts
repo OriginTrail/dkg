@@ -96,8 +96,8 @@ const TEST_KA_BYTE_SIZE = 128n;
  * V10 `RandomSampling.submitProof` happy path and the rules for one challenge per
  * proof period. Uses the V10-clean direct-storage setup from RandomSampling-curated.test.ts (an `onlyContracts`
  * operator seeds the KA + CG state), plus createProfile + ShardingTable
- * insertNode for the challenging node. No stake: proof verification is
- * stake-independent (stake only gates the post-proof score checkpoint).
+ * insertNode for the challenging node. Proof verification needs no stake, so
+ * only the proof-period test adds some, to read the score.
  *
  * Test B pins the OT-RFC-43 / R3 multi-store (generation) seam: submitProof
  * verifies against the KA store RECORDED in the challenge
@@ -569,6 +569,8 @@ describe('@integration RandomSampling submitProof + multi-store seam (R3)', () =
     await expect(proof()).to.be.revertedWith('This challenge has already been solved');
     expect(await RandomSamplingStorage.getEpochNodeValidProofsCount(epoch, node.identityId)).to.equal(1);
     expect(await RandomSamplingStorage.getNodeEpochProofPeriodScore(node.identityId, epoch, start)).to.equal(2n * 10n ** 15n);
+    expect(await RandomSamplingStorage.getNodeEpochScore(epoch, node.identityId)).to.equal(2n * 10n ** 15n);
+    expect(await RandomSamplingStorage.getAllNodesEpochScore(epoch)).to.equal(2n * 10n ** 15n);
     await expect(sampling.createChallenge()).to.be.revertedWith(
       'The challenge for this proof period has already been solved',
     );
