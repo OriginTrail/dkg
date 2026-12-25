@@ -1748,8 +1748,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     //     another chance, bounded by `deadlineHardMs`. Open
     //     follow-up: full outbox→quorum wiring (markDelivered
     //     observer surfacing response sentinels back to the
-    //     publisher) would tighten this further; out of scope
-    //     for this PR — see PR #582 comments / follow-up issue.
+    //     publisher) would tighten this further; out of scope for this PR — see PR #582 comments / follow-up issue.
     let rearmCount = 0;
     await Promise.allSettled(topUpPeers.map(async (peerId: string) => {
       try {
@@ -1767,6 +1766,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
             break;
           case 'rejected':
           case 'failed':
+            if (classified.outcome === 'rejected') this.swmAckQuorum?.noteRefused(shareOperationId, peerId);
             this.swmAckQuorum?.dropPeer(shareOperationId, peerId);
             break;
           case 'retryable':
