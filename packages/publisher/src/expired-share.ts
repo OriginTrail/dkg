@@ -144,16 +144,19 @@ export interface GoneShareInput {
 }
 
 /**
- * Whether nothing of the asset is left in shared memory and no publish job of
- * it is unfinished. It does not ask why the share is gone: a caller that wants
- * expired shares only compares the time of the share as well. The lifecycle
- * record is not asked, because the name may be in use for a new draft already.
+ * What is left of an asset in shared memory. `in-use`: a head or an operation
+ * describes it, or a publish job of it is unfinished. `content`: only its graph
+ * still has rows, and nothing says whose they are. It does not ask why the
+ * share is gone: a caller that wants expired shares only compares the time of
+ * the share as well. The lifecycle record is not asked, because the name may be
+ * in use for a new draft already.
  */
-export async function isShareGone(store: TripleStore, share: GoneShareInput): Promise<boolean> {
+export async function remainsOfShare(store: TripleStore, share: GoneShareInput): Promise<'in-use' | 'content' | 'nothing'> {
   // One after the other: a share that is still there costs one read.
-  return !await describedInSharedMemory(store, share.contextGraphId, assertSafeIri(share.kaUal), share.subGraphName)
-    && !await askOrAssume(store, `ASK { GRAPH <${assertSafeIri(share.sharedMemoryGraph)}> { ?s ?p ?o } }`)
-    && !await publishUnfinished(store, share);
+  if (await describedInSharedMemory(store, share.contextGraphId, assertSafeIri(share.kaUal), share.subGraphName)) return 'in-use';
+  const hasContent = await askOrAssume(store, `ASK { GRAPH <${assertSafeIri(share.sharedMemoryGraph)}> { ?s ?p ?o } }`);
+  if (await publishUnfinished(store, share)) return 'in-use';
+  return hasContent ? 'content' : 'nothing';
 }
 
 /** The head and the operations of the asset. The clean-up keeps both for a copy that this node still owes. */

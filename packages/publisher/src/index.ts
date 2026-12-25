@@ -628,7 +628,7 @@ export {
 export type { LiftRetentionAccess, LiftRetentionTransaction, VmPublishRetentionAccess } from './async-lift-retention-access.js';
 
 export { assertionLifecycleWriteLockKey } from './store-write-locks.js';
-export { isShareGone, type GoneShareInput } from './expired-share.js';
+export { remainsOfShare, type GoneShareInput } from './expired-share.js';
 export { isVmPublishRunning } from './vm-publish-running.js';
 export { whileVmPublishRuns } from './vm-publish-running.js';
 
