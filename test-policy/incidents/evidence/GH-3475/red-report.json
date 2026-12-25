@@ -24,7 +24,7 @@
     "updated": 0,
     "didUpdate": false
   },
-  "startTime": 1798184682173,
+  "startTime": 1798187082008,
   "success": false,
   "testResults": [
     {
@@ -36,7 +36,7 @@
           "fullName": "follow-up pull of a peer's own agent profile a Core pulls the agents graph again when its connect-time pull lacked the peer's own profile",
           "status": "failed",
           "title": "a Core pulls the agents graph again when its connect-time pull lacked the peer's own profile",
-          "duration": 2663.9329580000003,
+          "duration": 2663.0395829999998,
           "failureMessages": [
             "AssertionError: expected [ { …(3) } ] to deeply equal [ { …(3) }, { …(3) } ]\n    at <checkout>/packages/agent/test/peer-profile-follow-up-agent.test.ts:74:38\n    at file://<checkout>/node_modules/.pnpm/@vitest+runner@4.1.12/node_modules/@vitest/runner/dist/chunk-artifact.js:1903:20"
           ],
@@ -55,8 +55,8 @@
           "tags": []
         }
       ],
-      "startTime": 1798184686802,
-      "endTime": 1798184689465.9329,
+      "startTime": 1798187089333,
+      "endTime": 1798187091996.0396,
       "status": "failed",
       "message": "",
       "name": "<checkout>/packages/agent/test/peer-profile-follow-up-agent.test.ts"
