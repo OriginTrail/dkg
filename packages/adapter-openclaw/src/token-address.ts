@@ -31,3 +31,20 @@ export const tokenOfConfiguredHome = (config: { dkgHome?: string; dkgHomeApart?:
   const home = homeSetWithAddress(config);
   return home ? loadAuthTokenSync(home) : undefined;
 };
+
+/** What to set when a node home has a token that is not for `daemonUrl`; undefined when nothing is held back. */
+export function heldBackTokenNote(daemonUrl: string, dkgHome?: string): string | undefined {
+  if (mayUseHomeToken(daemonUrl, dkgHome) || !loadAuthTokenSync(dkgHome)) return undefined;
+  return `No token was sent to ${daemonUrl}: the token of a local node home is only used for that node. `
+    + 'Set daemonUrl to this address and, next to it, dkgHome to a folder with that node\'s auth.token, both in '
+    + 'plugins.entries.adapter-openclaw.config. Do not set the address in DKG_DAEMON_URL: dkgHome is not used with it.';
+}
+
+const saidFor = new Set<string>();
+
+/** Logs a client's note, once for each address. */
+export function logHeldBackToken(client: { baseUrl: string; heldBackNote?: string }, logger: { warn?: (message: string) => void }): void {
+  if (!client.heldBackNote || saidFor.has(client.baseUrl)) return;
+  saidFor.add(client.baseUrl);
+  logger.warn?.(`[dkg] ${client.heldBackNote}`);
+}

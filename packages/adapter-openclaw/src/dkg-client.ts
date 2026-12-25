@@ -7,7 +7,7 @@
  */
 
 import { loadAuthTokenSync } from '@origintrail-official/dkg-core';
-import { mayUseHomeToken } from './token-address.js';
+import { heldBackTokenNote, mayUseHomeToken } from './token-address.js';
 import {
   serializeAgentListOptions,
   serializeRawAgentListArgs,
@@ -415,6 +415,8 @@ export class DkgDaemonClient {
   private readonly timeoutMs: number;
   private readonly longMutationTimeoutMs: number;
   private readonly apiToken: string | undefined;
+  /** Says what to set, when a home's token is there and not for `baseUrl`. */
+  readonly heldBackNote: string | undefined;
 
   constructor(opts?: DkgClientOptions) {
     this.baseUrl = stripTrailingSlashes(opts?.baseUrl ?? 'http://127.0.0.1:9200');
@@ -425,6 +427,7 @@ export class DkgDaemonClient {
       this.timeoutMs,
     );
     this.apiToken = opts?.apiToken ?? DkgDaemonClient.loadTokenFromFile(this.baseUrl, opts?.dkgHome);
+    this.heldBackNote = this.apiToken ? undefined : heldBackTokenNote(this.baseUrl, opts?.dkgHome);
   }
 
   private static loadTokenFromFile(baseUrl: string, dkgHome?: string): string | undefined {
@@ -434,6 +437,11 @@ export class DkgDaemonClient {
   private authHeaders(): Record<string, string> {
     if (!this.apiToken) return {};
     return { Authorization: `Bearer ${this.apiToken}` };
+  }
+
+  /** Goes after the daemon's own words in a refusal. */
+  private refusalNote(status: number): string {
+    return status === 401 && this.heldBackNote ? ` (${this.heldBackNote})` : '';
   }
 
   getAuthToken(): string | undefined {
@@ -745,7 +753,7 @@ export class DkgDaemonClient {
       if (!res.ok) {
         const text = await res.text().catch(() => '');
         throw daemonHttpError(
-          `DKG daemon /api/knowledge-assets/${name}/wm/import-file responded ${res.status}: ${text}`,
+          `DKG daemon /api/knowledge-assets/${name}/wm/import-file responded ${res.status}: ${text}${this.refusalNote(res.status)}`,
           res, text, { method: 'POST', path },
         );
       }
@@ -1166,7 +1174,7 @@ export class DkgDaemonClient {
         const res = await fetch(`${this.baseUrl}${path}`, { ...init, signal });
         if (!res.ok) {
           const text = await res.text().catch(() => '');
-          throw daemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}`, res, text, route, notReadyIsFinal);
+          throw daemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}${this.refusalNote(res.status)}`, res, text, route, notReadyIsFinal);
         }
         return (await res.json()) as T;
       };
