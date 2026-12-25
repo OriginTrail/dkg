@@ -19,8 +19,8 @@ test.describe('Document preview', () => {
   });
 
   test('Documents tab shows empty state without error when no docs seeded', async ({ page, shell, leftPanel, projectLayer }) => {
-    // The tab says "no documents" while the memory is still being read, too. So a graph of its
-    // own gets one entity that isn't a document: once that is listed, the read is in.
+    // A graph of its own gets one entity that isn't a document: once that is listed, the read is
+    // in and did bring something, so "no documents" is about documents.
     const stamp = Date.now();
     const cg = await createVisibleDevnetContextGraph(`no-documents-${stamp}`, `No documents ${stamp}`);
     const staged = await seedWmEntity(cg.id);
