@@ -225,20 +225,33 @@ describe('VerifiableMemoryHeroBanner', () => {
   });
 });
 
-describe('a Working or Shared Working Memory layer that could not be read', () => {
+describe('a memory layer that shows nothing is not called empty before it was read', () => {
   beforeEach(() => {
     (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
     document.body.innerHTML = '';
+    // The Graph tab asks the node about the graph; no answer comes, and none is needed here.
+    vi.stubGlobal('fetch', () => new Promise(() => {}));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it.each([
-    ['wm', 'Working Memory'],
-    ['swm', 'Shared Working Memory'],
-  ] as const)('says %s is unavailable rather than empty, until a read succeeds', async (layer, title) => {
+    ['wm', 'Working Memory', 'items', 'No entities yet'],
+    ['wm', 'Working Memory', 'graph', 'No triples in Working Memory'],
+    ['wm', 'Working Memory', 'docs', 'No documents in this layer yet.'],
+    ['swm', 'Shared Working Memory', 'items', 'No entities yet'],
+    ['swm', 'Shared Working Memory', 'graph', 'No triples in Shared Working Memory'],
+    ['swm', 'Shared Working Memory', 'docs', 'No documents in this layer yet.'],
+    ['vm', 'Verifiable Memory', 'graph', 'No triples in Verifiable Memory'],
+    ['vm', 'Verifiable Memory', 'docs', 'No documents in this layer yet.'],
+  ] as const)('%s (%s), %s tab: loading, then unavailable with a retry, then empty', async (layer, title, activeTab, saysEmpty) => {
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
-    const show = (status: 'ok' | 'error') => act(async () => {
+    const refresh = vi.fn();
+    const show = (status: 'loading' | 'error' | 'ok') => act(async () => {
       root.render(React.createElement(LayerContent, {
         layer,
         entities: [],
@@ -247,24 +260,32 @@ describe('a Working or Shared Working Memory layer that could not be read', () =
         contextGraphId: 'cg-unread',
         memory: {
           counts: { wm: 0, swm: 0, vm: 0, total: 0 },
-          loading: false,
+          loading: status === 'loading',
           error: null,
           layerStatus: { wm: status, swm: status, vm: status },
-          refresh: () => {},
+          refresh,
         } as any,
-        activeTab: 'items',
+        activeTab,
         onTabChange: () => {},
         onSelectEntity: () => {},
       }));
     });
+    const retry = () => [...container.querySelectorAll('button')].find(button => button.textContent === 'Retry');
+
+    await show('loading');
+    expect(container.textContent).toContain(`Loading ${title}…`);
+    expect(container.textContent).not.toContain(saysEmpty);
 
     await show('error');
     expect(container.textContent).toContain(`${title} status unavailable.`);
-    expect(container.textContent).not.toContain('No entities yet');
+    expect(container.textContent).not.toContain(saysEmpty);
+    await act(async () => { retry()!.click(); });
+    expect(refresh).toHaveBeenCalledTimes(1);
 
     await show('ok');
-    expect(container.textContent).toContain('No entities yet');
+    expect(container.textContent).toContain(saysEmpty);
     expect(container.textContent).not.toContain('status unavailable');
+    expect(retry()).toBeUndefined();
 
     await act(async () => { root.unmount(); });
     container.remove();

@@ -632,9 +632,11 @@ describe('LayerWidgetStrip — the discount badge belongs to its publish', () =>
   it('leaves the result and its badge behind when the layer or the graph changes', async () => {
     apiMocks.publishAssertionsToVm.mockResolvedValue(discounted);
     let goTo!: (layer: 'wm' | 'swm', graph: string) => void;
+    let readAgain!: () => void;
     function Page() {
-      const [at, setAt] = React.useState({ layer: 'swm' as 'wm' | 'swm', graph: 'cg', shared: 1 });
-      goTo = (layer, graph) => setAt({ layer, graph, shared: 0 });
+      const [at, setAt] = React.useState({ layer: 'swm' as 'wm' | 'swm', graph: 'cg', shared: 1, status: 'ok' as 'ok' | 'loading' });
+      goTo = (layer, graph) => setAt({ layer, graph, shared: 0, status: 'ok' });
+      readAgain = () => setAt(now => ({ ...now, status: 'loading' }));
       return React.createElement(LayerContent, {
         layer: at.layer,
         entities: at.shared ? [entity] : [],
@@ -643,7 +645,7 @@ describe('LayerWidgetStrip — the discount badge belongs to its publish', () =>
         contextGraphId: at.graph,
         memory: {
           counts: { wm: 0, swm: at.shared, vm: 0, total: at.shared }, loading: false, error: null,
-          layerStatus: { wm: 'ok', swm: 'ok', vm: 'ok' }, refresh: () => setAt(now => ({ ...now, shared: 0 })),
+          layerStatus: { wm: at.status, swm: at.status, vm: at.status }, refresh: () => setAt(now => ({ ...now, shared: 0 })),
         } as any,
         activeTab: 'items',
         onTabChange: () => {},
@@ -654,6 +656,10 @@ describe('LayerWidgetStrip — the discount badge belongs to its publish', () =>
       const { container, unmount } = await render(React.createElement(Page));
       await click(container, 'widget-publish-vm-btn');
       expect(container.querySelector('[data-testid="widget-publish-vm-btn"]')).toBeNull();
+      expect(badge(container)).toBeTruthy();
+      await act(async () => readAgain());
+      expect(container.textContent).toContain('Loading Shared Working Memory…');
+      expect(result(container), 'while the emptied layer is read again').toContain('Published 1');
       expect(badge(container)).toBeTruthy();
       await act(async () => goTo(next[0], next[1]));
       expect(result(container), `on ${next.join(' of ')}`).toBeUndefined();

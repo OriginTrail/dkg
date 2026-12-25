@@ -13,7 +13,7 @@ import { LayerGlyph, StatusGlyph } from '../../../components/ds/Badge.js';
 import { LAYER_CONFIG, VM_TRIPLE_STAT, SOURCE_CONTENT_TYPE, MARKDOWN_FORM, SOURCE_FILE, DKG_SIZE, entityAuthorUri, entityMeta, layerNoun, useLayerTriples, entityTimestamp, formatRelativeTime, type LayerContentTab } from '../helpers.js';
 import { EmptyState, StatStrip, toneForLayer } from '../../../components/ContextGraphPrimitives.js';
 import { LayerGraphPanel } from './graph.js';
-import { LayerWidgetStrip } from './layer-widgets.js';
+import { LayerReadState, LayerWidgetStrip, type LayerUnread } from './layer-widgets.js';
 import { AssertionsList } from './assertions.js';
 import { Badge, LayerBadge } from '../../../components/ds/Badge.js';
 import { kindColorForType } from '../../../entity-kind-colors.js';
@@ -217,9 +217,9 @@ export function LayerContent({
     [entities],
   );
   const layerStatus = memory.layerStatus?.[layer] ?? (memory.loading ? 'loading' : memory.error ? 'error' : 'ok');
-  const isInitialVerifiableMemoryLoad = layer === 'vm' && layerStatus === 'loading' && entities.length === 0;
-  // A layer that could not be read and shows nothing is unavailable, not empty.
-  const isLayerUnavailable = layerStatus === 'error' && entities.length === 0;
+  // A layer that shows nothing while it is read, or after a read that failed, is not known to be empty.
+  const unread: LayerUnread | undefined = entities.length > 0 || layerStatus === 'ok' ? undefined
+    : layerStatus === 'loading' ? 'loading' : 'unavailable';
   const isEmptyVerifiableMemory = layer === 'vm' && layerStatus === 'ok' && entities.length === 0;
   const entityCount = memory.counts[layer];
 
@@ -227,6 +227,12 @@ export function LayerContent({
     e.stopPropagation();
     onTabChange(tab);
   };
+
+  const unreadBody = unread && (
+    <div className="v10-docs-placeholder v10-layer-empty-shell v10-layer-empty-fill">
+      <LayerReadState layer={layer} state={unread} onRetry={memory.refresh} />
+    </div>
+  );
 
   return (
     <>
@@ -263,24 +269,14 @@ export function LayerContent({
 
       {activeTab === 'items' && (
         <div className="v10-layer-expand-body entities-tab" data-cg-scroll-key={`layer:${layer}:items`}>
-          {layer === 'vm' && !isInitialVerifiableMemoryLoad && !isLayerUnavailable && (
+          {layer === 'vm' && !unread && (
             <VerifiableMemoryHeroBanner
               entities={entities}
               vmTriples={layerTriples}
               contextGraphId={contextGraphId}
             />
           )}
-          {isInitialVerifiableMemoryLoad ? (
-            <div className="v10-layer-widgets-strip empty">
-              <EmptyState
-                busy
-                compact
-                tone="vm"
-                title="Loading Verifiable Memory…"
-                description="Knowledge Assets are being read from the verified layer."
-              />
-            </div>
-          ) : !isEmptyVerifiableMemory && (
+          {!isEmptyVerifiableMemory && (
             <>
               <LayerWidgetStrip
                 // Its promote/publish result belongs to this layer of this graph.
@@ -292,9 +288,10 @@ export function LayerContent({
                 tripleCount={tripleCount}
                 contextGraphId={contextGraphId}
                 onComplete={memory.refresh}
-                unavailable={isLayerUnavailable}
+                readState={unread}
+                onRetry={memory.refresh}
               />
-              {!isLayerUnavailable && (
+              {!unread && (
                 <EntityList
                   entities={entities}
                   layerKey={layer}
@@ -321,24 +318,28 @@ export function LayerContent({
 
       {activeTab === 'graph' && (
         <div className="v10-layer-expand-body full-width" data-cg-scroll-key={`layer:${layer}:graph`}>
-          <LayerGraphPanel
-            layer={layer}
-            triples={layerTriples}
-            onNodeClick={onNodeClick}
-            contextGraphId={contextGraphId}
-            swmAttribution={layer === 'swm' ? swmAttribution : undefined}
-            layerEntities={entities}
-          />
+          {unread && layerTriples.length === 0 ? unreadBody : (
+            <LayerGraphPanel
+              layer={layer}
+              triples={layerTriples}
+              onNodeClick={onNodeClick}
+              contextGraphId={contextGraphId}
+              swmAttribution={layer === 'swm' ? swmAttribution : undefined}
+              layerEntities={entities}
+            />
+          )}
         </div>
       )}
 
       {activeTab === 'docs' && (
         <div className="v10-layer-expand-body full-width">
-          <DocumentsList
-            entities={entities}
-            contextGraphId={contextGraphId}
-            scrollKey={`layer:${layer}:docs`}
-          />
+          {unreadBody || (
+            <DocumentsList
+              entities={entities}
+              contextGraphId={contextGraphId}
+              scrollKey={`layer:${layer}:docs`}
+            />
+          )}
         </div>
       )}
     </>

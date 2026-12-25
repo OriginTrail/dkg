@@ -11,6 +11,7 @@ import { PublishEligibilityChipView } from '../../../pages/conviction/PublishEli
 import { PcaPrimerLink } from '../../../pages/conviction/PcaPrimer.js';
 import { DiscountAppliedBadge } from '../../../components/Pca/index.js';
 import { X } from 'lucide-react';
+import { RetryButton } from '../../../components/ds/RetryButton.js';
 import { StatusGlyph } from '../../../components/ds/Badge.js';
 import { failed, succeeded, type ActionOutcome } from '../../../lib/actionOutcome.js';
 import { publishOutcome } from '../../../lib/publishOutcome.js';
@@ -358,9 +359,45 @@ export function PublishVmWidget({ count, contextGraphId, onComplete, onResult }:
   );
 }
 
+// ─── A layer that shows nothing and is not known to be empty ──
+
+export type LayerUnread = 'loading' | 'unavailable';
+
+/** Said instead of a layer's empty text while it is read, and after a read that failed. */
+export function LayerReadState({ layer, state, onRetry }: {
+  layer: 'wm' | 'swm' | 'vm';
+  state: LayerUnread;
+  onRetry?: () => void;
+}) {
+  const { title, trustLevel } = LAYER_CONFIG[layer];
+  if (state === 'loading') {
+    return (
+      <EmptyState
+        busy
+        compact
+        tone={toneForLayer(layer)}
+        title={`Loading ${title}…`}
+        description={`${layerNoun(layer, 2)} are being read from the ${trustLevel} layer.`}
+      />
+    );
+  }
+  return (
+    <div className="ds-retry-row ds-center">
+      <EmptyState
+        compact
+        tone={toneForLayer(layer)}
+        icon={<LayerGlyph layer={layer} />}
+        title={`${title} status unavailable.`}
+        description={`This node could not read the ${trustLevel} layer right now.`}
+      />
+      {onRetry && <RetryButton onClick={onRetry} />}
+    </div>
+  );
+}
+
 // ─── Horizontal widget strip (stats + types + CTA) for the Entities tab ──
 
-export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCount = entityCount, tripleCount, contextGraphId, onComplete, unavailable = false }: {
+export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCount = entityCount, tripleCount, contextGraphId, onComplete, readState, onRetry }: {
   layer: 'wm' | 'swm' | 'vm';
   entities: MemoryEntity[];
   entityCount: number;
@@ -369,8 +406,9 @@ export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCou
   tripleCount: number;
   contextGraphId?: string;
   onComplete?: () => void;
-  /** The layer could not be read, so a zero count does not mean it is empty. */
-  unavailable?: boolean;
+  /** Set when a zero count does not mean the layer is empty. */
+  readState?: LayerUnread;
+  onRetry?: () => void;
 }) {
   // Latest promote/publish outcome, lifted from the action widget so the "✓ Promoted
   // N triples" feedback survives that widget unmounting the instant the acted-on layer
@@ -381,21 +419,21 @@ export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCou
     return (
       <div className="v10-layer-widgets-strip empty">
         {actionResult}
-        <EmptyState
-          compact
-          tone={toneForLayer(layer)}
-          icon={<LayerGlyph layer={layer} />}
-          title={unavailable ? `${LAYER_CONFIG[layer].title} status unavailable.` : `No ${layerNoun(layer, 2).toLowerCase()} yet`}
-          description={
-            unavailable
-              ? `This node could not read the ${LAYER_CONFIG[layer].trustLevel} layer right now.`
-              : layer === 'wm'
-              ? 'Import data or chat with agents to populate Working Memory.'
-              : layer === 'swm'
-                ? 'Seal and share complete Knowledge Assets from Working Memory with the team.'
-                : 'Publish complete Knowledge Assets from Shared Working Memory to verify them on-chain.'
-          }
-        />
+        {readState ? <LayerReadState layer={layer} state={readState} onRetry={onRetry} /> : (
+          <EmptyState
+            compact
+            tone={toneForLayer(layer)}
+            icon={<LayerGlyph layer={layer} />}
+            title={`No ${layerNoun(layer, 2).toLowerCase()} yet`}
+            description={
+              layer === 'wm'
+                ? 'Import data or chat with agents to populate Working Memory.'
+                : layer === 'swm'
+                  ? 'Seal and share complete Knowledge Assets from Working Memory with the team.'
+                  : 'Publish complete Knowledge Assets from Shared Working Memory to verify them on-chain.'
+            }
+          />
+        )}
       </div>
     );
   }
