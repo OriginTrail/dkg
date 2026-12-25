@@ -55,6 +55,17 @@ describe('the peers to try for a wallet', () => {
       .resolves.toEqual(['peer-z-live', 'peer-b-older']);
   });
 
+  it('and all wallets of a peer, for the way back', async () => {
+    const other = '0x00000000000000000000000000000000000000cd';
+    const { discovery } = await fixture([
+      ...peerProfile('peer-a', ago(HOUR)), ...peerProfile('peer-b', ago(HOUR)),
+      ...buildAgentProfile({ peerId: 'peer-a', name: 'second', skills: [], agentAddress: other, lastSeen: ago(HOUR) }).quads,
+    ]);
+    expect((await discovery.findAgentAddressesByPeerId('peer-a')).sort()).toEqual([WALLET, other]);
+    await expect(discovery.findAgentAddressesByPeerId('peer-b')).resolves.toEqual([WALLET]);
+    await expect(discovery.findAgentAddressesByPeerId('peer-c" ; ?p ?o')).resolves.toEqual([]);
+  });
+
   it('do not resolve a wallet with only stale peers', async () => {
     const { discovery } = await fixture([
       ...peerProfile('peer-a', ago(AGENT_PROFILE_STALE_THRESHOLD_MS + 1)),

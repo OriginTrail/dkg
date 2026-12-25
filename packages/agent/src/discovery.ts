@@ -421,6 +421,18 @@ export class DiscoveryClient implements AgentPeerDiscovery {
     }));
   }
 
+  /** The addresses of all agents whose profile names this peer. */
+  async findAgentAddressesByPeerId(peerId: string, options: { signal?: AbortSignal } = {}): Promise<string[]> {
+    const result = await this.engine.query(`
+      SELECT DISTINCT ?agentAddress WHERE {
+        ?agent a <${DKG}Agent> ;
+               <${DKG}peerId> "${escapeSparqlLiteral(peerId)}" ;
+               <${DKG}agentAddress> ?agentAddress .
+      } LIMIT 64
+    `, { contextGraphId: AGENT_REGISTRY_CONTEXT_GRAPH, signal: options.signal });
+    return result.bindings.map((row) => stripQuotes(row['agentAddress']));
+  }
+
   async findAgentByPeerId(
     peerId: string,
     options: { signal?: AbortSignal } = {},
