@@ -17,29 +17,32 @@
 #     • Curator (N5) creates curated CG with [N5, N6] in allowlist.
 #     • Curator writes 5 SWM triples.
 #     • N6 (pre-existing member) catches up directly from N5.
-#     • Asserts: N6 inserts 5 triples + can query them.
+#     • Asserts: N6 can query all 5. (It may have received them live;
+#       D is where the catch-up has to bring them.)
 #
 #   SCENARIO B — member-from-member catchup (curator offline):
 #     • Curator (N5) creates a SECOND curated CG with [N5, N6, N3]
 #       in allowlist. (N3 is a core, used as a third member here.)
-#     • Curator writes 7 SWM triples. N6 receives them via live
-#       gossip (live multi-member topology).
-#     • Curator goes OFFLINE (kill node 5).
+#     • N3 goes OFFLINE. Curator writes 7 SWM triples, N6 receives them.
+#     • Curator goes OFFLINE, and N3 comes back with none of the 7.
 #     • N3 (third member) calls catchup against N6 (second member).
-#       Asserts: N3 sees 7 triples via query — proves
-#       any current member can serve any other member.
+#       Asserts: the catch-up inserts triples and N3 reads all 7 —
+#       proves any current member can serve any other member.
+#     • If it does not, the suite goes on with the other scenarios and
+#       fails at the end. It then also shows whether N6 serves N3 when
+#       asked through /api/context-graph/recover-shared-memory.
 #     • Curator comes back online for the rest of the suite.
 #
-#   SCENARIO C — outsider catchup (no private core custody,
-#                expected fail-soft):
+#   SCENARIO C — outsider catchup, curator offline:
 #     • Curator (N5) creates a THIRD curated CG with [N5, N3] in
 #       allowlist. (N6 is NOT a member.)
-#     • Curator writes 4 SWM triples.
+#     • Curator writes 4 SWM triples; N3 holds them and stays up.
 #     • Curator goes OFFLINE.
-#     • N6 (non-member, pretending to be a late joiner who somehow
-#       discovered the CG) tries to catch up from the cores only.
-#     • Asserts: cores serve no private history, N6 applies zero,
-#       and the endpoint returns cleanly without leaking graph data.
+#     • N6 (non-member who somehow knows the CG id) tries to catch up
+#       from whoever is there.
+#     • Asserts: the CG is registered, so N6's own node refuses to ask
+#       for its shared memory; the host-mode request goes out, and N3,
+#       which holds the triples, refuses it; N6 applies zero, and none is in its store.
 #     • Curator comes back online.
 #
 #   SCENARIO D — private member reconnect under the current transport:
@@ -65,12 +68,13 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=devnet-publish-helpers.sh
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
+# shellcheck source=devnet-privacy-helpers.sh
+source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 API_PORT_BASE=9201
 CURATOR_NODE=5
 MEMBER_NODE=6
 THIRD_MEMBER_NODE=3
-OUTSIDER_NODE=1
 CORE_NODES=(1 2 3 4)
 
 log()  { echo "[lj] $*"; }
@@ -186,6 +190,7 @@ kill_node() {
   case "$node" in
     5) CURATOR_NEEDS_RESTART=1 ;;
     6) MEMBER_NEEDS_RESTART=1 ;;
+    3) THIRD_NEEDS_RESTART=1 ;;
   esac
   if ! ( cd "$REPO_ROOT" && DEVNET_DIR="$DEVNET_DIR" ./scripts/devnet.sh stop-node "$node" >/dev/null 2>&1 ); then
     fail "could not stop node $node through its supervisor; outage was not established"
@@ -201,12 +206,14 @@ restart_node() {
   case "$node" in
     5) CURATOR_NEEDS_RESTART=0 ;;
     6) MEMBER_NEEDS_RESTART=0 ;;
+    3) THIRD_NEEDS_RESTART=0 ;;
   esac
   log "✓ node $node restarted"
 }
 
 CURATOR_NEEDS_RESTART=0
 MEMBER_NEEDS_RESTART=0
+THIRD_NEEDS_RESTART=0
 restore_offline_nodes_on_exit() {
   local status="$1"
   trap - EXIT INT TERM
@@ -216,6 +223,10 @@ restore_offline_nodes_on_exit() {
   fi
   if [ "$MEMBER_NEEDS_RESTART" = 1 ] && ! restart_node "$MEMBER_NODE"; then
     warn "member did not recover during cleanup"
+    status=1
+  fi
+  if [ "$THIRD_NEEDS_RESTART" = 1 ] && ! restart_node "$THIRD_MEMBER_NODE"; then
+    warn "third member did not recover during cleanup"
     status=1
   fi
   exit "$status"
@@ -235,22 +246,22 @@ republish_agent_profile() {
   log "✓ republished current agent profile for $label"
 }
 
-connect_member_to_curator() {
-  local multiaddr body response
-  multiaddr=$(cat "$(node_dir "$CURATOR_NODE")/multiaddr" 2>/dev/null) ||
-    fail "curator multiaddr is unavailable"
+connect_member_to() {
+  local target="$1" multiaddr body response
+  multiaddr=$(cat "$(node_dir "$target")/multiaddr" 2>/dev/null) ||
+    fail "multiaddr of node $target is unavailable"
   body=$(MULTIADDR="$multiaddr" node -e '
     console.log(JSON.stringify({multiaddr:process.env.MULTIADDR}));
   ')
   for _ in 1 2 3; do
     response=$(api_call_agent "$MEMBER_NODE" POST /api/connect "$body") || response=""
     if [ -n "$response" ] && [ "$(parse_json "$response" '.connected')" = true ]; then
-      log "✓ member reconnected to curator"
+      log "✓ member reconnected to node $target"
       return 0
     fi
     sleep 5
   done
-  fail "member could not reconnect to curator"
+  fail "member could not reconnect to node $target"
 }
 
 # Poll `/api/connections` on $node until $targetPeer is in the
@@ -281,15 +292,62 @@ wait_for_peer_link() {
     fi
     sleep 1
   done
-  warn "peer-link probe timed out: $label (continuing; SWM write may fail)"
-  return 1
+  fail "no peer link after 90s: $label"
 }
+
+# Create a registered curated CG at the curator and pre-create it on the other
+# members: context graph, label, allowlist (JSON), members' nodes.
+create_private_graph() {
+  local cg="$1" label="$2" allowed="$3" node register answer onchain
+  shift 3
+  for node in "$CURATOR_NODE" "$@"; do
+    register=false; [ "$node" != "$CURATOR_NODE" ] || register=true
+    answer=$(api_call_agent "$node" POST /api/context-graph/create "{ \"id\": \"$cg\", \"name\": \"lj-$label ${STAMP}\", \"accessPolicy\": 1, \"publishPolicy\": 0, \"allowedAgents\": $allowed, \"register\": $register }")
+    if [ "$register" = false ]; then
+      log "  node $node pre-created CG_$label"
+      continue
+    fi
+    onchain=$(parse_json "$answer" '.onChainId') || true
+    [ -n "$onchain" ] || fail "curator CG_$label create failed: $answer"
+    log "  curator created+registered: onChainId=$onchain"
+  done
+}
+
+# The curator writes: context graph, label, index of the first triple, how many.
+# Leaves the payload in WRITTEN_PAYLOAD.
+write_private_triples() {
+  local answer
+  WRITTEN_PAYLOAD=$(CG_ID="$1" LABEL="$2" FIRST="$3" COUNT="$4" node -e '
+    const { CG_ID, LABEL, FIRST, COUNT } = process.env;
+    const quads = Array.from({ length: Number(COUNT) }, (_, i) => Number(FIRST) + i).map(i => ({
+      subject: `urn:lj-${LABEL}:e${i}`, predicate: "http://schema.org/name",
+      object: `"value-${LABEL}-${i}"`, graph: `did:dkg:context-graph:${CG_ID}`,
+    }));
+    console.log(JSON.stringify({ contextGraphId: CG_ID, quads }));
+  ')
+  answer=$(devnet_create_shared_ka_agent "$CURATOR_NODE" "$WRITTEN_PAYLOAD")
+  [ "$(parse_json "$answer" '.triplesWritten')" = "$4" ] || fail "expected $4 triplesWritten to CG_$2 (response: $answer)"
+  log "✓ curator wrote $4 triple(s) to CG_$2"
+}
+
+# How many of a graph's names a node has in its own shared memory.
+query_count() {
+  local node="$1" cg="$2" response
+  response=$(api_call_agent "$node" POST /api/query "$(cat <<EOF
+{ "contextGraphId": "$cg", "graphSuffix": "_shared_memory",
+  "sparql": "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://schema.org/name> ?o }" }
+EOF
+)") || return 1
+  sparql_count "$response"
+}
+query_member_count() { query_count "$MEMBER_NODE" "$1"; }
 
 CURATOR_AGENT=$(api_call "$CURATOR_NODE"      GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
 CURATOR_PEER=$(api_call "$CURATOR_NODE"       GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).peerId))')
 MEMBER_AGENT=$(api_call "$MEMBER_NODE"        GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
 MEMBER_PEER=$(api_call "$MEMBER_NODE"         GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).peerId))')
 THIRD_AGENT=$(api_call "$THIRD_MEMBER_NODE"   GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
+THIRD_PEER=$(api_call "$THIRD_MEMBER_NODE"    GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).peerId))')
 
 log "Curator:      $CURATOR_AGENT (node $CURATOR_NODE, peer=$CURATOR_PEER)"
 log "Member:       $MEMBER_AGENT  (node $MEMBER_NODE,  peer=$MEMBER_PEER)"
@@ -297,10 +355,11 @@ log "Third member: $THIRD_AGENT  (node $THIRD_MEMBER_NODE, core daemon used as m
 republish_agent_profile "$CURATOR_NODE" "curator"
 republish_agent_profile "$MEMBER_NODE" "member"
 republish_agent_profile "$THIRD_MEMBER_NODE" "third member"
-connect_member_to_curator
+connect_member_to "$CURATOR_NODE"
 sleep 5
 
 STAMP=$(date +%s)
+FAILED_B=0
 
 # ===========================================================================
 act "SCENARIO A: member-from-curator catchup (baseline)"
@@ -308,22 +367,7 @@ act "SCENARIO A: member-from-curator catchup (baseline)"
 CG_A="${CURATOR_AGENT}/lj-A-${STAMP}"
 log "Create curated CG: $CG_A (allowlist=[curator, member])"
 
-for N in "$CURATOR_NODE" "$MEMBER_NODE"; do
-  CR=$(api_call_agent "$N" POST /api/context-graph/create "$(cat <<EOF
-{ "id": "$CG_A", "name": "lj-A ${STAMP}",
-  "accessPolicy": 1, "publishPolicy": 0,
-  "allowedAgents": ["$CURATOR_AGENT","$MEMBER_AGENT"],
-  "register": $([ "$N" = "$CURATOR_NODE" ] && echo true || echo false) }
-EOF
-)")
-  if [ "$N" = "$CURATOR_NODE" ]; then
-    ON_CHAIN_A=$(parse_json "$CR" '.onChainId')
-    [ -n "$ON_CHAIN_A" ] || fail "curator CG_A create failed: $CR"
-    log "  curator created+registered: onChainId=$ON_CHAIN_A"
-  else
-    log "  node $N pre-created CG_A"
-  fi
-done
+create_private_graph "$CG_A" A "[\"$CURATOR_AGENT\",\"$MEMBER_AGENT\"]" "$MEMBER_NODE"
 
 # Establish a current peer link before the sender-key handshake and identity
 # probe. A node recently restarted by the preceding suite can still hold a
@@ -331,26 +375,7 @@ done
 sleep 3
 wait_for_peer_link "$CURATOR_NODE" "$MEMBER_PEER"
 
-log "Curator writes 5 SWM triples to CG_A..."
-A_PAYLOAD=$(CG_ID="$CG_A" N=5 LABEL="A" node -e '
-  const cgId = process.env.CG_ID;
-  const n = parseInt(process.env.N, 10);
-  const label = process.env.LABEL;
-  const quads = [];
-  for (let i = 0; i < n; i++) {
-    quads.push({
-      subject: "urn:lj-" + label + ":e" + i,
-      predicate: "http://schema.org/name",
-      object: "\"value-" + label + "-" + i + "\"",
-      graph: "did:dkg:context-graph:" + cgId,
-    });
-  }
-  console.log(JSON.stringify({ contextGraphId: cgId, quads }));
-')
-WROTE_A=$(devnet_create_shared_ka_agent "$CURATOR_NODE" "$A_PAYLOAD")
-TRIPLES_WROTE_A=$(parse_json "$WROTE_A" '.triplesWritten')
-[ "$TRIPLES_WROTE_A" = "5" ] || fail "expected 5 triplesWritten, got '$TRIPLES_WROTE_A' (response: $WROTE_A)"
-log "✓ curator wrote 5 triples"
+write_private_triples "$CG_A" A 0 5
 
 # Give live gossip a moment; the member may already have them.
 sleep 3
@@ -364,17 +389,12 @@ EOF
 )")
   INSERTED_A=$(parse_json "$CATCHUP_A" '.totalInsertedTriples')
   [ -n "$INSERTED_A" ] || fail "catchup result missing: $CATCHUP_A"
-  Q_A=$(api_call_agent "$MEMBER_NODE" POST /api/query "$(cat <<EOF
-{ "contextGraphId": "$CG_A", "graphSuffix": "_shared_memory",
-  "sparql": "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://schema.org/name> ?o }" }
-EOF
-)")
-  N_A=$(sparql_count "$Q_A")
+  N_A=$(query_member_count "$CG_A")
   [ "$N_A" = 5 ] && break
   log "  catch-up attempt $attempt/6 transferred $INSERTED_A; member has ${N_A:-unknown}/5"
   sleep 5
 done
-[ "$N_A" = "5" ] || fail "member's CG_A binding count was '$N_A', expected 5 (response: $Q_A)"
+[ "$N_A" = "5" ] || fail "member's CG_A binding count was '$N_A', expected 5"
 log "✓ SCENARIO A: member sees all 5 triples via SPARQL"
 
 # ===========================================================================
@@ -383,119 +403,63 @@ act "SCENARIO B: member-from-member catchup (curator offline)"
 CG_B="${CURATOR_AGENT}/lj-B-${STAMP}"
 log "Create curated CG: $CG_B (allowlist=[curator, member, third-member])"
 
-for N in "$CURATOR_NODE" "$MEMBER_NODE" "$THIRD_MEMBER_NODE"; do
-  CR=$(api_call_agent "$N" POST /api/context-graph/create "$(cat <<EOF
-{ "id": "$CG_B", "name": "lj-B ${STAMP}",
-  "accessPolicy": 1, "publishPolicy": 0,
-  "allowedAgents": ["$CURATOR_AGENT","$MEMBER_AGENT","$THIRD_AGENT"],
-  "register": $([ "$N" = "$CURATOR_NODE" ] && echo true || echo false) }
-EOF
-)")
-  if [ "$N" = "$CURATOR_NODE" ]; then
-    ON_CHAIN_B=$(parse_json "$CR" '.onChainId')
-    [ -n "$ON_CHAIN_B" ] || fail "curator CG_B create failed: $CR"
-    log "  curator created+registered: onChainId=$ON_CHAIN_B"
-  else
-    log "  node $N pre-created CG_B"
-  fi
-done
-
+create_private_graph "$CG_B" B "[\"$CURATOR_AGENT\",\"$MEMBER_AGENT\",\"$THIRD_AGENT\"]" "$MEMBER_NODE" "$THIRD_MEMBER_NODE"
 sleep 3
 
-# Sender-key handshake from curator → both other members fans out
-# in parallel and tolerates no "All multiaddr dials failed" loss.
-# Probe libp2p connectivity to both BEFORE the write so we don't
-# burn the ~20s sender-key-setup deadline waiting for a re-dial
-# (devnet-test-rfc38-all triggers this transition with stale dials
-# from SCENARIO A still in some caches).
+log "Stopping third member (node $THIRD_MEMBER_NODE) before anything is written..."
+kill_node "$THIRD_MEMBER_NODE"
+
+# The curator's handshake with the member burns its ~20s deadline on a stale
+# dial, so look at the link before the write.
 wait_for_peer_link "$CURATOR_NODE" "$MEMBER_PEER"
-wait_for_peer_link "$CURATOR_NODE" "$(api_call "$THIRD_MEMBER_NODE" GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).peerId))')"
+write_private_triples "$CG_B" B 0 7
+# How the member got the data is incidental, but it needs all of it before the
+# curator goes down.
+rfc38_wait_quads "$MEMBER_NODE" "$CG_B" "$WRITTEN_PAYLOAD" member
 
-log "Curator writes 7 SWM triples to CG_B..."
-B_PAYLOAD=$(CG_ID="$CG_B" N=7 LABEL="B" node -e '
-  const cgId = process.env.CG_ID;
-  const n = parseInt(process.env.N, 10);
-  const label = process.env.LABEL;
-  const quads = [];
-  for (let i = 0; i < n; i++) {
-    quads.push({
-      subject: "urn:lj-" + label + ":e" + i,
-      predicate: "http://schema.org/name",
-      object: "\"value-" + label + "-" + i + "\"",
-      graph: "did:dkg:context-graph:" + cgId,
-    });
-  }
-  console.log(JSON.stringify({ contextGraphId: cgId, quads }));
-')
-WROTE_B=$(devnet_create_shared_ka_agent "$CURATOR_NODE" "$B_PAYLOAD")
-TRIPLES_WROTE_B=$(parse_json "$WROTE_B" '.triplesWritten')
-[ "$TRIPLES_WROTE_B" = "7" ] || fail "expected 7 triplesWritten, got '$TRIPLES_WROTE_B' (response: $WROTE_B)"
-log "✓ curator wrote 7 triples"
-
-# Let live gossip propagate to MEMBER_NODE (the would-be helper).
-# Gossip across 3 fresh-handshake members can take 5-15s on devnet —
-# poll up to 30s rather than a single fixed wait. If gossip is slow,
-# fall back to an explicit catchup from the curator: SCENARIO B is
-# about the *catchup* path being a valid resync source, so we just
-# need MEMBER to have the data before curator goes down — how it got
-# there is incidental.
-N_B_PRE=""
-for _ in $(seq 1 30); do
-  Q_B_PRE=$(api_call_agent "$MEMBER_NODE" POST /api/query "$(cat <<EOF
-{ "contextGraphId": "$CG_B", "graphSuffix": "_shared_memory",
-  "sparql": "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://schema.org/name> ?o }" }
-EOF
-)")
-  N_B_PRE=$(sparql_count "$Q_B_PRE")
-  [ "$N_B_PRE" = "7" ] && break
-  sleep 1
-done
-log "  member's CG_B live-gossip count BEFORE curator-down: $N_B_PRE"
-if [ "$N_B_PRE" != "7" ]; then
-  log "  live gossip incomplete; running fallback explicit catchup against curator..."
-  api_call_agent "$MEMBER_NODE" POST /api/shared-memory/catchup "$(cat <<EOF
-{ "contextGraphId": "$CG_B", "peerId": "$CURATOR_PEER" }
-EOF
-)" >/dev/null
-  Q_B_PRE=$(api_call_agent "$MEMBER_NODE" POST /api/query "$(cat <<EOF
-{ "contextGraphId": "$CG_B", "graphSuffix": "_shared_memory",
-  "sparql": "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://schema.org/name> ?o }" }
-EOF
-)")
-  N_B_PRE=$(sparql_count "$Q_B_PRE")
-  log "  member's CG_B count after explicit catchup: $N_B_PRE"
-fi
-[ "$N_B_PRE" = "7" ] || fail "member should have CG_B (gossip + fallback catchup), got '$N_B_PRE'"
-
-log "Killing curator (node $CURATOR_NODE)..."
+log "Killing curator (node $CURATOR_NODE), then starting the third member..."
 kill_node "$CURATOR_NODE"
-log "✓ curator down"
+restart_node "$THIRD_MEMBER_NODE"
+connect_member_to "$THIRD_MEMBER_NODE"
+wait_for_peer_link "$THIRD_MEMBER_NODE" "$MEMBER_PEER"
+# A node that has just started may not answer reads of the graph yet.
+for _ in $(seq 1 30); do
+  N_B_PRE=$(query_count "$THIRD_MEMBER_NODE" "$CG_B") || true
+  [ -z "$N_B_PRE" ] || break
+  sleep 2
+done
+[ "$N_B_PRE" = 0 ] || fail "third member was offline during the write and has '$N_B_PRE' of the 7 triples before its catch-up, expected 0: the catch-up would prove nothing"
 
-# Force "third member" to re-discover via member. peerId is required
-# because by default catchup fans out to all connected peers and
-# would also include cores that don't host curated SWM.
+# The documented way to recover from a specific member while the curator is
+# offline is a catch-up with that member's peerId.
 log "Third-member ($THIRD_MEMBER_NODE) catchup against member ($MEMBER_NODE, peer=$MEMBER_PEER)..."
-CATCHUP_B=$(api_call_agent "$THIRD_MEMBER_NODE" POST /api/shared-memory/catchup "$(cat <<EOF
-{ "contextGraphId": "$CG_B", "peerId": "$MEMBER_PEER" }
-EOF
-)")
-INSERTED_B=$(parse_json "$CATCHUP_B" '.totalInsertedTriples')
-log "  catchup response (insertedTriples=$INSERTED_B)"
-[ -n "$INSERTED_B" ] || fail "third-member catchup returned no result: $CATCHUP_B"
-
-# Validate third member can read the data via SPARQL.
-Q_B=$(api_call_agent "$THIRD_MEMBER_NODE" POST /api/query "$(cat <<EOF
-{ "contextGraphId": "$CG_B", "graphSuffix": "_shared_memory",
-  "sparql": "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://schema.org/name> ?o }" }
-EOF
-)")
-N_B=$(sparql_count "$Q_B")
-[ "$N_B" = "7" ] || fail "third-member's CG_B binding count was '$N_B', expected 7 (curator was offline; catchup should have served the data live from member)"
-log "✓ SCENARIO B: third-member resync via OTHER MEMBER returned all 7 triples"
+for attempt in 1 2 3; do
+  [ "$attempt" = 1 ] || sleep 5
+  CATCHUP_B=$(api_call_agent "$THIRD_MEMBER_NODE" POST /api/shared-memory/catchup "{ \"contextGraphId\": \"$CG_B\", \"peerId\": \"$MEMBER_PEER\" }")
+  INSERTED_B=$(parse_json "$CATCHUP_B" '.totalInsertedTriples') || true
+  [ -n "$INSERTED_B" ] || fail "third-member catchup returned no result: $CATCHUP_B"
+  log "  catchup response (attempt $attempt/3): $CATCHUP_B"
+  [ "$INSERTED_B" = 0 ] || break
+done
+N_B=$(query_count "$THIRD_MEMBER_NODE" "$CG_B")
+if [ "$INSERTED_B" -gt 0 ] && [ "$N_B" = 7 ]; then
+  RESULT_B="member-to-member catch-up with curator offline, 7 triples"
+  log "✓ SCENARIO B: third-member resync via OTHER MEMBER brought all 7 triples (inserted: $INSERTED_B)"
+else
+  # The other scenarios don't depend on this one, so the suite goes on and
+  # fails at the end. Whether the member would serve the third member is worth
+  # knowing here: this route asks exactly the peer it is given.
+  RESULT_B="third member's catch-up from the other member brought $N_B of 7 triples while the curator was offline (peersAttempted=$(parse_json "$CATCHUP_B" '.peersAttempted'), inserted=$INSERTED_B)"
+  warn "SCENARIO B: $RESULT_B"
+  RECOVERY_B=$(api_call_agent "$THIRD_MEMBER_NODE" POST /api/context-graph/recover-shared-memory "{ \"contextGraphId\": \"$CG_B\", \"remotePeerId\": \"$MEMBER_PEER\" }") || true
+  RESULT_B="$RESULT_B; asked through recover-shared-memory, the same member brought $(query_count "$THIRD_MEMBER_NODE" "$CG_B") of 7"
+  warn "  recover-shared-memory from the same member: $RECOVERY_B"
+  FAILED_B=1
+fi
 
 log "Restarting curator..."
 restart_node "$CURATOR_NODE"
-connect_member_to_curator
+connect_member_to "$CURATOR_NODE"
 log "✓ curator back online"
 
 # Give the rejoined curator time to settle libp2p before any
@@ -503,68 +467,28 @@ log "✓ curator back online"
 sleep 5
 
 # ===========================================================================
-act "SCENARIO C: no-live-member catchup (LU-6 gap, expected fail-soft)"
+act "SCENARIO C: outsider catchup with the curator offline"
 # ===========================================================================
 CG_C="${CURATOR_AGENT}/lj-C-${STAMP}"
 log "Create curated CG: $CG_C (allowlist=[curator, third-member], member is OUTSIDER)"
 
-for N in "$CURATOR_NODE" "$THIRD_MEMBER_NODE"; do
-  CR=$(api_call_agent "$N" POST /api/context-graph/create "$(cat <<EOF
-{ "id": "$CG_C", "name": "lj-C ${STAMP}",
-  "accessPolicy": 1, "publishPolicy": 0,
-  "allowedAgents": ["$CURATOR_AGENT","$THIRD_AGENT"],
-  "register": $([ "$N" = "$CURATOR_NODE" ] && echo true || echo false) }
-EOF
-)")
-  if [ "$N" = "$CURATOR_NODE" ]; then
-    ON_CHAIN_C=$(parse_json "$CR" '.onChainId')
-    [ -n "$ON_CHAIN_C" ] || fail "curator CG_C create failed: $CR"
-    log "  curator created+registered: onChainId=$ON_CHAIN_C"
-  else
-    log "  node $N pre-created CG_C"
-  fi
-done
-
+create_private_graph "$CG_C" C "[\"$CURATOR_AGENT\",\"$THIRD_AGENT\"]" "$THIRD_MEMBER_NODE"
 sleep 3
-
-# Third-member (N4) is the only other allowed agent — wait for the
-# curator→N4 link to come up after the prior SCENARIO B restart so
-# the sender-key setup doesn't time out.
-THIRD_PEER=$(api_call "$THIRD_MEMBER_NODE" GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).peerId))')
+# The link has to come up again after the restarts, or the sender-key setup
+# times out.
 wait_for_peer_link "$CURATOR_NODE" "$THIRD_PEER"
+write_private_triples "$CG_C" C 0 4
+rfc38_wait_quads "$THIRD_MEMBER_NODE" "$CG_C" "$WRITTEN_PAYLOAD" "third member"
 
-log "Curator writes 4 SWM triples to CG_C..."
-C_PAYLOAD=$(CG_ID="$CG_C" N=4 LABEL="C" node -e '
-  const cgId = process.env.CG_ID;
-  const n = parseInt(process.env.N, 10);
-  const label = process.env.LABEL;
-  const quads = [];
-  for (let i = 0; i < n; i++) {
-    quads.push({
-      subject: "urn:lj-" + label + ":e" + i,
-      predicate: "http://schema.org/name",
-      object: "\"value-" + label + "-" + i + "\"",
-      graph: "did:dkg:context-graph:" + cgId,
-    });
-  }
-  console.log(JSON.stringify({ contextGraphId: cgId, quads }));
-')
-WROTE_C=$(devnet_create_shared_ka_agent "$CURATOR_NODE" "$C_PAYLOAD")
-TRIPLES_WROTE_C=$(parse_json "$WROTE_C" '.triplesWritten')
-[ "$TRIPLES_WROTE_C" = "4" ] || fail "expected 4 triplesWritten, got '$TRIPLES_WROTE_C' (response: $WROTE_C)"
-log "✓ curator wrote 4 triples"
-
-sleep 3
-log "Killing curator (third member is also offline-as-helper because they're a core node — cores don't gossip-relay curated CG SWM today)..."
+log "Killing curator; the third member stays up with the data..."
 kill_node "$CURATOR_NODE"
 log "✓ curator down"
 
-# Now node 6 (member from OTHER scenarios; NOT in CG_C allowlist)
-# pretends to be a late joiner that somehow knows the CG id.
-# Pre-create locally so the local gate accepts the catchup attempt,
-# then catchup against the cores only — these don't host curated
-# CG SWM today (LU-6 gap), so we expect 0 triples and a clean response.
-log "Outsider (node $MEMBER_NODE) pre-creates CG_C locally to bypass the local read gate..."
+# Node 6 is a member in the other scenarios and NOT in CG_C's allowlist. It
+# creates the CG locally with an allowlist of its own. The CG is registered, so
+# its node still reads the members on chain and refuses to ask for the shared
+# memory. What is left is the host-mode request to the cores.
+MEMBER_LOG_MARK=$(rfc38_log_mark "$MEMBER_NODE")
 api_call_agent "$MEMBER_NODE" POST /api/context-graph/create "$(cat <<EOF
 { "id": "$CG_C", "name": "lj-C late ${STAMP}",
   "accessPolicy": 1, "publishPolicy": 0,
@@ -572,11 +496,8 @@ api_call_agent "$MEMBER_NODE" POST /api/context-graph/create "$(cat <<EOF
 EOF
 )" >/dev/null || true
 
-log "Outsider catchup against all available peers (cores only — no live member)..."
-CATCHUP_C=$(api_call_agent "$MEMBER_NODE" POST /api/shared-memory/catchup "$(cat <<EOF
-{ "contextGraphId": "$CG_C" }
-EOF
-)")
+log "Outsider (node $MEMBER_NODE) catchup against whoever is there..."
+CATCHUP_C=$(api_call_agent "$MEMBER_NODE" POST /api/shared-memory/catchup "{ \"contextGraphId\": \"$CG_C\" }")
 INSERTED_C=$(parse_json "$CATCHUP_C" '.totalInsertedTriples')
 PEERS_ATTEMPTED_C=$(parse_json "$CATCHUP_C" '.peersAttempted')
 HOST_PEERS_ATTEMPTED_C=$(printf '%s' "$CATCHUP_C" | node -e '
@@ -595,24 +516,19 @@ HOST_PEERS_ATTEMPTED_C=$(printf '%s' "$CATCHUP_C" | node -e '
 ')
 log "  catchup response: peersAttempted=$PEERS_ATTEMPTED_C hostPeersAttempted=$HOST_PEERS_ATTEMPTED_C insertedTriples=$INSERTED_C"
 
-# Outsider (no chain key, no allowlist membership) MUST end with 0
-# applied triples even though cores serve ciphertext via LU-6 — the
-# Sender-Key AEAD step on the apply path rejects when no chain key
-# is available. The endpoint must not crash.
 [ "$INSERTED_C" = "0" ] \
-  || fail "outsider applied $INSERTED_C triples from cores-only catchup — non-members must NOT be able to decrypt curated SWM ciphertext (LU-6 confidentiality invariant)"
-
-if ! { [ -n "$PEERS_ATTEMPTED_C" ] && [ "$PEERS_ATTEMPTED_C" -gt 0 ]; } \
-  && ! { [ -n "$HOST_PEERS_ATTEMPTED_C" ] && [ "$HOST_PEERS_ATTEMPTED_C" -gt 0 ]; }; then
-  fail "EXPECTED-GAP endpoint regression: catchup endpoint did not attempt any standard or host-mode peers (response: $CATCHUP_C)"
-fi
-
-log "✓ SCENARIO C: outsider cores-only catchup returned 0 triples cleanly (LU-6 confidentiality invariant upheld)"
+  || fail "outsider got '$INSERTED_C' triples of CG_C — a node that is no member must get none (response: $CATCHUP_C)"
+[ "$PEERS_ATTEMPTED_C" = 0 ] \
+  || fail "outsider asked '$PEERS_ATTEMPTED_C' peer(s) for the shared memory of a registered CG it is no member of — its own node should have refused (response: $CATCHUP_C)"
+rfc38_log_wait "$MEMBER_NODE" "$MEMBER_LOG_MARK" "host-catchup denied by=$THIRD_PEER cg=$CG_C" \
+  || fail "the outsider's log has no refusal of its host-mode request by the third member, which holds the triples (host-mode peers asked: $HOST_PEERS_ATTEMPTED_C)"
 
 log "Restarting curator..."
 restart_node "$CURATOR_NODE"
-connect_member_to_curator
+connect_member_to "$CURATOR_NODE"
 log "✓ curator back online"
+rfc38_only_member_stores "$CURATOR_NODE" "$MEMBER_NODE" "value-C-0" "CG_C's first value"
+log "✓ SCENARIO C: outsider got nothing: its own node did not ask for the shared memory, and $HOST_PEERS_ATTEMPTED_C host-mode peer(s) gave 0 triples"
 
 # Give the rejoined curator time to settle libp2p before the next
 # scenario relies on it.
@@ -666,36 +582,13 @@ assert_no_private_core_custody() {
   done
 }
 
-query_member_count() {
-  local cg="$1" response
-  response=$(api_call_agent "$MEMBER_NODE" POST /api/query "$(cat <<EOF
-{ "contextGraphId": "$cg", "graphSuffix": "_shared_memory",
-  "sparql": "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://schema.org/name> ?o }" }
-EOF
-)") || return 1
-  sparql_count "$response"
-}
-
 # A private share reaches the member through the curator's direct send or,
 # when that send times out after 15 s (for example while the member is busy
 # with recovery syncs after a restart), through the 30 s share watchdog's
 # resend. Wait for two watchdog rounds, not less than one.
 MEMBER_SHARE_WAIT_S=90
 
-for N in "$CURATOR_NODE" "$MEMBER_NODE"; do
-  CR=$(api_call_agent "$N" POST /api/context-graph/create "$(cat <<EOF
-{ "id": "$CG_D", "name": "lj-D ${STAMP}",
-  "accessPolicy": 1, "publishPolicy": 0,
-  "allowedAgents": ["$CURATOR_AGENT","$MEMBER_AGENT"],
-  "register": $([ "$N" = "$CURATOR_NODE" ] && echo true || echo false) }
-EOF
-)")
-  if [ "$N" = "$CURATOR_NODE" ]; then
-    ON_CHAIN_D=$(parse_json "$CR" '.onChainId')
-    [ -n "$ON_CHAIN_D" ] || fail "curator CG_D create failed: $CR"
-    log "  curator created+registered: onChainId=$ON_CHAIN_D"
-  fi
-done
+create_private_graph "$CG_D" D "[\"$CURATOR_AGENT\",\"$MEMBER_AGENT\"]" "$MEMBER_NODE"
 
 # Exercise the operator hatch explicitly. A core may already know the topic
 # by its chain event, but neither path may retain private ciphertext.
@@ -706,14 +599,7 @@ done
 sleep 5
 wait_for_peer_link "$CURATOR_NODE" "$MEMBER_PEER"
 
-D0_PAYLOAD=$(CG_ID="$CG_D" node -e '
-  const cg=process.env.CG_ID;
-  console.log(JSON.stringify({contextGraphId:cg,quads:[{
-    subject:"urn:lj-D:e0",predicate:"http://schema.org/name",
-    object:"\"value-D-0\"",graph:"did:dkg:context-graph:"+cg}]}));
-')
-WROTE_D0=$(devnet_create_shared_ka_agent "$CURATOR_NODE" "$D0_PAYLOAD")
-[ "$(parse_json "$WROTE_D0" '.triplesWritten')" = 1 ] || fail "CG_D handshake write failed: $WROTE_D0"
+write_private_triples "$CG_D" D 0 1
 N_D_HANDSHAKE=""
 for _ in $(seq 1 "$MEMBER_SHARE_WAIT_S"); do
   N_D_HANDSHAKE=$(query_member_count "$CG_D")
@@ -724,15 +610,7 @@ done
 log "✓ member received the first private triple"
 
 kill_node "$MEMBER_NODE"
-D5_PAYLOAD=$(CG_ID="$CG_D" node -e '
-  const cg=process.env.CG_ID;
-  const quads=Array.from({length:5},(_,index)=>({
-    subject:"urn:lj-D:e"+(index+1),predicate:"http://schema.org/name",
-    object:"\"value-D-"+(index+1)+"\"",graph:"did:dkg:context-graph:"+cg}));
-  console.log(JSON.stringify({contextGraphId:cg,quads}));
-')
-WROTE_D5=$(devnet_create_shared_ka_agent "$CURATOR_NODE" "$D5_PAYLOAD")
-[ "$(parse_json "$WROTE_D5" '.triplesWritten')" = 5 ] || fail "CG_D offline-member write failed: $WROTE_D5"
+write_private_triples "$CG_D" D 1 5
 sleep 5
 assert_no_private_core_custody "$CG_D"
 log "✓ manually designated cores retained zero private ciphertext"
@@ -747,7 +625,7 @@ N_D_OFFLINE=$(query_member_count "$CG_D")
 log "✓ offline member remained at 1 triple with curator unavailable"
 
 restart_node "$CURATOR_NODE"
-connect_member_to_curator
+connect_member_to "$CURATOR_NODE"
 wait_for_peer_link "$CURATOR_NODE" "$MEMBER_PEER"
 N_D_POST=""
 for attempt in $(seq 1 6); do
@@ -766,29 +644,10 @@ log "✓ SCENARIO D: member recovered all 6 triples after authorized curator pee
 act "SCENARIO E: chain/beacon discovery retains no private ciphertext"
 # ===========================================================================
 CG_E="${CURATOR_AGENT}/lj-E-${STAMP}"
-for N in "$CURATOR_NODE" "$MEMBER_NODE"; do
-  CR=$(api_call_agent "$N" POST /api/context-graph/create "$(cat <<EOF
-{ "id": "$CG_E", "name": "lj-E ${STAMP}",
-  "accessPolicy": 1, "publishPolicy": 0,
-  "allowedAgents": ["$CURATOR_AGENT","$MEMBER_AGENT"],
-  "register": $([ "$N" = "$CURATOR_NODE" ] && echo true || echo false) }
-EOF
-)")
-  if [ "$N" = "$CURATOR_NODE" ]; then
-    ON_CHAIN_E=$(parse_json "$CR" '.onChainId')
-    [ -n "$ON_CHAIN_E" ] || fail "curator CG_E create failed: $CR"
-  fi
-done
+create_private_graph "$CG_E" E "[\"$CURATOR_AGENT\",\"$MEMBER_AGENT\"]" "$MEMBER_NODE"
 sleep 8
 wait_for_peer_link "$CURATOR_NODE" "$MEMBER_PEER"
-E_PAYLOAD=$(CG_ID="$CG_E" node -e '
-  const cg=process.env.CG_ID;
-  console.log(JSON.stringify({contextGraphId:cg,quads:[{
-    subject:"urn:lj-E:e0",predicate:"http://schema.org/name",
-    object:"\"value-E-0\"",graph:"did:dkg:context-graph:"+cg}]}));
-')
-WROTE_E=$(devnet_create_shared_ka_agent "$CURATOR_NODE" "$E_PAYLOAD")
-[ "$(parse_json "$WROTE_E" '.triplesWritten')" = 1 ] || fail "CG_E write failed: $WROTE_E"
+write_private_triples "$CG_E" E 0 1
 N_E_MEMBER=""
 for _ in $(seq 1 "$MEMBER_SHARE_WAIT_S"); do
   N_E_MEMBER=$(query_member_count "$CG_E")
@@ -800,13 +659,15 @@ sleep 5
 assert_no_private_core_custody "$CG_E"
 log "✓ SCENARIO E: auto-discovery retained zero private ciphertext on cores"
 
+[ "$FAILED_B" = 0 ] || fail "SCENARIO B: $RESULT_B (scenarios A, C, D and E passed)"
+
 log ""
 log "================================================================"
 log "  RFC-38 LATE-JOINER test: PASS"
 log "================================================================"
 log "  CG_A: curator-to-member catch-up, $N_A triples"
-log "  CG_B: member-to-member catch-up with curator offline, $N_B triples"
-log "  CG_C: outsider cores-only catch-up returned zero"
+log "  CG_B: $RESULT_B"
+log "  CG_C: outsider's own node refused, and so did the third member's; zero triples"
 log "  CG_D: private member recovered $N_D_POST triples after curator returned"
 log "  CG_E: chain/beacon auto-discovery retained zero private ciphertext"
 log "================================================================"

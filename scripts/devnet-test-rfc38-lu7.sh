@@ -2,23 +2,24 @@
 #
 # OT-RFC-38 / LU-7 — devnet API validation for SWMCatchupRequest.
 #
-# Two scenarios, both required:
+# Two scenarios, both required, each with a curated CG of edge node 5
+# (curator) that has node 6's agent as a member, and 10 SWM triples in it.
 #
-#   1. PUBLIC CG — anonymous catchup. Edge node 5 (curator) writes 10
-#      SWM messages to a public CG, registers on-chain. Edge node 6
-#      (outsider, no membership) calls
-#      POST /api/shared-memory/catchup → server must serve. Triples
-#      land in node 6's local store and are queryable via
-#      POST /api/query.
+#   1. REGISTERED CG. Node 6 calls POST /api/shared-memory/catchup → node 5
+#      serves (its log shows the member's signer with allowed=true) and node 6
+#      reads all 10 triples in its own shared memory. Node 1 (a core, no
+#      member) gets nothing: it reads the members on chain and refuses by
+#      itself, without asking node 5. That is what is checked there.
 #
-#   2. CURATED CG — member-attested catchup. Edge node 5 creates a
-#      curated CG with node-6-agent as an allowed member, writes 10
-#      SWM messages. Node 6 (member) calls
-#      POST /api/shared-memory/catchup → server must serve. Triples
-#      land. Then an outsider node (use node 1 = a core, no membership)
-#      calls catchup against node 5 and gets denied: the answer must
-#      count zero triples. A `Denied sync request` line in node 5's log
-#      is looked for too, but its absence is only a warning.
+#   2. CG THAT IS NOT REGISTERED. Same for the member. Node 1 finds nothing
+#      about the CG on chain, so its request does go out, and node 5 has to
+#      refuse it: the request must reach node 5, bring 0 triples, and node 5's
+#      log must show the refusal of node 1's agent.
+#
+# The member may get the triples by live delivery before it asks. That a
+# catch-up brings data the node did not have is checked in
+# devnet-test-rfc38-late-joiner.sh, and for a PUBLIC CG in
+# devnet-test-rfc38-lu10.sh.
 #
 # Talks ONLY to the daemon HTTP API. Same observability the user has
 # from the UI.
@@ -35,7 +36,7 @@ DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 API_PORT_BASE=9201
 CURATOR_NODE=5
 MEMBER_NODE=6
-OUTSIDER_NODE=1   # core node — proves "not in allowlist" denial path
+OUTSIDER_NODE=1   # core node, no member
 
 log()  { echo "[lu7-validate] $*"; }
 warn() { echo "[lu7-validate] WARN: $*" >&2; }
@@ -72,228 +73,85 @@ parse_json() {
 
 CURATOR_AGENT=$(api_call "$CURATOR_NODE" GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
 MEMBER_AGENT=$(api_call "$MEMBER_NODE"  GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
+OUTSIDER_AGENT=$(api_call "$OUTSIDER_NODE" GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
 CURATOR_PEER=$(api_call "$CURATOR_NODE" GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).peerId))')
 
-log "Curator: agent=$CURATOR_AGENT peer=$CURATOR_PEER (node $CURATOR_NODE)"
-log "Member:  agent=$MEMBER_AGENT (node $MEMBER_NODE)"
+log "Curator:  agent=$CURATOR_AGENT peer=$CURATOR_PEER (node $CURATOR_NODE)"
+log "Member:   agent=$MEMBER_AGENT (node $MEMBER_NODE)"
+log "Outsider: agent=$OUTSIDER_AGENT (node $OUTSIDER_NODE)"
 
 STAMP=$(date +%s)
 
-# ===========================================================================
-# SCENARIO 1 — PUBLIC CG, anonymous catchup.
-# ===========================================================================
-
-log ""
-log "================================================================"
-log "  SCENARIO 1: PUBLIC CG (anonymous catchup)"
-log "================================================================"
-
-PUB_CG="${CURATOR_AGENT}/lu7-public-${STAMP}"
-log "Curator creates public CG: $PUB_CG"
-CREATE_PUB=$(api_call "$CURATOR_NODE" POST /api/context-graph/create "$(cat <<EOF
-{ "id": "$PUB_CG", "name": "LU-7 public ${STAMP}",
-  "accessPolicy": 0, "publishPolicy": 1, "register": true }
-EOF
-)")
-[ -z "$(parse_json "$CREATE_PUB" '.onChainId')" ] && fail "public CG create failed: $CREATE_PUB"
-PUB_ON_CHAIN=$(parse_json "$CREATE_PUB" '.onChainId')
-log "✓ public CG registered: onChainId=$PUB_ON_CHAIN"
-
-log "Curator writes 10 SWM triples to $PUB_CG..."
-PUB_QUADS=$(node -e "
-  const quads = [];
-  for (let i = 0; i < 10; i++) {
-    quads.push({
-      subject: 'urn:lu7pub:${STAMP}/item' + i,
-      predicate: 'http://schema.org/name',
-      object: '\"Item' + i + '\"',
-      graph: ''
-    });
-  }
-  console.log(JSON.stringify({ contextGraphId: '$PUB_CG', quads }));
-")
-WRITE_RESP=$(devnet_create_shared_ka "$CURATOR_NODE" "$PUB_QUADS")
-[ "$(parse_json "$WRITE_RESP" '.triplesWritten')" = "10" ] || fail "expected 10 triples written, got $(parse_json "$WRITE_RESP" '.triplesWritten') ($WRITE_RESP)"
-log "✓ 10 triples written to curator's SWM"
-
-# Pause for SWM gossip settling
-sleep 3
-
-log "Member calls catchup from curator (anonymous on public CG)..."
-MEMBER_LOG_BASE=$(wc -l < "$(node_log "$MEMBER_NODE")" 2>/dev/null | tr -d ' ' || echo 0)
-CURATOR_LOG_BASE=$(wc -l < "$(node_log "$CURATOR_NODE")" 2>/dev/null | tr -d ' ' || echo 0)
-
-CATCHUP_PUB=$(api_call "$MEMBER_NODE" POST /api/shared-memory/catchup "$(cat <<EOF
-{ "contextGraphId": "$PUB_CG", "peerId": "$CURATOR_PEER" }
-EOF
-)")
-log "catchup response: $CATCHUP_PUB"
-
-TOTAL_PUB=$(parse_json "$CATCHUP_PUB" '.totalInsertedTriples')
-[ -n "$TOTAL_PUB" ] && [ "$TOTAL_PUB" -ge 1 ] || warn "expected ≥1 inserted triples on public catchup, got '$TOTAL_PUB' (may be due to existing gossip)"
-
-# Verify the data is visible via SPARQL query
-log "Member queries the data via SPARQL..."
-rfc38_swm_read "$MEMBER_NODE" "$PUB_CG" \
-  "SELECT ?s ?o WHERE { ?s <http://schema.org/name> ?o . FILTER(STRSTARTS(STR(?s), \"urn:lu7pub:${STAMP}/\")) }" s warn
-log "member-side query returned $RFC38_ROW_COUNT bindings"
-[ "$RFC38_ROW_COUNT" -ge 1 ] || warn "expected ≥1 query bindings on member side"
-
-log "✓ Scenario 1 (public CG, anonymous catchup): PASS"
-
-# ===========================================================================
-# SCENARIO 2 — CURATED CG, member catchup + outsider denial.
-# ===========================================================================
-
-log ""
-log "================================================================"
-log "  SCENARIO 2: CURATED CG (member-attested catchup + outsider deny)"
-log "================================================================"
-
-CUR_CG="${CURATOR_AGENT}/lu7-curated-${STAMP}"
-log "Curator creates curated CG with member=$MEMBER_AGENT: $CUR_CG"
-CREATE_CUR=$(api_call "$CURATOR_NODE" POST /api/context-graph/create "$(cat <<EOF
-{ "id": "$CUR_CG", "name": "LU-7 curated ${STAMP}",
+# One curated CG: its name, whether it is registered on chain, and who has to
+# refuse the outsider. The CG's id, its on-chain id and the triples the member's
+# catch-up inserted go to CG, ON_CHAIN and INSERTED.
+curated_scenario() {
+  local key="$1" register="$2" refuser="$3" created payload written answer
+  CG="${CURATOR_AGENT}/lu7-${key}-${STAMP}"
+  log "Curator creates curated CG with member=$MEMBER_AGENT: $CG"
+  created=$(api_call "$CURATOR_NODE" POST /api/context-graph/create "$(cat <<EOF
+{ "id": "$CG", "name": "LU-7 ${key} ${STAMP}",
   "accessPolicy": 1, "publishPolicy": 0,
   "allowedAgents": ["$CURATOR_AGENT", "$MEMBER_AGENT"],
-  "register": true }
+  "register": $register }
 EOF
 )")
-CUR_ON_CHAIN=$(parse_json "$CREATE_CUR" '.onChainId')
-[ -n "$CUR_ON_CHAIN" ] || fail "curated CG create failed: $CREATE_CUR"
-log "✓ curated CG registered: onChainId=$CUR_ON_CHAIN"
+  [ "$(parse_json "$created" '.created')" = "$CG" ] || fail "curated CG create failed: $created"
+  ON_CHAIN=$(parse_json "$created" '.onChainId')
+  [ "$register" = false ] || [ -n "$ON_CHAIN" ] || fail "curated CG was not registered: $created"
+  log "✓ curated CG created: onChainId=${ON_CHAIN:-none}"
 
-# Pre-create the same CG locally on the member so the meta-graph
-# auth lookup on the responder side picks up the allowed-agents
-# entry. In production this would happen via the invite flow; for
-# this test we create directly with the same allowlist.
-log "Member pre-creates the same CG locally (mirrors invite-accept)..."
-CREATE_MEM_LOCAL=$(api_call "$MEMBER_NODE" POST /api/context-graph/create "$(cat <<EOF
-{ "id": "$CUR_CG", "name": "LU-7 curated ${STAMP} (member local)",
+  # In production the member learns of the CG through the invite flow; here it
+  # creates it locally with the same allowlist. It has to come first: a member
+  # that does not know the CG rejects the curator's sender key.
+  api_call "$MEMBER_NODE" POST /api/context-graph/create "$(cat <<EOF
+{ "id": "$CG", "name": "LU-7 ${key} ${STAMP} (member local)",
   "accessPolicy": 1, "publishPolicy": 0,
   "allowedAgents": ["$CURATOR_AGENT", "$MEMBER_AGENT"] }
 EOF
-)")
-log "member-local create: $CREATE_MEM_LOCAL"
+)" >/dev/null
 
-# Write SWM on the curator only — the member is "offline" relative
-# to this write window in practice. We don't need the share to land
-# on the member via gossip (it shouldn't, because the member just
-# created the CG locally and may not be subscribed yet). The whole
-# point of catchup is the after-the-fact pull.
-log "Curator writes 10 SWM triples to curated $CUR_CG..."
-CUR_QUADS=$(node -e "
-  const quads = [];
-  for (let i = 0; i < 10; i++) {
-    quads.push({
-      subject: 'urn:lu7cur:${STAMP}/secret' + i,
-      predicate: 'http://schema.org/name',
-      object: '\"Secret' + i + '\"',
-      graph: ''
-    });
-  }
-  console.log(JSON.stringify({ contextGraphId: '$CUR_CG', quads }));
-")
-CUR_WRITE=$(devnet_create_shared_ka "$CURATOR_NODE" "$CUR_QUADS")
-log "curated SWM write: $CUR_WRITE"
+  log "Curator writes 10 SWM triples..."
+  payload=$(CG="$CG" KEY="$key" STAMP="$STAMP" node -e '
+    const { CG, KEY, STAMP } = process.env;
+    console.log(JSON.stringify({ contextGraphId: CG, quads: Array.from({ length: 10 }, (_, i) => ({
+      subject: `urn:lu7:${KEY}:${STAMP}/secret${i}`, predicate: "http://schema.org/name", object: `"Secret${i}"`, graph: "",
+    })) }));
+  ')
+  written=$(devnet_create_shared_ka "$CURATOR_NODE" "$payload")
+  [ "$(parse_json "$written" '.triplesWritten')" = 10 ] || fail "expected 10 triples written: $written"
 
-# A failed swm-sender-key setup here would have rejected with a non-200;
-# accept either full success or partial success (some receivers may not
-# yet have the sender key).
-WRITTEN_CUR=$(parse_json "$CUR_WRITE" '.triplesWritten')
-if [ -z "$WRITTEN_CUR" ] || [ "$WRITTEN_CUR" -lt 1 ]; then
-  warn "curated write reports no triples — sender-key handshake may not have completed; continuing with catchup test"
-fi
-sleep 5
+  rfc38_catchup_served "$MEMBER_NODE" "$MEMBER_AGENT" "$CG" "$CURATOR_NODE" "$CURATOR_PEER" \
+    || fail "the curator's log has no 'sync auth ... allowed=true' for the member's catch-up of $CG: $RFC38_ANSWER"
+  INSERTED=$(parse_json "$RFC38_ANSWER" '.totalInsertedTriples') || true
+  log "✓ curator authorised the member's catch-up"
+  rfc38_wait_quads "$MEMBER_NODE" "$CG" "$payload" "the member after its catch-up (inserted: $INSERTED)"
 
-log "Member calls catchup from curator (curated CG, member-attested)..."
-CURATOR_LOG_BASE_MEMCATCH=$(wc -l < "$(node_log "$CURATOR_NODE")" 2>/dev/null | tr -d ' ' || echo 0)
-CATCHUP_CUR=$(api_call "$MEMBER_NODE" POST /api/shared-memory/catchup "$(cat <<EOF
-{ "contextGraphId": "$CUR_CG", "peerId": "$CURATOR_PEER" }
-EOF
-)")
-log "member catchup response: $CATCHUP_CUR"
-
-# Primary LU-7 deliverable for the curated path is the AUTH GATE.
-# Inspect the curator's responder log: must show `Private sync auth ...
-# allowed=true` for this CG with the member's address as the signer.
-sleep 1
-CURATOR_NEW_MEMCATCH=$(tail -n "+$((CURATOR_LOG_BASE_MEMCATCH + 1))" "$(node_log "$CURATOR_NODE")")
-if grep -qE "Private sync auth for \"$CUR_CG\".*signer=$MEMBER_AGENT.*allowed=true" <<<"$CURATOR_NEW_MEMCATCH"; then
-  log "✓ curator authorised the member's curated catchup (Private sync auth allowed=true)"
-else
-  warn "expected 'Private sync auth ... allowed=true' on curator for member's curated catchup; not found"
-  # Diagnostic grep — must be tolerant: pipefail + set -e otherwise
-  # exits the script when there's nothing matching.
-  { printf '%s' "$CURATOR_NEW_MEMCATCH" | grep -iE "sync auth|denied|allow" | head -10 | sed 's/^/    /'; } || true
-fi
-
-TOTAL_CUR=$(parse_json "$CATCHUP_CUR" '.totalInsertedTriples')
-if [ -z "$TOTAL_CUR" ] || [ "$TOTAL_CUR" -lt 1 ]; then
-  warn "curated catchup inserted '$TOTAL_CUR' triples — auth gate validated above, but no triples landed."
-  warn "  Likely cause: member doesn't have the SWM sender-key/chain-key yet (epoch handshake)."
-  warn "  This is orthogonal to LU-7 (authorisation gate) and tracked under LU-5/LU-9 follow-ups."
-else
-  log "✓ member catchup inserted $TOTAL_CUR triples (decryption succeeded)"
-fi
-
-# Outsider denial:
-#
-# The outsider node (a core) is NOT in the curator's `allowedAgents`. To
-# actually exercise the curator-side responder gate, the outsider must
-# (a) have the CG locally with itself listed in its OWN local
-# allowlist (so its own `canUseSharedMemoryForContextGraph` passes
-# and the request goes out over the wire), and (b) sign the request
-# envelope with its own agent — which the curator will then reject
-# because the curator's canonical meta-graph for this CG does not
-# include the outsider's agent address.
-OUTSIDER_AGENT=$(api_call "$OUTSIDER_NODE" GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
-log "Outsider node $OUTSIDER_NODE agent: $OUTSIDER_AGENT"
-log "Pre-creating CG locally on outsider with outsider listed in ITS OWN allowlist..."
-api_call "$OUTSIDER_NODE" POST /api/context-graph/create "$(cat <<EOF
-{ "id": "$CUR_CG", "name": "LU-7 curated ${STAMP} (outsider local)",
-  "accessPolicy": 1, "publishPolicy": 0,
-  "allowedAgents": ["$OUTSIDER_AGENT"] }
-EOF
-)" >/dev/null || true
-
-log "Outsider (node $OUTSIDER_NODE) calls catchup from curator (expect denial)..."
-CURATOR_LOG_BASE2=$(wc -l < "$(node_log "$CURATOR_NODE")" 2>/dev/null | tr -d ' ' || echo 0)
-rfc38_outsider_catchup "$OUTSIDER_NODE" "$CUR_CG" "$CURATOR_PEER" outsider
-
-# Confirm the denial / "unauthorized" log line is present on the curator's responder.
-# The wording in dkg-agent.ts for an outsider request on a curated CG is:
-#   "Private sync auth for ... allowed=false"
-# or "Denied sync request for ..." depending on which sub-graph rejected first.
-#
-# The outsider's API call can return BEFORE the actual sync request reaches
-# the curator (background sync-on-connect events also fire). So poll the
-# curator log for up to 45s waiting for the denial signature.
-log "Waiting up to 45s for curator's denial log line for outsider..."
-DENIAL_FOUND=0
-for _ in $(seq 1 45); do
-  CURATOR_NEW=$(tail -n "+$((CURATOR_LOG_BASE2 + 1))" "$(node_log "$CURATOR_NODE")")
-  if grep -qE "(Denied sync request for \"$CUR_CG\".*from peer $CURATOR_PEER|Denied sync request for \"$CUR_CG\"|Private sync auth for \"$CUR_CG\".*signer=$OUTSIDER_AGENT.*allowed=false)" <<<"$CURATOR_NEW"; then
-    DENIAL_FOUND=1
-    break
-  fi
-  sleep 1
-done
-if [ "$DENIAL_FOUND" = "1" ]; then
-  log "✓ curator's sync responder denied the outsider — denial log line confirmed"
-  { printf '%s' "$CURATOR_NEW" | grep -E "(Denied sync request for \"$CUR_CG\"|Private sync auth for \"$CUR_CG\".*signer=$OUTSIDER_AGENT.*allowed=false)" | head -3 | sed 's/^/    /'; } || true
-else
-  warn "expected 'Denied sync request' or 'allowed=false' line on curator for outsider request — not found within 45s"
-  { printf '%s' "$CURATOR_NEW" | grep -iE "sync|allow|deny" | tail -10 | sed 's/^/    /'; } || true
-fi
+  log "Outsider (node $OUTSIDER_NODE) asks the curator for the same CG..."
+  rfc38_outsider_gets_nothing "$refuser" "$OUTSIDER_NODE" "$OUTSIDER_AGENT" "$CG" "$CURATOR_NODE" "$CURATOR_PEER" outsider
+}
 
 log ""
 log "================================================================"
-log "  LU-7 devnet API validation: PASS (with notes above on partial steps)"
+log "  SCENARIO 1: registered curated CG (member served, outsider's own node refuses)"
 log "================================================================"
-log "  Public CG:    did:dkg:context-graph:$PUB_CG (onChainId=$PUB_ON_CHAIN)"
-log "  Curated CG:   did:dkg:context-graph:$CUR_CG (onChainId=$CUR_ON_CHAIN)"
-log "  Public catchup inserted:    $TOTAL_PUB triple(s)"
-log "  Curated catchup inserted:   $TOTAL_CUR triple(s)"
-log "  Outsider catchup inserted:  0 triple(s)"
+curated_scenario curated true itself
+REG_CG="$CG"; REG_ON_CHAIN="$ON_CHAIN"; REG_INSERTED="$INSERTED"
+
+log ""
+log "================================================================"
+log "  SCENARIO 2: curated CG that is not registered (member served, curator refuses the outsider)"
+log "================================================================"
+curated_scenario local false curator
+
+log ""
+log "================================================================"
+log "  LU-7 devnet API validation: PASS"
+log "================================================================"
+log "  Registered CG:     $REG_CG (onChainId=$REG_ON_CHAIN)"
+log "    member catch-up inserted $REG_INSERTED triple(s), all 10 written ones readable"
+log "    outsider: refused by its own node, 0 triples"
+log "  Unregistered CG:   $CG"
+log "    member catch-up inserted $INSERTED triple(s), all 10 written ones readable"
+log "    outsider: refused by the curator, 0 triples"
 log "================================================================"
