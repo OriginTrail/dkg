@@ -63,6 +63,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Fixed
 
+- An Edge that joins a private graph now reads what the graph's owner shared
+  before it joined. Such a share comes only with a pull from the owner, and an
+  Edge skipped that pull until something filled its `agents` phonebook. A node
+  now also pulls from the peer that approved its join request, for as long as
+  that approval and its membership hold and the phonebook names no peer of the
+  owner. A member who was listed without a join request waits for the phonebook
+  as before.
 - Removing shares that are past the shared-memory time limit, 30 days by
   default, no longer keeps the store busy. A node now asks the store where the
   data of an expired share is and deletes only there. Before, it tried every
