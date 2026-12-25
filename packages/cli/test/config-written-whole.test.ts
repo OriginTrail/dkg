@@ -5,11 +5,11 @@
  * file may be written fail. So every case runs the same on every system and for every user.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DkgHomeFiles, type DkgConfig } from '../src/config.js';
-import { replaceConfigFile } from '../src/config-saves.js';
+import { removeConfigLeftovers, replaceConfigFile } from '../src/config-saves.js';
 
 /**
  * `full` makes writes stop halfway; `rename` is the code every rename fails with; `foreign` refuses every change of
@@ -234,5 +234,33 @@ describe('saveConfig writes config.json whole', () => {
     await files.saveConfig({ ...config, name: 'third' });
     expect((await files.loadConfig()).name).toBe('third');
     expect(await readdir(home)).toEqual(['config.json']);
+  });
+
+  it('removes what saves of a killed process left in the folder an hour ago or more, and nothing else', async () => {
+    const age = async (file: string, minutes: number) => {
+      const then = new Date(Date.now() - minutes * 60_000);
+      await utimes(file, then, then);
+    };
+    await made();
+    await age(json, 120);
+    // A real leftover: the save gets as far as the file beside the config, and nothing takes it away.
+    const killed = async () => { throw new Error('killed here'); };
+    await expect(replaceConfigFile(json, '{"name":"half"}\n', {
+      io: { open, writeFile, rename: killed, unlink: async () => undefined },
+    })).rejects.toThrow('killed here');
+    const [left] = (await readdir(home)).filter((name) => name !== 'config.json');
+    await age(join(home, left!), 61);
+    const kept = ['config.json.tmp.4243.mb3k2a1z', 'config.json.tmp.bak', 'config.yaml.tmp.4242.mb3k2a1z', 'store.nq.tmp'];
+    for (const name of kept) {
+      await writeFile(join(home, name), 'x');
+      await age(join(home, name), name === 'config.json.tmp.4243.mb3k2a1z' ? 30 : 120);
+    }
+    await mkdir(join(home, 'config.json.tmp.1.mb3k2a1z'));
+    await age(join(home, 'config.json.tmp.1.mb3k2a1z'), 120);
+
+    await removeConfigLeftovers(home);
+
+    expect((await readdir(home)).sort()).toEqual(['config.json', 'config.json.tmp.1.mb3k2a1z', ...kept].sort());
+    await expect(removeConfigLeftovers(join(dir, 'not-there'))).resolves.toBeUndefined();
   });
 });
