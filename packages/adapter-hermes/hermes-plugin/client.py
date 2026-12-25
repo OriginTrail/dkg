@@ -391,14 +391,17 @@ def _may_use_home_token(url: str, home: Path) -> bool:
 def _load_auth_token(dkg_home: Optional[str] = None, url: str = _DEFAULT_URL) -> Optional[str]:
     """The token for the daemon at ``url``: from the environment, else from a node home.
 
-    A configured ``dkg_home`` was set together with the daemon's address, so its
-    token goes there. $DKG_HOME or ~/.dkg only where ``_may_use_home_token`` allows.
+    The token of a node's own home (it has a config file) goes only where
+    ``_may_use_home_token`` allows, also when it is the configured ``dkg_home``: setup
+    writes that beside a local ``daemon_url``, and a user may change the address alone.
+    A configured folder with nothing but a token was made for the address beside it.
     """
     env_token = (os.environ.get("DKG_API_TOKEN") or os.environ.get("DKG_AUTH_TOKEN") or "").strip()
     if env_token:
         return env_token
     home = _resolve_dkg_home(dkg_home)
-    if not dkg_home and not _may_use_home_token(url, home):
+    own_home = not dkg_home or any((home / name).exists() for name in ("config.json", "config.yaml"))
+    if own_home and not _may_use_home_token(url, home):
         return None
     token_path = home / "auth.token"
     if not token_path.exists():
@@ -427,7 +430,8 @@ class DKGClient:
         # Added to the node's refusal when we had no token to send to another computer.
         self._token_hint = "" if self._token or _is_this_computer(self.base_url) else (
             f" (No token was sent to {self.base_url}. Set DKG_AUTH_TOKEN to that node's token, "
-            "or set dkg_home next to daemon_url in $HERMES_HOME/dkg.json.)"
+            "or save it as auth.token in a folder of its own and set dkg_home to that folder, "
+            "next to daemon_url in $HERMES_HOME/dkg.json.)"
         )
         self._session = None  # lazy
         self._agent_address: Optional[str] = None
