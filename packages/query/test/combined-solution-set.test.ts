@@ -208,18 +208,19 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       expect(await graphsRead(`SELECT (COUNT(*) AS ?n) WHERE { ?s <${NAME}> ?name }`)).toEqual({ reads: 1, graphs: plain.graphs });
     } finally { sent.mockRestore(); }
   });
+});
 
-  it.runIf(kind === 'Blazegraph query text')('lists the graphs once in a table, not in a branch for each', async () => {
-    const sent = vi.spyOn(store, 'query');
-    try {
-      await query(`SELECT (COUNT(*) AS ?n) WHERE { ?s <${NAME}> ?name }`);
-      await query(`SELECT (COUNT(*) AS ?n) WHERE { ?s <${NAME}> ?name OPTIONAL { ?s <${KIND}> ?kind } }`);
-      const [flat, optional] = sent.mock.calls.map(([text]) => text).filter(text => text.includes(NAME)).map(text => text.replace(/\s+/g, ' ')
-        // The store lists its graphs in no fixed order.
-        .replace(/(VALUES \?\w+ \{ )([^}]*)( \})/, (_all, open: string, list: string, close: string) => `${open}${list.split(' ').sort().join(' ')}${close}`));
-      const table = `{ ${[uri(ID), VM, `${SWM}/2`, `${SWM}/3`].map(graph => `<${graph}>`).sort().join(' ')} }`;
-      expect(flat).toContain(`{ SELECT DISTINCT ?s ?name WHERE { VALUES ?__dkgDedupGraph ${table} GRAPH ?__dkgDedupGraph { ?s <${NAME}> ?name } } }`);
-      expect(optional).toContain(`{ SELECT DISTINCT ?s ?name ?kind WHERE { VALUES ?__dkgViewGraph ${table} GRAPH ?__dkgViewGraph { ?s <${NAME}> ?name OPTIONAL { ?s <${KIND}> ?kind } } } }`);
-    } finally { sent.mockRestore(); }
-  });
+it('lists the graphs of both parts once in a table for Blazegraph, not in a branch for each', async () => {
+  const query = (sparql: string) => new DKGQueryEngine(asBlazegraph(store)).query(sparql, { contextGraphId: ID, includeSharedMemory: true });
+  const sent = vi.spyOn(store, 'query');
+  try {
+    await query(`SELECT (COUNT(*) AS ?n) WHERE { ?s <${NAME}> ?name }`);
+    await query(`SELECT (COUNT(*) AS ?n) WHERE { ?s <${NAME}> ?name OPTIONAL { ?s <${KIND}> ?kind } }`);
+    const [flat, optional] = sent.mock.calls.map(([text]) => text).filter(text => text.includes(NAME)).map(text => text.replace(/\s+/g, ' ')
+      // The store lists its graphs in no fixed order.
+      .replace(/(VALUES \?\w+ \{ )([^}]*)( \})/, (_all, open: string, list: string, close: string) => `${open}${list.split(' ').sort().join(' ')}${close}`));
+    const table = `{ ${[uri(ID), VM, `${SWM}/2`, `${SWM}/3`].map(graph => `<${graph}>`).sort().join(' ')} }`;
+    expect(flat).toContain(`{ SELECT DISTINCT ?s ?name WHERE { VALUES ?__dkgDedupGraph ${table} GRAPH ?__dkgDedupGraph { ?s <${NAME}> ?name } } }`);
+    expect(optional).toContain(`{ SELECT DISTINCT ?s ?name ?kind WHERE { VALUES ?__dkgViewGraph ${table} GRAPH ?__dkgViewGraph { ?s <${NAME}> ?name OPTIONAL { ?s <${KIND}> ?kind } } } }`);
+  } finally { sent.mockRestore(); }
 });
