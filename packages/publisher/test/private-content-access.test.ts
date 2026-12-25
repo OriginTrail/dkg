@@ -21,6 +21,7 @@ import {
   computeFlatKCRootV10,
   computePrivateRootV10,
   generateGraphKnowledgeAssetMetadata,
+  listPrivateContentOpenToAll,
   replaceLocallyTrustedKnowledgeAssetControls,
   resolveKnowledgeAssetWorkspaceHead,
 } from '../src/index.js';
@@ -56,11 +57,11 @@ describe('who may read the private part of a Knowledge Asset', () => {
   let privateStore: PrivateContentStore;
   let records: PrivateContentAccessRecords;
   let keypair: Ed25519Keypair;
-  let sealedOnly: boolean;
+  let sealedOnly: Set<string>;
 
   beforeEach(async () => {
     store = new OxigraphStore();
-    sealedOnly = false;
+    sealedOnly = new Set();
     keypair = await generateEd25519Keypair();
     privateStore = new PrivateContentStore(store, new GraphManager(store));
     records = new PrivateContentAccessRecords(store, privateStore);
@@ -87,21 +88,23 @@ describe('who may read the private part of a Knowledge Asset', () => {
   }
 
   /** Write and seal a version with one public and one private triple. */
-  async function seal(assertionVersion = 1): Promise<Asset> {
-    if (sealedOnly) await publisher.assertionDiscard(CG, NAME, AUTHOR);
-    sealedOnly = true;
-    await publisher.assertionCreate(CG, NAME, AUTHOR);
-    await publisher.assertionWrite(CG, NAME, AUTHOR, [triple('urn:public', `public ${assertionVersion}`)]);
-    await publisher.assertionWritePrivate(CG, NAME, AUTHOR, [triple('urn:private', `private ${assertionVersion}`)]);
+  async function seal(assertionVersion = 1, { name = NAME, privatePart = true } = {}): Promise<Asset> {
+    if (sealedOnly.has(name)) await publisher.assertionDiscard(CG, name, AUTHOR);
+    sealedOnly.add(name);
+    await publisher.assertionCreate(CG, name, AUTHOR);
+    await publisher.assertionWrite(CG, name, AUTHOR, [triple('urn:public', `public ${assertionVersion}`)]);
+    if (privatePart) {
+      await publisher.assertionWritePrivate(CG, name, AUTHOR, [triple('urn:private', `private ${assertionVersion}`)]);
+    }
     return finalizeRootlessAssertionForTest({
-      publisher, store, contextGraphId: CG, name: NAME, agentAddress: AUTHOR, assertionVersion,
+      publisher, store, contextGraphId: CG, name, agentAddress: AUTHOR, assertionVersion,
     });
   }
 
-  async function share(options: PublisherAssertionPromoteOptions, assertionVersion?: number): Promise<Asset> {
-    const asset = await seal(assertionVersion);
-    await publisher.assertionPromote(CG, NAME, AUTHOR, { publisherPeerId: OWNER, localOnly: true, ...options });
-    sealedOnly = false;
+  async function share(options: PublisherAssertionPromoteOptions, assertionVersion?: number, name = NAME): Promise<Asset> {
+    const asset = await seal(assertionVersion, { name });
+    await publisher.assertionPromote(CG, name, AUTHOR, { publisherPeerId: OWNER, localOnly: true, ...options });
+    sealedOnly.delete(name);
     return asset;
   }
 
@@ -345,6 +348,138 @@ describe('who may read the private part of a Knowledge Asset', () => {
 
       expect(await ask(asset.kaUal, READER)).toEqual(['"private 1"']);
       expect(await ask(asset.kaUal, OTHER)).toBe('refused');
+    });
+  });
+
+  describe('when the owner lists what every node may read', () => {
+    const list = (page: { pageSize?: number; cursor?: string } = {}) => listPrivateContentOpenToAll({
+      store, eventBus: new TypedEventBus(), chainId: '31337', pageSize: 100, ...page,
+    });
+    const uals = (assets: ReadonlyArray<Pick<Asset, 'kaUal'>>) => assets.map(({ kaUal }) => kaUal).sort();
+    const row = (subject: string, name: string, object: string, graph = META): Quad => (
+      { subject, predicate: `http://dkg.io/ontology/${name}`, object, graph });
+    const integer = (value: number) => `"${value}"^^<http://www.w3.org/2001/XMLSchema#integer>`;
+
+    async function publish(name: string, accessPolicy: Policy, privatePart = true): Promise<Asset> {
+      const asset = await seal(1, { name, privatePart });
+      await publisher.publish({
+        ...envelope(asset).options, accessPolicy, ...(accessPolicy === 'allowList' ? { allowedPeers: [READER] } : {}),
+      });
+      return asset;
+    }
+
+    async function publishedByEarlierRelease(name: string, accessPolicy: Policy): Promise<Asset> {
+      const asset = await seal(1, { name });
+      await replaceLocallyTrustedKnowledgeAssetControls(store, asset.kaUal, await publishedMetadata(asset, accessPolicy));
+      return asset;
+    }
+
+    it('has exactly the assets whose private part another node gets', async () => {
+      const onlyMetadata = await seal(1, { name: 'only-metadata' });
+      await publishedMetadata(onlyMetadata, 'public');
+      const given = [
+        await publish('published', 'public'),
+        await publishedByEarlierRelease('published-earlier', 'public'),
+        await share({ accessPolicy: 'public' }, 1, 'shared'),
+      ];
+      const refused = [
+        onlyMetadata,
+        await publish('published-for-owner', 'ownerOnly'),
+        await publish('published-for-some', 'allowList'),
+        await publish('published-without-private-part', 'public', false),
+        await publishedByEarlierRelease('published-earlier-for-some', 'allowList'),
+        await share(FROM_PUBLIC_GRAPH, 1, 'shared-without-policy'),
+        await seal(1, { name: 'draft' }),
+      ];
+      for (const { kaUal } of given) expect(await ask(kaUal, OTHER)).toEqual(['"private 1"']);
+      for (const { kaUal } of refused) expect(await ask(kaUal, OTHER)).toBe('refused');
+
+      const { assets, ...rest } = await list();
+
+      expect(assets.map(({ ual }) => ual)).toEqual(uals(given));
+      expect(rest).toEqual({ unchecked: [] });
+    });
+
+    it('says which asset it is', async () => {
+      const shared = await share({ accessPolicy: 'public' }, 1, 'shared');
+      expect((await list()).assets).toEqual([{
+        ual: shared.kaUal, contextGraphId: CG, name: 'shared', state: 'shared', assertionVersion: '1', privateTripleCount: 1,
+      }]);
+
+      await publisher.publish({ ...envelope(shared).options, accessPolicy: 'public', keepPrivateAccess: true });
+      expect((await list()).assets).toEqual([expect.objectContaining({ ual: shared.kaUal, name: 'shared', state: 'published' })]);
+    });
+
+    it('has a root-scoped asset whose metadata makes its private part public', async () => {
+      const whole = `did:dkg:31337/${AUTHOR}/900`;
+      const part = `${whole}/1`;
+      await privateStore.storePrivateTriples(CG, 'urn:root', [triple('urn:root', 'root-scoped')]);
+      await store.insert([
+        row(part, 'rootEntity', 'urn:root'), row(part, 'partOf', whole), row(part, 'privateTripleCount', integer(1)),
+        row(part, 'privateMerkleRoot', `"0x${'11'.repeat(32)}"`),
+        row(whole, 'contextGraph', CG_URI), row(whole, 'accessPolicy', '"public"'),
+      ]);
+
+      expect(await ask(part, OTHER)).toEqual(['"root-scoped"']);
+      expect((await list()).assets).toEqual([{ ual: part, contextGraphId: CG, state: 'published', privateTripleCount: 1 }]);
+    });
+
+    it('comes in pages, also when a page has no asset', async () => {
+      const assets = [await publish('one', 'public'), await publish('two', 'public'), await publish('three', 'public')]
+        .sort((left, right) => (left.kaUal < right.kaUal ? -1 : 1));
+      // A copy of an asset that another node published has no private part.
+      await store.dropGraph(privateStore.knowledgeAssetPrivateGraphUri(CG, version(assets[1]!).scope));
+      expect(await ask(assets[1]!.kaUal, OTHER)).toBe('refused');
+
+      const pages: string[][] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await list({ pageSize: 1, cursor });
+        pages.push(page.assets.map(({ ual }) => ual));
+        cursor = page.nextCursor;
+      } while (cursor !== undefined);
+
+      expect(pages).toEqual([[assets[0]!.kaUal], [], [assets[2]!.kaUal]]);
+    });
+
+    it('names an asset that it cannot check and still has the others', async () => {
+      const unclear = await share({ accessPolicy: 'public' }, 1, 'unclear');
+      const clear = await share({ accessPolicy: 'public' }, 1, 'clear');
+      const otherGraph = 'did:dkg:context-graph:other/_shared_memory_meta';
+      await store.insert([
+        row(`${unclear.kaUal}#dkg-swm-head`, 'contentScopeVersion', integer(GRAPH_KA_CONTENT_SCOPE_VERSION), otherGraph),
+        row(`${unclear.kaUal}#dkg-swm-head`, 'kaUal', unclear.kaUal, otherGraph),
+      ]);
+
+      expect(await list()).toEqual({
+        assets: [expect.objectContaining({ ual: clear.kaUal })],
+        unchecked: [{ ual: unclear.kaUal, reason: expect.stringContaining('ambiguous') }],
+      });
+    });
+
+    it('no longer has an asset after an update without its private part and one with it', async () => {
+      const { kaUal } = await publish(NAME, 'public');
+      const update = async (assertionVersion: number, privatePart: boolean) => {
+        const { kaId, options } = envelope(await seal(assertionVersion, { privatePart }));
+        await publisher.update(kaId, options);
+        return (await list()).assets.map(({ ual }) => ual);
+      };
+
+      expect(await update(2, true)).toEqual([kaUal]);
+      expect(await update(3, false)).toEqual([]);
+      expect(await update(4, true)).toEqual([]);
+      expect(await ask(kaUal, OTHER)).toBe('refused');
+      expect(await ask(kaUal, OWNER)).toEqual(['"private 4"']);
+    });
+
+    it('no longer has an asset after an update that names another policy', async () => {
+      const { kaUal } = await publish(NAME, 'public');
+      const { kaId, options } = envelope(await seal(2));
+      await publisher.update(kaId, { ...options, accessPolicy: 'ownerOnly' });
+
+      expect(await list()).toEqual({ assets: [], unchecked: [] });
+      expect(await ask(kaUal, OTHER)).toBe('refused');
+      expect(await ask(kaUal, OWNER)).toEqual(['"private 2"']);
     });
   });
 });

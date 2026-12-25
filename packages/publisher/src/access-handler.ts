@@ -26,6 +26,7 @@ import {
 import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
 import { computePrivateRootV10 as computePrivateRoot } from './merkle.js';
 import { PrivateContentAccessRecords } from './private-content-access.js';
+import type { PrivateContentOpenToAll } from './private-content-open-to-all.js';
 import { resolveKnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
 
 const DKG_NS = 'http://dkg.io/ontology/';
@@ -100,6 +101,28 @@ export class AccessHandler {
   get handler(): StreamHandler {
     return async (data, peerId) => {
       return this.handleAccess(data, peerId.toString());
+    };
+  }
+
+  /**
+   * The asset if this node gives its private part to every peer that asks for it, else undefined.
+   *
+   * Decided by the same lookups as a request. The private part itself is not read.
+   */
+  async privateContentOpenToAll(kaUal: string): Promise<PrivateContentOpenToAll | undefined> {
+    const meta = await this.lookupKAMeta(kaUal);
+    if (!meta || meta.hasInvalidExplicitPolicy || !(await this.preparePrivatePayload(meta))) return undefined;
+    const version = meta.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION ? meta : undefined;
+    // Of a version that came from another node, this node knows that it has a private part, but does not have it.
+    if (version && !(await this.privateAccess.holds(version))) return undefined;
+    if ((await this.resolveAccess(meta))?.accessPolicy !== 'public') return undefined;
+    return {
+      ual: version?.scope.ual ?? kaUal,
+      contextGraphId: meta.contextGraphId,
+      ...(meta.subGraphName === undefined ? {} : { subGraphName: meta.subGraphName }),
+      state: version && !version.metadataGraph ? 'shared' : 'published',
+      ...(version ? { assertionVersion: version.scope.assertionVersion } : {}),
+      privateTripleCount: meta.privateTripleCount ?? 0,
     };
   }
 

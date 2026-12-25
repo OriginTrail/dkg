@@ -61,6 +61,25 @@ If a finalized update carries a different number (it was sealed by an older node
 
 A core that already ACK-signed the abandoned draft declines its replacement transiently for a few minutes (`DKG_STORAGE_ACK_PENDING_TX_WINDOW_MS`, 5 minutes by default); retry the publish after that. Peers that already hold an earlier shared draft of the KA may keep showing it in Shared Working Memory until the update is published. Finalizing a replacement draft also replaces the private payload sealed under the same number, so an earlier shared draft that carried private content can no longer be re-opened from Shared Working Memory once its replacement is finalized.
 
+## Who may read a private part
+
+A Knowledge Asset can have a private part next to its public one. The content of the private part stays on the node that wrote it, and other nodes can ask that node for it. Its access policy says who gets it: nobody else (`ownerOnly`), the nodes on a list (`allowList`), or every node (`public`).
+
+This command lists the assets on your node whose private part every node may read:
+
+```bash
+dkg ka list-open-private
+```
+
+Each line has the UAL, the state and version, the context graph, the name, and the number of private triples. `--json` prints the same as JSON. The command needs the node token and changes nothing. It exits with `1` if it could not check some of the assets, and names them.
+
+An update keeps the access policy of the version before it. To keep the private part of a published asset to your own node:
+
+- In the SDK, call `agent.update` with `accessPolicy: 'ownerOnly'`.
+- Over HTTP, call `POST /api/update` twice: first without `privateQuads`, then with them. The second update gets `ownerOnly`, the default for private content.
+
+Each update is an on-chain transaction. Nodes that have already read the private part keep what they read.
+
 ## Synchronous share failures
 
 `dkg ka share` (`POST /api/knowledge-assets/<name>/swm/share`) returns `503` when a temporary prerequisite, store failure or recovery interruption prevents completion. First inspect `recoveryState` and `recoveryJobId`. If recovery is `pending`, observe `recoveryStatusUrl` or `dkg ka share-job <job-id>`: the worker owns the original operation and no HTTP replay is needed. The existing `retryAction: resume_existing_knowledge_asset` hint remains on domain errors for compatibility; it does not override durable ownership. If admission is unconfirmed, inspect the returned job ID before deciding whether another request is needed. If no owner was admitted, retry the same asset only after the unavailable prerequisite recovers; never create a replacement to repair this share. A share whose Shared Working Memory commit completed, but whose catalog inventory handoff waits on a temporary authority change, is not a `503`: it answers as a success with `catalogHandoff: { state: "pending", reason, recoveryJobId, recoveryStatusUrl }` (see [Durable synchronous sharing](#durable-synchronous-sharing)).
@@ -166,6 +185,7 @@ When the same agent runs on two nodes, each node keeps the record it made first 
 | `dkg ka discard <name> -c <cg>` | Discard a WM draft |
 | `dkg ka query <name> -c <cg>` | Read WM quads |
 | `dkg ka history <name> -c <cg>` | Read lifecycle descriptor |
+| `dkg ka list-open-private [--json]` | List the assets on this node whose private part every node may read ([details](#who-may-read-a-private-part)) |
 
 `dkg assertion ...` remains as compatibility for older document import/query/promote flows. New docs and agents should prefer `dkg ka ...`.
 
