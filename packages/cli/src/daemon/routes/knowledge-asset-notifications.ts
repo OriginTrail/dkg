@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import type { ChainAdapter, OnChainPublishResult, PublishAttribution } from "@origintrail-official/dkg-chain";
 import type { RequestContext } from "./context.js";
 import { recordAssertionActivity, recordConvictionCostCovered } from "../activity-notification.js";
 
@@ -45,5 +46,19 @@ export function recordPcaDiscount(ctx: RequestContext, contextGraphId: string, o
     ctx.emitNotification?.({ contextGraphId, type: "pca_cost_covered" });
   } catch {
     /* confirmed-discount notification is advisory */
+  }
+}
+
+/**
+ * Who signed and who is credited, for a publish this request made and that is already recorded. A
+ * queued publish has no request which could show it, so nothing is read for it.
+ */
+export async function readPublishAttribution(ctx: RequestContext, onChain?: OnChainPublishResult): Promise<PublishAttribution | undefined> {
+  if (!onChain?.convictionCostCovered) return undefined;
+  const { chain } = ctx.agent as unknown as { chain?: Pick<ChainAdapter, "readPublishAttribution"> };
+  try {
+    return await chain?.readPublishAttribution?.(onChain);
+  } catch {
+    return undefined; // the publish itself stands
   }
 }

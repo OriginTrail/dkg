@@ -1,9 +1,10 @@
-import type { PromoteJob, PromoteListFilter, PromotePostCommitRecoveryEvent } from './async-promote-queue-types.js';
+import type { PromoteJob, PromotePostCommitRecoveryEvent } from './async-promote-queue-types.js';
 import { comparePromoteJobs, postCommitRecoveryExhaustedReason, type PromoteReadyOrder } from './async-promote-queue-utils.js';
 import { isAutomaticallyRecoverablePostCommitFailure } from './async-promote-recovery-policy.js';
-import { readPromoteJobPage, readPromoteJobPayloads, type PromoteListingHost } from './promote-job-page.js';
+import { readReplayDiscovery, readReplayDecisions } from './promote-replay-reader.js';
+import { type PromoteListingHost } from './promote-job-page.js';
 import type { PromoteJobCursor } from './promote-list-cursor.js';
-import { PROMOTE_POST_COMMIT_FAILURE_CODE, PROMOTE_POST_COMMIT_FAILURE_MESSAGE } from './promote-replay-safety.js';
+import type { InspectionScan } from './promote-record-inspection.js';
 
 /**
  * The post-commit recovery sweep (OT-RFC-73 P8a). A post-commit failure is recorded only after the exact SWM replace was
@@ -20,7 +21,7 @@ import { PROMOTE_POST_COMMIT_FAILURE_CODE, PROMOTE_POST_COMMIT_FAILURE_MESSAGE }
  * candidate of the same assertion, so a different order can requeue a different job. The keyset pages come in `(enqueuedAt, jobId)`
  * order, which is not that order (code point against locale ties, and a failed row may carry a `nextRetryAt` the keys do not know),
  * so the sweep works in two passes, each holding the mutex for at most `pageSize` rows at a time:
- *   1. find: walk the keyset pages, one hold each, and keep only the accepted rows' ranking fields (`jobId`, `enqueuedAt`,
+ *   1. find: walk the keyset pages, one hold each, and keep only the marked subjects and their ranking fields (`jobId`, `enqueuedAt`,
  *      `nextRetryAt`), one candidate per job, then sort those with `comparePromoteJobs`. That is a few small records, never the payloads;
  *   2. decide: take the sorted candidates `pageSize` at a time, and in one hold per turn read their rows again by subject and judge
  *      each, in order, with the unchanged policy and the in-hold conflict lookup. The re-read is what makes the gap between the
@@ -34,12 +35,7 @@ import { PROMOTE_POST_COMMIT_FAILURE_CODE, PROMOTE_POST_COMMIT_FAILURE_MESSAGE }
  */
 
 export const POST_COMMIT_SWEEP_PAGE_SIZE = 50;
-/** The two spellings of the producer's marker in a payload (JSON text): the code, and the message of rows written before the code existed. */
-export const POST_COMMIT_MARKERS = [PROMOTE_POST_COMMIT_FAILURE_CODE, JSON.stringify(PROMOTE_POST_COMMIT_FAILURE_MESSAGE).slice(1, -1)] as const;
-const SWEEP_SOURCES = { keys: 'publisher.asyncPromote.recoverPostCommit', payloads: 'publisher.asyncPromote.recoverPostCommit.payloads' } as const;
-const FAILED: Pick<PromoteListFilter, 'state'> = { state: ['failed'] };
-
-export interface PostCommitSweepOps {
+export interface PostCommitSweepOps extends InspectionScan {
   readonly backoff: (attemptCount: number) => number;
   /** Whether another active job owns the failed job's assertion (the in-hold conflict lookup). */
   ownedElsewhere(job: PromoteJob): Promise<boolean>;
@@ -47,18 +43,18 @@ export interface PostCommitSweepOps {
 }
 
 export async function sweepPostCommitFailures(host: PromoteListingHost, ops: PostCommitSweepOps, pageSize = POST_COMMIT_SWEEP_PAGE_SIZE): Promise<PromotePostCommitRecoveryEvent[]> {
-  // Find: the candidates the policy accepts, a page per hold, keeping only what ranks them.
-  // One candidate per job: a record with a second `enqueuedAt` triple (corruption; the queue never writes one) comes back once per triple, on one
-  // key page or on two. The ranking fields are those of the decoded payload, not of the key, so every copy ranks alike and the first read stands for the job.
+  // Only consistent failed subjects can claim a position in this sweep.
   const found = new Map<string, PromoteReadyOrder>();
   let cursor: PromoteJobCursor | undefined;
   do {
     cursor = await host.locked('sweepCandidates', async () => {
-      const page = await readPromoteJobPage(host, FAILED, { kind: 'filtered-payloads', cursor, pageSize, sources: { keys: SWEEP_SOURCES.keys }, payloadContainsAny: POST_COMMIT_MARKERS });
+      const page = await readReplayDiscovery(host, pageSize, cursor);
+      ops.collect(page.inspection);
       for (const job of page.jobs) {
-        if (!found.has(job.jobId) && isAutomaticallyRecoverablePostCommitFailure(job)) {
-          found.set(job.jobId, { jobId: job.jobId, enqueuedAt: job.enqueuedAt, attempt: { nextRetryAt: job.attempt.nextRetryAt } });
-        }
+        // Settle every consistent admission before ranking competing failures.
+        host.observe(job);
+        if (found.has(job.jobId) || !isAutomaticallyRecoverablePostCommitFailure(job)) continue;
+        found.set(job.jobId, { jobId: job.jobId, enqueuedAt: job.enqueuedAt, attempt: { nextRetryAt: job.attempt.nextRetryAt } });
       }
       return page.next;
     });
@@ -70,7 +66,10 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
     const turn = candidates.slice(at, at + pageSize);
     await host.locked('sweepDecisions', async () => {
       const now = host.now();
-      for (const job of await readPromoteJobPayloads(host, FAILED, turn, SWEEP_SOURCES.payloads)) {
+      const { jobs, inspection } = await readReplayDecisions(host.store, host.graphUri, turn.map(row => row.jobId));
+      ops.collect(inspection);
+      for (const job of jobs) {
+        host.observe(job);
         if (!isAutomaticallyRecoverablePostCommitFailure(job)) continue;
         const attemptCount = Math.max(1, job.attempt.count);
         const maxAttempts = job.attempt.maxRetries;
@@ -99,5 +98,6 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
       }
     });
   }
+  ops.complete();
   return events;
 }

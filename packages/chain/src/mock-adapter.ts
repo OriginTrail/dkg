@@ -57,22 +57,18 @@ import {
   isNonexistentContextGraphStorageRevert,
   readContextGraphStorageRangeV1,
 } from './evm-context-graph-storage-enumeration.js';
-
 export const MOCK_DEFAULT_SIGNER = '0x' + '1'.repeat(40);
 /** Fixed ContextGraphStorage address the mock reports for its enumeration. */
 export const MOCK_CONTEXT_GRAPH_STORAGE_ADDRESS = '0x' + 'c6'.repeat(20);
-
 export interface MockChainAdapterOptions {
   /** Seed the first CG allocation for fixtures that model an existing registry. */
   initialContextGraphId?: bigint;
 }
-
 interface MockBatch {
   merkleRoot: Uint8Array;
   kaCount: number;
   publisherAddress: string;
 }
-
 /**
  * GH#2270 — the states a transaction can be in that the mock's publish event
  * log cannot express on its own.
@@ -82,7 +78,6 @@ interface MockBatch {
  * - `mined`    mined and successful, but carrying no publish event.
  */
 type MockTransactionState = 'pending' | 'reverted' | 'mined';
-
 interface MockKnowledgeCollection {
   /**
    * r21 (🔴 3816664744) — the block this collection's CURRENT version was written at. The
@@ -2117,6 +2112,11 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     // never to send a real transaction, so any stable address works. Picked
     // to be visually distinct from `0x0...0` so log-diffing is easier.
     return '0x000000000000000000000000000000000000c10a';
+  }
+
+  // The mock has one immutable deployment for its whole history.
+  async getDKGKnowledgeAssetsAddressAtBlock(_blockNumber: number): Promise<string> {
+    return this.getDKGKnowledgeAssetsAddress();
   }
 
   async getDKGKnowledgeAssetsAddress(): Promise<string> {

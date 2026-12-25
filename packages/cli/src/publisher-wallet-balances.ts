@@ -18,7 +18,7 @@ interface WalletBalanceSource {
  * waits out its cooldown.
  */
 export function createPublisherWalletBalanceReader(
-  adapters: PublisherChainAdapters,
+  adapters: Pick<PublisherChainAdapters, 'get'>,
   nowMs: () => number = () => Date.now(),
 ): AsyncLiftWalletBalanceReader {
   return async (walletId) => {
