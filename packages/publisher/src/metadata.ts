@@ -540,6 +540,46 @@ export async function readLocallyTrustedKnowledgeAssetControls(
   options: QueryOptions = {},
 ): Promise<Quad[]> {
   assertSafeGraphIriForSparql(metaGraph);
+  const entry = await pickLocallyTrustedControlEntry(store, ual, incomingMetadataQuads, options);
+  return (entry?.rows ?? [])
+    .filter((quad) => LOCAL_TRUSTED_KA_CONTROL_PREDICATES.has(quad.predicate))
+    .map((quad) => ({ ...quad, subject: ual, graph: metaGraph }));
+}
+
+/**
+ * The version that the access settings in an asset's record belong to, when the
+ * record came once more through sync: that of the local entry they were taken
+ * from. Without an entry it is the recorded version.
+ */
+export async function readKnowledgeAssetControlsVersion(
+  store: TripleStore,
+  metaGraph: string,
+  ual: string,
+  options: QueryOptions = {},
+): Promise<bigint | undefined> {
+  assertSafeGraphIriForSparql(metaGraph);
+  assertSafeGraphIriForSparql(ual);
+  const read = async (name: string): Promise<Quad[]> => {
+    const result = await store.query(
+      `SELECT ?object WHERE { GRAPH <${metaGraph}> { <${ual}> <${DKG}${name}> ?object } }`, options,
+    );
+    return result.type === 'bindings' ? result.bindings.map(({ object }) => mq(ual, `${DKG}${name}`, object!, metaGraph)) : [];
+  };
+  const versions = await read('assertionVersion');
+  if (versions.length !== 1) return undefined;
+  const roots = await read('merkleRoot');
+  const entry = roots.length === 1
+    ? await pickLocallyTrustedControlEntry(store, ual, [...versions, ...roots], options) : undefined;
+  return entry?.version ?? parseControlVersion(versions[0]!.object);
+}
+
+/** The newest local entry of the incoming version or an older one. */
+async function pickLocallyTrustedControlEntry(
+  store: TripleStore,
+  ual: string,
+  incomingMetadataQuads: readonly Quad[],
+  options: QueryOptions,
+): Promise<{ version: bigint; rows: Quad[] } | undefined> {
   assertSafeGraphIriForSparql(ual);
   const incomingVersion = parseControlVersion(
     readControlAnchor(incomingMetadataQuads, `${DKG}assertionVersion`, 'assertionVersion'),
@@ -559,7 +599,7 @@ export async function readLocallyTrustedKnowledgeAssetControls(
       }
     }
   `, options);
-  if (result.type !== 'bindings') return [];
+  if (result.type !== 'bindings') return undefined;
   const rowsByEntry = new Map<string, Quad[]>();
   for (const row of result.bindings) {
     const predicate = row.predicate?.replace(/^<|>$/g, '');
@@ -593,16 +633,13 @@ export async function readLocallyTrustedKnowledgeAssetControls(
     if (sidecarVersion === incomingVersion && sidecarRoot !== incomingRoot) continue;
     candidates.push({ version: sidecarVersion, rows });
   }
-  if (candidates.length === 0) return [];
+  if (candidates.length === 0) return undefined;
   const highestVersion = candidates.reduce(
     (highest, candidate) => candidate.version > highest ? candidate.version : highest,
     candidates[0]!.version,
   );
   const highest = candidates.filter((candidate) => candidate.version === highestVersion);
-  if (highest.length !== 1) return [];
-  return highest[0]!.rows
-    .filter((quad) => LOCAL_TRUSTED_KA_CONTROL_PREDICATES.has(quad.predicate))
-    .map((quad) => ({ ...quad, subject: ual, graph: metaGraph }));
+  return highest.length === 1 ? highest[0] : undefined;
 }
 
 /** Resolve this KA's trusted sidecar and replace peer-provided control rows in one step. */

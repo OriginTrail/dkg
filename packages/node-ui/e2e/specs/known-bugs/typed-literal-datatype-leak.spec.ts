@@ -79,6 +79,12 @@ test.describe('KNOWN BUG: typed RDF literals leak their datatype suffix in entit
     // about the leak, not a mis-click).
     await expect(center.getByText(label).first()).toBeVisible({ timeout: 10_000 });
 
+    // The value itself is on the page: without it, the check below would have nothing to look at.
+    const count = center.locator('.v10-ka-prop').filter({
+      has: page.locator('.v10-ka-prop-key', { hasText: /^count$/ }),
+    });
+    await expect(count.locator('.v10-ka-prop-val')).toHaveText('42', { timeout: 10_000 });
+
     // ==== THE BUG ====
     // The integer literal `"42"^^<xsd:integer>` must display as plain `42`.
     // Today it renders `42"^^<http://www.w3.org/2001/XMLSchema#integer>`, so a

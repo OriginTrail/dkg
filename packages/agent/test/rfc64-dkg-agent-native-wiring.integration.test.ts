@@ -3998,8 +3998,11 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
 
     await expect(recovery).resolves.toMatchObject({
       insertedDataTriples: 0,
-      failedPeers: 1,
-      backoffWorthyFailures: 1,
+      completedPhases: 0,
+      failedPhases: 1,
+      // This node ended the recovery; the peer did nothing wrong.
+      failedPeers: 0,
+      backoffWorthyFailures: 0,
     });
     expect(dataFetch).not.toHaveBeenCalled();
     const stored = await store.query(

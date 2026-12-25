@@ -1,4 +1,4 @@
-import { isPromoteRecoveryReason } from '@origintrail-official/dkg-publisher';
+import { isPromoteRecoveryReason, storageShortageCode, withStorageShortage } from '@origintrail-official/dkg-publisher';
 import type { AssertionFailureResponse } from './assertion-failure-response.js';
 import type { RequestContext } from './context.js';
 import { jsonResponse, sanitizeRpcMessage } from '../http-utils.js';
@@ -32,9 +32,13 @@ function attributionToken(source: unknown, field: string): string | undefined {
 }
 
 function promoteRecoveryResponseBody(e: any, context?: PromoteRecoveryContext) {
+  // The code and the text say which step failed. A lack of room behind it is named beside them, since only the
+  // person who shares, or the node's operator, can do something about it.
+  const causeCode = storageShortageCode(e);
   return {
     code: e.code,
-    error: sanitizeRpcMessage(formatPromoteMessage(e, e.message ?? String(e))),
+    error: withStorageShortage(sanitizeRpcMessage(formatPromoteMessage(e, e.message ?? String(e))), causeCode),
+    ...(causeCode ? { causeCode } : {}),
     retryAction: 'resume_existing_knowledge_asset',
     retryPhase: 'swm-share',
     ...(context ? {

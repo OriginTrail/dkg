@@ -1,7 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach, mkdtemp, rm, readFile, tmpdir, join, existsSync, ExtractionPipelineRegistry, autoPartition, findReservedSubjectPrefix, FileStore, parseBoundary, extractFromMarkdown, contextGraphAssertionUri, contextGraphMetaUri, assertionLifecycleUri, assertionScopedGraphUri, ImportFileRouteError, makeMockAgent, getDataGraphQuads, BOUNDARY, CRLF, buildMultipart, type ExtractionPipeline, type ExtractionInput, type ConverterOutput, type ExtractionStatusRecord, type CapturedQuad, type MockAgent } from './import-file-test-helpers';
+import { describe, it, expect, beforeEach, afterEach, mkdtemp, rm, readFile, tmpdir, join, existsSync, ExtractionPipelineRegistry, autoPartition, findReservedSubjectPrefix, FileStore, parseBoundary, extractFromMarkdown, contextGraphAssertionUri, contextGraphMetaUri, assertionLifecycleUri, assertionScopedGraphUri, ImportFileRouteError, makeMockAgent, workingMemoryGraph, getDataGraphQuads, BOUNDARY, CRLF, buildMultipart, type ExtractionPipeline, type ExtractionInput, type ConverterOutput, type ExtractionStatusRecord, type CapturedQuad, type MockAgent } from './import-file-test-helpers';
 import { runImportFileOrchestration } from './import-file-orchestration.shared';
 
-describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §10.2)', () => {
+describe('import-file route — source-file linkage (§10.1 / §6.3 / §10.2)', () => {
 
     let tmpDir: string;
 
@@ -108,7 +108,7 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
         agent, fileStore, extractionRegistry: registry, extractionStatus: status,
         multipartBody: bodyV1, boundary: BOUNDARY, assertionName: 'rollback-test',
       });
-      const assertionGraph = contextGraphAssertionUri('cg', agent.peerId, 'rollback-test');
+      const assertionGraph = workingMemoryGraph(agent, 'cg', 'rollback-test');
 
       // Snapshot V1's contentHash for the post-rollback verification.
       const contentHashV1Before = agent.insertedQuads.find(q =>
@@ -182,7 +182,7 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
         agent, fileStore, extractionRegistry: registry, extractionStatus: status,
         multipartBody: bodyV1, boundary: BOUNDARY, assertionName: 'named-rollback-test',
       });
-      const assertionGraph = contextGraphAssertionUri('cg', agent.peerId, 'named-rollback-test');
+      const assertionGraph = workingMemoryGraph(agent, 'cg', 'named-rollback-test');
       const namedGraph = assertionScopedGraphUri(assertionGraph, 'urn:test:graph:named-rollback');
       agent.insertedQuads.push({
         subject: 'urn:test:entity:named-rollback-old',
@@ -240,7 +240,7 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
         agent, fileStore, extractionRegistry: registry, extractionStatus: status,
         multipartBody: bodyV1, boundary: BOUNDARY, assertionName: 'meta-fail-first',
       });
-      const assertionGraph = contextGraphAssertionUri('cg', agent.peerId, 'meta-fail-first');
+      const assertionGraph = workingMemoryGraph(agent, 'cg', 'meta-fail-first');
 
       // Prime a fresh agent with V1's state and a deleteByPattern that
       // always fails. Attempting to re-import V2 must throw, and V1's
@@ -339,7 +339,7 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
       expect(sourceFileHashAfter?.object).toBe(`"${resultV1.fileHash}"`);
       expect(status.get(resultV1.assertionUri)).toEqual(statusBefore);
       // And data-graph rollback still works (Round 4 Bug 11 invariant).
-      const assertionGraph = contextGraphAssertionUri('cg', rollbackAgent.peerId, 'meta-rollback');
+      const assertionGraph = workingMemoryGraph(rollbackAgent, 'cg', 'meta-rollback');
       const dataContentHash = rollbackAgent.insertedQuads.find(q =>
         q.graph === assertionGraph && q.predicate === `${DKG}contentHash`,
       );

@@ -2,6 +2,7 @@ import {
   assertCanonicalEvmAddress,
   type AuthorCatalogScopeV1,
   type ContextGraphIdV1,
+  type KaIdV1,
 } from '@origintrail-official/dkg-core';
 import { createStrictCurrentFinalizedEvmSnapshotScopeV1 } from '@origintrail-official/dkg-chain';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
@@ -23,6 +24,7 @@ import type {
   FinalizedVmMaterializationReceiptV1,
   FinalizedVmTransactionalMaterializerV1,
 } from './finalized-vm-runtime-v1.js';
+import { FinalizedVmHeldCopyMemoryV1 } from './finalized-vm-held-copy-memory-v1.js';
 import { FinalizedVmCompositionErrorV1 } from './finalized-vm-composer-v1.js';
 import {
   createFinalizedVmStoreExistingMaterializationVerifierV1,
@@ -60,6 +62,8 @@ export interface Rfc64FinalizedVmAgentPrecommitTransactionV1
   readonly kind: 'rfc64-finalized-vm-agent-precommit-transaction-v1';
   readonly materializationReceipts:
     readonly Readonly<FinalizedVmMaterializationReceiptV1>[];
+  /** Rows of assets which belong to somebody else now; see the applied-head lifecycle. */
+  readonly supersededKaIds?: readonly KaIdV1[];
 }
 
 export interface Rfc64FinalizedVmAgentPrecommitHandlerV1 {
@@ -79,6 +83,7 @@ export interface Rfc64FinalizedVmAgentPrecommitHandlerV1 {
 export function createRfc64FinalizedVmAgentPrecommitV1(
   options: Rfc64FinalizedVmAgentPrecommitOptionsV1,
 ): Rfc64FinalizedVmAgentPrecommitHandlerV1 {
+  const heldCopies = new FinalizedVmHeldCopyMemoryV1();
   return Object.freeze(Object.assign(async (
     plan: Parameters<Rfc64PublicCatalogNativePrimaryPrecommitHandlerV1>[0],
     signal: AbortSignal,
@@ -137,6 +142,7 @@ export function createRfc64FinalizedVmAgentPrecommitV1(
         createFinalizedVmStoreExistingMaterializationVerifierV1({
           store: options.store,
           isCurrent: currentAuthority,
+          heldCopies,
         }),
     });
     // Runtime materialization owns rollback for failures in its own execution.
@@ -176,6 +182,9 @@ export function createRfc64FinalizedVmAgentPrecommitV1(
     return Object.freeze({
       kind: 'rfc64-finalized-vm-agent-precommit-transaction-v1',
       materializationReceipts: result.receipts,
+      supersededKaIds: Object.freeze(result.composed.existingMaterializationChecks
+        .filter(({ reason }) => reason === 'other-signer')
+        .map(({ candidate }) => candidate.kaId as KaIdV1)),
       commit: () => materializer.commit(),
       rollback: (cause?: unknown) => materializer.rollback(cause),
     }) satisfies Rfc64FinalizedVmAgentPrecommitTransactionV1;

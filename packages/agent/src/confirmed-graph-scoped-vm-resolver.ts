@@ -15,6 +15,8 @@ export interface ConfirmedGraphScopedVmResolutionInput {
   kaId: bigint;
   batchId: bigint;
   subGraphName?: string;
+  /** Whole-asset limits of the caller, when they differ from those of an exact graph read. */
+  readLimits?: { maxQuadCount: number; maxNQuadsBytes: number };
 }
 
 /**
@@ -116,6 +118,7 @@ async function resolveConfirmedGraphScopedVmAgainst(
       ? { privateMerkleRoot: envelope.privateMerkleRoot }
       : {}),
     expectedMerkleRoot: chainMerkleRoot ?? envelope.merkleRoot,
+    ...(input.readLimits ? { readLimits: input.readLimits } : {}),
     source: 'agent.finalization.resolveConfirmedGraphScopedVm',
   });
   if (content.status === 'count-mismatch') {
