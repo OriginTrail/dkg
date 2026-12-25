@@ -37,7 +37,9 @@
  *    nothing, because every member that shares asks the same owner, and starts
  *    short again after a change;
  *  - after a failure (the owner is offline, or refuses) the pause is longer,
- *    and longer still after a request that ran into its time limit.
+ *    and longer still after a request that ran into its time limit. When the
+ *    owner was reached and its answer took too long, the next one hardly gets
+ *    through either, so that pause is three times as long each time.
  * A request that outlasts the wait goes on, and the next share uses its result.
  */
 
@@ -57,8 +59,10 @@ export const SHARE_MEMBER_LIST_MIN_PAUSE_MS = 3_000;
 export const SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS = 60_000;
 export const SHARE_MEMBER_LIST_MAX_PAUSE_MS = 5 * 60_000;
 export const SHARE_MEMBER_LIST_FAILED_PAUSE_MS = 30_000;
-/** After a request that took as long as it may. */
+/** After a request that took as long as it may, and the most it grows to while the owner's answers take too long. */
 export const SHARE_MEMBER_LIST_SLOW_PAUSE_MS = 2 * 60_000;
+export const SHARE_MEMBER_LIST_SLOW_MAX_PAUSE_MS = 30 * 60_000;
+const SLOW_PAUSE_GROWTH = 3;
 /** The pause after an answer, in multiples of the time it took: at most a twentieth of the time goes into requests. */
 const PAUSE_PER_ANSWER_TIME = 20;
 /** A timer can fire a moment before this clock says so. */
@@ -84,6 +88,8 @@ interface GraphRequest {
   nextAt: number;
   /** The shortest pause after an answer: doubled by each one that changes nothing. */
   idlePauseMs: number;
+  /** The pause after the next request that runs into its limit. */
+  slowPauseMs: number;
   /** When an answer last began to change this node's list. */
   changedAt?: number;
 }
@@ -122,24 +128,32 @@ function startRequest(
     startedAt: now(),
     nextAt: 0,
     idlePauseMs: previous?.idlePauseMs ?? SHARE_MEMBER_LIST_MIN_PAUSE_MS / 2,
+    slowPauseMs: previous?.slowPauseMs ?? SHARE_MEMBER_LIST_SLOW_PAUSE_MS,
     changedAt: previous?.changedAt,
   };
+  let reached = false;
+  const onReached = () => { reached = true; };
   const onAnswer = (changed: boolean) => {
     if (changed) request.changedAt = now();
     request.idlePauseMs = changed
       ? SHARE_MEMBER_LIST_MIN_PAUSE_MS
       : Math.min(request.idlePauseMs * 2, SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
   };
-  request.running = askOwner(agent, contextGraphId, { onAnswer }).then((answered) => {
+  request.running = askOwner(agent, contextGraphId, { onReached, onAnswer }).then((answered) => {
     const endedAt = now();
     const tookMs = endedAt - request.startedAt;
     request.running = undefined;
     if (answered) {
+      request.slowPauseMs = SHARE_MEMBER_LIST_SLOW_PAUSE_MS;
       request.nextAt = endedAt
         + Math.min(Math.max(tookMs * PAUSE_PER_ANSWER_TIME, request.idlePauseMs), SHARE_MEMBER_LIST_MAX_PAUSE_MS);
+    } else if (tookMs < BEFORE_SHARE_REQUEST_LIMIT_MS - TIMER_SLACK_MS) {
+      request.nextAt = endedAt + SHARE_MEMBER_LIST_FAILED_PAUSE_MS;
     } else {
-      request.nextAt = endedAt + (tookMs < BEFORE_SHARE_REQUEST_LIMIT_MS - TIMER_SLACK_MS
-        ? SHARE_MEMBER_LIST_FAILED_PAUSE_MS : SHARE_MEMBER_LIST_SLOW_PAUSE_MS);
+      request.nextAt = endedAt + request.slowPauseMs;
+      if (reached) {
+        request.slowPauseMs = Math.min(request.slowPauseMs * SLOW_PAUSE_GROWTH, SHARE_MEMBER_LIST_SLOW_MAX_PAUSE_MS);
+      }
     }
     return answered;
   });

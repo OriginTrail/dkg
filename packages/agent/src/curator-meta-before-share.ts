@@ -44,6 +44,8 @@ import { stripLiteral } from './dkg-agent-utils.js';
 
 /** Set by the caller of a refresh before a share. */
 export interface CuratorMetaBeforeShare {
+  /** Called once the owner is connected, before it is asked. */
+  onReached(): void;
   /** Called right before the owner's answer is stored: whether it changes this node's copy. */
   onAnswer(changed: boolean): void;
 }

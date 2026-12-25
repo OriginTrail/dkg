@@ -599,6 +599,7 @@ async function executeCuratorMetaRefresh(
     ? connectionResult
     : await connectionResult;
   if (!connected) return false;
+  options.beforeShare?.onReached();
 
   try {
     const fetched = await fetchAuthoritativeMetaSnapshot(

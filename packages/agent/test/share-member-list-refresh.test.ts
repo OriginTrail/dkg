@@ -32,6 +32,7 @@ import { createProjectionMutationObserver } from '../src/internal/projection-mut
 import {
   SHARE_MEMBER_LIST_FAILED_PAUSE_MS,
   SHARE_MEMBER_LIST_MIN_PAUSE_MS,
+  SHARE_MEMBER_LIST_SLOW_MAX_PAUSE_MS,
   SHARE_MEMBER_LIST_SLOW_PAUSE_MS,
   SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS,
   SHARE_MEMBER_LIST_WAIT_MS,
@@ -159,6 +160,11 @@ describe('the member list before a share', () => {
       curatorPeerId: OWNER_PEER,
       metaRefreshTimestamps: new Map<string, number>(),
       node: { libp2p: { getConnections: () => [{ remotePeer: { toString: () => OWNER_PEER } }] } },
+      /** Only without a connection to the owner. It gives up with its caller. */
+      peerResolver: {
+        connect: vi.fn((_peer: string, options: { signal?: AbortSignal }) =>
+          untilOperationAborted(new Promise<{ status: string }>(() => undefined), options.signal)),
+      },
       runContextGraphSyncWithBackpressure: <T>(
         _ctx: OperationContext, _graph: string, _lane: string, _label: string, work: () => Promise<T>,
       ) => work(),
@@ -510,6 +516,50 @@ describe('the member list before a share', () => {
     await vi.advanceTimersByTimeAsync(1_000);
     await share();
     expect(requests()).toBe(3);
+  });
+
+  it('asks a reached owner whose answers take too long less and less often, and often again after an answer', async () => {
+    const { owner, share, requests } = await memberNode();
+    const minute = 60_000;
+    let asked = 0;
+    const askInVain = async (pause: number) => {
+      owner.transport = () => new Promise(() => undefined);
+      const waiting = share();
+      asked += 1;
+      await vi.waitFor(() => expect(requests()).toBe(asked));
+      await vi.advanceTimersByTimeAsync(BEFORE_SHARE_REQUEST_LIMIT_MS);
+      expect(await waiting).toEqual(addressesOf(OWNER, FIRST));
+      await vi.advanceTimersByTimeAsync(pause - 1_000);
+      await share();
+      expect(requests(), `in the pause of ${pause / minute} minutes`).toBe(asked);
+      await vi.advanceTimersByTimeAsync(1_000);
+    };
+    for (const pause of [2 * minute, 6 * minute, 18 * minute, 30 * minute, 30 * minute]) await askInVain(pause);
+    expect(SHARE_MEMBER_LIST_SLOW_MAX_PAUSE_MS).toBe(30 * minute);
+
+    owner.transport = async () => undefined;
+    await share();
+    asked += 1;
+    expect(requests()).toBe(asked);
+    await vi.advanceTimersByTimeAsync(SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
+    await askInVain(SHARE_MEMBER_LIST_SLOW_PAUSE_MS);
+  });
+
+  it('does not lengthen the pause while the owner can\'t be reached, so that it is found soon after it is back', async () => {
+    const { host, owner, share, requests } = await memberNode();
+    const { getConnections } = host.node.libp2p;
+    host.node.libp2p.getConnections = () => [];
+    for (const dialled of [1, 2, 3]) {
+      const waiting = share();
+      await vi.waitFor(() => expect(host.peerResolver.connect).toHaveBeenCalledTimes(dialled));
+      await vi.advanceTimersByTimeAsync(BEFORE_SHARE_REQUEST_LIMIT_MS);
+      expect(await waiting).toEqual(addressesOf(OWNER, FIRST));
+      await vi.advanceTimersByTimeAsync(SHARE_MEMBER_LIST_SLOW_PAUSE_MS);
+    }
+    expect(requests()).toBe(0);
+    host.node.libp2p.getConnections = getConnections;
+    owner.rows = ownerRows([OWNER, FIRST, LATE]);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
   });
 
   it('asks less often while the answers change nothing, and often again after a change', async () => {
