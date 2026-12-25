@@ -1467,6 +1467,20 @@ describe('DkgDaemonClient', () => {
       await expect(timed(100).approveJoinRequest('cg-1', '0xabc')).rejects.toThrow(/outcome unknown.*dkg_participant_list/);
     });
 
+    it('subscribing takes the long class: the daemon may have to find and connect to the graph owner first', async () => {
+      const answer = { subscribed: 'cg-1', catchup: { jobId: 'j', status: 'queued', includeSharedMemory: true } };
+      slowDaemon(80, 200, answer);
+      await expect(timed().subscribe('cg-1')).resolves.toEqual(answer);
+    });
+
+    it('a subscribe past its deadline says to subscribe again, not to look at an asset', async () => {
+      slowDaemon(400);
+      const err = await timed(100).subscribe('cg-1').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(DkgDaemonOutcomeUnknownError);
+      expect((err as Error).message).toMatch(/You can subscribe again\.$/);
+      expect((err as Error).message).not.toContain('dkg_knowledge_asset_history');
+    });
+
     it('a create that neither shares nor publishes keeps the default class', async () => {
       slowDaemon(80);
       await expect(timed().createKnowledgeAsset('cg-1', 'f', { quads, alsoShareSwm: false }))

@@ -3,7 +3,7 @@
 Thin wrapper around requests that talks to the daemon at localhost:9200.
 All methods catch exceptions and return {success: False, error: "..."} —
 no exceptions leak to the agent. The one exception to that shape: a long
-knowledge-asset mutation that times out after reaching the daemon returns an
+mutation that times out after reaching the daemon returns an
 ``outcomeUnknown`` result (see ``_outcome_unknown``), not a failure.
 """
 
@@ -56,10 +56,13 @@ _DEFAULT_URL = "http://127.0.0.1:9200"
 # far longer: vm/publish waits out the publisher's 120 s storage-ACK window
 # (ACK_TIMEOUT_MS in packages/publisher/src/ack-collector.ts) plus chain
 # confirmation. The daemon keeps working after the client disconnects, so a
-# timeout on those routes means "outcome unknown", never "failed". The long class
-# matches the TypeScript clients, which stay under the 300 s Node's fetch waits.
+# timeout on those routes means "outcome unknown", never "failed". A subscribe
+# is in the long class too: it may have to find and connect to the graph owner's
+# node, which can take about a minute. The long class matches the TypeScript
+# clients, which stay under the 300 s Node's fetch waits.
 _READ_TIMEOUT = 30
 _LONG_MUTATION_TIMEOUT = 240
+_SUBSCRIBE_PATH = "/api/context-graph/subscribe"
 _LONG_MUTATION_VERBS = ("/vm/publish", "/swm/share", "/wm/import-file")
 _MEMBER_ADDING_VERBS = ("/add-participant", "/approve-join")
 _MAX_IMPORT_FILE_BYTES = 25 * 1024 * 1024
@@ -239,13 +242,15 @@ def _client_result_failed(result: Any) -> bool:
 
 
 def _is_long_mutation(path: str, data: Any) -> bool:
-    """Whether a POST is one of the long synchronous mutations.
+    """Whether a POST is a subscribe or one of the long synchronous mutations.
 
     A create one-shot with ``alsoShareSwm`` runs the share inside
     ``POST /api/knowledge-assets``, so it takes the same class. Adding a
     participant, or approving its request, can look its profile up first and
     waits for a transaction.
     """
+    if path == _SUBSCRIBE_PATH:
+        return True
     if path.startswith("/api/knowledge-assets/") and path.endswith(_LONG_MUTATION_VERBS):
         return True
     if path.startswith("/api/context-graph/") and path.endswith(_MEMBER_ADDING_VERBS):
@@ -275,12 +280,13 @@ def _outcome_unknown(path: str, timeout: float) -> Dict[str, Any]:
     """
     added = path.endswith(_MEMBER_ADDING_VERBS)
     check = "dkg_participant_list" if added else "dkg_knowledge_asset_history for this knowledge asset"
+    advice = "You can subscribe again." if path == _SUBSCRIBE_PATH else f"Check {check} before retrying."
     return {
         "outcomeUnknown": True,
         "warning": (
             f"Outcome unknown: the DKG daemon did not answer POST {path} within {timeout:g}s. "
             "It keeps working after the client disconnects, so the operation may still "
-            f"complete. Check {check} before retrying."
+            f"complete. {advice}"
         ),
     }
 
@@ -975,7 +981,7 @@ class DKGClient:
         payload: Dict[str, Any] = {"contextGraphId": _normalize_context_graph_id(context_graph_id)}
         if include_shared_memory is not None:
             payload["includeSharedMemory"] = include_shared_memory
-        return self._post("/api/context-graph/subscribe", payload)
+        return self._post(_SUBSCRIBE_PATH, payload)
 
     # -- Sub-graphs ------------------------------------------------------------
 

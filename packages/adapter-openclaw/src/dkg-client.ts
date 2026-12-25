@@ -25,8 +25,9 @@ export const DAEMON_DEFAULT_TIMEOUT_MS = 30_000;
 
 /**
  * Deadline for the long synchronous mutations: `vm/publish`, `swm/share`, `wm/import-file`,
- * a create that also shares or publishes, the registration of a context graph, and
- * adding a participant or approving its request, which can look its profile up first (30 s).
+ * a create that also shares or publishes, the registration of a context graph, a
+ * subscribe, and adding a participant or approving its request, which can look its
+ * profile up first (30 s).
  * `vm/publish` holds the request open for the publisher's storage-ACK window
  * (`ACK_TIMEOUT_MS`, 120 s, in packages/publisher/src/ack-collector.ts) plus chain
  * confirmation, and an auto-register transaction when the context graph is not
@@ -49,7 +50,8 @@ export class DkgDaemonOutcomeUnknownError extends Error {
     super(
       `DKG daemon ${path} did not respond within ${Math.round(timeoutMs / 1000)}s; outcome unknown. ` +
       'The daemon keeps working after the client disconnects, so the operation may still complete. ' +
-      `Check ${/\/(?:add-participant|approve-join)$/.test(path) ? 'dkg_participant_list' : 'dkg_knowledge_asset_history'} before retrying.`,
+      (path === '/api/subscribe' ? 'You can subscribe again.'
+        : `Check ${/\/(?:add-participant|approve-join)$/.test(path) ? 'dkg_participant_list' : 'dkg_knowledge_asset_history'} before retrying.`),
     );
     this.name = 'DkgDaemonOutcomeUnknownError';
     this.path = path;
@@ -92,7 +94,7 @@ export interface DkgClientOptions {
   /** Request timeout in ms for reads and quick mutations (default: 30 000). */
   timeoutMs?: number;
   /**
-   * Request timeout in ms for the long Knowledge Asset mutations (default:
+   * Request timeout in ms for the long mutations (default:
    * 240 000, never below `timeoutMs`). A timeout there throws
    * {@link DkgDaemonOutcomeUnknownError}.
    */
@@ -1100,7 +1102,7 @@ export class DkgDaemonClient {
     return this.post('/api/subscribe', {
       contextGraphId: normalizeContextGraphId(contextGraphId),
       includeSharedMemory: opts?.includeSharedMemory,
-    });
+    }, 'longMutation');
   }
 
   // ---------------------------------------------------------------------------
