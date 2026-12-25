@@ -173,16 +173,48 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(built.bindings).toEqual([]);
   });
 
-  it('refuses to count a top-level UNION over both parts, and answers what the refusal suggests', async () => {
-    const union = `{ ?s <${NAME}> ?o } UNION { ?s <${KIND}> ?o }`;
-    await expect(query(`SELECT (COUNT(*) AS ?n) WHERE { ${union} }`)).rejects.toThrow(/^Scoped query violation: includeSharedMemory cannot be combined with a UNION/);
-    await expect(query(`SELECT ?s WHERE { ${union} } GROUP BY ?s`)).rejects.toThrow(/one more pair of braces around the whole UNION.* VALUES or a property path/);
-    // e is held by both parts, and its two matches count twice in a UNION.
-    expect(await rows(`SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { { ${union} } }`)).toEqual([{ n: '14', d: '9' }]);
-    // A question without an aggregate is not refused.
-    expect((await query(`SELECT ?s WHERE { ${union} } LIMIT 3`)).bindings).not.toEqual([]);
-    expect(await rows(`SELECT (COUNT(*) AS ?n) WHERE { VALUES ?p { <${NAME}> <${KIND}> } ?s ?p ?o }`)).toEqual([{ n: '12' }]);
-    expect(await rows(`SELECT (COUNT(*) AS ?n) WHERE { ?s <${NAME}>|<${KIND}> ?o }`)).toEqual([{ n: '12' }]);
+  // Six items, one of them in both parts. Each has a name and a kind.
+  const [NAMES, KINDS] = [`{ ?s <${NAME}> ?o }`, `{ ?s <${KIND}> ?o }`];
+  it.each([
+    ['two branches', `${NAMES} UNION ${KINDS}`, 12],
+    ['more braces', `{ ${NAMES} UNION ${KINDS} }`, 12],
+    ['two branches that match the same', `${NAMES} UNION ${NAMES}`, 12],
+    ['three branches', `${NAMES} UNION ${KINDS} UNION ${NAMES}`, 18],
+    ['a UNION in a branch', `${NAMES} UNION { ${KINDS} UNION ${NAMES} }`, 18],
+    ['two UNIONs in a row', `${NAMES} UNION ${KINDS} { ?s <${NAME}> ?x } UNION { ?s <${NAME}> ?x }`, 24],
+    ['a triple beside it', `?s <${NAME}> ?name . ${NAMES} UNION ${KINDS}`, 12],
+    ['a UNION in OPTIONAL', `?s <${NAME}> ?name OPTIONAL { ${NAMES} UNION ${KINDS} }`, 12],
+    ['a UNION in OPTIONAL that matches some', `?s <${NAME}> ?name OPTIONAL { { ?s <${KIND}> <urn:kind:x> } UNION { ?s <${KIND}> <urn:kind:x> } }`, 9],
+    ['a UNION in MINUS', `?s <${NAME}> ?o MINUS { { ?s <${KIND}> <urn:kind:x> } UNION { ?s <${KIND}> <urn:kind:y> } }`, 1],
+    ['a UNION in EXISTS', `?s <${NAME}> ?o FILTER EXISTS { { ?s <${KIND}> <urn:kind:x> } UNION { ?s <${KIND}> <urn:kind:y> } }`, 5],
+    ['a UNION beside MINUS and EXISTS', `${NAMES} UNION ${KINDS} MINUS { ?s <${KIND}> <urn:kind:y> } FILTER EXISTS { ?s <${NAME}> ?any }`, 8],
+    ['FILTER, BIND and OPTIONAL in the branches', `{ ?s <${NAME}> ?o FILTER(?o != "a") } UNION { ?s <${KIND}> ?o BIND(STR(?o) AS ?kind) OPTIONAL { ?s <${NOTE}> ?note } }`, 11],
+    ['VALUES with different IRIs in a branch', `{ VALUES ?o { <urn:kind:x> <urn:kind:y> } ?s <${KIND}> ?o } UNION ${NAMES}`, 11],
+    ['a branch that ends with a dot and a comment', `{ ?s <${NAME}> ?o . # names\n } UNION { ?s <${KIND}> ?o ; }`, 12],
+    ['branches without variables', `{ <urn:item:e> <${NAME}> "e" } UNION { <urn:item:e> <${KIND}> <urn:kind:x> } UNION { <urn:item:e> <${NAME}> "a" }`, 2],
+    // Where equal rows can be different matches, e counts for each part that holds it.
+    ['a blank node in a branch', `{ ?s <${KIND}> [] } UNION ${NAMES}`, 14],
+    ['a path in a branch', `{ ?s <${NAME}>|<${KIND}> ?o } UNION ${NAMES}`, 21],
+    ['a nested SELECT in a branch', `{ SELECT ?s WHERE { ?s <${KIND}> ?o } } UNION ${NAMES}`, 14],
+    ['VALUES with a number in a branch', `{ VALUES ?v { 1 } ?s <${KIND}> ?o } UNION ${NAMES}`, 14],
+  ])('counts a UNION as if both parts were one set: %s', async (_name, pattern, expected) => {
+    expect(await rows(`SELECT (COUNT(*) AS ?n) WHERE { ${pattern} }`)).toEqual([{ n: String(expected) }]);
+  });
+
+  it('groups a UNION as if both parts were one set', async () => {
+    for (const pattern of [`${NAMES} UNION ${KINDS}`, `{ ${NAMES} UNION ${KINDS} }`]) {
+      expect(await rows(`SELECT ?s (COUNT(*) AS ?n) WHERE { ${pattern} } GROUP BY ?s ORDER BY ?s`))
+        .toEqual(['a', 'b', 'c', 'd', 'e', 'f'].map(name => ({ s: `urn:item:${name}`, n: '2' })));
+      expect(await rows(`SELECT (COUNT(?o) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { ${pattern} }`)).toEqual([{ n: '12', d: '9' }]);
+    }
+  });
+
+  it('keeps the numbers of the branches out of COUNT(DISTINCT *)', async () => {
+    const union = `${NAMES} UNION ${NAMES}`;
+    const distinct = (pattern: string) => `SELECT (COUNT(DISTINCT *) AS ?n) WHERE { ${pattern} }`;
+    // Whatever this store makes of the question for the one graph that matches.
+    const alone = await store.query(distinct(`GRAPH <${uri(HIDDEN)}> { ${union} }`)).then(found => 'bindings' in found ? value(found.bindings[0]?.n) : '', () => 'error');
+    expect(await rows(distinct(union), { contextGraphId: HIDDEN }).then(([row]) => row?.n, () => 'error')).toBe(alone);
   });
 
   it('matches a pattern inside one graph at a time, with and without a count', async () => {
@@ -222,5 +254,16 @@ it('lists the graphs of both parts once in a table for Blazegraph, not in a bran
     const table = `{ ${[uri(ID), VM, `${SWM}/2`, `${SWM}/3`].map(graph => `<${graph}>`).sort().join(' ')} }`;
     expect(flat).toContain(`{ SELECT DISTINCT ?s ?name WHERE { VALUES ?__dkgDedupGraph ${table} GRAPH ?__dkgDedupGraph { ?s <${NAME}> ?name } } }`);
     expect(optional).toContain(`{ SELECT DISTINCT ?s ?name ?kind WHERE { VALUES ?__dkgViewGraph ${table} GRAPH ?__dkgViewGraph { ?s <${NAME}> ?name OPTIONAL { ?s <${KIND}> ?kind } } } }`);
+  } finally { sent.mockRestore(); }
+});
+
+it('numbers the branches of a UNION inside the table, and hides the numbers', async () => {
+  const sent = vi.spyOn(store, 'query');
+  try {
+    await new DKGQueryEngine(asBlazegraph(store)).query(
+      `SELECT (COUNT(*) AS ?n) WHERE { { ?s <${NAME}> ?o } UNION { ?s <${KIND}> ?__dkgBranch } }`, { contextGraphId: ID, includeSharedMemory: true });
+    const text = sent.mock.calls.map(([query]) => query).find(query => query.includes(NAME))!.replace(/\s+/g, ' ');
+    expect(text).toContain('{ SELECT ?s ?o ?__dkgBranch WHERE { { SELECT DISTINCT ?s ?o ?__dkgBranch ?__dkgBranch0 WHERE { VALUES');
+    expect(text).toContain(`{ ?s <${NAME}> ?o BIND(1 AS ?__dkgBranch0) } UNION { ?s <${KIND}> ?__dkgBranch BIND(2 AS ?__dkgBranch0) }`);
   } finally { sent.mockRestore(); }
 });
