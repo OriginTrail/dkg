@@ -196,11 +196,14 @@ describe('a write into a subscribed public graph without a definition', () => {
 
   describe('that a local agent asked to join', () => {
     const localAgent = (node: Record<string, any>): string => [...node.localAgents.keys()][0];
-    /** What the join route calls first. */
-    const signed = (node: Record<string, any>, id: string) => node.signJoinRequest(id, localAgent(node));
+    /** The request as the node records it when it goes to the curator. */
+    const sent = async (node: Record<string, any>, id: string) => {
+      await node.setRequesterJoinRequestPending(id, localAgent(node), `0x${'5c'.repeat(32)}`, '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M');
+      await node.rememberJoinIntent(id, localAgent(node));
+    };
     /** The request is open, and the node restarted since: only the store knows of it. */
     const openAfterRestart = async (node: Record<string, any>, id: string) => {
-      await node.setRequesterJoinRequestPending(id, localAgent(node), `0x${'5c'.repeat(32)}`, '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M');
+      await sent(node, id);
       node.localApprovedAgentByCG.clear();
       node.requesterJoinStateCache().clear();
     };
@@ -209,7 +212,7 @@ describe('a write into a subscribed public graph without a definition', () => {
     };
 
     it.each([
-      ['a signed request', signed], ['a request still open after a restart', openAfterRestart], ['an approval', approved],
+      ['a request sent to the curator', sent], ['a request still open after a restart', openAfterRestart], ['an approval', approved],
     ] as const)('stays an unknown graph when its id names no owner, as its curator sends the definition: %s', async (_label, join) => {
       for (const id of [PLAIN, SCOPED_NAME]) {
         const { node, write } = await subscriber(id, { synced: true, accepted: 'public' });
@@ -223,10 +226,17 @@ describe('a write into a subscribed public graph without a definition', () => {
       }
     });
 
+    it('is told to try again when a request was only signed: the node fetches the definition itself', async () => {
+      const { node, write } = await subscriber(PLAIN, { synced: true, accepted: 'public' });
+      await node.registerAgent('member');
+      await node.signJoinRequest(PLAIN, localAgent(node));
+      expect((await write()).answer).toMatchObject({ status: 503, body: { retryable: true } });
+    });
+
     it('still waits for the catch-up under a plain name while it is unsynced: the listing knows the graph', async () => {
       const { node, catchingUp, write } = await subscriber(PLAIN, { accepted: 'public' });
       await node.registerAgent('member');
-      await signed(node, PLAIN);
+      await sent(node, PLAIN);
       catchingUp('public');
 
       const { answer } = await write();
@@ -237,7 +247,7 @@ describe('a write into a subscribed public graph without a definition', () => {
     it('is still answered "ask again" when its id names the owner: the node fetches that definition itself', async () => {
       const { node, write } = await subscriber(OWNED, { synced: true, accepted: 'public' });
       await node.registerAgent('member');
-      await signed(node, OWNED);
+      await sent(node, OWNED);
       expect((await write()).answer).toMatchObject({ status: 503, body: { code: 'CONTEXT_GRAPH_NOT_WRITABLE' } });
     });
   });
