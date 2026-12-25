@@ -6964,6 +6964,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
     }
 
+    const pause = this.vmReconcileRotationPolicy.unconfirmedPause(eligible.map(({ target }) => target));
+    if (pause) {
+      this.log.info(ctx, `VM exact fetch for "${localCgId}" waits: every known peer was asked without success `
+        + `and the graph's curator could not be resolved (assets=${pause.assets} peers=${pause.peers} rounds=${pause.rounds} `
+        + `retryInMs=${pause.retryInMs} retryAt=${new Date(Date.now() + pause.retryInMs).toISOString()})`);
+    }
     const eligibleOrdinals = new Set(eligible.map(({ target }) => target.ordinal));
     const unattemptedContinuationOrdinal = currentTargets.find((target) =>
       eligibleOrdinals.has(target.ordinal) && !attemptedOrdinals.has(target.ordinal))?.ordinal;
