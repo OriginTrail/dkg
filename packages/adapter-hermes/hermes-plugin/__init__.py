@@ -2295,7 +2295,8 @@ class DKGMemoryProvider(MemoryProvider):
                 # "already registered"/"already exists" is success — continue to
                 # publish. Any other registration failure is fatal: surface it and
                 # do NOT publish.
-                if "already registered" not in error and "already exists" not in error:
+                if registration.get("code") == "CONTEXT_GRAPH_NAME_TAKEN" or (
+                        "already registered" not in error and "already exists" not in error):
                     return json.dumps(registration)
                 # Normalize the already-registered short-circuit to a success
                 # shape (Codex #1084:1810) — leaving the raw {success:false,...} on
