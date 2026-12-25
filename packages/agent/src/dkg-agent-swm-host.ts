@@ -52,7 +52,7 @@ import {
   decodeEncryptedWorkspacePayload, ENCRYPTED_WORKSPACE_ENVELOPE_TYPE,
   decodeSwmSenderKeyMessage, SWM_SENDER_KEY_MESSAGE_TYPE,
   getGenesisQuads, computeNetworkId, SYSTEM_CONTEXT_GRAPHS, DKG_ONTOLOGY,
-  Logger, createOperationContext, sparqlString, isSafeIri, assertSafeIri,
+  Logger, createOperationContext, sparqlString, isSafeIri, assertSafeIri, GRAPH_KA_CONTENT_SCOPE_VERSION,
   TrustLevel,
   TRUST_LEVEL_PREDICATE,
   LEGACY_TRUST_LEVEL_PREDICATE,
@@ -354,24 +354,29 @@ export type RsHealPassResult =
   | { status: 'skipped'; reason: 'not-current' | 'unsupported-store' | 'no-work' | 'invalid-result' | 'failed' }
   | { status: 'deferred'; reason: 'store-busy' };
 
+/**
+ * Assets (`?ual`, `?b`) whose scoped copy is missing or incomplete. Graph-scoped
+ * assets never need that copy: proofs find them through the graph's own `_meta`.
+ */
+function rsHealStrandedPattern(legacyMeta: string, scopedMeta: string): string {
+  const DKG = 'http://dkg.io/ontology/';
+  return `GRAPH <${legacyMeta}> { ?ual <${DKG}batchId> ?b }
+       FILTER NOT EXISTS { GRAPH <${legacyMeta}> { ?ual <${GRAPH_KA_CONTENT_SCOPE_VERSION_PREDICATE}> ${GRAPH_KA_CONTENT_SCOPE_VERSION} } }
+       FILTER NOT EXISTS { GRAPH <${scopedMeta}> { ?ual <${DKG}batchId> ?b ; <${DKG}materializedVersion> ?version } }`;
+}
+
 async function readRsHealStrandedPage(
   store: TripleStore,
   legacyMeta: string,
   scopedMeta: string,
-  dkgNamespace: string,
   cursor: string | undefined,
   batchSize: number,
   signal?: AbortSignal,
 ): Promise<SelectResult | null> {
   const result = await store.query(
     `SELECT ?ual ?b WHERE {
-       GRAPH <${legacyMeta}> { ?ual <${dkgNamespace}batchId> ?b }
+       ${rsHealStrandedPattern(legacyMeta, scopedMeta)}
        FILTER(isIRI(?ual))
-       FILTER NOT EXISTS {
-         GRAPH <${scopedMeta}> {
-           ?ual <${dkgNamespace}batchId> ?b ; <${dkgNamespace}materializedVersion> ?version
-         }
-       }
        ${cursor ? `FILTER(STR(?ual) > ${sparqlString(cursor)})` : ''}
      }
      ORDER BY STR(?ual)
@@ -5342,18 +5347,11 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // the receiver heal; prefix-scanning every VM graph could pull a DIFFERENT
       // KA's triples for a root IRI that recurs across per-KA VM graphs.
 
-      // 2a ASK-guard: is there at least one incomplete scoped KC? Requiring the
+      // 2a ASK-guard: is there at least one incomplete older KC? Requiring the
       // batch id and materialization version together makes a legacy partial
       // write retryable instead of permanently hiding it from future sweeps.
       const askGuard = await this.store.query(
-        `ASK {
-           GRAPH <${legacyMeta}> { ?ual <${DKG}batchId> ?b }
-           FILTER NOT EXISTS {
-             GRAPH <${scopedMeta}> {
-               ?ual <${DKG}batchId> ?b ; <${DKG}materializedVersion> ?version
-             }
-           }
-         }`,
+        `ASK { ${rsHealStrandedPattern(legacyMeta, scopedMeta)} }`,
         rsHealStoreOptions('guard', signal),
       );
       if (!canApply()) return { status: 'skipped', reason: 'not-current' };
@@ -5370,7 +5368,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
         this.store,
         legacyMeta,
         scopedMeta,
-        DKG,
         cursor,
         DKGAgentBase.RS_HEAL_BATCH_SIZE,
         signal,
