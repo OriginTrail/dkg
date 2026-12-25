@@ -851,12 +851,12 @@ export class PublishMethods extends DKGAgentBase {
     // Followers are never sent a share into a root that the catalog owns (below).
     const sendsToFollowers = shareScope?.subGraphName !== null
       || this.rfc64LegacySwmApplyAllowedForScope(contextGraphId, null);
-    // A relay-only author reaches the graph's owner only as a follower, and the
-    // Cores it is connected to as holders (below). A captured fan-out is a
-    // private graph's roster, which names its members; a graph whose access
-    // policy cannot be read counts as private.
-    const publicShare = sendsToFollowers && payload.fanout.kind !== 'captured'
+    // A captured fan-out is a private graph's roster, which names its members; a
+    // graph whose access policy cannot be read counts as private.
+    const publicGraph = payload.fanout.kind !== 'captured'
       && !(await this.isPrivateContextGraph(contextGraphId).catch(() => true));
+    // A relay-only author reaches the graph's owner only as a follower, and the Cores it is connected to as holders (below).
+    const publicShare = sendsToFollowers && publicGraph;
     const ownerPeers = publicShare ? await this.routeShareToPublicGraphOwnerV1(contextGraphId, true) : [];
 
     // rc.9 PR-C (SWM reliable fan-out plan, Step 3): tier-switch
@@ -1039,9 +1039,8 @@ export class PublishMethods extends DKGAgentBase {
     //      eligible set is empty (all subscribers behind
     //      limited relays), we publish via gossip and skip
     //      quorum tracking entirely — gossip is best-effort,
-    //      we don't pretend we can verify those deliveries.
-    //      Cross-peer SWM-inbox SPARQL remains the ground-truth
-    //      check.
+    //      we don't pretend we can verify those deliveries. Cross-peer
+    //      SWM-inbox SPARQL remains the ground-truth check.
     // #1227 regression fix: gate + track on the FULL dialable set
     // (`plan.substrateMembers`), NOT the churn-selector-narrowed
     // `substrateMembers` send set. The active-fanout selector only
@@ -1075,6 +1074,7 @@ export class PublishMethods extends DKGAgentBase {
         payload: wireMessage,
         enumerationSource: plan.enumerationSource,
         ...(!plan.useGossip ? { quorumThreshold: 1 } : {}),
+        ...(publicGraph && !sendsToFollowers ? { carriedByCatalog: true } : {}),
         // Also hears of a Core that applied the share only on a later send, such as a watchdog top-up.
         onAcked: (peerId: string) => { if (holderCores.has(peerId)) noteHolderAccepted(peerId); },
         // A root write a peer declines for now (it cannot settle its authority
@@ -1102,10 +1102,9 @@ export class PublishMethods extends DKGAgentBase {
     //      quorum target as gossip-side acks.
     if ((plan.useSubstrate || directPeers.length > 0) && sendMembers.length > 0) {
       const baseBookkeeper = this.substrateFanoutBookkeeper();
-      // PR-J: capture per-peer outcomes for the optional detail
-      // line emitted when anything queues/fails/is rejected. Lets
-      // operators see WHICH peer is failing rather than just an
-      // aggregate "queued=4" with no way to attribute it.
+      // PR-J: capture per-peer outcomes for the optional detail line emitted
+      // when anything queues/fails/is rejected. Lets operators see WHICH peer
+      // is failing rather than just an aggregate "queued=4" with no way to attribute it.
       const perPeerDetail: { peerId: string; outcome: string; error: string }[] = [];
       const substratePromise: Promise<void> = (async () => {
         try {
@@ -1119,6 +1118,7 @@ export class PublishMethods extends DKGAgentBase {
             bookkeeper: {
               recordOutcome: (cgId, record) => {
                 if (trackedQuorum && shareOperationId) {
+                  if (record.outcome === 'rejected') trackedQuorum.noteRefused(shareOperationId, record.peerId);
                   if (record.outcome === 'delivered') {
                     trackedQuorum.onAck(shareOperationId, record.peerId);
                   } else if (record.outcome === 'retryable') {
