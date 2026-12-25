@@ -259,6 +259,54 @@ selection may return legacy exit 0 for exploration, but `partial:true`, overall
 complete run. `selectionOutcome` describes only the selection. This is not an
 acceptance profile or release receipt system.
 
+### One list of suites
+
+`devnet/suites.json` holds the suites: `comprehensive` is what
+`scripts/devnet-comprehensive.sh` runs, in this order, and `networkExtras` are
+suites that only run when somebody names them. The runner and the workflow below
+read the same list (`devnet-suites.mjs`). A new suite needs one entry there.
+
+`ONLY_SUITES="rfc49-catalog devnet-soak-rs" ./scripts/devnet-comprehensive.sh`
+runs the named suites on the running devnet. Such a run is partial, like one with
+a skip flag.
+
+### Side by side on GitHub's machines
+
+The workflow **Network tests** (`.github/workflows/network-tests.yml`) builds once
+and then runs every suite on a fresh six-node devnet of its own, up to 15 at the
+same time. It takes about 50 minutes; the same suites in a row take about two and
+a half hours. Start it by hand for a branch or tag:
+
+```bash
+gh workflow run network-tests.yml --ref main                              # every suite once
+gh workflow run network-tests.yml --ref main -f suites=rfc49-catalog -f times=5
+gh workflow run network-tests.yml --ref main -f suites=none -f in_a_row=true
+gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
+```
+
+- **One suite several times** (`times`, up to 10) tells a flake from a defect: the
+  table says how often it passed.
+- **In a row** (`in_a_row`) runs all suites on one network: first
+  `devnet-comprehensive.sh` without any selection, with its complete report, then
+  the extras. Some defects only show on a network that has been used for a while,
+  so the side-by-side run does not replace it.
+- **Two suites share the network of `devnet-full-sweep`**, because they read what
+  an earlier suite left behind. `probe-ack-rejection-reasons` publishes nothing and
+  reads the nodes' logs; on a fresh network it would pass without having seen a
+  publish. `probe-cg-phonebook` takes a profile that has not arrived yet as a
+  warning. In the list they carry `after`. Asked for alone, they bring the sweep along.
+- **The network** has the settings of a release run: publisher on, the shipped RPC
+  budget, managed Oxigraph on nodes 1-2, Blazegraph on 3-4, external Oxigraph on
+  5-6. A job fails when a container is missing; `devnet.sh` alone would go on with
+  another store.
+- **The result** is one table on the page of the run: suite, result, minutes,
+  version and commit, and the store of each node. A suite without a result counts
+  as failed. The table is kept for 14 days and the logs for 7, with keys, tokens
+  and addresses masked (an address keeps one label in all logs of a job).
+
+The versions before this workflow have no list of suites, so it cannot test them.
+Everybody can read its logs: never run it with a fix that is not public yet.
+
 ## Verification
 
 Run the focused files and the existing tooling lane:
