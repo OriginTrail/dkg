@@ -525,6 +525,7 @@ export default defineConfig({
           'test/devnet-publish-helpers-smoke.test.ts',
           'test/knowledge-asset-share-catalog-handoff.test.ts',
           'test/async-job-failure-cli.test.ts',
+          'test/share-still-running-cli.test.ts',
           'test/okf-lifecycle-importer.test.ts',
           'test/okf-subcommands.test.ts',
           'test/okf-private-lifecycle.test.ts',
