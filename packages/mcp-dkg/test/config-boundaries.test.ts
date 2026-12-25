@@ -110,9 +110,12 @@ describe('workspace configuration boundaries', () => {
     expect(summary).not.toContain(config.token);
   });
 
-  it.each([true, false, ' TRUE ', 'false', 12])(
-    'honors capture preferences and explicit top-level autoShare %j',
-    (autoShare) => {
+  it.each([
+    [true, true, true], [' TRUE ', undefined, true], [12, true, true], [undefined, undefined, true],
+    [true, false, false], [false, true, false], ['false', undefined, false], [undefined, 'false', false],
+  ])(
+    'honors capture preferences and shares only with autoShare off in neither place (%j, %j)',
+    (autoShare, captureAutoShare, expected) => {
       write(
         path.join(root, '.dkg/config.yaml'),
         JSON.stringify({
@@ -120,7 +123,7 @@ describe('workspace configuration boundaries', () => {
           node: { api: 'http://file:1234', token: 'literal' },
           agent: { uri: 'urn:alice' },
           capture: {
-            autoShare: false,
+            autoShare: captureAutoShare,
             privacy: 'private',
             subGraph: 'notes',
             assertion: 'session',
@@ -133,7 +136,7 @@ describe('workspace configuration boundaries', () => {
         token: 'literal',
         agentUri: 'urn:alice',
         capture: {
-          autoShare: autoShare === true || autoShare === ' TRUE ' || autoShare === 12,
+          autoShare: expected,
           defaultPrivacy: 'private',
           subGraph: 'notes',
           assertion: 'session',
