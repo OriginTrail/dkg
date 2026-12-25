@@ -404,15 +404,18 @@ check "Node 2 knows the graph, and no id of it on the chain" "$(json_get "$N2_AU
 N2_DRAFTS=n2-private-draft
 N2_AGAIN_LIMIT_S=240
 late_member_gets_share() {
-  local i=0 in_a_row=0 query="$N2SECRET_QUERY"
+  local i=0 in_a_row=0 status unsettled query="$N2SECRET_QUERY"
   while :; do
-    if sharing_wait_for_count "$N4_PORT" 20 1 "$query" name rows "$SWM"; then
+    status=0; unsettled=""
+    sharing_wait_for_count "$N4_PORT" 20 1 "$query" name rows "$SWM" || status=$?
+    if [ "$status" -eq 0 ]; then
       in_a_row=$((in_a_row + 1))
       [ "$i" -gt 0 ] || N4_HAS_N2=true
       echo "  Node 4 has share $((i + 1)) of Node 2 (after $SHARING_WAIT_POLLS polls)"
     else
       in_a_row=0
-      echo "  Node 4 has no share $((i + 1)) of Node 2 after 20 polls"
+      [ "$status" -ne 3 ] || unsettled=": Node 4 still can't tell whether it may read the graph"
+      echo "  Node 4 has no share $((i + 1)) of Node 2 after 20 polls$unsettled"
     fi
     if [ "$in_a_row" -ge 2 ]; then
       ok "Node 4, approved after Node 2, gets Node 2's shares: two in a row ($((i + 1)) made, $(($(date +%s) - N2_SHARED_AT))s after the first)"
@@ -426,7 +429,7 @@ late_member_gets_share() {
     N2_DRAFTS="$N2_DRAFTS n2-again-$i"
     query="SELECT ?name WHERE { <urn:sharing:n2again-$i> $NAME ?name }"
   done
-  fail "Node 4, approved after Node 2, never got two shares of Node 2 in a row ($((i + 1)) made in ${N2_AGAIN_LIMIT_S}s)"
+  fail "Node 4, approved after Node 2, never got two shares of Node 2 in a row ($((i + 1)) made in ${N2_AGAIN_LIMIT_S}s)$unsettled"
 }
 late_member_gets_share
 
