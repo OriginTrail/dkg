@@ -56,6 +56,10 @@ export interface ExpiredShare {
  * to the asset, no draft is left, and no publish of it is under way or
  * unaccounted for.
  *
+ * The age does not count when a version with the number of the share, or a later
+ * one, was published without the asset's name: by an update through the API, or
+ * by another node. That also empties shared memory and leaves the record behind.
+ *
  * Read under the lifecycle write lock. Undefined means: leave the name as it is.
  */
 export async function readExpiredShare(input: ExpiredShareInput): Promise<ExpiredShare | undefined> {
@@ -73,14 +77,25 @@ export async function readExpiredShare(input: ExpiredShareInput): Promise<Expire
     || !values(`${DKG}state`).some(isPromoted)
     || number === undefined || !reservedUal) return undefined;
 
+  const ual = assertSafeIri(reservedUal);
   const sharedAt = await readShareTime(store, metaGraph, lifecycle, values(`${DKG}promoteOperationIntent`));
-  if (sharedAt === undefined || sharedAt >= input.sharedBefore.getTime()) return undefined;
+  const published = await readPublishedVersion(store, metaGraph, ual);
+  if (published === 'unclear') return undefined;
+  let ended = sharedAt !== undefined && sharedAt < input.sharedBefore.getTime();
+  const pointers = [...new Set(values(VM_CURRENT_ASSERTION_PRED).map(rootOf))];
+  if (pointers.length > 1) return undefined;
+  const isNamed = pointers[0] === (published === 'none' ? undefined : published.root);
+  if (!isNamed) {
+    const share = await readSealedVersion(store, metaGraph, input);
+    // The share itself is published when the roots agree, and only the last step of its publish is missing.
+    if (published === 'none' || !share || share.root === published.root) return undefined;
+    ended ||= published.number >= share.number;
+  }
+  if (!ended) return undefined;
 
   const graphOf = (layer: MemoryLayer) => contextGraphLayerUri(contextGraphId, layer, agentAddress, number, subGraphName);
   const sharedMemoryGraph = graphOf(MemoryLayer.SharedWorkingMemory);
-  const ual = assertSafeIri(reservedUal);
-  const [published, completed, ...inUse] = await Promise.all([
-    readPublishedVersion(store, metaGraph, ual, values(VM_CURRENT_ASSERTION_PRED)),
+  const [completed, ...inUse] = await Promise.all([
     (!input.keepPrivateOnly && only('swmShareComplete', 'true')) || hasPublicContent(store, metaGraph, input),
     describedInSharedMemory(store, contextGraphId, ual, subGraphName),
     input.graphHasQuads(sharedMemoryGraph),
@@ -89,7 +104,7 @@ export async function readExpiredShare(input: ExpiredShareInput): Promise<Expire
     input.hasOpenTransaction?.(ual),
     publishUnfinished(store, input),
   ]);
-  if (published === 'unclear' || !completed || inUse.some(Boolean)) return undefined;
+  if (!completed || inUse.some(Boolean)) return undefined;
 
   const row = (predicate: string, object: string): Quad => ({ subject: lifecycle, predicate, object, graph: metaGraph });
   return {
@@ -100,6 +115,7 @@ export async function readExpiredShare(input: ExpiredShareInput): Promise<Expire
       row(`${DKG}assertionGraph`, graphOf(MemoryLayer.VerifiableMemory)),
       row(`${DKG}publishedUal`, sparqlString(ual)),
       row(`${DKG}assertionVersion`, published.version),
+      ...(isNamed ? [] : [row(VM_CURRENT_ASSERTION_PRED, sparqlString(published.root))]),
     ],
   };
 }
@@ -216,14 +232,18 @@ function intentTime(term: string): number {
   }
 }
 
-/**
- * The published version that the record goes back to. The record of an asset
- * can be behind its publish, and a publish also empties shared memory, so the
- * confirmed version has to be the one the record names.
- */
+interface AssetVersion { readonly number: bigint; readonly root: string }
+const rootOf = (term: string | undefined) => stripRdfLiteral(term ?? '').replace(/^0x/i, '').toLowerCase();
+
+function versionOf(root: string | undefined, version: string | undefined): AssetVersion | undefined {
+  const [hex, number] = [rootOf(root), stripRdfLiteral(version ?? '')];
+  return /^[0-9a-f]{64}$/.test(hex) && /^\d+$/.test(number) ? { number: BigInt(number), root: hex } : undefined;
+}
+
+/** The published version that the record goes back to, with the term of its number. */
 async function readPublishedVersion(
-  store: TripleStore, metaGraph: string, ual: string, pointers: readonly string[],
-): Promise<{ readonly version: string } | 'none' | 'unclear'> {
+  store: TripleStore, metaGraph: string, ual: string,
+): Promise<AssetVersion & { readonly version: string } | 'none' | 'unclear'> {
   const result = await store.query(
     `SELECT ?root ?version WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
       <${ual}> <${DKG}status> "confirmed" .
@@ -233,11 +253,24 @@ async function readPublishedVersion(
   );
   if (result.type !== 'bindings') return 'unclear';
   const [confirmed, ...more] = result.bindings;
-  if (!confirmed && pointers.length === 0) return 'none';
-  const root = (term: string | undefined) => stripRdfLiteral(term ?? '').replace(/^0x/i, '').toLowerCase();
-  return confirmed?.['version'] && more.length === 0
-    && pointers.length > 0 && pointers.every(pointer => root(pointer) === root(confirmed['root']))
-    ? { version: confirmed['version'] } : 'unclear';
+  if (!confirmed) return 'none';
+  const published = versionOf(confirmed['root'], confirmed['version']);
+  return published && more.length === 0 ? { ...published, version: confirmed['version']! } : 'unclear';
+}
+
+/** The version that the seal of the share commits to; undefined unless there is exactly one. */
+async function readSealedVersion(
+  store: TripleStore, metaGraph: string, { contextGraphId, agentAddress, name, subGraphName }: ExpiredShareInput,
+): Promise<AssetVersion | undefined> {
+  const seal = assertSafeIri(contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName));
+  const result = await store.query(
+    `SELECT ?root ?version WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
+      <${seal}> <${ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT}> ?root ; <${ASSERTION_SEAL_PREDICATES.ASSERTION_VERSION}> ?version
+    } }`,
+    { source: 'publisher.expiredShare.sealedVersion' },
+  );
+  const [sealed, ...more] = result.type === 'bindings' ? result.bindings : [];
+  return more.length === 0 ? versionOf(sealed?.['root'], sealed?.['version']) : undefined;
 }
 
 /**

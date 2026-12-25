@@ -8742,7 +8742,7 @@ export class DKGPublisher implements Publisher {
       await this.discardAssertionRecordUnlocked(contextGraphId, name, agentAddress, subGraphName, true);
       await this.deleteStoreByPatternWithoutCount({ graph: contextGraphMetaUri(contextGraphId), subject: expired.sharedMemoryGraph });
       await clearExpiredShareRecord(this.store, share, expired);
-      this.log.info(createOperationContext('share'), `The share of "${name}" in "${contextGraphId}" has expired; its name is free again`);
+      this.log.info(createOperationContext('share'), `The share of "${name}" in "${contextGraphId}" is no longer in shared memory; its name is free again`);
       return true;
     });
   }
