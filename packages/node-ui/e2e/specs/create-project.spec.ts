@@ -119,6 +119,12 @@ test.describe('Create Context Graph Modal (rc.12)', () => {
   ]) {
     test(`submitting creates ${sharing === 'open' ? 'an open' : 'an invite-only'} graph and opens it`, async ({ createProjectModal, leftPanel, page }) => {
       const name = `UI ${sharing} ${Date.now()}`;
+      // The dialog goes on without the starter ontology when installing it fails, and logs why.
+      const problems: string[] = [];
+      page.on('console', (message) => {
+        if (message.text().startsWith('[CreateProjectModal] ontology')) problems.push(message.text());
+      });
+
       const choices = page.locator('.v10-form-group').filter({ hasText: 'Sharing' });
       await expect(choices.getByRole('radio', { name: /^Invite-only/ }), 'a new graph is invite-only unless told otherwise').toBeChecked();
       if (pick) await choices.getByRole('radio', { name: pick }).check();
@@ -134,6 +140,13 @@ test.describe('Create Context Graph Modal (rc.12)', () => {
       const { contextGraphs } = (await res.json()) as { contextGraphs: Array<{ id: string; name: string; accessPolicy?: string }> };
       const created = contextGraphs.filter((g) => g.name === name);
       expect(created.map((g) => g.accessPolicy), 'the node has it once, with that access').toEqual([listed]);
+
+      expect(problems, 'the starter ontology was installed').toEqual([]);
+      const query = new URLSearchParams({ contextGraphId: created[0]!.id, subGraphName: 'meta' });
+      const ontology = await devnetApiFetch(`/api/knowledge-assets/project-ontology?${query}`);
+      const answer = await ontology.text();
+      expect(ontology.status, `the node has the graph's ontology; it answered ${answer}`).toBe(200);
+      expect(JSON.parse(answer), 'it is shared, so that members get it').toMatchObject({ name: 'project-ontology', memoryLayer: 'SWM' });
     });
   }
 });
