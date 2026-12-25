@@ -1,5 +1,4 @@
-import { DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE } from '@origintrail-official/dkg-core/daemon-request-deadlines';
-import { DkgDaemonHttpError } from './daemon-http-error.js';
+import { DkgDaemonHttpError, isNotReadyAnswer } from './daemon-http-error.js';
 import type { MemoryLayer, MemorySearchResult } from './types.js';
 
 /** What the `memory_search` tool answers with: the hits, and the layers that could not be read, if any. */
@@ -9,9 +8,8 @@ export interface MemorySearchOutcome {
   note?: string;
 }
 
-/** The answer for shared memory that a node is still loading, shortly after a start. */
-const isNotReady = (error: unknown): boolean => error instanceof DkgDaemonHttpError && error.status === 503
-  && (error.body as { code?: unknown } | null | undefined)?.code === DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE;
+const isNotReady = (error: unknown): boolean =>
+  error instanceof DkgDaemonHttpError && isNotReadyAnswer(error.status, error.body);
 
 export function unreadLayers(unread: Array<{ layer: MemoryLayer; error: unknown }>): Omit<MemorySearchOutcome, 'hits'> {
   if (unread.length === 0) return {};
